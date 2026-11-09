@@ -91,6 +91,11 @@ export interface DispatchCtx {
   /** Runs `req` on this connection as if its client had sent it, Browser.close included; the reply
    *  returns here and its events reach the client. Only client messages renew the idle deadline. */
   dispatch: (req: EngineCdpCommandRequest) => Promise<CdpResponse>;
+  // Sends an event to this context's client alone, bypassing the session's routing.
+  emitToClient: EventEmitter;
+  // The contexts of every client connected to the session, this one included while connected.
+  // Announcements that Chrome makes to each client with a matching setting loop over these.
+  peers: () => readonly DispatchCtx[];
 }
 
 // These act on the browser context of a frame session's page, so they skip the OOPIF split
@@ -126,12 +131,12 @@ export async function dispatch(ctx: DispatchCtx, req: CdpRequest): Promise<CdpRe
         sessionId: req.sessionId,
       };
     }
-    if (req.sessionId && req.sessionId === ctx.browser.rendererSessionId) {
+    if (req.sessionId && req.sessionId === ctx.client.memoryTargets.renderer) {
       const result = await runDomain(ctx, req, rendererSession);
       ctx.browser.networkEvents.drain();
       return { id: req.id, result: result ?? {}, sessionId: req.sessionId };
     }
-    if (req.sessionId && req.sessionId === ctx.browser.engineSessionId) {
+    if (req.sessionId && req.sessionId === ctx.client.memoryTargets.engine) {
       const result = await runDomain(ctx, req, engineSession);
       ctx.browser.networkEvents.drain();
       return { id: req.id, result: result ?? {}, sessionId: req.sessionId };
