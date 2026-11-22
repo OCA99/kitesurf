@@ -18,6 +18,7 @@ import {
 import { localStorageOrigin } from "../state/local-storage.ts";
 import { changeLocalStorage } from "./storage-copies.ts";
 import { CdpInvalidParams } from "./domain.ts";
+import { setTargetOverride } from "./target-overrides.ts";
 
 // Every field Protocol.Network.Cookie requires is emitted, so the compiler checks the contract
 // instead of an assertion hiding a gap.
@@ -46,7 +47,7 @@ export const networkDomain = defineDomain("Network", {
     "Network.setUserAgentOverride": (ctx, req) => {
       const ua = typeof req.params?.userAgent === "string" ? req.params.userAgent : "";
       const resolved = resolveNetworkTarget(ctx, req.sessionId);
-      if (resolved) resolved.userAgentOverride = ua;
+      if (resolved) setTargetOverride(resolved, "userAgent", ctx.client.id, ua);
       return {};
     },
 
@@ -59,7 +60,7 @@ export const networkDomain = defineDomain("Network", {
         sanitized[k] = v;
       }
       const resolved = resolveNetworkTarget(ctx, req.sessionId);
-      if (resolved) resolved.extraHttpHeaders = sanitized;
+      if (resolved) setTargetOverride(resolved, "extraHttpHeaders", ctx.client.id, sanitized);
       return {};
     },
 

@@ -50,6 +50,7 @@ export const fetchDomain = defineDomain("Fetch", {
         resourceType: p.resourceType,
       }));
       st.emit = (params) => ctx.emit({ method: "Fetch.requestPaused", params, sessionId });
+      st.ownerClientId = ctx.client.id;
       return {};
     },
 

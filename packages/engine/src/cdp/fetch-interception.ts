@@ -65,6 +65,8 @@ interface SharedParking {
 export interface FetchInterceptionState {
   patterns: CompiledPattern[];
   emit: (params: Protocol.Fetch.RequestPausedEvent) => void;
+  // The client whose Fetch.enable installed `emit`; nobody answers its pauses once it leaves.
+  ownerClientId: string | null;
   parked: Map<string, ParkedRequest>;
   pendingEmits: Protocol.Fetch.RequestPausedEvent[];
   scope: InterceptScope;
@@ -110,6 +112,7 @@ export function ensureInterception(
     st = {
       patterns: [],
       emit: () => {},
+      ownerClientId: null,
       parked: new Map(),
       pendingEmits: [],
       scope,
@@ -201,11 +204,25 @@ export function endSessionInterception(connectionId: string, sessionId: string |
   const key = sessionKey(sessionId);
   const st = conn?.sessions.get(key);
   if (!conn || !st) return;
+  endInterception(conn, key, st);
+}
+
+function endInterception(conn: ConnectionInterception, key: string, st: FetchInterceptionState) {
   releaseAllParked(st);
   st.patterns = [];
   st.pendingEmits = [];
   st.emit = () => {};
+  st.ownerClientId = null;
   conn.sessions.delete(key);
+}
+
+/** Stops every interception `clientId` enabled, as Fetch.disable would. */
+export function disableInterceptionForClient(connectionId: string, clientId: string): void {
+  const conn = registry.get(connectionId);
+  if (!conn) return;
+  for (const [key, st] of Array.from(conn.sessions)) {
+    if (st.ownerClientId === clientId) endInterception(conn, key, st);
+  }
 }
 
 export function unregisterInterception(connectionId: string): void {

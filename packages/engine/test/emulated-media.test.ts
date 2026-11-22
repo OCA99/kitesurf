@@ -39,6 +39,7 @@ function setup() {
     sessions: new Set<string>(),
     pageScript: stub,
     emulatedMedia: "screen",
+    overrideWriters: {},
   } as unknown as TargetState;
   // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- only the fields dispatch reads.
   const ctx = {
