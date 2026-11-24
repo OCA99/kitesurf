@@ -19,6 +19,7 @@ import { localStorageOrigin } from "../state/local-storage.ts";
 import { changeLocalStorage } from "./storage-copies.ts";
 import { CdpInvalidParams } from "./domain.ts";
 import { setTargetOverride } from "./target-overrides.ts";
+import { registerExtraHeaders } from "./extra-headers-registry.ts";
 
 // Every field Protocol.Network.Cookie requires is emitted, so the compiler checks the contract
 // instead of an assertion hiding a gap.
@@ -175,6 +176,12 @@ export const storageDomain = defineDomain("Storage", {
     },
   },
 });
+
+/** Lets the target's loaded documents read its extra headers live; returns the target id. */
+export function liveExtraHeadersTarget(connectionId: string, t: TargetState): string {
+  registerExtraHeaders(connectionId, t.targetId, () => effectiveExtraHeaders(t));
+  return t.targetId;
+}
 
 export function effectiveExtraHeaders(t: TargetState): Record<string, string> {
   if (!t.userAgentOverride) return t.extraHttpHeaders;
