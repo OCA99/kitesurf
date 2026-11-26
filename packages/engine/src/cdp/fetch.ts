@@ -17,6 +17,7 @@ import {
   MAX_GLOB_PATTERN_CHARS,
   MAX_GLOB_PATTERNS,
   resolveParked,
+  takeOverInterception,
   type AttachOrder,
   type InterceptAction,
   type InterceptScope,
@@ -45,17 +46,22 @@ export const fetchDomain = defineDomain("Fetch", {
       const sessionId = req.sessionId;
       const { scope, attachOrder } = sessionPlacement(ctx, sessionId);
       const st = ensureInterception(ctx.connectionId, sessionId, scope, attachOrder);
+      takeOverInterception(st, ctx.client.id);
       st.patterns = active.map((p) => ({
         pattern: p.urlPattern ?? "*",
         resourceType: p.resourceType,
       }));
-      st.emit = (params) => ctx.emit({ method: "Fetch.requestPaused", params, sessionId });
-      st.ownerClientId = ctx.client.id;
+      // Only the owner hears its pauses, also for a Fetch.enable on the root session.
+      st.emit = (params) => ctx.emitToClient({ method: "Fetch.requestPaused", params, sessionId });
       return {};
     },
 
+    // Another client's Fetch.disable leaves the owner's interception running.
     "Fetch.disable": (ctx, req) => {
-      endSessionInterception(ctx.connectionId, req.sessionId);
+      const st = getInterception(ctx.connectionId, req.sessionId);
+      if (st?.ownerClientId === ctx.client.id) {
+        endSessionInterception(ctx.connectionId, req.sessionId);
+      }
       return {};
     },
 
@@ -135,7 +141,8 @@ function indexOfSession(sessions: ReadonlySet<string>, sessionId: string): numbe
   return -1;
 }
 
-// Only the session that paused a request can answer it; any other id is unknown to it.
+// Only the session that paused a request, and only the client that owns its interception, can
+// answer it; any other id is unknown to them.
 function resolveOrThrow(
   ctx: DispatchCtx,
   sessionId: string | undefined,
@@ -143,7 +150,7 @@ function resolveOrThrow(
   action: InterceptAction,
 ): void {
   const st = getInterception(ctx.connectionId, sessionId);
-  if (!st || !resolveParked(st, interceptionId, action)) {
+  if (!st || st.ownerClientId !== ctx.client.id || !resolveParked(st, interceptionId, action)) {
     throw new Error("Invalid InterceptionId.");
   }
 }

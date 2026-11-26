@@ -65,7 +65,7 @@ interface SharedParking {
 export interface FetchInterceptionState {
   patterns: CompiledPattern[];
   emit: (params: Protocol.Fetch.RequestPausedEvent) => void;
-  // The client whose Fetch.enable installed `emit`; nobody answers its pauses once it leaves.
+  // The client whose Fetch.enable installed `emit`. Only it resolves the pauses and disables.
   ownerClientId: string | null;
   parked: Map<string, ParkedRequest>;
   pendingEmits: Protocol.Fetch.RequestPausedEvent[];
@@ -216,7 +216,19 @@ function endInterception(conn: ConnectionInterception, key: string, st: FetchInt
   conn.sessions.delete(key);
 }
 
-/** Stops every interception `clientId` enabled, as Fetch.disable would. */
+/**
+ * Makes `clientId` the owner. Another client's paused requests continue unchanged, and the
+ * pauses it was not yet told of are dropped, so no client answers a pause it never saw.
+ */
+export function takeOverInterception(st: FetchInterceptionState, clientId: string): void {
+  if (st.ownerClientId !== null && st.ownerClientId !== clientId) {
+    releaseAllParked(st);
+    st.pendingEmits = [];
+  }
+  st.ownerClientId = clientId;
+}
+
+/** Stops every interception `clientId` owns, as Fetch.disable does. */
 export function disableInterceptionForClient(connectionId: string, clientId: string): void {
   const conn = registry.get(connectionId);
   if (!conn) return;
