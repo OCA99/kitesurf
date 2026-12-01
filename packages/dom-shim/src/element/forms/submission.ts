@@ -137,7 +137,7 @@ function appendInputEntries(
   const type = inputTypeOf(input);
   if (type === "checkbox" || type === "radio") {
     if (input.checked) entries.push([name, input.value]);
-  } else if (type === "submit" || type === "image" || type === "reset" || type === "button") {
+  } else if (type === "submit" || type === "reset" || type === "button") {
     if (input === submitter) {
       entries.push([name, input.value]);
       if (type === "submit") appendDirnameEntry(entries, input);
@@ -281,7 +281,19 @@ function collectFormEntries(
     )
       continue;
     const name = el.getAttribute("name");
-    if (typeof name !== "string" || !name || isDisabledInFormContext(el)) continue;
+    if (isDisabledInFormContext(el)) continue;
+    // An image submitter contributes name.x and name.y at its selected coordinate, or bare x
+    // and y with no name, and comes before the empty-name skip; HTML "Constructing the entry
+    // list". No click coordinate reaches this code, so both entries carry the initial 0.
+    if (isHtmlTag(el, "input") && inputTypeOf(el) === "image") {
+      if (el === submitter) {
+        const prefix = typeof name === "string" && name ? name + "." : "";
+        entries.push([prefix + "x", "0"]);
+        entries.push([prefix + "y", "0"]);
+      }
+      continue;
+    }
+    if (typeof name !== "string" || !name) continue;
     if (isHtmlTag(el, "input")) {
       appendInputEntries(entries, name, el, submitter, encoding);
       continue;
