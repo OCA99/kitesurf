@@ -95,6 +95,7 @@ All plumbing git invocations run with `GIT_CONFIG_GLOBAL=/dev/null` /
 | `vello_cpu`                  | `0.5.0`        | `linebender/vello`, path `vello_cpu/`                     | registry tarball |
 | `ratatui-image`              | `8.1.1`        | `benjajaja/ratatui-image`                                 | registry tarball |
 | `jpeg-encoder`               | `0.7.0`        | `vstroebel/jpeg-encoder`                                  | registry tarball |
+| `html5ever`                  | `0.40.1`       | `servo/html5ever`, path `html5ever/`                      | registry tarball |
 | `wasm-bindgen`               | `0.2.130`      | `wasm-bindgen/wasm-bindgen`                               | registry tarball |
 | `wasm-bindgen-macro-support` | `0.2.130`      | `wasm-bindgen/wasm-bindgen`, path `crates/macro-support/` | registry tarball |
 | `wasm-bindgen-cli-support`   | `0.2.130`      | `wasm-bindgen/wasm-bindgen`, path `crates/cli-support/`   | registry tarball |
@@ -197,6 +198,10 @@ One-line orientation (see each series' patches for the full why):
 - **vello_common** — consecutive fills of one gradient share one colour
   lookup table, so the thousands of tiles blitz-paint draws for a
   repeating gradient do not each allocate their own.
+- **html5ever** — safe `wasm32 +simd128` data-state scanner, cursor-based
+  whole-tag/entity fast path in `states::Data`, zero-copy `FastTreeSink` hooks,
+  and deferred formatting-element attribute cloning, speeding up full DOM
+  parsing (`DomHandle.newUtf8`) and `innerHTML` without changing DOM output.
 - **wasm-bindgen / wasm-bindgen-macro-support / wasm-bindgen-cli-support /
   js-sys** — three upstream-bound changes, each split by crate: a sync
   `&self` or `&mut self` export may return `&[T]` or `&str` borrowed from
