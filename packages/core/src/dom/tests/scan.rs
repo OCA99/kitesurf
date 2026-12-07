@@ -1550,3 +1550,32 @@ fn deferred_formatting_element_reconstruction_and_adoption_preserve_attrs() {
         assert_eq!(dom.inner_html(body), expected_body_inner, "{input}");
     }
 }
+
+#[test]
+fn simd_from_utf8_lossy_replaces_invalid_bytes_in_every_stride_lane() {
+    for lane in 0..4usize {
+        let mut bytes = vec![b'a'; 64];
+        bytes[lane * 16 + 7] = 0xFF;
+        let text = crate::simd_from_utf8_lossy(&bytes);
+        assert_eq!(
+            text.chars().filter(|&c| c == '\u{FFFD}').count(),
+            1,
+            "lane {lane}: {text:?}"
+        );
+    }
+    // Negative control: a valid 4-byte char at the same offsets survives unchanged.
+    for lane in 0..4usize {
+        let mut bytes = vec![b'a'; 64];
+        let at = lane * 16 + 6;
+        bytes[at..at + 4].copy_from_slice("😀".as_bytes());
+        let expected = std::str::from_utf8(&bytes).expect("valid UTF-8");
+        let text = crate::simd_from_utf8_lossy(&bytes);
+        assert_eq!(text, expected, "lane {lane}");
+    }
+    // A char straddling the 64-byte stride stays whole through the continuation-byte extension.
+    let mut straddling = vec![b'a'; 80];
+    straddling[62..66].copy_from_slice("😀".as_bytes());
+    let expected = std::str::from_utf8(&straddling).expect("valid UTF-8");
+    let text = crate::simd_from_utf8_lossy(&straddling);
+    assert_eq!(text, expected);
+}
