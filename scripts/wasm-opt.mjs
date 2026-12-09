@@ -8,11 +8,11 @@ import { writeFileSync, mkdirSync, rmSync, existsSync, readFileSync } from "node
 import { resolve } from "node:path";
 import { homedir } from "node:os";
 
-export const BINARYEN_VERSION = "125";
+export const BINARYEN_VERSION = "133";
 
 // sha256 of the exact release tarball, identical to the MODULE.bazel pin for
 // the same artifact. Transport security is not artifact identity.
-export const BINARYEN_SHA256 = "7c3bc16599c8274a04d34a504fe4be2047884f900e0e2da2f6fb9cd667183be4";
+export const BINARYEN_SHA256 = "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489";
 
 /** @param {string} file @returns {string} */
 export function sha256File(file) {
@@ -26,7 +26,7 @@ export function getWasmOpt() {
   if (process.env.WASM_OPT_BIN) return process.env.WASM_OPT_BIN;
   const bundled = resolve(
     process.env.HOME || "",
-    ".cache/worker-build/wasm-opt-x86_64-linux-125/bin/wasm-opt",
+    `.cache/worker-build/wasm-opt-x86_64-linux-${BINARYEN_VERSION}/bin/wasm-opt`,
   );
   if (existsSync(bundled)) return bundled;
   try {

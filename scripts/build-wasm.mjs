@@ -84,6 +84,7 @@ function shouldRebuild() {
     resolve(dirname(SELF), "get-wasm-bindgen.mjs"),
     resolve(ROOT, "scripts/wasm-bindgen/Cargo.toml"),
     resolve(ROOT, "scripts/wasm-bindgen/src/main.rs"),
+    resolve(dirname(SELF), "wasm-opt.mjs"),
   ];
   function walkPatches(dir) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -147,7 +148,9 @@ if (!postprocessWasm) {
 const wasmBindgen = postprocessWasm ? resolve(process.env.WASM_BINDGEN_BIN) : getWasmBindgen();
 console.log(`[build-wasm] using wasm-bindgen ${WASM_BINDGEN_VERSION} at ${wasmBindgen}`);
 
-const cargoCmd = "cargo build --release --target wasm32-unknown-unknown --lib";
+// packages/core/Cargo.toml declares both cdylib and rlib (for host tests),
+// which causes `cargo build` to silently skip `[profile.release] lto = true`.
+const cargoCmd = "cargo rustc --release --target wasm32-unknown-unknown --lib --crate-type cdylib";
 if (!postprocessWasm) {
   console.log(`[build-wasm] ${cargoCmd}`);
   execSync(cargoCmd, {
@@ -160,7 +163,7 @@ if (!postprocessWasm) {
 const cargoWasm =
   postprocessWasm ?? resolve(CORE_DIR, "target/wasm32-unknown-unknown/release/kitesurf_core.wasm");
 if (!existsSync(cargoWasm)) {
-  console.error(`[build-wasm] expected ${cargoWasm} after cargo build`);
+  console.error(`[build-wasm] expected ${cargoWasm} after cargo rustc`);
   process.exit(1);
 }
 mkdirSync(PKG_DIR, { recursive: true });

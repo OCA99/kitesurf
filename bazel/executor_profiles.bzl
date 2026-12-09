@@ -1,10 +1,11 @@
 """Root-module configuration for optional generic execution properties."""
 
-_PROFILES = ["rust", "e2e", "wpt", "pw", "pptr"]
+_PROFILES = ["rust", "rust_lto", "e2e", "wpt", "pw", "pptr"]
 
 def _profile_repository_impl(rctx):
     profiles = {
         "rust": rctx.attr.rust,
+        "rust_lto": rctx.attr.rust_lto,
         "e2e": rctx.attr.e2e,
         "wpt": rctx.attr.wpt,
         "pw": rctx.attr.pw,
@@ -45,6 +46,7 @@ def _executor_profiles_impl(mctx):
     _profile_repository(
         name = "kitesurf_executor_profiles",
         rust = profiles["rust"],
+        rust_lto = profiles["rust_lto"],
         e2e = profiles["e2e"],
         wpt = profiles["wpt"],
         pw = profiles["pw"],

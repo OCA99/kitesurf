@@ -3,6 +3,7 @@
 load("@kitesurf_executor_profiles//:defs.bzl", "EXECUTORS")
 
 RUST = EXECUTORS["rust"]
+RUST_LTO = EXECUTORS["rust_lto"] or RUST
 E2E = EXECUTORS["e2e"]
 WPT = EXECUTORS["wpt"]
 PW = EXECUTORS["pw"]
