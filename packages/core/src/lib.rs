@@ -805,16 +805,18 @@ pub struct DomHandle {
     /// Animation clock of the last resolve. An animating page skips a resolve when the clock has
     /// not advanced.
     last_resolve_now: Cell<f64>,
-    /// Bumped by every resolve that succeeded (a panicked one leaves it), so a size
-    /// poll can tell "nothing relaid out since I looked" without re-reading geometry.
+    /// Bumped by every resolve that can change geometry or overflow, so caches and size
+    /// polls can tell "nothing relaid out since I looked" without re-reading geometry.
     layout_epoch: Cell<u32>,
+    /// Bumped only when box construction (`position`) or `background-attachment: fixed` changes.
+    pinned_candidates_epoch: Cell<u32>,
     /// Cached `(layout_epoch, scale_bits, scroll_width, scroll_height)` for the root element so
     /// scroll ticks do not re-walk the DOM tree while layout is unchanged.
     root_scroll_excess: Cell<Option<(u32, u64, f32, f32)>>,
     /// Cached pinned rects keyed on `(layout_epoch, scroll_x_bits, scroll_y_bits)`.
     pinned_rects_cache: RefCell<Option<PinnedRectsCacheEntry>>,
-    /// Pinned candidates per `layout_epoch`: `None` when a node has a fixed background, so a
-    /// scroll cannot be shifted at all. Scroll leaves it valid; only the epoch invalidates it.
+    /// Pinned candidates per `pinned_candidates_epoch`: `None` when a node has a fixed
+    /// background, so a scroll cannot be shifted at all.
     pinned_candidates_cache: RefCell<Option<PinnedCandidatesCacheEntry>>,
     /// Resolves run so far: `[mutation-driven, animation-only]`. An animation-only resolve
     /// re-cascades every running animation with nothing else to show for it. Reported through
@@ -842,6 +844,10 @@ pub struct DomHandle {
     layout_mode: Cell<LayoutMode>,
     /// `position: sticky` nodes found by the last layout.
     sticky_nodes: RefCell<Vec<NodeId>>,
+    /// True once `sticky_nodes` has been collected after layout; only CONSTRUCT damage rescans.
+    sticky_collected: Cell<bool>,
+    /// True when `set_page_scroll` deferred sticky pin updates while layout was dirty.
+    sticky_scroll_dirty: Cell<bool>,
     /// Sticky nodes from the previous layout, so a node that stops being sticky has its pin
     /// offset cleared.
     pinned_nodes: RefCell<Vec<NodeId>>,
@@ -1041,6 +1047,7 @@ impl DomHandle {
             animating: Cell::new(false),
             last_resolve_now: Cell::new(f64::NEG_INFINITY),
             layout_epoch: Cell::new(0),
+            pinned_candidates_epoch: Cell::new(0),
             root_scroll_excess: Cell::new(None),
             pinned_rects_cache: RefCell::new(None),
             pinned_candidates_cache: RefCell::new(None),
@@ -1054,6 +1061,8 @@ impl DomHandle {
             animation_events_requested: Cell::new(false),
             waapi: RefCell::new(style::waapi::Waapi::default()),
             sticky_nodes: RefCell::new(Vec::new()),
+            sticky_collected: Cell::new(false),
+            sticky_scroll_dirty: Cell::new(false),
             pinned_nodes: RefCell::new(Vec::new()),
             page_scroll: Cell::new(Default::default()),
             sticky_insets: RefCell::new(HashMap::new()),
@@ -1385,6 +1394,30 @@ impl DomHandle {
                 &mut events,
                 |opaque| node_handles.external_for_live_opaque(doc.as_ref(), opaque),
             );
+            struct ResolveOutcome {
+                animating: bool,
+                laid_out: bool,
+                damage: ::style::selector_parser::RestyleDamage,
+                layout_changed: bool,
+                had_construct_damage: bool,
+                bg_attachment_changed: bool,
+            }
+            let (damage, layout_changed, had_construct_damage, bg_attachment_changed) = if laid_out
+            {
+                let doc_ref = doc.as_ref();
+                let damage = doc_ref.last_resolve_damage();
+                let layout_changed = doc_ref.last_resolve_layout_changed();
+                let construct = doc_ref.last_resolve_had_construct_damage();
+                let bg_att = doc.as_mut().take_background_attachment_changed();
+                (damage, layout_changed, construct, bg_att)
+            } else {
+                (
+                    ::style::selector_parser::RestyleDamage::empty(),
+                    false,
+                    false,
+                    false,
+                )
+            };
             let mut animation_states = self.animation_states.borrow_mut();
             if self.animation_events_requested.get() {
                 let mut animation_events = self.animation_events.borrow_mut();
@@ -1393,6 +1426,7 @@ impl DomHandle {
                     now,
                     &mut animation_states,
                     true,
+                    had_construct_damage || !laid_out,
                     &mut animation_events,
                     |opaque| node_handles.external_for_live_opaque(doc.as_ref(), opaque),
                 );
@@ -1403,30 +1437,66 @@ impl DomHandle {
                     now,
                     &mut animation_states,
                     false,
+                    false,
                     &mut discard,
                     |opaque| node_handles.external_for_live_opaque(doc.as_ref(), opaque),
                 );
             }
-            (animating, laid_out)
+            ResolveOutcome {
+                animating,
+                laid_out,
+                damage,
+                layout_changed,
+                had_construct_damage,
+                bg_attachment_changed,
+            }
         }));
         drop(doc);
         match result {
             // A style-only flush keeps layout dirty for the next geometry read or paint.
-            Ok((animating, false)) => {
+            Ok(outcome) if !outcome.laid_out => {
                 #[cfg(test)]
                 self.style_passes.set(self.style_passes.get() + 1);
                 self.layout_dirty.style.set(false);
-                self.animating.set(animating);
+                self.animating.set(outcome.animating);
                 self.last_resolve_now.set(now);
             }
-            // A full resolve clears both flags and advances the epoch geometry polls compare.
-            Ok((animating, true)) => {
+            // A full resolve clears both flags and advances the epoch only when geometry,
+            // overflow, or box construction could have changed.
+            Ok(outcome) => {
                 self.layout_dirty.set(false);
-                self.animating.set(animating);
+                self.animating.set(outcome.animating);
                 self.last_resolve_now.set(now);
-                self.layout_epoch
-                    .set(self.layout_epoch.get().wrapping_add(1));
-                self.apply_sticky(true);
+                let repaint_bits = ::style::selector_parser::RestyleDamage::REPAINT.bits();
+                let has_non_repaint = (outcome.damage.bits() & !repaint_bits) != 0;
+                let initial_resolve = self.layout_epoch.get() == 0;
+                if initial_resolve || outcome.had_construct_damage || outcome.bg_attachment_changed
+                {
+                    self.pinned_candidates_epoch
+                        .set(self.pinned_candidates_epoch.get().wrapping_add(1));
+                }
+                if initial_resolve || outcome.layout_changed || has_non_repaint {
+                    self.layout_epoch
+                        .set(self.layout_epoch.get().wrapping_add(1));
+                } else if !outcome.damage.is_empty() || outcome.bg_attachment_changed {
+                    // Paint-only resolves keep layout_epoch warm so scroll excess survives
+                    // spinners; refresh pinned ink rects for outline/box-shadow/filter edits.
+                    if let Ok(mut cache) = self.pinned_rects_cache.try_borrow_mut() {
+                        *cache = None;
+                        drop(cache);
+                    }
+                }
+                let sticky_mode = if !self.sticky_collected.get() || outcome.had_construct_damage {
+                    crate::layout::scroll::StickyResolve::RescanAndApply
+                } else if outcome.layout_changed
+                    || has_non_repaint
+                    || self.sticky_scroll_dirty.get()
+                {
+                    crate::layout::scroll::StickyResolve::ApplyOnly
+                } else {
+                    crate::layout::scroll::StickyResolve::Skip
+                };
+                self.apply_sticky_after_resolve(sticky_mode);
             }
             Err(_) => {
                 self.cascade_panicked.set(true);

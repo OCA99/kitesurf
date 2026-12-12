@@ -111,6 +111,7 @@ fn live_animations(
     now: f64,
     prev: &AnimationStates,
     need_ranks: bool,
+    has_construct_damage: bool,
     mut external_node_id: impl FnMut(usize) -> Option<u32>,
 ) -> (
     HashMap<AnimationKey, TrackedAnimation>,
@@ -118,17 +119,30 @@ fn live_animations(
 ) {
     let sets = doc.animations().sets.read();
     let mut live = HashMap::new();
-    let ranks = if need_ranks {
+    let mut known_ranks: HashMap<usize, usize> = HashMap::new();
+    let mut ranks = HashMap::new();
+    if need_ranks {
         let mut needed: HashSet<usize> = sets
             .keys()
             .filter(|key| key.pseudo_element.is_none())
             .map(|key| key.node.id())
             .collect();
         needed.extend(prev.keys().map(|key| key.0));
-        tree_ranks(doc, &needed)
-    } else {
-        HashMap::new()
-    };
+        if needed.len() > 1 {
+            for (key, tracked) in prev {
+                if tracked.rank != usize::MAX {
+                    known_ranks.entry(key.0).or_insert(tracked.rank);
+                }
+            }
+            // Walk the flat tree only when 2+ nodes animate and either construct damage may have
+            // reordered the DOM or a tracked node does not yet have a cached document-order rank.
+            let needs_walk =
+                has_construct_damage || needed.iter().any(|node| !known_ranks.contains_key(node));
+            if needs_walk {
+                ranks = tree_ranks(doc, &needed);
+            }
+        }
+    }
 
     for (key, set) in sets.iter() {
         if key.pseudo_element.is_some() {
@@ -167,19 +181,19 @@ fn live_animations(
                 Phase::Pending
             };
             let animation_key = (node_id, animation.name.clone(), occurrence);
+            let cached_rank = prev
+                .get(&animation_key)
+                .map(|tracked| tracked.rank)
+                .filter(|&rank| rank != usize::MAX)
+                .or_else(|| known_ranks.get(&node_id).copied())
+                .unwrap_or(usize::MAX);
             live.insert(
                 animation_key,
                 TrackedAnimation {
                     node_id: external_node_id,
                     name: animation.name.to_string(),
                     position,
-                    rank: if need_ranks {
-                        ranks.get(&node_id).copied().unwrap_or(usize::MAX)
-                    } else {
-                        prev.get(&(node_id, animation.name.clone(), occurrence))
-                            .map(|tracked| tracked.rank)
-                            .unwrap_or(usize::MAX)
-                    },
+                    rank: ranks.get(&node_id).copied().unwrap_or(cached_rank),
                     start_time,
                     delay: animation.delay,
                     duration: animation.duration,
@@ -322,10 +336,18 @@ pub(crate) fn collect_animation_events(
     now: f64,
     prev: &mut AnimationStates,
     need_ranks: bool,
+    has_construct_damage: bool,
     out: &mut Vec<AnimationEvent>,
     external_node_id: impl FnMut(usize) -> Option<u32>,
 ) {
-    let (live, ranks) = live_animations(doc, now, prev, need_ranks, external_node_id);
+    let (live, ranks) = live_animations(
+        doc,
+        now,
+        prev,
+        need_ranks,
+        has_construct_damage,
+        external_node_id,
+    );
     let mut next = HashMap::with_capacity(live.len());
     let mut ordered: Vec<(EventOrder, AnimationEvent)> = Vec::new();
 

@@ -720,19 +720,20 @@ impl DomHandle {
             drop(cache);
         }
         let doc = self.doc.try_borrow().ok()?;
-        // Candidates outlive scroll offsets: only a new layout epoch can change `position`
-        // or `background-attachment`. A panicked scan stays uncached.
+        // Candidates outlive scroll offsets and transform/relayout ticks: only box construction
+        // (`position`) or `background-attachment: fixed` changes advance `pinned_candidates_epoch`.
+        let candidates_epoch = self.pinned_candidates_epoch.get();
         let cached = if let Ok(cache) = self.pinned_candidates_cache.try_borrow() {
             let hit = cache
                 .as_ref()
-                .filter(|(key, _)| *key == epoch)
+                .filter(|(key, _)| *key == candidates_epoch)
                 .map(|(_, candidates)| candidates.clone());
             drop(cache);
             hit
         } else {
             None
         };
-        let candidates = cached.or_else(|| self.scan_pinned_candidates(epoch, &doc));
+        let candidates = cached.or_else(|| self.scan_pinned_candidates(candidates_epoch, &doc));
         let computed = match candidates {
             None | Some(None) => None,
             Some(Some(ids)) if ids.is_empty() => Some(Vec::new()),

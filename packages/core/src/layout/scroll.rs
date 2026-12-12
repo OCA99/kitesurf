@@ -361,9 +361,28 @@ pub(crate) struct ScrollOffset {
     pub(crate) y: f64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StickyResolve {
+    Skip,
+    ApplyOnly,
+    RescanAndApply,
+}
+
 #[wasm_bindgen]
 impl DomHandle {
-    pub(crate) fn apply_sticky(&self, after_layout: bool) {
+    pub(crate) fn apply_sticky_after_resolve(&self, mode: StickyResolve) {
+        let rescan_sticky = match mode {
+            StickyResolve::Skip => return,
+            StickyResolve::ApplyOnly => false,
+            StickyResolve::RescanAndApply => true,
+        };
+        if !rescan_sticky {
+            let empty = self.sticky_nodes.try_borrow().is_ok_and(|n| n.is_empty());
+            if empty {
+                self.sticky_scroll_dirty.set(false);
+                return;
+            }
+        }
         let mut nodes = match self.sticky_nodes.try_borrow_mut() {
             Ok(n) => n,
             Err(_) => return,
@@ -376,13 +395,14 @@ impl DomHandle {
             Ok(i) => i,
             Err(_) => return,
         };
-        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            if after_layout {
+        let applied = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            if rescan_sticky {
                 *nodes = crate::layout::sticky::collect_sticky_nodes(doc.as_ref());
                 if let Ok(mut previous) = self.pinned_nodes.try_borrow_mut() {
                     crate::layout::sticky::reset_departed_pins(doc.as_mut(), &mut previous, &nodes);
                 }
                 insets.retain(|id, _| nodes.contains(id));
+                self.sticky_collected.set(true);
             }
             if nodes.is_empty() {
                 return;
@@ -393,13 +413,19 @@ impl DomHandle {
                 self.page_scroll.get(),
                 &mut insets,
             );
-            // Sticky pin offsets shift final_layout().location without bumping layout_epoch.
-            self.root_scroll_excess.set(None);
+            // Sticky pin offsets move pinned elements without bumping layout_epoch; refresh
+            // pinned ink rects while keeping static root_scroll_excess cached.
             if let Ok(mut cache) = self.pinned_rects_cache.try_borrow_mut() {
                 *cache = None;
                 drop(cache);
             }
         }));
+        if applied.is_ok() {
+            self.sticky_scroll_dirty.set(false);
+        }
+        drop(insets);
+        drop(doc);
+        drop(nodes);
     }
 
     pub(crate) fn sticky_resolved_insets(&self, id: NodeId) -> Option<[Option<f32>; 4]> {
@@ -444,7 +470,9 @@ impl DomHandle {
             doc.as_mut().set_viewport_scroll(blitz_dom::Point { x, y });
         }
         if !self.layout_dirty.get() {
-            self.apply_sticky(false);
+            self.apply_sticky_after_resolve(StickyResolve::ApplyOnly);
+        } else {
+            self.sticky_scroll_dirty.set(true);
         }
     }
 
@@ -663,7 +691,7 @@ impl DomHandle {
         let offset = result.unwrap_or(None);
         drop(doc);
         if offset.is_some() {
-            self.apply_sticky(false);
+            self.apply_sticky_after_resolve(StickyResolve::ApplyOnly);
         }
         offset
     }
@@ -684,7 +712,7 @@ impl DomHandle {
         drop(doc);
         let scrolled = res.unwrap_or(false);
         if scrolled {
-            self.apply_sticky(false);
+            self.apply_sticky_after_resolve(StickyResolve::ApplyOnly);
         }
         scrolled
     }

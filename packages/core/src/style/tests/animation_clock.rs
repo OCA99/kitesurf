@@ -912,3 +912,39 @@ fn listener_registration_refreshes_cancellation_tree_order() {
         "cancels follow CSS tree order (B before A), not creation order"
     );
 }
+
+#[test]
+fn renaming_an_animation_keeps_document_order_against_other_nodes() {
+    let html = r#"<!DOCTYPE html>
+<html><head><style>
+@keyframes a { from { opacity: 0 } to { opacity: 1 } }
+@keyframes b { from { opacity: 0 } to { opacity: 1 } }
+@keyframes c { from { opacity: 0 } to { opacity: 1 } }
+#first { animation: 5s linear infinite a }
+#second { animation: 20ms linear 1 b }
+</style></head><body><div id="first">x</div><div id="second">y</div></body></html>"#;
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_animation_events_requested(true);
+    dom.resolve_layout();
+    let first = dom.query_selector("#first").unwrap() as u32;
+    let second = dom.query_selector("#second").unwrap() as u32;
+    drain_animation_events(&dom);
+
+    sleep_ms(60);
+    assert!(dom.set_attribute(first, "style", "animation: 5s linear infinite c"));
+    dom.resolve_layout();
+
+    let drained = drain_animation_events(&dom);
+    let events: Vec<(u32, &str, &str)> = drained
+        .iter()
+        .map(|e| (e.node_id, e.kind, e.animation_name.as_str()))
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            (first, "animationcancel", "a"),
+            (first, "animationstart", "c"),
+            (second, "animationend", "b"),
+        ],
+    );
+}
