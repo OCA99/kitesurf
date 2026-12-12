@@ -37,6 +37,19 @@ fn discover_pending_images_drains_data_uri_backgrounds() {
         pending, 0,
         "data: bg-image still pending after discovery — the JS drain would stall its full cap"
     );
+    assert_eq!(
+        dom.resolve_counts()[0],
+        1,
+        "data:image background must not trigger a second full layout resolve"
+    );
+    dom.pump_resource_messages();
+    dom.prepare_for_paint(1280, 720);
+    dom.resolve_layout();
+    assert_eq!(
+        dom.resolve_counts()[0],
+        1,
+        "empty pump_resource_messages + clean prepare_for_paint must not re-resolve layout"
+    );
 }
 
 #[test]
@@ -147,5 +160,35 @@ fn backgrounds_without_a_url_keep_no_image_storage() {
     assert!(
         after_removal.is_empty(),
         "a removed image kept its slot: {after_removal}"
+    );
+}
+
+#[test]
+fn pump_resource_messages_dirties_layout_only_when_messages_arrive() {
+    let dom = DomHandle::new(
+        "<!DOCTYPE html><html><head></head><body><p id=\"p\">x</p></body></html>",
+        "https://test.example/",
+    );
+    dom.resolve_layout();
+    assert_eq!(dom.resolve_counts()[0], 1);
+
+    let head = dom.query_selector("head").unwrap() as u32;
+    let link = dom.create_element("link");
+    assert!(dom.set_attribute(link, "rel", "stylesheet"));
+    assert!(dom.set_attribute(link, "href", "data:text/css,p{color:rgb(7,8,9)}"));
+    assert!(dom.append_child_node(head, link));
+    dom.layout_dirty.set(false);
+
+    dom.pump_resource_messages();
+    dom.resolve_layout();
+    assert_eq!(
+        dom.resolve_counts()[0],
+        2,
+        "drained resource message must mark layout dirty"
+    );
+    let p = dom.query_selector("#p").unwrap() as u32;
+    assert_eq!(
+        dom.computed_style_value(p, "color").as_deref(),
+        Some("rgb(7, 8, 9)")
     );
 }

@@ -154,13 +154,23 @@ export function geometryDom(): DomHandle | null {
   return dom;
 }
 
-/** Restyles, which starts fetching the web fonts the styles use, without laying out. */
-export function discoverFontFaces(): void {
+function withGeometryDom(fn: (dom: NonNullable<ReturnType<typeof geometryDom>>) => void): void {
   try {
-    ensurePaintDom()?.flushStyles();
+    const dom = geometryDom();
+    if (dom) fn(dom);
   } catch {
     invalidatePaintDom();
   }
+}
+
+/** Restyles, which starts fetching the web fonts the styles use, without laying out. */
+export function discoverFontFaces(): void {
+  withGeometryDom((dom) => dom.flushStyles());
+}
+
+/** Resolves initial style and layout (starting font/CSS-image fetches) without changing mode. */
+export function resolveInitialLayout(): void {
+  withGeometryDom((dom) => dom.discoverPendingImages());
 }
 
 /** `document.fonts.load(font, text)`: fetch the pending faces matching the request. */
@@ -231,11 +241,17 @@ export function setScrollOffset(
   cellW = 0,
   cellH = 0,
 ): { x: number; y: number } {
-  const size = documentScrollSize();
-  const maxY = Math.max(0, size.height - state.paintViewportH);
-  const maxX = Math.max(0, size.width - state.paintViewportW);
-  let nextX = Math.max(0, Math.min(maxX, Math.floor(Number(x) || 0)));
-  let nextY = Math.max(0, Math.min(maxY, Math.floor(Number(y) || 0)));
+  const rawX = Math.floor(Number(x) || 0);
+  const rawY = Math.floor(Number(y) || 0);
+  let nextX = 0;
+  let nextY = 0;
+  if (rawX > 0 || rawY > 0) {
+    const size = documentScrollSize();
+    const maxY = Math.max(0, size.height - state.paintViewportH);
+    const maxX = Math.max(0, size.width - state.paintViewportW);
+    nextX = Math.max(0, Math.min(maxX, rawX));
+    nextY = Math.max(0, Math.min(maxY, rawY));
+  }
   if (cellW > 0) nextX = state.scrollX + Math.trunc((nextX - state.scrollX) / cellW) * cellW;
   if (cellH > 0) nextY = state.scrollY + Math.trunc((nextY - state.scrollY) / cellH) * cellH;
   if (nextX !== state.scrollX || nextY !== state.scrollY) {

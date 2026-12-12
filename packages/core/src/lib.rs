@@ -839,6 +839,10 @@ pub struct DomHandle {
     template_contents: RefCell<crate::dom::tree::TemplateContents>,
     /// Queues the document's resource fetches for the host and receives their results.
     net_provider: Arc<crate::resources::net::KitesurfNetProvider>,
+    /// Set by `ShellProvider::request_redraw` whenever blitz queues a message or redraw.
+    pending_redraw: Arc<AtomicBool>,
+    /// Set when a Stylo cascade panics so `prepare_for_paint` sweeps unstyled nodes once.
+    cascade_panicked: Cell<bool>,
     /// Backing surfaces for the page's `<canvas>` 2D contexts.
     canvas2d: RefCell<paint::canvas2d::CanvasRegistry>,
     // Resources referenced by recorded scenes, kept so the renderer can fetch the ones it lacks
@@ -859,6 +863,16 @@ pub struct DomHandle {
     staged_scene: RefCell<Vec<u8>>,
     /// Shares blitz's single damage summary between screencast and other readers.
     damage_fanout: RefCell<DamageFanout>,
+}
+
+// Pairs with blitz-dom's net/iframe ResourceLoad and NavigateIframe sends, which call
+// `request_redraw` after enqueuing; PendingFontFaces is drained on the next handle_messages.
+struct RedrawTrackingShellProvider(Arc<AtomicBool>);
+
+impl blitz_traits::shell::ShellProvider for RedrawTrackingShellProvider {
+    fn request_redraw(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 // wasm-bindgen requires this marker for exported receivers. The handle is
@@ -918,6 +932,9 @@ impl DomHandle {
         crate::style::cssom::init_style_prefs();
         use blitz_traits::shell::Viewport;
         let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
+        let pending_redraw = Arc::new(AtomicBool::new(false));
+        let shell_provider: Arc<dyn blitz_traits::shell::ShellProvider> =
+            Arc::new(RedrawTrackingShellProvider(pending_redraw.clone()));
 
         let resolved_base = match url::Url::parse(base_url) {
             Ok(u) if !u.cannot_be_a_base() => base_url.to_string(),
@@ -927,6 +944,7 @@ impl DomHandle {
         let config = DocumentConfig {
             base_url: Some(resolved_base.clone()),
             net_provider: Some(net_provider.clone()),
+            shell_provider: Some(shell_provider),
             viewport: Some(Viewport::new(
                 viewport_w.max(1),
                 viewport_h.max(1),
@@ -1021,6 +1039,8 @@ impl DomHandle {
             template_contents: RefCell::new(HashMap::new()),
             layout_mode: Cell::new(LayoutMode::Full),
             net_provider,
+            pending_redraw,
+            cascade_panicked: Cell::new(false),
             canvas2d: RefCell::new(paint::canvas2d::CanvasRegistry::default()),
             rbi_glyph_cache: RefCell::new(HashMap::new()),
             rbi_glyph_seen: RefCell::new(Default::default()),
@@ -1203,33 +1223,30 @@ impl DomHandle {
         use blitz_traits::shell::Viewport;
         let _ks_span = tracing::info_span!("wasm.prepare_for_paint", width, height).entered();
 
-        {
-            let mut doc = match self.doc.try_borrow_mut() {
-                Ok(d) => d,
-                Err(_) => return 0,
-            };
-            let current = doc.as_ref().viewport();
-            if current.window_size != (width, height) || current.scale_f64() != 1.0 {
-                doc.as_mut().set_viewport(Viewport::new(
-                    width,
-                    height,
-                    1.0,
-                    emulated_color_scheme(),
-                ));
-            }
-        }
-        self.layout_dirty.set(true);
-
-        let prev = self.layout_mode.get();
-        if prev != LayoutMode::Full {
-            self.layout_mode.set(LayoutMode::Full);
-        }
-
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return 0,
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return 0;
         };
-        clear_unstyled_cascade(&mut doc)
+        let mut changed = false;
+        let current = doc.as_ref().viewport();
+        if current.window_size != (width, height) || current.scale_f64() != 1.0 {
+            doc.as_mut()
+                .set_viewport(Viewport::new(width, height, 1.0, emulated_color_scheme()));
+            changed = true;
+        }
+        if self.layout_mode.get() != LayoutMode::Full {
+            self.layout_mode.set(LayoutMode::Full);
+            changed = true;
+        }
+        let cleared = if self.cascade_panicked.replace(false) {
+            clear_unstyled_cascade(&mut doc)
+        } else {
+            0
+        };
+        drop(doc);
+        if changed || cleared > 0 {
+            self.layout_dirty.set(true);
+        }
+        cleared
     }
 
     fn flush_slot_assignments(&self) {
@@ -1239,20 +1256,32 @@ impl DomHandle {
     }
 
     fn resolve_until_images_settle(&self) {
-        let count_pending = || match self.doc.try_borrow() {
-            Ok(d) => d.as_ref().pending_images_count(),
-            Err(_) => 0,
-        };
         const MAX_RESOURCE_SETTLE_PASSES: usize = 3;
-        let mut prev_pending = count_pending();
         for _ in 0..MAX_RESOURCE_SETTLE_PASSES {
+            self.net_provider.take_sync_layout_resource_delivered();
             self.ensure_layout();
-            let pending = count_pending();
-            if pending == 0 || pending == prev_pending {
+            if let Ok(mut d) = self.doc.try_borrow_mut() {
+                // Drain synchronous data: URI responses dispatched during resolve;
+                // only non-Image resources (stylesheets, fonts) can alter layout.
+                self.drain_document_messages(d.as_mut());
+            }
+            if !self.net_provider.take_sync_layout_resource_delivered() {
                 break;
             }
-            prev_pending = pending;
             self.layout_dirty.set(true);
+        }
+    }
+
+    /// Clear the redraw flag and drain blitz's document message queue as one atomic step.
+    pub(crate) fn drain_document_messages(&self, doc: &mut blitz_dom::BaseDocument) {
+        self.pending_redraw.store(false, Ordering::Relaxed);
+        doc.handle_messages();
+    }
+
+    /// Ensure layout for geometry/paint reads without ticking animation-only work when clean.
+    pub(crate) fn ensure_layout_for_read(&self) {
+        if self.layout_dirty.get() {
+            self.ensure_layout();
         }
     }
 
@@ -1302,11 +1331,14 @@ impl DomHandle {
                 let mut waapi = self.waapi.borrow_mut();
                 !waapi.is_empty() && waapi.sample(doc.as_mut(), now * 1000.0)
             };
+            // blitz's resolve_style and resolve both call handle_messages() at entry.
+            self.pending_redraw.store(false, Ordering::Relaxed);
             let laid_out = !style_only || !doc.as_mut().resolve_style(now);
             if laid_out {
                 if style_only {
                     self.count_resolve(false);
                 }
+                self.pending_redraw.store(false, Ordering::Relaxed);
                 doc.as_mut().resolve(now);
             }
             // Inside the same borrow: stylo retires a finished
@@ -1370,6 +1402,7 @@ impl DomHandle {
                 self.apply_sticky(true);
             }
             Err(_) => {
+                self.cascade_panicked.set(true);
                 if let Ok(mut d) = self.doc.try_borrow_mut() {
                     d.as_mut().clear_style_snapshots();
                     d.as_mut().recover_from_layout_panic();
@@ -1402,9 +1435,12 @@ impl DomHandle {
         None
     }
 
-    /// Restyles without layout, which also starts fetching the web fonts the styles use.
+    /// Restyles without layout when styles are dirty, starting any pending `@font-face` fetches.
     #[wasm_bindgen(js_name = "flushStyles")]
     pub fn flush_styles(&self) {
+        if self.layout_mode.get() == LayoutMode::Off || !self.layout_dirty.style.get() {
+            return;
+        }
         self.ensure_style();
     }
 

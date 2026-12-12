@@ -791,3 +791,94 @@ fn a_face_declared_after_steady_state_is_fetched() {
         "a dynamically declared face must arm the scan and fetch"
     );
 }
+
+#[test]
+fn failed_font_face_skips_invalidation_only_when_family_is_unregistered() {
+    const MONO: &[u8] = include_bytes!("../../../../engine/public/fonts/NotoSansMono.ttf");
+
+    struct DeferredFontProvider {
+        stylesheet: String,
+        held: Mutex<Vec<(String, Box<dyn NetHandler>)>>,
+    }
+
+    impl NetProvider for DeferredFontProvider {
+        fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
+            let url = request.url.to_string();
+            if request.url.path() == "/style.css" {
+                handler.bytes(url, Bytes::from(self.stylesheet.clone()));
+                return;
+            }
+            self.held.lock().expect("lock").push((url, handler));
+        }
+    }
+
+    let make = |css: &str, body: &str| {
+        let net = Arc::new(DeferredFontProvider {
+            stylesheet: css.to_string(),
+            held: Mutex::new(Vec::new()),
+        });
+        let doc = HtmlDocument::from_html(
+            body,
+            DocumentConfig {
+                base_url: Some("https://fonts.test/".to_string()),
+                html_parser_provider: Some(Arc::new(HtmlProvider)),
+                net_provider: Some(net.clone()),
+                ..Default::default()
+            },
+        );
+        (doc, net)
+    };
+
+    // Case 1: failed @font-face for a family with no registered faces skips inline invalidation.
+    let (mut doc, net) = make(
+        r#"
+            @font-face { font-family: "GhostFace"; src: url("/ghost.woff2") format("woff2"); }
+            p { font-family: "GhostFace", sans-serif; }
+        "#,
+        r#"<link rel="stylesheet" href="/style.css"><p>hello</p>"#,
+    );
+    resolve(&mut doc, 1);
+    let held: Vec<_> = net.held.lock().expect("lock").drain(..).collect();
+    assert_eq!(held.len(), 1);
+    for (url, handler) in held {
+        handler.bytes(url, Bytes::new());
+    }
+    doc.as_mut().handle_messages();
+    assert!(
+        !doc.as_ref().has_pending_font_invalidation(),
+        "failed @font-face for an unregistered family must not invalidate inline contexts"
+    );
+
+    // Case 2 (negative control): failed @font-face for a family that already has a registered face
+    // must still invalidate inline contexts so the existing face is unmasked.
+    let (mut doc2, net2) = make(
+        r#"
+            @font-face { font-family: "DualFace"; font-weight: 400; src: url("/reg.ttf"); }
+            @font-face { font-family: "DualFace"; font-weight: 700; src: url("/bold.woff2") format("woff2"); }
+            .r { font-family: "DualFace"; font-weight: 400; }
+            .b { font-family: "DualFace"; font-weight: 700; }
+        "#,
+        r#"<link rel="stylesheet" href="/style.css"><p class="r">a</p><p class="b">b</p>"#,
+    );
+    resolve(&mut doc2, 1);
+    let held2: Vec<_> = net2.held.lock().expect("lock").drain(..).collect();
+    assert_eq!(held2.len(), 2);
+    // Deliver regular face first and settle layout, then fail bold face.
+    let mut bold_handler = None;
+    for (url, handler) in held2 {
+        if url.ends_with("/reg.ttf") {
+            handler.bytes(url, Bytes::from_static(MONO));
+        } else {
+            bold_handler = Some((url, handler));
+        }
+    }
+    resolve(&mut doc2, 1);
+    assert!(!doc2.as_ref().has_pending_font_invalidation());
+    let (bold_url, handler) = bold_handler.expect("bold face fetch");
+    handler.bytes(bold_url, Bytes::new());
+    doc2.as_mut().handle_messages();
+    assert!(
+        doc2.as_ref().has_pending_font_invalidation(),
+        "failed @font-face for an already-registered family must still invalidate inline contexts"
+    );
+}

@@ -121,7 +121,7 @@ impl DomHandle {
             crate::resources::net::deliver_bytes(&self.net_provider, request_id, bytes, key, dims);
         if dispatched {
             if let Ok(mut d) = self.doc.try_borrow_mut() {
-                d.as_mut().handle_messages();
+                self.drain_document_messages(d.as_mut());
             }
             self.layout_dirty.set(true);
         }
@@ -134,46 +134,86 @@ impl DomHandle {
     /// https://drafts.csswg.org/selectors-4/#the-hover-pseudo
     #[wasm_bindgen(js_name = "setHoverAt")]
     pub fn set_hover_at(&self, x: f32, y: f32) -> bool {
-        self.doc.try_borrow_mut().is_ok_and(|mut d| {
+        let needs_restyle = self.doc.try_borrow_mut().is_ok_and(|mut d| {
             let prev = d.as_ref().get_hover_node_id();
             if !d.as_mut().set_hover_to(x, y) {
                 return false;
             }
             let next = d.as_ref().get_hover_node_id();
             // `set_hover_to` only snapshots nodes when a stylesheet rule depends
-            // on `:hover`. Checking `prev`/`next` (and parent for text nodes)
-            // avoids paint invalidation on pages with no `:hover` rules.
+            // on `:hover`. Walking ancestors catches descendant selectors like
+            // `div:hover button` while skipping pages with no `:hover` rules.
             let doc = d.as_ref();
-            let snapshotted = |id| {
-                doc.get_node(id).is_some_and(|n| {
-                    n.has_snapshot()
-                        || n.parent_id()
-                            .and_then(|pid| doc.get_node(pid))
-                            .is_some_and(|p| p.has_snapshot())
-                })
+            let has_snapshotted_ancestor = |start| {
+                let mut cur = Some(start);
+                while let Some(id) = cur {
+                    let Some(node) = doc.get_node(id) else {
+                        break;
+                    };
+                    if node.has_snapshot() {
+                        return true;
+                    }
+                    cur = node.parent_id();
+                }
+                false
             };
-            prev.is_some_and(snapshotted) || next.is_some_and(snapshotted)
-        })
+            prev.is_some_and(has_snapshotted_ancestor) || next.is_some_and(has_snapshotted_ancestor)
+        });
+        if needs_restyle {
+            self.layout_dirty.set(true);
+        }
+        needs_restyle
     }
 
     /// Settle a pending fetch with an empty body.
     /// Returns `false` if its request ID is no longer pending.
     #[wasm_bindgen(js_name = "deliverResourceError")]
     pub fn deliver_resource_error(&self, request_id: u32) -> bool {
-        let dispatched = crate::resources::net::drop_pending(&self.net_provider, request_id);
-        if dispatched {
-            if let Ok(mut d) = self.doc.try_borrow_mut() {
-                d.as_mut().handle_messages();
+        let Some(kind) = crate::resources::net::drop_pending(&self.net_provider, request_id) else {
+            return false;
+        };
+        let (unblocked_critical, font_invalidated) = match self.doc.try_borrow_mut() {
+            Ok(mut d) => {
+                let was_blocked = d.as_ref().has_pending_critical_resources();
+                self.drain_document_messages(d.as_mut());
+                if kind == "Font" {
+                    d.as_mut().flush_needed_font_faces();
+                    self.drain_document_messages(d.as_mut());
+                }
+                (
+                    was_blocked && !d.as_ref().has_pending_critical_resources(),
+                    d.as_ref().has_pending_font_invalidation(),
+                )
             }
+            Err(_) => (false, false),
+        };
+        // Failed image/other loads (extensionless CSS background/<img> fetches) and failed
+        // @font-face loads for unregistered families do not alter layout; skip layout_dirty
+        // unless they unblocked critical resources or unmasked a previously registered family.
+        let need_layout = unblocked_critical
+            || match kind {
+                "Image" | "Other" => false,
+                "Font" => font_invalidated,
+                _ => true,
+            };
+        if need_layout {
             self.layout_dirty.set(true);
         }
-        dispatched
+        true
+    }
+
+    fn redraw_pending(&self) -> bool {
+        self.pending_redraw
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[wasm_bindgen(js_name = "pumpResourceMessages")]
     pub fn pump_resource_messages(&self) {
+        if !self.redraw_pending() {
+            return;
+        }
         if let Ok(mut d) = self.doc.try_borrow_mut() {
-            d.as_mut().handle_messages();
+            self.drain_document_messages(d.as_mut());
             self.layout_dirty.set(true);
         }
     }
@@ -192,25 +232,13 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "discoverPendingImages")]
     pub fn discover_pending_images(&self) -> u32 {
-        const MAX_IMAGE_DISCOVERY_PASSES: usize = 3;
-        let mut pending = 0u32;
-        let mut last = u32::MAX;
-        for _ in 0..MAX_IMAGE_DISCOVERY_PASSES {
-            self.ensure_layout();
-            pending = match self.doc.try_borrow() {
-                Ok(d) => d.as_ref().pending_images_count() as u32,
-                Err(_) => 0,
-            };
-            if pending == 0 || pending >= last {
-                break;
-            }
-            last = pending;
-            self.layout_dirty.set(true);
+        if self.layout_dirty.get() || self.redraw_pending() {
+            self.resolve_until_images_settle();
         }
-        if pending > 0 {
-            self.layout_dirty.set(true);
+        match self.doc.try_borrow() {
+            Ok(d) => d.as_ref().pending_images_count() as u32,
+            Err(_) => 0,
         }
-        pending
     }
 
     #[wasm_bindgen(js_name = "pendingImagesCount")]

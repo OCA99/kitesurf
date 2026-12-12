@@ -4,6 +4,7 @@
 
 //! Routes Blitz resource requests through PageScript's fetch bridge and settles pending handlers.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use blitz_dom::net::kitesurf_set_pending_image;
@@ -33,6 +34,9 @@ pub(crate) struct PendingRequest {
 pub struct KitesurfNetProvider {
     next_id: Mutex<u32>,
     pending: Mutex<std::collections::HashMap<u32, PendingRequest>>,
+    /// Set when a synchronous data: fetch delivers a non-Image resource
+    /// during a resolve pass.
+    sync_layout_resource_delivered: AtomicBool,
 }
 
 impl Default for KitesurfNetProvider {
@@ -40,6 +44,7 @@ impl Default for KitesurfNetProvider {
         Self {
             next_id: Mutex::new(1),
             pending: Mutex::new(std::collections::HashMap::new()),
+            sync_layout_resource_delivered: AtomicBool::new(false),
         }
     }
 }
@@ -51,6 +56,11 @@ impl KitesurfNetProvider {
 
     pub fn take_pending(&self, request_id: u32) -> Option<PendingRequest> {
         self.pending.lock().ok()?.remove(&request_id)
+    }
+
+    pub fn take_sync_layout_resource_delivered(&self) -> bool {
+        self.sync_layout_resource_delivered
+            .swap(false, Ordering::Relaxed)
     }
 }
 
@@ -67,7 +77,10 @@ impl NetProvider for KitesurfNetProvider {
             let defer_stylesheet_to_pagescript =
                 kind == "Stylesheet" && cfg!(target_arch = "wasm32");
             if !defer_stylesheet_to_pagescript {
-                deliver_decoded_data_url(&url, kind, handler);
+                if deliver_decoded_data_url(&url, kind, handler) && kind != "Image" {
+                    self.sync_layout_resource_delivered
+                        .store(true, Ordering::Relaxed);
+                }
                 return;
             }
         } else if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -99,7 +112,8 @@ impl NetProvider for KitesurfNetProvider {
 }
 
 /// Decode and deliver a `data:` subresource without leaving the Rust side.
-fn deliver_decoded_data_url(url: &str, kind: &'static str, handler: Box<dyn NetHandler>) {
+/// Returns `true` when bytes were decoded and delivered to `handler`.
+fn deliver_decoded_data_url(url: &str, kind: &'static str, handler: Box<dyn NetHandler>) -> bool {
     if let Ok(bytes) = decode_data_url(url) {
         let bytes = if kind == "Font" {
             strip_fetched_font_for_session(bytes, url, 0)
@@ -107,8 +121,10 @@ fn deliver_decoded_data_url(url: &str, kind: &'static str, handler: Box<dyn NetH
             bytes
         };
         handler.bytes(url.to_string(), Bytes::from(bytes));
+        true
     } else {
         settle_unfetchable(handler, url.to_string(), kind);
+        false
     }
 }
 
@@ -132,10 +148,25 @@ pub(crate) fn infer_resource_kind(request: &Request) -> &'static str {
             return kind;
         }
     }
+    if request.url.scheme() == "data" {
+        if let Some(kind) = kind_from_data_url(request.url.as_str()) {
+            return kind;
+        }
+    }
     if let Some(kind) = kind_from_extension(request.url.path()) {
         return kind;
     }
     "Other"
+}
+
+fn kind_from_data_url(url: &str) -> Option<&'static str> {
+    let after_scheme = url.strip_prefix("data:")?;
+    let meta = after_scheme.split_once(',')?.0;
+    let essence = mime_essence(meta);
+    if essence.is_empty() {
+        return None;
+    }
+    kind_from_mime(essence)
 }
 
 fn mime_essence(content_type: &str) -> &str {
@@ -312,12 +343,11 @@ pub fn deliver_bytes(
     true
 }
 
-pub fn drop_pending(provider: &KitesurfNetProvider, request_id: u32) -> bool {
-    let Some(req) = provider.take_pending(request_id) else {
-        return false;
-    };
+pub fn drop_pending(provider: &KitesurfNetProvider, request_id: u32) -> Option<&'static str> {
+    let req = provider.take_pending(request_id)?;
+    let kind = req.kind;
     req.handler.bytes(req.url, Bytes::new());
-    true
+    Some(kind)
 }
 
 fn settle_unfetchable(handler: Box<dyn NetHandler>, url: String, kind: &str) {
@@ -465,6 +495,27 @@ mod tests {
         assert_eq!(infer_resource_kind(&r), "Stylesheet");
     }
 
+    #[test]
+    fn infer_kind_data_url_mime() {
+        let svg = Request::get(
+            url::Url::parse("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'/%3E")
+                .unwrap(),
+        );
+        assert_eq!(infer_resource_kind(&svg), "Image");
+
+        let png = Request::get(url::Url::parse("data:image/png;base64,AA==").unwrap());
+        assert_eq!(infer_resource_kind(&png), "Image");
+
+        let font = Request::get(url::Url::parse("data:font/woff2;base64,AA==").unwrap());
+        assert_eq!(infer_resource_kind(&font), "Font");
+
+        let css = Request::get(url::Url::parse("data:text/css,body{}").unwrap());
+        assert_eq!(infer_resource_kind(&css), "Stylesheet");
+
+        let plain = Request::get(url::Url::parse("data:,hello").unwrap());
+        assert_eq!(infer_resource_kind(&plain), "Other");
+    }
+
     mod settle_policy {
         use super::super::settle_unfetchable;
         use blitz_traits::net::{Bytes, NetHandler};
@@ -492,6 +543,50 @@ mod tests {
             assert!(settled("Stylesheet"), "an unsettled sheet parks paint");
             assert!(!settled("Image"), "an image holds its pre-load look");
             assert!(!settled("Other"));
+        }
+
+        #[test]
+        fn deliver_resource_error_skips_layout_for_failed_image_but_not_stylesheet() {
+            use super::super::PendingRequest;
+            let dom = crate::DomHandle::new("<p>hello</p>", "https://test.example/");
+            dom.set_viewport(800, 600);
+            dom.resolve_layout();
+            let before = dom.resolve_counts()[0];
+
+            let flag_img = Arc::new(AtomicBool::new(false));
+            dom.net_provider.pending.lock().expect("lock").insert(
+                1,
+                PendingRequest {
+                    handler: Box::new(Spy(flag_img)),
+                    url: "https://test.example/a.png".to_string(),
+                    kind: "Image",
+                },
+            );
+            assert!(dom.deliver_resource_error(1));
+            dom.resolve_layout();
+            assert_eq!(
+                dom.resolve_counts()[0],
+                before,
+                "failed Image error must not mark layout_dirty"
+            );
+
+            // Negative control: failed Stylesheet error must still mark layout_dirty.
+            let flag_css = Arc::new(AtomicBool::new(false));
+            dom.net_provider.pending.lock().expect("lock").insert(
+                2,
+                PendingRequest {
+                    handler: Box::new(Spy(flag_css)),
+                    url: "https://test.example/a.css".to_string(),
+                    kind: "Stylesheet",
+                },
+            );
+            assert!(dom.deliver_resource_error(2));
+            dom.resolve_layout();
+            assert_eq!(
+                dom.resolve_counts()[0],
+                before + 1,
+                "failed Stylesheet error must mark layout_dirty"
+            );
         }
     }
 

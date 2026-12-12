@@ -698,3 +698,66 @@ fn a_cell_reshapes_after_its_text_grows() {
         );
     }
 }
+
+#[test]
+fn dynamic_collapsed_border_width_relayouts_cells() {
+    let (w, h) = (300u32, 300u32);
+    let decode = |png: &[u8]| -> Vec<u8> {
+        let decoder = png::Decoder::new(std::io::Cursor::new(png));
+        let mut reader = decoder.read_info().expect("png info");
+        let mut pixels = vec![0u8; reader.output_buffer_size().expect("buf")];
+        reader.next_frame(&mut pixels).expect("frame");
+        pixels
+    };
+
+    for target in ["#t", "#cg", "#col", "#tb", "#r"] {
+        let xht = |width: &str| {
+            format!(
+                r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><style type="text/css"><![CDATA[
+td {{ border: 10px green solid; }}
+table {{ margin: 30px; border-collapse: collapse; }}
+{target} {{ border: solid green {width}; }}
+]]></style></head><body><table id="t">
+<colgroup><col /></colgroup>
+<colgroup id="cg"><col id="col" /></colgroup>
+<colgroup><col /></colgroup>
+<tbody><tr><td>c11</td><td>c12</td><td>c13</td></tr></tbody>
+<tbody id="tb"><tr id="r"><td>c21</td><td>c22</td><td>c23</td></tr></tbody>
+<tbody><tr><td>c31</td><td>c32</td><td>c33</td></tr></tbody>
+</table></body></html>"#
+            )
+        };
+        let expected = decode(&crate::paint::screenshot::ks_render_html_to_png(
+            &xht("20px"),
+            "https://test.example/",
+            w,
+            h,
+        ));
+
+        let dom = DomHandle::new(&xht("11px"), "https://test.example/");
+        dom.prepare_for_paint(w, h);
+        dom.resolve_layout();
+        let node = query_selector_id(&dom, target);
+        assert!(dom.set_attribute(node, "style", "border-width: 20px;"));
+        dom.prepare_for_paint(w, h);
+        dom.resolve_layout();
+        let actual_png = crate::paint::screenshot::paint_document_to_image(
+            dom.doc.borrow_mut().as_mut(),
+            w,
+            h,
+            crate::paint::screenshot::ImageFormat::Png,
+            80,
+        )
+        .expect("png");
+        let actual = decode(&actual_png);
+        let diffs: usize = actual
+            .chunks_exact(4)
+            .zip(expected.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            diffs, 0,
+            "dynamic border-width on {target} render differed by {diffs} px"
+        );
+    }
+}
