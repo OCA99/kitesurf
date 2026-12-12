@@ -8,7 +8,6 @@ import type { KsAttributeNamespace } from "../../../core/pkg/kitesurf_core";
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { makeStyleDeclaration, type StyleDeclarationBackend } from "../style-declaration.js";
-import { BRANDED_NODE, finalizeInterface, idlInterfaceMeta } from "../webidl.js";
 import type { EventHandlerName } from "../event-handler-names.js";
 import type { AttrCls as AttrImpl, DOMTokenListCls, DocumentFragmentImpl } from "../collections.js";
 import {
@@ -3298,11 +3297,6 @@ const elementAttributes = {
   has: Element.prototype.hasAttribute,
   remove: Element.prototype.removeAttribute,
 };
-
-// Finalize Element before HTMLElement and 74 HTML*Element subclasses extend it,
-// so V8 defines its 90+ own properties while Element.prototype is not yet a fast
-// prototype map (avoiding O(N^2) descriptor-array copies on redefine).
-finalizeInterface(Element, idlInterfaceMeta("Element", BRANDED_NODE));
 
 // The inline style declaration only needs getAttribute and setAttribute, so a
 // node built outside Element (a DOMParser or frame document) can reuse it.

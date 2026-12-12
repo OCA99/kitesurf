@@ -539,23 +539,13 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   }
   const CHILD_NODE_METHODS = ["before", "after", "replaceWith", "remove"];
   const PARENT_NODE_METHODS = ["append", "prepend", "replaceChildren"];
-  for (const cls of [Element, CharacterDataNode, DocumentTypeNode]) {
+  for (const cls of [CharacterDataNode, DocumentTypeNode]) {
     installAsOwn(cls, NodeBase.prototype, CHILD_NODE_METHODS);
   }
-  for (const cls of [Element, DocumentImpl, DocumentFragmentImpl]) {
+  for (const cls of [DocumentImpl, DocumentFragmentImpl]) {
     installAsOwn(cls, NodeBase.prototype, PARENT_NODE_METHODS);
   }
   installAsOwn(HTMLElement, Element.prototype, ["click", "focus", "blur"]);
-  if (!Object.prototype.hasOwnProperty.call(Element.prototype, "webkitMatchesSelector")) {
-    Object.defineProperty(Element.prototype, "webkitMatchesSelector", {
-      value: function (selector: string) {
-        return this.matches(selector);
-      },
-      writable: true,
-      configurable: true,
-      enumerable: true,
-    });
-  }
   setMakeNodeList(makeNodeList);
   setMakeHtmlCollection(makeHtmlCollection);
   setMakeChildrenCollection(makeChildrenCollection);

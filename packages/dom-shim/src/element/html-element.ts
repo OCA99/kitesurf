@@ -4,10 +4,11 @@
 
 // Defines HTMLElement and installs its shared attributes and helper behavior.
 
-import type { WrapperInfo } from "../node-base.js";
+import { NodeBase, type WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { elementDocument, liveDocument } from "../state.js";
 import { MATHML_NS, SVG_NS, TEXT_NODE } from "../constants.js";
+import { BRANDED_NODE, finalizeInterface, idlInterfaceMeta } from "../webidl.js";
 import {
   defineAttribute,
   defineReflectedString,
@@ -18,7 +19,44 @@ import {
   asciiLowercaseFast,
 } from "./reflect.js";
 import { Element, elementAttributes, renderedTextFragmentNodes } from "./element.js";
-import type { NodeBase } from "../node-base.js";
+import "./aria.js";
+import "./svg.js";
+import { installIdlHandlersOn } from "./event-handlers.js";
+
+// Install Element's remaining own mixins, finalize Element, and attach its IDL
+// handlers before HTMLElement and 74 HTML*Element subclasses extend it, avoiding
+// O(N^2) V8 fast prototype-map copies when redefining 160+ own properties later.
+for (const name of [
+  "before",
+  "after",
+  "replaceWith",
+  "remove",
+  "append",
+  "prepend",
+  "replaceChildren",
+]) {
+  const desc = Object.getOwnPropertyDescriptor(NodeBase.prototype, name);
+  if (desc && !Object.prototype.hasOwnProperty.call(Element.prototype, name)) {
+    Object.defineProperty(Element.prototype, name, {
+      value: desc.value,
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    });
+  }
+}
+if (!Object.prototype.hasOwnProperty.call(Element.prototype, "webkitMatchesSelector")) {
+  Object.defineProperty(Element.prototype, "webkitMatchesSelector", {
+    value: function (this: Element, selector: string) {
+      return this.matches(selector);
+    },
+    writable: true,
+    configurable: true,
+    enumerable: true,
+  });
+}
+finalizeInterface(Element, idlInterfaceMeta("Element", BRANDED_NODE));
+installIdlHandlersOn(Element.prototype);
 
 type InstalledHTMLElementMembers = Pick<
   Idl.HTMLElement,
