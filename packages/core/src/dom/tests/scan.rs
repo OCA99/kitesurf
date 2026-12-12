@@ -1579,3 +1579,60 @@ fn simd_from_utf8_lossy_replaces_invalid_bytes_in_every_stride_lane() {
     let text = crate::simd_from_utf8_lossy(&straddling);
     assert_eq!(text, expected);
 }
+
+/// Reattaches `finish_parts_raw` bodies onto the blanked scripts and serializes the result.
+fn scan_json_with_reattached_bodies(html: &str) -> String {
+    let mut scanner = crate::dom::scan::DocScanner::new();
+    scanner.push(html.as_bytes());
+    let (meta_json, bodies) = scanner.finish_parts_raw();
+    let mut meta: Value = serde_json::from_str(&meta_json).expect("meta JSON parses");
+    let scripts = meta["scripts"].as_array_mut().expect("scripts array");
+    assert_eq!(scripts.len(), bodies.len(), "one body per script");
+    for (script, body) in scripts.iter_mut().zip(bodies) {
+        assert_eq!(script["body"], "", "inline bodies are blanked in meta JSON");
+        script["body"] = Value::String(body);
+    }
+    serde_json::to_string(&meta).expect("reattached scan serializes")
+}
+
+#[test]
+fn finish_parts_reattaches_bodies_into_the_whole_scan_json() {
+    let html = concat!(
+        "<!DOCTYPE html><html><head>",
+        r#"<script type="importmap">{"imports":{"a":"./é.js"}}</script>"#,
+        r#"<script>let q = '"' + '\\' + '😀'; // 漢字</script>"#,
+        r#"<script>var s = "<\/script>";</script>"#,
+        "<script></script>",
+        r#"<script src="external.js"></script>"#,
+        r#"<script src="other.js" defer>ignored inline text</script>"#,
+        "<script>  \n\t </script>",
+        "</head><body></body></html>",
+    );
+    let mut whole_scanner = crate::dom::scan::DocScanner::new();
+    whole_scanner.push(html.as_bytes());
+    let whole = whole_scanner.finish();
+    let expected: Value = serde_json::from_str(&whole).expect("whole JSON parses");
+
+    let scripts = expected["scripts"].as_array().expect("scripts array");
+    assert!(
+        scripts
+            .iter()
+            .any(|s| s["src"].is_null() && s["body"] != ""),
+        "inline script bodies are present: {expected}"
+    );
+    assert!(
+        scripts
+            .iter()
+            .any(|s| !s["src"].is_null() && s["body"] == ""),
+        "external scripts keep an empty body: {expected}"
+    );
+    assert_eq!(
+        expected["importMaps"][0]["body"], r#"{"imports":{"a":"./é.js"}}"#,
+        "import map bodies stay in the meta JSON"
+    );
+    assert_eq!(
+        scan_json_with_reattached_bodies(html),
+        serde_json::to_string(&expected).expect("whole JSON serializes"),
+        "reattached scan serializes identically"
+    );
+}

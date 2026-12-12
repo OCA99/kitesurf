@@ -196,8 +196,20 @@ export function scanDocument(html: string): DocScan {
     scanner.free();
     throw error;
   }
-  // `finish` consumes the scanner.
-  return JSON.parse(scanner.finish()) as DocScan;
+  // `finishParts` consumes the scanner: JSON with inline bodies blanked, plus those bodies.
+  const [metaJson, bodies] = scanner.finishParts() as [string, Array<string | undefined>];
+  const scan = JSON.parse(metaJson) as DocScan;
+  if (bodies.length !== scan.scripts.length) {
+    throw new Error(
+      `DocScanner.finishParts length mismatch: ${bodies.length} bodies for ${scan.scripts.length} scripts`,
+    );
+  }
+  for (let i = 0; i < bodies.length; i += 1) {
+    const body = bodies[i];
+    const script = scan.scripts[i];
+    if (body !== undefined && script !== undefined) script.body = body;
+  }
+  return scan;
 }
 
 export type ParsedStyleSheetRules = ParsedStyleSheet["rules"];

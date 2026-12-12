@@ -1344,4 +1344,15 @@ impl DocScanner {
         }
     }
 
+    /// The scan's JSON with every script body blanked, plus those bodies in script order.
+    pub(crate) fn finish_parts_raw(self) -> (String, Vec<String>) {
+        let mut result = self.finish_scan();
+        let mut bodies = Vec::with_capacity(result.scripts.len());
+        for script in &mut result.scripts {
+            bodies.push(std::mem::take(&mut script.body));
+        }
+        let meta_json =
+            serde_json::to_string(&result).unwrap_or_else(|_| SCAN_JSON_FALLBACK.to_string());
+        (meta_json, bodies)
+    }
 }
