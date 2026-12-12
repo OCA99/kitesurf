@@ -8,6 +8,10 @@ const encoder = new TextEncoder();
 
 const isHighSurrogate = (unit: number) => unit >= 0xd800 && unit <= 0xdbff;
 
+// Shared scratch buffer for non-reentrant calls so repeated scans avoid 96 KiB allocations.
+let scratchBuffer: Uint8Array | null = null;
+let scratchInUse = false;
+
 /**
  * Calls `onChunk` with `text` as UTF-8, `chunkUnits` at a time, in one reused buffer that is valid
  * only during the call; the chunks join to `TextEncoder.encode(text)` and never split a character.
@@ -17,14 +21,30 @@ export function forEachUtf8Chunk(
   chunkUnits: number,
   onChunk: (bytes: Uint8Array) => void,
 ): void {
+  if (text.length === 0) return;
   const units = Math.max(2, Math.floor(chunkUnits));
   // Each UTF-16 unit encodes to at most three bytes.
-  const buffer = new Uint8Array(units * 3);
-  for (let start = 0; start < text.length;) {
-    const end = chunkEndAt(text, start, units);
-    const { written } = encoder.encodeInto(text.slice(start, end), buffer);
-    onChunk(buffer.subarray(0, written));
-    start = end;
+  const needed = units * 3;
+  const borrowed = !scratchInUse;
+  let buffer: Uint8Array;
+  if (borrowed) {
+    if (!scratchBuffer || scratchBuffer.byteLength < needed) {
+      scratchBuffer = new Uint8Array(needed);
+    }
+    buffer = scratchBuffer;
+  } else {
+    buffer = new Uint8Array(needed);
+  }
+  try {
+    if (borrowed) scratchInUse = true;
+    for (let start = 0; start < text.length;) {
+      const end = chunkEndAt(text, start, units);
+      const { written } = encoder.encodeInto(text.slice(start, end), buffer);
+      onChunk(buffer.subarray(0, written));
+      start = end;
+    }
+  } finally {
+    if (borrowed) scratchInUse = false;
   }
 }
 

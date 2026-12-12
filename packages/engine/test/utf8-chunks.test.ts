@@ -44,4 +44,19 @@ describe("forEachUtf8Chunk", () => {
   it("calls nothing for an empty string", () => {
     expect(chunksOfText("", 4)).toEqual([]);
   });
+
+  it("handles reentrant calls without corrupting the outer chunk buffer", () => {
+    const outer: Uint8Array[] = [];
+    const expectedInner = new TextEncoder().encode("INNER-PAYLOAD");
+    forEachUtf8Chunk("hello world", 4, (bytes) => {
+      const before = bytes.slice();
+      const inner: Uint8Array[] = [];
+      forEachUtf8Chunk("INNER-PAYLOAD", 5, (innerBytes) => inner.push(innerBytes.slice()));
+      // Reentrant call must not overwrite the borrowed scratch buffer before outer reads it.
+      expect(bytes).toEqual(before);
+      expect(joinedChunks(inner)).toEqual(expectedInner);
+      outer.push(bytes.slice());
+    });
+    expect(joinedChunks(outer)).toEqual(new TextEncoder().encode("hello world"));
+  });
 });
