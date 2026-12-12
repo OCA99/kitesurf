@@ -22,6 +22,45 @@ use crate::paint::scene_record::{RecordingScene, IMAGE_FORMAT_ENGINE_REF};
 // Mirrors blitz-dom's private DAMAGE_SUMMARY_CAP: past it a list reads as overflow,
 // which the screencast's partial-frame gate already turns into a full frame.
 const SCREENCAST_DAMAGE_CAP: usize = 64;
+
+/// True when an iframe's already-resolved box (CSS px) matches the pushed OOPIF bitmap
+/// dimensions (border box or content box, within 1px for `Math.floor` rounding), so storing
+/// the bitmap only needs paint damage and can skip a full-document relayout.
+fn iframe_layout_matches_bitmap(
+    doc: &blitz_dom::BaseDocument,
+    node_id: NodeId,
+    width: u32,
+    height: u32,
+) -> bool {
+    let Some(node) = doc.get_node(node_id) else {
+        return false;
+    };
+    let layout = node.final_layout();
+    let border_w = layout.size.width;
+    let border_h = layout.size.height;
+    if border_w <= 0.0 || border_h <= 0.0 {
+        return false;
+    }
+    let target_w = width as f32;
+    let target_h = height as f32;
+    let matches = |w: f32, h: f32| (w - target_w).abs() <= 1.0 && (h - target_h).abs() <= 1.0;
+    if matches(border_w, border_h) {
+        return true;
+    }
+    let content_w = (layout.size.width
+        - layout.padding.left
+        - layout.padding.right
+        - layout.border.left
+        - layout.border.right)
+        .max(0.0);
+    let content_h = (layout.size.height
+        - layout.padding.top
+        - layout.padding.bottom
+        - layout.border.top
+        - layout.border.bottom)
+        .max(0.0);
+    matches(content_w, content_h)
+}
 // Enough to tell a page that reacted to an input from one that did not; past it the
 // read reports overflow, which callers treat as "changed".
 const MARKED_DAMAGE_CAP: usize = 256;
@@ -463,9 +502,11 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -2,
         };
+        let layout_matches = !self.layout_dirty.get()
+            && iframe_layout_matches_bitmap(&doc, internal_id, width, height);
         let rc = doc.kitesurf_set_iframe_image(internal_id, width, height, Arc::new(rgba.to_vec()));
         drop(doc);
-        if rc == 1 {
+        if rc == 1 && !layout_matches {
             self.layout_dirty.set(true);
         }
         rc
@@ -589,7 +630,7 @@ impl DomHandle {
         if self.layout_mode.get() == LayoutMode::Off {
             return None;
         }
-        self.ensure_layout();
+        self.ensure_layout_for_read();
         let internal_id = self.resolve_node_id(node_id)?;
         let doc = self.doc.try_borrow().ok()?;
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
@@ -607,9 +648,25 @@ impl DomHandle {
         if self.layout_mode.get() == LayoutMode::Off {
             return None;
         }
-        self.ensure_layout();
+        self.ensure_layout_for_read();
+        let scroll = self.page_scroll.get();
+        let cache_key = (
+            self.layout_epoch.get(),
+            scroll.x.to_bits(),
+            scroll.y.to_bits(),
+        );
+        if let Ok(cache) = self.pinned_rects_cache.try_borrow() {
+            if let Some(entry) = cache.as_ref() {
+                if entry.key == cache_key {
+                    let result = entry.rects.clone();
+                    drop(cache);
+                    return result;
+                }
+            }
+            drop(cache);
+        }
         let doc = self.doc.try_borrow().ok()?;
-        panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        let computed = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let mut out = Vec::new();
             for (id, node) in doc.tree().iter() {
                 let Some(styles) = node.primary_styles() else {
@@ -644,7 +701,16 @@ impl DomHandle {
             Some(out)
         }))
         .ok()
-        .flatten()
+        .flatten();
+        drop(doc);
+        if let Ok(mut cache) = self.pinned_rects_cache.try_borrow_mut() {
+            *cache = Some(crate::PinnedRectsCacheEntry {
+                key: cache_key,
+                rects: computed.clone(),
+            });
+            drop(cache);
+        }
+        computed
     }
 
     #[wasm_bindgen(js_name = "renderSceneStats")]

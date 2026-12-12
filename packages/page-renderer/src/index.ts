@@ -494,11 +494,24 @@ async function resolveResources(
         storeFetchedImage(key, bytes);
       }
     }
-    for (const path of pendingFontAssetPaths()) {
-      const bytes = await fetchFontAsset(path, port, fetchAsset, fetchFont, timed);
-      // Empty bytes are not a face, so the store marks the path broken and later scans skip it,
-      // as a failed font load stays failed for the document.
-      rasterizer.putFontAsset(path, bytes && bytes.length > 0 ? bytes : EMPTY_FONT_BYTES);
+    const fontPaths = pendingFontAssetPaths();
+    if (fontPaths.length > 0) {
+      // Bound concurrent font fetches so pages with many @font-face rules stay within
+      // isolate memory limits, then enter Wasm one font at a time (non-reentrant).
+      const FONT_FETCH_CONCURRENCY = 4;
+      for (let start = 0; start < fontPaths.length; start += FONT_FETCH_CONCURRENCY) {
+        const batch = fontPaths.slice(start, start + FONT_FETCH_CONCURRENCY);
+        const batchPulls = batch.map((path) =>
+          fetchFontAsset(path, port, fetchAsset, fetchFont, timed),
+        );
+        for (let i = 0; i < batch.length; i++) {
+          const path = batch[i] ?? "";
+          const bytes = await batchPulls[i];
+          // Empty bytes are not a face, so the store marks the path broken and later scans skip it,
+          // as a failed font load stays failed for the document.
+          rasterizer.putFontAsset(path, bytes && bytes.length > 0 ? bytes : EMPTY_FONT_BYTES);
+        }
+      }
     }
   }
   return null;

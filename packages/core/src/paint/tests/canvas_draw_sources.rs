@@ -48,3 +48,59 @@ fn a_canvas_still_draws_another_canvas() {
         vec![255, 0, 0, 255]
     );
 }
+
+#[test]
+fn set_iframe_image_matching_resolved_box_skips_relayout_and_paints() {
+    let dom = DomHandle::new(
+        "<!doctype html><style>body{margin:0}iframe{border:0;display:block}</style><iframe width=20 height=10></iframe>",
+        "https://page.test/",
+    );
+    dom.resolve_layout();
+    assert_eq!(dom.resolve_counts()[0], 1);
+    let iframe = dom.query_selector("iframe").unwrap() as u32;
+    assert_eq!(dom.set_iframe_image(iframe, 20, 10, &red(20, 10)), 1);
+    dom.discover_pending_images();
+    assert_eq!(
+        dom.resolve_counts()[0],
+        1,
+        "matching OOPIF bitmap must not force a second full layout resolve"
+    );
+    let scene = dom.render_scene_raw(0, 0, 0, 0, false, false);
+    let raster = crate::paint::scene_replay::SceneRasterizer::new();
+    let rgba = raster.rasterize(&scene, "rgba", 80, false);
+    // Top-left pixel inside the 20x10 iframe at (5, 5) must be solid red.
+    let idx = (5 * 1280 + 5) * 4;
+    assert_eq!(&rgba[idx..idx + 4], &[255, 0, 0, 255]);
+}
+
+#[test]
+fn set_iframe_image_matching_content_box_skips_relayout() {
+    let dom = DomHandle::new(
+        "<!doctype html><style>body{margin:0}iframe{border:5px solid #000;display:block}</style><iframe width=20 height=10></iframe>",
+        "https://page.test/",
+    );
+    dom.resolve_layout();
+    assert_eq!(dom.resolve_counts()[0], 1);
+    let iframe = dom.query_selector("iframe").unwrap() as u32;
+    assert_eq!(dom.set_iframe_image(iframe, 20, 10, &red(20, 10)), 1);
+    dom.discover_pending_images();
+    assert_eq!(
+        dom.resolve_counts()[0],
+        1,
+        "content-box match on bordered iframe must not force a relayout"
+    );
+}
+
+#[test]
+fn set_iframe_image_mismatched_dims_still_dirties_layout() {
+    let dom = DomHandle::new(
+        "<!doctype html><iframe width=20 height=10></iframe>",
+        "https://page.test/",
+    );
+    dom.resolve_layout();
+    assert_eq!(dom.resolve_counts()[0], 1);
+    let iframe = dom.query_selector("iframe").unwrap() as u32;
+    assert_eq!(dom.set_iframe_image(iframe, 80, 40, &red(80, 40)), 1);
+    dom.resolve_layout();
+    assert_eq!(dom.resolve_counts()[0], 2);
+}

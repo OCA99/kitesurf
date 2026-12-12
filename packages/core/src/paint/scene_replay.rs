@@ -62,6 +62,9 @@ pub(crate) struct ResourceStore {
     image_order: Vec<u64>,
     font_bytes_total: usize,
     image_bytes_total: usize,
+    // Trusted engine static font assets keyed by asset path; survives reset_resources().
+    // Bounded by FONT_ASSET_HASHES static paths, so no eviction budget is needed.
+    asset_fonts: HashMap<String, Blob<u8>>,
     pending_assets: HashMap<u64, String>,
     pending_images: HashMap<u64, (u32, u32, (u32, u32))>,
     broken_images: std::collections::HashSet<u64>,
@@ -72,6 +75,10 @@ const FONT_BYTES_BUDGET: usize = 48 * 1024 * 1024;
 const IMAGE_BYTES_BUDGET: usize = 48 * 1024 * 1024;
 
 impl ResourceStore {
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    fn insert_asset_font(&mut self, path: &str, blob: Blob<u8>) {
+        self.asset_fonts.insert(path.to_string(), blob);
+    }
     fn insert_font(&mut self, key: u64, font: FontData) {
         let len = font.data.data().len();
         if let Some(old) = self.fonts.insert(key, font) {
@@ -247,6 +254,14 @@ impl ResourceStore {
             }
             FONT_DATA_REF_ASSET if !self.fonts.contains_key(&hash) => {
                 if let Ok(name) = std::str::from_utf8(body) {
+                    if let Some(blob) = self.asset_fonts.get(name).cloned() {
+                        if is_shapeable_face(blob.data(), idx) {
+                            self.insert_font(hash, FontData::new(blob, idx));
+                            self.pending_assets.remove(&hash);
+                            self.broken_fonts.remove(&hash);
+                            return 1;
+                        }
+                    }
                     self.pending_assets.insert(hash, name.to_string());
                 }
                 0
@@ -312,6 +327,11 @@ impl ResourceStore {
         }
         let content_key = font_data_key(fx_hash_u64(&processed), 0);
         let blob = Blob::from(processed);
+        // Only cache trusted engine static font assets across reset_resources().
+        // Page-controlled font URLs stay scoped to the current document's fonts map.
+        if path.starts_with("/fonts/") && !path.contains("..") {
+            self.insert_asset_font(path, blob.clone());
+        }
         let mut stored = 0u32;
         for key in keys {
             self.insert_font(key, FontData::new(blob.clone(), 0));
@@ -2172,7 +2192,7 @@ impl RetainedFrame {
                 match reused {
                     Some(done) => done,
                     None => {
-                        self.history.clear();
+                        self.history.retain(|s| s.matches(w, h, quality));
                         JpegRowCache::encode(&mut self.buf, w, h, quality, self.opaque, scratch)?
                     }
                 }
@@ -2620,7 +2640,12 @@ impl SceneRasterizer {
         wasm_bindgen(js_name = "resetResources")
     )]
     pub fn reset_resources(&self) {
-        *self.store.borrow_mut() = ResourceStore::default();
+        let mut store = self.store.borrow_mut();
+        let asset_fonts = std::mem::take(&mut store.asset_fonts);
+        *store = ResourceStore {
+            asset_fonts,
+            ..ResourceStore::default()
+        };
     }
 
     /// Engine-store image keys awaiting putImageBytes, as decimal
@@ -2697,7 +2722,7 @@ impl SceneRasterizer {
     /// Register a fetched font asset file (post-fetch bytes; woff2
     /// is decompressed here). `path` matches pending asset-refs —
     /// see ResourceStore::put_font_asset for why path, not hash.
-    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host"))]
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
     #[cfg_attr(
         feature = "scene-rasterizer-wasm",
         wasm_bindgen(js_name = "putFontAsset")
@@ -4136,6 +4161,46 @@ mod tests {
             assert!(!plain.is_empty(), "{fmt}: rasterize produced bytes");
             assert_eq!(retained, plain, "{fmt}: retaining changed the output");
         }
+    }
+
+    #[test]
+    fn asset_font_cache_isolates_page_urls_across_reset() {
+        let font = test_font();
+        let make_ref_batch = |hash: u64, path: &str| {
+            let name = path.as_bytes();
+            let mut batch = Vec::new();
+            batch.extend_from_slice(&1u32.to_le_bytes());
+            batch.push(RBI_RESOURCE_KIND_FONT_DATA);
+            batch.extend_from_slice(&hash.to_le_bytes());
+            batch.extend_from_slice(&((name.len() + 5) as u32).to_le_bytes());
+            batch.push(FONT_DATA_REF_ASSET);
+            batch.extend_from_slice(&0u32.to_le_bytes());
+            batch.extend_from_slice(name);
+            batch
+        };
+
+        let raster = SceneRasterizer::new();
+        let static_path = "/fonts/NotoSans-Regular.ttf";
+        let page_url = "https://cdn.example/shared.woff2";
+        assert_eq!(raster.put_font_asset(static_path, font.data.data()), 1);
+        assert_eq!(raster.put_font_asset(page_url, font.data.data()), 1);
+        raster.reset_resources();
+
+        // Static engine font asset survives reset_resources and resolves immediately.
+        let static_hash = font_data_key(0x1111_2222_3333_4444, 0);
+        assert_eq!(
+            raster.put_resources(&make_ref_batch(static_hash, static_path)),
+            1
+        );
+        assert_eq!(raster.pending_font_assets(), "[]");
+
+        // Page-controlled URL does not survive reset_resources and remains pending.
+        let page_hash = font_data_key(0x5555_6666_7777_8888, 0);
+        assert_eq!(
+            raster.put_resources(&make_ref_batch(page_hash, page_url)),
+            0
+        );
+        assert!(raster.pending_font_assets().contains(page_url));
     }
 
     fn block_scene(x: f64, y: f64) -> Vec<u8> {

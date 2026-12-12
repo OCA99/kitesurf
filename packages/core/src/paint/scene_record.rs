@@ -184,6 +184,7 @@ pub struct RecordingScene {
     font_tables: FontTableCache,
     glyph_scratch: Vec<AnyGlyph>,
     text_scratch: String,
+    kern_scratch: Vec<(u16, i8)>,
     depth: u32,
     max_depth: u32,
     dropped_paths: u32,
@@ -228,6 +229,7 @@ impl RecordingScene {
             font_tables: FontTableCache::default(),
             glyph_scratch: Vec::new(),
             text_scratch: String::new(),
+            kern_scratch: Vec::new(),
             depth: 0,
             max_depth: 0,
             dropped_paths: 0,
@@ -789,7 +791,7 @@ impl RecordingScene {
 
         let baseline_y = glyphs[0].y;
         self.text_scratch.clear();
-        let mut kerns: Vec<(u16, i8)> = Vec::new();
+        self.kern_scratch.clear();
         const KERN_MAX_ABS: f32 = 15.875;
         const KERN_EPSILON: f32 = 0.05;
         for (i, g) in glyphs.iter().enumerate() {
@@ -821,7 +823,7 @@ impl RecordingScene {
                     if i > u16::MAX as usize {
                         return false;
                     }
-                    kerns.push((i as u16, dx_q3 as i8));
+                    self.kern_scratch.push((i as u16, dx_q3 as i8));
                 }
             }
         }
@@ -857,11 +859,13 @@ impl RecordingScene {
         let text = std::mem::take(&mut self.text_scratch);
         self.buf.extend_from_slice(text.as_bytes());
         self.text_scratch = text;
+        let kerns = std::mem::take(&mut self.kern_scratch);
         self.w_u16(kerns.len() as u16);
-        for (char_idx, dx) in &kerns {
-            self.w_u16(*char_idx);
-            self.buf.push(*dx as u8);
+        for &(char_idx, dx) in &kerns {
+            self.w_u16(char_idx);
+            self.buf.push(dx as u8);
         }
+        self.kern_scratch = kerns;
         self.w_u8(u8::from(synthetic_italic));
         true
     }

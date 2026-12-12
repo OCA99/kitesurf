@@ -111,6 +111,24 @@ fn pinned_rects_follow_the_page_scroll() {
         None,
         "a fixed background cannot be shifted"
     );
+
+    let fixed_only = DomHandle::new(
+        r#"<!DOCTYPE html><body style="margin:0;height:2000px"><div id="f" style="position:fixed;top:0;left:0;width:300px;height:40px"></div>"#,
+        "https://example.com/",
+    );
+    fixed_only.set_viewport(800, 600);
+    fixed_only.resolve_layout();
+    let f_only = fixed_only.query_selector("#f").unwrap() as f64;
+    assert_eq!(
+        fixed_only.pinned_rects(),
+        Some(vec![f_only, 0.0, 0.0, 300.0, 40.0])
+    );
+    fixed_only.set_page_scroll(0.0, 700.0);
+    assert_eq!(
+        fixed_only.pinned_rects(),
+        Some(vec![f_only, 0.0, 700.0, 300.0, 40.0]),
+        "fixed-only pinned rects must track page scroll without sticky nodes"
+    );
 }
 
 fn pinned_rect_of(style: &str) -> Option<Vec<f64>> {
@@ -174,5 +192,32 @@ fn pinned_rects_scale_a_transformed_shadow() {
     assert_eq!(
         pinned_rect_of("transform:scale(3);box-shadow:0 0 12px 2px black"),
         Some(vec![-296.0, -36.0, 1092.0, 312.0])
+    );
+}
+
+#[test]
+fn pinned_rects_does_not_tick_animations_when_layout_clean() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><style>
+@font-face { font-family: "UnusedFace"; src: url("https://example.com/unused.woff2"); }
+@keyframes spin { from { opacity: 0.2; } to { opacity: 1; } }
+#a { animation: spin 10s linear infinite; width: 40px; height: 40px; }
+#p { position: fixed; top: 0; left: 0; width: 100px; height: 40px; }
+</style><body style="margin:0"><div id="p"></div><div id="a"></div>"#,
+        "https://example.com/",
+    );
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let before = dom.resolve_counts();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let _ = dom.pinned_rects();
+    let a = dom.query_selector("#a").unwrap() as u32;
+    let _ = dom.ink_rect(a);
+    let _ = dom.discover_pending_images();
+    dom.flush_styles();
+    assert_eq!(
+        dom.resolve_counts(),
+        before,
+        "pinned_rects, ink_rect, discover_pending_images, and flush_styles must not tick animations when layout is clean"
     );
 }

@@ -2144,6 +2144,7 @@ impl DomHandle {
         doc.set_viewport(Viewport::new(width, height, 1.0, emulated_color_scheme()));
         if width_changed {
             doc.as_mut().refresh_responsive_images();
+            self.drain_document_messages(doc.as_mut());
         }
         self.layout_dirty.set(true);
     }
