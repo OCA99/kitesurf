@@ -212,6 +212,7 @@ function loadFontLoader(
     "./startup-probe.ts": dependency({
       startupFontDefer: true,
       startupFontProfile: "noto",
+      startupInlinedFonts: {},
       startupPixelFree: !lazy,
     }),
     "./source-scan.ts": dependency({

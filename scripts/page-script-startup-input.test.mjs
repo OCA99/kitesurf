@@ -64,6 +64,13 @@ const engine = execute(
       dropStashedPageModules: () => {},
       stashPageModules: () => "test-modules-id",
     }),
+    "./outbound.ts": dependency({
+      assetCacheRetainedBytes: () => 0,
+      getCachedAssetBuffer: () => undefined,
+    }),
+    "../wasm.ts": dependency({
+      getUaFontProfile: () => null,
+    }),
   },
   { crypto: { randomUUID: () => "test-uuid" }, URL },
 );
@@ -180,12 +187,13 @@ test("other startup inputs survive generation and reach the probe", () => {
   assert.equal(generated.fontProfile, "macos");
   // The descriptors come from the generated module's realm, so compare them as plain JSON.
   assert.deepEqual(JSON.parse(JSON.stringify(generated.scriptDescriptors)), [
-    { src: "/app.js", kind: "classic", body: "body", prefetchedLength: 6 },
+    { src: "/app.js", kind: "classic", bodyLength: 4, prefetchedLength: 6 },
   ]);
 
   const snapshot = startupSnapshot(generated);
   assert.equal(snapshot.url, input.url);
   assert.equal(snapshot.hasCookies, true);
   assert.equal(snapshot.scriptDescriptorCount, 1);
+  assert.equal(snapshot.scriptDescriptorSample[0].bodyLen, 4);
   assert.equal(snapshot.scriptDescriptorSample[0].prefetchedLen, 6);
 });

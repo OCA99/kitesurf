@@ -20,6 +20,7 @@ import {
   ks_parse_stylesheet_structured,
   ks_render_html_to_image,
   stripFontForShaping as ks_strip_font_for_shaping,
+  uaFontProfile as ks_ua_font_profile,
   __setBridgeFetchResource,
 } from "kitesurf-core";
 
@@ -323,4 +324,35 @@ export function extractScriptDescriptorsFromDom(dom: DomHandle | null): ParentSc
     });
   }
   return out;
+}
+
+export interface EngineUaFontProfile {
+  faces: string[];
+  serifOnDemand: boolean;
+}
+
+const uaFontProfileCache = new Map<string, EngineUaFontProfile>();
+
+export function getUaFontProfile(name: string): EngineUaFontProfile | null {
+  const cached = uaFontProfileCache.get(name);
+  if (cached !== undefined) return cached;
+  ensureInit();
+  const raw = ks_ua_font_profile(name);
+  if (!raw) return null;
+  const parsed: unknown = JSON.parse(raw);
+  if (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    "faces" in parsed &&
+    Array.isArray(parsed.faces) &&
+    parsed.faces.every((f): f is string => typeof f === "string")
+  ) {
+    const profile: EngineUaFontProfile = {
+      faces: parsed.faces,
+      serifOnDemand: "serifOnDemand" in parsed && parsed.serifOnDemand === true,
+    };
+    uaFontProfileCache.set(name, profile);
+    return profile;
+  }
+  return null;
 }

@@ -21,7 +21,12 @@ import {
   uaFontProfile,
 } from "./wasm-glue.js";
 import { NativePromise } from "./native-scheduling.ts";
-import { startupFontDefer, startupFontProfile, startupPixelFree } from "./startup-probe.ts";
+import {
+  startupFontDefer,
+  startupFontProfile,
+  startupInlinedFonts,
+  startupPixelFree,
+} from "./startup-probe.ts";
 import {
   CJK_REGION_SCANS,
   CJK_SCAN,
@@ -333,6 +338,10 @@ function registerScriptIfNeeded(scriptFont: ScriptFont): Promise<void> {
 }
 
 async function fetchBytes(path: string): Promise<Uint8Array> {
+  const inlined = startupInlinedFonts?.[path];
+  if (inlined) {
+    return new Uint8Array(inlined);
+  }
   const response = await fetch(ASSET_HOST + path);
   if (!response.ok) {
     throw new Error(`[kitesurf-fonts] ${path}: HTTP ${response.status} ${response.statusText}`);

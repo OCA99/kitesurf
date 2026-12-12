@@ -32,7 +32,7 @@ import type {
   PackedException,
   PackedResult,
 } from "@kitesurf/jsrpc-types/shared";
-import type { OutboundProps } from "./outbound.ts";
+import { assetCacheRetainedBytes, getCachedAssetBuffer, type OutboundProps } from "./outbound.ts";
 import {
   openPageScriptRpcSession,
   type RpcSessionCallable,
@@ -45,7 +45,7 @@ import { attributionTails, type AttributionTailExports } from "./attribution-tai
 import { makeWallClock, type HostClock } from "./host-clock.ts";
 import type { SandboxOutboundOverride } from "./outbound.ts";
 import type { SessionContext } from "../cdp/dispatch.ts";
-import type { ParentScriptDescriptor } from "../wasm.ts";
+import { getUaFontProfile, type ParentScriptDescriptor } from "../wasm.ts";
 import type { ScriptBundle } from "./script-bundle.ts";
 import { FALLBACK_MODULE_RESOLVER_SOURCE } from "./walk-module-graph.ts";
 import { DEFAULT_FONT_PROFILE, type FontProfile } from "../cdp/font-profile.ts";
@@ -403,9 +403,11 @@ export function getOrCreatePageScript({
   // module text and literals for the page's life: ~11 MiB of V8 heap on a large single-page app.
   const scriptDescriptors = (
     Array.isArray(startupInput.scriptDescriptors) ? startupInput.scriptDescriptors : []
-  ).map(({ prefetchedSource, ...d }) =>
-    typeof prefetchedSource === "string" ? { ...d, prefetchedLength: prefetchedSource.length } : d,
-  );
+  ).map(({ prefetchedSource, body, ...d }) => ({
+    ...d,
+    ...(typeof body === "string" ? { bodyLength: body.length } : {}),
+    ...(typeof prefetchedSource === "string" ? { prefetchedLength: prefetchedSource.length } : {}),
+  }));
   const userAgent =
     typeof startupInput.userAgent === "string" && startupInput.userAgent
       ? startupInput.userAgent
@@ -438,9 +440,43 @@ export function getOrCreatePageScript({
   const csp = Array.isArray(startupInput.csp) ? startupInput.csp : [];
   const metaCsp = Array.isArray(startupInput.metaCsp) ? startupInput.metaCsp : [];
 
+  const modules: PageScriptModules = {};
+  addStaticPageModules(modules);
+  // The shared modules stay on the host side; only these names travel in the load spec.
+  const staticModuleNames = Object.keys(modules);
+
+  const fontImports: string[] = [];
+  const fontEntries: string[] = [];
+  if (!fontDefer && assetCacheRetainedBytes() > 0) {
+    // Pre-inline cached core shaping UA faces so shaping-mode loads skip JSRPC font fetches.
+    const wanted = new Set<string>();
+    let profile: ReturnType<typeof getUaFontProfile> = null;
+    try {
+      profile = getUaFontProfile(fontProfile) ?? getUaFontProfile(DEFAULT_FONT_PROFILE);
+    } catch {}
+    if (profile) {
+      profile.faces.forEach((p, i) => {
+        if (!p) return;
+        if (profile.serifOnDemand && i >= 4 && i < 7) return;
+        wanted.add(p.replace(/\.ttf$/, ".shaping.otf"));
+      });
+    }
+    let fi = 0;
+    for (const path of wanted) {
+      const buf = getCachedAssetBuffer(path);
+      if (!buf) continue;
+      const modName = `__ks_font_${fi}.bin`;
+      modules[modName] = { data: buf };
+      fontImports.push(`import __f${fi} from "./${modName}";`);
+      fontEntries.push(`  ${JSON.stringify(path)}: __f${fi},`);
+      fi++;
+    }
+  }
+
   const startupInputModule = `// AUTO-GENERATED per navigate by getOrCreatePageScript.
 // Carries parent-extracted, parent-pre-fetched per-navigate
 // inputs into the loaded worker's module-init phase.
+${fontImports.join("\n")}
 export const hasHtml = ${JSON.stringify(hasHtml)};
 export const htmlLength = ${JSON.stringify(htmlLength)};
 export const url = ${JSON.stringify(url)};
@@ -464,12 +500,11 @@ export const resourceDrainQuietTurns = ${JSON.stringify(resourceDrainQuietTurns)
 export const csp = ${JSON.stringify(csp)};
 export const metaCsp = ${JSON.stringify(metaCsp)};
 export const insertedBaked = ${JSON.stringify(scriptBundle?.insertedManifest ?? [])};
+export const inlinedFonts = {
+${fontEntries.join("\n")}
+};
 `;
 
-  const modules: PageScriptModules = {};
-  addStaticPageModules(modules);
-  // The shared modules stay on the host side; only these names travel in the load spec.
-  const staticModuleNames = Object.keys(modules);
   modules["__ks_startup_probe_input.js"] = startupInputModule;
   modules["__ks_import_map.js"] =
     scriptBundle?.importMapModuleSource ?? FALLBACK_MODULE_RESOLVER_SOURCE;
