@@ -7,6 +7,7 @@
 import type { Protocol } from "devtools-protocol";
 import type { KsNodeInfo } from "../wasm.ts";
 import type { CdpMutation } from "@kitesurf/jsrpc-types/shared";
+import type { NavigateOptions } from "@kitesurf/jsrpc-types/page-script";
 
 import type { CdpEvent, TargetState } from "./types.ts";
 import type { DispatchCtx } from "./dispatch.ts";
@@ -597,6 +598,17 @@ function syntheticBlankDocument(): Protocol.DOM.Node {
   };
 }
 
+export function viewportNavigateOptions(
+  target: TargetState,
+): Pick<NavigateOptions, "viewportWidth" | "viewportHeight" | "viewportMobile"> {
+  if (target.viewportWidth == null || target.viewportHeight == null) return {};
+  return {
+    viewportWidth: target.viewportWidth,
+    viewportHeight: target.viewportHeight,
+    viewportMobile: target.viewportMobile,
+  };
+}
+
 /**
  * Returns an existing page stub, or starts lazy `about:blank` setup without awaiting it.
  * Without a stub, non-page, closing, pending, and failed spawn requests return `null`.
@@ -677,6 +689,7 @@ export function ensurePageScript(
       connectionId: dctx.connectionId,
       cookieKey: cookieKeyFor(dctx.connectionId, target.browserContextId),
       ...(scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
+      ...viewportNavigateOptions(target),
       bindingNames:
         dctx.browser.pendingBindings.size > 0
           ? Array.from(dctx.browser.pendingBindings)
