@@ -75,6 +75,7 @@ import {
   startupResourceDrainQuietTurns,
   startupModuleScriptCount,
   startupModuleScriptUrls,
+  startupModuleLoadErrors,
   startupPixelFree,
   startupScriptDescriptors,
   startupUserAgent,
@@ -197,6 +198,7 @@ import {
   drainScriptSettleMicrotasks,
   drainSettleMicrotasks,
   NativePromise,
+  nativeClearTimeout,
   nativeSetTimeout,
   nativeSleep,
   yieldToPageTasks,
@@ -3847,6 +3849,47 @@ function prepareCachedPaint(paint: DomHandle, fresh: boolean): void {
   } catch {}
 }
 
+function dispatchModuleLoadError(
+  loadError: { src?: string; domIndex?: number; message: string },
+  parserScripts: ReadonlyMap<number, { node: ShimElement; src: string }>,
+): void {
+  if (loadError.src) {
+    try {
+      let el: ShimElement | null =
+        loadError.domIndex !== undefined
+          ? (parserScripts.get(loadError.domIndex)?.node ?? null)
+          : null;
+      if (!el) {
+        const scripts =
+          typeof state.document?.querySelectorAll === "function"
+            ? state.document.querySelectorAll("script")
+            : [];
+        el = findModuleScriptElement(scripts, loadError.src, loadError.domIndex);
+      }
+      const EventCtor =
+        (state.window as { Event?: typeof Event } | null)?.Event ??
+        (globalThis as { Event?: typeof Event }).Event;
+      if (el && typeof el.dispatchEvent === "function" && typeof EventCtor === "function") {
+        el.dispatchEvent(new EventCtor("error"));
+      }
+    } catch {}
+  }
+  console.error(loadError.message);
+}
+
+function findModuleScriptElement(
+  scripts: ArrayLike<ShimElement>,
+  src: string,
+  domIndex: number | undefined,
+): ShimElement | null {
+  if (domIndex !== undefined) return scripts[domIndex] ?? null;
+  for (let i = 0; i < scripts.length; i++) {
+    const node = scripts[i];
+    if (node?.getAttribute?.("src") === src) return node;
+  }
+  return null;
+}
+
 async function runPreNavBucket(
   bundleExec: string[],
   scriptStartedAt: number,
@@ -4897,12 +4940,25 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             },
           );
         for (let moduleIndex = 0; moduleIndex < startupModuleScriptCount; moduleIndex++) {
+          const loadError = startupModuleLoadErrors?.[moduleIndex];
+          if (loadError) {
+            dispatchModuleLoadError(loadError, parserScripts);
+            moduleSuccessCount++;
+            continue;
+          }
           const moduleUrl = startupModuleScriptUrls[moduleIndex] ?? "";
           const moduleImport = trackModuleImport(moduleIndex, moduleUrl, importModule(moduleUrl));
+          let timerId: ReturnType<typeof setTimeout> | undefined;
           const outcome = await NativePromise.race([
             moduleImport.then(() => "settled" as const),
-            nativeSleep(0).then(() => "pending" as const),
+            new NativePromise<"pending">((resolve) => {
+              timerId = nativeSetTimeout(() => {
+                timerId = undefined;
+                resolve("pending");
+              }, 0);
+            }),
           ]);
+          if (timerId !== undefined) nativeClearTimeout(timerId);
           if (outcome === "pending") {
             bundleExec.push("module:tla-parked[" + moduleIndex + "]");
             drainInitShims();

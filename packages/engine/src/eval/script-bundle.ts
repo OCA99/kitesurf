@@ -140,11 +140,18 @@ function buildClassicSourceMap(segments: ClassicSegment[], totalLines: number): 
   return `data:application/json;base64,${b64}`;
 }
 
+export interface ModuleLoadError {
+  readonly src: string;
+  readonly domIndex?: number;
+  readonly message: string;
+}
+
 export interface ScriptBundle {
   classicRegularSource: string | null;
   classicAsyncSource: string | null;
   preNavSource: string | null;
   moduleScriptUrls: string[];
+  moduleLoadErrors: Record<number, ModuleLoadError>;
   additionalModules: Record<string, BakedModule>;
   importMapModuleSource: string;
   classicRegularSourceMapURL?: string;
@@ -375,35 +382,17 @@ export interface BuildScriptBundleOptions {
 }
 
 // A parser module that failed to fetch or was blocked must fire `error` on its element, not
-// resolve to an empty module. The module reaches the page through V8's native import, so it
-// dispatches the event at the element its descriptor names, and falls back to the first element
-// whose src matches when the descriptor has no DOM index.
-function moduleLoadErrorSource(d: ParentScriptDescriptor, domIndex: number | undefined): string {
+// resolve to an empty module. Recording load errors as startup data avoids baking a synthetic
+// ES module per failed script (large pages with blocked modules had 50-80 error stubs).
+function moduleLoadErrorEntry(d: ParentScriptDescriptor): ModuleLoadError {
   const message = d.blocked
     ? d.blocked.message
     : `[${d.src || "inline-module"}] module prefetch failed: ${d.prefetchError}`;
-  const rawSrc = d.src ?? "";
-  const findElement =
-    domIndex === undefined
-      ? `  const nodes = doc && doc.querySelectorAll ? doc.querySelectorAll("script") : [];
-  let el = null;
-  for (let i = 0; i < nodes.length; i++) {
-    const node = nodes[i];
-    if (node.getAttribute && node.getAttribute("src") === ${JSON.stringify(rawSrc)}) {
-      el = node;
-      break;
-    }
-  }`
-      : `  const nodes = doc && doc.querySelectorAll ? doc.querySelectorAll("script") : [];
-  const el = nodes[${domIndex}];`;
-  const dispatch = d.src
-    ? `try {
-  const doc = globalThis.document;
-${findElement}
-  if (el && el.dispatchEvent) el.dispatchEvent(new Event("error"));
-} catch {}\n`
-    : "";
-  return `${dispatch}console.error(${JSON.stringify(message)});\nexport {};\n`;
+  return {
+    src: d.src ?? "",
+    ...(d.scriptDomIndex !== undefined ? { domIndex: d.scriptDomIndex } : {}),
+    message,
+  };
 }
 
 export function buildScriptBundle(
@@ -538,16 +527,11 @@ export function buildScriptBundle(
     for (const name of segment.accessorNames) preNavAccessor.add(name);
     preNavBody += segment.source;
   }
+  const moduleLoadErrors: Record<number, ModuleLoadError> = {};
   for (const [mi, d] of moduleBucket.entries()) {
-    if (d.blocked) {
+    if (d.blocked || d.prefetchError) {
       const errorUrl = `https://kitesurf-error.invalid/module-${mi}.js`;
-      additionalModules[errorUrl] = moduleLoadErrorSource(d, d.scriptDomIndex);
-      moduleScriptUrls.push(errorUrl);
-      continue;
-    }
-    if (d.prefetchError) {
-      const errorUrl = `https://kitesurf-error.invalid/module-${mi}.js`;
-      additionalModules[errorUrl] = moduleLoadErrorSource(d, d.scriptDomIndex);
+      moduleLoadErrors[moduleScriptUrls.length] = moduleLoadErrorEntry(d);
       moduleScriptUrls.push(errorUrl);
       continue;
     }
@@ -734,6 +718,7 @@ __ks_diag.exited = true;
     classicAsyncSource,
     preNavSource,
     moduleScriptUrls,
+    moduleLoadErrors,
     additionalModules,
     importMapModuleSource: options.importMapModuleSource ?? FALLBACK_MODULE_RESOLVER_SOURCE,
     classicRegularSourceMapURL,

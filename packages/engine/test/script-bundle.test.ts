@@ -245,7 +245,7 @@ describe("buildScriptBundle.moduleScriptUrls + additionalModules", () => {
     expect(bundle.additionalModules["https://example.com/helper.js"]).toBe("export const v = 42;");
   });
 
-  it("skips empty module bodies but keeps prefetch-error stubs", () => {
+  it("skips empty module bodies and reports failed modules as load errors", () => {
     const bundle = buildScriptBundle([
       module_("", { src: "/empty.js", prefetchedSource: "" }),
       module_("", {
@@ -256,40 +256,13 @@ describe("buildScriptBundle.moduleScriptUrls + additionalModules", () => {
     expect(bundle.moduleScriptUrls).toHaveLength(1);
     const errUrl = bundle.moduleScriptUrls[0]!;
     expect(errUrl).toMatch(/kitesurf-error\.invalid/);
-    const body = bundle.additionalModules[errUrl]!;
-    expect(body).toContain("module prefetch failed");
-    expect(body).toContain("/broken.js");
+    expect(bundle.additionalModules[errUrl]).toBeUndefined();
+    const err = bundle.moduleLoadErrors[0]!;
+    expect(err.message).toContain("module prefetch failed");
+    expect(err.message).toContain("/broken.js");
+    expect(err.src).toBe("/broken.js");
+    expect(err.domIndex).toBeUndefined();
   });
-
-  // The stubs are ES modules; dropping the `export {}` marker runs their dispatch unchanged.
-  function runErrorStub(source: string, elements: FakeScriptElement[]): void {
-    const body = source.replace(/^export \{\};\n?$/m, "");
-    const EventStub = class {
-      type: string;
-      constructor(type: string) {
-        this.type = type;
-      }
-    };
-    const document = { querySelectorAll: () => elements };
-    new Function("globalThis", "Event", body)({ document }, EventStub);
-  }
-
-  interface FakeScriptElement {
-    errors: number;
-    getAttribute(name: string): string | null;
-    dispatchEvent(event: { type: string }): boolean;
-  }
-
-  function scriptElements(count: number, src: string): FakeScriptElement[] {
-    return Array.from({ length: count }, () => ({
-      errors: 0,
-      getAttribute: (name: string) => (name === "src" ? src : null),
-      dispatchEvent(event: { type: string }): boolean {
-        if (event.type === "error") this.errors++;
-        return true;
-      },
-    }));
-  }
 
   it("targets each failed module's own element when descriptors share a src", () => {
     const src = "https://cdn.test/shared-fail.js";
@@ -298,27 +271,8 @@ describe("buildScriptBundle.moduleScriptUrls + additionalModules", () => {
       module_("", { src, prefetchError: "HTTP 500", scriptDomIndex: 3 }),
     ]);
     expect(bundle.moduleScriptUrls).toHaveLength(2);
-    const stubs = bundle.moduleScriptUrls.map((url) => {
-      const stub = bundle.additionalModules[url];
-      if (typeof stub !== "string") throw new Error("expected a source stub");
-      return stub;
-    });
-    const elements = scriptElements(4, src);
-    // A src scan would fire on element 0 for both descriptors.
-    expect(stubs[0]).not.toContain('getAttribute("src")');
-    expect(stubs[1]).not.toContain('getAttribute("src")');
-    for (const stub of stubs) runErrorStub(stub, elements);
-    expect(elements.map((element) => element.errors)).toEqual([1, 0, 0, 1]);
-  });
-
-  it("falls back to the src scan for a failed module without a DOM index", () => {
-    const src = "https://cdn.test/shared-fail.js";
-    const bundle = buildScriptBundle([module_("", { src, prefetchError: "HTTP 500" })]);
-    const stub = bundle.additionalModules[bundle.moduleScriptUrls[0]!];
-    if (typeof stub !== "string") throw new Error("expected a source stub");
-    const elements = scriptElements(3, src);
-    runErrorStub(stub, elements);
-    expect(elements.map((element) => element.errors)).toEqual([1, 0, 0]);
+    expect(bundle.moduleLoadErrors[0]).toMatchObject({ src, domIndex: 0 });
+    expect(bundle.moduleLoadErrors[1]).toMatchObject({ src, domIndex: 3 });
   });
 });
 
