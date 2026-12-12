@@ -603,10 +603,15 @@ const EMPTY_SOURCE_SCAN: NavigateSourceScan = {
   doctype: null,
 };
 
-/** Encodes `html` as UTF-8 with a precomputed Rust `DocScanner` scan (no JS HTML rescanning). */
-export function navigateSourceFromScan(html: string, scan?: NavigateSourceScan): NavigateSource {
+// Wraps `html` as UTF-8 with a precomputed Rust `DocScanner` scan (no JS HTML rescanning).
+// A `Uint8Array` is aliased directly: the caller transfers ownership and
+// `releaseNavigateSource` may detach its backing `ArrayBuffer`.
+export function navigateSourceFromScan(
+  html: string | Uint8Array,
+  scan?: NavigateSourceScan,
+): NavigateSource {
   return {
-    utf8: new TextEncoder().encode(html),
+    utf8: typeof html === "string" ? new TextEncoder().encode(html) : html,
     ...(scan ?? EMPTY_SOURCE_SCAN),
   };
 }

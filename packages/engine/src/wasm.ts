@@ -10,7 +10,7 @@ import type { NavigateSourceScan } from "@kitesurf/page-script/source-scan";
 import { registerEngineWasmProbe } from "./engine-wasm-probe.ts";
 import { setDomFactory } from "./cdp/dom-release.ts";
 import { setTextCodec } from "./text-store.ts";
-import { forEachUtf8Chunk } from "./utf8-chunks.ts";
+import { forEachUtf8ByteChunk, forEachUtf8Chunk } from "./utf8-chunks.ts";
 import {
   initSync,
   DomHandle,
@@ -180,18 +180,23 @@ export interface DocScan {
   source?: NavigateSourceScan;
 }
 
-// UTF-16 units encoded per scan push.
+// UTF-16 units encoded per scan push, and raw UTF-8 bytes pushed per chunk.
 const SCAN_CHUNK_UNITS = 32 * 1024;
+const SCAN_CHUNK_BYTES = 64 * 1024;
 
 /**
  * Scans `html` a chunk at a time: wasm memory never shrinks, so passing the page whole kept its
- * size in the engine for the session.
+ * size in the engine for the session. Accepts UTF-8 bytes directly to avoid re-encoding strings.
  */
-export function scanDocument(html: string): DocScan {
+export function scanDocument(html: string | Uint8Array): DocScan {
   ensureInit();
   const scanner = new DocScanner();
   try {
-    forEachUtf8Chunk(html, SCAN_CHUNK_UNITS, (bytes) => scanner.push(bytes));
+    if (typeof html === "string") {
+      forEachUtf8Chunk(html, SCAN_CHUNK_UNITS, (bytes) => scanner.push(bytes));
+    } else {
+      forEachUtf8ByteChunk(html, SCAN_CHUNK_BYTES, (bytes) => scanner.push(bytes));
+    }
   } catch (error) {
     scanner.free();
     throw error;

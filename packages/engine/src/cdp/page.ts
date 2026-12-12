@@ -55,6 +55,7 @@ import {
   setWheelHandoffDrain,
   stopAndRemoveWheelQueue,
 } from "./wheel-queue.ts";
+import { stripDecodedUtf8Boms } from "../utf8-chunks.ts";
 import {
   createDom,
   extractScriptDescriptorsFromDom,
@@ -1857,6 +1858,7 @@ async function navigatePage(
 
     const ct = resp.headers.get("content-type") ?? "text/html";
     let pageHtml: string;
+    let pageUtf8: Uint8Array | undefined;
     let networkBody: { body: string; length: number } | null = null;
     if (docKind === "html") {
       const read = await traceSpan(ctx.env.HOST_TRACER, "navigate.read_document_body", () =>
@@ -1873,23 +1875,38 @@ async function navigatePage(
       let html = decoded.html;
       target.docCharset = decoded.charset;
       target.docContentType = ct;
+      let xhtmlPrologAdded = false;
       if (ct.includes("application/xhtml")) {
         const sniffHead = html.replace(/^\uFEFF?\s*/, "");
         if (needsXhtmlXmlProlog(sniffHead)) {
           html = '<?xml version="1.0" encoding="UTF-8"?>\n' + sniffHead;
+          xhtmlPrologAdded = true;
         }
       }
       target.html = html;
       target.fallbackHtmlReleased = false;
       releaseTargetDom(target);
+      // Scan UTF-8 bytes directly to skip TextEncoder re-encoding, matching decodeHtmlBytes BOM
+      // stripping. When no BOM was stripped and the buffer is owned whole, reuse the same bytes
+      // as the HTML parse input so PageScript also skips TextEncoder and can still detach it.
+      const scanInput =
+        decoded.charset === "utf-8" && !xhtmlPrologAdded ? stripDecodedUtf8Boms(buf) : html;
       target.docScan = traceSpan(
         ctx.env.HOST_TRACER,
         "navigate.scan_document",
-        () => scanDocument(html),
+        () => scanDocument(scanInput),
         { bytes: html.length },
       );
       target.title = target.docScan.title;
       pageHtml = html;
+      if (
+        scanInput instanceof Uint8Array &&
+        scanInput === buf &&
+        scanInput.byteOffset === 0 &&
+        scanInput.byteLength === scanInput.buffer.byteLength
+      ) {
+        pageUtf8 = scanInput;
+      }
     } else {
       const read = await readCappedBytes(resp, MAX_DOCUMENT_BYTES, ctx.connectionId);
       if (!read.ok) {
@@ -1978,7 +1995,7 @@ async function navigatePage(
       console: capturedConsole,
       cdpMutations,
       exceptions,
-    } = await pushNavigateToPageScript(ctx, target, pageHtml, finalUrl, armedIframeGate);
+    } = await pushNavigateToPageScript(ctx, target, pageHtml, finalUrl, armedIframeGate, pageUtf8);
     if (target.pageScript) {
       releaseTargetDom(target);
       releaseFallbackHtml(target);
@@ -2062,13 +2079,21 @@ async function pushNavigateToPageScript(
   html: string,
   url: string,
   owesIframeInstalls = false,
+  htmlUtf8?: Uint8Array,
 ): Promise<NavigatePushResult> {
   if (target.type !== "page") return { console: [] };
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));
   target.blankReady = gate;
   try {
-    return await pushNavigateToPageScriptInner(ctx, target, html, url, owesIframeInstalls);
+    return await pushNavigateToPageScriptInner(
+      ctx,
+      target,
+      html,
+      url,
+      owesIframeInstalls,
+      htmlUtf8,
+    );
   } finally {
     if (target.blankReady === gate) target.blankReady = null;
     release();
@@ -2088,6 +2113,7 @@ async function pushNavigateToPageScriptInner(
   html: string,
   url: string,
   owesIframeInstalls = false,
+  htmlUtf8?: Uint8Array,
 ): Promise<NavigatePushResult> {
   const docScan = target.docScan ?? scanDocument(html);
   const scriptBaseUrl = documentBaseUrl(url, docScan.baseHref);
@@ -2763,61 +2789,65 @@ async function pushNavigateToPageScriptInner(
           tracer.getSpanContext(),
         );
       }
-      const navPromise = ps.navigate(navigateSourceFromScan(html, docScan.source), url, {
-        cookies: initialCookies,
-        ...(traced ? { traced: true } : {}),
-        expectIframeInstalls: owesIframeInstalls,
-        ...(target.docCharset ? { charset: target.docCharset } : {}),
-        ...(target.docContentType ? { contentType: target.docContentType } : {}),
-        ...((target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme) !== undefined
-          ? { darkColorScheme: target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme }
-          : {}),
-        ...(ctx.browser.ttyUaCss
-          ? {
-              ttyUaCss: ctx.browser.ttyUaCss,
-              ttyCellW: ctx.browser.ttyCellW ?? DEFAULT_TTY_CELL_WIDTH_PX,
-              ttyCellH: ctx.browser.ttyCellH ?? DEFAULT_TTY_CELL_HEIGHT_PX,
-              ttyCss: ttyUaStylesheet(
-                ctx.browser.ttyUaCss,
-                ctx.browser.ttyCellH ?? DEFAULT_TTY_CELL_HEIGHT_PX,
-                ctx.browser.ttyCellW ?? DEFAULT_TTY_CELL_WIDTH_PX,
-              ),
-            }
-          : ctx.browser.ttyKeyboard
-            ? { ttyCss: ttyFocusStylesheet }
+      const navPromise = ps.navigate(
+        navigateSourceFromScan(htmlUtf8 ?? html, docScan.source),
+        url,
+        {
+          cookies: initialCookies,
+          ...(traced ? { traced: true } : {}),
+          expectIframeInstalls: owesIframeInstalls,
+          ...(target.docCharset ? { charset: target.docCharset } : {}),
+          ...(target.docContentType ? { contentType: target.docContentType } : {}),
+          ...((target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme) !== undefined
+            ? { darkColorScheme: target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme }
             : {}),
-        connectionId: ctx.connectionId,
-        mainFrameId: target.frameId,
-        cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
-        ...(localStorageSeed ? { localStorage: localStorageSeed } : {}),
-        ...(sessionStorageSeed ? { sessionStorage: sessionStorageSeed } : {}),
-        ...(scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
-        modulePreloadPins: scriptExecutionDisabled
-          ? []
-          : preloadSeeds.map(({ url, integrity }) => ({ url, integrity })),
-        ...(prefetchedResourceTimings.length > 0
-          ? { resourceTimings: prefetchedResourceTimings }
-          : {}),
-        crossOriginIsolated: target.crossOriginIsolated,
-        // The legacy plan (no bundle: a failed bake) gates its parser scripts from these.
-        scriptPolicy: {
-          cspHeaders: target.docCsp ? [target.docCsp] : [],
-          cspReportOnlyHeaders: target.docCspReportOnly ? [target.docCspReportOnly] : [],
-          metaCsp: target.docScan?.metaCsp ?? [],
+          ...(ctx.browser.ttyUaCss
+            ? {
+                ttyUaCss: ctx.browser.ttyUaCss,
+                ttyCellW: ctx.browser.ttyCellW ?? DEFAULT_TTY_CELL_WIDTH_PX,
+                ttyCellH: ctx.browser.ttyCellH ?? DEFAULT_TTY_CELL_HEIGHT_PX,
+                ttyCss: ttyUaStylesheet(
+                  ctx.browser.ttyUaCss,
+                  ctx.browser.ttyCellH ?? DEFAULT_TTY_CELL_HEIGHT_PX,
+                  ctx.browser.ttyCellW ?? DEFAULT_TTY_CELL_WIDTH_PX,
+                ),
+              }
+            : ctx.browser.ttyKeyboard
+              ? { ttyCss: ttyFocusStylesheet }
+              : {}),
+          connectionId: ctx.connectionId,
+          mainFrameId: target.frameId,
+          cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
+          ...(localStorageSeed ? { localStorage: localStorageSeed } : {}),
+          ...(sessionStorageSeed ? { sessionStorage: sessionStorageSeed } : {}),
+          ...(scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
+          modulePreloadPins: scriptExecutionDisabled
+            ? []
+            : preloadSeeds.map(({ url, integrity }) => ({ url, integrity })),
+          ...(prefetchedResourceTimings.length > 0
+            ? { resourceTimings: prefetchedResourceTimings }
+            : {}),
+          crossOriginIsolated: target.crossOriginIsolated,
+          // The legacy plan (no bundle: a failed bake) gates its parser scripts from these.
+          scriptPolicy: {
+            cspHeaders: target.docCsp ? [target.docCsp] : [],
+            cspReportOnlyHeaders: target.docCspReportOnly ? [target.docCspReportOnly] : [],
+            metaCsp: target.docScan?.metaCsp ?? [],
+          },
+          bindingNames:
+            ctx.browser.pendingBindings.size > 0
+              ? Array.from(ctx.browser.pendingBindings)
+              : undefined,
+          ...(target.viewportWidth != null && target.viewportHeight != null
+            ? {
+                viewportWidth: target.viewportWidth,
+                viewportHeight: target.viewportHeight,
+                viewportMobile: target.viewportMobile,
+              }
+            : {}),
+          ...(earlyScene ? { earlyScene } : {}),
         },
-        bindingNames:
-          ctx.browser.pendingBindings.size > 0
-            ? Array.from(ctx.browser.pendingBindings)
-            : undefined,
-        ...(target.viewportWidth != null && target.viewportHeight != null
-          ? {
-              viewportWidth: target.viewportWidth,
-              viewportHeight: target.viewportHeight,
-              viewportMobile: target.viewportMobile,
-            }
-          : {}),
-        ...(earlyScene ? { earlyScene } : {}),
-      });
+      );
       ps.armAwaitLoad?.();
 
       const sum = await navPromise;

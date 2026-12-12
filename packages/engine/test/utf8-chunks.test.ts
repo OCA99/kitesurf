@@ -2,12 +2,23 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+import { navigateSourceFromScan, releaseNavigateSource } from "@kitesurf/page-script/source-scan";
 import { describe, expect, it } from "vitest";
-import { forEachUtf8Chunk } from "../src/utf8-chunks.ts";
+import {
+  forEachUtf8ByteChunk,
+  forEachUtf8Chunk,
+  stripDecodedUtf8Boms,
+} from "../src/utf8-chunks.ts";
 
 const chunksOfText = (text: string, maxUnits: number) => {
   const chunks: Uint8Array[] = [];
   forEachUtf8Chunk(text, maxUnits, (bytes) => chunks.push(bytes.slice()));
+  return chunks;
+};
+
+const chunksOfBytes = (bytes: Uint8Array, maxBytes: number) => {
+  const chunks: Uint8Array[] = [];
+  forEachUtf8ByteChunk(bytes, maxBytes, (chunk) => chunks.push(chunk));
   return chunks;
 };
 
@@ -58,5 +69,164 @@ describe("forEachUtf8Chunk", () => {
       outer.push(bytes.slice());
     });
     expect(joinedChunks(outer)).toEqual(new TextEncoder().encode("hello world"));
+  });
+});
+
+describe("forEachUtf8ByteChunk", () => {
+  const sample = new TextEncoder().encode("a\u{1f600}é中\u{1f600}\u{1f600}b𝔽z".repeat(4));
+
+  it("joins identically to the input at every chunk size", () => {
+    for (const maxBytes of [1, 3, 4, 5, 6, 7, 13, 64]) {
+      expect(joinedChunks(chunksOfBytes(sample, maxBytes)), `chunks of ${maxBytes} bytes`).toEqual(
+        sample,
+      );
+    }
+  });
+
+  it("never splits a valid multi-byte UTF-8 sequence across chunks", () => {
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    for (const maxBytes of [4, 5, 6, 7]) {
+      for (const chunk of chunksOfBytes(sample, maxBytes)) {
+        expect(() => decoder.decode(chunk)).not.toThrow();
+      }
+    }
+  });
+
+  it("preserves lossy decoding across malformed continuation runs and truncated leads", () => {
+    const malformed = new Uint8Array([
+      0x61,
+      0x80,
+      0x80,
+      0x80,
+      0x80,
+      0x80, // 5 orphan continuation bytes
+      0xe2,
+      0x80,
+      0x41, // truncated 3-byte sequence followed by ASCII
+      0xf0,
+      0x9f,
+      0x98,
+      0x80,
+      0x80, // valid 4-byte emoji + orphan continuation
+      0xed,
+      0xa0,
+      0x80, // UTF-8 encoded lone surrogate
+      0xc2,
+      0xa9,
+      0xff,
+      0x62, // valid 2-byte + invalid 0xFF + ASCII
+    ]);
+    const decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
+    const whole = decoder.decode(malformed);
+    for (const maxBytes of [4, 5, 6, 7, 8]) {
+      const chunks = chunksOfBytes(malformed, maxBytes);
+      expect(joinedChunks(chunks)).toEqual(malformed);
+      const decodedPerChunk = chunks.map((c) => decoder.decode(c)).join("");
+      expect(decodedPerChunk, `lossy decode at ${maxBytes}B`).toEqual(whole);
+    }
+  });
+
+  it("calls nothing for empty bytes", () => {
+    expect(chunksOfBytes(new Uint8Array(), 16)).toEqual([]);
+  });
+});
+
+describe("stripDecodedUtf8Boms", () => {
+  const bom = [0xef, 0xbb, 0xbf];
+  const body = [0x3c, 0x61, 0x3e];
+
+  it("strips 0, 1, or 2 leading UTF-8 BOMs and keeps a third", () => {
+    expect(stripDecodedUtf8Boms(new Uint8Array(body))).toEqual(new Uint8Array(body));
+    expect(stripDecodedUtf8Boms(new Uint8Array([...bom, ...body]))).toEqual(new Uint8Array(body));
+    expect(stripDecodedUtf8Boms(new Uint8Array([...bom, ...bom, ...body]))).toEqual(
+      new Uint8Array(body),
+    );
+    expect(stripDecodedUtf8Boms(new Uint8Array([...bom, ...bom, ...bom, ...body]))).toEqual(
+      new Uint8Array([...bom, ...body]),
+    );
+  });
+});
+
+describe("navigateSourceFromScan", () => {
+  const html = '<!DOCTYPE html><p onclick="x()">\u4e2d</p>';
+  const fonts = {
+    outline: true,
+    outlineNonLatin: false,
+    symbols: true,
+    symbols2: false,
+    math: false,
+    emoji: true,
+    cjk: true,
+    cjkRegions: ["JP"],
+    mono: false,
+    serif: true,
+    scripts: ["Latn", "Hang"],
+    namedRefs: false,
+  };
+  const scan = {
+    fonts,
+    eventHandlerAttributes: true,
+    doctype: { markup: "<!DOCTYPE html>", utf8End: 15 },
+  };
+
+  it("wraps Uint8Array bytes by reference with the supplied scan", () => {
+    const bytes = new TextEncoder().encode(html);
+    const source = navigateSourceFromScan(bytes, scan);
+
+    // The engine already encoded the document, so the view must not be copied or re-encoded.
+    expect(source.utf8).toBe(bytes);
+    expect(source.fonts).toBe(fonts);
+    expect(source.doctype).toBe(scan.doctype);
+    expect(source.eventHandlerAttributes).toBe(true);
+  });
+
+  it("encodes a string and falls back to the empty scan", () => {
+    const encoded = new TextEncoder().encode(html);
+    expect(navigateSourceFromScan(html, scan).utf8).toEqual(encoded);
+    expect(navigateSourceFromScan(html)).toEqual({
+      utf8: encoded,
+      fonts: {
+        outline: false,
+        outlineNonLatin: false,
+        symbols: false,
+        symbols2: false,
+        math: false,
+        emoji: false,
+        cjk: false,
+        cjkRegions: [],
+        mono: false,
+        serif: false,
+        scripts: [],
+        namedRefs: false,
+      },
+      eventHandlerAttributes: false,
+      doctype: null,
+    });
+  });
+
+  it("releases a stripped BOM subarray without detaching its shared buffer", () => {
+    const bom = [0xef, 0xbb, 0xbf];
+    const withBom = new Uint8Array([...bom, ...new TextEncoder().encode(html)]);
+    const shared = withBom.buffer;
+    const stripped = stripDecodedUtf8Boms(withBom);
+    expect(stripped.byteOffset).toBe(3);
+    expect(stripped.byteLength).toBeLessThan(shared.byteLength);
+
+    const source = navigateSourceFromScan(stripped, scan);
+    expect(source.utf8).toBe(stripped);
+    releaseNavigateSource(source);
+
+    // The view shares a larger buffer that other code may still read.
+    expect(shared.detached).toBe(false);
+    expect(withBom.slice(0, bom.length)).toEqual(new Uint8Array(bom));
+    expect(source.utf8).toEqual(new TextEncoder().encode(html));
+
+    // Negative control: a view that owns its whole buffer is detached.
+    const owned = new TextEncoder().encode(html);
+    const ownedBuffer = owned.buffer;
+    releaseNavigateSource(navigateSourceFromScan(owned, scan));
+    expect(ownedBuffer).toBeInstanceOf(ArrayBuffer);
+    expect(ownedBuffer instanceof ArrayBuffer && ownedBuffer.detached).toBe(true);
+    expect(owned.byteLength).toBe(0);
   });
 });
