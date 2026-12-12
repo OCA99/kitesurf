@@ -6,6 +6,7 @@
 // Inline SVG paints from a usvg snapshot, which cannot fetch, so each sprite file is parsed into a
 // hidden holder in the document and `<use>` is rewritten to the local fragment.
 
+import type { ShimElement } from "./types.ts";
 import { getInternalState } from "./internal-state.js";
 import { state } from "./state.ts";
 import { resourceInflight } from "./resource-fetch.ts";
@@ -124,9 +125,12 @@ async function loadSprite(url: string): Promise<void> {
   }
 }
 
-export function resolveExternalSvgSprites(): Promise<void> {
+export function resolveExternalSvgSprites(preScannedUses?: ShimElement[]): Promise<void> {
+  if (preScannedUses !== undefined && preScannedUses.length === 0) {
+    return Promise.resolve();
+  }
   const wanted: string[] = [];
-  const uses = collectUses();
+  const uses = preScannedUses ?? collectUses();
   for (const use of uses) {
     const ref = externalRef(use);
     if (!ref) continue;

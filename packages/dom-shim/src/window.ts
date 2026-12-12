@@ -1548,9 +1548,30 @@ export function installNamedPropertiesObject(): void {
   Object.setPrototypeOf(ksGlobal, object);
 }
 
-// Same names the eager registry stamped: no numeric, underscore, or dollar prefixes.
+// Only valid bare JS identifiers need accessors on `namedPropertiesObject`; hyphenated and
+// punctuated ids remain reachable on `window`/`self` via the Proxy (not on `globalThis`,
+// which cannot be a Proxy). Keep in sync with `is_bare_named_id` in `core/src/dom/tree.rs`.
 function isBareNamedProperty(name: string): boolean {
-  return name.length > 0 && !/^[0-9_$]/.test(name);
+  const len = name.length;
+  if (len === 0) return false;
+  const c0 = name.charCodeAt(0);
+  if (c0 < 128 && !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122))) return false;
+  for (let i = 1; i < len; i++) {
+    const c = name.charCodeAt(i);
+    if (
+      c < 128 &&
+      !(
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) ||
+        c === 95 ||
+        c === 36
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // The wasm id map answers the connected light-tree element that carries an id: shadow-tree ids
@@ -1601,10 +1622,12 @@ function markNamedAccessorSources([getter, setter]: NamedAccessors): void {
   namedAccessorSourcesMarked = true;
 }
 
-function installNamedGlobal(name: string): void {
+function installNamedGlobal(name: string, parentKeys?: ReadonlySet<string>): void {
   const props = namedProperties;
-  if (props === null || origHasOwnProperty.call(props.object, name)) return;
-  if (!isBareNamedProperty(name) || Reflect.has(props.parent, name)) return;
+  if (props === null || origHasOwnProperty.call(props.object, name) || !isBareNamedProperty(name)) {
+    return;
+  }
+  if (parentKeys ? parentKeys.has(name) : Reflect.has(props.parent, name)) return;
   const accessors = namedAccessors(name);
   markNamedAccessorSources(accessors);
   const [getter, setter] = accessors;
@@ -1699,19 +1722,25 @@ function forgetSubtreeNamedGlobals(rootId: number): void {
   for (const nodeId of subtreeIdNodes(rootId)) forgetNodeNamedGlobal(nodeId);
 }
 
-// The parsed document's ids, stamped once at build. The document-scoped query already answers
-// only connected light-tree ids, so no id here needs the owner lookup.
-export function installInitialNamedGlobals(): void {
-  if (namedProperties === null) return;
-  let ids: Int32Array;
-  try {
-    ids = dom.querySelectorAll("[id]");
-  } catch {
-    return;
+function collectParentKeys(parent: object): Set<string> {
+  const keys = new Set<string>();
+  for (let p: object | null = parent; p !== null; p = Object.getPrototypeOf(p)) {
+    for (const key of Reflect.ownKeys(p)) {
+      if (typeof key === "string") keys.add(key);
+    }
   }
-  for (const nodeId of ids) {
-    const name = idAttributeOf(nodeId);
-    if (name !== null) installNamedGlobal(name);
+  return keys;
+}
+
+// The parsed document's ids, stamped once at build from `dom.startupScan()`.
+export function installInitialNamedGlobals(preScannedIds: string): void {
+  const props = namedProperties;
+  if (props === null || preScannedIds.length === 0) return;
+  const parentKeys = collectParentKeys(props.parent);
+  const names = preScannedIds.split("\0");
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    if (name) installNamedGlobal(name, parentKeys);
   }
 }
 

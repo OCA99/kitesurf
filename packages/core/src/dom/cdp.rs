@@ -104,6 +104,14 @@ export interface KsSubtreeBudgetError {
     nodesAtLeast: boolean;
     budget: number;
 }
+export interface KsStartupScan {
+    namedIds: string;
+    shadowTemplates: number[];
+    svgUses: number[];
+    preloadLinks: number[];
+    iframes: number[];
+    scripts: number[];
+}
 "#;
 
 #[derive(Serialize)]

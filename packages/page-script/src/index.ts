@@ -368,7 +368,6 @@ import {
   extractScripts,
   findParserScript,
   planScripts,
-  scriptsInScanOrder,
   runAsyncPhase,
   runModulePhase,
   runRegularPhase,
@@ -568,20 +567,26 @@ let __ksOverChain: any[] = [];
 let __ksSpaceArmedTarget: any = null;
 let __ksSuppressChar = false;
 
+function wrapStartupElements(ids: readonly number[]): ShimElement[] {
+  const out: ShimElement[] = [];
+  const resolve = state.resolveNodeId;
+  if (!resolve) return out;
+  for (let i = 0; i < ids.length; i++) {
+    const node = resolve(ids[i]) as ShimElement | null | undefined;
+    if (node) out.push(node);
+  }
+  return out;
+}
+
 // A parser-inserted <link rel=preload as=style> fetches at parse time, and its
 // onload handler is how pages swap rel to stylesheet. Start the fetch here and
 // fire the event the element would get.
 // https://html.spec.whatwg.org/multipage/links.html#link-type-preload
-function startParserStylePreloads(): void {
+function startParserStylePreloads(preScannedLinkIds: readonly number[]): void {
   const doc = state.document;
-  if (!doc) return;
-  let links: ArrayLike<ShimElement>;
-  try {
-    links = doc.querySelectorAll('link[rel~="preload"]');
-  } catch {
-    return;
-  }
-  for (const link of Array.from(links)) {
+  if (!doc || preScannedLinkIds.length === 0) return;
+  const links = wrapStartupElements(preScannedLinkIds);
+  for (const link of links) {
     try {
       if ((link as any).__ksStylePreloadStarted) continue;
       if (String(link.getAttribute?.("as") ?? "").toLowerCase() !== "style") continue;
@@ -1507,17 +1512,12 @@ function lookupFrameWindow(frameId: string): unknown {
   return iframeElement.__ks_iframeContentWindow;
 }
 
-function preinstallStaticIframes() {
+function preinstallStaticIframes(preScannedIframeIds: readonly number[]) {
   const document = ksGlobal.document;
   if (!document || typeof document.querySelectorAll !== "function") return;
   const DOMParserConstructor = ksGlobal.DOMParser;
-  if (!DOMParserConstructor) return;
-  let iframeElements: any;
-  try {
-    iframeElements = document.querySelectorAll("iframe");
-  } catch {
-    return;
-  }
+  if (!DOMParserConstructor || preScannedIframeIds.length === 0) return;
+  const iframeElements = wrapStartupElements(preScannedIframeIds);
   const win = ksGlobal.window ?? globalThis;
   for (const iframeElement of iframeElements as any) {
     if (!iframeElement) continue;
@@ -4581,13 +4581,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     );
     state.document = built.document;
     state.window = built.window;
+    state.resolveNodeId = built.nodeFor || (() => null);
+    const startupScan = built.startupScan;
     try {
-      void resolveExternalSvgSprites();
+      void resolveExternalSvgSprites(wrapStartupElements(startupScan.svgUses));
     } catch {}
     state.setReadyState = built.setReadyState || (() => {});
     state.drainCookieWrites = built.drainCookieWrites || (() => []);
     state.setCookieString = built.setCookieString || (() => {});
-    state.resolveNodeId = built.nodeFor || (() => null);
     state.notifyImageResults = built.notifyImageResults || (() => {});
     state.notifyStylesheetResults = built.notifyStylesheetResults || (() => {});
     getInternalState().fetchTextTrack = (url: string) => fetchTextResource(url, "TextTrack");
@@ -4612,8 +4613,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       resourceTimings,
       crossOriginIsolated: navigateOptions?.crossOriginIsolated === true,
     });
-    startParserStylePreloads();
-    preinstallStaticIframes();
+    startParserStylePreloads(startupScan.preloadLinks);
+    preinstallStaticIframes(startupScan.iframes);
     ksSpan("dom.mark_engine_functions", null, () =>
       markEngineFunctions(
         [globalThis, state.window, state.document],
@@ -4676,7 +4677,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     // reaches its own element after inserts shift the ordinals, or after it leaves the tree.
     const parserScripts = new Map<number, { node: ShimElement; src: string }>();
     try {
-      const nodes = scriptsInScanOrder();
+      const nodes = wrapStartupElements(startupScan.scripts);
       for (let i = 0; i < nodes.length; i++) {
         const node = nodes[i];
         const parsedSrc = node?.getAttribute?.("src")?.trim();

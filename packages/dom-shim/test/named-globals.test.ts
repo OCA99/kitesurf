@@ -47,6 +47,7 @@ vi.mock("../src/state.js", async (importOriginal) => {
 import { getInternalState } from "../src/internal-state.js";
 import {
   installConnectedNamedGlobals,
+  installInitialNamedGlobals,
   installNamedPropertiesObject,
   syncNamedGlobals,
 } from "../src/window.js";
@@ -333,4 +334,17 @@ it("keeps a page-replaced accessor on the named properties object when the eleme
   installNamedPropertiesObject();
   expect(Object.getOwnPropertyDescriptor(proto, NAME)?.get).toBe(customGet);
   Reflect.deleteProperty(proto, NAME);
+});
+
+it("stamps pre-scanned bare identifiers without overwriting prototype members or non-identifiers", () => {
+  installNamedPropertiesObject();
+  const a = { localName: "div" };
+  const b = { localName: "span" };
+  connect(NODE, NAME, a);
+  connect(NODE + 1, "hyphen-id", b);
+  installInitialNamedGlobals([NAME, "toString", "hyphen-id"].join("\x00"));
+
+  expect(globalValue(NAME)).toBe(a);
+  expect("hyphen-id" in globalThis).toBe(false);
+  expect(globalValue("toString")).toBe(Object.prototype.toString);
 });

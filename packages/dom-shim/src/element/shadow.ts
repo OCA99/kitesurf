@@ -266,13 +266,24 @@ defineAttribute(Element.prototype, "shadowRoot", {
 export function applyDeclarativeShadowRoots(
   root: Pick<Idl.Document, "querySelectorAll">,
   contextHost?: number,
+  preScannedTemplateIds?: readonly number[],
 ): void {
   // Blitz parses declarative shadow templates as ordinary templates.
-  let tpls: Idl.NodeList | null = null;
-  try {
-    tpls = root.querySelectorAll("template[shadowrootmode]");
-  } catch {
-    return;
+  let tpls: ArrayLike<unknown> | null = null;
+  if (preScannedTemplateIds !== undefined) {
+    if (preScannedTemplateIds.length === 0) return;
+    const wrapped: Element[] = [];
+    for (let i = 0; i < preScannedTemplateIds.length; i++) {
+      const el = nodeFor(preScannedTemplateIds[i]);
+      if (el && el.nodeType === ELEMENT_NODE) wrapped.push(el as Element);
+    }
+    tpls = wrapped;
+  } else {
+    try {
+      tpls = root.querySelectorAll("template[shadowrootmode]");
+    } catch {
+      return;
+    }
   }
   if (!tpls || !tpls.length) return;
   for (let i = 0; i < tpls.length; i++) {

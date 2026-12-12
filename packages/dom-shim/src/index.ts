@@ -4,7 +4,7 @@
 
 // Builds one page generation's DOM shim and wires its document, Window, and PageScript hooks.
 
-import type { DomHandle, KsNodeIdentity } from "../../core/pkg/kitesurf_core";
+import type { DomHandle, KsNodeIdentity, KsStartupScan } from "../../core/pkg/kitesurf_core";
 import type { BuildDocumentOpts } from "./state.js";
 
 import { getInternalState } from "./internal-state.js";
@@ -593,7 +593,8 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
 
   const { window, Window } = installWindow(document);
   installNamedPropertiesObject();
-  installInitialNamedGlobals();
+  const startupScan: KsStartupScan = dom.startupScan();
+  installInitialNamedGlobals(startupScan.namedIds);
 
   createModelContext({
     getWindow: () => window,
@@ -884,7 +885,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     __ks_commitTextChange: (target: unknown) => {
       if (target instanceof Element) fireChangeOnFocusLoss(target);
     },
-    applyDeclarativeShadowRoots: () => applyDeclarativeShadowRoots(document),
+    applyDeclarativeShadowRoots: () =>
+      applyDeclarativeShadowRoots(document, undefined, startupScan.shadowTemplates),
+    startupScan,
     // Its accessors print as native through their shared source (window.ts), so
     // markEngineFunctions skips it.
     namedPropertiesObject: namedPropertiesObject(),

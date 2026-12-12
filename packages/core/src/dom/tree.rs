@@ -6,7 +6,7 @@
 
 use std::panic;
 
-use blitz_dom::node::ChildIds;
+use blitz_dom::node::{ChildIds, ElementData};
 use blitz_dom::{local_name, ns, BaseDocument, LocalName, Namespace, Node, NodeData};
 use blitz_traits::NodeId;
 use wasm_bindgen::prelude::*;
@@ -1789,15 +1789,79 @@ impl DomHandle {
         let internal_id = self.resolve_node_id(node_id)?;
         let doc = self.doc.try_borrow().ok()?;
         let value = match &doc.get_node(internal_id)?.data {
-            NodeData::Element(data) | NodeData::AnonymousBlock(data) => data
-                .attrs
-                .iter()
-                .find(|a| a.prefix().is_none() && &*a.name.local == "id" && !a.value.is_empty())
-                .map(|a| a.value.to_string()),
+            NodeData::Element(data) | NodeData::AnonymousBlock(data) => {
+                unprefixed_id(data).map(str::to_owned)
+            }
             _ => None,
         };
         drop(doc);
         value
+    }
+
+    /// Single preorder light-DOM pass collecting the buckets needed during document startup
+    /// (`namedIds`, declarative shadow templates, `<svg><use>`, preload links, iframes, scripts).
+    #[wasm_bindgen(js_name = "startupScan", unchecked_return_type = "KsStartupScan")]
+    pub fn startup_scan(&self) -> Result<JsValue, JsError> {
+        let scan = self.collect_startup_scan();
+        serde_wasm_bindgen::to_value(&scan).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    pub(crate) fn collect_startup_scan(&self) -> StartupScanResult {
+        self.flush_slot_assignments();
+        let mut out = StartupScanResult::default();
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return out,
+        };
+        let mut handles = self.node_handles.borrow_mut();
+        let mut seen_ids: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
+        let mut stack: Vec<(NodeId, bool)> = doc
+            .root_node()
+            .children()
+            .into_iter()
+            .rev()
+            .map(|id| (id, false))
+            .collect();
+        while let Some((id, in_svg)) = stack.pop() {
+            let Some(node) = doc.get_node(id) else {
+                continue;
+            };
+            let mut child_in_svg = in_svg;
+            if let Some(data) = node.element_data() {
+                if !data.attrs.is_empty() {
+                    record_bare_named_id(data, &mut seen_ids, &mut out);
+                }
+                let local = &data.name.local;
+                if *local == local_name!("template") {
+                    if has_unprefixed_attr(data, &local_name!("shadowrootmode")) {
+                        out.shadow_templates.push(handles.external_for(id));
+                    }
+                    // Template contents stay inert until cloned or attached as a shadow root.
+                    continue;
+                } else if *local == local_name!("svg") {
+                    child_in_svg = true;
+                } else if in_svg && *local == local_name!("use") {
+                    out.svg_uses.push(handles.external_for(id));
+                } else if *local == local_name!("link") {
+                    if has_preload_rel(data) {
+                        out.preload_links.push(handles.external_for(id));
+                    }
+                } else if *local == local_name!("iframe") {
+                    out.iframes.push(handles.external_for(id));
+                } else if *local == local_name!("script") {
+                    out.scripts.push(handles.external_for(id));
+                }
+            }
+            stack.extend(
+                node.children()
+                    .into_iter()
+                    .rev()
+                    .map(|child| (child, child_in_svg)),
+            );
+        }
+        drop(handles);
+        drop(doc);
+        out
     }
 
     // Wrapper creation does not need CDP ids, child counts or attribute snapshots.
@@ -2219,4 +2283,71 @@ impl DomHandle {
             .map_err(|e| JsError::new(&format!("serialized DOM is not UTF-8: {e}")))?;
         Ok(DomHandle::new(html, base_url))
     }
+}
+
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StartupScanResult {
+    pub(crate) named_ids: String,
+    pub(crate) shadow_templates: Vec<u32>,
+    pub(crate) svg_uses: Vec<u32>,
+    pub(crate) preload_links: Vec<u32>,
+    pub(crate) iframes: Vec<u32>,
+    pub(crate) scripts: Vec<u32>,
+}
+
+fn unprefixed_id(data: &ElementData) -> Option<&str> {
+    data.attrs
+        .iter()
+        .find(|a| a.prefix().is_none() && a.name.local == local_name!("id") && !a.value.is_empty())
+        .map(|a| a.value.as_str())
+}
+
+fn has_unprefixed_attr(data: &ElementData, local: &LocalName) -> bool {
+    data.attrs
+        .iter()
+        .any(|a| a.prefix().is_none() && a.name.local == *local)
+}
+
+fn has_preload_rel(data: &ElementData) -> bool {
+    data.attrs.iter().any(|a| {
+        a.prefix().is_none()
+            && a.name.local == local_name!("rel")
+            && a.value
+                .split_ascii_whitespace()
+                .any(|t| t.eq_ignore_ascii_case("preload"))
+    })
+}
+
+/// Only valid bare JS identifiers need accessors on `namedPropertiesObject`; hyphenated and
+/// punctuated ids remain reachable on `window`/`self` via the Proxy. Keep in sync with
+/// `isBareNamedProperty` in `packages/dom-shim/src/window.ts`.
+fn is_bare_named_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if first.is_ascii() && !first.is_ascii_alphabetic() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || !b.is_ascii())
+}
+
+fn record_bare_named_id<'a>(
+    data: &'a ElementData,
+    seen: &mut rustc_hash::FxHashSet<&'a str>,
+    out: &mut StartupScanResult,
+) {
+    let Some(id_val) = unprefixed_id(data) else {
+        return;
+    };
+    if !is_bare_named_id(id_val) || !seen.insert(id_val) {
+        return;
+    }
+    if !out.named_ids.is_empty() {
+        out.named_ids.push('\0');
+    }
+    out.named_ids.push_str(id_val);
 }
