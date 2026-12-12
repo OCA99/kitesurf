@@ -35,6 +35,18 @@ pub(crate) fn is_scroll_container(node: &Node) -> bool {
     })
 }
 
+fn is_user_scrollable_overflow(overflow: ::style::values::computed::Overflow) -> bool {
+    use ::style::values::computed::Overflow;
+    matches!(overflow, Overflow::Scroll | Overflow::Auto)
+}
+
+fn is_user_scroll_container(node: &Node) -> bool {
+    node.primary_styles().is_some_and(|styles| {
+        is_user_scrollable_overflow(styles.clone_overflow_x())
+            || is_user_scrollable_overflow(styles.clone_overflow_y())
+    })
+}
+
 fn is_fixed_position(node: &Node) -> bool {
     use ::style::properties::generated::longhands::position::computed_value::T as Position;
     node.primary_styles()
@@ -147,9 +159,11 @@ fn transformed_child_overflow_end(
         (local_left + own_right) as f64 * scale,
         own_bottom as f64 * scale,
     );
+    // Sticky pin shifts are visual-only; measure overflow from the static layout box.
+    let pin = child.pin_offset();
     let translate = Affine::translate((
-        layout.location.x as f64 * scale,
-        layout.location.y as f64 * scale,
+        (layout.location.x - pin.x) as f64 * scale,
+        (layout.location.y - pin.y) as f64 * scale,
     ));
     let bbox = (translate * t).transform_rect_bbox(local);
     let (right, bottom) = if parent_is_rtl {
@@ -249,7 +263,6 @@ fn compute_root_scroll_excess(
     layout: &taffy::Layout,
     scale: f64,
 ) -> (f32, f32) {
-    use ::style::properties::generated::longhands::position::computed_value::T as Position;
     let mut scroll_width = 0.0_f32;
     let mut scroll_height = 0.0_f32;
     let root_client_width = (layout.size.width - layout.border.left - layout.border.right).max(0.0);
@@ -261,9 +274,7 @@ fn compute_root_scroll_excess(
         (child
             .element_data()
             .is_some_and(|element| element.name.local == local_name!("body"))
-            && child
-                .primary_styles()
-                .is_none_or(|styles| *styles.get_box().get_position() != Position::Fixed))
+            && !is_fixed_position(child))
         .then_some(child)
     });
     let parent_is_rtl = is_rtl(node);
@@ -281,13 +292,7 @@ fn compute_root_scroll_excess(
         .chain(hoisted_children.iter())
         .flat_map(|children| children.iter());
     for child in root_children.filter_map(|id| doc.get_node(*id)) {
-        if Some(child.id()) == body_id {
-            continue;
-        }
-        if child
-            .primary_styles()
-            .is_some_and(|styles| *styles.get_box().get_position() == Position::Fixed)
-        {
+        if Some(child.id()) == body_id || is_fixed_position(child) {
             continue;
         }
         let ((child_right, child_bottom), _) =
@@ -481,8 +486,8 @@ impl DomHandle {
                     (
                         matches!(ox, Overflow::Scroll | Overflow::Auto | Overflow::Hidden),
                         matches!(oy, Overflow::Scroll | Overflow::Auto | Overflow::Hidden),
-                        matches!(ox, Overflow::Scroll | Overflow::Auto),
-                        matches!(oy, Overflow::Scroll | Overflow::Auto),
+                        is_user_scrollable_overflow(ox),
+                        is_user_scrollable_overflow(oy),
                         matches!(
                             overscroll_x,
                             OverscrollBehavior::Contain | OverscrollBehavior::None
@@ -498,16 +503,7 @@ impl DomHandle {
             let scale = doc.viewport().scale_f64();
             let root = doc.root_element();
             let (mut scroll_width, mut scroll_height) = if node.id() == root.id() {
-                let epoch = self.layout_epoch.get();
-                match self.root_scroll_excess.get() {
-                    Some((cached_epoch, width, height)) if cached_epoch == epoch => (width, height),
-                    _ => {
-                        let excess = compute_root_scroll_excess(&doc, node, &layout, scale);
-                        self.root_scroll_excess
-                            .set(Some((epoch, excess.0, excess.1)));
-                        excess
-                    }
-                }
+                self.cached_root_scroll_excess(&doc, node, &layout, scale)
             } else {
                 node_scroll_excess(&doc, node, scale)
             };
@@ -722,6 +718,66 @@ impl DomHandle {
         }
         scrolled
     }
+
+    fn cached_root_scroll_excess(
+        &self,
+        doc: &BaseDocument,
+        node: &Node,
+        layout: &taffy::Layout,
+        scale: f64,
+    ) -> (f32, f32) {
+        let epoch = self.layout_epoch.get();
+        let scale_bits = scale.to_bits();
+        match self.root_scroll_excess.get() {
+            Some((e, s, w, h)) if e == epoch && s == scale_bits => (w, h),
+            _ => {
+                let (w, h) = compute_root_scroll_excess(doc, node, layout, scale);
+                self.root_scroll_excess.set(Some((epoch, scale_bits, w, h)));
+                (w, h)
+            }
+        }
+    }
+
+    /// Walk ancestors from `start_id` (stopping before `stop_id`) and return the first node
+    /// with `overflow: auto | scroll` on either axis without computing subtree scroll excess.
+    #[wasm_bindgen(js_name = "nextWheelScrollable")]
+    pub fn next_wheel_scrollable(&self, start_id: u32, stop_id: i32, max_hops: u32) -> i32 {
+        self.ensure_layout();
+        let Some(mut cur) = self.resolve_node_id(start_id) else {
+            return -1;
+        };
+        let stop = if stop_id >= 0 {
+            self.resolve_node_id(stop_id as u32)
+        } else {
+            None
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return -1,
+        };
+        let mut found: Option<NodeId> = None;
+        for _ in 0..max_hops {
+            if Some(cur) == stop {
+                break;
+            }
+            let Some(node) = doc.get_node(cur) else {
+                break;
+            };
+            if is_user_scroll_container(node) {
+                found = Some(cur);
+                break;
+            }
+            let Some(parent) = node.parent_id() else {
+                break;
+            };
+            cur = parent;
+        }
+        drop(doc);
+        match found {
+            Some(id) => self.external_node_id_i32(id),
+            None => -1,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -765,5 +821,97 @@ mod tests {
         let info = scroll_info(&dom, "#t");
         assert_eq!((info.client_width, info.client_height), (304.0, 204.0));
         assert_eq!((info.client_left, info.client_top), (20.0, 10.0));
+    }
+
+    #[test]
+    fn next_wheel_scrollable_skips_non_scrollable_and_hidden_ancestors() {
+        let dom = document(
+            r#"<!DOCTYPE html><body>
+            <div id="outer" style="overflow-y:scroll;height:100px">
+              <div id="hidden" style="overflow:hidden;height:100px">
+                <div id="inner" style="overflow:auto;height:80px">
+                  <div id="plain"><p id="leaf">text</p></div>
+                </div>
+              </div>
+            </div></body>"#,
+        );
+        let html = query_selector_id(&dom, "html") as i32;
+        let leaf = query_selector_id(&dom, "#leaf");
+        let inner = query_selector_id(&dom, "#inner");
+        let outer = query_selector_id(&dom, "#outer");
+        assert_eq!(dom.next_wheel_scrollable(leaf, html, 64), inner as i32);
+        let inner_parent = dom.parent_id(inner) as u32;
+        assert_eq!(
+            dom.next_wheel_scrollable(inner_parent, html, 64),
+            outer as i32,
+            "overflow:hidden must be skipped to reach the outer scroller"
+        );
+        let outer_parent = dom.parent_id(outer) as u32;
+        assert_eq!(dom.next_wheel_scrollable(outer_parent, html, 64), -1);
+    }
+
+    #[test]
+    fn next_wheel_scrollable_respects_stop_id_and_hop_limit() {
+        let dom = document(
+            r#"<!DOCTYPE html><html style="overflow:auto"><body>
+            <div id="a"><div id="b"><p id="leaf">text</p></div></div></body></html>"#,
+        );
+        let html = query_selector_id(&dom, "html") as i32;
+        let leaf = query_selector_id(&dom, "#leaf");
+        assert_eq!(
+            dom.next_wheel_scrollable(leaf, html, 64),
+            -1,
+            "must stop before stop_id even when html has overflow:auto"
+        );
+        assert_eq!(
+            dom.next_wheel_scrollable(leaf, -1, 4),
+            -1,
+            "four hops stop at body before reaching html"
+        );
+        assert_eq!(
+            dom.next_wheel_scrollable(leaf, -1, 5),
+            html,
+            "five hops reach html (leaf, #b, #a, body, html)"
+        );
+    }
+
+    #[test]
+    fn root_scroll_excess_cache_hits_on_scroll_and_invalidates_on_relayout() {
+        let dom = document(
+            r#"<!DOCTYPE html><html style="height:100%"><body style="margin:0;height:100%">
+            <div id="spacer" style="height:2000px"></div></body></html>"#,
+        );
+        assert_eq!(dom.root_scroll_excess.get(), None);
+        let first = scroll_info(&dom, "html");
+        assert_eq!(first.scroll_height, 1400.0);
+        let cached = dom.root_scroll_excess.get().expect("root excess cached");
+        assert_eq!(cached.0, dom.layout_epoch());
+        assert_eq!(cached.3, 1400.0);
+
+        dom.set_page_scroll(0.0, 500.0);
+        let after_scroll = scroll_info(&dom, "html");
+        assert_eq!(after_scroll.scroll_height, 1400.0);
+        assert_eq!(dom.root_scroll_excess.get(), Some(cached));
+
+        let spacer = query_selector_id(&dom, "#spacer");
+        dom.set_attribute(spacer, "style", "height:3200px");
+        let after_grow = scroll_info(&dom, "html");
+        assert_eq!(after_grow.scroll_height, 2600.0);
+        let refreshed = dom.root_scroll_excess.get().expect("root excess refreshed");
+        assert_ne!(refreshed.0, cached.0);
+        assert_eq!(refreshed.3, 2600.0);
+    }
+
+    #[test]
+    fn root_scroll_excess_ignores_sticky_pin_offset_with_transform() {
+        let dom = document(
+            r#"<!DOCTYPE html><html style="height:100%"><body style="margin:0;height:600px">
+            <div style="height:700px"></div>
+            <div id="s" style="position:sticky;bottom:0;height:50px;width:100px;transform:translateX(1px)"></div>
+            </body></html>"#,
+        );
+        assert_eq!(scroll_info(&dom, "html").scroll_height, 150.0);
+        dom.set_page_scroll(0.0, 300.0);
+        assert_eq!(scroll_info(&dom, "html").scroll_height, 150.0);
     }
 }

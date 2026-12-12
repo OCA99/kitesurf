@@ -808,9 +808,9 @@ pub struct DomHandle {
     /// Bumped by every resolve that succeeded (a panicked one leaves it), so a size
     /// poll can tell "nothing relaid out since I looked" without re-reading geometry.
     layout_epoch: Cell<u32>,
-    /// Cached `(layout_epoch, scroll_width, scroll_height)` for the root element so scroll ticks
-    /// do not re-walk the DOM tree while layout is unchanged.
-    root_scroll_excess: Cell<Option<(u32, f32, f32)>>,
+    /// Cached `(layout_epoch, scale_bits, scroll_width, scroll_height)` for the root element so
+    /// scroll ticks do not re-walk the DOM tree while layout is unchanged.
+    root_scroll_excess: Cell<Option<(u32, u64, f32, f32)>>,
     /// Cached pinned rects keyed on `(layout_epoch, scroll_x_bits, scroll_y_bits)`.
     pinned_rects_cache: RefCell<Option<PinnedRectsCacheEntry>>,
     /// Pinned candidates per `layout_epoch`: `None` when a node has a fixed background, so a

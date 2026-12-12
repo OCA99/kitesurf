@@ -56,19 +56,34 @@ function scrollOffset(): { x: number; y: number } {
   return { x: localScrollX, y: localScrollY };
 }
 
+function resolveScrollOffsets(
+  nodeId: number,
+  layoutInfo: AuthScrollInfoSnapshot,
+): { scrollTop: number; scrollLeft: number } {
+  if (typeof layoutInfo.scrollTop === "number" && typeof layoutInfo.scrollLeft === "number") {
+    return { scrollTop: layoutInfo.scrollTop, scrollLeft: layoutInfo.scrollLeft };
+  }
+  let wasmInfo: KsScrollInfo | null = null;
+  try {
+    wasmInfo = dom.nodeScrollInfo(nodeId);
+  } catch {}
+  return {
+    scrollTop: wasmInfo?.scrollTop ?? layoutInfo.scrollTop ?? 0,
+    scrollLeft: wasmInfo?.scrollLeft ?? layoutInfo.scrollLeft ?? 0,
+  };
+}
+
 function nodeScrollInfoSafe(nodeId: number): AuthScrollInfoSnapshot | null {
   const scrollInfoCb = getScrollInfoByAuthIdCb();
   if (scrollInfoCb) {
     try {
       const layoutInfo = scrollInfoCb(nodeId);
       if (layoutInfo && typeof layoutInfo === "object") {
-        let wasmInfo: KsScrollInfo | null = null;
-        try {
-          wasmInfo = dom.nodeScrollInfo(nodeId);
-        } catch {}
+        // Reuse scroll offsets from the callback instead of calling dom.nodeScrollInfo twice.
+        const { scrollTop, scrollLeft } = resolveScrollOffsets(nodeId, layoutInfo);
         return {
-          scrollTop: wasmInfo?.scrollTop ?? layoutInfo.scrollTop ?? 0,
-          scrollLeft: wasmInfo?.scrollLeft ?? layoutInfo.scrollLeft ?? 0,
+          scrollTop,
+          scrollLeft,
           scrollWidth: layoutInfo.scrollWidth ?? 0,
           scrollHeight: layoutInfo.scrollHeight ?? 0,
           clientWidth: layoutInfo.clientWidth ?? 0,
@@ -203,6 +218,12 @@ function scrollByWheel(hitNodeId: number, dx: number, dy: number): boolean {
   let cur = hitNodeId;
   let safety = 0;
   while (cur != null && cur >= 0 && cur !== htmlId && safety < MAX_SCROLL_CHAIN_HOPS) {
+    try {
+      cur = dom.nextWheelScrollable(cur, htmlId, MAX_SCROLL_CHAIN_HOPS);
+    } catch {
+      break;
+    }
+    if (cur < 0 || cur === htmlId) break;
     safety++;
     const info = nodeScrollInfoSafe(cur);
     if (info && scrollNodeByWheel(cur, info, state, cellX, cellY)) return state.handled;
