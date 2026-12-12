@@ -723,10 +723,7 @@ impl DomHandle {
         } else {
             None
         };
-        let candidates = match cached {
-            Some(candidates) => Some(candidates),
-            None => self.scan_pinned_candidates(epoch, &doc),
-        };
+        let candidates = cached.or_else(|| self.scan_pinned_candidates(epoch, &doc));
         let computed = match candidates {
             None | Some(None) => None,
             Some(Some(ids)) if ids.is_empty() => Some(Vec::new()),

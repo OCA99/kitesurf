@@ -65,9 +65,12 @@ import {
 } from "./node-base.js";
 import {
   BRANDED_NODE,
+  CHILD_NODE_METHODS,
+  PARENT_NODE_METHODS,
   finalizeGeneratedInterfaces,
   finalizeInterface,
   idlInterfaceMeta,
+  installAsOwn,
 } from "./webidl.js";
 import { CSS_TYPED_OM_WEBIDL } from "./css-typed-om.webidl.generated.js";
 import {
@@ -501,44 +504,6 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
 
   const DOCUMENT_ID = dom.documentNodeId();
 
-  // An interface class: what these helpers read off it.
-  type InterfaceClass = { readonly prototype: object };
-  function installAsOwn(
-    target: InterfaceClass | null | undefined,
-    sourceProto: object | null | undefined,
-    names: string[],
-  ) {
-    if (!target || !target.prototype || !sourceProto) return;
-    for (const name of names) {
-      if (Object.prototype.hasOwnProperty.call(target.prototype, name)) {
-        const existing = Object.getOwnPropertyDescriptor(target.prototype, name);
-        if (existing && existing.enumerable === false && existing.configurable !== false) {
-          try {
-            Object.defineProperty(target.prototype, name, { ...existing, enumerable: true });
-          } catch {}
-        }
-        continue;
-      }
-      const desc = Object.getOwnPropertyDescriptor(sourceProto, name);
-      if (!desc) continue;
-      try {
-        const newDesc: PropertyDescriptor = {
-          configurable: true,
-          enumerable: true,
-        };
-        if (desc.get || desc.set) {
-          newDesc.get = desc.get;
-          newDesc.set = desc.set;
-        } else {
-          newDesc.value = desc.value;
-          newDesc.writable = true;
-        }
-        Object.defineProperty(target.prototype, name, newDesc);
-      } catch {}
-    }
-  }
-  const CHILD_NODE_METHODS = ["before", "after", "replaceWith", "remove"];
-  const PARENT_NODE_METHODS = ["append", "prepend", "replaceChildren"];
   for (const cls of [CharacterDataNode, DocumentTypeNode]) {
     installAsOwn(cls, NodeBase.prototype, CHILD_NODE_METHODS);
   }

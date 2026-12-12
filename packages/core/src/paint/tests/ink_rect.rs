@@ -274,6 +274,12 @@ fn pinned_rects_rescans_when_a_background_becomes_fixed() {
         None,
         "a fixed background added after the first read cannot be shifted"
     );
+    dom.set_page_scroll(0.0, 100.0);
+    assert_eq!(
+        dom.pinned_rects(),
+        None,
+        "a cached unshiftable page stays unshiftable on scroll"
+    );
     dom.set_attribute(
         b,
         "style",
