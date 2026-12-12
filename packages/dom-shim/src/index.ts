@@ -63,7 +63,12 @@ import {
   GenericNode,
   applyNodeInfo,
 } from "./node-base.js";
-import { finalizeGeneratedInterfaces, finalizeInterface, idlInterfaceMeta } from "./webidl.js";
+import {
+  BRANDED_NODE,
+  finalizeGeneratedInterfaces,
+  finalizeInterface,
+  idlInterfaceMeta,
+} from "./webidl.js";
 import { CSS_TYPED_OM_WEBIDL } from "./css-typed-om.webidl.generated.js";
 import {
   GLOBAL_EVENT_HANDLERS,
@@ -75,32 +80,6 @@ import {
   HTMLElement,
   HTML_ELEMENT_INTERFACES,
   ValidityStateImpl,
-  HTMLInputElement,
-  HTMLTextAreaElement,
-  HTMLSelectElement,
-  HTMLOptionElement,
-  HTMLOptGroupElement,
-  HTMLButtonElement,
-  HTMLLabelElement,
-  HTMLFieldSetElement,
-  HTMLOutputElement,
-  HTMLProgressElement,
-  HTMLMeterElement,
-  HTMLFormElement,
-  HTMLAnchorElement,
-  HTMLAreaElement,
-  HTMLImageElement,
-  HTMLTitleElement,
-  HTMLScriptElement,
-  HTMLLinkElement,
-  HTMLMetaElement,
-  HTMLStyleElement,
-  HTMLBaseElement,
-  HTMLTableElement,
-  HTMLTableRowElement,
-  HTMLTableSectionElement,
-  HTMLDetailsElement,
-  HTMLDialogElement,
   resolveElementClass,
   runCloneSteps,
   runCloneStepsDeep,
@@ -522,8 +501,6 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
 
   const DOCUMENT_ID = dom.documentNodeId();
 
-  installIdlHandlersOn(DocumentImpl.prototype);
-
   // An interface class: what these helpers read off it.
   type InterfaceClass = { readonly prototype: object };
   function installAsOwn(
@@ -569,58 +546,6 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     installAsOwn(cls, NodeBase.prototype, PARENT_NODE_METHODS);
   }
   installAsOwn(HTMLElement, Element.prototype, ["click", "focus", "blur"]);
-
-  function forceEnumerableProtoOwnProps(klass: InterfaceClass | null | undefined) {
-    if (!klass || !klass.prototype) return;
-    const proto = klass.prototype;
-    for (const name of Object.getOwnPropertyNames(proto)) {
-      if (name === "constructor") continue;
-      const desc = Object.getOwnPropertyDescriptor(proto, name);
-      if (!desc) continue;
-      if (desc.enumerable === true) continue;
-      if (desc.configurable === false) continue;
-      try {
-        Object.defineProperty(proto, name, { ...desc, enumerable: true });
-      } catch {}
-    }
-  }
-  for (const cls of [
-    NodeBase,
-    Element,
-    HTMLElement,
-    CharacterDataNode,
-    DocumentTypeNode,
-    DocumentImpl,
-    DocumentFragmentImpl,
-    HTMLInputElement,
-    HTMLTextAreaElement,
-    HTMLSelectElement,
-    HTMLOptionElement,
-    HTMLOptGroupElement,
-    HTMLButtonElement,
-    HTMLLabelElement,
-    HTMLFieldSetElement,
-    HTMLOutputElement,
-    HTMLProgressElement,
-    HTMLMeterElement,
-    HTMLFormElement,
-    HTMLAnchorElement,
-    HTMLAreaElement,
-    HTMLImageElement,
-    HTMLLinkElement,
-    HTMLScriptElement,
-    HTMLMetaElement,
-    HTMLStyleElement,
-    HTMLBaseElement,
-    HTMLTableElement,
-    HTMLTableRowElement,
-    HTMLTableSectionElement,
-    HTMLTitleElement,
-    HTMLDetailsElement,
-    HTMLDialogElement,
-  ]) {
-    forceEnumerableProtoOwnProps(cls);
-  }
   if (!Object.prototype.hasOwnProperty.call(Element.prototype, "webkitMatchesSelector")) {
     Object.defineProperty(Element.prototype, "webkitMatchesSelector", {
       value: function (selector: string) {
@@ -640,6 +565,26 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   setParseFragmentInContext(parseFragmentInContext);
   setDocumentId(DOCUMENT_ID);
   setScopedQueries(scopedQuerySelector, scopedQuerySelectorAll);
+
+  // Define modelContext and finalize DocumentImpl before `new DocumentImpl()` promotes its
+  // prototype to a fast prototype map (redefining ~100 descriptors afterward hits O(N^2)).
+  {
+    const mcDescriptor = Object.getOwnPropertyDescriptor(
+      {
+        get modelContext() {
+          return acquireModelContext(this);
+        },
+      },
+      "modelContext",
+    ) as PropertyDescriptor;
+    mcDescriptor.configurable = true;
+    mcDescriptor.enumerable = true;
+    Object.defineProperty(DetachedDocument.prototype, "modelContext", mcDescriptor);
+    Object.defineProperty(DocumentImpl.prototype, "modelContext", mcDescriptor);
+    Object.defineProperty(ParsedDocument.prototype, "modelContext", mcDescriptor);
+  }
+  finalizeInterface(DocumentImpl, idlInterfaceMeta("Document", BRANDED_NODE));
+  installIdlHandlersOn(DocumentImpl.prototype);
 
   const document = new DocumentImpl();
   document._doctypeMarker = opts.doctypeMarker ?? null;
@@ -661,23 +606,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       }
     },
   });
-  {
-    const mcDescriptor = Object.getOwnPropertyDescriptor(
-      {
-        get modelContext() {
-          return acquireModelContext(this);
-        },
-      },
-      "modelContext",
-    ) as PropertyDescriptor;
-    mcDescriptor.configurable = true;
-    mcDescriptor.enumerable = true;
-    Object.defineProperty(DetachedDocument.prototype, "modelContext", mcDescriptor);
-    Object.defineProperty(DocumentImpl.prototype, "modelContext", mcDescriptor);
-    Object.defineProperty(ParsedDocument.prototype, "modelContext", mcDescriptor);
-  }
 
-  const BRANDED_NODE = { brandOps: true, brandDuck: true, brandAttrs: true };
   installEventTargetWhen(KsEventTarget.prototype);
   installEventTargetWhen(Window.prototype);
   finalizeInterface(KsEventTarget, idlInterfaceMeta("EventTarget", { brandOps: true }));
@@ -735,9 +664,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   finalizeInterface(DocumentFragmentImpl, idlInterfaceMeta("DocumentFragment", BRANDED_NODE));
   finalizeInterface(ShadowRootImpl, idlInterfaceMeta("ShadowRoot", BRANDED_NODE));
   finalizeInterface(AttrCls, idlInterfaceMeta("Attr", { ...BRANDED_NODE, parent: NodeBase }));
-  installIdlHandlersOn(DetachedDocument.prototype);
+  // Handler accessors already carry BRAND_WRAPPED, so install after finalizeInterface.
   finalizeInterface(DetachedDocument, idlInterfaceMeta("Document", BRANDED_NODE));
-  finalizeInterface(DocumentImpl, idlInterfaceMeta("Document", BRANDED_NODE));
+  installIdlHandlersOn(DetachedDocument.prototype);
   finalizeInterface(XMLDocument, idlInterfaceMeta("XMLDocument"));
   finalizeInterface(
     DOMImplementationCls,

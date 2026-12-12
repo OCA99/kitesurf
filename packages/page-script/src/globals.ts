@@ -16,6 +16,7 @@ import {
   ks_is_bridged,
   ks_parse_inline_style,
   ks_set_boa_strict,
+  ks_snapshot_v8_intrinsics,
   XmlDocument,
 } from "./wasm-glue.js";
 import { matchWasmByUrl, matchWasmByBytes, matchWasmByBytesSync } from "./wasm-baked.ts";
@@ -575,10 +576,12 @@ export function installGlobals(
           value: originalFunction.name,
           configurable: true,
         });
-        Object.defineProperty(wrapped, "length", {
-          value: originalFunction.length,
-          configurable: true,
-        });
+        if (wrapped.length !== originalFunction.length) {
+          Object.defineProperty(wrapped, "length", {
+            value: originalFunction.length,
+            configurable: true,
+          });
+        }
       } catch {}
     };
     const rewrapGetter = (originalFunction: PropertyDescriptor["get"]) => {
@@ -592,13 +595,18 @@ export function installGlobals(
     };
     const rewrapSetter = (originalFunction: PropertyDescriptor["set"]) => {
       if (typeof originalFunction !== "function") return undefined;
-      const wrapped: NonNullable<PropertyDescriptor["set"]> = function (this: unknown) {
+      const wrapped: NonNullable<PropertyDescriptor["set"]> = function (
+        this: unknown,
+        _value: unknown,
+      ) {
         const setter: Function = originalFunction;
         return setter.apply(this, arguments);
       };
       preserveFunctionShape(wrapped, originalFunction);
       return wrapped;
     };
+    const updates: PropertyDescriptorMap = Object.create(null);
+    let hasUpdates = false;
     for (const name of names) {
       if (Object.prototype.hasOwnProperty.call(proto, name)) continue;
       let prototype = Object.getPrototypeOf(proto);
@@ -608,15 +616,24 @@ export function installGlobals(
         if (!descriptor) prototype = Object.getPrototypeOf(prototype);
       }
       if (descriptor && (descriptor.get || descriptor.set)) {
-        const copy: PropertyDescriptor = {
+        updates[name] = {
           configurable: descriptor.configurable,
           enumerable: descriptor.enumerable,
           get: rewrapGetter(descriptor.get),
           set: rewrapSetter(descriptor.set),
         };
-        try {
-          Object.defineProperty(proto, name, copy);
-        } catch {}
+        hasUpdates = true;
+      }
+    }
+    if (hasUpdates) {
+      try {
+        Object.defineProperties(proto, updates);
+      } catch {
+        for (const name of Object.keys(updates)) {
+          try {
+            Object.defineProperty(proto, name, updates[name]!);
+          } catch {}
+        }
       }
     }
   };
@@ -2063,22 +2080,29 @@ export function installGlobals(
     ] as const satisfies readonly (keyof BuildDocumentResult)[]) {
       if (built[constructorName]) ksGlobalByKey[constructorName] = built[constructorName];
     }
-    ks_eval_page(`
-      for (const valueConstructor of [
-        CSSUnparsedValue,
-        CSSNumericArray,
-        CSSTransformValue,
-      ]) {
-        for (const name of ["entries", "keys", "values", "forEach"]) {
-          Object.defineProperty(valueConstructor.prototype, name, {
-            value: Array.prototype[name], writable: true, enumerable: true, configurable: true
-          });
-        }
-        Object.defineProperty(valueConstructor.prototype, Symbol.iterator, {
-          value: Array.prototype[Symbol.iterator], writable: true, enumerable: false, configurable: true
+    // Snapshot pristine V8 intrinsics before page scripts run, keeping Boa lazy until needed.
+    ks_snapshot_v8_intrinsics();
+    for (const valueConstructor of [
+      built.CSSUnparsedValue,
+      built.CSSNumericArray,
+      built.CSSTransformValue,
+    ]) {
+      if (!valueConstructor) continue;
+      for (const name of ["entries", "keys", "values", "forEach"] as const) {
+        Object.defineProperty(valueConstructor.prototype, name, {
+          value: Array.prototype[name],
+          writable: true,
+          enumerable: true,
+          configurable: true,
         });
       }
-    `);
+      Object.defineProperty(valueConstructor.prototype, Symbol.iterator, {
+        value: Array.prototype[Symbol.iterator],
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
     if (built.AbstractRange) globalThis.AbstractRange = built.AbstractRange;
     if (built.Range) globalThis.Range = built.Range;
     if (built.StaticRange) globalThis.StaticRange = built.StaticRange;

@@ -49,6 +49,21 @@ describe("markEngineFunctions", () => {
     expect(source(inBytes)).not.toContain("[native code]");
   });
 
+  it("marks prototype methods as native without walking their own properties", () => {
+    installNativeToString();
+    const protoMethod = unnamed();
+    const nested = unnamed();
+    Object.defineProperty(protoMethod, "nested", { value: nested, configurable: true });
+    class Sample {}
+    Object.defineProperty(Sample.prototype, "action", {
+      value: protoMethod,
+      configurable: true,
+    });
+    markEngineFunctions([{ Sample }]);
+    expect(source(protoMethod)).toBe("function action() { [native code] }");
+    expect(source(nested)).not.toContain("[native code]");
+  });
+
   it("does not walk into a skipped object on a root's prototype chain", () => {
     installNativeToString();
     const skipped = {};

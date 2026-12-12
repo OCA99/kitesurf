@@ -206,6 +206,7 @@ function installIdlHandlersOn(
   proto: object,
   names: readonly EventHandlerName[] = idlEventHandlerNames,
 ): void {
+  const descs: PropertyDescriptorMap = Object.create(null);
   for (const propName of names) {
     const eventType = propName.slice(2);
     const lenient = LEGACY_LENIENT_THIS.has(propName);
@@ -257,13 +258,14 @@ function installIdlHandlersOn(
       slots[eventType] = { fn: value, wrapper };
       this.addEventListener?.(eventType, wrapper, false);
     }, "set " + propName);
-    Object.defineProperty(proto, propName, {
+    descs[propName] = {
       configurable: true,
       enumerable: true,
       get: getter,
       set: setter,
-    });
+    };
   }
+  Object.defineProperties(proto, descs);
 }
 
 export { idlEventHandlerNameSet, installAttrEventHandler, installIdlHandlersOn };

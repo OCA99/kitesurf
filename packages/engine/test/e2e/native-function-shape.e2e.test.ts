@@ -40,3 +40,49 @@ test("engine functions stringify as native code under their own names", async ({
     pageArrow: "() => 1",
   });
 }, 60_000);
+
+test("pre-marked WebIDL prototypes, patched globals, and ES intrinsics stringify as native code", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><title>t</title><script>
+    var F = Function.prototype.toString;
+    var href = Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype, "href");
+    var onclick = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "onclick");
+    var fillStyle = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, "fillStyle");
+    var blobType = Object.getOwnPropertyDescriptor(Blob.prototype, "type");
+    var div = document.createElement("div");
+    document.title = JSON.stringify({
+      elGetAttr: F.call(Element.prototype.getAttribute),
+      htmlClick: F.call(HTMLElement.prototype.click),
+      htmlCtor: F.call(HTMLElement.prototype.constructor),
+      divProtoCtor: F.call(Object.getPrototypeOf(div).constructor),
+      hrefGet: F.call(href.get),
+      hrefSet: F.call(href.set),
+      onclickGet: F.call(onclick.get),
+      onclickSet: F.call(onclick.set),
+      canvasFillRect: F.call(CanvasRenderingContext2D.prototype.fillRect),
+      canvasFillStyleGet: F.call(fillStyle.get),
+      canvasFillStyleSet: F.call(fillStyle.set),
+      blobTypeGet: F.call(blobType.get),
+      docBodyGet: F.call(Object.getOwnPropertyDescriptor(Document.prototype, "body").get),
+    });
+  </script>`,
+  );
+  expect(JSON.parse(await page.title())).toEqual({
+    elGetAttr: "function getAttribute() { [native code] }",
+    htmlClick: "function click() { [native code] }",
+    htmlCtor: "function HTMLElement() { [native code] }",
+    divProtoCtor: "function HTMLDivElement() { [native code] }",
+    hrefGet: "function get href() { [native code] }",
+    hrefSet: "function set href() { [native code] }",
+    onclickGet: "function get onclick() { [native code] }",
+    onclickSet: "function set onclick() { [native code] }",
+    canvasFillRect: "function fillRect() { [native code] }",
+    canvasFillStyleGet: "function get fillStyle() { [native code] }",
+    canvasFillStyleSet: "function set fillStyle() { [native code] }",
+    blobTypeGet: "function get type() { [native code] }",
+    docBodyGet: "function get body() { [native code] }",
+  });
+}, 60_000);
