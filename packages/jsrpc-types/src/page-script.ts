@@ -124,6 +124,12 @@ export interface NavigateOptions {
   earlyScene?: { producer?: "client" };
 }
 
+export interface ModuleLoadError {
+  readonly src: string;
+  readonly domIndex?: number;
+  readonly message: string;
+}
+
 export interface SameDocumentNavigationEvent {
   url: string;
   navigationType: "fragment" | "historyApi" | "other";

@@ -50,81 +50,7 @@ function makeBrandCheck(proto: object, duck: boolean | undefined): (v: unknown) 
       typeof Reflect.get(v, "nodeType") === "number");
 }
 
-function defineLength(fn: Function, value: number, checked = false): void {
-  const desc: PropertyDescriptor = {
-    value,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  };
-  if (checked) redefine(fn, "length", desc);
-  else Object.defineProperty(fn, "length", desc);
-}
-
 export const BRANDED_NODE = { brandOps: true, brandDuck: true, brandAttrs: true } as const;
-
-function invokeOp(
-  fn: Function,
-  required: number | undefined,
-  check: (v: unknown) => boolean,
-  promiseReturning: boolean | undefined,
-  receiver: unknown,
-  args: IArguments,
-): unknown {
-  if (!check(receiver)) {
-    const err = new TypeError("Illegal invocation");
-    if (promiseReturning) return Promise.reject(err);
-    throw err;
-  }
-  if (required !== undefined && args.length < required) {
-    const err = new TypeError(
-      `Failed to execute '${fn.name}': ${required} argument` +
-        (required === 1 ? "" : "s") +
-        ` required, but only ${args.length} present.`,
-    );
-    if (promiseReturning) return Promise.reject(err);
-    throw err;
-  }
-  const result: unknown = fn.apply(receiver, args);
-  return result;
-}
-
-function makeOpWrapper(
-  expectedLen: number,
-  fn: Function,
-  required: number | undefined,
-  check: (v: unknown) => boolean,
-  promiseReturning?: boolean,
-): Function {
-  // Match common WebIDL arities directly so V8 skips defineProperty(wrapped, "length").
-  switch (expectedLen) {
-    case 0:
-      return function (this: unknown) {
-        // eslint-disable-next-line prefer-rest-params
-        return invokeOp(fn, required, check, promiseReturning, this, arguments);
-      };
-    case 1:
-      return function (this: unknown, _a: unknown) {
-        // eslint-disable-next-line prefer-rest-params
-        return invokeOp(fn, required, check, promiseReturning, this, arguments);
-      };
-    case 2:
-      return function (this: unknown, _a: unknown, _b: unknown) {
-        // eslint-disable-next-line prefer-rest-params
-        return invokeOp(fn, required, check, promiseReturning, this, arguments);
-      };
-    case 3:
-      return function (this: unknown, _a: unknown, _b: unknown, _c: unknown) {
-        // eslint-disable-next-line prefer-rest-params
-        return invokeOp(fn, required, check, promiseReturning, this, arguments);
-      };
-    default:
-      return function (this: unknown) {
-        // eslint-disable-next-line prefer-rest-params
-        return invokeOp(fn, required, check, promiseReturning, this, arguments);
-      };
-  }
-}
 
 function brandWrapOp(
   fn: Function,
@@ -133,17 +59,37 @@ function brandWrapOp(
   promiseReturning?: boolean,
 ): Function {
   if (isBrandWrapped(fn)) return fn;
-  const expectedLen = required !== undefined ? required : fn.length;
-  const wrapped = makeOpWrapper(expectedLen, fn, required, check, promiseReturning);
+  const wrapped = function (this: unknown) {
+    if (!check(this)) {
+      const err = new TypeError("Illegal invocation");
+      if (promiseReturning) return Promise.reject(err);
+      throw err;
+    }
+    if (required !== undefined && arguments.length < required) {
+      const err = new TypeError(
+        `Failed to execute '${fn.name}': ${required} argument` +
+          (required === 1 ? "" : "s") +
+          ` required, but only ${arguments.length} present.`,
+      );
+      if (promiseReturning) return Promise.reject(err);
+      throw err;
+    }
+    // eslint-disable-next-line prefer-rest-params
+    const result: unknown = fn.apply(this, arguments);
+    return result;
+  };
   Object.defineProperty(wrapped, "name", {
     value: fn.name,
     writable: false,
     enumerable: false,
     configurable: true,
   });
-  if (wrapped.length !== expectedLen) {
-    defineLength(wrapped, expectedLen);
-  }
+  Object.defineProperty(wrapped, "length", {
+    value: fn.length,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
   markBrandWrapped(wrapped);
   return wrapped;
 }
@@ -152,29 +98,24 @@ function brandWrapAccessor(
   fn: Function,
   name: string,
   check: (v: unknown) => boolean,
-  isSetter: boolean,
 ): (this: unknown, v?: unknown) => unknown {
-  const expectedLen = fn.length;
-  const wrapped: (this: unknown, v?: unknown) => unknown = isSetter
-    ? function (this: unknown, v: unknown) {
-        if (!check(this)) throw new TypeError("Illegal invocation");
-        const result: unknown = fn.call(this, v);
-        return result;
-      }
-    : function (this: unknown) {
-        if (!check(this)) throw new TypeError("Illegal invocation");
-        const result: unknown = fn.call(this);
-        return result;
-      };
+  const wrapped = function (this: unknown, v?: unknown) {
+    if (!check(this)) throw new TypeError("Illegal invocation");
+    const result: unknown = fn.call(this, v);
+    return result;
+  };
   Object.defineProperty(wrapped, "name", {
     value: name,
     writable: false,
     enumerable: false,
     configurable: true,
   });
-  if (wrapped.length !== expectedLen) {
-    defineLength(wrapped, expectedLen);
-  }
+  Object.defineProperty(wrapped, "length", {
+    value: fn.length,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
   markBrandWrapped(wrapped);
   return wrapped;
 }
@@ -219,61 +160,48 @@ export function finalizeInterface(C: InterfaceObject, meta: InterfaceMeta): void
       configurable: true,
     });
   }
-  if (C.name !== meta.name) {
-    redefine(C, "name", {
-      value: meta.name,
+  redefine(C, "name", {
+    value: meta.name,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  if (meta.length !== undefined) {
+    redefine(C, "length", {
+      value: meta.length,
       writable: false,
       enumerable: false,
       configurable: true,
     });
   }
-  if (meta.length !== undefined && C.length !== meta.length) {
-    defineLength(C, meta.length, true);
-  }
   const check = makeBrandCheck(proto, meta.brandDuck);
-  const methodLengths = meta.methodLengths;
-  const promiseOps = meta.promiseOps && meta.promiseOps.length > 0 ? meta.promiseOps : undefined;
-  let protoUpdates: PropertyDescriptorMap | null = null;
   for (const key of Object.getOwnPropertyNames(proto)) {
     if (key === "constructor" || key.startsWith("_")) continue;
     const d = Object.getOwnPropertyDescriptor(proto, key);
-    if (!d) continue;
-    const ml =
-      methodLengths !== undefined && hasOwn.call(methodLengths, key)
-        ? methodLengths[key]
-        : undefined;
-    if (!d.configurable) {
-      if (typeof d.value === "function" && ml !== undefined && d.value.length !== ml) {
-        defineLength(d.value, ml, true);
-      }
-      continue;
-    }
+    if (!d || !d.configurable) continue;
     let changed = !d.enumerable;
     d.enumerable = true;
-    if (typeof d.value === "function") {
-      if (meta.brandOps && !isBrandWrapped(d.value)) {
-        d.value = brandWrapOp(d.value, ml, check, promiseOps ? promiseOps.includes(key) : false);
-        changed = true;
-      } else if (ml !== undefined && d.value.length !== ml) {
-        defineLength(d.value, ml, true);
-      }
+    if (meta.brandOps && typeof d.value === "function" && !isBrandWrapped(d.value)) {
+      d.value = brandWrapOp(
+        d.value,
+        meta.methodLengths ? meta.methodLengths[key] : undefined,
+        check,
+        meta.promiseOps ? meta.promiseOps.includes(key) : false,
+      );
+      changed = true;
     }
     if (meta.brandAttrs) {
       if (d.get && !isBrandWrapped(d.get)) {
-        d.get = brandWrapAccessor(d.get, `get ${key}`, check, false);
+        d.get = brandWrapAccessor(d.get, `get ${key}`, check);
         changed = true;
       }
       if (d.set && !isBrandWrapped(d.set)) {
-        d.set = brandWrapAccessor(d.set, `set ${key}`, check, true);
+        d.set = brandWrapAccessor(d.set, `set ${key}`, check);
         changed = true;
       }
     }
-    if (changed) {
-      if (!protoUpdates) protoUpdates = Object.create(null) as PropertyDescriptorMap;
-      protoUpdates[key] = d;
-    }
+    if (changed) Object.defineProperty(proto, key, d);
   }
-  if (protoUpdates) Object.defineProperties(proto, protoUpdates);
   redefine(proto, Symbol.toStringTag, {
     value: meta.name,
     writable: false,
@@ -297,18 +225,34 @@ export function finalizeInterface(C: InterfaceObject, meta: InterfaceMeta): void
     it.enumerable = false;
     Object.defineProperty(proto, Symbol.iterator, it);
   }
+  if (meta.methodLengths) {
+    for (const m of Object.keys(meta.methodLengths)) {
+      const d = Object.getOwnPropertyDescriptor(proto, m);
+      if (d && typeof d.value === "function") {
+        redefine(d.value, "length", {
+          value: meta.methodLengths[m],
+          writable: false,
+          enumerable: false,
+          configurable: true,
+        });
+      }
+    }
+  }
   if (meta.staticMethodLengths) {
     for (const name of Object.keys(meta.staticMethodLengths)) {
       const d = Object.getOwnPropertyDescriptor(C, name);
       if (!d || typeof d.value !== "function" || !d.configurable) continue;
-      const expectedLen = meta.staticMethodLengths[name];
       if (!isBrandWrapped(d.value)) {
-        d.value = brandWrapOp(d.value, expectedLen, () => true, false);
-      } else if (d.value.length !== expectedLen) {
-        defineLength(d.value, expectedLen, true);
+        d.value = brandWrapOp(d.value, meta.staticMethodLengths[name], () => true, false);
       }
       d.enumerable = true;
       Object.defineProperty(C, name, d);
+      redefine(d.value, "length", {
+        value: meta.staticMethodLengths[name],
+        writable: false,
+        enumerable: false,
+        configurable: true,
+      });
     }
   }
 }

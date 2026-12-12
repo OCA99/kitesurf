@@ -11,6 +11,7 @@ import {
   declarativeShadowRoots,
   dom,
   inScriptlessDocument,
+  isElementNode,
   ksGlobalByKey,
   liveDocument,
   nodeFor,
@@ -275,7 +276,7 @@ export function applyDeclarativeShadowRoots(
     const wrapped: Element[] = [];
     for (let i = 0; i < preScannedTemplateIds.length; i++) {
       const el = nodeFor(preScannedTemplateIds[i]);
-      if (el && el.nodeType === ELEMENT_NODE) wrapped.push(el as Element);
+      if (isElementNode(el)) wrapped.push(el);
     }
     tpls = wrapped;
   } else {

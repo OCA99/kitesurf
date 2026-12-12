@@ -154,7 +154,7 @@ export function geometryDom(): DomHandle | null {
   return dom;
 }
 
-function withGeometryDom(fn: (dom: NonNullable<ReturnType<typeof geometryDom>>) => void): void {
+function withGeometryDom(fn: (dom: DomHandle) => void): void {
   try {
     const dom = geometryDom();
     if (dom) fn(dom);

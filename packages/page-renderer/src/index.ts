@@ -505,7 +505,7 @@ async function resolveResources(
           fetchFontAsset(path, port, fetchAsset, fetchFont, timed),
         );
         for (let i = 0; i < batch.length; i++) {
-          const path = batch[i] ?? "";
+          const path = batch[i];
           const bytes = await batchPulls[i];
           // Empty bytes are not a face, so the store marks the path broken and later scans skip it,
           // as a failed font load stays failed for the document.

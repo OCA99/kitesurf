@@ -458,7 +458,10 @@ export function getOrCreatePageScript({
     if (profile) {
       profile.faces.forEach((p, i) => {
         if (!p) return;
-        if (profile.serifOnDemand && i >= 4 && i < 7) return;
+        // Core UA faces 4..7 are the serif family (see core/src/fonts.rs UA_FONTS).
+        if (profile.serifOnDemand && i >= 4 && i < 7) {
+          return;
+        }
         wanted.add(p.replace(/\.ttf$/, ".shaping.otf"));
       });
     }

@@ -5,6 +5,8 @@
 // @ks-declaration-twin for the synthetic sibling generated per navigation.
 // External bodies ride the classic bundle; descriptors retain their byte length.
 
+import type { ModuleLoadError } from "@kitesurf/jsrpc-types/page-script";
+
 export declare const hasHtml: boolean;
 export declare const htmlLength: number;
 export declare const url: string | null;
@@ -34,10 +36,7 @@ export declare const fontDefer: boolean;
 // The connection's UA font profile, validated by the engine; core's UA_FONT_PROFILES names it.
 export declare const fontProfile: string;
 export declare const moduleScriptUrls: string[];
-export declare const moduleLoadErrors: Record<
-  number,
-  { readonly src: string; readonly domIndex?: number; readonly message: string } | undefined
->;
+export declare const moduleLoadErrors: Record<number, ModuleLoadError | undefined>;
 // Module URLs the navigate baked as JSON records; the runtime loader may answer only these
 // from the module map when an import requests type "json".
 export declare const jsonModuleUrls: string[];

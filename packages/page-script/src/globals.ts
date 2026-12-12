@@ -2082,27 +2082,6 @@ export function installGlobals(
     }
     // Snapshot pristine V8 intrinsics before page scripts run, keeping Boa lazy until needed.
     ks_snapshot_v8_intrinsics();
-    for (const valueConstructor of [
-      built.CSSUnparsedValue,
-      built.CSSNumericArray,
-      built.CSSTransformValue,
-    ]) {
-      if (!valueConstructor) continue;
-      for (const name of ["entries", "keys", "values", "forEach"] as const) {
-        Object.defineProperty(valueConstructor.prototype, name, {
-          value: Array.prototype[name],
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      }
-      Object.defineProperty(valueConstructor.prototype, Symbol.iterator, {
-        value: Array.prototype[Symbol.iterator],
-        writable: true,
-        enumerable: false,
-        configurable: true,
-      });
-    }
     if (built.AbstractRange) globalThis.AbstractRange = built.AbstractRange;
     if (built.Range) globalThis.Range = built.Range;
     if (built.StaticRange) globalThis.StaticRange = built.StaticRange;

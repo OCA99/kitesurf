@@ -1551,27 +1551,10 @@ export function installNamedPropertiesObject(): void {
 // Only valid bare JS identifiers need accessors on `namedPropertiesObject`; hyphenated and
 // punctuated ids remain reachable on `window`/`self` via the Proxy (not on `globalThis`,
 // which cannot be a Proxy). Keep in sync with `is_bare_named_id` in `core/src/dom/tree.rs`.
+const BARE_NAMED_ID = /^[A-Za-z\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*$/;
+
 function isBareNamedProperty(name: string): boolean {
-  const len = name.length;
-  if (len === 0) return false;
-  const c0 = name.charCodeAt(0);
-  if (c0 < 128 && !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122))) return false;
-  for (let i = 1; i < len; i++) {
-    const c = name.charCodeAt(i);
-    if (
-      c < 128 &&
-      !(
-        (c >= 65 && c <= 90) ||
-        (c >= 97 && c <= 122) ||
-        (c >= 48 && c <= 57) ||
-        c === 95 ||
-        c === 36
-      )
-    ) {
-      return false;
-    }
-  }
-  return true;
+  return BARE_NAMED_ID.test(name);
 }
 
 // The wasm id map answers the connected light-tree element that carries an id: shadow-tree ids

@@ -24,6 +24,7 @@ import type {
   KeyDispatchReply,
   KeyEventInit,
   LoadCompletion,
+  ModuleLoadError,
   MouseDispatchReply,
   MouseEventInit,
   NavigateOptions,
@@ -573,9 +574,8 @@ let __ksSuppressChar = false;
 function wrapStartupElements(ids: readonly number[]): ShimElement[] {
   const out: ShimElement[] = [];
   const resolve = state.resolveNodeId;
-  if (!resolve) return out;
   for (let i = 0; i < ids.length; i++) {
-    const node = resolve(ids[i]) as ShimElement | null | undefined;
+    const node = resolve(ids[i]);
     if (node) out.push(node);
   }
   return out;
@@ -1516,8 +1516,6 @@ function lookupFrameWindow(frameId: string): unknown {
 }
 
 function preinstallStaticIframes(preScannedIframeIds: readonly number[]) {
-  const document = ksGlobal.document;
-  if (!document || typeof document.querySelectorAll !== "function") return;
   const DOMParserConstructor = ksGlobal.DOMParser;
   if (!DOMParserConstructor || preScannedIframeIds.length === 0) return;
   const iframeElements = wrapStartupElements(preScannedIframeIds);
@@ -3853,7 +3851,7 @@ function prepareCachedPaint(paint: DomHandle, fresh: boolean): void {
 }
 
 function dispatchModuleLoadError(
-  loadError: { src?: string; domIndex?: number; message: string },
+  loadError: ModuleLoadError,
   parserScripts: ReadonlyMap<number, { node: ShimElement; src: string }>,
 ): void {
   if (loadError.src) {
@@ -3869,11 +3867,8 @@ function dispatchModuleLoadError(
             : [];
         el = findModuleScriptElement(scripts, loadError.src, loadError.domIndex);
       }
-      const EventCtor =
-        (state.window as { Event?: typeof Event } | null)?.Event ??
-        (globalThis as { Event?: typeof Event }).Event;
-      if (el && typeof el.dispatchEvent === "function" && typeof EventCtor === "function") {
-        el.dispatchEvent(new EventCtor("error"));
+      if (el && typeof el.dispatchEvent === "function") {
+        el.dispatchEvent(new (shimEventCtor("Event"))("error"));
       }
     } catch {}
   }
@@ -5073,11 +5068,15 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       resolveInitialLayout();
       return true;
     };
-    const hasPendingCriticalAtDcl =
-      !!state.dom &&
-      typeof state.dom.hasPendingCriticalResources === "function" &&
-      !!state.dom.hasPendingCriticalResources();
-    if (!hasPendingCriticalAtDcl) {
+    const hasPendingCriticalResources = (): boolean => {
+      if (!state.dom || typeof state.dom.hasPendingCriticalResources !== "function") return false;
+      try {
+        return !!state.dom.hasPendingCriticalResources();
+      } catch {
+        return false;
+      }
+    };
+    if (!hasPendingCriticalResources()) {
       resolveInitialLayoutOnce();
     }
 
@@ -5141,25 +5140,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         while (true) {
           if (sessionClosing) throw SESSION_CLOSED_ERROR;
           if (pollCount > MAX_RESOURCE_DRAIN_POLLS) break;
-          let hasCriticalResources = false;
-          if (state.dom && typeof state.dom.hasPendingCriticalResources === "function") {
-            try {
-              hasCriticalResources = !!state.dom.hasPendingCriticalResources();
-            } catch {
-              hasCriticalResources = false;
-            }
-          }
+          let hasCriticalResources = hasPendingCriticalResources();
           try {
             reevaluateDeferredUrls();
           } catch {}
           if (!hasCriticalResources && resolveInitialLayoutOnce()) {
             // Layout discovery can queue CSS background-image or @font-face fetches; re-check
             // critical resources before treating the drain as quiet.
-            if (state.dom && typeof state.dom.hasPendingCriticalResources === "function") {
-              try {
-                hasCriticalResources = !!state.dom.hasPendingCriticalResources();
-              } catch {}
-            }
+            hasCriticalResources = hasPendingCriticalResources();
           }
           const hasBlockingSubresources = blockingInflightCount() > 0;
           const iframeGateHeld = awaitingIframeInstalls;

@@ -4,6 +4,7 @@
 
 // Builds classic-script bundles, module tables, and source maps for PageScript.
 
+import type { ModuleLoadError } from "@kitesurf/jsrpc-types/page-script";
 import type { ParentScriptDescriptor } from "../wasm.ts";
 import {
   extractTopLevelDecls,
@@ -140,11 +141,7 @@ function buildClassicSourceMap(segments: ClassicSegment[], totalLines: number): 
   return `data:application/json;base64,${b64}`;
 }
 
-export interface ModuleLoadError {
-  readonly src: string;
-  readonly domIndex?: number;
-  readonly message: string;
-}
+export type { ModuleLoadError };
 
 export interface ScriptBundle {
   classicRegularSource: string | null;

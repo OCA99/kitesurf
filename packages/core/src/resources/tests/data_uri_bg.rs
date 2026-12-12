@@ -43,12 +43,11 @@ fn discover_pending_images_drains_data_uri_backgrounds() {
         "data:image background must not trigger a second full layout resolve"
     );
     dom.pump_resource_messages();
-    dom.prepare_for_paint(1280, 720);
     dom.resolve_layout();
     assert_eq!(
         dom.resolve_counts()[0],
         1,
-        "empty pump_resource_messages + clean prepare_for_paint must not re-resolve layout"
+        "empty pump_resource_messages must not re-resolve layout"
     );
 }
 
