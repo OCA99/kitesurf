@@ -1983,6 +1983,8 @@ fn v8_key(key: &str) -> JsValue {
     })
 }
 
+const ARRAY_ITER_METHOD_NAMES: [&str; 4] = ["entries", "keys", "values", "forEach"];
+
 struct V8Intrinsics {
     // Indexed like INTRINSIC_CTOR_NAMES.
     ctors: Vec<Option<JsValue>>,
@@ -1995,6 +1997,8 @@ struct V8Intrinsics {
     // code can install getters, so mapping a prototype is one unboxed read: no V8 excursion
     // (which re-arms the DOM fast path) and no page getter on the property path.
     by_proto: WeakMap,
+    // V8 Array.prototype iterable method identity -> index in ARRAY_ITER_METHOD_NAMES.
+    by_array_iter_fn: js_sys::Map,
 }
 
 thread_local! {
@@ -2064,12 +2068,42 @@ fn v8_intrinsics() -> Rc<V8Intrinsics> {
             weakmap_set_u64(&by_fn, real.unchecked_ref::<Object>(), i as u64);
         }
     }
+    let by_array_iter_fn = js_sys::Map::new();
+    if let Some(i) = INTRINSIC_CTOR_NAMES.iter().position(|n| *n == "Array") {
+        if let Some(array_proto) = ctors[i]
+            .as_ref()
+            .and_then(|c| own_data_value(c, "prototype"))
+        {
+            for (j, name) in ARRAY_ITER_METHOD_NAMES.iter().enumerate() {
+                let func = own_data_value(&array_proto, name).filter(|v| v.is_function());
+                if let Some(func) = func.filter(|v| !by_array_iter_fn.has(v)) {
+                    by_array_iter_fn.set(&func, &JsValue::from(j as u32));
+                }
+            }
+        }
+    }
     let snapshot = Rc::new(V8Intrinsics {
         ctors,
         by_fn,
         by_proto,
+        by_array_iter_fn,
     });
     V8_INTRINSICS.with(|c| c.borrow_mut().get_or_insert(snapshot).clone())
+}
+
+// Captures pristine V8 realm intrinsics before page scripts run without booting Boa.
+pub(crate) fn snapshot_v8_intrinsics() {
+    let _ = v8_intrinsics();
+}
+
+fn boa_array_iter_method_for(v: &JsValue, ctx: &mut Context) -> Option<JsObject> {
+    let index = v8_intrinsics().by_array_iter_fn.get(v).as_f64()? as usize;
+    let name = *ARRAY_ITER_METHOD_NAMES.get(index)?;
+    let array_proto = ctx.intrinsics().constructors().array().prototype();
+    array_proto
+        .get(JsString::from(name), ctx)
+        .ok()
+        .and_then(|val| val.as_object())
 }
 
 #[inline(never)]
@@ -2991,6 +3025,9 @@ fn v8_function_to_boa(
     if let Some(o) = v8_function_proto(v, ctx) {
         return o;
     }
+    if let Some(method) = boa_array_iter_method_for(v, ctx) {
+        return method.into();
+    }
     let bound_receiver = receiver.and_then(|(_, recv)| (!unbound).then_some(recv));
     v8_fn_to_boa_proxy(v, bound_receiver, ctx).into()
 }
@@ -3189,6 +3226,9 @@ fn v8_object_to_boa_function(v: &JsValue, ctx: &mut Context) -> BoaValue {
     // proxied one hands page code a write path into the V8 realm's own intrinsics.
     if let Some(proto) = boa_intrinsic_prototype_for(v, ctx) {
         return proto.into();
+    }
+    if let Some(method) = boa_array_iter_method_for(v, ctx) {
+        return method.into();
     }
     v8_fn_to_boa_proxy(v, None, ctx).into()
 }

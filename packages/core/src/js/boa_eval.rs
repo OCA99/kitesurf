@@ -1103,10 +1103,11 @@ fn eval_page(src: &str, url: Option<&str>) -> Result<JsValue, JsValue> {
 
 #[wasm_bindgen]
 pub fn ks_run_page_jobs() {
-    arm_v8_ran();
-    if !ensure_persistent() {
+    // Skip booting Boa on V8-only pages that have never initialized a Boa context.
+    if PERSIST.with(|p| p.get().is_null()) {
         return;
     }
+    arm_v8_ran();
     with_context(|ctx| {
         let _ = ctx.run_jobs();
         maybe_truncate_interner(ctx);
