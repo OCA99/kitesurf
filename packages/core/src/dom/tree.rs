@@ -1852,12 +1852,16 @@ impl DomHandle {
                     out.scripts.push(handles.external_for(id));
                 }
             }
-            stack.extend(
-                node.children()
-                    .into_iter()
-                    .rev()
-                    .map(|child| (child, child_in_svg)),
-            );
+            // Most nodes are leaves, so skip building the child iterator for them.
+            let children = node.children();
+            if !children.is_empty() {
+                stack.extend(
+                    children
+                        .into_iter()
+                        .rev()
+                        .map(|child| (child, child_in_svg)),
+                );
+            }
         }
         drop(handles);
         drop(doc);
