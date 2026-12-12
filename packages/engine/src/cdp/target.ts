@@ -252,6 +252,7 @@ export const targetDomain = defineDomain("Target", {
         );
         ctx.emit({
           method: "Target.attachedToTarget",
+          sessionId: req.sessionId,
           params: {
             sessionId,
             targetInfo: targetInfo(ctx, target),
@@ -273,6 +274,7 @@ export const targetDomain = defineDomain("Target", {
           );
           ctx.emit({
             method: "Target.attachedToTarget",
+            sessionId: req.sessionId,
             params: {
               sessionId,
               targetInfo: frameTargetInfo(frame),

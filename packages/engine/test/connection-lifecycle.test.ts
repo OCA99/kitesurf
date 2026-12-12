@@ -146,7 +146,13 @@ describe("handleWebSocket", () => {
   });
 });
 
-type Sent = { id?: number; method?: string; params?: Record<string, unknown>; result?: unknown };
+type Sent = {
+  id?: number;
+  sessionId?: string;
+  method?: string;
+  params?: Record<string, unknown>;
+  result?: unknown;
+};
 
 function sent(server: FakeServer): Sent[] {
   return server.sent.map((s) => JSON.parse(s) as Sent);
@@ -291,5 +297,36 @@ describe("a command extension's ctx.dispatch", () => {
     await vi.advanceTimersByTimeAsync(1_500);
     expect(server.closes).toHaveLength(1);
     expect(server.closes[0]?.reason).toMatch(/idle for 1000 ms/);
+  });
+});
+
+describe("Target.attachToTarget", () => {
+  // Chrome sends attachedToTarget on the session that asked. Playwright's newCDPSession asks from
+  // a separate browser session, and treats an unscoped event as the root session seeing the page
+  // a second time ("Duplicate target").
+  it("sends attachedToTarget on the session that sent the command", async () => {
+    const server = fakeServer();
+    await handleWebSocket(
+      new Request("https://x/devtools/browser"),
+      {} as Env,
+      createExecutionContext(),
+    );
+    clientSends(server, { id: 1, method: "Target.attachToBrowserTarget" });
+    const browserSession = ((await replyTo(server, 1)).result as { sessionId: string }).sessionId;
+    clientSends(server, { id: 2, method: "Target.createTarget", params: { url: "about:blank" } });
+    const { targetId } = (await replyTo(server, 2)).result as { targetId: string };
+    clientSends(server, {
+      id: 3,
+      sessionId: browserSession,
+      method: "Target.attachToTarget",
+      params: { targetId, flatten: true },
+    });
+    const pageSession = ((await replyTo(server, 3)).result as { sessionId: string }).sessionId;
+    const attached = sent(server).filter(
+      (m) =>
+        m.method === "Target.attachedToTarget" &&
+        (m.params as { sessionId?: string } | undefined)?.sessionId === pageSession,
+    );
+    expect(attached).toEqual([expect.objectContaining({ sessionId: browserSession })]);
   });
 });
