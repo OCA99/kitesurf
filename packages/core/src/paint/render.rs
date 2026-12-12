@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::panic;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use blitz_html::HtmlDocument;
@@ -321,6 +322,55 @@ fn ink_bounds(doc: &HtmlDocument, node_id: NodeId) -> Option<kurbo::Rect> {
     };
     let r = composed.transform_rect_bbox(local);
     (r.width() > 0.0 && r.height() > 0.0).then(|| r.scale_from_origin(1.0 / scale))
+}
+
+/// Pinned candidates in tree order, valid until the next layout epoch. `None` when any
+/// node has a fixed background, so a scroll cannot be shifted at all.
+fn pinned_candidates(doc: &HtmlDocument) -> Option<Rc<[NodeId]>> {
+    use ::style::properties::generated::longhands::background_attachment::single_value::computed_value::T as Attachment;
+    use ::style::properties::generated::longhands::position::computed_value::T as Position;
+    let mut ids = Vec::new();
+    for (id, node) in doc.tree().iter() {
+        let Some(styles) = node.primary_styles() else {
+            continue;
+        };
+        if styles
+            .get_background()
+            .background_attachment
+            .0
+            .contains(&Attachment::Fixed)
+        {
+            return None;
+        }
+        let pinned = matches!(
+            *styles.get_box().get_position(),
+            Position::Fixed | Position::Sticky
+        );
+        drop(styles);
+        if pinned {
+            ids.push(id);
+        }
+    }
+    Some(Rc::from(ids))
+}
+
+/// `[external id, x, y, width, height]` per pinned node. `None` when a filter hides
+/// its reach, which makes the scroll take a full frame.
+fn pinned_rects_for(
+    doc: &HtmlDocument,
+    ids: &[NodeId],
+    external_id: &dyn Fn(NodeId) -> u32,
+) -> Option<Vec<f64>> {
+    let mut out = Vec::new();
+    for &id in ids {
+        let Some(r) = ink_bounds(doc, id) else {
+            continue;
+        };
+        let reach = paint_outset(doc, id)?;
+        let r = r.inflate(reach, reach);
+        out.extend([external_id(id) as f64, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0]);
+    }
+    Some(out)
 }
 
 #[wasm_bindgen]
@@ -643,18 +693,13 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "pinnedRects")]
     pub fn pinned_rects(&self) -> Option<Vec<f64>> {
-                use ::style::properties::generated::longhands::background_attachment::single_value::computed_value::T as Attachment;
-        use ::style::properties::generated::longhands::position::computed_value::T as Position;
         if self.layout_mode.get() == LayoutMode::Off {
             return None;
         }
         self.ensure_layout_for_read();
         let scroll = self.page_scroll.get();
-        let cache_key = (
-            self.layout_epoch.get(),
-            scroll.x.to_bits(),
-            scroll.y.to_bits(),
-        );
+        let epoch = self.layout_epoch.get();
+        let cache_key = (epoch, scroll.x.to_bits(), scroll.y.to_bits());
         if let Ok(cache) = self.pinned_rects_cache.try_borrow() {
             if let Some(entry) = cache.as_ref() {
                 if entry.key == cache_key {
@@ -666,42 +711,27 @@ impl DomHandle {
             drop(cache);
         }
         let doc = self.doc.try_borrow().ok()?;
-        let computed = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let mut out = Vec::new();
-            for (id, node) in doc.tree().iter() {
-                let Some(styles) = node.primary_styles() else {
-                    continue;
-                };
-                if styles
-                    .get_background()
-                    .background_attachment
-                    .0
-                    .contains(&Attachment::Fixed)
-                {
-                    return None;
-                }
-                let pinned = matches!(
-                    *styles.get_box().get_position(),
-                    Position::Fixed | Position::Sticky
-                );
-                drop(styles);
-                if let Some(r) = pinned.then(|| ink_bounds(&doc, id)).flatten() {
-                    // A filter's reach is not modelled: the scroll takes a full frame.
-                    let reach = paint_outset(&doc, id)?;
-                    let r = r.inflate(reach, reach);
-                    out.extend([
-                        self.external_node_id(id) as f64,
-                        r.x0,
-                        r.y0,
-                        r.x1 - r.x0,
-                        r.y1 - r.y0,
-                    ]);
-                }
-            }
-            Some(out)
-        }))
-        .ok()
-        .flatten();
+        // Candidates outlive scroll offsets: only a new layout epoch can change `position`
+        // or `background-attachment`. A panicked scan stays uncached.
+        let cached = if let Ok(cache) = self.pinned_candidates_cache.try_borrow() {
+            let hit = cache
+                .as_ref()
+                .filter(|(key, _)| *key == epoch)
+                .map(|(_, candidates)| candidates.clone());
+            drop(cache);
+            hit
+        } else {
+            None
+        };
+        let candidates = match cached {
+            Some(candidates) => Some(candidates),
+            None => self.scan_pinned_candidates(epoch, &doc),
+        };
+        let computed = match candidates {
+            None | Some(None) => None,
+            Some(Some(ids)) if ids.is_empty() => Some(Vec::new()),
+            Some(Some(ids)) => self.compute_pinned_rects(&doc, &ids),
+        };
         drop(doc);
         if let Ok(mut cache) = self.pinned_rects_cache.try_borrow_mut() {
             *cache = Some(crate::PinnedRectsCacheEntry {
@@ -711,6 +741,30 @@ impl DomHandle {
             drop(cache);
         }
         computed
+    }
+
+    /// Scan the tree once per epoch and cache the result; a panicked scan stays uncached.
+    fn scan_pinned_candidates(
+        &self,
+        epoch: u32,
+        doc: &HtmlDocument,
+    ) -> Option<Option<Rc<[NodeId]>>> {
+        let scanned = panic::catch_unwind(panic::AssertUnwindSafe(|| pinned_candidates(doc))).ok();
+        if let Some(found) = scanned.as_ref() {
+            if let Ok(mut cache) = self.pinned_candidates_cache.try_borrow_mut() {
+                *cache = Some((epoch, found.clone()));
+                drop(cache);
+            }
+        }
+        scanned
+    }
+
+    fn compute_pinned_rects(&self, doc: &HtmlDocument, ids: &[NodeId]) -> Option<Vec<f64>> {
+        panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            pinned_rects_for(doc, ids, &|id| self.external_node_id(id))
+        }))
+        .ok()
+        .flatten()
     }
 
     #[wasm_bindgen(js_name = "renderSceneStats")]

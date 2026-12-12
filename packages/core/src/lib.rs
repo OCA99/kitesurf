@@ -811,6 +811,9 @@ pub struct DomHandle {
     root_scroll_excess: Cell<Option<(u32, f32, f32)>>,
     /// Cached pinned rects keyed on `(layout_epoch, scroll_x_bits, scroll_y_bits)`.
     pinned_rects_cache: RefCell<Option<PinnedRectsCacheEntry>>,
+    /// Pinned candidates per `layout_epoch`: `None` when a node has a fixed background, so a
+    /// scroll cannot be shifted at all. Scroll leaves it valid; only the epoch invalidates it.
+    pinned_candidates_cache: RefCell<Option<(u32, Option<std::rc::Rc<[NodeId]>>)>>,
     /// Resolves run so far: `[mutation-driven, animation-only]`. An animation-only resolve
     /// re-cascades every running animation with nothing else to show for it. Reported through
     /// Kitesurf.getMemoryStats.
@@ -1035,6 +1038,7 @@ impl DomHandle {
             layout_epoch: Cell::new(0),
             root_scroll_excess: Cell::new(None),
             pinned_rects_cache: RefCell::new(None),
+            pinned_candidates_cache: RefCell::new(None),
             resolve_counts: Cell::new([0, 0]),
             #[cfg(test)]
             style_passes: std::cell::Cell::new(0),
