@@ -8,7 +8,11 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
-const compilerOptions = { module: ts.ModuleKind.CommonJS, esModuleInterop: true };
+const compilerOptions = {
+  module: ts.ModuleKind.CommonJS,
+  target: ts.ScriptTarget.ES2022,
+  esModuleInterop: true,
+};
 const compile = (source) => ts.transpileModule(source, { compilerOptions }).outputText;
 const engineCode = compile(
   readFileSync(new URL("../packages/engine/src/eval/page-script.ts", import.meta.url), "utf8"),
@@ -40,6 +44,8 @@ function dependency(values = {}) {
   );
 }
 
+const cachedFonts = new Map();
+let uaFontProfile = null;
 const engine = execute(
   engineCode,
   {
@@ -65,27 +71,27 @@ const engine = execute(
       stashPageModules: () => "test-modules-id",
     }),
     "./outbound.ts": dependency({
-      assetCacheRetainedBytes: () => 0,
-      getCachedAssetBuffer: () => undefined,
+      assetCacheRetainedBytes: () => cachedFonts.size,
+      getCachedAssetBuffer: (path) => cachedFonts.get(path),
     }),
     "../wasm.ts": dependency({
-      getUaFontProfile: () => null,
+      getUaFontProfile: () => uaFontProfile,
     }),
   },
   { crypto: { randomUUID: () => "test-uuid" }, URL },
 );
 
 // Captures the generated startup module by recording it in LOADER.load and throwing.
-function startupModule(startupInput) {
+function captureLoadModules(startupInput) {
   const sentinel = new Error("captured LOADER.load");
-  let source;
+  let modules;
   assert.throws(
     () =>
       engine.getOrCreatePageScript({
         env: {
           LOADER: {
             load: (options) => {
-              source = options.modules["__ks_startup_probe_input.js"];
+              modules = options.modules;
               throw sentinel;
             },
           },
@@ -98,8 +104,12 @@ function startupModule(startupInput) {
       }),
     (error) => error === sentinel,
   );
-  assert.equal(typeof source, "string");
-  return source;
+  assert.equal(typeof modules["__ks_startup_probe_input.js"], "string");
+  return modules;
+}
+
+function startupModule(startupInput) {
+  return captureLoadModules(startupInput)["__ks_startup_probe_input.js"];
 }
 
 function startupExports(source) {
@@ -196,4 +206,29 @@ test("other startup inputs survive generation and reach the probe", () => {
   assert.equal(snapshot.scriptDescriptorCount, 1);
   assert.equal(snapshot.scriptDescriptorSample[0].bodyLen, 4);
   assert.equal(snapshot.scriptDescriptorSample[0].prefetchedLen, 6);
+});
+
+test("cached core shaping UA fonts are inlined as data modules when fontDefer is false", () => {
+  const sansBuf = new Uint8Array([1, 2, 3]).buffer;
+  const serifBuf = new Uint8Array([4, 5, 6]).buffer;
+  uaFontProfile = {
+    serifOnDemand: true,
+    faces: ["/fonts/Sans.ttf", "", "", "", "/fonts/Serif.ttf", "", "", "", ""],
+  };
+  cachedFonts.set("/fonts/Sans.shaping.otf", sansBuf);
+  cachedFonts.set("/fonts/Serif.shaping.otf", serifBuf);
+  try {
+    const modules = captureLoadModules({ fontDefer: false });
+    const source = modules["__ks_startup_probe_input.js"];
+    assert.equal(modules["__ks_font_0.bin"]?.data, sansBuf);
+    assert.equal(modules["__ks_font_1.bin"], undefined);
+    const exports = execute(compile(source), {
+      "./__ks_font_0.bin": dependency({ default: sansBuf }),
+    });
+    assert.equal(exports.inlinedFonts["/fonts/Sans.shaping.otf"], sansBuf);
+    assert.equal(exports.inlinedFonts["/fonts/Serif.shaping.otf"], undefined);
+  } finally {
+    cachedFonts.clear();
+    uaFontProfile = null;
+  }
 });

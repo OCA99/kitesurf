@@ -4715,9 +4715,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     // reaches its own element after inserts shift the ordinals, or after it leaves the tree.
     const parserScripts = new Map<number, { node: ShimElement; src: string }>();
     try {
-      const nodes = wrapStartupElements(startupScan.scripts);
-      for (let i = 0; i < nodes.length; i++) {
-        const node = nodes[i];
+      const resolve = state.resolveNodeId;
+      for (let i = 0; i < startupScan.scripts.length; i++) {
+        const node = resolve(startupScan.scripts[i]) as ShimElement | null | undefined;
         const parsedSrc = node?.getAttribute?.("src")?.trim();
         if (node && parsedSrc) parserScripts.set(i, { node, src: parsedSrc });
       }

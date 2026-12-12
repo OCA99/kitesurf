@@ -41,14 +41,14 @@ test("engine functions stringify as native code under their own names", async ({
   });
 }, 60_000);
 
-test("pre-marked WebIDL prototypes, patched globals, and ES intrinsics stringify as native code", async ({
+test("WebIDL prototypes, patched globals, and ES intrinsics stringify as native code", async ({
   page,
 }) => {
   await setContent(
     page,
     `<!doctype html><title>t</title><script>
     var F = Function.prototype.toString;
-    var href = Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype, "href");
+    var target = Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype, "target");
     var onclick = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "onclick");
     var fillStyle = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, "fillStyle");
     var blobType = Object.getOwnPropertyDescriptor(Blob.prototype, "type");
@@ -58,8 +58,8 @@ test("pre-marked WebIDL prototypes, patched globals, and ES intrinsics stringify
       htmlClick: F.call(HTMLElement.prototype.click),
       htmlCtor: F.call(HTMLElement.prototype.constructor),
       divProtoCtor: F.call(Object.getPrototypeOf(div).constructor),
-      hrefGet: F.call(href.get),
-      hrefSet: F.call(href.set),
+      targetGet: F.call(target.get),
+      targetSet: F.call(target.set),
       onclickGet: F.call(onclick.get),
       onclickSet: F.call(onclick.set),
       canvasFillRect: F.call(CanvasRenderingContext2D.prototype.fillRect),
@@ -75,8 +75,8 @@ test("pre-marked WebIDL prototypes, patched globals, and ES intrinsics stringify
     htmlClick: "function click() { [native code] }",
     htmlCtor: "function HTMLElement() { [native code] }",
     divProtoCtor: "function HTMLDivElement() { [native code] }",
-    hrefGet: "function get href() { [native code] }",
-    hrefSet: "function set href() { [native code] }",
+    targetGet: "function get target() { [native code] }",
+    targetSet: "function set target() { [native code] }",
     onclickGet: "function get onclick() { [native code] }",
     onclickSet: "function set onclick() { [native code] }",
     canvasFillRect: "function fillRect() { [native code] }",
