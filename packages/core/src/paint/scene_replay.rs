@@ -1536,66 +1536,6 @@ impl SceneRasterBands {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-#[derive(Clone, Default)]
-struct PngOutput(std::rc::Rc<RefCell<Vec<u8>>>);
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-impl std::io::Write for PngOutput {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// PNG filter type 4 (Paeth), the filter the full-frame encoder emits.
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-const PNG_FILTER_PAETH: u8 = 4;
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn filter_png_row(previous: &[u8], row: &[u8], filtered: &mut [u8]) {
-    filtered[0] = PNG_FILTER_PAETH;
-    for i in 0..row.len() {
-        // Paeth predicts from the pixel to the left, the one above, and the one above-left.
-        let left = if i >= 4 { i32::from(row[i - 4]) } else { 0 };
-        let above = i32::from(previous[i]);
-        let above_left = if i >= 4 {
-            i32::from(previous[i - 4])
-        } else {
-            0
-        };
-        let estimate = left + above - above_left;
-        let (to_left, to_above, to_above_left) = (
-            (estimate - left).abs(),
-            (estimate - above).abs(),
-            (estimate - above_left).abs(),
-        );
-        let predictor = if to_left <= to_above && to_left <= to_above_left {
-            left
-        } else if to_above <= to_above_left {
-            above
-        } else {
-            above_left
-        };
-        filtered[i + 1] = row[i].wrapping_sub(predictor as u8);
-    }
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn append_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let mut crc = crc32fast::Hasher::new();
-    crc.update(kind);
-    crc.update(data);
-    out.extend_from_slice(&crc.finalize().to_be_bytes());
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const PNG_IDAT_LENGTH_OFFSET: usize = 33;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const PNG_FIXED_BYTES: usize = 57;
@@ -1655,7 +1595,7 @@ impl StoredPng {
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 enum PngCompressor {
-    Fast(Option<fdeflate::Compressor<PngOutput>>),
+    Fast(Option<crate::paint::png_fast::FastZlibCompressor>),
     Stored(StoredPng),
 }
 
@@ -1664,7 +1604,7 @@ enum PngCompressor {
 struct ScenePngStream {
     bands: SceneRasterBands,
     compressor: PngCompressor,
-    output: PngOutput,
+    output: Vec<u8>,
     previous: Vec<u8>,
     filtered: Vec<u8>,
     crc: crc32fast::Hasher,
@@ -1708,22 +1648,24 @@ impl ScenePngStream {
     fn compress_band(&mut self) -> Result<(), String> {
         let pixels = self.bands.next_band();
         let stride = usize::from(self.bands.width) * 4;
-        for row in pixels.chunks_exact(stride) {
-            match &mut self.compressor {
-                PngCompressor::Fast(Some(compressor)) => {
-                    filter_png_row(&self.previous, row, &mut self.filtered);
-                    compressor
-                        .write_data(&self.filtered)
-                        .map_err(|e| format!("png encode: {e}"))?;
-                    self.previous.copy_from_slice(row);
+        match &mut self.compressor {
+            PngCompressor::Fast(Some(compressor)) => {
+                let mut prev: &[u8] = &self.previous;
+                for row in pixels.chunks_exact(stride) {
+                    compressor.write_paeth_row(prev, row, &mut self.filtered, &mut self.output);
+                    prev = row;
                 }
-                PngCompressor::Fast(None) => {
-                    return Err("PNG compressor already finished".to_string())
+                if let Some(last) = pixels.chunks_exact(stride).next_back() {
+                    self.previous.copy_from_slice(last);
                 }
-                PngCompressor::Stored(stored) => {
-                    let mut output = self.output.0.borrow_mut();
-                    stored.write(&[0], &mut output);
-                    stored.write(row, &mut output);
+            }
+            PngCompressor::Fast(None) => {
+                return Err("PNG compressor already finished".to_string());
+            }
+            PngCompressor::Stored(stored) => {
+                for row in pixels.chunks_exact(stride) {
+                    stored.write(&[0], &mut self.output);
+                    stored.write(row, &mut self.output);
                 }
             }
         }
@@ -1737,15 +1679,11 @@ impl ScenePngStream {
                 compressor
                     .take()
                     .ok_or("PNG compressor already finished")?
-                    .finish()
-                    .map_err(|e| format!("png finish: {e}"))?;
+                    .finish(&mut self.output);
             }
             PngCompressor::Stored(stored) => {
                 let adler = (stored.adler_b << 16) | stored.adler_a;
-                self.output
-                    .0
-                    .borrow_mut()
-                    .extend_from_slice(&adler.to_be_bytes());
+                self.output.extend_from_slice(&adler.to_be_bytes());
             }
         }
         Ok(())
@@ -1753,7 +1691,7 @@ impl ScenePngStream {
 
     /// The bytes written since the last call, framed by the header and, once, the trailer.
     fn take_output(&mut self) -> Vec<u8> {
-        let mut output = std::mem::take(&mut *self.output.0.borrow_mut());
+        let mut output = std::mem::take(&mut self.output);
         self.crc.update(&output);
         if !self.prefix.is_empty() {
             let mut prefix = std::mem::take(&mut self.prefix);
@@ -1762,7 +1700,7 @@ impl ScenePngStream {
         }
         if self.done {
             output.extend_from_slice(&self.crc.clone().finalize().to_be_bytes());
-            append_png_chunk(&mut output, b"IEND", &[]);
+            crate::paint::png_fast::append_chunk(&mut output, b"IEND", &[]);
         }
         output
     }
@@ -2569,9 +2507,9 @@ impl SceneRasterizer {
         let raw_len = (stride + 1)
             .checked_mul(usize::from(bands.height))
             .ok_or("PNG scanlines exceed addressable memory")?;
-        let output = PngOutput::default();
+        let mut output = Vec::new();
         let compressor = if stored {
-            output.0.borrow_mut().extend_from_slice(&[0x78, 0x01]);
+            output.extend_from_slice(&[0x78, 0x01]);
             PngCompressor::Stored(StoredPng {
                 remaining: raw_len,
                 block_remaining: 0,
@@ -2579,18 +2517,16 @@ impl SceneRasterizer {
                 adler_b: 0,
             })
         } else {
-            PngCompressor::Fast(Some(
-                fdeflate::Compressor::new(output.clone())
-                    .map_err(|e| format!("png compressor: {e}"))?,
-            ))
+            PngCompressor::Fast(Some(crate::paint::png_fast::FastZlibCompressor::new(
+                &mut output,
+            )))
         };
-        let mut prefix = vec![137, 80, 78, 71, 13, 10, 26, 10];
-        let mut ihdr = [0; 13];
-        ihdr[..4].copy_from_slice(&u32::from(bands.width).to_be_bytes());
-        ihdr[4..8].copy_from_slice(&u32::from(bands.height).to_be_bytes());
-        ihdr[8] = 8;
-        ihdr[9] = 6;
-        append_png_chunk(&mut prefix, b"IHDR", &ihdr);
+        let mut prefix = Vec::with_capacity(41);
+        crate::paint::png_fast::write_png_header(
+            &mut prefix,
+            u32::from(bands.width),
+            u32::from(bands.height),
+        );
         prefix.extend_from_slice(&0u32.to_be_bytes());
         prefix.extend_from_slice(b"IDAT");
         let mut crc = crc32fast::Hasher::new();

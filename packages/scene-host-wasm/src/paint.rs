@@ -27,6 +27,12 @@ pub(crate) mod scene_replay;
 pub(crate) mod font_container;
 #[allow(
     dead_code,
+    reason = "The byte ABI uses PNG streaming via screenshot; kitesurf-core checks the full encoder."
+)]
+#[path = "../../core/src/paint/png_fast.rs"]
+pub(crate) mod png_fast;
+#[allow(
+    dead_code,
     reason = "The byte ABI uses PNG/RGBA paths; kitesurf-core checks retained JPEG support."
 )]
 #[path = "../../core/src/paint/screenshot.rs"]

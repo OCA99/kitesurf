@@ -113,12 +113,15 @@ const buildInputs = [
   resolve(REPO_ROOT, "rust-toolchain.toml"),
   resolve(REPO_ROOT, "Cargo.toml"),
   resolve(REPO_ROOT, "Cargo.lock"),
-  resolve(CORE_DIR, "src/scene_decode.rs"),
-  resolve(CORE_DIR, "src/scene_record.rs"),
-  resolve(CORE_DIR, "src/scene_replay.rs"),
-  resolve(CORE_DIR, "src/screenshot.rs"),
-  resolve(CORE_DIR, "src/pdf_paint.rs"),
+  resolve(CORE_DIR, "src/paint/scene_decode.rs"),
+  resolve(CORE_DIR, "src/paint/scene_record.rs"),
+  resolve(CORE_DIR, "src/paint/scene_replay.rs"),
+  resolve(CORE_DIR, "src/paint/png_fast.rs"),
+  resolve(CORE_DIR, "src/paint/screenshot.rs"),
+  resolve(CORE_DIR, "src/paint/font_container.rs"),
+  resolve(CORE_DIR, "src/paint/pdf_paint.rs"),
   resolve(CORE_DIR, "src/ks_tracing.rs"),
+  resolve(PKG_ROOT, "src/paint.rs"),
 ];
 function patchFiles(dir) {
   const out = [];

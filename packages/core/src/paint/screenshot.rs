@@ -201,22 +201,7 @@ pub(crate) fn encode_webp(buffer: &[u8], width: u32, height: u32) -> Result<Vec<
 }
 
 pub(crate) fn encode_png(buffer: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        encoder.set_filter(png::Filter::Paeth);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| format!("png header: {}", e))?;
-        writer
-            .write_image_data(buffer)
-            .map_err(|e| format!("png write: {}", e))?;
-        writer.finish().map_err(|e| format!("png finish: {}", e))?;
-    }
-    Ok(out)
+    crate::paint::png_fast::encode_png_rgba(buffer, width, height)
 }
 
 pub(crate) fn encode_jpeg(

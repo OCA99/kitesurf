@@ -17,6 +17,8 @@ pub(crate) mod scene_decode;
 )]
 #[path = "../../core/src/paint/scene_record.rs"]
 pub(crate) mod scene_record;
+#[path = "../../core/src/paint/png_fast.rs"]
+pub(crate) mod png_fast;
 #[allow(
     unexpected_cfgs,
     reason = "Shared with kitesurf-core, where `blitz` enables HTML-to-image exports."

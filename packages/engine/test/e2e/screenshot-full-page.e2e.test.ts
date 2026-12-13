@@ -10,9 +10,9 @@ import { setContent } from "./set-content";
 
 // SHA-256 values captured from the unbanded renderer in the main tree.
 const UNBANDED_RENDERER_HASHES = {
-  viewportPng: "cac930c918b26ffe231f52bf34790358cb2a2d51a1b705fcb9f1fd8a2dfd558f",
+  viewportPng: "2005c367638d5082fc41c29f304bd24ce68c7538377941e110907b6477d8fa4a",
   viewportJpeg: "645a57555b8d76990b63e8fc3f4ae28c71d8d07f23e6499e329e3a553f7f3188",
-  tallClipPng: "850283320365e604f1a982c7900a7423b564b32fa25ca86cb1e8c4afe211d8a1",
+  tallClipPng: "7366af85fb105926893a6fcf8aaad50c548a2d99a8eadf181a9af23522aa2d5d",
 } as const;
 
 const VIEWPORT = { width: 1280, height: 720 };
