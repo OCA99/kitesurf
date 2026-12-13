@@ -715,6 +715,8 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
     pending_filter: Option<Vec<scene_decode::DecodedFilterEffect>>,
     /// CSS backdrop-filter chain from `on_backdrop_filter` for the next `on_push_layer`.
     pending_backdrop_filter: Option<Vec<scene_decode::DecodedFilterEffect>>,
+    /// Reusable `BezPath` scratch buffer so draw ops avoid per-call `Vec<PathEl>` allocations.
+    path_buf: BezPath,
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -767,122 +769,40 @@ struct LayerComposeScan {
     /// it. Clipping each draw is only equivalent to a clip layer when every draw composites
     /// SourceOver, so only such clips must stay layers.
     clip_needs_layer: Vec<bool>,
-    /// One entry per open layer: its index in `clip_needs_layer` if it is a clip layer.
-    open_clips: Vec<Option<usize>>,
     /// The scene carries a CSS filter chain; a composited filter output must stay clipped.
     has_filter: bool,
-    dimensions: (u32, u32),
     depth: u32,
     unbalanced: bool,
     opaque_background: bool,
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-impl SceneVisitor for LayerComposeScan {
-    fn on_layer_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
-        self.has_filter = true;
-    }
-    fn on_backdrop_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
-        self.has_filter = true;
-    }
-    fn on_push_layer(
-        &mut self,
-        _: u8,
-        compose: u8,
-        _: f32,
-        _: DecodedTransform,
-        _: &[DecodedPathEl],
-    ) {
-        if compose_from_u8(compose) != peniko::Compose::SrcOver {
-            self.mark_non_source_over();
-        }
-        self.open_clips.push(None);
-        self.depth += 1;
-    }
-    fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {
-        self.open_clips.push(Some(self.clip_needs_layer.len()));
-        self.clip_needs_layer.push(false);
-        self.depth += 1;
-    }
-    // Backends composite a mask layer with DestIn.
-    fn on_push_mask_layer(&mut self, _: DecodedMaskMode, _: DecodedTransform, _: &[DecodedPathEl]) {
-        self.mark_non_source_over();
-        self.open_clips.push(None);
-        self.depth += 1;
-    }
-    fn on_pop_layer(&mut self) {
-        self.unbalanced |= self.depth == 0;
-        self.depth = self.depth.saturating_sub(1);
-        self.open_clips.pop();
-    }
-    fn on_fill(
-        &mut self,
-        _: DecodedFillRule,
-        transform: DecodedTransform,
-        _: Option<DecodedTransform>,
-        paint: DecodedPaint,
-        path: &[DecodedPathEl],
-    ) {
-        if !self.opaque_background
-            && self.depth == 0
-            && matches!(paint, DecodedPaint::Solid { a: 255, .. })
-            && transform.is_identity()
-            && is_whole_pixel_rect(transform, path)
-        {
-            let bounds = bez_path(path).bounding_box();
-            self.opaque_background = bounds.x0 <= 0.0
-                && bounds.y0 <= 0.0
-                && bounds.x1 >= self.dimensions.0 as f64
-                && bounds.y1 >= self.dimensions.1 as f64;
-        }
-    }
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "LayerComposeScan implements the ordered KSC0 stroke callback."
-    )]
-    fn on_stroke(
-        &mut self,
-        _: f32,
-        _: f32,
-        _: DecodedCap,
-        _: DecodedJoin,
-        _: f32,
-        _: &[f32],
-        _: DecodedTransform,
-        _: Option<DecodedTransform>,
-        _: DecodedPaint,
-        _: &[DecodedPathEl],
-    ) {
-    }
-    fn on_glyph_run(
-        &mut self,
-        _: u32,
-        _: f32,
-        _: &[i16],
-        _: DecodedTransform,
-        _: DecodedPaint,
-        _: &[(u32, f32, f32)],
-    ) {
-    }
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-impl LayerComposeScan {
-    fn mark_non_source_over(&mut self) {
-        self.non_source_over = true;
-        for index in self.open_clips.iter().flatten() {
-            self.clip_needs_layer[*index] = true;
-        }
-    }
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn scan_layer_composition(scene_bytes: &[u8], dimensions: (u32, u32)) -> LayerComposeScan {
+    let ident = DecodedTransform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    let (raw, res) = scene_decode::scan_composition_ops(
+        scene_bytes,
+        |path| {
+            if is_whole_pixel_rect(ident, path) {
+                let bounds = bez_path(path).bounding_box();
+                bounds.x0 <= 0.0
+                    && bounds.y0 <= 0.0
+                    && bounds.x1 >= dimensions.0 as f64
+                    && bounds.y1 >= dimensions.1 as f64
+            } else {
+                false
+            }
+        },
+        |compose| compose_from_u8(compose) != peniko::Compose::SrcOver,
+    );
     let mut scan = LayerComposeScan {
-        dimensions,
-        ..Default::default()
+        non_source_over: raw.non_source_over,
+        clip_needs_layer: raw.clip_needs_layer,
+        has_filter: raw.has_filter,
+        depth: raw.depth,
+        unbalanced: raw.unbalanced,
+        opaque_background: raw.opaque_background,
     };
-    if scene_decode::decode(scene_bytes, &mut scan).is_err() {
+    if res.is_err() {
         scan.non_source_over = true;
         scan.clip_needs_layer.fill(true);
     }
@@ -908,8 +828,8 @@ fn affine(t: DecodedTransform) -> Affine {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn bez_path(els: &[DecodedPathEl]) -> BezPath {
-    let mut p = BezPath::new();
+fn fill_bez_path(p: &mut BezPath, els: &[DecodedPathEl]) {
+    p.truncate(0);
     for el in els {
         match *el {
             DecodedPathEl::Move { x, y } => p.move_to(Point::new(x as f64, y as f64)),
@@ -933,6 +853,12 @@ fn bez_path(els: &[DecodedPathEl]) -> BezPath {
             DecodedPathEl::Close => p.close_path(),
         }
     }
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn bez_path(els: &[DecodedPathEl]) -> BezPath {
+    let mut p = BezPath::with_capacity(els.len());
+    fill_bez_path(&mut p, els);
     p
 }
 
@@ -1119,10 +1045,10 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         clip_path: &[DecodedPathEl],
     ) {
         let blend = BlendMode::new(mix_from_u8(blend_mix), compose_from_u8(blend_compose));
-        let clip = bez_path(clip_path);
+        fill_bez_path(&mut self.path_buf, clip_path);
         // anyrender's filter graph needs the painted content's bounds to size
         // its filter region; the layer's clip is the content the filter sees.
-        let filter_bounds = clip.bounding_box();
+        let filter_bounds = self.path_buf.bounding_box();
         let filter = self
             .pending_filter
             .take()
@@ -1139,7 +1065,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             blend,
             alpha,
             affine(transform),
-            &clip,
+            &self.path_buf,
             filter,
             backdrop_filter,
         );
@@ -1154,8 +1080,9 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         // A rect reaches the backend as a rect, which anyrender_vello_cpu clips without a
         // layer, as it does when blitz-paint draws into it directly. Skip that fast path
         // for filtered scenes so composited filter outputs stay clipped.
+        fill_bez_path(&mut self.path_buf, clip_path);
         if std::mem::take(&mut self.rect_clip) && !self.has_filter {
-            let rect = bez_path(clip_path).bounding_box();
+            let rect = self.path_buf.bounding_box();
             self.scene
                 .push_clip_layer(Fill::NonZero, affine(transform), &rect);
             self.open_clip_paths.push(false);
@@ -1164,10 +1091,10 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         let as_path = !needs_layer && is_whole_pixel_rect(transform, clip_path);
         if as_path {
             self.scene
-                .push_clip_path(Fill::NonZero, affine(transform), &bez_path(clip_path));
+                .push_clip_path(Fill::NonZero, affine(transform), &self.path_buf);
         } else {
             self.scene
-                .push_clip_layer(Fill::NonZero, affine(transform), &bez_path(clip_path));
+                .push_clip_layer(Fill::NonZero, affine(transform), &self.path_buf);
         }
         self.open_clip_paths.push(as_path);
     }
@@ -1182,17 +1109,14 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             DecodedMaskMode::Alpha => MaskMode::Alpha,
             DecodedMaskMode::Luminance => MaskMode::Luminance,
         };
+        fill_bez_path(&mut self.path_buf, clip_path);
         if std::mem::take(&mut self.rect_clip) {
-            let rect = bez_path(clip_path).bounding_box();
+            let rect = self.path_buf.bounding_box();
             self.scene
                 .push_mask_layer(Fill::NonZero, mode, affine(transform), &rect);
         } else {
-            self.scene.push_mask_layer(
-                Fill::NonZero,
-                mode,
-                affine(transform),
-                &bez_path(clip_path),
-            );
+            self.scene
+                .push_mask_layer(Fill::NonZero, mode, affine(transform), &self.path_buf);
         }
         self.open_clip_paths.push(false);
     }
@@ -1225,10 +1149,12 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             DecodedFillRule::NonZero => Fill::NonZero,
             DecodedFillRule::EvenOdd => Fill::EvenOdd,
         };
-        let p = bez_path(path);
+        let mut p = std::mem::take(&mut self.path_buf);
+        fill_bez_path(&mut p, path);
         let bt = brush_transform.map(affine);
         let aa = self.take_anti_aliasing();
         self.fill_with_paint(rule, affine(transform), bt, &paint, &p, aa);
+        self.path_buf = p;
     }
 
     #[allow(
@@ -1267,16 +1193,17 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         }
         let t = affine(transform);
         let bt_wire = brush_transform.map(affine);
-        let p = bez_path(path);
+        fill_bez_path(&mut self.path_buf, path);
         let aa = self.take_anti_aliasing();
         match &paint {
             DecodedPaint::Solid { r, g, b, a } => {
                 self.scene
-                    .stroke(&style, t, solid(*r, *g, *b, *a), None, &p, aa);
+                    .stroke(&style, t, solid(*r, *g, *b, *a), None, &self.path_buf, aa);
             }
             DecodedPaint::Gradient(g) => {
                 let pg = g.to_peniko_gradient();
-                self.scene.stroke(&style, t, &pg, bt_wire, &p, aa);
+                self.scene
+                    .stroke(&style, t, &pg, bt_wire, &self.path_buf, aa);
             }
             DecodedPaint::Image { content_hash } => {
                 if let Some(img) = self.ctx.image(*content_hash) {
@@ -1285,7 +1212,8 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                         image: img.clone(),
                         sampler: image_sampler(),
                     };
-                    self.scene.stroke(&style, t, brush.as_ref(), bt, &p, aa);
+                    self.scene
+                        .stroke(&style, t, brush.as_ref(), bt, &self.path_buf, aa);
                 } else {
                     self.missing_images += 1;
                 }
@@ -1472,6 +1400,7 @@ pub(crate) fn replay_into<S: PaintScene>(
         has_filter: composition.has_filter,
         pending_filter: None,
         pending_backdrop_filter: None,
+        path_buf: BezPath::with_capacity(64),
     };
     scene_decode::decode(scene_bytes, &mut vis).map_err(|e| e.to_string())?;
     Ok(ReplayStats {
@@ -4611,6 +4540,142 @@ mod tests {
             mask_in_one_of_two_path_clips,
         );
         assert!(worst <= CLIP_ROUNDING, "replay is off by {worst}");
+    }
+
+    #[test]
+    fn scan_layer_composition_matches_full_decode() {
+        #[derive(Default)]
+        struct RefScan {
+            non_source_over: bool,
+            clip_needs_layer: Vec<bool>,
+            open_clips: Vec<Option<usize>>,
+            has_filter: bool,
+            dimensions: (u32, u32),
+            depth: u32,
+            unbalanced: bool,
+            opaque_background: bool,
+        }
+        impl SceneVisitor for RefScan {
+            fn on_layer_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
+                self.has_filter = true;
+            }
+            fn on_backdrop_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
+                self.has_filter = true;
+            }
+            fn on_push_layer(
+                &mut self,
+                _: u8,
+                compose: u8,
+                _: f32,
+                _: DecodedTransform,
+                _: &[DecodedPathEl],
+            ) {
+                if compose_from_u8(compose) != peniko::Compose::SrcOver {
+                    self.non_source_over = true;
+                    for index in self.open_clips.iter().flatten() {
+                        self.clip_needs_layer[*index] = true;
+                    }
+                }
+                self.open_clips.push(None);
+                self.depth += 1;
+            }
+            fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {
+                self.open_clips.push(Some(self.clip_needs_layer.len()));
+                self.clip_needs_layer.push(false);
+                self.depth += 1;
+            }
+            fn on_push_mask_layer(
+                &mut self,
+                _: DecodedMaskMode,
+                _: DecodedTransform,
+                _: &[DecodedPathEl],
+            ) {
+                self.non_source_over = true;
+                for index in self.open_clips.iter().flatten() {
+                    self.clip_needs_layer[*index] = true;
+                }
+                self.open_clips.push(None);
+                self.depth += 1;
+            }
+            fn on_pop_layer(&mut self) {
+                self.unbalanced |= self.depth == 0;
+                self.depth = self.depth.saturating_sub(1);
+                self.open_clips.pop();
+            }
+            fn on_fill(
+                &mut self,
+                _: DecodedFillRule,
+                transform: DecodedTransform,
+                _: Option<DecodedTransform>,
+                paint: DecodedPaint,
+                path: &[DecodedPathEl],
+            ) {
+                if !self.opaque_background
+                    && self.depth == 0
+                    && matches!(paint, DecodedPaint::Solid { a: 255, .. })
+                    && transform.is_identity()
+                    && is_whole_pixel_rect(transform, path)
+                {
+                    let bounds = bez_path(path).bounding_box();
+                    self.opaque_background = bounds.x0 <= 0.0
+                        && bounds.y0 <= 0.0
+                        && bounds.x1 >= self.dimensions.0 as f64
+                        && bounds.y1 >= self.dimensions.1 as f64;
+                }
+            }
+            #[allow(clippy::too_many_arguments)]
+            fn on_stroke(
+                &mut self,
+                _: f32,
+                _: f32,
+                _: DecodedCap,
+                _: DecodedJoin,
+                _: f32,
+                _: &[f32],
+                _: DecodedTransform,
+                _: Option<DecodedTransform>,
+                _: DecodedPaint,
+                _: &[DecodedPathEl],
+            ) {
+            }
+            fn on_glyph_run(
+                &mut self,
+                _: u32,
+                _: f32,
+                _: &[i16],
+                _: DecodedTransform,
+                _: DecodedPaint,
+                _: &[(u32, f32, f32)],
+            ) {
+            }
+        }
+
+        let font = test_font();
+        let img = test_image(8);
+        let (full_scene, _) = record_scene(Some(&font), Some(&img));
+        let mut mask_rec = RecordingScene::for_replay();
+        mask_rec.set_viewport(W, H, 0, 0);
+        mask_in_one_of_two_path_clips(&mut mask_rec);
+        let mask_scene = mask_rec.finish_framed();
+
+        for scene in [&full_scene, &mask_scene] {
+            let mut ref_scan = RefScan {
+                dimensions: (W, H),
+                ..Default::default()
+            };
+            let res = scene_decode::decode(scene, &mut ref_scan);
+            assert!(res.is_ok());
+            if ref_scan.has_filter {
+                ref_scan.clip_needs_layer.fill(true);
+            }
+            let fast = scan_layer_composition(scene, (W, H));
+            assert_eq!(fast.non_source_over, ref_scan.non_source_over);
+            assert_eq!(fast.clip_needs_layer, ref_scan.clip_needs_layer);
+            assert_eq!(fast.has_filter, ref_scan.has_filter);
+            assert_eq!(fast.depth, ref_scan.depth);
+            assert_eq!(fast.unbalanced, ref_scan.unbalanced);
+            assert_eq!(fast.opaque_background, ref_scan.opaque_background);
+        }
     }
 
     #[test]
