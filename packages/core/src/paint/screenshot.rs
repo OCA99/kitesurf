@@ -257,7 +257,7 @@ fn encode_jpeg_rgba(
 ) -> Result<Vec<u8>, String> {
     use jpeg_encoder::{ColorType, Encoder};
     let (sampling, mcu) = jpeg_sampling(quality);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(((width as usize * height as usize) / 8).max(8192));
     let mut encoder = Encoder::new(&mut out, quality);
     encoder.set_sampling_factor(sampling);
     encoder.set_restart_interval(width.div_ceil(mcu) as u16);
@@ -478,6 +478,33 @@ fn row_hashes(buffer: &[u8], width: u32, quality: u8) -> Vec<u64> {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[inline]
+fn find_byte_ff(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let ff = u8x16_splat(0xFF);
+        while i + 16 <= bytes.len() {
+            // SAFETY: `i + 16 <= bytes.len()`.
+            let v = unsafe { v128_load(bytes.as_ptr().add(i).cast()) };
+            let mask = u8x16_bitmask(u8x16_eq(v, ff));
+            if mask != 0 {
+                return Some(i + mask.trailing_zeros() as usize);
+            }
+            i += 16;
+        }
+    }
+    while i < bytes.len() {
+        if bytes[i] == 0xFF {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 pub(crate) fn split_jpeg_rows(bytes: &[u8]) -> Result<(usize, Vec<Range<usize>>), String> {
     let err = || "jpeg row split: malformed stream".to_string();
     let mut pos = 2;
@@ -495,10 +522,7 @@ pub(crate) fn split_jpeg_rows(bytes: &[u8]) -> Result<(usize, Vec<Range<usize>>)
     let mut rows = Vec::new();
     let mut start = header_end;
     let mut i = header_end;
-    while let Some(off) = bytes
-        .get(i..)
-        .and_then(|s| s.iter().position(|&b| b == 0xFF))
-    {
+    while let Some(off) = bytes.get(i..).and_then(find_byte_ff) {
         i += off;
         let next = *bytes.get(i + 1).ok_or_else(err)?;
         if (0xD0..=0xD7).contains(&next) || next == 0xD9 {

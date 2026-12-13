@@ -1,0 +1,1059 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sun, 13 Dec 2026 11:46:11 +0000
+Subject: [PATCH] Vectorize Gaussian blur, color matrix, drop shadow, and pixel
+ shift
+
+---
+ src/filter/drop_shadow.rs   |  73 +++--
+ src/filter/gaussian_blur.rs | 618 ++++++++++++++++++++++++++++--------
+ src/filter/mod.rs           |  53 +++-
+ src/filter/shift.rs         | 138 ++------
+ 4 files changed, 605 insertions(+), 277 deletions(-)
+
+diff --git a/src/filter/drop_shadow.rs b/src/filter/drop_shadow.rs
+index b5ec01e..62c45a4 100644
+--- a/src/filter/drop_shadow.rs
++++ b/src/filter/drop_shadow.rs
+@@ -102,42 +102,51 @@ fn write_colored_shadow(
+     color: AlphaColor<Srgb>,
+     composite_original: bool,
+ ) {
+-    let width = dst.width();
+-    let height = dst.height();
+-
+-    // Precompute shadow color components
++    // Precompute shadow color components and 256-entry alpha LUT (exact match to per-pixel path).
+     let shadow_r = (color.components[0] * 255.0).round() as u8;
+     let shadow_g = (color.components[1] * 255.0).round() as u8;
+     let shadow_b = (color.components[2] * 255.0).round() as u8;
++    let color_a = color.components[3];
++
++    let mut lut = [PremulRgba8 {
++        r: 0,
++        g: 0,
++        b: 0,
++        a: 0,
++    }; 256];
++    for (alpha, entry) in lut.iter_mut().enumerate() {
++        let shadow_alpha = (u8_to_norm(alpha as u8) * color_a).min(1.0);
++        let final_alpha = norm_to_u8(shadow_alpha);
++        let alpha_u16 = u16::from(final_alpha);
++        *entry = PremulRgba8 {
++            r: ((u16::from(shadow_r) * alpha_u16) / 255) as u8,
++            g: ((u16::from(shadow_g) * alpha_u16) / 255) as u8,
++            b: ((u16::from(shadow_b) * alpha_u16) / 255) as u8,
++            a: final_alpha,
++        };
++    }
+
+-    for y in 0..height {
+-        for x in 0..width {
+-            // Sample alpha directly (shadow is already offset)
+-            let alpha = shadow.sample(x, y).a;
+-
+-            // Apply shadow color to alpha
+-            let shadow_alpha = (u8_to_norm(alpha) * color.components[3]).min(1.0);
+-            let final_alpha = norm_to_u8(shadow_alpha);
+-
+-            // Premultiply RGB by alpha as required by PremulRgba8
+-            let alpha_u16 = u16::from(final_alpha);
+-            let premultiply = |channel: u8| ((u16::from(channel) * alpha_u16) / 255) as u8;
+-
+-            let colored_shadow = PremulRgba8 {
+-                r: premultiply(shadow_r),
+-                g: premultiply(shadow_g),
+-                b: premultiply(shadow_b),
+-                a: final_alpha,
+-            };
+-
+-            let result = if composite_original {
+-                // Read original and composite: original over shadow
+-                compose_src_over(dst.sample(x, y), colored_shadow)
+-            } else {
+-                colored_shadow
+-            };
+-
+-            dst.set_pixel(x, y, result);
++    let shadow_data = shadow.data();
++    let dst_data = dst.data_mut();
++    if !composite_original {
++        for (s, d) in shadow_data.iter().zip(dst_data.iter_mut()) {
++            *d = lut[s.a as usize];
++        }
++        return;
++    }
++
++    for (s, d) in shadow_data.iter().zip(dst_data.iter_mut()) {
++        let sa = s.a;
++        let orig = *d;
++        // Transparent shadow or fully opaque original leaves `orig` unchanged.
++        if sa == 0 || orig.a == 255 {
++            continue;
++        }
++        let colored_shadow = lut[sa as usize];
++        if orig.a == 0 {
++            *d = colored_shadow;
++        } else {
++            *d = compose_src_over(orig, colored_shadow);
+         }
+     }
+ }
+diff --git a/src/filter/gaussian_blur.rs b/src/filter/gaussian_blur.rs
+index c064ed5..74bad34 100644
+--- a/src/filter/gaussian_blur.rs
++++ b/src/filter/gaussian_blur.rs
+@@ -20,6 +20,8 @@
+
+ use super::FilterEffect;
+ use crate::filter::context::ScratchBuffer;
++use bytemuck::cast_slice_mut;
++use vello_common::fearless_simd::{Bytes, Level, Simd, SimdBase, dispatch, u8x16, u16x16, u32x4};
+ use vello_common::filter::gaussian_blur::{
+     DecimationAxes, DecimationSizer, GaussianBlur, decimation_levels,
+ };
+@@ -28,6 +30,7 @@ use vello_common::peniko::color::PremulRgba8;
+ #[cfg(not(feature = "std"))]
+ use vello_common::peniko::kurbo::common::FloatFuncs as _;
+ use vello_common::pixmap::Pixmap;
++use vello_common::util::{narrow, widen};
+
+ impl FilterEffect for GaussianBlur {
+     fn execute_lowp(&self, pixmap: &mut Pixmap, filter_scratch: &mut ScratchBuffer) {
+@@ -208,37 +211,76 @@ pub(crate) fn convolve_x(
+     radius: u8,
+     edge_mode: EdgeMode,
+ ) {
+-    for y in 0..src_height {
+-        for x in 0..src_width {
+-            let mut rgba = [0.0_f32; 4];
++    let w = usize::from(src_width);
++    let h = usize::from(src_height);
++    let r = usize::from(radius);
++    let src_stride = usize::from(src.width());
++    let dst_stride = usize::from(dst.width());
++    let src_data = src.data();
++    let dst_data = dst.data_mut();
++
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    {
++        use core::arch::wasm32::*;
++        let half = f32x4_splat(0.5);
++        for y in 0..h {
++            let srow = &src_data[y * src_stride..y * src_stride + w];
++            let drow = &mut dst_data[y * dst_stride..y * dst_stride + w];
++            let inner_start = r.min(w);
++            let inner_end = w.saturating_sub(r).max(inner_start);
++
++            // Left edge
++            for x in 0..inner_start {
++                let mut acc = f32x4_splat(0.0);
++                for (j, &k) in kernel.iter().enumerate() {
++                    let p = sample_row_x(srow, x as i32 + j as i32 - r as i32, src_width, edge_mode);
++                    acc = f32x4_add(acc, f32x4_mul(px_to_f32x4(p), f32x4_splat(k)));
++                }
++                drow[x] = f32x4_to_px(acc, half);
++            }
+
+-            // Sum contributions from all kernel positions: output = Σ(weight[j] × pixel[x+j-radius])
+-            for (j, &k) in kernel.iter().enumerate() {
+-                #[expect(
+-                    clippy::cast_possible_wrap,
+-                    reason = "This cast never wraps because `kernel.len()` is never greater than `u8::MAX` due to the restriction on `MAX_KERNEL_SIZE`"
+-                )]
+-                let j = j as i32;
+-                let src_x = x as i32 + j - radius as i32;
+-                let p = sample_x(src, src_x, y, src_width, edge_mode);
++            // Interior: every kernel tap is strictly in bounds, no edge checks needed.
++            for x in inner_start..inner_end {
++                let win = &srow[x - r..x - r + kernel.len()];
++                let mut acc = f32x4_splat(0.0);
++                for (&p, &k) in win.iter().zip(kernel) {
++                    acc = f32x4_add(acc, f32x4_mul(px_to_f32x4(p), f32x4_splat(k)));
++                }
++                drow[x] = f32x4_to_px(acc, half);
++            }
+
++            // Right edge
++            for x in inner_end..w {
++                let mut acc = f32x4_splat(0.0);
++                for (j, &k) in kernel.iter().enumerate() {
++                    let p = sample_row_x(srow, x as i32 + j as i32 - r as i32, src_width, edge_mode);
++                    acc = f32x4_add(acc, f32x4_mul(px_to_f32x4(p), f32x4_splat(k)));
++                }
++                drow[x] = f32x4_to_px(acc, half);
++            }
++        }
++        return;
++    }
++
++    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++    for y in 0..h {
++        let srow = &src_data[y * src_stride..y * src_stride + w];
++        let drow = &mut dst_data[y * dst_stride..y * dst_stride + w];
++        for x in 0..w {
++            let mut rgba = [0.0_f32; 4];
++            for (j, &k) in kernel.iter().enumerate() {
++                let p = sample_row_x(srow, x as i32 + j as i32 - r as i32, src_width, edge_mode);
+                 rgba[0] += p.r as f32 * k;
+                 rgba[1] += p.g as f32 * k;
+                 rgba[2] += p.b as f32 * k;
+                 rgba[3] += p.a as f32 * k;
+             }
+-
+-            // Convert back to u8 with rounding
+-            dst.set_pixel(
+-                x,
+-                y,
+-                PremulRgba8 {
+-                    r: rgba[0].round() as u8,
+-                    g: rgba[1].round() as u8,
+-                    b: rgba[2].round() as u8,
+-                    a: rgba[3].round() as u8,
+-                },
+-            );
++            drow[x] = PremulRgba8 {
++                r: (rgba[0] + 0.5) as u8,
++                g: (rgba[1] + 0.5) as u8,
++                b: (rgba[2] + 0.5) as u8,
++                a: (rgba[3] + 0.5) as u8,
++            };
+         }
+     }
+ }
+@@ -257,41 +299,192 @@ pub(crate) fn convolve_y(
+     radius: u8,
+     edge_mode: EdgeMode,
+ ) {
+-    for y in 0..src_height {
+-        for x in 0..src_width {
+-            let mut rgba = [0.0_f32; 4];
++    let w = usize::from(src_width);
++    let h = usize::from(src_height);
++    let r = i32::from(radius);
++    let src_stride = usize::from(src.width());
++    let dst_stride = usize::from(dst.width());
++    let src_data = src.data();
++    let dst_data = dst.data_mut();
++
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    {
++        use core::arch::wasm32::*;
++        let half = f32x4_splat(0.5);
++        // Hoist vertical row-offset resolution out of the `x` loop (max kernel size <= 255).
++        let mut row_taps: [(usize, f32); 64] = [(0, 0.0); 64];
++        if kernel.len() <= row_taps.len() {
++            for y in 0..h {
++                let mut n_taps = 0usize;
++                for (j, &k) in kernel.iter().enumerate() {
++                    let sy = y as i32 + j as i32 - r;
++                    if edge_mode == EdgeMode::None && (sy < 0 || sy >= h as i32) {
++                        continue;
++                    }
++                    let ry = usize::from(extend(sy, src_height, edge_mode));
++                    row_taps[n_taps] = (ry * src_stride, k);
++                    n_taps += 1;
++                }
++                let taps = &row_taps[..n_taps];
++                let drow = &mut dst_data[y * dst_stride..y * dst_stride + w];
++                let mut x = 0usize;
++                while x + 2 <= w {
++                    let mut acc0 = f32x4_splat(0.0);
++                    let mut acc1 = f32x4_splat(0.0);
++                    for &(roff, k) in taps {
++                        let kv = f32x4_splat(k);
++                        let row = &src_data[roff + x..roff + x + 2];
++                        acc0 = f32x4_add(acc0, f32x4_mul(px_to_f32x4(row[0]), kv));
++                        acc1 = f32x4_add(acc1, f32x4_mul(px_to_f32x4(row[1]), kv));
++                    }
++                    drow[x] = f32x4_to_px(acc0, half);
++                    drow[x + 1] = f32x4_to_px(acc1, half);
++                    x += 2;
++                }
++                if x < w {
++                    let mut acc = f32x4_splat(0.0);
++                    for &(roff, k) in taps {
++                        acc = f32x4_add(acc, f32x4_mul(px_to_f32x4(src_data[roff + x]), f32x4_splat(k)));
++                    }
++                    drow[x] = f32x4_to_px(acc, half);
++                }
++            }
++            return;
++        }
++    }
+
+-            // Sum contributions from all kernel positions: output = Σ(weight[j] × pixel[y+j-radius])
++    for y in 0..h {
++        let drow = &mut dst_data[y * dst_stride..y * dst_stride + w];
++        for x in 0..w {
++            let mut rgba = [0.0_f32; 4];
+             for (j, &k) in kernel.iter().enumerate() {
+-                #[expect(
+-                    clippy::cast_possible_wrap,
+-                    reason = "This cast never wraps because `kernel.len()` is never greater than `u8::MAX` due to the restriction on `MAX_KERNEL_SIZE`"
+-                )]
+-                let j = j as i32;
+-                let src_y = y as i32 + j - radius as i32;
+-                let p = sample_y(src, x, src_y, src_height, edge_mode);
+-
++                let sy = y as i32 + j as i32 - r;
++                if edge_mode == EdgeMode::None && (sy < 0 || sy >= h as i32) {
++                    continue;
++                }
++                let ry = usize::from(extend(sy, src_height, edge_mode));
++                let p = src_data[ry * src_stride + x];
+                 rgba[0] += p.r as f32 * k;
+                 rgba[1] += p.g as f32 * k;
+                 rgba[2] += p.b as f32 * k;
+                 rgba[3] += p.a as f32 * k;
+             }
+-
+-            // Convert back to u8 with rounding
+-            dst.set_pixel(
+-                x,
+-                y,
+-                PremulRgba8 {
+-                    r: rgba[0].round() as u8,
+-                    g: rgba[1].round() as u8,
+-                    b: rgba[2].round() as u8,
+-                    a: rgba[3].round() as u8,
+-                },
+-            );
++            drow[x] = PremulRgba8 {
++                r: (rgba[0] + 0.5) as u8,
++                g: (rgba[1] + 0.5) as u8,
++                b: (rgba[2] + 0.5) as u8,
++                a: (rgba[3] + 0.5) as u8,
++            };
+         }
+     }
+ }
+
++#[inline(always)]
++fn sample_row_x(row: &[PremulRgba8], x: i32, width: u16, edge_mode: EdgeMode) -> PremulRgba8 {
++    if edge_mode == EdgeMode::None && (x < 0 || x >= i32::from(width)) {
++        return TRANSPARENT_BLACK;
++    }
++    row[usize::from(extend(x, width, edge_mode))]
++}
++
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline(always)]
++fn px_to_f32x4(p: PremulRgba8) -> core::arch::wasm32::v128 {
++    use core::arch::wasm32::*;
++    let raw = u32::from_ne_bytes([p.r, p.g, p.b, p.a]);
++    let v = u32x4_replace_lane::<0>(i32x4_splat(0), raw);
++    f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(v)))
++}
++
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline(always)]
++fn f32x4_to_px(v: core::arch::wasm32::v128, half: core::arch::wasm32::v128) -> PremulRgba8 {
++    use core::arch::wasm32::*;
++    let u32v = u32x4_trunc_sat_f32x4(f32x4_add(v, half));
++    let u16v = u16x8_narrow_i32x4(u32v, u32v);
++    let u8v = u8x16_narrow_i16x8(u16v, u16v);
++    let packed = u32x4_extract_lane::<0>(u8v).to_ne_bytes();
++    PremulRgba8 {
++        r: packed[0],
++        g: packed[1],
++        b: packed[2],
++        a: packed[3],
++    }
++}
++
++#[inline(always)]
++fn decimate_weighted_u8x16<S: Simd>(
++    simd: S,
++    p0: u8x16<S>,
++    p1: u8x16<S>,
++    p2: u8x16<S>,
++    p3: u8x16<S>,
++) -> u8x16<S> {
++    let mid = widen(p1) + widen(p2);
++    let mid3 = (mid << 1) + mid;
++    narrow((widen(p0) + widen(p3) + mid3 + u16x16::splat(simd, 4)) >> 3)
++}
++
++#[inline(always)]
++fn interpolate_25_75_u8x16<S: Simd>(simd: S, p0: u8x16<S>, p1: u8x16<S>) -> u8x16<S> {
++    let p1w = widen(p1);
++    narrow((widen(p0) + (p1w << 1) + p1w + u16x16::splat(simd, 2)) >> 2)
++}
++
++#[inline(always)]
++fn interpolate_75_25_u8x16<S: Simd>(simd: S, p0: u8x16<S>, p1: u8x16<S>) -> u8x16<S> {
++    interpolate_25_75_u8x16(simd, p1, p0)
++}
++
++#[inline(always)]
++fn decimate_row_simd<S: Simd>(
++    simd: S,
++    dst: &mut [u8],
++    s0: &[u8],
++    s1: &[u8],
++    s2: &[u8],
++    s3: &[u8],
++) {
++    let (d_chunks, _) = dst.as_chunks_mut::<16>();
++    let (c0, _) = s0.as_chunks::<16>();
++    let (c1, _) = s1.as_chunks::<16>();
++    let (c2, _) = s2.as_chunks::<16>();
++    let (c3, _) = s3.as_chunks::<16>();
++    for (d, ((a, b), (c, e))) in d_chunks
++        .iter_mut()
++        .zip(c0.iter().zip(c1).zip(c2.iter().zip(c3)))
++    {
++        let out = decimate_weighted_u8x16(
++            simd,
++            u8x16::from_slice(simd, a),
++            u8x16::from_slice(simd, b),
++            u8x16::from_slice(simd, c),
++            u8x16::from_slice(simd, e),
++        );
++        out.store_slice(d);
++    }
++}
++
++#[inline(always)]
++fn interp_row_25_75_simd<S: Simd>(simd: S, dst: &mut [u8], s0: &[u8], s1: &[u8]) {
++    let (d_chunks, _) = dst.as_chunks_mut::<16>();
++    let (c0, _) = s0.as_chunks::<16>();
++    let (c1, _) = s1.as_chunks::<16>();
++    for (d, (a, b)) in d_chunks.iter_mut().zip(c0.iter().zip(c1)) {
++        let out = interpolate_25_75_u8x16(
++            simd,
++            u8x16::from_slice(simd, a),
++            u8x16::from_slice(simd, b),
++        );
++        out.store_slice(d);
++    }
++}
++
++#[inline(always)]
++fn interp_row_75_25_simd<S: Simd>(simd: S, dst: &mut [u8], s0: &[u8], s1: &[u8]) {
++    interp_row_25_75_simd(simd, dst, s1, s0);
++}
++
+ /// Downsample image by 2x using separable \[1,3,3,1\]/8 binomial filter.
+ ///
+ /// Performs horizontal and vertical decimation in sequence. Returns the new
+@@ -322,27 +515,63 @@ fn downscale_x(
+     dst_width: u16,
+     edge_mode: EdgeMode,
+ ) {
+-    for y in 0..src_height {
+-        // Sliding window: maintains 2 previous pixels (x0, x1) to form 4-tap filter
+-        // with current pixels (x2, x3). Start with sample at -1 for implicit left padding.
+-        let mut p0 = sample_x(src, -1, y, src_width, edge_mode);
+-        let mut p1 = sample_x(src, 0, y, src_width, edge_mode);
+-
+-        for x in 0..dst_width {
+-            // Sample 4 horizontally adjacent pixels for [1,3,3,1] kernel
+-            // Pattern: [x*2-1, x*2, x*2+1, x*2+2]
+-            let src_x = (x * 2) as i32;
+-            let p2 = sample_x(src, src_x + 1, y, src_width, edge_mode);
+-            let p3 = sample_x(src, src_x + 2, y, src_width, edge_mode);
+-
+-            // Apply [1,3,3,1]/8 weights → output = (p0 + 3×p1 + 3×p2 + p3) / 8
+-            src.set_pixel(x, y, decimate_weighted(p0, p1, p2, p3));
++    let stride = usize::from(src.width());
++    let sw = usize::from(src_width);
++    let dw = usize::from(dst_width);
++    let sh = usize::from(src_height);
++    if dw == 0 || sw == 0 {
++        return;
++    }
++    let data = src.data_mut();
++    dispatch!(Level::new(), simd => {
++        for y in 0..sh {
++            let row = &mut data[y * stride..y * stride + sw];
++            // Output x = 0 reads [-1, 0, 1, 2]; handle with edge mode.
++            let p0 = sample_row_x(row, -1, src_width, edge_mode);
++            let p1 = sample_row_x(row, 0, src_width, edge_mode);
++            let p2 = sample_row_x(row, 1, src_width, edge_mode);
++            let p3 = sample_row_x(row, 2, src_width, edge_mode);
++            row[0] = decimate_weighted(p0, p1, p2, p3);
++
++            // Interior SIMD: 4 output pixels at a time from `row[2x-1..2x+9]`.
++            // Safe in-place because `2*x - 1 >= x` for all `x >= 1`.
++            // `x + 4 <= (sw - 1) / 2` guarantees `2*x + 9 <= sw`, so `s0 + 40 <= sw * 4`.
++            let simd_end = dw.min(sw.saturating_sub(1) / 2);
++            let mut x = 1usize;
++            if x + 4 <= simd_end {
++                let bytes: &mut [u8] = cast_slice_mut(row);
++                while x + 4 <= simd_end {
++                    let s0 = (2 * x - 1) * 4;
++                    let v0: u32x4<_> = u8x16::from_slice(simd, &bytes[s0..s0 + 16]).bitcast();
++                    let v1: u32x4<_> = u8x16::from_slice(simd, &bytes[s0 + 16..s0 + 32]).bitcast();
++                    let v2: u32x4<_> = u8x16::from_slice(simd, &bytes[s0 + 8..s0 + 24]).bitcast();
++                    let v3: u32x4<_> = u8x16::from_slice(simd, &bytes[s0 + 24..s0 + 40]).bitcast();
++                    let sp0 = simd.unzip_low_u32x4(v0, v1).bitcast();
++                    let sp1 = simd.unzip_high_u32x4(v0, v1).bitcast();
++                    let sp2 = simd.unzip_low_u32x4(v2, v3).bitcast();
++                    let sp3 = simd.unzip_high_u32x4(v2, v3).bitcast();
++                    let out = decimate_weighted_u8x16(simd, sp0, sp1, sp2, sp3);
++                    out.store_slice(&mut bytes[x * 4..x * 4 + 16]);
++                    x += 4;
++                }
++            }
+
+-            // Advance window: previous p2,p3 become next p0,p1
+-            p0 = p2;
+-            p1 = p3;
++            // Right tail (scalar with edge mode).
++            if x < dw {
++                let mut t0 = sample_row_x(row, (x * 2) as i32 - 1, src_width, edge_mode);
++                let mut t1 = sample_row_x(row, (x * 2) as i32, src_width, edge_mode);
++                while x < dw {
++                    let sx = (x * 2) as i32;
++                    let t2 = sample_row_x(row, sx + 1, src_width, edge_mode);
++                    let t3 = sample_row_x(row, sx + 2, src_width, edge_mode);
++                    row[x] = decimate_weighted(t0, t1, t2, t3);
++                    t0 = t2;
++                    t1 = t3;
++                    x += 1;
++                }
++            }
+         }
+-    }
++    });
+ }
+
+ /// Vertical decimation pass using \[1,3,3,1\]/8 filter.
+@@ -356,23 +585,85 @@ fn downscale_y(
+     dst_height: u16,
+     edge_mode: EdgeMode,
+ ) {
++    // Row-major in-place pass is exact when boundary reads never wrap back to overwritten
++    // top rows (`EdgeMode::None | EdgeMode::Duplicate`), because `2*y - 1 >= y` for all `y >= 1`.
++    if matches!(edge_mode, EdgeMode::None | EdgeMode::Duplicate) {
++        let stride = usize::from(src.width());
++        let sw = usize::from(src_width);
++        let sh = usize::from(src_height);
++        let dh = usize::from(dst_height);
++        let data = src.data_mut();
++        let sw_bytes = sw * 4;
++        let stride_bytes = stride * 4;
++        let simd_px = sw & !3;
++
++        let resolve_row = |sy: i32| -> Option<usize> {
++            if edge_mode == EdgeMode::None {
++                if sy < 0 || sy >= sh as i32 {
++                    None
++                } else {
++                    Some((sy as usize) * stride)
++                }
++            } else {
++                Some((sy.clamp(0, sh as i32 - 1) as usize) * stride)
++            }
++        };
++
++        dispatch!(Level::new(), simd => {
++            for y in 0..dh {
++                let sy = (y * 2) as i32;
++                let dst_off = y * stride;
++                // Interior rows: `y >= 2` guarantees `dst_off + stride <= (2*y - 1) * stride`,
++                // allowing disjoint `split_at_mut` slices with zero bounds/Option checks.
++                if y >= 2 && y * 2 + 2 < sh {
++                    let r0_px = (y * 2 - 1) * stride;
++                    let (head, tail) = data.split_at_mut(r0_px);
++                    let dst_b = &mut cast_slice_mut::<PremulRgba8, u8>(&mut head[dst_off..dst_off + sw])[..sw_bytes];
++                    let tail_b: &[u8] = bytemuck::cast_slice(tail);
++                    let s0 = &tail_b[0..sw_bytes];
++                    let s1 = &tail_b[stride_bytes..stride_bytes + sw_bytes];
++                    let s2 = &tail_b[stride_bytes * 2..stride_bytes * 2 + sw_bytes];
++                    let s3 = &tail_b[stride_bytes * 3..stride_bytes * 3 + sw_bytes];
++                    decimate_row_simd(simd, dst_b, s0, s1, s2, s3);
++                    for x in simd_px..sw {
++                        head[dst_off + x] = decimate_weighted(
++                            tail[x],
++                            tail[stride + x],
++                            tail[stride * 2 + x],
++                            tail[stride * 3 + x],
++                        );
++                    }
++                    continue;
++                }
++
++                // Boundary rows (`y == 0` or last row where `2*y + 2 >= sh`).
++                let r0 = resolve_row(sy - 1);
++                let r1 = resolve_row(sy);
++                let r2 = resolve_row(sy + 1);
++                let r3 = resolve_row(sy + 2);
++                for x in 0..sw {
++                    let p0 = r0.map_or(TRANSPARENT_BLACK, |o| data[o + x]);
++                    let p1 = r1.map_or(TRANSPARENT_BLACK, |o| data[o + x]);
++                    let p2 = r2.map_or(TRANSPARENT_BLACK, |o| data[o + x]);
++                    let p3 = r3.map_or(TRANSPARENT_BLACK, |o| data[o + x]);
++                    data[dst_off + x] = decimate_weighted(p0, p1, p2, p3);
++                }
++            }
++        });
++        return;
++    }
++
+     for x in 0..src_width {
+-        // Sliding window: maintains 2 previous pixels (y0, y1) to form 4-tap filter
+-        // with current pixels (y2, y3). Start with sample at -1 for implicit top padding.
+         let mut p0 = sample_y(src, x, -1, src_height, edge_mode);
+         let mut p1 = sample_y(src, x, 0, src_height, edge_mode);
+
+         for y in 0..dst_height {
+-            // Sample 4 vertically adjacent pixels for [1,3,3,1] kernel
+-            // Pattern: [y*2-1, y*2, y*2+1, y*2+2]
+             let src_y = (y * 2) as i32;
+             let p2 = sample_y(src, x, src_y + 1, src_height, edge_mode);
+             let p3 = sample_y(src, x, src_y + 2, src_height, edge_mode);
+
+-            // Apply [1,3,3,1]/8 weights → output = (p0 + 3×p1 + 3×p2 + p3) / 8
+             src.set_pixel(x, y, decimate_weighted(p0, p1, p2, p3));
+
+-            // Advance window: previous p2,p3 become next p0,p1
+             p0 = p2;
+             p1 = p3;
+         }
+@@ -382,21 +673,6 @@ fn downscale_y(
+ /// Upsample a pixmap by 2x using linear interpolation with [0.75, 0.25] weights.
+ ///
+ /// Uses separable passes: horizontal doubling followed by vertical doubling.
+-///
+-/// ## Phase Alignment Theory
+-///
+-/// The downsampling \[1,3,3,1\]/8 filter creates a half-pixel offset. Its center of mass
+-/// is at position `2k + 0.5`, not `2k`. This means each downsampled pixel at discrete
+-/// position `k` represents a sample at continuous position `2k + 0.5`.
+-///
+-/// When upsampling, we reconstruct pixels at positions `2k` and `2k+1` from downsampled
+-/// pixels whose centers are at `..., 2k-1.5, 2k+0.5, 2k+2.5, ...`
+-///
+-/// **Interpolation weights** are derived from linear interpolation based on distances:
+-/// - Position `2k`:   distance 0.5 from center at `2k+0.5`, distance 1.5 from center at `2k-1.5`
+-///   → weights: 0.75×pixel\[k\] + 0.25×pixel\[k-1\]
+-/// - Position `2k+1`: distance 0.5 from center at `2k+0.5`, distance 1.5 from center at `2k+2.5`
+-///   → weights: 0.75×pixel\[k\] + 0.25×pixel\[k+1\]
+ pub(crate) fn upscale(
+     src: &mut Pixmap,
+     src_width: u16,
+@@ -411,48 +687,134 @@ pub(crate) fn upscale(
+ }
+
+ /// Horizontal upsampling pass using [0.75, 0.25] interpolation with logical dimensions.
+-///
+-/// Doubles the logical width using phase-aligned interpolation. Each input pixel
+-/// generates two output pixels with different weights based on their distance from
+-/// the downsampled pixel's center position.
+-/// Operates in-place by processing backwards to avoid overwriting source data.
+ fn upscale_x(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeMode) {
+-    // Process backwards (right to left) to avoid overwriting source data
+-    for y in 0..src_height {
+-        // Maintain sliding window of three pixels: prev, current, next
+-        // This allows us to compute both output pixels that depend on current pixel x
+-        let mut p0 = sample_x(src, src_width as i32, y, src_width, edge_mode);
+-        let mut p1 = sample_x(src, src_width as i32 - 1, y, src_width, edge_mode);
+-
+-        for x in (0..src_width).rev() {
+-            let src_x = x as i32;
+-            let p2 = sample_x(src, src_x - 1, y, src_width, edge_mode);
+-
+-            // Generate two output pixels per input with phase-aligned interpolation:
+-            // output[2x]   = 0.25×p2 + 0.75×p1  (position 2x   is 0.5 from center at 2x+0.5)
+-            // output[2x+1] = 0.75×p1 + 0.25×p0  (position 2x+1 is 0.5 from center at 2x+0.5)
+-            let dst_x = x * 2;
+-            src.set_pixel(dst_x, y, interpolate_25_75(p2, p1));
+-            src.set_pixel(dst_x + 1, y, interpolate_75_25(p1, p0));
+-
+-            // Advance sliding window for next iteration
+-            p0 = p1;
+-            p1 = p2;
+-        }
++    let stride = usize::from(src.width());
++    let sw = usize::from(src_width);
++    let sh = usize::from(src_height);
++    if sw == 0 {
++        return;
+     }
++    let data = src.data_mut();
++    dispatch!(Level::new(), simd => {
++        for y in 0..sh {
++            let row = &mut data[y * stride..y * stride + sw * 2];
++            // Rightmost source pixel `sw - 1` handles right edge mode.
++            let mut p0 = sample_row_x(&row[..sw], sw as i32, src_width, edge_mode);
++            let mut p1 = row[sw - 1];
++            let p2 = sample_row_x(&row[..sw], sw as i32 - 2, src_width, edge_mode);
++            row[(sw - 1) * 2] = interpolate_25_75(p2, p1);
++            row[(sw - 1) * 2 + 1] = interpolate_75_25(p1, p0);
++
++            // Interior SIMD right-to-left: 4 input pixels -> 8 output pixels.
++            let mut x = sw - 1;
++            if x >= 5 {
++                let bytes: &mut [u8] = cast_slice_mut(row);
++                while x >= 5 {
++                    let xs = x - 4;
++                    let off = xs * 4;
++                    let left = u8x16::from_slice(simd, &bytes[off - 4..off + 12]);
++                    let mid = u8x16::from_slice(simd, &bytes[off..off + 16]);
++                    let right = u8x16::from_slice(simd, &bytes[off + 4..off + 20]);
++                    let even: u32x4<_> = interpolate_25_75_u8x16(simd, left, mid).bitcast();
++                    let odd: u32x4<_> = interpolate_75_25_u8x16(simd, mid, right).bitcast();
++                    let dst = xs * 8;
++                    simd.zip_low_u32x4(even, odd)
++                        .bitcast::<u8x16<_>>()
++                        .store_slice(&mut bytes[dst..dst + 16]);
++                    simd.zip_high_u32x4(even, odd)
++                        .bitcast::<u8x16<_>>()
++                        .store_slice(&mut bytes[dst + 16..dst + 32]);
++                    x = xs;
++                }
++            }
++
++            // Left tail (`x` down to 0, scalar with edge mode).
++            if x > 0 {
++                p0 = sample_row_x(&row[..sw], x as i32, src_width, edge_mode);
++                p1 = row[x - 1];
++                for xi in (0..x).rev() {
++                    let tp2 = sample_row_x(&row[..sw], xi as i32 - 1, src_width, edge_mode);
++                    row[xi * 2] = interpolate_25_75(tp2, p1);
++                    row[xi * 2 + 1] = interpolate_75_25(p1, p0);
++                    p0 = p1;
++                    p1 = tp2;
++                }
++            }
++        }
++    });
+ }
+
+ /// Vertical upsampling pass using [0.75, 0.25] interpolation with logical dimensions.
+-///
+-/// Doubles the logical height using phase-aligned interpolation. Each input pixel
+-/// generates two output pixels with different weights based on their distance from
+-/// the downsampled pixel's center position.
+-/// Operates in-place by processing backwards to avoid overwriting source data.
+ fn upscale_y(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeMode) {
+-    // Process backwards (bottom to top) to avoid overwriting source data
++    // Row-major bottom-to-top in-place pass is exact for non-wrapping edge modes:
++    // Pass 1 writes `2*y + 1` from `(y, y + 1)`, then Pass 2 writes `2*y` from `(y - 1, y)`.
++    if matches!(edge_mode, EdgeMode::None | EdgeMode::Duplicate) {
++        let stride = usize::from(src.width());
++        let sw = usize::from(src_width);
++        let sh = usize::from(src_height);
++        let data = src.data_mut();
++        let sw_bytes = sw * 4;
++        let simd_px = sw & !3;
++
++        let resolve_row = |sy: i32| -> Option<usize> {
++            if edge_mode == EdgeMode::None {
++                if sy < 0 || sy >= sh as i32 {
++                    None
++                } else {
++                    Some((sy as usize) * stride)
++                }
++            } else {
++                Some((sy.clamp(0, sh as i32 - 1) as usize) * stride)
++            }
++        };
++
++        dispatch!(Level::new(), simd => {
++            for y in (0..sh).rev() {
++                let dst_odd = (y * 2 + 1) * stride;
++                let dst_even = (y * 2) * stride;
++
++                // Interior rows: `y >= 2` guarantees `dst_even = 2*y*stride >= (y + 2)*stride`,
++                // letting one `split_at_mut(dst_even)` give disjoint source and both dest rows.
++                if y >= 2 && y + 1 < sh {
++                    let (src_part, dst_part) = data.split_at_mut(dst_even);
++                    let (even_px, odd_px) = dst_part.split_at_mut(stride);
++                    let src_b: &[u8] = bytemuck::cast_slice(src_part);
++                    let prev_b = &src_b[(y - 1) * stride * 4..(y - 1) * stride * 4 + sw_bytes];
++                    let cur_b = &src_b[y * stride * 4..y * stride * 4 + sw_bytes];
++                    let next_b = &src_b[(y + 1) * stride * 4..(y + 1) * stride * 4 + sw_bytes];
++                    let odd_b = &mut cast_slice_mut::<PremulRgba8, u8>(&mut odd_px[..sw])[..sw_bytes];
++                    let even_b = &mut cast_slice_mut::<PremulRgba8, u8>(&mut even_px[..sw])[..sw_bytes];
++                    interp_row_75_25_simd(simd, odd_b, cur_b, next_b);
++                    interp_row_25_75_simd(simd, even_b, prev_b, cur_b);
++                    for x in simd_px..sw {
++                        let cur = src_part[y * stride + x];
++                        odd_px[x] = interpolate_75_25(cur, src_part[(y + 1) * stride + x]);
++                        even_px[x] = interpolate_25_75(src_part[(y - 1) * stride + x], cur);
++                    }
++                    continue;
++                }
++
++                // Boundary rows (`y == sh - 1` or `y == 0`).
++                let sy = y as i32;
++                let prev_r = resolve_row(sy - 1);
++                let cur_r = y * stride;
++                let next_r = resolve_row(sy + 1);
++                for x in 0..sw {
++                    let cur = data[cur_r + x];
++                    let next = next_r.map_or(TRANSPARENT_BLACK, |o| data[o + x]);
++                    data[dst_odd + x] = interpolate_75_25(cur, next);
++                }
++                for x in 0..sw {
++                    let prev = prev_r.map_or(TRANSPARENT_BLACK, |o| data[o + x]);
++                    let cur = data[cur_r + x];
++                    data[dst_even + x] = interpolate_25_75(prev, cur);
++                }
++            }
++        });
++        return;
++    }
++
+     for x in 0..src_width {
+-        // Maintain sliding window of three pixels: prev, current, next
+-        // This allows us to compute both output pixels that depend on current pixel y
+         let mut p0 = sample_y(src, x, src_height as i32, src_height, edge_mode);
+         let mut p1 = sample_y(src, x, src_height as i32 - 1, src_height, edge_mode);
+
+@@ -460,14 +822,10 @@ fn upscale_y(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeM
+             let src_y = y as i32;
+             let p2 = sample_y(src, x, src_y - 1, src_height, edge_mode);
+
+-            // Generate two output rows per input with phase-aligned interpolation:
+-            // output[2y]   = 0.25×p2 + 0.75×p1  (position 2y   is 0.5 from center at 2y+0.5)
+-            // output[2y+1] = 0.75×p1 + 0.25×p0  (position 2y+1 is 0.5 from center at 2y+0.5)
+             let dst_y = y * 2;
+             src.set_pixel(x, dst_y, interpolate_25_75(p2, p1));
+             src.set_pixel(x, dst_y + 1, interpolate_75_25(p1, p0));
+
+-            // Advance sliding window for next iteration
+             p0 = p1;
+             p1 = p2;
+         }
+@@ -482,12 +840,6 @@ const TRANSPARENT_BLACK: PremulRgba8 = PremulRgba8 {
+     a: 0,
+ };
+
+-/// Sample a pixel with edge mode handling for horizontal sampling.
+-#[inline(always)]
+-fn sample_x(src: &Pixmap, x: i32, y: u16, width: u16, edge_mode: EdgeMode) -> PremulRgba8 {
+-    sample(x, width, edge_mode, |src_x| src.sample(src_x, y))
+-}
+-
+ /// Sample a pixel with edge mode handling for vertical sampling.
+ #[inline(always)]
+ fn sample_y(src: &Pixmap, x: u16, y: i32, height: u16, edge_mode: EdgeMode) -> PremulRgba8 {
+diff --git a/src/filter/mod.rs b/src/filter/mod.rs
+index bc0ecb9..072540a 100644
+--- a/src/filter/mod.rs
++++ b/src/filter/mod.rs
+@@ -131,6 +131,51 @@ pub(crate) fn filter_highp(
+ fn execute_color_matrix(m: &[f32; 20], pixmap: &mut Pixmap) {
+     use vello_common::color::PremulRgba8;
+     let has_offset = m[4] != 0.0 || m[9] != 0.0 || m[14] != 0.0 || m[19] != 0.0;
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    {
++        use core::arch::wasm32::*;
++        let c0 = f32x4(m[0], m[5], m[10], m[15]);
++        let c1 = f32x4(m[1], m[6], m[11], m[16]);
++        let c2 = f32x4(m[2], m[7], m[12], m[17]);
++        let c3 = f32x4(m[3], m[8], m[13], m[18]);
++        let c4 = f32x4(m[4], m[9], m[14], m[19]);
++        let zero = f32x4_splat(0.0);
++        let one = f32x4_splat(1.0);
++        let half = f32x4_splat(0.5);
++        for px in pixmap.data_mut() {
++            if px.a == 0 && !has_offset {
++                continue;
++            }
++            let a = px.a as f32 / 255.0;
++            let (r, g, b) = if a > 0.0 {
++                let inv = 1.0 / (a * 255.0);
++                (px.r as f32 * inv, px.g as f32 * inv, px.b as f32 * inv)
++            } else {
++                (0.0, 0.0, 0.0)
++            };
++            // Preserve exact left-to-right float addition order to match scalar output bit-for-bit.
++            let mut out = f32x4_add(f32x4_mul(c0, f32x4_splat(r)), f32x4_mul(c1, f32x4_splat(g)));
++            out = f32x4_add(out, f32x4_mul(c2, f32x4_splat(b)));
++            out = f32x4_add(out, f32x4_mul(c3, f32x4_splat(a)));
++            out = f32x4_add(out, c4);
++            out = f32x4_pmin(f32x4_pmax(out, zero), one);
++            let out_a = f32x4_extract_lane::<3>(out);
++            let premul_scale = f32x4_replace_lane::<3>(f32x4_splat(out_a * 255.0), 255.0);
++            let u32v = u32x4_trunc_sat_f32x4(f32x4_add(f32x4_mul(out, premul_scale), half));
++            let u16v = u16x8_narrow_i32x4(u32v, u32v);
++            let u8v = u8x16_narrow_i16x8(u16v, u16v);
++            let packed = u32x4_extract_lane::<0>(u8v).to_ne_bytes();
++            *px = PremulRgba8 {
++                r: packed[0],
++                g: packed[1],
++                b: packed[2],
++                a: packed[3],
++            };
++        }
++        return;
++    }
++
++    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+     for px in pixmap.data_mut() {
+         if px.a == 0 && !has_offset {
+             continue;
+@@ -147,10 +192,10 @@ fn execute_color_matrix(m: &[f32; 20], pixmap: &mut Pixmap) {
+         let out_b = (m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14]).clamp(0.0, 1.0);
+         let out_a = (m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19]).clamp(0.0, 1.0);
+         *px = PremulRgba8 {
+-            r: (out_r * out_a * 255.0).round() as u8,
+-            g: (out_g * out_a * 255.0).round() as u8,
+-            b: (out_b * out_a * 255.0).round() as u8,
+-            a: (out_a * 255.0).round() as u8,
++            r: (out_r * out_a * 255.0 + 0.5) as u8,
++            g: (out_g * out_a * 255.0 + 0.5) as u8,
++            b: (out_b * out_a * 255.0 + 0.5) as u8,
++            a: (out_a * 255.0 + 0.5) as u8,
+         };
+     }
+ }
+diff --git a/src/filter/shift.rs b/src/filter/shift.rs
+index 8266079..79e5f9f 100644
+--- a/src/filter/shift.rs
++++ b/src/filter/shift.rs
+@@ -24,118 +24,40 @@ pub(crate) fn offset_pixels(pixmap: &mut Pixmap, dx: f32, dy: f32) {
+         return;
+     }
+
+-    let width = pixmap.width();
+-    let height = pixmap.height();
++    let width = usize::from(pixmap.width());
++    let height = usize::from(pixmap.height());
+     let transparent = TRANSPARENT.premultiply().to_rgba8();
++    let data = pixmap.data_mut();
+
+-    // Process pixels in the correct order to avoid overwriting source data.
+-    // Key insight: iterate away from the direction of movement.
+-    // This allows us to move pixels in-place without a temporary buffer.
+-    //
+-    // Use match to eliminate Box<dyn Iterator> allocation overhead and enable
+-    // better compiler optimization through static dispatch.
+-    match (dx_pixels >= 0, dy_pixels >= 0) {
+-        (true, true) => {
+-            // Shift right+down: iterate bottom-to-top, right-to-left
+-            for y in (0..height).rev() {
+-                for x in (0..width).rev() {
+-                    process_offset_pixel(
+-                        pixmap,
+-                        x,
+-                        y,
+-                        dx_pixels,
+-                        dy_pixels,
+-                        width,
+-                        height,
+-                        transparent,
+-                    );
+-                }
+-            }
+-        }
+-        (true, false) => {
+-            // Shift right+up: iterate top-to-bottom, right-to-left
+-            for y in 0..height {
+-                for x in (0..width).rev() {
+-                    process_offset_pixel(
+-                        pixmap,
+-                        x,
+-                        y,
+-                        dx_pixels,
+-                        dy_pixels,
+-                        width,
+-                        height,
+-                        transparent,
+-                    );
+-                }
+-            }
+-        }
+-        (false, true) => {
+-            // Shift left+down: iterate bottom-to-top, left-to-right
+-            for y in (0..height).rev() {
+-                for x in 0..width {
+-                    process_offset_pixel(
+-                        pixmap,
+-                        x,
+-                        y,
+-                        dx_pixels,
+-                        dy_pixels,
+-                        width,
+-                        height,
+-                        transparent,
+-                    );
+-                }
+-            }
+-        }
+-        (false, false) => {
+-            // Shift left+up: iterate top-to-bottom, left-to-right
+-            for y in 0..height {
+-                for x in 0..width {
+-                    process_offset_pixel(
+-                        pixmap,
+-                        x,
+-                        y,
+-                        dx_pixels,
+-                        dy_pixels,
+-                        width,
+-                        height,
+-                        transparent,
+-                    );
+-                }
+-            }
+-        }
+-    }
+-}
+-
+-/// Process a single pixel during offset operation.
+-///
+-/// This moves the pixel to its new position (if in bounds) and clears the source
+-/// position if it's in the exposed region.
+-#[inline(always)]
+-fn process_offset_pixel(
+-    pixmap: &mut Pixmap,
+-    x: u16,
+-    y: u16,
+-    dx_pixels: i32,
+-    dy_pixels: i32,
+-    width: u16,
+-    height: u16,
+-    transparent: PremulRgba8,
+-) {
+-    let new_x = x as i32 + dx_pixels;
+-    let new_y = y as i32 + dy_pixels;
+-
+-    if new_x >= 0 && new_x < width as i32 && new_y >= 0 && new_y < height as i32 {
+-        let pixel = pixmap.sample(x, y);
+-        pixmap.set_pixel(new_x as u16, new_y as u16, pixel);
++    let adx = dx_pixels.unsigned_abs() as usize;
++    let ady = dy_pixels.unsigned_abs() as usize;
++    if adx >= width || ady >= height {
++        data.fill(transparent);
++        return;
+     }
+
+-    // Clear the source pixel if it's in the exposed region
+-    let should_clear = (dx_pixels > 0 && x < dx_pixels as u16)
+-        || (dx_pixels < 0 && x >= (width as i32 + dx_pixels) as u16)
+-        || (dy_pixels > 0 && y < dy_pixels as u16)
+-        || (dy_pixels < 0 && y >= (height as i32 + dy_pixels) as u16);
++    let copy_w = width - adx;
++    let shift_row = |data: &mut [PremulRgba8], src_y: usize, dst_y: usize| {
++        let src_row = src_y * width;
++        let dst_row = dst_y * width;
++        if dx_pixels >= 0 {
++            data.copy_within(src_row..src_row + copy_w, dst_row + adx);
++            data[dst_row..dst_row + adx].fill(transparent);
++        } else {
++            data.copy_within(src_row + adx..src_row + width, dst_row);
++            data[dst_row + copy_w..dst_row + width].fill(transparent);
++        }
++    };
+
+-    if should_clear {
+-        pixmap.set_pixel(x, y, transparent);
++    if dy_pixels >= 0 {
++        for src_y in (0..height - ady).rev() {
++            shift_row(data, src_y, src_y + ady);
++        }
++        data[..ady * width].fill(transparent);
++    } else {
++        for src_y in ady..height {
++            shift_row(data, src_y, src_y - ady);
++        }
++        data[(height - ady) * width..].fill(transparent);
+     }
+ }
