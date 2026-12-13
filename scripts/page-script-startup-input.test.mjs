@@ -17,6 +17,9 @@ const compile = (source) => ts.transpileModule(source, { compilerOptions }).outp
 const engineCode = compile(
   readFileSync(new URL("../packages/engine/src/eval/page-script.ts", import.meta.url), "utf8"),
 );
+const sourceScanCode = compile(
+  readFileSync(new URL("../packages/page-script/src/source-scan.ts", import.meta.url), "utf8"),
+);
 const probeCode = compile(
   readFileSync(new URL("../packages/page-script/src/startup-probe.ts", import.meta.url), "utf8"),
 );
@@ -44,6 +47,7 @@ function dependency(values = {}) {
   );
 }
 
+const sourceScan = execute(sourceScanCode);
 const cachedFonts = new Map();
 let uaFontProfile = null;
 const engine = execute(
@@ -57,6 +61,7 @@ const engine = execute(
       INTERNAL_STATE_SOURCE: "internal state",
       PAGE_SCRIPT_SOURCE: "page script",
     }),
+    "@kitesurf/page-script/source-scan": dependency({ needsMono: sourceScan.needsMono }),
     "./page-script-rpc-session.ts": dependency(),
     "../tracing.ts": dependency(),
     "../tracing-local.ts": dependency({ localTraceParentProps: () => ({}) }),
@@ -210,22 +215,33 @@ test("other startup inputs survive generation and reach the probe", () => {
 
 test("cached core shaping UA fonts are inlined as data modules when fontDefer is false", () => {
   const sansBuf = new Uint8Array([1, 2, 3]).buffer;
+  const monoBuf = new Uint8Array([7, 8, 9]).buffer;
   const serifBuf = new Uint8Array([4, 5, 6]).buffer;
   uaFontProfile = {
     serifOnDemand: true,
     faces: ["/fonts/Sans.ttf", "", "", "", "/fonts/Serif.ttf", "", "", "", ""],
   };
   cachedFonts.set("/fonts/Sans.shaping.otf", sansBuf);
+  cachedFonts.set("/fonts/NotoSansMono.shaping.otf", monoBuf);
   cachedFonts.set("/fonts/Serif.shaping.otf", serifBuf);
   try {
-    const modules = captureLoadModules({ fontDefer: false });
-    const source = modules["__ks_startup_probe_input.js"];
-    assert.equal(modules["__ks_font_0.bin"]?.data, sansBuf);
-    assert.equal(modules["__ks_font_1.bin"], undefined);
+    // Pages without monospace markup omit the 102 KB mono shaping face.
+    const plainModules = captureLoadModules({ fontDefer: false, html: "<p>hello</p>" });
+    assert.equal(plainModules["__ks_font_0.bin"]?.data, sansBuf);
+    assert.equal(plainModules["__ks_font_1.bin"], undefined);
+
+    // Pages with monospace markup inline NotoSansMono.shaping.otf beside the core UA faces.
+    const monoModules = captureLoadModules({ fontDefer: false, html: "<code>x</code>" });
+    const source = monoModules["__ks_startup_probe_input.js"];
+    assert.equal(monoModules["__ks_font_0.bin"]?.data, sansBuf);
+    assert.equal(monoModules["__ks_font_1.bin"]?.data, monoBuf);
+    assert.equal(monoModules["__ks_font_2.bin"], undefined);
     const exports = execute(compile(source), {
       "./__ks_font_0.bin": dependency({ default: sansBuf }),
+      "./__ks_font_1.bin": dependency({ default: monoBuf }),
     });
     assert.equal(exports.inlinedFonts["/fonts/Sans.shaping.otf"], sansBuf);
+    assert.equal(exports.inlinedFonts["/fonts/NotoSansMono.shaping.otf"], monoBuf);
     assert.equal(exports.inlinedFonts["/fonts/Serif.shaping.otf"], undefined);
   } finally {
     cachedFonts.clear();

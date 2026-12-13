@@ -10,6 +10,7 @@ import wasmGlueSource from "../../../core/pkg/kitesurf_core.glue.js";
 import coreWasmModule from "../../../core/pkg/kitesurf_core_bg.wasm";
 import { DOM_SHIM_SOURCE } from "@kitesurf/dom-shim";
 import { INTERNAL_STATE_SOURCE, PAGE_SCRIPT_SOURCE } from "@kitesurf/page-script";
+import { needsMono } from "@kitesurf/page-script/source-scan";
 import type { RenderPortStub } from "@kitesurf/jsrpc-types/page-renderer";
 import type { SandboxRestrictions } from "@kitesurf/script-gate";
 import type {
@@ -456,6 +457,7 @@ export function getOrCreatePageScript({
       profile = getUaFontProfile(fontProfile) ?? getUaFontProfile(DEFAULT_FONT_PROFILE);
     } catch {}
     if (profile) {
+      const MONO_FONT_PATH = "/fonts/NotoSansMono.ttf";
       profile.faces.forEach((p, i) => {
         if (!p) return;
         // Core UA faces 4..7 are the serif family (see core/src/fonts.rs UA_FONTS).
@@ -464,6 +466,9 @@ export function getOrCreatePageScript({
         }
         wanted.add(p.replace(/\.ttf$/, ".shaping.otf"));
       });
+      if (typeof startupInput.html === "string" && needsMono(startupInput.html)) {
+        wanted.add(MONO_FONT_PATH.replace(/\.ttf$/, ".shaping.otf"));
+      }
     }
     let fi = 0;
     for (const path of wanted) {
