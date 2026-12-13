@@ -354,21 +354,33 @@ fn pinned_candidates(doc: &HtmlDocument) -> Option<Rc<[NodeId]>> {
     Some(Rc::from(ids))
 }
 
-/// `[external id, x, y, width, height]` per pinned node. `None` when a filter hides
-/// its reach, which makes the scroll take a full frame.
+// PageScript keeps at most this many pinned scroll rects and drops the whole set past it
+// (`MAX_PINNED_SCROLL_RECTS` in page-script/src/index.ts), so a longer list is never read.
+const MAX_PINNED_SCROLL_RECTS: usize = 8;
+
+/// `[external id, x, y, width, height]` per pinned node. `None` when a filter hides its
+/// reach, which makes the scroll take a full frame, or when more than
+/// `MAX_PINNED_SCROLL_RECTS` nodes pin, which PageScript discards whole.
 fn pinned_rects_for(
     doc: &HtmlDocument,
     ids: &[NodeId],
     external_id: &dyn Fn(NodeId) -> u32,
 ) -> Option<Vec<f64>> {
     let mut out = Vec::new();
+    let mut pinned = 0usize;
     for &id in ids {
         let Some(r) = ink_bounds(doc, id) else {
             continue;
         };
+        // Check after `ink_bounds` so hidden/empty candidates do not count toward the cap,
+        // and bail before `paint_outset` and all later candidates once a ninth pins.
+        if pinned >= MAX_PINNED_SCROLL_RECTS {
+            return None;
+        }
         let reach = paint_outset(doc, id)?;
         let r = r.inflate(reach, reach);
         out.extend([external_id(id) as f64, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0]);
+        pinned += 1;
     }
     Some(out)
 }

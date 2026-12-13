@@ -188,6 +188,44 @@ fn pinned_rects_cover_pseudo_element_shadows() {
 }
 
 #[test]
+fn pinned_rects_drop_the_whole_set_past_the_page_script_cap() {
+    let pins = |n: usize, extra: &str| -> String {
+        let mut s: String = (0..n)
+            .map(|i| {
+                format!(
+                    r#"<div style="position:fixed;top:{}px;left:0;width:10px;height:10px"></div>"#,
+                    i * 10
+                )
+            })
+            .collect();
+        s.push_str(extra);
+        s
+    };
+    let hidden = r#"<div style="position:fixed;display:none;width:10px;height:10px"></div>"#;
+    for (count, extra, expected) in [
+        (8usize, "", Some(8)),
+        (8, hidden, Some(8)),
+        (9, "", None),
+        (9, hidden, None),
+    ] {
+        let dom = DomHandle::new(
+            &format!(
+                r#"<!DOCTYPE html><body style="margin:0">{}</body>"#,
+                pins(count, extra)
+            ),
+            "https://example.com/",
+        );
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        assert_eq!(
+            dom.pinned_rects().map(|r| r.len() / 5),
+            expected,
+            "{count} visible pins (extra={extra:?})"
+        );
+    }
+}
+
+#[test]
 fn pinned_rects_scale_a_transformed_shadow() {
     assert_eq!(
         pinned_rect_of("transform:scale(3);box-shadow:0 0 12px 2px black"),
