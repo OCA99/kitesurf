@@ -113,3 +113,87 @@ fn sibling_combinators_skip_text_and_comments() {
     assert_eq!(ids(&dom, "i + s"), Vec::<String>::new());
     assert_eq!(ids(&dom, "s:last-child, i:first-child"), ["a", "c"]);
 }
+
+#[test]
+fn stylesheet_tree_order_preserved_when_moved_and_in_shadow_root() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><html><head><style id="s1">#t { color: rgb(255, 0, 0); }</style><style id="s2">#t { color: rgb(0, 128, 0); }</style></head><body><p id="t">x</p><div id="host"></div></body></html>"#,
+        "https://example.com/",
+    );
+    let color = |id: u32| dom.computed_style_value(id, "color").unwrap_or_default();
+    let head = dom.query_selector("head").unwrap() as u32;
+    let s1 = dom.query_selector("#s1").unwrap() as u32;
+    let t = dom.query_selector("#t").unwrap() as u32;
+    dom.resolve_layout();
+    assert_eq!(color(t), "rgb(0, 128, 0)");
+
+    // Move s1 after s2 so s1 has a lower NodeId but later tree position.
+    assert!(dom.append_child_node(head, s1));
+    dom.resolve_layout();
+    assert_eq!(color(t), "rgb(255, 0, 0)");
+
+    // Same invariant inside a shadow root (isolated from document styles).
+    let host = dom.query_selector("#host").unwrap() as u32;
+    let shadow = dom.attach_shadow(host, "open");
+    assert!(shadow >= 0, "attach shadow");
+    let shadow = shadow as u32;
+    let st_a = dom.create_element("style");
+    let st_a_text = dom.create_text_node("#p { color: rgb(1, 2, 3); }");
+    dom.append_child_node(st_a, st_a_text);
+    let st_b = dom.create_element("style");
+    let st_b_text = dom.create_text_node("#p { color: rgb(4, 5, 6); }");
+    dom.append_child_node(st_b, st_b_text);
+    let p = dom.create_element("p");
+    dom.set_attribute(p, "id", "p");
+    dom.append_child_node(shadow, st_a);
+    dom.append_child_node(shadow, st_b);
+    dom.append_child_node(shadow, p);
+    dom.resolve_layout();
+    assert_eq!(color(p), "rgb(4, 5, 6)");
+
+    assert!(dom.append_child_node(shadow, st_a));
+    dom.resolve_layout();
+    assert_eq!(color(p), "rgb(1, 2, 3)");
+}
+
+#[test]
+fn deeply_nested_stylesheets_order_correctly_under_budget_fallback() {
+    // K=120 stylesheets across depth=30 gives K*depth=3600 >> ~200 nodes so tree_position_path
+    // trips its node-count budget and falls back to the linear walk without deep layout recursion.
+    let depth = 30usize;
+    let per_level = 4usize;
+    let total = depth * per_level;
+    let mut html = String::from("<!DOCTYPE html><html><head></head><body>");
+    let mut idx = 0usize;
+    for _ in 0..depth {
+        html.push_str("<div>");
+        for _ in 0..per_level {
+            html.push_str(&format!(
+                "<style id=\"s{idx}\">#t {{ color: rgb({}, 10, 20); }}</style>",
+                idx % 250
+            ));
+            idx += 1;
+        }
+    }
+    html.push_str("<p id=\"t\">x</p>");
+    for _ in 0..depth {
+        html.push_str("</div>");
+    }
+    html.push_str("</body></html>");
+    let dom = DomHandle::new(&html, "https://example.com/");
+    dom.resolve_layout();
+    let t = dom.query_selector("#t").unwrap() as u32;
+    assert_eq!(
+        dom.computed_style_value(t, "color").unwrap_or_default(),
+        format!("rgb({}, 10, 20)", (total - 1) % 250)
+    );
+    // Moving s0 to the end of body makes it last in document order even under budget fallback.
+    let body = dom.query_selector("body").unwrap() as u32;
+    let s0 = dom.query_selector("#s0").unwrap() as u32;
+    assert!(dom.append_child_node(body, s0));
+    dom.resolve_layout();
+    assert_eq!(
+        dom.computed_style_value(t, "color").unwrap_or_default(),
+        "rgb(0, 10, 20)"
+    );
+}
