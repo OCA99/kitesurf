@@ -35,6 +35,51 @@ fn is_dom_element(node: &Node) -> bool {
     )
 }
 
+fn simple_ascii_tag_selector(selector: &str) -> Option<&str> {
+    let trimmed = selector.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
+    let bytes = trimmed.as_bytes();
+    let first = *bytes.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    if bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn query_selector_all_by_tag(doc: &BaseDocument, root: NodeId, tag: &str) -> Vec<NodeId> {
+    let Some(root_node) = doc.get_node(root) else {
+        return Vec::new();
+    };
+    let lower_atom = LocalName::from(tag.to_ascii_lowercase().as_str());
+    let exact_atom = LocalName::from(tag);
+    let html_ns = ns!(html);
+    let mut stack: Vec<NodeId> = root_node.children().iter().rev().collect();
+    let mut out = Vec::new();
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        if let NodeData::Element(ref el) = node.data {
+            let target = if *el.namespace() == html_ns {
+                &lower_atom
+            } else {
+                &exact_atom
+            };
+            if &el.name.local == target {
+                out.push(id);
+            }
+        }
+        stack.extend(node.children().iter().rev());
+    }
+    out
+}
+
 /// A budget error as JS, or null when the reply fits.
 fn budget_error_json(error: Option<SubtreeBudgetError>) -> Result<JsValue, JsError> {
     let Some(error) = error else {
@@ -1451,6 +1496,13 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return Ok(Vec::new()),
         };
+        if let Some(tag) = simple_ascii_tag_selector(selector) {
+            let ids = query_selector_all_by_tag(&doc, doc.root_node().id(), tag);
+            return Ok(ids
+                .into_iter()
+                .map(|id| self.external_node_id_i32(id))
+                .collect());
+        }
         let result =
             panic::catch_unwind(panic::AssertUnwindSafe(|| doc.query_selector_all(selector)));
         match result {
@@ -1474,21 +1526,33 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return Ok(Vec::new()),
         };
-        let selector_list = doc
-            .try_parse_selector_list(selector)
-            .map_err(|e| JsError::new(&format!("{e:?}")))?;
+        let simple_tag = simple_ascii_tag_selector(selector);
+        let selector_list = match simple_tag {
+            Some(_) => None,
+            None => Some(
+                doc.try_parse_selector_list(selector)
+                    .map_err(|e| JsError::new(&format!("{e:?}")))?,
+            ),
+        };
         let Some(root) = self
             .resolve_node_id(root_id)
             .filter(|id| doc.get_node(*id).is_some())
         else {
             return Ok(Vec::new());
         };
-
-        let matched = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            doc.query_selector_all_in_raw(root, &selector_list)
-        }));
-        let Ok(results) = matched else {
-            return Ok(Vec::new());
+        let results = if let Some(tag) = simple_tag {
+            query_selector_all_by_tag(&doc, root, tag)
+        } else {
+            let Some(selector_list) = selector_list.as_ref() else {
+                return Ok(Vec::new());
+            };
+            let matched = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                doc.query_selector_all_in_raw(root, selector_list)
+            }));
+            let Ok(results) = matched else {
+                return Ok(Vec::new());
+            };
+            results.into_vec()
         };
         Ok(results
             .into_iter()

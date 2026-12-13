@@ -115,6 +115,82 @@ fn sibling_combinators_skip_text_and_comments() {
 }
 
 #[test]
+fn bare_tag_query_selector_all_matches_stylo_across_html_svg_template_and_shadow() {
+    let dom = page(
+        r#"<div id="wrap"><link id="l1" rel="stylesheet"><my-el id="c1"></my-el><template id="t"></template><svg id="s"><foreignObject id="fo"><span id="in-fo"></span></foreignObject></svg><div id="host"></div></div>"#,
+    );
+    let tpl = dom.query_selector("#t").expect("query ok") as u32;
+    let tpl_frag = dom.create_element("#document-fragment");
+    let tpl_link = dom.create_element("link");
+    dom.set_attribute(tpl_link, "id", "tpl");
+    assert!(dom.append_child_node(tpl_frag, tpl_link));
+    assert!(dom.set_template_contents(tpl, tpl_frag));
+    let host = dom.query_selector("#host").expect("query ok") as u32;
+    let shadow = dom.attach_shadow(host, "open");
+    assert!(shadow >= 0, "attach shadow");
+    let shadow = shadow as u32;
+    let shadow_link = dom.create_element("link");
+    dom.set_attribute(shadow_link, "id", "sl");
+    assert!(dom.append_child_node(shadow, shadow_link));
+
+    let ext_to_id = |ext_ids: Vec<i32>| -> Vec<String> {
+        let doc = dom.doc.borrow();
+        ext_ids
+            .into_iter()
+            .map(|eid| {
+                let nid = dom.resolve_node_id(eid as u32).expect("valid id");
+                doc.get_node(nid)
+                    .and_then(|n| n.attr(blitz_dom::local_name!("id")))
+                    .unwrap_or("")
+                    .into()
+            })
+            .collect()
+    };
+
+    for sel in [
+        "link",
+        "LINK",
+        "  div\n",
+        "my-el",
+        "foreignObject",
+        "foreignobject",
+        "span",
+    ] {
+        let fast = ext_to_id(dom.query_selector_all(sel).expect("fast query ok"));
+        let stylo = ids(&dom, sel);
+        assert_eq!(fast, stylo, "mismatch for selector {sel:?}");
+    }
+    assert_eq!(ext_to_id(dom.query_selector_all("link").unwrap()), ["l1"]);
+    assert_eq!(
+        ext_to_id(dom.query_selector_all("foreignObject").unwrap()),
+        ["fo"]
+    );
+    assert_eq!(
+        ext_to_id(dom.query_selector_all("foreignobject").unwrap()),
+        Vec::<String>::new()
+    );
+
+    let wrap = dom.query_selector("#wrap").expect("query ok") as u32;
+    assert_eq!(
+        ext_to_id(dom.query_selector_all_in_subtree(wrap, "div").unwrap()),
+        ["host"]
+    );
+    assert_eq!(
+        ext_to_id(dom.query_selector_all_in_subtree(shadow, "link").unwrap()),
+        ["sl"]
+    );
+    // Negative controls: compound selectors still use Stylo and match accurately.
+    assert_eq!(
+        ext_to_id(dom.query_selector_all("link[rel]").unwrap()),
+        ["l1"]
+    );
+    assert_eq!(
+        ext_to_id(dom.query_selector_all("div > my-el").unwrap()),
+        ["c1"]
+    );
+}
+
+#[test]
 fn stylesheet_tree_order_preserved_when_moved_and_in_shadow_root() {
     let dom = DomHandle::new(
         r#"<!DOCTYPE html><html><head><style id="s1">#t { color: rgb(255, 0, 0); }</style><style id="s2">#t { color: rgb(0, 128, 0); }</style></head><body><p id="t">x</p><div id="host"></div></body></html>"#,
