@@ -1,0 +1,1033 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sun, 13 Dec 2026 14:49:51 +0000
+Subject: [PATCH] Add lightweight per-glyph alpha-mask strip cache
+
+---
+ src/dispatch/mod.rs             |  16 +
+ src/dispatch/single_threaded.rs |  29 ++
+ src/glyph_mask_cache.rs         | 847 ++++++++++++++++++++++++++++++++
+ src/lib.rs                      |   2 +
+ src/render.rs                   |  40 +-
+ 5 files changed, 930 insertions(+), 4 deletions(-)
+ create mode 100644 src/glyph_mask_cache.rs
+
+diff --git a/src/dispatch/mod.rs b/src/dispatch/mod.rs
+index d1a33ae..7fc9bdf 100644
+--- a/src/dispatch/mod.rs
++++ b/src/dispatch/mod.rs
+@@ -45,6 +45,22 @@ pub(crate) trait Dispatcher: Debug + Send {
+         blend_mode: BlendMode,
+         mask: Option<Mask>,
+     );
++    /// Fill a pre-rasterized column-major alpha mask (3 zero pad bytes top & bottom per column).
++    /// Returns `false` if this dispatcher does not support the fast path.
++    #[expect(clippy::too_many_arguments, reason = "matches fill_rect_fast signature")]
++    fn fill_alpha_mask(
++        &mut self,
++        _dst_x: u16,
++        _dst_y: u16,
++        _mask_w: u16,
++        _mask_h: u16,
++        _cols_padded: &[u8],
++        _paint: Paint,
++        _blend_mode: BlendMode,
++        _mask: Option<Mask>,
++    ) -> bool {
++        false
++    }
+     fn push_clip_path(
+         &mut self,
+         path: &BezPath,
+diff --git a/src/dispatch/single_threaded.rs b/src/dispatch/single_threaded.rs
+index 5f3358d..545e849 100644
+--- a/src/dispatch/single_threaded.rs
++++ b/src/dispatch/single_threaded.rs
+@@ -705,6 +705,35 @@ impl Dispatcher for SingleThreadedDispatcher {
+         self.record_fill(strip_start, paint, blend_mode, mask);
+     }
+
++    fn fill_alpha_mask(
++        &mut self,
++        dst_x: u16,
++        dst_y: u16,
++        mask_w: u16,
++        mask_h: u16,
++        cols_padded: &[u8],
++        paint: Paint,
++        blend_mode: BlendMode,
++        mask: Option<Mask>,
++    ) -> bool {
++        let strip_start = self.strip_storage.strips.len();
++        let strip_storage = &mut self.strip_storage;
++        self.viewport
++            .with_generator_and_clip(|strip_generator, clip_path| {
++                strip_generator.generate_alpha_mask_strips(
++                    dst_x,
++                    dst_y,
++                    mask_w,
++                    mask_h,
++                    cols_padded,
++                    strip_storage,
++                    clip_path,
++                );
++            });
++        self.record_fill(strip_start, paint, blend_mode, mask);
++        true
++    }
++
+     fn push_layer(
+         &mut self,
+         clip_path: Option<&BezPath>,
+diff --git a/src/glyph_mask_cache.rs b/src/glyph_mask_cache.rs
+new file mode 100644
+index 0000000..4f881f7
+--- /dev/null
++++ b/src/glyph_mask_cache.rs
+@@ -0,0 +1,847 @@
++// Copyright 2026 Cloudflare, Inc.
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++//! Lightweight per-glyph alpha-coverage strip cache for `vello_cpu`.
++//!
++//! Caches each upright outline glyph's tight column-major alpha mask (1 byte per
++//! pixel, 3 zero-pad bytes above and below each column so any vertical tile
++//! alignment reads 4 vertical bytes in a single unaligned load). Avoids
++//! multi-megabyte RGBA atlas allocations and eviction thrashing while skipping
++//! skrifa parsing, flattening, tiling, sorting, and analytic-AA strip generation
++//! on cache hits.
++
++use alloc::vec::Vec;
++use core::cell::Cell;
++use core::ops::RangeInclusive;
++use glifo::atlas::{AtlasPaint, AtlasSlot};
++use glifo::{
++    AtlasCacher, DrawSink, FontEmbolden, Glyph, GlyphPrepCache, GlyphRenderError, GlyphRenderer,
++    GlyphRun, GlyphRunBackend, GlyphRunBuilder, NormalizedCoord,
++};
++use hashbrown::{HashMap, HashSet};
++use vello_common::color::palette::css::BLACK;
++use vello_common::color::{AlphaColor, Srgb};
++use vello_common::geometry::RectU16;
++use vello_common::kurbo::{Affine, BezPath, Rect};
++use vello_common::paint::{Image, ImageSource, PaintType, Tint};
++use vello_common::peniko::{BlendMode, Fill, FontData};
++use vello_common::strip::visit_strip_fill_segments;
++use vello_common::strip_generator::{StripGenerator, StripStorage};
++
++use crate::RenderContext;
++
++/// Maximum glyph mask dimension (pixels) eligible for caching.
++const MAX_CACHED_GLYPH_DIM: u32 = 128;
++/// Maximum cached font ppem eligible for the mask cache.
++const MAX_CACHED_PPEM: f32 = 96.0;
++/// Cap total cached alpha-mask arena storage (1 MiB, fits within per-core L3).
++const MAX_CACHE_BYTES: usize = 1024 * 1024;
++/// Cap total cached glyph entries (~320 KiB hash table, fits within 512 KiB L2).
++const MAX_CACHE_ENTRIES: usize = 4_096;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++struct GlyphMaskKey {
++    font_id: u64,
++    font_index: u32,
++    glyph_id: u32,
++    ppem_bits: u32,
++    sub_x_bits: u32,
++    sub_y_bits: u32,
++    var_coords: [i16; 4],
++    var_len: u8,
++    flags: u8,
++    aliasing_threshold: u8,
++}
++
++#[derive(Clone, Copy, Debug)]
++struct CachedGlyphMask {
++    /// Pixel offset from `floor(raw_x)` to the mask's left edge.
++    ox: i16,
++    /// Pixel offset from `floor(raw_y)` to the mask's top edge.
++    oy: i16,
++    width: u16,
++    height: u16,
++    /// Byte range inside `GlyphMaskCache::arena`: column-major alpha coverage
++    /// with 3 zero bytes before and after each column (`len == width * (height + 6)`).
++    arena_offset: u32,
++    arena_len: u32,
++}
++
++#[derive(Clone, Copy, Debug)]
++enum CachedGlyphEntry {
++    Empty,
++    Uncacheable,
++    Mask(CachedGlyphMask),
++}
++
++/// Persistent cache of per-glyph alpha masks owned by [`crate::Resources`].
++#[derive(Debug)]
++pub(crate) struct GlyphMaskCache {
++    entries: HashMap<GlyphMaskKey, CachedGlyphEntry>,
++    arena: Vec<u8>,
++    scratch_gen: Option<StripGenerator>,
++    scratch_storage: StripStorage,
++    scratch_grid: Vec<u8>,
++    miss_glyphs: Vec<Glyph>,
++    miss_meta: Vec<(GlyphMaskKey, i32, i32)>,
++    miss_seen: HashSet<GlyphMaskKey>,
++    miss_results: Vec<Option<CachedGlyphEntry>>,
++}
++
++impl Default for GlyphMaskCache {
++    fn default() -> Self {
++        Self {
++            entries: HashMap::new(),
++            arena: Vec::new(),
++            scratch_gen: None,
++            scratch_storage: StripStorage::default(),
++            scratch_grid: Vec::new(),
++            miss_glyphs: Vec::new(),
++            miss_meta: Vec::new(),
++            miss_seen: HashSet::new(),
++            miss_results: Vec::new(),
++        }
++    }
++}
++
++impl GlyphMaskCache {
++    fn maybe_evict(&mut self) {
++        if self.entries.len() >= MAX_CACHE_ENTRIES || self.arena.len() >= MAX_CACHE_BYTES {
++            self.entries.clear();
++            self.arena.clear();
++            if self.miss_glyphs.capacity() > 4096 {
++                self.miss_glyphs.shrink_to(1024);
++                self.miss_meta.shrink_to(1024);
++                self.miss_seen.shrink_to(1024);
++                self.miss_results.shrink_to(1024);
++            }
++        }
++    }
++}
++
++#[inline(always)]
++fn norm_f32_bits(v: f32) -> u32 {
++    if v == 0.0 { 0 } else { v.to_bits() }
++}
++
++/// Iterator that records the current element index in a shared [`Cell`] as
++/// `glifo` consumes each missed glyph.
++#[derive(Clone)]
++struct IndexedGlyphIter<'a> {
++    glyphs: &'a [Glyph],
++    next_idx: usize,
++    current: &'a Cell<usize>,
++}
++
++impl Iterator for IndexedGlyphIter<'_> {
++    type Item = Glyph;
++
++    #[inline]
++    fn next(&mut self) -> Option<Self::Item> {
++        let g = *self.glyphs.get(self.next_idx)?;
++        self.current.set(self.next_idx);
++        self.next_idx += 1;
++        Some(g)
++    }
++}
++
++struct CaptureBackend<'a, 'b> {
++    prep_cache: &'a mut GlyphPrepCache,
++    sink: &'b mut GlyphCaptureSink<'a>,
++}
++
++impl<'a> GlyphRunBackend<'a> for CaptureBackend<'a, '_> {
++    fn atlas_cache(self, _enabled: bool) -> Self {
++        self
++    }
++
++    fn fill_glyphs<Glyphs: Iterator<Item = Glyph> + Clone>(
++        self,
++        run: GlyphRun<'a>,
++        glyphs: Glyphs,
++    ) -> Result<(), GlyphRenderError> {
++        let mut glyph_run = run.build(glyphs, self.prep_cache.as_mut(), AtlasCacher::Disabled);
++        glyph_run.fill_glyphs(self.sink)
++    }
++
++    fn stroke_glyphs<Glyphs: Iterator<Item = Glyph> + Clone>(
++        self,
++        _run: GlyphRun<'a>,
++        _glyphs: Glyphs,
++    ) -> Result<(), GlyphRenderError> {
++        Ok(())
++    }
++
++    fn render_decoration<Glyphs: Iterator<Item = Glyph> + Clone>(
++        self,
++        _run: GlyphRun<'a>,
++        _glyphs: Glyphs,
++        _x_range: RangeInclusive<f32>,
++        _baseline_y: f32,
++        _offset: f32,
++        _size: f32,
++        _buffer: f32,
++    ) {
++    }
++}
++
++struct GlyphCaptureSink<'a> {
++    current: &'a Cell<usize>,
++    miss_meta: &'a [(GlyphMaskKey, i32, i32)],
++    results: &'a mut [Option<CachedGlyphEntry>],
++    arena: &'a mut Vec<u8>,
++    fill_rule: Fill,
++    aliasing_threshold: Option<u8>,
++    width: u16,
++    height: u16,
++    paint: PaintType,
++    scratch_gen: &'a mut StripGenerator,
++    scratch_storage: &'a mut StripStorage,
++    scratch_grid: &'a mut Vec<u8>,
++    // Per-glyph capture state inside `save_state .. restore_state`.
++    depth: u32,
++    cur_transform: Affine,
++    fill_count: u32,
++    complex: bool,
++}
++
++impl GlyphCaptureSink<'_> {
++    #[inline]
++    fn mark_complex(&mut self) {
++        self.complex = true;
++        if let Some(slot) = self.results.get_mut(self.current.get()) {
++            *slot = Some(CachedGlyphEntry::Uncacheable);
++        }
++    }
++}
++
++impl DrawSink for GlyphCaptureSink<'_> {
++    #[inline]
++    fn set_transform(&mut self, t: Affine) {
++        self.cur_transform = t;
++    }
++
++    #[inline]
++    fn set_paint(&mut self, _paint: AtlasPaint) {
++        self.mark_complex();
++    }
++
++    #[inline]
++    fn set_paint_transform(&mut self, _t: Affine) {}
++
++    fn fill_path(&mut self, path: &BezPath) {
++        if self.complex || self.fill_count > 0 {
++            self.mark_complex();
++            return;
++        }
++        self.fill_count = 1;
++        let idx = self.current.get();
++        let (_, ix, iy) = self.miss_meta[idx];
++        let entry = rasterize_glyph_mask(
++            path,
++            self.cur_transform,
++            ix,
++            iy,
++            self.fill_rule,
++            self.aliasing_threshold,
++            self.scratch_gen,
++            self.scratch_storage,
++            self.scratch_grid,
++            self.arena,
++        );
++        self.results[idx] = Some(entry);
++    }
++
++    #[inline]
++    fn fill_rect(&mut self, _rect: &Rect) {
++        self.mark_complex();
++    }
++
++    #[inline]
++    fn push_clip_layer(&mut self, _clip: &BezPath) {
++        self.mark_complex();
++    }
++
++    #[inline]
++    fn push_clip_path(&mut self, _clip: &BezPath) {
++        self.mark_complex();
++    }
++
++    #[inline]
++    fn push_clip_rect(&mut self, _clip: &Rect) {
++        self.mark_complex();
++    }
++
++    #[inline]
++    fn push_blend_layer(&mut self, _blend_mode: BlendMode) {
++        self.mark_complex();
++    }
++
++    #[inline]
++    fn pop_layer(&mut self) {}
++
++    #[inline]
++    fn pop_clip_path(&mut self) {}
++
++    #[inline]
++    fn width(&self) -> u16 {
++        self.width
++    }
++
++    #[inline]
++    fn height(&self) -> u16 {
++        self.height
++    }
++}
++
++impl GlyphRenderer for GlyphCaptureSink<'_> {
++    type SavedState = Affine;
++
++    #[inline]
++    fn save_state(&mut self) -> Self::SavedState {
++        if self.depth == 0 {
++            self.fill_count = 0;
++            self.complex = false;
++        }
++        self.depth += 1;
++        self.cur_transform
++    }
++
++    #[inline]
++    fn restore_state(&mut self, state: Self::SavedState) {
++        self.depth = self.depth.saturating_sub(1);
++        self.cur_transform = state;
++    }
++
++    #[inline]
++    fn stroke_path(&mut self, _path: &BezPath) {
++        self.mark_complex();
++    }
++
++    #[inline]
++    fn set_paint_image(&mut self, _image: Image) {
++        self.mark_complex();
++    }
++
++    #[inline]
++    fn set_tint(&mut self, _tint: Option<Tint>) {
++        self.mark_complex();
++    }
++
++    #[inline]
++    fn get_context_color(&self) -> AlphaColor<Srgb> {
++        match self.paint {
++            PaintType::Solid(s) => s,
++            _ => BLACK,
++        }
++    }
++
++    #[inline]
++    fn current_paint(&self) -> &PaintType {
++        &self.paint
++    }
++
++    #[inline]
++    fn atlas_image_source(&self, _atlas_slot: &AtlasSlot) -> ImageSource {
++        unreachable!("atlas caching is disabled during mask capture")
++    }
++
++    #[inline]
++    fn atlas_paint_transform(&self, _atlas_slot: &AtlasSlot) -> Affine {
++        Affine::IDENTITY
++    }
++}
++
++#[expect(clippy::too_many_arguments, reason = "internal glyph mask rasterizer")]
++fn rasterize_glyph_mask(
++    path: &BezPath,
++    transform: Affine,
++    ix: i32,
++    iy: i32,
++    fill_rule: Fill,
++    aliasing_threshold: Option<u8>,
++    scratch_gen: &mut StripGenerator,
++    scratch_storage: &mut StripStorage,
++    scratch_grid: &mut Vec<u8>,
++    arena: &mut Vec<u8>,
++) -> CachedGlyphEntry {
++    if path.elements().is_empty() {
++        return CachedGlyphEntry::Empty;
++    }
++    let [a, b, c, d, tx, ty] = transform.as_coeffs();
++    if b != 0.0
++        || c != 0.0
++        || !a.is_finite()
++        || !d.is_finite()
++        || !tx.is_finite()
++        || !ty.is_finite()
++    {
++        return CachedGlyphEntry::Uncacheable;
++    }
++    let local_tx = tx - f64::from(ix);
++    let local_ty = ty - f64::from(iy);
++    let cbox = path.control_box();
++    let x_a = a * cbox.x0 + local_tx;
++    let x_b = a * cbox.x1 + local_tx;
++    let y_a = d * cbox.y0 + local_ty;
++    let y_b = d * cbox.y1 + local_ty;
++    let min_fx = x_a.min(x_b);
++    let max_fx = x_a.max(x_b);
++    let min_fy = y_a.min(y_b);
++    let max_fy = y_a.max(y_b);
++    if !min_fx.is_finite() || !max_fx.is_finite() || !min_fy.is_finite() || !max_fy.is_finite() {
++        return CachedGlyphEntry::Uncacheable;
++    }
++    // 1 px margin guarantees curve flattening stays inside the scratch viewport;
++    // empty border rows/columns are trimmed back out below.
++    let ox = min_fx.floor() as i32 - 1;
++    let oy = min_fy.floor() as i32 - 1;
++    let x1 = max_fx.ceil() as i32 + 1;
++    let y1 = max_fy.ceil() as i32 + 1;
++    if x1 <= ox || y1 <= oy {
++        return CachedGlyphEntry::Empty;
++    }
++    let rw_u32 = (x1 - ox) as u32;
++    let rh_u32 = (y1 - oy) as u32;
++    if rw_u32 > MAX_CACHED_GLYPH_DIM || rh_u32 > MAX_CACHED_GLYPH_DIM {
++        return CachedGlyphEntry::Uncacheable;
++    }
++    let rw = rw_u32 as u16;
++    let rh = rh_u32 as u16;
++
++    scratch_gen.reset(rw, rh);
++    scratch_storage.clear();
++    let shift_t = Affine::new([
++        a,
++        0.0,
++        0.0,
++        d,
++        local_tx - f64::from(ox),
++        local_ty - f64::from(oy),
++    ]);
++    scratch_gen.generate_filled_path(
++        path,
++        fill_rule,
++        shift_t,
++        aliasing_threshold,
++        scratch_storage,
++        None,
++    );
++    if scratch_storage.strips.len() < 2 {
++        return CachedGlyphEntry::Empty;
++    }
++
++    let rw_us = usize::from(rw);
++    let rh_us = usize::from(rh);
++    scratch_grid.clear();
++    scratch_grid.resize(rw_us * rh_us, 0);
++
++    let alphas = &scratch_storage.alphas;
++    let tile_bounds = RectU16::new(0, 0, rw.div_ceil(4), rh.div_ceil(4));
++    let mut bounds = (rw_us, 0usize, rh_us, 0usize);
++    visit_strip_fill_segments(
++        &scratch_storage.strips,
++        tile_bounds,
++        &mut (scratch_grid.as_mut_slice(), &mut bounds),
++        |(grid, b), seg| {
++            let y0 = usize::from(seg.fill.y());
++            if y0 >= rh_us {
++                return;
++            }
++            let h_rem = 4.min(rh_us - y0);
++            let x0 = usize::from(seg.fill.x0());
++            let x1 = usize::from(seg.fill.x1()).min(rw_us);
++            for x in x0..x1 {
++                let a_off = seg.alpha_idx as usize + (x - x0) * 4;
++                let dst_col = x * rh_us + y0;
++                for dy in 0..h_rem {
++                    let v = alphas[a_off + dy];
++                    if v != 0 {
++                        grid[dst_col + dy] = v;
++                        b.0 = b.0.min(x);
++                        b.1 = b.1.max(x + 1);
++                        b.2 = b.2.min(y0 + dy);
++                        b.3 = b.3.max(y0 + dy + 1);
++                    }
++                }
++            }
++        },
++        |(grid, b), fill| {
++            let y0 = usize::from(fill.y());
++            if y0 >= rh_us {
++                return;
++            }
++            let h_rem = 4.min(rh_us - y0);
++            let x0 = usize::from(fill.x0());
++            let x1 = usize::from(fill.x1()).min(rw_us);
++            if x0 < x1 {
++                b.0 = b.0.min(x0);
++                b.1 = b.1.max(x1);
++                b.2 = b.2.min(y0);
++                b.3 = b.3.max(y0 + h_rem);
++                for x in x0..x1 {
++                    let dst_col = x * rh_us + y0;
++                    grid[dst_col..dst_col + h_rem].fill(255);
++                }
++            }
++        },
++    );
++
++    let (min_x, max_x, min_y, max_y) = bounds;
++    if min_x >= max_x || min_y >= max_y {
++        return CachedGlyphEntry::Empty;
++    }
++    let final_ox = ox + min_x as i32;
++    let final_oy = oy + min_y as i32;
++    let (Ok(ox16), Ok(oy16)) = (i16::try_from(final_ox), i16::try_from(final_oy)) else {
++        return CachedGlyphEntry::Uncacheable;
++    };
++    let tw = max_x - min_x;
++    let th = max_y - min_y;
++    let col_stride = th + 6;
++    let byte_len = tw * col_stride;
++    let arena_offset = arena.len();
++    if arena_offset.saturating_add(byte_len) > MAX_CACHE_BYTES {
++        return CachedGlyphEntry::Uncacheable;
++    }
++    arena.resize(arena_offset + byte_len, 0);
++    let dst_slice = &mut arena[arena_offset..arena_offset + byte_len];
++    for c in 0..tw {
++        let src = (min_x + c) * rh_us + min_y;
++        let dst = c * col_stride + 3;
++        dst_slice[dst..dst + th].copy_from_slice(&scratch_grid[src..src + th]);
++    }
++
++    CachedGlyphEntry::Mask(CachedGlyphMask {
++        ox: ox16,
++        oy: oy16,
++        width: tw as u16,
++        height: th as u16,
++        arena_offset: arena_offset as u32,
++        arena_len: byte_len as u32,
++    })
++}
++
++/// Fill a glyph run using the per-glyph alpha-mask cache when eligible, falling
++/// back seamlessly to `glifo` for complex/non-axis-aligned/emoji/edge glyphs.
++#[expect(clippy::too_many_arguments, reason = "mirrors glyph run parameters")]
++pub(crate) fn fill_glyphs_cached<Glyphs>(
++    ctx: &mut RenderContext,
++    resources: &mut crate::Resources,
++    font: &FontData,
++    font_size: f32,
++    hint: bool,
++    normalized_coords: &[NormalizedCoord],
++    embolden: FontEmbolden,
++    glyph_transform: Option<Affine>,
++    glyphs: Glyphs,
++) -> Result<(), GlyphRenderError>
++where
++    Glyphs: Iterator<Item = Glyph> + Clone,
++{
++    let transform = ctx.transforms().scene_transform();
++    let [a, b, c, d, e, f] = transform.as_coeffs();
++    let ppem = font_size * a as f32;
++    let gt_identity = glyph_transform.is_none_or(|gt| gt == Affine::IDENTITY);
++    let no_embolden = embolden.amount.xx == 0.0 && embolden.amount.yy == 0.0;
++    let can_use_cache = ctx.render_settings.num_threads == 0
++        && matches!(ctx.state.paint, PaintType::Solid(_))
++        && ctx.state.blend_mode.compose == vello_common::peniko::Compose::SrcOver
++        && ctx.filter.is_none()
++        && ctx.root_transforms.root_transform() == Affine::IDENTITY
++        && gt_identity
++        && no_embolden
++        && b == 0.0
++        && c == 0.0
++        && a == d
++        && a > 0.0
++        && ppem.is_finite()
++        && ppem > 0.0
++        && ppem <= MAX_CACHED_PPEM
++        && normalized_coords.len() <= 4;
++
++    if !can_use_cache {
++        return fallback_run(
++            ctx,
++            resources,
++            font,
++            font_size,
++            hint,
++            normalized_coords,
++            embolden,
++            glyph_transform,
++            glyphs,
++        );
++    }
++
++    let Some(paint) = ctx.encode_current_paint() else {
++        return Ok(());
++    };
++
++    let font_id = font.data.id();
++    let font_index = font.index;
++    let ppem_bits = ppem.to_bits();
++    let mut var_coords = [0_i16; 4];
++    let raw_coords: &[i16] = bytemuck::cast_slice(normalized_coords);
++    var_coords[..raw_coords.len()].copy_from_slice(raw_coords);
++    let var_len = raw_coords.len() as u8;
++    let flags = u8::from(ctx.state.fill_rule == Fill::EvenOdd)
++        | (u8::from(hint) << 1)
++        | (u8::from(ctx.aliasing_threshold.is_some()) << 2);
++    let aliasing_threshold = ctx.aliasing_threshold.unwrap_or(0);
++    let blend_mode = ctx.state.blend_mode;
++    let mask_opt = ctx.mask.clone();
++    let vp_w = i32::from(ctx.width);
++    let vp_h = i32::from(ctx.height);
++
++    let make_key = |glyph: Glyph| -> Option<(GlyphMaskKey, i32, i32)> {
++        let raw_x = a * f64::from(glyph.x) + e;
++        let raw_y = d * f64::from(glyph.y) + f;
++        if !raw_x.is_finite()
++            || !raw_y.is_finite()
++            || raw_x < -1e6
++            || raw_x > 1e6
++            || raw_y < -1e6
++            || raw_y > 1e6
++            || (hint && raw_y < 0.0)
++        {
++            return None;
++        }
++        let ix = raw_x.floor() as i32;
++        let iy = raw_y.floor() as i32;
++        let sub_x = (raw_x - f64::from(ix)) as f32;
++        let sub_y = (raw_y - f64::from(iy)) as f32;
++        Some((
++            GlyphMaskKey {
++                font_id,
++                font_index,
++                glyph_id: glyph.id,
++                ppem_bits,
++                sub_x_bits: norm_f32_bits(sub_x),
++                sub_y_bits: norm_f32_bits(sub_y),
++                var_coords,
++                var_len,
++                flags,
++                aliasing_threshold,
++            },
++            ix,
++            iy,
++        ))
++    };
++
++    // Fast path: stream glyphs in paint order; if any glyph misses the cache,
++    // populate all unique remaining misses in a single `glifo` pass so
++    // `skrifa::FontRef` and `prepare_glyph_run` run at most once per run.
++    let mut iter = glyphs.clone();
++    let mut populated_misses = false;
++    while let Some(glyph) = iter.next() {
++        let Some((key, ix, iy)) = make_key(glyph) else {
++            let _ = fallback_run(
++                ctx,
++                resources,
++                font,
++                font_size,
++                hint,
++                normalized_coords,
++                embolden,
++                glyph_transform,
++                core::iter::once(glyph),
++            );
++            continue;
++        };
++
++        if !resources.glyph_mask_cache.entries.contains_key(&key) && !populated_misses {
++            populated_misses = true;
++            populate_misses(
++                ctx,
++                resources,
++                font,
++                font_size,
++                hint,
++                normalized_coords,
++                transform,
++                glyph,
++                iter.clone(),
++                &make_key,
++            );
++        }
++
++        match resources.glyph_mask_cache.entries.get(&key).copied() {
++            Some(CachedGlyphEntry::Empty) => {}
++            Some(CachedGlyphEntry::Mask(m)) => {
++                let dst_x = ix + i32::from(m.ox);
++                let dst_y = iy + i32::from(m.oy);
++                let mw = i32::from(m.width);
++                let mh = i32::from(m.height);
++                if dst_x + mw <= 0 || dst_x >= vp_w || dst_y + mh <= 0 || dst_y >= vp_h {
++                    continue;
++                }
++                let max_x = vp_w.min(i32::from(u16::MAX & !3));
++                let max_y = vp_h.min(i32::from(u16::MAX & !3));
++                if dst_x >= 0 && dst_y >= 0 && dst_x + mw <= max_x && dst_y + mh <= max_y {
++                    let start = m.arena_offset as usize;
++                    let cols_padded =
++                        &resources.glyph_mask_cache.arena[start..start + m.arena_len as usize];
++                    let ok = ctx.dispatcher.fill_alpha_mask(
++                        dst_x as u16,
++                        dst_y as u16,
++                        m.width,
++                        m.height,
++                        cols_padded,
++                        paint.clone(),
++                        blend_mode,
++                        mask_opt.clone(),
++                    );
++                    if ok {
++                        continue;
++                    }
++                }
++                // Straddles viewport edge: render exact single glyph via glifo.
++                let _ = fallback_run(
++                    ctx,
++                    resources,
++                    font,
++                    font_size,
++                    hint,
++                    normalized_coords,
++                    embolden,
++                    glyph_transform,
++                    core::iter::once(glyph),
++                );
++            }
++            Some(CachedGlyphEntry::Uncacheable) | None => {
++                let _ = fallback_run(
++                    ctx,
++                    resources,
++                    font,
++                    font_size,
++                    hint,
++                    normalized_coords,
++                    embolden,
++                    glyph_transform,
++                    core::iter::once(glyph),
++                );
++            }
++        }
++    }
++
++    Ok(())
++}
++
++#[expect(
++    clippy::too_many_arguments,
++    reason = "internal cache-miss batch helper"
++)]
++fn populate_misses<Glyphs, F>(
++    ctx: &RenderContext,
++    resources: &mut crate::Resources,
++    font: &FontData,
++    font_size: f32,
++    hint: bool,
++    normalized_coords: &[NormalizedCoord],
++    transform: Affine,
++    first_glyph: Glyph,
++    rest_glyphs: Glyphs,
++    make_key: &F,
++) where
++    Glyphs: Iterator<Item = Glyph>,
++    F: Fn(Glyph) -> Option<(GlyphMaskKey, i32, i32)>,
++{
++    let cache = &mut resources.glyph_mask_cache;
++    cache.maybe_evict();
++    cache.miss_glyphs.clear();
++    cache.miss_meta.clear();
++    cache.miss_seen.clear();
++
++    // Collect unique missing glyphs across this run.
++    for g in core::iter::once(first_glyph).chain(rest_glyphs) {
++        if let Some((key, ix, iy)) = make_key(g)
++            && !cache.entries.contains_key(&key)
++            && cache.miss_seen.insert(key)
++        {
++            cache.miss_glyphs.push(g);
++            cache.miss_meta.push((key, ix, iy));
++        }
++    }
++    if cache.miss_glyphs.is_empty() {
++        return;
++    }
++
++    let level = ctx.render_settings.level;
++    cache.miss_results.clear();
++    cache.miss_results.resize(cache.miss_glyphs.len(), None);
++    let scratch_gen = cache
++        .scratch_gen
++        .get_or_insert_with(|| StripGenerator::new(64, 64, level));
++    let current = Cell::new(0usize);
++    {
++        let mut sink = GlyphCaptureSink {
++            current: &current,
++            miss_meta: &cache.miss_meta,
++            results: &mut cache.miss_results,
++            arena: &mut cache.arena,
++            fill_rule: ctx.state.fill_rule,
++            aliasing_threshold: ctx.aliasing_threshold,
++            width: ctx.width,
++            height: ctx.height,
++            paint: ctx.state.paint.clone(),
++            scratch_gen,
++            scratch_storage: &mut cache.scratch_storage,
++            scratch_grid: &mut cache.scratch_grid,
++            depth: 0,
++            cur_transform: Affine::IDENTITY,
++            fill_count: 0,
++            complex: false,
++        };
++        let iter = IndexedGlyphIter {
++            glyphs: &cache.miss_glyphs,
++            next_idx: 0,
++            current: &current,
++        };
++        let backend = CaptureBackend {
++            prep_cache: &mut resources.glyph_prep_cache,
++            sink: &mut sink,
++        };
++        let _ = GlyphRunBuilder::new(
++            font.clone(),
++            transform,
++            *ctx.transforms().paint_transform(),
++            backend,
++        )
++        .font_size(font_size)
++        .hint(hint)
++        .normalized_coords(normalized_coords)
++        .fill_glyphs(iter);
++    }
++
++    for (idx, res) in cache.miss_results.iter().copied().enumerate() {
++        let (key, _, _) = cache.miss_meta[idx];
++        let entry = res.unwrap_or(CachedGlyphEntry::Empty);
++        cache.entries.insert(key, entry);
++    }
++}
++
++#[expect(clippy::too_many_arguments, reason = "forwards all glyph run fields")]
++fn fallback_run<Glyphs>(
++    ctx: &mut RenderContext,
++    resources: &mut crate::Resources,
++    font: &FontData,
++    font_size: f32,
++    hint: bool,
++    normalized_coords: &[NormalizedCoord],
++    embolden: FontEmbolden,
++    glyph_transform: Option<Affine>,
++    glyphs: Glyphs,
++) -> Result<(), GlyphRenderError>
++where
++    Glyphs: Iterator<Item = Glyph> + Clone,
++{
++    ctx.glyph_run(resources, font)
++        .atlas_cache(false)
++        .font_size(font_size)
++        .hint(hint)
++        .normalized_coords(normalized_coords)
++        .font_embolden(embolden)
++        .glyph_transform(glyph_transform.unwrap_or_default())
++        .fill_glyphs(glyphs)
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 6a71325..9b5bcab 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -173,6 +173,8 @@ mod render;
+ mod coarse;
+ mod dispatch;
+ mod filter;
++#[cfg(feature = "text")]
++mod glyph_mask_cache;
+ mod record;
+ #[cfg(feature = "text")]
+ mod text;
+diff --git a/src/render.rs b/src/render.rs
+index dc0397c..c6e0849 100644
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -47,6 +47,8 @@ pub struct Resources {
+     pub(crate) image_registry: ImageRegistry,
+     #[cfg(feature = "text")]
+     pub(crate) glyph_prep_cache: GlyphPrepCache,
++    #[cfg(feature = "text")]
++    pub(crate) glyph_mask_cache: crate::glyph_mask_cache::GlyphMaskCache,
+     // Will be initialized lazily on first use.
+     #[cfg(feature = "text")]
+     pub(crate) glyph_resources: Option<GlyphAtlasResources>,
+@@ -171,7 +173,7 @@ pub struct RenderContext {
+     pub(crate) height: u16,
+     /// The current rendering state.
+     pub(crate) state: RenderState,
+-    root_transforms: RootTransforms,
++    pub(crate) root_transforms: RootTransforms,
+     /// The current mask in place.
+     pub(crate) mask: Option<Mask>,
+     /// Temporary path buffer to avoid repeated allocations.
+@@ -185,7 +187,7 @@ pub struct RenderContext {
+         allow(dead_code, reason = "used when the `text` feature is enabled")
+     )]
+     pub(crate) render_settings: RenderSettings,
+-    dispatcher: Box<dyn Dispatcher>,
++    pub(crate) dispatcher: Box<dyn Dispatcher>,
+ }
+
+ /// Settings to apply to the render context.
+@@ -257,7 +259,7 @@ impl RenderContext {
+         }
+     }
+
+-    fn transforms(&self) -> &Transforms {
++    pub(crate) fn transforms(&self) -> &Transforms {
+         &self.state.transforms
+     }
+
+@@ -266,7 +268,7 @@ impl RenderContext {
+     }
+
+     /// Returns `None` if the current paint cannot cover any pixels (see [`Self::paint_has_area`]).
+-    fn encode_current_paint(&mut self) -> Option<Paint> {
++    pub(crate) fn encode_current_paint(&mut self) -> Option<Paint> {
+         match self.state.paint.clone() {
+             PaintType::Solid(s) => Some(s.into()),
+             PaintType::Gradient(g) => {
+@@ -571,6 +573,36 @@ impl RenderContext {
+         )
+     }
+
++    /// Fill a glyph run using the lightweight per-glyph alpha-mask strip cache.
++    #[cfg(feature = "text")]
++    #[expect(clippy::too_many_arguments, reason = "matches glifo glyph run fields")]
++    pub fn fill_glyphs_cached<Glyphs>(
++        &mut self,
++        resources: &mut Resources,
++        font: &crate::peniko::FontData,
++        font_size: f32,
++        hint: bool,
++        normalized_coords: &[glifo::NormalizedCoord],
++        embolden: glifo::FontEmbolden,
++        glyph_transform: Option<Affine>,
++        glyphs: Glyphs,
++    ) -> Result<(), glifo::GlyphRenderError>
++    where
++        Glyphs: Iterator<Item = glifo::Glyph> + Clone,
++    {
++        crate::glyph_mask_cache::fill_glyphs_cached(
++            self,
++            resources,
++            font,
++            font_size,
++            hint,
++            normalized_coords,
++            embolden,
++            glyph_transform,
++            glyphs,
++        )
++    }
++
+     /// Push a new layer with the given properties.
+     ///
+     /// Note that the mask, if provided, needs to have the same size as the render context. Otherwise,
