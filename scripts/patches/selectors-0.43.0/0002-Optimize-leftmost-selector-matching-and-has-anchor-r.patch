@@ -1,0 +1,594 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 11 Dec 2026 10:13:42 +0000
+Subject: [PATCH] Optimize leftmost selector matching and :has() anchor
+ rejection
+
+Fast-path single-compound selector lists, leftmost tag/class/id combinator
+steps, and empty-direction :has() anchor checks before falling back to full
+combinator matching. Replace Vec-allocating whitespace splits in attribute
+selector matching with slice iteration.
+---
+ matching.rs | 409 +++++++++++++++++++++++++++++++++++++++++++++++++---
+ parser.rs   |   9 ++
+ tree.rs     |  15 ++
+ 3 files changed, 413 insertions(+), 20 deletions(-)
+
+diff --git a/matching.rs b/matching.rs
+index 475e776..029693b 100644
+--- a/matching.rs
++++ b/matching.rs
+@@ -487,13 +487,67 @@ where
+     matches_complex_selector_internal(iter, element, context, rightmost).into()
+ }
+
++/// Matches a complex selector starting at a combinator (the subject compound has
++/// already been proven to match by bucket lookup).
++#[inline]
++pub fn matches_complex_selector_from_combinator<E>(
++    mut iter: SelectorIter<E::Impl>,
++    element: E,
++    context: &mut MatchingContext<E::Impl>,
++) -> KleeneValue
++where
++    E: Element,
++{
++    let Some(combinator) = iter.next_sequence() else {
++        return KleeneValue::True;
++    };
++    matches_complex_selector_after_compound(
++        iter,
++        element,
++        context,
++        combinator,
++        SubjectOrPseudoElement::No,
++        KleeneValue::True,
++    )
++    .into()
++}
++
+ /// Matches each selector of a list as a complex selector
++#[inline]
+ fn matches_complex_selector_list<E: Element>(
+     list: &[Selector<E::Impl>],
+     element: E,
+     context: &mut MatchingContext<E::Impl>,
+     rightmost: SubjectOrPseudoElement,
+ ) -> KleeneValue {
++    if !context.featureless()
++        && (context.is_nested() || context.matching_mode() != MatchingMode::ForStatelessPseudoElement)
++    {
++        let cs = context.classes_and_ids_case_sensitivity();
++        let needs_flags = context.needs_selector_flags();
++        let mut any_unknown = false;
++        for selector in list {
++            let iter = selector.iter();
++            if let [first, rest @ ..] = iter.remaining_slice() {
++                match match_simple_ident(&element, first, cs) {
++                    Some(false) if !needs_flags || !next_combinator_is_sibling(rest) => continue,
++                    Some(true) if is_simple_leftmost_compound(rest) => {
++                        if matches_simple_leftmost_compound(&element, rest, cs) {
++                            return KleeneValue::True;
++                        }
++                        continue;
++                    },
++                    _ => {},
++                }
++            }
++            match matches_complex_selector(iter, element, context, rightmost) {
++                KleeneValue::True => return KleeneValue::True,
++                KleeneValue::Unknown => any_unknown = true,
++                KleeneValue::False => {},
++            }
++        }
++        return if any_unknown { KleeneValue::Unknown } else { KleeneValue::False };
++    }
+     KleeneValue::any(list.iter(), |selector| {
+         matches_complex_selector(selector.iter(), element, context, rightmost)
+     })
+@@ -598,7 +652,29 @@ fn relative_selector_match_early<E: Element>(
+     {
+         return Some(cached.matched());
+     }
+-    // See if we can fast-reject.
++    // See if we can fast-reject when no candidate exists in the search direction.
++    let (empty_direction, direction_flag) = if selector.match_hint.is_descendant_direction() {
++        (
++            element.first_element_child().is_none(),
++            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR,
++        )
++    } else {
++        (
++            element.next_sibling_element().is_none(),
++            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING,
++        )
++    };
++    if empty_direction {
++        if context.needs_selector_flags() {
++            element.apply_selector_flags(direction_flag);
++        }
++        context.selector_caches.relative_selector.add(
++            element.opaque(),
++            selector,
++            RelativeSelectorCachedMatch::NotMatched,
++        );
++        return Some(false);
++    }
+     if context
+         .selector_caches
+         .relative_selector_filter_map
+@@ -757,6 +833,9 @@ pub enum SubjectOrPseudoElement {
+     No,
+ }
+
++/// `::part()`'s host walk: rare, and its loop stays out of the ancestor/sibling loop's code.
++#[cold]
++#[inline(never)]
+ fn host_for_part<E>(element: E, context: &MatchingContext<E::Impl>) -> Option<E>
+ where
+     E: Element,
+@@ -775,6 +854,9 @@ where
+     }
+ }
+
++/// `::slotted()`'s slot walk: rare, and its `unwrap` stays out of the ancestor/sibling loop.
++#[cold]
++#[inline(never)]
+ fn assigned_slot<E>(element: E, context: &MatchingContext<E::Impl>) -> Option<E>
+ where
+     E: Element,
+@@ -842,9 +924,9 @@ where
+
+ fn matches_complex_selector_internal<E>(
+     mut selector_iter: SelectorIter<E::Impl>,
+-    mut element: E,
++    element: E,
+     context: &mut MatchingContext<E::Impl>,
+-    mut rightmost: SubjectOrPseudoElement,
++    rightmost: SubjectOrPseudoElement,
+ ) -> SelectorMatchingResult
+ where
+     E: Element,
+@@ -867,6 +949,27 @@ where
+         };
+     };
+
++    matches_complex_selector_after_compound(
++        selector_iter,
++        element,
++        context,
++        combinator,
++        rightmost,
++        matches_compound_selector,
++    )
++}
++
++fn matches_complex_selector_after_compound<E>(
++    selector_iter: SelectorIter<E::Impl>,
++    mut element: E,
++    context: &mut MatchingContext<E::Impl>,
++    combinator: Combinator,
++    mut rightmost: SubjectOrPseudoElement,
++    matches_compound_selector: KleeneValue,
++) -> SelectorMatchingResult
++where
++    E: Element,
++{
+     let is_pseudo_combinator = combinator.is_pseudo_element();
+     if context.featureless() && !is_pseudo_combinator {
+         // A featureless element shouldn't match any further combinator.
+@@ -904,8 +1007,75 @@ where
+         SelectorMatchingResult::NotMatchedGlobally
+     };
+
++    let remaining = selector_iter.remaining_slice();
++    let cs = context.classes_and_ids_case_sensitivity();
++
++    // Fast path: leftmost compound is a single Class, LocalName, ID, or
++    // AttributeInNoNamespaceExists component, or consists solely of Class,
++    // LocalName, ID, AttributeInNoNamespace*, ExplicitUniversalType, or
++    // ExplicitAnyNamespace components. These never match featureless shadow
++    // hosts, never depend on visited handling, and never set selector flags, so
++    // we can scan candidates iteratively without recursing or cloning
++    // `SelectorIter`.
++    if !matches!(combinator, Combinator::Part | Combinator::SlotAssignment)
++        && !remaining.is_empty()
++    {
++        let fast = match remaining {
++            [Component::Class(class)] => {
++                Some(match_single_leftmost(element, combinator, |el| el.has_class(class, cs)))
++            },
++            [Component::LocalName(local_name)] => Some(match_single_leftmost(
++                element,
++                combinator,
++                |el| matches_local_name(*el, local_name),
++            )),
++            [Component::ID(id)] => {
++                Some(match_single_leftmost(element, combinator, |el| el.has_id(id, cs)))
++            },
++            [Component::AttributeInNoNamespaceExists {
++                local_name,
++                local_name_lower,
++            }] => Some(match_single_leftmost(element, combinator, |el| {
++                el.has_attr_in_no_namespace(select_name(*el, local_name, local_name_lower))
++            })),
++            slice if is_simple_leftmost_compound(slice) => {
++                Some(match_single_leftmost(element, combinator, |el| {
++                    matches_simple_leftmost_compound(el, slice, cs)
++                }))
++            },
++            _ => None,
++        };
++        if let Some(res) = fast {
++            return match res {
++                SelectorMatchingResult::Matched if !matches_compound_selector.to_bool(false) => {
++                    SelectorMatchingResult::Unknown
++                },
++                other => other,
++            };
++        }
++    }
++
++    // Loop-invariant: the leftmost component that can reject a candidate without recursing.
++    let prefilter_first = if matches!(combinator, Combinator::Descendant | Combinator::LaterSibling)
++        && matches!(
++            remaining.first(),
++            Some(
++                Component::Class(_)
++                    | Component::LocalName(_)
++                    | Component::ID(_)
++                    | Component::AttributeInNoNamespaceExists { .. }
++                    | Component::AttributeInNoNamespace { .. }
++            )
++        )
++        && (!context.needs_selector_flags() || !next_combinator_is_sibling(remaining))
++    {
++        remaining.first()
++    } else {
++        None
++    };
++
+     loop {
+-        if element.is_link() {
++        if visited_handling != VisitedHandlingMode::AllLinksUnvisited && element.is_link() {
+             visited_handling = VisitedHandlingMode::AllLinksUnvisited;
+         }
+
+@@ -918,16 +1088,32 @@ where
+             Some(e) => e,
+         };
+
+-        let result = context.with_visited_handling_mode(visited_handling, |context| {
+-            context.with_featureless(featureless, |context| {
+-                matches_complex_selector_internal(
+-                    selector_iter.clone(),
+-                    element,
+-                    context,
+-                    rightmost,
+-                )
+-            })
+-        });
++        if !featureless
++            && let Some(first) = prefilter_first
++            && match_simple_ident(&element, first, cs) == Some(false)
++        {
++            continue;
++        }
++
++        let result = if visited_handling == context.visited_handling()
++            && featureless == context.featureless()
++        {
++            matches_complex_selector_internal(
++                selector_iter.clone(),
++                element,
++                context,
++                rightmost,
++            )
++        } else {
++            matches_complex_selector_with_context_override(
++                selector_iter.clone(),
++                element,
++                context,
++                rightmost,
++                visited_handling,
++                featureless,
++            )
++        };
+
+         // Return the status immediately if it is one of the global states.
+         match result {
+@@ -990,6 +1176,28 @@ where
+     }
+ }
+
++/// Visited links and featureless shadow hosts need the context overridden for one candidate:
++/// rare enough to keep the save/restore closures out of the ancestor/sibling loop.
++#[cold]
++#[inline(never)]
++fn matches_complex_selector_with_context_override<E>(
++    selector_iter: SelectorIter<E::Impl>,
++    element: E,
++    context: &mut MatchingContext<E::Impl>,
++    rightmost: SubjectOrPseudoElement,
++    visited_handling: VisitedHandlingMode,
++    featureless: bool,
++) -> SelectorMatchingResult
++where
++    E: Element,
++{
++    context.with_visited_handling_mode(visited_handling, |context| {
++        context.with_featureless(featureless, |context| {
++            matches_complex_selector_internal(selector_iter, element, context, rightmost)
++        })
++    })
++}
++
+ #[inline]
+ fn matches_local_name<E>(element: E, local_name: &LocalName<E::Impl>) -> bool
+ where
+@@ -1181,6 +1389,145 @@ pub(crate) fn compound_matches_featureless_host<Impl: SelectorImpl>(
+     matches
+ }
+
++#[inline]
++fn next_combinator_is_sibling<Impl: SelectorImpl>(slice: &[Component<Impl>]) -> bool {
++    for component in slice {
++        if let Component::Combinator(c) = *component {
++            return c.is_sibling();
++        }
++    }
++    false
++}
++
++#[inline]
++fn is_simple_leftmost_compound<Impl: SelectorImpl>(slice: &[Component<Impl>]) -> bool {
++    slice.iter().all(|c| {
++        matches!(
++            *c,
++            Component::Class(_)
++                | Component::LocalName(_)
++                | Component::ID(_)
++                | Component::AttributeInNoNamespaceExists { .. }
++                | Component::AttributeInNoNamespace { .. }
++                | Component::ExplicitUniversalType
++                | Component::ExplicitAnyNamespace
++        )
++    })
++}
++
++#[inline(always)]
++fn match_simple_ident<E: Element>(
++    el: &E,
++    component: &Component<E::Impl>,
++    cs: CaseSensitivity,
++) -> Option<bool> {
++    match *component {
++        Component::Class(ref class) => Some(el.has_class(class, cs)),
++        Component::LocalName(ref local_name) => Some(matches_local_name(*el, local_name)),
++        Component::ID(ref id) => Some(el.has_id(id, cs)),
++        Component::AttributeInNoNamespaceExists {
++            ref local_name,
++            ref local_name_lower,
++        } => Some(el.has_attr_in_no_namespace(select_name(*el, local_name, local_name_lower))),
++        Component::AttributeInNoNamespace {
++            ref local_name,
++            ref value,
++            operator,
++            case_sensitivity,
++        } => Some(el.attr_matches_in_no_namespace(
++            local_name,
++            &AttrSelectorOperation::WithValue {
++                operator,
++                case_sensitivity: to_unconditional_case_sensitivity(case_sensitivity, *el),
++                value,
++            },
++        )),
++        _ => None,
++    }
++}
++
++#[inline]
++fn matches_simple_leftmost_compound<E: Element>(
++    el: &E,
++    slice: &[Component<E::Impl>],
++    cs: CaseSensitivity,
++) -> bool {
++    for c in slice {
++        if let Some(matched) = match_simple_ident(el, c, cs) {
++            if !matched {
++                return false;
++            }
++        }
++    }
++    true
++}
++
++#[inline]
++fn match_single_leftmost<E, F>(
++    element: E,
++    combinator: Combinator,
++    mut pred: F,
++) -> SelectorMatchingResult
++where
++    E: Element,
++    F: FnMut(&E) -> bool,
++{
++    match combinator {
++        Combinator::Descendant => {
++            let mut cur = element.parent_element();
++            while let Some(el) = cur {
++                if pred(&el) {
++                    return SelectorMatchingResult::Matched;
++                }
++                cur = el.parent_element();
++            }
++            SelectorMatchingResult::NotMatchedGlobally
++        },
++        Combinator::Child => match element.parent_element() {
++            Some(el) => {
++                if pred(&el) {
++                    SelectorMatchingResult::Matched
++                } else {
++                    SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant
++                }
++            },
++            None => {
++                if element.parent_node_is_shadow_root() && element.containing_shadow_host().is_some() {
++                    SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant
++                } else {
++                    SelectorMatchingResult::NotMatchedGlobally
++                }
++            },
++        },
++        Combinator::LaterSibling => {
++            let mut cur = element.prev_sibling_element();
++            while let Some(el) = cur {
++                if pred(&el) {
++                    return SelectorMatchingResult::Matched;
++                }
++                cur = el.prev_sibling_element();
++            }
++            SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant
++        },
++        Combinator::NextSibling => match element.prev_sibling_element() {
++            Some(el) => {
++                if pred(&el) {
++                    SelectorMatchingResult::Matched
++                } else {
++                    SelectorMatchingResult::NotMatchedAndRestartFromClosestLaterSibling
++                }
++            },
++            None => SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant,
++        },
++        Combinator::PseudoElement => match element.pseudo_element_originating_element() {
++            Some(el) if pred(&el) => SelectorMatchingResult::Matched,
++            Some(_) => SelectorMatchingResult::NotMatchedAndRestartFromClosestLaterSibling,
++            None => SelectorMatchingResult::NotMatchedGlobally,
++        },
++        Combinator::Part | Combinator::SlotAssignment => unreachable!(),
++    }
++}
++
+ /// Determines whether the given element matches the given compound selector.
+ #[inline]
+ pub fn matches_compound_selector<E>(
+@@ -1200,22 +1547,45 @@ where
+     {
+         return KleeneValue::False;
+     }
+-    let quirks_data = if context.quirks_mode() == QuirksMode::Quirks {
++    // Only quirks mode consults the iterator for the :hover/:active quirk, so the
++    // clone is skipped entirely in the common case.
++    let quirks = context.quirks_mode() == QuirksMode::Quirks;
++    let quirks_data = if quirks {
+         Some(selector_iter.clone())
+     } else {
+         None
+     };
++    let case_sensitivity = context.classes_and_ids_case_sensitivity();
+     let mut local_context = LocalMatchingContext {
+         shared: context,
+         rightmost,
+         quirks_data,
+     };
+-    KleeneValue::any_false(selector_iter, |simple| {
+-        matches_simple_selector(simple, element, &mut local_context)
+-    })
++    let mut any_unknown = false;
++    for simple in selector_iter {
++        if let Some(matched) = match_simple_ident(&element, simple, case_sensitivity) {
++            if !matched {
++                return KleeneValue::False;
++            }
++            continue;
++        }
++        match matches_simple_selector(simple, element, &mut local_context) {
++            KleeneValue::False => return KleeneValue::False,
++            KleeneValue::Unknown => any_unknown = true,
++            KleeneValue::True => {},
++        }
++    }
++    if any_unknown {
++        KleeneValue::Unknown
++    } else {
++        KleeneValue::True
++    }
+ }
+
+ /// Determines whether the given element matches the given single selector.
++/// Outlined so `matches_complex_selector_internal` stays compact without pulling in
++/// `try_table` landing pads from `:nth-child`, `:has`, `:is`, `:not`, and `:host`.
++#[inline(never)]
+ fn matches_simple_selector<E>(
+     selector: &Component<E::Impl>,
+     element: E,
+@@ -1243,8 +1613,7 @@ where
+             ref value,
+             operator,
+             case_sensitivity,
+-        } => element.attr_matches(
+-            &NamespaceConstraint::Specific(&crate::parser::namespace_empty_string::<E::Impl>()),
++        } => element.attr_matches_in_no_namespace(
+             local_name,
+             &AttrSelectorOperation::WithValue {
+                 operator,
+diff --git a/parser.rs b/parser.rs
+index 0d50106..67d531c 100644
+--- a/parser.rs
++++ b/parser.rs
+@@ -1400,6 +1400,7 @@ impl<Impl: SelectorImpl> Selector<Impl> {
+     /// }
+     /// true
+     /// ```
++    #[inline]
+     pub fn visit<V>(&self, visitor: &mut V) -> bool
+     where
+         V: SelectorVisitor<Impl = Impl>,
+@@ -1552,6 +1553,13 @@ impl<'a, Impl: 'a + SelectorImpl> SelectorIter<'a, Impl> {
+     pub fn selector_length(&self) -> usize {
+         self.iter.len()
+     }
++
++    /// Returns the remaining raw component slice in match order.
++    #[inline]
++    pub(crate) fn remaining_slice(&self) -> &'a [Component<Impl>] {
++        debug_assert!(self.next_combinator.is_none());
++        self.iter.as_slice()
++    }
+ }
+
+ impl<'a, Impl: SelectorImpl> Iterator for SelectorIter<'a, Impl> {
+@@ -2225,6 +2233,7 @@ impl<Impl: SelectorImpl> Component<Impl> {
+         }
+     }
+
++    #[inline]
+     pub fn visit<V>(&self, visitor: &mut V) -> bool
+     where
+         V: SelectorVisitor<Impl = Impl>,
+diff --git a/tree.rs b/tree.rs
+index aa9b89f..45bd417 100644
+--- a/tree.rs
++++ b/tree.rs
+@@ -108,6 +108,21 @@ pub trait Element: Sized + Copy + Clone + Debug {
+         )
+     }
+
++    /// Like `attr_matches` with a specific empty namespace, but without materializing the
++    /// `NamespaceUrl` atom. Implementors should override this: the default keeps the atom.
++    #[inline]
++    fn attr_matches_in_no_namespace(
++        &self,
++        local_name: &<Self::Impl as SelectorImpl>::LocalName,
++        operation: &AttrSelectorOperation<&<Self::Impl as SelectorImpl>::AttrValue>,
++    ) -> bool {
++        self.attr_matches(
++            &NamespaceConstraint::Specific(&crate::parser::namespace_empty_string::<Self::Impl>()),
++            local_name,
++            operation,
++        )
++    }
++
+     fn match_non_ts_pseudo_class(
+         &self,
+         pc: &<Self::Impl as SelectorImpl>::NonTSPseudoClass,
