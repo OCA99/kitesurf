@@ -101,7 +101,7 @@ import { nextRouteChunkUrls } from "../eval/next-route-chunks.ts";
 import { maySpeculate, prefetchBestEffort } from "../eval/speculative-prefetch.ts";
 import { scriptGateIsNoop } from "@kitesurf/script-gate";
 import {
-  scanPreloadScriptLinks,
+  scanLinkPrefetches,
   startStylesheetPrefetch,
   type PrefetchedStylesheets,
 } from "../eval/prefetch-stylesheets.ts";
@@ -2233,9 +2233,11 @@ async function pushNavigateToPageScriptInner(
   let stylesheetPrefetch: PrefetchedStylesheets | null = null;
   let prefetchedResourceTimings: NonNullable<NavigateOptions["resourceTimings"]> = [];
   scriptPrep: try {
+    const linkPrefetches = scanLinkPrefetches(html, scriptBaseUrl);
     stylesheetPrefetch = startStylesheetPrefetch({
       html,
       baseUrl: scriptBaseUrl,
+      scannedLinks: linkPrefetches.stylesheets,
       pageUrl: url,
       pageOrigin: pageScriptOriginOf(url),
       connectionId: ctx.connectionId,
@@ -2304,7 +2306,7 @@ async function pushNavigateToPageScriptInner(
         if (resolved !== null) parserScriptUrls.add(resolved);
       }
     }
-    const preloadScriptUrls = scanPreloadScriptLinks(html, scriptBaseUrl).filter(
+    const preloadScriptUrls = linkPrefetches.preloadScripts.filter(
       (u) => !parserScriptUrls.has(u) && !learnedUrls.includes(u),
     );
     const learnedGate = learnedScriptGate(scriptGate);

@@ -133,22 +133,57 @@ function normalizeCrossOrigin(raw: string | undefined): "cors" | "no-cors" {
   return raw === undefined ? "no-cors" : "cors";
 }
 
-function skipTagBlock(html: string, lower: string, from: number, closeTag: string): number {
-  const end = lower.indexOf(closeTag, from);
-  if (end < 0) return html.length;
-  const gt = html.indexOf(">", end + closeTag.length - 1);
-  return gt < 0 ? html.length : gt + 1;
+function isTagBoundary(ch: number): boolean {
+  return (
+    ch === 0x20 ||
+    ch === 0x09 ||
+    ch === 0x0a ||
+    ch === 0x0c ||
+    ch === 0x0d ||
+    ch === 0x2f ||
+    ch === 0x3e
+  );
 }
 
-function findTagEnd(html: string, from: number): number {
+function matchesTagNameAt(html: string, start: number, lowerName: string): boolean {
+  const n = lowerName.length;
+  if (start + n >= html.length) return false;
+  for (let i = 0; i < n; i++) {
+    if ((html.charCodeAt(start + i) | 0x20) !== lowerName.charCodeAt(i)) return false;
+  }
+  return isTagBoundary(html.charCodeAt(start + n));
+}
+
+const RAW_BLOCK_CLOSE: ReadonlyArray<readonly [string, RegExp | null]> = [
+  ["script", /<\/script/gi],
+  ["style", /<\/style/gi],
+  ["noscript", /<\/noscript/gi],
+  ["textarea", /<\/textarea/gi],
+  ["title", /<\/title/gi],
+  ["xmp", /<\/xmp/gi],
+  ["iframe", /<\/iframe/gi],
+  ["noembed", /<\/noembed/gi],
+  ["noframes", /<\/noframes/gi],
+  ["plaintext", null],
+];
+
+function skipRawBlock(html: string, from: number, limit: number, closeRe: RegExp | null): number {
+  if (!closeRe) return limit;
+  closeRe.lastIndex = from;
+  const end = closeRe.exec(html);
+  if (!end || end.index >= limit) return limit;
+  const gt = html.indexOf(">", end.index + end[0].length);
+  return gt < 0 || gt >= limit ? limit : gt + 1;
+}
+
+function findTagEnd(html: string, from: number, limit: number): number {
   let pos = from;
-  const len = html.length;
-  while (pos < len) {
-    const ch = html[pos];
-    if (ch === ">") return pos;
-    if (ch === '"' || ch === "'") {
-      const end = html.indexOf(ch, pos + 1);
-      if (end < 0) return -1;
+  while (pos < limit) {
+    const ch = html.charCodeAt(pos);
+    if (ch === 0x3e) return pos;
+    if (ch === 0x22 || ch === 0x27) {
+      const end = html.indexOf(ch === 0x22 ? '"' : "'", pos + 1);
+      if (end < 0 || end >= limit) return -1;
       pos = end + 1;
       continue;
     }
@@ -157,36 +192,24 @@ function findTagEnd(html: string, from: number): number {
   return -1;
 }
 
-const RAW_BLOCK_TAGS: ReadonlyArray<readonly [string, string]> = [
-  ["<script", "</script"],
-  ["<style", "</style"],
-  ["<noscript", "</noscript"],
-  ["<textarea", "</textarea"],
-  ["<title", "</title"],
-  ["<xmp", "</xmp"],
-  ["<iframe", "</iframe"],
-  ["<noembed", "</noembed"],
-  ["<noframes", "</noframes"],
-  ["<plaintext", "</plaintext"],
-];
-
-function skipTemplateBlock(html: string, lower: string, from: number): number {
+function skipTemplateBlock(html: string, from: number, limit: number): number {
   let depth = 1;
   let pos = from;
-  while (pos < html.length && depth > 0) {
+  while (pos < limit && depth > 0) {
     const lt = html.indexOf("<", pos);
-    if (lt < 0) return html.length;
-    if (lower.startsWith("<template", lt) && /[\s/>]/.test(lower[lt + 9] ?? "")) {
-      const gt = findTagEnd(html, lt + 9);
-      if (gt < 0) return html.length;
-      depth++;
+    if (lt < 0 || lt >= limit) return limit;
+    const c1 = html.charCodeAt(lt + 1);
+    if (c1 === 0x2f && matchesTagNameAt(html, lt + 2, "template")) {
+      const gt = html.indexOf(">", lt + 10);
+      if (gt < 0 || gt >= limit) return limit;
+      depth--;
       pos = gt + 1;
       continue;
     }
-    if (lower.startsWith("</template", lt) && /[\s/>]/.test(lower[lt + 10] ?? "")) {
-      const gt = html.indexOf(">", lt + 10);
-      if (gt < 0) return html.length;
-      depth--;
+    if ((c1 | 0x20) === 0x74 && matchesTagNameAt(html, lt + 1, "template")) {
+      const gt = findTagEnd(html, lt + 9, limit);
+      if (gt < 0) return limit;
+      depth++;
       pos = gt + 1;
       continue;
     }
@@ -195,42 +218,108 @@ function skipTemplateBlock(html: string, lower: string, from: number): number {
   return pos;
 }
 
-function forEachLinkTag(html: string, visit: (attrs: Map<string, string>) => boolean | void): void {
-  if (html.length === 0 || html.length > MAX_SCAN_HTML_CHARS) return;
-  const lower = html.toLowerCase();
-  let pos = 0;
+function advancePastMarkupAt(html: string, lt: number, limit: number): number {
+  if (html.startsWith("<!--", lt)) {
+    const end = html.indexOf("-->", lt + 4);
+    return end < 0 || end >= limit ? limit : end + 3;
+  }
+  const c1 = html.charCodeAt(lt + 1) | 0x20;
+  if (c1 === 0x74 && matchesTagNameAt(html, lt + 1, "template")) {
+    const gt = findTagEnd(html, lt + 9, limit);
+    return gt < 0 ? limit : skipTemplateBlock(html, gt + 1, limit);
+  }
+  for (const [name, closeRe] of RAW_BLOCK_CLOSE) {
+    if (matchesTagNameAt(html, lt + 1, name)) {
+      return skipRawBlock(html, lt + 1 + name.length, limit, closeRe);
+    }
+  }
+  const gt = findTagEnd(html, lt + 1, limit);
+  return gt < 0 ? -1 : gt + 1;
+}
 
-  while (pos < html.length) {
-    const lt = html.indexOf("<", pos);
-    if (lt < 0) break;
-    if (html.startsWith("<!--", lt)) {
-      const end = html.indexOf("-->", lt + 4);
-      pos = end < 0 ? html.length : end + 3;
-      continue;
-    }
-    if (lower.startsWith("<template", lt) && /[\s/>]/.test(lower[lt + 9] ?? "")) {
-      const gt = findTagEnd(html, lt + 9);
-      pos = gt < 0 ? html.length : skipTemplateBlock(html, lower, gt + 1);
-      continue;
-    }
-    let skippedBlock = false;
-    for (const [openTag, closeTag] of RAW_BLOCK_TAGS) {
-      if (lower.startsWith(openTag, lt) && /[\s/>]/.test(lower[lt + openTag.length] ?? "")) {
-        pos = skipTagBlock(html, lower, lt + openTag.length, closeTag);
-        skippedBlock = true;
+const LINK_OPEN_RE = /<link(?=[\t\n\f\r />])/gi;
+
+function forEachLinkTag(html: string, visit: (attrs: Map<string, string>) => boolean | void): void {
+  const limit = Math.min(html.length, MAX_SCAN_HTML_CHARS);
+  if (limit === 0) return;
+
+  // Advance the full-markup cursor only up to each `<link` match so body markup after the
+  // last `<link>` is skipped by V8's regex engine with zero lowercase string allocation.
+  let cursor = 0;
+  LINK_OPEN_RE.lastIndex = 0;
+  for (let match = LINK_OPEN_RE.exec(html); match !== null; match = LINK_OPEN_RE.exec(html)) {
+    const pos = match.index;
+    if (pos >= limit) break;
+    if (pos < cursor) continue;
+
+    while (cursor < pos) {
+      const lt = html.indexOf("<", cursor);
+      if (lt < 0 || lt >= pos) {
+        cursor = pos;
         break;
       }
+      const next = advancePastMarkupAt(html, lt, limit);
+      if (next < 0) return;
+      cursor = next;
     }
-    if (skippedBlock) continue;
 
-    const isLink = lower.startsWith("<link", lt) && /[\s/>]/.test(lower[lt + 5] ?? "");
-    const gt = findTagEnd(html, lt + 1);
+    if (cursor !== pos) continue;
+    const gt = findTagEnd(html, pos + 5, limit);
     if (gt < 0) break;
-    pos = gt + 1;
-    if (!isLink) continue;
-
-    if (visit(parseLinkAttributes(html.slice(lt, gt + 1))) === false) break;
+    cursor = gt + 1;
+    if (visit(parseLinkAttributes(html.slice(pos, gt + 1))) === false) break;
   }
+}
+
+export interface ScannedLinkPrefetches {
+  stylesheets: ScannedStylesheetLink[];
+  preloadScripts: string[];
+}
+
+/** Extracts render-blocking stylesheets and `<link rel="preload" as="script">` URLs in one pass. */
+export function scanLinkPrefetches(html: string, baseUrl: string): ScannedLinkPrefetches {
+  const stylesheets: ScannedStylesheetLink[] = [];
+  const preloadScripts: string[] = [];
+  const seenStylesheets = new Set<string>();
+  const seenPreloads = new Set<string>();
+  forEachLinkTag(html, (attrs) => {
+    const relTokens = (attrs.get("rel") ?? "").trim().toLowerCase().split(/\s+/);
+    if (
+      stylesheets.length < MAX_PREFETCH_STYLESHEETS &&
+      !attrs.has("disabled") &&
+      relTokens.includes("stylesheet") &&
+      !relTokens.includes("alternate") &&
+      isRenderBlockingMedia(attrs.get("media"))
+    ) {
+      const resolved = resolveHttpLinkUrl(attrs.get("href"), baseUrl);
+      if (resolved) {
+        const corsMode = normalizeCrossOrigin(attrs.get("crossorigin"));
+        const key = `${resolved}\0${corsMode}`;
+        if (!seenStylesheets.has(key)) {
+          seenStylesheets.add(key);
+          stylesheets.push({ url: resolved, corsMode });
+        }
+      }
+    }
+    if (
+      preloadScripts.length < MAX_PRELOAD_SCRIPTS &&
+      relTokens.includes("preload") &&
+      (attrs.get("as") ?? "").trim().toLowerCase() === "script"
+    ) {
+      const resolved = resolveHttpLinkUrl(attrs.get("href"), baseUrl);
+      if (resolved && !seenPreloads.has(resolved)) {
+        seenPreloads.add(resolved);
+        preloadScripts.push(resolved);
+      }
+    }
+    if (
+      stylesheets.length >= MAX_PREFETCH_STYLESHEETS &&
+      preloadScripts.length >= MAX_PRELOAD_SCRIPTS
+    ) {
+      return false;
+    }
+  });
+  return { stylesheets, preloadScripts };
 }
 
 function resolveHttpLinkUrl(href: string | undefined, baseUrl: string): string | null {
@@ -256,23 +345,7 @@ function resolveHttpLinkUrl(href: string | undefined, baseUrl: string): string |
  * comments, quoted tag attributes, and rawtext/RCDATA/template/noscript blocks.
  */
 export function scanStylesheetLinks(html: string, baseUrl: string): ScannedStylesheetLink[] {
-  const out: ScannedStylesheetLink[] = [];
-  const seen = new Set<string>();
-  forEachLinkTag(html, (attrs) => {
-    if (attrs.has("disabled")) return;
-    const relTokens = (attrs.get("rel") ?? "").trim().toLowerCase().split(/\s+/);
-    if (!relTokens.includes("stylesheet") || relTokens.includes("alternate")) return;
-    if (!isRenderBlockingMedia(attrs.get("media"))) return;
-    const resolved = resolveHttpLinkUrl(attrs.get("href"), baseUrl);
-    if (!resolved) return;
-    const corsMode = normalizeCrossOrigin(attrs.get("crossorigin"));
-    const key = `${resolved}\0${corsMode}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push({ url: resolved, corsMode });
-    if (out.length >= MAX_PREFETCH_STYLESHEETS) return false;
-  });
-  return out;
+  return scanLinkPrefetches(html, baseUrl).stylesheets;
 }
 
 /**
@@ -280,19 +353,7 @@ export function scanStylesheetLinks(html: string, baseUrl: string): ScannedStyle
  * scanner so runtime-inserted preloaded chunks can be speculatively baked into V8 on cold visits.
  */
 export function scanPreloadScriptLinks(html: string, baseUrl: string): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  forEachLinkTag(html, (attrs) => {
-    const relTokens = (attrs.get("rel") ?? "").trim().toLowerCase().split(/\s+/);
-    if (!relTokens.includes("preload")) return;
-    if ((attrs.get("as") ?? "").trim().toLowerCase() !== "script") return;
-    const resolved = resolveHttpLinkUrl(attrs.get("href"), baseUrl);
-    if (!resolved || seen.has(resolved)) return;
-    seen.add(resolved);
-    out.push(resolved);
-    if (out.length >= MAX_PRELOAD_SCRIPTS) return false;
-  });
-  return out;
+  return scanLinkPrefetches(html, baseUrl).preloadScripts;
 }
 
 function cspMayRestrictStyles(cspHeaders: readonly string[]): boolean {
@@ -313,6 +374,7 @@ function requestHeader(headers: Array<[string, string]>, name: string): string {
 export interface StartStylesheetPrefetchOptions {
   html: string;
   baseUrl: string;
+  scannedLinks?: readonly ScannedStylesheetLink[];
   pageUrl: string;
   pageOrigin: string;
   connectionId: string;
@@ -333,7 +395,7 @@ export function startStylesheetPrefetch(
   opts: StartStylesheetPrefetchOptions,
 ): PrefetchedStylesheets | null {
   if (cspMayRestrictStyles(opts.cspHeaders)) return null;
-  const links = scanStylesheetLinks(opts.html, opts.baseUrl);
+  const links = opts.scannedLinks ?? scanStylesheetLinks(opts.html, opts.baseUrl);
   if (links.length === 0) return null;
 
   const connectionId = opts.connectionId;

@@ -10,6 +10,7 @@ import {
   type SandboxOutboundOverride,
 } from "../src/eval/outbound.ts";
 import {
+  scanLinkPrefetches,
   scanPreloadScriptLinks,
   scanStylesheetLinks,
   startStylesheetPrefetch,
@@ -95,6 +96,36 @@ describe("scanPreloadScriptLinks", () => {
       "https://example.com/chunk-a.js",
       "https://cdn.example.com/chunk-b.js?v=1&x=2",
     ]);
+  });
+  it("extracts head stylesheet and preload links from documents larger than 4 MB and respects plaintext", () => {
+    const bigBody = "<p>hello</p>".repeat(400_000); // ~4.8 MB
+    const html = `<!doctype html><head>
+      <LINK REL="stylesheet" HREF="/head.css" crossorigin>
+      <link rel="preload" as="script" href="/boot.js">
+      <plaintext><link rel="stylesheet" href="/after-plaintext.css">
+    </head><body>${bigBody}</body>`;
+    const scanned = scanLinkPrefetches(html, "https://example.com/spec/");
+    expect(scanned.stylesheets).toEqual([
+      { url: "https://example.com/head.css", corsMode: "cors" },
+    ]);
+    expect(scanned.preloadScripts).toEqual(["https://example.com/boot.js"]);
+  });
+
+  it("applies identical filter and skip rules through scanStylesheetLinks and scanPreloadScriptLinks", () => {
+    const html = `<noscript><link rel="stylesheet" href="/n.css"></noscript>
+      <template><template></template><link rel="stylesheet" href="/t.css"><link rel="preload" as="script" href="/t.js"></template>
+      <link rel="alternate stylesheet" href="/alt.css">
+      <link rel="stylesheet" href="/p.css" media="print">
+      <link rel="stylesheet" href="/d.css" disabled>
+      <link rel="stylesheet" href="/ok.css">
+      <link rel="preload" as="script" href="/ok.js">`;
+    const both = scanLinkPrefetches(html, "https://example.com/");
+    expect(both.stylesheets).toEqual(scanStylesheetLinks(html, "https://example.com/"));
+    expect(both.preloadScripts).toEqual(scanPreloadScriptLinks(html, "https://example.com/"));
+    expect(both).toEqual({
+      stylesheets: [{ url: "https://example.com/ok.css", corsMode: "no-cors" }],
+      preloadScripts: ["https://example.com/ok.js"],
+    });
   });
 });
 
