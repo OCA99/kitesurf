@@ -5078,7 +5078,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
     };
     if (!hasPendingCriticalResources()) {
-      resolveInitialLayoutOnce();
+      // Flush queued parser/DCL subresource microtasks so FetchSlots opens outbound
+      // image sockets before initialLayout blocks the isolate on synchronous layout.
+      if (blockingInflightCount() > 0) {
+        await drainSettleMicrotasks();
+      }
+      if (!hasPendingCriticalResources()) {
+        resolveInitialLayoutOnce();
+      }
     }
 
     // Stop buffering before loadCompletion so async scripts and load handlers stream live.

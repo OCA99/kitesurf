@@ -483,7 +483,11 @@ function iframeDocumentHint(url: string): { lazy: boolean; crossOrigin: boolean 
 }
 
 async function acquireFetchSlot(url: string, kind: string): Promise<void> {
-  await NativePromise.resolve();
+  // Image fetches already yielded one microtask in settleImageFetchBeforeOpen (HTML §4.8.4.3.5);
+  // other kinds yield once here so same-turn sibling mutations settle before slot admission.
+  if (kind !== "Image") {
+    await NativePromise.resolve();
+  }
   let resourceClass = classForKind(kind);
   if (kind === "Image") {
     const hints = collectImageHints(url);
