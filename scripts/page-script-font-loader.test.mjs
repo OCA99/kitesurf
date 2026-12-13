@@ -996,3 +996,146 @@ test("multi-pass upgradeToFullFonts skips already-failed faces within the same u
   // A subsequent explicit upgrade call can still retry the previously failed face.
   assert.notEqual(page.loader.upgradeToFullFonts(), null);
 });
+
+test("symbol-only SVG text keeps CJK on shaping-only while registering symbols in full mode", async () => {
+  const cjkPath = `/fonts/${FACES.cjk.fallback}`;
+  const page = loadFontLoader({}, { lazy: true, pendingLazy: [cjkPath] });
+  const done = page.loader.ensureFontsRegistered(scan("<p>漢字</p><svg><text>\u26A0</text></svg>"));
+  assert.equal(page.loader.fontLoaderMode(), "lazy");
+  assert.deepEqual(page.requested, [
+    ASSET_ORIGIN + FACES.sans.fallback,
+    ASSET_ORIGIN + FACES.sansItalic.fallback,
+    ASSET_ORIGIN + FACES.symbols.fallback,
+    ASSET_ORIGIN + FACES.symbols2.fallback,
+    ASSET_ORIGIN + FACES.cjk.url,
+  ]);
+
+  page.arriveFull("sans");
+  page.arriveFull("sansItalic");
+  page.arriveFull("symbols");
+  page.arriveFull("symbols2");
+  page.arrive("cjk");
+  await done;
+  await Promise.all([...page.loader.symbolPendingPromises(), page.loader.cjkPendingPromise()]);
+
+  assert.equal(page.calls[0][0], "register_ua_fonts");
+  // UA faces flip core to Lazy, symbol registration temporarily toggles Full and restores Lazy.
+  assert.deepEqual(page.lazyTransitions, [
+    [true, 1],
+    [false, 1],
+    [true, 2],
+  ]);
+
+  // Dynamic non-Latin write inside SVG promotes remaining lazy CJK face to full outlines.
+  const dom = {
+    writes: 0,
+    svgWrites: 0,
+    nonLatinTextWrites() {
+      return this.writes;
+    },
+    svgNonLatinTextWrites() {
+      return this.svgWrites;
+    },
+    textUsesCodepoints() {
+      return false;
+    },
+  };
+  page.loader.noteNavigateText(dom);
+  dom.writes = 1;
+  dom.svgWrites = 1;
+  page.loader.demandFacesForScriptText(dom);
+  await drainFetchCallbacks();
+  page.arriveFull("cjk");
+  await page.loader.upgradePendingPromise();
+  assert.equal(page.loader.fontLoaderMode(), "full");
+  assert.deepEqual(page.upgradedPaths, [[cjkPath, size("cjk") + 1]]);
+});
+
+test("CJK-only SVG text loads full CJK while keeping unrelated script faces shaping-only", async () => {
+  const page = loadFontLoader({}, { lazy: true });
+  const done = page.loader.ensureFontsRegistered(
+    scan("<p>漢字 العربية</p><svg><text>漢</text></svg>"),
+  );
+  assert.equal(page.loader.fontLoaderMode(), "lazy");
+  assert.equal(page.requested.includes(ASSET_ORIGIN + FACES.cjk.fallback), true);
+  assert.equal(page.requested.includes(ASSET_ORIGIN + FACES.cjk.url), false);
+  assert.equal(page.requested.includes(`${ASSET_ORIGIN}NotoSansArabic.shaping.otf`), true);
+  assert.equal(page.requested.includes(`${ASSET_ORIGIN}NotoSansArabic.ttf`), false);
+
+  page.arriveFull("sans");
+  page.arriveFull("sansItalic");
+  page.arriveFull("cjk");
+  await done;
+  await page.loader.cjkPendingPromise();
+  assert.deepEqual(page.lazyTransitions, [
+    [true, 1],
+    [false, 1],
+    [true, 2],
+  ]);
+});
+
+test("box drawing in <svg><text> fails safe to full mode so CJK keeps outlines", () => {
+  const page = loadFontLoader({}, { lazy: true });
+  page.loader.ensureFontsRegistered(scan("<p>漢字</p><svg><text>\u2501</text></svg>"));
+  assert.equal(page.loader.fontLoaderMode(), "full");
+  assert.equal(page.requested.includes(ASSET_ORIGIN + FACES.cjk.fallback), true);
+});
+
+test("scoped SVG outlines force region, script, and split symbol faces individually", async () => {
+  // Region-only SVG text forces JP CJK full while keeping SC CJK shaping-only.
+  const jpPage = loadFontLoader({}, { lazy: true });
+  jpPage.loader.ensureFontsRegistered(scan("<p>漢字</p><svg><text>\u31F0</text></svg>"));
+  assert.equal(jpPage.loader.fontLoaderMode(), "lazy");
+  assert.equal(jpPage.requested.includes(ASSET_ORIGIN + FACES.cjk.url), true);
+  assert.equal(jpPage.requested.includes(ASSET_ORIGIN + FACES.cjk.fallback), false);
+  assert.equal(jpPage.requested.includes(`${ASSET_ORIGIN}NotoSansCJKjp-Regular.woff2`), true);
+  assert.equal(
+    jpPage.requested.includes(`${ASSET_ORIGIN}NotoSansCJKjp-Regular.shaping.otf`),
+    false,
+  );
+
+  // Script-only SVG text forces Arabic full while keeping CJK shaping-only.
+  const arabPage = loadFontLoader({}, { lazy: true });
+  arabPage.loader.ensureFontsRegistered(scan("<p>漢字 العربية</p><svg><text>العربية</text></svg>"));
+  assert.equal(arabPage.loader.fontLoaderMode(), "lazy");
+  assert.equal(arabPage.requested.includes(ASSET_ORIGIN + FACES.cjk.url), true);
+  assert.equal(arabPage.requested.includes(`${ASSET_ORIGIN}NotoSansArabic.ttf`), true);
+  assert.equal(arabPage.requested.includes(`${ASSET_ORIGIN}NotoSansArabic.shaping.otf`), false);
+
+  // Symbols-only SVG text on a page with Symbols 2 registers the two faces in separate calls.
+  const symPage = loadFontLoader({}, { lazy: true });
+  const done = symPage.loader.ensureFontsRegistered(
+    scan("<p>漢 \u26A0</p><svg><text>\u2190</text></svg>"),
+  );
+  assert.equal(symPage.loader.fontLoaderMode(), "lazy");
+  assert.equal(symPage.requested.includes(`${ASSET_ORIGIN}NotoSansSymbols.ttf`), true);
+  assert.equal(symPage.requested.includes(`${ASSET_ORIGIN}NotoSansSymbols2.shaping.otf`), true);
+  symPage.arriveFull("sans");
+  symPage.arriveFull("sansItalic");
+  symPage.arriveFull("symbols");
+  symPage.arrive("symbols2");
+  symPage.arrive("cjk");
+  await done;
+  await Promise.all(symPage.loader.symbolPendingPromises());
+  const symCalls = symPage.calls.filter(([name]) => name === "register_symbol_fonts");
+  assert.equal(symCalls.length, 2);
+  assert.ok(symCalls[0][1] > 0 && symCalls[0][2] === 0);
+  assert.ok(symCalls[1][1] === 0 && symCalls[1][2] > 0);
+});
+
+test("scanSourceFonts stays linear on repeated lang=ja outside tags and bounds distinct non-ASCII", () => {
+  const prose = "<p>" + " lang=ja".repeat(40_000);
+  const t0 = performance.now();
+  const r = scan(prose);
+  const ms = performance.now() - t0;
+  assert.equal(r.cjkRegions.includes("JP"), false);
+  assert.ok(ms < 250, `scan of ${prose.length} bytes took ${ms.toFixed(0)}ms`);
+
+  // Exceed DISTINCT_SET_CAP (1024) to exercise the Uint8Array bitset promotion + chunked output.
+  let many = "<p>";
+  for (let cp = 0x4e00; cp < 0x5600; cp++) many += String.fromCodePoint(cp);
+  many += "\u0627</p>";
+  const manyScan = scan(many);
+  assert.equal(manyScan.cjk, true);
+  assert.deepEqual([...manyScan.scripts], ["Arab"]);
+});

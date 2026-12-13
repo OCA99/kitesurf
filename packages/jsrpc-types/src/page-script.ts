@@ -29,12 +29,24 @@ export interface ModulePreloadPin {
 export type { SandboxRestrictions } from "./sandbox.ts";
 export type { CommittedOrigin } from "./frame-origin.ts";
 
+/** Non-Latin face groups whose outlines are actually needed by static `<svg><text>` blocks. */
+export interface SourceOutlineGroups {
+  symbols: boolean;
+  symbols2: boolean;
+  math: boolean;
+  cjk: boolean;
+  cjkRegions: string[];
+  scripts: string[];
+}
+
 /** The font faces a document's source wants before its first layout. */
 export interface SourceFontScan {
   /** A real `<canvas>`, or an inline `<svg>` with `<text>`, which paints glyph outlines. */
   outline: boolean;
   /** Whether outlines must cover non-Latin, symbol, math, CJK, and emoji glyphs. */
   outlineNonLatin: boolean;
+  /** When set, only these non-Latin groups need full outlines; others may stay shaping-only. */
+  outlineGroups?: SourceOutlineGroups;
   symbols: boolean;
   symbols2: boolean;
   /** Math-only symbol text, which neither symbol face nor a UA face covers. */

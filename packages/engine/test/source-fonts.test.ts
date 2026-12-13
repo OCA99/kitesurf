@@ -90,6 +90,8 @@ describe("scanSourceFonts outline scoping", () => {
   it.each([
     ["<text> outside <svg>", "<svg><rect/></svg><text>outside</text>"],
     ["quoted </x><canvas>", '<div title="</x><canvas>">t</div>'],
+    ["quoted > before <canvas>", '<div title="a>b<canvas>">t</div>'],
+    ["unquoted quote hiding > before canvas", '<div a=x"y b="><canvas>">t</div>'],
     [
       "escaped <iframe srcdoc>",
       "<pre>&lt;iframe srcdoc=&quot;&lt;svg&gt;&lt;/svg&gt;&quot;&gt;</pre><p>漢字</p>",
@@ -100,5 +102,37 @@ describe("scanSourceFonts outline scoping", () => {
     const scan = scanSourceFonts(html);
     expect(scan.outline).toBe(false);
     expect(scan.outlineNonLatin).toBe(false);
+  });
+
+  it("scopes outlineGroups to only the non-Latin groups used in static <svg><text>", () => {
+    const symbolSvg = scanSourceFonts(
+      "<p>漢字 ∑ العربية</p><svg><text>Warning \u26A0\uFE0F — café</text></svg>",
+    );
+    expect(symbolSvg.outline).toBe(true);
+    expect(symbolSvg.outlineNonLatin).toBe(true);
+    expect(symbolSvg.outlineGroups).toEqual({
+      symbols: true,
+      symbols2: true,
+      math: false,
+      cjk: false,
+      cjkRegions: [],
+      scripts: [],
+    });
+
+    const katakanaExt = scanSourceFonts("<p>漢字</p><svg><text>\u31F0</text></svg>");
+    expect(katakanaExt.outlineGroups?.cjkRegions).toEqual(["JP"]);
+
+    // Unclassified or cross-face-overlapping codepoints fail safe to full mode.
+    for (const ch of ["\u{1D434}", "\u2501", "\u2102", "\u{1F100}"]) {
+      const fallback = scanSourceFonts(`<p>漢字</p><svg><text>${ch}</text></svg>`);
+      expect(fallback.outline).toBe(true);
+      expect(fallback.outlineNonLatin).toBe(true);
+      expect(fallback.outlineGroups).toBeUndefined();
+    }
+
+    // Unterminated `<svg` start tag with no `<text>` anywhere does not force full outlines.
+    const truncated = scanSourceFonts("<p>漢字</p><svg width=100");
+    expect(truncated.outline).toBe(false);
+    expect(truncated.outlineNonLatin).toBe(false);
   });
 });

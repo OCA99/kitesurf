@@ -6,21 +6,117 @@
 // and whether it has `on…=` attributes. The engine runs them and sends PageScript UTF-8 bytes, so
 // the page isolate never holds the source as a string, which would live until a major GC.
 
-import type { NavigateSource, SourceFontScan } from "@kitesurf/jsrpc-types/page-script";
+import type {
+  NavigateSource,
+  SourceFontScan,
+  SourceOutlineGroups,
+} from "@kitesurf/jsrpc-types/page-script";
 
 // These BMP characters use emoji presentation by default. Most loaded fonts do not contain them.
 // U+FE0F requests emoji presentation for other characters. Keep the escapes for classRanges.
 export const EMOJI_BMP_SCAN =
   /[\u231A-\u231B\u23E9-\u23EC\u23F0\u23F3\u25FD-\u25FE\u2614-\u2615\u2648-\u2653\u267F\u2693\u26A1\u26AA-\u26AB\u26BD-\u26BE\u26C4-\u26C5\u26CE\u26D4\u26EA\u26F2-\u26F3\u26F5\u26FA\u26FD\u2705\u270A-\u270B\u2728\u274C\u274E\u2753-\u2755\u2757\u2795-\u2797\u27B0\u27BF\u2B1B-\u2B1C\u2B50\u2B55\uFE0F]/;
 
-function matchesEither(pattern: RegExp, raw: string, decoded: string): boolean {
-  return pattern.test(raw) || (decoded.length > 0 && pattern.test(decoded));
-}
-
 const EMOJI_SCAN = new RegExp(`${EMOJI_BMP_SCAN.source}|[\\u{1F000}-\\u{1FFFF}]`, "u");
 
-function needsEmoji(raw: string, decoded: string): boolean {
-  return matchesEither(EMOJI_SCAN, raw, decoded);
+const NON_ASCII_RUN = /[^\x00-\x7F]+/g;
+const DISTINCT_SET_CAP = 256;
+const DISTINCT_BITSET_BYTES = 0x110000 >> 3;
+const CODEPOINT_CHUNK_SIZE = 4096;
+
+// Bounded distinct non-ASCII code point collector: uses a small Set on normal pages and promotes
+// to a fixed 136 KB bitset above 256 code points, building chunked strings with no cons-rope.
+class DistinctCodePoints {
+  private small: Set<number> | null = new Set();
+  private bits: Uint8Array | null = null;
+  private count = 0;
+
+  addRuns(src: string): void {
+    if (src.length === 0) return;
+    NON_ASCII_RUN.lastIndex = 0;
+    for (let match = NON_ASCII_RUN.exec(src); match !== null; match = NON_ASCII_RUN.exec(src)) {
+      const run = match[0];
+      for (let i = 0; i < run.length;) {
+        const cp = run.codePointAt(i) ?? 0;
+        this.add(cp);
+        i += cp > 0xffff ? 2 : 1;
+      }
+    }
+  }
+
+  private add(cp: number): void {
+    const bits = this.bits;
+    if (bits) {
+      const idx = cp >> 3;
+      const mask = 1 << (cp & 7);
+      const byte = bits[idx] ?? 0;
+      if ((byte & mask) === 0) {
+        bits[idx] = byte | mask;
+        this.count++;
+      }
+      return;
+    }
+    const set = this.small;
+    if (!set || set.has(cp)) return;
+    if (set.size >= DISTINCT_SET_CAP) {
+      const nextBits = new Uint8Array(DISTINCT_BITSET_BYTES);
+      for (const prev of set) {
+        const prevIdx = prev >> 3;
+        nextBits[prevIdx] = (nextBits[prevIdx] ?? 0) | (1 << (prev & 7));
+      }
+      const idx = cp >> 3;
+      nextBits[idx] = (nextBits[idx] ?? 0) | (1 << (cp & 7));
+      this.bits = nextBits;
+      this.small = null;
+      this.count = set.size + 1;
+      return;
+    }
+    set.add(cp);
+    this.count++;
+  }
+
+  // Pads lone surrogates with spaces so an unpaired high + low surrogate can never combine.
+  toString(): string {
+    if (this.count === 0) return "";
+    const parts: string[] = [];
+    const chunk: number[] = [];
+    const flush = (): void => {
+      if (chunk.length === 0) return;
+      parts.push(String.fromCodePoint(...chunk));
+      chunk.length = 0;
+    };
+    const emit = (cp: number): void => {
+      if (cp >= 0xd800 && cp <= 0xdfff) {
+        flush();
+        parts.push(` ${String.fromCharCode(cp)} `);
+        return;
+      }
+      chunk.push(cp);
+      if (chunk.length >= CODEPOINT_CHUNK_SIZE) flush();
+    };
+    if (this.small) {
+      for (const cp of this.small) emit(cp);
+    } else if (this.bits) {
+      const bits = this.bits;
+      for (let byteIdx = 0; byteIdx < bits.length; byteIdx++) {
+        let b = bits[byteIdx] ?? 0;
+        if (b === 0) continue;
+        const base = byteIdx << 3;
+        for (let bit = 0; b !== 0; bit++, b >>= 1) {
+          if (b & 1) emit(base + bit);
+        }
+      }
+    }
+    flush();
+    return parts.join("");
+  }
+}
+
+function collectDistinctNonAscii(raw: string, extra = ""): string {
+  const seen = new DistinctCodePoints();
+  seen.addRuns(raw);
+  if (extra.length > 0) seen.addRuns(extra);
+  return seen.toString();
 }
 
 export const CJK_SCAN =
@@ -28,26 +124,47 @@ export const CJK_SCAN =
 
 // Han has regional glyph forms. SC is the default; Japanese and Traditional Chinese text gets its
 // own face from a start tag's `lang` (core's rebuild_cjk_fallbacks), and kana alone selects JP.
-// Prose, `data-lang` and `?lang=` do not count, `ja_JP` does, and `[^<>]*` stops at the next tag
-// so the scan stays linear.
-export const CJK_REGION_SCANS: readonly { region: string; lang: RegExp; range?: RegExp }[] = [
-  {
-    region: "JP",
-    lang: /<[a-z][^<>]*\s(?:xml:)?lang\s*=\s*["']?ja(?![a-z0-9])/i,
-    range: /[\u3040-\u30FF\u31F0-\u31FF\uFF66-\uFF9F]/,
-  },
-  {
-    region: "TC",
-    lang: /<[a-z][^<>]*\s(?:xml:)?lang\s*=\s*["']?zh[-_](?:TW|HK|MO|Hant)(?![a-z0-9])/i,
-  },
+export const CJK_REGION_SCANS: readonly { region: string; range?: RegExp }[] = [
+  { region: "JP", range: /[\u3040-\u30FF\u31F0-\u31FF\uFF66-\uFF9F]/ },
+  { region: "TC" },
 ];
 
-// The `lang` match reads the markup; kana may be a numeric character reference, so the
-// codepoint match reads the raw markup and decoded references without concatenating them.
-function cjkRegionsIn(html: string, decoded: string): string[] {
-  return CJK_REGION_SCANS.filter(
-    ({ lang, range }) => lang.test(html) || (range ? matchesEither(range, html, decoded) : false),
-  ).map(({ region }) => region);
+// Matches start-tag `lang` / `xml:lang` attributes for JP/TC. Prose, `data-lang`, and `?lang=` do
+// not count; `ja_JP` does. Forward-only `<`/`>` cursors keep tag verification strictly O(n).
+const CJK_LANG_ATTR = /\s(?:xml:)?lang\s*=\s*["']?(?:(ja)|zh[-_](?:TW|HK|MO|Hant))(?![a-z0-9])/gi;
+
+function cjkRegionsIn(html: string, nonAscii: string): string[] {
+  let wantJp = Boolean(nonAscii.length > 0 && CJK_REGION_SCANS[0]?.range?.test(nonAscii));
+  let wantTc = false;
+  let nextLt = html.indexOf("<");
+  if (nextLt >= 0) {
+    let prevLt = -1;
+    let cachedLt = -1;
+    let cachedGt = -1;
+    CJK_LANG_ATTR.lastIndex = nextLt + 1;
+    for (let match = CJK_LANG_ATTR.exec(html); match !== null; match = CJK_LANG_ATTR.exec(html)) {
+      const isJp = match[1] !== undefined;
+      if (isJp ? wantJp : wantTc) continue;
+      const idx = match.index;
+      while (nextLt >= 0 && nextLt < idx) {
+        prevLt = nextLt;
+        nextLt = html.indexOf("<", nextLt + 1);
+      }
+      if (prevLt < 0 || !isAsciiLetter(html.charCodeAt(prevLt + 1))) continue;
+      if (cachedLt !== prevLt) {
+        cachedLt = prevLt;
+        cachedGt = html.indexOf(">", prevLt + 1);
+      }
+      if (cachedGt >= 0 && cachedGt < idx) continue;
+      if (isJp) wantJp = true;
+      else wantTc = true;
+      if (wantJp && wantTc) break;
+    }
+  }
+  const regions: string[] = [];
+  if (wantJp) regions.push("JP");
+  if (wantTc) regions.push("TC");
+  return regions;
 }
 
 function hasListMarkers(html: string): boolean {
@@ -56,10 +173,6 @@ function hasListMarkers(html: string): boolean {
 
 // U+2100-U+2BFF text wants the symbol-tier faces, which cover what the UA faces lack there.
 export const SYMBOL_SCAN = /[\u2100-\u2BFF]/;
-
-function needsSymbols(html: string, decoded: string): boolean {
-  return matchesEither(SYMBOL_SCAN, html, decoded) || hasListMarkers(html);
-}
 
 /** Script faces in registration order, each with the characters that want it. */
 export const SCRIPT_RANGES: readonly { tag: string; range: RegExp }[] = [
@@ -127,9 +240,18 @@ const PLAIN_NAMED_REF =
   /^(?:amp|lt|gt|quot|apos|nbsp|shy|copy|reg|trade|deg|times|divide|middot|bull|hellip|[mn]dash|[lr][sd]quo|[sb]dquo|[lr]aquo|euro|pound|yen|cent|curren|sect|para|plusmn|micro|iexcl|iquest|ordf|ordm|sup[123]|frac(?:12|14|34)|(?:en|em|thin|hair)sp|zwn?j|lrm|rlm|(?!xcirc)[A-Za-z](?:acute|grave|circ|uml|tilde|ring|cedil|slash)|[AaOo]Elig|szlig|ETH|eth|THORN|thorn)$/;
 
 function hasUncommonNamedRef(html: string): boolean {
-  if (!html.includes("&")) return false;
-  for (const match of html.matchAll(/&([A-Za-z][A-Za-z0-9]{1,31});/g)) {
-    if (!PLAIN_NAMED_REF.test(match[1] ?? "")) return true;
+  const len = html.length;
+  for (let i = html.indexOf("&"); i >= 0; i = html.indexOf("&", i + 1)) {
+    if (i + 3 >= len || !isAsciiLetter(html.charCodeAt(i + 1))) continue;
+    const limit = Math.min(i + 34, len);
+    for (let k = i + 2; k < limit; k++) {
+      const ch = html.charCodeAt(k);
+      if (ch === 0x3b) {
+        if (k > i + 2 && !PLAIN_NAMED_REF.test(html.slice(i + 1, k))) return true;
+        break;
+      }
+      if (!isAsciiLetter(ch) && (ch < 0x30 || ch > 0x39)) break;
+    }
   }
   return false;
 }
@@ -139,24 +261,17 @@ function hasUncommonNamedRef(html: string): boolean {
 export const SYMBOLS2_EXCLUSIVE =
   /[\u21AF\u21E6-\u21F0\u21F3\u2218-\u2219\u2299\u22C4-\u22C6\u2316\u2318\u231A-\u231B\u2324-\u2328\u232B\u237B\u237D-\u237F\u23CE-\u23CF\u23E9-\u23EA\u23ED-\u23EF\u23F1-\u2426\u2440-\u244A\u25A0-\u25CB\u25CD-\u2609\u260E-\u2612\u2614-\u2623\u2630-\u2637\u263C\u2654-\u2668\u267F-\u268F\u269E-\u26A1\u26AA-\u26AC\u26BD-\u26CD\u26CF-\u26E1\u2700-\u2704\u2706-\u2709\u270B-\u271C\u2722-\u2727\u2729-\u274B\u274D\u274F-\u2753\u2756-\u2775\u2794\u2798-\u27AF\u27B1-\u27BE\u2800-\u28FF\u2981\u29BF\u29EB\u2B00-\u2B0D\u2B12-\u2B2F\u2B4D-\u2B73\u2B76-\u2B95\u2B97-\u2BFD\u2BFF]/;
 
-function needsSymbols2(html: string, decoded: string): boolean {
-  return matchesEither(SYMBOLS2_EXCLUSIVE, html, decoded) || hasListMarkers(html);
-}
-
 // Codepoints that Noto Sans Math maps and no face a page always has: the symbol faces, and the
 // faces every UA profile registers before layout. Mono, serif, CJK and emoji load on demand, so
 // their coverage keeps a codepoint here; core's math_exclusive test recomputes this set.
 export const MATH_EXCLUSIVE =
   /[\u219A-\u21AE\u21B0-\u21E5\u21F1-\u21F2\u21F4-\u2211\u2213-\u2217\u221A-\u2298\u229A-\u22C3\u22C7-\u22FF\u2310\u2319\u2320-\u2321\u2336-\u237A\u2395\u239B-\u23AE\u23B0-\u23B9\u23DC-\u23E1\u2500\u2506\u250C\u2510\u2514\u2518\u2550\u2571-\u2572\u2577\u2580\u2584\u2588\u258C\u2590-\u2593\u27C0-\u27FF\u2900-\u2920\u2923-\u2980\u2982-\u29BE\u29C0-\u29EA\u29EC-\u2AFF\u2B0E-\u2B11\u2B30-\u2B4C\u2BFE]/;
 
-function needsMath(html: string, decoded: string): boolean {
-  return matchesEither(MATH_EXCLUSIVE, html, decoded);
-}
-
 const MONO_FACE = /(?:monospace|font-mono|DM(?:%20|\+|\s)+Mono)/i;
 
-function needsMono(html: string): boolean {
+export function needsMono(html: string): boolean {
   if (/<(pre|code|kbd|samp|tt|xmp|listing|plaintext)[\s/>]/i.test(html)) return true;
+  if (!MONO_FACE.test(html)) return false;
   return hasMonoStyleBlock(html) || hasMonoAttribute(html);
 }
 
@@ -189,11 +304,15 @@ function hasMonoAttribute(html: string): boolean {
   return false;
 }
 
+const SERIF_OTHER =
+  /\b(?:cambria|garamond|palatino|baskerville|didot|merriweather|playfair|slabo|roboto\s+slab|constantia|sabon|book\s+antiqua)\b/i;
+
 function needsSerif(html: string): boolean {
+  // Check the two most common serif names first (Boyer-Moore literals) before scanning for
+  // bare `serif` or the multi-branch family alternation.
+  if (/\btimes\b/i.test(html) || /\bgeorgia\b/i.test(html)) return true;
   if (hasSerifOutsideSansSerif(html)) return true;
-  return /\b(?:times(?:\s+new\s+roman)?|georgia|cambria|garamond|palatino|baskerville|didot|merriweather|noto\s+serif|pt\s+serif|source\s+serif|dm\s+serif|playfair|slabo|roboto\s+slab|constantia|sabon|book\s+antiqua)\b/i.test(
-    html,
-  );
+  return SERIF_OTHER.test(html);
 }
 
 const SANS_SERIF_LENGTH = "sans-serif".length;
@@ -264,29 +383,24 @@ function skipComment(html: string, start: number): number {
 
 // HTML5 tag-close scanner (§13.2.5.32-38): finds the closing `>` and whether `/` is a real
 // self-closing marker (not part of an unquoted attribute value like `<svg width=100%/>`).
-function scanTagClose(html: string, openIdx: number): { close: number; selfClosing: boolean } {
+// Encodes self-closing as `-(close + 2)` to avoid per-tag object allocation; `-1` = unclosed.
+function scanTagCloseEncoded(html: string, openIdx: number): number {
   const len = html.length;
   // 0 = tag name, 1 = before attr value, 2 = unquoted attr value, 3 = self-closing `/`,
   // 4 = before attr name, 5 = attr name, 6 = after attr name.
   let state = 0;
-  let quote = 0;
   for (let i = openIdx + 1; i < len; i++) {
     const ch = html.charCodeAt(i);
-    if (quote !== 0) {
-      if (ch === quote) {
-        quote = 0;
-        state = 4;
-      }
-      continue;
-    }
-    if (ch === 0x3e) return { close: i, selfClosing: state === 3 };
+    if (ch === 0x3e) return state === 3 ? -(i + 2) : i;
     if (state === 0) {
       if (isAsciiSpace(ch)) state = 4;
       else if (ch === 0x2f && i > openIdx + 1) state = 3;
     } else if (state === 1) {
       if (isAsciiSpace(ch)) continue;
       if (ch === 0x22 || ch === 0x27) {
-        quote = ch;
+        const endQuote = html.indexOf(ch === 0x22 ? '"' : "'", i + 1);
+        if (endQuote < 0) return -1;
+        i = endQuote;
         state = 4;
       } else {
         state = 2;
@@ -309,100 +423,110 @@ function scanTagClose(html: string, openIdx: number): { close: number; selfClosi
       else state = ch === 0x2f ? 3 : 5;
     }
   }
-  return { close: -1, selfClosing: false };
+  return -1;
 }
 
-const RAW_TEXT_TAGS: readonly [string, RegExp][] = [
-  ["script", /<\/script(?=[\t\n\f\r />])/gi],
-  ["style", /<\/style(?=[\t\n\f\r />])/gi],
-  ["textarea", /<\/textarea(?=[\t\n\f\r />])/gi],
-  ["title", /<\/title(?=[\t\n\f\r />])/gi],
-  ["xmp", /<\/xmp(?=[\t\n\f\r />])/gi],
-];
+const RAW_CLOSE_SCRIPT = /<\/script(?=[\t\n\f\r />])/gi;
+const RAW_CLOSE_STYLE = /<\/style(?=[\t\n\f\r />])/gi;
+const RAW_CLOSE_TEXTAREA = /<\/textarea(?=[\t\n\f\r />])/gi;
+const RAW_CLOSE_TITLE = /<\/title(?=[\t\n\f\r />])/gi;
+const RAW_CLOSE_XMP = /<\/xmp(?=[\t\n\f\r />])/gi;
 
 // Advances past a comment, optional CDATA section, or markup tag at `lt`. Returns the offset
-// after the token, `lt + 1` for plain `<`, or `-1` on an unterminated comment/CDATA/tag.
-function advanceMarkupToken(
-  html: string,
-  lt: number,
-  allowCdata: boolean,
-): { next: number; selfClosing: boolean } {
-  if (html.startsWith("<!--", lt)) {
-    const end = skipComment(html, lt);
-    return { next: end, selfClosing: false };
-  }
-  if (allowCdata && html.startsWith("<![CDATA[", lt)) {
-    const end = html.indexOf("]]>", lt + 9);
-    return { next: end < 0 ? -1 : end + 3, selfClosing: false };
-  }
+// after the token (or `-(next + 2)` when self-closing), `lt + 1` for plain `<`, or `-1` on EOF.
+function advanceMarkupTokenEncoded(html: string, lt: number, allowCdata: boolean): number {
   const ch = html.charCodeAt(lt + 1);
-  if (ch === 0x21 || ch === 0x3f) {
+  if (ch === 0x21) {
+    if (html.charCodeAt(lt + 2) === 0x2d && html.charCodeAt(lt + 3) === 0x2d) {
+      return skipComment(html, lt);
+    }
+    if (allowCdata && html.startsWith("<![CDATA[", lt)) {
+      const end = html.indexOf("]]>", lt + 9);
+      return end < 0 ? -1 : end + 3;
+    }
     const end = html.indexOf(">", lt + 2);
-    return { next: end < 0 ? -1 : end + 1, selfClosing: false };
+    return end < 0 ? -1 : end + 1;
   }
-  if (!isAsciiLetter(ch) && ch !== 0x2f) return { next: lt + 1, selfClosing: false };
-  const tag = scanTagClose(html, lt);
-  return { next: tag.close < 0 ? -1 : tag.close + 1, selfClosing: tag.selfClosing };
+  if (ch === 0x3f) {
+    const end = html.indexOf(">", lt + 2);
+    return end < 0 ? -1 : end + 1;
+  }
+  if (!isAsciiLetter(ch) && ch !== 0x2f) return lt + 1;
+  const encoded = scanTagCloseEncoded(html, lt);
+  if (encoded === -1) return -1;
+  return encoded < 0 ? encoded - 1 : encoded + 1;
 }
 
-function skipRawTextTag(
-  html: string,
-  lt: number,
-  afterOpen: number,
-  tags: readonly [string, RegExp][],
-): number {
-  for (const [name, closeRe] of tags) {
-    if (!matchesTagAt(html, lt + 1, name)) continue;
-    closeRe.lastIndex = afterOpen;
-    const end = closeRe.exec(html);
-    if (!end) return -1;
-    const endTag = scanTagClose(html, end.index);
-    return endTag.close < 0 ? -1 : endTag.close + 1;
+function skipRawTextTag(html: string, lt: number, afterOpen: number): number {
+  const c1 = html.charCodeAt(lt + 1) | 0x20;
+  let closeRe: RegExp | null = null;
+  if (c1 === 0x73) {
+    if (matchesTagAt(html, lt + 1, "script")) closeRe = RAW_CLOSE_SCRIPT;
+    else if (matchesTagAt(html, lt + 1, "style")) closeRe = RAW_CLOSE_STYLE;
+  } else if (c1 === 0x74) {
+    if (matchesTagAt(html, lt + 1, "textarea")) closeRe = RAW_CLOSE_TEXTAREA;
+    else if (matchesTagAt(html, lt + 1, "title")) closeRe = RAW_CLOSE_TITLE;
+  } else if (c1 === 0x78 && matchesTagAt(html, lt + 1, "xmp")) {
+    closeRe = RAW_CLOSE_XMP;
   }
-  return afterOpen;
+  if (!closeRe) return afterOpen;
+  closeRe.lastIndex = afterOpen;
+  const end = closeRe.exec(html);
+  if (!end) return -1;
+  const encoded = scanTagCloseEncoded(html, end.index);
+  if (encoded === -1) return -1;
+  const close = encoded < 0 ? -encoded - 2 : encoded;
+  return close + 1;
 }
 
-// True when a start tag matching `re` appears outside quoted attributes, comments, and raw-text
-// bodies and satisfies `matchTag`. Unterminated tokens fail safe to `true`.
-function hasRealTag(
-  html: string,
-  re: RegExp,
-  matchTag: (html: string, open: number, close: number) => boolean,
-): boolean {
+const SRCDOC_ATTR = /(?:^|[\t\n\f\r /])srcdoc[\t\n\f\r ]*=[\t\n\f\r ]*(?!""|'')/i;
+
+// Consumes plain text and strictly well-formed non-special tags in C++ Irregexp so
+// `hasRealCanvasOrSrcdoc` only invokes the JS HTML5 state machine on comments, raw-text tags,
+// canvas/iframe tags, or non-standard/quoted-angle-bracket tags.
+const SAFE_HTML_RUN =
+  /(?:[^<]+|<(?:\/[a-z][a-z0-9:-]*[\t\n\f\r ]*>|(?!(?:script|style|textarea|title|xmp|canvas|iframe)(?=[\t\n\f\r />]))[a-z][a-z0-9:-]*(?:[\t\n\f\r ]+[a-z0-9_:-]+(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"[^"<>]*"|'[^'<>]*'|[^<>\t\n\f\r "'=/]+))?)*[\t\n\f\r ]*\/?>))+/iy;
+
+// Single-pass check for a real `<canvas>` or `<iframe srcdoc=...>` outside quoted attributes,
+// comments, and raw-text bodies. Unterminated tokens fail safe to `true`.
+function hasRealCanvasOrSrcdoc(html: string, checkCanvas: boolean, checkSrcdoc: boolean): boolean {
+  const re =
+    checkCanvas && checkSrcdoc
+      ? /<(?:canvas|iframe)(?=[\t\n\f\r />])/gi
+      : checkCanvas
+        ? /<canvas(?=[\t\n\f\r />])/gi
+        : /<iframe(?=[\t\n\f\r />])/gi;
   let cursor = 0;
   for (let match = re.exec(html); match !== null; match = re.exec(html)) {
     const pos = match.index;
     if (pos < cursor) continue;
     while (cursor < pos) {
+      SAFE_HTML_RUN.lastIndex = cursor;
+      if (SAFE_HTML_RUN.exec(html) !== null) {
+        cursor = SAFE_HTML_RUN.lastIndex;
+        if (cursor >= pos) break;
+      }
       const lt = html.indexOf("<", cursor);
       if (lt < 0 || lt >= pos) {
         cursor = pos;
         break;
       }
-      const token = advanceMarkupToken(html, lt, false);
-      if (token.next < 0) return true;
-      cursor = token.next;
+      const next = advanceMarkupTokenEncoded(html, lt, false);
+      if (next === -1) return true;
+      cursor = next < 0 ? -next - 2 : next;
       if (!isAsciiLetter(html.charCodeAt(lt + 1))) continue;
-      cursor = skipRawTextTag(html, lt, cursor, RAW_TEXT_TAGS);
+      cursor = skipRawTextTag(html, lt, cursor);
       if (cursor < 0) return true;
     }
     if (cursor !== pos) continue;
-    const tag = scanTagClose(html, pos);
-    if (tag.close < 0) return true;
-    if (matchTag(html, pos, tag.close)) return true;
-    cursor = tag.close + 1;
+    const encoded = scanTagCloseEncoded(html, pos);
+    if (encoded === -1) return true;
+    const close = encoded < 0 ? -encoded - 2 : encoded;
+    if ((html.charCodeAt(pos + 1) | 0x20) === 0x63) return true;
+    if (SRCDOC_ATTR.test(html.slice(pos + 7, close))) return true;
+    cursor = close + 1;
   }
   return false;
-}
-
-function hasRealCanvasTag(html: string): boolean {
-  return hasRealTag(html, /<canvas(?=[\t\n\f\r />])/gi, () => true);
-}
-
-function hasRealSrcdocIframe(html: string): boolean {
-  return hasRealTag(html, /<iframe(?=[\t\n\f\r />])/gi, (src, open, close) =>
-    /(?:^|[\t\n\f\r /])srcdoc[\t\n\f\r ]*=[\t\n\f\r ]*(?!""|'')/i.test(src.slice(open + 7, close)),
-  );
 }
 
 // Walks only the bytes inside an `<svg>...</svg>` block to find its matching `</svg>`. Returns
@@ -416,19 +540,20 @@ function scanSvgEnd(html: string, openClose: number): number {
     const lt = html.indexOf("<", i);
     if (lt < 0) return html.length;
     const next = html.charCodeAt(lt + 1);
-    const token = advanceMarkupToken(html, lt, true);
-    if (token.next < 0) return -1;
-    i = token.next;
+    const encoded = advanceMarkupTokenEncoded(html, lt, true);
+    if (encoded === -1) return -1;
+    const selfClosing = encoded < 0;
+    i = selfClosing ? -encoded - 2 : encoded;
     if (next === 0x2f) {
       if (matchesTagAt(html, lt + 2, "svg")) depth--;
       else if (foreignDepth > 0 && matchesTagAt(html, lt + 2, "foreignobject")) foreignDepth--;
     } else if (isAsciiLetter(next)) {
-      if (matchesTagAt(html, lt + 1, "svg") && !token.selfClosing) {
+      if (matchesTagAt(html, lt + 1, "svg") && !selfClosing) {
         depth++;
-      } else if (matchesTagAt(html, lt + 1, "foreignobject") && !token.selfClosing) {
+      } else if (matchesTagAt(html, lt + 1, "foreignobject") && !selfClosing) {
         foreignDepth++;
       } else if (foreignDepth > 0) {
-        i = skipRawTextTag(html, lt, i, RAW_TEXT_TAGS);
+        i = skipRawTextTag(html, lt, i);
         if (i < 0) return -1;
       }
     }
@@ -436,55 +561,118 @@ function scanSvgEnd(html: string, openClose: number): number {
   return i;
 }
 
+// Symbol-tier blocks covered strictly by Symbols/Symbols2/Math without CJK or Latn overlap
+// (excludes U+2100-U+218F Letterlike/Number Forms and U+2500-U+259F Box Drawing/Block Elements);
+// guarded against every lazy face by `outline_groups_cover_every_lazily_fetched_face`.
+export const SVG_SCOPED_SYMBOLS = /[\u2190-\u24FF\u25A0-\u2BFF]/;
+
 // A real `<canvas>` element needs full outlines (including non-Latin) for synchronous `fillText`
 // readback. Static `<svg><text>` keeps heavy CJK/Hangul/symbol/math faces on `.shaping.otf` unless
-// an `<svg>...</svg>` block with `<text>` actually contains non-Latin characters.
+// an `<svg>...</svg>` block with `<text>` actually uses those face groups.
 function scanOutlineConsumers(
   html: string,
-  docNonLatin: () => boolean,
-): { outline: boolean; outlineNonLatin: boolean } {
-  const hasCanvasMention = /<canvas(?=[\t\n\f\r />])/i.test(html);
-  const hasSvgMention = /<svg(?=[\t\n\f\r />])/i.test(html);
-  const hasSvgTextMention = hasSvgMention && /<text(?=[\t\n\f\r />])/i.test(html);
-  const hasSrcdocMention =
-    /<iframe(?=[\t\n\f\r />])/i.test(html) &&
-    /(?:^|[\t\n\f\r /])srcdoc[\t\n\f\r ]*=[\t\n\f\r ]*(?!""|'')/i.test(html);
-  if (!hasCanvasMention && !hasSvgTextMention && !hasSrcdocMention) {
+  docHasNonLatin: boolean,
+  docCjkRegions: string[],
+): { outline: boolean; outlineNonLatin: boolean; outlineGroups?: SourceOutlineGroups } {
+  const firstConsumer = /<(?:canvas|svg|iframe)(?=[\t\n\f\r />])/i.exec(html);
+  if (!firstConsumer) {
     return { outline: false, outlineNonLatin: false };
   }
-  if (
-    (hasSrcdocMention && hasRealSrcdocIframe(html)) ||
-    (hasCanvasMention && hasRealCanvasTag(html))
-  ) {
-    return { outline: true, outlineNonLatin: true };
+  const firstCanvasOrIframeRe = /<(?:canvas|iframe)(?=[\t\n\f\r />])/gi;
+  firstCanvasOrIframeRe.lastIndex = firstConsumer.index;
+  const firstCanvasOrIframe = firstCanvasOrIframeRe.exec(html);
+  if (firstCanvasOrIframe) {
+    const startAt = firstCanvasOrIframe.index;
+    const isCanvas = (html.charCodeAt(startAt + 1) | 0x20) === 0x63;
+    let hasCanvasMention = isCanvas;
+    if (!hasCanvasMention) {
+      const canvasRe = /<canvas(?=[\t\n\f\r />])/gi;
+      canvasRe.lastIndex = startAt + 7;
+      hasCanvasMention = canvasRe.test(html);
+    }
+    let hasIframeMention = !isCanvas;
+    if (!hasIframeMention) {
+      const iframeRe = /<iframe(?=[\t\n\f\r />])/gi;
+      iframeRe.lastIndex = startAt + 7;
+      hasIframeMention = iframeRe.test(html);
+    }
+    const hasSrcdocMention = hasIframeMention && SRCDOC_ATTR.test(html);
+    if (
+      (hasSrcdocMention || hasCanvasMention) &&
+      hasRealCanvasOrSrcdoc(html, hasCanvasMention, hasSrcdocMention)
+    ) {
+      return { outline: true, outlineNonLatin: true };
+    }
   }
-  if (!hasSvgTextMention) {
+
+  if (!/<text(?=[\t\n\f\r />])/i.test(html)) {
     return { outline: false, outlineNonLatin: false };
   }
 
-  const docHasNonLatin = docNonLatin();
   const opens = /<svg(?=[\t\n\f\r />])/gi;
+  opens.lastIndex = firstConsumer.index;
   let cursor = 0;
   let hasSvgText = false;
+  const svgCodePoints = new DistinctCodePoints();
   for (let match = opens.exec(html); match !== null; match = opens.exec(html)) {
     const pos = match.index;
     if (pos < cursor) continue;
-    const open = scanTagClose(html, pos);
-    if (open.close < 0) return { outline: true, outlineNonLatin: true };
-    if (open.selfClosing) {
-      cursor = open.close + 1;
+    const encoded = scanTagCloseEncoded(html, pos);
+    if (encoded === -1) return { outline: true, outlineNonLatin: true };
+    const selfClosing = encoded < 0;
+    const close = selfClosing ? -encoded - 2 : encoded;
+    if (selfClosing) {
+      cursor = close + 1;
       continue;
     }
-    const end = scanSvgEnd(html, open.close);
+    const end = scanSvgEnd(html, close);
     if (end < 0) return { outline: true, outlineNonLatin: true };
     cursor = end;
     const block = html.slice(pos, end);
     if (!/<text[\t\n\f\r />]/i.test(block)) continue;
     hasSvgText = true;
     if (!docHasNonLatin) return { outline: true, outlineNonLatin: false };
-    if (svgBlockNeedsNonLatin(block)) return { outline: true, outlineNonLatin: true };
+    if (block.includes("&") && hasUncommonNamedRef(block)) {
+      return { outline: true, outlineNonLatin: true };
+    }
+    svgCodePoints.addRuns(block);
+    const decoded = decodedCharRefsOf(block);
+    if (decoded.length > 0) svgCodePoints.addRuns(decoded);
   }
-  return { outline: hasSvgText, outlineNonLatin: false };
+  const svgNonLatin = svgCodePoints.toString();
+  if (svgNonLatin.length === 0 || !NON_LATIN_SVG.test(svgNonLatin)) {
+    return { outline: hasSvgText, outlineNonLatin: false };
+  }
+  const jpRange = CJK_REGION_SCANS[0]?.range;
+  for (let i = 0; i < svgNonLatin.length;) {
+    const cp = svgNonLatin.codePointAt(i) ?? 0;
+    const ch = String.fromCodePoint(cp);
+    i += cp > 0xffff ? 2 : 1;
+    if (!NON_LATIN_SVG.test(ch)) continue;
+    if (
+      !SVG_SCOPED_SYMBOLS.test(ch) &&
+      !CJK_SCAN.test(ch) &&
+      !(jpRange && jpRange.test(ch)) &&
+      !ANY_SCRIPT_RANGE.test(ch) &&
+      !EMOJI_BMP_SCAN.test(ch)
+    ) {
+      return { outline: true, outlineNonLatin: true };
+    }
+  }
+  const cjk = CJK_SCAN.test(svgNonLatin);
+  const symbols = SYMBOL_SCAN.test(svgNonLatin);
+  const cjkRegions = cjk
+    ? docCjkRegions.slice()
+    : CJK_REGION_SCANS.filter(({ range }) => range?.test(svgNonLatin)).map(({ region }) => region);
+  const outlineGroups: SourceOutlineGroups = {
+    symbols,
+    symbols2: symbols && SYMBOLS2_EXCLUSIVE.test(svgNonLatin),
+    math: symbols && MATH_EXCLUSIVE.test(svgNonLatin),
+    cjk,
+    cjkRegions,
+    scripts: scriptTagsIn(svgNonLatin),
+  };
+  return { outline: true, outlineNonLatin: true, outlineGroups };
 }
 
 // Codepoints outside NotoSans's guaranteed Latin/Greek/Cyrillic, Latin Extended Additional
@@ -492,48 +680,46 @@ function scanOutlineConsumers(
 // guarded against all shipped lazy faces by `non_latin_svg_covers_every_lazily_fetched_face`.
 export const NON_LATIN_SVG = /[\u0530-\u1DFF\u1F00-\u1FFF\u2070-\u209F\u20D0-\u{10FFFF}]/u;
 
-function svgBlockNeedsNonLatin(block: string): boolean {
-  if (!block.includes("&")) return NON_LATIN_SVG.test(block);
-  if (hasUncommonNamedRef(block)) return true;
-  const decoded = decodedCharRefsOf(block);
-  return matchesEither(NON_LATIN_SVG, block, decoded);
-}
-
-/** Script face tags present in `html` or `decoded`, in registration order. */
-function scriptTagsIn(html: string, decoded: string): string[] {
-  if (!matchesEither(ANY_SCRIPT_RANGE, html, decoded)) return [];
+/** Script face tags present in `nonAscii`, in registration order. */
+function scriptTagsIn(nonAscii: string): string[] {
+  if (nonAscii.length === 0 || !ANY_SCRIPT_RANGE.test(nonAscii)) return [];
   const tags: string[] = [];
   for (const { tag, range } of SCRIPT_RANGES) {
-    if (matchesEither(range, html, decoded)) tags.push(tag);
+    if (range.test(nonAscii)) tags.push(tag);
   }
   return tags;
 }
 
 /** The font faces `html` wants before its first layout. */
 export function scanSourceFonts(html: string): SourceFontScan {
-  // Scan `html` and decoded numeric references separately so V8 never flattens a copy of `html`.
+  // Scan `html` and decoded numeric references into one deduplicated non-ASCII string so all
+  // character-class scans run on a few dozen code points instead of rescanning megabytes of ASCII.
   const decoded = decodedCharRefsOf(html);
-  const symbols = needsSymbols(html, decoded);
+  const nonAscii = collectDistinctNonAscii(html, decoded);
+  const listMarkers = hasListMarkers(html);
+  const symbols = listMarkers || (nonAscii.length > 0 && SYMBOL_SCAN.test(nonAscii));
   const namedRefs = hasUncommonNamedRef(html);
-  const outlines = scanOutlineConsumers(
-    html,
-    () => namedRefs || matchesEither(NON_LATIN_SVG, html, decoded),
-  );
+  const cjkRegions = cjkRegionsIn(html, nonAscii);
+  const docHasNonLatin = namedRefs || (nonAscii.length > 0 && NON_LATIN_SVG.test(nonAscii));
+  const outlines = scanOutlineConsumers(html, docHasNonLatin, cjkRegions);
 
-  return {
+  const scan: SourceFontScan = {
     outline: outlines.outline,
     outlineNonLatin: outlines.outlineNonLatin,
     symbols,
-    symbols2: symbols && needsSymbols2(html, decoded),
-    math: symbols && needsMath(html, decoded),
-    emoji: needsEmoji(html, decoded),
-    cjk: matchesEither(CJK_SCAN, html, decoded),
-    cjkRegions: cjkRegionsIn(html, decoded),
+    symbols2:
+      symbols && (listMarkers || (nonAscii.length > 0 && SYMBOLS2_EXCLUSIVE.test(nonAscii))),
+    math: symbols && nonAscii.length > 0 && MATH_EXCLUSIVE.test(nonAscii),
+    emoji: nonAscii.length > 0 && EMOJI_SCAN.test(nonAscii),
+    cjk: nonAscii.length > 0 && CJK_SCAN.test(nonAscii),
+    cjkRegions,
     mono: needsMono(html),
     serif: needsSerif(html),
-    scripts: scriptTagsIn(html, decoded),
+    scripts: scriptTagsIn(nonAscii),
     namedRefs,
   };
+  if (outlines.outlineGroups) scan.outlineGroups = outlines.outlineGroups;
+  return scan;
 }
 
 // A comment ends at its first `-->`, and a declaration at its first `?>`. Lazy matches span

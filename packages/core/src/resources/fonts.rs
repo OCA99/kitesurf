@@ -1500,6 +1500,10 @@ impl SymbolFace {
 }
 
 fn add_symbol_face(font_ctx: &mut FontContext, bytes: Vec<u8>, face: SymbolFace) {
+    if has_outline_tables(&bytes) {
+        // SVG text resolves through this font context too.
+        blitz_dom::util::clear_svg_tree_cache();
+    }
     let result = font_ctx.collection.register_fonts(Blob::from(bytes), None);
     record_lazy_registration(face.path(), None, &result);
     SYMBOL_FACE_IDS
@@ -3214,6 +3218,133 @@ mod tests {
             assert_eq!(
                 got_bits, want_bits,
                 "SCRIPT_RANGES mismatch at U+{cp:04X}: got {got_bits:#x}, want {want_bits:#x}"
+            );
+        }
+    }
+
+    /// Every codepoint accepted by `scanOutlineConsumers`'s per-group SVG scoping whitelist must
+    /// be covered by the union of faces that `outlineGroups` force-loads in full mode; any other
+    /// non-Latin codepoint fails safe to full mode.
+    #[test]
+    fn outline_groups_cover_every_lazily_fetched_face() {
+        use skrifa::{FontRef, MetadataProvider};
+        use std::collections::BTreeSet;
+
+        let full_coverage = |name: &str| -> BTreeSet<u32> {
+            let bytes = read_asset(name);
+            let font = FontRef::new(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            font.charmap()
+                .mappings()
+                .filter(|(_, gid)| gid.to_u32() != 0)
+                .map(|(cp, _)| cp)
+                .collect()
+        };
+        let mut ua_sans: Option<BTreeSet<u32>> = None;
+        for profile in UA_FONT_PROFILES {
+            let sans = full_coverage(profile.sans[0].trim_start_matches("/fonts/"));
+            ua_sans = Some(match ua_sans {
+                Some(acc) => &acc & &sans,
+                None => sans,
+            });
+        }
+        let ua_sans = ua_sans.expect("at least one UA profile");
+
+        let source_scan = include_str!("../../../page-script/src/source-scan.ts");
+        let in_ranges =
+            |ranges: &[(u32, u32)], cp: u32| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp));
+        let non_latin = class_ranges(source_scan, "export const NON_LATIN_SVG =");
+        let scoped_sym = class_ranges(source_scan, "export const SVG_SCOPED_SYMBOLS =");
+        let sym_scan = class_ranges(source_scan, "export const SYMBOL_SCAN =");
+        let sym2_excl = class_ranges(source_scan, "export const SYMBOLS2_EXCLUSIVE =");
+        let math_excl = class_ranges(source_scan, "export const MATH_EXCLUSIVE =");
+        let cjk_scan = class_ranges(source_scan, "export const CJK_SCAN =");
+        let emoji_bmp = class_ranges(source_scan, "export const EMOJI_BMP_SCAN =");
+        let jp_range = class_ranges(source_scan, "region: \"JP\", range:");
+        let script_entries: Vec<(&str, Vec<(u32, u32)>, BTreeSet<u32>)> = SCRIPT_FONT_ASSETS
+            .iter()
+            .map(|&(tag, path)| {
+                let marker = format!("tag: \"{tag}\",");
+                let ranges = class_ranges(source_scan, &marker);
+                let cov = full_coverage(
+                    &path
+                        .trim_start_matches("/fonts/")
+                        .replace(".ttf", ".shaping.otf"),
+                );
+                (tag, ranges, cov)
+            })
+            .collect();
+
+        let sym1 = full_coverage("NotoSansSymbols.shaping.otf");
+        let sym2 = full_coverage("NotoSansSymbols2.shaping.otf");
+        let math = full_coverage("NotoSansMath.shaping.otf");
+        let cjk_sc = full_coverage("NotoSansCJKsc-Regular.shaping.otf");
+        let cjk_jp = full_coverage("NotoSansCJKjp-Regular.shaping.otf");
+        let cjk_tc = full_coverage("NotoSansCJKtc-Regular.shaping.otf");
+
+        let whitelisted = |cp: u32| -> bool {
+            in_ranges(&scoped_sym, cp)
+                || in_ranges(&cjk_scan, cp)
+                || in_ranges(&jp_range, cp)
+                || in_ranges(&emoji_bmp, cp)
+                || script_entries.iter().any(|(_, r, _)| in_ranges(r, cp))
+        };
+        let covered_by_forced = |cp: u32| -> bool {
+            if ua_sans.contains(&cp) {
+                return true;
+            }
+            if in_ranges(&sym_scan, cp) {
+                if sym1.contains(&cp)
+                    || (in_ranges(&sym2_excl, cp) && sym2.contains(&cp))
+                    || (in_ranges(&math_excl, cp) && math.contains(&cp))
+                {
+                    return true;
+                }
+            }
+            if in_ranges(&cjk_scan, cp)
+                && (cjk_sc.contains(&cp) || cjk_jp.contains(&cp) || cjk_tc.contains(&cp))
+            {
+                return true;
+            }
+            if in_ranges(&jp_range, cp) && cjk_jp.contains(&cp) {
+                return true;
+            }
+            script_entries
+                .iter()
+                .any(|(_, r, cov)| in_ranges(r, cp) && cov.contains(&cp))
+        };
+
+        let mut lazy_faces: Vec<String> = SCRIPT_FONT_ASSETS
+            .iter()
+            .map(|(_, p)| {
+                p.trim_start_matches("/fonts/")
+                    .replace(".ttf", ".shaping.otf")
+            })
+            .collect();
+        lazy_faces.extend([
+            "NotoSansSymbols.shaping.otf".to_string(),
+            "NotoSansSymbols2.shaping.otf".to_string(),
+            "NotoSansMath.shaping.otf".to_string(),
+            "NotoSansCJKsc-Regular.shaping.otf".to_string(),
+            "NotoSansCJKjp-Regular.shaping.otf".to_string(),
+            "NotoSansCJKtc-Regular.shaping.otf".to_string(),
+        ]);
+        for name in &lazy_faces {
+            let missing: Vec<String> = full_coverage(name)
+                .into_iter()
+                .filter(|&cp| {
+                    cp >= 0x20
+                        && cp != 0x7F
+                        && !ua_sans.contains(&cp)
+                        && in_ranges(&non_latin, cp)
+                        && whitelisted(cp)
+                        && !covered_by_forced(cp)
+                })
+                .take(12)
+                .map(|cp| format!("U+{cp:04X}"))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "outlineGroups whitelist misses forced face for {name}: {missing:?}"
             );
         }
     }

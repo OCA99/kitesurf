@@ -68,3 +68,20 @@ test("script-embedded SVG text inserted via innerHTML upgrades outlines and pain
   expect(red.w).toBeGreaterThan(40);
   expect(red.h).toBeGreaterThan(14);
 });
+
+test("static symbol SVG text paints in scoped lazy mode alongside CJK body text", async ({
+  page,
+}) => {
+  await page.setViewport({ width: 160, height: 80 });
+  await setContent(
+    page,
+    '<p style="margin:0;height:20px">漢字</p>' +
+      '<svg width="160" height="48"><text x="4" y="34" font-size="26" fill="#c00">\u2713</text></svg>',
+  );
+  const png = await decodePng(new Uint8Array(await page.screenshot({ type: "png" })));
+  const red = bbox(png, 20, png.height, (r, g, b) => r > 150 && g < 100 && b < 100);
+  expect(red, "no red symbol glyph ink painted inside scoped static SVG <text>").not.toBeNull();
+  if (!red) throw new Error("unreachable");
+  expect(red.w).toBeGreaterThan(10);
+  expect(red.h).toBeGreaterThan(10);
+});
