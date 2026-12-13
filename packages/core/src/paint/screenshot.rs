@@ -224,7 +224,6 @@ pub(crate) fn encode_jpeg_retained(
     scratch: &mut Vec<u8>,
 ) -> Result<Vec<u8>, String> {
     if opaque {
-        scratch.clear();
         return encode_jpeg_rgba(buffer, width, height, quality);
     }
     let encoded = {
@@ -249,7 +248,7 @@ fn jpeg_sampling(quality: u8) -> (jpeg_encoder::SamplingFactor, u32) {
     }
 }
 
-fn encode_jpeg_rgba(
+pub(crate) fn encode_jpeg_rgba(
     buffer: &[u8],
     width: u32,
     height: u32,

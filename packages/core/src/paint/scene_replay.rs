@@ -39,10 +39,11 @@ use crate::paint::scene_record::{
     RBI_RESOURCE_KIND_FONT_DATA, RBI_RESOURCE_KIND_IMAGE,
 };
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-use crate::paint::scene_record::fx_hash_u64;
+use crate::paint::scene_record::{fx_hash_u64, MAX_PATTERN_DEPTH};
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use crate::paint::screenshot::{
-    encode_jpeg, encode_jpeg_retained, encode_png, encode_webp, ImageFormat, JpegRowCache,
+    encode_jpeg, encode_jpeg_retained, encode_jpeg_rgba, encode_png, encode_webp, ImageFormat,
+    JpegRowCache,
 };
 
 pub(crate) const RESOURCE_COUNT_BYTES: usize = 4;
@@ -52,6 +53,10 @@ const FONT_DATA_REF_HEADER_BYTES: usize = 5;
 pub(crate) const MISSING_RESOURCE_ENTRY_BYTES: usize = 9;
 pub(crate) const PDF_ENVELOPE_U32_BYTES: usize = 4;
 const MAX_BROKEN_RESOURCE_KEYS: usize = 1024;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+const MAX_CACHED_PATTERNS: usize = 64;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+type PatternCacheKey = ([u32; 4], u64, usize);
 
 #[derive(Default)]
 pub(crate) struct ResourceStore {
@@ -69,6 +74,8 @@ pub(crate) struct ResourceStore {
     pending_images: HashMap<u64, (u32, u32, (u32, u32))>,
     broken_images: std::collections::HashSet<u64>,
     broken_fonts: std::collections::HashSet<u64>,
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    patterns: RefCell<HashMap<PatternCacheKey, (Vec<u8>, anyrender::Pattern)>>,
 }
 
 const FONT_BYTES_BUDGET: usize = 48 * 1024 * 1024;
@@ -701,6 +708,8 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
     text_runs: u32,
     /// Per clip layer in push order, whether it must stay a layer (see `LayerComposeScan`).
     clip_needs_layer: Vec<bool>,
+    /// Fallback for `clip_needs_layer` when the pre-scan was skipped via `TAG_SCENE_META`.
+    default_clip_needs_layer: bool,
     next_clip: usize,
     open_clip_paths: Vec<bool>,
     /// The scene holds text from `on_glyph_text` that the next glyph run must consume.
@@ -717,10 +726,25 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
     pending_backdrop_filter: Option<Vec<scene_decode::DecodedFilterEffect>>,
     /// Reusable `BezPath` scratch buffer so draw ops avoid per-call `Vec<PathEl>` allocations.
     path_buf: BezPath,
+    /// Current `PAINT_PATTERN` sub-scene nesting depth (capped at `MAX_PATTERN_DEPTH`).
+    pattern_depth: u8,
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const PIXEL_EDGE_EPSILON: f64 = 1e-3;
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn is_whole_pixel_rect_coords(transform: DecodedTransform, rect: [f32; 4]) -> bool {
+    let t = affine(transform);
+    let c = t.as_coeffs();
+    if c[1] != 0.0 || c[2] != 0.0 {
+        return false;
+    }
+    let on_edge = |v: f64| (v - v.round()).abs() <= PIXEL_EDGE_EPSILON;
+    let p0 = t * Point::new(rect[0] as f64, rect[1] as f64);
+    let p1 = t * Point::new(rect[2] as f64, rect[3] as f64);
+    on_edge(p0.x) && on_edge(p0.y) && on_edge(p1.x) && on_edge(p1.y)
+}
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn is_whole_pixel_rect(transform: DecodedTransform, clip_path: &[DecodedPathEl]) -> bool {
@@ -930,13 +954,70 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
         }
     }
 
-    fn fill_with_paint(
+    fn rebuild_pattern(&mut self, tile: [f32; 4], ops: &[u8]) -> Option<anyrender::Pattern> {
+        if self.pattern_depth >= MAX_PATTERN_DEPTH {
+            return None;
+        }
+        let tile_bits = [
+            tile[0].to_bits(),
+            tile[1].to_bits(),
+            tile[2].to_bits(),
+            tile[3].to_bits(),
+        ];
+        let cache_key = (tile_bits, fx_hash_u64(ops), ops.len());
+        if let Some((cached_ops, cached_pat)) = self.ctx.store.patterns.borrow().get(&cache_key) {
+            if cached_ops.as_slice() == ops {
+                return Some(cached_pat.clone());
+            }
+        }
+        let mut sub_scene = anyrender::Scene::new();
+        let mut sub_vis = ReplayVisitor {
+            scene: &mut sub_scene,
+            ctx: self.ctx,
+            missing_fonts: 0,
+            missing_images: 0,
+            text_runs: 0,
+            clip_needs_layer: Vec::new(),
+            default_clip_needs_layer: true,
+            next_clip: 0,
+            open_clip_paths: Vec::new(),
+            glyph_text_pending: false,
+            aliased: false,
+            rect_clip: false,
+            has_filter: false,
+            pending_filter: None,
+            pending_backdrop_filter: None,
+            path_buf: BezPath::new(),
+            pattern_depth: self.pattern_depth + 1,
+        };
+        scene_decode::decode_sub_ops(ops, &mut sub_vis).ok()?;
+        let cacheable = sub_vis.missing_fonts == 0 && sub_vis.missing_images == 0;
+        self.missing_fonts += sub_vis.missing_fonts;
+        self.missing_images += sub_vis.missing_images;
+        let rect = kurbo::Rect::new(
+            tile[0] as f64,
+            tile[1] as f64,
+            tile[2] as f64,
+            tile[3] as f64,
+        );
+        let pattern = anyrender::Pattern::new(sub_scene, rect);
+        if cacheable {
+            let mut cache = self.ctx.store.patterns.borrow_mut();
+            if cache.len() >= MAX_CACHED_PATTERNS {
+                cache.clear();
+            }
+            cache.insert(cache_key, (ops.to_vec(), pattern.clone()));
+        }
+        Some(pattern)
+    }
+
+    fn fill_with_paint<Sh: kurbo::Shape>(
         &mut self,
         rule: Fill,
         t: Affine,
         brush_transform: Option<Affine>,
         paint: &DecodedPaint,
-        path: &BezPath,
+        path: &Sh,
         aa: AntiAliasing,
     ) {
         match paint {
@@ -960,6 +1041,18 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                     self.scene.fill(rule, t, brush.as_ref(), bt, path, aa);
                 } else {
                     self.missing_images += 1;
+                }
+            }
+            DecodedPaint::Pattern { tile, ops } => {
+                if let Some(pat) = self.rebuild_pattern(*tile, ops) {
+                    self.scene.fill(
+                        rule,
+                        t,
+                        anyrender::PaintRef::Pattern(&pat),
+                        brush_transform,
+                        path,
+                        aa,
+                    );
                 }
             }
         }
@@ -1076,7 +1169,11 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         let clip = self.next_clip;
         self.next_clip += 1;
         // A clip the scan did not see (it stopped at a decode error) stays a layer.
-        let needs_layer = self.clip_needs_layer.get(clip).copied().unwrap_or(true);
+        let needs_layer = self
+            .clip_needs_layer
+            .get(clip)
+            .copied()
+            .unwrap_or(self.default_clip_needs_layer);
         // A rect reaches the backend as a rect, which anyrender_vello_cpu clips without a
         // layer, as it does when blitz-paint draws into it directly. Skip that fast path
         // for filtered scenes so composited filter outputs stay clipped.
@@ -1093,6 +1190,45 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             self.scene
                 .push_clip_path(Fill::NonZero, affine(transform), &self.path_buf);
         } else {
+            self.scene
+                .push_clip_layer(Fill::NonZero, affine(transform), &self.path_buf);
+        }
+        self.open_clip_paths.push(as_path);
+    }
+
+    fn on_push_clip_rect(&mut self, transform: DecodedTransform, rect: [f32; 4]) {
+        let clip = self.next_clip;
+        self.next_clip += 1;
+        let needs_layer = self
+            .clip_needs_layer
+            .get(clip)
+            .copied()
+            .unwrap_or(self.default_clip_needs_layer);
+        let r = kurbo::Rect::new(
+            rect[0] as f64,
+            rect[1] as f64,
+            rect[2] as f64,
+            rect[3] as f64,
+        );
+        if std::mem::take(&mut self.rect_clip) && !self.has_filter {
+            self.scene
+                .push_clip_layer(Fill::NonZero, affine(transform), &r);
+            self.open_clip_paths.push(false);
+            return;
+        }
+        let as_path = !needs_layer && is_whole_pixel_rect_coords(transform, rect);
+        if as_path {
+            self.scene
+                .push_clip_path(Fill::NonZero, affine(transform), &r);
+        } else {
+            // Pass a BezPath so anyrender_vello_cpu isolates a real layer for filtered or
+            // non-SourceOver clips instead of collapsing to `push_clip_rect`.
+            self.path_buf.truncate(0);
+            self.path_buf.move_to(Point::new(r.x0, r.y0));
+            self.path_buf.line_to(Point::new(r.x1, r.y0));
+            self.path_buf.line_to(Point::new(r.x1, r.y1));
+            self.path_buf.line_to(Point::new(r.x0, r.y1));
+            self.path_buf.close_path();
             self.scene
                 .push_clip_layer(Fill::NonZero, affine(transform), &self.path_buf);
         }
@@ -1137,6 +1273,29 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         }
     }
 
+    fn on_fill_rect(
+        &mut self,
+        fill_rule: DecodedFillRule,
+        transform: DecodedTransform,
+        brush_transform: Option<DecodedTransform>,
+        paint: DecodedPaint,
+        rect: [f32; 4],
+    ) {
+        let rule = match fill_rule {
+            DecodedFillRule::NonZero => Fill::NonZero,
+            DecodedFillRule::EvenOdd => Fill::EvenOdd,
+        };
+        let bt = brush_transform.map(affine);
+        let aa = self.take_anti_aliasing();
+        let r = kurbo::Rect::new(
+            rect[0] as f64,
+            rect[1] as f64,
+            rect[2] as f64,
+            rect[3] as f64,
+        );
+        self.fill_with_paint(rule, affine(transform), bt, &paint, &r, aa);
+    }
+
     fn on_fill(
         &mut self,
         fill_rule: DecodedFillRule,
@@ -1149,10 +1308,10 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             DecodedFillRule::NonZero => Fill::NonZero,
             DecodedFillRule::EvenOdd => Fill::EvenOdd,
         };
-        let mut p = std::mem::take(&mut self.path_buf);
-        fill_bez_path(&mut p, path);
         let bt = brush_transform.map(affine);
         let aa = self.take_anti_aliasing();
+        let mut p = std::mem::take(&mut self.path_buf);
+        fill_bez_path(&mut p, path);
         self.fill_with_paint(rule, affine(transform), bt, &paint, &p, aa);
         self.path_buf = p;
     }
@@ -1216,6 +1375,20 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                         .stroke(&style, t, brush.as_ref(), bt, &self.path_buf, aa);
                 } else {
                     self.missing_images += 1;
+                }
+            }
+            DecodedPaint::Pattern { tile, ops } => {
+                if let Some(pat) = self.rebuild_pattern(*tile, ops) {
+                    let p = std::mem::take(&mut self.path_buf);
+                    self.scene.stroke(
+                        &style,
+                        t,
+                        anyrender::PaintRef::Pattern(&pat),
+                        bt_wire,
+                        &p,
+                        aa,
+                    );
+                    self.path_buf = p;
                 }
             }
         }
@@ -1308,6 +1481,24 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                     self.missing_images += 1;
                 }
             }
+            DecodedPaint::Pattern { tile, ops } => {
+                if let Some(pat) = self.rebuild_pattern(*tile, ops) {
+                    self.scene.draw_glyphs(
+                        font,
+                        font_size,
+                        true,
+                        normalized_coords,
+                        Vec2::ZERO,
+                        Fill::NonZero,
+                        anyrender::PaintRef::Pattern(&pat),
+                        1.0,
+                        t,
+                        None,
+                        glyph_iter,
+                        AntiAliasing::Enabled,
+                    );
+                }
+            }
         }
     }
 
@@ -1384,7 +1575,38 @@ pub(crate) fn replay_into<S: PaintScene>(
     let mut resources =
         scene_decode::parse_resources(scene_bytes, &header).map_err(|e| e.to_string())?;
     let ctx = ReplayContext::new(store, &mut resources);
-    let mut composition = scan_layer_composition(scene_bytes, raster_dimensions(&header));
+    let (mut composition, default_clip_needs_layer) =
+        if let Some(flags) = scene_decode::peek_scene_meta(scene_bytes, &header) {
+            use crate::paint::scene_record::{
+                SCENE_FLAG_HAS_FILTER, SCENE_FLAG_HAS_NON_SOURCE_OVER, SCENE_FLAG_OPAQUE_BG,
+                SCENE_FLAG_UNBALANCED,
+            };
+            let has_filter = flags & SCENE_FLAG_HAS_FILTER != 0;
+            let non_source_over = flags & SCENE_FLAG_HAS_NON_SOURCE_OVER != 0;
+            if non_source_over && !has_filter {
+                (
+                    scan_layer_composition(scene_bytes, raster_dimensions(&header)),
+                    true,
+                )
+            } else {
+                (
+                    LayerComposeScan {
+                        non_source_over,
+                        clip_needs_layer: Vec::new(),
+                        has_filter,
+                        depth: 0,
+                        unbalanced: flags & SCENE_FLAG_UNBALANCED != 0,
+                        opaque_background: flags & SCENE_FLAG_OPAQUE_BG != 0,
+                    },
+                    has_filter,
+                )
+            }
+        } else {
+            (
+                scan_layer_composition(scene_bytes, raster_dimensions(&header)),
+                true,
+            )
+        };
     let mut vis = ReplayVisitor {
         scene: target,
         ctx: &ctx,
@@ -1392,6 +1614,7 @@ pub(crate) fn replay_into<S: PaintScene>(
         missing_images: 0,
         text_runs: 0,
         clip_needs_layer: std::mem::take(&mut composition.clip_needs_layer),
+        default_clip_needs_layer,
         next_clip: 0,
         open_clip_paths: Vec::new(),
         glyph_text_pending: false,
@@ -1401,6 +1624,7 @@ pub(crate) fn replay_into<S: PaintScene>(
         pending_filter: None,
         pending_backdrop_filter: None,
         path_buf: BezPath::with_capacity(64),
+        pattern_depth: 0,
     };
     scene_decode::decode(scene_bytes, &mut vis).map_err(|e| e.to_string())?;
     Ok(ReplayStats {
@@ -1790,7 +2014,8 @@ pub(crate) fn replay_to_rgba_with(
     let header = scene_decode::parse_header(scene_bytes).map_err(|e| e.to_string())?;
     let (w, h) = raster_dimensions(&header);
 
-    buffer.clear();
+    // VelloCpuImageRenderer renders with TargetInit::Clear over the full (w, h)
+    // pixmap, so pack() overwrites every pixel; skip clear() to reuse scratch.
     buffer.resize((w as usize) * (h as usize) * 4, 0);
     match slot {
         Some(c) if c.w == w && c.h == h => c.renderer.reset(),
@@ -2195,14 +2420,16 @@ fn blit_rgba(
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn encode_rgba_frame_owned(
     fmt: ImageFormat,
-    mut buffer: Vec<u8>,
+    buffer: &mut [u8],
     w: u32,
     h: u32,
     quality: u8,
+    opaque: bool,
 ) -> Result<Vec<u8>, String> {
     match fmt {
-        ImageFormat::Jpeg => encode_jpeg(&mut buffer, w, h, quality),
-        _ => encode_rgba_frame(fmt, &mut buffer, w, h, quality, &mut Vec::new()),
+        ImageFormat::Jpeg if opaque => encode_jpeg_rgba(buffer, w, h, quality),
+        ImageFormat::Jpeg => encode_jpeg(buffer, w, h, quality),
+        _ => encode_rgba_frame(fmt, buffer, w, h, quality, &mut Vec::new()),
     }
 }
 
@@ -2689,7 +2916,7 @@ impl SceneRasterizer {
                 return Err("encoded size limit requires PNG or JPEG".to_string());
             }
             let store = self.store.borrow();
-            let (buffer, w, h, stats) = {
+            let (mut buffer, w, h, stats) = {
                 let _sp = tracing::info_span!("wasm.rasterize.replay").entered();
                 let buffer = std::mem::take(&mut *self.scratch.borrow_mut());
                 replay_to_rgba_with(scene, &store, &mut self.renderer.borrow_mut(), buffer)?
@@ -2710,9 +2937,7 @@ impl SceneRasterizer {
                                 dirty = Some(changed_rows(&f.buf, &buffer, w));
                             }
                             let prev = std::mem::replace(&mut f.buf, buffer);
-                            if matches!(fmt, ImageFormat::Jpeg) {
-                                *self.scratch.borrow_mut() = prev;
-                            }
+                            *self.scratch.borrow_mut() = prev;
                             f.w = w;
                             f.h = h;
                             f.opaque = stats.opaque;
@@ -2753,7 +2978,11 @@ impl SceneRasterizer {
                         }
                     }
                     let _sp = tracing::info_span!("wasm.rasterize.encode", format).entered();
-                    let bytes = encode_rgba_frame_owned(fmt, buffer, w, h, quality)?;
+                    let bytes =
+                        encode_rgba_frame_owned(fmt, &mut buffer, w, h, quality, stats.opaque)?;
+                    if (w as usize) * (h as usize) <= MAX_RETAINED_PIXELS {
+                        *self.scratch.borrow_mut() = buffer;
+                    }
                     match encoded_limit {
                         Some(limit) if bytes.len() > limit => {
                             Err(encoded_limit_error(w as u16, h as u16, bytes.len(), limit))
@@ -3326,15 +3555,16 @@ mod tests {
         quality: u8,
     ) -> Vec<u8> {
         let store = raster.store.borrow();
-        let (buffer, width, height, _) =
+        let (mut buffer, width, height, stats) =
             replay_to_rgba_with(scene, &store, &mut None, Vec::new()).unwrap();
         drop(store);
         encode_rgba_frame_owned(
             crate::paint::screenshot::ImageFormat::from_str(format),
-            buffer,
+            &mut buffer,
             width,
             height,
             quality,
+            stats.opaque,
         )
         .unwrap()
     }
@@ -4675,6 +4905,21 @@ mod tests {
             assert_eq!(fast.depth, ref_scan.depth);
             assert_eq!(fast.unbalanced, ref_scan.unbalanced);
             assert_eq!(fast.opaque_background, ref_scan.opaque_background);
+
+            let header = scene_decode::parse_header(scene).unwrap();
+            let flags = scene_decode::peek_scene_meta(scene, &header)
+                .expect("v19 scene should emit TAG_SCENE_META");
+            use crate::paint::scene_record::{
+                SCENE_FLAG_HAS_FILTER, SCENE_FLAG_HAS_NON_SOURCE_OVER, SCENE_FLAG_OPAQUE_BG,
+                SCENE_FLAG_UNBALANCED,
+            };
+            assert_eq!(flags & SCENE_FLAG_HAS_FILTER != 0, fast.has_filter);
+            assert_eq!(
+                flags & SCENE_FLAG_HAS_NON_SOURCE_OVER != 0,
+                fast.non_source_over
+            );
+            assert_eq!(flags & SCENE_FLAG_UNBALANCED != 0, fast.unbalanced);
+            assert_eq!(flags & SCENE_FLAG_OPAQUE_BG != 0, fast.opaque_background);
         }
     }
 
@@ -5673,5 +5918,530 @@ mod tests {
             max_diff_frac,
             diff
         );
+    }
+
+    #[test]
+    fn glyph_mask_cache_is_deterministic_across_frames_and_fallbacks() {
+        let font = test_font();
+        let draw_run = |scene: &mut anyrender_vello_cpu::VelloCpuScenePainter,
+                        transform: Affine,
+                        color: Color| {
+            let glyphs = [
+                AnyGlyph {
+                    id: 0x2C,
+                    x: 8.0,
+                    y: 40.0,
+                },
+                AnyGlyph {
+                    id: 0x03,
+                    x: 24.0,
+                    y: 40.0,
+                },
+                AnyGlyph {
+                    id: 0x2C,
+                    x: 36.0,
+                    y: 40.0,
+                },
+                AnyGlyph {
+                    id: 0x2D,
+                    x: 60.0,
+                    y: 40.0,
+                },
+                // Straddles right edge and fully offscreen glyph.
+                AnyGlyph {
+                    id: 0x2C,
+                    x: (W as f32) - 4.0,
+                    y: 40.0,
+                },
+                AnyGlyph {
+                    id: 0x2D,
+                    x: (W as f32) + 80.0,
+                    y: 40.0,
+                },
+            ];
+            scene.draw_glyphs(
+                &font,
+                28.0,
+                true,
+                &[],
+                Vec2::ZERO,
+                Fill::NonZero,
+                color,
+                1.0,
+                transform,
+                None,
+                glyphs.iter().copied(),
+                AntiAliasing::Enabled,
+            );
+        };
+        let mut renderer = VelloCpuImageRenderer::new(W, H);
+        let mut frame1 = vec![0u8; (W as usize) * (H as usize) * 4];
+        let mut frame2 = vec![0u8; (W as usize) * (H as usize) * 4];
+        renderer.render(
+            |s| draw_run(s, Affine::IDENTITY, Color::from_rgba8(10, 20, 30, 255)),
+            &mut frame1,
+        );
+        renderer.reset();
+        renderer.render(
+            |s| draw_run(s, Affine::IDENTITY, Color::from_rgba8(10, 20, 30, 255)),
+            &mut frame2,
+        );
+        assert_eq!(
+            frame1, frame2,
+            "warm glyph mask cache must match cold frame bit-for-bit"
+        );
+        assert!(
+            frame1.chunks_exact(4).any(|px| px[3] > 0),
+            "glyphs must produce ink"
+        );
+
+        // Differential check: non-uniform scale bypasses GlyphMaskCache and uses
+        // glifo directly; pixels must match the cached upright render closely.
+        let mut uncached = vec![0u8; (W as usize) * (H as usize) * 4];
+        renderer.reset();
+        renderer.render(
+            |s| {
+                draw_run(
+                    s,
+                    Affine::scale_non_uniform(1.0, 1.00001),
+                    Color::from_rgba8(10, 20, 30, 255),
+                )
+            },
+            &mut uncached,
+        );
+        assert_buffers_close(&frame1, &uncached, 0.001);
+
+        // Negative control: rotated run bypasses cache and renders ink without
+        // affecting cached upright glyphs.
+        let mut rotated = vec![0u8; (W as usize) * (H as usize) * 4];
+        renderer.reset();
+        renderer.render(
+            |s| draw_run(s, Affine::rotate(0.25), Color::from_rgba8(200, 30, 40, 255)),
+            &mut rotated,
+        );
+        assert!(
+            rotated.chunks_exact(4).any(|px| px[0] > 100),
+            "rotated fallback must render"
+        );
+    }
+
+    #[test]
+    fn axis_aligned_linear_gradients_match_direct_endpoints_and_transparency() {
+        use peniko::{ColorStop, Extend, Gradient};
+        let (w, h) = (64u32, 64u32);
+        let mut renderer = VelloCpuImageRenderer::new(w, h);
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+
+        for extend in [Extend::Pad, Extend::Repeat, Extend::Reflect] {
+            // Vertical opaque gradient from red (y=16) to blue (y=48).
+            let mut vgrad = Gradient::new_linear((0.0, 16.0), (0.0, 48.0)).with_extend(extend);
+            vgrad.stops = peniko::ColorStops::from(
+                &[
+                    ColorStop {
+                        offset: 0.0,
+                        color: Color::from_rgba8(255, 0, 0, 255).into(),
+                    },
+                    ColorStop {
+                        offset: 1.0,
+                        color: Color::from_rgba8(0, 0, 255, 255).into(),
+                    },
+                ][..],
+            );
+            renderer.reset();
+            renderer.render(
+                |s| {
+                    s.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        &vgrad,
+                        None,
+                        &Rect::new(0.0, 0.0, 64.0, 64.0),
+                        AntiAliasing::Enabled,
+                    );
+                },
+                &mut buf,
+            );
+            // At y=16, every column must share the same pixel (pure vertical).
+            let row16 = &buf[(16 * w * 4) as usize..(17 * w * 4) as usize];
+            for px in row16.chunks_exact(4) {
+                assert_eq!(
+                    px,
+                    &row16[..4],
+                    "vertical gradient must be uniform across x ({extend:?})"
+                );
+            }
+            if extend == Extend::Pad {
+                assert_eq!(&buf[0..4], &[255, 0, 0, 255]);
+                assert_eq!(
+                    &buf[((63 * w) * 4) as usize..((63 * w) * 4 + 4) as usize],
+                    &[0, 0, 255, 255]
+                );
+            }
+
+            // Horizontal semi-transparent gradient over green background.
+            let mut hgrad = Gradient::new_linear((16.0, 0.0), (48.0, 0.0)).with_extend(extend);
+            hgrad.stops = peniko::ColorStops::from(
+                &[
+                    ColorStop {
+                        offset: 0.0,
+                        color: Color::from_rgba8(255, 0, 0, 0).into(),
+                    },
+                    ColorStop {
+                        offset: 1.0,
+                        color: Color::from_rgba8(255, 0, 0, 128).into(),
+                    },
+                ][..],
+            );
+            renderer.reset();
+            renderer.render(
+                |s| {
+                    s.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        Color::from_rgba8(0, 200, 0, 255),
+                        None,
+                        &Rect::new(0.0, 0.0, 64.0, 64.0),
+                        AntiAliasing::Enabled,
+                    );
+                    s.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        &hgrad,
+                        None,
+                        &Rect::new(0.0, 0.0, 64.0, 64.0),
+                        AntiAliasing::Enabled,
+                    );
+                },
+                &mut buf,
+            );
+            // Pure horizontal: every row at x=50 must share the same pixel.
+            let p0 = &buf[(50 * 4) as usize..(50 * 4 + 4) as usize];
+            for y in 1..h {
+                let py = &buf[((y * w + 50) * 4) as usize..((y * w + 50) * 4 + 4) as usize];
+                assert_eq!(
+                    py, p0,
+                    "horizontal gradient must be uniform across y ({extend:?})"
+                );
+            }
+            if extend == Extend::Pad {
+                // Left pad is transparent -> green background preserved.
+                assert_eq!(&buf[0..4], &[0, 200, 0, 255]);
+                // Right pad has red blended over green.
+                assert!(p0[0] > 100 && p0[1] > 80 && p0[3] == 255);
+            }
+        }
+    }
+
+    #[test]
+    fn scratch_buffer_reuse_and_opaque_jpeg_fast_path_preserve_pixels() {
+        let raster = SceneRasterizer::new();
+
+        // 1. Opaque red 64x64 scene.
+        let mut s1 = RecordingScene::for_replay();
+        s1.set_viewport(64, 64, 0, 0);
+        s1.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(220, 20, 20, 255),
+            None,
+            &Rect::new(0.0, 0.0, 64.0, 64.0),
+            AntiAliasing::Enabled,
+        );
+        let f1 = s1.finish_framed();
+        let j1 = raster.rasterize(&f1, "jpeg", 80, false);
+        assert!(!j1.is_empty());
+
+        // 2. Smaller opaque green 32x32 scene reuses scratch without leaking red pixels.
+        let mut s2 = RecordingScene::for_replay();
+        s2.set_viewport(32, 32, 0, 0);
+        s2.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(20, 220, 20, 255),
+            None,
+            &Rect::new(0.0, 0.0, 32.0, 32.0),
+            AntiAliasing::Enabled,
+        );
+        let f2 = s2.finish_framed();
+        let r2 = raster.rasterize(&f2, "rgba", 80, false);
+        assert_eq!(r2.len(), 8 + 32 * 32 * 4);
+        for px in r2[8..].chunks_exact(4) {
+            assert_eq!(px, &[20, 220, 20, 255]);
+        }
+
+        // 3. Negative control: transparent scene with semi-transparent blue must still
+        // composite over white identically to explicit encode_jpeg.
+        let mut s3 = RecordingScene::for_replay();
+        s3.set_viewport(64, 64, 0, 0);
+        s3.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(0, 0, 200, 128),
+            None,
+            &Rect::new(16.0, 16.0, 48.0, 48.0),
+            AntiAliasing::Enabled,
+        );
+        let f3 = s3.finish_framed();
+        let j3 = raster.rasterize(&f3, "jpeg", 80, false);
+        let store = ResourceStore::default();
+        let (mut rgba3, w3, h3, stats3) = replay_to_rgba(&f3, &store).unwrap();
+        assert!(
+            !stats3.opaque,
+            "transparent scene must not set stats.opaque"
+        );
+        let expected_j3 = encode_jpeg(&mut rgba3, w3, h3, 80).unwrap();
+        assert_eq!(j3, expected_j3, "non-opaque JPEG must composite over white");
+
+        // 4. Negative control: opaque bg followed by DestOut clears alpha, so
+        // stats.opaque must be false.
+        let mut s4 = RecordingScene::for_replay();
+        s4.set_viewport(64, 64, 0, 0);
+        s4.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(200, 100, 50, 255),
+            None,
+            &Rect::new(0.0, 0.0, 64.0, 64.0),
+            AntiAliasing::Enabled,
+        );
+        s4.push_layer(
+            Fill::NonZero,
+            BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut),
+            1.0,
+            Affine::IDENTITY,
+            &Rect::new(0.0, 0.0, 64.0, 64.0),
+            None,
+            None,
+        );
+        s4.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(0, 0, 0, 255),
+            None,
+            &Rect::new(16.0, 16.0, 48.0, 48.0),
+            AntiAliasing::Enabled,
+        );
+        s4.pop_layer();
+        let f4 = s4.finish_framed();
+        let (mut rgba4, w4, h4, stats4) = replay_to_rgba(&f4, &store).unwrap();
+        assert!(
+            !stats4.opaque,
+            "DestOut over opaque bg must not set stats.opaque"
+        );
+        let j4 = raster.rasterize(&f4, "jpeg", 80, false);
+        assert_eq!(j4, encode_jpeg(&mut rgba4, w4, h4, 80).unwrap());
+    }
+
+    #[test]
+    fn same_as_prev_after_text_run_keeps_the_pre_text_paint() {
+        let font = test_font();
+        let mut scene = RecordingScene::new();
+        scene.set_viewport(200, 100, 0, 0);
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        let blue = Color::from_rgba8(0, 0, 255, 255);
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            red,
+            None,
+            &Rect::new(0.0, 0.0, 100.0, 20.0),
+            AntiAliasing::Enabled,
+        );
+        scene.draw_glyphs(
+            &font,
+            16.0,
+            true,
+            &[],
+            Vec2::ZERO,
+            Fill::NonZero,
+            blue,
+            1.0,
+            Affine::IDENTITY,
+            None,
+            [AnyGlyph {
+                id: 0x2C,
+                x: 4.0,
+                y: 40.0,
+            }]
+            .into_iter(),
+            AntiAliasing::Enabled,
+        );
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            red,
+            None,
+            &Rect::new(0.0, 60.0, 100.0, 80.0),
+            AntiAliasing::Enabled,
+        );
+        let framed = scene.finish_framed();
+
+        #[derive(Default)]
+        struct CaptureFills {
+            fills: Vec<(u8, u8, u8, u8)>,
+        }
+        impl SceneVisitor for CaptureFills {
+            fn on_push_layer(
+                &mut self,
+                _: u8,
+                _: u8,
+                _: f32,
+                _: DecodedTransform,
+                _: &[DecodedPathEl],
+            ) {
+            }
+            fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {}
+            fn on_pop_layer(&mut self) {}
+            fn on_fill(
+                &mut self,
+                _: DecodedFillRule,
+                _: DecodedTransform,
+                _: Option<DecodedTransform>,
+                paint: DecodedPaint,
+                _: &[DecodedPathEl],
+            ) {
+                if let DecodedPaint::Solid { r, g, b, a } = paint {
+                    self.fills.push((r, g, b, a));
+                }
+            }
+            fn on_stroke(
+                &mut self,
+                _: f32,
+                _: f32,
+                _: DecodedCap,
+                _: DecodedJoin,
+                _: f32,
+                _: &[f32],
+                _: DecodedTransform,
+                _: Option<DecodedTransform>,
+                _: DecodedPaint,
+                _: &[DecodedPathEl],
+            ) {
+            }
+            fn on_glyph_run(
+                &mut self,
+                _: u32,
+                _: f32,
+                _: &[i16],
+                _: DecodedTransform,
+                _: DecodedPaint,
+                _: &[(u32, f32, f32)],
+            ) {
+            }
+        }
+        let mut cap = CaptureFills::default();
+        scene_decode::decode(&framed, &mut cap).unwrap();
+        assert_eq!(cap.fills, vec![(255, 0, 0, 255), (255, 0, 0, 255)]);
+    }
+
+    #[test]
+    fn identical_encoded_patterns_reuse_id_and_match_direct() {
+        let mut tile_scene = anyrender::Scene::new();
+        tile_scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(220, 40, 80, 255),
+            None,
+            &Rect::new(0.0, 0.0, 8.0, 8.0),
+            AntiAliasing::Enabled,
+        );
+        tile_scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(40, 180, 220, 255),
+            None,
+            &Rect::new(8.0, 8.0, 16.0, 16.0),
+            AntiAliasing::Enabled,
+        );
+        let pat = anyrender::Pattern::new(tile_scene, Rect::new(0.0, 0.0, 16.0, 16.0));
+        let draw_both = |s: &mut dyn FnMut(&anyrender::Pattern, Rect)| {
+            s(&pat, Rect::new(0.0, 0.0, 64.0, 64.0));
+            s(&pat, Rect::new(64.0, 0.0, 128.0, 64.0));
+        };
+
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(128, 64, 0, 0);
+        draw_both(&mut |p, r| {
+            rec.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                anyrender::PaintRef::Pattern(p),
+                None,
+                &r,
+                AntiAliasing::Enabled,
+            );
+        });
+        let framed = rec.finish_framed();
+
+        let mut direct = vec![0u8; 128 * 64 * 4];
+        VelloCpuImageRenderer::new(128, 64).render(
+            |scene| {
+                draw_both(&mut |p, r| {
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        anyrender::PaintRef::Pattern(p),
+                        None,
+                        &r,
+                        AntiAliasing::Enabled,
+                    );
+                });
+            },
+            &mut direct,
+        );
+
+        let store = ResourceStore::default();
+        let (replayed, _, _, _) = replay_to_rgba(&framed, &store).unwrap();
+        assert_eq!(
+            replayed, direct,
+            "replayed pattern must match direct render"
+        );
+        assert_eq!(
+            store.patterns.borrow().len(),
+            1,
+            "identical pattern fills must share one cached Pattern id"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_pattern_is_bounded_without_stack_overflow() {
+        use crate::paint::scene_record::{
+            HEADER_MAGIC, HEADER_SIZE, PAINT_PATTERN, PATH_PREC_RECT_F32, TAG_FILL,
+            TXFORM_IDENTITY, WIRE_VERSION,
+        };
+        // Construct 250 levels of nested PAINT_PATTERN fills.
+        let mut inner = Vec::new();
+        for _ in 0..250 {
+            let mut next = Vec::with_capacity(inner.len() + 48);
+            next.push(TAG_FILL);
+            next.push(0); // NonZero
+            next.push(TXFORM_IDENTITY);
+            next.push(0); // no brush_transform
+            next.push(PAINT_PATTERN);
+            for f in [0.0f32, 0.0, 16.0, 16.0] {
+                next.extend_from_slice(&f.to_le_bytes());
+            }
+            next.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+            next.extend_from_slice(&inner);
+            next.push(PATH_PREC_RECT_F32);
+            for f in [0.0f32, 0.0, 16.0, 16.0] {
+                next.extend_from_slice(&f.to_le_bytes());
+            }
+            inner = next;
+        }
+        let mut framed = vec![0u8; HEADER_SIZE];
+        framed[0..4].copy_from_slice(&HEADER_MAGIC);
+        framed[4..8].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+        framed[8..12].copy_from_slice(&16u32.to_le_bytes());
+        framed[12..16].copy_from_slice(&16u32.to_le_bytes());
+        framed[24..28].copy_from_slice(&1u32.to_le_bytes());
+        let res_off = (HEADER_SIZE + inner.len()) as u32;
+        framed[28..32].copy_from_slice(&res_off.to_le_bytes());
+        framed.extend_from_slice(&inner);
+        framed.extend_from_slice(&0u32.to_le_bytes()); // 0 resources
+
+        let raster = SceneRasterizer::new();
+        let out = raster.rasterize(&framed, "rgba", 80, false);
+        assert_eq!(out.len(), 8 + 16 * 16 * 4);
     }
 }

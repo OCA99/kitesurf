@@ -14,13 +14,14 @@ use kurbo::Point;
 use crate::paint::scene_record::{
     FILTER_COLOR_MATRIX, FILTER_DROP_SHADOW, FILTER_GAUSSIAN_BLUR, FONT_METADATA_BYTES,
     FONT_METADATA_HASH_BYTES, GLYPH_TEXT_RANGE_BYTES, HEADER_MAGIC, HEADER_SIZE, PAINT_GRADIENT,
-    PAINT_IMAGE, PAINT_SOLID, PATH_CLOSE, PATH_CURVE, PATH_END_TAG, PATH_LINE, PATH_MOVE,
-    PATH_PREC_F32, PATH_PREC_Q3, PATH_QUAD, Q3_PIXELS_PER_UNIT, RES_KIND_FONT_METADATA,
-    RES_KIND_GLYPH_OUTLINE, RES_KIND_IMAGE, TAG_BACKDROP_FILTER, TAG_BOX_SHADOW, TAG_FILL,
-    TAG_GLYPH_RUN, TAG_GLYPH_TEXT, TAG_LAYER_FILTER, TAG_PART, SCENE_RESOURCE_COUNT_BYTES,
-    TAG_POP_LAYER, TAG_ALIASED, TAG_RECT_CLIP, TAG_PUSH_CLIP_LAYER, TAG_PUSH_LAYER,
-    TAG_PUSH_MASK_LAYER, TAG_STROKE, TAG_TEXT_RUN, TXFORM_FULL, TXFORM_IDENTITY,
-    TXFORM_SAME_AS_PREV, WIRE_VERSION,
+    PAINT_IMAGE, PAINT_PATTERN, PAINT_SAME_AS_PREV, PAINT_SOLID, PATH_CLOSE, PATH_CURVE,
+    PATH_END_TAG, PATH_LINE, PATH_MOVE, PATH_PREC_F32, PATH_PREC_Q3, PATH_PREC_RECT_F32,
+    PATH_PREC_RECT_Q3, PATH_QUAD, Q3_PIXELS_PER_UNIT, RES_KIND_FONT_METADATA,
+    RES_KIND_GLYPH_OUTLINE, RES_KIND_IMAGE, SCENE_RESOURCE_COUNT_BYTES, TAG_ALIASED,
+    TAG_BACKDROP_FILTER, TAG_BOX_SHADOW, TAG_FILL, TAG_GLYPH_RUN, TAG_GLYPH_RUN_COMPACT,
+    TAG_GLYPH_TEXT, TAG_LAYER_FILTER, TAG_PART, TAG_POP_LAYER, TAG_PUSH_CLIP_LAYER, TAG_PUSH_LAYER,
+    TAG_PUSH_MASK_LAYER, TAG_RECT_CLIP, TAG_SCENE_META, TAG_STROKE, TAG_TEXT_RUN, TXFORM_FULL,
+    TXFORM_IDENTITY, TXFORM_SAME_AS_PREV, TXFORM_TRANSLATE_F32, TXFORM_TRANSLATE_Q3, WIRE_VERSION,
 };
 
 /// Error returned when a KSC0 scene stream cannot be decoded.
@@ -191,6 +192,7 @@ pub enum DecodedPaint {
     Solid { r: u8, g: u8, b: u8, a: u8 },
     Gradient(DecodedGradient),
     Image { content_hash: u64 },
+    Pattern { tile: [f32; 4], ops: Vec<u8> },
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -447,6 +449,11 @@ pub trait SceneVisitor {
         clip_path: &[DecodedPathEl],
     );
     fn on_push_clip_layer(&mut self, transform: DecodedTransform, clip_path: &[DecodedPathEl]);
+    /// Axis-aligned rectangle clip fast path. Default materializes the 5-element path.
+    fn on_push_clip_rect(&mut self, transform: DecodedTransform, rect: [f32; 4]) {
+        let els = rect_to_path_els(rect);
+        self.on_push_clip_layer(transform, &els);
+    }
     fn on_pop_layer(&mut self);
     fn on_fill(
         &mut self,
@@ -456,6 +463,18 @@ pub trait SceneVisitor {
         paint: DecodedPaint,
         path: &[DecodedPathEl],
     );
+    /// Axis-aligned rectangle fill fast path. Default materializes the 5-element path.
+    fn on_fill_rect(
+        &mut self,
+        fill_rule: DecodedFillRule,
+        transform: DecodedTransform,
+        brush_transform: Option<DecodedTransform>,
+        paint: DecodedPaint,
+        rect: [f32; 4],
+    ) {
+        let els = rect_to_path_els(rect);
+        self.on_fill(fill_rule, transform, brush_transform, paint, &els);
+    }
     #[allow(
         clippy::too_many_arguments,
         reason = "KSC0 Stroke fields stay separate and ordered in this visitor callback."
@@ -600,6 +619,9 @@ fn parse_resource_table(
         buf: bytes,
         pos: off,
         last_transform: None,
+        last_paint: None,
+        #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+        last_paint_opaque: None,
     };
     let count = cur.read_u32()? as usize;
     for _ in 0..count {
@@ -714,6 +736,35 @@ fn read_layer_filter(
     Ok(())
 }
 
+#[inline]
+fn rect_to_path_els(r: [f32; 4]) -> [DecodedPathEl; 5] {
+    [
+        DecodedPathEl::Move { x: r[0], y: r[1] },
+        DecodedPathEl::Line { x: r[2], y: r[1] },
+        DecodedPathEl::Line { x: r[2], y: r[3] },
+        DecodedPathEl::Line { x: r[0], y: r[3] },
+        DecodedPathEl::Close,
+    ]
+}
+
+/// Reads the leading `TAG_SCENE_META` flags word if present at the start of the op stream.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+pub(crate) fn peek_scene_meta(bytes: &[u8], header: &SceneHeader) -> Option<u32> {
+    let op_stream_end = if header.resource_offset != 0 {
+        header.resource_offset as usize
+    } else {
+        bytes.len()
+    };
+    if op_stream_end > bytes.len() || op_stream_end < HEADER_SIZE + 5 {
+        return None;
+    }
+    if bytes[HEADER_SIZE] == TAG_SCENE_META {
+        Some(u32_le(&bytes[HEADER_SIZE + 1..HEADER_SIZE + 5]))
+    } else {
+        None
+    }
+}
+
 pub fn decode<V: SceneVisitor>(bytes: &[u8], visitor: &mut V) -> Result<SceneHeader, DecodeError> {
     let header = parse_header(bytes)?;
     let op_stream_end = if header.resource_offset != 0 {
@@ -733,10 +784,31 @@ pub fn decode<V: SceneVisitor>(bytes: &[u8], visitor: &mut V) -> Result<SceneHea
             needed: op_stream_end - bytes.len(),
         });
     }
+    decode_op_stream(&bytes[..op_stream_end], HEADER_SIZE, visitor)?;
+    Ok(header)
+}
+
+/// Decodes a raw op stream slice (such as an embedded `DecodedPaint::Pattern` sub-scene).
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+pub(crate) fn decode_sub_ops<V: SceneVisitor>(
+    ops: &[u8],
+    visitor: &mut V,
+) -> Result<(), DecodeError> {
+    decode_op_stream(ops, 0, visitor)
+}
+
+fn decode_op_stream<V: SceneVisitor>(
+    buf: &[u8],
+    start_pos: usize,
+    visitor: &mut V,
+) -> Result<(), DecodeError> {
     let mut cur = Cursor {
-        buf: &bytes[..op_stream_end],
-        pos: HEADER_SIZE,
+        buf,
+        pos: start_pos,
         last_transform: None,
+        last_paint: None,
+        #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+        last_paint_opaque: None,
     };
     let mut path_scratch: Vec<DecodedPathEl> = Vec::with_capacity(64);
     let mut glyph_scratch: Vec<(u32, f32, f32)> = Vec::with_capacity(64);
@@ -750,6 +822,9 @@ pub fn decode<V: SceneVisitor>(bytes: &[u8], visitor: &mut V) -> Result<SceneHea
         let op_start = cur.pos;
         let tag = cur.read_u8()?;
         match tag {
+            TAG_SCENE_META => {
+                let _ = cur.read_u32()?;
+            }
             TAG_PUSH_LAYER => {
                 let blend = cur.read_u16()?;
                 let alpha = cur.read_f32()?;
@@ -767,8 +842,11 @@ pub fn decode<V: SceneVisitor>(bytes: &[u8], visitor: &mut V) -> Result<SceneHea
             TAG_PUSH_CLIP_LAYER => {
                 let t = cur.read_transform()?;
                 path_scratch.clear();
-                cur.read_path(&mut path_scratch)?;
-                visitor.on_push_clip_layer(t, &path_scratch);
+                if let Some(rect) = cur.read_path_or_rect(&mut path_scratch)? {
+                    visitor.on_push_clip_rect(t, rect);
+                } else {
+                    visitor.on_push_clip_layer(t, &path_scratch);
+                }
             }
             TAG_POP_LAYER => visitor.on_pop_layer(),
             TAG_FILL => {
@@ -780,8 +858,11 @@ pub fn decode<V: SceneVisitor>(bytes: &[u8], visitor: &mut V) -> Result<SceneHea
                 let bt = cur.read_brush_transform()?;
                 let paint = cur.read_paint()?;
                 path_scratch.clear();
-                cur.read_path(&mut path_scratch)?;
-                visitor.on_fill(rule, t, bt, paint, &path_scratch);
+                if let Some(rect) = cur.read_path_or_rect(&mut path_scratch)? {
+                    visitor.on_fill_rect(rule, t, bt, paint, rect);
+                } else {
+                    visitor.on_fill(rule, t, bt, paint, &path_scratch);
+                }
             }
             TAG_STROKE => {
                 let width = cur.read_f32()?;
@@ -840,6 +921,29 @@ pub fn decode<V: SceneVisitor>(bytes: &[u8], visitor: &mut V) -> Result<SceneHea
                     let id = cur.read_u32()?;
                     let x = cur.read_f32()?;
                     let y = cur.read_f32()?;
+                    glyph_scratch.push((id, x, y));
+                }
+                visitor.on_glyph_run(font_id, size, &coord_scratch, t, paint, &glyph_scratch);
+            }
+            TAG_GLYPH_RUN_COMPACT => {
+                let font_id = cur.read_u32()?;
+                let size = cur.read_f32()?;
+                let coord_len = cur.read_u16()? as usize;
+                coord_scratch.clear();
+                coord_scratch.reserve(coord_len);
+                for _ in 0..coord_len {
+                    coord_scratch.push(cur.read_i16()?);
+                }
+                let t = cur.read_transform()?;
+                let paint = cur.read_paint()?;
+                let y = cur.read_f32()?;
+                let n = cur.read_u32()? as usize;
+                cur.need(n.saturating_mul(6))?;
+                glyph_scratch.clear();
+                glyph_scratch.reserve(n);
+                for _ in 0..n {
+                    let id = cur.read_u16()? as u32;
+                    let x = cur.read_f32()?;
                     glyph_scratch.push((id, x, y));
                 }
                 visitor.on_glyph_run(font_id, size, &coord_scratch, t, paint, &glyph_scratch);
@@ -999,15 +1103,23 @@ pub fn decode<V: SceneVisitor>(bytes: &[u8], visitor: &mut V) -> Result<SceneHea
                 });
             }
         }
-        visitor.on_op_bytes(tag, cur.pos - op_start);
+        let stat_tag = if tag == TAG_GLYPH_RUN_COMPACT {
+            TAG_GLYPH_RUN
+        } else {
+            tag
+        };
+        visitor.on_op_bytes(stat_tag, cur.pos - op_start);
     }
-    Ok(header)
+    Ok(())
 }
 
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
     last_transform: Option<[f32; 6]>,
+    last_paint: Option<DecodedPaint>,
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    last_paint_opaque: Option<bool>,
 }
 
 impl<'a> Cursor<'a> {
@@ -1113,6 +1225,22 @@ impl<'a> Cursor<'a> {
                 self.last_transform = Some(c);
                 Ok(DecodedTransform(c))
             }
+            TXFORM_TRANSLATE_Q3 => {
+                self.need(4)?;
+                let s = &self.buf[self.pos..self.pos + 4];
+                self.pos += 4;
+                let c = [1.0, 0.0, 0.0, 1.0, q3_le(&s[0..2]), q3_le(&s[2..4])];
+                self.last_transform = Some(c);
+                Ok(DecodedTransform(c))
+            }
+            TXFORM_TRANSLATE_F32 => {
+                self.need(8)?;
+                let s = &self.buf[self.pos..self.pos + 8];
+                self.pos += 8;
+                let c = [1.0, 0.0, 0.0, 1.0, f32_le(&s[0..4]), f32_le(&s[4..8])];
+                self.last_transform = Some(c);
+                Ok(DecodedTransform(c))
+            }
             _ => Err(DecodeError::UnknownPathTag {
                 offset: self.pos - 1,
                 tag: flag,
@@ -1146,17 +1274,23 @@ impl<'a> Cursor<'a> {
     #[inline]
     fn read_paint(&mut self) -> Result<DecodedPaint, DecodeError> {
         let tag = self.read_u8()?;
-        match tag {
+        let paint = match tag {
+            PAINT_SAME_AS_PREV => {
+                return self.last_paint.clone().ok_or(DecodeError::UnknownPaintTag {
+                    offset: self.pos - 1,
+                    tag,
+                });
+            }
             PAINT_SOLID => {
                 self.need(4)?;
                 let s = &self.buf[self.pos..self.pos + 4];
                 self.pos += 4;
-                Ok(DecodedPaint::Solid {
+                DecodedPaint::Solid {
                     r: s[0],
                     g: s[1],
                     b: s[2],
                     a: s[3],
-                })
+                }
             }
             PAINT_GRADIENT => {
                 self.need(5)?;
@@ -1225,35 +1359,93 @@ impl<'a> Cursor<'a> {
                     });
                 }
                 self.pos = off;
-                Ok(DecodedPaint::Gradient(DecodedGradient {
+                DecodedPaint::Gradient(DecodedGradient {
                     kind,
                     extend,
                     interpolation_cs,
                     hue_direction,
                     interpolation_alpha_space,
                     stops,
-                }))
+                })
             }
             PAINT_IMAGE => {
                 let content_hash = self.read_u64()?;
-                Ok(DecodedPaint::Image { content_hash })
+                DecodedPaint::Image { content_hash }
             }
-            _ => Err(DecodeError::UnknownPaintTag {
-                offset: self.pos - 1,
-                tag,
-            }),
-        }
+            PAINT_PATTERN => {
+                self.need(20)?;
+                let s = &self.buf[self.pos..self.pos + 20];
+                self.pos += 20;
+                let tile = [
+                    f32_le(&s[0..4]),
+                    f32_le(&s[4..8]),
+                    f32_le(&s[8..12]),
+                    f32_le(&s[12..16]),
+                ];
+                let sub_len = u32_le(&s[16..20]) as usize;
+                self.need(sub_len)?;
+                let ops = self.buf[self.pos..self.pos + sub_len].to_vec();
+                self.pos += sub_len;
+                DecodedPaint::Pattern { tile, ops }
+            }
+            _ => {
+                return Err(DecodeError::UnknownPaintTag {
+                    offset: self.pos - 1,
+                    tag,
+                });
+            }
+        };
+        self.last_paint = Some(paint.clone());
+        Ok(paint)
     }
-    fn read_path(&mut self, out: &mut Vec<DecodedPathEl>) -> Result<(), DecodeError> {
+    #[inline]
+    fn read_path_or_rect(
+        &mut self,
+        out: &mut Vec<DecodedPathEl>,
+    ) -> Result<Option<[f32; 4]>, DecodeError> {
         let prec = self.read_u8()?;
         match prec {
-            PATH_PREC_Q3 => self.read_path_q3(out),
-            PATH_PREC_F32 => self.read_path_f32(out),
+            PATH_PREC_Q3 => {
+                self.read_path_q3(out)?;
+                Ok(None)
+            }
+            PATH_PREC_F32 => {
+                self.read_path_f32(out)?;
+                Ok(None)
+            }
+            PATH_PREC_RECT_Q3 => {
+                self.need(8)?;
+                let s = &self.buf[self.pos..self.pos + 8];
+                self.pos += 8;
+                Ok(Some([
+                    q3_le(&s[0..2]),
+                    q3_le(&s[2..4]),
+                    q3_le(&s[4..6]),
+                    q3_le(&s[6..8]),
+                ]))
+            }
+            PATH_PREC_RECT_F32 => {
+                self.need(16)?;
+                let s = &self.buf[self.pos..self.pos + 16];
+                self.pos += 16;
+                Ok(Some([
+                    f32_le(&s[0..4]),
+                    f32_le(&s[4..8]),
+                    f32_le(&s[8..12]),
+                    f32_le(&s[12..16]),
+                ]))
+            }
             _ => Err(DecodeError::UnknownPathTag {
                 offset: self.pos - 1,
                 tag: prec,
             }),
         }
+    }
+    fn read_path(&mut self, out: &mut Vec<DecodedPathEl>) -> Result<(), DecodeError> {
+        if let Some(rect) = self.read_path_or_rect(out)? {
+            out.extend_from_slice(&rect_to_path_els(rect));
+        }
+        Ok(())
     }
     fn read_path_q3(&mut self, out: &mut Vec<DecodedPathEl>) -> Result<(), DecodeError> {
         loop {
@@ -1386,12 +1578,18 @@ impl<'a> Cursor<'a> {
     #[inline]
     fn skip_paint(&mut self) -> Result<bool, DecodeError> {
         let tag = self.read_u8()?;
-        match tag {
+        let opaque = match tag {
+            PAINT_SAME_AS_PREV => {
+                return self.last_paint_opaque.ok_or(DecodeError::UnknownPaintTag {
+                    offset: self.pos - 1,
+                    tag,
+                });
+            }
             PAINT_SOLID => {
                 self.need(4)?;
                 let a = self.buf[self.pos + 3];
                 self.pos += 4;
-                Ok(a == 255)
+                a == 255
             }
             PAINT_GRADIENT => {
                 self.need(5)?;
@@ -1409,17 +1607,27 @@ impl<'a> Cursor<'a> {
                 }
                 let stop_count = self.read_u16()? as usize;
                 self.skip(stop_count.saturating_mul(21))?;
-                Ok(false)
+                false
             }
             PAINT_IMAGE => {
                 self.skip(8)?;
-                Ok(false)
+                false
             }
-            _ => Err(DecodeError::UnknownPaintTag {
-                offset: self.pos - 1,
-                tag,
-            }),
-        }
+            PAINT_PATTERN => {
+                self.skip(16)?;
+                let sub_len = self.read_u32()? as usize;
+                self.skip(sub_len)?;
+                false
+            }
+            _ => {
+                return Err(DecodeError::UnknownPaintTag {
+                    offset: self.pos - 1,
+                    tag,
+                });
+            }
+        };
+        self.last_paint_opaque = Some(opaque);
+        Ok(opaque)
     }
     #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
     #[inline]
@@ -1428,6 +1636,8 @@ impl<'a> Cursor<'a> {
         let elem_bytes: usize = match prec {
             PATH_PREC_Q3 => 2,
             PATH_PREC_F32 => 4,
+            PATH_PREC_RECT_Q3 => return self.skip(8),
+            PATH_PREC_RECT_F32 => return self.skip(16),
             _ => {
                 return Err(DecodeError::UnknownPathTag {
                     offset: self.pos - 1,
@@ -1522,6 +1732,8 @@ where
             buf: &bytes[..op_stream_end],
             pos: HEADER_SIZE,
             last_transform: None,
+            last_paint: None,
+            last_paint_opaque: None,
         };
         let mut open_clips: Vec<Option<usize>> = Vec::new();
         let mut path_scratch: Vec<DecodedPathEl> = Vec::new();
@@ -1529,6 +1741,9 @@ where
         while cur.pos < cur.buf.len() {
             let tag = cur.read_u8()?;
             match tag {
+                TAG_SCENE_META => {
+                    cur.skip(4)?;
+                }
                 TAG_PUSH_LAYER => {
                     let blend = cur.read_u16()?;
                     cur.skip(4)?; // alpha
@@ -1603,6 +1818,16 @@ where
                     let _ = cur.skip_paint()?;
                     let n = cur.read_u32()? as usize;
                     cur.skip(n.saturating_mul(12))?;
+                }
+                TAG_GLYPH_RUN_COMPACT => {
+                    cur.skip(8)?; // font_id(4) + size(4)
+                    let coord_len = cur.read_u16()? as usize;
+                    cur.skip(coord_len * 2)?;
+                    let _ = cur.read_transform()?;
+                    let _ = cur.skip_paint()?;
+                    cur.skip(4)?; // baseline_y
+                    let n = cur.read_u32()? as usize;
+                    cur.skip(n.saturating_mul(6))?;
                 }
                 TAG_BOX_SHADOW => {
                     let _ = cur.read_transform()?;
@@ -1734,6 +1959,7 @@ impl StatsVisitor {
                 self.image_paints += 1;
                 self.distinct_image_hashes.insert(*content_hash);
             }
+            DecodedPaint::Pattern { .. } => {}
         }
     }
 }
@@ -1839,6 +2065,9 @@ impl SceneVisitor for StatsVisitor {
         self.box_shadow += 1;
     }
     fn on_op_bytes(&mut self, tag: u8, bytes: usize) {
+        if tag == TAG_SCENE_META {
+            return;
+        }
         let i = (tag as usize) & 0x0f;
         self.bytes_by_tag[i] = self.bytes_by_tag[i].saturating_add(bytes as u64);
         self.count_by_tag[i] = self.count_by_tag[i].saturating_add(1);
@@ -1867,6 +2096,8 @@ mod tests {
             buf: &[],
             pos: usize::MAX,
             last_transform: None,
+            last_paint: None,
+            last_paint_opaque: None,
         };
 
         assert_eq!(
