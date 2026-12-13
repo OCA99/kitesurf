@@ -28,11 +28,21 @@ import {
   startupPixelFree,
 } from "./startup-probe.ts";
 import {
+  CJK_FONT_PATH,
+  CJK_REGION_FILES,
   CJK_REGION_SCANS,
   CJK_SCAN,
+  CJK_SHAPING_PATH,
   EMOJI_BMP_SCAN,
+  EMOJI_FONT_PATH,
+  EMOJI_SHAPING_PATH,
   MATH_EXCLUSIVE,
+  MATH_FONT_PATH,
+  MONO_FONT_PATH,
+  SCRIPT_FONT_FILES,
   SCRIPT_RANGES,
+  shapingFontPath,
+  SYMBOL_FONT_PATHS,
   SYMBOLS2_EXCLUSIVE,
   SYMBOL_SCAN,
 } from "./source-scan.ts";
@@ -101,8 +111,6 @@ function uaFacePaths(wantSerif: boolean): string[] {
   );
 }
 
-const MONO_FONT_PATH = "/fonts/NotoSansMono.ttf";
-
 const EMPTY_FACE = new Uint8Array(0);
 
 function registerUaFaces(faces: Uint8Array[], mono: Uint8Array): boolean {
@@ -132,18 +140,6 @@ function registerUaFaces(faces: Uint8Array[], mono: Uint8Array): boolean {
   return ok;
 }
 
-const SYMBOL_FONT_PATHS = ["/fonts/NotoSansSymbols.ttf", "/fonts/NotoSansSymbols2.ttf"];
-
-const MATH_FONT_PATH = "/fonts/NotoSansMath.ttf";
-
-const EMOJI_FONT_PATH = "/fonts/noto-color-emoji.woff2";
-
-const CJK_FONT_PATH = "/fonts/NotoSansCJKsc-Regular.woff2";
-
-const EMOJI_SHAPING_PATH = "/fonts/noto-color-emoji.shaping.otf";
-
-const CJK_SHAPING_PATH = "/fonts/NotoSansCJKsc-Regular.shaping.otf";
-
 let cjkPending: Promise<void> | null = null;
 
 interface CjkRegionFont {
@@ -152,10 +148,6 @@ interface CjkRegionFont {
   shapingPath: string;
   range?: RegExp;
 }
-const CJK_REGION_FILES: Record<string, string> = {
-  JP: "NotoSansCJKjp-Regular",
-  TC: "NotoSansCJKtc-Regular",
-};
 const CJK_REGION_FONTS: CjkRegionFont[] = CJK_REGION_SCANS.map(({ region, range }) => {
   const file = CJK_REGION_FILES[region];
   if (!file) throw new Error(`[kitesurf-fonts] no face file for CJK region ${region}`);
@@ -289,29 +281,6 @@ interface ScriptFont {
   path: string;
   range: RegExp;
 }
-const SCRIPT_FONT_FILES: Record<string, string> = {
-  // Noto Sans for the Latin codepoints a profile's UA faces lack; only when the profile asks.
-  Latn: "NotoSans.ttf",
-  Arab: "NotoSansArabic.ttf",
-  Hebr: "NotoSansHebrew.ttf",
-  Deva: "NotoSansDevanagari.ttf",
-  Thai: "NotoSansThai.ttf",
-  Beng: "NotoSansBengali.ttf",
-  Taml: "NotoSansTamil.ttf",
-  Ethi: "NotoSansEthiopic.ttf",
-  Guru: "NotoSansGurmukhi.ttf",
-  Gujr: "NotoSansGujarati.ttf",
-  Knda: "NotoSansKannada.ttf",
-  Mlym: "NotoSansMalayalam.ttf",
-  Telu: "NotoSansTelugu.ttf",
-  Sinh: "NotoSansSinhala.ttf",
-  Mymr: "NotoSansMyanmar.ttf",
-  Khmr: "NotoSansKhmer.ttf",
-  Laoo: "NotoSansLao.ttf",
-  Geor: "NotoSansGeorgian.ttf",
-  Armn: "NotoSansArmenian.ttf",
-  Hang: "NotoSansKR.ttf",
-};
 const SCRIPT_FONTS: ScriptFont[] = SCRIPT_RANGES.map(({ tag, range }) => {
   const file = SCRIPT_FONT_FILES[tag];
   if (!file) throw new Error(`[kitesurf-fonts] no face file for script ${tag}`);
@@ -362,7 +331,7 @@ async function fetchBytes(path: string): Promise<Uint8Array> {
 }
 
 function shapingVariant(path: string): string {
-  return path.replace(/\.ttf$/, ".shaping.otf");
+  return shapingFontPath(path);
 }
 
 interface FetchedFace {

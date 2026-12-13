@@ -136,6 +136,10 @@ export function assetCacheRetainedBytes(): number {
   return assetCacheBytes;
 }
 
+export function getCachedAssetByteLength(path: string): number | undefined {
+  return assetCache.get(path)?.byteLength;
+}
+
 export function getCachedAssetBuffer(path: string): ArrayBuffer | undefined {
   const bytes = assetCache.get(path);
   if (!bytes) return undefined;

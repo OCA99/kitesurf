@@ -215,15 +215,7 @@ function loadFontLoader(
       startupInlinedFonts: {},
       startupPixelFree: !lazy,
     }),
-    "./source-scan.ts": dependency({
-      CJK_REGION_SCANS: sourceScan.CJK_REGION_SCANS,
-      CJK_SCAN: sourceScan.CJK_SCAN,
-      EMOJI_BMP_SCAN: sourceScan.EMOJI_BMP_SCAN,
-      SCRIPT_RANGES: sourceScan.SCRIPT_RANGES,
-      SYMBOL_SCAN: sourceScan.SYMBOL_SCAN,
-      SYMBOLS2_EXCLUSIVE: sourceScan.SYMBOLS2_EXCLUSIVE,
-      MATH_EXCLUSIVE: sourceScan.MATH_EXCLUSIVE,
-    }),
+    "./source-scan.ts": dependency(sourceScan),
   };
   const require = (name) => {
     if (!Object.hasOwn(modules, name)) throw new Error(`Unexpected import: ${name}`);

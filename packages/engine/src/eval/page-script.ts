@@ -10,7 +10,7 @@ import wasmGlueSource from "../../../core/pkg/kitesurf_core.glue.js";
 import coreWasmModule from "../../../core/pkg/kitesurf_core_bg.wasm";
 import { DOM_SHIM_SOURCE } from "@kitesurf/dom-shim";
 import { INTERNAL_STATE_SOURCE, PAGE_SCRIPT_SOURCE } from "@kitesurf/page-script";
-import { needsMono } from "@kitesurf/page-script/source-scan";
+import { plannedStartupFontPaths } from "@kitesurf/page-script/source-scan";
 import type { RenderPortStub } from "@kitesurf/jsrpc-types/page-renderer";
 import type { SandboxRestrictions } from "@kitesurf/script-gate";
 import type {
@@ -19,6 +19,7 @@ import type {
   PageScriptSession,
   ReceivedUpstreamParams,
   SessionOutbound,
+  SourceFontScan,
   UpstreamEventName,
 } from "@kitesurf/jsrpc-types/page-script";
 import type { PrefetchedStylesheets } from "./prefetch-stylesheets.ts";
@@ -33,7 +34,12 @@ import type {
   PackedException,
   PackedResult,
 } from "@kitesurf/jsrpc-types/shared";
-import { assetCacheRetainedBytes, getCachedAssetBuffer, type OutboundProps } from "./outbound.ts";
+import {
+  assetCacheRetainedBytes,
+  getCachedAssetBuffer,
+  getCachedAssetByteLength,
+  type OutboundProps,
+} from "./outbound.ts";
 import {
   openPageScriptRpcSession,
   type RpcSessionCallable,
@@ -191,6 +197,7 @@ export interface PageScriptStartupInput {
   pixelFree: boolean;
   fontDefer?: boolean;
   fontProfile?: FontProfile;
+  fontScan?: SourceFontScan | null;
 }
 
 function emptyWasmBytes(): ArrayBuffer {
@@ -367,6 +374,9 @@ interface GetOrCreatePageScriptOptions {
   pageIsolate?: { modules?: Record<string, string>; hostClassName?: string };
 }
 
+// Conservative per-isolate module-map cap under outbound's 8 MiB asset cache budget.
+const MAX_INLINED_FONT_BYTES = 6 * 1024 * 1024;
+
 /** Loads one PageScript worker for the supplied target generation and returns its RPC adapter. */
 export function getOrCreatePageScript({
   env,
@@ -450,30 +460,34 @@ export function getOrCreatePageScript({
   const fontImports: string[] = [];
   const fontEntries: string[] = [];
   if (!fontDefer && assetCacheRetainedBytes() > 0) {
-    // Pre-inline cached core shaping UA faces so shaping-mode loads skip JSRPC font fetches.
-    const wanted = new Set<string>();
+    // Pre-inline cached faces this page will request so PageScript skips JSRPC font fetches.
     let profile: ReturnType<typeof getUaFontProfile> = null;
     try {
       profile = getUaFontProfile(fontProfile) ?? getUaFontProfile(DEFAULT_FONT_PROFILE);
     } catch {}
-    if (profile) {
-      const MONO_FONT_PATH = "/fonts/NotoSansMono.ttf";
-      profile.faces.forEach((p, i) => {
-        if (!p) return;
-        // Core UA faces 4..7 are the serif family (see core/src/fonts.rs UA_FONTS).
-        if (profile.serifOnDemand && i >= 4 && i < 7) {
-          return;
-        }
-        wanted.add(p.replace(/\.ttf$/, ".shaping.otf"));
-      });
-      if (typeof startupInput.html === "string" && needsMono(startupInput.html)) {
-        wanted.add(MONO_FONT_PATH.replace(/\.ttf$/, ".shaping.otf"));
-      }
-    }
-    let fi = 0;
+    const wanted = profile
+      ? plannedStartupFontPaths(
+          profile,
+          startupInput.fontScan ?? null,
+          startupInput.html,
+          pixelFree,
+        )
+      : [];
+    // Sort by cached byte length first so small faces fit before large ones under the 6 MiB cap,
+    // and check sizes before copying buffers out of assetCache.
+    const candidates: Array<{ path: string; byteLength: number }> = [];
     for (const path of wanted) {
+      const byteLength = getCachedAssetByteLength(path);
+      if (byteLength !== undefined) candidates.push({ path, byteLength });
+    }
+    candidates.sort((a, b) => a.byteLength - b.byteLength);
+    let fi = 0;
+    let inlinedBytes = 0;
+    for (const { path, byteLength } of candidates) {
+      if (inlinedBytes + byteLength > MAX_INLINED_FONT_BYTES) continue;
       const buf = getCachedAssetBuffer(path);
-      if (!buf) continue;
+      if (!buf || inlinedBytes + buf.byteLength > MAX_INLINED_FONT_BYTES) continue;
+      inlinedBytes += buf.byteLength;
       const modName = `__ks_font_${fi}.bin`;
       modules[modName] = { data: buf };
       fontImports.push(`import __f${fi} from "./${modName}";`);

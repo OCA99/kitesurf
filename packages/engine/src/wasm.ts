@@ -329,6 +329,7 @@ export function extractScriptDescriptorsFromDom(dom: DomHandle | null): ParentSc
 export interface EngineUaFontProfile {
   faces: string[];
   serifOnDemand: boolean;
+  latinFallback: boolean;
 }
 
 const uaFontProfileCache = new Map<string, EngineUaFontProfile>();
@@ -350,6 +351,7 @@ export function getUaFontProfile(name: string): EngineUaFontProfile | null {
     const profile: EngineUaFontProfile = {
       faces: parsed.faces,
       serifOnDemand: "serifOnDemand" in parsed && parsed.serifOnDemand === true,
+      latinFallback: "latinFallback" in parsed && parsed.latinFallback === true,
     };
     uaFontProfileCache.set(name, profile);
     return profile;

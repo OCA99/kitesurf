@@ -816,6 +816,110 @@ export function navigateSourceFromScan(
   };
 }
 
+export const MONO_FONT_PATH = "/fonts/NotoSansMono.ttf";
+export const SYMBOL_FONT_PATHS = [
+  "/fonts/NotoSansSymbols.ttf",
+  "/fonts/NotoSansSymbols2.ttf",
+] as const;
+export const MATH_FONT_PATH = "/fonts/NotoSansMath.ttf";
+export const EMOJI_FONT_PATH = "/fonts/noto-color-emoji.woff2";
+export const EMOJI_SHAPING_PATH = "/fonts/noto-color-emoji.shaping.otf";
+export const CJK_FONT_PATH = "/fonts/NotoSansCJKsc-Regular.woff2";
+export const CJK_SHAPING_PATH = "/fonts/NotoSansCJKsc-Regular.shaping.otf";
+
+export const CJK_REGION_FILES: Record<string, string> = {
+  JP: "NotoSansCJKjp-Regular",
+  TC: "NotoSansCJKtc-Regular",
+};
+
+export const SCRIPT_FONT_FILES: Record<string, string> = {
+  // Noto Sans for the Latin codepoints a profile's UA faces lack; only when the profile asks.
+  Latn: "NotoSans.ttf",
+  Arab: "NotoSansArabic.ttf",
+  Hebr: "NotoSansHebrew.ttf",
+  Deva: "NotoSansDevanagari.ttf",
+  Thai: "NotoSansThai.ttf",
+  Beng: "NotoSansBengali.ttf",
+  Taml: "NotoSansTamil.ttf",
+  Ethi: "NotoSansEthiopic.ttf",
+  Guru: "NotoSansGurmukhi.ttf",
+  Gujr: "NotoSansGujarati.ttf",
+  Knda: "NotoSansKannada.ttf",
+  Mlym: "NotoSansMalayalam.ttf",
+  Telu: "NotoSansTelugu.ttf",
+  Sinh: "NotoSansSinhala.ttf",
+  Mymr: "NotoSansMyanmar.ttf",
+  Khmr: "NotoSansKhmer.ttf",
+  Laoo: "NotoSansLao.ttf",
+  Geor: "NotoSansGeorgian.ttf",
+  Armn: "NotoSansArmenian.ttf",
+  Hang: "NotoSansKR.ttf",
+};
+
+export function shapingFontPath(path: string): string {
+  return path.replace(/\.ttf$/, ".shaping.otf");
+}
+
+export interface StartupFontProfile {
+  faces: readonly string[];
+  serifOnDemand: boolean;
+  latinFallback?: boolean;
+}
+
+/** Font asset paths PageScript will request during startup, matching `font-loader.ts`. */
+export function plannedStartupFontPaths(
+  profile: StartupFontProfile,
+  scan: SourceFontScan | null,
+  html: string | null | undefined,
+  pixelFree: boolean,
+): string[] {
+  const wanted = new Set<string>();
+  const wantFullUa = Boolean(!pixelFree && scan?.outline);
+  const groups = wantFullUa && scan?.outlineNonLatin ? scan.outlineGroups : undefined;
+  const wantFullNonLatin = Boolean(wantFullUa && scan?.outlineNonLatin && !groups);
+  const pickTtf = (fullPath: string, full: boolean): string =>
+    full ? fullPath : shapingFontPath(fullPath);
+
+  profile.faces.forEach((p, i) => {
+    if (!p) return;
+    // Core UA faces 4..7 are the serif family (see core/src/resources/fonts.rs UA_FONTS).
+    if (profile.serifOnDemand && i >= 4 && i < 7 && !scan?.serif) return;
+    wanted.add(pickTtf(p, wantFullUa));
+  });
+  const wantMono = scan ? scan.mono : typeof html === "string" && needsMono(html);
+  if (wantMono) wanted.add(pickTtf(MONO_FONT_PATH, wantFullUa));
+  if (!scan) return [...wanted];
+
+  if (scan.symbols) {
+    wanted.add(pickTtf(SYMBOL_FONT_PATHS[0], wantFullNonLatin || groups?.symbols === true));
+  }
+  if (scan.symbols2) {
+    wanted.add(pickTtf(SYMBOL_FONT_PATHS[1], wantFullNonLatin || groups?.symbols2 === true));
+  }
+  if (scan.math) {
+    wanted.add(pickTtf(MATH_FONT_PATH, wantFullNonLatin || groups?.math === true));
+  }
+  if (scan.emoji) wanted.add(EMOJI_SHAPING_PATH);
+  if (scan.cjk) {
+    wanted.add(wantFullNonLatin || groups?.cjk === true ? CJK_FONT_PATH : CJK_SHAPING_PATH);
+  }
+  for (const region of scan.cjkRegions) {
+    const file = CJK_REGION_FILES[region];
+    if (!file) continue;
+    const full = wantFullNonLatin || groups?.cjkRegions.includes(region) === true;
+    wanted.add(`/fonts/${file}${full ? ".woff2" : ".shaping.otf"}`);
+  }
+  for (const tag of scan.scripts) {
+    if (tag === "Latn" && !profile.latinFallback) continue;
+    const file = SCRIPT_FONT_FILES[tag];
+    if (!file) continue;
+    wanted.add(
+      pickTtf(`/fonts/${file}`, wantFullNonLatin || groups?.scripts.includes(tag) === true),
+    );
+  }
+  return [...wanted];
+}
+
 /** `html` as UTF-8 with the JS source scans (kept for pure-Node unit tests without wasm). */
 export function navigateSourceOf(html: string): NavigateSource {
   const encoder = new TextEncoder();

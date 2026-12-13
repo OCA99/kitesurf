@@ -2734,6 +2734,7 @@ async function pushNavigateToPageScriptInner(
             pixelFree: ctx.browser.skipSpeculativeRaster,
             fontDefer: ctx.browser.fontDefer,
             fontProfile: ctx.browser.fontProfile,
+            fontScan: docScan.source?.fonts ?? null,
             userAgent: target.userAgentOverride || null,
             referrerPolicy: target.docReferrerPolicy ?? null,
             referrer: target.docReferrer ?? null,
