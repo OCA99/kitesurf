@@ -765,7 +765,10 @@ pub(crate) fn peek_scene_meta(bytes: &[u8], header: &SceneHeader) -> Option<u32>
     }
 }
 
-pub fn decode<V: SceneVisitor>(bytes: &[u8], visitor: &mut V) -> Result<SceneHeader, DecodeError> {
+/// Decodes a framed KSC0 scene into `visitor`.
+/// The visitor is `dyn` so the op loop is compiled once rather than once per visitor type,
+/// which also stops each visitor callback from being inlined into every arm of the loop.
+pub fn decode(bytes: &[u8], visitor: &mut dyn SceneVisitor) -> Result<SceneHeader, DecodeError> {
     let header = parse_header(bytes)?;
     let op_stream_end = if header.resource_offset != 0 {
         header.resource_offset as usize
@@ -790,17 +793,17 @@ pub fn decode<V: SceneVisitor>(bytes: &[u8], visitor: &mut V) -> Result<SceneHea
 
 /// Decodes a raw op stream slice (such as an embedded `DecodedPaint::Pattern` sub-scene).
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-pub(crate) fn decode_sub_ops<V: SceneVisitor>(
+pub(crate) fn decode_sub_ops(
     ops: &[u8],
-    visitor: &mut V,
+    visitor: &mut dyn SceneVisitor,
 ) -> Result<(), DecodeError> {
     decode_op_stream(ops, 0, visitor)
 }
 
-fn decode_op_stream<V: SceneVisitor>(
+fn decode_op_stream(
     buf: &[u8],
     start_pos: usize,
-    visitor: &mut V,
+    visitor: &mut dyn SceneVisitor,
 ) -> Result<(), DecodeError> {
     let mut cur = Cursor {
         buf,

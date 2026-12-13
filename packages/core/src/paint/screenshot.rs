@@ -648,20 +648,22 @@ fn composite_rgba_over_white_sparse(buffer: &mut [u8], backup: &mut Vec<u8>) -> 
 }
 
 #[inline(always)]
-fn rgba_block_all_opaque(block: &[u8]) -> bool {
+fn rgba_block_all_opaque(block: &[u8; RGBA_SCAN_BLOCK_BYTES]) -> bool {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         use core::arch::wasm32::*;
 
-        for pixels in block.as_chunks::<16>().0 {
-            // SAFETY: each SIMD load reads one complete 16-byte RGBA group.
-            let rgba = unsafe { v128_load(pixels.as_ptr() as *const v128) };
-            let alpha = u32x4_shr(rgba, 24);
-            if !u32x4_all_true(u32x4_eq(alpha, u32x4_splat(255))) {
-                return false;
-            }
+        // One bitmask test covers all 64 bytes: the four per-chunk `all_true` tests each
+        // needed their own compare and early branch, and ANDed comparison masks keep bit 7
+        // set in every lane, so a single `u8x16_bitmask` decides the block.
+        let alpha = u32x4_splat(255);
+        let mut masks = i32x4_splat(-1);
+        for chunk in block.as_chunks::<16>().0 {
+            // SAFETY: each SIMD load reads one complete 16-byte RGBA group of the block.
+            let rgba = unsafe { v128_load(chunk.as_ptr().cast()) };
+            masks = v128_and(masks, u32x4_eq(u32x4_shr(rgba, 24), alpha));
         }
-        true
+        u8x16_bitmask(masks) == 0xFFFF
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
