@@ -91,7 +91,7 @@ Engine-wide invariants. The owning code carries the detail; keep these in sync w
   viewport heights from the viewport drops its shaped text and keeps a 48-byte break summary that
   layout replays, so paint, geometry and print are unchanged. Print and PDF pin their extent
   (`inline_keep_extent`) so their text stays shaped, and `BaseDocument::set_inline_layout_eviction`
-  turns it off (Rust only, no wasm export). The work is vendor patch `blitz-dom/0078`; the
+  turns it off (Rust only, no wasm export). The work is vendor patch `blitz-dom/0077`; the
   differential tests are `packages/core/src/layout/tests/inline_eviction.rs`.
 - Partial frames are composited in the renderer isolate (`SceneRasterizer`), so CDP clients
   never see one. The terminal scene stream is the exception; see `packages/engine/src/rbi.ts`.

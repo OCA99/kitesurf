@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 25 Sep 2026 02:17:43 +0100
+Subject: [PATCH] reparse replaced <style> sheets once per resolve
+
+CSSOM insertRule mirrors the whole rule list into the <style> text on
+every call, and each mutate session reparsed that growing sheet, so N
+inserts cost O(N^2) parse work (a CSS-in-JS library can insert ~130
+rules). A registered sheet's replacement is now queued and reparsed at
+the start of resolve, which every style consumer goes through. A first
+sheet still parses at flush so its @import and @font-face loads start
+early; a removed node drops its queued reparse.
+
+The parsed-sheet cache is keyed by a 128-bit fingerprint of the CSS text
+(plus its length) instead of the text itself. Each node that reuses a
+parse gets a media list of its own, which add_stylesheet_for_node fills
+from its media attribute, so a media change on one node cannot reach
+another node's sheet.
+---
+ src/document.rs | 122 ++++++++++++++++++++++++++++++++++++------------
+ src/mutator.rs  |   9 +++-
+ src/resolve.rs  |   2 +
+ 3 files changed, 103 insertions(+), 30 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index 44fc656..dbf7489 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -274,6 +274,26 @@ pub struct AuthorFontRegistration {
+     pub weight: parley::fontique::FontWeight,
+ }
+
++#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
++pub(crate) struct AuthorSheetCssKey {
++    len: usize,
++    hash: u128,
++}
++
++fn author_sheet_css_key(css: &str) -> AuthorSheetCssKey {
++    use std::hash::{DefaultHasher, Hasher};
++    let half = |seed: u8| {
++        let mut hasher = DefaultHasher::new();
++        hasher.write_u8(seed);
++        hasher.write(css.as_bytes());
++        u128::from(hasher.finish())
++    };
++    AuthorSheetCssKey {
++        len: css.len(),
++        hash: half(0) << 64 | half(1),
++    }
++}
++
+ pub struct BaseDocument {
+     /// ID of the document
+     id: usize,
+@@ -432,11 +452,15 @@ pub struct BaseDocument {
+     /// added, replaced or removed), so that CSSOM wrappers can detect that
+     /// their cached rule data is stale.
+     pub(crate) stylesheet_generation: u64,
+-    /// Parsed author sheets keyed by exact CSS text, then media text.
+-    pub(crate) author_sheet_cache: HashMap<Arc<str>, AuthorSheetCacheEntry>,
++    /// Parsed author sheets keyed by CSS fingerprint, then media text.
++    pub(crate) author_sheet_cache: HashMap<AuthorSheetCssKey, DocumentStyleSheet>,
++    /// Registered <style> nodes whose text changed since the last
++    /// resolve. CSSOM insertRule rewrites the whole sheet text per call, so
++    /// reparsing on every mutate session was quadratic; resolve reparses once.
++    pub(crate) pending_style_nodes: HashSet<NodeId>,
+     /// Cache keys currently registered for style nodes, kept alive until no node
+     /// shares the parsed sheet.
+-    pub(crate) author_sheet_keys: HashMap<NodeId, AuthorSheetCacheKey>,
++    pub(crate) author_sheet_keys: HashMap<NodeId, AuthorSheetCssKey>,
+     /// `@font-face` descriptors (family, url, weight, style) already queued or fetched, so a
+     /// `<style>` re-registered on every mutation does not fetch its faces again.
+     pub(crate) seen_font_faces: std::collections::HashSet<crate::net::FontFaceKey>,
+@@ -683,6 +707,7 @@ impl BaseDocument {
+             counters_built_once: false,
+             url: base_url,
+             author_sheet_cache: HashMap::new(),
++            pending_style_nodes: HashSet::new(),
+             author_sheet_keys: HashMap::new(),
+             seen_font_faces: std::collections::HashSet::new(),
+             dirty_shadow_style_roots: Vec::new(),
+@@ -1724,44 +1749,52 @@ impl BaseDocument {
+         }
+     }
+
++    /// Reparse the <style> sheets deferred by DocumentMutator::flush.
++    pub fn process_pending_style_elements(&mut self) {
++        for id in std::mem::take(&mut self.pending_style_nodes) {
++            let is_style = self
++                .nodes
++                .get(id)
++                .is_some_and(|n| n.data.is_element_with_tag_name(&local_name!("style")));
++            if is_style {
++                self.process_style_element(id);
++            }
++        }
++    }
++
+     pub fn process_style_element(&mut self, target_id: NodeId) {
+         // The document parser already supplies the style element's text.
+         // HTML raw text and XML CDATA must retain literal entity spellings.
+         let css = self.nodes[target_id].text_content();
+-        // Hash the text with inline FNV-1a (~2-3 GB/s, vs SipHash's ~1 GB/s)
+-        // so identical sheets parse once.
+-        let bytes = css.as_bytes();
+-        let mut h: u64 = 0xcbf29ce484222325;
+-        for &b in bytes {
+-            h ^= b as u64;
+-            h = h.wrapping_mul(0x100000001b3);
+-        }
+-        let cache_key = h;
++        let cache_key = author_sheet_css_key(&css);
+         let sheet = if let Some(cached) = self.author_sheet_cache.get(&cache_key) {
+             // Stylo identifies document sheets by the outer Arc and rejects
+             // registering the same one twice. Reuse the parsed contents while
+-            // giving each <style> node its own registration identity.
++            // giving each <style> node its own registration identity, and its
++            // own media list for add_stylesheet_for_node to fill from its media attribute.
+             let guard = self.guard.read();
+             let contents = cached.0.contents.read_with(&guard).clone();
+             DocumentStyleSheet(ServoArc::new(Stylesheet {
+                 contents: self.guard.wrap(contents),
+                 shared_lock: self.guard.clone(),
+-                media: cached.0.media.clone(),
++                media: ServoArc::new(self.guard.wrap(MediaList::empty())),
+                 disabled: Default::default(),
+             }))
+         } else {
+-            let s = self.make_stylesheet(&css, Origin::Author);
+-            self.author_sheet_cache.insert(cache_key, s.clone());
+-            s
++            let sheet = self.make_stylesheet(&css, Origin::Author);
++            self.author_sheet_cache.insert(cache_key, sheet.clone());
++            sheet
+         };
+         self.add_stylesheet_for_node(sheet, target_id);
+         let previous_key = self.author_sheet_keys.insert(target_id, cache_key);
+-        if let Some(previous) = previous_key {
+-            if previous != cache_key
+-                && !self.author_sheet_keys.values().any(|&key| key == previous)
+-            {
+-                self.author_sheet_cache.remove(&previous);
+-            }
++        if let Some(previous) = previous_key.filter(|previous| *previous != cache_key) {
++            self.release_author_sheet_cache_key(previous);
++        }
++    }
++
++    fn release_author_sheet_cache_key(&mut self, key: AuthorSheetCssKey) {
++        if !self.author_sheet_keys.values().any(|current| *current == key) {
++            self.author_sheet_cache.remove(&key);
+         }
+     }
+
+@@ -1769,9 +1802,7 @@ impl BaseDocument {
+         let Some(previous) = self.author_sheet_keys.remove(&target_id) else {
+             return;
+         };
+-        if !self.author_sheet_keys.values().any(|&key| key == previous) {
+-            self.author_sheet_cache.remove(&previous);
+-        }
++        self.release_author_sheet_cache_key(previous);
+     }
+
+     pub fn remove_user_agent_stylesheet(&mut self, sheet: &UserAgentStylesheet) {
+@@ -4682,6 +4713,7 @@ mod zoom_tests {
+         assert!(shell_provider.redraw_count.load(Ordering::SeqCst) > base);
+     }
+ }
++
+ #[cfg(test)]
+ mod codepoint_probe_tests {
+     use super::*;
+@@ -4704,11 +4736,44 @@ mod codepoint_probe_tests {
+     }
+ }
+
+-
+ #[cfg(test)]
+ mod author_sheet_cache_tests {
+     use super::*;
+-    use crate::qual_name;
++    use crate::{Attribute, qual_name};
++
++    #[test]
++    fn shared_style_sheets_keep_their_own_media() {
++        let mut doc = BaseDocument::new(DocumentConfig::default());
++        let root_id = doc.root_node().id;
++        let media = |value: &str| Attribute {
++            name: qual_name!("media"),
++            value: value.into(),
++        };
++        let (print, body) = {
++            let mut mutator = doc.mutate();
++            let html = mutator.create_element(qual_name!("html"), vec![]);
++            let screen = mutator.create_element(qual_name!("style"), vec![media("screen")]);
++            let print = mutator.create_element(qual_name!("style"), vec![media("print")]);
++            let body = mutator.create_element(qual_name!("body"), vec![]);
++            let screen_text = mutator.create_text_node("body { color: red; }");
++            let print_text = mutator.create_text_node("body { color: red; }");
++            mutator.append_children(screen, &[screen_text]);
++            mutator.append_children(print, &[print_text]);
++            mutator.append_children(html, &[screen, print, body]);
++            mutator.append_children(root_id, &[html]);
++            (print, body)
++        };
++        // Both nodes reuse one parse, but a media attribute change on one must
++        // not reach the other's sheet.
++        assert_eq!(doc.author_sheet_cache.len(), 1);
++        doc.mutate()
++            .set_attribute(print, qual_name!("media"), "(max-width: 1px)");
++        doc.resolve(0.0);
++        assert_eq!(
++            doc.nodes[body].primary_styles().unwrap().clone_color(),
++            style::color::AbsoluteColor::srgb_legacy(255, 0, 0, 1.0),
++        );
++    }
+
+     #[test]
+     fn removing_style_nodes_releases_their_shared_cache_entry() {
+@@ -5755,7 +5820,6 @@ pub(crate) fn note_connected_text_codepoints(
+     }
+ }
+
+-
+ /// Set the bit for every codepoint in `text`.
+ fn set_codepoint_bits(bits: &mut [u64], text: &str) {
+     for ch in text.chars() {
+diff --git a/src/mutator.rs b/src/mutator.rs
+index 44c70fc..3ee5d77 100644
+--- a/src/mutator.rs
++++ b/src/mutator.rs
+@@ -1323,8 +1323,14 @@ impl<'doc> DocumentMutator<'doc> {
+         }
+
+         // Add/Update inline stylesheets (<style> elements)
++        // A first sheet is parsed now so its @import and @font-face loads start
++        // early; replacing an already registered one waits for resolve.
+         for id in self.style_nodes.drain() {
+-            self.doc.process_style_element(id);
++            if self.doc.nodes_to_stylesheet.contains_key(&id) {
++                self.doc.pending_style_nodes.insert(id);
++            } else {
++                self.doc.process_style_element(id);
++            }
+         }
+
+         // Snapshot form_nodes so we can both reset_form_owner
+@@ -1534,6 +1540,7 @@ impl<'doc> DocumentMutator<'doc> {
+                 .data
+                 .is_element_with_tag_name(&local_name!("style"));
+             if is_style {
++                doc.pending_style_nodes.remove(&node_id);
+                 doc.remove_author_stylesheet(node_id);
+             }
+
+diff --git a/src/resolve.rs b/src/resolve.rs
+index 790193f..2cf27b3 100644
+--- a/src/resolve.rs
++++ b/src/resolve.rs
+@@ -97,5 +97,7 @@ impl BaseDocument {
+             return;
+         }
+
++        self.process_pending_style_elements();
++
+         // Process messages that have been sent to our message channel (e.g. loaded resource)
+         self.handle_messages();

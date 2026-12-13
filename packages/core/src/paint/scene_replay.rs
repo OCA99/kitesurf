@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use anyrender::{
-    AntiAliasing, BoxShadowKind, Glyph as AnyGlyph, ImageRenderer as _, MaskMode,
+    AntiAliasing, BoxShadowKind, Glyph as AnyGlyph, GlyphPixelSnap, ImageRenderer as _, MaskMode,
     NonUniformRoundedRect, NonUniformRoundedRectRadii, PaintScene,
 };
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -1307,7 +1307,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                 self.scene.draw_glyphs(
                     font,
                     font_size,
-                    true,
+                    GlyphPixelSnap::Hinted,
                     normalized_coords,
                     Vec2::ZERO,
                     Fill::NonZero,
@@ -1324,7 +1324,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                 self.scene.draw_glyphs(
                     font,
                     font_size,
-                    true,
+                    GlyphPixelSnap::Hinted,
                     normalized_coords,
                     Vec2::ZERO,
                     Fill::NonZero,
@@ -1345,7 +1345,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                     self.scene.draw_glyphs(
                         font,
                         font_size,
-                        true,
+                        GlyphPixelSnap::Hinted,
                         normalized_coords,
                         Vec2::ZERO,
                         Fill::NonZero,
@@ -3337,7 +3337,7 @@ mod tests {
             scene.draw_glyphs(
                 font,
                 16.0,
-                true,
+                GlyphPixelSnap::Hinted,
                 &[],
                 Vec2::ZERO,
                 Fill::NonZero,
@@ -3512,7 +3512,7 @@ mod tests {
             scene.draw_glyphs(
                 &font,
                 30.0,
-                true,
+                GlyphPixelSnap::Hinted,
                 &[],
                 kurbo::Vec2::ZERO,
                 peniko::Fill::NonZero,
@@ -3602,7 +3602,7 @@ mod tests {
         scene.draw_glyphs(
             &font,
             30.0,
-            true,
+            GlyphPixelSnap::Hinted,
             &[],
             kurbo::Vec2::ZERO,
             peniko::Fill::NonZero,
@@ -3883,7 +3883,7 @@ mod tests {
             rec.draw_glyphs(
                 &font,
                 16.0,
-                true,
+                GlyphPixelSnap::Hinted,
                 &[],
                 Vec2::ZERO,
                 Fill::NonZero,
@@ -4704,7 +4704,7 @@ mod tests {
         scene.draw_glyphs(
             font,
             48.0,
-            true,
+            GlyphPixelSnap::Hinted,
             &[],
             Vec2::ZERO,
             Fill::NonZero,

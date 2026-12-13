@@ -326,7 +326,7 @@ fn check_page(html: &str) {
 
 /// Break one root at every width and indent, and its lines clamped to two.
 fn check_root(name: &str, layout: &Layout<TextBrush>) {
-    let Some(summary) = layout.break_summary() else {
+    let Some(summary) = layout.break_summary(&[]) else {
         return;
     };
     for width in WIDTHS {
@@ -394,7 +394,7 @@ fn a_summary_of_other_text_is_detected() {
             .expect("control paragraph")
     };
     let summary = paragraph("neg-b")
-        .break_summary()
+        .break_summary(&[])
         .expect("plain text is summarized");
     let (amount, options) = NO_INDENT;
     for other in ["neg-c", "neg-a"] {

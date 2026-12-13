@@ -1203,9 +1203,7 @@ fn item_bounds(
             Some(origin.line_bounds(lx0, ly0, lx1, ly1, block_min, block_max))
         }
         parley::layout::PositionedLayoutItem::InlineBox(ibox)
-            if ibox.kind == parley::InlineBoxKind::InFlow
-                && !TextLayout::is_margin_spacer(ibox.id)
-                && accepted(NodeId::from_u64(ibox.id)) =>
+            if !TextLayout::is_margin_spacer(ibox.id) && accepted(NodeId::from_u64(ibox.id)) =>
         {
             Some(origin.line_bounds(
                 ibox.x,

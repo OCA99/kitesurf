@@ -6,6 +6,7 @@ use blitz_dom::CopyStyleGetters as _;
 use blitz_dom::{BaseDocument, DocumentConfig};
 use blitz_html::{HtmlDocument, HtmlProvider};
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
+use blitz_traits::shell::{ColorScheme, Viewport};
 use std::sync::{Arc, Mutex};
 
 const FONT_URL: &str = "https://fonts.test/subset";
@@ -442,6 +443,8 @@ fn matching_width_query_is_critical_and_print_or_disabled_are_not() {
                 base_url: Some("https://fonts.test/".into()),
                 html_parser_provider: Some(Arc::new(HtmlProvider)),
                 net_provider: Some(net.clone()),
+                // `media` is evaluated against the viewport, as in the engine.
+                viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
                 ..Default::default()
             },
         );

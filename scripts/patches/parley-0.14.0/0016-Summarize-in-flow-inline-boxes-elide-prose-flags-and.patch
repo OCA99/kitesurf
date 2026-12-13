@@ -1,0 +1,839 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 8 Dec 2026 12:34:45 +0000
+Subject: [PATCH] Summarize in-flow inline boxes, elide prose flags, and
+ release scratch
+
+Add LayoutContext::release_scratch to drop builder/shaping scratch
+buffers while keeping font caches warm, summarize fixed-size in-flow
+inline boxes in BreakSummary (break_summary_with_boxes), and omit
+per-character flag words on plain prose paragraphs.
+
+In parley 0.14 every inline box is in flow; out-of-flow boxes stay
+caller-side, so break_summary_with_boxes takes their text offsets like
+break_summary does. The release also drops the floated boxes and
+shaping splits.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/context.rs                   |  21 ++
+ src/layout/line_break.rs         |   2 +-
+ src/layout/line_break/summary.rs | 413 ++++++++++++++++++++++++++++---
+ src/layout/mod.rs                |   2 +-
+ 4 files changed, 400 insertions(+), 38 deletions(-)
+
+diff --git a/src/context.rs b/src/context.rs
+index 63ca422..b9f2377 100644
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -72,6 +72,27 @@ impl<B: Brush> LayoutContext<B> {
+         }
+     }
+
++    /// Release builder, analysis, and shaping scratch buffers while keeping `scx` (`Shaper`)
++    /// font instance, shape-plan, and space-sensitivity caches warm across resolves.
++    pub fn release_scratch(&mut self) {
++        self.rcx = ResolveContext::default();
++        self.style_table = Vec::new();
++        self.style_features = Vec::new();
++        self.style_runs = Vec::new();
++        self.inline_boxes = thin_vec::ThinVec::new();
++        self.floated_boxes = thin_vec::ThinVec::new();
++        self.shaping_splits = Vec::new();
++        self.inline_objects = Vec::new();
++        self.analyzer = Analyzer::new();
++        self.analysis = Analysis::new();
++        self.line_break = Vec::new();
++        self.break_spaces = Vec::new();
++        self.ranged_style_builder = RangedStyleBuilder::default();
++        self.tree_style_builder = TreeStyleBuilder::default();
++        self.char_style_indices = Vec::new();
++        self.scx.release_scratch();
++    }
++
+     fn resolve_style_set(
+         &mut self,
+         font_ctx: &mut FontContext,
+diff --git a/src/layout/line_break.rs b/src/layout/line_break.rs
+index f2c78f0..9ee9218 100644
+--- a/src/layout/line_break.rs
++++ b/src/layout/line_break.rs
+@@ -6,7 +6,7 @@
+ use alloc::vec::Vec;
+
+ mod summary;
+-pub use summary::{BreakSummary, SummaryLine, SummaryLines};
++pub use summary::{BreakSummary, SummaryInFlowBox, SummaryLine, SummaryLines};
+
+ #[cfg(feature = "libm")]
+ #[allow(unused_imports)]
+diff --git a/src/layout/line_break/summary.rs b/src/layout/line_break/summary.rs
+index bafc7d9..8b6b12a 100644
+--- a/src/layout/line_break/summary.rs
++++ b/src/layout/line_break/summary.rs
+@@ -8,25 +8,28 @@
+ //! hangs, and the line-box extents its atoms add to a line. It breaks the paragraph at a new
+ //! width without the shaped text, so an owner can drop the shaping and still size the lines.
+ //!
+-//! Only paragraphs whose breaking depends on nothing else are summarized: no inline or floated
+-//! boxes, tabs, atoms with mixed styles or partly hanging whitespace, `break-spaces`, break
++//! Only paragraphs whose breaking depends on nothing else are summarized: no floated boxes,
++//! tabs, atoms with mixed styles or partly hanging whitespace, `break-spaces`, break
+ //! opportunities inside shaped clusters or graphemes, or atoms in more than one `top`/`bottom`
+-//! aligned subtree. Out-of-flow boxes are not part of a Parley layout; the caller passes their
+-//! text offsets, and the summary reports which line each lands on, as a caret at that offset
+-//! would (an offset where a line starts is on that line). The breaker sums advances cluster by
+-//! cluster along a line while the summary sums them per segment, so the two can round
+-//! differently: a fit decision (or a decision whether conditionally hanging whitespace overflows)
+-//! within that rounding error is reported as ambiguous, as is a line that may need an emergency
+-//! break, and a line break at a position that is unsafe to break, which the breaker reshapes.
+-//! The caller then breaks the shaped layout instead.
++//! aligned subtree. In-flow inline boxes are summarized only when zero-height baseline-aligned
++//! spacers or opted in via [`Layout::break_summary_with_boxes`]. Out-of-flow boxes are not part
++//! of a Parley layout; the caller passes their text offsets, and the summary reports which line
++//! each lands on, as a caret at that offset would (an offset where a line starts is on that
++//! line). The breaker sums advances cluster by cluster along a line while the summary sums them
++//! per segment, so the two can round differently: a fit decision (or a decision whether
++//! conditionally hanging whitespace overflows) within that rounding error is reported as
++//! ambiguous, as is a line that may need an emergency break, and a line break at a position that
++//! is unsafe to break, which the breaker reshapes. The caller then breaks the shaped layout
++//! instead.
+
+ use alloc::boxed::Box;
+ use alloc::vec::Vec;
+
+ use parley_engine::{Atom, ShapedSlice, shape::Whitespace};
+
+-use super::{Extents, FIT_SLACK, LineBoxMetrics, SubtreeHistory};
++use super::{Extents, FIT_SLACK, LineBoxMetrics, SubtreeHistory, inline_object_box_index};
+ use crate::layout::spacing::{EffectiveSpacing, Justification};
++use crate::layout::style_metrics::inline_box_placement;
+ use crate::layout::whitespace::atom_hanging_advance;
+ use crate::layout::{BreakReason, IndentOptions, Layout, LayoutData};
+ use crate::style::Brush;
+@@ -69,6 +72,18 @@ const SUBTREE_BOTTOM: u32 = 1 << 16;
+ const FIRST_WRAPS: u32 = 1;
+ const QUANTIZE: u32 = 1 << 1;
+ const HAS_TRAILING: u32 = 1 << 2;
++const FULL_PROSE_FLAGS: u32 = 1 << 3;
++const FULL_LAST_HANG: u32 = 1 << 4;
++const FULL_HAS_INFLOW_BOXES: u32 = 1 << 5;
++const _: () = assert!(
++    (FIRST_WRAPS
++        | QUANTIZE
++        | HAS_TRAILING
++        | FULL_PROSE_FLAGS
++        | FULL_LAST_HANG
++        | FULL_HAS_INFLOW_BOXES)
++        <= 0xff
++);
+
+ /// Header words: the counts indexed below, the strut's extents, and the trailing line's unit kind
+ /// with the subtree and out-of-flow box counts.
+@@ -93,7 +108,8 @@ const MAX_BOXES: usize = u16::MAX as usize;
+ /// kind, then the distinct unit kinds (root subtree extents and flags), then the distinct extents
+ /// they add to `top`/`bottom` aligned subtrees, then the distinct hanging advances, then per
+ /// out-of-flow box the last segment starting at or before its text offset (the segment count for
+-/// the end of the text).
++/// the end of the text), then when in-flow boxes were requested their count and per box its
++/// segment, baseline offset, ascent, and pre-gap.
+ #[derive(Clone, Debug)]
+ pub struct BreakSummary {
+     words: Box<[u32]>,
+@@ -119,6 +135,19 @@ pub struct SummaryLine {
+     pub is_trailing_empty: bool,
+ }
+
++/// Positioned coordinates of one non-spacer in-flow inline box placed by
++/// [`BreakSummary::break_lines`], assuming left/start alignment on an LTR line.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct SummaryInFlowBox {
++    /// Zero-based index of the line the box landed on (may be past `lines().len()` after
++    /// [`SummaryLines::truncate_lines`]).
++    pub line: u32,
++    /// Inline-axis start coordinate (`offset + gap_before + line_indent`).
++    pub x: f32,
++    /// Block-axis top coordinate (`baseline - baseline_offset - ascent`).
++    pub y: f32,
++}
++
+ /// The lines [`BreakSummary::break_lines`] computed, sized like the layout's would be.
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct SummaryLines {
+@@ -126,6 +155,7 @@ pub struct SummaryLines {
+     height: f32,
+     lines: Vec<SummaryLine>,
+     box_lines: Vec<u32>,
++    inflow_boxes: Vec<SummaryInFlowBox>,
+ }
+
+ impl SummaryLines {
+@@ -152,6 +182,12 @@ impl SummaryLines {
+         &self.box_lines
+     }
+
++    /// The line and `(x, y)` position of each non-spacer in-flow inline box, in the order of
++    /// [`Layout::inline_boxes`].
++    pub fn inflow_boxes(&self) -> &[SummaryInFlowBox] {
++        &self.inflow_boxes
++    }
++
+     /// [`Layout::truncate_lines`].
+     pub fn truncate_lines(&mut self, max_lines: usize) {
+         if self.lines.len() <= max_lines {
+@@ -169,7 +205,20 @@ impl<B: Brush> Layout<B> {
+     /// `out_of_flow_offsets` are the text offsets of the paragraph's out-of-flow boxes, whose
+     /// lines [`SummaryLines::box_lines`] reports in this order.
+     pub fn break_summary(&self, out_of_flow_offsets: &[usize]) -> Option<BreakSummary> {
+-        Builder::default().build(&self.data, out_of_flow_offsets)
++        self.break_summary_with_boxes(|_| false, false, out_of_flow_offsets)
++    }
++
++    /// Like [`Self::break_summary`], treating zero-height baseline-aligned in-flow boxes matching
++    /// `is_spacer` as fixed-advance spacers. When `include_inflow` is true, also summarizes
++    /// non-spacer in-flow inline boxes in horizontal LTR root-aligned paragraphs, exposing their
++    /// `(x, y)` positions via [`SummaryLines::inflow_boxes`].
++    pub fn break_summary_with_boxes(
++        &self,
++        is_spacer: impl Fn(u64) -> bool,
++        include_inflow: bool,
++        out_of_flow_offsets: &[usize],
++    ) -> Option<BreakSummary> {
++        Builder::default().build(&self.data, &is_spacer, include_inflow, out_of_flow_offsets)
+     }
+ }
+
+@@ -209,6 +258,22 @@ struct RunAtoms<'a> {
+     spacing: EffectiveSpacing<'a>,
+ }
+
++/// Classification of an entry in `LayoutData::inline_boxes`.
++#[derive(Clone, Copy)]
++enum BoxSlot {
++    InFlow(u16),
++    Spacer,
++}
++
++/// Serialized placement record for one non-spacer in-flow inline box.
++#[derive(Clone, Copy)]
++struct InFlowBoxEntry {
++    segment: u32,
++    baseline_offset: f32,
++    ascent: f32,
++    gap_before: f32,
++}
++
+ /// Collects a layout's break segments, then serializes them.
+ #[derive(Default)]
+ struct Builder {
+@@ -225,6 +290,10 @@ struct Builder {
+     boxes: Vec<u32>,
+     /// The text offset of each segment's first atom.
+     segment_starts: Vec<usize>,
++    /// Per non-spacer in-flow box, in `LayoutData::inline_boxes` order.
++    inflow_boxes: Vec<Option<InFlowBoxEntry>>,
++    /// Maps a `LayoutData::inline_boxes` index to its role and output slot.
++    box_map: Vec<BoxSlot>,
+     /// The segment being collected, the kind of its atoms, the style they have and whether the
+     /// last atom collected was a newline.
+     segment: OpenSegment,
+@@ -244,9 +313,11 @@ impl Builder {
+     fn build<B: Brush>(
+         mut self,
+         data: &LayoutData<B>,
++        is_spacer: &dyn Fn(u64) -> bool,
++        include_inflow: bool,
+         out_of_flow_offsets: &[usize],
+     ) -> Option<BreakSummary> {
+-        self.check_summarizable(data, out_of_flow_offsets)?;
++        self.check_summarizable(data, is_spacer, include_inflow, out_of_flow_offsets)?;
+         self.collect_segments(data)?;
+         self.anchor_boxes(data, out_of_flow_offsets)?;
+         let trailing = self.trailing_kind(data)?;
+@@ -257,6 +328,8 @@ impl Builder {
+     fn check_summarizable<B: Brush>(
+         &mut self,
+         data: &LayoutData<B>,
++        is_spacer: &dyn Fn(u64) -> bool,
++        include_inflow: bool,
+         out_of_flow_offsets: &[usize],
+     ) -> Option<()> {
+         // Quirks mode drops the root strut and defers collapsed whitespace through
+@@ -268,7 +341,7 @@ impl Builder {
+             return None;
+         }
+         // Floated boxes yield to the caller, which may move the lines around them.
+-        if !data.inline_boxes.is_empty() || !data.floated_boxes.is_empty() {
++        if !data.floated_boxes.is_empty() {
+             return None;
+         }
+         if out_of_flow_offsets.len() > MAX_BOXES {
+@@ -288,6 +361,7 @@ impl Builder {
+         {
+             return None;
+         }
++        self.classify_inline_boxes(data, is_spacer, include_inflow)?;
+         if data
+             .styles
+             .iter()
+@@ -303,10 +377,71 @@ impl Builder {
+             &mut self.contributed,
+             &mut self.subtrees,
+         );
+-        if self.subtrees.entries.is_empty() {
++        self.subtrees.entries.is_empty().then_some(())
++    }
++
++    fn classify_inline_boxes<B: Brush>(
++        &mut self,
++        data: &LayoutData<B>,
++        is_spacer: &dyn Fn(u64) -> bool,
++        include_inflow: bool,
++    ) -> Option<()> {
++        if data.inline_boxes.is_empty() {
+             return Some(());
+         }
+-        None
++        // Zero-height baseline-aligned spacer boxes behave like fixed-advance atoms; other boxes
++        // are isolated into their own segments when `include_inflow`.
++        let mut inflow_count = 0usize;
++        self.box_map.clear();
++        self.box_map.reserve(data.inline_boxes.len());
++        for layout_box in &data.inline_boxes {
++            let ibox = &layout_box.inline_box;
++            if is_spacer(ibox.id)
++                && ibox.height == 0.0
++                && ibox.baseline.is_none()
++                && !ibox.vertical_align.is_line_relative()
++                && ibox.width >= 0.0
++                && ibox.width.is_finite()
++            {
++                self.box_map.push(BoxSlot::Spacer);
++            } else if include_inflow
++                && !ibox.vertical_align.is_line_relative()
++                && ibox.width >= 0.0
++                && ibox.width.is_finite()
++                && ibox.height >= 0.0
++                && ibox.height.is_finite()
++                && ibox.baseline.is_none_or(f32::is_finite)
++            {
++                let placement = inline_box_placement(
++                    ibox,
++                    layout_box.parent_style_index,
++                    &data.style_metrics,
++                    data.quantize,
++                );
++                if placement.aligned_subtree_root != 0
++                    || !placement.baseline_offset.is_finite()
++                    || !placement.ascent.is_finite()
++                {
++                    return None;
++                }
++                self.box_map
++                    .push(BoxSlot::InFlow(u16::try_from(inflow_count).ok()?));
++                inflow_count += 1;
++            } else {
++                return None;
++            }
++        }
++        if inflow_count > 0 {
++            // Boxes are positioned assuming a left-to-right line.
++            if inflow_count > MAX_BOXES
++                || data.base_level.is_rtl()
++                || (data.shaped_text.runs().iter()).any(|run| run.bidi_level.is_rtl())
++            {
++                return None;
++            }
++            self.inflow_boxes = alloc::vec![None; inflow_count];
++        }
++        Some(())
+     }
+
+     fn collect_segments<B: Brush>(&mut self, data: &LayoutData<B>) -> Option<()> {
+@@ -317,6 +452,16 @@ impl Builder {
+         if self.advances.is_empty() || self.advances.len() >= MAX_SEGMENTS {
+             return None;
+         }
++        // Every tracked in-flow box must have been visited exactly once in strictly increasing
++        // segment order so `break_lines` can advance a single linear cursor over them.
++        let mut prev_seg: Option<u32> = None;
++        for entry in &self.inflow_boxes {
++            let entry = (*entry)?;
++            if prev_seg.is_some_and(|prev| prev >= entry.segment) {
++                return None;
++            }
++            prev_seg = Some(entry.segment);
++        }
+         Some(())
+     }
+
+@@ -373,8 +518,21 @@ impl Builder {
+             return None;
+         }
+
+-        let new_kind = self.start_unit(data, run, first.style_index)?;
++        let inflow_box = if atom.is_inline_object() {
++            let text_byte = atom.slice().text_byte_at(atom.char_range().start);
++            let box_index = inline_object_box_index(&data.inline_boxes, text_byte);
++            match self.box_map.get(box_index).copied() {
++                Some(BoxSlot::InFlow(slot)) => Some((usize::from(slot), box_index)),
++                Some(BoxSlot::Spacer) => None,
++                _ => return None,
++            }
++        } else {
++            None
++        };
++
++        let new_kind = self.start_unit(data, run, first.style_index, atom)?;
+         let continues = self.segment.has_content
++            && inflow_box.is_none()
+             && new_kind.is_none()
+             && !is_newline
+             && self.segment.flags & NEWLINE == 0
+@@ -391,6 +549,13 @@ impl Builder {
+                 .push((u32::try_from(self.advances.len()).ok()?, index));
+         }
+
++        if let Some((slot, box_index)) = inflow_box {
++            if is_newline || all_hang {
++                return None;
++            }
++            self.record_inflow_box(data, run, atom, slot, box_index)?;
++        }
++
+         let segment = &mut self.segment;
+         if !segment.has_content {
+             if first.flags.is_soft_wrap_opportunity() {
+@@ -424,6 +589,41 @@ impl Builder {
+             segment.advance += advance;
+         }
+         self.last_was_newline = is_newline;
++        if inflow_box.is_some() {
++            self.close_segment()?;
++        }
++        Some(())
++    }
++
++    fn record_inflow_box<B: Brush>(
++        &mut self,
++        data: &LayoutData<B>,
++        run: &RunAtoms<'_>,
++        atom: &Atom<'_>,
++        slot: usize,
++        box_index: usize,
++    ) -> Option<()> {
++        let layout_box = &data.inline_boxes[box_index];
++        let placement = inline_box_placement(
++            &layout_box.inline_box,
++            layout_box.parent_style_index,
++            &data.style_metrics,
++            data.quantize,
++        );
++        let gap_before = run.spacing.gaps(atom).before;
++        if placement.aligned_subtree_root != 0 || !gap_before.is_finite() {
++            return None;
++        }
++        let target = self.inflow_boxes.get_mut(slot)?;
++        if target.is_some() {
++            return None;
++        }
++        *target = Some(InFlowBoxEntry {
++            segment: u32::try_from(self.advances.len()).ok()?,
++            baseline_offset: placement.baseline_offset,
++            ascent: placement.ascent,
++            gap_before,
++        });
+         Some(())
+     }
+
+@@ -433,14 +633,16 @@ impl Builder {
+         data: &LayoutData<B>,
+         run: &RunAtoms<'_>,
+         style_index: u16,
++        atom: &Atom<'_>,
+     ) -> Option<Option<UnitKind>> {
++        let inline_object = atom.is_inline_object().then_some(atom);
+         // Atoms of another run or style start a new unit, unless they add the same boxes.
+-        if self.run_style == Some(style_index) {
++        if inline_object.is_none() && self.run_style == Some(style_index) {
+             return Some(None);
+         }
+-        self.run_style = Some(style_index);
++        self.run_style = inline_object.is_none().then_some(style_index);
+         let flags = unit_flags(&data.styles[usize::from(style_index)]);
+-        let kind = self.unit_kind(data, run.index, style_index, flags)?;
++        let kind = self.unit_kind(data, run.index, style_index, inline_object, flags)?;
+         match self.current_kind {
+             Some(current) if current.same(kind) => Some(None),
+             _ => Some(Some(kind)),
+@@ -453,12 +655,14 @@ impl Builder {
+         data: &LayoutData<B>,
+         run_idx: usize,
+         style_index: u16,
++        atom: Option<&Atom<'_>>,
+         mut flags: u32,
+     ) -> Option<UnitKind> {
+         let (extents, aligned) = unit_extents(
+             data,
+             run_idx,
+             style_index,
++            atom,
+             &mut self.contributed,
+             &mut self.subtrees,
+         )?;
+@@ -512,7 +716,7 @@ impl Builder {
+             .rfind(|(_, run)| !run.range.byte_range.is_empty())?;
+         let cluster = run.shaped_clusters_range.end.checked_sub(1)?;
+         let style_index = data.shaped_text.cluster_style_index(cluster);
+-        let kind = self.unit_kind(data, run_idx, style_index, 0)?;
++        let kind = self.unit_kind(data, run_idx, style_index, None, 0)?;
+         Some(Some(self.intern_kind(kind)?))
+     }
+
+@@ -532,17 +736,32 @@ impl Builder {
+         if trailing.is_some() {
+             flags |= HAS_TRAILING;
+         }
+-        let trailing_kind = trailing.unwrap_or_default();
+         let segments = self.advances.len();
++        let trailing_kind = trailing.unwrap_or_default();
++        let (prose_flags, last_hang) = self.detect_prose_flags();
++        if prose_flags {
++            flags |= FULL_PROSE_FLAGS;
++        }
++        if last_hang {
++            flags |= FULL_LAST_HANG;
++        }
++        let inflow_words = if self.inflow_boxes.is_empty() {
++            0
++        } else {
++            flags |= FULL_HAS_INFLOW_BOXES;
++            1 + 4 * self.inflow_boxes.len()
++        };
++        let flag_words = flag_word_count(segments, prose_flags);
+         let mut words = Vec::with_capacity(
+             HEADER
+                 + segments
+-                + segments.div_ceil(4)
++                + flag_words
+                 + self.units.len()
+                 + 3 * self.kinds.len()
+                 + 3 * self.aligned.len()
+                 + 2 * self.hangs.len()
+-                + self.boxes.len(),
++                + self.boxes.len()
++                + inflow_words,
+         );
+
+         let mut header = [0; HEADER];
+@@ -560,7 +779,9 @@ impl Builder {
+         words.extend(header);
+
+         words.extend(self.advances.iter().map(|advance| advance.to_bits()));
+-        words.extend(self.flags.chunks(4).map(pack_flags));
++        if !prose_flags {
++            words.extend(self.flags.chunks(4).map(pack_flags));
++        }
+         words.extend(
+             self.units
+                 .iter()
+@@ -580,11 +801,46 @@ impl Builder {
+             words.extend([advance.to_bits(), hanging.to_bits()]);
+         }
+         words.extend_from_slice(&self.boxes);
++        if !self.inflow_boxes.is_empty() {
++            words.push(u32::try_from(self.inflow_boxes.len()).ok()?);
++            for entry in &self.inflow_boxes {
++                let entry = (*entry)?;
++                words.extend([
++                    entry.segment,
++                    entry.baseline_offset.to_bits(),
++                    entry.ascent.to_bits(),
++                    entry.gap_before.to_bits(),
++                ]);
++            }
++        }
+         Some(BreakSummary {
+             words: words.into_boxed_slice(),
+         })
+     }
+
++    fn detect_prose_flags(&self) -> (bool, bool) {
++        if self.hangs.len() > 1 {
++            return (false, false);
++        }
++        let has_hang = !self.hangs.is_empty();
++        let hang_bit = if has_hang { 1 << HANG_SHIFT } else { 0 };
++        let last_hang = has_hang
++            && self
++                .flags
++                .last()
++                .is_some_and(|&f| (f & !SOFT_WRAP) == hang_bit);
++        let prose_flags = match self.flags.as_slice() {
++            [] => true,
++            [only] => *only == if last_hang { hang_bit } else { 0 },
++            [first, middle @ .., last] => {
++                *first == hang_bit
++                    && middle.iter().all(|&f| f == (SOFT_WRAP | hang_bit))
++                    && *last == (SOFT_WRAP | if last_hang { hang_bit } else { 0 })
++            }
++        };
++        (prose_flags, prose_flags && last_hang)
++    }
++
+     /// Store the open segment, if it has any atoms, and start a new one.
+     fn close_segment(&mut self) -> Option<()> {
+         let segment = core::mem::take(&mut self.segment);
+@@ -643,6 +899,11 @@ fn pack_flags(flags: &[u8]) -> u32 {
+         .fold(0, |word, &flag| word << 8 | u32::from(flag))
+ }
+
++#[inline]
++const fn flag_word_count(segments: usize, prose_flags: bool) -> usize {
++    if prose_flags { 0 } else { segments.div_ceil(4) }
++}
++
+ /// Section offsets into [`BreakSummary::words`].
+ #[derive(Clone, Copy)]
+ struct Sections {
+@@ -655,6 +916,11 @@ struct Sections {
+     hangs: usize,
+     boxes: usize,
+     box_count: usize,
++    inflow_boxes: usize,
++    inflow_box_count: usize,
++    prose_has_hang: bool,
++    prose_flags: bool,
++    prose_last_hang: bool,
+ }
+
+ /// Where a line sits, as [`LineMetrics`](crate::LineMetrics) reports it.
+@@ -678,12 +944,23 @@ impl BreakSummary {
+         let unit_count = self.words[H_UNITS] as usize;
+         let kind_count = (self.words[H_COUNTS] & 0xff) as usize;
+         let hang_count = ((self.words[H_COUNTS] >> 8) & 0xff) as usize;
++        let hflags = self.words[H_COUNTS] >> 24;
++        let prose_flags = hflags & FULL_PROSE_FLAGS != 0;
++        let prose_last_hang = hflags & FULL_LAST_HANG != 0;
+         let aligned_count = ((self.words[H_TRAILING] >> 8) & 0xff) as usize;
+         let flags = HEADER + segments;
+-        let units = flags + segments.div_ceil(4);
++        let units = flags + flag_word_count(segments, prose_flags);
+         let kinds = units + unit_count;
+         let aligned = kinds + 3 * kind_count;
+         let hangs = aligned + 3 * aligned_count;
++        let boxes = hangs + 2 * hang_count;
++        let box_count = (self.words[H_TRAILING] >> 16) as usize;
++        let (inflow_boxes, inflow_box_count) = if hflags & FULL_HAS_INFLOW_BOXES != 0 {
++            let count_pos = boxes + box_count;
++            (count_pos + 1, self.words[count_pos] as usize)
++        } else {
++            (0, 0)
++        };
+         Sections {
+             segments,
+             flags,
+@@ -692,8 +969,13 @@ impl BreakSummary {
+             kinds,
+             aligned,
+             hangs,
+-            boxes: hangs + 2 * hang_count,
+-            box_count: (self.words[H_TRAILING] >> 16) as usize,
++            boxes,
++            box_count,
++            inflow_boxes,
++            inflow_box_count,
++            prose_has_hang: hang_count == 1,
++            prose_flags,
++            prose_last_hang,
+         }
+     }
+
+@@ -724,6 +1006,10 @@ impl BreakSummary {
+         (self.words[H_COUNTS] >> 16) & 0xff
+     }
+
++    fn strut(&self) -> Extents {
++        self.extents_at(H_STRUT)
++    }
++
+     fn extents_at(&self, index: usize) -> Extents {
+         Extents {
+             over: f32::from_bits(self.words[index]),
+@@ -736,6 +1022,21 @@ impl BreakSummary {
+     }
+
+     fn flags(&self, sections: Sections, segment: usize) -> u8 {
++        if sections.prose_flags {
++            let hang = if sections.prose_has_hang {
++                1 << HANG_SHIFT
++            } else {
++                0
++            };
++            let is_last = segment + 1 == sections.segments;
++            let sw = if segment > 0 { SOFT_WRAP } else { 0 };
++            let h = if !is_last || sections.prose_last_hang {
++                hang
++            } else {
++                0
++            };
++            return sw | h;
++        }
+         (self.words[sections.flags + segment / 4] >> (8 * (segment % 4))) as u8
+     }
+
+@@ -778,6 +1079,16 @@ impl BreakSummary {
+         unit
+     }
+
++    fn inflow_box_at(&self, sections: Sections, index: usize) -> InFlowBoxEntry {
++        let base = sections.inflow_boxes + 4 * index;
++        InFlowBoxEntry {
++            segment: self.words[base],
++            baseline_offset: f32::from_bits(self.words[base + 1]),
++            ascent: f32::from_bits(self.words[base + 2]),
++            gap_before: f32::from_bits(self.words[base + 3]),
++        }
++    }
++
+     /// Break the lines as [`Layout::break_all_lines`] with `Some(max_advance)` would after
+     /// [`Layout::set_text_indent`] with `indent_amount` and `indent_options`.
+     ///
+@@ -795,12 +1106,15 @@ impl BreakSummary {
+         let sections = self.sections();
+         let header_flags = self.header_flags();
+         let quantize = header_flags & QUANTIZE != 0;
+-        let strut = self.extents_at(H_STRUT);
++        let strut = self.strut();
+         let count = sections.segments;
+
+         let mut lines: Vec<SummaryLine> = Vec::new();
+         // The first segment of each line, kept to find the lines of out-of-flow boxes.
+         let mut line_starts: Vec<usize> = Vec::new();
++        let mut inflow_boxes: Vec<SummaryInFlowBox> = Vec::with_capacity(sections.inflow_box_count);
++        let mut line_inflow: Vec<(usize, f32)> = Vec::new();
++        let mut next_inflow: usize = 0;
+         let mut line_y = 0_f64;
+         let mut height = 0_f64;
+         let mut width = 0_f32;
+@@ -824,13 +1138,15 @@ impl BreakSummary {
+             if line_start != count && self.flags(sections, line_start) & UNSAFE_BREAK != 0 {
+                 return None;
+             }
++            let line_inflow_start = next_inflow;
+             let mut x = 0_f32;
+             let mut extents = strut;
+             aligned.clear();
++            line_inflow.clear();
+             let mut may_break_emergency = false;
+-            // The last regular break opportunity: segment, pen, extents and the number of aligned
+-            // subtree entries before it.
+-            let mut boundary: Option<(usize, f32, Extents, usize)> = None;
++            // The last regular break opportunity: segment, pen, extents, aligned count, and
++            // recorded in-flow box count before it.
++            let mut boundary: Option<(usize, f32, Extents, usize, usize)> = None;
+
+             let reason = loop {
+                 if segment == count {
+@@ -846,7 +1162,7 @@ impl BreakSummary {
+                     break BreakReason::Explicit;
+                 }
+                 if flags & SOFT_WRAP != 0 && lagged_wrap && x != 0. {
+-                    boundary = Some((segment, x, extents, aligned.len()));
++                    boundary = Some((segment, x, extents, aligned.len(), line_inflow.len()));
+                 }
+                 lagged_wrap = kind.flags & UNIT_WRAP != 0;
+                 may_break_emergency |= kind.flags & UNIT_EMERGENCY != 0;
+@@ -861,11 +1177,15 @@ impl BreakSummary {
+                         return None;
+                     }
+                     if end > max {
+-                        if let Some((at, at_x, at_extents, at_aligned)) = boundary {
++                        if let Some((at, at_x, at_extents, at_aligned, at_inflow)) = boundary {
+                             segment = at;
+                             x = at_x;
+                             extents = at_extents;
+                             aligned.truncate(at_aligned);
++                            line_inflow.truncate(at_inflow);
++                            next_inflow = line_inflow
++                                .last()
++                                .map_or(line_inflow_start, |&(idx, _)| idx + 1);
+                             unit = self.unit_of(sections, segment);
+                             break BreakReason::Regular;
+                         }
+@@ -873,6 +1193,12 @@ impl BreakSummary {
+                             return None;
+                         }
+                     }
++                    if next_inflow < sections.inflow_box_count
++                        && self.inflow_box_at(sections, next_inflow).segment as usize == segment
++                    {
++                        line_inflow.push((next_inflow, x));
++                        next_inflow += 1;
++                    }
+                     x = end;
+                 }
+                 if let Some((hang_advance, _)) = self.hang(sections, flags) {
+@@ -899,6 +1225,16 @@ impl BreakSummary {
+             let hanging = self.line_hanging(sections, line_start, segment, reason, x, max)?;
+             width = width.max(x + line_indent.max(0.) - hanging);
+
++            let line_index = u32::try_from(lines.len()).ok()?;
++            for &(box_idx, box_x) in &line_inflow {
++                let entry = self.inflow_box_at(sections, box_idx);
++                inflow_boxes.push(SummaryInFlowBox {
++                    line: line_index,
++                    x: (box_x + entry.gap_before) + line_indent,
++                    y: (metrics.baseline - entry.baseline_offset) - entry.ascent,
++                });
++            }
++
+             lines.push(SummaryLine {
+                 break_reason: reason,
+                 line_height: metrics.line_height,
+@@ -916,12 +1252,16 @@ impl BreakSummary {
+             }
+         }
+
++        if inflow_boxes.len() != sections.inflow_box_count {
++            return None;
++        }
+         let box_lines = self.box_lines(sections, &line_starts)?;
+         Some(SummaryLines {
+             width,
+             height: height as f32,
+             lines,
+             box_lines,
++            inflow_boxes,
+         })
+     }
+
+@@ -1129,6 +1469,7 @@ fn unit_extents<B: Brush>(
+     data: &LayoutData<B>,
+     run_idx: usize,
+     style_index: u16,
++    atom: Option<&Atom<'_>>,
+     contributed: &mut Vec<u16>,
+     subtrees: &mut SubtreeHistory,
+ ) -> Option<(Extents, Option<(u32, Extents)>)> {
+@@ -1138,7 +1479,7 @@ fn unit_extents<B: Brush>(
+     metrics.add_text_boxes(
+         run_idx,
+         style_index,
+-        &[],
++        atom.map_or(&[][..], |atom| atom.characters()),
+         data,
+         contributed,
+         subtrees,
+diff --git a/src/layout/mod.rs b/src/layout/mod.rs
+index f10c353..5b9b752 100644
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -30,6 +30,6 @@ pub use layout::Layout;
+ pub use line::{GlyphRun, Line, LineMetrics, PositionedInlineBox, PositionedLayoutItem};
+ pub use line_break::{
+     BreakLines, BreakSummary, BreakerState, FloatedBoxData, LineBreakData, MaxHeightBreakData,
+-    SummaryLine, SummaryLines, YieldData,
++    SummaryInFlowBox, SummaryLine, SummaryLines, YieldData,
+ };
+ pub use run::Run;

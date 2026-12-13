@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Sat, 1 Aug 2026 18:01:34 +0100
+Subject: [PATCH] Parse each SVG once
+
+Every SVG went through roxmltree twice: once to read the root's
+intrinsic dimensions, then again over `parse_src` to build the tree. But
+`parse_src` is only a different string when a derived axis forced the
+root to be rewritten. Otherwise it is `text`, and the second pass re-did
+the first byte for byte; on one heavy page, 136 inline svgs' worth.
+
+Icon systems then emit one `<svg>` per use site, so box construction
+kept handing usvg the same bytes over and over: of one page's 136, only
+47 are distinct. Cache on the exact source. The serialized outer_html
+already carries the computed fill/color stamps, so two svgs that paint
+differently cannot share a key, and the tree is behind an Arc that
+nothing mutates, so a hit is a refcount bump. A parse that resolved an
+external <image> href read the image cache too, so its tree depends on
+more than the source and is not cached.
+
+SVG text resolves against the document's font context (upstream since
+0.3.0-beta.7), so registering a web font drops the cache, and
+`clear_svg_tree_cache` lets an embedder that adds faces of its own do the
+same. The cap flushes rather than evicts, which is crude but bounds an
+animating svg that re-serializes every frame.
+
+This used to also give usvg the embedder's fonts through a fontdb of its
+own (`register_svg_font`); upstream's `SvgFontResolver` made that
+redundant.
+
+Co-authored-by: bpereira <bpereira@cloudflare.com>
+---
+ src/document.rs |  3 ++
+ src/util.rs     | 83 +++++++++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 83 insertions(+), 3 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index 19644dc..21e7c42 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -2151,6 +2151,9 @@ impl BaseDocument {
+                     });
+                 }
+                 drop(global_font_ctx);
++                // SVG text resolves against the document's fonts too.
++                #[cfg(feature = "svg")]
++                crate::util::clear_svg_tree_cache();
+
+                 // Font-relative CSS units can have been computed with the fallback face.
+                 if let Some(root_id) = self.try_root_element().map(|root| root.id) {
+diff --git a/src/util.rs b/src/util.rs
+index 32967f0..25c5d69 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -40,7 +40,39 @@ pub fn decode_font_bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
+ }
+
+ #[cfg(feature = "svg")]
+-use std::sync::{Arc, Mutex};
++use std::sync::{Arc, LazyLock, Mutex};
++
++/// Parsed trees keyed by the exact source they were built from. Icon systems
++/// repeat one `<svg>` per use site (136 inline svgs, 47 distinct on one
++/// heavy page), and
++/// box construction re-parses each from scratch.
++///
++/// Bounded because a mutating `<svg>` re-serializes on every write,
++/// so an animated one would otherwise add an entry per frame forever.
++#[cfg(feature = "svg")]
++static SVG_TREE_CACHE: LazyLock<
++    std::sync::RwLock<std::collections::HashMap<Box<str>, crate::node::SvgImageData>>,
++> = LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
++
++#[cfg(feature = "svg")]
++const SVG_TREE_CACHE_CAP: usize = 512;
++
++/// Bumped by every clear, so a parse that overlapped one can tell.
++#[cfg(feature = "svg")]
++static SVG_TREE_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// Drop every cached tree. Text in a tree is resolved against the fonts its
++/// document had at parse time, so a face arriving later invalidates anything
++/// already built.
++#[cfg(feature = "svg")]
++pub fn clear_svg_tree_cache() {
++    // Bump before the clear, never after: a parse in flight checks this on the
++    // way in and would otherwise repopulate the cache with a stale tree.
++    SVG_TREE_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++    if let Ok(mut cache) = SVG_TREE_CACHE.write() {
++        cache.clear();
++    }
++}
+
+ /// Which kind of CSS image layer list (`background-image` or `mask-image`) to
+ /// flush from style to dedicated storage on the node.
+@@ -147,8 +179,6 @@ pub fn walk_tree(indent: usize, node: &Node) {
+     }
+ }
+
+-/// Parse an SVG image that loads no external resources (`parse_svg(source, None)`).
+-#[cfg(feature = "svg")]
+ /// SVG fragment views: `image.svg#viewname` selects a `<view>` whose
+ /// viewBox (and preserveAspectRatio, when present) override the root's
+ /// (SVG2 linking.html#ViewElement). usvg has no fragment handling, so
+@@ -288,6 +318,8 @@ pub fn apply_svg_target_fragment(source: &str, fragment: &str) -> Option<String>
+     changed.then_some(out)
+ }
+
++/// Parse an SVG image that loads no external resources (`parse_svg(source, None)`).
++#[cfg(feature = "svg")]
+ pub fn parse_svg_image(source: &[u8]) -> Result<crate::node::SvgImageData, usvg::Error> {
+     parse_svg(source, None)
+ }
+@@ -314,11 +346,56 @@ pub(crate) fn parse_svg(
+         &crate::url::DocumentUrl,
+         &std::collections::HashMap<String, crate::node::ImageData>,
+     )>,
++) -> Result<crate::node::SvgImageData, usvg::Error> {
++    // Cheap to hand back: SvgImageData is an Arc<Tree> plus three scalars.
++    let cache_key: Option<&str> = std::str::from_utf8(source).ok();
++    if let Some(key) = cache_key {
++        if let Ok(cache) = SVG_TREE_CACHE.read() {
++            if let Some(hit) = cache.get(key) {
++                return Ok(hit.clone());
++            }
++        }
++    }
++
++    // Read before the fonts are: a registration landing mid-parse invalidates
++    // what comes out of it, and wasm's single thread is not the only embedder.
++    let generation = SVG_TREE_CACHE_GEN.load(std::sync::atomic::Ordering::SeqCst);
++    // A tree that asked for an external image depends on the image cache, not
++    // only on its source, so it is never cached.
++    let resolved_href = std::sync::atomic::AtomicBool::new(false);
++    let parsed = parse_svg_uncached(source, font_ctx, images, &resolved_href)?;
++
++    if let Some(key) = cache_key
++        && !resolved_href.load(std::sync::atomic::Ordering::Relaxed)
++    {
++        if let Ok(mut cache) = SVG_TREE_CACHE.write() {
++            if generation == SVG_TREE_CACHE_GEN.load(std::sync::atomic::Ordering::SeqCst) {
++                if cache.len() >= SVG_TREE_CACHE_CAP {
++                    cache.clear();
++                }
++                cache.insert(key.into(), parsed.clone());
++            }
++        }
++    }
++
++    Ok(parsed)
++}
++
++#[cfg(feature = "svg")]
++fn parse_svg_uncached(
++    source: &[u8],
++    font_ctx: &Mutex<parley::FontContext>,
++    images: Option<(
++        &crate::url::DocumentUrl,
++        &std::collections::HashMap<String, crate::node::ImageData>,
++    )>,
++    resolved_href: &std::sync::atomic::AtomicBool,
+ ) -> Result<crate::node::SvgImageData, usvg::Error> {
+     let resolvers = usvg::Resolvers {
+         image_href: usvg::ImageHrefResolver {
+             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+             resolve_string: Box::new(move |href, _, _| {
++                resolved_href.store(true, std::sync::atomic::Ordering::Relaxed);
+                 let (base_url, image_cache) = images?;
+                 svg_image_kind(image_cache.get(base_url.resolve_relative(href)?.as_str())?)
+             }),

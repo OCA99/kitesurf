@@ -1,0 +1,1927 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 24 Oct 2026 23:50:19 +0100
+Subject: [PATCH] Compact retained shaped text
+
+A shaped paragraph keeps one Character per source character and one
+ShapedCluster per cluster, so their size dominates retained text:
+
+- Shaped text buffers drop their growth slack once shaping is done.
+- A cluster stores only the start of its characters; its end comes from
+  the next cluster or the shaped-text boundary. A ShapedSlice carries
+  the end of its last cluster, since a reshaped run's clusters need not
+  be followed by the cluster holding its next character.
+- A character's grapheme start is a bit next to its whitespace class,
+  which is read through Character::whitespace(), since CharacterFlags
+  has no bit left.
+- Glyph, variation coordinate and font feature buffers are thin vectors,
+  since most clusters have one inline glyph and most runs no variations
+  or features.
+- Cluster and character positions come from sparse indices: a u32 base
+  per 1024 clusters plus a 13-bit delta in the cluster's flags
+  (ShapedCluster 24 -> 12 bytes, Character 12 -> 4 bytes on wasm32),
+  falling back to one base per cluster if a delta overflows. Reshaped
+  text keeps its own cluster index and reads byte offsets through the
+  source's character index.
+
+Range access, shaping and reshaping output are unchanged.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ Cargo.toml               |   4 +
+ src/shape/atom.rs        | 252 +++++++++++--------
+ src/shape/data.rs        | 528 +++++++++++++++++++++++++++++++++++----
+ src/shape/reshape.rs     | 131 +++++-----
+ src/shape/shaped_text.rs | 234 +++++++++++++----
+ 5 files changed, 868 insertions(+), 281 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 9e4b6f4..151ef77 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -89,6 +89,10 @@ default-features = false
+ version = "0.1.2"
+ default-features = false
+
++[dependencies.thin-vec]
++version = "0.2"
++default-features = false
++
+ [dependencies.parley_data]
+ version = "0.14.0"
+ default-features = false
+diff --git a/src/shape/atom.rs b/src/shape/atom.rs
+index 74a7be7..913b8a7 100644
+--- a/src/shape/atom.rs
++++ b/src/shape/atom.rs
+@@ -3,9 +3,11 @@
+
+ use core::ops::Range;
+
++use thin_vec::ThinVec;
++
+ use crate::{Glyph, shape::Whitespace};
+
+-use super::data::{Character, ShapedCluster};
++use super::data::{CharIndex, Character, ClusterIndex, ShapedCluster, graphemes_overlapped};
+
+ /// A slice of shaped text.
+ ///
+@@ -21,14 +23,23 @@ use super::data::{Character, ShapedCluster};
+ pub struct ShapedSlice<'a> {
+     /// Characters of shaped text.
+     ///
+-    /// Most character indices (like [`ShapedCluster::chars_range`]) index into this array.
++    /// Most character indices (like [`Self::cluster_chars_start`]) index into this array.
+     pub(crate) characters: &'a [Character],
+
+     pub(crate) shaped_clusters: &'a [ShapedCluster],
+-    pub(crate) glyphs: &'a [Glyph],
++    /// A thin pointer, so the slice is no larger for carrying the indices.
++    pub(crate) glyphs: &'a ThinVec<Glyph>,
++    /// The first character of each of [`Self::shaped_clusters`].
++    pub(crate) cluster_index: &'a ClusterIndex,
++    /// The source text byte offset of each of [`Self::characters`].
++    pub(crate) char_index: &'a CharIndex,
+
+     /// The range of [`Self::shaped_clusters`] this slice covers.
+     pub(crate) clusters: core::range::Range<u32>,
++    /// The end of the characters of this slice's last cluster, or of the slice's start if it is
++    /// empty. Clusters store only their start, and a reshaped run's clusters need not be followed
++    /// by the cluster holding its next character.
++    pub(crate) chars_end: u32,
+ }
+
+ impl<'a> ShapedSlice<'a> {
+@@ -40,15 +51,24 @@ impl<'a> ShapedSlice<'a> {
+         if self.clusters.start == self.clusters.end {
+             0..0
+         } else {
+-            self.shaped_clusters[self.clusters.start as usize]
+-                .chars_range()
+-                .start
+-                ..self.shaped_clusters[self.clusters.end as usize - 1]
+-                    .chars_range()
+-                    .end
++            self.cluster_chars_start(self.clusters.start)..self.chars_end
+         }
+     }
+
++    /// The index of the first character of the shaped cluster at `cluster_idx` in
++    /// [`Self::characters`].
++    #[inline(always)]
++    pub fn cluster_chars_start(&self, cluster_idx: u32) -> u32 {
++        self.cluster_index
++            .cluster_chars_start(self.shaped_clusters, cluster_idx as usize)
++    }
++
++    /// The style index of the shaped cluster at `cluster_idx`: that of its first character.
++    #[inline(always)]
++    pub fn cluster_style_index(&self, cluster_idx: u32) -> u16 {
++        self.characters[self.cluster_chars_start(cluster_idx) as usize].style_index
++    }
++
+     /// The [`Character`]s spanned by this shaped slice.
+     #[inline(always)]
+     pub fn characters(&self) -> &'a [Character] {
+@@ -70,7 +90,7 @@ impl<'a> ShapedSlice<'a> {
+     #[inline]
+     pub fn grapheme_continues_before(&self) -> bool {
+         let char_range = self.char_range();
+-        !char_range.is_empty() && !self.characters[char_range.start as usize].grapheme_start
++        !char_range.is_empty() && !self.characters[char_range.start as usize].is_grapheme_start()
+     }
+
+     /// Whether the grapheme containing this slice's last character continues after the slice.
+@@ -83,7 +103,7 @@ impl<'a> ShapedSlice<'a> {
+             && self
+                 .characters
+                 .get(char_range.end as usize)
+-                .is_some_and(|character| !character.grapheme_start)
++                .is_some_and(|character| !character.is_grapheme_start())
+     }
+
+     /// The [`Character`]s within this slice spanned by `chars_range`.
+@@ -114,6 +134,23 @@ impl<'a> ShapedSlice<'a> {
+         self.shaped_clusters_in(self.shaped_clusters_range())
+     }
+
++    /// The character range of the shaped cluster at `cluster_idx`.
++    ///
++    /// `cluster_idx` is an absolute index into the underlying shaped text.
++    #[inline(always)]
++    pub fn shaped_cluster_char_range(&self, cluster_idx: u32) -> Range<u32> {
++        debug_assert!(
++            self.clusters.start <= cluster_idx && cluster_idx < self.clusters.end,
++            "cluster index out of this slice's range"
++        );
++        let end = if cluster_idx + 1 == self.clusters.end {
++            self.chars_end
++        } else {
++            self.cluster_chars_start(cluster_idx + 1)
++        };
++        self.cluster_chars_start(cluster_idx)..end
++    }
++
+     /// The [`ShapedCluster`]s spanned by `clusters_range`.
+     #[inline(always)]
+     pub fn shaped_clusters_in(&self, clusters_range: Range<u32>) -> &'a [ShapedCluster] {
+@@ -135,9 +172,16 @@ impl<'a> ShapedSlice<'a> {
+             let pos = self.text_byte_at(chars.start);
+             return pos..pos;
+         }
+-        let first = &self.characters[chars.start as usize];
+-        let last = &self.characters[chars.end as usize - 1];
+-        first.text_byte_start as usize..last.text_byte_range().end
++        let first = self.char_byte_range(chars.start);
++        let last = self.char_byte_range(chars.end - 1);
++        first.start..last.end
++    }
++
++    /// The byte range in the source text of the character at `char_idx`.
++    #[inline]
++    pub fn char_byte_range(&self, char_idx: u32) -> Range<usize> {
++        self.char_index
++            .char_byte_range(self.characters, char_idx as usize)
+     }
+
+     /// The byte position in the source text of the character boundary at `char_idx`.
+@@ -157,9 +201,10 @@ impl<'a> ShapedSlice<'a> {
+         if char_idx == char_range.end {
+             // The character after this boundary is outside this slice, and may not exist. We use
+             // the boundary behind the last character of this slice instead.
+-            self.characters[char_idx as usize - 1].text_byte_range().end
++            self.char_byte_range(char_idx - 1).end
+         } else {
+-            self.characters[char_idx as usize].text_byte_start as usize
++            self.char_index
++                .char_byte_start(self.characters, char_idx as usize) as usize
+         }
+     }
+
+@@ -231,9 +276,17 @@ impl<'a> ShapedSlice<'a> {
+                 || self.shaped_clusters[cluster as usize].is_grapheme_start(),
+             "cluster is not an atom boundary"
+         );
+-        Atoms {
+-            slice: *self,
+-            cluster_idx: cluster,
++        Atoms::new(*self, cluster, self.cluster_boundary_char(cluster))
++    }
++
++    /// The character boundary in front of the shaped cluster at `cluster_idx`, which may be one
++    /// past the last cluster.
++    #[inline(always)]
++    fn cluster_boundary_char(&self, cluster_idx: u32) -> u32 {
++        if cluster_idx == self.clusters.end {
++            self.chars_end
++        } else {
++            self.cluster_chars_start(cluster_idx)
+         }
+     }
+
+@@ -245,18 +298,14 @@ impl<'a> ShapedSlice<'a> {
+     /// [`Atom::cursor_after`].
+     #[inline]
+     pub fn atom_at_char(&self, char_index: u32) -> Option<Atom<'a>> {
+-        let shaped_clusters =
+-            &self.shaped_clusters[self.clusters.start as usize..self.clusters.end as usize];
+-
+-        let idx = shaped_clusters
+-            .partition_point(|cluster| cluster.chars_range().start <= char_index)
++        let idx = self
++            .cluster_partition_point(|start| start <= char_index)
+             .checked_sub(1)?;
+-        if shaped_clusters[idx].chars_range().end <= char_index {
++        let mut idx = idx as u32 + self.clusters.start;
++        if self.shaped_cluster_char_range(idx).end <= char_index {
+             return None;
+         }
+
+-        let mut idx = idx as u32;
+-        idx += self.clusters.start;
+         while idx > self.clusters.start && !self.shaped_clusters[idx as usize].is_grapheme_start() {
+             idx -= 1;
+         }
+@@ -272,21 +321,18 @@ impl<'a> ShapedSlice<'a> {
+     /// [`Atom::cursor_after`].
+     #[inline]
+     pub fn atom_at_text_byte(&self, text_byte: u32) -> Option<Atom<'a>> {
+-        let shaped_clusters =
+-            &self.shaped_clusters[self.clusters.start as usize..self.clusters.end as usize];
+-
+-        let idx = shaped_clusters
+-            .partition_point(|cluster| {
+-                self.characters[cluster.chars_range().start as usize].text_byte_start <= text_byte
++        let idx = self
++            .cluster_partition_point(|start| {
++                self.char_index.char_byte_start(self.characters, start as usize) <= text_byte
+             })
+             .checked_sub(1)?;
+-        let last_character = self.characters[shaped_clusters[idx].chars_range().end as usize - 1];
+-        if last_character.text_byte_range().end <= text_byte as usize {
++        let cluster_idx = idx as u32 + self.clusters.start;
++        let char_end = self.shaped_cluster_char_range(cluster_idx).end;
++        if self.char_byte_range(char_end - 1).end <= text_byte as usize {
+             return None;
+         }
+
+-        let mut idx = idx as u32;
+-        idx += self.clusters.start;
++        let mut idx = cluster_idx;
+         while idx > self.clusters.start && !self.shaped_clusters[idx as usize].is_grapheme_start() {
+             idx -= 1;
+         }
+@@ -294,6 +340,13 @@ impl<'a> ShapedSlice<'a> {
+         Some(self.atoms_from(idx).next().unwrap())
+     }
+
++    /// The number of this slice's clusters, from the start, whose first character satisfies
++    /// `pred`, which must hold for a prefix of the clusters.
++    pub(crate) fn cluster_partition_point(&self, pred: impl FnMut(u32) -> bool) -> usize {
++        self.cluster_index
++            .partition_point(self.shaped_clusters, self.clusters.into(), pred)
++    }
++
+     /// Narrow the shaped slice to the given range of clusters.
+     ///
+     /// The range indexes into [`Self::shaped_clusters`] and must be a subrange of
+@@ -312,8 +365,14 @@ impl<'a> ShapedSlice<'a> {
+             self.clusters.start <= clusters.start && clusters.end <= self.clusters.end,
+             "narrowed cluster range out of this slice's range"
+         );
++        let chars_end = if clusters.end == self.clusters.end {
++            self.chars_end
++        } else {
++            self.cluster_chars_start(clusters.end)
++        };
+         Self {
+             clusters: clusters.into(),
++            chars_end,
+             ..*self
+         }
+     }
+@@ -351,7 +410,8 @@ impl<'a> ShapedSlice<'a> {
+             return 0.0;
+         }
+         let cluster = &self.shaped_clusters[cluster_idx as usize];
+-        cluster.advance / cluster.graphemes_overlapped(self.characters) as f32
++        let chars = self.shaped_cluster_char_range(cluster_idx);
++        cluster.advance / graphemes_overlapped(chars, self.characters) as f32
+     }
+ }
+
+@@ -417,9 +477,21 @@ pub struct Atoms<'a> {
+
+     /// The gap we're pointing at.
+     cluster_idx: u32,
++
++    /// The character boundary at `cluster_idx`.
++    char_idx: u32,
+ }
+
+ impl<'a> Atoms<'a> {
++    #[inline(always)]
++    fn new(slice: ShapedSlice<'a>, cluster_idx: u32, char_idx: u32) -> Self {
++        Self {
++            slice,
++            cluster_idx,
++            char_idx,
++        }
++    }
++
+     /// Get the atom logically preceding the cursor.
+     ///
+     /// See also [`Self::next`].
+@@ -438,14 +510,12 @@ impl<'a> Atoms<'a> {
+             advance += self.slice.shaped_clusters[idx as usize].advance;
+         }
+         self.cluster_idx = idx;
++        let char_end = self.char_idx;
++        self.char_idx = self.slice.cluster_chars_start(idx);
+         Some(Atom {
+             slice: self.slice,
+             clusters: (idx..end).into(),
+-            chars: (self.slice.shaped_clusters[idx as usize].chars_range().start
+-                ..self.slice.shaped_clusters[end as usize - 1]
+-                    .chars_range()
+-                    .end)
+-                .into(),
++            chars: (self.char_idx..char_end).into(),
+             advance,
+         })
+     }
+@@ -463,7 +533,7 @@ impl<'a> Iterator for Atoms<'a> {
+     /// Get the atom logically following the cursor.
+     ///
+     /// See also [`Self::prev`].
+-    #[inline]
++    #[inline(always)]
+     fn next(&mut self) -> Option<Atom<'a>> {
+         let start = self.cluster_idx;
+         let bound = self.slice.clusters.end;
+@@ -478,16 +548,12 @@ impl<'a> Iterator for Atoms<'a> {
+             idx += 1;
+         }
+         self.cluster_idx = idx;
++        let char_start = self.char_idx;
++        self.char_idx = self.slice.cluster_boundary_char(idx);
+         Some(Atom {
+             slice: self.slice,
+             clusters: (start..idx).into(),
+-            chars: (self.slice.shaped_clusters[start as usize]
+-                .chars_range()
+-                .start
+-                ..self.slice.shaped_clusters[idx as usize - 1]
+-                    .chars_range()
+-                    .end)
+-                .into(),
++            chars: (char_start..self.char_idx).into(),
+             advance,
+         })
+     }
+@@ -544,6 +610,7 @@ impl<'a> Atom<'a> {
+     pub fn slice(&self) -> ShapedSlice<'a> {
+         ShapedSlice {
+             clusters: self.clusters,
++            chars_end: self.chars.end,
+             ..self.slice
+         }
+     }
+@@ -598,7 +665,7 @@ impl<'a> Atom<'a> {
+     /// [`ShapedSlice::grapheme_continues_before`].
+     #[inline]
+     pub fn grapheme_continues_before(&self) -> bool {
+-        !self.slice.characters[self.chars.start as usize].grapheme_start
++        !self.slice.characters[self.chars.start as usize].is_grapheme_start()
+     }
+
+     /// Whether this atom's grapheme continues after the atom's last character.
+@@ -610,23 +677,17 @@ impl<'a> Atom<'a> {
+         self.slice
+             .characters
+             .get(self.chars.end as usize)
+-            .is_some_and(|character| !character.grapheme_start)
++            .is_some_and(|character| !character.is_grapheme_start())
+     }
+
+     /// Get a cursor to walk atoms, starting logically before this atom.
+     pub fn cursor_before(&self) -> Atoms<'a> {
+-        Atoms {
+-            slice: self.slice,
+-            cluster_idx: self.clusters.start,
+-        }
++        Atoms::new(self.slice, self.clusters.start, self.chars.start)
+     }
+
+     /// Get a cursor to walk atoms, starting logically after this atom.
+     pub fn cursor_after(&self) -> Atoms<'a> {
+-        Atoms {
+-            slice: self.slice,
+-            cluster_idx: self.clusters.end,
+-        }
++        Atoms::new(self.slice, self.clusters.end, self.chars.end)
+     }
+ }
+
+@@ -659,37 +720,26 @@ impl<'a> Graphemes<'a> {
+         }
+         let grapheme_end = self.char_idx;
+         let mut idx = grapheme_end - 1;
+-        if idx
+-            < self.slice.shaped_clusters[self.cluster_idx as usize]
+-                .chars_range()
+-                .start
+-        {
++        let mut cluster_start = self.slice.cluster_chars_start(self.cluster_idx);
++        if idx < cluster_start {
+             self.cluster_idx -= 1;
+             self.partial_advance = self.slice.partial_advance_at(self.cluster_idx);
++            cluster_start = self.slice.cluster_chars_start(self.cluster_idx);
+         }
+-        let is_atom_end = grapheme_end
+-            == self.slice.shaped_clusters[self.cluster_idx as usize]
+-                .chars_range()
+-                .end;
++        let is_atom_end =
++            grapheme_end == self.slice.shaped_cluster_char_range(self.cluster_idx).end;
+         let mut advance = self.partial_advance;
+-        while idx > char_start && !self.slice.characters[idx as usize].grapheme_start {
++        while idx > char_start && !self.slice.characters[idx as usize].is_grapheme_start() {
+             idx -= 1;
+-            if idx
+-                < self.slice.shaped_clusters[self.cluster_idx as usize]
+-                    .chars_range()
+-                    .start
+-            {
++            if idx < cluster_start {
+                 // The grapheme continues into the preceding cluster.
+                 self.cluster_idx -= 1;
++                cluster_start = self.slice.cluster_chars_start(self.cluster_idx);
+                 self.partial_advance = self.slice.partial_advance_at(self.cluster_idx);
+                 advance += self.partial_advance;
+             }
+         }
+-        let is_atom_start = idx == char_start
+-            || idx
+-                == self.slice.shaped_clusters[self.cluster_idx as usize]
+-                    .chars_range()
+-                    .start;
++        let is_atom_start = idx == char_start || idx == cluster_start;
+         let first_char = self.slice.characters[idx as usize];
+         self.char_idx = idx;
+         Some(Grapheme {
+@@ -697,14 +747,14 @@ impl<'a> Graphemes<'a> {
+             advance,
+             flags: GraphemeFlags::new(
+                 first_char.flags.is_soft_wrap_opportunity(),
+-                first_char.whitespace,
++                first_char.whitespace(),
+                 is_atom_start,
+                 is_atom_end,
+-                !first_char.grapheme_start,
++                !first_char.is_grapheme_start(),
+                 self.slice
+                     .characters
+                     .get(grapheme_end as usize)
+-                    .is_some_and(|character| !character.grapheme_start),
++                    .is_some_and(|character| !character.is_grapheme_start()),
+             ),
+         })
+     }
+@@ -722,21 +772,16 @@ impl<'a> Iterator for Graphemes<'a> {
+             return None;
+         }
+         let grapheme_start = self.char_idx;
+-        let is_atom_start = grapheme_start
+-            == self.slice.shaped_clusters[self.cluster_idx as usize]
+-                .chars_range()
+-                .start;
++        let is_atom_start = grapheme_start == self.slice.cluster_chars_start(self.cluster_idx);
+
+         let mut advance = self.partial_advance;
+         let mut idx = grapheme_start + 1;
+-        while idx < char_end && !self.slice.characters[idx as usize].grapheme_start {
+-            if idx
+-                == self.slice.shaped_clusters[self.cluster_idx as usize]
+-                    .chars_range()
+-                    .end
+-            {
++        let mut cluster_end = self.slice.shaped_cluster_char_range(self.cluster_idx).end;
++        while idx < char_end && !self.slice.characters[idx as usize].is_grapheme_start() {
++            if idx == cluster_end {
+                 // The grapheme continues into the next cluster.
+                 self.cluster_idx += 1;
++                cluster_end = self.slice.shaped_cluster_char_range(self.cluster_idx).end;
+                 self.partial_advance = self.slice.partial_advance_at(self.cluster_idx);
+                 advance += self.partial_advance;
+             }
+@@ -744,17 +789,8 @@ impl<'a> Iterator for Graphemes<'a> {
+         }
+         // If we stopped exactly on a cluster edge, the next cluster's share
+         // belongs to the *next* grapheme: advance the lockstep without taking it.
+-        let is_atom_end = idx == char_end
+-            || idx
+-                == self.slice.shaped_clusters[self.cluster_idx as usize]
+-                    .chars_range()
+-                    .end;
+-        if idx < char_end
+-            && idx
+-                == self.slice.shaped_clusters[self.cluster_idx as usize]
+-                    .chars_range()
+-                    .end
+-        {
++        let is_atom_end = idx == char_end || idx == cluster_end;
++        if idx < char_end && idx == cluster_end {
+             self.cluster_idx += 1;
+             self.partial_advance = self.slice.partial_advance_at(self.cluster_idx);
+         }
+@@ -765,14 +801,14 @@ impl<'a> Iterator for Graphemes<'a> {
+             advance,
+             flags: GraphemeFlags::new(
+                 first_char.flags.is_soft_wrap_opportunity(),
+-                first_char.whitespace,
++                first_char.whitespace(),
+                 is_atom_start,
+                 is_atom_end,
+-                !first_char.grapheme_start,
++                !first_char.is_grapheme_start(),
+                 self.slice
+                     .characters
+                     .get(idx as usize)
+-                    .is_some_and(|character| !character.grapheme_start),
++                    .is_some_and(|character| !character.is_grapheme_start()),
+             ),
+         })
+     }
+diff --git a/src/shape/data.rs b/src/shape/data.rs
+index eebf6e3..ae7a1dc 100644
+--- a/src/shape/data.rs
++++ b/src/shape/data.rs
+@@ -1,40 +1,78 @@
+ // Copyright 2026 the Parley Authors
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+
+-#![expect(missing_docs, reason = "Deferred")]
+-
+ use core::ops::Range;
+
++use alloc::vec::Vec;
++use thin_vec::ThinVec;
++
+ use crate::shape::Whitespace;
+
+ /// Data for a single character of the source text.
+ ///
+ /// This is a character in the Unicode scalar value sense, i.e., it corresponds to a single `char`
+ /// of the source text.
++///
++/// The character's position in the source text is not stored here; see
++/// [`ShapedText::char_byte_range`](crate::ShapedText::char_byte_range).
+ #[derive(Copy, Clone, Debug, PartialEq)]
+ pub struct Character {
+-    pub text_byte_start: u32,
+     /// Style index for this character.
+     pub style_index: u16,
+-    /// The whitespace class of this character.
+-    pub whitespace: Whitespace,
++    /// The character's [`Whitespace`] class (3 bits) and whether it begins a grapheme cluster.
++    /// Packed into one byte, as [`CharacterFlags`] has no bit left, so a character stays 4 bytes.
++    whitespace_bits: u8,
+     /// Properties of this character.
+     pub flags: CharacterFlags,
+-    /// Whether this character begins a grapheme cluster.
+-    pub grapheme_start: bool,
+ }
+
++const _: () = assert!(size_of::<Character>() == 4, "a character packs into 4 bytes");
++
+ impl Character {
+-    /// The byte range of this character in the source text.
++    const WHITESPACE_MASK: u8 = 0b111;
++    const GRAPHEME_START: u8 = 1 << 3;
++
+     #[inline(always)]
+-    pub fn text_byte_range(&self) -> Range<usize> {
+-        self.text_byte_start as usize..self.text_byte_start as usize + self.flags.len_utf8()
++    pub(crate) const fn new(
++        style_index: u16,
++        whitespace: Whitespace,
++        flags: CharacterFlags,
++        grapheme_start: bool,
++    ) -> Self {
++        Self {
++            style_index,
++            whitespace_bits: whitespace as u8
++                | if grapheme_start {
++                    Self::GRAPHEME_START
++                } else {
++                    0
++                },
++            flags,
++        }
++    }
++
++    /// The whitespace class of this character.
++    #[inline(always)]
++    pub const fn whitespace(self) -> Whitespace {
++        Whitespace::from_u8(self.whitespace_bits & Self::WHITESPACE_MASK)
+     }
+
+     /// Returns if this character is any whitespace.
+     #[inline(always)]
+     pub fn is_whitespace(self) -> bool {
+-        self.whitespace != Whitespace::None
++        self.whitespace() != Whitespace::None
++    }
++
++    /// Whether this character begins a grapheme cluster.
++    #[inline(always)]
++    pub const fn is_grapheme_start(self) -> bool {
++        self.whitespace_bits & Self::GRAPHEME_START != 0
++    }
++
++    #[inline(always)]
++    pub(crate) const fn set_grapheme_start(&mut self, set: bool) {
++        self.whitespace_bits = self.whitespace_bits & !Self::GRAPHEME_START
++            | if set { Self::GRAPHEME_START } else { 0 };
+     }
+ }
+
+@@ -58,12 +96,29 @@ impl ShapedClusterFlags {
+     const SAFE_TO_CONCAT_BEFORE: u32 = 1 << 17;
+     /// Whether the cluster's first character is default ignorable.
+     const DEFAULT_IGNORABLE: u32 = 1 << 18;
++    /// The cluster's first character relative to its block base in [`ClusterIndex`] (13 bits).
++    /// Packed here rather than in a field so a [`ShapedCluster`] stays 12 bytes.
++    const CHARS_DELTA_SHIFT: u32 = 19;
++    pub(crate) const CHARS_DELTA_MAX: u32 = u32::MAX >> Self::CHARS_DELTA_SHIFT;
+
+     #[inline(always)]
+     pub(crate) const fn new(glyph_len: u8) -> Self {
+         Self(glyph_len as u32)
+     }
+
++    #[inline(always)]
++    pub(crate) const fn chars_delta(self) -> u32 {
++        self.0 >> Self::CHARS_DELTA_SHIFT
++    }
++
++    /// `delta` must be at most [`Self::CHARS_DELTA_MAX`].
++    #[inline(always)]
++    pub(crate) const fn with_chars_delta(mut self, delta: u32) -> Self {
++        self.0 = self.0 & !(Self::CHARS_DELTA_MAX << Self::CHARS_DELTA_SHIFT)
++            | delta << Self::CHARS_DELTA_SHIFT;
++        self
++    }
++
+     #[inline(always)]
+     pub(crate) const fn with_inline_glyph(mut self, set: bool) -> Self {
+         self.0 = self.0 & !Self::INLINE_GLYPH | if set { Self::INLINE_GLYPH } else { 0 };
+@@ -190,17 +245,14 @@ impl ShapedClusterFlags {
+ /// For more information about clusters, see [HarfBuzz's documentation][harfbuzz].
+ ///
+ /// [harfbuzz]: https://harfbuzz.github.io/working-with-harfbuzz-clusters.html
++///
++/// The cluster's first character and style are not stored here; see
++/// [`ShapedText::cluster_chars_start`](crate::ShapedText::cluster_chars_start) and
++/// [`ShapedText::cluster_style_index`](crate::ShapedText::cluster_style_index).
+ #[derive(Copy, Clone, Debug, PartialEq)]
+ pub struct ShapedCluster {
+-    /// The characters of this cluster, as a range into
+-    /// [`ShapedText::characters`](crate::ShapedText::characters).
+-    //
+-    // TODO: this currently stores the full range, but perhaps we could store only the start index.
+-    // See <https://github.com/linebender/parley/pull/715#discussion_r3693794119>.
+-    pub(crate) chars_range: core::range::Range<u32>,
+-
+-    /// Style index for this cluster.
+-    pub style_index: u16,
++    /// Advance width for this cluster
++    pub advance: f32,
+
+     /// The index into the glyph array where this cluster's glyphs start.
+     ///
+@@ -208,22 +260,17 @@ pub struct ShapedCluster {
+     /// the documentation on that method.
+     pub glyph_offset: u32,
+
++    /// Also holds this cluster's first character index relative to its block base in
++    /// [`ClusterIndex`].
+     pub(crate) flags: ShapedClusterFlags,
+-
+-    /// Advance width for this cluster
+-    pub advance: f32,
+ }
+
+-impl ShapedCluster {
+-    /// The characters of this cluster, as a range into [`ShapedText::characters`](crate::ShapedText::characters).
+-    ///
+-    /// This is also the range of character positions in the source text (in the Unicode scalar
+-    /// value sense).
+-    #[inline(always)]
+-    pub fn chars_range(&self) -> Range<u32> {
+-        self.chars_range.into()
+-    }
++const _: () = assert!(
++    size_of::<ShapedCluster>() == 12,
++    "a shaped cluster packs into 12 bytes"
++);
+
++impl ShapedCluster {
+     /// The number of glyphs of this cluster.
+     #[inline(always)]
+     pub fn glyph_len(self) -> u8 {
+@@ -276,7 +323,7 @@ impl ShapedCluster {
+
+     /// Whether a soft wrap opportunity exists before this cluster's first character.
+     ///
+-    /// This is [`Character::flags`]' soft-wrap bit of the first character of [`Self::chars_range`],
++    /// This is [`Character::flags`]' soft-wrap bit of the first character of this cluster,
+     /// cached here so that measuring text does not need to touch the character array.
+     #[inline(always)]
+     pub fn is_soft_wrap_opportunity_before(self) -> bool {
+@@ -324,22 +371,273 @@ impl ShapedCluster {
+     pub fn is_inline_object(self) -> bool {
+         self.flags.is_inline_object()
+     }
++}
++
++/// The number of graphemes the characters `chars` overlap, assuming the first starts one.
++pub(crate) fn graphemes_overlapped(chars: Range<u32>, characters: &[Character]) -> u32 {
++    let mut graphemes = 1;
++    for character in &characters[chars.start as usize + 1..chars.end as usize] {
++        graphemes += u32::from(character.is_grapheme_start());
++    }
++    graphemes
++}
++
++/// Log2 of the clusters per stored base in [`ClusterIndex`]. A delta has 13 bits, so a block's
++/// clusters may average up to 8 characters before the index falls back to one base per cluster.
++const CLUSTER_SHIFT: u8 = 10;
++/// Characters per stored byte offset in [`CharIndex`].
++const CHAR_BLOCK: usize = 32;
++
++/// How [`CharIndex`] finds a character's byte offset.
++#[derive(Copy, Clone, Debug, Default, PartialEq)]
++enum CharBytes {
++    /// Every character so far is one byte, so the offset follows from the first.
++    #[default]
++    OneByte,
++    /// A checkpoint every `CHAR_BLOCK` characters, plus the UTF-8 lengths before the character.
++    Sparse,
++    /// The characters are not contiguous in the text, so every offset is stored.
++    Dense,
++}
++
++/// The first character of every cluster, kept sparse so a cluster stores no `u32` of its own.
++///
++/// A cluster's first character is its block's base plus the delta in its flags; once a
++/// delta overflows, every cluster is its own block. The first base is inline.
++#[derive(Clone, Debug, PartialEq)]
++pub(crate) struct ClusterIndex {
++    /// Base of every block of clusters after the first.
++    cluster_chars: ThinVec<u32>,
++    first_cluster_chars: u32,
++    /// Log2 of the clusters per block: `CLUSTER_SHIFT`, or 0 once a delta overflowed.
++    cluster_shift: u8,
++}
++
++impl Default for ClusterIndex {
++    fn default() -> Self {
++        Self {
++            cluster_chars: ThinVec::new(),
++            first_cluster_chars: 0,
++            cluster_shift: CLUSTER_SHIFT,
++        }
++    }
++}
++
++impl ClusterIndex {
++    pub(crate) fn clear(&mut self) {
++        self.cluster_chars.clear();
++        self.first_cluster_chars = 0;
++        self.cluster_shift = CLUSTER_SHIFT;
++    }
++
++    pub(crate) fn shrink_to_fit(&mut self) {
++        self.cluster_chars.shrink_to_fit();
++    }
++
++    /// Drops the bases of clusters at and past `len`, for clusters truncated to `len`.
++    pub(crate) fn truncate(&mut self, len: usize) {
++        if len == 0 {
++            self.clear();
++        } else {
++            self.cluster_chars.truncate((len - 1) >> self.cluster_shift);
++        }
++    }
++
++    #[inline]
++    pub(crate) fn push_cluster(
++        &mut self,
++        clusters: &mut Vec<ShapedCluster>,
++        mut cluster: ShapedCluster,
++        chars_start: u32,
++    ) {
++        cluster.flags = cluster.flags.with_chars_delta(0);
++        let index = clusters.len();
++        if index == 0 {
++            self.first_cluster_chars = chars_start;
++        } else if index & ((1 << self.cluster_shift) - 1) == 0 {
++            self.cluster_chars.push(chars_start);
++        } else {
++            let base = self.cluster_block_base(index >> self.cluster_shift);
++            match chars_start.checked_sub(base) {
++                Some(delta) if delta <= ShapedClusterFlags::CHARS_DELTA_MAX => {
++                    cluster.flags = cluster.flags.with_chars_delta(delta);
++                }
++                _ => self.densify_clusters(clusters, chars_start),
++            }
++        }
++        clusters.push(cluster);
++    }
++
++    /// Gives every cluster its own base, with a zero delta, then appends `chars_start`'s.
++    #[cold]
++    #[inline(never)]
++    fn densify_clusters(&mut self, clusters: &mut [ShapedCluster], chars_start: u32) {
++        self.cluster_chars = (1..clusters.len())
++            .map(|i| self.cluster_chars_start(clusters, i))
++            .collect();
++        self.cluster_chars.push(chars_start);
++        for cluster in clusters.iter_mut() {
++            cluster.flags = cluster.flags.with_chars_delta(0);
++        }
++        self.cluster_shift = 0;
++    }
++
++    #[inline(always)]
++    fn cluster_block_base(&self, block: usize) -> u32 {
++        if block == 0 {
++            self.first_cluster_chars
++        } else {
++            self.cluster_chars[block - 1]
++        }
++    }
+
+-    /// The number of characters in this cluster.
+     #[inline(always)]
+-    pub fn char_len(self) -> u32 {
+-        self.chars_range.end - self.chars_range.start
++    pub(crate) fn cluster_chars_start(&self, clusters: &[ShapedCluster], index: usize) -> u32 {
++        self.cluster_block_base(index >> self.cluster_shift)
++            + clusters[index].flags.chars_delta()
+     }
+
+-    /// The number of graphemes this cluster overlaps.
+-    pub(crate) fn graphemes_overlapped(&self, characters: &[Character]) -> u32 {
+-        let start = self.chars_range().start as usize + 1;
+-        let end = self.chars_range().end as usize;
+-        let mut graphemes = 1;
+-        for character in &characters[start..end] {
+-            graphemes += u32::from(character.grapheme_start);
++    /// The number of `clusters`, from the start of `range`, whose first character satisfies
++    /// `pred`, which must hold for a prefix of them.
++    pub(crate) fn partition_point(
++        &self,
++        clusters: &[ShapedCluster],
++        range: Range<u32>,
++        mut pred: impl FnMut(u32) -> bool,
++    ) -> usize {
++        let (mut lo, mut hi) = (range.start, range.end);
++        while lo < hi {
++            let mid = lo + (hi - lo) / 2;
++            if pred(self.cluster_chars_start(clusters, mid as usize)) {
++                lo = mid + 1;
++            } else {
++                hi = mid;
++            }
+         }
+-        graphemes
++        (lo - range.start) as usize
++    }
++}
++
++/// The byte offset of every character, kept sparse so a character stores no `u32` of its own.
++#[derive(Clone, Debug, PartialEq)]
++pub(crate) struct CharIndex {
++    /// Offset of every `CHAR_BLOCK`th character after the first, or every character's when dense.
++    char_bytes: ThinVec<u32>,
++    first_char_byte: u32,
++    /// Byte offset just past the last character.
++    text_byte_end: u32,
++    char_mode: CharBytes,
++}
++
++impl Default for CharIndex {
++    fn default() -> Self {
++        Self {
++            char_bytes: ThinVec::new(),
++            first_char_byte: 0,
++            text_byte_end: 0,
++            char_mode: CharBytes::OneByte,
++        }
++    }
++}
++
++impl CharIndex {
++    pub(crate) fn clear(&mut self) {
++        self.char_bytes.clear();
++        self.first_char_byte = 0;
++        self.text_byte_end = 0;
++        self.char_mode = CharBytes::OneByte;
++    }
++
++    pub(crate) fn shrink_to_fit(&mut self) {
++        self.char_bytes.shrink_to_fit();
++    }
++
++    #[inline]
++    #[expect(clippy::cast_possible_truncation, reason = "`len_utf8` is at most 4")]
++    pub(crate) fn push_char(
++        &mut self,
++        characters: &mut Vec<Character>,
++        character: Character,
++        byte_start: u32,
++    ) {
++        let index = characters.len();
++        let len_utf8 = character.flags.len_utf8() as u32;
++        if index == 0 {
++            self.first_char_byte = byte_start;
++        } else if self.char_mode != CharBytes::Dense && byte_start != self.text_byte_end {
++            self.densify_chars(characters);
++        }
++        if self.char_mode == CharBytes::OneByte && len_utf8 != 1 {
++            self.checkpoint_chars(index);
++        }
++        // A sparse index stores every `CHAR_BLOCK`th character's offset; the first is inline.
++        let stores_checkpoint = index != 0 && index.is_multiple_of(CHAR_BLOCK);
++        match self.char_mode {
++            CharBytes::OneByte => {}
++            CharBytes::Sparse if !stores_checkpoint => {}
++            CharBytes::Sparse | CharBytes::Dense => self.char_bytes.push(byte_start),
++        }
++        self.text_byte_end = byte_start + len_utf8;
++        characters.push(character);
++    }
++
++    /// Stores every character's byte offset.
++    #[cold]
++    #[inline(never)]
++    fn densify_chars(&mut self, characters: &[Character]) {
++        self.char_bytes = (0..characters.len())
++            .map(|i| self.char_byte_start(characters, i))
++            .collect();
++        self.char_mode = CharBytes::Dense;
++    }
++
++    /// Checkpoints the `len` one-byte characters so far, for a multi-byte one to follow.
++    #[cold]
++    #[inline(never)]
++    #[expect(clippy::cast_possible_truncation, reason = "offsets are `u32`")]
++    fn checkpoint_chars(&mut self, len: usize) {
++        let first = self.first_char_byte;
++        self.char_bytes = (1..len.div_ceil(CHAR_BLOCK))
++            .map(|block| first + (block * CHAR_BLOCK) as u32)
++            .collect();
++        self.char_mode = CharBytes::Sparse;
++    }
++
++    /// The byte offset of the character at `index` in the source text.
++    #[inline]
++    #[expect(clippy::cast_possible_truncation, reason = "`len_utf8` is at most 4")]
++    pub(crate) fn char_byte_start(&self, characters: &[Character], index: usize) -> u32 {
++        match self.char_mode {
++            CharBytes::OneByte => return self.first_char_byte + index as u32,
++            CharBytes::Dense => return self.char_bytes[index],
++            CharBytes::Sparse => {}
++        }
++        let block = index / CHAR_BLOCK;
++        let base = if block == 0 {
++            self.first_char_byte
++        } else {
++            self.char_bytes[block - 1]
++        };
++        let block_start = block * CHAR_BLOCK;
++        let block_len = (characters.len() - block_start).min(CHAR_BLOCK) as u32;
++        let block_end = self
++            .char_bytes
++            .get(block)
++            .copied()
++            .unwrap_or(self.text_byte_end);
++        // A block of one-byte characters (nearly all of them) needs no scan.
++        if block_end - base == block_len {
++            return base + (index - block_start) as u32;
++        }
++        characters[block_start..index]
++            .iter()
++            .fold(base, |byte, c| byte + c.flags.len_utf8() as u32)
++    }
++
++    #[inline]
++    pub(crate) fn char_byte_range(&self, characters: &[Character], index: usize) -> Range<usize> {
++        let start = self.char_byte_start(characters, index) as usize;
++        start..start + characters[index].flags.len_utf8()
+     }
+ }
+
+@@ -525,15 +823,141 @@ mod tests {
+                 assert_eq!(flags.is_default_ignorable(), is_default_ignorable, "{ch:?}");
+             }
+
+-            let character = Character {
+-                text_byte_start: 3,
+-                style_index: 7,
+-                whitespace: Whitespace::from_char(ch),
+-                flags: CharacterFlags::new(ch, false, false, false),
+-                grapheme_start: true,
+-            };
+-            assert_eq!(character.text_byte_range(), 3..3 + len, "{ch:?}");
++            let whitespace = Whitespace::from_char(ch);
++            let flags = CharacterFlags::new(ch, false, false, false);
++            let mut character = Character::new(7, whitespace, flags, true);
++            assert!(character.is_grapheme_start(), "{ch:?}");
++            assert_eq!(character.whitespace(), whitespace, "{ch:?}");
++            character.set_grapheme_start(false);
++            assert!(!character.is_grapheme_start(), "{ch:?}");
++            assert_eq!(character.whitespace(), whitespace, "{ch:?}");
++            assert_eq!(character.flags.len_utf8(), len, "{ch:?}");
++            assert_eq!(character.flags.is_emoji(), emoji, "{ch:?}");
++        }
++    }
++
++    fn character(ch: char) -> Character {
++        let flags = CharacterFlags::new(ch, false, false, false);
++        Character::new(0, Whitespace::from_char(ch), flags, false)
++    }
++
++    fn cluster() -> ShapedCluster {
++        ShapedCluster {
++            advance: 1.,
++            glyph_offset: 0,
++            flags: ShapedClusterFlags::new(1),
++        }
++    }
++
++    /// Pushes `text`'s characters starting at byte `start` and checks every offset.
++    fn check_chars(index: &mut CharIndex, chars: &mut Vec<Character>, text: &str, start: u32) {
++        let first = chars.len();
++        let mut expected = Vec::new();
++        for (offset, ch) in text.char_indices() {
++            let byte = start + offset as u32;
++            expected.push(byte as usize..byte as usize + ch.len_utf8());
++            index.push_char(chars, character(ch), byte);
++        }
++        for (i, range) in expected.into_iter().enumerate() {
++            assert_eq!(
++                index.char_byte_range(chars, first + i),
++                range,
++                "char {}",
++                first + i
++            );
++        }
++    }
++
++    #[test]
++    fn char_byte_offsets_across_blocks() {
++        let mut index = CharIndex::default();
++        let mut chars = Vec::new();
++        let text = "a".repeat(40) + &"é☀😀b".repeat(20) + &"c".repeat(70);
++        check_chars(&mut index, &mut chars, &text, 5);
++        assert_eq!(index.char_mode, CharBytes::Sparse);
++        assert_eq!(index.char_bytes.len(), chars.len().div_ceil(CHAR_BLOCK) - 1);
++    }
++
++    #[test]
++    fn one_byte_char_offsets_store_no_checkpoints() {
++        let mut index = CharIndex::default();
++        let mut chars = Vec::new();
++        check_chars(&mut index, &mut chars, &"a b\t".repeat(50), 9);
++        assert_eq!(index.char_mode, CharBytes::OneByte);
++        assert!(index.char_bytes.is_empty());
++        // A first multi-byte character checkpoints the one-byte blocks before it.
++        check_chars(&mut index, &mut chars, "é☀z", 209);
++        assert_eq!(index.char_mode, CharBytes::Sparse);
++        for i in 0..200 {
++            assert_eq!(index.char_byte_start(&chars, i), 9 + i as u32);
++        }
++    }
++
++    #[test]
++    fn char_byte_offsets_fall_back_to_dense_on_a_gap() {
++        let mut index = CharIndex::default();
++        let mut chars = Vec::new();
++        check_chars(&mut index, &mut chars, &"aé".repeat(30), 0);
++        let end = index.text_byte_end;
++        check_chars(&mut index, &mut chars, "x😀y", end + 7);
++        assert_eq!(index.char_mode, CharBytes::Dense);
++        let mut offset = 0;
++        for (i, ch) in "aé".repeat(30).chars().enumerate() {
++            assert_eq!(index.char_byte_start(&chars, i), offset);
++            offset += ch.len_utf8() as u32;
++        }
++    }
++
++    #[test]
++    fn cluster_chars_start_across_blocks_and_overflow() {
++        let mut index = ClusterIndex::default();
++        let mut clusters = Vec::new();
++        let mut starts = Vec::new();
++        for i in 0..(1 << CLUSTER_SHIFT) + 10 {
++            starts.push(i * 3);
++            index.push_cluster(&mut clusters, cluster(), i * 3);
++        }
++        assert_eq!(index.cluster_shift, CLUSTER_SHIFT);
++        assert_eq!(index.cluster_chars.len(), 1);
++        let far = starts.last().unwrap() + ShapedClusterFlags::CHARS_DELTA_MAX + 1;
++        starts.push(far);
++        index.push_cluster(&mut clusters, cluster(), far);
++        starts.push(far + 1);
++        index.push_cluster(&mut clusters, cluster(), far + 1);
++        assert_eq!(index.cluster_shift, 0);
++        assert_eq!(index.cluster_chars.len(), clusters.len() - 1);
++        for (i, &start) in starts.iter().enumerate() {
++            assert_eq!(
++                index.cluster_chars_start(&clusters, i),
++                start,
++                "cluster {i}"
++            );
++        }
++    }
++
++    #[test]
++    fn cluster_index_truncates_with_its_clusters() {
++        let mut index = ClusterIndex::default();
++        let mut clusters = Vec::new();
++        let count = 3 * (1 << CLUSTER_SHIFT) + 5;
++        for i in 0..count {
++            index.push_cluster(&mut clusters, cluster(), i * 2);
++        }
++        let len = 2 * (1 << CLUSTER_SHIFT) + 1;
++        clusters.truncate(len as usize);
++        index.truncate(len as usize);
++        assert_eq!(index.cluster_chars.len(), 2);
++        // Pushing after a truncation continues from the truncated length.
++        for i in len..count {
++            index.push_cluster(&mut clusters, cluster(), i * 2);
++        }
++        for i in 0..count {
++            assert_eq!(index.cluster_chars_start(&clusters, i as usize), i * 2);
+         }
++        clusters.clear();
++        index.truncate(0);
++        index.push_cluster(&mut clusters, cluster(), 7);
++        assert_eq!(index.cluster_chars_start(&clusters, 0), 7);
+     }
+
+     #[test]
+diff --git a/src/shape/reshape.rs b/src/shape/reshape.rs
+index ac5e850..66c5f77 100644
+--- a/src/shape/reshape.rs
++++ b/src/shape/reshape.rs
+@@ -9,6 +9,7 @@ use core::{mem, ops::Range};
+
+ use alloc::{string::String, vec::Vec};
+ use harfrust::ShapeOptions as HarfShapeOptions;
++use thin_vec::ThinVec;
+
+ use crate::{
+     Glyph, ShapedRun, ShapedSlice, ShapedText,
+@@ -16,6 +17,7 @@ use crate::{
+     lru_cache::{LruCache, LruStore},
+     shape::{
+         ShapedCluster, cache,
++        data::ClusterIndex,
+         shaped_text::push_glyph_buffer,
+         shaper::{features_to_harfrust, language_to_harfrust, script_to_harfrust},
+     },
+@@ -66,7 +68,10 @@ impl ReshapedRun {
+ pub struct ReshapedText {
+     runs: Vec<ReshapedRun>,
+     shaped_clusters: Vec<ShapedCluster>,
+-    glyphs: Vec<Glyph>,
++    glyphs: ThinVec<Glyph>,
++    /// The first character of each of `shaped_clusters`, as an index into the source
++    /// [`ShapedText::characters`].
++    cluster_index: ClusterIndex,
+ }
+
+ impl ReshapedText {
+@@ -81,6 +86,7 @@ impl ReshapedText {
+         self.runs.clear();
+         self.shaped_clusters.clear();
+         self.glyphs.clear();
++        self.cluster_index.clear();
+     }
+
+     /// Mark the current state, which you can truncate back to using [`Self::truncate`].
+@@ -102,6 +108,8 @@ impl ReshapedText {
+         self.runs.truncate(mark.runs_len as usize);
+         self.shaped_clusters
+             .truncate(mark.shaped_clusters_len as usize);
++        self.cluster_index
++            .truncate(mark.shaped_clusters_len as usize);
+         self.glyphs.truncate(mark.glyphs_len as usize);
+     }
+
+@@ -125,7 +133,10 @@ impl ReshapedText {
+             characters: source.characters(),
+             shaped_clusters: &self.shaped_clusters,
+             glyphs: &self.glyphs,
++            cluster_index: &self.cluster_index,
++            char_index: &source.char_index,
+             clusters: run.shaped_clusters_range,
++            chars_end: run.characters_range.end,
+         }
+     }
+
+@@ -144,14 +155,17 @@ impl ReshapedText {
+             run.glyphs_range.end += glyphs_start;
+             reshaped_run
+         }));
+-        self.shaped_clusters
+-            .extend(other.shaped_clusters.iter().map(|&cluster| {
+-                let mut cluster = cluster;
+-                if !cluster.has_inline_glyph() {
+-                    cluster.glyph_offset += glyphs_start as u32;
+-                }
+-                cluster
+-            }));
++        for (i, &cluster) in other.shaped_clusters.iter().enumerate() {
++            let mut cluster = cluster;
++            if !cluster.has_inline_glyph() {
++                cluster.glyph_offset += glyphs_start as u32;
++            }
++            let chars_start = other
++                .cluster_index
++                .cluster_chars_start(&other.shaped_clusters, i);
++            self.cluster_index
++                .push_cluster(&mut self.shaped_clusters, cluster, chars_start);
++        }
+         self.glyphs.extend_from_slice(&other.glyphs);
+         first_run
+     }
+@@ -533,10 +547,7 @@ impl Reshaper {
+         end: &LineEnd<'e>,
+     ) -> PendingLine<'e> {
+         if end.line_end_char == start.line_start_char {
+-            let source_clusters = shaped
+-                .shaped_clusters()
+-                .partition_point(|cluster| cluster.chars_range().start < end.line_end_char)
+-                as u32;
++            let source_clusters = shaped.clusters_before_char(end.line_end_char);
+             return PendingLine {
+                 start: LineStart {
+                     start_fragment: None,
+@@ -673,10 +684,7 @@ impl Reshaper {
+             line_start_char,
+             start_edit: edit,
+             start_fragment: None,
+-            source_clusters_start: shaped
+-                .shaped_clusters()
+-                .partition_point(|cluster| cluster.chars_range().start < line_start_char)
+-                as u32,
++            source_clusters_start: shaped.clusters_before_char(line_start_char),
+             advance_delta: 0.,
+         };
+
+@@ -692,12 +700,12 @@ impl Reshaper {
+
+         let run_start_cluster = run.shaped_clusters_range.start as usize;
+         let run_end_cluster = run.shaped_clusters_range.end as usize;
+-        let run_clusters = &shaped.shaped_clusters()[run_start_cluster..run_end_cluster];
++        let run_clusters = run_start_cluster as u32..run_end_cluster as u32;
+         let first_char_idx_of_cluster = |i: usize| {
+             if i == run_end_cluster {
+                 run.characters_range.end
+             } else {
+-                shaped.shaped_clusters()[i].chars_range().start
++                shaped.cluster_chars_start(i as u32)
+             }
+         };
+         let can_splice_before = |i: usize, splice: SpliceMode| {
+@@ -715,12 +723,12 @@ impl Reshaper {
+
+         let mut splice_cluster = run_start_cluster
+             + match edit {
+-                None => run_clusters
+-                    .partition_point(|cluster| cluster.chars_range().start < line_start_char),
++                None => shaped
++                    .cluster_partition_point(run_clusters, |start| start < line_start_char),
+                 // The edit may kern or join with the neighboring unchanged character, so at the
+                 // very least that neighbor is included in the reshaped fragment.
+-                Some(edit) => run_clusters.partition_point(|cluster| {
+-                    cluster.chars_range().start <= line_start_char + edit.replaced_chars()
++                Some(edit) => shaped.cluster_partition_point(run_clusters, |start| {
++                    start <= line_start_char + edit.replaced_chars()
+                 }),
+             };
+
+@@ -771,20 +779,19 @@ impl Reshaper {
+             };
+             let (slot, advance) =
+                 self.shape(text, shaped, FragmentCache::STARTS, fragment, [edit, None]);
+-            let fragment_clusters = self.cache.slots[slot]
+-                .fragment
+-                .run_slice(shaped, 0)
+-                .shaped_clusters();
++            let fragment_slice = self.cache.slots[slot].fragment.run_slice(shaped, 0);
++            let splice_char = first_char_idx_of_cluster(splice_cluster);
++            let fragment_cluster = fragment_slice.clusters.start
++                + fragment_slice.cluster_partition_point(|start| start < splice_char) as u32;
+             let is_safe = next_splice_cluster == run_end_cluster
+                 // A fragment up to an unreshaped line end is the whole line.
+                 || line_end.is_some_and(|line_end| {
+                     line_end.end_fragment.is_none() && next_splice_cluster == max_splice_cluster
+                 })
+-                || fragment_clusters
+-                    .binary_search_by_key(&first_char_idx_of_cluster(splice_cluster), |c| {
+-                        c.chars_range().start
+-                    })
+-                    .is_ok_and(|i| fragment_clusters[i].is_safe_to_concat_before());
++                || (fragment_cluster < fragment_slice.clusters.end
++                    && fragment_slice.cluster_chars_start(fragment_cluster) == splice_char
++                    && fragment_slice.shaped_clusters[fragment_cluster as usize]
++                        .is_safe_to_concat_before());
+             splice_cluster = next_splice_cluster;
+             if is_safe {
+                 line_start.start_fragment = Some(fragment);
+@@ -816,10 +823,7 @@ impl Reshaper {
+         splice: SpliceMode,
+         line_start: Option<&LineStart<'_>>,
+     ) -> Option<LineEnd<'e>> {
+-        let source_clusters_end = shaped
+-            .shaped_clusters()
+-            .partition_point(|cluster| cluster.chars_range().start < line_end_char)
+-            as u32;
++        let source_clusters_end = shaped.clusters_before_char(line_end_char);
+         let mut line_end = LineEnd {
+             line_end_char,
+             end_edit: edit,
+@@ -840,12 +844,12 @@ impl Reshaper {
+
+         let run_start_cluster = run.shaped_clusters_range.start as usize;
+         let run_end_cluster = run.shaped_clusters_range.end as usize;
+-        let run_clusters = &shaped.shaped_clusters()[run_start_cluster..run_end_cluster];
++        let run_clusters = run_start_cluster as u32..run_end_cluster as u32;
+         let first_char_idx_of_cluster = |i: usize| {
+             if i == run_end_cluster {
+                 run.characters_range.end
+             } else {
+-                shaped.shaped_clusters()[i].chars_range().start
++                shaped.cluster_chars_start(i as u32)
+             }
+         };
+         let can_splice_before = |i: usize, splice: SpliceMode| {
+@@ -865,16 +869,13 @@ impl Reshaper {
+             + match edit {
+                 None if line_end_char == run.characters_range.end => run_clusters.len(),
+                 None => {
+-                    run_clusters
+-                        .partition_point(|cluster| cluster.chars_range().start <= line_end_char)
+-                        - 1
++                    shaped.cluster_partition_point(run_clusters, |start| start <= line_end_char) - 1
+                 }
+                 // The edit may kern or join with the neighboring unchanged character, so at the
+                 // very least that neighbor is included in the reshaped fragment.
+-                Some(edit) => run_clusters
+-                    .partition_point(|cluster| {
+-                        cluster.chars_range().start
+-                            < line_end_char.saturating_sub(edit.replaced_chars())
++                Some(edit) => shaped
++                    .cluster_partition_point(run_clusters, |start| {
++                        start < line_end_char.saturating_sub(edit.replaced_chars())
+                     })
+                     .saturating_sub(1),
+             };
+@@ -943,13 +944,8 @@ impl Reshaper {
+         start: LineStart<'e>,
+         end: LineEnd<'e>,
+     ) -> PendingLine<'e> {
+-        let line_start_cluster = shaped
+-            .shaped_clusters()
+-            .partition_point(|cluster| cluster.chars_range().start < start.line_start_char);
+-        let source_clusters_end = shaped
+-            .shaped_clusters()
+-            .partition_point(|cluster| cluster.chars_range().start < end.line_end_char)
+-            as u32;
++        let line_start_cluster = shaped.clusters_before_char(start.line_start_char) as usize;
++        let source_clusters_end = shaped.clusters_before_char(end.line_end_char);
+         let fragment = Fragment {
+             run: shaped
+                 .runs()
+@@ -1088,8 +1084,8 @@ impl Reshaper {
+         );
+
+         let characters = shaped.characters();
+-        let bytes = characters[chars.start as usize].text_byte_start as usize
+-            ..characters[chars.end as usize - 1].text_byte_range().end;
++        let bytes =
++            shaped.char_byte_range(chars.start).start..shaped.char_byte_range(chars.end - 1).end;
+
+         self.buffer.clear();
+
+@@ -1118,6 +1114,7 @@ impl Reshaper {
+
+         let font_unit_scale = self.shape_like_run(shaped, run);
+         let (shaped_clusters_range, glyphs_range) = push_glyph_buffer(
++            &mut reshaped.cluster_index,
+             &mut reshaped.shaped_clusters,
+             &mut reshaped.glyphs,
+             &self.buffer,
+@@ -1291,17 +1288,14 @@ mod tests {
+         slice.shaped_clusters_range().map(move |i| {
+             let cluster = slice.shaped_clusters[i as usize];
+             let glyphs = slice.shaped_cluster_glyphs(i).collect();
+-            (cluster.chars_range(), cluster.advance, glyphs)
++            (slice.shaped_cluster_char_range(i), cluster.advance, glyphs)
+         })
+     }
+
+     /// The clusters of `line` in logical order.
+     fn line_clusters(shaped: &ShapedText, out: &ReshapedText, line: ReshapedLine) -> Vec<Cluster> {
+         let range = line.source_shaped_clusters_range();
+-        let source = ShapedSlice {
+-            clusters: range.into(),
+-            ..shaped.run_slice(0)
+-        };
++        let source = shaped.clusters_slice(range);
+         let [start, end] =
+             [line.start_run(), line.end_run()].map(|run| run.map(|run| out.run_slice(shaped, run)));
+         let slices = start.into_iter().chain([source]).chain(end);
+@@ -1349,17 +1343,18 @@ mod tests {
+             let len = u32::try_from(chars.len()).unwrap();
+
+             // An edit where the character is replaced by itself.
+-            let same = |i: u32| Edit::new(1, &text[chars[i as usize].text_byte_range()]);
++            let same = |i: u32| Edit::new(1, &text[shaped.char_byte_range(i)]);
+
+             reshaper.clear();
+             let mut out = ReshapedText::new();
+
+-            let boundaries = || (0..=len).filter(|&i| i == len || chars[i as usize].grapheme_start);
++            let boundaries = || (0..=len).filter(|&i| i == len || chars[i as usize].is_grapheme_start());
+             for p in boundaries() {
+                 for q in boundaries().filter(|&q| q >= p) {
+                     let source: f32 = (shaped.shaped_clusters().iter())
+-                        .filter(|c| (p..q).contains(&c.chars_range().start))
+-                        .map(|c| c.advance)
++                        .zip(0..)
++                        .filter(|&(_, i)| (p..q).contains(&shaped.cluster_chars_start(i)))
++                        .map(|(c, _)| c.advance)
+                         .sum();
+                     let none = [None; 2];
+                     let insert = [Some(Edit::new(0, "s")), Some(Edit::new(0, "-"))];
+@@ -1375,9 +1370,13 @@ mod tests {
+                         let whole = reshape_whole(text, &shaped, p..q, equivalent_edits);
+                         let (start, start_slice) =
+                             reshaper.measure_start(text, &shaped, p, edits[0]);
+-                        let splice = (shaped.shaped_clusters())
+-                            .get(start.source_clusters_start as usize)
+-                            .map_or(len, |c| c.chars_range().start);
++                        let splice = if (start.source_clusters_start as usize)
++                            < shaped.shaped_clusters().len()
++                        {
++                            shaped.cluster_chars_start(start.source_clusters_start)
++                        } else {
++                            len
++                        };
+                         assert_eq!(start_slice.map_or(p..p, |s| s.char_range()), p..splice);
+                         if let Some(slice) = start_slice {
+                             let edits = [equivalent_edits[0], None];
+diff --git a/src/shape/shaped_text.rs b/src/shape/shaped_text.rs
+index 0113b5a..9fcc5cf 100644
+--- a/src/shape/shaped_text.rs
++++ b/src/shape/shaped_text.rs
+@@ -7,6 +7,7 @@ use core::range::Range;
+
+ use alloc::vec::Vec;
+ use parlance::{BidiLevel, FontFeature, Language, NormalizedCoord, Script};
++use thin_vec::ThinVec;
+
+ use crate::{
+     CharInfo, FontInstance, Glyph,
+@@ -14,7 +15,9 @@ use crate::{
+ };
+
+ use super::{
+-    Character, CharacterFlags, ShapedCluster, ShapedClusterFlags, Whitespace, atom::ShapedSlice,
++    Character, CharacterFlags, ShapedCluster, ShapedClusterFlags, Whitespace,
++    atom::ShapedSlice,
++    data::{CharIndex, ClusterIndex},
+     shaper::ShapeOptions,
+ };
+
+@@ -122,12 +125,18 @@ pub struct ShapedText {
+     runs: Vec<ShapedRun>,
+     characters: Vec<Character>,
+     shaped_clusters: Vec<ShapedCluster>,
+-    glyphs: Vec<Glyph>,
++    // Thin: most clusters store their glyph inline and most fonts have no variations, so these
++    // stay empty for nearly every retained paragraph (4 bytes instead of 12 on wasm32).
++    glyphs: ThinVec<Glyph>,
+     fonts: Vec<FontInstance>,
+-    normalized_coords: Vec<NormalizedCoord>,
+-    features: Vec<FontFeature>,
++    normalized_coords: ThinVec<NormalizedCoord>,
++    features: ThinVec<FontFeature>,
+     /// See [`Self::has_safe_to_concat_flags`].
+     pub(crate) has_safe_to_concat_flags: bool,
++    /// The first character of each shaped cluster.
++    pub(crate) cluster_index: ClusterIndex,
++    /// The source text byte offset of each character.
++    pub(crate) char_index: CharIndex,
+ }
+
+ impl ShapedText {
+@@ -157,6 +166,22 @@ impl ShapedText {
+         self.normalized_coords.clear();
+         self.features.clear();
+         self.has_safe_to_concat_flags = false;
++        self.cluster_index.clear();
++        self.char_index.clear();
++    }
++
++    /// Release spare capacity retained by the shaped paragraph's buffers.
++    #[doc(hidden)]
++    pub fn shrink_to_fit(&mut self) {
++        self.runs.shrink_to_fit();
++        self.characters.shrink_to_fit();
++        self.shaped_clusters.shrink_to_fit();
++        self.glyphs.shrink_to_fit();
++        self.fonts.shrink_to_fit();
++        self.normalized_coords.shrink_to_fit();
++        self.features.shrink_to_fit();
++        self.cluster_index.shrink_to_fit();
++        self.char_index.shrink_to_fit();
+     }
+
+     /// Whether this text was shaped with production of [`ShapedCluster::is_safe_to_concat_before`]
+@@ -177,8 +202,27 @@ impl ShapedText {
+
+             shaped_clusters: &self.shaped_clusters,
+             glyphs: &self.glyphs,
++            cluster_index: &self.cluster_index,
++            char_index: &self.char_index,
+
+             clusters: run.shaped_clusters_range,
++            chars_end: run.characters_range.end,
++        }
++    }
++
++    /// Get a [`ShapedSlice`] of the shaped clusters `clusters`, which index into
++    /// [`Self::shaped_clusters`] and may span runs.
++    pub fn clusters_slice(&self, clusters: core::ops::Range<u32>) -> ShapedSlice<'_> {
++        ShapedSlice {
++            characters: &self.characters,
++
++            shaped_clusters: &self.shaped_clusters,
++            glyphs: &self.glyphs,
++            cluster_index: &self.cluster_index,
++            char_index: &self.char_index,
++
++            chars_end: self.cluster_boundary_char(clusters.end),
++            clusters: clusters.into(),
+         }
+     }
+
+@@ -194,7 +238,7 @@ impl ShapedText {
+     /// indexes into [`Self::shaped_clusters`].
+     ///
+     /// An inline object's shaped cluster consists of just its U+FFFC character, so it can be found
+-    /// by searching on [`ShapedCluster::chars_range`].
++    /// by searching on [`Self::shaped_cluster_char_range`].
+     ///
+     /// Its advance is initially zero, see [`ShapedCluster::is_inline_object`].
+     ///
+@@ -218,9 +262,6 @@ impl ShapedText {
+         for character in self.characters.iter_mut() {
+             character.style_index = remap[character.style_index as usize];
+         }
+-        for shaped_cluster in self.shaped_clusters.iter_mut() {
+-            shaped_cluster.style_index = remap[shaped_cluster.style_index as usize];
+-        }
+     }
+
+     /// The character data of the text, in logical order.
+@@ -242,6 +283,73 @@ impl ShapedText {
+         &self.shaped_clusters
+     }
+
++    /// The character range of the shaped cluster at `cluster_idx`.
++    ///
++    /// `cluster_idx` indexes [`Self::shaped_clusters`].
++    #[inline(always)]
++    pub fn shaped_cluster_char_range(&self, cluster_idx: u32) -> core::ops::Range<u32> {
++        // Clusters are appended in logical order with contiguous character ranges.
++        self.cluster_chars_start(cluster_idx)..self.cluster_boundary_char(cluster_idx + 1)
++    }
++
++    /// The character boundary in front of the shaped cluster at `cluster_idx`, or the end of the
++    /// characters for `cluster_idx` one past the last cluster.
++    #[inline(always)]
++    #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
++    fn cluster_boundary_char(&self, cluster_idx: u32) -> u32 {
++        if (cluster_idx as usize) < self.shaped_clusters.len() {
++            self.cluster_chars_start(cluster_idx)
++        } else {
++            self.characters.len() as u32
++        }
++    }
++
++    /// The number of `clusters`, from their start, whose first character satisfies `pred`, which
++    /// must hold for a prefix of them.
++    #[inline]
++    pub(crate) fn cluster_partition_point(
++        &self,
++        clusters: core::ops::Range<u32>,
++        pred: impl FnMut(u32) -> bool,
++    ) -> usize {
++        self.cluster_index
++            .partition_point(&self.shaped_clusters, clusters, pred)
++    }
++
++    /// The number of shaped clusters whose first character is before `char_idx`; i.e., the index
++    /// of the first cluster starting at or after `char_idx`.
++    #[inline]
++    #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
++    pub fn clusters_before_char(&self, char_idx: u32) -> u32 {
++        let len = self.shaped_clusters.len() as u32;
++        self.cluster_index
++            .partition_point(&self.shaped_clusters, 0..len, |start| start < char_idx)
++            as u32
++    }
++
++    /// The index of the first character of the shaped cluster at `cluster_idx` in
++    /// [`Self::characters`].
++    ///
++    /// This is also the position in the source text in the Unicode scalar value sense.
++    #[inline(always)]
++    pub fn cluster_chars_start(&self, cluster_idx: u32) -> u32 {
++        self.cluster_index
++            .cluster_chars_start(&self.shaped_clusters, cluster_idx as usize)
++    }
++
++    /// The style index of the shaped cluster at `cluster_idx`: that of its first character.
++    #[inline(always)]
++    pub fn cluster_style_index(&self, cluster_idx: u32) -> u16 {
++        self.characters[self.cluster_chars_start(cluster_idx) as usize].style_index
++    }
++
++    /// The byte range in the source text of the character at `char_idx` in [`Self::characters`].
++    #[inline]
++    pub fn char_byte_range(&self, char_idx: u32) -> core::ops::Range<usize> {
++        self.char_index
++            .char_byte_range(&self.characters, char_idx as usize)
++    }
++
+     /// The shaped glyphs.
+     ///
+     /// [`ShapedRun::glyphs_range`] indexes into this.
+@@ -345,29 +453,33 @@ impl ShapedText {
+             .zip(&char_info[range.char_range])
+             .zip(&char_style_indices[range.char_range])
+         {
+-            self.characters.push(Character {
+-                text_byte_start: (range.byte_range.start + byte_offset) as u32,
+-                style_index: *style_index,
+-                whitespace: Whitespace::from_char(ch),
+-                flags: CharacterFlags::new(
+-                    ch,
+-                    info.is_word_boundary(),
+-                    info.is_soft_wrap_opportunity(),
+-                    info.is_default_ignorable(),
+-                )
+-                .with_inline_object(info.is_inline_object())
+-                .with_bidi_reset_at_line_end(info.is_bidi_reset_at_line_end()),
+-                grapheme_start: info.is_grapheme_start(),
+-            });
++            let flags = CharacterFlags::new(
++                ch,
++                info.is_word_boundary(),
++                info.is_soft_wrap_opportunity(),
++                info.is_default_ignorable(),
++            )
++            .with_inline_object(info.is_inline_object())
++                .with_bidi_reset_at_line_end(info.is_bidi_reset_at_line_end());
++            let character = Character::new(
++                *style_index,
++                Whitespace::from_char(ch),
++                flags,
++                info.is_grapheme_start(),
++            );
++            let byte_start = (range.byte_range.start + byte_offset) as u32;
++            self.char_index
++                .push_char(&mut self.characters, character, byte_start);
+         }
+         // TODO: we force a grapheme break at the start of an item, as itemization could have split
+         // a grapheme into two. Ideally, grapheme segmentation would be reset at item boundaries
+         // instead, at which point this will always be true.
+         if is_item_start && range.char_range.start == segment.range.char_range.start {
+-            self.characters[characters_start].grapheme_start = true;
++            self.characters[characters_start].set_grapheme_start(true);
+         }
+
+         let (shaped_clusters_range, glyphs_range) = push_glyph_buffer(
++            &mut self.cluster_index,
+             &mut self.shaped_clusters,
+             &mut self.glyphs,
+             glyph_buffer,
+@@ -427,8 +539,9 @@ pub struct ShapedRun {
+
+ /// Append the clusters and glyphs of `glyph_buffer`.
+ pub(crate) fn push_glyph_buffer(
++    cluster_index: &mut ClusterIndex,
+     shaped_clusters: &mut Vec<ShapedCluster>,
+-    glyphs: &mut Vec<Glyph>,
++    glyphs: &mut ThinVec<Glyph>,
+     glyph_buffer: &harfrust::Buffer,
+     font_unit_scale: f32,
+     is_rtl: bool,
+@@ -445,6 +558,7 @@ pub(crate) fn push_glyph_buffer(
+
+     if !is_rtl {
+         process_shaped_clusters(
++            cluster_index,
+             shaped_clusters,
+             glyphs,
+             font_unit_scale,
+@@ -456,6 +570,7 @@ pub(crate) fn push_glyph_buffer(
+         );
+     } else {
+         process_shaped_clusters(
++            cluster_index,
+             shaped_clusters,
+             glyphs,
+             font_unit_scale,
+@@ -503,8 +618,9 @@ pub(crate) fn push_glyph_buffer(
+ /// * `produce_safe_to_concat_flags` - Whether `HarfRust` was asked to produce the unsafe-to-concat
+ ///   glyph flags.
+ fn process_shaped_clusters<'a>(
++    cluster_index: &mut ClusterIndex,
+     shaped_clusters: &mut Vec<ShapedCluster>,
+-    glyphs: &mut Vec<Glyph>,
++    glyphs: &mut ThinVec<Glyph>,
+     scale_factor: f32,
+     glyph_infos: impl Iterator<Item = &'a harfrust::GlyphInfo>,
+     glyph_positions: impl Iterator<Item = &'a harfrust::GlyphPosition>,
+@@ -529,11 +645,12 @@ fn process_shaped_clusters<'a>(
+         cluster: &Cluster,
+         char_end: usize,
+         characters: &[Character],
++        cluster_index: &mut ClusterIndex,
+         shaped_clusters: &mut Vec<ShapedCluster>,
+-        glyphs: &mut Vec<Glyph>,
++        glyphs: &mut ThinVec<Glyph>,
+     ) {
+         let first_character = &characters[cluster.characters_start];
+-        let is_newline = first_character.whitespace == Whitespace::Newline;
++        let is_newline = first_character.whitespace() == Whitespace::Newline;
+         let is_inline_object = first_character.flags.is_inline_object();
+         debug_assert!(
+             !is_inline_object || char_end - cluster.characters_start == 1,
+@@ -561,11 +678,9 @@ fn process_shaped_clusters<'a>(
+             (cluster.glyphs_start as u32, glyph_len, false, advance)
+         };
+
+-        shaped_clusters.push(ShapedCluster {
+-            chars_range: Range::from(cluster.characters_start as u32..char_end as u32),
+-            style_index: first_character.style_index,
++        let shaped_cluster = ShapedCluster {
+             flags: ShapedClusterFlags::new(glyph_len)
+-                .with_grapheme_start(first_character.grapheme_start)
++                .with_grapheme_start(first_character.is_grapheme_start())
+                 .with_safe_to_break_before(cluster.safe_to_break_before)
+                 .with_safe_to_concat_before(cluster.safe_to_concat_before)
+                 .with_inline_glyph(inline_glyph)
+@@ -577,12 +692,14 @@ fn process_shaped_clusters<'a>(
+                 )
+                 .with_first_char(
+                     first_character.flags.is_soft_wrap_opportunity(),
+-                    first_character.whitespace,
++                    first_character.whitespace(),
+                     first_character.flags.is_default_ignorable(),
+                 ),
+             glyph_offset,
+             advance,
+-        });
++        };
++        let chars_start = cluster.characters_start as u32;
++        cluster_index.push_cluster(shaped_clusters, shaped_cluster, chars_start);
+     }
+
+     let mut cluster = Cluster {
+@@ -601,7 +718,14 @@ fn process_shaped_clusters<'a>(
+     for (glyph_info, glyph_pos) in glyph_infos.zip(glyph_positions) {
+         if glyph_info.cluster != cluster.id {
+             let char_end = characters_range.start + glyph_info.cluster as usize;
+-            flush(&cluster, char_end, characters, shaped_clusters, glyphs);
++            flush(
++                &cluster,
++                char_end,
++                characters,
++                cluster_index,
++                shaped_clusters,
++                glyphs,
++            );
+
+             cluster = Cluster {
+                 id: glyph_info.cluster,
+@@ -648,6 +772,7 @@ fn process_shaped_clusters<'a>(
+         &cluster,
+         characters_range.end,
+         characters,
++        cluster_index,
+         shaped_clusters,
+         glyphs,
+     );
+@@ -807,11 +932,12 @@ pub(crate) mod tests {
+         assert!(soft_hyphen.glyphs_range.is_empty());
+
+         // The soft-hyphen's run should have a single cluster, and it must be without glyphs.
+-        let clusters = shaped.run_slice(1).shaped_clusters();
++        let slice = shaped.run_slice(1);
++        let clusters = slice.shaped_clusters();
+         assert_eq!(clusters.len(), 1);
+         assert_eq!(clusters[0].glyph_len(), 0);
+         assert_eq!(clusters[0].advance, 0.);
+-        assert_eq!(clusters[0].chars_range(), 1..2);
++        assert_eq!(slice.shaped_cluster_char_range(1), 1..2);
+     }
+
+     /// [U+0600 U+0623 U+064F] is a single grapheme, but U+0600 has bidi class AN while the
+@@ -823,18 +949,18 @@ pub(crate) mod tests {
+         let shaped = shape_with_font("\u{0600}\u{0623}\u{064F}", NOTO_KUFI_ARABIC);
+
+         let grapheme_starts: Vec<bool> =
+-            shaped.characters.iter().map(|c| c.grapheme_start).collect();
++            shaped.characters.iter().map(|c| c.is_grapheme_start()).collect();
+         assert_eq!(grapheme_starts, [true, false, false]);
+
+         let clusters: Vec<(u32, u32, bool)> = shaped
+             .shaped_clusters
+             .iter()
+-            .map(|c| {
+-                (
+-                    c.chars_range().start,
+-                    c.chars_range().end,
+-                    c.is_grapheme_start(),
+-                )
++            .enumerate()
++            .map(|(index, c)| {
++                let char_range = shaped.shaped_cluster_char_range(
++                    u32::try_from(index).expect("test cluster count fits in u32"),
++                );
++                (char_range.start, char_range.end, c.is_grapheme_start())
+             })
+             .collect();
+         assert_eq!(clusters, [(0, 1, true), (1, 3, false)]);
+@@ -877,18 +1003,18 @@ pub(crate) mod tests {
+         let shaped = shape_with_font("ffi", ROBOTO);
+
+         let grapheme_starts: Vec<bool> =
+-            shaped.characters.iter().map(|c| c.grapheme_start).collect();
++            shaped.characters.iter().map(|c| c.is_grapheme_start()).collect();
+         assert_eq!(grapheme_starts, [true, true, true]);
+
+         let clusters: Vec<(u32, u32, bool)> = shaped
+             .shaped_clusters
+             .iter()
+-            .map(|c| {
+-                (
+-                    c.chars_range().start,
+-                    c.chars_range().end,
+-                    c.is_grapheme_start(),
+-                )
++            .enumerate()
++            .map(|(index, c)| {
++                let char_range = shaped.shaped_cluster_char_range(
++                    u32::try_from(index).expect("test cluster count fits in u32"),
++                );
++                (char_range.start, char_range.end, c.is_grapheme_start())
+             })
+             .collect();
+         assert_eq!(clusters, [(0, 3, true)]);
+@@ -899,10 +1025,8 @@ pub(crate) mod tests {
+         for newline in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+             let shaped = shape_with_font(&alloc::format!("a{newline}b"), ROBOTO);
+
+-            let index = shaped
+-                .shaped_clusters
+-                .iter()
+-                .position(|cluster| cluster.chars_range().start == 1)
++            let index = (0..shaped.shaped_clusters.len())
++                .position(|i| shaped.cluster_chars_start(i as u32) == 1)
+                 .unwrap();
+             let newline_cluster = &shaped.shaped_clusters[index];
+             assert_eq!(newline_cluster.glyph_len(), 0, "newline glyphs are removed");
+@@ -964,7 +1088,7 @@ pub(crate) mod tests {
+         );
+
+         let grapheme_starts: Vec<bool> =
+-            shaped.characters.iter().map(|c| c.grapheme_start).collect();
++            shaped.characters.iter().map(|c| c.is_grapheme_start()).collect();
+         assert_eq!(grapheme_starts, [true, true]);
+
+         assert_eq!(shaped.runs().len(), 2);

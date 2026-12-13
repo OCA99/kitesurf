@@ -106,7 +106,7 @@ test("canvas fillText paints Simplified Chinese and Japanese text", async ({ pag
   expect(count("jp"), JSON.stringify(ink)).toBeGreaterThan(500);
 });
 
-// SVG text shapes through usvg's own font database, which a full-mode page fills with the
+// SVG text shapes through the document's font context, which a full-mode page fills with the
 // outline-bearing CJK faces.
 test("SVG text paints Simplified Chinese and Japanese glyphs", async ({ page }) => {
   await page.setViewport({ width: 400, height: 180 });

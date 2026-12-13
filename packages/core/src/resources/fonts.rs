@@ -515,7 +515,6 @@ struct LazyFaceRecord {
 // one path; `family_name` is None for the font's own name.
 struct LazyBlobRecord {
     path: &'static str,
-    svg_slot: Option<blitz_dom::util::SvgGenericSlot>,
     family_name: Option<&'static str>,
     faces: Vec<LazyFaceRecord>,
 }
@@ -541,24 +540,34 @@ thread_local! {
     static UA_ALIAS_CLAIMS: RefCell<Vec<UaAliasClaim>> = const { RefCell::new(Vec::new()) };
 }
 
-/// blitz-dom's author-family hook. An author `@font-face` for a platform name the UA aliases
-/// (`Arial`, `Hiragino Sans`, `Apple Color Emoji`, ...) takes the family, so the alias faces
-/// neither shadow it nor have a lazy upgrade remove it. A face fontique rejects gives it back.
+/// blitz-dom's author-family hook. Top-level `@font-face` rules take an aliased platform
+/// family from the UA and give it back if fontique rejects the face. Subdocuments skip
+/// unclaimed platform aliases so fontique 0.14 cannot prepend ahead of the parent's UA face.
 fn ua_alias_family_hook(
     collection: &mut Collection,
     family_name: &str,
     event: blitz_dom::util::AuthorFontFamilyEvent,
-) {
+) -> bool {
     use blitz_dom::util::AuthorFontFamilyEvent;
     let Some(family) = collection.family_id(family_name) else {
-        return;
+        return true;
     };
     match event {
-        AuthorFontFamilyEvent::BeforeRegister => claim_ua_alias_family(collection, family),
+        AuthorFontFamilyEvent::BeforeRegister => {
+            claim_ua_alias_family(collection, family);
+            true
+        }
+        AuthorFontFamilyEvent::SubdocumentBeforeRegister => {
+            !UA_ALIAS_FACES.with(|c| c.borrow().iter().any(|(id, _)| *id == family))
+        }
         AuthorFontFamilyEvent::Registered(true) => {
             UA_ALIAS_CLAIMS.with(|c| c.borrow_mut().retain(|claim| claim.family != family));
+            true
         }
-        AuthorFontFamilyEvent::Registered(false) => restore_ua_alias_family(collection, family),
+        AuthorFontFamilyEvent::Registered(false) => {
+            restore_ua_alias_family(collection, family);
+            true
+        }
     }
 }
 
@@ -638,7 +647,6 @@ fn record_ua_alias_faces(result: &[(FamilyId, Vec<parley::fontique::FontInfo>)])
 
 fn record_lazy_registration(
     path: &'static str,
-    svg_slot: Option<blitz_dom::util::SvgGenericSlot>,
     family_name: Option<&'static str>,
     result: &[(FamilyId, Vec<parley::fontique::FontInfo>)],
 ) {
@@ -660,7 +668,6 @@ fn record_lazy_registration(
     LAZY_REGISTERED.with(|c| {
         c.borrow_mut().push(LazyBlobRecord {
             path,
-            svg_slot,
             family_name,
             faces,
         });
@@ -694,8 +701,9 @@ pub(crate) fn upgrade_recorded_face(
     }
     note_font_asset(&full_bytes, first.path);
     let blob = Blob::from(full_bytes);
-    let svg_slot = records.iter().find_map(|r| r.svg_slot);
-    blitz_dom::util::register_svg_font(Arc::new(blob.clone()), svg_slot);
+    // SVG text resolves through the document's font context; trees parsed against the
+    // shaping-only face have no outlines.
+    blitz_dom::util::clear_svg_tree_cache();
     let mut registered = false;
     for record in &records {
         let info = record.family_name.map(|name| FontInfoOverride {
@@ -995,8 +1003,8 @@ fn register_cjk_region(bytes: &[u8], region: CjkRegion) -> bool {
         let blob_bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(opentype);
         let blob = Blob::new(blob_bytes);
         if !lazy {
-            // usvg shapes `<text>` through its own font database.
-            blitz_dom::util::register_svg_font(Arc::new(blob.clone()), None);
+            // SVG text resolves through this font context too.
+            blitz_dom::util::clear_svg_tree_cache();
         }
         let mut ids: Vec<FamilyId> = Vec::new();
         // The chains take the internal name, which no author face claims; the platform names
@@ -1013,7 +1021,7 @@ fn register_cjk_region(bytes: &[u8], region: CjkRegion) -> bool {
                 .collection
                 .register_fonts(blob.clone(), Some(override_info));
             if lazy {
-                record_lazy_registration(region.path(), None, Some(alias), &result);
+                record_lazy_registration(region.path(), Some(alias), &result);
             }
             if i == 0 {
                 ids.extend(result.iter().map(|(id, _)| *id));
@@ -1137,14 +1145,13 @@ pub fn register_script_font(bytes: Vec<u8>, script_tag: String) -> bool {
     SHARED_FONT_CONTEXT.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let font_ctx = borrow.get_or_insert_with(make_empty_font_context);
-        let svg_usable = has_outline_tables(&bytes);
-        let blob = Blob::from(bytes);
-        if svg_usable {
-            // usvg shapes `<text>` through its own font database.
-            blitz_dom::util::register_svg_font(Arc::new(blob.clone()), None);
+        if has_outline_tables(&bytes) {
+            // SVG text resolves through this font context too.
+            blitz_dom::util::clear_svg_tree_cache();
         }
+        let blob = Blob::from(bytes);
         let result = font_ctx.collection.register_fonts(blob, None);
-        record_lazy_registration(path, None, None, &result);
+        record_lazy_registration(path, None, &result);
         let ids: Vec<FamilyId> = result.into_iter().map(|(id, _)| id).collect();
         if latin {
             // rebuild_common_fallbacks owns the Latin chain and would drop an appended entry.
@@ -1380,7 +1387,6 @@ fn register_ua_family<const N: usize>(
     c: &mut Collection,
     faces: [Vec<u8>; N],
     paths: [&'static str; N],
-    slot: Option<blitz_dom::util::SvgGenericSlot>,
     aliases: &[&'static str],
 ) -> Vec<FamilyId> {
     let mut ids: Vec<FamilyId> = Vec::new();
@@ -1389,28 +1395,20 @@ fn register_ua_family<const N: usize>(
     if faces[0].is_empty() || paths[0].is_empty() {
         return ids;
     }
-    for (i, (bytes, path)) in faces.into_iter().zip(paths).enumerate() {
+    for (bytes, path) in faces.into_iter().zip(paths) {
         if bytes.is_empty() || path.is_empty() {
             continue;
         }
-        // usvg's generic slot goes to the first face; it has no system fonts under wasm.
-        let slot = if i == 0 { slot } else { None };
-        // Outline-less faces stay out of usvg, which would drop their text instead of falling
-        // back to a face it can paint.
-        let svg_usable = has_outline_tables(&bytes);
         let blob = Blob::from(bytes);
-        if svg_usable {
-            blitz_dom::util::register_svg_font(Arc::new(blob.clone()), slot);
-        }
         let result = c.register_fonts(blob.clone(), None);
-        record_lazy_registration(path, slot, None, &result);
+        record_lazy_registration(path, None, &result);
         for alias in aliases {
             let info = FontInfoOverride {
                 family_name: Some(alias),
                 ..Default::default()
             };
             let aliased = c.register_fonts(blob.clone(), Some(info));
-            record_lazy_registration(path, None, Some(alias), &aliased);
+            record_lazy_registration(path, Some(alias), &aliased);
             record_ua_alias_faces(&aliased);
         }
         for (id, _) in result {
@@ -1424,49 +1422,18 @@ fn register_ua_family<const N: usize>(
 
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn populate_ua_fonts(font_ctx: &mut FontContext, profile: &UaFontProfile, faces: UaFontBytes) {
-    use blitz_dom::util::SvgGenericSlot;
     blitz_dom::util::set_author_font_family_hook(ua_alias_family_hook);
     let c = &mut font_ctx.collection;
-    let sans = register_ua_family(
-        c,
-        faces.sans,
-        profile.sans,
-        Some(SvgGenericSlot::SansSerif),
-        profile.sans_aliases,
-    );
-    let system = register_ua_family(
-        c,
-        faces.system,
-        profile.system,
-        None,
-        profile.system_aliases,
-    );
-    let serif = register_ua_family(
-        c,
-        faces.serif,
-        profile.serif,
-        Some(SvgGenericSlot::Serif),
-        profile.serif_aliases,
-    );
-    register_ua_family(
-        c,
-        faces.georgia,
-        profile.georgia,
-        None,
-        profile.georgia_aliases,
-    );
+    let sans = register_ua_family(c, faces.sans, profile.sans, profile.sans_aliases);
+    let system = register_ua_family(c, faces.system, profile.system, profile.system_aliases);
+    let serif = register_ua_family(c, faces.serif, profile.serif, profile.serif_aliases);
+    register_ua_family(c, faces.georgia, profile.georgia, profile.georgia_aliases);
     if !faces.mono.is_empty() {
         if let Some(r) = measure_mono_advance_per_em(&faces.mono) {
             MONO_ADVANCE_PER_EM.with(|c| c.set(r));
         }
     }
-    let mono = register_ua_family(
-        c,
-        [faces.mono],
-        [MONO_PATH],
-        Some(SvgGenericSlot::Monospace),
-        &[],
-    );
+    let mono = register_ua_family(c, [faces.mono], [MONO_PATH], &[]);
     let or_sans = |ids: &[FamilyId]| {
         if ids.is_empty() {
             sans.clone()
@@ -1534,7 +1501,7 @@ impl SymbolFace {
 
 fn add_symbol_face(font_ctx: &mut FontContext, bytes: Vec<u8>, face: SymbolFace) {
     let result = font_ctx.collection.register_fonts(Blob::from(bytes), None);
-    record_lazy_registration(face.path(), None, None, &result);
+    record_lazy_registration(face.path(), None, &result);
     SYMBOL_FACE_IDS
         .with(|c| c.borrow_mut()[face as usize] = result.iter().map(|(id, _)| *id).collect());
     let ordered: Vec<FamilyId> = SYMBOL_FACE_IDS.with(|c| c.borrow().concat());
@@ -2679,6 +2646,23 @@ mod tests {
         let author = Blob::from(NOTO_SANS_TEST_BYTES.to_vec());
         assert!(register_author_face(&mut ctx.collection, "Georgia", author));
         assert_eq!(gelasio(&mut ctx), 1);
+    }
+
+    #[test]
+    fn subdocument_font_face_cannot_override_unclaimed_ua_alias() {
+        use blitz_dom::util::AuthorFontFamilyEvent::SubdocumentBeforeRegister;
+        let mut ctx = make_empty_font_context();
+        populate_ua_fonts(&mut ctx, &MACOS_PROFILE, profile_bytes(&MACOS_PROFILE));
+        assert!(!ua_alias_family_hook(
+            &mut ctx.collection,
+            "Arial",
+            SubdocumentBeforeRegister,
+        ));
+        assert!(ua_alias_family_hook(
+            &mut ctx.collection,
+            "KsRef",
+            SubdocumentBeforeRegister,
+        ));
     }
 
     #[test]

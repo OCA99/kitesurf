@@ -1,0 +1,486 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Mon, 30 Nov 2026 12:03:51 +0000
+Subject: [PATCH] Wave 8: collapsed table corners, raster bg clip, separated
+ track bg clip, caption box exclusion
+
+---
+ src/render.rs            |  89 ++++++++++++++++++++
+ src/render/background.rs | 174 +++++++++++++++++++++++++--------------
+ src/render/border.rs     |  66 ++++++++++++++-
+ 3 files changed, 262 insertions(+), 67 deletions(-)
+
+diff --git a/src/render.rs b/src/render.rs
+index 96ccde0..1fd3b47 100644
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -1096,6 +1096,95 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+         if let SpecialElementData::TableRoot(table) = element.special_data() {
+             frame.padding_width =
+                 insets_from_taffy_rect(table.real_padding.map(|p| p as f64 * scale));
++
++            // Captions sit outside the table box (CSS 2.1 §17.4), so the table's own
++            // background and border must not paint behind them. The grid rows include
++            // the caption tracks; shrink the painted box to the non-caption rows plus
++            // the table's border and padding. The padding and content boxes derive from
++            // the border box, so moving it moves them too.
++            let mut caption_top = table.caption_top_rows;
++            let mut caption_bottom = table.caption_bottom_rows;
++            // Caption tracks are anonymous rows at the grid's edges, so only an
++            // edge row can start the derivation.
++            let has_anonymous_edge_row = table
++                .rows
++                .first()
++                .is_some_and(|row| row.node_id == NodeId::default())
++                || table
++                    .rows
++                    .last()
++                    .is_some_and(|row| row.node_id == NodeId::default());
++            if caption_top == 0 && caption_bottom == 0 && has_anonymous_edge_row {
++                // The context normally records the caption tracks. Derive them from
++                // the grid when it has not, so captions still stay outside the box.
++                let mut row_has_cells = vec![false; table.rows.len()];
++                let mut caption_rows = vec![false; table.rows.len()];
++                for cell in &table.cells {
++                    let row = cell.row as usize;
++                    if row >= table.rows.len() {
++                        continue;
++                    }
++                    if let Some((start, _, rowspan, _)) = cell.grid_placement() {
++                        for spanned in start..(start + rowspan).min(row_has_cells.len()) {
++                            row_has_cells[spanned] = true;
++                        }
++                    } else {
++                        caption_rows[row] = true;
++                    }
++                }
++                let is_caption_row = |row: usize| caption_rows[row] && !row_has_cells[row];
++                caption_top = (0..table.rows.len())
++                    .take_while(|row| is_caption_row(*row))
++                    .count();
++                caption_bottom = (0..table.rows.len())
++                    .rev()
++                    .take_while(|row| is_caption_row(*row))
++                    .count();
++                // A table of only captions would otherwise count the same rows twice.
++                caption_bottom = caption_bottom.min(table.rows.len().saturating_sub(caption_top));
++            }
++
++            if caption_top + caption_bottom > 0 {
++                if let Some(grid_info) = &*table.paint_grid_info.borrow() {
++                    let positions = &grid_info.rows.positions;
++                    let first = caption_top.min(positions.len());
++                    let last = positions.len().saturating_sub(caption_bottom);
++                    let layout_padding =
++                        insets_from_taffy_rect(layout.padding.map(|p| p as f64 * scale));
++                    let layout_border =
++                        insets_from_taffy_rect(layout.border.map(|p| p as f64 * scale));
++                    let (new_top, new_bottom) = if first < last {
++                        (
++                            positions[first].start as f64 * scale
++                                - layout_padding.y0
++                                - layout_border.y0,
++                            positions[last - 1].end as f64 * scale
++                                + layout_padding.y1
++                                + layout_border.y1,
++                        )
++                    } else {
++                        // No content rows: the table box is its border and padding,
++                        // placed below any top captions.
++                        let height = (layout_padding.y0
++                            + layout_padding.y1
++                            + layout_border.y0
++                            + layout_border.y1)
++                            * scale;
++                        let anchor = if first > 0 {
++                            positions[first - 1].end as f64 * scale
++                        } else {
++                            frame.border_box.y0
++                        };
++                        (anchor, anchor + height)
++                    };
++                    let new_top = new_top.clamp(frame.border_box.y0, frame.border_box.y1);
++                    let new_bottom = new_bottom.clamp(new_top, frame.border_box.y1);
++                    let top_delta = new_top - frame.border_box.y0;
++                    let bottom_delta = new_bottom - frame.border_box.y1;
++                    frame.border_box.y0 += top_delta;
++                    frame.border_box.y1 += bottom_delta;
++                }
++            }
+         }
+
+         ElementCx {
+diff --git a/src/render/background.rs b/src/render/background.rs
+index ae2af3b..5a0bab4 100644
+--- a/src/render/background.rs
++++ b/src/render/background.rs
+@@ -11,6 +11,7 @@ use blitz_dom::node::{ImageData, ImageResourceData, SpecialElementData};
+ use kurbo::{self, Affine, Point, Rect, Shape, Size, Vec2};
+ use peniko::{self, BlendMode, Compose, Fill, Mix};
+ use style::{
++    computed_values::border_collapse::T as BorderCollapse,
+     properties::{
+         generated::longhands::{
+             background_attachment::single_value::computed_value::T as StyloBackgroundAttachment,
+@@ -30,19 +31,19 @@ use style::{
+     },
+ };
+
+-/// The union of a track's cells so far with one more cell's box.
+-fn union(accumulated: Option<Rect>, rect: Rect) -> Rect {
+-    match accumulated {
+-        Some(accumulated) => accumulated.union(rect),
+-        None => rect,
+-    }
+-}
++/// A table track's cell: its box in table-local coordinates, and whether it paints
++/// (`empty-cells: hide` suppresses the paint but keeps the cell's space).
++type TrackCell = (Rect, bool);
+
+-/// Adds `rect` to the union of a group's tracks.
+-fn merge_group_rect(groups: &mut Vec<(NodeId, Rect)>, group: NodeId, rect: Rect) {
++/// Appends a group's track cells to the group's cell list.
++fn merge_group_cells(
++    groups: &mut Vec<(NodeId, Vec<TrackCell>)>,
++    group: NodeId,
++    cells: &[TrackCell],
++) {
+     match groups.iter_mut().find(|(node_id, _)| *node_id == group) {
+-        Some((_, accumulated)) => *accumulated = accumulated.union(rect),
+-        None => groups.push((group, rect)),
++        Some((_, accumulated)) => accumulated.extend_from_slice(cells),
++        None => groups.push((group, cells.to_vec())),
+     }
+ }
+
+@@ -360,86 +361,104 @@ impl ElementCx<'_, '_> {
+     /// Paint the backgrounds of the table's column groups, columns, row groups and rows
+     /// (in that order, bottom to top: CSS 2.1 §17.5.1).
+     ///
+-    /// A track's background is painted over the union of its cells' boxes, including the
+-    /// `border-spacing` between them, and its image layers are positioned against that
+-    /// box. Cells whose `empty-cells: hide` suppresses them take no part.
++    /// A track's background is positioned against the union of its cells' boxes, including
++    /// the `border-spacing` between them. In the separated borders model it paints only
++    /// under the cells that paint, so the table background shows through the gaps
++    /// (CSS 2.1 §17.6.1); in the collapsing model the cells abut and the whole union is
++    /// painted. Cells whose `empty-cells: hide` suppresses them still size the track but
++    /// take no part in the paint.
+     pub(super) fn draw_table_row_backgrounds(&self, scene: &mut impl PaintScene) {
+         let SpecialElementData::TableRoot(table) = self.element.special_data() else {
+             return;
+         };
+
+-        let cell_rect = |cell_id: NodeId| -> Option<Rect> {
+-            if table.hidden_empty_cells.contains(&cell_id) {
+-                return None;
+-            }
++        let cell_rect = |cell_id: NodeId| -> Option<TrackCell> {
+             let layout = self.context.dom.get_node(cell_id)?.final_layout();
+-            Some(Rect::new(
++            let rect = Rect::new(
+                 layout.location.x as f64,
+                 layout.location.y as f64,
+                 (layout.location.x + layout.size.width) as f64,
+                 (layout.location.y + layout.size.height) as f64,
+-            ))
++            );
++            // A hidden empty cell still occupies its track; it just paints nothing.
++            let visible = !table.hidden_empty_cells.contains(&cell_id);
++            Some((rect, visible))
+         };
+
+-        // The union of each track's cells, in table-local coordinates.
+-        let mut column_rects: Vec<Option<Rect>> = vec![None; table.columns.len()];
+-        let mut row_rects: Vec<Option<Rect>> = vec![None; table.rows.len()];
++        // The cells of each track, in table-local coordinates, with whether each paints.
++        let mut column_cells: Vec<Vec<TrackCell>> = vec![Vec::new(); table.columns.len()];
++        let mut row_cells: Vec<Vec<TrackCell>> = vec![Vec::new(); table.rows.len()];
+         for cell in &table.cells {
+             let Some((row, column, rowspan, colspan)) = cell.grid_placement() else {
+                 continue;
+             };
+-            let Some(rect) = cell_rect(cell.node_id) else {
++            let Some(cell) = cell_rect(cell.node_id) else {
+                 continue;
+             };
+-            for track in column..(column + colspan).min(column_rects.len()) {
+-                column_rects[track] = Some(union(column_rects[track], rect));
++            for track in column..(column + colspan).min(column_cells.len()) {
++                column_cells[track].push(cell);
+             }
+-            for track in row..(row + rowspan).min(row_rects.len()) {
+-                row_rects[track] = Some(union(row_rects[track], rect));
++            for track in row..(row + rowspan).min(row_cells.len()) {
++                row_cells[track].push(cell);
+             }
+         }
+
+-        // A group paints over the union of its own tracks.
+-        let mut column_group_rects: Vec<(NodeId, Rect)> = Vec::new();
++        // A group paints over the cells of all its tracks.
++        let mut column_group_cells: Vec<(NodeId, Vec<TrackCell>)> = Vec::new();
+         for (index, column) in table.columns.iter().enumerate() {
+-            let (Some(group), Some(rect)) = (column.group, column_rects[index]) else {
+-                continue;
+-            };
+-            merge_group_rect(&mut column_group_rects, group, rect);
++            if let Some(group) = column.group {
++                merge_group_cells(&mut column_group_cells, group, &column_cells[index]);
++            }
+         }
+-        let mut row_group_rects: Vec<(NodeId, Rect)> = Vec::new();
++        let mut row_group_cells: Vec<(NodeId, Vec<TrackCell>)> = Vec::new();
+         for (index, row) in table.rows.iter().enumerate() {
+-            let (Some(group), Some(rect)) = (row.group, row_rects[index]) else {
+-                continue;
+-            };
+-            merge_group_rect(&mut row_group_rects, group, rect);
++            if let Some(group) = row.group {
++                merge_group_cells(&mut row_group_cells, group, &row_cells[index]);
++            }
+         }
+
+-        for (node_id, rect) in column_group_rects
+-            .into_iter()
++        let clip_to_cells = table.border_collapse == BorderCollapse::Separate;
++        let tracks = column_group_cells
++            .iter()
++            .map(|(node_id, cells)| (*node_id, cells.as_slice()))
+             .chain(
+                 table
+                     .columns
+                     .iter()
+-                    .zip(&column_rects)
+-                    .filter_map(|(column, rect)| Some((column.node_id, (*rect)?))),
++                    .zip(&column_cells)
++                    .filter(|(column, _)| column.group != Some(column.node_id))
++                    .map(|(column, cells)| (column.node_id, cells.as_slice())),
++            )
++            .chain(
++                row_group_cells
++                    .iter()
++                    .map(|(node_id, cells)| (*node_id, cells.as_slice())),
+             )
+-            .chain(row_group_rects)
+             .chain(
+                 table
+                     .rows
+                     .iter()
+-                    .zip(&row_rects)
+-                    .filter_map(|(row, rect)| Some((row.node_id, (*rect)?))),
+-            )
+-        {
+-            self.draw_track_background(scene, node_id, rect);
++                    .zip(&row_cells)
++                    .map(|(row, cells)| (row.node_id, cells.as_slice())),
++            );
++        for (node_id, cells) in tracks {
++            self.draw_track_background(scene, node_id, cells, clip_to_cells);
+         }
+     }
+
+-    /// Paints one table track's (or group's) background over `rect`, positioned as if the
+-    /// track's own box were `rect`.
+-    fn draw_track_background(&self, scene: &mut impl PaintScene, node_id: NodeId, rect: Rect) {
++    /// Paints one table track's (or group's) background positioned as if the track's own
++    /// box were the union of its `cells`, clipped to those cells in the separated borders
++    /// model.
++    fn draw_track_background(
++        &self,
++        scene: &mut impl PaintScene,
++        node_id: NodeId,
++        cells: &[TrackCell],
++        clip_to_cells: bool,
++    ) {
++        let Some(rect) = cells.iter().map(|(rect, _)| *rect).reduce(|a, b| a.union(b)) else {
++            return;
++        };
+         let Some(node) = self.context.dom.get_node(node_id) else {
+             return;
+         };
+@@ -473,7 +492,25 @@ impl ElementCx<'_, '_> {
+             y: rect.y0 * self.scale,
+         });
+         let cx = self.context.element_cx(node, layout, transform, None);
++
++        if !clip_to_cells {
++            cx.draw_background(scene);
++            return;
++        }
++        let mut clip = BezPath::new();
++        let mut clip_has_area = false;
++        for (cell, visible) in cells {
++            if *visible {
++                clip.extend(cell.scale_from_origin(self.scale).to_path(0.1));
++                clip_has_area = true;
++            }
++        }
++        if !clip_has_area {
++            return;
++        }
++        scene.push_clip_layer(Fill::NonZero, self.transform, &clip);
+         cx.draw_background(scene);
++        scene.pop_layer();
+     }
+
+     fn draw_solid_bg(&self, scene: &mut impl PaintScene, css_box: BoxModelBox) {
+@@ -730,12 +767,16 @@ impl ElementCx<'_, '_> {
+         let image_rendering = self.style.clone_image_rendering();
+         let quality = to_image_quality(image_rendering);
+
+-        let (origin_rect, base_transform) = if self.layer_is_fixed(layer) {
+-            self.fixed_positioning_area()
++        let (origin_rect, base_transform, clip_rect) = if self.layer_is_fixed(layer) {
++            let (viewport_rect, transform) = self.fixed_positioning_area();
++            (viewport_rect, transform, viewport_rect)
+         } else {
+-            (self.box_rect(layer.origin), self.transform)
++            (
++                self.box_rect(layer.origin),
++                self.transform,
++                self.box_rect(layer.clip),
++            )
+         };
+-
+         let image_width = image_data.width as f64;
+         let image_height = image_data.height as f64;
+
+@@ -1120,9 +1161,9 @@ struct AxisTiling {
+ }
+
+ /// Per-axis placement and tiling for a raster image layer. `Repeat`/`Round`
+-/// produce a single fill covering the whole positioning area (relying on the
+-/// image brush repeating), while `Space` produces `count` explicit tiles
+-/// spaced `stride` apart.
++/// produce a single fill covering the whole painting area (relying on the image
++/// brush repeating), while `Space` produces `count` explicit tiles spaced
++/// `stride` apart.
+ ///
+ /// The fill rect is in image pixel coordinates (the drawing transform is
+ /// pre-scaled by `ratio`), while translations are in device pixels.
+@@ -1141,11 +1182,18 @@ fn raster_axis_tiling(
+
+     match repeat {
+         Repeat | Round => {
+-            let shift = (origin_start + bg_pos) - clip_start;
+-            let extend_len = extend(shift, tile_len);
++            // The brush repeats, so cover the whole clip box while keeping the
++            // tile grid anchored to the positioning area. The clip box can be
++            // larger than the positioning area (`background-clip: border-box`
++            // with the default `background-origin: padding-box`), and the border
++            // area must still be painted.
++            let paint_start = origin_start.min(clip_start);
++            let paint_end = (origin_start + origin_len).max(clip_start + clip_len);
++            let extend_len = extend((origin_start - paint_start) + bg_pos, tile_len);
++            let translate = paint_start - extend_len;
+             AxisTiling {
+-                translate: clip_start - extend_len,
+-                rect_len: (clip_len + extend_len) / ratio,
++                translate,
++                rect_len: (paint_end - translate) / ratio,
+                 count: 1,
+                 stride: 0.0,
+             }
+diff --git a/src/render/border.rs b/src/render/border.rs
+index bc6fa75..e96e770 100644
+--- a/src/render/border.rs
++++ b/src/render/border.rs
+@@ -692,6 +692,38 @@ impl ElementCx<'_, '_> {
+             }
+         };
+
++        // An empty row (one with no cell originating in or spanning it) has no vertical
++        // border candidates on its internal column lines. When a border continues on both
++        // sides of the row, paint it across the row so the column's border is not notched.
++        let mut row_has_cells = vec![false; row_positions.len()];
++        for cell in &table.cells {
++            let Some((row, _, rowspan, _)) = cell.grid_placement() else {
++                continue;
++            };
++            for spanned in row..(row + rowspan).min(row_has_cells.len()) {
++                row_has_cells[spanned] = true;
++            }
++        }
++        let vertical_border = |row: usize, line: usize| {
++            let border = grid.vertical(row, line);
++            if border.is_visible() || row_has_cells.get(row).copied().unwrap_or(true) {
++                return border;
++            }
++            let above = (0..row)
++                .rev()
++                .map(|above| grid.vertical(above, line))
++                .find(|candidate| candidate.is_visible());
++            let below = ((row + 1)..row_positions.len())
++                .map(|below| grid.vertical(below, line))
++                .find(|candidate| candidate.is_visible());
++            // An empty row only notches a border that continues on both sides of it;
++            // at the table's top or bottom edge the border stops at the cells.
++            match (above, below) {
++                (Some(above), Some(_)) => above,
++                _ => border,
++            }
++        };
++
+         let mut fill = |rect: Rect, color: Color| {
+             let shape = rect.scale_from_origin(self.scale);
+             scene.fill(
+@@ -705,20 +737,46 @@ impl ElementCx<'_, '_> {
+         };
+
+         // Horizontal segments: each is centred on its grid line, so it extends half its
+-        // width either side of it (CSS 2.1 §17.6.2).
++        // width either side of it (CSS 2.1 §17.6.2). At a corner the perpendicular
++        // vertical segment does not reach into the horizontal band, so extend the
++        // segment by half that vertical's width to fill the corner square.
+         for line in 0..=row_positions.len() {
+             let y = row_line(line);
++            let perpendicular_half = |column_line: usize| -> f64 {
++                line.checked_sub(1)
++                    .map(|row| vertical_border(row, column_line))
++                    .into_iter()
++                    .chain((line < row_positions.len()).then(|| vertical_border(line, column_line)))
++                    .filter(|border| border.is_visible())
++                    .map(|border| border.width as f64 / 2.0)
++                    .fold(0.0, f64::max)
++            };
+             for column in 0..column_positions.len() {
+                 let border = grid.horizontal(line, column);
+                 if !border.is_visible() {
+                     continue;
+                 }
+                 let half = border.width as f64 / 2.0;
++                // A neighbouring horizontal segment already paints the corner square on
++                // its side; extending into it would double-paint a semi-transparent
++                // border.
++                let left_half = if column > 0 && grid.horizontal(line, column - 1).is_visible() {
++                    0.0
++                } else {
++                    perpendicular_half(column)
++                };
++                let right_half = if column + 1 < column_positions.len()
++                    && grid.horizontal(line, column + 1).is_visible()
++                {
++                    0.0
++                } else {
++                    perpendicular_half(column + 1)
++                };
+                 fill(
+                     Rect::new(
+-                        column_positions[column].start as f64,
++                        column_positions[column].start as f64 - left_half,
+                         y - half,
+-                        column_positions[column].end as f64,
++                        column_positions[column].end as f64 + right_half,
+                         y + half,
+                     ),
+                     border.color.as_srgb_color(),
+@@ -733,7 +791,7 @@ impl ElementCx<'_, '_> {
+                 row_positions[row].end as f64,
+             );
+             for line in 0..=column_positions.len() {
+-                let border = grid.vertical(row, line);
++                let border = vertical_border(row, line);
+                 if !border.is_visible() {
+                     continue;
+                 }

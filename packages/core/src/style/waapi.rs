@@ -443,6 +443,8 @@ impl Waapi {
         }
         for node in restyle {
             if let Some(node) = doc.get_node_mut(node) {
+                // Stylo skips the animation sets of an element without this mark.
+                node.set_may_have_animations();
                 node.set_restyle_hint(RestyleHint::RESTYLE_SELF);
             }
         }

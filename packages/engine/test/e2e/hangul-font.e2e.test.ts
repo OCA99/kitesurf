@@ -87,7 +87,7 @@ test("script-inserted Hangul loads the Hangul face", async ({ page, cdpSession }
   expect(await families(cdpSession)).toContain("Noto Sans KR");
 });
 
-// SVG text shapes through usvg's own font database, which a full-mode page fills with the
+// SVG text shapes through the document's font context, which a full-mode page fills with the
 // outline-bearing Hangul face.
 test("SVG text paints Hangul glyphs, not tofu", async ({ page }) => {
   await page.setViewport({ width: 400, height: 120 });

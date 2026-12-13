@@ -1,0 +1,1186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 24 Oct 2026 20:57:06 +0100
+Subject: [PATCH] Compact retained Parley layouts
+
+A retained paragraph layout kept growth slack and data most layouts
+never use:
+
+- Style metrics, inline boxes and other buffers drop their growth slack
+  once a layout is built; mostly empty buffers are thin vectors.
+- Laid-out underline and strikethrough decorations are boxed, since few
+  runs have them.
+- Shaped clusters store only the start of their characters, and
+  cluster positions, styles, character ranges and grapheme starts are
+  read through the shaped text instead of being copied per cluster.
+- A build reuses the last resolved font family instead of resolving it
+  again for every run with the same family.
+
+Layout and paint output are unchanged.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ Cargo.toml               |   4 +
+ src/builder.rs           |  38 ++++++---
+ src/context.rs           |   9 +-
+ src/layout/cluster.rs    |   4 +-
+ src/layout/data.rs       |  74 +++++++++-------
+ src/layout/layout.rs     |  40 ++++-----
+ src/layout/line.rs       |  20 ++---
+ src/layout/line_break.rs | 177 ++++++++++++++++++++++-----------------
+ src/layout/mod.rs        |  15 ++--
+ src/layout/run.rs        |   2 +-
+ src/layout/whitespace.rs |  22 ++---
+ src/resolve/mod.rs       |  38 +++++++--
+ src/util.rs              |  15 ++++
+ 13 files changed, 277 insertions(+), 181 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index d840636..97bf122 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -105,6 +105,10 @@ default-features = false
+ [dependencies.smallvec]
+ version = "1.16.2"
+
++[dependencies.thin-vec]
++version = "0.2"
++default-features = false
++
+ [dev-dependencies.bytemuck]
+ version = "1.25.2"
+ default-features = false
+diff --git a/src/builder.rs b/src/builder.rs
+index c4b6e02..e857f9a 100644
+--- a/src/builder.rs
++++ b/src/builder.rs
+@@ -18,7 +18,7 @@ use parley_engine::{AnalysisDataSources, DictionaryProvider, InlineObject};
+ use crate::bidi::BaseDirection;
+ use crate::inline_box::{FloatedBox, InlineBox, LayoutInlineBox};
+ use crate::resolve::{ResolvedStyle, StyleRun};
+-use crate::util::resolve_range;
++use crate::util::{partition_point, resolve_range};
+
+ #[derive(Clone, Copy)]
+ pub(crate) struct BuilderOptions<'a> {
+@@ -730,19 +730,32 @@ fn build_into_layout<B: Brush>(
+     for box_index in 0..layout.data.inline_boxes.len() {
+         let layout_box = &layout.data.inline_boxes[box_index];
+         let index = layout_box.inline_box.index;
+-        let characters = layout.data.shaped_text.characters();
+-        let clusters = layout.data.shaped_text.shaped_clusters();
+-        let char_index =
+-            characters.partition_point(|c| (c.text_byte_start as usize) < index) as u32;
+-        let cluster = clusters.partition_point(|c| c.chars_range().start < char_index);
++        let shaped_text = &layout.data.shaped_text;
++        let char_count = shaped_text.characters().len();
++        let char_index = partition_point(char_count, |i| {
++            shaped_text.char_byte_range(i as u32).start < index
++        }) as u32;
++        let cluster_count = shaped_text.shaped_clusters().len();
++        let cluster = partition_point(cluster_count, |i| {
++            shaped_text.cluster_chars_start(i as u32) < char_index
++        });
+         // Each object is a cluster of its own, but there is none only if shaping was aborted due to
+         // lack of fonts.
+         layout.data.inline_boxes[box_index].inline_object_cluster =
+-            (cluster < clusters.len()).then_some(cluster as u32);
++            (cluster < cluster_count).then_some(cluster as u32);
+         layout.data.place_inline_object(box_index);
+     }
+
+     compute_span_edges(layout, lcx);
++
++    // These buffers live with every paragraph; shaping's growth slack does not.
++    layout.data.styles.shrink_to_fit();
++    layout.data.style_metrics.shrink_to_fit();
++    layout.data.inline_boxes.shrink_to_fit();
++    layout.data.floated_boxes.shrink_to_fit();
++    layout.data.runs.shrink_to_fit();
++    layout.data.span_edges.shrink_to_fit();
++    layout.data.shaped_text.shrink_to_fit();
+ }
+
+ /// Computes per-cluster inline advances and span boundaries for
+@@ -804,7 +817,6 @@ fn compute_span_edges<B: Brush>(layout: &mut Layout<B>, lcx: &LayoutContext<B>)
+     }
+
+     let shaped_text = &data.shaped_text;
+-    let characters = shaped_text.characters();
+     let clusters = shaped_text.shaped_clusters();
+
+     // Shaped clusters are stored in logical order, so their
+@@ -815,10 +827,10 @@ fn compute_span_edges<B: Brush>(layout: &mut Layout<B>, lcx: &LayoutContext<B>)
+     let mut style_run_idx = 0;
+     let mut first_last: alloc::vec::Vec<Option<(usize, usize)>> =
+         alloc::vec![None; lcx.style_runs.len()];
+-    for (ci, cluster) in clusters.iter().enumerate() {
+-        let abs = characters[cluster.chars_range().start as usize].text_byte_start as usize;
+-        while style_run_idx < lcx.style_runs.len()
+-            && lcx.style_runs[style_run_idx].range.end <= abs
++    for ci in 0..clusters.len() {
++        let chars_start = shaped_text.cluster_chars_start(ci as u32);
++        let abs = shaped_text.char_byte_range(chars_start).start;
++        while style_run_idx < lcx.style_runs.len() && lcx.style_runs[style_run_idx].range.end <= abs
+         {
+             style_run_idx += 1;
+         }
+@@ -864,7 +876,7 @@ fn compute_span_edges<B: Brush>(layout: &mut Layout<B>, lcx: &LayoutContext<B>)
+     // Boundaries and charges are keyed by the first character of the
+     // span's first and last shaped cluster, so that reshaped line
+     // edges, whose clusters differ from the source ones, find them.
+-    let cluster_char = |cluster: usize| clusters[cluster].chars_range().start;
++    let cluster_char = |cluster: usize| shaped_text.cluster_chars_start(cluster as u32);
+     let mut edges = alloc::vec::Vec::new();
+     let mut charge = |first: usize, last: usize, lead: f32, trail: f32| {
+         if lead != 0.0 {
+diff --git a/src/context.rs b/src/context.rs
+index 9cef57c..63ca422 100644
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -29,8 +29,9 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
+     /// Font features for each style, parallel to `style_table`.
+     pub(crate) style_features: Vec<SmallVec<[FontFeature; 8]>>,
+     pub(crate) style_runs: Vec<StyleRun>,
+-    pub(crate) inline_boxes: Vec<LayoutInlineBox>,
+-    pub(crate) floated_boxes: Vec<FloatedBox>,
++    /// Swapped into each built layout, so they share the layout's thin vector type.
++    pub(crate) inline_boxes: thin_vec::ThinVec<LayoutInlineBox>,
++    pub(crate) floated_boxes: thin_vec::ThinVec<FloatedBox>,
+     pub(crate) shaping_splits: Vec<usize>,
+
+     // Reusable text analysis
+@@ -56,8 +57,8 @@ impl<B: Brush> LayoutContext<B> {
+             style_table: vec![],
+             style_features: Vec::new(),
+             style_runs: vec![],
+-            inline_boxes: vec![],
+-            floated_boxes: vec![],
++            inline_boxes: thin_vec::ThinVec::new(),
++            floated_boxes: thin_vec::ThinVec::new(),
+             shaping_splits: Vec::new(),
+             inline_objects: vec![],
+             analyzer: Analyzer::new(),
+diff --git a/src/layout/cluster.rs b/src/layout/cluster.rs
+index 3a99f02..7e6320d 100644
+--- a/src/layout/cluster.rs
++++ b/src/layout/cluster.rs
+@@ -229,12 +229,12 @@ impl<'a, B: Brush> Cluster<'a, B> {
+
+     /// Returns `true` if the cluster is a hard line break.
+     pub fn is_hard_line_break(&self) -> bool {
+-        self.first_character().whitespace == Whitespace::Newline
++        self.first_character().whitespace() == Whitespace::Newline
+     }
+
+     /// Returns `true` if the cluster is a space or no-break space.
+     pub fn is_space_or_nbsp(&self) -> bool {
+-        self.first_character().whitespace.is_space_or_nbsp()
++        self.first_character().whitespace().is_space_or_nbsp()
+     }
+
+     /// Returns `true` if the cluster is an emoji sequence.
+diff --git a/src/layout/data.rs b/src/layout/data.rs
+index 03a6329..3872c17 100644
+--- a/src/layout/data.rs
++++ b/src/layout/data.rs
+@@ -15,6 +15,7 @@ use core::range::Range;
+ use alloc::string::String;
+ use alloc::vec::Vec;
+ use parlance::BidiLevel;
++use thin_vec::ThinVec;
+ use parley_engine::shape::{ReshapedText, Whitespace};
+ use parley_engine::{ShapedRun, ShapedSlice, ShapedText};
+
+@@ -317,13 +318,15 @@ pub(crate) struct LayoutData<B: Brush> {
+     /// The advance each tab on a line takes beyond its shaped advance and other spacing gaps to
+     /// reach its tab stop, by character, sorted. Set as lines are committed, as a stop depends on
+     /// the pen, and applied as a spacing gap after the tab (see `EffectiveSpacing::gaps`).
+-    pub(crate) tab_stops: Vec<TabStop>,
++    pub(crate) tab_stops: ThinVec<TabStop>,
+
+     // Output of style resolution (input to line breaking)
+     pub(crate) styles: Vec<Style<B>>,
+     pub(crate) style_metrics: Vec<StyleMetrics>,
+-    pub(crate) inline_boxes: Vec<LayoutInlineBox>,
+-    pub(crate) floated_boxes: Vec<FloatedBox>,
++    // Thin vectors for the buffers most paragraphs leave empty: 4 bytes each instead of 12
++    // on wasm32, retained once per paragraph.
++    pub(crate) inline_boxes: ThinVec<LayoutInlineBox>,
++    pub(crate) floated_boxes: ThinVec<FloatedBox>,
+
+     // Output of shaping (input to line breaking)
+     pub(crate) shaped_text: ShapedText,
+@@ -343,12 +346,12 @@ pub(crate) struct LayoutData<B: Brush> {
+     /// glyph positions and hit-testing all include them without the
+     /// shaped advances changing. Keyed by character, so reshaped line
+     /// edges find them too.
+-    pub(crate) span_edges: Vec<SpanEdge>,
++    pub(crate) span_edges: ThinVec<SpanEdge>,
+
+     /// Span boundaries for fragment generation, including boundaries whose
+     /// corresponding inline advance is zero.
+-    pub(crate) span_starts: Vec<SpanBoundary>,
+-    pub(crate) span_ends: Vec<SpanBoundary>,
++    pub(crate) span_starts: ThinVec<SpanBoundary>,
++    pub(crate) span_ends: ThinVec<SpanBoundary>,
+
+     /// Per-line inline-span fragment rectangles. Each entry
+     /// describes one rectangle the painter should fill (with
+@@ -372,7 +375,7 @@ pub(crate) struct LayoutData<B: Brush> {
+     ///
+     /// Sorted by `line_index` then `x_start` so the painter can
+     /// iterate per-line in spatial order without an extra sort.
+-    pub(crate) span_fragments: Vec<SpanFragment>,
++    pub(crate) span_fragments: ThinVec<SpanFragment>,
+
+     // Settings for line breaking and alignment
+     pub(crate) alignment_setting: super::Alignment,
+@@ -393,7 +396,7 @@ pub(crate) struct LayoutData<B: Brush> {
+     /// The root aligned subtree of each line doesn't have an entry as its offset is trivially zero.
+     ///
+     /// Each line owns a contiguous slice ([`LineData::aligned_subtree_offsets`]).
+-    pub(crate) aligned_subtree_offsets: Vec<AlignedSubtreeOffset>,
++    pub(crate) aligned_subtree_offsets: ThinVec<AlignedSubtreeOffset>,
+     /// The width constraint that was used to line break the layout
+     pub(crate) layout_max_advance: f32,
+     /// The computed width of the layout excluding hanging whitespace
+@@ -419,24 +422,24 @@ impl<B: Brush> Default for LayoutData<B> {
+             base_level: BidiLevel::new(0),
+             text: String::new(),
+             has_tabs: false,
+-            tab_stops: Vec::new(),
++            tab_stops: ThinVec::new(),
+             width: 0.,
+             full_width: 0.,
+             height: 0.,
+             styles: Vec::new(),
+             style_metrics: Vec::new(),
+-            inline_boxes: Vec::new(),
+-            floated_boxes: Vec::new(),
++            inline_boxes: ThinVec::new(),
++            floated_boxes: ThinVec::new(),
+             shaped_text: ShapedText::new(),
+             runs: Vec::new(),
+-            span_edges: Vec::new(),
+-            span_starts: Vec::new(),
+-            span_ends: Vec::new(),
+-            span_fragments: Vec::new(),
++            span_edges: ThinVec::new(),
++            span_starts: ThinVec::new(),
++            span_ends: ThinVec::new(),
++            span_fragments: ThinVec::new(),
+             lines: Vec::new(),
+             line_items: Vec::new(),
+             reshaped: ReshapedText::new(),
+-            aligned_subtree_offsets: Vec::new(),
++            aligned_subtree_offsets: ThinVec::new(),
+             cluster_gaps: Vec::new(),
+             alignment_setting: super::Alignment::default(),
+             alignment_options: super::AlignmentOptions::default(),
+@@ -570,7 +573,7 @@ impl<B: Brush> LayoutData<B> {
+         let has_tab = self.shaped_text.characters()[shaped_run.characters_range.start as usize
+             ..shaped_run.characters_range.end as usize]
+             .iter()
+-            .any(|character| character.whitespace == Whitespace::Tab);
++            .any(|character| character.whitespace() == Whitespace::Tab);
+         if has_tab {
+             self.has_tabs = true;
+         }
+@@ -731,6 +734,21 @@ struct ContentWidthsMeasurer {
+     hard_indent: f32,
+ }
+
++/// Whether every character of the cluster at `cluster_idx` hangs.
++///
++/// Its first character is checked separately, through the cluster's cached flags, so a
++/// single-character cluster needs no scan of `characters`.
++fn cluster_hangs<B: Brush>(slice: ShapedSlice<'_>, cluster_idx: u32, styles: &[Style<B>]) -> bool {
++    let char_range = slice.shaped_cluster_char_range(cluster_idx);
++    char_range.end - char_range.start == 1
++        || slice.characters_in(char_range).iter().all(|character| {
++            whitespace_hangs(
++                character.whitespace(),
++                &styles[character.style_index as usize],
++            )
++        })
++}
++
+ impl ContentWidthsMeasurer {
+     #[inline(always)]
+     fn new(indent_amount: f32, indent_options: IndentOptions) -> Self {
+@@ -866,9 +884,12 @@ impl ContentWidthsMeasurer {
+         let mut empty_at = if self.line_has_content { usize::MAX } else { 0 };
+
+         let mut skip_atom = false;
+-        for (i, cluster) in clusters.iter().enumerate() {
++        for (cluster_idx, (i, cluster)) in slice
++            .shaped_clusters_range()
++            .zip(clusters.iter().enumerate())
++        {
+             let whitespace = cluster.whitespace();
+-            let style = &styles[cluster.style_index as usize];
++            let style = &styles[slice.cluster_style_index(cluster_idx) as usize];
+             let is_atom_start = i == 0 || cluster.is_grapheme_start();
+             if is_atom_start {
+                 skip_atom = false;
+@@ -901,7 +922,7 @@ impl ContentWidthsMeasurer {
+                     .total();
+             }
+             if SPACED && let Some(edges) = span_edges {
+-                let (lead, trail) = edges.for_chars(cluster.chars_range());
++                let (lead, trail) = edges.for_chars(slice.shaped_cluster_char_range(cluster_idx));
+                 advance += lead + trail;
+             }
+             let (min_advance, max_advance) = match tab_space_advance {
+@@ -920,17 +941,8 @@ impl ContentWidthsMeasurer {
+
+             // A cluster hangs if all of its characters hang. Its first character is checked via the
+             // cached flags so the common case never touches `characters`.
+-            let hangs = whitespace_hangs(whitespace, style)
+-                && (cluster.char_len() == 1
+-                    || slice
+-                        .characters_in(cluster.chars_range())
+-                        .iter()
+-                        .all(|character| {
+-                            whitespace_hangs(
+-                                character.whitespace,
+-                                &styles[character.style_index as usize],
+-                            )
+-                        }));
++            let hangs =
++                whitespace_hangs(whitespace, style) && cluster_hangs(slice, cluster_idx, styles);
+             if hangs {
+                 self.running_hanging_whitespace += min_advance;
+                 self.running_hanging_whitespace_max += max_advance;
+diff --git a/src/layout/layout.rs b/src/layout/layout.rs
+index 9ad1ed4..1bf4edf 100644
+--- a/src/layout/layout.rs
++++ b/src/layout/layout.rs
+@@ -279,10 +279,9 @@ impl<B: Brush> Layout<B> {
+         let edges = crate::layout::spacing::SpanEdges {
+             edges: &data.span_edges,
+         };
+-        data.shaped_text
+-            .shaped_clusters()
+-            .iter()
+-            .map(|cluster| edges.for_chars(cluster.chars_range()))
++        let shaped_text = &data.shaped_text;
++        (0..shaped_text.shaped_clusters().len() as u32)
++            .map(|cluster| edges.for_chars(shaped_text.shaped_cluster_char_range(cluster)))
+             .unzip()
+     }
+
+@@ -296,30 +295,27 @@ impl<B: Brush> Layout<B> {
+     #[doc(hidden)]
+     pub fn debug_clusters(&self) -> alloc::vec::Vec<(f32, u16, u16, u8)> {
+         let shaped_text = &self.data.shaped_text;
+-        let characters = shaped_text.characters();
+         let clusters = shaped_text.shaped_clusters();
+         shaped_text
+             .runs()
+             .iter()
+             .flat_map(|run| {
+                 let run_start = run.range.byte_range.start;
+-                clusters[run.shaped_clusters_range.start as usize
+-                    ..run.shaped_clusters_range.end as usize]
+-                    .iter()
+-                    .map(move |c| {
+-                        let text_start =
+-                            characters[c.chars_range().start as usize].text_byte_start as usize;
+-                        (
+-                            c.advance,
+-                            (text_start - run_start) as u16,
+-                            c.style_index,
+-                            if c.has_inline_glyph() {
+-                                0xFF
+-                            } else {
+-                                c.glyph_len()
+-                            },
+-                        )
+-                    })
++                (run.shaped_clusters_range.start..run.shaped_clusters_range.end).map(move |ci| {
++                    let c = &clusters[ci as usize];
++                    let chars_start = shaped_text.cluster_chars_start(ci);
++                    let text_start = shaped_text.char_byte_range(chars_start).start;
++                    (
++                        c.advance,
++                        (text_start - run_start) as u16,
++                        shaped_text.cluster_style_index(ci),
++                        if c.has_inline_glyph() {
++                            0xFF
++                        } else {
++                            c.glyph_len()
++                        },
++                    )
++                })
+             })
+             .collect()
+     }
+diff --git a/src/layout/line.rs b/src/layout/line.rs
+index 9be12e2..809ee7e 100644
+--- a/src/layout/line.rs
++++ b/src/layout/line.rs
+@@ -13,7 +13,7 @@ use crate::style::Brush;
+
+ use core::ops::Range;
+ use parley_engine::Glyph;
+-use parley_engine::shape::ShapedCluster;
++use parley_engine::ShapedSlice;
+
+ /// Line in a text layout.
+ #[derive(Copy, Clone)]
+@@ -393,12 +393,11 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+                         let gaps = cluster_gaps.map_or(Gaps::ZERO, |cluster_gaps| {
+                             cluster_gaps[cluster_idx as usize]
+                         });
+-                        let replacement_char_index = self.line.layout.data.shaped_text.characters()
+-                            [cluster.chars_range().start as usize]
+-                            .text_byte_start;
++                        let chars_start =
++                            line_slice.cluster_chars_start(run_cluster_range.start + cluster_idx);
+                         let box_index = inline_object_box_index(
+                             &self.line.layout.data.inline_boxes,
+-                            replacement_char_index as usize,
++                            line_slice.char_byte_range(chars_start).start,
+                         );
+                         let x = self.offset + gaps.before;
+                         self.offset += cluster.advance + gaps.total();
+@@ -410,11 +409,11 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+                     position += 1;
+                 } else {
+                     let atom_style_index = if cluster.is_grapheme_start() {
+-                        cluster.style_index
++                        line_slice.cluster_style_index(run_cluster_range.start + cluster_idx)
+                     } else {
+                         // TODO: We use a single style index across the whole atom to match `Cluster::style_index`.
+                         // We should consider using `cluster.style_index` directly.
+-                        find_atom_style(shaped_clusters, cluster_idx)
++                        find_atom_style(line_slice, run_cluster_range.start + cluster_idx)
+                     };
+                     match glyph_run_style_index {
+                         Some(style_index) if style_index != atom_style_index => break,
+@@ -468,9 +467,10 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+
+ #[cold]
+ #[inline(never)]
+-fn find_atom_style(shaped_clusters: &[ShapedCluster], mut idx: u32) -> u16 {
+-    while idx > 0 && !shaped_clusters[idx as usize].is_grapheme_start() {
++fn find_atom_style(slice: ShapedSlice<'_>, mut idx: u32) -> u16 {
++    let first = slice.shaped_clusters_range().start;
++    while idx > first && !slice.shaped_clusters_in(idx..idx + 1)[0].is_grapheme_start() {
+         idx -= 1;
+     }
+-    shaped_clusters[idx as usize].style_index
++    slice.cluster_style_index(idx)
+ }
+diff --git a/src/layout/line_break.rs b/src/layout/line_break.rs
+index 55c3834..396326d 100644
+--- a/src/layout/line_break.rs
++++ b/src/layout/line_break.rs
+@@ -25,7 +25,7 @@ use crate::{BaselineShift, OverflowWrap, TextWrapMode, VerticalAlign, WhiteSpace
+
+ use core::range::Range;
+ use parley_engine::shape::{
+-    Character, PendingLine, ReshapedTextMark, Reshaper, ShapedCluster, Whitespace,
++    Character, PendingLine, ReshapedTextMark, Reshaper, Whitespace,
+ };
+ use parley_engine::{ShapedSlice, ShapedText};
+ use smallvec::SmallVec;
+@@ -34,7 +34,7 @@ use smallvec::SmallVec;
+ struct LineLayout {
+     lines: Vec<LineData>,
+     line_items: Vec<LineItemData>,
+-    aligned_subtree_offsets: Vec<AlignedSubtreeOffset>,
++    aligned_subtree_offsets: thin_vec::ThinVec<AlignedSubtreeOffset>,
+ }
+
+ impl LineLayout {
+@@ -482,7 +482,9 @@ impl LineBoxMetrics {
+         if let Some(first) = characters.first()
+             && first.flags.is_inline_object()
+         {
+-            let index = inline_object_box_index(&data.inline_boxes, first.text_byte_start as usize);
++            // An inline object is a run of its own.
++            let text_byte = data.shaped_text.runs()[run_idx].range.byte_range.start;
++            let index = inline_object_box_index(&data.inline_boxes, text_byte);
+             self.add_inline_object(&data.inline_boxes[index], data, subtrees);
+         }
+     }
+@@ -784,7 +786,8 @@ impl Default for BreakerState {
+ impl BreakerState {
+     /// Add a shaped cluster to the current line.
+     ///
+-    /// `cluster_idx` is the index of `cluster`. Its characters are `characters`.
++    /// `cluster_idx` is the index of the shaped cluster, whose characters end at `chars_end` and
++    /// are `characters`, the first of which has style `style_index`.
+     ///
+     /// The span boxes of the shaped cluster's styles (and those of their ancestors) are added to
+     /// the line too, as is the box of the shaped cluster's run, see [`LineBoxMetrics::add_text`].
+@@ -793,22 +796,23 @@ impl BreakerState {
+     #[inline(always)]
+     fn append_shaped_cluster_to_line<B: Brush>(
+         &mut self,
+-        cluster: &ShapedCluster,
+         cluster_idx: u32,
++        chars_end: u32,
++        style_index: u16,
+         next_x: f32,
+         characters: &[Character],
+         data: &LayoutData<B>,
+         is_word_separator: bool,
+     ) {
+         self.line.items.end = self.run_idx + 1;
+-        self.line.chars.end = cluster.chars_range().end;
++        self.line.chars.end = chars_end;
+         self.line.clusters.end = cluster_idx + 1;
+         self.cluster_idx = cluster_idx + 1;
+         self.line.x = next_x;
+         self.line.num_word_separators += u32::from(is_word_separator);
+         self.line.box_metrics.add_text(
+             self.run_idx,
+-            cluster.style_index,
++            style_index,
+             characters,
+             data,
+             &mut self.contributed,
+@@ -837,11 +841,13 @@ impl BreakerState {
+             if cluster_idx != first && cluster.is_grapheme_start() {
+                 break;
+             }
++            let chars = slice.shaped_cluster_char_range(cluster_idx);
+             self.append_shaped_cluster_to_line(
+-                cluster,
+                 cluster_idx,
++                chars.end,
++                slice.cluster_style_index(cluster_idx),
+                 self.line.x,
+-                slice.characters_in(cluster.chars_range()),
++                slice.characters_in(chars),
+                 data,
+                 // Newlines are not word separators.
+                 false,
+@@ -866,15 +872,16 @@ impl BreakerState {
+     fn mark_break_opportunity_inside_shaped_cluster<B: Brush>(
+         &mut self,
+         emergency: bool,
+-        cluster: &ShapedCluster,
+         cluster_idx: u32,
++        chars_start: u32,
++        style_index: u16,
+         advance: f32,
+         characters: &[Character],
+         data: &LayoutData<B>,
+         is_word_separator: bool,
+         fit_max_advance: f32,
+     ) {
+-        let style = &data.styles[cluster.style_index as usize];
++        let style = &data.styles[style_index as usize];
+         if self.line.text_wrap_mode != TextWrapMode::Wrap
+             || (emergency && style.overflow_wrap == OverflowWrap::Normal)
+         {
+@@ -882,14 +889,14 @@ impl BreakerState {
+         }
+         let graphemes = 1 + characters[1..]
+             .iter()
+-            .map(|character| u32::from(character.grapheme_start))
++            .map(|character| u32::from(character.is_grapheme_start()))
+             .sum::<u32>();
+         // The number of the cluster's graphemes that end at or before the current character.
+         let mut grapheme = 0_u32;
+         for (i, character) in characters.iter().enumerate().skip(1) {
+-            grapheme += u32::from(character.grapheme_start);
++            grapheme += u32::from(character.is_grapheme_start());
+             let is_opportunity = if emergency {
+-                character.grapheme_start
++                character.is_grapheme_start()
+             } else {
+                 character.flags.is_soft_wrap_opportunity()
+             };
+@@ -906,7 +913,7 @@ impl BreakerState {
+             // The line then holds the characters before this one.
+             self.line.box_metrics.add_text(
+                 self.run_idx,
+-                cluster.style_index,
++                style_index,
+                 &characters[..i],
+                 data,
+                 &mut self.contributed,
+@@ -914,7 +921,7 @@ impl BreakerState {
+             );
+             let mut state = self.line.clone();
+             state.items.end = self.run_idx + 1;
+-            state.chars.end = cluster.chars_range().start + i as u32;
++            state.chars.end = chars_start + i as u32;
+             state.clusters.end = cluster_idx + 1;
+             state.x += advance;
+             state.num_word_separators += u32::from(is_word_separator);
+@@ -972,9 +979,7 @@ impl BreakerState {
+     /// cluster starting at or after that position.
+     fn leave_reshaped_start(&mut self, shaped_text: &ShapedText) {
+         let line = &mut self.line;
+-        let clusters = &shaped_text.shaped_clusters()[line.clusters.start as usize..];
+-        line.clusters.end = line.clusters.start
+-            + clusters.partition_point(|c| c.chars_range().start < line.chars.end) as u32;
++        line.clusters.end = shaped_text.clusters_before_char(line.chars.end);
+         line.in_reshaped_start = false;
+         self.cluster_idx = line.clusters.end;
+     }
+@@ -1164,7 +1169,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+             let data = &this.layout.data;
+             let (text, shaped_text) = (&data.text, &data.shaped_text);
+             let last = &shaped_text.characters()[line.chars.end as usize - 1];
+-            if whitespace_hangs(last.whitespace, &data.styles[last.style_index as usize]) {
++            if whitespace_hangs(last.whitespace(), &data.styles[last.style_index as usize]) {
+                 // As a shortcut, we don't check if reshaping hanging whitespace causes overflow.
+                 // The hanging whitespace itself doesn't need to fit, and reshaping would only
+                 // change how far it hangs, except in the rare instance where a font's lookups reach
+@@ -1399,12 +1404,12 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                     .first()
+                     .is_some_and(|cluster| cluster.is_inline_object())
+             {
+-                let first_character = &slice.characters()[0];
+                 // This may have been set by an earlier yield before this object.
+                 self.state.update_max_height_exceeded();
+                 let inline_boxes = &self.layout.data.inline_boxes;
+-                let index =
+-                    inline_object_box_index(inline_boxes, first_character.text_byte_start as usize);
++                // An inline object is a run of its own.
++                let text_byte = self.layout.data.shaped_text.runs()[run_idx].range.byte_range.start;
++                let index = inline_object_box_index(inline_boxes, text_byte);
+                 let height = inline_boxes[index].inline_box.height;
+                 if !self.state.line.max_height_exceeded && height > self.state.line_max_height {
+                     self.state.line.max_height_exceeded = true;
+@@ -1444,6 +1449,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+             let mut is_atom_start = true;
+             let mut max_height_exceeded = false;
+             for (cluster_idx, cluster) in (first..).zip(clusters) {
++                let chars = slice.shaped_cluster_char_range(cluster_idx);
++                let style_index = characters[chars.start as usize].style_index;
+                 is_atom_start |= cluster.is_grapheme_start();
+                 let mut advance = cluster.advance;
+                 // Whether this cluster starts an atom that is a justification opportunity.
+@@ -1451,15 +1458,16 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+
+                 if is_atom_start {
+                     is_atom_start = false;
+-                    let first_character = &characters[cluster.chars_range().start as usize];
+                     // Yield floated boxes once the characters before them are on the line.
+-                    if first_character.text_byte_start as usize >= floated_box_yield_index {
++                    if floated_box_yield_index != usize::MAX
++                        && slice.char_byte_range(chars.start).start >= floated_box_yield_index
++                    {
+                         return self.yield_floated_box();
+                     }
+                     let whitespace = cluster.whitespace();
+                     is_separator = is_word_separator(whitespace);
+                     max_height_exceeded = self.state.line.max_height_exceeded;
+-                    let style = &styles[cluster.style_index as usize];
++                    let style = &styles[style_index as usize];
+
+                     // Lag text_wrap_mode style by one atom
+                     let text_wrap_mode = self.state.line.text_wrap_mode;
+@@ -1516,7 +1524,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                 }
+
+                 if let Some(edges) = span_edges {
+-                    let (lead, trail) = edges.for_chars(cluster.chars_range());
++                    let (lead, trail) = edges.for_chars(chars.clone());
+                     advance += lead + trail;
+                 }
+                 // A tab's advance is the jump to the next tab stop from
+@@ -1527,7 +1535,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                 if has_tabs && cluster.whitespace() == Whitespace::Tab {
+                     advance = self.layout.data.tab_stop_advance(
+                         run_idx,
+-                        cluster.style_index,
++                        style_index,
+                         self.state.line.x,
+                     );
+                 }
+@@ -1535,10 +1543,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                 if cluster.has_internal_soft_wrap_opportunity() {
+                     self.state.mark_break_opportunity_inside_shaped_cluster(
+                         false,
+-                        cluster,
+                         cluster_idx,
++                        chars.start,
++                        style_index,
+                         advance,
+-                        slice.characters_in(cluster.chars_range()),
++                        slice.characters_in(chars.clone()),
+                         &self.layout.data,
+                         is_separator,
+                         fit_max_advance,
+@@ -1556,10 +1565,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                         return self.max_height_break_data(line_height);
+                     }
+                     self.state.append_shaped_cluster_to_line(
+-                        cluster,
+                         cluster_idx,
++                        chars.end,
++                        style_index,
+                         next_x,
+-                        slice.characters_in(cluster.chars_range()),
++                        slice.characters_in(chars.clone()),
+                         &self.layout.data,
+                         is_separator,
+                     );
+@@ -1572,13 +1582,14 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                 else {
+                     // Without a regular line-breaking opportunity to take, the line can end inside
+                     // this cluster as an emergency.
+-                    if cluster.char_len() > 1 && self.state.prev_boundary.is_none() {
++                    if chars.end - chars.start > 1 && self.state.prev_boundary.is_none() {
+                         self.state.mark_break_opportunity_inside_shaped_cluster(
+                             true,
+-                            cluster,
+                             cluster_idx,
++                            chars.start,
++                            style_index,
+                             advance,
+-                            slice.characters_in(cluster.chars_range()),
++                            slice.characters_in(chars.clone()),
+                             &self.layout.data,
+                             is_separator,
+                             fit_max_advance,
+@@ -1588,15 +1599,16 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                     // Case: the shaped cluster is whitespace that hangs.
+                     //
+                     // We append it to the line, with the whitespace hanging past the end.
+-                    if hangs(slice.characters_in(cluster.chars_range()), styles) {
++                    if hangs(slice.characters_in(chars.clone()), styles) {
+                         if max_height_exceeded {
+                             return self.max_height_break_data(line_height);
+                         }
+                         self.state.append_shaped_cluster_to_line(
+-                            cluster,
+                             cluster_idx,
++                            chars.end,
++                            style_index,
+                             next_x,
+-                            slice.characters_in(cluster.chars_range()),
++                            slice.characters_in(chars.clone()),
+                             &self.layout.data,
+                             is_separator,
+                         );
+@@ -1640,10 +1652,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                             return self.max_height_break_data(line_height);
+                         }
+                         self.state.append_shaped_cluster_to_line(
+-                            cluster,
+                             cluster_idx,
++                            chars.end,
++                            style_index,
+                             next_x,
+-                            slice.characters_in(cluster.chars_range()),
++                            slice.characters_in(chars.clone()),
+                             &self.layout.data,
+                             is_separator,
+                         );
+@@ -1711,19 +1724,23 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+             let first = self.state.cluster_idx;
+             let clusters = slice.shaped_clusters_in(first..slice.shaped_clusters_range().end);
+             for (cluster_idx, cluster) in (first..).zip(clusters) {
+-                let chars = cluster.chars_range();
++                let chars = slice.shaped_cluster_char_range(cluster_idx);
+                 if chars.start >= end_char {
+                     break 'runs;
+                 }
++                let style_index = characters[chars.start as usize].style_index;
+
+                 // Skip floated boxes.
+-                let text_index = characters[chars.start as usize].text_byte_start as usize;
+                 let floated_boxes = &self.layout.data.floated_boxes;
+-                while floated_boxes
+-                    .get(self.state.floated_box_idx)
+-                    .is_some_and(|floated_box| floated_box.index <= text_index)
+-                {
+-                    self.state.floated_box_idx += 1;
++                if let Some(floated_box) = floated_boxes.get(self.state.floated_box_idx) {
++                    let text_index = slice.char_byte_range(chars.start).start;
++                    if floated_box.index <= text_index {
++                        self.state.floated_box_idx += floated_boxes
++                            [self.state.floated_box_idx..]
++                            .iter()
++                            .take_while(|floated_box| floated_box.index <= text_index)
++                            .count();
++                    }
+                 }
+
+                 let whitespace = cluster.whitespace();
+@@ -1743,15 +1760,16 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                 if self.layout.data.has_tabs && whitespace == Whitespace::Tab {
+                     advance = self.layout.data.tab_stop_advance(
+                         self.state.run_idx,
+-                        cluster.style_index,
++                        style_index,
+                         self.state.line.x,
+                     );
+                 }
+                 // Note the line may end inside a shaped cluster (e.g., inside a ligature). The line
+                 // then gets reshaped.
+                 self.state.append_shaped_cluster_to_line(
+-                    cluster,
+                     cluster_idx,
++                    chars.end,
++                    style_index,
+                     self.state.line.x + advance,
+                     slice.characters_in(chars.start..chars.end.min(end_char)),
+                     &self.layout.data,
+@@ -1776,7 +1794,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+         // - BreakReason::Regular for soft wraps
+         let break_reason = if end_char as usize == characters.len() {
+             BreakReason::None
+-        } else if characters[end_char as usize - 1].whitespace == Whitespace::Newline {
++        } else if characters[end_char as usize - 1].whitespace() == Whitespace::Newline {
+             BreakReason::Explicit
+         } else {
+             BreakReason::Regular
+@@ -1848,9 +1866,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                 let text = run.range.byte_range.end;
+                 // The empty run carries the style of the newline that produced this line, so the
+                 // line is sized by that style's span box (and its ancestors), not just the strut.
+-                let style_index = self.layout.data.shaped_text.shaped_clusters()
+-                    [cluster as usize - 1]
+-                    .style_index;
++                let style_index = self
++                    .layout
++                    .data
++                    .shaped_text
++                    .cluster_style_index(cluster - 1);
+                 self.state.line.box_metrics.add_text(
+                     index,
+                     style_index,
+@@ -2130,8 +2150,11 @@ impl<B: Brush> Drop for BreakLines<'_, B> {
+
+         // Save the computed lines to the layout
+         self.lines.swap(&mut self.layout.data);
++        self.layout.data.lines.shrink_to_fit();
++        self.layout.data.line_items.shrink_to_fit();
+
+         crate::layout::alignment::align(&mut self.layout.data);
++        self.layout.data.cluster_gaps.shrink_to_fit();
+     }
+ }
+
+@@ -2246,11 +2269,9 @@ fn commit_line<B: Brush>(
+
+             // Map the shaped cluster range to the source-text range.
+             let slice = shaped_text.run_slice(run_idx as u32);
+-            let char_range = shaped_clusters[cluster_range.start as usize]
+-                .chars_range()
+-                .start
+-                ..shaped_clusters[cluster_range.end as usize - 1]
+-                    .chars_range()
++            let char_range = shaped_text.shaped_cluster_char_range(cluster_range.start).start
++                ..shaped_text
++                    .shaped_cluster_char_range(cluster_range.end - 1)
+                     .end;
+             let item_text_range = slice.text_byte_range(char_range);
+
+@@ -2375,7 +2396,7 @@ fn commit_line<B: Brush>(
+ #[cold]
+ #[inline(never)]
+ fn hangs<B: Brush>(characters: &[Character], styles: &[Style<B>]) -> bool {
+-    (characters.iter()).all(|c| whitespace_hangs(c.whitespace, &styles[c.style_index as usize]))
++    (characters.iter()).all(|c| whitespace_hangs(c.whitespace(), &styles[c.style_index as usize]))
+ }
+
+ /// The reshaped clusters starting a line at character index `line_start_char`, if its start needs
+@@ -2409,15 +2430,15 @@ fn reshape_line(
+     let already_applied_delta = match start_slice {
+         // The line ends inside its reshaped start, so we walked only part of it.
+         Some(slice) if line.chars.end < slice.char_range().end => {
+-            let advance = |clusters: &[ShapedCluster]| -> f32 {
+-                clusters
+-                    .iter()
+-                    .take_while(|cluster| cluster.chars_range().start < line.chars.end)
+-                    .map(|cluster| cluster.advance)
+-                    .sum()
+-            };
+-            advance(slice.shaped_clusters())
+-                - advance(&shaped_text.shaped_clusters()[line.clusters.start as usize..])
++            let reshaped: f32 = (slice.shaped_clusters_range())
++                .take_while(|&i| slice.cluster_chars_start(i) < line.chars.end)
++                .map(|i| slice.shaped_clusters_in(i..i + 1)[0].advance)
++                .sum();
++            let source: f32 = (line.clusters.start..shaped_text.shaped_clusters().len() as u32)
++                .take_while(|&i| shaped_text.cluster_chars_start(i) < line.chars.end)
++                .map(|i| shaped_text.shaped_clusters()[i as usize].advance)
++                .sum();
++            reshaped - source
+         }
+         // We walked the whole reshaped start (including if there is no reshaped start).
+         _ => start.advance_delta(),
+@@ -2435,7 +2456,7 @@ fn reshape_line(
+ #[inline(always)]
+ fn edge_is_unsafe_to_break(shaped_text: &ShapedText, char: u32, cluster: u32) -> bool {
+     match shaped_text.shaped_clusters().get(cluster as usize) {
+-        Some(c) => c.chars_range().start != char || !c.is_safe_to_break_before(),
++        Some(c) => shaped_text.cluster_chars_start(cluster) != char || !c.is_safe_to_break_before(),
+         None => shaped_text.characters().len() as u32 != char,
+     }
+ }
+@@ -2490,7 +2511,8 @@ fn expand_line_tabs<B: Brush>(
+                 // Derived from the pen, never from earlier stops, so the
+                 // same arithmetic the breaker fits with
+                 // (`LayoutData::tab_stop_advance`).
+-                let advance = data.tab_stop_advance(line_item.index, cluster.style_index, pen);
++                let style_index = slice.cluster_style_index(atom.shaped_clusters_range().start);
++                let advance = data.tab_stop_advance(line_item.index, style_index, pen);
+                 stops.push(TabStop {
+                     char_index: atom.char_range().start,
+                     extra: advance - atom.advance() - gaps,
+@@ -2585,8 +2607,9 @@ fn hanging_whitespace<B: Brush>(
+             if in_conditional_suffix && whitespace != Whitespace::Newline {
+                 // The atom hangs from its logical end, so use the last cluster's style to
+                 // decide whether it hangs conditionally.
+-                let last_cluster = atom.shaped_clusters().last().unwrap();
+-                if layout.data.styles[last_cluster.style_index as usize].white_space_collapse
++                let last_cluster = atom.shaped_clusters_range().end - 1;
++                if layout.data.styles[slice.cluster_style_index(last_cluster) as usize]
++                    .white_space_collapse
+                     == WhiteSpaceCollapse::Preserve
+                 {
+                     *conditional_advance.get_or_insert(0.) += hanging;
+@@ -2655,11 +2678,13 @@ fn reset_trailing_whitespace_bidi_levels<B: Brush>(
+         let item = &line_items[idx];
+         let slice = item.slice(data);
+         let clusters = slice.shaped_clusters();
+-        let is_reset = |cluster: &&ShapedCluster| {
+-            (slice.characters_in(cluster.chars_range()).iter())
++        let first_cluster = slice.shaped_clusters_range().start;
++        let is_reset = |cluster: &u32| {
++            (slice.characters_in(slice.shaped_cluster_char_range(*cluster)).iter())
+                 .all(|character| character.flags.is_bidi_reset_at_line_end())
+         };
+-        let content_len = clusters.len() - clusters.iter().rev().take_while(is_reset).count();
++        let content_len =
++            clusters.len() - slice.shaped_clusters_range().rev().take_while(is_reset).count();
+         if content_len == 0 {
+             // The whole item is whitespace, so whitespace before it ends the line as well.
+             line_items[idx].bidi_level = base_level;
+@@ -2668,7 +2693,7 @@ fn reset_trailing_whitespace_bidi_levels<B: Brush>(
+         if content_len < clusters.len() && item.bidi_level != base_level {
+             let split = item.shaped_cluster_range.start + content_len as u32;
+             let text = slice
+-                .text_byte_range(clusters[content_len].chars_range())
++                .text_byte_range(slice.shaped_cluster_char_range(first_cluster + content_len as u32))
+                 .start;
+             let mut whitespace = item.clone();
+             whitespace.bidi_level = base_level;
+diff --git a/src/layout/mod.rs b/src/layout/mod.rs
+index 18f4be2..967d345 100644
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -44,6 +44,7 @@ pub use crate::editing::{Cursor, Selection};
+
+ use crate::style::{BoxDecorations, Brush, TabSize};
+ use crate::{LineHeight, OverflowWrap, TextWrapMode, VerticalAlign, WhiteSpaceCollapse};
++use alloc::boxed::Box;
+
+ /// Style properties.
+ #[derive(Clone, Debug, PartialEq)]
+@@ -53,20 +54,20 @@ pub struct Style<B: Brush> {
+     pub(crate) parent: u16,
+     /// Brush for drawing glyphs.
+     pub brush: B,
+-    /// Underline decoration.
+-    pub underline: Option<Decoration<B>>,
++    /// Underline decoration. Boxed, like strikethrough, because a laid-out paragraph keeps one
++    /// style per span and few spans carry a parley-drawn decoration.
++    pub underline: Option<Box<Decoration<B>>>,
+     /// Strikethrough decoration.
+-    pub strikethrough: Option<Decoration<B>>,
++    pub strikethrough: Option<Box<Decoration<B>>>,
+     /// CSS box decorations (padding, border, background,
+     /// border-radius) for inline-span fragments emitted by this
+     /// style. The line-breaker uses
+     /// `box_decorations.padding_inline_*` and
+     /// `border_inline_*_width` to charge horizontal advance at
+     /// span enter/leave; the painter reads every field to draw
+-    /// per-line fragments. Empty (`is_empty()`) on the default
+-    /// style, which keeps upstream parley behavior unless a span
+-    /// opts in.
+-    pub box_decorations: BoxDecorations<B>,
++    /// per-line fragments. `None` on the default style so plain
++    /// text does not retain the decoration payload.
++    pub box_decorations: Option<Box<BoxDecorations<B>>>,
+     /// Partially resolved line height, either in in layout units or dependent on metrics
+     pub(crate) line_height: LineHeight,
+     /// Vertical alignment of this style's span within the line
+diff --git a/src/layout/run.rs b/src/layout/run.rs
+index ebfc2f1..bec66dd 100644
+--- a/src/layout/run.rs
++++ b/src/layout/run.rs
+@@ -183,7 +183,7 @@ impl<'a, B: Brush> Run<'a, B> {
+         slice
+             .characters()
+             .iter()
+-            .filter(|character| character.grapheme_start)
++            .filter(|character| character.is_grapheme_start())
+             .count()
+             // If the run starts inside a grapheme, we also count it, as it is its own `Cluster`.
+             + usize::from(slice.grapheme_continues_before())
+diff --git a/src/layout/whitespace.rs b/src/layout/whitespace.rs
+index 941ce05..b2c6869 100644
+--- a/src/layout/whitespace.rs
++++ b/src/layout/whitespace.rs
+@@ -87,16 +87,18 @@ pub(crate) fn atom_hanging_advance<B: Brush>(
+ ) -> (f32, bool) {
+     let mut all_hang = true;
+     let mut hanging = 0.;
+-    for cluster in atom.shaped_clusters().iter().rev() {
+-        let cluster_hangs = slice
+-            .characters_in(cluster.chars_range())
+-            .iter()
+-            .all(|character| {
+-                whitespace_hangs(
+-                    character.whitespace,
+-                    &styles[character.style_index as usize],
+-                )
+-            });
++    for (cluster_idx, cluster) in atom
++        .shaped_clusters_range()
++        .zip(atom.shaped_clusters().iter())
++        .rev()
++    {
++        let char_range = slice.shaped_cluster_char_range(cluster_idx);
++        let cluster_hangs = slice.characters_in(char_range).iter().all(|character| {
++            whitespace_hangs(
++                character.whitespace(),
++                &styles[character.style_index as usize],
++            )
++        });
+         if !cluster_hangs {
+             all_hang = false;
+             break;
+diff --git a/src/resolve/mod.rs b/src/resolve/mod.rs
+index ef0d108..fbb47a8 100644
+--- a/src/resolve/mod.rs
++++ b/src/resolve/mod.rs
+@@ -8,7 +8,7 @@ pub(crate) mod tree;
+
+ pub(crate) use range::RangedStyleBuilder;
+
+-use alloc::{vec, vec::Vec};
++use alloc::{boxed::Box, vec, vec::Vec};
+
+ use super::style::{
+     BoxDecorations, Brush, FontFamily, FontFamilyName, FontFeature, FontFeatures, FontStyle,
+@@ -136,6 +136,18 @@ impl<T: Clone + PartialEq> Cache<T> {
+     }
+ }
+
++/// `==` across lifetimes, which the invariant derived impl cannot do.
++fn same_font_family(a: &FontFamily<'_>, b: &FontFamily<'_>) -> bool {
++    match (a, b) {
++        (FontFamily::Source(a), FontFamily::Source(b)) => a == b,
++        (FontFamily::Single(a), FontFamily::Single(b)) => a == b,
++        (FontFamily::List(a), FontFamily::List(b)) => {
++            a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a == b)
++        }
++        _ => false,
++    }
++}
++
+ /// Context for managing dynamic properties during layout.
+ #[derive(Clone, Default)]
+ pub(crate) struct ResolveContext {
+@@ -145,6 +157,11 @@ pub(crate) struct ResolveContext {
+     tmp_families: Vec<FamilyId>,
+     tmp_variations: Vec<FontVariation>,
+     tmp_features: Vec<FontFeature>,
++    /// The last `font-family` value resolved since [`Self::clear`]. Spans
++    /// mostly inherit their parent's list, and resolving it again looks up
++    /// every name in the collection. The collection cannot change before the
++    /// next clear, which starts each build.
++    last_family: Option<(FontFamily<'static>, Resolved<FamilyId>)>,
+ }
+
+ impl ResolveContext {
+@@ -242,6 +259,11 @@ impl ResolveContext {
+         fcx: &mut FontContext,
+         value: &FontFamily<'_>,
+     ) -> Resolved<FamilyId> {
++        if let Some((family, resolved)) = &self.last_family
++            && same_font_family(family, value)
++        {
++            return *resolved;
++        }
+         self.tmp_families.clear();
+         match value {
+             FontFamily::Source(source) => {
+@@ -289,6 +311,7 @@ impl ResolveContext {
+         }
+         let resolved = self.families.insert(&self.tmp_families);
+         self.tmp_families.clear();
++        self.last_family = Some((value.clone().into_owned(), resolved));
+         resolved
+     }
+
+@@ -363,6 +386,7 @@ impl ResolveContext {
+     /// Clears the resources in the context.
+     pub(crate) fn clear(&mut self) {
+         self.families.clear();
++        self.last_family = None;
+         self.variations.clear();
+         self.features.clear();
+     }
+@@ -569,7 +593,8 @@ impl<B: Brush> ResolvedStyle<B> {
+             overflow_wrap: self.overflow_wrap,
+             text_wrap_mode: self.text_wrap_mode,
+             white_space_collapse: self.white_space_collapse,
+-            box_decorations: self.box_decorations.clone(),
++            box_decorations: (!self.box_decorations.is_empty())
++                .then(|| Box::new(self.box_decorations.clone())),
+             tab_size: self.tab_size,
+             locale: self.locale,
+         }
+@@ -591,13 +616,16 @@ pub(crate) struct ResolvedDecoration<B: Brush> {
+
+ impl<B: Brush> ResolvedDecoration<B> {
+     /// Convert into a layout Decoration (filtering out disabled decorations)
+-    pub(crate) fn as_layout_decoration(&self, default_brush: &B) -> Option<layout::Decoration<B>> {
++    pub(crate) fn as_layout_decoration(
++        &self,
++        default_brush: &B,
++    ) -> Option<Box<layout::Decoration<B>>> {
+         if self.enabled {
+-            Some(layout::Decoration {
++            Some(Box::new(layout::Decoration {
+                 brush: self.brush.clone().unwrap_or_else(|| default_brush.clone()),
+                 offset: self.offset,
+                 size: self.size,
+-            })
++            }))
+         } else {
+             None
+         }
+diff --git a/src/util.rs b/src/util.rs
+index 74a0069..760a1c8 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -28,6 +28,21 @@ pub(crate) fn resolve_range(range: impl RangeBounds<usize>, len: usize) -> Range
+     start.min(len)..end.min(len)
+ }
+
++/// The number of indices in `0..len`, from the start, for which `pred` holds, given that it holds
++/// for a prefix of them, like [`slice::partition_point`].
++pub(crate) fn partition_point(len: usize, mut pred: impl FnMut(usize) -> bool) -> usize {
++    let (mut lo, mut hi) = (0, len);
++    while lo < hi {
++        let mid = lo + (hi - lo) / 2;
++        if pred(mid) {
++            lo = mid + 1;
++        } else {
++            hi = mid;
++        }
++    }
++    lo
++}
++
+ /// A bounding box.
+ #[derive(Debug, Clone, Copy, Default, PartialEq)]
+ pub struct BoundingBox {

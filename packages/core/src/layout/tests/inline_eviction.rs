@@ -186,16 +186,16 @@ fn summarized_roots(dom: &DomHandle) -> HashSet<NodeId> {
         .filter(|&id| {
             inline_layout(base, id).is_some_and(|inline| {
                 let layout = inline.layout(base.tree());
-                let has_inflow = layout.inline_boxes().any(|ibox| {
-                    !TextLayout::is_margin_spacer(ibox.id)
-                        && ibox.kind == parley::InlineBoxKind::InFlow
-                });
+                // Parley holds only in-flow boxes and margin spacers.
+                let has_inflow = layout
+                    .inline_boxes()
+                    .any(|ibox| !TextLayout::is_margin_spacer(ibox.id));
                 let start_aligned = matches!(
                     layout.alignment(),
                     None | Some(parley::Alignment::Start | parley::Alignment::Left)
                 );
                 layout
-                    .break_summary_with_boxes(TextLayout::is_margin_spacer, true)
+                    .break_summary_with_boxes(TextLayout::is_margin_spacer, true, &[])
                     .is_some()
                     && (!has_inflow || start_aligned)
             })

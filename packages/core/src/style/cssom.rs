@@ -65,6 +65,11 @@ pub(crate) fn init_style_prefs() {
         stylo_static_prefs::set_pref!("layout.css.text-combine-upright.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.text-emphasis.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
+        // Stylo 0.25 gates these behind prefs; our stylo patches parsed them unconditionally.
+        stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.transform-box.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.filter-urls.enabled", true);
     });
 }
 

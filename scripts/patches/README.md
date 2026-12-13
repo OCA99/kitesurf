@@ -70,26 +70,26 @@ All plumbing git invocations run with `GIT_CONFIG_GLOBAL=/dev/null` /
 
 | Crate                 | Version        | Upstream                                          | Source           |
 | --------------------- | -------------- | ------------------------------------------------- | ---------------- |
-| `parley`              | `0.13.0`       | `linebender/parley`, path `parley/`               | registry tarball |
-| `parley_engine`       | `0.13.0`       | `linebender/parley`, path `parley_engine/`        | registry tarball |
-| `blitz-dom`           | `0.3.0-beta.5` | `DioxusLabs/blitz`, path `packages/blitz-dom/`    | registry tarball |
-| `blitz-paint`         | `0.3.0-beta.5` | `DioxusLabs/blitz`, path `packages/blitz-paint/`  | registry tarball |
-| `blitz-html`          | `0.3.0-beta.5` | `DioxusLabs/blitz`, path `packages/blitz-html/`   | registry tarball |
-| `blitz-traits`        | `0.3.0-beta.5` | `DioxusLabs/blitz`, path `packages/blitz-traits/` | registry tarball |
-| `anyrender`           | `0.15.1`       | `DioxusLabs/anyrender`, path `crates/anyrender/`  | registry tarball |
-| `anyrender_vello_cpu` | `0.19.0`       | `DioxusLabs/anyrender`                            | registry tarball |
-| `taffy`               | `0.16.0`       | `DioxusLabs/taffy`                                | registry tarball |
-| `stylo_taffy`         | `0.3.0-beta.5` | `DioxusLabs/blitz`, path `packages/stylo_taffy/`  | registry tarball |
-| `stylo`               | `0.24.0`       | servo `stylo`                                     | registry tarball |
+| `parley`              | `0.14.0`       | `linebender/parley`, path `parley/`               | registry tarball |
+| `parley_engine`       | `0.14.0`       | `linebender/parley`, path `parley_engine/`        | registry tarball |
+| `blitz-dom`           | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-dom/`    | registry tarball |
+| `blitz-paint`         | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-paint/`  | registry tarball |
+| `blitz-html`          | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-html/`   | registry tarball |
+| `blitz-traits`        | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-traits/` | registry tarball |
+| `anyrender`           | `0.16.0`       | `DioxusLabs/anyrender`, path `crates/anyrender/`  | registry tarball |
+| `anyrender_vello_cpu` | `0.20.0`       | `DioxusLabs/anyrender`                            | registry tarball |
+| `taffy`               | `0.16.1`       | `DioxusLabs/taffy`                                | registry tarball |
+| `stylo_taffy`         | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/stylo_taffy/`  | registry tarball |
+| `stylo`               | `0.25.0`       | servo `stylo`                                     | registry tarball |
 | `selectors`           | `0.43.0`       | servo `selectors`                                 | registry tarball |
 | `boa_ast`             | `0.22.0`       | `boa-dev/boa`, path `core/ast/`                   | registry tarball |
 | `boa_interner`        | `0.22.0`       | `boa-dev/boa`, path `core/interner/`              | registry tarball |
 | `boa_gc`              | `0.22.0`       | `boa-dev/boa`, path `core/gc/`                    | registry tarball |
 | `boa_engine`          | `0.22.0`       | `boa-dev/boa`, path `core/engine/`                | registry tarball |
 | `boa_parser`          | `0.22.0`       | `boa-dev/boa`, path `core/parser/`                | registry tarball |
-| `usvg`                | `0.50.0`       | `linebender/resvg`, path `crates/usvg/`           | registry tarball |
-| `vello_common`        | `0.4.0`        | `linebender/vello`, path `vello_common/`          | registry tarball |
-| `vello_cpu`           | `0.4.0`        | `linebender/vello`, path `vello_cpu/`             | registry tarball |
+| `usvg`                | `0.51.0`       | `linebender/resvg`, path `crates/usvg/`           | registry tarball |
+| `vello_common`        | `0.5.0`        | `linebender/vello`, path `vello_common/`          | registry tarball |
+| `vello_cpu`           | `0.5.0`        | `linebender/vello`, path `vello_cpu/`             | registry tarball |
 | `ratatui-image`       | `8.1.1`        | `benjajaja/ratatui-image`                         | registry tarball |
 | `jpeg-encoder`        | `0.7.0`        | `vstroebel/jpeg-encoder`                          | registry tarball |
 
@@ -97,6 +97,14 @@ fontique is no longer patched: 0.12 offers every face with the best match's
 attributes, which is what our unicode-range-subset patch did. anyrender_svg is
 no longer patched either: 0.16 composites SVG masks through
 `PaintScene::push_mask_layer`, which our mask patch approximated.
+
+blitz 0.3.0-beta.7 absorbed three more series' worth of work. Its
+`set_stylesheet_media` and `update_stylesheet_media` replace our `<style media>`
+and `<link media>` patches. Its `SvgFontResolver` shapes SVG `<text>` through the
+document's `FontContext`, which replaces our separate usvg font database. usvg
+0.51 applies `pathLength` to dashes itself, so its `pathLength` patch is gone.
+The boa_engine and boa_parser series widen their `icu_normalizer` and
+`icu_properties` pins to 2.4, which parley_engine 0.14 needs.
 
 ## What each series carries
 
@@ -192,15 +200,15 @@ plain git:
 pnpm run vendor:apply
 
 # Edit, e.g.:
-$EDITOR packages/core/target/vendor-patched/blitz-dom-0.3.0-beta.5/src/document.rs
+$EDITOR packages/core/target/vendor-patched/blitz-dom-0.3.0-beta.7/src/document.rs
 
 # Iterate: cargo picks up edits in place. Bazel does not, until the regen.
 (cd packages/core && cargo check --target wasm32-unknown-unknown)
 
 # Once the fix is good, COMMIT it in the vendor tree. The commit
 # message becomes the patch — subject + body explaining why.
-git -C packages/core/target/vendor-patched/blitz-dom-0.3.0-beta.5 add -A
-git -C packages/core/target/vendor-patched/blitz-dom-0.3.0-beta.5 commit
+git -C packages/core/target/vendor-patched/blitz-dom-0.3.0-beta.7 add -A
+git -C packages/core/target/vendor-patched/blitz-dom-0.3.0-beta.7 commit
 
 # Write the series back out:
 pnpm run vendor:regen                 # all crates

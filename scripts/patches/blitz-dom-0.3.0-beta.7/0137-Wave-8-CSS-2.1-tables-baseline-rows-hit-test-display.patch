@@ -1,0 +1,1804 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 26 Nov 2026 17:04:08 +0000
+Subject: [PATCH] Wave 8: CSS 2.1 tables, baseline rows, hit-test display:none,
+ and writing-mode round_grid
+
+---
+ src/document.rs             |  20 +
+ src/layout/construct.rs     |  35 +-
+ src/layout/inline/layout.rs |   2 +-
+ src/layout/mod.rs           |  86 +++-
+ src/layout/table.rs         | 983 +++++++++++++++++++++++++++++-------
+ src/layout/writing_mode.rs  |  46 +-
+ src/mutator.rs              |  32 +-
+ src/node/node.rs            |  30 +-
+ 8 files changed, 1018 insertions(+), 216 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index 5011d5b..366a337 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -807,6 +807,14 @@ pub struct BaseDocument {
+     pub(crate) controls_to_form: HashMap<NodeId, NodeId>,
+     /// Resolved half-border widths for `border-collapse: collapse` table cells.
+     pub(crate) collapsed_cell_borders: HashMap<NodeId, taffy::Rect<f32>>,
++    /// Extra top padding (applied as a border) that aligns each `vertical-align: baseline`
++    /// table cell with its row's baseline (CSS 2.1 §17.5.3).
++    pub(crate) cell_baseline_shims: HashMap<NodeId, f32>,
++    /// Per-cell column width clamps for `table-layout: fixed` cells (CSS 2.1 §17.5.2.1).
++    pub(crate) fixed_cell_width_clamps: HashMap<NodeId, f32>,
++    /// Anonymous table cells created for each table root's non-table content runs. They
++    /// live only in the slab, so the table frees them on its next build or on removal.
++    pub(crate) table_anonymous_nodes: HashMap<NodeId, Vec<NodeId>>,
+     /// Nodes that contain sub documents
+     pub(crate) sub_document_nodes: HashSet<NodeId>,
+     /// Load state (abort controller and in-flight request id) for each
+@@ -1191,6 +1199,9 @@ impl BaseDocument {
+             pending_critical_resources: HashSet::new(),
+             controls_to_form: HashMap::new(),
+             collapsed_cell_borders: HashMap::new(),
++            cell_baseline_shims: HashMap::new(),
++            fixed_cell_width_clamps: HashMap::new(),
++            table_anonymous_nodes: HashMap::new(),
+             net_provider,
+             navigation_provider,
+             shell_provider,
+@@ -2306,6 +2317,13 @@ impl BaseDocument {
+     /// (hover/active/focus/mousedown/selection/drag/scrollbar) that references
+     /// it so that stale NodeIds are never dereferenced after the slot is freed.
+     pub(crate) fn remove_node_from_tree(&mut self, node_id: NodeId) -> Option<Node> {
++        // A removed table root owns anonymous cells that live only in the slab. Free them
++        // before the node goes, or they leak (and a reused id could alias them).
++        if let Some(anonymous) = self.table_anonymous_nodes.remove(&node_id) {
++            for anonymous_id in anonymous {
++                self.deallocate_anonymous_block(anonymous_id);
++            }
++        }
+         self.clear_interaction_state_for_removed_node(node_id);
+         // Child links are bare slot indexes, so a wrapping anonymous block must not keep one to a
+         // freed slot: the slot's next node would read as its child.
+@@ -2500,6 +2518,8 @@ impl BaseDocument {
+         }
+         self.scrollbar_activity.remove(&node_id);
+         self.collapsed_cell_borders.remove(&node_id);
++        self.cell_baseline_shims.remove(&node_id);
++        self.fixed_cell_width_clamps.remove(&node_id);
+     }
+
+     pub(crate) fn drop_node_ignoring_parent(&mut self, node_id: NodeId) -> Option<Node> {
+diff --git a/src/layout/construct.rs b/src/layout/construct.rs
+index 6fcd181..8b626c0 100644
+--- a/src/layout/construct.rs
++++ b/src/layout/construct.rs
+@@ -603,6 +603,9 @@ fn is_table_internal_node(nodes: &crate::NodeTree, node_id: NodeId) -> bool {
+     let node = &nodes[node_id];
+     node.data.kind() == NodeKind::Element
+         && node.display_style().is_some_and(is_table_internal)
++        && !node
++            .element_data()
++            .is_some_and(|el| super::table::is_anonymous_content_tag(&el.name.local))
+ }
+
+ /// Whether `node_id` is whitespace or a comment, which generates no box and so
+@@ -664,10 +667,10 @@ fn group_inline_table_runs(
+ /// The anonymous inline-table wrapper that replaced `node_id`, and whether
+ /// `node_id` is the run's first member (the only one that emits the wrapper).
+ fn inline_table_wrapper_for(nodes: &crate::NodeTree, node_id: NodeId) -> Option<(NodeId, bool)> {
+-    let node = &nodes[node_id];
+-    if !node.display_style().is_some_and(is_table_internal) {
++    if !is_table_internal_node(nodes, node_id) {
+         return None;
+     }
++    let node = &nodes[node_id];
+
+     let wrapper_id = node.layout_parent_id()?;
+     let wrapper = &nodes[wrapper_id];
+@@ -952,7 +955,17 @@ fn classify_flow_children(
+             }
+
+             classification.all_out_of_flow = false;
+-            match display.outside() {
++            let effective_outside = match display.outside() {
++                DisplayOutside::InternalTable | DisplayOutside::TableCaption
++                    if child.data.downcast_element().is_some_and(|el| {
++                        super::table::is_anonymous_content_tag(&el.name.local)
++                    }) =>
++                {
++                    DisplayOutside::Inline
++                }
++                other => other,
++            };
++            match effective_outside {
+                 DisplayOutside::None => {}
+                 DisplayOutside::Block
+                 | DisplayOutside::TableCaption
+@@ -1346,14 +1359,7 @@ fn collect_layout_children_with_wrap(
+             let has_table_internal = doc.nodes[container_node_id]
+                 .flat_children()
+                 .iter()
+-                .any(|child_id| {
+-                    let child = &doc.nodes[child_id];
+-                    child.data.kind() == NodeKind::Element
+-                        && child
+-                            .display_style()
+-                            .map(is_table_internal)
+-                            .unwrap_or(false)
+-                });
++                .any(|child_id| is_table_internal_node(&doc.nodes, child_id));
+
+             // If the children are either all inline or all block then simply return the regular children
+             // as the layout children
+@@ -1596,8 +1602,13 @@ fn collect_complex_layout_children(
+             .display_style()
+             .unwrap_or(Display::inline());
+         let display_inside = child_display.inside();
++        let is_table_internal_child = is_table_internal_node(&doc.nodes, child_id);
+         let display_outside = if contains_block {
+             DisplayOutside::Block
++        } else if is_table_internal(*child_display) && !is_table_internal_child {
++            // Replaced elements / form controls with an internal table display
++            // cannot generate table-internal boxes and behave as inline.
++            DisplayOutside::Inline
+         } else {
+             child_display.outside()
+         };
+@@ -1615,7 +1626,7 @@ fn collect_complex_layout_children(
+         } else if is_whitespace_node && out.anonymous_table_id.is_some() {
+             // Whitespace between table-internal boxes is dropped by the
+             // anonymous-table fixup instead of terminating the run.
+-        } else if child_node_kind == NodeKind::Element && is_table_internal(*child_display) {
++        } else if is_table_internal_child {
+             // Misparented table-internal children collect into an anonymous
+             // `display: table` wrapper (CSS 2.2 §17.2.1).
+             out.push_table_wrapped(container_node_id, child_id, doc);
+diff --git a/src/layout/inline/layout.rs b/src/layout/inline/layout.rs
+index f85fb2f..d01ed0c 100644
+--- a/src/layout/inline/layout.rs
++++ b/src/layout/inline/layout.rs
+@@ -510,7 +510,7 @@ impl LayoutPassState<'_> {
+             inline_layout.layout_mut(&self.nodes);
+         }
+
+-        let style = self.nodes[node_id].layout_style();
++        let style = self.get_core_container_style(crate::taffy_node_id(node_id));
+
+         // Note: both horizontal and vertical percentage padding/borders are resolved against the container's inline size (i.e. width).
+         // This is not a bug, but is how CSS is specified (see: https://developer.mozilla.org/en-US/docs/Web/CSS/padding#values)
+diff --git a/src/layout/mod.rs b/src/layout/mod.rs
+index c3e1955..17ec4a6 100644
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -732,15 +732,62 @@ impl LayoutPassState<'_> {
+                     };
+                     let context = Arc::clone(context);
+
++                    // Fixed-layout cells clamp their horizontal padding and border to
++                    // their resolved column width (CSS 2.1 §17.5.2.1).
++                    for cell in &context.cells {
++                        if context.is_fixed
++                            && let table::CellPlacement::Cell { colspan: 1, .. } = cell.placement
++                            && let Some(&col_w) =
++                                context.fixed_column_widths.get(cell.column as usize)
++                        {
++                            self.fixed_cell_width_clamps.insert(cell.node_id, col_w);
++                        } else {
++                            self.fixed_cell_width_clamps.remove(&cell.node_id);
++                        }
++                    }
++
++                    // Baseline shims are recomputed from scratch each layout pass. A cell
++                    // whose cache still holds the previous pass's shimmed layout must drop
++                    // it, or the cleared shims would not take effect.
++                    if inputs.run_mode == RunMode::PerformLayout {
++                        let had_shims = context
++                            .cells
++                            .iter()
++                            .any(|cell| self.cell_baseline_shims.contains_key(&cell.node_id));
++                        for cell in &context.cells {
++                            self.cell_baseline_shims.remove(&cell.node_id);
++                            if had_shims {
++                                taffy::CacheTree::cache_clear(self, taffy_node_id(cell.node_id));
++                            }
++                        }
++                        context.clear_baselines();
++                    }
++
+                     let mut table_wrapper = TableTreeWrapper {
+                         doc: self,
+-                        ctx: context,
++                        ctx: Arc::clone(&context),
+                     };
+                     let mut output = compute_grid_layout(&mut table_wrapper, node_id, inputs);
+
++                    // A row's baseline-aligned cells share one baseline. Apply the shims
++                    // and lay the table out once more so both the text and the row height
++                    // settle (CSS 2.1 §17.5.3).
++                    let context = Arc::clone(&table_wrapper.ctx);
++                    drop(table_wrapper);
++                    if inputs.run_mode == RunMode::PerformLayout
++                        && table::apply_row_baselines(self, &context)
++                    {
++                        for cell in &context.cells {
++                            taffy::CacheTree::cache_clear(self, taffy_node_id(cell.node_id));
++                        }
++                        let mut table_wrapper = TableTreeWrapper {
++                            doc: self,
++                            ctx: Arc::clone(&context),
++                        };
++                        output = compute_grid_layout(&mut table_wrapper, node_id, inputs);
++                    }
+                     // Absolutely positioned children take no part in the table grid. Their
+                     // static position is the top-left of the table's content box.
+-                    let context = table_wrapper.ctx;
+                     if inputs.run_mode == RunMode::PerformLayout && !context.oof_children.is_empty()
+                     {
+                         let style = &context.style;
+@@ -838,7 +885,40 @@ impl LayoutPartialTree for LayoutPassState<'_> {
+         };
+         #[cfg(not(feature = "writing-mode"))]
+         let mut style = self.node_from_id(node_id).layout_style();
+-        if let Some(border) = self.collapsed_cell_borders.get(&dom_id).copied() {
++        let collapsed_border = self.collapsed_cell_borders.get(&dom_id).copied();
++        let baseline_shim = self.cell_baseline_shims.get(&dom_id).copied().unwrap_or(0.0);
++        let width_clamp = self.fixed_cell_width_clamps.get(&dom_id).copied();
++        let mut border_override = collapsed_border;
++        let mut padding_override = if baseline_shim > 0.0 {
++            let mut padding = taffy::CoreStyle::padding(&style)
++                .resolve_or_zero(None, resolve_calc_value);
++            padding.top += baseline_shim;
++            Some(padding)
++        } else {
++            None
++        };
++        if let Some(col_w) = width_clamp {
++            let mut padding = padding_override.unwrap_or_else(|| {
++                taffy::CoreStyle::padding(&style).resolve_or_zero(None, resolve_calc_value)
++            });
++            let mut border = border_override.unwrap_or_else(|| {
++                taffy::CoreStyle::border(&style).resolve_or_zero(None, resolve_calc_value)
++            });
++            let inset = padding.left + padding.right + border.left + border.right;
++            if inset > col_w {
++                let scale = if inset > 0.0 { col_w / inset } else { 0.0 };
++                padding.left *= scale;
++                padding.right *= scale;
++                border.left *= scale;
++                border.right *= scale;
++                padding_override = Some(padding);
++                border_override = Some(border);
++            }
++        }
++        if let Some(padding) = padding_override {
++            style.set_padding_override(Some(padding));
++        }
++        if let Some(border) = border_override {
+             style.set_border_override(Some(border));
+         }
+         style
+diff --git a/src/layout/table.rs b/src/layout/table.rs
+index b507a83..812ad5e 100644
+--- a/src/layout/table.rs
++++ b/src/layout/table.rs
+@@ -1,14 +1,18 @@
+ use blitz_traits::node_id::NodeId;
+-use std::{ops::Range, sync::Arc};
++use std::{collections::HashMap, ops::Range, sync::Arc};
+ use style::logical_geometry::WritingMode;
+ use style::properties::ComputedValues;
+ use stylo_taffy::CopyStyleGetters;
+
+ use atomic_refcell::AtomicRefCell;
+-use markup5ever::local_name;
++use markup5ever::{QualName, local_name, ns};
+ use smallvec::SmallVec;
+ use style::color::AbsoluteColor;
++use style::data::ElementData as StyloElementData;
++use style::selector_parser::PseudoElement;
+ use style::servo_arc::Arc as ServoArc;
++use style::shared_lock::StylesheetGuards;
++use style::values::computed::Display;
+ use style::values::computed::table::CaptionSide;
+ use style::values::specified::box_::{DisplayInside, DisplayOutside};
+ use style::{
+@@ -23,8 +27,11 @@ use taffy::{
+
+ use crate::BaseDocument;
+ use crate::layout::LayoutPassState;
++use crate::node::{ElementData, NodeData, NodeFlags};
++use crate::pool::PoolBox;
+
+-use super::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
++use super::damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
++use super::replaced::is_replaced_element;
+ use super::resolve_calc_value;
+
+ pub struct TableTreeWrapper<'a, 'doc> {
+@@ -56,15 +63,32 @@ pub struct TableContext {
+     /// which is the table's `background-origin: padding-box` area.
+     pub real_padding: taffy::Rect<f32>,
+     pub border_collapse: BorderCollapse,
++    /// Number of top-caption rows placed before non-caption table rows.
++    pub caption_top_rows: usize,
++    /// Number of bottom-caption rows placed after non-caption table rows.
++    pub caption_bottom_rows: usize,
++    /// The resolved width of each fixed-layout column track, used to clamp a cell's box
++    /// to its column (CSS 2.1 §17.5.2.1).
++    pub(crate) fixed_column_widths: Vec<f32>,
++    /// Each `vertical-align: baseline` cell's first-line baseline relative to its top border
++    /// edge, captured while the table lays out (CSS 2.1 §17.5.3).
++    cell_baselines: AtomicRefCell<HashMap<NodeId, f32>>,
+     /// The writing mode and layout algorithm the cells' grid styles are rebuilt with
+     wm: WritingMode,
+-    is_fixed: bool,
++    pub(crate) is_fixed: bool,
+     /// The fixed layout's percentage columns. Taffy holds a raw pointer to each as its
+     /// track's `calc()` value, so these must outlive the `style`.
+     percent_columns: PercentColumns,
+     caption_margin_adjustments: Vec<Arc<CaptionMarginAdjustment>>,
+ }
+
++impl TableContext {
++    /// Drops the baselines captured by the previous layout pass, before a fresh one runs.
++    pub(crate) fn clear_baselines(&self) {
++        self.cell_baselines.borrow_mut().clear();
++    }
++}
++
+ /// One percentage column of a fixed layout: `percent` of the table's inner width plus a
+ /// length. Aligned as Taffy needs a `calc()` pointer to be.
+ #[derive(Debug)]
+@@ -173,7 +197,7 @@ pub struct TableCell {
+     /// The cell's computed style. Its grid style is rebuilt from this on each read rather than
+     /// kept: a converted `taffy::Style` costs about 400 bytes per cell.
+     style_source: ServoArc<ComputedValues>,
+-    placement: CellPlacement,
++    pub(crate) placement: CellPlacement,
+     /// In the auto table layout algorithm a cell's length `width` raises its column's
+     /// max-content width but not its min-content width (css-tables-3 §3.9.4), so the cell's
+     /// min-content measurement leaves the width out (`cell_content_min_width`).
+@@ -186,7 +210,7 @@ pub struct TableCell {
+ }
+
+ #[derive(Debug, Clone)]
+-enum CellPlacement {
++pub(crate) enum CellPlacement {
+     /// A `table-cell` box starting at grid row line `row_line`
+     Cell {
+         row_line: i16,
+@@ -342,9 +366,10 @@ struct BorderCandidate {
+     style: BorderStyle,
+     color: AbsoluteColor,
+     owner: BorderOwner,
+-    /// Whether the box this border came from is on the segment's top/left side, which
+-    /// breaks a tie in favour of the top/left box (CSS 2.1 §17.6.2.1).
+-    starts_here: bool,
++    /// Whether the box this border came from lies on the segment's top/left side: its
++    /// bottom/right border sits on the shared grid line, so it wins a tie
++    /// (CSS 2.1 §17.6.2.1: the further left and further top box wins).
++    top_or_left_box: bool,
+ }
+
+ /// One grid-line segment of the collapsed border model after conflict resolution.
+@@ -486,7 +511,7 @@ fn box_borders(style: &ComputedValues) -> BoxBorders {
+             style,
+             color: color.resolve_to_absolute(&current_color),
+             owner: BorderOwner::Table,
+-            starts_here: false,
++            top_or_left_box: false,
+         }
+     };
+     BoxBorders {
+@@ -560,7 +585,7 @@ fn resolve_collapsed_border(candidates: &[BorderCandidate]) -> CollapsedBorder {
+                 .total_cmp(&b.width)
+                 .then(border_style_rank(a.style).cmp(&border_style_rank(b.style)))
+                 .then(a.owner.cmp(&b.owner))
+-                .then(a.starts_here.cmp(&b.starts_here))
++                .then(a.top_or_left_box.cmp(&b.top_or_left_box))
+         });
+
+     match winner {
+@@ -597,12 +622,12 @@ fn table_taffy_style(style: &ComputedValues, table_wm: WritingMode) -> taffy::St
+
+ /// A `table-cell` box's style before grid placement: the parts column sizing reads.
+ fn table_cell_style(
+-    style: &ComputedValues,
++    stylo_style: &ComputedValues,
+     table_wm: WritingMode,
+     is_fixed: bool,
+     border_collapse: BorderCollapse,
+ ) -> taffy::Style<Atom> {
+-    let mut style = table_taffy_style(style, table_wm);
++    let mut style = table_taffy_style(stylo_style, table_wm);
+     // In the collapsed borders model the borders are laid out as gutters between
+     // the cells (see the table's `gap`) rather than as part of the cells
+     if border_collapse == BorderCollapse::Collapse {
+@@ -675,6 +700,15 @@ pub(crate) fn build_table_context(
+     let mut row = 0u16;
+     let mut cursor = ColumnCursor::default();
+
++    // Anonymous cells created for the previous build of this table live only in the slab.
++    // Free them before creating new ones so a rebuild does not leak a node per run.
++    if let Some(previous) = doc.table_anonymous_nodes.remove(&table_root_node_id) {
++        for anonymous in previous {
++            doc.deallocate_anonymous_block(anonymous);
++        }
++    }
++    let mut anonymous_cells: Vec<NodeId> = Vec::new();
++
+     let wm = table_wm(doc, table_root_node_id);
+     let root_node = &mut doc.nodes[table_root_node_id];
+
+@@ -738,31 +772,47 @@ pub(crate) fn build_table_context(
+         }
+     };
+     let mut stray_run = false;
+-    for order in 0..3 {
+-        for child_id in children.ids() {
+-            if row_group_order(doc, child_id) != order {
+-                continue;
+-            }
+-            collect_table_cells(
+-                doc,
+-                child_id,
+-                wm,
+-                is_fixed,
+-                table_width_is_definite,
+-                border_collapse,
+-                &mut row,
+-                &mut cursor,
+-                &mut cells,
+-                &mut oof_children,
+-                &mut rows,
+-                &mut column_sizes,
+-                &mut percent_columns,
+-                false,
+-                &mut stray_run,
+-            );
+-        }
+-    }
+-    place_captions(&mut cells, &mut rows);
++    // Header row groups lay out before other rows and footer groups after them, while
++    // everything else keeps document order. Sorting stably keeps each class in order and
++    // lets a run of anonymous content stay contiguous.
++    let mut ordered_children: Vec<NodeId> = children.ids().into_iter().collect();
++    ordered_children.sort_by_key(|&child_id| row_group_order(doc, child_id));
++    let mut run: Vec<NodeId> = Vec::new();
++    collect_table_children(
++        doc,
++        table_root_node_id,
++        &ordered_children,
++        wm,
++        is_fixed,
++        table_width_is_definite,
++        border_collapse,
++        &mut row,
++        &mut cursor,
++        &mut cells,
++        &mut oof_children,
++        &mut rows,
++        &mut column_sizes,
++        &mut percent_columns,
++        false,
++        &mut stray_run,
++        &mut run,
++        &mut anonymous_cells,
++    );
++    flush_anonymous_run(
++        doc,
++        table_root_node_id,
++        &mut run,
++        is_fixed,
++        &mut row,
++        &mut cursor,
++        &mut cells,
++        &mut rows,
++        &mut column_sizes,
++        false,
++        &mut stray_run,
++        &mut anonymous_cells,
++    );
++    let (caption_top_rows, caption_bottom_rows) = place_captions(&mut cells, &mut rows);
+     for cell in &mut cells {
+         cell.is_empty = !has_in_flow_content(doc, cell.node_id);
+     }
+@@ -889,6 +939,32 @@ pub(crate) fn build_table_context(
+             }
+         }
+     }
++    // CSS 2.1 §17.5.2: a separated table's used width is at least the sum of its column
++    // widths plus the border-spacing around and between them, even when a smaller definite
++    // `width` is specified. Length columns are known here; percentage and flexible columns
++    // can shrink into the table and so impose no floor.
++    let separate_width_floor = if border_collapse == BorderCollapse::Separate {
++        let spacing_x = border_spacing.width.px();
++        let inner_spacing = spacing_x * num_columns.saturating_sub(1) as f32;
++        let definite_columns: f32 = column_sizes
++            .iter()
++            .map(|column| {
++                let min = column.min.into_raw();
++                let max = column.max.into_raw();
++                if min.tag() == taffy::CompactLength::LENGTH_TAG {
++                    min.value()
++                } else if max.tag() == taffy::CompactLength::LENGTH_TAG {
++                    max.value()
++                } else {
++                    0.0
++                }
++            })
++            .sum();
++        Some(definite_columns + inner_spacing)
++    } else {
++        None
++    };
++
+     let column_count = num_columns.max(1);
+     let mut caption_margin_adjustments = Vec::new();
+     for cell in cells.iter_mut() {
+@@ -916,13 +992,23 @@ pub(crate) fn build_table_context(
+
+     style.grid_template_columns = column_sizes.into_iter().map(|dim| dim.into()).collect();
+     // A row's `height` is a minimum: the row grows to fit the content of its cells.
+-    // Excess table height is distributed to unconstrained rows (via the stretching of
+-    // `auto` tracks) if there are any, and to all rows otherwise. So constrained rows
+-    // use a `max-content` (rather than `auto`) maximum when there are unconstrained rows.
+-    let has_unconstrained_rows = rows.iter().any(|row| !row.is_constrained);
++    // Excess table height is distributed to unconstrained content rows (via the stretching
++    // of `auto` tracks) if there are any, and to all content rows otherwise. So constrained
++    // content rows use a `max-content` (rather than `auto`) maximum when unconstrained
++    // content rows exist. Caption rows always size to their content so a table's definite
++    // height goes to the content rows instead (CSS 2.1 §17.4).
++    let content_rows = rows.len().saturating_sub(caption_top_rows + caption_bottom_rows);
++    let is_caption_row = |index: usize| {
++        index < caption_top_rows || index >= caption_top_rows + content_rows
++    };
++    let has_unconstrained_rows = rows
++        .iter()
++        .enumerate()
++        .any(|(index, row)| !is_caption_row(index) && !row.is_constrained);
+     style.grid_template_rows = rows
+         .iter()
+-        .map(|row| {
++        .enumerate()
++        .map(|(index, row)| {
+             // A collapsed row takes no height (CSS 2.1 §17.6.1).
+             if row.collapsed {
+                 return style_helpers::minmax(
+@@ -934,7 +1020,9 @@ pub(crate) fn build_table_context(
+                 Some(height) => style_helpers::length(height),
+                 None => style_helpers::auto(),
+             };
+-            let max = if row.is_constrained && has_unconstrained_rows {
++            let max = if is_caption_row(index) {
++                style_helpers::max_content()
++            } else if row.is_constrained && has_unconstrained_rows {
+                 style_helpers::max_content()
+             } else {
+                 style_helpers::auto()
+@@ -943,7 +1031,12 @@ pub(crate) fn build_table_context(
+         })
+         .collect();
+
+-    let real_padding = style.padding.resolve_or_zero(None, resolve_calc_value);
++    // In the collapsed borders model a table has no padding (CSS 2.1 §17.6.2), so its
++    // padding box is its border box and the specified padding is not laid out at all.
++    let real_padding = match border_collapse {
++        BorderCollapse::Separate => style.padding.resolve_or_zero(None, resolve_calc_value),
++        BorderCollapse::Collapse => taffy::Rect::ZERO,
++    };
+     style.gap = match border_collapse {
+         BorderCollapse::Separate => {
+             // In the separated borders model, `border-spacing` also applies between
+@@ -969,6 +1062,29 @@ pub(crate) fn build_table_context(
+                     style.size.height = style_helpers::length(height);
+                 }
+             }
++            // The table's used width floors at the sum of its columns plus the spacing
++            // around and between them, even when a smaller definite width is set.
++            if let Some(floor) = separate_width_floor {
++                let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
++                let border = style.border.resolve_or_zero(None, resolve_calc_value);
++                let padding_border = padding.left + padding.right + border.left + border.right;
++                let min_border_box = floor + padding_border;
++                let current_min = style
++                    .min_size
++                    .width
++                    .maybe_resolve(None, resolve_calc_value)
++                    .unwrap_or(0.0)
++                    + match style.box_sizing {
++                        taffy::BoxSizing::ContentBox => padding_border,
++                        taffy::BoxSizing::BorderBox => 0.0,
++                    };
++                if min_border_box > current_min {
++                    style.min_size.width = match style.box_sizing {
++                        taffy::BoxSizing::ContentBox => style_helpers::length(floor),
++                        taffy::BoxSizing::BorderBox => style_helpers::length(min_border_box),
++                    };
++                }
++            }
+             taffy::Size {
+                 width: style_helpers::length(spacing_x),
+                 height: style_helpers::length(spacing_y),
+@@ -976,7 +1092,10 @@ pub(crate) fn build_table_context(
+         }
+         // Borders are centred on the grid lines, so the tracks have no gutters between
+         // them: each cell's box reserves half of the borders around it instead.
+-        BorderCollapse::Collapse => taffy::Size::ZERO.map(style_helpers::length),
++        BorderCollapse::Collapse => {
++            style.padding = taffy::Rect::ZERO.map(style_helpers::length);
++            taffy::Size::ZERO.map(style_helpers::length)
++        }
+     };
+
+     let collapsed_borders = if border_collapse == BorderCollapse::Collapse {
+@@ -1010,6 +1129,26 @@ pub(crate) fn build_table_context(
+         CollapsedBorderGrid::default()
+     };
+
++    // A caption spans the table's outer border box. In the collapsed model the grid's
++    // content box stops at the inner edge of the outer half-borders, so pull the caption
++    // out by them (CSS 2.1 §17.4).
++    if border_collapse == BorderCollapse::Collapse {
++        let half_left = collapsed_borders.outer_left() / 2.0;
++        let half_right = collapsed_borders.outer_right() / 2.0;
++        for cell in cells.iter_mut() {
++            if let CellPlacement::Caption { style, .. } = &mut cell.placement {
++                style.margin.left = offset_margin(style.margin.left, -half_left);
++                style.margin.right = offset_margin(style.margin.right, -half_right);
++            }
++        }
++    }
++
++    let fixed_column_widths = if is_fixed {
++        resolve_fixed_column_widths(&style, &percent_tracks)
++    } else {
++        Vec::new()
++    };
++
+     let hidden_empty_cells = if border_collapse == BorderCollapse::Separate {
+         cells
+             .iter()
+@@ -1034,6 +1173,12 @@ pub(crate) fn build_table_context(
+     let root_node = &mut doc.nodes[table_root_node_id];
+     root_node.restore_detached_children(children);
+
++    // Anonymous cells live only in the slab. Record them on the table so the next rebuild
++    // and the table's removal can free them (the table's layout children are assembled here
++    // rather than by `LayoutChildren`, so they cannot ride the owner's `anonymous_blocks`).
++    doc.table_anonymous_nodes
++        .insert(table_root_node_id, anonymous_cells);
++
+     (
+         TableContext {
+             style,
+@@ -1048,6 +1193,10 @@ pub(crate) fn build_table_context(
+             hidden_empty_cells,
+             real_padding,
+             border_collapse,
++            caption_top_rows,
++            caption_bottom_rows,
++            fixed_column_widths,
++            cell_baselines: AtomicRefCell::new(HashMap::new()),
+             wm,
+             is_fixed,
+             percent_columns: percent_tracks,
+@@ -1126,24 +1275,21 @@ fn build_collapsed_borders(
+         }
+         let borders = box_borders(&cell.style_source).owned_by(BorderOwner::Cell);
+
+-        let mut top = borders.top;
+-        top.starts_here = true;
+-        let mut left = borders.left;
+-        left.starts_here = true;
++        // The cell's bottom and right borders lie on the grid lines it shares with the
++        // cell below and the cell to its right, so this cell is the further-top/left box
++        // there and wins a tie (CSS 2.1 §17.6.2.1).
++        let mut bottom = borders.bottom;
++        bottom.top_or_left_box = true;
++        let mut right = borders.right;
++        right.top_or_left_box = true;
+
+         for row in row_start..row_end {
+-            push(&mut vertical[row * vertical_cells + column_start], Some(left));
+-            push(
+-                &mut vertical[row * vertical_cells + column_end],
+-                Some(borders.right),
+-            );
++            push(&mut vertical[row * vertical_cells + column_start], Some(borders.left));
++            push(&mut vertical[row * vertical_cells + column_end], Some(right));
+         }
+         for column in column_start..column_end {
+-            push(&mut horizontal[row_start * horizontal_cells + column], Some(top));
+-            push(
+-                &mut horizontal[row_end * horizontal_cells + column],
+-                Some(borders.bottom),
+-            );
++            push(&mut horizontal[row_start * horizontal_cells + column], Some(borders.top));
++            push(&mut horizontal[row_end * horizontal_cells + column], Some(bottom));
+         }
+     }
+
+@@ -1152,23 +1298,21 @@ fn build_collapsed_borders(
+         let row = row_borders(index);
+         let group = row_group_borders(index);
+         for column in 0..num_columns {
+-            let top = row.map(|borders| BorderCandidate {
+-                starts_here: true,
+-                ..borders.top
+-            });
+-            push(&mut horizontal[index * horizontal_cells + column], top);
++            push(&mut horizontal[index * horizontal_cells + column], row.map(|borders| borders.top));
+             push(
+                 &mut horizontal[(index + 1) * horizontal_cells + column],
+-                row.map(|borders| borders.bottom),
++                row.map(|borders| BorderCandidate {
++                    top_or_left_box: true,
++                    ..borders.bottom
++                }),
+             );
+-            let group_top = group.map(|borders| BorderCandidate {
+-                starts_here: true,
+-                ..borders.top
+-            });
+-            push(&mut horizontal[index * horizontal_cells + column], group_top);
++            push(&mut horizontal[index * horizontal_cells + column], group.map(|borders| borders.top));
+             push(
+                 &mut horizontal[(index + 1) * horizontal_cells + column],
+-                group.map(|borders| borders.bottom),
++                group.map(|borders| BorderCandidate {
++                    top_or_left_box: true,
++                    ..borders.bottom
++                }),
+             );
+         }
+     }
+@@ -1178,53 +1322,52 @@ fn build_collapsed_borders(
+         let column = column_borders(index);
+         let group = column_group_borders(index);
+         for row in 0..num_rows {
+-            let left = column.map(|borders| BorderCandidate {
+-                starts_here: true,
+-                ..borders.left
+-            });
+-            push(&mut vertical[row * vertical_cells + index], left);
++            push(&mut vertical[row * vertical_cells + index], column.map(|borders| borders.left));
+             push(
+                 &mut vertical[row * vertical_cells + index + 1],
+-                column.map(|borders| borders.right),
++                column.map(|borders| BorderCandidate {
++                    top_or_left_box: true,
++                    ..borders.right
++                }),
+             );
+-            let group_left = group.map(|borders| BorderCandidate {
+-                starts_here: true,
+-                ..borders.left
+-            });
+-            push(&mut vertical[row * vertical_cells + index], group_left);
++            push(&mut vertical[row * vertical_cells + index], group.map(|borders| borders.left));
+             push(
+                 &mut vertical[row * vertical_cells + index + 1],
+-                group.map(|borders| borders.right),
++                group.map(|borders| BorderCandidate {
++                    top_or_left_box: true,
++                    ..borders.right
++                }),
+             );
+         }
+     }
+
+-    // The table's own borders apply to its outer edges.
++    // The table's own borders apply to its outer edges. Its bottom and right borders are
++    // the further-top/left box there, as its cells' are.
+     if let Some(borders) = table_borders {
+         for column in 0..num_columns {
+             push(
+                 &mut horizontal[column],
+-                Some(BorderCandidate {
+-                    starts_here: true,
+-                    ..borders.top
+-                }),
++                Some(borders.top),
+             );
+             push(
+                 &mut horizontal[num_rows * horizontal_cells + column],
+-                Some(borders.bottom),
++                Some(BorderCandidate {
++                    top_or_left_box: true,
++                    ..borders.bottom
++                }),
+             );
+         }
+         for row in 0..num_rows {
+             push(
+                 &mut vertical[row * vertical_cells],
+-                Some(BorderCandidate {
+-                    starts_here: true,
+-                    ..borders.left
+-                }),
++                Some(borders.left),
+             );
+             push(
+                 &mut vertical[row * vertical_cells + num_columns],
+-                Some(borders.right),
++                Some(BorderCandidate {
++                    top_or_left_box: true,
++                    ..borders.right
++                }),
+             );
+         }
+     }
+@@ -1358,6 +1501,7 @@ fn collect_table_cells(
+     percent_columns: &mut Vec<(u16, f32, f32)>,
+     in_row: bool,
+     stray_run: &mut bool,
++    anonymous_cells: &mut Vec<NodeId>,
+ ) {
+     let node = &mut doc.nodes[node_id];
+
+@@ -1387,64 +1531,105 @@ fn collect_table_cells(
+     match display.inside() {
+         DisplayInside::TableRowGroup
+         | DisplayInside::TableHeaderGroup
+-        | DisplayInside::TableFooterGroup
+-        | DisplayInside::Contents => {
++        | DisplayInside::TableFooterGroup => {
++            // A row group is not returned in `layout_children`, so nothing else
++            // rebuilds it; clearing its construction damage here is what keeps the
++            // next pass from collecting it again. Cells, captions and out-of-flow
++            // children ARE returned there and must keep theirs.
++            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+             let first_row = rows.len();
+             *stray_run = false;
+             let collapsed = node
+                 .primary_styles()
+                 .is_some_and(|style| style.clone_visibility() == Visibility::Collapse);
+             let children = doc.nodes[node_id].take_detached_children();
++            let child_ids: Vec<NodeId> = children.ids().into_iter().collect();
+             let mut group_stray = false;
+-            for child_id in children.ids() {
+-                doc.nodes[child_id]
+-                    .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+-                collect_table_cells(
+-                    doc,
+-                    child_id,
+-                    wm,
+-                    is_fixed,
+-                    table_width_is_definite,
+-                    border_collapse,
+-                    row,
+-                    cursor,
+-                    cells,
+-                    oof_children,
+-                    rows,
+-                    columns,
+-                    percent_columns,
+-                    false,
+-                    &mut group_stray,
+-                );
+-            }
++            let mut run = Vec::new();
++            collect_table_children(
++                doc,
++                node_id,
++                &child_ids,
++                wm,
++                is_fixed,
++                table_width_is_definite,
++                border_collapse,
++                row,
++                cursor,
++                cells,
++                oof_children,
++                rows,
++                columns,
++                percent_columns,
++                false,
++                &mut group_stray,
++                &mut run,
++                anonymous_cells,
++            );
++            flush_anonymous_run(
++                doc,
++                node_id,
++                &mut run,
++                is_fixed,
++                row,
++                cursor,
++                cells,
++                rows,
++                columns,
++                false,
++                &mut group_stray,
++                anonymous_cells,
++            );
+             doc.nodes[node_id].restore_detached_children(children);
+-            if display.inside() != DisplayInside::Contents {
+-                for row in &mut rows[first_row..] {
+-                    row.group.get_or_insert(node_id);
+-                    // A collapsed row group collapses every row it contains.
+-                    row.collapsed |= collapsed;
+-                }
++            for row in &mut rows[first_row..] {
++                row.group.get_or_insert(node_id);
++                // A collapsed row group collapses every row it contains.
++                row.collapsed |= collapsed;
+             }
+         }
++        DisplayInside::Contents => {
++            // `display: contents` is transparent for box generation: its children
++            // participate as if they were direct children of the table.
++            let children = doc.nodes[node_id].take_detached_children();
++            let child_ids: Vec<NodeId> = children.ids().into_iter().collect();
++            let mut run = Vec::new();
++            collect_table_children(
++                doc,
++                node_id,
++                &child_ids,
++                wm,
++                is_fixed,
++                table_width_is_definite,
++                border_collapse,
++                row,
++                cursor,
++                cells,
++                oof_children,
++                rows,
++                columns,
++                percent_columns,
++                in_row,
++                stray_run,
++                &mut run,
++                anonymous_cells,
++            );
++            flush_anonymous_run(
++                doc,
++                node_id,
++                &mut run,
++                is_fixed,
++                row,
++                cursor,
++                cells,
++                rows,
++                columns,
++                in_row,
++                stray_run,
++                anonymous_cells,
++            );
++            doc.nodes[node_id].restore_detached_children(children);
++        }
+         DisplayInside::TableRow => {
+-            // A `table-row` inside another row is not table content of the outer
+-            // table: CSS 2.2 §17.2.1 wraps it in an anonymous cell. Opening a grid
+-            // row here would steal the sibling cells that follow it.
+-            if in_row {
+-                collect_anonymous_cell(
+-                    doc,
+-                    node_id,
+-                    is_fixed,
+-                    row,
+-                    cursor,
+-                    cells,
+-                    rows,
+-                    columns,
+-                    in_row,
+-                    stray_run,
+-                );
+-                return;
+-            }
+             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+             *stray_run = false;
+             *row += 1;
+@@ -1469,26 +1654,43 @@ fn collect_table_cells(
+             });
+
+             let children = doc.nodes[node_id].take_detached_children();
++            let child_ids: Vec<NodeId> = children.ids().into_iter().collect();
+             let mut row_stray = false;
+-            for child_id in children.ids() {
+-                collect_table_cells(
+-                    doc,
+-                    child_id,
+-                    wm,
+-                    is_fixed,
+-                    table_width_is_definite,
+-                    border_collapse,
+-                    row,
+-                    cursor,
+-                    cells,
+-                    oof_children,
+-                    rows,
+-                    columns,
+-                    percent_columns,
+-                    true,
+-                    &mut row_stray,
+-                );
+-            }
++            let mut run = Vec::new();
++            collect_table_children(
++                doc,
++                node_id,
++                &child_ids,
++                wm,
++                is_fixed,
++                table_width_is_definite,
++                border_collapse,
++                row,
++                cursor,
++                cells,
++                oof_children,
++                rows,
++                columns,
++                percent_columns,
++                true,
++                &mut row_stray,
++                &mut run,
++                anonymous_cells,
++            );
++            flush_anonymous_run(
++                doc,
++                node_id,
++                &mut run,
++                is_fixed,
++                row,
++                cursor,
++                cells,
++                rows,
++                columns,
++                true,
++                &mut row_stray,
++                anonymous_cells,
++            );
+             doc.nodes[node_id].restore_detached_children(children);
+         }
+         DisplayInside::TableCell => {
+@@ -1680,35 +1882,190 @@ fn collect_table_cells(
+                 });
+                 return;
+             }
+-            collect_anonymous_cell(
++            // Every other non-table child is wrapped by `collect_table_children` before
++            // it reaches this function, so nothing is left to place here.
++        }
++        DisplayInside::TableColumnGroup | DisplayInside::TableColumn => {
++            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
++            //Ignore
++        }
++        DisplayInside::None => {
++            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
++            // Ignore
++        }
++    }
++}
++
++/// Whether the node generates no box and should be skipped without breaking a run.
++fn is_ignorable_table_child(doc: &BaseDocument, node_id: NodeId) -> bool {
++    let node = &doc.nodes[node_id];
++    if node.is_element() {
++        node.display_style()
++            .is_some_and(|display| display.inside() == DisplayInside::None)
++    } else {
++        !node.is_text_node()
++    }
++}
++
++/// Whether a child is table content collected by `collect_table_cells` rather than
++/// non-table content wrapped in an anonymous cell (CSS 2.1 §17.2.1).
++fn is_anonymous_table_content(doc: &BaseDocument, node_id: NodeId, in_row: bool) -> bool {
++    let node = &doc.nodes[node_id];
++    if node.is_text_node() {
++        return true;
++    }
++    let Some(display) = node.display_style() else {
++        return false;
++    };
++    if display.inside() == DisplayInside::None {
++        return false;
++    }
++    if node.is_out_of_flow() {
++        return false;
++    }
++    if node
++        .element_data()
++        .is_some_and(|element| is_anonymous_content_tag(&element.name.local))
++    {
++        // A replaced element cannot be a table cell even with `display: table-cell`;
++        // it and its neighbouring inline content form an anonymous cell instead.
++        return true;
++    }
++    match display.inside() {
++        DisplayInside::TableRowGroup
++        | DisplayInside::TableHeaderGroup
++        | DisplayInside::TableFooterGroup
++        | DisplayInside::TableRow => in_row,
++        DisplayInside::TableCell
++        | DisplayInside::TableColumn
++        | DisplayInside::TableColumnGroup
++        | DisplayInside::Contents => false,
++        _ => display.outside() != DisplayOutside::TableCaption || in_row,
++    }
++}
++
++/// Replaced elements and form controls that a `display: table-cell` cannot turn into a
++/// real cell (CSS 2.1 §17.2.1).
++pub(crate) fn is_anonymous_content_tag(tag: &markup5ever::LocalName) -> bool {
++    is_replaced_element(tag)
++        || *tag == local_name!("input")
++        || *tag == local_name!("object")
++        || *tag == local_name!("textarea")
++        || *tag == local_name!("select")
++        || *tag == local_name!("button")
++}
++
++fn is_display_contents(doc: &BaseDocument, node_id: NodeId) -> bool {
++    doc.nodes[node_id]
++        .display_style()
++        .is_some_and(|display| display.inside() == DisplayInside::Contents)
++}
++
++/// Walks one parent's children, collecting each run of non-table content into a single
++/// anonymous cell and handing table-internal children to `collect_table_cells`.
++/// `display: contents` children are transparent: their children extend the current run.
++#[allow(clippy::too_many_arguments)]
++fn collect_table_children(
++    doc: &mut BaseDocument,
++    parent_id: NodeId,
++    children: &[NodeId],
++    wm: WritingMode,
++    is_fixed: bool,
++    table_width_is_definite: bool,
++    border_collapse: BorderCollapse,
++    row: &mut u16,
++    cursor: &mut ColumnCursor,
++    cells: &mut Vec<TableCell>,
++    oof_children: &mut Vec<(NodeId, taffy::Position)>,
++    rows: &mut Vec<TableRow>,
++    columns: &mut Vec<TrackSizingFunction>,
++    percent_columns: &mut Vec<(u16, f32, f32)>,
++    in_row: bool,
++    stray_run: &mut bool,
++    run: &mut Vec<NodeId>,
++    anonymous_cells: &mut Vec<NodeId>,
++) {
++    for &child_id in children {
++        if is_display_contents(doc, child_id) {
++            let inner = doc.nodes[child_id].take_detached_children();
++            let inner_ids: Vec<NodeId> = inner.ids().into_iter().collect();
++            doc.nodes[child_id].restore_detached_children(inner);
++            collect_table_children(
+                 doc,
+-                node_id,
++                child_id,
++                &inner_ids,
++                wm,
+                 is_fixed,
++                table_width_is_definite,
++                border_collapse,
+                 row,
+                 cursor,
+                 cells,
++                oof_children,
+                 rows,
+                 columns,
++                percent_columns,
+                 in_row,
+                 stray_run,
++                run,
++                anonymous_cells,
+             );
++            continue;
+         }
+-        DisplayInside::TableColumnGroup | DisplayInside::TableColumn => {
+-            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+-            //Ignore
++        if is_ignorable_table_child(doc, child_id) {
++            continue;
+         }
+-        DisplayInside::None => {
+-            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+-            // Ignore
++        if is_anonymous_table_content(doc, child_id, in_row) {
++            run.push(child_id);
++        } else {
++            flush_anonymous_run(
++                doc,
++                parent_id,
++                run,
++                is_fixed,
++                row,
++                cursor,
++                cells,
++                rows,
++                columns,
++                in_row,
++                stray_run,
++                anonymous_cells,
++            );
++            // Do not clear `child_id`'s construction damage here. A cell, caption or
++            // out-of-flow child is returned in this table's `layout_children` and is
++            // rebuilt by `resolve_layout_children_recursive` after the table context;
++            // stripping the damage makes `ks_gate_open` false there, so the child never
++            // rebuilds its inline layout (stale text after a font/text/style change).
++            collect_table_cells(
++                doc,
++                child_id,
++                wm,
++                is_fixed,
++                table_width_is_definite,
++                border_collapse,
++                row,
++                cursor,
++                cells,
++                oof_children,
++                rows,
++                columns,
++                percent_columns,
++                in_row,
++                stray_run,
++                anonymous_cells,
++            );
+         }
+     }
+ }
+
+-/// Wraps a non-cell child of a table in an anonymous cell (CSS 2.2 §17.2.1).
++/// Wraps one consecutive run of non-table content in a single anonymous cell
++/// (CSS 2.2 §17.2.1). A run of only collapsible whitespace generates no cell.
+ #[allow(clippy::too_many_arguments)]
+-fn collect_anonymous_cell(
++fn flush_anonymous_run(
+     doc: &mut BaseDocument,
+-    node_id: NodeId,
++    parent_id: NodeId,
++    run: &mut Vec<NodeId>,
+     is_fixed: bool,
+     row: &mut u16,
+     cursor: &mut ColumnCursor,
+@@ -1717,15 +2074,36 @@ fn collect_anonymous_cell(
+     columns: &mut Vec<TrackSizingFunction>,
+     in_row: bool,
+     stray_run: &mut bool,
++    anonymous_cells: &mut Vec<NodeId>,
+ ) {
+-    *stray_run = false;
+-    if !in_row {
++    if run.is_empty() {
++        return;
++    }
++    let generates_box = run.iter().any(|&id| {
++        let node = &doc.nodes[id];
++        !node.is_text_node() || !node.is_collapsible_whitespace_node()
++    });
++    if !generates_box {
++        run.clear();
++        return;
++    }
++
++    // Stray cells and anonymous content in the same table (or row group) share one
++    // implicit row; do not start a new one while a stray run is open.
++    if !in_row && !*stray_run {
+         *row += 1;
+         cursor.start_row();
+         rows.push(TableRow::anonymous());
++        *stray_run = true;
+     }
+-    let node = &doc.nodes[node_id];
+-    let stylo_style = &node.primary_styles().unwrap();
++
++    let node_id = create_anonymous_table_cell(doc, parent_id);
++    for &member in run.iter() {
++        doc.nodes[node_id].push_child(member);
++    }
++    anonymous_cells.push(node_id);
++
++    let stylo_style = &doc.nodes[node_id].primary_styles().unwrap();
+     let style_source = ServoArc::clone(&**stylo_style);
+     let col = cursor.next_free();
+     let is_first_content_row = cursor.is_first_content_row(*row);
+@@ -1745,12 +2123,228 @@ fn collect_anonymous_cell(
+         is_empty: false,
+     });
+     cursor.place(1, 1);
++    run.clear();
++}
++
++/// Creates the anonymous `display: table-cell` box that wraps a run of non-table content.
++fn create_anonymous_table_cell(doc: &mut BaseDocument, parent_id: NodeId) -> NodeId {
++    const NAME: QualName = QualName {
++        prefix: None,
++        ns: ns!(html),
++        local: local_name!("div"),
++    };
++    let node_id = doc.create_node(NodeData::AnonymousBlock(PoolBox::new(ElementData::new(
++        NAME,
++        Vec::new(),
++    ))));
++
++    let parent_style = doc.nodes[parent_id].primary_styles().unwrap();
++    let read_guard = doc.guard.read();
++    let guards = StylesheetGuards::same(&read_guard);
++    let mut style = doc.stylist.style_for_anonymous::<&crate::Node>(
++        &guards,
++        &PseudoElement::ServoAnonymousBox,
++        &parent_style,
++    );
++    style::servo_arc::Arc::make_mut(&mut style)
++        .mutate_box()
++        .set_display(Display::TableCell);
++    let mut stylo_element_data = StyloElementData {
++        damage: ALL_DAMAGE,
++        ..Default::default()
++    };
++    drop(parent_style);
++    drop(read_guard);
++
++    stylo_element_data.styles.primary = Some(style);
++    stylo_element_data.set_restyled();
++    *doc.nodes[node_id]
++        .stylo_element_data_mut()
++        .ensure_init_mut() = stylo_element_data;
++
++    if doc.nodes[parent_id].flags.contains(NodeFlags::IS_IN_DOCUMENT) {
++        doc.nodes[node_id].flags.insert(NodeFlags::IS_IN_DOCUMENT);
++    }
++    doc.nodes[node_id].set_parent_id(Some(parent_id));
++    doc.nodes[node_id].set_layout_parent_id(Some(parent_id));
++    node_id
++}
++
++/// A caption margin moved by `delta`, or unchanged when it is `auto`.
++fn offset_margin(
++    value: taffy::LengthPercentageAuto,
++    delta: f32,
++) -> taffy::LengthPercentageAuto {
++    if delta == 0.0 || value.is_auto() {
++        value
++    } else {
++        taffy::LengthPercentageAuto::length(
++            value.resolve_or_zero(None, resolve_calc_value) + delta,
++        )
++    }
++}
++
++/// The used width of every column track of a fixed table layout, from the table's
++/// content-box width and its resolved track list.
++fn resolve_fixed_column_widths(
++    style: &taffy::Style<Atom>,
++    percent_columns: &PercentColumns,
++) -> Vec<f32> {
++    let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
++    let border = style.border.resolve_or_zero(None, resolve_calc_value);
++    let padding_border = padding.left + padding.right + border.left + border.right;
++    if style.size.width.into_raw().tag() != taffy::CompactLength::LENGTH_TAG {
++        return Vec::new();
++    }
++    let inner_width = match style.box_sizing {
++        taffy::BoxSizing::ContentBox => style.size.width.into_raw().value(),
++        taffy::BoxSizing::BorderBox => {
++            (style.size.width.into_raw().value() - padding_border).max(0.0)
++        }
++    };
++    let gap = style.gap.width.resolve_or_zero(None, resolve_calc_value);
++
++    let tracks: Vec<&taffy::TrackSizingFunction> = style
++        .grid_template_columns
++        .iter()
++        .filter_map(|component| match component {
++            taffy::GridTemplateComponent::Single(track) => Some(track),
++            taffy::GridTemplateComponent::Repeat(_) => None,
++        })
++        .collect();
++    if tracks.is_empty() {
++        return Vec::new();
++    }
++
++    let mut widths = vec![0.0; tracks.len()];
++    let mut flexible: Vec<usize> = Vec::new();
++    let mut used = 0.0;
++    for (index, track) in tracks.iter().enumerate() {
++        let min = track.min.into_raw();
++        let max = track.max.into_raw();
++        if max.tag() == taffy::CompactLength::LENGTH_TAG {
++            widths[index] = max.value();
++            used += widths[index];
++        } else if max.has_calc()
++            && percent_columns
++                .find(max.calc_value())
++                .is_some()
++        {
++            let column = percent_columns.find(max.calc_value()).unwrap();
++            widths[index] = percent_columns.resolve(column, inner_width);
++            used += widths[index];
++        } else if min.tag() == taffy::CompactLength::LENGTH_TAG {
++            // A flexible track with a definite minimum keeps that minimum and shares
++            // the leftover width with the other flexible tracks.
++            widths[index] = min.value();
++            used += widths[index];
++            flexible.push(index);
++        } else {
++            flexible.push(index);
++        }
++    }
++
++    let gaps = gap * tracks.len().saturating_sub(1) as f32;
++    let leftover = (inner_width - used - gaps).max(0.0);
++    if !flexible.is_empty() {
++        let share = leftover / flexible.len() as f32;
++        for index in flexible {
++            widths[index] += share;
++        }
++    }
++    widths
++}
++
++/// Clamps a fixed-layout cell's horizontal padding and border to its column width, so
++/// the cell's border box never exceeds the track (CSS 2.1 §17.5.2.1).
++fn clamp_cell_horizontal_inset(style: &mut taffy::Style<Atom>, width: f32) {
++    let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
++    let border = style.border.resolve_or_zero(None, resolve_calc_value);
++    let inset = padding.left + padding.right + border.left + border.right;
++    if inset <= width {
++        return;
++    }
++    let scale = if inset > 0.0 { width / inset } else { 0.0 };
++    style.padding = taffy::Rect {
++        left: style_helpers::length(padding.left * scale),
++        right: style_helpers::length(padding.right * scale),
++        top: style.padding.top,
++        bottom: style.padding.bottom,
++    };
++    style.border = taffy::Rect {
++        left: style_helpers::length(border.left * scale),
++        right: style_helpers::length(border.right * scale),
++        top: style.border.top,
++        bottom: style.border.bottom,
++    };
++}
++
++/// Adds a row-baseline shim to a cell's top padding, shifting its content down to the
++/// row's shared baseline without altering its borders (CSS 2.1 §17.5.3).
++fn add_baseline_shim(style: &mut taffy::Style<Atom>, shim: Option<&f32>) {
++    let Some(&shim) = shim else {
++        return;
++    };
++    if shim <= 0.0 {
++        return;
++    }
++    let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
++    style.padding.top = style_helpers::length(padding.top + shim);
++}
++
++/// Whether a cell participates in its row's baseline alignment: `vertical-align` is
++/// `baseline` (or its initial value), not `top`, `middle` or `bottom`.
++fn is_baseline_aligned(cell: &TableCell) -> bool {
++    stylo_taffy::convert::table_cell_vertical_align(&cell.style_source).is_none()
++}
++
++/// CSS 2.1 §17.5.3: baseline-aligned cells in a row share the row's baseline. Each cell's
++/// first-line baseline was captured during layout; a cell whose baseline is higher gets a
++/// top-padding shim (stored on the document and applied by `get_core_container_style`).
++/// Returns whether any cell moved, in which case the table must lay out once more.
++pub(crate) fn apply_row_baselines(doc: &mut BaseDocument, ctx: &TableContext) -> bool {
++    let baselines = ctx.cell_baselines.borrow();
++    if baselines.is_empty() {
++        return false;
++    }
++
++    let mut row_baseline = vec![f32::NEG_INFINITY; ctx.rows.len()];
++    for cell in &ctx.cells {
++        if cell.is_caption() || !is_baseline_aligned(cell) {
++            continue;
++        }
++        let Some(&baseline) = baselines.get(&cell.node_id) else {
++            continue;
++        };
++        if let Some(slot) = row_baseline.get_mut(cell.row as usize) {
++            *slot = slot.max(baseline);
++        }
++    }
++
++    let mut shifted = false;
++    for cell in &ctx.cells {
++        if cell.is_caption() || !is_baseline_aligned(cell) {
++            continue;
++        }
++        let Some(&baseline) = baselines.get(&cell.node_id) else {
++            continue;
++        };
++        let Some(&row_baseline) = row_baseline.get(cell.row as usize) else {
++            continue;
++        };
++        let shim = (row_baseline - baseline).max(0.0);
++        if shim > 0.0 {
++            doc.cell_baseline_shims.insert(cell.node_id, shim);
++            shifted = true;
++        }
++    }
++    shifted
+ }
+
+ /// Puts each caption in the track its `caption-side` asks for: top captions above the
+ /// content rows, bottom captions below them, regardless of document order
+ /// (CSS 2.1 §17.4).
+-fn place_captions(cells: &mut [TableCell], rows: &mut Vec<TableRow>) {
++fn place_captions(cells: &mut [TableCell], rows: &mut Vec<TableRow>) -> (usize, usize) {
+     let mut top: Vec<usize> = Vec::new();
+     let mut bottom: Vec<usize> = Vec::new();
+     for (index, cell) in cells.iter().enumerate() {
+@@ -1763,11 +2357,12 @@ fn place_captions(cells: &mut [TableCell], rows: &mut Vec<TableRow>) {
+         }
+     }
+     if top.is_empty() && bottom.is_empty() {
+-        return;
++        return (0, 0);
+     }
+
+     let content_rows = rows.len();
+     let top_count = top.len();
++    let bottom_count = bottom.len();
+
+     // Move every content row and cell down past the top captions' tracks.
+     for cell in cells.iter_mut() {
+@@ -1805,6 +2400,7 @@ fn place_captions(cells: &mut [TableCell], rows: &mut Vec<TableRow>) {
+             };
+         }
+     }
++    (top_count, bottom_count)
+ }
+
+ /// Whether a cell has in-flow content, which `empty-cells: hide` requires to paint it
+@@ -1918,7 +2514,8 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
+     }
+
+     fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
+-        let node_id = crate::taffy_node_id(self.ctx.cells[usize::from(node_id)].node_id);
++        let cell = &self.ctx.cells[usize::from(node_id)];
++        let node_id = crate::taffy_node_id(cell.node_id);
+         self.doc.set_unrounded_layout(node_id, layout)
+     }
+
+@@ -1946,7 +2543,18 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
+             return self.cell_content_min_width(node_id, inputs);
+         }
+         let node_id = crate::taffy_node_id(cell.node_id);
+-        self.doc.compute_child_layout(node_id, inputs)
++        let output = self.doc.compute_child_layout(node_id, inputs);
++        // Remember the cell's first-line baseline relative to its top border edge, for the
++        // row baseline pass after the table has laid out (CSS 2.1 §17.5.3).
++        if inputs.run_mode == taffy::RunMode::PerformLayout && !cell.is_caption() {
++            if let Some(baseline) = output.baselines.first {
++                self.ctx
++                    .cell_baselines
++                    .borrow_mut()
++                    .insert(cell.node_id, baseline);
++            }
++        }
++        output
+     }
+ }
+
+@@ -2036,10 +2644,23 @@ impl taffy::LayoutGridContainer for TableTreeWrapper<'_, '_> {
+                         .cell_borders(*row_line, *rowspan, cell.column, *colspan);
+                     style.border = half.map(style_helpers::length);
+                 }
++                if ctx.is_fixed && *colspan == 1 {
++                    // The cell's border box is its column's width, even when its padding
++                    // and border alone are wider (CSS 2.1 §17.5.2.1).
++                    if let Some(&column_width) =
++                        ctx.fixed_column_widths.get(cell.column as usize)
++                    {
++                        clamp_cell_horizontal_inset(&mut style, column_width);
++                    }
++                }
++                add_baseline_shim(&mut style, self.doc.cell_baseline_shims.get(&cell.node_id));
+                 style
+             }
+             CellPlacement::Anonymous { row_line } => {
+-                place_anonymous_cell(table_taffy_style(&cell.style_source, ctx.wm), *row_line)
++                let mut style =
++                    place_anonymous_cell(table_taffy_style(&cell.style_source, ctx.wm), *row_line);
++                add_baseline_shim(&mut style, self.doc.cell_baseline_shims.get(&cell.node_id));
++                style
+             }
+             CellPlacement::Caption { style, .. } => taffy::Style::clone(style),
+         }
+diff --git a/src/layout/writing_mode.rs b/src/layout/writing_mode.rs
+index deeb791..2b37abe 100644
+--- a/src/layout/writing_mode.rs
++++ b/src/layout/writing_mode.rs
+@@ -252,6 +252,15 @@ impl LayoutPassState<'_> {
+             is_scroll_container,
+         );
+
++        let (grid_x, grid_y) = self.round_grid;
++        let snap = |v: f32, step: f32| {
++            if step <= 1.0 {
++                v.round()
++            } else {
++                (v / step).round() * step
++            }
++        };
++
+         let pos = Point {
+             x: parent_pos.x + unrounded.location.x,
+             y: parent_pos.y + unrounded.location.y,
+@@ -260,17 +269,21 @@ impl LayoutPassState<'_> {
+         // As in `taffy::round_layout`: the box's outer edges are rounded in absolute coordinates and
+         // every inner edge is rounded relative to them, so adjacent boxes never overlap or gap.
+         let rounded_pos = Point {
+-            x: pos.x.round(),
+-            y: pos.y.round(),
++            x: snap(pos.x, grid_x),
++            y: snap(pos.y, grid_y),
+         };
+         let rounded_end = Point {
+-            x: (pos.x + size.width).round(),
+-            y: (pos.y + size.height).round(),
++            x: snap(pos.x + size.width, grid_x),
++            y: snap(pos.y + size.height, grid_y),
+         };
+-        let from_left = |v: f32| (pos.x + v).round() - rounded_pos.x;
+-        let from_top = |v: f32| (pos.y + v).round() - rounded_pos.y;
+-        let from_right = |v: f32| rounded_end.x - (pos.x + size.width - v).round();
+-        let from_bottom = |v: f32| rounded_end.y - (pos.y + size.height - v).round();
++        let px_left = pos.x.round();
++        let px_top = pos.y.round();
++        let px_right = (pos.x + size.width).round();
++        let px_bottom = (pos.y + size.height).round();
++        let from_left = |v: f32| (pos.x + v).round() - px_left;
++        let from_top = |v: f32| (pos.y + v).round() - px_top;
++        let from_right = |v: f32| px_right - (pos.x + size.width - v).round();
++        let from_bottom = |v: f32| px_bottom - (pos.y + size.height - v).round();
+
+         let mut layout = unrounded;
+         layout.location = Point {
+@@ -294,6 +307,23 @@ impl LayoutPassState<'_> {
+             top: from_top(unrounded.padding.top),
+             bottom: from_bottom(unrounded.padding.bottom),
+         };
++        if grid_x > 1.0 || grid_y > 1.0 {
++            let far_x = pos.x + size.width;
++            let far_y = pos.y + size.height;
++            let inset_left =
++                snap(pos.x + unrounded.border.left + unrounded.padding.left, grid_x)
++                    - rounded_pos.x;
++            let inset_right = rounded_end.x
++                - snap(far_x - unrounded.border.right - unrounded.padding.right, grid_x);
++            let inset_top =
++                snap(pos.y + unrounded.border.top + unrounded.padding.top, grid_y) - rounded_pos.y;
++            let inset_bottom = rounded_end.y
++                - snap(far_y - unrounded.border.bottom - unrounded.padding.bottom, grid_y);
++            layout.padding.left = (inset_left - layout.border.left).max(0.0);
++            layout.padding.right = (inset_right - layout.border.right).max(0.0);
++            layout.padding.top = (inset_top - layout.border.top).max(0.0);
++            layout.padding.bottom = (inset_bottom - layout.border.bottom).max(0.0);
++        }
+         let overflow = unrounded.scrollable_overflow_rect.rect();
+         layout.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
+             taffy::Rect {
+diff --git a/src/mutator.rs b/src/mutator.rs
+index 5d188c4..a49d6df 100644
+--- a/src/mutator.rs
++++ b/src/mutator.rs
+@@ -96,6 +96,27 @@ fn is_template_inert_context(doc: &BaseDocument, node_id: NodeId) -> bool {
+     false
+ }
+
++/// Damage a shadow root's host when a child is removed from (or reparented out
++/// of) the shadow tree.
++///
++/// `insert_damage` on a `ShadowRoot` node is a no-op: a shadow root has no
++/// Stylo element data, so its damage is never stored. The host owns the shadow
++/// root's box and hoists its children as layout children, so the removal has to
++/// damage the host instead. Otherwise `build_paint_tree_impl` skips the host as
++/// clean and keeps the removed child in its `paint_children`, where it stays
++/// hit-testable through `element_from_point`.
++fn damage_shadow_host_of(doc: &mut BaseDocument, shadow_root_id: NodeId) {
++    let Some(host_id) = doc.nodes[shadow_root_id]
++        .shadow_root_data()
++        .map(|data| data.host)
++    else {
++        return;
++    };
++    let host = &mut doc.nodes[host_id];
++    host.insert_damage(ALL_DAMAGE);
++    host.mark_ancestors_dirty();
++}
++
+ #[derive(Debug, Clone)]
+ pub enum AppendTextErr {
+     /// The node is not a text node
+@@ -916,6 +937,9 @@ impl DocumentMutator<'_> {
+                 node.set_layout_parent_id(None);
+             }
+             self.mutations_occurred |= node_is_in_document;
++            // A shadow root stores no damage, so a removal from a shadow tree has
++            // to damage the host, which owns the shadow root's box and paint list.
++            damage_shadow_host_of(&mut *self.doc, parent_id);
+             let parent = &mut self.doc.nodes[parent_id];
+             parent.insert_damage(ALL_DAMAGE);
+             let index = parent.index_of_child(node_id).unwrap_or(0);
+@@ -961,6 +985,7 @@ impl DocumentMutator<'_> {
+
+         // Update child_idx values
+         if let Some(parent_id) = node.as_ref().and_then(|node| node.parent_id()) {
++            damage_shadow_host_of(&mut *self.doc, parent_id);
+             let parent = &mut self.doc.nodes[parent_id];
+             parent.insert_damage(ALL_DAMAGE);
+             let parent_is_in_doc = parent.flags.is_in_document();
+@@ -991,8 +1016,12 @@ impl DocumentMutator<'_> {
+             self.doc.invalidate_relative_selectors_for_removal(child_id);
+         }
+
++        let parent_is_in_doc = self.doc.nodes[node_id].flags.is_in_document();
++
++        // A shadow root stores no damage, so clearing its children has to damage
++        // the host, which owns the shadow root's box and paint list.
++        damage_shadow_host_of(&mut *self.doc, node_id);
+         let parent = &mut self.doc.nodes[node_id];
+-        let parent_is_in_doc = parent.flags.is_in_document();
+         let children = parent.take_children();
+         self.mutations_occurred |= parent_is_in_doc && !children.is_empty();
+
+@@ -1284,6 +1313,7 @@ impl DocumentMutator<'_> {
+                 self.doc.nodes[child_id].set_layout_parent_id(None);
+             }
+
++            damage_shadow_host_of(&mut *self.doc, old_parent_id);
+             let old_parent = &mut self.doc.nodes[old_parent_id];
+             old_parent.insert_damage(ALL_DAMAGE);
+             let index = old_parent.index_of_child(child_id).unwrap_or(0);
+diff --git a/src/node/node.rs b/src/node/node.rs
+index cbc7911..65ba93b 100644
+--- a/src/node/node.rs
++++ b/src/node/node.rs
+@@ -3170,21 +3170,31 @@ impl Node {
+         use style::computed_values::pointer_events::T as PointerEvents;
+         use style::computed_values::visibility::T as Visibility;
+
+-        // Don't hit on visbility:hidden elements
+-        if let Some(style) = self.primary_styles() {
+-            if matches!(
++        // Don't hit on visibility:hidden or display:none elements: neither can
++        // be a hit target, and `display: none` keeps a zero-size box at its
++        // parent's origin that would otherwise match the inclusive bounds test
++        // (a trailing <script>, <style>, or <head>).
++        let hidden_or_display_none = self.primary_styles().is_some_and(|style| {
++            matches!(
+                 style.clone_visibility(),
+                 Visibility::Hidden | Visibility::Collapse
+-            ) {
+-                return None;
+-            }
++            ) || style.clone_display().is_none()
++        });
++        if hidden_or_display_none {
++            return None;
+         }
+
+         // pointer-events:none makes this element transparent to hits, but its
+         // descendants are still tested (one may restore pointer-events:auto).
+-        let pointer_events_none = self
+-            .primary_styles()
+-            .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None);
++        // `display: contents` generates no box of its own, so the element itself
++        // can never be the hit target even when its (flattened) children are.
++        let (pointer_events_none, display_contents) =
++            self.primary_styles().map_or((false, false), |style| {
++                (
++                    style.clone_pointer_events() == PointerEvents::None,
++                    style.clone_display().is_contents(),
++                )
++            });
+
+         let mut local_x = x - self.final_layout().location.x;
+         let mut local_y = y - self.final_layout().location.y;
+@@ -3439,7 +3449,7 @@ impl Node {
+         }
+
+         // Self (this node)
+-        if matches_self && !pointer_events_none {
++        if matches_self && !pointer_events_none && !display_contents {
+             return Some(HitResult {
+                 node_id: self.id(),
+                 x: x - content_box_offset.x,

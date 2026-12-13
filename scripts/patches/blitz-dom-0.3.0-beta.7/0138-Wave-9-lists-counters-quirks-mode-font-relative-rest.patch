@@ -1,0 +1,2690 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 26 Nov 2026 20:59:19 +0000
+Subject: [PATCH] Wave 9 lists/counters, quirks mode, font-relative restyle,
+ SVG attrs, and inline CB
+
+---
+ src/document.rs                   | 141 ++++-
+ src/layout/counters.rs            | 904 +++++++++++++++++++++++++++---
+ src/layout/inline/layout.rs       | 310 +++++++++-
+ src/layout/list.rs                | 274 +++++++--
+ src/mutator.rs                    |  25 +
+ src/node/node.rs                  |  36 ++
+ src/node/serialize.rs             | 134 +++++
+ src/resolve.rs                    |  11 +
+ src/stylo/device.rs               |  13 +-
+ src/stylo/dom.rs                  |   2 +-
+ src/stylo/presentational_hints.rs |  89 +++
+ 11 files changed, 1782 insertions(+), 157 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index 366a337..70f05f6 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -597,6 +597,40 @@ fn record_used_request(
+     }
+ }
+
++#[cfg(feature = "svg")]
++thread_local! {
++    /// The document viewport in CSS pixels, published by the layout pass while
++    /// it serializes inline `<svg>` for usvg. The viewport lives on
++    /// [`BaseDocument`], which the serializer cannot reach through a [`Node`],
++    /// so the owning pass scopes it here.
++    static SVG_VIEWPORT: std::cell::Cell<Option<(f32, f32)>> =
++        const { std::cell::Cell::new(None) };
++}
++
++/// Runs `f` with `viewport` (CSS px) visible to [`svg_viewport`]. Restores the
++/// previous value afterwards so nested resolves and reentrant layout keep their
++/// own viewport.
++#[cfg(feature = "svg")]
++pub(crate) fn with_svg_viewport<R>(viewport: (f32, f32), f: impl FnOnce() -> R) -> R {
++    struct Restore(Option<(f32, f32)>);
++
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            SVG_VIEWPORT.with(|current| current.set(self.0));
++        }
++    }
++
++    let previous = SVG_VIEWPORT.with(|current| current.replace(Some(viewport)));
++    let _restore = Restore(previous);
++    f()
++}
++
++/// The viewport published by [`with_svg_viewport`], if any.
++#[cfg(feature = "svg")]
++pub(crate) fn svg_viewport() -> Option<(f32, f32)> {
++    SVG_VIEWPORT.with(|current| current.get())
++}
++
+ pub struct BaseDocument {
+     /// ID of the document
+     id: usize,
+@@ -682,6 +716,10 @@ pub struct BaseDocument {
+     // `pub` so the embedder can walk the stylist's PageRuleMap to
+     // extract @page descriptors (size and margins) for PDF page sizing.
+     pub stylist: Stylist,
++    /// The document's quirks mode, as classified by the HTML parser. Mirrored
++    /// onto the stylist, the [`Device`], and the root document node so selector
++    /// matching, `querySelector`, and the quirks-specific cascade all agree.
++    pub(crate) quirks_mode: QuirksMode,
+     pub(crate) animations: DocumentAnimationSet,
+     /// Stylo shared lock
+     pub(crate) guard: SharedRwLock,
+@@ -1051,8 +1089,17 @@ impl BaseDocument {
+
+         let viewport = config.viewport.unwrap_or_default();
+         let media_type = config.media_type.unwrap_or_else(MediaType::screen);
+-        let device = make_device(&viewport, media_type.clone(), font_ctx.clone());
+-        let stylist = Stylist::new(device, QuirksMode::NoQuirks);
++        // The HTML parser upgrades this to `Quirks`/`LimitedQuirks` when it
++        // classifies the doctype; a document that is never parsed as HTML stays
++        // in standards mode.
++        let quirks_mode = QuirksMode::NoQuirks;
++        let device = make_device(
++            &viewport,
++            media_type.clone(),
++            font_ctx.clone(),
++            quirks_mode,
++        );
++        let stylist = Stylist::new(device, quirks_mode);
+         let snapshots = SnapshotMap::new();
+         let guard = SharedRwLock::new();
+         let inline_rebuilt = Arc::<Mutex<Vec<NodeId>>>::default();
+@@ -1094,6 +1141,7 @@ impl BaseDocument {
+             nodes,
+             root_node_id: NodeId::default(),
+             stylist,
++            quirks_mode,
+             animations: DocumentAnimationSet::default(),
+             snapshots,
+             nodes_to_id,
+@@ -2845,7 +2893,9 @@ impl BaseDocument {
+                 cors_mode: Some(String::from("no-cors")),
+             }),
+             None,
+-            QuirksMode::NoQuirks,
++            // Quirks mode decides whether the parser accepts unitless lengths
++            // and hashless hex colours, so parse with the document's mode.
++            self.quirks_mode,
+             AllowImportRules::Yes,
+         );
+
+@@ -5034,6 +5084,7 @@ impl BaseDocument {
+         self.invalidate_inline_contexts();
+         #[cfg(feature = "svg")]
+         crate::util::clear_svg_tree_cache();
++        self.restyle_font_relative_units();
+         let svg_roots: Vec<NodeId> = self
+             .nodes
+             .iter()
+@@ -5055,6 +5106,65 @@ impl BaseDocument {
+         }
+     }
+
++    /// Recascade the elements (and `::before`/`::after` pseudo-elements) whose
++    /// computed values depend on font metrics, so `ch`/`ex`/`cap`/`ic`/`lh`/
++    /// `rlh` re-resolve against a newly loaded web font.
++    ///
++    /// The hint is stamped directly on each matching node instead of only on
++    /// the root: `display: none` subtrees are not traversed, and an element
++    /// whose own style is font-relative only inside a pseudo-element is not
++    /// matched by the ancestor-font hint.
++    pub(crate) fn restyle_font_relative_units(&mut self) {
++        let uses_font_relative_units = |node: &Node| {
++            node.primary_styles().is_some_and(|styles| {
++                styles
++                    .flags
++                    .contains(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS)
++            })
++        };
++
++        let mut restyle = Vec::new();
++        for (id, node) in self.nodes.iter() {
++            let own_uses = uses_font_relative_units(node);
++            let pseudo_uses = [node.before(), node.after()]
++                .into_iter()
++                .flatten()
++                .any(|pseudo| self.nodes.get(pseudo).is_some_and(uses_font_relative_units));
++            if own_uses || pseudo_uses {
++                restyle.push((id, pseudo_uses));
++            }
++        }
++
++        // `rch`/`rex`/`rcap`/`ric`/`rlh` read metrics the device caches for
++        // the root element. Refresh them before the recascade queries them.
++        {
++            let device = self.stylist.device();
++            if device.used_root_font_metrics() {
++                device.update_root_font_metrics();
++            }
++            if device.used_root_line_height() {
++                if let Some(root_style) = self.try_root_element().and_then(|root| root.primary_styles())
++                {
++                    let line_height = device
++                        .calc_line_height(root_style.get_font(), root_style.writing_mode, None)
++                        .0;
++                    device
++                        .set_root_line_height(root_style.effective_zoom.unzoom(line_height.px()));
++                }
++            }
++        }
++
++        for (id, pseudo_uses) in restyle {
++            let mut hint = RestyleHint::RESTYLE_IF_AFFECTED_BY_WM_OR_ANCESTOR_FONT;
++            if pseudo_uses {
++                // Re-match the element and its pseudo-elements so the pseudo's
++                // font-relative values are recomputed too.
++                hint |= RestyleHint::RESTYLE_SELF | RestyleHint::RESTYLE_PSEUDOS;
++            }
++            self.nodes[id].set_restyle_hint(hint);
++        }
++    }
++
+     /// Returns the current CSS media type used to evaluate `@media` rules.
+     pub fn media_type(&self) -> &MediaType {
+         &self.media_type
+@@ -5070,6 +5180,27 @@ impl BaseDocument {
+         self.queue_device_changes(DeviceChanges::MEDIA_TYPE);
+     }
+
++    /// The document's quirks mode.
++    pub fn quirks_mode(&self) -> QuirksMode {
++        self.quirks_mode
++    }
++
++    /// Records the quirks mode the HTML parser classified the document into.
++    ///
++    /// Mirrors it onto the root document node (read by the stylo `TDocument`
++    /// implementation and `querySelector`) and onto the [`Stylist`] (read by
++    /// selector matching and the quirks-specific cascade), and queues a device
++    /// rebuild so viewport-unit and media-query evaluation sees the new mode.
++    pub fn set_quirks_mode(&mut self, mode: QuirksMode) {
++        if self.quirks_mode == mode {
++            return;
++        }
++        self.quirks_mode = mode;
++        self.root_node_mut().set_document_quirks_mode(mode);
++        self.stylist.set_quirks_mode(mode);
++        self.queue_device_changes(DeviceChanges::QUIRKS_MODE);
++    }
++
+     pub fn viewport(&self) -> &Viewport {
+         &self.viewport
+     }
+@@ -5231,7 +5362,7 @@ impl BaseDocument {
+             return;
+         }
+
+-        let media_data = make_media_data(&self.viewport, self.media_type.clone());
++        let media_data = make_media_data(&self.viewport, self.media_type.clone(), self.quirks_mode);
+         let device = self.stylist.device_mut();
+         let old_viewport_size = device.au_viewport_size();
+         device.set_media_data(media_data);
+@@ -5250,7 +5381,7 @@ impl BaseDocument {
+         // Color-scheme changes affect values that are resolved at cascade time
+         // (`light-dark()`, system colors) without necessarily flipping any
+         // media query result, so conservatively recascade the whole tree.
+-        if changes.contains(DeviceChanges::COLOR_SCHEME) {
++        if changes.contains(DeviceChanges::COLOR_SCHEME | DeviceChanges::QUIRKS_MODE) {
+             if let Some(root_id) = self.try_root_element().map(|el| el.id()) {
+                 self.nodes[root_id].set_restyle_hint(RestyleHint::recascade_subtree());
+             }
+diff --git a/src/layout/counters.rs b/src/layout/counters.rs
+index ba4c1ce..fca9ea1 100644
+--- a/src/layout/counters.rs
++++ b/src/layout/counters.rs
+@@ -7,11 +7,22 @@
+
+ use std::collections::HashMap;
+
++use cssparser::{Parser, Token};
+ use markup5ever::local_name;
+ use blitz_traits::node_id::NodeId;
+ use style::Atom;
+-use style::counter_style::CounterStyle;
+-use style::values::computed::{Content, ContentItem};
++use style::counter_style::{
++    AdditiveSymbols, CounterBound, CounterRanges, CounterStyle, CounterStyleRule, Symbol, Symbols,
++    System, parse_counter_style_body, parse_counter_style_name_definition,
++};
++use style::parser::ParserContext;
++use style::properties::ComputedValues;
++use style::selector_parser::PseudoElement;
++use style::shared_lock::StylesheetGuards;
++use style::stylesheets::{CssRuleType, Origin};
++use style::stylist::RuleInclusion;
++use style::values::computed::{Content, ContentItem, Quotes};
++use style_traits::ParsingMode;
+ use stylo_taffy::CopyStyleGetters;
+
+ use crate::BaseDocument;
+@@ -26,6 +37,15 @@ pub struct CounterOutput {
+     pub before_text: HashMap<NodeId, String>,
+     /// element -> resolved ::after content text (non-trivial content only).
+     pub after_text: HashMap<NodeId, String>,
++    /// list-item element -> its ::marker `content` text. `Some(None)` is
++    /// `content: none` (suppress the marker); a missing entry means the
++    /// marker uses `list-style-type`.
++    pub marker_text: HashMap<NodeId, Option<String>>,
++    /// Author `@counter-style` rules, keyed by name. Stylo's Servo build
++    /// gates the at-rule behind `cfg!(feature = "gecko")`, so the document
++    /// stylesheet never records them; the counter pass parses them back out
++    /// of the inline `<style>` text and keeps them here for formatting.
++    pub author_counter_styles: HashMap<Atom, CounterStyleRule>,
+ }
+
+ /// One instantiated counter: CSS2.2 scope = the creating element, its
+@@ -35,6 +55,12 @@ struct Scope {
+     owner_depth: usize,
+     /// list-item scopes created by <ol reversed> count downwards.
+     reversed: bool,
++    /// Created inside an ancestor's scope for the same name. CSS Lists 3
++    /// scopes that counter to the creating element's subtree alone: the
++    /// following siblings resume the ancestor's counter. A sibling-scoped
++    /// counter (no ancestor in scope, or a reversed() scope) instead survives
++    /// to following siblings.
++    subtree: bool,
+ }
+
+ #[derive(Default)]
+@@ -42,7 +68,7 @@ struct CounterState {
+     stacks: HashMap<Atom, Vec<Scope>>,
+     /// Live scopes in creation order. DFS pops every deeper scope before
+     /// creating a new one, so owner depths are non-decreasing toward the
+-    /// top: pop_deeper_than only ever peels entries off this stack's end
++    /// top: pop_after_element only ever peels entries off this stack's end
+     /// (O(1) amortized, instead of scanning every counter name per element).
+     order: Vec<(Atom, usize)>,
+     /// Shared reversed-prescan budget for the whole pass.
+@@ -52,22 +78,35 @@ struct CounterState {
+ impl CounterState {
+     // Sibling counter-reset shadows the previous sibling's scope instead
+     // of nesting inside it (both were created at the same tree depth).
++    // With an ancestor's scope already live, CSS Lists 3 creates a nested
++    // scope for the element's subtree only; pop_after_element removes it
++    // when the element closes. A reversed() counter is the exception: its
++    // auto-start was prescanned over the sibling-inclusive scope, so it has
++    // to stay sibling-scoped for that value to mean anything.
+     fn create(&mut self, name: &Atom, value: i32, depth: usize, reversed: bool) {
+         let stack = self.stacks.entry(name.clone()).or_default();
+-        if let Some(top) = stack.last_mut() {
+-            if top.owner_depth == depth {
++        let subtree = match stack.last_mut() {
++            Some(top) if top.owner_depth == depth => {
+                 top.value = value;
+                 top.reversed = reversed;
+                 return;
+             }
+-        }
++            // CSS Lists 3 §4.2: a counter created by counter-reset on an element
++            // always scopes to the element, its descendants, and its following
++            // siblings, even when an ancestor has a counter of the same name
++            // (WPT counter-001..003, counters-scope-001..004). Only
++            // pseudo-elements (create_pseudo) use subtree-only scopes.
++            Some(_) => false,
++            None => false,
++        };
+         stack.push(Scope {
+             value,
+             owner_depth: depth,
+             reversed,
++            subtree,
+         });
+         // Depth-0 scopes (the root element's own, and the implicit-root
+-        // ones set/increment create) never pop: pop_deeper_than(d) only
++        // ones set/increment create) never pop: pop_after_element(d) only
+         // peels owner_depth > d and d is never negative. Keeping them off
+         // the order stack preserves its non-decreasing-depth invariant:
+         // an implicit-root entry pushed mid-subtree would otherwise sit on
+@@ -78,17 +117,18 @@ impl CounterState {
+     }
+
+     // counter-set / counter-increment target the innermost scope. A
+-    // missing scope creates one at the root: browsers keep implicitly
+-    // created counters visible to everything that follows in flat-tree
+-    // order (WPT counter-slot-order pins 1,2,3 across slot boundaries).
+-    fn set(&mut self, name: &Atom, value: i32, _depth: usize) {
++    // missing scope creates one at the creating element's depth: browsers
++    // keep implicitly created counters visible to following siblings in
++    // flat-tree order (WPT counter-slot-order pins 1,2,3 across slot
++    // boundaries) but not to the parent's following siblings.
++    fn set(&mut self, name: &Atom, value: i32, depth: usize) {
+         match self.stacks.get_mut(name).and_then(|s| s.last_mut()) {
+             Some(top) => top.value = value,
+-            None => self.create(name, value, 0, false),
++            None => self.create(name, value, depth, false),
+         }
+     }
+
+-    fn increment(&mut self, name: &Atom, by: i32, _depth: usize) {
++    fn increment(&mut self, name: &Atom, by: i32, depth: usize) {
+         match self.stacks.get_mut(name).and_then(|s| s.last_mut()) {
+             // An increment that overflows i32 leaves the counter unchanged
+             // (css-lists counter-reset-increment-overflow WPT); saturating
+@@ -98,7 +138,7 @@ impl CounterState {
+                     top.value = next;
+                 }
+             }
+-            None => self.create(name, by, 0, false),
++            None => self.create(name, by, depth, false),
+         }
+     }
+
+@@ -117,17 +157,42 @@ impl CounterState {
+             .unwrap_or_default()
+     }
+
+-    fn pop_deeper_than(&mut self, depth: usize) {
+-        while self
+-            .order
+-            .last()
+-            .is_some_and(|(_, owner_depth)| *owner_depth > depth)
+-        {
+-            let (name, _) = self.order.pop().unwrap();
++    /// Pop the scopes a closed element owns: every descendant scope, plus a
++    /// subtree scope the element itself created. Sibling-scoped counters at
++    /// `depth` stay live for the element's following siblings.
++    fn pop_after_element(&mut self, depth: usize) {
++        while let Some((name, owner_depth)) = self.order.last() {
++            if *owner_depth <= depth {
++                break;
++            }
++            let name = name.clone();
++            self.order.pop();
+             if let Some(stack) = self.stacks.get_mut(&name) {
+                 stack.pop();
+             }
+         }
++        // A subtree scope created by this element may sit below sibling
++        // scopes at the same depth; remove only the subtree entries.
++        let mut i = self.order.len();
++        while i > 0 {
++            i -= 1;
++            let (name, owner_depth) = &self.order[i];
++            if *owner_depth != depth {
++                break;
++            }
++            let is_subtree = self
++                .stacks
++                .get(name)
++                .and_then(|s| s.last())
++                .is_some_and(|s| s.subtree);
++            if is_subtree {
++                let name = name.clone();
++                self.order.remove(i);
++                if let Some(stack) = self.stacks.get_mut(&name) {
++                    stack.pop();
++                }
++            }
++        }
+     }
+ }
+
+@@ -152,6 +217,32 @@ pub fn format_counter(value: i32, style: &CounterStyle) -> String {
+     }
+ }
+
++/// The quote pairs a pseudo's `quotes` value resolves to: `auto` uses the
++/// CSS Content 3 default pairs, and `none` parses as an empty list.
++fn quote_pairs(style: &ComputedValues) -> Vec<(String, String)> {
++    match style.clone_quotes() {
++        Quotes::Auto => vec![
++            ("\u{201C}".to_string(), "\u{201D}".to_string()),
++            ("\u{2018}".to_string(), "\u{2019}".to_string()),
++        ],
++        Quotes::QuoteList(list) => list
++            .0
++            .iter()
++            .map(|pair| (pair.opening.to_string(), pair.closing.to_string()))
++            .collect(),
++    }
++}
++
++/// Append the opening or closing quote at `depth`. Past the end of the list
++/// the last pair repeats (css-content-3 §4), and an empty list renders
++/// nothing.
++fn push_quote(text: &mut String, quotes: &[(String, String)], depth: usize, closing: bool) {
++    let Some(pair) = quotes.get(depth.min(quotes.len().saturating_sub(1))) else {
++        return;
++    };
++    text.push_str(if closing { &pair.1 } else { &pair.0 });
++}
++
+ fn format_named(value: i32, name: &str) -> String {
+     match name {
+         "decimal" => value.to_string(),
+@@ -166,6 +257,12 @@ fn format_named(value: i32, name: &str) -> String {
+         "upper-alpha" | "upper-latin" => alpha(value, true),
+         "lower-roman" => roman(value, false),
+         "upper-roman" => roman(value, true),
++        "lower-greek" => alphabetic(value, &LOWER_GREEK),
++        // CSS Counter Styles 3 §6 predefined additive systems. Out-of-range
++        // values fall back to decimal, per the styles' `range` descriptors.
++        "armenian" | "upper-armenian" => additive(value, &ARMENIAN, 1, 9999),
++        "lower-armenian" => additive(value, &LOWER_ARMENIAN, 1, 9999),
++        "georgian" => additive(value, &GEORGIAN, 1, 19999),
+         "disc" => "•".to_string(),
+         "circle" => "◦".to_string(),
+         "square" => "▪".to_string(),
+@@ -176,6 +273,168 @@ fn format_named(value: i32, name: &str) -> String {
+     }
+ }
+
++/// The CSS `lower-greek` alphabetic system: the 24 Greek minuscules.
++const LOWER_GREEK: [&str; 24] = [
++    "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ", "ν", "ξ", "ο", "π", "ρ", "σ", "τ",
++    "υ", "φ", "χ", "ψ", "ω",
++];
++
++/// `upper-armenian` additive symbols, largest weight first.
++const ARMENIAN: [(i32, &str); 36] = [
++    (9000, "Ք"),
++    (8000, "Փ"),
++    (7000, "Ւ"),
++    (6000, "Ց"),
++    (5000, "Ր"),
++    (4000, "Տ"),
++    (3000, "Վ"),
++    (2000, "Ս"),
++    (1000, "Ռ"),
++    (900, "Ջ"),
++    (800, "Պ"),
++    (700, "Չ"),
++    (600, "Ո"),
++    (500, "Շ"),
++    (400, "Ն"),
++    (300, "Յ"),
++    (200, "Մ"),
++    (100, "Ճ"),
++    (90, "Ղ"),
++    (80, "Ձ"),
++    (70, "Հ"),
++    (60, "Կ"),
++    (50, "Ծ"),
++    (40, "Խ"),
++    (30, "Լ"),
++    (20, "Ի"),
++    (10, "Ժ"),
++    (9, "Թ"),
++    (8, "Ը"),
++    (7, "Է"),
++    (6, "Զ"),
++    (5, "Ե"),
++    (4, "Դ"),
++    (3, "Գ"),
++    (2, "Բ"),
++    (1, "Ա"),
++];
++
++/// `lower-armenian` additive symbols, largest weight first.
++const LOWER_ARMENIAN: [(i32, &str); 36] = [
++    (9000, "ք"),
++    (8000, "փ"),
++    (7000, "ւ"),
++    (6000, "ց"),
++    (5000, "ր"),
++    (4000, "տ"),
++    (3000, "վ"),
++    (2000, "ս"),
++    (1000, "ռ"),
++    (900, "ջ"),
++    (800, "պ"),
++    (700, "չ"),
++    (600, "ո"),
++    (500, "շ"),
++    (400, "ն"),
++    (300, "յ"),
++    (200, "մ"),
++    (100, "ճ"),
++    (90, "ղ"),
++    (80, "ձ"),
++    (70, "հ"),
++    (60, "կ"),
++    (50, "ծ"),
++    (40, "խ"),
++    (30, "լ"),
++    (20, "ի"),
++    (10, "ժ"),
++    (9, "թ"),
++    (8, "ը"),
++    (7, "է"),
++    (6, "զ"),
++    (5, "ե"),
++    (4, "դ"),
++    (3, "գ"),
++    (2, "բ"),
++    (1, "ա"),
++];
++
++/// `georgian` additive symbols, largest weight first (1..19999).
++const GEORGIAN: [(i32, &str); 37] = [
++    (10000, "ჵ"),
++    (9000, "ჰ"),
++    (8000, "ჯ"),
++    (7000, "ჴ"),
++    (6000, "ხ"),
++    (5000, "ჭ"),
++    (4000, "წ"),
++    (3000, "ძ"),
++    (2000, "ც"),
++    (1000, "ჩ"),
++    (900, "შ"),
++    (800, "ყ"),
++    (700, "ღ"),
++    (600, "ქ"),
++    (500, "ფ"),
++    (400, "ჳ"),
++    (300, "ტ"),
++    (200, "ს"),
++    (100, "რ"),
++    (90, "ჟ"),
++    (80, "პ"),
++    (70, "ო"),
++    (60, "ჲ"),
++    (50, "ნ"),
++    (40, "მ"),
++    (30, "ლ"),
++    (20, "კ"),
++    (10, "ი"),
++    (9, "თ"),
++    (8, "ჱ"),
++    (7, "ზ"),
++    (6, "ვ"),
++    (5, "ე"),
++    (4, "დ"),
++    (3, "გ"),
++    (2, "ბ"),
++    (1, "ა"),
++];
++
++/// Additive counter system: greedily consume the largest symbol weights.
++/// Values outside `min..=max` fall back to decimal.
++fn additive(value: i32, symbols: &[(i32, &str)], min: i32, max: i32) -> String {
++    if !(min..=max).contains(&value) {
++        return value.to_string();
++    }
++    let mut remaining = value;
++    let mut out = String::new();
++    for &(weight, symbol) in symbols {
++        while remaining >= weight {
++            out.push_str(symbol);
++            remaining -= weight;
++        }
++    }
++    out
++}
++
++/// Alphabetic counter system: bijective base-N using `symbols`. Values
++/// below 1 fall back to decimal.
++fn alphabetic(value: i32, symbols: &[&str]) -> String {
++    if value < 1 || symbols.is_empty() {
++        return value.to_string();
++    }
++    let base = symbols.len() as i64;
++    let mut v = value as i64;
++    let mut out = Vec::new();
++    while v > 0 {
++        v -= 1;
++        out.push(symbols[(v % base) as usize]);
++        v /= base;
++    }
++    out.reverse();
++    out.concat()
++}
++
+ fn alpha(value: i32, upper: bool) -> String {
+     if value < 1 {
+         return value.to_string();
+@@ -197,9 +456,19 @@ fn roman(value: i32, upper: bool) -> String {
+         return value.to_string();
+     }
+     const M: [(i32, &str); 13] = [
+-        (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"),
+-        (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"),
+-        (5, "v"), (4, "iv"), (1, "i"),
++        (1000, "m"),
++        (900, "cm"),
++        (500, "d"),
++        (400, "cd"),
++        (100, "c"),
++        (90, "xc"),
++        (50, "l"),
++        (40, "xl"),
++        (10, "x"),
++        (9, "ix"),
++        (5, "v"),
++        (4, "iv"),
++        (1, "i"),
+     ];
+     let mut v = value;
+     let mut out = String::new();
+@@ -209,7 +478,11 @@ fn roman(value: i32, upper: bool) -> String {
+             v -= n;
+         }
+     }
+-    if upper { out.to_uppercase() } else { out }
++    if upper {
++        out.to_uppercase()
++    } else {
++        out
++    }
+ }
+
+ /// Accumulator for the reversed() auto-start rule: `start = X − S`, where
+@@ -295,7 +568,13 @@ impl BaseDocument {
+         // `display: list-item` guard inside scan_element_decls keeps <ol>,
+         // <ul> and <menu> unchanged.
+         self.scan_element_decls(origin, name, is_list_item, &mut scan, true);
+-        self.scan_children(self.nodes[origin].flat_children().to_vec(), name, is_list_item, &mut scan, budget);
++        self.scan_children(
++            self.nodes[origin].flat_children().to_vec(),
++            name,
++            is_list_item,
++            &mut scan,
++            budget,
++        );
+         // A CSS reversed() scope extends to the origin's following
+         // siblings; the HTML-implied list scope is subtree-only.
+         if !subtree_only {
+@@ -318,16 +597,24 @@ impl BaseDocument {
+     // nested scope, not the outer one).
+     fn resets_name(&self, node_id: NodeId, name: &Atom, is_list_item: bool) -> bool {
+         let node = &self.nodes[node_id];
+-        let Some(el) = node.element_data() else { return false };
+-        let Some(styles) = node.primary_styles() else { return false };
+-        if styles
+-            .get_counters()
+-            .counter_reset
+-            .iter()
+-            .any(|p| p.name.0 == *name)
+-        {
++        let Some(el) = node.element_data() else {
++            return false;
++        };
++        let Some(styles) = node.primary_styles() else {
++            return false;
++        };
++        let resets = &styles.get_counters().counter_reset;
++        if resets.iter().any(|p| p.name.0 == *name) {
+             return true;
+         }
++        // An author `counter-reset` replaces the UA sheet's
++        // `ol, ul, menu { counter-reset: list-item }`; a list container
++        // that resets something else no longer instantiates a list-item
++        // scope (WPT li-value-reversed-006d: `ol.no-counter` must not
++        // shadow the reversed scope it sits in).
++        if !resets.is_empty() {
++            return false;
++        }
+         is_list_item
+             && matches!(
+                 el.name.local,
+@@ -335,9 +622,39 @@ impl BaseDocument {
+             )
+     }
+
++    /// True when the element's inline `style` attribute declares
++    /// `counter-reset` for `name`. Stylo's computed value cannot say whether
++    /// a reset came from the author or from the UA sheet's
++    /// `ol, ul, menu { counter-reset: list-item }`, so the inline declaration
++    /// is what distinguishes `<ol reversed style="counter-reset: list-item">`
++    /// (author reset wins over the reversed attribute) from a plain
++    /// `<ol reversed>` (WPT li-value-reversed-024).
++    fn inline_resets_counter(&self, node_id: NodeId, name: &Atom) -> bool {
++        use style::properties::PropertyDeclaration;
++        let Some(el) = self.nodes[node_id].element_data() else {
++            return false;
++        };
++        let Some(block) = el.style_attribute() else {
++            return false;
++        };
++        let guard = self.guard.read();
++        block.read_with(&guard).declarations().iter().any(|decl| {
++            matches!(
++                decl,
++                PropertyDeclaration::CounterReset(value)
++                    if value.iter().any(|pair| pair.name.0 == *name)
++            )
++        })
++    }
++
+     fn scan_pseudo_decls(&self, node_id: NodeId, idx: usize, name: &Atom, scan: &mut ReversedScan) {
+-        let style_data = self.nodes[node_id].try_stylo_element_data().and_then(|s| s.get());
+-        let Some(pseudo) = style_data.as_ref().and_then(|d| d.styles.pseudos.as_array()[idx].clone()) else {
++        let style_data = self.nodes[node_id]
++            .try_stylo_element_data()
++            .and_then(|s| s.get());
++        let Some(pseudo) = style_data
++            .as_ref()
++            .and_then(|d| d.styles.pseudos.as_array()[idx].clone())
++        else {
+             return;
+         };
+         let pc = pseudo.get_counters();
+@@ -346,7 +663,12 @@ impl BaseDocument {
+                 scan.increment(pair.value);
+             }
+         }
+-        if let Some(v) = pc.counter_set.iter().find(|p| p.name.0 == *name).map(|p| p.value) {
++        if let Some(v) = pc
++            .counter_set
++            .iter()
++            .find(|p| p.name.0 == *name)
++            .map(|p| p.value)
++        {
+             scan.set(v, true);
+         }
+     }
+@@ -360,8 +682,12 @@ impl BaseDocument {
+         implicit: bool,
+     ) {
+         let node = &self.nodes[node_id];
+-        let Some(el) = node.element_data() else { return };
+-        let Some(styles) = node.primary_styles() else { return };
++        let Some(el) = node.element_data() else {
++            return;
++        };
++        let Some(styles) = node.primary_styles() else {
++            return;
++        };
+         let counters_style = styles.get_counters();
+         let mut mentioned = false;
+         let mut incremented = false;
+@@ -434,12 +760,20 @@ impl BaseDocument {
+         if node.element_data().is_none() {
+             return;
+         }
+-        let Some(styles) = node.primary_styles() else { return };
++        let Some(styles) = node.primary_styles() else {
++            return;
++        };
+         if styles.clone_display().is_none() {
+             return;
+         }
+         self.scan_element_decls(node_id, name, is_list_item, scan, true);
+-        self.scan_children(self.nodes[node_id].flat_children().to_vec(), name, is_list_item, scan, budget);
++        self.scan_children(
++            self.nodes[node_id].flat_children().to_vec(),
++            name,
++            is_list_item,
++            scan,
++            budget,
++        );
+         self.scan_pseudo_decls(node_id, 0, name, scan);
+     }
+
+@@ -462,6 +796,8 @@ impl BaseDocument {
+                 if !self.counters.list_item_values.is_empty()
+                     || !self.counters.before_text.is_empty()
+                     || !self.counters.after_text.is_empty()
++                    || !self.counters.marker_text.is_empty()
++                    || !self.counters.author_counter_styles.is_empty()
+                 {
+                     self.counters = CounterOutput::default();
+                 }
+@@ -478,10 +814,17 @@ impl BaseDocument {
+         }
+         self.counters_built_once = true;
+
++        // Formatting during the pass reads `self.counters`, so publish the
++        // author styles before walking and move them into the new output
++        // afterwards.
++        let author_styles = self.parse_inline_counter_styles();
++        self.counters.author_counter_styles = author_styles;
++
+         let mut out = CounterOutput::default();
+         let mut state = CounterState::default();
+         let root = self.root_element().id();
+         self.resolve_counters_for(root, 0, &mut state, &mut out);
++        out.author_counter_styles = std::mem::take(&mut self.counters.author_counter_styles);
+         self.damage_moved_counters(&out);
+         self.counters = out;
+     }
+@@ -531,6 +874,23 @@ impl BaseDocument {
+             dirty.extend(self.nodes.get(id).and_then(|node| node.parent_id()));
+         }
+
++        // Marker content is likewise stamped on the list item by its parent's
++        // collect_list_item_children pass.
++        let markers = new
++            .marker_text
++            .iter()
++            .filter(|(id, text)| old.marker_text.get(id) != Some(*text))
++            .map(|(&id, _)| id)
++            .chain(
++                old.marker_text
++                    .keys()
++                    .filter(|id| !new.marker_text.contains_key(id))
++                    .copied(),
++            );
++        for id in markers {
++            dirty.extend(self.nodes.get(id).and_then(|node| node.parent_id()));
++        }
++
+         dirty.retain(|&id| self.nodes.get(id).is_some());
+         for &id in &dirty {
+             self.nodes[id].insert_damage(CONSTRUCT_BOX);
+@@ -585,8 +945,7 @@ impl BaseDocument {
+                         match &pc.content {
+                             Content::Items(item_data) => {
+                                 let items = &item_data.items[0..item_data.alt_start];
+-                                !(items.len() == 1
+-                                    && matches!(items[0], ContentItem::String(_)))
++                                !(items.len() == 1 && matches!(items[0], ContentItem::String(_)))
+                             }
+                             _ => false,
+                         }
+@@ -608,8 +967,12 @@ impl BaseDocument {
+         out: &mut CounterOutput,
+     ) {
+         let node = &self.nodes[node_id];
+-        let Some(el) = node.element_data() else { return };
+-        let Some(styles) = node.primary_styles() else { return };
++        let Some(el) = node.element_data() else {
++            return;
++        };
++        let Some(styles) = node.primary_styles() else {
++            return;
++        };
+         let display = styles.clone_display();
+         if display.is_none() {
+             return;
+@@ -640,14 +1003,36 @@ impl BaseDocument {
+         // plain `ol { counter-reset: list-item }` (which would otherwise
+         // clobber the reversed()/start semantics the attributes carry).
+
+-        // An author reset (reversed() or a non-zero value) must win over
+-        // the attributes, so those skip the HTML-implied branch entirely.
++        // An author reset (reversed() or a non-zero value, or an inline
++        // `counter-reset: list-item`) must win over the attributes, so those
++        // skip the HTML-implied branch entirely. A list container whose
++        // author `counter-reset` replaced the UA list-item reset (for
++        // example `ol.no-counter { counter-reset: blah }`) has no list-item
++        // reset to override, so it skips the branch too.
++        //
++        // The UA sheet's `ol, ul, menu { counter-reset: list-item }` is not
++        // visible here: Stylo parses the UA sheet before this document turns
++        // on `layout.unimplemented`, so `counter-reset` (a pref-gated
++        // property) is dropped from it. Detect the author replacement
++        // instead: any non-empty reset that omits list-item means the
++        // author's declaration replaced the UA rule.
++        let resets_list_item = counters_style
++            .counter_reset
++            .iter()
++            .any(|p| p.name.0 == list_item_name);
+         let author_list_item_reset = counters_style
+             .counter_reset
+             .iter()
+-            .any(|p| p.name.0 == list_item_name && (p.is_reversed || p.value != 0));
++            .any(|p| p.name.0 == list_item_name && (p.is_reversed || p.value != 0))
++            || self.inline_resets_counter(node_id, &list_item_name);
++        let author_replaced_list_item =
++            !counters_style.counter_reset.is_empty() && !resets_list_item;
+         if !author_list_item_reset
+-            && matches!(*tag, local_name!("ol") | local_name!("ul") | local_name!("menu") | local_name!("dir"))
++            && !author_replaced_list_item
++            && matches!(
++                *tag,
++                local_name!("ol") | local_name!("ul") | local_name!("menu") | local_name!("dir")
++            )
+         {
+             let (start, reversed) = if *tag == local_name!("ol") {
+                 (
+@@ -664,9 +1049,13 @@ impl BaseDocument {
+                 (true, Some(s)) => s.saturating_add(1),
+                 // Auto start: chosen so the last increment lands on its own
+                 // magnitude (css-lists §instantiating-counters).
+-                (true, None) => {
+-                    self.reversed_auto_start(node_id, &list_item_name, true, false, &mut state.prescan_budget)
+-                }
++                (true, None) => self.reversed_auto_start(
++                    node_id,
++                    &list_item_name,
++                    true,
++                    false,
++                    &mut state.prescan_budget,
++                ),
+             };
+             state.create(&list_item_name, value, depth, reversed);
+         }
+@@ -697,18 +1086,33 @@ impl BaseDocument {
+         for pair in counters_style.counter_set.iter() {
+             state.set(&pair.name.0, pair.value, depth);
+         }
++        // A `display: contents` box (including the UA sheet's `slot`) generates
++        // no box of its own, so its children and pseudo-elements are its
++        // box-tree siblings: the counter scope must not gain a level there
++        // (WPT counter-order-display-contents, counter-slot-order).
++        let child_depth = if display.is_contents() {
++            depth
++        } else {
++            depth + 1
++        };
+         if display.is_list_item() {
+             out.list_item_values
+                 .insert(node_id, state.value(&list_item_name));
++            // The marker is the list item's first child. Resolve its
++            // `content` here, where the counter state already includes this
++            // element's increment, so `counter()`/`counters()` in ::marker
++            // see the same values as the marker box.
++            if let Some(marker) = self.resolve_marker_content(node_id, state, child_depth) {
++                out.marker_text.insert(node_id, marker);
++            }
+         }
+
+         // Pseudo-element styles: note the array really is [after, before]
+         // (see flush_pseudo_elements); resolve ::before now, ::after later.
+         let style_data = node.try_stylo_element_data().and_then(|s| s.get());
+-        let pseudos = style_data
+-            .map(|d| d.styles.pseudos.as_array().clone());
++        let pseudos = style_data.map(|d| d.styles.pseudos.as_array().clone());
+         if let Some(before) = pseudos.as_ref().and_then(|p| p[1].as_ref()) {
+-            if let Some(text) = self.resolve_content(before, state, depth) {
++            if let Some(text) = self.resolve_content(before, state, child_depth) {
+                 out.before_text.insert(node_id, text);
+             }
+         }
+@@ -716,26 +1120,66 @@ impl BaseDocument {
+         // Flat-tree children: slot assignment and shadow roots reorder
+         // content, and counters follow the rendered (flat) order.
+         for child in self.nodes[node_id].flat_children() {
+-            self.resolve_counters_for(child, depth + 1, state, out);
++            self.resolve_counters_for(child, child_depth, state, out);
+         }
+
+         // ::after sees scopes created by the element's children (it is
+         // their following sibling), so resolve before popping them.
+         if let Some(after) = pseudos.as_ref().and_then(|p| p[0].as_ref()) {
+-            if let Some(text) = self.resolve_content(after, state, depth) {
++            if let Some(text) = self.resolve_content(after, state, child_depth) {
+                 out.after_text.insert(node_id, text);
+             }
+         }
+-        state.pop_deeper_than(depth);
++        state.pop_after_element(depth);
++    }
++
++    /// The `::marker` content of a list item, resolved against the counter
++    /// state at the item. `None` means the pseudo has no `content`
++    /// declaration (the marker uses `list-style-type`); `Some(None)` means
++    /// `content: none` (no marker); `Some(Some(text))` is the marker text.
++    fn resolve_marker_content(
++        &self,
++        node_id: NodeId,
++        state: &mut CounterState,
++        depth: usize,
++    ) -> Option<Option<String>> {
++        let node = &self.nodes[node_id];
++        let primary = node.primary_styles()?;
++        let guard = self.guard.read();
++        let guards = StylesheetGuards::same(&guard);
++        let style = self.stylist.lazily_compute_pseudo_element_style(
++            &guards,
++            node,
++            &PseudoElement::Marker,
++            RuleInclusion::All,
++            &primary,
++            false,
++            None,
++        )?;
++        match &style.get_counters().content {
++            Content::Normal => None,
++            Content::None => Some(None),
++            Content::Items(_) => Some(self.resolve_pseudo_items(&style, state, depth, true)),
++        }
+     }
+
+     /// Stringify a pseudo's `content` when it needs counter/attr resolution.
+     /// Plain single-string content returns None (existing path handles it).
+     fn resolve_content(
+         &self,
+-        pseudo_style: &style::properties::ComputedValues,
++        pseudo_style: &ComputedValues,
+         state: &mut CounterState,
+         depth: usize,
++    ) -> Option<String> {
++        self.resolve_pseudo_items(pseudo_style, state, depth, false)
++    }
++
++    fn resolve_pseudo_items(
++        &self,
++        pseudo_style: &ComputedValues,
++        state: &mut CounterState,
++        depth: usize,
++        keep_trivial: bool,
+     ) -> Option<String> {
+         let Content::Items(item_data) = &pseudo_style.get_counters().content else {
+             return None;
+@@ -743,51 +1187,341 @@ impl BaseDocument {
+         // A content-bearing pseudo generates a box, so its own counter
+         // properties apply even when the content is a plain literal
+         // (`::before { content: '•'; counter-increment: foo }` must still
+-        // increment). Element order again: reset → increment → set.
++        // increment). Element order again: reset → increment → set. Scopes
++        // created at `depth` (the element's `child_depth`) stay live for the
++        // element's children and `::after`, then pop at `pop_after_element`
++        // (CSS Lists 3 §4.2).
+         let pc = pseudo_style.get_counters();
+         for pair in pc.counter_reset.iter() {
+-            state.create(&pair.name.0, pair.value, depth + 1, pair.is_reversed);
++            state.create(&pair.name.0, pair.value, depth, pair.is_reversed);
+         }
+         for pair in pc.counter_increment.iter() {
+-            state.increment(&pair.name.0, pair.value, depth + 1);
++            state.increment(&pair.name.0, pair.value, depth);
+         }
+         for pair in pc.counter_set.iter() {
+-            state.set(&pair.name.0, pair.value, depth + 1);
++            state.set(&pair.name.0, pair.value, depth);
+         }
+
+         let items = &item_data.items[0..item_data.alt_start];
+         let trivial = items.len() == 1 && matches!(items[0], ContentItem::String(_));
+-        if trivial {
+-            return None;
++        let text = if trivial && !keep_trivial {
++            None
++        } else {
++            let quotes = quote_pairs(pseudo_style);
++            // Quote nesting is local to this pseudo's content: a pseudo is a
++            // leaf, so its open/close quotes never continue an ancestor's.
++            let mut quote_depth = 0usize;
++            let mut text = String::new();
++            for item in items {
++                match item {
++                    ContentItem::String(s) => text.push_str(s),
++                    ContentItem::Counter(name, style) => {
++                        text.push_str(&self.format_counter_style(state.value(&name.0), style));
++                    }
++                    ContentItem::Counters(name, sep, style) => {
++                        let vals = state.all_values(&name.0);
++                        if vals.is_empty() {
++                            text.push_str(&self.format_counter_style(0, style));
++                        } else {
++                            let parts: Vec<String> = vals
++                                .iter()
++                                .map(|&v| self.format_counter_style(v, style))
++                                .collect();
++                            text.push_str(&parts.join(sep));
++                        }
++                    }
++                    // `attr()` reaches here as a String: stylo substitutes it
++                    // at computed-value time.
++                    ContentItem::OpenQuote => {
++                        push_quote(&mut text, &quotes, quote_depth, false);
++                        quote_depth += 1;
++                    }
++                    ContentItem::NoOpenQuote => quote_depth += 1,
++                    ContentItem::CloseQuote => {
++                        quote_depth = quote_depth.saturating_sub(1);
++                        push_quote(&mut text, &quotes, quote_depth, true);
++                    }
++                    ContentItem::NoCloseQuote => quote_depth = quote_depth.saturating_sub(1),
++                    // Images are out of scope for this pass.
++                    _ => {}
++                }
++            }
++            Some(text)
++        };
++        text
++    }
++
++    /// Format a counter value in `style`, resolving author `@counter-style`
++    /// rules. Falls back to the predefined algorithms when the name has no
++    /// author rule.
++    pub(crate) fn format_counter_style(&self, value: i32, style: &CounterStyle) -> String {
++        match style {
++            CounterStyle::Name(name) => self.format_named_counter(value, name.0.as_ref(), 0),
++            other => format_counter(value, other),
++        }
++    }
++
++    /// The predefined style an author `@counter-style` name ultimately
++    /// extends, following `system: extends` chains. A name with no author
++    /// rule (or a non-extends rule) resolves to itself.
++    pub(crate) fn resolved_style_name(&self, name: &str) -> String {
++        let mut current = name.to_string();
++        for _ in 0..8 {
++            let Some(rule) = self.author_counter_style_rule(&current) else {
++                break;
++            };
++            match rule.resolved_system() {
++                System::Extends(target) => current = target.0.to_string(),
++                _ => break,
++            }
++        }
++        current
++    }
++
++    /// Whether an author `@counter-style` rule defines `name`.
++    pub(crate) fn has_author_counter_style(&self, name: &str) -> bool {
++        self.author_counter_style_rule(name).is_some()
++    }
++
++    /// The author `@counter-style` rule for `name`, if any. Stylo's Servo
++    /// build does not parse the at-rule, so the document's inline `<style>`
++    /// text is the source when the stylist has no rule.
++    fn author_counter_style_rule(&self, name: &str) -> Option<CounterStyleRule> {
++        let atom = Atom::from(name);
++        {
++            let guard = self.guard.read();
++            if let Some(locked) = self
++                .stylist
++                .iter_extra_data_origins_rev()
++                .find_map(|(data, _)| data.counter_styles.get(&atom))
++            {
++                let rule: &CounterStyleRule = locked.read_with(&guard);
++                return Some(rule.clone());
++            }
+         }
++        self.counters.author_counter_styles.get(&atom).cloned()
++    }
+
+-        let mut text = String::new();
+-        for item in items {
+-            match item {
+-                ContentItem::String(s) => text.push_str(s),
+-                ContentItem::Counter(name, style) => {
+-                    text.push_str(&format_counter(state.value(&name.0), style));
++    /// Parse the `@counter-style` rules out of the document's inline
++    /// `<style>` elements. Stylo's Servo build gates the at-rule behind
++    /// `cfg!(feature = "gecko")`, so this recovers the rules the document
++    /// stylesheet drops.
++    fn parse_inline_counter_styles(&self) -> HashMap<Atom, CounterStyleRule> {
++        let mut rules = HashMap::new();
++        if self.nodes_to_stylesheet.is_empty() {
++            return rules;
++        }
++        let url_data = self.document_base_url.url_extra_data();
++        let context = ParserContext::new(
++            Origin::Author,
++            &url_data,
++            Some(CssRuleType::Style),
++            ParsingMode::DEFAULT,
++            self.quirks_mode,
++            Default::default(),
++            None,
++            None,
++            Default::default(),
++        );
++        for &node_id in self.nodes_to_stylesheet.keys() {
++            let Some(node) = self.nodes.get(node_id) else {
++                continue;
++            };
++            let css = node.text_content();
++            let mut input = Parser::new(&css);
++            loop {
++                let at_counter_style = match input.next_including_whitespace_and_comments() {
++                    Ok(Token::AtKeyword(name)) => name.eq_ignore_ascii_case("counter-style"),
++                    Ok(_) => false,
++                    Err(_) => break,
++                };
++                if !at_counter_style {
++                    continue;
+                 }
+-                ContentItem::Counters(name, sep, style) => {
+-                    let vals = state.all_values(&name.0);
+-                    if vals.is_empty() {
+-                        text.push_str(&format_counter(0, style));
+-                    } else {
+-                        let parts: Vec<String> =
+-                            vals.iter().map(|&v| format_counter(v, style)).collect();
+-                        text.push_str(&parts.join(sep));
+-                    }
++                let location = input.current_source_location();
++                let Ok(name) = parse_counter_style_name_definition(&mut input) else {
++                    continue;
++                };
++                if input.expect_curly_bracket_block().is_err() {
++                    continue;
++                }
++                let rule = input.parse_nested_block(|input| {
++                    parse_counter_style_body(name, &context, input, location)
++                });
++                if let Ok(rule) = rule {
++                    rules.insert(rule.name().0.clone(), rule);
++                }
++            }
++        }
++        rules
++    }
++
++    fn format_named_counter(&self, value: i32, name: &str, depth: u8) -> String {
++        if depth > 8 {
++            return value.to_string();
++        }
++        match self.author_counter_style_rule(name) {
++            Some(rule) => self.format_counter_rule(value, &rule, depth),
++            None => format_named(value, name),
++        }
++    }
++
++    fn format_counter_rule(&self, value: i32, rule: &CounterStyleRule, depth: u8) -> String {
++        let descriptors = rule.descriptors();
++        if !in_range(value, descriptors.range.as_ref()) {
++            return match &descriptors.fallback {
++                Some(fallback) => {
++                    let name = &fallback.0 .0;
++                    self.format_named_counter(value, name.as_ref(), depth + 1)
+                 }
+-                // `attr()` reaches here as a String: stylo substitutes it at
+-                // computed-value time.
+-                // Quotes and images are out of scope for this pass.
+-                _ => {}
++                None => value.to_string(),
++            };
++        }
++        if value < 0 {
++            let (sign, suffix) = match &descriptors.negative {
++                Some(negative) => (
++                    symbol_text(&negative.0),
++                    negative.1.as_ref().map(symbol_text).unwrap_or_default(),
++                ),
++                None => ("-".to_string(), String::new()),
++            };
++            let magnitude = value.checked_abs().unwrap_or(i32::MAX);
++            return format!(
++                "{sign}{}{suffix}",
++                self.format_counter_rule(magnitude, rule, depth)
++            );
++        }
++        match rule.resolved_system() {
++            System::Extends(target) => {
++                self.format_named_counter(value, target.0.as_ref(), depth + 1)
+             }
++            System::Cyclic => cyclic(value, descriptors.symbols.as_ref()),
++            System::Fixed { first_symbol_value } => fixed(
++                value,
++                descriptors.symbols.as_ref(),
++                first_symbol_value.as_ref().and_then(|i| i.resolve()),
++            ),
++            System::Numeric => numeric(value, descriptors.symbols.as_ref()),
++            System::Alphabetic => alphabetic_symbols(value, descriptors.symbols.as_ref()),
++            System::Symbolic => symbolic(value, descriptors.symbols.as_ref()),
++            System::Additive => additive_symbols(value, descriptors.additive_symbols.as_ref()),
+         }
+-        Some(text)
+     }
+ }
+
++fn symbol_text(symbol: &Symbol) -> String {
++    match symbol {
++        Symbol::String(s) => s.to_string(),
++        Symbol::Ident(id) => id.0.to_string(),
++    }
++}
++
++fn symbols_of(symbols: Option<&Symbols>) -> Vec<String> {
++    symbols
++        .map(|symbols| symbols.0.iter().map(symbol_text).collect())
++        .unwrap_or_default()
++}
++
++fn in_range(value: i32, ranges: Option<&CounterRanges>) -> bool {
++    let Some(ranges) = ranges else {
++        return true;
++    };
++    if ranges.0.is_empty() {
++        return true;
++    }
++    ranges.0.iter().any(|range| {
++        let start = match &range.start {
++            CounterBound::Integer(i) => i.resolve().unwrap_or(i32::MIN),
++            CounterBound::Infinite => i32::MIN,
++        };
++        let end = match &range.end {
++            CounterBound::Integer(i) => i.resolve().unwrap_or(i32::MAX),
++            CounterBound::Infinite => i32::MAX,
++        };
++        (start..=end).contains(&value)
++    })
++}
++
++fn cyclic(value: i32, symbols: Option<&Symbols>) -> String {
++    let symbols = symbols_of(symbols);
++    if symbols.is_empty() {
++        return value.to_string();
++    }
++    let index = (i64::from(value) - 1).rem_euclid(symbols.len() as i64) as usize;
++    symbols[index].clone()
++}
++
++fn fixed(value: i32, symbols: Option<&Symbols>, first: Option<i32>) -> String {
++    let symbols = symbols_of(symbols);
++    if symbols.is_empty() {
++        return value.to_string();
++    }
++    let index = i64::from(value) - i64::from(first.unwrap_or(1));
++    if index < 0 || index >= symbols.len() as i64 {
++        return value.to_string();
++    }
++    symbols[index as usize].clone()
++}
++
++fn numeric(value: i32, symbols: Option<&Symbols>) -> String {
++    let symbols = symbols_of(symbols);
++    if symbols.is_empty() || value < 0 {
++        return value.to_string();
++    }
++    if value == 0 {
++        return symbols[0].clone();
++    }
++    let base = symbols.len() as u32;
++    let mut remaining = value as u32;
++    let mut out = Vec::new();
++    while remaining > 0 {
++        out.push(symbols[(remaining % base) as usize].clone());
++        remaining /= base;
++    }
++    out.reverse();
++    out.concat()
++}
++
++fn alphabetic_symbols(value: i32, symbols: Option<&Symbols>) -> String {
++    let symbols = symbols_of(symbols);
++    let symbols: Vec<&str> = symbols.iter().map(String::as_str).collect();
++    alphabetic(value, &symbols)
++}
++
++fn symbolic(value: i32, symbols: Option<&Symbols>) -> String {
++    let symbols = symbols_of(symbols);
++    if symbols.is_empty() || value < 1 {
++        return value.to_string();
++    }
++    let value = value as usize;
++    let repeats = value.div_ceil(symbols.len());
++    symbols[(value - 1) % symbols.len()].repeat(repeats)
++}
++
++fn additive_symbols(value: i32, additive: Option<&AdditiveSymbols>) -> String {
++    let Some(additive) = additive else {
++        return value.to_string();
++    };
++    if value < 1 {
++        return value.to_string();
++    }
++    let mut remaining = value;
++    let mut out = String::new();
++    for tuple in additive.0.iter() {
++        let Some(weight) = tuple.weight.resolve() else {
++            continue;
++        };
++        while weight > 0 && remaining >= weight {
++            out.push_str(&symbol_text(&tuple.symbol));
++            remaining -= weight;
++        }
++    }
++    if remaining != 0 {
++        return value.to_string();
++    }
++    out
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::format_counter;
+diff --git a/src/layout/inline/layout.rs b/src/layout/inline/layout.rs
+index d01ed0c..385a5e9 100644
+--- a/src/layout/inline/layout.rs
++++ b/src/layout/inline/layout.rs
+@@ -8,9 +8,9 @@ use style::values::{
+ use stylo_taffy::CopyStyleGetters;
+ use taffy::{
+     AvailableSpace, AxisStaticEdge, AxisStaticPosition, BlockContainerStyle, BlockContext, BlockFormattingContext,
+-    BoxSizing, CollapsibleMarginSet, CompactLength, CoreStyle as _, Direction, LayoutInput,
++    BoxSizing, CollapsibleMarginSet, CompactLength, ContainingBlockClaims, CoreStyle as _, Direction, LayoutInput,
+     LayoutOutput, LayoutPartialTree as _, MaybeMath as _, MaybeResolve as _, OofCandidate,
+-    OofCandidates, OofItemStyle, OofPositioningArea, Overflow, Point, RequestedAxis,
++    OofCandidates, OofItemStyle, OofPositioningArea, Overflow, Point, Position, RequestedAxis,
+     ResolveOrZero as _, RunMode, Size, SizingMode,
+ };
+
+@@ -478,6 +478,215 @@ impl LayoutPassState<'_> {
+         StyleFlags::empty()
+     }
+
++    /// The nearest inline element between `box_id` (exclusive) and the inline root `root_id`
++    /// that is a containing block for `position`, with its claims.
++    fn inline_cb_ancestor(
++        &self,
++        root_id: NodeId,
++        box_id: NodeId,
++        position: Position,
++    ) -> Option<(NodeId, ContainingBlockClaims)> {
++        let root = &self.nodes[root_id];
++        // The spans of an anonymous inline root are descendants of its parent
++        let root_parent = root.is_anonymous().then_some(root.parent_id()).flatten();
++
++        let mut current = self.nodes[box_id].parent_id();
++        while let Some(id) = current {
++            if id == root_id || Some(id) == root_parent {
++                return None;
++            }
++            let ancestor = &self.nodes[id];
++            if let Some(style) = ancestor.primary_styles() {
++                let display = style.clone_display();
++                if display.outside() == DisplayOutside::Inline
++                    && display.inside() == DisplayInside::Flow
++                {
++                    let claims = stylo_taffy::convert::inline_containing_block_claims(&style);
++                    if claims.for_position(position) {
++                        return Some((id, claims));
++                    }
++                }
++            }
++            current = ancestor.parent_id();
++        }
++        None
++    }
++
++    /// Whether `node_id` is `ancestor_id` or a DOM descendant of it.
++    fn is_inline_descendant(&self, node_id: NodeId, ancestor_id: NodeId) -> bool {
++        if node_id == ancestor_id {
++            return true;
++        }
++        let mut current = self.nodes.get(node_id).and_then(|node| node.parent_id());
++        while let Some(id) = current {
++            if id == ancestor_id {
++                return true;
++            }
++            current = self.nodes.get(id).and_then(|node| node.parent_id());
++        }
++        false
++    }
++
++    /// The containing-block rectangle of the `position: relative` inline element `span_id`
++    /// inside the inline root, in the root's border-box coordinates, the span's direction, and
++    /// the span's own relative offset (which also shifts its descendants' static positions).
++    ///
++    /// Per CSS Position 3 §3.1 the rectangle spans the padding boxes of the first and last
++    /// inline boxes generated for the element: in LTR its left edge is the first fragment's
++    /// left and its right edge the last fragment's right; in RTL those are swapped. In the block
++    /// axis each fragment spans its font's content area around the line's baseline, per CSS 2.1
++    /// §10.6.1: `line-height` sizes the line box, not the inline box.
++    #[allow(clippy::too_many_arguments)]
++    fn inline_span_cb_area(
++        &self,
++        span_id: NodeId,
++        layout: &parley::Layout<TextBrush>,
++        scale: f32,
++        container_pb: taffy::Rect<f32>,
++        line_box_top: f32,
++        containing_block_size: Size<f32>,
++    ) -> Option<(OofPositioningArea, Direction, Point<f32>)> {
++        // Per line, the union of the glyph runs and in-flow inline boxes generated by the span
++        // or its descendants, with the line box's block extent and the line's baseline.
++        let mut fragments: Vec<(f32, f32, f32, f32, f32)> = Vec::new();
++        for line in layout.lines() {
++            let mut min_x = f32::INFINITY;
++            let mut max_x = f32::NEG_INFINITY;
++            for item in line.items() {
++                let (node_id, x, width) = match item {
++                    parley::layout::PositionedLayoutItem::GlyphRun(run) => {
++                        (run.style().brush.id, run.offset() / scale, run.advance() / scale)
++                    }
++                    parley::layout::PositionedLayoutItem::InlineBox(ibox)
++                        if ibox.kind == parley::InlineBoxKind::InFlow
++                            && !TextLayout::is_margin_spacer(ibox.id) =>
++                    {
++                        (NodeId::from_u64(ibox.id), ibox.x / scale, ibox.width / scale)
++                    }
++                    _ => continue,
++                };
++                if !self.is_inline_descendant(node_id, span_id) {
++                    continue;
++                }
++                let x = x + container_pb.left;
++                min_x = min_x.min(x);
++                max_x = max_x.max(x + width);
++            }
++            if min_x.is_finite() && max_x.is_finite() {
++                let metrics = line.metrics();
++                let top = (metrics.block_min_coord / scale) + line_box_top;
++                let bottom = (metrics.block_max_coord / scale) + line_box_top;
++                let baseline = (metrics.baseline / scale) + line_box_top;
++                fragments.push((min_x, max_x, top, bottom, baseline));
++            }
++        }
++
++        let (first_left, first_right, first_line_top, _, first_baseline) = *fragments.first()?;
++        let (last_left, last_right, _, last_line_bottom, last_baseline) = *fragments.last()?;
++
++        // The block extent of each fragment is its font's ascent and descent around the line's
++        // baseline, not the line box: `line-height` and atomic inline children size the line box,
++        // and an inline box ignores both (CSS 2.1 §10.6.1). A span whose font cannot be resolved
++        // falls back to its line boxes.
++        let (content_top, content_bottom) = match self.inline_font_content_box(span_id) {
++            Some((ascent, descent)) => (first_baseline - ascent, last_baseline + descent),
++            None => (first_line_top, last_line_bottom),
++        };
++
++        let style = self.child_layout_style(&self.nodes[span_id]);
++        let direction = style.direction();
++        let padding = style
++            .padding()
++            .resolve_or_zero(Some(containing_block_size.width), resolve_calc_value);
++        let inset_style = style.inset();
++        let inset_left = inset_style
++            .left
++            .maybe_resolve(containing_block_size.width, resolve_calc_value);
++        let inset_right = inset_style
++            .right
++            .maybe_resolve(containing_block_size.width, resolve_calc_value);
++        let inset_top = inset_style
++            .top
++            .maybe_resolve(containing_block_size.height, resolve_calc_value);
++        let inset_bottom = inset_style
++            .bottom
++            .maybe_resolve(containing_block_size.height, resolve_calc_value);
++        drop(style);
++
++        let (cb_left, cb_right) = if direction == Direction::Rtl {
++            (last_left - padding.left, first_right + padding.right)
++        } else {
++            (first_left - padding.left, last_right + padding.right)
++        };
++        let relative_x = if direction == Direction::Rtl {
++            inset_right.map(|value| -value).or(inset_left).unwrap_or(0.0)
++        } else {
++            inset_left.or(inset_right.map(|value| -value)).unwrap_or(0.0)
++        };
++        let relative_y = inset_top.or(inset_bottom.map(|value| -value)).unwrap_or(0.0);
++
++        let left = cb_left + relative_x;
++        // A fragmented inline can produce a negative-width bounding rect; CSS 2.1 clamps it to
++        // zero rather than flipping it.
++        let right = (cb_right + relative_x).max(left);
++        let top = content_top - padding.top + relative_y;
++        let bottom = content_bottom + padding.bottom + relative_y;
++
++        Some((
++            OofPositioningArea {
++                size: Size {
++                    width: right - left,
++                    height: (bottom - top).max(0.0),
++                },
++                offset: Point { x: left, y: top },
++            },
++            direction,
++            Point { x: relative_x, y: relative_y },
++        ))
++    }
++
++    /// The ascent and descent, in CSS px, of the first font the `span_id`'s style resolves to:
++    /// the content area of the inline boxes that span generates (CSS 2.1 §10.6.1).
++    fn inline_font_content_box(&self, span_id: NodeId) -> Option<(f32, f32)> {
++        use skrifa::MetadataProvider as _;
++
++        let style = self.nodes[span_id].primary_styles()?;
++        let font_size = style.slow_clone_font_size().used_size().px();
++        let font = style.get_font();
++        // `try_lock` keeps a font context already held by a caller from deadlocking layout; the
++        // caller falls back to the line box when the metrics are unavailable.
++        let mut font_ctx = self.font_ctx.try_lock().ok()?;
++        let font_ctx = &mut *font_ctx;
++        let mut query = font_ctx.collection.query(&mut font_ctx.source_cache);
++        query.set_families(
++            font.font_family
++                .families
++                .iter()
++                .map(stylo_to_parley::query_font_family),
++        );
++        query.set_attributes(parley::fontique::Attributes {
++            width: stylo_to_parley::font_width(font.font_width),
++            weight: stylo_to_parley::font_weight(font.font_weight),
++            style: stylo_to_parley::font_style(font.font_style),
++        });
++        let query_font = query.first_available_font()?;
++        let font_ref =
++            skrifa::FontRef::from_index(query_font.blob.as_ref(), query_font.index).ok()?;
++        let variations = stylo_to_parley::font_variations(&font.font_variation_settings);
++        let location = font_ref.axes().location(variations.iter().map(|variation| {
++            let tag = skrifa::Tag::from_be_bytes(variation.tag.to_bytes());
++            (tag, variation.value)
++        }));
++        let metrics = skrifa::metrics::Metrics::new(
++            &font_ref,
++            skrifa::instance::Size::new(font_size),
++            skrifa::instance::LocationRef::from(&location),
++        );
++        // skrifa reports the descender as a negative offset below the baseline; both values are
++        // positive distances in the inline box's own frame.
++        Some((metrics.ascent, -metrics.descent))
++    }
++
+     fn compute_inline_layout_inner(
+         &mut self,
+         node_id: NodeId,
+@@ -1476,7 +1685,6 @@ impl LayoutPassState<'_> {
+         // Store sizes and positions of inline boxes. Walking a line's items builds every
+         // glyph run on it, so lines are only walked when there are boxes to find.
+         let mut ibox_order: u32 = 0;
+-        let mut span_cb_flags = StyleFlags::empty();
+         let has_inline_boxes = inline_layout
+             .live_layout()
+             .is_some_and(|layout| layout.inline_boxes().len() > 0);
+@@ -1504,7 +1712,6 @@ impl LayoutPassState<'_> {
+                 let Some(line) = lines.lines().get(line as usize) else {
+                     continue;
+                 };
+-                span_cb_flags |= self.inline_span_cb_flags(node_id, box_id);
+                 oof_candidates.push(self.abspos_inline_candidate(
+                     box_id,
+                     ibox_order,
+@@ -1754,11 +1961,82 @@ impl LayoutPassState<'_> {
+             ibox_order += 1;
+         }
+
+-        // println!("INLINE LAYOUT FOR {:?}. max_advance: {:?}", node_id, max_advance);
+-        // dbg!(&inline_layout.text);
+-        // println!("Computed: w: {} h: {}", inline_layout.live().width(), inline_layout.live().height());
+-        // println!("known_dimensions: w: {:?} h: {:?}", inputs.known_dimensions.width, inputs.known_dimensions.height);
+-        // println!("\n");
++        // Lay out out-of-flow descendants whose containing block is a `position: relative`
++        // inline span inside this root. The span has no layout node, so this root owns their
++        // geometry: claim them here against the span's inline containing-block rectangle and
++        // leave a marker so the root's out-of-flow pass records them as hoisted children.
++        if commit_positions && summary_lines.is_none() {
++            if let Some(layout) = inline_layout.live_layout() {
++                let containing_block_size = Size {
++                    width: (final_size.width - content_box_inset.horizontal_axis_sum()).max(0.0),
++                    height: known_dimensions
++                        .height
++                        .or(node_size.height)
++                        .map(|height| (height - content_box_inset.vertical_axis_sum()).max(0.0))
++                        .unwrap_or(0.0),
++                };
++                let mut remaining = OofCandidates::new();
++                let mut groups: Vec<(
++                    NodeId,
++                    OofPositioningArea,
++                    Direction,
++                    ContainingBlockClaims,
++                    Vec<OofCandidate>,
++                )> = Vec::new();
++                for candidate in oof_candidates.iter() {
++                    let box_id = crate::dom_node_id(candidate.node);
++                    let claim = self
++                        .inline_cb_ancestor(node_id, box_id, candidate.position)
++                        .and_then(|(span_id, claims)| {
++                            self.inline_span_cb_area(
++                                span_id,
++                                layout,
++                                scale,
++                                container_pb,
++                                line_box_top,
++                                containing_block_size,
++                            )
++                            .map(|(area, direction, relative)| {
++                                (span_id, area, direction, claims, relative)
++                            })
++                        });
++                    let Some((span_id, area, direction, claims, relative)) = claim else {
++                        remaining.push(*candidate);
++                        continue;
++                    };
++                    let mut candidate = *candidate;
++                    candidate.static_position.x.area.start += relative.x;
++                    candidate.static_position.x.area.end += relative.x;
++                    candidate.static_position.y.area.start += relative.y;
++                    candidate.static_position.y.area.end += relative.y;
++                    if let Some(group) = groups.iter_mut().find(|group| group.0 == span_id) {
++                        group.4.push(candidate);
++                    } else {
++                        groups.push((span_id, area, direction, claims, vec![candidate]));
++                    }
++                }
++                oof_candidates = remaining;
++
++                let geometry_owner = crate::taffy_node_id(node_id);
++                for (_span_id, area, direction, claims, candidates) in groups {
++                    let result = taffy::compute_oof_layout_for_area(
++                        self,
++                        geometry_owner,
++                        &candidates,
++                        area,
++                        direction,
++                        claims,
++                    );
++                    for mut candidate in candidates {
++                        candidate.order |= PRECLAIMED_OOF;
++                        oof_candidates.push(candidate);
++                    }
++                    for candidate in result.unclaimed.iter() {
++                        oof_candidates.push(*candidate);
++                    }
++                }
++            }
++        }
+
+         let line_baseline = |baseline: f32| (baseline / scale) + line_box_top;
+         let exports_baseline = has_inline_content && !suppresses_baseline;
+@@ -1772,6 +2050,15 @@ impl LayoutPassState<'_> {
+             .map(line_baseline);
+
+         if inputs.run_mode == RunMode::PerformLayout {
++            // Only candidates this pass did not claim against an inline span's containing block
++            // need the root itself to claim them.
++            let mut span_cb_flags = StyleFlags::empty();
++            for candidate in oof_candidates.iter() {
++                if candidate.order & PRECLAIMED_OOF == 0 {
++                    span_cb_flags |=
++                        self.inline_span_cb_flags(node_id, crate::dom_node_id(candidate.node));
++                }
++            }
+             inline_layout.span_cb_flags = span_cb_flags;
+         }
+
+@@ -1840,6 +2127,11 @@ impl LayoutPassState<'_> {
+     }
+ }
+
++/// High bit of an out-of-flow candidate's `order` marking a box that inline layout already laid
++/// out against an inline span's containing block. Must match `OOF_PRECLAIMED_ORDER_BIT` in
++/// taffy's `compute/oof.rs`.
++const PRECLAIMED_OOF: u32 = 1 << 31;
++
+ /// Relative difference between a content slot's width and the root's content
+ /// width that is float rounding, not a float.
+ #[cfg(feature = "floats")]
+diff --git a/src/layout/list.rs b/src/layout/list.rs
+index dc3dadb..a2240fd 100644
+--- a/src/layout/list.rs
++++ b/src/layout/list.rs
+@@ -3,6 +3,7 @@ use markup5ever::local_name;
+ use parley::FontFamily;
+ use parley_web::{CaseTransform, InlineBuilder};
+ use style::computed_values::list_style_type::T as ListStyleType;
++use style::values::specified::box_::DisplayOutside;
+ use style::{
+     computed_values::list_style_position::T as ListStylePosition, counter_style::CounterStyle,
+ };
+@@ -23,7 +24,17 @@ pub(super) fn collect_list_item_children(
+     reversed: bool,
+     node_id: NodeId,
+ ) {
+-    let mut children = doc.nodes[node_id].children().to_vec();
++    // `::before`/`::after` are layout children of the element that generates
++    // them, not entries in its DOM child list. A pseudo with
++    // `display: list-item` is therefore a list item of this container.
++    let node = &doc.nodes[node_id];
++    let mut children = node.children().to_vec();
++    if let Some(before) = node.before() {
++        children.insert(0, before);
++    }
++    if let Some(after) = node.after() {
++        children.push(after);
++    }
+     if reversed {
+         children.reverse();
+     }
+@@ -38,7 +49,9 @@ pub(super) fn collect_list_item_children(
+             .unwrap_or((*index + 1) as i32);
+         if let Some(layout) = node_list_item_child(doc, child, value) {
+             let node = &mut doc.nodes[child];
+-            node.element_data_mut().unwrap().set_list_item_data(Some(Box::new(layout)));
++            node.element_data_mut()
++                .unwrap()
++                .set_list_item_data(Some(Box::new(layout)));
+             *index += 1;
+             collect_list_item_children(doc, index, reversed, child);
+         } else {
+@@ -58,12 +71,10 @@ fn node_list_item_child(
+     value: i32,
+ ) -> Option<ListItemLayout> {
+     let node = &doc.nodes[child_id];
++    let styles = node.primary_styles()?;
+
+     // We only care about elements with display: list-item (li's have this automatically)
+-    if !node
+-        .primary_styles()
+-        .is_some_and(|style| style.get_box().display.is_list_item())
+-    {
++    if !styles.get_box().display.is_list_item() {
+         return None;
+     }
+
+@@ -82,12 +93,28 @@ fn node_list_item_child(
+     };
+
+     let styles = node.primary_styles().unwrap();
+-    let marker = marker_for_style(styles.get_list_style_type(), value)?;
+-    let position = match styles.clone_list_style_position() {
+-        ListStylePosition::Inside => ListItemLayoutPosition::Inside,
+-        ListStylePosition::Outside => ListItemLayoutPosition::Outside {
++    // An inline list item has no outside position: its marker is part of the
++    // item's own inline content (css-lists-3 §declaring-a-list-item).
++    let outside = styles.clone_display().outside() != DisplayOutside::Inline
++        && matches!(
++            styles.clone_list_style_position(),
++            ListStylePosition::Outside
++        );
++    let position = if outside {
++        ListItemLayoutPosition::Outside {
+             scale: doc.viewport.scale(),
+-        },
++        }
++    } else {
++        ListItemLayoutPosition::Inside
++    };
++
++    // An explicit `::marker { content: ... }` is resolved by the counter pass
++    // (with counter()/counters() already substituted); no entry means the
++    // marker is the item's `list-style-type` default.
++    let marker = match doc.counters.marker_text.get(&child_id) {
++        Some(None) => return None,
++        Some(Some(text)) => Marker::String(text.clone()),
++        None => marker_for_style(Some(&*doc), styles.get_list_style_type(), value)?,
+     };
+
+     Some(ListItemLayout {
+@@ -128,6 +155,12 @@ impl ListItemLayout {
+                     CaseTransform::NONE,
+                     String::new(),
+                 );
++                // Parley defaults to whole-text autodetect, which ignores the CSS
++                // `direction` the marker string must be reordered against.
++                builder.set_base_direction(stylo_to_parley::base_direction(
++                    styles.clone_direction(),
++                    styles.clone_unicode_bidi(),
++                ));
+                 match &self.marker {
+                     Marker::Char(char) => {
+                         let mut buf = [0u8; 4];
+@@ -145,31 +178,54 @@ impl ListItemLayout {
+     }
+ }
+
+-// Determine the marker to render for a given list style type and the
+-// list-item counter value (1-based; negatives/zero happen via counter-set).
+-fn marker_for_style(list_style_type: &ListStyleType, value: i32) -> Option<Marker> {
++// Determine the marker for a list style type and list-item counter value.
++// `doc` is only needed for author `@counter-style` rules; the built-in
++// styles work without one.
++fn marker_for_style(
++    doc: Option<&BaseDocument>,
++    list_style_type: &ListStyleType,
++    value: i32,
++) -> Option<Marker> {
+     Some(match &list_style_type.0 {
+         CounterStyle::None => return None,
+-        CounterStyle::Name(name) => match &*name.0 {
+-            // cjk-decimal's range is 0 and up; outside it, CSS falls back to decimal.
+-            "cjk-decimal" if value >= 0 => Marker::String(cjk_decimal_marker(value as usize)),
+-            "cjk-decimal" => Marker::String(format!("{value}. ")),
+-            "disc" => Marker::Char('•'),
+-            "circle" => Marker::Char('◦'),
+-            "square" => Marker::Char('▪'),
+-            "disclosure-open" => Marker::Char('▾'),
+-            "disclosure-closed" => Marker::Char('▸'),
+-            "decimal" | "decimal-leading-zero" | "lower-alpha" | "lower-latin" | "upper-alpha"
+-            | "upper-latin" | "lower-roman" | "upper-roman" => Marker::String(format!(
+-                "{}. ",
+-                format_counter(value, &list_style_type.0)
+-            )),
+-            _ => Marker::Char('□'),
+-        },
+-        CounterStyle::String(atom_string) => Marker::String(atom_string.as_ref().to_string()),
+-        style @ CounterStyle::Symbols { .. } => {
+-            Marker::String(format_counter(value, style))
++        CounterStyle::Name(name) => {
++            let name = name.0.as_ref();
++            if let Some(marker) = bullet_marker(name) {
++                marker
++            } else if name == "none" {
++                return None;
++            } else if name == "cjk-decimal" {
++                // cjk-decimal's range is 0 and up; outside it, CSS falls back to decimal.
++                if value >= 0 {
++                    Marker::String(cjk_decimal_marker(value as usize))
++                } else {
++                    Marker::String(format!("{value}. "))
++                }
++            } else if is_numbered_marker_style(name) {
++                Marker::String(format!(
++                    "{}. ",
++                    counter_text(doc, value, &list_style_type.0)
++                ))
++            } else if doc.is_some_and(|doc| doc.has_author_counter_style(name)) {
++                // Follow `system: extends` so a rule extending a predefined
++                // bullet still renders in the bullet font.
++                let resolved = doc
++                    .map(|doc| doc.resolved_style_name(name))
++                    .unwrap_or_default();
++                match bullet_marker(&resolved) {
++                    Some(marker) => marker,
++                    None if resolved == "none" => return None,
++                    None => Marker::String(format!(
++                        "{}. ",
++                        counter_text(doc, value, &list_style_type.0)
++                    )),
++                }
++            } else {
++                Marker::Char('□')
++            }
+         }
++        style @ CounterStyle::Symbols { .. } => Marker::String(format_counter(value, style)),
++        CounterStyle::String(atom_string) => Marker::String(atom_string.as_ref().to_string()),
+     })
+ }
+
+@@ -188,6 +244,43 @@ fn cjk_decimal_marker(ordinal: usize) -> String {
+     marker
+ }
+
++fn bullet_marker(name: &str) -> Option<Marker> {
++    Some(match name {
++        "disc" => Marker::Char('•'),
++        "circle" => Marker::Char('◦'),
++        "square" => Marker::Char('▪'),
++        "disclosure-open" => Marker::Char('▾'),
++        "disclosure-closed" => Marker::Char('▸'),
++        _ => return None,
++    })
++}
++
++fn is_numbered_marker_style(name: &str) -> bool {
++    matches!(
++        name,
++        "decimal"
++            | "decimal-leading-zero"
++            | "lower-alpha"
++            | "lower-latin"
++            | "upper-alpha"
++            | "upper-latin"
++            | "lower-roman"
++            | "upper-roman"
++            | "armenian"
++            | "upper-armenian"
++            | "lower-armenian"
++            | "georgian"
++            | "lower-greek"
++    )
++}
++
++fn counter_text(doc: Option<&BaseDocument>, value: i32, style: &CounterStyle) -> String {
++    match doc {
++        Some(doc) => doc.format_counter_style(value, style),
++        None => format_counter(value, style),
++    }
++}
++
+ // Override the font to our specific bullet font when rendering bullets
+ fn font_for_bullet_style(list_style_type: &ListStyleType) -> Option<FontFamily<'static>> {
+     if list_style_type.0.is_bullet() {
+@@ -212,41 +305,114 @@ mod tests {
+         ListStyleType(CounterStyle::Name(CustomIdent(Atom::from(s))))
+     }
+
++    fn marker(s: &str, value: i32) -> Option<Marker> {
++        marker_for_style(None, &list_style(s), value)
++    }
++
+     #[test]
+     fn test_marker_for_disc() {
+-        let result = marker_for_style(&ListStyleType::disc(), 1);
++        let result = marker_for_style(None, &ListStyleType::disc(), 1);
+         assert_eq!(result, Some(Marker::Char('•')));
+     }
+
+     #[test]
+     fn test_marker_for_decimal() {
+-        let result_1 = marker_for_style(&list_style("decimal"), 1);
+-        let result_2 = marker_for_style(&list_style("decimal"), 2);
+-        assert_eq!(result_1, Some(Marker::String("1. ".to_string())));
+-        assert_eq!(result_2, Some(Marker::String("2. ".to_string())));
++        assert_eq!(
++            marker("decimal", 1),
++            Some(Marker::String("1. ".to_string()))
++        );
++        assert_eq!(
++            marker("decimal", 2),
++            Some(Marker::String("2. ".to_string()))
++        );
+     }
+
+     #[test]
+     fn test_marker_for_lower_alpha() {
+-        let result_1 = marker_for_style(&list_style("lower-alpha"), 1);
+-        let result_2 = marker_for_style(&list_style("lower-alpha"), 2);
+-        let result_extended_1 = marker_for_style(&list_style("lower-alpha"), 27);
+-        let result_extended_2 = marker_for_style(&list_style("lower-alpha"), 28);
+-        assert_eq!(result_1, Some(Marker::String("a. ".to_string())));
+-        assert_eq!(result_2, Some(Marker::String("b. ".to_string())));
+-        assert_eq!(result_extended_1, Some(Marker::String("aa. ".to_string())));
+-        assert_eq!(result_extended_2, Some(Marker::String("ab. ".to_string())));
++        assert_eq!(
++            marker("lower-alpha", 1),
++            Some(Marker::String("a. ".to_string()))
++        );
++        assert_eq!(
++            marker("lower-alpha", 2),
++            Some(Marker::String("b. ".to_string()))
++        );
++        assert_eq!(
++            marker("lower-alpha", 27),
++            Some(Marker::String("aa. ".to_string()))
++        );
++        assert_eq!(
++            marker("lower-alpha", 28),
++            Some(Marker::String("ab. ".to_string()))
++        );
+     }
+
+     #[test]
+     fn test_marker_for_upper_alpha() {
+-        let result_1 = marker_for_style(&list_style("upper-alpha"), 1);
+-        let result_2 = marker_for_style(&list_style("upper-alpha"), 2);
+-        let result_extended_1 = marker_for_style(&list_style("upper-alpha"), 27);
+-        let result_extended_2 = marker_for_style(&list_style("upper-alpha"), 28);
+-        assert_eq!(result_1, Some(Marker::String("A. ".to_string())));
+-        assert_eq!(result_2, Some(Marker::String("B. ".to_string())));
+-        assert_eq!(result_extended_1, Some(Marker::String("AA. ".to_string())));
+-        assert_eq!(result_extended_2, Some(Marker::String("AB. ".to_string())));
++        assert_eq!(
++            marker("upper-alpha", 1),
++            Some(Marker::String("A. ".to_string()))
++        );
++        assert_eq!(
++            marker("upper-alpha", 2),
++            Some(Marker::String("B. ".to_string()))
++        );
++        assert_eq!(
++            marker("upper-alpha", 27),
++            Some(Marker::String("AA. ".to_string()))
++        );
++        assert_eq!(
++            marker("upper-alpha", 28),
++            Some(Marker::String("AB. ".to_string()))
++        );
++    }
++
++    #[test]
++    fn test_marker_for_armenian() {
++        assert_eq!(
++            marker("armenian", 1),
++            Some(Marker::String("Ա. ".to_string()))
++        );
++        assert_eq!(
++            marker("armenian", 222),
++            Some(Marker::String("ՄԻԲ. ".to_string()))
++        );
++        // Out of range falls back to decimal.
++        assert_eq!(
++            marker("armenian", 10000),
++            Some(Marker::String("10000. ".to_string()))
++        );
++    }
++
++    #[test]
++    fn test_marker_for_georgian() {
++        assert_eq!(
++            marker("georgian", 1),
++            Some(Marker::String("ა. ".to_string()))
++        );
++        assert_eq!(
++            marker("georgian", 19999),
++            Some(Marker::String("ჵჰშჟთ. ".to_string()))
++        );
++        assert_eq!(
++            marker("georgian", 20000),
++            Some(Marker::String("20000. ".to_string()))
++        );
++    }
++
++    #[test]
++    fn test_marker_for_lower_greek() {
++        assert_eq!(
++            marker("lower-greek", 1),
++            Some(Marker::String("α. ".to_string()))
++        );
++        assert_eq!(
++            marker("lower-greek", 24),
++            Some(Marker::String("ω. ".to_string()))
++        );
++        assert_eq!(
++            marker("lower-greek", 25),
++            Some(Marker::String("αα. ".to_string()))
++        );
+     }
+ }
+diff --git a/src/mutator.rs b/src/mutator.rs
+index a49d6df..63527d4 100644
+--- a/src/mutator.rs
++++ b/src/mutator.rs
+@@ -508,6 +508,19 @@ impl DocumentMutator<'_> {
+             // Counter resolution reads these attributes outside Stylo's style diff.
+             node.insert_damage(CONSTRUCT_BOX);
+         }
++        // `::marker { content: attr(...) }` reads the element's attributes
++        // outside Stylo's style diff, and the counter pass (which builds the
++        // marker string) is gated on construction damage. A pseudo's changed
++        // computed values do not damage its originating element, so a list
++        // item needs an explicit rebuild (WPT attr-dynamic-marker-content).
++        let marker_may_change = node_is_in_document
++            && name.ns == ns!()
++            && node
++                .primary_styles()
++                .is_some_and(|styles| styles.clone_display().is_list_item());
++        if marker_may_change {
++            node.insert_damage(CONSTRUCT_BOX);
++        }
+         let text_field_size_changed = name.ns == ns!()
+             && name.local == local_name!("size")
+             && node
+@@ -742,6 +755,18 @@ impl DocumentMutator<'_> {
+
+             self.restyle_for_attribute_change(node_id, &name.local);
+             self.restyle_inherited_attr_write(node_id, &name);
++
++            // As in `set_attribute`: `::marker { content: attr(...) }` reads
++            // the attribute outside Stylo's style diff, and the counter pass
++            // that builds the marker string only reruns under construction
++            // damage.
++            let marker_may_change = name.ns == ns!()
++                && self.doc.nodes[node_id]
++                    .primary_styles()
++                    .is_some_and(|styles| styles.clone_display().is_list_item());
++            if marker_may_change {
++                self.doc.nodes[node_id].insert_damage(CONSTRUCT_BOX);
++            }
+         }
+
+         if name.ns == ns!() && name.local == local_name!("id") && node_is_in_document {
+diff --git a/src/node/node.rs b/src/node/node.rs
+index 65ba93b..7284aed 100644
+--- a/src/node/node.rs
++++ b/src/node/node.rs
+@@ -20,6 +20,10 @@ use style::computed_values::flex_direction::T as FlexDirection;
+ use style::computed_values::isolation::T as Isolation;
+ use style::computed_values::overflow_x::T as Overflow;
+ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
++/// The document's quirks mode, re-exported so parsers that hold a
++/// [`BaseDocument`](crate::BaseDocument) can set it without depending on
++/// `style` directly.
++pub use style::context::QuirksMode;
+ use style::dom::OpaqueNode;
+ use style::invalidation::element::restyle_hints::RestyleHint;
+ use style::properties::ComputedValues;
+@@ -56,6 +60,13 @@ pub enum DisplayOuter {
+ pub(crate) const SLOT_INDEX_BITS: u32 = 27;
+ pub(crate) const SLOT_INDEX_MASK: u32 = (1 << SLOT_INDEX_BITS) - 1;
+
++/// Bits 27..=28 of a node's [`NodeFlags`] word hold the document's quirks mode
++/// (0 = `NoQuirks`, 1 = `LimitedQuirks`, 2 = `Quirks`). They are meaningful only
++/// on the root document node. `SLOT_INDEX_MASK` and the defined flag bits leave
++/// them free, so this does not widen a node slot.
++pub(crate) const QUIRKS_MODE_SHIFT: u32 = SLOT_INDEX_BITS;
++pub(crate) const QUIRKS_MODE_MASK: u32 = 0b11 << QUIRKS_MODE_SHIFT;
++
+ bitflags! {
+     /// A node's flags in the high bits; the low `SLOT_INDEX_BITS` hold its slot index, which
+     /// `insert`, `remove`, `set` and `contains` leave alone.
+@@ -759,6 +770,7 @@ pub struct Node {
+     rare: OnceCell<Box<NodeRare>>,
+
+     /// Flags, packed above our own slot index (the version comes from the tree, see `id`).
++    /// The free bits 27..=28 hold the document's quirks mode.
+     pub flags: NodeFlags,
+
+     /// Node type (Element, TextNode, etc) specific data.
+@@ -1445,6 +1457,30 @@ impl Node {
+         }
+     }
+
++    /// The quirks mode recorded on this node. Only the root document node
++    /// carries a meaningful value; every other node reports `NoQuirks`.
++    #[inline]
++    pub fn document_quirks_mode(&self) -> QuirksMode {
++        match (self.flags.bits() & QUIRKS_MODE_MASK) >> QUIRKS_MODE_SHIFT {
++            1 => QuirksMode::LimitedQuirks,
++            2 => QuirksMode::Quirks,
++            _ => QuirksMode::NoQuirks,
++        }
++    }
++
++    /// Records the document's quirks mode on this node. Only the root document
++    /// node should be set.
++    #[inline]
++    pub fn set_document_quirks_mode(&mut self, mode: QuirksMode) {
++        let mode_bits = match mode {
++            QuirksMode::NoQuirks => 0,
++            QuirksMode::LimitedQuirks => 1,
++            QuirksMode::Quirks => 2,
++        };
++        let flags = (self.flags.bits() & !QUIRKS_MODE_MASK) | (mode_bits << QUIRKS_MODE_SHIFT);
++        self.flags = NodeFlags::from_bits_retain(flags);
++    }
++
+     /// Our id. Only meaningful while the node is live in its tree: a node taken out by a
+     /// removal reads its freed slot's version as 0, so keep the id it was removed by instead.
+     #[inline]
+diff --git a/src/node/serialize.rs b/src/node/serialize.rs
+index 08a5310..5dfb9a3 100644
+--- a/src/node/serialize.rs
++++ b/src/node/serialize.rs
+@@ -3,8 +3,12 @@
+ #[cfg(feature = "svg")]
+ use std::collections::HashSet;
+
++#[cfg(feature = "svg")]
++use euclid::{Point2D, Rect, Size2D};
+ use html_escape::{encode_quoted_attribute_to_string, encode_text_to_string};
+ use markup5ever::{Namespace, local_name, ns};
++#[cfg(feature = "svg")]
++use style::values::computed::CSSPixelLength;
+ use style_traits::values::ToCss;
+ use stylo_taffy::CopyStyleGetters;
+
+@@ -28,6 +32,11 @@ struct SerializeOpts {
+     skip_root_transform: bool,
+     /// Leave the root background to CSS box painting rather than usvg
+     skip_root_background: bool,
++    /// The document viewport in CSS pixels, for resolving viewport units in
++    /// inline-SVG geometry attributes that usvg cannot parse. `None` for plain
++    /// HTML serialization.
++    #[cfg_attr(not(feature = "svg"), allow(dead_code))]
++    svg_viewport: Option<(f32, f32)>,
+ }
+
+ struct SnapshotStamp {
+@@ -43,6 +52,7 @@ impl SerializeOpts {
+             xml_namespaces: false,
+             skip_root_transform: false,
+             skip_root_background: false,
++            svg_viewport: None,
+         }
+     }
+ }
+@@ -55,6 +65,45 @@ fn svg_snapshot_id(index: u32, prefix: u32) -> String {
+     format!("{SVG_SNAPSHOT_ID_SEED}{prefix}-{index}")
+ }
+
++/// Attributes whose value usvg parses as a `<length>` but which may be written
++/// in viewport units, which svgtypes does not understand.
++#[cfg(feature = "svg")]
++const SVG_GEOMETRY_ATTRS: [&str; 12] = [
++    "x",
++    "y",
++    "width",
++    "height",
++    "cx",
++    "cy",
++    "r",
++    "rx",
++    "ry",
++    "dx",
++    "dy",
++    "stroke-width",
++];
++
++/// Resolve a viewport-relative length (`100vh`, `-10vw`, `2.5vmin`, `3vmax`)
++/// against the document viewport in CSS pixels. Returns `None` for any other
++/// value, leaving it untouched.
++#[cfg(feature = "svg")]
++fn resolve_viewport_unit(value: &str, viewport: (f32, f32)) -> Option<f32> {
++    let value = value.trim();
++    let number_len = value.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len();
++    let (number, unit) = value.split_at(number_len);
++    let number: f32 = number.trim().parse().ok()?;
++
++    let (width, height) = viewport;
++    let basis = match unit {
++        "vh" => height,
++        "vw" => width,
++        "vmin" => width.min(height),
++        "vmax" => width.max(height),
++        _ => return None,
++    };
++    Some(number * basis / 100.0)
++}
++
+ /// Writes an attribute's serialized name, per the HTML fragment serialization algorithm
+ fn write_attr_name(attr: &Attribute, writer: &mut String) {
+     match *attr.namespace() {
+@@ -129,6 +178,44 @@ fn write_xml_attr_name(
+     true
+ }
+
++/// The computed CSS `transform` of an SVG element as an SVG `transform`
++/// attribute value, or `None` when it is the identity.
++///
++/// An SVG element has no CSS layout box to resolve against, so the reference
++/// box is empty. That matches the initial `transform-origin: 0 0` an SVG
++/// element uses; a percentage in the transform itself would resolve against
++/// the object bounding box, which usvg has not computed when it parses this.
++fn svg_transform_attr(style: &style::properties::ComputedValues) -> Option<String> {
++    let reference_box = Rect::new(
++        Point2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
++        Size2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
++    );
++    let matrix = crate::resolve_2d_transform(style.get_box(), reference_box)?;
++    let [a, b, c, d, e, f] = matrix.as_coeffs();
++    Some(format!("matrix({a} {b} {c} {d} {e} {f})"))
++}
++
++/// Remove the `transform` and `transform-origin` declarations from a `style`
++/// attribute value.
++///
++/// usvg splits a `style` attribute into properties and lets one override the
++/// same-named presentation attribute. A surviving `transform: translate(...)`
++/// would replace the matrix this module resolved (its CSS syntax is not SVG
++/// transform syntax, so usvg would drop it), and a `transform-origin` would be
++/// applied around that matrix a second time.
++fn strip_transform_declarations(style: &str) -> String {
++    style
++        .split(';')
++        .filter(|declaration| {
++            let property = declaration.split_once(':').map_or("", |(name, _)| name);
++            let property = property.trim();
++            !property.eq_ignore_ascii_case("transform")
++                && !property.eq_ignore_ascii_case("transform-origin")
++        })
++        .collect::<Vec<_>>()
++        .join(";")
++}
++
+ impl Node {
+     /// Renders the HTML of this node and all its children as a `String` without extra whitespace.
+     ///
+@@ -194,6 +281,7 @@ impl Node {
+             xml_namespaces: true,
+             skip_root_transform: true,
+             skip_root_background: true,
++            svg_viewport: crate::document::svg_viewport(),
+         };
+         let prefix = self.choose_svg_snapshot_prefix();
+         let mut stamp = SnapshotStamp {
+@@ -219,6 +307,9 @@ impl Node {
+             xml_namespaces: true,
+             skip_root_transform: true,
+             skip_root_background: true,
++            // Geometry values cannot contain the snapshot seed, so the scan
++            // does not need the viewport.
++            svg_viewport: None,
+         };
+         let mut source = String::new();
+         self.write_outer_html_in_style(&mut source, opts, 0, None);
+@@ -298,6 +389,7 @@ impl Node {
+             xml_namespaces: false,
+             skip_root_transform: false,
+             skip_root_background: false,
++            svg_viewport: None,
+         };
+         self.write_outer_html_in_style(writer, opts, 0, None);
+     }
+@@ -419,6 +511,28 @@ impl Node {
+                             style_stamp = Some(format!("mix-blend-mode:{}", blend.to_css_string()));
+                         }
+                     }
++                    // A CSS transform on an SVG descendant has no CSS box to
++                    // apply to: the subtree is painted from the usvg snapshot,
++                    // which only ever saw the DOM attributes. Stamp the
++                    // resolved matrix onto the `transform` attribute (after
++                    // any authored one) so usvg's bounds include it.
++                    if *data.namespace() == ns!(svg)
++                        && let Some(matrix) = svg_transform_attr(style)
++                    {
++                        let authored = data
++                            .attrs()
++                            .iter()
++                            .find(|attr| {
++                                *attr.namespace() == ns!() && &*attr.name.local == "transform"
++                            })
++                            .map(|attr| attr.value.trim())
++                            .filter(|value| !value.is_empty());
++                        let mut value = matrix;
++                        if let Some(authored) = authored {
++                            value = format!("{authored} {value}");
++                        }
++                        stamps.push(("transform", value));
++                    }
+                     // usvg only sees the serialized SVG snapshot, never the document
+                     // stylesheet. Stamp computed fill and stroke on the snapshot root
+                     // when non-initial, and on descendants only when the value differs
+@@ -615,6 +729,9 @@ impl Node {
+                     }
+                     _ => None,
+                 };
++                // Whether the stamp above replaced the element's `transform`
++                // attribute with the matrix resolved from its computed style.
++                let transform_stamped = stamps.iter().any(|(name, _)| *name == "transform");
+                 for attr in data.attrs() {
+                     if opts.skip_root_transform
+                         && nesting == 0
+@@ -645,7 +762,24 @@ impl Node {
+                             value = std::borrow::Cow::Owned(value.replace("currentColor", color));
+                         }
+                     }
++                    // usvg's length parser knows `px`/`em`/`%` but not viewport
++                    // units, and silently drops the attribute to `0` otherwise.
++                    // Resolve them here against the document viewport.
++                    #[cfg(feature = "svg")]
++                    if let Some(viewport) = opts.svg_viewport {
++                        if *attr.namespace() == ns!()
++                            && SVG_GEOMETRY_ATTRS
++                                .iter()
++                                .any(|name| *name == &*attr.name.local)
++                            && let Some(px) = resolve_viewport_unit(value.as_ref(), viewport)
++                        {
++                            value = std::borrow::Cow::Owned(format!("{px}"));
++                        }
++                    }
+                     if *attr.namespace() == ns!() && &*attr.name.local == "style" {
++                        if transform_stamped {
++                            value = std::borrow::Cow::Owned(strip_transform_declarations(&value));
++                        }
+                         if let Some(stamp) = style_stamp.take() {
+                             value = std::borrow::Cow::Owned(format!("{value};{stamp}"));
+                         }
+diff --git a/src/resolve.rs b/src/resolve.rs
+index 63de3d3..6f96349 100644
+--- a/src/resolve.rs
++++ b/src/resolve.rs
+@@ -168,6 +168,9 @@ impl BaseDocument {
+         } else {
+             self.invalidate_inline_contexts_using(&families);
+         }
++        // The new faces also change the metrics behind `ch`/`ex`/`cap`/`ic`/
++        // `lh`/`rlh`, so recompute the styles that use them.
++        self.restyle_font_relative_units();
+     }
+
+     /// Start a new frame at `now` (on the same clock as the document's
+@@ -644,6 +647,14 @@ impl BaseDocument {
+     }
+
+     pub fn resolve_layout_children(&mut self) {
++        // Inline `<svg>` is serialized for usvg while this pass builds boxes.
++        // The serializer can only reach the node, not the document, so publish
++        // the viewport here for `vh`/`vw`/`vmin`/`vmax` conversion.
++        #[cfg(feature = "svg")]
++        crate::document::with_svg_viewport(self.viewport.logical_size(), || {
++            resolve_layout_children_recursive(self, self.root_node().id());
++        });
++        #[cfg(not(feature = "svg"))]
+         resolve_layout_children_recursive(self, self.root_node().id());
+
+         fn resolve_layout_children_recursive(doc: &mut BaseDocument, node_id: NodeId) {
+diff --git a/src/stylo/device.rs b/src/stylo/device.rs
+index 23a4b86..b70b1bf 100644
+--- a/src/stylo/device.rs
++++ b/src/stylo/device.rs
+@@ -43,6 +43,8 @@ bitflags! {
+         const COLOR_SCHEME = 0b0000_0100;
+         /// The media type (e.g. screen/print) changed.
+         const MEDIA_TYPE = 0b0000_1000;
++        /// The document's quirks mode changed.
++        const QUIRKS_MODE = 0b0001_0000;
+     }
+ }
+
+@@ -68,13 +70,14 @@ pub(crate) fn make_device(
+     viewport: &Viewport,
+     media_type: MediaType,
+     font_ctx: Arc<Mutex<FontContext>>,
++    quirks_mode: QuirksMode,
+ ) -> Device {
+     Device::new(
+         ComputedValues::initial_values_with_font_override(Font::initial_values()),
+         Box::new(BlitzFontMetricsProvider { font_ctx }),
+         "Submit Query".into(),
+         document_random_hasher_key(),
+-        make_media_data(viewport, media_type),
++        make_media_data(viewport, media_type, quirks_mode),
+     )
+ }
+
+@@ -87,7 +90,11 @@ fn document_random_hasher_key() -> (u64, u64) {
+
+ /// The [`MediaData`] (the media-query-visible state of the [`Device`]) for the given viewport
+ /// and media type.
+-pub(crate) fn make_media_data(viewport: &Viewport, media_type: MediaType) -> MediaData {
++pub(crate) fn make_media_data(
++    viewport: &Viewport,
++    media_type: MediaType,
++    quirks_mode: QuirksMode,
++) -> MediaData {
+     let (width, height) = viewport.logical_size();
+     let viewport_size = euclid::Size2D::new(width, height);
+     let device_pixel_ratio = euclid::Scale::new(viewport.scale());
+@@ -96,7 +103,7 @@ pub(crate) fn make_media_data(viewport: &Viewport, media_type: MediaType) -> Med
+         viewport_size,
+         device_size: viewport_size * device_pixel_ratio,
+         device_pixel_ratio,
+-        quirks_mode: QuirksMode::NoQuirks,
++        quirks_mode,
+         prefers_color_scheme: match viewport.color_scheme {
+             ColorScheme::Light => PrefersColorScheme::Light,
+             ColorScheme::Dark => PrefersColorScheme::Dark,
+diff --git a/src/stylo/dom.rs b/src/stylo/dom.rs
+index 06005ae..fe58d43 100644
+--- a/src/stylo/dom.rs
++++ b/src/stylo/dom.rs
+@@ -67,7 +67,7 @@ impl<'a> TDocument for BlitzNode<'a> {
+     }
+
+     fn quirks_mode(&self) -> QuirksMode {
+-        QuirksMode::NoQuirks
++        self.document_quirks_mode()
+     }
+
+     fn shared_lock(&self) -> &SharedRwLock {
+diff --git a/src/stylo/presentational_hints.rs b/src/stylo/presentational_hints.rs
+index 68d0733..7b12392 100644
+--- a/src/stylo/presentational_hints.rs
++++ b/src/stylo/presentational_hints.rs
+@@ -7,6 +7,7 @@ use selectors::sink::Push;
+ use style::Atom;
+ use style::applicable_declarations::ApplicableDeclarationBlock;
+ use style::color::AbsoluteColor;
++use style::context::QuirksMode;
+ use style::properties::{Importance, PropertyDeclaration, PropertyDeclarationBlock};
+ use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
+ use style::servo_arc::Arc as ServoArc;
+@@ -695,6 +696,36 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
+             )));
+         }
+
++        // SVG `display` is a presentation attribute on every SVG element
++        // (https://svgwg.org/svg2-draft/painting.html#DisplayProperty), so
++        // `<g display="none">` and `<svg display="block">` both honour it.
++        // Without the mapping an `<svg display="block">` stays an
++        // inline-level replaced box, and a `<g display="none">` keeps
++        // painting its subtree.
++        if *name == local_name!("display")
++            && **elem.namespace() == *"http://www.w3.org/2000/svg"
++        {
++            use style::values::specified::Display;
++            let display = match value {
++                "none" => Some(Display::None),
++                "contents" => Some(Display::Contents),
++                "block" => Some(Display::Block),
++                "inline" => Some(Display::Inline),
++                "inline-block" => Some(Display::InlineBlock),
++                "flow-root" => Some(Display::FlowRoot),
++                "flex" => Some(Display::Flex),
++                "inline-flex" => Some(Display::InlineFlex),
++                "grid" => Some(Display::Grid),
++                "inline-grid" => Some(Display::InlineGrid),
++                "table" => Some(Display::Table),
++                "inline-table" => Some(Display::InlineTable),
++                _ => None,
++            };
++            if let Some(display) = display {
++                hints.push(PropertyDeclaration::Display(display));
++            }
++        }
++
+         if *name == local_name!("bgcolor") {
+             use style::values::specified::Color;
+             if let Some((r, g, b, a)) = parse_color_attr(value) {
+@@ -718,6 +749,64 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
+         (!block.is_empty()).then(|| ServoArc::new(node.guard().wrap(block)))
+     };
+
++    // Quirks-mode UA rules that no stylesheet can express: the mode is
++    // known only here, and they depend on computed display/float/position
++    // that a selector cannot read. `owner_doc()` walks to the root, so
++    // only ask for the few elements that can use the answer.
++    let is_html_table = *tag == local_name!("table") && *elem.namespace() == ns!(html);
++    let is_html_root = *tag == local_name!("html") && *elem.namespace() == ns!(html);
++    if (is_html_table || is_html_root)
++        && node.owner_doc().document_quirks_mode() == QuirksMode::Quirks
++    {
++        if is_html_table {
++            use style::properties::{CSSWideKeyword, LonghandId};
++            use style::values::specified::{Color, ColorPropertyValue};
++            // The quirks table rule resets the inherited font and text
++            // properties to their initial values. `color` is deliberately
++            // not reset: the quirk below makes it inherit from <body>.
++            // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
++            for longhand in [
++                LonghandId::FontWeight,
++                LonghandId::FontStyle,
++                LonghandId::FontVariantCaps,
++                LonghandId::FontVariantEastAsian,
++                LonghandId::FontVariantLigatures,
++                LonghandId::FontVariantNumeric,
++                LonghandId::FontVariantAlternates,
++                LonghandId::FontVariantPosition,
++                LonghandId::FontVariantEmoji,
++                LonghandId::FontSize,
++                LonghandId::LineHeight,
++                LonghandId::TextWrapMode,
++                LonghandId::WhiteSpaceCollapse,
++                LonghandId::TextAlign,
++            ] {
++                hints.push(PropertyDeclaration::css_wide_keyword(
++                    longhand,
++                    CSSWideKeyword::Initial,
++                ));
++            }
++            // A table takes its color from <body> (or the initial value
++            // when there is none), not from its parent.
++            // https://quirks.spec.whatwg.org/#the-tables-inherit-color-from-body-quirk
++            hints.push(PropertyDeclaration::Color(ColorPropertyValue(
++                Color::InheritFromBodyQuirk,
++            )));
++        }
++
++        // The html element fills the viewport quirk: a root element whose
++        // block size is auto fills the initial containing block.
++        // https://quirks.spec.whatwg.org/#the-html-element-fills-the-viewport-quirk
++        if is_html_root {
++            use style::values::generics::{NonNegative, length::Size};
++            use style::values::specified::{LengthPercentage, NoCalcPercentage};
++            let full = Size::LengthPercentage(NonNegative(LengthPercentage::Percentage(
++                NoCalcPercentage::new(1.0),
++            )));
++            hints.push(PropertyDeclaration::Height(full));
++        }
++    }
++
+     // A table's `cellpadding` attribute maps to the padding of its cells (not
+     // those of nested tables), as a pixel length.
+     // https://html.spec.whatwg.org/multipage/rendering.html#tables-2

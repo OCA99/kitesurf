@@ -1,0 +1,1517 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Thu, 23 Jul 2026 20:50:44 +0000
+Subject: [PATCH] Add inline-span box decorations to text layout
+
+Extend TextStyle / StyleProperty / ResolvedStyle / layout::Style with
+box-decoration fields (padding-inline, border-inline width + brush,
+background_brush, border_radius). Span enter/leave advance is charged
+as spacing gaps (like letter spacing) so spans contribute to line width
+like real CSS inline boxes, and break candidates are anchored so
+trailing decorations don't orphan onto the next line. A per-line
+span-fragment sidecar tells the painter where to draw the decorations.
+
+The charges and span boundaries are keyed by the first character of
+the span's first and last shaped cluster, as a line edge can be
+reshaped into clusters of its own. The line breaker and content widths
+add them per shaped cluster, and alignment puts them into the line's
+cluster gaps, from where glyph positions and cluster geometry read
+them.
+
+Tree-built runs and StyleRunBuilder runs belong to their style's span
+and every enclosing span (styles pushed with a parent nest in it), so a
+decorated span covers its descendants' text. A modified style pushed as
+a sibling is a span of its own. Ranged-builder runs are singleton spans.
+
+Without this, button-styled <a>/<span> elements inside inline-flow
+containers (todomvc filter pills, "Clear completed", any styled inline
+link) render as plain text.
+---
+ src/builder.rs             | 255 +++++++++++++++++++++++++++++++++++++
+ src/layout/alignment.rs    |   3 +-
+ src/layout/data.rs         | 165 +++++++++++++++++++++++-
+ src/layout/layout.rs       |  76 +++++++++++
+ src/layout/line_break.rs   | 147 ++++++++++++++++++++-
+ src/layout/mod.rs          |  16 ++-
+ src/layout/spacing.rs      |  52 +++++++-
+ src/layout/whitespace.rs   |   2 +-
+ src/resolve/mod.rs         |  35 ++++-
+ src/resolve/range.rs       |  11 ++
+ src/resolve/tree.rs        |  30 +++--
+ src/style/mod.rs           | 172 +++++++++++++++++++++++++
+ src/tests/test_builders.rs |   5 +
+ src/tests/utils/asserts.rs |  21 +++
+ 14 files changed, 962 insertions(+), 28 deletions(-)
+
+diff --git a/src/builder.rs b/src/builder.rs
+index 586247d..cc49838 100644
+--- a/src/builder.rs
++++ b/src/builder.rs
+@@ -8,6 +8,7 @@ use super::context::LayoutContext;
+ use super::style::{Brush, StyleProperty, TextStyle};
+
+ use super::layout::Layout;
++use super::layout::{SpanBoundary, SpanEdge};
+
+ use alloc::string::String;
+ use core::ops::RangeBounds;
+@@ -300,6 +301,12 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
+         self.lcx.style_runs.push(StyleRun {
+             style_index,
+             range: range.into(),
++            // Styles pushed with a parent nest in it, so like a tree-built run, a run belongs to
++            // its style's span and to every enclosing span, and a decorated span covers its
++            // descendants' text. A modified style pushed as a sibling is a span of its own.
++            tree_span_index: Some(style_index),
++            is_span_first: true,
++            is_span_last: true,
+         });
+     }
+
+@@ -394,6 +401,12 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
+             self.lcx.style_runs.push(StyleRun {
+                 style_index: 0,
+                 range: (0..0).into(),
++                tree_span_index: None,
++                // Empty layout: flag conservatively as a singleton.
++                // The flag values are inert: there are no clusters
++                // to charge span advance to.
++                is_span_first: true,
++                is_span_last: true,
+             });
+         }
+         build_into_layout(layout, text, self.lcx, self.fcx, self.options);
+@@ -571,6 +584,13 @@ fn build_into_layout<B: Brush>(
+         lcx.style_runs.push(StyleRun {
+             style_index: 0,
+             range: (0..0).into(),
++            tree_span_index: None,
++            // Empty layout: flag conservatively as a singleton.
++            // The default ResolvedStyle has empty BoxDecorations
++            // anyway, so the line-breaker will not charge any
++            // span advance for it; the flag values are inert.
++            is_span_first: true,
++            is_span_last: true,
+         });
+     }
+     assert!(
+@@ -713,4 +733,239 @@ fn build_into_layout<B: Brush>(
+             (cluster < clusters.len()).then_some(cluster as u32);
+         layout.data.place_inline_object(box_index);
+     }
++
++    compute_span_edges(layout, lcx);
++}
++
++/// Computes per-cluster inline advances and span boundaries for
++/// decorated inline spans. Boundaries are separate from advances
++/// because a background-only span still needs a fragment.
++/// Tree-built runs contribute to their source span and every ancestor;
++/// flat runs use their explicit first/last flags.
++///
++/// Why post-shaping: clusters don't exist before shaping.
++/// Why on absolute text offsets: a single StyleRun can span
++/// multiple shaped runs (font / script / bidi splits). A cluster's
++/// absolute byte offset is the `text_byte_start` of its first
++/// character, comparable to StyleRun.range.
++///
++/// The contributions are applied as spacing gaps (see
++/// `layout::spacing::EffectiveSpacing::gaps`): the lead is a gap
++/// visually before the cluster's atom and the trail a gap after
++/// it, so line breaking, content widths, glyph positions and
++/// cluster geometry all see the padding+border, the same way they
++/// see letter spacing. Like letter spacing, the gaps are applied in
++/// visual order, so this is LTR-only.
++///
++fn compute_span_edges<B: Brush>(layout: &mut Layout<B>, lcx: &LayoutContext<B>) {
++    let data = &mut layout.data;
++    data.span_edges.clear();
++    data.span_starts.clear();
++    data.span_ends.clear();
++
++    let decoration_edges = |style_index: u16| {
++        let decos = &lcx.style_table[usize::from(style_index)].box_decorations;
++        let lead = decos.padding_inline_start + decos.border_inline_start_width;
++        let trail = decos.padding_inline_end + decos.border_inline_end_width;
++        (lead, trail, decos.background_brush.is_some())
++    };
++    let needs_span = |style_index: u16| {
++        let (lead, trail, has_background) = decoration_edges(style_index);
++        lead > 0.0 || trail > 0.0 || has_background
++    };
++    let has_decorated_span = lcx.style_runs.iter().any(|style_run| {
++        if needs_span(style_run.style_index) {
++            return true;
++        }
++        let Some(mut span_index) = style_run.tree_span_index else {
++            return false;
++        };
++        loop {
++            if needs_span(span_index) {
++                return true;
++            }
++            let parent = lcx.style_table[usize::from(span_index)].parent;
++            if parent == span_index {
++                return false;
++            }
++            span_index = parent;
++        }
++    });
++    if !has_decorated_span {
++        return;
++    }
++
++    let shaped_text = &data.shaped_text;
++    let characters = shaped_text.characters();
++    let clusters = shaped_text.shaped_clusters();
++
++    // Shaped clusters are stored in logical order, so their
++    // absolute offsets ascend and a single sweep finds the first
++    // and last cluster of each (sorted, non-overlapping) style run.
++    // A run with no clusters in range, which happens when a span
++    // contains only collapsed whitespace, contributes nothing.
++    let mut style_run_idx = 0;
++    let mut first_last: alloc::vec::Vec<Option<(usize, usize)>> =
++        alloc::vec![None; lcx.style_runs.len()];
++    for (ci, cluster) in clusters.iter().enumerate() {
++        let abs = characters[cluster.chars_range().start as usize].text_byte_start as usize;
++        while style_run_idx < lcx.style_runs.len()
++            && lcx.style_runs[style_run_idx].range.end <= abs
++        {
++            style_run_idx += 1;
++        }
++        let Some(style_run) = lcx.style_runs.get(style_run_idx) else {
++            break;
++        };
++        if abs < style_run.range.start {
++            continue;
++        }
++        let entry = &mut first_last[style_run_idx];
++        match entry {
++            Some((_, last)) => *last = ci,
++            None => *entry = Some((ci, ci)),
++        }
++    }
++
++    // A tree span can receive text through any descendant. Accumulate
++    // each run's cluster range into every enclosing tree span before
++    // placing that span's decoration boundaries.
++    let mut tree_span_first_last = alloc::vec::Vec::new();
++    for (style_run, run_clusters) in lcx.style_runs.iter().zip(first_last.iter().copied()) {
++        let (Some(mut span_index), Some((first, last))) = (style_run.tree_span_index, run_clusters)
++        else {
++            continue;
++        };
++        if tree_span_first_last.is_empty() {
++            tree_span_first_last.resize(lcx.style_table.len(), None);
++        }
++        loop {
++            let entry = &mut tree_span_first_last[usize::from(span_index)];
++            match entry {
++                Some((_, span_last)) => *span_last = last,
++                None => *entry = Some((first, last)),
++            }
++            let parent = lcx.style_table[usize::from(span_index)].parent;
++            if parent == span_index {
++                break;
++            }
++            span_index = parent;
++        }
++    }
++
++    // Boundaries and charges are keyed by the first character of the
++    // span's first and last shaped cluster, so that reshaped line
++    // edges, whose clusters differ from the source ones, find them.
++    let cluster_char = |cluster: usize| clusters[cluster].chars_range().start;
++    let mut edges = alloc::vec::Vec::new();
++    let mut charge = |first: usize, last: usize, lead: f32, trail: f32| {
++        if lead != 0.0 {
++            edges.push(SpanEdge {
++                char_index: cluster_char(first),
++                lead,
++                trail: 0.0,
++            });
++        }
++        if trail != 0.0 {
++            edges.push(SpanEdge {
++                char_index: cluster_char(last),
++                lead: 0.0,
++                trail,
++            });
++        }
++    };
++
++    for (style_run, entry) in lcx.style_runs.iter().zip(first_last) {
++        let Some((first, last)) = entry else {
++            continue;
++        };
++        if style_run.tree_span_index.is_some() {
++            continue;
++        }
++        let (span_lead, span_trail, has_background) = decoration_edges(style_run.style_index);
++        let lead = if style_run.is_span_first {
++            span_lead
++        } else {
++            0.0
++        };
++        let trail = if style_run.is_span_last {
++            span_trail
++        } else {
++            0.0
++        };
++        charge(first, last, lead, trail);
++        if lead <= 0.0 && trail <= 0.0 && !has_background {
++            continue;
++        }
++        if style_run.is_span_first {
++            data.span_starts.push(SpanBoundary {
++                char_index: cluster_char(first),
++                style_index: style_run.style_index,
++            });
++        }
++        if style_run.is_span_last {
++            data.span_ends.push(SpanBoundary {
++                char_index: cluster_char(last),
++                style_index: style_run.style_index,
++            });
++        }
++    }
++
++    // Tree style IDs are allocated parent-first, so starts on the
++    // same character are pushed outer-to-inner. Ends are reversed by
++    // character below to pop inner-to-outer.
++    for (style_index, entry) in tree_span_first_last.into_iter().enumerate() {
++        let Some((first, last)) = entry else {
++            continue;
++        };
++        let style_index = u16::try_from(style_index).expect("style index fits u16");
++        let (lead, trail, has_background) = decoration_edges(style_index);
++        charge(first, last, lead, trail);
++        if lead <= 0.0 && trail <= 0.0 && !has_background {
++            continue;
++        }
++        data.span_starts.push(SpanBoundary {
++            char_index: cluster_char(first),
++            style_index,
++        });
++        data.span_ends.push(SpanBoundary {
++            char_index: cluster_char(last),
++            style_index,
++        });
++    }
++
++    data.span_starts.sort_by_key(|boundary| boundary.char_index);
++    data.span_ends.sort_by_key(|boundary| boundary.char_index);
++    let mut end = 0;
++    while end < data.span_ends.len() {
++        let char_index = data.span_ends[end].char_index;
++        let mut next = end + 1;
++        while next < data.span_ends.len() && data.span_ends[next].char_index == char_index {
++            next += 1;
++        }
++        data.span_ends[end..next].reverse();
++        end = next;
++    }
++
++    edges.sort_by_key(|edge| edge.char_index);
++    for edge in edges {
++        match data.span_edges.last_mut() {
++            Some(last) if last.char_index == edge.char_index => {
++                last.lead += edge.lead;
++                last.trail += edge.trail;
++            }
++            _ => data.span_edges.push(edge),
++        }
++    }
++
++    for (run, shaped_run) in data.runs.iter_mut().zip(shaped_text.runs()) {
++        let chars = shaped_run.characters_range;
++        let first = data
++            .span_edges
++            .partition_point(|edge| edge.char_index < chars.start);
++        run.has_span_edges = data
++            .span_edges
++            .get(first)
++            .is_some_and(|edge| edge.char_index < chars.end);
++    }
+ }
+diff --git a/src/layout/alignment.rs b/src/layout/alignment.rs
+index fa431d5..375403d 100644
+--- a/src/layout/alignment.rs
++++ b/src/layout/alignment.rs
+@@ -151,7 +151,8 @@ pub(crate) fn align<B: Brush>(layout: &mut LayoutData<B>) {
+         for item_idx in line.item_range {
+             let item = &layout.line_items[item_idx];
+             let spacing =
+-                EffectiveSpacing::new(layout.runs[item.index].spacing, line.justification);
++                EffectiveSpacing::new(layout.runs[item.index].spacing, line.justification)
++                    .with_span_edges(layout.span_edges(item.index));
+             let gaps_start = (!spacing.is_zero()).then(|| {
+                 let gaps_start = cluster_gaps.len() as u32;
+                 push_cluster_gaps(
+diff --git a/src/layout/data.rs b/src/layout/data.rs
+index c90021b..b805d05 100644
+--- a/src/layout/data.rs
++++ b/src/layout/data.rs
+@@ -3,7 +3,7 @@
+
+ use crate::FloatedBox;
+ use crate::inline_box::LayoutInlineBox;
+-use crate::layout::spacing::{Gaps, Justification, Spacing};
++use crate::layout::spacing::{Gaps, Justification, SpanEdges, Spacing};
+ use crate::layout::style_metrics::{BoxMetrics, StyleMetrics, inline_box_placement};
+ use crate::layout::whitespace::whitespace_hangs;
+ use crate::layout::{ContentWidths, LineMetrics, Style};
+@@ -39,6 +39,9 @@ pub(crate) struct RunData {
+     /// This can happen when ligatures span across styles, or (awkwardly) if a style changes within
+     /// a grapheme.
+     pub(crate) has_mixed_style_atoms: bool,
++    /// Whether any of this run's characters carries inline-span box-decoration advance (see
++    /// [`LayoutData::span_edges`]).
++    pub(crate) has_span_edges: bool,
+ }
+
+ /// The metrics of a run's box. This differs from the style-derived box by taking into account any
+@@ -74,6 +77,83 @@ pub enum BreakReason {
+     Emergency,
+ }
+
++/// One inline-span box-decoration fragment rectangle on a single
++/// line of a `Layout`.
++///
++/// A "fragment" is the visible piece of an inline element (`<a>`,
++/// `<span>`, etc.) on one line. CSS lets a single styled inline
++/// element wrap across multiple lines, where each line gets its
++/// own fragment with possibly different border edges (the
++/// `box-decoration-break` property controls the details). Parley
++/// only emits fragments for single-line spans; spans that wrap
++/// produce no fragments at all and render as plain glyph runs.
++///
++/// The painter consumes this struct to draw, in order:
++/// 1. Fill `BoxDecorations.background_brush` over the rectangle.
++/// 2. Stroke top and bottom borders along the full width.
++/// 3. If `is_first_fragment`, stroke the left border.
++/// 4. If `is_last_fragment`, stroke the right border.
++/// 5. Apply rounded-corner clipping for `border_radius`. Outer
++///    corners (start-of-first-line, end-of-last-line) round; the
++///    others stay square.
++///
++/// Coordinates are line-relative: `x_start` and `x_end` are
++/// distances from the line's `inline_min_coord` (left edge of
++/// the line's content area). Combine with the line's
++/// `LineMetrics::baseline` ± ascent/descent to get absolute
++/// painter coordinates.
++#[derive(Copy, Clone, Debug, PartialEq)]
++pub struct SpanFragment {
++    /// Index into `LayoutData::styles[]` for the span's own style.
++    /// An ancestor span can have a different style index from its
++    /// descendant glyph runs; the painter reads its box decorations
++    /// through this index.
++    pub style_index: u16,
++    /// Index of the line this fragment belongs to. The painter
++    /// pairs this with `LayoutData::lines[line_index]` to get
++    /// vertical metrics (baseline, ascent, descent).
++    pub line_index: u32,
++    /// Line-relative left edge of the fragment, including any
++    /// leading padding + border charged into the breaker's `line.x`
++    /// via `cluster_lead_advance`.
++    pub x_start: f32,
++    /// Line-relative right edge, including any trailing padding +
++    /// border charged via `cluster_trail_advance`.
++    pub x_end: f32,
++    /// `true` if this fragment is the first one for its span
++    /// (i.e. the span begins on this line, at its first cluster).
++    /// Painter draws the left border + radii only when this is
++    /// true.
++    pub is_first_fragment: bool,
++    /// `true` if this fragment is the last one for its span
++    /// (i.e. the span ends on this line, at its last cluster).
++    /// Painter draws the right border + radii only when this is
++    /// true. Only single-line spans emit fragments, so both flags
++    /// are always true on the sole emitted fragment.
++    pub is_last_fragment: bool,
++}
++
++/// A span boundary at a character index: the first character of the span's first shaped cluster
++/// for a start, that of its last shaped cluster for an end. The span's horizontal advance can be
++/// zero, as with a background-only inline span.
++///
++/// Boundaries are keyed by character rather than shaped cluster, as a line edge can be reshaped
++/// into clusters of its own.
++#[derive(Copy, Clone, Debug, PartialEq)]
++pub(crate) struct SpanBoundary {
++    pub(crate) char_index: u32,
++    pub(crate) style_index: u16,
++}
++
++/// The inline-span box-decoration advance charged at a character: the lead of the spans whose
++/// first shaped cluster starts at it and the trail of those whose last shaped cluster does.
++#[derive(Copy, Clone, Debug, PartialEq)]
++pub(crate) struct SpanEdge {
++    pub(crate) char_index: u32,
++    pub(crate) lead: f32,
++    pub(crate) trail: f32,
++}
++
+ #[derive(Clone, Default, Debug, PartialEq)]
+ pub(crate) struct LineData {
+     /// Range of the source text.
+@@ -222,6 +302,51 @@ pub(crate) struct LayoutData<B: Brush> {
+     pub(crate) shaped_text: ShapedText,
+     pub(crate) runs: Vec<RunData>,
+
++    /// Inline-span box-decoration advance, sorted by character: the
++    /// `padding_inline_start + border_inline_start_width` of every span
++    /// at the first character of its first shaped cluster, and the
++    /// `padding_inline_end + border_inline_end_width` at that of its
++    /// last shaped cluster. Empty when no span contributes a nonzero
++    /// inline advance; background-only spans still have fragment
++    /// boundaries.
++    ///
++    /// A shaped cluster's lead is charged as a spacing gap visually
++    /// before its atom and its trail as a gap after it (see
++    /// `EffectiveSpacing::gaps`), so line breaking, content widths,
++    /// glyph positions and hit-testing all include them without the
++    /// shaped advances changing. Keyed by character, so reshaped line
++    /// edges find them too.
++    pub(crate) span_edges: Vec<SpanEdge>,
++
++    /// Span boundaries for fragment generation, including boundaries whose
++    /// corresponding inline advance is zero.
++    pub(crate) span_starts: Vec<SpanBoundary>,
++    pub(crate) span_ends: Vec<SpanBoundary>,
++
++    /// Per-line inline-span fragment rectangles. Each entry
++    /// describes one rectangle the painter should fill (with
++    /// `BoxDecorations.background_brush`) and stroke (with the
++    /// per-edge `border_*_brush` values), one per styled span on
++    /// each line. Generated by the line-breaker's post-pass after
++    /// all lines are committed (see `BreakLines::compute_span_fragments`).
++    ///
++    /// Limitations:
++    /// - Only emits fragments for spans whose first and last
++    ///   cluster are on the *same* line (single-line spans). A
++    ///   span that wraps mid-text gets no fragment, falling back
++    ///   to plain glyph rendering on every line. CSS spec calls
++    ///   this `box-decoration-break: slice`; multi-line spans are
++    ///   not sliced.
++    /// - LTR-only: x_start / x_end are line-relative measured
++    ///   left-to-right. RTL bidi runs may produce visually wrong
++    ///   fragments. Defer until needed.
++    /// - Empty spans (whitespace-collapsed to nothing) emit no
++    ///   fragment because they have no clusters.
++    ///
++    /// Sorted by `line_index` then `x_start` so the painter can
++    /// iterate per-line in spatial order without an extra sort.
++    pub(crate) span_fragments: Vec<SpanFragment>,
++
+     // Settings for line breaking and alignment
+     pub(crate) alignment_setting: super::Alignment,
+     pub(crate) alignment_options: super::AlignmentOptions,
+@@ -275,6 +400,10 @@ impl<B: Brush> Default for LayoutData<B> {
+             floated_boxes: Vec::new(),
+             shaped_text: ShapedText::new(),
+             runs: Vec::new(),
++            span_edges: Vec::new(),
++            span_starts: Vec::new(),
++            span_ends: Vec::new(),
++            span_fragments: Vec::new(),
+             lines: Vec::new(),
+             line_items: Vec::new(),
+             reshaped: ReshapedText::new(),
+@@ -308,6 +437,10 @@ impl<B: Brush> LayoutData<B> {
+         self.floated_boxes.clear();
+         self.shaped_text.clear();
+         self.runs.clear();
++        self.span_edges.clear();
++        self.span_starts.clear();
++        self.span_ends.clear();
++        self.span_fragments.clear();
+         self.lines.clear();
+         self.line_items.clear();
+         self.reshaped.clear();
+@@ -406,11 +539,21 @@ impl<B: Brush> LayoutData<B> {
+             spacing,
+             run_box,
+             has_mixed_style_atoms,
++            // Set by `compute_span_edges` once every run is shaped.
++            has_span_edges: false,
+         };
+
+         self.runs.push(run);
+     }
+
++    /// The inline-span box decorations charged to the clusters of run `run_idx`, if it has any.
++    #[inline(always)]
++    pub(crate) fn span_edges(&self, run_idx: usize) -> Option<SpanEdges<'_>> {
++        self.runs[run_idx].has_span_edges.then(|| SpanEdges {
++            edges: &self.span_edges,
++        })
++    }
++
+     /// Calculates the min- and max-content widths of the layout.
+     ///
+     /// The max-content width is the widest line when breaking only at forced breaks. The
+@@ -524,11 +667,17 @@ impl ContentWidthsMeasurer {
+         for (run_idx, run) in layout_data.runs.iter().enumerate() {
+             let slice = layout_data.shaped_text.run_slice(run_idx as u32);
+             let run_spacing = run.spacing;
++            let span_edges = layout_data.span_edges(run_idx);
+
+-            if run_spacing.is_zero() {
+-                self.measure_text_run::<B, false>(&layout_data.styles, slice, run_spacing);
++            if run_spacing.is_zero() && span_edges.is_none() {
++                self.measure_text_run::<B, false>(&layout_data.styles, slice, run_spacing, None);
+             } else {
+-                self.measure_text_run::<B, true>(&layout_data.styles, slice, run_spacing);
++                self.measure_text_run::<B, true>(
++                    &layout_data.styles,
++                    slice,
++                    run_spacing,
++                    span_edges,
++                );
+             }
+         }
+
+@@ -559,13 +708,15 @@ impl ContentWidthsMeasurer {
+     /// [`atom_hanging_advance`](crate::layout::whitespace::atom_hanging_advance).
+     ///
+     /// With `SPACED`, each atom's spacing gap is added along with its first cluster, as in the line
+-    /// breaker. Without `SPACED`, `spacing` is ignored.
++    /// breaker, and inline-span box decorations (`span_edges`) along with the clusters they are
++    /// charged to. Without `SPACED`, `spacing` and `span_edges` are ignored.
+     #[inline(always)]
+     fn measure_text_run<B: Brush, const SPACED: bool>(
+         &mut self,
+         styles: &[Style<B>],
+         slice: ShapedSlice<'_>,
+         spacing: Spacing,
++        span_edges: Option<SpanEdges<'_>>,
+     ) {
+         let clusters = slice.shaped_clusters();
+         // The cluster index at which nothing has been placed on the current line yet, if any.
+@@ -606,6 +757,10 @@ impl ContentWidthsMeasurer {
+                     .gaps(whitespace, cluster.is_default_ignorable())
+                     .total();
+             }
++            if SPACED && let Some(edges) = span_edges {
++                let (lead, trail) = edges.for_chars(cluster.chars_range());
++                advance += lead + trail;
++            }
+             self.running_min_width += advance;
+             self.running_max_width += advance;
+
+diff --git a/src/layout/layout.rs b/src/layout/layout.rs
+index 0179d01..b3939d8 100644
+--- a/src/layout/layout.rs
++++ b/src/layout/layout.rs
+@@ -248,6 +248,82 @@ impl<B: Brush> Layout<B> {
+         Some((line, x))
+     }
+
++    /// Returns the inline-span box-decoration fragment rectangles
++    /// emitted for this layout. Each entry describes one CSS
++    /// inline fragment that should be painted with the matching
++    /// style's `BoxDecorations` (background fill, per-edge
++    /// borders, rounded corners). Empty for layouts where no
++    /// span has non-default decorations.
++    ///
++    /// Sorted by `(line_index, x_start)`. Read alongside
++    /// `Layout::lines()` to map a fragment to its containing
++    /// line's vertical metrics. See `SpanFragment` for the
++    /// limitations.
++    pub fn span_fragments(&self) -> &[crate::layout::SpanFragment] {
++        &self.data.span_fragments
++    }
++
++    /// Test-only: the per-cluster lead/trail advance, so downstream
++    /// regression tests can verify which clusters got charged with
++    /// span-boundary advance. Hidden
++    /// from docs because the storage format is not part of the
++    /// stable API. Both are empty when no span contributes a
++    /// nonzero inline advance; background-only spans still emit
++    /// fragments without populating them.
++    #[doc(hidden)]
++    pub fn debug_cluster_sidecars(&self) -> (alloc::vec::Vec<f32>, alloc::vec::Vec<f32>) {
++        let data = &self.data;
++        if data.span_edges.is_empty() {
++            return Default::default();
++        }
++        let edges = crate::layout::spacing::SpanEdges {
++            edges: &data.span_edges,
++        };
++        data.shaped_text
++            .shaped_clusters()
++            .iter()
++            .map(|cluster| edges.for_chars(cluster.chars_range()))
++            .unzip()
++    }
++
++    /// Test-only: expose per-cluster (advance, text_offset,
++    /// style_index, glyph_len) so downstream tests can verify
++    /// where each glyph sits and which span it belongs to.
++    /// `text_offset` is relative to the start of the cluster's
++    /// shaped run and `glyph_len` is `0xFF` for a glyph stored
++    /// inline in the cluster. The advance is the shaped advance,
++    /// without the span lead/trail (see `debug_cluster_sidecars`).
++    #[doc(hidden)]
++    pub fn debug_clusters(&self) -> alloc::vec::Vec<(f32, u16, u16, u8)> {
++        let shaped_text = &self.data.shaped_text;
++        let characters = shaped_text.characters();
++        let clusters = shaped_text.shaped_clusters();
++        shaped_text
++            .runs()
++            .iter()
++            .flat_map(|run| {
++                let run_start = run.range.byte_range.start;
++                clusters[run.shaped_clusters_range.start as usize
++                    ..run.shaped_clusters_range.end as usize]
++                    .iter()
++                    .map(move |c| {
++                        let text_start =
++                            characters[c.chars_range().start as usize].text_byte_start as usize;
++                        (
++                            c.advance,
++                            (text_start - run_start) as u16,
++                            c.style_index,
++                            if c.has_inline_glyph() {
++                                0xFF
++                            } else {
++                                c.glyph_len()
++                            },
++                        )
++                    })
++            })
++            .collect()
++    }
++
+     /// Returns an iterator over the lines in the layout.
+     pub fn lines(
+         &self,
+diff --git a/src/layout/line_break.rs b/src/layout/line_break.rs
+index f4f3c2b..e505bda 100644
+--- a/src/layout/line_break.rs
++++ b/src/layout/line_break.rs
+@@ -16,7 +16,9 @@ use crate::layout::data::{AlignedSubtreeOffset, run_box_metrics};
+ use crate::layout::spacing::{EffectiveSpacing, Justification, Spacing, is_word_separator};
+ use crate::layout::style_metrics::{BoxMetrics, StyleMetrics, inline_box_placement};
+ use crate::layout::whitespace::{atom_hanging_advance, whitespace_hangs};
+-use crate::layout::{BreakReason, Layout, LayoutData, LineData, LineItemData, LineMetrics, Run};
++use crate::layout::{
++    BreakReason, Layout, LayoutData, LineData, LineItemData, LineMetrics, Run, SpanFragment,
++};
+ use crate::style::Brush;
+ use crate::{BaselineShift, OverflowWrap, TextWrapMode, VerticalAlign, WhiteSpaceCollapse};
+
+@@ -1421,6 +1423,9 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+             let characters = self.layout.data.shaped_text.characters();
+             let run_spacing = run.data.spacing;
+             let is_spaced = !run_spacing.is_zero();
++            // Inline-span box decorations, charged with the shaped clusters holding the spans'
++            // edges (see `LayoutData::span_edges`).
++            let span_edges = self.layout.data.span_edges(run_idx);
+             let first = self.state.cluster_idx;
+             let clusters = slice.shaped_clusters_in(first..slice.shaped_clusters_range().end);
+             // We treat the first shaped cluster of the line as an atom for layout purposes, even if
+@@ -1499,6 +1504,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                     self.state.mark_line_break_opportunity();
+                 }
+
++                if let Some(edges) = span_edges {
++                    let (lead, trail) = edges.for_chars(cluster.chars_range());
++                    advance += lead + trail;
++                }
++
+                 if cluster.has_internal_soft_wrap_opportunity() {
+                     self.state.mark_break_opportunity_inside_shaped_cluster(
+                         false,
+@@ -1664,6 +1674,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+             let run = Run::new(self.layout, 0, 0, self.state.run_idx, None);
+             let mut slice = run.line_slice();
+             let spacing = run.data.spacing;
++            let span_edges = self.layout.data.span_edges(self.state.run_idx);
+
+             // Like in `break_next`, we first walk the line's reshaped start.
+             let in_reshaped_start = self.state.line.in_reshaped_start;
+@@ -1701,6 +1712,10 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                         .gaps(whitespace, cluster.is_default_ignorable())
+                         .total();
+                 }
++                if let Some(edges) = span_edges {
++                    let (lead, trail) = edges.for_chars(chars.clone());
++                    advance += lead + trail;
++                }
+                 // Note the line may end inside a shaped cluster (e.g., inside a ligature). The line
+                 // then gets reshaped.
+                 self.state.append_shaped_cluster_to_line(
+@@ -1927,6 +1942,122 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+     }
+ }
+
++impl<B: Brush> BreakLines<'_, B> {
++    /// Post-pass: walk every committed line and emit a
++    /// `SpanFragment` for each inline span whose first and last
++    /// cluster live on that line (single-line spans).
++    ///
++    /// Explicit span boundaries mark the first and last clusters,
++    /// independently of whether either boundary adds advance. A span
++    /// whose boundaries are within one line produces one fragment;
++    /// a span that straddles a line break produces none.
++    ///
++    /// Tracking is done via a small "open spans" stack of
++    /// (style_index, x_start_for_span). A lead pushes onto it, and
++    /// a trail pops and emits. If a line ends with
++    /// open spans on the stack, those are spans that wrap to the
++    /// next line, and they are discarded without a fragment.
++    fn compute_span_fragments(&mut self) {
++        let mut fragments = core::mem::take(&mut self.layout.data.span_fragments);
++        fragments.clear();
++        let data = &self.layout.data;
++        if data.span_starts.is_empty() || data.span_ends.is_empty() {
++            self.layout.data.span_fragments = fragments;
++            return;
++        }
++        struct OpenSpan {
++            style_index: u16,
++            x_start: f32,
++        }
++        let mut open_spans: Vec<OpenSpan> = Vec::new();
++
++        for (line_index, line) in self.lines.lines.iter().enumerate() {
++            let line_index = line_index as u32;
++            open_spans.clear();
++            // Line-relative running x, tracked relative to the line so
++            // the emitted x_start / x_end map cleanly onto the line's
++            // content area.
++            let mut x: f32 = 0.0;
++
++            for line_item in &self.lines.line_items[line.item_range] {
++                // The span lead/trail are charged as spacing gaps, so
++                // an atom's advance here already includes any
++                // padding+border that begins or ends in it, matching
++                // what the breaker fitted and what the glyphs paint.
++                // In-flow inline boxes are inline objects in the text
++                // runs, so their width is their cluster's advance.
++                let spacing = EffectiveSpacing::new(
++                    data.runs[line_item.index].spacing,
++                    Justification::NONE,
++                )
++                .with_span_edges(data.span_edges(line_item.index));
++                let slice = line_item.slice(data);
++                for (i, atom) in slice.atoms_start().enumerate() {
++                    let chars = atom.char_range();
++                    // Span enter: x is at the outer edge of the
++                    // leading padding+border, which is a gap before
++                    // the atom.
++                    let first_boundary = data
++                        .span_starts
++                        .partition_point(|boundary| boundary.char_index < chars.start);
++                    for boundary in data.span_starts[first_boundary..]
++                        .iter()
++                        .take_while(|boundary| boundary.char_index < chars.end)
++                    {
++                        open_spans.push(OpenSpan {
++                            style_index: boundary.style_index,
++                            x_start: x,
++                        });
++                    }
++
++                    x += atom.advance();
++                    // A grapheme split off by bidi L1 takes its spacing only once (see
++                    // `LineItemData::split_off_by_l1`).
++                    if !(i == 0 && line_item.split_off_by_l1) {
++                        x += spacing.gaps(&atom).total();
++                    }
++
++                    // Span leave: the trail is a gap after the atom,
++                    // so x is now at the outer edge of the trailing
++                    // padding+border. Use as fragment x_end.
++                    let first_boundary = data
++                        .span_ends
++                        .partition_point(|boundary| boundary.char_index < chars.start);
++                    for boundary in data.span_ends[first_boundary..]
++                        .iter()
++                        .take_while(|boundary| boundary.char_index < chars.end)
++                    {
++                        if open_spans
++                            .last()
++                            .is_some_and(|span| span.style_index == boundary.style_index)
++                        {
++                            let span = open_spans.pop().unwrap();
++                            fragments.push(SpanFragment {
++                                style_index: span.style_index,
++                                line_index,
++                                x_start: span.x_start,
++                                x_end: x,
++                                is_first_fragment: true,
++                                is_last_fragment: true,
++                            });
++                        }
++                    }
++                }
++            }
++            // Any spans left on the stack at end-of-line are
++            // multi-line spans whose trail fires later. They get no
++            // fragment.
++        }
++
++        // span_fragments are emitted in cluster-iteration order,
++        // which for LTR text is line-relative-x order, so
++        // they're already sorted by (line_index, x_start) and
++        // need no explicit sort. A change that reorders emission
++        // (for example, for RTL bidi) must sort_by_key here.
++        self.layout.data.span_fragments = fragments;
++    }
++}
++
+ impl<B: Brush> Drop for BreakLines<'_, B> {
+     fn drop(&mut self) {
+         // TODO: Maybe move all of this into `finish`?
+@@ -1960,6 +2091,11 @@ impl<B: Brush> Drop for BreakLines<'_, B> {
+         self.layout.data.height = height as f32;
+         self.layout.data.layout_max_advance = self.state.layout_max_advance;
+
++        // Compute per-line span fragments before swapping
++        // self.lines back into self.layout.data: the post-pass
++        // reads `self.lines.lines` directly.
++        self.compute_span_fragments();
++
+         // Save the computed lines to the layout
+         self.lines.swap(&mut self.layout.data);
+
+@@ -2039,7 +2175,8 @@ fn commit_line<B: Brush>(
+             text_range.1 = text_range.1.max(item_text_range.end);
+             *committed_text_run = true;
+             *needs_reorder |= bidi_level != BidiLevel::new(0);
+-            *has_spacing |= !data.runs[run_idx].spacing.is_zero();
++            *has_spacing |=
++                !data.runs[run_idx].spacing.is_zero() || data.runs[run_idx].has_span_edges;
+             lines.line_items.push(LineItemData {
+                 index: run_idx,
+                 bidi_level,
+@@ -2090,7 +2227,8 @@ fn commit_line<B: Brush>(
+             text_range.0 = text_range.0.min(item_text_range.start);
+             text_range.1 = text_range.1.max(item_text_range.end);
+             needs_reorder |= shaped_run.bidi_level != BidiLevel::new(0);
+-            has_spacing |= !layout.data.runs[run_idx].spacing.is_zero();
++            has_spacing |= !layout.data.runs[run_idx].spacing.is_zero()
++                || layout.data.runs[run_idx].has_span_edges;
+
+             lines.line_items.push(LineItemData {
+                 index: run_idx,
+@@ -2305,7 +2443,8 @@ fn hanging_whitespace<B: Brush>(
+         let effective_spacing = EffectiveSpacing::new(
+             layout.data.runs[line_item.index].spacing,
+             Justification::NONE,
+-        );
++        )
++        .with_span_edges(layout.data.span_edges(line_item.index));
+         let slice = line_item.slice(&layout.data);
+
+         for atom in slice.atoms_end().rev() {
+diff --git a/src/layout/mod.rs b/src/layout/mod.rs
+index 7dc4aa5..f6311cd 100644
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -25,7 +25,7 @@ pub(crate) mod data;
+
+ pub use alignment::{Alignment, AlignmentOptions};
+ pub use cluster::{Affinity, Cluster, ClusterPath, ClusterSide};
+-pub use data::BreakReason;
++pub use data::{BreakReason, SpanFragment};
+ pub use layout::Layout;
+ pub use line::{GlyphRun, Line, LineMetrics, PositionedInlineBox, PositionedLayoutItem};
+ pub use line_break::{
+@@ -33,7 +33,7 @@ pub use line_break::{
+ };
+ pub use run::Run;
+
+-pub(crate) use data::{LayoutData, LineData, LineItemData};
++pub(crate) use data::{LayoutData, LineData, LineItemData, SpanBoundary, SpanEdge};
+ pub(crate) use spacing::Spacing;
+
+ // TODO - Deprecation not yet active to ease internal code migration.
+@@ -42,7 +42,7 @@ pub use crate::editing::{Cursor, Selection};
+
+ // TODO - Move the following to `style` module and submodules.
+
+-use crate::style::Brush;
++use crate::style::{BoxDecorations, Brush};
+ use crate::{LineHeight, OverflowWrap, TextWrapMode, VerticalAlign, WhiteSpaceCollapse};
+
+ /// Style properties.
+@@ -57,6 +57,16 @@ pub struct Style<B: Brush> {
+     pub underline: Option<Decoration<B>>,
+     /// Strikethrough decoration.
+     pub strikethrough: Option<Decoration<B>>,
++    /// CSS box decorations (padding, border, background,
++    /// border-radius) for inline-span fragments emitted by this
++    /// style. The line-breaker uses
++    /// `box_decorations.padding_inline_*` and
++    /// `border_inline_*_width` to charge horizontal advance at
++    /// span enter/leave; the painter reads every field to draw
++    /// per-line fragments. Empty (`is_empty()`) on the default
++    /// style, which keeps upstream parley behavior unless a span
++    /// opts in.
++    pub box_decorations: BoxDecorations<B>,
+     /// Partially resolved line height, either in in layout units or dependent on metrics
+     pub(crate) line_height: LineHeight,
+     /// Vertical alignment of this style's span within the line
+diff --git a/src/layout/spacing.rs b/src/layout/spacing.rs
+index 4b4cdfd..021793b 100644
+--- a/src/layout/spacing.rs
++++ b/src/layout/spacing.rs
+@@ -6,6 +6,8 @@
+ use alloc::vec::Vec;
+ use core::ops::Range;
+ use parley_engine::shape::Whitespace;
++
++use crate::layout::SpanEdge;
+ use parley_engine::{Atom, ShapedSlice};
+
+ /// Whether the whitespace is a word separator.
+@@ -182,14 +184,39 @@ impl Default for Justification {
+     }
+ }
+
++/// The advance charged by inline-span box decorations (padding + border) where spans start
++/// (`lead`) or end (`trail`), by character; see `LayoutData::span_edges`.
++#[derive(Copy, Clone, Debug)]
++pub(crate) struct SpanEdges<'a> {
++    pub(crate) edges: &'a [SpanEdge],
++}
++
++impl SpanEdges<'_> {
++    /// The summed lead and trail charged to the characters `chars`, e.g. those of a shaped
++    /// cluster or an atom.
++    #[inline]
++    pub(crate) fn for_chars(self, chars: Range<u32>) -> (f32, f32) {
++        let first = self
++            .edges
++            .partition_point(|edge| edge.char_index < chars.start);
++        (self.edges[first..].iter())
++            .take_while(|edge| edge.char_index < chars.end)
++            .fold((0., 0.), |(lead, trail), edge| {
++                (lead + edge.lead, trail + edge.trail)
++            })
++    }
++}
++
+ /// Additional spacing to apply, including justification (if any).
+ #[derive(Copy, Clone, Debug)]
+-pub(crate) struct EffectiveSpacing {
++pub(crate) struct EffectiveSpacing<'a> {
+     spacing: Spacing,
+     justification: Justification,
++    /// Inline-span box decorations of the run, if it has any.
++    span_edges: Option<SpanEdges<'a>>,
+ }
+
+-impl EffectiveSpacing {
++impl<'a> EffectiveSpacing<'a> {
+     /// The combined [`Spacing`] and [`Justification`] effective for a run.
+     ///
+     /// To measure text for purposes like line breaking, pass [`Justification::NONE`].
+@@ -198,12 +225,23 @@ impl EffectiveSpacing {
+         Self {
+             spacing,
+             justification,
++            span_edges: None,
+         }
+     }
+
++    /// Adds the run's inline-span box decorations: a span's lead is a gap visually before the atom
++    /// holding its first cluster, its trail a gap visually after the atom holding its last one.
++    #[inline(always)]
++    pub(crate) const fn with_span_edges(mut self, span_edges: Option<SpanEdges<'a>>) -> Self {
++        self.span_edges = span_edges;
++        self
++    }
++
+     #[inline(always)]
+     pub(crate) const fn is_zero(self) -> bool {
+-        self.spacing.is_zero() && self.justification.amount_per_opportunity == 0.
++        self.spacing.is_zero()
++            && self.justification.amount_per_opportunity == 0.
++            && self.span_edges.is_none()
+     }
+
+     /// The gaps around `atom`.
+@@ -221,6 +259,12 @@ impl EffectiveSpacing {
+             gaps.after += self.justification.amount_per_opportunity;
+         }
+
++        if let Some(edges) = self.span_edges {
++            let (lead, trail) = edges.for_chars(atom.char_range());
++            gaps.before += lead;
++            gaps.after += trail;
++        }
++
+         gaps
+     }
+ }
+@@ -233,7 +277,7 @@ impl EffectiveSpacing {
+ pub(crate) fn push_cluster_gaps(
+     cluster_gaps: &mut Vec<Gaps>,
+     slice: ShapedSlice<'_>,
+-    spacing: EffectiveSpacing,
++    spacing: EffectiveSpacing<'_>,
+     is_rtl: bool,
+     split_off_by_l1: bool,
+ ) {
+diff --git a/src/layout/whitespace.rs b/src/layout/whitespace.rs
+index 57f390d..941ce05 100644
+--- a/src/layout/whitespace.rs
++++ b/src/layout/whitespace.rs
+@@ -83,7 +83,7 @@ pub(crate) fn atom_hanging_advance<B: Brush>(
+     slice: ShapedSlice<'_>,
+     atom: &Atom<'_>,
+     styles: &[Style<B>],
+-    spacing: EffectiveSpacing,
++    spacing: EffectiveSpacing<'_>,
+ ) -> (f32, bool) {
+     let mut all_hang = true;
+     let mut hanging = 0.;
+diff --git a/src/resolve/mod.rs b/src/resolve/mod.rs
+index 7829a55..bd9003b 100644
+--- a/src/resolve/mod.rs
++++ b/src/resolve/mod.rs
+@@ -11,8 +11,8 @@ pub(crate) use range::RangedStyleBuilder;
+ use alloc::{vec, vec::Vec};
+
+ use super::style::{
+-    Brush, FontFamily, FontFamilyName, FontFeature, FontFeatures, FontStyle, FontVariation,
+-    FontVariations, FontWeight, FontWidth, StyleProperty,
++    BoxDecorations, Brush, FontFamily, FontFamilyName, FontFeature, FontFeatures, FontStyle,
++    FontVariation, FontVariations, FontWeight, FontWidth, StyleProperty,
+ };
+ use crate::font::FontContext;
+ use crate::style::TextStyle;
+@@ -32,10 +32,27 @@ pub(crate) struct RangedStyle<B: Brush> {
+ }
+
+ /// Run that references a style in a shared style table.
++///
++/// In addition to the style and byte range, tree-built runs carry
++/// `tree_span_index`, the canonical style-table index of the span
++/// that received their text. The layout builder follows that span's
++/// parent chain so decorations cover text in descendant spans too.
++/// Flat run builders have no tree topology, so their `is_span_first`
++/// and `is_span_last` flags describe each run's own span instead.
+ #[derive(Debug, Clone)]
+ pub(crate) struct StyleRun {
+     pub(crate) style_index: u16,
+     pub(crate) range: Range<usize>,
++    /// Canonical style-table index of the TreeStyleBuilder node
++    /// that received this text, rather than a wrappable variant;
++    /// `None` for flat run builders.
++    pub(crate) tree_span_index: Option<u16>,
++    /// `true` if this run is the first text inside its span.
++    /// Always `true` for flat run builders.
++    pub(crate) is_span_first: bool,
++    /// `true` if this run is the last text inside its span.
++    /// Always `true` for flat run builders.
++    pub(crate) is_span_last: bool,
+ }
+
+ #[derive(Clone)]
+@@ -168,6 +185,7 @@ impl ResolveContext {
+             StyleProperty::TextWrapMode(value) => TextWrapMode(*value),
+             StyleProperty::WhiteSpaceCollapse(value) => WhiteSpaceCollapse(*value),
+             StyleProperty::CollapsedSpace(value) => CollapsedSpace(*value),
++            StyleProperty::BoxDecorations(value) => BoxDecorations(value.scale(scale)),
+         }
+     }
+
+@@ -210,6 +228,7 @@ impl ResolveContext {
+             text_wrap_mode: raw_style.text_wrap_mode,
+             white_space_collapse: raw_style.white_space_collapse,
+             collapsed_space: raw_style.collapsed_space,
++            box_decorations: raw_style.box_decorations.scale(scale),
+         }
+     }
+
+@@ -402,6 +421,8 @@ pub(crate) enum ResolvedProperty<B: Brush> {
+     WhiteSpaceCollapse(WhiteSpaceCollapse),
+     /// The character that collapsible whitespace collapses to.
+     CollapsedSpace(CollapsedSpace),
++    /// CSS box decorations on this span.
++    BoxDecorations(BoxDecorations<B>),
+ }
+
+ /// Flattened group of style properties.
+@@ -452,6 +473,13 @@ pub(crate) struct ResolvedStyle<B: Brush> {
+     pub(crate) white_space_collapse: WhiteSpaceCollapse,
+     /// The character that collapsible whitespace collapses to.
+     pub(crate) collapsed_space: CollapsedSpace,
++    /// CSS box decorations (padding/border/background/radius) on
++    /// this span. Default is "no decorations": every dimension
++    /// `0.0`, every brush `None`. The line-breaker reads
++    /// `padding_inline_*` / `border_inline_*_width` to charge
++    /// horizontal advance at span boundaries; the painter reads
++    /// every field to emit per-line fragment rectangles.
++    pub(crate) box_decorations: BoxDecorations<B>,
+ }
+
+ impl<B: Brush> ResolvedStyle<B> {
+@@ -486,6 +514,7 @@ impl<B: Brush> ResolvedStyle<B> {
+             TextWrapMode(value) => self.text_wrap_mode = value,
+             WhiteSpaceCollapse(value) => self.white_space_collapse = value,
+             CollapsedSpace(value) => self.collapsed_space = value,
++            BoxDecorations(value) => self.box_decorations = value,
+         }
+     }
+
+@@ -519,6 +548,7 @@ impl<B: Brush> ResolvedStyle<B> {
+             TextWrapMode(value) => self.text_wrap_mode == *value,
+             WhiteSpaceCollapse(value) => self.white_space_collapse == *value,
+             CollapsedSpace(value) => self.collapsed_space == *value,
++            BoxDecorations(value) => self.box_decorations == *value,
+         }
+     }
+
+@@ -533,6 +563,7 @@ impl<B: Brush> ResolvedStyle<B> {
+             overflow_wrap: self.overflow_wrap,
+             text_wrap_mode: self.text_wrap_mode,
+             white_space_collapse: self.white_space_collapse,
++            box_decorations: self.box_decorations.clone(),
+             locale: self.locale,
+         }
+     }
+diff --git a/src/resolve/range.rs b/src/resolve/range.rs
+index 28a651b..50d3aba 100644
+--- a/src/resolve/range.rs
++++ b/src/resolve/range.rs
+@@ -172,6 +172,17 @@ impl<B: Brush> RangedStyleBuilder<B> {
+             style_runs.push(StyleRun {
+                 style_index,
+                 range: style.range,
++                tree_span_index: None,
++                // The ranged builder has no concept of nested
++                // spans; each run owns its full span and is both
++                // first and last. Box decorations on a ranged
++                // run will charge enter+leave advance once per
++                // run, which matches "treat the run as one
++                // singleton inline fragment". Ranged callers, such
++                // as text editors, typically have no tree topology
++                // to express.
++                is_span_first: true,
++                is_span_last: true,
+             });
+         }
+
+diff --git a/src/resolve/tree.rs b/src/resolve/tree.rs
+index 8082bfb..7205d4b 100644
+--- a/src/resolve/tree.rs
++++ b/src/resolve/tree.rs
+@@ -196,7 +196,7 @@ impl<B: Brush> TreeStyleBuilder<B> {
+             self.resolve_style_id(pending.span)
+         };
+         let space = self.tree[pending.span].style.collapsed_space;
+-        self.commit_styled_text(style_index, space.as_str());
++        self.commit_styled_text(pending.span, style_index, space.as_str());
+     }
+
+     /// The style table index of the span that text is currently being pushed into.
+@@ -211,21 +211,32 @@ impl<B: Brush> TreeStyleBuilder<B> {
+             self.pending_shaping_split = false;
+         }
+         let style_index = self.resolve_style_id(span);
+-        self.commit_styled_text(style_index, text);
++        self.commit_styled_text(span, style_index, text);
+     }
+
+-    /// Appends already white space processed `text` to the buffer with the given style.
+-    fn commit_styled_text(&mut self, style_index: u16, text: &str) {
++    /// Appends already white space processed `text` to the buffer with the given style, attributed
++    /// to `span`.
++    ///
++    /// The run records the canonical tree style that received its text, allowing the layout
++    /// builder to place decoration boundaries for this span and its ancestors. Runs never merge
++    /// across spans, as each span has style ids of its own.
++    fn commit_styled_text(&mut self, span: usize, style_index: u16, text: &str) {
++        let tree_span_index = self.resolve_style_id(span);
+         let start = self.text.len();
+         self.text.push_str(text);
+         match self.style_runs.last_mut() {
+             Some(run) if run.style_index == style_index && run.range.end == start => {
+                 run.range.end = self.text.len();
+             }
+-            _ => self.style_runs.push(StyleRun {
+-                style_index,
+-                range: (start..self.text.len()).into(),
+-            }),
++            _ => {
++                self.style_runs.push(StyleRun {
++                    style_index,
++                    range: (start..self.text.len()).into(),
++                    tree_span_index: Some(tree_span_index),
++                    is_span_first: false,
++                    is_span_last: false,
++                });
++            }
+         }
+     }
+
+@@ -333,6 +344,9 @@ impl<B: Brush> TreeStyleBuilder<B> {
+             style_runs.push(StyleRun {
+                 style_index: 0,
+                 range: (0..0).into(),
++                tree_span_index: Some(0),
++                is_span_first: false,
++                is_span_last: false,
+             });
+         }
+
+diff --git a/src/style/mod.rs b/src/style/mod.rs
+index c43d973..cac2f4e 100644
+--- a/src/style/mod.rs
++++ b/src/style/mod.rs
+@@ -245,6 +245,163 @@ impl VerticalAlign {
+     }
+ }
+
++/// CSS `border-radius`. Eight values: an X- and Y-radius for each
++/// of the four corners. Default (`0.0`) means a square corner.
++///
++/// Sized in layout units (post-scale). For inline-span fragments
++/// that wrap across line breaks, the painter only rounds the
++/// corners belonging to the *first* and *last* fragment of the
++/// span (start-of-first-line corners, end-of-last-line corners);
++/// interior fragment corners are square. This matches the CSS
++/// `box-decoration-break: slice` default.
++#[derive(Debug, Clone, Copy, PartialEq, Default)]
++pub struct BorderRadius {
++    /// Top-left corner X radius (LTR start-of-first-line).
++    pub top_left_x: f32,
++    /// Top-left corner Y radius.
++    pub top_left_y: f32,
++    /// Top-right corner X radius (LTR end-of-first-line).
++    pub top_right_x: f32,
++    /// Top-right corner Y radius.
++    pub top_right_y: f32,
++    /// Bottom-right corner X radius (LTR end-of-last-line).
++    pub bottom_right_x: f32,
++    /// Bottom-right corner Y radius.
++    pub bottom_right_y: f32,
++    /// Bottom-left corner X radius (LTR start-of-last-line).
++    pub bottom_left_x: f32,
++    /// Bottom-left corner Y radius.
++    pub bottom_left_y: f32,
++}
++
++impl BorderRadius {
++    /// All-corners-equal convenience.
++    pub fn all(r: f32) -> Self {
++        Self {
++            top_left_x: r,
++            top_left_y: r,
++            top_right_x: r,
++            top_right_y: r,
++            bottom_right_x: r,
++            bottom_right_y: r,
++            bottom_left_x: r,
++            bottom_left_y: r,
++        }
++    }
++
++    /// `true` if every radius is zero (a square box). Painters can
++    /// fast-path this case and skip the rounded-corner clip pass.
++    pub fn is_zero(&self) -> bool {
++        self.top_left_x == 0.0
++            && self.top_left_y == 0.0
++            && self.top_right_x == 0.0
++            && self.top_right_y == 0.0
++            && self.bottom_right_x == 0.0
++            && self.bottom_right_y == 0.0
++            && self.bottom_left_x == 0.0
++            && self.bottom_left_y == 0.0
++    }
++
++    pub(crate) fn scale(self, scale: f32) -> Self {
++        Self {
++            top_left_x: self.top_left_x * scale,
++            top_left_y: self.top_left_y * scale,
++            top_right_x: self.top_right_x * scale,
++            top_right_y: self.top_right_y * scale,
++            bottom_right_x: self.bottom_right_x * scale,
++            bottom_right_y: self.bottom_right_y * scale,
++            bottom_left_x: self.bottom_left_x * scale,
++            bottom_left_y: self.bottom_left_y * scale,
++        }
++    }
++}
++
++/// CSS box decorations on an inline style span (padding, border,
++/// background, rounded corners). All zero / `None` means "no
++/// decoration", which is upstream parley's behavior: a span
++/// only affects glyph styling.
++///
++/// The line-breaker uses `padding_inline_*` and
++/// `border_inline_*_width` to charge horizontal advance at span
++/// enter/leave, so `<a class="pill">` correctly takes up its full
++/// padded width on the line. The painter uses every field to
++/// emit per-line fragment rectangles between glyphs and
++/// underlines.
++///
++/// Logical edges (`*_inline_*`, `*_block_*`) follow CSS logical
++/// properties: in horizontal-tb LTR (the only mode parley
++/// currently lays out), `inline-start` = left, `inline-end` =
++/// right, `block-start` = top, `block-end` = bottom.
++#[derive(Debug, Clone, PartialEq, Default)]
++pub struct BoxDecorations<B: Brush> {
++    /// Inline-start padding (LTR: left).
++    pub padding_inline_start: f32,
++    /// Inline-end padding (LTR: right).
++    pub padding_inline_end: f32,
++    /// Block-start padding (top). Affects background-fill height.
++    pub padding_block_start: f32,
++    /// Block-end padding (bottom). Affects background-fill height.
++    pub padding_block_end: f32,
++    /// Inline-start border thickness.
++    pub border_inline_start_width: f32,
++    /// Inline-end border thickness.
++    pub border_inline_end_width: f32,
++    /// Block-start border thickness (top).
++    pub border_block_start_width: f32,
++    /// Block-end border thickness (bottom).
++    pub border_block_end_width: f32,
++    /// Brush for the inline-start border. `None` falls back to the
++    /// span's text brush.
++    pub border_inline_start_brush: Option<B>,
++    /// Brush for the inline-end border. `None` falls back to text.
++    pub border_inline_end_brush: Option<B>,
++    /// Brush for the block-start border. `None` falls back to text.
++    pub border_block_start_brush: Option<B>,
++    /// Brush for the block-end border. `None` falls back to text.
++    pub border_block_end_brush: Option<B>,
++    /// Background fill behind glyphs. `None` means no fill.
++    pub background_brush: Option<B>,
++    /// Per-corner border radii (CSS `border-radius`).
++    pub border_radius: BorderRadius,
++}
++
++impl<B: Brush> BoxDecorations<B> {
++    /// `true` if every dimension is zero and every brush `None`,
++    /// meaning this span carries no box decorations and the painter
++    /// can skip its fragment pass.
++    pub fn is_empty(&self) -> bool {
++        self.padding_inline_start == 0.0
++            && self.padding_inline_end == 0.0
++            && self.padding_block_start == 0.0
++            && self.padding_block_end == 0.0
++            && self.border_inline_start_width == 0.0
++            && self.border_inline_end_width == 0.0
++            && self.border_block_start_width == 0.0
++            && self.border_block_end_width == 0.0
++            && self.background_brush.is_none()
++            && self.border_radius.is_zero()
++    }
++
++    pub(crate) fn scale(&self, scale: f32) -> Self {
++        Self {
++            padding_inline_start: self.padding_inline_start * scale,
++            padding_inline_end: self.padding_inline_end * scale,
++            padding_block_start: self.padding_block_start * scale,
++            padding_block_end: self.padding_block_end * scale,
++            border_inline_start_width: self.border_inline_start_width * scale,
++            border_inline_end_width: self.border_inline_end_width * scale,
++            border_block_start_width: self.border_block_start_width * scale,
++            border_block_end_width: self.border_block_end_width * scale,
++            border_inline_start_brush: self.border_inline_start_brush.clone(),
++            border_inline_end_brush: self.border_inline_end_brush.clone(),
++            border_block_start_brush: self.border_block_start_brush.clone(),
++            border_block_end_brush: self.border_block_end_brush.clone(),
++            background_brush: self.background_brush.clone(),
++            border_radius: self.border_radius.scale(scale),
++        }
++    }
++}
++
+ /// Properties that define a style.
+ #[derive(Clone, PartialEq, Debug)]
+ pub enum StyleProperty<'a, B: Brush> {
+@@ -302,6 +459,13 @@ pub enum StyleProperty<'a, B: Brush> {
+     WhiteSpaceCollapse(WhiteSpaceCollapse),
+     /// The character that collapsible whitespace collapses to.
+     CollapsedSpace(CollapsedSpace),
++    /// Box decorations (padding, border, background,
++    /// border-radius). Replaces the whole `BoxDecorations` struct
++    /// atomically. There's no per-field property because callers
++    /// (chiefly blitz) build the whole struct at construction time
++    /// and push it via `push_style_span(TextStyle{..})` rather
++    /// than property-by-property.
++    BoxDecorations(BoxDecorations<B>),
+ }
+
+ /// Unresolved styles.
+@@ -361,6 +525,13 @@ pub struct TextStyle<'family, 'settings, B: Brush> {
+     pub white_space_collapse: WhiteSpaceCollapse,
+     /// The character that collapsible whitespace collapses to.
+     pub collapsed_space: CollapsedSpace,
++    /// CSS box decorations (padding, border, background,
++    /// border-radius). Default is "no decorations" (every
++    /// dimension `0.0`, every brush `None`), which preserves
++    /// upstream parley behavior. Set on a span pushed via
++    /// `TreeBuilder::push_style_span` to make that span lay out
++    /// and paint as a real CSS inline fragment with box geometry.
++    pub box_decorations: BoxDecorations<B>,
+ }
+
+ impl<B: Brush> Default for TextStyle<'static, 'static, B> {
+@@ -393,6 +564,7 @@ impl<B: Brush> Default for TextStyle<'static, 'static, B> {
+             text_wrap_mode: TextWrapMode::default(),
+             white_space_collapse: WhiteSpaceCollapse::default(),
+             collapsed_space: CollapsedSpace::default(),
++            box_decorations: BoxDecorations::default(),
+         }
+     }
+ }
+diff --git a/src/tests/test_builders.rs b/src/tests/test_builders.rs
+index a00287a..1aba1b7 100644
+--- a/src/tests/test_builders.rs
++++ b/src/tests/test_builders.rs
+@@ -238,6 +238,11 @@ fn create_root_style() -> TextStyle<'static, 'static, ColorBrush> {
+         white_space_collapse: WhiteSpaceCollapse::PreserveBreaks,
+         // Only affects the `TreeBuilder`, which collapses white space.
+         collapsed_space: crate::CollapsedSpace::Space,
++        // Default BoxDecorations keep upstream behavior (no
++        // padding, border or background), which suits these
++        // cross-builder equivalence tests: ranged, tree and
++        // style-run builders must produce identical layouts.
++        box_decorations: Default::default(),
+     }
+ }
+
+diff --git a/src/tests/utils/asserts.rs b/src/tests/utils/asserts.rs
+index 1c62d89..fd7feb4 100644
+--- a/src/tests/utils/asserts.rs
++++ b/src/tests/utils/asserts.rs
+@@ -98,6 +98,27 @@ pub(crate) fn assert_eq_layout_data<B: Brush>(a: &LayoutData<B>, b: &LayoutData<
+         b.shaped_text.glyphs(),
+         "{case} glyphs mismatch"
+     );
++    // Inline-span box-decoration sidecars. Each is a parallel vector
++    // to the shaped clusters carrying the per-cluster lead/trail
++    // advance contributed by spans whose first/last cluster is at
++    // that index.
++    assert_eq!(
++        a.cluster_lead_advance, b.cluster_lead_advance,
++        "{case} cluster_lead_advance mismatch"
++    );
++    assert_eq!(
++        a.cluster_trail_advance, b.cluster_trail_advance,
++        "{case} cluster_trail_advance mismatch"
++    );
++    assert_eq!(a.span_starts, b.span_starts, "{case} span_starts mismatch");
++    assert_eq!(a.span_ends, b.span_ends, "{case} span_ends mismatch");
++    // Per-line span fragment rectangles. Generated by the line-
++    // breaker's post-pass; for default BoxDecorations on every
++    // span this is empty.
++    assert_eq!(
++        a.span_fragments, b.span_fragments,
++        "{case} span_fragments mismatch"
++    );
+
+     // Output of line breaking
+     assert_eq!(a.lines, b.lines, "{case} lines mismatch");

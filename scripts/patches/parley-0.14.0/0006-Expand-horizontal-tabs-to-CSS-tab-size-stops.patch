@@ -1,0 +1,790 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Sep 2026 21:34:18 +0100
+Subject: [PATCH] Expand horizontal tabs to CSS tab-size stops
+
+HarfRust shapes a tab as an ordinary glyph (usually the font's missing
+glyph, painted as a box) with a ~1-space advance. Chrome treats a tab
+as invisible whitespace that advances the pen to the next multiple of
+tab-size x space-advance from the line start.
+
+Derive each tab's advance from the pen position wherever layout
+measures a line: the line-fitting pass, the intrinsic-width passes, and
+line commit, which records the advance each tab takes beyond its shaped
+advance and spacing to reach its stop. Alignment applies that as a
+spacing gap after the tab, so run offsets, line metrics, glyph
+positions, hit-testing and selection all see the tab stop, and the
+shaped clusters keep their shaped advances, which reshaping a line
+edge relies on. All of them share one tab-stop function, so repeated
+breaks are stable. Runs with no tab skip all of this.
+
+When the layout is built, the tab's glyph is swapped for the font's
+space glyph (no outlines) when the font has one, so paint draws
+nothing; fonts without one keep their own glyph. A tab in a reshaped
+line edge keeps the glyph HarfRust gives it.
+
+Like Chromium, a tab whose remaining distance to the next stop is less
+than half a space width advances to the stop after it, so proportional
+text near a stop does not render a thin tab sliver.
+
+Thread the CSS tab-size value through TextStyle, ResolvedStyle and the
+layout Style so explicit tab-size values are honored (default 8).
+
+The shaped clusters and glyphs live in parley_engine, whose half of
+this patch adds the mutable accessors the glyph swap uses. parley reads
+the space glyph with skrifa.
+---
+ Cargo.toml                 |   6 ++
+ src/layout/alignment.rs    |   3 +-
+ src/layout/data.rs         | 166 +++++++++++++++++++++++++++++++++++--
+ src/layout/line_break.rs   | 109 +++++++++++++++++++++++-
+ src/layout/mod.rs          |   6 +-
+ src/layout/spacing.rs      |  25 +++++-
+ src/resolve/mod.rs         |   9 +-
+ src/style/mod.rs           |  55 ++++++++++++
+ src/tests/test_builders.rs |   1 +
+ 9 files changed, 368 insertions(+), 12 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 5a1d221..d840636 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -51,12 +51,14 @@ libm = [
+     "fontique/libm",
+     "parley_engine/libm",
+     "peniko/libm",
++    "skrifa/libm",
+     "dep:core_maths",
+ ]
+ std = [
+     "fontique/std",
+     "parley_engine/std",
+     "peniko/std",
++    "skrifa/std",
+     "parlance/std",
+ ]
+ system = [
+@@ -96,6 +98,10 @@ default-features = false
+ version = "0.14.0"
+ default-features = false
+
++[dependencies.skrifa]
++version = "0.50.0"
++default-features = false
++
+ [dependencies.smallvec]
+ version = "1.16.2"
+
+diff --git a/src/layout/alignment.rs b/src/layout/alignment.rs
+index 375403d..68e9a11 100644
+--- a/src/layout/alignment.rs
++++ b/src/layout/alignment.rs
+@@ -152,7 +152,8 @@ pub(crate) fn align<B: Brush>(layout: &mut LayoutData<B>) {
+             let item = &layout.line_items[item_idx];
+             let spacing =
+                 EffectiveSpacing::new(layout.runs[item.index].spacing, line.justification)
+-                    .with_span_edges(layout.span_edges(item.index));
++                    .with_span_edges(layout.span_edges(item.index))
++                    .with_tab_stops(layout.tab_stops());
+             let gaps_start = (!spacing.is_zero()).then(|| {
+                 let gaps_start = cluster_gaps.len() as u32;
+                 push_cluster_gaps(
+diff --git a/src/layout/data.rs b/src/layout/data.rs
+index b805d05..03a6329 100644
+--- a/src/layout/data.rs
++++ b/src/layout/data.rs
+@@ -42,6 +42,13 @@ pub(crate) struct RunData {
+     /// Whether any of this run's characters carries inline-span box-decoration advance (see
+     /// [`LayoutData::span_edges`]).
+     pub(crate) has_span_edges: bool,
++    /// Glyph id of the run's space character. It has no outlines, so swapping a
++    /// tab glyph for this id makes paint draw nothing while the advance
++    /// still moves the pen (kitesurf tab-stop expansion).
++    pub(crate) space_glyph_id: u32,
++    /// Advance of the run's space glyph in layout units, the unit CSS
++    /// `tab-size` multiplies to compute a tab stop.
++    pub(crate) space_advance: f32,
+ }
+
+ /// The metrics of a run's box. This differs from the style-derived box by taking into account any
+@@ -145,6 +152,15 @@ pub(crate) struct SpanBoundary {
+     pub(crate) style_index: u16,
+ }
+
++/// The advance a tab takes beyond its shaped advance and other spacing gaps to reach its tab
++/// stop on its line.
++#[derive(Copy, Clone, Debug, PartialEq)]
++pub(crate) struct TabStop {
++    /// The tab's (first) character.
++    pub(crate) char_index: u32,
++    pub(crate) extra: f32,
++}
++
+ /// The inline-span box-decoration advance charged at a character: the lead of the spans whose
+ /// first shaped cluster starts at it and the trail of those whose last shaped cluster does.
+ #[derive(Copy, Clone, Debug, PartialEq)]
+@@ -291,6 +307,17 @@ pub(crate) struct LayoutData<B: Brush> {
+     pub(crate) base_level: BidiLevel,
+     /// The text of the layout
+     pub(crate) text: String,
++    /// Whether any run's source text contains a tab; gates the
++    /// line-commit tab expansion pass so tab-free documents pay a
++    /// single boolean check per line instead of a cluster re-walk.
++    /// Layout-scoped by design: a layout with one tab still walks its
++    /// other lines, but tabbed layouts are rare (code blocks), so
++    /// per-line tracking would not pay for its breaker-state plumbing.
++    pub(crate) has_tabs: bool,
++    /// The advance each tab on a line takes beyond its shaped advance and other spacing gaps to
++    /// reach its tab stop, by character, sorted. Set as lines are committed, as a stop depends on
++    /// the pen, and applied as a spacing gap after the tab (see `EffectiveSpacing::gaps`).
++    pub(crate) tab_stops: Vec<TabStop>,
+
+     // Output of style resolution (input to line breaking)
+     pub(crate) styles: Vec<Style<B>>,
+@@ -391,6 +418,8 @@ impl<B: Brush> Default for LayoutData<B> {
+             quantize: true,
+             base_level: BidiLevel::new(0),
+             text: String::new(),
++            has_tabs: false,
++            tab_stops: Vec::new(),
+             width: 0.,
+             full_width: 0.,
+             height: 0.,
+@@ -425,6 +454,8 @@ impl<B: Brush> LayoutData<B> {
+         self.quantize = true;
+         self.base_level = BidiLevel::new(0);
+         self.text.clear();
++        self.has_tabs = false;
++        self.tab_stops.clear();
+         self.width = 0.;
+         self.full_width = 0.;
+         self.height = 0.;
+@@ -528,6 +559,53 @@ impl<B: Brush> LayoutData<B> {
+         };
+
+         let font = &self.shaped_text.fonts()[shaped_run.font_index];
++
++        // Tab-stop expansion needs the space glyph's id (to
++        // substitute for tab glyphs so nothing paints) and its advance
++        // (the unit `tab-size` multiplies). Read both with skrifa from
++        // the font and variation coordinates the run was shaped with.
++        // Only runs whose source text actually contains a tab ever read
++        // these, so skip the skrifa lookups for the common tab-free run.
++        // Glyph id 0 (`.notdef`) doubles as "no space glyph in this font".
++        let has_tab = self.shaped_text.characters()[shaped_run.characters_range.start as usize
++            ..shaped_run.characters_range.end as usize]
++            .iter()
++            .any(|character| character.whitespace == Whitespace::Tab);
++        if has_tab {
++            self.has_tabs = true;
++        }
++        // A page can supply the font bytes, so a font that won't parse
++        // takes the same no-space-glyph path rather than panicking.
++        let font_ref = has_tab
++            .then(|| skrifa::FontRef::from_index(font.font.data.as_ref(), font.font.index).ok())
++            .flatten();
++        let (space_glyph_id, space_advance) = if let Some(font_ref) = font_ref {
++            let coords: smallvec::SmallVec<[skrifa::instance::NormalizedCoord; 8]> = self
++                .shaped_text
++                .normalized_coords()
++                .get(shaped_run.normalized_coords_range.clone())
++                .unwrap_or(&[])
++                .iter()
++                .map(|coord| skrifa::instance::NormalizedCoord::from_bits(coord.to_bits()))
++                .collect();
++            let space_glyph_id = skrifa::charmap::Charmap::new(&font_ref)
++                .map(' ')
++                .map(|g| g.to_u32())
++                .unwrap_or(0);
++            let space_advance = skrifa::metrics::GlyphMetrics::new(
++                &font_ref,
++                skrifa::instance::Size::new(shaped_run.font_size),
++                coords.as_slice(),
++            )
++            .advance_width(skrifa::GlyphId::new(space_glyph_id))
++            .unwrap_or(0.0);
++            (space_glyph_id, space_advance)
++        } else {
++            (0, 0.0)
++        };
++
++        let tab_clusters = shaped_run.shaped_clusters_range;
++
+         let run = RunData {
+             font_attrs: fontique::Attributes {
+                 width: run_style.font_width,
+@@ -541,9 +619,52 @@ impl<B: Brush> LayoutData<B> {
+             has_mixed_style_atoms,
+             // Set by `compute_span_edges` once every run is shaped.
+             has_span_edges: false,
++            space_glyph_id,
++            space_advance,
+         };
+
+         self.runs.push(run);
++
++        // Swap each tab's glyphs for the space glyph, which has no
++        // outlines, so paint draws nothing while the tab stop's
++        // advance (a spacing gap, see `LayoutData::tab_stops`) still
++        // moves the pen. Glyph id 0 means the font has no space glyph;
++        // the tab glyph then stays rather than becoming `.notdef`.
++        if has_tab && space_glyph_id != 0 {
++            for cluster_idx in tab_clusters.start..tab_clusters.end {
++                let cluster = &mut self.shaped_text.shaped_clusters_mut()[cluster_idx as usize];
++                if cluster.whitespace() != Whitespace::Tab {
++                    continue;
++                }
++                if cluster.has_inline_glyph() {
++                    cluster.glyph_offset = space_glyph_id;
++                } else {
++                    let start = cluster.glyph_offset as usize;
++                    let end = start + usize::from(cluster.glyph_len());
++                    for glyph in &mut self.shaped_text.glyphs_mut()[start..end] {
++                        glyph.id = space_glyph_id;
++                    }
++                }
++            }
++        }
++    }
++
++    /// The advance of a tab whose first character has style `style_index`, in run `run_idx`, when
++    /// the pen sits at `pen` within the line. A tab advances to the next CSS `tab-size` stop, so
++    /// its width depends on the pen rather than on the shaped glyph (or on spacing). Callers that
++    /// measure or fit text use this, so they agree with the commit-time expansion in
++    /// `expand_line_tabs`.
++    #[inline(always)]
++    pub(crate) fn tab_stop_advance(&self, run_idx: usize, style_index: u16, pen: f32) -> f32 {
++        self.styles[usize::from(style_index)]
++            .tab_size
++            .stop_advance(pen, self.runs[run_idx].space_advance)
++    }
++
++    /// The tab stops reached by tabs on committed lines, if the layout has tabs.
++    #[inline(always)]
++    pub(crate) fn tab_stops(&self) -> Option<&[TabStop]> {
++        self.has_tabs.then_some(&self.tab_stops[..])
+     }
+
+     /// The inline-span box decorations charged to the clusters of run `run_idx`, if it has any.
+@@ -592,6 +713,10 @@ struct ContentWidthsMeasurer {
+     /// `running_min_width` when the hanging whitespace started before the last break
+     /// opportunity, in which case the line consists entirely of hanging whitespace.
+     running_hanging_whitespace: f32,
++    /// The same for `running_max_width`. A tab's advance depends on the pen, which
++    /// differs between the min and max accumulators, so the hanging advance actually added to
++    /// each is tracked separately.
++    running_hanging_whitespace_max: f32,
+
+     /// Whether that running whitespace hangs conditionally before a forced break (following CSS
+     /// Text 4 § 4.3.2, that's the case for `WhiteSpaceCollapse::Preserve`). Conditionally hanging
+@@ -616,6 +741,7 @@ impl ContentWidthsMeasurer {
+             running_min_width: first_line_indent,
+             running_max_width: first_line_indent,
+             running_hanging_whitespace: 0.,
++            running_hanging_whitespace_max: 0.,
+             hangs_conditionally: false,
+             text_wrap_mode: TextWrapMode::Wrap,
+             soft_indent: indent_options.indent_following_soft_wrap_break(indent_amount),
+@@ -653,10 +779,11 @@ impl ContentWidthsMeasurer {
+             .min_width
+             .max(self.running_min_width - self.running_hanging_whitespace);
+         if !self.hangs_conditionally {
+-            self.running_max_width -= self.running_hanging_whitespace;
++            self.running_max_width -= self.running_hanging_whitespace_max;
+         }
+         self.max_width = self.max_width.max(self.running_max_width);
+         self.running_hanging_whitespace = 0.0;
++        self.running_hanging_whitespace_max = 0.0;
+         self.line_has_content = false;
+         self.running_min_width = self.hard_indent;
+         self.running_max_width = self.hard_indent;
+@@ -668,15 +795,25 @@ impl ContentWidthsMeasurer {
+             let slice = layout_data.shaped_text.run_slice(run_idx as u32);
+             let run_spacing = run.spacing;
+             let span_edges = layout_data.span_edges(run_idx);
++            let tab_space_advance = layout_data
++                .has_tabs
++                .then(|| layout_data.runs[run_idx].space_advance);
+
+             if run_spacing.is_zero() && span_edges.is_none() {
+-                self.measure_text_run::<B, false>(&layout_data.styles, slice, run_spacing, None);
++                self.measure_text_run::<B, false>(
++                    &layout_data.styles,
++                    slice,
++                    run_spacing,
++                    None,
++                    tab_space_advance,
++                );
+             } else {
+                 self.measure_text_run::<B, true>(
+                     &layout_data.styles,
+                     slice,
+                     run_spacing,
+                     span_edges,
++                    tab_space_advance,
+                 );
+             }
+         }
+@@ -710,6 +847,11 @@ impl ContentWidthsMeasurer {
+     /// With `SPACED`, each atom's spacing gap is added along with its first cluster, as in the line
+     /// breaker, and inline-span box decorations (`span_edges`) along with the clusters they are
+     /// charged to. Without `SPACED`, `spacing` and `span_edges` are ignored.
++    ///
++    /// With `tab_space_advance` (the run's space advance, given when the layout has
++    /// tabs), a tab's advance is the jump to the next `tab-size` stop from the pen, which is the
++    /// accumulator itself, so min and max get their own advance (without spacing, matching the
++    /// breaker's `LayoutData::tab_stop_advance`).
+     #[inline(always)]
+     fn measure_text_run<B: Brush, const SPACED: bool>(
+         &mut self,
+@@ -717,6 +859,7 @@ impl ContentWidthsMeasurer {
+         slice: ShapedSlice<'_>,
+         spacing: Spacing,
+         span_edges: Option<SpanEdges<'_>>,
++        tab_space_advance: Option<f32>,
+     ) {
+         let clusters = slice.shaped_clusters();
+         // The cluster index at which nothing has been placed on the current line yet, if any.
+@@ -761,8 +904,19 @@ impl ContentWidthsMeasurer {
+                 let (lead, trail) = edges.for_chars(cluster.chars_range());
+                 advance += lead + trail;
+             }
+-            self.running_min_width += advance;
+-            self.running_max_width += advance;
++            let (min_advance, max_advance) = match tab_space_advance {
++                Some(space_advance) if whitespace == Whitespace::Tab => (
++                    style
++                        .tab_size
++                        .stop_advance(self.running_min_width, space_advance),
++                    style
++                        .tab_size
++                        .stop_advance(self.running_max_width, space_advance),
++                ),
++                _ => (advance, advance),
++            };
++            self.running_min_width += min_advance;
++            self.running_max_width += max_advance;
+
+             // A cluster hangs if all of its characters hang. Its first character is checked via the
+             // cached flags so the common case never touches `characters`.
+@@ -778,11 +932,13 @@ impl ContentWidthsMeasurer {
+                             )
+                         }));
+             if hangs {
+-                self.running_hanging_whitespace += advance;
++                self.running_hanging_whitespace += min_advance;
++                self.running_hanging_whitespace_max += max_advance;
+                 self.hangs_conditionally =
+                     style.white_space_collapse == WhiteSpaceCollapse::Preserve;
+             } else {
+                 self.running_hanging_whitespace = 0.0;
++                self.running_hanging_whitespace_max = 0.0;
+             }
+         }
+         self.line_has_content = empty_at != clusters.len();
+diff --git a/src/layout/line_break.rs b/src/layout/line_break.rs
+index 76b7367..55c3834 100644
+--- a/src/layout/line_break.rs
++++ b/src/layout/line_break.rs
+@@ -18,6 +18,7 @@ use crate::layout::style_metrics::{BoxMetrics, StyleMetrics, inline_box_placemen
+ use crate::layout::whitespace::{atom_hanging_advance, whitespace_hangs};
+ use crate::layout::{
+     BreakReason, Layout, LayoutData, LineData, LineItemData, LineMetrics, Run, SpanFragment,
++    TabStop,
+ };
+ use crate::style::Brush;
+ use crate::{BaselineShift, OverflowWrap, TextWrapMode, VerticalAlign, WhiteSpaceCollapse};
+@@ -1072,6 +1073,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+         layout.data.width = 0.;
+         layout.data.height = 0.;
+         layout.data.reshaped.clear();
++        layout.data.tab_stops.clear();
+         let mut lines = LineLayout::default();
+         lines.swap(&mut layout.data);
+         lines.lines.clear();
+@@ -1434,6 +1436,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+             // Inline-span box decorations, charged with the shaped clusters holding the spans'
+             // edges (see `LayoutData::span_edges`).
+             let span_edges = self.layout.data.span_edges(run_idx);
++            let has_tabs = self.layout.data.has_tabs;
+             let first = self.state.cluster_idx;
+             let clusters = slice.shaped_clusters_in(first..slice.shaped_clusters_range().end);
+             // We treat the first shaped cluster of the line as an atom for layout purposes, even if
+@@ -1516,6 +1519,18 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                     let (lead, trail) = edges.for_chars(cluster.chars_range());
+                     advance += lead + trail;
+                 }
++                // A tab's advance is the jump to the next tab stop from
++                // the current pen, not its shaped advance (nor spacing),
++                // so fitting derives it from `line.x`. Nothing is written
++                // back here, so a reset to an earlier boundary re-derives
++                // it from that pen.
++                if has_tabs && cluster.whitespace() == Whitespace::Tab {
++                    advance = self.layout.data.tab_stop_advance(
++                        run_idx,
++                        cluster.style_index,
++                        self.state.line.x,
++                    );
++                }
+
+                 if cluster.has_internal_soft_wrap_opportunity() {
+                     self.state.mark_break_opportunity_inside_shaped_cluster(
+@@ -1724,6 +1739,14 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                     let (lead, trail) = edges.for_chars(chars.clone());
+                     advance += lead + trail;
+                 }
++                // Tabs advance to the next tab stop from the current pen (see `break_next`).
++                if self.layout.data.has_tabs && whitespace == Whitespace::Tab {
++                    advance = self.layout.data.tab_stop_advance(
++                        self.state.run_idx,
++                        cluster.style_index,
++                        self.state.line.x,
++                    );
++                }
+                 // Note the line may end inside a shaped cluster (e.g., inside a ligature). The line
+                 // then gets reshaped.
+                 self.state.append_shaped_cluster_to_line(
+@@ -1998,7 +2021,8 @@ impl<B: Brush> BreakLines<'_, B> {
+                     data.runs[line_item.index].spacing,
+                     Justification::NONE,
+                 )
+-                .with_span_edges(data.span_edges(line_item.index));
++                .with_span_edges(data.span_edges(line_item.index))
++                .with_tab_stops(data.tab_stops());
+                 let slice = line_item.slice(data);
+                 for (i, atom) in slice.atoms_start().enumerate() {
+                     let chars = atom.char_range();
+@@ -2272,6 +2296,17 @@ fn commit_line<B: Brush>(
+     // let end_run_idx = lines.line_items.last().map(|item| item.index).unwrap_or(0);
+     let end_item_idx = lines.line_items.len();
+
++    // Expand tabs to tab stops now that the line's items are
++    // known, so the hanging whitespace below and the line's advance see the
++    // expanded widths. Lines without tabs keep the breaker's pen.
++    let tab_advance = expand_line_tabs(
++        &mut layout.data,
++        state.chars.start,
++        &lines.line_items[start_item_idx..end_item_idx],
++    );
++    has_spacing |= tab_advance.is_some();
++    let advance = tab_advance.unwrap_or(advance);
++
+     // Trailing whitespace under `WhiteSpaceCollapse::Preserve` directly preceding a forced break
+     // hangs conditionally (CSS Text 4 § 4.3.2): only the part that doesn't fit hangs. Whitespace
+     // that fits, stays inside the line box, and counts towards alignment and the layout width. The
+@@ -2405,6 +2440,75 @@ fn edge_is_unsafe_to_break(shaped_text: &ShapedText, char: u32, cluster: u32) ->
+     }
+ }
+
++/// Expand horizontal tabs to tab stops (CSS `tab-size`).
++///
++/// Chromium renders a tab as invisible whitespace that advances the
++/// pen to the next multiple of `tab-size × space advance` from the
++/// line start. HarfRust shapes `\t` as an ordinary glyph with about a
++/// space's advance, so once the pen position within the line is known
++/// (at line commit), this records in [`LayoutData::tab_stops`] the
++/// advance each tab takes beyond that to reach its stop. Alignment
++/// applies it as a spacing gap after the tab, so run offsets, glyph
++/// positions, hit-testing and selection all see the tab stop. (The
++/// tab's glyph is swapped for the space glyph when the layout is built,
++/// so paint draws nothing.)
++///
++/// `line_items` are the line's items in logical order, and the line
++/// starts at character `line_start_char`; the stops of this and later
++/// lines are replaced, which keeps a reverted and rebroken layout
++/// right. Returns the line's advance with the tabs expanded, or `None`
++/// if it has no tab. Tabs in RTL runs are expanded against the
++/// logical-order pen; LTR (the practically universal case for tabbed
++/// code) is exact.
++fn expand_line_tabs<B: Brush>(
++    data: &mut LayoutData<B>,
++    line_start_char: u32,
++    line_items: &[LineItemData],
++) -> Option<f32> {
++    if !data.has_tabs {
++        return None;
++    }
++    let first = (data.tab_stops).partition_point(|stop| stop.char_index < line_start_char);
++    data.tab_stops.truncate(first);
++
++    let mut pen = 0.0_f32;
++    let mut stops = Vec::new();
++    for line_item in line_items {
++        let spacing = EffectiveSpacing::new(data.runs[line_item.index].spacing, Justification::NONE)
++            .with_span_edges(data.span_edges(line_item.index));
++        let slice = line_item.slice(data);
++        for (i, atom) in slice.atoms_start().enumerate() {
++            // A grapheme split off by bidi L1 takes its spacing only once (see
++            // `LineItemData::split_off_by_l1`).
++            let gaps = if i == 0 && line_item.split_off_by_l1 {
++                0.
++            } else {
++                spacing.gaps(&atom).total()
++            };
++            let cluster = atom.shaped_clusters()[0];
++            if cluster.whitespace() == Whitespace::Tab {
++                // Derived from the pen, never from earlier stops, so the
++                // same arithmetic the breaker fits with
++                // (`LayoutData::tab_stop_advance`).
++                let advance = data.tab_stop_advance(line_item.index, cluster.style_index, pen);
++                stops.push(TabStop {
++                    char_index: atom.char_range().start,
++                    extra: advance - atom.advance() - gaps,
++                });
++                pen += advance;
++            } else {
++                pen += atom.advance() + gaps;
++            }
++        }
++    }
++
++    if stops.is_empty() {
++        return None;
++    }
++    data.tab_stops.extend(stops);
++    Some(pen)
++}
++
+ /// Returns the advance of the whitespace hanging past the end of the line made up of `line_items`,
+ /// the index one past its logically last character that's eligible for justification (see
+ /// [`Justification::justification_end_char`]), and the number of justification opportunities
+@@ -2452,7 +2556,8 @@ fn hanging_whitespace<B: Brush>(
+             layout.data.runs[line_item.index].spacing,
+             Justification::NONE,
+         )
+-        .with_span_edges(layout.data.span_edges(line_item.index));
++        .with_span_edges(layout.data.span_edges(line_item.index))
++        .with_tab_stops(layout.data.tab_stops());
+         let slice = line_item.slice(&layout.data);
+
+         for atom in slice.atoms_end().rev() {
+diff --git a/src/layout/mod.rs b/src/layout/mod.rs
+index f6311cd..18f4be2 100644
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -33,7 +33,7 @@ pub use line_break::{
+ };
+ pub use run::Run;
+
+-pub(crate) use data::{LayoutData, LineData, LineItemData, SpanBoundary, SpanEdge};
++pub(crate) use data::{LayoutData, LineData, LineItemData, SpanBoundary, SpanEdge, TabStop};
+ pub(crate) use spacing::Spacing;
+
+ // TODO - Deprecation not yet active to ease internal code migration.
+@@ -42,7 +42,7 @@ pub use crate::editing::{Cursor, Selection};
+
+ // TODO - Move the following to `style` module and submodules.
+
+-use crate::style::{BoxDecorations, Brush};
++use crate::style::{BoxDecorations, Brush, TabSize};
+ use crate::{LineHeight, OverflowWrap, TextWrapMode, VerticalAlign, WhiteSpaceCollapse};
+
+ /// Style properties.
+@@ -77,6 +77,8 @@ pub struct Style<B: Brush> {
+     pub(crate) text_wrap_mode: TextWrapMode,
+     /// Per-cluster whitespace collapsing and hanging behavior.
+     pub(crate) white_space_collapse: WhiteSpaceCollapse,
++    /// CSS `tab-size`: how far a horizontal tab advances the pen.
++    pub(crate) tab_size: TabSize,
+     /// The locale of the text, if any.
+     ///
+     /// This is useful for consumers exposing the text to assistive technologies,
+diff --git a/src/layout/spacing.rs b/src/layout/spacing.rs
+index 021793b..12da2bd 100644
+--- a/src/layout/spacing.rs
++++ b/src/layout/spacing.rs
+@@ -7,7 +7,7 @@ use alloc::vec::Vec;
+ use core::ops::Range;
+ use parley_engine::shape::Whitespace;
+
+-use crate::layout::SpanEdge;
++use crate::layout::{SpanEdge, TabStop};
+ use parley_engine::{Atom, ShapedSlice};
+
+ /// Whether the whitespace is a word separator.
+@@ -214,6 +214,8 @@ pub(crate) struct EffectiveSpacing<'a> {
+     justification: Justification,
+     /// Inline-span box decorations of the run, if it has any.
+     span_edges: Option<SpanEdges<'a>>,
++    /// The tab stops of the layout's committed lines, if it has tabs.
++    tab_stops: Option<&'a [TabStop]>,
+ }
+
+ impl<'a> EffectiveSpacing<'a> {
+@@ -226,9 +228,17 @@ impl<'a> EffectiveSpacing<'a> {
+             spacing,
+             justification,
+             span_edges: None,
++            tab_stops: None,
+         }
+     }
+
++    /// Adds the advance tabs take to reach their tab stops, as a gap after each tab.
++    #[inline(always)]
++    pub(crate) const fn with_tab_stops(mut self, tab_stops: Option<&'a [TabStop]>) -> Self {
++        self.tab_stops = tab_stops;
++        self
++    }
++
+     /// Adds the run's inline-span box decorations: a span's lead is a gap visually before the atom
+     /// holding its first cluster, its trail a gap visually after the atom holding its last one.
+     #[inline(always)]
+@@ -242,6 +252,7 @@ impl<'a> EffectiveSpacing<'a> {
+         self.spacing.is_zero()
+             && self.justification.amount_per_opportunity == 0.
+             && self.span_edges.is_none()
++            && self.tab_stops.is_none()
+     }
+
+     /// The gaps around `atom`.
+@@ -265,6 +276,18 @@ impl<'a> EffectiveSpacing<'a> {
+             gaps.after += trail;
+         }
+
++        if let Some(tab_stops) = self.tab_stops
++            && whitespace == Whitespace::Tab
++        {
++            let start = atom.char_range().start;
++            let index = tab_stops.partition_point(|stop| stop.char_index < start);
++            if let Some(stop) = tab_stops.get(index)
++                && stop.char_index == start
++            {
++                gaps.after += stop.extra;
++            }
++        }
++
+         gaps
+     }
+ }
+diff --git a/src/resolve/mod.rs b/src/resolve/mod.rs
+index bd9003b..ef0d108 100644
+--- a/src/resolve/mod.rs
++++ b/src/resolve/mod.rs
+@@ -15,7 +15,7 @@ use super::style::{
+     FontVariation, FontVariations, FontWeight, FontWidth, StyleProperty,
+ };
+ use crate::font::FontContext;
+-use crate::style::TextStyle;
++use crate::style::{TabSize, TextStyle};
+ use crate::util::nearly_eq;
+ use crate::{CollapsedSpace, TextWrapMode, WhiteSpaceCollapse, WordBreak};
+ use crate::{LineBreak, LineHeight, OverflowWrap, VerticalAlign, layout};
+@@ -229,6 +229,10 @@ impl ResolveContext {
+             white_space_collapse: raw_style.white_space_collapse,
+             collapsed_space: raw_style.collapsed_space,
+             box_decorations: raw_style.box_decorations.scale(scale),
++            tab_size: match raw_style.tab_size {
++                TabSize::Chars(n) => TabSize::Chars(n),
++                TabSize::Px(l) => TabSize::Px(l * scale),
++            },
+         }
+     }
+
+@@ -480,6 +484,8 @@ pub(crate) struct ResolvedStyle<B: Brush> {
+     /// horizontal advance at span boundaries; the painter reads
+     /// every field to emit per-line fragment rectangles.
+     pub(crate) box_decorations: BoxDecorations<B>,
++    /// CSS `tab-size`: how far a horizontal tab advances the pen.
++    pub(crate) tab_size: TabSize,
+ }
+
+ impl<B: Brush> ResolvedStyle<B> {
+@@ -564,6 +570,7 @@ impl<B: Brush> ResolvedStyle<B> {
+             text_wrap_mode: self.text_wrap_mode,
+             white_space_collapse: self.white_space_collapse,
+             box_decorations: self.box_decorations.clone(),
++            tab_size: self.tab_size,
+             locale: self.locale,
+         }
+     }
+diff --git a/src/style/mod.rs b/src/style/mod.rs
+index cac2f4e..5b55d8b 100644
+--- a/src/style/mod.rs
++++ b/src/style/mod.rs
+@@ -25,6 +25,57 @@ pub use styleset::StyleSet;
+
+ use crate::util::nearly_eq;
+
++/// CSS `tab-size`: how far a horizontal tab advances the pen.
++///
++/// `Chars(n)` is the CSS `<number>` form: the tab advance is `n` times the
++/// advance of the space glyph, and the pen advances to the next multiple of
++/// that distance from the line start. `Px(l)` is the CSS `<length>` form: the
++/// tab advance is exactly `l`. Either way the pen jumps to the next tab stop,
++/// mirroring how Chromium lays out `white-space: pre` text.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub enum TabSize {
++    /// Number of space-advances per tab (CSS initial is 8).
++    Chars(f32),
++    /// Absolute advance per tab, in the layout's coordinate units.
++    Px(f32),
++}
++
++impl Default for TabSize {
++    fn default() -> Self {
++        Self::Chars(8.0)
++    }
++}
++
++impl TabSize {
++    /// The distance between tab stops for a run whose space glyph advances
++    /// `space_advance`. For `Chars` this is `n × space_advance`; for `Px` the
++    /// absolute value itself.
++    pub(crate) fn stop_spacing(self, space_advance: f32) -> f32 {
++        match self {
++            Self::Chars(n) => n * space_advance,
++            Self::Px(l) => l,
++        }
++    }
++
++    /// The advance of a tab whose pen sits at `pen` from the line start.
++    /// Chromium gives every tab at least half a space of visible width,
++    /// advancing an extra stop when the next one is closer than that. A pen
++    /// exactly on a stop therefore advances a full stop.
++    pub(crate) fn stop_advance(self, pen: f32, space_advance: f32) -> f32 {
++        let spacing = self.stop_spacing(space_advance);
++        if spacing > 0.0 {
++            let distance = spacing - (pen % spacing);
++            if distance < space_advance / 2.0 {
++                distance + spacing
++            } else {
++                distance
++            }
++        } else {
++            0.0
++        }
++    }
++}
++
+ /// Whitespace collapsing and hanging behavior.
+ ///
+ /// Note: Currently only the [`TreeBuilder`](crate::TreeBuilder) collapses white space. The
+@@ -532,6 +583,9 @@ pub struct TextStyle<'family, 'settings, B: Brush> {
+     /// `TreeBuilder::push_style_span` to make that span lay out
+     /// and paint as a real CSS inline fragment with box geometry.
+     pub box_decorations: BoxDecorations<B>,
++    /// CSS `tab-size`: how far a horizontal tab advances the pen.
++    /// Defaults to `Chars(8.0)`, the CSS initial value.
++    pub tab_size: TabSize,
+ }
+
+ impl<B: Brush> Default for TextStyle<'static, 'static, B> {
+@@ -565,6 +619,7 @@ impl<B: Brush> Default for TextStyle<'static, 'static, B> {
+             white_space_collapse: WhiteSpaceCollapse::default(),
+             collapsed_space: CollapsedSpace::default(),
+             box_decorations: BoxDecorations::default(),
++            tab_size: TabSize::default(),
+         }
+     }
+ }
+diff --git a/src/tests/test_builders.rs b/src/tests/test_builders.rs
+index 1aba1b7..9f42b06 100644
+--- a/src/tests/test_builders.rs
++++ b/src/tests/test_builders.rs
+@@ -243,5 +243,6 @@ fn create_root_style() -> TextStyle<'static, 'static, ColorBrush> {
+         // cross-builder equivalence tests: ranged, tree and
+         // style-run builders must produce identical layouts.
+         box_decorations: Default::default(),
++        tab_size: Default::default(),
+     }
+ }

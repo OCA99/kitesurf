@@ -1,0 +1,717 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 25 Nov 2026 20:25:07 +0000
+Subject: [PATCH] Add manual slot assignment and slotchange signals
+
+---
+ src/document.rs  | 324 ++++++++++++++++++++++++++++++++++++++---------
+ src/mutator.rs   |  82 +++++++++++-
+ src/node/node.rs |  64 +++++++++-
+ 3 files changed, 406 insertions(+), 64 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index 7ab114c..d3a9137 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -10,8 +10,8 @@ use crate::net::{
+ };
+ use crate::node::scrollbar::ScrollbarFade;
+ use crate::node::{
+-    ImageData, NodeFlags, RasterImageData, ShadowRootData, ShadowRootMode, SpecialElementData,
+-    Status, TextBrush,
++    ImageData, NodeFlags, RasterImageData, ShadowRootData, ShadowRootMode, SlotAssignmentMode,
++    SpecialElementData, Status, TextBrush,
+ };
+ use crate::scrolling::{ScrollAnimationState, ScrollTarget};
+ use crate::selection::TextSelection;
+@@ -797,6 +797,10 @@ pub struct BaseDocument {
+     /// Set by any mutation that can reshape slot assignment; lets
+     /// flush_slot_assignments no-op between changes (starts true).
+     pub(crate) slot_assignments_dirty: bool,
++
++    /// Slots whose assigned nodes changed since the last
++    /// `take_signal_slots`, drained by the host to fire `slotchange`.
++    pub(crate) signal_slots: Vec<NodeId>,
+     /// Map from form control node ID's to their associated forms node ID's
+     pub(crate) controls_to_form: HashMap<NodeId, NodeId>,
+     /// Nodes that contain sub documents
+@@ -1112,6 +1116,7 @@ impl BaseDocument {
+             dirty_shadow_style_roots: Vec::new(),
+             shadow_roots: HashSet::new(),
+             slot_assignments_dirty: true,
++            signal_slots: Vec::new(),
+             nodes_to_stylesheet: BTreeMap::new(),
+             stylesheet_generation: 0,
+             font_ctx,
+@@ -1910,12 +1915,23 @@ impl BaseDocument {
+     /// Attach a shadow root to `host_id` (idempotent: an existing root
+     /// is returned as-is; the JS layer owns spec throwing semantics).
+     pub fn attach_shadow(&mut self, host_id: NodeId, mode: ShadowRootMode) -> NodeId {
++        self.attach_shadow_with_assignment(host_id, mode, SlotAssignmentMode::Named)
++    }
++
++    /// [`attach_shadow`](Self::attach_shadow) with an explicit slot assignment mode.
++    pub fn attach_shadow_with_assignment(
++        &mut self,
++        host_id: NodeId,
++        mode: ShadowRootMode,
++        slot_assignment: SlotAssignmentMode,
++    ) -> NodeId {
+         if let Some(existing) = self.nodes[host_id].attached_shadow_root_id() {
+             return existing;
+         }
+
+-        let shadow_root_id =
+-            self.create_node(NodeData::ShadowRoot(Box::new(ShadowRootData::new(host_id, mode))));
++        let shadow_root_id = self.create_node(NodeData::ShadowRoot(Box::new(
++            ShadowRootData::new_with_assignment(host_id, mode, slot_assignment),
++        )));
+
+         // parent = host (while staying OUT of host.children) keeps
+         // mark_ancestors_dirty working across the shadow boundary.
+@@ -1937,6 +1953,83 @@ impl BaseDocument {
+         shadow_root_id
+     }
+
++    /// Queue `slot_id` for a `slotchange` event, once per pending flush.
++    pub fn signal_slot_change(&mut self, slot_id: NodeId) {
++        if !self.signal_slots.contains(&slot_id) {
++            self.signal_slots.push(slot_id);
++        }
++    }
++
++    /// Drain the slots that need a `slotchange` event.
++    pub fn take_signal_slots(&mut self) -> Vec<NodeId> {
++        std::mem::take(&mut self.signal_slots)
++    }
++
++    /// `HTMLSlotElement.assign(...nodes)`: replace the slot's manual assignment.
++    ///
++    /// Order is preserved and duplicates keep their first occurrence. A node
++    /// moves out of its previous manual slot, and manual assignment is recorded
++    /// even when the node is not a light child of the slot's host yet.
++    pub fn assign_slot(&mut self, slot_id: NodeId, nodes: &[NodeId]) {
++        if self.nodes.get(slot_id).is_none() {
++            return;
++        }
++        let old_manual = self.nodes[slot_id].take_manual_assigned().unwrap_or_default();
++        for &old_id in &old_manual {
++            if self.nodes.get(old_id).and_then(|n| n.manual_slot()) == Some(slot_id) {
++                self.nodes[old_id].set_manual_slot(None);
++            }
++        }
++
++        let mut new_manual: ThinVec<NodeId> = ThinVec::new();
++        for &node_id in nodes {
++            if new_manual.contains(&node_id) || self.nodes.get(node_id).is_none() {
++                continue;
++            }
++            if let Some(prev_slot) = self.nodes[node_id].manual_slot() {
++                if prev_slot != slot_id {
++                    if let Some(prev) = self.nodes.get_mut(prev_slot) {
++                        if let Some(mut assigned) = prev.take_manual_assigned() {
++                            assigned.retain(|&id| id != node_id);
++                            prev.set_manual_assigned(if assigned.is_empty() {
++                                None
++                            } else {
++                                Some(assigned)
++                            });
++                        }
++                    }
++                }
++            }
++            self.nodes[node_id].set_manual_slot(Some(slot_id));
++            new_manual.push(node_id);
++        }
++
++        let manual_changed = old_manual.as_slice() != new_manual.as_slice();
++        self.nodes[slot_id].set_manual_assigned(if new_manual.is_empty() {
++            None
++        } else {
++            Some(new_manual)
++        });
++
++        self.slot_assignments_dirty = true;
++        self.flush_slot_assignments();
++
++        // A manual root's `assign()` is the only thing that changes a slot, so
++        // it fires `slotchange` even when the node is not a light child yet.
++        if manual_changed {
++            let in_manual_root = self
++                .nodes
++                .get(slot_id)
++                .and_then(|slot| slot.containing_shadow_root_id())
++                .and_then(|root_id| self.nodes.get(root_id))
++                .and_then(|root| root.shadow_root_data())
++                .is_some_and(|data| data.slot_assignment == SlotAssignmentMode::Manual);
++            if in_manual_root {
++                self.signal_slot_change(slot_id);
++            }
++        }
++    }
++
+     /// Recompute slot assignment for every live shadow tree. Runs each
+     /// resolve, before styling (::slotted needs assigned_slot fresh).
+     pub fn flush_slot_assignments(&mut self) {
+@@ -1944,7 +2037,8 @@ impl BaseDocument {
+             return;
+         }
+         self.slot_assignments_dirty = false;
+-        let roots: Vec<NodeId> = self.shadow_roots.iter().copied().collect();
++        let mut roots: Vec<NodeId> = self.shadow_roots.iter().copied().collect();
++        roots.sort_unstable();
+         for root_id in roots {
+             let Some(root) = self.nodes.get(root_id) else {
+                 continue;
+@@ -1953,79 +2047,158 @@ impl BaseDocument {
+                 continue;
+             };
+             let host_id = data.host;
++            let slot_assignment = data.slot_assignment;
+
+-            // Slots of this tree, pre-order: walk light children only
+-            // (nested hosts' shadow trees own their own slots).
+-            let mut slots: Vec<NodeId> = Vec::new();
+-            let mut stack: Vec<NodeId> = root.children().iter().rev().collect();
+-            while let Some(id) = stack.pop() {
+-                let Some(node) = self.nodes.get(id) else {
+-                    continue;
+-                };
+-                if node.is_slot_element() {
+-                    slots.push(id);
+-                }
+-                stack.extend(node.children().iter().rev());
++            let slots = self.slots_of_shadow_tree(root_id);
++            let previous = self.reset_slot_assignments(host_id, &slots);
++
++            match slot_assignment {
++                SlotAssignmentMode::Named => self.assign_named_slots(host_id, &slots),
++                SlotAssignmentMode::Manual => self.assign_manual_slots(host_id, &slots),
+             }
+
+-            // Name -> slot, first-in-tree-order wins; "" is the default
+-            // slot (both missing and empty `name` normalize to it).
+-            let mut by_name: HashMap<String, NodeId> = HashMap::new();
+-            for &slot_id in &slots {
+-                let name = self.nodes[slot_id]
+-                    .attr(local_name!("name"))
+-                    .unwrap_or("")
+-                    .to_string();
+-                by_name.entry(name).or_insert(slot_id);
++            self.finish_slot_assignments(&previous);
++        }
++    }
++
++    /// Slots of one shadow tree, pre-order: walk light children only
++    /// (nested hosts' shadow trees own their own slots).
++    fn slots_of_shadow_tree(&self, root_id: NodeId) -> Vec<NodeId> {
++        let mut slots: Vec<NodeId> = Vec::new();
++        let Some(root) = self.nodes.get(root_id) else {
++            return slots;
++        };
++        let mut stack: Vec<NodeId> = root.children().iter().rev().collect();
++        while let Some(id) = stack.pop() {
++            let Some(node) = self.nodes.get(id) else {
++                continue;
++            };
++            if node.is_slot_element() {
++                slots.push(id);
+             }
+-            let previous: Vec<(NodeId, Option<ThinVec<NodeId>>)> = slots
+-                .iter()
+-                .map(|&slot_id| {
+-                    let old = self.nodes[slot_id].take_assigned_nodes();
+-                    self.nodes[slot_id].set_assigned_nodes(Some(ThinVec::new()));
+-                    (slot_id, old)
+-                })
+-                .collect();
++            stack.extend(node.children().iter().rev());
++        }
++        slots
++    }
+
+-            let host_children: Vec<NodeId> = self
+-                .nodes
+-                .get(host_id)
+-                .map(|host| host.children().to_vec())
++    /// Reset every slot to "computed, empty" and drop the host children's
++    /// flat-tree edges, returning what each slot held before the reset.
++    fn reset_slot_assignments(
++        &mut self,
++        host_id: NodeId,
++        slots: &[NodeId],
++    ) -> Vec<(NodeId, Option<ThinVec<NodeId>>)> {
++        let previous: Vec<(NodeId, Option<ThinVec<NodeId>>)> = slots
++            .iter()
++            .map(|&slot_id| {
++                let old = self.nodes[slot_id].take_assigned_nodes();
++                self.nodes[slot_id].set_assigned_nodes(Some(ThinVec::new()));
++                (slot_id, old)
++            })
++            .collect();
++
++        let host_children: Vec<NodeId> = self
++            .nodes
++            .get(host_id)
++            .map(|host| host.children().to_vec())
++            .unwrap_or_default();
++        for child_id in host_children {
++            self.nodes[child_id].set_assigned_slot(None);
++        }
++        previous
++    }
++
++    /// Route each light child to the slot whose `name` matches its `slot`
++    /// attribute; "" is the default slot (missing and empty normalize to it).
++    fn assign_named_slots(&mut self, host_id: NodeId, slots: &[NodeId]) {
++        // Name -> slot, first-in-tree-order wins.
++        let mut by_name: HashMap<String, NodeId> = HashMap::new();
++        for &slot_id in slots {
++            let name = self.nodes[slot_id]
++                .attr(local_name!("name"))
++                .unwrap_or("")
++                .to_string();
++            by_name.entry(name).or_insert(slot_id);
++        }
++
++        let host_children: Vec<NodeId> = self
++            .nodes
++            .get(host_id)
++            .map(|host| host.children().to_vec())
++            .unwrap_or_default();
++        for child_id in host_children {
++            let Some(child) = self.nodes.get(child_id) else {
++                continue;
++            };
++            // Slottables: element children route by their `slot` attr;
++            // text children go to the default slot only.
++            let slot_name: Option<String> = if child.is_element() {
++                Some(child.attr(local_name!("slot")).unwrap_or("").to_string())
++            } else if child.is_text_node() {
++                Some(String::new())
++            } else {
++                None
++            };
++            let assigned = slot_name
++                .as_ref()
++                .and_then(|name| by_name.get(name))
++                .copied();
++            self.nodes[child_id].set_assigned_slot(assigned);
++            if let Some(slot_id) = assigned {
++                self.nodes[slot_id].assigned_nodes_mut().push(child_id);
++            }
++        }
++    }
++
++    /// Route each slot's `assign()` targets, in author order, when they are
++    /// still light children of the host.
++    fn assign_manual_slots(&mut self, host_id: NodeId, slots: &[NodeId]) {
++        for &slot_id in slots {
++            let manual: Vec<NodeId> = self.nodes[slot_id]
++                .manual_assigned()
++                .map(|nodes| nodes.to_vec())
+                 .unwrap_or_default();
+-            for child_id in host_children {
++            for child_id in manual {
+                 let Some(child) = self.nodes.get(child_id) else {
+                     continue;
+                 };
+-                // Slottables: element children route by their `slot`
+-                // attr; text children go to the default slot only.
+-                let slot_name: Option<String> = if child.is_element() {
+-                    Some(child.attr(local_name!("slot")).unwrap_or("").to_string())
+-                } else if child.is_text_node() {
+-                    Some(String::new())
+-                } else {
+-                    None
+-                };
+-                let assigned = slot_name
+-                    .as_ref()
+-                    .and_then(|name| by_name.get(name))
+-                    .copied();
+-                self.nodes[child_id].set_assigned_slot(assigned);
+-                if let Some(slot_id) = assigned {
+-                    self.nodes[slot_id].assigned_nodes_mut().push(child_id);
++                let slottable = child.parent_id() == Some(host_id)
++                    && (child.is_element() || child.is_text_node());
++                if !slottable {
++                    continue;
+                 }
++                self.nodes[child_id].set_assigned_slot(Some(slot_id));
++                self.nodes[slot_id].assigned_nodes_mut().push(child_id);
+             }
++        }
++    }
+
+-            // A slot's box parent hoists its assigned nodes but gets no damage from
+-            // the host's children, so its cached layout children go stale otherwise.
+-            for (slot_id, old) in previous {
++    /// Damage slots whose assignees changed and queue their `slotchange`.
++    fn finish_slot_assignments(&mut self, previous: &[(NodeId, Option<ThinVec<NodeId>>)]) {
++        for (slot_id, old) in previous {
++            let slot_id = *slot_id;
++            let (changed, emptiness_changed) = {
+                 let old = old.as_deref().unwrap_or(&[]);
+                 let new = self.nodes[slot_id]
+                     .assigned_nodes()
+                     .map_or(&[][..], |nodes| &nodes[..]);
+-                if old != new {
+-                    self.nodes[slot_id].insert_damage(CONSTRUCT_BOX);
++                (old != new, old.is_empty() != new.is_empty())
++            };
++            if !changed {
++                continue;
++            }
++
++            // A slot's box parent hoists its assigned nodes but gets no damage from
++            // the host's children, so its cached layout children go stale otherwise.
++            self.nodes[slot_id].insert_damage(CONSTRUCT_BOX);
++            // Switching between fallback and assigned content changes the
++            // slot's own box, so its parent's cached children go stale too.
++            if emptiness_changed {
++                if let Some(pid) = self.nodes[slot_id].parent_id() {
++                    self.nodes[pid].insert_damage(CONSTRUCT_BOX);
+                 }
+             }
++            self.signal_slot_change(slot_id);
+         }
+     }
+
+@@ -2070,9 +2243,40 @@ impl BaseDocument {
+         if self.nodes.get(node_id).is_some_and(|node| node.is_element()) {
+             self.remove_animation_sets_for_dropped_node(node_id);
+         }
++        self.clear_manual_slot_links(node_id);
++        self.signal_slots.retain(|&id| id != node_id);
+         self.nodes.remove(node_id)
+     }
+
++    /// Drop the manual `assign()` links that point at `node_id`: the nodes it
++    /// was assigned to, and the slot it was assigned from. A detach keeps
++    /// them, since the node may be re-inserted; only destruction clears them.
++    fn clear_manual_slot_links(&mut self, node_id: NodeId) {
++        if let Some(assigned) = self
++            .nodes
++            .get_mut(node_id)
++            .and_then(|node| node.take_manual_assigned())
++        {
++            for assigned_id in assigned {
++                if self.nodes.get(assigned_id).and_then(|n| n.manual_slot()) == Some(node_id) {
++                    self.nodes[assigned_id].set_manual_slot(None);
++                }
++            }
++        }
++        if let Some(slot_id) = self.nodes.get(node_id).and_then(|n| n.manual_slot()) {
++            if let Some(slot) = self.nodes.get_mut(slot_id) {
++                if let Some(mut assigned) = slot.take_manual_assigned() {
++                    assigned.retain(|&id| id != node_id);
++                    slot.set_manual_assigned(if assigned.is_empty() {
++                        None
++                    } else {
++                        Some(assigned)
++                    });
++                }
++            }
++        }
++    }
++
+     fn remove_animation_sets_for_dropped_node(&self, node_id: NodeId) {
+         let mut sets = self.animations.sets.write();
+         if sets.is_empty() {
+diff --git a/src/mutator.rs b/src/mutator.rs
+index 96c368a..3ff2334 100644
+--- a/src/mutator.rs
++++ b/src/mutator.rs
+@@ -11,7 +11,9 @@ use std::ops::{Deref, DerefMut, Range};
+ use crate::document::note_connected_text_codepoints;
+ use crate::layout::damage::{ALL_DAMAGE, CONSTRUCT_BOX, ONLY_RELAYOUT};
+ use crate::net::{ImageHandler, ResourceHandler, StylesheetHandler};
+-use crate::node::{CanvasData, NodeFlags, ShadowRootMode, SpecialElementData, TextInputData};
++use crate::node::{
++    CanvasData, NodeFlags, ShadowRootMode, SlotAssignmentMode, SpecialElementData, TextInputData,
++};
+ use crate::stylo::DeviceChanges;
+ use crate::util::ImageType;
+ use crate::{
+@@ -279,7 +281,19 @@ impl DocumentMutator<'_> {
+     /// Attach (or fetch) a shadow root on `host_id` and mark the host
+     /// for restyle so the next paint reflects the new composed tree.
+     pub fn attach_shadow(&mut self, host_id: NodeId, mode: ShadowRootMode) -> NodeId {
+-        let shadow_root_id = self.doc.attach_shadow(host_id, mode);
++        self.attach_shadow_with_assignment(host_id, mode, SlotAssignmentMode::Named)
++    }
++
++    /// [`attach_shadow`](Self::attach_shadow) with an explicit slot assignment mode.
++    pub fn attach_shadow_with_assignment(
++        &mut self,
++        host_id: NodeId,
++        mode: ShadowRootMode,
++        slot_assignment: SlotAssignmentMode,
++    ) -> NodeId {
++        let shadow_root_id =
++            self.doc
++                .attach_shadow_with_assignment(host_id, mode, slot_assignment);
+
+         let host = &mut self.doc.nodes[host_id];
+         host.insert_damage(ALL_DAMAGE);
+@@ -913,6 +927,7 @@ impl DocumentMutator<'_> {
+                     MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
+                 );
+             }
++            self.note_slot_fallback_mutation(parent_id);
+             self.maybe_record_node(parent_id);
+         }
+     }
+@@ -960,6 +975,7 @@ impl DocumentMutator<'_> {
+                 );
+             }
+
++            self.note_slot_fallback_mutation(parent_id);
+             self.maybe_record_node(parent_id);
+         }
+
+@@ -997,6 +1013,7 @@ impl DocumentMutator<'_> {
+                 );
+             }
+         }
++        self.note_slot_fallback_mutation(node_id);
+         self.maybe_record_node(node_id);
+     }
+
+@@ -1232,6 +1249,9 @@ impl DocumentMutator<'_> {
+         };
+         let mut crossed_shadow_boundary = Vec::new();
+         for child_id in child_ids.iter().copied() {
++            if self.doc.nodes[child_id].parent_id().is_some() {
++                self.clear_detached_slot_assignees(child_id);
++            }
+             let child = &self.doc.nodes[child_id];
+             if child.contains_focus() {
+                 focus_within_old_chain = Some(self.doc.maybe_node_element_ancestors(child.parent_id()));
+@@ -1268,6 +1288,7 @@ impl DocumentMutator<'_> {
+             old_parent.insert_damage(ALL_DAMAGE);
+             let index = old_parent.index_of_child(child_id).unwrap_or(0);
+             old_parent.remove_child(child_id);
++            self.note_slot_fallback_mutation(old_parent_id);
+
+             if child_was_in_doc {
+                 self.restyle_for_removal(old_parent_id, index);
+@@ -1362,6 +1383,7 @@ impl DocumentMutator<'_> {
+             }
+         }
+
++        self.note_slot_fallback_mutation(parent_id);
+         self.maybe_record_node(parent_id);
+     }
+
+@@ -1444,6 +1466,7 @@ impl DocumentMutator<'_> {
+
+     pub fn reparent_children(&mut self, old_parent_id: NodeId, new_parent_id: NodeId) {
+         let child_ids = self.doc.nodes[old_parent_id].take_children();
++        self.note_slot_fallback_mutation(old_parent_id);
+         self.maybe_record_node(old_parent_id);
+         self.append_children(new_parent_id, &child_ids);
+     }
+@@ -1717,6 +1740,56 @@ impl<'doc> DocumentMutator<'doc> {
+             .parse_inner_html(self, node_id, html);
+     }
+
++    /// A slot that leaves the tree keeps no assignees: the flat-tree edges would
++    /// outlive it. The manual `assign()` list survives, since a re-inserted slot
++    /// re-projects it on the next flush.
++    fn clear_detached_slot_assignees(&mut self, root_id: NodeId) {
++        let mut stack = vec![root_id];
++        while let Some(id) = stack.pop() {
++            let Some(node) = self.doc.nodes.get(id) else {
++                continue;
++            };
++            stack.extend(node.children().iter());
++            if node.assigned_nodes().map_or(true, |nodes| nodes.is_empty()) {
++                continue;
++            }
++
++            let Some(assignees) = self.doc.nodes[id].take_assigned_nodes() else {
++                continue;
++            };
++            for assignee in assignees {
++                if let Some(slotted) = self.doc.nodes.get_mut(assignee) {
++                    if slotted.assigned_slot() == Some(id) {
++                        slotted.set_assigned_slot(None);
++                    }
++                }
++            }
++            self.doc.slot_assignments_dirty = true;
++            self.doc.signal_slot_change(id);
++        }
++    }
++
++    /// Fallback content of an empty slot is what the slot renders, so inserting
++    /// or removing it fires `slotchange` and rebuilds the slot's boxes.
++    /// <https://dom.spec.whatwg.org/#concept-slot-change>
++    fn note_slot_fallback_mutation(&mut self, parent_id: NodeId) {
++        let Some(parent) = self.doc.nodes.get(parent_id) else {
++            return;
++        };
++        if !parent.is_slot_element() || parent.containing_shadow_root_id().is_none() {
++            return;
++        }
++        if !parent.assigned_nodes().map_or(true, |nodes| nodes.is_empty()) {
++            return;
++        }
++
++        self.doc.nodes[parent_id].insert_damage(CONSTRUCT_BOX);
++        if let Some(pid) = self.doc.nodes[parent_id].parent_id() {
++            self.doc.nodes[pid].insert_damage(CONSTRUCT_BOX);
++        }
++        self.doc.signal_slot_change(parent_id);
++    }
++
+     fn flush_eager_ops(&mut self) {
+         let mut ops = mem::take(&mut self.eager_op_queue);
+         for op in ops.drain(0..) {
+@@ -1887,6 +1960,7 @@ impl<'doc> DocumentMutator<'doc> {
+             // A removed slot's assignees live outside this subtree, and the flat-tree
+             // dirty walks follow assigned_slot: a freed slot would be a dead key.
+             if let Some(assignees) = doc.nodes[node_id].take_assigned_nodes() {
++                let had_assignees = !assignees.is_empty();
+                 for assignee in assignees {
+                     if let Some(slotted) = doc.nodes.get_mut(assignee) {
+                         if slotted.assigned_slot() == Some(node_id) {
+@@ -1894,6 +1968,10 @@ impl<'doc> DocumentMutator<'doc> {
+                         }
+                     }
+                 }
++                if had_assignees {
++                    doc.slot_assignments_dirty = true;
++                    doc.signal_slot_change(node_id);
++                }
+             }
+
+             let node = &mut doc.nodes[node_id];
+diff --git a/src/node/node.rs b/src/node/node.rs
+index 849da49..c86ad93 100644
+--- a/src/node/node.rs
++++ b/src/node/node.rs
+@@ -696,6 +696,11 @@ struct NodeRare {
+     assigned_slot: Cell<OptNodeId>,
+     /// `None` is not a slot; `Some(empty)` is computed and renders fallback.
+     assigned_nodes: Option<ThinVec<NodeId>>,
++    /// `HTMLSlotElement.assign()` targets, in author order. Unlike
++    /// `assigned_nodes` this survives a detach; only node destruction clears it.
++    manual_assigned: Option<ThinVec<NodeId>>,
++    /// The slot a node was explicitly assigned to via `assign()`.
++    manual_slot: Cell<OptNodeId>,
+     paint_parent_override: Cell<OptNodeId>,
+     rehomed_paint_children: RefCell<ThinVec<NodeId>>,
+     hoisted_children: RefCell<ThinVec<NodeId>>,
+@@ -939,6 +944,38 @@ impl Node {
+         self.rare_mut().assigned_nodes.get_or_insert_with(ThinVec::new)
+     }
+
++    /// The nodes this slot was explicitly assigned with `HTMLSlotElement.assign()`.
++    pub fn manual_assigned(&self) -> Option<&ThinVec<NodeId>> {
++        self.rare
++            .get()
++            .and_then(|rare| rare.manual_assigned.as_ref())
++    }
++
++    pub fn take_manual_assigned(&mut self) -> Option<ThinVec<NodeId>> {
++        self.rare
++            .get_mut()
++            .and_then(|rare| rare.manual_assigned.take())
++    }
++
++    pub fn set_manual_assigned(&mut self, nodes: Option<ThinVec<NodeId>>) {
++        if nodes.is_some() || self.rare.get().is_some() {
++            self.rare_mut().manual_assigned = nodes;
++        }
++    }
++
++    /// The slot this node was explicitly assigned to, if any.
++    pub fn manual_slot(&self) -> Option<NodeId> {
++        self.rare
++            .get()
++            .and_then(|rare| rare.manual_slot.get().get())
++    }
++
++    pub fn set_manual_slot(&self, id: Option<NodeId>) {
++        if id.is_some() || self.rare.get().is_some() {
++            self.rare().manual_slot.set(id.into());
++        }
++    }
++
+     /// Anonymous block boxes this node owns (see `NodeRare::anonymous_blocks`).
+     pub fn anonymous_blocks(&self) -> &[NodeId] {
+         self.rare.get().map_or(&[], |rare| &rare.anonymous_blocks)
+@@ -1825,7 +1862,7 @@ impl Node {
+
+     /// Style, damage and construct walks all follow the flat tree: a slotted
+     /// node sits under its slot, and a shadow root's content under the host.
+-    pub(crate) fn flat_tree_parent(&self) -> Option<NodeId> {
++    pub fn flat_tree_parent(&self) -> Option<NodeId> {
+         if let Some(slot_id) = self.assigned_slot() {
+             return Some(slot_id);
+         }
+@@ -2090,6 +2127,17 @@ pub enum ShadowRootMode {
+     Closed,
+ }
+
++/// How a shadow root decides which light children its slots project,
++/// mirroring `ShadowRootInit.slotAssignment`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub enum SlotAssignmentMode {
++    /// Slots receive the light children whose `slot` attribute matches `name`.
++    #[default]
++    Named,
++    /// Slots only receive the nodes passed to `HTMLSlotElement.assign()`.
++    Manual,
++}
++
+ // Shadow roots live in the slab OUT of the host's child list (the
+ // ElementData::template_contents pattern), so light walks skip them.
+
+@@ -2098,6 +2146,8 @@ pub enum ShadowRootMode {
+ pub struct ShadowRootData {
+     pub host: NodeId,
+     pub mode: ShadowRootMode,
++    /// Whether slots project by `slot`/`name` or only by explicit `assign()`.
++    pub slot_assignment: SlotAssignmentMode,
+     /// Scoped author stylesheets: rules from this shadow tree's own
+     /// <style> elements, consulted via TShadowRoot::style_data.
+     pub author_styles: AuthorStyles<DocumentStyleSheet>,
+@@ -2105,9 +2155,18 @@ pub struct ShadowRootData {
+
+ impl ShadowRootData {
+     pub fn new(host: NodeId, mode: ShadowRootMode) -> Self {
++        Self::new_with_assignment(host, mode, SlotAssignmentMode::Named)
++    }
++
++    pub fn new_with_assignment(
++        host: NodeId,
++        mode: ShadowRootMode,
++        slot_assignment: SlotAssignmentMode,
++    ) -> Self {
+         Self {
+             host,
+             mode,
++            slot_assignment,
+             author_styles: AuthorStyles::new(),
+         }
+     }
+@@ -2117,7 +2176,7 @@ impl ShadowRootData {
+ // shadow root starts with empty styles (its <style> nodes re-register).
+ impl Clone for ShadowRootData {
+     fn clone(&self) -> Self {
+-        Self::new(self.host, self.mode)
++        Self::new_with_assignment(self.host, self.mode, self.slot_assignment)
+     }
+ }
+
+@@ -2126,6 +2185,7 @@ impl std::fmt::Debug for ShadowRootData {
+         f.debug_struct("ShadowRootData")
+             .field("host", &self.host)
+             .field("mode", &self.mode)
++            .field("slot_assignment", &self.slot_assignment)
+             .finish_non_exhaustive()
+     }
+ }
