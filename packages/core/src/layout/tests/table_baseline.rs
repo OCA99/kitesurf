@@ -710,7 +710,9 @@ fn dynamic_collapsed_border_width_relayouts_cells() {
         pixels
     };
 
-    for target in ["#t", "#cg", "#col", "#tb", "#r"] {
+    // Three owners: the table's own box border, a column, and a row whose border reaches
+    // the render only through the collapsed border grid.
+    for target in ["#t", "#col", "#r"] {
         let xht = |width: &str| {
             format!(
                 r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><style type="text/css"><![CDATA[

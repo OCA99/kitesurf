@@ -141,8 +141,6 @@ function buildClassicSourceMap(segments: ClassicSegment[], totalLines: number): 
   return `data:application/json;base64,${b64}`;
 }
 
-export type { ModuleLoadError };
-
 export interface ScriptBundle {
   classicRegularSource: string | null;
   classicAsyncSource: string | null;
