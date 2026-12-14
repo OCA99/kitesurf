@@ -217,6 +217,7 @@ pub struct RecordingScene {
     render_top_y: u32,
     render_h: u32,
     last_transform: Option<[f32; 6]>,
+    last_solid: Option<[u8; 4]>,
     last_paint: Option<(usize, usize)>,
     has_filter: bool,
     non_source_over: bool,
@@ -267,6 +268,7 @@ impl RecordingScene {
             render_top_y: 0,
             render_h: 0,
             last_transform: None,
+            last_solid: None,
             last_paint: None,
             has_filter: false,
             non_source_over: false,
@@ -1141,12 +1143,21 @@ impl RecordingScene {
                 return;
             }
         }
+        self.last_solid = None;
         self.last_paint = Some((start, end));
     }
 
     #[inline]
     fn w_solid_paint(&mut self, c: Rgba8) {
-        self.w_paint_op(PAINT_SOLID, |s| s.w_rgba8(c));
+        let rgba = [c.r, c.g, c.b, c.a];
+        if self.last_solid == Some(rgba) {
+            self.w_u8(PAINT_SAME_AS_PREV);
+            return;
+        }
+        self.w_u8(PAINT_SOLID);
+        self.buf.extend_from_slice(&rgba);
+        self.last_solid = Some(rgba);
+        self.last_paint = None;
     }
 
     fn w_paint(&mut self, p: &PaintRef<'_>, scale: (f64, f64)) {
@@ -1170,6 +1181,7 @@ impl RecordingScene {
         let saved_depth = self.depth;
         let saved_max_depth = self.max_depth;
         let saved_last_transform = self.last_transform.take();
+        let saved_last_solid = self.last_solid.take();
         let saved_last_paint = self.last_paint.take();
         let saved_has_filter = self.has_filter;
         let saved_non_source_over = self.non_source_over;
@@ -1200,6 +1212,7 @@ impl RecordingScene {
         self.depth = saved_depth;
         self.max_depth = saved_max_depth;
         self.last_transform = saved_last_transform;
+        self.last_solid = saved_last_solid;
         self.last_paint = saved_last_paint;
         self.has_filter = saved_has_filter;
         self.non_source_over = saved_non_source_over;
@@ -1563,6 +1576,7 @@ impl anyrender::PaintScene for RecordingScene {
         self.max_depth = 0;
         self.dropped_paths = 0;
         self.last_transform = None;
+        self.last_solid = None;
         self.last_paint = None;
         self.has_filter = false;
         self.non_source_over = false;

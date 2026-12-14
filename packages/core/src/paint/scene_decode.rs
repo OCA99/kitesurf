@@ -2735,6 +2735,109 @@ mod tests {
         assert_eq!(vis.fill, 1);
     }
 
+    #[test]
+    fn round_trip_f32_path_preserves_large_coordinates() {
+        let mut path = kurbo::BezPath::new();
+        path.move_to((10.0, 6000.5));
+        path.line_to((-5000.25, 6010.0));
+        path.quad_to((1.0, 6001.5), (2.5, 6002.25));
+        path.curve_to((3.0, 6003.0), (4.0, 6004.0), (5.0, 6005.0));
+        path.close_path();
+
+        let mut scene = RecordingScene::new();
+        scene.set_viewport(100, 100, 0, 0);
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(1, 2, 3, 255),
+            None,
+            &path,
+            AntiAliasing::Enabled,
+        );
+        let framed = scene.finish_framed();
+
+        #[derive(Default)]
+        struct CapturePath(Vec<DecodedPathEl>);
+        impl SceneVisitor for CapturePath {
+            fn on_push_layer(
+                &mut self,
+                _: u8,
+                _: u8,
+                _: f32,
+                _: DecodedTransform,
+                _: &[DecodedPathEl],
+            ) {
+            }
+            fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {}
+            fn on_pop_layer(&mut self) {}
+            fn on_fill(
+                &mut self,
+                _: DecodedFillRule,
+                _: DecodedTransform,
+                _: Option<DecodedTransform>,
+                _: DecodedPaint,
+                path: &[DecodedPathEl],
+            ) {
+                self.0.extend_from_slice(path);
+            }
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "Matches the KSC0 Stroke visitor payload."
+            )]
+            fn on_stroke(
+                &mut self,
+                _: f32,
+                _: f32,
+                _: DecodedCap,
+                _: DecodedJoin,
+                _: f32,
+                _: &[f32],
+                _: DecodedTransform,
+                _: Option<DecodedTransform>,
+                _: DecodedPaint,
+                _: &[DecodedPathEl],
+            ) {
+            }
+            fn on_glyph_run(
+                &mut self,
+                _: u32,
+                _: f32,
+                _: &[i16],
+                _: DecodedTransform,
+                _: DecodedPaint,
+                _: &[(u32, f32, f32)],
+            ) {
+            }
+        }
+        let mut cap = CapturePath::default();
+        decode(&framed, &mut cap).expect("decode f32 path");
+        assert_eq!(
+            cap.0,
+            vec![
+                DecodedPathEl::Move { x: 10.0, y: 6000.5 },
+                DecodedPathEl::Line {
+                    x: -5000.25,
+                    y: 6010.0,
+                },
+                DecodedPathEl::Quad {
+                    cx: 1.0,
+                    cy: 6001.5,
+                    x: 2.5,
+                    y: 6002.25,
+                },
+                DecodedPathEl::Curve {
+                    c1x: 3.0,
+                    c1y: 6003.0,
+                    c2x: 4.0,
+                    c2y: 6004.0,
+                    x: 5.0,
+                    y: 6005.0,
+                },
+                DecodedPathEl::Close,
+            ]
+        );
+    }
+
     fn extract_number(json: &str, key: &str) -> u64 {
         let start = json.find(key).expect("key present") + key.len();
         let tail = &json[start..];
