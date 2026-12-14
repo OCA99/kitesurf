@@ -14,6 +14,9 @@ use serde::Serialize;
 use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
 
+mod integration_html;
+use integration_html::IntegrationHtml;
+
 /// Initial byte slice size used to settle XHTML sniffing, BOM stripping, and leading DOCTYPE
 /// before feeding the rest of a chunk through the tokenizer without extra prefix copies.
 const INITIAL_SNIFF_STEP_BYTES: usize = 512;
@@ -362,46 +365,10 @@ fn foreign_scope_of(name: &[u8]) -> Option<ForeignScope> {
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ForeignFrame {
     scope: ForeignScope,
-    html_depth: u32,
-}
-
-fn is_non_stacking_html_tag(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"area"
-            | b"base"
-            | b"basefont"
-            | b"bgsound"
-            | b"body"
-            | b"br"
-            | b"caption"
-            | b"col"
-            | b"colgroup"
-            | b"embed"
-            | b"frame"
-            | b"head"
-            | b"hr"
-            | b"html"
-            | b"image"
-            | b"img"
-            | b"input"
-            | b"keygen"
-            | b"link"
-            | b"meta"
-            | b"param"
-            | b"source"
-            | b"tbody"
-            | b"td"
-            | b"tfoot"
-            | b"th"
-            | b"thead"
-            | b"tr"
-            | b"track"
-            | b"wbr"
-    )
+    html_open: IntegrationHtml,
 }
 
 #[derive(Default)]
@@ -416,7 +383,8 @@ struct ScanState {
     capture: Option<Capture>,
     template_depth: usize,
     foreign_stack: Vec<ForeignFrame>,
-    /// Per-scope counts in the trailing `html_depth == 0` segment, keeping mismatched closes O(1).
+    /// Per-scope counts in the trailing integration-HTML-empty segment, keeping mismatched
+    /// closes O(1).
     segment_counts: [u32; FOREIGN_SCOPE_COUNT],
     saved_segment_counts: Vec<[u32; FOREIGN_SCOPE_COUNT]>,
     in_html_title: bool,
@@ -439,7 +407,7 @@ impl ScanState {
     fn in_integration_html(&self) -> bool {
         self.foreign_stack
             .last()
-            .is_some_and(|frame| frame.html_depth > 0)
+            .is_some_and(|frame| !frame.html_open.is_empty())
     }
 
     #[inline]
@@ -449,9 +417,9 @@ impl ScanState {
 
     #[inline]
     fn in_mathml_text_integration_direct(&self) -> bool {
-        self.foreign_stack
-            .last()
-            .is_some_and(|frame| frame.html_depth == 0 && frame.scope.is_mathml_text_integration())
+        self.foreign_stack.last().is_some_and(|frame| {
+            frame.html_open.is_empty() && frame.scope.is_mathml_text_integration()
+        })
     }
 
     #[inline]
@@ -462,7 +430,7 @@ impl ScanState {
         }
         self.foreign_stack.push(ForeignFrame {
             scope,
-            html_depth: 0,
+            html_open: IntegrationHtml::new(),
         });
         self.segment_counts[scope as usize] += 1;
         if scope == ForeignScope::Svg {
@@ -475,7 +443,7 @@ impl ScanState {
         let Some(frame) = self.foreign_stack.pop() else {
             return;
         };
-        debug_assert_eq!(frame.html_depth, 0);
+        debug_assert!(frame.html_open.is_empty());
         self.segment_counts[frame.scope as usize] -= 1;
         if frame.scope == ForeignScope::Svg {
             self.source.on_svg_end();
@@ -522,7 +490,7 @@ impl ScanState {
             .iter()
             .enumerate()
             .rev()
-            .take_while(|(_, frame)| frame.html_depth == 0)
+            .take_while(|(_, frame)| frame.html_open.is_empty())
             .find(|(_, frame)| frame.scope == target)
             .map(|(i, _)| i);
         let Some(idx) = idx else {
@@ -595,10 +563,9 @@ impl ScanState {
             if foreign_scope_of(name).is_some() {
                 return;
             }
-            if !is_non_stacking_html_tag(name) {
-                if let Some(top) = self.foreign_stack.last_mut() {
-                    top.html_depth = top.html_depth.saturating_sub(1);
-                }
+            let html_rules = !self.is_xhtml;
+            if let Some(top) = self.foreign_stack.last_mut() {
+                top.html_open.close_end(name, html_rules);
             }
             return;
         }
@@ -1017,14 +984,14 @@ impl TokenSink for ScanSink {
                 let xml_closed = s.is_xhtml && tag.self_closing;
                 if !s.foreign_stack.is_empty()
                     && !xml_closed
-                    && !is_non_stacking_html_tag(name.as_bytes())
                     && !matches!(
                         name,
-                        "svg" | "math" | "script" | "title" | "style" | "template" | "plaintext"
+                        "svg" | "math" | "script" | "title" | "style" | "template"
                     )
                 {
+                    let html_rules = !s.is_xhtml;
                     if let Some(top) = s.foreign_stack.last_mut() {
-                        top.html_depth += 1;
+                        top.html_open.push_start(name.as_bytes(), html_rules);
                     }
                 }
                 match name {

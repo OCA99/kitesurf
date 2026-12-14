@@ -1395,6 +1395,28 @@ fn cdata_inside_integration_point_is_scanned_and_not_markup() {
 }
 
 #[test]
+fn implicit_html_closes_inside_integration_points_keep_foreign_scope() {
+    let cases = [
+        "<svg><foreignObject><ul><li>a<li>b</li></ul></foreignObject><script/></svg><script>window.x=1</script>",
+        "<svg><foreignObject><p>a<div>b</div></foreignObject><script/></svg><script>window.x=1</script>",
+        "<svg><foreignObject><dl><dt>a<dd>b</dl></foreignObject><script/></svg><script>window.x=1</script>",
+        "<svg><foreignObject><h1>a<h2>b</h2></foreignObject><script/></svg><script>window.x=1</script>",
+        "<svg><foreignObject><select><option>a<option>b</select></foreignObject><script/></svg><script>window.x=1</script>",
+        "<svg><foreignObject><button>a<button>b</button></foreignObject><script/></svg><script>window.x=1</script>",
+    ];
+    for html in cases {
+        check(html);
+        let whole = scan_value(html);
+        let scripts = whole["scripts"].as_array().unwrap();
+        assert_eq!(scripts.len(), 1, "{html}: {whole}");
+        assert_eq!(scripts[0]["body"], "window.x=1", "{html}: {whole}");
+        for chunk in [1usize, 7, 64] {
+            assert_eq!(scan_in_chunks(html, chunk), whole, "{html} chunk={chunk}");
+        }
+    }
+}
+
+#[test]
 fn integration_point_close_does_not_desync_foreign_scope() {
     for html in [
         "<svg><desc></svg></desc><textarea><script>alert(1)</script></textarea>",
