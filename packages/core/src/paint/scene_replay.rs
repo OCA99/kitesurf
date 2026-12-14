@@ -580,41 +580,223 @@ fn inline_rgba_len(w: u32, h: u32, format: u8, bytes: &[u8]) -> Option<usize> {
     Some(len)
 }
 
+const INLINE_IMAGE_CACHE_MAX_BYTES: usize = RENDERER_IMAGE_CACHE_BYTES;
+const INLINE_IMAGE_CACHE_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+const INLINE_IMAGE_CACHE_MAX_ENTRIES: usize = 64;
+
+/// Cache key identifying one decoded inline image payload.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct InlineImageKey {
+    hash: u64,
+    width: u32,
+    height: u32,
+    format: u8,
+    payload_len: usize,
+}
+
+struct InlineImageEntry {
+    image: ImageData,
+    solid: Option<Color>,
+    source: Option<Box<[u8]>>,
+    bytes: usize,
+}
+
+impl InlineImageEntry {
+    fn matches_payload(&self, format: u8, payload: &[u8]) -> bool {
+        match format {
+            0 => self.image.data.data() == payload,
+            1 => self.source.as_deref() == Some(payload),
+            _ => false,
+        }
+    }
+}
+
+/// Bounded cache of decoded inline images, reused across frames by the cached renderer.
+#[derive(Default)]
+pub(crate) struct InlineImageCache {
+    entries: HashMap<InlineImageKey, InlineImageEntry>,
+    order: std::collections::VecDeque<InlineImageKey>,
+    total_bytes: usize,
+}
+
+impl InlineImageCache {
+    fn get(&mut self, key: InlineImageKey, payload: &[u8]) -> Option<(&ImageData, Option<Color>)> {
+        let matched = self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.matches_payload(key.format, payload));
+        if !matched {
+            return None;
+        }
+        if let Some(pos) = self.order.iter().position(|k| *k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+        self.entries
+            .get(&key)
+            .map(|entry| (&entry.image, entry.solid))
+    }
+
+    fn insert(
+        &mut self,
+        key: InlineImageKey,
+        image: ImageData,
+        solid: Option<Color>,
+        source: Option<Box<[u8]>>,
+        bytes: usize,
+    ) {
+        if bytes > INLINE_IMAGE_CACHE_MAX_ENTRY_BYTES || bytes > INLINE_IMAGE_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+            }
+        }
+        while !self.order.is_empty()
+            && (self.entries.len() >= INLINE_IMAGE_CACHE_MAX_ENTRIES
+                || self.total_bytes + bytes > INLINE_IMAGE_CACHE_MAX_BYTES)
+        {
+            let oldest = self.order.pop_front().expect("order is non-empty");
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            }
+        }
+        self.total_bytes += bytes;
+        self.order.push_back(key);
+        self.entries.insert(
+            key,
+            InlineImageEntry {
+                image,
+                solid,
+                source,
+                bytes,
+            },
+        );
+    }
+
+    #[cfg_attr(
+        not(any(feature = "scene-rasterizer-wasm", feature = "native-host", test)),
+        allow(dead_code, reason = "only the cached renderer resets the inline cache")
+    )]
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+}
+
 /// Decodes the scene's inline images within one shared retained-byte budget.
 /// Images over the remaining budget are skipped and render as missing.
 pub(crate) fn decode_inline_images(resources: &mut DecodedResources) -> HashMap<u64, ImageData> {
     let mut keys: Vec<u64> = resources.by_hash.keys().copied().collect();
     keys.sort_unstable();
-    let mut out = HashMap::new();
-    let mut remaining = IMAGE_BYTES_BUDGET;
-    for key in keys {
-        let Some(res) = resources.by_hash.get_mut(&key) else {
-            continue;
-        };
+    let entries = keys.into_iter().filter_map(|key| {
+        let res = resources.by_hash.get_mut(&key)?;
         if res.kind != ResourceKind::Image || res.data.is_empty() {
+            return None;
+        }
+        let data = std::mem::take(&mut res.data);
+        Some((key, res.width, res.height, res.format, Cow::Owned(data)))
+    });
+    decode_inline_image_entries(entries, None).0
+}
+
+fn decode_inline_image_entries<'a>(
+    entries: impl Iterator<Item = (u64, u32, u32, u8, Cow<'a, [u8]>)>,
+    mut cache: Option<&mut InlineImageCache>,
+) -> (HashMap<u64, ImageData>, HashMap<u64, Color>) {
+    let mut inline_images = HashMap::new();
+    let mut inline_solid = HashMap::new();
+    let mut remaining = IMAGE_BYTES_BUDGET;
+    for (hash, width, height, format, payload) in entries {
+        let key = InlineImageKey {
+            hash,
+            width,
+            height,
+            format,
+            payload_len: payload.len(),
+        };
+        if let Some((img, solid)) = cache
+            .as_deref_mut()
+            .and_then(|c| c.get(key, payload.as_ref()))
+        {
+            let len = img.data.data().len();
+            if len > remaining {
+                continue;
+            }
+            remaining -= len;
+            inline_images.insert(hash, img.clone());
+            if let Some(color) = solid {
+                inline_solid.insert(hash, color);
+            }
             continue;
         }
-        let Some(len) = inline_rgba_len(res.width, res.height, res.format, &res.data) else {
+        let Some(len) = inline_rgba_len(width, height, format, &payload) else {
             continue;
         };
         if len > remaining {
             continue;
         }
         remaining -= len;
-        match decode_image_payload(
-            res.width,
-            res.height,
-            res.format,
-            (0, 0),
-            std::mem::take(&mut res.data).into(),
-        ) {
+        let (decoded, source_payload) = match format {
+            1 => (
+                decode_image_payload(
+                    width,
+                    height,
+                    format,
+                    (0, 0),
+                    Cow::Borrowed(payload.as_ref()),
+                ),
+                Some(payload),
+            ),
+            _ => (
+                decode_image_payload(width, height, format, (0, 0), payload),
+                None,
+            ),
+        };
+        match decoded {
             Some(img) if img.data.data().len() == len => {
-                out.insert(key, img);
+                let solid = opaque_solid_color(&img);
+                if let Some(c) = cache.as_deref_mut() {
+                    let source = source_payload.map(|p| p.into_owned().into_boxed_slice());
+                    let bytes = len + source.as_ref().map_or(0, |s| s.len());
+                    c.insert(key, img.clone(), solid, source, bytes);
+                }
+                inline_images.insert(hash, img);
+                if let Some(color) = solid {
+                    inline_solid.insert(hash, color);
+                }
             }
             _ => remaining += len,
         }
     }
-    out
+    (inline_images, inline_solid)
+}
+
+/// Decodes the scene's inline images from borrowed payloads, reusing cached decodes.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn decode_inline_images_borrowed(
+    resources: &scene_decode::BorrowedResources<'_>,
+    cache: Option<&mut InlineImageCache>,
+) -> (HashMap<u64, ImageData>, HashMap<u64, Color>) {
+    let mut keys: Vec<u64> = resources.by_hash.keys().copied().collect();
+    keys.sort_unstable();
+    let entries = keys.into_iter().filter_map(|hash| {
+        let res = resources.by_hash.get(&hash)?;
+        if res.kind != ResourceKind::Image || res.data.is_empty() {
+            return None;
+        }
+        Some((
+            hash,
+            res.width,
+            res.height,
+            res.format,
+            Cow::Borrowed(res.data),
+        ))
+    });
+    decode_inline_image_entries(entries, cache)
 }
 
 fn opaque_solid_color(img: &ImageData) -> Option<Color> {
@@ -640,12 +822,12 @@ struct ReplayContext<'a> {
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl<'a> ReplayContext<'a> {
-    fn new(store: &'a ResourceStore, resources: &mut DecodedResources) -> Self {
-        let inline_images = decode_inline_images(resources);
-        let inline_solid = inline_images
-            .iter()
-            .filter_map(|(hash, img)| Some((*hash, opaque_solid_color(img)?)))
-            .collect();
+    fn new(
+        store: &'a ResourceStore,
+        resources: &scene_decode::BorrowedResources<'_>,
+        inline_cache: Option<&mut InlineImageCache>,
+    ) -> Self {
+        let (inline_images, inline_solid) = decode_inline_images_borrowed(resources, inline_cache);
         let mut fonts_by_id = HashMap::new();
         for (font_id, meta) in &resources.font_meta {
             fonts_by_id.insert(
@@ -1530,10 +1712,20 @@ pub(crate) fn replay_into<S: PaintScene>(
     store: &ResourceStore,
     target: &mut S,
 ) -> Result<ReplayStats, String> {
+    replay_into_with_cache(scene_bytes, store, target, None)
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+pub(crate) fn replay_into_with_cache<S: PaintScene>(
+    scene_bytes: &[u8],
+    store: &ResourceStore,
+    target: &mut S,
+    inline_cache: Option<&mut InlineImageCache>,
+) -> Result<ReplayStats, String> {
     let header = scene_decode::parse_header(scene_bytes).map_err(|e| e.to_string())?;
-    let mut resources =
-        scene_decode::parse_resources(scene_bytes, &header).map_err(|e| e.to_string())?;
-    let ctx = ReplayContext::new(store, &mut resources);
+    let resources =
+        scene_decode::parse_resources_borrowed(scene_bytes, &header).map_err(|e| e.to_string())?;
+    let ctx = ReplayContext::new(store, &resources, inline_cache);
     let (mut composition, default_clip_needs_layer) =
         if let Some(flags) = scene_decode::peek_scene_meta(scene_bytes, &header) {
             use crate::paint::scene_record::{
@@ -1605,7 +1797,6 @@ pub(crate) fn replay_to_rgba(
     replay_to_rgba_with(scene_bytes, store, &mut None, Vec::new())
 }
 
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const RENDERER_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const RENDERER_IMAGE_CACHE_PRUNE_FRAMES: u64 = 1;
@@ -1922,6 +2113,7 @@ pub(crate) struct CachedRenderer {
     w: u32,
     h: u32,
     renderer: anyrender_vello_cpu::VelloCpuImageRenderer,
+    inline_cache: InlineImageCache,
 }
 
 /// The single-pass rasterizer's per-side cap. A frame above it must take the banded path, or the
@@ -1988,14 +2180,17 @@ pub(crate) fn replay_to_rgba_with(
                 w,
                 h,
                 renderer: VelloCpuImageRenderer::with_image_cache_config(w, h, config),
+                inline_cache: InlineImageCache::default(),
             });
         }
     }
-    let renderer = &mut slot.as_mut().expect("slot filled above").renderer;
+    let cached = slot.as_mut().expect("slot filled above");
+    let renderer = &mut cached.renderer;
+    let inline_cache = &mut cached.inline_cache;
     let mut result: Result<ReplayStats, String> = Ok(ReplayStats::default());
     renderer.render(
         |scene| {
-            result = replay_into(scene_bytes, store, scene);
+            result = replay_into_with_cache(scene_bytes, store, scene, Some(inline_cache));
         },
         &mut buffer,
     );
@@ -2697,6 +2892,12 @@ impl SceneRasterizer {
             asset_fonts,
             ..ResourceStore::default()
         };
+        drop(store);
+        let mut renderer = self.renderer.borrow_mut();
+        if let Some(cached) = renderer.as_mut() {
+            cached.inline_cache.clear();
+            cached.renderer.clear_image_cache();
+        }
     }
 
     /// Engine-store image keys awaiting putImageBytes, as decimal
@@ -5724,15 +5925,23 @@ mod tests {
     }
 
     fn inline_scene(entries: &[(u64, u32, u32, &[u8])]) -> Vec<u8> {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(hash, w, h, bytes)| (*hash, *w, *h, 1, *bytes))
+            .collect();
+        inline_scene_entries(&entries)
+    }
+
+    fn inline_scene_entries(entries: &[(u64, u32, u32, u8, &[u8])]) -> Vec<u8> {
         let (mut scene, _) = record_scene(None, None);
         let offset = (scene.len() as u32).to_le_bytes();
         scene[28..32].copy_from_slice(&offset);
         scene.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        for (hash, w, h, bytes) in entries {
+        for (hash, w, h, format, bytes) in entries {
             scene.extend_from_slice(&hash.to_le_bytes());
             scene.extend_from_slice(&w.to_le_bytes());
             scene.extend_from_slice(&h.to_le_bytes());
-            scene.extend_from_slice(&[0, 1, 0, 0]);
+            scene.extend_from_slice(&[0, *format, 0, 0]);
             scene.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             scene.extend_from_slice(bytes);
         }
@@ -5741,20 +5950,24 @@ mod tests {
 
     fn inline_totals(scene: &[u8]) -> (Vec<u64>, usize) {
         let header = crate::paint::scene_decode::parse_header(scene).unwrap();
-        let mut res = crate::paint::scene_decode::parse_resources(scene, &header).unwrap();
+        let res = crate::paint::scene_decode::parse_resources_borrowed(scene, &header).unwrap();
         let store = ResourceStore::default();
-        let ctx = ReplayContext::new(&store, &mut res);
+        let ctx = ReplayContext::new(&store, &res, None);
         let mut keys: Vec<u64> = ctx.inline_images.keys().copied().collect();
         let images = &ctx.inline_images;
         let total: usize = images.values().map(|i| i.data.data().len()).sum();
         drop(ctx);
         keys.sort_unstable();
-        let tty = crate::tty::grid::inline_images(scene);
-        let mut tty_keys: Vec<u64> = tty.keys().copied().collect();
-        tty_keys.sort_unstable();
-        assert_eq!(keys, tty_keys);
-        let tty_total: usize = tty.values().map(|i| i.rgba.data().len()).sum();
-        assert_eq!(total, tty_total);
+        // The renderer-core slice omits kitesurf-core's tty module.
+        #[cfg(not(feature = "scene-rasterizer-wasm"))]
+        {
+            let tty = crate::tty::grid::inline_images(scene);
+            let mut tty_keys: Vec<u64> = tty.keys().copied().collect();
+            tty_keys.sort_unstable();
+            assert_eq!(keys, tty_keys);
+            let tty_total: usize = tty.values().map(|i| i.rgba.data().len()).sum();
+            assert_eq!(total, tty_total);
+        }
         (keys, total)
     }
 
@@ -5774,6 +5987,300 @@ mod tests {
         assert_eq!(inline_totals(&many), expected);
         let false_header = inline_scene(&[(1, 1024, 768, webp.as_slice())]);
         assert_eq!(inline_totals(&false_header), (vec![], 0));
+    }
+
+    #[test]
+    fn inline_image_cache_reuses_blob_id_and_solid_color_on_warm_replay() {
+        let rgba = [40u8, 80, 120, 255].repeat(4);
+        let scene = inline_scene_entries(&[(9, 2, 2, 0, rgba.as_slice())]);
+        let header = scene_decode::parse_header(&scene).unwrap();
+        let res = scene_decode::parse_resources_borrowed(&scene, &header).unwrap();
+        let store = ResourceStore::default();
+        let mut cache = InlineImageCache::default();
+        let cold = ReplayContext::new(&store, &res, Some(&mut cache));
+        let cold_id = cold.inline_images.get(&9).expect("cold decode").data.id();
+        let cold_solid = cold.solid_image(9);
+        assert_eq!(cold_solid, Some(solid(40, 80, 120, 255)));
+        drop(cold);
+        let warm = ReplayContext::new(&store, &res, Some(&mut cache));
+        let warm_img = warm.inline_images.get(&9).expect("warm cache hit");
+        assert_eq!(warm_img.data.id(), cold_id);
+        assert_eq!(warm.solid_image(9), cold_solid);
+    }
+
+    #[test]
+    fn inline_image_cache_evicts_by_count_and_bytes_and_rejects_oversize() {
+        let image = test_image(1);
+        let payload = image.data.data();
+        let key = |hash: u64| InlineImageKey {
+            hash,
+            width: 1,
+            height: 1,
+            format: 0,
+            payload_len: 4,
+        };
+        let mut cache = InlineImageCache::default();
+        for hash in 0..=INLINE_IMAGE_CACHE_MAX_ENTRIES as u64 {
+            cache.insert(key(hash), image.clone(), None, None, 4);
+        }
+        assert_eq!(cache.entries.len(), INLINE_IMAGE_CACHE_MAX_ENTRIES);
+        assert_eq!(cache.total_bytes, INLINE_IMAGE_CACHE_MAX_ENTRIES * 4);
+        assert!(
+            cache.get(key(0), payload).is_none(),
+            "oldest count entry evicted"
+        );
+        assert!(cache
+            .get(key(INLINE_IMAGE_CACHE_MAX_ENTRIES as u64), payload)
+            .is_some());
+
+        let chunk = 4 * 1024 * 1024;
+        let mut cache = InlineImageCache::default();
+        for hash in 0..5u64 {
+            cache.insert(key(hash), image.clone(), None, None, chunk);
+        }
+        assert_eq!(cache.total_bytes, INLINE_IMAGE_CACHE_MAX_BYTES);
+        assert_eq!(cache.entries.len(), INLINE_IMAGE_CACHE_MAX_BYTES / chunk);
+        assert!(
+            cache.get(key(0), payload).is_none(),
+            "oldest byte entry evicted"
+        );
+        assert!(cache.get(key(4), payload).is_some());
+
+        let mut cache = InlineImageCache::default();
+        for bytes in [
+            INLINE_IMAGE_CACHE_MAX_ENTRY_BYTES + 1,
+            INLINE_IMAGE_CACHE_MAX_BYTES + 1,
+        ] {
+            cache.insert(key(1), image.clone(), None, None, bytes);
+        }
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn inline_image_cache_hits_respect_the_scene_image_budget() {
+        let side = 512u32;
+        let pixels = side * side * 4;
+        let image = ImageData {
+            data: Blob::from(vec![7u8; pixels as usize]),
+            format: peniko::ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::Alpha,
+            width: side,
+            height: side,
+        };
+        let payload = [0u8; 4];
+        // Small accounting keeps 64 shared-blob entries under the cache byte cap.
+        let mut cache = InlineImageCache::default();
+        let mut entries = Vec::new();
+        for hash in 1..=64u64 {
+            cache.insert(
+                InlineImageKey {
+                    hash,
+                    width: side,
+                    height: side,
+                    format: 1,
+                    payload_len: payload.len(),
+                },
+                image.clone(),
+                None,
+                Some(payload.to_vec().into_boxed_slice()),
+                1,
+            );
+            entries.push((hash, side, side, 1u8, payload.as_slice()));
+        }
+        assert_eq!(cache.entries.len(), INLINE_IMAGE_CACHE_MAX_ENTRIES);
+        let scene = inline_scene_entries(&entries);
+        let header = scene_decode::parse_header(&scene).unwrap();
+        let res = scene_decode::parse_resources_borrowed(&scene, &header).unwrap();
+        let (images, _) = decode_inline_images_borrowed(&res, Some(&mut cache));
+        let fit = IMAGE_BYTES_BUDGET / pixels as usize;
+        assert_eq!(images.len(), fit);
+        assert!(images.contains_key(&1));
+        assert!(!images.contains_key(&(fit as u64 + 1)));
+    }
+
+    #[test]
+    fn inline_image_cache_rejects_colliding_payload_bytes() {
+        let first = [10u8, 20, 30, 255].repeat(4);
+        let second = [40u8, 50, 60, 255].repeat(4);
+        let scene_a = inline_scene_entries(&[(7, 2, 2, 0, first.as_slice())]);
+        let scene_b = inline_scene_entries(&[(7, 2, 2, 0, second.as_slice())]);
+        let header_a = scene_decode::parse_header(&scene_a).unwrap();
+        let res_a = scene_decode::parse_resources_borrowed(&scene_a, &header_a).unwrap();
+        let header_b = scene_decode::parse_header(&scene_b).unwrap();
+        let res_b = scene_decode::parse_resources_borrowed(&scene_b, &header_b).unwrap();
+        let store = ResourceStore::default();
+        let mut cache = InlineImageCache::default();
+        {
+            let ctx = ReplayContext::new(&store, &res_a, Some(&mut cache));
+            let img = ctx.inline_images.get(&7).expect("first decode");
+            assert_eq!(img.data.data(), first.as_slice());
+        }
+        {
+            let ctx = ReplayContext::new(&store, &res_b, Some(&mut cache));
+            let img = ctx.inline_images.get(&7).expect("second decode");
+            assert_eq!(img.data.data(), second.as_slice());
+        }
+
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+            .encode(&[255u8, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let invalid = vec![0u8; webp.len()];
+        let valid_scene = inline_scene_entries(&[(8, 1, 1, 1, webp.as_slice())]);
+        let invalid_scene = inline_scene_entries(&[(8, 1, 1, 1, invalid.as_slice())]);
+        let valid_header = scene_decode::parse_header(&valid_scene).unwrap();
+        let valid_res =
+            scene_decode::parse_resources_borrowed(&valid_scene, &valid_header).unwrap();
+        let invalid_header = scene_decode::parse_header(&invalid_scene).unwrap();
+        let invalid_res =
+            scene_decode::parse_resources_borrowed(&invalid_scene, &invalid_header).unwrap();
+        {
+            let ctx = ReplayContext::new(&store, &valid_res, Some(&mut cache));
+            assert!(ctx.inline_images.contains_key(&8), "valid WebP decodes");
+        }
+        {
+            let ctx = ReplayContext::new(&store, &invalid_res, Some(&mut cache));
+            assert!(
+                !ctx.inline_images.contains_key(&8),
+                "invalid WebP must not reuse the cached decode"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_image_cache_lru_hit_survives_eviction() {
+        let image = test_image(1);
+        let payload = image.data.data();
+        let key = |hash: u64| InlineImageKey {
+            hash,
+            width: 1,
+            height: 1,
+            format: 0,
+            payload_len: payload.len(),
+        };
+        let mut cache = InlineImageCache::default();
+        for hash in 0..INLINE_IMAGE_CACHE_MAX_ENTRIES as u64 {
+            cache.insert(key(hash), image.clone(), None, None, payload.len());
+        }
+        assert!(cache.get(key(0), payload).is_some(), "entry 0 present");
+        cache.insert(
+            key(INLINE_IMAGE_CACHE_MAX_ENTRIES as u64),
+            image.clone(),
+            None,
+            None,
+            payload.len(),
+        );
+        assert_eq!(cache.entries.len(), INLINE_IMAGE_CACHE_MAX_ENTRIES);
+        assert!(
+            cache.entries.contains_key(&key(0)),
+            "hit entry survives eviction"
+        );
+        assert!(
+            !cache.entries.contains_key(&key(1)),
+            "least recently used entry is evicted"
+        );
+    }
+
+    #[test]
+    fn reset_resources_drops_cached_inline_images() {
+        let red = ImageData {
+            data: Blob::from([255u8, 0, 0, 255].repeat(4)),
+            format: peniko::ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::Alpha,
+            width: 2,
+            height: 2,
+        };
+        let blue = ImageData {
+            data: Blob::from([0u8, 0, 255, 255].repeat(4)),
+            format: peniko::ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::Alpha,
+            width: 2,
+            height: 2,
+        };
+        let (scene_a, _) = record_scene(None, Some(&red));
+        let header = scene_decode::parse_header(&scene_a).unwrap();
+        let resource_offset = header.resource_offset as usize;
+        assert_ne!(resource_offset, 0);
+        assert_eq!(scene_a[resource_offset + 21], 0, "raw RGBA payload");
+        let payload_start = resource_offset + 4 + 24;
+        let payload_len = u32::from_le_bytes(
+            scene_a[payload_start - 4..payload_start]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        assert_eq!(payload_len, blue.data.data().len());
+        let mut scene_b = scene_a.clone();
+        scene_b[payload_start..payload_start + payload_len].copy_from_slice(blue.data.data());
+
+        let raster = SceneRasterizer::new();
+        let first = raster.rasterize(&scene_a, "rgba", 80, false);
+        assert!(!first.is_empty());
+        {
+            let renderer = raster.renderer.borrow();
+            let cached = renderer.as_ref().expect("cached renderer");
+            assert_eq!(cached.inline_cache.entries.len(), 1);
+        }
+        let pixel = |frame: &[u8], x: u32, y: u32| -> (u8, u8, u8) {
+            let i = 8 + ((y * W + x) * 4) as usize;
+            (frame[i], frame[i + 1], frame[i + 2])
+        };
+        let (r, g, b) = pixel(&first, 110, 10);
+        assert!(
+            r > 200 && b < 60,
+            "expected red at image pixel, got {:?}",
+            (r, g, b)
+        );
+
+        raster.reset_resources();
+        {
+            let renderer = raster.renderer.borrow();
+            let cached = renderer.as_ref().expect("cached renderer retained");
+            assert!(cached.inline_cache.entries.is_empty());
+            assert_eq!(cached.inline_cache.total_bytes, 0);
+        }
+        let second = raster.rasterize(&scene_b, "rgba", 80, false);
+        assert!(!second.is_empty());
+        let (r2, g2, b2) = pixel(&second, 110, 10);
+        assert!(
+            b2 > 200 && r2 < 60,
+            "expected blue at image pixel, got {:?}",
+            (r2, g2, b2)
+        );
+        let _ = (g, g2);
+    }
+
+    #[test]
+    fn parse_resources_borrowed_matches_owned_decode_and_rejects_truncation() {
+        let font = test_font();
+        let image = test_image(3);
+        let (scene, _) = record_scene(Some(&font), Some(&image));
+        let header = scene_decode::parse_header(&scene).unwrap();
+        let owned = scene_decode::parse_resources(&scene, &header).unwrap();
+        let borrowed = scene_decode::parse_resources_borrowed(&scene, &header).unwrap();
+        assert_eq!(borrowed.by_hash.len(), owned.by_hash.len());
+        assert_eq!(borrowed.font_meta.len(), owned.font_meta.len());
+        for (hash, res) in &borrowed.by_hash {
+            let owned_res = owned.by_hash.get(hash).expect("image resource present");
+            assert_eq!(res.width, owned_res.width);
+            assert_eq!(res.height, owned_res.height);
+            assert_eq!(res.format, owned_res.format);
+            assert_eq!(res.kind, owned_res.kind);
+            assert_eq!(res.data, owned_res.data.as_slice());
+        }
+        for (id, meta) in &borrowed.font_meta {
+            let owned_meta = owned.font_meta.get(id).expect("font meta present");
+            assert_eq!(meta.blob_hash, owned_meta.blob_hash);
+            assert_eq!(meta.face_index, owned_meta.face_index);
+        }
+        assert!(!borrowed.by_hash.is_empty(), "image entry present");
+        assert!(!borrowed.font_meta.is_empty(), "font meta present");
+
+        let truncated = &scene[..scene.len() - 1];
+        let header = scene_decode::parse_header(truncated).unwrap();
+        let owned_err = scene_decode::parse_resources(truncated, &header).unwrap_err();
+        let borrowed_err = scene_decode::parse_resources_borrowed(truncated, &header).unwrap_err();
+        assert_eq!(borrowed_err, owned_err);
     }
 
     fn assert_buffers_close(a: &[u8], b: &[u8], max_diff_frac: f64) {

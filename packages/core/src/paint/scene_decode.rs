@@ -151,6 +151,25 @@ pub struct DecodedResources {
     pub font_meta: HashMap<u32, DecodedFontMeta>,
 }
 
+/// An image resource entry borrowed from the scene bytes instead of copied.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BorrowedResource<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub format: u8,
+    pub kind: ResourceKind,
+    pub data: &'a [u8],
+}
+
+/// The resource table parsed with image payloads borrowing from the scene bytes.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[derive(Debug, Default, Clone)]
+pub(crate) struct BorrowedResources<'a> {
+    pub by_hash: HashMap<u64, BorrowedResource<'a>>,
+    pub font_meta: HashMap<u32, DecodedFontMeta>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DecodedGradientStop {
     pub offset: f32,
@@ -592,14 +611,17 @@ pub(crate) fn parse_resource_refs(
     parse_resource_table(bytes, header, false)
 }
 
-fn parse_resource_table(
-    bytes: &[u8],
+/// Walks the resource table once, returning font metadata and handing every other
+/// entry to `on_entry` with its payload slice when the caller asked for inline data.
+fn walk_resource_table<'a>(
+    bytes: &'a [u8],
     header: &SceneHeader,
     include_inline_data: bool,
-) -> Result<DecodedResources, DecodeError> {
-    let mut out = DecodedResources::default();
+    mut on_entry: impl FnMut(u64, u32, u32, ResourceKind, u8, &'a [u8]),
+) -> Result<HashMap<u32, DecodedFontMeta>, DecodeError> {
+    let mut font_meta = HashMap::new();
     if header.resource_offset == 0 {
-        return Ok(out);
+        return Ok(font_meta);
     }
     let off = header.resource_offset as usize;
     if off < HEADER_SIZE {
@@ -635,58 +657,103 @@ fn parse_resource_table(
         let byte_len = cur.read_u32()? as usize;
         cur.need(byte_len)?;
         let kind = ResourceKind::from_u8(kind_byte);
-        let data = if include_inline_data
-            || kind == ResourceKind::FontMetadata
-            || (kind == ResourceKind::Image && format == 2)
-        {
-            bytes[cur.pos..cur.pos + byte_len].to_vec()
-        } else {
-            Vec::new()
-        };
+        let data = &bytes[cur.pos..cur.pos + byte_len];
         cur.pos += byte_len;
-        let entry = DecodedResource {
-            #[cfg(test)]
-            content_hash: hash,
-            width,
-            height,
-            format,
-            kind,
-            data,
+        if kind == ResourceKind::FontMetadata {
+            let font_id = hash as u32;
+            let (blob_hash, face_index) = if data.len() >= FONT_METADATA_BYTES {
+                let mut buf = [0u8; FONT_METADATA_HASH_BYTES];
+                buf.copy_from_slice(&data[8..16]);
+                let blob_hash = u64::from_le_bytes(buf);
+                let mut ibuf = [0u8; 4];
+                ibuf.copy_from_slice(&data[16..20]);
+                (blob_hash, u32::from_le_bytes(ibuf))
+            } else {
+                (0, 0)
+            };
+            font_meta.insert(
+                font_id,
+                DecodedFontMeta {
+                    blob_hash,
+                    face_index,
+                },
+            );
+            continue;
+        }
+        let payload = if include_inline_data || (kind == ResourceKind::Image && format == 2) {
+            data
+        } else {
+            &[]
         };
-        match kind {
-            ResourceKind::Image => {
-                out.by_hash.insert(hash, entry);
-            }
-            ResourceKind::GlyphOutline => {
-                if include_inline_data {
-                    out.glyph_outlines.insert(hash, entry.data);
-                }
-            }
-            ResourceKind::FontMetadata => {
-                let font_id = hash as u32;
-                let (blob_hash, face_index) = if entry.data.len() >= FONT_METADATA_BYTES {
-                    let mut buf = [0u8; FONT_METADATA_HASH_BYTES];
-                    buf.copy_from_slice(&entry.data[8..16]);
-                    let blob_hash = u64::from_le_bytes(buf);
-                    let mut ibuf = [0u8; 4];
-                    ibuf.copy_from_slice(&entry.data[16..20]);
-                    (blob_hash, u32::from_le_bytes(ibuf))
-                } else {
-                    (0, 0)
-                };
-                out.font_meta.insert(
-                    font_id,
-                    DecodedFontMeta {
-                        blob_hash,
-                        face_index,
+        on_entry(hash, width, height, kind, format, payload);
+    }
+    Ok(font_meta)
+}
+
+/// Parses the resource table like `parse_resources`, borrowing image payloads from `bytes`.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+pub(crate) fn parse_resources_borrowed<'a>(
+    bytes: &'a [u8],
+    header: &SceneHeader,
+) -> Result<BorrowedResources<'a>, DecodeError> {
+    let mut out = BorrowedResources::default();
+    let font_meta = walk_resource_table(
+        bytes,
+        header,
+        true,
+        |hash, width, height, kind, format, data| {
+            if kind == ResourceKind::Image {
+                out.by_hash.insert(
+                    hash,
+                    BorrowedResource {
+                        width,
+                        height,
+                        format,
+                        kind,
+                        data,
                     },
                 );
             }
-            ResourceKind::Unknown(_) => {
-                // The entry length was consumed before dispatch, preserving framing when skipped.
+        },
+    )?;
+    out.font_meta = font_meta;
+    Ok(out)
+}
+
+fn parse_resource_table(
+    bytes: &[u8],
+    header: &SceneHeader,
+    include_inline_data: bool,
+) -> Result<DecodedResources, DecodeError> {
+    let mut out = DecodedResources::default();
+    let font_meta = walk_resource_table(
+        bytes,
+        header,
+        include_inline_data,
+        |hash, width, height, kind, format, data| {
+            let entry = DecodedResource {
+                #[cfg(test)]
+                content_hash: hash,
+                width,
+                height,
+                format,
+                kind,
+                data: data.to_vec(),
+            };
+            match kind {
+                ResourceKind::Image => {
+                    out.by_hash.insert(hash, entry);
+                }
+                ResourceKind::GlyphOutline => {
+                    if include_inline_data {
+                        out.glyph_outlines.insert(hash, entry.data);
+                    }
+                }
+                ResourceKind::FontMetadata | ResourceKind::Unknown(_) => {}
             }
-        }
-    }
+        },
+    )?;
+    out.font_meta = font_meta;
     Ok(out)
 }
 
