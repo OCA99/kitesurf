@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { compare } from "./compare.mjs";
+import { mergeReports, selectCases } from "./remote.mjs";
 
 function result(name, ns, flags = []) {
   return { name, status: "ok", flags, wallNs: { median: ns }, cpuNs: { median: ns / 2 } };
@@ -66,6 +67,49 @@ test("retained bytes stay signed and separate from the latency verdict", () => {
     () => compare((side) => reportFor(side === "baseline" ? 50 : undefined)),
     /unmatched memory/,
   );
+});
+
+test("a pair must use the same environment even on a shared executor", () => {
+  assert.throws(
+    () =>
+      compare((side) => ({
+        ...report(result("a", 100)),
+        environment: { cpuModel: side },
+      })),
+    /environment changed/,
+  );
+});
+
+test("remote filters select whole case names in a stable order", () => {
+  const names = ["layout.text", "dom.parse", "layout.flex"];
+  assert.deepEqual(selectCases(names, "layout.*"), ["layout.flex", "layout.text"]);
+  assert.deepEqual(selectCases(names, "*.te?t"), ["layout.text"]);
+  assert.deepEqual(selectCases(names, "dom.parse"), ["dom.parse"]);
+  assert.equal(selectCases(names).length, 3);
+  assert.throws(() => selectCases(names, "layout"), /no matching/);
+  assert.throws(() => selectCases(names, "//:other"), /invalid/);
+});
+
+test("remote reports keep machine details per case and reject stale or partial results", () => {
+  const read = (name) => ({
+    ...compare(() => report(result(name, 100)), true),
+    invocation: "current",
+    environment: { cpuModel: name },
+  });
+  const merged = mergeReports(["a", "b"], "current", true, read);
+  assert.deepEqual(
+    merged.cases.map((row) => row.environment.cpuModel),
+    ["a", "b"],
+  );
+  assert.equal(merged.confidence, null);
+  const bad = /stale or incomplete/;
+  assert.throws(() => mergeReports(["a"], "other", true, read), bad);
+  assert.throws(() => mergeReports(["a"], "current", false, read), bad);
+  assert.throws(() => mergeReports(["a"], "current", true, () => read("b")), bad);
+  assert.throws(() => mergeReports(["a", "a"], "current", true, read), /distinct/);
+  const partial = read("a");
+  partial.cases[0].cpuNs.pairs.pop();
+  assert.throws(() => mergeReports(["a"], "current", true, () => partial), bad);
 });
 
 test("reject missing, mismatched, failed or malformed cases", () => {

@@ -13,26 +13,7 @@ const output = execFileSync(
 );
 const { workerd, hotpath } = JSON.parse(output);
 const cases = workerd.groups[0].cases;
-assert.deepEqual(cases.map((c) => c.name).sort(), [
-  "dom.parse",
-  "dom.query",
-  "dom.query-all",
-  "js.dom-read",
-  "js.dom-write",
-  "js.execution",
-  "layout.flex",
-  "layout.grid",
-  "layout.initial",
-  "layout.read",
-  "layout.reflow",
-  "layout.text",
-  "memory.detached",
-  "paint.dirty",
-  "paint.record",
-  "paint.scroll",
-  "style.cascade",
-  "style.inheritance",
-]);
+assert.deepEqual(cases.map((c) => c.name).sort(), process.argv.slice(3));
 for (const c of cases) {
   assert.equal(c.status, "ok");
   assert.equal(c.wallNs.samples.length, 5);

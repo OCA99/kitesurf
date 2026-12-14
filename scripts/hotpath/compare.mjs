@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+import { isDeepStrictEqual } from "node:util";
+
 /** @param {number[]} xs
  * @returns {number} */
 export function median(xs) {
@@ -41,18 +43,27 @@ function readCases(report) {
   return byName;
 }
 
+/** @param {boolean} quick
+ * @returns {{pairCount: number, confidence: number | null}} */
+export function sampling(quick) {
+  const pairCount = quick ? 2 : 6;
+  return { pairCount, confidence: quick ? null : 1 - 2 / 2 ** pairCount };
+}
+
 /** @param {(side: string, pair: number) => object} run
  * @returns {object} */
 export function compare(run, quick) {
-  const count = quick ? 2 : 6;
+  const { pairCount, confidence } = sampling(quick);
   const results = new Map();
   let environment;
-  for (let i = 0; i < count; i++) {
+  for (let i = 0; i < pairCount; i++) {
     const order = i % 2 ? ["candidate", "baseline"] : ["baseline", "candidate"];
     const pair = {};
     for (const side of order) {
       const report = run(side, i + 1);
       environment ??= report.environment;
+      if (!isDeepStrictEqual(environment, report.environment))
+        throw new Error("benchmark environment changed between runs");
       pair[side] = readCases(report);
     }
     if (pair.baseline.size !== pair.candidate.size || (i && results.size !== pair.baseline.size)) {
@@ -84,7 +95,7 @@ export function compare(run, quick) {
         }
       : undefined,
   }));
-  return { environment, pairCount: count, confidence: quick ? null : 1 - 2 / 2 ** count, cases };
+  return { environment, pairCount, confidence, cases };
 }
 
 function time(ns) {
@@ -121,5 +132,9 @@ export function printComparison(report) {
         `  Median live byte change per batch: ${liveBytesDelta.baseline} → ${liveBytesDelta.candidate}`,
       );
   }
-  for (const warning of report.environment.warnings ?? []) console.error(warning);
+  const warnings = new Set(report.environment?.warnings);
+  for (const row of report.cases) {
+    for (const warning of row.environment?.warnings ?? []) warnings.add(warning);
+  }
+  for (const warning of warnings) console.error(warning);
 }
