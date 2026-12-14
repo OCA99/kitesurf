@@ -20,103 +20,98 @@ export const EMOJI_BMP_SCAN =
 const EMOJI_SCAN = new RegExp(`${EMOJI_BMP_SCAN.source}|[\\u{1F000}-\\u{1FFFF}]`, "u");
 
 const NON_ASCII_RUN = /[^\x00-\x7F]+/g;
-const DISTINCT_SET_CAP = 256;
-const DISTINCT_BITSET_BYTES = 0x110000 >> 3;
 const CODEPOINT_CHUNK_SIZE = 4096;
+const DISTINCT_SET_CAP = 4096;
+const DISTINCT_BITSET_BYTES = 0x110000 >> 3;
 
-// Bounded distinct non-ASCII code point collector: uses a small Set on normal pages and promotes
-// to a fixed 136 KB bitset above 256 code points, building chunked strings with no cons-rope.
-class DistinctCodePoints {
-  private small: Set<number> | null = new Set();
-  private bits: Uint8Array | null = null;
-  private count = 0;
+// Bounded distinct non-ASCII collector: keeps a small Set on normal/CJK pages and promotes to a
+// fixed 136 KiB bitset past 4,096 distinct code points so attacker HTML cannot grow heap unbounded.
+interface CodePointCollector {
+  set: Set<number> | null;
+  bits: Uint8Array | null;
+}
 
-  addRuns(src: string): void {
-    if (src.length === 0) return;
-    NON_ASCII_RUN.lastIndex = 0;
-    for (let match = NON_ASCII_RUN.exec(src); match !== null; match = NON_ASCII_RUN.exec(src)) {
-      const run = match[0];
-      for (let i = 0; i < run.length;) {
-        const cp = run.codePointAt(i) ?? 0;
-        this.add(cp);
-        i += cp > 0xffff ? 2 : 1;
-      }
-    }
+function newCodePointCollector(): CodePointCollector {
+  return { set: new Set<number>(), bits: null };
+}
+
+function setBit(bits: Uint8Array, cp: number): void {
+  const idx = cp >> 3;
+  bits[idx] = (bits[idx] ?? 0) | (1 << (cp & 7));
+}
+
+function addCodePoint(c: CodePointCollector, cp: number): void {
+  if (c.bits !== null) {
+    setBit(c.bits, cp);
+    return;
   }
-
-  private add(cp: number): void {
-    const bits = this.bits;
-    if (bits) {
-      const idx = cp >> 3;
-      const mask = 1 << (cp & 7);
-      const byte = bits[idx] ?? 0;
-      if ((byte & mask) === 0) {
-        bits[idx] = byte | mask;
-        this.count++;
-      }
-      return;
-    }
-    const set = this.small;
-    if (!set || set.has(cp)) return;
-    if (set.size >= DISTINCT_SET_CAP) {
-      const nextBits = new Uint8Array(DISTINCT_BITSET_BYTES);
-      for (const prev of set) {
-        const prevIdx = prev >> 3;
-        nextBits[prevIdx] = (nextBits[prevIdx] ?? 0) | (1 << (prev & 7));
-      }
-      const idx = cp >> 3;
-      nextBits[idx] = (nextBits[idx] ?? 0) | (1 << (cp & 7));
-      this.bits = nextBits;
-      this.small = null;
-      this.count = set.size + 1;
-      return;
-    }
-    set.add(cp);
-    this.count++;
-  }
-
-  // Pads lone surrogates with spaces so an unpaired high + low surrogate can never combine.
-  toString(): string {
-    if (this.count === 0) return "";
-    const parts: string[] = [];
-    const chunk: number[] = [];
-    const flush = (): void => {
-      if (chunk.length === 0) return;
-      parts.push(String.fromCodePoint(...chunk));
-      chunk.length = 0;
-    };
-    const emit = (cp: number): void => {
-      if (cp >= 0xd800 && cp <= 0xdfff) {
-        flush();
-        parts.push(` ${String.fromCharCode(cp)} `);
-        return;
-      }
-      chunk.push(cp);
-      if (chunk.length >= CODEPOINT_CHUNK_SIZE) flush();
-    };
-    if (this.small) {
-      for (const cp of this.small) emit(cp);
-    } else if (this.bits) {
-      const bits = this.bits;
-      for (let byteIdx = 0; byteIdx < bits.length; byteIdx++) {
-        let b = bits[byteIdx] ?? 0;
-        if (b === 0) continue;
-        const base = byteIdx << 3;
-        for (let bit = 0; b !== 0; bit++, b >>= 1) {
-          if (b & 1) emit(base + bit);
-        }
-      }
-    }
-    flush();
-    return parts.join("");
+  const set = c.set;
+  if (set === null) return;
+  set.add(cp);
+  if (set.size > DISTINCT_SET_CAP) {
+    const bits = new Uint8Array(DISTINCT_BITSET_BYTES);
+    for (const prev of set) setBit(bits, prev);
+    c.bits = bits;
+    c.set = null;
   }
 }
 
+// Adds each distinct non-ASCII code point in `src` to `c`, stepping past surrogate pairs.
+function addNonAsciiRuns(c: CodePointCollector, src: string): void {
+  if (src.length === 0) return;
+  NON_ASCII_RUN.lastIndex = 0;
+  for (let match = NON_ASCII_RUN.exec(src); match !== null; match = NON_ASCII_RUN.exec(src)) {
+    const run = match[0];
+    for (let i = 0; i < run.length;) {
+      const cp = run.codePointAt(i) ?? 0;
+      addCodePoint(c, cp);
+      i += cp > 0xffff ? 2 : 1;
+    }
+  }
+}
+
+// Chunked so a page with a large distinct code point count never overflows the argument limit of
+// String.fromCodePoint. Pads lone surrogates so an unpaired high + low pair can never combine.
+function distinctNonAsciiString(c: CodePointCollector): string {
+  const parts: string[] = [];
+  const chunk: number[] = [];
+  const flush = (): void => {
+    if (chunk.length === 0) return;
+    parts.push(String.fromCodePoint(...chunk));
+    chunk.length = 0;
+  };
+  const emit = (cp: number): void => {
+    if (cp >= 0xd800 && cp <= 0xdfff) {
+      flush();
+      parts.push(` ${String.fromCharCode(cp)} `);
+      return;
+    }
+    chunk.push(cp);
+    if (chunk.length >= CODEPOINT_CHUNK_SIZE) flush();
+  };
+  if (c.bits !== null) {
+    const bits = c.bits;
+    for (let byteIdx = 0; byteIdx < bits.length; byteIdx++) {
+      let byte = bits[byteIdx] ?? 0;
+      while (byte !== 0) {
+        const lsb = byte & -byte;
+        emit((byteIdx << 3) + 31 - Math.clz32(lsb));
+        byte ^= lsb;
+      }
+    }
+  } else if (c.set !== null) {
+    if (c.set.size === 0) return "";
+    for (const cp of c.set) emit(cp);
+  }
+  flush();
+  return parts.join("");
+}
+
 function collectDistinctNonAscii(raw: string, extra = ""): string {
-  const seen = new DistinctCodePoints();
-  seen.addRuns(raw);
-  if (extra.length > 0) seen.addRuns(extra);
-  return seen.toString();
+  const seen = newCodePointCollector();
+  addNonAsciiRuns(seen, raw);
+  addNonAsciiRuns(seen, extra);
+  return distinctNonAsciiString(seen);
 }
 
 export const CJK_SCAN =
@@ -489,13 +484,10 @@ const SAFE_HTML_RUN =
 
 // Single-pass check for a real `<canvas>` or `<iframe srcdoc=...>` outside quoted attributes,
 // comments, and raw-text bodies. Unterminated tokens fail safe to `true`.
-function hasRealCanvasOrSrcdoc(html: string, checkCanvas: boolean, checkSrcdoc: boolean): boolean {
-  const re =
-    checkCanvas && checkSrcdoc
-      ? /<(?:canvas|iframe)(?=[\t\n\f\r />])/gi
-      : checkCanvas
-        ? /<canvas(?=[\t\n\f\r />])/gi
-        : /<iframe(?=[\t\n\f\r />])/gi;
+function hasRealCanvasOrSrcdoc(html: string): boolean {
+  const re = SRCDOC_ATTR.test(html)
+    ? /<(?:canvas|iframe)(?=[\t\n\f\r />])/gi
+    : /<canvas(?=[\t\n\f\r />])/gi;
   let cursor = 0;
   for (let match = re.exec(html); match !== null; match = re.exec(html)) {
     const pos = match.index;
@@ -580,29 +572,8 @@ function scanOutlineConsumers(
   }
   const firstCanvasOrIframeRe = /<(?:canvas|iframe)(?=[\t\n\f\r />])/gi;
   firstCanvasOrIframeRe.lastIndex = firstConsumer.index;
-  const firstCanvasOrIframe = firstCanvasOrIframeRe.exec(html);
-  if (firstCanvasOrIframe) {
-    const startAt = firstCanvasOrIframe.index;
-    const isCanvas = (html.charCodeAt(startAt + 1) | 0x20) === 0x63;
-    let hasCanvasMention = isCanvas;
-    if (!hasCanvasMention) {
-      const canvasRe = /<canvas(?=[\t\n\f\r />])/gi;
-      canvasRe.lastIndex = startAt + 7;
-      hasCanvasMention = canvasRe.test(html);
-    }
-    let hasIframeMention = !isCanvas;
-    if (!hasIframeMention) {
-      const iframeRe = /<iframe(?=[\t\n\f\r />])/gi;
-      iframeRe.lastIndex = startAt + 7;
-      hasIframeMention = iframeRe.test(html);
-    }
-    const hasSrcdocMention = hasIframeMention && SRCDOC_ATTR.test(html);
-    if (
-      (hasSrcdocMention || hasCanvasMention) &&
-      hasRealCanvasOrSrcdoc(html, hasCanvasMention, hasSrcdocMention)
-    ) {
-      return { outline: true, outlineNonLatin: true };
-    }
+  if (firstCanvasOrIframeRe.test(html) && hasRealCanvasOrSrcdoc(html)) {
+    return { outline: true, outlineNonLatin: true };
   }
 
   if (!/<text(?=[\t\n\f\r />])/i.test(html)) {
@@ -613,7 +584,7 @@ function scanOutlineConsumers(
   opens.lastIndex = firstConsumer.index;
   let cursor = 0;
   let hasSvgText = false;
-  const svgCodePoints = new DistinctCodePoints();
+  const svgCodePoints = newCodePointCollector();
   for (let match = opens.exec(html); match !== null; match = opens.exec(html)) {
     const pos = match.index;
     if (pos < cursor) continue;
@@ -635,11 +606,11 @@ function scanOutlineConsumers(
     if (block.includes("&") && hasUncommonNamedRef(block)) {
       return { outline: true, outlineNonLatin: true };
     }
-    svgCodePoints.addRuns(block);
+    addNonAsciiRuns(svgCodePoints, block);
     const decoded = decodedCharRefsOf(block);
-    if (decoded.length > 0) svgCodePoints.addRuns(decoded);
+    if (decoded.length > 0) addNonAsciiRuns(svgCodePoints, decoded);
   }
-  const svgNonLatin = svgCodePoints.toString();
+  const svgNonLatin = distinctNonAsciiString(svgCodePoints);
   if (svgNonLatin.length === 0 || !NON_LATIN_SVG.test(svgNonLatin)) {
     return { outline: hasSvgText, outlineNonLatin: false };
   }

@@ -11,11 +11,16 @@ import {
 } from "../src/eval/outbound.ts";
 import {
   scanLinkPrefetches,
-  scanPreloadScriptLinks,
-  scanStylesheetLinks,
+  type ScannedStylesheetLink,
   startStylesheetPrefetch,
 } from "../src/eval/prefetch-stylesheets.ts";
 import { inFlightReadBytes } from "../src/read-capped.ts";
+
+// The prefetch job takes the links the caller scanned, so tests scan the same source the navigate
+// path does.
+function scannedLinksOf(html: string, baseUrl: string): ScannedStylesheetLink[] {
+  return scanLinkPrefetches(html, baseUrl).stylesheets;
+}
 
 function stubOutbound(
   responses: Record<string, { status: number; body: string; headers?: Record<string, string> }>,
@@ -43,7 +48,7 @@ function stubOutbound(
   return { override, calls };
 }
 
-describe("scanStylesheetLinks", () => {
+describe("scanLinkPrefetches", () => {
   it("extracts render-blocking stylesheet links and skips comments, noscript, print, and disabled", () => {
     const html = `<!doctype html><head>
       <!-- <link rel="stylesheet" href="/commented.css"> -->
@@ -63,23 +68,23 @@ describe("scanStylesheetLinks", () => {
       <link rel="stylesheet" href="/disabled.css" disabled>
       <link rel="stylesheet" href="/a.css?x=1&amp;y=2">
     </head>`;
-    expect(scanStylesheetLinks(html, "https://example.com/dir/page")).toEqual([
+    const scanned = scanLinkPrefetches(html, "https://example.com/dir/page");
+    expect(scanned.stylesheets).toEqual([
       { url: "https://example.com/a.css?x=1&y=2", corsMode: "no-cors" },
       { url: "https://example.com/b.css", corsMode: "cors" },
       { url: "https://example.com/c.css", corsMode: "cors" },
     ]);
+    expect(scanned.preloadScripts).toEqual([]);
   });
 
   it("decodes character references once, so an escaped ampersand stays escaped", () => {
     const html = `<link rel="stylesheet" href="/d.css?a=1&#38;amp;b=2"><link rel="stylesheet" href="/e.css?a=1&#38;b=2">`;
-    expect(scanStylesheetLinks(html, "https://example.com/dir/page")).toEqual([
+    expect(scanLinkPrefetches(html, "https://example.com/dir/page").stylesheets).toEqual([
       { url: "https://example.com/d.css?a=1&amp;b=2", corsMode: "no-cors" },
       { url: "https://example.com/e.css?a=1&b=2", corsMode: "no-cors" },
     ]);
   });
-});
 
-describe("scanPreloadScriptLinks", () => {
   it("extracts preload as=script links while skipping non-script preloads, comments, and textarea", () => {
     const html = `<!doctype html><head>
       <!-- <link rel="preload" as="script" href="/commented.js"> -->
@@ -92,11 +97,14 @@ describe("scanPreloadScriptLinks", () => {
       <link rel="preload" as="script" href="/chunk-a.js">
       <link rel="preload" as="SCRIPT" href="https://cdn.example.com/chunk-b.js?v=1&amp;x=2">
     </head>`;
-    expect(scanPreloadScriptLinks(html, "https://example.com/app/")).toEqual([
+    const scanned = scanLinkPrefetches(html, "https://example.com/app/");
+    expect(scanned.preloadScripts).toEqual([
       "https://example.com/chunk-a.js",
       "https://cdn.example.com/chunk-b.js?v=1&x=2",
     ]);
+    expect(scanned.stylesheets).toEqual([]);
   });
+
   it("extracts head stylesheet and preload links from documents larger than 4 MB and respects plaintext", () => {
     const bigBody = "<p>hello</p>".repeat(400_000); // ~4.8 MB
     const html = `<!doctype html><head>
@@ -111,7 +119,7 @@ describe("scanPreloadScriptLinks", () => {
     expect(scanned.preloadScripts).toEqual(["https://example.com/boot.js"]);
   });
 
-  it("applies identical filter and skip rules through scanStylesheetLinks and scanPreloadScriptLinks", () => {
+  it("applies the same filter and skip rules to stylesheet and preload links in one pass", () => {
     const html = `<noscript><link rel="stylesheet" href="/n.css"></noscript>
       <template><template></template><link rel="stylesheet" href="/t.css"><link rel="preload" as="script" href="/t.js"></template>
       <link rel="alternate stylesheet" href="/alt.css">
@@ -119,10 +127,7 @@ describe("scanPreloadScriptLinks", () => {
       <link rel="stylesheet" href="/d.css" disabled>
       <link rel="stylesheet" href="/ok.css">
       <link rel="preload" as="script" href="/ok.js">`;
-    const both = scanLinkPrefetches(html, "https://example.com/");
-    expect(both.stylesheets).toEqual(scanStylesheetLinks(html, "https://example.com/"));
-    expect(both.preloadScripts).toEqual(scanPreloadScriptLinks(html, "https://example.com/"));
-    expect(both).toEqual({
+    expect(scanLinkPrefetches(html, "https://example.com/")).toEqual({
       stylesheets: [{ url: "https://example.com/ok.css", corsMode: "no-cors" }],
       preloadScripts: ["https://example.com/ok.js"],
     });
@@ -147,8 +152,7 @@ describe("startStylesheetPrefetch", () => {
 
     // CSP restricting style-src disables speculative prefetch.
     const blocked = startStylesheetPrefetch({
-      html,
-      baseUrl: "https://example.com/",
+      scannedLinks: scannedLinksOf(html, "https://example.com/"),
       pageUrl: "https://example.com/",
       pageOrigin: "https://example.com",
       connectionId: "",
@@ -163,8 +167,7 @@ describe("startStylesheetPrefetch", () => {
     expect(calls).toEqual([]);
 
     const prefetched = startStylesheetPrefetch({
-      html,
-      baseUrl: "https://example.com/",
+      scannedLinks: scannedLinksOf(html, "https://example.com/"),
       pageUrl: "https://example.com/",
       pageOrigin: "https://example.com",
       connectionId: "",
@@ -239,9 +242,9 @@ describe("startStylesheetPrefetch", () => {
         },
       },
     );
+    const html = '<link rel="stylesheet" crossorigin href="https://sheet.test/a.css">';
     const job = startStylesheetPrefetch({
-      html: '<link rel="stylesheet" crossorigin href="https://sheet.test/a.css">',
-      baseUrl: "https://page.test/",
+      scannedLinks: scannedLinksOf(html, "https://page.test/"),
       pageUrl: "https://page.test/",
       pageOrigin: "https://page.test",
       connectionId: connId,
@@ -307,9 +310,9 @@ describe("startStylesheetPrefetch", () => {
         fetch: async () => new Response(body, { headers: { "content-type": "text/css" } }),
       },
     );
+    const html = '<link rel="stylesheet" href="https://sheet.test/slow.css">';
     const job = startStylesheetPrefetch({
-      html: '<link rel="stylesheet" href="https://sheet.test/slow.css">',
-      baseUrl: "https://page.test/",
+      scannedLinks: scannedLinksOf(html, "https://page.test/"),
       pageUrl: "https://page.test/",
       pageOrigin: "https://page.test",
       connectionId: "stylesheet-budget-regression",
@@ -348,8 +351,7 @@ describe("startStylesheetPrefetch", () => {
       '<link rel="stylesheet" href="/huge.css">',
     ].join("");
     const prefetched = startStylesheetPrefetch({
-      html,
-      baseUrl: "https://example.com/",
+      scannedLinks: scannedLinksOf(html, "https://example.com/"),
       pageUrl: "https://example.com/",
       pageOrigin: "https://example.com",
       connectionId: "",
@@ -428,9 +430,9 @@ describe("startStylesheetPrefetch", () => {
       }),
       final: () => Promise.resolve(new Response("", { status: 404 })),
     };
+    const html = '<link rel="stylesheet" href="/huge.css">';
     const job = startStylesheetPrefetch({
-      html: '<link rel="stylesheet" href="/huge.css">',
-      baseUrl: "https://example.com/",
+      scannedLinks: scannedLinksOf(html, "https://example.com/"),
       pageUrl: "https://example.com/",
       pageOrigin: "https://example.com",
       connectionId: "",
@@ -481,9 +483,9 @@ describe("startStylesheetPrefetch", () => {
       }),
       final: () => Promise.resolve(new Response("", { status: 404 })),
     };
+    const html = '<link rel="stylesheet" href="/gone.css">';
     const job = startStylesheetPrefetch({
-      html: '<link rel="stylesheet" href="/gone.css">',
-      baseUrl: "https://example.com/",
+      scannedLinks: scannedLinksOf(html, "https://example.com/"),
       pageUrl: "https://example.com/",
       pageOrigin: "https://example.com",
       connectionId: "",
@@ -559,8 +561,7 @@ describe("startStylesheetPrefetch", () => {
       (_, i) => `<link rel="stylesheet" href="/s${i}.css">`,
     ).join("");
     const job = startStylesheetPrefetch({
-      html: links,
-      baseUrl: "https://example.com/",
+      scannedLinks: scannedLinksOf(links, "https://example.com/"),
       pageUrl: "https://example.com/",
       pageOrigin: "https://example.com",
       connectionId: "",

@@ -276,7 +276,10 @@ export interface ScannedLinkPrefetches {
   preloadScripts: string[];
 }
 
-/** Extracts render-blocking stylesheets and `<link rel="preload" as="script">` URLs in one pass. */
+/**
+ * Extracts render-blocking stylesheets and `<link rel="preload" as="script">` URLs in document
+ * order, skipping comments, quoted attributes, and rawtext/RCDATA/template/noscript blocks.
+ */
 export function scanLinkPrefetches(html: string, baseUrl: string): ScannedLinkPrefetches {
   const stylesheets: ScannedStylesheetLink[] = [];
   const preloadScripts: string[] = [];
@@ -340,22 +343,6 @@ function resolveHttpLinkUrl(href: string | undefined, baseUrl: string): string |
   return resolved.href;
 }
 
-/**
- * Extracts render-blocking `<link rel="stylesheet">` URLs in document order, skipping
- * comments, quoted tag attributes, and rawtext/RCDATA/template/noscript blocks.
- */
-export function scanStylesheetLinks(html: string, baseUrl: string): ScannedStylesheetLink[] {
-  return scanLinkPrefetches(html, baseUrl).stylesheets;
-}
-
-/**
- * Extracts `<link rel="preload" as="script">` URLs in document order using the same safe tag
- * scanner so runtime-inserted preloaded chunks can be speculatively baked into V8 on cold visits.
- */
-export function scanPreloadScriptLinks(html: string, baseUrl: string): string[] {
-  return scanLinkPrefetches(html, baseUrl).preloadScripts;
-}
-
 function cspMayRestrictStyles(cspHeaders: readonly string[]): boolean {
   for (const policy of cspHeaders) {
     if (/\b(?:style-src|style-src-elem|default-src)\b/i.test(policy)) return true;
@@ -372,9 +359,8 @@ function requestHeader(headers: Array<[string, string]>, name: string): string {
 }
 
 export interface StartStylesheetPrefetchOptions {
-  html: string;
-  baseUrl: string;
-  scannedLinks?: readonly ScannedStylesheetLink[];
+  /** The caller's `scanLinkPrefetches(html, baseUrl).stylesheets` from its single source scan. */
+  scannedLinks: readonly ScannedStylesheetLink[];
   pageUrl: string;
   pageOrigin: string;
   connectionId: string;
@@ -395,7 +381,7 @@ export function startStylesheetPrefetch(
   opts: StartStylesheetPrefetchOptions,
 ): PrefetchedStylesheets | null {
   if (cspMayRestrictStyles(opts.cspHeaders)) return null;
-  const links = opts.scannedLinks ?? scanStylesheetLinks(opts.html, opts.baseUrl);
+  const links = opts.scannedLinks;
   if (links.length === 0) return null;
 
   const connectionId = opts.connectionId;

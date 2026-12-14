@@ -2235,8 +2235,6 @@ async function pushNavigateToPageScriptInner(
   scriptPrep: try {
     const linkPrefetches = scanLinkPrefetches(html, scriptBaseUrl);
     stylesheetPrefetch = startStylesheetPrefetch({
-      html,
-      baseUrl: scriptBaseUrl,
       scannedLinks: linkPrefetches.stylesheets,
       pageUrl: url,
       pageOrigin: pageScriptOriginOf(url),

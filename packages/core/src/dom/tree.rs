@@ -56,8 +56,15 @@ fn query_selector_all_by_tag(doc: &BaseDocument, root: NodeId, tag: &str) -> Vec
     let Some(root_node) = doc.get_node(root) else {
         return Vec::new();
     };
-    let lower_atom = LocalName::from(tag.to_ascii_lowercase().as_str());
     let exact_atom = LocalName::from(tag);
+    // HTML elements match the lowercased tag, foreign (SVG/MathML) ones the exact case. A tag with
+    // no ASCII uppercase lowercases to itself, so one atom serves both without a second allocation.
+    let lower_atom = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+        Some(LocalName::from(tag.to_ascii_lowercase().as_str()))
+    } else {
+        None
+    };
+    let html_atom = lower_atom.as_ref().unwrap_or(&exact_atom);
     let html_ns = ns!(html);
     let mut stack: Vec<NodeId> = root_node.children().iter().rev().collect();
     let mut out = Vec::new();
@@ -67,7 +74,7 @@ fn query_selector_all_by_tag(doc: &BaseDocument, root: NodeId, tag: &str) -> Vec
         };
         if let NodeData::Element(ref el) = node.data {
             let target = if *el.namespace() == html_ns {
-                &lower_atom
+                html_atom
             } else {
                 &exact_atom
             };

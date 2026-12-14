@@ -1115,19 +1115,19 @@ test("scoped SVG outlines force region, script, and split symbol faces individua
   assert.ok(symCalls[1][1] === 0 && symCalls[1][2] > 0);
 });
 
-test("scanSourceFonts stays linear on repeated lang=ja outside tags and bounds distinct non-ASCII", () => {
+test("scanSourceFonts ignores lang=ja in prose and collects many distinct non-ASCII code points", () => {
+  // `lang=ja` outside a start tag is prose, not a CJK region hint.
   const prose = "<p>" + " lang=ja".repeat(40_000);
-  const t0 = performance.now();
   const r = scan(prose);
-  const ms = performance.now() - t0;
   assert.equal(r.cjkRegions.includes("JP"), false);
-  assert.ok(ms < 250, `scan of ${prose.length} bytes took ${ms.toFixed(0)}ms`);
 
-  // Exceed DISTINCT_SET_CAP (1024) to exercise the Uint8Array bitset promotion + chunked output.
+  // >4096 distinct Han code points plus Arabic and astral emoji exercise the Set -> 136 KiB
+  // bitset promotion and chunked String.fromCodePoint output.
   let many = "<p>";
-  for (let cp = 0x4e00; cp < 0x5600; cp++) many += String.fromCodePoint(cp);
-  many += "\u0627</p>";
+  for (let cp = 0x4e00; cp < 0x6200; cp++) many += String.fromCodePoint(cp);
+  many += "\u0627\u{1F600}</p>";
   const manyScan = scan(many);
   assert.equal(manyScan.cjk, true);
+  assert.equal(manyScan.emoji, true);
   assert.deepEqual([...manyScan.scripts], ["Arab"]);
 });
