@@ -1,0 +1,105 @@
+# Profiling the engine
+
+Prefer [hotpath](https://hotpath.rs) on workerd for engine performance work.
+Measure the operation you want to speed up before changing the engine,
+then repeat the same workload after the change.
+
+From the repository root, after [development setup](../CONTRIBUTING.md#development-setup):
+
+```bash
+pnpm run profile:core
+```
+
+Miniflare starts a local workerd on a temporary port. You don't need a
+running dev server or an external site. A Rust client uses one Chrome
+DevTools Protocol (CDP) connection to load the [article fixture](../packages/engine/test/fixtures-worker/assets/bench-static.html)
+ten times. For each document it narrows the body with JavaScript, reads
+layout metrics and captures a PNG.
+
+## Match the workload to the change
+
+Check that the default workload exercises the path you want to improve.
+For example, it measures a width change followed by a layout read, but
+not scrolling or loading a remote stylesheet.
+
+Edit `profile` in [the Rust client](../scripts/hotpath/src/main.rs) to
+change the CDP sequence. Each `page.call` records a timing under the method
+name, so repeated calls to the same method share a row. For a layout
+change, try a different mutation in `Runtime.evaluate`
+and check its effect in `Page.getLayoutMetrics`. Keep an assertion that
+would fail if the engine skipped the work. If you change the input HTML,
+remember that the article fixture is shared with other benchmarks.
+
+Make workload changes **before** recording the baseline. Keep the fixture,
+assertions, command order, iteration count and machine the same for both
+versions. If you change the workload again, rerun the baseline.
+
+## Compare reports
+
+Pass a positive document count for a longer run. To save a baseline, use
+`--silent` to keep pnpm's banner out of the JSON on stdout:
+
+```bash
+mkdir -p ~/.cache/kitesurf
+HOTPATH_OUTPUT_FORMAT=json pnpm --silent run profile:core 20 > ~/.cache/kitesurf/before.json
+```
+
+After the engine change, repeat with `after.json`. With `jq` installed:
+
+```bash
+HOTPATH_OUTPUT_FORMAT=json pnpm --silent run profile:core 20 > ~/.cache/kitesurf/after.json
+jq -r '.functions_timing.data[] | [input_filename, .name, .calls, .avg, .percentiles.p95] | @tsv' \
+  ~/.cache/kitesurf/before.json ~/.cache/kitesurf/after.json
+```
+
+Check that both runs succeeded and the call counts match. Compare the
+affected method and the whole run: a faster layout read can mean the work
+moved into the preceding mutation. Timings include serialization and local
+WebSocket traffic. The first document counts, but the Bazel build, workerd
+startup and WebSocket connection do not. Repeat runs to gauge variation
+before reporting a speedup, especially for tail latency.
+
+The memory line goes to stderr. It shows the highest PageScript Wasm peak
+from just after `Page.setDocumentContent` through the screenshot, plus that
+document's baseline and growth. Bytes still live after load count toward
+the baseline; earlier peaks do not. This is not total process memory and
+excludes the engine and renderer isolates.
+
+## Prototype: time Rust functions inside PageScript Wasm
+
+```bash
+pnpm run profile:core:wasm 3
+HOTPATH_FOCUS=flush_resolve pnpm run profile:core:wasm 2
+```
+
+This runs the same workload with an instrumented core. To add a probe, put
+`#[cfg_attr(hotpath_wasm, hotpath::measure)]` on a synchronous function in
+`packages/core`. For a wasm-bindgen export, instrument a private helper
+instead so the macro doesn't also run during binding generation.
+
+The [Wasm backend](../scripts/hotpath/wasm.rs) uses the
+hotpath 0.34 macros and workerd's local `performance.now()` clock. It
+buffers up to 4096 completed calls per isolate between memory reads.
+The client drains samples on the existing post-load and post-screenshot
+memory requests and feeds a [patched collector](../scripts/hotpath/external-timing.patch).
+The run fails if the buffer overflows.
+
+Only the page isolate reports internal timings, not the parent engine or
+renderer. Durations include nested calls, so don't add them to each other
+or to the CDP times. The local clock advances in millisecond steps: a zero
+doesn't mean the function did no work. The buffer and probes affect both
+time and memory. Use this mode to investigate, then compare performance
+with the uninstrumented `pnpm run profile:core`.
+
+## When to use another tool
+
+- **Which part of a CDP call is slow?** Run `pnpm run dev:tracing` and
+  `pnpm run dev` separately. Send a `traceparent` header on the CDP
+  WebSocket upgrade to the dev server and inspect the spans in
+  [Jaeger](http://127.0.0.1:16686).
+- **Which Wasm allocations are still live?** Use `pnpm run dev:memprof`
+  and [the allocation dump reader](../scripts/memprof.mjs). Don't use
+  the instrumented build for timing comparisons.
+- **Is one Rust algorithm faster?** A native microbenchmark can isolate it.
+  Confirm any engine speedup on workerd: native code skips V8's Wasm
+  execution, the isolate boundaries and the CDP client.

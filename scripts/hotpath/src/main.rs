@@ -2,6 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+#[cfg(hotpath_wasm)]
+mod samples;
+
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -17,6 +20,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 struct Page {
     socket: WebSocket<TcpStream>,
     id: u64,
+    #[cfg(hotpath_wasm)]
+    samples: samples::Samples,
 }
 
 impl Page {
@@ -28,7 +33,12 @@ impl Page {
         stream.set_nodelay(true)?;
         let (socket, _) =
             tungstenite::client(format!("ws://{addr}/devtools/page/kitesurf"), stream)?;
-        Ok(Self { socket, id: 0 })
+        Ok(Self {
+            socket,
+            id: 0,
+            #[cfg(hotpath_wasm)]
+            samples: samples::Samples::default(),
+        })
     }
 
     fn call(&mut self, method: &'static str, params: Value) -> Result<Value> {
@@ -63,6 +73,9 @@ impl Page {
             .context("missing page memory stats")?;
         ensure!(pages.len() == 1, "expected one page target");
         let page = pages.values().next().context("missing page target")?;
+        #[cfg(hotpath_wasm)]
+        self.samples
+            .record(&page["bridge"]["swapAlloc"]["hotpath"], "")?;
         let key = if reset { "liveBytes" } else { "peakLiveBytes" };
         page["bridge"]["swapAlloc"][key]
             .as_u64()
@@ -114,6 +127,8 @@ fn profile(page: &mut Page, iterations: NonZeroUsize) -> Result<()> {
             highest = (peak, baseline);
         }
     }
+    #[cfg(hotpath_wasm)]
+    ensure!(!page.samples.is_empty(), "no Wasm timing samples received");
     let (peak, baseline) = highest;
     eprintln!(
         "PageScript Wasm peak live bytes: {peak} (after load: {baseline}, growth: {})",
