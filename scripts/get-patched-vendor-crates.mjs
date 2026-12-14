@@ -36,6 +36,7 @@ const CRATES = [
   { name: "stylo_taffy", version: "0.3.0-beta.7" },
   { name: "stylo", version: "0.25.0" },
   { name: "selectors", version: "0.43.0" },
+  { name: "string_cache", version: "0.11.0" },
   { name: "boa_ast", version: "0.22.0" },
   { name: "boa_interner", version: "0.22.0" },
   { name: "boa_gc", version: "0.22.0" },

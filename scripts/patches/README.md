@@ -82,6 +82,7 @@ All plumbing git invocations run with `GIT_CONFIG_GLOBAL=/dev/null` /
 | `stylo_taffy`         | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/stylo_taffy/`  | registry tarball |
 | `stylo`               | `0.25.0`       | servo `stylo`                                     | registry tarball |
 | `selectors`           | `0.43.0`       | servo `selectors`                                 | registry tarball |
+| `string_cache`        | `0.11.0`       | servo `string-cache`                              | registry tarball |
 | `boa_ast`             | `0.22.0`       | `boa-dev/boa`, path `core/ast/`                   | registry tarball |
 | `boa_interner`        | `0.22.0`       | `boa-dev/boa`, path `core/interner/`              | registry tarball |
 | `boa_gc`              | `0.22.0`       | `boa-dev/boa`, path `core/gc/`                    | registry tarball |
@@ -176,6 +177,8 @@ One-line orientation (see each series' patches for the full why):
 - **stylo** — `@page` descriptors for the servo build, which omits Gecko-only longhands,
   unstyled-snapshot invalidation tolerance, and a finished
   animation keeping its `animation-fill-mode: forwards` contribution.
+- **string_cache** — `Atom::hash_str` and `precomputed_hash_str`, which hash a
+  string as an atom would without interning it, for stylo's id lookups.
 - **boa_ast / boa_parser / boa_interner / boa_gc / boa_engine** —
   load-bearing fixes for the eval-less runtime path (runtime eval always runs on boa),
   plus interpreter speed and memory work (each patch's message carries
