@@ -689,6 +689,7 @@ pub(crate) fn interner_stats() -> (usize, u64, usize, u8) {
     )
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn ensure_persistent() -> bool {
     PERSIST.with(|p| {
         if !p.get().is_null() {

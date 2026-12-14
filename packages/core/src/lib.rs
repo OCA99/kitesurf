@@ -509,6 +509,7 @@ static SCRIPTING_UA_SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
 
 /// Parses `html` with the parser's scripting flag set to `scripting`, for the whole document and
 /// every later fragment parse; with it on, `<noscript>` holds raw text and generates no box.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub(crate) fn parse_html_document(
     html: &str,
     mut config: DocumentConfig,
@@ -758,6 +759,7 @@ impl DomHandle {
 
     /// A handle for the document `parse` builds from the handle's configuration, out of a
     /// source of `source_len` bytes.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub(crate) fn build_with(
         source_len: usize,
         base_url: &str,
@@ -1057,6 +1059,7 @@ impl DomHandle {
         self.flush_resolve(true);
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn flush_resolve(&self, requested_style_only: bool) {
         if self.layout_mode.get() == LayoutMode::Off {
             return;

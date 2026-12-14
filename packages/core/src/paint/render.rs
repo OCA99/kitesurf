@@ -760,6 +760,7 @@ impl DomHandle {
         self.staged_scene.borrow().as_ptr() as u32
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn render_scene_inner(
         &self,
         scroll: (i32, i32),
