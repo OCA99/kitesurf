@@ -263,7 +263,8 @@ export function serializeDateTimeLocal(ms: number): string {
   const frac = d.getUTCMilliseconds();
   let out = `${pad(y, 4)}-${pad(mo, 2)}-${pad(day, 2)}T${pad(h, 2)}:${pad(mi, 2)}`;
   if (s || frac) out += `:${pad(s, 2)}`;
-  if (frac) out += `.${pad(frac, 3)}`;
+  // The normalized form is the shortest string, so the fraction drops trailing zeros (".5").
+  if (frac) out += `.${pad(frac, 3).replace(/0+$/, "")}`;
   return out;
 }
 
@@ -379,8 +380,13 @@ export function sanitizeValue(type: string, value: string, opts?: SanitizeOpts):
     case "month":
     case "week":
     case "time":
-    case "datetime-local":
       return parseByType(type, value) == null ? "" : value;
+    case "datetime-local": {
+      // A valid value becomes the normalized string: a "T" separator and the shortest time.
+      // Past the Date range (275760-09-13T00:00) parsing gives NaN, which Chrome also empties.
+      const ms = parseDateTimeLocal(value);
+      return ms == null || !Number.isFinite(ms) ? "" : serializeDateTimeLocal(ms);
+    }
     case "range": {
       let min = 0,
         max = 100;
