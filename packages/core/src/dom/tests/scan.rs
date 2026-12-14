@@ -1417,6 +1417,21 @@ fn implicit_html_closes_inside_integration_points_keep_foreign_scope() {
 }
 
 #[test]
+fn doc_scanner_push_split_keeps_emoji_before_orphan_continuation_byte() {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"<title>");
+    raw.extend(std::iter::repeat_n(b' ', 501));
+    raw.extend_from_slice("😀".as_bytes());
+    raw.push(0x80);
+    raw.extend_from_slice(b"</title>");
+    let mut scanner = crate::dom::scan::DocScanner::new();
+    scanner.push(&raw);
+    let scan: Value = serde_json::from_str(&scanner.finish()).expect("scan JSON parses");
+    let expected = format!("{}😀\u{FFFD}", " ".repeat(501));
+    assert_eq!(scan["title"], expected);
+}
+
+#[test]
 fn integration_point_close_does_not_desync_foreign_scope() {
     for html in [
         "<svg><desc></svg></desc><textarea><script>alert(1)</script></textarea>",

@@ -1204,8 +1204,9 @@ impl DocScanner {
                 self.feed_str(&text);
                 return;
             }
-            let mut end = (offset + step).min(chunk.len());
-            if end < chunk.len() {
+            let raw_end = (offset + step).min(chunk.len());
+            let mut end = raw_end;
+            if raw_end < chunk.len() {
                 let mut back = 0;
                 while back < MAX_UTF8_CONT_BACKUP_BYTES
                     && end > offset
@@ -1214,8 +1215,10 @@ impl DocScanner {
                     end -= 1;
                     back += 1;
                 }
-                if end == offset {
-                    end = (offset + step).min(chunk.len());
+                let boundary_is_not_continuation =
+                    end > offset && (chunk[end] & UTF8_CONT_MASK) != UTF8_CONT_TAG;
+                if !boundary_is_not_continuation {
+                    end = raw_end;
                 }
             }
             let piece = &chunk[offset..end];
