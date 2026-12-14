@@ -906,15 +906,7 @@ fn decode_op_stream(
                 );
             }
             TAG_GLYPH_RUN => {
-                let font_id = cur.read_u32()?;
-                let size = cur.read_f32()?;
-                let coord_len = cur.read_u16()? as usize;
-                coord_scratch.clear();
-                coord_scratch.reserve(coord_len);
-                for _ in 0..coord_len {
-                    coord_scratch.push(cur.read_i16()?);
-                }
-                let t = cur.read_transform()?;
+                let (font_id, size, t) = read_glyph_run_header(&mut cur, &mut coord_scratch)?;
                 let paint = cur.read_paint()?;
                 let n = cur.read_u32()? as usize;
                 cur.need(n.saturating_mul(12))?;
@@ -929,15 +921,7 @@ fn decode_op_stream(
                 visitor.on_glyph_run(font_id, size, &coord_scratch, t, paint, &glyph_scratch);
             }
             TAG_GLYPH_RUN_COMPACT => {
-                let font_id = cur.read_u32()?;
-                let size = cur.read_f32()?;
-                let coord_len = cur.read_u16()? as usize;
-                coord_scratch.clear();
-                coord_scratch.reserve(coord_len);
-                for _ in 0..coord_len {
-                    coord_scratch.push(cur.read_i16()?);
-                }
-                let t = cur.read_transform()?;
+                let (font_id, size, t) = read_glyph_run_header(&mut cur, &mut coord_scratch)?;
                 let paint = cur.read_paint()?;
                 let y = cur.read_f32()?;
                 let n = cur.read_u32()? as usize;
@@ -1114,6 +1098,23 @@ fn decode_op_stream(
         visitor.on_op_bytes(stat_tag, cur.pos - op_start);
     }
     Ok(())
+}
+
+/// Reads the font id, size, variation coords and transform shared by both glyph-run tags.
+fn read_glyph_run_header(
+    cur: &mut Cursor<'_>,
+    coord_scratch: &mut Vec<i16>,
+) -> Result<(u32, f32, DecodedTransform), DecodeError> {
+    let font_id = cur.read_u32()?;
+    let size = cur.read_f32()?;
+    let coord_len = cur.read_u16()? as usize;
+    coord_scratch.clear();
+    coord_scratch.reserve(coord_len);
+    for _ in 0..coord_len {
+        coord_scratch.push(cur.read_i16()?);
+    }
+    let t = cur.read_transform()?;
+    Ok((font_id, size, t))
 }
 
 struct Cursor<'a> {
@@ -1409,11 +1410,11 @@ impl<'a> Cursor<'a> {
         let prec = self.read_u8()?;
         match prec {
             PATH_PREC_Q3 => {
-                self.read_path_q3(out)?;
+                self.read_path_impl::<true>(out)?;
                 Ok(None)
             }
             PATH_PREC_F32 => {
-                self.read_path_f32(out)?;
+                self.read_path_impl::<false>(out)?;
                 Ok(None)
             }
             PATH_PREC_RECT_Q3 => {
@@ -1450,107 +1451,62 @@ impl<'a> Cursor<'a> {
         }
         Ok(())
     }
-    fn read_path_q3(&mut self, out: &mut Vec<DecodedPathEl>) -> Result<(), DecodeError> {
-        loop {
-            let tag = self.read_u8()?;
-            match tag {
-                PATH_MOVE => {
-                    self.need(4)?;
-                    let s = &self.buf[self.pos..self.pos + 4];
-                    self.pos += 4;
-                    out.push(DecodedPathEl::Move {
-                        x: q3_le(&s[0..2]),
-                        y: q3_le(&s[2..4]),
-                    });
-                }
-                PATH_LINE => {
-                    self.need(4)?;
-                    let s = &self.buf[self.pos..self.pos + 4];
-                    self.pos += 4;
-                    out.push(DecodedPathEl::Line {
-                        x: q3_le(&s[0..2]),
-                        y: q3_le(&s[2..4]),
-                    });
-                }
-                PATH_QUAD => {
-                    self.need(8)?;
-                    let s = &self.buf[self.pos..self.pos + 8];
-                    self.pos += 8;
-                    out.push(DecodedPathEl::Quad {
-                        cx: q3_le(&s[0..2]),
-                        cy: q3_le(&s[2..4]),
-                        x: q3_le(&s[4..6]),
-                        y: q3_le(&s[6..8]),
-                    });
-                }
-                PATH_CURVE => {
-                    self.need(12)?;
-                    let s = &self.buf[self.pos..self.pos + 12];
-                    self.pos += 12;
-                    out.push(DecodedPathEl::Curve {
-                        c1x: q3_le(&s[0..2]),
-                        c1y: q3_le(&s[2..4]),
-                        c2x: q3_le(&s[4..6]),
-                        c2y: q3_le(&s[6..8]),
-                        x: q3_le(&s[8..10]),
-                        y: q3_le(&s[10..12]),
-                    });
-                }
-                PATH_CLOSE => out.push(DecodedPathEl::Close),
-                PATH_END_TAG => return Ok(()),
-                _ => {
-                    return Err(DecodeError::UnknownPathTag {
-                        offset: self.pos - 1,
-                        tag,
-                    });
-                }
+    fn read_path_impl<const Q3: bool>(
+        &mut self,
+        out: &mut Vec<DecodedPathEl>,
+    ) -> Result<(), DecodeError> {
+        #[inline(always)]
+        fn coord<const Q3: bool>(bytes: &[u8]) -> f32 {
+            if Q3 {
+                q3_le(bytes)
+            } else {
+                f32_le(bytes)
             }
         }
-    }
-    fn read_path_f32(&mut self, out: &mut Vec<DecodedPathEl>) -> Result<(), DecodeError> {
+        let w = if Q3 { 2 } else { 4 };
         loop {
             let tag = self.read_u8()?;
             match tag {
                 PATH_MOVE => {
-                    self.need(8)?;
-                    let s = &self.buf[self.pos..self.pos + 8];
-                    self.pos += 8;
+                    self.need(w * 2)?;
+                    let s = &self.buf[self.pos..self.pos + w * 2];
+                    self.pos += w * 2;
                     out.push(DecodedPathEl::Move {
-                        x: f32_le(&s[0..4]),
-                        y: f32_le(&s[4..8]),
+                        x: coord::<Q3>(&s[0..w]),
+                        y: coord::<Q3>(&s[w..w * 2]),
                     });
                 }
                 PATH_LINE => {
-                    self.need(8)?;
-                    let s = &self.buf[self.pos..self.pos + 8];
-                    self.pos += 8;
+                    self.need(w * 2)?;
+                    let s = &self.buf[self.pos..self.pos + w * 2];
+                    self.pos += w * 2;
                     out.push(DecodedPathEl::Line {
-                        x: f32_le(&s[0..4]),
-                        y: f32_le(&s[4..8]),
+                        x: coord::<Q3>(&s[0..w]),
+                        y: coord::<Q3>(&s[w..w * 2]),
                     });
                 }
                 PATH_QUAD => {
-                    self.need(16)?;
-                    let s = &self.buf[self.pos..self.pos + 16];
-                    self.pos += 16;
+                    self.need(w * 4)?;
+                    let s = &self.buf[self.pos..self.pos + w * 4];
+                    self.pos += w * 4;
                     out.push(DecodedPathEl::Quad {
-                        cx: f32_le(&s[0..4]),
-                        cy: f32_le(&s[4..8]),
-                        x: f32_le(&s[8..12]),
-                        y: f32_le(&s[12..16]),
+                        cx: coord::<Q3>(&s[0..w]),
+                        cy: coord::<Q3>(&s[w..w * 2]),
+                        x: coord::<Q3>(&s[w * 2..w * 3]),
+                        y: coord::<Q3>(&s[w * 3..w * 4]),
                     });
                 }
                 PATH_CURVE => {
-                    self.need(24)?;
-                    let s = &self.buf[self.pos..self.pos + 24];
-                    self.pos += 24;
+                    self.need(w * 6)?;
+                    let s = &self.buf[self.pos..self.pos + w * 6];
+                    self.pos += w * 6;
                     out.push(DecodedPathEl::Curve {
-                        c1x: f32_le(&s[0..4]),
-                        c1y: f32_le(&s[4..8]),
-                        c2x: f32_le(&s[8..12]),
-                        c2y: f32_le(&s[12..16]),
-                        x: f32_le(&s[16..20]),
-                        y: f32_le(&s[20..24]),
+                        c1x: coord::<Q3>(&s[0..w]),
+                        c1y: coord::<Q3>(&s[w..w * 2]),
+                        c2x: coord::<Q3>(&s[w * 2..w * 3]),
+                        c2y: coord::<Q3>(&s[w * 3..w * 4]),
+                        x: coord::<Q3>(&s[w * 4..w * 5]),
+                        y: coord::<Q3>(&s[w * 5..w * 6]),
                     });
                 }
                 PATH_CLOSE => out.push(DecodedPathEl::Close),
@@ -1813,24 +1769,20 @@ where
                     let _ = cur.skip_paint()?;
                     cur.skip_path()?;
                 }
-                TAG_GLYPH_RUN => {
+                TAG_GLYPH_RUN | TAG_GLYPH_RUN_COMPACT => {
                     cur.skip(8)?; // font_id(4) + size(4)
                     let coord_len = cur.read_u16()? as usize;
                     cur.skip(coord_len * 2)?;
                     let _ = cur.read_transform()?;
                     let _ = cur.skip_paint()?;
+                    let elem_bytes = if tag == TAG_GLYPH_RUN_COMPACT {
+                        cur.skip(4)?; // baseline_y
+                        6
+                    } else {
+                        12
+                    };
                     let n = cur.read_u32()? as usize;
-                    cur.skip(n.saturating_mul(12))?;
-                }
-                TAG_GLYPH_RUN_COMPACT => {
-                    cur.skip(8)?; // font_id(4) + size(4)
-                    let coord_len = cur.read_u16()? as usize;
-                    cur.skip(coord_len * 2)?;
-                    let _ = cur.read_transform()?;
-                    let _ = cur.skip_paint()?;
-                    cur.skip(4)?; // baseline_y
-                    let n = cur.read_u32()? as usize;
-                    cur.skip(n.saturating_mul(6))?;
+                    cur.skip(n.saturating_mul(elem_bytes))?;
                 }
                 TAG_BOX_SHADOW => {
                     let _ = cur.read_transform()?;
@@ -1881,14 +1833,8 @@ where
                     let coord_len = cur.read_u16()? as usize;
                     cur.skip(coord_len * 2)?;
                     let _ = cur.read_transform()?;
-                    let tag_paint = cur.read_u8()?;
-                    if tag_paint != PAINT_SOLID {
-                        return Err(DecodeError::UnknownPaintTag {
-                            offset: cur.pos,
-                            tag: PAINT_SOLID,
-                        });
-                    }
-                    cur.skip(8)?; // rgba(4) + start_x_q3(2) + start_y_q3(2)
+                    let _ = cur.skip_paint()?;
+                    cur.skip(4)?; // start_x_q3 + start_y_q3
                     let text_len = cur.read_u16()? as usize;
                     cur.skip(text_len)?;
                     let kern_count = cur.read_u16()? as usize;

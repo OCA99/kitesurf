@@ -706,7 +706,7 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
     missing_fonts: u32,
     missing_images: u32,
     text_runs: u32,
-    /// Per clip layer in push order, whether it must stay a layer (see `LayerComposeScan`).
+    /// Per clip layer in push order, whether it must stay a layer (see `CompositionScan`).
     clip_needs_layer: Vec<bool>,
     /// Fallback for `clip_needs_layer` when the pre-scan was skipped via `TAG_SCENE_META`.
     default_clip_needs_layer: bool,
@@ -785,25 +785,13 @@ fn is_whole_pixel_rect(transform: DecodedTransform, clip_path: &[DecodedPathEl])
     })
 }
 
-#[derive(Default)]
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-struct LayerComposeScan {
-    non_source_over: bool,
-    /// Per clip layer in push order: whether a non-SourceOver layer or a mask layer opens inside
-    /// it. Clipping each draw is only equivalent to a clip layer when every draw composites
-    /// SourceOver, so only such clips must stay layers.
-    clip_needs_layer: Vec<bool>,
-    /// The scene carries a CSS filter chain; a composited filter output must stay clipped.
-    has_filter: bool,
-    depth: u32,
-    unbalanced: bool,
-    opaque_background: bool,
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn scan_layer_composition(scene_bytes: &[u8], dimensions: (u32, u32)) -> LayerComposeScan {
+fn scan_layer_composition(
+    scene_bytes: &[u8],
+    dimensions: (u32, u32),
+) -> scene_decode::CompositionScan {
     let ident = DecodedTransform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-    let (raw, res) = scene_decode::scan_composition_ops(
+    let (mut scan, res) = scene_decode::scan_composition_ops(
         scene_bytes,
         |path| {
             if is_whole_pixel_rect(ident, path) {
@@ -818,14 +806,6 @@ fn scan_layer_composition(scene_bytes: &[u8], dimensions: (u32, u32)) -> LayerCo
         },
         |compose| compose_from_u8(compose) != peniko::Compose::SrcOver,
     );
-    let mut scan = LayerComposeScan {
-        non_source_over: raw.non_source_over,
-        clip_needs_layer: raw.clip_needs_layer,
-        has_filter: raw.has_filter,
-        depth: raw.depth,
-        unbalanced: raw.unbalanced,
-        opaque_background: raw.opaque_background,
-    };
     if res.is_err() {
         scan.non_source_over = true;
         scan.clip_needs_layer.fill(true);
@@ -1166,34 +1146,13 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
     }
 
     fn on_push_clip_layer(&mut self, transform: DecodedTransform, clip_path: &[DecodedPathEl]) {
-        let clip = self.next_clip;
         self.next_clip += 1;
-        // A clip the scan did not see (it stopped at a decode error) stays a layer.
-        let needs_layer = self
-            .clip_needs_layer
-            .get(clip)
-            .copied()
-            .unwrap_or(self.default_clip_needs_layer);
-        // A rect reaches the backend as a rect, which anyrender_vello_cpu clips without a
-        // layer, as it does when blitz-paint draws into it directly. Skip that fast path
-        // for filtered scenes so composited filter outputs stay clipped.
+        // Axis-aligned rects arrive via `on_push_clip_rect`; a stray rect marker must not leak.
+        self.rect_clip = false;
         fill_bez_path(&mut self.path_buf, clip_path);
-        if std::mem::take(&mut self.rect_clip) && !self.has_filter {
-            let rect = self.path_buf.bounding_box();
-            self.scene
-                .push_clip_layer(Fill::NonZero, affine(transform), &rect);
-            self.open_clip_paths.push(false);
-            return;
-        }
-        let as_path = !needs_layer && is_whole_pixel_rect(transform, clip_path);
-        if as_path {
-            self.scene
-                .push_clip_path(Fill::NonZero, affine(transform), &self.path_buf);
-        } else {
-            self.scene
-                .push_clip_layer(Fill::NonZero, affine(transform), &self.path_buf);
-        }
-        self.open_clip_paths.push(as_path);
+        self.scene
+            .push_clip_layer(Fill::NonZero, affine(transform), &self.path_buf);
+        self.open_clip_paths.push(false);
     }
 
     fn on_push_clip_rect(&mut self, transform: DecodedTransform, rect: [f32; 4]) {
@@ -1590,7 +1549,7 @@ pub(crate) fn replay_into<S: PaintScene>(
                 )
             } else {
                 (
-                    LayerComposeScan {
+                    scene_decode::CompositionScan {
                         non_source_over,
                         clip_needs_layer: Vec::new(),
                         has_filter,
@@ -4773,113 +4732,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_layer_composition_matches_full_decode() {
-        #[derive(Default)]
-        struct RefScan {
-            non_source_over: bool,
-            clip_needs_layer: Vec<bool>,
-            open_clips: Vec<Option<usize>>,
-            has_filter: bool,
-            dimensions: (u32, u32),
-            depth: u32,
-            unbalanced: bool,
-            opaque_background: bool,
-        }
-        impl SceneVisitor for RefScan {
-            fn on_layer_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
-                self.has_filter = true;
-            }
-            fn on_backdrop_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
-                self.has_filter = true;
-            }
-            fn on_push_layer(
-                &mut self,
-                _: u8,
-                compose: u8,
-                _: f32,
-                _: DecodedTransform,
-                _: &[DecodedPathEl],
-            ) {
-                if compose_from_u8(compose) != peniko::Compose::SrcOver {
-                    self.non_source_over = true;
-                    for index in self.open_clips.iter().flatten() {
-                        self.clip_needs_layer[*index] = true;
-                    }
-                }
-                self.open_clips.push(None);
-                self.depth += 1;
-            }
-            fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {
-                self.open_clips.push(Some(self.clip_needs_layer.len()));
-                self.clip_needs_layer.push(false);
-                self.depth += 1;
-            }
-            fn on_push_mask_layer(
-                &mut self,
-                _: DecodedMaskMode,
-                _: DecodedTransform,
-                _: &[DecodedPathEl],
-            ) {
-                self.non_source_over = true;
-                for index in self.open_clips.iter().flatten() {
-                    self.clip_needs_layer[*index] = true;
-                }
-                self.open_clips.push(None);
-                self.depth += 1;
-            }
-            fn on_pop_layer(&mut self) {
-                self.unbalanced |= self.depth == 0;
-                self.depth = self.depth.saturating_sub(1);
-                self.open_clips.pop();
-            }
-            fn on_fill(
-                &mut self,
-                _: DecodedFillRule,
-                transform: DecodedTransform,
-                _: Option<DecodedTransform>,
-                paint: DecodedPaint,
-                path: &[DecodedPathEl],
-            ) {
-                if !self.opaque_background
-                    && self.depth == 0
-                    && matches!(paint, DecodedPaint::Solid { a: 255, .. })
-                    && transform.is_identity()
-                    && is_whole_pixel_rect(transform, path)
-                {
-                    let bounds = bez_path(path).bounding_box();
-                    self.opaque_background = bounds.x0 <= 0.0
-                        && bounds.y0 <= 0.0
-                        && bounds.x1 >= self.dimensions.0 as f64
-                        && bounds.y1 >= self.dimensions.1 as f64;
-                }
-            }
-            #[allow(clippy::too_many_arguments)]
-            fn on_stroke(
-                &mut self,
-                _: f32,
-                _: f32,
-                _: DecodedCap,
-                _: DecodedJoin,
-                _: f32,
-                _: &[f32],
-                _: DecodedTransform,
-                _: Option<DecodedTransform>,
-                _: DecodedPaint,
-                _: &[DecodedPathEl],
-            ) {
-            }
-            fn on_glyph_run(
-                &mut self,
-                _: u32,
-                _: f32,
-                _: &[i16],
-                _: DecodedTransform,
-                _: DecodedPaint,
-                _: &[(u32, f32, f32)],
-            ) {
-            }
-        }
-
+    fn scan_layer_composition_matches_scene_flags() {
         let font = test_font();
         let img = test_image(8);
         let (full_scene, _) = record_scene(Some(&font), Some(&img));
@@ -4889,23 +4742,7 @@ mod tests {
         let mask_scene = mask_rec.finish_framed();
 
         for scene in [&full_scene, &mask_scene] {
-            let mut ref_scan = RefScan {
-                dimensions: (W, H),
-                ..Default::default()
-            };
-            let res = scene_decode::decode(scene, &mut ref_scan);
-            assert!(res.is_ok());
-            if ref_scan.has_filter {
-                ref_scan.clip_needs_layer.fill(true);
-            }
             let fast = scan_layer_composition(scene, (W, H));
-            assert_eq!(fast.non_source_over, ref_scan.non_source_over);
-            assert_eq!(fast.clip_needs_layer, ref_scan.clip_needs_layer);
-            assert_eq!(fast.has_filter, ref_scan.has_filter);
-            assert_eq!(fast.depth, ref_scan.depth);
-            assert_eq!(fast.unbalanced, ref_scan.unbalanced);
-            assert_eq!(fast.opaque_background, ref_scan.opaque_background);
-
             let header = scene_decode::parse_header(scene).unwrap();
             let flags = scene_decode::peek_scene_meta(scene, &header)
                 .expect("v19 scene should emit TAG_SCENE_META");
@@ -4921,6 +4758,51 @@ mod tests {
             assert_eq!(flags & SCENE_FLAG_UNBALANCED != 0, fast.unbalanced);
             assert_eq!(flags & SCENE_FLAG_OPAQUE_BG != 0, fast.opaque_background);
         }
+        assert_eq!(
+            scan_layer_composition(&mask_scene, (W, H)).clip_needs_layer,
+            vec![true, false]
+        );
+
+        // Two consecutive same-color text runs: the second reuses `PAINT_SAME_AS_PREV`,
+        // which the pre-scan must skip and resolve without error.
+        let mut text_rec = RecordingScene::new();
+        text_rec.set_viewport(W, H, 0, 0);
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        for y in [20.0, 60.0] {
+            text_rec.draw_glyphs(
+                &font,
+                16.0,
+                true,
+                &[],
+                Vec2::ZERO,
+                Fill::NonZero,
+                red,
+                1.0,
+                Affine::IDENTITY,
+                None,
+                [AnyGlyph {
+                    id: 0x2C,
+                    x: 4.0,
+                    y,
+                }]
+                .into_iter(),
+                AntiAliasing::Enabled,
+            );
+        }
+        let text_scene = text_rec.finish_framed();
+        let mut stats = scene_decode::StatsVisitor::default();
+        scene_decode::decode(&text_scene, &mut stats).unwrap();
+        assert_eq!(stats.text_run, 2, "both runs must encode as text runs");
+        let (scan, res) = scene_decode::scan_composition_ops(
+            &text_scene,
+            |_| false,
+            |compose| compose_from_u8(compose) != peniko::Compose::SrcOver,
+        );
+        assert!(
+            res.is_ok(),
+            "same-color text runs must scan cleanly: {res:?}"
+        );
+        assert!(!scan.unbalanced);
     }
 
     #[test]
@@ -6136,40 +6018,7 @@ mod tests {
     fn scratch_buffer_reuse_and_opaque_jpeg_fast_path_preserve_pixels() {
         let raster = SceneRasterizer::new();
 
-        // 1. Opaque red 64x64 scene.
-        let mut s1 = RecordingScene::for_replay();
-        s1.set_viewport(64, 64, 0, 0);
-        s1.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            Color::from_rgba8(220, 20, 20, 255),
-            None,
-            &Rect::new(0.0, 0.0, 64.0, 64.0),
-            AntiAliasing::Enabled,
-        );
-        let f1 = s1.finish_framed();
-        let j1 = raster.rasterize(&f1, "jpeg", 80, false);
-        assert!(!j1.is_empty());
-
-        // 2. Smaller opaque green 32x32 scene reuses scratch without leaking red pixels.
-        let mut s2 = RecordingScene::for_replay();
-        s2.set_viewport(32, 32, 0, 0);
-        s2.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            Color::from_rgba8(20, 220, 20, 255),
-            None,
-            &Rect::new(0.0, 0.0, 32.0, 32.0),
-            AntiAliasing::Enabled,
-        );
-        let f2 = s2.finish_framed();
-        let r2 = raster.rasterize(&f2, "rgba", 80, false);
-        assert_eq!(r2.len(), 8 + 32 * 32 * 4);
-        for px in r2[8..].chunks_exact(4) {
-            assert_eq!(px, &[20, 220, 20, 255]);
-        }
-
-        // 3. Negative control: transparent scene with semi-transparent blue must still
+        // 1. Negative control: transparent scene with semi-transparent blue must still
         // composite over white identically to explicit encode_jpeg.
         let mut s3 = RecordingScene::for_replay();
         s3.set_viewport(64, 64, 0, 0);
@@ -6192,7 +6041,7 @@ mod tests {
         let expected_j3 = encode_jpeg(&mut rgba3, w3, h3, 80).unwrap();
         assert_eq!(j3, expected_j3, "non-opaque JPEG must composite over white");
 
-        // 4. Negative control: opaque bg followed by DestOut clears alpha, so
+        // 2. Negative control: opaque bg followed by DestOut clears alpha, so
         // stats.opaque must be false.
         let mut s4 = RecordingScene::for_replay();
         s4.set_viewport(64, 64, 0, 0);

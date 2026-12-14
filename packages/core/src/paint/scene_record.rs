@@ -111,6 +111,11 @@ pub(crate) const Q3_PIXELS_PER_UNIT: f32 = 0.125;
 const Q3_MAX_ABS: f32 = 4095.875;
 pub const PATH_END_TAG: u8 = PATH_END;
 
+#[inline]
+fn fits_q3(v: f32) -> bool {
+    v.is_finite() && (-Q3_MAX_ABS..=Q3_MAX_ABS).contains(&v)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FontKey {
     blob_ptr: usize,
@@ -185,13 +190,6 @@ const FONT_METRICS_HEADER_BYTES: usize = 8;
 const FONT_CMAP_ENTRY_BYTES: usize = 6;
 const FONT_GLYPH_ADVANCE_BYTES: usize = 2;
 
-#[derive(Clone, Copy)]
-enum LastPaint {
-    Solid([u8; 4]),
-    Image(u64),
-    BufRange(usize, usize),
-}
-
 pub(crate) const MAX_PATTERN_DEPTH: u8 = 4;
 
 pub struct RecordingScene {
@@ -219,7 +217,7 @@ pub struct RecordingScene {
     render_top_y: u32,
     render_h: u32,
     last_transform: Option<[f32; 6]>,
-    last_paint: Option<LastPaint>,
+    last_paint: Option<(usize, usize)>,
     has_filter: bool,
     non_source_over: bool,
     unbalanced: bool,
@@ -793,10 +791,8 @@ impl RecordingScene {
             let ty = f[5];
             let qx = tx * Q3_UNITS_PER_PIXEL;
             let qy = ty * Q3_UNITS_PER_PIXEL;
-            if tx.is_finite()
-                && ty.is_finite()
-                && tx.abs() <= Q3_MAX_ABS
-                && ty.abs() <= Q3_MAX_ABS
+            if fits_q3(tx)
+                && fits_q3(ty)
                 && (qx as i16) as f32 * Q3_PIXELS_PER_UNIT == tx
                 && (qy as i16) as f32 * Q3_PIXELS_PER_UNIT == ty
             {
@@ -960,19 +956,7 @@ impl RecordingScene {
     }
 
     fn w_rect_coords(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
-        let fits_q3 = x0.is_finite()
-            && y0.is_finite()
-            && x1.is_finite()
-            && y1.is_finite()
-            && x0 >= -Q3_MAX_ABS
-            && x0 <= Q3_MAX_ABS
-            && y0 >= -Q3_MAX_ABS
-            && y0 <= Q3_MAX_ABS
-            && x1 >= -Q3_MAX_ABS
-            && x1 <= Q3_MAX_ABS
-            && y1 >= -Q3_MAX_ABS
-            && y1 <= Q3_MAX_ABS;
-        if fits_q3 {
+        if fits_q3(x0) && fits_q3(y0) && fits_q3(x1) && fits_q3(y1) {
             self.w_u8(PATH_PREC_RECT_Q3);
             self.w_q3(x0);
             self.w_q3(y0);
@@ -1077,15 +1061,7 @@ impl RecordingScene {
                 return (true, Some([rx0, ry0, rx1, ry1]));
             }
         }
-        let fits_q3 = min_x.is_finite()
-            && max_x.is_finite()
-            && min_y.is_finite()
-            && max_y.is_finite()
-            && min_x >= -Q3_MAX_ABS
-            && max_x <= Q3_MAX_ABS
-            && min_y >= -Q3_MAX_ABS
-            && max_y <= Q3_MAX_ABS;
-        if fits_q3 {
+        if fits_q3(min_x) && fits_q3(max_x) && fits_q3(min_y) && fits_q3(max_y) {
             self.w_u8(PATH_PREC_Q3);
             for (tag, c) in &els {
                 self.w_u8(*tag);
@@ -1152,64 +1128,37 @@ impl RecordingScene {
         self.buf.extend_from_slice(&q.to_le_bytes());
     }
 
+    /// Writes `tag` and its payload, collapsing an identical repeat to `PAINT_SAME_AS_PREV`.
+    fn w_paint_op(&mut self, tag: u8, write: impl FnOnce(&mut Self)) {
+        let start = self.buf.len();
+        self.w_u8(tag);
+        write(self);
+        let end = self.buf.len();
+        if let Some((prev_start, prev_end)) = self.last_paint {
+            if self.buf[prev_start..prev_end] == self.buf[start..end] {
+                self.buf.truncate(start);
+                self.w_u8(PAINT_SAME_AS_PREV);
+                return;
+            }
+        }
+        self.last_paint = Some((start, end));
+    }
+
     #[inline]
     fn w_solid_paint(&mut self, c: Rgba8) {
-        let bytes = [c.r, c.g, c.b, c.a];
-        if matches!(self.last_paint, Some(LastPaint::Solid(prev)) if prev == bytes) {
-            self.w_u8(PAINT_SAME_AS_PREV);
-            return;
-        }
-        self.w_u8(PAINT_SOLID);
-        self.w_rgba8(c);
-        self.last_paint = Some(LastPaint::Solid(bytes));
+        self.w_paint_op(PAINT_SOLID, |s| s.w_rgba8(c));
     }
 
     fn w_paint(&mut self, p: &PaintRef<'_>, scale: (f64, f64)) {
         match p {
-            Paint::Solid(c) => {
-                self.w_solid_paint(c.to_rgba8());
-            }
-            Paint::Gradient(g) => {
-                let tag_pos = self.buf.len();
-                self.w_u8(PAINT_GRADIENT);
-                self.w_gradient(g);
-                let end = self.buf.len();
-                if let Some(LastPaint::BufRange(ps, pe)) = self.last_paint {
-                    if self.buf[ps..pe] == self.buf[tag_pos..end] {
-                        self.buf.truncate(tag_pos);
-                        self.w_u8(PAINT_SAME_AS_PREV);
-                        return;
-                    }
-                }
-                self.last_paint = Some(LastPaint::BufRange(tag_pos, end));
-            }
+            Paint::Solid(c) => self.w_solid_paint(c.to_rgba8()),
+            Paint::Gradient(g) => self.w_paint_op(PAINT_GRADIENT, |s| s.w_gradient(g)),
             Paint::Image(img_ref) => {
                 let hash = self.record_image(img_ref, scale);
-                if matches!(self.last_paint, Some(LastPaint::Image(prev)) if prev == hash) {
-                    self.w_u8(PAINT_SAME_AS_PREV);
-                    return;
-                }
-                self.w_u8(PAINT_IMAGE);
-                self.w_u64(hash);
-                self.last_paint = Some(LastPaint::Image(hash));
+                self.w_paint_op(PAINT_IMAGE, |s| s.w_u64(hash));
             }
-            Paint::Pattern(pattern) => {
-                let tag_pos = self.buf.len();
-                self.w_u8(PAINT_PATTERN);
-                self.w_pattern(pattern);
-                let end = self.buf.len();
-                if let Some(LastPaint::BufRange(ps, pe)) = self.last_paint {
-                    if self.buf[ps..pe] == self.buf[tag_pos..end] {
-                        self.buf.truncate(tag_pos);
-                        self.w_u8(PAINT_SAME_AS_PREV);
-                        return;
-                    }
-                }
-                self.last_paint = Some(LastPaint::BufRange(tag_pos, end));
-            }
-            _ => {
-                self.w_solid_paint(peniko::Color::TRANSPARENT.to_rgba8());
-            }
+            Paint::Pattern(pattern) => self.w_paint_op(PAINT_PATTERN, |s| s.w_pattern(pattern)),
+            _ => self.w_solid_paint(peniko::Color::TRANSPARENT.to_rgba8()),
         }
     }
 
