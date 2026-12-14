@@ -222,6 +222,9 @@ if (memprof) {
       [
         "-O3",
         "-g",
+        // Unlimited single-caller inlining merged cold helpers (`Realm::create`, `host_trap_get`,
+        // `next_no_skip`) into hot Boa functions; 150 cut cold/parse CPU for +1.9 KB gzip-9.
+        "--one-caller-inline-max-function-size=150",
         "--enable-simd",
         "--enable-bulk-memory",
         "--enable-nontrapping-float-to-int",
