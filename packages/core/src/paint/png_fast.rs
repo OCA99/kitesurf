@@ -166,6 +166,34 @@ fn hsum_u32x4(v: core::arch::wasm32::v128) -> u64 {
         + u64::from(u32x4_extract_lane::<3>(v))
 }
 
+/// Load 16 bytes into a `v128` in memory order (little-endian lanes).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(crate) fn load_v128(bytes: &[u8; 16]) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    u64x2(
+        u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+        u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+    )
+}
+
+/// Store a `v128` to 16 bytes in memory order; inverse of `load_v128`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn store_v128(dst: &mut [u8; 16], v: core::arch::wasm32::v128) {
+    use core::arch::wasm32::*;
+    dst[0..8].copy_from_slice(&u64x2_extract_lane::<0>(v).to_le_bytes());
+    dst[8..16].copy_from_slice(&u64x2_extract_lane::<1>(v).to_le_bytes());
+}
+
+/// Build a `v128` with `px` in lane 3 and zeros in lanes 0..=2.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn load_v128_lane3(px: &[u8; 4]) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    i32x4(0, 0, 0, i32::from_le_bytes(*px))
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn adler32_reduce_simd(
@@ -196,8 +224,7 @@ fn adler32_simd128_block(s1: u32, s2: u32, chunks: &[[u8; 16]]) -> (u32, u32) {
     let mut weighted_v = i32x4_splat(0);
 
     for chunk in chunks {
-        // SAFETY: `chunk` is 16 readable bytes; `v128_load` permits unaligned access.
-        let v = unsafe { v128_load(chunk.as_ptr().cast()) };
+        let v = load_v128(chunk);
         s2_v = i32x4_add(s2_v, s1_v);
         let lo = u16x8_extend_low_u8x16(v);
         let hi = u16x8_extend_high_u8x16(v);
@@ -272,81 +299,90 @@ pub(crate) fn filter_paeth_rgba_and_adler32(
 
         let w_lo = i16x8(16, 15, 14, 13, 12, 11, 10, 9);
         let w_hi = i16x8(8, 7, 6, 5, 4, 3, 2, 1);
+        let ones = i16x8_splat(1);
         let mut i = 4usize;
         if i + 16 <= row.len() {
-            // SAFETY: `row.len() >= 20`, `previous.len() == row.len()`.
-            let mut prev_cur =
-                unsafe { v128_load32_lane::<3>(i32x4_splat(0), row.as_ptr().cast()) };
-            let mut prev_b =
-                unsafe { v128_load32_lane::<3>(i32x4_splat(0), previous.as_ptr().cast()) };
-            while i + 16 <= row.len() {
+            let mut prev_cur = load_v128_lane3(row[0..4].try_into().unwrap());
+            let mut prev_b = load_v128_lane3(previous[0..4].try_into().unwrap());
+            let (row_chunks, _) = row[4..].as_chunks::<16>();
+            let (prev_chunks, _) = previous[4..].as_chunks::<16>();
+            let (dst_chunks, _) = dst[4..].as_chunks_mut::<16>();
+            let total_chunks = row_chunks
+                .len()
+                .min(prev_chunks.len())
+                .min(dst_chunks.len());
+            let row_chunks = &row_chunks[..total_chunks];
+            let prev_chunks = &prev_chunks[..total_chunks];
+            let dst_chunks = &mut dst_chunks[..total_chunks];
+            let mut chunk_idx = 0usize;
+            while chunk_idx < total_chunks {
                 let mut s1_v = i32x4_splat(0);
                 let mut s2_v = i32x4_splat(0);
                 let mut weighted_v = i32x4_splat(0);
-                let mut nchunks = 0usize;
-                while i + 16 <= row.len() && nchunks < ADLER_SIMD_CHUNKS_PER_REDUCE {
-                    // SAFETY: `i + 16 <= row.len() == previous.len() == dst.len()`.
-                    let out_v = unsafe {
-                        let cur = v128_load(row.as_ptr().add(i).cast());
-                        let b = v128_load(previous.as_ptr().add(i).cast());
-                        let a = i8x16_shuffle::<
-                            12,
-                            13,
-                            14,
-                            15,
-                            16,
-                            17,
-                            18,
-                            19,
-                            20,
-                            21,
-                            22,
-                            23,
-                            24,
-                            25,
-                            26,
-                            27,
-                        >(prev_cur, cur);
-                        let c = i8x16_shuffle::<
-                            12,
-                            13,
-                            14,
-                            15,
-                            16,
-                            17,
-                            18,
-                            19,
-                            20,
-                            21,
-                            22,
-                            23,
-                            24,
-                            25,
-                            26,
-                            27,
-                        >(prev_b, b);
-                        prev_cur = cur;
-                        prev_b = b;
-                        let pred = paeth_u8x16(a, b, c);
-                        let diff = i8x16_sub(cur, pred);
-                        v128_store(dst.as_mut_ptr().add(i).cast(), diff);
-                        diff
-                    };
-                    vec_or = v128_or(vec_or, out_v);
+                let end = (chunk_idx + ADLER_SIMD_CHUNKS_PER_REDUCE).min(total_chunks);
+                for ((rc, pc), dc) in row_chunks[chunk_idx..end]
+                    .iter()
+                    .zip(&prev_chunks[chunk_idx..end])
+                    .zip(&mut dst_chunks[chunk_idx..end])
+                {
+                    let cur = load_v128(rc);
+                    let b = load_v128(pc);
+                    let a = i8x16_shuffle::<
+                        12,
+                        13,
+                        14,
+                        15,
+                        16,
+                        17,
+                        18,
+                        19,
+                        20,
+                        21,
+                        22,
+                        23,
+                        24,
+                        25,
+                        26,
+                        27,
+                    >(prev_cur, cur);
+                    let c = i8x16_shuffle::<
+                        12,
+                        13,
+                        14,
+                        15,
+                        16,
+                        17,
+                        18,
+                        19,
+                        20,
+                        21,
+                        22,
+                        23,
+                        24,
+                        25,
+                        26,
+                        27,
+                    >(prev_b, b);
+                    prev_cur = cur;
+                    prev_b = b;
+                    let pred = paeth_u8x16(a, b, c);
+                    let diff = i8x16_sub(cur, pred);
+                    store_v128(dc, diff);
+                    vec_or = v128_or(vec_or, diff);
                     s2_v = i32x4_add(s2_v, s1_v);
-                    let lo = u16x8_extend_low_u8x16(out_v);
-                    let hi = u16x8_extend_high_u8x16(out_v);
-                    let sum16 = u16x8_extadd_pairwise_u8x16(out_v);
-                    s1_v = i32x4_add(s1_v, u32x4_extadd_pairwise_u16x8(sum16));
+                    let lo = u16x8_extend_low_u8x16(diff);
+                    let hi = u16x8_extend_high_u8x16(diff);
+                    s1_v = i32x4_add(s1_v, i32x4_dot_i16x8(i16x8_add(lo, hi), ones));
                     weighted_v = i32x4_add(
                         weighted_v,
                         i32x4_add(i32x4_dot_i16x8(lo, w_lo), i32x4_dot_i16x8(hi, w_hi)),
                     );
-                    i += 16;
-                    nchunks += 1;
                 }
+                let nchunks = end - chunk_idx;
+                chunk_idx = end;
                 (s1, s2) = adler32_reduce_simd(s1, s2, nchunks, s1_v, s2_v, weighted_v);
             }
+            i = 4 + total_chunks * 16;
         }
         while i < row.len() {
             let a = i32::from(row[i - 4]);
@@ -407,13 +443,67 @@ pub(crate) fn filter_paeth_rgba_and_adler32(
     }
 }
 
+/// Power-of-two staging buffer size for branchless 8-byte bitstream writes.
+/// Masking `*pos & (BIT_BUF_LEN - 1)` lets LLVM prove `p + 8 <= BIT_BUF_LEN + 8` safely.
+const BIT_BUF_LEN: usize = 16384;
+/// Flush threshold leaving 64 bytes of headroom before `BIT_BUF_LEN` on wide rows.
+const BIT_BUF_FLUSH: usize = BIT_BUF_LEN - 64;
+/// Max scanline bytes handled in one call-free loop without inner flush checks (<= 2719 px wide).
+const MAX_FAST_ROW_BYTES: usize = 10880;
+const _: () = assert!(
+    BIT_BUF_LEN.is_power_of_two()
+        && BIT_BUF_FLUSH + 8 <= BIT_BUF_LEN
+        && MAX_FAST_ROW_BYTES + (MAX_FAST_ROW_BYTES >> 1) + 16 <= BIT_BUF_LEN
+);
+
+/// Count consecutive leading zero bytes across 16-byte SIMD, 4-byte, and 1-byte tiers.
+#[inline(always)]
+fn scan_zero_run(mut rest: &[u8]) -> (usize, &[u8]) {
+    let mut run = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let (z16, _) = rest.as_chunks::<16>();
+        let mut n16 = 0usize;
+        for c in z16 {
+            if core::arch::wasm32::v128_any_true(load_v128(c)) {
+                break;
+            }
+            n16 += 1;
+        }
+        let bytes16 = n16 * 16;
+        run += bytes16;
+        rest = &rest[bytes16..];
+    }
+    let (z4, _) = rest.as_chunks::<4>();
+    let mut n4 = 0usize;
+    for c in z4 {
+        if u32::from_le_bytes(*c) != 0 {
+            break;
+        }
+        n4 += 1;
+    }
+    let bytes4 = n4 * 4;
+    run += bytes4;
+    rest = &rest[bytes4..];
+    let mut n1 = 0usize;
+    for &b in rest {
+        if b != 0 {
+            break;
+        }
+        n1 += 1;
+    }
+    (run + n1, &rest[n1..])
+}
+
 /// Fast single-block RFC 1950 zlib compressor using `fdeflate`'s fixed Huffman tree.
-/// Writes directly into a `Vec<u8>` via a branchless bitstream cursor without `try_table` overhead.
+/// Writes into a reusable staging buffer via a branchless bitstream cursor without `try_table`.
 pub(crate) struct FastZlibCompressor {
     checksum: FastAdler32,
     /// Pending low bits (`0..nbits`); invariant `nbits <= 7` between operations.
     buffer: u64,
     nbits: u32,
+    buf: [u8; BIT_BUF_LEN + 8],
+    pos: usize,
 }
 
 impl FastZlibCompressor {
@@ -423,41 +513,55 @@ impl FastZlibCompressor {
             checksum: FastAdler32::new(),
             buffer: u64::from(ZLIB_FDEFLATE_HEADER[53]),
             nbits: 5,
+            buf: [0u8; BIT_BUF_LEN + 8],
+            pos: 0,
         }
     }
 
-    /// Branchless bitstream append: requires `*nbits <= 7` and `n <= 48`, so `total <= 55 < 64`.
+    #[inline(never)]
+    fn flush_bit_buf(dst: &[u8; BIT_BUF_LEN + 8], pos: &mut usize, out: &mut Vec<u8>) {
+        debug_assert!(*pos <= BIT_BUF_LEN);
+        if *pos > 0 {
+            out.extend_from_slice(&dst[..(*pos).min(BIT_BUF_LEN)]);
+            *pos = 0;
+        }
+    }
+
+    /// Branchless bitstream append: requires `*nbits <= 7`, `n <= 48`, and `*pos < BIT_BUF_LEN`.
+    /// Only the first `(nbits + n) >> 3` bytes are retained when `*pos` advances.
     #[inline(always)]
-    unsafe fn write_bits_branchless(
+    fn write_bits_branchless(
         buffer: &mut u64,
         nbits: &mut u32,
-        dst: &mut *mut u8,
+        dst: &mut [u8; BIT_BUF_LEN + 8],
+        pos: &mut usize,
         bits: u64,
         n: u32,
     ) {
-        debug_assert!(*nbits <= 7 && n <= 48);
+        debug_assert!(*nbits <= 7 && n <= 48 && *pos < BIT_BUF_LEN);
         let b = *buffer | (bits << *nbits);
         let total = *nbits + n;
-        // SAFETY: caller reserved worst-case bytes + 16 slack bytes in the output `Vec<u8>`.
-        unsafe { (*dst).cast::<u64>().write_unaligned(b.to_le()) };
-        let bytes = total >> 3;
-        // SAFETY: `bytes <= 6` and remains inside the reserved slice.
-        *dst = unsafe { (*dst).add(bytes as usize) };
+        let bytes = (total >> 3) as usize;
+        let p = *pos & (BIT_BUF_LEN - 1);
+        dst[p..p + 8].copy_from_slice(&b.to_le_bytes());
+        *pos += bytes;
         *buffer = b >> (bytes << 3);
         *nbits = total & 7;
     }
 
-    #[inline]
-    unsafe fn write_run(
+    /// Emit a zero-run into `dst` without flushing; caller guarantees enough room in `dst`.
+    #[inline(always)]
+    fn write_run_no_flush(
         buffer: &mut u64,
         nbits: &mut u32,
-        dst: &mut *mut u8,
+        dst: &mut [u8; BIT_BUF_LEN + 8],
+        pos: &mut usize,
         mut run: u32,
         prev_was_zero: bool,
     ) {
         if !prev_was_zero {
             // Emit one literal 0 (`code = 0, len = 2`) so distance-1 matches repeat zero.
-            unsafe { Self::write_bits_branchless(buffer, nbits, dst, 0, 2) };
+            Self::write_bits_branchless(buffer, nbits, dst, pos, 0, 2);
             run -= 1;
         }
 
@@ -472,54 +576,103 @@ impl FastZlibCompressor {
         const MAX4_NBITS: u32 = MAX_NBITS * 4;
 
         while run >= 1032 {
-            unsafe { Self::write_bits_branchless(buffer, nbits, dst, MAX4_BITS, MAX4_NBITS) };
+            Self::write_bits_branchless(buffer, nbits, dst, pos, MAX4_BITS, MAX4_NBITS);
             run -= 1032;
         }
         while run >= 258 {
-            unsafe { Self::write_bits_branchless(buffer, nbits, dst, MAX_BITS, MAX_NBITS) };
+            Self::write_bits_branchless(buffer, nbits, dst, pos, MAX_BITS, MAX_NBITS);
             run -= 258;
         }
 
         if run > 4 {
             let entry = RUN_MATCH_PACKED[run as usize - 3];
-            unsafe {
-                Self::write_bits_branchless(
-                    buffer,
-                    nbits,
-                    dst,
-                    u64::from(entry & 0x00FF_FFFF),
-                    entry >> 24,
-                );
-            }
+            Self::write_bits_branchless(
+                buffer,
+                nbits,
+                dst,
+                pos,
+                u64::from(entry & 0x00FF_FFFF),
+                entry >> 24,
+            );
         } else if run > 0 {
-            unsafe { Self::write_bits_branchless(buffer, nbits, dst, 0, run * 2) };
+            Self::write_bits_branchless(buffer, nbits, dst, pos, 0, run * 2);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_run_flushing(
+        buffer: &mut u64,
+        nbits: &mut u32,
+        dst: &mut [u8; BIT_BUF_LEN + 8],
+        pos: &mut usize,
+        out: &mut Vec<u8>,
+        mut run: u32,
+        prev_was_zero: bool,
+    ) {
+        if *pos >= BIT_BUF_FLUSH {
+            Self::flush_bit_buf(dst, pos, out);
+        }
+        if !prev_was_zero {
+            Self::write_bits_branchless(buffer, nbits, dst, pos, 0, 2);
+            run -= 1;
+        }
+        // 1032 * 256 = 264,192 zero bytes emit at most 1,280 bytes (< BIT_BUF_LEN - 64).
+        const CHUNK: u32 = 1032 * 256;
+        while run > CHUNK {
+            if *pos + 1400 > BIT_BUF_LEN {
+                Self::flush_bit_buf(dst, pos, out);
+            }
+            Self::write_run_no_flush(buffer, nbits, dst, pos, CHUNK, true);
+            run -= CHUNK;
+        }
+        if *pos + 1400 > BIT_BUF_LEN {
+            Self::flush_bit_buf(dst, pos, out);
+        }
+        Self::write_run_no_flush(buffer, nbits, dst, pos, run, true);
     }
 
     #[inline(never)]
     fn write_all_zero_paeth_row(&mut self, row_len: usize, out: &mut Vec<u8>) {
         // Entire filtered row is `[PNG_FILTER_PAETH, 0, 0, ...]`: skip re-reading `filtered`.
-        let need = (row_len / 258) * 2 + 64;
-        out.reserve(need);
-        let base = out.as_mut_ptr();
-        let start_len = out.len();
-        // SAFETY: `start_len + need <= out.capacity()`.
-        let mut dst = unsafe { base.add(start_len) };
+        let buf = &mut self.buf;
+        let mut pos = self.pos;
         let mut buffer = self.buffer;
         let mut nbits = self.nbits;
+        let max_out = (row_len / 258) * 2 + 16;
+        if pos + max_out > BIT_BUF_LEN {
+            Self::flush_bit_buf(buf, &mut pos, out);
+        }
         let e = LITERAL_PACKED[PNG_FILTER_PAETH as usize];
-        unsafe {
-            Self::write_bits_branchless(
+        Self::write_bits_branchless(
+            &mut buffer,
+            &mut nbits,
+            buf,
+            &mut pos,
+            u64::from(e & 0xFFFF),
+            e >> 16,
+        );
+        if max_out <= BIT_BUF_LEN {
+            Self::write_run_no_flush(
                 &mut buffer,
                 &mut nbits,
-                &mut dst,
-                u64::from(e & 0xFFFF),
-                e >> 16,
+                buf,
+                &mut pos,
+                row_len as u32,
+                false,
             );
-            Self::write_run(&mut buffer, &mut nbits, &mut dst, row_len as u32, false);
-            let new_len = dst.offset_from(base) as usize;
-            out.set_len(new_len);
+        } else {
+            Self::write_run_flushing(
+                &mut buffer,
+                &mut nbits,
+                buf,
+                &mut pos,
+                out,
+                row_len as u32,
+                false,
+            );
         }
+        self.pos = pos;
         self.buffer = buffer;
         self.nbits = nbits;
     }
@@ -543,88 +696,59 @@ impl FastZlibCompressor {
 
     /// Deflate an already-checksummed slice directly into `out`.
     fn deflate_slice_no_checksum(&mut self, data: &[u8], out: &mut Vec<u8>) {
-        // Worst case: every literal is 12 bits (1.5 bytes/byte), plus 64 bytes slack for 8B stores.
-        let need = data
-            .len()
-            .saturating_add(data.len() >> 1)
-            .saturating_add(64);
-        out.reserve(need);
+        if data.len() > MAX_FAST_ROW_BYTES {
+            self.deflate_slice_wide(data, out);
+            return;
+        }
+        let buf = &mut self.buf;
+        let mut pos = self.pos;
+        let max_out = data.len() + (data.len() >> 1) + 16;
+        if pos + max_out > BIT_BUF_LEN {
+            Self::flush_bit_buf(buf, &mut pos, out);
+        }
 
-        let base = out.as_mut_ptr();
-        let start_len = out.len();
-        // SAFETY: `start_len <= out.capacity()`, and `need` bytes are available after `start_len`.
-        let mut dst = unsafe { base.add(start_len) };
         let mut buffer = self.buffer;
         let mut nbits = self.nbits;
-        let len = data.len();
-        let mut i = 0usize;
+        let mut rest = data;
+        let mut prev_was_zero = false;
 
         // First byte of a PNG scanline is the filter tag (non-zero for Paeth); emit it up front
         // so the remaining RGBA pixel bytes stay 4-byte aligned with `[dR, dG, dB, dA]`.
-        if len >= 5 && data[0] != 0 {
-            let e = LITERAL_PACKED[data[0] as usize];
-            unsafe {
-                Self::write_bits_branchless(
-                    &mut buffer,
-                    &mut nbits,
-                    &mut dst,
-                    u64::from(e & 0xFFFF),
-                    e >> 16,
-                );
-            }
-            i = 1;
+        if rest.len() >= 5 && rest[0] != 0 {
+            let e = LITERAL_PACKED[rest[0] as usize];
+            Self::write_bits_branchless(
+                &mut buffer,
+                &mut nbits,
+                buf,
+                &mut pos,
+                u64::from(e & 0xFFFF),
+                e >> 16,
+            );
+            rest = &rest[1..];
         }
 
-        let data_ptr = data.as_ptr();
-        while i + 4 <= len {
-            // SAFETY: `i + 4 <= len`.
-            let w = u32::from_le_bytes(unsafe { *(data_ptr.add(i) as *const [u8; 4]) });
+        // Call-free hot loop: `pos + max_out <= BIT_BUF_LEN` holds for the entire row.
+        while let Some((px, next)) = rest.split_first_chunk::<4>() {
+            let w = u32::from_le_bytes(*px);
             if w == 0 {
-                // If the immediately preceding emitted byte was 0 (e.g. opaque `dA == 0`), a
-                // distance-1 match can start right away without emitting another literal 0.
-                // SAFETY: `i > 0` implies `i - 1 < len`.
-                let prev_was_zero = i > 0 && unsafe { *data_ptr.add(i - 1) } == 0;
-                let mut run = 4u32;
-                i += 4;
-                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                {
-                    use core::arch::wasm32::*;
-                    while i + 16 <= len {
-                        // SAFETY: `i + 16 <= len`.
-                        let v = unsafe { v128_load(data_ptr.add(i).cast()) };
-                        if v128_any_true(v) {
-                            break;
-                        }
-                        run += 16;
-                        i += 16;
-                    }
-                }
-                while i + 4 <= len {
-                    // SAFETY: `i + 4 <= len`.
-                    let nw = u32::from_le_bytes(unsafe { *(data_ptr.add(i) as *const [u8; 4]) });
-                    if nw != 0 {
-                        break;
-                    }
-                    run += 4;
-                    i += 4;
-                }
-                while i < len && unsafe { *data_ptr.add(i) } == 0 {
-                    run += 1;
-                    i += 1;
-                }
-                unsafe { Self::write_run(&mut buffer, &mut nbits, &mut dst, run, prev_was_zero) };
+                let (extra, after) = scan_zero_run(next);
+                Self::write_run_no_flush(
+                    &mut buffer,
+                    &mut nbits,
+                    buf,
+                    &mut pos,
+                    (4 + extra) as u32,
+                    prev_was_zero,
+                );
+                prev_was_zero = true;
+                rest = after;
                 continue;
             }
-
             // 4 bytes × max 12 bits = max 48 bits, fitting in a single branchless `u64` write.
-            let b0 = (w & 0xFF) as usize;
-            let b1 = ((w >> 8) & 0xFF) as usize;
-            let b2 = ((w >> 16) & 0xFF) as usize;
-            let b3 = (w >> 24) as usize;
-            let e0 = LITERAL_PACKED[b0];
-            let e1 = LITERAL_PACKED[b1];
-            let e2 = LITERAL_PACKED[b2];
-            let e3 = LITERAL_PACKED[b3];
+            let e0 = LITERAL_PACKED[(w & 0xFF) as usize];
+            let e1 = LITERAL_PACKED[((w >> 8) & 0xFF) as usize];
+            let e2 = LITERAL_PACKED[((w >> 16) & 0xFF) as usize];
+            let e3 = LITERAL_PACKED[(w >> 24) as usize];
             let n0 = e0 >> 16;
             let n01 = n0 + (e1 >> 16);
             let n012 = n01 + (e2 >> 16);
@@ -633,51 +757,123 @@ impl FastZlibCompressor {
                 | (u64::from(e1 & 0xFFFF) << n0)
                 | (u64::from(e2 & 0xFFFF) << n01)
                 | (u64::from(e3 & 0xFFFF) << n012);
-            unsafe { Self::write_bits_branchless(&mut buffer, &mut nbits, &mut dst, bits, ntot) };
-            i += 4;
+            Self::write_bits_branchless(&mut buffer, &mut nbits, buf, &mut pos, bits, ntot);
+            prev_was_zero = (w >> 24) == 0;
+            rest = next;
         }
 
-        while i < len {
-            let e = LITERAL_PACKED[data[i] as usize];
-            unsafe {
+        for &b in rest {
+            let e = LITERAL_PACKED[b as usize];
+            Self::write_bits_branchless(
+                &mut buffer,
+                &mut nbits,
+                buf,
+                &mut pos,
+                u64::from(e & 0xFFFF),
+                e >> 16,
+            );
+        }
+
+        self.pos = pos;
+        self.buffer = buffer;
+        self.nbits = nbits;
+    }
+
+    /// Cold fallback for scanlines wider than `MAX_FAST_ROW_BYTES` (> 2719 px RGBA).
+    #[cold]
+    #[inline(never)]
+    fn deflate_slice_wide(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        let buf = &mut self.buf;
+        let mut pos = self.pos;
+        let mut buffer = self.buffer;
+        let mut nbits = self.nbits;
+        let mut rest = data;
+        let mut prev_was_zero = false;
+
+        if rest.len() >= 5 && rest[0] != 0 {
+            if pos >= BIT_BUF_FLUSH {
+                Self::flush_bit_buf(buf, &mut pos, out);
+            }
+            let e = LITERAL_PACKED[rest[0] as usize];
+            Self::write_bits_branchless(
+                &mut buffer,
+                &mut nbits,
+                buf,
+                &mut pos,
+                u64::from(e & 0xFFFF),
+                e >> 16,
+            );
+            rest = &rest[1..];
+        }
+
+        while let Some((px, next)) = rest.split_first_chunk::<4>() {
+            let w = u32::from_le_bytes(*px);
+            if w == 0 {
+                let (extra, after) = scan_zero_run(next);
+                Self::write_run_flushing(
+                    &mut buffer,
+                    &mut nbits,
+                    buf,
+                    &mut pos,
+                    out,
+                    (4 + extra) as u32,
+                    prev_was_zero,
+                );
+                prev_was_zero = true;
+                rest = after;
+                continue;
+            }
+            if pos >= BIT_BUF_FLUSH {
+                Self::flush_bit_buf(buf, &mut pos, out);
+            }
+            let e0 = LITERAL_PACKED[(w & 0xFF) as usize];
+            let e1 = LITERAL_PACKED[((w >> 8) & 0xFF) as usize];
+            let e2 = LITERAL_PACKED[((w >> 16) & 0xFF) as usize];
+            let e3 = LITERAL_PACKED[(w >> 24) as usize];
+            let n0 = e0 >> 16;
+            let n01 = n0 + (e1 >> 16);
+            let n012 = n01 + (e2 >> 16);
+            let ntot = n012 + (e3 >> 16);
+            let bits = u64::from(e0 & 0xFFFF)
+                | (u64::from(e1 & 0xFFFF) << n0)
+                | (u64::from(e2 & 0xFFFF) << n01)
+                | (u64::from(e3 & 0xFFFF) << n012);
+            Self::write_bits_branchless(&mut buffer, &mut nbits, buf, &mut pos, bits, ntot);
+            prev_was_zero = (w >> 24) == 0;
+            rest = next;
+        }
+
+        if !rest.is_empty() {
+            if pos >= BIT_BUF_FLUSH {
+                Self::flush_bit_buf(buf, &mut pos, out);
+            }
+            for &b in rest {
+                let e = LITERAL_PACKED[b as usize];
                 Self::write_bits_branchless(
                     &mut buffer,
                     &mut nbits,
-                    &mut dst,
+                    buf,
+                    &mut pos,
                     u64::from(e & 0xFFFF),
                     e >> 16,
                 );
             }
-            i += 1;
         }
 
-        // SAFETY: `dst >= base` and `dst - base <= out.capacity()`, all bytes up to `dst` written.
-        let new_len = unsafe { dst.offset_from(base) as usize };
-        debug_assert!(new_len <= out.capacity());
-        unsafe { out.set_len(new_len) };
-
+        self.pos = pos;
         self.buffer = buffer;
         self.nbits = nbits;
     }
 
     pub(crate) fn finish(mut self, out: &mut Vec<u8>) {
-        out.reserve(32);
-        let base = out.as_mut_ptr();
-        // SAFETY: `out.len() + 32 <= out.capacity()`.
-        let mut dst = unsafe { base.add(out.len()) };
-        unsafe {
-            Self::write_bits_branchless(
-                &mut self.buffer,
-                &mut self.nbits,
-                &mut dst,
-                u64::from(HUFFMAN_CODES[256]),
-                u32::from(HUFFMAN_LENGTHS[256]),
-            );
+        Self::flush_bit_buf(&self.buf, &mut self.pos, out);
+        self.buffer |= u64::from(HUFFMAN_CODES[256]) << self.nbits;
+        self.nbits += u32::from(HUFFMAN_LENGTHS[256]);
+        while self.nbits >= 8 {
+            out.push(self.buffer as u8);
+            self.buffer >>= 8;
+            self.nbits -= 8;
         }
-        let new_len = unsafe { dst.offset_from(base) as usize };
-        debug_assert!(new_len <= out.capacity());
-        unsafe { out.set_len(new_len) };
-
         if self.nbits > 0 {
             out.push(self.buffer as u8);
         }
@@ -763,6 +959,11 @@ mod tests {
             (16, 4),
             (17, 4),
             (320, 12),
+            (511, 4),
+            (512, 4),
+            (513, 4),
+            (1024, 4),
+            (3000, 4),
             (1, 5),
         ] {
             let mut rgba = vec![0u8; (w * h * 4) as usize];
@@ -809,5 +1010,18 @@ mod tests {
         assert!(encode_png_rgba(&[], 0, 4).is_err());
         assert!(encode_png_rgba(&[], 4, 0).is_err());
         assert!(encode_png_rgba(&[0u8; 12], 2, 2).is_err());
+    }
+
+    #[test]
+    fn scan_zero_run_covers_all_tiers() {
+        for leading in [0usize, 1, 3, 4, 5, 15, 16, 17, 19, 20, 31, 32, 37] {
+            let mut buf = vec![0u8; leading];
+            buf.extend_from_slice(&[7, 0, 0, 0]);
+            let (run, tail) = scan_zero_run(&buf);
+            assert_eq!(run, leading);
+            assert_eq!(tail, &[7, 0, 0, 0]);
+        }
+        let all_zero = [0u8; 41];
+        assert_eq!(scan_zero_run(&all_zero), (41, &[][..]));
     }
 }

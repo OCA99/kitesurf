@@ -484,9 +484,9 @@ fn find_byte_ff(bytes: &[u8]) -> Option<usize> {
     {
         use core::arch::wasm32::*;
         let ff = u8x16_splat(0xFF);
-        while i + 16 <= bytes.len() {
-            // SAFETY: `i + 16 <= bytes.len()`.
-            let v = unsafe { v128_load(bytes.as_ptr().add(i).cast()) };
+        let (chunks, _) = bytes.as_chunks::<16>();
+        for chunk in chunks {
+            let v = crate::paint::png_fast::load_v128(chunk);
             let mask = u8x16_bitmask(u8x16_eq(v, ff));
             if mask != 0 {
                 return Some(i + mask.trailing_zeros() as usize);
@@ -659,8 +659,7 @@ fn rgba_block_all_opaque(block: &[u8; RGBA_SCAN_BLOCK_BYTES]) -> bool {
         let alpha = u32x4_splat(255);
         let mut masks = i32x4_splat(-1);
         for chunk in block.as_chunks::<16>().0 {
-            // SAFETY: each SIMD load reads one complete 16-byte RGBA group of the block.
-            let rgba = unsafe { v128_load(chunk.as_ptr().cast()) };
+            let rgba = crate::paint::png_fast::load_v128(chunk);
             masks = v128_and(masks, u32x4_eq(u32x4_shr(rgba, 24), alpha));
         }
         u8x16_bitmask(masks) == 0xFFFF
@@ -818,5 +817,41 @@ mod tests {
 
         assert_eq!(actual, expected, "sparse alpha keeps JPEG output unchanged");
         assert_eq!(retained, original, "retained RGBA pixels are restored");
+    }
+
+    #[test]
+    fn encode_jpeg_preserves_rightmost_columns_for_non_multiple_of_16_widths() {
+        // Covers widths < 16 and non-multiples of 16 so the SIMD tail loop is exercised.
+        for quality in [80, 95] {
+            for width in [1u32, 2, 15, 16, 17, 31, 33, 47] {
+                let height = 4u32;
+                let tail_start = if width % 16 == 0 {
+                    0
+                } else {
+                    (width / 16) * 16
+                };
+                let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+                for _ in 0..height {
+                    for x in 0..width {
+                        let px = if x >= tail_start {
+                            [240, 30, 30, 255]
+                        } else {
+                            [180, 180, 180, 255]
+                        };
+                        rgba.extend_from_slice(&px);
+                    }
+                }
+                let jpeg = encode_jpeg_rgba(&rgba, width, height, quality).unwrap();
+                let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+                    .expect("valid JPEG")
+                    .to_rgb8();
+                assert_eq!(decoded.dimensions(), (width, height));
+                let last = decoded.get_pixel(width - 1, 0);
+                assert!(
+                    last[0] > 200 && last[1] < 60 && last[2] < 60,
+                    "q{quality} w={width}: rightmost pixel corrupted ({last:?})"
+                );
+            }
+        }
     }
 }
