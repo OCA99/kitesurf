@@ -9,8 +9,8 @@ Subject: [PATCH] Optimize wasm simd128 JPEG DCT, RGBA-to-YCbCr, Huffman, and
  src/huffman.rs      | 123 ++++---
  src/image_buffer.rs |  30 +-
  src/wasm_simd.rs    | 846 +++++++++++++++++++++++++++++++-------------
- src/writer.rs       | 230 ++++++++++--
- 5 files changed, 1429 insertions(+), 402 deletions(-)
+ src/writer.rs       | 275 ++++++++++++--
+ 5 files changed, 1474 insertions(+), 402 deletions(-)
 
 diff --git a/src/encoder.rs b/src/encoder.rs
 index a5d739a..27b3273 100644
@@ -1923,7 +1923,7 @@ index 68cd927..e676c25 100644
      }
  }
 diff --git a/src/writer.rs b/src/writer.rs
-index a620cbf..df66acb 100644
+index a620cbf..5f85706 100644
 --- a/src/writer.rs
 +++ b/src/writer.rs
 @@ -70,7 +70,6 @@ pub static ZIGZAG: [u8; 64] = [
@@ -1934,7 +1934,7 @@ index a620cbf..df66acb 100644
 
  /// A no_std alternative for `std::io::Write`
  ///
-@@ -108,10 +107,32 @@ impl<W: std::io::Write + ?Sized> JfifWrite for W {
+@@ -108,10 +107,53 @@ impl<W: std::io::Write + ?Sized> JfifWrite for W {
      }
  }
 
@@ -1943,6 +1943,27 @@ index a620cbf..df66acb 100644
 +/// Inline staging buffer for entropy bytes so hot `write_bits` flushes
 +/// never call `W::write_all` / `Vec::reserve` per 8-byte word.
 +const STAGE_BUF_LEN: usize = 4096;
++/// Extra 8-byte headroom so `out[out_pos & 511 .. + 8]` proves in-bounds.
++const STAGE_BUF_ALLOC: usize = STAGE_BUF_LEN + 8;
++
++/// Big-endian byte serialization of a 64-bit bit-buffer word.
++/// Wasm lacks `i64.bswap`, so `u64::to_be_bytes` lowers to ~28 scalar ops
++/// that clobber GPRs; `i8x16_shuffle` compiles to a single `vpshufb`.
++#[inline(always)]
++fn be_bytes_u64(v: u64) -> [u8; 8] {
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    {
++        use core::arch::wasm32::{i8x16_shuffle, u64x2, u64x2_extract_lane};
++        let vec = u64x2(v, 0);
++        let swapped =
++            i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 8, 9, 10, 11, 12, 13, 14, 15>(vec, vec);
++        u64x2_extract_lane::<0>(swapped).to_le_bytes()
++    }
++    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++    {
++        v.to_be_bytes()
++    }
++}
 +
 +#[cold]
 +#[inline(never)]
@@ -1962,20 +1983,20 @@ index a620cbf..df66acb 100644
      w: W,
      bit_buffer: u64,
      free_bits: i8,
-+    buf: [u8; STAGE_BUF_LEN],
++    buf: [u8; STAGE_BUF_ALLOC],
 +    buf_len: usize,
  }
 
  impl<W: JfifWrite> JfifWriter<W> {
-@@ -120,27 +141,50 @@ impl<W: JfifWrite> JfifWriter<W> {
+@@ -120,27 +162,50 @@ impl<W: JfifWrite> JfifWriter<W> {
              w,
              bit_buffer: 0,
              free_bits: BUFFER_SIZE as i8,
-+            buf: [0u8; STAGE_BUF_LEN],
++            buf: [0u8; STAGE_BUF_ALLOC],
 +            buf_len: 0,
-+        }
-+    }
-+
+         }
+     }
+
 +    #[cold]
 +    #[inline(never)]
 +    fn flush_buf(&mut self) -> Result<(), EncodingError> {
@@ -1983,10 +2004,10 @@ index a620cbf..df66acb 100644
 +        if len > 0 {
 +            self.buf_len = 0;
 +            self.w.write_all(&self.buf[..len])?;
-         }
++        }
 +        Ok(())
-     }
-
++    }
++
      #[inline(always)]
      pub fn write(&mut self, buf: &[u8]) -> Result<(), EncodingError> {
 +        if self.buf_len > 0 {
@@ -2018,7 +2039,7 @@ index a620cbf..df66acb 100644
          self.bit_buffer = 0;
          self.free_bits = BUFFER_SIZE as i8;
 
-@@ -148,48 +192,53 @@ impl<W: JfifWrite> JfifWriter<W> {
+@@ -148,48 +213,51 @@ impl<W: JfifWrite> JfifWriter<W> {
      }
 
      pub fn flush_bit_buffer(&mut self) -> Result<(), EncodingError> {
@@ -2027,7 +2048,8 @@ index a620cbf..df66acb 100644
 +        }
          while self.free_bits <= (BUFFER_SIZE as i8 - 8) {
 -            self.flush_byte_from_bit_buffer(self.free_bits)?;
-+            let value = ((self.bit_buffer >> (BUFFER_SIZE as i8 - 8 - self.free_bits)) & 0xFF) as u8;
++            let value =
++                ((self.bit_buffer >> (BUFFER_SIZE as i8 - 8 - self.free_bits)) & 0xFF) as u8;
 +            self.buf[self.buf_len] = value;
 +            self.buf_len += 1;
 +            if value == 0xFF {
@@ -2070,13 +2092,10 @@ index a620cbf..df66acb 100644
 -                self.flush_byte_from_bit_buffer((i * 8) as i8)?;
 -            }
 +        let bb = self.bit_buffer;
-+        let has_ff = (bb
-+            & 0x8080_8080_8080_8080
-+            & !(bb.wrapping_add(0x0101_0101_0101_0101)))
-+            != 0;
++        let has_ff = (bb & 0x8080_8080_8080_8080 & !(bb.wrapping_add(0x0101_0101_0101_0101))) != 0;
 +        let len = self.buf_len;
 +        if !has_ff && len + 8 <= STAGE_BUF_LEN {
-+            self.buf[len..len + 8].copy_from_slice(&bb.to_be_bytes());
++            self.buf[len..len + 8].copy_from_slice(&be_bytes_u64(bb));
 +            self.buf_len = len + 8;
              Ok(())
          } else {
@@ -2094,7 +2113,7 @@ index a620cbf..df66acb 100644
          let free_bits = self.free_bits - size;
 
          if free_bits < 0 {
-@@ -204,6 +253,11 @@ impl<W: JfifWrite> JfifWriter<W> {
+@@ -204,6 +272,11 @@ impl<W: JfifWrite> JfifWriter<W> {
          Ok(())
      }
 
@@ -2106,7 +2125,7 @@ index a620cbf..df66acb 100644
      pub fn write_marker(&mut self, marker: Marker) -> Result<(), EncodingError> {
          self.write(&[0xFF, marker.into()])
      }
-@@ -310,8 +364,8 @@ impl<W: JfifWrite> JfifWriter<W> {
+@@ -310,8 +383,8 @@ impl<W: JfifWrite> JfifWriter<W> {
 
      #[inline]
      pub fn huffman_encode(&mut self, val: u8, table: &HuffmanTable) -> Result<(), EncodingError> {
@@ -2117,7 +2136,7 @@ index a620cbf..df66acb 100644
      }
 
      #[inline]
-@@ -322,10 +376,11 @@ impl<W: JfifWrite> JfifWriter<W> {
+@@ -322,10 +395,11 @@ impl<W: JfifWrite> JfifWriter<W> {
          value: u16,
          table: &HuffmanTable,
      ) -> Result<(), EncodingError> {
@@ -2131,7 +2150,7 @@ index a620cbf..df66acb 100644
          let size = size + num_bits;
 
          self.write_bits(temp, size)
-@@ -342,6 +397,34 @@ impl<W: JfifWrite> JfifWriter<W> {
+@@ -342,6 +416,34 @@ impl<W: JfifWrite> JfifWriter<W> {
          self.write_ac_block(block, 1, 64, ac_table)
      }
 
@@ -2166,7 +2185,7 @@ index a620cbf..df66acb 100644
      pub fn write_dc(
          &mut self,
          value: i16,
-@@ -356,6 +439,95 @@ impl<W: JfifWrite> JfifWriter<W> {
+@@ -356,6 +458,99 @@ impl<W: JfifWrite> JfifWriter<W> {
          Ok(())
      }
 
@@ -2184,7 +2203,7 @@ index a620cbf..df66acb 100644
 +    ) {
 +        let mut bit_buffer = self.bit_buffer;
 +        let mut free_bits = self.free_bits;
-+        let out: &mut [u8; 512] = (&mut self.buf[self.buf_len..self.buf_len + 512])
++        let out: &mut [u8; 520] = (&mut self.buf[self.buf_len..self.buf_len + 520])
 +            .try_into()
 +            .unwrap();
 +        let mut out_pos = 0usize;
@@ -2196,16 +2215,20 @@ index a620cbf..df66acb 100644
 +                let next_free = free_bits - sz;
 +                if next_free < 0 {
 +                    let bb = (bit_buffer << (sz + next_free)) | (v >> -next_free);
-+                    let has_ff = (bb
-+                        & 0x8080_8080_8080_8080
-+                        & !(bb.wrapping_add(0x0101_0101_0101_0101)))
-+                        != 0;
++                    let has_ff =
++                        (bb & 0x8080_8080_8080_8080 & !(bb.wrapping_add(0x0101_0101_0101_0101)))
++                            != 0;
 +                    if !has_ff {
-+                        out[out_pos..out_pos + 8].copy_from_slice(&bb.to_be_bytes());
++                        let p = out_pos & 511;
++                        out[p..p + 8].copy_from_slice(&be_bytes_u64(bb));
 +                        out_pos += 8;
 +                    } else {
 +                        out_pos = write_stuffed_word(out, out_pos, bb);
 +                    }
++                    debug_assert!(
++                        out_pos + 16 <= out.len(),
++                        "JPEG block exceeded 512-byte staging window: out_pos={out_pos}"
++                    );
 +                    bit_buffer = v;
 +                    free_bits = next_free + BUFFER_SIZE as i8;
 +                } else {
@@ -2262,7 +2285,7 @@ index a620cbf..df66acb 100644
      pub fn write_ac_block(
          &mut self,
          block: &[i16; 64],
-@@ -462,7 +634,7 @@ impl<W: JfifWrite> JfifWriter<W> {
+@@ -462,7 +657,7 @@ impl<W: JfifWrite> JfifWriter<W> {
      }
  }
 
@@ -2271,7 +2294,7 @@ index a620cbf..df66acb 100644
  pub(crate) fn get_code(value: i16) -> (u8, u16) {
      let temp = value - (value.is_negative() as i16);
      let temp2 = value.abs();
-@@ -481,6 +653,6 @@ pub(crate) fn get_code(value: i16) -> (u8, u16) {
+@@ -481,7 +676,7 @@ pub(crate) fn get_code(value: i16) -> (u8, u16) {
 
  /// Bit i is set when `block[i] != 0`.
  #[inline(always)]
@@ -2279,3 +2302,30 @@ index a620cbf..df66acb 100644
 +pub(crate) fn nonzero_mask(block: &[i16; 64]) -> u64 {
      #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
      return crate::wasm_simd::nonzero_mask_simd128(block);
+
+@@ -491,3 +686,25 @@ fn nonzero_mask(block: &[i16; 64]) -> u64 {
+         .enumerate()
+         .fold(0, |mask, (i, &v)| mask | (u64::from(v != 0) << i))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::huffman::HuffmanTable;
++
++    #[test]
++    fn worst_case_block_stays_inside_520_byte_window() {
++        let dc = HuffmanTable::default_luma_dc();
++        let ac = HuffmanTable::default_luma_ac();
++        let mut block = [0i16; 64];
++        block[0] = 1023;
++        for (i, c) in block.iter_mut().enumerate().skip(1) {
++            *c = if i % 2 == 0 { 1023 } else { -1023 };
++        }
++        let mut out = alloc::vec::Vec::new();
++        let mut w = JfifWriter::new(&mut out);
++        w.write_block_with_mask(&block, nonzero_mask(&block) >> 1, -1023, &dc, &ac)
++            .unwrap();
++        assert!(w.buf_len <= 512, "buf_len {} exceeded window", w.buf_len);
++    }
++}

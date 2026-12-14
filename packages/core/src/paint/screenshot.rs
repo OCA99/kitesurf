@@ -234,16 +234,18 @@ pub(crate) fn encode_jpeg_retained(
     encoded
 }
 
-fn jpeg_sampling(quality: u8) -> (jpeg_encoder::SamplingFactor, u32) {
+fn jpeg_sampling(quality: u8) -> (jpeg_encoder::SamplingFactor, u32, usize) {
     if quality < JPEG_444_QUALITY_THRESHOLD {
         (
             jpeg_encoder::SamplingFactor::F_2_2,
             JPEG_420_MCU_EDGE_PIXELS,
+            8,
         )
     } else {
         (
             jpeg_encoder::SamplingFactor::F_1_1,
             JPEG_444_MCU_EDGE_PIXELS,
+            4,
         )
     }
 }
@@ -255,8 +257,9 @@ pub(crate) fn encode_jpeg_rgba(
     quality: u8,
 ) -> Result<Vec<u8>, String> {
     use jpeg_encoder::{ColorType, Encoder};
-    let (sampling, mcu) = jpeg_sampling(quality);
-    let mut out = Vec::with_capacity(((width as usize * height as usize) / 8).max(8192));
+    let (sampling, mcu, cap_divisor) = jpeg_sampling(quality);
+    let init_cap = ((width as usize * height as usize) / cap_divisor).max(8192);
+    let mut out = Vec::with_capacity(init_cap);
     let mut encoder = Encoder::new(&mut out, quality);
     encoder.set_sampling_factor(sampling);
     encoder.set_restart_interval(width.div_ceil(mcu) as u16);
