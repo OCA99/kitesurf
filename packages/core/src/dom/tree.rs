@@ -1338,6 +1338,11 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "querySelector")]
     pub fn query_selector(&self, selector: &str) -> Result<i32, JsError> {
+        self.query_selector_inner(selector)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn query_selector_inner(&self, selector: &str) -> Result<i32, JsError> {
         self.flush_slot_assignments();
         let doc = match self.doc.try_borrow() {
             Ok(d) => d,
@@ -1409,6 +1414,11 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "querySelectorAll")]
     pub fn query_selector_all(&self, selector: &str) -> Result<Vec<i32>, JsError> {
+        self.query_selector_all_inner(selector)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn query_selector_all_inner(&self, selector: &str) -> Result<Vec<i32>, JsError> {
         self.flush_slot_assignments();
         let doc = match self.doc.try_borrow() {
             Ok(d) => d,
