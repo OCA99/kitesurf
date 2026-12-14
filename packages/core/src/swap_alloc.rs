@@ -268,6 +268,13 @@ pub fn stats_json() -> String {
         }
         let _ = write!(out, "\"{name}\":{value}");
     }
+    // The profiler already requests these gauges twice per page, before its isolate is retired.
+    // Capture the gauges before allocating the timing payload for the same reply.
+    #[cfg(hotpath_wasm)]
+    {
+        out.push_str(",\"hotpath\":");
+        out.push_str(&hotpath::drain());
+    }
     out.push('}');
     out
 }

@@ -65,6 +65,32 @@ document's baseline and growth. Bytes still live after load count toward
 the baseline; earlier peaks do not. This is not total process memory and
 excludes the engine and renderer isolates.
 
+## Prototype: time Rust functions inside PageScript Wasm
+
+```bash
+pnpm run profile:core:wasm 3
+HOTPATH_FOCUS=flush_resolve pnpm run profile:core:wasm 2
+```
+
+This runs the same workload with an instrumented core. To add a probe, put
+`#[cfg_attr(hotpath_wasm, hotpath::measure)]` on a synchronous function in
+`packages/core`. For a wasm-bindgen export, instrument a private helper
+instead so the macro doesn't also run during binding generation.
+
+The [Wasm backend](../scripts/hotpath/wasm.rs) uses the
+hotpath 0.34 macros and workerd's local `performance.now()` clock. It
+buffers up to 4096 completed calls per isolate between memory reads.
+The client drains samples on the existing post-load and post-screenshot
+memory requests and feeds a [patched collector](../scripts/hotpath/external-timing.patch).
+The run fails if the buffer overflows.
+
+Only the page isolate reports internal timings, not the parent engine or
+renderer. Durations include nested calls, so don't add them to each other
+or to the CDP times. The local clock advances in millisecond steps: a zero
+doesn't mean the function did no work. The buffer and probes affect both
+time and memory. Use this mode to investigate, then compare performance
+with the uninstrumented `pnpm run profile:core`.
+
 ## When to use another tool
 
 - **Which part of a CDP call is slow?** Run `pnpm run dev:tracing` and

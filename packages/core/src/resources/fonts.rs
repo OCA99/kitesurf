@@ -1422,6 +1422,7 @@ fn register_ua_family<const N: usize>(
     ids
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn populate_ua_fonts(font_ctx: &mut FontContext, profile: &UaFontProfile, faces: UaFontBytes) {
     use blitz_dom::util::SvgGenericSlot;
     blitz_dom::util::set_author_font_family_hook(ua_alias_family_hook);

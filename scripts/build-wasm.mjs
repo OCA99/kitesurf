@@ -171,10 +171,23 @@ if (!postprocessWasm) {
   }
 }
 console.log("[build-wasm] wasm-bindgen --target web --typescript");
-execFileSync(wasmBindgen, [cargoWasm, "--out-dir", PKG_DIR, "--target", "web", "--typescript"], {
-  cwd: CORE_DIR,
-  stdio: "inherit",
-});
+execFileSync(
+  wasmBindgen,
+  [
+    cargoWasm,
+    "--out-dir",
+    PKG_DIR,
+    "--out-name",
+    "kitesurf_core",
+    "--target",
+    "web",
+    "--typescript",
+  ],
+  {
+    cwd: CORE_DIR,
+    stdio: "inherit",
+  },
+);
 
 // This tracked manifest lets pnpm resolve core before the ignored wasm outputs exist.
 const pkgJson = {
