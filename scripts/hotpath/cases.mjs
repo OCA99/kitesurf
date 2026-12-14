@@ -3,6 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import * as core from "./core.js";
+import { registerJsCases } from "./js-cases.mjs";
+import { registerLayoutCases } from "./layout-cases.mjs";
 import wasm from "./core.wasm";
 import article from "./article.html";
 import sans from "./sans";
@@ -14,8 +16,8 @@ function check(ok, message) {
   if (!ok) throw new Error(message);
 }
 
-function create() {
-  return new core.DomHandle(article, "https://example.test/");
+function create(html = article) {
+  return new core.DomHandle(html, "https://example.test/");
 }
 
 function laidOut() {
@@ -34,8 +36,19 @@ function record(doc) {
   return doc.renderScene(0, 0, 0, 0, false, false);
 }
 
-function drain() {
-  return JSON.parse(core.ks_swap_alloc_stats()).hotpath;
+function memory() {
+  return JSON.parse(core.ks_swap_alloc_stats());
+}
+
+function detach(state) {
+  const { doc, body, subtree } = state;
+  const clone = doc.deepCloneNode(subtree);
+  const attached = doc.appendChildNode(body, clone);
+  const removed = doc.removeNode(clone);
+  const detached = doc.nodeCount() > state.nodes;
+  const dropped = doc.dropNode(clone);
+  state.valid &&= attached && removed && detached && dropped;
+  return dropped;
 }
 
 export default {
@@ -50,7 +63,7 @@ export default {
       "fonts",
     );
     const profile = env.MODE === "profile";
-    check(Boolean(drain()) === profile, "wrong Wasm variant");
+    check(Boolean(memory().hotpath) === profile, "wrong Wasm variant");
 
     // First layout needs a fresh document for every call. Warm it here because workerd
     // can run multiple warm-up calls per setup even when the sample batch size is one.
@@ -65,28 +78,23 @@ export default {
       doc.free();
     }
 
-    function run(name, fn, setup = laidOut, batch = 1) {
-      const timing = name === "layout.initial" ? { batch: 1, warmup: 0 } : {};
-      b.run(name, fn, {
+    function run(name, fn, { setup = laidOut, verify, batch = 1, timing } = {}) {
+      b.run(name, (state) => b.blackBox(fn(state)), {
         ...(profile ? { batch, warmup: 0, samples: 10 } : timing),
         setup() {
           const state = setup();
-          if (profile) drain();
+          if (profile) memory();
           return state;
         },
         teardown(state) {
-          if (profile) console.error("HOTPATH:" + JSON.stringify([name, drain()]));
-          if (!state) return;
-          const { doc, body, calls } = state;
           try {
-            check(doc.layoutClean() && !doc.isPoisoned(), "invalid layout");
-            if (calls)
-              check(
-                doc.getBoundingClientRect(body).width === (calls % 2 ? 640 : 800),
-                "stale width",
-              );
+            if (profile) console.error("HOTPATH:" + JSON.stringify([name, memory().hotpath]));
+            verify?.(state);
+            if (state?.doc) {
+              check(state.doc.layoutClean() && !state.doc.isPoisoned(), "invalid layout");
+            }
           } finally {
-            doc.free();
+            state?.doc?.free();
           }
         },
       });
@@ -96,25 +104,51 @@ export default {
       "dom.parse",
       () => {
         const doc = create();
-        b.blackBox(doc.nodeCount());
+        const count = doc.nodeCount();
         doc.free();
+        return count;
       },
-      () => null,
+      { setup: () => null },
     );
-    run(
-      "layout.initial",
-      ({ doc }) => doc.resolveLayout(),
-      () => ({ doc: create() }),
-    );
-    run("dom.query", ({ doc }) => b.blackBox(doc.querySelector("#s40")), laidOut, 64);
-    run("dom.query-all", ({ doc }) => b.blackBox(doc.querySelectorAll("p > strong")), laidOut, 64);
-    run(
-      "layout.read",
-      ({ doc, body }) => b.blackBox(doc.getBoundingClientRect(body).width),
-      laidOut,
-      128,
-    );
-    run("layout.reflow", (state) => b.blackBox(reflow(state)), laidOut, 4);
-    run("paint.record", ({ doc }) => b.blackBox(record(doc)), laidOut, 4);
+    run("layout.initial", ({ doc }) => doc.resolveLayout(), {
+      setup: () => ({ doc: create() }),
+      timing: { batch: 1, warmup: 0 },
+    });
+    run("dom.query", ({ doc }) => doc.querySelector("#s40"), { batch: 64 });
+    run("dom.query-all", ({ doc }) => doc.querySelectorAll("p > strong"), { batch: 64 });
+    run("layout.read", ({ doc, body }) => doc.getBoundingClientRect(body).width, { batch: 128 });
+    run("layout.reflow", reflow, {
+      batch: 4,
+      verify({ doc, body, calls }) {
+        check(doc.getBoundingClientRect(body).width === (calls % 2 ? 640 : 800), "stale width");
+      },
+    });
+    run("paint.record", ({ doc }) => record(doc), { batch: 4 });
+
+    // Fix the number of cycles per sample so retained bytes have the same meaning
+    // across revisions. Prime the reusable node storage before reading the baseline.
+    const cycles = 32;
+    run("memory.detached", detach, {
+      timing: { batch: cycles, warmup: 0 },
+      batch: cycles,
+      setup() {
+        const doc = create("<!doctype html><section>" + "<p>item</p>".repeat(32) + "</section>");
+        const body = doc.querySelector("body");
+        const subtree = doc.querySelector("section");
+        const state = { doc, body, subtree, nodes: doc.nodeCount(), valid: true };
+        detach(state);
+        doc.resolveLayout();
+        state.before = memory().liveBytes;
+        return state;
+      },
+      verify({ doc, valid, nodes, before }) {
+        check(valid && doc.nodeCount() === nodes, "detached subtree not reclaimed");
+        doc.resolveLayout();
+        if (!profile) console.error("DETACHED_BYTES:" + (memory().liveBytes - before));
+      },
+    });
+
+    registerLayoutCases({ run, create, check, laidOut });
+    registerJsCases({ run, create, check, laidOut });
   },
 };

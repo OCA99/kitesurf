@@ -610,6 +610,11 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "dropNode")]
     pub fn drop_node(&self, node_id: u32) -> bool {
+        self.drop_node_inner(node_id)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn drop_node_inner(&self, node_id: u32) -> bool {
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return false;
         };

@@ -2,7 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-function median(xs) {
+/** @param {number[]} xs
+ * @returns {number} */
+export function median(xs) {
   const sorted = [...xs].sort((a, b) => a - b);
   const mid = sorted.length / 2;
   return (sorted[Math.floor(mid)] + sorted[Math.ceil(mid) - 1]) / 2;
@@ -62,6 +64,11 @@ export function compare(run, quick) {
       const row = results.get(name) ?? { name, wallNs: [], cpuNs: [], flags: new Set() };
       for (const flag of [...(base.flags ?? []), ...(next.flags ?? [])]) row.flags.add(flag);
       for (const key of ["wallNs", "cpuNs"]) row[key].push([base[key].median, next[key].median]);
+      if (base.liveBytesDelta !== undefined || next.liveBytesDelta !== undefined) {
+        if (!Number.isFinite(base.liveBytesDelta) || !Number.isFinite(next.liveBytesDelta))
+          throw new Error("unmatched memory measurements");
+        (row.liveBytesDelta ??= []).push([base.liveBytesDelta, next.liveBytesDelta]);
+      }
       results.set(name, row);
     }
   }
@@ -70,6 +77,12 @@ export function compare(run, quick) {
     wallNs: metric(row.wallNs, row.flags.has("atFloor"), quick),
     cpuNs: metric(row.cpuNs, row.flags.has("atFloor"), quick),
     flags: [...row.flags],
+    liveBytesDelta: row.liveBytesDelta?.length
+      ? {
+          baseline: median(row.liveBytesDelta.map(([b]) => b)),
+          candidate: median(row.liveBytesDelta.map(([, c]) => c)),
+        }
+      : undefined,
   }));
   return { environment, pairCount: count, confidence: quick ? null : 1 - 2 / 2 ** count, cases };
 }
@@ -90,7 +103,7 @@ export function printComparison(report) {
   console.log(
     "Case                 Baseline    Candidate    Change    " + ci.padEnd(19) + "Verdict",
   );
-  for (const { name, wallNs: m, flags } of report.cases) {
+  for (const { name, wallNs: m, flags, liveBytesDelta } of report.cases) {
     const range = m.intervalPct ? m.intervalPct.map(pct).join(" to ") : "—";
     console.log(
       [
@@ -103,6 +116,10 @@ export function printComparison(report) {
         ...flags,
       ].join(" "),
     );
+    if (liveBytesDelta)
+      console.log(
+        `  Median live byte change per batch: ${liveBytesDelta.baseline} → ${liveBytesDelta.candidate}`,
+      );
   }
   for (const warning of report.environment.warnings ?? []) console.error(warning);
 }

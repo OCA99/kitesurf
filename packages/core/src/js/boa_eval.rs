@@ -750,6 +750,7 @@ pub fn ks_eval_page_at(src: &str, url: &str) -> Result<JsValue, JsValue> {
     eval_page(src, Some(url))
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn eval_page(src: &str, url: Option<&str>) -> Result<JsValue, JsValue> {
     let source = Source::from_bytes(src.as_bytes());
     let source = match url {
