@@ -93,6 +93,33 @@ recording, not rasterization). Use `--quick` only to check that the cases work.
 times direct JS calls into Wasm, not CDP, page JavaScript or full browser
 startup. Confirm user-visible improvements with `pnpm run profile:core`.
 
+## Compare the working tree to a Git revision
+
+```bash
+pnpm run bench:core layout.reflow --compare origin/main
+pnpm --silent run bench:core 'layout.*' --compare HEAD --json
+```
+
+Use a trusted local ref: the first run builds its plain Wasm and bindings
+with Bazel in a temporary source tree. No checkout or fetch is needed.
+The build cache under `~/.cache/kitesurf/bench-core` holds artifacts keyed
+by commit, **not timings**. Both versions use the current cases, fixtures
+and workerd. Comparison skips the separate hotpath pass.
+
+Each case runs in six pairs of fresh workerd processes. The baseline runs
+first in odd pairs and second in even pairs. The table shows the median
+wall time for each version and the median of the six paired percentage
+changes, not the percentage change between the two displayed medians.
+Negative means faster. JSON includes thread CPU timings and the per-run
+medians in `[baseline, candidate]` order.
+
+The range of the six changes is a 96.875% confidence interval for their
+median assuming independent pairs with a common median. Only a range
+entirely above or below zero gives a regression or improvement. Treat
+`highVariance` as a reason to repeat under quieter conditions. Results at
+the measurement floor are inconclusive. `--quick` runs two pairs to check
+the setup and gives no verdict.
+
 ## Prototype: time Rust functions inside PageScript Wasm
 
 ```bash

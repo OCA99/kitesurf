@@ -1,0 +1,67 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import { compare } from "./compare.mjs";
+
+function result(name, ns, flags = []) {
+  return { name, status: "ok", flags, wallNs: { median: ns }, cpuNs: { median: ns / 2 } };
+}
+
+function report(...cases) {
+  return { environment: { workerdVersion: "test" }, groups: [{ cases }] };
+}
+
+test("pairs alternate order and match by case, not position", () => {
+  const order = [];
+  const comparison = compare((side, pair) => {
+    order.push(side);
+    const n = 100 * pair;
+    return side === "baseline"
+      ? report(result("a", n), result("b", n))
+      : report(result("b", n * 1.5), result("a", n * 0.75));
+  });
+  assert.equal(order.map((s) => s[0]).join(""), "bccbbccbbccb");
+  assert.equal(comparison.confidence, 0.96875);
+  const [a, b] = comparison.cases;
+  assert.equal(a.wallNs.baseline, 350);
+  assert.equal(a.wallNs.changePct, -25);
+  assert.deepEqual(a.wallNs.intervalPct, [-25, -25]);
+  assert.equal(a.wallNs.verdict, "improved");
+  assert.equal(b.wallNs.verdict, "regressed");
+  assert.equal(b.cpuNs.changePct, 50);
+});
+
+test("opposite shifts, zero times and measurements at the floor do not decide a comparison", () => {
+  const { cases } = compare((side, pair) =>
+    report(
+      result("a", side === "baseline" ? 100 : pair === 1 ? 150 : 75, ["highVariance"]),
+      result("b", side === "baseline" ? 0 : 100),
+      result("c", side === "baseline" ? 100 : 75, pair === 4 ? ["atFloor"] : []),
+    ),
+  );
+  assert.deepEqual(cases[0].wallNs.intervalPct, [-25, 50]);
+  assert.deepEqual(cases[0].flags, ["highVariance"]);
+  for (const c of cases) assert.equal(c.wallNs.verdict, "inconclusive");
+  for (const c of cases.slice(1)) assert.equal(c.wallNs.changePct, null);
+});
+
+test("quick runs exercise both orders without claiming confidence", () => {
+  const c = compare((side) => report(result("a", side === "baseline" ? 100 : 200)), true);
+  assert.equal(c.pairCount, 2);
+  assert.equal(c.confidence, null);
+  assert.equal(c.cases[0].wallNs.verdict, "smoke");
+  assert.equal(c.cases[0].wallNs.intervalPct, null);
+});
+
+test("reject missing, mismatched, failed or malformed cases", () => {
+  assert.throws(() => compare(() => report()), /no matching/);
+  assert.throws(() => compare((side) => report(result(side, 1))), /unmatched/);
+  assert.throws(
+    () => compare(() => report({ ...result("a", 1), status: "failed" })),
+    /invalid case/,
+  );
+  assert.throws(() => compare(() => report(result("a", NaN))), /invalid wallNs/);
+});
