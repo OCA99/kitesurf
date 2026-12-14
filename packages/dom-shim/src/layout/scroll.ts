@@ -56,52 +56,46 @@ function scrollOffset(): { x: number; y: number } {
   return { x: localScrollX, y: localScrollY };
 }
 
-function resolveScrollOffsets(
-  nodeId: number,
-  layoutInfo: AuthScrollInfoSnapshot,
-): { scrollTop: number; scrollLeft: number } {
-  if (typeof layoutInfo.scrollTop === "number" && typeof layoutInfo.scrollLeft === "number") {
-    return { scrollTop: layoutInfo.scrollTop, scrollLeft: layoutInfo.scrollLeft };
-  }
-  let wasmInfo: KsScrollInfo | null = null;
-  try {
-    wasmInfo = dom.nodeScrollInfo(nodeId);
-  } catch {}
-  return {
-    scrollTop: wasmInfo?.scrollTop ?? layoutInfo.scrollTop ?? 0,
-    scrollLeft: wasmInfo?.scrollLeft ?? layoutInfo.scrollLeft ?? 0,
-  };
-}
-
 function nodeScrollInfoSafe(nodeId: number): AuthScrollInfoSnapshot | null {
   const scrollInfoCb = getScrollInfoByAuthIdCb();
+  let layoutInfo: AuthScrollInfoSnapshot | null = null;
   if (scrollInfoCb) {
     try {
-      const layoutInfo = scrollInfoCb(nodeId);
-      if (layoutInfo && typeof layoutInfo === "object") {
-        // Reuse scroll offsets from the callback instead of calling dom.nodeScrollInfo twice.
-        const { scrollTop, scrollLeft } = resolveScrollOffsets(nodeId, layoutInfo);
-        return {
-          scrollTop,
-          scrollLeft,
-          scrollWidth: layoutInfo.scrollWidth ?? 0,
-          scrollHeight: layoutInfo.scrollHeight ?? 0,
-          clientWidth: layoutInfo.clientWidth ?? 0,
-          clientHeight: layoutInfo.clientHeight ?? 0,
-          clientTop: layoutInfo.clientTop ?? 0,
-          clientLeft: layoutInfo.clientLeft ?? 0,
-          contentWidth: layoutInfo.contentWidth ?? layoutInfo.clientWidth ?? 0,
-          contentHeight: layoutInfo.contentHeight ?? layoutInfo.clientHeight ?? 0,
-          hasBox: layoutInfo.hasBox ?? false,
-          overflowsX: !!layoutInfo.overflowsX,
-          overflowsY: !!layoutInfo.overflowsY,
-          userScrollableX: !!layoutInfo.userScrollableX,
-          userScrollableY: !!layoutInfo.userScrollableY,
-          stopScrollChainX: !!layoutInfo.stopScrollChainX,
-          stopScrollChainY: !!layoutInfo.stopScrollChainY,
-        };
-      }
+      layoutInfo = scrollInfoCb(nodeId);
     } catch {}
+  }
+  if (layoutInfo && typeof layoutInfo === "object") {
+    let scrollTop = layoutInfo.scrollTop;
+    let scrollLeft = layoutInfo.scrollLeft;
+    // The callback returns the same snapshot as dom.nodeScrollInfo, so ask wasm only
+    // when it omits the offsets.
+    if (typeof scrollTop !== "number" || typeof scrollLeft !== "number") {
+      let wasmInfo: KsScrollInfo | null = null;
+      try {
+        wasmInfo = dom.nodeScrollInfo(nodeId);
+      } catch {}
+      scrollTop = wasmInfo?.scrollTop ?? layoutInfo.scrollTop ?? 0;
+      scrollLeft = wasmInfo?.scrollLeft ?? layoutInfo.scrollLeft ?? 0;
+    }
+    return {
+      scrollTop,
+      scrollLeft,
+      scrollWidth: layoutInfo.scrollWidth ?? 0,
+      scrollHeight: layoutInfo.scrollHeight ?? 0,
+      clientWidth: layoutInfo.clientWidth ?? 0,
+      clientHeight: layoutInfo.clientHeight ?? 0,
+      clientTop: layoutInfo.clientTop ?? 0,
+      clientLeft: layoutInfo.clientLeft ?? 0,
+      contentWidth: layoutInfo.contentWidth ?? layoutInfo.clientWidth ?? 0,
+      contentHeight: layoutInfo.contentHeight ?? layoutInfo.clientHeight ?? 0,
+      hasBox: layoutInfo.hasBox ?? false,
+      overflowsX: !!layoutInfo.overflowsX,
+      overflowsY: !!layoutInfo.overflowsY,
+      userScrollableX: !!layoutInfo.userScrollableX,
+      userScrollableY: !!layoutInfo.userScrollableY,
+      stopScrollChainX: !!layoutInfo.stopScrollChainX,
+      stopScrollChainY: !!layoutInfo.stopScrollChainY,
+    };
   }
   try {
     const info = dom.nodeScrollInfo(nodeId);
