@@ -379,6 +379,9 @@ the highest PageScript Wasm peak during mutation through screenshot, that
 document's post-load baseline and the growth above it. It excludes the
 engine and renderer isolates.
 
+See [Profiling the engine](docs/PROFILING.md) to adapt the workload, save
+JSON reports and compare a change against a baseline.
+
 ## Technology stack
 
 Kitesurf combines several open-source Rust projects:

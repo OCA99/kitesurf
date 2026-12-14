@@ -166,6 +166,10 @@ Use an explicit `KITESURF_PORT` or `--port` when other engines may be running, a
   uploads `:dist` and the assets unbundled (`scripts/engine-deploy.mjs`) to wrangler's account.
   `pnpm run deploy:preview` does the same with `wrangler versions upload`, which moves no traffic.
   `packages/engine/wrangler.jsonc` stays a template with no account or routes. Agents never deploy.
+- **Performance:** prefer [hotpath on workerd](docs/PROFILING.md). Before optimizing the engine,
+  adapt the fixture or CDP calls if needed and run `pnpm run profile:core` to get a baseline.
+  Repeat the same workload after the change and report the client-visible result. Use native
+  microbenchmarks to isolate costs, not to claim engine gains.
 - **Tracing:** send a `traceparent` header (or a bare trace id in it) with `pnpm dev:tracing` running.
 - **WPT:** `test:wpt` starts, health-checks and stops its own engines every `--batch-size` tests.
   It refuses to start if a port in its range is taken. `-j N` runs N engines and uses ports
