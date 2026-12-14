@@ -56,6 +56,18 @@ test("quick runs exercise both orders without claiming confidence", () => {
   assert.equal(c.cases[0].wallNs.intervalPct, null);
 });
 
+test("retained bytes stay signed and separate from the latency verdict", () => {
+  const reportFor = (liveBytesDelta) =>
+    report({ ...result("memory.detached", 40), liveBytesDelta });
+  const { cases } = compare((side) => reportFor(side === "baseline" ? -10 : 0));
+  assert.deepEqual(cases[0].liveBytesDelta, { baseline: -10, candidate: 0 });
+  assert.equal(cases[0].wallNs.verdict, "inconclusive");
+  assert.throws(
+    () => compare((side) => reportFor(side === "baseline" ? 50 : undefined)),
+    /unmatched memory/,
+  );
+});
+
 test("reject missing, mismatched, failed or malformed cases", () => {
   assert.throws(() => compare(() => report()), /no matching/);
   assert.throws(() => compare((side) => report(result(side, 1))), /unmatched/);

@@ -2,11 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { compare, printComparison } from "./compare.mjs";
+import { compare, median, printComparison } from "./compare.mjs";
 import { buildBaseline, candidateRevision } from "./revision.mjs";
 
 const fromServer = createRequire(
@@ -33,17 +33,34 @@ function run(mode, dir) {
   const flags = ["--import-path", dir];
   if (values.quick) flags.push("--quick");
   if (capture || mode === "profile") flags.push("--format=json");
-  const result = execFileSync(
+  const { status, stdout, stderr, error } = spawnSync(
     resolve(profiler),
     [workerd, mode, ...flags, mode + ".capnp", filter],
     {
       cwd: import.meta.dirname,
       env: { ...process.env, HOTPATH_OUTPUT_FORMAT: json ? "json" : "table" },
-      stdio: ["ignore", capture ? "pipe" : "inherit", "inherit"],
+      stdio: ["ignore", capture ? "pipe" : "inherit", "pipe"],
       encoding: "utf8",
     },
   );
-  return capture ? JSON.parse(result) : undefined;
+  if (error) throw error;
+  const deltas = [];
+  for (const line of stderr.trimEnd().split("\n")) {
+    const match = /^DETACHED_BYTES:(-?\d+)$/.exec(line);
+    if (match) deltas.push(Number(match[1]));
+    else if (line) console.error(line);
+  }
+  if (status !== 0) throw new Error(`workerd benchmark failed (${mode})`);
+  const report = capture ? JSON.parse(stdout) : undefined;
+  if (mode === "plain") {
+    const detached = report?.groups[0].cases.find((c) => c.name === "memory.detached");
+    if (detached && detached.wallNs.samples.length !== deltas.length)
+      throw new Error("missing detached subtree memory samples");
+    if (detached) detached.liveBytesDelta = median(deltas);
+    else if (deltas.length)
+      console.log(`memory.detached: median live byte change per batch: ${median(deltas)}`);
+  }
+  return report;
 }
 
 if (values.quick) console.error("Smoke test only: do not compare --quick timings");

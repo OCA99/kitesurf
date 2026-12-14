@@ -73,11 +73,26 @@ pnpm run bench:core layout.reflow
 pnpm --silent run bench:core 'layout.*' --json
 ```
 
-The Rust driver runs the pinned `workerd bench` twice, with the same
-[Worker cases](../scripts/hotpath/cases.mjs) and article. Omit the filter to
-run all seven: `dom.parse` (including disposal), `dom.query`, `dom.query-all`,
-`layout.initial`, `layout.read`, `layout.reflow` and `paint.record` (scene
-recording, not rasterization). Use `--quick` only to check that the cases work.
+The Rust driver runs the pinned `workerd bench` twice with the same
+[Worker cases](../scripts/hotpath/cases.mjs). Omit the filter to run all
+cases. Use `--quick` only to check that the cases work.
+
+| Filter            | Cases                                                                                                                                                  |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `dom.*`           | `dom.parse` (including disposal), `dom.query`, `dom.query-all`                                                                                         |
+| `style.*`         | `style.cascade` (selector matching), `style.inheritance` (subtree recoloring)                                                                          |
+| `layout.*`        | `layout.initial`, `layout.read` (clean geometry), `layout.reflow` (width change), `layout.grid`, `layout.flex`, `layout.text` (font size and wrapping) |
+| `paint.*`         | `paint.record` (clean scene), `paint.scroll`, `paint.dirty` (background change)                                                                        |
+| `js.*`            | `js.execution` (Boa evaluation), `js.dom-read`, `js.dom-write` (Boa calling the Wasm DOM bindings)                                                     |
+| `memory.detached` | Clone, attach, detach and explicitly drop a subtree. Check that the node count returns to baseline.                                                    |
+
+Paint cases record scenes, not pixels. The JS cases use the core's Boa
+bridge directly, not the full PageScript environment. For
+`memory.detached`, `liveBytesDelta` is the median change in live Wasm
+bytes after 32 cycles on a primed document. It includes retained allocator
+and document state, not just nodes. A positive value alone isn't a leak.
+
+For a normal run:
 
 1. **Measure** the optimized, uninstrumented core. Use workerd's wall and
    thread CPU medians for comparisons. Each sample is the mean per call in
@@ -90,7 +105,7 @@ recording, not rasterization). Use `--quick` only to check that the cases work.
    histogram can display a zero-duration percentile as 1 ns.
 
 `--json` returns both reports under `workerd` and `hotpath`. The benchmark
-times direct JS calls into Wasm, not CDP, page JavaScript or full browser
+times direct JS calls into Wasm, not CDP or full browser
 startup. Confirm user-visible improvements with `pnpm run profile:core`.
 
 ## Compare the working tree to a Git revision
