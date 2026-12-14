@@ -2260,21 +2260,7 @@ function skipLeadingMarkup(text: string): number {
 
 // The source's leading doctype, parsed like parser.ts's leadingDoctype. HTML
 // lowercases the name; XML/XHTML keeps it, because the tokenizer is case-sensitive.
-function leadingDoctypeInfo(
-  source: NavigateSource,
-  docContentType: string,
-): DocumentDoctypeInfo | null {
-  let prefix: string;
-  try {
-    prefix = new TextDecoder().decode(source.utf8.subarray(0, DOCTYPE_SCAN_BYTES));
-  } catch {
-    return null;
-  }
-  const start = skipLeadingMarkup(prefix);
-  if (prefix.slice(start, start + 9).toLowerCase() !== "<!doctype") return null;
-  const gt = prefix.indexOf(">", start + 9);
-  if (gt === -1) return null;
-  const body = prefix.slice(start + 9, gt);
+function doctypeInfoFromBody(body: string, docContentType: string): DocumentDoctypeInfo {
   const nameMatch = /^\s+([^\s]+)/.exec(body);
   const name = nameMatch?.[1] ?? "";
   const rest = nameMatch ? body.slice(nameMatch[0].length) : body;
@@ -2302,6 +2288,28 @@ function leadingDoctypeInfo(
     publicId,
     systemId,
   };
+}
+
+function leadingDoctypeInfo(
+  source: NavigateSource,
+  docContentType: string,
+): DocumentDoctypeInfo | null {
+  // The Rust scan already found and normalized a doctype past the prefix window; reuse it
+  // instead of decoding a larger prefix (which an adversarial long doctype could grow).
+  if (source.doctype && source.doctype.utf8End > DOCTYPE_SCAN_BYTES) {
+    return doctypeInfoFromBody(source.doctype.markup.slice("<!doctype".length, -1), docContentType);
+  }
+  let prefix: string;
+  try {
+    prefix = new TextDecoder().decode(source.utf8.subarray(0, DOCTYPE_SCAN_BYTES));
+  } catch {
+    return null;
+  }
+  const start = skipLeadingMarkup(prefix);
+  if (prefix.slice(start, start + 9).toLowerCase() !== "<!doctype") return null;
+  const gt = prefix.indexOf(">", start + 9);
+  if (gt === -1) return null;
+  return doctypeInfoFromBody(prefix.slice(start + 9, gt), docContentType);
 }
 
 // Transform-only (ink) damage clips each node's ink rect at the last record and now, so the old

@@ -1361,7 +1361,182 @@ pub(crate) struct DoctypeScanner {
     state: DoctypeState,
     utf8_offset: usize,
     raw: String,
+    raw_overflow: bool,
+    body: DoctypeBodyParser,
     doctype_end: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DoctypeKeyword {
+    Public,
+    System,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DoctypeBodyStage {
+    #[default]
+    BeforeName,
+    InName,
+    AfterName,
+    InKeyword,
+    BeforeFirstQuote,
+    InFirstId,
+    AfterFirstId,
+    InSecondId,
+    AfterSecondId,
+    Invalid,
+}
+
+#[derive(Default)]
+struct DoctypeBodyParser {
+    stage: DoctypeBodyStage,
+    name: String,
+    keyword_text: String,
+    keyword: Option<DoctypeKeyword>,
+    first_id: String,
+    second_id: String,
+    quote: char,
+    retained: usize,
+}
+
+fn push_bounded(retained: &mut usize, target: &mut String, ch: char) -> bool {
+    let len = ch.len_utf8();
+    if *retained + len > MAX_DOCTYPE_RAW_BYTES {
+        return false;
+    }
+    target.push(ch);
+    *retained += len;
+    true
+}
+
+impl DoctypeBodyParser {
+    fn push(&mut self, ch: char) {
+        if self.stage == DoctypeBodyStage::Invalid {
+            return;
+        }
+        match self.stage {
+            DoctypeBodyStage::BeforeName => {
+                if ch.is_whitespace() {
+                    return;
+                }
+                if push_bounded(&mut self.retained, &mut self.name, ch) {
+                    self.stage = DoctypeBodyStage::InName;
+                } else {
+                    self.stage = DoctypeBodyStage::Invalid;
+                }
+            }
+            DoctypeBodyStage::InName => {
+                if ch.is_whitespace() {
+                    self.stage = DoctypeBodyStage::AfterName;
+                } else if !push_bounded(&mut self.retained, &mut self.name, ch) {
+                    self.stage = DoctypeBodyStage::Invalid;
+                }
+            }
+            DoctypeBodyStage::AfterName => {
+                if ch.is_whitespace() {
+                    return;
+                }
+                if !push_bounded(&mut self.retained, &mut self.keyword_text, ch)
+                    || self.keyword_text.len() > 6
+                {
+                    self.stage = DoctypeBodyStage::Invalid;
+                } else {
+                    self.stage = DoctypeBodyStage::InKeyword;
+                }
+            }
+            DoctypeBodyStage::InKeyword => {
+                if ch.is_whitespace() {
+                    self.keyword = match self.keyword_text.to_ascii_uppercase().as_str() {
+                        "PUBLIC" => Some(DoctypeKeyword::Public),
+                        "SYSTEM" => Some(DoctypeKeyword::System),
+                        _ => None,
+                    };
+                    self.stage = if self.keyword.is_some() {
+                        DoctypeBodyStage::BeforeFirstQuote
+                    } else {
+                        DoctypeBodyStage::Invalid
+                    };
+                } else if !push_bounded(&mut self.retained, &mut self.keyword_text, ch)
+                    || self.keyword_text.len() > 6
+                {
+                    self.stage = DoctypeBodyStage::Invalid;
+                }
+            }
+            DoctypeBodyStage::BeforeFirstQuote => {
+                if ch.is_whitespace() {
+                    return;
+                }
+                if ch == '"' || ch == '\'' {
+                    self.quote = ch;
+                    self.stage = DoctypeBodyStage::InFirstId;
+                } else {
+                    self.stage = DoctypeBodyStage::Invalid;
+                }
+            }
+            DoctypeBodyStage::InFirstId => {
+                if ch == self.quote {
+                    self.stage = DoctypeBodyStage::AfterFirstId;
+                } else if !push_bounded(&mut self.retained, &mut self.first_id, ch) {
+                    self.stage = DoctypeBodyStage::Invalid;
+                }
+            }
+            DoctypeBodyStage::AfterFirstId => {
+                if ch.is_whitespace() {
+                    return;
+                }
+                if ch == '"' || ch == '\'' {
+                    self.quote = ch;
+                    self.stage = DoctypeBodyStage::InSecondId;
+                } else {
+                    self.stage = DoctypeBodyStage::Invalid;
+                }
+            }
+            DoctypeBodyStage::InSecondId => {
+                if ch == self.quote {
+                    self.stage = DoctypeBodyStage::AfterSecondId;
+                } else if !push_bounded(&mut self.retained, &mut self.second_id, ch) {
+                    self.stage = DoctypeBodyStage::Invalid;
+                }
+            }
+            DoctypeBodyStage::AfterSecondId => {
+                if !ch.is_whitespace() {
+                    self.stage = DoctypeBodyStage::Invalid;
+                }
+            }
+            DoctypeBodyStage::Invalid => {}
+        }
+    }
+
+    fn finish(self) -> Option<String> {
+        let name = self.name.to_ascii_lowercase();
+        match self.stage {
+            DoctypeBodyStage::InName | DoctypeBodyStage::AfterName
+                if !name.is_empty() && self.keyword.is_none() =>
+            {
+                Some(format!("<!DOCTYPE {name}>"))
+            }
+            DoctypeBodyStage::AfterFirstId => {
+                let keyword = self.keyword?;
+                let first = quote_id(&self.first_id);
+                match keyword {
+                    DoctypeKeyword::Public => Some(format!("<!DOCTYPE {name} PUBLIC {first}>")),
+                    DoctypeKeyword::System => Some(format!("<!DOCTYPE {name} SYSTEM {first}>")),
+                }
+            }
+            DoctypeBodyStage::AfterSecondId => {
+                let keyword = self.keyword?;
+                let first = quote_id(&self.first_id);
+                let second = quote_id(&self.second_id);
+                match keyword {
+                    DoctypeKeyword::Public => {
+                        Some(format!("<!DOCTYPE {name} PUBLIC {first} {second}>"))
+                    }
+                    DoctypeKeyword::System => Some(format!("<!DOCTYPE {name} SYSTEM {first}>")),
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1383,6 +1558,19 @@ impl DoctypeScanner {
     #[inline]
     pub(crate) fn is_done(&self) -> bool {
         self.state == DoctypeState::Done
+    }
+
+    fn push_raw(&mut self, ch: char) {
+        if self.raw_overflow {
+            return;
+        }
+        if self.raw.len() + ch.len_utf8() > MAX_DOCTYPE_RAW_BYTES {
+            self.raw.clear();
+            self.raw.shrink_to_fit();
+            self.raw_overflow = true;
+            return;
+        }
+        self.raw.push(ch);
     }
 
     pub(crate) fn push(&mut self, chunk: &str) {
@@ -1478,17 +1666,13 @@ impl DoctypeScanner {
             }
             DoctypeState::DoctypeKeyword(idx) => self.step_keyword(idx, ch),
             DoctypeState::DoctypeBody => {
-                if self.raw.len() + ch.len_utf8() > MAX_DOCTYPE_RAW_BYTES {
-                    self.raw.clear();
-                    self.raw.shrink_to_fit();
-                    self.state = DoctypeState::Done;
-                    return;
-                }
-                self.raw.push(ch);
+                self.push_raw(ch);
                 if ch == '>' {
                     self.doctype_end = Some(self.utf8_offset);
                     self.state = DoctypeState::Done;
+                    return;
                 }
+                self.body.push(ch);
             }
             DoctypeState::Done => {}
         }
@@ -1511,21 +1695,24 @@ impl DoctypeScanner {
             self.state = DoctypeState::Done;
             return;
         }
-        self.raw.push(ch);
+        self.push_raw(ch);
         if ch == '>' {
             self.doctype_end = Some(self.utf8_offset);
             self.state = DoctypeState::Done;
         } else {
+            self.body.push(ch);
             self.state = DoctypeState::DoctypeBody;
         }
     }
 
     pub(crate) fn finish(self) -> Option<SourceDoctype> {
         let utf8_end = self.doctype_end?;
-        Some(SourceDoctype {
-            markup: normalize_doctype(&self.raw),
-            utf8_end,
-        })
+        let markup = match self.body.finish() {
+            Some(markup) => markup,
+            None if !self.raw_overflow => normalize_doctype(&self.raw),
+            None => return None,
+        };
+        Some(SourceDoctype { markup, utf8_end })
     }
 }
 

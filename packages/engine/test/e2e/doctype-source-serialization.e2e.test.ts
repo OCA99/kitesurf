@@ -54,6 +54,29 @@ test("a source doctype stays out of page and default HTML but returns with inclu
   expect(withDoctype).toBe(`<!DOCTYPE html>${plain}`);
 }, 60_000);
 
+test("a doctype longer than the scan buffer keeps its node and serialization", async ({
+  page,
+  cdpSession,
+}) => {
+  await setContent(page, `<!doctype html${" ".repeat(4096)}>${BODY_MARKUP}`, {
+    waitUntil: "load",
+  });
+  expect(await readJsonReport(cdpSession, "globalThis.__doctypeReport")).toEqual({
+    children: 3,
+    firstType: 10,
+    secondData: "before",
+    doctype: "html",
+  });
+
+  const nodeId = await documentNodeId(cdpSession);
+  const plain = await outerHtmlOf(cdpSession, nodeId);
+  const withDoctype = await outerHtmlOf(cdpSession, nodeId, { includeDoctype: true });
+
+  expect(plain).toMatch(/^<!--before--><html><head><title>t<\/title><\/head>/);
+  expect(plain).not.toContain("__kitesurf_doctype");
+  expect(withDoctype).toBe(`<!DOCTYPE html>${plain}`);
+}, 60_000);
+
 // The page gets its source as UTF-8, so the doctype marker goes at a byte offset: multibyte
 // characters before the doctype must not shift it.
 test("a doctype after a non-ASCII comment keeps its place", async ({ page, cdpSession }) => {

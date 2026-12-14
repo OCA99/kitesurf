@@ -1432,6 +1432,30 @@ fn doc_scanner_push_split_keeps_emoji_before_orphan_continuation_byte() {
 }
 
 #[test]
+fn source_scan_keeps_valid_doctype_past_the_raw_buffer_limit() {
+    let html = format!("<!doctype html{}><p>ok</p>", " ".repeat(4096));
+    let whole = scan_value(&html);
+    assert_eq!(whole["source"]["doctype"]["markup"], "<!DOCTYPE html>");
+    assert_eq!(whole["source"]["doctype"]["utf8End"], 4111);
+    for chunk in [1usize, 17, 512, html.len()] {
+        assert_eq!(
+            scan_in_chunks(&html, chunk),
+            whole,
+            "chunk={chunk} for long doctype"
+        );
+    }
+
+    let public = format!(
+        "<!doctype html PUBLIC \"-//W3C//DTD HTML 4.01//EN\"{}>",
+        " ".repeat(4096)
+    );
+    assert_eq!(
+        scan_value(&public)["source"]["doctype"]["markup"],
+        r#"<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN">"#
+    );
+}
+
+#[test]
 fn integration_point_close_does_not_desync_foreign_scope() {
     for html in [
         "<svg><desc></svg></desc><textarea><script>alert(1)</script></textarea>",
