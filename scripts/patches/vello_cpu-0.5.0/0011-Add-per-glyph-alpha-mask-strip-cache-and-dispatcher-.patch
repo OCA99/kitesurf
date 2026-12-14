@@ -1,27 +1,30 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: bpereira <bpereira@cloudflare.com>
-Date: Sun, 13 Dec 2026 14:49:51 +0000
-Subject: [PATCH] Add lightweight per-glyph alpha-mask strip cache
+Date: Mon, 14 Dec 2026 05:52:17 +0000
+Subject: [PATCH] Add per-glyph alpha-mask strip cache and dispatcher scratch
+ reuse
 
 ---
- src/dispatch/mod.rs             |  16 +
- src/dispatch/single_threaded.rs |  29 ++
- src/glyph_mask_cache.rs         | 847 ++++++++++++++++++++++++++++++++
+ src/dispatch/mod.rs             |  17 +
+ src/dispatch/single_threaded.rs | 162 ++++++-
+ src/glyph_mask_cache.rs         | 807 ++++++++++++++++++++++++++++++++
  src/lib.rs                      |   2 +
  src/render.rs                   |  40 +-
- 5 files changed, 930 insertions(+), 4 deletions(-)
+ 5 files changed, 1001 insertions(+), 27 deletions(-)
  create mode 100644 src/glyph_mask_cache.rs
 
 diff --git a/src/dispatch/mod.rs b/src/dispatch/mod.rs
-index d1a33ae..7fc9bdf 100644
+index d1a33ae..80169dc 100644
 --- a/src/dispatch/mod.rs
 +++ b/src/dispatch/mod.rs
-@@ -45,6 +45,22 @@ pub(crate) trait Dispatcher: Debug + Send {
+@@ -45,6 +45,23 @@ pub(crate) trait Dispatcher: Debug + Send {
          blend_mode: BlendMode,
          mask: Option<Mask>,
      );
 +    /// Fill a pre-rasterized column-major alpha mask (3 zero pad bytes top & bottom per column).
-+    /// Returns `false` if this dispatcher does not support the fast path.
++    ///
++    /// Only `SingleThreadedDispatcher` implements this; the mask cache gates on
++    /// `num_threads == 0`, so the default no-op below is never reached.
 +    #[expect(clippy::too_many_arguments, reason = "matches fill_rect_fast signature")]
 +    fn fill_alpha_mask(
 +        &mut self,
@@ -33,17 +36,238 @@ index d1a33ae..7fc9bdf 100644
 +        _paint: Paint,
 +        _blend_mode: BlendMode,
 +        _mask: Option<Mask>,
-+    ) -> bool {
-+        false
++    ) {
 +    }
      fn push_clip_path(
          &mut self,
          path: &BezPath,
 diff --git a/src/dispatch/single_threaded.rs b/src/dispatch/single_threaded.rs
-index 5f3358d..545e849 100644
+index 5f3358d..e4c9d22 100644
 --- a/src/dispatch/single_threaded.rs
 +++ b/src/dispatch/single_threaded.rs
-@@ -705,6 +705,35 @@ impl Dispatcher for SingleThreadedDispatcher {
+@@ -6,7 +6,9 @@ use crate::coarse::CommandBucketer;
+ use crate::coarse::depth::DepthBuffer;
+ use crate::dispatch::Dispatcher;
+ use crate::filter::context::FilterContext;
+-use crate::fine::{Fine, FineKernel, FineRenderParams, FineResources, rasterize_region};
++use crate::fine::{
++    Fine, FineKernel, FineRenderParams, FineResources, FineScratch, Numeric, rasterize_regions_with,
++};
+ use crate::kurbo::{Affine, BezPath, Rect, Stroke};
+ use crate::peniko::{BlendMode, Fill};
+ use crate::record::RecordedFill;
+@@ -52,11 +54,71 @@ impl EffectLayerBudget {
+     }
+ }
+
++/// Buffers reused across every target rasterized by this dispatcher.
++///
++/// Rasterizing a target needs a fine rasterizer scratch and a depth buffer;
++/// both are kept here so `bucket_and_rasterize` stops reallocating them.
++#[derive(Debug)]
++pub(crate) struct DispatcherScratch {
++    /// Depth buffer for the current target, resized on demand.
++    depth: DepthBuffer,
++    /// Reusable fine rasterizer scratch for the u8 pipeline.
++    fine_u8: Option<FineScratch<u8>>,
++    /// Reusable fine rasterizer scratch for the f32 pipeline.
++    #[cfg(feature = "f32_pipeline")]
++    fine_f32: Option<FineScratch<f32>>,
++}
++
++impl DispatcherScratch {
++    fn new() -> Self {
++        Self {
++            depth: DepthBuffer::new(0),
++            fine_u8: None,
++            #[cfg(feature = "f32_pipeline")]
++            fine_f32: None,
++        }
++    }
++}
++
++/// Selects the [`DispatcherScratch`] slot for a kernel's numeric type.
++///
++/// `bucket_and_rasterize` is generic over the kernel, so the slot has to be
++/// chosen from `F::Numeric`. Doing that here keeps the choice in safe code.
++pub(crate) trait FineScratchSlot: Numeric + Sized {
++    /// Takes the slot, leaving it empty while a target is rasterized.
++    fn take_scratch(scratch: &mut DispatcherScratch) -> Option<FineScratch<Self>>;
++    /// Stores the scratch for the next target.
++    fn put_scratch(scratch: &mut DispatcherScratch, fine: FineScratch<Self>);
++}
++
++impl FineScratchSlot for u8 {
++    fn take_scratch(scratch: &mut DispatcherScratch) -> Option<FineScratch<Self>> {
++        scratch.fine_u8.take()
++    }
++
++    fn put_scratch(scratch: &mut DispatcherScratch, fine: FineScratch<Self>) {
++        scratch.fine_u8 = Some(fine);
++    }
++}
++
++#[cfg(feature = "f32_pipeline")]
++impl FineScratchSlot for f32 {
++    fn take_scratch(scratch: &mut DispatcherScratch) -> Option<FineScratch<Self>> {
++        scratch.fine_f32.take()
++    }
++
++    fn put_scratch(scratch: &mut DispatcherScratch, fine: FineScratch<Self>) {
++        scratch.fine_f32 = Some(fine);
++    }
++}
++
+ /// Single-threaded implementation of the rendering dispatcher.
+ #[derive(Debug)]
+ pub(crate) struct SingleThreadedDispatcher {
+     /// Reusable coarse bucketer that converts recorded commands into per-row render commands.
+     bucketer: RefCell<CommandBucketer>,
++    /// Reusable fine rasterizer and depth buffers.
++    scratch: RefCell<DispatcherScratch>,
+     /// Viewport state.
+     viewport: ViewportState,
+     /// Recorder for root and filter-layer command streams, plus layer metadata.
+@@ -77,6 +139,7 @@ impl SingleThreadedDispatcher {
+     pub(crate) fn new(width: u16, height: u16, level: Level) -> Self {
+         Self {
+             bucketer: RefCell::new(CommandBucketer::from_wh(width, height)),
++            scratch: RefCell::new(DispatcherScratch::new()),
+             viewport: ViewportState::new(width, height, level),
+             recorder: CommandRecorder::new(width, height),
+             strip_storage: StripStorage::new(GenerationMode::Append),
+@@ -133,7 +196,9 @@ impl SingleThreadedDispatcher {
+         settings: RasterizerSettings,
+         encoded_paints: &[EncodedPaint],
+         image_resolver: &dyn ImageResolver,
+-    ) {
++    ) where
++        F::Numeric: FineScratchSlot,
++    {
+         // vello_cpu 0.4 replaced the 0.3 `source_y` setting with a destination
+         // `offset`; the band's source row is the scene origin shifted into the
+         // target, i.e. `-offset.y`.
+@@ -202,7 +267,9 @@ impl SingleThreadedDispatcher {
+         encoded_paints: &[EncodedPaint],
+         image_resolver: &dyn ImageResolver,
+         stop_at_layer: Option<u32>,
+-    ) {
++    ) where
++        F::Numeric: FineScratchSlot,
++    {
+         let mut bucketer = self.bucketer.borrow_mut();
+         bucketer.reset(viewport);
+         bucketer.bucket_commands(
+@@ -228,7 +295,7 @@ impl SingleThreadedDispatcher {
+             params.target_offset,
+             bucketer.rows().len(),
+         );
+-        Self::rasterize_target::<S, F>(
++        self.rasterize_target::<S, F>(
+             simd,
+             &bucketer,
+             resources,
+@@ -239,27 +306,39 @@ impl SingleThreadedDispatcher {
+     }
+
+     fn rasterize_target<S: Simd, F: FineKernel<S>>(
++        &self,
+         simd: S,
+         bucketer: &CommandBucketer,
+         resources: FineResources<'_>,
+         regions: &mut Regions<'_>,
+         target_init: TargetInit<PremulColor>,
+         root_is_blend_target: bool,
+-    ) {
+-        // TODO: Reuse fine and depth buffer across targets?
+-        let mut fine = Fine::<S, F>::new(simd, bucketer.width());
+-        let mut depth = DepthBuffer::new(bucketer.width());
+-        regions.update(|region| {
+-            rasterize_region::<S, F>(
+-                &mut fine,
+-                &mut depth,
+-                region,
+-                bucketer,
+-                resources,
+-                target_init,
+-                root_is_blend_target,
+-            );
+-        });
++    ) where
++        F::Numeric: FineScratchSlot,
++    {
++        let width = bucketer.width();
++        let mut scratch = self.scratch.borrow_mut();
++        scratch.depth.resize(width);
++
++        // The slot is empty while the target is rasterized, so a panic inside
++        // `rasterize_regions_with` leaves it empty and the next target starts
++        // from a freshly allocated scratch instead of a partial one.
++        let mut fine = match F::Numeric::take_scratch(&mut scratch) {
++            Some(fine_scratch) => Fine::<S, F>::from_scratch(simd, width, fine_scratch),
++            None => Fine::<S, F>::new(simd, width),
++        };
++
++        rasterize_regions_with(
++            &mut fine,
++            &mut scratch.depth,
++            regions,
++            bucketer,
++            resources,
++            target_init,
++            root_is_blend_target,
++        );
++
++        F::Numeric::put_scratch(&mut scratch, fine.into_scratch());
+     }
+
+     fn record_fill(
+@@ -335,7 +414,10 @@ impl SingleThreadedDispatcher {
+         target_init: TargetInit<PremulColor>,
+         encoded_paints: &[EncodedPaint],
+         image_resolver: &dyn ImageResolver,
+-    ) -> FilterContext {
++    ) -> FilterContext
++    where
++        F::Numeric: FineScratchSlot,
++    {
+         // TODO: Reuse across frames so that pixmaps can be reused.
+         let mut filter_ctx = FilterContext::new(self.recorder.layers.len());
+         // We record filter layers upon "push", so nested filter layers get added after their
+@@ -442,7 +524,9 @@ impl SingleThreadedDispatcher {
+         target_init: TargetInit<PremulColor>,
+         encoded_paints: &[EncodedPaint],
+         image_resolver: &dyn ImageResolver,
+-    ) {
++    ) where
++        F::Numeric: FineScratchSlot,
++    {
+         for node in nodes {
+             let Some(id) = node.layer else { continue };
+             let layer = &self.recorder.layers[id as usize];
+@@ -485,7 +569,9 @@ impl SingleThreadedDispatcher {
+         target_init: TargetInit<PremulColor>,
+         encoded_paints: &[EncodedPaint],
+         image_resolver: &dyn ImageResolver,
+-    ) {
++    ) where
++        F::Numeric: FineScratchSlot,
++    {
+         // Backdrop filters nested inside a filter layer were rasterized with it. The
+         // remaining ones sample the document root, after every filter layer, in paint
+         // order so that each sees the backdrop filters painted before it.
+@@ -513,7 +599,9 @@ impl SingleThreadedDispatcher {
+         target_init: TargetInit<PremulColor>,
+         encoded_paints: &[EncodedPaint],
+         image_resolver: &dyn ImageResolver,
+-    ) {
++    ) where
++        F::Numeric: FineScratchSlot,
++    {
+         if filter_ctx.has_layer(id as usize) {
+             return;
+         }
+@@ -705,6 +793,34 @@ impl Dispatcher for SingleThreadedDispatcher {
          self.record_fill(strip_start, paint, blend_mode, mask);
      }
 
@@ -57,7 +281,7 @@ index 5f3358d..545e849 100644
 +        paint: Paint,
 +        blend_mode: BlendMode,
 +        mask: Option<Mask>,
-+    ) -> bool {
++    ) {
 +        let strip_start = self.strip_storage.strips.len();
 +        let strip_storage = &mut self.strip_storage;
 +        self.viewport
@@ -73,7 +297,6 @@ index 5f3358d..545e849 100644
 +                );
 +            });
 +        self.record_fill(strip_start, paint, blend_mode, mask);
-+        true
 +    }
 +
      fn push_layer(
@@ -81,10 +304,10 @@ index 5f3358d..545e849 100644
          clip_path: Option<&BezPath>,
 diff --git a/src/glyph_mask_cache.rs b/src/glyph_mask_cache.rs
 new file mode 100644
-index 0000000..4f881f7
+index 0000000..45dc0cf
 --- /dev/null
 +++ b/src/glyph_mask_cache.rs
-@@ -0,0 +1,847 @@
+@@ -0,0 +1,807 @@
 +// Copyright 2026 Cloudflare, Inc.
 +// SPDX-License-Identifier: Apache-2.0 OR MIT
 +
@@ -169,8 +392,8 @@ index 0000000..4f881f7
 +    scratch_gen: Option<StripGenerator>,
 +    scratch_storage: StripStorage,
 +    scratch_grid: Vec<u8>,
-+    miss_glyphs: Vec<Glyph>,
-+    miss_meta: Vec<(GlyphMaskKey, i32, i32)>,
++    /// Unique cache misses for the current run: glyph, key, `ix`, `iy`.
++    miss_glyphs: Vec<(Glyph, GlyphMaskKey, i32, i32)>,
 +    miss_seen: HashSet<GlyphMaskKey>,
 +    miss_results: Vec<Option<CachedGlyphEntry>>,
 +}
@@ -184,7 +407,6 @@ index 0000000..4f881f7
 +            scratch_storage: StripStorage::default(),
 +            scratch_grid: Vec::new(),
 +            miss_glyphs: Vec::new(),
-+            miss_meta: Vec::new(),
 +            miss_seen: HashSet::new(),
 +            miss_results: Vec::new(),
 +        }
@@ -198,7 +420,6 @@ index 0000000..4f881f7
 +            self.arena.clear();
 +            if self.miss_glyphs.capacity() > 4096 {
 +                self.miss_glyphs.shrink_to(1024);
-+                self.miss_meta.shrink_to(1024);
 +                self.miss_seen.shrink_to(1024);
 +                self.miss_results.shrink_to(1024);
 +            }
@@ -215,7 +436,7 @@ index 0000000..4f881f7
 +/// `glifo` consumes each missed glyph.
 +#[derive(Clone)]
 +struct IndexedGlyphIter<'a> {
-+    glyphs: &'a [Glyph],
++    glyphs: &'a [(Glyph, GlyphMaskKey, i32, i32)],
 +    next_idx: usize,
 +    current: &'a Cell<usize>,
 +}
@@ -225,7 +446,7 @@ index 0000000..4f881f7
 +
 +    #[inline]
 +    fn next(&mut self) -> Option<Self::Item> {
-+        let g = *self.glyphs.get(self.next_idx)?;
++        let g = self.glyphs.get(self.next_idx)?.0;
 +        self.current.set(self.next_idx);
 +        self.next_idx += 1;
 +        Some(g)
@@ -274,7 +495,7 @@ index 0000000..4f881f7
 +
 +struct GlyphCaptureSink<'a> {
 +    current: &'a Cell<usize>,
-+    miss_meta: &'a [(GlyphMaskKey, i32, i32)],
++    miss: &'a [(Glyph, GlyphMaskKey, i32, i32)],
 +    results: &'a mut [Option<CachedGlyphEntry>],
 +    arena: &'a mut Vec<u8>,
 +    fill_rule: Fill,
@@ -323,7 +544,7 @@ index 0000000..4f881f7
 +        }
 +        self.fill_count = 1;
 +        let idx = self.current.get();
-+        let (_, ix, iy) = self.miss_meta[idx];
++        let (_, _, ix, iy) = self.miss[idx];
 +        let entry = rasterize_glyph_mask(
 +            path,
 +            self.cur_transform,
@@ -609,6 +830,16 @@ index 0000000..4f881f7
 +    })
 +}
 +
++/// Glyph run parameters shared by the mask-cache path and the `glifo` fallback.
++struct GlyphRunCfg<'a> {
++    font: &'a FontData,
++    font_size: f32,
++    hint: bool,
++    normalized_coords: &'a [NormalizedCoord],
++    embolden: FontEmbolden,
++    glyph_transform: Option<Affine>,
++}
++
 +/// Fill a glyph run using the per-glyph alpha-mask cache when eligible, falling
 +/// back seamlessly to `glifo` for complex/non-axis-aligned/emoji/edge glyphs.
 +#[expect(clippy::too_many_arguments, reason = "mirrors glyph run parameters")]
@@ -626,6 +857,14 @@ index 0000000..4f881f7
 +where
 +    Glyphs: Iterator<Item = Glyph> + Clone,
 +{
++    let cfg = GlyphRunCfg {
++        font,
++        font_size,
++        hint,
++        normalized_coords,
++        embolden,
++        glyph_transform,
++    };
 +    let transform = ctx.transforms().scene_transform();
 +    let [a, b, c, d, e, f] = transform.as_coeffs();
 +    let ppem = font_size * a as f32;
@@ -648,17 +887,7 @@ index 0000000..4f881f7
 +        && normalized_coords.len() <= 4;
 +
 +    if !can_use_cache {
-+        return fallback_run(
-+            ctx,
-+            resources,
-+            font,
-+            font_size,
-+            hint,
-+            normalized_coords,
-+            embolden,
-+            glyph_transform,
-+            glyphs,
-+        );
++        return fallback_run(ctx, resources, &cfg, glyphs);
 +    }
 +
 +    let Some(paint) = ctx.encode_current_paint() else {
@@ -723,17 +952,7 @@ index 0000000..4f881f7
 +    let mut populated_misses = false;
 +    while let Some(glyph) = iter.next() {
 +        let Some((key, ix, iy)) = make_key(glyph) else {
-+            let _ = fallback_run(
-+                ctx,
-+                resources,
-+                font,
-+                font_size,
-+                hint,
-+                normalized_coords,
-+                embolden,
-+                glyph_transform,
-+                core::iter::once(glyph),
-+            );
++            let _ = fallback_run(ctx, resources, &cfg, core::iter::once(glyph));
 +            continue;
 +        };
 +
@@ -742,10 +961,7 @@ index 0000000..4f881f7
 +            populate_misses(
 +                ctx,
 +                resources,
-+                font,
-+                font_size,
-+                hint,
-+                normalized_coords,
++                &cfg,
 +                transform,
 +                glyph,
 +                iter.clone(),
@@ -769,7 +985,7 @@ index 0000000..4f881f7
 +                    let start = m.arena_offset as usize;
 +                    let cols_padded =
 +                        &resources.glyph_mask_cache.arena[start..start + m.arena_len as usize];
-+                    let ok = ctx.dispatcher.fill_alpha_mask(
++                    ctx.dispatcher.fill_alpha_mask(
 +                        dst_x as u16,
 +                        dst_y as u16,
 +                        m.width,
@@ -779,35 +995,13 @@ index 0000000..4f881f7
 +                        blend_mode,
 +                        mask_opt.clone(),
 +                    );
-+                    if ok {
-+                        continue;
-+                    }
++                    continue;
 +                }
 +                // Straddles viewport edge: render exact single glyph via glifo.
-+                let _ = fallback_run(
-+                    ctx,
-+                    resources,
-+                    font,
-+                    font_size,
-+                    hint,
-+                    normalized_coords,
-+                    embolden,
-+                    glyph_transform,
-+                    core::iter::once(glyph),
-+                );
++                let _ = fallback_run(ctx, resources, &cfg, core::iter::once(glyph));
 +            }
 +            Some(CachedGlyphEntry::Uncacheable) | None => {
-+                let _ = fallback_run(
-+                    ctx,
-+                    resources,
-+                    font,
-+                    font_size,
-+                    hint,
-+                    normalized_coords,
-+                    embolden,
-+                    glyph_transform,
-+                    core::iter::once(glyph),
-+                );
++                let _ = fallback_run(ctx, resources, &cfg, core::iter::once(glyph));
 +            }
 +        }
 +    }
@@ -822,10 +1016,7 @@ index 0000000..4f881f7
 +fn populate_misses<Glyphs, F>(
 +    ctx: &RenderContext,
 +    resources: &mut crate::Resources,
-+    font: &FontData,
-+    font_size: f32,
-+    hint: bool,
-+    normalized_coords: &[NormalizedCoord],
++    cfg: &GlyphRunCfg<'_>,
 +    transform: Affine,
 +    first_glyph: Glyph,
 +    rest_glyphs: Glyphs,
@@ -837,7 +1028,6 @@ index 0000000..4f881f7
 +    let cache = &mut resources.glyph_mask_cache;
 +    cache.maybe_evict();
 +    cache.miss_glyphs.clear();
-+    cache.miss_meta.clear();
 +    cache.miss_seen.clear();
 +
 +    // Collect unique missing glyphs across this run.
@@ -846,8 +1036,7 @@ index 0000000..4f881f7
 +            && !cache.entries.contains_key(&key)
 +            && cache.miss_seen.insert(key)
 +        {
-+            cache.miss_glyphs.push(g);
-+            cache.miss_meta.push((key, ix, iy));
++            cache.miss_glyphs.push((g, key, ix, iy));
 +        }
 +    }
 +    if cache.miss_glyphs.is_empty() {
@@ -864,7 +1053,7 @@ index 0000000..4f881f7
 +    {
 +        let mut sink = GlyphCaptureSink {
 +            current: &current,
-+            miss_meta: &cache.miss_meta,
++            miss: &cache.miss_glyphs,
 +            results: &mut cache.miss_results,
 +            arena: &mut cache.arena,
 +            fill_rule: ctx.state.fill_rule,
@@ -890,46 +1079,40 @@ index 0000000..4f881f7
 +            sink: &mut sink,
 +        };
 +        let _ = GlyphRunBuilder::new(
-+            font.clone(),
++            cfg.font.clone(),
 +            transform,
 +            *ctx.transforms().paint_transform(),
 +            backend,
 +        )
-+        .font_size(font_size)
-+        .hint(hint)
-+        .normalized_coords(normalized_coords)
++        .font_size(cfg.font_size)
++        .hint(cfg.hint)
++        .normalized_coords(cfg.normalized_coords)
 +        .fill_glyphs(iter);
 +    }
 +
 +    for (idx, res) in cache.miss_results.iter().copied().enumerate() {
-+        let (key, _, _) = cache.miss_meta[idx];
++        let (_, key, _, _) = cache.miss_glyphs[idx];
 +        let entry = res.unwrap_or(CachedGlyphEntry::Empty);
 +        cache.entries.insert(key, entry);
 +    }
 +}
 +
-+#[expect(clippy::too_many_arguments, reason = "forwards all glyph run fields")]
 +fn fallback_run<Glyphs>(
 +    ctx: &mut RenderContext,
 +    resources: &mut crate::Resources,
-+    font: &FontData,
-+    font_size: f32,
-+    hint: bool,
-+    normalized_coords: &[NormalizedCoord],
-+    embolden: FontEmbolden,
-+    glyph_transform: Option<Affine>,
++    cfg: &GlyphRunCfg<'_>,
 +    glyphs: Glyphs,
 +) -> Result<(), GlyphRenderError>
 +where
 +    Glyphs: Iterator<Item = Glyph> + Clone,
 +{
-+    ctx.glyph_run(resources, font)
++    ctx.glyph_run(resources, cfg.font)
 +        .atlas_cache(false)
-+        .font_size(font_size)
-+        .hint(hint)
-+        .normalized_coords(normalized_coords)
-+        .font_embolden(embolden)
-+        .glyph_transform(glyph_transform.unwrap_or_default())
++        .font_size(cfg.font_size)
++        .hint(cfg.hint)
++        .normalized_coords(cfg.normalized_coords)
++        .font_embolden(cfg.embolden)
++        .glyph_transform(cfg.glyph_transform.unwrap_or_default())
 +        .fill_glyphs(glyphs)
 +}
 diff --git a/src/lib.rs b/src/lib.rs
