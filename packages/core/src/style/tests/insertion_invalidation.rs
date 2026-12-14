@@ -352,6 +352,65 @@ fn moving_the_subject_away_unmatches_a_next_sibling_has() {
     assert_eq!(color(&dom, a), GREEN);
 }
 
+#[test]
+fn appending_text_to_a_child_flips_a_dir_auto_ancestor_after_layout() {
+    let dom = styled("", r#"<div id=p dir=auto><span id=s></span></div>"#);
+    let (p, s) = (id(&dom, "#p"), id(&dom, "#s"));
+    assert_eq!(
+        dom.computed_style_value(p, "direction").as_deref(),
+        Some("ltr"),
+        "precondition: no content yet"
+    );
+
+    let text = dom.create_text_node("\u{05d0}");
+    assert!(dom.append_child_node(s, text));
+    dom.resolve_layout();
+
+    assert_eq!(
+        dom.computed_style_value(p, "direction").as_deref(),
+        Some("rtl"),
+        "dir=auto ancestor kept the direction it computed before the text arrived"
+    );
+}
+
+#[test]
+fn appending_a_sibling_after_layout_updates_tree_counting_keyframes() {
+    let dom = styled(
+        "@keyframes k { from, to { font-size: calc(10px * sibling-count()); \
+         width: calc(10px * sibling-count()); margin-left: calc(10px * sibling-count()) } } \
+         #a { animation: k 100s linear paused }",
+        r#"<div id=p><span id=a>a</span></div>"#,
+    );
+    let (p, a) = (id(&dom, "#p"), id(&dom, "#a"));
+    for (property, expected) in [
+        ("font-size", "10px"),
+        ("width", "10px"),
+        ("margin-left", "10px"),
+    ] {
+        assert_eq!(
+            dom.computed_style_value(a, property).as_deref(),
+            Some(expected),
+            "precondition: {property}"
+        );
+    }
+
+    let sibling = dom.create_element("span");
+    assert!(dom.append_child_node(p, sibling));
+    dom.resolve_layout();
+
+    for (property, expected) in [
+        ("font-size", "20px"),
+        ("width", "20px"),
+        ("margin-left", "20px"),
+    ] {
+        assert_eq!(
+            dom.computed_style_value(a, property).as_deref(),
+            Some(expected),
+            "keyframe {property} kept the sibling-count it cached before the insert"
+        );
+    }
+}
+
 /// `dir=auto` takes its direction from the descendants' text, which no selector flag covers.
 #[test]
 fn appending_right_to_left_text_flips_a_dir_auto_element() {
