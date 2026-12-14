@@ -18,6 +18,9 @@ const ENGINE_RULES = [
   { type: "Data", include: ["**/*.woff2", "**/*.bin"] },
 ];
 
+/** @typedef {{dist: string, port: number, assets?: string, vars?: Record<string, string>} & Pick<
+ * import("miniflare").V4SharedOptions, "host"|"inspectorPort"|"handleStructuredLogs">} Options */
+
 function distModules(root, entry, compiledRules) {
   const modules = [{ type: "ESModule", path: resolve(root, entry) }];
   const walk = (dir) => {
@@ -39,12 +42,10 @@ function distModules(root, entry, compiledRules) {
   return modules;
 }
 
-/** Starts the engine in `dist`; `assets` replaces its assets directory, `vars` its bindings.
- * @param {{dist: string, port: number, host?: string, assets?: string,
- *   inspectorPort?: number, vars?: Record<string, string>}} options
+/** @param {Options} options Set port to 0 to let workerd choose a free port.
  * @returns {Promise<{miniflare: Miniflare, url: URL}>} */
 export async function startEngine(options) {
-  if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535) {
+  if (!Number.isInteger(options.port) || options.port < 0 || options.port > 65535) {
     throw new Error(`the engine needs a valid port, got ${options.port}`);
   }
   const workerOptions = JSON.parse(readFileSync(resolve(options.dist, OPTIONS_FILE), "utf8"));
@@ -73,6 +74,7 @@ export async function startEngine(options) {
       host: options.host ?? "127.0.0.1",
       port: options.port,
       inspectorPort: options.inspectorPort,
+      handleStructuredLogs: options.handleStructuredLogs,
       cf: false,
       workers: [engine],
     }),

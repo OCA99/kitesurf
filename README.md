@@ -361,6 +361,24 @@ the source tree, where `wrangler dev` reads them. Other targets run directly,
 for example `bazel test //tests/e2e:gate` for the full e2e suite. Another Bazel
 workspace can depend on this repository as a module.
 
+### Profile the engine on workerd
+
+```bash
+pnpm run profile:core         # 10 documents
+pnpm run profile:core 100     # longer run
+```
+
+Miniflare starts the engine on a temporary loopback port. A Rust CDP client
+loads the [article fixture](packages/engine/test/fixtures-worker/assets/bench-static.html),
+narrows the page with JavaScript, reads layout metrics and captures a PNG.
+The engine, page and renderer run in workerd. No external site is needed.
+
+[Hotpath](https://hotpath.rs) times CDP round trips, including serialization
+and WebSocket traffic, not individual Wasm functions. The memory line shows
+the highest PageScript Wasm peak during mutation through screenshot, that
+document's post-load baseline and the growth above it. It excludes the
+engine and renderer isolates.
+
 ## Technology stack
 
 Kitesurf combines several open-source Rust projects:
