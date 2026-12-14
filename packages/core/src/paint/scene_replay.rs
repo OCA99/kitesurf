@@ -601,11 +601,45 @@ struct InlineImageEntry {
     bytes: usize,
 }
 
+#[inline]
+fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        use crate::paint::png_fast::load_v128;
+        let (left, tail_left) = left.as_chunks::<64>();
+        let (right, tail_right) = right.as_chunks::<64>();
+        for (a, b) in left.iter().zip(right) {
+            let (a_lanes, _) = a.as_chunks::<16>();
+            let (b_lanes, _) = b.as_chunks::<16>();
+            let d0 = v128_xor(load_v128(&a_lanes[0]), load_v128(&b_lanes[0]));
+            let d1 = v128_xor(load_v128(&a_lanes[1]), load_v128(&b_lanes[1]));
+            let d2 = v128_xor(load_v128(&a_lanes[2]), load_v128(&b_lanes[2]));
+            let d3 = v128_xor(load_v128(&a_lanes[3]), load_v128(&b_lanes[3]));
+            let diff = v128_or(v128_or(d0, d1), v128_or(d2, d3));
+            if v128_any_true(diff) {
+                return false;
+            }
+        }
+        tail_left == tail_right
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        left == right
+    }
+}
+
 impl InlineImageEntry {
     fn matches_payload(&self, format: u8, payload: &[u8]) -> bool {
         match format {
-            0 => self.image.data.data() == payload,
-            1 => self.source.as_deref() == Some(payload),
+            0 => same_bytes(self.image.data.data(), payload),
+            1 => self
+                .source
+                .as_deref()
+                .is_some_and(|src| same_bytes(src, payload)),
             _ => false,
         }
     }
@@ -2502,33 +2536,7 @@ impl RetainedFrame {
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 #[inline]
 fn same_rgba_row(left: &[u8], right: &[u8]) -> bool {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::*;
-        let (left, tail_left) = left.as_chunks::<64>();
-        let (right, tail_right) = right.as_chunks::<64>();
-        for (a, b) in left.iter().zip(right) {
-            let mut diff = i32x4_splat(0);
-            for offset in [0, 16, 32, 48] {
-                // SAFETY: each load lies within its 64-byte chunk; loads may be unaligned.
-                let (a, b) = unsafe {
-                    (
-                        v128_load(a.as_ptr().add(offset).cast()),
-                        v128_load(b.as_ptr().add(offset).cast()),
-                    )
-                };
-                diff = v128_or(diff, v128_xor(a, b));
-            }
-            if v128_any_true(diff) {
-                return false;
-            }
-        }
-        tail_left == tail_right
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        left == right
-    }
+    same_bytes(left, right)
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
