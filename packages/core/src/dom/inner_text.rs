@@ -10,7 +10,7 @@ use ::style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use ::style::properties::generated::longhands::visibility::computed_value::T as Visibility;
 use ::style::values::computed::TextTransform;
 use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
-use blitz_dom::{local_name, BaseDocument, LocalName, NodeId};
+use blitz_dom::{local_name, ns, BaseDocument, ElementData, LocalName, NodeId};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -164,9 +164,31 @@ fn collect_children(doc: &BaseDocument, id: NodeId, ctx: Ctx, out: &mut Vec<Item
                 )
             })
             .unwrap_or(false);
+    // A closed <details> renders only its first <summary>. The UA sheet hides the other element
+    // children, but bare text has no box of its own and would inherit the details' visibility.
+    let is_html =
+        |e: &ElementData, name: LocalName| e.name.local == name && *e.namespace() == ns!(html);
+    let closed_details_summary = node
+        .element_data()
+        .filter(|e| is_html(e, local_name!("details")))
+        .filter(|e| {
+            !e.attrs()
+                .iter()
+                .any(|a| a.name.local == local_name!("open") && a.namespace().is_empty())
+        })
+        .map(|_| {
+            node.children().iter().find(|&c| {
+                doc.get_node(c)
+                    .and_then(|n| n.element_data())
+                    .is_some_and(|e| is_html(e, local_name!("summary")))
+            })
+        });
     let mut saw_cell = false;
     let mut saw_row = false;
     for cid in node.children().iter() {
+        if closed_details_summary.is_some_and(|summary| summary != Some(cid)) {
+            continue;
+        }
         let Some(child) = doc.get_node(cid) else {
             continue;
         };

@@ -123,6 +123,80 @@ fn hidden_content_is_excluded() {
 }
 
 #[test]
+fn closed_details_renders_only_its_first_summary() {
+    assert_eq!(
+        text_of("<div id=t><details><summary>abc</summary>123</details></div>"),
+        "abc"
+    );
+    assert_eq!(
+        text_of("<details id=t>x<summary>abc</summary><summary>def</summary>y</details>"),
+        "abc"
+    );
+    assert_eq!(
+        text_of("<div id=t><details><summary>abc</summary><p>123</p></details></div>"),
+        "abc"
+    );
+    assert_eq!(
+        text_of("<div id=t><details open><summary>abc</summary>123</details></div>"),
+        "abc\n123"
+    );
+}
+
+#[test]
+fn closed_details_matches_only_html_elements_and_the_unnamespaced_open() {
+    let text = |build: &dyn Fn(&DomHandle, u32)| {
+        let dom = DomHandle::new(
+            "<html><body><div id=t></div></body></html>",
+            "https://example.com/",
+        );
+        let t = dom.query_selector("#t").unwrap() as u32;
+        build(&dom, t);
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        let doc = dom.doc.borrow();
+        crate::dom::inner_text::inner_text(&doc, crate::blitz_node_id(t)).expect("rendered")
+    };
+    let html = "http://www.w3.org/1999/xhtml";
+    let summary = |dom: &DomHandle, parent: u32, ns: &str, label: &str| {
+        let s = dom.create_element_ns(ns, "summary");
+        dom.append_child_node(s, dom.create_text_node(label));
+        dom.append_child_node(parent, s);
+    };
+    let details = |dom: &DomHandle, parent: u32, ns: &str| {
+        let d = dom.create_element_ns(ns, "details");
+        dom.append_child_node(parent, d);
+        d
+    };
+    // A details element outside the HTML namespace has no details behavior.
+    assert!(text(&|dom, t| {
+        let d = details(dom, t, "urn:x");
+        summary(dom, d, html, "abc");
+        dom.append_child_node(d, dom.create_text_node("123"));
+    })
+    .contains("123"));
+    // Only an HTML summary is the details' summary.
+    assert_eq!(
+        text(&|dom, t| {
+            let d = details(dom, t, html);
+            summary(dom, d, "urn:x", "foreign");
+            summary(dom, d, html, "abc");
+            dom.append_child_node(d, dom.create_text_node("123"));
+        }),
+        "abc"
+    );
+    // xml:open is not the open attribute, so the details stays closed.
+    assert_eq!(
+        text(&|dom, t| {
+            let d = details(dom, t, html);
+            summary(dom, d, html, "abc");
+            dom.append_child_node(d, dom.create_text_node("123"));
+            dom.set_attribute_ns(d, "http://www.w3.org/XML/1998/namespace", "xml:open", "");
+        }),
+        "abc"
+    );
+}
+
+#[test]
 fn table_cells_and_rows_separate() {
     assert_eq!(
         text_of("<table id=t><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>"),
