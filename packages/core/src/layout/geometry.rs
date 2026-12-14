@@ -754,6 +754,7 @@ pub(crate) fn table_part_box_rect(doc: &BaseDocument, node: &Node) -> Option<Rec
 /// The node's border box in document space, unclipped: CSSOM View's
 /// `getBoundingClientRect` ignores ancestor overflow and `clip-path`, and the Intersection
 /// Observer narrows only its intersection rect (`clip_to_containing_blocks`).
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub(crate) fn bounding_rect_for_node(doc: &HtmlDocument, node: &Node) -> Rect {
     let mut ancestor = Some(node);
     while let Some(n) = ancestor {

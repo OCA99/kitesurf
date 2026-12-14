@@ -65,6 +65,34 @@ document's baseline and growth. Bytes still live after load count toward
 the baseline; earlier peaks do not. This is not total process memory and
 excludes the engine and renderer isolates.
 
+## Prototype: run a Wasm microbenchmark with hotpath
+
+```bash
+pnpm run bench:core --quick
+pnpm run bench:core layout.reflow
+pnpm --silent run bench:core 'layout.*' --json
+```
+
+The Rust driver runs the pinned `workerd bench` twice, with the same
+[Worker cases](../scripts/hotpath/cases.mjs) and article. Omit the filter to
+run all seven: `dom.parse` (including disposal), `dom.query`, `dom.query-all`,
+`layout.initial`, `layout.read`, `layout.reflow` and `paint.record` (scene
+recording, not rasterization). Use `--quick` only to check that the cases work.
+
+1. **Measure** the optimized, uninstrumented core. Use workerd's wall and
+   thread CPU medians for comparisons. Each sample is the mean per call in
+   a batch, not an individual latency. Setup and teardown are untimed.
+2. **Attribute** the work on a separate instrumented build. Hotpath rows
+   include the case name in brackets. This pass uses fixed batches and
+   collects only calls inside the operation, not the setup or teardown.
+   Its counts can differ from the calibrated run. A zero duration can mean
+   the function completed within a single 1 ms clock tick. Hotpath's
+   histogram can display a zero-duration percentile as 1 ns.
+
+`--json` returns both reports under `workerd` and `hotpath`. The benchmark
+times direct JS calls into Wasm, not CDP, page JavaScript or full browser
+startup. Confirm user-visible improvements with `pnpm run profile:core`.
+
 ## Prototype: time Rust functions inside PageScript Wasm
 
 ```bash
