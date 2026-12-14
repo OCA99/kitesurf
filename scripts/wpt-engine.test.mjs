@@ -127,12 +127,7 @@ test(
       }),
     );
     await prepare(dist, config);
-    const server = createServer().listen(0, "127.0.0.1");
-    await once(server, "listening");
-    const { port } = server.address();
-    server.close();
-    await once(server, "close");
-    const started = await startEngine({ dist, port, vars: { KITESURF_NATIVE_EVAL: "1" } });
+    const started = await startEngine({ dist, port: 0, vars: { KITESURF_NATIVE_EVAL: "1" } });
     miniflare = started.miniflare;
     const response = await fetch(started.url, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     assert.equal(await response.text(), "1");
