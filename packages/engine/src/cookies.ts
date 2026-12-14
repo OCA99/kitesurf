@@ -276,14 +276,29 @@ export function createCookieJar(): CookieJar {
     return { name, value, attrs };
   }
 
+  // RFC 6265 5.1.4: the directory of the request path, "/" at the top level.
+  function defaultPath(requestPath: string): string {
+    if (!requestPath.startsWith("/")) return "/";
+    const slash = requestPath.lastIndexOf("/");
+    return slash === 0 ? "/" : requestPath.slice(0, slash);
+  }
+
+  // RFC 6265 5.2.4: a Path attribute that is missing, empty or does not start
+  // with "/" leaves the cookie on the request's default path.
+  function cookiePath(attrs: Map<string, string>, requestPath: string): string {
+    const claimed = attrs.get("path");
+    return claimed !== undefined && claimed.startsWith("/") ? claimed : defaultPath(requestPath);
+  }
+
   function buildEntry(
     parsed: { name: string; value: string; attrs: Map<string, string> },
     host: string,
     hostOnly: boolean,
     setFromUrl: string,
+    requestPath: string,
   ): CookieEntry {
     const a = parsed.attrs;
-    const path = a.get("path") || "/";
+    const path = cookiePath(a, requestPath);
     const secure = a.has("secure");
     const httpOnly = a.has("httponly");
     const ssRaw = (a.get("samesite") || "").toLowerCase();
@@ -337,7 +352,8 @@ export function createCookieJar(): CookieJar {
       if (!secure || !parts.trustworthy) return false;
       const d = parsed.attrs.get("domain");
       if (d !== undefined && d !== "") return false;
-      if ((parsed.attrs.get("path") || "/") !== "/") return false;
+      // The Path attribute itself must be "/"; a default path of "/" does not count.
+      if (parsed.attrs.get("path") !== "/") return false;
     }
     return true;
   }
@@ -408,7 +424,7 @@ export function createCookieJar(): CookieJar {
       return null;
     }
 
-    const entry = buildEntry(parsed, host, hostOnly, urlStr);
+    const entry = buildEntry(parsed, host, hostOnly, urlStr, parts.path);
     if (ctx !== undefined && ctx.topLevel !== true && entry.sameSite !== "None") {
       const sourceSite = ctx.initiatorOrigin ? schemefulSite(ctx.initiatorOrigin) : null;
       const targetSite = schemefulSite(urlStr);
@@ -593,7 +609,9 @@ export function setCdpCookie(jar: CookieJar, raw: unknown): CookieEntry | null {
   const url = p.url ?? (domain ? `https://${domain.replace(/^\./, "")}/` : "");
   if (!url) return null;
   const segs: string[] = [`${p.name}=${p.value ?? ""}`];
-  if (p.path) segs.push(`Path=${p.path}`);
+  // Chrome builds the cookie URL from the host alone, so a call without a path gets "/", not
+  // the directory of `url`.
+  segs.push(`Path=${p.path || "/"}`);
   if (domain.startsWith(".")) segs.push(`Domain=${domain}`);
   if (p.secure === true) segs.push("Secure");
   if (p.httpOnly === true) segs.push("HttpOnly");

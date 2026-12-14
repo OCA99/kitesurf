@@ -410,6 +410,59 @@ describe("__Host- / __Secure- prefixes", () => {
   });
 });
 
+describe("default-path (RFC 6265 5.1.4, 5.2.4)", () => {
+  it("a Set-Cookie without Path is scoped to the request's directory", () => {
+    const jar = createCookieJar();
+    expect(jar.setFromHeader("https://example.com/app/login", "sid=1")!.path).toBe("/app");
+    expect(jar.cookieHeaderForUrl("https://example.com/app/next")).toBe("sid=1");
+    expect(jar.cookieHeaderForUrl("https://example.com/other")).toBeNull();
+  });
+
+  it("an empty Path or one that does not start with / falls back to the default path", () => {
+    const jar = createCookieJar();
+    expect(jar.setFromHeader("https://example.com/app/login", "a=1; Path=app")!.path).toBe("/app");
+    expect(jar.setFromHeader("https://example.com/app/login", "b=1; Path=")!.path).toBe("/app");
+    expect(jar.cookieHeaderForUrl("https://example.com/app/login")).toBe("a=1; b=1");
+  });
+
+  it("a request at the root or one level down defaults to /", () => {
+    const jar = createCookieJar();
+    expect(jar.setFromHeader("https://example.com/", "a=1")!.path).toBe("/");
+    expect(jar.setFromHeader("https://example.com/login", "b=1")!.path).toBe("/");
+  });
+
+  it("document.cookie writes use the document's directory too", () => {
+    const jar = createCookieJar();
+    const e = jar.setFromDocumentCookie("https://example.com/app/page", "pref=dark");
+    expect(e!.path).toBe("/app");
+  });
+
+  it("__Host- needs an explicit Path=/, not a default path of /", () => {
+    const jar = createCookieJar();
+    for (const url of ["https://example.com/", "https://example.com/login"]) {
+      expect(jar.setFromHeader(url, "__Host-s=1; Secure")).toBeNull();
+      expect(jar.setFromHeader(url, "__Host-s=1; Secure; Path=")).toBeNull();
+      expect(jar.setFromHeader(url, "__Host-s=1; Secure; Path=app")).toBeNull();
+    }
+    expect(
+      jar.setFromHeader("https://example.com/login", "__Host-s=1; Secure; Path=/"),
+    ).not.toBeNull();
+  });
+
+  it("a CDP cookie with a url and no path gets /, as in Chrome", () => {
+    const jar = createCookieJar();
+    const e = setCdpCookie(jar, { name: "sid", value: "1", url: "https://example.com/app/login" });
+    expect(e!.path).toBe("/");
+    const deep = setCdpCookie(jar, {
+      name: "d",
+      value: "1",
+      url: "https://example.com/",
+      path: "/app",
+    });
+    expect(deep!.path).toBe("/app");
+  });
+});
+
 describe("regressions the fixes must not cause", () => {
   it("an ordinary session cookie still round-trips", () => {
     const jar = createCookieJar();
