@@ -371,6 +371,12 @@ struct ForeignFrame {
     html_open: IntegrationHtml,
 }
 
+#[derive(Clone, Copy)]
+struct HtmlTemplateContext {
+    foreign_len: usize,
+    html_open_len: usize,
+}
+
 #[derive(Default)]
 struct ScanState {
     title: Option<String>,
@@ -381,7 +387,7 @@ struct ScanState {
     iframes: Vec<ScanIframe>,
     module_preloads: Vec<ScanModulePreload>,
     capture: Option<Capture>,
-    template_depth: usize,
+    html_templates: Vec<HtmlTemplateContext>,
     foreign_stack: Vec<ForeignFrame>,
     /// Per-scope counts in the trailing integration-HTML-empty segment, keeping mismatched
     /// closes O(1).
@@ -396,6 +402,64 @@ struct ScanState {
 }
 
 impl ScanState {
+    #[inline]
+    fn template_depth(&self) -> usize {
+        self.html_templates.len()
+    }
+
+    #[inline]
+    fn open_html_template(&mut self) {
+        let html_open_len = self
+            .foreign_stack
+            .last()
+            .map_or(0, |frame| frame.html_open.len());
+        self.html_templates.push(HtmlTemplateContext {
+            foreign_len: self.foreign_stack.len(),
+            html_open_len,
+        });
+    }
+
+    #[inline]
+    fn close_html_template(&mut self) {
+        let Some(context) = self.html_templates.pop() else {
+            return;
+        };
+        while self.foreign_stack.len() > context.foreign_len {
+            if let Some(frame) = self.foreign_stack.last_mut() {
+                frame.html_open.clear();
+            }
+            self.pop_foreign_frame();
+        }
+        if let Some(frame) = self.foreign_stack.last_mut() {
+            frame.html_open.truncate(context.html_open_len);
+        }
+    }
+
+    #[inline]
+    fn on_simple_start_tag(&mut self, name: &[u8], self_closing: bool, xml_closed: bool) {
+        match name {
+            b"canvas" => self.source.on_full_outline(),
+            b"ul" | b"ol" | b"li" => self.source.on_list_marker(),
+            b"code" | b"samp" | b"pre" | b"kbd" | b"tt" | b"listing" => self.source.mono = true,
+            b"svg" => {
+                if !self_closing {
+                    self.push_foreign_scope(ForeignScope::Svg);
+                }
+            }
+            b"math" => {
+                if !self_closing {
+                    self.push_foreign_scope(ForeignScope::Math);
+                }
+            }
+            b"template" => {
+                if !xml_closed {
+                    self.open_html_template();
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[inline]
     fn in_foreign_content(&self) -> bool {
         self.foreign_stack
@@ -555,13 +619,10 @@ impl ScanState {
                     return;
                 }
                 b"template" => {
-                    self.template_depth = self.template_depth.saturating_sub(1);
+                    self.close_html_template();
                     return;
                 }
                 _ => {}
-            }
-            if foreign_scope_of(name).is_some() {
-                return;
             }
             let html_rules = !self.is_xhtml;
             if let Some(top) = self.foreign_stack.last_mut() {
@@ -594,8 +655,8 @@ impl ScanState {
             self.close_foreign_scope(scope);
             return;
         }
-        if name == b"template" {
-            self.template_depth = self.template_depth.saturating_sub(1);
+        if name == b"template" && !self.in_foreign_content() {
+            self.close_html_template();
         }
     }
 
@@ -676,7 +737,7 @@ impl ScanState {
     fn start_script(&mut self, tag: &Tag, foreign: bool) {
         // Count non-template scripts before filtering type.
         // Indices therefore follow the document's script order.
-        let index = if self.template_depth == 0 {
+        let index = if self.template_depth() == 0 {
             let i = self.script_counter;
             self.script_counter += 1;
             Some(i)
@@ -772,7 +833,8 @@ impl TokenSink for ScanSink {
         if s.capture.is_some() {
             return false;
         }
-        if s.foreign_stack.is_empty() && !s.in_style && !s.in_html_title && s.template_depth == 0 {
+        if s.foreign_stack.is_empty() && !s.in_style && !s.in_html_title && s.template_depth() == 0
+        {
             return true;
         }
         s.on_end_tag_bytes(name_bytes);
@@ -815,9 +877,9 @@ impl TokenSink for ScanSink {
             match name_bytes {
                 b"script" | b"style" | b"title" | b"iframe" | b"textarea" | b"xmp" | b"noembed"
                 | b"noframes" | b"noscript" | b"plaintext" => return false,
-                b"base" if s.base_href.is_none() && s.template_depth == 0 => return false,
+                b"base" if s.base_href.is_none() && s.template_depth() == 0 => return false,
                 b"meta"
-                    if s.template_depth == 0
+                    if s.template_depth() == 0
                         && attr_spans.iter().any(|&(ns, ne, _, _, _, _)| {
                             buf.get(ns as usize..ne as usize)
                                 .is_some_and(|n| n.eq_ignore_ascii_case(b"http-equiv"))
@@ -826,7 +888,7 @@ impl TokenSink for ScanSink {
                     return false;
                 }
                 b"link"
-                    if s.template_depth == 0
+                    if s.template_depth() == 0
                         && attr_spans.iter().any(|&(ns, ne, vs, ve, _, _)| {
                             buf.get(ns as usize..ne as usize)
                                 .is_some_and(|n| n.eq_ignore_ascii_case(b"rel"))
@@ -837,32 +899,10 @@ impl TokenSink for ScanSink {
                 {
                     return false;
                 }
-                b"svg" => {
-                    if !self_closing {
-                        s.push_foreign_scope(ForeignScope::Svg);
-                    }
-                }
-                b"math" => {
-                    if !self_closing {
-                        s.push_foreign_scope(ForeignScope::Math);
-                    }
-                }
-                b"template" => {
-                    if !(s.is_xhtml && self_closing) {
-                        s.template_depth += 1;
-                    }
-                }
-                b"canvas" => {
-                    s.source.on_full_outline();
-                }
-                b"ul" | b"ol" | b"li" => {
-                    s.source.on_list_marker();
-                }
-                b"code" | b"samp" | b"pre" | b"kbd" | b"tt" | b"listing" => {
-                    s.source.mono = true;
-                }
                 _ => {}
             }
+            let xml_closed = s.is_xhtml && self_closing;
+            s.on_simple_start_tag(name_bytes, self_closing, xml_closed);
         }
         if !attr_spans.is_empty() {
             let scan_cp = !all_vals_ascii && s.source.needs_codepoint_scan();
@@ -1007,7 +1047,7 @@ impl TokenSink for ScanSink {
                         if xml_closed {
                             return TokenSinkResult::Continue;
                         }
-                        if s.title.is_none() && s.template_depth == 0 {
+                        if s.title.is_none() && s.template_depth() == 0 {
                             s.capture = Some(Capture::Title {
                                 text: String::new(),
                             });
@@ -1047,7 +1087,9 @@ impl TokenSink for ScanSink {
                         if tag_attr(tag, "srcdoc").is_some_and(|v| !v.is_empty()) {
                             s.source.on_full_outline();
                         }
-                        if s.template_depth == 0 {
+                        if s.template_depth() == 0
+                            && !s.foreign_stack.iter().any(|frame| frame.scope.svg_parent())
+                        {
                             let idx = s.iframes.len();
                             s.iframes.push(ScanIframe {
                                 src: tag_attr(tag, "src").map(str::to_string),
@@ -1065,47 +1107,22 @@ impl TokenSink for ScanSink {
                             TokenSinkResult::RawData(RawKind::Rawtext)
                         }
                     }
-                    "template" => {
-                        if !xml_closed {
-                            s.template_depth += 1;
-                        }
+                    "template" | "svg" | "math" | "canvas" | "ul" | "ol" | "li" | "code"
+                    | "samp" | "pre" | "kbd" | "tt" | "listing" => {
+                        s.on_simple_start_tag(name.as_bytes(), tag.self_closing, xml_closed);
                         TokenSinkResult::Continue
                     }
-                    "svg" => {
-                        if !tag.self_closing {
-                            s.push_foreign_scope(ForeignScope::Svg);
-                        }
-                        TokenSinkResult::Continue
-                    }
-                    "math" => {
-                        if !tag.self_closing {
-                            s.push_foreign_scope(ForeignScope::Math);
-                        }
-                        TokenSinkResult::Continue
-                    }
-                    "canvas" => {
-                        s.source.on_full_outline();
-                        TokenSinkResult::Continue
-                    }
-                    "ul" | "ol" | "li" => {
-                        s.source.on_list_marker();
-                        TokenSinkResult::Continue
-                    }
-                    "code" | "samp" | "pre" | "kbd" | "tt" | "listing" => {
-                        s.source.mono = true;
-                        TokenSinkResult::Continue
-                    }
-                    "base" if s.base_href.is_none() && s.template_depth == 0 => {
+                    "base" if s.base_href.is_none() && s.template_depth() == 0 => {
                         if let Some(href) = tag_attr(tag, "href") {
                             s.base_href = Some(href.to_string());
                         }
                         TokenSinkResult::Continue
                     }
-                    "link" if s.template_depth == 0 => {
+                    "link" if s.template_depth() == 0 => {
                         s.capture_link_preload(tag);
                         TokenSinkResult::Continue
                     }
-                    "meta" if s.template_depth == 0 => {
+                    "meta" if s.template_depth() == 0 => {
                         s.capture_meta_csp(tag);
                         TokenSinkResult::Continue
                     }

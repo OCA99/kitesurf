@@ -821,6 +821,172 @@ fn source_scan_outline_and_font_signals_match_contract() {
 }
 
 #[test]
+fn source_scan_outline_fixtures_match_js_contract() {
+    // Real <canvas> enables full outlines (including non-Latin).
+    let canvas =
+        scan_value("<canvas width=100 height=100></canvas><p>漢字 한글 →</p>")["source"].clone();
+    assert_eq!(canvas["fonts"]["outline"], true);
+    assert_eq!(canvas["fonts"]["outlineNonLatin"], true);
+    assert_eq!(canvas["fonts"]["cjk"], true);
+    assert_eq!(canvas["fonts"]["scripts"], json!(["Hang"]));
+
+    // <canvas> mentions in quoted attributes, comments, and scripts are not elements.
+    let attr = scan_value(
+        r#"<a title="Use the HTML <img> or <canvas> element">canvas</a><p>漢字 한글 →</p>"#,
+    )["source"]["fonts"]
+        .clone();
+    assert_eq!(attr["outline"], false);
+    assert_eq!(attr["outlineNonLatin"], false);
+    assert_eq!(attr["cjk"], true);
+    for html in [
+        "<!-- <canvas></canvas> --><p>漢字</p>",
+        r#"<script>const s = "<canvas></canvas>";</script><p>漢字</p>"#,
+    ] {
+        let f = &scan_value(html)["source"]["fonts"];
+        assert_eq!(f["outline"], false, "{html}");
+        assert_eq!(f["outlineNonLatin"], false, "{html}");
+    }
+
+    // Repeated unclosed <svg> tokens and large Latin SVG pages stay lazy for non-Latin.
+    let unclosed = format!("<text>{}>", "<svg ".repeat(40_000));
+    let f = &scan_value(&unclosed)["source"]["fonts"];
+    assert_eq!(f["outline"], false);
+    assert_eq!(f["outlineNonLatin"], false);
+
+    let many_svgs = format!(
+        "<p>&amp;</p>{}",
+        "<svg><text>hello</text></svg>".repeat(120_000)
+    );
+    let f = &scan_value(&many_svgs)["source"]["fonts"];
+    assert_eq!(f["outline"], true);
+    assert_eq!(f["outlineNonLatin"], false);
+
+    // Static <svg><text> with Latin-only text keeps non-Latin faces lazy.
+    let latin_svg = concat!(
+        "<p>漢字 한글 العربية ∑</p>",
+        r#"<svg viewBox="0 0 100 20"><text x="0" y="15">Hello 10"#,
+        "\u{2009}",
+        "px — €5</text></svg>",
+        r##"<svg viewBox="0 0 100 20"><foreignObject><a href="#x">fetch graph</a></foreignObject></svg>"##,
+    );
+    let f = &scan_value(latin_svg)["source"]["fonts"];
+    assert_eq!(f["outline"], true);
+    assert_eq!(f["outlineNonLatin"], false);
+    assert_eq!(f["cjk"], true);
+}
+
+#[test]
+fn source_scan_non_latin_svg_fixtures() {
+    for (label, html) in [
+        ("CJK in SVG", "<svg><text>漢字</text></svg>"),
+        (
+            "CJK punctuation in SVG",
+            "<svg><text>「テスト」</text></svg>",
+        ),
+        (
+            "Katakana extension in SVG",
+            "<svg><text>\u{31F0}</text></svg>",
+        ),
+        ("Hangul in SVG", "<svg><text>한글</text></svg>"),
+        ("symbol in SVG", "<svg><text>→</text></svg>"),
+        (
+            "numeric char ref in SVG",
+            "<svg><text>&#x6F22;</text></svg>",
+        ),
+        (
+            "uncommon named ref in SVG",
+            "<svg><text>&rarr;</text></svg>",
+        ),
+        (
+            "quoted /> in svg open tag",
+            r#"<svg data-x="a/>b"><text>漢</text></svg>"#,
+        ),
+        (
+            "unquoted / in svg attr",
+            "<svg width=100%/><text>漢</text></svg>",
+        ),
+        (
+            "quoted </svg> inside svg",
+            r#"<svg><rect data-x="</svg>"/><text>漢</text></svg>"#,
+        ),
+        (
+            "commented </svg>",
+            "<svg><!-- </svg> --><text>漢</text></svg>",
+        ),
+        (
+            "bang-commented </svg>",
+            "<svg><!-- </svg> --!><text>漢</text></svg>",
+        ),
+        (
+            "bogus-comment </svg>",
+            "<svg><! </svg> --><text>漢</text></svg>",
+        ),
+        (
+            "processing-instruction </svg>",
+            "<svg><?pi </svg> ?><text>漢</text></svg>",
+        ),
+        (
+            "slash-space in svg open tag",
+            "<svg/ ><text>漢</text></svg>",
+        ),
+        (
+            "CDATA </svg>",
+            "<svg><![CDATA[</svg>]]><text>漢</text></svg>",
+        ),
+        (
+            "unquoted quote before canvas",
+            r#"<div data=a"b><canvas></canvas></div>"#,
+        ),
+        (
+            "<foreignObject>",
+            "<svg><foreignObject><textarea></svg></textarea></foreignObject><text>漢</text></svg>",
+        ),
+        (
+            "<iframe srcdoc>",
+            r#"<iframe srcdoc="<svg><text>Hello</text></svg>"></iframe>"#,
+        ),
+        (
+            "self-closing XHTML script before canvas",
+            r#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><script src="a.js"/><canvas></canvas></html>"#,
+        ),
+    ] {
+        let f = &scan_value(html)["source"]["fonts"];
+        assert_eq!(f["outline"], true, "{label}: {html}");
+        assert_eq!(f["outlineNonLatin"], true, "{label}: {html}");
+    }
+}
+
+#[test]
+fn source_scan_outline_negative_fixtures() {
+    for (label, html) in [
+        (
+            "<text> outside <svg>",
+            "<svg><rect/></svg><text>outside</text>",
+        ),
+        (
+            "quoted </x><canvas>",
+            r#"<div title="</x><canvas>">t</div>"#,
+        ),
+        (
+            "escaped <iframe srcdoc>",
+            "<pre>&lt;iframe srcdoc=&quot;&lt;svg&gt;&lt;/svg&gt;&quot;&gt;</pre><p>漢字</p>",
+        ),
+        (
+            "data-srcdoc attribute on iframe",
+            r#"<iframe data-srcdoc="x"></iframe><p>漢</p>"#,
+        ),
+        (
+            "commented <iframe srcdoc>",
+            r#"<!-- <iframe srcdoc="x"> --><p>漢</p>"#,
+        ),
+    ] {
+        let f = &scan_value(html)["source"]["fonts"];
+        assert_eq!(f["outline"], false, "{label}: {html}");
+        assert_eq!(f["outlineNonLatin"], false, "{label}: {html}");
+    }
+}
+
+#[test]
 fn source_scan_serif_mono_lang_doctype_and_events_are_chunk_invariant() {
     let cases = [
         (
@@ -1556,6 +1722,91 @@ fn mismatched_foreign_end_tags_stay_linear() {
             .as_array()
             .unwrap()
             .len(),
+        0
+    );
+}
+
+#[test]
+fn foreign_template_end_tag_does_not_close_html_template() {
+    let html =
+        "<template><svg><template></template><script>window.pwned=1</script></svg></template>";
+    check(html);
+    let v = scan_value(html);
+    assert_eq!(v["scripts"].as_array().unwrap().len(), 0, "{v}");
+    for chunk in [1usize, 7, 64] {
+        assert_eq!(scan_in_chunks(html, chunk), v, "chunk={chunk}");
+    }
+}
+
+#[test]
+fn integration_template_close_unwinds_open_html_children() {
+    let html = "<svg><foreignObject><template><div></template><![CDATA[]><script>alert(1)</script>]]></foreignObject></svg>";
+    check(html);
+    let v = scan_value(html);
+    assert_eq!(v["scripts"].as_array().unwrap().len(), 0, "{v}");
+    for chunk in [1usize, 7, 64] {
+        assert_eq!(scan_in_chunks(html, chunk), v, "chunk={chunk}");
+    }
+}
+
+#[test]
+fn integration_scope_barriers_ignore_broad_special_tags() {
+    let html =
+        "<svg><text>a</text><foreignObject><div><section></div></foreignObject></svg><p>漢</p>";
+    check(html);
+    assert_eq!(
+        scan_value(html)["source"]["fonts"]["outlineNonLatin"],
+        false
+    );
+}
+
+#[test]
+fn integration_end_tags_use_html_rules() {
+    let html = "<svg><text>a</text><foreignObject><desc>x</desc></foreignObject></svg><p>漢</p>";
+    check(html);
+    let v = scan_value(html);
+    assert_eq!(v["source"]["fonts"]["outline"], true, "{v}");
+    assert_eq!(v["source"]["fonts"]["outlineNonLatin"], false, "{v}");
+}
+
+#[test]
+fn integration_second_select_replaces_first() {
+    let html = "<svg><foreignObject><select><select><![CDATA[😀]]></foreignObject></svg>";
+    check(html);
+    assert_eq!(scan_value(html)["source"]["fonts"]["emoji"], false);
+}
+
+#[test]
+fn deeply_nested_integration_html_divs_stay_linear() {
+    let mut html = String::from("<svg><foreignObject>");
+    for _ in 0..20_000 {
+        html.push_str("<div>");
+    }
+    for _ in 0..20_000 {
+        html.push_str("</span>");
+    }
+    html.push_str("<script>run()</script></foreignObject></svg>");
+    let v = scan_value(&html);
+    let scripts = v["scripts"].as_array().unwrap();
+    assert_eq!(scripts.len(), 1, "{v}");
+    assert_eq!(scripts[0]["body"], "run()");
+    assert_eq!(v["source"]["fonts"]["outline"], false);
+}
+
+#[test]
+fn integration_form_end_tag_preserves_descendants() {
+    let html = r#"<svg><foreignObject><form><div></form></foreignObject></svg></div></foreignObject><script>var s="</div>";</script>"#;
+    check(html);
+    let v = scan_value(html);
+    let scripts = v["scripts"].as_array().unwrap();
+    assert_eq!(scripts.len(), 1, "{v}");
+    assert_eq!(scripts[0]["body"], r#"var s="";"#);
+
+    let iframe_html =
+        "<svg><foreignObject><form><div></form></foreignObject></svg><iframe src=x></iframe>";
+    check(iframe_html);
+    assert_eq!(
+        scan_value(iframe_html)["iframes"].as_array().unwrap().len(),
         0
     );
 }
