@@ -203,16 +203,18 @@ One-line orientation (see each series' patches for the full why):
   and deferred formatting-element attribute cloning, speeding up full DOM
   parsing (`DomHandle.newUtf8`) and `innerHTML` without changing DOM output.
 - **wasm-bindgen / wasm-bindgen-macro-support / wasm-bindgen-cli-support /
-  js-sys** — three upstream-bound changes, each split by crate: a sync
+  js-sys** — upstream-bound changes, each split by crate: a sync
   `&self` or `&mut self` export may return `&[T]` or `&str` borrowed from
   `self`, which the glue copies before it returns; `passStringToWasm`
-  encodes strings longer than 64 units with `encodeInto`; and strings
+  encodes strings longer than 64 units with `encodeInto`; strings
   cross as UTF-16 or Latin-1 units (`JsValue::from_utf16`, `from_latin1`,
   `JsString::to_latin1_or_utf16`, `copy_utf16_into`, …), so boa strings
-  skip UTF-8 and keep lone surrogates. The halves only work together:
-  `scripts/wasm-bindgen` builds the CLI from the patched support crate, and
-  Bazel and `get-wasm-bindgen.mjs` both use it instead of the upstream
-  release binary.
+  skip UTF-8 and keep lone surrogates; and `getStringFromWasm` decodes
+  empty and short ASCII strings (up to 24 bytes) directly with
+  `String.fromCharCode` instead of `TextDecoder`. The halves only work
+  together: `scripts/wasm-bindgen` builds the CLI from the patched support
+  crate, and Bazel and `get-wasm-bindgen.mjs` both use it instead of the
+  upstream release binary.
 
 ## Editing vendor source and regenerating the series
 

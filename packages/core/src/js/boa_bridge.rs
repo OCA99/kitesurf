@@ -2809,7 +2809,14 @@ fn key_string(s: &JsString) -> String {
 /// A boa string as a V8 string, copied unit for unit: no UTF-8 step, and lone surrogates survive.
 pub(crate) fn boa_units_to_v8(s: &JsString) -> JsValue {
     match s.as_str().variant() {
-        JsStrVariant::Latin1(bytes) => JsValue::from_latin1(bytes),
+        JsStrVariant::Latin1(bytes) => {
+            if bytes.len() <= 24 && bytes.is_ascii() {
+                if let Ok(ascii) = std::str::from_utf8(bytes) {
+                    return JsValue::from_str(ascii);
+                }
+            }
+            JsValue::from_latin1(bytes)
+        }
         JsStrVariant::Utf16(units) => JsValue::from_utf16(units),
     }
 }

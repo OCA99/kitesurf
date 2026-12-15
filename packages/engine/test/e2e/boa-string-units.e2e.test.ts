@@ -103,3 +103,45 @@ test("ownKeys does not prefix-match UTF-16 keys against length or prototype", as
   expect(keys).toContain("length");
   expect(keys).toContain("prototype");
 });
+
+test("short ASCII wasm strings ignore page overrides of String.fromCharCode", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><div id="s40" data-short="hello-world!" data-full="0123456789abcdefghijklmn"></div><script>
+      window.hijackCalls = 0;
+      const origFromCharCode = String.fromCharCode;
+      String.fromCharCode = function (...args) {
+        window.hijackCalls++;
+        return "FORGED";
+      };
+      const el = document.getElementById("s40");
+      window.domResults = [
+        el.id,
+        el.getAttribute("data-short"),
+        el.getAttribute("data-full"),
+      ];
+      window.captureFromBoa = (s) => s;
+      window.restoreFromCharCode = () => {
+        String.fromCharCode = origFromCharCode;
+      };
+    </script>`,
+  );
+
+  const result = (await page.evaluate(`
+    (() => {
+      const fromBoa = [
+        window.captureFromBoa("s40"),
+        window.captureFromBoa("hello-world!"),
+        window.captureFromBoa("0123456789abcdefghijklmn"),
+      ];
+      const calls = window.hijackCalls;
+      window.restoreFromCharCode();
+      return { dom: window.domResults, fromBoa, calls };
+    })()
+  `)) as { dom: string[]; fromBoa: string[]; calls: number };
+
+  const expected = ["s40", "hello-world!", "0123456789abcdefghijklmn"];
+  expect(result.dom).toEqual(expected);
+  expect(result.fromBoa).toEqual(expected);
+  expect(result.calls).toBe(0);
+});
