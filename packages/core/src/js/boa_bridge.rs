@@ -248,6 +248,14 @@ impl<T: Clone> PinSlab<T> {
         }
         e.1.clone()
     }
+    // Existence only: `get` clones the value, which a caller that discards it
+    // pays for on every probe (pin_v8_fn revalidates a handle per method read).
+    fn contains(&self, h: u64) -> bool {
+        let Some(e) = self.entries.get((h & 0xffff_ffff) as usize) else {
+            return false;
+        };
+        e.0 & PIN_GEN_MASK == (h >> 32) as u32 && e.1.is_some()
+    }
     fn release(&mut self, h: u64) -> Option<T> {
         let i = (h & 0xffff_ffff) as usize;
         let e = self.entries.get_mut(i)?;
@@ -308,6 +316,7 @@ thread_local! {
     static WEAK_RT: RefCell<Option<Option<WeakRt>>> = const { RefCell::new(None) };
 }
 
+#[inline(never)]
 fn weak_rt_init() -> Option<WeakRt> {
     let g: JsValue = js_sys::global().into();
     let wr = Reflect::get(&g, &JsValue::from_str("WeakRef"))
@@ -381,6 +390,7 @@ fn weak_available() -> bool {
     with_weak_rt(|_| ()).is_some()
 }
 
+#[inline(never)]
 fn make_weak(v: &JsValue) -> Option<JsValue> {
     with_weak_rt(|rt| Reflect::construct(&rt.weakref_ctor, &Array::of1(v)).ok()).flatten()
 }
@@ -457,21 +467,36 @@ thread_local! {
 
 struct KsV8Release {
     handle: u64,
+    // A method proxy's receiver pin rides the same sentinel, so its call trap reads both
+    // handles from one own-data read and Drop queues both releases.
+    this_handle: Option<u64>,
+    // The receiver's boa target rides here too, so a live method keeps its receiver (and the
+    // pin its own sentinel holds) alive without a second hidden property on the target.
+    receiver: Option<JsObject>,
 }
 impl boa_engine::gc::Finalize for KsV8Release {}
-// SAFETY: no GC-managed fields to trace. The trace hook only records the
-// handle while the cycle collector's census runs, and never touches the heap.
+// SAFETY: `receiver` is a GC handle this object owns, so it is traced; recording the
+// handles touches no heap and only feeds the cycle collector's census.
 unsafe impl boa_engine::gc::Trace for KsV8Release {
-    unsafe fn trace(&self, _tracer: &mut boa_engine::gc::Tracer) {
+    unsafe fn trace(&self, tracer: &mut boa_engine::gc::Tracer) {
         CENSUS_SINK.with(|s| {
             if let Some(v) = s.borrow_mut().as_mut() {
                 v.push(self.handle);
+                if let Some(t) = self.this_handle {
+                    v.push(t);
+                }
             }
         });
+        // SAFETY: `receiver` is owned by this object, so it stays live for the whole mark.
+        unsafe { boa_engine::gc::Trace::trace(&self.receiver, tracer) };
     }
-    unsafe fn trace_non_roots(&self) {}
+    unsafe fn trace_non_roots(&self) {
+        // SAFETY: same contract as `trace`, on the non-root pass the collector walks.
+        unsafe { boa_engine::gc::Trace::trace_non_roots(&self.receiver) };
+    }
     fn run_finalizer(&self) {
         boa_engine::gc::Finalize::finalize(self);
+        boa_engine::gc::Trace::run_finalizer(&self.receiver);
     }
 }
 
@@ -479,11 +504,27 @@ thread_local! {
     static CENSUS_SINK: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
 }
 
+#[inline(never)]
+fn census_sink_reset() {
+    CENSUS_SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
+}
+
+#[inline(never)]
+fn census_sink_take() -> Vec<u64> {
+    CENSUS_SINK
+        .with(|s| s.borrow_mut().take())
+        .unwrap_or_default()
+}
+
+#[inline(never)]
+fn census_sink_clear() {
+    CENSUS_SINK.with(|s| *s.borrow_mut() = None);
+}
+
 // Each heap pins what it hands the other, so a cycle through the seam is invisible to both GCs.
 // The collector hands V8 the boa-unreachable ("gray") graph as keeper ephemerons on the gray pins'
 // wrappers and weakens those V8 pins, turning the cycle V8-only. Any re-entry (get_boa, get_v8,
 // an identity-cache hit) makes its component strong again first.
-#[derive(Default)]
 struct CycleState {
     comps: Vec<Vec<u64>>,
     pin_comp: rustc_hash::FxHashMap<u64, usize>,
@@ -508,11 +549,40 @@ struct CycleState {
     carried: u64,
 }
 
+impl CycleState {
+    // Const so the cell lives in a static: a lazy thread-local init shim built the whole
+    // `CycleState` on the stack (256 B of shadow stack) the first time it ran.
+    const fn new() -> Self {
+        CycleState {
+            comps: Vec::new(),
+            pin_comp: std::collections::HashMap::with_hasher(rustc_hash::FxBuildHasher),
+            weak: std::collections::HashMap::with_hasher(rustc_hash::FxBuildHasher),
+            keepers: None,
+            runs: 0,
+            weakened: 0,
+            revoked: 0,
+            dead_reads: 0,
+            last_gray_pins: 0,
+            last_ms: 0.0,
+            idle_sig: None,
+            skipped: 0,
+            gray_sig: None,
+            idle_streak: 0,
+            backoff_ticks: 0,
+            wrapper_gen: 0,
+            epoch_wrapper_gen: 0,
+            epoch_revoked: 0,
+            carried: 0,
+        }
+    }
+}
+
 // Each epoch that rebuilds the previous gray graph doubles the wait before the next, up to 2^4
 // ticks; a different graph resets it. Skipping only keeps pins strong longer, so a cycle formed
 // meanwhile is collected late, not leaked.
 const CC_MAX_IDLE_SHIFT: u32 = 4;
 
+#[inline(never)]
 fn gray_graph_sig(g: &GrayGraph) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = rustc_hash::FxHasher::default();
@@ -523,11 +593,11 @@ fn gray_graph_sig(g: &GrayGraph) -> u64 {
 }
 
 thread_local! {
-    static CC: RefCell<CycleState> = RefCell::new(CycleState::default());
+    static CC: RefCell<CycleState> = const { RefCell::new(CycleState::new()) };
     static CC_ACTIVE: Cell<bool> = const { Cell::new(false) };
     // Boa pin -> the V8 wrapper whose death releases it, held weakly.
     static PIN_WRAPPER: RefCell<rustc_hash::FxHashMap<u64, PinWrapper>> =
-        RefCell::new(rustc_hash::FxHashMap::default());
+        const { RefCell::new(std::collections::HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
 }
 
 enum PinWrapper {
@@ -536,6 +606,7 @@ enum PinWrapper {
     Weak(JsValue),
 }
 
+#[inline(never)]
 fn pin_wrapper(pin: u64) -> Option<JsValue> {
     let weak = PIN_WRAPPER.with(|m| match m.borrow().get(&pin)? {
         PinWrapper::Slot(slot) => BOA_V8.with(|t| t.borrow().get(*slot)),
@@ -610,8 +681,28 @@ fn cc_touch_pin(pin: u64) {
 
 use crate::js::boa_cc_graph::{condense, GrayGraph};
 
+#[inline(never)]
+fn gray_graph_census(pins: &[u64], keys: &[boa_engine::gc::CensusKey]) -> GrayGraph {
+    use std::collections::HashSet;
+    census_sink_reset();
+    // SAFETY: every key is the census key of a live pin box in the caller's borrowed entries.
+    // The borrow lasts for the whole census, so nothing is swept or freed.
+    let graph = unsafe {
+        boa_engine::gc::census(keys, |c| {
+            let rooted: HashSet<u64> = census_sink_take().into_iter().collect();
+            let cell = std::cell::RefCell::new(c);
+            let mut is_marked = |key| cell.borrow().is_marked(key);
+            let mut children = |key| cell.borrow_mut().children(key);
+            build_gray_graph(pins, keys, rooted, &mut is_marked, &mut children)
+        })
+    };
+    census_sink_clear();
+    graph
+}
+
+#[inline(never)]
 fn gray_graph() -> GrayGraph {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     let registered: HashSet<u64> = PIN_WRAPPER.with(|m| m.borrow().keys().copied().collect());
     BOA.with(|t| {
         let t = t.borrow();
@@ -627,79 +718,180 @@ fn gray_graph() -> GrayGraph {
                 keys.push(o.census_key());
             }
         }
-        CENSUS_SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
-        // SAFETY: every key is the census key of a live pin box in `t.entries`.
-        // `t` stays borrowed for the whole census, so nothing is swept or freed.
-        let graph = unsafe {
-            boa_engine::gc::census(&keys, |c| {
-                let rooted: HashSet<u64> = CENSUS_SINK
-                    .with(|s| s.borrow_mut().take())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-                let mut index: HashMap<boa_engine::gc::CensusKey, usize> = HashMap::new();
-                let mut nodes: Vec<boa_engine::gc::CensusKey> = Vec::new();
-                let mut edges: Vec<Vec<usize>> = Vec::new();
-                let mut owned: Vec<Vec<u64>> = Vec::new();
-                let mut gray_pins: Vec<(u64, usize)> = Vec::new();
-                let mut stack = Vec::new();
-                for (pin, key) in pins.iter().zip(&keys) {
-                    // `keys` keeps each pin handle live for the census.
-                    if c.is_marked(*key) {
-                        continue;
-                    }
-                    let start = match index.get(key) {
-                        Some(&n) => n,
-                        None => {
-                            index.insert(*key, nodes.len());
-                            nodes.push(*key);
-                            edges.push(Vec::new());
-                            owned.push(Vec::new());
-                            stack.push(nodes.len() - 1);
-                            nodes.len() - 1
-                        }
-                    };
-                    gray_pins.push((*pin, start));
-                    while let Some(x) = stack.pop() {
-                        CENSUS_SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
-                        // `nodes` only holds keys of live boxes reached from `keys`.
-                        let kids = c.children(nodes[x]);
-                        let hs = CENSUS_SINK
-                            .with(|s| s.borrow_mut().take())
-                            .unwrap_or_default();
-                        owned[x] = hs.into_iter().filter(|h| !rooted.contains(h)).collect();
-                        for kid in kids {
-                            // A child of a live box is live.
-                            if c.is_marked(kid) {
-                                continue;
-                            }
-                            let y = match index.get(&kid) {
-                                Some(&y) => y,
-                                None => {
-                                    index.insert(kid, nodes.len());
-                                    nodes.push(kid);
-                                    edges.push(Vec::new());
-                                    owned.push(Vec::new());
-                                    stack.push(nodes.len() - 1);
-                                    nodes.len() - 1
-                                }
-                            };
-                            edges[x].push(y);
-                        }
-                    }
-                }
-                condense(gray_pins, &edges, owned)
-            })
-        };
-        CENSUS_SINK.with(|s| *s.borrow_mut() = None);
-        graph
+        gray_graph_census(&pins, &keys)
     })
+}
+
+// Intermediate adjacency of the gray census walk.
+struct GrayBuilder {
+    index: std::collections::HashMap<boa_engine::gc::CensusKey, usize>,
+    nodes: Vec<boa_engine::gc::CensusKey>,
+    edges: Vec<Vec<usize>>,
+    owned: Vec<Vec<u64>>,
+    stack: Vec<usize>,
+    gray_pins: Vec<(u64, usize)>,
+}
+
+impl GrayBuilder {
+    #[inline(never)]
+    fn new() -> Self {
+        Self {
+            index: std::collections::HashMap::new(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            owned: Vec::new(),
+            stack: Vec::new(),
+            gray_pins: Vec::new(),
+        }
+    }
+
+    #[inline(never)]
+    fn intern(&mut self, key: boa_engine::gc::CensusKey) -> (usize, bool) {
+        if let Some(n) = self.lookup(key) {
+            return (n, false);
+        }
+        let n = self.nodes.len();
+        self.insert_index(key, n);
+        self.push_node(key);
+        (n, true)
+    }
+
+    #[inline(never)]
+    fn lookup(&self, key: boa_engine::gc::CensusKey) -> Option<usize> {
+        self.index.get(&key).copied()
+    }
+
+    #[inline(never)]
+    fn insert_index(&mut self, key: boa_engine::gc::CensusKey, n: usize) {
+        self.index.insert(key, n);
+    }
+
+    #[inline(never)]
+    fn push_node(&mut self, key: boa_engine::gc::CensusKey) {
+        self.nodes.push(key);
+        self.edges.push(Vec::new());
+        self.owned.push(Vec::new());
+    }
+}
+
+#[inline(never)]
+fn gray_scan_children(
+    key: boa_engine::gc::CensusKey,
+    rooted: &std::collections::HashSet<u64>,
+    children: &mut dyn FnMut(boa_engine::gc::CensusKey) -> Vec<boa_engine::gc::CensusKey>,
+) -> (Vec<boa_engine::gc::CensusKey>, Vec<u64>) {
+    census_sink_reset();
+    // `nodes` only holds keys of live boxes reached from `keys`.
+    let kids = children(key);
+    let hs = census_sink_take();
+    let owned = hs.into_iter().filter(|h| !rooted.contains(h)).collect();
+    (kids, owned)
+}
+
+#[inline(never)]
+fn gray_link_child(
+    b: &mut GrayBuilder,
+    x: usize,
+    kid: boa_engine::gc::CensusKey,
+    is_marked: &mut dyn FnMut(boa_engine::gc::CensusKey) -> bool,
+) {
+    // A child of a live box is live.
+    if is_marked(kid) {
+        return;
+    }
+    let (y, is_new) = b.intern(kid);
+    if is_new {
+        b.stack.push(y);
+    }
+    b.edges[x].push(y);
+}
+
+#[inline(never)]
+fn gray_drain_reachable(
+    b: &mut GrayBuilder,
+    rooted: &std::collections::HashSet<u64>,
+    is_marked: &mut dyn FnMut(boa_engine::gc::CensusKey) -> bool,
+    children: &mut dyn FnMut(boa_engine::gc::CensusKey) -> Vec<boa_engine::gc::CensusKey>,
+) {
+    while let Some(x) = b.stack.pop() {
+        let key = b.nodes[x];
+        let (kids, owned) = gray_scan_children(key, rooted, children);
+        b.owned[x] = owned;
+        for kid in kids {
+            gray_link_child(b, x, kid, is_marked);
+        }
+    }
+}
+
+#[inline(never)]
+fn gray_scan_pin(
+    b: &mut GrayBuilder,
+    pin: u64,
+    key: boa_engine::gc::CensusKey,
+    rooted: &std::collections::HashSet<u64>,
+    is_marked: &mut dyn FnMut(boa_engine::gc::CensusKey) -> bool,
+    children: &mut dyn FnMut(boa_engine::gc::CensusKey) -> Vec<boa_engine::gc::CensusKey>,
+) {
+    if is_marked(key) {
+        return;
+    }
+    let (start, is_new) = b.intern(key);
+    if is_new {
+        b.stack.push(start);
+    }
+    b.gray_pins.push((pin, start));
+    gray_drain_reachable(b, rooted, is_marked, children);
+}
+
+#[inline(never)]
+fn gray_scan_pins(
+    b: &mut GrayBuilder,
+    pins: &[u64],
+    keys: &[boa_engine::gc::CensusKey],
+    rooted: &std::collections::HashSet<u64>,
+    is_marked: &mut dyn FnMut(boa_engine::gc::CensusKey) -> bool,
+    children: &mut dyn FnMut(boa_engine::gc::CensusKey) -> Vec<boa_engine::gc::CensusKey>,
+) {
+    // `keys` keeps each pin handle live for the census.
+    for (pin, key) in pins.iter().zip(keys) {
+        gray_scan_pin(b, *pin, *key, rooted, is_marked, children);
+    }
+}
+
+// The census walk runs out of line so its graph bookkeeping stays out of the collector
+// epoch's frame. The unsafe census reads are supplied by the caller's closures, passed as
+// `dyn` so each phase has one non-generic body.
+#[inline(never)]
+fn build_gray_graph(
+    pins: &[u64],
+    keys: &[boa_engine::gc::CensusKey],
+    rooted: std::collections::HashSet<u64>,
+    is_marked: &mut dyn FnMut(boa_engine::gc::CensusKey) -> bool,
+    children: &mut dyn FnMut(boa_engine::gc::CensusKey) -> Vec<boa_engine::gc::CensusKey>,
+) -> GrayGraph {
+    let mut b = GrayBuilder::new();
+    gray_scan_pins(&mut b, pins, keys, &rooted, is_marked, children);
+    finish_gray_graph(&mut b)
+}
+
+type CondenseFn = fn(Vec<(u64, usize)>, &[Vec<usize>], Vec<Vec<u64>>) -> GrayGraph;
+
+#[inline(never)]
+fn finish_gray_graph(b: &mut GrayBuilder) -> GrayGraph {
+    let gray_pins = std::mem::take(&mut b.gray_pins);
+    let edges = std::mem::take(&mut b.edges);
+    let owned = std::mem::take(&mut b.owned);
+    // Keep Tarjan's single-use body out of this frame.
+    let condense_fn: CondenseFn = condense;
+    let condense_fn = std::hint::black_box(condense_fn);
+    condense_fn(gray_pins, &edges, owned)
 }
 
 // Everything an epoch's result depends on. New gray garbage needs a boa
 // allocation (heap bytes), a pin or wrapper change, a release, or a
 // revocation, so an unchanged signature means the last epoch's weakening
 // still stands and a rerun would only redo it.
+#[inline(never)]
 fn cc_idle_sig() -> [u64; 9] {
     let (v8, boa, wrappers, rel_v8, rel_boa) = bridge_pin_stats();
     let heap = boa_engine::gc::heap_stats().0 as u64;
@@ -716,16 +908,14 @@ fn cc_idle_sig() -> [u64; 9] {
     ]
 }
 
-/// One collector epoch: retire the previous epoch's weak pins, then weaken the gray graph's V8
-/// pins behind their keepers. With `idle_skip`, an epoch whose inputs are unchanged is skipped.
-/// Returns the epoch's wall time in ms (0 when nothing ran).
-pub(crate) fn cycle_collect(idle_skip: bool) -> f64 {
-    use std::collections::HashMap;
-    if !weak_available()
-        || (PIN_WRAPPER.with(|m| m.borrow().is_empty()) && !CC_ACTIVE.with(Cell::get))
-    {
-        return 0.0;
-    }
+#[inline(never)]
+fn cc_idle_matches() -> bool {
+    let sig = cc_idle_sig();
+    CC.with(|s| s.borrow().idle_sig.as_ref() == Some(&sig))
+}
+
+#[inline(never)]
+fn cc_should_skip(idle_skip: bool) -> bool {
     if idle_skip {
         let backing_off = CC.with(|s| {
             let mut s = s.borrow_mut();
@@ -737,22 +927,19 @@ pub(crate) fn cycle_collect(idle_skip: bool) -> f64 {
             wait
         });
         if backing_off {
-            return 0.0;
+            return true;
         }
     }
-    if idle_skip && CC.with(|s| s.borrow().idle_sig) == Some(cc_idle_sig()) {
+    if idle_skip && cc_idle_matches() {
         CC.with(|s| s.borrow_mut().skipped += 1);
-        return 0.0;
+        return true;
     }
-    let started = js_sys::Date::now();
-    drain_v8_releases();
-    // The census reads only the boa heap and which pins have wrappers, never
-    // the V8 slab, so it can run before the last epoch's state is retired.
-    let g = gray_graph();
-    let gray_sig = gray_graph_sig(&g);
-    // The last epoch's keepers still stand if the graph is unchanged, nothing revoked them and no
-    // watched wrapper came or went.
-    let carried = CC.with(|s| {
+    false
+}
+
+#[inline(never)]
+fn cc_carry_epoch(gray_sig: u64) -> bool {
+    CC.with(|s| {
         let mut st = s.borrow_mut();
         let carry = st.keepers.is_some()
             && st.gray_sig == Some(gray_sig)
@@ -762,10 +949,11 @@ pub(crate) fn cycle_collect(idle_skip: bool) -> f64 {
             st.carried += 1;
         }
         carry
-    });
-    if carried {
-        return cc_finish_epoch(started, gray_sig, g.pins.len());
-    }
+    })
+}
+
+#[inline(never)]
+fn cc_retire_previous_epoch() {
     let epochs = CC.with(|s| s.borrow().comps.len());
     for c in 0..epochs {
         cc_revoke(c);
@@ -776,65 +964,211 @@ pub(crate) fn cycle_collect(idle_skip: bool) -> f64 {
         s.pin_comp.clear();
         s.keepers = None;
     });
-    // A keeper per SCC holds its own V8 values plus its children's keepers, so a wrapper keeps
-    // alive exactly what its boa object reaches.
+}
+
+#[inline(never)]
+fn cc_keeper_v8(h: u64) -> Option<JsValue> {
+    V8.with(|t| t.borrow().get(h))
+}
+
+#[inline(never)]
+fn cc_keeper_own_one(h: u64) -> Option<(u64, JsValue)> {
+    if cc_weak_state(h).is_some() {
+        return None;
+    }
+    let v = cc_keeper_v8(h)?;
+    if v.is_object() || v.is_function() {
+        Some((h, v))
+    } else {
+        None
+    }
+}
+
+#[inline(never)]
+fn cc_keeper_own(handles: &[u64]) -> Vec<(u64, JsValue)> {
+    let mut own = Vec::new();
+    for &h in handles {
+        if let Some(entry) = cc_keeper_own_one(h) {
+            own.push(entry);
+        }
+    }
+    own
+}
+
+#[inline(never)]
+fn cc_keeper_kid(c: usize, keeper: &[Option<JsValue>]) -> Option<&JsValue> {
+    keeper[c].as_ref()
+}
+
+#[inline(never)]
+fn cc_keeper_kids<'a>(children: &[usize], keeper: &'a [Option<JsValue>]) -> Vec<&'a JsValue> {
+    let mut kids = Vec::new();
+    for &c in children {
+        if let Some(k) = cc_keeper_kid(c, keeper) {
+            kids.push(k);
+        }
+    }
+    kids
+}
+
+#[inline(never)]
+fn cc_keeper_push_own(arr: &Array, own: &[(u64, JsValue)]) {
+    for (_, v) in own {
+        arr.push(v);
+    }
+}
+
+#[inline(never)]
+fn cc_keeper_push_kids(arr: &Array, kids: &[&JsValue]) {
+    for &k in kids {
+        arr.push(k);
+    }
+}
+
+#[inline(never)]
+fn cc_keeper_array(own: &[(u64, JsValue)], kids: &[&JsValue]) -> JsValue {
+    let arr = Array::new();
+    cc_keeper_push_own(&arr, own);
+    cc_keeper_push_kids(&arr, kids);
+    arr.into()
+}
+
+#[inline(never)]
+fn cc_keeper_combine(own: &[(u64, JsValue)], kids: &[&JsValue]) -> Option<JsValue> {
+    match (own.len(), kids.len()) {
+        (0, 0) => None,
+        (0, 1) => Some(kids[0].clone()),
+        _ => Some(cc_keeper_array(own, kids)),
+    }
+}
+
+type SccOwnValues = Vec<Vec<(u64, JsValue)>>;
+
+#[inline(never)]
+fn cc_keeper_lists(g: &GrayGraph) -> (Vec<Option<JsValue>>, SccOwnValues) {
     let mut keeper: Vec<Option<JsValue>> = Vec::with_capacity(g.handles.len());
-    let mut values: Vec<Vec<(u64, JsValue)>> = Vec::with_capacity(g.handles.len());
+    let mut values: SccOwnValues = Vec::with_capacity(g.handles.len());
     for s in 0..g.handles.len() {
-        let own: Vec<(u64, JsValue)> = g.handles[s]
-            .iter()
-            .filter(|h| cc_weak_state(**h).is_none())
-            .filter_map(|&h| V8.with(|t| t.borrow().get(h)).map(|v| (h, v)))
-            .filter(|(_, v)| v.is_object() || v.is_function())
-            .collect();
-        let kids: Vec<&JsValue> = g.children[s]
-            .iter()
-            .filter_map(|&c| keeper[c].as_ref())
-            .collect();
-        keeper.push(match (own.len(), kids.len()) {
-            (0, 0) => None,
-            (0, 1) => Some(kids[0].clone()),
-            _ => {
-                let arr = Array::new();
-                for (_, v) in &own {
-                    arr.push(v);
-                }
-                for k in kids {
-                    arr.push(k);
-                }
-                Some(arr.into())
-            }
-        });
+        let own = cc_keeper_own(&g.handles[s]);
+        let entry = {
+            let kids = cc_keeper_kids(&g.children[s], &keeper);
+            cc_keeper_combine(&own, &kids)
+        };
+        keeper.push(entry);
         values.push(own);
     }
+    (keeper, values)
+}
+
+#[inline(never)]
+fn cc_keeper_set(keepers: &WeakMap, pin: u64, k: &JsValue) {
+    let Some(w) = pin_wrapper(pin) else {
+        return;
+    };
+    if !w.is_object() && !w.is_function() {
+        return;
+    }
+    keepers.set(w.unchecked_ref(), k);
+}
+
+#[inline(never)]
+fn cc_keeper_bind(g: &GrayGraph, keeper: &[Option<JsValue>]) -> WeakMap {
     // The ephemerons must be in place before any slab entry turns weak: a
     // V8 GC can run at any allocation below.
     let keepers = WeakMap::new();
     for &(pin, s) in &g.pins {
-        let Some(k) = &keeper[s] else { continue };
-        let w = pin_wrapper(pin);
-        if let Some(w) = w.filter(|w| w.is_object() || w.is_function()) {
-            keepers.set(w.unchecked_ref(), k);
-        }
+        let Some(k) = keeper[s].as_ref() else {
+            continue;
+        };
+        cc_keeper_set(&keepers, pin, k);
     }
-    let mut comp_of: HashMap<usize, usize> = HashMap::new();
-    let mut comps: Vec<Vec<u64>> = Vec::new();
+    keepers
+}
+
+// A keeper per SCC holds its own V8 values plus its children's keepers, so a wrapper keeps
+// alive exactly what its boa object reaches.
+#[inline(never)]
+fn cc_build_keepers(g: &GrayGraph) -> (SccOwnValues, WeakMap) {
+    let (keeper, values) = cc_keeper_lists(g);
+    let keepers = cc_keeper_bind(g, &keeper);
+    (values, keepers)
+}
+
+struct CcWeakenState {
+    comp_of: std::collections::HashMap<usize, usize>,
+    comps: Vec<Vec<u64>>,
+    done: std::collections::HashSet<u64>,
+}
+
+#[inline(never)]
+fn cc_weaken_replace(h: u64, v: &JsValue) -> bool {
+    let Some(w) = make_weak(v) else {
+        return false;
+    };
+    V8.with(|t| t.borrow_mut().replace(h, w));
+    true
+}
+
+#[inline(never)]
+fn cc_weaken_comp(
+    comp_of: &mut std::collections::HashMap<usize, usize>,
+    comps: &mut Vec<Vec<u64>>,
+    group: usize,
+    h: u64,
+) {
+    let c = *comp_of.entry(group).or_insert_with(|| {
+        comps.push(Vec::new());
+        comps.len() - 1
+    });
+    comps[c].push(h);
+}
+
+#[inline(never)]
+fn cc_weaken_one(g: &GrayGraph, s: usize, h: u64, v: &JsValue, st: &mut CcWeakenState) {
+    if !st.done.insert(h) {
+        return;
+    }
+    if !cc_weaken_replace(h, v) {
+        return;
+    }
+    cc_weaken_comp(&mut st.comp_of, &mut st.comps, g.group[s], h);
+}
+
+#[inline(never)]
+fn cc_weaken_take(
+    st: &mut CcWeakenState,
+) -> (std::collections::HashMap<usize, usize>, Vec<Vec<u64>>) {
+    let comp_of = std::mem::take(&mut st.comp_of);
+    let comps = std::mem::take(&mut st.comps);
+    (comp_of, comps)
+}
+
+#[inline(never)]
+fn cc_weaken_values(
+    g: &GrayGraph,
+    values: SccOwnValues,
+) -> (std::collections::HashMap<usize, usize>, Vec<Vec<u64>>) {
     // A handle shared by several SCCs is weakened once; condense put its owners in one group.
-    let mut done = std::collections::HashSet::new();
+    let mut st = Box::new(CcWeakenState {
+        comp_of: std::collections::HashMap::new(),
+        comps: Vec::new(),
+        done: std::collections::HashSet::new(),
+    });
     for (s, own) in values.into_iter().enumerate() {
         for (h, v) in own {
-            if !done.insert(h) {
-                continue;
-            }
-            let Some(w) = make_weak(&v) else { continue };
-            V8.with(|t| t.borrow_mut().replace(h, w));
-            let c = *comp_of.entry(g.group[s]).or_insert_with(|| {
-                comps.push(Vec::new());
-                comps.len() - 1
-            });
-            comps[c].push(h);
+            cc_weaken_one(g, s, h, &v, &mut st);
         }
     }
+    cc_weaken_take(&mut st)
+}
+
+#[inline(never)]
+fn cc_install_epoch(
+    g: &GrayGraph,
+    keepers: WeakMap,
+    comp_of: std::collections::HashMap<usize, usize>,
+    comps: Vec<Vec<u64>>,
+) {
     CC.with(|st| {
         let mut st = st.borrow_mut();
         for (c, hs) in comps.iter().enumerate() {
@@ -852,9 +1186,45 @@ pub(crate) fn cycle_collect(idle_skip: bool) -> f64 {
         st.keepers = Some(keepers);
     });
     cc_sync_active();
+}
+
+/// One collector epoch: retire the previous epoch's weak pins, then weaken the gray graph's V8
+/// pins behind their keepers. With `idle_skip`, an epoch whose inputs are unchanged is skipped.
+/// Returns the epoch's wall time in ms (0 when nothing ran).
+#[inline(never)]
+pub(crate) fn cycle_collect(idle_skip: bool) -> f64 {
+    if !weak_available()
+        || (PIN_WRAPPER.with(|m| m.borrow().is_empty()) && !CC_ACTIVE.with(Cell::get))
+    {
+        return 0.0;
+    }
+    if cc_should_skip(idle_skip) {
+        return 0.0;
+    }
+    let started = js_sys::Date::now();
+    drain_v8_releases();
+    // The census reads only the boa heap and which pins have wrappers, never
+    // the V8 slab, so it can run before the last epoch's state is retired.
+    let g = gray_graph();
+    let gray_sig = gray_graph_sig(&g);
+    // The last epoch's keepers still stand if the graph is unchanged, nothing revoked them and no
+    // watched wrapper came or went.
+    if cc_carry_epoch(gray_sig) {
+        return cc_finish_epoch(started, gray_sig, g.pins.len());
+    }
+    cc_run_epoch(&g, started, gray_sig)
+}
+
+#[inline(never)]
+fn cc_run_epoch(g: &GrayGraph, started: f64, gray_sig: u64) -> f64 {
+    cc_retire_previous_epoch();
+    let (values, keepers) = cc_build_keepers(g);
+    let (comp_of, comps) = cc_weaken_values(g, values);
+    cc_install_epoch(g, keepers, comp_of, comps);
     cc_finish_epoch(started, gray_sig, g.pins.len())
 }
 
+#[inline(never)]
 fn cc_finish_epoch(started: f64, gray_sig: u64, gray_pins: usize) -> f64 {
     CC.with(|st| {
         let mut st = st.borrow_mut();
@@ -902,7 +1272,13 @@ pub(crate) fn cycle_stats() -> String {
 impl boa_engine::JsData for KsV8Release {}
 impl Drop for KsV8Release {
     fn drop(&mut self) {
-        V8_RELEASE_QUEUE.with(|q| q.borrow_mut().push(self.handle));
+        V8_RELEASE_QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            q.push(self.handle);
+            if let Some(t) = self.this_handle {
+                q.push(t);
+            }
+        });
         V8_RELEASE_PENDING.with(|p| p.set(true));
     }
 }
@@ -944,52 +1320,93 @@ pub(crate) fn boa_buffer_bytes(v: &JsValue) -> Option<js_sys::Uint8Array> {
     })?
 }
 
+#[inline(never)]
+fn drain_fn_pin_refs(pending: &mut Vec<u64>) {
+    FN_PIN_REFS.with(|r| {
+        let mut refs = r.borrow_mut();
+        pending.retain_mut(|&mut h| {
+            let Some(n) = refs.get_mut(&h) else {
+                return true;
+            };
+            *n -= 1;
+            if *n > 0 {
+                return false;
+            }
+            refs.remove(&h);
+            true
+        });
+    });
+}
+
+#[inline(never)]
+fn drain_release_pins(pending: &[u64]) {
+    V8.with(|t| {
+        let mut t = t.borrow_mut();
+        for &h in pending {
+            // Brand verdicts are keyed by pin handle; a released pin's
+            // slot will be reused, so the stale verdict must go too.
+            crate::js::dom_fastpath::evict_handle(h);
+            t.release(h);
+        }
+    });
+}
+
+#[inline(never)]
+fn drain_pin_weak_boa(pending: &[u64]) {
+    PIN_WEAK_BOA.with(|pins| {
+        let mut pins = pins.borrow_mut();
+        WEAK_BOA.with(|slab| {
+            let mut slab = slab.borrow_mut();
+            for &h in pending {
+                if let Some(w) = pins.remove(&h) {
+                    slab.release(w);
+                }
+            }
+        });
+    });
+}
+
+#[inline(never)]
+fn drain_cc_weak(pending: &[u64]) {
+    CC.with(|s| {
+        let mut s = s.borrow_mut();
+        for &h in pending {
+            s.weak.remove(&h);
+        }
+    });
+}
+
+// Out of line: the common empty-queue check is two loads, and inlining the drains put their
+// slab borrow and unwind paths in every bridge frame.
+#[inline(never)]
 fn drain_v8_releases() {
     if !V8_RELEASE_PENDING.with(Cell::get) {
         return;
     }
     V8_RELEASE_PENDING.with(|p| p.set(false));
-    let pending = V8_RELEASE_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    let mut pending = V8_RELEASE_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
     if pending.is_empty() {
         return;
     }
-    V8.with(|t| {
-        let mut t = t.borrow_mut();
-        for h in pending {
-            // A function pin is shared by every (fn, receiver) proxy, and a receiver's pin
-            // by its method proxies: either goes only when the last holder is collected.
-            let shared = FN_PIN_REFS.with(|r| {
-                let mut r = r.borrow_mut();
-                let Some(n) = r.get_mut(&h) else {
-                    return false;
-                };
-                *n -= 1;
-                if *n > 0 {
-                    return true;
-                }
-                r.remove(&h);
-                false
-            });
-            if shared {
-                continue;
-            }
-            // Brand verdicts are keyed by pin handle; a released pin's
-            // slot will be reused, so the stale verdict must go too.
-            crate::js::dom_fastpath::evict_handle(h);
-            t.release(h);
-            if let Some(w) = PIN_WEAK_BOA.with(|m| m.borrow_mut().remove(&h)) {
-                WEAK_BOA.with(|t| t.borrow_mut().release(w));
-            }
-            CC.with(|s| s.borrow_mut().weak.remove(&h));
-        }
-    });
+    // Each thread_local is borrowed once for the whole batch: per-handle borrows were 2.7% of
+    // a bridged call. Nothing below runs page JS or re-enters another of these cells.
+    // A function pin is shared by every (fn, receiver) proxy, and a receiver's pin by its
+    // method proxies: either goes only when the last holder is collected.
+    drain_fn_pin_refs(&mut pending);
+    if pending.is_empty() {
+        return;
+    }
+    drain_release_pins(&pending);
+    drain_pin_weak_boa(&pending);
+    drain_cc_weak(&pending);
 }
 
 // Live boa holders per shared V8 pin: functions, and the receivers method proxies keep
-// (see drain_v8_releases); a pin with no entry is held by one proxy alone.
+// (see drain_v8_releases); a pin with no entry is held by one proxy alone. Keys are
+// internal handles, so FxHash keeps SipHash-1-3 off the per-call path.
 thread_local! {
-    static FN_PIN_REFS: RefCell<std::collections::HashMap<u64, u32>> =
-        RefCell::new(std::collections::HashMap::new());
+    static FN_PIN_REFS: RefCell<rustc_hash::FxHashMap<u64, u32>> =
+        const { RefCell::new(std::collections::HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
 }
 
 // Weak boa-object handles for the identity caches: an entry must find
@@ -1004,8 +1421,8 @@ thread_local! {
 // weak_boa_get recycled stayed forever once V8 dropped the cache key,
 // together with its boa_gc ephemeron, one per proxy ever minted.
 thread_local! {
-    static PIN_WEAK_BOA: RefCell<std::collections::HashMap<u64, u64>> =
-        RefCell::new(std::collections::HashMap::new());
+    static PIN_WEAK_BOA: RefCell<rustc_hash::FxHashMap<u64, u64>> =
+        const { RefCell::new(std::collections::HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
 }
 
 pub(crate) fn weak_boa_live() -> usize {
@@ -1027,16 +1444,37 @@ fn weak_boa_get(h: u64) -> Option<JsObject> {
     up
 }
 
-/// The V8 pin behind `o` only if `o` ITSELF is our proxy: it reads proxy slots, never
-/// [[Get]], so a boa class inheriting a bridged one cannot cross as its parent.
-pub(crate) fn bridged_v8_handle(o: &JsObject, ctx: &mut Context) -> Option<u64> {
-    let (target, handler) = o
-        .downcast_ref::<boa_engine::builtins::proxy::Proxy>()?
-        .target_and_handler()?;
+// Slot-only check for a bridged proxy handle, never touching `&mut Context` so callers
+// may invoke it inside `BoaValue::with_object` without cloning the `JsObject`.
+#[inline]
+fn bridged_v8_handle_slots(o: &JsObject) -> Option<u64> {
+    let proxy = o.downcast_ref::<boa_engine::builtins::proxy::Proxy>()?;
+    let (target, handler) = proxy.target_and_handler_ref()?;
     if !handler.is::<HostProxyTraps>() {
         return None;
     }
-    read_handle(&target, "__ks_h", ctx)
+    read_v8_handle_slots(target)
+}
+
+/// The V8 pin behind `o` only if `o` ITSELF is our proxy: it reads proxy slots, never
+/// [[Get]], so a boa class inheriting a bridged one cannot cross as its parent.
+#[inline(never)]
+pub(crate) fn bridged_v8_handle(o: &JsObject, ctx: &mut Context) -> Option<u64> {
+    // Borrowed, not `target_and_handler`: both are cloned Gc handles, and this runs on
+    // every object crossing and every method call trap.
+    let proxy = o.downcast_ref::<boa_engine::builtins::proxy::Proxy>()?;
+    let (target, handler) = proxy.target_and_handler_ref()?;
+    if !handler.is::<HostProxyTraps>() {
+        return None;
+    }
+    if let Some(handle) = read_v8_handle_slots(target) {
+        return Some(handle);
+    }
+    // The cold `__ks_h` [[Get]] can run page code, so it takes its own target handle
+    // before the proxy borrow drops.
+    let target = target.clone();
+    drop(proxy);
+    read_v8_handle_slow(&target, ctx)
 }
 
 fn pin(v: JsValue) -> u64 {
@@ -1077,6 +1515,7 @@ fn pin_boa(o: JsObject) -> u64 {
     BOA.with(|t| t.borrow_mut().insert(o))
 }
 
+#[inline(never)]
 fn get_boa(handle: u64) -> Option<JsObject> {
     cc_touch_pin(handle);
     BOA.with(|t| t.borrow().get(handle))
@@ -1097,10 +1536,7 @@ fn our_v8_register(v: &JsValue, handle: u64) {
     OUR_V8.with(|c| {
         let mut b = c.borrow_mut();
         let m = b.get_or_insert_with(WeakMap::new);
-        m.set(
-            v.unchecked_ref::<Object>(),
-            &JsValue::from_f64(handle as f64),
-        );
+        weakmap_set_u64(m, v.unchecked_ref::<Object>(), handle);
     });
 }
 
@@ -1108,14 +1544,13 @@ fn our_v8_lookup_obj(v: &JsValue) -> Option<u64> {
     OUR_V8.with(|c| {
         let b = c.borrow();
         let m = b.as_ref()?;
-        // The map holds numbers only, so a miss reads undefined and one get()
-        // answers both questions: one crossing instead of has() then get().
-        m.get(v.unchecked_ref::<Object>())
-            .as_f64()
-            .map(|n| n as u64)
+        // The map holds numbers only, so -1 from the helper answers both questions:
+        // one read instead of has() then get().
+        weakmap_get_u64(m, v.unchecked_ref::<Object>())
     })
 }
 
+#[inline(never)]
 fn our_v8_lookup(v: &JsValue) -> Option<u64> {
     if !v.is_object() && !v.is_function() {
         return None;
@@ -1123,6 +1558,7 @@ fn our_v8_lookup(v: &JsValue) -> Option<u64> {
     our_v8_lookup_obj(v)
 }
 
+#[inline(never)]
 fn v8_builtin_prototype(name: &str) -> Option<JsValue> {
     let global = js_sys::global();
     let ctor = Reflect::get(&global, &JsValue::from_str(name)).ok()?;
@@ -1134,6 +1570,7 @@ fn v8_builtin_prototype(name: &str) -> Option<JsValue> {
     }
 }
 
+#[inline(never)]
 fn boa_builtin_ctor_name(o: &JsObject, ctx: &Context) -> Option<&'static str> {
     let proto = o.prototype()?;
     let c = ctx.intrinsics().constructors();
@@ -1181,40 +1618,132 @@ const INTRINSIC_CTOR_NAMES: [&str; 24] = [
     "URIError",
 ];
 
-fn boa_intrinsic_ctor_name(o: &JsObject, ctx: &Context) -> Option<&'static str> {
+#[inline(never)]
+fn boa_intrinsic_ctor_name_g1(o: &JsObject, ctx: &Context) -> Option<&'static str> {
     let c = ctx.intrinsics().constructors();
-    let ctors = [
-        c.object(),
-        c.array(),
-        c.function(),
-        c.string(),
-        c.number(),
-        c.boolean(),
-        c.date(),
-        c.regexp(),
-        c.map(),
-        c.set(),
-        c.weak_map(),
-        c.weak_set(),
-        c.weak_ref(),
-        c.promise(),
-        c.symbol(),
-        c.bigint(),
-        c.array_buffer(),
-        c.data_view(),
-        c.error(),
-        c.type_error(),
-        c.range_error(),
-        c.syntax_error(),
-        c.reference_error(),
-        c.uri_error(),
-    ];
-    for (name, sc) in INTRINSIC_CTOR_NAMES.iter().zip(ctors.iter()) {
-        if JsObject::equals(o, &sc.constructor()) {
-            return Some(name);
-        }
+    if JsObject::equals(o, &c.object().constructor()) {
+        return Some("Object");
+    }
+    if JsObject::equals(o, &c.array().constructor()) {
+        return Some("Array");
+    }
+    if JsObject::equals(o, &c.function().constructor()) {
+        return Some("Function");
+    }
+    if JsObject::equals(o, &c.string().constructor()) {
+        return Some("String");
     }
     None
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_name_g2(o: &JsObject, ctx: &Context) -> Option<&'static str> {
+    let c = ctx.intrinsics().constructors();
+    if JsObject::equals(o, &c.number().constructor()) {
+        return Some("Number");
+    }
+    if JsObject::equals(o, &c.boolean().constructor()) {
+        return Some("Boolean");
+    }
+    if JsObject::equals(o, &c.date().constructor()) {
+        return Some("Date");
+    }
+    if JsObject::equals(o, &c.regexp().constructor()) {
+        return Some("RegExp");
+    }
+    None
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_name_g3(o: &JsObject, ctx: &Context) -> Option<&'static str> {
+    let c = ctx.intrinsics().constructors();
+    if JsObject::equals(o, &c.map().constructor()) {
+        return Some("Map");
+    }
+    if JsObject::equals(o, &c.set().constructor()) {
+        return Some("Set");
+    }
+    if JsObject::equals(o, &c.weak_map().constructor()) {
+        return Some("WeakMap");
+    }
+    if JsObject::equals(o, &c.weak_set().constructor()) {
+        return Some("WeakSet");
+    }
+    None
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_name_g4(o: &JsObject, ctx: &Context) -> Option<&'static str> {
+    let c = ctx.intrinsics().constructors();
+    if JsObject::equals(o, &c.weak_ref().constructor()) {
+        return Some("WeakRef");
+    }
+    if JsObject::equals(o, &c.promise().constructor()) {
+        return Some("Promise");
+    }
+    if JsObject::equals(o, &c.symbol().constructor()) {
+        return Some("Symbol");
+    }
+    if JsObject::equals(o, &c.bigint().constructor()) {
+        return Some("BigInt");
+    }
+    None
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_name_g5(o: &JsObject, ctx: &Context) -> Option<&'static str> {
+    let c = ctx.intrinsics().constructors();
+    if JsObject::equals(o, &c.array_buffer().constructor()) {
+        return Some("ArrayBuffer");
+    }
+    if JsObject::equals(o, &c.data_view().constructor()) {
+        return Some("DataView");
+    }
+    if JsObject::equals(o, &c.error().constructor()) {
+        return Some("Error");
+    }
+    if JsObject::equals(o, &c.type_error().constructor()) {
+        return Some("TypeError");
+    }
+    None
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_name_g6(o: &JsObject, ctx: &Context) -> Option<&'static str> {
+    let c = ctx.intrinsics().constructors();
+    if JsObject::equals(o, &c.range_error().constructor()) {
+        return Some("RangeError");
+    }
+    if JsObject::equals(o, &c.syntax_error().constructor()) {
+        return Some("SyntaxError");
+    }
+    if JsObject::equals(o, &c.reference_error().constructor()) {
+        return Some("ReferenceError");
+    }
+    if JsObject::equals(o, &c.uri_error().constructor()) {
+        return Some("URIError");
+    }
+    None
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_name(o: &JsObject, ctx: &Context) -> Option<&'static str> {
+    if let Some(n) = boa_intrinsic_ctor_name_g1(o, ctx) {
+        return Some(n);
+    }
+    if let Some(n) = boa_intrinsic_ctor_name_g2(o, ctx) {
+        return Some(n);
+    }
+    if let Some(n) = boa_intrinsic_ctor_name_g3(o, ctx) {
+        return Some(n);
+    }
+    if let Some(n) = boa_intrinsic_ctor_name_g4(o, ctx) {
+        return Some(n);
+    }
+    if let Some(n) = boa_intrinsic_ctor_name_g5(o, ctx) {
+        return Some(n);
+    }
+    boa_intrinsic_ctor_name_g6(o, ctx)
 }
 
 // Snapshot constructors mapped to Boa; read other globals, including DOMException, live.
@@ -1227,7 +1756,7 @@ fn v8_intrinsic(name: &str) -> Option<JsValue> {
 }
 
 fn v8_intrinsic_ctor_name_fn(v: &JsValue) -> Option<&'static str> {
-    let i = v8_intrinsics().by_fn.get(v).as_f64()?;
+    let i = weakmap_get_u64(&v8_intrinsics().by_fn, v.unchecked_ref::<Object>())?;
     INTRINSIC_CTOR_NAMES.get(i as usize).copied()
 }
 
@@ -1239,41 +1768,144 @@ fn v8_intrinsic_ctor_name(v: &JsValue) -> Option<&'static str> {
     v8_intrinsic_ctor_name_fn(v)
 }
 
-thread_local! {
-    // V8 strings for property keys that cross the bridge. Re-encoding the key on
-    // every access was ~23% of a bridged method call (TextDecoder on the JS side).
-    static V8_KEYS: RefCell<std::collections::HashMap<String, JsValue>> =
-        RefCell::new(std::collections::HashMap::new());
+// Page-supplied keys must not hash into a predictable bucket order, but foldhash's
+// 128-bit folded multiply is software `__ashlti3` on wasm32. A seeded FxHasher is one
+// multiply per word, and the seed keeps the order per isolate; a `usize` seed is one
+// 32-bit multiply there, where `write_u64` splits into two.
+#[derive(Clone, Copy)]
+struct SeededFxBuildHasher {
+    seed: usize,
 }
 
-// Short boa strings crossing as values (element types, class names, keys in
-// ownKeys) repeat per render; each crossing was a TextDecoder call in the glue.
-thread_local! {
-    static V8_STRS: RefCell<std::collections::HashMap<JsString, JsValue>> =
-        RefCell::new(std::collections::HashMap::new());
-}
+impl std::hash::BuildHasher for SeededFxBuildHasher {
+    type Hasher = rustc_hash::FxHasher;
 
-#[cfg_attr(hotpath_wasm, hotpath::measure)]
-pub(crate) fn boa_str_to_v8(s: &JsString) -> JsValue {
-    if s.len() > 64 {
-        return boa_units_to_v8(s);
+    // One multiply per map construction, and it was 2.0% out of line.
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        let mut h = rustc_hash::FxHasher::default();
+        std::hash::Hasher::write_usize(&mut h, self.seed);
+        h
     }
-    if let Some(v) = V8_STRS.with(|m| m.borrow().get(s).cloned()) {
+}
+
+// One seed per isolate. getrandom reaches crypto.getRandomValues on wasm32, where std's
+// RandomState is pointer-derived, so RandomState only seeds when entropy is unavailable.
+fn page_hash_seed() -> usize {
+    let mut bytes = [0u8; std::mem::size_of::<usize>()];
+    if getrandom::getrandom(&mut bytes).is_ok() {
+        return usize::from_ne_bytes(bytes);
+    }
+    let random_state = std::collections::hash_map::RandomState::new();
+    std::hash::BuildHasher::hash_one(&random_state, 0u64) as usize
+}
+
+thread_local! {
+    static PAGE_HASH_SEED: usize = page_hash_seed();
+}
+
+fn page_hash_map<K>() -> std::collections::HashMap<K, JsValue, SeededFxBuildHasher> {
+    std::collections::HashMap::with_hasher(SeededFxBuildHasher {
+        seed: PAGE_HASH_SEED.with(|s| *s),
+    })
+}
+
+// The three short-string caches share one shape: borrowed key -> cached V8 string.
+type V8StringCache<K> = RefCell<std::collections::HashMap<K, JsValue, SeededFxBuildHasher>>;
+
+// Page values churn faster than property keys, so the ASCII value cache is half the key cache.
+const V8_ASCII_STRS_CAP: usize = 2048;
+const V8_STRS_CAP: usize = 4096;
+const V8_KEYS_CAP: usize = 4096;
+
+thread_local! {
+    // V8 strings for short ASCII property keys. Re-encoding a key on every access was ~23% of
+    // a bridged method call (TextDecoder on the JS side). Only `v8_key` inserts, so a page's
+    // generated values cannot evict the keys every trap reads.
+    static V8_KEYS: V8StringCache<String> = RefCell::new(page_hash_map());
+}
+
+// Short ASCII strings crossing as values (element types, attribute values): repeated ones
+// ("div", "data-id") repeat per render and cache by their bytes, and the cap bounds a page
+// that mints unique ones.
+thread_local! {
+    static V8_ASCII_STRS: V8StringCache<String> = RefCell::new(page_hash_map());
+}
+
+// Short boa strings with no ASCII `&str` form (wider, or Latin-1 non-ASCII) crossing as
+// values (element types, class names, keys in ownKeys) repeat per render; each crossing
+// was a TextDecoder call in the glue.
+thread_local! {
+    static V8_STRS: V8StringCache<JsString> = RefCell::new(page_hash_map());
+}
+
+// One lookup/clear/insert flow for the three caches. A hit answers from the borrowed key,
+// so a cached string never allocates; only a miss builds the key the map stores.
+fn cached_v8_string<K, Q, F>(
+    cache: &'static std::thread::LocalKey<V8StringCache<K>>,
+    key: &Q,
+    cap: usize,
+    mint: F,
+) -> JsValue
+where
+    K: std::borrow::Borrow<Q> + std::hash::Hash + Eq,
+    Q: std::hash::Hash + Eq + ?Sized,
+    F: FnOnce() -> (K, JsValue),
+{
+    if let Some(v) = cache.with(|m| m.borrow().get(key).cloned()) {
         return v;
     }
-    let v = boa_units_to_v8(s);
-    V8_STRS.with(|m| {
+    let (owned, v) = mint();
+    cache.with(|m| {
         let mut m = m.borrow_mut();
-        if m.len() >= 4096 {
+        if m.len() >= cap {
             m.clear();
         }
-        m.insert(s.clone(), v.clone());
+        m.insert(owned, v.clone());
     });
     v
 }
 
+// A Latin-1 string that is pure ASCII is already UTF-8, so it reaches V8 straight
+// from the boa buffer; wider strings must retain their original code units.
+fn ascii_latin1(s: &JsString) -> Option<&str> {
+    match s.as_str().variant() {
+        JsStrVariant::Latin1(bytes) if bytes.is_ascii() => {
+            // SAFETY: every byte checked < 0x80 (ASCII is valid UTF-8).
+            Some(unsafe { str::from_utf8_unchecked(bytes) })
+        }
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn non_ascii_str_to_v8(s: &JsString) -> JsValue {
+    if s.len() > 64 {
+        return boa_units_to_v8(s);
+    }
+    cached_v8_string(&V8_STRS, s, V8_STRS_CAP, || (s.clone(), boa_units_to_v8(s)))
+}
+
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+#[inline(never)]
+pub(crate) fn boa_str_to_v8(s: &JsString) -> JsValue {
+    let Some(text) = ascii_latin1(s) else {
+        return non_ascii_str_to_v8(s);
+    };
+    if s.len() > 64 {
+        return JsValue::from_str(text);
+    }
+    // A short ASCII string reaching this path is a value, so it caches by its bytes in
+    // V8_ASCII_STRS. The key path (`boa_key_str_to_v8`) owns V8_KEYS, which keeps a page's
+    // generated values (`"val-" + i`) from clearing the hot property keys.
+    cached_v8_string(&V8_ASCII_STRS, text, V8_ASCII_STRS_CAP, || {
+        (text.to_owned(), JsValue::from_str(text))
+    })
+}
+
 // Canonical decimal u32 index (`"0"` or `[1-9][0-9]*` <= u32::MAX) maps to a raw JS number
-// key so Reflect.get/set/has skip string decoding and never thrash V8_STRS.
+// key so Reflect.get/set/has skip string decoding and never thrash V8_KEYS.
 fn parse_canonical_u32_index(s: &JsString) -> Option<u32> {
     let bytes = match s.as_str().variant() {
         JsStrVariant::Latin1(b) => b,
@@ -1300,11 +1932,16 @@ fn parse_canonical_u32_index(s: &JsString) -> Option<u32> {
     u32::try_from(n).ok()
 }
 
+// A property key, so it owns V8_KEYS: the value path (`boa_str_to_v8`) never inserts there,
+// which keeps a page's generated values from evicting the keys every trap reads.
 fn boa_key_str_to_v8(s: &JsString) -> JsValue {
     if let Some(idx) = parse_canonical_u32_index(s) {
         return JsValue::from_f64(f64::from(idx));
     }
-    boa_str_to_v8(s)
+    match ascii_latin1(s) {
+        Some(text) => v8_key(text),
+        None => boa_str_to_v8(s),
+    }
 }
 
 // Borrow a short ASCII JsString as `&str` without allocating on the heap.
@@ -1316,7 +1953,8 @@ fn short_ascii_key<'a>(s: &'a JsString, buf: &'a mut [u8; 24]) -> Option<&'a str
     match s.as_str().variant() {
         JsStrVariant::Latin1(bytes) => {
             if bytes.is_ascii() {
-                str::from_utf8(bytes).ok()
+                // SAFETY: every byte checked < 0x80 (ASCII is valid UTF-8).
+                Some(unsafe { str::from_utf8_unchecked(bytes) })
             } else {
                 None
             }
@@ -1328,29 +1966,21 @@ fn short_ascii_key<'a>(s: &'a JsString, buf: &'a mut [u8; 24]) -> Option<&'a str
                 }
                 *dst = u as u8;
             }
-            str::from_utf8(&buf[..len]).ok()
+            // SAFETY: every unit copied was checked < 0x80 (ASCII is valid UTF-8).
+            Some(unsafe { str::from_utf8_unchecked(&buf[..len]) })
         }
     }
 }
 
-// Keys are a page's property names, so the set is small; the cap only bounds a
-// page that generates keys (`obj["k" + i]`), and long keys skip the cache.
+// Keys are a page's own property names, so the set is small; the cap only bounds a page that
+// generates keys (`obj["k" + i]`), and long strings skip the cache.
 fn v8_key(key: &str) -> JsValue {
     if key.len() > 64 {
         return JsValue::from_str(key);
     }
-    if let Some(v) = V8_KEYS.with(|m| m.borrow().get(key).cloned()) {
-        return v;
-    }
-    let v = JsValue::from_str(key);
-    V8_KEYS.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.len() >= 4096 {
-            m.clear();
-        }
-        m.insert(key.to_owned(), v.clone());
-    });
-    v
+    cached_v8_string(&V8_KEYS, key, V8_KEYS_CAP, || {
+        (key.to_owned(), JsValue::from_str(key))
+    })
 }
 
 struct V8Intrinsics {
@@ -1358,12 +1988,13 @@ struct V8Intrinsics {
     ctors: Vec<Option<JsValue>>,
     // Constructor identity -> index in INTRINSIC_CTOR_NAMES. globals.ts swaps
     // globalThis.Function for a wrapper, so this also holds the realm's real Function, which
-    // page code reaches through the wrapper (`fn.constructor`).
-    by_fn: js_sys::Map,
+    // page code reaches through the wrapper (`fn.constructor`). A WeakMap so `wmGet` reads the
+    // index unboxed; `ctors` and the realm keep every key alive.
+    by_fn: WeakMap,
     // Intrinsic prototype identity -> index in INTRINSIC_CTOR_NAMES. Read once, before page
-    // code can install getters, so mapping a prototype is one Map.get: no V8 excursion (which
-    // re-arms the DOM fast path) and no page getter on the property path.
-    by_proto: js_sys::Map,
+    // code can install getters, so mapping a prototype is one unboxed read: no V8 excursion
+    // (which re-arms the DOM fast path) and no page getter on the property path.
+    by_proto: WeakMap,
 }
 
 thread_local! {
@@ -1391,7 +2022,7 @@ fn v8_intrinsics() -> Rc<V8Intrinsics> {
         return snapshot;
     }
     let global = js_sys::global();
-    let by_fn = js_sys::Map::new();
+    let by_fn = WeakMap::new();
     let ctors: Vec<Option<JsValue>> = INTRINSIC_CTOR_NAMES
         .iter()
         .enumerate()
@@ -1400,19 +2031,24 @@ fn v8_intrinsics() -> Rc<V8Intrinsics> {
             if !v.is_function() {
                 return None;
             }
-            if !by_fn.has(&v) {
-                by_fn.set(&v, &JsValue::from(i as u32));
+            if !by_fn.has(v.unchecked_ref::<Object>()) {
+                weakmap_set_u64(&by_fn, v.unchecked_ref::<Object>(), i as u64);
             }
             Some(v)
         })
         .collect();
-    let by_proto = js_sys::Map::new();
+    let by_proto = WeakMap::new();
     for (i, ctor) in ctors.iter().enumerate() {
         let Some(proto) = ctor.as_ref().and_then(|c| own_data_value(c, "prototype")) else {
             continue;
         };
-        if !by_proto.has(&proto) {
-            by_proto.set(&proto, &JsValue::from(i as u32));
+        // A page can hand a swapped-in constructor a primitive `prototype`, which WeakMap
+        // rejects as a key; a primitive never matches a real prototype anyway.
+        if !proto.is_object() && !proto.is_function() {
+            continue;
+        }
+        if !by_proto.has(proto.unchecked_ref::<Object>()) {
+            weakmap_set_u64(&by_proto, proto.unchecked_ref::<Object>(), i as u64);
         }
     }
     // globals.ts sets the wrapper's `prototype` to the realm's real Function.prototype, whose
@@ -1424,8 +2060,8 @@ fn v8_intrinsics() -> Rc<V8Intrinsics> {
             .and_then(|wrapper| own_data_value(wrapper, "prototype"))
             .and_then(|proto| own_data_value(&proto, "constructor"))
             .filter(|v| v.is_function());
-        if let Some(real) = real.filter(|v| !by_fn.has(v)) {
-            by_fn.set(&real, &JsValue::from(i as u32));
+        if let Some(real) = real.filter(|v| !by_fn.has(v.unchecked_ref::<Object>())) {
+            weakmap_set_u64(&by_fn, real.unchecked_ref::<Object>(), i as u64);
         }
     }
     let snapshot = Rc::new(V8Intrinsics {
@@ -1436,29 +2072,70 @@ fn v8_intrinsics() -> Rc<V8Intrinsics> {
     V8_INTRINSICS.with(|c| c.borrow_mut().get_or_insert(snapshot).clone())
 }
 
-fn boa_intrinsic_ctor(name: &str, ctx: &Context) -> Option<JsObject> {
+#[inline(never)]
+fn boa_intrinsic_ctor_g1(name: &str, ctx: &Context) -> Option<JsObject> {
     let c = ctx.intrinsics().constructors();
     Some(match name {
         "Object" => c.object().constructor(),
         "Array" => c.array().constructor(),
         "Function" => c.function().constructor(),
         "String" => c.string().constructor(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_g2(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
         "Number" => c.number().constructor(),
         "Boolean" => c.boolean().constructor(),
         "Date" => c.date().constructor(),
         "RegExp" => c.regexp().constructor(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_g3(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
         "Map" => c.map().constructor(),
         "Set" => c.set().constructor(),
         "WeakMap" => c.weak_map().constructor(),
         "WeakSet" => c.weak_set().constructor(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_g4(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
         "WeakRef" => c.weak_ref().constructor(),
         "Promise" => c.promise().constructor(),
         "Symbol" => c.symbol().constructor(),
         "BigInt" => c.bigint().constructor(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_g5(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
         "ArrayBuffer" => c.array_buffer().constructor(),
         "DataView" => c.data_view().constructor(),
         "Error" => c.error().constructor(),
         "TypeError" => c.type_error().constructor(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_g6(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
         "RangeError" => c.range_error().constructor(),
         "SyntaxError" => c.syntax_error().constructor(),
         "ReferenceError" => c.reference_error().constructor(),
@@ -1467,31 +2144,90 @@ fn boa_intrinsic_ctor(name: &str, ctx: &Context) -> Option<JsObject> {
     })
 }
 
-// boa's own intrinsic prototype. Read off the intrinsic constructor instead of its `prototype`
-// property so a page patch of that property cannot change the mapping.
-fn boa_intrinsic_prototype(name: &str, ctx: &Context) -> Option<JsObject> {
+#[inline(never)]
+fn boa_intrinsic_ctor(name: &str, ctx: &Context) -> Option<JsObject> {
+    if let Some(o) = boa_intrinsic_ctor_g1(name, ctx) {
+        return Some(o);
+    }
+    if let Some(o) = boa_intrinsic_ctor_g2(name, ctx) {
+        return Some(o);
+    }
+    if let Some(o) = boa_intrinsic_ctor_g3(name, ctx) {
+        return Some(o);
+    }
+    if let Some(o) = boa_intrinsic_ctor_g4(name, ctx) {
+        return Some(o);
+    }
+    if let Some(o) = boa_intrinsic_ctor_g5(name, ctx) {
+        return Some(o);
+    }
+    boa_intrinsic_ctor_g6(name, ctx)
+}
+
+#[inline(never)]
+fn boa_intrinsic_prototype_g1(name: &str, ctx: &Context) -> Option<JsObject> {
     let c = ctx.intrinsics().constructors();
     Some(match name {
         "Object" => c.object().prototype(),
         "Array" => c.array().prototype(),
         "Function" => c.function().prototype(),
         "String" => c.string().prototype(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn boa_intrinsic_prototype_g2(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
         "Number" => c.number().prototype(),
         "Boolean" => c.boolean().prototype(),
         "Date" => c.date().prototype(),
         "RegExp" => c.regexp().prototype(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn boa_intrinsic_prototype_g3(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
         "Map" => c.map().prototype(),
         "Set" => c.set().prototype(),
         "WeakMap" => c.weak_map().prototype(),
         "WeakSet" => c.weak_set().prototype(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn boa_intrinsic_prototype_g4(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
         "WeakRef" => c.weak_ref().prototype(),
         "Promise" => c.promise().prototype(),
         "Symbol" => c.symbol().prototype(),
         "BigInt" => c.bigint().prototype(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn boa_intrinsic_prototype_g5(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
         "ArrayBuffer" => c.array_buffer().prototype(),
         "DataView" => c.data_view().prototype(),
         "Error" => c.error().prototype(),
         "TypeError" => c.type_error().prototype(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn boa_intrinsic_prototype_g6(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
         "RangeError" => c.range_error().prototype(),
         "SyntaxError" => c.syntax_error().prototype(),
         "ReferenceError" => c.reference_error().prototype(),
@@ -1500,53 +2236,96 @@ fn boa_intrinsic_prototype(name: &str, ctx: &Context) -> Option<JsObject> {
     })
 }
 
+// boa's own intrinsic prototype. Read off the intrinsic constructor instead of its `prototype`
+// property so a page patch of that property cannot change the mapping.
+#[inline(never)]
+fn boa_intrinsic_prototype(name: &str, ctx: &Context) -> Option<JsObject> {
+    if let Some(o) = boa_intrinsic_prototype_g1(name, ctx) {
+        return Some(o);
+    }
+    if let Some(o) = boa_intrinsic_prototype_g2(name, ctx) {
+        return Some(o);
+    }
+    if let Some(o) = boa_intrinsic_prototype_g3(name, ctx) {
+        return Some(o);
+    }
+    if let Some(o) = boa_intrinsic_prototype_g4(name, ctx) {
+        return Some(o);
+    }
+    if let Some(o) = boa_intrinsic_prototype_g5(name, ctx) {
+        return Some(o);
+    }
+    boa_intrinsic_prototype_g6(name, ctx)
+}
+
 thread_local! {
     static V8_BOA_CACHE: RefCell<Option<WeakMap>> = const { RefCell::new(None) };
 }
 
 thread_local! {
     static V8_FN_HANDLES: RefCell<Option<WeakMap>> = const { RefCell::new(None) };
-    static METHOD_PROXY_CACHE: RefCell<std::collections::HashMap<(u64, Option<u64>), boa_engine::object::WeakJsObject>> =
-        RefCell::new(std::collections::HashMap::new());
+    static METHOD_PROXY_CACHE: RefCell<rustc_hash::FxHashMap<(u64, Option<u64>), boa_engine::object::WeakJsObject>> =
+        const { RefCell::new(std::collections::HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
     static MPC_SWEEP_AT: Cell<usize> = const { Cell::new(4096) };
 }
 
-fn pin_v8_fn(v: &JsValue) -> u64 {
+// The hit path of `pin_v8_fn`, split out so a repeat method read can skip the three identity
+// lookups: a function in V8_FN_HANDLES is never one of our proxies or an intrinsic, because
+// both paths pin only after those checks miss. A hit also revalidates the pin, which the
+// collector releases once its last proxy dies.
+fn lookup_pinned_v8_fn(v: &JsValue) -> Option<u64> {
     let cached = V8_FN_HANDLES.with(|c| {
         let b = c.borrow();
         let m = b.as_ref()?;
-        // The map holds numbers only, so a miss reads undefined and one get()
-        // answers both questions: one crossing instead of has() then get().
-        m.get(v.unchecked_ref::<Object>())
-            .as_f64()
-            .map(|n| n as u64)
-    });
-    // Revalidate a hit: the pin is released once its last proxy dies.
-    if let Some(h) = cached {
-        cc_touch_v8(h);
-        if cc_weak_state(h).is_none() && V8.with(|t| t.borrow().get(h)).is_some() {
-            return h;
+        // The map holds numbers only, so -1 from the helper answers both questions:
+        // one read instead of has() then get().
+        weakmap_get_u64(m, v.unchecked_ref::<Object>())
+    })?;
+    // One weak-state read answers both questions: a pin the collector never weakened needs
+    // only the slab check, and a weakened one is made strong again before it.
+    match cc_weak_state(cached) {
+        None => V8.with(|t| t.borrow().contains(cached)).then_some(cached),
+        Some(None) => None,
+        Some(Some(c)) => {
+            cc_revoke(c);
+            (cc_weak_state(cached).is_none() && V8.with(|t| t.borrow().contains(cached)))
+                .then_some(cached)
         }
+    }
+}
+
+fn pin_v8_fn(v: &JsValue) -> u64 {
+    if let Some(h) = lookup_pinned_v8_fn(v) {
+        return h;
     }
     let h = pin(v.clone());
     V8_FN_HANDLES.with(|c| {
         let mut b = c.borrow_mut();
         let m = b.get_or_insert_with(WeakMap::new);
-        m.set(v.unchecked_ref::<Object>(), &JsValue::from_f64(h as f64));
+        weakmap_set_u64(m, v.unchecked_ref::<Object>(), h);
     });
     h
 }
 
+fn v8_fn_to_boa_proxy(v: &JsValue, this: Option<(u64, &JsObject)>, ctx: &mut Context) -> JsObject {
+    v8_fn_to_boa_proxy_with_handle(pin_v8_fn(v), this, ctx)
+}
+
 // Cache one proxy per live (function, receiver) pair. Weak values let Boa
 // collect unused proxies; thresholded sweeps remove dead map entries.
-fn v8_fn_to_boa_proxy(v: &JsValue, this: Option<(u64, &JsObject)>, ctx: &mut Context) -> JsObject {
-    let fn_handle = pin_v8_fn(v);
+#[inline(never)]
+fn v8_fn_to_boa_proxy_with_handle(
+    fn_handle: u64,
+    this: Option<(u64, &JsObject)>,
+    ctx: &mut Context,
+) -> JsObject {
     let this_handle = this.map(|(h, _)| h);
     let key = (fn_handle, this_handle);
     if let Some(p) = METHOD_PROXY_CACHE.with(|c| c.borrow().get(&key).and_then(|w| w.upgrade())) {
         return p;
     }
-    let proxy = make_v8_proxy(fn_handle, this, true, ctx);
+    // A function is never an array target.
+    let proxy = make_v8_proxy(fn_handle, false, this, true, ctx);
     METHOD_PROXY_CACHE.with(|c| {
         let mut m = c.borrow_mut();
         if m.len() >= MPC_SWEEP_AT.with(|s| s.get()) {
@@ -1563,17 +2342,15 @@ thread_local! {
 }
 
 thread_local! {
-    static STAMP_SYM: RefCell<Option<JsSymbol>> = const { RefCell::new(None) };
+    static STAMP_KEY: PropertyKey = PropertyKey::Symbol(
+        JsSymbol::new(Some(js_string!("ks_v8_intern"))).expect("stamp symbol"),
+    );
 }
 
+// The one stamp key, cloned per use: the symbol handle is a refcount bump, the string is not
+// re-interned and the `RefCell` the old cache needed is gone.
 fn stamp_pk() -> PropertyKey {
-    STAMP_SYM.with(|c| {
-        let mut b = c.borrow_mut();
-        let sym = b.get_or_insert_with(|| {
-            JsSymbol::new(Some(js_string!("ks_v8_intern"))).expect("stamp symbol")
-        });
-        PropertyKey::Symbol(sym.clone())
-    })
+    STAMP_KEY.with(|k| k.clone())
 }
 
 fn boa_v8_push(v: JsValue) -> u64 {
@@ -1593,8 +2370,16 @@ fn boa_v8_get(handle: u64) -> Option<JsValue> {
     }
 }
 
+#[inline(never)]
 fn boa_v8_lookup(o: &JsObject, ctx: &mut Context) -> Option<JsValue> {
-    if !o.has_own_property(stamp_pk(), ctx).unwrap_or(false) {
+    // The common hit is one raw own-data read; `has_own_property` then `get` built the same
+    // descriptor twice. Page code cannot forge the unique symbol, so the raw read is exact.
+    if let Some(slot) = STAMP_KEY.with(|k| own_data_with(o, k, |v| v.as_number())) {
+        return slot.map(|n| n as u64).and_then(boa_v8_get);
+    }
+    // Only a Proxy hides the stamp behind its traps, and a page-made wrapper around a bridged
+    // object still unwraps to that object's V8 value.
+    if !o.is::<BoaProxy>() || !o.has_own_property(stamp_pk(), ctx).unwrap_or(false) {
         return None;
     }
     let idx = o.get(stamp_pk(), ctx).ok()?.as_number()? as u64;
@@ -1622,11 +2407,9 @@ fn v8_boa_cache_get_obj(v: &JsValue) -> Option<u64> {
     V8_BOA_CACHE.with(|c| {
         let b = c.borrow();
         let m = b.as_ref()?;
-        // The map holds numbers only, so a miss reads undefined and one get()
-        // answers both questions: one crossing instead of has() then get().
-        m.get(v.unchecked_ref::<Object>())
-            .as_f64()
-            .map(|n| n as u64)
+        // The map holds numbers only, so -1 from the helper answers both questions:
+        // one read instead of has() then get().
+        weakmap_get_u64(m, v.unchecked_ref::<Object>())
     })
 }
 
@@ -1644,10 +2427,7 @@ fn v8_boa_cache_set(v: &JsValue, handle: u64) {
     V8_BOA_CACHE.with(|c| {
         let mut b = c.borrow_mut();
         let m = b.get_or_insert_with(WeakMap::new);
-        m.set(
-            v.unchecked_ref::<Object>(),
-            &JsValue::from_f64(handle as f64),
-        );
+        weakmap_set_u64(m, v.unchecked_ref::<Object>(), handle);
     });
 }
 
@@ -1687,36 +2467,76 @@ fn capture_symbol_builtins(ctx: &mut Context) {
     }
 }
 
+#[inline(never)]
+fn wk_push(v: &mut Vec<(JsSymbol, Symbol)>, boa: JsSymbol, v8: Symbol) {
+    v.push((boa, v8));
+}
+
+#[cold]
+#[inline(never)]
+fn ensure_wk_a(v: &mut Vec<(JsSymbol, Symbol)>) {
+    wk_push(v, JsSymbol::async_iterator(), Symbol::async_iterator());
+    wk_push(v, JsSymbol::has_instance(), Symbol::has_instance());
+    wk_push(
+        v,
+        JsSymbol::is_concat_spreadable(),
+        Symbol::is_concat_spreadable(),
+    );
+    wk_push(v, JsSymbol::iterator(), Symbol::iterator());
+}
+
+#[cold]
+#[inline(never)]
+fn ensure_wk_b(v: &mut Vec<(JsSymbol, Symbol)>) {
+    wk_push(v, JsSymbol::r#match(), Symbol::match_());
+    wk_push(v, JsSymbol::replace(), Symbol::replace());
+    wk_push(v, JsSymbol::search(), Symbol::search());
+    wk_push(v, JsSymbol::species(), Symbol::species());
+}
+
+#[cold]
+#[inline(never)]
+fn ensure_wk_c(v: &mut Vec<(JsSymbol, Symbol)>) {
+    wk_push(v, JsSymbol::split(), Symbol::split());
+    wk_push(v, JsSymbol::to_primitive(), Symbol::to_primitive());
+    wk_push(v, JsSymbol::to_string_tag(), Symbol::to_string_tag());
+    wk_push(v, JsSymbol::unscopables(), Symbol::unscopables());
+}
+
+#[cold]
+#[inline(never)]
 fn ensure_wk() {
     WK_PAIRS.with(|c| {
         let mut v = c.borrow_mut();
         if !v.is_empty() {
             return;
         }
-        v.push((JsSymbol::async_iterator(), Symbol::async_iterator()));
-        v.push((JsSymbol::has_instance(), Symbol::has_instance()));
-        v.push((
-            JsSymbol::is_concat_spreadable(),
-            Symbol::is_concat_spreadable(),
-        ));
-        v.push((JsSymbol::iterator(), Symbol::iterator()));
-        v.push((JsSymbol::r#match(), Symbol::match_()));
-        v.push((JsSymbol::replace(), Symbol::replace()));
-        v.push((JsSymbol::search(), Symbol::search()));
-        v.push((JsSymbol::species(), Symbol::species()));
-        v.push((JsSymbol::split(), Symbol::split()));
-        v.push((JsSymbol::to_primitive(), Symbol::to_primitive()));
-        v.push((JsSymbol::to_string_tag(), Symbol::to_string_tag()));
-        v.push((JsSymbol::unscopables(), Symbol::unscopables()));
+        ensure_wk_a(&mut v);
+        ensure_wk_b(&mut v);
+        ensure_wk_c(&mut v);
     });
 }
 
+#[cold]
+#[inline(never)]
+fn boa_key_for_fn() -> Option<JsFunction> {
+    BOA_SYMBOL_KEYFOR.with(|c| c.borrow().clone())
+}
+
+#[cold]
+#[inline(never)]
+fn boa_symbol_key_string(res: &BoaValue) -> Option<String> {
+    res.as_string().map(|js| js.to_std_string_escaped())
+}
+
+#[cold]
+#[inline(never)]
 fn boa_key_for(s: &JsSymbol, ctx: &mut Context) -> Option<String> {
-    let f = BOA_SYMBOL_KEYFOR.with(|c| c.borrow().clone())?;
+    let f = boa_key_for_fn()?;
     let res = f
         .call(&BoaValue::undefined(), &[BoaValue::from(s.clone())], ctx)
         .ok()?;
-    res.as_string().map(|js| js.to_std_string_escaped())
+    boa_symbol_key_string(&res)
 }
 
 fn boa_symbol_for(key: &str, ctx: &mut Context) -> Option<JsSymbol> {
@@ -1731,50 +2551,93 @@ fn boa_symbol_for(key: &str, ctx: &mut Context) -> Option<JsSymbol> {
     res.as_symbol()
 }
 
-fn mint_v8_unique(desc: Option<String>) -> Symbol {
+#[cold]
+#[inline(never)]
+fn mint_v8_unique_call(arg: &JsValue) -> Option<Symbol> {
     let global: JsValue = js_sys::global().into();
+    let ctor = Reflect::get(&global, &JsValue::from_str("Symbol")).ok()?;
+    let f = ctor.dyn_into::<Function>().ok()?;
+    let res = f.call1(&JsValue::UNDEFINED, arg).ok()?;
+    Some(res.unchecked_into::<Symbol>())
+}
+
+#[cold]
+#[inline(never)]
+fn mint_v8_unique(desc: Option<String>) -> Symbol {
     let arg = match desc {
         Some(d) => JsValue::from_str(&d),
         None => JsValue::UNDEFINED,
     };
-    if let Ok(ctor) = Reflect::get(&global, &JsValue::from_str("Symbol")) {
-        if let Ok(f) = ctor.dyn_into::<Function>() {
-            if let Ok(res) = f.call1(&JsValue::UNDEFINED, &arg) {
-                return res.unchecked_into::<Symbol>();
-            }
-        }
+    if let Some(sym) = mint_v8_unique_call(&arg) {
+        return sym;
     }
     Symbol::for_("__ks_unique_fallback")
 }
 
-fn boa_symbol_to_v8(s: &JsSymbol, ctx: &mut Context) -> Symbol {
-    ensure_wk();
-    let h = s.hash();
-    if let Some(v8) = WK_PAIRS.with(|c| {
+#[cold]
+#[inline(never)]
+fn boa_symbol_wk_pair(h: u64) -> Option<Symbol> {
+    WK_PAIRS.with(|c| {
         c.borrow()
             .iter()
             .find(|(b, _)| b.hash() == h)
             .map(|(_, v)| v.clone())
-    }) {
-        return v8;
-    }
-    if let Some(key) = boa_key_for(s, ctx) {
-        return Symbol::for_(&key);
-    }
-    if let Some(v8) = UNIQUE_SYMS.with(|c| {
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn boa_symbol_for_v8(s: &JsSymbol, ctx: &mut Context) -> Option<Symbol> {
+    boa_key_for(s, ctx).map(|key| Symbol::for_(&key))
+}
+
+#[cold]
+#[inline(never)]
+fn boa_symbol_unique_cached(h: u64) -> Option<Symbol> {
+    UNIQUE_SYMS.with(|c| {
         c.borrow()
             .iter()
             .find(|(bh, _, _)| *bh == h)
             .map(|(_, _, v)| v.clone())
-    }) {
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn boa_symbol_unique_mint(s: &JsSymbol) -> Symbol {
+    let desc = s.description().map(|d| d.to_std_string_escaped());
+    mint_v8_unique(desc)
+}
+
+#[cold]
+#[inline(never)]
+fn boa_symbol_unique_record(h: u64, s: &JsSymbol, v8: &Symbol) {
+    UNIQUE_SYMS.with(|c| c.borrow_mut().push((h, s.clone(), v8.clone())));
+}
+
+// Symbols are rare next to primitive values and named keys; keep their identity tables and
+// conversions out of the hot bridge frames.
+#[cold]
+#[inline(never)]
+fn boa_symbol_to_v8(s: &JsSymbol, ctx: &mut Context) -> Symbol {
+    ensure_wk();
+    let h = s.hash();
+    if let Some(v8) = boa_symbol_wk_pair(h) {
         return v8;
     }
-    let desc = s.description().map(|d| d.to_std_string_escaped());
-    let v8 = mint_v8_unique(desc);
-    UNIQUE_SYMS.with(|c| c.borrow_mut().push((h, s.clone(), v8.clone())));
+    if let Some(v8) = boa_symbol_for_v8(s, ctx) {
+        return v8;
+    }
+    if let Some(v8) = boa_symbol_unique_cached(h) {
+        return v8;
+    }
+    let v8 = boa_symbol_unique_mint(s);
+    boa_symbol_unique_record(h, s, &v8);
     v8
 }
 
+#[cold]
+#[inline(never)]
 fn v8_symbol_to_boa(sym: Symbol, ctx: &mut Context) -> JsSymbol {
     ensure_wk();
     if let Some(b) = WK_PAIRS.with(|c| {
@@ -1804,45 +2667,113 @@ fn v8_symbol_to_boa(sym: Symbol, ctx: &mut Context) -> JsSymbol {
     boa
 }
 
-fn read_handle(target: &JsObject, key: &str, ctx: &mut Context) -> Option<u64> {
-    // Every trap starts here. A plain-object target holds the handle as native
-    // data, and an array or function target holds it in its release sentinel.
-    let key = match key {
-        "__ks_h" => {
-            if let Some(release) = target.downcast_ref::<KsV8Release>() {
-                return Some(release.handle);
-            }
-            let sentinel =
-                own_data(target, &js_string!("__ks_rel").into()).and_then(|v| v.as_object());
-            if let Some(release) = sentinel
-                .as_ref()
-                .and_then(|s| s.downcast_ref::<KsV8Release>())
-            {
-                return Some(release.handle);
-            }
-            js_string!("__ks_h")
-        }
-        "__ks_t" => js_string!("__ks_t"),
-        other => JsString::from(other),
-    };
-    target.get(key, ctx).ok()?.as_number().map(|n| n as u64)
+// The hidden-target key, built once per thread: `js_string!` misses the static table and
+// allocates, and `PropertyKey::from` re-scans the string for an index, on every mint.
+thread_local! {
+    static KS_REL_KEY: PropertyKey = js_string!("__ks_rel").into();
+}
+
+// Every trap starts here. A plain-object target holds the handle as native data, and an array
+// or function target holds it in its release sentinel.
+fn read_v8_handle(target: &JsObject, ctx: &mut Context) -> Option<u64> {
+    match read_v8_handle_slots(target) {
+        Some(handle) => Some(handle),
+        None => read_v8_handle_slow(target, ctx),
+    }
+}
+
+// The two native-data slots only. Neither runs page code, so a caller already holding a
+// borrow of the proxy that owns `target` may read them; the sentinel read takes `target`'s
+// borrow only through `try_borrow`, so a held borrow falls to the slow path, never a panic.
+#[inline]
+fn read_v8_handle_slots(target: &JsObject) -> Option<u64> {
+    if let Some(release) = target.downcast_ref::<KsV8Release>() {
+        return Some(release.handle);
+    }
+    KS_REL_KEY
+        .with(|k| {
+            own_data_with(target, k, |v| {
+                v.with_object(|s| s.downcast_ref::<KsV8Release>().map(|r| r.handle))
+                    .flatten()
+            })
+        })
+        .flatten()
+}
+
+// A target with neither slot: the slot read itself is cold, unlike the sentinel above.
+#[cold]
+#[inline(never)]
+fn read_v8_handle_slow(target: &JsObject, ctx: &mut Context) -> Option<u64> {
+    target
+        .get(js_string!("__ks_h"), ctx)
+        .ok()?
+        .as_number()
+        .map(|n| n as u64)
+}
+
+// A callable proxy's two handles come from the one `__ks_rel` sentinel: a method proxy
+// carries its receiver pin in the same native data, so a call costs one own-data read.
+#[inline(never)]
+fn read_v8_call_handles(target: &JsObject, ctx: &mut Context) -> Option<(u64, Option<u64>)> {
+    if let Some(release) = target.downcast_ref::<KsV8Release>() {
+        return Some((release.handle, release.this_handle));
+    }
+    let handles = KS_REL_KEY
+        .with(|k| {
+            own_data_with(target, k, |v| {
+                v.with_object(|s| {
+                    s.downcast_ref::<KsV8Release>()
+                        .map(|r| (r.handle, r.this_handle))
+                })
+                .flatten()
+            })
+        })
+        .flatten();
+    if let Some(handles) = handles {
+        return Some(handles);
+    }
+    read_v8_call_handles_slow(target, ctx)
+}
+
+// Neither slot: the same cold `__ks_h` path read_v8_handle takes. `__ks_t` is no longer
+// minted, so the receiver can only come from a target built outside make_v8_proxy.
+#[cold]
+#[inline(never)]
+fn read_v8_call_handles_slow(target: &JsObject, ctx: &mut Context) -> Option<(u64, Option<u64>)> {
+    let handle = read_v8_handle_slow(target, ctx)?;
+    let this = target
+        .get(js_string!("__ks_t"), ctx)
+        .ok()
+        .and_then(|v| v.as_number())
+        .map(|n| n as u64);
+    Some((handle, this))
 }
 
 // Bridge bookkeeping on a proxy target: a direct non-enumerable insert, not a
 // [[Set]] that walked the target's prototype chain for setters on every mint.
-fn hide_on_target(target: &JsObject, key: JsString, value: BoaValue) {
+// The key comes in cached: minting one per call allocated it and re-scanned it.
+fn hide_on_target(target: &JsObject, key: &PropertyKey, value: BoaValue) {
     let desc = PropertyDescriptor::builder()
         .value(value)
         .writable(false)
         .enumerable(false)
         .configurable(true)
         .build();
-    target.insert_property(key, desc);
+    target.insert_property(key.clone(), desc);
 }
 
-fn own_data(o: &JsObject, key: &PropertyKey) -> Option<BoaValue> {
+// Own data-property read in place: `get_value_ref` borrows the slot directly without
+// building a `PropertyDescriptor` or cloning/dropping the stored `JsValue`. `f` must not
+// run page code: `o` stays borrowed for the call.
+#[inline]
+fn own_data_with<R>(o: &JsObject, key: &PropertyKey, f: impl FnOnce(&BoaValue) -> R) -> Option<R> {
     let obj = o.try_borrow().ok()?;
-    obj.properties().get(key)?.value().cloned()
+    obj.properties().get_value_ref(key).map(f)
+}
+
+fn key_string(s: &JsString) -> String {
+    s.to_std_string()
+        .unwrap_or_else(|_| s.to_std_string_escaped())
 }
 
 /// A boa string as a V8 string, copied unit for unit: no UTF-8 step, and lone surrogates survive.
@@ -1956,118 +2887,224 @@ const V8_KIND_OBJECT: u32 = 7;
 const V8_KIND_SYMBOL: u32 = 8;
 
 thread_local! {
-    static BRIDGE_HELPER: RefCell<Option<Option<BridgeHelper>>> = const { RefCell::new(None) };
+    static BRIDGE_HELPER: RefCell<Option<BridgeHelper>> = const { RefCell::new(None) };
 }
 
-fn bridge_helper() -> Option<BridgeHelper> {
-    if let Some(cached) = BRIDGE_HELPER.with(|cell| cell.borrow().clone()) {
-        return cached;
-    }
-    let fetched = internals::get("bridgeHelper").map(|v| v.unchecked_into::<BridgeHelper>());
-    // Cache the frozen object reference once present so later page mutations
-    // to `ksInternals.bridgeHelper` cannot retarget Rust calls.
-    if fetched.is_some() {
+// Run `f` on the cached helper in place: a caller that runs page JS under it (host_trap_call)
+// needs no clone, which cost one externref table slot per bridged call. `wm_get`, `kind` and
+// `num` are the captured reads; the bound calls run page JS, which can re-enter here, so the
+// borrow must stay shared. The cache only moves None -> Some, so it never takes borrow_mut.
+fn with_bridge_helper<R>(f: impl FnOnce(&BridgeHelper) -> R) -> Option<R> {
+    if BRIDGE_HELPER.with(|cell| cell.borrow().is_none()) {
+        // Cold first use, outside any borrow, so re-entrancy is impossible.
+        let fetched = internals::get("bridgeHelper").map(|v| v.unchecked_into::<BridgeHelper>())?;
+        // Cache the frozen object reference once present so later page mutations
+        // to `ksInternals.bridgeHelper` cannot retarget Rust calls.
         BRIDGE_HELPER.with(|cell| {
-            *cell.borrow_mut() = Some(fetched.clone());
+            *cell.borrow_mut() = Some(fetched);
         });
     }
-    fetched
+    BRIDGE_HELPER.with(|cell| cell.borrow().as_ref().map(f))
 }
 
+// One WeakMap read for the bridge's own number tables. The helper answers a miss with -1,
+// so the value crosses as a raw f64: no boxed number to unbox and no externref churn.
+// A hit is a u64 handle (generation in the high word), so it cannot narrow to an i32.
+// Without the helper (a bare harness) the boxed read stands.
+fn weakmap_get_u64(map: &WeakMap, key: &Object) -> Option<u64> {
+    if let Some(n) = with_bridge_helper(|helper| helper.wm_get(map, key)) {
+        return (n >= 0.0).then_some(n as u64);
+    }
+    map.get(key).as_f64().map(|n| n as u64)
+}
+
+// The matching store. The helper takes the number as a raw f64 argument, so a write costs one
+// call: no boxed number to allocate, and no second externref for the map it returns.
+// Without the helper (a bare harness) the boxed write stands.
+fn weakmap_set_u64(map: &WeakMap, key: &Object, val: u64) {
+    if with_bridge_helper(|helper| helper.wm_set(map, key, val as f64)).is_none() {
+        map.set(key, &JsValue::from_f64(val as f64));
+    }
+}
+
+// The DOMException constructor is unbound: `err.constructor` and `window.DOMException` reach
+// it, and only a key can tell, so those two keys take the full path. The key compare runs
+// first, so every other read keeps its cheap fast path and pays no global lookup.
+fn is_unbound_receiver_key(bound_key: Option<&str>, v: &JsValue) -> bool {
+    if !matches!(bound_key, Some("constructor" | "DOMException")) {
+        return false;
+    }
+    v8_intrinsic("DOMException").is_some_and(|ctor| Object::is(v, &ctor))
+}
+
+#[inline(never)]
+fn v8_function_pinned(
+    v: &JsValue,
+    receiver: Option<(Option<&str>, (u64, &JsObject))>,
+    unbound: bool,
+    ctx: &mut Context,
+) -> Option<BoaValue> {
+    if unbound {
+        return None;
+    }
+    let fn_handle = lookup_pinned_v8_fn(v)?;
+    Some(v8_fn_to_boa_proxy_with_handle(fn_handle, receiver.map(|(_, recv)| recv), ctx).into())
+}
+
+#[inline(never)]
+fn v8_function_known(v: &JsValue) -> Option<BoaValue> {
+    let h = our_v8_lookup_obj(v)?;
+    get_boa(h).map(Into::into)
+}
+
+#[inline(never)]
+fn v8_function_intrinsic(v: &JsValue, ctx: &mut Context) -> Option<BoaValue> {
+    let name = v8_intrinsic_ctor_name_fn(v)?;
+    boa_intrinsic_ctor(name, ctx).map(Into::into)
+}
+
+#[inline(never)]
+fn v8_function_proto(v: &JsValue, ctx: &mut Context) -> Option<BoaValue> {
+    boa_intrinsic_prototype_for(v, ctx).map(Into::into)
+}
+
+#[inline(never)]
 fn v8_function_to_boa(
     v: &JsValue,
     receiver: Option<(Option<&str>, (u64, &JsObject))>,
     ctx: &mut Context,
 ) -> BoaValue {
-    if let Some(h) = our_v8_lookup_obj(v) {
-        if let Some(o) = get_boa(h) {
-            return o.into();
-        }
+    // A pinned function is neither ours nor an intrinsic (both pin only after those checks
+    // miss), so a repeat method read skips three WeakMap reads.
+    let unbound = is_unbound_receiver_key(receiver.and_then(|(key, _)| key), v);
+    if let Some(o) = v8_function_pinned(v, receiver, unbound, ctx) {
+        return o;
     }
-    if let Some(name) = v8_intrinsic_ctor_name_fn(v) {
-        if let Some(o) = boa_intrinsic_ctor(name, ctx) {
-            return o.into();
-        }
+    if let Some(o) = v8_function_known(v) {
+        return o;
+    }
+    if let Some(o) = v8_function_intrinsic(v, ctx) {
+        return o;
     }
     // Function.prototype is callable, so the identity check has to precede the proxy: a
     // proxied one hands page code a write path into the V8 realm's own intrinsics.
-    if let Some(proto) = boa_intrinsic_prototype_for(v, ctx) {
-        return proto.into();
+    if let Some(o) = v8_function_proto(v, ctx) {
+        return o;
     }
-    let bound_receiver = receiver.and_then(|(key, recv)| {
-        let is_dom_exception_constructor = key
-            .is_some_and(|key| matches!(key, "constructor" | "DOMException"))
-            && v8_intrinsic("DOMException").is_some_and(|ctor| Object::is(v, &ctor));
-        (!is_dom_exception_constructor).then_some(recv)
-    });
+    let bound_receiver = receiver.and_then(|(_, recv)| (!unbound).then_some(recv));
     v8_fn_to_boa_proxy(v, bound_receiver, ctx).into()
 }
 
-fn v8_plain_object_to_boa(v: JsValue, check_promise: bool, ctx: &mut Context) -> BoaValue {
-    if let Some(h) = our_v8_lookup_obj(&v) {
-        if let Some(o) = get_boa(h) {
-            return o.into();
+#[inline(never)]
+fn v8_plain_cache_hit(v: &JsValue, ctx: &mut Context) -> Option<BoaValue> {
+    let o = v8_boa_cache_get_obj(v).and_then(weak_boa_get)?;
+    if CC_ACTIVE.with(Cell::get) {
+        if let Some(n) = bridged_v8_handle(&o, ctx) {
+            cc_touch_v8(n);
         }
     }
-    // A cached proxy is never a Promise (Promises bridge via bridge_v8_promise, not the cache),
-    // so checking the cache first avoids an instanceof Promise crossing on every cached object.
-    if let Some(o) = v8_boa_cache_get_obj(&v).and_then(weak_boa_get) {
-        if CC_ACTIVE.with(Cell::get) {
-            if let Some(n) = bridged_v8_handle(&o, ctx) {
-                cc_touch_v8(n);
-            }
-        }
-        return o.into();
+    Some(o.into())
+}
+
+#[inline(never)]
+fn v8_plain_known(v: &JsValue) -> Option<BoaValue> {
+    let h = our_v8_lookup_obj(v)?;
+    get_boa(h).map(Into::into)
+}
+
+#[inline(never)]
+fn v8_plain_promise(v: &JsValue, ctx: &mut Context) -> Option<BoaValue> {
+    if with_v8(ctx, || v.dyn_ref::<Promise>().is_some()) {
+        return Some(bridge_v8_promise(
+            v.clone().unchecked_into::<Promise>(),
+            ctx,
+        ));
     }
-    if check_promise && with_v8(ctx, || v.dyn_ref::<Promise>().is_some()) {
-        return bridge_v8_promise(v.unchecked_into::<Promise>(), ctx);
-    }
-    if let Some(proto) = boa_intrinsic_prototype_for(&v, ctx) {
-        return proto.into();
-    }
+    None
+}
+
+#[inline(never)]
+fn v8_plain_proto(v: &JsValue, ctx: &mut Context) -> Option<BoaValue> {
+    boa_intrinsic_prototype_for(v, ctx).map(Into::into)
+}
+
+#[inline(never)]
+fn v8_plain_mint_proxy(v: JsValue, ctx: &mut Context) -> BoaValue {
+    let is_array = Array::is_array(&v);
     let handle = pin(v.clone());
-    let proxy = make_v8_proxy(handle, None, false, ctx);
+    let proxy = make_v8_proxy(handle, is_array, None, false, ctx);
     let weak = weak_boa_insert(&proxy);
     PIN_WEAK_BOA.with(|m| m.borrow_mut().insert(handle, weak));
     v8_boa_cache_set(&v, weak);
     proxy.into()
 }
 
-#[cfg_attr(hotpath_wasm, hotpath::measure)]
-fn v8_to_boa_classified(
+#[inline(never)]
+fn v8_plain_object_to_boa(v: JsValue, check_promise: bool, ctx: &mut Context) -> BoaValue {
+    // A cached proxy is never a Promise (Promises bridge via bridge_v8_promise, not the cache),
+    // so checking the cache first avoids an instanceof Promise crossing on every cached object.
+    // OUR_V8 holds only bridge-minted proxies, registered before V8 can see them, and a live
+    // one never reaches the insert below; so the cache answers before that second read.
+    if let Some(o) = v8_plain_cache_hit(&v, ctx) {
+        return o;
+    }
+    if let Some(o) = v8_plain_known(&v) {
+        return o;
+    }
+    if check_promise {
+        if let Some(p) = v8_plain_promise(&v, ctx) {
+            return p;
+        }
+    }
+    if let Some(proto) = v8_plain_proto(&v, ctx) {
+        return proto;
+    }
+    v8_plain_mint_proxy(v, ctx)
+}
+
+#[inline(never)]
+fn v8_kind_number(v: &JsValue) -> BoaValue {
+    match with_bridge_helper(|helper| helper.num(v)) {
+        Some(n) => BoaValue::from(n),
+        None => BoaValue::undefined(),
+    }
+}
+
+#[inline(never)]
+fn v8_to_boa_string(v: &JsValue) -> Option<BoaValue> {
+    v.is_string()
+        .then(|| BoaValue::from(v8_string_to_boa(v.unchecked_ref())))
+}
+
+#[inline(never)]
+fn v8_to_boa_kind(
+    kind: u32,
     v: JsValue,
     receiver: Option<(Option<&str>, (u64, &JsObject))>,
     ctx: &mut Context,
 ) -> BoaValue {
-    drain_v8_releases();
-    if let Some(helper) = bridge_helper() {
-        return match helper.kind(&v) {
-            V8_KIND_UNDEFINED => BoaValue::undefined(),
-            V8_KIND_NULL => BoaValue::null(),
-            V8_KIND_FALSE => BoaValue::from(false),
-            V8_KIND_TRUE => BoaValue::from(true),
-            V8_KIND_NUMBER => BoaValue::from(helper.num(&v)),
-            V8_KIND_STRING => BoaValue::from(v8_string_to_boa(v.unchecked_ref())),
-            V8_KIND_FUNCTION => v8_function_to_boa(&v, receiver, ctx),
-            V8_KIND_OBJECT => v8_plain_object_to_boa(v, true, ctx),
-            V8_KIND_SYMBOL => BoaValue::from(v8_symbol_to_boa(v.unchecked_into::<Symbol>(), ctx)),
-            _ => v8_object_to_boa(v, ctx),
-        };
+    match kind {
+        V8_KIND_UNDEFINED => BoaValue::undefined(),
+        V8_KIND_NULL => BoaValue::null(),
+        V8_KIND_FALSE => BoaValue::from(false),
+        V8_KIND_TRUE => BoaValue::from(true),
+        V8_KIND_NUMBER => v8_kind_number(&v),
+        V8_KIND_STRING => BoaValue::from(v8_string_to_boa(v.unchecked_ref())),
+        V8_KIND_FUNCTION => v8_function_to_boa(&v, receiver, ctx),
+        V8_KIND_OBJECT => v8_plain_object_to_boa(v, true, ctx),
+        V8_KIND_SYMBOL => BoaValue::from(v8_symbol_to_boa(v.unchecked_into::<Symbol>(), ctx)),
+        _ => v8_object_to_boa(v, ctx),
     }
-    if v.is_null() {
-        return BoaValue::null();
-    }
-    if v.is_undefined() {
-        return BoaValue::undefined();
-    }
-    if let Some(n) = v.as_f64() {
-        return BoaValue::from(n);
-    }
-    if let Some(b) = v.as_bool() {
-        return BoaValue::from(b);
-    }
-    if v.is_string() {
-        return BoaValue::from(v8_string_to_boa(v.unchecked_ref()));
+}
+
+#[inline(never)]
+fn v8_to_boa_fallback_rest(
+    v: JsValue,
+    receiver: Option<(Option<&str>, (u64, &JsObject))>,
+    ctx: &mut Context,
+) -> BoaValue {
+    if let Some(bv) = v8_to_boa_string(&v) {
+        return bv;
     }
     if v.is_symbol() {
         return BoaValue::from(v8_symbol_to_boa(v.unchecked_into::<Symbol>(), ctx));
@@ -2081,6 +3118,43 @@ fn v8_to_boa_classified(
     v8_object_to_boa(v, ctx)
 }
 
+#[inline(never)]
+fn v8_to_boa_fallback(
+    v: JsValue,
+    receiver: Option<(Option<&str>, (u64, &JsObject))>,
+    ctx: &mut Context,
+) -> BoaValue {
+    if v.is_null() {
+        return BoaValue::null();
+    }
+    if v.is_undefined() {
+        return BoaValue::undefined();
+    }
+    if let Some(n) = v.as_f64() {
+        return BoaValue::from(n);
+    }
+    if let Some(b) = v.as_bool() {
+        return BoaValue::from(b);
+    }
+    v8_to_boa_fallback_rest(v, receiver, ctx)
+}
+
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+#[inline(never)]
+fn v8_to_boa_classified(
+    v: JsValue,
+    receiver: Option<(Option<&str>, (u64, &JsObject))>,
+    ctx: &mut Context,
+) -> BoaValue {
+    drain_v8_releases();
+    // The kind probe borrows `v`; bind the verdict first so the arms below may move it.
+    let kind = with_bridge_helper(|helper| helper.kind(&v));
+    if let Some(kind) = kind {
+        return v8_to_boa_kind(kind, v, receiver, ctx);
+    }
+    v8_to_boa_fallback(v, receiver, ctx)
+}
+
 pub(crate) fn v8_to_boa(v: wasm_bindgen::JsValue, ctx: &mut Context) -> BoaValue {
     v8_to_boa_classified(v, None, ctx)
 }
@@ -2092,52 +3166,71 @@ pub(crate) fn v8_node_to_boa(v: JsValue, ctx: &mut Context) -> BoaValue {
     v8_plain_object_to_boa(v, false, ctx)
 }
 
-fn v8_object_to_boa(v: JsValue, ctx: &mut Context) -> BoaValue {
+#[inline(never)]
+fn v8_object_to_boa_known(v: &JsValue, ctx: &mut Context) -> Option<BoaValue> {
     // I3: a value we previously handed to V8 (boa->V8 proxy/trampoline)
     // round-trips back to its ORIGINAL boa object, preserving identity.
-    if let Some(h) = boa_unwrap_handle(&v) {
+    if let Some(h) = boa_unwrap_handle(v) {
         if let Some(o) = get_boa(h) {
-            return o.into();
+            return Some(o.into());
         }
     }
-    if let Some(name) = v8_intrinsic_ctor_name(&v) {
+    if let Some(name) = v8_intrinsic_ctor_name(v) {
         if let Some(o) = boa_intrinsic_ctor(name, ctx) {
-            return o.into();
+            return Some(o.into());
         }
     }
-    if v.is_function() {
-        // Function.prototype is callable, so the identity check has to precede the proxy: a
-        // proxied one hands page code a write path into the V8 realm's own intrinsics.
-        if let Some(proto) = boa_intrinsic_prototype_for(&v, ctx) {
-            return proto.into();
-        }
-        return v8_fn_to_boa_proxy(&v, None, ctx).into();
+    None
+}
+
+#[inline(never)]
+fn v8_object_to_boa_function(v: &JsValue, ctx: &mut Context) -> BoaValue {
+    // Function.prototype is callable, so the identity check has to precede the proxy: a
+    // proxied one hands page code a write path into the V8 realm's own intrinsics.
+    if let Some(proto) = boa_intrinsic_prototype_for(v, ctx) {
+        return proto.into();
     }
-    if let Some(o) = v8_boa_cache_get(&v).and_then(weak_boa_get) {
-        // Boa may keep this proxy, so its pin cannot stay weak.
-        if CC_ACTIVE.with(Cell::get) {
-            if let Some(n) = bridged_v8_handle(&o, ctx) {
-                cc_touch_v8(n);
-            }
+    v8_fn_to_boa_proxy(v, None, ctx).into()
+}
+
+#[inline(never)]
+fn v8_object_cache_hit(v: &JsValue, ctx: &mut Context) -> Option<BoaValue> {
+    let o = v8_boa_cache_get(v).and_then(weak_boa_get)?;
+    // Boa may keep this proxy, so its pin cannot stay weak.
+    if CC_ACTIVE.with(Cell::get) {
+        if let Some(n) = bridged_v8_handle(&o, ctx) {
+            cc_touch_v8(n);
         }
-        return o.into();
     }
+    Some(o.into())
+}
+
+#[inline(never)]
+fn v8_object_proto(v: &JsValue, ctx: &mut Context) -> Option<BoaValue> {
     // A bridged object's `__proto__` answers with a V8 intrinsic prototype; map it to boa's own
     // (the table getPrototypeOf uses) so a write through it stays in this realm. The proxy cache
     // above never holds one, because this check runs before anything is cached.
-    if v.is_object() {
-        if let Some(proto) = boa_intrinsic_prototype_for(&v, ctx) {
-            return proto.into();
-        }
+    if !v.is_object() {
+        return None;
     }
-    let handle = pin(v.clone());
-    let proxy = make_v8_proxy(handle, None, false, ctx);
-    // The cache holds the proxy WEAKLY: boa references keep it alive,
-    // and its death releases the V8 pin via the target's sentinel.
-    let weak = weak_boa_insert(&proxy);
-    PIN_WEAK_BOA.with(|m| m.borrow_mut().insert(handle, weak));
-    v8_boa_cache_set(&v, weak);
-    proxy.into()
+    boa_intrinsic_prototype_for(v, ctx).map(Into::into)
+}
+
+#[inline(never)]
+fn v8_object_to_boa(v: JsValue, ctx: &mut Context) -> BoaValue {
+    if let Some(o) = v8_object_to_boa_known(&v, ctx) {
+        return o;
+    }
+    if v.is_function() {
+        return v8_object_to_boa_function(&v, ctx);
+    }
+    if let Some(o) = v8_object_cache_hit(&v, ctx) {
+        return o;
+    }
+    if let Some(proto) = v8_object_proto(&v, ctx) {
+        return proto;
+    }
+    v8_plain_mint_proxy(v, ctx)
 }
 
 // Wrap a V8 Promise as a boa promise. Enqueues a NativeAsyncJob that awaits
@@ -2149,6 +3242,7 @@ thread_local! {
     static NATIVE_PROMISE_SLOTS: RefCell<Option<js_sys::WeakMap>> = const { RefCell::new(None) };
 }
 
+#[inline(never)]
 fn stamp_native_promise(object: &JsObject, native: &JsValue, ctx: &mut Context) {
     let slots = NATIVE_PROMISE_SLOTS.with(|c| {
         c.borrow_mut()
@@ -2158,7 +3252,7 @@ fn stamp_native_promise(object: &JsObject, native: &JsValue, ctx: &mut Context) 
     let key = native.unchecked_ref::<Object>();
     // The slot is released only when the native dies, which also drops its entry here, so a
     // hit is live; the identity check guards against a slot reused after an early release.
-    if let Some(slot) = slots.get(key).as_f64().map(|n| n as u64) {
+    if let Some(slot) = weakmap_get_u64(&slots, key) {
         if boa_v8_get(slot).is_some_and(|v| Object::is(&v, native)) {
             boa_v8_stamp(object, slot);
             return;
@@ -2166,9 +3260,10 @@ fn stamp_native_promise(object: &JsObject, native: &JsValue, ctx: &mut Context) 
     }
     let slot = boa_v8_store(object, native, ctx);
     fr_register_slot(native, slot);
-    slots.set(key, &JsValue::from_f64(slot as f64));
+    weakmap_set_u64(&slots, key, slot);
 }
 
+#[inline(never)]
 fn bridge_v8_promise(p: Promise, ctx: &mut Context) -> BoaValue {
     let (promise, ResolvingFunctions { resolve, reject }) = JsPromise::new_pending(ctx);
     // Passing the boa promise back to V8 must return the original, which may carry properties
@@ -2202,6 +3297,70 @@ fn bridge_v8_promise(p: Promise, ctx: &mut Context) -> BoaValue {
     promise.into()
 }
 
+#[cold]
+#[inline(never)]
+fn boa_callable_intrinsic(o: &JsObject, ctx: &Context) -> Option<JsValue> {
+    boa_intrinsic_ctor_name(o, ctx).and_then(v8_intrinsic)
+}
+
+#[cold]
+#[inline(never)]
+fn boa_callable_store(o: &JsObject, p: &JsValue, boa_pin: u64, ctx: &mut Context) {
+    our_v8_register(p, boa_pin);
+    let slot = boa_v8_store(o, p, ctx);
+    fr_register(p, boa_pin, Some(slot));
+}
+
+#[cold]
+#[inline(never)]
+fn boa_callable_mint(o: &JsObject, ctx: &mut Context) -> JsValue {
+    let (f, boa_pin) = make_boa_fn_trampoline(o.clone(), ctx);
+    let p = boa_fn_to_v8_proxy(f, boa_pin, ctx);
+    boa_callable_store(o, &p, boa_pin, ctx);
+    p
+}
+
+// Minting a callable trampoline/proxy pins, registers and watches it: keep that whole path
+// out of the common value crossing's frame.
+#[cold]
+#[inline(never)]
+fn boa_to_v8_callable(o: &JsObject, ctx: &mut Context) -> JsValue {
+    if let Some(v8) = boa_callable_intrinsic(o, ctx) {
+        return v8;
+    }
+    boa_callable_mint(o, ctx)
+}
+
+#[cold]
+#[inline(never)]
+fn boa_to_v8_object(o: &JsObject, ctx: &mut Context) -> JsValue {
+    let (p, boa_pin) = boa_object_to_v8_proxy(o.clone());
+    let slot = boa_v8_store(o, &p, ctx);
+    fr_register(&p, boa_pin, Some(slot));
+    p
+}
+
+#[inline(never)]
+fn boa_to_v8_object_value(o: &JsObject, ctx: &mut Context) -> JsValue {
+    // A bridged V8 object -> unwrap to the real V8 value.
+    if let Some(n) = bridged_v8_handle(o, ctx) {
+        return get_v8(n);
+    }
+    // The identity cache answers a repeat crossing, which is the common case for a
+    // callback. It goes before the intrinsic-constructor scan, which clones all 24
+    // constructors to compare them; a constructor is never stamped, so a cache hit
+    // cannot be one.
+    if let Some(cached) = boa_v8_lookup(o, ctx) {
+        return cached;
+    }
+    if o.is_callable() {
+        boa_to_v8_callable(o, ctx)
+    } else {
+        boa_to_v8_object(o, ctx)
+    }
+}
+
+#[inline(never)]
 pub(crate) fn boa_to_v8(v: &BoaValue, ctx: &mut Context) -> JsValue {
     drain_v8_releases();
     match v.variant() {
@@ -2211,39 +3370,17 @@ pub(crate) fn boa_to_v8(v: &BoaValue, ctx: &mut Context) -> JsValue {
         JsVariant::Integer32(i) => JsValue::from_f64(f64::from(i)),
         JsVariant::Float64(r) => JsValue::from_f64(r),
         JsVariant::String(s) => boa_str_to_v8(&s),
-        JsVariant::Object(o) => {
-            let o = &o;
-            // A bridged V8 object -> unwrap to the real V8 value.
-            if let Some(n) = bridged_v8_handle(o, ctx) {
-                return get_v8(n);
-            }
-            if o.is_callable() {
-                if let Some(v8) = boa_intrinsic_ctor_name(o, ctx).and_then(v8_intrinsic) {
-                    return v8;
-                }
-            }
-            if let Some(cached) = boa_v8_lookup(o, ctx) {
-                return cached;
-            }
-            if o.is_callable() {
-                let (f, boa_pin) = make_boa_fn_trampoline(o.clone(), ctx);
-                let p = boa_fn_to_v8_proxy(f, boa_pin, ctx);
-                our_v8_register(&p, boa_pin);
-                let slot = boa_v8_store(o, &p, ctx);
-                fr_register(&p, boa_pin, Some(slot));
-                return p;
-            }
-            let (p, boa_pin) = boa_object_to_v8_proxy(o.clone());
-            let slot = boa_v8_store(o, &p, ctx);
-            fr_register(&p, boa_pin, Some(slot));
-            p
-        }
+        JsVariant::Object(o) => boa_to_v8_object_value(&o, ctx),
         // Convert Boa symbols so `Symbol.for('react.element')` remains shared.
         JsVariant::Symbol(s) => boa_symbol_to_v8(&s, ctx).into(),
         _ => JsValue::UNDEFINED,
     }
 }
 
+// The Err arm of a reflected get: a pending exception only needs the strict/non-strict
+// answer, so keep it out of the get trap's frame.
+#[cold]
+#[inline(never)]
 fn getter_threw(e: JsValue, ctx: &mut Context) -> JsResult<BoaValue> {
     if boa_strict() {
         Err(boa_engine::JsError::from_opaque(v8_to_boa(e, ctx)))
@@ -2275,36 +3412,19 @@ fn host_trap_get(
     receiver: &BoaValue,
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
-    let Some(handle) = read_handle(target, "__ks_h", ctx) else {
+    let Some(handle) = read_v8_handle(target, ctx) else {
         return Ok(BoaValue::undefined());
     };
     match key {
-        PropertyKey::Index(idx) => {
-            let recv = inheriting_receiver_for_target(Some(receiver), target, handle, ctx);
-            let v8 = get_v8(handle);
-            let v8_idx = JsValue::from_f64(f64::from(idx.get()));
-            match with_v8(ctx, || reflect_get(&v8, &v8_idx, recv.as_ref())) {
-                Ok(res) => Ok(v8_property_to_boa(res, None, (handle, target), ctx)),
-                Err(e) => getter_threw(e, ctx),
-            }
-        }
-        PropertyKey::Symbol(sym) => {
-            let v8sym = boa_symbol_to_v8(sym, ctx);
-            let recv = inheriting_receiver_for_target(Some(receiver), target, handle, ctx);
-            let v8 = get_v8(handle);
-            match with_v8(ctx, || reflect_get(&v8, v8sym.as_ref(), recv.as_ref())) {
-                Ok(res) => Ok(v8_property_to_boa(res, None, (handle, target), ctx)),
-                Err(e) => getter_threw(e, ctx),
-            }
-        }
+        PropertyKey::Index(idx) => host_trap_get_index(target, idx.get(), receiver, handle, ctx),
+        PropertyKey::Symbol(sym) => host_trap_get_symbol(target, sym, receiver, handle, ctx),
         PropertyKey::String(key_js) => {
             let mut ascii_buf = [0u8; 24];
             let ascii = short_ascii_key(key_js, &mut ascii_buf);
-            // boa→blitz DOM short-circuit: whitelisted reads on branded node
-            // proxies answer inside the wasm (dom_fastpath.rs); None falls
-            // through to the crossing below, unchanged.
+            // boa→blitz DOM short-circuit: whitelisted reads on branded node proxies answer
+            // inside the wasm (dom_fastpath.rs); None falls through to the crossing below.
             if let Some(fast_key) = ascii {
-                if let Some(fast) = dom_fastpath::try_fast_get(handle, fast_key, target, ctx) {
+                if let Some(fast) = try_dom_fast_get(handle, fast_key, target, ctx) {
                     return Ok(fast);
                 }
             }
@@ -2319,30 +3439,96 @@ fn host_trap_get(
     }
 }
 
+// The get trap's DOM gate: only a whitelisted key on a branded node reaches the fast path.
+// The brand verdict is read here so a handle already known not to be a node never enters.
+// Out of line: the key whitelist's match and the op dispatch (`try_fast_get`) would
+// otherwise sit in every get trap's frame.
+#[inline(never)]
+fn try_dom_fast_get(
+    handle: u64,
+    key: &str,
+    target: &JsObject,
+    ctx: &mut Context,
+) -> Option<BoaValue> {
+    if !dom_fastpath::is_fast_key(key) {
+        return None;
+    }
+    let verdict = dom_fastpath::brand_verdict(handle);
+    if verdict.is_some_and(|nid| nid < 0) {
+        return None;
+    }
+    dom_fastpath::try_fast_get(verdict, handle, key, target, ctx)
+}
+
+// Index and symbol reads are rare next to named properties, and each carries enough
+// bridging to keep it out of the string arm's frame.
+#[cold]
+#[inline(never)]
+fn host_trap_get_index(
+    target: &JsObject,
+    idx: u32,
+    receiver: &BoaValue,
+    handle: u64,
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
+    let recv = inheriting_receiver_for_target(Some(receiver), target, handle, ctx);
+    let v8 = get_v8(handle);
+    let v8_idx = JsValue::from_f64(f64::from(idx));
+    match with_v8(ctx, || reflect_get(&v8, &v8_idx, recv.as_ref())) {
+        Ok(res) => Ok(v8_property_to_boa(res, None, (handle, target), ctx)),
+        Err(e) => getter_threw(e, ctx),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn host_trap_get_symbol(
+    target: &JsObject,
+    sym: &JsSymbol,
+    receiver: &BoaValue,
+    handle: u64,
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
+    let v8sym = boa_symbol_to_v8(sym, ctx);
+    let recv = inheriting_receiver_for_target(Some(receiver), target, handle, ctx);
+    let v8 = get_v8(handle);
+    match with_v8(ctx, || reflect_get(&v8, v8sym.as_ref(), recv.as_ref())) {
+        Ok(res) => Ok(v8_property_to_boa(res, None, (handle, target), ctx)),
+        Err(e) => getter_threw(e, ctx),
+    }
+}
+
 // A V8 getter found through a boa object's prototype chain runs with that object as `this`,
 // as OrdinaryGet passes the receiver; a direct read keeps the two-argument form.
+#[inline]
 fn inheriting_receiver_for_target(
     recv: Option<&BoaValue>,
     target: &JsObject,
     handle: u64,
     ctx: &mut Context,
 ) -> Option<JsValue> {
-    let recv = recv?.as_object()?;
-    // Direct reads pass the proxy itself as receiver; matching target proves own == handle
-    // without re-reading the target's handle slot.
-    if let Some(proxy) = recv.downcast_ref::<BoaProxy>() {
-        if let Some((recv_target, recv_handler)) = proxy.target_and_handler() {
-            if JsObject::equals(&recv_target, target) && recv_handler.is::<HostProxyTraps>() {
-                return None;
-            }
-        }
+    let is_direct = recv?.with_object(|recv| {
+        recv.downcast_ref::<BoaProxy>().is_some_and(|proxy| {
+            proxy
+                .target_and_handler_ref()
+                .is_some_and(|(recv_target, recv_handler)| {
+                    JsObject::equals(recv_target, target) && recv_handler.is::<HostProxyTraps>()
+                })
+        })
+    })?;
+    if is_direct {
+        return None;
     }
+    let recv = recv?.as_object()?;
     inheriting_receiver(&recv, handle, ctx)
 }
 
 // The V8 receiver for a V8 property of `handle` that `recv` inherits. A boa object inherits it
 // through its boa chain. A bridged V8 object (an instance V8 built for a boa subclass) inherits
 // it through its V8 chain, which a boa `super` lookup skips by starting at the home object.
+// Kept out of line: the V8 `is_prototype_of` excursion must not widen the get trap's frame.
+#[cold]
+#[inline(never)]
 fn inheriting_receiver(recv: &JsObject, handle: u64, ctx: &mut Context) -> Option<JsValue> {
     if receives_through(recv, handle, ctx) {
         return Some(boa_to_v8(&recv.clone().into(), ctx));
@@ -2355,6 +3541,28 @@ fn inheriting_receiver(recv: &JsObject, handle: u64, ctx: &mut Context) -> Optio
     let holder: Object = holder.unchecked_into();
     let recv = get_v8(own);
     with_v8(ctx, || holder.is_prototype_of(&recv)).then_some(recv)
+}
+
+// The direct case for a target without a native-data slot: `this` IS the object proxy the
+// method was read from, so the receiver is the pin itself. The caller already read the slots
+// and missed, so only the cold `__ks_h` [[Get]] is left; `inheriting_receiver` answers None
+// here anyway (it rejects a Proxy), so this read keeps the call trap out of the cold path.
+#[cold]
+#[inline(never)]
+fn is_direct_bridged_receiver(recv: &JsObject, handle: u64, ctx: &mut Context) -> bool {
+    let Some(proxy) = recv.downcast_ref::<BoaProxy>() else {
+        return false;
+    };
+    let Some((target, handler)) = proxy.target_and_handler_ref() else {
+        return false;
+    };
+    if !handler.is::<HostProxyTraps>() {
+        return false;
+    }
+    // The cold [[Get]] can run page code, so it takes its own target handle first.
+    let target = target.clone();
+    drop(proxy);
+    read_v8_handle_slow(&target, ctx) == Some(handle)
 }
 
 fn reflect_get(
@@ -2387,7 +3595,7 @@ fn trap_get_prototype_of(
     if !target.is_extensible(ctx)? {
         return Ok(own);
     }
-    let Some(handle) = read_handle(&target, "__ks_h", ctx) else {
+    let Some(handle) = read_v8_handle(&target, ctx) else {
         return Ok(own);
     };
     let v8 = get_v8(handle);
@@ -2415,17 +3623,132 @@ fn trap_get_prototype_of(
 // Identity lookup against the snapshot taken at v8_intrinsics(): no V8 excursion, so no
 // arm_v8_ran() revalidation of the DOM fast path, and no page getter on a property read.
 fn boa_intrinsic_prototype_for(proto: &wasm_bindgen::JsValue, ctx: &Context) -> Option<JsObject> {
-    let index = v8_intrinsics().by_proto.get(proto).as_f64()?;
+    let index = weakmap_get_u64(&v8_intrinsics().by_proto, proto.unchecked_ref::<Object>())?;
     boa_intrinsic_prototype(INTRINSIC_CTOR_NAMES.get(index as usize)?, ctx)
 }
 
 fn host_trap_has(target: &JsObject, key: &PropertyKey, ctx: &mut Context) -> JsResult<bool> {
-    let Some(handle) = read_handle(target, "__ks_h", ctx) else {
+    let Some(handle) = read_v8_handle(target, ctx) else {
         return Ok(false);
     };
     let v8key = property_key_to_v8(key, ctx);
     let v8 = get_v8(handle);
     Ok(with_v8(ctx, || Reflect::has(&v8, &v8key)).unwrap_or(false))
+}
+
+// The helper's fixed-arity bound calls. The caller borrows the helper in place, so a bridged
+// call clones no externref slot for it.
+#[inline(never)]
+fn helper_call(
+    helper: &BridgeHelper,
+    func: &Function,
+    this_v8: &JsValue,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> Result<JsValue, JsValue> {
+    match args {
+        [] => with_v8(ctx, || helper.call0(func, this_v8)),
+        [a0] => {
+            let a0 = boa_to_v8(a0, ctx);
+            with_v8(ctx, || helper.call1(func, this_v8, &a0))
+        }
+        [a0, a1] => {
+            let a0 = boa_to_v8(a0, ctx);
+            let a1 = boa_to_v8(a1, ctx);
+            with_v8(ctx, || helper.call2(func, this_v8, &a0, &a1))
+        }
+        [a0, a1, a2] => {
+            let a0 = boa_to_v8(a0, ctx);
+            let a1 = boa_to_v8(a1, ctx);
+            let a2 = boa_to_v8(a2, ctx);
+            with_v8(ctx, || helper.call3(func, this_v8, &a0, &a1, &a2))
+        }
+        _ => unreachable!("caller checked args.len() <= 3"),
+    }
+}
+
+// The unbound form: a long argument list, or an isolate whose helper never loaded.
+#[cold]
+#[inline(never)]
+fn reflect_apply_call(
+    func: &Function,
+    this_v8: &JsValue,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> Result<JsValue, JsValue> {
+    let out = Array::new();
+    for arg in args {
+        out.push(&boa_to_v8(arg, ctx));
+    }
+    with_v8(ctx, || Reflect::apply(func, this_v8, &out))
+}
+
+// A method proxy's non-direct `this`: either an inherited V8 receiver or the bound one. Out
+// of line so the call trap keeps only the direct receiver check inline.
+#[cold]
+#[inline(never)]
+fn host_trap_call_inherited_this(this_arg: &BoaValue, h: u64, ctx: &mut Context) -> JsValue {
+    match this_arg.as_object() {
+        Some(t) if !is_direct_bridged_receiver(&t, h, ctx) => {
+            inheriting_receiver(&t, h, ctx).unwrap_or_else(|| get_v8(h))
+        }
+        _ => get_v8(h),
+    }
+}
+
+// An unbound function proxy's `this`: V8's global for the boa global, else the converted
+// argument. Kept off the bound-method path's frame.
+#[cold]
+#[inline(never)]
+fn host_trap_call_unbound_this(this_arg: &BoaValue, ctx: &mut Context) -> JsValue {
+    if this_arg
+        .with_object(|o| JsObject::equals(o, &ctx.global_object()))
+        .unwrap_or(false)
+    {
+        js_sys::global().into()
+    } else {
+        boa_to_v8(this_arg, ctx)
+    }
+}
+
+#[inline(never)]
+fn host_trap_call_this(
+    this_arg: &BoaValue,
+    this_handle: Option<u64>,
+    ctx: &mut Context,
+) -> JsValue {
+    match this_handle {
+        // Methods stay bound to the object they were read from, keeping their identity; a boa
+        // object that inherited one through it is still the receiver when it is `this`.
+        Some(h) => {
+            let direct = this_arg
+                .with_object(|t| bridged_v8_handle_slots(t) == Some(h))
+                .unwrap_or(true);
+            if direct {
+                get_v8(h)
+            } else {
+                host_trap_call_inherited_this(this_arg, h, ctx)
+            }
+        }
+        None => host_trap_call_unbound_this(this_arg, ctx),
+    }
+}
+
+#[inline(never)]
+fn host_trap_call_invoke(
+    func: &Function,
+    this_v8: &JsValue,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> Result<JsValue, JsValue> {
+    if args.len() <= 3 {
+        match with_bridge_helper(|helper| helper_call(helper, func, this_v8, args, ctx)) {
+            Some(res) => res,
+            None => reflect_apply_call(func, this_v8, args, ctx),
+        }
+    } else {
+        reflect_apply_call(func, this_v8, args, ctx)
+    }
 }
 
 fn host_trap_call(
@@ -2434,97 +3757,143 @@ fn host_trap_call(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
-    let Some(fn_handle) = read_handle(target, "__ks_h", ctx) else {
+    let Some((fn_handle, this_handle)) = read_v8_call_handles(target, ctx) else {
         return Ok(BoaValue::undefined());
     };
-    let this_v8 = match read_handle(target, "__ks_t", ctx) {
-        // Methods stay bound to the object they were read from, keeping their identity; a boa
-        // object that inherited one through it is still the receiver when it is `this`.
-        Some(h) => this_arg
-            .as_object()
-            .and_then(|t| inheriting_receiver(&t, h, ctx))
-            .unwrap_or_else(|| get_v8(h)),
-        None => {
-            if this_arg
-                .as_object()
-                .is_some_and(|o| JsObject::equals(&o, &ctx.global_object()))
-            {
-                js_sys::global().into()
-            } else {
-                boa_to_v8(this_arg, ctx)
-            }
-        }
-    };
+    let this_v8 = host_trap_call_this(this_arg, this_handle, ctx);
     let func: Function = get_v8(fn_handle).unchecked_into();
-    let res = if let (Some(helper), true) = (bridge_helper(), args.len() <= 3) {
-        match args {
-            [] => with_v8(ctx, || helper.call0(&func, &this_v8)),
-            [a0] => {
-                let a0 = boa_to_v8(a0, ctx);
-                with_v8(ctx, || helper.call1(&func, &this_v8, &a0))
-            }
-            [a0, a1] => {
-                let a0 = boa_to_v8(a0, ctx);
-                let a1 = boa_to_v8(a1, ctx);
-                with_v8(ctx, || helper.call2(&func, &this_v8, &a0, &a1))
-            }
-            [a0, a1, a2] => {
-                let a0 = boa_to_v8(a0, ctx);
-                let a1 = boa_to_v8(a1, ctx);
-                let a2 = boa_to_v8(a2, ctx);
-                with_v8(ctx, || helper.call3(&func, &this_v8, &a0, &a1, &a2))
-            }
-            _ => unreachable!("args.len() <= 3"),
-        }
-    } else {
-        let out = Array::new();
-        for arg in args {
-            out.push(&boa_to_v8(arg, ctx));
-        }
-        with_v8(ctx, || Reflect::apply(&func, &this_v8, &out))
-    };
+    let res = host_trap_call_invoke(&func, &this_v8, args, ctx);
     match res {
         Ok(res) => Ok(v8_to_boa(res, ctx)),
-        Err(e) => Err(JsError::from_opaque(v8_to_boa(e, ctx))),
+        Err(e) => Err(v8_error_to_boa(e, ctx)),
     }
 }
 
 fn trap_construct(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> JsResult<BoaValue> {
+    let handle = trap_construct_handle(args, ctx)?;
+    trap_construct_with_handle(handle, args, ctx)
+}
+
+#[cold]
+#[inline(never)]
+fn trap_construct_error(message: &'static str) -> JsError {
+    JsNativeError::typ().with_message(message).into()
+}
+
+#[inline(never)]
+fn trap_construct_handle(args: &[BoaValue], ctx: &mut Context) -> JsResult<u64> {
     let Some(target) = args.first().and_then(|v| v.as_object()) else {
-        return Err(JsNativeError::typ()
-            .with_message("construct: bad target")
-            .into());
+        return Err(trap_construct_error("construct: bad target"));
     };
-    let Some(handle) = read_handle(&target, "__ks_h", ctx) else {
-        return Err(JsNativeError::typ()
-            .with_message("construct: no handle")
-            .into());
-    };
-    let ctor: Function = get_v8(handle).unchecked_into();
-    let out = Array::new();
-    if let Some(list) = args.get(1).and_then(|v| v.as_object()) {
-        let len = list
-            .get(js_string!("length"), ctx)
-            .ok()
-            .and_then(|v| v.as_number())
-            .unwrap_or(0.0) as u32;
-        for i in 0..len {
-            let el = list.get(i, ctx).unwrap_or(BoaValue::undefined());
-            out.push(&boa_to_v8(&el, ctx));
-        }
+    match read_v8_handle(&target, ctx) {
+        Some(handle) => Ok(handle),
+        None => Err(trap_construct_error("construct: no handle")),
     }
-    let new_target_v8 = args
-        .get(2)
-        .map(|nt| boa_to_v8(nt, ctx))
-        .unwrap_or_else(|| ctor.clone().into());
-    let result = with_v8(ctx, || match new_target_v8.dyn_ref::<Function>() {
-        Some(nt) => Reflect::construct_with_new_target(&ctor, &out, nt),
-        None => Reflect::construct(&ctor, &out),
-    });
+}
+
+#[inline(never)]
+fn trap_construct_push_arg(out: &Array, list: &JsObject, i: u32, ctx: &mut Context) {
+    let el = list.get(i, ctx).unwrap_or(BoaValue::undefined());
+    out.push(&boa_to_v8(&el, ctx));
+}
+
+#[inline(never)]
+fn trap_construct_args(list: &JsObject, ctx: &mut Context) -> Array {
+    let out = Array::new();
+    let len = list
+        .get(js_string!("length"), ctx)
+        .ok()
+        .and_then(|v| v.as_number())
+        .unwrap_or(0.0) as u32;
+    for i in 0..len {
+        trap_construct_push_arg(&out, list, i, ctx);
+    }
+    out
+}
+
+#[inline(never)]
+fn trap_construct_out(args: &[BoaValue], ctx: &mut Context) -> Array {
+    match args.get(1).and_then(|v| v.as_object()) {
+        Some(list) => trap_construct_args(&list, ctx),
+        None => Array::new(),
+    }
+}
+
+#[inline(never)]
+fn trap_construct_new_target(args: &[BoaValue], ctor: &Function, ctx: &mut Context) -> JsValue {
+    match args.get(2) {
+        Some(nt) => boa_to_v8(nt, ctx),
+        None => ctor.clone().into(),
+    }
+}
+
+#[inline(never)]
+fn trap_construct_invoke(
+    ctor: &Function,
+    out: &Array,
+    new_target_v8: &JsValue,
+    ctx: &mut Context,
+) -> Result<JsValue, JsValue> {
+    with_v8(ctx, || match new_target_v8.dyn_ref::<Function>() {
+        Some(nt) => Reflect::construct_with_new_target(ctor, out, nt),
+        None => Reflect::construct(ctor, out),
+    })
+}
+
+#[inline(never)]
+fn trap_construct_ctor(handle: u64) -> Function {
+    get_v8(handle).unchecked_into()
+}
+
+#[inline(never)]
+fn trap_construct_finish(
+    result: Result<JsValue, JsValue>,
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
     match result {
         Ok(inst) => Ok(v8_to_boa(inst, ctx)),
         Err(e) => Err(boa_engine::JsError::from_opaque(v8_to_boa(e, ctx))),
     }
+}
+
+#[inline(never)]
+fn trap_construct_with_handle(
+    handle: u64,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
+    let ctor = trap_construct_ctor(handle);
+    let out = trap_construct_out(args, ctx);
+    let new_target_v8 = trap_construct_new_target(args, &ctor, ctx);
+    let result = trap_construct_invoke(&ctor, &out, &new_target_v8, ctx);
+    trap_construct_finish(result, ctx)
+}
+
+// Translating a pending V8 exception into a boa error crosses the whole value bridge; keep
+// it off the traps' success path.
+#[cold]
+#[inline(never)]
+fn v8_error_to_boa(e: JsValue, ctx: &mut Context) -> JsError {
+    JsError::from_opaque(v8_to_boa(e, ctx))
+}
+
+// OrdinarySet writes inherited data to the receiver. Preserve V8 super-setters, the
+// global-proxy exception, and foreign Proxy forwarding. Out of line: the prototype walk and
+// receiver descriptor handling are cold next to a direct set.
+#[cold]
+#[inline(never)]
+fn host_trap_set_inherited(
+    handle: u64,
+    key: &PropertyKey,
+    value: &BoaValue,
+    recv: JsObject,
+    ctx: &mut Context,
+) -> Option<JsResult<bool>> {
+    if !receives_through(&recv, handle, ctx) {
+        return None;
+    }
+    let key_val: BoaValue = key.clone().into();
+    Some(set_on_receiver(handle, Some(&key_val), value.clone(), recv, ctx).map(|v| v.to_boolean()))
 }
 
 fn host_trap_set(
@@ -2534,16 +3903,18 @@ fn host_trap_set(
     receiver: &BoaValue,
     ctx: &mut Context,
 ) -> JsResult<bool> {
-    let Some(handle) = read_handle(target, "__ks_h", ctx) else {
+    let Some(handle) = read_v8_handle(target, ctx) else {
         return Ok(false);
     };
-    // OrdinarySet writes inherited data to the receiver. Preserve V8 super-setters,
-    // the global-proxy exception, and foreign Proxy forwarding.
-    if let Some(recv) = receiver.as_object() {
-        if receives_through(&recv, handle, ctx) {
-            let key_val: BoaValue = key.clone().into();
-            return set_on_receiver(handle, Some(&key_val), value.clone(), recv, ctx)
-                .map(|v| v.to_boolean());
+    // A Proxy receiver rejects receives_through before any walk; skip the clone for it.
+    if receiver
+        .with_object(|r| !r.is::<BoaProxy>())
+        .unwrap_or(false)
+    {
+        if let Some(recv) = receiver.as_object() {
+            if let Some(result) = host_trap_set_inherited(handle, key, value, recv, ctx) {
+                return result;
+            }
         }
     }
     let v8val = boa_to_v8(value, ctx);
@@ -2554,7 +3925,7 @@ fn host_trap_set(
     let res = with_v8(ctx, || Reflect::set(&v8, &v8key, &v8val));
     match res {
         Ok(ok) => Ok(ok),
-        Err(e) => Err(JsError::from_opaque(v8_to_boa(e, ctx))),
+        Err(e) => Err(v8_error_to_boa(e, ctx)),
     }
 }
 
@@ -2578,25 +3949,22 @@ fn inherits_from_bridged(recv: &JsObject, handle: u64, ctx: &mut Context) -> boo
     false
 }
 
-fn set_on_receiver(
+#[cold]
+#[inline(never)]
+fn set_on_receiver_find_desc(
     handle: u64,
     key: Option<&BoaValue>,
-    value: BoaValue,
-    recv: JsObject,
     ctx: &mut Context,
-) -> JsResult<BoaValue> {
+) -> Option<Object> {
     let v8key = trap_key_to_v8(key, ctx);
     let mut cur = get_v8(handle);
-    let mut desc: Option<Object> = None;
     for _ in 0..32 {
         let Some(obj) = with_v8(ctx, || cur.dyn_ref::<Object>().cloned()) else {
             break;
         };
         if let Ok(d) = with_v8(ctx, || Reflect::get_own_property_descriptor(&obj, &v8key)) {
-            let dv = d;
-            if !dv.is_undefined() {
-                desc = Some(dv.unchecked_into());
-                break;
+            if !d.is_undefined() {
+                return Some(d.unchecked_into());
             }
         }
         cur = match with_v8(ctx, || Reflect::get_prototype_of(&obj)) {
@@ -2604,43 +3972,128 @@ fn set_on_receiver(
             Err(_) => JsValue::NULL,
         };
     }
-    if let Some(d) = desc {
-        let get = |k: &str| Reflect::get(&d, &JsValue::from_str(k)).ok();
-        let setter = get("set").filter(|s| s.is_function());
-        let is_accessor = setter.is_some() || get("get").is_some_and(|g| !g.is_undefined());
-        if is_accessor {
-            let Some(setter) = setter else {
-                return Ok(BoaValue::from(false));
-            };
-            let recv_v8 = boa_to_v8(&recv.clone().into(), ctx);
-            let v8val = boa_to_v8(&value, ctx);
-            let f: Function = setter.unchecked_into();
-            return match with_v8(ctx, || f.call1(&recv_v8, &v8val)) {
-                Ok(_) => Ok(BoaValue::from(true)),
-                Err(e) => {
-                    let msg = Reflect::get(&e, &JsValue::from_str("message"))
-                        .ok()
-                        .and_then(|m| m.as_string())
-                        .unwrap_or_else(|| "V8 setter threw".to_string());
-                    Err(JsNativeError::typ().with_message(msg).into())
-                }
-            };
-        }
-        if get("writable").and_then(|w| w.as_bool()) == Some(false) {
-            return Ok(BoaValue::from(false));
-        }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn v8_setter_error(e: JsValue) -> JsError {
+    let msg = Reflect::get(&e, &JsValue::from_str("message"))
+        .ok()
+        .and_then(|m| m.as_string())
+        .unwrap_or_else(|| "V8 setter threw".to_string());
+    JsNativeError::typ().with_message(msg).into()
+}
+
+#[cold]
+#[inline(never)]
+fn set_on_receiver_invoke_setter(
+    recv: &JsObject,
+    value: &BoaValue,
+    setter: Function,
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
+    let recv_v8 = boa_to_v8(&(*recv).clone().into(), ctx);
+    let v8val = boa_to_v8(value, ctx);
+    match with_v8(ctx, || setter.call1(&recv_v8, &v8val)) {
+        Ok(_) => Ok(BoaValue::from(true)),
+        Err(e) => Err(v8_setter_error(e)),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn set_on_receiver_desc(
+    d: &Object,
+    recv: &JsObject,
+    value: &BoaValue,
+    ctx: &mut Context,
+) -> Option<JsResult<BoaValue>> {
+    let get = |k: &str| Reflect::get(d, &JsValue::from_str(k)).ok();
+    let setter = get("set").filter(|s| s.is_function());
+    let is_accessor = setter.is_some() || get("get").is_some_and(|g| !g.is_undefined());
+    if is_accessor {
+        let Some(setter) = setter else {
+            return Some(Ok(BoaValue::from(false)));
+        };
+        let f: Function = setter.unchecked_into();
+        return Some(set_on_receiver_invoke_setter(recv, value, f, ctx));
+    }
+    if get("writable").and_then(|w| w.as_bool()) == Some(false) {
+        return Some(Ok(BoaValue::from(false)));
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn set_on_receiver_define(
+    recv: &JsObject,
+    pk: PropertyKey,
+    value: BoaValue,
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
+    let desc = PropertyDescriptor::builder().value(value).build();
+    let ok = recv.define_property_or_throw(pk, desc, ctx).is_ok();
+    Ok(BoaValue::from(ok))
+}
+
+#[cold]
+#[inline(never)]
+fn set_on_receiver_create(
+    recv: &JsObject,
+    pk: PropertyKey,
+    value: BoaValue,
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
+    Ok(BoaValue::from(recv.create_data_property(pk, value, ctx)?))
+}
+
+#[cold]
+#[inline(never)]
+fn set_on_receiver_data(
+    recv: &JsObject,
+    key: Option<&BoaValue>,
+    value: BoaValue,
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
     let pk = match key {
         Some(k) => k.to_property_key(ctx)?,
         None => return Ok(BoaValue::from(false)),
     };
     if recv.has_own_property(pk.clone(), ctx)? {
-        let ok = recv
-            .define_property_or_throw(pk, PropertyDescriptor::builder().value(value).build(), ctx)
-            .is_ok();
-        return Ok(BoaValue::from(ok));
+        return set_on_receiver_define(recv, pk, value, ctx);
     }
-    Ok(BoaValue::from(recv.create_data_property(pk, value, ctx)?))
+    set_on_receiver_create(recv, pk, value, ctx)
+}
+
+#[cold]
+#[inline(never)]
+fn set_on_receiver_resolve(
+    handle: u64,
+    key: Option<&BoaValue>,
+    value: BoaValue,
+    recv: &JsObject,
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
+    if let Some(d) = set_on_receiver_find_desc(handle, key, ctx) {
+        if let Some(result) = set_on_receiver_desc(&d, recv, &value, ctx) {
+            return result;
+        }
+    }
+    set_on_receiver_data(recv, key, value, ctx)
+}
+
+#[cold]
+#[inline(never)]
+fn set_on_receiver(
+    handle: u64,
+    key: Option<&BoaValue>,
+    value: BoaValue,
+    recv: JsObject,
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
+    set_on_receiver_resolve(handle, key, value, &recv, ctx)
 }
 
 fn trap_own_keys(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> JsResult<BoaValue> {
@@ -2648,7 +4101,7 @@ fn trap_own_keys(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> JsRe
     let Some(target) = args.first().and_then(|v| v.as_object()) else {
         return Ok(out.into());
     };
-    let Some(handle) = read_handle(&target, "__ks_h", ctx) else {
+    let Some(handle) = read_v8_handle(&target, ctx) else {
         return Ok(out.into());
     };
     let v8 = get_v8(handle);
@@ -2665,6 +4118,7 @@ fn trap_own_keys(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> JsRe
     Ok(out.into())
 }
 
+#[inline(never)]
 fn trap_key_to_v8(key: Option<&BoaValue>, ctx: &mut Context) -> JsValue {
     if let Some(sym) = key.and_then(|k| k.as_symbol()) {
         return boa_symbol_to_v8(&sym, ctx).into();
@@ -2679,58 +4133,147 @@ fn trap_key_to_v8(key: Option<&BoaValue>, ctx: &mut Context) -> JsValue {
     boa_key_str_to_v8(&s)
 }
 
+#[inline(never)]
+fn trap_define_target(args: &[BoaValue]) -> Option<JsObject> {
+    args.first().and_then(|v| v.as_object())
+}
+
+#[inline(never)]
+fn trap_define_lookup_handle(target: &JsObject, ctx: &mut Context) -> Option<u64> {
+    read_v8_handle(target, ctx)
+}
+
+#[inline(never)]
+fn trap_define_desc(v: &BoaValue, ctx: &mut Context) -> JsResult<PropertyDescriptor> {
+    v.to_property_descriptor(ctx)
+}
+
+#[inline(never)]
+fn trap_define_get_v8(handle: u64) -> JsValue {
+    get_v8(handle)
+}
+
+#[inline(never)]
+fn trap_define_set_flag(out: &Object, name: &str, val: bool) {
+    let _ = Reflect::set(out, &JsValue::from_str(name), &JsValue::from_bool(val));
+}
+
+#[inline(never)]
+fn trap_define_set_v8(out: &Object, name: &str, val: &JsValue) {
+    let _ = Reflect::set(out, &JsValue::from_str(name), val);
+}
+
+#[inline(never)]
+fn trap_define_accessor_desc(desc: &PropertyDescriptor, out: &Object, ctx: &mut Context) {
+    if let Some(g) = desc.get() {
+        let gv = boa_to_v8(g, ctx);
+        trap_define_set_v8(out, "get", &gv);
+    }
+    if let Some(s) = desc.set() {
+        let sv = boa_to_v8(s, ctx);
+        trap_define_set_v8(out, "set", &sv);
+    }
+}
+
+#[inline(never)]
+fn trap_define_data_desc(desc: &PropertyDescriptor, out: &Object, ctx: &mut Context) {
+    let value = desc.value().cloned().unwrap_or(BoaValue::undefined());
+    let vv = boa_to_v8(&value, ctx);
+    trap_define_set_v8(out, "value", &vv);
+    trap_define_set_flag(out, "writable", desc.writable().unwrap_or(false));
+}
+
+#[inline(never)]
+fn trap_define_v8_desc(desc: &PropertyDescriptor, ctx: &mut Context) -> Object {
+    let out = Object::new();
+    if desc.is_accessor_descriptor() {
+        trap_define_accessor_desc(desc, &out, ctx);
+    } else {
+        trap_define_data_desc(desc, &out, ctx);
+    }
+    trap_define_set_flag(&out, "enumerable", desc.enumerable().unwrap_or(false));
+    trap_define_set_flag(&out, "configurable", true);
+    out
+}
+
+#[inline(never)]
+fn trap_define_apply_v8(v8: &JsValue, v8key: &JsValue, out: &Object, ctx: &mut Context) -> bool {
+    let v8obj: Object = v8.clone().unchecked_into();
+    with_v8(ctx, || Reflect::define_property(&v8obj, v8key, out)).is_ok()
+}
+
+#[inline(never)]
+fn trap_define_v8(
+    handle: u64,
+    key: Option<&BoaValue>,
+    desc: &PropertyDescriptor,
+    ctx: &mut Context,
+) -> bool {
+    let v8 = trap_define_get_v8(handle);
+    let v8key = trap_key_to_v8(key, ctx);
+    let out = trap_define_v8_desc(desc, ctx);
+    trap_define_apply_v8(&v8, &v8key, &out, ctx)
+}
+
+#[inline(never)]
+fn trap_define_key(key: Option<&BoaValue>, ctx: &mut Context) -> JsResult<PropertyKey> {
+    key.cloned()
+        .unwrap_or(BoaValue::undefined())
+        .to_property_key(ctx)
+}
+
+#[inline(never)]
+fn trap_define_or_throw(
+    target: &JsObject,
+    key: PropertyKey,
+    desc: PropertyDescriptor,
+    ctx: &mut Context,
+) -> JsResult<()> {
+    target.define_property_or_throw(key, desc, ctx)?;
+    Ok(())
+}
+
+#[inline(never)]
+fn trap_define_boa(
+    target: &JsObject,
+    key: Option<&BoaValue>,
+    desc: PropertyDescriptor,
+    ctx: &mut Context,
+) -> JsResult<()> {
+    let key = trap_define_key(key, ctx)?;
+    trap_define_or_throw(target, key, desc, ctx)
+}
+
+#[inline(never)]
+fn trap_define_apply(
+    target: &JsObject,
+    handle: u64,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
+    let Some(desc_val) = args.get(2) else {
+        return Ok(BoaValue::from(false));
+    };
+    let desc = trap_define_desc(desc_val, ctx)?;
+    if !trap_define_v8(handle, args.get(1), &desc, ctx) {
+        return Ok(BoaValue::from(false));
+    }
+    trap_define_boa(target, args.get(1), desc, ctx)?;
+    Ok(BoaValue::from(true))
+}
+
 fn trap_define_property(
     _this: &BoaValue,
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
-    let Some(target) = args.first().and_then(|v| v.as_object()) else {
+    let Some(target) = trap_define_target(args) else {
         return Ok(BoaValue::from(false));
     };
-    let Some(handle) = read_handle(&target, "__ks_h", ctx) else {
+    let Some(handle) = trap_define_lookup_handle(&target, ctx) else {
         return Ok(BoaValue::from(false));
     };
-    let Some(desc_val) = args.get(2).cloned() else {
-        return Ok(BoaValue::from(false));
-    };
-    let desc = desc_val.to_property_descriptor(ctx)?;
-
-    let v8 = get_v8(handle);
-    let v8key = trap_key_to_v8(args.get(1), ctx);
-    let out = Object::new();
-    let set_flag = |name: &str, val: bool| {
-        let _ = Reflect::set(&out, &JsValue::from_str(name), &JsValue::from_bool(val));
-    };
-    if desc.is_accessor_descriptor() {
-        if let Some(g) = desc.get() {
-            let gv = boa_to_v8(&g.clone(), ctx);
-            let _ = Reflect::set(&out, &JsValue::from_str("get"), &gv);
-        }
-        if let Some(s) = desc.set() {
-            let sv = boa_to_v8(&s.clone(), ctx);
-            let _ = Reflect::set(&out, &JsValue::from_str("set"), &sv);
-        }
-    } else {
-        let value = desc.value().cloned().unwrap_or(BoaValue::undefined());
-        let vv = boa_to_v8(&value, ctx);
-        let _ = Reflect::set(&out, &JsValue::from_str("value"), &vv);
-        set_flag("writable", desc.writable().unwrap_or(false));
-    }
-    set_flag("enumerable", desc.enumerable().unwrap_or(false));
-    set_flag("configurable", true);
-
-    let v8obj: Object = v8.clone().unchecked_into();
-    if with_v8(ctx, || Reflect::define_property(&v8obj, &v8key, &out)).is_err() {
-        return Ok(BoaValue::from(false));
-    }
-
-    let key = args
-        .get(1)
-        .cloned()
-        .unwrap_or(BoaValue::undefined())
-        .to_property_key(ctx)?;
-    target.define_property_or_throw(key, desc, ctx)?;
-    Ok(BoaValue::from(true))
+    trap_define_apply(&target, handle, args, ctx)
 }
 
 fn trap_delete_property(
@@ -2741,7 +4284,7 @@ fn trap_delete_property(
     let Some(target) = args.first().and_then(|v| v.as_object()) else {
         return Ok(BoaValue::from(false));
     };
-    let Some(handle) = read_handle(&target, "__ks_h", ctx) else {
+    let Some(handle) = read_v8_handle(&target, ctx) else {
         return Ok(BoaValue::from(false));
     };
     if let Some(desc_obj) = mirrored_descriptor(&target, args.get(1), ctx)? {
@@ -2778,10 +4321,7 @@ fn mirrored_descriptor(
                 .to_string(ctx)
                 .map(|s| s.to_std_string_escaped())
                 .unwrap_or_default();
-            if matches!(
-                s.as_str(),
-                "__ks_h" | "__ks_t" | "__ks_tt" | "__ks_rel" | "__ks_trel"
-            ) {
+            if matches!(s.as_str(), "__ks_h" | "__ks_rel") {
                 return Ok(None);
             }
         }
@@ -2809,7 +4349,7 @@ fn trap_gopd(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> JsResult
     let Some(target) = args.first().and_then(|v| v.as_object()) else {
         return Ok(BoaValue::undefined());
     };
-    let Some(handle) = read_handle(&target, "__ks_h", ctx) else {
+    let Some(handle) = read_v8_handle(&target, ctx) else {
         return Ok(BoaValue::undefined());
     };
     // Mirrored defines are authoritative because V8 checks proxy invariants
@@ -2854,139 +4394,243 @@ fn trap_gopd(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> JsResult
     Ok(out.into())
 }
 
+// A proxy's release slot: the native data that queues the V8 pin's release when boa collects
+// the proxy, and for a method proxy the receiver pin and target too. Minted straight from a
+// cached shared shape so each proxy skips the root-shape prototype transition lookup.
+fn release_sentinel(
+    shape: boa_engine::object::shape::SharedShape,
+    handle: u64,
+    this: Option<(u64, &JsObject)>,
+) -> JsObject<KsV8Release> {
+    JsObject::from_shared_shape_and_data(
+        shape,
+        KsV8Release {
+            handle,
+            this_handle: this.map(|(h, _)| h),
+            receiver: this.map(|(_, o)| o.clone()),
+        },
+    )
+}
+
+// A callable target carries boa's Function.prototype and a hidden release sentinel. Out of
+// line so the plain-object arm, which every bridged object takes, keeps no function-builder
+// unwind path of its own.
+#[inline(never)]
+fn make_v8_callable_target(
+    value_handle: u64,
+    this: Option<(u64, &JsObject)>,
+    ctx: &mut Context,
+) -> JsObject {
+    let t = JsObject::from(
+        FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(noop))
+            .constructor(true)
+            .build(),
+    );
+    let sentinel = release_sentinel(ctx.root_shape().shape().clone(), value_handle, this);
+    KS_REL_KEY.with(|k| hide_on_target(&t, k, sentinel.into()));
+    t
+}
+
+// An array target so boa's IsArray (JSON.stringify / Array checks) sees an array; the get trap
+// still forwards indices to V8. The sentinel rides as a hidden property, since traps forward to
+// V8 and target properties never leak into enumeration.
+#[cold]
+#[inline(never)]
+fn make_v8_array_target(
+    value_handle: u64,
+    this: Option<(u64, &JsObject)>,
+    ctx: &mut Context,
+) -> JsObject {
+    let t = JsObject::from(JsArray::new(ctx).expect("an empty array always allocates"));
+    let sentinel = release_sentinel(ctx.root_shape().shape().clone(), value_handle, this);
+    KS_REL_KEY.with(|k| hide_on_target(&t, k, sentinel.into()));
+    t
+}
+
+#[inline(never)]
+fn make_v8_proxy_target(
+    value_handle: u64,
+    array_target: bool,
+    this: Option<(u64, &JsObject)>,
+    callable: bool,
+    object_proto_shape: boa_engine::object::shape::SharedShape,
+    ctx: &mut Context,
+) -> JsObject {
+    if callable {
+        make_v8_callable_target(value_handle, this, ctx)
+    } else if array_target {
+        make_v8_array_target(value_handle, this, ctx)
+    } else {
+        // The plain-object target itself carries the release data: when
+        // boa GC collects the proxy, Drop queues the V8 pin's release.
+        release_sentinel(object_proto_shape, value_handle, this).upcast()
+    }
+}
+
+// One borrow for both pins: a function's is shared by every (fn, receiver) proxy and the
+// receiver's by its method proxies, so each proxy holds a reference and the pin goes with
+// the last one. Immortal pins leaked every closure a V8 page handed to boa, and each
+// closure kept its scope (DOM nodes, props) alive.
+#[inline(never)]
+fn retain_proxy_pins(value_handle: u64, callable: bool, this_handle: Option<u64>) {
+    FN_PIN_REFS.with(|r| {
+        let mut refs = r.borrow_mut();
+        if callable {
+            *refs.entry(value_handle).or_insert(0) += 1;
+        } else if let Some(n) = refs.get_mut(&value_handle) {
+            // An object pin a method proxy shares counts every proxy holding it; an
+            // unshared object pin keeps no count at all.
+            *n += 1;
+        }
+        if let Some(t) = this_handle {
+            // Start at the receiver's own holder, then count this method proxy.
+            *refs.entry(t).or_insert(1) += 1;
+        }
+    });
+}
+
+// Not the Proxy constructor: calling it ran a VM frame per mint, and its stack
+// check threw (and panicked here) once a deep page neared boa's limit.
+#[inline(never)]
+fn make_v8_proxy_object(target: JsObject, handler: JsObject, ctx: &mut Context) -> JsObject {
+    boa_engine::builtins::proxy::Proxy::from_target_and_handler(target, handler, ctx)
+}
+
+// `array_target` comes from the caller, which already holds the V8 value: reading it back
+// through `get_v8` only to ask `Array::is_array` re-entered the pin slab per mint.
+#[inline(never)]
 fn make_v8_proxy(
     value_handle: u64,
+    array_target: bool,
     this: Option<(u64, &JsObject)>,
     callable: bool,
     ctx: &mut Context,
 ) -> JsObject {
-    let target: JsObject = if callable {
-        let t = JsObject::from(
-            FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(noop))
-                .constructor(true)
-                .build(),
-        );
-        // One fn pin is shared by every (fn, receiver) proxy, so each
-        // proxy holds a reference and the pin goes with the last one.
-        // Immortal fn pins leaked every closure a V8 page handed to boa,
-        // and each closure kept its scope (DOM nodes, props) alive.
-        FN_PIN_REFS.with(|r| *r.borrow_mut().entry(value_handle).or_insert(0) += 1);
-        let sentinel = JsObject::from_proto_and_data(
-            None,
-            KsV8Release {
-                handle: value_handle,
-            },
-        );
-        hide_on_target(&t, js_string!("__ks_rel"), sentinel.into());
-        t
-    } else if Array::is_array(&get_v8(value_handle)) {
-        // Array target so boa's IsArray (JSON.stringify / Array checks)
-        // sees an array; the get trap still forwards indices to V8.
-        let t = JsObject::from(JsArray::new(ctx).expect("an empty array always allocates"));
-        // The sentinel rides as a hidden property (traps forward to V8,
-        // so target properties never leak into enumeration).
-        let sentinel = JsObject::from_proto_and_data(
-            None,
-            KsV8Release {
-                handle: value_handle,
-            },
-        );
-        hide_on_target(&t, js_string!("__ks_rel"), sentinel.into());
-        t
-    } else {
-        // The plain-object target itself carries the release data: when
-        // boa GC collects the proxy, Drop queues the V8 pin's release.
-        JsObject::from_proto_and_data(
-            ctx.intrinsics().constructors().object().prototype(),
-            KsV8Release {
-                handle: value_handle,
-            },
-        )
-    };
-    // An object pin a method proxy shares (below) counts every proxy holding it, a
-    // re-minted object proxy included; an unshared object pin keeps no count at all.
-    if !callable {
-        FN_PIN_REFS.with(|r| {
-            if let Some(n) = r.borrow_mut().get_mut(&value_handle) {
-                *n += 1;
-            }
-        });
-    }
-    if let Some((t, receiver)) = this {
-        hide_on_target(&target, js_string!("__ks_t"), (t as f64).into());
-        // Preserve the receiver pin's shared-holder count, and expose its target
-        // to the census so a live method also keeps the receiver's graph alive.
-        FN_PIN_REFS.with(|r| *r.borrow_mut().entry(t).or_insert(1) += 1);
-        let sentinel = JsObject::from_proto_and_data(None, KsV8Release { handle: t });
-        hide_on_target(&target, js_string!("__ks_trel"), sentinel.into());
-        hide_on_target(&target, js_string!("__ks_tt"), receiver.clone().into());
-    }
-    let handler = proxy_handler(callable, ctx);
-    // Not the Proxy constructor: calling it ran a VM frame per mint, and its stack
-    // check threw (and panicked here) once a deep page neared boa's limit.
-    boa_engine::builtins::proxy::Proxy::from_target_and_handler(target, handler, ctx)
+    // The realm's handlers also carry its cached plain-object shape, so a target
+    // mints without walking intrinsics or looking up a prototype transition.
+    let (handler, object_proto_shape) = proxy_handler(callable, ctx);
+    let target = make_v8_proxy_target(
+        value_handle,
+        array_target,
+        this,
+        callable,
+        object_proto_shape,
+        ctx,
+    );
+    retain_proxy_pins(value_handle, callable, this.map(|(h, _)| h));
+    make_v8_proxy_object(target, handler, ctx)
 }
 
-// Proxy traps forward to the target, so each realm can share two handlers.
+// Proxy traps forward to the target, so each realm can share two handlers and
+// the shared shape its plain targets take.
 struct BridgeProxyHandlers {
     plain: JsObject,
     callable: JsObject,
+    object_proto_shape: boa_engine::object::shape::SharedShape,
 }
 impl boa_engine::gc::Finalize for BridgeProxyHandlers {}
-// SAFETY: traces both handlers, the only GC-managed fields.
+// SAFETY: traces both handlers and the shared shape, the only GC-managed fields.
 unsafe impl boa_engine::gc::Trace for BridgeProxyHandlers {
     boa_engine::gc::custom_trace!(this, mark, {
         mark(&this.plain);
         mark(&this.callable);
+        mark(&this.object_proto_shape);
     });
 }
 impl boa_engine::JsData for BridgeProxyHandlers {}
 
-fn proxy_handler(callable: bool, ctx: &mut Context) -> JsObject {
-    let realm = ctx.realm().clone();
-    if let Some(h) = realm.host_defined().get::<BridgeProxyHandlers>() {
-        return if callable {
+#[inline(never)]
+fn build_trap_function(f: NativeFunctionPointer, len: usize, ctx: &mut Context) -> JsFunction {
+    FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(f))
+        .length(len)
+        .build()
+}
+
+#[inline(never)]
+fn add_handler_trap(handler: &JsObject, name: &str, func: JsFunction) {
+    let desc = PropertyDescriptor::builder()
+        .value(func)
+        .writable(true)
+        .enumerable(true)
+        .configurable(true)
+        .build();
+    let _ = handler.insert_property(JsString::from(name), desc);
+}
+
+#[inline(never)]
+fn install_proxy_trap(
+    handler: &JsObject,
+    name: &str,
+    f: NativeFunctionPointer,
+    len: usize,
+    ctx: &mut Context,
+) {
+    let func = build_trap_function(f, len, ctx);
+    add_handler_trap(handler, name, func);
+}
+
+#[inline(never)]
+fn make_proxy_handler(callable: bool, proto: &Option<JsObject>) -> JsObject {
+    JsObject::from_proto_and_data(
+        proto.clone(),
+        HostProxyTraps {
+            get: Some(host_trap_get),
+            set: Some(host_trap_set),
+            has: Some(host_trap_has),
+            call: callable.then_some(host_trap_call),
+        },
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn build_proxy_handler(callable: bool, proto: &Option<JsObject>, ctx: &mut Context) -> JsObject {
+    let handler = make_proxy_handler(callable, proto);
+    // `get`, `set`, `has`, and `apply` dispatch directly via `HostProxyTraps` above.
+    let common_traps: &[(&str, NativeFunctionPointer, usize)] = &[
+        ("ownKeys", trap_own_keys, 1),
+        ("defineProperty", trap_define_property, 3),
+        ("deleteProperty", trap_delete_property, 2),
+        ("getOwnPropertyDescriptor", trap_gopd, 2),
+    ];
+    // Functions keep boa's Function.prototype and expose `construct`; plain objects ask V8.
+    let extra_traps: &[(&str, NativeFunctionPointer, usize)] = if callable {
+        &[("construct", trap_construct, 3)]
+    } else {
+        &[("getPrototypeOf", trap_get_prototype_of, 1)]
+    };
+    for &(name, f, len) in common_traps.iter().chain(extra_traps) {
+        install_proxy_trap(&handler, name, f, len, ctx);
+    }
+    handler
+}
+
+// Returns the realm's handler for this kind of target, plus the realm's cached
+// plain-object shared shape so targets mint with no prototype transition lookup.
+#[inline(never)]
+fn proxy_handler(
+    callable: bool,
+    ctx: &mut Context,
+) -> (JsObject, boa_engine::object::shape::SharedShape) {
+    // The hit path reads the realm in place: cloning it per mint was a GC handle round trip.
+    if let Some(h) = ctx.realm().host_defined().get::<BridgeProxyHandlers>() {
+        let handler = if callable {
             h.callable.clone()
         } else {
             h.plain.clone()
         };
+        return (handler, h.object_proto_shape.clone());
     }
-    let build = |callable: bool, ctx: &mut Context| {
-        let handler = JsObject::from_proto_and_data(
-            Some(ctx.intrinsics().constructors().object().prototype()),
-            HostProxyTraps {
-                get: Some(host_trap_get),
-                set: Some(host_trap_set),
-                has: Some(host_trap_has),
-                call: callable.then_some(host_trap_call),
-            },
-        );
-        // `get`, `set`, `has`, and `apply` dispatch directly via `HostProxyTraps` above.
-        let common_traps: &[(&str, NativeFunctionPointer, usize)] = &[
-            ("ownKeys", trap_own_keys, 1),
-            ("defineProperty", trap_define_property, 3),
-            ("deleteProperty", trap_delete_property, 2),
-            ("getOwnPropertyDescriptor", trap_gopd, 2),
-        ];
-        // Functions keep boa's Function.prototype and expose `construct`; plain objects ask V8.
-        let extra_traps: &[(&str, NativeFunctionPointer, usize)] = if callable {
-            &[("construct", trap_construct, 3)]
-        } else {
-            &[("getPrototypeOf", trap_get_prototype_of, 1)]
-        };
-        for &(name, f, len) in common_traps.iter().chain(extra_traps) {
-            let f = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(f))
-                .length(len)
-                .build();
-            handler
-                .create_data_property_or_throw(JsString::from(name), f, ctx)
-                .expect("new object should be writable");
-        }
-        handler
-    };
+    let realm = ctx.realm().clone();
+    let object_proto = Some(ctx.intrinsics().constructors().object().prototype());
+    let object_proto_shape = ctx
+        .root_shape()
+        .shape()
+        .change_prototype_transition(object_proto.clone());
     let handlers = BridgeProxyHandlers {
-        plain: build(false, ctx),
-        callable: build(true, ctx),
+        plain: build_proxy_handler(false, &object_proto, ctx),
+        callable: build_proxy_handler(true, &object_proto, ctx),
+        object_proto_shape: object_proto_shape.clone(),
     };
     let h = if callable {
         handlers.callable.clone()
@@ -2994,7 +4638,7 @@ fn proxy_handler(callable: bool, ctx: &mut Context) -> JsObject {
         handlers.plain.clone()
     };
     realm.host_defined_mut().insert(handlers);
-    h
+    (h, object_proto_shape)
 }
 
 thread_local! {
@@ -3049,27 +4693,62 @@ fn tramp_call_body(handle: f64, this_v8: JsValue, args_v8: JsValue) -> Result<Js
     .unwrap_or(Ok(JsValue::UNDEFINED))
 }
 
+#[inline(never)]
+fn tramp_construct_args(args_v8: &JsValue, ctx: &mut Context) -> Vec<BoaValue> {
+    unpack_args(args_v8, ctx)
+}
+
+#[inline(never)]
+fn tramp_construct_raw(o: &JsObject, args: &[BoaValue], ctx: &mut Context) -> JsResult<JsObject> {
+    o.construct(args, None, ctx)
+}
+
+#[inline(never)]
+fn tramp_construct_success(inst: JsObject, ctx: &mut Context) -> JsValue {
+    boa_to_v8(&BoaValue::from(inst), ctx)
+}
+
+#[inline(never)]
+fn tramp_construct_failure(e: JsError, ctx: &mut Context) -> Result<JsValue, JsValue> {
+    if boa_strict() {
+        return Err(error_to_v8(&e, ctx));
+    }
+    // Non-strict mode turns the throw into `undefined`; warn so
+    // the failure can be traced.
+    warn_swallowed_ctor_throw(&e);
+    Ok(JsValue::UNDEFINED)
+}
+
+#[inline(never)]
+fn tramp_construct_invoke(
+    o: &JsObject,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> Result<JsValue, JsValue> {
+    match tramp_construct_raw(o, args, ctx) {
+        Ok(inst) => Ok(tramp_construct_success(inst, ctx)),
+        Err(e) => tramp_construct_failure(e, ctx),
+    }
+}
+
+#[inline(never)]
+fn tramp_construct_ctx(
+    handle: u64,
+    args_v8: &JsValue,
+    ctx: &mut Context,
+) -> Result<JsValue, JsValue> {
+    heal_at_entry(ctx);
+    let Some(o) = get_boa(handle) else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let args = tramp_construct_args(args_v8, ctx);
+    tramp_construct_invoke(&o, &args, ctx)
+}
+
+#[inline(never)]
 fn tramp_construct_body(handle: f64, args_v8: JsValue) -> Result<JsValue, JsValue> {
-    with_context(|ctx| {
-        heal_at_entry(ctx);
-        let Some(o) = get_boa(handle as u64) else {
-            return Ok(JsValue::UNDEFINED);
-        };
-        let args = unpack_args(&args_v8, ctx);
-        match o.construct(&args, None, ctx) {
-            Ok(inst) => Ok(boa_to_v8(&BoaValue::from(inst), ctx)),
-            Err(e) => {
-                if boa_strict() {
-                    return Err(error_to_v8(&e, ctx));
-                }
-                // Non-strict mode turns the throw into `undefined`; warn so
-                // the failure can be traced.
-                warn_swallowed_ctor_throw(&e);
-                Ok(JsValue::UNDEFINED)
-            }
-        }
-    })
-    .unwrap_or(Ok(JsValue::UNDEFINED))
+    with_context(|ctx| tramp_construct_ctx(handle as u64, &args_v8, ctx))
+        .unwrap_or(Ok(JsValue::UNDEFINED))
 }
 
 fn tramp_method_body(
@@ -3155,6 +4834,7 @@ fn helper_wrap3(name: &'static str, a: &JsValue, b: &JsValue, c: &JsValue) -> Js
     a.clone()
 }
 
+#[inline(never)]
 fn unpack_args(args_v8: &JsValue, ctx: &mut Context) -> Vec<BoaValue> {
     if let Some(arr) = args_v8.dyn_ref::<Array>() {
         arr.iter().map(|v| v8_to_boa(v, ctx)).collect()
@@ -3165,28 +4845,51 @@ fn unpack_args(args_v8: &JsValue, ctx: &mut Context) -> Vec<BoaValue> {
     }
 }
 
+thread_local! {
+    static NAME_PK: PropertyKey = const { PropertyKey::String(js_string!("name")) };
+}
+
 fn stamp_fn_name(f: &JsValue, boa_fn: &JsObject, ctx: &mut Context) {
-    let Ok(n) = boa_fn.get(js_string!("name"), ctx) else {
-        return;
+    // The common callback is anonymous (`(e) => ...`) and its own `name` is `""`: one raw
+    // own-data read answers it with no PropertyDescriptor, no String and no V8 crossing.
+    // Only an inherited or accessor `name`, or a Proxy's traps, needs [[Get]].
+    let own = if boa_fn.is::<BoaProxy>() {
+        None
+    } else {
+        NAME_PK.with(|k| {
+            own_data_with(boa_fn, k, |v| {
+                v.as_string()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| key_string(&s))
+            })
+        })
     };
-    let Some(name) = n.as_string().map(|s| s.to_std_string_escaped()) else {
-        return;
+    let name = match own {
+        Some(Some(name)) => name,
+        Some(None) => return,
+        None => {
+            let Ok(n) = boa_fn.get(NAME_PK.with(|k| k.clone()), ctx) else {
+                return;
+            };
+            let Some(s) = n.as_string() else {
+                return;
+            };
+            if s.is_empty() {
+                return;
+            }
+            key_string(&s)
+        }
     };
-    if name.is_empty() {
-        return;
-    }
     let desc = Object::new();
-    let _ = Reflect::set(
-        &desc,
-        &JsValue::from_str("value"),
-        &JsValue::from_str(&name),
-    );
-    let _ = Reflect::set(&desc, &JsValue::from_str("configurable"), &JsValue::TRUE);
+    let _ = Reflect::set(&desc, &v8_key("value"), &JsValue::from_str(&name));
+    let _ = Reflect::set(&desc, &v8_key("configurable"), &JsValue::TRUE);
     if let Some(obj) = f.dyn_ref::<Object>() {
-        let _ = Object::define_property(obj, &JsValue::from_str("name"), &desc);
+        let _ = Object::define_property(obj, &v8_key("name"), &desc);
     }
 }
 
+#[cold]
+#[inline(never)]
 fn make_boa_fn_trampoline(boa_fn: JsObject, ctx: &mut Context) -> (JsValue, u64) {
     let named = boa_fn.clone();
     let unwrap_handle = pin_boa(boa_fn);
@@ -3199,14 +4902,17 @@ fn make_boa_fn_trampoline(boa_fn: JsObject, ctx: &mut Context) -> (JsValue, u64)
     );
     let _ = Reflect::set(
         &f,
-        &JsValue::from_str(BOA_UNWRAP_KEY),
+        &v8_key(BOA_UNWRAP_KEY),
         &JsValue::from_f64(unwrap_handle as f64),
     );
     stamp_fn_name(&f, &named, ctx);
+    // Also the pin `target_handle_get` reads for this trampoline's proxy, so the mint needs
+    // no second store in `boa_fn_to_v8_proxy`.
     our_v8_register(&f, unwrap_handle);
     (f, unwrap_handle)
 }
 
+#[inline(never)]
 fn make_boa_method_trampoline(boa_fn: JsObject, recv_handle: u64, ctx: &mut Context) -> JsValue {
     let named = boa_fn.clone();
     let unwrap_handle = pin_boa(boa_fn);
@@ -3219,7 +4925,7 @@ fn make_boa_method_trampoline(boa_fn: JsObject, recv_handle: u64, ctx: &mut Cont
     );
     let _ = Reflect::set(
         &f,
-        &JsValue::from_str(BOA_UNWRAP_KEY),
+        &v8_key(BOA_UNWRAP_KEY),
         &JsValue::from_f64(unwrap_handle as f64),
     );
     stamp_fn_name(&f, &named, ctx);
@@ -3239,21 +4945,252 @@ fn target_handle_set(target: &Object, handle: u64) {
     TARGET_HANDLES.with(|c| {
         let mut b = c.borrow_mut();
         let m = b.get_or_insert_with(WeakMap::new);
-        m.set(target, &JsValue::from_f64(handle as f64));
+        weakmap_set_u64(m, target, handle);
     });
 }
 
+#[inline(never)]
 fn target_handle_get(target: &JsValue) -> Option<u64> {
     if !target.is_object() && !target.is_function() {
         return None;
     }
+    // A function proxy's target is its trampoline, whose pin `make_boa_fn_trampoline` already
+    // put in OUR_V8: read it there, so minting the proxy stores the pin once, not twice. An
+    // object proxy's target is an empty shell that only TARGET_HANDLES knows.
+    if target.is_function() {
+        if let Some(handle) = our_v8_lookup_obj(target) {
+            return Some(handle);
+        }
+    }
     TARGET_HANDLES.with(|c| {
         let b = c.borrow();
-        let m = b.as_ref()?;
-        m.get(target.unchecked_ref::<Object>())
-            .as_f64()
-            .map(|n| n as u64)
+        weakmap_get_u64(b.as_ref()?, target.unchecked_ref::<Object>())
     })
+}
+
+#[cold]
+#[inline(never)]
+fn shim_get_v8_super(sup: &JsValue, key: &JsValue, recv: &JsValue, ctx: &mut Context) -> JsValue {
+    with_v8(ctx, || reflect_get_with_receiver(sup, key, recv)).unwrap_or(JsValue::UNDEFINED)
+}
+
+#[cold]
+#[inline(never)]
+fn shim_get_inherited(
+    o: &JsObject,
+    pk: PropertyKey,
+    recv: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
+    let receiver = v8_to_boa(recv.clone(), ctx);
+    boa_get_with_receiver(o, pk, receiver, ctx)
+}
+
+// A callable result read from a boa object: unwrap a bridged V8 function, map an intrinsic
+// constructor, or mint a method trampoline. Out of line so ordinary property reads keep no
+// function-wrapper machinery in their frame.
+#[inline(never)]
+fn shim_get_callable_result(
+    bv: &BoaValue,
+    fobj: &JsObject,
+    inherited: bool,
+    handle: u64,
+    ctx: &mut Context,
+) -> JsValue {
+    // A V8 function boa stored (React's `onData: setState`
+    // in a props object built by boa code) must read back
+    // as itself. A fresh trampoline per read broke
+    // `prev === next` checks and re-ran effects forever.
+    if let Some(h) = bridged_v8_handle(fobj, ctx) {
+        return get_v8(h);
+    }
+    match boa_intrinsic_ctor_name(fobj, ctx).and_then(v8_intrinsic) {
+        Some(v8) => v8,
+        None if inherited => boa_to_v8(bv, ctx),
+        None if fobj.is_constructor() => boa_to_v8(bv, ctx),
+        None => make_boa_method_trampoline(fobj.clone(), handle, ctx),
+    }
+}
+
+#[inline(never)]
+fn shim_get_string_key(k: &str) -> PropertyKey {
+    JsString::from(k).into()
+}
+
+// Non-string keys are rare next to named keys; keep symbol conversion and the empty
+// fallback out of the hot path.
+#[cold]
+#[inline(never)]
+fn shim_get_key_cold(key: &JsValue, ctx: &mut Context) -> PropertyKey {
+    if key.is_symbol() {
+        PropertyKey::Symbol(v8_symbol_to_boa(
+            key.clone().unchecked_into::<Symbol>(),
+            ctx,
+        ))
+    } else {
+        js_string!().into()
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn shim_get_error() -> JsValue {
+    JsValue::UNDEFINED
+}
+
+// One result-conversion call site for callable, plain and error results.
+#[inline(never)]
+fn shim_get_value_result(
+    res: JsResult<BoaValue>,
+    inherited: bool,
+    handle: u64,
+    ctx: &mut Context,
+) -> JsValue {
+    match res {
+        Ok(bv) => match bv.as_object() {
+            Some(fobj) if fobj.is_callable() => {
+                shim_get_callable_result(&bv, &fobj, inherited, handle, ctx)
+            }
+            _ => boa_to_v8(&bv, ctx),
+        },
+        Err(_) => shim_get_error(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn shim_get_owned_value(o: &JsObject, pk: PropertyKey, handle: u64, ctx: &mut Context) -> JsValue {
+    let res = o.get(pk, ctx);
+    shim_get_value_result(res, false, handle, ctx)
+}
+
+#[cold]
+#[inline(never)]
+fn shim_get_inherited_value(
+    o: &JsObject,
+    recv: &JsValue,
+    pk: PropertyKey,
+    handle: u64,
+    ctx: &mut Context,
+) -> JsValue {
+    let res = shim_get_inherited(o, pk, recv, ctx);
+    shim_get_value_result(res, true, handle, ctx)
+}
+
+#[cold]
+#[inline(never)]
+fn shim_get_after_owner(
+    o: &JsObject,
+    recv: &JsValue,
+    pk: PropertyKey,
+    inherited: bool,
+    handle: u64,
+    ctx: &mut Context,
+) -> JsValue {
+    if inherited {
+        shim_get_inherited_value(o, recv, pk, handle, ctx)
+    } else {
+        shim_get_owned_value(o, pk, handle, ctx)
+    }
+}
+
+struct GetTrapArgs<'a> {
+    target: &'a JsValue,
+    key: &'a JsValue,
+    recv: &'a JsValue,
+}
+
+#[cold]
+#[inline(never)]
+fn shim_get_function_owner(
+    o: &JsObject,
+    trap: &GetTrapArgs<'_>,
+    pk: PropertyKey,
+    inherited: bool,
+    handle: u64,
+    ctx: &mut Context,
+) -> JsValue {
+    let GetTrapArgs { target, key, recv } = *trap;
+    match boa_fn_carries(o, &pk, ctx) {
+        FnKeyOwner::Boa => shim_get_after_owner(o, recv, pk, inherited, handle, ctx),
+        FnKeyOwner::V8Super(sup) => shim_get_v8_super(&sup, key, recv, ctx),
+        FnKeyOwner::FunctionProto => Reflect::get(target, key).unwrap_or(JsValue::UNDEFINED),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn shim_get_proto_owner(
+    o: &JsObject,
+    key: &JsValue,
+    recv: &JsValue,
+    pk: PropertyKey,
+    inherited: bool,
+    handle: u64,
+    ctx: &mut Context,
+) -> JsValue {
+    match boa_chain_owner(o, &pk, None, ctx) {
+        FnKeyOwner::Boa => shim_get_after_owner(o, recv, pk, inherited, handle, ctx),
+        FnKeyOwner::V8Super(sup) => shim_get_v8_super(&sup, key, recv, ctx),
+        FnKeyOwner::FunctionProto => shim_get_after_owner(o, recv, pk, inherited, handle, ctx),
+    }
+}
+
+// Slow get arms: symbol or non-string keys, function targets, prototype-chain walks,
+// accessor getters and inherited receivers. One cold entry keeps the hot own-data read
+// free of their branches.
+#[cold]
+#[inline(never)]
+fn shim_get_slow(
+    o: &JsObject,
+    trap: &GetTrapArgs<'_>,
+    pk: Option<PropertyKey>,
+    inherited: bool,
+    handle: u64,
+    ctx: &mut Context,
+) -> JsValue {
+    let GetTrapArgs { target, key, recv } = *trap;
+    let pk = match pk {
+        Some(pk) => pk,
+        None => shim_get_key_cold(key, ctx),
+    };
+    if target.is_function() {
+        return shim_get_function_owner(o, trap, pk, inherited, handle, ctx);
+    }
+    if !o.has_own_property(pk.clone(), ctx).unwrap_or(false) {
+        return shim_get_proto_owner(o, key, recv, pk, inherited, handle, ctx);
+    }
+    if inherited {
+        return shim_get_inherited_value(o, recv, pk, handle, ctx);
+    }
+    shim_get_owned_value(o, pk, handle, ctx)
+}
+
+#[inline(never)]
+fn shim_get_ctx(
+    handle: u64,
+    target: &JsValue,
+    key: &JsValue,
+    recv: &JsValue,
+    string_pk: Option<PropertyKey>,
+    inherited: bool,
+    ctx: &mut Context,
+) -> JsValue {
+    let Some(o) = get_boa(handle) else {
+        return JsValue::UNDEFINED;
+    };
+    let own = string_pk.as_ref().is_some_and(|pk| {
+        !target.is_function() && !inherited && own_data_with(&o, pk, |_| ()).is_some()
+    });
+    let pk = match string_pk {
+        Some(pk) if own => pk,
+        other => {
+            let trap = GetTrapArgs { target, key, recv };
+            return shim_get_slow(&o, &trap, other, inherited, handle, ctx);
+        }
+    };
+    let res = o.get(pk, ctx);
+    shim_get_value_result(res, false, handle, ctx)
 }
 
 fn shim_get(target: JsValue, key: JsValue, recv: JsValue) -> JsValue {
@@ -3262,74 +5199,19 @@ fn shim_get(target: JsValue, key: JsValue, recv: JsValue) -> JsValue {
     };
     // I3: answer the unwrap probe with our boa pin handle so a
     // round-trip back into boa recovers the original object.
-    let key_str = key.as_string();
-    if key_str.as_deref() == Some(BOA_UNWRAP_KEY) {
-        return JsValue::from_f64(handle as f64);
-    }
+    let string_pk = match key.as_string() {
+        Some(k) if k.as_str() == BOA_UNWRAP_KEY => return JsValue::from_f64(handle as f64),
+        Some(k) => Some(shim_get_string_key(&k)),
+        None => None,
+    };
     let inherited = !recv.is_undefined() && our_v8_lookup(&recv) != Some(handle);
-    with_context(|ctx| {
-        let Some(o) = get_boa(handle) else {
-            return JsValue::UNDEFINED;
-        };
-        let pk: PropertyKey = match key_str.as_deref() {
-            Some(k) => JsString::from(k).into(),
-            None if key.is_symbol() => PropertyKey::Symbol(v8_symbol_to_boa(
-                key.clone().unchecked_into::<Symbol>(),
-                ctx,
-            )),
-            None => js_string!().into(),
-        };
-        let owner = if target.is_function() {
-            boa_fn_carries(&o, &pk, ctx)
-        } else if o.has_own_property(pk.clone(), ctx).unwrap_or(false) {
-            FnKeyOwner::Boa
-        } else {
-            boa_chain_owner(&o, &pk, None, ctx)
-        };
-        match owner {
-            FnKeyOwner::Boa => {}
-            FnKeyOwner::V8Super(sup) => {
-                return with_v8(ctx, || reflect_get_with_receiver(&sup, &key, &recv))
-                    .unwrap_or(JsValue::UNDEFINED);
-            }
-            FnKeyOwner::FunctionProto if target.is_function() => {
-                return Reflect::get(&target, &key).unwrap_or(JsValue::UNDEFINED);
-            }
-            FnKeyOwner::FunctionProto => {}
-        }
-        let res = if inherited {
-            let receiver = v8_to_boa(recv.clone(), ctx);
-            boa_get_with_receiver(&o, pk, receiver, ctx)
-        } else {
-            o.get(pk, ctx)
-        };
-        match res {
-            Ok(bv) => match bv.as_object() {
-                Some(fobj) if fobj.is_callable() => {
-                    // A V8 function boa stored (React's `onData: setState`
-                    // in a props object built by boa code) must read back
-                    // as itself. A fresh trampoline per read broke
-                    // `prev === next` checks and re-ran effects forever.
-                    if let Some(h) = bridged_v8_handle(&fobj, ctx) {
-                        return get_v8(h);
-                    }
-                    match boa_intrinsic_ctor_name(&fobj, ctx).and_then(v8_intrinsic) {
-                        Some(v8) => v8,
-                        None if inherited => boa_to_v8(&bv, ctx),
-                        None if fobj.is_constructor() => boa_to_v8(&bv, ctx),
-                        None => make_boa_method_trampoline(fobj.clone(), handle, ctx),
-                    }
-                }
-                _ => boa_to_v8(&bv, ctx),
-            },
-            Err(_) => JsValue::UNDEFINED,
-        }
-    })
-    .unwrap_or(JsValue::UNDEFINED)
+    with_context(|ctx| shim_get_ctx(handle, &target, &key, &recv, string_pk, inherited, ctx))
+        .unwrap_or(JsValue::UNDEFINED)
 }
 
 // [[Get]] with an explicit receiver, so a boa getter inherited by a V8 object runs on that
 // object rather than on the prototype that holds it. Boa exposes this only as Reflect.get.
+#[inline(never)]
 fn boa_get_with_receiver(
     o: &JsObject,
     key: PropertyKey,
@@ -3364,6 +5246,7 @@ enum FnKeyOwner {
     FunctionProto,
 }
 
+#[inline(never)]
 fn boa_chain_owner(
     o: &JsObject,
     key: &PropertyKey,
@@ -3389,6 +5272,7 @@ fn boa_chain_owner(
     FnKeyOwner::FunctionProto
 }
 
+#[inline(never)]
 fn boa_fn_carries(o: &JsObject, key: &PropertyKey, ctx: &mut Context) -> FnKeyOwner {
     let fproto = ctx.intrinsics().constructors().function().prototype();
     boa_chain_owner(o, key, Some(&fproto), ctx)
@@ -3414,6 +5298,12 @@ extern "C" {
 
     #[wasm_bindgen(method, js_name = num)]
     fn num(this: &BridgeHelper, v: &JsValue) -> f64;
+
+    #[wasm_bindgen(method, js_name = wmGet)]
+    fn wm_get(this: &BridgeHelper, map: &WeakMap, key: &Object) -> f64;
+
+    #[wasm_bindgen(method, js_name = wmSet)]
+    fn wm_set(this: &BridgeHelper, map: &WeakMap, key: &Object, val: f64);
 
     #[wasm_bindgen(method, js_name = call0, catch)]
     fn call0(this: &BridgeHelper, f: &Function, this_arg: &JsValue) -> Result<JsValue, JsValue>;
@@ -3475,45 +5365,113 @@ fn shim_has(target: JsValue, key: JsValue) -> JsValue {
     .unwrap_or(JsValue::from_bool(false))
 }
 
+#[cold]
+#[inline(never)]
+fn boa_chain_setter_gopd_of(object_ctor: &JsObject, ctx: &mut Context) -> Option<JsObject> {
+    object_ctor
+        .get(js_string!("getOwnPropertyDescriptor"), ctx)
+        .ok()?
+        .as_callable()
+}
+
+#[cold]
+#[inline(never)]
+fn boa_chain_setter_gopd(ctx: &mut Context) -> Option<JsObject> {
+    let object_ctor = ctx.intrinsics().constructors().object().constructor();
+    boa_chain_setter_gopd_of(&object_ctor, ctx)
+}
+
+#[cold]
+#[inline(never)]
+fn boa_chain_setter_key(key: &PropertyKey) -> BoaValue {
+    match key {
+        PropertyKey::String(s) => s.clone().into(),
+        PropertyKey::Symbol(s) => s.clone().into(),
+        PropertyKey::Index(i) => BoaValue::from(i.get()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn boa_chain_setter_has(c: &JsObject, key: &PropertyKey, ctx: &mut Context) -> Option<bool> {
+    c.has_own_property(key.clone(), ctx).ok()
+}
+
+#[cold]
+#[inline(never)]
+fn boa_chain_setter_call_gopd(
+    gopd: &JsObject,
+    c: &JsObject,
+    key_v: &BoaValue,
+    ctx: &mut Context,
+) -> Option<JsObject> {
+    let d = gopd
+        .call(
+            &BoaValue::undefined(),
+            &[c.clone().into(), key_v.clone()],
+            ctx,
+        )
+        .ok()?;
+    d.as_object()
+}
+
+#[cold]
+#[inline(never)]
+fn boa_chain_setter_field(d: &JsObject, name: JsString, ctx: &mut Context) -> Option<BoaValue> {
+    d.get(name, ctx).ok()
+}
+
+#[cold]
+#[inline(never)]
+fn boa_chain_setter_fields(d: &JsObject, ctx: &mut Context) -> Option<Option<JsObject>> {
+    let getter = boa_chain_setter_field(d, js_string!("get"), ctx)?;
+    let setter = boa_chain_setter_field(d, js_string!("set"), ctx)?;
+    if getter.is_undefined() && setter.is_undefined() {
+        return None;
+    }
+    Some(setter.as_callable())
+}
+
+#[cold]
+#[inline(never)]
+fn boa_chain_setter_desc(
+    gopd: &JsObject,
+    c: &JsObject,
+    key_v: &BoaValue,
+    ctx: &mut Context,
+) -> Option<Option<JsObject>> {
+    let d = boa_chain_setter_call_gopd(gopd, c, key_v, ctx)?;
+    boa_chain_setter_fields(&d, ctx)
+}
+
+#[cold]
+#[inline(never)]
+fn boa_chain_setter_proto(c: &JsObject) -> Option<JsObject> {
+    c.prototype().clone()
+}
+
+#[cold]
+#[inline(never)]
 fn boa_chain_setter(
     o: &JsObject,
     key: &PropertyKey,
     ctx: &mut Context,
 ) -> Option<Option<JsObject>> {
-    let object_ctor = ctx.intrinsics().constructors().object().constructor();
-    let gopd = object_ctor
-        .get(js_string!("getOwnPropertyDescriptor"), ctx)
-        .ok()?
-        .as_callable()?;
-    let key_v: BoaValue = match key {
-        PropertyKey::String(s) => s.clone().into(),
-        PropertyKey::Symbol(s) => s.clone().into(),
-        PropertyKey::Index(i) => BoaValue::from(i.get()),
-    };
+    let gopd = boa_chain_setter_gopd(ctx)?;
+    let key_v = boa_chain_setter_key(key);
     let mut cur = Some(o.clone());
     for _ in 0..64 {
         let c = cur?;
-        if c.has_own_property(key.clone(), ctx).ok()? {
-            let d = gopd
-                .call(
-                    &BoaValue::undefined(),
-                    &[c.clone().into(), key_v.clone()],
-                    ctx,
-                )
-                .ok()?;
-            let d = d.as_object()?.clone();
-            let getter = d.get(js_string!("get"), ctx).ok()?;
-            let setter = d.get(js_string!("set"), ctx).ok()?;
-            if getter.is_undefined() && setter.is_undefined() {
-                return None;
-            }
-            return Some(setter.as_callable());
+        if boa_chain_setter_has(&c, key, ctx)? {
+            return boa_chain_setter_desc(&gopd, &c, &key_v, ctx);
         }
-        cur = c.prototype().clone();
+        cur = boa_chain_setter_proto(&c);
     }
     None
 }
 
+#[cold]
+#[inline(never)]
 fn v8_inherits_from_ours(recv: &JsValue, handle: u64) -> bool {
     let mut cur: JsValue = recv.clone();
     for _ in 0..64 {
@@ -3535,72 +5493,130 @@ fn v8_inherits_from_ours(recv: &JsValue, handle: u64) -> bool {
     false
 }
 
+enum Inherited {
+    V8(JsValue),
+    Setter(Option<Option<JsObject>>),
+}
+
+#[inline(never)]
+fn shim_set_inherited_pk(key: &JsValue, ctx: &mut Context) -> PropertyKey {
+    if key.is_symbol() {
+        PropertyKey::Symbol(v8_symbol_to_boa(
+            key.clone().unchecked_into::<Symbol>(),
+            ctx,
+        ))
+    } else {
+        JsString::from(key.as_string().unwrap_or_default().as_str()).into()
+    }
+}
+
+#[inline(never)]
+fn shim_set_inherited_lookup(handle: u64, key: &JsValue) -> Option<Inherited> {
+    with_context(|ctx| {
+        let o = get_boa(handle)?;
+        let pk = shim_set_inherited_pk(key, ctx);
+        if let FnKeyOwner::V8Super(sup) = boa_chain_owner(&o, &pk, None, ctx) {
+            return Some(Inherited::V8(sup));
+        }
+        Some(Inherited::Setter(boa_chain_setter(&o, &pk, ctx)))
+    })
+    .flatten()
+}
+
+#[inline(never)]
+fn shim_set_inherited_v8(sup: &JsValue, key: &JsValue, val: &JsValue, recv: &JsValue) -> bool {
+    with_context(|ctx| {
+        with_v8(ctx, || Reflect::set_with_receiver(sup, key, val, recv)).unwrap_or(false)
+    })
+    .unwrap_or(false)
+}
+
+#[inline(never)]
+fn shim_set_inherited_setter(setter_fn: &JsObject, val: &JsValue, recv: &JsValue) -> bool {
+    with_context(|ctx| {
+        let this_b = v8_to_boa(recv.clone(), ctx);
+        let v_b = v8_to_boa(val.clone(), ctx);
+        setter_fn.call(&this_b, &[v_b], ctx).is_ok()
+    })
+    .unwrap_or(false)
+}
+
+#[inline(never)]
+fn shim_set_inherited_setter_result(
+    setter: Option<JsObject>,
+    val: &JsValue,
+    recv: &JsValue,
+) -> JsValue {
+    match setter {
+        Some(setter_fn) => JsValue::from_bool(shim_set_inherited_setter(&setter_fn, val, recv)),
+        None => JsValue::from_bool(false),
+    }
+}
+
+#[inline(never)]
+fn shim_set_inherited_desc_value(d: &Object, val: &JsValue) {
+    let _ = Reflect::set(d, &JsValue::from_str("value"), val);
+}
+
+#[inline(never)]
+fn shim_set_inherited_desc_flags(d: &Object) {
+    let _ = Reflect::set(d, &JsValue::from_str("writable"), &JsValue::TRUE);
+    let _ = Reflect::set(d, &JsValue::from_str("enumerable"), &JsValue::TRUE);
+    let _ = Reflect::set(d, &JsValue::from_str("configurable"), &JsValue::TRUE);
+}
+
+#[inline(never)]
+fn shim_set_inherited_data(recv: &JsValue, key: &JsValue, val: &JsValue) -> bool {
+    let recv_obj = recv.unchecked_ref::<Object>();
+    let has_own = Reflect::get_own_property_descriptor(recv_obj, key)
+        .map(|d| !d.is_undefined())
+        .unwrap_or(false);
+    let d = Object::new();
+    shim_set_inherited_desc_value(&d, val);
+    if !has_own {
+        shim_set_inherited_desc_flags(&d);
+    }
+    Reflect::define_property(recv_obj, key, &d).unwrap_or(false)
+}
+
+#[inline(never)]
+fn shim_set_inherited_obj(handle: u64, key: &JsValue, val: &JsValue, recv: &JsValue) -> JsValue {
+    match shim_set_inherited_lookup(handle, key) {
+        Some(Inherited::V8(sup)) => JsValue::from_bool(shim_set_inherited_v8(&sup, key, val, recv)),
+        Some(Inherited::Setter(Some(setter))) => {
+            shim_set_inherited_setter_result(setter, val, recv)
+        }
+        Some(Inherited::Setter(None)) | None => {
+            JsValue::from_bool(shim_set_inherited_data(recv, key, val))
+        }
+    }
+}
+
+// A V8 set whose receiver inherits from our bridged object: walk the boa chain for a V8
+// super-setter or boa setter, else mirror the data property on the receiver. Out of line:
+// the prototype and descriptor work is cold next to a direct set.
+#[cold]
+#[inline(never)]
+fn shim_set_inherited(
+    handle: u64,
+    key: &JsValue,
+    val: &JsValue,
+    recv: &JsValue,
+) -> Option<JsValue> {
+    if !v8_inherits_from_ours(recv, handle) {
+        return None;
+    }
+    recv.dyn_ref::<Object>()?;
+    Some(shim_set_inherited_obj(handle, key, val, recv))
+}
+
 fn shim_set(target: JsValue, key: JsValue, val: JsValue, recv: JsValue) -> JsValue {
     let Some(handle) = target_handle_get(&target) else {
         return JsValue::from_bool(false);
     };
-    if !recv.is_undefined()
-        && our_v8_lookup(&recv) != Some(handle)
-        && v8_inherits_from_ours(&recv, handle)
-    {
-        if let Some(recv_obj) = recv.dyn_ref::<Object>() {
-            enum Inherited {
-                V8(JsValue),
-                Setter(Option<Option<JsObject>>),
-            }
-            let inherited = with_context(|ctx| {
-                let o = get_boa(handle)?;
-                let pk: PropertyKey = if key.is_symbol() {
-                    PropertyKey::Symbol(v8_symbol_to_boa(
-                        key.clone().unchecked_into::<Symbol>(),
-                        ctx,
-                    ))
-                } else {
-                    JsString::from(key.as_string().unwrap_or_default().as_str()).into()
-                };
-                if let FnKeyOwner::V8Super(sup) = boa_chain_owner(&o, &pk, None, ctx) {
-                    return Some(Inherited::V8(sup));
-                }
-                Some(Inherited::Setter(boa_chain_setter(&o, &pk, ctx)))
-            })
-            .flatten();
-            let setter = match inherited {
-                Some(Inherited::V8(sup)) => {
-                    let ok = with_context(|ctx| {
-                        with_v8(ctx, || Reflect::set_with_receiver(&sup, &key, &val, &recv))
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-                    return JsValue::from_bool(ok);
-                }
-                Some(Inherited::Setter(s)) => s,
-                None => None,
-            };
-            match setter {
-                Some(Some(setter_fn)) => {
-                    let ok = with_context(|ctx| {
-                        let this_b = v8_to_boa(recv.clone(), ctx);
-                        let v_b = v8_to_boa(val.clone(), ctx);
-                        setter_fn.call(&this_b, &[v_b], ctx).is_ok()
-                    })
-                    .unwrap_or(false);
-                    return JsValue::from_bool(ok);
-                }
-                Some(None) => return JsValue::from_bool(false),
-                None => {}
-            }
-            let has_own = Reflect::get_own_property_descriptor(recv_obj, &key)
-                .map(|d| !d.is_undefined())
-                .unwrap_or(false);
-            let d = Object::new();
-            let _ = Reflect::set(&d, &JsValue::from_str("value"), &val);
-            if !has_own {
-                let _ = Reflect::set(&d, &JsValue::from_str("writable"), &JsValue::TRUE);
-                let _ = Reflect::set(&d, &JsValue::from_str("enumerable"), &JsValue::TRUE);
-                let _ = Reflect::set(&d, &JsValue::from_str("configurable"), &JsValue::TRUE);
-            }
-            let ok = Reflect::define_property(recv_obj, &key, &d).unwrap_or(false);
-            return JsValue::from_bool(ok);
+    if !recv.is_undefined() && our_v8_lookup(&recv) != Some(handle) {
+        if let Some(result) = shim_set_inherited(handle, &key, &val, &recv) {
+            return result;
         }
     }
     with_context(|ctx| {
@@ -3656,6 +5672,227 @@ fn shim_delete(target: JsValue, key: JsValue) -> JsValue {
     .unwrap_or(JsValue::from_bool(false))
 }
 
+enum DefineOutcome {
+    Rejected,
+    InBoa,
+    Mirror(Option<Object>),
+}
+
+struct DefineFields {
+    value: Option<JsValue>,
+    writable: Option<JsValue>,
+    getter: Option<JsValue>,
+    setter: Option<JsValue>,
+    enumerable: Option<JsValue>,
+    configurable: Option<JsValue>,
+}
+
+#[cold]
+#[inline(never)]
+fn v8_symbol_key_to_boa(key: &JsValue, ctx: &mut Context) -> PropertyKey {
+    PropertyKey::Symbol(v8_symbol_to_boa(
+        key.clone().unchecked_into::<Symbol>(),
+        ctx,
+    ))
+}
+
+#[inline(never)]
+fn desc_present_field(d: &JsValue, name: &str) -> Option<JsValue> {
+    let k = JsValue::from_str(name);
+    if Reflect::has(d, &k).unwrap_or(false) {
+        Reflect::get(d, &k).ok()
+    } else {
+        None
+    }
+}
+
+#[inline(never)]
+fn shim_define_fields(desc: &JsValue) -> DefineFields {
+    DefineFields {
+        value: desc_present_field(desc, "value"),
+        writable: desc_present_field(desc, "writable"),
+        getter: desc_present_field(desc, "get"),
+        setter: desc_present_field(desc, "set"),
+        enumerable: desc_present_field(desc, "enumerable"),
+        configurable: desc_present_field(desc, "configurable"),
+    }
+}
+
+#[inline(never)]
+fn shim_define_data_desc(
+    value: Option<JsValue>,
+    writable: Option<&JsValue>,
+    enumerable: Option<&JsValue>,
+    configurable: Option<&JsValue>,
+    ctx: &mut Context,
+) -> PropertyDescriptor {
+    let mut b = PropertyDescriptor::builder();
+    if let Some(v) = value {
+        b = b.value(v8_to_boa(v, ctx));
+    }
+    if let Some(w) = writable {
+        b = b.writable(w.is_truthy());
+    }
+    if let Some(e) = enumerable {
+        b = b.enumerable(e.is_truthy());
+    }
+    if let Some(c) = configurable {
+        b = b.configurable(c.is_truthy());
+    }
+    b.build()
+}
+
+#[cold]
+#[inline(never)]
+fn shim_define_accessor_desc(
+    getter: Option<JsValue>,
+    setter: Option<JsValue>,
+    value: Option<JsValue>,
+    writable: Option<&JsValue>,
+    enumerable: Option<&JsValue>,
+    configurable: Option<&JsValue>,
+    ctx: &mut Context,
+) -> PropertyDescriptor {
+    let mut b = PropertyDescriptor::builder();
+    if let Some(g) = getter {
+        b = b.get(v8_to_boa(g, ctx));
+    }
+    if let Some(st) = setter {
+        b = b.set(v8_to_boa(st, ctx));
+    }
+    if let Some(v) = value {
+        b = b.value(v8_to_boa(v, ctx));
+    }
+    if let Some(w) = writable {
+        b = b.writable(w.is_truthy());
+    }
+    if let Some(e) = enumerable {
+        b = b.enumerable(e.is_truthy());
+    }
+    if let Some(c) = configurable {
+        b = b.configurable(c.is_truthy());
+    }
+    b.build()
+}
+
+#[inline(never)]
+fn shim_define_fields_desc(fields: DefineFields, ctx: &mut Context) -> PropertyDescriptor {
+    let DefineFields {
+        value,
+        writable,
+        getter,
+        setter,
+        enumerable,
+        configurable,
+    } = fields;
+    if getter.is_some() || setter.is_some() {
+        shim_define_accessor_desc(
+            getter,
+            setter,
+            value,
+            writable.as_ref(),
+            enumerable.as_ref(),
+            configurable.as_ref(),
+            ctx,
+        )
+    } else {
+        shim_define_data_desc(
+            value,
+            writable.as_ref(),
+            enumerable.as_ref(),
+            configurable.as_ref(),
+            ctx,
+        )
+    }
+}
+
+#[inline(never)]
+fn shim_define_in_boa(
+    handle: u64,
+    key: &JsValue,
+    slot_fixed: bool,
+    asked_fixed: bool,
+    fields: DefineFields,
+    ctx: &mut Context,
+) -> DefineOutcome {
+    let Some(o) = get_boa(handle) else {
+        return DefineOutcome::Rejected;
+    };
+    let pk: PropertyKey = if key.is_symbol() {
+        v8_symbol_key_to_boa(key, ctx)
+    } else {
+        PropertyKey::from(JsString::from(key.as_string().unwrap_or_default().as_str()))
+    };
+    let desc = shim_define_fields_desc(fields, ctx);
+    if o.define_property_or_throw(pk.clone(), desc, ctx).is_err() {
+        return DefineOutcome::Rejected;
+    }
+    let own = boa_own_desc(&o, &pk);
+    let fixed = own
+        .as_ref()
+        .map_or(asked_fixed, |d| d.configurable() == Some(false));
+    if !fixed && !slot_fixed {
+        return DefineOutcome::InBoa;
+    }
+    DefineOutcome::Mirror(own.map(|d| boa_desc_to_v8(&d, ctx)))
+}
+
+#[cold]
+#[inline(never)]
+fn shim_define_mirror(
+    shell: &Object,
+    key: &JsValue,
+    mirror: Object,
+    slot: &JsValue,
+    slot_fixed: bool,
+    desc: &JsValue,
+    handle: u64,
+) -> bool {
+    // V8 compares get/set/value with a fixed slot by identity, so they come from that slot
+    // or the caller, never a trampoline boa_to_v8 minted afresh (a partial re-define).
+    if slot_fixed {
+        for name in ["get", "set"] {
+            let k = JsValue::from_str(name);
+            if Reflect::has(slot, &k).unwrap_or(false) {
+                let _ = Reflect::set(&mirror, &k, &desc_field(slot, name));
+            }
+        }
+    }
+    for name in ["get", "set", "value"] {
+        if let Some(v) = desc_present_field(desc, name) {
+            let _ = Reflect::set(&mirror, &JsValue::from_str(name), &v);
+        }
+    }
+    mark_slotted(handle);
+    Reflect::define_property(shell, key, &mirror).unwrap_or(false)
+}
+
+#[inline(never)]
+fn shim_define_slot_ok(shell: &Object, key: &JsValue, desc: &JsValue) -> Option<(JsValue, bool)> {
+    let slot: JsValue =
+        Reflect::get_own_property_descriptor(shell, key).unwrap_or(JsValue::UNDEFINED);
+    let slot_fixed = slot.is_object() && !desc_field(&slot, "configurable").is_truthy();
+    if !slot.is_object() && !Reflect::is_extensible(shell).unwrap_or(true) {
+        return None;
+    }
+    if slot_fixed && !fixed_slot_accepts(&slot, desc) {
+        return None;
+    }
+    Some((slot, slot_fixed))
+}
+
+#[inline(never)]
+fn shim_define_outcome(
+    handle: u64,
+    key: &JsValue,
+    slot_fixed: bool,
+    asked_fixed: bool,
+    fields: DefineFields,
+) -> DefineOutcome {
+    with_context(|ctx| shim_define_in_boa(handle, key, slot_fixed, asked_fixed, fields, ctx))
+        .unwrap_or(DefineOutcome::Rejected)
+}
+
 fn shim_define(target: JsValue, key: JsValue, desc: JsValue) -> JsValue {
     let Some(handle) = target_handle_get(&target) else {
         return JsValue::from_bool(false);
@@ -3663,104 +5900,17 @@ fn shim_define(target: JsValue, key: JsValue, desc: JsValue) -> JsValue {
     let Some(shell) = target.dyn_ref::<Object>() else {
         return JsValue::from_bool(false);
     };
-    let field = |n: &str| -> Option<JsValue> {
-        let k = JsValue::from_str(n);
-        if Reflect::has(&desc, &k).unwrap_or(false) {
-            Reflect::get(&desc, &k).ok()
-        } else {
-            None
-        }
+    let Some((slot, slot_fixed)) = shim_define_slot_ok(shell, &key, &desc) else {
+        return JsValue::from_bool(false);
     };
-    let slot: JsValue =
-        Reflect::get_own_property_descriptor(shell, &key).unwrap_or(JsValue::UNDEFINED);
-    let slot_fixed = slot.is_object() && !desc_field(&slot, "configurable").is_truthy();
-    if !slot.is_object() && !Reflect::is_extensible(shell).unwrap_or(true) {
-        return JsValue::from_bool(false);
-    }
-    if slot_fixed && !fixed_slot_accepts(&slot, &field) {
-        return JsValue::from_bool(false);
-    }
-    let (value, writable) = (field("value"), field("writable"));
-    let (getter, setter) = (field("get"), field("set"));
-    let (enumerable, configurable) = (field("enumerable"), field("configurable"));
-    let asked_fixed = configurable.as_ref().is_some_and(|c| !c.is_truthy());
-    enum Defined {
-        Rejected,
-        InBoa,
-        Mirror(Option<Object>),
-    }
-    let outcome = with_context(|ctx| {
-        let Some(o) = get_boa(handle) else {
-            return Defined::Rejected;
-        };
-        let pk: PropertyKey = if key.is_symbol() {
-            PropertyKey::Symbol(v8_symbol_to_boa(
-                key.clone().unchecked_into::<Symbol>(),
-                ctx,
-            ))
-        } else {
-            PropertyKey::from(JsString::from(key.as_string().unwrap_or_default().as_str()))
-        };
-        let mut b = PropertyDescriptor::builder();
-        if let Some(g) = getter {
-            b = b.get(v8_to_boa(g, ctx));
-        }
-        if let Some(st) = setter {
-            b = b.set(v8_to_boa(st, ctx));
-        }
-        if let Some(v) = value {
-            b = b.value(v8_to_boa(v, ctx));
-        }
-        if let Some(w) = &writable {
-            b = b.writable(w.is_truthy());
-        }
-        if let Some(e) = &enumerable {
-            b = b.enumerable(e.is_truthy());
-        }
-        if let Some(c) = &configurable {
-            b = b.configurable(c.is_truthy());
-        }
-        if o.define_property_or_throw(pk.clone(), b.build(), ctx)
-            .is_err()
-        {
-            return Defined::Rejected;
-        }
-        let own = {
-            let obj = o.try_borrow().ok();
-            let own = obj.as_ref().and_then(|obj| obj.properties().get(&pk));
-            drop(obj);
-            own
-        };
-        let fixed = own
-            .as_ref()
-            .map_or(asked_fixed, |d| d.configurable() == Some(false));
-        if !fixed && !slot_fixed {
-            return Defined::InBoa;
-        }
-        Defined::Mirror(own.map(|d| boa_desc_to_v8(&d, ctx)))
-    })
-    .unwrap_or(Defined::Rejected);
+    let fields = shim_define_fields(&desc);
+    let asked_fixed = fields.configurable.as_ref().is_some_and(|c| !c.is_truthy());
+    let outcome = shim_define_outcome(handle, &key, slot_fixed, asked_fixed, fields);
     let ok = match outcome {
-        Defined::Rejected | Defined::Mirror(None) => false,
-        Defined::InBoa => true,
-        Defined::Mirror(Some(mirror)) => {
-            // V8 compares get/set/value with a fixed slot by identity, so they come from that slot
-            // or the caller, never a trampoline boa_to_v8 minted afresh (a partial re-define).
-            if slot_fixed {
-                for name in ["get", "set"] {
-                    let k = JsValue::from_str(name);
-                    if Reflect::has(&slot, &k).unwrap_or(false) {
-                        let _ = Reflect::set(&mirror, &k, &desc_field(&slot, name));
-                    }
-                }
-            }
-            for name in ["get", "set", "value"] {
-                if let Some(v) = field(name) {
-                    let _ = Reflect::set(&mirror, &JsValue::from_str(name), &v);
-                }
-            }
-            mark_slotted(handle);
-            Reflect::define_property(shell, &key, &mirror).unwrap_or(false)
+        DefineOutcome::Rejected | DefineOutcome::Mirror(None) => false,
+        DefineOutcome::InBoa => true,
+        DefineOutcome::Mirror(Some(mirror)) => {
+            shim_define_mirror(shell, &key, mirror, &slot, slot_fixed, &desc, handle)
         }
     };
     JsValue::from_bool(ok)
@@ -3781,9 +5931,10 @@ fn v8_key_to_boa(key: &JsValue, ctx: &mut Context) -> PropertyKey {
     }
 }
 
+#[inline(never)]
 fn boa_key_to_v8(pk: &PropertyKey, ctx: &mut Context) -> JsValue {
     match pk {
-        PropertyKey::String(s) => boa_str_to_v8(s),
+        PropertyKey::String(s) => boa_key_str_to_v8(s),
         PropertyKey::Index(i) => JsValue::from_str(&i.get().to_string()),
         PropertyKey::Symbol(s) => boa_symbol_to_v8(s, ctx).into(),
     }
@@ -3799,7 +5950,10 @@ fn boa_own_desc(o: &JsObject, pk: &PropertyKey) -> Option<PropertyDescriptor> {
 // Handles whose shell (proxy target) holds own slots: a fixed define, a gopd mirror or a
 // closed shell. Any other object shell is empty, so its slot lookup can skip a crossing.
 thread_local! {
-    static SLOTTED: RefCell<std::collections::HashSet<u64>> = RefCell::new(std::collections::HashSet::new());
+    // Internal handles: FxHash keeps SipHash-1-3 off the per-lookup path, and a fixed hasher
+    // lets the cell initialise as a const static.
+    static SLOTTED: RefCell<rustc_hash::FxHashSet<u64>> =
+        const { RefCell::new(std::collections::HashSet::with_hasher(rustc_hash::FxBuildHasher)) };
 }
 
 fn mark_slotted(handle: u64) {
@@ -3818,34 +5972,76 @@ fn slot_is_fixed(slot: &JsValue) -> bool {
     slot.is_object() && !desc_field(slot, "configurable").is_truthy()
 }
 
-fn close_shell(shell: &Object, o: &JsObject, ctx: &mut Context) {
-    if !Reflect::is_extensible(shell).unwrap_or(false) {
-        return;
-    }
-    if let Some(handle) = target_handle_get(shell) {
-        mark_slotted(handle);
-    }
+#[inline(never)]
+fn close_shell_stand_in() -> Object {
     let stand_in = Object::new();
     let _ = Reflect::set(&stand_in, &"writable".into(), &JsValue::TRUE);
     let _ = Reflect::set(&stand_in, &"configurable".into(), &JsValue::TRUE);
-    let listed = js_sys::Set::new(&JsValue::UNDEFINED);
+    stand_in
+}
+
+#[inline(never)]
+fn close_shell_mirror_fixed(
+    shell: &Object,
+    key: &JsValue,
+    d: &PropertyDescriptor,
+    ctx: &mut Context,
+) {
+    let desc = boa_desc_to_v8(d, ctx);
+    let _ = Reflect::define_property(shell, key, &desc);
+}
+
+#[inline(never)]
+fn close_shell_apply_key(
+    shell: &Object,
+    o: &JsObject,
+    pk: &PropertyKey,
+    key: &JsValue,
+    stand_in: &Object,
+    ctx: &mut Context,
+) {
+    if let Some(d) = boa_own_desc(o, pk).filter(|d| d.configurable() == Some(false)) {
+        close_shell_mirror_fixed(shell, key, &d, ctx);
+        return;
+    }
+    if !shell_slot(shell, key).is_object() {
+        let _ = Reflect::define_property(shell, key, stand_in);
+    }
+}
+
+#[inline(never)]
+fn close_shell_key(
+    shell: &Object,
+    o: &JsObject,
+    pk: &PropertyKey,
+    listed: &js_sys::Set,
+    stand_in: &Object,
+    ctx: &mut Context,
+) {
+    let key = boa_key_to_v8(pk, ctx);
+    listed.add(&key);
+    close_shell_apply_key(shell, o, pk, &key, stand_in, ctx);
+}
+
+#[inline(never)]
+fn close_shell_keys(
+    shell: &Object,
+    o: &JsObject,
+    listed: &js_sys::Set,
+    stand_in: &Object,
+    ctx: &mut Context,
+) {
     let stamp = stamp_pk();
     for pk in o.own_property_keys(ctx).unwrap_or_default() {
         if pk == stamp {
             continue;
         }
-        let key = boa_key_to_v8(&pk, ctx);
-        listed.add(&key);
-        match boa_own_desc(o, &pk) {
-            Some(d) if d.configurable() == Some(false) => {
-                let _ = Reflect::define_property(shell, &key, &boa_desc_to_v8(&d, ctx));
-            }
-            _ if !shell_slot(shell, &key).is_object() => {
-                let _ = Reflect::define_property(shell, &key, &stand_in);
-            }
-            _ => {}
-        }
+        close_shell_key(shell, o, &pk, listed, stand_in, ctx);
     }
+}
+
+#[inline(never)]
+fn close_shell_prune(shell: &Object, listed: &js_sys::Set) {
     for k in Reflect::own_keys(shell)
         .map(|a| a.to_vec())
         .unwrap_or_default()
@@ -3854,9 +6050,25 @@ fn close_shell(shell: &Object, o: &JsObject, ctx: &mut Context) {
             let _ = Reflect::delete_property(shell, &k);
         }
     }
+}
+
+#[inline(never)]
+fn close_shell(shell: &Object, o: &JsObject, ctx: &mut Context) {
+    if !Reflect::is_extensible(shell).unwrap_or(false) {
+        return;
+    }
+    if let Some(handle) = target_handle_get(shell) {
+        mark_slotted(handle);
+    }
+    let stand_in = close_shell_stand_in();
+    let listed = js_sys::Set::new(&JsValue::UNDEFINED);
+    close_shell_keys(shell, o, &listed, &stand_in, ctx);
+    close_shell_prune(shell, &listed);
     let _ = Reflect::prevent_extensions(shell);
 }
 
+#[cold]
+#[inline(never)]
 fn prune_shell(shell: &Object, o: &JsObject, ctx: &mut Context) {
     for k in Reflect::own_keys(shell)
         .map(|a| a.to_vec())
@@ -3909,27 +6121,32 @@ fn shim_prevent_extensions(target: JsValue) -> JsValue {
     JsValue::from_bool(closed && !Reflect::is_extensible(shell).unwrap_or(true))
 }
 
-fn fixed_slot_accepts(slot: &JsValue, field: &dyn Fn(&str) -> Option<JsValue>) -> bool {
-    if field("configurable").is_some_and(|c| c.is_truthy()) {
+#[cold]
+#[inline(never)]
+fn fixed_slot_accepts(slot: &JsValue, desc: &JsValue) -> bool {
+    if desc_present_field(desc, "configurable").is_some_and(|c| c.is_truthy()) {
         return false;
     }
-    if field("enumerable")
+    if desc_present_field(desc, "enumerable")
         .is_some_and(|e| e.is_truthy() != desc_field(slot, "enumerable").is_truthy())
     {
         return false;
     }
-    let accessor = field("get").is_some() || field("set").is_some();
-    let data = field("value").is_some() || field("writable").is_some();
+    let accessor =
+        desc_present_field(desc, "get").is_some() || desc_present_field(desc, "set").is_some();
+    let data = desc_present_field(desc, "value").is_some()
+        || desc_present_field(desc, "writable").is_some();
     let slot_accessor = Reflect::has(slot, &JsValue::from_str("get")).unwrap_or(false);
     if (accessor && !slot_accessor) || (data && slot_accessor) {
         return false;
     }
-    let same = |n: &str| field(n).is_none_or(|v| Object::is(&v, &desc_field(slot, n)));
+    let same =
+        |n: &str| desc_present_field(desc, n).is_none_or(|v| Object::is(&v, &desc_field(slot, n)));
     if slot_accessor {
         return same("get") && same("set");
     }
     desc_field(slot, "writable").is_truthy()
-        || (!field("writable").is_some_and(|w| w.is_truthy()) && same("value"))
+        || (!desc_present_field(desc, "writable").is_some_and(|w| w.is_truthy()) && same("value"))
 }
 
 // Descriptor field names, decoded once: building a descriptor re-decoded all four
@@ -3960,6 +6177,7 @@ fn desc_flags(d: &PropertyDescriptor) -> JsValue {
     ))
 }
 
+#[inline(never)]
 fn boa_desc_to_v8(d: &PropertyDescriptor, ctx: &mut Context) -> Object {
     let helpers = DESC_HELPERS.with(|h| h.borrow().clone());
     if let Some((data, accessor)) = helpers {
@@ -4011,92 +6229,131 @@ fn boa_desc_to_v8(d: &PropertyDescriptor, ctx: &mut Context) -> Object {
     out
 }
 
+#[inline(never)]
+fn shim_get_proto_reflect(target: &JsValue) -> Option<JsValue> {
+    Reflect::get_prototype_of(target.unchecked_ref::<Object>())
+        .ok()
+        .map(Into::into)
+}
+
+#[inline(never)]
+fn shim_get_proto_ctor_proto(proto: JsObject, ctx: &mut Context) -> Option<JsValue> {
+    let ctor = proto.get(js_string!("constructor"), ctx).ok()?;
+    let ctor = ctor.as_object()?;
+    if boa_intrinsic_ctor_name(&ctor, ctx).is_some() {
+        return None;
+    }
+    Some(boa_to_v8(&proto.into(), ctx))
+}
+
+#[inline(never)]
+fn shim_get_proto_named_ctx(handle: u64, ctx: &mut Context) -> Option<JsValue> {
+    let o = get_boa(handle)?;
+    if let Some(name) = boa_builtin_ctor_name(&o, ctx) {
+        return v8_builtin_prototype(name);
+    }
+    let proto = o.prototype().clone()?;
+    shim_get_proto_ctor_proto(proto, ctx)
+}
+
+#[inline(never)]
+fn shim_get_proto_named(target: &JsValue) -> Option<JsValue> {
+    let handle = target_handle_get(target)?;
+    with_context(|ctx| shim_get_proto_named_ctx(handle, ctx)).flatten()
+}
+
+#[inline(never)]
 fn shim_get_proto(target: JsValue) -> JsValue {
     // Not dyn_ref: its instanceof walks the target's chain, and a bridged class's chain runs
     // through its superclasses' proxies, so every level would walk the rest again.
     // V8 owns function-prototype checks so `Function` tests cannot re-enter Boa.
     if target.is_function() {
-        if let Ok(p) = Reflect::get_prototype_of(target.unchecked_ref::<Object>()) {
-            return p.into();
+        if let Some(p) = shim_get_proto_reflect(&target) {
+            return p;
         }
     }
-    let named = target_handle_get(&target).and_then(|handle| {
-        with_context(|ctx| {
-            let o = get_boa(handle)?;
-            if let Some(name) = boa_builtin_ctor_name(&o, ctx) {
-                return v8_builtin_prototype(name);
-            }
-            let proto = o.prototype().clone()?;
-            let ctor = proto.get(js_string!("constructor"), ctx).ok()?;
-            let ctor = ctor.as_object()?;
-            if boa_intrinsic_ctor_name(&ctor, ctx).is_some() {
-                return None;
-            }
-            Some(boa_to_v8(&proto.into(), ctx))
-        })
-        .flatten()
-    });
-    if let Some(p) = named {
+    if let Some(p) = shim_get_proto_named(&target) {
         return p;
     }
     if target.is_object() {
-        if let Ok(p) = Reflect::get_prototype_of(target.unchecked_ref::<Object>()) {
-            return p.into();
+        if let Some(p) = shim_get_proto_reflect(&target) {
+            return p;
         }
     }
     JsValue::NULL
 }
 
-fn shim_own_keys(target: JsValue) -> JsValue {
-    if let Some(obj) = target.dyn_ref::<Object>() {
-        if !Reflect::is_extensible(obj).unwrap_or(true) {
-            if let Some(handle) = target_handle_get(&target) {
-                with_context(|ctx| get_boa(handle).map(|o| prune_shell(obj, &o, ctx)));
-            }
-            if let Ok(keys) = Reflect::own_keys(obj) {
-                return keys.into();
-            }
-            let all = Array::new();
-            for k in Object::get_own_property_names(obj).iter() {
-                all.push(&k);
-            }
-            for k in Object::get_own_property_symbols(obj).iter() {
-                all.push(&k);
-            }
-            return all.into();
-        }
+#[inline(never)]
+fn shim_own_keys_handle(target: &JsValue) -> Option<u64> {
+    target_handle_get(target)
+}
+
+#[cold]
+#[inline(never)]
+fn shim_own_keys_nonextensible(target: &JsValue) -> Option<JsValue> {
+    let obj = target.dyn_ref::<Object>()?;
+    if Reflect::is_extensible(obj).unwrap_or(true) {
+        return None;
     }
-    let arr = Array::new();
-    let Some(handle) = target_handle_get(&target) else {
-        return arr.into();
+    if let Some(handle) = shim_own_keys_handle(target) {
+        with_context(|ctx| {
+            if let Some(o) = get_boa(handle) {
+                prune_shell(obj, &o, ctx);
+            }
+        });
+    }
+    if let Ok(keys) = Reflect::own_keys(obj) {
+        return Some(keys.into());
+    }
+    let all = Array::new();
+    for k in Object::get_own_property_names(obj).iter() {
+        all.push(&k);
+    }
+    for k in Object::get_own_property_symbols(obj).iter() {
+        all.push(&k);
+    }
+    Some(all.into())
+}
+
+#[inline(never)]
+fn shim_own_keys_boa(
+    handle: u64,
+    arr: &Array,
+    saw_length: &mut bool,
+    saw_prototype: &mut bool,
+    ctx: &mut Context,
+) {
+    let Some(o) = get_boa(handle) else {
+        return;
     };
+    for k in o.own_property_keys(ctx).unwrap_or_default() {
+        let key = match &k {
+            PropertyKey::String(s) => {
+                // `boa_string` 0.22's `JsStr::eq(&str)` zips UTF-16 units without checking
+                // length, so guard with exact length to reject prefixes like `"length\u4E00"`.
+                *saw_length |= s.len() == 6 && *s == "length";
+                *saw_prototype |= s.len() == 9 && *s == "prototype";
+                boa_str_to_v8(s)
+            }
+            PropertyKey::Index(i) => v8_key(&i.get().to_string()),
+            PropertyKey::Symbol(_) => continue,
+        };
+        arr.push(&key);
+    }
+}
+
+#[inline(never)]
+fn shim_own_keys_collect(handle: u64, arr: &Array) -> (bool, bool) {
     let mut saw_length = false;
     let mut saw_prototype = false;
     with_context(|ctx| {
-        let Some(o) = get_boa(handle) else {
-            return;
-        };
-        for k in o.own_property_keys(ctx).unwrap_or_default() {
-            let key = match &k {
-                PropertyKey::String(s) => {
-                    // `boa_string` 0.22's `JsStr::eq(&str)` zips UTF-16 units without checking
-                    // length, so guard with exact length to reject prefixes like `"length\u4E00"`.
-                    saw_length |= s.len() == 6 && *s == "length";
-                    saw_prototype |= s.len() == 9 && *s == "prototype";
-                    boa_str_to_v8(s)
-                }
-                PropertyKey::Index(i) => v8_key(&i.get().to_string()),
-                PropertyKey::Symbol(_) => continue,
-            };
-            arr.push(&key);
-        }
+        shim_own_keys_boa(handle, arr, &mut saw_length, &mut saw_prototype, ctx);
     });
-    if Array::is_array(&target) && !saw_length {
-        arr.push(&JsValue::from_str("length"));
-    }
-    if target.is_function() && !saw_prototype {
-        arr.push(&JsValue::from_str("prototype"));
-    }
+    (saw_length, saw_prototype)
+}
+
+#[inline(never)]
+fn shim_own_keys_shell_slots(target: &JsValue, arr: &Array) {
     if let Some(shell) = target.dyn_ref::<Object>() {
         for k in Reflect::own_keys(shell)
             .map(|a| a.to_vec())
@@ -4109,7 +6366,35 @@ fn shim_own_keys(target: JsValue) -> JsValue {
             }
         }
     }
+}
+
+#[inline(never)]
+fn shim_own_keys_finish(target: &JsValue, arr: &Array, saw_length: bool, saw_prototype: bool) {
+    if Array::is_array(target) && !saw_length {
+        arr.push(&JsValue::from_str("length"));
+    }
+    if target.is_function() && !saw_prototype {
+        arr.push(&JsValue::from_str("prototype"));
+    }
+    shim_own_keys_shell_slots(target, arr);
+}
+
+#[inline(never)]
+fn shim_own_keys_array(target: &JsValue) -> JsValue {
+    let arr = Array::new();
+    let Some(handle) = shim_own_keys_handle(target) else {
+        return arr.into();
+    };
+    let (saw_length, saw_prototype) = shim_own_keys_collect(handle, &arr);
+    shim_own_keys_finish(target, &arr, saw_length, saw_prototype);
     arr.into()
+}
+
+fn shim_own_keys(target: JsValue) -> JsValue {
+    if let Some(keys) = shim_own_keys_nonextensible(&target) {
+        return keys;
+    }
+    shim_own_keys_array(&target)
 }
 
 // Read Boa's property map without descriptor callbacks under a live Context borrow.
@@ -4124,101 +6409,194 @@ fn boa_prototype_writable(o: &JsObject) -> bool {
         .unwrap_or(false)
 }
 
-fn shim_gopd(target: JsValue, key: JsValue) -> JsValue {
+#[cold]
+#[inline(never)]
+fn shim_gopd_function_prototype(o: &JsObject, ctx: &mut Context) -> JsValue {
+    let writable = boa_prototype_writable(o);
+    let proto = o
+        .get(js_string!("prototype"), ctx)
+        .map(|v| boa_to_v8(&v, ctx))
+        .unwrap_or(JsValue::UNDEFINED);
+    let d = Object::new();
+    let _ = Reflect::set(&d, &JsValue::from_str("value"), &proto);
+    let _ = Reflect::set(
+        &d,
+        &JsValue::from_str("writable"),
+        &JsValue::from_bool(writable),
+    );
+    let _ = Reflect::set(&d, &JsValue::from_str("enumerable"), &JsValue::FALSE);
+    let _ = Reflect::set(&d, &JsValue::from_str("configurable"), &JsValue::FALSE);
+    d.into()
+}
+
+#[cold]
+#[inline(never)]
+fn shim_gopd_array_length(
+    target: &JsValue,
+    o: &JsObject,
+    key: &JsValue,
+    ctx: &mut Context,
+) -> JsValue {
+    let len = o
+        .get(js_string!("length"), ctx)
+        .ok()
+        .and_then(|v| v.as_number())
+        .unwrap_or(0.0);
+    let writable = Reflect::get_own_property_descriptor(target.unchecked_ref::<Object>(), key)
+        .map_or(true, |d| desc_field(&d, "writable").is_truthy());
+    let d = Object::new();
+    let _ = Reflect::set(&d, &JsValue::from_str("value"), &JsValue::from_f64(len));
+    let _ = Reflect::set(
+        &d,
+        &JsValue::from_str("writable"),
+        &JsValue::from_bool(writable),
+    );
+    let _ = Reflect::set(&d, &JsValue::from_str("enumerable"), &JsValue::FALSE);
+    let _ = Reflect::set(&d, &JsValue::from_str("configurable"), &JsValue::FALSE);
+    d.into()
+}
+
+#[inline(never)]
+fn shim_gopd_missing_own(
+    o: &JsObject,
+    shell: &Object,
+    key: &JsValue,
+    pk: PropertyKey,
+    td: JsValue,
+    ctx: &mut Context,
+) -> JsValue {
+    if !slot_is_fixed(&td) {
+        if td.is_object() {
+            let _ = Reflect::delete_property(shell, key);
+        }
+        return JsValue::UNDEFINED;
+    }
+    if desc_field(&td, "writable").is_truthy() {
+        let live = o.get(pk, ctx).unwrap_or(BoaValue::undefined());
+        let _ = Reflect::set(&td, &"value".into(), &boa_to_v8(&live, ctx));
+    }
+    td
+}
+
+#[inline(never)]
+fn shim_gopd_mirror_desc(
+    handle: u64,
+    shell: &Object,
+    key: &JsValue,
+    own: &PropertyDescriptor,
+    td: &JsValue,
+    ctx: &mut Context,
+) -> JsValue {
+    // Boa's real attributes, accessors included (svelte finds a bindable prop's setter
+    // here). V8 takes a non-configurable answer only as the shell holds it, so mirror it.
+    let d = boa_desc_to_v8(own, ctx);
+    let mirrored = slot_is_fixed(td)
+        && desc_field(td, "writable").is_truthy() == own.writable().unwrap_or(false);
+    if own.configurable() == Some(false) && !mirrored {
+        mark_slotted(handle);
+        let _ = Reflect::define_property(shell, key, &d);
+    }
+    d.into()
+}
+
+#[inline(never)]
+fn shim_gopd_accessor_desc(
+    handle: u64,
+    shell: &Object,
+    key: &JsValue,
+    own: &PropertyDescriptor,
+    td: JsValue,
+    ctx: &mut Context,
+) -> JsValue {
+    // A fixed accessor slot holds the get/set V8 defined it with, which V8 compares by
+    // identity; a reminted trampoline would fail that check on every later read.
+    if slot_is_fixed(&td) {
+        return td;
+    }
+    shim_gopd_mirror_desc(handle, shell, key, own, &td, ctx)
+}
+
+#[inline(never)]
+fn shim_gopd_data_desc(
+    handle: u64,
+    shell: &Object,
+    key: &JsValue,
+    own: &PropertyDescriptor,
+    td: JsValue,
+    ctx: &mut Context,
+) -> JsValue {
+    shim_gopd_mirror_desc(handle, shell, key, own, &td, ctx)
+}
+
+#[inline(never)]
+fn shim_gopd_property(
+    handle: u64,
+    target: &JsValue,
+    key: &JsValue,
+    o: &JsObject,
+    pk: PropertyKey,
+    ctx: &mut Context,
+) -> JsValue {
+    let shell = target.unchecked_ref::<Object>();
+    // A function target is a real V8 function with its own name/length
+    // slots; any other shell is empty until mark_slotted says otherwise.
+    let td = if is_slotted(handle) || target.is_function() {
+        shell_slot(shell, key)
+    } else {
+        JsValue::UNDEFINED
+    };
+    let Some(own) = boa_own_desc(o, &pk) else {
+        return shim_gopd_missing_own(o, shell, key, pk, td, ctx);
+    };
+    if own.is_accessor_descriptor() {
+        shim_gopd_accessor_desc(handle, shell, key, &own, td, ctx)
+    } else {
+        shim_gopd_data_desc(handle, shell, key, &own, td, ctx)
+    }
+}
+
+#[inline(never)]
+fn shim_gopd_in_context(
+    handle: u64,
+    target: &JsValue,
+    key: &JsValue,
+    ctx: &mut Context,
+) -> JsValue {
+    let Some(o) = get_boa(handle) else {
+        return JsValue::UNDEFINED;
+    };
+    let key_str = key.as_string();
+    let k = key_str.as_deref().unwrap_or_default();
+    // Match the function target's fixed `prototype` descriptor, or V8's invariant check throws.
+    if k == "prototype" && target.is_function() {
+        return shim_gopd_function_prototype(&o, ctx);
+    }
+    // Array targets require a non-configurable `length` descriptor.
+    if k == "length" && Array::is_array(target) {
+        return shim_gopd_array_length(target, &o, key, ctx);
+    }
+    let pk = match key_str.as_deref() {
+        Some(k) => PropertyKey::from(JsString::from(k)),
+        None if key.is_symbol() => PropertyKey::Symbol(v8_symbol_to_boa(
+            key.clone().unchecked_into::<Symbol>(),
+            ctx,
+        )),
+        None => PropertyKey::from(js_string!()),
+    };
+    shim_gopd_property(handle, target, key, &o, pk, ctx)
+}
+
+#[inline(never)]
+fn shim_gopd_handle(target: JsValue, key: JsValue) -> JsValue {
     let Some(handle) = target_handle_get(&target) else {
         return JsValue::UNDEFINED;
     };
-    with_context(|ctx| {
-        let Some(o) = get_boa(handle) else {
-            return JsValue::UNDEFINED;
-        };
-        let key_str = key.as_string();
-        let k = key_str.as_deref().unwrap_or_default();
-        // Match the function target's fixed `prototype` descriptor, or V8's invariant check throws.
-        if k == "prototype" && target.is_function() {
-            let writable = boa_prototype_writable(&o);
-            let proto = o
-                .get(js_string!("prototype"), ctx)
-                .map(|v| boa_to_v8(&v, ctx))
-                .unwrap_or(JsValue::UNDEFINED);
-            let d = Object::new();
-            let _ = Reflect::set(&d, &JsValue::from_str("value"), &proto);
-            let _ = Reflect::set(
-                &d,
-                &JsValue::from_str("writable"),
-                &JsValue::from_bool(writable),
-            );
-            let _ = Reflect::set(&d, &JsValue::from_str("enumerable"), &JsValue::FALSE);
-            let _ = Reflect::set(&d, &JsValue::from_str("configurable"), &JsValue::FALSE);
-            return d.into();
-        }
-        // Array targets require a non-configurable `length` descriptor.
-        if k == "length" && Array::is_array(&target) {
-            let len = o
-                .get(js_string!("length"), ctx)
-                .ok()
-                .and_then(|v| v.as_number())
-                .unwrap_or(0.0);
-            let writable =
-                Reflect::get_own_property_descriptor(target.unchecked_ref::<Object>(), &key)
-                    .map_or(true, |d| desc_field(&d, "writable").is_truthy());
-            let d = Object::new();
-            let _ = Reflect::set(&d, &JsValue::from_str("value"), &JsValue::from_f64(len));
-            let _ = Reflect::set(
-                &d,
-                &JsValue::from_str("writable"),
-                &JsValue::from_bool(writable),
-            );
-            let _ = Reflect::set(&d, &JsValue::from_str("enumerable"), &JsValue::FALSE);
-            let _ = Reflect::set(&d, &JsValue::from_str("configurable"), &JsValue::FALSE);
-            return d.into();
-        }
-        let pk = match key_str.as_deref() {
-            Some(k) => PropertyKey::from(JsString::from(k)),
-            None if key.is_symbol() => PropertyKey::Symbol(v8_symbol_to_boa(
-                key.clone().unchecked_into::<Symbol>(),
-                ctx,
-            )),
-            None => PropertyKey::from(js_string!()),
-        };
-        let shell = target.unchecked_ref::<Object>();
-        // A function target is a real V8 function with its own name/length
-        // slots; any other shell is empty until mark_slotted says otherwise.
-        let td = if is_slotted(handle) || target.is_function() {
-            shell_slot(shell, &key)
-        } else {
-            JsValue::UNDEFINED
-        };
-        let Some(own) = boa_own_desc(&o, &pk) else {
-            if !slot_is_fixed(&td) {
-                if td.is_object() {
-                    let _ = Reflect::delete_property(shell, &key);
-                }
-                return JsValue::UNDEFINED;
-            }
-            if desc_field(&td, "writable").is_truthy() {
-                let live = o.get(pk, ctx).unwrap_or(BoaValue::undefined());
-                let _ = Reflect::set(&td, &"value".into(), &boa_to_v8(&live, ctx));
-            }
-            return td;
-        };
-        // A fixed accessor slot holds the get/set V8 defined it with, which V8 compares by
-        // identity; a reminted trampoline would fail that check on every later read.
-        if own.is_accessor_descriptor() && slot_is_fixed(&td) {
-            return td;
-        }
-        // Boa's real attributes, accessors included (svelte finds a bindable prop's setter
-        // here). V8 takes a non-configurable answer only as the shell holds it, so mirror it.
-        let d = boa_desc_to_v8(&own, ctx);
-        let mirrored = slot_is_fixed(&td)
-            && desc_field(&td, "writable").is_truthy() == own.writable().unwrap_or(false);
-        if own.configurable() == Some(false) && !mirrored {
-            mark_slotted(handle);
-            let _ = Reflect::define_property(shell, &key, &d);
-        }
-        d.into()
-    })
-    .unwrap_or(JsValue::UNDEFINED)
+    with_context(|ctx| shim_gopd_in_context(handle, &target, &key, ctx))
+        .unwrap_or(JsValue::UNDEFINED)
+}
+
+fn shim_gopd(target: JsValue, key: JsValue) -> JsValue {
+    shim_gopd_handle(target, key)
 }
 
 // Ten shared trap closures live for the isolate lifetime.
@@ -4287,6 +6665,8 @@ fn shared_fn_handler() -> Object {
     handler
 }
 
+#[cold]
+#[inline(never)]
 fn boa_fn_to_v8_proxy(tramp: JsValue, boa_pin: u64, ctx: &mut Context) -> JsValue {
     let target: Object = tramp.unchecked_into();
     if let Some(o) = get_boa(boa_pin).filter(|o| !boa_prototype_writable(o)) {
@@ -4295,21 +6675,25 @@ fn boa_fn_to_v8_proxy(tramp: JsValue, boa_pin: u64, ctx: &mut Context) -> JsValu
             .map(|v| boa_to_v8(&v, ctx))
             .unwrap_or(JsValue::UNDEFINED);
         let desc = Object::new();
-        let _ = Reflect::set(&desc, &JsValue::from_str("value"), &proto);
-        let _ = Reflect::set(&desc, &JsValue::from_str("writable"), &JsValue::FALSE);
-        let _ = Reflect::define_property(&target, &JsValue::from_str("prototype"), &desc);
+        let _ = Reflect::set(&desc, &v8_key("value"), &proto);
+        let _ = Reflect::set(&desc, &v8_key("writable"), &JsValue::FALSE);
+        let _ = Reflect::define_property(&target, &v8_key("prototype"), &desc);
     }
     if let Some(sup) = get_boa(boa_pin).and_then(|o| boa_fn_parent(&o, ctx)) {
         if sup.is_function() || sup.is_object() {
             let _ = Reflect::set_prototype_of(&target, sup.unchecked_ref());
         }
     }
-    target_handle_set(&target, boa_pin);
+    // No `target_handle_set` here: `make_boa_fn_trampoline` is this trampoline's only source
+    // and it already registered it in OUR_V8 with the same pin, which `target_handle_get`
+    // reads for a function target. The duplicate store was one `wmSet` per callback.
     Proxy::new(&target, &shared_fn_handler()).into()
 }
 
 // The V8 shell inherits from the immediate superclass, so V8 sees the real class chain
 // (Object.getPrototypeOf(Child) === Parent) and statics inherit level by level.
+#[cold]
+#[inline(never)]
 fn boa_fn_parent(o: &JsObject, ctx: &mut Context) -> Option<JsValue> {
     let fproto = ctx.intrinsics().constructors().function().prototype();
     let parent = o.prototype().clone()?;
@@ -4378,7 +6762,7 @@ fn live_export_resolve(
     ctx: &mut Context,
 ) -> BoaValue {
     let ns = get_v8(ns_handle as u64);
-    let key = boa_str_to_v8(name);
+    let key = boa_key_str_to_v8(name);
     let has_cached_value = cached_value.is_some();
     let (value, unchanged) = with_v8(ctx, || {
         let value = Reflect::get(&ns, &key).unwrap_or(JsValue::UNDEFINED);
@@ -4400,14 +6784,17 @@ fn live_export_resolve(
 pub(crate) fn install_global_bridge(ctx: &mut Context) {
     capture_symbol_builtins(ctx);
     boa_engine::module::set_live_resolve_hook(live_export_resolve);
-    let handle = pin(js_sys::global().into());
-    let proxy = make_v8_proxy(handle, None, false, ctx);
+    let v8_global: JsValue = js_sys::global().into();
+    let is_array = Array::is_array(&v8_global);
+    let handle = pin(v8_global);
+    let proxy = make_v8_proxy(handle, is_array, None, false, ctx);
     ctx.global_object().set_prototype(Some(proxy));
 }
 
 pub(crate) fn install_realm_bridge(v8_global: JsValue, ctx: &mut Context) -> u64 {
+    let is_array = Array::is_array(&v8_global);
     let handle = pin(v8_global);
-    let proxy = make_v8_proxy(handle, None, false, ctx);
+    let proxy = make_v8_proxy(handle, is_array, None, false, ctx);
     let global = ctx.global_object();
     global.set_prototype(Some(proxy));
     let _ = global.create_data_property_or_throw(js_string!("window"), global.clone(), ctx);

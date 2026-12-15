@@ -690,6 +690,17 @@ export function installGlobals(
       thisArg: unknown,
       ...args: unknown[]
     ) => unknown;
+    // Bridge lookups go through the captured getter, so a page patch of
+    // WeakMap.prototype.get cannot hijack them. The captured setter is the same guard.
+    const wmProtoGet = Function.prototype.call.bind(WeakMap.prototype.get) as (
+      map: WeakMap<object, number>,
+      key: object,
+    ) => number | undefined;
+    const wmProtoSet = Function.prototype.call.bind(WeakMap.prototype.set) as (
+      map: WeakMap<object, number>,
+      key: object,
+      val: number,
+    ) => WeakMap<object, number>;
     ksInternals.bridgeHelper = Object.freeze({
       kind(v: unknown): number {
         if (v === undefined) return 0;
@@ -725,6 +736,13 @@ export function installGlobals(
       },
       call3(fn: Function, thisArg: unknown, a0: unknown, a1: unknown, a2: unknown): unknown {
         return directCall(fn, thisArg, a0, a1, a2);
+      },
+      wmGet(map: WeakMap<object, number>, key: object): number {
+        const v = wmProtoGet(map, key);
+        return v === undefined ? -1 : v;
+      },
+      wmSet(map: WeakMap<object, number>, key: object, val: number): void {
+        wmProtoSet(map, key, val);
       },
     });
   }

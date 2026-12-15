@@ -6,20 +6,22 @@
 //! Uncertain state falls back to the generic bridge path.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
 use std::rc::Weak;
+use std::str;
 
-use blitz_dom::{ns, NodeData};
+use blitz_dom::{ns, BlitzNode, NodeData, SelectorList};
 use blitz_html::HtmlDocument;
 use blitz_traits::NodeId;
 use boa_engine::{
     js_string,
     native_function::NativeFunction,
     object::{FunctionObjectBuilder, JsObject, WeakJsObject},
-    Context, JsValue as BoaValue,
+    Context, JsString, JsValue as BoaValue,
 };
 
 use js_sys::{Array, Function};
+use rustc_hash::{FxHashMap, FxHashSet};
+use style::dom_apis::{MayUseInvalidation, SelectorQuery, query_selector};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 
@@ -59,7 +61,8 @@ const OP_COUNT: usize = 26;
 // this id and takes only the OP_DOC_* ops; every node op bails on it.
 const DOCUMENT_NID: u32 = 0;
 
-fn is_fast_key(key: &str) -> bool {
+// Exported for host_trap_get's gate: an ordinary key must not reach the brand probe.
+pub(crate) fn is_fast_key(key: &str) -> bool {
     op_for_key(key).is_some() || doc_op_for_key(key).is_some()
 }
 
@@ -133,10 +136,13 @@ thread_local! {
     static OP_EPOCH: RefCell<[u64; OP_COUNT]> = const { RefCell::new([0; OP_COUNT]) };
     // Node ids whose shim-side state diverges from blitz truth
     // (createElementNS entries, NS-mangled attrs, detached-doc hosts).
-    static SPECIAL: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
-    static NID_BY_HANDLE: RefCell<HashMap<u64, i32>> = RefCell::new(HashMap::new());
+    static SPECIAL: RefCell<FxHashSet<u32>> = RefCell::new(FxHashSet::default());
+    static NID_BY_HANDLE: RefCell<FxHashMap<u64, i32>> = RefCell::new(FxHashMap::default());
     // Weak because each method holds its receiver, so a strong entry would pin the node.
-    static FASTFN_CACHE: RefCell<HashMap<(u32, u8), WeakJsObject>> = RefCell::new(HashMap::new());
+    // Keys are internal node ids and op tags, so FxHash keeps SipHash-1-3 off the
+    // per-call path; no page-controlled string is ever a key here.
+    static FASTFN_CACHE: RefCell<FxHashMap<(u32, u8), WeakJsObject>> =
+        RefCell::new(FxHashMap::default());
     static STAT_HITS: Cell<u64> = const { Cell::new(0) };
     // Per-op hit attribution (indexed by the OP_* bits) — answers
     // "which surfaces does this page's boa code actually touch".
@@ -251,6 +257,13 @@ fn count_hit(op: u8) {
     });
 }
 
+// The brand verdict cached for `handle`: negative for anything that is not a node, a node
+// id otherwise, and None when no read has probed it yet (only `brand_check` answers that).
+#[inline]
+pub(crate) fn brand_verdict(handle: u64) -> Option<i32> {
+    NID_BY_HANDLE.with(|m| m.borrow().get(&handle).copied())
+}
+
 fn brand_check(handle: u64, ctx: &mut Context) -> i32 {
     let verdict = BINDING.with(|b| {
         let b = b.borrow();
@@ -312,18 +325,12 @@ fn attr_lookup(doc: &HtmlDocument, nid: NodeId, name: &str) -> Option<Option<Str
     let NodeData::Element(data) = &node.data else {
         return None;
     };
-    let lookup = if *data.namespace() == ns!(html) {
-        name.to_ascii_lowercase()
-    } else {
-        name.to_owned()
-    };
+    let html = *data.namespace() == ns!(html);
     for a in data.attrs.iter() {
+        let local = &*a.name.local;
         let matches = match a.prefix() {
-            Some(prefix) => lookup
-                .strip_prefix(&**prefix)
-                .and_then(|remaining| remaining.strip_prefix(':'))
-                .is_some_and(|local| local == &*a.name.local),
-            None => *a.name.local == lookup,
+            Some(prefix) => qualified_matches(name, prefix, local, html),
+            None => name_matches(name, local, html),
         };
         if matches {
             return Some(Some(a.value.to_string()));
@@ -332,20 +339,71 @@ fn attr_lookup(doc: &HtmlDocument, nid: NodeId, name: &str) -> Option<Option<Str
     Some(None)
 }
 
-fn node_name(doc: &HtmlDocument, nid: NodeId) -> Option<String> {
+// `name.to_ascii_lowercase() == expected`, without the lowercased copy.
+fn ascii_lower_eq(name: &str, expected: &str) -> bool {
+    name.len() == expected.len()
+        && name
+            .bytes()
+            .zip(expected.bytes())
+            .all(|(n, e)| n.to_ascii_lowercase() == e)
+}
+
+fn name_matches(name: &str, expected: &str, html: bool) -> bool {
+    if html {
+        ascii_lower_eq(name, expected)
+    } else {
+        name == expected
+    }
+}
+
+// Match `name` against an attribute's `prefix:local` qualified name.
+fn qualified_matches(name: &str, prefix: &str, local: &str, html: bool) -> bool {
+    let colon = prefix.len();
+    let (Some(head), Some(rest)) = (name.get(..colon), name.get(colon + 1..)) else {
+        return false;
+    };
+    name.as_bytes().get(colon) == Some(&b':')
+        && name_matches(head, prefix, html)
+        && name_matches(rest, local, html)
+}
+
+// Longest qualified name that stays on the stack; longer ones take the heap path.
+const NODE_NAME_BUF: usize = 64;
+
+// tagName/nodeName repeat per element, so an ASCII name is built in a stack
+// buffer and HTML uppercases it in place; longer or wider names allocate.
+fn node_name(doc: &HtmlDocument, nid: NodeId) -> Option<JsString> {
     let node = doc.get_node(nid)?;
     let NodeData::Element(data) = &node.data else {
         return None;
     };
-    let local = data.name.local.to_string();
-    let qname = match data.prefix() {
-        Some(p) => format!("{}:{}", p, local),
-        None => local,
+    let local = &*data.name.local;
+    let prefix = data.prefix().map(|p| &**p);
+    let html = *data.namespace() == ns!(html);
+    let len = prefix.map_or(0, |p| p.len() + 1) + local.len();
+    if len <= NODE_NAME_BUF && local.is_ascii() && prefix.is_none_or(str::is_ascii) {
+        let mut buf = [0u8; NODE_NAME_BUF];
+        let mut end = 0;
+        if let Some(p) = prefix {
+            buf[..p.len()].copy_from_slice(p.as_bytes());
+            buf[p.len()] = b':';
+            end = p.len() + 1;
+        }
+        buf[end..len].copy_from_slice(local.as_bytes());
+        if html {
+            buf[..len].make_ascii_uppercase();
+        }
+        let name = str::from_utf8(&buf[..len]).expect("ascii is valid utf8");
+        return Some(JsString::from(name));
+    }
+    let qname = match prefix {
+        Some(p) => format!("{p}:{local}"),
+        None => local.to_owned(),
     };
-    Some(if *data.namespace() == ns!(html) {
-        qname.to_ascii_uppercase()
+    Some(if html {
+        JsString::from(qname.to_ascii_uppercase())
     } else {
-        qname
+        JsString::from(qname)
     })
 }
 
@@ -533,6 +591,52 @@ fn slow_method_call_on(
     }
 }
 
+// Non-generic helper so the cached closure stays a small trampoline.
+#[inline(never)]
+fn attr_method_call(
+    this: &BoaValue,
+    args: &[BoaValue],
+    nid: u32,
+    handle: u64,
+    op: u8,
+    ctx: &mut Context,
+) -> boa_engine::JsResult<BoaValue> {
+    let method = if op == OP_GET_ATTRIBUTE {
+        "getAttribute"
+    } else {
+        "hasAttribute"
+    };
+    if foreign_receiver(this, nid, handle, ctx) {
+        return foreign_method_call(this, nid, handle, method, args, ctx);
+    }
+    let name_arg = args.first().cloned().unwrap_or_default();
+    let fast_name = match name_arg.as_string() {
+        Some(s) if !deopted(op) && !is_special(nid) => Some(s.to_std_string_escaped()),
+        _ => None,
+    };
+    let Some(name) = fast_name else {
+        STAT_FALLBACKS.with(|c| c.set(c.get() + 1));
+        return slow_method_call(this, nid, handle, method, args, ctx);
+    };
+    match with_node(nid, |doc, internal| attr_lookup(doc, internal, &name)) {
+        Some(found) => {
+            count_hit(op);
+            Ok(if op == OP_GET_ATTRIBUTE {
+                match found {
+                    Some(v) => BoaValue::from(js_string!(v)),
+                    None => BoaValue::null(),
+                }
+            } else {
+                BoaValue::from(found.is_some())
+            })
+        }
+        None => {
+            STAT_FALLBACKS.with(|c| c.set(c.get() + 1));
+            slow_method_call(this, nid, handle, method, args, ctx)
+        }
+    }
+}
+
 fn make_attr_method(
     nid: u32,
     handle: u64,
@@ -542,40 +646,7 @@ fn make_attr_method(
 ) -> JsObject {
     let nf = NativeFunction::from_copy_closure_with_captures(
         move |this, args, _receiver: &JsObject, ctx: &mut Context| {
-            let method = if op == OP_GET_ATTRIBUTE {
-                "getAttribute"
-            } else {
-                "hasAttribute"
-            };
-            if foreign_receiver(this, nid, handle, ctx) {
-                return foreign_method_call(this, nid, handle, method, args, ctx);
-            }
-            let name_arg = args.first().cloned().unwrap_or_default();
-            let fast_name = match name_arg.as_string() {
-                Some(s) if !deopted(op) && !is_special(nid) => Some(s.to_std_string_escaped()),
-                _ => None,
-            };
-            let Some(name) = fast_name else {
-                STAT_FALLBACKS.with(|c| c.set(c.get() + 1));
-                return slow_method_call(this, nid, handle, method, args, ctx);
-            };
-            match with_node(nid, |doc, internal| attr_lookup(doc, internal, &name)) {
-                Some(found) => {
-                    count_hit(op);
-                    Ok(if op == OP_GET_ATTRIBUTE {
-                        match found {
-                            Some(v) => BoaValue::from(js_string!(v)),
-                            None => BoaValue::null(),
-                        }
-                    } else {
-                        BoaValue::from(found.is_some())
-                    })
-                }
-                None => {
-                    STAT_FALLBACKS.with(|c| c.set(c.get() + 1));
-                    slow_method_call(this, nid, handle, method, args, ctx)
-                }
-            }
+            attr_method_call(this, args, nid, handle, op, ctx)
         },
         receiver.clone(),
     );
@@ -591,53 +662,64 @@ fn make_attr_method(
         .into()
 }
 
+// Non-generic helper so the cached closure stays a small trampoline.
+#[inline(never)]
+fn contains_method_call(
+    this: &BoaValue,
+    args: &[BoaValue],
+    nid: u32,
+    handle: u64,
+    ctx: &mut Context,
+) -> boa_engine::JsResult<BoaValue> {
+    if foreign_receiver(this, nid, handle, ctx) {
+        return foreign_method_call(this, nid, handle, "contains", args, ctx);
+    }
+    let arg = args.first().cloned().unwrap_or_default();
+    if !deopted(OP_CONTAINS) {
+        if arg.is_null() || arg.is_undefined() {
+            count_hit(OP_CONTAINS);
+            return Ok(BoaValue::from(false));
+        }
+        if let Some(other_handle) = handle_of_boa_value(&arg, ctx) {
+            let other_nid = match NID_BY_HANDLE.with(|m| m.borrow().get(&other_handle).copied()) {
+                Some(v) => v,
+                None => brand_check(other_handle, ctx),
+            };
+            if other_nid >= 0 {
+                let Some(target) = resolve_node_id(nid) else {
+                    STAT_FALLBACKS.with(|c| c.set(c.get() + 1));
+                    return slow_method_call(this, nid, handle, "contains", args, ctx);
+                };
+                let verdict = with_node(other_nid as u32, |doc, mut cur| {
+                    for _ in 0..4096 {
+                        if cur == target {
+                            return Some(true);
+                        }
+                        let Some(p) = parent_of(doc, cur)? else {
+                            return Some(false);
+                        };
+                        if p == cur {
+                            return Some(false);
+                        }
+                        cur = p;
+                    }
+                    None
+                });
+                if let Some(v) = verdict {
+                    count_hit(OP_CONTAINS);
+                    return Ok(BoaValue::from(v));
+                }
+            }
+        }
+    }
+    STAT_FALLBACKS.with(|c| c.set(c.get() + 1));
+    slow_method_call(this, nid, handle, "contains", args, ctx)
+}
+
 fn make_contains_method(nid: u32, handle: u64, receiver: &JsObject, ctx: &mut Context) -> JsObject {
     let nf = NativeFunction::from_copy_closure_with_captures(
         move |this, args, _receiver: &JsObject, ctx: &mut Context| {
-            if foreign_receiver(this, nid, handle, ctx) {
-                return foreign_method_call(this, nid, handle, "contains", args, ctx);
-            }
-            let arg = args.first().cloned().unwrap_or_default();
-            if !deopted(OP_CONTAINS) {
-                if arg.is_null() || arg.is_undefined() {
-                    count_hit(OP_CONTAINS);
-                    return Ok(BoaValue::from(false));
-                }
-                if let Some(other_handle) = handle_of_boa_value(&arg, ctx) {
-                    let other_nid =
-                        match NID_BY_HANDLE.with(|m| m.borrow().get(&other_handle).copied()) {
-                            Some(v) => v,
-                            None => brand_check(other_handle, ctx),
-                        };
-                    if other_nid >= 0 {
-                        let Some(target) = resolve_node_id(nid) else {
-                            STAT_FALLBACKS.with(|c| c.set(c.get() + 1));
-                            return slow_method_call(this, nid, handle, "contains", args, ctx);
-                        };
-                        let verdict = with_node(other_nid as u32, |doc, mut cur| {
-                            for _ in 0..4096 {
-                                if cur == target {
-                                    return Some(true);
-                                }
-                                let Some(p) = parent_of(doc, cur)? else {
-                                    return Some(false);
-                                };
-                                if p == cur {
-                                    return Some(false);
-                                }
-                                cur = p;
-                            }
-                            None
-                        });
-                        if let Some(v) = verdict {
-                            count_hit(OP_CONTAINS);
-                            return Ok(BoaValue::from(v));
-                        }
-                    }
-                }
-            }
-            STAT_FALLBACKS.with(|c| c.set(c.get() + 1));
-            slow_method_call(this, nid, handle, "contains", args, ctx)
+            contains_method_call(this, args, nid, handle, ctx)
         },
         receiver.clone(),
     );
@@ -650,8 +732,8 @@ fn make_contains_method(nid: u32, handle: u64, receiver: &JsObject, ctx: &mut Co
 
 // Selectors the shim answers itself: pseudo-elements match nothing there (an
 // invalid one throws), and WebMCP's :tool-* pseudo-classes are JS-side state.
+#[inline(never)]
 fn selector_is_plain(sel: &str) -> bool {
-    let lower = sel.to_ascii_lowercase();
     ![
         "::",
         ":before",
@@ -661,7 +743,15 @@ fn selector_is_plain(sel: &str) -> bool {
         ":tool-",
     ]
     .iter()
-    .any(|p| lower.contains(p))
+    .any(|p| contains_ascii_ci(sel.as_bytes(), p.as_bytes()))
+}
+
+// `haystack.to_ascii_lowercase().contains(needle)` for an ASCII needle, without
+// allocating the lowercased copy.
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 enum Query {
@@ -677,49 +767,172 @@ enum QueryOut<T> {
     Bool(bool),
 }
 
-// The same blitz-dom entry points DomHandle's querySelector*/matches/closest use.
-// None (bad selector, dropped node, matcher panic) leaves the answer to the shim.
-fn run_query(root: u32, sel: &str, q: Query) -> Option<QueryOut<u32>> {
+#[inline(never)]
+fn flush_query_slots() -> Option<()> {
     BINDING.with(|b| {
         let b = b.borrow();
         let doc = b.as_ref()?.doc.upgrade()?;
         drop(b);
         doc.try_borrow_mut().ok()?.flush_slot_assignments();
         Some(())
-    })?;
-    let internal = resolve_node_id(root)?;
-    let raw = with_doc(|doc| {
-        let node = doc.get_node(internal)?;
-        let is_root = internal == doc.root_node().id();
-        let blitz_parses = is_root && matches!(q, Query::First | Query::All);
-        let parsed = (!blitz_parses).then(|| doc.try_parse_selector_list(sel));
-        let list = match parsed {
-            Some(Ok(list)) => Some(list),
-            Some(Err(_)) => return None,
-            None => None,
-        };
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match q {
-            // Document-rooted queries go through blitz's own entry points, as the
-            // shim's document methods do (dom.querySelector / querySelectorAll).
-            Query::First if is_root => doc.query_selector(sel).ok().map(QueryOut::Node),
-            Query::All if is_root => doc
-                .query_selector_all(sel)
-                .ok()
-                .map(|ids| QueryOut::Nodes(ids.into_iter().collect())),
-            Query::First => Some(QueryOut::Node(
-                doc.query_selector_in_raw(internal, list.as_ref()?),
-            )),
-            Query::All => Some(QueryOut::Nodes(
-                doc.query_selector_all_in_raw(internal, list.as_ref()?)
-                    .into_iter()
-                    .collect(),
-            )),
-            Query::Matches => Some(QueryOut::Bool(node.matches_selector_raw(list.as_ref()?))),
-            Query::Closest => Some(QueryOut::Node(node.closest_raw(list.as_ref()?))),
-        }))
-        .ok()
-        .flatten()
-    })?;
+    })
+}
+
+// Document-rooted queries go through blitz's own entry points, as the
+// shim's document methods do (dom.querySelector / querySelectorAll).
+#[inline(never)]
+fn query_first_in_doc(
+    doc: &HtmlDocument,
+    internal: NodeId,
+    is_root: bool,
+    sel: &str,
+    list: Option<&SelectorList>,
+) -> Option<QueryOut<NodeId>> {
+    if is_root {
+        doc.query_selector(sel).ok().map(QueryOut::Node)
+    } else {
+        Some(QueryOut::Node(doc.query_selector_in_raw(internal, list?)))
+    }
+}
+
+// Blitz's querySelectorAll returns a 260 B `SmallVec` by value, which forces a stack slot in
+// these frames; collect ids straight into a `Vec` instead.
+struct QueryAllIds;
+
+impl<'a> SelectorQuery<BlitzNode<'a>> for QueryAllIds {
+    type Output = Vec<NodeId>;
+
+    fn should_stop_after_first_match() -> bool {
+        false
+    }
+
+    fn append_element(output: &mut Vec<NodeId>, element: BlitzNode<'a>) {
+        output.push(element.id());
+    }
+
+    fn is_empty(output: &Vec<NodeId>) -> bool {
+        output.is_empty()
+    }
+}
+
+// Same blitz entry points as `query_selector_all_in_raw`, with `QueryAllIds` so no 260 B
+// `SmallVec` is returned by value.
+#[inline(never)]
+fn query_all_raw(doc: &HtmlDocument, scope: NodeId, list: &SelectorList) -> Option<Vec<NodeId>> {
+    let node = doc.get_node(scope)?;
+    let mut ids = Vec::new();
+    let invalidation = if scope == doc.root_node().id() {
+        MayUseInvalidation::Yes
+    } else {
+        MayUseInvalidation::No
+    };
+    query_selector::<BlitzNode, QueryAllIds>(BlitzNode(node), list, &mut ids, invalidation);
+    Some(ids)
+}
+
+#[inline(never)]
+fn query_all_root_in_doc(doc: &HtmlDocument, sel: &str) -> Option<QueryOut<NodeId>> {
+    let list = doc.try_parse_selector_list(sel).ok()?;
+    Some(QueryOut::Nodes(query_all_raw(
+        doc,
+        doc.root_node().id(),
+        &list,
+    )?))
+}
+
+#[inline(never)]
+fn query_all_scoped_in_doc(
+    doc: &HtmlDocument,
+    internal: NodeId,
+    list: Option<&SelectorList>,
+) -> Option<QueryOut<NodeId>> {
+    Some(QueryOut::Nodes(query_all_raw(doc, internal, list?)?))
+}
+
+#[inline(never)]
+fn query_all_in_doc(
+    doc: &HtmlDocument,
+    internal: NodeId,
+    is_root: bool,
+    sel: &str,
+    list: Option<&SelectorList>,
+) -> Option<QueryOut<NodeId>> {
+    // Opaque calls keep wasm-opt's one-caller inline from merging both
+    // SmallVec frames back into this function.
+    if is_root {
+        let f: fn(&HtmlDocument, &str) -> Option<QueryOut<NodeId>> = query_all_root_in_doc;
+        std::hint::black_box(f)(doc, sel)
+    } else {
+        let f: fn(&HtmlDocument, NodeId, Option<&SelectorList>) -> Option<QueryOut<NodeId>> =
+            query_all_scoped_in_doc;
+        std::hint::black_box(f)(doc, internal, list)
+    }
+}
+
+#[inline(never)]
+fn query_matches_in_doc(
+    doc: &HtmlDocument,
+    internal: NodeId,
+    list: Option<&SelectorList>,
+) -> Option<QueryOut<NodeId>> {
+    let node = doc.get_node(internal)?;
+    Some(QueryOut::Bool(node.matches_selector_raw(list?)))
+}
+
+#[inline(never)]
+fn query_closest_in_doc(
+    doc: &HtmlDocument,
+    internal: NodeId,
+    list: Option<&SelectorList>,
+) -> Option<QueryOut<NodeId>> {
+    let node = doc.get_node(internal)?;
+    Some(QueryOut::Node(node.closest_raw(list?)))
+}
+
+#[inline(never)]
+fn dispatch_query(
+    doc: &HtmlDocument,
+    internal: NodeId,
+    is_root: bool,
+    sel: &str,
+    list: Option<&SelectorList>,
+    q: Query,
+) -> Option<QueryOut<NodeId>> {
+    match q {
+        Query::First => query_first_in_doc(doc, internal, is_root, sel, list),
+        Query::All => query_all_in_doc(doc, internal, is_root, sel, list),
+        Query::Matches => query_matches_in_doc(doc, internal, list),
+        Query::Closest => query_closest_in_doc(doc, internal, list),
+    }
+}
+
+// The same blitz-dom entry points DomHandle's querySelector*/matches/closest use.
+// None (bad selector, dropped node, matcher panic) leaves the answer to the shim.
+#[inline(never)]
+fn run_query_in_doc(
+    doc: &HtmlDocument,
+    internal: NodeId,
+    sel: &str,
+    q: Query,
+) -> Option<QueryOut<NodeId>> {
+    doc.get_node(internal)?;
+    let is_root = internal == doc.root_node().id();
+    let blitz_parses = is_root && matches!(q, Query::First | Query::All);
+    let parsed = (!blitz_parses).then(|| doc.try_parse_selector_list(sel));
+    let list = match parsed {
+        Some(Ok(list)) => Some(list),
+        Some(Err(_)) => return None,
+        None => None,
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch_query(doc, internal, is_root, sel, list.as_ref(), q)
+    }))
+    .ok()
+    .flatten()
+}
+
+#[inline(never)]
+fn external_query_out(raw: QueryOut<NodeId>) -> Option<QueryOut<u32>> {
     Some(match raw {
         QueryOut::Bool(b) => QueryOut::Bool(b),
         QueryOut::Node(None) => QueryOut::Node(None),
@@ -732,8 +945,17 @@ fn run_query(root: u32, sel: &str, q: Query) -> Option<QueryOut<u32>> {
     })
 }
 
+#[inline(never)]
+fn run_query(root: u32, sel: &str, q: Query) -> Option<QueryOut<u32>> {
+    flush_query_slots()?;
+    let internal = resolve_node_id(root)?;
+    let raw = with_doc(|doc| run_query_in_doc(doc, internal, sel, q))?;
+    external_query_out(raw)
+}
+
 // A static NodeList through the shim, so it is the same NodeList class and
 // wrapper identity querySelectorAll's slow path returns.
+#[inline(never)]
 fn mint_node_list(ids: &[u32], ctx: &mut Context) -> Option<BoaValue> {
     let hook = BINDING.with(|b| {
         b.borrow()
@@ -748,10 +970,124 @@ fn mint_node_list(ids: &[u32], ctx: &mut Context) -> Option<BoaValue> {
     v8.is_object().then(|| v8_node_to_boa(v8, ctx))
 }
 
+#[inline(never)]
 fn node_or_null(id: Option<u32>, ctx: &mut Context) -> Option<BoaValue> {
     match id {
         None => Some(BoaValue::null()),
         Some(id) => mint_node(id, ctx),
+    }
+}
+
+#[inline(never)]
+fn run_get_element_by_id(arg: &str, ctx: &mut Context) -> Option<BoaValue> {
+    if arg.is_empty() {
+        return Some(BoaValue::null());
+    }
+    let hit = with_doc(|doc| {
+        let node = doc.get_node(doc.get_element_by_id(arg)?)?;
+        Some((node.attr(blitz_dom::local_name!("id")) == Some(arg)).then_some(node.id()))
+    })
+    .flatten();
+    node_or_null(
+        match hit {
+            Some(id) => Some(external_node_id(id)?),
+            None => None,
+        },
+        ctx,
+    )
+}
+
+#[inline(never)]
+fn query_first_value(nid: u32, sel: &str, ctx: &mut Context) -> Option<BoaValue> {
+    match run_query(nid, sel, Query::First)? {
+        QueryOut::Node(id) => node_or_null(id, ctx),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+fn query_closest_value(nid: u32, sel: &str, ctx: &mut Context) -> Option<BoaValue> {
+    match run_query(nid, sel, Query::Closest)? {
+        QueryOut::Node(id) => node_or_null(id, ctx),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+fn query_matches_value(nid: u32, sel: &str, _ctx: &mut Context) -> Option<BoaValue> {
+    match run_query(nid, sel, Query::Matches)? {
+        QueryOut::Bool(b) => Some(BoaValue::from(b)),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+fn query_all_value(nid: u32, sel: &str, ctx: &mut Context) -> Option<BoaValue> {
+    match run_query(nid, sel, Query::All)? {
+        QueryOut::Nodes(ids) => mint_node_list(&ids, ctx),
+        _ => None,
+    }
+}
+
+// Runs one query-family fast path; None leaves the answer to the shim.
+#[inline(never)]
+fn run_query_method(nid: u32, op: u8, arg: &str, ctx: &mut Context) -> Option<BoaValue> {
+    if op == OP_DOC_GET_ELEMENT_BY_ID {
+        return run_get_element_by_id(arg, ctx);
+    }
+    if !selector_is_plain(arg) {
+        return None;
+    }
+    match op {
+        OP_QUERY_SELECTOR | OP_DOC_QUERY_SELECTOR => query_first_value(nid, arg, ctx),
+        OP_CLOSEST => query_closest_value(nid, arg, ctx),
+        OP_MATCHES => query_matches_value(nid, arg, ctx),
+        OP_QUERY_SELECTOR_ALL | OP_DOC_QUERY_SELECTOR_ALL => query_all_value(nid, arg, ctx),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+fn dom_query_fallback(
+    this: &BoaValue,
+    nid: u32,
+    handle: u64,
+    method: &str,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> boa_engine::JsResult<BoaValue> {
+    STAT_FALLBACKS.with(|c| c.set(c.get() + 1));
+    slow_method_call(this, nid, handle, method, args, ctx)
+}
+
+// Non-generic helper so the cached closure stays a small trampoline.
+#[inline(never)]
+fn query_method_call(
+    this: &BoaValue,
+    args: &[BoaValue],
+    nid: u32,
+    handle: u64,
+    op: u8,
+    ctx: &mut Context,
+) -> boa_engine::JsResult<BoaValue> {
+    let method = method_name(op);
+    if foreign_receiver(this, nid, handle, ctx) {
+        return foreign_method_call(this, nid, handle, method, args, ctx);
+    }
+    let live = !deopted(op) && (nid == DOCUMENT_NID || !is_special(nid));
+    // Only a string argument: anything else needs ToString, which can run
+    // page code, and the shim's coercion and error messages own that path.
+    let arg = match args.first().and_then(|a| a.as_string()) {
+        Some(s) if live => s.to_std_string().ok(),
+        _ => None,
+    };
+    let out = arg.and_then(|arg| run_query_method(nid, op, &arg, ctx));
+    match out {
+        Some(v) => {
+            count_hit(op);
+            Ok(v)
+        }
+        None => dom_query_fallback(this, nid, handle, method, args, ctx),
     }
 }
 
@@ -766,71 +1102,7 @@ fn make_query_method(
 ) -> JsObject {
     let nf = NativeFunction::from_copy_closure_with_captures(
         move |this, args, _receiver: &JsObject, ctx: &mut Context| {
-            let method = method_name(op);
-            if foreign_receiver(this, nid, handle, ctx) {
-                return foreign_method_call(this, nid, handle, method, args, ctx);
-            }
-            let live = !deopted(op) && (nid == DOCUMENT_NID || !is_special(nid));
-            // Only a string argument: anything else needs ToString, which can run
-            // page code, and the shim's coercion and error messages own that path.
-            let arg = match args.first().and_then(|a| a.as_string()) {
-                Some(s) if live => s.to_std_string().ok(),
-                _ => None,
-            };
-            let out = arg.and_then(|arg| match op {
-                OP_DOC_GET_ELEMENT_BY_ID => {
-                    if arg.is_empty() {
-                        return Some(BoaValue::null());
-                    }
-                    let hit = with_doc(|doc| {
-                        let node = doc.get_node(doc.get_element_by_id(&arg)?)?;
-                        Some(
-                            (node.attr(blitz_dom::local_name!("id")) == Some(arg.as_str()))
-                                .then_some(node.id()),
-                        )
-                    })
-                    .flatten();
-                    node_or_null(
-                        match hit {
-                            Some(id) => Some(external_node_id(id)?),
-                            None => None,
-                        },
-                        ctx,
-                    )
-                }
-                _ if !selector_is_plain(&arg) => None,
-                OP_QUERY_SELECTOR | OP_DOC_QUERY_SELECTOR => {
-                    match run_query(nid, &arg, Query::First)? {
-                        QueryOut::Node(id) => node_or_null(id, ctx),
-                        _ => None,
-                    }
-                }
-                OP_CLOSEST => match run_query(nid, &arg, Query::Closest)? {
-                    QueryOut::Node(id) => node_or_null(id, ctx),
-                    _ => None,
-                },
-                OP_MATCHES => match run_query(nid, &arg, Query::Matches)? {
-                    QueryOut::Bool(b) => Some(BoaValue::from(b)),
-                    _ => None,
-                },
-                OP_QUERY_SELECTOR_ALL | OP_DOC_QUERY_SELECTOR_ALL => {
-                    match run_query(nid, &arg, Query::All)? {
-                        QueryOut::Nodes(ids) => mint_node_list(&ids, ctx),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            });
-            match out {
-                Some(v) => {
-                    count_hit(op);
-                    Ok(v)
-                }
-                None => {
-                    STAT_FALLBACKS.with(|c| c.set(c.get() + 1));
-                    slow_method_call(this, nid, handle, method, args, ctx)
-                }
-            }
+            query_method_call(this, args, nid, handle, op, ctx)
         },
         receiver.clone(),
     );
@@ -841,19 +1113,144 @@ fn make_query_method(
         .into()
 }
 
+// Method getters share one cache; kept out of the hot property dispatch.
+#[inline(never)]
+fn try_fast_get_method(
+    nid: u32,
+    handle: u64,
+    op: u8,
+    receiver: &JsObject,
+    ctx: &mut Context,
+) -> Option<BoaValue> {
+    let cached = FASTFN_CACHE.with(|m| m.borrow().get(&(nid, op)).and_then(WeakJsObject::upgrade));
+    let f = match cached {
+        Some(f) => f,
+        None => {
+            let f = match op {
+                OP_CONTAINS => make_contains_method(nid, handle, receiver, ctx),
+                OP_GET_ATTRIBUTE | OP_HAS_ATTRIBUTE => {
+                    make_attr_method(nid, handle, op, receiver, ctx)
+                }
+                _ => make_query_method(nid, handle, op, receiver, ctx),
+            };
+            FASTFN_CACHE.with(|m| {
+                m.borrow_mut().insert((nid, op), f.downgrade());
+            });
+            f
+        }
+    };
+    Some(BoaValue::from(f))
+}
+
+#[inline(never)]
+fn fast_get_sibling(nid: u32, op: u8, ctx: &mut Context) -> Option<BoaValue> {
+    let internal = resolve_node_id(nid)?;
+    match with_doc(|doc| parent_of(doc, internal))? {
+        None => Some(BoaValue::null()),
+        Some(pid) => {
+            let external_pid = external_node_id(pid)?;
+            if is_special(external_pid) {
+                None
+            } else {
+                let found = with_doc(|doc| {
+                    let parent = doc.get_node(pid)?;
+                    let kids = parent.children();
+                    let index = kids.position(internal)?;
+                    let fwd = op == OP_NEXT_SIBLING || op == OP_NEXT_ELEM_SIBLING;
+                    let elems_only = op == OP_NEXT_ELEM_SIBLING || op == OP_PREV_ELEM_SIBLING;
+                    let step = |cid: NodeId| -> Option<NodeId> {
+                        if !elems_only || is_element(doc, cid) {
+                            Some(cid)
+                        } else {
+                            None
+                        }
+                    };
+                    if fwd {
+                        for cid in kids.iter().skip(index + 1) {
+                            if let Some(hit) = step(cid) {
+                                return Some(Some(hit));
+                            }
+                        }
+                    } else {
+                        for cid in kids.iter().take(index).rev() {
+                            if let Some(hit) = step(cid) {
+                                return Some(Some(hit));
+                            }
+                        }
+                    }
+                    Some(None)
+                })?;
+                match found {
+                    None => Some(BoaValue::null()),
+                    Some(cid) => mint_node(external_node_id(cid)?, ctx),
+                }
+            }
+        }
+    }
+}
+
+// Infrequent property groups stay out of try_fast_get's frame.
+#[inline(never)]
+fn try_fast_get_cold_prop(nid: u32, op: u8, ctx: &mut Context) -> Option<BoaValue> {
+    match op {
+        OP_PARENT_ELEMENT => {
+            let pid = with_node(nid, parent_of)?;
+            if pid.is_none() {
+                Some(BoaValue::null())
+            } else {
+                let pid = pid?;
+                let external_pid = external_node_id(pid)?;
+                if is_special(external_pid) {
+                    None
+                } else if !with_doc(|doc| Some(is_element(doc, pid))).unwrap_or(false) {
+                    Some(BoaValue::null())
+                } else {
+                    mint_node(external_pid, ctx)
+                }
+            }
+        }
+        OP_LAST_CHILD => {
+            let pick = with_node(nid, |doc, internal| {
+                let node = doc.get_node(internal)?;
+                Some(node.children().last())
+            })?;
+            match pick {
+                None => Some(BoaValue::null()),
+                Some(cid) => mint_node(external_node_id(cid)?, ctx),
+            }
+        }
+        OP_PREV_SIBLING | OP_NEXT_ELEM_SIBLING | OP_PREV_ELEM_SIBLING => {
+            fast_get_sibling(nid, op, ctx)
+        }
+        OP_DOC_BODY | OP_DOC_HEAD => {
+            // The shim's body/head getters are dom.querySelector("body"/"head"),
+            // i.e. the first such element in the document, which this mirrors.
+            let tag = if op == OP_DOC_BODY { "body" } else { "head" };
+            match run_query(DOCUMENT_NID, tag, Query::First)? {
+                QueryOut::Node(id) => node_or_null(id, ctx),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 // Answers a host_trap_get from blitz or the method cache, or returns None for the slow path.
 // `receiver` is the node proxy's target. Minted methods capture it, so a method boa keeps
-// also keeps the node's V8 pin, and with it the node.
+// also keeps the node's V8 pin, and with it the node. Never inlined: its 26-op dispatch and
+// the blitz borrows were most of the get trap's frame once LLVM pulled them in.
+#[inline(never)]
 pub(crate) fn try_fast_get(
+    verdict: Option<i32>,
     handle: u64,
     key: &str,
     receiver: &JsObject,
     ctx: &mut Context,
 ) -> Option<BoaValue> {
-    if !is_fast_key(key) {
-        return None;
-    }
-    let nid = match NID_BY_HANDLE.with(|m| m.borrow().get(&handle).copied()) {
+    // The caller gates on `is_fast_key`; that gate is what keeps a brand probe off a
+    // page's ordinary property names, so only the whitelisted ops may reach this match.
+    debug_assert!(is_fast_key(key));
+    let nid = match verdict {
         Some(v) => v,
         None => brand_check(handle, ctx),
     };
@@ -882,28 +1279,8 @@ pub(crate) fn try_fast_get(
         | OP_CLOSEST
         | OP_DOC_GET_ELEMENT_BY_ID
         | OP_DOC_QUERY_SELECTOR
-        | OP_DOC_QUERY_SELECTOR_ALL => {
-            let cached =
-                FASTFN_CACHE.with(|m| m.borrow().get(&(nid, op)).and_then(WeakJsObject::upgrade));
-            let f = match cached {
-                Some(f) => f,
-                None => {
-                    let f = match op {
-                        OP_CONTAINS => make_contains_method(nid, handle, receiver, ctx),
-                        OP_GET_ATTRIBUTE | OP_HAS_ATTRIBUTE => {
-                            make_attr_method(nid, handle, op, receiver, ctx)
-                        }
-                        _ => make_query_method(nid, handle, op, receiver, ctx),
-                    };
-                    FASTFN_CACHE.with(|m| {
-                        m.borrow_mut().insert((nid, op), f.downgrade());
-                    });
-                    f
-                }
-            };
-            Some(BoaValue::from(f))
-        }
-        OP_PARENT_NODE | OP_PARENT_ELEMENT => {
+        | OP_DOC_QUERY_SELECTOR_ALL => try_fast_get_method(nid, handle, op, receiver, ctx),
+        OP_PARENT_NODE => {
             let pid = with_node(nid, parent_of)?;
             if pid.is_none() {
                 Some(BoaValue::null())
@@ -912,89 +1289,27 @@ pub(crate) fn try_fast_get(
                 let external_pid = external_node_id(pid)?;
                 if is_special(external_pid) {
                     None
-                } else if op == OP_PARENT_ELEMENT
-                    && !with_doc(|doc| Some(is_element(doc, pid))).unwrap_or(false)
-                {
-                    Some(BoaValue::null())
                 } else {
                     mint_node(external_pid, ctx)
                 }
             }
         }
-        OP_FIRST_CHILD | OP_LAST_CHILD => {
+        OP_FIRST_CHILD => {
             let pick = with_node(nid, |doc, internal| {
                 let node = doc.get_node(internal)?;
-                Some(if op == OP_FIRST_CHILD {
-                    node.children().first()
-                } else {
-                    node.children().last()
-                })
+                Some(node.children().first())
             })?;
             match pick {
                 None => Some(BoaValue::null()),
                 Some(cid) => mint_node(external_node_id(cid)?, ctx),
             }
         }
-        OP_NEXT_SIBLING | OP_PREV_SIBLING | OP_NEXT_ELEM_SIBLING | OP_PREV_ELEM_SIBLING => {
-            let internal = resolve_node_id(nid)?;
-            match with_doc(|doc| parent_of(doc, internal))? {
-                None => Some(BoaValue::null()),
-                Some(pid) => {
-                    let external_pid = external_node_id(pid)?;
-                    if is_special(external_pid) {
-                        None
-                    } else {
-                        let found = with_doc(|doc| {
-                            let parent = doc.get_node(pid)?;
-                            let kids = parent.children();
-                            let index = kids.position(internal)?;
-                            let fwd = op == OP_NEXT_SIBLING || op == OP_NEXT_ELEM_SIBLING;
-                            let elems_only =
-                                op == OP_NEXT_ELEM_SIBLING || op == OP_PREV_ELEM_SIBLING;
-                            let step = |cid: NodeId| -> Option<NodeId> {
-                                if !elems_only || is_element(doc, cid) {
-                                    Some(cid)
-                                } else {
-                                    None
-                                }
-                            };
-                            if fwd {
-                                for cid in kids.iter().skip(index + 1) {
-                                    if let Some(hit) = step(cid) {
-                                        return Some(Some(hit));
-                                    }
-                                }
-                            } else {
-                                for cid in kids.iter().take(index).rev() {
-                                    if let Some(hit) = step(cid) {
-                                        return Some(Some(hit));
-                                    }
-                                }
-                            }
-                            Some(None)
-                        })?;
-                        match found {
-                            None => Some(BoaValue::null()),
-                            Some(cid) => mint_node(external_node_id(cid)?, ctx),
-                        }
-                    }
-                }
-            }
-        }
-        OP_DOC_BODY | OP_DOC_HEAD => {
-            // The shim's body/head getters are dom.querySelector("body"/"head"),
-            // i.e. the first such element in the document, which this mirrors.
-            let tag = if op == OP_DOC_BODY { "body" } else { "head" };
-            match run_query(DOCUMENT_NID, tag, Query::First)? {
-                QueryOut::Node(id) => node_or_null(id, ctx),
-                _ => None,
-            }
-        }
+        OP_NEXT_SIBLING => fast_get_sibling(nid, op, ctx),
         OP_NODE_TYPE => with_node(nid, |doc, internal| {
             node_type(doc, internal).map(BoaValue::from)
         }),
         OP_TAG_NAME | OP_NODE_NAME => with_node(nid, |doc, internal| {
-            node_name(doc, internal).map(|s| BoaValue::from(js_string!(s)))
+            node_name(doc, internal).map(BoaValue::from)
         }),
         OP_ID | OP_CLASS_NAME => {
             let attr = if op == OP_ID { "id" } else { "class" };
@@ -1003,6 +1318,8 @@ pub(crate) fn try_fast_get(
                     .map(|found| BoaValue::from(js_string!(found.unwrap_or_default())))
             })
         }
+        OP_PARENT_ELEMENT | OP_LAST_CHILD | OP_PREV_SIBLING | OP_NEXT_ELEM_SIBLING
+        | OP_PREV_ELEM_SIBLING | OP_DOC_BODY | OP_DOC_HEAD => try_fast_get_cold_prop(nid, op, ctx),
         _ => None,
     };
     if out.is_some() {

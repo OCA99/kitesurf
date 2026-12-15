@@ -288,6 +288,12 @@ export interface KitesurfInternals {
     call1(fn: Function, thisArg: unknown, a0: unknown): unknown;
     call2(fn: Function, thisArg: unknown, a0: unknown, a1: unknown): unknown;
     call3(fn: Function, thisArg: unknown, a0: unknown, a1: unknown, a2: unknown): unknown;
+    // Unboxed WeakMap<object, number> read: -1 for a miss, so the value crosses as a raw f64
+    // instead of a boxed number the wasm glue has to unbox.
+    wmGet(map: WeakMap<object, number>, key: object): number;
+    // The matching write: the number crosses as a raw f64 argument, so a store allocates no
+    // boxed value and returns no second externref for the map.
+    wmSet(map: WeakMap<object, number>, key: object, val: number): void;
   };
   // A baked module's V8 namespace, so boa reuses it instead of fetching. A JSON request only
   // resolves a record the navigate baked as JSON; anything else falls through to the gate.
