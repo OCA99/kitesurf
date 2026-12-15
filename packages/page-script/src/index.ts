@@ -3197,7 +3197,12 @@ function isButtonActivationAncestor(element: MouseTarget): boolean {
   );
 }
 
-function buttonActivationNavigation(targetEl: MouseTarget): string | null {
+// A pointer click passes its client position, which an image button keeps as its selected
+// coordinate. Implicit submission passes none.
+function buttonActivationNavigation(
+  targetEl: MouseTarget,
+  pointer?: { clientX: number; clientY: number },
+): string | null {
   let activator: MouseTarget | null | undefined = targetEl;
   while (activator && activator !== state.document && !isButtonActivationAncestor(activator)) {
     activator = activator.parentNode;
@@ -3213,6 +3218,9 @@ function buttonActivationNavigation(targetEl: MouseTarget): string | null {
   const form = activator.form;
   if (!form) return null;
   if (isSubmit && typeof form.__ksRequestSubmit === "function") {
+    if (typeAttr === "image") {
+      ksInternals.selectImageCoordinate?.(activator, pointer?.clientX, pointer?.clientY);
+    }
     const navUrl = form.__ksRequestSubmit(activator);
     return typeof navUrl === "string" && navUrl.length > 0 ? navUrl : null;
   }
@@ -6245,7 +6253,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
 
       if (eventType === "click" && !defaultPrevented && targetEl) {
         try {
-          const activationNavigation = buttonActivationNavigation(targetEl);
+          const activationNavigation = buttonActivationNavigation(targetEl, { clientX, clientY });
           if (activationNavigation) navigateTo = activationNavigation;
         } catch (err) {
           console.error("[kitesurf] button activation failed", err);

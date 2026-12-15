@@ -274,6 +274,8 @@ export interface KitesurfInternals {
   formBehindProxy?: <T extends object>(form: T) => T;
   scrollByWheel?: (hitNodeId: number, dx: number, dy: number) => boolean;
   toggleSelectDropdown?: (select: unknown) => boolean;
+  // Sets an image button's selected coordinate; no position selects (0, 0).
+  selectImageCoordinate?: (input: unknown, clientX?: number, clientY?: number) => void;
 
   // Installed by page-script for the wasm core (core/src/js/internals.rs). Close a small V8
   // function over a boa trampoline shim and its pin handle(s), so a crossing costs no closure.

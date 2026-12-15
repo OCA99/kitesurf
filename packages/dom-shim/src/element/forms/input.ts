@@ -45,6 +45,7 @@ import {
   uncheckSiblingRadios,
 } from "./input-state.js";
 import { activateFormButton, resolveFormOwner } from "./listed.js";
+import { clearImageCoordinate, selectImageCoordinate } from "./image-coordinate.js";
 import {
   supportsSelection,
   ksCollapseSelectionToEnd,
@@ -405,6 +406,7 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
   }
   [attributeChangeSteps](localName: string, value: string | null): void {
     super[attributeChangeSteps](localName, value);
+    if (localName === "type" && inputTypeOf(this) !== "image") clearImageCoordinate(this);
     if (localName !== "checked") return;
     // If script has not changed the checked state, the checked attribute sets it.
     // https://html.spec.whatwg.org/#attr-input-checked
@@ -422,6 +424,8 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
   }
   [activationBehavior](): void {
     const type = inputTypeOf(this);
+    // click() carries no pointer position, so an image button selects (0, 0).
+    if (type === "image") selectImageCoordinate(this);
     if (type === "submit" || type === "image") activateFormButton(this, "submit");
     else if (type === "reset") activateFormButton(this, "reset");
   }

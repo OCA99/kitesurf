@@ -32,6 +32,7 @@ import {
   type FormAssociatedValue,
 } from "./element/forms/submission.js";
 import { compareTreeOrder } from "./element/forms/listed.js";
+import { imageSelectedCoordinate } from "./element/forms/image-coordinate.js";
 import { ksGlobal } from "./state.js";
 import { formBehindProxy } from "./registries.js";
 import type * as Idl from "./idl/types.generated.js";
@@ -140,12 +141,13 @@ class FormData implements Idl.FormData {
       if (el instanceof HTMLObjectElement) continue;
       // An image submitter contributes name.x and name.y at its selected coordinate, or bare x
       // and y with no name, and comes before the empty-name skip; HTML "Constructing the entry
-      // list". No click coordinate reaches this code, so both entries carry the initial 0.
+      // list".
       if (el instanceof HTMLInputElement && inputTypeOf(el) === "image") {
         if (el !== submitterEl) continue;
         const prefix = name ? name + "." : "";
-        this.#entries.push({ name: prefix + "x", value: "0" });
-        this.#entries.push({ name: prefix + "y", value: "0" });
+        const [x, y] = imageSelectedCoordinate(el);
+        this.#entries.push({ name: prefix + "x", value: String(x) });
+        this.#entries.push({ name: prefix + "y", value: String(y) });
         continue;
       }
       if (!name) continue;

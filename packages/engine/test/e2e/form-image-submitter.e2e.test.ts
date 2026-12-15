@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+import type { CDPSession } from "@cloudflare/puppeteer";
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
@@ -66,6 +67,180 @@ test("a GET form an image input submitted carries its x and y parameters", async
     setTimeout(() => form.requestSubmit(image), 50);
   });
   const want = `${LANDING}?q=x&go.x=0&go.y=0`;
+  expect(await waitForUrl(() => page.evaluate("location.href") as Promise<string>, want)).toBe(
+    want,
+  );
+}, 60_000);
+
+// A user's click selects the coordinate relative to the image's content box, as Chrome does.
+const IMAGE_BOX = "position:absolute;left:30px;top:40px;width:20px;height:20px;margin:0";
+
+async function clickAt(cdpSession: CDPSession, x: number, y: number): Promise<void> {
+  for (const type of ["mousePressed", "mouseReleased"] as const) {
+    await cdpSession.send("Input.dispatchMouseEvent", {
+      type,
+      x,
+      y,
+      button: "left",
+      clickCount: 1,
+    });
+  }
+}
+
+test("a click on an image submitter sends the coordinate it selected", async ({
+  page,
+  cdpSession,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><style>body{margin:0}</style>
+    <form method=GET action="${LANDING}"><input type=hidden name=q value=x>
+      <input type=image name=go alt=go style="${IMAGE_BOX};border:0;padding:0">
+    </form>`,
+  );
+  await clickAt(cdpSession, 35, 47);
+  const want = `${LANDING}?q=x&go.x=5&go.y=7`;
+  expect(await waitForUrl(() => page.evaluate("location.href") as Promise<string>, want)).toBe(
+    want,
+  );
+}, 60_000);
+
+// Chrome selects the click's offsetX/offsetY, which start at the padding box, inside the border.
+test("the selected coordinate starts at the image's padding box", async ({ page, cdpSession }) => {
+  await setContent(
+    page,
+    `<!doctype html><style>body{margin:0}</style>
+    <form method=GET action="${LANDING}">
+      <input type=image name=go alt=go style="${IMAGE_BOX};border:3px solid red;padding:2px">
+    </form>`,
+  );
+  await clickAt(cdpSession, 39, 51);
+  const want = `${LANDING}?go.x=6&go.y=8`;
+  expect(await waitForUrl(() => page.evaluate("location.href") as Promise<string>, want)).toBe(
+    want,
+  );
+}, 60_000);
+
+test("the selected coordinate is relative to the image on a scrolled page", async ({
+  page,
+  cdpSession,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><style>body{margin:0;height:3000px}</style>
+    <form method=GET action="${LANDING}">
+      <input type=image name=go alt=go
+        style="position:absolute;left:30px;top:1040px;width:20px;height:20px;border:0;padding:0">
+    </form>`,
+  );
+  await page.evaluate(() => scrollTo(0, 1000));
+  await clickAt(cdpSession, 35, 47);
+  const want = `${LANDING}?go.x=5&go.y=7`;
+  expect(await waitForUrl(() => page.evaluate("location.href") as Promise<string>, want)).toBe(
+    want,
+  );
+}, 60_000);
+
+test("an image keeps its selected coordinate until the next activation", async ({
+  page,
+  cdpSession,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><style>body{margin:0}</style>
+    <form id=f><input type=image name=go alt=go style="${IMAGE_BOX};border:0;padding:0"></form>
+    <script>document.getElementById("f").addEventListener("submit", (e) => e.preventDefault())</script>`,
+  );
+  await clickAt(cdpSession, 35, 47);
+  const entries = () =>
+    page.evaluate(() => {
+      const form = document.getElementById("f") as HTMLFormElement;
+      const image = form.querySelector("input") as HTMLInputElement;
+      return [...new FormData(form, image)].map((e) => e.join("=")).join("&");
+    });
+  expect(await entries()).toBe("go.x=5&go.y=7");
+  // click() has no pointer position, so it selects (0, 0).
+  await page.evaluate(() => document.querySelector("input")!.click());
+  expect(await entries()).toBe("go.x=0&go.y=0");
+}, 60_000);
+
+test("the selected coordinate maps through the image's scale", async ({ page, cdpSession }) => {
+  await setContent(
+    page,
+    `<!doctype html><style>body{margin:0}</style>
+    <form method=GET action="${LANDING}">
+      <input type=image name=go alt=go
+        style="${IMAGE_BOX};border:0;padding:0;transform:scale(2);transform-origin:0 0">
+    </form>`,
+  );
+  await clickAt(cdpSession, 40, 54);
+  const want = `${LANDING}?go.x=5&go.y=7`;
+  expect(await waitForUrl(() => page.evaluate("location.href") as Promise<string>, want)).toBe(
+    want,
+  );
+}, 60_000);
+
+// Chrome ignores the activation of a formless or disabled image button, and a type change drops
+// the coordinate with the image input type.
+test("a formless activation keeps the coordinate and a type change drops it", async ({
+  page,
+  cdpSession,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><style>body{margin:0}</style>
+    <form id=f><input type=image name=go alt=go id=img style="${IMAGE_BOX};border:0;padding:0"></form>
+    <script>document.getElementById("f").addEventListener("submit", (e) => e.preventDefault())</script>`,
+  );
+  await clickAt(cdpSession, 35, 47);
+  const entries = () =>
+    page.evaluate(() => {
+      const form = document.getElementById("f") as HTMLFormElement;
+      const image = document.getElementById("img") as HTMLInputElement;
+      return [...new FormData(form, image)].map((e) => e.join("=")).join("&");
+    });
+  expect(await entries()).toBe("go.x=5&go.y=7");
+  await page.evaluate(() => {
+    const image = document.getElementById("img") as HTMLInputElement;
+    document.body.appendChild(image);
+    image.click();
+    document.getElementById("f")!.appendChild(image);
+  });
+  expect(await entries()).toBe("go.x=5&go.y=7");
+  await page.evaluate(() => {
+    const image = document.getElementById("img") as HTMLInputElement;
+    image.type = "text";
+    image.type = "image";
+  });
+  expect(await entries()).toBe("go.x=0&go.y=0");
+}, 60_000);
+
+test("implicit submission through an image default button selects (0, 0)", async ({
+  page,
+  cdpSession,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><style>body{margin:0}</style>
+    <form method=GET action="${LANDING}"><input name=t id=t value=a>
+      <input type=image name=go alt=go style="${IMAGE_BOX};top:80px;border:0;padding:0">
+    </form>`,
+  );
+  await page.focus("#t");
+  await cdpSession.send("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key: "Enter",
+    code: "Enter",
+    windowsVirtualKeyCode: 13,
+    text: "\r",
+  });
+  await cdpSession.send("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "Enter",
+    code: "Enter",
+    windowsVirtualKeyCode: 13,
+  });
+  const want = `${LANDING}?t=a&go.x=0&go.y=0`;
   expect(await waitForUrl(() => page.evaluate("location.href") as Promise<string>, want)).toBe(
     want,
   );

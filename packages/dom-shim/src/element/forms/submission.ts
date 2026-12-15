@@ -14,6 +14,7 @@ import {
 } from "../../text-encoding.js";
 import { fileInputFiles, binaryString } from "../../file-input.js";
 import { inputTypeOf } from "./input-state.js";
+import { imageSelectedCoordinate } from "./image-coordinate.js";
 import { isDisabledInFormContext } from "./listed.js";
 import { selectedOptionsOf, isOptionEffectivelyDisabled } from "./select-options.js";
 import { Element, elementAttributes } from "../element.js";
@@ -284,12 +285,13 @@ function collectFormEntries(
     if (isDisabledInFormContext(el)) continue;
     // An image submitter contributes name.x and name.y at its selected coordinate, or bare x
     // and y with no name, and comes before the empty-name skip; HTML "Constructing the entry
-    // list". No click coordinate reaches this code, so both entries carry the initial 0.
+    // list".
     if (isHtmlTag(el, "input") && inputTypeOf(el) === "image") {
       if (el === submitter) {
         const prefix = typeof name === "string" && name ? name + "." : "";
-        entries.push([prefix + "x", "0"]);
-        entries.push([prefix + "y", "0"]);
+        const [x, y] = imageSelectedCoordinate(el);
+        entries.push([prefix + "x", String(x)]);
+        entries.push([prefix + "y", String(y)]);
       }
       continue;
     }
