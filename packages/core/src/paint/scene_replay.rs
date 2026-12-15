@@ -2253,7 +2253,7 @@ fn same_rgba_row(left: &[u8], right: &[u8]) -> bool {
             let d2 = v128_xor(load(a, 32), load(b, 32));
             let d3 = v128_xor(load(a, 48), load(b, 48));
             let diff = v128_or(v128_or(d0, d1), v128_or(d2, d3));
-            if u8x16_bitmask(diff) != 0 {
+            if v128_any_true(diff) {
                 return false;
             }
         }
