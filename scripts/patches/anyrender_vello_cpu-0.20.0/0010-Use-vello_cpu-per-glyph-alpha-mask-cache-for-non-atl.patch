@@ -5,14 +5,129 @@ Subject: [PATCH] Use vello_cpu per-glyph alpha-mask cache for non-atlas text
  fills
 
 ---
- src/scene.rs | 43 +++++++++++++++++++++++++++++--------------
- 1 file changed, 29 insertions(+), 14 deletions(-)
+ src/scene.rs | 191 ++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 174 insertions(+), 17 deletions(-)
 
 diff --git a/src/scene.rs b/src/scene.rs
-index 27c17b1..02a0bc1 100644
+index 27c17b1..f0f8e17 100644
 --- a/src/scene.rs
 +++ b/src/scene.rs
-@@ -504,20 +504,35 @@ impl PaintScene for VelloCpuScenePainter {
+@@ -17,6 +17,10 @@ const DEFAULT_TOLERANCE: f64 = 0.1;
+ /// Rasterized pattern tiles are evicted after going unused for this many frames.
+ const PATTERN_CACHE_FRAMES: u64 = 2;
+
++/// Caps on the rasterized pattern tile cache.
++const MAX_PATTERN_CACHE_BYTES: usize = 16 * 1024 * 1024;
++const MAX_PATTERN_CACHE_ENTRIES: usize = 64;
++
+ /// Whether a glyph run drawn with the given transforms can use Vello's glyph atlas cache.
+ ///
+ /// Vello only supports caching glyphs that are drawn upright with a uniform scale. It checks
+@@ -136,6 +140,8 @@ pub struct VelloCpuScenePainter {
+     /// Rasterized pattern tiles, by pattern id and pixel size, with the frame they were last
+     /// used in.
+     pattern_cache: HashMap<(u64, u16, u16), (Arc<Pixmap>, u64)>,
++    /// Total bytes of the pixmaps in `pattern_cache`.
++    pattern_cache_bytes: usize,
+     frame: u64,
+     layer_stack: Vec<LayerKind>,
+     glyph_caching: bool,
+@@ -152,6 +158,7 @@ impl VelloCpuScenePainter {
+             resources: vello_cpu::Resources::new(),
+             image_cache: ImageCache::new(config),
+             pattern_cache: HashMap::new(),
++            pattern_cache_bytes: 0,
+             frame: 0,
+             layer_stack: Vec::new(),
+             glyph_caching: false,
+@@ -280,10 +287,59 @@ impl VelloCpuScenePainter {
+             scale * Affine::translate(-tile.origin().to_vec2()),
+         );
+         let pixmap = Arc::new(painter.finish());
+-        self.pattern_cache.insert(key, (pixmap.clone(), self.frame));
++        self.cache_pattern(key, pixmap.clone());
+         Some((pixmap, pixel_transform))
+     }
+
++    /// Insert a rasterized pattern tile, evicting least recently used entries until it fits.
++    /// A tile larger than the whole cache budget is returned to the caller but not cached.
++    fn cache_pattern(&mut self, key: (u64, u16, u16), pixmap: Arc<Pixmap>) {
++        let bytes = pixmap.data_as_u8_slice().len();
++        if bytes > MAX_PATTERN_CACHE_BYTES {
++            return;
++        }
++        while self.pattern_cache.len() >= MAX_PATTERN_CACHE_ENTRIES
++            || self.pattern_cache_bytes + bytes > MAX_PATTERN_CACHE_BYTES
++        {
++            if !self.evict_oldest_pattern() {
++                break;
++            }
++        }
++        if self.pattern_cache.len() < MAX_PATTERN_CACHE_ENTRIES
++            && self.pattern_cache_bytes + bytes <= MAX_PATTERN_CACHE_BYTES
++        {
++            self.pattern_cache.insert(key, (pixmap, self.frame));
++            self.pattern_cache_bytes += bytes;
++        }
++    }
++
++    /// Evict the least recently used pattern tile. Returns false when the cache is empty.
++    fn evict_oldest_pattern(&mut self) -> bool {
++        let Some(key) = self
++            .pattern_cache
++            .iter()
++            .min_by_key(|(_, (_, used))| *used)
++            .map(|(key, _)| *key)
++        else {
++            return false;
++        };
++        if let Some((pixmap, _)) = self.pattern_cache.remove(&key) {
++            self.pattern_cache_bytes -= pixmap.data_as_u8_slice().len();
++        }
++        true
++    }
++
++    /// Evict least recently used pattern tiles until the cache fits its caps.
++    fn trim_pattern_cache(&mut self) {
++        while self.pattern_cache.len() > MAX_PATTERN_CACHE_ENTRIES
++            || self.pattern_cache_bytes > MAX_PATTERN_CACHE_BYTES
++        {
++            if !self.evict_oldest_pattern() {
++                break;
++            }
++        }
++    }
++
+     /// Advance the image and pattern caches' frame counter and evict stale entries.
+     ///
+     /// Should be called once per frame, after rendering.
+@@ -291,14 +347,23 @@ impl VelloCpuScenePainter {
+         self.image_cache.maintain();
+         self.frame += 1;
+         let frame = self.frame;
+-        self.pattern_cache
+-            .retain(|_, (_, used)| frame - *used <= PATTERN_CACHE_FRAMES);
++        let mut bytes = self.pattern_cache_bytes;
++        self.pattern_cache.retain(|_, (pixmap, used)| {
++            let keep = frame - *used <= PATTERN_CACHE_FRAMES;
++            if !keep {
++                bytes -= pixmap.data_as_u8_slice().len();
++            }
++            keep
++        });
++        self.pattern_cache_bytes = bytes;
++        self.trim_pattern_cache();
+     }
+
+     /// Drop all cached image conversions.
+     pub fn clear_image_cache(&mut self) {
+         self.image_cache.clear();
+         self.pattern_cache.clear();
++        self.pattern_cache_bytes = 0;
+     }
+
+     pub fn finish(mut self) -> Pixmap {
+@@ -504,20 +569,35 @@ impl PaintScene for VelloCpuScenePainter {
          match style {
              StyleRef::Fill(fill) => {
                  self.render_ctx.set_fill_rule(fill);
@@ -62,3 +177,84 @@ index 27c17b1..02a0bc1 100644
              }
              StyleRef::Stroke(stroke) => {
                  self.render_ctx.set_stroke(stroke.clone());
+@@ -1077,3 +1157,80 @@ mod box_shadow_tests {
+ fn aliasing_threshold(anti_aliasing: AntiAliasing) -> Option<u8> {
+     (!anti_aliasing.is_enabled()).then_some(127)
+ }
++
++#[cfg(test)]
++mod pattern_cache_tests {
++    use super::*;
++    use anyrender::{AntiAliasing, PaintScene, Pattern, Scene};
++    use peniko::color::palette::css::RED;
++
++    fn pattern(size: f64) -> Pattern {
++        let mut scene = Scene::new();
++        scene.fill(
++            Fill::NonZero,
++            Affine::IDENTITY,
++            RED,
++            None,
++            &Rect::new(0.0, 0.0, size, size),
++            AntiAliasing::Enabled,
++        );
++        Pattern::new(scene, Rect::new(0.0, 0.0, size, size))
++    }
++
++    #[test]
++    fn pattern_cache_evicts_to_entry_cap() {
++        let mut painter = VelloCpuScenePainter::new(64, 64);
++        for frame in 0..MAX_PATTERN_CACHE_ENTRIES + 6 {
++            painter.frame = frame as u64;
++            let pattern = pattern(8.0);
++            assert!(painter.pattern_pixmap(&pattern, Affine::IDENTITY).is_some());
++            assert!(painter.pattern_cache.len() <= MAX_PATTERN_CACHE_ENTRIES);
++            assert!(painter.pattern_cache_bytes <= MAX_PATTERN_CACHE_BYTES);
++        }
++        assert_eq!(painter.pattern_cache.len(), MAX_PATTERN_CACHE_ENTRIES);
++    }
++
++    #[test]
++    fn pattern_cache_evicts_to_byte_cap() {
++        let mut painter = VelloCpuScenePainter::new(64, 64);
++        let per_pattern = 512 * 512 * 4;
++        let expected_entries =
++            (MAX_PATTERN_CACHE_BYTES / per_pattern).min(MAX_PATTERN_CACHE_ENTRIES);
++        for frame in 0..expected_entries + 4 {
++            painter.frame = frame as u64;
++            painter.cache_pattern((frame as u64, 512, 512), Arc::new(Pixmap::new(512, 512)));
++            assert!(painter.pattern_cache.len() <= MAX_PATTERN_CACHE_ENTRIES);
++            assert!(painter.pattern_cache_bytes <= MAX_PATTERN_CACHE_BYTES);
++        }
++        assert_eq!(painter.pattern_cache.len(), expected_entries);
++        assert_eq!(painter.pattern_cache_bytes, expected_entries * per_pattern);
++    }
++
++    #[test]
++    fn pattern_cache_ages_out_and_clear_resets_bytes() {
++        let mut painter = VelloCpuScenePainter::new(64, 64);
++        let pattern = pattern(8.0);
++        painter.pattern_pixmap(&pattern, Affine::IDENTITY).unwrap();
++        assert!(painter.pattern_cache_bytes > 0);
++        painter.clear_image_cache();
++        assert_eq!(painter.pattern_cache_bytes, 0);
++        assert!(painter.pattern_cache.is_empty());
++
++        painter.pattern_pixmap(&pattern, Affine::IDENTITY).unwrap();
++        for _ in 0..=PATTERN_CACHE_FRAMES {
++            painter.maintain();
++        }
++        assert!(painter.pattern_cache.is_empty());
++        assert_eq!(painter.pattern_cache_bytes, 0);
++    }
++
++    #[test]
++    fn oversized_pattern_is_not_cached() {
++        let mut painter = VelloCpuScenePainter::new(64, 64);
++        let pixmap = Arc::new(Pixmap::new(2049, 2049));
++        assert!(pixmap.data_as_u8_slice().len() > MAX_PATTERN_CACHE_BYTES);
++        painter.cache_pattern((0, 2049, 2049), pixmap);
++        assert!(painter.pattern_cache.is_empty());
++        assert_eq!(painter.pattern_cache_bytes, 0);
++    }
++}
