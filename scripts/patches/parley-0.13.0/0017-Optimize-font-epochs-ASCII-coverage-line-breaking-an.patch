@@ -1,18 +1,14 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: bpereira <bpereira@cloudflare.com>
-Date: Fri, 11 Dec 2026 10:23:19 +0000
+From: kitesurf-vendor <vendor@kitesurf.invalid>
+Date: Sat, 1 Jan 2000 00:00:00 +0000
 Subject: [PATCH] Optimize font epochs, ASCII coverage, line breaking, and
- style metrics
+ fallback shaping
 
-Add per-resolve font-epoch family/first-font and ASCII-coverage caches,
-deduplicate style-metrics queries without cloning unused font features,
-add collapsed-ASCII trim fast paths in TreeStyleBuilder::push_text, wire
-set_skip_word_boundaries for non-editable layout, and add 1:1 cluster fast
-loops to line breaking, break summaries, and intrinsic width measurement.
+Squash iterative parley fixes into one patch.
 ---
  src/analysis.rs                  |    2 +
  src/builder.rs                   |   66 +-
- src/context.rs                   |  591 +++++++-
+ src/context.rs                   |  627 ++++++++-
  src/layout/alignment.rs          |   11 +
  src/layout/data.rs               |  123 +-
  src/layout/line_break.rs         |   74 +-
@@ -25,7 +21,7 @@ loops to line breaking, break summaries, and intrinsic width measurement.
  src/resolve/mod.rs               |   50 +-
  src/resolve/tree.rs              |   70 +-
  src/shape/mod.rs                 |  609 ++++++--
- 15 files changed, 3550 insertions(+), 368 deletions(-)
+ 15 files changed, 3585 insertions(+), 369 deletions(-)
 
 diff --git a/src/analysis.rs b/src/analysis.rs
 index 791504d..acbf580 100644
@@ -57,7 +53,7 @@ index a0beb2e..2081459 100644
      dictionary_provider: Option<&'a dyn DictionaryProvider>,
 +    skip_word_boundaries: bool,
  }
-
+ 
  impl BuilderOptions<'_> {
 @@ -40,6 +41,7 @@ impl BuilderOptions<'_> {
              base_direction: BaseDirection::Auto,
@@ -70,7 +66,7 @@ index a0beb2e..2081459 100644
 @@ -428,6 +430,11 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
          self.options.dictionary_provider = provider;
      }
-
+ 
 +    /// Skip UAX #29 word-boundary segmentation when only layout and line breaking are needed.
 +    pub fn set_skip_word_boundaries(&mut self, skip: bool) {
 +        self.options.skip_word_boundaries = skip;
@@ -86,11 +82,11 @@ index a0beb2e..2081459 100644
 +        options.skip_word_boundaries,
          &data_sources,
      );
-
+ 
 @@ -535,37 +543,50 @@ fn build_into_layout<B: Brush>(
      layout.data.base_level = lcx.analysis.paragraph_level();
      layout.data.text_len = text.len();
-
+ 
 +    let char_count_total = lcx.analysis.char_info().len();
      lcx.char_style_indices.clear();
 -    lcx.char_style_indices
@@ -120,14 +116,14 @@ index a0beb2e..2081459 100644
 +            char_index += char_count;
          }
      }
-
+ 
      // Copy the visual styles into the layout
 +    layout.data.styles.reserve_exact(lcx.style_table.len());
      layout
          .data
          .styles
          .extend(lcx.style_table.iter().map(|s| s.as_layout_style()));
-
+ 
 -    {
 -        super::shape::shape_text(
 -            &lcx.rcx,
@@ -156,7 +152,7 @@ index a0beb2e..2081459 100644
 +        &mut lcx.ascii_coverage_cache,
 +        &mut lcx.epoch_first_font_cache,
 +    );
-
+ 
      // After shaping, so that the metrics of fonts used for shaping can be reused.
      crate::layout::style_metrics::resolve_style_metrics(
 @@ -573,6 +594,9 @@ fn build_into_layout<B: Brush>(
@@ -170,34 +166,37 @@ index a0beb2e..2081459 100644
          options.quantize,
          &mut layout.data.style_metrics,
 diff --git a/src/context.rs b/src/context.rs
-index 23fe8de..6d43e82 100644
+index 23fe8de..e30049e 100644
 --- a/src/context.rs
 +++ b/src/context.rs
-@@ -5,9 +5,12 @@
-
+@@ -5,21 +5,225 @@
+ 
  use core::ops::Range;
-
+ 
 -use alloc::{vec, vec::Vec};
 +use alloc::{sync::Arc, vec, vec::Vec};
-
+ 
 -use parley_engine::{Analysis, Analyzer, InlineObject, LineBreakConfig, Shaper};
 +use parley_engine::{
-+    Analysis, Analyzer, AsciiFastFont, EXTRA_COMMON_CHARS, FontInstance, FontMetrics,
-+    InlineObject, LineBreakConfig, Shaper, extra_common_char_index,
++    Analysis, Analyzer, AsciiFastFont, EXTRA_COMMON_CHARS, EXTRA_COMMON_EMOJI_MASK, FontInstance,
++    FontMetrics, InlineObject, LineBreakConfig, Shaper, extra_common_char_index,
 +};
-
+ 
  use super::FontContext;
  use super::builder::{BuilderOptions, RangedBuilder, StyleRunBuilder};
-@@ -17,9 +20,204 @@ use super::style::{Brush, FontFeature, TextStyle};
-
+ use super::resolve::tree::TreeStyleBuilder;
+ use super::resolve::{RangedStyleBuilder, ResolveContext, ResolvedStyle, StyleRun};
+-use super::style::{Brush, FontFeature, TextStyle};
++use super::style::{Brush, FontFeature, FontVariation, TextStyle};
+ 
  use crate::builder::TreeBuilder;
  use crate::inline_box::LayoutInlineBox;
 +use crate::layout::style_metrics::StyleMetrics;
 +use crate::util::nearly_eq;
-
+ 
 +use fontique::{FamilyId, Language};
  use smallvec::SmallVec;
-
+ 
 +/// Pre-resolved font, metrics, and wrapping flags for streaming ASCII break-summary layout.
 +#[derive(Clone, Debug)]
 +pub struct ResolvedAsciiStyle {
@@ -223,6 +222,10 @@ index 23fe8de..6d43e82 100644
 +    pub(crate) fallbacks_resolved: bool,
 +    /// Primary font blob id and collection index, identifying the deferred fallback scan's inputs.
 +    pub(crate) primary_font_id: (u64, u32),
++    /// Font synthesis flags (`embolden`/`skew`) so synthetic styles do not merge across runs.
++    pub(crate) font_synthesis: fontique::Synthesis,
++    /// Resolved sorted variation settings so different variation lists split runs like full layout.
++    pub(crate) font_variations: SmallVec<[FontVariation; 2]>,
 +    /// Pre-scaled horizontal advance of glyph ID 0 (`.notdef`) in the primary font.
 +    pub notdef_advance: f32,
 +    /// Scaled font size in layout units.
@@ -330,7 +333,9 @@ index 23fe8de..6d43e82 100644
 +    /// and `fallbacks_resolved` are not compared either, so the first span supplies both.
 +    #[inline(always)]
 +    pub fn same_shaping_run(&self, other: &Self) -> bool {
-+        Arc::ptr_eq(&self.fast, &other.fast)
++        self.primary_font_id == other.primary_font_id
++            && self.font_synthesis == other.font_synthesis
++            && self.font_variations == other.font_variations
 +            && self.font_size.to_bits() == other.font_size.to_bits()
 +            && self.lang_hash == other.lang_hash
 +            && nearly_eq(self.letter_spacing, other.letter_spacing)
@@ -393,7 +398,7 @@ index 23fe8de..6d43e82 100644
  /// Shared scratch space used when constructing text layouts.
  ///
  /// This type is designed to be a global resource with only one per-application (or per-thread).
-@@ -46,6 +244,14 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
+@@ -46,6 +250,14 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
      /// Style index for each character, parallel to [`Analysis::char_info`].
      pub(crate) char_style_indices: Vec<u16>,
      pub(crate) scx: Shaper,
@@ -406,9 +411,9 @@ index 23fe8de..6d43e82 100644
 +    /// `rcx.in_font_epoch()` and cleared when the epoch ends or scratch is released.
 +    pub(crate) epoch_fallback_extra_cache: Vec<EpochFallbackExtraEntry>,
  }
-
+ 
  impl<B: Brush> LayoutContext<B> {
-@@ -65,6 +271,24 @@ impl<B: Brush> LayoutContext<B> {
+@@ -65,6 +277,24 @@ impl<B: Brush> LayoutContext<B> {
              tree_style_builder: TreeStyleBuilder::default(),
              char_style_indices: vec![],
              scx: Shaper::default(),
@@ -432,8 +437,8 @@ index 23fe8de..6d43e82 100644
 +            self.epoch_fallback_extra_cache.shrink_to_fit();
          }
      }
-
-@@ -85,6 +309,369 @@ impl<B: Brush> LayoutContext<B> {
+ 
+@@ -85,6 +315,397 @@ impl<B: Brush> LayoutContext<B> {
          self.tree_style_builder = TreeStyleBuilder::default();
          self.char_style_indices = Vec::new();
          self.scx.release_scratch();
@@ -537,6 +542,11 @@ index 23fe8de..6d43e82 100644
 +        let (fast, font_metrics): (Arc<AsciiFastFont>, FontMetrics) =
 +            self.scx
 +                .ascii_fast_font(&font, resolved.font_size, variations)?;
++        // Nonzero `letter-spacing` disables only optional (`liga`/`clig`) ligatures; fonts with
++        // required (`rlig`/`calt`/`rclt`) ASCII ligatures must fall back to HarfBuzz.
++        if resolved.letter_spacing != 0.0 && fast.has_ligatures() && !fast.ligatures_all_optional {
++            return None;
++        }
 +        // `parley_engine::Itemizer` resolves every `Script::Common` character in an
 +        // ASCII + `EXTRA_COMMON_CHARS` paragraph to `Script::Latin`, so `latn` tables
 +        // always govern shaping here (no `DFLT`/`supports_common` requirement).
@@ -605,6 +615,8 @@ index 23fe8de..6d43e82 100644
 +            notdef_advance,
 +            fallbacks_resolved,
 +            primary_font_id,
++            font_synthesis: font.synthesis,
++            font_variations: SmallVec::from_slice(variations),
 +            font_size: resolved.font_size,
 +            pixel: scale,
 +            ascent: style_metrics.ascent,
@@ -686,48 +698,69 @@ index 23fe8de..6d43e82 100644
 +        let (rem_unmapped, hits) = if let Some(cached) = cached {
 +            cached
 +        } else {
-+            let mut rem_unmapped = extra_unmapped_mask;
 +            let mut hits: SmallVec<[(u128, FontInstance); 4]> = SmallVec::new();
-+            let mut query = font_ctx.collection.query(&mut font_ctx.source_cache);
-+            query.set_fallbacks(fontique::FallbackKey::new(
-+                fontique::Script::from_bytes(*b"Latn"),
-+                locale.as_ref(),
-+            ));
-+            query.set_families(families.iter().copied().map(QueryFamily::Id));
-+            query.set_attributes(attrs);
-+            query.matches_with(|qf| {
-+                let mut hit_bits = 0u128;
-+                if let Some(cm) = qf.charmap() {
-+                    let mut rem = rem_unmapped;
-+                    while rem != 0 {
-+                        let bit = rem.trailing_zeros() as usize;
-+                        rem &= rem - 1;
-+                        if cm.map(EXTRA_COMMON_CHARS[bit]).is_some_and(|g| g != 0) {
-+                            hit_bits |= 1u128 << bit;
++            let mut scan_mask = |mut rem: u128, include_emoji_generic: bool| -> u128 {
++                if rem == 0 {
++                    return 0;
++                }
++                let mut query = font_ctx.collection.query(&mut font_ctx.source_cache);
++                query.set_fallbacks(fontique::FallbackKey::new(
++                    fontique::Script::from_bytes(*b"Latn"),
++                    locale.as_ref(),
++                ));
++                if include_emoji_generic {
++                    query.set_families(
++                        families
++                            .iter()
++                            .copied()
++                            .map(QueryFamily::Id)
++                            .chain(core::iter::once(QueryFamily::Generic(
++                                fontique::GenericFamily::Emoji,
++                            ))),
++                    );
++                } else {
++                    query.set_families(families.iter().copied().map(QueryFamily::Id));
++                }
++                query.set_attributes(attrs);
++                query.matches_with(|qf| {
++                    let mut hit_bits = 0u128;
++                    if let Some(cm) = qf.charmap() {
++                        let mut bits = rem;
++                        while bits != 0 {
++                            let bit = bits.trailing_zeros() as usize;
++                            bits &= bits - 1;
++                            if cm.map(EXTRA_COMMON_CHARS[bit]).is_some_and(|g| g != 0) {
++                                hit_bits |= 1u128 << bit;
++                            }
 +                        }
 +                    }
-+                }
-+                if hit_bits != 0 {
-+                    // A later font matched these codepoints, so they are no longer `.notdef`.
-+                    rem_unmapped &= !hit_bits;
-+                    hits.push((
-+                        hit_bits,
-+                        FontInstance {
-+                            font: FontData {
-+                                data: qf.blob.clone(),
-+                                index: qf.index,
++                    if hit_bits != 0 {
++                        // A later font matched these codepoints, so they are no longer `.notdef`.
++                        rem &= !hit_bits;
++                        hits.push((
++                            hit_bits,
++                            FontInstance {
++                                font: FontData {
++                                    data: qf.blob.clone(),
++                                    index: qf.index,
++                                },
++                                synthesis: qf.synthesis,
 +                            },
-+                            synthesis: qf.synthesis,
-+                        },
-+                    ));
-+                }
-+                if rem_unmapped == 0 {
-+                    fontique::QueryStatus::Stop
-+                } else {
-+                    fontique::QueryStatus::Continue
-+                }
-+            });
-+            drop(query);
++                        ));
++                    }
++                    if rem == 0 {
++                        fontique::QueryStatus::Stop
++                    } else {
++                        fontique::QueryStatus::Continue
++                    }
++                });
++                rem
++            };
++            // Emoji-presentation codepoints use `GenericFamily::Emoji` before script fallbacks,
++            // matching `FontSelector::sync_query`.
++            let rem_non_emoji = scan_mask(extra_unmapped_mask & !EXTRA_COMMON_EMOJI_MASK, false);
++            let rem_emoji = scan_mask(extra_unmapped_mask & EXTRA_COMMON_EMOJI_MASK, true);
++            let rem_unmapped = rem_non_emoji | rem_emoji;
 +            if self.rcx.in_font_epoch()
 +                && self.epoch_fallback_extra_cache.len() < MAX_EPOCH_FALLBACK_EXTRA_ENTRIES
 +            {
@@ -801,7 +834,7 @@ index 23fe8de..6d43e82 100644
 +        };
 +        resolved_ascii.notdef_extra_mask = notdef_extra_mask;
      }
-
+ 
      fn resolve_style_set(
 diff --git a/src/layout/alignment.rs b/src/layout/alignment.rs
 index e4fafee..c9df9cc 100644
@@ -813,7 +846,7 @@ index e4fafee..c9df9cc 100644
      let options = layout.alignment_options;
 +    let was_unaligned = layout.alignment.is_none();
      layout.alignment = Some(alignment);
-
+ 
      let is_rtl = layout.base_level.is_rtl();
 +    // Freshly broken LTR lines with zero indent already start at offset 0.0 and
 +    // zero justification, so Start/Left alignment with no last-line override is a no-op.
@@ -825,7 +858,7 @@ index e4fafee..c9df9cc 100644
 +    {
 +        return;
 +    }
-
+ 
      // Apply alignment to line items
      for line in &mut layout.lines {
 diff --git a/src/layout/data.rs b/src/layout/data.rs
@@ -843,7 +876,7 @@ index 8489181..e2814f7 100644
 @@ -503,39 +504,44 @@ impl<B: Brush> LayoutData<B> {
              self.quantize,
          );
-
+ 
 -        // The run's box metrics, if it's uniform across all the styles within the run. A run's box
 -        // can change mid-run if the line height changes.
 -        let run_box = {
@@ -889,7 +922,7 @@ index 8489181..e2814f7 100644
 +        } else {
 +            None
          };
-
+ 
          // An atom has mixed styles iff a style changes at one of its characters other than its
          // first.
 -        let has_mixed_style_atoms = {
@@ -910,7 +943,7 @@ index 8489181..e2814f7 100644
 +                            .is_some_and(|atom| atom.char_range().start != char_idx as u32)
 +                })
          };
-
+ 
          let font = &self.shaped_text.fonts()[shaped_run.font_index];
 @@ -547,10 +553,11 @@ impl<B: Brush> LayoutData<B> {
          // Only runs whose source text actually contains a tab ever read
@@ -931,7 +964,7 @@ index 8489181..e2814f7 100644
 @@ -601,7 +608,13 @@ impl<B: Brush> LayoutData<B> {
              space_advance,
          };
-
+ 
 +        if self.runs.is_empty() {
 +            self.runs.reserve_exact(1);
 +        }
@@ -945,7 +978,7 @@ index 8489181..e2814f7 100644
 @@ -869,6 +882,51 @@ impl ContentWidthsMeasurer {
          // The cluster index at which nothing has been placed on the current line yet, if any.
          let mut empty_at = if self.line_has_content { usize::MAX } else { 0 };
-
+ 
 +        let single_style = (styles.len() == 1).then(|| &styles[0]);
 +        if !SPACED
 +            && tab_space_advance.is_none()
@@ -1010,14 +1043,14 @@ index 704361a..b4b12ab 100644
 +++ b/src/layout/line_break.rs
 @@ -6,7 +6,10 @@
  use alloc::vec::Vec;
-
+ 
  mod summary;
 -pub use summary::{BreakSummary, SummaryInFlowBox, SummaryLine, SummaryLines};
 +pub use summary::{
 +    AsciiSummaryScratch, AsciiSummarySpan, BreakSummary, SummaryInFlowBox, SummaryLine,
 +    SummaryLines,
 +};
-
+ 
  #[cfg(feature = "libm")]
  #[allow(unused_imports)]
 @@ -20,7 +23,7 @@ use crate::layout::style_metrics::{BoxMetrics, StyleMetrics, inline_box_placemen
@@ -1030,15 +1063,15 @@ index 704361a..b4b12ab 100644
  use crate::style::Brush;
  use crate::{
 @@ -29,6 +32,7 @@ use crate::{
-
+ 
  use core::ops::Range;
  use parley_engine::Atom;
 +use parley_engine::ShapedSlice;
  use parley_engine::shape::{Character, Whitespace};
  use smallvec::SmallVec;
-
+ 
 @@ -534,7 +538,8 @@ impl LineBoxMetrics {
-
+ 
      /// The part of [`Self::add_text`] for atoms whose boxes may not be on the line yet.
      ///
 -    /// Note we mark this `inline(never)`, to keep the common case fast.
@@ -1048,7 +1081,7 @@ index 704361a..b4b12ab 100644
      fn add_text_boxes<B: Brush>(
          &mut self,
 @@ -947,6 +952,7 @@ impl BreakerState {
-
+ 
      /// Store the current iteration state so that we can revert to it if we later want to take
      /// an *emergency* line breaking opportunity at this point.
 +    #[inline(never)]
@@ -1058,7 +1091,7 @@ index 704361a..b4b12ab 100644
 @@ -974,6 +980,28 @@ impl BreakerState {
              && self.line.box_metrics.line_height() > self.line_max_height;
      }
-
+ 
 +    /// Account for a run that is a single inline object taller than the maximum line height.
 +    ///
 +    /// Outlined and cold: it only applies when a maximum line height is set.
@@ -1086,7 +1119,7 @@ index 704361a..b4b12ab 100644
      pub fn layout_max_advance(&self) -> f32 {
 @@ -1091,6 +1119,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
      }
-
+ 
      /// Reset state when a line has been committed
 +    #[inline(never)]
      fn start_new_line(
@@ -1095,7 +1128,7 @@ index 704361a..b4b12ab 100644
 @@ -1149,7 +1178,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
          }
      }
-
+ 
 -    #[inline(always)]
 +    #[cold]
 +    #[inline(never)]
@@ -1124,7 +1157,7 @@ index 704361a..b4b12ab 100644
 +                            &mut line_height,
 +                        );
                      }
-
+ 
                      // Iterate over the remaining atoms in the Run
 @@ -1397,7 +1420,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                              // Case: the atom fits once its hanging whitespace is excluded.
@@ -1138,15 +1171,15 @@ index 704361a..b4b12ab 100644
 @@ -1623,6 +1646,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
          }
      }
-
+ 
 +    #[inline(never)]
      fn finish_line(&mut self, line_idx: usize, line_height: f32, invisible: bool) -> f32 {
          let line = &mut self.lines.lines[line_idx];
-
+ 
 @@ -1958,7 +1982,23 @@ impl<B: Brush> Drop for BreakLines<'_, B> {
      }
  }
-
+ 
 +/// Outlined call to `atom_hanging_advance` for the overflow path of `break_next`.
 +///
 +/// Cold and out of line: it runs at most once per line, never per fitting atom.
@@ -1174,13 +1207,13 @@ index bc0736b..44a3f49 100644
 @@ -24,15 +24,22 @@
  use alloc::boxed::Box;
  use alloc::vec::Vec;
-
+ 
 -use parley_engine::{Atom, ShapedSlice, shape::Whitespace};
 +use parley_engine::{
 +    AsciiFastFont, AsciiLineBreakState, Atom, ShapedSlice, fill_ascii_soft_wraps, shape::Whitespace,
 +};
 +use smallvec::SmallVec;
-
+ 
  use super::{Extents, FIT_SLACK, LineBoxMetrics, SubtreeHistory, inline_object_box_index};
  use crate::layout::spacing::{EffectiveSpacing, Justification};
  use crate::layout::style_metrics::inline_box_placement;
@@ -1194,7 +1227,7 @@ index bc0736b..44a3f49 100644
 +    BaselineShift, ContentWidths, InlineBoxKind, OverflowWrap, ResolvedAsciiStyle, Style,
 +    TextWrapMode, WhiteSpaceCollapse,
 +};
-
+ 
  // Segment flags, one byte per segment.
  /// The segment's first atom is a soft wrap opportunity.
 @@ -151,7 +158,8 @@ pub struct SummaryInFlowBox {
@@ -1208,7 +1241,7 @@ index bc0736b..44a3f49 100644
      inflow_boxes: Vec<SummaryInFlowBox>,
  }
 @@ -226,9 +234,7 @@ struct UnitKind {
-
+ 
  impl UnitKind {
      fn same(self, other: Self) -> bool {
 -        self.extents.over.to_bits() == other.extents.over.to_bits()
@@ -1217,11 +1250,11 @@ index bc0736b..44a3f49 100644
 +        same_extents(self.extents, other.extents) && self.flags == other.flags
      }
  }
-
+ 
 @@ -244,12 +250,50 @@ struct OpenSegment {
      has_content: bool,
  }
-
+ 
 +impl OpenSegment {
 +    /// Add an atom's advance and hanging advance to the segment.
 +    #[inline(always)]
@@ -1280,7 +1313,7 @@ index bc0736b..44a3f49 100644
 +            .is_none_or(|style| style.text_wrap_mode == TextWrapMode::Wrap);
 +        self.encode_raw(first_wraps, data.quantize, trailing)
      }
-
+ 
      /// Reject a layout whose breaking depends on anything the summary does not keep.
 @@ -442,10 +490,7 @@ impl Builder {
                  )?;
@@ -1297,7 +1330,7 @@ index bc0736b..44a3f49 100644
 @@ -459,21 +504,36 @@ impl Builder {
          Some(())
      }
-
+ 
 +    /// Store the open segment, if it has any atoms, and check the segment count is summarizable.
 +    fn finish_segments(&mut self) -> Option<()> {
 +        self.close_segment()?;
@@ -1334,7 +1367,7 @@ index bc0736b..44a3f49 100644
 -        Some(())
 +        last_atom.map_or(Some(0), |at| u32::try_from(at + 1).ok())
      }
-
+ 
      fn push_run<B: Brush>(
 @@ -487,15 +547,74 @@ impl Builder {
          if run.has_mixed_style_atoms {
@@ -1438,7 +1471,7 @@ index bc0736b..44a3f49 100644
          if !all_hang && hanging != 0. {
              return None;
          }
-
+ 
 -        let inflow_box = if atom.is_inline_object() {
 +        let is_inline_object = atom.is_inline_object();
 +        let inflow_box = if is_inline_object {
@@ -1448,7 +1481,7 @@ index bc0736b..44a3f49 100644
 @@ -532,7 +660,11 @@ impl Builder {
              None
          };
-
+ 
 -        let new_kind = self.start_unit(data, run, first.style_index, atom)?;
 +        let new_kind = if !is_inline_object && self.run_style == Some(first.style_index) {
 +            None
@@ -1468,12 +1501,12 @@ index bc0736b..44a3f49 100644
 -                .push((u32::try_from(self.advances.len()).ok()?, index));
 +            self.push_pending_kind(kind)?;
          }
-
+ 
          if let Some((slot, box_index)) = inflow_box {
 @@ -558,30 +687,13 @@ impl Builder {
              self.record_inflow_box(data, run, atom, slot, box_index)?;
          }
-
+ 
 -        let segment = &mut self.segment;
 -        if !segment.has_content && first.flags.is_soft_wrap_opportunity() {
 -            segment.flags |= SOFT_WRAP;
@@ -1528,7 +1561,7 @@ index bc0736b..44a3f49 100644
                      self.aligned.push(aligned);
 @@ -680,6 +791,8 @@ impl Builder {
      }
-
+ 
      /// The index of `kind` in the kind table, adding it if new.
 +    #[cold]
 +    #[inline(never)]
@@ -1537,7 +1570,7 @@ index bc0736b..44a3f49 100644
              Some(index) => index,
 @@ -721,16 +834,17 @@ impl Builder {
      }
-
+ 
      /// Serialize the collected tables into the summary's words.
 -    fn encode<B: Brush>(&self, data: &LayoutData<B>, trailing: Option<u8>) -> Option<BreakSummary> {
 +    fn encode_raw(
@@ -1563,7 +1596,7 @@ index bc0736b..44a3f49 100644
 @@ -857,8 +971,22 @@ impl Builder {
          Some(())
      }
-
+ 
 +    /// Start a unit of `new_kind` at the current segment count. Runs once per kind change, so
 +    /// it stays out of the hot per-byte loops.
 +    #[cold]
@@ -1586,7 +1619,7 @@ index bc0736b..44a3f49 100644
 @@ -936,7 +1064,1574 @@ struct LineBox {
      block_max_coord: f32,
  }
-
+ 
 +/// Reusable scratch buffers for [`BreakSummary::from_ascii_spans`].
 +#[derive(Default)]
 +pub struct AsciiSummaryScratch {
@@ -3161,7 +3194,7 @@ index bc0736b..44a3f49 100644
 @@ -1052,23 +2747,29 @@ impl BreakSummary {
          self.kind_at(sections, kind)
      }
-
+ 
 +    /// The hanging atoms in hang slot `slot`, as (advance, hanging advance).
 +    fn hang_at(&self, sections: Sections, slot: usize) -> (f32, f32) {
 +        let index = sections.hangs + 2 * slot;
@@ -3185,7 +3218,7 @@ index bc0736b..44a3f49 100644
 +            slot => Some(self.hang_at(sections, slot - 1)),
          }
      }
-
+ 
      /// The unit of `segment`.
      fn unit_of(&self, sections: Sections, segment: usize) -> usize {
 -        let units = &self.words[sections.units..sections.units + sections.unit_count];
@@ -3516,7 +3549,7 @@ index bc0736b..44a3f49 100644
 +            indent_options,
 +        } = *p;
          let count = sections.segments;
-
+ 
 -        let mut lines: Vec<SummaryLine> = Vec::new();
 +        let mut lines: SmallVec<[SummaryLine; 4]> = SmallVec::new();
          // The first segment of each line, kept to find the lines of out-of-flow boxes.
@@ -3528,12 +3561,12 @@ index bc0736b..44a3f49 100644
 -        let mut height = 0_f64;
 -        let mut width = 0_f32;
 +        let mut cursor = LineCursor::new();
-
+ 
          // Where breaking has got to: the next segment, its unit, and whether the unit before it
          // wraps.
 @@ -1134,8 +3141,7 @@ impl BreakSummary {
          let mut subtrees: Vec<(u32, Extents)> = Vec::new();
-
+ 
          loop {
 -            let line_indent = self.line_indent(&lines, indent_amount, indent_options);
 -            let max = max_advance - line_indent;
@@ -3544,7 +3577,7 @@ index bc0736b..44a3f49 100644
 @@ -1217,32 +3223,21 @@ impl BreakSummary {
                  self.add_kind(sections, kind, &mut extents, &mut aligned);
              }
-
+ 
 -            let metrics = self.line_metrics(&aligned, &mut subtrees, extents, quantize, line_y);
 -            line_y += f64::from(metrics.line_height);
 -            height += f64::from(metrics.line_height);
@@ -3553,7 +3586,7 @@ index bc0736b..44a3f49 100644
 +                self.line_metrics(&aligned, &mut subtrees, extents, quantize, cursor.line_y);
              let hanging = self.line_hanging(sections, line_start, segment, reason, x, max)?;
 -            width = width.max(x + line_indent.max(0.) - hanging);
-
+ 
              let line_index = u32::try_from(lines.len()).ok()?;
              for &(box_idx, box_x) in &line_inflow {
                  let entry = self.inflow_box_at(sections, box_idx);
@@ -3564,7 +3597,7 @@ index bc0736b..44a3f49 100644
                      y: (metrics.baseline - entry.baseline_offset) - entry.ascent,
                  });
              }
-
+ 
 -            lines.push(SummaryLine {
 -                break_reason: reason,
 -                line_height: metrics.line_height,
@@ -3606,10 +3639,10 @@ index bc0736b..44a3f49 100644
 -        }
 +        Some(cursor.finish_with(lines, box_lines, inflow_boxes))
      }
-
+ 
      /// How far a fit decision may be from the exact one: the summary's and the breaker's sums of a
 @@ -1348,6 +3322,7 @@ impl BreakSummary {
-
+ 
      /// The advance of the whitespace hanging at the end of the line of segments
      /// `line_start..end`, up to rounding.
 +    #[inline(never)]
@@ -3619,7 +3652,7 @@ index bc0736b..44a3f49 100644
 @@ -1504,10 +3479,13 @@ fn unit_extents<B: Brush>(
      Some((metrics.root.line_box, aligned))
  }
-
+ 
 +/// Whether two extents hold the same values, compared by bits so a `NaN` matches itself.
 +fn same_extents(a: Extents, b: Extents) -> bool {
 +    a.over.to_bits() == b.over.to_bits() && a.under.to_bits() == b.under.to_bits()
@@ -3631,7 +3664,7 @@ index bc0736b..44a3f49 100644
 -        && a.1.under.to_bits() == b.1.under.to_bits()
 +    a.0 == b.0 && same_extents(a.1, b.1)
  }
-
+ 
  fn union(a: Extents, b: Extents) -> Extents {
 diff --git a/src/layout/mod.rs b/src/layout/mod.rs
 index 1abaf90..5b2bea1 100644
@@ -3660,7 +3693,7 @@ index 1292be8..5eceee3 100644
 +        }
          atom.advance() + self.gaps(atom).total()
      }
-
+ 
 diff --git a/src/layout/style_metrics.rs b/src/layout/style_metrics.rs
 index f522435..da36ae4 100644
 --- a/src/layout/style_metrics.rs
@@ -3671,7 +3704,7 @@ index f522435..da36ae4 100644
  use fontique::{Query, QueryFamily};
 -use parley_engine::{FontInstance, FontMetrics, ShapedText};
 +use parley_engine::{FontInstance, FontMetrics, ShapedText, Shaper};
-
+ 
  use crate::resolve::{ResolveContext, ResolvedStyle};
  use crate::style::Brush;
 @@ -112,23 +112,84 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
@@ -3688,7 +3721,7 @@ index f522435..da36ae4 100644
      out.clear();
 -    out.reserve(styles.len());
 +    out.reserve_exact(styles.len());
-
+ 
 -    let mut query = fcx.collection.query(&mut fcx.source_cache);
 +    #[inline]
 +    fn cached_primary_font<'a, B: Brush>(
@@ -3725,7 +3758,7 @@ index f522435..da36ae4 100644
 +
 +    let mut resolved_font_metrics: smallvec::SmallVec<[FontMetrics; 8]> =
 +        smallvec::SmallVec::with_capacity(styles.len());
-
+ 
      for (index, style) in styles.iter().enumerate() {
 -        let font_metrics = first_available_font(&mut query, rcx, style)
 -            .and_then(|font| {
@@ -3765,7 +3798,7 @@ index f522435..da36ae4 100644
 +                .unwrap_or_else(|| FontMetrics::fallback(style.font_size))
 +        };
 +        resolved_font_metrics.push(font_metrics);
-
+ 
          let line_height = style
              .line_height
 @@ -265,7 +326,7 @@ impl StyleMetrics {
@@ -3800,7 +3833,7 @@ index b29e09c..9e02462 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -160,7 +160,9 @@ pub use parley_engine::break_overrides::{
-
+ 
  pub use bidi::{BaseDirection, first_strong_direction};
  pub use builder::{RangedBuilder, StyleRunBuilder, TreeBuilder};
 -pub use context::LayoutContext;
@@ -3824,7 +3857,7 @@ index a1994cf..caf7fdc 100644
 +    /// lookups across paragraphs during a layout pass. Cleared when the epoch ends.
 +    epoch_name_cache: Vec<(Box<str>, Option<FamilyId>)>,
  }
-
+ 
  impl ResolveContext {
 +    #[inline]
 +    pub(crate) fn in_font_epoch(&self) -> bool {
@@ -3902,7 +3935,7 @@ index 89684bf..76b761c 100644
 @@ -33,6 +33,23 @@ fn is_segment_break(c: char) -> bool {
      matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
  }
-
+ 
 +/// True when `bytes` is printable ASCII (`0x20..=0x7E`) containing no consecutive spaces (`"  "`).
 +#[inline]
 +fn is_collapsed_printable_ascii(bytes: &[u8]) -> bool {
@@ -3974,7 +4007,7 @@ index 89684bf..76b761c 100644
 @@ -177,13 +235,14 @@ impl<B: Brush> TreeStyleBuilder<B> {
              return;
          }
-
+ 
 +        let tree_span_index = self.resolve_style_id(pending.span);
          let style_index = if pending.wrappable {
              self.resolve_wrappable_style_id(pending.span)
@@ -3986,7 +4019,7 @@ index 89684bf..76b761c 100644
 -        self.commit_styled_text(pending.span, style_index, space.as_str());
 +        self.commit_styled_text(tree_span_index, style_index, space.as_str());
      }
-
+ 
      /// The style table index of the span that text is currently being pushed into.
 @@ -194,17 +253,16 @@ impl<B: Brush> TreeStyleBuilder<B> {
      /// Appends already white space processed `text` to the buffer, attributed to `span`.
@@ -3995,7 +4028,7 @@ index 89684bf..76b761c 100644
 -        self.commit_styled_text(span, style_index, text);
 +        self.commit_styled_text(style_index, style_index, text);
      }
-
+ 
      /// Appends already white space processed `text` to the buffer with the given style, attributed
 -    /// to `span`.
 +    /// to `tree_span_index`.
@@ -4016,7 +4049,7 @@ index 17e2620..5b355a0 100644
 @@ -9,7 +9,7 @@ use parley_engine::shape::{CharCluster, Coverage};
  use parley_engine::{Analysis, FontInstance, FontInstanceRef, ShapeOptions, Shaper};
  use smallvec::SmallVec;
-
+ 
 -use super::layout::Layout;
 +use super::layout::{Layout, LayoutData};
  use super::resolve::{ResolveContext, ResolvedStyle};
@@ -4025,7 +4058,7 @@ index 17e2620..5b355a0 100644
 @@ -41,6 +41,26 @@ const OPTIONAL_LIGATURES_OFF: [FontFeature; 4] = [
      FontFeature::new(Tag::new(b"hlig"), 0),
  ];
-
+ 
 +/// Entry in [`LayoutContext::epoch_first_font_cache`]: `(families, attrs, font, ascii_mask, is_primary)`.
 +pub(crate) type EpochFirstFontEntry = (
 +    SmallVec<[fontique::FamilyId; 4]>,
@@ -4058,7 +4091,7 @@ index 17e2620..5b355a0 100644
 +    epoch_first_font_cache: &mut Vec<EpochFirstFontEntry>,
 +) -> Option<FontInstance> {
      let scale = layout.data.scale;
-
+ 
      // Do nothing if there is no text or styles (there should always be a default style)
      if text.is_empty() || styles.is_empty() {
          // Empty text may still have out-of-flow boxes.
@@ -4069,16 +4102,16 @@ index 17e2620..5b355a0 100644
 +        push_empty_out_of_flow_boxes(layout, inline_boxes);
 +        return None;
      }
-
+ 
      let mut fq = fcx.collection.query(&mut fcx.source_cache);
-
+ 
 +    let has_oof_boxes = inline_boxes.iter().any(|b| !b.is_inline_object());
      let mut out_of_flow_box_iter = inline_boxes
          .iter()
          .filter(|b| !b.is_inline_object())
 @@ -73,38 +94,30 @@ pub(crate) fn shape_text<'a, B: Brush>(
          .peekable();
-
+ 
      // Merge font features with letter-spacing ligature suppression.
 -    //
 -    // TODO: This copy is slightly unfortunate (though solvable). It's required currently,
@@ -4114,7 +4147,7 @@ index 17e2620..5b355a0 100644
 -    }));
 -    let style_features = &*style_features;
 +    };
-
+ 
      // Split when shaping-relevant style properties change and at out-of-flow boxes.
      let items = {
 -        // TODO: we currently walk characters here, but we could instead just walk boundaries of
@@ -4134,7 +4167,7 @@ index 17e2620..5b355a0 100644
 @@ -113,53 +126,75 @@ pub(crate) fn shape_text<'a, B: Brush>(
              let item_style_index = char_style_indices[item_start_char];
              let item_style = &styles[usize::from(item_style_index)];
-
+ 
 -            // Items are at least one character long, therefore the item's own first character is
 -            // never a split point.
 -            chars.next();
@@ -4166,7 +4199,7 @@ index 17e2620..5b355a0 100644
 +                // Items are at least one character long, therefore the item's own first character
 +                // is never a split point.
 +                chars.next();
-
+ 
 -            let char_end = loop {
 -                let Some(&(char_index, (byte_index, _))) = chars.peek() else {
 -                    // End of text.
@@ -4190,7 +4223,7 @@ index 17e2620..5b355a0 100644
 +                            break;
 +                        }
 +                    }
-
+ 
 -                // Split at inlines boxes, so each box falls on a shaping boundary.
 -                //
 -                // We loop because there may be multiple boxes at this index.
@@ -4209,7 +4242,7 @@ index 17e2620..5b355a0 100644
 +                        break char_index;
                      }
 -                }
-
+ 
 -                if split {
 -                    break char_index;
 -                }
@@ -4223,7 +4256,7 @@ index 17e2620..5b355a0 100644
 +                            || !nearly_eq(style.letter_spacing, item_style.letter_spacing)
 +                            || !nearly_eq(style.word_spacing, item_style.word_spacing);
 +                    }
-
+ 
 -                let style_index = char_style_indices[char_index];
 -                if style_index != item_style_index {
 -                    let style = &styles[usize::from(style_index)];
@@ -4237,7 +4270,7 @@ index 17e2620..5b355a0 100644
 +                    if split {
 +                        break char_index;
 +                    }
-
+ 
 -                if split {
 -                    break char_index;
 +                    chars.next();
@@ -4245,7 +4278,7 @@ index 17e2620..5b355a0 100644
 -
 -                chars.next();
              };
-
+ 
              item_start_char = char_end;
 @@ -171,14 +206,22 @@ pub(crate) fn shape_text<'a, B: Brush>(
                      // TODO: Keep the logical font size in `ResolvedStyle` instead of
@@ -4258,7 +4291,7 @@ index 17e2620..5b355a0 100644
              })
          })
      };
-
+ 
 -    let font_selector = FontSelector::new(&mut fq, rcx, styles);
 +    let mut root_first_font = None;
 +    let font_selector = FontSelector::new(
@@ -4269,13 +4302,13 @@ index 17e2620..5b355a0 100644
 +        epoch_first_font_cache,
 +        &mut root_first_font,
 +    );
-
+ 
      scx.shape_text(
          text,
 @@ -190,6 +233,89 @@ pub(crate) fn shape_text<'a, B: Brush>(
          &mut layout.data.shaped_text,
      );
-
+ 
 +    // Each shaped run makes one run and one item, and each out-of-flow inline box one item:
 +    // reserve exact capacity so `shrink_to_fit` does not reallocate.
 +    let shaped_runs = layout.data.shaped_text.runs().len();
@@ -4378,7 +4411,7 @@ index 17e2620..5b355a0 100644
          let run_text_byte_start = shaped_run.range.byte_range.start;
          let run_style_index = char_style_indices[shaped_run.range.char_range.start];
          let run_style = &styles[usize::from(run_style_index)];
-
+ 
          // Push out-of-flow boxes positioned before the start of this item.
 -        //
 -        // TODO: this gives the box the bidi level of the previous run. At direction boundaries it
@@ -4399,7 +4432,7 @@ index 17e2620..5b355a0 100644
                  break;
              }
          }
-
+ 
 -        layout.data.process_shaped_run(
 +        data.process_shaped_run(
              shaped_run_idx,
@@ -4414,7 +4447,7 @@ index 17e2620..5b355a0 100644
 +            text_has_tab,
          );
      }
-
+ 
 @@ -244,15 +358,14 @@ pub(crate) fn shape_text<'a, B: Brush>(
      //
      // Give the box the same bidi level as the last text run (or else default to 0 if there is no
@@ -4432,11 +4465,11 @@ index 17e2620..5b355a0 100644
 +        data.push_out_of_flow_box(box_idx, bidi_level);
      }
  }
-
+ 
 @@ -264,22 +377,35 @@ enum LastResortFont {
      Unavailable,
  }
-
+ 
 -struct FontSelector<'a, 'b, B: Brush> {
 +struct FontSelector<'a, 'b, 'c, B: Brush> {
      query: &'b mut Query<'a>,
@@ -4454,7 +4487,7 @@ index 17e2620..5b355a0 100644
 +    /// `None` means unqueried; `Some(None)` means the query yields no font with a charmap.
 +    first_font: Option<Option<(FontInstance, [u64; 2])>>,
 +    first_font_from_explicit: bool,
-
+ 
 -    /// Whether [`Self::query`] yields any font, cached.
 -    query_yields_font: Option<bool>,
 +    ascii_coverage_cache: &'c mut Vec<((u64, u32), [u64; 2])>,
@@ -4463,11 +4496,11 @@ index 17e2620..5b355a0 100644
 +    /// First available font for `styles[0]` when resolved during shaping, reused by
 +    /// `resolve_style_metrics` to avoid a second `fontique::Query` for the root style.
 +    root_first_font: &'c mut Option<FontInstance>,
-
+ 
      /// The font to use if [`Self::query`] doesn't return any font.
      last_resort_font: LastResortFont,
  }
-
+ 
 -impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
 +impl<'a, 'b, 'c, B: Brush> FontSelector<'a, 'b, 'c, B> {
      /// Construct a new `FontSelector`.
@@ -4482,7 +4515,7 @@ index 17e2620..5b355a0 100644
 +        root_first_font: &'c mut Option<FontInstance>,
      ) -> Self {
          let attrs = fontique::Attributes::default();
-
+ 
 @@ -297,24 +426,230 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
              rcx,
              styles,
@@ -4651,7 +4684,7 @@ index 17e2620..5b355a0 100644
 +        self.first_font = Some(found);
 +    }
  }
-
+ 
 -impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
 +fn ascii_coverage_mask(
 +    cache: &mut Vec<((u64, u32), [u64; 2])>,
@@ -4716,12 +4749,12 @@ index 17e2620..5b355a0 100644
 +            None
 +        }
      }
-
+ 
      fn select_font(
 @@ -326,57 +661,12 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
          let style_index = cluster.style_index();
          let is_emoji = cluster.is_emoji();
-
+ 
 -        if style_index != self.style_index || is_emoji || self.fonts_id.is_none() {
 -            self.style_index = style_index;
 -            let style = &self.styles[style_index as usize];
@@ -4741,7 +4774,7 @@ index 17e2620..5b355a0 100644
 -                self.query_yields_font = None;
 -            }
 +        self.ensure_first_font(style_index, is_emoji);
-
+ 
 -            let attrs = fontique::Attributes {
 -                width: style.font_width,
 -                weight: style.font_weight,
@@ -4781,18 +4814,18 @@ index 17e2620..5b355a0 100644
                          font: FontData {
 @@ -390,6 +680,9 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
                  }
-
+ 
                  self.fonts_id = None;
 +                self.query_synced = false;
 +                self.first_font = None;
 +                self.first_font_from_explicit = false;
              }
-
+ 
              return if let LastResortFont::Resolved(ref font) = self.last_resort_font {
-@@ -399,5 +692,23 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+@@ -399,6 +692,24 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
              };
          }
-
+ 
 +        if !is_emoji && cluster.chars().len() == 1 {
 +            let ch = cluster.chars()[0].ch;
 +            if ch.is_ascii()
@@ -4813,3 +4846,4 @@ index 17e2620..5b355a0 100644
 +        self.sync_query(style_index, is_emoji);
          let mut selected_font = None;
          let mut best_coverage = Coverage::NONE;
+ 
