@@ -640,20 +640,23 @@ fn composite_rgba_over_white_sparse(buffer: &mut [u8], backup: &mut Vec<u8>) -> 
 }
 
 #[inline(always)]
-fn rgba_block_all_opaque(block: &[u8]) -> bool {
+fn rgba_block_all_opaque(block: &[u8; RGBA_SCAN_BLOCK_BYTES]) -> bool {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         use core::arch::wasm32::*;
-
-        for pixels in block.as_chunks::<16>().0 {
-            // SAFETY: each SIMD load reads one complete 16-byte RGBA group.
-            let rgba = unsafe { v128_load(pixels.as_ptr() as *const v128) };
-            let alpha = u32x4_shr(rgba, 24);
-            if !u32x4_all_true(u32x4_eq(alpha, u32x4_splat(255))) {
-                return false;
-            }
-        }
-        true
+        let load = |offset: usize| {
+            u64x2(
+                u64::from_le_bytes(block[offset..offset + 8].try_into().unwrap()),
+                u64::from_le_bytes(block[offset + 8..offset + 16].try_into().unwrap()),
+            )
+        };
+        let alpha = u32x4_splat(255);
+        let eq = |v: v128| u32x4_eq(u32x4_shr(v, 24), alpha);
+        let all = v128_and(
+            v128_and(eq(load(0)), eq(load(16))),
+            v128_and(eq(load(32)), eq(load(48))),
+        );
+        u8x16_bitmask(all) == 0xffff
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
