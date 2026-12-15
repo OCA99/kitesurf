@@ -169,7 +169,7 @@ fn geometry_without_max_coord(geometry: Vec<(NodeId, String)>) -> Vec<(NodeId, V
         .collect()
 }
 
-fn is_evicted(dom: &DomHandle, id: &str) -> bool {
+pub(super) fn is_evicted(dom: &DomHandle, id: &str) -> bool {
     let doc = dom.doc.borrow();
     let base = doc.as_ref();
     let id = base.get_element_by_id(id).expect("element exists");
