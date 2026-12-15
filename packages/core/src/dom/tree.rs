@@ -1732,6 +1732,11 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "nodeInfo", unchecked_return_type = "KsNodeInfo | null")]
     pub fn node_info(&self, node_id: u32) -> Result<JsValue, JsError> {
+        self.node_info_inner(node_id)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn node_info_inner(&self, node_id: u32) -> Result<JsValue, JsError> {
         let internal_id = self
             .resolve_node_id(node_id)
             .ok_or_else(|| JsError::new("node not found"))?;
@@ -1786,6 +1791,11 @@ impl DomHandle {
     /// every insertion, where building the full `nodeInfo` record dominated allocation.
     #[wasm_bindgen(js_name = "idAttribute")]
     pub fn id_attribute(&self, node_id: u32) -> Option<String> {
+        self.id_attribute_inner(node_id)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn id_attribute_inner(&self, node_id: u32) -> Option<String> {
         let internal_id = self.resolve_node_id(node_id)?;
         let doc = self.doc.try_borrow().ok()?;
         let value = match &doc.get_node(internal_id)?.data {

@@ -47,9 +47,32 @@ const EXECUTE = `"use strict"; (${compute})()`;
 // a global binding would leak into the other cases.
 const BINDINGS = `"use strict"; (() => {
   const read = ${read}, write = ${write}, labels = ${JSON.stringify(LABELS)};
-  return { doc: null, body: 0, step: 0,
+  return { doc: null, body: 0, step: 0, src: null,
     get read() { return read(this.doc); },
-    get write() { return write(this.doc, this.body, labels[this.step++ % 2]); } };
+    get write() { return write(this.doc, this.body, labels[this.step++ % 2]); },
+    get classify() {
+      const s = this.src;
+      let n = 0;
+      if (s.u === undefined) n += 1;
+      if (s.n === null) n += 2;
+      if (s.f === false) n += 4;
+      if (s.t === true) n += 8;
+      if (s.num === 42.5) n += 16;
+      if (s.str === "hi") n += 32;
+      if (typeof s.obj === "object") n += 64;
+      if (typeof s.fn === "function") n += 128;
+      return n;
+    },
+    get v8Desc() {
+      const s = this.src;
+      let sum = 0;
+      for (const k of ["a", "b", "c", "d"]) {
+        const d = Object.getOwnPropertyDescriptor(s, k);
+        if (d && d.enumerable) sum += d.value;
+      }
+      return sum;
+    },
+    a: 1, b: 2, c: 3, d: 4 };
 })()`;
 
 /** Registers the Boa workloads; the helpers are the ones cases.mjs builds its own cases with.
@@ -82,4 +105,47 @@ export function registerJsCases({ run, check, laidOut }) {
     },
     batch: 4,
   });
+  run("js.bridge-classify", (state) => (state.result = state.box.classify), {
+    setup() {
+      const box = core.ks_eval_page(BINDINGS);
+      box.src = {
+        u: undefined,
+        n: null,
+        f: false,
+        t: true,
+        num: 42.5,
+        str: "hi",
+        obj: { x: 1 },
+        fn: () => 1,
+      };
+      return { box, result: 0 };
+    },
+    verify: ({ result }) => check(result === 255, `js.bridge-classify: got ${result}`),
+    batch: 64,
+  });
+  run("js.v8-desc", (state) => (state.result = state.box.v8Desc), {
+    setup() {
+      const box = core.ks_eval_page(BINDINGS);
+      box.src = { a: 1, b: 2, c: 3, d: 4 };
+      return { box, result: 0 };
+    },
+    verify: ({ result }) => check(result === 10, `js.v8-desc: got ${result}`),
+    batch: 64,
+  });
+  run(
+    "js.boa-desc",
+    (state) => {
+      let sum = 0;
+      for (const k of ["a", "b", "c", "d"]) {
+        const d = Object.getOwnPropertyDescriptor(state.box, k);
+        if (d && d.enumerable) sum += d.value;
+      }
+      return (state.result = sum);
+    },
+    {
+      setup: () => ({ box: core.ks_eval_page(BINDINGS), result: 0 }),
+      verify: ({ result }) => check(result === 10, `js.boa-desc: got ${result}`),
+      batch: 64,
+    },
+  );
 }

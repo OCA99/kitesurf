@@ -6214,6 +6214,7 @@ fn desc_flags(d: &PropertyDescriptor) -> JsValue {
 }
 
 #[inline(never)]
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn boa_desc_to_v8(d: &PropertyDescriptor, ctx: &mut Context) -> Object {
     let helpers = DESC_HELPERS.with(|h| h.borrow().clone());
     if let Some((data, accessor)) = helpers {

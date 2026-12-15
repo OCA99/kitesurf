@@ -21,10 +21,12 @@ const TEXTS = {
 // `src`, an array so indexed reads do not cross property names back to V8.
 const BOX = `"use strict"; (() => {
   const texts = ${JSON.stringify(TEXTS)};
+  let seq = 0;
   return { src: null,
     get outAscii() { return texts.ascii; },
     get outLatin1() { return texts.latin1; },
     get outCjk() { return texts.cjk; },
+    get outShort() { return "row-" + (seq++); },
     get inAscii() { return this.src[0].length; },
     get inLatin1() { return this.src[1].length; },
     get inCjk() { return this.src[2].length; },
@@ -61,6 +63,12 @@ export function registerStringCases({ run, create, check, laidOut }) {
       batch: 64,
     });
   }
+  run("js.str-out-short", (state) => (state.result = state.box.outShort), {
+    setup: boxed,
+    verify: ({ result }) =>
+      check(typeof result === "string" && result.startsWith("row-"), `bad short string: ${result}`),
+    batch: 64,
+  });
   for (const [name, key, text, batch] of [
     ["js.str-in-ascii", "inAscii", TEXTS.ascii, 64],
     ["js.str-in-latin1", "inLatin1", TEXTS.latin1, 64],
@@ -98,6 +106,31 @@ export function registerStringCases({ run, create, check, laidOut }) {
       batch,
     });
   }
+
+  run("dom.id-attr", (state) => (state.result = state.doc.idAttribute(state.node)), {
+    setup() {
+      const state = laidOut();
+      state.node = state.doc.querySelector("#s40");
+      state.result = null;
+      return state;
+    },
+    verify: ({ result }) => check(result === "s40", `dom.id-attr: got ${result}`),
+    batch: 64,
+  });
+  run("dom.node-info", (state) => (state.result = state.doc.nodeInfo(state.node)), {
+    setup() {
+      const state = laidOut();
+      state.node = state.doc.querySelector("#s40");
+      state.result = null;
+      return state;
+    },
+    verify: ({ result }) =>
+      check(
+        result?.localName === "h2" && result?.attributes?.[1] === "s40",
+        "dom.node-info: bad info",
+      ),
+    batch: 64,
+  });
 
   // About 1 MiB of markup, serialized and read in the chunk size page-script uses. The document
   // outlives the samples; a reader is single-use, so each call makes its own.
