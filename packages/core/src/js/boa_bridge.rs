@@ -43,6 +43,7 @@ fn error_to_v8(e: &JsError, ctx: &mut Context) -> JsValue {
 use js_sys::{Array, Function, Object, Promise, Proxy, Reflect, Symbol, WeakMap};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
+use wasm_bindgen::JsKind;
 use wasm_bindgen::JsValue;
 
 thread_local! {
@@ -980,7 +981,7 @@ fn cc_keeper_own_one(h: u64) -> Option<(u64, JsValue)> {
         return None;
     }
     let v = cc_keeper_v8(h)?;
-    if v.is_object() || v.is_function() {
+    if is_v8_object_like(&v) {
         Some((h, v))
     } else {
         None
@@ -1068,7 +1069,7 @@ fn cc_keeper_set(keepers: &WeakMap, pin: u64, k: &JsValue) {
     let Some(w) = pin_wrapper(pin) else {
         return;
     };
-    if !w.is_object() && !w.is_function() {
+    if !is_v8_object_like(&w) {
         return;
     }
     keepers.set(w.unchecked_ref(), k);
@@ -1532,8 +1533,12 @@ thread_local! {
     static OUR_V8: RefCell<Option<WeakMap>> = const { RefCell::new(None) };
 }
 
+fn is_v8_object_like(v: &JsValue) -> bool {
+    matches!(v.kind(), JsKind::Object | JsKind::Function)
+}
+
 fn our_v8_register(v: &JsValue, handle: u64) {
-    if !v.is_object() && !v.is_function() {
+    if !is_v8_object_like(v) {
         return;
     }
     OUR_V8.with(|c| {
@@ -1555,7 +1560,7 @@ fn our_v8_lookup_obj(v: &JsValue) -> Option<u64> {
 
 #[inline(never)]
 fn our_v8_lookup(v: &JsValue) -> Option<u64> {
-    if !v.is_object() && !v.is_function() {
+    if !is_v8_object_like(v) {
         return None;
     }
     our_v8_lookup_obj(v)
@@ -2913,23 +2918,13 @@ fn wide_v8_string_to_boa(s: &js_sys::JsString, len: u32, latin1_prefix: &[u8]) -
     out.build()
 }
 
-const V8_KIND_UNDEFINED: u32 = 0;
-const V8_KIND_NULL: u32 = 1;
-const V8_KIND_FALSE: u32 = 2;
-const V8_KIND_TRUE: u32 = 3;
-const V8_KIND_NUMBER: u32 = 4;
-const V8_KIND_STRING: u32 = 5;
-const V8_KIND_FUNCTION: u32 = 6;
-const V8_KIND_OBJECT: u32 = 7;
-const V8_KIND_SYMBOL: u32 = 8;
-
 thread_local! {
     static BRIDGE_HELPER: RefCell<Option<BridgeHelper>> = const { RefCell::new(None) };
 }
 
 // Run `f` on the cached helper in place: a caller that runs page JS under it (host_trap_call)
-// needs no clone, which cost one externref table slot per bridged call. `wm_get`, `kind` and
-// `num` are the captured reads; the bound calls run page JS, which can re-enter here, so the
+// needs no clone, which cost one externref table slot per bridged call. `wm_get` and `wm_set`
+// are captured reads/writes; the bound calls run page JS, which can re-enter here, so the
 // borrow must stay shared. The cache only moves None -> Some, so it never takes borrow_mut.
 fn with_bridge_helper<R>(f: impl FnOnce(&BridgeHelper) -> R) -> Option<R> {
     if BRIDGE_HELPER.with(|cell| cell.borrow().is_none()) {
@@ -3102,83 +3097,6 @@ fn v8_plain_object_to_boa(v: JsValue, check_promise: bool, ctx: &mut Context) ->
     v8_plain_mint_proxy(v, ctx)
 }
 
-#[inline(never)]
-fn v8_kind_number(v: &JsValue) -> BoaValue {
-    match with_bridge_helper(|helper| helper.num(v)) {
-        Some(n) => BoaValue::from(n),
-        None => BoaValue::undefined(),
-    }
-}
-
-#[inline(never)]
-fn v8_to_boa_string(v: &JsValue) -> Option<BoaValue> {
-    v.is_string()
-        .then(|| BoaValue::from(v8_string_to_boa(v.unchecked_ref())))
-}
-
-#[inline(never)]
-fn v8_to_boa_kind(
-    kind: u32,
-    v: JsValue,
-    receiver: Option<(Option<&str>, (u64, &JsObject))>,
-    ctx: &mut Context,
-) -> BoaValue {
-    match kind {
-        V8_KIND_UNDEFINED => BoaValue::undefined(),
-        V8_KIND_NULL => BoaValue::null(),
-        V8_KIND_FALSE => BoaValue::from(false),
-        V8_KIND_TRUE => BoaValue::from(true),
-        V8_KIND_NUMBER => v8_kind_number(&v),
-        V8_KIND_STRING => BoaValue::from(v8_string_to_boa(v.unchecked_ref())),
-        V8_KIND_FUNCTION => v8_function_to_boa(&v, receiver, ctx),
-        V8_KIND_OBJECT => v8_plain_object_to_boa(v, true, ctx),
-        V8_KIND_SYMBOL => BoaValue::from(v8_symbol_to_boa(v.unchecked_into::<Symbol>(), ctx)),
-        _ => v8_object_to_boa(v, ctx),
-    }
-}
-
-#[inline(never)]
-fn v8_to_boa_fallback_rest(
-    v: JsValue,
-    receiver: Option<(Option<&str>, (u64, &JsObject))>,
-    ctx: &mut Context,
-) -> BoaValue {
-    if let Some(bv) = v8_to_boa_string(&v) {
-        return bv;
-    }
-    if v.is_symbol() {
-        return BoaValue::from(v8_symbol_to_boa(v.unchecked_into::<Symbol>(), ctx));
-    }
-    if v.is_function() {
-        return v8_function_to_boa(&v, receiver, ctx);
-    }
-    if v.is_object() {
-        return v8_plain_object_to_boa(v, true, ctx);
-    }
-    v8_object_to_boa(v, ctx)
-}
-
-#[inline(never)]
-fn v8_to_boa_fallback(
-    v: JsValue,
-    receiver: Option<(Option<&str>, (u64, &JsObject))>,
-    ctx: &mut Context,
-) -> BoaValue {
-    if v.is_null() {
-        return BoaValue::null();
-    }
-    if v.is_undefined() {
-        return BoaValue::undefined();
-    }
-    if let Some(n) = v.as_f64() {
-        return BoaValue::from(n);
-    }
-    if let Some(b) = v.as_bool() {
-        return BoaValue::from(b);
-    }
-    v8_to_boa_fallback_rest(v, receiver, ctx)
-}
-
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 #[inline(never)]
 fn v8_to_boa_classified(
@@ -3187,12 +3105,17 @@ fn v8_to_boa_classified(
     ctx: &mut Context,
 ) -> BoaValue {
     drain_v8_releases();
-    // The kind probe borrows `v`; bind the verdict first so the arms below may move it.
-    let kind = with_bridge_helper(|helper| helper.kind(&v));
-    if let Some(kind) = kind {
-        return v8_to_boa_kind(kind, v, receiver, ctx);
+    match v.kind() {
+        JsKind::Undefined => BoaValue::undefined(),
+        JsKind::Null => BoaValue::null(),
+        JsKind::Bool(b) => BoaValue::from(b),
+        JsKind::Number => BoaValue::from(v.as_f64().unwrap_or(f64::NAN)),
+        JsKind::String => BoaValue::from(v8_string_to_boa(v.unchecked_ref())),
+        JsKind::Symbol => BoaValue::from(v8_symbol_to_boa(v.unchecked_into::<Symbol>(), ctx)),
+        JsKind::Function => v8_function_to_boa(&v, receiver, ctx),
+        JsKind::Object => v8_plain_object_to_boa(v, true, ctx),
+        JsKind::BigInt => v8_object_to_boa(v, ctx),
     }
-    v8_to_boa_fallback(v, receiver, ctx)
 }
 
 pub(crate) fn v8_to_boa(v: wasm_bindgen::JsValue, ctx: &mut Context) -> BoaValue {
@@ -3578,7 +3501,7 @@ fn inheriting_receiver(recv: &JsObject, handle: u64, ctx: &mut Context) -> Optio
     }
     let own = bridged_v8_handle(recv, ctx).filter(|&own| own != handle)?;
     let holder = get_v8(handle);
-    if !holder.is_object() && !holder.is_function() {
+    if !is_v8_object_like(&holder) {
         return None;
     }
     let holder: Object = holder.unchecked_into();
@@ -4994,7 +4917,7 @@ fn target_handle_set(target: &Object, handle: u64) {
 
 #[inline(never)]
 fn target_handle_get(target: &JsValue) -> Option<u64> {
-    if !target.is_object() && !target.is_function() {
+    if !is_v8_object_like(target) {
         return None;
     }
     // A function proxy's target is its trampoline, whose pin `make_boa_fn_trampoline` already
@@ -5335,12 +5258,6 @@ extern "C" {
 
     #[derive(Clone)]
     type BridgeHelper;
-
-    #[wasm_bindgen(method, js_name = kind)]
-    fn kind(this: &BridgeHelper, v: &JsValue) -> u32;
-
-    #[wasm_bindgen(method, js_name = num)]
-    fn num(this: &BridgeHelper, v: &JsValue) -> f64;
 
     #[wasm_bindgen(method, js_name = wmGet)]
     fn wm_get(this: &BridgeHelper, map: &WeakMap, key: &Object) -> f64;
@@ -6724,7 +6641,7 @@ fn boa_fn_to_v8_proxy(tramp: JsValue, boa_pin: u64, ctx: &mut Context) -> JsValu
         let _ = Reflect::define_property(&target, &v8_key("prototype"), &desc);
     }
     if let Some(sup) = get_boa(boa_pin).and_then(|o| boa_fn_parent(&o, ctx)) {
-        if sup.is_function() || sup.is_object() {
+        if is_v8_object_like(&sup) {
             let _ = Reflect::set_prototype_of(&target, sup.unchecked_ref());
         }
     }

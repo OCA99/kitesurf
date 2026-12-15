@@ -719,29 +719,6 @@ export function installGlobals(
       val: number,
     ) => WeakMap<object, number>;
     ksInternals.bridgeHelper = Object.freeze({
-      kind(v: unknown): number {
-        if (v === undefined) return 0;
-        if (v === null) return 1;
-        switch (typeof v) {
-          case "boolean":
-            return v ? 3 : 2;
-          case "number":
-            return 4;
-          case "string":
-            return 5;
-          case "function":
-            return 6;
-          case "object":
-            return 7;
-          case "symbol":
-            return 8;
-          default:
-            return 9;
-        }
-      },
-      num(v: unknown): number {
-        return v as number;
-      },
       call0(fn: Function, thisArg: unknown): unknown {
         return directCall(fn, thisArg);
       },

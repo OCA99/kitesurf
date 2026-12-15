@@ -280,10 +280,8 @@ export interface KitesurfInternals {
   wrapBoaFunction?: (call: Function, construct: Function, handle: number) => Function;
   // The wrapper forwards its own `this` as the trampoline's fourth argument.
   wrapBoaMethod?: (call: Function, fnHandle: number, receiverHandle: number) => Function;
-  // Single-crossing V8 value classification and fixed-arity call helpers for boa_bridge.rs.
+  // Fixed-arity V8 call helpers for boa_bridge.rs (value classification uses JsValue::kind).
   bridgeHelper?: {
-    kind(v: unknown): number;
-    num(v: unknown): number;
     call0(fn: Function, thisArg: unknown): unknown;
     call1(fn: Function, thisArg: unknown, a0: unknown): unknown;
     call2(fn: Function, thisArg: unknown, a0: unknown, a1: unknown): unknown;

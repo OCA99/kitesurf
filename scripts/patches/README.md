@@ -209,9 +209,10 @@ One-line orientation (see each series' patches for the full why):
   encodes strings longer than 64 units with `encodeInto`; strings
   cross as UTF-16 or Latin-1 units (`JsValue::from_utf16`, `from_latin1`,
   `JsString::to_latin1_or_utf16`, `copy_utf16_into`, …), so boa strings
-  skip UTF-8 and keep lone surrogates; and `getStringFromWasm` decodes
+  skip UTF-8 and keep lone surrogates; `getStringFromWasm` decodes
   empty and short ASCII strings (up to 24 bytes) directly with
-  `String.fromCharCode` instead of `TextDecoder`. The halves only work
+  `String.fromCharCode` instead of `TextDecoder`; and `JsValue::kind`
+  classifies any JS value in a single crossing. The halves only work
   together: `scripts/wasm-bindgen` builds the CLI from the patched support
   crate, and Bazel and `get-wasm-bindgen.mjs` both use it instead of the
   upstream release binary.
