@@ -22,7 +22,7 @@ use boa_engine::{
         FunctionObjectBuilder, JsObject,
     },
     property::{PropertyDescriptor, PropertyKey},
-    string::JsStrVariant,
+    string::{JsStr, JsStrVariant, Latin1JsStringBuilder, Utf16JsStringBuilder},
     value::JsVariant,
     Context, JsError, JsNativeError, JsResult, JsString, JsSymbol, JsValue as BoaValue,
 };
@@ -1256,12 +1256,12 @@ thread_local! {
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub(crate) fn boa_str_to_v8(s: &JsString) -> JsValue {
     if s.len() > 64 {
-        return JsValue::from_str(&key_string(s));
+        return boa_units_to_v8(s);
     }
     if let Some(v) = V8_STRS.with(|m| m.borrow().get(s).cloned()) {
         return v;
     }
-    let v = JsValue::from_str(&key_string(s));
+    let v = boa_units_to_v8(s);
     V8_STRS.with(|m| {
         let mut m = m.borrow_mut();
         if m.len() >= 4096 {
@@ -1845,70 +1845,104 @@ fn own_data(o: &JsObject, key: &PropertyKey) -> Option<BoaValue> {
     obj.properties().get(key)?.value().cloned()
 }
 
-// Property names are almost always valid UTF-16; the escaping formatter is only
-// needed for lone surrogates, and it was a visible slice of every trap.
-fn key_string(s: &JsString) -> String {
-    s.to_std_string()
-        .unwrap_or_else(|_| s.to_std_string_escaped())
+/// A boa string as a V8 string, copied unit for unit: no UTF-8 step, and lone surrogates survive.
+pub(crate) fn boa_units_to_v8(s: &JsString) -> JsValue {
+    match s.as_str().variant() {
+        JsStrVariant::Latin1(bytes) => JsValue::from_latin1(bytes),
+        JsStrVariant::Utf16(units) => JsValue::from_utf16(units),
+    }
 }
 
 fn noop(_: &BoaValue, _: &[BoaValue], _: &mut Context) -> JsResult<BoaValue> {
     Ok(BoaValue::undefined())
 }
 
+/// Strings up to this many UTF-16 code units stage on the stack, skipping a staging `Vec`.
+const STACK_STRING_UNITS: u32 = 1024;
 /// Strings with at least this many UTF-16 code units cross in chunks.
 const CHUNKED_STRING_UNITS: u32 = 1 << 16;
 const STRING_CHUNK_UNITS: u32 = 1 << 15;
 
-// Whole, `as_string` stages UTF-8 at up to 3 bytes a unit and `JsString::from` re-encodes it
-// through a growing Vec<u16>: several times the string in wasm memory, which never shrinks.
-// Chunks fill a boa string allocated at its final size; each still decodes like `as_string`.
-fn large_v8_string_to_boa(s: &js_sys::JsString) -> Option<JsString> {
+/// A V8 string as a boa string, copied unit for unit: no UTF-8 step, and lone surrogates survive.
+pub(crate) fn v8_string_to_boa(s: &js_sys::JsString) -> JsString {
     let len = s.length();
-    if len < CHUNKED_STRING_UNITS {
-        return None;
+    if len == 0 {
+        return JsString::default();
     }
-    // One search decides the builder: with no code unit above U+00FF the string is Latin-1.
-    if s.search(&js_sys::RegExp::new("[^\\x00-\\xff]", "")) >= 0 {
-        wide_v8_string_to_boa(s, len)
-    } else {
-        latin1_v8_string_to_boa(s, len)
+    if len <= STACK_STRING_UNITS {
+        return small_v8_string_to_boa(s, len);
+    }
+    if len >= CHUNKED_STRING_UNITS {
+        return large_v8_string_to_boa(s, len);
+    }
+    match s.to_latin1_or_utf16() {
+        js_sys::JsStringUnits::Latin1(bytes) => JsString::from(JsStr::latin1(&bytes)),
+        js_sys::JsStringUnits::Utf16(units) => JsString::from(units.as_slice()),
     }
 }
 
-fn wide_v8_string_to_boa(s: &js_sys::JsString, len: u32) -> Option<JsString> {
-    let mut out = boa_engine::string::Utf16JsStringBuilder::with_capacity(len as usize);
-    let mut pos = 0;
+// Kept out-of-line so the stack scratch never inflates recursive `v8_to_boa` frames.
+#[inline(never)]
+fn small_v8_string_to_boa(s: &js_sys::JsString, len: u32) -> JsString {
+    let mut scratch = [std::mem::MaybeUninit::<u8>::uninit(); STACK_STRING_UNITS as usize * 3];
+    let copied = s.copy_latin1_with_scratch(0, len as usize, &mut scratch);
+    if copied.len() == len as usize {
+        return JsString::from(JsStr::latin1(copied));
+    }
+    small_wide_v8_string_to_boa(s, len as usize, copied)
+}
+
+#[inline(never)]
+fn small_wide_v8_string_to_boa(s: &js_sys::JsString, len: usize, latin1_prefix: &[u8]) -> JsString {
+    let mut units = [0u16; STACK_STRING_UNITS as usize];
+    for (dst, &b) in units.iter_mut().zip(latin1_prefix) {
+        *dst = u16::from(b);
+    }
+    let pos = latin1_prefix.len();
+    s.copy_utf16_into(pos as u32, &mut units[pos..len]);
+    JsString::from(&units[..len])
+}
+
+// Whole, the copy is staged at its final width beside the boa string. Chunks fill a boa string
+// allocated at its final size instead. A short Latin-1 probe skips the Latin-1 builder on wide
+// strings, and a 3x scratch buffer keeps `encodeInto` on its fast path for each Latin-1 chunk.
+fn large_v8_string_to_boa(s: &js_sys::JsString, len: u32) -> JsString {
+    let mut probe = [0u8; 32];
+    let probe_len = (len as usize).min(probe.len());
+    let probed = s.copy_latin1_into(0, &mut probe[..probe_len]);
+    if probed < probe_len {
+        return wide_v8_string_to_boa(s, len, &probe[..probed]);
+    }
+    let mut out = Latin1JsStringBuilder::with_capacity(len as usize);
+    out.extend_from_slice(&probe[..probed]);
+    let mut pos = probed as u32;
+    let first_want = (len - pos).min(STRING_CHUNK_UNITS) as usize;
+    let mut buf: Vec<u8> = Vec::with_capacity(first_want * 3);
     while pos < len {
-        let end = chunk_end(s, pos, len);
-        out.extend(s.substring(pos, end).as_string()?.encode_utf16());
-        pos = end;
+        let want = (len - pos).min(STRING_CHUNK_UNITS) as usize;
+        let copied = s.copy_latin1_with_scratch(pos, want, buf.spare_capacity_mut());
+        out.extend_from_slice(copied);
+        pos += copied.len() as u32;
+        if copied.len() < want {
+            return wide_v8_string_to_boa(s, len, out.as_slice());
+        }
     }
-    Some(out.build())
+    // SAFETY: every byte came from `copy_latin1_with_scratch`, which rejects units above U+00FF.
+    unsafe { out.build_as_latin1() }
 }
 
-fn latin1_v8_string_to_boa(s: &js_sys::JsString, len: u32) -> Option<JsString> {
-    let mut out = boa_engine::string::Latin1JsStringBuilder::with_capacity(len as usize);
-    let mut pos = 0;
+fn wide_v8_string_to_boa(s: &js_sys::JsString, len: u32, latin1_prefix: &[u8]) -> JsString {
+    let mut out = Utf16JsStringBuilder::with_capacity(len as usize);
+    out.extend(latin1_prefix.iter().map(|&b| u16::from(b)));
+    let mut chunk = vec![0u16; STRING_CHUNK_UNITS as usize];
+    let mut pos = latin1_prefix.len() as u32;
     while pos < len {
-        let end = chunk_end(s, pos, len);
-        // Every char is at most U+00FF: the search found no wider code unit.
-        out.extend(s.substring(pos, end).as_string()?.chars().map(|c| c as u8));
-        pos = end;
+        let want = (len - pos).min(STRING_CHUNK_UNITS) as usize;
+        s.copy_utf16_into(pos, &mut chunk[..want]);
+        out.extend_from_slice(&chunk[..want]);
+        pos += want as u32;
     }
-    // SAFETY: every byte is the Latin1 code of a char at most U+00FF.
-    Some(unsafe { out.build_as_latin1() })
-}
-
-/// End of the chunk starting at `pos`, kept off the middle of a surrogate pair.
-fn chunk_end(s: &js_sys::JsString, pos: u32, len: u32) -> u32 {
-    let end = len.min(pos + STRING_CHUNK_UNITS);
-    let last = s.char_code_at(end - 1) as u32;
-    if end < len && (0xD800..=0xDBFF).contains(&last) {
-        end - 1
-    } else {
-        end
-    }
+    out.build()
 }
 
 const V8_KIND_UNDEFINED: u32 = 0;
@@ -2013,15 +2047,7 @@ fn v8_to_boa_classified(
             V8_KIND_FALSE => BoaValue::from(false),
             V8_KIND_TRUE => BoaValue::from(true),
             V8_KIND_NUMBER => BoaValue::from(helper.num(&v)),
-            V8_KIND_STRING => {
-                if let Some(s) = large_v8_string_to_boa(v.unchecked_ref()) {
-                    return BoaValue::from(s);
-                }
-                match v.as_string() {
-                    Some(s) => BoaValue::from(JsString::from(s.as_str())),
-                    None => BoaValue::undefined(),
-                }
-            }
+            V8_KIND_STRING => BoaValue::from(v8_string_to_boa(v.unchecked_ref())),
             V8_KIND_FUNCTION => v8_function_to_boa(&v, receiver, ctx),
             V8_KIND_OBJECT => v8_plain_object_to_boa(v, true, ctx),
             V8_KIND_SYMBOL => BoaValue::from(v8_symbol_to_boa(v.unchecked_into::<Symbol>(), ctx)),
@@ -2041,12 +2067,7 @@ fn v8_to_boa_classified(
         return BoaValue::from(b);
     }
     if v.is_string() {
-        if let Some(s) = large_v8_string_to_boa(v.unchecked_ref()) {
-            return BoaValue::from(s);
-        }
-    }
-    if let Some(s) = v.as_string() {
-        return BoaValue::from(JsString::from(s.as_str()));
+        return BoaValue::from(v8_string_to_boa(v.unchecked_ref()));
     }
     if v.is_symbol() {
         return BoaValue::from(v8_symbol_to_boa(v.unchecked_into::<Symbol>(), ctx));
@@ -3209,20 +3230,6 @@ fn make_boa_method_trampoline(boa_fn: JsObject, recv_handle: u64, ctx: &mut Cont
     f
 }
 
-fn boa_own_string_keys(obj: &JsObject, ctx: &mut Context) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Ok(keys) = obj.own_property_keys(ctx) {
-        for k in keys {
-            match k {
-                PropertyKey::String(s) => out.push(s.to_std_string_escaped()),
-                PropertyKey::Index(i) => out.push(i.get().to_string()),
-                PropertyKey::Symbol(_) => {}
-            }
-        }
-    }
-    out
-}
-
 thread_local! {
     static TARGET_HANDLES: RefCell<Option<WeakMap>> = const { RefCell::new(None) };
     static SHARED_HANDLER: RefCell<Option<Object>> = const { RefCell::new(None) };
@@ -4066,16 +4073,22 @@ fn shim_own_keys(target: JsValue) -> JsValue {
     let mut saw_length = false;
     let mut saw_prototype = false;
     with_context(|ctx| {
-        if let Some(o) = get_boa(handle) {
-            for k in boa_own_string_keys(&o, ctx) {
-                if k == "length" {
-                    saw_length = true;
+        let Some(o) = get_boa(handle) else {
+            return;
+        };
+        for k in o.own_property_keys(ctx).unwrap_or_default() {
+            let key = match &k {
+                PropertyKey::String(s) => {
+                    // `boa_string` 0.22's `JsStr::eq(&str)` zips UTF-16 units without checking
+                    // length, so guard with exact length to reject prefixes like `"length\u4E00"`.
+                    saw_length |= s.len() == 6 && *s == "length";
+                    saw_prototype |= s.len() == 9 && *s == "prototype";
+                    boa_str_to_v8(s)
                 }
-                if k == "prototype" {
-                    saw_prototype = true;
-                }
-                arr.push(&v8_key(&k));
-            }
+                PropertyKey::Index(i) => v8_key(&i.get().to_string()),
+                PropertyKey::Symbol(_) => continue,
+            };
+            arr.push(&key);
         }
     });
     if Array::is_array(&target) && !saw_length {

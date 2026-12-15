@@ -525,11 +525,13 @@ const ENVELOPE_BUILDER: &str = r#"(function(){
   return JSON.stringify({k:"val",j:vj,t:vt});
 })()"#;
 
-fn throw_env(message: &str, name: &str) -> String {
-    serde_json::json!({ "k": "throw", "message": message, "name": name }).to_string()
+fn throw_env(message: &str, name: &str) -> JsValue {
+    JsValue::from_str(
+        &serde_json::json!({ "k": "throw", "message": message, "name": name }).to_string(),
+    )
 }
 
-async fn eval_to_envelope(src: &str, await_promise: bool) -> String {
+async fn eval_to_envelope(src: &str, await_promise: bool) -> JsValue {
     let queue = Rc::new(WasmJobQueue::default());
     let mut context = match ContextBuilder::new()
         .job_executor(queue.clone())
@@ -590,7 +592,7 @@ async fn eval_to_envelope(src: &str, await_promise: bool) -> String {
     match context.eval(Source::from_bytes(ENVELOPE_BUILDER.as_bytes())) {
         Ok(v) => v
             .as_string()
-            .map(|s| s.to_std_string_escaped())
+            .map(|s| crate::js::boa_bridge::boa_units_to_v8(&s))
             .unwrap_or_else(|| throw_env("envelope not a string", "Error")),
         Err(e) => throw_env(&format!("envelope build: {e}"), "Error"),
     }
@@ -1202,9 +1204,7 @@ pub fn ks_set_boa_strict(v: bool) {
 #[wasm_bindgen]
 pub fn ks_eval(src: String, await_promise: bool) -> Promise {
     wasm_bindgen_futures::future_to_promise(panic::AssertUnwindSafe(async move {
-        Ok(JsValue::from_str(
-            &eval_to_envelope(&src, await_promise).await,
-        ))
+        Ok(eval_to_envelope(&src, await_promise).await)
     }))
 }
 
@@ -1368,7 +1368,7 @@ fn cdp_throw(e: &boa_engine::JsError, ctx: &mut Context) -> JsValue {
     error
 }
 
-fn build_envelope(value: BoaValue, ctx: &mut Context) -> String {
+fn build_envelope(value: BoaValue, ctx: &mut Context) -> JsValue {
     if ctx
         .register_global_property(js_string!("__ks_r"), value, Attribute::all())
         .is_err()
@@ -1378,7 +1378,7 @@ fn build_envelope(value: BoaValue, ctx: &mut Context) -> String {
     match ctx.eval(Source::from_bytes(ENVELOPE_BUILDER.as_bytes())) {
         Ok(v) => v
             .as_string()
-            .map(|s| s.to_std_string_escaped())
+            .map(|s| crate::js::boa_bridge::boa_units_to_v8(&s))
             .unwrap_or_else(|| throw_env("envelope not a string", "Error")),
         Err(e) => throw_env(&format!("envelope build: {e}"), "Error"),
     }
@@ -1386,7 +1386,7 @@ fn build_envelope(value: BoaValue, ctx: &mut Context) -> String {
 
 fn marshal_cdp(value: BoaValue, return_by_value: bool, ctx: &mut Context) -> JsValue {
     if return_by_value {
-        JsValue::from_str(&build_envelope(value, ctx))
+        build_envelope(value, ctx)
     } else {
         crate::js::boa_bridge::boa_to_v8(&value, ctx)
     }
