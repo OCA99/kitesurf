@@ -785,6 +785,7 @@ fn matches_mono_in_mask(bytes: &[u8], base: usize, mut mask: u16) -> bool {
 }
 
 /// Matches `/(?:monospace|font-mono|DM(?:%20|\+|\s)+Mono)/i` in UTF-8 bytes.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn has_mono_face(bytes: &[u8]) -> bool {
     if bytes.len() < 7 {
         return false;
@@ -851,6 +852,7 @@ impl StyleMonoScanner {
         self.tail_len = 0;
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn push(&mut self, bytes: &[u8]) -> bool {
         if bytes.is_empty() {
             return false;
@@ -1154,6 +1156,7 @@ impl Default for SerifScanner {
 }
 
 impl SerifScanner {
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub(crate) fn push(&mut self, chunk: &[u8]) {
         if self.found || chunk.is_empty() {
             return;

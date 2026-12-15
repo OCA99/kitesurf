@@ -14,8 +14,24 @@ import italic from "./italic";
 import serif from "./serif";
 import mono from "./mono";
 
+const SCAN_CHUNK_BYTES = 64 * 1024;
+const articleBytes = new TextEncoder().encode(article);
+
 function check(ok, message) {
   if (!ok) throw new Error(message);
+}
+
+function scanChunkEnd(bytes, start) {
+  const rawEnd = Math.min(start + SCAN_CHUNK_BYTES, bytes.byteLength);
+  if (rawEnd >= bytes.byteLength) return rawEnd;
+  let end = rawEnd;
+  for (let backed = 0; backed < 3 && end > start; backed += 1) {
+    const byte = bytes[end];
+    if (byte === undefined || (byte & 0xc0) !== 0x80) break;
+    end -= 1;
+  }
+  const boundary = bytes[end];
+  return end > start && boundary !== undefined && (boundary & 0xc0) !== 0x80 ? end : rawEnd;
 }
 
 function create(html = article) {
@@ -116,6 +132,19 @@ export default {
       setup: () => ({ doc: create() }),
       timing: { batch: 1, warmup: 0 },
     });
+    run(
+      "dom.scan",
+      () => {
+        const scanner = new core.DocScanner();
+        for (let start = 0; start < articleBytes.length; ) {
+          const end = scanChunkEnd(articleBytes, start);
+          scanner.push(articleBytes.subarray(start, end));
+          start = end;
+        }
+        return scanner.finish().length;
+      },
+      { setup: () => null, batch: 1 },
+    );
     run("dom.query", ({ doc }) => doc.querySelector("#s40"), { batch: 64 });
     run("dom.query-all", ({ doc }) => doc.querySelectorAll("p > strong"), { batch: 64 });
     run("layout.read", ({ doc, body }) => doc.getBoundingClientRect(body).width, { batch: 128 });

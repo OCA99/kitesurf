@@ -564,6 +564,7 @@ const DEFAULT_VIEWPORT_HEIGHT: u32 = 720;
 
 /// Validates `bytes` as UTF-8 using 64-byte wasm SIMD ASCII skips and `core::str::from_utf8` on
 /// any non-ASCII span, falling back to `String::from_utf8_lossy` on invalid UTF-8.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub(crate) fn simd_from_utf8_lossy(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
@@ -914,6 +915,7 @@ impl DomHandle {
         Self::finish_build_doc(doc, resolved_base, net_provider, scripting)
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn parse_parts(
         parts: &[&str],
         base_url: &str,
@@ -933,6 +935,7 @@ impl DomHandle {
         (doc, resolved_base, net_provider)
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn finish_build_doc(
         mut doc: HtmlDocument,
         resolved_base: String,
@@ -1055,6 +1058,7 @@ impl DomHandle {
         )
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn from_utf8(
         source: Vec<u8>,
         insert_at: usize,

@@ -1304,6 +1304,7 @@ impl DocScanner {
         let _ = self.tokenizer.feed(&self.input);
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn push_str(&mut self, chunk: &str) {
         self.doctype.push(chunk);
         self.serif.push(chunk.as_bytes());
@@ -1333,6 +1334,7 @@ impl DocScanner {
         self.feed_str(&pending);
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn finish_scan(mut self) -> ScanResult {
         if let Some(pending) = &self.pending {
             let is_xhtml = blitz_html::is_xhtml_document(pending);
