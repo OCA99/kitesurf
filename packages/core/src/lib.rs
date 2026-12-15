@@ -529,6 +529,15 @@ static SCRIPTING_UA_SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
     )
 });
 
+fn configure_html_parser(config: &mut DocumentConfig, scripting: bool) {
+    if scripting {
+        config.html_parser_provider = Some(Arc::new(ScriptingHtmlProvider));
+        config.ua_stylesheets.push(SCRIPTING_UA_SHEET.clone());
+    } else {
+        config.html_parser_provider = Some(Arc::new(HtmlProvider));
+    }
+}
+
 /// Parses `html` with the parser's scripting flag set to `scripting`, for the whole document and
 /// every later fragment parse; with it on, `<noscript>` holds raw text and generates no box.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
@@ -537,12 +546,7 @@ pub(crate) fn parse_html_document(
     mut config: DocumentConfig,
     scripting: bool,
 ) -> HtmlDocument {
-    if scripting {
-        config.html_parser_provider = Some(Arc::new(ScriptingHtmlProvider));
-        config.ua_stylesheets.push(SCRIPTING_UA_SHEET.clone());
-    } else {
-        config.html_parser_provider = Some(Arc::new(HtmlProvider));
-    }
+    configure_html_parser(&mut config, scripting);
     HtmlDocument::from_html_with_scripting(html, config, scripting)
 }
 
@@ -551,12 +555,7 @@ fn parse_html_parts_deferred(
     mut config: DocumentConfig,
     scripting: bool,
 ) -> HtmlDocument {
-    if scripting {
-        config.html_parser_provider = Some(Arc::new(ScriptingHtmlProvider));
-        config.ua_stylesheets.push(SCRIPTING_UA_SHEET.clone());
-    } else {
-        config.html_parser_provider = Some(Arc::new(HtmlProvider));
-    }
+    configure_html_parser(&mut config, scripting);
     HtmlDocument::from_html_parts_with_scripting_deferred(parts, config, scripting)
 }
 
