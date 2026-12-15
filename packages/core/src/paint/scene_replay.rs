@@ -2242,18 +2242,18 @@ fn same_rgba_row(left: &[u8], right: &[u8]) -> bool {
         let (left, tail_left) = left.as_chunks::<64>();
         let (right, tail_right) = right.as_chunks::<64>();
         for (a, b) in left.iter().zip(right) {
-            let mut diff = i32x4_splat(0);
-            for offset in [0, 16, 32, 48] {
-                // SAFETY: each load lies within its 64-byte chunk; loads may be unaligned.
-                let (a, b) = unsafe {
-                    (
-                        v128_load(a.as_ptr().add(offset).cast()),
-                        v128_load(b.as_ptr().add(offset).cast()),
-                    )
-                };
-                diff = v128_or(diff, v128_xor(a, b));
-            }
-            if v128_any_true(diff) {
+            let load = |s: &[u8; 64], offset: usize| {
+                u64x2(
+                    u64::from_le_bytes(s[offset..offset + 8].try_into().unwrap()),
+                    u64::from_le_bytes(s[offset + 8..offset + 16].try_into().unwrap()),
+                )
+            };
+            let d0 = v128_xor(load(a, 0), load(b, 0));
+            let d1 = v128_xor(load(a, 16), load(b, 16));
+            let d2 = v128_xor(load(a, 32), load(b, 32));
+            let d3 = v128_xor(load(a, 48), load(b, 48));
+            let diff = v128_or(v128_or(d0, d1), v128_or(d2, d3));
+            if u8x16_bitmask(diff) != 0 {
                 return false;
             }
         }
