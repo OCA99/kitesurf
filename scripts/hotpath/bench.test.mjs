@@ -29,6 +29,24 @@ setup();
 setup();
 assert.deepEqual(runs, [selected.source]);
 
+const smoke = execFileSync(
+  process.execPath,
+  [
+    resolve(import.meta.dirname, "bench.mjs"),
+    process.argv[2],
+    "boa.numeric",
+    "--aa",
+    "--quick",
+    "--json",
+  ],
+  { encoding: "utf8" },
+);
+const { calibration, cases: noise } = JSON.parse(smoke);
+assert.equal(calibration, true);
+assert.equal(noise.length, 1);
+assert.equal(noise[0].name, "boa.numeric");
+assert.equal(noise[0].wallNs.pairs.length, 2);
+
 const output = execFileSync(
   process.execPath,
   [resolve(import.meta.dirname, "bench.mjs"), process.argv[2], "*", "--quick", "--json"],

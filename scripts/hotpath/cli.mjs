@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { printComparison } from "./compare.mjs";
+import { calibration, printComparison } from "./compare.mjs";
 import { mergeReports, selectCases } from "./remote.mjs";
 import { buildBaseline, candidateRevision } from "./revision.mjs";
 
@@ -23,13 +23,20 @@ async function remote(args) {
     allowPositionals: true,
     options: {
       remote: { type: "boolean" },
+      aa: { type: "boolean" },
       quick: { type: "boolean" },
       json: { type: "boolean" },
       compare: { type: "string" },
     },
   });
-  if (!values.compare || positionals.length > 1)
-    throw new Error("usage: bench:core [case-glob] --remote --compare ref [--quick] [--json]");
+  if (
+    Boolean(values.aa) === Boolean(values.compare) ||
+    values.compare === "" ||
+    positionals.length > 1
+  )
+    throw new Error(
+      "usage: bench:core [case-glob] --remote (--compare ref | --aa) [--quick] [--json]",
+    );
   if (process.env.HOTPATH_OUTPUT_PATH) throw new Error("Use --json and redirect stdout");
   const root = process.cwd();
   const candidate = candidateRevision(root);
@@ -42,16 +49,25 @@ async function remote(args) {
     labels.split("\n").map((label) => label.slice(prefix.length)),
     positionals[0],
   );
-  const { commit, dir } = await buildBaseline(root, values.compare, true);
-  const config = [
-    "--config=bazelflare",
-    "--inject_repository=bench_baseline=" + dir,
-    "--//scripts/hotpath:baseline=@bench_baseline//:core",
-  ];
+  const config = ["--config=bazelflare"];
+  let baseline;
+  if (values.aa) {
+    config.push("--//scripts/hotpath:baseline=//packages/core/pkg:kitesurf_core_bg.wasm");
+    console.error("A/A: both sides use the current Wasm and bindings");
+  } else {
+    const { commit, dir } = await buildBaseline(root, values.compare, true);
+    config.push(
+      "--inject_repository=bench_baseline=" + dir,
+      "--//scripts/hotpath:baseline=@bench_baseline//:core",
+    );
+    baseline = { ref: values.compare, commit };
+    console.error(
+      `Plain Wasm: ${commit} → ${candidate.commit}${candidate.dirty ? " (dirty)" : ""}`,
+    );
+  }
   // Test output paths survive between runs. Reject files left by a prior run
   // or overwritten by another client before we collect the reports.
   const invocation = randomUUID();
-  console.error(`Plain Wasm: ${commit} → ${candidate.commit}${candidate.dirty ? " (dirty)" : ""}`);
   if (values.quick) console.error("Smoke test only: do not compare --quick timings");
   execFileSync(
     "bazel",
@@ -72,14 +88,13 @@ async function remote(args) {
   if (!isDeepStrictEqual(candidateRevision(root), candidate))
     throw new Error("checkout changed while benchmarking");
   const logs = query("info", ...config, "bazel-testlogs");
-  const report = mergeReports(names, invocation, values.quick, (name) => {
+  const paired = mergeReports(names, invocation, values.quick, (name) => {
     const path = join(logs, "scripts/hotpath/remote_" + name, "test.outputs/report.json");
     return JSON.parse(readFileSync(path, "utf8"));
   });
+  const report = values.aa ? calibration(paired) : paired;
   if (values.json || process.env.HOTPATH_OUTPUT_FORMAT === "json")
-    console.log(
-      JSON.stringify({ baseline: { ref: values.compare, commit }, candidate, ...report }),
-    );
+    console.log(JSON.stringify({ baseline, candidate, ...report }));
   else printComparison(report);
 }
 

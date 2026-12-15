@@ -98,6 +98,31 @@ export function compare(run, quick) {
   return { environment, pairCount, confidence, cases };
 }
 
+function noise(metric, quick) {
+  const { pairs } = metric;
+  const changes = pairs.map(([a, b]) => Math.abs(100 * (b / a - 1)));
+  const valid = !quick && metric.changePct !== null;
+  return {
+    medianAbsPct: valid ? median(changes) : null,
+    maxAbsPct: valid ? Math.max(...changes) : null,
+    pairs,
+  };
+}
+
+/** @param {object} report
+ * @returns {object} */
+export function calibration(report) {
+  const quick = report.confidence === null;
+  const cases = report.cases.map(({ name, wallNs, cpuNs, flags, environment }) => ({
+    name,
+    wallNs: noise(wallNs, quick),
+    cpuNs: noise(cpuNs, quick),
+    flags,
+    environment,
+  }));
+  return { ...report, calibration: true, confidence: null, quick, cases };
+}
+
 function time(ns) {
   if (ns < 1000) return ns.toFixed(1) + " ns";
   if (ns < 1e6) return (ns / 1000).toFixed(2) + " µs";
@@ -109,6 +134,23 @@ const pct = (n) => (n == null ? "—" : (n > 0 ? "+" : "") + n.toFixed(1) + "%")
 /** @param {object} report
  * @returns {void} */
 export function printComparison(report) {
+  if (report.calibration) {
+    console.log(`A/A, ${report.pairCount} pairs of the same Wasm (absolute changes)`);
+    console.log("Case                  Wall median   Wall max   CPU median    CPU max");
+    for (const { name, wallNs, cpuNs, flags } of report.cases) {
+      const values = [wallNs.medianAbsPct, wallNs.maxAbsPct, cpuNs.medianAbsPct, cpuNs.maxAbsPct];
+      const columns = values.map((v) => (v == null ? "—" : v.toFixed(2) + "%").padStart(11));
+      console.log([name.padEnd(20), ...columns, ...flags].join(" "));
+    }
+  } else printChanges(report);
+  const warnings = new Set(report.environment?.warnings);
+  for (const row of report.cases) {
+    for (const warning of row.environment?.warnings ?? []) warnings.add(warning);
+  }
+  for (const warning of warnings) console.error(warning);
+}
+
+function printChanges(report) {
   const ci = report.confidence ? `${(report.confidence * 100).toFixed(1)}% CI` : "CI";
   console.log(`Wall time, ${report.pairCount} pairs (negative is faster)`);
   console.log(
@@ -132,9 +174,4 @@ export function printComparison(report) {
         `  Median live byte change per batch: ${liveBytesDelta.baseline} → ${liveBytesDelta.candidate}`,
       );
   }
-  const warnings = new Set(report.environment?.warnings);
-  for (const row of report.cases) {
-    for (const warning of row.environment?.warnings ?? []) warnings.add(warning);
-  }
-  for (const warning of warnings) console.error(warning);
 }

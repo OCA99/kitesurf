@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compare } from "./compare.mjs";
+import { calibration, compare } from "./compare.mjs";
 import { mergeReports, selectCases } from "./remote.mjs";
 
 function result(name, ns, flags = []) {
@@ -55,6 +55,25 @@ test("quick runs exercise both orders without claiming confidence", () => {
   assert.equal(c.confidence, null);
   assert.equal(c.cases[0].wallNs.verdict, "smoke");
   assert.equal(c.cases[0].wallNs.intervalPct, null);
+});
+
+test("calibration measures absolute noise instead of declaring a winner", () => {
+  const paired = compare((side, pair) =>
+    report(
+      result("a", side === "baseline" ? 100 : pair % 2 ? 75 : 150, ["highVariance"]),
+      result("b", 1, ["atFloor"]),
+    ),
+  );
+  const { cases, confidence } = calibration(paired);
+  assert.equal(confidence, null);
+  assert.equal(cases[0].wallNs.medianAbsPct, 37.5);
+  assert.equal(cases[0].cpuNs.maxAbsPct, 50);
+  assert.deepEqual(cases[0].flags, ["highVariance"]);
+  assert.equal(cases[0].wallNs.pairs.length, 6);
+  assert(!("verdict" in cases[0].wallNs));
+  assert.equal(cases[1].wallNs.medianAbsPct, null);
+  const smoke = calibration(compare(() => report(result("a", 20)), true));
+  assert.equal(smoke.cases[0].wallNs.maxAbsPct, null);
 });
 
 test("retained bytes stay signed and separate from the latency verdict", () => {

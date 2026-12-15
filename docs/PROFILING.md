@@ -138,6 +138,12 @@ entirely above or below zero gives a regression or improvement. Treat
 the measurement floor are inconclusive. `--quick` runs two pairs to check
 the setup and gives no verdict.
 
+Use `--aa` instead of `--compare` to run the same Wasm and bindings on
+both sides. The table reports median and maximum absolute paired changes
+for wall and CPU time, not a speedup or significance threshold. JSON keeps
+the raw pairs. Repeat on the same host class and case before interpreting
+small differences. Smoke runs and measurement-floor results omit percentages.
+
 ### Run comparisons on Bazelflare
 
 Maintainers on Linux x86-64 with [Bazelflare access](../CONTRIBUTING.md#development-setup)
@@ -148,7 +154,7 @@ pnpm run bench:core layout.reflow --compare origin/main --remote
 pnpm --silent run bench:core 'layout.*' --compare HEAD --remote --quick --json
 ```
 
-`--remote` requires `--compare`. Both revisions must support the
+`--remote` requires `--compare` or `--aa` (plain Wasm only). Both revisions must support the
 `bazelflare` build configuration. Bazel can reuse compiled artifacts, but
 each invocation reruns the measurements. A failed remote run does not
 fall back to local timings.
@@ -157,8 +163,7 @@ Each case runs as one test on the default pool, with both versions and
 all pairs on the same executor. Different cases can run concurrently on
 different machines, so remote JSON puts `environment` under each case
 rather than at the top level. On a shared executor, check the noise
-before interpreting a small change: run against `HEAD` from a clean tree
-a few times and inspect the intervals.
+before interpreting a small change: repeat `--aa --remote` on the same cases.
 
 ## Prototype: time Rust functions inside PageScript Wasm
 
