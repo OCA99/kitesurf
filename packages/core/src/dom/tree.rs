@@ -719,6 +719,13 @@ impl OuterHtmlBytes {
     /// Up to `max` (at least 1) further bytes; empty once everything has been read.
     #[wasm_bindgen(js_name = "nextChunk")]
     pub fn next_chunk(&mut self, max: usize) -> Vec<u8> {
+        self.next_chunk_inner(max)
+    }
+}
+
+impl OuterHtmlBytes {
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn next_chunk_inner(&mut self, max: usize) -> Vec<u8> {
         let end = self.bytes.len().min(self.read.saturating_add(max.max(1)));
         let chunk = self.bytes[self.read..end].to_vec();
         self.read = end;
@@ -974,6 +981,13 @@ impl OuterHtmlStream {
     /// a torn stream always ends short of `byteLength`.
     #[wasm_bindgen(js_name = "nextChunk")]
     pub fn next_chunk(&mut self, dom: &DomHandle, max: usize) -> Vec<u8> {
+        self.next_chunk_inner(dom, max)
+    }
+}
+
+impl OuterHtmlStream {
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn next_chunk_inner(&mut self, dom: &DomHandle, max: usize) -> Vec<u8> {
         let remaining = self.len - self.emitted;
         if remaining == 0 || self.torn {
             return Vec::new();
@@ -1028,6 +1042,16 @@ impl DomHandle {
     /// `outerHTMLBytes` then.
     #[wasm_bindgen(js_name = "outerHTMLStream")]
     pub fn outer_html_stream(
+        &self,
+        node_id: u32,
+        marker: &str,
+        doctype: &str,
+    ) -> Option<OuterHtmlStream> {
+        self.outer_html_stream_inner(node_id, marker, doctype)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn outer_html_stream_inner(
         &self,
         node_id: u32,
         marker: &str,
@@ -1581,6 +1605,7 @@ impl DomHandle {
         OuterHtmlBytes::from_vec(self.outer_html_utf8(node_id, marker, doctype))
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn outer_html_utf8(&self, node_id: u32, marker: &str, doctype: &str) -> Vec<u8> {
         let Some(internal_id) = self.resolve_node_id(node_id) else {
             return Vec::new();

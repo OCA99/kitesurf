@@ -1253,6 +1253,7 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub(crate) fn boa_str_to_v8(s: &JsString) -> JsValue {
     if s.len() > 64 {
         return JsValue::from_str(&key_string(s));
@@ -1998,6 +1999,7 @@ fn v8_plain_object_to_boa(v: JsValue, check_promise: bool, ctx: &mut Context) ->
     proxy.into()
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn v8_to_boa_classified(
     v: JsValue,
     receiver: Option<(Option<&str>, (u64, &JsObject))>,

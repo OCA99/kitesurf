@@ -5,6 +5,7 @@
 import * as core from "./core.js";
 import { registerJsCases } from "./js-cases.mjs";
 import { registerLayoutCases } from "./layout-cases.mjs";
+import { registerStringCases } from "./string-cases.mjs";
 import wasm from "./core.wasm";
 import article from "./article.html";
 import sans from "./sans";
@@ -150,5 +151,6 @@ export default {
 
     registerLayoutCases({ run, create, check, laidOut });
     registerJsCases({ run, create, check, laidOut });
+    registerStringCases({ run, create, check, laidOut });
   },
 };

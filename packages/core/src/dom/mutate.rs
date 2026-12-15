@@ -664,6 +664,11 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "setNodeText")]
     pub fn set_node_text(&self, node_id: u32, text: &str) -> bool {
+        self.set_node_text_inner(node_id, text)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn set_node_text_inner(&self, node_id: u32, text: &str) -> bool {
         let Some(nid) = self.resolve_node_id(node_id) else {
             return false;
         };
