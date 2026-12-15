@@ -369,6 +369,7 @@ fn foreign_scope_of(name: &[u8]) -> Option<ForeignScope> {
 struct ForeignFrame {
     scope: ForeignScope,
     html_open: IntegrationHtml,
+    foreign_templates: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -417,6 +418,9 @@ impl ScanState {
             foreign_len: self.foreign_stack.len(),
             html_open_len,
         });
+        if let Some(frame) = self.foreign_stack.last_mut() {
+            frame.html_open.push_template_barrier();
+        }
     }
 
     #[inline]
@@ -436,6 +440,21 @@ impl ScanState {
     }
 
     #[inline]
+    fn close_foreign_template(&mut self) -> bool {
+        if !self.in_foreign_content() {
+            return false;
+        }
+        let Some(top) = self.foreign_stack.last_mut() else {
+            return false;
+        };
+        if top.foreign_templates == 0 {
+            return false;
+        }
+        top.foreign_templates -= 1;
+        true
+    }
+
+    #[inline]
     fn on_simple_start_tag(&mut self, name: &[u8], self_closing: bool, xml_closed: bool) {
         match name {
             b"canvas" => self.source.on_full_outline(),
@@ -451,10 +470,8 @@ impl ScanState {
                     self.push_foreign_scope(ForeignScope::Math);
                 }
             }
-            b"template" => {
-                if !xml_closed {
-                    self.open_html_template();
-                }
+            b"template" if !xml_closed => {
+                self.open_html_template();
             }
             _ => {}
         }
@@ -495,6 +512,7 @@ impl ScanState {
         self.foreign_stack.push(ForeignFrame {
             scope,
             html_open: IntegrationHtml::new(),
+            foreign_templates: 0,
         });
         self.segment_counts[scope as usize] += 1;
         if scope == ForeignScope::Svg {
@@ -601,6 +619,11 @@ impl ScanState {
                 self.style_foreign_depth = Some(self.foreign_stack.len());
             }
             "script" => self.start_script(tag, true),
+            "template" if !tag.self_closing => {
+                if let Some(top) = self.foreign_stack.last_mut() {
+                    top.foreign_templates += 1;
+                }
+            }
             _ => {}
         }
         true
@@ -655,7 +678,7 @@ impl ScanState {
             self.close_foreign_scope(scope);
             return;
         }
-        if name == b"template" && !self.in_foreign_content() {
+        if name == b"template" && !self.close_foreign_template() {
             self.close_html_template();
         }
     }
@@ -815,7 +838,8 @@ impl TokenSink for ScanSink {
     type Handle = ();
 
     fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
-        self.state.borrow().current_node_is_foreign()
+        let s = self.state.borrow();
+        s.is_xhtml || s.current_node_is_foreign()
     }
 
     #[inline(always)]
@@ -867,7 +891,7 @@ impl TokenSink for ScanSink {
             if foreign_scope_of(name_bytes).is_some()
                 || matches!(
                     name_bytes,
-                    b"style" | b"script" | b"text" | b"canvas" | b"iframe"
+                    b"style" | b"script" | b"text" | b"canvas" | b"iframe" | b"template"
                 )
                 || (!s.is_xhtml && (is_foreign_breakout_tag(name_bytes) || name_bytes == b"font"))
             {

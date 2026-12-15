@@ -289,6 +289,10 @@ impl IntegrationHtml {
         }
     }
 
+    pub(super) fn push_template_barrier(&mut self) {
+        self.push_open(HtmlOpen::new(b"template"));
+    }
+
     pub(super) fn close_end(&mut self, name: &[u8], html_rules: bool) {
         if html_rules {
             self.close_integration_html_end(name);

@@ -1750,6 +1750,50 @@ fn integration_template_close_unwinds_open_html_children() {
 }
 
 #[test]
+fn foreign_template_end_tag_closes_enclosing_html_template() {
+    let cases = [
+        "<template><svg></template><script>window.x=1</script>",
+        "<template><math></template><script>window.x=1</script>",
+        "<svg><foreignObject><template></foreignObject></template></svg><script>window.x=1</script>",
+        "<svg><foreignObject><div><template></div></foreignObject></template></svg><script>window.x=1</script>",
+        "<svg><foreignObject><template><svg></template></foreignObject><script/></svg><script>window.x=1</script>",
+    ];
+    for html in cases {
+        check(html);
+        let whole = scan_value(html);
+        let scripts = whole["scripts"].as_array().unwrap();
+        assert_eq!(scripts.len(), 1, "{html}: {whole}");
+        assert_eq!(scripts[0]["body"], "window.x=1", "{html}: {whole}");
+        for chunk in [1usize, 7, 64] {
+            assert_eq!(scan_in_chunks(html, chunk), whole, "{html} chunk={chunk}");
+        }
+    }
+}
+
+#[test]
+fn xhtml_cdata_text_is_scanned_for_fonts() {
+    let cjk =
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p><![CDATA[漢字]]></p></body></html>";
+    let emoji =
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p><![CDATA[😀]]></p></body></html>";
+    let arab =
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p><![CDATA[مرحبا]]></p></body></html>";
+    assert_eq!(scan_value(cjk)["source"]["fonts"]["cjk"], true);
+    assert_eq!(scan_value(emoji)["source"]["fonts"]["emoji"], true);
+    assert!(scan_value(arab)["source"]["fonts"]["scripts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|script| script.as_str() == Some("Arab")));
+    for html in [cjk, emoji, arab] {
+        let whole = scan_value(html);
+        for chunk in [1usize, 7, 64] {
+            assert_eq!(scan_in_chunks(html, chunk), whole, "{html} chunk={chunk}");
+        }
+    }
+}
+
+#[test]
 fn integration_scope_barriers_ignore_broad_special_tags() {
     let html =
         "<svg><text>a</text><foreignObject><div><section></div></foreignObject></svg><p>漢</p>";
