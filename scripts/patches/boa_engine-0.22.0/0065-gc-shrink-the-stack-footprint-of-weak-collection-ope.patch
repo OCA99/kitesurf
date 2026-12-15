@@ -1,0 +1,1099 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Tue, 15 Dec 2026 09:27:17 +0000
+Subject: [PATCH] gc: shrink the stack footprint of weak collection operations
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Keep borrows short and move cleanup notification out of the finalizer's frame. Neither a temporary borrow nor a pending notification should keep a target alive.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/builtins/finalization_registry/mod.rs | 604 +++++++++++++++-------
+ src/builtins/weak_map/mod.rs              |  82 ++-
+ src/builtins/weak_set/mod.rs              | 191 +++++--
+ 3 files changed, 598 insertions(+), 279 deletions(-)
+
+diff --git a/src/builtins/finalization_registry/mod.rs b/src/builtins/finalization_registry/mod.rs
+index ad41948..cd6349e 100644
+--- a/src/builtins/finalization_registry/mod.rs
++++ b/src/builtins/finalization_registry/mod.rs
+@@ -8,7 +8,7 @@ use std::{
+ use boa_gc::{Ephemeron, Finalize, Gc, Trace, WeakGc};
+
+ use crate::{
+-    Context, JsArgs, JsData, JsObject, JsResult, JsSymbol, JsValue, JsVariant,
++    Context, JsArgs, JsData, JsObject, JsResult, JsSymbol, JsValue,
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+     job::{Job, JobCallback, NativeAsyncJob},
+     js_error, js_string,
+@@ -33,19 +33,36 @@ struct CleanupSignaler(#[unsafe_ignore_trace] Cell<Option<async_channel::WeakSen
+
+ impl Finalize for CleanupSignaler {
+     fn finalize(&self) {
+-        if let Some(sender) = self.0.take()
+-            && let Some(sender) = sender.upgrade()
+-        {
+-            // We don't need to handle errors:
+-            // - If the channel is full, the `FinalizationRegistry` has already
+-            //   been enqueued for cleanup.
+-            // - If the channel is closed, the `FinalizationRegistry` was
+-            //   GC'd, so we don't need to worry about cleanups.
+-            let _ = sender.try_send(());
++        if let Some(sender) = upgrade_cleanup_sender(self.0.take()) {
++            notify_cleanup(sender);
+         }
+     }
+ }
+
++/// Upgrades the weak cleanup sender of a finalized target.
++#[inline(never)]
++fn upgrade_cleanup_sender(
++    sender: Option<async_channel::WeakSender<()>>,
++) -> Option<async_channel::Sender<()>> {
++    sender?.upgrade()
++}
++
++/// Notifies a `FinalizationRegistry` that one of its targets was collected.
++#[inline(never)]
++fn notify_cleanup(sender: async_channel::Sender<()>) {
++    // We don't need to handle errors:
++    // - If the channel is full, the `FinalizationRegistry` has already
++    //   been enqueued for cleanup.
++    // - If the channel is closed, the `FinalizationRegistry` was
++    //   GC'd, so we don't need to worry about cleanups.
++    let try_send: fn(
++        &async_channel::Sender<()>,
++        (),
++    ) -> Result<(), async_channel::TrySendError<()>> =
++        std::hint::black_box(async_channel::Sender::<()>::try_send);
++    let _ = try_send(&sender, ());
++}
++
+ ///  A cell tracked by a [`FinalizationRegistry`].
+ #[derive(Trace, Finalize)]
+ pub(crate) struct RegistryCell {
+@@ -117,82 +134,173 @@ impl BuiltInConstructor for FinalizationRegistry {
+         }
+
+         // 2. If IsCallable(cleanupCallback) is false, throw a TypeError exception.
+-        let callback = args
+-            .get_or_undefined(0)
+-            .as_object()
+-            .and_then(JsFunction::from_object)
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "FinalizationRegistry: \
+-                        cleanup callback of registry must be callable"
+-                )
+-            })?;
+-
+-        // 3. Let finalizationRegistry be ? OrdinaryCreateFromConstructor(NewTarget,
+-        //    "%FinalizationRegistry.prototype%", « [[Realm]], [[CleanupCallback]], [[Cells]] »).
+-        let prototype = get_prototype_from_constructor(
+-            new_target,
+-            StandardConstructors::finalization_registry,
+-            context,
+-        )?;
++        let callback = cleanup_callback_arg(args)?;
+
+-        // 4. Let fn be the active function object.
+-        // 5. Set finalizationRegistry.[[Realm]] to fn.[[Realm]].
+-        let realm = context.vm.frame().realm.clone();
++        // 3-7. Create the registry and schedule its cleanup job.
++        let registry = create_registry(new_target, callback, context)?;
+
+-        // 6. Set finalizationRegistry.[[CleanupCallback]] to HostMakeJobCallback(cleanupCallback).
+-        let callback = context.host_hooks().make_job_callback(callback, context);
++        // 8. Return finalizationRegistry.
++        Ok(registry.upcast().into())
++    }
++}
+
+-        // 7. Set finalizationRegistry.[[Cells]] to a new empty List.
+-        let cells = Vec::new();
++/// Validates the cleanup callback argument of the `FinalizationRegistry` constructor.
++#[inline(never)]
++fn cleanup_callback_arg(args: &[JsValue]) -> JsResult<JsFunction> {
++    args.get_or_undefined(0)
++        .as_object()
++        .and_then(JsFunction::from_object)
++        .ok_or_else(|| {
++            js_error!(
++                TypeError: "FinalizationRegistry: \
++                    cleanup callback of registry must be callable"
++            )
++        })
++}
+
+-        let (sender, receiver) = async_channel::bounded(1);
++/// Resolves the prototype of a `FinalizationRegistry` from its `new_target`.
++#[inline(never)]
++fn prototype_from_new_target(
++    new_target: &JsValue,
++    context: &mut Context,
++) -> JsResult<JsObject> {
++    get_prototype_from_constructor(
++        new_target,
++        StandardConstructors::finalization_registry,
++        context,
++    )
++}
+
+-        let registry = JsObject::new_unique(
+-            prototype,
+-            FinalizationRegistry {
+-                realm,
+-                callback,
+-                cells,
+-                cleanup_notifier: sender,
+-            },
+-        );
++/// Creates the cleanup notification channel for a `FinalizationRegistry`.
++#[inline(never)]
++fn new_cleanup_channel() -> (async_channel::Sender<()>, async_channel::Receiver<()>) {
++    let bounded: fn(usize) -> (async_channel::Sender<()>, async_channel::Receiver<()>) =
++        std::hint::black_box(async_channel::bounded::<()>);
++    bounded(1)
++}
+
+-        let weak_registry = WeakGc::new(registry.inner());
++/// Creates a `FinalizationRegistry` object from its constructor state.
++#[inline(never)]
++fn new_registry_object(
++    prototype: JsObject,
++    callback: JobCallback,
++    realm: Realm,
++    cells: Vec<RegistryCell>,
++    cleanup_notifier: async_channel::Sender<()>,
++) -> JsObject<FinalizationRegistry> {
++    let new_unique: fn(JsObject, FinalizationRegistry) -> JsObject<FinalizationRegistry> =
++        std::hint::black_box(JsObject::<FinalizationRegistry>::new_unique::<JsObject>);
++    new_unique(
++        prototype,
++        FinalizationRegistry {
++            realm,
++            callback,
++            cells,
++            cleanup_notifier,
++        },
++    )
++}
+
+-        {
+-            async fn inner_cleanup(
+-                weak_registry: WeakGc<VTableObject<FinalizationRegistry>>,
+-                receiver: async_channel::Receiver<()>,
+-                context: &RefCell<&mut Context>,
+-            ) -> JsResult<JsValue> {
+-                let Ok(()) = receiver.recv().await else {
+-                    return Ok(JsValue::undefined());
+-                };
+-
+-                let Some(registry) = weak_registry.upgrade().map(JsObject::from_inner) else {
+-                    return Ok(JsValue::undefined());
+-                };
+-
+-                let result = FinalizationRegistry::cleanup(&registry, &mut context.borrow_mut());
+-
+-                context
+-                    .borrow_mut()
+-                    .enqueue_job(Job::FinalizationRegistryCleanupJob(NativeAsyncJob::new(
+-                        async move |context| inner_cleanup(weak_registry, receiver, context).await,
+-                    )));
+-
+-                result.map(|()| JsValue::undefined())
+-            }
+-
+-            context.enqueue_job(Job::FinalizationRegistryCleanupJob(NativeAsyncJob::new(
+-                async move |ctx| inner_cleanup(weak_registry, receiver, ctx).await,
+-            )));
+-        }
++/// Creates the weak reference used by a `FinalizationRegistry` cleanup job.
++#[inline(never)]
++fn weak_registry_ref(
++    registry: &JsObject<FinalizationRegistry>,
++) -> WeakGc<VTableObject<FinalizationRegistry>> {
++    WeakGc::new(registry.inner())
++}
+
+-        // 8. Return finalizationRegistry.
+-        Ok(registry.upcast().into())
++/// Schedules the next cleanup job for a `FinalizationRegistry`.
++#[inline(never)]
++fn enqueue_cleanup_job(
++    weak_registry: WeakGc<VTableObject<FinalizationRegistry>>,
++    receiver: async_channel::Receiver<()>,
++    context: &mut Context,
++) {
++    context.enqueue_job(Job::FinalizationRegistryCleanupJob(NativeAsyncJob::new(
++        async move |context| {
++            let mut fut = std::pin::pin!(inner_cleanup(
++                weak_registry,
++                receiver,
++                context,
++            ));
++            let fut: std::pin::Pin<
++                &mut dyn Future<Output = JsResult<JsValue>>,
++            > = fut.as_mut();
++            fut.await
++        },
++    )));
++}
++
++/// Creates a `FinalizationRegistry` object and schedules its cleanup job.
++#[inline(never)]
++fn create_registry(
++    new_target: &JsValue,
++    callback: JsFunction,
++    context: &mut Context,
++) -> JsResult<JsObject<FinalizationRegistry>> {
++    // 3. Let finalizationRegistry be ? OrdinaryCreateFromConstructor(NewTarget,
++    //    "%FinalizationRegistry.prototype%", « [[Realm]], [[CleanupCallback]], [[Cells]] »).
++    let prototype = prototype_from_new_target(new_target, context)?;
++
++    // 4. Let fn be the active function object.
++    // 5. Set finalizationRegistry.[[Realm]] to fn.[[Realm]].
++    let realm = context.vm.frame().realm.clone();
++
++    // 6. Set finalizationRegistry.[[CleanupCallback]] to HostMakeJobCallback(cleanupCallback).
++    let callback = context.host_hooks().make_job_callback(callback, context);
++
++    // 7. Set finalizationRegistry.[[Cells]] to a new empty List.
++    let cells = Vec::new();
++
++    let (sender, receiver) = new_cleanup_channel();
++
++    let registry = new_registry_object(prototype, callback, realm, cells, sender);
++
++    let weak_registry = weak_registry_ref(&registry);
++    enqueue_cleanup_job(weak_registry, receiver, context);
++
++    Ok(registry)
++}
++
++/// Waits for a cleanup signal and runs one `FinalizationRegistry` cleanup pass.
++async fn inner_cleanup(
++    weak_registry: WeakGc<VTableObject<FinalizationRegistry>>,
++    receiver: async_channel::Receiver<()>,
++    context: &RefCell<&mut Context>,
++) -> JsResult<JsValue> {
++    let received = {
++        let mut recv = std::pin::pin!(receiver.recv());
++        let recv: std::pin::Pin<
++            &mut dyn Future<Output = Result<(), async_channel::RecvError>>,
++        > = recv.as_mut();
++        recv.await.is_ok()
++    };
++    if !received {
++        return Ok(JsValue::undefined());
+     }
++
++    let Some(result) = run_registry_cleanup(&weak_registry, context) else {
++        return Ok(JsValue::undefined());
++    };
++
++    enqueue_cleanup_job(weak_registry, receiver, &mut context.borrow_mut());
++
++    result.map(|()| JsValue::undefined())
++}
++
++/// Runs one cleanup pass if the registry is still alive.
++#[inline(never)]
++fn run_registry_cleanup(
++    weak_registry: &WeakGc<VTableObject<FinalizationRegistry>>,
++    context: &RefCell<&mut Context>,
++) -> Option<JsResult<()>> {
++    let Some(registry) = weak_registry.upgrade().map(JsObject::from_inner) else {
++        return None;
++    };
++    Some(FinalizationRegistry::cleanup(
++        &registry,
++        &mut context.borrow_mut(),
++    ))
+ }
+
+ impl FinalizationRegistry {
+@@ -205,78 +313,23 @@ impl FinalizationRegistry {
+         let this = this.as_object();
+         let mut registry = this
+             .as_ref()
+-            .and_then(JsObject::downcast_mut::<Self>)
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "FinalizationRegistry.prototype.register: \
+-                        invalid object type for `this`",
+-                )
+-            })?;
++            .and_then(downcast_registry_mut)
++            .ok_or_else(invalid_registry_error)?;
+
+         let target = args.get_or_undefined(0);
+         let held_value = args.get_or_undefined(1);
+         let unregister_token = args.get_or_undefined(2);
+
+         // 3. If CanBeHeldWeakly(target) is false, throw a TypeError exception.
+-        //
+-        // [`CanBeHeldWeakly ( v )`](https://tc39.es/ecma262/#sec-canbeheldweakly)
+-        //
+-        // 1. If v is an Object, return true.
+-        // 2. If v is a Symbol and KeyForSymbol(v) is undefined, return true.
+-        // 3. Return false.
+-        //
+-        // TODO: support Symbols
+-        let Some(target_obj) = target.as_object() else {
+-            return Err(js_error!(
+-                TypeError: "FinalizationRegistry.prototype.register: \
+-                    `target` must be an Object or Symbol",
+-            ));
+-        };
+-
+         // 4. If SameValue(target, heldValue) is true, throw a TypeError exception.
+-        if target == held_value {
+-            return Err(js_error!(
+-                TypeError: "FinalizationRegistry.prototype.register: \
+-                    `heldValue` cannot be the same as `target`"
+-            ));
+-        }
++        let target_obj = register_target(target, held_value)?;
+
+         // 5. If CanBeHeldWeakly(unregisterToken) is false, then
+-        //
+-        // // [`CanBeHeldWeakly ( v )`](https://tc39.es/ecma262/#sec-canbeheldweakly)
+-        //
+-        // 1. If v is an Object, return true.
+-        // 2. If v is a Symbol and KeyForSymbol(v) is undefined, return true.
+-        // 3. Return false.
+-        //
+-        // TODO: support Symbols
+-        let unregister_token = match unregister_token.variant() {
+-            JsVariant::Object(obj) => Some(WeakGc::new(obj.inner())),
+-            // b. Set unregisterToken to empty.
+-            JsVariant::Undefined => None,
+-            // a. If unregisterToken is not undefined, throw a TypeError exception.
+-            _ => {
+-                return Err(js_error!(
+-                    TypeError: "FinalizationRegistry.prototype.register: \
+-                        `unregisterToken` must be an Object, a Symbol, or undefined",
+-                ));
+-            }
+-        };
++        let unregister_token = register_token(unregister_token)?;
+
+         // 6. Let cell be the Record { [[WeakRefTarget]]: target, [[HeldValue]]: heldValue, [[UnregisterToken]]: unregisterToken }.
+-        let cell = RegistryCell {
+-            target: Ephemeron::new(
+-                target_obj.inner(),
+-                CleanupSignaler(Cell::new(Some(
+-                    registry.cleanup_notifier.clone().downgrade(),
+-                ))),
+-            ),
+-            held_value: held_value.clone(),
+-            unregister_token,
+-        };
+-
+         // 7. Append cell to finalizationRegistry.[[Cells]].
+-        registry.cells.push(cell);
++        register_cell(&mut registry, &target_obj, held_value, unregister_token);
+
+         // 8. Return undefined.
+         Ok(JsValue::undefined())
+@@ -291,13 +344,8 @@ impl FinalizationRegistry {
+         let this = this.as_object();
+         let mut registry = this
+             .as_ref()
+-            .and_then(JsObject::downcast_mut::<Self>)
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "FinalizationRegistry.prototype.register: \
+-                    invalid object type for `this`",
+-                )
+-            })?;
++            .and_then(downcast_registry_mut)
++            .ok_or_else(invalid_registry_error)?;
+
+         // 3. If CanBeHeldWeakly(unregisterToken) is false, throw a TypeError exception.\
+         //
+@@ -312,38 +360,11 @@ impl FinalizationRegistry {
+         let unregister_token = unregister_token
+             .as_ref()
+             .map(JsObject::inner)
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "FinalizationRegistry.prototype.unregister: \
+-                                `unregisterToken` must be an Object or a Symbol.",
+-                )
+-            })?;
++            .ok_or_else(unregister_token_error)?;
+
+         // 4. Let removed be false.
+-        let mut removed = false;
+-        let mut i = 0;
+         // 5. For each Record { [[WeakRefTarget]], [[HeldValue]], [[UnregisterToken]] } cell of finalizationRegistry.[[Cells]], do
+-        while i < registry.cells.len() {
+-            let cell = &registry.cells[i];
+-
+-            // a. If cell.[[UnregisterToken]] is not empty and SameValue(cell.[[UnregisterToken]], unregisterToken) is true, then
+-            if let Some(tok) = cell.unregister_token.as_ref()
+-                && let Some(tok) = tok.upgrade()
+-                && Gc::ptr_eq(&tok, unregister_token)
+-            {
+-                // i. Remove cell from finalizationRegistry.[[Cells]].
+-                let cell = registry.cells.swap_remove(i);
+-                let _key = cell.target.key();
+-                // TODO: it might be better to add a special ref for the value that
+-                // also preserves the original key instead.
+-                cell.target.value().and_then(|v| v.0.take());
+-
+-                // ii. Set removed to true.
+-                removed = true;
+-            } else {
+-                i += 1;
+-            }
+-        }
++        let removed = unregister_cells(&mut registry, unregister_token);
+
+         // 6. Return removed.
+         Ok(removed.into())
+@@ -373,31 +394,7 @@ impl FinalizationRegistry {
+             JobCallback::new(context.intrinsics().objects().throw_type_error(), ()),
+         );
+
+-        let mut i = 0;
+-        let result = loop {
+-            if i >= obj.borrow().data().cells.len() {
+-                break Ok(());
+-            }
+-            // 3. While finalizationRegistry.[[Cells]] contains a Record cell such that cell.[[WeakRefTarget]] is empty, an implementation may perform the following steps:
+-            if obj.borrow().data().cells[i].target.has_value() {
+-                i += 1;
+-            } else {
+-                // a. Choose any such cell.
+-                // b. Remove cell from finalizationRegistry.[[Cells]].
+-                let cell = obj.borrow_mut().data_mut().cells.swap_remove(i);
+-                // c. Perform ? HostCallJobCallback(callback, undefined, « cell.[[HeldValue]] »).
+-                let result = context.host_hooks().call_job_callback(
+-                    &callback,
+-                    &JsValue::undefined(),
+-                    slice::from_ref(&cell.held_value),
+-                    context,
+-                );
+-
+-                if let Err(err) = result {
+-                    break Err(err);
+-                }
+-            }
+-        };
++        let result = cleanup_some(obj, &callback, context);
+
+         obj.borrow_mut().data_mut().callback = callback;
+
+@@ -405,3 +402,214 @@ impl FinalizationRegistry {
+         result
+     }
+ }
++
++/// Downcasts a `FinalizationRegistry` object to its registry data.
++#[inline(never)]
++fn downcast_registry_mut(
++    object: &JsObject,
++) -> Option<crate::object::RefMut<'_, FinalizationRegistry>> {
++    object.downcast_mut::<FinalizationRegistry>()
++}
++
++/// Creates the error for a call with a non-`FinalizationRegistry` `this` value.
++#[cold]
++#[inline(never)]
++fn invalid_registry_error() -> crate::JsError {
++    js_error!(
++        TypeError: "FinalizationRegistry.prototype.register: \
++            invalid object type for `this`"
++    )
++}
++
++/// Creates the error for a non-object `unregisterToken` argument.
++#[cold]
++#[inline(never)]
++fn unregister_token_error() -> crate::JsError {
++    js_error!(
++        TypeError: "FinalizationRegistry.prototype.unregister: \
++            `unregisterToken` must be an Object or a Symbol."
++    )
++}
++
++/// Creates the error for an invalid `target` argument.
++#[cold]
++#[inline(never)]
++fn register_target_error() -> crate::JsError {
++    js_error!(
++        TypeError: "FinalizationRegistry.prototype.register: \
++            `target` must be an Object or Symbol"
++    )
++}
++
++/// Creates the error for a `heldValue` equal to `target`.
++#[cold]
++#[inline(never)]
++fn register_held_value_error() -> crate::JsError {
++    js_error!(
++        TypeError: "FinalizationRegistry.prototype.register: \
++            `heldValue` cannot be the same as `target`"
++    )
++}
++
++/// Creates the error for an invalid `unregisterToken` argument.
++#[cold]
++#[inline(never)]
++fn register_token_error() -> crate::JsError {
++    js_error!(
++        TypeError: "FinalizationRegistry.prototype.register: \
++            `unregisterToken` must be an Object, a Symbol, or undefined"
++    )
++}
++
++/// Validates the `target` and `heldValue` arguments of `FinalizationRegistry.prototype.register`.
++#[inline(never)]
++fn register_target(
++    target: &JsValue,
++    held_value: &JsValue,
++) -> JsResult<JsObject> {
++    // 3. If CanBeHeldWeakly(target) is false, throw a TypeError exception.
++    //
++    // [`CanBeHeldWeakly ( v )`](https://tc39.es/ecma262/#sec-canbeheldweakly)
++    //
++    // 1. If v is an Object, return true.
++    // 2. If v is a Symbol and KeyForSymbol(v) is undefined, return true.
++    // 3. Return false.
++    //
++    // TODO: support Symbols
++    let Some(target_obj) = target.as_object() else {
++        return Err(register_target_error());
++    };
++
++    // 4. If SameValue(target, heldValue) is true, throw a TypeError exception.
++    if target == held_value {
++        return Err(register_held_value_error());
++    }
++
++    Ok(target_obj)
++}
++
++/// Converts the `unregisterToken` argument of `FinalizationRegistry.prototype.register`.
++#[inline(never)]
++fn register_token(
++    unregister_token: &JsValue,
++) -> JsResult<Option<WeakGc<ErasedVTableObject>>> {
++    // 5. If CanBeHeldWeakly(unregisterToken) is false, then
++    //
++    // // [`CanBeHeldWeakly ( v )`](https://tc39.es/ecma262/#sec-canbeheldweakly)
++    //
++    // 1. If v is an Object, return true.
++    // 2. If v is a Symbol and KeyForSymbol(v) is undefined, return true.
++    // 3. Return false.
++    //
++    // TODO: support Symbols
++    if let Some(obj) = unregister_token.as_object() {
++        Ok(Some(WeakGc::new(obj.inner())))
++    } else if unregister_token.is_undefined() {
++        // b. Set unregisterToken to empty.
++        Ok(None)
++    } else {
++        // a. If unregisterToken is not undefined, throw a TypeError exception.
++        Err(register_token_error())
++    }
++}
++
++/// Appends a new cell for `target` to the registry's cell list.
++#[inline(never)]
++fn register_cell(
++    registry: &mut FinalizationRegistry,
++    target_obj: &JsObject,
++    held_value: &JsValue,
++    unregister_token: Option<WeakGc<ErasedVTableObject>>,
++) {
++    let cell = RegistryCell {
++        target: Ephemeron::new(
++            target_obj.inner(),
++            CleanupSignaler(Cell::new(Some(
++                registry.cleanup_notifier.clone().downgrade(),
++            ))),
++        ),
++        held_value: held_value.clone(),
++        unregister_token,
++    };
++
++    registry.cells.push(cell);
++}
++
++/// Removes every cell whose unregister token matches `unregister_token`.
++#[inline(never)]
++fn unregister_cells(
++    registry: &mut FinalizationRegistry,
++    unregister_token: &Gc<ErasedVTableObject>,
++) -> bool {
++    // 4. Let removed be false.
++    let mut removed = false;
++    let mut i = 0;
++    // 5. For each Record { [[WeakRefTarget]], [[HeldValue]], [[UnregisterToken]] } cell of finalizationRegistry.[[Cells]], do
++    while i < registry.cells.len() {
++        let cell = &registry.cells[i];
++
++        // a. If cell.[[UnregisterToken]] is not empty and SameValue(cell.[[UnregisterToken]], unregisterToken) is true, then
++        if let Some(tok) = cell.unregister_token.as_ref()
++            && let Some(tok) = tok.upgrade()
++            && Gc::ptr_eq(&tok, unregister_token)
++        {
++            // i. Remove cell from finalizationRegistry.[[Cells]].
++            let cell = registry.cells.swap_remove(i);
++            let _key = cell.target.key();
++            // TODO: it might be better to add a special ref for the value that
++            // also preserves the original key instead.
++            cell.target.value().and_then(|v| v.0.take());
++
++            // ii. Set removed to true.
++            removed = true;
++        } else {
++            i += 1;
++        }
++    }
++
++    removed
++}
++
++/// Calls the cleanup callback for every cell whose target has been collected.
++#[inline(never)]
++fn cleanup_some(
++    obj: &JsObject<FinalizationRegistry>,
++    callback: &JobCallback,
++    context: &mut Context,
++) -> JsResult<()> {
++    let mut i = 0;
++    loop {
++        if i >= obj.borrow().data().cells.len() {
++            return Ok(());
++        }
++        // 3. While finalizationRegistry.[[Cells]] contains a Record cell such that cell.[[WeakRefTarget]] is empty, an implementation may perform the following steps:
++        if obj.borrow().data().cells[i].target.has_value() {
++            i += 1;
++        } else {
++            // a. Choose any such cell.
++            // b. Remove cell from finalizationRegistry.[[Cells]].
++            cleanup_cell(obj, callback, i, context)?;
++        }
++    }
++}
++
++/// Removes one cell and calls the cleanup callback with its held value.
++#[inline(never)]
++fn cleanup_cell(
++    obj: &JsObject<FinalizationRegistry>,
++    callback: &JobCallback,
++    index: usize,
++    context: &mut Context,
++) -> JsResult<()> {
++    let cell = obj.borrow_mut().data_mut().cells.swap_remove(index);
++    // c. Perform ? HostCallJobCallback(callback, undefined, « cell.[[HeldValue]] »).
++    context
++        .host_hooks()
++        .call_job_callback(
++            callback,
++            &JsValue::undefined(),
++            slice::from_ref(&cell.held_value),
++            context,
++        )
++        .map(|_| ())
++}
+diff --git a/src/builtins/weak_map/mod.rs b/src/builtins/weak_map/mod.rs
+index 5ef5abc..1c5cc28 100644
+--- a/src/builtins/weak_map/mod.rs
++++ b/src/builtins/weak_map/mod.rs
+@@ -324,18 +324,14 @@ impl WeakMap {
+         };
+
+         // 4. For each Record { [[Key]], [[Value]] } p of M.[[WeakMapData]]
+-        if let Some(existing) = map.borrow().data().get(key.inner())
+-            && let Some(value) = existing.value()
+-        {
++        if let Some(value) = Self::get_existing_entry(&map, &key) {
+             // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
+-            return Ok(value.clone());
++            return Ok(value);
+         }
+
+         // 5-6. Insert the new record with provided value and return it.
+         let value = args.get_or_undefined(1).clone();
+-        map.borrow_mut()
+-            .data_mut()
+-            .insert(key.inner(), value.clone());
++        Self::insert_entry(&map, &key, &value);
+         Ok(value)
+     }
+
+@@ -357,15 +353,42 @@ impl WeakMap {
+     ) -> JsResult<JsValue> {
+         // 1. Let M be the this value.
+         // 2. Perform ? RequireInternalSlot(M, [[WeakMapData]]).
+-        let object = this.as_object();
+-        let map = object
++        let map = Self::get_or_insert_computed_map(this)?;
++
++        // 3. If CanBeHeldWeakly(key) is false, throw a TypeError exception.
++        // 4. If IsCallable(callback) is false, throw a TypeError exception.
++        let (key_value, key_obj, callback_fn) = Self::get_or_insert_computed_args(args)?;
++
++        // 5. For each Record { [[Key]], [[Value]] } p of M.[[WeakMapData]]
++        if let Some(value) = Self::get_existing_entry(&map, &key_obj) {
++            // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
++            return Ok(value);
++        }
++
++        // 6. Let value be ? Call(callback, undefined, « key »).
++        // 7. NOTE: The WeakMap may have been modified during execution of callback.
++        let value = Self::call_get_or_insert_computed(&callback_fn, &key_value, context)?;
++
++        // 8-10. Insert or update the entry and return value.
++        Self::insert_entry(&map, &key_obj, &value);
++        Ok(value)
++    }
++
++    /// Requires `this` to be a `WeakMap` object and returns its internal map.
++    #[inline(never)]
++    fn get_or_insert_computed_map(this: &JsValue) -> JsResult<JsObject<NativeWeakMap>> {
++        this.as_object()
+             .and_then(|obj| obj.clone().downcast::<NativeWeakMap>().ok())
+             .ok_or_else(|| {
+                 js_error!(TypeError:
+                     "WeakMap.prototype.getOrInsertComputed: expected 'this' to be a WeakMap object",
+                 )
+-            })?;
++            })
++    }
+
++    /// Validates the key and callback arguments of `getOrInsertComputed`.
++    #[inline(never)]
++    fn get_or_insert_computed_args(args: &[JsValue]) -> JsResult<(JsValue, JsObject, JsObject)> {
+         // 3. If CanBeHeldWeakly(key) is false, throw a TypeError exception.
+         // TODO: Implement proper CanBeHeldWeakly once available. For now, only
+         //       objects are accepted as keys; symbols should be allowed in the
+@@ -384,27 +407,36 @@ impl WeakMap {
+                 "Method WeakMap.prototype.getOrInsertComputed called with non-callable callback function"
+             ));
+         };
++        Ok((key_value, key_obj, callback_fn))
++    }
+
+-        // 5. For each Record { [[Key]], [[Value]] } p of M.[[WeakMapData]]
+-        if let Some(existing) = map.borrow().data().get(key_obj.inner())
+-            && let Some(value) = existing.value()
+-        {
+-            // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
+-            return Ok(value.clone());
+-        }
++    /// Returns the value already stored for `key` in `map`, if any.
++    #[inline(never)]
++    fn get_existing_entry(map: &JsObject<NativeWeakMap>, key: &JsObject) -> Option<JsValue> {
++        let borrowed = map.borrow();
++        let existing = borrowed.data().get(key.inner())?;
++        existing.value().map(|value| value.clone())
++    }
+
+-        // 6. Let value be ? Call(callback, undefined, « key »).
+-        // 7. NOTE: The WeakMap may have been modified during execution of callback.
+-        let value = callback_fn.call(
++    /// Calls the `getOrInsertComputed` callback with `key_value`.
++    #[inline(never)]
++    fn call_get_or_insert_computed(
++        callback: &JsObject,
++        key_value: &JsValue,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        callback.call(
+             &JsValue::undefined(),
+-            std::slice::from_ref(&key_value),
++            std::slice::from_ref(key_value),
+             context,
+-        )?;
++        )
++    }
+
+-        // 8-10. Insert or update the entry and return value.
++    /// Inserts `value` for `key` into `map`.
++    #[inline(never)]
++    fn insert_entry(map: &JsObject<NativeWeakMap>, key: &JsObject, value: &JsValue) {
+         map.borrow_mut()
+             .data_mut()
+-            .insert(key_obj.inner(), value.clone());
+-        Ok(value)
++            .insert(key.inner(), value.clone());
+     }
+ }
+diff --git a/src/builtins/weak_set/mod.rs b/src/builtins/weak_set/mod.rs
+index 7e9575f..65527c8 100644
+--- a/src/builtins/weak_set/mod.rs
++++ b/src/builtins/weak_set/mod.rs
+@@ -11,6 +11,7 @@ use crate::{
+     Context, JsArgs, JsResult, JsString, JsValue,
+     builtins::{BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject},
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
++    error::JsNativeError,
+     js_error, js_string,
+     object::{ErasedVTableObject, JsObject, internal_methods::get_prototype_from_constructor},
+     property::Attribute,
+@@ -18,9 +19,9 @@ use crate::{
+     string::StaticJsStrings,
+     symbol::JsSymbol,
+ };
+-use boa_gc::{Finalize, Trace};
++use boa_gc::{Finalize, GcRefMut, Trace};
+
+-use super::iterable::IteratorHint;
++use super::iterable::{IteratorHint, IteratorRecord};
+
+ pub(crate) type NativeWeakSet = boa_gc::WeakMap<ErasedVTableObject, ()>;
+
+@@ -81,14 +82,7 @@ impl BuiltInConstructor for WeakSet {
+
+         // 2. Let set be ? OrdinaryCreateFromConstructor(NewTarget, "%WeakSet.prototype%", « [[WeakSetData]] »).
+         // 3. Set set.[[WeakSetData]] to a new empty List.
+-        let prototype =
+-            get_prototype_from_constructor(new_target, StandardConstructors::weak_set, context)?;
+-        let weak_set = JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            prototype,
+-            NativeWeakSet::new(),
+-        )
+-        .upcast();
++        let weak_set = Self::create_weak_set(new_target, context)?;
+
+         // 4. If iterable is either undefined or null, return set.
+         let iterable = args.get_or_undefined(0);
+@@ -96,33 +90,138 @@ impl BuiltInConstructor for WeakSet {
+             return Ok(weak_set.into());
+         }
+
+-        // 5. Let adder be ? Get(set, "add").
+-        let adder = weak_set.get(js_string!("add"), context)?;
++        Self::add_iterable(&weak_set, iterable, context)?;
++
++        //     b. If next is done, return set.
++        Ok(weak_set.into())
++    }
++}
++
++impl WeakSet {
++    /// Creates a new `WeakSet` object with an empty `[[WeakSetData]]` list.
++    #[inline(never)]
++    fn create_weak_set(new_target: &JsValue, context: &mut Context) -> JsResult<JsObject> {
++        let prototype = Self::weak_set_prototype(new_target, context)?;
++        Ok(Self::new_weak_set_object(context, prototype))
++    }
++
++    /// Retrieves the prototype for a new `WeakSet`.
++    #[inline(never)]
++    fn weak_set_prototype(new_target: &JsValue, context: &mut Context) -> JsResult<JsObject> {
++        get_prototype_from_constructor(new_target, StandardConstructors::weak_set, context)
++    }
+
++    /// Allocates the `WeakSet` object for `prototype`.
++    #[inline(never)]
++    fn new_weak_set_object(context: &mut Context, prototype: JsObject) -> JsObject {
++        JsObject::from_proto_and_data_with_shared_shape(
++            context.root_shape(),
++            prototype,
++            NativeWeakSet::new(),
++        )
++        .upcast()
++    }
++
++    /// Adds every element of `iterable` to `weak_set` through its `add` method.
++    #[inline(never)]
++    fn add_iterable(
++        weak_set: &JsObject,
++        iterable: &JsValue,
++        context: &mut Context,
++    ) -> JsResult<()> {
++        // 5. Let adder be ? Get(set, "add").
+         // 6. If IsCallable(adder) is false, throw a TypeError exception.
+-        let adder = adder
+-            .as_callable()
+-            .ok_or_else(|| js_error!(TypeError: "WeakSet: 'add' is not a function"))?;
++        let adder = Self::get_adder(weak_set, context)?;
+
+         // 7. Let iteratorRecord be ? GetIterator(iterable, sync).
+         let mut iterator_record = iterable.clone().get_iterator(IteratorHint::Sync, context)?;
+
++        Self::run_adder_loop(weak_set, &adder, &mut iterator_record, context)
++    }
++
++    /// Retrieves the callable `add` method of `weak_set`.
++    #[inline(never)]
++    fn get_adder(weak_set: &JsObject, context: &mut Context) -> JsResult<JsObject> {
++        let adder = weak_set.get(js_string!("add"), context)?;
++        adder
++            .as_callable()
++            .ok_or_else(|| js_error!(TypeError: "WeakSet: 'add' is not a function"))
++    }
++
++    /// Calls `adder` for every remaining value of `iterator_record`.
++    #[inline(never)]
++    fn run_adder_loop(
++        weak_set: &JsObject,
++        adder: &JsObject,
++        iterator_record: &mut IteratorRecord,
++        context: &mut Context,
++    ) -> JsResult<()> {
+         // 8. Repeat,
+         //     a. Let next be ? IteratorStepValue(iteratorRecord).
+         while let Some(next) = iterator_record.step_value(context)? {
+             //     c. Let status be Completion(Call(adder, set, « next »)).
+             if let Err(status) = adder.call(&weak_set.clone().into(), &[next], context) {
+                 //     d. IfAbruptCloseIterator(status, iteratorRecord).
+-                return iterator_record.close(Err(status), context);
++                return iterator_record.close(Err(status), context).map(|_| ());
+             }
+         }
+
+-        //     b. If next is done, return set.
+-        Ok(weak_set.into())
++        Ok(())
++    }
++
++    /// Requires `object` to be a `WeakSet` object.
++    #[inline(never)]
++    fn require_weak_set_mut<'a>(
++        object: Option<&'a JsObject>,
++        message: &'static str,
++    ) -> JsResult<GcRefMut<'a, NativeWeakSet>> {
++        object
++            .and_then(JsObject::downcast_mut::<NativeWeakSet>)
++            .ok_or_else(|| JsNativeError::typ().with_message(message).into())
++    }
++
++    /// Requires `object` to be a `WeakSet` object.
++    #[inline(never)]
++    fn require_weak_set_ref<'a>(
++        object: Option<&'a JsObject>,
++        message: &'static str,
++    ) -> JsResult<boa_gc::GcRef<'a, NativeWeakSet>> {
++        object
++            .and_then(JsObject::downcast_ref::<NativeWeakSet>)
++            .ok_or_else(|| JsNativeError::typ().with_message(message).into())
++    }
++
++    /// Requires `value` to be an object.
++    #[inline(never)]
++    fn require_object_arg(value: &JsValue) -> JsResult<JsObject> {
++        value.as_object().ok_or_else(|| {
++            js_error!(TypeError:
++                "WeakSet.add: expected target argument of type `object`, got target of type `{}`",
++                value.type_of())
++        })
++    }
++
++    /// Inserts `value` into `set` when it is not already present.
++    #[inline(never)]
++    fn insert_if_absent(set: &mut NativeWeakSet, value: &JsObject) {
++        if Self::contains_entry(set, value) {
++            return;
++        }
++        Self::insert_entry(set, value);
++    }
++
++    /// Returns whether `set` contains `value`.
++    #[inline(never)]
++    fn contains_entry(set: &NativeWeakSet, value: &JsObject) -> bool {
++        set.contains_key(value.inner())
++    }
++
++    /// Inserts `value` into `set`.
++    #[inline(never)]
++    fn insert_entry(set: &mut NativeWeakSet, value: &JsObject) {
++        set.insert(value.inner(), ());
+     }
+-}
+
+-impl WeakSet {
+     /// `WeakSet.prototype.add( value )`
+     ///
+     /// The `add()` method appends a new object to the end of a `WeakSet` object.
+@@ -141,33 +240,20 @@ impl WeakSet {
+         // 1. Let S be the this value.
+         // 2. Perform ? RequireInternalSlot(S, [[WeakSetData]]).
+         let object = this.as_object();
+-        let mut set = object
+-            .as_ref()
+-            .and_then(JsObject::downcast_mut::<NativeWeakSet>)
+-            .ok_or_else(|| {
+-                js_error!(TypeError:
+-                    "WeakSet.prototype.add: expected 'this' to be a WeakSet object")
+-            })?;
++        let mut set = Self::require_weak_set_mut(
++            object.as_ref(),
++            "WeakSet.prototype.add: expected 'this' to be a WeakSet object",
++        )?;
+
+         // 3. If Type(value) is not Object, throw a TypeError exception.
+-        let value = args.get_or_undefined(0);
+-        let Some(value) = value.as_object() else {
+-            return Err(js_error!(TypeError:
+-                "WeakSet.add: expected target argument of type `object`, got target of type `{}`",
+-                value.type_of()
+-            ));
+-        };
++        let value = Self::require_object_arg(args.get_or_undefined(0))?;
+
+         // 4. Let entries be the List that is S.[[WeakSetData]].
+         // 5. For each element e of entries, do
+-        if set.contains_key(value.inner()) {
+-            // a. If e is not empty and SameValue(e, value) is true, then
+-            // i. Return S.
+-            return Ok(this.clone());
+-        }
+-
++        // a. If e is not empty and SameValue(e, value) is true, then
++        // i. Return S.
+         // 6. Append value as the last element of entries.
+-        set.insert(value.inner(), ());
++        Self::insert_if_absent(&mut set, &value);
+
+         // 7. Return S.
+         Ok(this.clone())
+@@ -191,14 +277,10 @@ impl WeakSet {
+         // 1. Let S be the this value.
+         // 2. Perform ? RequireInternalSlot(S, [[WeakSetData]]).
+         let object = this.as_object();
+-        let mut set = object
+-            .as_ref()
+-            .and_then(JsObject::downcast_mut::<NativeWeakSet>)
+-            .ok_or_else(|| {
+-                js_error!(TypeError:
+-                    "WeakSet.prototype.delete: expected 'this' to be a WeakSet object",
+-                )
+-            })?;
++        let mut set = Self::require_weak_set_mut(
++            object.as_ref(),
++            "WeakSet.prototype.delete: expected 'this' to be a WeakSet object",
++        )?;
+
+         // 3. If Type(value) is not Object, return false.
+         let value = args.get_or_undefined(0);
+@@ -233,13 +315,10 @@ impl WeakSet {
+         // 1. Let S be the this value.
+         // 2. Perform ? RequireInternalSlot(S, [[WeakSetData]]).
+         let object = this.as_object();
+-        let set = object
+-            .as_ref()
+-            .and_then(JsObject::downcast_ref::<NativeWeakSet>)
+-            .ok_or_else(|| {
+-                js_error!(TypeError:
+-                    "WeakSet.prototype.has: expected 'this' to be a WeakSet object")
+-            })?;
++        let set = Self::require_weak_set_ref(
++            object.as_ref(),
++            "WeakSet.prototype.has: expected 'this' to be a WeakSet object",
++        )?;
+
+         // 3. Let entries be the List that is S.[[WeakSetData]].
+         // 4. If Type(value) is not Object, return false.
