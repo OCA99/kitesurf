@@ -10,6 +10,7 @@ use std::panic;
 use blitz_dom::BaseDocument;
 use blitz_traits::NodeId;
 use serde::Serialize;
+use ::style::logical_geometry::{LogicalSide, PhysicalSide, WritingMode};
 use ::style::properties::{property_counts, LonghandId, NonCustomPropertyId, ShorthandId};
 use taffy::CoreStyle;
 use wasm_bindgen::prelude::*;
@@ -868,25 +869,32 @@ fn used_box_metric(
         return None;
     }
 
-    use ::style::logical_geometry::{LogicalSide, PhysicalSide, WritingMode};
     use style_traits::ToCss as _;
     type CLen = ::style::values::computed::Length;
     let px = |v: f32| CLen::new(v).to_css_string();
     let layout = node.unrounded_layout();
     let wm = WritingMode::new(styles.get_inherited_box());
+    let logical_vertical = wm.is_vertical();
     let margin = layout.margin;
     let padding = layout.padding;
     let border_box = styles.clone_box_sizing()
         == ::style::properties::generated::longhands::box_sizing::computed_value::T::BorderBox;
-    let used_width = if border_box {
-        layout.size.width
+    let (used_width, used_height) = if node.layout_is_vertical() {
+        let width = if border_box {
+            layout.size.height
+        } else {
+            layout.content_box_height()
+        };
+        let height = if border_box {
+            layout.size.width
+        } else {
+            layout.content_box_width()
+        };
+        (width, height)
+    } else if border_box {
+        (layout.size.width, layout.size.height)
     } else {
-        layout.content_box_width()
-    };
-    let used_height = if border_box {
-        layout.size.height
-    } else {
-        layout.content_box_height()
+        (layout.content_box_width(), layout.content_box_height())
     };
     let margin_at = |side: LogicalSide| -> f32 {
         match side.to_physical(wm) {
@@ -907,12 +915,12 @@ fn used_box_metric(
     Some(match id {
         LonghandId::Width => px(used_width),
         LonghandId::Height => px(used_height),
-        LonghandId::InlineSize => px(if wm.is_vertical() {
+        LonghandId::InlineSize => px(if logical_vertical {
             used_height
         } else {
             used_width
         }),
-        LonghandId::BlockSize => px(if wm.is_vertical() {
+        LonghandId::BlockSize => px(if logical_vertical {
             used_width
         } else {
             used_height

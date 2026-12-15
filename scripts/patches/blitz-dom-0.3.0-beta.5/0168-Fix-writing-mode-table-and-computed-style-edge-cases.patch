@@ -1,0 +1,653 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 15 Dec 2026 18:28:02 +0000
+Subject: [PATCH] Fix writing-mode, table, and computed-style edge cases
+
+Squashed from the iterative writing-mode, table, and computed-style fixes.
+---
+ src/document.rs             |   2 +
+ src/layout/damage.rs        |   1 +
+ src/layout/inline/build.rs  |  27 ++++-
+ src/layout/inline/layout.rs |   8 +-
+ src/layout/mod.rs           |   8 ++
+ src/layout/table.rs         | 112 +++++++++++++++++-
+ src/layout/writing_mode.rs  | 223 +++++++++++++++++++++++++++++++++---
+ src/node/node.rs            |  22 +++-
+ src/resolve.rs              |  46 +++++++-
+ 9 files changed, 416 insertions(+), 33 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index d70997a..f91a371 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -1100,6 +1100,7 @@ pub struct BaseDocument {
+     /// Set by set_unrounded_layout when a node's box actually moved. Clear
+     /// means every rounded layout from last resolve is still correct.
+     pub(crate) layout_changed: bool,
++    pub(crate) last_layout_viewport_size: Option<(f32, f32)>,
+     pub(crate) rehomed_reach_touched: Vec<NodeId>,
+     /// Set of changed nodes for updating the accessibility tree
+     pub(crate) deferred_construction_nodes: Vec<ConstructionTask>,
+@@ -1436,6 +1437,7 @@ impl BaseDocument {
+             rehomed_hosts: Vec::new(),
+             any_construct_damage: false,
+             layout_changed: true,
++            last_layout_viewport_size: None,
+             rehomed_reach_touched: Vec::new(),
+             deferred_construction_nodes: Vec::new(),
+             image_cache: HashMap::new(),
+diff --git a/src/layout/damage.rs b/src/layout/damage.rs
+index 400bcaa..529b997 100644
+--- a/src/layout/damage.rs
++++ b/src/layout/damage.rs
+@@ -842,6 +842,7 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues)
+     let text_shaping_needs_recollect = || {
+         if old.clone_direction() != new.clone_direction()
+             || old.clone_unicode_bidi() != new.clone_unicode_bidi()
++            || old.writing_mode != new.writing_mode
+         {
+             return true;
+         }
+diff --git a/src/layout/inline/build.rs b/src/layout/inline/build.rs
+index 28dae1a..7e42c83 100644
+--- a/src/layout/inline/build.rs
++++ b/src/layout/inline/build.rs
+@@ -301,15 +301,24 @@ pub(crate) fn build_inline_layout_into(
+         let base_direction = match s.clone_unicode_bidi() {
+             UnicodeBidi::Plaintext => BaseDirection::AutoPerParagraph,
+             bidi => {
++                let _ = bidi;
+                 #[cfg(feature = "writing-mode")]
+-                if let Some(wm) = root_used_wm {
+-                    if wm.is_bidi_ltr() {
++                {
++                    let ltr = root_used_wm.map_or_else(
++                        || {
++                            crate::layout::writing_mode::inline_root_effective_ltr(
++                                nodes,
++                                inline_context_root_node_id,
++                                s,
++                            )
++                        },
++                        |wm| wm.is_inline_tb(),
++                    );
++                    if ltr {
+                         BaseDirection::Ltr
+                     } else {
+                         BaseDirection::Rtl
+                     }
+-                } else {
+-                    stylo_to_parley::base_direction(s.clone_direction(), bidi)
+                 }
+                 #[cfg(not(feature = "writing-mode"))]
+                 {
+@@ -374,12 +383,18 @@ pub(crate) fn build_inline_layout_into(
+     let (margin_is_vertical, margin_is_rtl) = {
+         #[cfg(feature = "writing-mode")]
+         if let Some(wm) = root_used_wm {
+-            (wm.is_vertical(), !wm.is_bidi_ltr())
++            (wm.is_vertical(), !wm.is_inline_tb())
+         } else {
+             let s = root_node_style.as_deref();
+             (
+                 s.is_some_and(|s| s.writing_mode.is_vertical()),
+-                s.is_some_and(|s| s.clone_direction() == style::computed_values::direction::T::Rtl),
++                s.is_some_and(|s| {
++                    !crate::layout::writing_mode::inline_root_effective_ltr(
++                        nodes,
++                        inline_context_root_node_id,
++                        s,
++                    )
++                }),
+             )
+         }
+         #[cfg(not(feature = "writing-mode"))]
+diff --git a/src/layout/inline/layout.rs b/src/layout/inline/layout.rs
+index 89b411c..d41eec8 100644
+--- a/src/layout/inline/layout.rs
++++ b/src/layout/inline/layout.rs
+@@ -1808,11 +1808,15 @@ impl LayoutPassState<'_> {
+                 .map_or((false, false), |s| {
+                     #[cfg(feature = "writing-mode")]
+                     if Some(node_id) == self.root_id {
+-                        return (self.root_wm.is_vertical(), !self.root_wm.is_bidi_ltr());
++                        return (self.root_wm.is_vertical(), !self.root_wm.is_inline_tb());
+                     }
+                     (
+                         s.writing_mode.is_vertical(),
+-                        s.clone_direction() == style::computed_values::direction::T::Rtl,
++                        !crate::layout::writing_mode::inline_root_effective_ltr(
++                            &self.nodes,
++                            node_id,
++                            &s,
++                        ),
+                     )
+                 })
+         };
+diff --git a/src/layout/mod.rs b/src/layout/mod.rs
+index 51dbe42..5159fdc 100644
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -288,6 +288,14 @@ impl<'doc> LayoutPassState<'doc> {
+         style
+     }
+ 
++    /// Whether the root's effective writing mode differs from the one used to physicalise its
++    /// previous final layout.
++    #[cfg(feature = "writing-mode")]
++    #[inline]
++    pub(crate) fn root_wm_changed(&self, dom_id: crate::NodeId) -> bool {
++        self.root_wm != self.nodes[dom_id].layout_data().writing_mode
++    }
++
+     /// Start a layout pass over `doc`.
+     pub fn new(doc: &'doc mut BaseDocument) -> Self {
+         doc.inline_pass_roots = 0;
+diff --git a/src/layout/table.rs b/src/layout/table.rs
+index 1c78750..415e453 100644
+--- a/src/layout/table.rs
++++ b/src/layout/table.rs
+@@ -848,7 +848,27 @@ pub(crate) fn build_table_context(
+ 
+     let wm = table_wm(doc, table_root_node_id);
+     #[cfg(feature = "writing-mode")]
+-    let root_table = doc.try_root_element().map(|root| root.id()) == Some(table_root_node_id);
++    let (root_table, root_body_inherited) = {
++        let root = doc.try_root_element();
++        let root_table = root.map(|root| root.id()) == Some(table_root_node_id);
++        // Resolve before `take_detached_children` empties the root's child list.
++        let inherited = if root_table {
++            root.and_then(|root| {
++                crate::layout::writing_mode::root_propagated_inherited(&doc.nodes, root.id())
++                    .map(|props| {
++                        (
++                            props.writing_mode,
++                            props.text_orientation,
++                            props.direction,
++                            props.body_sideways_lr,
++                        )
++                    })
++            })
++        } else {
++            None
++        };
++        (root_table, inherited)
++    };
+     let root_node = &mut doc.nodes[table_root_node_id];
+ 
+     let children = root_node.take_detached_children();
+@@ -963,6 +983,96 @@ pub(crate) fn build_table_context(
+         &mut stray_run,
+         &mut anonymous_cells,
+     );
++    #[cfg(feature = "writing-mode")]
++    if let Some((writing_mode, text_orientation, direction, body_sideways_lr)) =
++        root_body_inherited
++    {
++        for &anon_id in &anonymous_cells {
++            let parent_id = doc.nodes[anon_id].parent_id();
++            // Direct non-table root children take all propagated values. Direct
++            // table-internal children of the root table or its table-internal body ignore
++            // writing-mode on those parents (so take the root's effective
++            // writing-mode/text-orientation). Rows keep the parent direction; row
++            // groups/columns use the propagated direction with upright text orientation,
++            // sideways-lr body writing mode, or a vertical root. Deeper nested
++            // table-internal parents and display:contents keep their inherited style.
++            let parent_display = parent_id.and_then(|parent| doc.nodes[parent].display_style());
++            let direct_root_child = parent_id == Some(table_root_node_id);
++            let direct_table_internal = parent_id.is_some_and(|parent| {
++                let parent_node = &doc.nodes[parent];
++                let Some(display) = parent_display else {
++                    return false;
++                };
++                if !crate::layout::writing_mode::is_table_internal_display(display) {
++                    return false;
++                }
++                if parent_node.parent_id() == Some(table_root_node_id) {
++                    return true;
++                }
++                let Some(grandparent) = parent_node.parent_id() else {
++                    return false;
++                };
++                let grandparent_node = &doc.nodes[grandparent];
++                grandparent_node.parent_id() == Some(table_root_node_id)
++                    && grandparent_node
++                        .display_style()
++                        .is_some_and(crate::layout::writing_mode::is_table_internal_display)
++            });
++            if !direct_root_child && !direct_table_internal {
++                continue;
++            }
++            let parent_is_row = parent_display.is_some_and(|display| {
++                display.inside() == style::values::specified::box_::DisplayInside::TableRow
++            });
++            let propagated_ltr = direction == style::computed_values::direction::T::Ltr;
++            let upright = text_orientation
++                == style::properties::longhands::text_orientation::computed_value::T::Upright;
++            let updated = {
++                let Some(mut data) = doc.nodes[anon_id]
++                    .try_stylo_element_data_mut()
++                    .and_then(|stylo| stylo.get_mut())
++                else {
++                    continue;
++                };
++                let Some(style) = data.styles.primary.as_mut() else {
++                    continue;
++                };
++                let style_mut = style::servo_arc::Arc::make_mut(style);
++                let parent_ltr = *style_mut.get_inherited_box().get_direction()
++                    == style::computed_values::direction::T::Ltr;
++                let cell_ltr = {
++                    let mut inherited_mut = style_mut.mutate_inherited_box();
++                    inherited_mut.set_writing_mode(writing_mode);
++                    inherited_mut.set_text_orientation(text_orientation);
++                    if direct_root_child
++                        || (!parent_is_row
++                            && (upright || body_sideways_lr || wm.is_vertical()))
++                    {
++                        inherited_mut.set_direction(direction);
++                        propagated_ltr
++                    } else if parent_is_row {
++                        parent_ltr
++                    } else {
++                        let ltr = parent_ltr && propagated_ltr;
++                        inherited_mut.set_direction(if ltr {
++                            style::computed_values::direction::T::Ltr
++                        } else {
++                            style::computed_values::direction::T::Rtl
++                        });
++                        ltr
++                    }
++                };
++                let wm =
++                    style::logical_geometry::WritingMode::new(style_mut.get_inherited_box());
++                style_mut.writing_mode =
++                    crate::layout::writing_mode::with_direction(wm, cell_ltr);
++                (*style).clone()
++            };
++            if let Some(cell) = cells.iter_mut().find(|cell| cell.node_id == anon_id) {
++                cell.style_source = updated;
++            }
++        }
++    }
+     let (caption_top_rows, caption_bottom_rows) = place_captions(&mut cells, &mut rows);
+     // A row's relative offset moves the cells standing in for it, and a row group's adds to
+     // its rows'. The offset resolves against the row group's or the table's specified size.
+diff --git a/src/layout/writing_mode.rs b/src/layout/writing_mode.rs
+index 6bf74ea..1e76e78 100644
+--- a/src/layout/writing_mode.rs
++++ b/src/layout/writing_mode.rs
+@@ -24,6 +24,8 @@ use super::{BlockContext, LayoutPassState, resolve_calc_value};
+ use crate::document::BaseDocument;
+ use crate::node::Node;
+ use crate::{dom_node_id, taffy_node_id};
++use style::properties::longhands::text_orientation::computed_value::T as TextOrientation;
++use style::properties::longhands::writing_mode::computed_value::T as WritingModeProperty;
+ use stylo_taffy::WritingMode;
+ use stylo_taffy::WritingModeExt;
+ use taffy::{
+@@ -142,18 +144,50 @@ fn rounded_layout(
+     layout
+ }
+ 
+-/// The writing mode in which the root element's layout algorithm runs: the HTML special case of
+-/// css-writing-modes-3 §8 uses the `writing-mode` of its `<body>` child instead of its own.
+-pub(crate) fn root_layout_wm_of(
++/// How the document root takes its used writing-mode/direction from its `<body>` child.
++#[derive(Clone, Copy)]
++pub(crate) enum RootBodyPropagation {
++    /// No body propagation (no valid body, or root/body has containment, or body is non-box).
++    None,
++    /// Both writing-mode and direction propagate from this body.
++    WritingModeAndDirection(crate::NodeId),
++    /// Writing-mode does not apply to table-internal displays, but direction still propagates.
++    DirectionOnly(crate::NodeId),
++}
++
++/// Whether `display` is a table-internal box type to which `writing-mode` does not apply.
++pub(crate) fn is_table_internal_display(display: style::values::computed::Display) -> bool {
++    use style::values::specified::box_::DisplayInside;
++    matches!(
++        display.inside(),
++        DisplayInside::TableRowGroup
++            | DisplayInside::TableHeaderGroup
++            | DisplayInside::TableFooterGroup
++            | DisplayInside::TableRow
++            | DisplayInside::TableColumnGroup
++            | DisplayInside::TableColumn
++    )
++}
++
++/// The inherited properties the root propagates to its table anonymous cells.
++pub(crate) struct RootPropagatedInherited {
++    pub(crate) writing_mode: WritingModeProperty,
++    pub(crate) text_orientation: TextOrientation,
++    pub(crate) direction: style::computed_values::direction::T,
++    pub(crate) body_sideways_lr: bool,
++}
++
++/// Classify the `<body>` child whose writing mode/direction the root element uses.
++pub(crate) fn root_body_propagation(
+     nodes: &crate::NodeTree,
+     root_id: crate::NodeId,
+-) -> WritingMode {
++) -> RootBodyPropagation {
+     let root = &nodes[root_id];
+-    let wm = root.writing_mode();
+     if root.has_containment() {
+-        return wm;
++        return RootBodyPropagation::None;
+     }
+-    root.children()
++    let Some(body_id) = root
++        .children()
+         .iter()
+         .map(|child| &nodes[child])
+         .find(|child| {
+@@ -162,18 +196,169 @@ pub(crate) fn root_layout_wm_of(
+                 .downcast_element()
+                 .is_some_and(|el| *el.name.local == *"body")
+         })
+-        .filter(|body| {
+-            !body.has_containment()
+-                && body.display_style().is_some_and(|display| {
+-                    !matches!(
+-                        display.inside(),
+-                        style::values::specified::box_::DisplayInside::None
+-                            | style::values::specified::box_::DisplayInside::Contents
+-                    )
+-                })
+-        })
+-        .map(|body| body.writing_mode())
+-        .unwrap_or(wm)
++        .map(|body| body.id())
++    else {
++        return RootBodyPropagation::None;
++    };
++    let body = &nodes[body_id];
++    if body.has_containment() {
++        return RootBodyPropagation::None;
++    }
++    let Some(display) = body.display_style() else {
++        return RootBodyPropagation::None;
++    };
++    use style::values::specified::box_::DisplayInside;
++    let inside = display.inside();
++    if matches!(inside, DisplayInside::None | DisplayInside::Contents) {
++        return RootBodyPropagation::None;
++    }
++    if is_table_internal_display(display) {
++        RootBodyPropagation::DirectionOnly(body_id)
++    } else {
++        RootBodyPropagation::WritingModeAndDirection(body_id)
++    }
++}
++
++/// Whether the Taffy inline axis runs left-to-right for a node with CSS `direction` and
++/// `writing-mode` properties. `text-orientation: upright` does not change inline flow direction.
++pub(crate) fn effective_inline_ltr(direction_ltr: bool, wm: WritingMode) -> bool {
++    let sideways_lr = wm.contains(WritingMode::VERTICAL_LR | WritingMode::VERTICAL_SIDEWAYS);
++    direction_ltr != sideways_lr
++}
++
++/// Effective inline direction for a non-root inline root. A vertical table-internal inline
++/// root resolves its writing-mode from the nearest non-table-internal ancestor, since
++/// writing-mode does not apply to table rows/groups/columns; horizontal inline roots keep
++/// their own writing-mode so their horizontal layout axes are not flipped by an ancestor.
++pub(crate) fn inline_root_effective_ltr(
++    nodes: &crate::NodeTree,
++    root_id: crate::NodeId,
++    style: &style::properties::ComputedValues,
++) -> bool {
++    let direction_ltr = *style.get_inherited_box().get_direction()
++        == style::computed_values::direction::T::Ltr;
++    let mut wm = style.writing_mode;
++    let root_display = nodes[root_id].display_style();
++    let parent_display = nodes[root_id]
++        .parent_id()
++        .and_then(|parent| nodes[parent].display_style());
++    let parent_is_table_internal = parent_display.is_some_and(is_table_internal_display);
++    let parent_is_anonymous_cell = nodes[root_id].parent_id().is_some_and(|parent| {
++        nodes[parent].is_anonymous()
++            && parent_display.is_some_and(|display| {
++                display.inside() == style::values::specified::box_::DisplayInside::TableCell
++            })
++    });
++    let is_table_internal_root = root_display.is_some_and(is_table_internal_display)
++        || (nodes[root_id].is_anonymous()
++            && (parent_is_table_internal || parent_is_anonymous_cell));
++    if is_table_internal_root && wm.is_vertical() {
++        let mut ancestor = if nodes[root_id].is_anonymous() {
++            nodes[root_id]
++                .parent_id()
++                .and_then(|parent| nodes[parent].parent_id())
++        } else {
++            nodes[root_id].parent_id()
++        };
++        while let Some(id) = ancestor {
++            let Some(display) = nodes[id].display_style() else {
++                break;
++            };
++            if !is_table_internal_display(display) {
++                if let Some(styles) = nodes[id].primary_styles() {
++                    wm = styles.writing_mode;
++                }
++                break;
++            }
++            ancestor = nodes[id].parent_id();
++        }
++    }
++    effective_inline_ltr(direction_ltr, wm)
++}
++
++/// Replace a writing mode's direction bits while preserving its writing-mode and text-orientation.
++pub(crate) fn with_direction(wm: WritingMode, ltr: bool) -> WritingMode {
++    let mut result = wm;
++    result.remove(WritingMode::RTL | WritingMode::INLINE_REVERSED);
++    if !ltr {
++        result.insert(WritingMode::RTL);
++    }
++    let sideways_lr = result.contains(WritingMode::VERTICAL_SIDEWAYS | WritingMode::VERTICAL_LR);
++    if (!ltr) != sideways_lr {
++        result.insert(WritingMode::INLINE_REVERSED);
++    }
++    result
++}
++
++fn propagated_inherited(
++    nodes: &crate::NodeTree,
++    root_id: crate::NodeId,
++    body_id: crate::NodeId,
++    applies_wm: bool,
++) -> Option<RootPropagatedInherited> {
++    let body_styles = nodes[body_id].primary_styles()?;
++    let body_inherited = body_styles.get_inherited_box();
++    let root_styles = nodes[root_id].primary_styles()?;
++    let root_inherited = root_styles.get_inherited_box();
++    Some(RootPropagatedInherited {
++        writing_mode: if applies_wm {
++            *body_inherited.get_writing_mode()
++        } else {
++            *root_inherited.get_writing_mode()
++        },
++        text_orientation: *root_inherited.get_text_orientation(),
++        direction: *body_inherited.get_direction(),
++        body_sideways_lr: *body_inherited.get_writing_mode() == WritingModeProperty::SidewaysLr,
++    })
++}
++
++/// The inherited properties the root element propagates to its table anonymous cells.
++pub(crate) fn root_propagated_inherited(
++    nodes: &crate::NodeTree,
++    root_id: crate::NodeId,
++) -> Option<RootPropagatedInherited> {
++    let (body_id, applies_wm) = match root_body_propagation(nodes, root_id) {
++        RootBodyPropagation::None => return None,
++        RootBodyPropagation::WritingModeAndDirection(body) => (body, true),
++        RootBodyPropagation::DirectionOnly(body) => (body, false),
++    };
++    propagated_inherited(nodes, root_id, body_id, applies_wm)
++}
++
++/// The root's own writing mode with CSS direction applied over upright's forced-ltr clearing.
++fn root_own_wm(nodes: &crate::NodeTree, root_id: crate::NodeId) -> WritingMode {
++    let Some(styles) = nodes[root_id].primary_styles() else {
++        return nodes[root_id].writing_mode();
++    };
++    let inherited = styles.get_inherited_box();
++    let ltr = *inherited.get_direction() == style::computed_values::direction::T::Ltr;
++    with_direction(WritingMode::new(inherited), ltr)
++}
++
++/// The writing mode in which the root element's layout algorithm runs: the HTML special case of
++/// css-writing-modes-3 §8 uses the `writing-mode` of its `<body>` child instead of its own.
++pub(crate) fn root_layout_wm_of(
++    nodes: &crate::NodeTree,
++    root_id: crate::NodeId,
++) -> WritingMode {
++    let (body_id, applies_wm) = match root_body_propagation(nodes, root_id) {
++        RootBodyPropagation::None => return root_own_wm(nodes, root_id),
++        RootBodyPropagation::WritingModeAndDirection(body) => (body, true),
++        RootBodyPropagation::DirectionOnly(body) => (body, false),
++    };
++    let Some(body_styles) = nodes[body_id].primary_styles() else {
++        return root_own_wm(nodes, root_id);
++    };
++    let Some(propagated) = propagated_inherited(nodes, root_id, body_id, applies_wm) else {
++        return root_own_wm(nodes, root_id);
++    };
++    let mut inherited = body_styles.get_inherited_box().clone();
++    inherited.set_writing_mode(propagated.writing_mode);
++    inherited.set_text_orientation(propagated.text_orientation);
++    inherited.set_direction(propagated.direction);
++    let wm = WritingMode::new(&inherited);
++    let ltr = propagated.direction == style::computed_values::direction::T::Ltr;
++    with_direction(wm, ltr)
+ }
+ 
+ /// The used writing mode of the document root element, or `None` when `node_id` is not the
+diff --git a/src/node/node.rs b/src/node/node.rs
+index 90fc8d5..9e2eecb 100644
+--- a/src/node/node.rs
++++ b/src/node/node.rs
+@@ -1423,6 +1423,18 @@ impl Node {
+     /// mode. `unrounded_layout` is left in the placer's writing mode (see
+     /// `physicalise_and_round_layout`), so its location is only physical when
+     /// the placer is horizontal.
++    #[cfg(feature = "writing-mode")]
++    pub fn layout_is_vertical(&self) -> bool {
++        self.placer_is_vertical()
++    }
++
++    /// Whether the box that placed this node lays it out in a vertical writing
++    /// mode (always false without the `writing-mode` feature).
++    #[cfg(not(feature = "writing-mode"))]
++    pub fn layout_is_vertical(&self) -> bool {
++        false
++    }
++
+     #[cfg(feature = "writing-mode")]
+     fn placer_is_vertical(&self) -> bool {
+         let placer = self.containing_block().and_then(|id| self.tree().get(id));
+@@ -3135,12 +3147,14 @@ impl Node {
+         style
+     }
+ 
+-    /// Whether the node has any `contain` value, which blocks `writing-mode` propagation from
+-    /// `<body>` to the root (css-writing-modes-3 §8).
++    /// Whether the node has any `contain` value or a container-type, which blocks
++    /// `writing-mode` propagation from `<body>` to the root (css-writing-modes-3 §8).
+     #[cfg(feature = "writing-mode")]
+     pub(crate) fn has_containment(&self) -> bool {
+-        self.primary_styles()
+-            .is_some_and(|style| !style.clone_contain().is_empty())
++        self.primary_styles().is_some_and(|style| {
++            !style.clone_contain().is_empty()
++                || !style.get_box().slow_clone_container_type().is_normal()
++        })
+     }
+ 
+     /// The node's computed `writing-mode` (horizontal-tb for nodes without styles)
+diff --git a/src/resolve.rs b/src/resolve.rs
+index 40180a6..f7db640 100644
+--- a/src/resolve.rs
++++ b/src/resolve.rs
+@@ -237,6 +237,14 @@ impl BaseDocument {
+         // we need to resolve stylist first since it will need to drive our layout bits
+         self.reset_quirks_body_text_color();
+         self.resolve_stylist(current_time_for_animations);
++        #[cfg(feature = "writing-mode")]
++        {
++            let root_id = self.root_element().id();
++            if self.root_layout_wm(root_id) != self.nodes[root_id].layout_data().writing_mode {
++                self.invalidate_inline_contexts();
++                self.nodes[root_id].insert_damage(ALL_DAMAGE);
++            }
++        }
+         timer.record_time("style");
+ 
+         // Computed styles are fresh: fetch any pending
+@@ -1080,6 +1088,9 @@ impl BaseDocument {
+ 
+         // println!("\n\nRESOLVE LAYOUT\n===========\n");
+ 
++        let viewport_size = self.viewport.logical_size();
++        let viewport_changed = self.last_layout_viewport_size != Some(viewport_size);
++
+         self.layout_changed = false;
+         let mut state = LayoutPassState::new(self);
+         #[cfg(feature = "writing-mode")]
+@@ -1091,19 +1102,52 @@ impl BaseDocument {
+                 available_space
+             }
+         };
++        #[cfg(feature = "writing-mode")]
++        let root_wm_changed = state.root_wm_changed(crate::dom_node_id(root_element_id));
++        #[cfg(not(feature = "writing-mode"))]
++        let root_wm_changed = false;
++        #[cfg(feature = "writing-mode")]
++        if root_wm_changed {
++            taffy::CacheTree::cache_clear(&mut state, root_element_id);
++            let all_nodes: Vec<crate::NodeId> =
++                state.nodes.iter().map(|(node_id, _)| node_id).collect();
++            for node_id in all_nodes {
++                taffy::CacheTree::cache_clear(&mut state, crate::taffy_node_id(node_id));
++            }
++            let inline_roots = state.inline_roots.clone();
++            for node_id in inline_roots {
++                if !state.nodes.contains_key(node_id) {
++                    continue;
++                }
++                taffy::CacheTree::cache_clear(&mut state, crate::taffy_node_id(node_id));
++                if let Some(element) = state.nodes[node_id].element_data_mut()
++                    && let Some(mut layout) = element.take_inline_layout_data()
++                {
++                    layout.set_live_break_key(None);
++                    layout.set_content_widths(None);
++                    layout.last_break_width = f32::NAN;
++                    element.set_inline_layout_data(Some(layout));
++                }
++            }
++        }
+         taffy::compute_root_layout(&mut state, root_element_id, available_space);
+         // Rounding derives entirely from the unrounded layouts, so when taffy's
+         // cache answered every node last resolve's final_layout still holds.
+         //
+         // Except a rebuilt inline tree has no lines, and the restore pass below
+         // re-breaks it against final_layout, which must not be a stale box.
+-        if state.layout_changed || state.inline_roots_put {
++        let physicalise =
++            state.layout_changed || state.inline_roots_put || root_wm_changed || viewport_changed;
++        if physicalise {
+             #[cfg(feature = "writing-mode")]
+             state.physicalise_and_round_layout(root_element_id);
+             #[cfg(not(feature = "writing-mode"))]
+             taffy::round_layout(&mut state, root_element_id);
+         }
+         drop(state);
++        if physicalise {
++            self.last_layout_viewport_size = Some(viewport_size);
++        }
+ 
+         // Paint reads table tracks rather than the cell layouts rounded above.
+         let (grid_x, grid_y) = self.round_grid;
