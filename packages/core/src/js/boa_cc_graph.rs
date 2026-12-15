@@ -33,12 +33,48 @@ fn union(group: &mut [usize], a: usize, b: usize) {
     group[a] = b;
 }
 
+type ComponentsFn = fn(&[Vec<usize>]) -> (Vec<usize>, usize);
+type LinkFn = fn(&[usize], &[Vec<usize>], Vec<Vec<u64>>, &mut GrayGraphParts<'_>);
+
 /// Iterative Tarjan: an SCC is emitted only after every SCC it reaches.
 pub(crate) fn condense(
     gray_pins: Vec<(u64, usize)>,
     edges: &[Vec<usize>],
     owned: Vec<Vec<u64>>,
 ) -> GrayGraph {
+    // Keep wasm-opt from merging these phases back into one large function.
+    let components: ComponentsFn = tarjan_components;
+    let (scc_of, sccs) = std::hint::black_box(components)(edges);
+    let mut handles = vec![Vec::new(); sccs];
+    let mut children = vec![Vec::new(); sccs];
+    let mut group: Vec<usize> = (0..sccs).collect();
+    let link: LinkFn = link_components;
+    let mut parts = GrayGraphParts {
+        handles: &mut handles,
+        children: &mut children,
+        group: &mut group,
+    };
+    std::hint::black_box(link)(&scc_of, edges, owned, &mut parts);
+    let finish: fn(&mut GrayGraphParts<'_>) = finish_components;
+    std::hint::black_box(finish)(&mut parts);
+    let group = (0..sccs).map(|s| find(&mut group, s)).collect();
+    let pins = gray_pins.into_iter().map(|(p, v)| (p, scc_of[v])).collect();
+    GrayGraph {
+        pins,
+        handles,
+        children,
+        group,
+    }
+}
+
+struct GrayGraphParts<'a> {
+    handles: &'a mut [Vec<u64>],
+    children: &'a mut [Vec<usize>],
+    group: &'a mut [usize],
+}
+
+#[inline(never)]
+fn tarjan_components(edges: &[Vec<usize>]) -> (Vec<usize>, usize) {
     const UNSEEN: usize = usize::MAX;
     let n = edges.len();
     let mut order = vec![UNSEEN; n];
@@ -90,45 +126,64 @@ pub(crate) fn condense(
             }
         }
     }
-    let mut handles = vec![Vec::new(); sccs];
-    let mut children = vec![Vec::new(); sccs];
-    let mut group: Vec<usize> = (0..sccs).collect();
+    (scc_of, sccs)
+}
+
+#[inline(never)]
+fn link_components(
+    scc_of: &[usize],
+    edges: &[Vec<usize>],
+    owned: Vec<Vec<u64>>,
+    parts: &mut GrayGraphParts<'_>,
+) {
     for (v, hs) in owned.into_iter().enumerate() {
-        handles[scc_of[v]].extend(hs);
+        parts.handles[scc_of[v]].extend(hs);
     }
     for (v, out) in edges.iter().enumerate() {
         let s = scc_of[v];
         for &w in out {
             let t = scc_of[w];
             if s != t {
-                children[s].push(t);
-                union(&mut group, s, t);
+                parts.children[s].push(t);
+                union(parts.group, s, t);
             }
         }
     }
-    // A shared pin is weakened once under one group, so every SCC owning it must share that group.
+}
+
+#[inline(never)]
+fn finish_components(parts: &mut GrayGraphParts<'_>) {
+    let unify: fn(&[Vec<u64>], &mut [usize]) = unify_shared_handles;
+    std::hint::black_box(unify)(parts.handles, parts.group);
+    let dedup: fn(&mut [Vec<u64>], &mut [Vec<usize>]) = dedup_component_lists;
+    std::hint::black_box(dedup)(parts.handles, parts.children);
+}
+
+// A shared pin is weakened once under one group, so every SCC owning it must share that group.
+#[inline(never)]
+fn unify_shared_handles(handles: &[Vec<u64>], group: &mut [usize]) {
     let mut owner: HashMap<u64, usize> = HashMap::new();
     for (s, hs) in handles.iter().enumerate() {
         for &h in hs {
             if let Some(&o) = owner.get(&h) {
-                union(&mut group, s, o);
+                union(group, s, o);
             } else {
                 owner.insert(h, s);
             }
         }
     }
-    for s in 0..sccs {
-        handles[s].sort_unstable();
-        handles[s].dedup();
-        children[s].sort_unstable();
-        children[s].dedup();
+}
+
+#[inline(never)]
+fn dedup_component_lists(handles: &mut [Vec<u64>], children: &mut [Vec<usize>]) {
+    for s in 0..handles.len() {
+        sort_dedup(&mut handles[s]);
+        sort_dedup(&mut children[s]);
     }
-    let group = (0..sccs).map(|s| find(&mut group, s)).collect();
-    let pins = gray_pins.into_iter().map(|(p, v)| (p, scc_of[v])).collect();
-    GrayGraph {
-        pins,
-        handles,
-        children,
-        group,
-    }
+}
+
+#[inline(never)]
+fn sort_dedup<T: Ord>(items: &mut Vec<T>) {
+    items.sort_unstable();
+    items.dedup();
 }
