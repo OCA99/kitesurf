@@ -5,18 +5,19 @@ Subject: [PATCH] Optimize coarse bucketing, fine SIMD kernels, scratch reuse,
  and x86-64 simd128
 
 ---
- src/coarse/bucketer.rs                  |  75 +++--
+ src/coarse/bucketer.rs                  |  75 +++-
  src/coarse/depth.rs                     |  10 +
  src/fine/common/gradient/mod.rs         |  11 +-
  src/fine/common/gradient/sweep.rs       |   4 +-
- src/fine/common/image.rs                | 159 ++++++++---
- src/fine/common/rounded_blurred_rect.rs | 187 ++++++++++---
+ src/fine/common/image.rs                | 380 ++++++++++++++++++---
+ src/fine/common/rounded_blurred_rect.rs | 187 ++++++++--
  src/fine/highp/blend.rs                 |  19 +-
- src/fine/lowp/gradient.rs               | 205 ++++++++++++--
- src/fine/lowp/image.rs                  | 355 +++++++++++++++++-------
- src/fine/lowp/mod.rs                    |  89 +++++-
- src/fine/mod.rs                         | 305 ++++++++++++++++++--
- 11 files changed, 1168 insertions(+), 251 deletions(-)
+ src/fine/lowp/gradient.rs               | 205 +++++++++--
+ src/fine/lowp/image.rs                  | 433 ++++++++++++++++++------
+ src/fine/lowp/mod.rs                    |  89 ++++-
+ src/fine/mod.rs                         | 395 +++++++++++++++++++--
+ src/util.rs                             |  10 +
+ 12 files changed, 1557 insertions(+), 261 deletions(-)
 
 diff --git a/src/coarse/bucketer.rs b/src/coarse/bucketer.rs
 index 8031149..acbbbbc 100644
@@ -230,21 +231,28 @@ index 6a63729..4f95e84 100644
 
      let a = f32x8::splat(simd, -7.054_738_2e-3).mul_add(s, f32x8::splat(simd, 2.476_102e-2));
 diff --git a/src/fine/common/image.rs b/src/fine/common/image.rs
-index 32e5217..cc753da 100644
+index 32e5217..a93a586 100644
 --- a/src/fine/common/image.rs
 +++ b/src/fine/common/image.rs
-@@ -2,7 +2,9 @@
+@@ -2,23 +2,31 @@
  // SPDX-License-Identifier: Apache-2.0 OR MIT
 
  use crate::fine::macros::{f32x16_painter, u8x16_painter};
 -use crate::fine::{PosExt, Splat4thExt, u8_to_f32};
 +use crate::fine::{
-+    Clamp01, PosExt, Splat4thExt, pmax_f32x4, pmin_f32x4, to_u32_nonneg_f32x4, u8_to_f32,
++    Clamp01, PosExt, Splat4thExt, pmax_f32x4, pmin_f32x4, to_u32_clamped_f32x4, u8_to_f32,
 +};
  use crate::kurbo::Point;
  use fearless_simd_macros::simd;
  use vello_common::encode::EncodedImage;
-@@ -15,10 +17,13 @@ use vello_common::simd::element_wise_splat;
+ use vello_common::fearless_simd::{
+     Bytes, Select, Simd, SimdBase, SimdFloat, f32x4, f32x16, u8x16, u32x4,
+ };
++#[cfg(not(feature = "std"))]
++use vello_common::peniko::kurbo::common::FloatFuncs as _;
+ use vello_common::pixmap::Pixmap;
+ use vello_common::simd::element_wise_splat;
+
  /// A painter for nearest-neighbor images with no skewing.
  #[derive(Debug)]
  pub(crate) struct PlainNNImagePainter<'a, S: Simd> {
@@ -252,6 +260,7 @@ index 32e5217..cc753da 100644
 -    y_positions: f32x4<S>,
 -    cur_x_pos: f32x4<S>,
 +    pixmap_u32: &'a [u32],
++    width: usize,
 +    y_rows: [usize; 4],
 +    cur_x: f32,
      advance: f32,
@@ -261,7 +270,7 @@ index 32e5217..cc753da 100644
      simd: S,
  }
 
-@@ -44,19 +49,23 @@ impl<'a, S: Simd> PlainNNImagePainter<'a, S> {
+@@ -44,19 +52,32 @@ impl<'a, S: Simd> PlainNNImagePainter<'a, S> {
              data.height,
              data.height_inv,
          );
@@ -272,30 +281,39 @@ index 32e5217..cc753da 100644
 -            data.x_advances.0,
 -            data.y_advances.0,
 -        );
-+        let y_idx = to_u32_nonneg_f32x4(y_positions) * data.width_u32;
++        let width = usize::from(pixmap.width());
++        let max_y = usize::from(pixmap.height()).saturating_sub(1);
++        let y_idx = to_u32_clamped_f32x4(y_positions, max_y as u32);
 +        let y_rows = [
-+            y_idx[0] as usize,
-+            y_idx[1] as usize,
-+            y_idx[2] as usize,
-+            y_idx[3] as usize,
++            (y_idx[0] as usize).min(max_y) * width,
++            (y_idx[1] as usize).min(max_y) * width,
++            (y_idx[2] as usize).min(max_y) * width,
++            (y_idx[3] as usize).min(max_y) * width,
 +        ];
-+        let width_f32 = pixmap.width() as f32;
++        let width_f32 = width as f32;
++        let width_inv_f32 = if width == 0 { 0.0 } else { 1.0 / width_f32 };
++        let pixmap_u32 = if pixmap.data().is_empty() {
++            &[]
++        } else {
++            bytemuck::cast_slice(pixmap.data())
++        };
 
          Self {
 -            data,
-+            pixmap_u32: bytemuck::cast_slice(pixmap.data()),
++            pixmap_u32,
++            width,
 +            y_rows,
 +            cur_x: data.cur_pos.x as f32,
              advance: image.x_advance.x as f32,
 -            y_positions,
 -            cur_x_pos,
 +            width_f32,
-+            width_inv_f32: 1.0 / width_f32,
++            width_inv_f32,
 +            x_extend: image.sampler.x_extend,
              simd,
          }
      }
-@@ -67,22 +76,83 @@ impl<S: Simd> Iterator for PlainNNImagePainter<'_, S> {
+@@ -67,22 +88,106 @@ impl<S: Simd> Iterator for PlainNNImagePainter<'_, S> {
 
      #[inline(always)]
      fn next(&mut self) -> Option<Self::Item> {
@@ -307,12 +325,28 @@ index 32e5217..cc753da 100644
 -        );
 -
 -        let samples = sample(self.simd, &self.data, x_pos, self.y_positions);
-+        let x = extend_scalar(self.cur_x, self.x_extend, self.width_f32, self.width_inv_f32);
++        if self.width == 0 || self.pixmap_u32.is_empty() {
++            self.cur_x += self.advance;
++            return Some(u8x16::splat(self.simd, 0));
++        }
++        let x = extend_scalar_fast(
++            self.cur_x,
++            self.x_extend,
++            self.width_f32,
++            self.width_inv_f32,
++        )
++        .min(self.width - 1);
 +        let d = self.pixmap_u32;
 +        let r = self.y_rows;
++        let max_idx = d.len().saturating_sub(1);
 +        let samples = u32x4::from_slice(
 +            self.simd,
-+            &[d[r[0] + x], d[r[1] + x], d[r[2] + x], d[r[3] + x]],
++            &[
++                d[(r[0] + x).min(max_idx)],
++                d[(r[1] + x).min(max_idx)],
++                d[(r[2] + x).min(max_idx)],
++                d[(r[3] + x).min(max_idx)],
++            ],
 +        )
 +        .to_bytes();
 
@@ -326,11 +360,18 @@ index 32e5217..cc753da 100644
 -u8x16_painter!(PlainNNImagePainter<'_, S>);
 +impl<S: Simd> crate::fine::Painter for PlainNNImagePainter<'_, S> {
 +    fn paint_u8(mut self, buf: &mut [u8]) {
++        if self.width == 0 || self.pixmap_u32.is_empty() {
++            buf.fill(0);
++            return;
++        }
 +        self.simd.vectorize(
 +            #[inline(always)]
 +            || {
 +                // Fast 4-column SIMD transpose for 1:1 padded images (filter layers, unscaled imgs).
-+                if self.advance == 1.0 && self.x_extend == crate::peniko::Extend::Pad {
++                if self.advance == 1.0
++                    && self.x_extend == crate::peniko::Extend::Pad
++                    && self.cur_x.fract() == 0.0
++                {
 +                    let simd = self.simd;
 +                    let d = self.pixmap_u32;
 +                    let r = self.y_rows;
@@ -389,7 +430,7 @@ index 32e5217..cc753da 100644
 
  /// A painter for nearest-neighbor images with arbitrary transforms.
  #[derive(Debug)]
-@@ -317,10 +387,7 @@ impl<S: Simd, const QUALITY: u8> Iterator for FilteredImagePainter<'_, S, QUALIT
+@@ -317,10 +422,7 @@ impl<S: Simd, const QUALITY: u8> Iterator for FilteredImagePainter<'_, S, QUALIT
                  // premultiplied and would lead to overflows when doing source over
                  // compositing with u8-based values. Because of this, we need to clamp
                  // to the alpha value.
@@ -401,62 +442,202 @@ index 32e5217..cc753da 100644
              }
              _ => panic!(
                  "Unknown value for `FilteredImagePainter`'s const-generic `QUALITY` parameter. Expected `1` for bilinear or `2` for bicubic, got: `{QUALITY}`."
-@@ -397,7 +464,8 @@ pub(crate) fn sample<S: Simd>(
+@@ -366,8 +468,8 @@ impl<'a, S: Simd> ImagePainterData<'a, S> {
+         let height = pixmap.height() as f32;
+         let start_pos = image.transform * Point::new(start_x, start_y);
+
+-        let width_inv = f32x4::splat(simd, 1.0 / width);
+-        let height_inv = f32x4::splat(simd, 1.0 / height);
++        let width_inv = f32x4::splat(simd, if width == 0.0 { 0.0 } else { 1.0 / width });
++        let height_inv = f32x4::splat(simd, if height == 0.0 { 0.0 } else { 1.0 / height });
+         let width = f32x4::splat(simd, width);
+         let width_u32 = u32x4::splat(simd, pixmap.width() as u32);
+         let height = f32x4::splat(simd, height);
+@@ -397,20 +499,102 @@ pub(crate) fn sample<S: Simd>(
      x_positions: f32x4<S>,
      y_positions: f32x4<S>,
  ) -> u8x16<S> {
 -    let idx = x_positions.to_int::<u32x4<S>>() + y_positions.to_int::<u32x4<S>>() * data.width_u32;
-+    let idx =
-+        to_u32_nonneg_f32x4(x_positions) + to_u32_nonneg_f32x4(y_positions) * data.width_u32;
++    if data.pixmap.data().is_empty() || data.pixmap.width() == 0 || data.pixmap.height() == 0 {
++        return u8x16::splat(simd, 0);
++    }
++    let max_x = u32::from(data.pixmap.width()) - 1;
++    let max_y = u32::from(data.pixmap.height()) - 1;
++    let idx = to_u32_clamped_f32x4(x_positions, max_x)
++        + to_u32_clamped_f32x4(y_positions, max_y) * data.width_u32;
++    let max_idx = data.pixmap.data().len().saturating_sub(1) as u32;
++    let i0 = idx[0].min(max_idx);
++    let i1 = idx[1].min(max_idx);
++    let i2 = idx[2].min(max_idx);
++    let i3 = idx[3].min(max_idx);
 
      u32x4::from_slice(
          simd,
-@@ -411,6 +479,33 @@ pub(crate) fn sample<S: Simd>(
+         &[
+-            data.pixmap.sample_idx(idx[0]).to_u32(),
+-            data.pixmap.sample_idx(idx[1]).to_u32(),
+-            data.pixmap.sample_idx(idx[2]).to_u32(),
+-            data.pixmap.sample_idx(idx[3]).to_u32(),
++            data.pixmap.sample_idx(i0).to_u32(),
++            data.pixmap.sample_idx(i1).to_u32(),
++            data.pixmap.sample_idx(i2).to_u32(),
++            data.pixmap.sample_idx(i3).to_u32(),
+         ],
+     )
      .to_bytes()
  }
 
 +#[inline(always)]
-+pub(crate) fn extend_scalar(
++pub(crate) fn extend_scalar(val: f32, extend: crate::peniko::Extend, max: f32) -> usize {
++    if !max.is_finite() || max <= 0.0 {
++        return 0;
++    }
++    let max_u = max as usize;
++    if max_u == 0 || val.is_nan() {
++        return 0;
++    }
++    if extend == crate::peniko::Extend::Pad {
++        if val <= 0.0 {
++            return 0;
++        }
++        let max_m1 = (max_u - 1) as f64;
++        if f64::from(val) >= max_m1 {
++            return max_u - 1;
++        }
++        return f64::from(val).floor() as usize;
++    }
++    if !val.is_finite() {
++        return 0;
++    }
++    let m = max_u as f64;
++    let t = f64::from(val).floor();
++    let r = match extend {
++        crate::peniko::Extend::Pad => unreachable!(),
++        crate::peniko::Extend::Repeat => t.rem_euclid(m),
++        crate::peniko::Extend::Reflect => {
++            let period = m + m;
++            let r = t.rem_euclid(period);
++            if r >= m { period - 1.0 - r } else { r }
++        }
++    };
++    (r as usize).min(max_u - 1)
++}
++
++#[inline(always)]
++pub(crate) fn extend_scalar_fast(
 +    val: f32,
 +    extend: crate::peniko::Extend,
 +    max: f32,
 +    inv_max: f32,
 +) -> usize {
-+    let v = match extend {
-+        crate::peniko::Extend::Pad => val.min(max - 1.0).max(0.0),
++    if !val.is_finite() || !max.is_finite() || max <= 0.0 {
++        return extend_scalar(val, extend, max);
++    }
++    let max_u = max as usize;
++    if max_u == 0 {
++        return 0;
++    }
++    let max_m1 = max - 1.0;
++    let fast = match extend {
++        crate::peniko::Extend::Pad => val.min(max_m1).max(0.0),
 +        crate::peniko::Extend::Repeat => {
-+            let t = val.floor();
-+            let q = (t * inv_max).round_ties_even();
-+            let r = q * (-max) + t;
-+            if r < 0.0 { r + max } else { r }
++            let f = val.floor();
++            f - max * (f * inv_max).floor()
 +        }
 +        crate::peniko::Extend::Reflect => {
 +            let period = max + max;
-+            let t = val.floor();
-+            let q = (t * (inv_max * 0.5)).round_ties_even();
-+            let r = q * (-period) + t;
-+            let r = if r < 0.0 { r + period } else { r };
++            let f = val.floor();
++            let r = f - period * (f * (inv_max * 0.5)).floor();
 +            if r >= max { period - 1.0 - r } else { r }
 +        }
 +    };
-+    v as u32 as usize
++    if val >= -4_194_304.0 && val <= 4_194_304.0 && fast >= 0.0 && fast <= max_m1 {
++        (fast as usize).min(max_u - 1)
++    } else {
++        extend_scalar(val, extend, max)
++    }
 +}
 +
  #[inline(always)]
  pub(crate) fn extend_mode<S: Simd>(
      val: f32x4<S>,
-@@ -422,7 +517,9 @@ pub(crate) fn extend_mode<S: Simd>(
+@@ -418,18 +602,39 @@ pub(crate) fn extend_mode<S: Simd>(
+     max: f32x4<S>,
+     inv_max: f32x4<S>,
+ ) -> f32x4<S> {
+-    match extend {
++    let simd = val.simd;
++    let zero = f32x4::splat(simd, 0.0);
++    let fast = match extend {
          // Note that max should be exclusive, so subtract one to enforce that.
          // Since the maximum image dimensions we support is u16::MAX, subtracting 1 in f32
          // is enough to ensure that all numbers are subtracted correctly.
 -        crate::peniko::Extend::Pad => val.min(max - 1.0).max(0.0),
-+        crate::peniko::Extend::Pad => {
-+            pmax_f32x4(pmin_f32x4(val, max - 1.0), f32x4::splat(val.simd, 0.0))
-+        }
++        crate::peniko::Extend::Pad => pmax_f32x4(pmin_f32x4(val, max - 1.0), zero),
          crate::peniko::Extend::Repeat => euclid_mod(val.floor(), max, inv_max),
          crate::peniko::Extend::Reflect => {
              let period = max + max;
-@@ -541,7 +638,7 @@ mod tests {
+             let r = euclid_mod(val.floor(), period, inv_max * 0.5);
+             r.simd_ge(max).select(period - 1.0 - r, r)
+         }
++    };
++    let max_m1 = max - 1.0;
++    let limit = f32x4::splat(simd, 4_194_304.0);
++    let neg_limit = f32x4::splat(simd, -4_194_304.0);
++    let valid = val.simd_ge(neg_limit)
++        & val.simd_le(limit)
++        & fast.simd_ge(zero)
++        & fast.simd_le(max_m1)
++        & max.simd_gt(zero);
++    if simd.all_true_mask32x4(valid) {
++        return fast;
++    }
++
++    let val_lanes: [f32; 4] = val.into();
++    let max_lanes: [f32; 4] = max.into();
++    let mut out = [0.0_f32; 4];
++    for (i, lane) in out.iter_mut().enumerate() {
++        *lane = extend_scalar(val_lanes[i], extend, max_lanes[i]) as f32;
+     }
++    f32x4::from_slice(simd, &out)
+ }
+
+ #[inline(always)]
+@@ -534,14 +739,41 @@ const fn cubic_resampler(b: f32, c: f32) -> [[f32; 4]; 4] {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::fine::{Painter, to_u32_nonneg_f32x4};
++    use crate::util::EncodedImageExt;
++    use alloc::sync::Arc;
+     use vello_common::fearless_simd::{Fallback, SimdMask};
++    use vello_common::paint::ImageSource;
++    use vello_common::peniko::{ImageQuality, ImageSampler};
++    use vello_common::kurbo::{Affine, Vec2};
++
++    fn make_image(
++        quality: ImageQuality,
++        x_extend: crate::peniko::Extend,
++        y_extend: crate::peniko::Extend,
++    ) -> EncodedImage {
++        EncodedImage {
++            source: ImageSource::Pixmap(Arc::new(Pixmap::new(1, 1))),
++            sampler: ImageSampler {
++                x_extend,
++                y_extend,
++                quality,
++                alpha: 1.0,
++            },
++            may_have_transparency: true,
++            transform: Affine::IDENTITY,
++            x_advance: Vec2::new(1.0, 0.0),
++            y_advance: Vec2::new(0.0, 1.0),
++            tint: None,
++        }
++    }
+
+     fn assert_extend(mode: crate::peniko::Extend, max: f32, values: [f32; 4], expected: [u32; 4]) {
+         let simd = Fallback::new();
          let inv_max = f32x4::splat(simd, 1.0 / max);
          let max = f32x4::splat(simd, max);
          let values = f32x4::from_slice(simd, &values);
@@ -465,6 +646,129 @@ index 32e5217..cc753da 100644
          let expected = u32x4::from_slice(simd, &expected);
 
          assert!(
+@@ -617,4 +849,122 @@ mod tests {
+             [2; 4],
+         );
+     }
++
++    #[test]
++    fn large_coordinates_stay_in_range() {
++        let simd = Fallback::new();
++        for mode in [
++            crate::peniko::Extend::Repeat,
++            crate::peniko::Extend::Reflect,
++        ] {
++            for width in [1_u32, 2, 3, 10, 25, 4096] {
++                let values = [
++                    353_043_616.0_f32,
++                    52_666_388.0,
++                    -353_043_616.0,
++                    -52_666_388.0,
++                    16_777_215.0,
++                    -16_777_215.0,
++                    f32::MAX,
++                    f32::MIN,
++                    f32::NAN,
++                    f32::INFINITY,
++                    f32::NEG_INFINITY,
++                    -f32::EPSILON,
++                    1e9_f32 + 0.75,
++                ];
++                for &value in &values {
++                    let scalar = extend_scalar(value, mode, width as f32);
++                    assert!(
++                        scalar < width as usize,
++                        "{mode:?} {width} {value} -> {scalar}"
++                    );
++                    if !value.is_finite() {
++                        assert_eq!(scalar, 0);
++                    }
++                }
++                for chunk in values.chunks(4) {
++                    let mut lanes = [0.0_f32; 4];
++                    lanes[..chunk.len()].copy_from_slice(chunk);
++                    let vals = f32x4::from_slice(simd, &lanes);
++                    let max = f32x4::splat(simd, width as f32);
++                    let inv = f32x4::splat(simd, 1.0 / width as f32);
++                    let extended = extend_mode(vals, mode, max, inv);
++                    let idx = to_u32_nonneg_f32x4(extended);
++                    for lane in 0..4 {
++                        assert!(idx[lane] < width, "{mode:?} {width} {lanes:?} -> {idx:?}");
++                    }
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn zero_sized_images_do_not_panic_all_qualities() {
++        let simd = Fallback::new();
++        let empty = Pixmap::new(0, 0);
++        for quality in [ImageQuality::Low, ImageQuality::Medium, ImageQuality::High] {
++            for extend in [
++                crate::peniko::Extend::Pad,
++                crate::peniko::Extend::Repeat,
++                crate::peniko::Extend::Reflect,
++            ] {
++                let image = make_image(quality, extend, extend);
++                let mut out_u8 = [7_u8; 64];
++                PlainNNImagePainter::new(simd, &image, &empty, 1.5, 2.5).paint_u8(&mut out_u8);
++                assert!(out_u8.iter().all(|&v| v == 0));
++                let mut out_u8 = [7_u8; 64];
++                NNImagePainter::new(simd, &image, &empty, 1.5, 2.5).paint_u8(&mut out_u8);
++                assert!(out_u8.iter().all(|&v| v == 0));
++                let mut out_u8 = [7_u8; 64];
++                FilteredImagePainter::<_, 1>::new(simd, &image, &empty, 1.5, 2.5)
++                    .paint_u8(&mut out_u8);
++                assert!(out_u8.iter().all(|&v| v == 0));
++                let mut out_u8 = [7_u8; 64];
++                FilteredImagePainter::<_, 2>::new(simd, &image, &empty, 1.5, 2.5)
++                    .paint_u8(&mut out_u8);
++                assert!(out_u8.iter().all(|&v| v == 0));
++                let mut out_f32 = [7.0_f32; 16];
++                PlainNNImagePainter::new(simd, &image, &empty, 1.5, 2.5).paint_f32(&mut out_f32);
++                assert!(out_f32.iter().all(|&v| v == 0.0));
++            }
++        }
++    }
++
++    #[test]
++    fn sample_with_extreme_skew_does_not_panic() {
++        let simd = Fallback::new();
++        let pixmap = Pixmap::new(3, 2);
++        let mut image = make_image(
++            ImageQuality::Medium,
++            crate::peniko::Extend::Repeat,
++            crate::peniko::Extend::Reflect,
++        );
++        let data = ImagePainterData::new(simd, &image, &pixmap, 0.0, 0.0);
++        let xs = f32x4::from_slice(simd, &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30]);
++        let ys = f32x4::from_slice(simd, &[f32::MAX, -1e30, 3.5, f32::NAN]);
++        let _ = sample(simd, &data, xs, ys);
++
++        image.x_advance = Vec2::new(1e30, 1e30);
++        image.y_advance = Vec2::new(1e30, 1e30);
++        let mut out_u8 = [7_u8; 64];
++        NNImagePainter::new(simd, &image, &pixmap, 1e30, -1e30).paint_u8(&mut out_u8);
++        FilteredImagePainter::<_, 1>::new(simd, &image, &pixmap, 1e30, -1e30).paint_u8(&mut out_u8);
++        FilteredImagePainter::<_, 2>::new(simd, &image, &pixmap, 1e30, -1e30).paint_u8(&mut out_u8);
++    }
++
++    #[test]
++    fn plain_painter_requires_exact_zero_skew() {
++        let mut image = make_image(
++            ImageQuality::Medium,
++            crate::peniko::Extend::Pad,
++            crate::peniko::Extend::Pad,
++        );
++        assert!(image.uses_plain_painter());
++        image.x_advance = Vec2::new(1.0, 1e-5);
++        image.y_advance = Vec2::new(-1e-5, 1.0);
++        assert!(!image.has_skew());
++        assert!(!image.has_exact_zero_skew());
++        assert!(!image.uses_plain_painter());
++    }
+ }
 diff --git a/src/fine/common/rounded_blurred_rect.rs b/src/fine/common/rounded_blurred_rect.rs
 index 9f64d25..5e6003c 100644
 --- a/src/fine/common/rounded_blurred_rect.rs
@@ -951,7 +1255,7 @@ index 2e47440..59958f3 100644
                  }
              },
          );
-@@ -70,3 +112,122 @@ impl<S: Simd> crate::fine::Painter for GradientPainter<'_, S> {
+@@ -70,3 +112,128 @@ impl<S: Simd> crate::fine::Painter for GradientPainter<'_, S> {
          unimplemented!()
      }
  }
@@ -982,6 +1286,12 @@ index 2e47440..59958f3 100644
 +
 +    let lut = gradient.u8_lut(simd);
 +    let lut_u32: &[u32] = cast_slice(lut.lut());
++    let lut_len = lut_u32.len();
++    let lut_mask = lut_len - 1;
++    assert!(
++        lut_len.is_power_of_two(),
++        "gradient LUT length must be a power of two"
++    );
 +    let scale = lut.scale_factor();
 +    let extend = gradient.extend;
 +    let cur_pos = gradient.transform * Point::new(start_x, start_y);
@@ -996,10 +1306,10 @@ index 2e47440..59958f3 100644
 +        let indices = to_u32_nonneg_f32x4(t * f32x4::splat(simd, scale));
 +        let idx = *indices;
 +        let col = [
-+            lut_u32[idx[0] as usize],
-+            lut_u32[idx[1] as usize],
-+            lut_u32[idx[2] as usize],
-+            lut_u32[idx[3] as usize],
++            lut_u32[(idx[0] as usize) & lut_mask],
++            lut_u32[(idx[1] as usize) & lut_mask],
++            lut_u32[(idx[2] as usize) & lut_mask],
++            lut_u32[(idx[3] as usize) & lut_mask],
 +        ];
 +        let all_zero = (col[0] | col[1] | col[2] | col[3]) == 0;
 +        if all_zero && can_overwrite_dest {
@@ -1046,10 +1356,10 @@ index 2e47440..59958f3 100644
 +        let pos = f32x4::from_slice(simd, &[x0, x1, x2, x3]);
 +        let t = apply_extend(pos, extend);
 +        let idx = *to_u32_nonneg_f32x4(t * scale4);
-+        let c0 = lut_u32[idx[0] as usize];
-+        let c1 = lut_u32[idx[1] as usize];
-+        let c2 = lut_u32[idx[2] as usize];
-+        let c3 = lut_u32[idx[3] as usize];
++        let c0 = lut_u32[(idx[0] as usize) & lut_mask];
++        let c1 = lut_u32[(idx[1] as usize) & lut_mask];
++        let c2 = lut_u32[(idx[2] as usize) & lut_mask];
++        let c3 = lut_u32[(idx[3] as usize) & lut_mask];
 +        chunk[0..4].fill(c0);
 +        chunk[4..8].fill(c1);
 +        chunk[8..12].fill(c2);
@@ -1064,8 +1374,8 @@ index 2e47440..59958f3 100644
 +        let pos = f32x4::from_slice(simd, &[x0, x1, 0.0, 0.0]);
 +        let t = apply_extend(pos, extend);
 +        let idx = *to_u32_nonneg_f32x4(t * scale4);
-+        chunk[0..4].fill(lut_u32[idx[0] as usize]);
-+        chunk[4..8].fill(lut_u32[idx[1] as usize]);
++        chunk[0..4].fill(lut_u32[(idx[0] as usize) & lut_mask]);
++        chunk[4..8].fill(lut_u32[(idx[1] as usize) & lut_mask]);
 +    }
 +
 +    Some(if !gradient.may_have_transparency {
@@ -1075,26 +1385,28 @@ index 2e47440..59958f3 100644
 +    })
 +}
 diff --git a/src/fine/lowp/image.rs b/src/fine/lowp/image.rs
-index 048eda6..0aa0337 100644
+index 048eda6..4dc40e9 100644
 --- a/src/fine/lowp/image.rs
 +++ b/src/fine/lowp/image.rs
-@@ -1,12 +1,11 @@
+@@ -1,12 +1,13 @@
  // Copyright 2025 the Vello Authors
  // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 -use crate::fine::PosExt;
 -use crate::fine::common::image::{ImagePainterData, extend_mode, sample};
 -use crate::fine::macros::u8x16_painter;
-+use crate::fine::{NumericVec, Painter, PosExt, to_u32_nonneg_f32x4};
-+use crate::fine::common::image::{ImagePainterData, extend_mode, extend_scalar};
++use crate::fine::common::image::{ImagePainterData, extend_mode, extend_scalar_fast};
++use crate::fine::{NumericVec, Painter, PosExt, to_u32_clamped_f32x4};
  use fearless_simd_macros::simd;
  use vello_common::encode::EncodedImage;
 -use vello_common::fearless_simd::{f32x4, prelude::*, u8x16, u16x16};
 +use vello_common::fearless_simd::{f32x4, f32x16, prelude::*, u8x16, u16x16, u32x4};
++#[cfg(not(feature = "std"))]
++use vello_common::peniko::kurbo::common::FloatFuncs as _;
  use vello_common::pixmap::Pixmap;
  use vello_common::simd::element_wise_splat;
  use vello_common::util::{Div255Ext, f32_to_u8, narrow, widen};
-@@ -30,13 +29,9 @@ impl<'a, S: Simd> BilinearImagePainter<'a, S> {
+@@ -30,13 +31,9 @@ impl<'a, S: Simd> BilinearImagePainter<'a, S> {
 
          Self { data, simd }
      }
@@ -1109,7 +1421,7 @@ index 048eda6..0aa0337 100644
          let x_positions = f32x4::splat_pos(
              self.simd,
              self.data.cur_pos.x as f32,
-@@ -51,24 +46,6 @@ impl<S: Simd> Iterator for BilinearImagePainter<'_, S> {
+@@ -51,24 +48,6 @@ impl<S: Simd> Iterator for BilinearImagePainter<'_, S> {
              self.data.y_advances.1,
          );
 
@@ -1134,7 +1446,7 @@ index 048eda6..0aa0337 100644
          let x_shifted = x_positions + 0.5;
          let y_shifted = y_positions + 0.5;
          let x_base = x_shifted.floor();
-@@ -88,27 +65,94 @@ impl<S: Simd> Iterator for BilinearImagePainter<'_, S> {
+@@ -88,27 +67,110 @@ impl<S: Simd> Iterator for BilinearImagePainter<'_, S> {
          let fx_inv = u16x16::splat(self.simd, 255) - fx;
          let fy_inv = u16x16::splat(self.simd, 255) - fy;
 
@@ -1142,30 +1454,44 @@ index 048eda6..0aa0337 100644
 -        let x_pos2 = extend_x(x_base);
 -        let y_pos1 = extend_y(y_base - 1.0);
 -        let y_pos2 = extend_y(y_base);
-+        let x_pos1 = to_u32_nonneg_f32x4(extend_mode(
-+            x_base - 1.0,
-+            self.data.image.sampler.x_extend,
-+            self.data.width,
-+            self.data.width_inv,
-+        ));
-+        let x_pos2 = to_u32_nonneg_f32x4(extend_mode(
-+            x_base,
-+            self.data.image.sampler.x_extend,
-+            self.data.width,
-+            self.data.width_inv,
-+        ));
-+        let row1 = to_u32_nonneg_f32x4(extend_mode(
-+            y_base - 1.0,
-+            self.data.image.sampler.y_extend,
-+            self.data.height,
-+            self.data.height_inv,
-+        )) * self.data.width_u32;
-+        let row2 = to_u32_nonneg_f32x4(extend_mode(
-+            y_base,
-+            self.data.image.sampler.y_extend,
-+            self.data.height,
-+            self.data.height_inv,
-+        )) * self.data.width_u32;
++        let max_x = u32::from(self.data.pixmap.width()).saturating_sub(1);
++        let max_y = u32::from(self.data.pixmap.height()).saturating_sub(1);
++        let x_pos1 = to_u32_clamped_f32x4(
++            extend_mode(
++                x_base - 1.0,
++                self.data.image.sampler.x_extend,
++                self.data.width,
++                self.data.width_inv,
++            ),
++            max_x,
++        );
++        let x_pos2 = to_u32_clamped_f32x4(
++            extend_mode(
++                x_base,
++                self.data.image.sampler.x_extend,
++                self.data.width,
++                self.data.width_inv,
++            ),
++            max_x,
++        );
++        let row1 = to_u32_clamped_f32x4(
++            extend_mode(
++                y_base - 1.0,
++                self.data.image.sampler.y_extend,
++                self.data.height,
++                self.data.height_inv,
++            ),
++            max_y,
++        ) * self.data.width_u32;
++        let row2 = to_u32_clamped_f32x4(
++            extend_mode(
++                y_base,
++                self.data.image.sampler.y_extend,
++                self.data.height,
++                self.data.height_inv,
++            ),
++            max_y,
++        ) * self.data.width_u32;
 +
 +        let gather = |idx: u32x4<S>| {
 +            widen(
@@ -1205,10 +1531,11 @@ index 048eda6..0aa0337 100644
 -u8x16_painter!(BilinearImagePainter<'_, S>);
 +impl<S: Simd> Painter for BilinearImagePainter<'_, S> {
 +    fn paint_u8(mut self, buf: &mut [u8]) {
-+        let d: &[u32] = bytemuck::cast_slice(self.data.pixmap.data());
-+        if d.is_empty() {
++        if self.data.pixmap.data().is_empty() {
++            buf.fill(0);
 +            return;
 +        }
++        let d: &[u32] = bytemuck::cast_slice(self.data.pixmap.data());
 +        let max_idx = d.len() - 1;
 +        self.simd.vectorize(
 +            #[inline(always)]
@@ -1221,10 +1548,11 @@ index 048eda6..0aa0337 100644
 +    }
 +
 +    fn paint_f32(mut self, buf: &mut [f32]) {
-+        let d: &[u32] = bytemuck::cast_slice(self.data.pixmap.data());
-+        if d.is_empty() {
++        if self.data.pixmap.data().is_empty() {
++            buf.fill(0.0);
 +            return;
 +        }
++        let d: &[u32] = bytemuck::cast_slice(self.data.pixmap.data());
 +        let max_idx = d.len() - 1;
 +        self.simd.vectorize(
 +            #[inline(always)]
@@ -1240,7 +1568,7 @@ index 048eda6..0aa0337 100644
 
  /// A faster bilinear image renderer for axis-aligned images (no skew) in the u8 pipeline.
  ///
-@@ -116,20 +160,26 @@ u8x16_painter!(BilinearImagePainter<'_, S>);
+@@ -116,20 +178,26 @@ u8x16_painter!(BilinearImagePainter<'_, S>);
  /// and interpolation weights since they don't change when there's no skew.
  #[derive(Debug)]
  pub(crate) struct PlainBilinearImagePainter<'a, S: Simd> {
@@ -1277,7 +1605,7 @@ index 048eda6..0aa0337 100644
  }
 
  impl<'a, S: Simd> PlainBilinearImagePainter<'a, S> {
-@@ -154,7 +204,7 @@ impl<'a, S: Simd> PlainBilinearImagePainter<'a, S> {
+@@ -154,7 +222,7 @@ impl<'a, S: Simd> PlainBilinearImagePainter<'a, S> {
          let y_shifted = y_positions + 0.5;
          let y_base = y_shifted.floor();
 
@@ -1286,7 +1614,7 @@ index 048eda6..0aa0337 100644
          let y_pos1 = extend_mode(
              y_base - 1.0,
              image.sampler.y_extend,
-@@ -162,6 +212,28 @@ impl<'a, S: Simd> PlainBilinearImagePainter<'a, S> {
+@@ -162,6 +230,27 @@ impl<'a, S: Simd> PlainBilinearImagePainter<'a, S> {
              data.height_inv,
          );
          let y_pos2 = extend_mode(y_base, image.sampler.y_extend, data.height, data.height_inv);
@@ -1296,9 +1624,8 @@ index 048eda6..0aa0337 100644
 +            usize::from(pixmap.width())
 +        };
 +        let max_y = usize::from(pixmap.height()).saturating_sub(1);
-+        let r1 = to_u32_nonneg_f32x4(y_pos1);
-+        let r2 = to_u32_nonneg_f32x4(y_pos2);
-+        // `euclid_mod` can return `height` itself, so clamp before scaling into row offsets.
++        let r1 = to_u32_clamped_f32x4(y_pos1, max_y as u32);
++        let r2 = to_u32_clamped_f32x4(y_pos2, max_y as u32);
 +        let y_rows1 = [
 +            (r1[0] as usize).min(max_y) * width,
 +            (r1[1] as usize).min(max_y) * width,
@@ -1315,7 +1642,7 @@ index 048eda6..0aa0337 100644
 
          // Pre-compute y interpolation weights
          let fy = f32_to_u8(element_wise_splat(
-@@ -170,72 +242,151 @@ impl<'a, S: Simd> PlainBilinearImagePainter<'a, S> {
+@@ -170,72 +259,216 @@ impl<'a, S: Simd> PlainBilinearImagePainter<'a, S> {
          ));
          let fy = widen(fy);
          let fy_inv = u16x16::splat(simd, 255) - fy;
@@ -1327,6 +1654,7 @@ index 048eda6..0aa0337 100644
 -            data.y_advances.0,
 -        );
 +        let width_f32 = width as f32;
++        let width_inv_f32 = if width == 0 { 0.0 } else { 1.0 / width_f32 };
 +        // `bytemuck::cast_slice` panics on an empty `Vec<PremulRgba8>` (align-1 dangling ptr).
 +        let pixmap_u32 = if pixmap.data().is_empty() {
 +            &[]
@@ -1351,7 +1679,7 @@ index 048eda6..0aa0337 100644
              advance: image.x_advance.x as f32,
 -            simd,
 +            width_f32,
-+            width_inv_f32: 1.0 / width_f32,
++            width_inv_f32,
 +            x_extend: image.sampler.x_extend,
          }
      }
@@ -1378,8 +1706,8 @@ index 048eda6..0aa0337 100644
 +            (xb - 1, xb)
 +        } else {
 +            (
-+                extend_scalar(x_base - 1.0, x_extend, width_f32, width_inv_f32),
-+                extend_scalar(x_base, x_extend, width_f32, width_inv_f32),
++                extend_scalar_fast(x_base - 1.0, x_extend, width_f32, width_inv_f32),
++                extend_scalar_fast(x_base, x_extend, width_f32, width_inv_f32),
 +            )
 +        };
 +        let fx_u16 = ((x_shifted - x_base) * 255.0 + 0.5) as u8 as u16;
@@ -1399,30 +1727,19 @@ index 048eda6..0aa0337 100644
 -            self.data.width,
 -            self.data.width_inv,
 -        );
--
--        // Compute x interpolation weights
--        let fx = f32_to_u8(element_wise_splat(
--            self.simd,
--            (x_shifted - x_base).mul_add(255.0, 0.5),
--        ));
--        let fx = widen(fx);
--        let fx_inv = u16x16::splat(self.simd, 255) - fx;
--
--        // Sample the 4 corners using pre-computed y positions
--        let p00 = widen(sample(self.simd, &self.data, x_pos1, self.y_pos1));
--        let p10 = widen(sample(self.simd, &self.data, x_pos2, self.y_pos1));
--        let p01 = widen(sample(self.simd, &self.data, x_pos1, self.y_pos2));
--        let p11 = widen(sample(self.simd, &self.data, x_pos2, self.y_pos2));
 +    // Slice the row bands right next to `max_x = w - 1` so LLVM proves every
 +    // `r[x1]`/`r[x2]` load in bounds; hoist `same_y_rows` outside the loop.
 +    #[inline(always)]
 +    fn paint_chunks<Out>(&self, chunks: &mut [Out], mut store: impl FnMut(&mut Out, u8x16<S>)) {
 +        let w = self.width;
-+        if w == 0 {
++        let d = self.pixmap_u32;
++        if w == 0 || d.is_empty() {
++            for chunk in chunks {
++                store(chunk, u8x16::splat(self.simd, 0));
++            }
 +            return;
 +        }
 +        let max_x = w - 1;
-+        let d = self.pixmap_u32;
 +        let r1 = self.y_rows1;
 +        let r10 = &d[r1[0]..r1[0] + w];
 +        let r11 = &d[r1[1]..r1[1] + w];
@@ -1461,10 +1778,13 @@ index 048eda6..0aa0337 100644
 +            return;
 +        }
 
--        // Bilinear interpolation
--        let ip1 = (p00 * fx_inv + p10 * fx).div_255();
--        let ip2 = (p01 * fx_inv + p11 * fx).div_255();
--        let res = narrow((ip1 * self.fy_inv + ip2 * self.fy).div_255());
+-        // Compute x interpolation weights
+-        let fx = f32_to_u8(element_wise_splat(
+-            self.simd,
+-            (x_shifted - x_base).mul_add(255.0, 0.5),
+-        ));
+-        let fx = widen(fx);
+-        let fx_inv = u16x16::splat(self.simd, 255) - fx;
 +        let r2 = self.y_rows2;
 +        let r20 = &d[r2[0]..r2[0] + w];
 +        let r21 = &d[r2[1]..r2[1] + w];
@@ -1503,7 +1823,11 @@ index 048eda6..0aa0337 100644
 +    }
 +}
 
--        self.cur_x_pos += self.advance;
+-        // Sample the 4 corners using pre-computed y positions
+-        let p00 = widen(sample(self.simd, &self.data, x_pos1, self.y_pos1));
+-        let p10 = widen(sample(self.simd, &self.data, x_pos2, self.y_pos1));
+-        let p01 = widen(sample(self.simd, &self.data, x_pos1, self.y_pos2));
+-        let p11 = widen(sample(self.simd, &self.data, x_pos2, self.y_pos2));
 +impl<S: Simd> Painter for PlainBilinearImagePainter<'_, S> {
 +    fn paint_u8(self, buf: &mut [u8]) {
 +        self.paint_chunks(buf.as_chunks_mut::<16>().0, |chunk, px| {
@@ -1511,11 +1835,77 @@ index 048eda6..0aa0337 100644
 +        });
 +    }
 
--        Some(res)
+-        // Bilinear interpolation
+-        let ip1 = (p00 * fx_inv + p10 * fx).div_255();
+-        let ip2 = (p01 * fx_inv + p11 * fx).div_255();
+-        let res = narrow((ip1 * self.fy_inv + ip2 * self.fy).div_255());
 +    fn paint_f32(self, buf: &mut [f32]) {
 +        self.paint_chunks(buf.as_chunks_mut::<16>().0, |chunk, px| {
 +            f32x16::<S>::from_u8(px.simd, px).store_slice(chunk);
 +        });
++    }
++}
+
+-        self.cur_x_pos += self.advance;
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::fine::Painter;
++    use alloc::sync::Arc;
++    use vello_common::fearless_simd::Fallback;
++    use vello_common::kurbo::{Affine, Vec2};
++    use vello_common::paint::ImageSource;
++    use vello_common::peniko::{ImageQuality, ImageSampler};
++
++    fn make_image(
++        quality: ImageQuality,
++        x_extend: crate::peniko::Extend,
++        y_extend: crate::peniko::Extend,
++    ) -> EncodedImage {
++        EncodedImage {
++            source: ImageSource::Pixmap(Arc::new(Pixmap::new(1, 1))),
++            sampler: ImageSampler {
++                x_extend,
++                y_extend,
++                quality,
++                alpha: 1.0,
++            },
++            may_have_transparency: true,
++            transform: Affine::IDENTITY,
++            x_advance: Vec2::new(1.0, 0.0),
++            y_advance: Vec2::new(0.0, 1.0),
++            tint: None,
++        }
++    }
+
+-        Some(res)
++    #[test]
++    fn zero_sized_images_do_not_panic() {
++        let simd = Fallback::new();
++        let empty = Pixmap::new(0, 0);
++        for quality in [ImageQuality::Low, ImageQuality::Medium] {
++            for extend in [
++                crate::peniko::Extend::Pad,
++                crate::peniko::Extend::Repeat,
++                crate::peniko::Extend::Reflect,
++            ] {
++                let image = make_image(quality, extend, extend);
++                let mut out_u8 = [7_u8; 64];
++                BilinearImagePainter::new(simd, &image, &empty, 1.5, 2.5).paint_u8(&mut out_u8);
++                assert!(out_u8.iter().all(|&v| v == 0));
++                let mut out_u8 = [7_u8; 64];
++                PlainBilinearImagePainter::new(simd, &image, &empty, 1.5, 2.5)
++                    .paint_u8(&mut out_u8);
++                assert!(out_u8.iter().all(|&v| v == 0));
++                let mut out_f32 = [7.0_f32; 16];
++                BilinearImagePainter::new(simd, &image, &empty, 1.5, 2.5).paint_f32(&mut out_f32);
++                assert!(out_f32.iter().all(|&v| v == 0.0));
++                let mut out_f32 = [7.0_f32; 16];
++                PlainBilinearImagePainter::new(simd, &image, &empty, 1.5, 2.5)
++                    .paint_f32(&mut out_f32);
++                assert!(out_f32.iter().all(|&v| v == 0.0));
++            }
++        }
      }
  }
 -
@@ -1674,7 +2064,7 @@ index f3b6006..5b4865b 100644
          let result = (bg * inv + src * mask).div_255();
          let res = narrow(result);
 diff --git a/src/fine/mod.rs b/src/fine/mod.rs
-index e2c5516..e85e510 100644
+index e2c5516..e726636 100644
 --- a/src/fine/mod.rs
 +++ b/src/fine/mod.rs
 @@ -26,9 +26,8 @@ use crate::fine::common::rounded_blurred_rect::BlurredRoundedRectFiller;
@@ -1699,7 +2089,7 @@ index e2c5516..e85e510 100644
  };
  use vello_common::filter_effects::Filter;
  use vello_common::kurbo::Affine;
-@@ -177,6 +176,91 @@ pub(crate) fn u8_to_f32<S: Simd>(val: u8x16<S>) -> f32x16<S> {
+@@ -177,6 +176,103 @@ pub(crate) fn u8_to_f32<S: Simd>(val: u8x16<S>) -> f32x16<S> {
      simd.combine_f32x8(simd.combine_f32x4(p1, p2), simd.combine_f32x4(p3, p4))
  }
 
@@ -1782,6 +2172,18 @@ index e2c5516..e85e510 100644
 +    v.to_int::<i32x8<S>>().bitcast::<u32x8<S>>()
 +}
 +
++/// Convert lanes to `u32`, clamping into `[0, max]` and mapping NaN to 0.
++#[inline(always)]
++pub(crate) fn to_u32_clamped_f32x4<S: Simd>(v: f32x4<S>, max: u32) -> u32x4<S> {
++    let simd = v.simd;
++    let zero = f32x4::splat(simd, 0.0);
++    let max_f = f32x4::splat(simd, max.min(i32::MAX as u32) as f32);
++    let clamped = pmin_f32x4(pmax_f32x4(v, zero), max_f);
++    let not_nan = simd.simd_eq_f32x4(v, v);
++    let safe = simd.select_f32x4(not_nan, clamped, zero);
++    to_u32_nonneg_f32x4(safe)
++}
++
 +/// See [`to_u32_nonneg_f32x4`].
 +#[inline(always)]
 +pub(crate) fn to_u32_nonneg_f32x16<S: Simd>(v: f32x16<S>) -> u32x16<S> {
@@ -1791,7 +2193,7 @@ index e2c5516..e85e510 100644
  /// Trait for SIMD vector types used in compositing and blending operations.
  ///
  /// This trait abstracts over different SIMD vector widths (f32x16 for high-precision,
-@@ -221,6 +305,16 @@ impl<S: Simd> CompositeType<u8, S> for u8x32<S> {
+@@ -221,6 +317,16 @@ impl<S: Simd> CompositeType<u8, S> for u8x32<S> {
      }
  }
 
@@ -1808,7 +2210,7 @@ index e2c5516..e85e510 100644
  /// A kernel for performing fine rasterization.
  ///
  /// This trait defines the interface for tile-level rendering operations, abstracting over
-@@ -276,6 +370,24 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
+@@ -276,6 +382,24 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
      ///
      /// Efficiently replicates the given RGBA color across all pixels in the target buffer.
      fn copy_solid(simd: S, target: &mut [Self::Numeric], color: [Self::Numeric; 4]);
@@ -1833,7 +2235,7 @@ index e2c5516..e85e510 100644
      /// Create a painter for rendering gradients.
      ///
      /// Returns a painter that can render linear, radial, or sweep gradients based on
-@@ -389,6 +501,12 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
+@@ -389,6 +513,12 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
      ) -> impl Painter {
          BlurredRoundedRectFiller::new(simd, rect, start_x, start_y)
      }
@@ -1846,7 +2248,7 @@ index e2c5516..e85e510 100644
      /// Apply a mask to the destination buffer.
      ///
      /// Multiplies each pixel in the destination by the corresponding mask value,
-@@ -516,6 +634,70 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
+@@ -516,6 +646,76 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
      fine.pack(region);
  }
 
@@ -1902,6 +2304,12 @@ index e2c5516..e85e510 100644
 +/// [`Fine::into_scratch`].
 +const MAX_RETAINED_SCRATCH_LEN: usize = 2560 * TILE_HEIGHT_COMPONENTS;
 +
++/// Maximum number of pooled layer blend buffers retained between targets.
++const MAX_POOLED_BLEND_BUFFERS: usize = 8;
++
++/// Maximum total capacity (in elements) retained across pooled blend buffers.
++const MAX_POOLED_BLEND_CAPACITY: usize = MAX_RETAINED_SCRATCH_LEN * MAX_POOLED_BLEND_BUFFERS;
++
 +impl<N: Numeric> Default for FineScratch<N> {
 +    /// Creates an empty scratch, so the next [`Fine`] allocates its buffers.
 +    fn default() -> Self {
@@ -1917,7 +2325,7 @@ index e2c5516..e85e510 100644
  /// Fine rasterizer for processing strip rows at the pixel level.
  #[derive(Debug)]
  #[doc(hidden)]
-@@ -547,19 +729,74 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
+@@ -547,19 +747,101 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
      /// Initializes all scratch buffers and sets up the initial blend buffer.
      #[doc(hidden)]
      pub fn new(simd: S, buffer_width: u16) -> Self {
@@ -1966,16 +2374,24 @@ index e2c5516..e85e510 100644
 +    /// must not pin its buffers for the rest of the session.
 +    pub(crate) fn into_scratch(mut self) -> FineScratch<T::Numeric> {
 +        let mut blend_buffers = core::mem::take(&mut self.blend_buffers);
++        let mut pooled = Vec::new();
++        loop {
++            let buf = self.buffer_pool.take();
++            if buf.capacity() == 0 {
++                break;
++            }
++            pooled.push(buf);
++        }
 +
 +        while blend_buffers.len() > 1 {
 +            if let Some(buf) = blend_buffers.pop() {
-+                self.buffer_pool.submit(buf);
++                pooled.push(buf);
 +            }
 +        }
 +
 +        let too_large = blend_buffers
 +            .first()
-+            .is_some_and(|buf| buf.len() > MAX_RETAINED_SCRATCH_LEN);
++            .is_some_and(|buf| buf.capacity() > MAX_RETAINED_SCRATCH_LEN);
 +
 +        if too_large {
 +            // The pool holds buffers of the same size, so drop all scratch buffers.
@@ -1983,6 +2399,25 @@ index e2c5516..e85e510 100644
 +            self.buffer_pool = VecPool::new(false);
 +            self.paint_buf = Vec::new();
 +            self.f32_buf = Vec::new();
++        } else {
++            let mut buffer_pool = VecPool::new(false);
++            let mut total_capacity = 0usize;
++            let mut count = 0usize;
++            for buf in pooled {
++                let cap = buf.capacity();
++                if cap == 0 || cap > MAX_RETAINED_SCRATCH_LEN {
++                    continue;
++                }
++                if count >= MAX_POOLED_BLEND_BUFFERS
++                    || total_capacity.saturating_add(cap) > MAX_POOLED_BLEND_CAPACITY
++                {
++                    break;
++                }
++                total_capacity += cap;
++                count += 1;
++                buffer_pool.submit(buf);
++            }
++            self.buffer_pool = buffer_pool;
 +        }
 +
 +        FineScratch {
@@ -1996,7 +2431,7 @@ index e2c5516..e85e510 100644
      fn set_row_y(&mut self, row_y: u16) {
          self.row_y = row_y;
      }
-@@ -838,7 +1075,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
+@@ -838,7 +1120,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
          mask: Option<&Mask>,
          alphas: Option<&[u8]>,
      ) {
@@ -2005,7 +2440,7 @@ index e2c5516..e85e510 100644
              self.opacity(span, opacity);
          }
          if let Some(mask) = mask {
-@@ -1030,18 +1267,52 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
+@@ -1030,18 +1312,52 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
 
                  match &gradient.kind {
                      EncodedKind::Linear(kind) => {
@@ -2066,3 +2501,109 @@ index e2c5516..e85e510 100644
                      }
                      EncodedKind::Sweep(kind) => {
                          calculate_t_vals(
+@@ -1092,10 +1408,14 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
+                         unimplemented!("External textures are not supported by `vello_cpu`")
+                     }
+                 };
++                if pixmap.width() == 0 || pixmap.height() == 0 {
++                    return;
++                }
+                 let tint = image.tint.as_ref();
++                let plain = image.uses_plain_painter();
+
+-                match (image.has_skew(), image.nearest_neighbor()) {
+-                    (false, false) => {
++                match (plain, image.nearest_neighbor()) {
++                    (true, false) => {
+                         // Axis-aligned with filtering - use optimized plain painters
+                         if image.sampler.quality == ImageQuality::Medium {
+                             fill_complex_paint!(
+@@ -1115,7 +1435,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
+                             );
+                         }
+                     }
+-                    (true, false) => {
++                    (false, false) => {
+                         // Skewed with filtering - use generic filtered painters
+                         if image.sampler.quality == ImageQuality::Medium {
+                             fill_complex_paint!(
+@@ -1135,14 +1455,14 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
+                             );
+                         }
+                     }
+-                    (false, true) => {
++                    (true, true) => {
+                         fill_complex_paint!(
+                             image.may_have_transparency,
+                             T::plain_nn_image_painter(simd, image, &pixmap, sampler_x, sampler_y),
+                             tint
+                         );
+                     }
+-                    (true, true) => {
++                    (false, true) => {
+                         fill_complex_paint!(
+                             image.may_have_transparency,
+                             T::nn_image_painter(simd, image, &pixmap, sampler_x, sampler_y),
+@@ -1330,3 +1650,34 @@ mod macros {
+     pub(crate) use f32x16_painter;
+     pub(crate) use u8x16_painter;
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use alloc::vec;
++    use vello_common::fearless_simd::Fallback;
++
++    #[test]
++    fn into_scratch_caps_pooled_blend_buffers() {
++        let mut scratch = FineScratch::<u8>::default();
++        for _ in 0..12 {
++            scratch.buffer_pool.submit(vec![0_u8; 16]);
++        }
++        scratch.blend_buffers = (0..12).map(|_| vec![0_u8; 64]).collect();
++        let fine = Fine::<Fallback, U8Kernel>::from_scratch(Fallback::new(), 4, scratch);
++        let scratch = fine.into_scratch();
++        let mut pool = scratch.buffer_pool;
++        let mut count = 0;
++        let mut total_capacity = 0;
++        loop {
++            let buf = pool.take();
++            if buf.capacity() == 0 {
++                break;
++            }
++            count += 1;
++            total_capacity += buf.capacity();
++        }
++        assert!(count <= MAX_POOLED_BLEND_BUFFERS);
++        assert!(total_capacity <= MAX_POOLED_BLEND_CAPACITY);
++    }
++}
+diff --git a/src/util.rs b/src/util.rs
+index f39dd19..23be0de 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -98,6 +98,8 @@ impl<S: Simd> NormalizedMulExt for u8x32<S> {
+
+ pub(crate) trait EncodedImageExt {
+     fn has_skew(&self) -> bool;
++    fn has_exact_zero_skew(&self) -> bool;
++    fn uses_plain_painter(&self) -> bool;
+     fn nearest_neighbor(&self) -> bool;
+ }
+
+@@ -106,6 +108,14 @@ impl EncodedImageExt for EncodedImage {
+         !(self.x_advance.y as f32).is_nearly_zero() || !(self.y_advance.x as f32).is_nearly_zero()
+     }
+
++    fn has_exact_zero_skew(&self) -> bool {
++        self.x_advance.y == 0.0 && self.y_advance.x == 0.0
++    }
++
++    fn uses_plain_painter(&self) -> bool {
++        !self.has_skew() && self.has_exact_zero_skew()
++    }
++
+     fn nearest_neighbor(&self) -> bool {
+         self.sampler.quality == ImageQuality::Low
+     }
