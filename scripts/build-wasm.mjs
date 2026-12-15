@@ -81,6 +81,9 @@ function shouldRebuild() {
     resolve(ROOT, "rust-toolchain.toml"),
     SELF,
     resolve(dirname(SELF), "get-patched-vendor-crates.mjs"),
+    resolve(dirname(SELF), "get-wasm-bindgen.mjs"),
+    resolve(ROOT, "scripts/wasm-bindgen/Cargo.toml"),
+    resolve(ROOT, "scripts/wasm-bindgen/src/main.rs"),
   ];
   function walkPatches(dir) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -141,9 +144,7 @@ if (!postprocessWasm) {
   }
 }
 
-const wasmBindgen = postprocessWasm
-  ? resolve(process.env.WASM_BINDGEN_BIN)
-  : getWasmBindgen(WASM_BINDGEN_VERSION);
+const wasmBindgen = postprocessWasm ? resolve(process.env.WASM_BINDGEN_BIN) : getWasmBindgen();
 console.log(`[build-wasm] using wasm-bindgen ${WASM_BINDGEN_VERSION} at ${wasmBindgen}`);
 
 const cargoCmd = "cargo build --release --target wasm32-unknown-unknown --lib";

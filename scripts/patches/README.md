@@ -22,7 +22,8 @@ the repo-root `Cargo.toml`'s `[patch.crates-io]` block picks them up
 
 Historical: this directory previously held one monolithic
 `<crate>-<version>.patch` per crate (and before that, a build-tool
-patch against `wasm-bindgen-cli`, obsoleted by wasm-bindgen 0.2.122).
+patch against `wasm-bindgen-cli`, obsoleted by wasm-bindgen 0.2.122;
+the CLI is patched again, through `wasm-bindgen-cli-support`).
 The monolithic patches were folded into each series' `0001` baseline
 commit; new changes land as separate commits on top.
 
@@ -68,31 +69,35 @@ All plumbing git invocations run with `GIT_CONFIG_GLOBAL=/dev/null` /
 
 ## Provenance
 
-| Crate                 | Version        | Upstream                                          | Source           |
-| --------------------- | -------------- | ------------------------------------------------- | ---------------- |
-| `parley`              | `0.14.0`       | `linebender/parley`, path `parley/`               | registry tarball |
-| `parley_engine`       | `0.14.0`       | `linebender/parley`, path `parley_engine/`        | registry tarball |
-| `blitz-dom`           | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-dom/`    | registry tarball |
-| `blitz-paint`         | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-paint/`  | registry tarball |
-| `blitz-html`          | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-html/`   | registry tarball |
-| `blitz-traits`        | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-traits/` | registry tarball |
-| `anyrender`           | `0.16.0`       | `DioxusLabs/anyrender`, path `crates/anyrender/`  | registry tarball |
-| `anyrender_vello_cpu` | `0.20.0`       | `DioxusLabs/anyrender`                            | registry tarball |
-| `taffy`               | `0.16.1`       | `DioxusLabs/taffy`                                | registry tarball |
-| `stylo_taffy`         | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/stylo_taffy/`  | registry tarball |
-| `stylo`               | `0.25.0`       | servo `stylo`                                     | registry tarball |
-| `selectors`           | `0.43.0`       | servo `selectors`                                 | registry tarball |
-| `string_cache`        | `0.11.0`       | servo `string-cache`                              | registry tarball |
-| `boa_ast`             | `0.22.0`       | `boa-dev/boa`, path `core/ast/`                   | registry tarball |
-| `boa_interner`        | `0.22.0`       | `boa-dev/boa`, path `core/interner/`              | registry tarball |
-| `boa_gc`              | `0.22.0`       | `boa-dev/boa`, path `core/gc/`                    | registry tarball |
-| `boa_engine`          | `0.22.0`       | `boa-dev/boa`, path `core/engine/`                | registry tarball |
-| `boa_parser`          | `0.22.0`       | `boa-dev/boa`, path `core/parser/`                | registry tarball |
-| `usvg`                | `0.51.0`       | `linebender/resvg`, path `crates/usvg/`           | registry tarball |
-| `vello_common`        | `0.5.0`        | `linebender/vello`, path `vello_common/`          | registry tarball |
-| `vello_cpu`           | `0.5.0`        | `linebender/vello`, path `vello_cpu/`             | registry tarball |
-| `ratatui-image`       | `8.1.1`        | `benjajaja/ratatui-image`                         | registry tarball |
-| `jpeg-encoder`        | `0.7.0`        | `vstroebel/jpeg-encoder`                          | registry tarball |
+| Crate                        | Version        | Upstream                                                  | Source           |
+| ---------------------------- | -------------- | --------------------------------------------------------- | ---------------- |
+| `parley`                     | `0.14.0`       | `linebender/parley`, path `parley/`                       | registry tarball |
+| `parley_engine`              | `0.14.0`       | `linebender/parley`, path `parley_engine/`                | registry tarball |
+| `blitz-dom`                  | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-dom/`            | registry tarball |
+| `blitz-paint`                | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-paint/`          | registry tarball |
+| `blitz-html`                 | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-html/`           | registry tarball |
+| `blitz-traits`               | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/blitz-traits/`         | registry tarball |
+| `anyrender`                  | `0.16.0`       | `DioxusLabs/anyrender`, path `crates/anyrender/`          | registry tarball |
+| `anyrender_vello_cpu`        | `0.20.0`       | `DioxusLabs/anyrender`                                    | registry tarball |
+| `taffy`                      | `0.16.1`       | `DioxusLabs/taffy`                                        | registry tarball |
+| `stylo_taffy`                | `0.3.0-beta.7` | `DioxusLabs/blitz`, path `packages/stylo_taffy/`          | registry tarball |
+| `stylo`                      | `0.25.0`       | servo `stylo`                                             | registry tarball |
+| `selectors`                  | `0.43.0`       | servo `selectors`                                         | registry tarball |
+| `string_cache`               | `0.11.0`       | servo `string-cache`                                      | registry tarball |
+| `boa_ast`                    | `0.22.0`       | `boa-dev/boa`, path `core/ast/`                           | registry tarball |
+| `boa_interner`               | `0.22.0`       | `boa-dev/boa`, path `core/interner/`                      | registry tarball |
+| `boa_gc`                     | `0.22.0`       | `boa-dev/boa`, path `core/gc/`                            | registry tarball |
+| `boa_engine`                 | `0.22.0`       | `boa-dev/boa`, path `core/engine/`                        | registry tarball |
+| `boa_parser`                 | `0.22.0`       | `boa-dev/boa`, path `core/parser/`                        | registry tarball |
+| `usvg`                       | `0.51.0`       | `linebender/resvg`, path `crates/usvg/`                   | registry tarball |
+| `vello_common`               | `0.5.0`        | `linebender/vello`, path `vello_common/`                  | registry tarball |
+| `vello_cpu`                  | `0.5.0`        | `linebender/vello`, path `vello_cpu/`                     | registry tarball |
+| `ratatui-image`              | `8.1.1`        | `benjajaja/ratatui-image`                                 | registry tarball |
+| `jpeg-encoder`               | `0.7.0`        | `vstroebel/jpeg-encoder`                                  | registry tarball |
+| `wasm-bindgen`               | `0.2.130`      | `wasm-bindgen/wasm-bindgen`                               | registry tarball |
+| `wasm-bindgen-macro-support` | `0.2.130`      | `wasm-bindgen/wasm-bindgen`, path `crates/macro-support/` | registry tarball |
+| `wasm-bindgen-cli-support`   | `0.2.130`      | `wasm-bindgen/wasm-bindgen`, path `crates/cli-support/`   | registry tarball |
+| `js-sys`                     | `0.3.107`      | `wasm-bindgen/wasm-bindgen`, path `crates/js-sys/`        | registry tarball |
 
 fontique is no longer patched: 0.12 offers every face with the best match's
 attributes, which is what our unicode-range-subset patch did. anyrender_svg is
@@ -191,6 +196,17 @@ One-line orientation (see each series' patches for the full why):
 - **vello_common** — consecutive fills of one gradient share one colour
   lookup table, so the thousands of tiles blitz-paint draws for a
   repeating gradient do not each allocate their own.
+- **wasm-bindgen / wasm-bindgen-macro-support / wasm-bindgen-cli-support /
+  js-sys** — three upstream-bound changes, each split by crate: a sync
+  `&self` or `&mut self` export may return `&[T]` or `&str` borrowed from
+  `self`, which the glue copies before it returns; `passStringToWasm`
+  encodes strings longer than 64 units with `encodeInto`; and strings
+  cross as UTF-16 or Latin-1 units (`JsValue::from_utf16`, `from_latin1`,
+  `JsString::to_latin1_or_utf16`, `copy_utf16_into`, …), so boa strings
+  skip UTF-8 and keep lone surrogates. The halves only work together:
+  `scripts/wasm-bindgen` builds the CLI from the patched support crate, and
+  Bazel and `get-wasm-bindgen.mjs` both use it instead of the upstream
+  release binary.
 
 ## Editing vendor source and regenerating the series
 

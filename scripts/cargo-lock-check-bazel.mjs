@@ -17,9 +17,10 @@ const manifest = readFileSync(join(root, "Cargo.toml"), "utf8");
 mkdirSync(work, { recursive: true });
 copyFileSync(join(root, "Cargo.toml"), join(work, "Cargo.toml"));
 copyFileSync(join(root, "Cargo.lock"), join(work, "Cargo.lock"));
-const members = JSON.parse(/^members = (\[.*\])$/m.exec(manifest)?.[1] ?? "null");
-if (!Array.isArray(members))
-  throw new Error("no one-line `members = [...]` in Cargo.toml's [workspace]");
+// The formatter wraps a long array over several lines, with a trailing comma.
+const membersArray = /^members = (\[[^\]]*\])$/m.exec(manifest)?.[1].replace(/,\s*\]$/, "]");
+const members = JSON.parse(membersArray ?? "null");
+if (!Array.isArray(members)) throw new Error("no `members = [...]` in Cargo.toml's [workspace]");
 for (const member of members) {
   mkdirSync(join(work, member, "src"), { recursive: true });
   try {

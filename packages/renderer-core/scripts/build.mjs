@@ -7,12 +7,13 @@ import {
   accessSync,
   constants,
   existsSync,
+  readdirSync,
   readFileSync,
   renameSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { delimiter, dirname, extname, resolve } from "node:path";
+import { delimiter, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { getWasmBindgen } from "../../../scripts/get-wasm-bindgen.mjs";
@@ -119,11 +120,26 @@ const buildInputs = [
   resolve(CORE_DIR, "src/pdf_paint.rs"),
   resolve(CORE_DIR, "src/ks_tracing.rs"),
 ];
+function patchFiles(dir) {
+  const out = [];
+  if (!existsSync(dir)) return out;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...patchFiles(full));
+    else if (entry.isFile() && entry.name.endsWith(".patch")) out.push(full);
+  }
+  return out;
+}
+
 const postProcessInputs = [
   ...buildInputs,
   cargoWasm,
   resolve(__dirname, "build.mjs"),
+  resolve(REPO_ROOT, "scripts/get-patched-vendor-crates.mjs"),
   resolve(REPO_ROOT, "scripts/get-wasm-bindgen.mjs"),
+  resolve(REPO_ROOT, "scripts/wasm-bindgen/Cargo.toml"),
+  resolve(REPO_ROOT, "scripts/wasm-bindgen/src/main.rs"),
+  ...(postprocessWasm ? [] : patchFiles(resolve(REPO_ROOT, "scripts/patches"))),
 ];
 let WASM_OPT =
   process.env.WASM_OPT_BIN ||

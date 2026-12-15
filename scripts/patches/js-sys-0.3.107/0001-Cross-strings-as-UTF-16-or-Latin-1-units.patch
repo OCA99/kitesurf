@@ -1,0 +1,510 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Wed, 9 Dec 2026 23:28:46 +0000
+Subject: [PATCH] Cross strings as UTF-16 or Latin-1 units
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Rust code that stores strings as UTF-16 or Latin-1 units (Boa, DOM engines)
+had to go through UTF-8 both ways, or call `JsString::iter`, one JS call
+per unit. Add one-call copies:
+
+- `JsValue::from_utf16` / `from_latin1`, and on `JsString`: `from_utf16`,
+  `from_latin1`, `copy_utf16_into`, `copy_latin1_into`, `to_utf16` and
+  `to_latin1_or_utf16` (returning `JsStringUnits`). They keep lone
+  surrogates, and the copy methods fill a Latin-1 or UTF-16 string in
+  chunks.
+- Rust to JS uses a fatal `utf-16le` TextDecoder, made on first use,
+  falling back to chunked `String.fromCharCode` on a lone surrogate.
+  Latin-1 is widened to a JS `Uint16Array` (the `latin1` decoder is
+  windows-1252). ASCII uses the UTF-8 decoder.
+- JS to Rust takes the ASCII prefix from `encodeInto`, then copies the rest
+  with a `charCodeAt` loop.
+- Each new JS helper is one function declaration, so Emscripten emits it
+  as a library symbol.
+
+Boa-style units to JS, 1M units, Node 26 (V8): CJK 2.81 -> 0.55 ms,
+Latin-1 1.57 -> 0.70 ms. workerd: CJK 4.32 -> 0.15 ms.
+
+Kitesurf carries the js-sys half of wasm-bindgen commit 228f64a3a
+(branch rfigueira/js-string-utf16-latin1), applied to the 0.2.130
+release without its tests and docs.
+
+beep-boop-🤖
+---
+ src/lib.rs | 447 ++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 445 insertions(+), 2 deletions(-)
+
+diff --git a/src/lib.rs b/src/lib.rs
+index a69425e..f6995ec 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10688,8 +10688,8 @@ impl JsString {
+     /// become replacement characters.
+     ///
+     /// If this function returns `false` then to get a lossless representation
+-    /// of the string you'll need to manually use the `iter` method (or the
+-    /// `char_code_at` accessor) to view the raw character codes.
++    /// of the string you'll need to use the `to_utf16` method to view the raw
++    /// character codes.
+     ///
+     /// For more information, see the documentation on [JS strings vs Rust
+     /// strings][docs]
+@@ -10710,6 +10710,289 @@ impl JsString {
+         (0..self.length()).map(move |i| self.char_code_at(i) as u16)
+     }
+
++    /// Creates a JS string from UTF-16 code units.
++    ///
++    /// The units are copied as they are, with no UTF-8 step, so lone
++    /// surrogates survive and the string is equal to the units JS reads back
++    /// with `charCodeAt`.
++    #[inline]
++    pub fn from_utf16(units: &[u16]) -> JsString {
++        JsValue::from_utf16(units).unchecked_into()
++    }
++
++    /// Creates a JS string from Latin-1 (ISO-8859-1) bytes, one code unit per
++    /// byte.
++    ///
++    /// This is not `windows-1252`: bytes `0x80` to `0x9F` become `U+0080` to
++    /// `U+009F`.
++    #[inline]
++    pub fn from_latin1(bytes: &[u8]) -> JsString {
++        JsValue::from_latin1(bytes).unchecked_into()
++    }
++
++    /// Copies `dst.len()` UTF-16 code units of this string, starting at unit
++    /// `start`, into `dst`, in one crossing.
++    ///
++    /// # Panics
++    ///
++    /// Panics if the string has fewer than `start + dst.len()` units.
++    pub fn copy_utf16_into(&self, start: u32, dst: &mut [u16]) {
++        let len = self.length() as usize;
++        assert!(
++            (start as usize)
++                .checked_add(dst.len())
++                .is_some_and(|end| end <= len),
++            "copy_utf16_into: {} units from {start} out of range for a string of {len} units",
++            dst.len(),
++        );
++        wasm_bindgen::__rt::string_copy_utf16(self.as_ref(), start, dst);
++    }
++
++    /// Copies up to `dst.len()` code units of this string, starting at unit
++    /// `start`, into `dst` as Latin-1 bytes. It stops at the first unit above
++    /// `0xFF` and returns the number of units copied.
++    ///
++    /// With [`copy_utf16_into`](Self::copy_utf16_into), this fills a one-byte
++    /// string in chunks and switches to two bytes per unit only when a wider
++    /// unit shows up.
++    ///
++    /// # Panics
++    ///
++    /// Panics if the string has fewer than `start + dst.len()` units.
++    pub fn copy_latin1_into(&self, start: u32, dst: &mut [u8]) -> usize {
++        let len = self.length() as usize;
++        assert!(
++            (start as usize)
++                .checked_add(dst.len())
++                .is_some_and(|end| end <= len),
++            "copy_latin1_into: {} units from {start} out of range for a string of {len} units",
++            dst.len(),
++        );
++        copy_latin1_units(self.as_ref(), start, dst)
++    }
++
++    /// Copies up to `max_units` code units of this string, starting at unit
++    /// `start`, into the front of `buf` as Latin-1 bytes, stopping at the
++    /// first unit above `0xFF` and returning the initialized slice.
++    ///
++    /// When `buf.len() >= max_units * 3`, `TextEncoder.encodeInto` can take
++    /// its fast path and decode all `max_units` units in one crossing without
++    /// zero-initializing `buf`.
++    ///
++    /// # Panics
++    ///
++    /// Panics if the string has fewer than `start + max_units` units or if
++    /// `buf.len() < max_units`.
++    pub fn copy_latin1_with_scratch<'a>(
++        &self,
++        start: u32,
++        max_units: usize,
++        buf: &'a mut [core::mem::MaybeUninit<u8>],
++    ) -> &'a [u8] {
++        let len = self.length() as usize;
++        assert!(
++            (start as usize)
++                .checked_add(max_units)
++                .is_some_and(|end| end <= len),
++            "copy_latin1_with_scratch: {max_units} units from {start} out of range for a string of {len} units",
++        );
++        assert!(
++            buf.len() >= max_units,
++            "copy_latin1_with_scratch: buffer of {} bytes is smaller than {max_units} units",
++            buf.len(),
++        );
++        copy_latin1_with_scratch_units(self.as_ref(), start, max_units, buf)
++    }
++
++    /// Returns the UTF-16 code units of this string.
++    ///
++    /// Unlike `String::from`, this is lossless: lone surrogates are kept.
++    pub fn to_utf16(&self) -> Vec<u16> {
++        let len = self.length() as usize;
++        let (bytes, latin1, _) = self.latin1_prefix(len);
++        let mut units = Vec::with_capacity(len);
++        units.extend(bytes[..latin1].iter().map(|&b| u16::from(b)));
++        if latin1 < len {
++            units.resize(len, 0);
++            wasm_bindgen::__rt::string_copy_utf16(
++                self.as_ref(),
++                latin1 as u32,
++                &mut units[latin1..],
++            );
++        }
++        units
++    }
++
++    /// Returns the code units of this string as Latin-1 bytes when every unit
++    /// is at most `0xFF`, and as UTF-16 code units otherwise.
++    ///
++    /// This matches engines that store a string in one byte or two bytes per
++    /// unit, such as V8 or Boa, so neither side transcodes through UTF-8.
++    pub fn to_latin1_or_utf16(&self) -> JsStringUnits {
++        let len = self.length() as usize;
++        if len == 0 {
++            return JsStringUnits::Latin1(Vec::new());
++        }
++        let (mut bytes, filled, hit_wide) = self.latin1_prefix(len);
++        if filled == len {
++            return JsStringUnits::Latin1(bytes);
++        }
++        if hit_wide {
++            return self.finish_utf16(&bytes[..filled], len);
++        }
++        let mut probe = [0u8; 32];
++        let probe_len = (len - filled).min(probe.len());
++        let probed = wasm_bindgen::__rt::string_copy_latin1(
++            self.as_ref(),
++            filled as u32,
++            &mut probe[..probe_len],
++        ) as usize;
++        if probed < probe_len {
++            let latin1 = filled + probed;
++            let mut units = Vec::with_capacity(len);
++            units.extend(bytes[..filled].iter().map(|&b| u16::from(b)));
++            units.extend(probe[..probed].iter().map(|&b| u16::from(b)));
++            units.resize(len, 0);
++            wasm_bindgen::__rt::string_copy_utf16(
++                self.as_ref(),
++                latin1 as u32,
++                &mut units[latin1..],
++            );
++            return JsStringUnits::Utf16(units);
++        }
++        bytes.reserve_exact(len - bytes.len());
++        bytes.extend_from_slice(&probe[..probed]);
++        let filled = bytes.len();
++        if filled == len {
++            return JsStringUnits::Latin1(bytes);
++        }
++        bytes.resize(len, 0);
++        let latin1 =
++            filled + copy_latin1_units(self.as_ref(), filled as u32, &mut bytes[filled..]);
++        if latin1 == len {
++            return JsStringUnits::Latin1(bytes);
++        }
++        self.finish_utf16(&bytes[..latin1], len)
++    }
++
++    fn finish_utf16(&self, prefix: &[u8], len: usize) -> JsStringUnits {
++        let mut units = Vec::with_capacity(len);
++        units.extend(prefix.iter().map(|&b| u16::from(b)));
++        units.resize(len, 0);
++        let filled = prefix.len();
++        wasm_bindgen::__rt::string_copy_utf16(self.as_ref(), filled as u32, &mut units[filled..]);
++        JsStringUnits::Utf16(units)
++    }
++
++    /// Returns `(bytes, filled, hit_wide)` where `bytes[..filled]` are the
++    /// leading Latin-1 code units of this `len`-unit string.
++    ///
++    /// Past a few dozen units, the native UTF-8 encoder copies text tens of
++    /// times faster than a `charCodeAt` loop. Latin-1 units encode as 1 or 2
++    /// UTF-8 bytes and decode in place; any lead byte above `0xC3` (including
++    /// `U+FFFD` for lone surrogates) sets `hit_wide = true` so callers can
++    /// jump straight to UTF-16. Long strings probe a short leading window first
++    /// so wide strings skip encoding and allocating the tail.
++    fn latin1_prefix(&self, len: usize) -> (Vec<u8>, usize, bool) {
++        const ENCODE_MIN_UNITS: usize = 32;
++        const STACK_MAX_UNITS: usize = 1024;
++        const PROBE_UNITS: usize = 64;
++        const PROBE_BYTES: usize = PROBE_UNITS * 3;
++        if len <= ENCODE_MIN_UNITS {
++            return (Vec::new(), 0, false);
++        }
++        let mut scratch = [core::mem::MaybeUninit::<u8>::uninit(); STACK_MAX_UNITS * 3];
++        if len <= STACK_MAX_UNITS {
++            let buf = &mut scratch[..len * 3];
++            let Some((latin1, hit_wide)) = encode_and_decode_latin1(self.as_ref(), 0, len, buf)
++            else {
++                return (Vec::new(), 0, false);
++            };
++            let bytes = if latin1 == 0 {
++                Vec::new()
++            } else {
++                // SAFETY: `encode_and_decode_latin1` initialized `buf[..latin1]`.
++                unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), latin1) }.to_vec()
++            };
++            return (bytes, latin1, hit_wide);
++        }
++        let mut probe = [core::mem::MaybeUninit::<u8>::uninit(); PROBE_BYTES];
++        let Some((latin1, hit_wide)) =
++            encode_and_decode_latin1(self.as_ref(), 0, PROBE_UNITS, &mut probe)
++        else {
++            return (Vec::new(), 0, false);
++        };
++        // SAFETY: `encode_and_decode_latin1` initialized `probe[..latin1]`.
++        let probed = unsafe { core::slice::from_raw_parts(probe.as_ptr().cast::<u8>(), latin1) };
++        if hit_wide {
++            let bytes = if latin1 == 0 {
++                Vec::new()
++            } else {
++                probed.to_vec()
++            };
++            return (bytes, latin1, true);
++        }
++        // Probe a second bounded window on the stack before allocating `len`
++        // bytes so mixed strings with an early wide unit avoid a full-length
++        // heap allocation and never encode past the window.
++        let first_chunk = (len - latin1).min(STACK_MAX_UNITS);
++        let Some((more, more_wide)) = encode_and_decode_latin1(
++            self.as_ref(),
++            latin1 as u32,
++            first_chunk,
++            &mut scratch[..first_chunk * 3],
++        ) else {
++            return (probed.to_vec(), latin1, false);
++        };
++        // SAFETY: `encode_and_decode_latin1` initialized `scratch[..more]`.
++        let first_bytes =
++            unsafe { core::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), more) };
++        let after_first = latin1 + more;
++        if more_wide || after_first == len {
++            let mut bytes = Vec::with_capacity(after_first);
++            bytes.extend_from_slice(probed);
++            bytes.extend_from_slice(first_bytes);
++            return (bytes, after_first, more_wide);
++        }
++        let mut bytes = Vec::with_capacity(len);
++        bytes.extend_from_slice(probed);
++        bytes.extend_from_slice(first_bytes);
++        while bytes.len() < len {
++            let pos = bytes.len();
++            let rem = len - pos;
++            if rem <= ENCODE_MIN_UNITS {
++                let mut tmp = [0u8; ENCODE_MIN_UNITS];
++                let n = wasm_bindgen::__rt::string_copy_latin1(
++                    self.as_ref(),
++                    pos as u32,
++                    &mut tmp[..rem],
++                ) as usize;
++                bytes.extend_from_slice(&tmp[..n]);
++                let total = bytes.len();
++                return (bytes, total, total < len);
++            }
++            let chunk = rem.min(STACK_MAX_UNITS);
++            let Some((units, chunk_wide)) = encode_and_decode_latin1(
++                self.as_ref(),
++                pos as u32,
++                chunk,
++                &mut scratch[..chunk * 3],
++            ) else {
++                let total = bytes.len();
++                return (bytes, total, false);
++            };
++            // SAFETY: `encode_and_decode_latin1` initialized `scratch[..units]`.
++            let decoded =
++                unsafe { core::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), units) };
++            bytes.extend_from_slice(decoded);
++            if chunk_wide {
++                let total = bytes.len();
++                return (bytes, total, true);
++            }
++        }
++        (bytes, len, false)
++    }
++
+     /// If this string consists of a single Unicode code point, then this method
+     /// converts it into a Rust `char` without doing any allocations.
+     ///
+@@ -10742,6 +11025,166 @@ impl JsString {
+     }
+ }
+
++/// Length of the leading ASCII run of `bytes`, eight bytes at a time.
++fn ascii_len(bytes: &[u8]) -> usize {
++    let mut i = 0;
++    while let Some(word) = bytes.get(i..i + 8) {
++        let word = u64::from_le_bytes(word.try_into().unwrap());
++        if word & 0x8080_8080_8080_8080 != 0 {
++            break;
++        }
++        i += 8;
++    }
++    while bytes.get(i).is_some_and(|b| b.is_ascii()) {
++        i += 1;
++    }
++    i
++}
++
++/// Decodes the leading Latin-1 prefix (`U+0000..=U+00FF`) of a valid UTF-8
++/// slice in place, up to `max_units` units, returning `(units, hit_wide)`.
++///
++/// `TextEncoder.encodeInto` writes complete UTF-8 sequences and replaces lone
++/// surrogates with `U+FFFD` (`0xEF 0xBF 0xBD`). Every Latin-1 unit is either
++/// 1 byte (`< 0x80`) or 2 bytes starting with `0xC2` or `0xC3`; any other lead
++/// byte marks a unit above `0xFF`.
++fn decode_utf8_latin1_in_place(bytes: &mut [u8], max_units: usize) -> (usize, bool) {
++    let len = bytes.len();
++    let max_w = max_units.min(len);
++    let mut r = ascii_len(&bytes[..max_w]);
++    let mut w = r;
++    while r < len && w < max_w {
++        let b0 = bytes[r];
++        if b0 < 0x80 {
++            bytes[w] = b0;
++            r += 1;
++            w += 1;
++        } else if (b0 & 0xFE) == 0xC2 && r + 1 < len {
++            let b1 = bytes[r + 1];
++            bytes[w] = (b0 << 6) | (b1 & 0x3F);
++            r += 2;
++            w += 1;
++        } else {
++            return (w, true);
++        }
++    }
++    (w, false)
++}
++
++/// Encodes up to `max_units` UTF-16 code units of `js` starting at `start`
++/// into `dst` and decodes the leading Latin-1 prefix in place.
++///
++/// Returns `None` if `TextEncoder` wrote nothing (e.g. unavailable in an audio
++/// worklet), or `Some((units, hit_wide))` with `dst[..units]` initialized.
++fn encode_and_decode_latin1(
++    js: &JsValue,
++    start: u32,
++    max_units: usize,
++    dst: &mut [core::mem::MaybeUninit<u8>],
++) -> Option<(usize, bool)> {
++    let written = wasm_bindgen::__rt::string_encode_utf8_into(js, start, max_units as u32, dst);
++    if written == u32::MAX {
++        return Some((0, true));
++    }
++    if written == 0 {
++        return None;
++    }
++    let written = (written as usize).min(dst.len());
++    // SAFETY: `string_encode_utf8_into` initialized `dst[..written]`.
++    let init = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), written) };
++    Some(decode_utf8_latin1_in_place(init, max_units))
++}
++
++/// Copies up to `max_units` Latin-1 units of `js` starting at `start` into the
++/// front of `buf`, using `3 * max_units` bytes of `buf` when available so
++/// `TextEncoder.encodeInto` takes its fast path in a single crossing.
++fn copy_latin1_with_scratch_units<'a>(
++    js: &JsValue,
++    start: u32,
++    max_units: usize,
++    buf: &'a mut [core::mem::MaybeUninit<u8>],
++) -> &'a [u8] {
++    const ENCODE_MIN_UNITS: usize = 32;
++    if max_units <= ENCODE_MIN_UNITS {
++        let mut tmp = [0u8; ENCODE_MIN_UNITS];
++        let n = wasm_bindgen::__rt::string_copy_latin1(js, start, &mut tmp[..max_units]) as usize;
++        // SAFETY: copying `n` initialized bytes into `buf[..n]`.
++        let out = unsafe {
++            core::ptr::copy_nonoverlapping(tmp.as_ptr(), buf.as_mut_ptr().cast::<u8>(), n);
++            core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n)
++        };
++        return out;
++    }
++    if let Some(cap) = max_units.checked_mul(3) {
++        if buf.len() >= cap {
++            if let Some((n, _)) = encode_and_decode_latin1(js, start, max_units, &mut buf[..cap]) {
++                // SAFETY: `encode_and_decode_latin1` initialized `buf[..n]`.
++                return unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
++            }
++        }
++    }
++    for slot in &mut buf[..max_units] {
++        slot.write(0);
++    }
++    // SAFETY: `buf[..max_units]` was just zero-initialized above.
++    let init =
++        unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), max_units) };
++    let n = copy_latin1_units(js, start, init);
++    &init[..n]
++}
++
++/// Copies up to `dst.len()` Latin-1 code units of `js` starting at `start`
++/// into `dst`, stopping at the first unit above `0xFF`.
++fn copy_latin1_units(js: &JsValue, start: u32, dst: &mut [u8]) -> usize {
++    const ENCODE_MIN_UNITS: usize = 32;
++    const SCRATCH_UNITS: usize = 1024;
++    const SCRATCH_BYTES: usize = SCRATCH_UNITS * 3;
++    let want = dst.len();
++    let mut filled = 0;
++    let mut scratch = [core::mem::MaybeUninit::<u8>::uninit(); SCRATCH_BYTES];
++    while filled < want {
++        let rem = want - filled;
++        if rem <= ENCODE_MIN_UNITS {
++            return filled
++                + wasm_bindgen::__rt::string_copy_latin1(
++                    js,
++                    start + filled as u32,
++                    &mut dst[filled..],
++                ) as usize;
++        }
++        let chunk = rem.min(SCRATCH_UNITS);
++        let buf = &mut scratch[..chunk * 3];
++        let Some((units, hit_wide)) =
++            encode_and_decode_latin1(js, start + filled as u32, chunk, buf)
++        else {
++            return filled
++                + wasm_bindgen::__rt::string_copy_latin1(
++                    js,
++                    start + filled as u32,
++                    &mut dst[filled..],
++                ) as usize;
++        };
++        // SAFETY: `encode_and_decode_latin1` initialized `buf[..units]`.
++        let src = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), units) };
++        dst[filled..filled + units].copy_from_slice(src);
++        filled += units;
++        if hit_wide {
++            return filled;
++        }
++    }
++    filled
++}
++
++/// The code units of a [`JsString`], returned by
++/// [`JsString::to_latin1_or_utf16`].
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum JsStringUnits {
++    /// Every unit is at most `0xFF`, stored one byte per unit.
++    Latin1(Vec<u8>),
++    /// At least one unit is above `0xFF`.
++    Utf16(Vec<u16>),
++}
++
+ impl PartialEq<str> for JsString {
+     #[allow(clippy::cmp_owned)] // prevent infinite recursion
+     fn eq(&self, other: &str) -> bool {

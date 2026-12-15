@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Wed, 9 Dec 2026 23:28:38 +0000
+Subject: [PATCH] Encode strings longer than 64 units with encodeInto
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+`passStringToWasm` copied a string with a `charCodeAt` loop while it was
+ASCII, about 1 ns a unit, and only called `encodeInto` at the first
+non-ASCII unit. `encodeInto` takes about 0.02 ns a unit on ASCII.
+
+Now the loop only handles strings of up to 64 units, where calling into
+the native encoder costs more than the loop. Up to 65536 units,
+`encodeInto` gets three bytes a unit, which its fast path needs, and the
+buffer shrinks to fit. Longer strings keep one byte a unit when their
+first 64 units are ASCII, so the peak for ASCII text stays the same.
+
+The `encodeInto` polyfill now encodes nothing, instead of throwing, when
+the buffer is too small, as the native method can.
+
+Node 26 (V8), `as_string`: ASCII 256 units 304 -> 87 ns, 64K units
+68 -> 1.0 us, 1M units 1.31 ms -> 22.6 us; non-ASCII text 1.0-1.6x.
+
+Kitesurf carries the wasm-bindgen-cli-support half of wasm-bindgen
+commit 27ed2b340 (branch rfigueira/pass-string-encode-into), applied to
+the 0.2.130 release without its tests and docs.
+
+beep-boop-🤖
+---
+ src/js/mod.rs | 69 ++++++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 57 insertions(+), 12 deletions(-)
+
+diff --git a/src/js/mod.rs b/src/js/mod.rs
+index 4313570..b4a9839 100644
+--- a/src/js/mod.rs
++++ b/src/js/mod.rs
+@@ -3109,6 +3109,9 @@ if (require('worker_threads').isMainThread) {{
+     }
+
+     fn expose_pass_string_to_wasm(&mut self, memory: MemoryId) -> MemView {
++        const ASCII_LOOP_MAX_UNITS: u32 = 64;
++        const OVERALLOC_MAX_UNITS: u32 = 0x10000;
++
+         self.expose_wasm_vector_len();
+
+         let mem = self.expose_uint8_memory(memory);
+@@ -3134,16 +3137,35 @@ if (require('worker_threads').isMainThread) {{
+             ""
+         };
+
+-        // A fast path that directly writes char codes into Wasm memory as long
+-        // as it finds only ASCII characters.
+-        //
+-        // This is much faster for common ASCII strings because it can avoid
+-        // calling out into C++ TextEncoder code.
++        // Strings up to `ASCII_LOOP_MAX_UNITS` units are copied by a JS loop
++        // while they are ASCII: for them, calling out into the C++
++        // TextEncoder costs more than the loop. Past that, the native encoder
++        // wins, by up to 60x on ASCII in V8.
+         //
+-        // This might be not very intuitive, but such calls are usually more
+-        // expensive in mainstream engines than staying in the JS, and
+-        // charCodeAt on ASCII strings is usually optimised to raw bytes.
++        // `encodeInto` only takes its fast path when the buffer has room for
++        // three bytes per unit; with less room it is about a third slower on
++        // non-ASCII text. Strings up to `OVERALLOC_MAX_UNITS` units get that
++        // room and are shrunk afterwards. Longer ones keep the peak low: they
++        // start with one byte per unit, exact for ASCII, when their first
++        // `ASCII_LOOP_MAX_UNITS` units are ASCII, and whatever does not fit
++        // is encoded below.
+         let ptr_coerce = self.coerce_ptr_suffix();
++        let ascii_loop_max = ASCII_LOOP_MAX_UNITS;
++        let overalloc_max = OVERALLOC_MAX_UNITS;
++        // With shared memory `cachedTextEncoder` is `undefined` in audio
++        // worklets, so keep the ASCII loop for the whole string when it is
++        // missing.
++        let encoder_may_be_missing = self.module.memories.get(memory).shared && !is_emscripten;
++        let has_encoder = if encoder_may_be_missing {
++            "cachedTextEncoder !== undefined && "
++        } else {
++            ""
++        };
++        let no_encoder = if encoder_may_be_missing {
++            "cachedTextEncoder === undefined || "
++        } else {
++            ""
++        };
+         let encode_as_ascii = format!(
+             "\
+                 if (realloc === undefined) {{
+@@ -3155,26 +3177,44 @@ if (require('worker_threads').isMainThread) {{
+                 }}
+
+                 let len = arg.length;
++
++                if ({has_encoder}len > {ascii_loop_max} && len <= {overalloc_max}) {{
++                    const cap = len * 3;
++                    const ptr = malloc(cap, 1){ptr_coerce};
++                    const ret = cachedTextEncoder.encodeInto(arg, {mem_formatted}.subarray(ptr, ptr + cap));
++                    {debug_end}
++                    WASM_VECTOR_LEN = ret.written;
++                    return realloc(ptr, cap, ret.written, 1){ptr_coerce};
++                }}
++
+                 let ptr = malloc(len, 1){ptr_coerce};
+
+                 const mem = {mem_formatted};
+
+                 let offset = 0;
++                const probe = {no_encoder}len < {ascii_loop_max} ? len : {ascii_loop_max};
+
+-                for (; offset < len; offset++) {{
++                for (; offset < probe; offset++) {{
+                     const code = arg.charCodeAt(offset);
+                     if (code > 0x7F) break;
+                     mem[ptr + offset] = code;
+                 }}
++                let read = offset;
++
++                if (offset === probe && probe !== len) {{
++                    const ret = cachedTextEncoder.encodeInto(arg, mem.subarray(ptr, ptr + len));
++                    read = ret.read;
++                    offset = ret.written;
++                }}
+             ",
+         );
+
+         let func_decl = format!(
+             "
+                 function {ret}(arg, malloc, realloc) {{
+-                    {debug}{encode_as_ascii}if (offset !== len) {{
+-                        if (offset !== 0) {{
+-                            arg = arg.slice(offset);
++                    {debug}{encode_as_ascii}if (read !== arg.length) {{
++                        if (read !== 0) {{
++                            arg = arg.slice(read);
+                         }}
+                         ptr = realloc(ptr, len, len = offset + arg.length * 3, 1){ptr_coerce};
+                         const view = {mem_formatted}.subarray(ptr + offset, ptr + len);
+@@ -3357,9 +3397,14 @@ if (require('worker_threads').isMainThread) {{
+                         self.config.mode.clone(),
+                     );
+
++                    // Like `encodeInto`, this may encode less than the whole
++                    // string when `view` is too small; it then encodes nothing.
+                     let polyfill_encode_into =
+                         "cachedTextEncoder.encodeInto = function (arg, view) {
+                 const buf = cachedTextEncoder.encode(arg);
++                if (buf.length > view.length) {
++                    return { read: 0, written: 0 };
++                }
+                 view.set(buf);
+                 return {
+                     read: arg.length,

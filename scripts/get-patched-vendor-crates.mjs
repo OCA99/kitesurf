@@ -47,6 +47,10 @@ const CRATES = [
   { name: "vello_cpu", version: "0.5.0" },
   { name: "ratatui-image", version: "8.1.1" },
   { name: "jpeg-encoder", version: "0.7.0" },
+  { name: "wasm-bindgen", version: "0.2.130" },
+  { name: "wasm-bindgen-macro-support", version: "0.2.130" },
+  { name: "wasm-bindgen-cli-support", version: "0.2.130" },
+  { name: "js-sys", version: "0.3.107" },
 ];
 
 // Keep generated nested-repo commits independent of user/global Git configuration.

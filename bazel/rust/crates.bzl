@@ -57,11 +57,17 @@ def _cargo_workspace_impl(rctx):
 
     lines = []
     section = None
+    in_members = False
     for line in rctx.read(rctx.attr.manifest).splitlines():
         stripped = line.strip()
+        if in_members:
+            # The rest of a `members` array the formatter wrapped over several lines.
+            in_members = not stripped.startswith("]")
+            continue
         if stripped.startswith("["):
             section = stripped
         if section == "[workspace]" and stripped.startswith("members ="):
+            in_members = not stripped.endswith("]")
             line = "members = %s" % json.encode(sorted(rctx.attr.members.keys()))
         elif section == "[patch.crates-io]" and "vendor-patched/" in line:
             name = stripped.partition("=")[0].strip()
