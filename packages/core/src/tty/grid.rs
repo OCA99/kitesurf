@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[cfg(not(feature = "native-host"))]
 use wasm_bindgen::prelude::*;
@@ -15,7 +16,7 @@ use crate::paint::scene_decode::{
     ScenePart, DecodedCap, DecodedFillRule, DecodedJoin, DecodedMaskMode, DecodedPaint,
     DecodedPathEl, DecodedTransform, SceneVisitor,
 };
-use crate::paint::scene_record::Q3_UNITS_PER_PIXEL;
+use crate::paint::scene_record::{MAX_PATTERN_DEPTH, Q3_UNITS_PER_PIXEL};
 use crate::paint::scene_replay::{MISSING_RESOURCE_ENTRY_BYTES, RESOURCE_COUNT_BYTES};
 use crate::tty::modes::ImageMode;
 
@@ -104,6 +105,7 @@ pub struct TtyGrid {
     pub images_missing: u32,
     image_mode: ImageMode,
     pub placements: Vec<KittyPlacement>,
+    pattern_rep_cache: Option<(Arc<[u8]>, Option<RepresentativePaint>)>,
 }
 
 impl TtyGrid {
@@ -133,7 +135,19 @@ impl TtyGrid {
             images_missing: 0,
             image_mode: ImageMode::Halfblocks,
             placements: Vec::new(),
+            pattern_rep_cache: None,
         }
+    }
+
+    fn pattern_rep(&mut self, ops: &Arc<[u8]>) -> Option<RepresentativePaint> {
+        if let Some((cached, rep)) = &self.pattern_rep_cache {
+            if Arc::ptr_eq(cached, ops) {
+                return *rep;
+            }
+        }
+        let rep = pattern_representative(ops.as_ref());
+        self.pattern_rep_cache = Some((Arc::clone(ops), rep));
+        rep
     }
 
     pub fn set_image_mode(&mut self, m: ImageMode) {
@@ -550,6 +564,137 @@ fn apply(t: &DecodedTransform, x: f32, y: f32) -> (f32, f32) {
     (c[0] * x + c[2] * y + c[4], c[1] * x + c[3] * y + c[5])
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepresentativePaint {
+    Solid([u8; 4]),
+    Image { content_hash: u64 },
+}
+
+#[derive(Default)]
+struct PatternPaintScan {
+    first_solid: Option<[u8; 4]>,
+    opaque_solid: Option<[u8; 4]>,
+    image: Option<u64>,
+    depth: u8,
+    nested_memo: Option<(
+        Arc<[u8]>,
+        (Option<[u8; 4]>, Option<[u8; 4]>, Option<u64>),
+    )>,
+}
+
+impl PatternPaintScan {
+    fn record(&mut self, paint: &DecodedPaint) {
+        match paint {
+            DecodedPaint::Solid { r, g, b, a } => {
+                let color = [*r, *g, *b, *a];
+                self.first_solid.get_or_insert(color);
+                if *a >= 250 {
+                    self.opaque_solid.get_or_insert(color);
+                }
+            }
+            DecodedPaint::Image { content_hash } => {
+                self.image.get_or_insert(*content_hash);
+            }
+            DecodedPaint::Pattern { ops, .. } => {
+                if self.depth >= MAX_PATTERN_DEPTH {
+                    return;
+                }
+                let cached = match &self.nested_memo {
+                    Some((memo_ops, result)) if Arc::ptr_eq(memo_ops, ops) => Some(*result),
+                    _ => None,
+                };
+                let result = match cached {
+                    Some(result) => result,
+                    None => {
+                        let mut nested = PatternPaintScan {
+                            depth: self.depth + 1,
+                            ..Default::default()
+                        };
+                        let result = if crate::paint::scene_decode::decode_sub_ops(
+                            ops.as_ref(),
+                            &mut nested,
+                        )
+                        .is_ok()
+                        {
+                            (nested.first_solid, nested.opaque_solid, nested.image)
+                        } else {
+                            (None, None, None)
+                        };
+                        self.nested_memo = Some((Arc::clone(ops), result));
+                        result
+                    }
+                };
+                let (first, opaque, image) = result;
+                self.first_solid = self.first_solid.or(first);
+                self.opaque_solid = self.opaque_solid.or(opaque);
+                self.image = self.image.or(image);
+            }
+            DecodedPaint::Gradient(_) => {}
+        }
+    }
+}
+
+impl SceneVisitor for PatternPaintScan {
+    fn on_push_layer(&mut self, _: u8, _: u8, _: f32, _: DecodedTransform, _: &[DecodedPathEl]) {}
+    fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {}
+    fn on_pop_layer(&mut self) {}
+    fn on_fill(
+        &mut self,
+        _: DecodedFillRule,
+        _: DecodedTransform,
+        _: Option<DecodedTransform>,
+        paint: DecodedPaint,
+        _: &[DecodedPathEl],
+    ) {
+        self.record(&paint);
+    }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches the KSC0 Stroke visitor payload."
+    )]
+    fn on_stroke(
+        &mut self,
+        _: f32,
+        _: f32,
+        _: DecodedCap,
+        _: DecodedJoin,
+        _: f32,
+        _: &[f32],
+        _: DecodedTransform,
+        _: Option<DecodedTransform>,
+        paint: DecodedPaint,
+        _: &[DecodedPathEl],
+    ) {
+        self.record(&paint);
+    }
+    fn on_glyph_run(
+        &mut self,
+        _: u32,
+        _: f32,
+        _: &[i16],
+        _: DecodedTransform,
+        paint: DecodedPaint,
+        _: &[(u32, f32, f32)],
+    ) {
+        self.record(&paint);
+    }
+}
+
+fn pattern_representative(ops: &[u8]) -> Option<RepresentativePaint> {
+    let mut scan = PatternPaintScan {
+        depth: 1,
+        ..Default::default()
+    };
+    crate::paint::scene_decode::decode_sub_ops(ops, &mut scan).ok()?;
+    if let Some(color) = scan.opaque_solid {
+        return Some(RepresentativePaint::Solid(color));
+    }
+    if let Some(content_hash) = scan.image {
+        return Some(RepresentativePaint::Image { content_hash });
+    }
+    scan.first_solid.map(RepresentativePaint::Solid)
+}
+
 impl SceneVisitor for TtyGrid {
     fn on_text_run(
         &mut self,
@@ -672,6 +817,19 @@ impl SceneVisitor for TtyGrid {
         if self.mask_depth > 0 {
             return;
         }
+        let paint = match paint {
+            DecodedPaint::Pattern { ops, .. } => match self.pattern_rep(&ops) {
+                Some(RepresentativePaint::Solid([r, g, b, a])) => {
+                    DecodedPaint::Solid { r, g, b, a }
+                }
+                Some(RepresentativePaint::Image { content_hash }) => {
+                    self.draw_image(content_hash, &t, path);
+                    return;
+                }
+                None => return,
+            },
+            other => other,
+        };
         if let DecodedPaint::Image { content_hash } = paint {
             self.draw_image(content_hash, &t, path);
             return;
@@ -787,6 +945,10 @@ impl SceneVisitor for TtyGrid {
         }
         let color = match paint {
             DecodedPaint::Solid { r, g, b, .. } => [r, g, b],
+            DecodedPaint::Pattern { ops, .. } => match self.pattern_rep(&ops) {
+                Some(RepresentativePaint::Solid([r, g, b, _])) => [r, g, b],
+                _ => [0, 0, 0],
+            },
             _ => [0, 0, 0],
         };
         self.note_rule((x0, y0), (x1, y1), stroke_w, color, false);
@@ -2093,6 +2255,59 @@ mod tests {
         assert!(g.placements.is_empty());
         assert_eq!(g.images_missing, 1);
         assert!(g.render_ansi().contains('\u{2591}'), "refused, so marked");
+    }
+
+    fn solid_pattern_ops(rgba: [u8; 4]) -> DecodedPaint {
+        use crate::paint::scene_record::{PAINT_SOLID, PATH_PREC_RECT_F32, TAG_FILL, TXFORM_IDENTITY};
+        let mut ops = vec![TAG_FILL, 0, TXFORM_IDENTITY, 0, PAINT_SOLID];
+        ops.extend_from_slice(&rgba);
+        ops.push(PATH_PREC_RECT_F32);
+        for v in [0.0f32, 0.0, 8.0, 8.0] {
+            ops.extend_from_slice(&v.to_le_bytes());
+        }
+        let ops_hash = crate::paint::scene_record::fx_hash_u64(&ops);
+        DecodedPaint::Pattern {
+            tile: [0.0, 0.0, 8.0, 8.0],
+            ops: std::sync::Arc::from(ops.as_slice()),
+            ops_hash,
+        }
+    }
+
+    #[test]
+    fn a_pattern_fill_uses_its_solid_tile_color() {
+        let mut g = grid(20, 3);
+        g.on_fill(
+            DecodedFillRule::NonZero,
+            ident(),
+            None,
+            solid_pattern_ops([255, 0, 0, 255]),
+            &rect(0.0, 0.0, 160.0, 40.0),
+        );
+        assert!(
+            g.render_ansi().contains("\x1b[48;2;255;0;0"),
+            "pattern fill lost its tile color"
+        );
+    }
+
+    #[test]
+    fn a_pattern_stroke_uses_its_solid_tile_color() {
+        let mut g = grid(20, 1);
+        g.on_stroke(
+            1.0,
+            4.0,
+            DecodedCap::Butt,
+            DecodedJoin::Miter,
+            0.0,
+            &[],
+            ident(),
+            None,
+            solid_pattern_ops([255, 0, 0, 255]),
+            &rect(0.0, 15.0, 160.0, 16.0),
+        );
+        assert!(
+            g.render_ansi().contains("\x1b[38;2;255;0;0m"),
+            "pattern stroke lost its tile color"
+        );
     }
 
     #[test]

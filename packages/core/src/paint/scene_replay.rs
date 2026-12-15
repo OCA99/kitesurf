@@ -56,7 +56,19 @@ const MAX_BROKEN_RESOURCE_KEYS: usize = 1024;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const MAX_CACHED_PATTERNS: usize = 64;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-type PatternCacheKey = ([u32; 4], u64, usize);
+const MAX_CACHED_PATTERN_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+const MAX_PATTERN_RASTER_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PatternCacheKey {
+    tile_bits: [u32; 4],
+    ops_hash: u64,
+    ops_len: usize,
+    resource_generation: u64,
+    resource_fingerprint: u64,
+    pattern_depth: u8,
+}
 
 #[derive(Default)]
 pub(crate) struct ResourceStore {
@@ -67,6 +79,14 @@ pub(crate) struct ResourceStore {
     image_order: Vec<u64>,
     font_bytes_total: usize,
     image_bytes_total: usize,
+    #[cfg_attr(
+        not(any(feature = "scene-rasterizer-wasm", feature = "native-host", test)),
+        allow(
+            dead_code,
+            reason = "only the cached renderer keys its pattern cache on it"
+        )
+    )]
+    resource_generation: u64,
     // Trusted engine static font assets keyed by asset path; survives reset_resources().
     // Bounded by FONT_ASSET_HASHES static paths, so no eviction budget is needed.
     asset_fonts: HashMap<String, Blob<u8>>,
@@ -75,7 +95,11 @@ pub(crate) struct ResourceStore {
     broken_images: std::collections::HashSet<u64>,
     broken_fonts: std::collections::HashSet<u64>,
     #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-    patterns: RefCell<HashMap<PatternCacheKey, (Vec<u8>, anyrender::Pattern)>>,
+    patterns: RefCell<HashMap<PatternCacheKey, (Arc<[u8]>, anyrender::Pattern, usize, usize)>>,
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    pattern_order: RefCell<std::collections::VecDeque<PatternCacheKey>>,
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    pattern_cache_bytes: std::cell::Cell<usize>,
 }
 
 const FONT_BYTES_BUDGET: usize = 48 * 1024 * 1024;
@@ -86,6 +110,59 @@ impl ResourceStore {
     fn insert_asset_font(&mut self, path: &str, blob: Blob<u8>) {
         self.asset_fonts.insert(path.to_string(), blob);
     }
+    fn bump_generation(&mut self) {
+        self.resource_generation = self.resource_generation.wrapping_add(1);
+    }
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    fn cached_pattern(
+        &self,
+        key: PatternCacheKey,
+        ops: &Arc<[u8]>,
+    ) -> Option<(anyrender::Pattern, usize)> {
+        let mut cache = self.patterns.borrow_mut();
+        let (cached_ops, cached_pat, _, retained) = cache.get_mut(&key)?;
+        let same_ptr = Arc::ptr_eq(cached_ops, ops);
+        if !same_ptr && cached_ops.as_ref() != ops.as_ref() {
+            return None;
+        }
+        if !same_ptr {
+            *cached_ops = Arc::clone(ops);
+        }
+        Some((cached_pat.clone(), *retained))
+    }
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    fn cache_pattern(
+        &self,
+        key: PatternCacheKey,
+        ops: &Arc<[u8]>,
+        pattern: anyrender::Pattern,
+        retained_bytes: usize,
+    ) {
+        let cost = ops.len().saturating_mul(8).saturating_add(retained_bytes);
+        if cost > MAX_CACHED_PATTERN_BYTES {
+            return;
+        }
+        let mut cache = self.patterns.borrow_mut();
+        let mut order = self.pattern_order.borrow_mut();
+        let mut bytes = self.pattern_cache_bytes.get();
+        if let Some((_, _, old_cost, _)) = cache.remove(&key) {
+            bytes = bytes.saturating_sub(old_cost);
+            order.retain(|k| *k != key);
+        }
+        while cache.len() >= MAX_CACHED_PATTERNS
+            || bytes.saturating_add(cost) > MAX_CACHED_PATTERN_BYTES
+        {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            if let Some((_, _, old_cost, _)) = cache.remove(&oldest) {
+                bytes = bytes.saturating_sub(old_cost);
+            }
+        }
+        cache.insert(key, (Arc::clone(ops), pattern, cost, retained_bytes));
+        order.push_back(key);
+        self.pattern_cache_bytes.set(bytes.saturating_add(cost));
+    }
     fn insert_font(&mut self, key: u64, font: FontData) {
         let len = font.data.data().len();
         if let Some(old) = self.fonts.insert(key, font) {
@@ -94,6 +171,7 @@ impl ResourceStore {
         }
         self.font_bytes_total += len;
         self.font_order.push(key);
+        self.bump_generation();
         self.evict_fonts_over(FONT_BYTES_BUDGET);
     }
 
@@ -102,6 +180,7 @@ impl ResourceStore {
             let evict = self.font_order.remove(0);
             if let Some(old) = self.fonts.remove(&evict) {
                 self.font_bytes_total = self.font_bytes_total.saturating_sub(old.data.data().len());
+                self.bump_generation();
             }
         }
     }
@@ -114,12 +193,41 @@ impl ResourceStore {
         self.pending_images.keys().copied().collect()
     }
 
-    pub(crate) fn abandon_image_key(&mut self, key: u64) -> bool {
-        let removed = self.pending_images.remove(&key).is_some();
+    fn mark_broken_image(&mut self, key: u64) -> bool {
+        let mut changed = false;
         if self.broken_images.len() >= MAX_BROKEN_RESOURCE_KEYS {
             self.broken_images.clear();
+            changed = true;
         }
-        self.broken_images.insert(key);
+        let newly = self.broken_images.insert(key);
+        if newly {
+            changed = true;
+        }
+        if changed {
+            self.bump_generation();
+        }
+        newly
+    }
+
+    fn mark_broken_font(&mut self, key: u64) -> bool {
+        let mut changed = false;
+        if self.broken_fonts.len() >= MAX_BROKEN_RESOURCE_KEYS {
+            self.broken_fonts.clear();
+            changed = true;
+        }
+        let newly = self.broken_fonts.insert(key);
+        if newly {
+            changed = true;
+        }
+        if changed {
+            self.bump_generation();
+        }
+        newly
+    }
+
+    pub(crate) fn abandon_image_key(&mut self, key: u64) -> bool {
+        let removed = self.pending_images.remove(&key).is_some();
+        self.mark_broken_image(key);
         removed
     }
 
@@ -135,6 +243,7 @@ impl ResourceStore {
         }
         self.image_bytes_total += len;
         self.image_order.push(key);
+        self.bump_generation();
         self.evict_images_over(IMAGE_BYTES_BUDGET);
     }
 
@@ -147,6 +256,7 @@ impl ResourceStore {
             if let Some(old) = self.images.remove(&evict) {
                 self.image_bytes_total =
                     self.image_bytes_total.saturating_sub(old.data.data().len());
+                self.bump_generation();
             }
         }
     }
@@ -211,10 +321,7 @@ impl ResourceStore {
                     self.pending_images.remove(&hash);
                     stored += 1;
                 } else {
-                    if self.broken_images.len() >= MAX_BROKEN_RESOURCE_KEYS {
-                        self.broken_images.clear();
-                    }
-                    if self.broken_images.insert(hash) {
+                    if self.mark_broken_image(hash) {
                         let magic: Vec<u8> = body.iter().take(8).copied().collect();
                         crate::console_warn_str(&format!(
                             "[ks-replay] image decode failed (marked broken): hash={hash} w={w} h={h} format={format} len={} magic={magic:02x?}",
@@ -245,10 +352,7 @@ impl ResourceStore {
                     self.broken_fonts.remove(&hash);
                     1
                 } else {
-                    if self.broken_fonts.len() >= MAX_BROKEN_RESOURCE_KEYS {
-                        self.broken_fonts.clear();
-                    }
-                    if self.broken_fonts.insert(hash) {
+                    if self.mark_broken_font(hash) {
                         let magic: Vec<u8> = processed.iter().take(4).copied().collect();
                         crate::console_warn_str(&format!(
                             "[ks-replay] font blob is not a parseable face (marked broken): hash={hash} len={} magic={magic:02x?}",
@@ -288,10 +392,7 @@ impl ResourceStore {
                 1
             }
             None => {
-                if self.broken_images.len() >= MAX_BROKEN_RESOURCE_KEYS {
-                    self.broken_images.clear();
-                }
-                if self.broken_images.insert(key) {
+                if self.mark_broken_image(key) {
                     crate::console_warn_str(&format!(
                         "[ks-replay] engine image decode failed (marked broken): key={key} w={w} h={h} len={}",
                         bytes.len()
@@ -312,11 +413,8 @@ impl ResourceStore {
             .map(|(k, _)| *k)
             .collect();
         if !is_shapeable_face(&processed, 0) {
-            if self.broken_fonts.len() >= MAX_BROKEN_RESOURCE_KEYS {
-                self.broken_fonts.clear();
-            }
             for key in &keys {
-                self.broken_fonts.insert(*key);
+                self.mark_broken_font(*key);
                 self.pending_assets.remove(key);
             }
             if processed.is_empty() {
@@ -855,6 +953,49 @@ struct ReplayContext<'a> {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn pattern_resource_fingerprint(
+    fonts_by_id: &HashMap<u32, Option<FontData>>,
+    inline_images: &HashMap<u64, ImageData>,
+    image_scale: &HashMap<u64, Affine>,
+) -> u64 {
+    let mut bytes = Vec::new();
+    let mut font_ids: Vec<u32> = fonts_by_id.keys().copied().collect();
+    font_ids.sort_unstable();
+    bytes.extend_from_slice(&(font_ids.len() as u32).to_le_bytes());
+    for id in font_ids {
+        bytes.extend_from_slice(&id.to_le_bytes());
+        match fonts_by_id[&id].as_ref() {
+            Some(font) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&font.data.id().to_le_bytes());
+                bytes.extend_from_slice(&font.index.to_le_bytes());
+            }
+            None => bytes.push(0),
+        }
+    }
+    let mut image_hashes: Vec<u64> = inline_images.keys().copied().collect();
+    image_hashes.sort_unstable();
+    bytes.extend_from_slice(&(image_hashes.len() as u32).to_le_bytes());
+    for hash in image_hashes {
+        let image = &inline_images[&hash];
+        bytes.extend_from_slice(&hash.to_le_bytes());
+        bytes.extend_from_slice(&image.data.id().to_le_bytes());
+        bytes.extend_from_slice(&image.width.to_le_bytes());
+        bytes.extend_from_slice(&image.height.to_le_bytes());
+    }
+    let mut scale_hashes: Vec<u64> = image_scale.keys().copied().collect();
+    scale_hashes.sort_unstable();
+    bytes.extend_from_slice(&(scale_hashes.len() as u32).to_le_bytes());
+    for hash in scale_hashes {
+        bytes.extend_from_slice(&hash.to_le_bytes());
+        for coeff in image_scale[&hash].as_coeffs() {
+            bytes.extend_from_slice(&coeff.to_bits().to_le_bytes());
+        }
+    }
+    fx_hash_u64(&bytes)
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl<'a> ReplayContext<'a> {
     fn new(
         store: &'a ResourceStore,
@@ -916,6 +1057,24 @@ impl<'a> ReplayContext<'a> {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+struct GradientCacheEntry {
+    stops: Arc<[scene_decode::DecodedGradientStop]>,
+    kind: scene_decode::DecodedGradientKind,
+    extend: u8,
+    interpolation_cs: u8,
+    hue_direction: u8,
+    interpolation_alpha_space: u8,
+    gradient: peniko::Gradient,
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+struct PatternCacheEntry {
+    tile_bits: [u32; 4],
+    ops: Arc<[u8]>,
+    pattern: Option<anyrender::Pattern>,
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 struct ReplayVisitor<'a, 'b, S: PaintScene> {
     scene: &'a mut S,
     ctx: &'a ReplayContext<'b>,
@@ -944,6 +1103,31 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
     path_buf: BezPath,
     /// Current `PAINT_PATTERN` sub-scene nesting depth (capped at `MAX_PATTERN_DEPTH`).
     pattern_depth: u8,
+    /// One-entry cache for the last gradient brush rebuilt for a paint.
+    gradient_cache: Option<GradientCacheEntry>,
+    /// One-entry cache for the last pattern rebuilt for a paint.
+    pattern_cache: Option<PatternCacheEntry>,
+    /// Image/font bytes retained by brushes recorded in this visitor's scene.
+    retained_bytes: usize,
+    /// Lazily computed resource fingerprint for pattern cache keys.
+    pattern_resource_fingerprint: Option<u64>,
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn pattern_raster_fits(tile: [f32; 4], transform: Affine) -> bool {
+    let rect = kurbo::Rect::new(
+        tile[0] as f64,
+        tile[1] as f64,
+        tile[2] as f64,
+        tile[3] as f64,
+    );
+    let Some((w, h)) = anyrender::pattern_raster_size(rect, transform) else {
+        return false;
+    };
+    u64::from(w)
+        .saturating_mul(u64::from(h))
+        .saturating_mul(4)
+        <= MAX_PATTERN_RASTER_BYTES
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -1150,8 +1334,43 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
         }
     }
 
-    fn rebuild_pattern(&mut self, tile: [f32; 4], ops: &[u8]) -> Option<anyrender::Pattern> {
+    fn ensure_gradient(&mut self, g: &scene_decode::DecodedGradient) {
+        let matches = self.gradient_cache.as_ref().is_some_and(|entry| {
+            Arc::ptr_eq(&entry.stops, &g.stops)
+                && entry.kind == g.kind
+                && entry.extend == g.extend
+                && entry.interpolation_cs == g.interpolation_cs
+                && entry.hue_direction == g.hue_direction
+                && entry.interpolation_alpha_space == g.interpolation_alpha_space
+        });
+        if !matches {
+            self.gradient_cache = Some(GradientCacheEntry {
+                stops: Arc::clone(&g.stops),
+                kind: g.kind,
+                extend: g.extend,
+                interpolation_cs: g.interpolation_cs,
+                hue_direction: g.hue_direction,
+                interpolation_alpha_space: g.interpolation_alpha_space,
+                gradient: g.to_peniko_gradient(),
+            });
+        }
+    }
+
+    fn rebuild_pattern(
+        &mut self,
+        tile: [f32; 4],
+        ops: &Arc<[u8]>,
+        ops_hash: u64,
+    ) -> Option<anyrender::Pattern> {
         if self.pattern_depth >= MAX_PATTERN_DEPTH {
+            return None;
+        }
+        if !tile.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let width = tile[2] as f64 - tile[0] as f64;
+        let height = tile[3] as f64 - tile[1] as f64;
+        if !(width > 0.0 && height > 0.0) {
             return None;
         }
         let tile_bits = [
@@ -1160,11 +1379,39 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
             tile[2].to_bits(),
             tile[3].to_bits(),
         ];
-        let cache_key = (tile_bits, fx_hash_u64(ops), ops.len());
-        if let Some((cached_ops, cached_pat)) = self.ctx.store.patterns.borrow().get(&cache_key) {
-            if cached_ops.as_slice() == ops {
-                return Some(cached_pat.clone());
+        if let Some(cached) = &self.pattern_cache {
+            if cached.tile_bits == tile_bits && Arc::ptr_eq(&cached.ops, ops) {
+                return cached.pattern.clone();
             }
+        }
+        let resource_fingerprint = match self.pattern_resource_fingerprint {
+            Some(value) => value,
+            None => {
+                let value = pattern_resource_fingerprint(
+                    &self.ctx.fonts_by_id,
+                    &self.ctx.inline_images,
+                    &self.ctx.image_scale,
+                );
+                self.pattern_resource_fingerprint = Some(value);
+                value
+            }
+        };
+        let cache_key = PatternCacheKey {
+            tile_bits,
+            ops_hash,
+            ops_len: ops.len(),
+            resource_generation: self.ctx.store.resource_generation,
+            resource_fingerprint,
+            pattern_depth: self.pattern_depth,
+        };
+        if let Some((pat, retained)) = self.ctx.store.cached_pattern(cache_key, ops) {
+            self.retained_bytes = self.retained_bytes.saturating_add(retained);
+            self.pattern_cache = Some(PatternCacheEntry {
+                tile_bits,
+                ops: Arc::clone(ops),
+                pattern: Some(pat.clone()),
+            });
+            return Some(pat);
         }
         let mut sub_scene = anyrender::Scene::new();
         let mut sub_vis = ReplayVisitor {
@@ -1185,11 +1432,24 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
             pending_backdrop_filter: None,
             path_buf: BezPath::new(),
             pattern_depth: self.pattern_depth + 1,
+            gradient_cache: None,
+            pattern_cache: None,
+            retained_bytes: 0,
+            pattern_resource_fingerprint: None,
         };
-        scene_decode::decode_sub_ops(ops, &mut sub_vis).ok()?;
+        if scene_decode::decode_sub_ops(ops.as_ref(), &mut sub_vis).is_err() {
+            self.pattern_cache = Some(PatternCacheEntry {
+                tile_bits,
+                ops: Arc::clone(ops),
+                pattern: None,
+            });
+            return None;
+        }
         let cacheable = sub_vis.missing_fonts == 0 && sub_vis.missing_images == 0;
+        let retained_bytes = sub_vis.retained_bytes;
         self.missing_fonts += sub_vis.missing_fonts;
         self.missing_images += sub_vis.missing_images;
+        self.retained_bytes = self.retained_bytes.saturating_add(retained_bytes);
         let rect = kurbo::Rect::new(
             tile[0] as f64,
             tile[1] as f64,
@@ -1197,12 +1457,18 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
             tile[3] as f64,
         );
         let pattern = anyrender::Pattern::new(sub_scene, rect);
+        self.pattern_cache = Some(PatternCacheEntry {
+            tile_bits,
+            ops: Arc::clone(ops),
+            pattern: Some(pattern.clone()),
+        });
         if cacheable {
-            let mut cache = self.ctx.store.patterns.borrow_mut();
-            if cache.len() >= MAX_CACHED_PATTERNS {
-                cache.clear();
-            }
-            cache.insert(cache_key, (ops.to_vec(), pattern.clone()));
+            self.ctx.store.cache_pattern(
+                cache_key,
+                ops,
+                pattern.clone(),
+                retained_bytes,
+            );
         }
         Some(pattern)
     }
@@ -1222,13 +1488,21 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                     .fill(rule, t, solid(*r, *g, *b, *a), None, path, aa);
             }
             DecodedPaint::Gradient(g) => {
-                let pg = g.to_peniko_gradient();
-                self.scene.fill(rule, t, &pg, brush_transform, path, aa);
+                self.ensure_gradient(g);
+                let pg = &self
+                    .gradient_cache
+                    .as_ref()
+                    .expect("gradient cached")
+                    .gradient;
+                self.scene.fill(rule, t, pg, brush_transform, path, aa);
             }
             DecodedPaint::Image { content_hash } => {
                 if let Some(color) = self.ctx.solid_image(*content_hash) {
                     self.scene.fill(rule, t, color, None, path, aa);
                 } else if let Some(img) = self.ctx.image(*content_hash) {
+                    self.retained_bytes = self
+                        .retained_bytes
+                        .saturating_add(img.data.data().len());
                     let bt = self.ctx.image_brush_transform(*content_hash);
                     let brush = ImageBrush {
                         image: img.clone(),
@@ -1239,8 +1513,18 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                     self.missing_images += 1;
                 }
             }
-            DecodedPaint::Pattern { tile, ops } => {
-                if let Some(pat) = self.rebuild_pattern(*tile, ops) {
+            DecodedPaint::Pattern {
+                tile,
+                ops,
+                ops_hash,
+            } => {
+                if !pattern_raster_fits(
+                    *tile,
+                    t * brush_transform.unwrap_or(Affine::IDENTITY),
+                ) {
+                    return;
+                }
+                if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
                     self.scene.fill(
                         rule,
                         t,
@@ -1535,12 +1819,20 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                     .stroke(&style, t, solid(*r, *g, *b, *a), None, &self.path_buf, aa);
             }
             DecodedPaint::Gradient(g) => {
-                let pg = g.to_peniko_gradient();
+                self.ensure_gradient(g);
+                let pg = &self
+                    .gradient_cache
+                    .as_ref()
+                    .expect("gradient cached")
+                    .gradient;
                 self.scene
-                    .stroke(&style, t, &pg, bt_wire, &self.path_buf, aa);
+                    .stroke(&style, t, pg, bt_wire, &self.path_buf, aa);
             }
             DecodedPaint::Image { content_hash } => {
                 if let Some(img) = self.ctx.image(*content_hash) {
+                    self.retained_bytes = self
+                        .retained_bytes
+                        .saturating_add(img.data.data().len());
                     let bt = self.ctx.image_brush_transform(*content_hash);
                     let brush = ImageBrush {
                         image: img.clone(),
@@ -1552,8 +1844,15 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                     self.missing_images += 1;
                 }
             }
-            DecodedPaint::Pattern { tile, ops } => {
-                if let Some(pat) = self.rebuild_pattern(*tile, ops) {
+            DecodedPaint::Pattern {
+                tile,
+                ops,
+                ops_hash,
+            } => {
+                if !pattern_raster_fits(*tile, t * bt_wire.unwrap_or(Affine::IDENTITY)) {
+                    return;
+                }
+                if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
                     let p = std::mem::take(&mut self.path_buf);
                     self.scene.stroke(
                         &style,
@@ -1592,6 +1891,9 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             self.missing_fonts += 1;
             return;
         };
+        self.retained_bytes = self
+            .retained_bytes
+            .saturating_add(font.data.data().len());
         let glyph_iter = glyphs.iter().map(|(id, x, y)| AnyGlyph {
             id: *id,
             x: *x,
@@ -1616,7 +1918,12 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                 );
             }
             DecodedPaint::Gradient(g) => {
-                let pg = g.to_peniko_gradient();
+                self.ensure_gradient(g);
+                let pg = &self
+                    .gradient_cache
+                    .as_ref()
+                    .expect("gradient cached")
+                    .gradient;
                 self.scene.draw_glyphs(
                     font,
                     font_size,
@@ -1624,7 +1931,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                     normalized_coords,
                     Vec2::ZERO,
                     Fill::NonZero,
-                    &pg,
+                    pg,
                     1.0,
                     t,
                     None,
@@ -1634,6 +1941,9 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             }
             DecodedPaint::Image { content_hash } => {
                 if let Some(img) = self.ctx.image(*content_hash) {
+                    self.retained_bytes = self
+                        .retained_bytes
+                        .saturating_add(img.data.data().len());
                     let brush = ImageBrush {
                         image: img.clone(),
                         sampler: image_sampler(),
@@ -1656,8 +1966,18 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                     self.missing_images += 1;
                 }
             }
-            DecodedPaint::Pattern { tile, ops } => {
-                if let Some(pat) = self.rebuild_pattern(*tile, ops) {
+            DecodedPaint::Pattern {
+                tile,
+                ops,
+                ops_hash,
+            } => {
+                if !pattern_raster_fits(*tile, t) {
+                    if glyph_text_pending {
+                        self.scene.glyph_text("", &[]);
+                    }
+                    return;
+                }
+                if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
                     self.scene.draw_glyphs(
                         font,
                         font_size,
@@ -1672,6 +1992,8 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                         glyph_iter,
                         AntiAliasing::Enabled,
                     );
+                } else if glyph_text_pending {
+                    self.scene.glyph_text("", &[]);
                 }
             }
         }
@@ -1810,6 +2132,10 @@ pub(crate) fn replay_into_with_cache<S: PaintScene>(
         pending_backdrop_filter: None,
         path_buf: BezPath::with_capacity(64),
         pattern_depth: 0,
+        gradient_cache: None,
+        pattern_cache: None,
+        retained_bytes: 0,
+        pattern_resource_fingerprint: None,
     };
     scene_decode::decode(scene_bytes, &mut vis).map_err(|e| e.to_string())?;
     Ok(ReplayStats {
@@ -2935,11 +3261,7 @@ impl SceneRasterizer {
             return 0;
         };
         let mut store = self.store.borrow_mut();
-        let removed = store.pending_images.remove(&parsed).is_some();
-        if store.broken_images.len() >= MAX_BROKEN_RESOURCE_KEYS {
-            store.broken_images.clear();
-        }
-        store.broken_images.insert(parsed);
+        let removed = store.abandon_image_key(parsed);
         drop(store);
         u32::from(removed)
     }
@@ -6807,5 +7129,154 @@ mod tests {
         let raster = SceneRasterizer::new();
         let out = raster.rasterize(&framed, "rgba", 80, false);
         assert_eq!(out.len(), 8 + 16 * 16 * 4);
+    }
+
+    fn raw_pattern_fill_scene(tile: [f32; 4], sub_ops: &[u8]) -> Vec<u8> {
+        use crate::paint::scene_record::{
+            HEADER_MAGIC, HEADER_SIZE, PAINT_PATTERN, PATH_PREC_RECT_F32, TAG_FILL,
+            TXFORM_IDENTITY, WIRE_VERSION,
+        };
+        let mut ops = vec![TAG_FILL, 0, TXFORM_IDENTITY, 0, PAINT_PATTERN];
+        for v in tile {
+            ops.extend_from_slice(&v.to_le_bytes());
+        }
+        ops.extend_from_slice(&(sub_ops.len() as u32).to_le_bytes());
+        ops.extend_from_slice(sub_ops);
+        ops.push(PATH_PREC_RECT_F32);
+        for v in [0.0f32, 0.0, 32.0, 32.0] {
+            ops.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut framed = vec![0u8; HEADER_SIZE];
+        framed[0..4].copy_from_slice(&HEADER_MAGIC);
+        framed[4..8].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+        framed[8..12].copy_from_slice(&32u32.to_le_bytes());
+        framed[12..16].copy_from_slice(&32u32.to_le_bytes());
+        framed[24..28].copy_from_slice(&1u32.to_le_bytes());
+        framed.extend_from_slice(&ops);
+        framed
+    }
+
+    fn solid_fill_sub_ops(rgba: [u8; 4]) -> Vec<u8> {
+        use crate::paint::scene_record::{PAINT_SOLID, PATH_PREC_RECT_F32, TAG_FILL, TXFORM_IDENTITY};
+        let mut ops = vec![TAG_FILL, 0, TXFORM_IDENTITY, 0, PAINT_SOLID];
+        ops.extend_from_slice(&rgba);
+        ops.push(PATH_PREC_RECT_F32);
+        for v in [0.0f32, 0.0, 8.0, 8.0] {
+            ops.extend_from_slice(&v.to_le_bytes());
+        }
+        ops
+    }
+
+    #[test]
+    fn invalid_pattern_tile_is_rejected() {
+        let sub = solid_fill_sub_ops([255, 0, 0, 255]);
+        for tile in [
+            [0.0, 0.0, 0.0, 8.0],
+            [0.0, 0.0, 8.0, 0.0],
+            [8.0, 0.0, 0.0, 8.0],
+            [f32::NAN, 0.0, 8.0, 8.0],
+        ] {
+            let scene = raw_pattern_fill_scene(tile, &sub);
+            let store = ResourceStore::default();
+            let (buf, _, _, _) = replay_to_rgba(&scene, &store).unwrap();
+            assert!(
+                buf.iter().all(|&b| b == 0),
+                "tile {tile:?} should be rejected"
+            );
+        }
+        let scene = raw_pattern_fill_scene([0.0, 0.0, 8.0, 8.0], &sub);
+        let store = ResourceStore::default();
+        let (buf, _, _, _) = replay_to_rgba(&scene, &store).unwrap();
+        assert!(
+            buf.chunks_exact(4).any(|px| px[0] == 255 && px[3] == 255),
+            "a valid tile must paint"
+        );
+    }
+
+    #[test]
+    fn pattern_cache_invalidates_when_an_image_is_inserted() {
+        use crate::paint::scene_record::{PAINT_IMAGE, PATH_PREC_RECT_F32, TAG_FILL, TXFORM_IDENTITY};
+        let mut sub = vec![TAG_FILL, 0, TXFORM_IDENTITY, 0, PAINT_IMAGE];
+        sub.extend_from_slice(&9u64.to_le_bytes());
+        sub.push(PATH_PREC_RECT_F32);
+        for v in [0.0f32, 0.0, 8.0, 8.0] {
+            sub.extend_from_slice(&v.to_le_bytes());
+        }
+        let scene = raw_pattern_fill_scene([0.0, 0.0, 8.0, 8.0], &sub);
+        let mut store = ResourceStore::default();
+        store.insert_image(9, uniform_image(8, [255, 0, 0, 255]));
+        let (first, _, _, _) = replay_to_rgba(&scene, &store).unwrap();
+        assert_eq!(&first[0..4], &[255, 0, 0, 255]);
+        assert_eq!(store.patterns.borrow().len(), 1);
+        store.insert_image(9, uniform_image(8, [0, 0, 255, 255]));
+        let (second, _, _, _) = replay_to_rgba(&scene, &store).unwrap();
+        assert_eq!(
+            &second[0..4],
+            &[0, 0, 255, 255],
+            "cached pattern kept the old image"
+        );
+    }
+
+    #[test]
+    fn pattern_cache_key_tracks_resource_generation() {
+        let mut store = ResourceStore::default();
+        let gen0 = store.resource_generation;
+        let ops: Arc<[u8]> = Arc::from(&b"ops"[..]);
+        let key = PatternCacheKey {
+            tile_bits: [0; 4],
+            ops_hash: crate::paint::scene_record::fx_hash_u64(&ops),
+            ops_len: ops.len(),
+            resource_generation: gen0,
+            resource_fingerprint: 0,
+            pattern_depth: 0,
+        };
+        let pat = anyrender::Pattern::new(anyrender::Scene::new(), Rect::new(0.0, 0.0, 8.0, 8.0));
+        store.cache_pattern(key, &ops, pat, 0);
+        assert!(store.cached_pattern(key, &ops).is_some());
+        let font = test_font();
+        store.insert_font(1, font);
+        assert_ne!(store.resource_generation, gen0);
+        let key2 = PatternCacheKey {
+            resource_generation: store.resource_generation,
+            ..key
+        };
+        assert!(store.cached_pattern(key2, &ops).is_none());
+        let gen1 = store.resource_generation;
+        store.insert_image(2, test_image(8));
+        assert_ne!(store.resource_generation, gen1);
+    }
+
+    #[test]
+    fn pattern_cache_byte_budget_is_bounded() {
+        let store = ResourceStore::default();
+        let pattern =
+            || anyrender::Pattern::new(anyrender::Scene::new(), Rect::new(0.0, 0.0, 8.0, 8.0));
+        let key = |ops: &Arc<[u8]>, hash: u64| PatternCacheKey {
+            tile_bits: [0; 4],
+            ops_hash: hash,
+            ops_len: ops.len(),
+            resource_generation: store.resource_generation,
+            resource_fingerprint: 0,
+            pattern_depth: 0,
+        };
+        let first: Arc<[u8]> = vec![1u8; 600_000].into();
+        let second: Arc<[u8]> = vec![2u8; 600_000].into();
+        store.cache_pattern(key(&first, 1), &first, pattern(), 0);
+        assert_eq!(store.patterns.borrow().len(), 1);
+        assert!(store.pattern_cache_bytes.get() <= MAX_CACHED_PATTERN_BYTES);
+        store.cache_pattern(key(&second, 2), &second, pattern(), 0);
+        assert_eq!(
+            store.patterns.borrow().len(),
+            1,
+            "budget overflow must evict old entries"
+        );
+        assert!(store.pattern_cache_bytes.get() <= MAX_CACHED_PATTERN_BYTES);
+        let huge: Arc<[u8]> = vec![3u8; 1_100_000].into();
+        store.cache_pattern(key(&huge, 3), &huge, pattern(), 0);
+        assert!(store.pattern_cache_bytes.get() <= MAX_CACHED_PATTERN_BYTES);
+        assert!(
+            store.cached_pattern(key(&huge, 3), &huge).is_none(),
+            "oversized entry must not be cached"
+        );
     }
 }

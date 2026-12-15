@@ -7,14 +7,16 @@
 //! unsupported versions, unknown tags, and malformed or truncated input.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use kurbo::Point;
 
 use crate::paint::scene_record::{
-    FILTER_COLOR_MATRIX, FILTER_DROP_SHADOW, FILTER_GAUSSIAN_BLUR, FONT_METADATA_BYTES,
-    FONT_METADATA_HASH_BYTES, GLYPH_TEXT_RANGE_BYTES, HEADER_MAGIC, HEADER_SIZE, PAINT_GRADIENT,
-    PAINT_IMAGE, PAINT_PATTERN, PAINT_SAME_AS_PREV, PAINT_SOLID, PATH_CLOSE, PATH_CURVE,
+    fx_hash_u64, FILTER_COLOR_MATRIX, FILTER_DROP_SHADOW, FILTER_GAUSSIAN_BLUR,
+    FONT_METADATA_BYTES, FONT_METADATA_HASH_BYTES, GLYPH_TEXT_RANGE_BYTES, HEADER_MAGIC,
+    HEADER_SIZE, MAX_PATTERN_DEPTH, PAINT_GRADIENT, PAINT_IMAGE, PAINT_PATTERN,
+    PAINT_SAME_AS_PREV, PAINT_SOLID, PATH_CLOSE, PATH_CURVE,
     PATH_END_TAG, PATH_LINE, PATH_MOVE, PATH_PREC_F32, PATH_PREC_Q3, PATH_PREC_RECT_F32,
     PATH_PREC_RECT_Q3, PATH_QUAD, Q3_PIXELS_PER_UNIT, RES_KIND_FONT_METADATA,
     RES_KIND_GLYPH_OUTLINE, RES_KIND_IMAGE, SCENE_RESOURCE_COUNT_BYTES, TAG_ALIASED,
@@ -203,15 +205,26 @@ pub struct DecodedGradient {
     pub interpolation_cs: u8,
     pub hue_direction: u8,
     pub interpolation_alpha_space: u8,
-    pub stops: smallvec::SmallVec<[DecodedGradientStop; 4]>,
+    pub stops: Arc<[DecodedGradientStop]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecodedPaint {
-    Solid { r: u8, g: u8, b: u8, a: u8 },
+    Solid {
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u8,
+    },
     Gradient(DecodedGradient),
-    Image { content_hash: u64 },
-    Pattern { tile: [f32; 4], ops: Vec<u8> },
+    Image {
+        content_hash: u64,
+    },
+    Pattern {
+        tile: [f32; 4],
+        ops: Arc<[u8]>,
+        ops_hash: u64,
+    },
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -280,7 +293,7 @@ impl DecodedGradient {
         if self.stops.len() > 4 {
             g.stops.0.reserve(self.stops.len());
         }
-        for s in &self.stops {
+        for s in self.stops.iter() {
             let cs = color_space_tag_from_u8(s.cs);
             let dyn_color = peniko::color::DynamicColor {
                 cs,
@@ -859,7 +872,6 @@ pub fn decode(bytes: &[u8], visitor: &mut dyn SceneVisitor) -> Result<SceneHeade
 }
 
 /// Decodes a raw op stream slice (such as an embedded `DecodedPaint::Pattern` sub-scene).
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 pub(crate) fn decode_sub_ops(
     ops: &[u8],
     visitor: &mut dyn SceneVisitor,
@@ -1347,10 +1359,12 @@ impl<'a> Cursor<'a> {
         let tag = self.read_u8()?;
         let paint = match tag {
             PAINT_SAME_AS_PREV => {
-                return self.last_paint.clone().ok_or(DecodeError::UnknownPaintTag {
-                    offset: self.pos - 1,
-                    tag,
-                });
+                let offset = self.pos - 1;
+                let Some(prev) = self.last_paint.as_ref() else {
+                    return Err(DecodeError::UnknownPaintTag { offset, tag });
+                };
+                let paint = prev.clone();
+                return Ok(paint);
             }
             PAINT_SOLID => {
                 self.need(4)?;
@@ -1413,7 +1427,7 @@ impl<'a> Cursor<'a> {
                 let stop_count = self.read_u16()? as usize;
                 let stop_bytes = stop_count.saturating_mul(21);
                 self.need(stop_bytes)?;
-                let mut stops = smallvec::SmallVec::with_capacity(stop_count);
+                let mut stops = Vec::with_capacity(stop_count);
                 let mut off = self.pos;
                 for _ in 0..stop_count {
                     let s = &self.buf[off..off + 21];
@@ -1436,7 +1450,7 @@ impl<'a> Cursor<'a> {
                     interpolation_cs,
                     hue_direction,
                     interpolation_alpha_space,
-                    stops,
+                    stops: Arc::from(stops),
                 })
             }
             PAINT_IMAGE => {
@@ -1455,9 +1469,15 @@ impl<'a> Cursor<'a> {
                 ];
                 let sub_len = u32_le(&s[16..20]) as usize;
                 self.need(sub_len)?;
-                let ops = self.buf[self.pos..self.pos + sub_len].to_vec();
+                let slice = &self.buf[self.pos..self.pos + sub_len];
+                let ops_hash = fx_hash_u64(slice);
+                let ops: Arc<[u8]> = slice.into();
                 self.pos += sub_len;
-                DecodedPaint::Pattern { tile, ops }
+                DecodedPaint::Pattern {
+                    tile,
+                    ops,
+                    ops_hash,
+                }
             }
             _ => {
                 return Err(DecodeError::UnknownPaintTag {
@@ -1953,6 +1973,8 @@ pub struct StatsVisitor {
     pub gradient_stops: u64,
     pub max_layer_depth: u32,
     layer_depth: u32,
+    pattern_depth: u8,
+    pattern_memo: Option<(Arc<[u8]>, HashSet<u32>, HashSet<u64>)>,
     pub bytes_by_tag: [u64; 16],
     pub count_by_tag: [u64; 16],
 }
@@ -1975,7 +1997,31 @@ impl StatsVisitor {
                 self.image_paints += 1;
                 self.distinct_image_hashes.insert(*content_hash);
             }
-            DecodedPaint::Pattern { .. } => {}
+            DecodedPaint::Pattern { ops, .. } => {
+                if self.pattern_depth >= MAX_PATTERN_DEPTH {
+                    return;
+                }
+                if let Some((memo_ops, fonts, images)) = &self.pattern_memo {
+                    if Arc::ptr_eq(memo_ops, ops) {
+                        self.distinct_font_ids.extend(fonts.iter().copied());
+                        self.distinct_image_hashes.extend(images.iter().copied());
+                        return;
+                    }
+                }
+                let mut nested = StatsVisitor {
+                    pattern_depth: self.pattern_depth + 1,
+                    ..StatsVisitor::default()
+                };
+                let mut fonts = HashSet::new();
+                let mut images = HashSet::new();
+                if decode_sub_ops(ops, &mut nested).is_ok() {
+                    fonts = nested.distinct_font_ids;
+                    images = nested.distinct_image_hashes;
+                }
+                self.distinct_font_ids.extend(fonts.iter().copied());
+                self.distinct_image_hashes.extend(images.iter().copied());
+                self.pattern_memo = Some((Arc::clone(ops), fonts, images));
+            }
         }
     }
 }
@@ -2903,6 +2949,228 @@ mod tests {
                 DecodedPathEl::Close,
             ]
         );
+    }
+
+    fn frame_with_ops(ops: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; HEADER_SIZE];
+        bytes[..4].copy_from_slice(&HEADER_MAGIC);
+        bytes[4..8].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+        bytes[8..12].copy_from_slice(&100u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&100u32.to_le_bytes());
+        bytes.extend_from_slice(ops);
+        bytes
+    }
+
+    fn push_fill_prefix(out: &mut Vec<u8>) {
+        out.push(TAG_FILL);
+        out.push(0);
+        out.push(TXFORM_IDENTITY);
+        out.push(0);
+    }
+
+    fn push_rect_path(out: &mut Vec<u8>, rect: [f32; 4]) {
+        out.push(PATH_PREC_RECT_F32);
+        for v in rect {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn push_linear_gradient(out: &mut Vec<u8>, stops: usize) {
+        out.push(PAINT_GRADIENT);
+        out.extend_from_slice(&[0u8; 5]);
+        for v in [0.0f32, 0.0, 10.0, 0.0] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&(stops as u16).to_le_bytes());
+        for i in 0..stops {
+            out.extend_from_slice(&(i as f32).to_le_bytes());
+            out.push(0);
+            for c in [1.0f32, 0.0, 0.0, 1.0] {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_gradient_paints_decode_without_a_scene_stop_cap() {
+        let mut ops = Vec::new();
+        for i in 0..65 {
+            push_fill_prefix(&mut ops);
+            if i == 0 {
+                push_linear_gradient(&mut ops, 1024);
+            } else {
+                ops.push(PAINT_SAME_AS_PREV);
+            }
+            push_rect_path(&mut ops, [0.0, 0.0, 10.0, 10.0]);
+        }
+        let framed = frame_with_ops(&ops);
+        decode(&framed, &mut StatsVisitor::default())
+            .expect("repeated gradient paints share one decoded payload");
+
+        let mut ops = Vec::new();
+        push_fill_prefix(&mut ops);
+        push_linear_gradient(&mut ops, 1025);
+        push_rect_path(&mut ops, [0.0, 0.0, 10.0, 10.0]);
+        let framed = frame_with_ops(&ops);
+        decode(&framed, &mut StatsVisitor::default())
+            .expect("single gradients use the full wire stop count");
+    }
+
+    #[test]
+    fn repeated_pattern_fills_share_decoded_ops() {
+        let sub_len = 64 * 1024;
+        let fills = 2000usize;
+        let mut ops = Vec::new();
+        let mut expected_hash = 0u64;
+        for i in 0..fills {
+            push_fill_prefix(&mut ops);
+            if i == 0 {
+                ops.push(PAINT_PATTERN);
+                for v in [0.0f32, 0.0, 8.0, 8.0] {
+                    ops.extend_from_slice(&v.to_le_bytes());
+                }
+                ops.extend_from_slice(&(sub_len as u32).to_le_bytes());
+                let start = ops.len();
+                ops.resize(start + sub_len, 0u8);
+                expected_hash = fx_hash_u64(&ops[start..start + sub_len]);
+            } else {
+                ops.push(PAINT_SAME_AS_PREV);
+            }
+            push_rect_path(&mut ops, [0.0, 0.0, 16.0, 16.0]);
+        }
+        let framed = frame_with_ops(&ops);
+
+        struct Capture {
+            first: Option<Arc<[u8]>>,
+            expected_hash: u64,
+            count: usize,
+            shared: bool,
+            hash_ok: bool,
+            tile_ok: bool,
+        }
+        impl SceneVisitor for Capture {
+            fn on_push_layer(
+                &mut self,
+                _: u8,
+                _: u8,
+                _: f32,
+                _: DecodedTransform,
+                _: &[DecodedPathEl],
+            ) {
+            }
+            fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {}
+            fn on_pop_layer(&mut self) {}
+            fn on_fill(
+                &mut self,
+                _: DecodedFillRule,
+                _: DecodedTransform,
+                _: Option<DecodedTransform>,
+                paint: DecodedPaint,
+                _: &[DecodedPathEl],
+            ) {
+                let DecodedPaint::Pattern {
+                    tile,
+                    ops,
+                    ops_hash,
+                } = paint
+                else {
+                    return;
+                };
+                self.count += 1;
+                self.tile_ok &= tile == [0.0, 0.0, 8.0, 8.0];
+                self.tile_ok &= ops.len() == 64 * 1024;
+                if let Some(first) = &self.first {
+                    self.shared &= Arc::ptr_eq(first, &ops);
+                    self.shared &= Arc::strong_count(&ops) <= 3;
+                } else {
+                    self.hash_ok = ops_hash == self.expected_hash;
+                    self.first = Some(ops);
+                }
+            }
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "Matches the KSC0 Stroke visitor payload."
+            )]
+            fn on_stroke(
+                &mut self,
+                _: f32,
+                _: f32,
+                _: DecodedCap,
+                _: DecodedJoin,
+                _: f32,
+                _: &[f32],
+                _: DecodedTransform,
+                _: Option<DecodedTransform>,
+                _: DecodedPaint,
+                _: &[DecodedPathEl],
+            ) {
+            }
+            fn on_glyph_run(
+                &mut self,
+                _: u32,
+                _: f32,
+                _: &[i16],
+                _: DecodedTransform,
+                _: DecodedPaint,
+                _: &[(u32, f32, f32)],
+            ) {
+            }
+        }
+        let mut cap = Capture {
+            first: None,
+            expected_hash,
+            count: 0,
+            shared: true,
+            hash_ok: false,
+            tile_ok: true,
+        };
+        decode(&framed, &mut cap).expect("decode");
+        assert_eq!(cap.count, fills);
+        assert!(cap.tile_ok);
+        assert!(cap.hash_ok, "pattern ops_hash must match fx_hash_u64");
+        assert!(cap.shared, "SAME_AS_PREV pattern fills must share one Arc");
+    }
+
+    #[test]
+    fn stats_visitor_merges_pattern_resources_without_counts() {
+        let mut sub_ops = Vec::new();
+        push_fill_prefix(&mut sub_ops);
+        sub_ops.push(PAINT_IMAGE);
+        sub_ops.extend_from_slice(&7u64.to_le_bytes());
+        push_rect_path(&mut sub_ops, [0.0, 0.0, 8.0, 8.0]);
+        sub_ops.push(TAG_GLYPH_RUN);
+        sub_ops.extend_from_slice(&5u32.to_le_bytes());
+        sub_ops.extend_from_slice(&12.0f32.to_le_bytes());
+        sub_ops.extend_from_slice(&0u16.to_le_bytes());
+        sub_ops.push(TXFORM_IDENTITY);
+        sub_ops.push(PAINT_SOLID);
+        sub_ops.extend_from_slice(&[255, 0, 0, 255]);
+        sub_ops.extend_from_slice(&1u32.to_le_bytes());
+        sub_ops.extend_from_slice(&36u32.to_le_bytes());
+        sub_ops.extend_from_slice(&0.0f32.to_le_bytes());
+        sub_ops.extend_from_slice(&0.0f32.to_le_bytes());
+
+        let mut ops = Vec::new();
+        push_fill_prefix(&mut ops);
+        ops.push(PAINT_PATTERN);
+        for v in [0.0f32, 0.0, 8.0, 8.0] {
+            ops.extend_from_slice(&v.to_le_bytes());
+        }
+        ops.extend_from_slice(&(sub_ops.len() as u32).to_le_bytes());
+        ops.extend_from_slice(&sub_ops);
+        push_rect_path(&mut ops, [0.0, 0.0, 16.0, 16.0]);
+        let framed = frame_with_ops(&ops);
+
+        let mut vis = StatsVisitor::default();
+        decode(&framed, &mut vis).expect("decode");
+        assert_eq!(
+            vis.fill, 1,
+            "nested fills must not merge into top-level counts"
+        );
+        assert_eq!(vis.glyph_run, 0);
+        assert_eq!(vis.image_paints, 0);
+        assert!(vis.distinct_image_hashes.contains(&7));
+        assert!(vis.distinct_font_ids.contains(&5));
     }
 
     fn extract_number(json: &str, key: &str) -> u64 {

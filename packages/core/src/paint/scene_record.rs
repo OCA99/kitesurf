@@ -224,6 +224,7 @@ pub struct RecordingScene {
     unbalanced: bool,
     opaque_bg_rects: smallvec::SmallVec<[(f64, f64); 4]>,
     pattern_depth: u8,
+    pattern_scratch: Vec<u8>,
     emit_text_runs: bool,
     extract_glyph_outlines: bool,
     emit_parts: bool,
@@ -275,6 +276,7 @@ impl RecordingScene {
             unbalanced: false,
             opaque_bg_rects: smallvec::SmallVec::new(),
             pattern_depth: 0,
+            pattern_scratch: Vec::new(),
             emit_text_runs: true,
             extract_glyph_outlines: true,
             emit_parts: true,
@@ -310,14 +312,6 @@ impl RecordingScene {
             self.render_top_y = scroll_y;
             self.render_h = h;
         }
-    }
-
-    /// The area that can show, in recording space: `paint_scene` scrolls the render region to
-    /// the origin, and a full-page capture's viewport is the page. Pattern fallbacks skip tiles
-    /// outside it; with no viewport set, they tile the shape's whole bounding box.
-    fn cull_rect(&self) -> Option<kurbo::Rect> {
-        (self.viewport_w > 0 && self.render_h > 0)
-            .then(|| kurbo::Rect::new(0.0, 0.0, self.viewport_w.into(), self.render_h.into()))
     }
 
     pub fn set_render_region(&mut self, render_top_y: u32, render_h: u32) {
@@ -374,10 +368,13 @@ impl RecordingScene {
             } else {
                 self.viewport_h as f64
             };
-            let opaque_bg = self
-                .opaque_bg_rects
-                .iter()
-                .any(|&(x1, y1)| x1 >= rw && y1 >= rh);
+            let opaque_bg = self.viewport_w > 0
+                && self.viewport_h > 0
+                && rh > 0.0
+                && self
+                    .opaque_bg_rects
+                    .iter()
+                    .any(|&(x1, y1)| x1 >= rw && y1 >= rh);
             let mut flags = 0u32;
             if self.non_source_over {
                 flags |= SCENE_FLAG_HAS_NON_SOURCE_OVER;
@@ -1175,9 +1172,13 @@ impl RecordingScene {
 
     fn w_pattern(&mut self, pattern: &anyrender::Pattern) {
         let tile = pattern.tile();
-        let saved_buf = std::mem::replace(&mut self.buf, Vec::with_capacity(256));
+        let saved_buf = std::mem::replace(&mut self.buf, std::mem::take(&mut self.pattern_scratch));
+        self.buf.clear();
         let saved_op_count = self.op_count;
         let saved_op_counts = self.op_counts;
+        let saved_glyph_run_count = self.glyph_run_count;
+        let saved_glyph_count = self.glyph_count;
+        let saved_dropped_paths = self.dropped_paths;
         let saved_depth = self.depth;
         let saved_max_depth = self.max_depth;
         let saved_last_transform = self.last_transform.take();
@@ -1194,6 +1195,9 @@ impl RecordingScene {
         let saved_pending_text_ranges = std::mem::take(&mut self.pending_text_ranges);
 
         self.op_count = 0;
+        self.glyph_run_count = 0;
+        self.glyph_count = 0;
+        self.dropped_paths = 0;
         self.depth = 0;
         self.has_filter = false;
         self.non_source_over = false;
@@ -1209,6 +1213,9 @@ impl RecordingScene {
         let sub_buf = std::mem::replace(&mut self.buf, saved_buf);
         self.op_count = saved_op_count;
         self.op_counts = saved_op_counts;
+        self.glyph_run_count = saved_glyph_run_count;
+        self.glyph_count = saved_glyph_count;
+        self.dropped_paths = saved_dropped_paths;
         self.depth = saved_depth;
         self.max_depth = saved_max_depth;
         self.last_transform = saved_last_transform;
@@ -1230,6 +1237,8 @@ impl RecordingScene {
         self.w_f32(tile.y1 as f32);
         self.w_u32(sub_buf.len() as u32);
         self.buf.extend_from_slice(&sub_buf);
+        self.pattern_scratch = sub_buf;
+        self.pattern_scratch.clear();
     }
 
     fn w_gradient(&mut self, g: &peniko::Gradient) {
@@ -1282,9 +1291,9 @@ impl RecordingScene {
         for v in &geom_floats[..geom_len] {
             self.w_f32(*v);
         }
-        let stop_count = g.stops.0.len().min(u16::MAX as usize) as u16;
+        let stop_count = u16::try_from(g.stops.0.len()).unwrap_or(u16::MAX);
         self.w_u16(stop_count);
-        for stop in g.stops.0.iter().take(stop_count as usize) {
+        for stop in g.stops.0.iter().take(usize::from(stop_count)) {
             self.w_f32(stop.offset);
             self.w_u8(stop.color.cs as u8);
             for c in &stop.color.components {
@@ -1686,20 +1695,8 @@ impl anyrender::PaintScene for RecordingScene {
         anti_aliasing: AntiAliasing,
     ) {
         let paint_ref: PaintRef<'p> = brush.into();
-        if let Paint::Pattern(pattern) = paint_ref {
-            if self.pattern_depth >= MAX_PATTERN_DEPTH {
-                let cull_rect = self.cull_rect();
-                anyrender::stroke_pattern_tiles(
-                    self,
-                    pattern,
-                    style,
-                    transform,
-                    brush_transform,
-                    shape,
-                    cull_rect,
-                );
-                return;
-            }
+        if matches!(paint_ref, Paint::Pattern(_)) && self.pattern_depth >= MAX_PATTERN_DEPTH {
+            return;
         }
         if !anti_aliasing.is_enabled() {
             self.tag_untracked(TAG_ALIASED);
@@ -1746,20 +1743,8 @@ impl anyrender::PaintScene for RecordingScene {
         anti_aliasing: AntiAliasing,
     ) {
         let paint_ref: PaintRef<'p> = brush.into();
-        if let Paint::Pattern(pattern) = paint_ref {
-            if self.pattern_depth >= MAX_PATTERN_DEPTH {
-                let cull_rect = self.cull_rect();
-                anyrender::fill_pattern_tiles(
-                    self,
-                    pattern,
-                    style,
-                    transform,
-                    brush_transform,
-                    shape,
-                    cull_rect,
-                );
-                return;
-            }
+        if matches!(paint_ref, Paint::Pattern(_)) && self.pattern_depth >= MAX_PATTERN_DEPTH {
+            return;
         }
         if !anti_aliasing.is_enabled() {
             self.tag_untracked(TAG_ALIASED);
@@ -1814,23 +1799,7 @@ impl anyrender::PaintScene for RecordingScene {
         _anti_aliasing: AntiAliasing,
     ) {
         let paint_ref: PaintRef<'p> = brush.into();
-        if let Paint::Pattern(pattern) = paint_ref {
-            let cull_rect = self.cull_rect();
-            anyrender::draw_glyphs_pattern_tiles(
-                self,
-                pattern,
-                font,
-                font_size,
-                pixel_snap,
-                normalized_coords,
-                embolden,
-                style,
-                brush_alpha,
-                transform,
-                glyph_transform,
-                glyphs,
-                cull_rect,
-            );
+        if matches!(paint_ref, Paint::Pattern(_)) && self.pattern_depth >= MAX_PATTERN_DEPTH {
             return;
         }
         let font_id = self.record_font(font, normalized_coords);
@@ -2049,16 +2018,33 @@ fn els_as_axis_aligned_rect(els: &[(u8, [f32; 6])]) -> Option<(f32, f32, f32, f3
         return None;
     }
     for i in 0..4 {
-        let a = corners[i];
-        let b = corners[(i + 1) & 3];
-        if (a.0 == b.0) == (a.1 == b.1) {
-            return None;
+        for j in (i + 1)..4 {
+            if corners[i] == corners[j] {
+                return None;
+            }
         }
     }
-    let min_x = corners[0].0.min(corners[2].0);
-    let max_x = corners[0].0.max(corners[2].0);
-    let min_y = corners[0].1.min(corners[2].1);
-    let max_y = corners[0].1.max(corners[2].1);
+    let mut prev_horizontal = None;
+    for i in 0..4 {
+        let a = corners[i];
+        let b = corners[(i + 1) & 3];
+        let horizontal = a.1 == b.1;
+        let vertical = a.0 == b.0;
+        if horizontal == vertical || prev_horizontal == Some(horizontal) {
+            return None;
+        }
+        prev_horizontal = Some(horizontal);
+    }
+    let mut min_x = corners[0].0;
+    let mut max_x = corners[0].0;
+    let mut min_y = corners[0].1;
+    let mut max_y = corners[0].1;
+    for &(x, y) in &corners[1..] {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
     Some((min_x, min_y, max_x, max_y))
 }
 
@@ -2475,6 +2461,205 @@ mod tests {
             GlyphSeen::mark(seen.bits_for(font), 43);
         }
         assert_eq!(seen.fonts.len(), MAX_CACHED_FONTS);
+    }
+
+    #[test]
+    fn axis_aligned_rect_fold_rejects_retraced_paths() {
+        let els = |pts: &[(f32, f32)]| -> Vec<(u8, [f32; 6])> {
+            let mut out = vec![(PATH_MOVE, [pts[0].0, pts[0].1, 0., 0., 0., 0.])];
+            for &(x, y) in &pts[1..] {
+                out.push((PATH_LINE, [x, y, 0., 0., 0., 0.]));
+            }
+            out.push((PATH_CLOSE, [0.; 6]));
+            out
+        };
+        let valid = els(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+        assert_eq!(
+            els_as_axis_aligned_rect(&valid),
+            Some((0.0, 0.0, 10.0, 10.0))
+        );
+        let retraced = els(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (10.0, 0.0)]);
+        assert_eq!(
+            els_as_axis_aligned_rect(&retraced),
+            None,
+            "a zero-area retraced path must not fold into a full rect"
+        );
+    }
+
+    #[test]
+    fn pattern_sub_scene_counts_do_not_leak_to_the_parent() {
+        let font = peniko::FontData::new(
+            Blob::from(include_bytes!("../../../engine/public/fonts/NotoSans.ttf").to_vec()),
+            0,
+        );
+        let mut tile_scene = anyrender::recording::Scene::new();
+        tile_scene.draw_glyphs(
+            &font,
+            16.0,
+            true,
+            &[],
+            Vec2::ZERO,
+            PenikoFill::NonZero,
+            Color::BLACK,
+            1.0,
+            Affine::IDENTITY,
+            None,
+            [AnyGlyph {
+                id: 36,
+                x: 0.0,
+                y: 12.0,
+            }]
+            .into_iter(),
+            AntiAliasing::Enabled,
+        );
+        tile_scene.fill(
+            PenikoFill::NonZero,
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &kurbo::BezPath::new(),
+            AntiAliasing::Enabled,
+        );
+        let pattern = anyrender::Pattern::new(tile_scene, Rect::new(0.0, 0.0, 16.0, 16.0));
+        let mut scene = RecordingScene::new();
+        scene.set_viewport(64, 64, 0, 0);
+        for x in [0.0, 32.0] {
+            scene.fill(
+                PenikoFill::NonZero,
+                Affine::IDENTITY,
+                anyrender::PaintRef::Pattern(&pattern),
+                None,
+                &Rect::new(x, 0.0, x + 32.0, 32.0),
+                AntiAliasing::Enabled,
+            );
+        }
+        assert_eq!(scene.op_count(), 2);
+        assert_eq!(scene.glyph_run_count(), 0);
+        assert_eq!(scene.glyph_count(), 0);
+        assert_eq!(scene.dropped_paths, 0);
+    }
+
+    #[test]
+    fn zero_size_viewport_is_not_opaque() {
+        let mut zero = RecordingScene::new();
+        zero.set_viewport(0, 0, 0, 0);
+        zero.fill(
+            PenikoFill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(0, 0, 0, 255),
+            None,
+            &Rect::new(0.0, 0.0, 0.0, 0.0),
+            AntiAliasing::Enabled,
+        );
+        let framed = zero.finish_framed();
+        let header = crate::paint::scene_decode::parse_header(&framed).expect("header");
+        let flags = crate::paint::scene_decode::peek_scene_meta(&framed, &header).expect("meta");
+        assert_eq!(
+            flags & SCENE_FLAG_OPAQUE_BG,
+            0,
+            "a zero-size viewport must not be marked opaque"
+        );
+
+        let mut normal = RecordingScene::new();
+        normal.set_viewport(10, 10, 0, 0);
+        normal.fill(
+            PenikoFill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(0, 0, 0, 255),
+            None,
+            &Rect::new(0.0, 0.0, 10.0, 10.0),
+            AntiAliasing::Enabled,
+        );
+        let framed = normal.finish_framed();
+        let header = crate::paint::scene_decode::parse_header(&framed).expect("header");
+        let flags = crate::paint::scene_decode::peek_scene_meta(&framed, &header).expect("meta");
+        assert_ne!(flags & SCENE_FLAG_OPAQUE_BG, 0);
+    }
+
+    #[test]
+    fn nested_pattern_glyph_runs_stay_bounded() {
+        let font = peniko::FontData::new(
+            Blob::from(include_bytes!("../../../engine/public/fonts/NotoSans.ttf").to_vec()),
+            0,
+        );
+        let mut pattern: Option<anyrender::Pattern> = None;
+        for _ in 0..(MAX_PATTERN_DEPTH + 2) {
+            let mut tile_scene = anyrender::recording::Scene::new();
+            let glyph = [AnyGlyph {
+                id: 36,
+                x: 32.0,
+                y: 48.0,
+            }];
+            match &pattern {
+                Some(p) => tile_scene.draw_glyphs(
+                    &font,
+                    16.0,
+                    true,
+                    &[],
+                    Vec2::ZERO,
+                    PenikoFill::NonZero,
+                    anyrender::PaintRef::Pattern(p),
+                    1.0,
+                    Affine::IDENTITY,
+                    None,
+                    glyph.into_iter(),
+                    AntiAliasing::Enabled,
+                ),
+                None => tile_scene.draw_glyphs(
+                    &font,
+                    16.0,
+                    true,
+                    &[],
+                    Vec2::ZERO,
+                    PenikoFill::NonZero,
+                    Color::BLACK,
+                    1.0,
+                    Affine::IDENTITY,
+                    None,
+                    glyph.into_iter(),
+                    AntiAliasing::Enabled,
+                ),
+            }
+            pattern = Some(anyrender::Pattern::new(
+                tile_scene,
+                Rect::new(0.0, 0.0, 64.0, 64.0),
+            ));
+        }
+        let pattern = pattern.expect("pattern");
+        let mut rec = RecordingScene::new();
+        rec.set_viewport(64, 64, 0, 0);
+        rec.draw_glyphs(
+            &font,
+            16.0,
+            true,
+            &[],
+            Vec2::ZERO,
+            PenikoFill::NonZero,
+            &pattern,
+            1.0,
+            Affine::IDENTITY,
+            None,
+            [AnyGlyph {
+                id: 36,
+                x: 32.0,
+                y: 48.0,
+            }]
+            .into_iter(),
+            AntiAliasing::Enabled,
+        );
+        assert!(
+            matches!(
+                rec.op_stream().first().copied(),
+                Some(TAG_GLYPH_RUN | TAG_GLYPH_RUN_COMPACT)
+            ),
+            "a top-level pattern glyph run must encode as a glyph run, not expand tiles"
+        );
+        let op_count = rec.op_count();
+        let _ = rec.finish_framed();
+        assert!(
+            op_count < 500,
+            "nested pattern glyph runs expanded to {op_count} ops"
+        );
     }
 
     #[test]
