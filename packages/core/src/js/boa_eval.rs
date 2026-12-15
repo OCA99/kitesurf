@@ -30,7 +30,7 @@ use boa_engine::{
 };
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
-use js_sys::{Date, Promise, Reflect};
+use js_sys::{js_str, Date, Promise, Reflect};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -124,8 +124,8 @@ struct KsModuleLoader {
 #[inline(never)]
 fn page_base_url() -> Option<String> {
     let global = js_sys::global();
-    let loc = Reflect::get(&global, &JsValue::from_str("location")).ok()?;
-    Reflect::get(&loc, &JsValue::from_str("href"))
+    let loc = Reflect::get(&global, js_str!("location").as_ref()).ok()?;
+    Reflect::get(&loc, js_str!("href").as_ref())
         .ok()?
         .as_string()
 }
@@ -134,7 +134,7 @@ fn page_base_url() -> Option<String> {
 #[inline(never)]
 fn resolve_with_import_map(specifier: &str, base: &str) -> Result<Option<String>, String> {
     let global = js_sys::global();
-    let Ok(hook) = Reflect::get(&global, &JsValue::from_str("__ks_resolve_import_map")) else {
+    let Ok(hook) = Reflect::get(&global, js_str!("__ks_resolve_import_map").as_ref()) else {
         return Ok(None);
     };
     let Ok(hook) = hook.dyn_into::<js_sys::Function>() else {
@@ -211,7 +211,9 @@ fn gated_module_promise(
     referrer: Option<&str>,
     module_type: Option<&str>,
 ) -> Option<Result<Promise, String>> {
-    let hook: js_sys::Function = get("fetchModuleSource")?.dyn_into().ok()?;
+    let hook: js_sys::Function = get(js_str!("fetchModuleSource").as_ref())?
+        .dyn_into()
+        .ok()?;
     let referrer = referrer.map_or(JsValue::UNDEFINED, JsValue::from_str);
     let module_type = module_type.map_or(JsValue::UNDEFINED, JsValue::from_str);
     let promise = hook
@@ -260,7 +262,7 @@ fn bad_module_body_error(url: &str) -> String {
 #[inline(never)]
 fn start_global_fetch(url: &str) -> Result<Promise, String> {
     let global = js_sys::global();
-    let fetch_fn: js_sys::Function = Reflect::get(&global, &JsValue::from_str("fetch"))
+    let fetch_fn: js_sys::Function = Reflect::get(&global, js_str!("fetch").as_ref())
         .map_err(|_| "no global fetch".to_string())?
         .dyn_into()
         .map_err(|_| "fetch is not a function".to_string())?;
@@ -277,7 +279,7 @@ fn fetch_rejected_error(url: &str, error: &JsValue) -> String {
 
 #[inline(never)]
 fn check_fetch_status(resp: &JsValue, url: &str) -> Result<(), String> {
-    let status = Reflect::get(resp, &JsValue::from_str("status"))
+    let status = Reflect::get(resp, js_str!("status").as_ref())
         .ok()
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0) as u32;
@@ -289,7 +291,7 @@ fn check_fetch_status(resp: &JsValue, url: &str) -> Result<(), String> {
 
 #[inline(never)]
 fn start_response_text(resp: &JsValue) -> Result<Promise, String> {
-    let text_fn: js_sys::Function = Reflect::get(resp, &JsValue::from_str("text"))
+    let text_fn: js_sys::Function = Reflect::get(resp, js_str!("text").as_ref())
         .map_err(|_| "response has no text()".to_string())?
         .dyn_into()
         .map_err(|_| "text is not a function".to_string())?;
@@ -344,7 +346,7 @@ fn text_to_module(text: &JsValue) -> Result<LoadedModule, String> {
 
 #[inline(never)]
 fn native_import_promise(url: &str, module_type: Option<&str>) -> Option<Promise> {
-    let f: js_sys::Function = get("nativeImport")?.dyn_into().ok()?;
+    let f: js_sys::Function = get(js_str!("nativeImport").as_ref())?.dyn_into().ok()?;
     let module_type = module_type.map_or(JsValue::UNDEFINED, JsValue::from_str);
     let promise = f
         .call2(&JsValue::UNDEFINED, &JsValue::from_str(url), &module_type)
@@ -591,7 +593,7 @@ impl ModuleLoader for KsModuleLoader {
 
 fn resolve_import_meta(specifier: &str, referrer: &str) -> Result<String, String> {
     let global = js_sys::global();
-    let resolver = Reflect::get(&global, &JsValue::from_str("__ks_resolve_import_map"))
+    let resolver = Reflect::get(&global, js_str!("__ks_resolve_import_map").as_ref())
         .ok()
         .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
         .ok_or_else(|| "import.meta.resolve is unavailable".to_string())?;
@@ -603,7 +605,7 @@ fn resolve_import_meta(specifier: &str, referrer: &str) -> Result<String, String
         Ok(resolved) => resolved
             .as_string()
             .ok_or_else(|| "import.meta.resolve returned a non-string".to_string()),
-        Err(err) => Err(Reflect::get(&err, &JsValue::from_str("message"))
+        Err(err) => Err(Reflect::get(&err, js_str!("message").as_ref())
             .ok()
             .and_then(|m| m.as_string())
             .unwrap_or_else(|| format!("Failed to resolve module specifier \"{specifier}\""))),
@@ -1443,11 +1445,7 @@ fn new_v8_error(name: &str, message: &str) -> Option<JsValue> {
 // "Name: message" line. Without them V8 would show the bridge call site instead.
 fn set_v8_error_stack(error: &JsValue, stack: Option<&str>) {
     if let Some(stack) = stack.filter(|stack| !stack.is_empty()) {
-        let _ = Reflect::set(
-            error,
-            &JsValue::from_str("stack"),
-            &JsValue::from_str(stack),
-        );
+        let _ = Reflect::set(error, js_str!("stack").as_ref(), &JsValue::from_str(stack));
     }
 }
 
@@ -1576,7 +1574,7 @@ pub fn ks_eval(src: String, await_promise: bool) -> Promise {
 fn v8_timeout_promise(ms: i32) -> Promise {
     Promise::new(&mut |resolve, _reject| {
         let global = js_sys::global();
-        if let Ok(st) = Reflect::get(&global, &JsValue::from_str("setTimeout")) {
+        if let Ok(st) = Reflect::get(&global, js_str!("setTimeout").as_ref()) {
             if let Ok(f) = st.dyn_into::<js_sys::Function>() {
                 let _ = f.call2(&global, &resolve, &JsValue::from_f64(f64::from(ms)));
             }
@@ -1596,7 +1594,9 @@ async fn yield_to_v8_microtasks() {
 
 #[inline(never)]
 fn pump_due_page_timers(deadline: f64) -> bool {
-    let Some(Ok(hook)) = get("pumpDueTimers").map(|v| v.dyn_into::<js_sys::Function>()) else {
+    let Some(Ok(hook)) =
+        get(js_str!("pumpDueTimers").as_ref()).map(|v| v.dyn_into::<js_sys::Function>())
+    else {
         return false;
     };
     hook.call1(&JsValue::UNDEFINED, &JsValue::from_f64(deadline))
@@ -1609,7 +1609,7 @@ const AWAITED_YIELD_MAX_MS: f64 = 16.0;
 
 #[inline(never)]
 fn awaited_yield_ms() -> i32 {
-    let delay = get("nextTimerDelay")
+    let delay = get(js_str!("nextTimerDelay").as_ref())
         .and_then(|hook| hook.dyn_into::<js_sys::Function>().ok())
         .and_then(|hook| hook.call0(&JsValue::UNDEFINED).ok())
         .and_then(|value| value.as_f64())

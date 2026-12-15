@@ -729,7 +729,9 @@ fn now_for_animations() -> f64 {
         // message and page-script mirrors the max into ksInternals.clockFloorMs. Take whichever
         // clock is further along.
         let mut now_ms = js_sys::Date::now();
-        if let Some(floor) = js::internals::get("clockFloorMs").and_then(|v| v.as_f64()) {
+        if let Some(floor) =
+            js::internals::get(js_sys::js_str!("clockFloorMs").as_ref()).and_then(|v| v.as_f64())
+        {
             if floor > now_ms {
                 now_ms = floor;
             }

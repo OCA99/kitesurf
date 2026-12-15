@@ -7,7 +7,6 @@
 //! the parent engine isolate, where every lookup returns `None` and callers fall back.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use wasm_bindgen::JsValue;
 
@@ -15,8 +14,6 @@ thread_local! {
     // The record is a non-configurable global, so the first hit stays valid for the isolate's
     // lifetime. A miss is not cached: the parent never publishes one, and a lookup is cheap.
     static RECORD: RefCell<Option<JsValue>> = const { RefCell::new(None) };
-    // Field names as V8 strings, decoded once per isolate.
-    static KEYS: RefCell<HashMap<&'static str, JsValue>> = RefCell::new(HashMap::new());
 }
 
 fn record() -> Option<JsValue> {
@@ -33,15 +30,9 @@ fn record() -> Option<JsValue> {
 
 /// One field of the record, or `None` when it is unset. Read on every call, not cached: the
 /// record's fields stay writable, and boa-ctx-reentry stubs `wrapBoaFunction`.
-pub(crate) fn get(name: &'static str) -> Option<JsValue> {
+pub(crate) fn get(key: &JsValue) -> Option<JsValue> {
     let record = record()?;
-    let key = KEYS.with(|keys| {
-        keys.borrow_mut()
-            .entry(name)
-            .or_insert_with(|| JsValue::from_str(name))
-            .clone()
-    });
-    js_sys::Reflect::get(&record, &key)
+    js_sys::Reflect::get(&record, key)
         .ok()
         .filter(|value| !value.is_undefined())
 }
