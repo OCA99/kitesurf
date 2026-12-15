@@ -158,8 +158,8 @@ impl Omni {
     }
 
     #[wasm_bindgen(js_name = "currentUrl")]
-    pub fn current_url(&self) -> String {
-        self.url.clone()
+    pub fn current_url(&self) -> &str {
+        &self.url
     }
 
     #[wasm_bindgen(js_name = "canBack")]
@@ -365,11 +365,8 @@ impl Omni {
     }
 
     #[wasm_bindgen(js_name = "editText")]
-    pub fn edit_text(&self) -> String {
-        self.editing
-            .as_ref()
-            .map(|i| i.value().to_string())
-            .unwrap_or_default()
+    pub fn edit_text(&self) -> &str {
+        self.editing.as_ref().map_or("", |i| i.value())
     }
 
     #[wasm_bindgen(js_name = "editCursor")]
@@ -470,8 +467,8 @@ pub struct PressOutcome {
 #[wasm_bindgen]
 impl PressOutcome {
     #[wasm_bindgen(getter)]
-    pub fn hit(&self) -> String {
-        self.hit.clone()
+    pub fn hit(&self) -> &str {
+        &self.hit
     }
 
     #[wasm_bindgen(getter)]

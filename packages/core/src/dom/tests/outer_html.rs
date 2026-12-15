@@ -152,7 +152,7 @@ fn drain(mut bytes: OuterHtmlBytes, max: usize) -> String {
             break;
         }
         assert!(chunk.len() <= max);
-        out.extend_from_slice(&chunk);
+        out.extend_from_slice(chunk);
     }
     assert_eq!(out.len(), bytes.byte_length());
     assert!(bytes.next_chunk(max).is_empty());
@@ -204,7 +204,7 @@ fn drain_stream(
             break;
         }
         assert!(chunk.len() <= max);
-        out.extend_from_slice(&chunk);
+        out.extend_from_slice(chunk);
     }
     assert!(stream.next_chunk(dom, max).is_empty());
     (out, stream.byte_length())

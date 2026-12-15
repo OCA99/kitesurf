@@ -306,8 +306,8 @@ impl PickResult {
         self.redraw
     }
     #[wasm_bindgen(getter)]
-    pub fn chosen(&self) -> String {
-        self.chosen.clone()
+    pub fn chosen(&self) -> &str {
+        &self.chosen
     }
 }
 
@@ -349,8 +349,8 @@ impl JsModePicker {
     }
 
     #[wasm_bindgen(js_name = "currentSlug")]
-    pub fn current_slug(&self) -> String {
-        self.inner.current().slug().to_string()
+    pub fn current_slug(&self) -> &str {
+        self.inner.current().slug()
     }
 
     #[wasm_bindgen(js_name = "setCurrent")]

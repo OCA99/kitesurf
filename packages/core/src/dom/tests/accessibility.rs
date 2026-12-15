@@ -30,13 +30,13 @@ fn drain_chunks(max: usize, mut next: impl FnMut() -> Vec<u8>) -> Vec<u8> {
 }
 
 fn drain_bytes(mut bytes: OuterHtmlBytes, max: usize) -> Vec<u8> {
-    drain_chunks(max, || bytes.next_chunk(max))
+    drain_chunks(max, || bytes.next_chunk(max).to_vec())
 }
 
 fn drain_start(mut start: AxStart, dom: &DomHandle, max: usize) -> Vec<u8> {
     assert_eq!(start.budget_error(), None);
     if let Some(mut stream) = start.take_stream() {
-        let output = drain_chunks(max, || stream.next_chunk(dom, max));
+        let output = drain_chunks(max, || stream.next_chunk(dom, max).to_vec());
         assert_eq!(output.len(), stream.byte_length());
         assert!(stream.next_chunk(dom, max).is_empty());
         output
@@ -655,7 +655,7 @@ fn accessibility_stream_ends_short_after_removal_or_same_length_text_change() {
         let request = ax_request("full");
         let mut start = start_accessibility_with_budget(&dom, &request, usize::MAX).unwrap();
         let mut stream = start.take_stream().expect("full replies stream");
-        let first = stream.next_chunk(&dom, 1);
+        let first = stream.next_chunk(&dom, 1).to_vec();
         assert_eq!(first.len(), 1);
 
         let tail = node_id(&dom, "#tail");
@@ -672,7 +672,7 @@ fn accessibility_stream_ends_short_after_removal_or_same_length_text_change() {
             if chunk.is_empty() {
                 break;
             }
-            output.extend_from_slice(&chunk);
+            output.extend_from_slice(chunk);
         }
         assert!(output.len() < stream.byte_length());
         assert!(stream.next_chunk(&dom, 7).is_empty());
@@ -688,7 +688,7 @@ fn accessibility_stream_keeps_high_fanout_node_output_within_chunk_size() {
     let expected = build_json(&dom, &request).unwrap();
     let mut start = start_accessibility_with_budget(&dom, &request, usize::MAX).unwrap();
     let mut stream = start.take_stream().expect("full replies stream");
-    let output = drain_chunks(7, || stream.next_chunk(&dom, 7));
+    let output = drain_chunks(7, || stream.next_chunk(&dom, 7).to_vec());
     assert_eq!(stream.byte_length(), expected.len());
     assert_eq!(String::from_utf8(output).unwrap(), expected);
 }
@@ -704,7 +704,7 @@ fn accessibility_stream_serializes_large_name_once() {
     let expected_node_count = expected_nodes["nodes"].as_array().unwrap().len();
     let mut start = start_accessibility_with_budget(&dom, &request, usize::MAX).unwrap();
     let mut stream = start.take_stream().expect("full replies stream");
-    let output = drain_chunks(4096, || stream.next_chunk(&dom, 4096));
+    let output = drain_chunks(4096, || stream.next_chunk(&dom, 4096).to_vec());
     assert_eq!(output, expected.as_bytes());
     assert_eq!(stream.serialized_nodes(), expected_node_count);
 }

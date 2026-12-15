@@ -856,11 +856,13 @@ impl AxJsonStream {
     }
 
     #[wasm_bindgen(js_name = "nextChunk")]
-    pub fn next_chunk(&mut self, dom: &DomHandle, max: usize) -> Vec<u8> {
+    pub fn next_chunk(&mut self, dom: &DomHandle, max: usize) -> &[u8] {
         let remaining = self.remaining();
         if remaining == 0 || self.torn {
-            return Vec::new();
+            self.sink.clear();
+            return &[];
         }
+        self.sink.compact();
         let want = max.max(1).min(remaining);
         let last = want == remaining;
         if !self.fill(dom, want, last) {
@@ -874,12 +876,8 @@ impl AxJsonStream {
         if count == 0 {
             return self.tear();
         }
-        let chunk = self.sink.take(count);
         self.emitted += count;
-        if self.emitted == self.byte_length {
-            self.sink.clear();
-        }
-        chunk
+        self.sink.take(count)
     }
 }
 
@@ -917,12 +915,12 @@ impl AxJsonStream {
             && self.sink.hasher.finish() == self.expected_hash
     }
 
-    fn tear(&mut self) -> Vec<u8> {
+    fn tear(&mut self) -> &'static [u8] {
         self.torn = true;
         self.traversal.stack.clear();
         self.sink.clear();
         self.index = AxIndex::default();
-        Vec::new()
+        &[]
     }
 }
 
@@ -980,14 +978,19 @@ impl AxStreamSink {
         self.pending.len() - self.taken
     }
 
-    fn take(&mut self, count: usize) -> Vec<u8> {
-        let chunk = self.pending[self.taken..self.taken + count].to_vec();
-        self.taken += count;
+    /// Drops what earlier pulls returned, once it is at least half of `pending`. JS has copied
+    /// those bytes by the next pull.
+    fn compact(&mut self) {
         if self.taken * 2 >= self.pending.len() {
             self.pending.drain(..self.taken);
             self.taken = 0;
         }
-        chunk
+    }
+
+    fn take(&mut self, count: usize) -> &[u8] {
+        let start = self.taken;
+        self.taken += count;
+        &self.pending[start..self.taken]
     }
 
     fn clear(&mut self) {

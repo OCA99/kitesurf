@@ -1610,10 +1610,10 @@ impl DomHandle {
     }
 
     #[wasm_bindgen(js_name = "layoutMode")]
-    pub fn layout_mode_str(&self) -> String {
+    pub fn layout_mode_str(&self) -> &str {
         match self.layout_mode.get() {
-            LayoutMode::Full => "full".to_string(),
-            LayoutMode::Off => "off".to_string(),
+            LayoutMode::Full => "full",
+            LayoutMode::Off => "off",
         }
     }
 

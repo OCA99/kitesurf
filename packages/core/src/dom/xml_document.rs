@@ -78,8 +78,8 @@ impl XmlDocument {
 
     /// The name of the encoding the body was decoded with.
     #[wasm_bindgen(getter)]
-    pub fn encoding(&self) -> String {
-        self.encoding.name().to_string()
+    pub fn encoding(&self) -> &str {
+        self.encoding.name()
     }
 
     #[wasm_bindgen(getter, js_name = "doctypeName")]
@@ -88,19 +88,13 @@ impl XmlDocument {
     }
 
     #[wasm_bindgen(getter, js_name = "doctypePublicId")]
-    pub fn doctype_public_id(&self) -> String {
-        self.doctype
-            .as_ref()
-            .map(|d| d.public_id.clone())
-            .unwrap_or_default()
+    pub fn doctype_public_id(&self) -> &str {
+        self.doctype.as_ref().map_or("", |d| &d.public_id)
     }
 
     #[wasm_bindgen(getter, js_name = "doctypeSystemId")]
-    pub fn doctype_system_id(&self) -> String {
-        self.doctype
-            .as_ref()
-            .map(|d| d.system_id.clone())
-            .unwrap_or_default()
+    pub fn doctype_system_id(&self) -> &str {
+        self.doctype.as_ref().map_or("", |d| &d.system_id)
     }
 
     /// The document, consuming this result.

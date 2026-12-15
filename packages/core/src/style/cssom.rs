@@ -1230,9 +1230,9 @@ impl RuleStyleDeclarationStore {
         panic::catch_unwind(panic::AssertUnwindSafe(|| self.names.len() as u32)).unwrap_or(0)
     }
 
-    pub fn item(&self, index: u32) -> String {
+    pub fn item(&self, index: u32) -> &str {
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            self.names.get(index as usize).cloned().unwrap_or_default()
+            self.names.get(index as usize).map_or("", String::as_str)
         }))
         .unwrap_or_default()
     }

@@ -690,7 +690,8 @@ fn escape_text_content<S: HtmlSink>(s: &str, out: &mut S) {
     }
 }
 
-/// Serialized bytes that JS copies out in bounded chunks. The buffer is freed once read.
+/// Serialized bytes that JS copies out in bounded chunks. The buffer is freed on the call after
+/// the last chunk, once JS has copied that chunk.
 #[wasm_bindgen]
 pub struct OuterHtmlBytes {
     bytes: Vec<u8>,
@@ -718,22 +719,21 @@ impl OuterHtmlBytes {
 
     /// Up to `max` (at least 1) further bytes; empty once everything has been read.
     #[wasm_bindgen(js_name = "nextChunk")]
-    pub fn next_chunk(&mut self, max: usize) -> Vec<u8> {
+    pub fn next_chunk(&mut self, max: usize) -> &[u8] {
         self.next_chunk_inner(max)
     }
 }
 
 impl OuterHtmlBytes {
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    fn next_chunk_inner(&mut self, max: usize) -> Vec<u8> {
-        let end = self.bytes.len().min(self.read.saturating_add(max.max(1)));
-        let chunk = self.bytes[self.read..end].to_vec();
-        self.read = end;
+    fn next_chunk_inner(&mut self, max: usize) -> &[u8] {
         if self.read == self.bytes.len() {
             self.bytes = Vec::new();
             self.read = 0;
         }
-        chunk
+        let start = self.read;
+        self.read = self.bytes.len().min(start.saturating_add(max.max(1)));
+        &self.bytes[start..self.read]
     }
 }
 
@@ -886,14 +886,19 @@ impl StreamSink {
         self.pending.len() - self.taken
     }
 
-    fn take(&mut self, n: usize) -> Vec<u8> {
-        let chunk = self.pending[self.taken..self.taken + n].to_vec();
-        self.taken += n;
+    /// Drops what earlier pulls returned, once it is at least half of `pending`. JS has copied
+    /// those bytes by the next pull.
+    fn compact(&mut self) {
         if self.taken * 2 >= self.pending.len() {
             self.pending.drain(..self.taken);
             self.taken = 0;
         }
-        chunk
+    }
+
+    fn take(&mut self, n: usize) -> &[u8] {
+        let start = self.taken;
+        self.taken += n;
+        &self.pending[start..self.taken]
     }
 
     fn clear(&mut self) {
@@ -980,18 +985,20 @@ impl OuterHtmlStream {
     /// were returned. If the tree changed since the first pass, the last chunk is withheld, so
     /// a torn stream always ends short of `byteLength`.
     #[wasm_bindgen(js_name = "nextChunk")]
-    pub fn next_chunk(&mut self, dom: &DomHandle, max: usize) -> Vec<u8> {
+    pub fn next_chunk(&mut self, dom: &DomHandle, max: usize) -> &[u8] {
         self.next_chunk_inner(dom, max)
     }
 }
 
 impl OuterHtmlStream {
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    fn next_chunk_inner(&mut self, dom: &DomHandle, max: usize) -> Vec<u8> {
+    fn next_chunk_inner(&mut self, dom: &DomHandle, max: usize) -> &[u8] {
         let remaining = self.len - self.emitted;
         if remaining == 0 || self.torn {
-            return Vec::new();
+            self.sink.clear();
+            return &[];
         }
+        self.sink.compact();
         let want = max.max(1).min(remaining);
         let Ok(doc) = dom.doc.try_borrow() else {
             return self.tear();
@@ -1008,12 +1015,8 @@ impl OuterHtmlStream {
         if self.torn || n == 0 || (last && !self.ends_consistently(n)) {
             return self.tear();
         }
-        let chunk = self.sink.take(n);
         self.emitted += n;
-        if self.emitted == self.len {
-            self.sink.clear();
-        }
-        chunk
+        self.sink.take(n)
     }
 }
 
@@ -1027,11 +1030,11 @@ impl OuterHtmlStream {
             && std::hash::Hasher::finish(&self.sink.hasher) == self.expected_hash
     }
 
-    fn tear(&mut self) -> Vec<u8> {
+    fn tear(&mut self) -> &'static [u8] {
         self.torn = true;
         self.stack = Vec::new();
         self.sink.clear();
-        Vec::new()
+        &[]
     }
 }
 
@@ -1134,8 +1137,8 @@ impl DomHandle {
     }
 
     #[wasm_bindgen(js_name = "baseURL")]
-    pub fn base_url(&self) -> String {
-        self.base_url.clone()
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     /// Update the document URL; its fragment decides which element `:target` matches. Returns
