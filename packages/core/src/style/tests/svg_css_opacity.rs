@@ -5,7 +5,6 @@
 #![cfg(test)]
 
 use crate::DomHandle;
-use blitz_dom::node::{ImageData, SpecialElementData};
 
 fn svg_tree(html: &str) -> usvg::Tree {
     let dom = DomHandle::new(html, "https://example.com/");
@@ -14,15 +13,11 @@ fn svg_tree(html: &str) -> usvg::Tree {
     let id = dom.query_selector("svg").unwrap_or(-1);
     assert!(id > 0, "svg must match");
     let doc = dom.doc.borrow();
-    let node = doc.get_node(crate::blitz_node_id(id as u32)).expect("node");
-    let elem = node.element_data().expect("element");
-    let tree = match elem.special_data() {
-        SpecialElementData::Image(data) => match &**data {
-            ImageData::Svg(svg) => (*svg.tree).clone(),
-            _ => panic!("expected svg image data"),
-        },
-        _ => panic!("no image data on svg"),
-    };
+    let tree = (*doc
+        .resolve_svg_image_data(crate::blitz_node_id(id as u32))
+        .expect("expected svg image data")
+        .tree)
+        .clone();
     drop(doc);
     tree
 }

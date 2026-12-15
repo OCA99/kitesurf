@@ -259,15 +259,13 @@ impl DomHandle {
         match elem.special_data() {
             SpecialElementData::Image(data) => match &**data {
                 ImageData::Raster(raster) => vec![raster.width, raster.height],
-                ImageData::Svg(svg) => {
-                    let (w, h) = svg_natural_dimensions(
-                        svg.intrinsic_width(),
-                        svg.intrinsic_height(),
-                        svg.viewbox_aspect_ratio(),
-                    );
-                    vec![w.round().max(0.0) as u32, h.round().max(0.0) as u32]
-                }
-                ImageData::None => Vec::new(),
+                other => match other.svg_intrinsic_dimensions() {
+                    Some((iw, ih, ratio)) => {
+                        let (w, h) = svg_natural_dimensions(iw, ih, ratio);
+                        vec![w.round().max(0.0) as u32, h.round().max(0.0) as u32]
+                    }
+                    None => Vec::new(),
+                },
             },
             _ => Vec::new(),
         }
