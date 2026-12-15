@@ -420,7 +420,7 @@ fn has_clip_path(node: &Node) -> bool {
 /// `clip-path` references of its ancestors.
 fn is_svg_canvas_descendant(node: &Node) -> bool {
     node.element_data()
-        .is_some_and(|elem| *elem.namespace() == ns!(svg) && elem.svg_image_data().is_none())
+        .is_some_and(|elem| *elem.namespace() == ns!(svg) && !elem.has_svg_image())
 }
 
 fn clip_path_edges(node: &Node, [l, t, r, b]: [f32; 4]) -> Option<[f32; 4]> {
@@ -1518,7 +1518,7 @@ fn svg_descendant_rect_for_node(
         if *pel.namespace() != ns!(svg) {
             break;
         }
-        if pel.svg_image_data().is_some() {
+        if pel.has_svg_image() {
             host = Some(p);
         }
         cur = p.parent_id();
@@ -1528,7 +1528,7 @@ fn svg_descendant_rect_for_node(
     if host_layout.size.width <= 0.0 || host_layout.size.height <= 0.0 {
         return None;
     }
-    let data = host.element_data()?.svg_image_data()?;
+    let data = doc.resolve_svg_image_data(host.id())?;
     let tree = &data.tree;
     let bbox = svg_canvas_bbox(doc, tree, host, node, 0, clipped)?;
 
