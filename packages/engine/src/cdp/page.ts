@@ -43,7 +43,7 @@ import {
   DEFAULT_TTY_CELL_HEIGHT_PX,
   DEFAULT_TTY_CELL_WIDTH_PX,
 } from "../tty/nav-params.ts";
-import { navigateSourceFromScan } from "@kitesurf/page-script/source-scan";
+import { navigateSourceFromScan, navigateSourceOf } from "@kitesurf/page-script/source-scan";
 import { ttyFocusStylesheet, ttyUaStylesheet } from "../tty/stylesheet.ts";
 import { deliverEarlyScene, earlySceneRequest, wakeSceneStream } from "./scene-stream.ts";
 import {
@@ -55,7 +55,6 @@ import {
   setWheelHandoffDrain,
   stopAndRemoveWheelQueue,
 } from "./wheel-queue.ts";
-import { stripDecodedUtf8Boms } from "../utf8-chunks.ts";
 import {
   createDom,
   extractScriptDescriptorsFromDom,
@@ -1886,11 +1885,13 @@ async function navigatePage(
       target.html = html;
       target.fallbackHtmlReleased = false;
       releaseTargetDom(target);
-      // Scan UTF-8 bytes directly to skip TextEncoder re-encoding, matching decodeHtmlBytes BOM
-      // stripping. When no BOM was stripped and the buffer is owned whole, reuse the same bytes
-      // as the HTML parse input so PageScript also skips TextEncoder and can still detach it.
+      // Scan UTF-8 bytes directly to skip TextEncoder re-encoding, using the bytes decodeHtmlBytes
+      // kept after its BOM stripping. When the buffer is owned whole, reuse the same bytes as the
+      // HTML parse input so PageScript also skips TextEncoder and can still detach it.
       const scanInput =
-        decoded.charset === "utf-8" && !xhtmlPrologAdded ? stripDecodedUtf8Boms(buf) : html;
+        decoded.charset === "utf-8" && !xhtmlPrologAdded && decoded.utf8Bytes !== undefined
+          ? decoded.utf8Bytes
+          : html;
       target.docScan = traceSpan(
         ctx.env.HOST_TRACER,
         "navigate.scan_document",
@@ -2790,7 +2791,9 @@ async function pushNavigateToPageScriptInner(
         );
       }
       const navPromise = ps.navigate(
-        navigateSourceFromScan(htmlUtf8 ?? html, docScan.source),
+        docScan.source
+          ? navigateSourceFromScan(htmlUtf8 ?? html, docScan.source)
+          : navigateSourceOf(html),
         url,
         {
           cookies: initialCookies,

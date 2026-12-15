@@ -31,6 +31,11 @@ pub(crate) struct SourceDoctype {
     pub markup: String,
     #[serde(rename = "utf8End")]
     pub utf8_end: usize,
+    pub name: String,
+    #[serde(rename = "publicId")]
+    pub public_id: String,
+    #[serde(rename = "systemId")]
+    pub system_id: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -648,6 +653,23 @@ fn matches_tc_lang(val: &str) -> bool {
         || two.eq_ignore_ascii_case(b"hk")
         || two.eq_ignore_ascii_case(b"mo");
     matches_region && (rest.len() == 2 || !rest[2].is_ascii_alphanumeric())
+}
+
+/// Whether `ch` is ECMAScript `\s` whitespace, matching JS `trim()` and the doctype scans.
+#[inline]
+fn is_js_whitespace(ch: char) -> bool {
+    let mut buf = [0u8; 4];
+    js_ws_len(ch.encode_utf8(&mut buf).as_bytes()) == ch.len_utf8()
+}
+
+#[inline]
+fn trim_js_whitespace(s: &str) -> &str {
+    s.trim_matches(is_js_whitespace)
+}
+
+#[inline]
+fn trim_start_js_whitespace(s: &str) -> &str {
+    s.trim_start_matches(is_js_whitespace)
 }
 
 /// Byte length of a leading JS `\s` whitespace character (ASCII or Unicode), or `0` if none.
@@ -1416,7 +1438,7 @@ impl DoctypeBodyParser {
         }
         match self.stage {
             DoctypeBodyStage::BeforeName => {
-                if ch.is_whitespace() {
+                if is_js_whitespace(ch) {
                     return;
                 }
                 if push_bounded(&mut self.retained, &mut self.name, ch) {
@@ -1426,14 +1448,14 @@ impl DoctypeBodyParser {
                 }
             }
             DoctypeBodyStage::InName => {
-                if ch.is_whitespace() {
+                if is_js_whitespace(ch) {
                     self.stage = DoctypeBodyStage::AfterName;
                 } else if !push_bounded(&mut self.retained, &mut self.name, ch) {
                     self.stage = DoctypeBodyStage::Invalid;
                 }
             }
             DoctypeBodyStage::AfterName => {
-                if ch.is_whitespace() {
+                if is_js_whitespace(ch) {
                     return;
                 }
                 if !push_bounded(&mut self.retained, &mut self.keyword_text, ch)
@@ -1445,7 +1467,7 @@ impl DoctypeBodyParser {
                 }
             }
             DoctypeBodyStage::InKeyword => {
-                if ch.is_whitespace() {
+                if is_js_whitespace(ch) {
                     self.keyword = match self.keyword_text.to_ascii_uppercase().as_str() {
                         "PUBLIC" => Some(DoctypeKeyword::Public),
                         "SYSTEM" => Some(DoctypeKeyword::System),
@@ -1463,7 +1485,7 @@ impl DoctypeBodyParser {
                 }
             }
             DoctypeBodyStage::BeforeFirstQuote => {
-                if ch.is_whitespace() {
+                if is_js_whitespace(ch) {
                     return;
                 }
                 if ch == '"' || ch == '\'' {
@@ -1481,7 +1503,7 @@ impl DoctypeBodyParser {
                 }
             }
             DoctypeBodyStage::AfterFirstId => {
-                if ch.is_whitespace() {
+                if is_js_whitespace(ch) {
                     return;
                 }
                 if ch == '"' || ch == '\'' {
@@ -1499,7 +1521,7 @@ impl DoctypeBodyParser {
                 }
             }
             DoctypeBodyStage::AfterSecondId => {
-                if !ch.is_whitespace() {
+                if !is_js_whitespace(ch) {
                     self.stage = DoctypeBodyStage::Invalid;
                 }
             }
@@ -1507,20 +1529,36 @@ impl DoctypeBodyParser {
         }
     }
 
-    fn finish(self) -> Option<String> {
-        let name = self.name.to_ascii_lowercase();
+    fn finish(self) -> Option<ParsedDoctype> {
+        let name_lower = self.name.to_ascii_lowercase();
+        let name_empty = self.name.is_empty();
         match self.stage {
             DoctypeBodyStage::InName | DoctypeBodyStage::AfterName
-                if !name.is_empty() && self.keyword.is_none() =>
+                if !name_empty && self.keyword.is_none() =>
             {
-                Some(format!("<!DOCTYPE {name}>"))
+                Some(ParsedDoctype {
+                    name: self.name,
+                    public_id: String::new(),
+                    system_id: String::new(),
+                    markup: format!("<!DOCTYPE {name_lower}>"),
+                })
             }
             DoctypeBodyStage::AfterFirstId => {
                 let keyword = self.keyword?;
                 let first = quote_id(&self.first_id);
                 match keyword {
-                    DoctypeKeyword::Public => Some(format!("<!DOCTYPE {name} PUBLIC {first}>")),
-                    DoctypeKeyword::System => Some(format!("<!DOCTYPE {name} SYSTEM {first}>")),
+                    DoctypeKeyword::Public => Some(ParsedDoctype {
+                        name: self.name,
+                        public_id: self.first_id,
+                        system_id: String::new(),
+                        markup: format!("<!DOCTYPE {name_lower} PUBLIC {first}>"),
+                    }),
+                    DoctypeKeyword::System => Some(ParsedDoctype {
+                        name: self.name,
+                        public_id: String::new(),
+                        system_id: self.first_id,
+                        markup: format!("<!DOCTYPE {name_lower} SYSTEM {first}>"),
+                    }),
                 }
             }
             DoctypeBodyStage::AfterSecondId => {
@@ -1528,15 +1566,30 @@ impl DoctypeBodyParser {
                 let first = quote_id(&self.first_id);
                 let second = quote_id(&self.second_id);
                 match keyword {
-                    DoctypeKeyword::Public => {
-                        Some(format!("<!DOCTYPE {name} PUBLIC {first} {second}>"))
-                    }
-                    DoctypeKeyword::System => Some(format!("<!DOCTYPE {name} SYSTEM {first}>")),
+                    DoctypeKeyword::Public => Some(ParsedDoctype {
+                        name: self.name,
+                        public_id: self.first_id,
+                        system_id: self.second_id,
+                        markup: format!("<!DOCTYPE {name_lower} PUBLIC {first} {second}>"),
+                    }),
+                    DoctypeKeyword::System => Some(ParsedDoctype {
+                        name: self.name,
+                        public_id: String::new(),
+                        system_id: self.first_id,
+                        markup: format!("<!DOCTYPE {name_lower} SYSTEM {first}>"),
+                    }),
                 }
             }
             _ => None,
         }
     }
+}
+
+struct ParsedDoctype {
+    name: String,
+    public_id: String,
+    system_id: String,
+    markup: String,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1546,6 +1599,8 @@ enum DoctypeState {
     Lt,
     LtBang,
     LtBangDash,
+    Pi,
+    PiQuestion,
     Comment,
     CommentDash,
     CommentDashDash,
@@ -1610,7 +1665,7 @@ impl DoctypeScanner {
     fn step(&mut self, ch: char) {
         match self.state {
             DoctypeState::Leading => {
-                if ch.is_whitespace() || ch == '\u{FEFF}' {
+                if is_js_whitespace(ch) {
                     return;
                 }
                 self.state = if ch == '<' {
@@ -1620,10 +1675,10 @@ impl DoctypeScanner {
                 };
             }
             DoctypeState::Lt => {
-                self.state = if ch == '!' {
-                    DoctypeState::LtBang
-                } else {
-                    DoctypeState::Done
+                self.state = match ch {
+                    '!' => DoctypeState::LtBang,
+                    '?' => DoctypeState::Pi,
+                    _ => DoctypeState::Done,
                 };
             }
             DoctypeState::LtBang => {
@@ -1643,6 +1698,18 @@ impl DoctypeScanner {
                     DoctypeState::Comment
                 } else {
                     DoctypeState::Done
+                };
+            }
+            DoctypeState::Pi => {
+                if ch == '?' {
+                    self.state = DoctypeState::PiQuestion;
+                }
+            }
+            DoctypeState::PiQuestion => {
+                self.state = match ch {
+                    '>' => DoctypeState::Leading,
+                    '?' => DoctypeState::PiQuestion,
+                    _ => DoctypeState::Pi,
                 };
             }
             DoctypeState::Comment => {
@@ -1707,56 +1774,101 @@ impl DoctypeScanner {
 
     pub(crate) fn finish(self) -> Option<SourceDoctype> {
         let utf8_end = self.doctype_end?;
-        let markup = match self.body.finish() {
-            Some(markup) => markup,
+        let parsed = match self.body.finish() {
+            Some(parsed) => parsed,
             None if !self.raw_overflow => normalize_doctype(&self.raw),
             None => return None,
         };
-        Some(SourceDoctype { markup, utf8_end })
+        Some(SourceDoctype {
+            markup: parsed.markup,
+            utf8_end,
+            name: parsed.name,
+            public_id: parsed.public_id,
+            system_id: parsed.system_id,
+        })
     }
 }
 
-/// Normalises `<!doctype ...>` to `<!DOCTYPE name [PUBLIC/SYSTEM "..."]>`.
-fn normalize_doctype(raw: &str) -> String {
-    let inner = raw
-        .get("<!doctype".len()..raw.len().saturating_sub(1))
-        .unwrap_or("")
-        .trim();
-    let Some((name, rest)) = split_first_token(inner) else {
-        return raw.to_string();
+/// Normalises `<!doctype ...>` to `<!DOCTYPE name [PUBLIC/SYSTEM "..."]>`, keeping original case
+/// in the parsed fields.
+fn normalize_doctype(raw: &str) -> ParsedDoctype {
+    let inner = trim_js_whitespace(
+        raw.get("<!doctype".len()..raw.len().saturating_sub(1))
+            .unwrap_or(""),
+    );
+    let raw_result = |name: String, public_id: String, system_id: String| ParsedDoctype {
+        name,
+        public_id,
+        system_id,
+        markup: raw.to_string(),
     };
+    let Some((name, rest)) = split_first_token(inner) else {
+        return raw_result(String::new(), String::new(), String::new());
+    };
+    let name_owned = name.to_string();
     let name_lower = name.to_ascii_lowercase();
-    let rest = rest.trim_start();
+    let rest = trim_start_js_whitespace(rest);
     if rest.is_empty() {
-        return format!("<!DOCTYPE {name_lower}>");
+        return ParsedDoctype {
+            name: name_owned,
+            public_id: String::new(),
+            system_id: String::new(),
+            markup: format!("<!DOCTYPE {name_lower}>"),
+        };
     }
     let Some((kw, after_kw)) = split_first_token(rest) else {
-        return raw.to_string();
+        return raw_result(name_owned, String::new(), String::new());
     };
     let kw_upper = kw.to_ascii_uppercase();
     if kw_upper != "PUBLIC" && kw_upper != "SYSTEM" {
-        return raw.to_string();
+        return raw_result(name_owned, String::new(), String::new());
     }
-    let Some((first_id, after_first)) = take_quoted(after_kw.trim_start()) else {
-        return raw.to_string();
+    let Some((first_id, after_first)) = take_quoted(trim_start_js_whitespace(after_kw)) else {
+        return raw_result(name_owned, String::new(), String::new());
     };
-    let after_first = after_first.trim_start();
+    let (public_id, system_id) = if kw_upper == "PUBLIC" {
+        (first_id.to_string(), String::new())
+    } else {
+        (String::new(), first_id.to_string())
+    };
+    let after_first = trim_start_js_whitespace(after_first);
     if after_first.is_empty() {
-        return format!("<!DOCTYPE {name_lower} {kw_upper} {}>", quote_id(first_id));
+        return ParsedDoctype {
+            name: name_owned,
+            public_id,
+            system_id,
+            markup: format!("<!DOCTYPE {name_lower} {kw_upper} {}>", quote_id(first_id)),
+        };
     }
     if let Some((second_id, tail)) = take_quoted(after_first) {
-        if tail.trim().is_empty() {
-            if kw_upper == "PUBLIC" {
-                return format!(
+        let tail_empty = trim_js_whitespace(tail).is_empty();
+        let (public_id, system_id, markup) = if kw_upper == "PUBLIC" {
+            let markup = if tail_empty {
+                format!(
                     "<!DOCTYPE {name_lower} PUBLIC {} {}>",
                     quote_id(first_id),
                     quote_id(second_id)
-                );
-            }
-            return format!("<!DOCTYPE {name_lower} SYSTEM {}>", quote_id(first_id));
-        }
+                )
+            } else {
+                raw.to_string()
+            };
+            (first_id.to_string(), second_id.to_string(), markup)
+        } else {
+            let markup = if tail_empty {
+                format!("<!DOCTYPE {name_lower} SYSTEM {}>", quote_id(first_id))
+            } else {
+                raw.to_string()
+            };
+            (String::new(), first_id.to_string(), markup)
+        };
+        return ParsedDoctype {
+            name: name_owned,
+            public_id,
+            system_id,
+            markup,
+        };
     }
-    raw.to_string()
+    raw_result(name_owned, public_id, system_id)
 }
 
 fn split_first_token(s: &str) -> Option<(&str, &str)> {
@@ -1764,7 +1876,7 @@ fn split_first_token(s: &str) -> Option<(&str, &str)> {
         return None;
     }
     let end = s
-        .find(|c: char| c.is_whitespace() || c == '>')
+        .find(|c: char| is_js_whitespace(c) || c == '>')
         .unwrap_or(s.len());
     if end == 0 {
         return None;
@@ -2040,5 +2152,73 @@ impl SourceScanState {
             event_handler_attributes: self.event_handler_attributes,
             doctype,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    fn scan_source(html: &str) -> Value {
+        let mut scanner = crate::dom::scan::DocScanner::new();
+        scanner.push(html.as_bytes());
+        let scan: Value = serde_json::from_str(&scanner.finish()).expect("scan JSON parses");
+        scan["source"].clone()
+    }
+
+    #[test]
+    fn long_doctype_keeps_original_case_fields() {
+        let html = format!("<!DOCTYPE HTML{}>", " ".repeat(4097));
+        let source = scan_source(&html);
+        let doctype = &source["doctype"];
+        assert_eq!(doctype["markup"], "<!DOCTYPE html>");
+        assert_eq!(doctype["name"], "HTML");
+        assert_eq!(doctype["publicId"], "");
+        assert_eq!(doctype["systemId"], "");
+        assert_eq!(doctype["utf8End"], html.len());
+
+        let public = format!("<!DOCTYPE HTML PUBLIC \"Pub\" \"Sys\"{}>", " ".repeat(4097));
+        let source = scan_source(&public);
+        let doctype = &source["doctype"];
+        assert_eq!(doctype["markup"], r#"<!DOCTYPE html PUBLIC "Pub" "Sys">"#);
+        assert_eq!(doctype["name"], "HTML");
+        assert_eq!(doctype["publicId"], "Pub");
+        assert_eq!(doctype["systemId"], "Sys");
+        assert_eq!(doctype["utf8End"], public.len());
+    }
+
+    #[test]
+    fn doctype_whitespace_matches_js_semantics() {
+        let source = scan_source("\u{0085}<!doctype html>");
+        assert!(source["doctype"].is_null(), "{source}");
+
+        let source = scan_source("<!doctype html\u{0085}PUBLIC \"x\">");
+        let doctype = &source["doctype"];
+        assert_eq!(doctype["markup"], "<!doctype html\u{0085}PUBLIC \"x\">");
+        assert_eq!(doctype["name"], "html\u{0085}PUBLIC");
+        assert_eq!(doctype["publicId"], "");
+        assert_eq!(doctype["systemId"], "");
+    }
+
+    #[test]
+    fn doctype_after_processing_instruction_is_found() {
+        let source = scan_source(r#"<?xml version="1.0"?><!DOCTYPE html>"#);
+        let doctype = &source["doctype"];
+        assert_eq!(doctype["markup"], "<!DOCTYPE html>");
+        assert_eq!(doctype["name"], "html");
+        assert_eq!(doctype["publicId"], "");
+        assert_eq!(doctype["systemId"], "");
+        assert_eq!(doctype["utf8End"], 36);
+
+        let xhtml = scan_source(
+            r#"<?xml version="1.0"?><!DOCTYPE HTML PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "x.dtd">"#,
+        );
+        let doctype = &xhtml["doctype"];
+        assert_eq!(doctype["name"], "HTML");
+        assert_eq!(doctype["publicId"], "-//W3C//DTD XHTML 1.0 Strict//EN");
+        assert_eq!(doctype["systemId"], "x.dtd");
+
+        let unterminated = scan_source(r#"<?xml version="1.0"<!DOCTYPE html>"#);
+        assert!(unterminated["doctype"].is_null(), "{unterminated}");
     }
 }

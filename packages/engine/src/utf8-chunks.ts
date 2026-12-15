@@ -68,27 +68,6 @@ export function forEachUtf8ByteChunk(
   }
 }
 
-/**
- * Strips up to two leading UTF-8 BOMs so raw UTF-8 bytes match `decodeHtmlBytes`, which strips a
- * leading UTF-8 BOM before `TextDecoder("utf-8")` strips at most one additional BOM.
- */
-export function stripDecodedUtf8Boms(bytes: Uint8Array): Uint8Array {
-  let offset = 0;
-  for (let boms = 0; boms < 2; boms += 1) {
-    if (
-      bytes.byteLength - offset >= 3 &&
-      bytes[offset] === 0xef &&
-      bytes[offset + 1] === 0xbb &&
-      bytes[offset + 2] === 0xbf
-    ) {
-      offset += 3;
-    } else {
-      break;
-    }
-  }
-  return offset > 0 ? bytes.subarray(offset) : bytes;
-}
-
 /** The chunk end at `start`: `units` later, or one earlier to keep a surrogate pair whole. */
 function chunkEndAt(text: string, start: number, units: number): number {
   const end = Math.min(start + units, text.length);

@@ -2,13 +2,14 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-import { navigateSourceFromScan, releaseNavigateSource } from "@kitesurf/page-script/source-scan";
-import { describe, expect, it } from "vitest";
+import { decodeHtmlBytes } from "@kitesurf/dom-shim/html-encoding";
 import {
-  forEachUtf8ByteChunk,
-  forEachUtf8Chunk,
-  stripDecodedUtf8Boms,
-} from "../src/utf8-chunks.ts";
+  navigateSourceFromScan,
+  navigateSourceOf,
+  releaseNavigateSource,
+} from "@kitesurf/page-script/source-scan";
+import { describe, expect, it } from "vitest";
+import { forEachUtf8ByteChunk, forEachUtf8Chunk } from "../src/utf8-chunks.ts";
 
 const chunksOfText = (text: string, maxUnits: number) => {
   const chunks: Uint8Array[] = [];
@@ -131,19 +132,29 @@ describe("forEachUtf8ByteChunk", () => {
   });
 });
 
-describe("stripDecodedUtf8Boms", () => {
+describe("decodeHtmlBytes UTF-8 BOM bytes", () => {
   const bom = [0xef, 0xbb, 0xbf];
-  const body = [0x3c, 0x61, 0x3e];
+  const body = [...new TextEncoder().encode("<a>")];
 
-  it("strips 0, 1, or 2 leading UTF-8 BOMs and keeps a third", () => {
-    expect(stripDecodedUtf8Boms(new Uint8Array(body))).toEqual(new Uint8Array(body));
-    expect(stripDecodedUtf8Boms(new Uint8Array([...bom, ...body]))).toEqual(new Uint8Array(body));
-    expect(stripDecodedUtf8Boms(new Uint8Array([...bom, ...bom, ...body]))).toEqual(
-      new Uint8Array(body),
-    );
-    expect(stripDecodedUtf8Boms(new Uint8Array([...bom, ...bom, ...bom, ...body]))).toEqual(
-      new Uint8Array([...bom, ...body]),
-    );
+  it("returns raw bytes after stripping 0, 1, or 2 leading UTF-8 BOMs and keeps a third", () => {
+    const cases: Array<[number, number[], string]> = [
+      [0, body, "<a>"],
+      [1, body, "<a>"],
+      [2, body, "<a>"],
+      [3, [...bom, ...body], "\uFEFF<a>"],
+    ];
+    for (const [count, expectedBytes, expectedHtml] of cases) {
+      const input = new Uint8Array([...Array.from({ length: count }, () => bom).flat(), ...body]);
+      const decoded = decodeHtmlBytes(input, "text/html");
+      expect(decoded.charset, `${count} BOMs`).toBe("utf-8");
+      expect(decoded.html, `${count} BOMs`).toBe(expectedHtml);
+      expect(decoded.utf8Bytes, `${count} BOMs`).toEqual(new Uint8Array(expectedBytes));
+      if (!decoded.utf8Bytes) throw new Error("expected utf8Bytes for UTF-8");
+      expect(
+        new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(decoded.utf8Bytes),
+        `${count} BOMs`,
+      ).toBe(decoded.html);
+    }
   });
 });
 
@@ -166,7 +177,13 @@ describe("navigateSourceFromScan", () => {
   const scan = {
     fonts,
     eventHandlerAttributes: true,
-    doctype: { markup: "<!DOCTYPE html>", utf8End: 15 },
+    doctype: {
+      markup: "<!DOCTYPE html>",
+      utf8End: 15,
+      name: "html",
+      publicId: "",
+      systemId: "",
+    },
   };
 
   it("wraps Uint8Array bytes by reference with the supplied scan", () => {
@@ -180,27 +197,21 @@ describe("navigateSourceFromScan", () => {
     expect(source.eventHandlerAttributes).toBe(true);
   });
 
-  it("encodes a string and falls back to the empty scan", () => {
+  it("encodes a string with the supplied scan", () => {
     const encoded = new TextEncoder().encode(html);
     expect(navigateSourceFromScan(html, scan).utf8).toEqual(encoded);
-    expect(navigateSourceFromScan(html)).toEqual({
-      utf8: encoded,
-      fonts: {
-        outline: false,
-        outlineNonLatin: false,
-        symbols: false,
-        symbols2: false,
-        math: false,
-        emoji: false,
-        cjk: false,
-        cjkRegions: [],
-        mono: false,
-        serif: false,
-        scripts: [],
-        namedRefs: false,
-      },
-      eventHandlerAttributes: false,
-      doctype: null,
+  });
+
+  it("scans raw strings for fonts, event handlers, and doctypes", () => {
+    const source = navigateSourceOf(html);
+    expect(source.fonts.cjk).toBe(true);
+    expect(source.eventHandlerAttributes).toBe(true);
+    expect(source.doctype).toEqual({
+      markup: "<!DOCTYPE html>",
+      utf8End: 15,
+      name: "html",
+      publicId: "",
+      systemId: "",
     });
   });
 
@@ -208,7 +219,9 @@ describe("navigateSourceFromScan", () => {
     const bom = [0xef, 0xbb, 0xbf];
     const withBom = new Uint8Array([...bom, ...new TextEncoder().encode(html)]);
     const shared = withBom.buffer;
-    const stripped = stripDecodedUtf8Boms(withBom);
+    const decoded = decodeHtmlBytes(withBom, "text/html");
+    const stripped = decoded.utf8Bytes;
+    if (!stripped) throw new Error("expected utf8Bytes for UTF-8");
     expect(stripped.byteOffset).toBe(3);
     expect(stripped.byteLength).toBeLessThan(shared.byteLength);
 

@@ -24,7 +24,11 @@ import type { FontProfile } from "../cdp/font-profile.ts";
 import type { SessionContext } from "../cdp/dispatch.ts";
 import { stubQueryDom } from "../cdp/page-session.ts";
 import { disposeStub } from "../cdp/page-script-generation.ts";
-import { navigateSourceFromScan, type NavigateSourceScan } from "@kitesurf/page-script/source-scan";
+import {
+  navigateSourceFromScan,
+  navigateSourceOf,
+  type NavigateSourceScan,
+} from "@kitesurf/page-script/source-scan";
 import { walkRedirects } from "./redirect-walk.ts";
 import {
   documentKind,
@@ -445,7 +449,8 @@ export async function navigatePrespawnedFrame(
   try {
     await pre.warmup;
     const viewport = frameViewport(args.viewport);
-    await stub.navigate(navigateSourceFromScan(html, pre.source), finalUrl, {
+    const source = pre.source ? navigateSourceFromScan(html, pre.source) : navigateSourceOf(html);
+    await stub.navigate(source, finalUrl, {
       connectionId: args.connectionId,
       mainFrameId: args.frameId,
       cookieKey: args.cookieKey ?? "",

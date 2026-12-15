@@ -237,7 +237,7 @@ import {
   upgradePendingPromise,
   upgradeToFullFonts,
 } from "./font-loader.ts";
-import { navigateSourceFromScan, releaseNavigateSource } from "./source-scan.ts";
+import { navigateSourceOf, releaseNavigateSource } from "./source-scan.ts";
 
 // The UA stylesheet text, cached by the first enumerateStyleSheets query;
 // it never changes within an isolate.
@@ -2227,89 +2227,19 @@ interface DocumentDoctypeInfo {
   systemId: string;
 }
 
-// The doctype is at the start of the source, so a bounded prefix finds it without
-// decoding the whole document before the source is released.
-const DOCTYPE_SCAN_BYTES = 4096;
-// Skips the BOM, whitespace, XML declarations, and HTML comments in linear time
-// without nested-quantifier regex backtracking.
-function skipLeadingMarkup(text: string): number {
-  let pos = 0;
-  const len = text.length;
-  while (pos < len) {
-    const ch = text.charCodeAt(pos);
-    if (ch === 0xfeff || ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d || ch === 0x0c) {
-      pos++;
-      continue;
-    }
-    if (text.startsWith("<!--", pos)) {
-      const end = text.indexOf("-->", pos + 4);
-      if (end === -1) return len;
-      pos = end + 3;
-      continue;
-    }
-    if (text.startsWith("<?", pos)) {
-      const end = text.indexOf("?>", pos + 2);
-      if (end === -1) return len;
-      pos = end + 2;
-      continue;
-    }
-    break;
-  }
-  return pos;
-}
-
-// The source's leading doctype, parsed like parser.ts's leadingDoctype. HTML
-// lowercases the name; XML/XHTML keeps it, because the tokenizer is case-sensitive.
-function doctypeInfoFromBody(body: string, docContentType: string): DocumentDoctypeInfo {
-  const nameMatch = /^\s+([^\s]+)/.exec(body);
-  const name = nameMatch?.[1] ?? "";
-  const rest = nameMatch ? body.slice(nameMatch[0].length) : body;
-  const quoted = (text: string) => /^\s*("([^"]*)"|'([^']*)')/.exec(text);
-  let publicId = "";
-  let systemId = "";
-  const keyword = /^\s*(public|system)/i.exec(rest);
-  if (keyword) {
-    let after = rest.slice(keyword[0].length);
-    const first = quoted(after);
-    if (first) {
-      const value = first[2] ?? first[3] ?? "";
-      after = after.slice(first[0].length);
-      if ((keyword[1] ?? "").toLowerCase() === "public") {
-        publicId = value;
-        const second = quoted(after);
-        if (second) systemId = second[2] ?? second[3] ?? "";
-      } else {
-        systemId = value;
-      }
-    }
-  }
-  return {
-    name: docContentType === "text/html" ? name.toLowerCase() : name,
-    publicId,
-    systemId,
-  };
-}
-
+// The source's leading doctype identifiers. HTML lowercases the name; XML/XHTML keeps it,
+// because the tokenizer is case-sensitive.
 function leadingDoctypeInfo(
   source: NavigateSource,
   docContentType: string,
 ): DocumentDoctypeInfo | null {
-  // The Rust scan already found and normalized a doctype past the prefix window; reuse it
-  // instead of decoding a larger prefix (which an adversarial long doctype could grow).
-  if (source.doctype && source.doctype.utf8End > DOCTYPE_SCAN_BYTES) {
-    return doctypeInfoFromBody(source.doctype.markup.slice("<!doctype".length, -1), docContentType);
-  }
-  let prefix: string;
-  try {
-    prefix = new TextDecoder().decode(source.utf8.subarray(0, DOCTYPE_SCAN_BYTES));
-  } catch {
-    return null;
-  }
-  const start = skipLeadingMarkup(prefix);
-  if (prefix.slice(start, start + 9).toLowerCase() !== "<!doctype") return null;
-  const gt = prefix.indexOf(">", start + 9);
-  if (gt === -1) return null;
-  return doctypeInfoFromBody(prefix.slice(start + 9, gt), docContentType);
+  const doctype = source.doctype;
+  if (!doctype) return null;
+  return {
+    name: docContentType === "text/html" ? doctype.name.toLowerCase() : doctype.name,
+    publicId: doctype.publicId,
+    systemId: doctype.systemId,
+  };
 }
 
 // Transform-only (ink) damage clips each node's ink rect at the last record and now, so the old
@@ -4055,16 +3985,14 @@ function cycleCollectStatsForLog(): unknown {
 
 const EMPTY_DOCUMENT = "<html><head></head><body></body></html>";
 
-/** The navigate source: the engine's, or an empty-scan UTF-8 source for raw strings. */
+/** The navigate source: the engine's, or a JS-scanned UTF-8 source for raw strings. */
 function navigateSourceFor(html: string | NavigateSource): NavigateSource {
-  if (typeof html === "object" && html !== null) {
-    // An empty source is the unparsed blank document; parse the canonical empty tree so it
-    // still has html, head and body.
-    return html.utf8.byteLength > 0 ? html : navigateSourceFromScan(EMPTY_DOCUMENT);
+  if (typeof html === "object" && html !== null && html.utf8.byteLength > 0) {
+    return html;
   }
-  return navigateSourceFromScan(
-    typeof html === "string" && html.length > 0 ? html : EMPTY_DOCUMENT,
-  );
+  // An empty source is the unparsed blank document; parse the canonical empty tree so it
+  // still has html, head and body.
+  return navigateSourceOf(typeof html === "string" && html.length > 0 ? html : EMPTY_DOCUMENT);
 }
 
 /** Logs the shape of the navigate input, not the page, under startup CDP debug. */

@@ -536,27 +536,60 @@ export function scanSourceFonts(html: string): SourceFontScan {
   };
 }
 
-// A comment ends at its first `-->`. A lazy `<!--[\s\S]*?-->` may span several comments and
-// backtracks exponentially on `<!----><!---->…` without a doctype.
-const LEADING_COMMENTS = String.raw`(?:\s|<!--(?:(?!-->)[\s\S])*-->)*`;
+// A comment ends at its first `-->`, and a declaration at its first `?>`. Lazy matches span
+// several tokens and backtrack exponentially on repeated empty comments/declarations.
+const LEADING_COMMENTS = String.raw`(?:\s|<!--(?:(?!-->)[\s\S])*-->|<\?(?:(?!\?>)[\s\S])*\?>)*`;
 const SOURCE_DOCTYPE = new RegExp(String.raw`^(${LEADING_COMMENTS})(<!doctype\b[^>]*>)`, "i");
 
-/** The leading doctype, normalised, and the UTF-16 offset just past it. */
-export function sourceDoctypeOf(html: string): { markup: string; end: number } | null {
+interface ParsedSourceDoctype {
+  markup: string;
+  name: string;
+  publicId: string;
+  systemId: string;
+}
+
+/** The leading doctype, normalised, its original-case fields, and the UTF-16 offset past it. */
+export function sourceDoctypeOf(
+  html: string,
+): { markup: string; name: string; publicId: string; systemId: string; end: number } | null {
   const match = html.match(SOURCE_DOCTYPE);
   const raw = match?.[2];
   if (!raw) return null;
   const prefix = match?.[1] ?? "";
-  return { markup: normalizeDoctype(raw), end: prefix.length + raw.length };
+  return { ...parseDoctype(raw), end: prefix.length + raw.length };
+}
+
+function takeQuotedDoctypeId(text: string): { value: string; rest: string } | null {
+  const match = /^\s*("([^"]*)"|'([^']*)')/.exec(text);
+  if (!match) return null;
+  return { value: match[2] ?? match[3] ?? "", rest: text.slice(match[0].length) };
+}
+
+function parseDoctypeFields(body: string): { name: string; publicId: string; systemId: string } {
+  const nameMatch = /^([^\s>]+)/.exec(body);
+  if (!nameMatch) return { name: "", publicId: "", systemId: "" };
+  const name = nameMatch[1] ?? "";
+  let rest = body.slice(nameMatch[0].length).trimStart();
+  if (rest.length === 0) return { name, publicId: "", systemId: "" };
+  const keywordMatch = /^(public|system)(?=\s|$)/i.exec(rest);
+  if (!keywordMatch) return { name, publicId: "", systemId: "" };
+  const isPublic = (keywordMatch[1] ?? "").toLowerCase() === "public";
+  rest = rest.slice(keywordMatch[0].length);
+  const first = takeQuotedDoctypeId(rest);
+  if (!first) return { name, publicId: "", systemId: "" };
+  if (!isPublic) return { name, publicId: "", systemId: first.value };
+  const second = takeQuotedDoctypeId(first.rest);
+  return { name, publicId: first.value, systemId: second?.value ?? "" };
 }
 
 /** The doctype markup normalised to `<!DOCTYPE name ...>`, or `raw` when it does not parse. */
-function normalizeDoctype(raw: string): string {
+function parseDoctype(raw: string): ParsedSourceDoctype {
   const body = raw.slice("<!doctype".length, -1).trim();
+  const fields = parseDoctypeFields(body);
   const parsed = body.match(
     /^([^\s>]+)(?:\s+(PUBLIC|SYSTEM)\s+(?:"([^"]*)"|'([^']*)')(?:\s+(?:"([^"]*)"|'([^']*)'))?)?$/i,
   );
-  if (!parsed) return raw;
+  if (!parsed) return { markup: raw, ...fields };
 
   const name = parsed[1]?.toLowerCase() ?? "html";
   const keyword = parsed[2]?.toUpperCase();
@@ -565,12 +598,12 @@ function normalizeDoctype(raw: string): string {
   const quote = (value: string) => (value.includes('"') ? `'${value}'` : `"${value}"`);
   if (keyword === "PUBLIC" && firstId !== undefined) {
     const system = secondId === undefined ? "" : ` ${quote(secondId)}`;
-    return `<!DOCTYPE ${name} PUBLIC ${quote(firstId)}${system}>`;
+    return { markup: `<!DOCTYPE ${name} PUBLIC ${quote(firstId)}${system}>`, ...fields };
   }
   if (keyword === "SYSTEM" && firstId !== undefined) {
-    return `<!DOCTYPE ${name} SYSTEM ${quote(firstId)}>`;
+    return { markup: `<!DOCTYPE ${name} SYSTEM ${quote(firstId)}>`, ...fields };
   }
-  return `<!DOCTYPE ${name}>`;
+  return { markup: `<!DOCTYPE ${name}>`, ...fields };
 }
 
 /** Frees `source`'s bytes now rather than at the next GC. Its scans stay readable. */
@@ -584,35 +617,16 @@ export function releaseNavigateSource(source: NavigateSource): void {
 
 export type NavigateSourceScan = Omit<NavigateSource, "utf8">;
 
-const EMPTY_SOURCE_SCAN: NavigateSourceScan = {
-  fonts: {
-    outline: false,
-    outlineNonLatin: false,
-    symbols: false,
-    symbols2: false,
-    math: false,
-    emoji: false,
-    cjk: false,
-    cjkRegions: [],
-    mono: false,
-    serif: false,
-    scripts: [],
-    namedRefs: false,
-  },
-  eventHandlerAttributes: false,
-  doctype: null,
-};
-
 // Wraps `html` as UTF-8 with a precomputed Rust `DocScanner` scan (no JS HTML rescanning).
 // A `Uint8Array` is aliased directly: the caller transfers ownership and
 // `releaseNavigateSource` may detach its backing `ArrayBuffer`.
 export function navigateSourceFromScan(
   html: string | Uint8Array,
-  scan?: NavigateSourceScan,
+  scan: NavigateSourceScan,
 ): NavigateSource {
   return {
     utf8: typeof html === "string" ? new TextEncoder().encode(html) : html,
-    ...(scan ?? EMPTY_SOURCE_SCAN),
+    ...scan,
   };
 }
 
@@ -627,7 +641,13 @@ export function navigateSourceOf(html: string): NavigateSource {
     fonts: scanSourceFonts(html),
     eventHandlerAttributes: /\son\w+\s*=/i.test(html),
     doctype: doctype
-      ? { markup: doctype.markup, utf8End: encoder.encode(html.slice(0, doctype.end)).length }
+      ? {
+          markup: doctype.markup,
+          utf8End: encoder.encode(html.slice(0, doctype.end)).length,
+          name: doctype.name,
+          publicId: doctype.publicId,
+          systemId: doctype.systemId,
+        }
       : null,
   };
 }

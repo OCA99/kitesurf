@@ -58,8 +58,15 @@ export interface NavigateSource {
   fonts: SourceFontScan;
   /** Whether the source has an `on…=` attribute. */
   eventHandlerAttributes: boolean;
-  /** The leading doctype, normalised, and the UTF-8 offset just past it. */
-  doctype: { markup: string; utf8End: number } | null;
+  /** The leading doctype, normalised, the UTF-8 offset just past it, and its original-case
+   * identifiers. */
+  doctype: {
+    markup: string;
+    utf8End: number;
+    name: string;
+    publicId: string;
+    systemId: string;
+  } | null;
 }
 
 export interface NavigateOptions {

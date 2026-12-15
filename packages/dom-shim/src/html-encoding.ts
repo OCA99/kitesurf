@@ -15,18 +15,31 @@ const REPLACEMENT_LABELS = new Set([
   "replacement",
 ]);
 
+export interface DecodedHtmlBytes {
+  html: string;
+  charset: string;
+  /** For UTF-8, the exact input bytes after decoder BOM stripping that decode to `html`. */
+  utf8Bytes?: Uint8Array;
+}
+
 /** Uses a BOM, valid response charset, then a meta declaration; defaults to UTF-8. */
-export function decodeHtmlBytes(
-  bytes: Uint8Array,
-  contentType: string,
-): { html: string; charset: string } {
+export function decodeHtmlBytes(bytes: Uint8Array, contentType: string): DecodedHtmlBytes {
   const decode = (label: string, body: Uint8Array) => {
     const decoder = new NativeTextDecoder(label);
     return { html: decoder.decode(body), charset: decoder.encoding };
   };
 
   if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-    return decode("utf-8", bytes.subarray(3));
+    const afterFirst = bytes.subarray(3);
+    const hasSecondBom =
+      afterFirst.length >= 3 &&
+      afterFirst[0] === 0xef &&
+      afterFirst[1] === 0xbb &&
+      afterFirst[2] === 0xbf;
+    return {
+      ...decode("utf-8", afterFirst),
+      utf8Bytes: bytes.subarray(hasSecondBom ? 6 : 3),
+    };
   }
   if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
     return decode("utf-16le", bytes.subarray(2));
@@ -41,7 +54,8 @@ export function decodeHtmlBytes(
   if (encoding === "replacement") {
     return { html: bytes.length === 0 ? "" : "\uFFFD", charset: encoding };
   }
-  return decode(encoding, bytes);
+  const decoded = decode(encoding, bytes);
+  return encoding === "utf-8" ? { ...decoded, utf8Bytes: bytes } : decoded;
 }
 
 function getEncoding(label: string): string | null {
