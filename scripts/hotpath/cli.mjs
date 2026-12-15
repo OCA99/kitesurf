@@ -99,10 +99,15 @@ async function remote(args) {
 }
 
 const args = process.argv.slice(2);
+const target = args.includes("--counters")
+  ? "counters"
+  : args.includes("--phases")
+    ? "phases"
+    : "bench";
 if (args.includes("--remote")) await remote(args);
 else
   execFileSync(
     "bazel",
-    ["run", "--run_env=PATH=" + process.env.PATH, "//scripts/hotpath:bench", "--", ...args],
+    ["run", "--run_env=PATH=" + process.env.PATH, "//scripts/hotpath:" + target, "--", ...args],
     { stdio: "inherit" },
   );

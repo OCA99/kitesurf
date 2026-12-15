@@ -31,14 +31,39 @@ export function run(mode, dir, { profiler, filter, quick, json, capture = json }
     },
   );
   if (error) throw error;
+  const counts = new Map();
   const deltas = [];
   for (const line of stderr.trimEnd().split("\n")) {
+    if (mode === "counters" && line.startsWith("BOA_COUNTS:")) {
+      const [name, metrics] = JSON.parse(line.slice("BOA_COUNTS:".length));
+      if (counts.has(name)) throw new Error("duplicate counters for " + name);
+      counts.set(name, metrics);
+      continue;
+    }
     const match = /^DETACHED_BYTES:(-?\d+)$/.exec(line);
     if (match) deltas.push(Number(match[1]));
     else if (line) console.error(line);
   }
   if (status !== 0) throw new Error(`workerd benchmark failed (${mode})`);
   const report = capture ? JSON.parse(stdout) : undefined;
+  if (mode === "counters" || mode === "phases") {
+    const group = report.groups[0];
+    if (group?.error || !group?.cases?.length)
+      throw new Error(group?.error ?? "no matching benchmarks");
+    for (const c of group.cases) {
+      if (c.status !== "ok") throw new Error(c.name + ": " + (c.error ?? c.status));
+    }
+    if (mode === "counters") {
+      const cases = group.cases.map(({ name }) => {
+        const metrics = counts.get(name);
+        if (!metrics) throw new Error("missing counters for " + name);
+        counts.delete(name);
+        return { name, counts: metrics };
+      });
+      if (counts.size) throw new Error("unmatched counters");
+      return { environment: report.environment, cases };
+    }
+  }
   if (mode === "plain") {
     const detached = report?.groups[0].cases.find((c) => c.name === "memory.detached");
     if (detached && detached.wallNs.samples.length !== deltas.length)

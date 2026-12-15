@@ -4,6 +4,10 @@
 
 //! Boa evaluation of page expressions and its bridge to the V8 page isolate.
 
+#[cfg(ks_boa_counts)]
+mod boa_counts;
+#[cfg(ks_boa_phases)]
+mod boa_phases;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod boa_eval;
 #[cfg(target_arch = "wasm32")]

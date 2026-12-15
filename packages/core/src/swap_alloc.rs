@@ -34,6 +34,22 @@ static NEXT_CHECK: AtomicUsize = AtomicUsize::new(0);
 // write to `TRIGGER` keeps it in sync.
 static REARM: AtomicBool = AtomicBool::new(false);
 
+#[cfg(ks_boa_counts)]
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(ks_boa_counts)]
+static REALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(ks_boa_counts)]
+static REQUESTED: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(ks_boa_counts)]
+pub(crate) fn take_counts() -> [(&'static str, u64); 3] {
+    [
+        ("allocations", ALLOCATIONS.swap(0, Relaxed) as u64),
+        ("reallocations", REALLOCATIONS.swap(0, Relaxed) as u64),
+        ("requested_bytes", REQUESTED.swap(0, Relaxed) as u64),
+    ]
+}
+
 struct SlabCell(UnsafeCell<Slabs>);
 
 // SAFETY: wasm32 here has one thread, and no slab call reenters the allocator: pages come
@@ -175,6 +191,11 @@ unsafe impl GlobalAlloc for SwapAlloc {
 
     #[inline(never)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        #[cfg(ks_boa_counts)]
+        {
+            REALLOCATIONS.fetch_add(1, Relaxed);
+            REQUESTED.fetch_add(new_size, Relaxed);
+        }
         let grows = new_size.saturating_sub(layout.size());
         if grows > 0 && LIVE.load(Relaxed).saturating_add(grows) > NEXT_CHECK.load(Relaxed) {
             pressure_slow(grows);
@@ -207,6 +228,11 @@ unsafe impl GlobalAlloc for SwapAlloc {
 #[inline(always)]
 unsafe fn allocate(layout: Layout, zeroed: bool) -> *mut u8 {
     let size = layout.size();
+    #[cfg(ks_boa_counts)]
+    {
+        ALLOCATIONS.fetch_add(1, Relaxed);
+        REQUESTED.fetch_add(size, Relaxed);
+    }
     let live = LIVE.load(Relaxed).wrapping_add(size);
     if live > NEXT_CHECK.load(Relaxed) {
         return alloc_checked_slow(layout, zeroed, size);

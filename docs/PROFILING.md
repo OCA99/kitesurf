@@ -111,6 +111,53 @@ For a normal run:
 times direct JS calls into Wasm, not CDP or full browser
 startup. Confirm user-visible improvements with `pnpm run profile:core`.
 
+## Diagnose Boa work before comparing speed
+
+```bash
+pnpm run bench:core boa.compile --counters
+pnpm --silent run bench:core 'boa.*.scope' --phases --json
+pnpm run bench:core 'boa.compile.*' --phases --aa
+pnpm run bench:core 'boa.*' --aa
+```
+
+`--counters` runs each selected source once. It checks the result and reports
+nonzero counts for context creation, parsing, compilation, execution and
+cleanup (formatting the result, dropping the context and forcing collection).
+Use `--json` for `cases[].counts`. Compare the same case and phase, not totals
+from different workloads.
+
+- `repeated_peeks` counts consecutive requests at the same source position
+  with the same lookahead and line-terminator policy. `lex_calls` includes EOF.
+- `binding_visits`, `escape_visits` and `index_visits` count expression
+  visits in separate scope passes, not distinct AST nodes. Compare
+  `scopes_searched` with `identifier_lookups` to see how far lookup travels.
+- `read_hits` and `mutable_hits` are subsets of `identifier_reads` and
+  `mutable_reads`. Persistent register requests also count toward `registers`.
+  Compare emitted `bytecode_bytes` with `packed_bytes`.
+- Allocator requests measure traffic, not live bytes. Strong GC objects
+  exclude weak references. Allocation, collection and reclamation counts
+  can depend on earlier cases; run a single case for reproducibility.
+
+`--phases` uses workerd's native wall and thread CPU clocks, not hotpath
+timestamps. Append a phase to the case name. The runner prepares a fresh
+input per isolated sample outside the timer and drops it afterwards.
+Automatic GC can still occur inside a measurement.
+
+- `context` constructs a default context. `lex` scans with a fixed division
+  goal, not the parser's contextual handling of regular expressions.
+- `syntax` builds the AST, `scope` analyzes a prepared AST, and `parse`
+  runs the complete script parser. These overlap; don't sum them.
+- `compile` builds bytecode from a parsed script, including packing.
+  `pack` separately repacks expanded function bodies. `execute` runs
+  already compiled code. `gc` forces collection after an untimed evaluation.
+- `fresh` and `page` time complete evaluations on the synchronous and
+  persistent page paths. They differ in more than context reuse. The
+  top-level declarations in `boa.compile` prevent repeated page evaluation.
+
+Counters and phase exports use separate opt-in Wasm builds. Neither changes
+the ordinary benchmark target. Use them for attribution, then verify speed
+on the uninstrumented comparison and the CDP workload.
+
 ## Compare the working tree to a Git revision
 
 ```bash
