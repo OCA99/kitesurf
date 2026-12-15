@@ -42,6 +42,7 @@ mod inline_flow_rect;
 mod inline_font_family;
 mod inline_margins;
 mod intersection_geometry;
+mod layout_perf_regressions;
 mod list_marker;
 mod list_marker_w9;
 mod masking_filters;
