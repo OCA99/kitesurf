@@ -171,6 +171,18 @@ impl FastAdler32 {
     pub(crate) const fn finish(&self) -> u32 {
         (self.s2 << 16) | self.s1
     }
+
+    /// Update with a Paeth-tagged all-zero filtered row (`[PNG_FILTER_PAETH, 0, ...]`).
+    fn update_paeth_zero_row(&mut self, row_len: usize) {
+        let tag_s1 = u64::from(self.s1) + u64::from(PNG_FILTER_PAETH);
+        let adler_mod = u64::from(ADLER_MOD);
+        self.s1 = if tag_s1 >= adler_mod {
+            (tag_s1 - adler_mod) as u32
+        } else {
+            tag_s1 as u32
+        };
+        self.s2 = ((u64::from(self.s2) + (row_len as u64 + 1) * tag_s1) % adler_mod) as u32;
+    }
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -249,8 +261,33 @@ fn adler32_simd128_block(s1: u32, s2: u32, chunks: &[[u8; 16]]) -> (u32, u32) {
     adler32_reduce_simd(s1, s2, chunks.len(), s1_v, acc_v)
 }
 
+/// Fast scanline equality check; an equal row Paeth-filters to all zeros.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn rows_equal(row: &[u8], previous: &[u8]) -> bool {
+    use core::arch::wasm32::*;
+    let (row_chunks, row_tail) = row.as_chunks::<16>();
+    let (prev_chunks, prev_tail) = previous.as_chunks::<16>();
+    if row_chunks.len() != prev_chunks.len() {
+        return false;
+    }
+    for (rc, pc) in row_chunks.iter().zip(prev_chunks) {
+        if v128_any_true(v128_xor(load_v128(rc), load_v128(pc))) {
+            return false;
+        }
+    }
+    row_tail == prev_tail
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline]
+fn rows_equal(row: &[u8], previous: &[u8]) -> bool {
+    row == previous
+}
+
 /// Pure 16-lane `u8x16` exact PNG Paeth predictor.
-/// Uses `pc = same_sign ? 255 : |pa - pb|` because `|a + b - 2c| >= max(pa, pb)` when signs match.
+/// Uses `pc = max(pa, pb)` when signs match, else `|pa - pb|`; the former keeps
+/// every Paeth comparison decision identical because it still bounds both `pa` and `pb`.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn paeth_u8x16(
@@ -263,32 +300,30 @@ fn paeth_u8x16(
     let min_bc = u8x16_min(b, c);
     let max_ac = u8x16_max(a, c);
     let min_ac = u8x16_min(a, c);
+    let different_sign = v128_xor(i8x16_eq(min_bc, c), i8x16_eq(min_ac, c));
     let pa = i8x16_sub(max_bc, min_bc);
     let pb = i8x16_sub(max_ac, min_ac);
-    let b_ge_c = i8x16_eq(min_bc, c);
-    let a_ge_c = i8x16_eq(min_ac, c);
-    let same_sign = i8x16_eq(b_ge_c, a_ge_c);
-    let pc_diff = i8x16_sub(u8x16_max(pa, pb), u8x16_min(pa, pb));
-    let pc = v128_or(pc_diff, same_sign);
+    let max_ab = u8x16_max(pa, pb);
+    let min_ab = u8x16_min(pa, pb);
+    let pc = i8x16_sub(max_ab, v128_and(min_ab, different_sign));
     let use_a = u8x16_le(pa, u8x16_min(pb, pc));
     let bc = v128_bitselect(b, c, u8x16_le(pb, pc));
     v128_bitselect(a, bc, use_a)
 }
 
 /// Paeth row filter fused with Adler-32 checksum update in one pass.
-/// Returns `true` when every filtered pixel byte in `out[1..]` is zero.
 pub(crate) fn filter_paeth_rgba_and_adler32(
     previous: &[u8],
     row: &[u8],
     out: &mut [u8],
     adler: &mut FastAdler32,
-) -> bool {
+) {
     debug_assert_eq!(out.len(), row.len() + 1);
     debug_assert_eq!(previous.len(), row.len());
     out[0] = PNG_FILTER_PAETH;
     if row.is_empty() {
         adler.update(&out[..1]);
-        return true;
+        return;
     }
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -297,20 +332,29 @@ pub(crate) fn filter_paeth_rgba_and_adler32(
         let dst = &mut out[1..];
         let mut s1 = adler.s1 + u32::from(PNG_FILTER_PAETH);
         let mut s2 = adler.s2 + s1;
-        let first = row.len().min(4);
-        let mut scalar_or = 0u8;
-        let mut all_zero = true;
-
         // First pixel: `a = 0, c = 0`, so Paeth always predicts `b`.
-        for k in 0..first {
-            let d = row[k].wrapping_sub(previous[k]);
-            dst[k] = d;
-            scalar_or |= d;
-            s1 += u32::from(d);
-            s2 += s1;
+        if row.len() >= 4 {
+            let r = u32::from_le_bytes(row[..4].try_into().unwrap());
+            let p = u32::from_le_bytes(previous[..4].try_into().unwrap());
+            let diff = i8x16_sub(i32x4(r as i32, 0, 0, 0), i32x4(p as i32, 0, 0, 0));
+            let d = i32x4_extract_lane::<0>(diff) as u32;
+            let d4: &mut [u8; 4] = (&mut dst[..4]).try_into().unwrap();
+            *d4 = d.to_le_bytes();
+            let bytes = d.to_le_bytes();
+            let b0 = u32::from(bytes[0]);
+            let b1 = u32::from(bytes[1]);
+            let b2 = u32::from(bytes[2]);
+            let b3 = u32::from(bytes[3]);
+            s2 += 4 * s1 + 4 * b0 + 3 * b1 + 2 * b2 + b3;
+            s1 += b0 + b1 + b2 + b3;
+        } else {
+            for k in 0..row.len() {
+                let d = row[k].wrapping_sub(previous[k]);
+                dst[k] = d;
+                s1 += u32::from(d);
+                s2 += s1;
+            }
         }
-        s1 %= ADLER_MOD;
-        s2 %= ADLER_MOD;
 
         let w_lo = i16x8(16, 15, 14, 13, 12, 11, 10, 9);
         let w_hi = i16x8(8, 7, 6, 5, 4, 3, 2, 1);
@@ -390,12 +434,38 @@ pub(crate) fn filter_paeth_rgba_and_adler32(
                 }
                 let nchunks = end - chunk_idx;
                 chunk_idx = end;
-                if v128_any_true(s1_v) {
-                    all_zero = false;
-                }
                 (s1, s2) = adler32_reduce_simd(s1, s2, nchunks, s1_v, acc_v);
             }
             i = 4 + total_chunks * 16;
+            if i < row.len() {
+                let mut a_px = i32x4_extract_lane::<3>(prev_cur) as u32;
+                let mut c_px = i32x4_extract_lane::<3>(prev_b) as u32;
+                let (row4, _) = row[i..].as_chunks::<4>();
+                let (prev4, _) = previous[i..].as_chunks::<4>();
+                let (dst4, _) = dst[i..].as_chunks_mut::<4>();
+                let n4 = row4.len().min(prev4.len()).min(dst4.len());
+                for ((rc, pc), dc) in row4[..n4].iter().zip(&prev4[..n4]).zip(&mut dst4[..n4]) {
+                    let cur_px = u32::from_le_bytes(*rc);
+                    let b_px = u32::from_le_bytes(*pc);
+                    let cur = i32x4(cur_px as i32, 0, 0, 0);
+                    let b = i32x4(b_px as i32, 0, 0, 0);
+                    let a = i32x4(a_px as i32, 0, 0, 0);
+                    let c = i32x4(c_px as i32, 0, 0, 0);
+                    let diff = i8x16_sub(cur, paeth_u8x16(a, b, c));
+                    let d_px = i32x4_extract_lane::<0>(diff) as u32;
+                    *dc = d_px.to_le_bytes();
+                    let bytes = d_px.to_le_bytes();
+                    let b0 = u32::from(bytes[0]);
+                    let b1 = u32::from(bytes[1]);
+                    let b2 = u32::from(bytes[2]);
+                    let b3 = u32::from(bytes[3]);
+                    s2 += 4 * s1 + 4 * b0 + 3 * b1 + 2 * b2 + b3;
+                    s1 += b0 + b1 + b2 + b3;
+                    a_px = cur_px;
+                    c_px = b_px;
+                }
+                i += n4 * 4;
+            }
         }
         while i < row.len() {
             let a = i32::from(row[i - 4]);
@@ -413,25 +483,24 @@ pub(crate) fn filter_paeth_rgba_and_adler32(
             };
             let d = row[i].wrapping_sub(pred as u8);
             dst[i] = d;
-            scalar_or |= d;
             s1 += u32::from(d);
             s2 += s1;
             i += 1;
         }
-        adler.s1 = s1 % ADLER_MOD;
+        if s1 >= ADLER_MOD {
+            s1 -= ADLER_MOD;
+        }
+        adler.s1 = s1;
         adler.s2 = s2 % ADLER_MOD;
-        scalar_or == 0 && all_zero
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
         let dst = &mut out[1..];
         let first = row.len().min(4);
-        let mut scalar_or = 0u8;
         for k in 0..first {
             let d = row[k].wrapping_sub(previous[k]);
             dst[k] = d;
-            scalar_or |= d;
         }
         for i in first..row.len() {
             let a = i32::from(row[i - 4]);
@@ -449,10 +518,8 @@ pub(crate) fn filter_paeth_rgba_and_adler32(
             };
             let d = row[i].wrapping_sub(pred as u8);
             dst[i] = d;
-            scalar_or |= d;
         }
         adler.update(out);
-        scalar_or == 0
     }
 }
 
@@ -558,7 +625,7 @@ impl FastZlibCompressor {
         let p = *pos & (BIT_BUF_LEN - 1);
         dst[p..p + 8].copy_from_slice(&b.to_le_bytes());
         *pos += bytes;
-        *buffer = b >> (bytes << 3);
+        *buffer = b >> (total & !7);
         *nbits = total & 7;
     }
 
@@ -652,7 +719,7 @@ impl FastZlibCompressor {
         let mut pos = self.pos;
         let mut buffer = self.buffer;
         let mut nbits = self.nbits;
-        let max_out = (row_len / 258) * 2 + 16;
+        let max_out = ((row_len >> 8) * 2) + 16;
         if pos + max_out > BIT_BUF_LEN {
             Self::flush_bit_buf(buf, &mut pos, out);
         }
@@ -698,12 +765,14 @@ impl FastZlibCompressor {
         filtered: &mut [u8],
         out: &mut Vec<u8>,
     ) {
-        if filter_paeth_rgba_and_adler32(previous, row, filtered, &mut self.checksum)
-            && row.len() >= 4
-        {
+        // A Paeth-filtered RGBA row is all zero iff `row == previous`, so identical
+        // scanlines skip the filter pass and emit the all-zero row directly.
+        if row.len() >= 4 && rows_equal(row, previous) {
+            self.checksum.update_paeth_zero_row(row.len());
             self.write_all_zero_paeth_row(row.len(), out);
             return;
         }
+        filter_paeth_rgba_and_adler32(previous, row, filtered, &mut self.checksum);
         self.deflate_slice_no_checksum(filtered, out);
     }
 
@@ -725,10 +794,11 @@ impl FastZlibCompressor {
         let mut rest = data;
         let mut prev_was_zero = false;
 
-        // First byte of a PNG scanline is the filter tag (non-zero for Paeth); emit it up front
+        // First byte of a PNG scanline is the filter tag (always Paeth); emit it up front
         // so the remaining RGBA pixel bytes stay 4-byte aligned with `[dR, dG, dB, dA]`.
-        if rest.len() >= 5 && rest[0] != 0 {
-            let e = LITERAL_PACKED[rest[0] as usize];
+        debug_assert!(rest.len() < 5 || rest[0] == PNG_FILTER_PAETH);
+        if rest.len() >= 5 {
+            let e = LITERAL_PACKED[PNG_FILTER_PAETH as usize];
             Self::write_bits_branchless(
                 &mut buffer,
                 &mut nbits,
@@ -824,11 +894,12 @@ impl FastZlibCompressor {
         let mut rest = data;
         let mut prev_was_zero = false;
 
-        if rest.len() >= 5 && rest[0] != 0 {
+        debug_assert!(rest.len() < 5 || rest[0] == PNG_FILTER_PAETH);
+        if rest.len() >= 5 {
             if pos >= BIT_BUF_FLUSH {
                 Self::flush_bit_buf(buf, &mut pos, out);
             }
-            let e = LITERAL_PACKED[rest[0] as usize];
+            let e = LITERAL_PACKED[PNG_FILTER_PAETH as usize];
             Self::write_bits_branchless(
                 &mut buffer,
                 &mut nbits,
@@ -1057,5 +1128,42 @@ mod tests {
         }
         let all_zero = [0u8; 41];
         assert_eq!(scan_zero_run(&all_zero), (41, &[][..]));
+    }
+
+    #[test]
+    fn paeth_zero_row_checksum_matches_filter_bytes() {
+        for row_len in [4usize, 8, 12, 15, 16, 19, 20, 64, 4096, 5120, 5552, 20000] {
+            let mut filtered = vec![0u8; row_len + 1];
+            filtered[0] = PNG_FILTER_PAETH;
+            let mut expected = FastAdler32::new();
+            expected.update(b"prefix");
+            expected.update(&filtered);
+            let mut actual = FastAdler32::new();
+            actual.update(b"prefix");
+            actual.update_paeth_zero_row(row_len);
+            assert_eq!(actual.finish(), expected.finish(), "row_len {row_len}");
+        }
+    }
+
+    #[test]
+    fn equal_row_fast_path_matches_filtered_all_zero_row() {
+        let row = vec![17u8; 64];
+        let zeros = vec![0u8; row.len()];
+        let mut filtered = vec![0u8; row.len() + 1];
+
+        let mut fast_out = Vec::new();
+        let mut fast = FastZlibCompressor::new(&mut fast_out);
+        fast.write_paeth_row(&zeros, &row, &mut filtered, &mut fast_out);
+        fast.write_paeth_row(&row, &row, &mut filtered, &mut fast_out);
+        fast.finish(&mut fast_out);
+
+        let mut slow_out = Vec::new();
+        let mut slow = FastZlibCompressor::new(&mut slow_out);
+        slow.write_paeth_row(&zeros, &row, &mut filtered, &mut slow_out);
+        filter_paeth_rgba_and_adler32(&row, &row, &mut filtered, &mut slow.checksum);
+        slow.write_all_zero_paeth_row(row.len(), &mut slow_out);
+        slow.finish(&mut slow_out);
+
+        assert_eq!(fast_out, slow_out);
     }
 }
