@@ -203,14 +203,20 @@ function accessibilityTreeFallback(
 
 // The engine holds the whole tree in memory and hands it over in chunks; the pieces join as JSON.
 function readEngineTreeBytes(
-  bytes: { readonly byteLength: number; nextChunk(maxBytes: number): Uint8Array },
+  bytes: {
+    readonly byteLength: number;
+    nextChunk(maxBytes: number, out?: Uint8Array): Uint8Array;
+  },
   cdpMethod: string,
 ): RawJsonResult {
+  const chunkCap = 256 * 1024;
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true, fatal: true });
+  const scratch =
+    bytes.byteLength > 0 ? new Uint8Array(Math.min(bytes.byteLength, chunkCap)) : undefined;
   const pieces: string[] = [];
   let filled = 0;
   for (;;) {
-    const chunk = bytes.nextChunk(256 * 1024);
+    const chunk = bytes.nextChunk(chunkCap, scratch);
     if (chunk.byteLength === 0) break;
     filled += chunk.byteLength;
     const piece = decoder.decode(chunk, { stream: true });

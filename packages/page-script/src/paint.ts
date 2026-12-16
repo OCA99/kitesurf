@@ -20,32 +20,8 @@ const POOLED_SCENE_SLACK_BYTES = 64 * 1024;
 const pooledScenes: (ArrayBuffer | null)[] = [null, null];
 let pooledSceneTurn = 0;
 
-export function renderSceneRawPooled(
-  paint: DomHandle,
-  memory: WebAssembly.Memory | null,
-  ...args: Parameters<DomHandle["renderSceneRaw"]>
-): Uint8Array {
-  const [scrollX, scrollY, overdrawTop, overdrawBottom, omitBackground, clientWire] = args;
-  if (!memory) {
-    return paint.renderSceneRaw(
-      scrollX,
-      scrollY,
-      overdrawTop,
-      overdrawBottom,
-      omitBackground,
-      clientWire,
-    );
-  }
-  const len = paint.renderSceneRawStaged(
-    scrollX,
-    scrollY,
-    overdrawTop,
-    overdrawBottom,
-    omitBackground,
-    clientWire,
-  );
-  const staged = new Uint8Array(memory.buffer, paint.stagedScenePtr(), len);
-  if (len < POOLED_SCENE_MIN_BYTES) return staged.slice();
+function allocPooledScene(len: number): Uint8Array {
+  if (len < POOLED_SCENE_MIN_BYTES) return new Uint8Array(len);
   // Two buffers keep the previous RPC scene intact across one interleaved recording.
   const turn = pooledSceneTurn;
   pooledSceneTurn ^= 1;
@@ -54,9 +30,27 @@ export function renderSceneRawPooled(
     buffer = new ArrayBuffer(len + POOLED_SCENE_SLACK_BYTES / 2);
     pooledScenes[turn] = buffer;
   }
-  const scene = new Uint8Array(buffer, 0, len);
-  scene.set(staged);
-  return scene;
+  return new Uint8Array(buffer, 0, len);
+}
+
+export function renderSceneRawPooled(
+  paint: DomHandle,
+  scrollX: number,
+  scrollY: number,
+  overdrawTop: number,
+  overdrawBottom: number,
+  omitBackground: boolean,
+  clientWire: boolean,
+): Uint8Array {
+  return paint.renderSceneRaw(
+    scrollX,
+    scrollY,
+    overdrawTop,
+    overdrawBottom,
+    omitBackground,
+    clientWire,
+    allocPooledScene,
+  );
 }
 
 let paintPrepCount = 0;

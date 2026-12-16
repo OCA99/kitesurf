@@ -834,7 +834,7 @@ impl DomHandle {
         )
     }
 
-    #[wasm_bindgen(js_name = "renderSceneRaw")]
+    #[wasm_bindgen(js_name = "renderSceneRaw", return_into)]
     pub fn render_scene_raw(
         &self,
         scroll_x: i32,
@@ -852,38 +852,6 @@ impl DomHandle {
             client_wire,
             true,
         )
-    }
-
-    /// Keeps the raw scene in linear memory; `stagedScenePtr` locates its
-    /// bytes until the next call. JS can copy them into a pooled ArrayBuffer
-    /// instead of allocating one for every canvas frame.
-    #[wasm_bindgen(js_name = "renderSceneRawStaged")]
-    pub fn render_scene_raw_staged(
-        &self,
-        scroll_x: i32,
-        scroll_y: i32,
-        overdraw_top: u32,
-        overdraw_bottom: u32,
-        omit_background: bool,
-        client_wire: bool,
-    ) -> u32 {
-        let scene = self.render_scene_inner(
-            (scroll_x, scroll_y),
-            overdraw_top,
-            overdraw_bottom,
-            omit_background,
-            client_wire,
-            true,
-        );
-        let len = scene.len() as u32;
-        *self.staged_scene.borrow_mut() = scene;
-        len
-    }
-
-    /// Address of the last staged scene in linear memory.
-    #[wasm_bindgen(js_name = "stagedScenePtr")]
-    pub fn staged_scene_ptr(&self) -> u32 {
-        self.staged_scene.borrow().as_ptr() as u32
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]

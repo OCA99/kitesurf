@@ -718,7 +718,7 @@ impl OuterHtmlBytes {
     }
 
     /// Up to `max` (at least 1) further bytes; empty once everything has been read.
-    #[wasm_bindgen(js_name = "nextChunk")]
+    #[wasm_bindgen(js_name = "nextChunk", return_into)]
     pub fn next_chunk(&mut self, max: usize) -> &[u8] {
         self.next_chunk_inner(max)
     }

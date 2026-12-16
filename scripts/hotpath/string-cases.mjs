@@ -164,13 +164,14 @@ export function registerStringCases({ run, create, check, laidOut }) {
     "dom.outer-html-chunks",
     (state) => {
       const bytes = state.readers.pop();
-      return drain(bytes, () => bytes.nextChunk(CHUNK_BYTES));
+      return drain(bytes, () => bytes.nextChunk(CHUNK_BYTES, state.scratch));
     },
     {
       setup() {
         const dom = document();
         return {
           dom,
+          scratch: new Uint8Array(CHUNK_BYTES),
           readers: Array.from({ length: CHUNKS_BATCH }, () => dom.outerHTMLBytes(0, "", "")),
         };
       },

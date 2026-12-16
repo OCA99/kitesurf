@@ -876,8 +876,6 @@ pub struct DomHandle {
     rbi_image_cache: RefCell<HashMap<u64, crate::paint::scene_record::ImageInfo>>,
     /// Last recording that used each image, for evicting stale entries.
     rbi_image_recency: RefCell<RbiImageRecency>,
-    /// The last scene recorded for the host to copy out of linear memory (`stagedScenePtr`).
-    staged_scene: RefCell<Vec<u8>>,
     /// Shares blitz's single damage summary between screencast and other readers.
     damage_fanout: RefCell<DamageFanout>,
 }
@@ -1071,7 +1069,6 @@ impl DomHandle {
             rbi_font_bytes: RefCell::new(HashMap::new()),
             rbi_image_cache: RefCell::new(HashMap::new()),
             rbi_image_recency: RefCell::new(RbiImageRecency::default()),
-            staged_scene: RefCell::new(Vec::new()),
             damage_fanout: RefCell::new(DamageFanout::default()),
         }
     }
