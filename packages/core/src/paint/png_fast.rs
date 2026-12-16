@@ -311,6 +311,17 @@ fn paeth_u8x16(
     v128_bitselect(a, bc, use_a)
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn adler_add_pixel_diff(s1: u32, s2: u32, diff: u32) -> (u32, u32) {
+    let bytes = diff.to_le_bytes();
+    let b0 = u32::from(bytes[0]);
+    let b1 = u32::from(bytes[1]);
+    let b2 = u32::from(bytes[2]);
+    let b3 = u32::from(bytes[3]);
+    (s1 + b0 + b1 + b2 + b3, s2 + 4 * s1 + 4 * b0 + 3 * b1 + 2 * b2 + b3)
+}
+
 /// Paeth row filter fused with Adler-32 checksum update in one pass.
 pub(crate) fn filter_paeth_rgba_and_adler32(
     previous: &[u8],
@@ -340,13 +351,7 @@ pub(crate) fn filter_paeth_rgba_and_adler32(
             let d = i32x4_extract_lane::<0>(diff) as u32;
             let d4: &mut [u8; 4] = (&mut dst[..4]).try_into().unwrap();
             *d4 = d.to_le_bytes();
-            let bytes = d.to_le_bytes();
-            let b0 = u32::from(bytes[0]);
-            let b1 = u32::from(bytes[1]);
-            let b2 = u32::from(bytes[2]);
-            let b3 = u32::from(bytes[3]);
-            s2 += 4 * s1 + 4 * b0 + 3 * b1 + 2 * b2 + b3;
-            s1 += b0 + b1 + b2 + b3;
+            (s1, s2) = adler_add_pixel_diff(s1, s2, d);
         } else {
             for k in 0..row.len() {
                 let d = row[k].wrapping_sub(previous[k]);
@@ -454,13 +459,7 @@ pub(crate) fn filter_paeth_rgba_and_adler32(
                     let diff = i8x16_sub(cur, paeth_u8x16(a, b, c));
                     let d_px = i32x4_extract_lane::<0>(diff) as u32;
                     *dc = d_px.to_le_bytes();
-                    let bytes = d_px.to_le_bytes();
-                    let b0 = u32::from(bytes[0]);
-                    let b1 = u32::from(bytes[1]);
-                    let b2 = u32::from(bytes[2]);
-                    let b3 = u32::from(bytes[3]);
-                    s2 += 4 * s1 + 4 * b0 + 3 * b1 + 2 * b2 + b3;
-                    s1 += b0 + b1 + b2 + b3;
+                    (s1, s2) = adler_add_pixel_diff(s1, s2, d_px);
                     a_px = cur_px;
                     c_px = b_px;
                 }
