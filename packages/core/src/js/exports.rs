@@ -129,12 +129,7 @@ pub fn ks_import_scripts_literals(src: &str) -> Vec<String> {
 
 #[wasm_bindgen]
 pub fn ks_eval_sync(src: &str) -> String {
-    use boa_engine::{Context, Source};
-    let mut ctx = Context::default();
-    match ctx.eval(Source::from_bytes(src.as_bytes())) {
-        Ok(v) => v.display().to_string(),
-        Err(e) => format!("boa error: {}", e),
-    }
+    super::boa_eval::eval_sync_source(src)
 }
 
 #[wasm_bindgen]
