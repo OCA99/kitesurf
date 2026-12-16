@@ -1,0 +1,1968 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 18:28:55 +0000
+Subject: [PATCH] Optimize vello_common clip, strip, tile, flatten, and
+ viewport pooling for 0.5.0
+
+---
+ src/clip.rs            | 182 ++++++++++----------
+ src/encode.rs          | 294 +++++++++++++++++++++++--------
+ src/flatten_simd.rs    |  18 +-
+ src/strip.rs           | 381 ++++++++++++++++++-----------------------
+ src/strip_generator.rs | 247 ++++++++++++++++++++++++++
+ src/tile.rs            |  39 ++++-
+ src/util.rs            | 164 +++++++++++++++---
+ src/viewport.rs        | 163 +++++++++++++++++-
+ 8 files changed, 1081 insertions(+), 407 deletions(-)
+
+diff --git a/src/clip.rs b/src/clip.rs
+index cd1ad61..1a377c5 100644
+--- a/src/clip.rs
++++ b/src/clip.rs
+@@ -635,15 +635,20 @@ impl Region<'_> {
+     }
+ 
+     fn overlap_relationship(&self, other: &Region<'_>) -> OverlapRelationship {
+-        if self.end() <= other.start() {
++        let self_start = self.start();
++        let self_end = self.end();
++        let other_start = other.start();
++        let other_end = other.end();
++
++        if self_end <= other_start {
+             OverlapRelationship::Advance(Advance::Left)
+-        } else if self.start() >= other.end() {
++        } else if self_start >= other_end {
+             OverlapRelationship::Advance(Advance::Right)
+         } else {
+-            let start = self.start().max(other.start());
+-            let end = self.end().min(other.end());
++            let start = self_start.max(other_start);
++            let end = self_end.min(other_end);
+ 
+-            let shift = if self.end() <= other.end() {
++            let shift = if self_end <= other_end {
+                 Advance::Left
+             } else {
+                 Advance::Right
+@@ -660,8 +665,14 @@ impl Region<'_> {
+ 
+ /// An iterator of strip and fill regions of a single strip row.
+ struct RowIterator<'a> {
+-    /// The path in question.
+-    input: PathDataRef<'a>,
++    /// The alpha buffer of the path.
++    alphas: &'a [u8],
++    /// The current strip.
++    cur: &'a Strip,
++    /// The strip following `cur`.
++    next: &'a Strip,
++    /// The strips following `next`.
++    rest: &'a [Strip],
+     /// The strip row we want to iterate over.
+     strip_y: u16,
+     /// The index of the current strip.
+@@ -676,12 +687,25 @@ struct RowIterator<'a> {
+ impl<'a> RowIterator<'a> {
+     fn new(input: PathDataRef<'a>, cur_idx: &'a mut usize, strip_y: u16) -> Self {
+         // Forward the index until we have found the right strip.
+-        while input.strips[*cur_idx].strip_y() < strip_y {
+-            *cur_idx += 1;
++        let mut idx = *cur_idx;
++        while input.strips[idx].strip_y() < strip_y {
++            idx += 1;
+         }
++        *cur_idx = idx;
++
++        let (cur, next, rest) = match &input.strips[idx..] {
++            [cur, next, rest @ ..] => (cur, next, rest),
++            _ => {
++                let cur = &input.strips[idx];
++                (cur, cur, &[][..])
++            }
++        };
+ 
+         Self {
+-            input,
++            alphas: input.alphas,
++            cur,
++            next,
++            rest,
+             cur_idx,
+             strip_y,
+             on_strip: true,
+@@ -689,42 +713,12 @@ impl<'a> RowIterator<'a> {
+     }
+ 
+     #[inline(always)]
+-    fn cur_strip(&self) -> &Strip {
+-        &self.input.strips[*self.cur_idx]
+-    }
+-
+-    #[inline(always)]
+-    fn next_strip(&self) -> &Strip {
+-        &self.input.strips[*self.cur_idx + 1]
+-    }
+-
+-    #[inline(always)]
+-    fn cur_strip_width(&self) -> u16 {
+-        let cur = self.cur_strip();
+-        let next = self.next_strip();
+-        ((next.alpha_idx() - cur.alpha_idx()) / Tile::HEIGHT as u32) as u16
+-    }
+-
+-    #[inline(always)]
+-    fn cur_strip_alphas(&self) -> &'a [u8] {
+-        let cur = self.cur_strip();
+-        let next = self.next_strip();
+-        &self.input.alphas[cur.alpha_idx() as usize..next.alpha_idx() as usize]
+-    }
+-
+-    fn cur_strip_fill_area(&self) -> Option<FillRegion> {
+-        let next = self.next_strip();
+-
+-        // Note that if the next strip happens to be on the next line, it will always have
+-        // zero winding so we don't need to special case this.
+-        if next.fill_gap() {
+-            let cur = self.cur_strip();
+-            let x = cur.x + self.cur_strip_width();
+-            let width = next.x - x;
+-
+-            (width > 0).then_some(FillRegion { start: x, width })
+-        } else {
+-            None
++    fn advance(&mut self) {
++        *self.cur_idx += 1;
++        self.cur = self.next;
++        if let [next, rest @ ..] = self.rest {
++            self.next = next;
++            self.rest = rest;
+         }
+     }
+ }
+@@ -735,56 +729,66 @@ impl<'a> Iterator for RowIterator<'a> {
+     #[inline(always)]
+     fn next(&mut self) -> Option<Self::Item> {
+         loop {
+-            // If we are currently not on a strip, we want to yield a filled region in case there is one.
+-            if !self.on_strip {
+-                // Flip boolean flag so we will yield a strip in the next iteration.
+-                self.on_strip = true;
+-
+-                // if we have a filled area, yield it and return. Otherwise, do nothing and we will
+-                // instead yield the next strip below. In any case, we need to advance the current index
+-                // so that we point to the next strip now.
+-                if let Some(fill_area) = self.cur_strip_fill_area() {
+-                    *self.cur_idx += 1;
+-
+-                    return Some(Region::Fill(fill_area));
+-                } else {
+-                    *self.cur_idx += 1;
++            if self.on_strip {
++                self.on_strip = false;
++                let cur = self.cur;
++
++                // If the current strip is sentinel or not within our target row, terminate.
++                if cur.is_sentinel() || cur.strip_y() != self.strip_y {
++                    return None;
+                 }
+-            }
+ 
+-            // If we reached this point, we will yield a strip this iteration, so toggle the flag
+-            // so that in the next iteration, we yield a filled region instead.
+-            self.on_strip = false;
++                let next = self.next;
++                let cur_alpha = cur.alpha_idx();
++                let next_alpha = next.alpha_idx();
++                let width = ((next_alpha - cur_alpha) / Tile::HEIGHT as u32) as u16;
++
++                // Zero-width strips only act as markers for cheaply delimiting the width
++                // of filled regions, but are not actually relevant for clipping. This is assuming that
++                // zero-width strips can only appear at the end of a row, see the comment in
++                // `Strip::emit_culled_background`.
++                if width == 0 {
++                    debug_assert!(
++                        next.is_sentinel() || next.strip_y() != self.strip_y,
++                        "zero-width strips must only appear at the end of a row"
++                    );
+ 
+-            // If the current strip is sentinel or not within our target row, terminate.
+-            if self.cur_strip().is_sentinel() || self.cur_strip().strip_y() != self.strip_y {
+-                return None;
+-            }
++                    continue;
++                }
+ 
+-            // Calculate the dimensions of the strip and yield it.
+-            let x = self.cur_strip().x;
+-            let width = self.cur_strip_width();
+-
+-            // Zero-width strips only act as markers for cheaply delimiting the width
+-            // of filled regions, but are not actually relevant for clipping. This is assuming that
+-            // zero-width strips can only appear at the end of a row, see the comment in
+-            // `Strip::emit_culled_background`.
+-            if width == 0 {
+-                debug_assert!(
+-                    self.next_strip().is_sentinel() || self.next_strip().strip_y() != self.strip_y,
+-                    "zero-width strips must only appear at the end of a row"
+-                );
+-
+-                continue;
++                let x = cur.x;
++                let alphas = &self.alphas[cur_alpha as usize..next_alpha as usize];
++
++                return Some(Region::Strip(StripRegion {
++                    start: x,
++                    width,
++                    alphas,
++                }));
+             }
+ 
+-            let alphas = self.cur_strip_alphas();
++            // Flip boolean flag so we will yield a strip in the next iteration.
++            self.on_strip = true;
++            let cur = self.cur;
++            let next = self.next;
++
++            // Note that if the next strip happens to be on the next line, it will always have
++            // zero winding so we don't need to special case this.
++            if next.fill_gap() {
++                let cur_alpha = cur.alpha_idx();
++                let next_alpha = next.alpha_idx();
++                let strip_width = ((next_alpha - cur_alpha) / Tile::HEIGHT as u32) as u16;
++                let x = cur.x + strip_width;
++                let width = next.x - x;
++
++                if width > 0 {
++                    self.advance();
++                    return Some(Region::Fill(FillRegion { start: x, width }));
++                }
++            }
+ 
+-            return Some(Region::Strip(StripRegion {
+-                start: x,
+-                width,
+-                alphas,
+-            }));
++            // Advance to the next strip; `on_strip` is still true, so the next iteration yields
++            // the strip.
++            self.advance();
+         }
+     }
+ }
+diff --git a/src/encode.rs b/src/encode.rs
+index 26aa1db..feed3f4 100644
+--- a/src/encode.rs
++++ b/src/encode.rs
+@@ -51,6 +51,10 @@ use peniko::kurbo::common::FloatFuncs as _;
+ 
+ const DEGENERATE_THRESHOLD: f32 = 1.0e-6;
+ const NUDGE_VAL: f32 = 1.0e-7;
++// Cap the backward scan for a matching gradient so encoding stays linear in paints.
++const MAX_GRADIENT_PAINT_LOOKBACK: usize = 64;
++// Cap the number of distinct gradients compared before giving up on sharing.
++const MAX_GRADIENT_CANDIDATES: usize = 16;
+ #[cfg(feature = "std")]
+ fn exp(val: f32) -> f32 {
+     val.exp()
+@@ -94,33 +98,31 @@ impl EncodeExt for Gradient {
+             return Some(paint);
+         }
+ 
+-        let mut may_have_transparency = self.stops.iter().any(|s| s.color.components[3] != 1.0);
+-
+-        let mut base_transform;
+-
+-        let mut stops = Cow::Borrowed(&self.stops.0);
+-
+-        let first_stop = &stops[0];
+-        let last_stop = &stops[stops.len() - 1];
+-
+-        if first_stop.offset != 0.0 || last_stop.offset != 1.0 {
+-            let mut vec = stops.to_smallvec();
+-
+-            if first_stop.offset != 0.0 {
+-                let mut first_stop = *first_stop;
+-                first_stop.offset = 0.0;
+-                vec.insert(0, first_stop);
++        let mut checked_gradients = 0usize;
++        let mut prev_match = None;
++        for paint in paints.iter().rev().take(MAX_GRADIENT_PAINT_LOOKBACK) {
++            let EncodedPaint::Gradient(gradient) = paint else {
++                continue;
++            };
++            checked_gradients += 1;
++            if gradient.cache_key.0.matches(
++                &self.stops,
++                self.interpolation_cs,
++                self.interpolation_alpha_space,
++                self.hue_direction,
++            ) {
++                prev_match = Some(gradient);
++                break;
+             }
+-
+-            if last_stop.offset != 1.0 {
+-                let mut last_stop = *last_stop;
+-                last_stop.offset = 1.0;
+-                vec.push(last_stop);
++            if checked_gradients >= MAX_GRADIENT_CANDIDATES {
++                break;
+             }
+-
+-            stops = Cow::Owned(vec);
+         }
+ 
++        let mut may_have_transparency = self.stops.iter().any(|s| s.color.components[3] != 1.0);
++
++        let mut base_transform;
++
+         let kind = match self.kind {
+             GradientKind::Linear(LinearGradientPosition { start: p0, end: p1 }) => {
+                 // We update the transform currently in-place, such that the gradient line always
+@@ -198,50 +200,55 @@ impl EncodeExt for Gradient {
+             }
+         };
+ 
+-        let ranges = encode_stops(
+-            &stops,
+-            self.interpolation_cs,
+-            self.hue_direction,
+-            self.interpolation_alpha_space,
+-        );
+-
+-        // This represents the transform that needs to be applied to the starting point of a
+-        // command before starting with the rendering.
+         // First we need to account for the base transform of the shader, then
+         // we need to apply the _inverse_ paint transform to the point so that we can account
+         // for the paint transform of the render context.
+         let transform = base_transform * inverse_transform;
+ 
+-        // One possible approach to calculating the positions would be to apply the above
+-        // transform to each rendered pixel. Instead, renderers apply the transform to the first
+-        // pixel of a span and then incrementally update the current x/y position.
+-        //
+-        // Pixels are rendered in column-major order: for a specific x, we calculate the values for
+-        // all y coordinates before incrementing x. To update the position incrementally, we
+-        // calculate how the transform affects the x/y unit vectors and use those as the step deltas.
+         let (x_advance, y_advance) = x_y_advances(&transform);
+-
+-        let cache_key = CacheKey(GradientCacheKey {
+-            stops: self.stops.clone(),
+-            interpolation_cs: self.interpolation_cs,
+-            interpolation_alpha_space: self.interpolation_alpha_space,
+-            hue_direction: self.hue_direction,
+-        });
+-
+         let has_undefined = kind.has_undefined();
+ 
+         // Callers often fill one gradient many times in a row, e.g. once per background tile.
+         // The ranges, and so the LUTs, depend only on the cache key, so share the previous
+-        // gradient's LUTs when the keys match. Stopping at the last gradient keeps it O(1)
+-        // amortised: each non-gradient paint is passed over by at most one lookup.
+-        let (u8_lut, f32_lut) = match paints.iter().rev().find_map(|paint| match paint {
+-            EncodedPaint::Gradient(gradient) => Some(gradient),
+-            _ => None,
+-        }) {
+-            Some(prev) if prev.cache_key == cache_key => {
+-                (share_lut(&prev.u8_lut), share_lut(&prev.f32_lut))
++        // gradient's ranges and LUTs when the keys match.
++        let (ranges, u8_lut, f32_lut, cache_key) = if let Some(prev) = prev_match {
++            (
++                alloc::sync::Arc::clone(&prev.ranges),
++                share_lut(&prev.u8_lut),
++                share_lut(&prev.f32_lut),
++                prev.cache_key.clone(),
++            )
++        } else {
++            let mut stops = Cow::Borrowed(&self.stops.0);
++            let first_stop = &stops[0];
++            let last_stop = &stops[stops.len() - 1];
++            if first_stop.offset != 0.0 || last_stop.offset != 1.0 {
++                let mut vec = stops.to_smallvec();
++                if first_stop.offset != 0.0 {
++                    let mut first_stop = *first_stop;
++                    first_stop.offset = 0.0;
++                    vec.insert(0, first_stop);
++                }
++                if last_stop.offset != 1.0 {
++                    let mut last_stop = *last_stop;
++                    last_stop.offset = 1.0;
++                    vec.push(last_stop);
++                }
++                stops = Cow::Owned(vec);
+             }
+-            _ => (LutCell::default(), LutCell::default()),
++            let ranges = alloc::sync::Arc::from(encode_stops(
++                &stops,
++                self.interpolation_cs,
++                self.hue_direction,
++                self.interpolation_alpha_space,
++            ));
++            let cache_key = CacheKey(GradientCacheKey {
++                stops: self.stops.clone(),
++                interpolation_cs: self.interpolation_cs,
++                interpolation_alpha_space: self.interpolation_alpha_space,
++                hue_direction: self.hue_direction,
++            });
++            (ranges, LutCell::default(), LutCell::default(), cache_key)
+         };
+ 
+         let encoded = EncodedGradient {
+@@ -842,7 +849,7 @@ pub struct EncodedGradient {
+     /// How much to advance into the x/y direction for one step in the y direction.
+     pub y_advance: Vec2,
+     /// The color ranges of the gradient.
+-    pub ranges: Vec<GradientRange>,
++    pub ranges: alloc::sync::Arc<[GradientRange]>,
+     /// The extend of the gradient.
+     pub extend: Extend,
+     /// Whether the gradient requires `source_over` compositing.
+@@ -880,6 +887,22 @@ pub struct GradientCacheKey {
+     pub hue_direction: HueDirection,
+ }
+ 
++impl GradientCacheKey {
++    /// Whether this key's color-affecting fields match the given values.
++    pub fn matches(
++        &self,
++        stops: &ColorStops,
++        interpolation_cs: ColorSpaceTag,
++        interpolation_alpha_space: InterpolationAlphaSpace,
++        hue_direction: HueDirection,
++    ) -> bool {
++        self.interpolation_cs == interpolation_cs
++            && self.interpolation_alpha_space == interpolation_alpha_space
++            && self.hue_direction == hue_direction
++            && self.stops.bit_eq(stops)
++    }
++}
++
+ impl BitHash for GradientCacheKey {
+     fn bit_hash<H: Hasher>(&self, state: &mut H) {
+         self.stops.bit_hash(state);
+@@ -891,10 +914,12 @@ impl BitHash for GradientCacheKey {
+ 
+ impl BitEq for GradientCacheKey {
+     fn bit_eq(&self, other: &Self) -> bool {
+-        self.interpolation_cs == other.interpolation_cs
+-            && self.interpolation_alpha_space == other.interpolation_alpha_space
+-            && self.hue_direction == other.hue_direction
+-            && self.stops.bit_eq(&other.stops)
++        self.matches(
++            &other.stops,
++            other.interpolation_cs,
++            other.interpolation_alpha_space,
++            other.hue_direction,
++        )
+     }
+ }
+ 
+@@ -1316,16 +1341,68 @@ mod tests {
+         premultiplied.encode_into(&mut paints, Affine::IDENTITY, None);
+         unpremultiplied.encode_into(&mut paints, Affine::IDENTITY, None);
+ 
+-        let [
+-            EncodedPaint::Gradient(premultiplied),
+-            EncodedPaint::Gradient(unpremultiplied),
+-        ] = paints.as_slice()
++        let [EncodedPaint::Gradient(premultiplied), EncodedPaint::Gradient(unpremultiplied)] =
++            paints.as_slice()
+         else {
+             panic!("expected two gradient paints");
+         };
+         assert_ne!(premultiplied.cache_key, unpremultiplied.cache_key);
+     }
+ 
++    #[test]
++    fn gradient_cache_key_matches_checks_all_fields() {
++        let mut paints = vec![];
++        let gradient = two_stop_gradient();
++        gradient.encode_into(&mut paints, Affine::IDENTITY, None);
++        let [EncodedPaint::Gradient(encoded)] = paints.as_slice() else {
++            panic!("expected one gradient paint");
++        };
++        let key = &encoded.cache_key.0;
++
++        assert!(key.matches(
++            &gradient.stops,
++            gradient.interpolation_cs,
++            gradient.interpolation_alpha_space,
++            gradient.hue_direction,
++        ));
++
++        let mut other_stops = gradient.stops.clone();
++        other_stops.0[0].offset = 0.5;
++        assert!(!key.matches(
++            &other_stops,
++            gradient.interpolation_cs,
++            gradient.interpolation_alpha_space,
++            gradient.hue_direction,
++        ));
++
++        let mut other = gradient.clone();
++        other.interpolation_cs = crate::color::ColorSpaceTag::LinearSrgb;
++        assert!(!key.matches(
++            &other.stops,
++            other.interpolation_cs,
++            other.interpolation_alpha_space,
++            other.hue_direction,
++        ));
++
++        let mut other = gradient.clone();
++        other.interpolation_alpha_space = InterpolationAlphaSpace::Unpremultiplied;
++        assert!(!key.matches(
++            &other.stops,
++            other.interpolation_cs,
++            other.interpolation_alpha_space,
++            other.hue_direction,
++        ));
++
++        let mut other = gradient.clone();
++        other.hue_direction = crate::color::HueDirection::Longer;
++        assert!(!key.matches(
++            &other.stops,
++            other.interpolation_cs,
++            other.interpolation_alpha_space,
++            other.hue_direction,
++        ));
++    }
++
+     #[test]
+     fn gradient_one_stop() {
+         let mut buf = vec![];
+@@ -1730,6 +1807,24 @@ mod tests {
+         assert_eq!(first_lut_entry(encoded[0]).1, super::MAX_GRADIENT_LUT_SIZE);
+     }
+ 
++    #[test]
++    fn alternating_equal_gradients_share_ranges() {
++        let mut paints = vec![];
++        let a = hard_stop_dot(Color::BLACK);
++        let b = hard_stop_dot(Color::new([0.0, 0.0, 1.0, 1.0]));
++        a.encode_into(&mut paints, Affine::IDENTITY, None);
++        b.encode_into(&mut paints, Affine::IDENTITY, None);
++        a.encode_into(&mut paints, Affine::translate((8.0, 0.0)), None);
++        b.encode_into(&mut paints, Affine::translate((0.0, 8.0)), None);
++
++        let encoded = gradients(&paints);
++        assert_eq!(encoded.len(), 4);
++        let (a0, b0, a1, b1) = (encoded[0], encoded[1], encoded[2], encoded[3]);
++        assert!(alloc::sync::Arc::ptr_eq(&a0.ranges, &a1.ranges));
++        assert!(alloc::sync::Arc::ptr_eq(&b0.ranges, &b1.ranges));
++        assert!(!alloc::sync::Arc::ptr_eq(&a0.ranges, &b0.ranges));
++    }
++
+     #[cfg(feature = "std")]
+     #[test]
+     fn non_gradient_paint_between_equal_gradients_keeps_sharing() {
+@@ -1761,14 +1856,79 @@ mod tests {
+         black.encode_into(&mut paints, Affine::IDENTITY, None);
+         white.encode_into(&mut paints, Affine::IDENTITY, None);
+         unpremultiplied.encode_into(&mut paints, Affine::IDENTITY, None);
+-        // Only the last gradient is compared, so returning to an earlier one builds a new LUT.
++        // A recent gradient is scanned, so returning to an earlier one reuses its LUT.
+         black.encode_into(&mut paints, Affine::IDENTITY, None);
+ 
+         let encoded = gradients(&paints);
+         assert!(!shares_luts(encoded[0], encoded[1]));
+         assert!(!shares_luts(encoded[1], encoded[2]));
+         assert!(!shares_luts(encoded[2], encoded[3]));
+-        assert!(!shares_luts(encoded[0], encoded[3]));
++        assert!(shares_luts(encoded[0], encoded[3]));
+         assert_ne!(first_lut_entry(encoded[0]).0, first_lut_entry(encoded[1]).0);
+     }
++
++    #[test]
++    fn gradient_sharing_respects_candidate_limit() {
++        let mut paints = vec![];
++        let a = hard_stop_dot(Color::BLACK);
++        a.encode_into(&mut paints, Affine::IDENTITY, None);
++        for i in 1..=15 {
++            hard_stop_dot(Color::new([i as f32 / 32.0, 0.0, 0.0, 1.0])).encode_into(
++                &mut paints,
++                Affine::IDENTITY,
++                None,
++            );
++        }
++        a.encode_into(&mut paints, Affine::IDENTITY, None);
++
++        let encoded = gradients(&paints);
++        assert_eq!(encoded.len(), 17);
++        // The earlier gradient is the 16th candidate, so it still matches.
++        assert!(alloc::sync::Arc::ptr_eq(
++            &encoded[0].ranges,
++            &encoded[16].ranges
++        ));
++
++        let mut paints = vec![];
++        a.encode_into(&mut paints, Affine::IDENTITY, None);
++        for i in 1..=16 {
++            hard_stop_dot(Color::new([i as f32 / 32.0, 0.0, 0.0, 1.0])).encode_into(
++                &mut paints,
++                Affine::IDENTITY,
++                None,
++            );
++        }
++        a.encode_into(&mut paints, Affine::IDENTITY, None);
++
++        let encoded = gradients(&paints);
++        assert_eq!(encoded.len(), 18);
++        // The 16th candidate is not a match, so the scan stops before reaching A.
++        assert!(!alloc::sync::Arc::ptr_eq(
++            &encoded[0].ranges,
++            &encoded[17].ranges
++        ));
++    }
++
++    #[test]
++    fn gradient_sharing_respects_paint_lookback() {
++        let a = hard_stop_dot(Color::BLACK);
++
++        for count in [63, 64, 65] {
++            let mut paints = vec![];
++            a.encode_into(&mut paints, Affine::IDENTITY, None);
++            for _ in 0..count {
++                opaque_image().encode_into(&mut paints, Affine::IDENTITY, None);
++            }
++            a.encode_into(&mut paints, Affine::IDENTITY, None);
++
++            let encoded = gradients(&paints);
++            assert_eq!(encoded.len(), 2);
++            let shared = alloc::sync::Arc::ptr_eq(&encoded[0].ranges, &encoded[1].ranges);
++            assert_eq!(
++                shared,
++                count < super::MAX_GRADIENT_PAINT_LOOKBACK,
++                "{count} paints between copies"
++            );
++        }
++    }
+ }
+diff --git a/src/flatten_simd.rs b/src/flatten_simd.rs
+index 05fc56d..ad49929 100644
+--- a/src/flatten_simd.rs
++++ b/src/flatten_simd.rs
+@@ -223,7 +223,7 @@ pub(crate) fn flatten<S: Simd>(
+                     // from the origin, so we flatten it relative to its start point instead. This
+                     // way, the same curve is flattened the same way regardless of its position.
+                     let origin = p0.to_vec2();
+-                    let c = CubicBez::new(p0 - origin, p1 - origin, p2 - origin, p3 - origin);
++                    let c = CubicBez::new(Point::ZERO, p1 - origin, p2 - origin, p3 - origin);
+                     let max = flatten_cubic_simd(simd, c, flatten_ctx);
+ 
+                     for p in &flatten_ctx.flattened_cubics[1..max - 1] {
+@@ -372,6 +372,22 @@ pub struct FlattenCtx {
+     flattened_cubics: Vec<Point32>,
+ }
+ 
++impl FlattenCtx {
++    /// Drop an oversized flattened-cubic buffer so a pooled generator does not retain it.
++    pub(crate) fn trim_oversized(&mut self) {
++        if self.flattened_cubics.capacity() > 4_096 {
++            self.flattened_cubics = Vec::new();
++        } else {
++            self.flattened_cubics.clear();
++        }
++    }
++
++    #[cfg(test)]
++    pub(crate) fn flattened_cubics_capacity(&self) -> usize {
++        self.flattened_cubics.capacity()
++    }
++}
++
+ #[inline(always)]
+ fn is_finite_simd<S: Simd>(x: f32x4<S>) -> mask32x4<S> {
+     let simd = x.simd;
+diff --git a/src/strip.rs b/src/strip.rs
+index 2d786fa..b7e2528 100644
+--- a/src/strip.rs
++++ b/src/strip.rs
+@@ -125,20 +125,26 @@ pub fn visit_strip_fill_segments<C>(
+         return;
+     }
+ 
+-    for pair in strips.windows(2) {
+-        let strip = pair[0];
+-        let tile_y = strip.strip_y();
++    let mut strip = strips[0];
++    let mut tile_y = strip.strip_y();
++    let mut alpha_idx = strip.alpha_idx();
+ 
++    for &next_strip in &strips[1..] {
+         // Skip strips that are outside the viewport vertically.
+         if tile_y < tile_bounds.y0 {
++            strip = next_strip;
++            tile_y = strip.strip_y();
++            alpha_idx = strip.alpha_idx();
+             continue;
+         }
+         if tile_y >= tile_bounds.y1 {
+             break;
+         }
+ 
+-        let next_strip = pair[1];
+-        let strip_width = strip.width_to(&next_strip);
++        let next_alpha_idx = next_strip.alpha_idx();
++        let col = alpha_idx / u32::from(Tile::HEIGHT);
++        let next_col = next_alpha_idx / u32::from(Tile::HEIGHT);
++        let strip_width = next_col.saturating_sub(col) as u16;
+ 
+         debug_assert_eq!(
+             strip.x % Tile::WIDTH,
+@@ -167,7 +173,7 @@ pub fn visit_strip_fill_segments<C>(
+                         tile_y,
+                     },
+                     // Make sure to recalculate the index in case we had to clip.
+-                    alpha_idx: strip.alpha_idx()
++                    alpha_idx: alpha_idx
+                         + u32::from(tile_x0 - strip_tile_x0)
+                             * u32::from(Tile::WIDTH)
+                             * u32::from(Tile::HEIGHT),
+@@ -192,6 +198,10 @@ pub fn visit_strip_fill_segments<C>(
+                 );
+             }
+         }
++
++        strip = next_strip;
++        tile_y = strip.strip_y();
++        alpha_idx = strip.alpha_idx();
+     }
+ }
+ 
+@@ -318,16 +328,43 @@ pub fn render(
+     aliasing_threshold: Option<u8>,
+     lines: &[Line],
+ ) {
+-    dispatch!(level, simd => render_impl(simd,
+-                                         tiles,
+-                                         strip_buf,
+-                                         alpha_buf,
+-                                         fill_rule,
+-                                         aliasing_threshold,
+-                                         lines));
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    if let Some(simd) = level.as_wasm_simd128() {
++        use core::arch::wasm32::{f32x4_pmax, f32x4_pmin};
++        render_impl(
++            simd,
++            tiles,
++            strip_buf,
++            alpha_buf,
++            fill_rule,
++            aliasing_threshold,
++            lines,
++            // Both `pmax` and `pmin` take `b` (finite) when `a` is NaN, in one instruction.
++            |a, b| f32x4_pmax(b.into(), a.into()).simd_into(simd),
++            |a, b| f32x4_pmin(b.into(), a.into()).simd_into(simd),
++        );
++        return;
++    }
++    dispatch!(level, simd => render_impl(
++        simd,
++        tiles,
++        strip_buf,
++        alpha_buf,
++        fill_rule,
++        aliasing_threshold,
++        lines,
++        |a: f32x4<_>, b: f32x4<_>| {
++            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
++            { a.max(b) }
++            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
++            { a.max_precise(b) }
++        },
++        |a: f32x4<_>, b: f32x4<_>| a.min(b),
++    ));
+ }
+ 
+ #[inline(always)]
++#[expect(clippy::too_many_arguments, reason = "internal render loop helper")]
+ fn render_impl<S: Simd>(
+     s: S,
+     tiles: &Tiles,
+@@ -336,6 +373,8 @@ fn render_impl<S: Simd>(
+     fill_rule: Fill,
+     aliasing_threshold: Option<u8>,
+     lines: &[Line],
++    pmax_finite_rhs: impl Fn(f32x4<S>, f32x4<S>) -> f32x4<S>,
++    pmin_finite_rhs: impl Fn(f32x4<S>, f32x4<S>) -> f32x4<S>,
+ ) {
+     let row_windings = &tiles.windings.coarse;
+     let has_culled_tiles = tiles.has_culled_tiles();
+@@ -437,15 +476,11 @@ fn render_impl<S: Simd>(
+         should_fill(winding_delta) && !left_viewport,
+     );
+ 
+-    for (tile_idx, tile) in tiles.iter().copied().chain([Tile::SENTINEL]).enumerate() {
+-        let line = lines[tile.line_idx() as usize];
+-        let tile_left_x = f32::from(tile.x) * f32::from(Tile::WIDTH);
+-        let tile_top_y = f32::from(tile.y) * f32::from(Tile::HEIGHT);
+-        let p0_x = line.p0.x - tile_left_x;
+-        let p0_y = line.p0.y - tile_top_y;
+-        let p1_x = line.p1.x - tile_left_x;
+-        let p1_y = line.p1.y - tile_top_y;
++    let px_top_y = f32x4::simd_from(s, [0., 1., 2., 3.]);
++    let px_bottom_y = 1. + px_top_y;
++    let simd_zero = f32x4::splat(s, 0.0);
+ 
++    for tile in tiles.iter().copied().chain([Tile::SENTINEL]) {
+         // Push out the winding as an alpha mask when we move to the next location (i.e., a tile
+         // without the same location).
+         if !prev_tile.same_loc(&tile) {
+@@ -459,11 +494,7 @@ fn render_impl<S: Simd>(
+                         let area = location_winding[x];
+                         let coverage = area.abs();
+                         let mulled = coverage.mul_add(p2, p1);
+-                        // Note that we are not storing the location winding here but the actual
+-                        // alpha value as f32, so we reuse the variable as a temporary storage.
+-                        // Also note that we need the `min` here because the winding can be > 1
+-                        // and thus the calculated alpha value need to be clamped to 255.
+-                        location_winding[x] = mulled.min(p2);
++                        location_winding[x] = pmin_finite_rhs(mulled, p2);
+                     }
+                 }
+                 Fill::EvenOdd => {
+@@ -477,9 +508,7 @@ fn render_impl<S: Simd>(
+                         let im1 = area.mul_add(p1, p1).floor();
+                         let coverage = p2.mul_add(im1, area).abs();
+                         let mulled = p3.mul_add(coverage, p1);
+-                        // TODO: It is possible that, unlike for `NonZero`, we don't need the `min`
+-                        // here.
+-                        location_winding[x] = mulled.min(p3);
++                        location_winding[x] = pmin_finite_rhs(mulled, p3);
+                     }
+                 }
+             };
+@@ -503,74 +532,84 @@ fn render_impl<S: Simd>(
+             for x in 0..Tile::WIDTH as usize {
+                 location_winding[x] = accumulated_winding;
+             }
+-        }
+ 
+-        // Push out the strip if we're moving to a next strip.
+-        if !prev_tile.same_loc(&tile) && !prev_tile.prev_loc(&tile) {
+-            debug_assert_eq!(
+-                (prev_tile.x as u32 + 1) * Tile::WIDTH as u32 - strip.x as u32,
+-                ((alpha_buf.len() - strip.alpha_idx() as usize) / usize::from(Tile::HEIGHT)) as u32,
+-                "The number of columns written to the alpha buffer should equal the number of columns spanned by this strip."
+-            );
+-            strip_buf.push(strip);
+-
+-            let is_sentinel = tile_idx == tiles.len() as usize;
+-            let left_viewport = tile.x == 0;
+-            if !prev_tile.same_row(&tile) {
+-                // Emit a final strip in the row if there is non-zero winding for the sparse fill
+-                if winding_delta != 0 {
+-                    strip_buf.push(Strip::new(
+-                        viewport_width,
+-                        prev_tile.y * Tile::HEIGHT,
+-                        alpha_buf.len() as u32,
+-                        should_fill(winding_delta),
+-                    ));
+-                }
++            // Push out the strip if we're moving to a next strip.
++            if !prev_tile.prev_loc(&tile) {
++                debug_assert_eq!(
++                    (prev_tile.x as u32 + 1) * Tile::WIDTH as u32 - strip.x as u32,
++                    ((alpha_buf.len() - strip.alpha_idx() as usize) / usize::from(Tile::HEIGHT))
++                        as u32,
++                    "The number of columns written to the alpha buffer should equal the number of columns spanned by this strip."
++                );
++                strip_buf.push(strip);
++
++                let is_sentinel = tile.is_sentinel();
++                let left_viewport = tile.x == 0;
++                if !prev_tile.same_row(&tile) {
++                    // Emit a final strip in the row if there is non-zero winding for the sparse fill
++                    if winding_delta != 0 {
++                        strip_buf.push(Strip::new(
++                            viewport_width,
++                            prev_tile.y * Tile::HEIGHT,
++                            alpha_buf.len() as u32,
++                            should_fill(winding_delta),
++                        ));
++                    }
++
++                    // Logic identical to the start (see above): fill any vertical gaps (empty rows)
++                    // between the previous and current tile using the row windings.
++                    if has_culled_tiles && !is_sentinel {
++                        Strip::emit_culled_background(
++                            prev_tile.y + 1,
++                            tile.y,
++                            viewport_width,
++                            strip_buf,
++                            alpha_buf,
++                            &tiles.windings,
++                            should_fill,
++                        );
++
++                        let (wd, acc) =
++                            emit_captive_strip(tile.y, left_viewport, strip_buf, alpha_buf);
++                        winding_delta = wd;
++                        accumulated_winding = acc;
++                    } else {
++                        winding_delta = 0;
++                        accumulated_winding = simd_zero;
++                    };
+ 
+-                // Logic identical to the start (see above): fill any vertical gaps (empty rows)
+-                // between the previous and current tile using the row windings.
+-                if has_culled_tiles && !is_sentinel {
+-                    Strip::emit_culled_background(
+-                        prev_tile.y + 1,
+-                        tile.y,
+-                        viewport_width,
+-                        strip_buf,
+-                        alpha_buf,
+-                        &tiles.windings,
+-                        should_fill,
+-                    );
+-
+-                    let (wd, acc) = emit_captive_strip(tile.y, left_viewport, strip_buf, alpha_buf);
+-                    winding_delta = wd;
+-                    accumulated_winding = acc;
++                    #[expect(clippy::needless_range_loop, reason = "dimension clarity")]
++                    for x in 0..Tile::WIDTH as usize {
++                        location_winding[x] = accumulated_winding;
++                    }
+                 } else {
+-                    winding_delta = 0;
+-                    accumulated_winding = f32x4::splat(s, 0.0);
+-                };
++                    // Note: this fill is mathematically not necessary. It provides a way to reduce
++                    // accumulation of float rounding errors.
++                    accumulated_winding = f32x4::splat(s, winding_delta as f32);
++                }
+ 
+-                #[expect(clippy::needless_range_loop, reason = "dimension clarity")]
+-                for x in 0..Tile::WIDTH as usize {
+-                    location_winding[x] = accumulated_winding;
++                if is_sentinel {
++                    break;
+                 }
+-            } else {
+-                // Note: this fill is mathematically not necessary. It provides a way to reduce
+-                // accumulation of float rounding errors.
+-                accumulated_winding = f32x4::splat(s, winding_delta as f32);
+-            }
+ 
+-            if is_sentinel {
+-                break;
++                strip = Strip::new(
++                    tile.x * Tile::WIDTH,
++                    tile.y * Tile::HEIGHT,
++                    alpha_buf.len() as u32,
++                    should_fill(winding_delta) && !left_viewport,
++                );
+             }
+-
+-            strip = Strip::new(
+-                tile.x * Tile::WIDTH,
+-                tile.y * Tile::HEIGHT,
+-                alpha_buf.len() as u32,
+-                should_fill(winding_delta) && !left_viewport,
+-            );
+         }
+         prev_tile = tile;
+ 
++        let line = lines[tile.line_idx() as usize];
++        let tile_left_x = f32::from(tile.x) * f32::from(Tile::WIDTH);
++        let tile_top_y = f32::from(tile.y) * f32::from(Tile::HEIGHT);
++        let p0_x = line.p0.x - tile_left_x;
++        let p0_y = line.p0.y - tile_top_y;
++        let p1_x = line.p1.x - tile_left_x;
++        let p1_y = line.p1.y - tile_top_y;
++
+         // TODO: horizontal geometry has no impact on winding. This branch will be removed when
+         // horizontal geometry is culled at the tile-generation stage.
+         if p0_y == p1_y {
+@@ -579,144 +618,52 @@ fn render_impl<S: Simd>(
+ 
+         // Lines moving upwards (in a y-down coordinate system) add to winding; lines moving
+         // downwards subtract from winding.
+-        let sign = (p0_y - p1_y).signum();
+-
+-        // Calculate winding / pixel area coverage.
+-        //
+-        // Conceptually, horizontal rays are shot from left to right. Every time the ray crosses a
+-        // line that is directed upwards (decreasing `y`), the winding is incremented. Every time
+-        // the ray crosses a line moving downwards (increasing `y`), the winding is decremented.
+-        // The fractional area coverage of a pixel is the integral of the winding within it.
+-        //
+-        // Practically, to calculate this, each pixel is considered individually, and we determine
+-        // whether the line moves through this pixel. The line's y-delta within this pixel is
+-        // accumulated and added to the area coverage of pixels to the right. Within the pixel
+-        // itself, the area to the right of the line segment forms a trapezoid (or a triangle in
+-        // the degenerate case). The area of this trapezoid is added to the pixel's area coverage.
+-        //
+-        // For example, consider the following pixel square, with a line indicated by asterisks
+-        // starting inside the pixel and crossing its bottom edge. The area covered is the
+-        // trapezoid on the bottom-right enclosed by the line and the pixel square. The area is
+-        // positive if the line moves down, and negative otherwise.
+-        //
+-        //  __________________
+-        //  |                |
+-        //  |         *------|
+-        //  |        *       |
+-        //  |       *        |
+-        //  |      *         |
+-        //  |     *          |
+-        //  |    *           |
+-        //  |___*____________|
+-        //     *
+-        //    *
+-
+-        let (line_top_y, line_top_x, line_bottom_y, line_bottom_x) = if p0_y < p1_y {
+-            (p0_y, p0_x, p1_y, p1_x)
+-        } else {
+-            (p1_y, p1_x, p0_y, p0_x)
+-        };
++        let (sign, winding_sign, line_top_y, line_top_x, line_bottom_y, line_bottom_x) =
++            if p0_y < p1_y {
++                (-1.0_f32, -1_i32, p0_y, p0_x, p1_y, p1_x)
++            } else if p0_y > p1_y {
++                (1.0_f32, 1_i32, p1_y, p1_x, p0_y, p0_x)
++            } else {
++                // One or both y coordinates are NaN.
++                (f32::NAN, 0_i32, p1_y, p1_x, p0_y, p0_x)
++            };
++        winding_delta += winding_sign * i32::from(tile.winding());
++
++        let line_top_y_v = f32x4::splat(s, line_top_y);
++        let line_bottom_y_v = f32x4::splat(s, line_bottom_y);
++        let ymin = pmax_finite_rhs(line_top_y_v, px_top_y);
++        let ymax = pmin_finite_rhs(line_bottom_y_v, px_bottom_y);
+ 
+         let y_slope = (line_bottom_y - line_top_y) / (line_bottom_x - line_top_x);
+         let x_slope = 1. / y_slope;
++        let line_px_base_yx = line_top_y_v.mul_add(-x_slope, line_top_x);
+ 
+-        winding_delta += sign as i32 * i32::from(tile.winding());
+-
+-        let line_top_y = f32x4::splat(s, line_top_y);
+-        let line_bottom_y = f32x4::splat(s, line_bottom_y);
+-
+-        // See the explanation of this term on the `line_px_left_yx` and `line_px_right_yx`
+-        // variables below.
+-        let line_px_base_yx = line_top_y.mul_add(-x_slope, line_top_x);
+-
+-        let px_top_y = f32x4::simd_from(s, [0., 1., 2., 3.]);
+-        let px_bottom_y = 1. + px_top_y;
+-
+-        let ymin = line_top_y.max(px_top_y);
+-        let ymax = line_bottom_y.min(px_bottom_y);
+-
+-        let mut acc = f32x4::splat(s, 0.0);
++        let mut acc = simd_zero;
++        // Reuse each column's right edge as the next column's left edge (5 edges vs 8).
++        let mut left_y = pmin_finite_rhs(
++            pmax_finite_rhs(f32x4::splat(s, (-line_top_x) * y_slope + line_top_y), ymin),
++            ymax,
++        );
++        let mut left_yx = left_y.mul_add(x_slope, line_px_base_yx);
+ 
+         for x_idx in 0..Tile::WIDTH {
+-            let x_idx_s = f32x4::splat(s, x_idx as f32);
+-            let px_left_x = x_idx_s;
+-            let px_right_x = 1.0 + x_idx_s;
+-
+-            // The y-coordinate of the intersections between the line and the pixel's left and
+-            // right edges respectively.
+-            //
+-            // There is some subtlety going on here: `y_slope` will usually be finite, but will
+-            // be `inf` for purely vertical lines (`p0_x == p1_x`).
+-            //
+-            // In the case of `inf`, the resulting slope calculation will be `-inf` or `inf`
+-            // depending on whether the pixel edge is left or right of the line, respectively
+-            // (from the viewport's coordinate system perspective). The `min` and `max`
+-            // y-clamping logic generalizes nicely, as a pixel edge to the left of the line is
+-            // clamped to `ymin`, and a pixel edge to the right is clamped to `ymax`.
+-            //
+-            // In the special case where a vertical line and pixel edge are at the exact same
+-            // x-position (collinear), the line belongs to the pixel on whose _left_ edge it is
+-            // situated. The resulting slope calculation for the edge the line is situated on
+-            // will be NaN, as `0 * inf` results in NaN. This is true for both the left and
+-            // right edge.
+-            //
+-            // We know `ymin` and `ymax` are finite. We require the `max` operation to pick `ymin`
+-            // if its first operand is NaN. On x86, that maps to the semantics of `_mm_max_ps`,
+-            // which `f32x4::max` emits: that instruction takes element-wise
+-            // `if first > second { first } else { second }`. For AArch64, we do require the
+-            // `f32x4::max_precise` semantics (as `vmax_f32` returns NaN if either operand is NaN);
+-            // however, for AArch64 the precise version should be comparatively less expensive than
+-            // on x86. For `min`, we then know both operands are finite, so we can unambiguously
+-            // use the relaxed version. If this ever breaks, tests should fail loudly, because NaNs
+-            // happen a lot here!
+-            trait F32x4MaxExt {
+-                fn max_if_first_nan_take_second(self, rhs: Self) -> Self;
+-            }
+-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+-            impl<S: Simd> F32x4MaxExt for f32x4<S> {
+-                #[inline(always)]
+-                fn max_if_first_nan_take_second(self, rhs: Self) -> Self {
+-                    self.max(rhs)
+-                }
+-            }
+-            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+-            impl<S: Simd> F32x4MaxExt for f32x4<S> {
+-                #[inline(always)]
+-                fn max_if_first_nan_take_second(self, rhs: Self) -> Self {
+-                    self.max_precise(rhs)
+-                }
+-            }
+-            let line_px_left_y = (px_left_x - line_top_x)
+-                .mul_add(y_slope, line_top_y)
+-                .max_if_first_nan_take_second(ymin)
+-                .min(ymax);
+-            let line_px_right_y = (px_right_x - line_top_x)
+-                .mul_add(y_slope, line_top_y)
+-                .max_if_first_nan_take_second(ymin)
+-                .min(ymax);
+-
+-            // For each pixel we calculate the x-coordinates of the left- and rightmost points on
+-            // the line segment within that pixel. We do this based on the y-offsets of those two
+-            // points from the top of the line. This can be calculated as, e.g.,
+-            // `(line_px_left_y - line_top_y) * x_slope + line_top_x`.
+-            //
+-            // Rather than calculating that y-offset twice for each pixel within the loop through
+-            // subtracting from the points' y-coordinates, we get rid of that subtraction by baking
+-            // it into the algebraic "base" x-coordinate `line_px_base_yx` calculated above the
+-            // loop. When adding that term to `y * x_slope` it gives the x-coordinate of the point
+-            // along the line.
+-            //
+-            // Note `x_slope` is always finite, as horizontal geometry is elided.
+-            let line_px_left_yx = line_px_left_y.mul_add(x_slope, line_px_base_yx);
+-            let line_px_right_yx = line_px_right_y.mul_add(x_slope, line_px_base_yx);
+-            let h = (line_px_right_y - line_px_left_y).abs();
+-
+-            // The trapezoidal area enclosed between the line and the right edge of the pixel
+-            // square. More straightforwardly written as follows, but the `madd` is faster.
+-            // 0.5 * h * (2. * px_right_x - line_px_right_yx - line_px_left_yx).
+-            let area = h * (line_px_right_yx + line_px_left_yx).mul_add(-0.5, px_right_x);
++            let px_right_x = (x_idx + 1) as f32;
++            let right_y = pmin_finite_rhs(
++                pmax_finite_rhs(
++                    f32x4::splat(s, (px_right_x - line_top_x) * y_slope + line_top_y),
++                    ymin,
++                ),
++                ymax,
++            );
++            let right_yx = right_y.mul_add(x_slope, line_px_base_yx);
++            let h = (right_y - left_y).abs();
++
++            let area = h * (right_yx + left_yx).mul_add(-0.5, px_right_x);
+             location_winding[x_idx as usize] += area.mul_add(sign, acc);
+             acc = h.mul_add(sign, acc);
++
++            left_y = right_y;
++            left_yx = right_yx;
+         }
+ 
+         accumulated_winding += acc;
+diff --git a/src/strip_generator.rs b/src/strip_generator.rs
+index 787fb97..a05460e 100644
+--- a/src/strip_generator.rs
++++ b/src/strip_generator.rs
+@@ -83,6 +83,7 @@ pub struct StripGenerator {
+     line_buf: Vec<Line>,
+     flatten_ctx: FlattenCtx,
+     stroke_ctx: StrokeCtx,
++    stroke_used: bool,
+     temp_storage: StripStorage,
+     tiles: Tiles,
+     width: u16,
+@@ -98,6 +99,7 @@ impl StripGenerator {
+             tiles: Tiles::new(level, width, height),
+             flatten_ctx: FlattenCtx::default(),
+             stroke_ctx: StrokeCtx::default(),
++            stroke_used: false,
+             temp_storage: StripStorage::default(),
+             width,
+             height,
+@@ -154,6 +156,7 @@ impl StripGenerator {
+         let cull_bbox = clip_path
+             .map(|clip_path| clip_path.bbox)
+             .unwrap_or(RectU16::new(0, 0, self.width, self.height));
++        self.stroke_used = true;
+         flatten::stroke(
+             self.level,
+             path,
+@@ -256,6 +259,133 @@ impl StripGenerator {
+         shape
+     }
+ 
++    /// Emit strips directly from a column-major alpha mask padded with 3 zero bytes
++    /// above and below each column (`col_stride = mask_h + 6`).
++    ///
++    /// Caller guarantees `dst_x + mask_w <= self.width`, `dst_y + mask_h <= self.height`,
++    /// `mask_w > 0`, `mask_h > 0`, and `cols_padded.len() == mask_w as usize * (mask_h as usize + 6)`.
++    #[expect(
++        clippy::too_many_arguments,
++        reason = "strip emitter mirrors rect/path helpers"
++    )]
++    pub fn generate_alpha_mask_strips(
++        &mut self,
++        dst_x: u16,
++        dst_y: u16,
++        mask_w: u16,
++        mask_h: u16,
++        cols_padded: &[u8],
++        strip_storage: &mut StripStorage,
++        clip_path: Option<ClipRef<'_>>,
++    ) {
++        let x1 = dst_x + mask_w;
++        let y1 = dst_y + mask_h;
++        let effective_clip = match clip_path {
++            None => None,
++            Some(ClipRef {
++                shape: ClipShape::AxisAlignedRect(cr),
++                path,
++            }) => {
++                if f64::from(x1) <= cr.x0
++                    || f64::from(dst_x) >= cr.x1
++                    || f64::from(y1) <= cr.y0
++                    || f64::from(dst_y) >= cr.y1
++                {
++                    return;
++                }
++                if f64::from(dst_x) >= cr.x0
++                    && f64::from(x1) <= cr.x1
++                    && f64::from(dst_y) >= cr.y0
++                    && f64::from(y1) <= cr.y1
++                {
++                    None
++                } else {
++                    Some(path)
++                }
++            }
++            Some(ClipRef {
++                path,
++                shape: ClipShape::Path,
++            }) => {
++                let bb = path.bbox;
++                if x1 <= bb.x0 || dst_x >= bb.x1 || y1 <= bb.y0 || dst_y >= bb.y1 {
++                    return;
++                }
++                Some(path)
++            }
++        };
++
++        let tile_x0 = dst_x & !3;
++        let tile_x1 = (u32::from(x1) + 3) & !3;
++        let tile_y0 = dst_y & !3;
++        let tile_y1 = (u32::from(y1) + 3) & !3;
++        if tile_x1 <= u32::from(tile_x0) || tile_y1 <= u32::from(tile_y0) {
++            return;
++        }
++        let x_pad_left = usize::from(dst_x - tile_x0);
++        let y_off = usize::from(dst_y - tile_y0);
++        let strip_cols = (tile_x1 - u32::from(tile_x0)) as usize;
++        let num_rows = (tile_y1 - u32::from(tile_y0)) as usize / 4;
++        let w = usize::from(mask_w);
++        let col_stride = usize::from(mask_h) + 6;
++        let level = self.level;
++
++        render_with_clip(
++            level,
++            &mut self.temp_storage,
++            strip_storage,
++            effective_clip,
++            |strips, alphas| {
++                strips.reserve(num_rows + 1);
++                let base_len = alphas.len();
++                let row_bytes = strip_cols * 4;
++                alphas.resize(base_len + num_rows * row_bytes, 0);
++                let dst_all = &mut alphas[base_len..];
++                for row_idx in 0..num_rows {
++                    let y = tile_y0 + (row_idx as u16) * 4;
++                    let row_byte_off = row_idx * row_bytes;
++                    strips.push(Strip::new(
++                        tile_x0,
++                        y,
++                        (base_len + row_byte_off) as u32,
++                        false,
++                    ));
++                    let src_y = 3 + row_idx * 4 - y_off;
++                    let row_dst = &mut dst_all
++                        [row_byte_off + x_pad_left * 4..row_byte_off + (x_pad_left + w) * 4];
++                    for c in 0..w {
++                        let s = c * col_stride + src_y;
++                        let d = c * 4;
++                        row_dst[d..d + 4].copy_from_slice(&cols_padded[s..s + 4]);
++                    }
++                }
++                let last_y = tile_y0 + ((num_rows as u16) - 1) * 4;
++                strips.push(Strip::sentinel(last_y, alphas.len() as u32));
++            },
++        );
++    }
++
++    /// Drop oversized buffers so a pooled generator does not retain a large viewport.
++    pub(crate) fn trim_oversized(&mut self) {
++        self.tiles.trim_oversized();
++        self.flatten_ctx.trim_oversized();
++        if self.stroke_used {
++            self.stroke_ctx = StrokeCtx::default();
++            self.stroke_used = false;
++        }
++        if self.line_buf.capacity() > 8_192 {
++            self.line_buf = Vec::new();
++        }
++        if self.temp_storage.strips.capacity() > 4_096 {
++            self.temp_storage.strips = Vec::new();
++        }
++        if self.temp_storage.alphas.capacity() > 65_536 {
++            self.temp_storage.alphas = Vec::new();
++        }
++        self.line_buf.clear();
++        self.temp_storage.clear();
++    }
++
+     /// Reset the strip generator for a viewport size, resizing only when needed.
+     pub fn reset(&mut self, width: u16, height: u16) {
+         self.width = width;
+@@ -264,6 +394,18 @@ impl StripGenerator {
+         self.tiles.reset(width, height);
+         self.temp_storage.clear();
+     }
++
++    /// Snapshot of retained buffer capacities and stroke state for tests.
++    #[cfg(test)]
++    pub(crate) fn retained_buffer_state(&self) -> (usize, usize, usize, usize, bool) {
++        (
++            self.temp_storage.strips.capacity(),
++            self.temp_storage.alphas.capacity(),
++            self.tiles.windings.partial.capacity(),
++            self.stroke_ctx.output().elements().len(),
++            self.stroke_used,
++        )
++    }
+ }
+ 
+ /// Render strips via `render_fn` with optional clip intersection.
+@@ -457,4 +599,109 @@ mod tests {
+     fn rect_inverted_both_axes() {
+         assert_rect_fast_eq_path(Rect::new(18.0, 18.0, 2.0, 2.0), "inverted_both_axes");
+     }
++
++    #[test]
++    fn trim_oversized_drops_large_buffers() {
++        use crate::clip::PathDataRef;
++        use crate::flatten;
++        use crate::geometry::RectU16;
++        use crate::kurbo::{BezPath, Stroke};
++
++        let mut generator = StripGenerator::new(8, 36_000, Level::baseline());
++        let cull_bbox = RectU16::new(0, 0, 8, 36_000);
++
++        // A cubic with large control points grows the flattened-cubic buffer.
++        let mut cubic = BezPath::new();
++        cubic.move_to((1.0, 1.0));
++        cubic.curve_to((1.0e7, 1.0e7), (-1.0e7, 1.0e7), (2.0, 2.0));
++        flatten::fill(
++            Level::baseline(),
++            &cubic,
++            Affine::IDENTITY,
++            &mut generator.line_buf,
++            &mut generator.flatten_ctx,
++            cull_bbox,
++        );
++        assert!(
++            generator.flatten_ctx.flattened_cubics_capacity() > 4_096,
++            "cubic must grow flattened_cubics, capacity {}",
++            generator.flatten_ctx.flattened_cubics_capacity()
++        );
++
++        // A dense polyline grows the line buffer.
++        let mut polyline = BezPath::new();
++        polyline.move_to((1.0, 0.0));
++        for i in 1..=9_000 {
++            let x = if i % 2 == 0 { 1.0 } else { 7.0 };
++            polyline.line_to((x, (i as f64 * 4.0) % 36_000.0));
++        }
++        flatten::fill(
++            Level::baseline(),
++            &polyline,
++            Affine::IDENTITY,
++            &mut generator.line_buf,
++            &mut generator.flatten_ctx,
++            cull_bbox,
++        );
++        assert!(
++            generator.line_buf.capacity() > 8_192,
++            "polyline must grow line_buf"
++        );
++
++        // Stroking marks the stroke context as used and fills its output path.
++        let mut stroke_path = BezPath::new();
++        stroke_path.move_to((1.0, 1.0));
++        stroke_path.line_to((7.0, 5.0));
++        generator.generate_stroked_path(
++            &stroke_path,
++            &Stroke::new(2.0),
++            Affine::IDENTITY,
++            None,
++            &mut StripStorage::default(),
++            None,
++        );
++        assert!(generator.stroke_used);
++        assert!(!generator.stroke_ctx.output().elements().is_empty());
++
++        // A tall filled rectangle grows tiles and the temporary clip storage.
++        let mut storage = StripStorage::default();
++        let rect = Rect::new(0.0, 0.0, 8.0, 36_000.0);
++        let empty_clip = PathDataRef {
++            strips: &[],
++            alphas: &[],
++            bbox: cull_bbox,
++        };
++        generator.generate_filled_path(
++            rect.to_path(0.1),
++            Fill::NonZero,
++            Affine::IDENTITY,
++            None,
++            &mut storage,
++            Some(empty_clip),
++        );
++        assert!(generator.tiles.len() > 16_384, "rect must grow tiles");
++        assert!(
++            generator.tiles.windings.partial.capacity() > 512,
++            "rect must grow windings"
++        );
++        assert!(
++            generator.temp_storage.strips.capacity() > 4_096,
++            "rect must grow temp strips"
++        );
++        assert!(
++            generator.temp_storage.alphas.capacity() > 65_536,
++            "rect must grow temp alphas"
++        );
++
++        generator.trim_oversized();
++
++        assert!(generator.line_buf.capacity() <= 8_192);
++        assert_eq!(generator.flatten_ctx.flattened_cubics_capacity(), 0);
++        assert!(generator.tiles.is_empty());
++        assert!(generator.tiles.windings.partial.capacity() <= 512);
++        assert!(generator.temp_storage.strips.capacity() <= 4_096);
++        assert!(generator.temp_storage.alphas.capacity() <= 65_536);
++        assert!(!generator.stroke_used);
++        assert!(generator.stroke_ctx.output().elements().is_empty());
++    }
+ }
+diff --git a/src/tile.rs b/src/tile.rs
+index 7ab48cb..e018d58 100644
+--- a/src/tile.rs
++++ b/src/tile.rs
+@@ -4,6 +4,7 @@
+ //! Primitives for creating tiles.
+ 
+ use crate::flatten::Line;
++use crate::util::{pmax_f32x4, pmin_f32x4};
+ use alloc::vec;
+ use alloc::vec::Vec;
+ use fearless_simd::*;
+@@ -104,6 +105,17 @@ impl CulledWindings {
+         }
+     }
+ 
++    /// Drop oversized winding buffers so a pooled generator does not retain a large viewport.
++    pub(crate) fn trim_oversized(&mut self) {
++        if self.partial.capacity() > 512 {
++            self.partial = Vec::new();
++            self.coarse = Vec::new();
++            self.active = Vec::new();
++            self.height = 0;
++            self.culled = false;
++        }
++    }
++
+     /// Marks if a row was culled early for faster traversal in strip generation.
+     #[inline(always)]
+     pub fn mark_row_active(&mut self, row_idx: usize) {
+@@ -162,7 +174,7 @@ impl CulledWindings {
+         let mut process_word = |mut word: u32, word_idx: usize| {
+             while word != 0 {
+                 let bit = word.trailing_zeros();
+-                word &= !(1_u32 << bit);
++                word &= word - 1;
+                 f((word_idx << Self::WORD_SHIFT) + bit as usize);
+             }
+         };
+@@ -465,6 +477,14 @@ impl Tiles {
+         self.windings.culled
+     }
+ 
++    /// Drop oversized buffers so a pooled generator does not retain a large viewport.
++    pub(crate) fn trim_oversized(&mut self) {
++        self.windings.trim_oversized();
++        if self.tile_buf.capacity() > 16_384 {
++            self.tile_buf = Vec::new();
++        }
++    }
++
+     /// Reset the tiles' container and resize to the given dimensions.
+     pub fn reset(&mut self, width: u16, height: u16) {
+         self.windings.reset(height);
+@@ -607,7 +627,10 @@ impl Tiles {
+                     let start_v = f32x4::splat(s, local_y_start);
+                     let end_v = f32x4::splat(s, local_y_end);
+ 
+-                    (px_bottom.min(end_v) - px_top.max(start_v)).max(simd_zero)
++                    pmax_f32x4(
++                        pmin_f32x4(px_bottom, end_v) - pmax_f32x4(px_top, start_v),
++                        simd_zero,
++                    )
+                 }};
+             }
+ 
+@@ -650,8 +673,12 @@ impl Tiles {
+                 let line_bottom_floor = line_bottom_y.floor();
+                 let y_end_middle = (line_bottom_floor as u16).min(tile_rows);
+ 
+-                for y_idx in y_start_middle..y_end_middle {
+-                    self.windings.coarse[y_idx as usize] += dir;
++                let start = usize::from(y_start_middle);
++                let end = usize::from(y_end_middle);
++                if start < end {
++                    for coarse in &mut self.windings.coarse[start..end] {
++                        *coarse += dir;
++                    }
+                 }
+                 self.windings
+                     .mark_row_range_active(y_start_middle as usize, y_end_middle as usize);
+@@ -697,7 +724,7 @@ impl Tiles {
+                     if !is_start_culled {
+                         let winding =
+                             ((f32::from(y_top_tiles) >= line_top_y) as u32) << WINDING_SHIFT;
+-                        let tile = Tile::new_clamped(x, y_top_tiles, line_idx, winding);
++                        let tile = Tile::new(x, y_top_tiles, line_idx, winding);
+                         self.tile_buf.push(tile);
+                     }
+ 
+@@ -710,7 +737,7 @@ impl Tiles {
+                     };
+ 
+                     for y_idx in y_start..y_bottom_tiles {
+-                        let tile = Tile::new_clamped(x, y_idx, line_idx, W);
++                        let tile = Tile::new(x, y_idx, line_idx, W);
+                         self.tile_buf.push(tile);
+                     }
+                 } else {
+diff --git a/src/util.rs b/src/util.rs
+index cb477a9..879510a 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -9,11 +9,58 @@ use crate::strip::{Strip, visit_strip_fill_segments};
+ use crate::tile::Tile;
+ use alloc::vec::Vec;
+ use core::ops::{Index, IndexMut};
+-use fearless_simd::{f32x16, prelude::*, u8x16, u32x16};
++use fearless_simd::{f32x4, f32x16, prelude::*, u8x16};
++#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++use fearless_simd::u32x16;
+ #[cfg(not(feature = "std"))]
+ use peniko::kurbo::common::FloatFuncs as _;
+ use peniko::kurbo::{Affine, Rect};
+ 
++/// Lane-wise pseudo-minimum, `a < b ? a : b` on wasm32+simd128.
++///
++/// Calls `f32x4.pmin(b, a)` so a NaN `a` yields the finite `b`; a NaN `b`
++/// propagates NaN. Callers should pass the variable operand first and a finite
++/// bound second, matching `strip.rs`. On finite lanes this equals `f32x4::min`
++/// without the NaN fixup TurboFan emits on x86-64 for `f32x4.min`. On non-wasm
++/// targets it falls back to `a.min(b)`.
++#[inline(always)]
++pub fn pmin_f32x4<S: Simd>(a: f32x4<S>, b: f32x4<S>) -> f32x4<S> {
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    {
++        core::arch::wasm32::f32x4_pmin(b.into(), a.into()).simd_into(a.simd)
++    }
++    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++    {
++        a.min(b)
++    }
++}
++
++/// Lane-wise pseudo-maximum, `b < a ? a : b` on wasm32+simd128.
++///
++/// Calls `f32x4.pmax(b, a)` so a NaN `a` yields the finite `b`; a NaN `b`
++/// propagates NaN. Callers should pass the variable operand first and a finite
++/// bound second, matching `strip.rs`. On finite lanes this equals `f32x4::max`
++/// without the NaN fixup TurboFan emits on x86-64 for `f32x4.max`. On non-wasm
++/// targets it falls back to `a.max(b)`.
++#[inline(always)]
++pub fn pmax_f32x4<S: Simd>(a: f32x4<S>, b: f32x4<S>) -> f32x4<S> {
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    {
++        core::arch::wasm32::f32x4_pmax(b.into(), a.into()).simd_into(a.simd)
++    }
++    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++    {
++        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
++        {
++            a.max(b)
++        }
++        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
++        {
++            a.max_precise(b)
++        }
++    }
++}
++
+ /// Convert f32x16 to u8x16.
+ ///
+ /// **Important note: The values need to be between 0.0 and 1.0, otherwise you might
+@@ -22,30 +69,57 @@ use peniko::kurbo::{Affine, Rect};
+ // https://github.com/linebender/fearless_simd/blob/3f4489389940b7c3c6ee1847a2d007a22494eeff/fearless_simd/src/generated/simd_types.rs#L1623
+ #[inline(always)]
+ pub fn f32_to_u8<S: Simd>(val: f32x16<S>) -> u8x16<S> {
+-    let simd = val.simd;
+-    let converted = val.to_int::<u32x16<S>>().to_bytes();
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    {
++        use core::arch::wasm32::{i16x8_narrow_i32x4, i32x4_trunc_sat_f32x4};
++        use core::arch::wasm32::{u8x16_narrow_i16x8, v128};
+ 
+-    let (x8_1, x8_2) = simd.split_u8x64(converted);
+-    let (p1, p2) = simd.split_u8x32(x8_1);
+-    let (p3, p4) = simd.split_u8x32(x8_2);
++        let simd = val.simd;
++        let (p12, p34) = simd.split_f32x16(val);
++        let (p1, p2) = simd.split_f32x8(p12);
++        let (p3, p4) = simd.split_f32x8(p34);
+ 
+-    #[cfg(target_endian = "little")]
+-    let result = {
+-        let uzp1 = simd.unzip_low_u8x16(p1, p2);
+-        let uzp2 = simd.unzip_low_u8x16(p3, p4);
++        // `i32x4.trunc_sat_f32x4_s` is one `cvttps2dq` on x86-64, while the
++        // unsigned form lowers to a fixup sequence in TurboFan. Both narrows
++        // saturate, clamping out-of-range lanes to `0` or `255`.
++        let i1 = i32x4_trunc_sat_f32x4(v128::from(p1));
++        let i2 = i32x4_trunc_sat_f32x4(v128::from(p2));
++        let i3 = i32x4_trunc_sat_f32x4(v128::from(p3));
++        let i4 = i32x4_trunc_sat_f32x4(v128::from(p4));
+ 
+-        simd.unzip_low_u8x16(uzp1, uzp2)
+-    };
++        let lo = i16x8_narrow_i32x4(i1, i2);
++        let hi = i16x8_narrow_i32x4(i3, i4);
+ 
+-    #[cfg(target_endian = "big")]
+-    let result = {
+-        let uzp1 = simd.unzip_high_u8x16(p1, p2);
+-        let uzp2 = simd.unzip_high_u8x16(p3, p4);
++        u8x16_narrow_i16x8(lo, hi).simd_into(simd)
++    }
++
++    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++    {
++        let simd = val.simd;
++        let converted = val.to_int::<u32x16<S>>().to_bytes();
++
++        let (x8_1, x8_2) = simd.split_u8x64(converted);
++        let (p1, p2) = simd.split_u8x32(x8_1);
++        let (p3, p4) = simd.split_u8x32(x8_2);
++
++        #[cfg(target_endian = "little")]
++        let result = {
++            let uzp1 = simd.unzip_low_u8x16(p1, p2);
++            let uzp2 = simd.unzip_low_u8x16(p3, p4);
+ 
+-        simd.unzip_high_u8x16(uzp1, uzp2)
+-    };
++            simd.unzip_low_u8x16(uzp1, uzp2)
++        };
+ 
+-    result
++        #[cfg(target_endian = "big")]
++        let result = {
++            let uzp1 = simd.unzip_high_u8x16(p1, p2);
++            let uzp2 = simd.unzip_high_u8x16(p3, p4);
++
++            simd.unzip_high_u8x16(uzp1, uzp2)
++        };
++
++        result
++    }
+ }
+ 
+ /// A trait for implementing fast divisions by 255 for integers.
+@@ -578,15 +652,65 @@ pub(crate) mod unpremultiply {
+ #[cfg(test)]
+ mod tests {
+     use super::RectU16;
+-    use super::{RectExt, into_fast_path_rect, strip_bbox};
++    use super::{RectExt, into_fast_path_rect, pmax_f32x4, pmin_f32x4, strip_bbox};
+     use crate::strip::Strip;
+     use crate::tile::Tile;
++    use fearless_simd::{Level, SimdBase, dispatch, f32x4};
+     use peniko::kurbo::{Affine, Rect};
+ 
+     fn sentinel(y: u16, alpha_idx: u32) -> Strip {
+         Strip::new(u16::MAX, y, alpha_idx, false)
+     }
+ 
++    fn assert_same_f32(actual: f32, expected: f32) {
++        if expected.is_nan() {
++            assert!(actual.is_nan(), "expected NaN, got {actual}");
++        } else {
++            assert_eq!(actual, expected);
++        }
++    }
++
++    #[test]
++    fn pmin_pmax_nan_operands() {
++        dispatch!(Level::baseline(), simd => {
++            let nan = f32x4::splat(simd, f32::NAN);
++            let value = f32x4::splat(simd, 3.0);
++
++            assert_eq!(pmin_f32x4(f32x4::splat(simd, 2.0), value)[0], 2.0);
++            assert_eq!(pmax_f32x4(f32x4::splat(simd, 2.0), value)[0], 3.0);
++
++            let min_nan_first = pmin_f32x4(nan, value);
++            let min_nan_second = pmin_f32x4(value, nan);
++            let max_nan_first = pmax_f32x4(nan, value);
++            let max_nan_second = pmax_f32x4(value, nan);
++
++            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            {
++                // The finite second operand wins when the first is NaN.
++                assert_eq!(min_nan_first[0], 3.0);
++                assert_eq!(max_nan_first[0], 3.0);
++                assert!(min_nan_second[0].is_nan());
++                assert!(max_nan_second[0].is_nan());
++            }
++
++            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++            {
++                assert_same_f32(min_nan_first[0], nan.min(value)[0]);
++                assert_same_f32(min_nan_second[0], value.min(nan)[0]);
++                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
++                {
++                    assert_same_f32(max_nan_first[0], nan.max(value)[0]);
++                    assert_same_f32(max_nan_second[0], value.max(nan)[0]);
++                }
++                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
++                {
++                    assert_same_f32(max_nan_first[0], nan.max_precise(value)[0]);
++                    assert_same_f32(max_nan_second[0], value.max_precise(nan)[0]);
++                }
++            }
++        });
++    }
++
+     #[test]
+     fn snap_to_tile_coordinates_rounds_outward() {
+         let rect = Rect::new(-4.1, -0.1, 4.1, 8.0).snap_to_tile_coordinates();
+diff --git a/src/viewport.rs b/src/viewport.rs
+index 0417c4e..2d5d711 100644
+--- a/src/viewport.rs
++++ b/src/viewport.rs
+@@ -12,6 +12,8 @@ use alloc::vec::Vec;
+ use fearless_simd::Level;
+ use peniko::Fill;
+ 
++const MAX_POOLED_STRIP_GENERATORS: usize = 8;
++
+ /// Viewport state storing information about clip state and active strip generators in
+ /// currently active root viewports.
+ #[derive(Debug)]
+@@ -19,6 +21,7 @@ pub struct ViewportState {
+     clip_state: ClipState,
+     strip_generator: StripGenerator,
+     strip_generator_stack: Vec<StripGenerator>,
++    strip_generator_pool: Vec<StripGenerator>,
+     level: Level,
+ }
+ 
+@@ -29,6 +32,7 @@ impl ViewportState {
+             clip_state: ClipState::new(),
+             strip_generator: StripGenerator::new(width, height, level),
+             strip_generator_stack: Vec::new(),
++            strip_generator_pool: Vec::new(),
+             level,
+         }
+     }
+@@ -97,8 +101,12 @@ impl ViewportState {
+             self.strip_generator.width(),
+             self.strip_generator.height(),
+         ));
+-        // TODO: Use a pool of strip generators.
+-        let filter_generator = StripGenerator::new(viewport.width(), viewport.height(), self.level);
++        let filter_generator = if let Some(mut generator) = self.strip_generator_pool.pop() {
++            generator.reset(viewport.width(), viewport.height());
++            generator
++        } else {
++            StripGenerator::new(viewport.width(), viewport.height(), self.level)
++        };
+         let parent_generator = core::mem::replace(&mut self.strip_generator, filter_generator);
+         self.strip_generator_stack.push(parent_generator);
+ 
+@@ -108,18 +116,159 @@ impl ViewportState {
+ 
+     /// Pop the last root viewport.
+     pub fn pop_root_viewport(&mut self) {
+-        self.strip_generator = self
+-            .strip_generator_stack
+-            .pop()
+-            .expect("root viewport stack underflow");
++        let old = core::mem::replace(
++            &mut self.strip_generator,
++            self.strip_generator_stack
++                .pop()
++                .expect("root viewport stack underflow"),
++        );
++        self.recycle_generator(old);
+ 
+         self.clip_state.pop_root_viewport(&mut self.strip_generator);
+     }
+ 
++    /// Trim and return a strip generator to the pool if there is room.
++    fn recycle_generator(&mut self, mut generator: StripGenerator) {
++        if self.strip_generator_pool.len() < MAX_POOLED_STRIP_GENERATORS {
++            generator.trim_oversized();
++            self.strip_generator_pool.push(generator);
++        }
++    }
++
+     /// Reset strip generation and clipping for a new viewport.
+     pub fn reset(&mut self, width: u16, height: u16) {
+         self.clip_state.reset();
+-        self.strip_generator_stack.clear();
++        while let Some(generator) = self.strip_generator_stack.pop() {
++            self.recycle_generator(generator);
++        }
++        // Keep the active generator's buffers across resets; trimming here
++        // reallocates them on the next frame of the same size. Pooled
++        // generators are trimmed in `recycle_generator`.
+         self.strip_generator.reset(width, height);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{MAX_POOLED_STRIP_GENERATORS, ViewportState};
++    use crate::clip::PathDataRef;
++    use crate::filter::FilterData;
++    use crate::filter_effects::{Filter, FilterPrimitive};
++    use crate::geometry::{PaddingU16, RectU16};
++    use crate::kurbo::{Affine, BezPath, Rect, Shape, Stroke};
++    use crate::peniko::Fill;
++    use crate::strip_generator::StripStorage;
++    use fearless_simd::Level;
++
++    fn filter_data() -> FilterData {
++        FilterData {
++            filter: Filter::from_primitive(FilterPrimitive::Offset { dx: 0.0, dy: 0.0 }),
++            transform: Affine::IDENTITY,
++            filter_padding: PaddingU16::ZERO,
++            source_padding: PaddingU16::ZERO,
++            clip_rect: None,
++        }
++    }
++
++    #[test]
++    fn root_viewport_generator_is_pooled_and_reused() {
++        let mut viewport = ViewportState::new(64, 64, Level::baseline());
++        let filter = filter_data();
++
++        assert_eq!(viewport.strip_generator_pool.len(), 0);
++        viewport.push_root_viewport(&filter);
++        viewport.pop_root_viewport();
++        assert_eq!(viewport.strip_generator_pool.len(), 1);
++        viewport.push_root_viewport(&filter);
++        assert_eq!(viewport.strip_generator_pool.len(), 0);
++        viewport.pop_root_viewport();
++        assert_eq!(viewport.strip_generator_pool.len(), 1);
++    }
++
++    #[test]
++    fn strip_generator_pool_is_capped() {
++        let mut viewport = ViewportState::new(64, 64, Level::baseline());
++        let filter = filter_data();
++
++        for _ in 0..(MAX_POOLED_STRIP_GENERATORS + 4) {
++            viewport.push_root_viewport(&filter);
++        }
++        for _ in 0..(MAX_POOLED_STRIP_GENERATORS + 4) {
++            viewport.pop_root_viewport();
++        }
++
++        assert_eq!(
++            viewport.strip_generator_pool.len(),
++            MAX_POOLED_STRIP_GENERATORS
++        );
++    }
++
++    #[test]
++    fn reset_clears_stack_and_pools_within_cap() {
++        let mut viewport = ViewportState::new(64, 64, Level::baseline());
++        let filter = filter_data();
++
++        for _ in 0..(MAX_POOLED_STRIP_GENERATORS + 4) {
++            viewport.push_root_viewport(&filter);
++        }
++        assert!(viewport.has_root_viewports());
++
++        viewport.reset(32, 48);
++
++        assert!(!viewport.has_root_viewports());
++        assert_eq!(
++            viewport.strip_generator_pool.len(),
++            MAX_POOLED_STRIP_GENERATORS
++        );
++        assert_eq!(viewport.width(), 32);
++        assert_eq!(viewport.height(), 48);
++    }
++
++    #[test]
++    fn same_size_reset_preserves_active_generator_buffers() {
++        let mut viewport = ViewportState::new(8, 36_000, Level::baseline());
++        let cull_bbox = RectU16::new(0, 0, 8, 36_000);
++        let empty_clip = PathDataRef {
++            strips: &[],
++            alphas: &[],
++            bbox: cull_bbox,
++        };
++
++        viewport.with_generator_and_clip(|generator, _| {
++            let mut storage = StripStorage::default();
++
++            let mut stroke_path = BezPath::new();
++            stroke_path.move_to((1.0, 1.0));
++            stroke_path.line_to((7.0, 5.0));
++            generator.generate_stroked_path(
++                &stroke_path,
++                &Stroke::new(2.0),
++                Affine::IDENTITY,
++                None,
++                &mut storage,
++                None,
++            );
++
++            let rect = Rect::new(0.0, 0.0, 8.0, 36_000.0);
++            generator.generate_filled_path(
++                rect.to_path(0.1),
++                Fill::NonZero,
++                Affine::IDENTITY,
++                None,
++                &mut storage,
++                Some(empty_clip),
++            );
++        });
++
++        let before = viewport.strip_generator.retained_buffer_state();
++        assert!(before.0 > 4_096, "rect must grow temp strips");
++        assert!(before.1 > 65_536, "rect must grow temp alphas");
++        assert!(before.2 > 512, "rect must grow windings");
++        assert!(before.3 > 0, "stroke must retain output elements");
++        assert!(before.4, "stroke must mark stroke_used");
++
++        viewport.reset(8, 36_000);
++
++        assert_eq!(viewport.strip_generator.retained_buffer_state(), before);
++    }
++}

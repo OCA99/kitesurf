@@ -2496,7 +2496,7 @@ mod tests {
         tile_scene.draw_glyphs(
             &font,
             16.0,
-            true,
+            anyrender::GlyphPixelSnap::Hinted,
             &[],
             Vec2::ZERO,
             PenikoFill::NonZero,
@@ -2594,7 +2594,7 @@ mod tests {
                 Some(p) => tile_scene.draw_glyphs(
                     &font,
                     16.0,
-                    true,
+                    anyrender::GlyphPixelSnap::Hinted,
                     &[],
                     Vec2::ZERO,
                     PenikoFill::NonZero,
@@ -2608,7 +2608,7 @@ mod tests {
                 None => tile_scene.draw_glyphs(
                     &font,
                     16.0,
-                    true,
+                    anyrender::GlyphPixelSnap::Hinted,
                     &[],
                     Vec2::ZERO,
                     PenikoFill::NonZero,
@@ -2631,7 +2631,7 @@ mod tests {
         rec.draw_glyphs(
             &font,
             16.0,
-            true,
+            anyrender::GlyphPixelSnap::Hinted,
             &[],
             Vec2::ZERO,
             PenikoFill::NonZero,

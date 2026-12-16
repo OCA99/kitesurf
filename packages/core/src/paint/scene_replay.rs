@@ -1981,7 +1981,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                     self.scene.draw_glyphs(
                         font,
                         font_size,
-                        true,
+                        GlyphPixelSnap::Hinted,
                         normalized_coords,
                         Vec2::ZERO,
                         Fill::NonZero,
@@ -5303,7 +5303,7 @@ mod tests {
             text_rec.draw_glyphs(
                 &font,
                 16.0,
-                true,
+                GlyphPixelSnap::Hinted,
                 &[],
                 Vec2::ZERO,
                 Fill::NonZero,
@@ -6681,7 +6681,7 @@ mod tests {
             scene.draw_glyphs(
                 &font,
                 28.0,
-                true,
+                GlyphPixelSnap::Hinted,
                 &[],
                 Vec2::ZERO,
                 Fill::NonZero,
@@ -6936,7 +6936,7 @@ mod tests {
         scene.draw_glyphs(
             &font,
             16.0,
-            true,
+            GlyphPixelSnap::Hinted,
             &[],
             Vec2::ZERO,
             Fill::NonZero,
