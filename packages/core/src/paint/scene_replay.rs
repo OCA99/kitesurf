@@ -1124,10 +1124,7 @@ fn pattern_raster_fits(tile: [f32; 4], transform: Affine) -> bool {
     let Some((w, h)) = anyrender::pattern_raster_size(rect, transform) else {
         return false;
     };
-    u64::from(w)
-        .saturating_mul(u64::from(h))
-        .saturating_mul(4)
-        <= MAX_PATTERN_RASTER_BYTES
+    u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) <= MAX_PATTERN_RASTER_BYTES
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -1463,12 +1460,9 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
             pattern: Some(pattern.clone()),
         });
         if cacheable {
-            self.ctx.store.cache_pattern(
-                cache_key,
-                ops,
-                pattern.clone(),
-                retained_bytes,
-            );
+            self.ctx
+                .store
+                .cache_pattern(cache_key, ops, pattern.clone(), retained_bytes);
         }
         Some(pattern)
     }
@@ -1500,9 +1494,7 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                 if let Some(color) = self.ctx.solid_image(*content_hash) {
                     self.scene.fill(rule, t, color, None, path, aa);
                 } else if let Some(img) = self.ctx.image(*content_hash) {
-                    self.retained_bytes = self
-                        .retained_bytes
-                        .saturating_add(img.data.data().len());
+                    self.retained_bytes = self.retained_bytes.saturating_add(img.data.data().len());
                     let bt = self.ctx.image_brush_transform(*content_hash);
                     let brush = ImageBrush {
                         image: img.clone(),
@@ -1518,10 +1510,7 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                 ops,
                 ops_hash,
             } => {
-                if !pattern_raster_fits(
-                    *tile,
-                    t * brush_transform.unwrap_or(Affine::IDENTITY),
-                ) {
+                if !pattern_raster_fits(*tile, t * brush_transform.unwrap_or(Affine::IDENTITY)) {
                     return;
                 }
                 if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
@@ -1830,9 +1819,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             }
             DecodedPaint::Image { content_hash } => {
                 if let Some(img) = self.ctx.image(*content_hash) {
-                    self.retained_bytes = self
-                        .retained_bytes
-                        .saturating_add(img.data.data().len());
+                    self.retained_bytes = self.retained_bytes.saturating_add(img.data.data().len());
                     let bt = self.ctx.image_brush_transform(*content_hash);
                     let brush = ImageBrush {
                         image: img.clone(),
@@ -1891,9 +1878,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             self.missing_fonts += 1;
             return;
         };
-        self.retained_bytes = self
-            .retained_bytes
-            .saturating_add(font.data.data().len());
+        self.retained_bytes = self.retained_bytes.saturating_add(font.data.data().len());
         let glyph_iter = glyphs.iter().map(|(id, x, y)| AnyGlyph {
             id: *id,
             x: *x,
@@ -1941,9 +1926,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             }
             DecodedPaint::Image { content_hash } => {
                 if let Some(img) = self.ctx.image(*content_hash) {
-                    self.retained_bytes = self
-                        .retained_bytes
-                        .saturating_add(img.data.data().len());
+                    self.retained_bytes = self.retained_bytes.saturating_add(img.data.data().len());
                     let brush = ImageBrush {
                         image: img.clone(),
                         sampler: image_sampler(),
@@ -6378,5 +6361,4 @@ mod tests {
             "rotated fallback must render"
         );
     }
-
 }

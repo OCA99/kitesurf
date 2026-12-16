@@ -1118,5 +1118,4 @@ mod tests {
         assert!(encode_png_rgba(&[], 4, 0).is_err());
         assert!(encode_png_rgba(&[0u8; 12], 2, 2).is_err());
     }
-
 }

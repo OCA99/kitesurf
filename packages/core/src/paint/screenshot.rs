@@ -821,5 +821,4 @@ mod tests {
         assert_eq!(actual, expected, "sparse alpha keeps JPEG output unchanged");
         assert_eq!(retained, original, "retained RGBA pixels are restored");
     }
-
 }
