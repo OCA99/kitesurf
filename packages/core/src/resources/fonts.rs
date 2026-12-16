@@ -3260,7 +3260,8 @@ mod tests {
         let cjk_scan = class_ranges(source_scan, "export const CJK_SCAN =");
         let emoji_bmp = class_ranges(source_scan, "export const EMOJI_BMP_SCAN =");
         let jp_range = class_ranges(source_scan, "region: \"JP\", range:");
-        let script_entries: Vec<(&str, Vec<(u32, u32)>, BTreeSet<u32>)> = SCRIPT_FONT_ASSETS
+        type ScriptCoverageEntry<'a> = (&'a str, Vec<(u32, u32)>, BTreeSet<u32>);
+        let script_entries: Vec<ScriptCoverageEntry<'_>> = SCRIPT_FONT_ASSETS
             .iter()
             .map(|&(tag, path)| {
                 let marker = format!("tag: \"{tag}\",");
@@ -3292,13 +3293,12 @@ mod tests {
             if ua_sans.contains(&cp) {
                 return true;
             }
-            if in_ranges(&sym_scan, cp) {
-                if sym1.contains(&cp)
+            if in_ranges(&sym_scan, cp)
+                && (sym1.contains(&cp)
                     || (in_ranges(&sym2_excl, cp) && sym2.contains(&cp))
-                    || (in_ranges(&math_excl, cp) && math.contains(&cp))
-                {
-                    return true;
-                }
+                    || (in_ranges(&math_excl, cp) && math.contains(&cp)))
+            {
+                return true;
             }
             if in_ranges(&cjk_scan, cp)
                 && (cjk_sc.contains(&cp) || cjk_jp.contains(&cp) || cjk_tc.contains(&cp))
