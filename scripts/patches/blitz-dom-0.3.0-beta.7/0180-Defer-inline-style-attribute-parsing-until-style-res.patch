@@ -1,0 +1,328 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 18:51:24 +0000
+Subject: [PATCH] Defer inline style attribute parsing until style resolution
+
+Port the deferred inline style attribute parsing optimization onto beta.7.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/document.rs        | 59 ++++++++++++++++++++++++++
+ src/mutator.rs         | 94 ++++++++++++++++++++++++++++++++++++++----
+ src/node/node.rs       |  5 ++-
+ src/stylo/traversal.rs |  3 ++
+ 4 files changed, 152 insertions(+), 9 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index 30e9b9e..5c97812 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -835,6 +835,9 @@ pub struct BaseDocument {
+     /// resolve. CSSOM insertRule rewrites the whole sheet text per call, so
+     /// reparsing on every mutate session was quadratic; resolve reparses once.
+     pub(crate) pending_style_nodes: HashSet<NodeId>,
++    /// Elements whose inline `style` attribute was deferred and has not been parsed yet. Drained
++    /// by `resolve_stylist`, or on first `set_style_property`/`remove_style_property` touch.
++    pub(crate) pending_inline_styles: Vec<NodeId>,
+     /// Cache keys currently registered for style nodes, kept alive until no node
+     /// shares the parsed sheet.
+     pub(crate) author_sheet_keys: HashMap<NodeId, AuthorSheetCssKey>,
+@@ -1210,6 +1213,7 @@ impl BaseDocument {
+             author_sheet_cache: HashMap::new(),
+             css_hasher: crate::node::shared_str::InternHasher::new(0),
+             pending_style_nodes: HashSet::new(),
++            pending_inline_styles: Vec::new(),
+             author_sheet_keys: HashMap::new(),
+             seen_font_faces: std::collections::HashSet::new(),
+             dirty_shadow_style_roots: Vec::new(),
+@@ -2057,7 +2061,53 @@ impl BaseDocument {
+         self.shell_provider.request_redraw();
+     }
+
++    #[inline]
++    fn flush_one_pending_inline_style(
++        &mut self,
++        id: NodeId,
++        url_data: &style::stylesheets::UrlExtraData,
++    ) {
++        let Some(node) = self.nodes.get_mut(id) else {
++            return;
++        };
++        if node.flags.contains(NodeFlags::INLINE_STYLE_PENDING) {
++            node.flags.remove(NodeFlags::INLINE_STYLE_PENDING);
++            if let Some(elem) = node.element_data_mut() {
++                elem.flush_style_attribute(&self.guard, url_data);
++            }
++        }
++    }
++
++    /// Parse a deferred inline `style` attribute on `node_id` before something reads or edits its
++    /// `style_attribute`. No-op when the node has no pending inline style.
++    pub(crate) fn flush_pending_inline_style(&mut self, node_id: NodeId) {
++        if self
++            .nodes
++            .get(node_id)
++            .is_none_or(|n| !n.flags.contains(NodeFlags::INLINE_STYLE_PENDING))
++        {
++            return;
++        }
++        self.sync_base_url();
++        let url_data = self.document_base_url.url_extra_data();
++        self.flush_one_pending_inline_style(node_id, &url_data);
++    }
++
++    /// Parse every inline `style` attribute deferred since the last resolve, in insertion order.
++    pub(crate) fn flush_pending_inline_styles(&mut self) {
++        if self.pending_inline_styles.is_empty() {
++            return;
++        }
++        let ids = std::mem::take(&mut self.pending_inline_styles);
++        self.sync_base_url();
++        let url_data = self.document_base_url.url_extra_data();
++        for id in ids {
++            self.flush_one_pending_inline_style(id, &url_data);
++        }
++    }
++
+     pub fn set_style_property(&mut self, node_id: NodeId, name: &str, value: &str) {
++        self.flush_pending_inline_style(node_id);
+         self.sync_base_url();
+         let node = &mut self.nodes[node_id];
+         let did_change = node.element_data_mut().unwrap().set_style_property(
+@@ -2072,6 +2122,7 @@ impl BaseDocument {
+     }
+
+     pub fn remove_style_property(&mut self, node_id: NodeId, name: &str) {
++        self.flush_pending_inline_style(node_id);
+         let node = &mut self.nodes[node_id];
+         let did_change = node.element_data_mut().unwrap().remove_style_property(
+             name,
+@@ -2855,6 +2906,7 @@ impl BaseDocument {
+     pub fn deep_clone_node(&mut self, node_id: NodeId) -> NodeId {
+         // Load existing node
+         let node = &self.nodes[node_id];
++        let style_pending = node.flags.contains(NodeFlags::INLINE_STYLE_PENDING);
+         let mut data = node.data.clone();
+
+         match &mut data {
+@@ -2878,6 +2930,13 @@ impl BaseDocument {
+
+         // Create new node
+         let new_node_id = self.create_node(data);
++        // The clone is detached: leave it unqueued; `process_added_node_fields` queues it when
++        // the clone is inserted into the document.
++        if style_pending {
++            self.nodes[new_node_id]
++                .flags
++                .insert(NodeFlags::INLINE_STYLE_PENDING);
++        }
+
+         // Recursively clone children
+         let new_children: Vec<NodeId> = children
+diff --git a/src/mutator.rs b/src/mutator.rs
+index 5f62999..1051624 100644
+--- a/src/mutator.rs
++++ b/src/mutator.rs
+@@ -37,6 +37,35 @@ const TEMPLATE_CONTENTS_FRAGMENT_NAME: &str = "#document-fragment";
+ static TEMPLATE_CONTENTS_LOCAL: std::sync::LazyLock<LocalName> =
+     std::sync::LazyLock::new(|| LocalName::from(TEMPLATE_CONTENTS_FRAGMENT_NAME));
+
++/// Whether an inline `style` string must be parsed eagerly. Deferring a `style` attribute is only
++/// safe while `<base href>` URL resolution cannot matter: a CSS escape could spell `url(` or
++/// `image-set(` in a way the byte scan misses, so any `\`, ASCII `url`, or ASCII `image` stays
++/// on the eager path.
++fn style_attr_needs_eager_parse(style: &str) -> bool {
++    let bytes = style.as_bytes();
++    if bytes.contains(&b'\\') {
++        return true;
++    }
++    for (i, &b) in bytes.iter().enumerate() {
++        let lo = b | 0x20;
++        if lo == b'u'
++            && bytes
++                .get(i + 1..i + 3)
++                .is_some_and(|rest| rest.eq_ignore_ascii_case(b"rl"))
++        {
++            return true;
++        }
++        if lo == b'i'
++            && bytes
++                .get(i + 1..i + 5)
++                .is_some_and(|rest| rest.eq_ignore_ascii_case(b"mage"))
++        {
++            return true;
++        }
++    }
++    false
++}
++
+ #[derive(Copy, Clone, PartialEq, Eq)]
+ enum ParentSpecial {
+     None,
+@@ -412,6 +441,32 @@ impl DocumentMutator<'_> {
+         self.doc.create_text_node(text)
+     }
+
++    /// Prepares a freshly created element's `style` attribute, parsing eagerly when URL resolution
++    /// could depend on `<base href>` and returning `true` when parsing was deferred.
++    #[inline]
++    fn prepare_fresh_element_style(&mut self, data: &mut ElementData, has_style: bool) -> bool {
++        if !has_style {
++            return false;
++        }
++        let defer = data
++            .attr(local_name!("style"))
++            .is_some_and(|s| !style_attr_needs_eager_parse(s));
++        if !defer {
++            self.flush_fresh_element_style(data);
++        }
++        defer
++    }
++
++    #[inline]
++    fn mark_inline_style_pending(&mut self, id: NodeId, connected: bool) {
++        self.doc.nodes[id]
++            .flags
++            .insert(NodeFlags::INLINE_STYLE_PENDING);
++        if connected {
++            self.doc.pending_inline_styles.push(id);
++        }
++    }
++
+     pub fn create_element(
+         &mut self,
+         name: QualName,
+@@ -422,11 +477,14 @@ impl DocumentMutator<'_> {
+             attrs,
+             &mut self.atom_cache,
+         );
+-        if meta.has_style() {
+-            self.flush_fresh_element_style(&mut data);
++        let defer_style = self.prepare_fresh_element_style(&mut data, meta.has_style());
++        let id = self
++            .doc
++            .create_node(NodeData::Element(crate::node::ElementBox::new(data)));
++        if defer_style {
++            self.mark_inline_style_pending(id, false);
+         }
+-        self.doc
+-            .create_node(NodeData::Element(crate::node::ElementBox::new(data)))
++        id
+     }
+
+     /// Fused parser hot path: creates an element already connected to `parent_id` in one step,
+@@ -476,15 +534,17 @@ impl DocumentMutator<'_> {
+                 && self.doc.url.fragment().is_some_and(|f| !f.is_empty())
+                 && !data.attrs.is_empty()
+                 && data.attr(local_name!("name")).is_some());
+-        if meta.has_style() {
+-            self.flush_fresh_element_style(&mut data);
+-        }
++        let defer_style = self.prepare_fresh_element_style(&mut data, meta.has_style());
+
+         let parent = &self.doc.nodes[parent_id];
+         if !parent.can_have_children() {
+-            return self
++            let id = self
+                 .doc
+                 .create_node(NodeData::Element(crate::node::ElementBox::new(data)));
++            if defer_style {
++                self.mark_inline_style_pending(id, false);
++            }
++            return id;
+         }
+         let parent_slot = parent.flags.slot_index();
+         let parent_in_doc = parent.flags.is_in_document();
+@@ -496,6 +556,9 @@ impl DocumentMutator<'_> {
+             new_parent_is_in_document,
+             NodeData::Element(crate::node::ElementBox::new(data)),
+         );
++        if defer_style {
++            self.mark_inline_style_pending(child_id, new_parent_is_in_document);
++        }
+
+         self.link_initial_parse_child(
+             parent_slot,
+@@ -1009,6 +1072,7 @@ impl DocumentMutator<'_> {
+
+         if name.ns == ns!() && *attr == local_name!("style") {
+             let url_data = self.doc.document_base_url.url_extra_data();
++            node.flags.remove(NodeFlags::INLINE_STYLE_PENDING);
+             element.flush_style_attribute(&self.doc.guard, &url_data);
+             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+             return;
+@@ -1173,6 +1237,11 @@ impl DocumentMutator<'_> {
+             // As in `set_attribute`: layout reads the size outside Stylo's style diff.
+             node.insert_damage(ONLY_RELAYOUT);
+         }
++        // `element_data_mut()` borrows the whole node, so clear the pending bit first; the style
++        // branch below re-parses (or clears) the attribute right after.
++        if name.local == local_name!("style") {
++            node.flags.remove(NodeFlags::INLINE_STYLE_PENDING);
++        }
+
+         let Some(element) = node.element_data_mut() else {
+             return;
+@@ -2617,6 +2686,9 @@ impl<'doc> DocumentMutator<'doc> {
+         let in_document = !in_template_contents;
+         let node = &mut doc.nodes[node_id];
+         node.flags.set(NodeFlags::IS_IN_DOCUMENT, in_document);
++        if in_document && node.flags.contains(NodeFlags::INLINE_STYLE_PENDING) {
++            doc.pending_inline_styles.push(node_id);
++        }
+
+         if matches!(node.data, NodeData::Text(_)) {
+             if in_document {
+@@ -2739,6 +2811,12 @@ impl<'doc> DocumentMutator<'doc> {
+             doc.nodes[node_id]
+                 .flags
+                 .set(NodeFlags::IS_IN_DOCUMENT, false);
++            if doc.nodes[node_id]
++                .flags
++                .contains(NodeFlags::INLINE_STYLE_PENDING)
++            {
++                doc.flush_pending_inline_style(node_id);
++            }
+
+             // Clear any interaction state that references this node, running
+             // the usual teardown steps (unhover/unactive the surviving
+diff --git a/src/node/node.rs b/src/node/node.rs
+index 6b907b0..49222e3 100644
+--- a/src/node/node.rs
++++ b/src/node/node.rs
+@@ -86,10 +86,12 @@ bitflags! {
+         const IS_IN_DOCUMENT = 1 << 31;
+         /// Whether the node is an inline box whose in-flow content is block-level only
+         const IS_INLINE_WITH_ONLY_BLOCK_CHILDREN = 1 << 28;
++        /// Whether the element's `style` attribute has not yet been parsed into `style_attribute`.
++        const INLINE_STYLE_PENDING = 1 << 27;
+     }
+ }
+
+-const _: () = assert!(NodeFlags::all().bits() & SLOT_INDEX_MASK == 0);
++const _: () = assert!(NodeFlags::all().bits() & (SLOT_INDEX_MASK | QUIRKS_MODE_MASK) == 0);
+
+ impl NodeFlags {
+     #[inline(always)]
+@@ -3290,6 +3292,7 @@ impl Node {
+     }
+
+     pub fn flush_style_attribute(&mut self, url_extra_data: &UrlExtraData) {
++        self.flags.remove(NodeFlags::INLINE_STYLE_PENDING);
+         let guard = self.tree().guard.clone();
+         if let NodeData::Element(ref mut elem_data) = self.data {
+             elem_data.flush_style_attribute(&guard, url_extra_data);
+diff --git a/src/stylo/traversal.rs b/src/stylo/traversal.rs
+index a7cf033..18507ec 100644
+--- a/src/stylo/traversal.rs
++++ b/src/stylo/traversal.rs
+@@ -128,6 +128,9 @@ impl crate::document::BaseDocument {
+     pub fn resolve_stylist(&mut self, now: f64) {
+         style::thread_state::enter(ThreadState::LAYOUT);
+
++        // Parse any deferred inline `style` attributes before the cascade reads them.
++        self.flush_pending_inline_styles();
++
+         // Rebuild scoped CascadeData for shadow roots whose <style>
+         // set changed; invalidation was done wholesale at mutation.
+         let dirty_roots = std::mem::take(&mut self.dirty_shadow_style_roots);
