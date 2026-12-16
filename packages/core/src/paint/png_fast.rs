@@ -160,10 +160,9 @@ impl FastAdler32 {
 #[inline(always)]
 fn hsum_u32x4(v: core::arch::wasm32::v128) -> u64 {
     use core::arch::wasm32::*;
-    u64::from(u32x4_extract_lane::<0>(v))
-        + u64::from(u32x4_extract_lane::<1>(v))
-        + u64::from(u32x4_extract_lane::<2>(v))
-        + u64::from(u32x4_extract_lane::<3>(v))
+    let pair = i32x4_add(v, i32x4_shuffle::<1, 0, 3, 2>(v, v));
+    let sum = i32x4_add(pair, i32x4_shuffle::<2, 3, 0, 1>(pair, pair));
+    u64::from(u32x4_extract_lane::<0>(sum))
 }
 
 /// Load 16 bytes into a `v128` in memory order (little-endian lanes).
@@ -194,6 +193,7 @@ fn load_v128_lane3(px: &[u8; 4]) -> core::arch::wasm32::v128 {
     i32x4(0, 0, 0, i32::from_le_bytes(*px))
 }
 
+/// Reduces combined `16 * s2_v + weighted_v` accumulator; `hsum` fits `u32` for <=347 chunks.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn adler32_reduce_simd(
@@ -201,13 +201,10 @@ fn adler32_reduce_simd(
     s2: u32,
     nchunks: usize,
     s1_v: core::arch::wasm32::v128,
-    s2_v: core::arch::wasm32::v128,
-    weighted_v: core::arch::wasm32::v128,
+    acc_v: core::arch::wasm32::v128,
 ) -> (u32, u32) {
     let s1_delta = hsum_u32x4(s1_v);
-    let s2_total = u64::from(s2)
-        + (u64::from(s1) * (nchunks as u64) + hsum_u32x4(s2_v)) * 16
-        + hsum_u32x4(weighted_v);
+    let s2_total = u64::from(s2) + u64::from(s1) * (nchunks as u64) * 16 + hsum_u32x4(acc_v);
     let new_s1 = ((u64::from(s1) + s1_delta) % u64::from(ADLER_MOD)) as u32;
     let new_s2 = (s2_total % u64::from(ADLER_MOD)) as u32;
     (new_s1, new_s2)
@@ -219,24 +216,20 @@ fn adler32_simd128_block(s1: u32, s2: u32, chunks: &[[u8; 16]]) -> (u32, u32) {
     use core::arch::wasm32::*;
     let w_lo = i16x8(16, 15, 14, 13, 12, 11, 10, 9);
     let w_hi = i16x8(8, 7, 6, 5, 4, 3, 2, 1);
+    let ones = i16x8_splat(1);
     let mut s1_v = i32x4_splat(0);
-    let mut s2_v = i32x4_splat(0);
-    let mut weighted_v = i32x4_splat(0);
+    let mut acc_v = i32x4_splat(0);
 
     for chunk in chunks {
         let v = load_v128(chunk);
-        s2_v = i32x4_add(s2_v, s1_v);
         let lo = u16x8_extend_low_u8x16(v);
         let hi = u16x8_extend_high_u8x16(v);
-        let sum16 = u16x8_extadd_pairwise_u8x16(v);
-        s1_v = i32x4_add(s1_v, u32x4_extadd_pairwise_u16x8(sum16));
-        weighted_v = i32x4_add(
-            weighted_v,
-            i32x4_add(i32x4_dot_i16x8(lo, w_lo), i32x4_dot_i16x8(hi, w_hi)),
-        );
+        let weighted = i32x4_add(i32x4_dot_i16x8(lo, w_lo), i32x4_dot_i16x8(hi, w_hi));
+        acc_v = i32x4_add(acc_v, i32x4_add(i32x4_shl(s1_v, 4), weighted));
+        s1_v = i32x4_add(s1_v, i32x4_dot_i16x8(i16x8_add(lo, hi), ones));
     }
 
-    adler32_reduce_simd(s1, s2, chunks.len(), s1_v, s2_v, weighted_v)
+    adler32_reduce_simd(s1, s2, chunks.len(), s1_v, acc_v)
 }
 
 /// Pure 16-lane `u8x16` exact PNG Paeth predictor.
@@ -249,9 +242,15 @@ fn paeth_u8x16(
     c: core::arch::wasm32::v128,
 ) -> core::arch::wasm32::v128 {
     use core::arch::wasm32::*;
-    let pa = i8x16_sub(u8x16_max(b, c), u8x16_min(b, c));
-    let pb = i8x16_sub(u8x16_max(a, c), u8x16_min(a, c));
-    let same_sign = i8x16_eq(u8x16_ge(b, c), u8x16_ge(a, c));
+    let max_bc = u8x16_max(b, c);
+    let min_bc = u8x16_min(b, c);
+    let max_ac = u8x16_max(a, c);
+    let min_ac = u8x16_min(a, c);
+    let pa = i8x16_sub(max_bc, min_bc);
+    let pb = i8x16_sub(max_ac, min_ac);
+    let b_ge_c = i8x16_eq(min_bc, c);
+    let a_ge_c = i8x16_eq(min_ac, c);
+    let same_sign = i8x16_eq(b_ge_c, a_ge_c);
     let pc_diff = i8x16_sub(u8x16_max(pa, pb), u8x16_min(pa, pb));
     let pc = v128_or(pc_diff, same_sign);
     let use_a = u8x16_le(pa, u8x16_min(pb, pc));
@@ -259,8 +258,7 @@ fn paeth_u8x16(
     v128_bitselect(a, bc, use_a)
 }
 
-/// Fused Paeth row filter + Adler-32 checksum update in a single pass.
-/// Keeps filtered vectors in SIMD registers so Adler-32 never re-reads the scanline.
+/// Paeth row filter fused with Adler-32 checksum update in one pass.
 /// Returns `true` when every filtered pixel byte in `out[1..]` is zero.
 pub(crate) fn filter_paeth_rgba_and_adler32(
     previous: &[u8],
@@ -284,7 +282,7 @@ pub(crate) fn filter_paeth_rgba_and_adler32(
         let mut s2 = adler.s2 + s1;
         let first = row.len().min(4);
         let mut scalar_or = 0u8;
-        let mut vec_or = i32x4_splat(0);
+        let mut all_zero = true;
 
         // First pixel: `a = 0, c = 0`, so Paeth always predicts `b`.
         for k in 0..first {
@@ -317,8 +315,7 @@ pub(crate) fn filter_paeth_rgba_and_adler32(
             let mut chunk_idx = 0usize;
             while chunk_idx < total_chunks {
                 let mut s1_v = i32x4_splat(0);
-                let mut s2_v = i32x4_splat(0);
-                let mut weighted_v = i32x4_splat(0);
+                let mut acc_v = i32x4_splat(0);
                 let end = (chunk_idx + ADLER_SIMD_CHUNKS_PER_REDUCE).min(total_chunks);
                 for ((rc, pc), dc) in row_chunks[chunk_idx..end]
                     .iter()
@@ -368,19 +365,18 @@ pub(crate) fn filter_paeth_rgba_and_adler32(
                     let pred = paeth_u8x16(a, b, c);
                     let diff = i8x16_sub(cur, pred);
                     store_v128(dc, diff);
-                    vec_or = v128_or(vec_or, diff);
-                    s2_v = i32x4_add(s2_v, s1_v);
                     let lo = u16x8_extend_low_u8x16(diff);
                     let hi = u16x8_extend_high_u8x16(diff);
+                    let weighted = i32x4_add(i32x4_dot_i16x8(lo, w_lo), i32x4_dot_i16x8(hi, w_hi));
+                    acc_v = i32x4_add(acc_v, i32x4_add(i32x4_shl(s1_v, 4), weighted));
                     s1_v = i32x4_add(s1_v, i32x4_dot_i16x8(i16x8_add(lo, hi), ones));
-                    weighted_v = i32x4_add(
-                        weighted_v,
-                        i32x4_add(i32x4_dot_i16x8(lo, w_lo), i32x4_dot_i16x8(hi, w_hi)),
-                    );
                 }
                 let nchunks = end - chunk_idx;
                 chunk_idx = end;
-                (s1, s2) = adler32_reduce_simd(s1, s2, nchunks, s1_v, s2_v, weighted_v);
+                if v128_any_true(s1_v) {
+                    all_zero = false;
+                }
+                (s1, s2) = adler32_reduce_simd(s1, s2, nchunks, s1_v, acc_v);
             }
             i = 4 + total_chunks * 16;
         }
@@ -407,7 +403,7 @@ pub(crate) fn filter_paeth_rgba_and_adler32(
         }
         adler.s1 = s1 % ADLER_MOD;
         adler.s2 = s2 % ADLER_MOD;
-        scalar_or == 0 && !v128_any_true(vec_or)
+        scalar_or == 0 && all_zero
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
