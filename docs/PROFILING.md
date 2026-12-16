@@ -84,10 +84,13 @@ cases. Use `--quick` only to check that the cases work.
 | `layout.*`        | `layout.initial`, `layout.read` (clean geometry), `layout.reflow` (width change), `layout.grid`, `layout.flex`, `layout.text` (font size and wrapping)                                                                                                                   |
 | `paint.*`         | `paint.record` (clean scene), `paint.scroll`, `paint.dirty` (background change)                                                                                                                                                                                          |
 | `js.*`            | `js.execution` (Boa evaluation), `js.dom-read`, `js.dom-write` (Boa calling the Wasm DOM bindings), `js.str-out-*` (a Boa string to V8), `js.str-in-*` (a V8 string into Boa), each ASCII, Latin-1 or CJK                                                                |
+| `boa.*`           | [Boa workloads](../scripts/hotpath/boa-cases.mjs), including `boa.numeric`, `boa.crypto`, `boa.compile`, `boa.regexp` and `boa.sort`                                                                                                                                     |
 | `memory.detached` | Clone, attach, detach and explicitly drop a subtree. Check that the node count returns to baseline.                                                                                                                                                                      |
 
 Paint cases record scenes, not pixels. The JS cases use the core's Boa
-bridge directly, not the full PageScript environment. For
+bridge directly, not the full PageScript environment. The `boa.*` cases use
+a fresh context per evaluation and profile context creation, parsing,
+compilation and execution separately. For
 `memory.detached`, `liveBytesDelta` is the median change in live Wasm
 bytes after 32 cycles on a primed document. It includes retained allocator
 and document state, not just nodes. A positive value alone isn't a leak.

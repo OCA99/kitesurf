@@ -35,14 +35,14 @@ impl Samples {
         Ok(())
     }
 
-    // Hotpath holds static labels until shutdown. Bound the number and size of strings
-    // retained across all the isolates and benchmark cases in this process.
+    // Each Boa case adds separate phase labels. Keep room for the other suites
+    // while bounding the static strings Hotpath retains until shutdown.
     fn intern(&mut self, name: &str) -> Result<&'static str> {
         if let Some(&key) = self.names.get(name) {
             return Ok(key);
         }
         ensure!(
-            self.names.len() < 128 && name.len() <= 512,
+            self.names.len() < 256 && name.len() <= 512,
             "too many or oversized Wasm labels"
         );
         let key: &'static str = Box::leak(name.to_owned().into_boxed_str());

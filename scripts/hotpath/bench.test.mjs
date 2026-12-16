@@ -5,6 +5,29 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
+import { boaCases, registerBoaCases } from "./boa-cases.mjs";
+
+const [selected] = boaCases;
+const runs = [];
+let setup;
+registerBoaCases(
+  {
+    run(name, _run, options) {
+      if (name === selected.name) setup = options.setup;
+    },
+  },
+  {
+    ks_eval_sync(source) {
+      runs.push(source);
+      return selected.expected;
+    },
+  },
+  { profile: false, check: assert.ok },
+);
+assert.equal(runs.length, 0);
+setup();
+setup();
+assert.deepEqual(runs, [selected.source]);
 
 const output = execFileSync(
   process.execPath,
@@ -28,6 +51,7 @@ assert.equal(count("flush_resolve [layout.initial]"), 5);
 assert.equal(count("bounding_rect_for_node [layout.read]"), 5 * 128);
 assert.equal(count("bounding_rect_for_node [layout.reflow]"), 5 * 4);
 assert.equal(count("eval_page [js.execution]"), 5 * 4);
+assert.equal(count("eval_sync_evaluate [boa.numeric]"), 5);
 assert.equal(count("drop_node_inner [memory.detached]"), 5 * 32);
 assert(
   !rows.some((row) => row.name.includes("build_with") && !row.name.endsWith("[dom.parse]")),
