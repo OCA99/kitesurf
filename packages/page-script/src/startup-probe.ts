@@ -31,7 +31,7 @@ import {
   referrer as startupReferrer,
   referrerPolicy as startupReferrerPolicy,
 } from "./__ks_startup_probe_input.js";
-import { initSync, ks_bridge_install_desc_helpers } from "./wasm-glue.js";
+import { initSync } from "./wasm-glue.js";
 import wasmModule from "./core_bg.wasm";
 
 import { ksInternals } from "./internals.ts";
@@ -61,38 +61,6 @@ if (typeof wasmExports === "object" && wasmExports !== null && "memory" in wasmE
   const mem: unknown = Reflect.get(wasmExports, "memory");
   if (mem instanceof WebAssembly.Memory) coreWasmMemory = mem;
 }
-// One V8 object per bridged descriptor instead of four Reflect.set crossings. A
-// null-rooted class prototype keeps a page's Object.prototype.get out, and the map fast.
-class DataDesc {
-  readonly value: unknown;
-  readonly writable: boolean;
-  readonly enumerable: boolean;
-  readonly configurable: boolean;
-  constructor(value: unknown, flags: number) {
-    this.value = value;
-    this.writable = (flags & 1) !== 0;
-    this.enumerable = (flags & 2) !== 0;
-    this.configurable = (flags & 4) !== 0;
-  }
-}
-Object.setPrototypeOf(DataDesc.prototype, null);
-class AccessorDesc {
-  readonly get: unknown;
-  readonly set: unknown;
-  readonly enumerable: boolean;
-  readonly configurable: boolean;
-  constructor(get: unknown, set: unknown, flags: number) {
-    this.get = get;
-    this.set = set;
-    this.enumerable = (flags & 2) !== 0;
-    this.configurable = (flags & 4) !== 0;
-  }
-}
-Object.setPrototypeOf(AccessorDesc.prototype, null);
-ks_bridge_install_desc_helpers(
-  (value, flags) => new DataDesc(value, flags),
-  (get, set, flags) => new AccessorDesc(get, set, flags),
-);
 
 const coreWasmInitialBytes = getCoreWasmMemoryBytes();
 

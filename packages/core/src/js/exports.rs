@@ -88,13 +88,6 @@ pub fn ks_is_bridged(v: JsValue) -> bool {
     super::boa_bridge::is_our_wrapper(&v)
 }
 
-// Installed once at startup by page-script; the bridge falls back to building
-// descriptors field by field when they are absent (the parent engine's instance).
-#[wasm_bindgen]
-pub fn ks_bridge_install_desc_helpers(data: js_sys::Function, accessor: js_sys::Function) {
-    super::boa_bridge::install_desc_helpers(data, accessor);
-}
-
 // A boa-backed buffer source's bytes as a V8 Uint8Array, or undefined when the
 // value is not one: jsg natives reject our proxies (TextDecoder.decode).
 #[wasm_bindgen]

@@ -10,7 +10,6 @@ use std::panic;
 use blitz_dom::{BaseDocument, Node, local_name};
 use blitz_traits::NodeId;
 use kurbo::{Affine, Rect};
-use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 use crate::DomHandle;
@@ -326,8 +325,6 @@ export interface KsScrollOffset {
 }
 "#;
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct ScrollInfo {
     scroll_top: f64,
     scroll_left: f64,
@@ -348,10 +345,61 @@ pub(crate) struct ScrollInfo {
     stop_scroll_chain_y: bool,
 }
 
-#[derive(Serialize)]
 pub(crate) struct ScrollOffset {
     x: f64,
     pub(crate) y: f64,
+}
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(object_literal)]
+    #[allow(clippy::too_many_arguments)]
+    fn js_scroll_info(
+        #[wasm_bindgen(js_name = "scrollTop")] scroll_top: f64,
+        #[wasm_bindgen(js_name = "scrollLeft")] scroll_left: f64,
+        #[wasm_bindgen(js_name = "scrollWidth")] scroll_width: f64,
+        #[wasm_bindgen(js_name = "scrollHeight")] scroll_height: f64,
+        #[wasm_bindgen(js_name = "clientWidth")] client_width: f64,
+        #[wasm_bindgen(js_name = "clientHeight")] client_height: f64,
+        #[wasm_bindgen(js_name = "clientTop")] client_top: f64,
+        #[wasm_bindgen(js_name = "clientLeft")] client_left: f64,
+        #[wasm_bindgen(js_name = "contentWidth")] content_width: f64,
+        #[wasm_bindgen(js_name = "contentHeight")] content_height: f64,
+        #[wasm_bindgen(js_name = "hasBox")] has_box: bool,
+        #[wasm_bindgen(js_name = "overflowsX")] overflows_x: bool,
+        #[wasm_bindgen(js_name = "overflowsY")] overflows_y: bool,
+        #[wasm_bindgen(js_name = "userScrollableX")] user_scrollable_x: bool,
+        #[wasm_bindgen(js_name = "userScrollableY")] user_scrollable_y: bool,
+        #[wasm_bindgen(js_name = "stopScrollChainX")] stop_scroll_chain_x: bool,
+        #[wasm_bindgen(js_name = "stopScrollChainY")] stop_scroll_chain_y: bool,
+    ) -> JsValue;
+
+    #[wasm_bindgen(object_literal)]
+    fn js_scroll_offset(x: f64, y: f64) -> JsValue;
+}
+
+impl ScrollInfo {
+    fn to_js(&self) -> JsValue {
+        js_scroll_info(
+            self.scroll_top,
+            self.scroll_left,
+            self.scroll_width,
+            self.scroll_height,
+            self.client_width,
+            self.client_height,
+            self.client_top,
+            self.client_left,
+            self.content_width,
+            self.content_height,
+            self.has_box,
+            self.overflows_x,
+            self.overflows_y,
+            self.user_scrollable_x,
+            self.user_scrollable_y,
+            self.stop_scroll_chain_x,
+            self.stop_scroll_chain_y,
+        )
+    }
 }
 
 #[wasm_bindgen]
@@ -445,10 +493,10 @@ impl DomHandle {
         js_name = "nodeScrollInfo",
         unchecked_return_type = "KsScrollInfo | null"
     )]
-    pub fn node_scroll_info(&self, node_id: u32) -> Result<JsValue, JsError> {
+    pub fn node_scroll_info(&self, node_id: u32) -> JsValue {
         match self.read_scroll_info(node_id) {
-            Some(i) => serde_wasm_bindgen::to_value(&i).map_err(|e| JsError::new(&e.to_string())),
-            None => Ok(JsValue::NULL),
+            Some(i) => i.to_js(),
+            None => JsValue::NULL,
         }
     }
 
@@ -633,10 +681,10 @@ impl DomHandle {
         js_name = "setNodeScrollOffset",
         unchecked_return_type = "KsScrollOffset | null"
     )]
-    pub fn set_node_scroll_offset(&self, node_id: u32, x: f64, y: f64) -> Result<JsValue, JsError> {
+    pub fn set_node_scroll_offset(&self, node_id: u32, x: f64, y: f64) -> JsValue {
         match self.write_scroll_offset(node_id, x, y) {
-            Some(o) => serde_wasm_bindgen::to_value(&o).map_err(|e| JsError::new(&e.to_string())),
-            None => Ok(JsValue::NULL),
+            Some(o) => js_scroll_offset(o.x, o.y),
+            None => JsValue::NULL,
         }
     }
 

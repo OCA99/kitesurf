@@ -9,7 +9,6 @@ use std::panic;
 
 use blitz_dom::BaseDocument;
 use blitz_traits::NodeId;
-use serde::Serialize;
 use ::style::properties::{property_counts, LonghandId, NonCustomPropertyId, ShorthandId};
 use taffy::CoreStyle;
 use wasm_bindgen::prelude::*;
@@ -217,13 +216,10 @@ fn layout_margin_available(styles: &::style::properties::ComputedValues) -> bool
         )
 }
 
-#[derive(Serialize)]
 pub(crate) struct CdpComputedProp {
     pub(crate) name: String,
     pub(crate) value: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     computed: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     unresolved: Option<String>,
 }
 
@@ -396,14 +392,39 @@ pub(crate) fn css_number_g6(v: f64) -> String {
 }
 
 #[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(object_literal)]
+    fn js_cdp_computed_prop(
+        name: &str,
+        value: &str,
+        #[wasm_bindgen(skip_if_undefined)] computed: Option<&str>,
+        #[wasm_bindgen(skip_if_undefined)] unresolved: Option<&str>,
+    ) -> JsValue;
+}
+
+fn computed_props_to_js(props: &[CdpComputedProp]) -> JsValue {
+    let out = js_sys::Array::new_with_length(props.len() as u32);
+    for (i, prop) in props.iter().enumerate() {
+        out.set(
+            i as u32,
+            js_cdp_computed_prop(
+                &prop.name,
+                &prop.value,
+                prop.computed.as_deref(),
+                prop.unresolved.as_deref(),
+            ),
+        );
+    }
+    out.into()
+}
+
+#[wasm_bindgen]
 impl DomHandle {
     #[wasm_bindgen(js_name = "computedStylePseudo")]
-    pub fn computed_style_pseudo(&self, node_id: u32, pseudo: &str) -> Result<JsValue, JsError> {
+    pub fn computed_style_pseudo(&self, node_id: u32, pseudo: &str) -> JsValue {
         match self.computed_pseudo_props(node_id, pseudo) {
-            Some(props) => {
-                serde_wasm_bindgen::to_value(&props).map_err(|e| JsError::new(&e.to_string()))
-            }
-            None => Ok(JsValue::NULL),
+            Some(props) => computed_props_to_js(&props),
+            None => JsValue::NULL,
         }
     }
 
@@ -510,12 +531,10 @@ impl DomHandle {
     }
 
     #[wasm_bindgen(js_name = "computedStyle")]
-    pub fn computed_style(&self, node_id: u32) -> Result<JsValue, JsError> {
+    pub fn computed_style(&self, node_id: u32) -> JsValue {
         match self.computed_props(node_id) {
-            Some(props) => {
-                serde_wasm_bindgen::to_value(&props).map_err(|e| JsError::new(&e.to_string()))
-            }
-            None => Ok(JsValue::NULL),
+            Some(props) => computed_props_to_js(&props),
+            None => JsValue::NULL,
         }
     }
 

@@ -16,7 +16,6 @@ const hoisted = vi.hoisted(() => ({
 vi.mock("../../page-script/src/wasm-glue.js", () => ({
   __setBridgeFetchResource: () => {},
   initSync: () => {},
-  ks_bridge_install_desc_helpers: () => {},
   ks_eval_page: () => {},
   ks_import: (url: string, base: string) =>
     hoisted.importImpl ? hoisted.importImpl(url, base) : Promise.resolve(),

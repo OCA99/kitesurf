@@ -36,11 +36,11 @@ fn is_dom_element(node: &Node) -> bool {
 }
 
 /// A budget error as JS, or null when the reply fits.
-fn budget_error_json(error: Option<SubtreeBudgetError>) -> Result<JsValue, JsError> {
-    let Some(error) = error else {
-        return Ok(JsValue::NULL);
-    };
-    serde_wasm_bindgen::to_value(&error).map_err(|e| JsError::new(&e.to_string()))
+fn budget_error_js(error: Option<SubtreeBudgetError>) -> JsValue {
+    match error {
+        Some(error) => error.to_js(),
+        None => JsValue::NULL,
+    }
 }
 
 /// The reply-budget error for `root`'s subtree, when the document and handle map can be borrowed.
@@ -1257,22 +1257,22 @@ impl DomHandle {
         drop(node_handles);
         drop(doc);
         let node = cdp.ok_or_else(|| JsError::new("document node missing"))?;
-        serde_wasm_bindgen::to_value(&node).map_err(|e| JsError::new(&e.to_string()))
+        Ok(node.to_js())
     }
 
     /// `node_id` with its children to `depth` (negative for all), as CDP describes a node.
     #[wasm_bindgen(js_name = "nodeSubtree", unchecked_return_type = "KsNodeInfo | null")]
-    pub fn node_subtree(&self, node_id: u32, depth: i32, pierce: bool) -> Result<JsValue, JsError> {
+    pub fn node_subtree(&self, node_id: u32, depth: i32, pierce: bool) -> JsValue {
         let Some(internal_id) = self.resolve_node_id(node_id) else {
-            return Ok(JsValue::NULL);
+            return JsValue::NULL;
         };
         let doc = match self.doc.try_borrow() {
             Ok(d) => d,
-            Err(_) => return Ok(JsValue::NULL),
+            Err(_) => return JsValue::NULL,
         };
         if doc.get_node(internal_id).is_none() {
             drop(doc);
-            return Ok(JsValue::NULL);
+            return JsValue::NULL;
         }
         let subtree = Subtree { depth, pierce };
         let mut node_handles = self.node_handles.borrow_mut();
@@ -1286,10 +1286,8 @@ impl DomHandle {
         drop(node_handles);
         drop(doc);
         match cdp {
-            Some(node) => {
-                serde_wasm_bindgen::to_value(&node).map_err(|e| JsError::new(&e.to_string()))
-            }
-            None => Ok(JsValue::NULL),
+            Some(node) => node.to_js(),
+            None => JsValue::NULL,
         }
     }
 
@@ -1297,30 +1295,25 @@ impl DomHandle {
         js_name = "documentBudgetError",
         unchecked_return_type = "KsSubtreeBudgetError | null"
     )]
-    pub fn document_budget_error(&self, depth: i32, pierce: bool) -> Result<JsValue, JsError> {
+    pub fn document_budget_error(&self, depth: i32, pierce: bool) -> JsValue {
         let doc = match self.doc.try_borrow() {
             Ok(doc) => doc,
-            Err(_) => return Ok(JsValue::NULL),
+            Err(_) => return JsValue::NULL,
         };
         let root = doc.root_node().id();
         drop(doc);
-        budget_error_json(subtree_budget_error(self, root, Subtree { depth, pierce }))
+        budget_error_js(subtree_budget_error(self, root, Subtree { depth, pierce }))
     }
 
     #[wasm_bindgen(
         js_name = "nodeSubtreeBudgetError",
         unchecked_return_type = "KsSubtreeBudgetError | null"
     )]
-    pub fn node_subtree_budget_error(
-        &self,
-        node_id: u32,
-        depth: i32,
-        pierce: bool,
-    ) -> Result<JsValue, JsError> {
+    pub fn node_subtree_budget_error(&self, node_id: u32, depth: i32, pierce: bool) -> JsValue {
         let Some(root) = self.resolve_node_id(node_id) else {
-            return Ok(JsValue::NULL);
+            return JsValue::NULL;
         };
-        budget_error_json(subtree_budget_error(self, root, Subtree { depth, pierce }))
+        budget_error_js(subtree_budget_error(self, root, Subtree { depth, pierce }))
     }
 
     /// The estimated serialized size past which one CDP reply is no longer safe to send.
@@ -1356,11 +1349,11 @@ impl DomHandle {
         js_name = "nodeDescriptionBudgetError",
         unchecked_return_type = "KsSubtreeBudgetError | null"
     )]
-    pub fn node_description_budget_error(&self, node_id: u32) -> Result<JsValue, JsError> {
+    pub fn node_description_budget_error(&self, node_id: u32) -> JsValue {
         let Some(root) = self.resolve_node_id(node_id) else {
-            return Ok(JsValue::NULL);
+            return JsValue::NULL;
         };
-        budget_error_json(node_budget_error(self, root))
+        budget_error_js(node_budget_error(self, root))
     }
 
     #[wasm_bindgen(js_name = "querySelector")]
@@ -1752,7 +1745,7 @@ impl DomHandle {
             &mut self.node_handles.borrow_mut(),
         )
         .ok_or_else(|| JsError::new("node not found"))?;
-        serde_wasm_bindgen::to_value(&info).map_err(|e| JsError::new(&e.to_string()))
+        Ok(info.to_js())
     }
 
     /// `nodeInfo`'s `attributes` and `attributeNamespaces` alone. The shim's attribute cache
@@ -1765,9 +1758,7 @@ impl DomHandle {
         match self.read_attribute_list(node_id) {
             NodeRead::Missing => Err(JsError::new("node not found")),
             NodeRead::Busy => Ok(JsValue::NULL),
-            NodeRead::Read(list) => {
-                serde_wasm_bindgen::to_value(&list).map_err(|e| JsError::new(&e.to_string()))
-            }
+            NodeRead::Read(list) => Ok(list.to_js()),
         }
     }
 
@@ -1883,7 +1874,7 @@ impl DomHandle {
         let info = doc.get_node(internal_id).map(describe_node_identity);
         drop(doc);
         let info = info.ok_or_else(|| JsError::new("node not found"))?;
-        serde_wasm_bindgen::to_value(&info).map_err(|e| JsError::new(&e.to_string()))
+        Ok(info.to_js())
     }
 
     /// An element's namespace (`""` for none), prefix (`""` for none) and local name, which

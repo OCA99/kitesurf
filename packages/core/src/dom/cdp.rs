@@ -17,9 +17,8 @@ use crate::{DomHandle, LayoutMode, NodeHandleMap};
 /// the output Vec once at the call site.
 /// Wire shape for `notRenderedNodeIds`. Two lists, not one: see the
 /// method doc for why display:none and visibility must stay apart.
-#[derive(Default, serde::Serialize)]
+#[derive(Default)]
 pub(crate) struct NotRenderedIds {
-    #[serde(rename = "displayNone")]
     pub(crate) display_none: Vec<u32>,
     pub(crate) invisible: Vec<u32>,
 }
@@ -61,10 +60,9 @@ fn next_visibility_node(doc: &BaseDocument, stack: &mut Vec<VisibilityCursor>) -
     }
 }
 
-// The TypeScript shape of a serialized CdpNode (nodeInfo, getDocument, nodeSubtree) and
-// AttributeList (attributeList). serde_wasm_bindgen writes a skipped or None field as absent
-// or undefined, hence the optional members. Keep it in step with CdpNode, AttributeList and
-// CdpAttributeNamespace.
+// The TypeScript shape of CdpNode (nodeInfo, getDocument, nodeSubtree) and AttributeList
+// (attributeList). `object_literal` omits `None` fields with `skip_if_undefined`, hence the
+// optional members. Keep it in step with CdpNode, AttributeList and CdpAttributeNamespace.
 #[wasm_bindgen(typescript_custom_section)]
 const TS_CDP_NODE: &str = r#"
 export interface KsAttributeNamespace {
@@ -268,8 +266,6 @@ pub(crate) struct SubtreeSize {
     pub(crate) nodes_at_least: bool,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct SubtreeBudgetError {
     pub(crate) nodes: usize,
     /// Lower bound that already exceeds budget.
@@ -853,11 +849,174 @@ fn describe_shadow_root(
 }
 
 #[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(object_literal)]
+    fn js_not_rendered_ids(
+        #[wasm_bindgen(js_name = "displayNone", slice = array)] display_none: &[u32],
+        #[wasm_bindgen(slice = array)] invisible: &[u32],
+    ) -> JsValue;
+
+    #[wasm_bindgen(object_literal)]
+    fn js_node_identity(
+        #[wasm_bindgen(js_name = "nodeType")] node_type: u32,
+        #[wasm_bindgen(js_name = "nodeName")] node_name: &str,
+        #[wasm_bindgen(js_name = "localName")] local_name: &str,
+        #[wasm_bindgen(js_name = "nodeValue")] node_value: &str,
+        #[wasm_bindgen(js_name = "namespaceURI", skip_if_undefined)] namespace_uri: Option<&str>,
+    ) -> JsValue;
+
+    #[wasm_bindgen(object_literal)]
+    fn js_cdp_attribute_namespace(
+        #[wasm_bindgen(js_name = "qualifiedName")] qualified_name: &str,
+        #[wasm_bindgen(js_name = "namespaceURI")] namespace_uri: &str,
+        prefix: Option<&str>,
+        #[wasm_bindgen(js_name = "localName")] local_name: &str,
+    ) -> JsValue;
+
+    #[wasm_bindgen(object_literal)]
+    fn js_attribute_list(
+        #[wasm_bindgen(skip_if_undefined)] attributes: Option<&js_sys::Array>,
+        #[wasm_bindgen(js_name = "attributeNamespaces", skip_if_undefined)]
+        attribute_namespaces: Option<&js_sys::Array>,
+    ) -> JsValue;
+
+    #[wasm_bindgen(object_literal)]
+    #[allow(clippy::too_many_arguments)]
+    fn js_cdp_node(
+        #[wasm_bindgen(js_name = "nodeId")] node_id: u32,
+        #[wasm_bindgen(js_name = "backendNodeId")] backend_node_id: u32,
+        #[wasm_bindgen(js_name = "nodeType")] node_type: u32,
+        #[wasm_bindgen(js_name = "nodeName")] node_name: &str,
+        #[wasm_bindgen(js_name = "localName")] local_name: &str,
+        #[wasm_bindgen(js_name = "nodeValue")] node_value: &str,
+        #[wasm_bindgen(js_name = "childNodeCount")] child_node_count: u32,
+        #[wasm_bindgen(skip_if_undefined)] attributes: Option<&js_sys::Array>,
+        #[wasm_bindgen(js_name = "attributeNamespaces", skip_if_undefined)]
+        attribute_namespaces: Option<&js_sys::Array>,
+        #[wasm_bindgen(js_name = "documentURL", skip_if_undefined)] document_url: Option<&str>,
+        #[wasm_bindgen(js_name = "baseURL", skip_if_undefined)] base_url: Option<&str>,
+        #[wasm_bindgen(js_name = "xmlVersion", skip_if_undefined)] xml_version: Option<&str>,
+        #[wasm_bindgen(skip_if_undefined)] children: Option<&js_sys::Array>,
+        #[wasm_bindgen(js_name = "shadowRoots", skip_if_undefined)] shadow_roots: Option<
+            &js_sys::Array,
+        >,
+        #[wasm_bindgen(js_name = "shadowRootType", skip_if_undefined)] shadow_root_type: Option<
+            &str,
+        >,
+        #[wasm_bindgen(js_name = "namespaceURI", skip_if_undefined)] namespace_uri: Option<&str>,
+    ) -> JsValue;
+
+    #[wasm_bindgen(object_literal)]
+    fn js_subtree_budget_error(
+        nodes: usize,
+        #[wasm_bindgen(js_name = "atLeastBytes")] at_least_bytes: usize,
+        #[wasm_bindgen(js_name = "nodesAtLeast")] nodes_at_least: bool,
+        budget: usize,
+    ) -> JsValue;
+}
+
+fn strings_to_js_array(items: &[String]) -> js_sys::Array {
+    let arr = js_sys::Array::new_with_length(items.len() as u32);
+    for (i, s) in items.iter().enumerate() {
+        arr.set(i as u32, JsValue::from_str(s));
+    }
+    arr
+}
+
+fn attr_namespaces_to_js_array(items: &[CdpAttributeNamespace]) -> js_sys::Array {
+    let arr = js_sys::Array::new_with_length(items.len() as u32);
+    for (i, ns) in items.iter().enumerate() {
+        arr.set(
+            i as u32,
+            js_cdp_attribute_namespace(
+                &ns.qualified_name,
+                &ns.namespace_uri,
+                ns.prefix.as_deref(),
+                &ns.local_name,
+            ),
+        );
+    }
+    arr
+}
+
+fn cdp_nodes_to_js_array(items: &[CdpNode]) -> js_sys::Array {
+    let arr = js_sys::Array::new_with_length(items.len() as u32);
+    for (i, node) in items.iter().enumerate() {
+        arr.set(i as u32, node.to_js());
+    }
+    arr
+}
+
+impl NodeIdentity {
+    pub(crate) fn to_js(&self) -> JsValue {
+        js_node_identity(
+            self.node_type,
+            &self.node_name,
+            &self.local_name,
+            &self.node_value,
+            self.namespace_uri.as_deref(),
+        )
+    }
+}
+
+impl AttributeList {
+    pub(crate) fn to_js(&self) -> JsValue {
+        let attributes = self.attributes.as_deref().map(strings_to_js_array);
+        let attribute_namespaces = self
+            .attribute_namespaces
+            .as_deref()
+            .map(attr_namespaces_to_js_array);
+        js_attribute_list(attributes.as_ref(), attribute_namespaces.as_ref())
+    }
+}
+
+impl CdpNode {
+    pub(crate) fn to_js(&self) -> JsValue {
+        let attributes = self.attributes.as_deref().map(strings_to_js_array);
+        let attribute_namespaces = self
+            .attribute_namespaces
+            .as_deref()
+            .map(attr_namespaces_to_js_array);
+        let children = self.children.as_deref().map(cdp_nodes_to_js_array);
+        let shadow_roots = self.shadow_roots.as_deref().map(cdp_nodes_to_js_array);
+        js_cdp_node(
+            self.node_id,
+            self.backend_node_id,
+            self.node_type,
+            &self.node_name,
+            &self.local_name,
+            &self.node_value,
+            self.child_node_count,
+            attributes.as_ref(),
+            attribute_namespaces.as_ref(),
+            self.document_url.as_deref(),
+            self.base_url.as_deref(),
+            self.xml_version.as_deref(),
+            children.as_ref(),
+            shadow_roots.as_ref(),
+            self.shadow_root_type.as_deref(),
+            self.namespace_uri.as_deref(),
+        )
+    }
+}
+
+impl SubtreeBudgetError {
+    pub(crate) fn to_js(&self) -> JsValue {
+        js_subtree_budget_error(
+            self.nodes,
+            self.at_least_bytes,
+            self.nodes_at_least,
+            self.budget,
+        )
+    }
+}
+
+#[wasm_bindgen]
 impl DomHandle {
     #[wasm_bindgen(js_name = "notRenderedNodeIds")]
-    pub fn not_rendered_node_ids(&self) -> Result<JsValue, JsError> {
-        serde_wasm_bindgen::to_value(&self.not_rendered_ids())
-            .map_err(|e| JsError::new(&e.to_string()))
+    pub fn not_rendered_node_ids(&self) -> JsValue {
+        let ids = self.not_rendered_ids();
+        js_not_rendered_ids(&ids.display_none, &ids.invisible)
     }
 }
 
@@ -891,8 +1050,8 @@ impl DomHandle {
 
     /// Records a node the page does not render and returns whether its children still matter.
     fn record_unrendered(&self, node: &Node, out: &mut NotRenderedIds) -> bool {
-        use ::style::properties::generated::longhands::visibility::computed_value::T as StyloVisibility;
-        use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
+        use style::properties::generated::longhands::visibility::computed_value::T as StyloVisibility;
+        use style::values::specified::box_::{DisplayInside, DisplayOutside};
         if !node.is_element() {
             return true;
         }

@@ -65,10 +65,6 @@ export declare function ks_cycle_stats(): string;
 export declare function ks_boa_force_collect(): string;
 export declare function ks_is_bridged(v: unknown): boolean;
 export declare function ks_bridge_buffer_bytes(v: unknown): Uint8Array | undefined;
-export declare function ks_bridge_install_desc_helpers(
-  data: (value: unknown, flags: number) => object,
-  accessor: (get: unknown, set: unknown, flags: number) => object,
-): void;
 // O(1) gate for the above: false until the page mints its first wrapper.
 export declare function ks_bridge_ever_minted(): boolean;
 export declare function ks_snapshot_v8_intrinsics(): void;

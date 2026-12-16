@@ -8,7 +8,6 @@ import { afterEach, expect, it, vi } from "vitest";
 vi.mock("../../page-script/src/wasm-glue.js", () => ({
   __setBridgeFetchResource: () => {},
   initSync: () => {},
-  ks_bridge_install_desc_helpers: () => {},
   DomHandle: class {
     deliverResource(): boolean {
       return true;

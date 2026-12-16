@@ -57,13 +57,11 @@ export interface KsLayoutRect {
 }
 "#;
 
-#[derive(Serialize)]
 pub(crate) struct Rect {
     pub(crate) x: f32,
     pub(crate) y: f32,
     pub(crate) width: f32,
     pub(crate) height: f32,
-    #[serde(rename = "hasBox", skip_serializing_if = "Option::is_none")]
     pub(crate) has_box: Option<bool>,
 }
 
@@ -124,6 +122,21 @@ struct IntersectionGeometry {
     intersection_ratio: f32,
 }
 
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(object_literal)]
+    fn js_layout_rect(
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        #[wasm_bindgen(js_name = "hasBox", skip_if_undefined)] has_box: Option<bool>,
+    ) -> JsValue;
+
+    #[wasm_bindgen(object_literal)]
+    fn js_offset_metrics(parent: f64, top: f64, left: f64, width: f64, height: f64) -> JsValue;
+}
+
 impl Rect {
     const ZERO: Rect = Rect {
         x: 0.0,
@@ -141,6 +154,10 @@ impl Rect {
             height,
             has_box: Some(true),
         }
+    }
+
+    fn to_js(&self) -> JsValue {
+        js_layout_rect(self.x, self.y, self.width, self.height, self.has_box)
     }
 }
 
@@ -866,7 +883,7 @@ export interface KsOffsetMetrics {
 }
 "#;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub(crate) struct OffsetMetrics {
     pub(crate) parent: f64,
     pub(crate) top: f64,
@@ -1631,16 +1648,15 @@ impl DomHandle {
         js_name = "getBoundingClientRect",
         unchecked_return_type = "KsLayoutRect | null"
     )]
-    pub fn get_bounding_client_rect(&self, node_id: u32) -> Result<JsValue, JsError> {
+    pub fn get_bounding_client_rect(&self, node_id: u32) -> JsValue {
         if self.layout_mode.get() == LayoutMode::Off {
-            return serde_wasm_bindgen::to_value(&Rect::ZERO)
-                .map_err(|e| JsError::new(&e.to_string()));
+            return Rect::ZERO.to_js();
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
         let doc = match self.doc.try_borrow() {
             Ok(d) => d,
-            Err(_) => return Ok(JsValue::NULL),
+            Err(_) => return JsValue::NULL,
         };
         let rect_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let Some(node) = internal_id.and_then(|id| doc.get_node(id)) else {
@@ -1649,22 +1665,21 @@ impl DomHandle {
             bounding_rect_for_node(&doc, node)
         }));
         let rect = rect_result.unwrap_or(Rect::ZERO);
-        serde_wasm_bindgen::to_value(&rect).map_err(|e| JsError::new(&e.to_string()))
+        rect.to_js()
     }
 
     /// Per-line content rects for `DOM.getContentQuads`: one rect per line box
     /// for an inline node, and the single border box otherwise.
     #[wasm_bindgen(js_name = "getContentRects", unchecked_return_type = "KsLayoutRect[]")]
-    pub fn get_content_rects(&self, node_id: u32) -> Result<JsValue, JsError> {
+    pub fn get_content_rects(&self, node_id: u32) -> JsValue {
         if self.layout_mode.get() == LayoutMode::Off {
-            return serde_wasm_bindgen::to_value(&Vec::<Rect>::new())
-                .map_err(|e| JsError::new(&e.to_string()));
+            return js_sys::Array::new().into();
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
         let doc = match self.doc.try_borrow() {
             Ok(d) => d,
-            Err(_) => return Ok(JsValue::NULL),
+            Err(_) => return JsValue::NULL,
         };
         let rects = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let Some(node) = internal_id.and_then(|id| doc.get_node(id)) else {
@@ -1680,7 +1695,11 @@ impl DomHandle {
                 .unwrap_or_else(|| vec![bounding_rect_for_node(&doc, node)])
         }))
         .unwrap_or_default();
-        serde_wasm_bindgen::to_value(&rects).map_err(|e| JsError::new(&e.to_string()))
+        let out = js_sys::Array::new_with_length(rects.len() as u32);
+        for (i, rect) in rects.iter().enumerate() {
+            out.set(i as u32, rect.to_js());
+        }
+        out.into()
     }
 
     /// ResizeObserver's two boxes in one call: `[contentWidth, contentHeight, borderWidth,
@@ -1871,12 +1890,16 @@ impl DomHandle {
         js_name = "offsetMetrics",
         unchecked_return_type = "KsOffsetMetrics | null"
     )]
-    pub fn offset_metrics(&self, node_id: u32) -> Result<JsValue, JsError> {
+    pub fn offset_metrics(&self, node_id: u32) -> JsValue {
         match self.offset_metrics_for(node_id) {
-            Some(metrics) => {
-                serde_wasm_bindgen::to_value(&metrics).map_err(|e| JsError::new(&e.to_string()))
-            }
-            None => Ok(JsValue::NULL),
+            Some(metrics) => js_offset_metrics(
+                metrics.parent,
+                metrics.top,
+                metrics.left,
+                metrics.width,
+                metrics.height,
+            ),
+            None => JsValue::NULL,
         }
     }
 }
