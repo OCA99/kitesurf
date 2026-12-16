@@ -1,0 +1,1141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 14:46:36 +0000
+Subject: [PATCH] Optimize filter effects, Gaussian blur, and rounded rect SIMD
+
+---
+ src/filter/drop_shadow.rs               |  55 +++--
+ src/filter/gaussian_blur.rs             | 235 +++++++++++++-------
+ src/filter/mod.rs                       | 153 ++++++-------
+ src/fine/common/rounded_blurred_rect.rs | 274 ++++++++++++++----------
+ 4 files changed, 422 insertions(+), 295 deletions(-)
+
+diff --git a/src/filter/drop_shadow.rs b/src/filter/drop_shadow.rs
+index c21154f..8df235c 100644
+--- a/src/filter/drop_shadow.rs
++++ b/src/filter/drop_shadow.rs
+@@ -108,9 +108,9 @@ fn write_colored_shadow(
+     composite_original: bool,
+ ) {
+     // Precompute shadow color components and 256-entry alpha LUT (exact match to per-pixel path).
+-    let shadow_r = (color.components[0] * 255.0).round() as u8;
+-    let shadow_g = (color.components[1] * 255.0).round() as u8;
+-    let shadow_b = (color.components[2] * 255.0).round() as u8;
++    let shadow_r = round_scaled_to_u8(color.components[0] * 255.0);
++    let shadow_g = round_scaled_to_u8(color.components[1] * 255.0);
++    let shadow_b = round_scaled_to_u8(color.components[2] * 255.0);
+     let color_a = color.components[3];
+
+     let mut lut = [PremulRgba8 {
+@@ -119,16 +119,29 @@ fn write_colored_shadow(
+         b: 0,
+         a: 0,
+     }; 256];
+-    for (alpha, entry) in lut.iter_mut().enumerate() {
+-        let shadow_alpha = (u8_to_norm(alpha as u8) * color_a).min(1.0);
+-        let final_alpha = norm_to_u8(shadow_alpha);
+-        let alpha_u16 = u16::from(final_alpha);
+-        *entry = PremulRgba8 {
+-            r: ((u16::from(shadow_r) * alpha_u16) / 255) as u8,
+-            g: ((u16::from(shadow_g) * alpha_u16) / 255) as u8,
+-            b: ((u16::from(shadow_b) * alpha_u16) / 255) as u8,
+-            a: final_alpha,
+-        };
++    if color_a == 1.0 {
++        // `u8_to_norm(alpha) * 1.0` rounds back to `alpha` for every u8.
++        for (alpha, entry) in lut.iter_mut().enumerate() {
++            let alpha_u16 = alpha as u16;
++            *entry = PremulRgba8 {
++                r: div_255_exact(u16::from(shadow_r) * alpha_u16),
++                g: div_255_exact(u16::from(shadow_g) * alpha_u16),
++                b: div_255_exact(u16::from(shadow_b) * alpha_u16),
++                a: alpha as u8,
++            };
++        }
++    } else {
++        for (alpha, entry) in lut.iter_mut().enumerate() {
++            let shadow_alpha = (u8_to_norm(alpha as u8) * color_a).min(1.0);
++            let final_alpha = norm_to_u8(shadow_alpha);
++            let alpha_u16 = u16::from(final_alpha);
++            *entry = PremulRgba8 {
++                r: div_255_exact(u16::from(shadow_r) * alpha_u16),
++                g: div_255_exact(u16::from(shadow_g) * alpha_u16),
++                b: div_255_exact(u16::from(shadow_b) * alpha_u16),
++                a: final_alpha,
++            };
++        }
+     }
+
+     let shadow_data = shadow.data();
+@@ -198,10 +211,24 @@ fn u8_to_norm(value: u8) -> f32 {
+     value as f32 / 255.0
+ }
+
++/// Round a non-negative scaled f32 to u8, matching `f32::round() as u8`.
++#[inline]
++fn round_scaled_to_u8(scaled: f32) -> u8 {
++    let truncated = scaled.trunc();
++    let bump = if scaled - truncated >= 0.5 { 1.0 } else { 0.0 };
++    (truncated + bump) as u8
++}
++
+ /// Convert a normalized f32 (0.0-1.0) to u8 color component (0-255).
+ #[inline]
+ fn norm_to_u8(value: f32) -> u8 {
+-    (value * 255.0).round() as u8
++    round_scaled_to_u8(value * 255.0)
++}
++
++/// Exact division by 255 for products of two u8 values (at most 65025).
++#[inline]
++fn div_255_exact(value: u16) -> u8 {
++    ((value + (value >> 8) + 1) >> 8) as u8
+ }
+
+ #[cfg(test)]
+diff --git a/src/filter/gaussian_blur.rs b/src/filter/gaussian_blur.rs
+index 3bddd6b..3503a11 100644
+--- a/src/filter/gaussian_blur.rs
++++ b/src/filter/gaussian_blur.rs
+@@ -223,11 +223,19 @@ pub(crate) fn convolve_x(
+     {
+         use core::arch::wasm32::*;
+         let half = f32x4_splat(0.5);
++        let magic = i32x4_splat(0x4b00_0000);
++        let klen = kernel.len();
++        let Some((&k0, kernel_rest)) = kernel.split_first() else {
++            for y in 0..h {
++                dst_data[y * dst_stride..y * dst_stride + w].fill(TRANSPARENT_BLACK);
++            }
++            return;
++        };
++        let inner_start = r.min(w);
++        let inner_end = w.saturating_sub(r).max(inner_start);
+         for y in 0..h {
+             let srow = &src_data[y * src_stride..y * src_stride + w];
+             let drow = &mut dst_data[y * dst_stride..y * dst_stride + w];
+-            let inner_start = r.min(w);
+-            let inner_end = w.saturating_sub(r).max(inner_start);
+
+             // Left edge
+             for x in 0..inner_start {
+@@ -243,19 +251,26 @@ pub(crate) fn convolve_x(
+             // Interior: every kernel tap is strictly in bounds, no edge checks needed.
+             // Slide one converted pixel window across the taps so each source pixel is
+             // converted once per output group instead of once per overlapping tap.
+-            let klen = kernel.len();
+             let mut x = inner_start;
+             while x + 4 <= inner_end {
+                 let win = &srow[x - r..x - r + klen + 3];
+-                let mut acc0 = f32x4_splat(0.0);
+-                let mut acc1 = f32x4_splat(0.0);
+-                let mut acc2 = f32x4_splat(0.0);
+-                let mut acc3 = f32x4_splat(0.0);
+-                let mut p0 = px_to_f32x4(win[0]);
+-                let mut p1 = px_to_f32x4(win[1]);
+-                let mut p2 = px_to_f32x4(win[2]);
+-                for (j, &k) in kernel.iter().enumerate() {
+-                    let p3 = px_to_f32x4(win[j + 3]);
++                let [p0px, p1px, p2px, first_px, rest_px @ ..] = win else {
++                    unreachable!()
++                };
++                let mut p0 = px_to_f32x4(*p0px);
++                let mut p1 = px_to_f32x4(*p1px);
++                let mut p2 = px_to_f32x4(*p2px);
++                let p3 = px_to_f32x4(*first_px);
++                let kv0 = f32x4_splat(k0);
++                let mut acc0 = f32x4_mul(p0, kv0);
++                let mut acc1 = f32x4_mul(p1, kv0);
++                let mut acc2 = f32x4_mul(p2, kv0);
++                let mut acc3 = f32x4_mul(p3, kv0);
++                p0 = p1;
++                p1 = p2;
++                p2 = p3;
++                for (&k, &px) in kernel_rest.iter().zip(rest_px) {
++                    let p3 = px_to_f32x4(px);
+                     let kv = f32x4_splat(k);
+                     acc0 = f32x4_add(acc0, f32x4_mul(p0, kv));
+                     acc1 = f32x4_add(acc1, f32x4_mul(p1, kv));
+@@ -265,10 +280,7 @@ pub(crate) fn convolve_x(
+                     p1 = p2;
+                     p2 = p3;
+                 }
+-                drow[x] = f32x4_to_px(acc0, half);
+-                drow[x + 1] = f32x4_to_px(acc1, half);
+-                drow[x + 2] = f32x4_to_px(acc2, half);
+-                drow[x + 3] = f32x4_to_px(acc3, half);
++                store_px4(&mut drow[x..x + 4], acc0, acc1, acc2, acc3, half, magic);
+                 x += 4;
+             }
+             for x in x..inner_end {
+@@ -342,10 +354,18 @@ pub(crate) fn convolve_y(
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     {
+         use core::arch::wasm32::*;
++        use vello_common::filter::gaussian_blur::MAX_KERNEL_SIZE;
+         let half = f32x4_splat(0.5);
+-        // Hoist vertical row-offset resolution out of the `x` loop (max kernel size <= 255).
+-        let mut row_taps: [(usize, f32); 64] = [(0, 0.0); 64];
++        let magic = i32x4_splat(0x4b00_0000);
++        // Hoist vertical row-offset resolution out of the `x` loop.
++        let mut row_taps: [(usize, f32); MAX_KERNEL_SIZE] = [(0, 0.0); MAX_KERNEL_SIZE];
+         if kernel.len() <= row_taps.len() {
++            if kernel.is_empty() {
++                for y in 0..h {
++                    dst_data[y * dst_stride..y * dst_stride + w].fill(TRANSPARENT_BLACK);
++                }
++                return;
++            }
+             for y in 0..h {
+                 let mut n_taps = 0usize;
+                 for (j, &k) in kernel.iter().enumerate() {
+@@ -357,45 +377,60 @@ pub(crate) fn convolve_y(
+                     row_taps[n_taps] = (ry * src_stride, k);
+                     n_taps += 1;
+                 }
+-                let taps = &row_taps[..n_taps];
++                let (first, rest) = row_taps[..n_taps].split_first().unwrap();
++                let (roff0, k0) = *first;
++                let kv0 = f32x4_splat(k0);
+                 let drow = &mut dst_data[y * dst_stride..y * dst_stride + w];
+                 let mut x = 0usize;
+                 while x + 4 <= w {
+-                    let mut acc0 = f32x4_splat(0.0);
+-                    let mut acc1 = f32x4_splat(0.0);
+-                    let mut acc2 = f32x4_splat(0.0);
+-                    let mut acc3 = f32x4_splat(0.0);
+-                    for &(roff, k) in taps {
++                    let row = &src_data[roff0 + x..roff0 + x + 4];
++                    let (l16, h16) = load_px4_halves(row);
++                    let mut acc0 = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_u16x8(l16)), kv0);
++                    let mut acc1 =
++                        f32x4_mul(f32x4_convert_i32x4(i32x4_extend_high_u16x8(l16)), kv0);
++                    let mut acc2 = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_u16x8(h16)), kv0);
++                    let mut acc3 =
++                        f32x4_mul(f32x4_convert_i32x4(i32x4_extend_high_u16x8(h16)), kv0);
++                    for &(roff, k) in rest {
+                         let row = &src_data[roff + x..roff + x + 4];
+-                        let (p0, p1, p2, p3) = px4_to_f32x4(row);
++                        let (l16, h16) = load_px4_halves(row);
+                         let kv = f32x4_splat(k);
+-                        acc0 = f32x4_add(acc0, f32x4_mul(p0, kv));
+-                        acc1 = f32x4_add(acc1, f32x4_mul(p1, kv));
+-                        acc2 = f32x4_add(acc2, f32x4_mul(p2, kv));
+-                        acc3 = f32x4_add(acc3, f32x4_mul(p3, kv));
++                        acc0 = f32x4_add(
++                            acc0,
++                            f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_u16x8(l16)), kv),
++                        );
++                        acc1 = f32x4_add(
++                            acc1,
++                            f32x4_mul(f32x4_convert_i32x4(i32x4_extend_high_u16x8(l16)), kv),
++                        );
++                        acc2 = f32x4_add(
++                            acc2,
++                            f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_u16x8(h16)), kv),
++                        );
++                        acc3 = f32x4_add(
++                            acc3,
++                            f32x4_mul(f32x4_convert_i32x4(i32x4_extend_high_u16x8(h16)), kv),
++                        );
+                     }
+-                    drow[x] = f32x4_to_px(acc0, half);
+-                    drow[x + 1] = f32x4_to_px(acc1, half);
+-                    drow[x + 2] = f32x4_to_px(acc2, half);
+-                    drow[x + 3] = f32x4_to_px(acc3, half);
++                    store_px4(&mut drow[x..x + 4], acc0, acc1, acc2, acc3, half, magic);
+                     x += 4;
+                 }
+                 if x + 2 <= w {
+-                    let mut acc0 = f32x4_splat(0.0);
+-                    let mut acc1 = f32x4_splat(0.0);
+-                    for &(roff, k) in taps {
++                    let row0 = &src_data[roff0 + x..roff0 + x + 2];
++                    let mut acc0 = f32x4_mul(px_to_f32x4(row0[0]), kv0);
++                    let mut acc1 = f32x4_mul(px_to_f32x4(row0[1]), kv0);
++                    for &(roff, k) in rest {
+                         let kv = f32x4_splat(k);
+                         let row = &src_data[roff + x..roff + x + 2];
+                         acc0 = f32x4_add(acc0, f32x4_mul(px_to_f32x4(row[0]), kv));
+                         acc1 = f32x4_add(acc1, f32x4_mul(px_to_f32x4(row[1]), kv));
+                     }
+-                    drow[x] = f32x4_to_px(acc0, half);
+-                    drow[x + 1] = f32x4_to_px(acc1, half);
++                    store_px2(&mut drow[x..x + 2], acc0, acc1, half, magic);
+                     x += 2;
+                 }
+                 if x < w {
+-                    let mut acc = f32x4_splat(0.0);
+-                    for &(roff, k) in taps {
++                    let mut acc = f32x4_mul(px_to_f32x4(src_data[roff0 + x]), kv0);
++                    for &(roff, k) in rest {
+                         acc = f32x4_add(
+                             acc,
+                             f32x4_mul(px_to_f32x4(src_data[roff + x]), f32x4_splat(k)),
+@@ -454,40 +489,88 @@ fn px_to_f32x4(p: PremulRgba8) -> core::arch::wasm32::v128 {
+
+ #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+ #[inline(always)]
+-fn px4_to_f32x4(
+-    row: &[PremulRgba8],
+-) -> (
+-    core::arch::wasm32::v128,
+-    core::arch::wasm32::v128,
+-    core::arch::wasm32::v128,
+-    core::arch::wasm32::v128,
+-) {
++fn load_px4_halves(row: &[PremulRgba8]) -> (core::arch::wasm32::v128, core::arch::wasm32::v128) {
+     use core::arch::wasm32::*;
+     let bytes: &[u8; 16] = bytemuck::cast_slice(row).try_into().unwrap();
+     let lo = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+     let hi = u64::from_ne_bytes(bytes[8..16].try_into().unwrap());
+     let raw = u64x2(lo, hi);
+-    let l16 = i16x8_extend_low_u8x16(raw);
+-    let h16 = i16x8_extend_high_u8x16(raw);
+-    (
+-        f32x4_convert_i32x4(i32x4_extend_low_u16x8(l16)),
+-        f32x4_convert_i32x4(i32x4_extend_high_u16x8(l16)),
+-        f32x4_convert_i32x4(i32x4_extend_low_u16x8(h16)),
+-        f32x4_convert_i32x4(i32x4_extend_high_u16x8(h16)),
+-    )
++    (i16x8_extend_low_u8x16(raw), i16x8_extend_high_u8x16(raw))
+ }
+
+ #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+ #[inline(always)]
+-pub(super) fn f32x4_to_px(v: core::arch::wasm32::v128, half: core::arch::wasm32::v128) -> PremulRgba8 {
++fn round_f32x4_to_i32x4(
++    v: core::arch::wasm32::v128,
++    half: core::arch::wasm32::v128,
++    magic: core::arch::wasm32::v128,
++) -> core::arch::wasm32::v128 {
+     use core::arch::wasm32::*;
+-    // Exact round-half-away-from-zero for non-negative pixel sums; adding 0.5
+-    // in f32 would round 0.49999997 up to 1.
++    // Exact round-half-away-from-zero for non-negative pixel sums in 0..=255.
+     let truncated = f32x4_trunc(v);
+     let frac = f32x4_sub(v, truncated);
+     let round_up = f32x4_ge(frac, half);
+     let bump = v128_and(round_up, i32x4_splat(1));
+-    let i32v = i32x4_add(i32x4_trunc_sat_f32x4(truncated), bump);
++    let truncated_int = i32x4_sub(f32x4_add(truncated, magic), magic);
++    i32x4_add(truncated_int, bump)
++}
++
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline(always)]
++fn store_px4(
++    dst: &mut [PremulRgba8],
++    a0: core::arch::wasm32::v128,
++    a1: core::arch::wasm32::v128,
++    a2: core::arch::wasm32::v128,
++    a3: core::arch::wasm32::v128,
++    half: core::arch::wasm32::v128,
++    magic: core::arch::wasm32::v128,
++) {
++    use core::arch::wasm32::*;
++    let i0 = round_f32x4_to_i32x4(a0, half, magic);
++    let i1 = round_f32x4_to_i32x4(a1, half, magic);
++    let i2 = round_f32x4_to_i32x4(a2, half, magic);
++    let i3 = round_f32x4_to_i32x4(a3, half, magic);
++    let lo16 = u16x8_narrow_i32x4(i0, i1);
++    let hi16 = u16x8_narrow_i32x4(i2, i3);
++    let packed = u8x16_narrow_i16x8(lo16, hi16);
++    let bytes: &mut [u8] = cast_slice_mut(dst);
++    let (chunks, _) = bytes.as_chunks_mut::<16>();
++    let lo = u64x2_extract_lane::<0>(packed);
++    let hi = u64x2_extract_lane::<1>(packed);
++    chunks[0][0..8].copy_from_slice(&lo.to_ne_bytes());
++    chunks[0][8..16].copy_from_slice(&hi.to_ne_bytes());
++}
++
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline(always)]
++fn store_px2(
++    dst: &mut [PremulRgba8],
++    a0: core::arch::wasm32::v128,
++    a1: core::arch::wasm32::v128,
++    half: core::arch::wasm32::v128,
++    magic: core::arch::wasm32::v128,
++) {
++    use core::arch::wasm32::*;
++    let i0 = round_f32x4_to_i32x4(a0, half, magic);
++    let i1 = round_f32x4_to_i32x4(a1, half, magic);
++    let lo16 = u16x8_narrow_i32x4(i0, i1);
++    let packed = u8x16_narrow_i16x8(lo16, lo16);
++    let bytes: &mut [u8] = cast_slice_mut(dst);
++    let (chunks, _) = bytes.as_chunks_mut::<8>();
++    let lo = u64x2_extract_lane::<0>(packed);
++    chunks[0].copy_from_slice(&lo.to_ne_bytes());
++}
++
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline(always)]
++pub(super) fn f32x4_to_px(
++    v: core::arch::wasm32::v128,
++    half: core::arch::wasm32::v128,
++) -> PremulRgba8 {
++    use core::arch::wasm32::*;
++    let magic = i32x4_splat(0x4b00_0000);
++    let i32v = round_f32x4_to_i32x4(v, half, magic);
+     let u16v = u16x8_narrow_i32x4(i32v, i32v);
+     let u8v = u8x16_narrow_i16x8(u16v, u16v);
+     let packed = u32x4_extract_lane::<0>(u8v).to_ne_bytes();
+@@ -508,19 +591,23 @@ fn decimate_weighted_u8x16<S: Simd>(
+     p3: u8x16<S>,
+ ) -> u8x16<S> {
+     let mid = widen(p1) + widen(p2);
+-    let mid3 = (mid << 1) + mid;
++    let mid3 = mid * 3u16;
+     narrow((widen(p0) + widen(p3) + mid3 + u16x16::splat(simd, 4)) >> 3)
+ }
+
++/// Interpolate 25/75 of `prev`/`cur` and 75/25 of `cur`/`next`, sharing `3 * cur`.
+ #[inline(always)]
+-fn interpolate_25_75_u8x16<S: Simd>(simd: S, p0: u8x16<S>, p1: u8x16<S>) -> u8x16<S> {
+-    let p1w = widen(p1);
+-    narrow((widen(p0) + (p1w << 1) + p1w + u16x16::splat(simd, 2)) >> 2)
+-}
+-
+-#[inline(always)]
+-fn interpolate_75_25_u8x16<S: Simd>(simd: S, p0: u8x16<S>, p1: u8x16<S>) -> u8x16<S> {
+-    interpolate_25_75_u8x16(simd, p1, p0)
++fn interpolate_pair_u8x16<S: Simd>(
++    simd: S,
++    prev: u8x16<S>,
++    cur: u8x16<S>,
++    next: u8x16<S>,
++) -> (u8x16<S>, u8x16<S>) {
++    let cur3 = widen(cur) * 3u16;
++    let two = u16x16::splat(simd, 2);
++    let even = narrow((widen(prev) + cur3 + two) >> 2);
++    let odd = narrow((widen(next) + cur3 + two) >> 2);
++    (even, odd)
+ }
+
+ #[inline(always)]
+@@ -569,8 +656,9 @@ fn interp_rows_u8x16<S: Simd>(
+         let pv = u8x16::from_slice(simd, p);
+         let cv = u8x16::from_slice(simd, c);
+         let nv = u8x16::from_slice(simd, n);
+-        interpolate_25_75_u8x16(simd, pv, cv).store_slice(e);
+-        interpolate_75_25_u8x16(simd, cv, nv).store_slice(o);
++        let (even, odd) = interpolate_pair_u8x16(simd, pv, cv, nv);
++        even.store_slice(e);
++        odd.store_slice(o);
+     }
+ }
+
+@@ -804,8 +892,9 @@ fn upscale_x(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeM
+                     let left = u8x16::from_slice(simd, &bytes[off - 4..off + 12]);
+                     let mid = u8x16::from_slice(simd, &bytes[off..off + 16]);
+                     let right = u8x16::from_slice(simd, &bytes[off + 4..off + 20]);
+-                    let even: u32x4<_> = interpolate_25_75_u8x16(simd, left, mid).bitcast();
+-                    let odd: u32x4<_> = interpolate_75_25_u8x16(simd, mid, right).bitcast();
++                    let (even, odd) = interpolate_pair_u8x16(simd, left, mid, right);
++                    let even: u32x4<_> = even.bitcast();
++                    let odd: u32x4<_> = odd.bitcast();
+                     let dst = xs * 8;
+                     simd.zip_low_u32x4(even, odd)
+                         .bitcast::<u8x16<_>>()
+diff --git a/src/filter/mod.rs b/src/filter/mod.rs
+index 327bb39..6ab4bce 100644
+--- a/src/filter/mod.rs
++++ b/src/filter/mod.rs
+@@ -135,17 +135,6 @@ fn execute_color_matrix(m: &[f32; 20], pixmap: &mut Pixmap) {
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     {
+         use core::arch::wasm32::*;
+-        let zero = f32x4_splat(0.0);
+-        let one = f32x4_splat(1.0);
+-        let half = f32x4_splat(0.5);
+-        let scale = f32x4_splat(255.0);
+-        // Matrix columns: each coefficient vector holds one input-channel column
+-        // across all four output channels, so only five vectors stay live.
+-        let c0 = f32x4(m[0], m[5], m[10], m[15]);
+-        let c1 = f32x4(m[1], m[6], m[11], m[16]);
+-        let c2 = f32x4(m[2], m[7], m[12], m[17]);
+-        let c3 = f32x4(m[3], m[8], m[13], m[18]);
+-        let c4 = f32x4(m[4], m[9], m[14], m[19]);
+         let data = pixmap.data_as_u8_slice_mut();
+         let (blocks, tail) = data.as_chunks_mut::<16>();
+         // Specialize on offsets: no-offset skips c4 adds and zero-alpha setup,
+@@ -156,32 +145,44 @@ fn execute_color_matrix(m: &[f32; 20], pixmap: &mut Pixmap) {
+             process_blocks::<false>(m, blocks);
+         }
+         let (tail_px, _) = tail.as_chunks_mut::<4>();
+-        for px_bytes in tail_px {
+-            let mut px = PremulRgba8::from_u8_array(*px_bytes);
+-            if px.a == 0 && !has_offset {
+-                continue;
++        if !tail_px.is_empty() {
++            let zero = f32x4_splat(0.0);
++            let one = f32x4_splat(1.0);
++            let half = f32x4_splat(0.5);
++            let scale = f32x4_splat(255.0);
++            let c0 = f32x4(m[0], m[5], m[10], m[15]);
++            let c1 = f32x4(m[1], m[6], m[11], m[16]);
++            let c2 = f32x4(m[2], m[7], m[12], m[17]);
++            let c3 = f32x4(m[3], m[8], m[13], m[18]);
++            let c4 = f32x4(m[4], m[9], m[14], m[19]);
++            for px_bytes in tail_px {
++                let mut px = PremulRgba8::from_u8_array(*px_bytes);
++                if px.a == 0 && !has_offset {
++                    continue;
++                }
++                let a = px.a as f32 / 255.0;
++                let (r, g, b) = if a > 0.0 {
++                    let inv = 1.0 / (a * 255.0);
++                    (px.r as f32 * inv, px.g as f32 * inv, px.b as f32 * inv)
++                } else {
++                    (0.0, 0.0, 0.0)
++                };
++                // Preserve exact left-to-right float addition order to match scalar output bit-for-bit.
++                let mut out =
++                    f32x4_add(f32x4_mul(c0, f32x4_splat(r)), f32x4_mul(c1, f32x4_splat(g)));
++                out = f32x4_add(out, f32x4_mul(c2, f32x4_splat(b)));
++                out = f32x4_add(out, f32x4_mul(c3, f32x4_splat(a)));
++                out = f32x4_add(out, c4);
++                out = f32x4_pmin(f32x4_pmax(out, zero), one);
++                let out_a = f32x4_extract_lane::<3>(out);
++                // Match the scalar left-to-right association `(out * out_a) * 255.0`.
++                let scaled = f32x4_replace_lane::<3>(
++                    f32x4_mul(f32x4_mul(out, f32x4_splat(out_a)), scale),
++                    out_a * 255.0,
++                );
++                px = gaussian_blur::f32x4_to_px(scaled, half);
++                *px_bytes = px.to_u8_array();
+             }
+-            let a = px.a as f32 / 255.0;
+-            let (r, g, b) = if a > 0.0 {
+-                let inv = 1.0 / (a * 255.0);
+-                (px.r as f32 * inv, px.g as f32 * inv, px.b as f32 * inv)
+-            } else {
+-                (0.0, 0.0, 0.0)
+-            };
+-            // Preserve exact left-to-right float addition order to match scalar output bit-for-bit.
+-            let mut out = f32x4_add(f32x4_mul(c0, f32x4_splat(r)), f32x4_mul(c1, f32x4_splat(g)));
+-            out = f32x4_add(out, f32x4_mul(c2, f32x4_splat(b)));
+-            out = f32x4_add(out, f32x4_mul(c3, f32x4_splat(a)));
+-            out = f32x4_add(out, c4);
+-            out = f32x4_pmin(f32x4_pmax(out, zero), one);
+-            let out_a = f32x4_extract_lane::<3>(out);
+-            // Match the scalar left-to-right association `(out * out_a) * 255.0`.
+-            let scaled = f32x4_replace_lane::<3>(
+-                f32x4_mul(f32x4_mul(out, f32x4_splat(out_a)), scale),
+-                out_a * 255.0,
+-            );
+-            px = gaussian_blur::f32x4_to_px(scaled, half);
+-            *px_bytes = px.to_u8_array();
+         }
+         return;
+     }
+@@ -222,16 +223,6 @@ fn process_blocks<const HAS_OFFSET: bool>(m: &[f32; 20], blocks: &mut [[u8; 16]]
+     let scale = f32x4_splat(255.0);
+     let byte_mask = i32x4_splat(0xff);
+     let magic = i32x4_splat(0x4b00_0000);
+-    // Matrix columns: each coefficient vector holds one input-channel column
+-    // across all four output channels, so only five vectors stay live.
+-    let c0 = f32x4(m[0], m[5], m[10], m[15]);
+-    let c1 = f32x4(m[1], m[6], m[11], m[16]);
+-    let c2 = f32x4(m[2], m[7], m[12], m[17]);
+-    let c3 = f32x4(m[3], m[8], m[13], m[18]);
+-    let c4 = f32x4(m[4], m[9], m[14], m[19]);
+-    fn splat_lane<const K: usize>(v: v128) -> v128 {
+-        i32x4_shuffle::<K, K, K, K>(v, v)
+-    }
+     for block in blocks {
+         let lo = u64::from_ne_bytes(block[0..8].try_into().unwrap());
+         let hi = u64::from_ne_bytes(block[8..16].try_into().unwrap());
+@@ -252,59 +243,43 @@ fn process_blocks<const HAS_OFFSET: bool>(m: &[f32; 20], blocks: &mut [[u8; 16]]
+         let r = f32x4_mul(f32x4_convert_i32x4(r_i), inv);
+         let g = f32x4_mul(f32x4_convert_i32x4(g_i), inv);
+         let b = f32x4_mul(f32x4_convert_i32x4(b_i), inv);
+-        let transform = |rp: v128, gp: v128, bp: v128, ap: v128| {
++        // Apply one output row across all four pixels; rows use matrix offsets 0, 5, 10, 15.
++        let transform = |row: usize| -> v128 {
+             // Preserve left-to-right addition order to match scalar output bit-for-bit.
+-            let mut out = f32x4_add(f32x4_mul(c0, rp), f32x4_mul(c1, gp));
+-            out = f32x4_add(out, f32x4_mul(c2, bp));
+-            out = f32x4_add(out, f32x4_mul(c3, ap));
++            let mut out = f32x4_add(
++                f32x4_mul(f32x4_splat(m[row]), r),
++                f32x4_mul(f32x4_splat(m[row + 1]), g),
++            );
++            out = f32x4_add(out, f32x4_mul(f32x4_splat(m[row + 2]), b));
++            out = f32x4_add(out, f32x4_mul(f32x4_splat(m[row + 3]), a));
+             if HAS_OFFSET {
+-                out = f32x4_add(out, c4);
++                out = f32x4_add(out, f32x4_splat(m[row + 4]));
+             }
+-            let out = f32x4_pmin(f32x4_pmax(out, zero), one);
+-            let out_a = i32x4_shuffle::<3, 3, 3, 3>(out, out);
+-            // Match the scalar left-to-right association `(out * out_a) * 255.0`.
+-            let scaled = f32x4_mul(f32x4_mul(out, out_a), scale);
+-            let alpha_scaled = f32x4_mul(out_a, scale);
+-            let scaled = i32x4_shuffle::<0, 1, 2, 7>(scaled, alpha_scaled);
+-            round_scaled_channel(scaled, half, magic)
++            f32x4_pmin(f32x4_pmax(out, zero), one)
+         };
+-        let p0 = transform(
+-            splat_lane::<0>(r),
+-            splat_lane::<0>(g),
+-            splat_lane::<0>(b),
+-            splat_lane::<0>(a),
+-        );
+-        let p1 = transform(
+-            splat_lane::<1>(r),
+-            splat_lane::<1>(g),
+-            splat_lane::<1>(b),
+-            splat_lane::<1>(a),
+-        );
+-        let rg16 = u16x8_narrow_i32x4(p0, p1);
+-        let p2 = transform(
+-            splat_lane::<2>(r),
+-            splat_lane::<2>(g),
+-            splat_lane::<2>(b),
+-            splat_lane::<2>(a),
+-        );
+-        let p3 = transform(
+-            splat_lane::<3>(r),
+-            splat_lane::<3>(g),
+-            splat_lane::<3>(b),
+-            splat_lane::<3>(a),
+-        );
+-        let ba16 = u16x8_narrow_i32x4(p2, p3);
++        let out_a = transform(15);
++        let a_int = round_scaled_channel(f32x4_mul(out_a, scale), half, magic);
++        let out_r = transform(0);
++        let r_int = round_scaled_channel(f32x4_mul(f32x4_mul(out_r, out_a), scale), half, magic);
++        let out_g = transform(5);
++        let g_int = round_scaled_channel(f32x4_mul(f32x4_mul(out_g, out_a), scale), half, magic);
++        let rg16 = u16x8_narrow_i32x4(r_int, g_int);
++        let out_b = transform(10);
++        let b_int = round_scaled_channel(f32x4_mul(f32x4_mul(out_b, out_a), scale), half, magic);
++        let ba16 = u16x8_narrow_i32x4(b_int, a_int);
+         // Values are 0..=255, so narrowing each pair to bytes keeps exact values.
+-        let rg8 = u8x16_narrow_i16x8(rg16, rg16);
+-        let ba8 = u8x16_narrow_i16x8(ba16, ba16);
+-        let out = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23>(rg8, ba8);
++        let packed = u8x16_narrow_i16x8(rg16, ba16);
++        let out =
++            i8x16_shuffle::<0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15>(packed, packed);
+         let out = if HAS_OFFSET {
+             out
+         } else {
+             v128_bitselect(raw, out, i32x4_eq(a_i, zero))
+         };
+-        block[0..8].copy_from_slice(&u64x2_extract_lane::<0>(out).to_ne_bytes());
+-        block[8..16].copy_from_slice(&u64x2_extract_lane::<1>(out).to_ne_bytes());
++        let lo = u64x2_extract_lane::<0>(out);
++        let hi = u64x2_extract_lane::<1>(out);
++        block[0..8].copy_from_slice(&lo.to_ne_bytes());
++        block[8..16].copy_from_slice(&hi.to_ne_bytes());
+     }
+ }
+
+diff --git a/src/fine/common/rounded_blurred_rect.rs b/src/fine/common/rounded_blurred_rect.rs
+index 5e6003c..ae7fccd 100644
+--- a/src/fine/common/rounded_blurred_rect.rs
++++ b/src/fine/common/rounded_blurred_rect.rs
+@@ -5,11 +5,13 @@
+ //!
+ //! Implementation is adapted from: <https://git.sr.ht/~raph/blurrr/tree/master/src/distfield.rs>.
+
+-use crate::fine::{NumericVec, PosExt, ShaderResultF32, pmax_f32x8, pmin_f32x8};
++use crate::fine::{PosExt, ShaderResultF32, pmax_f32x4, pmax_f32x8, pmin_f32x8};
+ use crate::kurbo::{Point, Vec2};
+ use fearless_simd_macros::simd;
+ use vello_common::encode::EncodedBlurredRoundedRectangle;
+-use vello_common::fearless_simd::{Simd, SimdBase, SimdFloat, f32x4, f32x8, u8x16};
++use vello_common::fearless_simd::{
++    Bytes, Simd, SimdBase, SimdFloat, SimdNarrow, f32x4, f32x8, f32x16, i32x4, u8x16, u16x8,
++};
+
+ /// Columns between exact alpha evaluations on the subsampled path. Each
+ /// 64-byte u8 chunk is four columns of four rows, so a stride of four puts
+@@ -22,6 +24,30 @@ const SUBSAMPLE_STRIDE: usize = 4;
+ /// std_dev = 16 pixels up; smaller blurs evaluate every pixel.
+ const SUBSAMPLE_MAX_STEP_PER_STD_DEV: f32 = 1.0 / 16.0;
+
++/// Convert premultiplied channels to u8, matching `u8x16::from_f32`.
++/// Clamps negatives before the 2^23 float-to-int trick; saturation handles the rest.
++#[inline(always)]
++fn f32x16_to_u8x16<S: Simd>(simd: S, val: f32x16<S>) -> u8x16<S> {
++    let scaled = val.mul_add(f32x16::splat(simd, 255.0), f32x16::splat(simd, 0.5));
++    let zero = f32x4::splat(simd, 0.0);
++    let magic_f = f32x4::splat(simd, 8388608.0);
++    let magic_i = i32x4::splat(simd, 0x4b00_0000);
++    let convert = |v: f32x4<S>| -> i32x4<S> {
++        let clamped = pmax_f32x4(v, zero);
++        let truncated = clamped.trunc();
++        let biased = truncated + magic_f;
++        biased.bitcast::<i32x4<S>>() - magic_i
++    };
++    let (lo, hi) = simd.split_f32x16(scaled);
++    let (p1, p2) = simd.split_f32x8(lo);
++    let (p3, p4) = simd.split_f32x8(hi);
++    let lo16 = convert(p1).saturating_narrow(convert(p2));
++    let hi16 = convert(p3).saturating_narrow(convert(p4));
++    let lo16: u16x8<S> = lo16.bitcast();
++    let hi16: u16x8<S> = hi16.bitcast();
++    lo16.saturating_narrow(hi16)
++}
++
+ #[cfg(feature = "poly-pnorm")]
+ use vello_common::fearless_simd::Select;
+
+@@ -30,10 +56,11 @@ use vello_common::kurbo::common::FloatFuncs as _;
+
+ #[derive(Debug)]
+ pub(crate) struct BlurredRoundedRectFiller<S: Simd> {
+-    r: f32x8<S>,
+-    g: f32x8<S>,
+-    b: f32x8<S>,
+-    a: f32x8<S>,
++    r: f32,
++    g: f32,
++    b: f32,
++    a: f32,
++    simd: S,
+     invert: bool,
+     axis_aligned: bool,
+     subsample: bool,
+@@ -50,26 +77,23 @@ impl<S: Simd> BlurredRoundedRectFiller<S> {
+     ) -> Self {
+         let start_pos = rect.transform * Point::new(start_x, start_y);
+         let color_components = rect.color.as_premul_f32().components;
+-        let r = f32x8::splat(simd, color_components[0]);
+-        let g = f32x8::splat(simd, color_components[1]);
+-        let b = f32x8::splat(simd, color_components[2]);
+-        let a = f32x8::splat(simd, color_components[3]);
+         // Interpolation runs along x only, so the x step must not
+         // move y and must be small next to the blur.
+         let axis_aligned = rect.x_advance.y == 0.0 && rect.y_advance.x == 0.0;
+         let subsample = axis_aligned
+             && (rect.x_advance.x.abs() as f32) * rect.std_dev_inv
+                 <= SUBSAMPLE_MAX_STEP_PER_STD_DEV;
+-        let simd_rect = SimdRoundedBlurredRect::new(simd, rect);
++        let simd_rect = SimdRoundedBlurredRect::new(rect);
+         let alpha_calculator =
+             AlphaCalculator::new(start_pos, rect.x_advance, rect.y_advance, simd_rect, simd);
+
+         Self {
+             alpha_calculator,
+-            r,
+-            g,
+-            b,
+-            a,
++            r: color_components[0],
++            g: color_components[1],
++            b: color_components[2],
++            a: color_components[3],
++            simd,
+             invert: rect.invert,
+             axis_aligned,
+             subsample,
+@@ -82,14 +106,15 @@ impl<S: Simd> Iterator for BlurredRoundedRectFiller<S> {
+
+     #[inline(always)]
+     fn next(&mut self) -> Option<Self::Item> {
++        let simd = self.simd;
+         let mut next = self.alpha_calculator.next().unwrap();
+         if self.invert {
+-            next = f32x8::splat(next.simd, 1.0) - next;
++            next = f32x8::splat(simd, 1.0) - next;
+         }
+-        let r = self.r * next;
+-        let g = self.g * next;
+-        let b = self.b * next;
+-        let a = self.a * next;
++        let r = f32x8::splat(simd, self.r) * next;
++        let g = f32x8::splat(simd, self.g) * next;
++        let b = f32x8::splat(simd, self.b) * next;
++        let a = f32x8::splat(simd, self.a) * next;
+
+         Some(ShaderResultF32 { r, g, b, a })
+     }
+@@ -99,17 +124,21 @@ impl<S: Simd> BlurredRoundedRectFiller<S> {
+     /// Store two four-row columns of alphas each, as premultiplied RGBA8.
+     #[inline(always)]
+     fn store_columns(&self, first: f32x8<S>, second: f32x8<S>, chunk: &mut [u8; 64]) {
+-        let simd = self.a.simd;
++        let simd = self.simd;
+         let (first, second) = if self.invert {
+             let one = f32x8::splat(simd, 1.0);
+             (one - first, one - second)
+         } else {
+             (first, second)
+         };
+-        let r = u8x16::from_f32(simd, simd.combine_f32x8(self.r * first, self.r * second));
+-        let g = u8x16::from_f32(simd, simd.combine_f32x8(self.g * first, self.g * second));
+-        let b = u8x16::from_f32(simd, simd.combine_f32x8(self.b * first, self.b * second));
+-        let a = u8x16::from_f32(simd, simd.combine_f32x8(self.a * first, self.a * second));
++        let r8 = f32x8::splat(simd, self.r);
++        let g8 = f32x8::splat(simd, self.g);
++        let b8 = f32x8::splat(simd, self.b);
++        let a8 = f32x8::splat(simd, self.a);
++        let r = f32x16_to_u8x16(simd, simd.combine_f32x8(r8 * first, r8 * second));
++        let g = f32x16_to_u8x16(simd, simd.combine_f32x8(g8 * first, g8 * second));
++        let b = f32x16_to_u8x16(simd, simd.combine_f32x8(b8 * first, b8 * second));
++        let a = f32x16_to_u8x16(simd, simd.combine_f32x8(a8 * first, a8 * second));
+         simd.store_four_interleaved_u8x16([r, g, b, a], chunk);
+     }
+
+@@ -127,7 +156,7 @@ impl<S: Simd> BlurredRoundedRectFiller<S> {
+             let a8 = self.alpha_calculator.alpha_const_y(y0, y1);
+             let mut buf = [0u8; 64];
+             self.store_columns(a8, a8, &mut buf);
+-            *cache = Some((self.a.simd.split_f32x8(a8).0, buf));
++            *cache = Some((self.simd.split_f32x8(a8).0, buf));
+         }
+         // Always `Some` after the branch above.
+         cache.as_ref().unwrap()
+@@ -136,7 +165,7 @@ impl<S: Simd> BlurredRoundedRectFiller<S> {
+     /// Evaluate one column in every `SUBSAMPLE_STRIDE` and interpolate the
+     /// columns between, so a wide blur costs a quarter of the evaluations.
+     fn paint_u8_subsampled(self, buf: &mut [u8]) {
+-        let simd = self.a.simd;
++        let simd = self.simd;
+         simd.vectorize(
+             #[inline(always)]
+             || {
+@@ -145,6 +174,13 @@ impl<S: Simd> BlurredRoundedRectFiller<S> {
+                 let stride = SUBSAMPLE_STRIDE as f64;
+                 let base_x = calc.cur_pos.x;
+                 let dx = calc.x_advance.x;
++                let r1_scalar = calc.r.r1;
++                let width_v1_scalar = calc.r.width_v1;
++                let w_v1_scalar = calc.r.w_v1;
++                let x0_scalar = |cx: f64| -> f32 {
++                    let x = cx as f32 - width_v1_scalar;
++                    r1_scalar - (w_v1_scalar - x.abs())
++                };
+                 let mut left: Option<f32x4<S>> = None;
+                 let mut pending: Option<f32x4<S>> = None;
+                 let mut const_pair: Option<(f32x4<S>, [u8; 64])> = None;
+@@ -154,8 +190,8 @@ impl<S: Simd> BlurredRoundedRectFiller<S> {
+                 let three_quarters = f32x4::splat(simd, 0.75);
+                 let (chunks, _) = buf.as_chunks_mut::<64>();
+                 for chunk in chunks {
+-                    let x0_l = calc.x0_scalar(base_x + col * dx);
+-                    let x0_r = calc.x0_scalar(base_x + (col + stride) * dx);
++                    let x0_l = x0_scalar(base_x + col * dx);
++                    let x0_r = x0_scalar(base_x + (col + stride) * dx);
+                     if x0_l.max(x0_r) < const_thresh {
+                         let &(alpha4, ref cached_buf) = self.const_chunk(&mut const_pair, y0, y1);
+                         *chunk = *cached_buf;
+@@ -209,7 +245,7 @@ impl<S: Simd> BlurredRoundedRectFiller<S> {
+     /// Axis-aligned exact path: hoists `y0`/`y1` across the strip and splats
+     /// columns where `x0 <= min(0, min(y0))` (bit-exact interior & top/bottom blur).
+     fn paint_u8_axis_aligned(self, buf: &mut [u8]) {
+-        let simd = self.a.simd;
++        let simd = self.simd;
+         simd.vectorize(
+             #[inline(always)]
+             || {
+@@ -217,24 +253,33 @@ impl<S: Simd> BlurredRoundedRectFiller<S> {
+                 let (y0, y1, const_thresh) = calc.precompute_y();
+                 let dx = calc.x_advance.x;
+                 let dx_f32 = dx as f32;
++                let two_dx = 2.0 * dx;
++                let three_dx = 3.0 * dx;
++                let r1_scalar = calc.r.r1;
++                let width_v1_scalar = calc.r.width_v1;
++                let w_v1_scalar = calc.r.w_v1;
++                let x0_scalar = |cx: f64| -> f32 {
++                    let x = cx as f32 - width_v1_scalar;
++                    r1_scalar - (w_v1_scalar - x.abs())
++                };
+                 let mut cur_x = calc.cur_pos.x;
+                 let mut const_cache: Option<(f32x4<S>, [u8; 64])> = None;
+                 for chunk in buf.as_chunks_mut::<64>().0 {
+-                    let x0_a = calc.x0_scalar(cur_x);
+-                    let x0_b = calc.x0_scalar(cur_x + 3.0 * dx);
++                    let x0_a = x0_scalar(cur_x);
++                    let x0_b = x0_scalar(cur_x + three_dx);
+                     if x0_a.max(x0_b) < const_thresh {
+                         let (_, ref cached) = *self.const_chunk(&mut const_cache, y0, y1);
+                         *chunk = *cached;
+-                        cur_x += 2.0 * dx;
+-                        cur_x += 2.0 * dx;
++                        cur_x += two_dx;
++                        cur_x += two_dx;
+                         continue;
+                     }
+                     let i0 = f32x8::splat_pos(simd, cur_x as f32, dx_f32, 0.0);
+                     let first = calc.alpha_with_y(i0, y0, y1);
+-                    cur_x += 2.0 * dx;
++                    cur_x += two_dx;
+                     let i1 = f32x8::splat_pos(simd, cur_x as f32, dx_f32, 0.0);
+                     let second = calc.alpha_with_y(i1, y0, y1);
+-                    cur_x += 2.0 * dx;
++                    cur_x += two_dx;
+                     self.store_columns(first, second, chunk);
+                 }
+             },
+@@ -250,18 +295,18 @@ impl<S: Simd> crate::fine::Painter for BlurredRoundedRectFiller<S> {
+         if self.axis_aligned {
+             return self.paint_u8_axis_aligned(buf);
+         }
+-        self.a.simd.vectorize(
++        self.simd.vectorize(
+             #[inline(always)]
+             || {
+                 for chunk in buf.as_chunks_mut::<64>().0 {
+                     let first = self.next().unwrap();
+-                    let simd = first.r.simd;
++                    let simd = self.simd;
+                     let second = self.next().unwrap();
+
+-                    let r = u8x16::from_f32(simd, simd.combine_f32x8(first.r, second.r));
+-                    let g = u8x16::from_f32(simd, simd.combine_f32x8(first.g, second.g));
+-                    let b = u8x16::from_f32(simd, simd.combine_f32x8(first.b, second.b));
+-                    let a = u8x16::from_f32(simd, simd.combine_f32x8(first.a, second.a));
++                    let r = f32x16_to_u8x16(simd, simd.combine_f32x8(first.r, second.r));
++                    let g = f32x16_to_u8x16(simd, simd.combine_f32x8(first.g, second.g));
++                    let b = f32x16_to_u8x16(simd, simd.combine_f32x8(first.b, second.b));
++                    let a = f32x16_to_u8x16(simd, simd.combine_f32x8(first.a, second.a));
+
+                     simd.store_four_interleaved_u8x16(
+                         [r, g, b, a],
+@@ -273,7 +318,7 @@ impl<S: Simd> crate::fine::Painter for BlurredRoundedRectFiller<S> {
+     }
+
+     fn paint_f32(mut self, buf: &mut [f32]) {
+-        self.a.simd.vectorize(
++        self.simd.vectorize(
+             #[inline(always)]
+             || {
+                 for chunk in buf.as_chunks_mut::<32>().0 {
+@@ -295,7 +340,7 @@ struct AlphaCalculator<S: Simd> {
+     cur_pos: Point,
+     x_advance: Vec2,
+     y_advance: Vec2,
+-    r: SimdRoundedBlurredRect<S>,
++    r: SimdRoundedBlurredRect,
+     simd: S,
+ }
+
+@@ -304,7 +349,7 @@ impl<S: Simd> AlphaCalculator<S> {
+         start_pos: Point,
+         x_advance: Vec2,
+         y_advance: Vec2,
+-        r: SimdRoundedBlurredRect<S>,
++        r: SimdRoundedBlurredRect,
+         simd: S,
+     ) -> Self {
+         Self {
+@@ -326,27 +371,22 @@ impl<S: Simd> AlphaCalculator<S> {
+         let j4 = f32x4::splat_pos(simd, self.cur_pos.y as f32, 0.0, self.y_advance.y as f32);
+         let j = simd.combine_f32x4(j4, j4);
+         let r = &self.r;
+-        let y = j - r.v1 * r.height;
+-        let y0 = r.r1 - r.h.mul_sub(r.v1, y.abs());
+-        let y1 = pmax_f32x8(y0, r.v0);
++        let y = j - f32x8::splat(simd, r.height_v1);
++        let y0 = f32x8::splat(simd, r.r1) - (f32x8::splat(simd, r.h_v1) - y.abs());
++        let y1 = pmax_f32x8(y0, f32x8::splat(simd, r.v0));
+         let y0_min = y0[0].min(y0[1]).min(y0[2]).min(y0[3]);
+         (y0, y1, 0.0_f32.min(y0_min) - 1e-3)
+     }
+
+-    #[inline(always)]
+-    fn x0_scalar(&self, cx: f64) -> f32 {
+-        let r = &self.r;
+-        let x = cx as f32 - 0.5 * r.width[0];
+-        r.r1[0] - (r.w[0] * 0.5 - x.abs())
+-    }
+-
+     #[inline(always)]
+     fn alpha_const_y(&self, y0: f32x8<S>, y1: f32x8<S>) -> f32x8<S> {
++        let simd = self.simd;
+         let r = &self.r;
+-        let d = y1 + pmin_f32x8(y0, r.v0) - r.r1;
+-        r.scale
+-            * (f32x8::compute_erf7(self.simd, r.std_dev_inv * (r.min_edge + d))
+-                - f32x8::compute_erf7(self.simd, r.std_dev_inv * d))
++        let d = y1 + pmin_f32x8(y0, f32x8::splat(simd, r.v0)) - f32x8::splat(simd, r.r1);
++        let std_dev_inv = f32x8::splat(simd, r.std_dev_inv);
++        f32x8::splat(simd, r.scale)
++            * (f32x8::compute_erf7(simd, std_dev_inv * (f32x8::splat(simd, r.min_edge) + d))
++                - f32x8::compute_erf7(simd, std_dev_inv * d))
+     }
+
+     /// Alphas of the four-row columns `a` and `b` columns past the start (axis-aligned).
+@@ -361,43 +401,48 @@ impl<S: Simd> AlphaCalculator<S> {
+
+     #[inline(always)]
+     fn alpha(&self, i: f32x8<S>, j: f32x8<S>) -> f32x8<S> {
++        let simd = self.simd;
+         let r = &self.r;
+-        let y = j - r.v1 * r.height;
++        let y = j - f32x8::splat(simd, r.height_v1);
+         // Equivalent to r.r1 + y.abs() - (r.h * r.v1)
+-        let y0 = r.r1 - r.h.mul_sub(r.v1, y.abs());
+-        let y1 = pmax_f32x8(y0, r.v0);
++        let y0 = f32x8::splat(simd, r.r1) - (f32x8::splat(simd, r.h_v1) - y.abs());
++        let y1 = pmax_f32x8(y0, f32x8::splat(simd, r.v0));
+         self.alpha_with_y(i, y0, y1)
+     }
+
+     #[inline(always)]
+     fn alpha_with_y(&self, i: f32x8<S>, y0: f32x8<S>, y1: f32x8<S>) -> f32x8<S> {
++        let simd = self.simd;
+         let r = &self.r;
+
+-        let x = i - r.v1 * r.width;
++        let x = i - f32x8::splat(simd, r.width_v1);
+         // Equivalent to r.r1 + x.abs() - (r.w * r.v1)
+-        let x0 = r.r1 - r.w.mul_sub(r.v1, x.abs());
+-        let x1 = pmax_f32x8(x0, r.v0);
++        let r1 = f32x8::splat(simd, r.r1);
++        let x0 = r1 - (f32x8::splat(simd, r.w_v1) - x.abs());
++        let v0 = f32x8::splat(simd, r.v0);
++        let x1 = pmax_f32x8(x0, v0);
+         #[cfg(feature = "poly-pnorm")]
+         let d_pos = {
+             // x1,y1 >= 0, and outside the corner squares one of them is exactly 0,
+             // where (a^e + 0)^(1/e) == a, so only corners need the p-norm.
+-            let corner = self.simd.simd_gt_f32x8(pmin_f32x8(x1, y1), r.v0);
+-            if self.simd.any_true_mask32x8(corner) {
++            let mn = pmin_f32x8(x1, y1);
++            let corner = simd.simd_gt_f32x8(mn, v0);
++            if simd.any_true_mask32x8(corner) {
+                 // (x^e + y^e)^(1/e) factors as max * phi(min/max); phi is bounded to
+                 // [1, 2^(1/e)] on [0,1], so a degree-7 fit covers it.
+
+                 // A lane with max == 0 divides to NaN; the select drops it.
+                 let mx = pmax_f32x8(x1, y1);
+-                let t = pmin_f32x8(x1, y1) / mx;
++                let t = mn / mx;
+                 let pnorm = mx
+-                    * r.phi[7]
+-                        .mul_add(t, r.phi[6])
+-                        .mul_add(t, r.phi[5])
+-                        .mul_add(t, r.phi[4])
+-                        .mul_add(t, r.phi[3])
+-                        .mul_add(t, r.phi[2])
+-                        .mul_add(t, r.phi[1])
+-                        .mul_add(t, r.phi[0]);
++                    * f32x8::splat(simd, r.phi[7])
++                        .mul_add(t, f32x8::splat(simd, r.phi[6]))
++                        .mul_add(t, f32x8::splat(simd, r.phi[5]))
++                        .mul_add(t, f32x8::splat(simd, r.phi[4]))
++                        .mul_add(t, f32x8::splat(simd, r.phi[3]))
++                        .mul_add(t, f32x8::splat(simd, r.phi[2]))
++                        .mul_add(t, f32x8::splat(simd, r.phi[1]))
++                        .mul_add(t, f32x8::splat(simd, r.phi[0]));
+                 corner.select(pnorm, x1 + y1)
+             } else {
+                 x1 + y1
+@@ -405,11 +450,12 @@ impl<S: Simd> AlphaCalculator<S> {
+         };
+         #[cfg(not(feature = "poly-pnorm"))]
+         let d_pos = (x1.powf(r.exponent) + y1.powf(r.exponent)).powf(r.recip_exponent);
+-        let d_neg = pmin_f32x8(pmax_f32x8(x0, y0), r.v0);
+-        let d = d_pos + d_neg - r.r1;
+-        r.scale
+-            * (f32x8::compute_erf7(self.simd, r.std_dev_inv * (r.min_edge + d))
+-                - f32x8::compute_erf7(self.simd, r.std_dev_inv * d))
++        let d_neg = pmin_f32x8(pmax_f32x8(x0, y0), v0);
++        let d = d_pos + d_neg - r1;
++        let std_dev_inv = f32x8::splat(simd, r.std_dev_inv);
++        f32x8::splat(simd, r.scale)
++            * (f32x8::compute_erf7(simd, std_dev_inv * (f32x8::splat(simd, r.min_edge) + d))
++                - f32x8::compute_erf7(simd, std_dev_inv * d))
+     }
+ }
+
+@@ -541,46 +587,37 @@ const PHI: [[f32; 8]; 8] = [
+ ];
+
+ #[derive(Debug)]
+-struct SimdRoundedBlurredRect<S: Simd> {
++struct SimdRoundedBlurredRect {
+     #[cfg(feature = "poly-pnorm")]
+-    pub phi: [f32x8<S>; 8],
++    pub phi: [f32; 8],
+     #[cfg(not(feature = "poly-pnorm"))]
+     pub exponent: f32,
+     #[cfg(not(feature = "poly-pnorm"))]
+     pub recip_exponent: f32,
+-    pub scale: f32x8<S>,
+-    pub std_dev_inv: f32x8<S>,
+-    pub min_edge: f32x8<S>,
+-    pub w: f32x8<S>,
+-    pub h: f32x8<S>,
+-    pub width: f32x8<S>,
+-    pub height: f32x8<S>,
+-    pub r1: f32x8<S>,
+-    pub v0: f32x8<S>,
+-    pub v1: f32x8<S>,
++    pub scale: f32,
++    pub std_dev_inv: f32,
++    pub min_edge: f32,
++    pub w_v1: f32,
++    pub h_v1: f32,
++    pub width_v1: f32,
++    pub height_v1: f32,
++    pub r1: f32,
++    pub v0: f32,
+ }
+
+-impl<S: Simd> SimdRoundedBlurredRect<S> {
+-    #[simd]
+-    fn new(s: S, encoded: &EncodedBlurredRoundedRectangle) -> Self {
+-        let h = f32x8::splat(s, encoded.h);
+-        let w = f32x8::splat(s, encoded.w);
+-        let width = f32x8::splat(s, encoded.width);
+-        let height = f32x8::splat(s, encoded.height);
+-        let r1 = f32x8::splat(s, encoded.r1);
+-        #[cfg(feature = "poly-pnorm")]
+-        let coeffs = phi_coefficients(encoded.exponent);
++impl SimdRoundedBlurredRect {
++    fn new(encoded: &EncodedBlurredRoundedRectangle) -> Self {
++        let v1 = 0.5_f32;
++        let h_v1 = encoded.h * v1;
++        let w_v1 = encoded.w * v1;
++        let width_v1 = v1 * encoded.width;
++        let height_v1 = v1 * encoded.height;
+         #[cfg(feature = "poly-pnorm")]
+-        let phi = core::array::from_fn(|k| f32x8::splat(s, coeffs[k]));
++        let phi = phi_coefficients(encoded.exponent);
+         #[cfg(not(feature = "poly-pnorm"))]
+         let exponent = encoded.exponent;
+         #[cfg(not(feature = "poly-pnorm"))]
+         let recip_exponent = encoded.recip_exponent;
+-        let scale = f32x8::splat(s, encoded.scale);
+-        let min_edge = f32x8::splat(s, encoded.min_edge);
+-        let std_dev_inv = f32x8::splat(s, encoded.std_dev_inv);
+-        let v0 = f32x8::splat(s, 0.0);
+-        let v1 = f32x8::splat(s, 0.5);
+
+         Self {
+             #[cfg(feature = "poly-pnorm")]
+@@ -589,16 +626,15 @@ impl<S: Simd> SimdRoundedBlurredRect<S> {
+             exponent,
+             #[cfg(not(feature = "poly-pnorm"))]
+             recip_exponent,
+-            scale,
+-            std_dev_inv,
+-            min_edge,
+-            w,
+-            v0,
+-            v1,
+-            h,
+-            width,
+-            height,
+-            r1,
++            scale: encoded.scale,
++            std_dev_inv: encoded.std_dev_inv,
++            min_edge: encoded.min_edge,
++            w_v1,
++            h_v1,
++            width_v1,
++            height_v1,
++            r1: encoded.r1,
++            v0: 0.0,
+         }
+     }
+ }
