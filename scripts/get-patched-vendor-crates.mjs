@@ -49,6 +49,7 @@ const CRATES = [
   { name: "ratatui-image", version: "8.1.1" },
   { name: "jpeg-encoder", version: "0.7.0" },
   { name: "html5ever", version: "0.40.1" },
+  { name: "cssparser", version: "0.38.0" },
   { name: "wasm-bindgen", version: "0.2.130" },
   { name: "wasm-bindgen-macro-support", version: "0.2.130" },
   { name: "wasm-bindgen-cli-support", version: "0.2.130" },
