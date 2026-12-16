@@ -272,6 +272,8 @@ export interface KitesurfInternals {
   reportException?: (thrown: unknown) => void;
   // The form behind a form's page-facing proxy, whose members no named control overrides.
   formBehindProxy?: <T extends object>(form: T) => T;
+  // A form control's disabled state, counting a disabled fieldset outside its first legend.
+  isDisabledInFormContext?: (control: object) => boolean;
   scrollByWheel?: (hitNodeId: number, dx: number, dy: number) => boolean;
   toggleSelectDropdown?: (select: unknown) => boolean;
   // Sets an image button's selected coordinate; no position selects (0, 0).

@@ -7,6 +7,7 @@
 import type * as Idl from "../../idl/types.generated.js";
 import { DOCUMENT_POSITION_FOLLOWING, DOCUMENT_POSITION_PRECEDING } from "../../constants.js";
 import { formBehindProxy } from "../../registries.js";
+import { ksInternals } from "../../internals.js";
 import { htmlTagOf, isHtmlTag } from "../html-tag.js";
 import type { Element } from "../element.js";
 import type { HTMLFormElement } from "./form.js";
@@ -106,13 +107,17 @@ function isDisabledInFormContext(input: object): boolean {
   return false;
 }
 
+// PageScript's CDP click and implicit submission share this check, legend exemption included.
+ksInternals.isDisabledInFormContext = isDisabledInFormContext;
+
 // A submit or reset button's activation behavior.
 // https://html.spec.whatwg.org/#the-button-element
 function activateFormButton(
   control: HTMLButtonElement | HTMLInputElement,
   kind: "submit" | "reset",
 ): void {
-  if (control.disabled) return;
+  // A disabled fieldset ancestor disables the button too, outside its first legend.
+  if (isDisabledInFormContext(control)) return;
   const form = control.form;
   if (!form) return;
   if (kind === "submit") {

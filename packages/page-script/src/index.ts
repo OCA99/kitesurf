@@ -3200,7 +3200,7 @@ function buttonActivationNavigation(
   const type = String(activator.type || "").toLowerCase();
   const isSubmit = type === "submit" || (tagName === "INPUT" && type === "image");
   const isReset = type === "reset";
-  if (!(isSubmit || isReset) || activator.disabled) return null;
+  if (!(isSubmit || isReset) || isDisabledControl(activator)) return null;
   const form = activator.form;
   if (!form) return null;
   if (isSubmit && typeof form.__ksRequestSubmit === "function") {
@@ -3667,13 +3667,11 @@ function countImplicitSubmissionBlockers(form: NonNullable<ShimElement["form"]>)
 
 // blitz marks an element :disabled from its own attribute alone, so a control that a disabled
 // fieldset disables has to be found by asking for the fieldset.
+// dom-shim's check exempts a disabled fieldset's first legend, as HTML does.
 function isDisabledControl(element: ShimElement): boolean {
-  if (element.hasAttribute?.("disabled")) return true;
-  try {
-    return element.closest?.(":disabled") === element || !!element.closest?.("fieldset[disabled]");
-  } catch {
-    return false;
-  }
+  const check = ksInternals.isDisabledInFormContext;
+  if (check) return check(element);
+  return element.hasAttribute?.("disabled") === true;
 }
 
 // Implicit submission fires a click at the default button, so the page's click handlers see it
