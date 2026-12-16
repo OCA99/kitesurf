@@ -1,0 +1,405 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 14:46:36 +0000
+Subject: [PATCH] Optimize strip, clip, tile, and flatten geometry paths
+
+---
+ src/clip.rs         | 182 ++++++++++++++++++++++----------------------
+ src/flatten_simd.rs |   2 +-
+ src/strip.rs        |  44 +++++++----
+ src/tile.rs         |  14 ++--
+ 4 files changed, 131 insertions(+), 111 deletions(-)
+
+diff --git a/src/clip.rs b/src/clip.rs
+index cd1ad61..1a377c5 100644
+--- a/src/clip.rs
++++ b/src/clip.rs
+@@ -635,15 +635,20 @@ impl Region<'_> {
+     }
+
+     fn overlap_relationship(&self, other: &Region<'_>) -> OverlapRelationship {
+-        if self.end() <= other.start() {
++        let self_start = self.start();
++        let self_end = self.end();
++        let other_start = other.start();
++        let other_end = other.end();
++
++        if self_end <= other_start {
+             OverlapRelationship::Advance(Advance::Left)
+-        } else if self.start() >= other.end() {
++        } else if self_start >= other_end {
+             OverlapRelationship::Advance(Advance::Right)
+         } else {
+-            let start = self.start().max(other.start());
+-            let end = self.end().min(other.end());
++            let start = self_start.max(other_start);
++            let end = self_end.min(other_end);
+
+-            let shift = if self.end() <= other.end() {
++            let shift = if self_end <= other_end {
+                 Advance::Left
+             } else {
+                 Advance::Right
+@@ -660,8 +665,14 @@ impl Region<'_> {
+
+ /// An iterator of strip and fill regions of a single strip row.
+ struct RowIterator<'a> {
+-    /// The path in question.
+-    input: PathDataRef<'a>,
++    /// The alpha buffer of the path.
++    alphas: &'a [u8],
++    /// The current strip.
++    cur: &'a Strip,
++    /// The strip following `cur`.
++    next: &'a Strip,
++    /// The strips following `next`.
++    rest: &'a [Strip],
+     /// The strip row we want to iterate over.
+     strip_y: u16,
+     /// The index of the current strip.
+@@ -676,12 +687,25 @@ struct RowIterator<'a> {
+ impl<'a> RowIterator<'a> {
+     fn new(input: PathDataRef<'a>, cur_idx: &'a mut usize, strip_y: u16) -> Self {
+         // Forward the index until we have found the right strip.
+-        while input.strips[*cur_idx].strip_y() < strip_y {
+-            *cur_idx += 1;
++        let mut idx = *cur_idx;
++        while input.strips[idx].strip_y() < strip_y {
++            idx += 1;
+         }
++        *cur_idx = idx;
++
++        let (cur, next, rest) = match &input.strips[idx..] {
++            [cur, next, rest @ ..] => (cur, next, rest),
++            _ => {
++                let cur = &input.strips[idx];
++                (cur, cur, &[][..])
++            }
++        };
+
+         Self {
+-            input,
++            alphas: input.alphas,
++            cur,
++            next,
++            rest,
+             cur_idx,
+             strip_y,
+             on_strip: true,
+@@ -689,42 +713,12 @@ impl<'a> RowIterator<'a> {
+     }
+
+     #[inline(always)]
+-    fn cur_strip(&self) -> &Strip {
+-        &self.input.strips[*self.cur_idx]
+-    }
+-
+-    #[inline(always)]
+-    fn next_strip(&self) -> &Strip {
+-        &self.input.strips[*self.cur_idx + 1]
+-    }
+-
+-    #[inline(always)]
+-    fn cur_strip_width(&self) -> u16 {
+-        let cur = self.cur_strip();
+-        let next = self.next_strip();
+-        ((next.alpha_idx() - cur.alpha_idx()) / Tile::HEIGHT as u32) as u16
+-    }
+-
+-    #[inline(always)]
+-    fn cur_strip_alphas(&self) -> &'a [u8] {
+-        let cur = self.cur_strip();
+-        let next = self.next_strip();
+-        &self.input.alphas[cur.alpha_idx() as usize..next.alpha_idx() as usize]
+-    }
+-
+-    fn cur_strip_fill_area(&self) -> Option<FillRegion> {
+-        let next = self.next_strip();
+-
+-        // Note that if the next strip happens to be on the next line, it will always have
+-        // zero winding so we don't need to special case this.
+-        if next.fill_gap() {
+-            let cur = self.cur_strip();
+-            let x = cur.x + self.cur_strip_width();
+-            let width = next.x - x;
+-
+-            (width > 0).then_some(FillRegion { start: x, width })
+-        } else {
+-            None
++    fn advance(&mut self) {
++        *self.cur_idx += 1;
++        self.cur = self.next;
++        if let [next, rest @ ..] = self.rest {
++            self.next = next;
++            self.rest = rest;
+         }
+     }
+ }
+@@ -735,56 +729,66 @@ impl<'a> Iterator for RowIterator<'a> {
+     #[inline(always)]
+     fn next(&mut self) -> Option<Self::Item> {
+         loop {
+-            // If we are currently not on a strip, we want to yield a filled region in case there is one.
+-            if !self.on_strip {
+-                // Flip boolean flag so we will yield a strip in the next iteration.
+-                self.on_strip = true;
+-
+-                // if we have a filled area, yield it and return. Otherwise, do nothing and we will
+-                // instead yield the next strip below. In any case, we need to advance the current index
+-                // so that we point to the next strip now.
+-                if let Some(fill_area) = self.cur_strip_fill_area() {
+-                    *self.cur_idx += 1;
+-
+-                    return Some(Region::Fill(fill_area));
+-                } else {
+-                    *self.cur_idx += 1;
++            if self.on_strip {
++                self.on_strip = false;
++                let cur = self.cur;
++
++                // If the current strip is sentinel or not within our target row, terminate.
++                if cur.is_sentinel() || cur.strip_y() != self.strip_y {
++                    return None;
+                 }
+-            }
+
+-            // If we reached this point, we will yield a strip this iteration, so toggle the flag
+-            // so that in the next iteration, we yield a filled region instead.
+-            self.on_strip = false;
++                let next = self.next;
++                let cur_alpha = cur.alpha_idx();
++                let next_alpha = next.alpha_idx();
++                let width = ((next_alpha - cur_alpha) / Tile::HEIGHT as u32) as u16;
++
++                // Zero-width strips only act as markers for cheaply delimiting the width
++                // of filled regions, but are not actually relevant for clipping. This is assuming that
++                // zero-width strips can only appear at the end of a row, see the comment in
++                // `Strip::emit_culled_background`.
++                if width == 0 {
++                    debug_assert!(
++                        next.is_sentinel() || next.strip_y() != self.strip_y,
++                        "zero-width strips must only appear at the end of a row"
++                    );
+
+-            // If the current strip is sentinel or not within our target row, terminate.
+-            if self.cur_strip().is_sentinel() || self.cur_strip().strip_y() != self.strip_y {
+-                return None;
+-            }
++                    continue;
++                }
+
+-            // Calculate the dimensions of the strip and yield it.
+-            let x = self.cur_strip().x;
+-            let width = self.cur_strip_width();
+-
+-            // Zero-width strips only act as markers for cheaply delimiting the width
+-            // of filled regions, but are not actually relevant for clipping. This is assuming that
+-            // zero-width strips can only appear at the end of a row, see the comment in
+-            // `Strip::emit_culled_background`.
+-            if width == 0 {
+-                debug_assert!(
+-                    self.next_strip().is_sentinel() || self.next_strip().strip_y() != self.strip_y,
+-                    "zero-width strips must only appear at the end of a row"
+-                );
+-
+-                continue;
++                let x = cur.x;
++                let alphas = &self.alphas[cur_alpha as usize..next_alpha as usize];
++
++                return Some(Region::Strip(StripRegion {
++                    start: x,
++                    width,
++                    alphas,
++                }));
+             }
+
+-            let alphas = self.cur_strip_alphas();
++            // Flip boolean flag so we will yield a strip in the next iteration.
++            self.on_strip = true;
++            let cur = self.cur;
++            let next = self.next;
++
++            // Note that if the next strip happens to be on the next line, it will always have
++            // zero winding so we don't need to special case this.
++            if next.fill_gap() {
++                let cur_alpha = cur.alpha_idx();
++                let next_alpha = next.alpha_idx();
++                let strip_width = ((next_alpha - cur_alpha) / Tile::HEIGHT as u32) as u16;
++                let x = cur.x + strip_width;
++                let width = next.x - x;
++
++                if width > 0 {
++                    self.advance();
++                    return Some(Region::Fill(FillRegion { start: x, width }));
++                }
++            }
+
+-            return Some(Region::Strip(StripRegion {
+-                start: x,
+-                width,
+-                alphas,
+-            }));
++            // Advance to the next strip; `on_strip` is still true, so the next iteration yields
++            // the strip.
++            self.advance();
+         }
+     }
+ }
+diff --git a/src/flatten_simd.rs b/src/flatten_simd.rs
+index 6740746..46b418a 100644
+--- a/src/flatten_simd.rs
++++ b/src/flatten_simd.rs
+@@ -223,7 +223,7 @@ pub(crate) fn flatten<S: Simd>(
+                     // from the origin, so we flatten it relative to its start point instead. This
+                     // way, the same curve is flattened the same way regardless of its position.
+                     let origin = p0.to_vec2();
+-                    let c = CubicBez::new(p0 - origin, p1 - origin, p2 - origin, p3 - origin);
++                    let c = CubicBez::new(Point::ZERO, p1 - origin, p2 - origin, p3 - origin);
+                     let max = flatten_cubic_simd(simd, c, flatten_ctx);
+
+                     for p in &flatten_ctx.flattened_cubics[1..max - 1] {
+diff --git a/src/strip.rs b/src/strip.rs
+index b773c5d..b7e2528 100644
+--- a/src/strip.rs
++++ b/src/strip.rs
+@@ -125,20 +125,26 @@ pub fn visit_strip_fill_segments<C>(
+         return;
+     }
+
+-    for pair in strips.windows(2) {
+-        let strip = pair[0];
+-        let tile_y = strip.strip_y();
++    let mut strip = strips[0];
++    let mut tile_y = strip.strip_y();
++    let mut alpha_idx = strip.alpha_idx();
+
++    for &next_strip in &strips[1..] {
+         // Skip strips that are outside the viewport vertically.
+         if tile_y < tile_bounds.y0 {
++            strip = next_strip;
++            tile_y = strip.strip_y();
++            alpha_idx = strip.alpha_idx();
+             continue;
+         }
+         if tile_y >= tile_bounds.y1 {
+             break;
+         }
+
+-        let next_strip = pair[1];
+-        let strip_width = strip.width_to(&next_strip);
++        let next_alpha_idx = next_strip.alpha_idx();
++        let col = alpha_idx / u32::from(Tile::HEIGHT);
++        let next_col = next_alpha_idx / u32::from(Tile::HEIGHT);
++        let strip_width = next_col.saturating_sub(col) as u16;
+
+         debug_assert_eq!(
+             strip.x % Tile::WIDTH,
+@@ -167,7 +173,7 @@ pub fn visit_strip_fill_segments<C>(
+                         tile_y,
+                     },
+                     // Make sure to recalculate the index in case we had to clip.
+-                    alpha_idx: strip.alpha_idx()
++                    alpha_idx: alpha_idx
+                         + u32::from(tile_x0 - strip_tile_x0)
+                             * u32::from(Tile::WIDTH)
+                             * u32::from(Tile::HEIGHT),
+@@ -192,6 +198,10 @@ pub fn visit_strip_fill_segments<C>(
+                 );
+             }
+         }
++
++        strip = next_strip;
++        tile_y = strip.strip_y();
++        alpha_idx = strip.alpha_idx();
+     }
+ }
+
+@@ -470,7 +480,7 @@ fn render_impl<S: Simd>(
+     let px_bottom_y = 1. + px_top_y;
+     let simd_zero = f32x4::splat(s, 0.0);
+
+-    for (tile_idx, tile) in tiles.iter().copied().chain([Tile::SENTINEL]).enumerate() {
++    for tile in tiles.iter().copied().chain([Tile::SENTINEL]) {
+         // Push out the winding as an alpha mask when we move to the next location (i.e., a tile
+         // without the same location).
+         if !prev_tile.same_loc(&tile) {
+@@ -533,7 +543,7 @@ fn render_impl<S: Simd>(
+                 );
+                 strip_buf.push(strip);
+
+-                let is_sentinel = tile_idx == tiles.len() as usize;
++                let is_sentinel = tile.is_sentinel();
+                 let left_viewport = tile.x == 0;
+                 if !prev_tile.same_row(&tile) {
+                     // Emit a final strip in the row if there is non-zero winding for the sparse fill
+@@ -608,14 +618,16 @@ fn render_impl<S: Simd>(
+
+         // Lines moving upwards (in a y-down coordinate system) add to winding; lines moving
+         // downwards subtract from winding.
+-        let sign = (p0_y - p1_y).signum();
+-        winding_delta += sign as i32 * i32::from(tile.winding());
+-
+-        let (line_top_y, line_top_x, line_bottom_y, line_bottom_x) = if p0_y < p1_y {
+-            (p0_y, p0_x, p1_y, p1_x)
+-        } else {
+-            (p1_y, p1_x, p0_y, p0_x)
+-        };
++        let (sign, winding_sign, line_top_y, line_top_x, line_bottom_y, line_bottom_x) =
++            if p0_y < p1_y {
++                (-1.0_f32, -1_i32, p0_y, p0_x, p1_y, p1_x)
++            } else if p0_y > p1_y {
++                (1.0_f32, 1_i32, p1_y, p1_x, p0_y, p0_x)
++            } else {
++                // One or both y coordinates are NaN.
++                (f32::NAN, 0_i32, p1_y, p1_x, p0_y, p0_x)
++            };
++        winding_delta += winding_sign * i32::from(tile.winding());
+
+         let line_top_y_v = f32x4::splat(s, line_top_y);
+         let line_bottom_y_v = f32x4::splat(s, line_bottom_y);
+diff --git a/src/tile.rs b/src/tile.rs
+index 272211e..e018d58 100644
+--- a/src/tile.rs
++++ b/src/tile.rs
+@@ -174,7 +174,7 @@ impl CulledWindings {
+         let mut process_word = |mut word: u32, word_idx: usize| {
+             while word != 0 {
+                 let bit = word.trailing_zeros();
+-                word &= !(1_u32 << bit);
++                word &= word - 1;
+                 f((word_idx << Self::WORD_SHIFT) + bit as usize);
+             }
+         };
+@@ -673,8 +673,12 @@ impl Tiles {
+                 let line_bottom_floor = line_bottom_y.floor();
+                 let y_end_middle = (line_bottom_floor as u16).min(tile_rows);
+
+-                for y_idx in y_start_middle..y_end_middle {
+-                    self.windings.coarse[y_idx as usize] += dir;
++                let start = usize::from(y_start_middle);
++                let end = usize::from(y_end_middle);
++                if start < end {
++                    for coarse in &mut self.windings.coarse[start..end] {
++                        *coarse += dir;
++                    }
+                 }
+                 self.windings
+                     .mark_row_range_active(y_start_middle as usize, y_end_middle as usize);
+@@ -720,7 +724,7 @@ impl Tiles {
+                     if !is_start_culled {
+                         let winding =
+                             ((f32::from(y_top_tiles) >= line_top_y) as u32) << WINDING_SHIFT;
+-                        let tile = Tile::new_clamped(x, y_top_tiles, line_idx, winding);
++                        let tile = Tile::new(x, y_top_tiles, line_idx, winding);
+                         self.tile_buf.push(tile);
+                     }
+
+@@ -733,7 +737,7 @@ impl Tiles {
+                     };
+
+                     for y_idx in y_start..y_bottom_tiles {
+-                        let tile = Tile::new_clamped(x, y_idx, line_idx, W);
++                        let tile = Tile::new(x, y_idx, line_idx, W);
+                         self.tile_buf.push(tile);
+                     }
+                 } else {
