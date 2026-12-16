@@ -777,6 +777,8 @@ pub(crate) struct PinnedRectsCacheEntry {
     pub(crate) rects: Option<Vec<f64>>,
 }
 
+type PinnedCandidatesCacheEntry = (u32, Option<Rc<[NodeId]>>);
+
 /// Holds one page's DOM and associated mutable state behind the Wasm handle.
 /// Dropping the handle releases that state; Boa fast-path references hold only weak links.
 #[wasm_bindgen]
@@ -813,7 +815,7 @@ pub struct DomHandle {
     pinned_rects_cache: RefCell<Option<PinnedRectsCacheEntry>>,
     /// Pinned candidates per `layout_epoch`: `None` when a node has a fixed background, so a
     /// scroll cannot be shifted at all. Scroll leaves it valid; only the epoch invalidates it.
-    pinned_candidates_cache: RefCell<Option<(u32, Option<std::rc::Rc<[NodeId]>>)>>,
+    pinned_candidates_cache: RefCell<Option<PinnedCandidatesCacheEntry>>,
     /// Resolves run so far: `[mutation-driven, animation-only]`. An animation-only resolve
     /// re-cascades every running animation with nothing else to show for it. Reported through
     /// Kitesurf.getMemoryStats.
