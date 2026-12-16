@@ -1,5 +1,7 @@
 """Build wasm32 std with the same pinned nightly and flags as the core crate."""
 
+load("@rules_cc//cc:action_names.bzl", "ACTION_NAMES")
+load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@wasm32_unwind_std//:flags.bzl", "BUILD_STD", "RUSTFLAGS")
 
 STD_CRATES = [
@@ -28,63 +30,6 @@ STD_CRATES = [
     "unwind",
 ]
 
-_SCRIPT = """\
-set -euo pipefail
-ROOT="$PWD"
-SRC="$PWD/$1"
-OUT="$PWD/$2"
-RUSTC="$PWD/$3"
-CARGO="$PWD/$4"
-CRATES="$5"
-PROFILE="$6"
-RUSTFLAGS_TOML="$7"
-B=/tmp/kitesurf-wasm-std
-exec 9>"$B.lock"
-if command -v flock >/dev/null 2>&1; then
-    flock 9
-else
-    # macOS has no flock(1). Like it, perl locks the file behind this shell's fd 9; the lock lasts
-    # until the shell closes that descriptor, after perl itself has exited.
-    /usr/bin/perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or die $!; flock($f, LOCK_EX) or die $!'
-fi
-rm -rf "$B"
-mkdir -p "$B/src" "$B/.cargo-home"
-tar -xf "$SRC" -C "$B"
-: > "$B/src/lib.rs"
-printf '%s\\n' "$PROFILE" > "$B/Cargo.toml"
-COMMIT="$("$RUSTC" -vV | sed -n 's/^commit-hash: //p')"
-cat > "$B/.cargo-home/config.toml" <<EOF
-[source.crates-io]
-replace-with = "vendored"
-[source.vendored]
-directory = "$B/vendor"
-[target.wasm32-unknown-unknown]
-rustflags = $RUSTFLAGS_TOML
-EOF
-WRAPPER='#!/bin/sh\\nexec "$@" --remap-path-prefix=%s=/rustc/%s '
-WRAPPER="${WRAPPER}--remap-path-prefix=%s/vendor=/rust/deps\\n"
-printf "$WRAPPER" "$B" "$COMMIT" "$B" > "$B/wrap.sh"
-chmod +x "$B/wrap.sh"
-cd "$B"
-env -i PATH=/usr/bin:/bin HOME="$B" CARGO_HOME="$B/.cargo-home" CARGO_TARGET_DIR="$B/target" \\
-  RUSTC="$RUSTC" RUSTC_WRAPPER="$B/wrap.sh" __CARGO_TESTS_ONLY_SRC_ROOT="$B/library" \\
-  "$CARGO" build --release --offline --target wasm32-unknown-unknown -Zbuild-std="$BUILD_STD" \\
-  > "$B/cargo.log" 2>&1 || { cat "$B/cargo.log"; exit 1; }
-DEPS="$B/target/wasm32-unknown-unknown/release/deps"
-GOT="$(
-  cd "$DEPS"
-  ls lib*.rlib |
-    grep -v '^libstd_stub' |
-    sed 's/^lib//; s/-[0-9a-f]*\\.rlib$//' |
-    sort |
-    tr '\\n' ' '
-)"
-[ "$GOT" = "$CRATES " ] || { echo "build-std produced [$GOT], expected [$CRATES ]"; exit 1; }
-for crate in $CRATES; do cp "$DEPS"/lib"$crate"-*.rlib "$OUT/lib$crate.rlib"; done
-cd "$ROOT"
-rm -rf "$B"
-"""
-
 _PROFILE = """\
 [package]
 name = "std_stub"
@@ -109,15 +54,41 @@ def _wasm_std_impl(ctx):
     ]
     rustc = ctx.file._rustc
     cargo = ctx.file._cargo
+    # The target platform is wasm32, but Cargo compiles and links its build scripts for
+    # the executor. Resolving CC and Python in target configuration would select neither.
+    cc = ctx.attr._host_cc[cc_common.CcToolchainInfo]
+    features = cc_common.configure_features(ctx = ctx, cc_toolchain = cc)
+    link = {
+        "action_name": ACTION_NAMES.cpp_link_executable,
+        "feature_configuration": features,
+    }
+    variables = cc_common.create_link_variables(cc_toolchain = cc, feature_configuration = features)
+    python = ctx.attr._python[platform_common.ToolchainInfo].py3_runtime
     args = ctx.actions.args()
-    args.add_all([ctx.file.src.path, outputs[0].dirname, rustc.path, cargo.path])
-    args.add(" ".join(sorted(STD_CRATES)))
-    args.add(_PROFILE)
-    args.add("[%s]" % ", ".join([json.encode(flag) for flag in RUSTFLAGS]))
-    ctx.actions.run_shell(
-        command = _SCRIPT.replace("$BUILD_STD", ",".join(BUILD_STD)),
+    args.add_all(["-I", ctx.file._driver.path])
+    args.add(json.encode({
+        "library": ctx.file.library.path,
+        "vendor": ctx.file.vendor.path,
+        "out": outputs[0].dirname,
+        "rustc": rustc.path,
+        "cargo": cargo.path,
+        "cc": cc.compiler_executable,
+        "ar": cc.ar_executable,
+        "sysroot": cc.sysroot,
+        "linker": cc_common.get_tool_for_action(**link),
+        "link_flags": cc_common.get_memory_inefficient_command_line(variables = variables, **link),
+        "crates": STD_CRATES,
+        "profile": _PROFILE,
+        "rustflags": RUSTFLAGS,
+        "build_std": BUILD_STD,
+    }))
+    ctx.actions.run(
+        executable = python.interpreter,
+        env = cc_common.get_environment_variables(variables = variables, **link),
         arguments = [args],
-        inputs = depset([ctx.file.src, rustc, cargo], transitive = [
+        inputs = depset([ctx.file._driver, ctx.file.library, ctx.file.vendor, rustc, cargo], transitive = [
+            cc.all_files,
+            python.files,
             ctx.attr._rustc_lib.files,
             ctx.attr._host_std.files,
             ctx.attr._linker.files,
@@ -126,14 +97,19 @@ def _wasm_std_impl(ctx):
         outputs = outputs,
         mnemonic = "RustBuildStd",
         progress_message = "cargo -Zbuild-std for wasm32 (%s)" % ",".join(BUILD_STD),
-        env = {"PATH": "/usr/bin:/bin"},
+        toolchain = None,
     )
     return [DefaultInfo(files = depset(outputs))]
 
 wasm_std = rule(
     implementation = _wasm_std_impl,
+    fragments = ["cpp"],
     attrs = {
-        "src": attr.label(mandatory = True, allow_single_file = [".tar"]),
+        "library": attr.label(mandatory = True, allow_single_file = True),
+        "vendor": attr.label(mandatory = True, allow_single_file = True),
+        "_driver": attr.label(default = "//bazel/rust:build_std.py", allow_single_file = True),
+        "_host_cc": attr.label(default = "@rules_cc//cc:current_cc_toolchain", cfg = "exec"),
+        "_python": attr.label(default = "@rules_python//python:current_py_toolchain", cfg = "exec"),
         "_cargo": attr.label(
             default = "//bazel/rust:exec_cargo",
             cfg = "exec",

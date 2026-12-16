@@ -28,7 +28,7 @@ so you can use it with CDP clients such as Puppeteer.
   wasm-bindgen, and binaryen itself.
 - Node.js 22 or newer
 - pnpm 9.15.4, which the repository pins in `package.json`
-- On macOS, GNU tar (`brew install gnu-tar`)
+- On macOS, the Apple developer tools and macOS SDK
 - On Linux, GCC with the libstdc++ development files (`sudo apt install g++`
   on Debian and Ubuntu). Without them the first Rust host tool fails to link
   with `cannot find -lstdc++`.

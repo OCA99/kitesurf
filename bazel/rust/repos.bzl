@@ -1,36 +1,6 @@
 """Repository rules for the pinned wasm32 standard library inputs."""
 
 _CRATES_IO = "https://static.crates.io/crates/{name}/{name}-{version}.crate"
-_TAR_FLAGS = [
-    "--sort=name",
-    "--mtime=@0",
-    "--owner=0",
-    "--group=0",
-    "--numeric-owner",
-    "--mode=go-w",
-    "--format=gnu",
-]
-
-def tar(rctx, args):
-    # The reproducible-archive flags above are GNU tar's. macOS ships BSD tar as `tar`, so a
-    # Homebrew `gtar` (brew install gnu-tar) comes first. .bazelrc pins the repository PATH to
-    # /usr/bin:/bin, so Homebrew's prefixes are listed explicitly.
-    tool = None
-    for candidate in ["/opt/homebrew/bin/gtar", "/usr/local/bin/gtar"]:
-        if rctx.path(candidate).exists:
-            tool = candidate
-            break
-    tool = tool or rctx.which("gtar") or rctx.which("tar")
-    if not tool:
-        for candidate in ["/usr/bin/tar", "/bin/tar"]:
-            if rctx.path(candidate).exists:
-                tool = candidate
-                break
-    if not tool:
-        fail("GNU tar is required to package the pinned Rust sources")
-    result = rctx.execute([tool] + _TAR_FLAGS + args)
-    if result.return_code != 0:
-        fail("tar failed (GNU tar is required; on macOS run `brew install gnu-tar`): " + result.stderr)
 
 def registry_packages(text):
     packages = []
@@ -116,8 +86,6 @@ def _wasm_std_repo_impl(rctx):
         strip_prefix = "rust-src-nightly/rust-src/lib/rustlib/src/rust",
     )
     vendor_crates(rctx, registry_packages(rctx.read("src/library/Cargo.lock")), "src/vendor")
-    tar(rctx, ["-cf", "std-src.tar", "-C", "src", "library", "vendor"])
-    rctx.delete("src")
     config = rctx.read(rctx.attr.cargo_config)
     rctx.file("flags.bzl", "\n".join([
         "BUILD_STD = %s" % json.encode(_toml_array(config, "unstable", "build-std")),
@@ -131,7 +99,7 @@ load("@rules_rust//rust:toolchain.bzl", "rust_stdlib_filegroup")
 
 exports_files(["flags.bzl"])
 
-wasm_std(name = "std", src = "std-src.tar")
+wasm_std(name = "std", library = "src/library", vendor = "src/vendor")
 
 rust_stdlib_filegroup(
     name = "rust_std",

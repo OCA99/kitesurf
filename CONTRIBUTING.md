@@ -106,7 +106,7 @@ Run the checks that cover what you changed rather than every lane in the repo.
   `corepack enable` to use it.
 - Bazelisk, installed as `bazel`. Bazel builds and tests everything, and fetches
   its own Rust toolchains, wasm-bindgen, and binaryen.
-- On macOS, GNU tar (`brew install gnu-tar`).
+- On macOS, the Apple developer tools and macOS SDK.
 - On Linux, GCC with the libstdc++ development files (`sudo apt install g++`
   on Debian and Ubuntu). rules_rust links its host tools with `-lstdc++`, so
   without them the build stops at `cannot find -lstdc++`.
@@ -153,9 +153,9 @@ bazel test --config=sysroot //bazel/cc:sysroot_test //scripts/lint/rust-check:ru
 
 The manual C++ test checks the headers used during compilation and runs
 the linked binary. The Rust test also exercises host build scripts.
-These checks don't cover the entire execution environment:
-the compiler binaries still need runtime libraries,
-and the wasm standard library has its own Cargo build.
+These checks don't cover the entire execution environment: the compiler
+binaries still need runtime libraries, and native macOS requires an
+installed SDK.
 
 ## Checks
 
