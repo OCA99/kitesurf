@@ -1,0 +1,4334 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 18:33:21 +0000
+Subject: [PATCH] json: avoid intermediate trees while preserving number
+ rounding
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Parse directly into Boa values and reuse repeated keys. Keep exact float round trips, reviver behavior and observable serialization hooks.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ Cargo.toml                 |    1 +
+ src/builtins/json/mod.rs   | 3429 ++++++++++++++++++++++++++++++------
+ src/builtins/json/tests.rs |  556 ++++++
+ 3 files changed, 3422 insertions(+), 564 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 9c0a3f2..fe8165b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -380,6 +380,7 @@ features = [
+
+ [dependencies.serde_json]
+ version = "1.0.151"
++features = ["float_roundtrip"]
+
+ [dependencies.small_btree]
+ version = "~0.1.0"
+diff --git a/src/builtins/json/mod.rs b/src/builtins/json/mod.rs
+index e9e51cc..f1f78e8 100644
+--- a/src/builtins/json/mod.rs
++++ b/src/builtins/json/mod.rs
+@@ -13,32 +13,44 @@
+ //! [json]: https://www.json.org/json-en.html
+ //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON
+
+-use std::{borrow::Cow, iter::once};
++use std::cell::RefCell;
++use std::fmt;
++use std::hash::Hasher;
+
+-use rustc_hash::FxHashSet;
++use arrayvec::ArrayVec;
++use dynify::{Dynify, from_closure};
++use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
++use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess};
++use thin_vec::ThinVec;
+
+-use boa_ast::scope::Scope;
++use boa_ast::{Script, SourceText, scope::Scope};
+ use boa_gc::{Finalize, Gc, Trace};
+-use boa_macros::utf16;
+-use itertools::Itertools;
+
+ use crate::JsExpect;
+ use crate::{
+-    Context, JsArgs, JsBigInt, JsData, JsResult, JsString, JsValue, SpannedSourceText,
+-    builtins::BuiltInObject,
++    Context, JsArgs, JsBigInt, JsData, JsError, JsResult, JsString, JsValue, SpannedSourceText,
++    builtins::{BuiltInObject, OrdinaryObject, array::Array},
+     bytecompiler::ByteCompiler,
+     context::intrinsics::Intrinsics,
+     error::JsNativeError,
+     js_string,
+-    object::{IntegrityLevel, JsObject, internal_methods::InternalMethodPropertyContext},
+-    property::{Attribute, PropertyNameKind},
++    object::{
++        IndexedProperties, IntegrityLevel, JsObject,
++        internal_methods::{InternalMethodPropertyContext, has_ordinary_get_own_property},
++        shape::{
++            SharedShape,
++            shared_shape::{TransitionKey, template::ObjectTemplate},
++            slot::SlotAttributes,
++        },
++    },
++    property::{Attribute, PropertyDescriptor, PropertyKey, PropertyNameKind},
+     realm::Realm,
+-    string::{CodePoint, StaticJsStrings},
++    string::{JsStr, JsStrVariant, StaticJsStrings},
+     symbol::JsSymbol,
+     value::IntegerOrInfinity,
+-    vm::{CallFrame, CallFrameFlags, source_info::SourcePath},
++    vm::{CallFrame, CallFrameFlags, CodeBlock, source_info::SourcePath},
+ };
+-use boa_parser::{Parser, Source};
++use boa_parser::{Parser, Source, source::UTF8SliceInput};
+
+ use super::{BuiltInBuilder, IntrinsicObject};
+
+@@ -53,6 +65,941 @@ const fn to_hex_digit(val: u16) -> u16 {
+ #[cfg(test)]
+ mod tests;
+
++/// Maximum number of distinct object keys one `JSON.parse` call keeps in its key cache.
++///
++/// The cache lets repeated keys (an array of records with the same shape) share one `JsString`;
++/// the cap stops adversarial input with thousands of unique keys from growing it without bound.
++const JSON_PARSE_KEY_CACHE_CAPACITY: usize = 1024;
++
++/// Maximum number of array elements preallocated from `serde_json`'s sequence size hint.
++const JSON_PARSE_MAX_PREALLOC: usize = 4096;
++
++/// Maximum number of object properties preallocated from `serde_json`'s map size hint.
++const JSON_PARSE_MAX_OBJECT_PREALLOC: usize = 64;
++
++/// `JsString` for each unescaped object key seen so far, keyed by a borrow of the input.
++/// Most parses have only a handful of distinct keys, so they stay inline; larger inputs
++/// spill to a hash map that still shares strings across repeated keys.
++struct JsonKeyCache<'de> {
++    inline: ArrayVec<(&'de str, JsString), 8>,
++    spilled: Option<FxHashMap<&'de str, JsString>>,
++}
++
++impl<'de> JsonKeyCache<'de> {
++    fn len(&self) -> usize {
++        match &self.spilled {
++            Some(map) => map.len(),
++            None => self.inline.len(),
++        }
++    }
++
++    fn get(&self, key: &str) -> Option<JsString> {
++        if let Some(map) = &self.spilled {
++            return map.get(key).map(JsString::clone_ref);
++        }
++        self.inline
++            .iter()
++            .find(|(stored, _)| *stored == key)
++            .map(|(_, value)| value.clone_ref())
++    }
++
++    fn insert(&mut self, key: &'de str, value: JsString) {
++        if let Some(map) = &mut self.spilled {
++            map.insert(key, value);
++            return;
++        }
++        if self.inline.len() < self.inline.capacity() {
++            self.inline.push((key, value));
++            return;
++        }
++        let mut map: FxHashMap<&'de str, JsString> = FxHashMap::default();
++        map.reserve(self.inline.len() + 1);
++        for (stored, string) in self.inline.drain(..) {
++            map.insert(stored, string);
++        }
++        map.insert(key, value);
++        self.spilled = Some(map);
++    }
++}
++
++/// Maximum number of slots in one thread's cache of short `JSON.parse` strings.
++const JSON_PARSE_STRING_CACHE_SLOTS: usize = 64;
++
++/// Entry count at which the short-string cache is cleared, keeping probing bounded.
++const JSON_PARSE_STRING_CACHE_MAX_LOAD: usize = 48;
++
++/// Longest string retained in the short-string cache; longer values stay per-call.
++const JSON_PARSE_STRING_CACHE_MAX_LEN: usize = 24;
++
++/// One cached `JsString` with its bytes and hash kept inline for probing.
++struct CachedJsonString {
++    hash: u32,
++    bytes: ArrayVec<u8, JSON_PARSE_STRING_CACHE_MAX_LEN>,
++    value: JsString,
++}
++
++/// Bounded open-addressed cache of short strings reused across `JSON.parse` calls.
++///
++/// The cached values are reference-counted `JsString`s, not GC handles, and the table is
++/// cleared when it reaches its load limit and dropped with the thread.
++struct JsonStringCache {
++    slots: Vec<Option<CachedJsonString>>,
++    count: usize,
++}
++
++thread_local! {
++    static JSON_PARSE_STRING_CACHE: RefCell<Option<JsonStringCache>> =
++        const { RefCell::new(None) };
++}
++
++impl JsonStringCache {
++    fn new() -> Self {
++        Self {
++            slots: (0..JSON_PARSE_STRING_CACHE_SLOTS).map(|_| None).collect(),
++            count: 0,
++        }
++    }
++
++    #[inline(never)]
++    fn take_from_tls() -> Self {
++        JSON_PARSE_STRING_CACHE
++            .try_with(|cell| {
++                cell.try_borrow_mut()
++                    .ok()
++                    .and_then(|mut slot| slot.take())
++            })
++            .ok()
++            .flatten()
++            .unwrap_or_else(Self::new)
++    }
++
++    fn return_to_tls(self) {
++        let _ = JSON_PARSE_STRING_CACHE.try_with(|cell| {
++            if let Ok(mut slot) = cell.try_borrow_mut()
++                && slot.is_none()
++            {
++                *slot = Some(self);
++            }
++        });
++    }
++
++    fn clear(&mut self) {
++        for slot in &mut self.slots {
++            *slot = None;
++        }
++        self.count = 0;
++    }
++
++    #[inline(never)]
++    fn intern(&mut self, value: &str) -> JsString {
++        if value.len() > JSON_PARSE_STRING_CACHE_MAX_LEN {
++            return JsString::from(value);
++        }
++        let mut hasher = FxHasher::default();
++        hasher.write(value.as_bytes());
++        let hash = hasher.finish() as u32;
++        let mask = JSON_PARSE_STRING_CACHE_SLOTS - 1;
++        let mut slot = hash as usize & mask;
++        for _ in 0..JSON_PARSE_STRING_CACHE_SLOTS {
++            match &self.slots[slot] {
++                Some(entry) if entry.hash == hash && entry.bytes.as_slice() == value.as_bytes() => {
++                    return entry.value.clone_ref();
++                }
++                Some(_) => slot = (slot + 1) & mask,
++                None => {
++                    if self.count >= JSON_PARSE_STRING_CACHE_MAX_LOAD {
++                        self.clear();
++                        slot = hash as usize & mask;
++                    }
++                    let mut bytes = ArrayVec::new();
++                    if bytes.try_extend_from_slice(value.as_bytes()).is_err() {
++                        return JsString::from(value);
++                    }
++                    let string = JsString::from(value);
++                    self.slots[slot] = Some(CachedJsonString {
++                        hash,
++                        bytes,
++                        value: string.clone_ref(),
++                    });
++                    self.count += 1;
++                    return string;
++                }
++            }
++        }
++        JsString::from(value)
++    }
++}
++
++/// State shared by the `serde` seeds that build a `JSON.parse` value in a single pass.
++struct JsonParseState<'de, 'ctx> {
++    /// `JsString` for each unescaped object key seen so far, keyed by a borrow of the input.
++    key_cache: JsonKeyCache<'de>,
++    /// Short strings reused across calls; returned to the thread cache on drop.
++    string_cache: Option<JsonStringCache>,
++    context: &'ctx mut Context,
++}
++
++impl<'ctx> JsonParseState<'_, 'ctx> {
++    #[inline(never)]
++    fn new_boxed(context: &'ctx mut Context) -> Box<Self> {
++        from_closure(move |slot| {
++            slot.write(Self {
++                key_cache: JsonKeyCache {
++                    inline: ArrayVec::new(),
++                    spilled: None,
++                },
++                string_cache: Some(JsonStringCache::take_from_tls()),
++                context,
++            })
++        })
++        .boxed()
++    }
++
++    fn intern_string(&mut self, value: &str) -> JsString {
++        self.string_cache
++            .as_mut()
++            .expect("JSON parse string cache is present")
++            .intern(value)
++    }
++}
++
++impl Drop for JsonParseState<'_, '_> {
++    fn drop(&mut self) {
++        if let Some(cache) = self.string_cache.take() {
++            cache.return_to_tls();
++        }
++    }
++}
++
++/// Builds the dense indexed properties of a parsed JSON array without a second copy of the
++/// elements and keeps integral and floating-point arrays in their typed dense storage.
++enum JsonArrayBuilder {
++    DenseI32(ThinVec<i32>),
++    DenseF64(ThinVec<f64>),
++    DenseElement(ThinVec<JsValue>),
++}
++
++impl JsonArrayBuilder {
++    fn with_capacity(capacity: usize) -> Self {
++        Self::DenseI32(ThinVec::with_capacity(capacity))
++    }
++
++    /// Starts the builder in the storage kind of the first element, avoiding a widen
++    /// and a discarded initial buffer for string or object arrays.
++    fn with_first(value: JsValue, capacity: usize) -> Self {
++        if let Some(integer) = value.as_i32() {
++            let mut elements = ThinVec::with_capacity(capacity);
++            elements.push(integer);
++            Self::DenseI32(elements)
++        } else if let Some(number) = value.as_number() {
++            let mut elements = ThinVec::with_capacity(capacity);
++            elements.push(number);
++            Self::DenseF64(elements)
++        } else {
++            let mut elements = ThinVec::with_capacity(capacity);
++            elements.push(value);
++            Self::DenseElement(elements)
++        }
++    }
++
++    #[inline(never)]
++    fn push(&mut self, value: JsValue) {
++        match self {
++            Self::DenseI32(elements) => {
++                if let Some(integer) = value.as_i32() {
++                    if elements.len() == elements.capacity() {
++                        Self::push_dense_overflow(self, value);
++                    } else {
++                        elements.push(integer);
++                    }
++                } else {
++                    Self::widen_dense_i32(self, value);
++                }
++            }
++            Self::DenseF64(elements) => {
++                if let Some(number) = value.as_number() {
++                    if elements.len() == elements.capacity() {
++                        Self::push_dense_overflow(self, value);
++                    } else {
++                        elements.push(number);
++                    }
++                } else {
++                    Self::widen_dense_f64(self, value);
++                }
++            }
++            Self::DenseElement(elements) => {
++                if elements.len() == elements.capacity() {
++                    Self::push_dense_overflow(self, value);
++                } else {
++                    elements.push(value);
++                }
++            }
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn push_dense_overflow(builder: &mut Self, value: JsValue) {
++        match builder {
++            Self::DenseI32(elements) => {
++                let integer = value
++                    .as_i32()
++                    .expect("DenseI32 storage must hold i32 values");
++                elements.push(integer);
++            }
++            Self::DenseF64(elements) => {
++                let number = value
++                    .as_number()
++                    .expect("DenseF64 storage must hold numbers");
++                elements.push(number);
++            }
++            Self::DenseElement(elements) => elements.push(value),
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn widen_dense_i32(builder: &mut Self, value: JsValue) {
++        let Self::DenseI32(elements) = builder else {
++            unreachable!("widen_dense_i32 requires DenseI32 storage");
++        };
++        let widened = if let Some(number) = value.as_number() {
++            let mut converted = ThinVec::with_capacity(elements.len() + 1);
++            converted.extend(elements.iter().copied().map(f64::from));
++            converted.push(number);
++            Self::DenseF64(converted)
++        } else {
++            let mut converted = ThinVec::with_capacity(elements.len() + 1);
++            converted.extend(elements.iter().copied().map(JsValue::from));
++            converted.push(value);
++            Self::DenseElement(converted)
++        };
++        *builder = widened;
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn widen_dense_f64(builder: &mut Self, value: JsValue) {
++        let Self::DenseF64(elements) = builder else {
++            unreachable!("widen_dense_f64 requires DenseF64 storage");
++        };
++        let mut converted = ThinVec::with_capacity(elements.len() + 1);
++        converted.extend(elements.iter().copied().map(JsValue::from));
++        converted.push(value);
++        *builder = Self::DenseElement(converted);
++    }
++
++    #[inline(never)]
++    fn finish(self, length: usize, context: &mut Context) -> JsObject {
++        let indexed_properties = match self {
++            Self::DenseI32(elements) => IndexedProperties::DenseI32(elements),
++            Self::DenseF64(elements) => IndexedProperties::DenseF64(elements),
++            Self::DenseElement(elements) => IndexedProperties::from_dense_js_value(elements),
++        };
++        context
++            .intrinsics()
++            .templates()
++            .array()
++            .create_with_indexed_properties(Array, vec![JsValue::new(length)], indexed_properties)
++    }
++}
++
++/// `serde` seed that builds the `JsValue` for one JSON value.
++struct JsonValueSeed<'a, 'de, 'ctx> {
++    state: &'a mut JsonParseState<'de, 'ctx>,
++}
++
++impl<'de> DeserializeSeed<'de> for JsonValueSeed<'_, 'de, '_> {
++    type Value = JsValue;
++
++    #[inline(never)]
++    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
++    where
++        D: de::Deserializer<'de>,
++    {
++        deserialize_json_value(deserializer, self)
++    }
++}
++
++/// Runs `serde_json`'s value dispatch out of line so its inlined parser and cleanup
++/// blocks stay off the `DeserializeSeed` entry point's frame.
++#[inline(never)]
++fn deserialize_json_value<'de, D>(
++    deserializer: D,
++    seed: JsonValueSeed<'_, 'de, '_>,
++) -> Result<JsValue, D::Error>
++where
++    D: de::Deserializer<'de>,
++{
++    deserializer.deserialize_any(seed)
++}
++
++impl<'de> de::Visitor<'de> for JsonValueSeed<'_, 'de, '_> {
++    type Value = JsValue;
++
++    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        formatter.write_str("any valid JSON value")
++    }
++
++    #[inline(never)]
++    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
++    where
++        E: de::Error,
++    {
++        Ok(JsValue::from(value))
++    }
++
++    #[inline(never)]
++    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
++    where
++        E: de::Error,
++    {
++        Ok(i32::try_from(value)
++            .map_or_else(|_| JsValue::from(value as f64), JsValue::from))
++    }
++
++    #[inline(never)]
++    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
++    where
++        E: de::Error,
++    {
++        Ok(i32::try_from(value)
++            .map_or_else(|_| JsValue::from(value as f64), JsValue::from))
++    }
++
++    /// `serde_json` reports `-0` and every non-integer number here, and `JsValue::from(-0.0)`
++    /// keeps the sign, so `Object.is(JSON.parse("-0"), -0)` stays true.
++    #[inline(never)]
++    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
++    where
++        E: de::Error,
++    {
++        Ok(JsValue::from(value))
++    }
++
++    #[inline(never)]
++    fn visit_unit<E>(self) -> Result<Self::Value, E>
++    where
++        E: de::Error,
++    {
++        Ok(JsValue::null())
++    }
++
++    #[inline(never)]
++    fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E>
++    where
++        E: de::Error,
++    {
++        let state = self.state;
++        Ok(state.intern_string(value).into())
++    }
++
++    #[inline(never)]
++    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
++    where
++        E: de::Error,
++    {
++        let state = self.state;
++        Ok(state.intern_string(value).into())
++    }
++
++    #[inline(never)]
++    fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
++    where
++        E: de::Error,
++    {
++        let state = self.state;
++        Ok(state.intern_string(&value).into())
++    }
++
++    #[inline(never)]
++    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
++    where
++        A: SeqAccess<'de>,
++    {
++        let state = self.state;
++        let capacity = seq.size_hint().unwrap_or(0).min(JSON_PARSE_MAX_PREALLOC);
++        let mut length = 0usize;
++        let elements = match seq.next_element_seed(JsonValueSeed { state: &mut *state })? {
++            Some(first) => {
++                let mut elements = JsonArrayBuilder::with_first(first, capacity.max(4));
++                length = 1;
++                while let Some(element) =
++                    seq.next_element_seed(JsonValueSeed { state: &mut *state })?
++                {
++                    elements.push(element);
++                    length += 1;
++                }
++                elements
++            }
++            None => JsonArrayBuilder::with_capacity(0),
++        };
++        Ok(elements.finish(length, state.context).into())
++    }
++
++    #[inline(never)]
++    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
++    where
++        A: MapAccess<'de>,
++    {
++        let state = self.state;
++        // `JSON.parse` defines own data properties on an ordinary object, so a `"__proto__"`
++        // key stays a plain property instead of reaching the prototype. The realm's shared
++        // ordinary-object template gives parsed objects one reusable shape for the inline cache.
++        let capacity = map
++            .size_hint()
++            .unwrap_or(0)
++            .min(JSON_PARSE_MAX_OBJECT_PREALLOC);
++        let mut next_key = map.next_key_seed(JsonKeySeed { state: &mut *state })?;
++        if next_key.is_none() {
++            let object = state
++                .context
++                .intrinsics()
++                .templates()
++                .ordinary_object()
++                .create(OrdinaryObject, Vec::new());
++            return Ok(object.into());
++        }
++        let mut shape = state
++            .context
++            .intrinsics()
++            .templates()
++            .ordinary_object()
++            .shape()
++            .clone();
++        let mut storage = Vec::with_capacity(capacity.max(4));
++        let mut indexed = Vec::new();
++        while let Some(key) = next_key {
++            let value = map.next_value_seed(JsonValueSeed { state: &mut *state })?;
++            let key = PropertyKey::from(key);
++            if matches!(key, PropertyKey::Index(_)) {
++                indexed.push((key, value));
++            } else if let Some(next) = shape.try_insert_data_transition(&key) {
++                shape = next;
++                storage.push(value);
++            } else {
++                insert_json_string_property_cold(&mut shape, &mut storage, key, value);
++            }
++            next_key = map.next_key_seed(JsonKeySeed { state: &mut *state })?;
++        }
++        let template = ObjectTemplate::new(&shape);
++        let object = template.create(OrdinaryObject, storage);
++        for (key, value) in indexed {
++            insert_json_property_cold(&object, key, value);
++        }
++        Ok(object.into())
++    }
++}
++
++/// `serde` seed that converts one JSON object key into a `JsString`.
++struct JsonKeySeed<'a, 'de, 'ctx> {
++    state: &'a mut JsonParseState<'de, 'ctx>,
++}
++
++impl<'de> DeserializeSeed<'de> for JsonKeySeed<'_, 'de, '_> {
++    type Value = JsString;
++
++    #[inline(never)]
++    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
++    where
++        D: de::Deserializer<'de>,
++    {
++        deserializer.deserialize_str(self)
++    }
++}
++
++/// Returns the cached `JsString` for an unescaped JSON object key, if present.
++#[inline(never)]
++fn cached_json_key(state: &JsonParseState<'_, '_>, value: &str) -> Option<JsString> {
++    state.key_cache.get(value)
++}
++
++/// Stores an unescaped JSON object key in the bounded key cache.
++#[inline(never)]
++fn cache_json_key<'de>(state: &mut JsonParseState<'de, '_>, value: &'de str, key: &JsString) {
++    if state.key_cache.len() < JSON_PARSE_KEY_CACHE_CAPACITY {
++        state.key_cache.insert(value, key.clone_ref());
++    }
++}
++
++/// Returns a shared `JsString` for a key or value, reusing the thread cache when it fits.
++#[inline(never)]
++fn intern_json_string(state: &mut JsonParseState<'_, '_>, value: &str) -> JsString {
++    state.intern_string(value)
++}
++
++impl<'de> de::Visitor<'de> for JsonKeySeed<'_, 'de, '_> {
++    type Value = JsString;
++
++    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        formatter.write_str("a JSON object key")
++    }
++
++    /// `serde_json` borrows the input for keys without escapes, so these keys can be cached
++    /// against the input and reused without allocating again.
++    #[inline(never)]
++    fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E>
++    where
++        E: de::Error,
++    {
++        if let Some(cached) = cached_json_key(self.state, value) {
++            return Ok(cached);
++        }
++        let key = intern_json_string(self.state, value);
++        cache_json_key(self.state, value, &key);
++        Ok(key)
++    }
++
++    /// Escaped keys only borrow `serde_json`'s scratch buffer, which cannot outlive this call;
++    /// they can still reuse a cached string but never enter the cache.
++    #[inline(never)]
++    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
++    where
++        E: de::Error,
++    {
++        if let Some(cached) = cached_json_key(self.state, value) {
++            return Ok(cached);
++        }
++        Ok(intern_json_string(self.state, value))
++    }
++
++    #[inline(never)]
++    fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
++    where
++        E: de::Error,
++    {
++        self.visit_str(&value)
++    }
++}
++
++/// Adds a parsed JSON string-keyed property to the shape and storage built for the object.
++///
++/// A repeated key keeps the position of its first occurrence and takes the last value, which is
++/// what `CreateDataProperty` produces. The shape only holds writable, enumerable, configurable
++/// data properties, so a duplicate overwrites its existing storage slot.
++#[cold]
++#[inline(never)]
++fn insert_json_string_property_cold(
++    shape: &mut SharedShape,
++    storage: &mut Vec<JsValue>,
++    key: PropertyKey,
++    value: JsValue,
++) {
++    let PropertyKey::String(_) = &key else {
++        return;
++    };
++    if let Some(slot) = shape.lookup(&key)
++        && let Some(stored) = storage.get_mut(slot.index as usize)
++    {
++        *stored = value;
++        return;
++    }
++    let attributes =
++        SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
++    *shape = shape.insert_property_transition(TransitionKey {
++        property_key: key,
++        attributes,
++    });
++    storage.push(value);
++}
++
++/// Rare `JSON.parse` object-key arms: index keys, duplicate keys and slow inserts.
++#[cold]
++#[inline(never)]
++fn insert_json_property_cold(object: &JsObject, key: PropertyKey, value: JsValue) {
++    let mut borrowed = object.borrow_mut();
++    let properties = borrowed.properties_mut();
++    match &key {
++        PropertyKey::String(_) => {
++            if let Some(slot) = properties.shape.lookup(&key)
++                && !slot.attributes.is_accessor_descriptor()
++                && let Some(stored) = properties.storage.get_mut(slot.index as usize)
++            {
++                *stored = value;
++                return;
++            }
++        }
++        PropertyKey::Index(index) => {
++            if properties.insert_new_data(&key, &value) {
++                return;
++            }
++            if properties.overwrite_indexed_data_value(index.get(), &value) {
++                return;
++            }
++        }
++        PropertyKey::Symbol(_) => {}
++    }
++    drop(borrowed);
++    insert_json_property_descriptor(object, key, value);
++}
++
++/// Data property descriptor for `JSON.parse` object keys.
++#[cold]
++#[inline(never)]
++fn json_data_property_descriptor(value: JsValue) -> PropertyDescriptor {
++    PropertyDescriptor::builder()
++        .value(value)
++        .writable(true)
++        .enumerable(true)
++        .configurable(true)
++        .build()
++}
++
++/// Fallback descriptor insert for `JSON.parse` object keys.
++#[cold]
++#[inline(never)]
++fn insert_json_property_descriptor(object: &JsObject, key: PropertyKey, value: JsValue) {
++    let descriptor = json_data_property_descriptor(value);
++    let mut borrowed = object.borrow_mut();
++    let _ = borrowed.properties_mut().insert(&key, descriptor);
++}
++
++#[cfg(test)]
++mod json_parse_string_variant_tests {
++    use crate::{Context, JsString, Source, js_string, property::Attribute, string::JsStrVariant};
++
++    fn parse_and_stringify(text: JsString, with_reviver: bool) -> JsString {
++        let mut context = Context::default();
++        context
++            .register_global_property(js_string!("jsonText"), text, Attribute::all())
++            .expect("register jsonText");
++        let source = if with_reviver {
++            "JSON.stringify(JSON.parse(jsonText, (key, value) => value))"
++        } else {
++            "JSON.stringify(JSON.parse(jsonText))"
++        };
++        context
++            .eval(Source::from_bytes(source))
++            .expect("JSON.parse must succeed")
++            .as_string()
++            .expect("JSON.stringify returns a string")
++    }
++
++    #[test]
++    fn json_parse_handles_string_storage_variants() {
++        let ascii = JsString::from(r#"{"a":1}"#);
++        assert!(matches!(
++            ascii.as_str().variant(),
++            JsStrVariant::Latin1(bytes) if bytes.is_ascii()
++        ));
++        let latin1 = JsString::from("{\"a\":\"caf\u{e9}\"}");
++        assert!(matches!(
++            latin1.as_str().variant(),
++            JsStrVariant::Latin1(bytes) if !bytes.is_ascii()
++        ));
++        let utf16 = JsString::from("{\"k\":\"\u{1f600}\"}");
++        assert!(matches!(utf16.as_str().variant(), JsStrVariant::Utf16(_)));
++
++        let cases = [
++            (ascii, r#"{"a":1}"#),
++            (latin1, "{\"a\":\"caf\u{e9}\"}"),
++            (utf16, "{\"k\":\"\u{1f600}\"}"),
++        ];
++        for (text, expected) in cases {
++            let expected = JsString::from(expected);
++            assert_eq!(parse_and_stringify(text.clone(), false), expected);
++            assert_eq!(parse_and_stringify(text, true), expected);
++        }
++    }
++}
++
++#[cfg(test)]
++mod shared_shape_tests {
++    use super::Source;
++    use crate::{Context, JsValue, TestAction, js_string, run_test_actions};
++
++    #[test]
++    fn json_parse_objects_share_the_ordinary_object_shape() {
++        let mut context = Context::default();
++        let pair = context
++            .eval(Source::from_bytes(
++                r#"[JSON.parse('{"a":1,"b":2}'), JSON.parse('{"a":1,"b":2}')]"#,
++            ))
++            .expect("parse two objects");
++        let pair = pair.as_object().expect("pair is an array");
++        let first = pair.get(0, &mut context).expect("first object");
++        let second = pair.get(1, &mut context).expect("second object");
++        let first = first.as_object().expect("first is an object");
++        let second = second.as_object().expect("second is an object");
++        let first_borrowed = first.borrow();
++        let second_borrowed = second.borrow();
++        assert!(first_borrowed.shape().is_shared());
++        assert!(second_borrowed.shape().is_shared());
++        assert_eq!(
++            first_borrowed.shape().to_addr_usize(),
++            second_borrowed.shape().to_addr_usize()
++        );
++    }
++
++    #[test]
++    fn json_parse_shared_shape_preserves_object_semantics() {
++        run_test_actions([
++            TestAction::assert_eq(
++                r#"JSON.stringify(JSON.parse('{"a":1,"b":2,"a":3}'))"#,
++                js_string!(r#"{"a":3,"b":2}"#),
++            ),
++            TestAction::assert_eq(
++                r#"Object.keys(JSON.parse('{"a":1,"b":2,"a":3}')).join(',')"#,
++                js_string!("a,b"),
++            ),
++            TestAction::run(r#"var proto = JSON.parse('{"__proto__":{"polluted":true}}');"#),
++            TestAction::assert("Object.getPrototypeOf(proto) === Object.prototype"),
++            TestAction::assert("Object.prototype.hasOwnProperty.call(proto, '__proto__')"),
++            TestAction::assert_eq("proto.__proto__.polluted", JsValue::from(true)),
++            TestAction::assert_eq("({}).polluted", JsValue::undefined()),
++            TestAction::assert_eq(
++                r#"JSON.stringify(JSON.parse('{"2":"b","0":"a","1":"c"}'))"#,
++                js_string!(r#"{"0":"a","1":"c","2":"b"}"#),
++            ),
++            TestAction::assert_eq(
++                r#"Object.keys(JSON.parse('{"2":"b","0":"a","1":"c"}')).join(',')"#,
++                js_string!("0,1,2"),
++            ),
++            TestAction::assert_eq(
++                r#"JSON.stringify(JSON.parse('{"a":1,"b":2}', (k, v) => typeof v === 'number' ? v * 10 : v))"#,
++                js_string!(r#"{"a":10,"b":20}"#),
++            ),
++        ]);
++    }
++}
++
++#[cfg(test)]
++mod json_escape_fast_path_tests {
++    use super::push_quoted_latin1_into;
++
++    fn hex(val: u8) -> u8 {
++        match val & 0xF {
++            v @ 0..=9 => b'0' + v,
++            v => b'a' + (v - 10),
++        }
++    }
++
++    fn escape_reference(bytes: &[u8]) -> Vec<u8> {
++        let mut out = Vec::new();
++        for &byte in bytes {
++            match byte {
++                0x08 => out.extend_from_slice(br"\b"),
++                0x09 => out.extend_from_slice(br"\t"),
++                0x0A => out.extend_from_slice(br"\n"),
++                0x0C => out.extend_from_slice(br"\f"),
++                0x0D => out.extend_from_slice(br"\r"),
++                b'"' => out.extend_from_slice(br#"\""#),
++                b'\\' => out.extend_from_slice(br"\\"),
++                byte if byte < 0x20 => {
++                    out.extend_from_slice(br"\u00");
++                    out.push(hex(byte >> 4));
++                    out.push(hex(byte & 0xF));
++                }
++                _ => out.push(byte),
++            }
++        }
++        out
++    }
++
++    #[test]
++    fn quoted_latin1_swar_matches_reference() {
++        let specials = [
++            0x00u8, 0x01, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1F, b'"', b'\\',
++        ];
++        for len in 0..40 {
++            let clean = vec![b'a'; len];
++            let mut out = Vec::new();
++            push_quoted_latin1_into(&mut out, &clean);
++            assert_eq!(out, escape_reference(&clean));
++            for &special in &specials {
++                for pos in 0..len {
++                    let mut input = clean.clone();
++                    input[pos] = special;
++                    let mut out = Vec::new();
++                    push_quoted_latin1_into(&mut out, &input);
++                    assert_eq!(
++                        out,
++                        escape_reference(&input),
++                        "len={len} pos={pos} byte={special:#x}"
++                    );
++                }
++            }
++        }
++        let mut mixed: Vec<u8> = (0u8..=255).collect();
++        let doubled = mixed.clone();
++        mixed.extend_from_slice(&doubled);
++        let mut out = Vec::new();
++        push_quoted_latin1_into(&mut out, &mixed);
++        assert_eq!(out, escape_reference(&mixed));
++    }
++}
++
++#[cfg(test)]
++mod json_stringify_cache_tests {
++    use crate::{TestAction, js_string, run_test_actions};
++
++    #[test]
++    fn json_stringify_reuses_output_buffer_across_calls() {
++        run_test_actions([
++            TestAction::assert_eq(
++                r#"JSON.stringify({a: 1, b: "x"})"#,
++                js_string!(r#"{"a":1,"b":"x"}"#),
++            ),
++            TestAction::assert_eq(
++                r#"JSON.stringify({a: 1, b: "😀"})"#,
++                js_string!(r#"{"a":1,"b":"😀"}"#),
++            ),
++            TestAction::assert_eq(
++                r#"JSON.stringify({a: 1, b: "x"})"#,
++                js_string!(r#"{"a":1,"b":"x"}"#),
++            ),
++            TestAction::assert_eq(
++                r#"JSON.stringify([1, 2.5, "a", null, true, -0])"#,
++                js_string!(r#"[1,2.5,"a",null,true,0]"#),
++            ),
++        ]);
++    }
++
++    #[test]
++    fn json_stringify_to_json_fast_check_preserves_hooks() {
++        run_test_actions([
++            TestAction::assert_eq(
++                r#"JSON.stringify({a: {b: 1}, c: [2]})"#,
++                js_string!(r#"{"a":{"b":1},"c":[2]}"#),
++            ),
++            TestAction::run("Object.prototype.toJSON = function(key) { return 'p:' + key; };"),
++            TestAction::assert_eq(
++                r#"JSON.stringify({a: {b: 1}})"#,
++                js_string!(r#""p:""#),
++            ),
++            TestAction::assert_eq(
++                r#"JSON.stringify([1, {x: 2}])"#,
++                js_string!(r#""p:""#),
++            ),
++            TestAction::run("delete Object.prototype.toJSON;"),
++            TestAction::run("var obj = {a: 1}; Object.setPrototypeOf(obj, {toJSON() { return 2; }});"),
++            TestAction::assert_eq("JSON.stringify(obj)", js_string!("2")),
++        ]);
++    }
++
++    #[test]
++    fn json_parse_reuses_short_strings_and_keeps_key_order() {
++        run_test_actions([
++            TestAction::assert_eq(
++                r#"JSON.stringify(JSON.parse('{"kind":"click","tags":["a0","b1"]}'))"#,
++                js_string!(r#"{"kind":"click","tags":["a0","b1"]}"#),
++            ),
++            TestAction::assert_eq(
++                r#"JSON.stringify(JSON.parse('{"kind":"click","tags":["a0","b1"]}'))"#,
++                js_string!(r#"{"kind":"click","tags":["a0","b1"]}"#),
++            ),
++            TestAction::assert_eq(
++                r#"JSON.stringify(JSON.parse('{"a":1,"2":2,"0":3,"2":4}'))"#,
++                js_string!(r#"{"0":3,"2":4,"a":1}"#),
++            ),
++            TestAction::run(r#"var obj = JSON.parse('{"__proto__":{"x":1},"a":2}');"#),
++            TestAction::assert("Object.getPrototypeOf(obj) === Object.prototype"),
++            TestAction::assert("Object.prototype.hasOwnProperty.call(obj, '__proto__')"),
++            TestAction::assert_eq("obj.a", crate::JsValue::from(2)),
++        ]);
++    }
++}
++
+ /// Marker struct for the `[[IsRawJSON]]` internal slot.
+ #[derive(Debug, Trace, Finalize, JsData)]
+ pub(crate) struct RawJson;
+@@ -74,7 +1021,7 @@ enum JsonNode {
+ /// extracting source text from `LinearSpan` information tracked by the parser.
+ /// Uses a stack to build the tree bottom-up during depth-first traversal.
+ struct JsonSourceVisitor<'a> {
+-    source_text: &'a boa_ast::SourceText,
++    source_text: &'a SourceText,
+     interner: &'a boa_interner::Interner,
+     /// Stack used to build the tree bottom-up. Leaf nodes (literals) are pushed
+     /// first, then parent nodes (arrays/objects) pop their children and push themselves.
+@@ -83,7 +1030,7 @@ struct JsonSourceVisitor<'a> {
+
+ impl<'a> JsonSourceVisitor<'a> {
+     /// Creates a new `JsonSourceVisitor`.
+-    fn new(source_text: &'a boa_ast::SourceText, interner: &'a boa_interner::Interner) -> Self {
++    fn new(source_text: &'a SourceText, interner: &'a boa_interner::Interner) -> Self {
+         Self {
+             source_text,
+             interner,
+@@ -236,101 +1183,118 @@ impl Json {
+     /// [spec]: https://tc39.es/ecma262/#sec-json.parse
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/parse
+     pub(crate) fn parse(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++        Self::parse_json(args, context)
++    }
++
++    /// `JSON.parse` dispatch: converts the argument and routes to the fast or reviver path.
++    #[inline(never)]
++    fn parse_json(args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+         // 1. Let jsonString be ? ToString(text).
+-        let json_string = args
+-            .first()
+-            .cloned()
+-            .unwrap_or_default()
+-            .to_string(context)?
+-            .to_std_string()
+-            .map_err(|e| JsNativeError::syntax().with_message(e.to_string()))?;
++        let json_string = Self::parse_json_string_arg(args, context)?;
++
++        // Check if a reviver is provided, to determine if we need source text tracking
++        let has_reviver = args.get_or_undefined(1).is_callable();
+
+         // 2. Parse ! StringToCodePoints(jsonString) as a JSON text as specified in ECMA-404.
+         //    Throw a SyntaxError exception if it is not a valid JSON text as defined in that specification.
+-        if let Err(e) = serde_json::from_str::<serde_json::Value>(&json_string) {
+-            return Err(JsNativeError::syntax().with_message(e.to_string()).into());
++        //
++        // Without a reviver the value is built directly from `serde_json`'s event stream, which
++        // validates and constructs in one pass. A reviver needs the source text of each primitive
++        // for its `context.source`, so that path keeps the parser and bytecode round trip below.
++        if let JsStrVariant::Latin1(bytes) = json_string.as_str().variant()
++            && bytes.is_ascii()
++        {
++            // ASCII Latin-1 is valid UTF-8, so the JSON text can be borrowed without copying.
++            let json_text =
++                std::str::from_utf8(bytes).expect("ASCII Latin-1 bytes are valid UTF-8");
++            if has_reviver {
++                return Self::parse_with_reviver(args, json_text, context);
++            }
++            return Self::parse_without_reviver(json_text, context);
+         }
++        Self::parse_json_owned_string(args, &json_string, has_reviver, context)
++    }
+
+-        // Check if a reviver is provided, to determine if we need source text tracking
+-        let has_reviver = args.get_or_undefined(1).is_callable();
++    /// Fallback for non-ASCII Latin-1 and UTF-16 `JSON.parse` inputs that need an owned string.
++    #[cold]
++    #[inline(never)]
++    fn parse_json_owned_string(
++        args: &[JsValue],
++        json_string: &JsString,
++        has_reviver: bool,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        let owned = json_string
++            .to_std_string()
++            .map_err(Self::json_string_error)?;
++        if has_reviver {
++            Self::parse_with_reviver(args, &owned, context)
++        } else {
++            Self::parse_without_reviver(&owned, context)
++        }
++    }
+
+-        // 3. Let scriptString be the string-concatenation of "(", jsonString, and ");".
+-        let script_string = format!("({json_string});");
++    /// `ToString(text)` for the first argument of `JSON.parse`.
++    #[inline(never)]
++    fn parse_json_string_arg(args: &[JsValue], context: &mut Context) -> JsResult<JsString> {
++        args.first().cloned().unwrap_or_default().to_string(context)
++    }
+
+-        // 4-10. Parse and evaluate the script
+-        let source = Source::from_bytes(&script_string);
+-        let mut parser = Parser::new(source);
+-        parser.set_json_parse();
++    /// Builds the `SyntaxError` for invalid JSON text.
++    #[cold]
++    #[inline(never)]
++    fn json_syntax_error(error: serde_json::Error) -> JsError {
++        JsNativeError::syntax().with_message(error.to_string()).into()
++    }
+
+-        // Use parse_script_with_source to get SourceText for span-based source extraction
+-        let (script, source_text) =
+-            parser.parse_script_with_source(&Scope::new_global(), context.interner_mut())?;
++    /// Validates JSON text before the reviver path parses it as a script.
++    #[cold]
++    #[inline(never)]
++    fn validate_json_syntax(json_string: &str) -> JsResult<()> {
++        serde_json::from_str::<serde_json::Value>(json_string)
++            .map_err(Self::json_syntax_error)?;
++        Ok(())
++    }
+
+-        // Build the source tree from the AST if a reviver is present.
+-        // This walks the parsed AST and extracts source text from LinearSpan information,
+-        // avoiding the need to re-parse the JSON string separately.
+-        let source_tree = if has_reviver {
+-            let expr = script.statements().statements().first().and_then(|item| {
+-                if let boa_ast::StatementListItem::Statement(stmt) = item
+-                    && let boa_ast::Statement::Expression(expr) = stmt.as_ref()
+-                {
+-                    return Some(expr);
+-                }
+-                None
+-            });
+-            expr.and_then(|e| {
+-                use boa_ast::visitor::Visitor;
+-                let mut visitor = JsonSourceVisitor::new(&source_text, context.interner());
+-                let _ = visitor.visit_expression(e);
+-                visitor.finish()
+-            })
+-        } else {
+-            None
+-        };
+-
+-        let code_block = {
+-            let in_with = context.vm.frame().environments.has_object_environment();
+-            let spanned_source_text = SpannedSourceText::new_source_only(
+-                crate::spanned_source_text::SourceText::new_transient(source_text),
+-            );
+-            let mut compiler = ByteCompiler::new(
+-                js_string!("<json>"),
+-                script.strict(),
+-                true,
+-                context.realm().scope().clone(),
+-                context.realm().scope().clone(),
+-                false,
+-                false,
+-                context.interner_mut(),
+-                in_with,
+-                spanned_source_text,
+-                SourcePath::Json,
+-            );
+-            compiler.compile_statement_list(script.statements(), true, false);
+-            Gc::new(compiler.finish())
+-        };
+-
+-        let realm = context.realm().clone();
++    /// Builds the `SyntaxError` for a `JsString` that cannot become a `String`.
++    #[cold]
++    #[inline(never)]
++    fn json_string_error(error: std::string::FromUtf16Error) -> JsError {
++        JsNativeError::syntax().with_message(error.to_string()).into()
++    }
+
+-        let env_fp = context.vm.frame().environments.len() as u32;
+-        context.vm.push_frame_with_stack(
+-            CallFrame::new(
+-                code_block,
+-                None,
+-                context.vm.frame().environments.clone(),
+-                realm,
+-            )
+-            .with_env_fp(env_fp)
+-            .with_flags(CallFrameFlags::EXIT_EARLY),
+-            JsValue::undefined(),
+-            JsValue::null(),
+-        );
++    /// `JSON.parse` without a reviver: validates and builds the value in one `serde_json` pass.
++    #[inline(never)]
++    fn parse_without_reviver(json_string: &str, context: &mut Context) -> JsResult<JsValue> {
++        let mut state = JsonParseState::new_boxed(context);
++        let mut deserializer = serde_json::Deserializer::from_str(json_string);
++        let value = JsonValueSeed {
++            state: &mut *state,
++        }
++            .deserialize(&mut deserializer)
++            .map_err(Self::json_syntax_error)?;
++        // `end` rejects trailing tokens exactly like `serde_json::from_str`.
++        deserializer
++            .end()
++            .map_err(Self::json_syntax_error)?;
++        Ok(value)
++    }
+
+-        context.realm().resize_global_env();
+-        let record = context.run();
+-        context.vm.pop_frame();
++    /// `JSON.parse` with a reviver: parses the source, evaluates the wrapped JSON text and
++    /// walks the result with the reviver. Cold because it needs the parser, bytecode compiler
++    /// and source text spans.
++    #[cold]
++    #[inline(never)]
++    fn parse_with_reviver(
++        args: &[JsValue],
++        json_string: &str,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        Self::validate_json_syntax(json_string)?;
+
+-        let unfiltered = record.consume()?;
++        // 3. Let scriptString be the string-concatenation of "(", jsonString, and ");".
++        // 4-10. Parse and evaluate the script
++        let (unfiltered, source_tree) = Self::eval_json_reviver_script(json_string, context)?;
+
+         // 11. If IsCallable(reviver) is true, then
+         if let Some(obj) = args.get_or_undefined(1).as_callable() {
+@@ -357,6 +1321,161 @@ impl Json {
+         }
+     }
+
++    /// Parses and evaluates the parenthesized JSON script for the reviver path, returning the
++    /// evaluated value and the source tree of primitive texts.
++    #[cold]
++    #[inline(never)]
++    fn eval_json_reviver_script(
++        json_string: &str,
++        context: &mut Context,
++    ) -> JsResult<(JsValue, Option<JsonNode>)> {
++        let (script, source_text) = Self::parse_json_reviver_script(json_string, context)?;
++        let source_tree = Self::json_reviver_source_tree(&script, &source_text, context);
++        let code_block = Self::compile_json_reviver_script(&script, source_text, context);
++        let unfiltered = Self::run_json_reviver_code(code_block, context)?;
++        Ok((unfiltered, source_tree))
++    }
++
++    /// Parses the parenthesized JSON script and keeps its source text for span extraction.
++    #[cold]
++    #[inline(never)]
++    fn parse_json_reviver_script(
++        json_string: &str,
++        context: &mut Context,
++    ) -> JsResult<(Script, SourceText)> {
++        let script_string = format!("({json_string});");
++        Self::parse_json_reviver_source(Source::from_bytes(&script_string), context)
++    }
++
++    /// Runs the parser out of line so its 760-byte state stays off the caller's frame.
++    #[cold]
++    #[inline(never)]
++    fn parse_json_reviver_source(
++        source: Source<'static, UTF8SliceInput<'_>>,
++        context: &mut Context,
++    ) -> JsResult<(Script, SourceText)> {
++        let mut parser = Parser::new(source);
++        parser.set_json_parse();
++
++        // Use parse_script_with_source to get SourceText for span-based source extraction
++        let (script, source_text) =
++            parser.parse_script_with_source(&Scope::new_global(), context.interner_mut())?;
++        Ok((script, source_text))
++    }
++
++    /// Walks the parsed AST and extracts the source text of primitive JSON nodes.
++    #[cold]
++    #[inline(never)]
++    fn json_reviver_source_tree(
++        script: &Script,
++        source_text: &SourceText,
++        context: &mut Context,
++    ) -> Option<JsonNode> {
++        let expr = script.statements().statements().first().and_then(|item| {
++            if let boa_ast::StatementListItem::Statement(stmt) = item
++                && let boa_ast::Statement::Expression(expr) = stmt.as_ref()
++            {
++                return Some(expr);
++            }
++            None
++        });
++        expr.and_then(|e| {
++            use boa_ast::visitor::Visitor;
++            let mut visitor = JsonSourceVisitor::new(source_text, context.interner());
++            let _ = visitor.visit_expression(e);
++            visitor.finish()
++        })
++    }
++
++    /// Compiles the parsed JSON reviver script to a code block.
++    #[cold]
++    #[inline(never)]
++    fn compile_json_reviver_script(
++        script: &Script,
++        source_text: SourceText,
++        context: &mut Context,
++    ) -> Gc<CodeBlock> {
++        Self::compile_json_reviver_code(script, source_text, context)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn new_boxed_json_reviver_compiler<'ctx>(
++        script: &Script,
++        source_text: SourceText,
++        in_with: bool,
++        context: &'ctx mut Context,
++    ) -> Box<ByteCompiler<'ctx>> {
++        let spanned_source_text = SpannedSourceText::new_source_only(
++            crate::spanned_source_text::SourceText::new_transient(source_text),
++        );
++        Box::new(ByteCompiler::new(
++            js_string!("<json>"),
++            script.strict(),
++            true,
++            context.realm().scope().clone(),
++            context.realm().scope().clone(),
++            false,
++            false,
++            context.interner_mut(),
++            in_with,
++            spanned_source_text,
++            SourcePath::Json,
++        ))
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn finish_boxed_json_reviver_compiler(compiler: Box<ByteCompiler<'_>>) -> Gc<CodeBlock> {
++        Gc::new((*compiler).finish())
++    }
++
++    /// Builds and finishes the bytecode compiler out of line so its state stays off the
++    /// caller's frame.
++    #[cold]
++    #[inline(never)]
++    fn compile_json_reviver_code(
++        script: &Script,
++        source_text: SourceText,
++        context: &mut Context,
++    ) -> Gc<CodeBlock> {
++        let in_with = context.vm.frame().environments.has_object_environment();
++        let mut compiler =
++            Self::new_boxed_json_reviver_compiler(script, source_text, in_with, context);
++        compiler.compile_statement_list(script.statements(), true, false);
++        Self::finish_boxed_json_reviver_compiler(compiler)
++    }
++
++    /// Runs the compiled JSON reviver script in its own VM frame.
++    #[cold]
++    #[inline(never)]
++    fn run_json_reviver_code(
++        code_block: Gc<CodeBlock>,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        let realm = context.realm().clone();
++
++        let env_fp = context.vm.frame().environments.len() as u32;
++        context.vm.push_frame_with_stack(
++            CallFrame::new(
++                code_block,
++                None,
++                context.vm.frame().environments.clone(),
++                realm,
++            )
++            .with_env_fp(env_fp)
++            .with_flags(CallFrameFlags::EXIT_EARLY),
++            JsValue::undefined(),
++            JsValue::null(),
++        );
++
++        context.realm().resize_global_env();
++        let record = context.run();
++        context.vm.pop_frame();
++
++        record.consume()
++    }
++
+     /// `25.5.1.1 InternalizeJSONProperty ( holder, name, reviver )`
+     ///
+     /// More information:
+@@ -371,94 +1490,150 @@ impl Json {
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+         // 1. Let val be ? Get(holder, name).
+-        let val = holder.get(name.clone(), context)?;
++        let val = Self::internalize_get_property(holder, &name, context)?;
+
+         // 2. If Type(val) is Object, then
+         if let Some(obj) = val.as_object() {
+             // a. Let isArray be ? IsArray(val).
+             // b. If isArray is true, then
+             if obj.is_array_abstract()? {
+-                // i. Let I be 0.
+-                // ii. Let len be ? LengthOfArrayLike(val).
+-                // iii. Repeat, while I < len,
+-                let len = obj.length_of_array_like(context)? as i64;
+-                let children = match source_node {
+-                    Some(JsonNode::Array(children)) => Some(children),
+-                    _ => None,
+-                };
+-                for i in 0..len {
+-                    let child_node = children.and_then(|c| c.get(i as usize));
+-                    // 1. Let prop be ! ToString(𝔽(I)).
+-                    // 2. Let newElement be ? InternalizeJSONProperty(val, prop, reviver).
+-                    let new_element = Self::internalize_json_property(
+-                        &obj,
+-                        i.into(),
+-                        reviver,
+-                        child_node,
+-                        context,
+-                    )?;
+-
+-                    // 3. If newElement is undefined, then
+-                    if new_element.is_undefined() {
+-                        // a. Perform ? val.[[Delete]](prop).
+-                        obj.__delete__(
+-                            &i.into(),
+-                            &mut InternalMethodPropertyContext::new(context),
+-                        )?;
+-                    }
+-                    // 4. Else,
+-                    else {
+-                        // a. Perform ? CreateDataProperty(val, prop, newElement).
+-                        obj.create_data_property(i, new_element, context)?;
+-                    }
+-                }
++                Self::internalize_json_array_property(&obj, source_node, reviver, context)?;
+             }
+             // c. Else,
+             else {
+-                // i. Let keys be ? EnumerableOwnPropertyNames(val, key).
+-                let keys = obj.enumerable_own_property_names(PropertyNameKind::Key, context)?;
+-                let entries = match source_node {
+-                    Some(JsonNode::Object(entries)) => Some(entries),
+-                    _ => None,
+-                };
+-
+-                // ii. For each String P of keys, do
+-                for p in keys {
+-                    // This is safe, because EnumerableOwnPropertyNames with 'key' type only returns strings.
+-                    let p = p
+-                        .as_string()
+-                        .js_expect("EnumerableOwnPropertyNames only returns strings")?;
+-
+-                    let p_std = p.to_std_string_escaped();
+-                    let child_node =
+-                        entries.and_then(|e| e.iter().rfind(|(k, _)| k == &p_std).map(|(_, v)| v));
+-
+-                    // 1. Let newElement be ? InternalizeJSONProperty(val, P, reviver).
+-                    let new_element = Self::internalize_json_property(
+-                        &obj,
+-                        p.clone(),
+-                        reviver,
+-                        child_node,
+-                        context,
+-                    )?;
+-
+-                    // 2. If newElement is undefined, then
+-                    if new_element.is_undefined() {
+-                        // a. Perform ? val.[[Delete]](P).
+-                        obj.__delete__(
+-                            &p.into(),
+-                            &mut InternalMethodPropertyContext::new(context),
+-                        )?;
+-                    }
+-                    // 3. Else,
+-                    else {
+-                        // a. Perform ? CreateDataProperty(val, P, newElement).
+-                        obj.create_data_property(p, new_element, context)?;
+-                    }
+-                }
++                Self::internalize_json_object_property(&obj, source_node, reviver, context)?;
+             }
+         }
+
++        let ctx_obj = Self::internalize_reviver_context(source_node, &val, context)?;
++
++        // 3. Return ? Call(reviver, holder, « name, val, context »).
++        Self::internalize_call_reviver(reviver, holder, name, val, ctx_obj, context)
++    }
++
++    /// Reads `holder[name]` for `InternalizeJSONProperty`.
++    #[inline(never)]
++    fn internalize_get_property(
++        holder: &JsObject,
++        name: &JsString,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        holder.get(name.clone(), context)
++    }
++
++    /// Calls the reviver with `holder` as `this` and `(name, val, context)` as arguments.
++    #[inline(never)]
++    fn internalize_call_reviver(
++        reviver: &JsObject,
++        holder: &JsObject,
++        name: JsString,
++        val: JsValue,
++        ctx_obj: JsObject,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        reviver.call(
++            &holder.clone().into(),
++            &[name.into(), val, ctx_obj.into()],
++            context,
++        )
++    }
++
++    /// Array loop of `InternalizeJSONProperty`: walks indices and replaces or deletes elements.
++    #[inline(never)]
++    fn internalize_json_array_property(
++        obj: &JsObject,
++        source_node: Option<&JsonNode>,
++        reviver: &JsObject,
++        context: &mut Context,
++    ) -> JsResult<()> {
++        // i. Let I be 0.
++        // ii. Let len be ? LengthOfArrayLike(val).
++        // iii. Repeat, while I < len,
++        let len = obj.length_of_array_like(context)? as i64;
++        let children = match source_node {
++            Some(JsonNode::Array(children)) => Some(children),
++            _ => None,
++        };
++        for i in 0..len {
++            let child_node = children.and_then(|c| c.get(i as usize));
++            // 1. Let prop be ! ToString(𝔽(I)).
++            // 2. Let newElement be ? InternalizeJSONProperty(val, prop, reviver).
++            let new_element = Self::internalize_json_property(
++                obj,
++                i.into(),
++                reviver,
++                child_node,
++                context,
++            )?;
++            Self::internalize_store_property(obj, i.into(), new_element, context)?;
++        }
++        Ok(())
++    }
++
++    /// Object loop of `InternalizeJSONProperty`: walks enumerable own keys.
++    #[inline(never)]
++    fn internalize_json_object_property(
++        obj: &JsObject,
++        source_node: Option<&JsonNode>,
++        reviver: &JsObject,
++        context: &mut Context,
++    ) -> JsResult<()> {
++        // i. Let keys be ? EnumerableOwnPropertyNames(val, key).
++        let keys = obj.enumerable_own_property_names(PropertyNameKind::Key, context)?;
++        let entries = match source_node {
++            Some(JsonNode::Object(entries)) => Some(entries),
++            _ => None,
++        };
++
++        // ii. For each String P of keys, do
++        for p in keys {
++            // This is safe, because EnumerableOwnPropertyNames with 'key' type only returns strings.
++            let p = p
++                .as_string()
++                .js_expect("EnumerableOwnPropertyNames only returns strings")?;
++
++            let p_std = p.to_std_string_escaped();
++            let child_node =
++                entries.and_then(|e| e.iter().rfind(|(k, _)| k == &p_std).map(|(_, v)| v));
++
++            // 1. Let newElement be ? InternalizeJSONProperty(val, P, reviver).
++            let new_element = Self::internalize_json_property(
++                obj,
++                p.clone(),
++                reviver,
++                child_node,
++                context,
++            )?;
++            Self::internalize_store_property(obj, p.into(), new_element, context)?;
++        }
++        Ok(())
++    }
++
++    /// Applies the reviver result to `obj`: delete on `undefined`, otherwise define the property.
++    #[inline(never)]
++    fn internalize_store_property(
++        obj: &JsObject,
++        key: PropertyKey,
++        new_element: JsValue,
++        context: &mut Context,
++    ) -> JsResult<()> {
++        if new_element.is_undefined() {
++            // a. Perform ? val.[[Delete]](prop).
++            obj.__delete__(&key, &mut InternalMethodPropertyContext::new(context))?;
++        } else {
++            // a. Perform ? CreateDataProperty(val, prop, newElement).
++            obj.create_data_property(key, new_element, context)?;
++        }
++        Ok(())
++    }
++
++    /// Builds the `{ source }` context object for a reviver call when the value still matches.
++    #[inline(never)]
++    fn internalize_reviver_context(
++        source_node: Option<&JsonNode>,
++        val: &JsValue,
++        context: &mut Context,
++    ) -> JsResult<JsObject> {
+         // Build the context object for the reviver call.
+         // For primitive JSON values: context = { source: "<original text>" }
+         // For objects/arrays or modified values: context = {} (no source property)
+@@ -501,13 +1676,7 @@ impl Json {
+                 )?;
+             }
+         }
+-
+-        // 3. Return ? Call(reviver, holder, « name, val, context »).
+-        reviver.call(
+-            &holder.clone().into(),
+-            &[name.into(), val, ctx_obj.into()],
+-            context,
+-        )
++        Ok(ctx_obj)
+     }
+
+     /// `JSON.rawJSON ( text )`
+@@ -553,18 +1722,7 @@ impl Json {
+         // 3. Parse StringToCodePoints(jsonString) as a JSON text as specified in ECMA-404.
+         //    Throw a SyntaxError exception if it is not a valid JSON text as defined in that
+         //    specification, or if its outermost value is an object or array.
+-        let parsed: serde_json::Value = serde_json::from_str(&std_string)
+-            .map_err(|e| JsNativeError::syntax().with_message(e.to_string()))?;
+-
+-        // Must not be an object or array
+-        match parsed {
+-            serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+-                return Err(JsNativeError::syntax()
+-                    .with_message("JSON.rawJSON text must not be an object or array")
+-                    .into());
+-            }
+-            _ => {}
+-        }
++        Self::validate_raw_json_text(&std_string)?;
+
+         // 3. Let internalSlotsList be « [[IsRawJSON]] ».
+         // 4. Let obj be OrdinaryObjectCreate(null, internalSlotsList).
+@@ -582,6 +1740,22 @@ impl Json {
+         Ok(obj.into())
+     }
+
++    /// Validates the JSON text of `JSON.rawJSON`, which must be a primitive value.
++    #[cold]
++    #[inline(never)]
++    fn validate_raw_json_text(std_string: &str) -> JsResult<()> {
++        let parsed: serde_json::Value =
++            serde_json::from_str(std_string).map_err(Self::json_syntax_error)?;
++        match parsed {
++            serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
++                Err(JsNativeError::syntax()
++                    .with_message("JSON.rawJSON text must not be an object or array")
++                    .into())
++            }
++            _ => Ok(()),
++        }
++    }
++
+     /// `JSON.isRawJSON ( O )`
+     ///
+     /// Checks if the given value is a raw JSON object.
+@@ -624,90 +1798,88 @@ impl Json {
+         args: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+-        // 1. Let indent be the empty String.
+-        let indent = js_string!();
+-
+-        // 2. Let PropertyList and ReplacerFunction be undefined.
+-        let mut property_list = None;
+-        let mut replacer_function = None;
++        Self::stringify_json(args, context)
++    }
+
++    /// `JSON.stringify` dispatch: resolves the replacer and gap before serializing the value.
++    #[inline(never)]
++    fn stringify_json(args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+         let replacer = args.get_or_undefined(1);
++        let (replacer_function, property_list) = if replacer.as_object().is_some() {
++            Self::parse_json_replacer(replacer, context)?
++        } else {
++            (None, None)
++        };
+
+-        // 4. If Type(replacer) is Object, then
+-        if let Some(replacer_obj) = replacer.as_object() {
+-            // a. If IsCallable(replacer) is true, then
+-            if replacer_obj.is_callable() {
+-                // i. Set ReplacerFunction to replacer.
+-                replacer_function = Some(replacer_obj.clone());
+-            // b. Else,
+-            } else {
+-                // i. Let isArray be ? IsArray(replacer).
+-                // ii. If isArray is true, then
+-                if replacer_obj.is_array_abstract()? {
+-                    // 1. Set PropertyList to a new empty List.
+-                    let mut property_set = indexmap::IndexSet::new();
+-
+-                    // 2. Let len be ? LengthOfArrayLike(replacer).
+-                    let len = replacer_obj.length_of_array_like(context)?;
+-
+-                    // 3. Let k be 0.
+-                    let mut k = 0;
+-
+-                    // 4. Repeat, while k < len,
+-                    while k < len {
+-                        // a. Let prop be ! ToString(𝔽(k)).
+-                        // b. Let v be ? Get(replacer, prop).
+-                        let v = replacer_obj.get(k, context)?;
+-
+-                        // c. Let item be undefined.
+-                        // d. If Type(v) is String, set item to v.
+-                        // e. Else if Type(v) is Number, set item to ! ToString(v).
+-                        // f. Else if Type(v) is Object, then
+-                        // g. If item is not undefined and item is not currently an element of PropertyList, then
+-                        // i. Append item to the end of PropertyList.
+-                        if let Some(s) = v.as_string() {
+-                            property_set.insert(s);
+-                        } else if v.is_number() {
+-                            property_set.insert(
+-                                v.to_string(context)
+-                                    .js_expect("ToString cannot fail on number value")?,
+-                            );
+-                        } else if let Some(obj) = v.as_object()
+-                            && (obj.is::<JsString>() || obj.is::<f64>())
+-                        {
+-                            // i. If v has a [[StringData]] or [[NumberData]] internal slot, set item to ? ToString(v).
+-                            property_set.insert(v.to_string(context)?);
+-                        }
++        let space = args.get_or_undefined(2);
++        let gap = if space.is_undefined() {
++            js_string!()
++        } else {
++            Self::parse_json_gap(space, context)?
++        };
+
+-                        // h. Set k to k + 1.
+-                        k += 1;
+-                    }
+-                    property_list = Some(property_set.into_iter().collect());
+-                }
+-            }
++        Self::stringify_with_state(
++            args.get_or_undefined(0),
++            replacer_function,
++            property_list,
++            gap,
++            context,
++        )
++    }
++
++    /// Resolves `replacer` (step 4 of `JSON.stringify`): a callable becomes the replacer
++    /// function, an array becomes the property list, and anything else is ignored.
++    #[cold]
++    #[inline(never)]
++    fn parse_json_replacer(
++        replacer: &JsValue,
++        context: &mut Context,
++    ) -> JsResult<(Option<JsObject>, Option<Vec<JsString>>)> {
++        let Some(replacer_obj) = replacer.as_object() else {
++            return Ok((None, None));
++        };
++        if replacer_obj.is_callable() {
++            return Ok((Some(replacer_obj.clone()), None));
++        }
++        if !replacer_obj.is_array_abstract()? {
++            return Ok((None, None));
+         }
+
+-        let mut space = args.get_or_undefined(2).clone();
++        let mut property_set = Box::new(indexmap::IndexSet::new());
++        let len = replacer_obj.length_of_array_like(context)?;
++        let mut k = 0;
++        while k < len {
++            let v = replacer_obj.get(k, context)?;
++            if let Some(s) = v.as_string() {
++                property_set.insert(s);
++            } else if v.is_number() {
++                property_set.insert(
++                    v.to_string(context)
++                        .js_expect("ToString cannot fail on number value")?,
++                );
++            } else if let Some(obj) = v.as_object()
++                && (obj.is::<JsString>() || obj.is::<f64>())
++            {
++                property_set.insert(v.to_string(context)?);
++            }
++            k += 1;
++        }
++        Ok((None, Some(property_set.into_iter().collect())))
++    }
+
+-        // 5. If Type(space) is Object, then
++    /// Resolves `space` into `gap` (steps 5-8 of `JSON.stringify`).
++    #[inline(never)]
++    fn parse_json_gap(space: &JsValue, context: &mut Context) -> JsResult<JsString> {
++        let mut space = space.clone();
+         if let Some(space_obj) = space.as_object() {
+-            // a. If space has a [[NumberData]] internal slot, then
+             if space_obj.is::<f64>() {
+-                // i. Set space to ? ToNumber(space).
+                 space = space.to_number(context)?.into();
+-            }
+-            // b. Else if space has a [[StringData]] internal slot, then
+-            else if space_obj.is::<JsString>() {
+-                // i. Set space to ? ToString(space).
++            } else if space_obj.is::<JsString>() {
+                 space = space.to_string(context)?.into();
+             }
+         }
+
+-        // 6. If Type(space) is Number, then
+         let gap = if space.is_number() {
+-            // a. Let spaceMV be ! ToIntegerOrInfinity(space).
+-            // b. Set spaceMV to min(10, spaceMV).
+-            // c. If spaceMV < 1, let gap be the empty String; otherwise let gap be the String value containing spaceMV occurrences of the code unit 0x0020 (SPACE).
+             match space
+                 .to_integer_or_infinity(context)
+                 .js_expect("ToIntegerOrInfinity cannot fail on number")?
+@@ -724,72 +1896,148 @@ impl Json {
+                     s.into()
+                 }
+             }
+-        // 7. Else if Type(space) is String, then
+         } else if let Some(s) = space.as_string() {
+-            // a. If the length of space is 10 or less, let gap be space; otherwise let gap be the substring of space from 0 to 10.
+             s.get(..10).unwrap_or(s)
+-        // 8. Else,
+         } else {
+-            // a. Let gap be the empty String.
+             js_string!()
+         };
++        Ok(gap)
++    }
+
+-        // 9. Let wrapper be ! OrdinaryObjectCreate(%Object.prototype%).
+-        let wrapper = JsObject::with_object_proto(context.intrinsics());
+-
+-        // 10. Perform ! CreateDataPropertyOrThrow(wrapper, the empty String, value).
+-        wrapper
+-            .create_data_property_or_throw(js_string!(), args.get_or_undefined(0).clone(), context)
+-            .js_expect("CreateDataPropertyOrThrow should never fail here")?;
++    /// Runs `SerializeJSONProperty` on the wrapper object with the resolved state.
++    #[inline(never)]
++    fn stringify_with_state(
++        value: &JsValue,
++        replacer_function: Option<JsObject>,
++        property_list: Option<Vec<JsString>>,
++        gap: JsString,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        // 1. Let indent be the empty String.
++        let indent = js_string!();
+
+         // 11. Let state be the Record { [[ReplacerFunction]]: ReplacerFunction, [[Stack]]: stack, [[Indent]]: indent, [[Gap]]: gap, [[PropertyList]]: PropertyList }.
+-        let mut state = StateRecord {
++        let mut state = Box::new(StateRecord {
+             replacer_function,
+-            stack_set: FxHashSet::default(),
++            stack_set: JsonStack::new(),
+             indent,
+             gap,
+             property_list,
+-        };
++            out: JsonBuf::new(),
++        });
+
+         // 12. Return ? SerializeJSONProperty(state, the empty String, wrapper).
+         Ok(
+-            Self::serialize_json_property(&mut state, js_string!(), &wrapper, context)?
+-                .map(Into::into)
+-                .unwrap_or_default(),
++            if Self::stringify_root(&mut state, value, context)? {
++                state.out.finish().into()
++            } else {
++                JsValue::undefined()
++            },
+         )
+     }
+
++    /// Creates the root wrapper and runs `SerializeJSONProperty` on it, out of line to keep
++    /// the wrapper and its unwind cleanup off `stringify_with_state`'s frame.
++    #[inline(never)]
++    fn stringify_root(
++        state: &mut StateRecord,
++        value: &JsValue,
++        context: &mut Context,
++    ) -> JsResult<bool> {
++        let root_key = js_string!();
++        // Without a replacer the wrapper holder is only read for its one property, so
++        // serialize the value directly instead of allocating a wrapper object.
++        if state.replacer_function.is_none() {
++            return Self::serialize_json_property_value(
++                state,
++                &root_key,
++                None,
++                value.clone(),
++                context,
++            );
++        }
++
++        // 9. Let wrapper be ! OrdinaryObjectCreate(%Object.prototype%).
++        let wrapper = JsObject::with_object_proto(context.intrinsics());
++
++        // 10. Perform ! CreateDataPropertyOrThrow(wrapper, the empty String, value).
++        wrapper
++            .create_data_property_or_throw(root_key.clone(), value.clone(), context)
++            .js_expect("CreateDataPropertyOrThrow should never fail here")?;
++
++        Self::serialize_json_property(state, &root_key, &wrapper, context)
++    }
++
++    /// Builds the `TypeError` thrown by `JSON.stringify` for cyclic or BigInt values.
++    #[cold]
++    #[inline(never)]
++    fn json_type_error(message: &'static str) -> JsError {
++        JsNativeError::typ().with_message(message).into()
++    }
++
+     /// `25.5.2.1 SerializeJSONProperty ( state, key, holder )`
+     ///
++    /// Appends the serialized value to `state.out` and reports whether a value was written.
++    /// `false` means the property must be omitted: `undefined`, a function or a symbol.
++    ///
+     /// More information:
+     ///  - [ECMAScript reference][spec]
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-serializejsonproperty
+     fn serialize_json_property(
+         state: &mut StateRecord,
+-        key: JsString,
++        key: &JsString,
+         holder: &JsObject,
+         context: &mut Context,
+-    ) -> JsResult<Option<JsString>> {
++    ) -> JsResult<bool> {
+         // 1. Let value be ? Get(holder, key).
+-        let mut value = holder.get(key.clone(), context)?;
++        let value = holder.get(key.clone(), context)?;
++        Self::serialize_json_property_value(state, key, Some(holder), value, context)
++    }
+
++    /// Steps 2-12 of `SerializeJSONProperty` once `value` has already been read from `holder`.
++    /// `holder` is `None` only for the root value when there is no replacer function,
++    /// where no step can observe it.
++    fn serialize_json_property_value(
++        state: &mut StateRecord,
++        key: &JsString,
++        holder: Option<&JsObject>,
++        value: JsValue,
++        context: &mut Context,
++    ) -> JsResult<bool> {
++        if value.is_object() || value.is_bigint() || state.replacer_function.is_some() {
++            match Self::prepare_json_property_value(state, key, holder, value, context)? {
++                JsonPreparedValue::Done(written) => return Ok(written),
++                JsonPreparedValue::Value(prepared) => {
++                    return Self::serialize_json_resolved_value(state, &prepared, context);
++                }
++            }
++        }
++        Self::serialize_json_resolved_value(state, &value, context)
++    }
++
++    /// Steps 2-4 of `SerializeJSONProperty`: `toJSON`, the replacer function, wrapper unboxing
++    /// and raw JSON. Returns the resolved value or the result when output is already decided.
++    #[inline(never)]
++    fn prepare_json_property_value(
++        state: &mut StateRecord,
++        key: &JsString,
++        holder: Option<&JsObject>,
++        mut value: JsValue,
++        context: &mut Context,
++    ) -> JsResult<JsonPreparedValue> {
+         // 2. If Type(value) is Object or BigInt, then
+         if value.is_object() || value.is_bigint() {
+-            // a. Let toJSON be ? GetV(value, "toJSON").
+-            let to_json = value.get_v(js_string!("toJSON"), context)?;
+-
+-            // b. If IsCallable(toJSON) is true, then
+-            if let Some(obj) = to_json.as_callable() {
+-                // i. Set value to ? Call(toJSON, value, « key »).
+-                value = obj.call(&value, &[key.clone().into()], context)?;
++            if let Some(replaced) = Self::call_json_to_json(&value, key, context)? {
++                value = replaced;
+             }
+         }
+
+         // 3. If state.[[ReplacerFunction]] is not undefined, then
+         if let Some(obj) = &state.replacer_function {
++            let holder = holder.expect("a replacer function always has a holder object");
+             // a. Set value to ? Call(state.[[ReplacerFunction]], holder, « key, value »).
+-            value = obj.call(&holder.clone().into(), &[key.into(), value], context)?;
++            value = obj.call(&holder.clone().into(), &[key.clone().into(), value], context)?;
+         }
+
+         // 4. If Type(value) is Object, then
+@@ -816,52 +2064,103 @@ impl Json {
+             }
+             // e. Else if value has a [[IsRawJSON]] internal slot, then
+             else if obj.is::<RawJson>() {
+-                // i. Return the value of the "rawJSON" property of value.
+-                let raw = obj.get(js_string!("rawJSON"), context)?;
+-                return Ok(raw.as_string());
++                return Self::prepare_json_raw_json(state, &obj, context);
+             }
+         }
+
+-        // 5. If value is null, return "null".
+-        if value.is_null() {
+-            return Ok(Some(js_string!("null")));
+-        }
++        Ok(JsonPreparedValue::Value(value))
++    }
+
+-        // 6. If value is true, return "true".
+-        // 7. If value is false, return "false".
+-        if value.is_boolean() {
+-            return Ok(Some(js_string!(if value.to_boolean() {
+-                "true"
+-            } else {
+-                "false"
+-            })));
++    /// Step 2 of `SerializeJSONProperty`: looks up and calls `value.toJSON`, if callable.
++    #[inline(never)]
++    fn call_json_to_json(
++        value: &JsValue,
++        key: &JsString,
++        context: &mut Context,
++    ) -> JsResult<Option<JsValue>> {
++        // a. Let toJSON be ? GetV(value, "toJSON").
++        if value.with_object(|obj| object_has_no_json_to_json(obj, context)) == Some(true) {
++            return Ok(None);
+         }
++        Self::call_json_to_json_slow(value, key, context)
++    }
+
+-        // 8. If Type(value) is String, return QuoteJSONString(value).
+-        if let Some(s) = value.as_string() {
+-            return Ok(Some(Self::quote_json_string(&s)));
++    /// Runs `GetV(value, "toJSON")` and its call when the fast rejection did not apply.
++    #[cold]
++    #[inline(never)]
++    fn call_json_to_json_slow(
++        value: &JsValue,
++        key: &JsString,
++        context: &mut Context,
++    ) -> JsResult<Option<JsValue>> {
++        let to_json = value.get_v(js_string!("toJSON"), context)?;
++        if let Some(obj) = to_json.as_callable() {
++            Ok(Some(obj.call(value, &[key.clone().into()], context)?))
++        } else {
++            Ok(None)
++        }
++    }
++
++    /// Step 4.e of `SerializeJSONProperty`: writes a raw JSON value straight to the output.
++    #[cold]
++    #[inline(never)]
++    fn prepare_json_raw_json(
++        state: &mut StateRecord,
++        obj: &JsObject,
++        context: &mut Context,
++    ) -> JsResult<JsonPreparedValue> {
++        // i. Return the value of the "rawJSON" property of value.
++        let raw = obj.get(js_string!("rawJSON"), context)?;
++        let Some(raw) = raw.as_string() else {
++            return Ok(JsonPreparedValue::Done(false));
++        };
++        state.out.push_js_str(raw.as_str());
++        Ok(JsonPreparedValue::Done(true))
++    }
++
++    /// Steps 5-12 of `SerializeJSONProperty` for a value that has no further hooks to run.
++    #[inline(never)]
++    fn serialize_json_resolved_value(
++        state: &mut StateRecord,
++        value: &JsValue,
++        context: &mut Context,
++    ) -> JsResult<bool> {
++        // 5. If value is null, return "null".
++        if value.is_null() {
++            state.out.push_ascii("null");
++            return Ok(true);
++        }
++
++        // 6. If value is true, return "true".
++        // 7. If value is false, return "false".
++        if value.is_boolean() {
++            state
++                .out
++                .push_ascii(if value.to_boolean() { "true" } else { "false" });
++            return Ok(true);
++        }
++
++        // 8. If Type(value) is String, return QuoteJSONString(value).
++        if let Some(string) = value.as_string() {
++            state.out.push_quoted_json_str(string.as_str());
++            return Ok(true);
+         }
+
+         // 9. If Type(value) is Number, then
+-        if let Some(n) = value.as_number() {
++        if let Some(integer) = value.as_integer32() {
++            state.out.push_i32(integer);
++            return Ok(true);
++        }
++        if let Some(number) = value.as_number() {
+             // a. If value is finite, return ! ToString(value).
+-            if n.is_finite() {
+-                return Ok(Some(
+-                    value
+-                        .to_string(context)
+-                        .js_expect("ToString should never fail here")?,
+-                ));
+-            }
+-
+             // b. Return "null".
+-            return Ok(Some(js_string!("null")));
++            Self::push_json_number(&mut state.out, number);
++            return Ok(true);
+         }
+
+         // 10. If Type(value) is BigInt, throw a TypeError exception.
+         if value.is_bigint() {
+-            return Err(JsNativeError::typ()
+-                .with_message("cannot serialize bigint to JSON")
+-                .into());
++            return Err(Self::json_type_error("cannot serialize bigint to JSON"));
+         }
+
+         // 11. If Type(value) is Object and IsCallable(value) is false, then
+@@ -871,84 +2170,260 @@ impl Json {
+             // a. Let isArray be ? IsArray(value).
+             // b. If isArray is true, return ? SerializeJSONArray(state, value).
+             // c. Return ? SerializeJSONObject(state, value).
+-            return if obj.is_array_abstract()? {
+-                Ok(Some(Self::serialize_json_array(state, &obj, context)?))
++            if obj.is_array_abstract()? {
++                Self::serialize_json_array(state, &obj, context)?;
+             } else {
+-                Ok(Some(Self::serialize_json_object(state, &obj, context)?))
+-            };
++                Self::serialize_json_object(state, &obj, context)?;
++            }
++            return Ok(true);
+         }
+
+         // 12. Return undefined.
+-        Ok(None)
++        Ok(false)
+     }
+
+-    /// `25.5.2.2 QuoteJSONString ( value )`
+-    ///
+-    /// More information:
+-    ///  - [ECMAScript reference][spec]
+-    ///
+-    /// [spec]: https://tc39.es/ecma262/#sec-quotejsonstring
+-    fn quote_json_string(value: &JsString) -> JsString {
+-        let mut buf = [0; 2];
+-        // 1. Let product be the String value consisting solely of the code unit 0x0022 (QUOTATION MARK).
+-        let mut product = Vec::with_capacity(value.len() + 2);
+-        product.push('"' as u16);
+-
+-        // 2. For each code point C of ! StringToCodePoints(value), do
+-        for code_point in value.code_points() {
+-            match code_point {
+-                // a. If C is listed in the "Code Point" column of Table 73, then
+-                // i. Set product to the string-concatenation of product and the
+-                // escape sequence for C as specified in the "Escape Sequence"
+-                // column of the corresponding row.
+-                CodePoint::Unicode('\u{0008}') => product.extend_from_slice(utf16!(r"\b")),
+-                CodePoint::Unicode('\u{0009}') => product.extend_from_slice(utf16!(r"\t")),
+-                CodePoint::Unicode('\u{000A}') => product.extend_from_slice(utf16!(r"\n")),
+-                CodePoint::Unicode('\u{000C}') => product.extend_from_slice(utf16!(r"\f")),
+-                CodePoint::Unicode('\u{000D}') => product.extend_from_slice(utf16!(r"\r")),
+-                CodePoint::Unicode('\u{0022}') => product.extend_from_slice(utf16!(r#"\""#)),
+-                CodePoint::Unicode('\u{005C}') => product.extend_from_slice(utf16!(r"\\")),
+-                // b. Else if C has a numeric value less than 0x0020 (SPACE), or
+-                // if C has the same numeric value as a leading surrogate or
+-                // trailing surrogate, then
+-                //     i. Let unit be the code unit whose numeric value is that
+-                //     of C.
+-                //     ii. Set product to the string-concatenation of product
+-                //     and UnicodeEscape(unit).
+-                CodePoint::Unicode(c) if c < '\u{0020}' => {
+-                    let val = c as u16;
+-                    product.extend_from_slice(&[
+-                        '\\' as u16,
+-                        'u' as u16,
+-                        to_hex_digit(val >> 12),
+-                        to_hex_digit((val >> 8) & 0xF),
+-                        to_hex_digit((val >> 4) & 0xF),
+-                        to_hex_digit(val & 0xF),
+-                    ]);
++    /// Appends a number in the compact JSON representation.
++    fn push_json_number(out: &mut JsonBuf, number: f64) {
++        if number.is_finite() {
++            if let Some(integer) = json_finite_i32(number) {
++                out.push_i32(integer);
++                return;
++            }
++            let mut buffer = ryu_js::Buffer::new();
++            out.push_ascii(buffer.format_finite(number));
++        } else {
++            out.push_ascii("null");
++        }
++    }
++
++    /// Appends a value that is neither an object nor a BigInt, so it has no `toJSON` lookup
++    /// and cannot re-enter the serializer. Returns `false` when the value is omitted.
++    fn push_json_primitive(state: &mut StateRecord, value: &JsValue) -> bool {
++        debug_assert!(!value.is_object() && !value.is_bigint());
++
++        if value.is_null() {
++            state.out.push_ascii("null");
++            return true;
++        }
++        if value.is_boolean() {
++            state
++                .out
++                .push_ascii(if value.to_boolean() { "true" } else { "false" });
++            return true;
++        }
++        if let Some(string) = value.as_string() {
++            state.out.push_quoted_json_str(string.as_str());
++            return true;
++        }
++        if let Some(integer) = value.as_integer32() {
++            state.out.push_i32(integer);
++            return true;
++        }
++        if let Some(number) = value.as_number() {
++            Self::push_json_number(&mut state.out, number);
++            return true;
++        }
++        false
++    }
++
++    /// Collects the enumerable own string keys of an ordinary object without building property
++    /// descriptors. Returns `None` when indexed properties or an unexpected shape require the
++    /// generic `EnumerableOwnPropertyNames` path. Shared shapes also pin the shape and record each
++    /// data property's storage slot so reads can skip a lookup while the shape is unchanged.
++    #[inline(never)]
++    fn enumerable_own_string_keys(value: &JsObject) -> Option<(ObjectKeyList, Option<SharedShape>)> {
++        let borrowed = value.borrow();
++        let properties = borrowed.properties();
++        if !properties.indexed_properties.is_empty() {
++            return None;
++        }
++
++        let shape = &properties.shape;
++        if let Some(shared) = shape.as_shared() {
++            let table = shared.property_table().inner().borrow();
++            let count = shared.property_count() as usize;
++            let mut keys = ObjectKeyList::new();
++            for (key, slot) in table.keys.iter().take(count) {
++                match key {
++                    PropertyKey::String(string) => {
++                        if slot.attributes.contains(SlotAttributes::ENUMERABLE) {
++                            let slot_index = if slot.attributes.is_accessor_descriptor() {
++                                JSON_OBJECT_NO_SLOT
++                            } else {
++                                slot.index
++                            };
++                            keys.push(string.clone_ref(), slot_index);
++                        }
++                    }
++                    PropertyKey::Symbol(_) => {}
++                    PropertyKey::Index(_) => return None,
+                 }
+-                CodePoint::UnpairedSurrogate(surr) => {
+-                    product.extend_from_slice(&[
+-                        '\\' as u16,
+-                        'u' as u16,
+-                        to_hex_digit(surr >> 12),
+-                        to_hex_digit((surr >> 8) & 0xF),
+-                        to_hex_digit((surr >> 4) & 0xF),
+-                        to_hex_digit(surr & 0xF),
+-                    ]);
++            }
++            drop(table);
++            let guard = shared.clone();
++            Some((keys, Some(guard)))
++        } else if let Some(unique) = shape.as_unique() {
++            let all_keys = unique.keys();
++            let mut keys = ObjectKeyList::new();
++            for key in all_keys {
++                match key {
++                    PropertyKey::Index(_) => return None,
++                    PropertyKey::Symbol(_) => {}
++                    PropertyKey::String(string) => {
++                        let lookup_key = PropertyKey::String(string.clone_ref());
++                        if shape
++                            .lookup(&lookup_key)
++                            .is_some_and(|slot| slot.attributes.contains(SlotAttributes::ENUMERABLE))
++                        {
++                            keys.push(string, JSON_OBJECT_NO_SLOT);
++                        }
++                    }
+                 }
+-                // c. Else,
+-                CodePoint::Unicode(c) => {
+-                    // i. Set product to the string-concatenation of product and ! UTF16EncodeCodePoint(C).
+-                    product.extend_from_slice(c.encode_utf16(&mut buf));
++            }
++            Some((keys, None))
++        } else {
++            None
++        }
++    }
++
++    /// Serializes a shared-shape plain object whose enumerable own properties are all
++    /// non-accessor data properties holding hook-free primitives, iterating the shape directly.
++    /// Returns `false` before writing anything when the object does not qualify.
++    #[inline(never)]
++    fn try_serialize_primitive_plain_object(state: &mut StateRecord, value: &JsObject) -> bool {
++        let borrowed = value.borrow();
++        let properties = borrowed.properties();
++        if !properties.indexed_properties.is_empty() {
++            return false;
++        }
++        let Some(shared) = properties.shape.as_shared() else {
++            return false;
++        };
++        let table = shared.property_table().inner().borrow();
++        let count = shared.property_count() as usize;
++        for (key, slot) in table.keys.iter().take(count) {
++            match key {
++                PropertyKey::String(_) => {
++                    if slot.attributes.contains(SlotAttributes::ENUMERABLE) {
++                        if slot.attributes.is_accessor_descriptor() {
++                            return false;
++                        }
++                        let Some(stored) = properties.storage.get(slot.index as usize) else {
++                            return false;
++                        };
++                        if stored.is_object() || stored.is_bigint() {
++                            return false;
++                        }
++                    }
+                 }
++                PropertyKey::Symbol(_) => {}
++                PropertyKey::Index(_) => return false,
+             }
+         }
+
+-        // 3. Set product to the string-concatenation of product and the code unit 0x0022 (QUOTATION MARK).
+-        product.push('"' as u16);
++        state.out.push_ascii("{");
++        let mut partial = 0usize;
++        for (key, slot) in table.keys.iter().take(count) {
++            let PropertyKey::String(p) = key else {
++                continue;
++            };
++            if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
++                continue;
++            }
++            let mark = state.out.len();
++            if partial > 0 {
++                state.out.push_ascii(",");
++            }
++            state.out.push_quoted_json_str(p.as_str());
++            state.out.push_ascii(":");
++            let Some(stored) = properties.storage.get(slot.index as usize) else {
++                state.out.truncate(mark);
++                continue;
++            };
++            if Self::push_json_primitive(state, stored) {
++                partial += 1;
++            } else {
++                state.out.truncate(mark);
++            }
++        }
++        state.out.push_ascii("}");
++        true
++    }
+
+-        // 4. Return product.
+-        js_string!(&product[..])
++    /// Serializes an ordinary plain object from a snapshot of its enumerable own string keys,
++    /// reading data properties straight from storage while the shared shape is unchanged.
++    #[inline(never)]
++    fn serialize_json_object_with_keys(
++        state: &mut StateRecord,
++        value: &JsObject,
++        keys: &[OwnKey],
++        shared_shape: Option<&SharedShape>,
++        context: &mut Context,
++    ) -> JsResult<()> {
++        state.out.push_ascii("{");
++        let mut partial = 0usize;
++        for entry in keys {
++            let p = &entry.key;
++            let mark = state.out.len();
++            if partial > 0 {
++                state.out.push_ascii(",");
++            }
++            state.out.push_quoted_json_str(p.as_str());
++            state.out.push_ascii(":");
++            let mut primitive_wrote = None;
++            let mut stored_value = None;
++            {
++                let borrowed = value.borrow();
++                let properties = borrowed.properties();
++                let direct_slot = if entry.slot != JSON_OBJECT_NO_SLOT
++                    && shared_shape.is_some_and(|guard| {
++                        properties.shape.as_shared().is_some_and(|shape| {
++                            shape.to_addr_usize() == guard.to_addr_usize()
++                        })
++                    }) {
++                    properties.storage.get(entry.slot as usize)
++                } else {
++                    None
++                };
++                let stored = match direct_slot {
++                    Some(stored) => Some(stored),
++                    None => {
++                        let property_key = PropertyKey::String(p.clone_ref());
++                        properties.shape.lookup(&property_key).and_then(|slot| {
++                            if slot.attributes.is_accessor_descriptor() {
++                                None
++                            } else {
++                                properties.storage.get(slot.index as usize)
++                            }
++                        })
++                    }
++                };
++                if let Some(stored) = stored {
++                    if !stored.is_object() && !stored.is_bigint() {
++                        primitive_wrote = Some(Self::push_json_primitive(state, stored));
++                    } else {
++                        stored_value = Some(stored.clone());
++                    }
++                }
++            }
++            let result = if let Some(wrote) = primitive_wrote {
++                Ok(wrote)
++            } else if let Some(stored) = stored_value {
++                Self::serialize_json_property_value(state, p, Some(value), stored, context)
++            } else {
++                Self::serialize_json_property(state, p, value, context)
++            };
++            match result {
++                Ok(true) => partial += 1,
++                Ok(false) => state.out.truncate(mark),
++                Err(e) => {
++                    state.out.truncate(mark);
++                    return Err(e);
++                }
++            }
++        }
++        state.out.push_ascii("}");
++        Ok(())
+     }
+
+     /// `25.5.2.4 SerializeJSONObject ( state, value )`
+@@ -961,14 +2436,64 @@ impl Json {
+         state: &mut StateRecord,
+         value: &JsObject,
+         context: &mut Context,
+-    ) -> JsResult<JsString> {
++    ) -> JsResult<()> {
+         // 1. If state.[[Stack]] contains value, throw a TypeError exception because the structure is cyclical.
+-        if !state.stack_set.insert(value.clone()) {
+-            return Err(JsNativeError::typ()
+-                .with_message("cyclic object value")
+-                .into());
++        if !state.stack_set.insert(value) {
++            return Err(Self::json_type_error("cyclic object value"));
++        }
++
++        if state.is_fast_compact() && has_ordinary_get_own_property(value) {
++            let object_proto = context.intrinsics().constructors().object().prototype();
++            let matches_object_proto = {
++                let borrowed = value.borrow();
++                borrowed.properties().shape.with_prototype(|proto| {
++                    proto.is_some_and(|proto| JsObject::equals(proto, &object_proto))
++                })
++            };
++            if matches_object_proto {
++                if Self::try_serialize_primitive_plain_object(state, value) {
++                    let removed = state.stack_set.remove(value);
++                    debug_assert!(removed);
++                    return Ok(());
++                }
++                return Self::serialize_json_object_keys_path(state, value, context);
++            }
++        }
++
++        Self::serialize_json_object_slow(state, value, context)
++    }
++
++    /// Fast-path fallback for ordinary objects whose own keys are collected before serializing.
++    #[inline(never)]
++    fn serialize_json_object_keys_path(
++        state: &mut StateRecord,
++        value: &JsObject,
++        context: &mut Context,
++    ) -> JsResult<()> {
++        if let Some((keys, guard)) = Self::enumerable_own_string_keys(value) {
++            let result = Self::serialize_json_object_with_keys(
++                state,
++                value,
++                keys.as_slice(),
++                guard.as_ref(),
++                context,
++            );
++            let removed = state.stack_set.remove(value);
++            debug_assert!(removed);
++            return result;
+         }
++        Self::serialize_json_object_slow(state, value, context)
++    }
+
++    /// Slow path of `SerializeJSONObject`: non-compact formatting, replacer property lists and
++    /// objects that need the generic `EnumerableOwnPropertyNames` walk.
++    #[cold]
++    #[inline(never)]
++    fn serialize_json_object_slow(
++        state: &mut StateRecord,
++        value: &JsObject,
++        context: &mut Context,
++    ) -> JsResult<()> {
+         // 3. Let stepback be state.[[Indent]].
+         let stepback = state.indent.clone();
+
+@@ -982,132 +2507,315 @@ impl Json {
+         // 6. Else,
+         } else {
+             // a. Let K be ? EnumerableOwnPropertyNames(value, key).
+-            let keys = value.enumerable_own_property_names(PropertyNameKind::Key, context);
+-            // 11. Remove value from state.[[Stack]] on error.
+-            let keys = match keys {
+-                Ok(k) => k,
++            match Self::serialize_json_object_slow_keys(value, context) {
++                Ok(keys) => keys,
+                 Err(e) => {
++                    // 11. Remove value from state.[[Stack]] on error.
+                     let removed = state.stack_set.remove(value);
+                     debug_assert!(removed);
+                     return Err(e);
+                 }
+-            };
+-            // Unwrap is safe, because EnumerableOwnPropertyNames with kind "key" only returns string values.
+-            match keys
+-                .iter()
+-                .map(|v| {
+-                    v.to_string(context)
+-                        .js_expect("EnumerableOwnPropertyNames only returns strings")
+-                })
+-                .collect::<Result<Vec<_>, _>>()
+-            {
+-                Ok(k) => k,
+-                Err(e) => {
+-                    let removed = state.stack_set.remove(value);
+-                    debug_assert!(removed);
+-                    return Err(e.into());
+-                }
+             }
+         };
+
+         // 7. Let partial be a new empty List.
+-        let mut partial = Vec::with_capacity(k.len());
++        // The members are appended straight into `state.out`, so `partial` is only the count of
++        // members written, used for the separators and to tell whether the object is empty.
++        state.out.push_ascii("{");
++        let partial = match Self::serialize_json_object_slow_members(state, value, &k, context) {
++            Ok(partial) => partial,
++            Err(e) => {
++                let removed = state.stack_set.remove(value);
++                debug_assert!(removed);
++                return Err(e);
++            }
++        };
++
++        // 9. If partial is empty, then
++        // a. Let final be "{}".
++        // 10. Else, a. If state.[[Gap]] is the empty String, then
++        // i. Let properties be the String value formed by concatenating all the element Strings of
++        //    partial with each adjacent pair of Strings separated with the code unit 0x002C
++        //    (COMMA). A comma is not inserted either before the first String or after the last
++        //    String. ii. Let final be the string-concatenation of "{", properties, and "}".
++        // b. Else, i. Let separator be the string-concatenation of the code unit 0x002C (COMMA),
++        //    the code unit 0x000A (LINE FEED), and state.[[Indent]]. iii. Let final be the
++        //    string-concatenation of "{", the code unit 0x000A (LINE FEED), state.[[Indent]],
++        //    properties, the code unit 0x000A (LINE FEED), stepback, and "}".
++        if partial > 0 && !state.gap.is_empty() {
++            state.out.push_ascii("\n");
++            state.out.push_js_str(stepback.as_str());
++        }
++        state.out.push_ascii("}");
+
+-        // 8. For each element P of K, do
+-        for p in &k {
++        // 12. Set state.[[Indent]] to stepback.
++        state.indent = stepback;
++
++        // 11. Remove value from state.[[Stack]].
++        let removed = state.stack_set.remove(value);
++        debug_assert!(removed);
++
++        // 13. Return final.
++        Ok(())
++    }
++
++    /// Collects the keys of `SerializeJSONObject`'s slow path, out of line to keep the
++    /// iterator collection out of the caller's frame and WAT.
++    #[cold]
++    #[inline(never)]
++    fn serialize_json_object_slow_keys(
++        value: &JsObject,
++        context: &mut Context,
++    ) -> JsResult<Vec<JsString>> {
++        let keys = value.enumerable_own_property_names(PropertyNameKind::Key, context)?;
++        // Unwrap is safe: kind "key" only returns string values.
++        let keys = keys
++            .into_iter()
++            .map(|key| {
++                key.as_string()
++                    .js_expect("EnumerableOwnPropertyNames only returns strings")
++            })
++            .collect::<Result<Vec<_>, _>>();
++        match keys {
++            Ok(keys) => Ok(keys),
++            Err(e) => Err(e.into()),
++        }
++    }
++
++    /// Writes the members of `SerializeJSONObject`'s slow path, out of line to keep the loop
++    /// and its unwind cleanup off the caller's frame.
++    #[cold]
++    #[inline(never)]
++    fn serialize_json_object_slow_members(
++        state: &mut StateRecord,
++        value: &JsObject,
++        keys: &[JsString],
++        context: &mut Context,
++    ) -> JsResult<usize> {
++        let mut partial = 0usize;
++        for p in keys {
++            let mark = state.out.len();
++
++            // The separator and the quoted key are written before the value is serialized. If the
++            // value turns out to be omitted (`undefined`, a function or a symbol) everything back
++            // to `mark` is dropped, which leaves exactly the output of appending a member only
++            // when one exists. Nothing observable happens in between, so the order is unchanged.
++            Self::push_json_member_separator(state, partial > 0);
++
++            // i. Let member be QuoteJSONString(P).
++            state.out.push_quoted_json_str(p.as_str());
++
++            // ii. Set member to the string-concatenation of member and ":".
++            state.out.push_ascii(":");
++
++            // iii. If state.[[Gap]] is not the empty String, then
++            if !state.gap.is_empty() {
++                // 1. Set member to the string-concatenation of member and the code unit 0x0020 (SPACE).
++                state.out.push_ascii(" ");
++            }
++
++            // iv. Set member to the string-concatenation of member and strP.
+             // a. Let strP be ? SerializeJSONProperty(state, P, value).
+-            let str_p = Self::serialize_json_property(state, p.clone(), value, context);
+-            let str_p = match str_p {
+-                Ok(v) => v,
++            match Self::serialize_json_property(state, p, value, context) {
++                // b. If strP is not undefined, then v. Append member to partial.
++                Ok(true) => partial += 1,
++                // b. Else, drop the separator and the key written above.
++                Ok(false) => state.out.truncate(mark),
+                 Err(e) => {
+-                    let removed = state.stack_set.remove(value);
+-                    debug_assert!(removed);
++                    state.out.truncate(mark);
+                     return Err(e);
+                 }
+-            };
++            }
++        }
++        Ok(partial)
++    }
+
+-            // b. If strP is not undefined, then
+-            if let Some(str_p) = str_p {
+-                // i. Let member be QuoteJSONString(P).
+-                let mut member = Self::quote_json_string(p).iter().collect::<Vec<_>>();
++    /// Writes the separator and indentation before one non-compact member.
++    #[cold]
++    #[inline(never)]
++    fn push_json_member_separator(state: &mut StateRecord, has_previous: bool) {
++        if has_previous {
++            if state.gap.is_empty() {
++                state.out.push_ascii(",");
++            } else {
++                state.out.push_ascii(",\n");
++                state.out.push_js_str(state.indent.as_str());
++            }
++        } else if !state.gap.is_empty() {
++            state.out.push_ascii("\n");
++            state.out.push_js_str(state.indent.as_str());
++        }
++    }
+
+-                // ii. Set member to the string-concatenation of member and ":".
+-                member.push(':' as u16);
++    /// Serializes an array whose indexed storage is dense and covers `0..len`, reading
++    /// elements from the dense slices and re-reading after nested `toJSON` calls can mutate it.
++    /// Returns `None` before writing anything when the array is not dense.
++    fn try_serialize_dense_array(
++        state: &mut StateRecord,
++        value: &JsObject,
++        len: u64,
++        context: &mut Context,
++    ) -> Option<JsResult<()>> {
++        enum DenseKind {
++            I32,
++            F64,
++            Element,
++        }
+
+-                // iii. If state.[[Gap]] is not the empty String, then
+-                if !state.gap.is_empty() {
+-                    // 1. Set member to the string-concatenation of member and the code unit 0x0020 (SPACE).
+-                    member.push(' ' as u16);
++        let kind = {
++            let borrowed = value.borrow();
++            let properties = borrowed.properties();
++            match &*properties.indexed_properties {
++                IndexedProperties::DenseI32(elements) if elements.len() as u64 == len => {
++                    DenseKind::I32
+                 }
++                IndexedProperties::DenseF64(elements) if elements.len() as u64 == len => {
++                    DenseKind::F64
++                }
++                IndexedProperties::DenseElement(elements) if elements.len() as u64 == len => {
++                    DenseKind::Element
++                }
++                _ => return None,
++            }
++        };
+
+-                // iv. Set member to the string-concatenation of member and strP.
+-                member.extend(str_p.iter());
++        match kind {
++            DenseKind::I32 => Self::serialize_dense_i32_array(state, value),
++            DenseKind::F64 => Self::serialize_dense_f64_array(state, value),
++            DenseKind::Element => {
++                Some(Self::serialize_dense_element_array(state, value, len, context))
++            }
++        }
++    }
+
+-                // v. Append member to partial.
+-                partial.push(member);
++    /// Serializes a dense `i32` array without re-reading elements from the object.
++    #[inline(never)]
++    fn serialize_dense_i32_array(state: &mut StateRecord, value: &JsObject) -> Option<JsResult<()>> {
++        let borrowed = value.borrow();
++        let properties = borrowed.properties();
++        let IndexedProperties::DenseI32(elements) = &*properties.indexed_properties else {
++            return None;
++        };
++        state.out.push_ascii("[");
++        for (index, &number) in elements.iter().enumerate() {
++            if index > 0 {
++                state.out.push_ascii(",");
+             }
++            state.out.push_i32(number);
+         }
++        state.out.push_ascii("]");
++        Some(Ok(()))
++    }
+
+-        // 9. If partial is empty, then
+-        let r#final = if partial.is_empty() {
+-            // a. Let final be "{}".
+-            js_string!("{}")
+-        // 10. Else,
+-        } else {
+-            // a. If state.[[Gap]] is the empty String, then
+-            if state.gap.is_empty() {
+-                // i. Let properties be the String value formed by concatenating all the element Strings of partial
+-                //    with each adjacent pair of Strings separated with the code unit 0x002C (COMMA).
+-                //    A comma is not inserted either before the first String or after the last String.
+-                // ii. Let final be the string-concatenation of "{", properties, and "}".
+-                let separator = utf16!(",");
+-                let result = once(utf16!("{"))
+-                    .chain(Itertools::intersperse(
+-                        partial.iter().map(Vec::as_slice),
+-                        separator,
+-                    ))
+-                    .chain(once(utf16!("}")))
+-                    .flatten()
+-                    .copied()
+-                    .collect::<Vec<_>>();
+-                js_string!(&result[..])
+-            // b. Else,
++    /// Serializes a dense `f64` array without re-reading elements from the object.
++    #[inline(never)]
++    fn serialize_dense_f64_array(state: &mut StateRecord, value: &JsObject) -> Option<JsResult<()>> {
++        let borrowed = value.borrow();
++        let properties = borrowed.properties();
++        let IndexedProperties::DenseF64(elements) = &*properties.indexed_properties else {
++            return None;
++        };
++        let mut buffer = ryu_js::Buffer::new();
++        state.out.push_ascii("[");
++        for (index, &number) in elements.iter().enumerate() {
++            if index > 0 {
++                state.out.push_ascii(",");
++            }
++            if number.is_finite() {
++                if let Some(integer) = json_finite_i32(number) {
++                    state.out.push_i32(integer);
++                } else {
++                    state.out.push_ascii(buffer.format_finite(number));
++                }
+             } else {
+-                // i. Let separator be the string-concatenation of the code unit 0x002C (COMMA),
+-                //    the code unit 0x000A (LINE FEED), and state.[[Indent]].
+-                let mut separator = utf16!(",\n").to_vec();
+-                separator.extend(state.indent.iter());
+-                // ii. Let properties be the String value formed by concatenating all the element Strings of partial
+-                //     with each adjacent pair of Strings separated with separator.
+-                //     The separator String is not inserted either before the first String or after the last String.
+-                // iii. Let final be the string-concatenation of "{", the code
+-                //      unit 0x000A (LINE FEED), state.[[Indent]], properties,
+-                //      the code unit 0x000A (LINE FEED), stepback, and "}".
+-                let indent_vec = state.indent.to_vec();
+-                let stepback_vec = stepback.to_vec();
+-                let result = [utf16!("{\n"), &indent_vec[..]]
+-                    .into_iter()
+-                    .chain(Itertools::intersperse(
+-                        partial.iter().map(Vec::as_slice),
+-                        &separator,
+-                    ))
+-                    .chain([utf16!("\n"), &stepback_vec[..], utf16!("}")])
+-                    .flatten()
+-                    .copied()
+-                    .collect::<Vec<_>>();
+-                js_string!(&result[..])
++                state.out.push_ascii("null");
+             }
+-        };
+-
+-        // 12. Set state.[[Indent]] to stepback.
+-        state.indent = stepback;
++        }
++        state.out.push_ascii("]");
++        Some(Ok(()))
++    }
+
+-        // 11. Remove value from state.[[Stack]].
+-        let removed = state.stack_set.remove(value);
+-        debug_assert!(removed);
++    /// Serializes a dense element array, re-reading after nested `toJSON` calls can mutate it.
++    #[inline(never)]
++    fn serialize_dense_element_array(
++        state: &mut StateRecord,
++        value: &JsObject,
++        len: u64,
++        context: &mut Context,
++    ) -> JsResult<()> {
++        state.out.push_ascii("[");
++        let mut result = Ok(());
++        let mut index = 0u64;
++        while index < len {
++            if index > 0 {
++                state.out.push_ascii(",");
++            }
++            let element = {
++                let borrowed = value.borrow();
++                let properties = borrowed.properties();
++                match &*properties.indexed_properties {
++                    IndexedProperties::DenseI32(elements) => {
++                        elements.get(index as usize).copied().map(JsValue::from)
++                    }
++                    IndexedProperties::DenseF64(elements) => {
++                        elements.get(index as usize).copied().map(JsValue::from)
++                    }
++                    IndexedProperties::DenseElement(elements) => {
++                        elements.get(index as usize).cloned()
++                    }
++                    IndexedProperties::SparseElement(_)
++                    | IndexedProperties::SparseProperty(_) => None,
++                }
++            };
++            let serialized = if let Some(element) = &element
++                && !element.is_object()
++                && !element.is_bigint()
++            {
++                if !Self::push_json_primitive(state, element) {
++                    state.out.push_ascii("null");
++                }
++                Ok(())
++            } else {
++                Self::serialize_dense_element_fallback(state, value, index, element, context)
++            };
++            if let Err(e) = serialized {
++                result = Err(e);
++                break;
++            }
++            index += 1;
++        }
++        if result.is_ok() {
++            state.out.push_ascii("]");
++        }
++        result
++    }
+
+-        // 13. Return final.
+-        Ok(r#final)
++    /// Serializes one dense-array element that needs the generic property path, out of line
++    /// to keep the fallback branches and their unwind cleanup off the element loop.
++    #[cold]
++    #[inline(never)]
++    fn serialize_dense_element_fallback(
++        state: &mut StateRecord,
++        value: &JsObject,
++        index: u64,
++        element: Option<JsValue>,
++        context: &mut Context,
++    ) -> JsResult<()> {
++        let key = JsString::from(index);
++        let written = match element {
++            Some(element) => {
++                Self::serialize_json_property_value(state, &key, Some(value), element, context)
++            }
++            None => Self::serialize_json_property(state, &key, value, context),
++        };
++        match written {
++            Ok(true) => Ok(()),
++            Ok(false) => {
++                state.out.push_ascii("null");
++                Ok(())
++            }
++            Err(e) => Err(e),
++        }
+     }
+
+     /// `25.5.2.5 SerializeJSONArray ( state, value )`
+@@ -1120,14 +2828,40 @@ impl Json {
+         state: &mut StateRecord,
+         value: &JsObject,
+         context: &mut Context,
+-    ) -> JsResult<JsString> {
++    ) -> JsResult<()> {
+         // 1. If state.[[Stack]] contains value, throw a TypeError exception because the structure is cyclical.
+-        if !state.stack_set.insert(value.clone()) {
+-            return Err(JsNativeError::typ()
+-                .with_message("cyclic object value")
+-                .into());
++        if !state.stack_set.insert(value) {
++            return Err(Self::json_type_error("cyclic object value"));
++        }
++
++        if state.is_fast_compact() && value.is_array() && has_ordinary_get_own_property(value) {
++            let len = match value.length_of_array_like(context) {
++                Ok(len) => len,
++                Err(e) => {
++                    let removed = state.stack_set.remove(value);
++                    debug_assert!(removed);
++                    return Err(e);
++                }
++            };
++            if let Some(result) = Self::try_serialize_dense_array(state, value, len, context) {
++                let removed = state.stack_set.remove(value);
++                debug_assert!(removed);
++                return result;
++            }
+         }
+
++        Self::serialize_json_array_slow(state, value, context)
++    }
++
++    /// Slow path of `SerializeJSONArray`: non-compact formatting and arrays that are not dense
++    /// or need the generic property walk.
++    #[cold]
++    #[inline(never)]
++    fn serialize_json_array_slow(
++        state: &mut StateRecord,
++        value: &JsObject,
++        context: &mut Context,
++    ) -> JsResult<()> {
+         // 3. Let stepback be state.[[Indent]].
+         let stepback = state.indent.clone();
+
+@@ -1145,103 +2879,670 @@ impl Json {
+         };
+
+         // 5. Let partial be a new empty List.
+-        let mut partial = Vec::with_capacity(len as usize);
++        // The elements are appended straight into `state.out`; every element writes either its
++        // serialized value or "null", so the list is empty exactly when `len` is zero.
++        state.out.push_ascii("[");
++
++        if let Err(e) = Self::serialize_json_array_slow_elements(state, value, len, context) {
++            let removed = state.stack_set.remove(value);
++            debug_assert!(removed);
++            return Err(e);
++        }
++
++        // 9. If partial is empty, then a. Let final be "[]".
++        // 10. Else, a. If state.[[Gap]] is the empty String, then i. Let properties be the String
++        // value formed by concatenating all the element Strings of partial with each adjacent pair
++        // of Strings separated with the code unit 0x002C (COMMA). A comma is not inserted either
++        // before the first String or after the last String. ii. Let final be the
++        // string-concatenation of "[", properties, and "]". b. Else, i. Let separator be the
++        // string-concatenation of the code unit 0x002C (COMMA), the code unit 0x000A (LINE FEED),
++        // and state.[[Indent]]. iii. Let final be the string-concatenation of "[", the code unit
++        // 0x000A (LINE FEED), state.[[Indent]], properties, the code unit 0x000A (LINE FEED),
++        // stepback, and "]".
++        if len > 0 && !state.gap.is_empty() {
++            state.out.push_ascii("\n");
++            state.out.push_js_str(stepback.as_str());
++        }
++        state.out.push_ascii("]");
++
++        // 12. Set state.[[Indent]] to stepback.
++        state.indent = stepback;
++
++        // 11. Remove value from state.[[Stack]].
++        let removed = state.stack_set.remove(value);
++        debug_assert!(removed);
+
++        // 13. Return final.
++        Ok(())
++    }
++
++    /// Writes the elements of `SerializeJSONArray`'s slow path, out of line to keep the loop
++    /// and its unwind cleanup off the caller's frame.
++    #[cold]
++    #[inline(never)]
++    fn serialize_json_array_slow_elements(
++        state: &mut StateRecord,
++        value: &JsObject,
++        len: u64,
++        context: &mut Context,
++    ) -> JsResult<()> {
+         // 7. Let index be 0.
+         let mut index = 0;
+
+         // 8. Repeat, while index < len,
+         while index < len {
++            Self::push_json_member_separator(state, index > 0);
++
+             // a. Let strP be ? SerializeJSONProperty(state, ! ToString(𝔽(index)), value).
+-            let str_p = Self::serialize_json_property(state, index.into(), value, context);
+-            let str_p = match str_p {
+-                Ok(v) => v,
+-                Err(e) => {
+-                    let removed = state.stack_set.remove(value);
+-                    debug_assert!(removed);
+-                    return Err(e);
++            let key = JsString::from(index);
++            match Self::serialize_json_property(state, &key, value, context) {
++                // b. If strP is not undefined, then i. Append strP to partial.
++                Ok(true) => {}
++                // c. Else, i. Append "null" to partial.
++                Ok(false) => state.out.push_ascii("null"),
++                Err(e) => return Err(e),
++            }
++
++            // d. Set index to index + 1.
++            index += 1;
++        }
++        Ok(())
++    }
++}
++
++/// Returns the integer value of a finite number when `ToString` matches `i32` formatting.
++fn json_finite_i32(number: f64) -> Option<i32> {
++    if number >= f64::from(i32::MIN)
++        && number <= f64::from(i32::MAX)
++        && number.fract() == 0.0
++    {
++        return Some(number as i32);
++    }
++    None
++}
++
++/// Returns `true` when `GetV(obj, "toJSON")` can be proven to return `undefined` without running
++/// user code: an ordinary object or array whose prototype chain has no `toJSON` property.
++#[inline(never)]
++fn object_has_no_json_to_json(obj: &JsObject, context: &Context) -> bool {
++    if !has_ordinary_get_own_property(obj) {
++        return false;
++    }
++    let to_json = PropertyKey::String(js_string!("toJSON"));
++    if obj.is_ordinary() {
++        let object_proto = context.intrinsics().constructors().object().prototype();
++        if !object_has_no_own_json_to_json(obj, &object_proto, &to_json) {
++            return false;
++        }
++        return plain_prototype_has_no_json_to_json(&object_proto, None, &to_json);
++    }
++    if obj.is_array() {
++        let object_proto = context.intrinsics().constructors().object().prototype();
++        let array_proto = context.intrinsics().constructors().array().prototype();
++        if !object_has_no_own_json_to_json(obj, &array_proto, &to_json) {
++            return false;
++        }
++        return plain_prototype_has_no_json_to_json(&array_proto, Some(&object_proto), &to_json)
++            && plain_prototype_has_no_json_to_json(&object_proto, None, &to_json);
++    }
++    false
++}
++
++/// Checks an object's own shape for an absent `toJSON` and the expected prototype.
++#[inline(never)]
++fn object_has_no_own_json_to_json(
++    obj: &JsObject,
++    expected_proto: &JsObject,
++    to_json: &PropertyKey,
++) -> bool {
++    let borrowed = obj.borrow();
++    let properties = borrowed.properties();
++    if properties.shape.lookup(to_json).is_some() {
++        return false;
++    }
++    properties.shape.with_prototype(|prototype| {
++        prototype.is_some_and(|prototype| JsObject::equals(prototype, expected_proto))
++    })
++}
++
++/// Checks a builtin prototype object for an absent own `toJSON` and the expected parent prototype.
++fn plain_prototype_has_no_json_to_json(
++    proto: &JsObject,
++    expected_parent: Option<&JsObject>,
++    to_json: &PropertyKey,
++) -> bool {
++    if !has_ordinary_get_own_property(proto) {
++        return false;
++    }
++    let borrowed = proto.borrow();
++    let properties = borrowed.properties();
++    if properties.shape.lookup(to_json).is_some() {
++        return false;
++    }
++    match expected_parent {
++        None => properties.shape.with_prototype(|parent| parent.is_none()),
++        Some(expected) => properties.shape.with_prototype(|parent| {
++            parent.is_some_and(|parent| JsObject::equals(parent, expected))
++        }),
++    }
++}
++
++/// Initial capacity of a stringify output buffer, covering typical small documents in one
++/// allocation instead of doubling from 8 bytes.
++const JSON_BUF_INITIAL_CAPACITY: usize = 128;
++
++/// Largest Latin-1 output buffer retained by the thread pool between `JSON.stringify` calls.
++const JSON_BUF_POOL_MAX_CAPACITY: usize = 64 * 1024;
++
++thread_local! {
++    static JSON_BUF_POOL: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
++}
++
++/// Takes the thread's reusable output buffer, allocating one on first use.
++fn take_json_output_buffer() -> Vec<u8> {
++    JSON_BUF_POOL
++        .try_with(|pool| {
++            let mut pooled = pool.borrow_mut();
++            if pooled.capacity() == 0 {
++                Vec::with_capacity(JSON_BUF_INITIAL_CAPACITY)
++            } else {
++                std::mem::take(&mut *pooled)
++            }
++        })
++        .unwrap_or_else(|_| Vec::with_capacity(JSON_BUF_INITIAL_CAPACITY))
++}
++
++/// Returns a Latin-1 output buffer to the thread pool when it is small enough to retain.
++fn recycle_json_output_buffer(mut buffer: Vec<u8>) {
++    if buffer.capacity() > JSON_BUF_POOL_MAX_CAPACITY {
++        return;
++    }
++    buffer.clear();
++    let _ = JSON_BUF_POOL.try_with(|pool| {
++        if let Ok(mut pooled) = pool.try_borrow_mut()
++            && buffer.capacity() > pooled.capacity()
++        {
++            *pooled = buffer;
++        }
++    });
++}
++
++/// JSON text under construction by `JSON.stringify`.
++///
++/// Output starts as Latin-1, so ASCII JSON stays one byte per code unit, and promotes to UTF-16
++/// only when a code unit above `0xFF` is written. Appending is amortized O(1), so serialization
++/// is linear in the output size instead of allocating a `JsString` per primitive and re-flattening
++/// every container.
++enum JsonBuf {
++    Latin1(Vec<u8>),
++    Utf16(Vec<u16>),
++}
++
++impl JsonBuf {
++    fn new() -> Self {
++        Self::Latin1(take_json_output_buffer())
++    }
++
++    /// Number of code units written so far.
++    fn len(&self) -> usize {
++        match self {
++            Self::Latin1(bytes) => bytes.len(),
++            Self::Utf16(units) => units.len(),
++        }
++    }
++
++    /// Drops everything after the first `len` code units.
++    fn truncate(&mut self, len: usize) {
++        match self {
++            Self::Latin1(bytes) => bytes.truncate(len),
++            Self::Utf16(units) => units.truncate(len),
++        }
++    }
++
++    /// Appends ASCII text.
++    #[inline]
++    fn push_ascii(&mut self, text: &str) {
++        debug_assert!(text.is_ascii());
++        match self {
++            Self::Latin1(bytes) => bytes.extend_from_slice(text.as_bytes()),
++            Self::Utf16(units) => units.extend(text.bytes().map(u16::from)),
++        }
++    }
++
++    /// Appends one UTF-16 code unit, promoting the buffer to UTF-16 when it cannot stay Latin-1.
++    #[cold]
++    #[inline(never)]
++    fn push_code_unit(&mut self, unit: u16) {
++        if let Self::Utf16(units) = self {
++            units.push(unit);
++            return;
++        }
++        if let Self::Latin1(bytes) = self {
++            if let Ok(byte) = u8::try_from(unit) {
++                bytes.push(byte);
++                return;
++            }
++        }
++        self.promote_to_utf16();
++        if let Self::Utf16(units) = self {
++            units.push(unit);
++        }
++    }
++
++    /// Converts the accumulated Latin-1 output to UTF-16. No-op once promoted.
++    #[cold]
++    #[inline(never)]
++    fn promote_to_utf16(&mut self) {
++        if let Self::Latin1(bytes) = self {
++            let units = bytes.iter().map(|&byte| u16::from(byte)).collect();
++            let old = std::mem::take(bytes);
++            recycle_json_output_buffer(old);
++            *self = Self::Utf16(units);
++        }
++    }
++
++    /// Appends a slice of Latin-1 code units in bulk.
++    #[inline]
++    fn push_latin1_slice(&mut self, slice: &[u8]) {
++        match self {
++            Self::Latin1(bytes) => bytes.extend_from_slice(slice),
++            Self::Utf16(units) => units.extend(slice.iter().map(|&byte| u16::from(byte))),
++        }
++    }
++
++    /// Appends a slice of UTF-16 code units in bulk, promoting to UTF-16 only when needed.
++    fn push_utf16_slice(&mut self, units: &[u16]) {
++        if let Self::Utf16(dst) = self {
++            dst.extend_from_slice(units);
++            return;
++        }
++        if units.iter().all(|&unit| unit <= u16::from(u8::MAX)) {
++            if let Self::Latin1(bytes) = self {
++                bytes.extend(units.iter().map(|&unit| unit as u8));
++            }
++            return;
++        }
++        self.promote_to_utf16();
++        if let Self::Utf16(dst) = self {
++            dst.extend_from_slice(units);
++        }
++    }
++
++    /// Appends a signed 32-bit integer in decimal without formatting through a string.
++    fn push_i32(&mut self, value: i32) {
++        let mut buffer = [0u8; 11];
++        let mut number = value.unsigned_abs();
++        let mut position = buffer.len();
++        loop {
++            position -= 1;
++            buffer[position] = b'0' + (number % 10) as u8;
++            number /= 10;
++            if number == 0 {
++                break;
++            }
++        }
++        if value < 0 {
++            position -= 1;
++            buffer[position] = b'-';
++        }
++        self.push_latin1_slice(&buffer[position..]);
++    }
++
++    /// Appends the code units of `text`.
++    fn push_js_str(&mut self, text: JsStr<'_>) {
++        match text.variant() {
++            JsStrVariant::Latin1(bytes) => self.push_latin1_slice(bytes),
++            JsStrVariant::Utf16(units) => self.push_utf16_slice(units),
++        }
++    }
++
++    /// Appends `value` quoted and escaped per `QuoteJSONString`.
++    ///
++    /// More information:
++    ///  - [ECMAScript reference][spec]
++    ///
++    /// [spec]: https://tc39.es/ecma262/#sec-quotejsonstring
++    fn push_quoted_json_str(&mut self, value: JsStr<'_>) {
++        // 1. Let product be the String value consisting solely of the code unit 0x0022 (QUOTATION MARK).
++        match (self, value.variant()) {
++            (Self::Latin1(out), JsStrVariant::Latin1(bytes)) => {
++                out.push(b'"');
++                push_quoted_latin1_into(out, bytes);
++                out.push(b'"');
++            }
++            (buf, variant) => {
++                buf.push_ascii("\"");
++                match variant {
++                    JsStrVariant::Latin1(bytes) => buf.push_quoted_latin1(bytes),
++                    JsStrVariant::Utf16(units) => buf.push_quoted_utf16(units),
+                 }
+-            };
++                // 3. Set product to the string-concatenation of product and the code unit 0x0022 (QUOTATION MARK).
++                buf.push_ascii("\"");
++            }
++        }
++    }
+
+-            // b. If strP is undefined, then
+-            if let Some(str_p) = str_p {
+-                // i. Append strP to partial.
+-                partial.push(Cow::Owned(str_p.iter().collect::<_>()));
+-            // c. Else,
++    /// Appends the escaped Latin-1 code units of a string, bulk-copying clean runs.
++    fn push_quoted_latin1(&mut self, bytes: &[u8]) {
++        let mut start = 0;
++        let mut index = 0;
++        while index < bytes.len() {
++            let byte = bytes[index];
++            if byte < 0x20 || byte == b'"' || byte == b'\\' {
++                if start < index {
++                    self.push_latin1_slice(&bytes[start..index]);
++                }
++                self.push_latin1_escape(byte);
++                index += 1;
++                start = index;
+             } else {
+-                // i. Append "null" to partial.
+-                partial.push(Cow::Borrowed(utf16!("null")));
++                index += 1;
+             }
++        }
++        if start < bytes.len() {
++            self.push_latin1_slice(&bytes[start..]);
++        }
++    }
+
+-            // d. Set index to index + 1.
+-            index += 1;
++    /// Appends the escape sequence for a Latin-1 byte that needs quoting.
++    #[cold]
++    #[inline(never)]
++    fn push_latin1_escape(&mut self, byte: u8) {
++        match byte {
++            0x08 => self.push_ascii(r"\b"),
++            0x09 => self.push_ascii(r"\t"),
++            0x0A => self.push_ascii(r"\n"),
++            0x0C => self.push_ascii(r"\f"),
++            0x0D => self.push_ascii(r"\r"),
++            b'"' => self.push_ascii(r#"\""#),
++            b'\\' => self.push_ascii(r"\\"),
++            _ => self.push_unicode_escape(u16::from(byte)),
+         }
++    }
+
+-        // 9. If partial is empty, then
+-        let r#final = if partial.is_empty() {
+-            // a. Let final be "[]".
+-            js_string!("[]")
+-        // 10. Else,
+-        } else {
+-            // a. If state.[[Gap]] is the empty String, then
+-            if state.gap.is_empty() {
+-                // i. Let properties be the String value formed by concatenating all the element Strings of partial
+-                //    with each adjacent pair of Strings separated with the code unit 0x002C (COMMA).
+-                //    A comma is not inserted either before the first String or after the last String.
+-                // ii. Let final be the string-concatenation of "[", properties, and "]".
+-                let separator = utf16!(",");
+-                let result = once(utf16!("["))
+-                    .chain(Itertools::intersperse(
+-                        partial.iter().map(Cow::as_ref),
+-                        separator,
+-                    ))
+-                    .chain(once(utf16!("]")))
+-                    .flatten()
+-                    .copied()
+-                    .collect::<Vec<_>>();
+-                js_string!(&result[..])
+-            // b. Else,
++    /// Appends the escaped UTF-16 code units of a string, bulk-copying clean runs and
++    /// keeping valid surrogate pairs together.
++    #[cold]
++    #[inline(never)]
++    fn push_quoted_utf16(&mut self, units: &[u16]) {
++        let mut start = 0;
++        let mut index = 0;
++        while index < units.len() {
++            let unit = units[index];
++            let mut escape = false;
++            if unit < 0x20 || unit == u16::from(b'"') || unit == u16::from(b'\\') {
++                escape = true;
++            } else if (0xD800..=0xDBFF).contains(&unit) {
++                if index + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[index + 1]) {
++                    index += 2;
++                    continue;
++                }
++                escape = true;
++            } else if (0xDC00..=0xDFFF).contains(&unit) {
++                escape = true;
++            }
++            if escape {
++                if start < index {
++                    self.push_utf16_slice(&units[start..index]);
++                }
++                match unit {
++                    0x08 => self.push_ascii(r"\b"),
++                    0x09 => self.push_ascii(r"\t"),
++                    0x0A => self.push_ascii(r"\n"),
++                    0x0C => self.push_ascii(r"\f"),
++                    0x0D => self.push_ascii(r"\r"),
++                    0x0022 => self.push_ascii(r#"\""#),
++                    0x005C => self.push_ascii(r"\\"),
++                    _ => self.push_unicode_escape(unit),
++                }
++                index += 1;
++                start = index;
+             } else {
+-                // i. Let separator be the string-concatenation of the code unit 0x002C (COMMA),
+-                //    the code unit 0x000A (LINE FEED), and state.[[Indent]].
+-                let mut separator = utf16!(",\n").to_vec();
+-                separator.extend(state.indent.iter());
+-                // ii. Let properties be the String value formed by concatenating all the element Strings of partial
+-                //     with each adjacent pair of Strings separated with separator.
+-                //     The separator String is not inserted either before the first String or after the last String.
+-                // iii. Let final be the string-concatenation of "[", the code unit 0x000A (LINE FEED), state.[[Indent]], properties, the code unit 0x000A (LINE FEED), stepback, and "]".
+-                let indent_vec = state.indent.to_vec();
+-                let stepback_vec = stepback.to_vec();
+-                let result = [utf16!("[\n"), &indent_vec[..]]
+-                    .into_iter()
+-                    .chain(Itertools::intersperse(
+-                        partial.iter().map(Cow::as_ref),
+-                        &separator,
+-                    ))
+-                    .chain([utf16!("\n"), &stepback_vec[..], utf16!("]")])
+-                    .flatten()
+-                    .copied()
+-                    .collect::<Vec<_>>();
+-                js_string!(&result[..])
++                index += 1;
+             }
++        }
++        if start < units.len() {
++            self.push_utf16_slice(&units[start..]);
++        }
++    }
++
++    /// Appends the `UnicodeEscape` of `unit`.
++    #[cold]
++    #[inline(never)]
++    fn push_unicode_escape(&mut self, unit: u16) {
++        self.push_ascii(r"\u");
++        self.push_code_unit(to_hex_digit(unit >> 12));
++        self.push_code_unit(to_hex_digit((unit >> 8) & 0xF));
++        self.push_code_unit(to_hex_digit((unit >> 4) & 0xF));
++        self.push_code_unit(to_hex_digit(unit & 0xF));
++    }
++
++    /// Builds the final `JsString`, copying the accumulated code units once.
++    fn finish(self) -> JsString {
++        match &self {
++            Self::Latin1(bytes) => JsString::from(JsStr::latin1(bytes)),
++            Self::Utf16(units) => JsString::from(JsStr::utf16(units)),
++        }
++    }
++}
++
++impl Drop for JsonBuf {
++    fn drop(&mut self) {
++        if let Self::Latin1(bytes) = self {
++            let buffer = std::mem::take(bytes);
++            recycle_json_output_buffer(buffer);
++        }
++    }
++}
++
++/// Appends `bytes` escaped per `QuoteJSONString` directly into a Latin-1 output buffer.
++fn push_quoted_latin1_into(out: &mut Vec<u8>, bytes: &[u8]) {
++    const LOW_BITS: u64 = 0x0101_0101_0101_0101;
++    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
++    const CONTROL_LIMIT: u64 = 0x2020_2020_2020_2020;
++    const QUOTES: u64 = 0x2222_2222_2222_2222;
++    const BACKSLASHES: u64 = 0x5c5c_5c5c_5c5c_5c5c;
++    let mut start = 0usize;
++    let mut index = 0usize;
++    while index < bytes.len() {
++        let mut special = None;
++        while index + 8 <= bytes.len() {
++            let Ok(chunk) = <&[u8; 8]>::try_from(&bytes[index..index + 8]) else {
++                break;
++            };
++            let word = u64::from_le_bytes(*chunk);
++            let less = word.wrapping_sub(CONTROL_LIMIT) & !word & HIGH_BITS;
++            let quote = {
++                let x = word ^ QUOTES;
++                x.wrapping_sub(LOW_BITS) & !x & HIGH_BITS
++            };
++            let backslash = {
++                let x = word ^ BACKSLASHES;
++                x.wrapping_sub(LOW_BITS) & !x & HIGH_BITS
++            };
++            let mask = less | quote | backslash;
++            if mask != 0 {
++                special = Some(index + (mask.trailing_zeros() as usize >> 3));
++                break;
++            }
++            index += 8;
++        }
++        if special.is_none() {
++            while index < bytes.len() {
++                let byte = bytes[index];
++                if byte < 0x20 || byte == b'"' || byte == b'\\' {
++                    special = Some(index);
++                    break;
++                }
++                index += 1;
++            }
++        }
++        let Some(position) = special else {
++            break;
+         };
++        if start < position {
++            out.extend_from_slice(&bytes[start..position]);
++        }
++        push_latin1_escape_into(out, bytes[position]);
++        index = position + 1;
++        start = index;
++    }
++    if start < bytes.len() {
++        out.extend_from_slice(&bytes[start..]);
++    }
++}
+
+-        // 12. Set state.[[Indent]] to stepback.
+-        state.indent = stepback;
++/// Appends the escape sequence for a Latin-1 byte that needs quoting.
++#[cold]
++#[inline(never)]
++fn push_latin1_escape_into(out: &mut Vec<u8>, byte: u8) {
++    match byte {
++        0x08 => out.extend_from_slice(br"\b"),
++        0x09 => out.extend_from_slice(br"\t"),
++        0x0A => out.extend_from_slice(br"\n"),
++        0x0C => out.extend_from_slice(br"\f"),
++        0x0D => out.extend_from_slice(br"\r"),
++        b'"' => out.extend_from_slice(br#"\""#),
++        b'\\' => out.extend_from_slice(br"\\"),
++        _ => {
++            out.extend_from_slice(br"\u00");
++            out.push(hex_digit_byte(byte >> 4));
++            out.push(hex_digit_byte(byte & 0xF));
++        }
++    }
++}
+
+-        // 11. Remove value from state.[[Stack]].
+-        let removed = state.stack_set.remove(value);
+-        debug_assert!(removed);
++/// Converts a nibble (0-15) to its lowercase hex digit as a byte.
++const fn hex_digit_byte(val: u8) -> u8 {
++    match val & 0xF {
++        v @ 0..=9 => b'0' + v,
++        v => b'a' + (v - 10),
++    }
++}
+
+-        // 13. Return final.
+-        Ok(r#final)
++/// Sentinel slot for a snapshot key whose value cannot be read directly from storage.
++const JSON_OBJECT_NO_SLOT: u32 = u32::MAX;
++
++/// One snapshot of an enumerable own string key and its shared-shape data slot, if any.
++struct OwnKey {
++    key: JsString,
++    slot: u32,
++}
++
++/// Enumerable own string keys of an object, kept inline for small shapes.
++#[allow(variant_size_differences)]
++enum ObjectKeyList {
++    Inline(ArrayVec<OwnKey, 4>),
++    Spilled(Vec<OwnKey>),
++}
++
++impl ObjectKeyList {
++    fn new() -> Self {
++        Self::Inline(ArrayVec::new())
++    }
++
++    fn push(&mut self, key: JsString, slot: u32) {
++        let entry = OwnKey { key, slot };
++        let spill = match self {
++            Self::Inline(keys) if keys.len() < keys.capacity() => {
++                keys.push(entry);
++                return;
++            }
++            Self::Inline(keys) => {
++                let mut spilled = Vec::with_capacity(keys.len() * 2 + 1);
++                spilled.extend(keys.drain(..));
++                spilled.push(entry);
++                spilled
++            }
++            Self::Spilled(keys) => {
++                keys.push(entry);
++                return;
++            }
++        };
++        *self = Self::Spilled(spill);
++    }
++
++    fn as_slice(&self) -> &[OwnKey] {
++        match self {
++            Self::Inline(keys) => keys.as_slice(),
++            Self::Spilled(keys) => keys.as_slice(),
++        }
++    }
++}
++
++/// Result of the `toJSON`, replacer and wrapper-unwrapping steps of `SerializeJSONProperty`.
++#[allow(variant_size_differences)]
++enum JsonPreparedValue {
++    /// Output is already decided: `true` when written, `false` when omitted.
++    Done(bool),
++    /// The resolved value still needs primitive or container serialization.
++    Value(JsValue),
++}
++
++/// Cycle-detection stack for `SerializeJSONObject` and `SerializeJSONArray`.
++/// Nesting is usually shallow, so the active objects stay inline; deeper documents
++/// spill to a hash set that keeps lookups constant time.
++enum JsonStack {
++    Inline(ArrayVec<JsObject, 8>),
++    Spilled(FxHashSet<JsObject>),
++}
++
++impl JsonStack {
++    fn new() -> Self {
++        Self::Inline(ArrayVec::new())
++    }
++
++    fn insert(&mut self, value: &JsObject) -> bool {
++        match self {
++            Self::Inline(stack) => {
++                if stack.iter().any(|entry| entry == value) {
++                    return false;
++                }
++                if stack.len() < stack.capacity() {
++                    stack.push(value.clone());
++                    return true;
++                }
++                let mut spilled = FxHashSet::default();
++                spilled.reserve(stack.len() + 1);
++                for entry in stack.drain(..) {
++                    spilled.insert(entry);
++                }
++                spilled.insert(value.clone());
++                *self = Self::Spilled(spilled);
++                true
++            }
++            Self::Spilled(set) => set.insert(value.clone()),
++        }
++    }
++
++    fn remove(&mut self, value: &JsObject) -> bool {
++        match self {
++            Self::Inline(stack) => {
++                let Some(index) = stack.iter().rposition(|entry| entry == value) else {
++                    return false;
++                };
++                stack.remove(index);
++                true
++            }
++            Self::Spilled(set) => set.remove(value),
++        }
+     }
+ }
+
+ struct StateRecord {
+     replacer_function: Option<JsObject>,
+-    stack_set: FxHashSet<JsObject>,
++    stack_set: JsonStack,
+     indent: JsString,
+     gap: JsString,
+     property_list: Option<Vec<JsString>>,
++    /// Output shared by every recursive `SerializeJSON*` call.
++    out: JsonBuf,
++}
++
++impl StateRecord {
++    /// Whether stringify is using the compact form with no replacer, where the fast
++    /// object and array paths can write directly without indentation.
++    fn is_fast_compact(&self) -> bool {
++        self.replacer_function.is_none() && self.property_list.is_none() && self.gap.is_empty()
++    }
+ }
+diff --git a/src/builtins/json/tests.rs b/src/builtins/json/tests.rs
+index 6c58066..9f2b0fa 100644
+--- a/src/builtins/json/tests.rs
++++ b/src/builtins/json/tests.rs
+@@ -342,3 +342,559 @@ fn json_stringify_cyclic_nested_object_throws_type_error() {
+         "cyclic object value",
+     )]);
+ }
++
++#[test]
++fn json_parse_negative_zero() {
++    run_test_actions([
++        TestAction::assert("Object.is(JSON.parse('-0'), -0)"),
++        TestAction::assert("Object.is(JSON.parse('-0.0'), -0)"),
++        TestAction::assert("Object.is(JSON.parse('-0e0'), -0)"),
++        TestAction::assert("Object.is(JSON.parse('0'), 0)"),
++        TestAction::assert_eq("JSON.stringify(JSON.parse('-0'))", js_str!("0")),
++    ]);
++}
++
++#[test]
++fn json_parse_number_boundaries() {
++    run_test_actions([
++        TestAction::assert_eq("JSON.parse('1e308')", JsValue::from(1e308)),
++        TestAction::assert_eq("JSON.parse('-1e308')", JsValue::from(-1e308)),
++        TestAction::assert("JSON.parse('9007199254740993') === 9007199254740992"),
++        TestAction::assert("JSON.parse('-9007199254740993') === -9007199254740992"),
++        TestAction::assert("JSON.parse('2147483647') === 2147483647"),
++        TestAction::assert("JSON.parse('2147483648') === 2147483648"),
++        TestAction::assert("JSON.parse('-2147483648') === -2147483648"),
++        TestAction::assert("JSON.parse('-2147483649') === -2147483649"),
++        TestAction::assert_eq(
++            "JSON.parse('123456789012345678901234567890')",
++            JsValue::from(123_456_789_012_345_678_901_234_567_890.0),
++        ),
++        TestAction::assert_eq("JSON.parse('1.5')", JsValue::from(1.5)),
++    ]);
++}
++
++#[test]
++fn json_parse_rounds_floats_exactly() {
++    // `serde_json`'s default float path multiplies a `u64` significand by a power of ten, which
++    // is off by one ULP for these inputs; `float_roundtrip` parses them exactly like the reviver
++    // path's own number literal parser, so both agree with the double the source text names.
++    run_test_actions([
++        TestAction::assert(
++            r#"JSON.parse('{"lng":-122.41941550000001}').lng === -122.41941550000001"#,
++        ),
++        TestAction::assert("JSON.parse('20.000002000000002') === 20.000002000000002"),
++        TestAction::assert("JSON.parse('1.0000000000000001e23') === 1.0000000000000001e23"),
++        TestAction::assert(
++            "JSON.parse('2.2250738585072011e-308') === 2.2250738585072011e-308",
++        ),
++        // Negative control: the single-pass and reviver paths must produce the same double. The
++        // object case compares the property, since two parsed objects are never `===`.
++        TestAction::run(
++            r#"var exact = ['{"lng":-122.41941550000001}', '20.000002000000002', '1.0000000000000001e23', '2.2250738585072011e-308'];"#,
++        ),
++        TestAction::assert(
++            r#"JSON.parse(exact[0]).lng === JSON.parse(exact[0], (k, v) => v).lng"#,
++        ),
++        TestAction::assert_eq(
++            "exact.slice(1).map(s => JSON.parse(s) === JSON.parse(s, (k, v) => v)).join(',')",
++            js_str!("true,true,true"),
++        ),
++        // Every finite double must survive `JSON.stringify` -> `JSON.parse` unchanged.
++        TestAction::assert(indoc! {r#"
++            (() => {
++                for (let i = 0; i < 200; i++) {
++                    const x = (i * 1.0000001) * Math.pow(10, (i % 40) - 20);
++                    if (JSON.parse(JSON.stringify(x)) !== x) return false;
++                }
++                return true;
++            })()
++        "#}),
++    ]);
++}
++
++#[test]
++fn json_parse_duplicate_keys_keep_first_position_and_last_value() {
++    run_test_actions([
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('{"a":1,"b":2,"a":3}'))"#,
++            js_str!(r#"{"a":3,"b":2}"#),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('{"0":1,"0":2}'))"#,
++            js_str!(r#"{"0":2}"#),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('{"a":{"x":1},"a":[2]}'))"#,
++            js_str!(r#"{"a":[2]}"#),
++        ),
++    ]);
++}
++
++#[test]
++fn json_parse_proto_key_is_an_own_data_property() {
++    run_test_actions([
++        TestAction::run(r#"var parsed = JSON.parse('{"__proto__":{"polluted":true}}');"#),
++        TestAction::assert("Object.getPrototypeOf(parsed) === Object.prototype"),
++        TestAction::assert("Object.prototype.hasOwnProperty.call(parsed, '__proto__')"),
++        TestAction::assert("parsed.__proto__.polluted === true"),
++        TestAction::assert("({}).polluted === undefined"),
++        TestAction::assert_eq("Object.keys(parsed).length", JsValue::from(1)),
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('{"__proto__":1}'))"#,
++            js_str!(r#"{"__proto__":1}"#),
++        ),
++    ]);
++}
++
++#[test]
++fn json_parse_nested_containers() {
++    run_test_actions([
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('{"a":[1,{"b":[true,false,null]}],"c":"d"}'))"#,
++            js_str!(r#"{"a":[1,{"b":[true,false,null]}],"c":"d"}"#),
++        ),
++        TestAction::assert("Array.isArray(JSON.parse('[]'))"),
++        TestAction::assert_eq("JSON.parse('[]').length", JsValue::from(0)),
++        TestAction::assert_eq("JSON.parse('[[]]').length", JsValue::from(1)),
++        TestAction::assert_eq("JSON.parse('[[1],[2,3]]')[1][1]", JsValue::from(3)),
++        TestAction::assert("Object.getPrototypeOf(JSON.parse('{}')) === Object.prototype"),
++        TestAction::assert("Array.isArray(JSON.parse('[[]]')[0])"),
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('[[[{"a":[]}]]]'))"#,
++            js_str!(r#"[[[{"a":[]}]]]"#),
++        ),
++    ]);
++}
++
++#[test]
++fn json_parse_string_escapes() {
++    run_test_actions([
++        TestAction::assert_eq(
++            r#"JSON.parse('"a\\u00e9\\n\\uD83D\\uDE00"')"#,
++            js_str!("aé\n😀"),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.parse('"\\\\ \\" \\/ \\b \\f \\n \\r \\t"')"#,
++            js_str!("\\ \" / \u{8} \u{c} \n \r \t"),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('"\\u00e9"'))"#,
++            js_str!(r#""é""#),
++        ),
++    ]);
++}
++
++#[test]
++fn json_parse_rejects_invalid_json() {
++    run_test_actions([
++        TestAction::assert(
++            r#"(() => { try { JSON.parse('{'); return false; } catch (e) { return e instanceof SyntaxError; } })()"#,
++        ),
++        TestAction::assert(
++            r#"(() => { try { JSON.parse('{"a":1} x'); return false; } catch (e) { return e instanceof SyntaxError; } })()"#,
++        ),
++        TestAction::assert(
++            r#"(() => { try { JSON.parse('{"a":1}{}'); return false; } catch (e) { return e instanceof SyntaxError; } })()"#,
++        ),
++        TestAction::assert(
++            r#"(() => { try { JSON.parse('{"a":1,}'); return false; } catch (e) { return e instanceof SyntaxError; } })()"#,
++        ),
++        TestAction::assert(
++            r#"(() => { try { JSON.parse("[1,]"); return false; } catch (e) { return e instanceof SyntaxError; } })()"#,
++        ),
++        TestAction::assert(
++            r#"(() => { try { JSON.parse('undefined'); return false; } catch (e) { return e instanceof SyntaxError; } })()"#,
++        ),
++        TestAction::assert(
++            r#"(() => { try { JSON.parse(''); return false; } catch (e) { return e instanceof SyntaxError; } })()"#,
++        ),
++        // Lone surrogates are rejected before this change as well: `serde_json` validates the text
++        // up front, so the single-pass path must keep throwing the same `SyntaxError`.
++        TestAction::assert(
++            r#"(() => { try { JSON.parse('"\\uD800"'); return false; } catch (e) { return e instanceof SyntaxError; } })()"#,
++        ),
++    ]);
++}
++
++#[test]
++fn json_parse_escaped_and_repeated_keys() {
++    run_test_actions([
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('{"a\\u0062":1}'))"#,
++            js_str!(r#"{"ab":1}"#),
++        ),
++        // The first key is borrowed (and cached), the second is escaped; the cache still matches.
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('{"ab":1,"a\\u0062":2}'))"#,
++            js_str!(r#"{"ab":2}"#),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('[{"k":1},{"k":2},{"k":3}]'))"#,
++            js_str!(r#"[{"k":1},{"k":2},{"k":3}]"#),
++        ),
++    ]);
++}
++
++#[test]
++fn json_parse_reviver_path_still_works() {
++    run_test_actions([
++        // The reviver path still gets `context.source` for primitives.
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('[123]', (k, v, ctx) => k === '0' ? ctx.source : v))"#,
++            js_str!(r#"["123"]"#),
++        ),
++        // Negative control: the single-pass and reviver paths must agree on the same input.
++        TestAction::run(
++            r#"var src = '{"a":1,"b":[true,null,"x"],"__proto__":{"p":1},"a":2}';"#,
++        ),
++        TestAction::run("var plain = JSON.parse(src);"),
++        TestAction::run("var revived = JSON.parse(src, (k, v) => v);"),
++        TestAction::assert_eq("JSON.stringify(plain)", js_str!(r#"{"a":2,"b":[true,null,"x"],"__proto__":{"p":1}}"#)),
++        TestAction::assert("JSON.stringify(plain) === JSON.stringify(revived)"),
++        TestAction::assert("Object.getPrototypeOf(plain) === Object.prototype"),
++        TestAction::assert("Object.getPrototypeOf(revived) === Object.prototype"),
++    ]);
++}
++
++#[test]
++fn json_stringify_latin1_and_utf16_output() {
++    run_test_actions([
++        TestAction::assert_eq(r#"JSON.stringify("é")"#, js_str!(r#""é""#)),
++        TestAction::assert_eq(r#"JSON.stringify("😀")"#, js_str!(r#""😀""#)),
++        TestAction::assert_eq(
++            r#"JSON.stringify({a: "é", b: "😀"})"#,
++            js_str!(r#"{"a":"é","b":"😀"}"#),
++        ),
++        TestAction::assert_eq(r#"JSON.stringify("\uD800")"#, js_str!(r#""\ud800""#)),
++        TestAction::assert_eq(r#"JSON.stringify("\uDFFF")"#, js_str!(r#""\udfff""#)),
++        TestAction::assert_eq(r#"JSON.stringify("\u0001")"#, js_str!(r#""\u0001""#)),
++        TestAction::assert_eq(
++            r#"JSON.stringify({"\uD800": 1})"#,
++            js_str!(r#"{"\ud800":1}"#),
++        ),
++        TestAction::assert_eq(r#"JSON.stringify("\b\t\n\f\r")"#, js_str!(r#""\b\t\n\f\r""#)),
++        TestAction::assert_eq(r#"JSON.stringify('"\\')"#, js_str!(r#""\"\\""#)),
++        TestAction::assert_eq(r#"JSON.stringify("😀", null, 1)"#, js_str!(r#""😀""#)),
++    ]);
++}
++
++#[test]
++fn json_stringify_to_json_hook() {
++    run_test_actions([
++        TestAction::assert_eq(
++            r#"JSON.stringify({a: {toJSON() { return 1; }}})"#,
++            js_str!(r#"{"a":1}"#),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify({toJSON(key) { return key; }})"#,
++            js_str!(r#""""#),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify({a: {toJSON(key) { return key; }}})"#,
++            js_str!(r#"{"a":"a"}"#),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify({a: {toJSON() { return undefined; }}, b: 1})"#,
++            js_str!(r#"{"b":1}"#),
++        ),
++        // `toJSON` must still run once per property, in property order, even for omitted values.
++        TestAction::run("var log = [];"),
++        TestAction::assert_eq(
++            r#"JSON.stringify({
++                a: {toJSON() { log.push('a'); }},
++                b: {toJSON() { log.push('b'); return 1; }}
++            })"#,
++            js_str!(r#"{"b":1}"#),
++        ),
++        TestAction::assert_eq("log.join(',')", js_str!("a,b")),
++    ]);
++}
++
++#[test]
++fn json_stringify_getters_run_in_property_order() {
++    run_test_actions([
++        TestAction::run(indoc! {r#"
++            var order = [];
++            var getters = {};
++            Object.defineProperty(getters, 'a', {
++                enumerable: true,
++                get() { order.push('a'); return 1; },
++            });
++            Object.defineProperty(getters, 'b', {
++                enumerable: true,
++                get() { order.push('b'); return undefined; },
++            });
++            Object.defineProperty(getters, 'c', {
++                enumerable: true,
++                get() { order.push('c'); return 2; },
++            });
++        "#}),
++        TestAction::assert_eq(
++            "JSON.stringify(getters)",
++            js_str!(r#"{"a":1,"c":2}"#),
++        ),
++        TestAction::assert_eq("order.join(',')", js_str!("a,b,c")),
++    ]);
++}
++
++#[test]
++fn json_stringify_boxed_primitives() {
++    run_test_actions([
++        TestAction::assert_eq(
++            "JSON.stringify({a: new Number(1.5), b: new String('x'), c: new Boolean(true)})",
++            js_str!(r#"{"a":1.5,"b":"x","c":true}"#),
++        ),
++        TestAction::assert_eq(
++            "JSON.stringify([new Number(NaN), new Number(-0)])",
++            js_str!("[null,0]"),
++        ),
++        TestAction::assert_eq(
++            "JSON.stringify({a: new Number(Infinity)})",
++            js_str!(r#"{"a":null}"#),
++        ),
++    ]);
++}
++
++#[test]
++fn json_stringify_sparse_arrays() {
++    run_test_actions([
++        TestAction::assert_eq("JSON.stringify([, 1, , 2, ,])", js_str!("[null,1,null,2,null]")),
++        TestAction::assert_eq("JSON.stringify(new Array(3))", js_str!("[null,null,null]")),
++        TestAction::assert_eq(
++            "JSON.stringify([, 1], null, 2)",
++            js_string!(indoc! {r#"
++                [
++                  null,
++                  1
++                ]"#}),
++        ),
++    ]);
++}
++
++#[test]
++fn json_stringify_pretty_print_nested_buffered() {
++    run_test_actions([
++        TestAction::assert_eq(
++            "JSON.stringify({a: [1, {b: 2}]}, null, 2)",
++            js_string!(indoc! {r#"
++                {
++                  "a": [
++                    1,
++                    {
++                      "b": 2
++                    }
++                  ]
++                }"#}),
++        ),
++        TestAction::assert_eq("JSON.stringify({}, null, 2)", js_str!("{}")),
++        TestAction::assert_eq("JSON.stringify({a: undefined}, null, 2)", js_str!("{}")),
++        TestAction::assert_eq(
++            "JSON.stringify({a: undefined, b: 1}, null, 2)",
++            js_string!(indoc! {r#"
++                {
++                  "b": 1
++                }"#}),
++        ),
++        TestAction::assert_eq("JSON.stringify([], null, 2)", js_str!("[]")),
++        TestAction::assert_eq(
++            "JSON.stringify([undefined], null, 2)",
++            js_string!(indoc! {r#"
++                [
++                  null
++                ]"#}),
++        ),
++    ]);
++}
++
++#[test]
++fn json_stringify_bigint_throws_type_error() {
++    run_test_actions([TestAction::assert_native_error(
++        "JSON.stringify({a: 1n})",
++        JsNativeErrorKind::Type,
++        "cannot serialize bigint to JSON",
++    )]);
++}
++
++#[test]
++fn json_stringify_raw_json() {
++    run_test_actions([
++        TestAction::assert_eq(
++            "JSON.stringify({a: JSON.rawJSON('1')})",
++            js_str!(r#"{"a":1}"#),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify([JSON.rawJSON('"raw"')])"#,
++            js_str!(r#"["raw"]"#),
++        ),
++        TestAction::assert_eq(
++            "JSON.stringify({a: JSON.rawJSON('1')}, null, 2)",
++            js_string!(indoc! {r#"
++                {
++                  "a": 1
++                }"#}),
++        ),
++    ]);
++}
++
++#[test]
++fn json_stringify_fast_path_nested_and_dense_arrays() {
++    run_test_actions([
++        TestAction::assert_eq("JSON.stringify([1, 2, 3])", js_str!("[1,2,3]")),
++        TestAction::assert_eq(
++            "JSON.stringify([1.5, -2.5, 0])",
++            js_str!("[1.5,-2.5,0]"),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify([1, "two", null, true, false, undefined, Symbol()])"#,
++            js_str!(r#"[1,"two",null,true,false,null,null]"#),
++        ),
++        TestAction::assert_eq(
++            "JSON.stringify([NaN, Infinity, -Infinity, -0])",
++            js_str!("[null,null,null,0]"),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify({a: {b: [1, 2.5, "x"]}, c: [true, {d: "e"}], f: "plain"})"#,
++            js_str!(r#"{"a":{"b":[1,2.5,"x"]},"c":[true,{"d":"e"}],"f":"plain"}"#),
++        ),
++        // Fast path must agree with the replacer-function slow path.
++        TestAction::run(r#"var nested = {a: [1, 2.5, "x"], b: {c: [1, "a"], d: "e"}};"#),
++        TestAction::assert("JSON.stringify(nested) === JSON.stringify(nested, (k, v) => v)"),
++        // Strings with clean runs, escapes, non-Latin1 and lone surrogates.
++        TestAction::assert_eq(
++            r#"JSON.stringify({plain: "abcdef", esc: "a\"b\\c\nd", uni: "é😀"})"#,
++            js_string!(r#"{"plain":"abcdef","esc":"a\"b\\c\nd","uni":"é😀"}"#),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify("😀clean😀\uD800end")"#,
++            js_string!(r#""😀clean😀\ud800end""#),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify("\u0001\u001f")"#,
++            js_string!(r#""\u0001\u001f""#),
++        ),
++    ]);
++}
++
++#[test]
++fn json_stringify_fast_path_negative_controls() {
++    run_test_actions([
++        TestAction::assert_native_error(
++            "var c = {a: 1}; c.self = c; JSON.stringify(c);",
++            JsNativeErrorKind::Type,
++            "cyclic object value",
++        ),
++        TestAction::assert_native_error(
++            "JSON.stringify({a: [1n]})",
++            JsNativeErrorKind::Type,
++            "cannot serialize bigint to JSON",
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify({when: new Date(0)})"#,
++            js_str!(r#"{"when":"1970-01-01T00:00:00.000Z"}"#),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify({a: {toJSON(key) { return key + "!"; }}})"#,
++            js_str!(r#"{"a":"a!"}"#),
++        ),
++        TestAction::run("Object.prototype.toJSON = function(key) { return 'proto:' + key; };"),
++        TestAction::assert_eq(
++            r#"JSON.stringify({a: {b: 1}})"#,
++            js_str!(r#""proto:""#),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify([1, {x: 2}])"#,
++            js_str!(r#""proto:""#),
++        ),
++        TestAction::run("delete Object.prototype.toJSON;"),
++        // Getter side effects: keys are snapshotted and later values are re-read.
++        TestAction::run(indoc! {r#"
++            var getters = {};
++            Object.defineProperty(getters, 'a', {
++                enumerable: true,
++                get() { getters.b = 9; delete getters.c; return 1; },
++            });
++            getters.b = 2;
++            getters.c = 3;
++            var getterOut = JSON.stringify(getters);
++        "#}),
++        TestAction::assert_eq("getterOut", js_str!(r#"{"a":1,"b":9}"#)),
++        // A nested toJSON that mutates its parent must not change the key snapshot.
++        TestAction::run(indoc! {r#"
++            var parent = {a: {toJSON() { parent.b = 99; delete parent.c; return 1; }}, b: 2, c: 3};
++            var parentOut = JSON.stringify(parent);
++        "#}),
++        TestAction::assert_eq("parentOut", js_str!(r#"{"a":1,"b":99}"#)),
++        TestAction::run(indoc! {r#"
++            var hidden = {};
++            Object.defineProperty(hidden, 'seen', {value: 1, enumerable: true});
++            Object.defineProperty(hidden, 'hidden', {value: 2, enumerable: false});
++            hidden[Symbol('s')] = 3;
++        "#}),
++        TestAction::assert_eq("JSON.stringify(hidden)", js_str!(r#"{"seen":1}"#)),
++        TestAction::assert_eq(
++            r#"JSON.stringify({b: 1, "2": 2, "1": 3})"#,
++            js_str!(r#"{"1":3,"2":2,"b":1}"#),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('{"b":1,"2":2,"1":3}'))"#,
++            js_str!(r#"{"1":3,"2":2,"b":1}"#),
++        ),
++    ]);
++}
++
++#[test]
++fn json_stringify_dense_array_mutation_controls() {
++    run_test_actions([
++        TestAction::run("var a = [{toJSON() { a[1] = 5; return 1; }}, 2];"),
++        TestAction::assert_eq("JSON.stringify(a)", js_str!("[1,5]")),
++        TestAction::run("var b = [{toJSON() { b.push(3); return 1; }}, 2];"),
++        TestAction::assert_eq("JSON.stringify(b)", js_str!("[1,2]")),
++        TestAction::assert_eq("b.length", JsValue::from(3)),
++        TestAction::run("var c = [{toJSON() { c.length = 0; return 1; }}, 2];"),
++        TestAction::assert_eq("JSON.stringify(c)", js_str!("[1,null]")),
++        TestAction::assert_eq("c.length", JsValue::from(0)),
++        TestAction::assert_eq(
++            "JSON.stringify([, 1, , 2, ,])",
++            js_str!("[null,1,null,2,null]"),
++        ),
++    ]);
++}
++
++#[test]
++fn json_parse_fast_path_dense_and_properties() {
++    run_test_actions([
++        TestAction::assert_eq(
++            "JSON.stringify(JSON.parse('[1,2,3,4,5]'))",
++            js_str!("[1,2,3,4,5]"),
++        ),
++        TestAction::assert_eq(
++            "JSON.stringify(JSON.parse('[1.5,-0.0,2,3.25]'))",
++            js_str!("[1.5,0,2,3.25]"),
++        ),
++        TestAction::assert("Object.is(JSON.parse('[-0.0]')[0], -0)"),
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('["a","b\\nc",null,true,false,{"x":1}]'))"#,
++            js_string!(r#"["a","b\nc",null,true,false,{"x":1}]"#),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('{"a":1,"a":2}'))"#,
++            js_str!(r#"{"a":2}"#),
++        ),
++        TestAction::assert_eq(
++            r#"Object.keys(JSON.parse('{"a":1,"a":2}')).join(',')"#,
++            js_str!("a"),
++        ),
++        TestAction::run(
++            r#"var proto = JSON.parse('{"__proto__":{"x":1},"__proto__":{"x":2}}');"#,
++        ),
++        TestAction::assert("Object.getPrototypeOf(proto) === Object.prototype"),
++        TestAction::assert("Object.prototype.hasOwnProperty.call(proto, '__proto__')"),
++        TestAction::assert_eq("proto.__proto__.x", JsValue::from(2)),
++        TestAction::assert_eq("Object.keys(proto).length", JsValue::from(1)),
++        TestAction::assert_eq("({}).x", JsValue::undefined()),
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('{"a":[1,{"b":[true,false,null]}],"c":"d"}'))"#,
++            js_str!(r#"{"a":[1,{"b":[true,false,null]}],"c":"d"}"#),
++        ),
++    ]);
++}
