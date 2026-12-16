@@ -95,7 +95,7 @@ pub(crate) struct ResourceStore {
     broken_images: std::collections::HashSet<u64>,
     broken_fonts: std::collections::HashSet<u64>,
     #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-    patterns: RefCell<HashMap<PatternCacheKey, (Arc<[u8]>, anyrender::Pattern, usize, usize)>>,
+    patterns: RefCell<HashMap<PatternCacheKey, PatternCacheValue>>,
     #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
     pattern_order: RefCell<std::collections::VecDeque<PatternCacheKey>>,
     #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -2257,8 +2257,11 @@ impl StoredPng {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+type PatternCacheValue = (Arc<[u8]>, anyrender::Pattern, usize, usize);
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 enum PngCompressor {
-    Fast(Option<crate::paint::png_fast::FastZlibCompressor>),
+    Fast(Option<Box<crate::paint::png_fast::FastZlibCompressor>>),
     Stored(StoredPng),
 }
 
@@ -3161,8 +3164,8 @@ impl SceneRasterizer {
                 adler_b: 0,
             })
         } else {
-            PngCompressor::Fast(Some(crate::paint::png_fast::FastZlibCompressor::new(
-                &mut output,
+            PngCompressor::Fast(Some(Box::new(
+                crate::paint::png_fast::FastZlibCompressor::new(&mut output),
             )))
         };
         let mut prefix = Vec::with_capacity(41);

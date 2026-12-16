@@ -822,6 +822,19 @@ mod tests {
         assert_eq!(retained, original, "retained RGBA pixels are restored");
     }
 
+    fn jpeg_tail_test_row(width: u32, tail_start: u32) -> Vec<u8> {
+        let mut row = Vec::with_capacity((width * 4) as usize);
+        for x in 0..width {
+            let px = if x >= tail_start {
+                [240, 30, 30, 255]
+            } else {
+                [180, 180, 180, 255]
+            };
+            row.extend_from_slice(&px);
+        }
+        row
+    }
+
     #[test]
     fn encode_jpeg_preserves_rightmost_columns_for_non_multiple_of_16_widths() {
         // Covers widths < 16 and non-multiples of 16 so the SIMD tail loop is exercised.
@@ -833,16 +846,10 @@ mod tests {
                 } else {
                     (width / 16) * 16
                 };
+                let row = jpeg_tail_test_row(width, tail_start);
                 let mut rgba = Vec::with_capacity((width * height * 4) as usize);
                 for _ in 0..height {
-                    for x in 0..width {
-                        let px = if x >= tail_start {
-                            [240, 30, 30, 255]
-                        } else {
-                            [180, 180, 180, 255]
-                        };
-                        rgba.extend_from_slice(&px);
-                    }
+                    rgba.extend_from_slice(&row);
                 }
                 let jpeg = encode_jpeg_rgba(&rgba, width, height, quality).unwrap();
                 let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)

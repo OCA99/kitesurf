@@ -570,16 +570,16 @@ enum RepresentativePaint {
     Image { content_hash: u64 },
 }
 
+type PatternPaintResult = (Option<[u8; 4]>, Option<[u8; 4]>, Option<u64>);
+type NestedPatternMemo = (Arc<[u8]>, PatternPaintResult);
+
 #[derive(Default)]
 struct PatternPaintScan {
     first_solid: Option<[u8; 4]>,
     opaque_solid: Option<[u8; 4]>,
     image: Option<u64>,
     depth: u8,
-    nested_memo: Option<(
-        Arc<[u8]>,
-        (Option<[u8; 4]>, Option<[u8; 4]>, Option<u64>),
-    )>,
+    nested_memo: Option<NestedPatternMemo>,
 }
 
 impl PatternPaintScan {

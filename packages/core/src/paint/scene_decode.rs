@@ -1953,6 +1953,8 @@ fn u32_le(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
+type PatternMemo = (Arc<[u8]>, HashSet<u32>, HashSet<u64>);
+
 #[derive(Debug, Default, Clone)]
 pub struct StatsVisitor {
     pub push_layer: u32,
@@ -1974,7 +1976,7 @@ pub struct StatsVisitor {
     pub max_layer_depth: u32,
     layer_depth: u32,
     pattern_depth: u8,
-    pattern_memo: Option<(Arc<[u8]>, HashSet<u32>, HashSet<u64>)>,
+    pattern_memo: Option<PatternMemo>,
     pub bytes_by_tag: [u64; 16],
     pub count_by_tag: [u64; 16],
 }
