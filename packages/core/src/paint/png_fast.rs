@@ -69,6 +69,23 @@ const LITERAL_PACKED: [u32; 256] = {
     t
 };
 
+/// Code length of literal byte `0`, whose Huffman code value is zero.
+const ZERO_LITERAL_LEN: u32 = LITERAL_PACKED[0] >> 16;
+
+/// Pack the three low bytes of `w` followed by an implicit zero literal into `(bits, nbits)`.
+#[inline(always)]
+fn pack_three_literals(w: u32) -> (u64, u32) {
+    let e0 = LITERAL_PACKED[(w & 0xFF) as usize];
+    let e1 = LITERAL_PACKED[((w >> 8) & 0xFF) as usize];
+    let e2 = LITERAL_PACKED[((w >> 16) & 0xFF) as usize];
+    let n0 = e0 >> 16;
+    let n01 = n0 + (e1 >> 16);
+    let ntot = n01 + (e2 >> 16) + ZERO_LITERAL_LEN;
+    let bits =
+        u64::from(e0 & 0xFFFF) | (u64::from(e1 & 0xFFFF) << n0) | (u64::from(e2 & 0xFFFF) << n01);
+    (bits, ntot)
+}
+
 /// RFC 1951 deflate match-length bases and extra-bit counts (symbols 257..=285).
 const LEN_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
@@ -724,7 +741,28 @@ impl FastZlibCompressor {
         }
 
         // Call-free hot loop: `pos + max_out <= BIT_BUF_LEN` holds for the entire row.
-        while let Some((px, next)) = rest.split_first_chunk::<4>() {
+        loop {
+            if let Some((px, next)) = rest.split_first_chunk::<8>() {
+                let w64 = u64::from_le_bytes(*px);
+                let w0 = w64 as u32;
+                let w1 = (w64 >> 32) as u32;
+                // Opaque rows have a zero alpha delta in both pixels; skip its table lookup.
+                // `(w - 1) | ...` stays below `0xFF_FFFF` only for `1..=0xFF_FFFF` (rare aliases
+                // fall back to the general path).
+                let key = w0.wrapping_sub(1) | w1.wrapping_sub(1);
+                if key < 0x00FF_FFFF {
+                    let (bits0, n0) = pack_three_literals(w0);
+                    Self::write_bits_branchless(&mut buffer, &mut nbits, buf, &mut pos, bits0, n0);
+                    let (bits1, n1) = pack_three_literals(w1);
+                    Self::write_bits_branchless(&mut buffer, &mut nbits, buf, &mut pos, bits1, n1);
+                    prev_was_zero = true;
+                    rest = next;
+                    continue;
+                }
+            }
+            let Some((px, next)) = rest.split_first_chunk::<4>() else {
+                break;
+            };
             let w = u32::from_le_bytes(*px);
             if w == 0 {
                 let (extra, after) = scan_zero_run(next);
