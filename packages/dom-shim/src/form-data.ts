@@ -96,17 +96,13 @@ function appendFileEntries(entries: FormDataEntry[], name: string, files: File[]
 
 class FormData implements Idl.FormData {
   #entries: FormDataEntry[] = [];
-  /**
-   * Dispatches `formdata` before collecting fields.
-   * Invalid forms or submitters throw a DOMException named `TypeError`, or an Error fallback.
-   */
+  // Dispatches `formdata` before collecting fields. A non-form argument or a submitter that is
+  // not a submit button throws TypeError; one another form owns throws "NotFoundError".
+  // https://xhr.spec.whatwg.org/#dom-formdata
   constructor(form?: Idl.HTMLFormElement, submitter?: Idl.HTMLElement | null) {
     if (form == null) return;
     if (!(form instanceof HTMLFormElement)) {
-      throw new (ksGlobal.DOMException || Error)(
-        "FormData constructor: argument must be an HTMLFormElement",
-        "TypeError",
-      );
+      throw new TypeError("FormData constructor: argument must be an HTMLFormElement");
     }
     let submitterEl: HTMLInputElement | HTMLButtonElement | null = null;
     if (submitter !== undefined && submitter !== null) {
@@ -114,8 +110,12 @@ class FormData implements Idl.FormData {
         (submitter instanceof HTMLButtonElement && submitter.type === "submit") ||
         (submitter instanceof HTMLInputElement &&
           (inputTypeOf(submitter) === "submit" || inputTypeOf(submitter) === "image"));
-      if (!ok || submitter.form !== form) {
-        throw new (ksGlobal.DOMException || Error)("FormData: invalid submitter", "TypeError");
+      if (!ok) throw new TypeError("FormData constructor: the submitter is not a submit button");
+      if (submitter.form !== form) {
+        throw new (ksGlobal.DOMException || Error)(
+          "FormData constructor: the submitter's form owner is not the form",
+          "NotFoundError",
+        );
       }
       submitterEl = submitter;
     }
