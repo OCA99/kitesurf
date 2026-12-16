@@ -1,0 +1,446 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 15 Dec 2026 23:55:23 +0000
+Subject: [PATCH] Optimize filter effects and lowp color matrix SIMD
+
+Outline color-matrix and drop-shadow bodies from filter_lowp, vectorize the
+lowp color-matrix filter four pixels at a time in SoA lanes while preserving
+exact float order and rounding, and replace drop-shadow f32 compositing with
+the bit-exact integer premultiplied source-over formula.
+---
+ src/filter/drop_shadow.rs | 244 ++++++++++++++++++++++++++++++++++----
+ src/filter/mod.rs         | 104 +++++++++++++++-
+ 2 files changed, 322 insertions(+), 26 deletions(-)
+
+diff --git a/src/filter/drop_shadow.rs b/src/filter/drop_shadow.rs
+index 7ca2f41..c21154f 100644
+--- a/src/filter/drop_shadow.rs
++++ b/src/filter/drop_shadow.rs
+@@ -54,6 +54,7 @@ impl FilterEffect for DropShadow {
+ /// 1. Offset the shadow pixels
+ /// 2. Blur the already-offset shadow
+ /// 3. Apply shadow color and optionally composite with original
++#[inline(never)]
+ fn apply_drop_shadow(
+     pixmap: &mut Pixmap,
+     dx: f32,
+@@ -132,8 +133,19 @@ fn write_colored_shadow(
+
+     let shadow_data = shadow.data();
+     let dst_data = dst.data_mut();
++    let len = shadow_data.len().min(dst_data.len());
++    let shadow_data = &shadow_data[..len];
++    let dst_data = &mut dst_data[..len];
+     if !composite_original {
+-        for (s, d) in shadow_data.iter().zip(dst_data.iter_mut()) {
++        let (shadow_chunks, shadow_tail) = shadow_data.as_chunks::<4>();
++        let (dst_chunks, dst_tail) = dst_data.as_chunks_mut::<4>();
++        for (s, d) in shadow_chunks.iter().zip(dst_chunks.iter_mut()) {
++            d[0] = lut[s[0].a as usize];
++            d[1] = lut[s[1].a as usize];
++            d[2] = lut[s[2].a as usize];
++            d[3] = lut[s[3].a as usize];
++        }
++        for (s, d) in shadow_tail.iter().zip(dst_tail.iter_mut()) {
+             *d = lut[s.a as usize];
+         }
+         return;
+@@ -141,9 +153,12 @@ fn write_colored_shadow(
+
+     for (s, d) in shadow_data.iter().zip(dst_data.iter_mut()) {
+         let sa = s.a;
++        // Transparent shadow leaves `orig` unchanged without loading it.
++        if sa == 0 {
++            continue;
++        }
+         let orig = *d;
+-        // Transparent shadow or fully opaque original leaves `orig` unchanged.
+-        if sa == 0 || orig.a == 255 {
++        if orig.a == 255 {
+             continue;
+         }
+         let colored_shadow = lut[sa as usize];
+@@ -155,30 +170,26 @@ fn write_colored_shadow(
+     }
+ }
+
+-/// Composite two pixels using Porter-Duff "source over" operator.
+-///
+-/// Composes the source pixel over the destination pixel using premultiplied
+-/// alpha blending. Returns the composited result.
+-///
+-/// Formula for premultiplied colors: `result = src + dst * (1 - src_alpha)`
++/// Composite two premultiplied pixels with Porter-Duff "source over".
++/// Integer arithmetic is bit-exact with the f32 formula for every u8 input.
++#[inline]
+ fn compose_src_over(src: PremulRgba8, dst: PremulRgba8) -> PremulRgba8 {
+-    let src_a = u8_to_norm(src.a);
++    let inv_src_a = 255 - u32::from(src.a);
+
+     PremulRgba8 {
+-        r: src_over_channel(src.r, dst.r, src_a),
+-        g: src_over_channel(src.g, dst.g, src_a),
+-        b: src_over_channel(src.b, dst.b, src_a),
+-        a: src_over_channel(src.a, dst.a, src_a),
++        r: src_over_channel(src.r, dst.r, inv_src_a),
++        g: src_over_channel(src.g, dst.g, inv_src_a),
++        b: src_over_channel(src.b, dst.b, inv_src_a),
++        a: src_over_channel(src.a, dst.a, inv_src_a),
+     }
+ }
+
+-/// Blend a single channel using Porter-Duff "source over" operator.
+-///
+-/// For premultiplied colors, the formula is: `result = src + dst * (1 - src_alpha)`
++/// Blend one channel of a premultiplied pixel with Porter-Duff "source over".
++/// `inv_src_a` is `255 - src.a`; result matches the f32 formula for every u8.
+ #[inline]
+-fn src_over_channel(src: u8, dst: u8, src_alpha: f32) -> u8 {
+-    let result = u8_to_norm(src) + u8_to_norm(dst) * (1.0 - src_alpha);
+-    norm_to_u8(result)
++fn src_over_channel(src: u8, dst: u8, inv_src_a: u32) -> u8 {
++    let sum = u32::from(src) * 255 + u32::from(dst) * inv_src_a;
++    ((sum + 127) / 255).min(255) as u8
+ }
+
+ /// Convert a u8 color component (0-255) to normalized f32 (0.0-1.0).
+@@ -335,4 +346,197 @@ mod tests {
+         assert_eq!(result.b, 0);
+         assert_eq!(result.a, 255);
+     }
++
++    fn px(r: u8, g: u8, b: u8, a: u8) -> PremulRgba8 {
++        PremulRgba8 { r, g, b, a }
++    }
++
++    fn shadow_color(components: [f32; 4]) -> AlphaColor<Srgb> {
++        AlphaColor {
++            components,
++            cs: std::marker::PhantomData,
++        }
++    }
++
++    /// Original f32 channel blend, kept as the parity reference.
++    fn src_over_channel_f32(src: u8, dst: u8, src_a: u8) -> u8 {
++        let src_alpha = u8_to_norm(src_a);
++        norm_to_u8(u8_to_norm(src) + u8_to_norm(dst) * (1.0 - src_alpha))
++    }
++
++    fn compose_src_over_f32(src: PremulRgba8, dst: PremulRgba8) -> PremulRgba8 {
++        PremulRgba8 {
++            r: src_over_channel_f32(src.r, dst.r, src.a),
++            g: src_over_channel_f32(src.g, dst.g, src.a),
++            b: src_over_channel_f32(src.b, dst.b, src.a),
++            a: src_over_channel_f32(src.a, dst.a, src.a),
++        }
++    }
++
++    fn reference_write_colored_shadow(
++        shadow: &Pixmap,
++        dst: &mut Pixmap,
++        color: AlphaColor<Srgb>,
++        composite_original: bool,
++    ) {
++        let shadow_r = (color.components[0] * 255.0).round() as u8;
++        let shadow_g = (color.components[1] * 255.0).round() as u8;
++        let shadow_b = (color.components[2] * 255.0).round() as u8;
++        let color_a = color.components[3];
++
++        let mut lut = [px(0, 0, 0, 0); 256];
++        for (alpha, entry) in lut.iter_mut().enumerate() {
++            let shadow_alpha = (u8_to_norm(alpha as u8) * color_a).min(1.0);
++            let final_alpha = norm_to_u8(shadow_alpha);
++            let alpha_u16 = u16::from(final_alpha);
++            *entry = px(
++                ((u16::from(shadow_r) * alpha_u16) / 255) as u8,
++                ((u16::from(shadow_g) * alpha_u16) / 255) as u8,
++                ((u16::from(shadow_b) * alpha_u16) / 255) as u8,
++                final_alpha,
++            );
++        }
++
++        let shadow_data = shadow.data();
++        let dst_data = dst.data_mut();
++        if !composite_original {
++            for (s, d) in shadow_data.iter().zip(dst_data.iter_mut()) {
++                *d = lut[s.a as usize];
++            }
++            return;
++        }
++
++        for (s, d) in shadow_data.iter().zip(dst_data.iter_mut()) {
++            let sa = s.a;
++            let orig = *d;
++            if sa == 0 || orig.a == 255 {
++                continue;
++            }
++            let colored_shadow = lut[sa as usize];
++            if orig.a == 0 {
++                *d = colored_shadow;
++            } else {
++                *d = compose_src_over_f32(orig, colored_shadow);
++            }
++        }
++    }
++
++    /// Exhaustively verify the integer channel blend against the f32 formula.
++    #[test]
++    fn test_src_over_channel_integer_matches_f32_exhaustive() {
++        for src_a in 0..=u8::MAX {
++            let inv_src_a = 255 - u32::from(src_a);
++            let inv_alpha = 1.0 - u8_to_norm(src_a);
++            for src in 0..=u8::MAX {
++                let src_norm = u8_to_norm(src);
++                for dst in 0..=u8::MAX {
++                    let expected = norm_to_u8(src_norm + u8_to_norm(dst) * inv_alpha);
++                    let actual = src_over_channel(src, dst, inv_src_a);
++                    assert_eq!(actual, expected, "src={src} dst={dst} src_a={src_a}");
++                }
++            }
++        }
++    }
++
++    /// Compare the optimized shadow writer with the original f32 path.
++    #[test]
++    fn test_write_colored_shadow_matches_f32_reference() {
++        let colors = [
++            shadow_color([1.0, 0.0, 0.0, 1.0]),
++            shadow_color([0.2, 0.5, 0.8, 0.9]),
++            shadow_color([0.25, 0.75, 0.5, 0.0]),
++        ];
++
++        for color in colors {
++            for composite in [false, true] {
++                let mut shadow = Pixmap::new(256, 256);
++                let mut dst = Pixmap::new(256, 256);
++                for sa in 0..=u8::MAX {
++                    for orig_a in 0..=u8::MAX {
++                        let x = u16::from(sa);
++                        let y = u16::from(orig_a);
++                        shadow.set_pixel(
++                            x,
++                            y,
++                            px(
++                                sa.wrapping_mul(3),
++                                sa.wrapping_mul(5),
++                                sa.wrapping_mul(7),
++                                sa,
++                            ),
++                        );
++                        dst.set_pixel(
++                            x,
++                            y,
++                            px(
++                                orig_a.wrapping_mul(5).wrapping_add(sa),
++                                orig_a.wrapping_mul(3).wrapping_add(sa.wrapping_mul(7)),
++                                orig_a.wrapping_mul(11).wrapping_add(sa.wrapping_mul(13)),
++                                orig_a,
++                            ),
++                        );
++                    }
++                }
++
++                let mut expected = dst.clone();
++                reference_write_colored_shadow(&shadow, &mut expected, color, composite);
++                write_colored_shadow(&shadow, &mut dst, color, composite);
++                assert_eq!(dst.data(), expected.data());
++            }
++        }
++    }
++
++    /// Negative controls for skipped and overwritten pixels.
++    #[test]
++    fn test_write_colored_shadow_branch_cases() {
++        let color = shadow_color([0.25, 0.5, 0.75, 0.8]);
++        let cases = [
++            (px(0, 0, 0, 0), px(10, 20, 30, 128)),
++            (px(9, 8, 7, 200), px(100, 50, 25, 255)),
++            (px(9, 8, 7, 200), px(10, 20, 30, 0)),
++            (px(9, 8, 7, 200), px(10, 20, 30, 128)),
++        ];
++
++        let mut shadow = Pixmap::new(4, 1);
++        let mut dst = Pixmap::new(4, 1);
++        for (x, (s, d)) in cases.into_iter().enumerate() {
++            shadow.set_pixel(x as u16, 0, s);
++            dst.set_pixel(x as u16, 0, d);
++        }
++        let original = dst.clone();
++
++        write_colored_shadow(&shadow, &mut dst, color, true);
++        assert_eq!(dst.sample(0, 0), original.sample(0, 0));
++        assert_eq!(dst.sample(1, 0), original.sample(1, 0));
++        let mut expected = original.clone();
++        reference_write_colored_shadow(&shadow, &mut expected, color, true);
++        assert_eq!(dst.data(), expected.data());
++
++        let mut non_composite = original.clone();
++        write_colored_shadow(&shadow, &mut non_composite, color, false);
++        let mut expected_non_composite = original.clone();
++        reference_write_colored_shadow(&shadow, &mut expected_non_composite, color, false);
++        assert_eq!(non_composite.data(), expected_non_composite.data());
++        assert_ne!(non_composite.sample(1, 0), original.sample(1, 0));
++    }
++
++    /// Chunked LUT map must truncate to the shorter pixmap like `zip`.
++    #[test]
++    fn test_write_colored_shadow_unequal_lengths() {
++        let color = shadow_color([1.0, 0.0, 0.0, 1.0]);
++        let mut shadow = Pixmap::new(3, 1);
++        for x in 0..3 {
++            shadow.set_pixel(x, 0, px(0, 0, 0, (x as u8) * 80 + 10));
++        }
++        for composite in [false, true] {
++            let mut dst = Pixmap::new(5, 1);
++            for x in 0..5 {
++                dst.set_pixel(x, 0, px(20, 40, 60, (x as u8) * 40));
++            }
++            let mut expected = dst.clone();
++            reference_write_colored_shadow(&shadow, &mut expected, color, composite);
++            write_colored_shadow(&shadow, &mut dst, color, composite);
++            assert_eq!(dst.data(), expected.data());
++        }
++    }
+ }
+diff --git a/src/filter/mod.rs b/src/filter/mod.rs
+index 46f92ca..65d2fea 100644
+--- a/src/filter/mod.rs
++++ b/src/filter/mod.rs
+@@ -128,21 +128,73 @@ pub(crate) fn filter_highp(
+
+ // Apply a 4x5 RGBA color matrix to each premultiplied pixel per CSS Filter Effects 1 §9.
+ // https://drafts.fxtf.org/filter-effects/#feColorMatrixElement
++#[inline(never)]
+ fn execute_color_matrix(m: &[f32; 20], pixmap: &mut Pixmap) {
+     use vello_common::color::PremulRgba8;
+     let has_offset = m[4] != 0.0 || m[9] != 0.0 || m[14] != 0.0 || m[19] != 0.0;
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     {
+         use core::arch::wasm32::*;
++        let zero = f32x4_splat(0.0);
++        let one = f32x4_splat(1.0);
++        let half = f32x4_splat(0.5);
++        let scale = f32x4_splat(255.0);
++        let zero_i = i32x4_splat(0);
++        let byte_mask = i32x4_splat(0xff);
++        // Per-pixel 32-bit lane mask: all ones keeps the original pixel bytes.
++        let skip_mask = i32x4_splat(if has_offset { 0 } else { -1 });
++        let data = pixmap.data_as_u8_slice_mut();
++        let (blocks, tail) = data.as_chunks_mut::<16>();
++        for block in blocks {
++            let lo = u64::from_ne_bytes(block[0..8].try_into().unwrap());
++            let hi = u64::from_ne_bytes(block[8..16].try_into().unwrap());
++            let raw = u64x2(lo, hi);
++            // Deinterleave four RGBA pixels into per-channel lane vectors.
++            let r_i = v128_and(raw, byte_mask);
++            let g_i = v128_and(u32x4_shr(raw, 8), byte_mask);
++            let b_i = v128_and(u32x4_shr(raw, 16), byte_mask);
++            let a_i = u32x4_shr(raw, 24);
++            let keep = v128_and(i32x4_eq(a_i, zero_i), skip_mask);
++            let a = f32x4_div(f32x4_convert_i32x4(a_i), scale);
++            let positive = f32x4_gt(a, zero);
++            // Zero `inv` for `a == 0` so r/g/b become +0.0 without producing NaN.
++            let inv = v128_and(f32x4_div(one, f32x4_mul(a, scale)), positive);
++            let r = f32x4_mul(f32x4_convert_i32x4(r_i), inv);
++            let g = f32x4_mul(f32x4_convert_i32x4(g_i), inv);
++            let b = f32x4_mul(f32x4_convert_i32x4(b_i), inv);
++            // Preserve exact left-to-right float addition order to match scalar output bit-for-bit.
++            let out_r = apply_color_matrix_row::<0>(m, r, g, b, a, zero, one);
++            let out_g = apply_color_matrix_row::<5>(m, r, g, b, a, zero, one);
++            let out_b = apply_color_matrix_row::<10>(m, r, g, b, a, zero, one);
++            let out_a = apply_color_matrix_row::<15>(m, r, g, b, a, zero, one);
++            // Match the scalar left-to-right association `(out * out_a) * 255.0`.
++            let scaled_r = f32x4_mul(f32x4_mul(out_r, out_a), scale);
++            let scaled_g = f32x4_mul(f32x4_mul(out_g, out_a), scale);
++            let scaled_b = f32x4_mul(f32x4_mul(out_b, out_a), scale);
++            let scaled_a = f32x4_mul(out_a, scale);
++            let r_out = round_scaled_channel(scaled_r, half, one, zero);
++            let g_out = round_scaled_channel(scaled_g, half, one, zero);
++            let b_out = round_scaled_channel(scaled_b, half, one, zero);
++            let a_out = round_scaled_channel(scaled_a, half, one, zero);
++            let rg16 = u16x8_narrow_i32x4(r_out, g_out);
++            let ba16 = u16x8_narrow_i32x4(b_out, a_out);
++            let packed = u8x16_narrow_i16x8(rg16, ba16);
++            let out = i8x16_shuffle::<0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15>(
++                packed, packed,
++            );
++            let out = v128_bitselect(raw, out, keep);
++            block[0..8].copy_from_slice(&u64x2_extract_lane::<0>(out).to_ne_bytes());
++            block[8..16].copy_from_slice(&u64x2_extract_lane::<1>(out).to_ne_bytes());
++        }
++
+         let c0 = f32x4(m[0], m[5], m[10], m[15]);
+         let c1 = f32x4(m[1], m[6], m[11], m[16]);
+         let c2 = f32x4(m[2], m[7], m[12], m[17]);
+         let c3 = f32x4(m[3], m[8], m[13], m[18]);
+         let c4 = f32x4(m[4], m[9], m[14], m[19]);
+-        let zero = f32x4_splat(0.0);
+-        let one = f32x4_splat(1.0);
+-        let half = f32x4_splat(0.5);
+-        for px in pixmap.data_mut() {
++        let (tail_px, _) = tail.as_chunks_mut::<4>();
++        for px_bytes in tail_px {
++            let mut px = PremulRgba8::from_u8_array(*px_bytes);
+             if px.a == 0 && !has_offset {
+                 continue;
+             }
+@@ -160,13 +212,13 @@ fn execute_color_matrix(m: &[f32; 20], pixmap: &mut Pixmap) {
+             out = f32x4_add(out, c4);
+             out = f32x4_pmin(f32x4_pmax(out, zero), one);
+             let out_a = f32x4_extract_lane::<3>(out);
+-            let scale = f32x4_splat(255.0);
+             // Match the scalar left-to-right association `(out * out_a) * 255.0`.
+             let scaled = f32x4_replace_lane::<3>(
+                 f32x4_mul(f32x4_mul(out, f32x4_splat(out_a)), scale),
+                 out_a * 255.0,
+             );
+-            *px = gaussian_blur::f32x4_to_px(scaled, half);
++            px = gaussian_blur::f32x4_to_px(scaled, half);
++            *px_bytes = px.to_u8_array();
+         }
+         return;
+     }
+@@ -195,3 +247,43 @@ fn execute_color_matrix(m: &[f32; 20], pixmap: &mut Pixmap) {
+         };
+     }
+ }
++
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline(always)]
++fn apply_color_matrix_row<const ROW: usize>(
++    m: &[f32; 20],
++    r: core::arch::wasm32::v128,
++    g: core::arch::wasm32::v128,
++    b: core::arch::wasm32::v128,
++    a: core::arch::wasm32::v128,
++    zero: core::arch::wasm32::v128,
++    one: core::arch::wasm32::v128,
++) -> core::arch::wasm32::v128 {
++    use core::arch::wasm32::*;
++    let mut out = f32x4_add(
++        f32x4_mul(f32x4_splat(m[ROW]), r),
++        f32x4_mul(f32x4_splat(m[ROW + 1]), g),
++    );
++    out = f32x4_add(out, f32x4_mul(f32x4_splat(m[ROW + 2]), b));
++    out = f32x4_add(out, f32x4_mul(f32x4_splat(m[ROW + 3]), a));
++    out = f32x4_add(out, f32x4_splat(m[ROW + 4]));
++    f32x4_pmin(f32x4_pmax(out, zero), one)
++}
++
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline(always)]
++fn round_scaled_channel(
++    v: core::arch::wasm32::v128,
++    half: core::arch::wasm32::v128,
++    one: core::arch::wasm32::v128,
++    zero: core::arch::wasm32::v128,
++) -> core::arch::wasm32::v128 {
++    use core::arch::wasm32::*;
++    // Exact round-half-away-from-zero for non-negative pixel sums, matching f32x4_to_px.
++    let truncated = f32x4_trunc(v);
++    let frac = f32x4_sub(v, truncated);
++    let round_up = f32x4_ge(frac, half);
++    let bump = v128_bitselect(one, zero, round_up);
++    let rounded = f32x4_add(truncated, bump);
++    i32x4_trunc_sat_f32x4(rounded)
++}
