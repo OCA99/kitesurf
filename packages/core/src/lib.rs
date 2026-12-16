@@ -644,10 +644,7 @@ pub(crate) fn simd_from_utf8_lossy(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
         let mut last = pos + (u64::BITS - mask.leading_zeros()) as usize;
         let mut look = next;
         let mut next_pos = pos + UTF8_STRIDE_BYTES;
-        loop {
-            let Some((stride, after)) = look.split_first_chunk::<UTF8_STRIDE_BYTES>() else {
-                break;
-            };
+        while let Some((stride, after)) = look.split_first_chunk::<UTF8_STRIDE_BYTES>() {
             if stride_all_ascii(stride) {
                 look = after;
                 next_pos += UTF8_STRIDE_BYTES;

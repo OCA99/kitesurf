@@ -2100,14 +2100,15 @@ fn simd_from_utf8_lossy_matches_std_across_stride_and_run_boundaries() {
         check(&ascii);
         for ch in ["é", "€", "😀"] {
             let raw = ch.as_bytes();
+            if len < raw.len() {
+                continue;
+            }
             let mut bytes = ascii.clone();
-            if len >= raw.len() {
-                for at in [0, len - raw.len(), len / 2, 62, 63, 64] {
-                    if at + raw.len() <= len {
-                        bytes[at..at + raw.len()].copy_from_slice(raw);
-                        check(&bytes);
-                        bytes[at..at + raw.len()].copy_from_slice(&ascii[at..at + raw.len()]);
-                    }
+            for at in [0, len - raw.len(), len / 2, 62, 63, 64] {
+                if at + raw.len() <= len {
+                    bytes[at..at + raw.len()].copy_from_slice(raw);
+                    check(&bytes);
+                    bytes[at..at + raw.len()].copy_from_slice(&ascii[at..at + raw.len()]);
                 }
             }
         }
