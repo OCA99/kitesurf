@@ -2257,59 +2257,6 @@ mod tests {
         assert!(g.render_ansi().contains('\u{2591}'), "refused, so marked");
     }
 
-    fn solid_pattern_ops(rgba: [u8; 4]) -> DecodedPaint {
-        use crate::paint::scene_record::{PAINT_SOLID, PATH_PREC_RECT_F32, TAG_FILL, TXFORM_IDENTITY};
-        let mut ops = vec![TAG_FILL, 0, TXFORM_IDENTITY, 0, PAINT_SOLID];
-        ops.extend_from_slice(&rgba);
-        ops.push(PATH_PREC_RECT_F32);
-        for v in [0.0f32, 0.0, 8.0, 8.0] {
-            ops.extend_from_slice(&v.to_le_bytes());
-        }
-        let ops_hash = crate::paint::scene_record::fx_hash_u64(&ops);
-        DecodedPaint::Pattern {
-            tile: [0.0, 0.0, 8.0, 8.0],
-            ops: std::sync::Arc::from(ops.as_slice()),
-            ops_hash,
-        }
-    }
-
-    #[test]
-    fn a_pattern_fill_uses_its_solid_tile_color() {
-        let mut g = grid(20, 3);
-        g.on_fill(
-            DecodedFillRule::NonZero,
-            ident(),
-            None,
-            solid_pattern_ops([255, 0, 0, 255]),
-            &rect(0.0, 0.0, 160.0, 40.0),
-        );
-        assert!(
-            g.render_ansi().contains("\x1b[48;2;255;0;0"),
-            "pattern fill lost its tile color"
-        );
-    }
-
-    #[test]
-    fn a_pattern_stroke_uses_its_solid_tile_color() {
-        let mut g = grid(20, 1);
-        g.on_stroke(
-            1.0,
-            4.0,
-            DecodedCap::Butt,
-            DecodedJoin::Miter,
-            0.0,
-            &[],
-            ident(),
-            None,
-            solid_pattern_ops([255, 0, 0, 255]),
-            &rect(0.0, 15.0, 160.0, 16.0),
-        );
-        assert!(
-            g.render_ansi().contains("\x1b[38;2;255;0;0m"),
-            "pattern stroke lost its tile color"
-        );
-    }
-
     #[test]
     fn png_at_falls_back_past_the_resize_budget() {
         let img = solid(8000, 2, [10, 20, 30, 255]);

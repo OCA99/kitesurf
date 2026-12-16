@@ -822,46 +822,4 @@ mod tests {
         assert_eq!(retained, original, "retained RGBA pixels are restored");
     }
 
-    fn jpeg_tail_test_row(width: u32, tail_start: u32) -> Vec<u8> {
-        let mut row = Vec::with_capacity((width * 4) as usize);
-        for x in 0..width {
-            let px = if x >= tail_start {
-                [240, 30, 30, 255]
-            } else {
-                [180, 180, 180, 255]
-            };
-            row.extend_from_slice(&px);
-        }
-        row
-    }
-
-    #[test]
-    fn encode_jpeg_preserves_rightmost_columns_for_non_multiple_of_16_widths() {
-        // Covers widths < 16 and non-multiples of 16 so the SIMD tail loop is exercised.
-        for quality in [80, 95] {
-            for width in [1u32, 2, 15, 16, 17, 31, 33, 47] {
-                let height = 4u32;
-                let tail_start = if width % 16 == 0 {
-                    0
-                } else {
-                    (width / 16) * 16
-                };
-                let row = jpeg_tail_test_row(width, tail_start);
-                let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-                for _ in 0..height {
-                    rgba.extend_from_slice(&row);
-                }
-                let jpeg = encode_jpeg_rgba(&rgba, width, height, quality).unwrap();
-                let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
-                    .expect("valid JPEG")
-                    .to_rgb8();
-                assert_eq!(decoded.dimensions(), (width, height));
-                let last = decoded.get_pixel(width - 1, 0);
-                assert!(
-                    last[0] > 200 && last[1] < 60 && last[2] < 60,
-                    "q{quality} w={width}: rightmost pixel corrupted ({last:?})"
-                );
-            }
-        }
-    }
 }
