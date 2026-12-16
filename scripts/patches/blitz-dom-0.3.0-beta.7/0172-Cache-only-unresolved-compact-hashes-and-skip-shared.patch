@@ -1,0 +1,531 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 13:02:12 +0000
+Subject: [PATCH] Cache only unresolved compact hashes and skip shared backfill
+
+Pass 1 only caches hashes for compact candidates that remain unresolved after the first pass, and pass 2 skips shared candidates unless a compact pool insertion can duplicate a shared first sighting. Add tests for mixed candidate alignment, shared backfill fallback, pool cap, collisions, and id skipping.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/document.rs        |  76 ++++++---
+ src/node/shared_str.rs | 354 +++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 394 insertions(+), 36 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index 0703d2e..2d09f24 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -1554,6 +1554,8 @@ impl BaseDocument {
+     /// two children for the life of the document.
+     #[inline(never)]
+     pub fn shrink_node_storage(&mut self) {
++        use crate::node::shared_str::InternCandidateKind;
++
+         let mut seen = crate::node::shared_str::SeenFilter::for_nodes(self.nodes.len());
+         let hasher = crate::node::shared_str::InternHasher::new(self.nodes.len());
+         let mut string_pool: style::FxHashMap<u64, std::sync::Arc<str>> = Default::default();
+@@ -1563,6 +1565,8 @@ impl BaseDocument {
+         let mut first_hashes: Vec<u64> = Vec::new();
+         let mut hashes_full = false;
+         let mut any_unshrunk_first = false;
++        let mut any_shared_first = false;
++        let mut compact_pool_inserted = false;
+
+         #[inline(always)]
+         fn for_each_node_str(node: &mut Node, mut f: impl FnMut(&mut crate::SharedStr, bool)) {
+@@ -1577,6 +1581,16 @@ impl BaseDocument {
+             }
+         }
+
++        #[inline]
++        fn cache_hash(h: u64, first_hashes: &mut Vec<u64>, hashes_full: &mut bool) {
++            if first_hashes.len() < crate::node::shared_str::MAX_FIRST_HASHES {
++                first_hashes.push(h);
++            } else {
++                *hashes_full = true;
++                first_hashes.clear();
++            }
++        }
++
+         self.nodes.for_each_live_mut(|slot, node| {
+             node.shrink_children_to_fit();
+             if let NodeData::Element(el) | NodeData::AnonymousBlock(el) = &mut node.data {
+@@ -1589,20 +1603,29 @@ impl BaseDocument {
+             let mut node_has_first = false;
+             for_each_node_str(node, |s, internable| {
+                 if internable {
+-                    if let Some(h) = s.intern_candidate_hash(&hasher) {
+-                        if cache_first_hashes && !hashes_full {
+-                            if first_hashes.len() < crate::node::shared_str::MAX_FIRST_HASHES {
+-                                first_hashes.push(h);
+-                            } else {
+-                                hashes_full = true;
+-                                first_hashes.clear();
+-                            }
+-                        }
++                    if let Some((kind, h)) = s.intern_candidate_kind_hash(&hasher) {
+                         if seen.mark_seen(h) {
++                            let pool_len = string_pool.len();
+                             s.intern_with_hash(h, &mut string_pool);
++                            if kind == InternCandidateKind::Compact && string_pool.len() != pool_len
++                            {
++                                compact_pool_inserted = true;
++                            }
++                            if s.is_compact_intern_candidate() && cache_first_hashes && !hashes_full
++                            {
++                                cache_hash(h, &mut first_hashes, &mut hashes_full);
++                            }
+                         } else {
+                             node_has_first = true;
+                             any_unshrunk_first |= s.has_spare_heap_capacity();
++                            match kind {
++                                InternCandidateKind::Compact => {
++                                    if cache_first_hashes && !hashes_full {
++                                        cache_hash(h, &mut first_hashes, &mut hashes_full);
++                                    }
++                                }
++                                InternCandidateKind::Shared => any_shared_first = true,
++                            }
+                         }
+                         return;
+                     }
+@@ -1624,6 +1647,9 @@ impl BaseDocument {
+         // Backfill nodes that had at least one first-sighting candidate string, skipping all
+         // inline-only nodes and all nodes whose candidates were already interned in pass 1.
+         let use_cached_hashes = cache_first_hashes && !hashes_full;
++        // A compact insertion creates a pool Arc that may duplicate a shared first sighting;
++        // only then must the backfill revisit shared candidates.
++        let backfill_shared = any_shared_first && compact_pool_inserted;
+         let mut hash_idx = 0usize;
+         for (word_idx, &bits) in first_sighting.iter().enumerate() {
+             let mut word = bits;
+@@ -1634,21 +1660,29 @@ impl BaseDocument {
+                 let Some(node) = self.nodes.get_slot_mut(slot as u32) else {
+                     continue;
+                 };
+-                if use_cached_hashes {
+-                    for_each_node_str(node, |s, internable| {
+-                        if internable && s.is_intern_candidate() {
+-                            let h = first_hashes[hash_idx];
+-                            hash_idx += 1;
+-                            s.intern_if_pooled_with_hash(h, &string_pool);
++                for_each_node_str(node, |s, internable| {
++                    if !internable {
++                        return;
++                    }
++                    let Some(kind) = s.intern_candidate_kind() else {
++                        return;
++                    };
++                    match kind {
++                        InternCandidateKind::Compact => {
++                            if use_cached_hashes {
++                                let h = first_hashes[hash_idx];
++                                hash_idx += 1;
++                                s.intern_if_pooled_with_hash(h, &string_pool);
++                            } else {
++                                s.intern_if_pooled(&hasher, &string_pool);
++                            }
+                         }
+-                    });
+-                } else {
+-                    for_each_node_str(node, |s, internable| {
+-                        if internable {
++                        InternCandidateKind::Shared if backfill_shared => {
+                             s.intern_if_pooled(&hasher, &string_pool);
+                         }
+-                    });
+-                }
++                        InternCandidateKind::Shared => {}
++                    }
++                });
+             }
+         }
+         debug_assert!(!use_cached_hashes || hash_idx == first_hashes.len());
+diff --git a/src/node/shared_str.rs b/src/node/shared_str.rs
+index a40744f..f5a24ae 100644
+--- a/src/node/shared_str.rs
++++ b/src/node/shared_str.rs
+@@ -120,6 +120,13 @@ enum SharedStrRepr {
+     Shared(Arc<str>),
+ }
+
++/// Storage variant of a string eligible for deduplication.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) enum InternCandidateKind {
++    Compact,
++    Shared,
++}
++
+ const _: () = assert!(std::mem::size_of::<SharedStr>() == std::mem::size_of::<CompactString>());
+
+ impl SharedStr {
+@@ -176,30 +183,55 @@ impl SharedStr {
+         )
+     }
+
+-    /// The string when it is eligible for deduplication (heap-allocated and at most
+-    /// [`MAX_INTERN_BYTES`]).
++    /// The string and its storage variant when it is eligible for deduplication
++    /// (heap-allocated and at most [`MAX_INTERN_BYTES`]).
+     #[inline]
+-    fn intern_candidate_str(&self) -> Option<&str> {
+-        let s = match &self.0 {
+-            SharedStrRepr::Compact(s) if s.is_heap_allocated() => s.as_str(),
+-            SharedStrRepr::Shared(s) => s.as_ref(),
+-            SharedStrRepr::Compact(_) => return None,
+-        };
+-        (s.len() <= MAX_INTERN_BYTES).then_some(s)
++    fn intern_candidate(&self) -> Option<(&str, InternCandidateKind)> {
++        match &self.0 {
++            SharedStrRepr::Compact(s) if s.is_heap_allocated() => {
++                let s = s.as_str();
++                (s.len() <= MAX_INTERN_BYTES).then_some((s, InternCandidateKind::Compact))
++            }
++            SharedStrRepr::Shared(s) => {
++                (s.len() <= MAX_INTERN_BYTES).then_some((s.as_ref(), InternCandidateKind::Shared))
++            }
++            SharedStrRepr::Compact(_) => None,
++        }
+     }
+
+-    /// Whether this string is eligible for deduplication (heap-allocated and at most
+-    /// [`MAX_INTERN_BYTES`]).
++    /// Whether this string is still an unresolved compact candidate.
+     #[inline]
+-    pub(crate) fn is_intern_candidate(&self) -> bool {
+-        self.intern_candidate_str().is_some()
++    pub(crate) fn is_compact_intern_candidate(&self) -> bool {
++        matches!(
++            self.intern_candidate(),
++            Some((_, InternCandidateKind::Compact))
++        )
++    }
++
++    /// Storage variant of this string when eligible for deduplication (heap-allocated
++    /// and at most [`MAX_INTERN_BYTES`]).
++    #[inline]
++    pub(crate) fn intern_candidate_kind(&self) -> Option<InternCandidateKind> {
++        self.intern_candidate().map(|(_, kind)| kind)
++    }
++
++    /// Storage variant and hash of this string when eligible for deduplication
++    /// (heap-allocated and at most [`MAX_INTERN_BYTES`]), used by [`SeenFilter`] in
++    /// `shrink_node_storage`.
++    #[inline]
++    pub(crate) fn intern_candidate_kind_hash(
++        &self,
++        hasher: &InternHasher,
++    ) -> Option<(InternCandidateKind, u64)> {
++        self.intern_candidate()
++            .map(|(s, kind)| (kind, hasher.hash_str(s)))
+     }
+
+     /// Hash of this string when eligible for deduplication (heap-allocated and at most
+-    /// [`MAX_INTERN_BYTES`]), used by [`SeenFilter`] in `shrink_node_storage`.
++    /// [`MAX_INTERN_BYTES`]).
+     #[inline]
+     pub(crate) fn intern_candidate_hash(&self, hasher: &InternHasher) -> Option<u64> {
+-        self.intern_candidate_str().map(|s| hasher.hash_str(s))
++        self.intern_candidate().map(|(s, _)| hasher.hash_str(s))
+     }
+
+     /// Deduplicates heap-backed strings up to [`MAX_INTERN_BYTES`] against `pool` using the
+@@ -629,6 +661,298 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn intern_with_hash_stops_growing_pool_at_cap() {
++        let mut pool: style::FxHashMap<u64, Arc<str>> = Default::default();
++        for i in 0..MAX_INTERN_POOL {
++            let value = format!("pool-cap-entry-value-padding-{i:016}");
++            let mut s = SharedStr::from(value.as_str());
++            s.intern_with_hash(i as u64, &mut pool);
++            assert!(matches!(s.0, SharedStrRepr::Shared(_)));
++        }
++        assert_eq!(pool.len(), MAX_INTERN_POOL);
++
++        let mut overflow_value = CompactString::with_capacity(256);
++        overflow_value.push_str("pool-cap-entry-overflow-padding");
++        let mut overflow = SharedStr::from(overflow_value);
++        overflow.push_str("-and-extra-tail-growth-triggering-spare-capacity");
++        let expected = overflow.as_str().to_string();
++        let cap_before = match &overflow.0 {
++            SharedStrRepr::Compact(s) => s.capacity(),
++            SharedStrRepr::Shared(_) => panic!("expected owned overflow string"),
++        };
++        assert!(cap_before > expected.len());
++        overflow.intern_with_hash(MAX_INTERN_POOL as u64, &mut pool);
++        assert_eq!(pool.len(), MAX_INTERN_POOL);
++        assert!(!pool.contains_key(&(MAX_INTERN_POOL as u64)));
++        match &overflow.0 {
++            SharedStrRepr::Compact(s) => {
++                assert_eq!(s.as_str(), expected);
++                assert_eq!(s.capacity(), s.len());
++            }
++            SharedStrRepr::Shared(_) => panic!("overflow string must stay owned"),
++        }
++
++        let last_i = MAX_INTERN_POOL - 1;
++        let last_value = format!("pool-cap-entry-value-padding-{last_i:016}");
++        let mut existing = SharedStr::from(last_value.as_str());
++        existing.intern_with_hash(last_i as u64, &mut pool);
++        match (&existing.0, pool.get(&(last_i as u64))) {
++            (SharedStrRepr::Shared(a), Some(b)) => assert!(Arc::ptr_eq(a, b)),
++            _ => panic!("existing pool entry must still deduplicate at cap"),
++        }
++    }
++
++    #[test]
++    fn intern_if_pooled_with_hash_rejects_colliding_content_and_shrinks() {
++        let mut pool: style::FxHashMap<u64, Arc<str>> = Default::default();
++        let hasher = InternHasher::new(64);
++        let stored = "collision-stored-value-long-enough-to-heap-allocate";
++        let other_base = "collision-other-value-long-enough-to-heap-allocate";
++        let hash = hasher.hash_str(stored);
++        let mut stored_s = SharedStr::from(stored);
++        stored_s.intern_with_hash(hash, &mut pool);
++
++        let mut other_value = CompactString::with_capacity(256);
++        other_value.push_str(other_base);
++        let mut other = SharedStr::from(other_value);
++        other.push_str("-with-extra-tail-growth-to-create-spare-capacity");
++        let expected = other.as_str().to_string();
++        let cap_before = match &other.0 {
++            SharedStrRepr::Compact(s) => s.capacity(),
++            SharedStrRepr::Shared(_) => panic!("expected owned colliding string"),
++        };
++        assert!(cap_before > expected.len());
++        other.intern_if_pooled_with_hash(hash, &pool);
++        match &other.0 {
++            SharedStrRepr::Compact(s) => {
++                assert_eq!(s.as_str(), expected);
++                assert_eq!(s.capacity(), s.len());
++            }
++            SharedStrRepr::Shared(_) => panic!("colliding content must not share stored Arc"),
++        }
++        assert_eq!(pool.get(&hash).unwrap().as_ref(), stored);
++
++        let mut colliding_value = CompactString::with_capacity(256);
++        colliding_value.push_str(other_base);
++        let mut colliding_compact = SharedStr::from(colliding_value);
++        colliding_compact.push_str("-with-spare-capacity-to-shrink");
++        let expected_compact = colliding_compact.as_str().to_string();
++        colliding_compact.intern_with_hash(hash, &mut pool);
++        match &colliding_compact.0 {
++            SharedStrRepr::Compact(s) => {
++                assert_eq!(s.as_str(), expected_compact);
++                assert_eq!(s.capacity(), s.len());
++            }
++            SharedStrRepr::Shared(_) => panic!("colliding content must stay owned"),
++        }
++        assert_eq!(pool.len(), 1);
++
++        let mut shared_other = SharedStr::from(other_base);
++        shared_other.intern_with_hash(0x1234, &mut pool);
++        let arc_before = match &shared_other.0 {
++            SharedStrRepr::Shared(arc) => Arc::clone(arc),
++            SharedStrRepr::Compact(_) => panic!("expected shared colliding string"),
++        };
++        shared_other.intern_if_pooled_with_hash(hash, &pool);
++        match &shared_other.0 {
++            SharedStrRepr::Shared(arc) => {
++                assert!(Arc::ptr_eq(arc, &arc_before));
++                assert_eq!(arc.as_ref(), other_base);
++            }
++            SharedStrRepr::Compact(_) => panic!("expected shared colliding string to stay shared"),
++        }
++    }
++
++    #[test]
++    fn shrink_node_storage_aligns_hashes_with_mixed_first_and_repeated_candidates() {
++        use markup5ever::{LocalName, QualName, local_name, ns};
++
++        let mut doc = crate::BaseDocument::new(Default::default());
++        for _ in 0..MIN_HASH_CACHE_SLOTS {
++            doc.create_text_node("x");
++        }
++        let repeated = "https://example.test/repeated-mixed-candidate";
++        let first_unique = "https://example.test/first-unique-mixed-candidate";
++        let second_unique = "https://example.test/second-unique-mixed-candidate";
++        let attr = |name: LocalName, value: &str| {
++            crate::Attribute::new(QualName::new(None, ns!(), name), value)
++        };
++        let tag = QualName::new(None, ns!(html), local_name!("a"));
++        let c = doc.mutate().create_element(
++            tag.clone(),
++            vec![attr(LocalName::from("data-rep"), repeated)],
++        );
++        let a = doc.mutate().create_element(
++            tag.clone(),
++            vec![
++                attr(LocalName::from("data-rep-before"), repeated),
++                attr(LocalName::from("data-first"), first_unique),
++                attr(local_name!("id"), repeated),
++                attr(LocalName::from("data-rep-after"), repeated),
++                attr(LocalName::from("data-second"), second_unique),
++            ],
++        );
++        let b = doc.mutate().create_element(
++            tag,
++            vec![
++                attr(LocalName::from("data-first-repeat"), first_unique),
++                attr(LocalName::from("data-rep-repeat"), repeated),
++            ],
++        );
++        let t = doc.create_text_node(repeated);
++
++        doc.shrink_node_storage();
++
++        let c_rep = &doc.nodes[c]
++            .element_data()
++            .unwrap()
++            .attrs
++            .iter()
++            .next()
++            .unwrap()
++            .value;
++        let a_attrs: Vec<_> = doc.nodes[a].element_data().unwrap().attrs.iter().collect();
++        let b_attrs: Vec<_> = doc.nodes[b].element_data().unwrap().attrs.iter().collect();
++        let text_t = &doc.nodes[t].text_data().unwrap().content;
++        match (
++            &c_rep.0,
++            &a_attrs[0].value.0,
++            &a_attrs[3].value.0,
++            &b_attrs[1].value.0,
++            &text_t.0,
++        ) {
++            (
++                SharedStrRepr::Shared(pc),
++                SharedStrRepr::Shared(p0),
++                SharedStrRepr::Shared(p3),
++                SharedStrRepr::Shared(pb),
++                SharedStrRepr::Shared(pt),
++            ) => {
++                assert!(Arc::ptr_eq(pc, p0));
++                assert!(Arc::ptr_eq(pc, p3));
++                assert!(Arc::ptr_eq(pc, pb));
++                assert!(Arc::ptr_eq(pc, pt));
++            }
++            _ => panic!("expected repeated candidates to share one Arc<str>"),
++        }
++        match (&a_attrs[1].value.0, &b_attrs[0].value.0) {
++            (SharedStrRepr::Shared(p1), SharedStrRepr::Shared(pb)) => {
++                assert!(Arc::ptr_eq(p1, pb));
++            }
++            _ => panic!("expected first-sighting repeated attribute to be backfilled"),
++        }
++        match &a_attrs[4].value.0 {
++            SharedStrRepr::Compact(s) => assert_eq!(s.as_str(), second_unique),
++            SharedStrRepr::Shared(_) => panic!("unique attribute should stay owned"),
++        }
++        match &a_attrs[2].value.0 {
++            SharedStrRepr::Compact(s) => assert_eq!(s.as_str(), repeated),
++            SharedStrRepr::Shared(_) => panic!("id attribute must skip the intern pool"),
++        }
++    }
++
++    #[test]
++    fn shrink_node_storage_unifies_shared_first_sighting_with_new_compact_duplicate() {
++        let mut doc = crate::BaseDocument::new(Default::default());
++        let repeated = "https://example.test/shared-first-then-compact-duplicate";
++        let a = doc.create_text_node(repeated);
++        let b = doc.create_text_node(repeated);
++        doc.shrink_node_storage();
++        let old_ptr = match &doc.nodes[a].text_data().unwrap().content.0 {
++            SharedStrRepr::Shared(arc) => Arc::as_ptr(arc),
++            SharedStrRepr::Compact(_) => panic!("expected first shrink to share"),
++        };
++        doc.mutate().remove_and_drop_node(b);
++        let c = doc.create_text_node(repeated);
++
++        doc.shrink_node_storage();
++
++        match (
++            &doc.nodes[a].text_data().unwrap().content.0,
++            &doc.nodes[c].text_data().unwrap().content.0,
++        ) {
++            (SharedStrRepr::Shared(pa), SharedStrRepr::Shared(pc)) => {
++                assert!(Arc::ptr_eq(pa, pc));
++                assert_ne!(Arc::as_ptr(pa), old_ptr);
++            }
++            _ => panic!("expected shared first sighting to unify with new compact Arc"),
++        }
++    }
++
++    #[test]
++    fn shrink_node_storage_skips_shared_candidates_without_compact_pool_insertion() {
++        use markup5ever::{LocalName, QualName, local_name, ns};
++
++        let mut doc = crate::BaseDocument::new(Default::default());
++        let shared = "https://example.test/shared-first-sighting-on-second-pass";
++        let pooled = "https://example.test/shared-repeated-pool-entry";
++        let s1 = doc.create_text_node(shared);
++        let s2 = doc.create_text_node(shared);
++        let r1 = doc.create_text_node(pooled);
++        let r2 = doc.create_text_node(pooled);
++        doc.shrink_node_storage();
++
++        let unique = "https://example.test/unique-compact-first-sighting";
++        let mut unique_value = CompactString::with_capacity(256);
++        unique_value.push_str(unique);
++        let mut unique_attr = crate::Attribute::new(
++            QualName::new(None, ns!(), LocalName::from("data-unique")),
++            SharedStr::from(unique_value),
++        );
++        unique_attr
++            .value
++            .push_str("-with-extra-tail-growth-to-create-spare-capacity");
++        let e = doc.mutate().create_element(
++            QualName::new(None, ns!(html), local_name!("a")),
++            vec![
++                crate::Attribute::new(
++                    QualName::new(None, ns!(), LocalName::from("data-shared")),
++                    shared,
++                ),
++                unique_attr,
++            ],
++        );
++
++        doc.shrink_node_storage();
++
++        match (
++            &doc.nodes[s1].text_data().unwrap().content.0,
++            &doc.nodes[s2].text_data().unwrap().content.0,
++            &doc.nodes[r1].text_data().unwrap().content.0,
++            &doc.nodes[r2].text_data().unwrap().content.0,
++        ) {
++            (
++                SharedStrRepr::Shared(ps1),
++                SharedStrRepr::Shared(ps2),
++                SharedStrRepr::Shared(pr1),
++                SharedStrRepr::Shared(pr2),
++            ) => {
++                assert!(Arc::ptr_eq(ps1, ps2));
++                assert!(Arc::ptr_eq(pr1, pr2));
++            }
++            _ => panic!("expected pre-existing shared strings to stay shared"),
++        }
++        let attrs: Vec<_> = doc.nodes[e].element_data().unwrap().attrs.iter().collect();
++        match &attrs[0].value.0 {
++            SharedStrRepr::Shared(ps) => match &doc.nodes[s1].text_data().unwrap().content.0 {
++                SharedStrRepr::Shared(p) => assert!(Arc::ptr_eq(ps, p)),
++                _ => panic!("expected shared text"),
++            },
++            _ => panic!("expected shared attribute to stay shared"),
++        }
++        match &attrs[1].value.0 {
++            SharedStrRepr::Compact(s) => {
++                assert_eq!(
++                    s.as_str(),
++                    format!("{unique}-with-extra-tail-growth-to-create-spare-capacity")
++                );
++                assert_eq!(s.capacity(), s.len());
++            }
++            SharedStrRepr::Shared(_) => panic!("unique compact attribute should stay owned"),
++        }
++    }
++
+     #[test]
+     fn shrink_node_storage_handles_removed_slots_and_unique_overallocated_strings() {
+         let mut doc = crate::BaseDocument::new(Default::default());

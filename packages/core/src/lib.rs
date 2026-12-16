@@ -562,78 +562,125 @@ fn parse_html_parts_deferred(
 const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
 const DEFAULT_VIEWPORT_HEIGHT: u32 = 720;
 
-/// Validates `bytes` as UTF-8 using 64-byte wasm SIMD ASCII skips and `core::str::from_utf8` on
-/// any non-ASCII span, falling back to `String::from_utf8_lossy` on invalid UTF-8.
-#[cfg_attr(hotpath_wasm, hotpath::measure)]
-pub(crate) fn simd_from_utf8_lossy(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+const UTF8_STRIDE_BYTES: usize = 64;
+const UTF8_MAX_TAIL_BYTES: usize = 3;
+const UTF8_CONT_MASK: u8 = 0xC0;
+const UTF8_CONT_TAG: u8 = 0x80;
+
+/// Whether every byte of a 64-byte stride is ASCII; wasm32 uses four SIMD128 lanes.
+#[inline]
+fn stride_all_ascii(stride: &[u8; UTF8_STRIDE_BYTES]) -> bool {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         use crate::dom::source_scan::load_v128;
         use core::arch::wasm32::{i8x16_bitmask, v128_or};
 
-        const SIMD_LANE_BYTES: usize = 16;
-        const SIMD_STRIDE_BYTES: usize = SIMD_LANE_BYTES * 4;
-        const MAX_UTF8_TAIL_BYTES: usize = 3;
-        const UTF8_CONT_MASK: u8 = 0xC0;
-        const UTF8_CONT_TAG: u8 = 0x80;
-
-        let len = bytes.len();
-        let mut pos = 0usize;
-        while pos + SIMD_STRIDE_BYTES <= len {
-            let (Ok(b0), Ok(b1), Ok(b2), Ok(b3)) = (
-                <&[u8; SIMD_LANE_BYTES]>::try_from(&bytes[pos..pos + SIMD_LANE_BYTES]),
-                <&[u8; SIMD_LANE_BYTES]>::try_from(
-                    &bytes[pos + SIMD_LANE_BYTES..pos + SIMD_LANE_BYTES * 2],
-                ),
-                <&[u8; SIMD_LANE_BYTES]>::try_from(
-                    &bytes[pos + SIMD_LANE_BYTES * 2..pos + SIMD_LANE_BYTES * 3],
-                ),
-                <&[u8; SIMD_LANE_BYTES]>::try_from(
-                    &bytes[pos + SIMD_LANE_BYTES * 3..pos + SIMD_STRIDE_BYTES],
-                ),
-            ) else {
-                break;
-            };
-            let lanes = [load_v128(b0), load_v128(b1), load_v128(b2), load_v128(b3)];
-            let any = v128_or(v128_or(lanes[0], lanes[1]), v128_or(lanes[2], lanes[3]));
-            if i8x16_bitmask(any) == 0 {
-                pos += SIMD_STRIDE_BYTES;
-                continue;
-            }
-            // Skip leading all-ASCII lanes; a multi-byte char cannot start before the first
-            // non-ASCII byte, so the check only has to cover from there.
-            let mut check_start = pos;
-            for (lane, vector) in lanes.iter().enumerate() {
-                let mask = i8x16_bitmask(*vector);
-                if mask != 0 {
-                    check_start = pos + lane * SIMD_LANE_BYTES + mask.trailing_zeros() as usize;
-                    break;
-                }
-            }
-            // Extend past up to 3 continuation bytes so a multi-byte char at the edge stays whole.
-            let mut end = pos + SIMD_STRIDE_BYTES;
-            let limit = (end + MAX_UTF8_TAIL_BYTES).min(len);
-            while end < limit && (bytes[end] & UTF8_CONT_MASK) == UTF8_CONT_TAG {
-                end += 1;
-            }
-            if core::str::from_utf8(&bytes[check_start..end]).is_err() {
-                return String::from_utf8_lossy(bytes);
-            }
-            pos = end;
-        }
-        if core::str::from_utf8(&bytes[pos..]).is_err() {
-            return String::from_utf8_lossy(bytes);
-        }
-        // SAFETY: Every byte in `bytes` is proven valid UTF-8: a 64-byte chunk with no byte
-        // above 0x7F skips `from_utf8` (`i8x16_bitmask` of the OR is 0), and every other chunk
-        // is checked by `core::str::from_utf8` from its first non-ASCII byte to the end of the
-        // chunk; the tail is checked whole.
-        std::borrow::Cow::Borrowed(unsafe { core::str::from_utf8_unchecked(bytes) })
+        let (Ok(b0), Ok(b1), Ok(b2), Ok(b3)) = (
+            <&[u8; 16]>::try_from(&stride[0..16]),
+            <&[u8; 16]>::try_from(&stride[16..32]),
+            <&[u8; 16]>::try_from(&stride[32..48]),
+            <&[u8; 16]>::try_from(&stride[48..64]),
+        ) else {
+            return true;
+        };
+        let any = v128_or(
+            v128_or(load_v128(b0), load_v128(b1)),
+            v128_or(load_v128(b2), load_v128(b3)),
+        );
+        i8x16_bitmask(any) == 0
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        String::from_utf8_lossy(bytes)
+        stride.iter().all(|&byte| byte < 0x80)
     }
+}
+
+/// Bit `i` is set when byte `i` of the 64-byte stride is non-ASCII.
+#[inline]
+fn stride_high_mask(stride: &[u8; UTF8_STRIDE_BYTES]) -> u64 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use crate::dom::source_scan::load_v128;
+        use core::arch::wasm32::i8x16_bitmask;
+
+        let (Ok(b0), Ok(b1), Ok(b2), Ok(b3)) = (
+            <&[u8; 16]>::try_from(&stride[0..16]),
+            <&[u8; 16]>::try_from(&stride[16..32]),
+            <&[u8; 16]>::try_from(&stride[32..48]),
+            <&[u8; 16]>::try_from(&stride[48..64]),
+        ) else {
+            return 0;
+        };
+        let lane_mask = |lane: &[u8; 16]| u64::from(i8x16_bitmask(load_v128(lane)));
+        lane_mask(b0) | (lane_mask(b1) << 16) | (lane_mask(b2) << 32) | (lane_mask(b3) << 48)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut mask = 0u64;
+        for (i, &byte) in stride.iter().enumerate() {
+            if byte >= 0x80 {
+                mask |= 1u64 << i;
+            }
+        }
+        mask
+    }
+}
+
+/// Validates `bytes` as UTF-8 using 64-byte wasm SIMD ASCII skips and `core::str::from_utf8` on
+/// coalesced non-ASCII spans, falling back to `String::from_utf8_lossy` on invalid UTF-8.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+pub(crate) fn simd_from_utf8_lossy(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    let len = bytes.len();
+    let mut rest = bytes;
+    let mut pos = 0usize;
+    while let Some((stride, next)) = rest.split_first_chunk::<UTF8_STRIDE_BYTES>() {
+        if stride_all_ascii(stride) {
+            rest = next;
+            pos += UTF8_STRIDE_BYTES;
+            continue;
+        }
+        let mask = stride_high_mask(stride);
+        let check_start = pos + mask.trailing_zeros() as usize;
+        let mut last = pos + (u64::BITS - mask.leading_zeros()) as usize;
+        let mut look = next;
+        let mut next_pos = pos + UTF8_STRIDE_BYTES;
+        loop {
+            let Some((stride, after)) = look.split_first_chunk::<UTF8_STRIDE_BYTES>() else {
+                break;
+            };
+            if stride_all_ascii(stride) {
+                look = after;
+                next_pos += UTF8_STRIDE_BYTES;
+                break;
+            }
+            let mask = stride_high_mask(stride);
+            last = next_pos + (u64::BITS - mask.leading_zeros()) as usize;
+            look = after;
+            next_pos += UTF8_STRIDE_BYTES;
+        }
+        // A multi-byte char starting at the last high byte may continue past the stride.
+        let mut end = last;
+        let limit = end.saturating_add(UTF8_MAX_TAIL_BYTES).min(len);
+        while end < limit && (bytes[end] & UTF8_CONT_MASK) == UTF8_CONT_TAG {
+            end += 1;
+        }
+        if core::str::from_utf8(&bytes[check_start..end]).is_err() {
+            return String::from_utf8_lossy(bytes);
+        }
+        if end > next_pos {
+            look = look.get(end - next_pos..).unwrap_or_default();
+        }
+        rest = look;
+        pos = next_pos.max(end);
+    }
+    if core::str::from_utf8(rest).is_err() {
+        return String::from_utf8_lossy(bytes);
+    }
+    // SAFETY: Every byte in `bytes` is proven valid UTF-8: ASCII strides hold only bytes below
+    // 0x80, and each maximal run of non-ASCII strides is checked by `core::str::from_utf8` from
+    // its first high byte through its last (plus any continuation bytes past the stride); invalid
+    // input returns `String::from_utf8_lossy`. Bytes between checked spans are ASCII.
+    std::borrow::Cow::Borrowed(unsafe { core::str::from_utf8_unchecked(bytes) })
 }
 
 static DARK_COLOR_SCHEME: AtomicBool = AtomicBool::new(false);

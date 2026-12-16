@@ -7,7 +7,11 @@
 use blitz_dom::node::NodeData;
 use blitz_dom::{BaseDocument, DocumentConfig, NodeId};
 use blitz_html::HtmlDocument;
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{BufferQueue, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
 use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 // The scan feeds the page document, which parses with scripting on; compare against that parse.
 // With scripting off, <noscript> content would come up as live elements the scan never reports.
@@ -1069,6 +1073,114 @@ fn source_scan_cjk_regions_and_script_numeric_refs() {
 }
 
 #[test]
+fn fast_start_tag_classification_matches_full_parse_across_chunks() {
+    let base_case =
+        "<base href=\"/first/\"><base href=\"/second/\"><template><base href=\"/template/\"></template>";
+    check(base_case);
+    let v = scan_value(base_case);
+    assert_eq!(v["baseHref"], "/first/");
+    for chunk in [1usize, 2, 3, 7, 64] {
+        assert_eq!(scan_in_chunks(base_case, chunk), v, "chunk={chunk}");
+    }
+
+    let guard_case = concat!(
+        "<template><meta http-equiv=\"content-security-policy\" content=\"bad\">",
+        "<link rel=\"modulepreload\" href=\"/t.js\"></template>",
+        "<meta charset=utf-8>",
+        "<meta http-equiv=\"content-security-policy\" content=\"ok\">",
+        "<link rel=\"preload\" href=\"/p.css\">",
+        "<link rel=\"modulepreload\" href=\"/m.js\">",
+    );
+    check(guard_case);
+    let v = scan_value(guard_case);
+    assert_eq!(v["metaCsp"], json!(["ok"]));
+    assert_eq!(
+        v["modulePreloads"],
+        json!([{"href": "/m.js", "nonce": null, "integrity": null, "crossOrigin": null}])
+    );
+    for chunk in [1usize, 2, 3, 7, 64] {
+        assert_eq!(scan_in_chunks(guard_case, chunk), v, "chunk={chunk}");
+    }
+
+    let simple_case = concat!(
+        "<canvas></canvas><ul><li><ol></ol><li></li></ul>",
+        "<code></code><samp></samp><pre></pre><kbd></kbd><tt></tt><listing></listing>",
+        "<svg/><math/><template><script>t()</script></template><script>y()</script>",
+    );
+    check(simple_case);
+    let v = scan_value(simple_case);
+    assert_eq!(v["scripts"].as_array().unwrap().len(), 1);
+    assert_eq!(v["scripts"][0]["body"], "y()");
+    assert_eq!(v["source"]["fonts"]["outline"], true);
+    assert_eq!(v["source"]["fonts"]["mono"], true);
+    assert_eq!(v["source"]["fonts"]["symbols"], true);
+    assert_eq!(v["source"]["fonts"]["symbols2"], true);
+    for chunk in [1usize, 2, 3, 7, 64] {
+        assert_eq!(scan_in_chunks(simple_case, chunk), v, "chunk={chunk}");
+    }
+
+    let foreign_case = concat!(
+        "<svg><path d=\"M0 0\"/><p>breakout</p><script>afterBreakout()</script></svg>",
+        "<svg><foreignObject><p>inside</p></foreignObject><text>漢</text></svg>",
+    );
+    check(foreign_case);
+    let v = scan_value(foreign_case);
+    assert_eq!(v["scripts"].as_array().unwrap().len(), 1);
+    assert_eq!(v["scripts"][0]["body"], "afterBreakout()");
+    assert_eq!(v["source"]["fonts"]["outline"], true);
+    assert_eq!(v["source"]["fonts"]["outlineNonLatin"], true);
+    for chunk in [1usize, 2, 3, 7, 64] {
+        assert_eq!(scan_in_chunks(foreign_case, chunk), v, "chunk={chunk}");
+    }
+
+    let attr_case = concat!(
+        "<div class=\"font-mono\" lang=\"ja\" xml:lang=\"zh-TW\" title=\"漢\">",
+        "&amp; &#x6F22;</div><style>/* monospace */</style><p>café</p>",
+    );
+    check(attr_case);
+    let v = scan_value(attr_case);
+    assert_eq!(v["source"]["fonts"]["mono"], true);
+    assert_eq!(v["source"]["fonts"]["cjkRegions"], json!(["JP", "TC"]));
+    assert_eq!(v["source"]["fonts"]["cjk"], true);
+    for chunk in [1usize, 2, 3, 7, 16, 64] {
+        assert_eq!(scan_in_chunks(attr_case, chunk), v, "chunk={chunk}");
+    }
+}
+
+#[test]
+fn attr_metadata_prefilter_negative_controls() {
+    let non_matching = concat!(
+        "<div open option object loading list left xmlns xlink:href ",
+        "color content crossorigin src span sandbox>text</div>",
+    );
+    let v = scan_value(non_matching);
+    assert_eq!(v["source"]["eventHandlerAttributes"], false);
+    assert_eq!(v["source"]["fonts"]["mono"], false);
+    assert_eq!(v["source"]["fonts"]["cjkRegions"], json!([]));
+    for chunk in [1usize, 2, 7, 64] {
+        assert_eq!(scan_in_chunks(non_matching, chunk), v, "chunk={chunk}");
+    }
+
+    let matching = concat!(
+        "<div ONCLICK=\"go()\" LANG=\"ja-JP\" XML:LANG=\"zh-TW\" ",
+        "CLASS=\"font-mono\" STYLE=\"font-family:monospace\">",
+        "<span title=\"漢\">&amp; &#x6F22;</span></div>",
+    );
+    check(matching);
+    let v = scan_value(matching);
+    assert_eq!(v["source"]["eventHandlerAttributes"], true);
+    assert_eq!(v["source"]["fonts"]["mono"], true);
+    assert_eq!(v["source"]["fonts"]["cjkRegions"], json!(["JP", "TC"]));
+    assert_eq!(v["source"]["fonts"]["cjk"], true);
+    for chunk in [1usize, 2, 3, 7, 16, 64] {
+        assert_eq!(scan_in_chunks(matching, chunk), v, "chunk={chunk}");
+    }
+
+    let weird = "<div on-x=\"1\" on=\"2\">x</div>";
+    assert_eq!(scan_value(weird)["source"]["eventHandlerAttributes"], false);
+}
+
+#[test]
 fn xhtml_cdata_content_keeps_refs_literal() {
     let html = concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
@@ -1908,6 +2020,37 @@ fn deferred_formatting_element_reconstruction_and_adoption_preserve_attrs() {
 }
 
 #[test]
+fn noahs_ark_compares_names_and_attrs_without_touching_other_deferred_entries() {
+    let cases = [
+        // Nested same-name entries with reordered equivalent attributes cap at 3.
+        (
+            r#"<p><b class="a" id="1"><b id="1" class="a"><b class="a" id="1"><b id="1" class="a">one</p><p>two</p>"#,
+            r#"<p><b class="a" id="1"><b id="1" class="a"><b class="a" id="1"><b id="1" class="a">one</b></b></b></b></p><p><b id="1" class="a"><b class="a" id="1"><b id="1" class="a">two</b></b></b></p>"#,
+        ),
+        // Different attributes are distinct entries; only the repeated attributes are capped.
+        (
+            r#"<p><b class="a"><b class="b"><b class="a"><b class="a"><b class="a">one</p><p>two</p>"#,
+            r#"<p><b class="a"><b class="b"><b class="a"><b class="a"><b class="a">one</b></b></b></b></b></p><p><b class="b"><b class="a"><b class="a"><b class="a">two</b></b></b></b></p>"#,
+        ),
+        // Non-matching names with identical attributes do not count or get removed.
+        (
+            r#"<p><b class="a"><i class="a"><b class="a"><b class="a"><b class="a">one</p><p>two</p>"#,
+            r#"<p><b class="a"><i class="a"><b class="a"><b class="a"><b class="a">one</b></b></b></i></b></p><p><i class="a"><b class="a"><b class="a"><b class="a">two</b></b></b></i></p>"#,
+        ),
+        // Entries before a marker are ignored and survive marker clearing.
+        (
+            r#"<p><b class="a"><b class="a"><object><b class="a"><b class="a"></object>one</p><p>two</p>"#,
+            r#"<p><b class="a"><b class="a"><object><b class="a"><b class="a"></b></b></object>one</b></b></p><p><b class="a"><b class="a">two</b></b></p>"#,
+        ),
+    ];
+    for (input, expected_body_inner) in cases {
+        let dom = crate::DomHandle::new(input, "https://example.test/");
+        let body = dom.query_selector("body").unwrap() as u32;
+        assert_eq!(dom.inner_html(body), expected_body_inner, "{input}");
+    }
+}
+
+#[test]
 fn simd_from_utf8_lossy_replaces_invalid_bytes_in_every_stride_lane() {
     for lane in 0..4usize {
         let mut bytes = vec![b'a'; 64];
@@ -1934,6 +2077,145 @@ fn simd_from_utf8_lossy_replaces_invalid_bytes_in_every_stride_lane() {
     let expected = std::str::from_utf8(&straddling).expect("valid UTF-8");
     let text = crate::simd_from_utf8_lossy(&straddling);
     assert_eq!(text, expected);
+}
+
+#[test]
+fn simd_from_utf8_lossy_matches_std_across_stride_and_run_boundaries() {
+    use std::borrow::Cow;
+    fn check(bytes: &[u8]) {
+        let text = crate::simd_from_utf8_lossy(bytes);
+        let expected = String::from_utf8_lossy(bytes);
+        assert_eq!(text, expected, "len {}: {bytes:?}", bytes.len());
+        let valid = std::str::from_utf8(bytes).is_ok();
+        assert_eq!(
+            matches!(text, Cow::Borrowed(_)),
+            valid,
+            "borrowedness len {}: {bytes:?}",
+            bytes.len()
+        );
+    }
+
+    for len in [0usize, 1, 2, 3, 16, 63, 64, 65, 127, 128, 129, 192, 193] {
+        let ascii = vec![b'a'; len];
+        check(&ascii);
+        for ch in ["é", "€", "😀"] {
+            let raw = ch.as_bytes();
+            let mut bytes = ascii.clone();
+            if len >= raw.len() {
+                for at in [0, len - raw.len(), len / 2, 62, 63, 64] {
+                    if at + raw.len() <= len {
+                        bytes[at..at + raw.len()].copy_from_slice(raw);
+                        check(&bytes);
+                        bytes[at..at + raw.len()].copy_from_slice(&ascii[at..at + raw.len()]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Non-ASCII runs separated by all-ASCII strides, consecutive non-ASCII strides, and chars
+    // ending at or crossing stride boundaries.
+    for layout in [
+        vec![(10, "é"), (80, "€")],
+        vec![(10, "é"), (140, "😀")],
+        vec![(60, "😀"), (128, "é")],
+        vec![(63, "é"), (127, "€"), (190, "😀")],
+        vec![(0, "😀"), (64, "😀"), (128, "😀"), (192, "😀")],
+        vec![(61, "😀"), (129, "€")],
+    ] {
+        let mut bytes = vec![b'a'; 256];
+        for (at, ch) in layout {
+            let raw = ch.as_bytes();
+            bytes[at..at + raw.len()].copy_from_slice(raw);
+        }
+        check(&bytes);
+    }
+
+    // Invalid sequences: stray continuations, truncated leads, overlongs, surrogates, and
+    // out-of-range code points at stride edges, across runs, and in the tail.
+    let invalid: &[&[u8]] = &[
+        &[0x80],
+        &[0xBF],
+        &[0xC0, 0xAF],
+        &[0xC3],
+        &[0xE0, 0x80, 0xAF],
+        &[0xED, 0xA0, 0x80],
+        &[0xF0, 0x80, 0x80, 0xAF],
+        &[0xF4, 0x90, 0x80, 0x80],
+        &[0xF5],
+        &[0xFF],
+        &[0xE2, 0x82],
+        &[0xF0, 0x9F, 0x98],
+    ];
+    for bad in invalid {
+        for at in [0usize, 1, 62, 63, 64, 65, 126, 127, 128, 191, 192] {
+            let mut bytes = vec![b'a'; 200];
+            bytes[at..at + bad.len()].copy_from_slice(bad);
+            check(&bytes);
+            // Same invalid bytes after a non-ASCII run, so coalescing includes them.
+            let mut run = vec![b'a'; 200];
+            run[5..7].copy_from_slice("é".as_bytes());
+            run[at..at + bad.len()].copy_from_slice(bad);
+            check(&run);
+        }
+        let mut tail = vec![b'a'; 64];
+        tail.extend_from_slice(bad);
+        check(&tail);
+    }
+
+    // Deterministic byte soup over valid characters and invalid bytes around stride boundaries.
+    let alphabet: &[&[u8]] = &[
+        b"a",
+        b" ",
+        b"<",
+        b"\x00",
+        "é".as_bytes(),
+        "€".as_bytes(),
+        "😀".as_bytes(),
+        &[0x80],
+        &[0xC3],
+        &[0xE2, 0x82],
+        &[0xFF],
+        &[0xF0, 0x9F],
+    ];
+    let mut state = 0x1234_5678u32;
+    for len in [0usize, 1, 63, 64, 65, 127, 128, 129, 200] {
+        for _ in 0..40 {
+            let mut bytes = Vec::with_capacity(len + 4);
+            while bytes.len() < len {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let piece = alphabet[(state as usize >> 8) % alphabet.len()];
+                bytes.extend_from_slice(piece);
+            }
+            bytes.truncate(len);
+            check(&bytes);
+        }
+    }
+}
+
+#[test]
+fn doc_scanner_lossy_utf8_matches_scan_of_replacement_string() {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"<!DOCTYPE html><html><head><title>");
+    raw.extend(std::iter::repeat_n(b'a', 50));
+    raw.extend_from_slice("é € 😀".as_bytes());
+    raw.extend_from_slice(&[0xFF, 0xC3, b'a', 0x80]);
+    raw.extend(std::iter::repeat_n(b'b', 60));
+    raw.extend_from_slice("漢".as_bytes());
+    raw.extend_from_slice(&[0xE2, 0x82]);
+    raw.extend_from_slice(b"</title></head><body><script>var s = '");
+    raw.extend(std::iter::repeat_n(b'x', 70));
+    raw.extend_from_slice("😀".as_bytes());
+    raw.extend_from_slice(&[0xF0, 0x9F, 0x98]);
+    raw.extend_from_slice(b"';</script></body></html>");
+    let mut scanner = crate::dom::scan::DocScanner::new();
+    scanner.push(&raw);
+    let got: Value = serde_json::from_str(&scanner.finish()).expect("scan JSON parses");
+    let lossy = String::from_utf8_lossy(&raw);
+    assert_eq!(got, scan_value(&lossy));
+    assert!(got["title"]
+        .as_str()
+        .is_some_and(|t| t.contains('\u{FFFD}')));
 }
 
 /// Reattaches `finish_parts_raw` bodies onto the blanked scripts and serializes the result.
@@ -1991,4 +2273,283 @@ fn finish_parts_reattaches_bodies_into_the_whole_scan_json() {
         serde_json::to_string(&expected).expect("whole JSON serializes"),
         "reattached scan serializes identically"
     );
+}
+
+#[test]
+fn multi_line_html_and_attribute_values_scan_identically_across_chunks() {
+    let html = concat!(
+        "<!DOCTYPE html>\n<html>\n<head>\n",
+        "<title>Line one\nLine two &amp;\nLine three</title>\n",
+        "<base href=\"/a/\n/b/\">\n",
+        "<meta http-equiv=\"Content-Security-Policy\"\n",
+        "      content=\"default-src 'self';\nscript-src 'self'\">\n",
+        "<script\n  type=\"module\"\n  src=\"/app.js\"></script>\n",
+        "<script>let a = 1;\nlet b = 2;</script>\n",
+        "</head>\n<body\n  class=\"one\n  two\"\n  id=\"short\nvalue\">\n",
+        "<iframe\n  src=\"/frame.html\"\n  name=\"f\n1\"></iframe>\n",
+        "<link rel=\"modulepreload\"\n  href=\"/m.js\"\n  as=\"script\">\n",
+        "<p>alpha\nbeta\n\r\ngamma</p>\n",
+        "<span title=\"line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\">",
+        "long</span>\n</body>\n</html>\n",
+    );
+    check(html);
+    let whole = scan_value(html);
+    for chunk_bytes in [1usize, 2, 7, 15, 16, 17, 31, 64, html.len()] {
+        assert_eq!(
+            scan_in_chunks(html, chunk_bytes),
+            whole,
+            "chunks of {chunk_bytes} bytes"
+        );
+    }
+}
+
+type TokenLog = Rc<RefCell<Vec<(String, u64)>>>;
+
+fn record_token(tokens: &TokenLog, token: Token, line_number: u64) {
+    tokens
+        .borrow_mut()
+        .push((format!("{token:?}"), line_number));
+}
+
+#[derive(Default)]
+struct DefaultTrackingSink {
+    tokens: TokenLog,
+}
+
+impl TokenSink for DefaultTrackingSink {
+    type Handle = ();
+
+    fn process_token(&self, token: Token, line_number: u64) -> TokenSinkResult<()> {
+        record_token(&self.tokens, token, line_number);
+        TokenSinkResult::Continue
+    }
+}
+
+#[derive(Default)]
+struct RecordingSink<const TRACK: bool> {
+    tokens: TokenLog,
+}
+
+impl<const TRACK: bool> TokenSink for RecordingSink<TRACK> {
+    type Handle = ();
+    const TRACK_LINES: bool = TRACK;
+
+    fn process_token(&self, token: Token, line_number: u64) -> TokenSinkResult<()> {
+        record_token(&self.tokens, token, line_number);
+        TokenSinkResult::Continue
+    }
+}
+
+fn run_tokenizer<S: TokenSink<Handle = ()>>(sink: S, html: &str) {
+    let opts = TokenizerOpts {
+        exact_errors: false,
+        discard_bom: true,
+        ..Default::default()
+    };
+    let buffer = BufferQueue::default();
+    buffer.push_back(StrTendril::from_slice(html));
+    let tok = Tokenizer::new(sink, opts);
+    let _ = tok.feed(&buffer);
+    tok.end();
+}
+
+#[test]
+fn tokenizer_line_tracking_default_and_disabled_parity() {
+    let html = "<div\n  id=\"x\"\n  class=\"y\">\n<p>hello\nworld</p>\n</div>";
+    let default_log = TokenLog::default();
+    run_tokenizer(
+        DefaultTrackingSink {
+            tokens: Rc::clone(&default_log),
+        },
+        html,
+    );
+    let default_tokens = default_log.borrow().clone();
+    let tag_lines: Vec<u64> = default_tokens
+        .iter()
+        .filter(|(token, _)| token.starts_with("TagToken("))
+        .map(|(_, line)| *line)
+        .collect();
+    assert_eq!(tag_lines, vec![3, 4, 5, 6], "default sink tracks lines");
+
+    let untracked_log = TokenLog::default();
+    run_tokenizer(
+        RecordingSink::<false> {
+            tokens: Rc::clone(&untracked_log),
+        },
+        html,
+    );
+    let untracked_tokens = untracked_log.borrow().clone();
+    let default_stream: Vec<&String> = default_tokens.iter().map(|(token, _)| token).collect();
+    let untracked_stream: Vec<&String> = untracked_tokens.iter().map(|(token, _)| token).collect();
+    assert_eq!(
+        untracked_stream, default_stream,
+        "TRACK_LINES=false keeps the token stream"
+    );
+
+    for html in [
+        "<div\n  id=\"x\"\n  class=\"y\">hello</div>",
+        "<p>a&amp;b\nc</p>",
+    ] {
+        let log = TokenLog::default();
+        run_tokenizer(
+            RecordingSink::<false> {
+                tokens: Rc::clone(&log),
+            },
+            html,
+        );
+        let tokens = log.borrow();
+        assert!(
+            tokens.iter().all(|(_, line)| *line == 1),
+            "TRACK_LINES=false skips line updates for {html:?}: {tokens:?}"
+        );
+    }
+}
+
+struct TextSliceLog {
+    slices: Rc<RefCell<Vec<(String, bool)>>>,
+}
+
+impl TokenSink for TextSliceLog {
+    type Handle = ();
+
+    fn process_token(&self, _token: Token, _line_number: u64) -> TokenSinkResult<()> {
+        TokenSinkResult::Continue
+    }
+
+    fn process_text_slice(&self, text: &str, _line_number: u64, known_ascii: bool) {
+        self.slices
+            .borrow_mut()
+            .push((text.to_string(), known_ascii));
+    }
+}
+
+fn tokenizer_text_slices(html: &str) -> Vec<(String, bool)> {
+    let slices = Rc::new(RefCell::new(Vec::new()));
+    run_tokenizer(
+        TextSliceLog {
+            slices: Rc::clone(&slices),
+        },
+        html,
+    );
+    let out = slices.borrow().clone();
+    out
+}
+
+#[test]
+fn fast_entity_text_slices_carry_ascii_and_negative_controls() {
+    let cases = [
+        ("&amp;", "&", true),
+        ("&amp;x", "&x", true),
+        ("&amp;漢", "&漢", false),
+        ("&nbsp;", "\u{00A0}", false),
+        ("&#x6F22;", "漢", false),
+        ("a&amp;b", "a&b", true),
+        ("a&nbsp;b", "a\u{00A0}b", false),
+        ("a&#x6F22;b", "a漢b", false),
+        ("é&amp;b", "é&b", false),
+    ];
+    for (html, expected, ascii) in cases {
+        let slices = tokenizer_text_slices(html);
+        assert!(
+            slices
+                .iter()
+                .any(|(text, known)| text == expected && *known == ascii),
+            "{html:?}: {slices:?}"
+        );
+    }
+
+    for html in [
+        "<style>&amp;/* monospace */</style>",
+        "<style>/* &amp; DM Mono */</style>",
+        "<p>&amp;漢</p><style>font-family:monospace</style>",
+    ] {
+        check(html);
+        let whole = scan_value(html);
+        assert_eq!(whole["source"]["fonts"]["mono"], true, "{html}");
+        assert_eq!(scan_in_chunks(html, 3), whole, "{html}");
+    }
+}
+
+#[test]
+fn mixed_case_duplicate_attributes_keep_first_occurrence() {
+    for html in [
+        "<div class=\"x\" CLASS=\"font-mono\">hi</div>",
+        "<div title=\"x\" TITLE=\"漢\">hi</div>",
+        "<div lang=\"en\" LANG=\"ja\">hi</div>",
+    ] {
+        check(html);
+        let whole = scan_value(html);
+        assert_eq!(whole["source"]["fonts"]["mono"], false, "{html}");
+        assert_eq!(whole["source"]["fonts"]["cjk"], false, "{html}");
+        assert_eq!(whole["source"]["fonts"]["cjkRegions"], json!([]), "{html}");
+        for chunk in [1usize, 3, 16] {
+            assert_eq!(scan_in_chunks(html, chunk), whole, "{html} chunk={chunk}");
+        }
+    }
+
+    let distinct = "<div id=\"a\" class=\"font-mono\" title=\"x\">hi</div>";
+    check(distinct);
+    assert_eq!(
+        scan_value(distinct)["source"]["fonts"]["mono"],
+        true,
+        "distinct lowercase attributes still scan all metadata"
+    );
+}
+
+#[test]
+fn fast_data_scan_stop_bytes_preserve_entity_and_chunk_semantics() {
+    for html in [
+        "<p>abc&amp;def</p>",
+        "<p>abc&amp;def&lt;ghi</p>",
+        "<p>abc&amp;def&gt;ghi</p>",
+        "<p>abc&amp;def\nghi</p>",
+        "<p>abc&amp;def\0ghi</p>",
+        "<p>abc&amp;def\rghi</p>",
+        "<p>&amp;&lt;&gt;&#x6F22;&nbsp;</p>",
+        "<p>a&amp;b&amp;c</p>",
+        "<p>&lt no; &nope; &gt; &amp</p>",
+    ] {
+        check(html);
+        let whole = scan_value(html);
+        for chunk in [1usize, 2, 3, 5, 7, 16, 17, 64] {
+            assert_eq!(scan_in_chunks(html, chunk), whole, "{html} chunk={chunk}");
+        }
+    }
+}
+
+#[test]
+fn fast_start_tags_preserve_raw_state_end_tag_matching_across_chunks() {
+    let html = concat!(
+        "<div><p>fast</p></div>",
+        "<title>RCDATA &amp; text</title>",
+        "<style>p{color:red}</style>",
+        "<textarea>RCDATA &lt;x&gt;</textarea>",
+        "<script>var a = 1 < 2;</script>",
+        "<script>let s = '</scr' + 'ipt>';</script>",
+        "<svg><script>svg()</script></svg>",
+        "<script>after()</script>",
+    );
+    check(html);
+    let whole = scan_value(html);
+    assert_eq!(whole["title"], "RCDATA & text");
+    let scripts = whole["scripts"].as_array().unwrap();
+    assert_eq!(scripts.len(), 4);
+    assert!(scripts.iter().any(|s| s["body"] == "svg()"));
+    assert!(scripts.iter().any(|s| s["body"] == "after()"));
+    for chunk in [1usize, 2, 3, 5, 7, 16, 17, 31, 64, html.len()] {
+        assert_eq!(scan_in_chunks(html, chunk), whole, "chunk={chunk}");
+    }
+
+    for html in [
+        "<div><p>a</p></div><TITLE>x</TITLE><SCRIPT>one()</SCRIPT>",
+        "<div><STYLE>p{}</STYLE><SCRIPT>two()</SCRIPT>",
+        "<p>x</p><TEXTAREA>&amp;</TEXTAREA><SCRIPT>three()</SCRIPT>",
+        "<div><p>x</p></div><title>a</style>b</title><script>c</script>",
+        "<div><p>x</p></div><style>a</title>b</style><script>d</script>",
+    ] {
+        check(html);
+        let whole = scan_value(html);
+        assert_eq!(scan_in_chunks(html, 1), whole, "{html} chunk=1");
+        assert_eq!(scan_in_chunks(html, 7), whole, "{html} chunk=7");
+    }
 }

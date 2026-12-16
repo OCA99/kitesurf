@@ -10,6 +10,7 @@ import {
   type SandboxOutboundOverride,
 } from "../src/eval/outbound.ts";
 import {
+  scanLinkPrefetches,
   scanPreloadScriptLinks,
   scanStylesheetLinks,
   startStylesheetPrefetch,
@@ -98,7 +99,134 @@ describe("scanPreloadScriptLinks", () => {
   });
 });
 
+describe("scanLinkPrefetches", () => {
+  it("matches the separate scans for mixed stylesheet and preload links with dedup and skips", () => {
+    const baseUrl = "https://example.com/dir/page";
+    const html = `<!doctype html><head>
+      <!-- <link rel="stylesheet" href="/commented.css"><link rel="preload" as="script" href="/commented.js"> -->
+      <template><link rel="stylesheet" href="/template.css"><link rel="preload" as="script" href="/template.js"></template>
+      <template><template></template><link rel="stylesheet" href="/nested.css"><link rel="preload" as="script" href="/nested.js"></template>
+      <textarea><link rel="stylesheet" href="/textarea.css"><link rel="preload" as="script" href="/textarea.js"></textarea>
+      <title><link rel="stylesheet" href="/title.css"><link rel="preload" as="script" href="/title.js"></title>
+      <iframe><link rel="stylesheet" href="/iframe.css"><link rel="preload" as="script" href="/iframe.js"></iframe>
+      <script>const s = '<link rel="stylesheet" href="/script.css"><link rel="preload" as="script" href="/script.js">';</script>
+      <noscript><link rel="stylesheet" href="/noscript.css"><link rel="preload" as="script" href="/noscript.js"></noscript>
+      <div data-x='<link rel="stylesheet" href="/attr.css"><link rel="preload" as="script" href="/attr.js">'></div>
+      <link rel="stylesheet" href="/a.css">
+      <link rel="preload" as="script" href="/a.js">
+      <link rel="stylesheet" href="/a.css">
+      <link rel="preload" as="script" href="/a.js">
+      <link rel="stylesheet" href="/b.css" crossorigin media="screen">
+      <link rel="stylesheet" href="/a.css" crossorigin>
+      <link rel="preload" as="style" href="/style.css">
+      <link rel="preload" as="script" href="/b.js?v=1&amp;x=2">
+      <link rel="alternate stylesheet" href="/alt.css">
+      <link rel="stylesheet" href="/print.css" media="print">
+      <link rel="stylesheet" href="/disabled.css" disabled>
+    </head>`;
+
+    const combined = scanLinkPrefetches(html, baseUrl);
+    expect(combined.stylesheets).toEqual(scanStylesheetLinks(html, baseUrl));
+    expect(combined.preloadScripts).toEqual(scanPreloadScriptLinks(html, baseUrl));
+    expect(combined.stylesheets).toEqual([
+      { url: "https://example.com/a.css", corsMode: "no-cors" },
+      { url: "https://example.com/b.css", corsMode: "cors" },
+      { url: "https://example.com/a.css", corsMode: "cors" },
+    ]);
+    expect(combined.preloadScripts).toEqual([
+      "https://example.com/a.js",
+      "https://example.com/b.js?v=1&x=2",
+    ]);
+  });
+
+  it("skips preload scripts when includePreloadScripts is false", () => {
+    const baseUrl = "https://example.com/";
+    const html =
+      '<link rel="stylesheet" href="/a.css"><link rel="preload" as="script" href="/a.js">';
+    const combined = scanLinkPrefetches(html, baseUrl, false);
+    expect(combined.stylesheets).toEqual(scanStylesheetLinks(html, baseUrl));
+    expect(combined.preloadScripts).toEqual([]);
+  });
+
+  it("enforces independent caps and continues scanning for the other list", () => {
+    const baseUrl = "https://example.com/";
+    const stylesheetLinks = Array.from(
+      { length: 30 },
+      (_, i) => `<link rel="stylesheet" href="/s${i}.css">`,
+    ).join("");
+    const preloadLinks = Array.from(
+      { length: 60 },
+      (_, i) => `<link rel="preload" as="script" href="/p${i}.js">`,
+    ).join("");
+
+    const stylesheetFirst = stylesheetLinks + preloadLinks;
+    const combinedA = scanLinkPrefetches(stylesheetFirst, baseUrl);
+    expect(combinedA.stylesheets).toEqual(scanStylesheetLinks(stylesheetFirst, baseUrl));
+    expect(combinedA.preloadScripts).toEqual(scanPreloadScriptLinks(stylesheetFirst, baseUrl));
+    expect(combinedA.stylesheets).toHaveLength(24);
+    expect(combinedA.stylesheets[23]?.url).toBe("https://example.com/s23.css");
+    expect(combinedA.preloadScripts).toHaveLength(48);
+    expect(combinedA.preloadScripts[47]).toBe("https://example.com/p47.js");
+
+    const preloadFirst = preloadLinks + stylesheetLinks;
+    const combinedB = scanLinkPrefetches(preloadFirst, baseUrl);
+    expect(combinedB.stylesheets).toEqual(scanStylesheetLinks(preloadFirst, baseUrl));
+    expect(combinedB.preloadScripts).toEqual(scanPreloadScriptLinks(preloadFirst, baseUrl));
+    expect(combinedB.stylesheets).toHaveLength(24);
+    expect(combinedB.preloadScripts).toHaveLength(48);
+    expect(combinedB.stylesheets[23]?.url).toBe("https://example.com/s23.css");
+  });
+});
+
 describe("startStylesheetPrefetch", () => {
+  it("prefetches precomputed links instead of rescanning html while keeping CSP early return", async () => {
+    const { override, calls } = stubOutbound({
+      "https://example.com/pre.css": { status: 200, body: "a {}" },
+    });
+    const base = {
+      html: '<link rel="stylesheet" href="/html.css">',
+      baseUrl: "https://example.com/",
+      pageUrl: "https://example.com/",
+      pageOrigin: "https://example.com",
+      connectionId: "",
+      mainFrameId: "f1",
+      mainLoaderId: "l1",
+      extraHeaders: {},
+      cookieKey: "",
+      sandboxOutbound: override,
+    };
+    const links = [{ url: "https://example.com/pre.css", corsMode: "no-cors" as const }];
+
+    const blocked = startStylesheetPrefetch({
+      ...base,
+      links,
+      cspHeaders: ["default-src 'self'"],
+    });
+    expect(blocked).toBeNull();
+    expect(calls).toEqual([]);
+
+    const prefetched = startStylesheetPrefetch({ ...base, links, cspHeaders: [] });
+    expect(prefetched).not.toBeNull();
+    try {
+      const hit = await prefetched!.take({
+        url: "https://example.com/pre.css",
+        method: "GET",
+        headers: [
+          ["x-kitesurf-resource-type", "Stylesheet"],
+          ["x-kitesurf-initiator", "parser"],
+          ["x-kitesurf-stylesheet-cors", "no-cors"],
+          ["x-kitesurf-credentials", "same-origin"],
+        ],
+        body: null,
+      });
+      expect(hit).not.toBeNull();
+      expect(await hit!.text()).toBe("a {}");
+      expect(calls).toEqual(["https://example.com/pre.css"]);
+    } finally {
+      prefetched!.cancel();
+    }
+  });
+
   it("serves prefetched 200 stylesheets once for matching cors mode and skips CSP-restricted docs", async () => {
     const { override, calls } = stubOutbound({
       "https://example.com/a.css": {

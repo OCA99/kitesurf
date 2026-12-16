@@ -11,7 +11,7 @@ use html5ever::tokenizer::{
     BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
 use serde::Serialize;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use wasm_bindgen::prelude::*;
 
 mod integration_html;
@@ -232,6 +232,40 @@ fn tag_attr<'a>(tag: &'a Tag, name: &str) -> Option<&'a str> {
 fn rel_has_modulepreload(rel: &[u8]) -> bool {
     rel.split(|b| b.is_ascii_whitespace())
         .any(|token| token.eq_ignore_ascii_case(b"modulepreload"))
+}
+
+/// HTML start-tag behavior for the raw fast path; other tags only scan attributes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastTag {
+    Other,
+    RawText,
+    Base,
+    Meta,
+    Link,
+    Canvas,
+    ListMarker,
+    Mono,
+    Svg,
+    Math,
+    Template,
+}
+
+#[inline(always)]
+fn classify_fast_tag(name: &[u8]) -> FastTag {
+    match name {
+        b"script" | b"style" | b"title" | b"iframe" | b"textarea" | b"xmp" | b"noembed"
+        | b"noframes" | b"noscript" | b"plaintext" => FastTag::RawText,
+        b"base" => FastTag::Base,
+        b"meta" => FastTag::Meta,
+        b"link" => FastTag::Link,
+        b"canvas" => FastTag::Canvas,
+        b"ul" | b"ol" | b"li" => FastTag::ListMarker,
+        b"code" | b"samp" | b"pre" | b"kbd" | b"tt" | b"listing" => FastTag::Mono,
+        b"svg" => FastTag::Svg,
+        b"math" => FastTag::Math,
+        b"template" => FastTag::Template,
+        _ => FastTag::Other,
+    }
 }
 
 /// WHATWG foreign-content HTML breakout start tags (`html5ever` `rules.rs:1638-1642`).
@@ -471,6 +505,29 @@ impl ScanState {
                 }
             }
             b"template" if !xml_closed => {
+                self.open_html_template();
+            }
+            _ => {}
+        }
+    }
+
+    #[inline(always)]
+    fn apply_simple_start_tag(&mut self, tag: FastTag, self_closing: bool, xml_closed: bool) {
+        match tag {
+            FastTag::Canvas => self.source.on_full_outline(),
+            FastTag::ListMarker => self.source.on_list_marker(),
+            FastTag::Mono => self.source.mono = true,
+            FastTag::Svg => {
+                if !self_closing {
+                    self.push_foreign_scope(ForeignScope::Svg);
+                }
+            }
+            FastTag::Math => {
+                if !self_closing {
+                    self.push_foreign_scope(ForeignScope::Math);
+                }
+            }
+            FastTag::Template if !xml_closed => {
                 self.open_html_template();
             }
             _ => {}
@@ -832,10 +889,15 @@ impl ScanState {
 #[derive(Default)]
 struct ScanSink {
     state: RefCell<ScanState>,
+    /// Cached `in_style || capture.is_some()` so ASCII text skips the RefCell borrow.
+    text_slow: Cell<bool>,
 }
 
 impl TokenSink for ScanSink {
     type Handle = ();
+
+    // The scan ignores token line numbers, so the tokenizer skips newline tracking.
+    const TRACK_LINES: bool = false;
 
     fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
         let s = self.state.borrow();
@@ -844,10 +906,10 @@ impl TokenSink for ScanSink {
 
     #[inline(always)]
     fn process_text_slice(&self, text: &str, _line_number: u64, known_ascii: bool) {
-        let mut s = self.state.borrow_mut();
-        if known_ascii && !s.in_style && s.capture.is_none() {
+        if known_ascii && !self.text_slow.get() {
             return;
         }
+        let mut s = self.state.borrow_mut();
         s.on_text_slice_slow(text, known_ascii);
     }
 
@@ -862,6 +924,7 @@ impl TokenSink for ScanSink {
             return true;
         }
         s.on_end_tag_bytes(name_bytes);
+        self.text_slow.set(s.in_style || s.capture.is_some());
         true
     }
 
@@ -888,21 +951,40 @@ impl TokenSink for ScanSink {
             if !s.in_foreign_content() {
                 return false;
             }
-            if foreign_scope_of(name_bytes).is_some()
-                || matches!(
-                    name_bytes,
-                    b"style" | b"script" | b"text" | b"canvas" | b"iframe" | b"template"
-                )
-                || (!s.is_xhtml && (is_foreign_breakout_tag(name_bytes) || name_bytes == b"font"))
+            if matches!(
+                name_bytes,
+                b"svg"
+                    | b"math"
+                    | b"foreignobject"
+                    | b"desc"
+                    | b"title"
+                    | b"mi"
+                    | b"mo"
+                    | b"mn"
+                    | b"ms"
+                    | b"mtext"
+                    | b"mglyph"
+                    | b"malignmark"
+                    | b"style"
+                    | b"script"
+                    | b"text"
+                    | b"canvas"
+                    | b"iframe"
+                    | b"template"
+            ) || (!s.is_xhtml && (is_foreign_breakout_tag(name_bytes) || name_bytes == b"font"))
             {
                 return false;
             }
         } else {
-            match name_bytes {
-                b"script" | b"style" | b"title" | b"iframe" | b"textarea" | b"xmp" | b"noembed"
-                | b"noframes" | b"noscript" | b"plaintext" => return false,
-                b"base" if s.base_href.is_none() && s.template_depth() == 0 => return false,
-                b"meta"
+            let tag = classify_fast_tag(name_bytes);
+            if tag == FastTag::RawText {
+                return false;
+            }
+            match tag {
+                FastTag::Base if s.base_href.is_none() && s.template_depth() == 0 => {
+                    return false;
+                }
+                FastTag::Meta
                     if s.template_depth() == 0
                         && attr_spans.iter().any(|&(ns, ne, _, _, _, _)| {
                             buf.get(ns as usize..ne as usize)
@@ -911,7 +993,7 @@ impl TokenSink for ScanSink {
                 {
                     return false;
                 }
-                b"link"
+                FastTag::Link
                     if s.template_depth() == 0
                         && attr_spans.iter().any(|&(ns, ne, vs, ve, _, _)| {
                             buf.get(ns as usize..ne as usize)
@@ -926,7 +1008,7 @@ impl TokenSink for ScanSink {
                 _ => {}
             }
             let xml_closed = s.is_xhtml && self_closing;
-            s.on_simple_start_tag(name_bytes, self_closing, xml_closed);
+            s.apply_simple_start_tag(tag, self_closing, xml_closed);
         }
         if !attr_spans.is_empty() {
             let scan_cp = !all_vals_ascii && s.source.needs_codepoint_scan();
@@ -1010,6 +1092,7 @@ impl TokenSink for ScanSink {
             if done {
                 s.finish_capture();
             }
+            self.text_slow.set(s.in_style || s.capture.is_some());
             return TokenSinkResult::Continue;
         }
 
@@ -1022,10 +1105,15 @@ impl TokenSink for ScanSink {
                 let name: &str = tag.name.as_ref();
                 if tag.kind == TagKind::EndTag {
                     s.on_end_tag_bytes(name.as_bytes());
+                    self.text_slow.set(s.in_style || s.capture.is_some());
                     return TokenSinkResult::Continue;
                 }
-                if s.in_foreign_content() && s.on_foreign_start_tag(tag) {
-                    return TokenSinkResult::Continue;
+                if s.in_foreign_content() {
+                    let handled = s.on_foreign_start_tag(tag);
+                    self.text_slow.set(s.in_style || s.capture.is_some());
+                    if handled {
+                        return TokenSinkResult::Continue;
+                    }
                 }
                 if s.in_mathml_text_integration_direct() {
                     match name {
@@ -1061,6 +1149,7 @@ impl TokenSink for ScanSink {
                 match name {
                     "script" => {
                         s.start_script(tag, false);
+                        self.text_slow.set(s.in_style || s.capture.is_some());
                         if xml_closed {
                             TokenSinkResult::Continue
                         } else {
@@ -1078,6 +1167,7 @@ impl TokenSink for ScanSink {
                         } else {
                             s.in_html_title = true;
                         }
+                        self.text_slow.set(s.in_style || s.capture.is_some());
                         TokenSinkResult::RawData(RawKind::Rcdata)
                     }
                     "style" => {
@@ -1085,6 +1175,7 @@ impl TokenSink for ScanSink {
                             return TokenSinkResult::Continue;
                         }
                         s.in_style = true;
+                        self.text_slow.set(s.in_style || s.capture.is_some());
                         TokenSinkResult::RawData(RawKind::Rawtext)
                     }
                     "textarea" if !xml_closed => TokenSinkResult::RawData(RawKind::Rcdata),
