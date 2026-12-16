@@ -3186,39 +3186,25 @@ async function pumpPageTasksAsDriver(frameIntervalMs: unknown) {
   }
 }
 
-function isButtonActivationAncestor(element: MouseTarget): boolean {
-  const tagName = (element.tagName || "").toUpperCase();
-  return (
-    tagName === "BUTTON" ||
-    tagName === "INPUT" ||
-    tagName === "A" ||
-    tagName === "SUMMARY" ||
-    tagName === "LABEL"
-  );
-}
-
 // A pointer click passes its client position, which an image button keeps as its selected
-// coordinate. Implicit submission passes none.
+// coordinate. Implicit submission passes none. dom-shim finds the element the click activates,
+// with the same walk as a click() or a script-dispatched click.
 function buttonActivationNavigation(
   targetEl: MouseTarget,
   pointer?: { clientX: number; clientY: number },
 ): string | null {
-  let activator: MouseTarget | null | undefined = targetEl;
-  while (activator && activator !== state.document && !isButtonActivationAncestor(activator)) {
-    activator = activator.parentNode;
-  }
-  if (!activator || activator === state.document) activator = targetEl;
+  const found = ksInternals.clickActivationTarget?.(targetEl);
+  if (!found) return null;
+  const activator = found as MouseTarget;
   const tagName = (activator.tagName || "").toUpperCase();
-  const typeAttr = ((activator.getAttribute && activator.getAttribute("type")) || "").toLowerCase();
-  const isSubmit =
-    (tagName === "BUTTON" && (typeAttr === "" || typeAttr === "submit")) ||
-    (tagName === "INPUT" && (typeAttr === "submit" || typeAttr === "image"));
-  const isReset = (tagName === "BUTTON" || tagName === "INPUT") && typeAttr === "reset";
+  const type = String(activator.type || "").toLowerCase();
+  const isSubmit = type === "submit" || (tagName === "INPUT" && type === "image");
+  const isReset = type === "reset";
   if (!(isSubmit || isReset) || activator.disabled) return null;
   const form = activator.form;
   if (!form) return null;
   if (isSubmit && typeof form.__ksRequestSubmit === "function") {
-    if (typeAttr === "image") {
+    if (type === "image") {
       ksInternals.selectImageCoordinate?.(activator, pointer?.clientX, pointer?.clientY);
     }
     const navUrl = form.__ksRequestSubmit(activator);

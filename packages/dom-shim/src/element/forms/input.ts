@@ -46,6 +46,7 @@ import {
 } from "./input-state.js";
 import { activateFormButton, resolveFormOwner } from "./listed.js";
 import { clearImageCoordinate, selectImageCoordinate } from "./image-coordinate.js";
+import type { KsMouseEvent } from "../../events/event.js";
 import {
   supportsSelection,
   ksCollapseSelectionToEnd,
@@ -422,10 +423,10 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
       if (name) uncheckSiblingRadios(this, name);
     }
   }
-  [activationBehavior](): void {
+  [activationBehavior](event?: KsMouseEvent): void {
     const type = inputTypeOf(this);
-    // click() carries no pointer position, so an image button selects (0, 0).
-    if (type === "image") selectImageCoordinate(this);
+    // A dispatched click selects its own position; click() has none and selects (0, 0).
+    if (type === "image") selectImageCoordinate(this, event?.clientX, event?.clientY);
     if (type === "submit" || type === "image") activateFormButton(this, "submit");
     else if (type === "reset") activateFormButton(this, "reset");
   }

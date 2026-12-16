@@ -86,6 +86,7 @@ import {
   REL_SUPPORTED,
   SANDBOX_SUPPORTED,
   ELEMENT_NODE,
+  DOCUMENT_FRAGMENT_NODE,
   HTML_NS,
   SVG_NS,
   MATHML_NS,
@@ -132,6 +133,7 @@ import {
   dropUnwrappedSubtree,
   dropUnwrappedSubtrees,
   releaseAttr,
+  setDispatchedClickActivation,
   stampOwnerDocument,
 } from "../node-base.js";
 import type { DetachedDocument } from "../document.js";
@@ -547,6 +549,63 @@ function runCheckableClickActivation<T>(el: Element, ev: Idl.Event, dispatch: ()
   return result;
 }
 
+// Clicks whose click steps run activation themselves, so dispatchEvent must not run it again.
+const clickStepsEvents = new WeakSet<object>();
+
+// A click activates its target or, if it bubbles, the nearest ancestor with activation behavior;
+// a non-composed click stays in its shadow tree. Submit and reset buttons and inputs, and image
+// inputs, act. Links, labels with a control, summaries and checkable inputs end the walk; a
+// type=button button and other inputs do nothing and let an ancestor act, as in Chrome.
+function dispatchedClickActivationTarget(
+  target: NodeBase,
+  bubbles: boolean,
+  composed: boolean,
+): Element | null {
+  let node: NodeBase | DetachedDocument | null = target;
+  while (node) {
+    if (node.nodeType === ELEMENT_NODE && node instanceof Element) {
+      const tag = (node.nodeName || "").toUpperCase();
+      if (tag === "BUTTON" || tag === "INPUT") {
+        const type = String(node.type || "").toLowerCase();
+        if (type === "submit" || type === "reset" || (tag === "INPUT" && type === "image")) {
+          return node;
+        }
+        if (tag === "INPUT" && (type === "checkbox" || type === "radio")) return null;
+      }
+      if ((tag === "A" || tag === "AREA") && node.hasAttribute("href")) return null;
+      if (tag === "LABEL" && Reflect.get(node, "control")) return null;
+      if (tag === "SUMMARY") return null;
+    }
+    if (!bubbles) return null;
+    if (node.nodeType === DOCUMENT_FRAGMENT_NODE) {
+      const host: unknown = Reflect.get(node, "host");
+      if (host instanceof Element) {
+        if (!composed) return null;
+        node = host;
+        continue;
+      }
+    }
+    node = node.parentNode;
+  }
+  return null;
+}
+
+// DOM "dispatch" runs the activation behavior of a click MouseEvent nobody canceled. click()
+// marks its own event, because its click steps run activation themselves.
+// https://dom.spec.whatwg.org/#concept-event-dispatch
+setDispatchedClickActivation((target, event) => {
+  if (!(target instanceof NodeBase)) return;
+  if (!(event instanceof KsMouseEvent) || event.type !== "click") return;
+  if (clickStepsEvents.has(event) || event.defaultPrevented) return;
+  dispatchedClickActivationTarget(target, event.bubbles, event.composed)?.[activationBehavior](
+    event,
+  );
+});
+
+// PageScript's CDP click path finds the element to activate with the same walk.
+ksInternals.clickActivationTarget = (target: unknown) =>
+  target instanceof NodeBase ? dispatchedClickActivationTarget(target, true, true) : null;
+
 // The forwarded click runs this same algorithm directly, not a page-replaceable control.click().
 // Forwarding data stays on the call stack so reentrant or later scripted clicks cannot inherit it.
 function runClickSteps(el: Element, forwarded: ForwardedClick | null): void {
@@ -567,6 +626,7 @@ function runClickSteps(el: Element, forwarded: ForwardedClick | null): void {
     pointerType: "",
     ...(forwarded ? forwarded.init : {}),
   });
+  clickStepsEvents.add(ev);
   runCheckableClickActivation(el, ev, () => {
     if (forwarded && forwarded.trusted) dispatchTrustedEvent(el, ev);
     else el.dispatchEvent(ev);
@@ -583,7 +643,12 @@ function runClickSteps(el: Element, forwarded: ForwardedClick | null): void {
     }
   }
 
-  if (!ev.defaultPrevented) el[activationBehavior]();
+  // click() fires a bubbling, composed click, so a button activates when its child is clicked.
+  // A label forwards its click's position, which an image button selects; click() has none.
+  if (!ev.defaultPrevented) {
+    const activator = dispatchedClickActivationTarget(el, true, true);
+    activator?.[activationBehavior](forwarded ? ev : undefined);
+  }
 
   // Only the first summary child toggles its details. Limitation: HTML queues a
   // ToggleEvent after the open attribute changes; this fires a plain event at once.
@@ -1053,10 +1118,10 @@ class Element extends NodeBase implements Idl.Element {
   // null for a removal. Limitation: the other attribute mutation paths do not run it.
   // https://dom.spec.whatwg.org/#concept-element-attributes-change-ext
   [attributeChangeSteps](_localName: string, _value: string | null): void {}
-  // Runs after a click() dispatch nobody canceled. Limitation: click() itself still runs the
-  // checkbox, anchor, summary and label steps.
+  // Runs after a click() or script-dispatched click nobody canceled; a dispatched click passes its
+  // event. Limitation: click() itself still runs the checkbox, anchor, summary and label steps.
   // https://dom.spec.whatwg.org/#eventtarget-activation-behavior
-  [activationBehavior](): void {}
+  [activationBehavior](_event?: KsMouseEvent): void {}
   constructor(nodeId: number, info: WrapperInfo) {
     super(nodeId, info);
     this._attrFlatCache = null;

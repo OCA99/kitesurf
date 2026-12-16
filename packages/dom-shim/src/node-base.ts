@@ -1061,8 +1061,19 @@ class KsEventTarget implements Idl.EventTarget {
     removeListener(eventTargetKey(this), type, listener, options);
   }
   dispatchEvent(event: Idl.Event): boolean {
-    return dispatchOnKey(() => eventTargetKey(this), event);
+    const result = dispatchOnKey(() => eventTargetKey(this), event);
+    dispatchedClickActivation?.(this, event);
+    return result;
   }
+}
+
+// element.ts installs the activation step of DOM "dispatch" for a click, which runs for any node
+// target, text nodes included; node-base.ts cannot import element.ts.
+let dispatchedClickActivation: ((target: object, event: Idl.Event) => void) | null = null;
+export function setDispatchedClickActivation(
+  step: ((target: object, event: Idl.Event) => void) | null,
+): void {
+  dispatchedClickActivation = step;
 }
 
 function parentChildArray(node: NodeBase): ArrayLike<NodeBase> | null {

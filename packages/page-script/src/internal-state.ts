@@ -276,6 +276,8 @@ export interface KitesurfInternals {
   toggleSelectDropdown?: (select: unknown) => boolean;
   // Sets an image button's selected coordinate; no position selects (0, 0).
   selectImageCoordinate?: (input: unknown, clientX?: number, clientY?: number) => void;
+  // The element a click on target activates: a button, or a submit, image or reset input.
+  clickActivationTarget?: (target: unknown) => object | null;
 
   // Installed by page-script for the wasm core (core/src/js/internals.rs). Close a small V8
   // function over a boa trampoline shim and its pin handle(s), so a crossing costs no closure.
