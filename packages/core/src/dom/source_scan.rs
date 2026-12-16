@@ -1906,6 +1906,88 @@ fn quote_id(value: &str) -> String {
     }
 }
 
+const PLAIN_NAMED_REFS: &[&[u8]] = &[
+    b"amp",
+    b"lt",
+    b"gt",
+    b"quot",
+    b"apos",
+    b"nbsp",
+    b"shy",
+    b"copy",
+    b"reg",
+    b"trade",
+    b"deg",
+    b"times",
+    b"divide",
+    b"middot",
+    b"bull",
+    b"hellip",
+    b"mdash",
+    b"ndash",
+    b"lsquo",
+    b"rsquo",
+    b"ldquo",
+    b"rdquo",
+    b"sbquo",
+    b"sdquo",
+    b"laquo",
+    b"raquo",
+    b"euro",
+    b"pound",
+    b"yen",
+    b"cent",
+    b"curren",
+    b"sect",
+    b"para",
+    b"plusmn",
+    b"micro",
+    b"iexcl",
+    b"iquest",
+    b"ordf",
+    b"ordm",
+    b"sup1",
+    b"sup2",
+    b"sup3",
+    b"frac12",
+    b"frac14",
+    b"frac34",
+    b"ensp",
+    b"emsp",
+    b"thinsp",
+    b"hairsp",
+    b"zwj",
+    b"zwnj",
+    b"lrm",
+    b"rlm",
+    b"AElig",
+    b"Aelig",
+    b"OElig",
+    b"Oelig",
+    b"szlig",
+    b"ETH",
+    b"eth",
+    b"THORN",
+    b"thorn",
+];
+
+fn is_plain_named_ref(name: &[u8]) -> bool {
+    if PLAIN_NAMED_REFS.contains(&name) {
+        return true;
+    }
+    if name == b"xcirc" {
+        return false;
+    }
+    let Some((&first, suffix)) = name.split_first() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && matches!(
+            suffix,
+            b"acute" | b"grave" | b"circ" | b"uml" | b"tilde" | b"ring" | b"cedil" | b"slash"
+        )
+}
+
 /// Per-document state accumulated inside [`super::scan::ScanState`] during `DocScanner` runs.
 #[derive(Default)]
 pub(crate) struct SourceScanState {
@@ -1995,6 +2077,38 @@ impl SourceScanState {
         if self.flags != ALL_CODEPOINT_FLAGS && find_byte(body, b'&').is_some() {
             let mut ignored = false;
             scan_numeric_refs(body, &mut self.flags, false, &mut ignored);
+        }
+    }
+
+    /// Scans complete raw `<script>` bodies for named references outside the plain face set.
+    pub(crate) fn scan_script_named_refs(&mut self, body: &[u8]) {
+        if self.named_refs || find_byte(body, b'&').is_none() {
+            return;
+        }
+        let mut i = 0;
+        while i < body.len() {
+            let Some(rel) = body[i..].iter().position(|&b| b == b'&') else {
+                break;
+            };
+            i += rel + 1;
+            let start = i;
+            let Some(&first) = body.get(start) else {
+                break;
+            };
+            if !first.is_ascii_alphabetic() {
+                continue;
+            }
+            i = start + 1;
+            while i < body.len() && body[i].is_ascii_alphanumeric() && i - start < 32 {
+                i += 1;
+            }
+            if i < body.len() && body[i] == b';' && i - start >= 2 {
+                if !is_plain_named_ref(&body[start..i]) {
+                    self.named_refs = true;
+                    return;
+                }
+                i += 1;
+            }
         }
     }
 

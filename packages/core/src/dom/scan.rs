@@ -746,6 +746,7 @@ impl ScanState {
                 attrs, body, index, ..
             }) => {
                 self.source.scan_script_numeric_refs(body.as_bytes());
+                self.source.scan_script_named_refs(body.as_bytes());
                 self.finish_script(attrs, body, index);
             }
             Some(Capture::Title { text }) if self.title.is_none() => {
@@ -1202,9 +1203,7 @@ impl TokenSink for ScanSink {
                         if tag_attr(tag, "srcdoc").is_some_and(|v| !v.is_empty()) {
                             s.source.on_full_outline();
                         }
-                        if s.template_depth() == 0
-                            && !s.foreign_stack.iter().any(|frame| frame.scope.svg_parent())
-                        {
+                        if s.template_depth() == 0 {
                             let idx = s.iframes.len();
                             s.iframes.push(ScanIframe {
                                 src: tag_attr(tag, "src").map(str::to_string),

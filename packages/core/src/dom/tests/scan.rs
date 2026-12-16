@@ -219,7 +219,7 @@ fn ground_truth(html: &str) -> Value {
 
     let mut iframes = Vec::new();
     for &id in iframe_ids.iter() {
-        if has_ancestor_in(doc, id, &["template", "noscript", "svg", "math"]) {
+        if !element_is_html_ns(doc, id) || has_ancestor_in(doc, id, &["template", "noscript"]) {
             continue;
         }
         let attrs = attrs_of(doc, id);
@@ -1961,10 +1961,9 @@ fn integration_form_end_tag_preserves_descendants() {
     let iframe_html =
         "<svg><foreignObject><form><div></form></foreignObject></svg><iframe src=x></iframe>";
     check(iframe_html);
-    assert_eq!(
-        scan_value(iframe_html)["iframes"].as_array().unwrap().len(),
-        0
-    );
+    let iframes = scan_value(iframe_html)["iframes"].clone();
+    assert_eq!(iframes.as_array().unwrap().len(), 1);
+    assert_eq!(iframes[0]["src"], "x");
 }
 
 #[test]
@@ -2553,4 +2552,22 @@ fn fast_start_tags_preserve_raw_state_end_tag_matching_across_chunks() {
         assert_eq!(scan_in_chunks(html, 1), whole, "{html} chunk=1");
         assert_eq!(scan_in_chunks(html, 7), whole, "{html} chunk=7");
     }
+}
+
+#[test]
+fn script_named_refs_trigger_parsed_text_probe() {
+    let uncommon = scan_value("<script>el.innerHTML = '&rarr;';</script>");
+    assert_eq!(uncommon["source"]["fonts"]["namedRefs"], true);
+    let plain = scan_value("<script>el.innerHTML = '&amp;';</script>");
+    assert_eq!(plain["source"]["fonts"]["namedRefs"], false);
+}
+
+#[test]
+fn iframes_inside_svg_integration_points_are_scanned() {
+    let html = "<svg><foreignObject><iframe src='inside.html'></iframe></foreignObject></svg><iframe src='after.html'></iframe>";
+    let value = scan_value(html);
+    let iframes = value["iframes"].as_array().unwrap();
+    assert_eq!(iframes.len(), 2, "{iframes:?}");
+    assert_eq!(iframes[0]["src"], "inside.html");
+    assert_eq!(iframes[1]["src"], "after.html");
 }
