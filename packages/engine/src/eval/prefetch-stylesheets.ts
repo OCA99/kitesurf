@@ -251,26 +251,6 @@ function resolveHttpLinkUrl(href: string | undefined, baseUrl: string): string |
   return resolved.href;
 }
 
-function stylesheetLinkFromAttrs(
-  attrs: Map<string, string>,
-  baseUrl: string,
-): ScannedStylesheetLink | null {
-  if (attrs.has("disabled")) return null;
-  const relTokens = (attrs.get("rel") ?? "").trim().toLowerCase().split(/\s+/);
-  if (!relTokens.includes("stylesheet") || relTokens.includes("alternate")) return null;
-  if (!isRenderBlockingMedia(attrs.get("media"))) return null;
-  const resolved = resolveHttpLinkUrl(attrs.get("href"), baseUrl);
-  if (!resolved) return null;
-  return { url: resolved, corsMode: normalizeCrossOrigin(attrs.get("crossorigin")) };
-}
-
-function preloadScriptUrlFromAttrs(attrs: Map<string, string>, baseUrl: string): string | null {
-  const relTokens = (attrs.get("rel") ?? "").trim().toLowerCase().split(/\s+/);
-  if (!relTokens.includes("preload")) return null;
-  if ((attrs.get("as") ?? "").trim().toLowerCase() !== "script") return null;
-  return resolveHttpLinkUrl(attrs.get("href"), baseUrl);
-}
-
 /**
  * Extracts render-blocking `<link rel="stylesheet">` URLs in document order, skipping
  * comments, quoted tag attributes, and rawtext/RCDATA/template/noscript blocks.
@@ -279,12 +259,17 @@ export function scanStylesheetLinks(html: string, baseUrl: string): ScannedStyle
   const out: ScannedStylesheetLink[] = [];
   const seen = new Set<string>();
   forEachLinkTag(html, (attrs) => {
-    const link = stylesheetLinkFromAttrs(attrs, baseUrl);
-    if (!link) return;
-    const key = `${link.url}\0${link.corsMode}`;
+    if (attrs.has("disabled")) return;
+    const relTokens = (attrs.get("rel") ?? "").trim().toLowerCase().split(/\s+/);
+    if (!relTokens.includes("stylesheet") || relTokens.includes("alternate")) return;
+    if (!isRenderBlockingMedia(attrs.get("media"))) return;
+    const resolved = resolveHttpLinkUrl(attrs.get("href"), baseUrl);
+    if (!resolved) return;
+    const corsMode = normalizeCrossOrigin(attrs.get("crossorigin"));
+    const key = `${resolved}\0${corsMode}`;
     if (seen.has(key)) return;
     seen.add(key);
-    out.push(link);
+    out.push({ url: resolved, corsMode });
     if (out.length >= MAX_PREFETCH_STYLESHEETS) return false;
   });
   return out;
@@ -298,58 +283,16 @@ export function scanPreloadScriptLinks(html: string, baseUrl: string): string[] 
   const out: string[] = [];
   const seen = new Set<string>();
   forEachLinkTag(html, (attrs) => {
-    const resolved = preloadScriptUrlFromAttrs(attrs, baseUrl);
+    const relTokens = (attrs.get("rel") ?? "").trim().toLowerCase().split(/\s+/);
+    if (!relTokens.includes("preload")) return;
+    if ((attrs.get("as") ?? "").trim().toLowerCase() !== "script") return;
+    const resolved = resolveHttpLinkUrl(attrs.get("href"), baseUrl);
     if (!resolved || seen.has(resolved)) return;
     seen.add(resolved);
     out.push(resolved);
     if (out.length >= MAX_PRELOAD_SCRIPTS) return false;
   });
   return out;
-}
-
-export interface ScannedLinkPrefetches {
-  stylesheets: ScannedStylesheetLink[];
-  preloadScripts: string[];
-}
-
-/**
- * Extracts stylesheet and preload-script links in one tag walk; each list matches its
- * separate scan exactly (dedup, order, caps), continuing while either list needs items.
- */
-export function scanLinkPrefetches(
-  html: string,
-  baseUrl: string,
-  includePreloadScripts = true,
-): ScannedLinkPrefetches {
-  const stylesheets: ScannedStylesheetLink[] = [];
-  const seenStylesheets = new Set<string>();
-  const preloadScripts: string[] = [];
-  const seenPreloadScripts = new Set<string>();
-  let stylesheetsDone = false;
-  let preloadScriptsDone = !includePreloadScripts;
-  forEachLinkTag(html, (attrs) => {
-    if (!stylesheetsDone) {
-      const link = stylesheetLinkFromAttrs(attrs, baseUrl);
-      if (link) {
-        const key = `${link.url}\0${link.corsMode}`;
-        if (!seenStylesheets.has(key)) {
-          seenStylesheets.add(key);
-          stylesheets.push(link);
-          if (stylesheets.length >= MAX_PREFETCH_STYLESHEETS) stylesheetsDone = true;
-        }
-      }
-    }
-    if (!preloadScriptsDone) {
-      const resolved = preloadScriptUrlFromAttrs(attrs, baseUrl);
-      if (resolved && !seenPreloadScripts.has(resolved)) {
-        seenPreloadScripts.add(resolved);
-        preloadScripts.push(resolved);
-        if (preloadScripts.length >= MAX_PRELOAD_SCRIPTS) preloadScriptsDone = true;
-      }
-    }
-    if (stylesheetsDone && preloadScriptsDone) return false;
-  });
-  return { stylesheets, preloadScripts };
 }
 
 function cspMayRestrictStyles(cspHeaders: readonly string[]): boolean {
@@ -380,7 +323,6 @@ export interface StartStylesheetPrefetchOptions {
   referrerPolicy?: string;
   cspHeaders: readonly string[];
   sandboxOutbound: SandboxOutboundOverride;
-  links?: ScannedStylesheetLink[];
 }
 
 /**
@@ -391,7 +333,7 @@ export function startStylesheetPrefetch(
   opts: StartStylesheetPrefetchOptions,
 ): PrefetchedStylesheets | null {
   if (cspMayRestrictStyles(opts.cspHeaders)) return null;
-  const links = opts.links ?? scanStylesheetLinks(opts.html, opts.baseUrl);
+  const links = scanStylesheetLinks(opts.html, opts.baseUrl);
   if (links.length === 0) return null;
 
   const connectionId = opts.connectionId;

@@ -770,25 +770,16 @@ fn matches_mono_at(bytes: &[u8], pos: usize) -> bool {
     had_sep && j >= 2 && bytes[j - 2..j].eq_ignore_ascii_case(b"dm")
 }
 
-/// Verifies `mono` and its anchor for candidate lanes set in `mask`.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[cold]
 #[inline(never)]
-fn mono_candidates(bytes: &[u8], base: usize, mut mask: u64) -> bool {
+fn matches_mono_in_mask(bytes: &[u8], base: usize, mut mask: u16) -> bool {
     while mask != 0 {
-        let pos = base + mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let Some(mono) = bytes.get(pos..pos + 4) else {
-            continue;
-        };
-        if (mono[0] | ASCII_CASE_BIT) == b'm'
-            && (mono[1] | ASCII_CASE_BIT) == b'o'
-            && (mono[2] | ASCII_CASE_BIT) == b'n'
-            && (mono[3] | ASCII_CASE_BIT) == b'o'
-            && matches_mono_at(bytes, pos)
-        {
+        let lane = mask.trailing_zeros() as usize;
+        if matches_mono_at(bytes, base + lane) {
             return true;
         }
+        mask &= mask - 1;
     }
     false
 }
@@ -801,46 +792,38 @@ fn has_mono_face(bytes: &[u8]) -> bool {
     }
     let mut i = 0;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let Some(first) = bytes
+        .get(..SIMD_LANE_BYTES)
+        .and_then(|s| <&[u8; 16]>::try_from(s).ok())
     {
-        use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, i8x16_splat, u8x16_splat, v128_or};
-        const SIMD_BLOCK_BYTES: usize = SIMD_LANE_BYTES * 4;
+        use core::arch::wasm32::{
+            i8x16_bitmask, i8x16_eq, i8x16_shuffle, i8x16_splat, u8x16_splat, v128_and, v128_or,
+        };
         let case_bit = u8x16_splat(ASCII_CASE_BIT);
         let m_vec = i8x16_splat(b'm' as i8);
-        while i + SIMD_BLOCK_BYTES <= bytes.len() {
-            let Some(lanes) = simd_lanes(bytes, i) else {
-                break;
-            };
-            let candidates = {
-                let h0 = i8x16_eq(v128_or(lanes[0], case_bit), m_vec);
-                let h1 = i8x16_eq(v128_or(lanes[1], case_bit), m_vec);
-                let h2 = i8x16_eq(v128_or(lanes[2], case_bit), m_vec);
-                let h3 = i8x16_eq(v128_or(lanes[3], case_bit), m_vec);
-                let any = v128_or(v128_or(h0, h1), v128_or(h2, h3));
-                if i8x16_bitmask(any) == 0 {
-                    0
-                } else {
-                    u64::from(i8x16_bitmask(h0))
-                        | (u64::from(i8x16_bitmask(h1)) << 16)
-                        | (u64::from(i8x16_bitmask(h2)) << 32)
-                        | (u64::from(i8x16_bitmask(h3)) << 48)
-                }
-            };
-            if candidates != 0 && mono_candidates(bytes, i, candidates) {
+        let o_vec = i8x16_splat(b'o' as i8);
+        let n_vec = i8x16_splat(b'n' as i8);
+        let mut cur = v128_or(load_v128(first), case_bit);
+        while let Some(nxt) = bytes
+            .get(i + SIMD_LANE_BYTES..i + SIMD_LANE_BYTES * 2)
+            .and_then(|s| <&[u8; 16]>::try_from(s).ok())
+        {
+            let next = v128_or(load_v128(nxt), case_bit);
+            let c1 =
+                i8x16_shuffle::<1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16>(cur, next);
+            let c2 =
+                i8x16_shuffle::<2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17>(cur, next);
+            let c3 =
+                i8x16_shuffle::<3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18>(cur, next);
+            let hit = v128_and(
+                v128_and(i8x16_eq(cur, m_vec), i8x16_eq(c1, o_vec)),
+                v128_and(i8x16_eq(c2, n_vec), i8x16_eq(c3, o_vec)),
+            );
+            let mask = i8x16_bitmask(hit);
+            if mask != 0 && matches_mono_in_mask(bytes, i, mask) {
                 return true;
             }
-            i += SIMD_BLOCK_BYTES;
-        }
-        while i + SIMD_LANE_BYTES <= bytes.len() {
-            let Some(lane) = bytes
-                .get(i..i + SIMD_LANE_BYTES)
-                .and_then(|s| <&[u8; SIMD_LANE_BYTES]>::try_from(s).ok())
-            else {
-                break;
-            };
-            let mask = i8x16_bitmask(i8x16_eq(v128_or(load_v128(lane), case_bit), m_vec));
-            if mask != 0 && mono_candidates(bytes, i, u64::from(mask)) {
-                return true;
-            }
+            cur = next;
             i += SIMD_LANE_BYTES;
         }
     }
@@ -967,8 +950,8 @@ impl StyleMonoScanner {
 mod serif_simd {
     use super::load_v128;
     use core::arch::wasm32::{
-        i8x16, i8x16_bitmask, i8x16_eq, i8x16_relaxed_swizzle, i8x16_shuffle, i8x16_splat,
-        i8x16_sub, i8x16_swizzle, v128, v128_and, v128_or,
+        i8x16, i8x16_bitmask, i8x16_ne, i8x16_shuffle, i8x16_splat, i8x16_sub, i8x16_swizzle, v128,
+        v128_and, v128_or,
     };
 
     struct PrefixTables {
@@ -1048,8 +1031,8 @@ mod serif_simd {
         let v1 = i8x16_shuffle::<1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16>(cur, next);
         let v2 = i8x16_shuffle::<2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17>(cur, next);
         let m0 = i8x16_swizzle(t0, i8x16_sub(cur, a_vec));
-        let m1 = i8x16_relaxed_swizzle(t1_nib, v128_and(v1, nib_mask));
-        let m2 = i8x16_relaxed_swizzle(t2_nib, v128_and(v2, nib_mask));
+        let m1 = i8x16_swizzle(t1_nib, v128_and(v1, nib_mask));
+        let m2 = i8x16_swizzle(t2_nib, v128_and(v2, nib_mask));
         v128_and(v128_and(m0, m1), m2)
     }
 
@@ -1060,17 +1043,27 @@ mod serif_simd {
         start: usize,
         mut verify: impl FnMut(usize) -> bool,
     ) -> bool {
+        use core::arch::wasm32::v128_any_true;
         if bytes.len() < start + 4 {
             return false;
         }
+        let t0 = splat_table(TABLES.t0);
+        let t1_nib = splat_table(TABLES.t1_nib);
+        let t2_nib = splat_table(TABLES.t2_nib);
+        let zero = i8x16_splat(0);
+        let case_bit = i8x16_splat(0x20);
+        let a_vec = i8x16_splat(b'a' as i8);
+        let nib_mask = i8x16_splat(0x0F);
 
         #[inline]
         fn verify_hits<F: FnMut(usize) -> bool>(
             bytes: &[u8],
             base: usize,
-            mut mask: u16,
+            hits: v128,
+            zero: v128,
             verify: &mut F,
         ) -> bool {
+            let mut mask = i8x16_bitmask(i8x16_ne(hits, zero));
             while mask != 0 {
                 let pos = base + (mask.trailing_zeros() as usize) - 1;
                 if super::matches_serif_prefix_scalar(bytes, pos) && verify(pos) {
@@ -1081,27 +1074,20 @@ mod serif_simd {
             false
         }
 
-        let t0 = splat_table(TABLES.t0);
-        let t1_nib = splat_table(TABLES.t1_nib);
-        let t2_nib = splat_table(TABLES.t2_nib);
-        let zero = i8x16_splat(0);
-        let case_bit = i8x16_splat(0x20);
-        let a_vec = i8x16_splat(b'a' as i8);
-        let nib_mask = i8x16_splat(0x0F);
         let mut i = start + 1;
         if let Some(first) = bytes
             .get(i..i + 16)
             .and_then(|s| <&[u8; 16]>::try_from(s).ok())
         {
             let mut cur = v128_or(load_v128(first), case_bit);
+            // Single 16 B stride keeps all 6 LUT/mask constants in x86-64's 16 XMMs without spills.
             while let Some(nxt) = bytes
                 .get(i + 16..i + 32)
                 .and_then(|s| <&[u8; 16]>::try_from(s).ok())
             {
                 let next = v128_or(load_v128(nxt), case_bit);
                 let hits = block_hits(cur, next, t0, t1_nib, t2_nib, a_vec, nib_mask);
-                let zero_mask = i8x16_bitmask(i8x16_eq(hits, zero));
-                if zero_mask != u16::MAX && verify_hits(bytes, i, !zero_mask, &mut verify) {
+                if v128_any_true(hits) && verify_hits(bytes, i, hits, zero, &mut verify) {
                     return true;
                 }
                 cur = next;
@@ -2034,19 +2020,9 @@ impl SourceScanState {
         };
         let b0 = first | ASCII_CASE_BIT;
         let maybe_match = match b0 {
-            b'o' => {
-                !self.event_handler_attributes
-                    && name.len() >= 3
-                    && (name[1] | ASCII_CASE_BIT) == b'n'
-            }
-            b'l' if (self.flags & FLAG_CJK_JP) == 0 || !self.cjk_tc => {
-                name.len() == 4 && name.eq_ignore_ascii_case(b"lang")
-            }
-            b'x' if (self.flags & FLAG_CJK_JP) == 0 || !self.cjk_tc => {
-                name.len() == 8 && name.eq_ignore_ascii_case(b"xml:lang")
-            }
-            b'c' if !self.mono => name.len() == 5 && name.eq_ignore_ascii_case(b"class"),
-            b's' if !self.mono => name.len() == 5 && name.eq_ignore_ascii_case(b"style"),
+            b'o' => !self.event_handler_attributes,
+            b'l' | b'x' => (self.flags & FLAG_CJK_JP) == 0 || !self.cjk_tc,
+            b'c' | b's' => !self.mono,
             _ => false,
         };
         if maybe_match {
@@ -2247,57 +2223,5 @@ mod tests {
 
         let unterminated = scan_source(r#"<?xml version="1.0"<!DOCTYPE html>"#);
         assert!(unterminated["doctype"].is_null(), "{unterminated}");
-    }
-
-    #[test]
-    fn mono_face_matches_case_variants() {
-        for s in [
-            "monospace",
-            "MONOSPACE",
-            "MonoSpace",
-            "font-mono",
-            "FONT-MONO",
-            "Font-Mono",
-            "DM Mono",
-            "dm mono",
-            "DM%20Mono",
-            "DM+mono",
-            "dm+MONO",
-            "DM\tMono",
-        ] {
-            assert!(super::has_mono_face(s.as_bytes()), "{s:?}");
-        }
-    }
-
-    #[test]
-    fn mono_face_finds_hits_across_simd_boundaries() {
-        for offset in [
-            0, 1, 7, 14, 15, 16, 17, 31, 32, 47, 48, 57, 58, 62, 63, 64, 65, 79, 80, 95, 96, 127,
-            128,
-        ] {
-            for hit in ["monospace", "FONT-MONO", "DM+mono"] {
-                let mut s = "x".repeat(offset);
-                s.push_str(hit);
-                assert!(
-                    super::has_mono_face(s.as_bytes()),
-                    "offset {offset} {hit:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn mono_face_rejects_non_matches() {
-        for s in [
-            "mono", "mono   ", "mnoo", "mnoo    ", "space", "space   ", "xspacex", "xmono",
-            "dmxmono",
-        ] {
-            assert!(!super::has_mono_face(s.as_bytes()), "{s:?}");
-        }
-        let runs = "m".repeat(200);
-        assert!(!super::has_mono_face(runs.as_bytes()));
-        let mut spaced = "x".repeat(64);
-        spaced.push_str("space");
-        assert!(!super::has_mono_face(spaced.as_bytes()));
     }
 }

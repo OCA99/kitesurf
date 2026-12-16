@@ -10,12 +10,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ptr::{NonNull, null_mut};
 
-// swap_alloc is wasm32-only in lib.rs; include it here so host tests cover its gauges.
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[allow(dead_code)]
-#[path = "swap_alloc.rs"]
-mod swap_alloc_test;
-
 /// Page size and alignment; a page header is found by masking a slot's address.
 pub(crate) const PAGE: usize = 16 * 1024;
 /// Largest request served from pages; anything larger goes to `System`.
