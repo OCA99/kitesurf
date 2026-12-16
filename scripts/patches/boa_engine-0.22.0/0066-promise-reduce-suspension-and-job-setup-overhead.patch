@@ -1,0 +1,2633 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 23:24:20 +0000
+Subject: [PATCH] promise: reduce suspension and job setup overhead
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Keep the common job and await paths small without changing settlement order or the identity of pending promises.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/builtins/promise/mod.rs      | 1382 +++++++++++++++++++-----------
+ src/job.rs                       |  437 +++++++---
+ src/object/builtins/jspromise.rs |    4 +-
+ src/vm/opcode/await/mod.rs       |  260 +++---
+ 4 files changed, 1373 insertions(+), 710 deletions(-)
+
+diff --git a/src/builtins/promise/mod.rs b/src/builtins/promise/mod.rs
+index 3893ce8..971e505 100644
+--- a/src/builtins/promise/mod.rs
++++ b/src/builtins/promise/mod.rs
+@@ -83,8 +83,11 @@ impl PromiseState {
+ #[derive(Debug, Trace, Finalize, JsData)]
+ pub struct Promise {
+     state: PromiseState,
+-    fulfill_reactions: Vec<ReactionRecord>,
+-    reject_reactions: Vec<ReactionRecord>,
++    /// `[[PromiseFulfillReactions]]` and `[[PromiseRejectReactions]]`, in attachment order.
++    ///
++    /// Each record carries its own `reaction_type`, so one list holds both; a second `Vec` would
++    /// cost every promise object a header and every handler a second allocation.
++    reactions: Vec<ReactionRecord>,
+     handled: bool,
+ }
+
+@@ -166,6 +169,281 @@ macro_rules! if_abrupt_reject_promise {
+
+ pub(crate) use if_abrupt_reject_promise;
+
++/// Kitesurf: reject `capability` with `err` and return its promise on an abrupt completion.
++#[cold]
++#[inline(never)]
++fn reject_abrupt_promise(
++    capability: &PromiseCapability,
++    err: JsError,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let err = err.into_opaque(context)?;
++    capability
++        .reject()
++        .call(&JsValue::undefined(), &[err], context)?;
++    Ok(capability.promise().clone().into())
++}
++
++/// Kitesurf: reject the capability after a promise-combinator setup failure and drop its locals.
++#[cold]
++#[inline(never)]
++fn reject_promise_combinator_setup(
++    c: JsObject,
++    promise_capability: PromiseCapability,
++    promise_resolve: Option<JsObject>,
++    err: JsError,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let result = reject_abrupt_promise(&promise_capability, err, context);
++    drop(promise_resolve);
++    drop(promise_capability);
++    drop(c);
++    result
++}
++
++#[cold]
++#[inline(never)]
++fn promise_capability_not_constructor() -> JsError {
++    JsNativeError::typ()
++        .with_message("PromiseCapability: expected constructor")
++        .into()
++}
++
++#[cold]
++#[inline(never)]
++fn promise_capability_resolve_defined() -> JsError {
++    JsNativeError::typ()
++        .with_message("promiseCapability.[[Resolve]] is not undefined")
++        .into()
++}
++
++#[cold]
++#[inline(never)]
++fn promise_capability_reject_defined() -> JsError {
++    JsNativeError::typ()
++        .with_message("promiseCapability.[[Reject]] is not undefined")
++        .into()
++}
++
++#[cold]
++#[inline(never)]
++fn promise_capability_resolve_not_callable() -> JsError {
++    JsNativeError::typ()
++        .with_message("promiseCapability.[[Resolve]] is not callable")
++        .into()
++}
++
++#[cold]
++#[inline(never)]
++fn promise_capability_reject_not_callable() -> JsError {
++    JsNativeError::typ()
++        .with_message("promiseCapability.[[Reject]] is not callable")
++        .into()
++}
++
++#[cold]
++#[inline(never)]
++fn promise_constructor_new_target_undefined() -> JsError {
++    JsNativeError::typ()
++        .with_message("Promise NewTarget cannot be undefined")
++        .into()
++}
++
++#[cold]
++#[inline(never)]
++fn promise_executor_not_callable() -> JsError {
++    JsNativeError::typ()
++        .with_message("Promise executor is not callable")
++        .into()
++}
++
++#[cold]
++#[inline(never)]
++fn reject_executor_completion(
++    resolving_functions: &ResolvingFunctions,
++    err: JsError,
++    context: &mut Context,
++) -> JsResult<()> {
++    let e = err.into_opaque(context)?;
++    resolving_functions
++        .reject
++        .call(&JsValue::undefined(), &[e], context)?;
++    Ok(())
++}
++
++#[inline(never)]
++fn call_promise_executor(
++    executor: JsObject,
++    resolving_functions: &ResolvingFunctions,
++    context: &mut Context,
++) -> JsResult<()> {
++    let completion = executor.call(
++        &JsValue::undefined(),
++        &[
++            resolving_functions.resolve.clone().into(),
++            resolving_functions.reject.clone().into(),
++        ],
++        context,
++    );
++    if let Err(e) = completion {
++        reject_executor_completion(resolving_functions, e, context)?;
++    }
++    Ok(())
++}
++
++/// Kitesurf: finish a promise combinator, closing the iterator on abrupt results.
++#[inline(never)]
++fn finish_promise_combinator(
++    iterator_record: &IteratorRecord,
++    promise_capability: &PromiseCapability,
++    result: JsResult<JsValue>,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    match result {
++        Ok(value) => Ok(value),
++        Err(err) => {
++            let closed = if !iterator_record.done() {
++                iterator_record.close(Err(err), context)
++            } else {
++                Err(err)
++            };
++            match closed {
++                Ok(value) => Ok(value),
++                Err(err) => reject_abrupt_promise(promise_capability, err, context),
++            }
++        }
++    }
++}
++
++/// Kitesurf: the sync promise combinator kind, shared by the four setup/drive wrappers.
++#[derive(Clone, Copy)]
++enum PromiseCombinatorKind {
++    All,
++    AllSettled,
++    Any,
++    Race,
++}
++
++impl PromiseCombinatorKind {
++    #[cold]
++    #[inline(never)]
++    fn not_object_error(self) -> JsError {
++        let message = match self {
++            Self::All => "Promise.all() called on a non-object",
++            Self::AllSettled => "Promise.allSettled() called on a non-object",
++            Self::Any => "Promise.any() called on a non-object",
++            Self::Race => "Promise.race() called on a non-object",
++        };
++        JsNativeError::typ().with_message(message).into()
++    }
++
++    fn perform(
++        self,
++        iterator_record: &mut IteratorRecord,
++        constructor: &JsObject,
++        result_capability: &PromiseCapability,
++        promise_resolve: &JsObject,
++        context: &mut Context,
++    ) -> JsResult<JsObject> {
++        match self {
++            Self::All => Promise::perform_promise_all(
++                iterator_record,
++                constructor,
++                result_capability,
++                promise_resolve,
++                context,
++            ),
++            Self::AllSettled => Promise::perform_promise_all_settled(
++                iterator_record,
++                constructor,
++                result_capability,
++                promise_resolve,
++                context,
++            ),
++            Self::Any => Promise::perform_promise_any(
++                iterator_record,
++                constructor,
++                result_capability,
++                promise_resolve,
++                context,
++            ),
++            Self::Race => Promise::perform_promise_race(
++                iterator_record,
++                constructor,
++                result_capability,
++                promise_resolve,
++                context,
++            ),
++        }
++    }
++}
++
++/// Kitesurf: shared setup and finish for the four sync promise combinators.
++#[inline(never)]
++fn run_promise_combinator(
++    this: &JsValue,
++    iterable: &JsValue,
++    kind: PromiseCombinatorKind,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    // 1. Let C be the this value.
++    let c = this
++        .as_object()
++        .ok_or_else(|| kind.not_object_error())?;
++
++    // 2. Let promiseCapability be ? NewPromiseCapability(C).
++    let promise_capability = PromiseCapability::new(&c, context)?;
++
++    // 3. Let promiseResolve be Completion(GetPromiseResolve(C)).
++    // 4. IfAbruptRejectPromise(promiseResolve, promiseCapability).
++    let promise_resolve = match Promise::get_promise_resolve(&c, context) {
++        Ok(value) => value,
++        Err(err) => {
++            return reject_promise_combinator_setup(c, promise_capability, None, err, context);
++        }
++    };
++
++    // 5. Let iteratorRecord be Completion(GetIterator(iterable, sync)).
++    // 6. IfAbruptRejectPromise(iteratorRecord, promiseCapability).
++    let mut iterator_record = match iterable.get_iterator(IteratorHint::Sync, context) {
++        Ok(value) => value,
++        Err(err) => {
++            return reject_promise_combinator_setup(
++                c,
++                promise_capability,
++                Some(promise_resolve),
++                err,
++                context,
++            );
++        }
++    };
++
++    // 7. Let result be Completion(PerformPromise*(iteratorRecord, C, promiseCapability, promiseResolve)).
++    let result = kind
++        .perform(
++            &mut iterator_record,
++            &c,
++            &promise_capability,
++            &promise_resolve,
++            context,
++        )
++        .map(JsValue::from);
++
++    // 8. If result is an abrupt completion, close the iterator and reject.
++    // 9. Return ? result.
++    let result = finish_promise_combinator(
++        &iterator_record,
++        &promise_capability,
++        result,
++        context,
++    );
++    drop(iterator_record);
++    drop(promise_resolve);
++    drop(promise_capability);
++    drop(c);
++    result
++}
++
+ /// The internal `PromiseCapability` data type.
+ ///
+ /// More information:
+@@ -214,7 +492,7 @@ pub(crate) struct ReactionRecord {
+ ///  - [ECMAScript reference][spec]
+ ///
+ /// [spec]: https://tc39.es/ecma262/#sec-promisereaction-records
+-#[derive(Debug, Clone, Copy)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ enum ReactionType {
+     Fulfill,
+     Reject,
+@@ -236,9 +514,7 @@ impl PromiseCapability {
+
+         // 1. If IsConstructor(C) is false, throw a TypeError exception.
+         if !c.is_constructor() {
+-            return Err(JsNativeError::typ()
+-                .with_message("PromiseCapability: expected constructor")
+-                .into());
++            return Err(promise_capability_not_constructor());
+         }
+
+         // 2. NOTE: C is assumed to be a constructor function that supports the parameter conventions of the Promise constructor (see 27.2.3.1).
+@@ -257,16 +533,12 @@ impl PromiseCapability {
+                     let mut promise_capability = captures.borrow_mut();
+                     // a. If promiseCapability.[[Resolve]] is not undefined, throw a TypeError exception.
+                     if !promise_capability.resolve.is_undefined() {
+-                        return Err(JsNativeError::typ()
+-                            .with_message("promiseCapability.[[Resolve]] is not undefined")
+-                            .into());
++                        return Err(promise_capability_resolve_defined());
+                     }
+
+                     // b. If promiseCapability.[[Reject]] is not undefined, throw a TypeError exception.
+                     if !promise_capability.reject.is_undefined() {
+-                        return Err(JsNativeError::typ()
+-                            .with_message("promiseCapability.[[Reject]] is not undefined")
+-                            .into());
++                        return Err(promise_capability_reject_defined());
+                     }
+
+                     let resolve = args.get_or_undefined(0);
+@@ -301,17 +573,13 @@ impl PromiseCapability {
+         let resolve = resolve
+             .as_object()
+             .and_then(JsFunction::from_object)
+-            .ok_or_else(|| {
+-                JsNativeError::typ().with_message("promiseCapability.[[Resolve]] is not callable")
+-            })?;
++            .ok_or_else(promise_capability_resolve_not_callable)?;
+
+         // 8. If IsCallable(promiseCapability.[[Reject]]) is false, throw a TypeError exception.
+         let reject = reject
+             .as_object()
+             .and_then(JsFunction::from_object)
+-            .ok_or_else(|| {
+-                JsNativeError::typ().with_message("promiseCapability.[[Reject]] is not callable")
+-            })?;
++            .ok_or_else(promise_capability_reject_not_callable)?;
+
+         // 9. Set promiseCapability.[[Promise]] to promise.
+         // 10. Return promiseCapability.
+@@ -406,16 +674,14 @@ impl BuiltInConstructor for Promise {
+     ) -> JsResult<JsValue> {
+         // 1. If NewTarget is undefined, throw a TypeError exception.
+         if new_target.is_undefined() {
+-            return Err(JsNativeError::typ()
+-                .with_message("Promise NewTarget cannot be undefined")
+-                .into());
++            return Err(promise_constructor_new_target_undefined());
+         }
+
+         // 2. If IsCallable(executor) is false, throw a TypeError exception.
+         let executor = args
+             .get_or_undefined(0)
+             .as_callable()
+-            .ok_or_else(|| JsNativeError::typ().with_message("Promise executor is not callable"))?;
++            .ok_or_else(promise_executor_not_callable)?;
+
+         // 3. Let promise be ? OrdinaryCreateFromConstructor(NewTarget, "%Promise.prototype%", « [[PromiseState]], [[PromiseResult]], [[PromiseFulfillReactions]], [[PromiseRejectReactions]], [[PromiseIsHandled]] »).
+         let promise =
+@@ -434,24 +700,8 @@ impl BuiltInConstructor for Promise {
+         // 8. Let resolvingFunctions be CreateResolvingFunctions(promise).
+         let resolving_functions = Self::create_resolving_functions(&promise, context);
+
+-        // 9. Let completion Completion(Call(executor, undefined, « resolvingFunctions.[[Resolve]], resolvingFunctions.[[Reject]] »)be ).
+-        let completion = executor.call(
+-            &JsValue::undefined(),
+-            &[
+-                resolving_functions.resolve.clone().into(),
+-                resolving_functions.reject.clone().into(),
+-            ],
+-            context,
+-        );
+-
+-        // 10. If completion is an abrupt completion, then
+-        if let Err(e) = completion {
+-            let e = e.into_opaque(context)?;
+-            // a. Perform ? Call(resolvingFunctions.[[Reject]], undefined, « completion.[[Value]] »).
+-            resolving_functions
+-                .reject
+-                .call(&JsValue::undefined(), &[e], context)?;
+-        }
++        // 9-10. Call the executor and reject on an abrupt completion.
++        call_promise_executor(executor, &resolving_functions, context)?;
+
+         // 11. Return promise.
+         Ok(promise.into())
+@@ -463,8 +713,7 @@ impl Promise {
+     pub(crate) fn new() -> Self {
+         Self {
+             state: PromiseState::Pending,
+-            fulfill_reactions: Vec::default(),
+-            reject_reactions: Vec::default(),
++            reactions: Vec::default(),
+             handled: false,
+         }
+     }
+@@ -577,55 +826,12 @@ impl Promise {
+         args: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+-        // 1. Let C be the this value.
+-        let c = this.as_object().ok_or_else(|| {
+-            JsNativeError::typ().with_message("Promise.all() called on a non-object")
+-        })?;
+-
+-        // 2. Let promiseCapability be ? NewPromiseCapability(C).
+-        let promise_capability = PromiseCapability::new(&c, context)?;
+-
+-        // 3. Let promiseResolve be Completion(GetPromiseResolve(C)).
+-        let promise_resolve = Self::get_promise_resolve(&c, context);
+-
+-        // 4. IfAbruptRejectPromise(promiseResolve, promiseCapability).
+-        let promise_resolve =
+-            if_abrupt_reject_promise!(promise_resolve, promise_capability, context);
+-
+-        // 5. Let iteratorRecord be Completion(GetIterator(iterable, sync)).
+-        let iterator_record = args
+-            .get_or_undefined(0)
+-            .get_iterator(IteratorHint::Sync, context);
+-
+-        // 6. IfAbruptRejectPromise(iteratorRecord, promiseCapability).
+-        let mut iterator_record =
+-            if_abrupt_reject_promise!(iterator_record, promise_capability, context);
+-
+-        // 7. Let result be Completion(PerformPromiseAll(iteratorRecord, C, promiseCapability, promiseResolve)).
+-        let mut result = Self::perform_promise_all(
+-            &mut iterator_record,
+-            &c,
+-            &promise_capability,
+-            &promise_resolve,
++        run_promise_combinator(
++            this,
++            args.get_or_undefined(0),
++            PromiseCombinatorKind::All,
+             context,
+         )
+-        .map(JsValue::from);
+-
+-        // 8. If result is an abrupt completion, then
+-        if result.is_err() {
+-            // a. If iteratorRecord.[[Done]] is false, set result to Completion(IteratorClose(iteratorRecord, result)).
+-            if !iterator_record.done() {
+-                result = iterator_record.close(result, context);
+-            }
+-
+-            // b. IfAbruptRejectPromise(result, promiseCapability).
+-            let result = if_abrupt_reject_promise!(result, promise_capability, context);
+-
+-            return Ok(result);
+-        }
+-
+-        // 9. Return ? result.
+-        result
+     }
+
+     /// `PerformPromiseAll ( iteratorRecord, constructor, resultCapability, promiseResolve )`
+@@ -634,6 +840,7 @@ impl Promise {
+     ///  - [ECMAScript reference][spec]
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-performpromiseall
++    #[inline(never)]
+     pub(crate) fn perform_promise_all(
+         iterator_record: &mut IteratorRecord,
+         constructor: &JsObject,
+@@ -652,33 +859,12 @@ impl Promise {
+             remaining_elements_count: Rc<Cell<i32>>,
+         }
+
+-        // 1. Let values be a new empty List.
+-        let values = Gc::new(GcRefCell::new(Vec::new()));
+-
+-        // 2. Let remainingElementsCount be the Record { [[Value]]: 1 }.
+-        let remaining_elements_count = Rc::new(Cell::new(1));
+-
+-        // 3. Let index be 0.
+-        let mut index = 0;
+-
+-        // 4. Repeat,
+-        while let Some(next) = iterator_record.step_value(context)? {
+-            // c. Append undefined to values.
+-            values.borrow_mut().push(JsValue::undefined());
+-
+-            // d. Let nextPromise be ? Call(promiseResolve, constructor, « next »).
+-            let next_promise =
+-                promise_resolve.call(&constructor.clone().into(), &[next], context)?;
+-
+-            // e. Let steps be the algorithm steps defined in Promise.all Resolve Element Functions.
+-            // f. Let length be the number of non-optional parameters of the function definition in Promise.all Resolve Element Functions.
+-            // g. Let onFulfilled be CreateBuiltinFunction(steps, length, "", « [[AlreadyCalled]], [[Index]], [[Values]], [[Capability]], [[RemainingElements]] »).
+-            // h. Set onFulfilled.[[AlreadyCalled]] to false.
+-            // i. Set onFulfilled.[[Index]] to index.
+-            // j. Set onFulfilled.[[Values]] to values.
+-            // k. Set onFulfilled.[[Capability]] to resultCapability.
+-            // l. Set onFulfilled.[[RemainingElements]] to remainingElementsCount.
+-            let on_fulfilled = FunctionObjectBuilder::new(
++        #[inline(never)]
++        fn make_on_fulfilled(
++            captures: ResolveElementCaptures,
++            context: &mut Context,
++        ) -> JsFunction {
++            FunctionObjectBuilder::new(
+                 context.realm(),
+                 NativeFunction::from_copy_closure_with_captures(
+                     |_, args, captures, context| {
+@@ -726,6 +912,46 @@ impl Promise {
+                         // 11. Return undefined.
+                         Ok(JsValue::undefined())
+                     },
++                    captures,
++                ),
++            )
++            .name("")
++            .length(1)
++            .constructor(false)
++            .build()
++        }
++
++        #[inline(never)]
++        fn drive_promise_all(
++            iterator_record: &mut IteratorRecord,
++            constructor: &JsObject,
++            result_capability: &PromiseCapability,
++            promise_resolve: &JsObject,
++            values: &Gc<GcRefCell<Vec<JsValue>>>,
++            remaining_elements_count: &Rc<Cell<i32>>,
++            context: &mut Context,
++        ) -> JsResult<()> {
++            // 3. Let index be 0.
++            let mut index = 0;
++
++            // 4. Repeat,
++            while let Some(next) = iterator_record.step_value(context)? {
++                // c. Append undefined to values.
++                values.borrow_mut().push(JsValue::undefined());
++
++                // d. Let nextPromise be ? Call(promiseResolve, constructor, « next »).
++                let next_promise =
++                    promise_resolve.call(&constructor.clone().into(), &[next], context)?;
++
++                // e. Let steps be the algorithm steps defined in Promise.all Resolve Element Functions.
++                // f. Let length be the number of non-optional parameters of the function definition in Promise.all Resolve Element Functions.
++                // g. Let onFulfilled be CreateBuiltinFunction(steps, length, "", « [[AlreadyCalled]], [[Index]], [[Values]], [[Capability]], [[RemainingElements]] »).
++                // h. Set onFulfilled.[[AlreadyCalled]] to false.
++                // i. Set onFulfilled.[[Index]] to index.
++                // j. Set onFulfilled.[[Values]] to values.
++                // k. Set onFulfilled.[[Capability]] to resultCapability.
++                // l. Set onFulfilled.[[RemainingElements]] to remainingElementsCount.
++                let on_fulfilled = make_on_fulfilled(
+                     ResolveElementCaptures {
+                         already_called: Rc::new(Cell::new(false)),
+                         index,
+@@ -733,36 +959,34 @@ impl Promise {
+                         capability_resolve: result_capability.functions.resolve.clone(),
+                         remaining_elements_count: remaining_elements_count.clone(),
+                     },
+-                ),
+-            )
+-            .name("")
+-            .length(1)
+-            .constructor(false)
+-            .build();
++                    context,
++                );
+
+-            // m. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] + 1.
+-            remaining_elements_count.set(remaining_elements_count.get() + 1);
++                // m. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] + 1.
++                remaining_elements_count.set(remaining_elements_count.get() + 1);
+
+-            // n. Perform ? Invoke(nextPromise, "then", « onFulfilled, resultCapability.[[Reject]] »).
+-            next_promise.invoke(
+-                js_string!("then"),
+-                &[
+-                    on_fulfilled.into(),
+-                    result_capability.functions.reject.clone().into(),
+-                ],
+-                context,
+-            )?;
++                // n. Perform ? Invoke(nextPromise, "then", « onFulfilled, resultCapability.[[Reject]] »).
++                next_promise.invoke(
++                    js_string!("then"),
++                    &[
++                        on_fulfilled.into(),
++                        result_capability.functions.reject.clone().into(),
++                    ],
++                    context,
++                )?;
+
+-            // o. Set index to index + 1.
+-            index += 1;
++                // o. Set index to index + 1.
++                index += 1;
++            }
++            Ok(())
+         }
+
+-        // b. If next is done, then
+-        //     i. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
+-        remaining_elements_count.set(remaining_elements_count.get() - 1);
+-
+-        //     ii. If remainingElementsCount.[[Value]] = 0, then
+-        if remaining_elements_count.get() == 0 {
++        #[inline(never)]
++        fn resolve_promise_all_result(
++            values: &Gc<GcRefCell<Vec<JsValue>>>,
++            result_capability: &PromiseCapability,
++            context: &mut Context,
++        ) -> JsResult<()> {
+             // 1. Let valuesArray be CreateArrayFromList(values).
+             let values_array =
+                 Array::create_array_from_list(values.borrow().iter().cloned(), context);
+@@ -773,6 +997,32 @@ impl Promise {
+                 &[values_array.into()],
+                 context,
+             )?;
++            Ok(())
++        }
++
++        // 1. Let values be a new empty List.
++        let values = Gc::new(GcRefCell::new(Vec::new()));
++
++        // 2. Let remainingElementsCount be the Record { [[Value]]: 1 }.
++        let remaining_elements_count = Rc::new(Cell::new(1));
++
++        drive_promise_all(
++            iterator_record,
++            constructor,
++            result_capability,
++            promise_resolve,
++            &values,
++            &remaining_elements_count,
++            context,
++        )?;
++
++        // b. If next is done, then
++        //     i. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
++        remaining_elements_count.set(remaining_elements_count.get() - 1);
++
++        //     ii. If remainingElementsCount.[[Value]] = 0, then
++        if remaining_elements_count.get() == 0 {
++            resolve_promise_all_result(&values, result_capability, context)?;
+         }
+
+         //     iii. Return resultCapability.[[Promise]].
+@@ -792,55 +1042,12 @@ impl Promise {
+         args: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+-        // 1. Let C be the this value.
+-        let c = this.as_object().ok_or_else(|| {
+-            JsNativeError::typ().with_message("Promise.allSettled() called on a non-object")
+-        })?;
+-
+-        // 2. Let promiseCapability be ? NewPromiseCapability(C).
+-        let promise_capability = PromiseCapability::new(&c, context)?;
+-
+-        // 3. Let promiseResolve be Completion(GetPromiseResolve(C)).
+-        let promise_resolve = Self::get_promise_resolve(&c, context);
+-
+-        // 4. IfAbruptRejectPromise(promiseResolve, promiseCapability).
+-        let promise_resolve =
+-            if_abrupt_reject_promise!(promise_resolve, promise_capability, context);
+-
+-        // 5. Let iteratorRecord be Completion(GetIterator(iterable, sync)).
+-        let iterator_record = args
+-            .get_or_undefined(0)
+-            .get_iterator(IteratorHint::Sync, context);
+-
+-        // 6. IfAbruptRejectPromise(iteratorRecord, promiseCapability).
+-        let mut iterator_record =
+-            if_abrupt_reject_promise!(iterator_record, promise_capability, context);
+-
+-        // 7. Let result be Completion(PerformPromiseAllSettled(iteratorRecord, C, promiseCapability, promiseResolve)).
+-        let mut result = Self::perform_promise_all_settled(
+-            &mut iterator_record,
+-            &c,
+-            &promise_capability,
+-            &promise_resolve,
++        run_promise_combinator(
++            this,
++            args.get_or_undefined(0),
++            PromiseCombinatorKind::AllSettled,
+             context,
+         )
+-        .map(JsValue::from);
+-
+-        // 8. If result is an abrupt completion, then
+-        if result.is_err() {
+-            // a. If iteratorRecord.[[Done]] is false, set result to Completion(IteratorClose(iteratorRecord, result)).
+-            if !iterator_record.done() {
+-                result = iterator_record.close(result, context);
+-            }
+-
+-            // b. IfAbruptRejectPromise(result, promiseCapability).
+-            let result = if_abrupt_reject_promise!(result, promise_capability, context);
+-
+-            return Ok(result);
+-        }
+-
+-        // 9. Return ? result.
+-        result
+     }
+
+     /// `PerformPromiseAllSettled ( iteratorRecord, constructor, resultCapability, promiseResolve )`
+@@ -849,6 +1056,7 @@ impl Promise {
+     ///  - [ECMAScript reference][spec]
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-performpromiseallsettled
++    #[inline(never)]
+     pub(crate) fn perform_promise_all_settled(
+         iterator_record: &mut IteratorRecord,
+         constructor: &JsObject,
+@@ -867,36 +1075,12 @@ impl Promise {
+             remaining_elements: Rc<Cell<i32>>,
+         }
+
+-        // 1. Let values be a new empty List.
+-        let values = Gc::new(GcRefCell::new(Vec::new()));
+-
+-        // 2. Let remainingElementsCount be the Record { [[Value]]: 1 }.
+-        let remaining_elements_count = Rc::new(Cell::new(1));
+-
+-        // 3. Let index be 0.
+-        let mut index = 0;
+-
+-        // 4. Repeat,
+-        while let Some(next) = iterator_record.step_value(context)? {
+-            // c. Append undefined to values.
+-            values.borrow_mut().push(JsValue::undefined());
+-
+-            // d. Let nextPromise be ? Call(promiseResolve, constructor, « next »).
+-            let next_promise =
+-                promise_resolve.call(&constructor.clone().into(), &[next], context)?;
+-
+-            // h. Let alreadyCalled be the Record { [[Value]]: false }.
+-            let already_called = Rc::new(Cell::new(false));
+-
+-            // e. Let stepsFulfilled be the algorithm steps defined in Promise.allSettled Resolve Element Functions.
+-            // f. Let lengthFulfilled be the number of non-optional parameters of the function definition in Promise.allSettled Resolve Element Functions.
+-            // g. Let onFulfilled be CreateBuiltinFunction(stepsFulfilled, lengthFulfilled, "", « [[AlreadyCalled]], [[Index]], [[Values]], [[Capability]], [[RemainingElements]] »).
+-            // i. Set onFulfilled.[[AlreadyCalled]] to alreadyCalled.
+-            // j. Set onFulfilled.[[Index]] to index.
+-            // k. Set onFulfilled.[[Values]] to values.
+-            // l. Set onFulfilled.[[Capability]] to resultCapability.
+-            // m. Set onFulfilled.[[RemainingElements]] to remainingElementsCount.
+-            let on_fulfilled = FunctionObjectBuilder::new(
++        #[inline(never)]
++        fn make_on_fulfilled(
++            captures: ResolveRejectElementCaptures,
++            context: &mut Context,
++        ) -> JsFunction {
++            FunctionObjectBuilder::new(
+                 context.realm(),
+                 NativeFunction::from_copy_closure_with_captures(
+                     |_, args, captures, context| {
+@@ -964,29 +1148,21 @@ impl Promise {
+                         // 15. Return undefined.
+                         Ok(JsValue::undefined())
+                     },
+-                    ResolveRejectElementCaptures {
+-                        already_called: already_called.clone(),
+-                        index,
+-                        values: values.clone(),
+-                        capability: result_capability.functions.resolve.clone(),
+-                        remaining_elements: remaining_elements_count.clone(),
+-                    },
++                    captures,
+                 ),
+             )
+             .name("")
+             .length(1)
+             .constructor(false)
+-            .build();
++            .build()
++        }
+
+-            // n. Let stepsRejected be the algorithm steps defined in Promise.allSettled Reject Element Functions.
+-            // o. Let lengthRejected be the number of non-optional parameters of the function definition in Promise.allSettled Reject Element Functions.
+-            // p. Let onRejected be CreateBuiltinFunction(stepsRejected, lengthRejected, "", « [[AlreadyCalled]], [[Index]], [[Values]], [[Capability]], [[RemainingElements]] »).
+-            // q. Set onRejected.[[AlreadyCalled]] to alreadyCalled.
+-            // r. Set onRejected.[[Index]] to index.
+-            // s. Set onRejected.[[Values]] to values.
+-            // t. Set onRejected.[[Capability]] to resultCapability.
+-            // u. Set onRejected.[[RemainingElements]] to remainingElementsCount.
+-            let on_rejected = FunctionObjectBuilder::new(
++        #[inline(never)]
++        fn make_on_rejected(
++            captures: ResolveRejectElementCaptures,
++            context: &mut Context,
++        ) -> JsFunction {
++            FunctionObjectBuilder::new(
+                 context.realm(),
+                 NativeFunction::from_copy_closure_with_captures(
+                     |_, args, captures, context| {
+@@ -1054,40 +1230,182 @@ impl Promise {
+                         // 15. Return undefined.
+                         Ok(JsValue::undefined())
+                     },
+-                    ResolveRejectElementCaptures {
+-                        already_called,
+-                        index,
+-                        values: values.clone(),
+-                        capability: result_capability.functions.resolve.clone(),
+-                        remaining_elements: remaining_elements_count.clone(),
+-                    },
++                    captures,
+                 ),
+             )
+             .name("")
+             .length(1)
+             .constructor(false)
+-            .build();
++            .build()
++        }
+
+-            // v. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] + 1.
+-            remaining_elements_count.set(remaining_elements_count.get() + 1);
++        #[inline(never)]
++        fn build_all_settled_fulfilled_handler(
++            already_called: Rc<Cell<bool>>,
++            index: usize,
++            values: Gc<GcRefCell<Vec<JsValue>>>,
++            capability: JsFunction,
++            remaining_elements: Rc<Cell<i32>>,
++            context: &mut Context,
++        ) -> JsFunction {
++            // e. Let stepsFulfilled be the algorithm steps defined in Promise.allSettled Resolve Element Functions.
++            // f. Let lengthFulfilled be the number of non-optional parameters of the function definition in Promise.allSettled Resolve Element Functions.
++            // g. Let onFulfilled be CreateBuiltinFunction(stepsFulfilled, lengthFulfilled, "", « [[AlreadyCalled]], [[Index]], [[Values]], [[Capability]], [[RemainingElements]] »).
++            // i. Set onFulfilled.[[AlreadyCalled]] to alreadyCalled.
++            // j. Set onFulfilled.[[Index]] to index.
++            // k. Set onFulfilled.[[Values]] to values.
++            // l. Set onFulfilled.[[Capability]] to resultCapability.
++            // m. Set onFulfilled.[[RemainingElements]] to remainingElementsCount.
++            make_on_fulfilled(
++                ResolveRejectElementCaptures {
++                    already_called,
++                    index,
++                    values,
++                    capability,
++                    remaining_elements,
++                },
++                context,
++            )
++        }
+
++        #[inline(never)]
++        fn build_all_settled_rejected_handler(
++            already_called: Rc<Cell<bool>>,
++            index: usize,
++            values: Gc<GcRefCell<Vec<JsValue>>>,
++            capability: JsFunction,
++            remaining_elements: Rc<Cell<i32>>,
++            context: &mut Context,
++        ) -> JsFunction {
++            // n. Let stepsRejected be the algorithm steps defined in Promise.allSettled Reject Element Functions.
++            // o. Let lengthRejected be the number of non-optional parameters of the function definition in Promise.allSettled Reject Element Functions.
++            // p. Let onRejected be CreateBuiltinFunction(stepsRejected, lengthRejected, "", « [[AlreadyCalled]], [[Index]], [[Values]], [[Capability]], [[RemainingElements]] »).
++            // q. Set onRejected.[[AlreadyCalled]] to alreadyCalled.
++            // r. Set onRejected.[[Index]] to index.
++            // s. Set onRejected.[[Values]] to values.
++            // t. Set onRejected.[[Capability]] to resultCapability.
++            // u. Set onRejected.[[RemainingElements]] to remainingElementsCount.
++            make_on_rejected(
++                ResolveRejectElementCaptures {
++                    already_called,
++                    index,
++                    values,
++                    capability,
++                    remaining_elements,
++                },
++                context,
++            )
++        }
++
++        #[inline(never)]
++        fn call_all_settled_resolver(
++            next: JsValue,
++            constructor: &JsObject,
++            promise_resolve: &JsObject,
++            context: &mut Context,
++        ) -> JsResult<JsValue> {
++            // d. Let nextPromise be ? Call(promiseResolve, constructor, « next »).
++            promise_resolve.call(&constructor.clone().into(), &[next], context)
++        }
++
++        #[inline(never)]
++        fn invoke_all_settled_then(
++            next_promise: &JsValue,
++            on_fulfilled: JsFunction,
++            on_rejected: JsFunction,
++            context: &mut Context,
++        ) -> JsResult<()> {
+             // w. Perform ? Invoke(nextPromise, "then", « onFulfilled, onRejected »).
+             next_promise.invoke(
+                 js_string!("then"),
+                 &[on_fulfilled.into(), on_rejected.into()],
+                 context,
+             )?;
++            Ok(())
++        }
++
++        #[inline(never)]
++        fn wire_all_settled_element(
++            next: JsValue,
++            constructor: &JsObject,
++            promise_resolve: &JsObject,
++            result_capability: &PromiseCapability,
++            values: &Gc<GcRefCell<Vec<JsValue>>>,
++            remaining_elements_count: &Rc<Cell<i32>>,
++            index: usize,
++            context: &mut Context,
++        ) -> JsResult<()> {
++            let next_promise =
++                call_all_settled_resolver(next, constructor, promise_resolve, context)?;
++
++            // h. Let alreadyCalled be the Record { [[Value]]: false }.
++            let already_called = Rc::new(Cell::new(false));
++
++            let on_fulfilled = build_all_settled_fulfilled_handler(
++                already_called.clone(),
++                index,
++                values.clone(),
++                result_capability.functions.resolve.clone(),
++                remaining_elements_count.clone(),
++                context,
++            );
++
++            let on_rejected = build_all_settled_rejected_handler(
++                already_called,
++                index,
++                values.clone(),
++                result_capability.functions.resolve.clone(),
++                remaining_elements_count.clone(),
++                context,
++            );
++
++            // v. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] + 1.
++            remaining_elements_count.set(remaining_elements_count.get() + 1);
+
+-            // x. Set index to index + 1.
+-            index += 1;
++            invoke_all_settled_then(&next_promise, on_fulfilled, on_rejected, context)
+         }
+
+-        // b. If next is done, then
+-        //     i. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
+-        remaining_elements_count.set(remaining_elements_count.get() - 1);
++        #[inline(never)]
++        fn drive_promise_all_settled(
++            iterator_record: &mut IteratorRecord,
++            constructor: &JsObject,
++            result_capability: &PromiseCapability,
++            promise_resolve: &JsObject,
++            values: &Gc<GcRefCell<Vec<JsValue>>>,
++            remaining_elements_count: &Rc<Cell<i32>>,
++            context: &mut Context,
++        ) -> JsResult<()> {
++            // 3. Let index be 0.
++            let mut index = 0;
+
+-        //     ii. If remainingElementsCount.[[Value]] = 0, then
+-        if remaining_elements_count.get() == 0 {
++            // 4. Repeat,
++            while let Some(next) = iterator_record.step_value(context)? {
++                // c. Append undefined to values.
++                values.borrow_mut().push(JsValue::undefined());
++
++                wire_all_settled_element(
++                    next,
++                    constructor,
++                    promise_resolve,
++                    result_capability,
++                    values,
++                    remaining_elements_count,
++                    index,
++                    context,
++                )?;
++
++                // x. Set index to index + 1.
++                index += 1;
++            }
++            Ok(())
++        }
++
++        #[inline(never)]
++        fn resolve_promise_all_settled_result(
++            values: &Gc<GcRefCell<Vec<JsValue>>>,
++            result_capability: &PromiseCapability,
++            context: &mut Context,
++        ) -> JsResult<()> {
+             // 1. Let valuesArray be CreateArrayFromList(values).
+             let values_array =
+                 Array::create_array_from_list(values.borrow().as_slice().iter().cloned(), context);
+@@ -1098,6 +1416,32 @@ impl Promise {
+                 &[values_array.into()],
+                 context,
+             )?;
++            Ok(())
++        }
++
++        // 1. Let values be a new empty List.
++        let values = Gc::new(GcRefCell::new(Vec::new()));
++
++        // 2. Let remainingElementsCount be the Record { [[Value]]: 1 }.
++        let remaining_elements_count = Rc::new(Cell::new(1));
++
++        drive_promise_all_settled(
++            iterator_record,
++            constructor,
++            result_capability,
++            promise_resolve,
++            &values,
++            &remaining_elements_count,
++            context,
++        )?;
++
++        // b. If next is done, then
++        //     i. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
++        remaining_elements_count.set(remaining_elements_count.get() - 1);
++
++        //     ii. If remainingElementsCount.[[Value]] = 0, then
++        if remaining_elements_count.get() == 0 {
++            resolve_promise_all_settled_result(&values, result_capability, context)?;
+         }
+
+         //     iii. Return resultCapability.[[Promise]].
+@@ -1469,55 +1813,12 @@ impl Promise {
+         args: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+-        // 1. Let C be the this value.
+-        let c = this.as_object().ok_or_else(|| {
+-            JsNativeError::typ().with_message("Promise.any() called on a non-object")
+-        })?;
+-
+-        // 2. Let promiseCapability be ? NewPromiseCapability(C).
+-        let promise_capability = PromiseCapability::new(&c, context)?;
+-
+-        // 3. Let promiseResolve be Completion(GetPromiseResolve(C)).
+-        let promise_resolve = Self::get_promise_resolve(&c, context);
+-
+-        // 4. IfAbruptRejectPromise(promiseResolve, promiseCapability).
+-        let promise_resolve =
+-            if_abrupt_reject_promise!(promise_resolve, promise_capability, context);
+-
+-        // 5. Let iteratorRecord be Completion(GetIterator(iterable, sync)).
+-        let iterator_record = args
+-            .get_or_undefined(0)
+-            .get_iterator(IteratorHint::Sync, context);
+-
+-        // 6. IfAbruptRejectPromise(iteratorRecord, promiseCapability).
+-        let mut iterator_record =
+-            if_abrupt_reject_promise!(iterator_record, promise_capability, context);
+-
+-        // 7. Let result be Completion(PerformPromiseAny(iteratorRecord, C, promiseCapability, promiseResolve)).
+-        let mut result = Self::perform_promise_any(
+-            &mut iterator_record,
+-            &c,
+-            &promise_capability,
+-            &promise_resolve,
++        run_promise_combinator(
++            this,
++            args.get_or_undefined(0),
++            PromiseCombinatorKind::Any,
+             context,
+         )
+-        .map(JsValue::from);
+-
+-        // 8. If result is an abrupt completion, then
+-        if result.is_err() {
+-            // a. If iteratorRecord.[[Done]] is false, set result to Completion(IteratorClose(iteratorRecord, result)).
+-            if !iterator_record.done() {
+-                result = iterator_record.close(result, context);
+-            }
+-
+-            // b. IfAbruptRejectPromise(result, promiseCapability).
+-            let result = if_abrupt_reject_promise!(result, promise_capability, context);
+-
+-            return Ok(result);
+-        }
+-
+-        // 9. Return ? result.
+-        result
+     }
+
+     /// `PerformPromiseAny ( iteratorRecord, constructor, resultCapability, promiseResolve )`
+@@ -1526,6 +1827,7 @@ impl Promise {
+     ///  - [ECMAScript reference][spec]
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-performpromiseany
++    #[inline(never)]
+     pub(crate) fn perform_promise_any(
+         iterator_record: &mut IteratorRecord,
+         constructor: &JsObject,
+@@ -1544,34 +1846,12 @@ impl Promise {
+             remaining_elements_count: Rc<Cell<i32>>,
+         }
+
+-        // 1. Let errors be a new empty List.
+-        let errors = Gc::new(GcRefCell::new(Vec::new()));
+-
+-        // 2. Let remainingElementsCount be the Record { [[Value]]: 1 }.
+-        let remaining_elements_count = Rc::new(Cell::new(1));
+-
+-        // 3. Let index be 0.
+-        let mut index = 0;
+-
+-        // 4. Repeat,
+-        //     a. Let next be ? IteratorStepValue(iteratorRecord).
+-        while let Some(next) = iterator_record.step_value(context)? {
+-            // c. Append undefined to errors.
+-            errors.borrow_mut().push(JsValue::undefined());
+-
+-            // d. Let nextPromise be ? Call(promiseResolve, constructor, « next »).
+-            let next_promise =
+-                promise_resolve.call(&constructor.clone().into(), &[next], context)?;
+-
+-            // e. Let stepsRejected be the algorithm steps defined in Promise.any Reject Element Functions.
+-            // f. Let lengthRejected be the number of non-optional parameters of the function definition in Promise.any Reject Element Functions.
+-            // g. Let onRejected be CreateBuiltinFunction(stepsRejected, lengthRejected, "", « [[AlreadyCalled]], [[Index]], [[Errors]], [[Capability]], [[RemainingElements]] »).
+-            // h. Set onRejected.[[AlreadyCalled]] to false.
+-            // i. Set onRejected.[[Index]] to index.
+-            // j. Set onRejected.[[Errors]] to errors.
+-            // k. Set onRejected.[[Capability]] to resultCapability.
+-            // l. Set onRejected.[[RemainingElements]] to remainingElementsCount.
+-            let on_rejected = FunctionObjectBuilder::new(
++        #[inline(never)]
++        fn make_on_rejected(
++            captures: RejectElementCaptures,
++            context: &mut Context,
++        ) -> JsFunction {
++            FunctionObjectBuilder::new(
+                 context.realm(),
+                 NativeFunction::from_copy_closure_with_captures(
+                     |_, args, captures, context| {
+@@ -1627,6 +1907,47 @@ impl Promise {
+                         // 11. Return undefined.
+                         Ok(JsValue::undefined())
+                     },
++                    captures,
++                ),
++            )
++            .name("")
++            .length(1)
++            .constructor(false)
++            .build()
++        }
++
++        #[inline(never)]
++        fn drive_promise_any(
++            iterator_record: &mut IteratorRecord,
++            constructor: &JsObject,
++            result_capability: &PromiseCapability,
++            promise_resolve: &JsObject,
++            errors: &Gc<GcRefCell<Vec<JsValue>>>,
++            remaining_elements_count: &Rc<Cell<i32>>,
++            context: &mut Context,
++        ) -> JsResult<()> {
++            // 3. Let index be 0.
++            let mut index = 0;
++
++            // 4. Repeat,
++            //     a. Let next be ? IteratorStepValue(iteratorRecord).
++            while let Some(next) = iterator_record.step_value(context)? {
++                // c. Append undefined to errors.
++                errors.borrow_mut().push(JsValue::undefined());
++
++                // d. Let nextPromise be ? Call(promiseResolve, constructor, « next »).
++                let next_promise =
++                    promise_resolve.call(&constructor.clone().into(), &[next], context)?;
++
++                // e. Let stepsRejected be the algorithm steps defined in Promise.any Reject Element Functions.
++                // f. Let lengthRejected be the number of non-optional parameters of the function definition in Promise.any Reject Element Functions.
++                // g. Let onRejected be CreateBuiltinFunction(stepsRejected, lengthRejected, "", « [[AlreadyCalled]], [[Index]], [[Errors]], [[Capability]], [[RemainingElements]] »).
++                // h. Set onRejected.[[AlreadyCalled]] to false.
++                // i. Set onRejected.[[Index]] to index.
++                // j. Set onRejected.[[Errors]] to errors.
++                // k. Set onRejected.[[Capability]] to resultCapability.
++                // l. Set onRejected.[[RemainingElements]] to remainingElementsCount.
++                let on_rejected = make_on_rejected(
+                     RejectElementCaptures {
+                         already_called: Rc::new(Cell::new(false)),
+                         index,
+@@ -1634,37 +1955,33 @@ impl Promise {
+                         capability_reject: result_capability.functions.reject.clone(),
+                         remaining_elements_count: remaining_elements_count.clone(),
+                     },
+-                ),
+-            )
+-            .name("")
+-            .length(1)
+-            .constructor(false)
+-            .build();
++                    context,
++                );
+
+-            // m. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] + 1.
+-            remaining_elements_count.set(remaining_elements_count.get() + 1);
++                // m. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] + 1.
++                remaining_elements_count.set(remaining_elements_count.get() + 1);
+
+-            // n. Perform ? Invoke(nextPromise, "then", « resultCapability.[[Resolve]], onRejected »).
+-            next_promise.invoke(
+-                js_string!("then"),
+-                &[
+-                    result_capability.functions.resolve.clone().into(),
+-                    on_rejected.into(),
+-                ],
+-                context,
+-            )?;
++                // n. Perform ? Invoke(nextPromise, "then", « resultCapability.[[Resolve]], onRejected »).
++                next_promise.invoke(
++                    js_string!("then"),
++                    &[
++                        result_capability.functions.resolve.clone().into(),
++                        on_rejected.into(),
++                    ],
++                    context,
++                )?;
+
+-            // o. Set index to index + 1.
+-            index += 1;
++                // o. Set index to index + 1.
++                index += 1;
++            }
++            Ok(())
+         }
+
+-        //     b. If next is done, then
+-        //         i. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
+-        remaining_elements_count.set(remaining_elements_count.get() - 1);
+-        //         ii. If remainingElementsCount.[[Value]] = 0, then
+-        if remaining_elements_count.get() == 0 {
+-            // 1. Let error be a newly created AggregateError object.
+-            let error = JsNativeError::aggregate(
++        /// Kitesurf: build the AggregateError when no promise in `Promise.any` fulfilled.
++        #[cold]
++        #[inline(never)]
++        fn aggregate_any_error(errors: &Gc<GcRefCell<Vec<JsValue>>>) -> JsError {
++            JsNativeError::aggregate(
+                 errors
+                     .borrow()
+                     .iter()
+@@ -1672,11 +1989,37 @@ impl Promise {
+                     .map(JsError::from_opaque)
+                     .collect(),
+             )
+-            .with_message("no promise in Promise.any was fulfilled.");
++            .with_message("no promise in Promise.any was fulfilled.")
++            .into()
++        }
++
++        // 1. Let errors be a new empty List.
++        let errors = Gc::new(GcRefCell::new(Vec::new()));
++
++        // 2. Let remainingElementsCount be the Record { [[Value]]: 1 }.
++        let remaining_elements_count = Rc::new(Cell::new(1));
++
++        drive_promise_any(
++            iterator_record,
++            constructor,
++            result_capability,
++            promise_resolve,
++            &errors,
++            &remaining_elements_count,
++            context,
++        )?;
++
++        //     b. If next is done, then
++        //         i. Set remainingElementsCount.[[Value]] to remainingElementsCount.[[Value]] - 1.
++        remaining_elements_count.set(remaining_elements_count.get() - 1);
++        //         ii. If remainingElementsCount.[[Value]] = 0, then
++        if remaining_elements_count.get() == 0 {
++            // 1. Let error be a newly created AggregateError object.
++            let error = aggregate_any_error(&errors);
+
+             // 2. Perform ! DefinePropertyOrThrow(error, "errors", PropertyDescriptor { [[Configurable]]: true, [[Enumerable]]: false, [[Writable]]: true, [[Value]]: CreateArrayFromList(errors) }).
+             // 3. Return ThrowCompletion(error).
+-            return Err(error.into());
++            return Err(error);
+         }
+
+         //         iii. Return resultCapability.[[Promise]].
+@@ -1699,55 +2042,12 @@ impl Promise {
+         args: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+-        let iterable = args.get_or_undefined(0);
+-
+-        // 1. Let C be the this value.
+-        let c = this.as_object().ok_or_else(|| {
+-            JsNativeError::typ().with_message("Promise.race() called on a non-object")
+-        })?;
+-
+-        // 2. Let promiseCapability be ? NewPromiseCapability(C).
+-        let promise_capability = PromiseCapability::new(&c, context)?;
+-
+-        // 3. Let promiseResolve be Completion(GetPromiseResolve(C)).
+-        let promise_resolve = Self::get_promise_resolve(&c, context);
+-
+-        // 4. IfAbruptRejectPromise(promiseResolve, promiseCapability).
+-        let promise_resolve =
+-            if_abrupt_reject_promise!(promise_resolve, promise_capability, context);
+-
+-        // 5. Let iteratorRecord be Completion(GetIterator(iterable, sync)).
+-        let iterator_record = iterable.get_iterator(IteratorHint::Sync, context);
+-
+-        // 6. IfAbruptRejectPromise(iteratorRecord, promiseCapability).
+-        let mut iterator_record =
+-            if_abrupt_reject_promise!(iterator_record, promise_capability, context);
+-
+-        // 7. Let result be Completion(PerformPromiseRace(iteratorRecord, C, promiseCapability, promiseResolve)).
+-        let mut result = Self::perform_promise_race(
+-            &mut iterator_record,
+-            &c,
+-            &promise_capability,
+-            &promise_resolve,
++        run_promise_combinator(
++            this,
++            args.get_or_undefined(0),
++            PromiseCombinatorKind::Race,
+             context,
+         )
+-        .map(JsValue::from);
+-
+-        // 8. If result is an abrupt completion, then
+-        if result.is_err() {
+-            // a. If iteratorRecord.[[Done]] is false, set result to Completion(IteratorClose(iteratorRecord, result)).
+-            if !iterator_record.done() {
+-                result = iterator_record.close(result, context);
+-            }
+-
+-            // b. IfAbruptRejectPromise(result, promiseCapability).
+-            let result = if_abrupt_reject_promise!(result, promise_capability, context);
+-
+-            Ok(result)
+-        } else {
+-            // 9. Return ? result.
+-            result
+-        }
+     }
+
+     /// `PerformPromiseRace ( iteratorRecord, constructor, resultCapability, promiseResolve )`
+@@ -1761,6 +2061,7 @@ impl Promise {
+     ///  - [ECMAScript reference][spec]
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-performpromiserace
++    #[inline(never)]
+     pub(crate) fn perform_promise_race(
+         iterator_record: &mut IteratorRecord,
+         constructor: &JsObject,
+@@ -1768,24 +2069,42 @@ impl Promise {
+         promise_resolve: &JsObject,
+         context: &mut Context,
+     ) -> JsResult<JsObject> {
+-        let constructor = constructor.clone().into();
+-
+-        // 1. Repeat,
+-        //     a. Let next be ? IteratorStepValue(iteratorRecord).
+-        while let Some(next) = iterator_record.step_value(context)? {
+-            // c. Let nextPromise be ? Call(promiseResolve, constructor, « next »).
+-            let next_promise = promise_resolve.call(&constructor, &[next], context)?;
+-            // d. Perform ? Invoke(nextPromise, "then", « resultCapability.[[Resolve]], resultCapability.[[Reject]] »).
+-            next_promise.invoke(
+-                js_string!("then"),
+-                &[
+-                    result_capability.functions.resolve.clone().into(),
+-                    result_capability.functions.reject.clone().into(),
+-                ],
+-                context,
+-            )?;
++        #[inline(never)]
++        fn drive_promise_race(
++            iterator_record: &mut IteratorRecord,
++            constructor: &JsObject,
++            result_capability: &PromiseCapability,
++            promise_resolve: &JsObject,
++            context: &mut Context,
++        ) -> JsResult<()> {
++            let constructor = constructor.clone().into();
++
++            // 1. Repeat,
++            //     a. Let next be ? IteratorStepValue(iteratorRecord).
++            while let Some(next) = iterator_record.step_value(context)? {
++                // c. Let nextPromise be ? Call(promiseResolve, constructor, « next »).
++                let next_promise = promise_resolve.call(&constructor, &[next], context)?;
++                // d. Perform ? Invoke(nextPromise, "then", « resultCapability.[[Resolve]], resultCapability.[[Reject]] »).
++                next_promise.invoke(
++                    js_string!("then"),
++                    &[
++                        result_capability.functions.resolve.clone().into(),
++                        result_capability.functions.reject.clone().into(),
++                    ],
++                    context,
++                )?;
++            }
++            Ok(())
+         }
+
++        drive_promise_race(
++            iterator_record,
++            constructor,
++            result_capability,
++            promise_resolve,
++            context,
++        )?;
++
+         //     b. If next is done, then
+         //         i. Return resultCapability.[[Promise]].
+         Ok(result_capability.promise.clone())
+@@ -1860,7 +2179,22 @@ impl Promise {
+         Self::promise_resolve(&c, x.clone(), context).map(JsValue::from)
+     }
+
+-    /// `PromiseResolve ( C, x )`
++    #[inline(never)]
++fn promise_resolve_slow(c: &JsObject, x: JsValue, context: &mut Context) -> JsResult<JsObject> {
++    // 2. Let promiseCapability be ? NewPromiseCapability(C).
++    let promise_capability = PromiseCapability::new(c, context)?;
++
++    // 3. Perform ? Call(promiseCapability.[[Resolve]], undefined, « x »).
++    promise_capability
++        .functions
++        .resolve
++        .call(&JsValue::undefined(), &[x], context)?;
++
++    // 4. Return promiseCapability.[[Promise]].
++    Ok(promise_capability.promise.clone())
++}
++
++/// `PromiseResolve ( C, x )`
+     ///
+     /// The abstract operation `PromiseResolve` takes arguments `C` (a constructor) and `x` (an
+     /// ECMAScript language value) and returns either a normal completion containing an ECMAScript
+@@ -1889,17 +2223,7 @@ impl Promise {
+             }
+         }
+
+-        // 2. Let promiseCapability be ? NewPromiseCapability(C).
+-        let promise_capability = PromiseCapability::new(&c.clone(), context)?;
+-
+-        // 3. Perform ? Call(promiseCapability.[[Resolve]], undefined, « x »).
+-        promise_capability
+-            .functions
+-            .resolve
+-            .call(&JsValue::undefined(), &[x], context)?;
+-
+-        // 4. Return promiseCapability.[[Promise]].
+-        Ok(promise_capability.promise.clone())
++        Self::promise_resolve_slow(c, x, context)
+     }
+
+     /// `get Promise [ @@species ]`
+@@ -2169,6 +2493,99 @@ impl Promise {
+         Ok(result_promise)
+     }
+
++    #[inline(never)]
++    fn attach_pending_reactions(
++        promise: &JsObject<Promise>,
++        on_fulfilled: Option<JobCallback>,
++        on_rejected: Option<JobCallback>,
++        result_capability: &Option<PromiseCapability>,
++    ) {
++        // 7. Let fulfillReaction be the PromiseReaction { [[Capability]]: resultCapability, [[Type]]: Fulfill, [[Handler]]: onFulfilledJobCallback }.
++        let fulfill_reaction = ReactionRecord {
++            promise_capability: result_capability.clone(),
++            reaction_type: ReactionType::Fulfill,
++            handler: on_fulfilled,
++        };
++
++        // 8. Let rejectReaction be the PromiseReaction { [[Capability]]: resultCapability, [[Type]]: Reject, [[Handler]]: onRejectedJobCallback }.
++        let reject_reaction = ReactionRecord {
++            promise_capability: result_capability.clone(),
++            reaction_type: ReactionType::Reject,
++            handler: on_rejected,
++        };
++
++        let mut promise = promise.borrow_mut();
++        let promise = promise.data_mut();
++        // One `then` appends exactly the fulfill and reject record pair, so size the list for it
++        // instead of taking `Vec`'s four-slot minimum, which reserves room for a second `then`
++        // that most promises never get.
++        if promise.reactions.is_empty() {
++            promise.reactions.reserve_exact(2);
++        }
++        //   a. Append fulfillReaction as the last element of the List that is promise.[[PromiseFulfillReactions]].
++        //   b. Append rejectReaction as the last element of the List that is promise.[[PromiseRejectReactions]].
++        promise.reactions.push(fulfill_reaction);
++        promise.reactions.push(reject_reaction);
++    }
++
++    #[inline(never)]
++    fn enqueue_fulfilled_reaction(
++        on_fulfilled: Option<JobCallback>,
++        result_capability: &Option<PromiseCapability>,
++        value: JsValue,
++        context: &mut Context,
++    ) {
++        // 7. Let fulfillReaction be the PromiseReaction { [[Capability]]: resultCapability, [[Type]]: Fulfill, [[Handler]]: onFulfilledJobCallback }.
++        let fulfill_reaction = ReactionRecord {
++            promise_capability: result_capability.clone(),
++            reaction_type: ReactionType::Fulfill,
++            handler: on_fulfilled,
++        };
++
++        //   b. Let fulfillJob be NewPromiseReactionJob(fulfillReaction, value).
++        let fulfill_job = new_promise_reaction_job(fulfill_reaction, value, context);
++
++        //   c. Perform HostEnqueuePromiseJob(fulfillJob.[[Job]], fulfillJob.[[Realm]]).
++        context
++            .job_executor()
++            .enqueue_job(fulfill_job.into(), context);
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn enqueue_rejected_reaction(
++        promise: &JsObject<Promise>,
++        on_rejected: Option<JobCallback>,
++        result_capability: &Option<PromiseCapability>,
++        reason: JsValue,
++        handled: bool,
++        context: &mut Context,
++    ) {
++        // 8. Let rejectReaction be the PromiseReaction { [[Capability]]: resultCapability, [[Type]]: Reject, [[Handler]]: onRejectedJobCallback }.
++        let reject_reaction = ReactionRecord {
++            promise_capability: result_capability.clone(),
++            reaction_type: ReactionType::Reject,
++            handler: on_rejected,
++        };
++
++        //   c. If promise.[[PromiseIsHandled]] is false, perform HostPromiseRejectionTracker(promise, "handle").
++        if !handled {
++            context.host_hooks().promise_rejection_tracker(
++                promise,
++                OperationType::Handle,
++                context,
++            );
++        }
++
++        //   d. Let rejectJob be NewPromiseReactionJob(rejectReaction, reason).
++        let reject_job = new_promise_reaction_job(reject_reaction, reason, context);
++
++        //   e. Perform HostEnqueuePromiseJob(rejectJob.[[Job]], rejectJob.[[Realm]]).
++        context
++            .job_executor()
++            .enqueue_job(reject_job.into(), context);
++    }
++
+     /// `PerformPromiseThen ( promise, onFulfilled, onRejected [ , resultCapability ] )`
+     ///
+     /// More information:
+@@ -2203,71 +2620,59 @@ impl Promise {
+             //   a. Let onRejectedJobCallback be HostMakeJobCallback(onRejected).
+             .map(|f| context.host_hooks().make_job_callback(f, context));
+
+-        // 7. Let fulfillReaction be the PromiseReaction { [[Capability]]: resultCapability, [[Type]]: Fulfill, [[Handler]]: onFulfilledJobCallback }.
+-        let fulfill_reaction = ReactionRecord {
+-            promise_capability: result_capability.clone(),
+-            reaction_type: ReactionType::Fulfill,
+-            handler: on_fulfilled_job_callback,
+-        };
+-
+-        // 8. Let rejectReaction be the PromiseReaction { [[Capability]]: resultCapability, [[Type]]: Reject, [[Handler]]: onRejectedJobCallback }.
+-        let reject_reaction = ReactionRecord {
+-            promise_capability: result_capability,
+-            reaction_type: ReactionType::Reject,
+-            handler: on_rejected_job_callback,
+-        };
+-
+         let (state, handled) = {
+             let promise = promise.borrow_mut();
+             let promise = promise.data();
+-            (promise.state.clone(), promise.handled)
++            let state = match &promise.state {
++                PromiseState::Pending => 0u8,
++                PromiseState::Fulfilled(_) => 1,
++                PromiseState::Rejected(_) => 2,
++            };
++            (state, promise.handled)
+         };
+
+         match state {
+             // 9. If promise.[[PromiseState]] is pending, then
+-            PromiseState::Pending => {
+-                let mut promise = promise.borrow_mut();
+-                let promise = promise.data_mut();
+-                //   a. Append fulfillReaction as the last element of the List that is promise.[[PromiseFulfillReactions]].
+-                promise.fulfill_reactions.push(fulfill_reaction);
+-
+-                //   b. Append rejectReaction as the last element of the List that is promise.[[PromiseRejectReactions]].
+-                promise.reject_reactions.push(reject_reaction);
++            0 => {
++                Self::attach_pending_reactions(
++                    promise,
++                    on_fulfilled_job_callback,
++                    on_rejected_job_callback,
++                    &result_capability,
++                );
+             }
+
+             // 10. Else if promise.[[PromiseState]] is fulfilled, then
+             //   a. Let value be promise.[[PromiseResult]].
+-            PromiseState::Fulfilled(ref value) => {
+-                //   b. Let fulfillJob be NewPromiseReactionJob(fulfillReaction, value).
+-                let fulfill_job =
+-                    new_promise_reaction_job(fulfill_reaction, value.clone(), context);
+-
+-                //   c. Perform HostEnqueuePromiseJob(fulfillJob.[[Job]], fulfillJob.[[Realm]]).
+-                context
+-                    .job_executor()
+-                    .enqueue_job(fulfill_job.into(), context);
++            1 => {
++                let value = match &promise.borrow().data().state {
++                    PromiseState::Fulfilled(value) => value.clone(),
++                    _ => unreachable!(),
++                };
++                Self::enqueue_fulfilled_reaction(
++                    on_fulfilled_job_callback,
++                    &result_capability,
++                    value,
++                    context,
++                );
+             }
+
+             // 11. Else,
+             //   a. Assert: The value of promise.[[PromiseState]] is rejected.
+             //   b. Let reason be promise.[[PromiseResult]].
+-            PromiseState::Rejected(ref reason) => {
+-                //   c. If promise.[[PromiseIsHandled]] is false, perform HostPromiseRejectionTracker(promise, "handle").
+-                if !handled {
+-                    context.host_hooks().promise_rejection_tracker(
+-                        promise,
+-                        OperationType::Handle,
+-                        context,
+-                    );
+-                }
+-
+-                //   d. Let rejectJob be NewPromiseReactionJob(rejectReaction, reason).
+-                let reject_job = new_promise_reaction_job(reject_reaction, reason.clone(), context);
+-
+-                //   e. Perform HostEnqueuePromiseJob(rejectJob.[[Job]], rejectJob.[[Realm]]).
+-                context
+-                    .job_executor()
+-                    .enqueue_job(reject_job.into(), context);
++            _ => {
++                let reason = match &promise.borrow().data().state {
++                    PromiseState::Rejected(reason) => reason.clone(),
++                    _ => unreachable!(),
++                };
++                Self::enqueue_rejected_reaction(
++                    promise,
++                    on_rejected_job_callback,
++                    &result_capability,
++                    reason,
++                    handled,
++                    context,
++                );
+             }
+         }
+
+@@ -2331,11 +2736,18 @@ impl Promise {
+         /// [spec]: https://tc39.es/ecma262/#sec-triggerpromisereactions
+         fn trigger_promise_reactions(
+             reactions: Vec<ReactionRecord>,
++            reaction_type: ReactionType,
+             argument: &JsValue,
+             context: &mut Context,
+         ) {
+             // 1. For each element reaction of reactions, do
+             for reaction in reactions {
++                // The list holds the fulfill and reject records of every handler, so only the
++                // records of the settling type become jobs; the rest are dropped with the list.
++                if reaction.reaction_type != reaction_type {
++                    continue;
++                }
++
+                 // a. Let job be NewPromiseReactionJob(reaction, argument).
+                 let job = new_promise_reaction_job(reaction, argument.clone(), context);
+
+@@ -2372,13 +2784,11 @@ impl Promise {
+
+             // 2. Let reactions be promise.[[PromiseFulfillReactions]].
+             // 4. Set promise.[[PromiseFulfillReactions]] to undefined.
+-            let reactions = std::mem::take(&mut promise.fulfill_reactions);
+-
+             // 5. Set promise.[[PromiseRejectReactions]] to undefined.
+-            promise.reject_reactions.clear();
++            let reactions = std::mem::take(&mut promise.reactions);
+
+             // 7. Perform TriggerPromiseReactions(reactions, value).
+-            trigger_promise_reactions(reactions, &value, context);
++            trigger_promise_reactions(reactions, ReactionType::Fulfill, &value, context);
+
+             // 3. Set promise.[[PromiseResult]] to value.
+             // 6. Set promise.[[PromiseState]] to fulfilled.
+@@ -2415,13 +2825,11 @@ impl Promise {
+
+                 // 2. Let reactions be promise.[[PromiseRejectReactions]].
+                 // 5. Set promise.[[PromiseRejectReactions]] to undefined.
+-                let reactions = std::mem::take(&mut promise.reject_reactions);
+-
+                 // 4. Set promise.[[PromiseFulfillReactions]] to undefined.
+-                promise.fulfill_reactions.clear();
++                let reactions = std::mem::take(&mut promise.reactions);
+
+                 // 8. Perform TriggerPromiseReactions(reactions, reason).
+-                trigger_promise_reactions(reactions, &reason, context);
++                trigger_promise_reactions(reactions, ReactionType::Reject, &reason, context);
+
+                 // 3. Set promise.[[PromiseResult]] to reason.
+                 // 6. Set promise.[[PromiseState]] to rejected.
+diff --git a/src/job.rs b/src/job.rs
+index 58f5147..4580457 100644
+--- a/src/job.rs
++++ b/src/job.rs
+@@ -34,21 +34,22 @@ use crate::context::time::{JsDuration, JsInstant};
+ use crate::sys::time;
+ use crate::{
+     Context, JsResult, JsValue,
++    error::JsError,
+     object::{JsFunction, NativeObject},
+     realm::Realm,
+ };
+ use boa_gc::{Finalize, Trace};
++use dynify::{Dynify, Opaque, PinDynify, from_closure};
+ use futures_concurrency::future::FutureGroup;
+ use futures_lite::{StreamExt, future};
+ use portable_atomic::AtomicBool;
+ use std::any::Any;
+ use std::cell::Cell;
+-use std::collections::BTreeMap;
+ use std::mem;
+ use std::rc::Rc;
+ use std::sync::Arc;
+ use std::sync::atomic::Ordering;
+-use std::{cell::RefCell, collections::VecDeque, fmt::Debug, future::Future, pin::Pin};
++use std::{cell::RefCell, collections::VecDeque, fmt::Debug, future::Future, pin::Pin, task::Poll};
+
+ /// An ECMAScript [Job Abstract Closure].
+ ///
+@@ -501,7 +502,14 @@ impl NativeAsyncJob {
+         F: AsyncFnOnce(&RefCell<&mut Context>) -> JsResult<JsValue> + 'static,
+     {
+         Self {
+-            f: Box::new(move |ctx| Box::pin(async move { f(ctx).await })),
++            f: Box::new(move |ctx| {
++                from_closure(move |slot| {
++                    let init: &mut Opaque<_> = slot.write(f(ctx));
++                    let future: &mut Opaque<dyn Future<Output = JsResult<JsValue>>> = init;
++                    future
++                })
++                .pin_boxed()
++            }),
+             realm: None,
+         }
+     }
+@@ -512,7 +520,14 @@ impl NativeAsyncJob {
+         F: AsyncFnOnce(&RefCell<&mut Context>) -> JsResult<JsValue> + 'static,
+     {
+         Self {
+-            f: Box::new(move |ctx| Box::pin(async move { f(ctx).await })),
++            f: Box::new(move |ctx| {
++                from_closure(move |slot| {
++                    let init: &mut Opaque<_> = slot.write(f(ctx));
++                    let future: &mut Opaque<dyn Future<Output = JsResult<JsValue>>> = init;
++                    future
++                })
++                .pin_boxed()
++            }),
+             realm: Some(realm),
+         }
+     }
+@@ -529,12 +544,7 @@ impl NativeAsyncJob {
+     ///
+     /// If the native async job has an execution realm defined, this sets the running execution
+     /// context to the realm's before calling the inner closure, and resets it after execution.
+-    pub fn call<'a, 'b>(
+-        self,
+-        context: &'a RefCell<&'b mut Context>,
+-        // We can make our users assume `Unpin` because `self.f` is already boxed, so we shouldn't
+-        // need pin at all.
+-    ) -> impl Future<Output = JsResult<JsValue>> + Unpin + use<'a, 'b> {
++    pub fn call<'a>(self, context: &'a RefCell<&mut Context>) -> BoxedFuture<'a> {
+         // If realm is not null, each time job is invoked the implementation must perform
+         // implementation-defined steps such that execution is prepared to evaluate ECMAScript
+         // code at the time of job's invocation.
+@@ -555,20 +565,31 @@ impl NativeAsyncJob {
+             (self.f)(context)
+         };
+
+-        std::future::poll_fn(move |cx| {
+-            // We need to do the same dance again since the inner code could assume we're still
+-            // on the same realm.
+-            if let Some(realm) = &realm {
+-                let old_realm = context.borrow_mut().enter_realm(realm.clone());
+-
+-                let poll_result = future.as_mut().poll(cx);
++        Box::pin(std::future::poll_fn(move |cx| {
++            poll_native_async_job(&mut future, context, realm.as_ref(), cx)
++        }))
++    }
++}
+
+-                context.borrow_mut().enter_realm(old_realm);
+-                poll_result
+-            } else {
+-                future.as_mut().poll(cx)
+-            }
+-        })
++/// Polls the inner future of a [`NativeAsyncJob`], switching into its realm around the poll.
++#[inline(never)]
++fn poll_native_async_job(
++    future: &mut BoxedFuture<'_>,
++    context: &RefCell<&mut Context>,
++    realm: Option<&Realm>,
++    cx: &mut std::task::Context<'_>,
++) -> Poll<JsResult<JsValue>> {
++    // We need to do the same dance again since the inner code could assume we're still
++    // on the same realm.
++    if let Some(realm) = realm {
++        let old_realm = context.borrow_mut().enter_realm(realm.clone());
++
++        let poll_result = future.as_mut().poll(cx);
++
++        context.borrow_mut().enter_realm(old_realm);
++        poll_result
++    } else {
++        future.as_mut().poll(cx)
+     }
+ }
+
+@@ -871,7 +892,7 @@ pub struct SimpleJobExecutor {
+     promise_jobs: RefCell<VecDeque<PromiseJob>>,
+     async_jobs: RefCell<VecDeque<NativeAsyncJob>>,
+     finalization_registry_jobs: RefCell<VecDeque<NativeAsyncJob>>,
+-    clock_jobs: RefCell<BTreeMap<JsInstant, Vec<ClockJob>>>,
++    clock_jobs: RefCell<Vec<(JsInstant, Vec<ClockJob>)>>,
+     generic_jobs: RefCell<VecDeque<GenericJob>>,
+     stop: Arc<AtomicBool>,
+ }
+@@ -883,6 +904,236 @@ impl SimpleJobExecutor {
+         self.clock_jobs.borrow_mut().clear();
+         self.generic_jobs.borrow_mut().clear();
+     }
++
++    /// Appends a promise job to the promise queue.
++    #[inline(never)]
++    fn enqueue_promise_job(&self, job: PromiseJob) {
++        self.promise_jobs.borrow_mut().push_back(job);
++    }
++
++    /// Appends an async job to the async queue.
++    #[inline(never)]
++    fn enqueue_async_job(&self, job: NativeAsyncJob) {
++        self.async_jobs.borrow_mut().push_back(job);
++    }
++
++    /// Appends a generic job to the generic queue.
++    #[inline(never)]
++    fn enqueue_generic_job(&self, job: GenericJob) {
++        self.generic_jobs.borrow_mut().push_back(job);
++    }
++
++    /// Appends a finalization registry cleanup job to its queue.
++    #[inline(never)]
++    fn enqueue_finalization_registry_job(&self, job: NativeAsyncJob) {
++        self.finalization_registry_jobs.borrow_mut().push_back(job);
++    }
++
++    /// Appends a timeout or interval job to its clock bucket.
++    #[inline(never)]
++    fn enqueue_clock_job(&self, when: JsInstant, job: ClockJob) {
++        let mut clock_jobs = self.clock_jobs.borrow_mut();
++        match clock_jobs.binary_search_by_key(&when, |(t, _)| *t) {
++            Ok(idx) => clock_jobs[idx].1.push(job),
++            Err(idx) => clock_jobs.insert(idx, (when, vec![job])),
++        }
++    }
++
++    /// Runs all pending promise jobs, stopping at the first error.
++    #[inline(never)]
++    fn drain_promise_jobs(&self, context: &RefCell<&mut Context>) -> JsResult<()> {
++        let jobs = mem::take(&mut *self.promise_jobs.borrow_mut());
++        for job in jobs {
++            job.call(&mut context.borrow_mut())?;
++        }
++        Ok(())
++    }
++
++    /// Runs all pending generic jobs, stopping at the first error.
++    #[inline(never)]
++    fn drain_generic_jobs(&self, context: &RefCell<&mut Context>) -> JsResult<()> {
++        let jobs = mem::take(&mut *self.generic_jobs.borrow_mut());
++        for job in jobs {
++            job.call(&mut context.borrow_mut())?;
++        }
++        Ok(())
++    }
++
++    /// Moves past-due clock jobs out of the clock queue and prunes cancelled future jobs.
++    #[inline(never)]
++    fn take_due_clock_jobs(&self, now: JsInstant) -> Vec<(JsInstant, Vec<ClockJob>)> {
++        let mut timeout_jobs = self.clock_jobs.borrow_mut();
++        let split_idx = timeout_jobs.partition_point(|(when, _)| *when < now);
++        let jobs_to_run = timeout_jobs.drain(..split_idx).collect();
++        timeout_jobs.retain_mut(|(_, jobs)| retain_uncancelled_clock_jobs(jobs));
++        jobs_to_run
++    }
++
++    /// Runs all past-due clock jobs, requeueing intervals.
++    #[inline(never)]
++    fn drain_due_clock_jobs(
++        &self,
++        jobs_to_run: Vec<(JsInstant, Vec<ClockJob>)>,
++        context: &RefCell<&mut Context>,
++    ) -> JsResult<()> {
++        for (_, jobs) in jobs_to_run {
++            for job in jobs {
++                if !job.cancelled() {
++                    self.call_due_clock_job(job, &mut context.borrow_mut())?;
++                }
++            }
++        }
++        Ok(())
++    }
++
++    /// Runs one due clock job, requeueing intervals after they run.
++    #[inline(never)]
++    fn call_due_clock_job(&self, job: ClockJob, context: &mut Context) -> JsResult<()> {
++        match job {
++            ClockJob::Timeout(job) => job.call(context).map(|_| ()),
++            ClockJob::Interval(job) => {
++                let now = context.clock().now();
++                job.call(context)?;
++                self.enqueue_clock_job(now + job.interval(), ClockJob::Interval(job));
++                Ok(())
++            }
++        }
++    }
++
++    /// Runs the synchronous phase of one executor loop iteration.
++    #[inline(never)]
++    fn prepare_run_iteration<'a, 'b>(
++        &self,
++        context: &'a RefCell<&'b mut Context>,
++        groups: &mut AsyncJobGroups<'a>,
++    ) -> Result<RunStep, Box<JsError>>
++    where
++        'b: 'a,
++    {
++        if self.stop.load(Ordering::Relaxed) {
++            self.stop.store(false, Ordering::Relaxed);
++            self.clear();
++            return Ok(RunStep::Stop);
++        }
++
++        if let Some(group) = groups.async_jobs.as_deref_mut() {
++            for job in mem::take(&mut *self.async_jobs.borrow_mut()) {
++                group.insert(job.call(context));
++            }
++        }
++        if let Some(fr_group) = groups.finalization_jobs.as_deref_mut() {
++            for job in mem::take(&mut *self.finalization_registry_jobs.borrow_mut()) {
++                fr_group.insert(job.call(context));
++            }
++        }
++
++        let now = context.borrow().clock().now();
++        let jobs_to_run = self.take_due_clock_jobs(now);
++        self.drain_due_clock_jobs(jobs_to_run, context)?;
++
++        Ok(RunStep::Continue)
++    }
++
++    /// Runs the synchronous phase after polling async jobs in one iteration.
++    #[inline(never)]
++    fn finish_run_iteration(&self, context: &RefCell<&mut Context>) -> Result<(), Box<JsError>> {
++        self.drain_promise_jobs(context)?;
++        self.drain_generic_jobs(context)?;
++        context.borrow_mut().clear_kept_objects();
++        Ok(())
++    }
++}
++
++/// Outcome of the synchronous phase of one executor loop iteration.
++enum RunStep {
++    Stop,
++    Continue,
++}
++
++/// Heap-allocated future groups for async jobs, dropped out of line.
++struct AsyncJobGroups<'a> {
++    async_jobs: Option<Box<FutureGroup<BoxedFuture<'a>>>>,
++    finalization_jobs: Option<Box<FutureGroup<BoxedFuture<'a>>>>,
++}
++
++impl Drop for AsyncJobGroups<'_> {
++    fn drop(&mut self) {
++        drop_async_job_groups(self.async_jobs.take(), self.finalization_jobs.take());
++    }
++}
++
++/// Drops the async job future groups out of line.
++#[inline(never)]
++fn drop_async_job_groups<'a>(
++    async_jobs: Option<Box<FutureGroup<BoxedFuture<'a>>>>,
++    finalization_jobs: Option<Box<FutureGroup<BoxedFuture<'a>>>>,
++) {
++    drop(finalization_jobs);
++    drop(async_jobs);
++}
++
++/// Creates a future group for async jobs.
++#[inline(never)]
++fn new_async_job_group<'a>() -> Box<FutureGroup<BoxedFuture<'a>>> {
++    from_closure(|slot| slot.write(FutureGroup::new())).boxed()
++}
++
++/// Blocks the current thread until the executor future completes.
++#[inline(never)]
++fn block_on_executor(future: Pin<Box<dyn Future<Output = JsResult<()>> + '_>>) -> JsResult<()> {
++    future::block_on(future)
++}
++
++/// A job poll that reduces its result to a [`JsResult`].
++struct JobResultFuture<F> {
++    inner: F,
++}
++
++impl<F> Future for JobResultFuture<F>
++where
++    F: Future<Output = Option<Option<JsResult<JsValue>>>> + Unpin,
++{
++    type Output = Result<(), Box<JsError>>;
++
++    #[inline(never)]
++    fn poll(
++        self: Pin<&mut Self>,
++        cx: &mut std::task::Context<'_>,
++    ) -> Poll<Result<(), Box<JsError>>> {
++        match Pin::new(&mut self.get_mut().inner).poll(cx) {
++            Poll::Pending => Poll::Pending,
++            Poll::Ready(result) => Poll::Ready(job_result(result)),
++        }
++    }
++}
++
++/// Returns the next poll of a future group reduced to its job result.
++#[inline(never)]
++fn poll_once_group<'a, 'b>(
++    group: &'a mut FutureGroup<BoxedFuture<'b>>,
++) -> impl Future<Output = Result<(), Box<JsError>>> + 'a
++where
++    'b: 'a,
++{
++    JobResultFuture {
++        inner: future::poll_once(group.next()),
++    }
++}
++
++/// Extracts an error from a polled job result, dropping any successful value.
++#[inline(never)]
++fn job_result(result: Option<Option<JsResult<JsValue>>>) -> Result<(), Box<JsError>> {
++    match result.flatten() {
++        Some(Err(err)) => Err(Box::new(err)),
++        Some(Ok(_)) | None => Ok(()),
++    }
++}
++
++/// Drops cancelled clock jobs from one clock bucket, reporting whether it is empty.
++#[inline(never)]
++fn retain_uncancelled_clock_jobs(jobs: &mut Vec<ClockJob>) -> bool {
++    jobs.retain(|job| !job.cancelled());
++    !jobs.is_empty()
+ }
+
+ impl Debug for SimpleJobExecutor {
+@@ -906,6 +1157,7 @@ impl SimpleJobExecutor {
+         Arc::clone(&self.stop)
+     }
+
++    #[inline(never)]
+     pub(crate) fn is_empty(&self) -> bool {
+         self.promise_jobs.borrow().is_empty()
+             && self.async_jobs.borrow().is_empty()
+@@ -917,133 +1169,78 @@ impl SimpleJobExecutor {
+ impl JobExecutor for SimpleJobExecutor {
+     fn enqueue_job(self: Rc<Self>, job: Job, context: &mut Context) {
+         match job {
+-            Job::PromiseJob(p) => self.promise_jobs.borrow_mut().push_back(p),
+-            Job::AsyncJob(a) => self.async_jobs.borrow_mut().push_back(a),
++            Job::PromiseJob(p) => self.enqueue_promise_job(p),
++            Job::AsyncJob(a) => self.enqueue_async_job(a),
+             Job::TimeoutJob(t) => {
+                 let now = context.clock().now();
+-                self.clock_jobs
+-                    .borrow_mut()
+-                    .entry(now + t.timeout())
+-                    .or_default()
+-                    .push(ClockJob::Timeout(t));
++                let when = now + t.timeout();
++                self.enqueue_clock_job(when, ClockJob::Timeout(t));
+             }
+             Job::IntervalJob(i) => {
+                 let now = context.clock().now();
+-                self.clock_jobs
+-                    .borrow_mut()
+-                    .entry(now + i.interval())
+-                    .or_default()
+-                    .push(ClockJob::Interval(i));
++                let when = now + i.interval();
++                self.enqueue_clock_job(when, ClockJob::Interval(i));
+             }
+-            Job::GenericJob(g) => self.generic_jobs.borrow_mut().push_back(g),
++            Job::GenericJob(g) => self.enqueue_generic_job(g),
+             Job::FinalizationRegistryCleanupJob(fr) => {
+-                self.finalization_registry_jobs.borrow_mut().push_back(fr);
++                self.enqueue_finalization_registry_job(fr);
+             }
+         }
+     }
+
+     fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
+-        future::block_on(self.run_jobs_async(&RefCell::new(context)))
++        let context = RefCell::new(context);
++        let future: Pin<Box<dyn Future<Output = JsResult<()>> + '_>> =
++            Box::pin(self.run_jobs_async(&context));
++        block_on_executor(future)
+     }
+
+     async fn run_jobs_async(self: Rc<Self>, context: &RefCell<&mut Context>) -> JsResult<()>
+     where
+         Self: Sized,
+     {
+-        let mut group = FutureGroup::new();
+-        let mut fr_group = FutureGroup::new();
+-        loop {
+-            if self.stop.load(Ordering::Relaxed) {
+-                self.stop.store(false, Ordering::Relaxed);
+-                self.clear();
+-                return Ok(());
+-            }
+-
+-            for job in mem::take(&mut *self.async_jobs.borrow_mut()) {
+-                group.insert(job.call(context));
+-            }
+-
+-            for job in mem::take(&mut *self.finalization_registry_jobs.borrow_mut()) {
+-                fr_group.insert(job.call(context));
++        let mut groups = AsyncJobGroups {
++            async_jobs: Some(new_async_job_group()),
++            finalization_jobs: Some(new_async_job_group()),
++        };
++        let result = loop {
++            match self.prepare_run_iteration(context, &mut groups) {
++                Ok(RunStep::Stop) => break Ok(()),
++                Ok(RunStep::Continue) => {}
++                Err(err) => break Err(err),
+             }
+
+-            // Dispatch all past-due timeout jobs before the termination check.
++            if self.is_empty()
++                && groups
++                    .async_jobs
++                    .as_deref()
++                    .is_none_or(FutureGroup::is_empty)
+             {
+-                let now = context.borrow().clock().now();
+-                let jobs_to_run = {
+-                    let mut timeout_jobs = self.clock_jobs.borrow_mut();
+-                    let mut jobs_to_keep = timeout_jobs.split_off(&now);
+-                    jobs_to_keep.retain(|_, jobs| {
+-                        jobs.retain(|job| !job.cancelled());
+-                        !jobs.is_empty()
+-                    });
+-                    mem::replace(&mut *timeout_jobs, jobs_to_keep)
+-                };
+-
+-                for jobs in jobs_to_run.into_values() {
+-                    for job in jobs {
+-                        if !job.cancelled() {
+-                            match job {
+-                                ClockJob::Timeout(job) => {
+-                                    if let Err(err) = job.call(&mut context.borrow_mut()) {
+-                                        self.clear();
+-                                        return Err(err);
+-                                    }
+-                                }
+-                                ClockJob::Interval(job) => {
+-                                    let context = &mut context.borrow_mut();
+-                                    let now = context.clock().now();
+-                                    if let Err(err) = job.call(context) {
+-                                        self.clear();
+-                                        return Err(err);
+-                                    }
+-                                    self.clock_jobs
+-                                        .borrow_mut()
+-                                        .entry(now + job.interval())
+-                                        .or_default()
+-                                        .push(ClockJob::Interval(job));
+-                                }
+-                            }
+-                        }
++                if let Some(fr_group) = groups.finalization_jobs.as_deref_mut() {
++                    if let Err(err) = poll_once_group(fr_group).await {
++                        break Err(err);
+                     }
+                 }
+-            }
+-
+-            if self.is_empty() && group.is_empty() {
+-                match future::poll_once(fr_group.next()).await.flatten() {
+-                    Some(Err(err)) => {
+-                        self.clear();
+-                        return Err(err);
+-                    }
+-                    _ if !self.is_empty() => {}
+-                    _ => break,
++                if self.is_empty() {
++                    break Ok(());
+                 }
+             }
+
+-            if let Some(Err(err)) = future::poll_once(group.next()).await.flatten() {
+-                self.clear();
+-                return Err(err);
+-            }
+-
+-            let jobs = mem::take(&mut *self.promise_jobs.borrow_mut());
+-            for job in jobs {
+-                if let Err(err) = job.call(&mut context.borrow_mut()) {
+-                    self.clear();
+-                    return Err(err);
++            if let Some(group) = groups.async_jobs.as_deref_mut() {
++                if let Err(err) = poll_once_group(group).await {
++                    break Err(err);
+                 }
+             }
+
+-            let jobs = mem::take(&mut *self.generic_jobs.borrow_mut());
+-            for job in jobs {
+-                if let Err(err) = job.call(&mut context.borrow_mut()) {
+-                    self.clear();
+-                    return Err(err);
+-                }
++            if let Err(err) = self.finish_run_iteration(context) {
++                break Err(err);
+             }
+-            context.borrow_mut().clear_kept_objects();
+             future::yield_now().await;
+-        }
++        };
+
+-        Ok(())
++        if result.is_err() {
++            self.clear();
++        }
++        result.map_err(|err| *err)
+     }
+ }
+diff --git a/src/object/builtins/jspromise.rs b/src/object/builtins/jspromise.rs
+index a2ed167..20b3821 100644
+--- a/src/object/builtins/jspromise.rs
++++ b/src/object/builtins/jspromise.rs
+@@ -1260,7 +1260,7 @@ impl JsPromise {
+                         .js_expect("should have a call frame")?;
+                     let fp = frame.fp;
+                     let rp = frame.rp;
+-                    context.vm.push_frame(frame);
++                    context.vm.push_pushed_frame(frame);
+                     context.vm.frame_mut().fp = fp;
+                     context.vm.frame_mut().rp = rp;
+
+@@ -1326,7 +1326,7 @@ impl JsPromise {
+                         .js_expect("should have a call frame")?;
+                     let fp = frame.fp;
+                     let rp = frame.rp;
+-                    context.vm.push_frame(frame);
++                    context.vm.push_pushed_frame(frame);
+                     context.vm.frame_mut().fp = fp;
+                     context.vm.frame_mut().rp = rp;
+
+diff --git a/src/vm/opcode/await/mod.rs b/src/vm/opcode/await/mod.rs
+index 69d9252..bc1adb9 100644
+--- a/src/vm/opcode/await/mod.rs
++++ b/src/vm/opcode/await/mod.rs
+@@ -1,6 +1,6 @@
+ use super::RegisterOperand;
+ use crate::{
+-    Context, JsArgs, JsExpect, JsResult, JsValue,
++    Context, JsArgs, JsError, JsExpect, JsObject, JsResult, JsValue,
+     builtins::{
+         Promise, async_generator::AsyncGenerator, generator::GeneratorContext,
+         promise::PromiseCapability,
+@@ -8,12 +8,160 @@ use crate::{
+     error::PanicError,
+     js_string,
+     native_function::NativeFunction,
+-    object::FunctionObjectBuilder,
++    object::{FunctionObjectBuilder, JsFunction},
+     vm::{CompletionRecord, GeneratorResumeKind, opcode::Operation},
+ };
+ use boa_gc::Gc;
+ use std::{cell::Cell, ops::ControlFlow};
+
++#[cold]
++#[inline(never)]
++fn await_error(context: &mut Context, err: JsError) -> ControlFlow<CompletionRecord> {
++    context.handle_error(err)
++}
++
++#[inline(never)]
++fn resolve_await_promise(value: JsValue, context: &mut Context) -> JsResult<JsObject<Promise>> {
++    // 2. Let promise be ? PromiseResolve(%Promise%, value).
++    let promise = Promise::promise_resolve(
++        &context.intrinsics().constructors().promise().constructor(),
++        value,
++        context,
++    )?;
++    promise.downcast::<Promise>().map_err(|_| {
++        PanicError::new("%Promise% constructor must return a `Promise` object").into()
++    })
++}
++
++#[inline(never)]
++fn new_await_captures(context: &mut Context) -> Gc<Cell<Option<Box<GeneratorContext>>>> {
++    let r#gen = GeneratorContext::from_current(context, None);
++    Gc::new(Cell::new(Some(Box::new(r#gen))))
++}
++
++/// Resumes a captured generator, dropping its completion record out of the caller's frame.
++#[inline(never)]
++fn resume_generator_capture(
++    r#gen: &mut GeneratorContext,
++    value: JsValue,
++    resume_kind: GeneratorResumeKind,
++    context: &mut Context,
++) {
++    drop(r#gen.resume(Some(value), resume_kind, context));
++}
++
++/// Stores a resumed async generator's context, moving the boxed context into its object slot.
++#[inline(never)]
++fn store_async_generator_context(
++    async_generator: &JsObject,
++    r#gen: Box<GeneratorContext>,
++) -> JsResult<()> {
++    async_generator
++        .downcast_mut::<AsyncGenerator>()
++        .js_expect("must be async generator")?
++        .context = Some(*r#gen);
++    Ok(())
++}
++
++#[inline(never)]
++fn resume_await_generator(
++    captures: &Gc<Cell<Option<Box<GeneratorContext>>>>,
++    value: JsValue,
++    resume_kind: GeneratorResumeKind,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    // a. Let prevContext be the running execution context.
++    // b. Suspend prevContext.
++    // c. Push asyncContext onto the execution context stack; asyncContext is now the running execution context.
++    // d. Resume the suspended evaluation of asyncContext using the completion as the result of the operation that suspended it.
++    let mut r#gen = match captures.take() {
++        Some(r#gen) => r#gen,
++        None => return Err(PanicError::new("should only run once").into()),
++    };
++
++    // NOTE: We need to get the object before resuming, since it could clear the stack.
++    let async_generator = r#gen.async_generator_object()?;
++
++    resume_generator_capture(&mut r#gen, value, resume_kind, context);
++
++    if let Some(async_generator) = async_generator {
++        store_async_generator_context(&async_generator, r#gen)?;
++    }
++
++    // e. Assert: When we reach this step, asyncContext has already been removed from the execution context stack and prevContext is the currently running execution context.
++    // f. Return undefined.
++    Ok(JsValue::undefined())
++}
++
++#[inline(never)]
++fn await_on_fulfilled(
++    captures: Gc<Cell<Option<Box<GeneratorContext>>>>,
++    context: &mut Context,
++) -> JsFunction {
++    // 3. Let fulfilledClosure be a new Abstract Closure with parameters (value) that captures asyncContext and performs the following steps when called:
++    // 4. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).
++    FunctionObjectBuilder::new(
++        context.realm(),
++        NativeFunction::from_copy_closure_with_captures(
++            |_this, args, captures, context| {
++                resume_await_generator(
++                    captures,
++                    args.get_or_undefined(0).clone(),
++                    GeneratorResumeKind::Normal,
++                    context,
++                )
++            },
++            captures,
++        ),
++    )
++    .name(js_string!())
++    .length(1)
++    .build()
++}
++
++#[inline(never)]
++fn await_on_rejected(
++    captures: Gc<Cell<Option<Box<GeneratorContext>>>>,
++    context: &mut Context,
++) -> JsFunction {
++    // 5. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures asyncContext and performs the following steps when called:
++    // 6. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
++    FunctionObjectBuilder::new(
++        context.realm(),
++        NativeFunction::from_copy_closure_with_captures(
++            |_this, args, captures, context| {
++                resume_await_generator(
++                    captures,
++                    args.get_or_undefined(0).clone(),
++                    GeneratorResumeKind::Throw,
++                    context,
++                )
++            },
++            captures,
++        ),
++    )
++    .name(js_string!())
++    .length(1)
++    .build()
++}
++
++#[inline(never)]
++fn perform_await_then(
++    promise: &JsObject<Promise>,
++    on_fulfilled: JsFunction,
++    on_rejected: JsFunction,
++    context: &mut Context,
++) {
++    // 7. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
++    Promise::perform_promise_then(
++        promise,
++        Some(on_fulfilled),
++        Some(on_rejected),
++        None,
++        context,
++    );
++}
++
+ /// `Await` implements the Opcode Operation for `Opcode::Await`
+ ///
+ /// Operation:
+@@ -22,29 +170,17 @@ use std::{cell::Cell, ops::ControlFlow};
+ pub(crate) struct Await;
+
+ impl Await {
+-    #[inline(always)]
++    #[inline(never)]
+     pub(super) fn operation(
+         value: RegisterOperand,
+         context: &mut Context,
+     ) -> ControlFlow<CompletionRecord> {
+-        let value = context.vm.get_register(value.into());
++        let value = context.vm.get_register(value.into()).clone();
+
+         // 2. Let promise be ? PromiseResolve(%Promise%, value).
+-        let promise = match Promise::promise_resolve(
+-            &context.intrinsics().constructors().promise().constructor(),
+-            value.clone(),
+-            context,
+-        ) {
+-            Ok(promise) => match promise.downcast::<Promise>().ok() {
+-                Some(v) => v,
+-                None => {
+-                    return context.handle_error(
+-                        PanicError::new("%Promise% constructor must return a `Promise` object")
+-                            .into(),
+-                    );
+-                }
+-            },
+-            Err(err) => return context.handle_error(err),
++        let promise = match resolve_await_promise(value, context) {
++            Ok(promise) => promise,
++            Err(err) => return await_error(context, err),
+         };
+
+         let return_value = context
+@@ -54,96 +190,18 @@ impl Await {
+             .map(|cap| JsValue::from(cap.promise))
+             .unwrap_or_default();
+
+-        let r#gen = GeneratorContext::from_current(context, None);
+-
+-        let captures = Gc::new(Cell::new(Some(r#gen)));
++        let captures = new_await_captures(context);
+
+         // 3. Let fulfilledClosure be a new Abstract Closure with parameters (value) that captures asyncContext and performs the following steps when called:
+         // 4. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).
+-        let on_fulfilled = FunctionObjectBuilder::new(
+-            context.realm(),
+-            NativeFunction::from_copy_closure_with_captures(
+-                |_this, args, captures, context| {
+-                    // a. Let prevContext be the running execution context.
+-                    // b. Suspend prevContext.
+-                    // c. Push asyncContext onto the execution context stack; asyncContext is now the running execution context.
+-                    // d. Resume the suspended evaluation of asyncContext using NormalCompletion(value) as the result of the operation that suspended it.
+-                    let mut r#gen = captures.take().js_expect("should only run once")?;
+-
+-                    // NOTE: We need to get the object before resuming, since it could clear the stack.
+-                    let async_generator = r#gen.async_generator_object()?;
+-
+-                    r#gen.resume(
+-                        Some(args.get_or_undefined(0).clone()),
+-                        GeneratorResumeKind::Normal,
+-                        context,
+-                    );
+-
+-                    if let Some(async_generator) = async_generator {
+-                        async_generator
+-                            .downcast_mut::<AsyncGenerator>()
+-                            .js_expect("must be async generator")?
+-                            .context = Some(r#gen);
+-                    }
+-
+-                    // e. Assert: When we reach this step, asyncContext has already been removed from the execution context stack and prevContext is the currently running execution context.
+-                    // f. Return undefined.
+-                    Ok(JsValue::undefined())
+-                },
+-                captures.clone(),
+-            ),
+-        )
+-        .name(js_string!())
+-        .length(1)
+-        .build();
++        let on_fulfilled = await_on_fulfilled(captures.clone(), context);
+
+         // 5. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures asyncContext and performs the following steps when called:
+         // 6. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
+-        let on_rejected = FunctionObjectBuilder::new(
+-            context.realm(),
+-            NativeFunction::from_copy_closure_with_captures(
+-                |_this, args, captures, context| {
+-                    // a. Let prevContext be the running execution context.
+-                    // b. Suspend prevContext.
+-                    // c. Push asyncContext onto the execution context stack; asyncContext is now the running execution context.
+-                    // d. Resume the suspended evaluation of asyncContext using ThrowCompletion(reason) as the result of the operation that suspended it.
+-                    // e. Assert: When we reach this step, asyncContext has already been removed from the execution context stack and prevContext is the currently running execution context.
+-                    // f. Return undefined.
+-                    let mut r#gen = captures.take().js_expect("should only run once")?;
+-
+-                    // NOTE: We need to get the object before resuming, since it could clear the stack.
+-                    let async_generator = r#gen.async_generator_object()?;
+-
+-                    r#gen.resume(
+-                        Some(args.get_or_undefined(0).clone()),
+-                        GeneratorResumeKind::Throw,
+-                        context,
+-                    );
+-
+-                    if let Some(async_generator) = async_generator {
+-                        async_generator
+-                            .downcast_mut::<AsyncGenerator>()
+-                            .js_expect("must be async generator")?
+-                            .context = Some(r#gen);
+-                    }
+-
+-                    Ok(JsValue::undefined())
+-                },
+-                captures,
+-            ),
+-        )
+-        .name(js_string!())
+-        .length(1)
+-        .build();
++        let on_rejected = await_on_rejected(captures, context);
+
+         // 7. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
+-        Promise::perform_promise_then(
+-            &promise,
+-            Some(on_fulfilled),
+-            Some(on_rejected),
+-            None,
+-            context,
+-        );
++        perform_await_then(&promise, on_fulfilled, on_rejected, context);
+
+         context.vm.set_return_value(return_value);
+         context.handle_yield()
