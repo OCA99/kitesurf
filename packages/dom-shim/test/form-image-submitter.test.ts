@@ -159,6 +159,23 @@ class FakeDom {
   querySelectorAll(): number[] {
     return [];
   }
+  startupScan(): {
+    namedIds: string;
+    shadowTemplates: number[];
+    svgUses: number[];
+    preloadLinks: number[];
+    iframes: number[];
+    scripts: number[];
+  } {
+    return {
+      namedIds: "",
+      shadowTemplates: [],
+      svgUses: [],
+      preloadLinks: [],
+      iframes: [],
+      scripts: [],
+    };
+  }
   querySelectorAllInSubtree(): number[] {
     return [];
   }
