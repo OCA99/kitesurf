@@ -133,10 +133,29 @@ common --local_resources=cpu=2 --local_resources=memory=2800 --jobs=2
 ```
 
 Maintainers with a Cloudflare Access login can add `--config=bazelflare` to any
-Bazel command on Linux x86-64. It runs every action on bazelflare, the remote
-execution service CI builds on, and reads the cache main's CI writes. Log in
+Bazel command to build on the same Linux x86-64 executors as CI and read
+the cache main's CI writes. `bazel run` launches on the client. Log in
 once with `cloudflared access login https://bazelflare.kitesurf.workers.dev`.
 Everyone else builds locally, as above.
+
+### Testing the native toolchain
+
+Bazelflare uses Clang and lld from LLVM 22.1.8 with Chromium's Debian
+Bullseye sysroot by default. Local Linux x86-64 and arm64 builds can opt
+in with `--config=sysroot`. The first build downloads the LLVM release
+(about 2 GB on x86-64). Native Apple Silicon builds keep the selected Apple
+developer tools and macOS SDK. The wasm32 target still uses rust-lld.
+
+```bash
+bazel test --config=bazelflare //bazel/cc:sysroot_test //scripts/lint/rust-check:rust_check_test
+bazel test --config=sysroot //bazel/cc:sysroot_test //scripts/lint/rust-check:rust_check_test
+```
+
+The manual C++ test checks the headers used during compilation and runs
+the linked binary. The Rust test also exercises host build scripts.
+These checks don't cover the entire execution environment:
+the compiler binaries still need runtime libraries,
+and the wasm standard library has its own Cargo build.
 
 ## Checks
 
