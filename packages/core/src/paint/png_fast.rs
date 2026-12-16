@@ -319,7 +319,10 @@ fn adler_add_pixel_diff(s1: u32, s2: u32, diff: u32) -> (u32, u32) {
     let b1 = u32::from(bytes[1]);
     let b2 = u32::from(bytes[2]);
     let b3 = u32::from(bytes[3]);
-    (s1 + b0 + b1 + b2 + b3, s2 + 4 * s1 + 4 * b0 + 3 * b1 + 2 * b2 + b3)
+    (
+        s1 + b0 + b1 + b2 + b3,
+        s2 + 4 * s1 + 4 * b0 + 3 * b1 + 2 * b2 + b3,
+    )
 }
 
 /// Paeth row filter fused with Adler-32 checksum update in one pass.
