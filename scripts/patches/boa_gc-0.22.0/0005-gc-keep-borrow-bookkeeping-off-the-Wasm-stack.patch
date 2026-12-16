@@ -1,0 +1,388 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Tue, 15 Dec 2026 17:12:08 +0000
+Subject: [PATCH] gc: keep borrow bookkeeping off the Wasm stack
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Borrow guards run on ordinary property access. Isolate the exceptional paths without relaxing the checks for overlapping borrows.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/cell.rs | 250 ++++++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 204 insertions(+), 46 deletions(-)
+
+diff --git a/src/cell.rs b/src/cell.rs
+index a07ce4c..b22bd48 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -37,6 +37,28 @@ const UNUSED: usize = 0;
+ /// The base borrow flag init is rooted, and has no outstanding borrows.
+ const BORROWFLAG_INIT: BorrowFlag = BorrowFlag(UNUSED);
+
++/// Panics for a shared borrow while the flag is writing, or for a borrow count
++/// that would overflow into the writing state (unreachable in practice).
++///
++/// Out of line and `#[cold]` so the inlined borrow paths carry no formatting
++/// machinery. The message matches `BorrowError`'s display text.
++#[cold]
++#[inline(never)]
++#[track_caller]
++fn borrow_already_mutably_borrowed_or_overflow() -> ! {
++    panic!("GcCell<T> already mutably borrowed")
++}
++
++/// Panics for a mutable borrow of a cell that is already borrowed.
++///
++/// The message matches `BorrowMutError`'s display text.
++#[cold]
++#[inline(never)]
++#[track_caller]
++fn borrow_mut_already_borrowed() -> ! {
++    panic!("GcCell<T> already borrowed")
++}
++
+ impl BorrowFlag {
+     /// Check the current `BorrowState` of `BorrowFlag`.
+     const fn borrowed(self) -> BorrowState {
+@@ -47,11 +69,6 @@ impl BorrowFlag {
+         }
+     }
+
+-    /// Set the `BorrowFlag`'s state to writing.
+-    const fn set_writing(self) -> Self {
+-        Self(self.0 | WRITING)
+-    }
+-
+     /// Increments the counter for a new borrow.
+     ///
+     /// # Panic
+@@ -59,24 +76,14 @@ impl BorrowFlag {
+     ///  - This method will panic after incrementing if the borrow count overflows.
+     #[inline]
+     fn add_reading(self) -> Self {
+-        assert_ne!(self.borrowed(), BorrowState::Writing);
+-        let flags = Self(self.0 + 1);
+-
+-        // This will fail if the borrow count overflows, which shouldn't happen,
+-        // but let's be safe
+-        {
+-            assert_eq!(flags.borrowed(), BorrowState::Reading);
++        // `WRITING` is `!0`, and a count of `!0 - 1` would overflow into it, so
++        // exactly those two counts are rejected. Adding two and testing for
++        // `<= 1` catches both with one add and one compare, instead of
++        // computing the successor and then testing the successor's successor.
++        if self.0.wrapping_add(2) <= 1 {
++            borrow_already_mutably_borrowed_or_overflow();
+         }
+-        flags
+-    }
+-
+-    /// Decrements the counter to remove a borrow.
+-    ///
+-    /// # Panic
+-    ///  - This method will panic if the current `BorrowState` is not reading.
+-    fn sub_reading(self) -> Self {
+-        assert_eq!(self.borrowed(), BorrowState::Reading);
+-        Self(self.0 - 1)
++        Self(self.0.wrapping_add(1))
+     }
+ }
+
+@@ -121,10 +128,19 @@ impl<T: ?Sized> GcRefCell<T> {
+     /// # Panics
+     ///
+     /// Panics if the value is currently mutably borrowed.
++    #[inline]
+     pub fn borrow(&self) -> GcRef<'_, T> {
+-        match self.try_borrow() {
+-            Ok(value) => value,
+-            Err(e) => panic!("{}", e),
++        let next = self.borrow.get().add_reading();
++        self.borrow.set(next);
++
++        // SAFETY: calling value on a rooted value may cause Undefined Behavior
++        unsafe {
++            GcRef {
++                borrow: BorrowGcRef {
++                    borrow: &self.borrow,
++                },
++                value: NonNull::new_unchecked(self.cell.get()),
++            }
+         }
+     }
+
+@@ -136,11 +152,24 @@ impl<T: ?Sized> GcRefCell<T> {
+     /// # Panics
+     ///
+     /// Panics if the value is currently borrowed.
++    #[inline]
+     #[track_caller]
+     pub fn borrow_mut(&self) -> GcRefMut<'_, T> {
+-        match self.try_borrow_mut() {
+-            Ok(value) => value,
+-            Err(e) => panic!("{}", e),
++        if self.borrow.get().0 != UNUSED {
++            borrow_mut_already_borrowed();
++        }
++        self.borrow.set(BorrowFlag(WRITING));
++
++        // SAFETY: This is safe as the value is rooted if it was not previously rooted,
++        // so it cannot be dropped.
++        unsafe {
++            GcRefMut {
++                borrow: BorrowGcRefMut {
++                    borrow: &self.borrow,
++                },
++                value: NonNull::new_unchecked(self.cell.get()),
++                marker: PhantomData,
++            }
+         }
+     }
+
+@@ -155,11 +184,15 @@ impl<T: ?Sized> GcRefCell<T> {
+     /// # Errors
+     ///
+     /// Returns an `Err` if the value is currently mutably borrowed.
++    #[inline]
+     pub fn try_borrow(&self) -> Result<GcRef<'_, T>, BorrowError> {
+-        if self.borrow.get().borrowed() == BorrowState::Writing {
++        let flags = self.borrow.get();
++        if flags.0 == WRITING {
+             return Err(BorrowError);
+         }
+-        self.borrow.set(self.borrow.get().add_reading());
++        // `add_reading` still rejects the count that would overflow into
++        // `WRITING`, so the shared borrow cannot alias a mutable one.
++        self.borrow.set(flags.add_reading());
+
+         // SAFETY: calling value on a rooted value may cause Undefined Behavior
+         unsafe {
+@@ -182,11 +215,15 @@ impl<T: ?Sized> GcRefCell<T> {
+     /// # Errors
+     ///
+     /// Returns an `Err` if the value is currently borrowed.
++    #[inline]
+     pub fn try_borrow_mut(&self) -> Result<GcRefMut<'_, T>, BorrowMutError> {
+-        if self.borrow.get().borrowed() != BorrowState::Unused {
++        let flags = self.borrow.get();
++        // `Unused` is the only state that is zero, so one compare replaces the
++        // three-way `BorrowState` classification.
++        if flags.0 != UNUSED {
+             return Err(BorrowMutError);
+         }
+-        self.borrow.set(self.borrow.get().set_writing());
++        self.borrow.set(BorrowFlag(WRITING));
+
+         // SAFETY: This is safe as the value is rooted if it was not previously rooted,
+         // so it cannot be dropped.
+@@ -229,29 +266,35 @@ impl<T: Trace + ?Sized> Finalize for GcRefCell<T> {}
+ // Implementing a Trace while the cell is being written to or incorrectly implementing Trace
+ // on GcCell's value may cause Undefined Behavior
+ unsafe impl<T: Trace + ?Sized> Trace for GcRefCell<T> {
++    #[inline]
+     unsafe fn trace(&self, tracer: &mut Tracer) {
+-        match self.borrow.get().borrowed() {
+-            BorrowState::Writing => (),
+-            // SAFETY: Please see GcCell's Trace impl Safety note.
+-            _ => unsafe { (*self.cell.get()).trace(tracer) },
++        // Only `WRITING` blocks tracing, so a direct compare against the
++        // writing flag avoids classifying the state into a three-way enum on
++        // the trace path of every GC cell.
++        if self.borrow.get().0 == WRITING {
++            return;
+         }
++        // SAFETY: Please see GcCell's Trace impl Safety note.
++        unsafe { (*self.cell.get()).trace(tracer) }
+     }
+
++    #[inline]
+     unsafe fn trace_non_roots(&self) {
+-        match self.borrow.get().borrowed() {
+-            BorrowState::Writing => (),
+-            // SAFETY: Please see GcCell's Trace impl Safety note.
+-            _ => unsafe { (*self.cell.get()).trace_non_roots() },
++        if self.borrow.get().0 == WRITING {
++            return;
+         }
++        // SAFETY: Please see GcCell's Trace impl Safety note.
++        unsafe { (*self.cell.get()).trace_non_roots() }
+     }
+
++    #[inline]
+     fn run_finalizer(&self) {
+         Finalize::finalize(self);
+-        match self.borrow.get().borrowed() {
+-            BorrowState::Writing => (),
+-            // SAFETY: Please see GcCell's Trace impl Safety note.
+-            _ => unsafe { (*self.cell.get()).run_finalizer() },
++        if self.borrow.get().0 == WRITING {
++            return;
+         }
++        // SAFETY: Please see GcCell's Trace impl Safety note.
++        unsafe { (*self.cell.get()).run_finalizer() }
+     }
+ }
+
+@@ -260,9 +303,11 @@ struct BorrowGcRef<'a> {
+ }
+
+ impl Drop for BorrowGcRef<'_> {
++    #[inline]
+     fn drop(&mut self) {
+-        debug_assert_eq!(self.borrow.get().borrowed(), BorrowState::Reading);
+-        self.borrow.set(self.borrow.get().sub_reading());
++        let flags = self.borrow.get();
++        debug_assert_eq!(flags.borrowed(), BorrowState::Reading);
++        self.borrow.set(BorrowFlag(flags.0 - 1));
+     }
+ }
+
+@@ -388,7 +433,9 @@ impl<'a, T: ?Sized> GcRef<'a, T> {
+ impl<T: ?Sized> Deref for GcRef<'_, T> {
+     type Target = T;
+
++    #[inline]
+     fn deref(&self) -> &T {
++        // SAFETY: the value is accessible as long as we hold our borrow.
+         unsafe { self.value.as_ref() }
+     }
+ }
+@@ -410,6 +457,7 @@ struct BorrowGcRefMut<'a> {
+ }
+
+ impl Drop for BorrowGcRefMut<'_> {
++    #[inline]
+     fn drop(&mut self) {
+         debug_assert_eq!(self.borrow.get().borrowed(), BorrowState::Writing);
+         self.borrow.set(BorrowFlag(UNUSED));
+@@ -493,6 +541,7 @@ impl<'a, T: ?Sized> GcRefMut<'a, T> {
+ impl<T: ?Sized> Deref for GcRefMut<'_, T> {
+     type Target = T;
+
++    #[inline]
+     fn deref(&self) -> &T {
+         // SAFETY: the value is accessible as long as we hold our borrow.
+         unsafe { self.value.as_ref() }
+@@ -500,6 +549,7 @@ impl<T: ?Sized> Deref for GcRefMut<'_, T> {
+ }
+
+ impl<T: ?Sized> DerefMut for GcRefMut<'_, T> {
++    #[inline]
+     fn deref_mut(&mut self) -> &mut T {
+         // SAFETY: the value is accessible as long as we hold our borrow.
+         unsafe { self.value.as_mut() }
+@@ -593,3 +643,111 @@ impl<T: ?Sized + Debug> Debug for GcRefCell<T> {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{BorrowFlag, BorrowState, GcRefCell, UNUSED, WRITING};
++
++    #[test]
++    fn shared_borrow_release_restores_unused() {
++        let cell = GcRefCell::new(1_u32);
++        {
++            let borrow = cell.borrow();
++            assert_eq!(*borrow, 1);
++            assert_eq!(cell.borrow.get().0, 1);
++        }
++        assert_eq!(cell.borrow.get().0, UNUSED);
++    }
++
++    #[test]
++    fn nested_shared_borrows_release_back_to_unused() {
++        let cell = GcRefCell::new(1_u32);
++        {
++            let first = cell.borrow();
++            let second = cell.borrow();
++            assert_eq!(*first + *second, 2);
++            assert_eq!(cell.borrow.get().0, 2);
++        }
++        assert_eq!(cell.borrow.get().borrowed(), BorrowState::Unused);
++
++        *cell.borrow_mut() = 7;
++        assert_eq!(*cell.borrow(), 7);
++    }
++
++    #[test]
++    #[should_panic(expected = "GcCell<T> already mutably borrowed")]
++    fn borrow_panics_while_mutably_borrowed() {
++        let cell = GcRefCell::new(1_u32);
++        let _writing = cell.borrow_mut();
++        drop(cell.borrow());
++    }
++
++    #[test]
++    #[should_panic(expected = "GcCell<T> already borrowed")]
++    fn borrow_mut_panics_while_borrowed() {
++        let cell = GcRefCell::new(1_u32);
++        let _reading = cell.borrow();
++        drop(cell.borrow_mut());
++    }
++
++    #[test]
++    fn add_reading_accepts_the_last_valid_count() {
++        assert_eq!(WRITING, usize::MAX);
++
++        let flag = BorrowFlag(usize::MAX - 2).add_reading();
++        assert_eq!(flag.0, usize::MAX - 1);
++        assert_eq!(flag.borrowed(), BorrowState::Reading);
++    }
++
++    #[test]
++    #[should_panic]
++    fn add_reading_panics_on_writing() {
++        let _ = BorrowFlag(usize::MAX).add_reading();
++    }
++
++    #[test]
++    #[should_panic]
++    fn add_reading_panics_on_overflow() {
++        let _ = BorrowFlag(usize::MAX - 1).add_reading();
++    }
++
++    #[test]
++    fn try_borrow_returns_err_while_mutably_borrowed() {
++        let cell = GcRefCell::new(1_u32);
++        let _writing = cell.borrow_mut();
++        assert!(cell.try_borrow().is_err());
++        assert_eq!(cell.borrow.get().0, WRITING);
++    }
++
++    #[test]
++    fn try_borrow_mut_returns_err_while_borrowed() {
++        let cell = GcRefCell::new(1_u32);
++        let _reading = cell.borrow();
++        assert!(cell.try_borrow_mut().is_err());
++        assert_eq!(cell.borrow.get().0, 1);
++    }
++
++    #[test]
++    fn try_borrow_allows_nested_shared_borrows() {
++        let cell = GcRefCell::new(1_u32);
++        {
++            let first = cell.try_borrow().unwrap();
++            let second = cell.try_borrow().unwrap();
++            assert_eq!(*first + *second, 2);
++            assert_eq!(cell.borrow.get().0, 2);
++        }
++        assert_eq!(cell.borrow.get().0, UNUSED);
++    }
++
++    #[test]
++    fn try_borrow_mut_succeeds_when_unused() {
++        let cell = GcRefCell::new(1_u32);
++        {
++            let mut writing = cell.try_borrow_mut().unwrap();
++            *writing = 2;
++            assert_eq!(cell.borrow.get().0, WRITING);
++        }
++        assert_eq!(cell.borrow.get().0, UNUSED);
++        assert_eq!(*cell.borrow(), 2);
++    }
++}
