@@ -19,6 +19,7 @@ const JPEG_444_MCU_EDGE_PIXELS: u32 = 8;
 const JPEG_MARKER_BYTES: usize = 2;
 const RGBA_BYTES_PER_PIXEL: usize = 4;
 const RGBA_SCAN_BLOCK_BYTES: usize = 64;
+const _: () = assert!(RGBA_SCAN_BLOCK_BYTES == 64);
 
 #[derive(Copy, Clone)]
 pub(crate) enum ImageFormat {
