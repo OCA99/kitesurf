@@ -1,60 +1,26 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: bpereira <bpereira@cloudflare.com>
 Date: Tue, 29 Sep 2026 11:07:30 +0100
-Subject: [PATCH] Encode RGBA images with wasm SIMD128
+Subject: [PATCH] Optimize RGBA JPEG encoding with wasm SIMD128
 
-On wasm32 with simd128, RGBA input takes a vectorized path:
-
-- color conversion runs four pixels per i32 lane;
-- each 8x8 block stays in registers from sampling through the islow
-  DCT and quantization, then lands in zigzag order via byte shuffles
-  (a new `Operations::encode_block` hook, whose default keeps the
-  get_block + fdct + quantize_block sequence);
-- rows the encoder only reads luma from (4:2:0 chroma skips every other
-  row) skip chroma conversion via a hidden, defaulted
-  `ImageBuffer::fill_buffers_first_only`;
-- horizontally subsampled chroma reads only the even columns of a row,
-  so rows that feed chroma convert Cb/Cr for the even pixels of each
-  16-pixel chunk and copy each value into the odd pixel after it,
-  through a hidden, defaulted `ImageBuffer::fill_buffers_even_others`.
-  The scalar remainder still converts every pixel, so the last column
-  keeps its own chroma whenever the width needs padding;
-- a block whose 64 samples are all equal has an islow DCT of exactly
-  64*v at DC and zero elsewhere, so only its DC is quantized. Page
-  frames are mostly such blocks (backgrounds, chroma under gray text).
-
-The Huffman AC writer walks only the nonzero coefficients of a bitmask
-(SIMD on wasm, a scalar fold elsewhere); the gap between set bits is
-the zero run. Its bit accumulator is a u64 on every target, so 32-bit
-targets (wasm32) flush 8 bytes at a time.
-
-The interleaved loop no longer zeroes a coefficient block per block
-(encode_block overwrites all of it), and sample_rows no longer goes
-through an array::from_fn closure that did not inline.
-
-Every stage uses the scalar integer formulas, so output is
-byte-identical to the scalar encoder (checked at q30-q100 on text,
-dashboard and synthetic frames). wasm32 simd128 under V8, 1280x720
-page frames at q80: the flat-block skip alone took encoding from 2.7
-to 2.1 ms (text) and from 2.25 to 1.55 ms (dashboard).
 ---
- src/encoder.rs      |  94 ++++++---
- src/image_buffer.rs |  19 ++
- src/lib.rs          |  10 +-
- src/quantization.rs |   8 +
- src/wasm_simd.rs    | 492 ++++++++++++++++++++++++++++++++++++++++++++
- src/writer.rs       |  61 ++++--
- 6 files changed, 641 insertions(+), 43 deletions(-)
- create mode 100644 src/wasm_simd.rs
+ src/encoder.rs      |  644 +++++++++++++++++++++++++++++++++-----
+ src/huffman.rs      |  123 +++++--
+ src/image_buffer.rs |   21 +
+ src/lib.rs          |   10 +
+ src/quantization.rs |    8 
+ src/wasm_simd.rs    |  869 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/writer.rs       |  338 +++++++++++++++++---
+ 7 files changed, 1847 insertions(+), 166 deletions(-)
 
 diff --git a/src/encoder.rs b/src/encoder.rs
-index 778fe69..a5d739a 100644
+index 778fe69..27b3273 100644
 --- a/src/encoder.rs
 +++ b/src/encoder.rs
 @@ -469,6 +469,15 @@ impl<W: JfifWrite> Encoder<W> {
              }
          }
-
+ 
 +        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 +        if color_type == ColorType::Rgba {
 +            use crate::wasm_simd::*;
@@ -77,73 +43,112 @@ index 778fe69..a5d739a 100644
 +        #[allow(unreachable_code)]
          self.encode_image_internal::<_, DefaultOperations>(image)
      }
-
-@@ -702,20 +715,50 @@ impl<W: JfifWrite> Encoder<W> {
-
+ 
+@@ -702,85 +715,103 @@ impl<W: JfifWrite> Encoder<W> {
+ 
          let mut prev_dc = [0i16; 4];
-
+ 
 +        // Subsampled components skip buffer rows (4:2:0 chroma reads every
 +        // other row); rows no later component reads need only component 0.
-+        let first_only: Vec<bool> = (0..8 * max_v_sampling)
-+            .map(|y| {
-+                !self.components.iter().skip(1).any(|c| {
-+                    let factor = usize::from(c.vertical_sampling_factor);
-+                    let stride = max_v_sampling / factor;
-+                    (0..factor).any(|v_offset| {
-+                        y.checked_sub(v_offset * 8)
-+                            .is_some_and(|dy| dy % stride == 0 && dy / stride < 8)
-+                    })
++        let mcu_h = 8 * max_v_sampling;
++        let mut first_only = [false; 16];
++        debug_assert!(mcu_h <= first_only.len());
++        for (y, slot) in first_only[..mcu_h].iter_mut().enumerate() {
++            *slot = !self.components.iter().skip(1).any(|c| {
++                let factor = usize::from(c.vertical_sampling_factor);
++                let stride = max_v_sampling / factor;
++                (0..factor).any(|v_offset| {
++                    y.checked_sub(v_offset * 8)
++                        .is_some_and(|dy| dy % stride == 0 && dy / stride < 8)
 +                })
-+            })
-+            .collect();
++            });
++        }
 +
 +        // Horizontally subsampled components (4:2:0 and 4:2:2 chroma) read
-+        // even columns only.
-+        let even_others = self.components.iter().skip(1).all(|c| {
-+            (max_h_sampling / usize::from(c.horizontal_sampling_factor)) % 2 == 0
-+        }) && self.components.len() > 1;
++        // even columns only. Only the slice path reads this.
++        let even_others = self
++            .components
++            .iter()
++            .skip(1)
++            .all(|c| (max_h_sampling / usize::from(c.horizontal_sampling_factor)) % 2 == 0);
 +
          let restart_interval = self.restart_interval.unwrap_or(0);
          let mut restarts = 0;
          let mut restarts_to_go = restart_interval;
-
-+        // encode_block writes all 64 coefficients, so one block is reused.
-+        let mut q_block = [0i16; 64];
-+
-         for block_y in 0..num_rows {
-             for r in &mut row {
-                 r.clear();
-             }
-
+ 
+-        for block_y in 0..num_rows {
+-            for r in &mut row {
+-                r.clear();
+-            }
+-
 -            for y in 0..(8 * max_v_sampling) {
 -                let y = y + block_y * 8 * max_v_sampling;
-+            for (buffer_y, &first_only) in first_only.iter().enumerate() {
-+                let y = buffer_y + block_y * 8 * max_v_sampling;
-                 let y = (y.min(height as usize - 1)) as u16;
-
+-                let y = (y.min(height as usize - 1)) as u16;
++        // encode_block writes all 64 coefficients, so one block is reused.
++        let mut q_block = [0i16; 64];
+ 
 -                image.fill_buffers(y, &mut row);
-+                if first_only {
-+                    image.fill_buffers_first_only(y, &mut row);
-+                } else if even_others {
-+                    image.fill_buffers_even_others(y, &mut row);
-+                } else {
-+                    image.fill_buffers(y, &mut row);
++        let use_slices = I::SUPPORTS_SLICE_FILL && self.components.len() == 3;
++        if use_slices {
++            row[0].resize(buffer_size, 0);
++            row[1].resize(buffer_size, 0);
++            row[2].resize(buffer_size, 0);
++        }
+ 
+-                for _ in usize::from(width)..buffer_width {
+-                    for channel in &mut row {
+-                        if !channel.is_empty() {
+-                            channel.push(channel[channel.len() - 1]);
+-                        }
+-                    }
++        for block_y in 0..num_rows {
++            if use_slices {
++                let [r0, r1, r2, _] = &mut row;
++                for (buffer_y, &is_first_only) in first_only[..mcu_h].iter().enumerate() {
++                    let y = (buffer_y + block_y * mcu_h).min(height as usize - 1) as u16;
++                    let off = buffer_y * buffer_width;
++                    let end = off + buffer_width;
++                    image.fill_row_slices(
++                        y,
++                        !is_first_only,
++                        even_others,
++                        &mut r0[off..end],
++                        &mut r1[off..end],
++                        &mut r2[off..end],
++                    );
 +                }
-
-                 for _ in usize::from(width)..buffer_width {
-                     for channel in &mut row {
-@@ -741,23 +784,15 @@ impl<W: JfifWrite> Encoder<W> {
-                 for (i, component) in self.components.iter().enumerate() {
-                     for v_offset in 0..component.vertical_sampling_factor as usize {
-                         for h_offset in 0..component.horizontal_sampling_factor as usize {
++            } else {
++                for r in &mut row {
++                    r.clear();
+                 }
+-            }
+ 
+-            for block_x in 0..num_cols {
+-                if restart_interval > 0 && restarts_to_go == 0 {
+-                    self.writer.finalize_bit_buffer()?;
+-                    self.writer
+-                        .write_marker(Marker::RST((restarts % 8) as u8))?;
++                for buffer_y in 0..mcu_h {
++                    let y = buffer_y + block_y * mcu_h;
++                    let y = (y.min(height as usize - 1)) as u16;
+ 
+-                    prev_dc[0] = 0;
+-                    prev_dc[1] = 0;
+-                    prev_dc[2] = 0;
+-                    prev_dc[3] = 0;
+-                }
++                    image.fill_buffers(y, &mut row);
+ 
+-                for (i, component) in self.components.iter().enumerate() {
+-                    for v_offset in 0..component.vertical_sampling_factor as usize {
+-                        for h_offset in 0..component.horizontal_sampling_factor as usize {
 -                            let mut block = get_block(
-+                            OP::encode_block(
-                                 &row[i],
-                                 block_x * 8 * max_h_sampling + (h_offset * 8),
-                                 v_offset * 8,
-                                 max_h_sampling / component.horizontal_sampling_factor as usize,
-                                 max_v_sampling / component.vertical_sampling_factor as usize,
-                                 buffer_width,
+-                                &row[i],
+-                                block_x * 8 * max_h_sampling + (h_offset * 8),
+-                                v_offset * 8,
+-                                max_h_sampling / component.horizontal_sampling_factor as usize,
+-                                max_v_sampling / component.vertical_sampling_factor as usize,
+-                                buffer_width,
 -                            );
 -
 -                            OP::fdct(&mut block);
@@ -153,13 +158,81 @@ index 778fe69..a5d739a 100644
 -                            OP::quantize_block(
 -                                &block,
 -                                &mut q_block,
-                                 &q_tables[component.quantization_table as usize],
-+                                &mut q_block,
-                             );
-
-                             self.writer.write_block(
+-                                &q_tables[component.quantization_table as usize],
+-                            );
+-
+-                            self.writer.write_block(
+-                                &q_block,
+-                                prev_dc[i],
+-                                &self.huffman_tables[component.dc_huffman_table as usize].0,
+-                                &self.huffman_tables[component.ac_huffman_table as usize].1,
+-                            )?;
+-
+-                            prev_dc[i] = q_block[0];
++                    for _ in usize::from(width)..buffer_width {
++                        for channel in &mut row {
++                            if !channel.is_empty() {
++                                channel.push(channel[channel.len() - 1]);
++                            }
+                         }
+                     }
+                 }
+-
+-                if restart_interval > 0 {
+-                    if restarts_to_go == 0 {
+-                        restarts_to_go = restart_interval;
+-                        restarts += 1;
+-                        restarts &= 7;
+-                    }
+-                    restarts_to_go -= 1;
+-                }
+             }
++
++            let row_slices: [&[u8]; 4] = [
++                row[0].as_slice(),
++                row[1].as_slice(),
++                row[2].as_slice(),
++                row[3].as_slice(),
++            ];
++            encode_mcu_row_interleaved::<W, OP>(
++                &mut self.writer,
++                &self.components,
++                q_tables,
++                &self.huffman_tables,
++                row_slices,
++                num_cols,
++                buffer_width,
++                max_h_sampling,
++                max_v_sampling,
++                restart_interval,
++                &mut restarts,
++                &mut restarts_to_go,
++                &mut prev_dc,
++                &mut q_block,
++            )?;
+         }
+ 
+         self.writer.finalize_bit_buffer()?;
+@@ -789,6 +820,8 @@ impl<W: JfifWrite> Encoder<W> {
+     }
+ 
+     /// Encode components with one scan per component
++    #[cold]
++    #[inline(never)]
+     fn encode_image_sequential<I: ImageBuffer, OP: Operations>(
+         &mut self,
+         image: I,
+@@ -848,6 +881,8 @@ impl<W: JfifWrite> Encoder<W> {
+     /// Encode image in progressive mode
+     ///
+     /// This only support spectral selection for now
++    #[cold]
++    #[inline(never)]
+     fn encode_image_progressive<I: ImageBuffer, OP: Operations>(
+         &mut self,
+         image: I,
 @@ -1011,23 +1046,17 @@ impl<W: JfifWrite> Encoder<W> {
-
+ 
              for block_y in 0..rows {
                  for block_x in 0..cols {
 -                    let mut block = get_block(
@@ -184,9 +257,441 @@ index 778fe69..a5d739a 100644
                          &q_tables[component.quantization_table as usize],
 +                        &mut q_block,
                      );
-
+ 
                      blocks[i].push(q_block);
-@@ -1255,6 +1284,25 @@ pub(crate) trait Operations {
+@@ -1223,6 +1252,431 @@ fn get_block(
+     block
+ }
+ 
++/// Outlined `Drop`-free MCU row loop: keeps `Vec` drops and `Encoder` stack tables out of
++/// the hot loop so `-C panic=unwind` emits zero `try_table` catch pads per block.
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++fn encode_mcu_row_interleaved<W: JfifWrite, OP: Operations>(
++    writer: &mut JfifWriter<W>,
++    components: &[Component],
++    q_tables: &[QuantizationTable; 2],
++    huffman_tables: &[(HuffmanTable, HuffmanTable); 2],
++    rows: [&[u8]; 4],
++    num_cols: usize,
++    buffer_width: usize,
++    max_h_sampling: usize,
++    max_v_sampling: usize,
++    restart_interval: u16,
++    restarts: &mut usize,
++    restarts_to_go: &mut u16,
++    prev_dc: &mut [i16; 4],
++    q_block: &mut [i16; 64],
++) -> Result<(), EncodingError> {
++    let is_std_ycbcr = components.len() == 3
++        && components[0].quantization_table == 0
++        && components[0].dc_huffman_table == 0
++        && components[0].ac_huffman_table == 0
++        && components[1].quantization_table == 1
++        && components[1].dc_huffman_table == 1
++        && components[1].ac_huffman_table == 1
++        && components[2].quantization_table == 1
++        && components[2].dc_huffman_table == 1
++        && components[2].ac_huffman_table == 1;
++
++    // The per-component factors imply the maxima, so only they are checked.
++    let is_420 = is_std_ycbcr
++        && components[0].horizontal_sampling_factor == 2
++        && components[0].vertical_sampling_factor == 2
++        && components[1].horizontal_sampling_factor == 1
++        && components[1].vertical_sampling_factor == 1
++        && components[2].horizontal_sampling_factor == 1
++        && components[2].vertical_sampling_factor == 1;
++
++    let is_444 = is_std_ycbcr
++        && components[0].horizontal_sampling_factor == 1
++        && components[0].vertical_sampling_factor == 1
++        && components[1].horizontal_sampling_factor == 1
++        && components[1].vertical_sampling_factor == 1
++        && components[2].horizontal_sampling_factor == 1
++        && components[2].vertical_sampling_factor == 1;
++
++    if is_420 {
++        return encode_mcu_row::<W, OP, Mcu420>(
++            writer,
++            q_tables,
++            huffman_tables,
++            rows,
++            num_cols,
++            buffer_width,
++            restart_interval,
++            restarts,
++            restarts_to_go,
++            prev_dc,
++            q_block,
++        );
++    }
++
++    if is_444 {
++        return encode_mcu_row::<W, OP, Mcu444>(
++            writer,
++            q_tables,
++            huffman_tables,
++            rows,
++            num_cols,
++            buffer_width,
++            restart_interval,
++            restarts,
++            restarts_to_go,
++            prev_dc,
++            q_block,
++        );
++    }
++
++    encode_mcu_row_generic::<W, OP>(
++        writer,
++        components,
++        q_tables,
++        huffman_tables,
++        rows,
++        num_cols,
++        buffer_width,
++        max_h_sampling,
++        max_v_sampling,
++        restart_interval,
++        restarts,
++        restarts_to_go,
++        prev_dc,
++        q_block,
++    )
++}
++
++/// Writes one 4:2:0 MCU: four luma blocks, then one Cb and one Cr block.
++#[inline(always)]
++#[allow(clippy::too_many_arguments)]
++fn write_mcu_420<W: JfifWrite, OP: Operations>(
++    writer: &mut JfifWriter<W>,
++    q_tables: &[QuantizationTable; 2],
++    huffman_tables: &[(HuffmanTable, HuffmanTable); 2],
++    rows: [&[u8]; 4],
++    x_base: usize,
++    buffer_width: usize,
++    dc: &mut [i16; 3],
++    q_block: &mut [i16; 64],
++) -> Result<(), EncodingError> {
++    let (q0, q1) = (&q_tables[0], &q_tables[1]);
++    let (y_dc_ht, y_ac_ht) = (&huffman_tables[0].0, &huffman_tables[0].1);
++    let (c_dc_ht, c_ac_ht) = (&huffman_tables[1].0, &huffman_tables[1].1);
++    let (y_row, cb_row, cr_row) = (rows[0], rows[1], rows[2]);
++
++    for &(hx, vy) in &[(0usize, 0usize), (8, 0), (0, 8), (8, 8)] {
++        let m = OP::encode_block_with_mask(y_row, x_base + hx, vy, 1, 1, buffer_width, q0, q_block);
++        writer.write_block_with_mask(q_block, m, dc[0], y_dc_ht, y_ac_ht)?;
++        dc[0] = q_block[0];
++    }
++
++    let m1 = OP::encode_block_with_mask(cb_row, x_base, 0, 2, 2, buffer_width, q1, q_block);
++    writer.write_block_with_mask(q_block, m1, dc[1], c_dc_ht, c_ac_ht)?;
++    dc[1] = q_block[0];
++
++    let m2 = OP::encode_block_with_mask(cr_row, x_base, 0, 2, 2, buffer_width, q1, q_block);
++    writer.write_block_with_mask(q_block, m2, dc[2], c_dc_ht, c_ac_ht)?;
++    dc[2] = q_block[0];
++
++    Ok(())
++}
++
++/// Writes one 4:4:4 MCU: one luma, one Cb and one Cr block.
++#[inline(always)]
++#[allow(clippy::too_many_arguments)]
++fn write_mcu_444<W: JfifWrite, OP: Operations>(
++    writer: &mut JfifWriter<W>,
++    q_tables: &[QuantizationTable; 2],
++    huffman_tables: &[(HuffmanTable, HuffmanTable); 2],
++    rows: [&[u8]; 4],
++    x_base: usize,
++    buffer_width: usize,
++    dc: &mut [i16; 3],
++    q_block: &mut [i16; 64],
++) -> Result<(), EncodingError> {
++    let (q0, q1) = (&q_tables[0], &q_tables[1]);
++    let (y_dc_ht, y_ac_ht) = (&huffman_tables[0].0, &huffman_tables[0].1);
++    let (c_dc_ht, c_ac_ht) = (&huffman_tables[1].0, &huffman_tables[1].1);
++
++    let m0 = OP::encode_block_with_mask(rows[0], x_base, 0, 1, 1, buffer_width, q0, q_block);
++    writer.write_block_with_mask(q_block, m0, dc[0], y_dc_ht, y_ac_ht)?;
++    dc[0] = q_block[0];
++
++    let m1 = OP::encode_block_with_mask(rows[1], x_base, 0, 1, 1, buffer_width, q1, q_block);
++    writer.write_block_with_mask(q_block, m1, dc[1], c_dc_ht, c_ac_ht)?;
++    dc[1] = q_block[0];
++
++    let m2 = OP::encode_block_with_mask(rows[2], x_base, 0, 1, 1, buffer_width, q1, q_block);
++    writer.write_block_with_mask(q_block, m2, dc[2], c_dc_ht, c_ac_ht)?;
++    dc[2] = q_block[0];
++
++    Ok(())
++}
++
++/// Luma block grid of a standard 4:2:0 or 4:4:4 MCU row. The two differ only
++/// in that grid and its x step, so both share one MCU row loop.
++trait StdMcu<W: JfifWrite, OP: Operations> {
++    const X_STEP: usize;
++
++    #[allow(clippy::too_many_arguments)]
++    fn write_mcu(
++        writer: &mut JfifWriter<W>,
++        q_tables: &[QuantizationTable; 2],
++        huffman_tables: &[(HuffmanTable, HuffmanTable); 2],
++        rows: [&[u8]; 4],
++        x_base: usize,
++        buffer_width: usize,
++        dc: &mut [i16; 3],
++        q_block: &mut [i16; 64],
++    ) -> Result<(), EncodingError>;
++}
++
++struct Mcu420;
++
++impl<W: JfifWrite, OP: Operations> StdMcu<W, OP> for Mcu420 {
++    const X_STEP: usize = 16;
++
++    #[inline(always)]
++    #[allow(clippy::too_many_arguments)]
++    fn write_mcu(
++        writer: &mut JfifWriter<W>,
++        q_tables: &[QuantizationTable; 2],
++        huffman_tables: &[(HuffmanTable, HuffmanTable); 2],
++        rows: [&[u8]; 4],
++        x_base: usize,
++        buffer_width: usize,
++        dc: &mut [i16; 3],
++        q_block: &mut [i16; 64],
++    ) -> Result<(), EncodingError> {
++        write_mcu_420::<W, OP>(
++            writer,
++            q_tables,
++            huffman_tables,
++            rows,
++            x_base,
++            buffer_width,
++            dc,
++            q_block,
++        )
++    }
++}
++
++struct Mcu444;
++
++impl<W: JfifWrite, OP: Operations> StdMcu<W, OP> for Mcu444 {
++    const X_STEP: usize = 8;
++
++    #[inline(always)]
++    #[allow(clippy::too_many_arguments)]
++    fn write_mcu(
++        writer: &mut JfifWriter<W>,
++        q_tables: &[QuantizationTable; 2],
++        huffman_tables: &[(HuffmanTable, HuffmanTable); 2],
++        rows: [&[u8]; 4],
++        x_base: usize,
++        buffer_width: usize,
++        dc: &mut [i16; 3],
++        q_block: &mut [i16; 64],
++    ) -> Result<(), EncodingError> {
++        write_mcu_444::<W, OP>(
++            writer,
++            q_tables,
++            huffman_tables,
++            rows,
++            x_base,
++            buffer_width,
++            dc,
++            q_block,
++        )
++    }
++}
++
++/// Standard MCU row. Handles whole-row restart boundaries before the loop so
++/// both un-restarted and per-row-restarted encodes share one compact inner loop.
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++fn encode_mcu_row<W: JfifWrite, OP: Operations, M: StdMcu<W, OP>>(
++    writer: &mut JfifWriter<W>,
++    q_tables: &[QuantizationTable; 2],
++    huffman_tables: &[(HuffmanTable, HuffmanTable); 2],
++    rows: [&[u8]; 4],
++    num_cols: usize,
++    buffer_width: usize,
++    restart_interval: u16,
++    restarts: &mut usize,
++    restarts_to_go: &mut u16,
++    prev_dc: &mut [i16; 4],
++    q_block: &mut [i16; 64],
++) -> Result<(), EncodingError> {
++    if num_cols == 0 {
++        return Ok(());
++    }
++    let mut dc = [prev_dc[0], prev_dc[1], prev_dc[2]];
++
++    if restart_interval > 0 {
++        if *restarts_to_go == 0 {
++            writer.finalize_bit_buffer()?;
++            writer.write_marker(Marker::RST((*restarts % 8) as u8))?;
++            dc = [0; 3];
++            *restarts_to_go = restart_interval;
++            *restarts = (*restarts + 1) & 7;
++        }
++        if usize::from(*restarts_to_go) < num_cols {
++            encode_mcu_row_restarts::<W, OP, M>(
++                writer,
++                q_tables,
++                huffman_tables,
++                rows,
++                num_cols,
++                buffer_width,
++                restart_interval,
++                restarts,
++                restarts_to_go,
++                &mut dc,
++                q_block,
++            )?;
++            prev_dc[0] = dc[0];
++            prev_dc[1] = dc[1];
++            prev_dc[2] = dc[2];
++            return Ok(());
++        }
++        *restarts_to_go -= num_cols as u16;
++    }
++
++    for block_x in 0..num_cols {
++        M::write_mcu(
++            writer,
++            q_tables,
++            huffman_tables,
++            rows,
++            block_x * M::X_STEP,
++            buffer_width,
++            &mut dc,
++            q_block,
++        )?;
++    }
++
++    prev_dc[0] = dc[0];
++    prev_dc[1] = dc[1];
++    prev_dc[2] = dc[2];
++    Ok(())
++}
++
++#[cold]
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++fn encode_mcu_row_restarts<W: JfifWrite, OP: Operations, M: StdMcu<W, OP>>(
++    writer: &mut JfifWriter<W>,
++    q_tables: &[QuantizationTable; 2],
++    huffman_tables: &[(HuffmanTable, HuffmanTable); 2],
++    rows: [&[u8]; 4],
++    num_cols: usize,
++    buffer_width: usize,
++    restart_interval: u16,
++    restarts: &mut usize,
++    restarts_to_go: &mut u16,
++    dc: &mut [i16; 3],
++    q_block: &mut [i16; 64],
++) -> Result<(), EncodingError> {
++    for block_x in 0..num_cols {
++        if *restarts_to_go == 0 {
++            writer.finalize_bit_buffer()?;
++            writer.write_marker(Marker::RST((*restarts % 8) as u8))?;
++            *dc = [0; 3];
++        }
++        M::write_mcu(
++            writer,
++            q_tables,
++            huffman_tables,
++            rows,
++            block_x * M::X_STEP,
++            buffer_width,
++            dc,
++            q_block,
++        )?;
++        if *restarts_to_go == 0 {
++            *restarts_to_go = restart_interval;
++            *restarts = (*restarts + 1) & 7;
++        }
++        *restarts_to_go -= 1;
++    }
++    Ok(())
++}
++
++/// Any other interleaved sampling layout. Cold: 4:2:0 and 4:4:4 cover the
++/// shapes the encoder is used with.
++#[cold]
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++fn encode_mcu_row_generic<W: JfifWrite, OP: Operations>(
++    writer: &mut JfifWriter<W>,
++    components: &[Component],
++    q_tables: &[QuantizationTable; 2],
++    huffman_tables: &[(HuffmanTable, HuffmanTable); 2],
++    rows: [&[u8]; 4],
++    num_cols: usize,
++    buffer_width: usize,
++    max_h_sampling: usize,
++    max_v_sampling: usize,
++    restart_interval: u16,
++    restarts: &mut usize,
++    restarts_to_go: &mut u16,
++    prev_dc: &mut [i16; 4],
++    q_block: &mut [i16; 64],
++) -> Result<(), EncodingError> {
++    for block_x in 0..num_cols {
++        if restart_interval > 0 && *restarts_to_go == 0 {
++            writer.finalize_bit_buffer()?;
++            writer.write_marker(Marker::RST((*restarts % 8) as u8))?;
++            prev_dc[0] = 0;
++            prev_dc[1] = 0;
++            prev_dc[2] = 0;
++            prev_dc[3] = 0;
++        }
++
++        for (i, component) in components.iter().enumerate() {
++            for v_offset in 0..component.vertical_sampling_factor as usize {
++                for h_offset in 0..component.horizontal_sampling_factor as usize {
++                    let ac_nonzero = OP::encode_block_with_mask(
++                        rows[i],
++                        block_x * 8 * max_h_sampling + (h_offset * 8),
++                        v_offset * 8,
++                        max_h_sampling / component.horizontal_sampling_factor as usize,
++                        max_v_sampling / component.vertical_sampling_factor as usize,
++                        buffer_width,
++                        &q_tables[component.quantization_table as usize],
++                        q_block,
++                    );
++
++                    writer.write_block_with_mask(
++                        q_block,
++                        ac_nonzero,
++                        prev_dc[i],
++                        &huffman_tables[component.dc_huffman_table as usize].0,
++                        &huffman_tables[component.ac_huffman_table as usize].1,
++                    )?;
++
++                    prev_dc[i] = q_block[0];
++                }
++            }
++        }
++
++        if restart_interval > 0 {
++            if *restarts_to_go == 0 {
++                *restarts_to_go = restart_interval;
++                *restarts = (*restarts + 1) & 7;
++            }
++            *restarts_to_go -= 1;
++        }
++    }
++
++    Ok(())
++}
++
+ fn ceil_div(value: usize, div: usize) -> usize {
+     value / div + usize::from(value % div != 0)
+ }
+@@ -1255,6 +1709,46 @@ pub(crate) trait Operations {
              q_block[i] = table.quantize(block[z], z);
          }
      }
@@ -209,38 +714,256 @@ index 778fe69..a5d739a 100644
 +        Self::fdct(&mut block);
 +        Self::quantize_block(&block, q_block, table);
 +    }
++
++    /// Encodes one 8x8 block for interleaved emission and returns the 63-bit
++    /// mask of nonzero AC coefficients (bit `k` corresponds to `q_block[k + 1]`).
++    /// When the returned mask is `0`, only `q_block[0]` (DC) is guaranteed valid.
++    #[allow(clippy::too_many_arguments)]
++    #[inline(always)]
++    fn encode_block_with_mask(
++        data: &[u8],
++        start_x: usize,
++        start_y: usize,
++        col_stride: usize,
++        row_stride: usize,
++        width: usize,
++        table: &QuantizationTable,
++        q_block: &mut [i16; 64],
++    ) -> u64 {
++        Self::encode_block(
++            data, start_x, start_y, col_stride, row_stride, width, table, q_block,
++        );
++        crate::writer::nonzero_mask(q_block) >> 1
++    }
  }
-
+ 
  pub(crate) struct DefaultOperations;
+diff --git a/src/huffman.rs b/src/huffman.rs
+index a32debd..42bb6e9 100644
+--- a/src/huffman.rs
++++ b/src/huffman.rs
+@@ -3,7 +3,7 @@
+  * section K.3 Typical Huffman tables for 8-bit precision luminance and chrominance
+  */
+ 
+-use alloc::vec::Vec;
++use alloc::borrow::Cow;
+ 
+ #[derive(Copy, Clone, Debug)]
+ pub enum CodingClass {
+@@ -63,35 +63,71 @@ static DEFAULT_CHROMA_AC_VALUES: [u8; 162] = [
+     0xF9, 0xFA,
+ ];
+ 
++// Lookup tables packed as `(size << 16) | code`, so one load serves both the
++// bit count and the code. Evaluated at compile time for the default tables,
++// which are borrowed instead of rebuilt for every frame.
++static DEFAULT_LUMA_DC_TABLE: [u32; 256] =
++    create_lookup_table(&DEFAULT_LUMA_DC_CODE_LENGTHS, &DEFAULT_LUMA_DC_VALUES);
++static DEFAULT_LUMA_AC_TABLE: [u32; 256] =
++    create_lookup_table(&DEFAULT_LUMA_AC_CODE_LENGTHS, &DEFAULT_LUMA_AC_VALUES);
++static DEFAULT_CHROMA_DC_TABLE: [u32; 256] =
++    create_lookup_table(&DEFAULT_CHROMA_DC_CODE_LENGTHS, &DEFAULT_CHROMA_DC_VALUES);
++static DEFAULT_CHROMA_AC_TABLE: [u32; 256] =
++    create_lookup_table(&DEFAULT_CHROMA_AC_CODE_LENGTHS, &DEFAULT_CHROMA_AC_VALUES);
++
++/// Packed Huffman entry (`(size << 16) | code`) fetched in a single 32-bit load.
++#[derive(Copy, Clone, Debug)]
++pub(crate) struct PackedCode(u32);
++
++impl PackedCode {
++    #[inline(always)]
++    pub(crate) fn bits(self) -> u8 {
++        (self.0 >> 16) as u8
++    }
++
++    #[inline(always)]
++    pub(crate) fn code(self) -> u32 {
++        self.0 & 0xFFFF
++    }
++}
++
+ pub struct HuffmanTable {
+-    lookup_table: [(u8, u16); 256],
++    lookup_table: [u32; 256],
+     length: [u8; 16],
+-    values: Vec<u8>,
++    values: Cow<'static, [u8]>,
+ }
+ 
+ impl HuffmanTable {
+-    pub fn new(length: &[u8; 16], values: &[u8]) -> HuffmanTable {
++    pub fn default_luma_dc() -> HuffmanTable {
+         HuffmanTable {
+-            lookup_table: create_lookup_table(length, values),
+-            length: *length,
+-            values: values.to_vec(),
++            lookup_table: DEFAULT_LUMA_DC_TABLE,
++            length: DEFAULT_LUMA_DC_CODE_LENGTHS,
++            values: Cow::Borrowed(&DEFAULT_LUMA_DC_VALUES),
+         }
+     }
+ 
+-    pub fn default_luma_dc() -> HuffmanTable {
+-        Self::new(&DEFAULT_LUMA_DC_CODE_LENGTHS, &DEFAULT_LUMA_DC_VALUES)
+-    }
+-
+     pub fn default_luma_ac() -> HuffmanTable {
+-        Self::new(&DEFAULT_LUMA_AC_CODE_LENGTHS, &DEFAULT_LUMA_AC_VALUES)
++        HuffmanTable {
++            lookup_table: DEFAULT_LUMA_AC_TABLE,
++            length: DEFAULT_LUMA_AC_CODE_LENGTHS,
++            values: Cow::Borrowed(&DEFAULT_LUMA_AC_VALUES),
++        }
+     }
+ 
+     pub fn default_chroma_dc() -> HuffmanTable {
+-        Self::new(&DEFAULT_CHROMA_DC_CODE_LENGTHS, &DEFAULT_CHROMA_DC_VALUES)
++        HuffmanTable {
++            lookup_table: DEFAULT_CHROMA_DC_TABLE,
++            length: DEFAULT_CHROMA_DC_CODE_LENGTHS,
++            values: Cow::Borrowed(&DEFAULT_CHROMA_DC_VALUES),
++        }
+     }
+ 
+     pub fn default_chroma_ac() -> HuffmanTable {
+-        Self::new(&DEFAULT_CHROMA_AC_CODE_LENGTHS, &DEFAULT_CHROMA_AC_VALUES)
++        HuffmanTable {
++            lookup_table: DEFAULT_CHROMA_AC_TABLE,
++            length: DEFAULT_CHROMA_AC_CODE_LENGTHS,
++            values: Cow::Borrowed(&DEFAULT_CHROMA_AC_VALUES),
++        }
+     }
+ 
+     /// Generates an optimized huffman table as described in Section K.2
+@@ -216,14 +252,15 @@ impl HuffmanTable {
+         HuffmanTable {
+             lookup_table: create_lookup_table(&length, &values),
+             length,
+-            values,
++            values: Cow::Owned(values),
+         }
+     }
+ 
+-    #[inline]
+-    pub fn get_for_value(&self, value: u8) -> &(u8, u16) {
+-        let res = &self.lookup_table[value as usize];
+-        debug_assert!(res.0 > 0, "Got zero size code for value: {}", value);
++    /// Returns the packed `(size, code)` entry for `value` in one 32-bit load.
++    #[inline(always)]
++    pub(crate) fn get_packed(&self, value: u8) -> PackedCode {
++        let res = PackedCode(self.lookup_table[value as usize]);
++        debug_assert!(res.bits() > 0, "Got zero size code for value: {}", value);
+         res
+     }
+ 
+@@ -236,52 +273,50 @@ impl HuffmanTable {
+     }
+ }
+ 
+-// Create huffman table code sizes as defined in Figure C.1
+-fn create_sizes(code_lengths: &[u8; 16]) -> [u8; 256] {
++// Create huffman table codes as defined in Figure C.3, packed as
++// `(size << 16) | code`. A `const fn` (so the default tables are built once at
++// compile time) with loops instead of iterators, which are not const-stable.
++const fn create_lookup_table(code_lengths: &[u8; 16], values: &[u8]) -> [u32; 256] {
++    // Figure C.1: the code size of each value index.
+     let mut sizes = [0u8; 256];
+ 
+     let mut k = 0;
+-
+-    for (i, &length) in code_lengths.iter().enumerate() {
+-        for _ in 0..length {
++    let mut i = 0;
++    while i < code_lengths.len() {
++        let mut remaining = code_lengths[i];
++        while remaining > 0 {
+             sizes[k] = (i + 1) as u8;
+             k += 1;
++            remaining -= 1;
+         }
++        i += 1;
+     }
+ 
+-    sizes
+-}
+-
+-// Create huffman table codes as defined in Figure C.2
+-fn create_codes(sizes: &[u8; 256]) -> [u16; 256] {
++    // Figure C.2: canonical codes, assigned until the first unused size.
+     let mut codes = [0u16; 256];
+ 
+     let mut current_code = 0;
+     let mut current_size = sizes[0];
+ 
+-    for (&size, code) in sizes.iter().take_while(|s| **s != 0).zip(codes.iter_mut()) {
++    let mut j = 0;
++    while j < sizes.len() && sizes[j] != 0 {
++        let size = sizes[j];
+         if current_size != size {
+-            let size_diff = size - current_size;
+-            current_code <<= size_diff as usize;
++            current_code <<= (size - current_size) as usize;
+             current_size = size;
+         }
+ 
+-        *code = current_code;
++        codes[j] = current_code;
+         current_code += 1;
++        j += 1;
+     }
+ 
+-    codes
+-}
+-
+-// Create huffman table codes as defined in Figure C.3
+-fn create_lookup_table(code_length: &[u8; 16], values: &[u8]) -> [(u8, u16); 256] {
+-    let sizes = create_sizes(code_length);
+-    let codes = create_codes(&sizes);
+-
+-    let mut lookup_table = [(0u8, 0u16); 256];
++    let mut lookup_table = [0u32; 256];
+ 
+-    for (i, &value) in values.iter().enumerate() {
+-        lookup_table[value as usize] = (sizes[i], codes[i]);
++    let mut v = 0;
++    while v < values.len() {
++        lookup_table[values[v] as usize] = ((sizes[v] as u32) << 16) | codes[v] as u32;
++        v += 1;
+     }
+ 
+     lookup_table
 diff --git a/src/image_buffer.rs b/src/image_buffer.rs
-index 2da8273..0ff22e6 100644
+index 2da8273..8e68219 100644
 --- a/src/image_buffer.rs
 +++ b/src/image_buffer.rs
-@@ -95,6 +95,25 @@ pub trait ImageBuffer {
-
+@@ -95,6 +95,27 @@ pub trait ImageBuffer {
+ 
      /// Add color values for the row to color component buffers
      fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]);
 +
-+    /// Like [`fill_buffers`](Self::fill_buffers), for a row whose values
-+    /// the encoder only reads from the first buffer. Implementations may
-+    /// append any bytes to the other buffers, but must append as many as
-+    /// `fill_buffers` would.
++    /// Whether [`fill_row_slices`](Self::fill_row_slices) is implemented.
++    /// A `const` flag lets LLVM eliminate the unused `Vec`-pushing branch.
 +    #[doc(hidden)]
-+    fn fill_buffers_first_only(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
-+        self.fill_buffers(y, buffers);
-+    }
++    const SUPPORTS_SLICE_FILL: bool = false;
 +
-+    /// Like [`fill_buffers`](Self::fill_buffers), for a row whose values
-+    /// the encoder reads from the other buffers only at even columns and
-+    /// at the last column (which edge padding repeats). Implementations
-+    /// may append any bytes elsewhere, but must append as many as
-+    /// `fill_buffers` would.
++    /// Optional fast path writing directly into pre-allocated row slices of
++    /// length `buffer_width` (with `buffer_width >= width()`). When `chroma`
++    /// is `false`, `cb_out` and `cr_out` are left untouched.
 +    #[doc(hidden)]
-+    fn fill_buffers_even_others(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
-+        self.fill_buffers(y, buffers);
++    fn fill_row_slices(
++        &self,
++        _y: u16,
++        _chroma: bool,
++        _even: bool,
++        _y_out: &mut [u8],
++        _cb_out: &mut [u8],
++        _cr_out: &mut [u8],
++    ) {
++        unreachable!("SUPPORTS_SLICE_FILL is false")
 +    }
  }
-
+ 
  pub(crate) struct GrayImage<'a>(pub &'a [u8], pub u16, pub u16);
 diff --git a/src/lib.rs b/src/lib.rs
 index f3553bf..ba6044f 100644
@@ -248,7 +971,7 @@ index f3553bf..ba6044f 100644
 +++ b/src/lib.rs
 @@ -23,7 +23,13 @@
  //! # }
-
+ 
  #![no_std]
 -#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
 +#![cfg_attr(
@@ -258,7 +981,7 @@ index f3553bf..ba6044f 100644
 +    )),
 +    forbid(unsafe_code)
 +)]
-
+ 
  #[cfg(feature = "std")]
  extern crate std;
 @@ -40,6 +46,8 @@ mod huffman;
@@ -268,7 +991,7 @@ index f3553bf..ba6044f 100644
 +#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 +mod wasm_simd;
  mod writer;
-
+ 
  pub use encoder::{ColorType, Encoder, JpegColorType, SamplingFactor};
 diff --git a/src/quantization.rs b/src/quantization.rs
 index 93055e6..377c8e8 100644
@@ -277,7 +1000,7 @@ index 93055e6..377c8e8 100644
 @@ -282,6 +282,14 @@ impl QuantizationTable {
          q_table
      }
-
+ 
 +    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 +    pub(crate) const SHIFT: u32 = SHIFT;
 +
@@ -291,16 +1014,16 @@ index 93055e6..377c8e8 100644
          (self.table[index].get() >> 3) as u8
 diff --git a/src/wasm_simd.rs b/src/wasm_simd.rs
 new file mode 100644
-index 0000000..68cd927
+index 0000000..7add598
 --- /dev/null
 +++ b/src/wasm_simd.rs
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,869 @@
 +//! WebAssembly SIMD128 versions of the per-block encoder stages.
 +//!
 +//! Every routine here is bit-exact with its scalar counterpart: the DCT
-+//! keeps the islow fixed-point arithmetic in i32 lanes, and quantization
-+//! and color conversion use the same integer formulas. Only the data
-+//! layout changes.
++//! runs the islow butterflies in i16 lanes and its rotators through i32
++//! dot products, and quantization and color conversion use the same
++//! integer formulas. Only the data layout changes.
 +//!
 +//! The DCT is a modified form of the IJG islow code in `fdct.rs`, and
 +//! that file's notice applies to it.
@@ -318,9 +1041,8 @@ index 0000000..68cd927
 +impl Operations for WasmSimdOperations {
 +    /// Same result as the default. The block stays in registers from
 +    /// sampling to quantization. Pass 1 runs on the transposed block so each
-+    /// lane is one row; the second transpose makes pass 2's lanes columns.
-+    /// Quantization reads pass 2's i32 lanes directly: the islow output fits
-+    /// in i16 for 8-bit samples, so skipping the narrow changes no value.
++    /// lane is one row; the second transpose makes pass 2 run down the rows.
++    /// Pass 2 quantizes its `i32` halves directly, never narrowing them.
 +    #[inline(always)]
 +    fn encode_block(
 +        data: &[u8],
@@ -337,11 +1059,51 @@ index 0000000..68cd927
 +            quantize_dc_only(dc, q_block, table);
 +            return;
 +        }
-+        let pass1 = transpose(dct_pass(transpose(rows), true));
-+        let lo = dct_1d(pass1.map(|x| i32x4_extend_low_i16x8(x)), false);
-+        let hi = dct_1d(pass1.map(|x| i32x4_extend_high_i16x8(x)), false);
-+        quantize_rows(lo, hi, q_block, table);
++        let pass1 = transpose(dct_pass1(transpose(rows)));
++        let _ = store_zigzag(dct_pass2_quantize(pass1, table), q_block);
 +    }
++
++    #[inline(always)]
++    fn encode_block_with_mask(
++        data: &[u8],
++        start_x: usize,
++        start_y: usize,
++        col_stride: usize,
++        row_stride: usize,
++        width: usize,
++        table: &QuantizationTable,
++        q_block: &mut [i16; 64],
++    ) -> u64 {
++        let rows = sample_rows(data, start_x, start_y, col_stride, row_stride, width);
++        if let Some(dc) = flat_dc(&rows) {
++            q_block[0] = quantize_dc_scalar(dc, table);
++            return 0;
++        }
++        encode_nonflat_block_with_mask(rows, table, q_block)
++    }
++}
++
++/// Out-of-line 2D DCT + quantization + zigzag for non-flat blocks so the
++/// specialized 4:2:0 / 4:4:4 MCU loops keep only the tiny flat-block fast path
++/// inline and share one hot L1-resident DCT kernel.
++#[inline(never)]
++fn encode_nonflat_block_with_mask(
++    rows: [v128; 8],
++    table: &QuantizationTable,
++    q_block: &mut [i16; 64],
++) -> u64 {
++    let pass1 = transpose(dct_pass1(transpose(rows)));
++    store_zigzag(dct_pass2_quantize(pass1, table), q_block) >> 1
++}
++
++/// Scalar DC quantization bit-exact with `quantize_i32` lane 0.
++#[inline(always)]
++fn quantize_dc_scalar(dc: i32, table: &QuantizationTable) -> i16 {
++    let (reciprocals, corrections) = table.reciprocals_and_corrections();
++    let sign = dc >> 31;
++    let product =
++        ((dc.abs() + corrections[0]).wrapping_mul(reciprocals[0])) >> QuantizationTable::SHIFT;
++    ((product ^ sign) - sign) as i16
 +}
 +
 +/// For a block whose 64 samples all equal `v`, the islow DCT outputs
@@ -364,30 +1126,58 @@ index 0000000..68cd927
 +    }
 +}
 +
-+/// Quantizes a DC-only block with the same arithmetic as `quantize_i32`.
++/// Quantizes a DC-only block with the same arithmetic as `quantize_i32_at`.
 +#[inline(always)]
 +fn quantize_dc_only(dc: i32, q_block: &mut [i16; 64], table: &QuantizationTable) {
-+    let (reciprocals, corrections) = table.reciprocals_and_corrections();
-+    let q = quantize_i32(i32x4_splat(dc), &reciprocals[0..4], &corrections[0..4]);
++    let q = quantize_dc_scalar(dc, table);
 +    let zero = i16x8_splat(0);
-+    store(&mut q_block[0..8], i16x8_replace_lane::<0>(zero, i32x4_extract_lane::<0>(q) as i16));
++    store(&mut q_block[0..8], i16x8_replace_lane::<0>(zero, q));
 +    for i in 1..8 {
 +        store(&mut q_block[i * 8..i * 8 + 8], zero);
 +    }
 +}
 +
++/// Builds a `v128` from 16 bytes; lane order matches a little-endian load.
++#[inline(always)]
++fn load_u8x16(b: &[u8; 16]) -> v128 {
++    u64x2(
++        u64::from_le_bytes(b[0..8].try_into().unwrap()),
++        u64::from_le_bytes(b[8..16].try_into().unwrap()),
++    )
++}
++
++/// Writes a `v128` as 16 bytes; lane order matches a little-endian store.
++#[inline(always)]
++fn store_u8x16(dst: &mut [u8; 16], v: v128) {
++    dst[0..8].copy_from_slice(&u64x2_extract_lane::<0>(v).to_le_bytes());
++    dst[8..16].copy_from_slice(&u64x2_extract_lane::<1>(v).to_le_bytes());
++}
++
++/// Loads 8 bytes into the low half and zeroes the high half.
++#[inline(always)]
++fn load_u64_zero(b: &[u8; 8]) -> v128 {
++    u64x2(u64::from_le_bytes(*b), 0)
++}
++
 +#[inline(always)]
 +fn load(src: &[i16]) -> v128 {
-+    let src: &[i16; 8] = src.try_into().unwrap();
-+    // SAFETY: `src` is exactly 16 readable bytes; v128_load permits unaligned reads.
-+    unsafe { v128_load(src.as_ptr() as *const v128) }
++    let s: &[i16; 8] = src.try_into().unwrap();
++    i16x8(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7])
 +}
 +
 +#[inline(always)]
 +fn store(dst: &mut [i16], v: v128) {
-+    let dst: &mut [i16; 8] = dst.try_into().unwrap();
-+    // SAFETY: `dst` is exactly 16 writable bytes; v128_store permits unaligned writes.
-+    unsafe { v128_store(dst.as_mut_ptr() as *mut v128, v) }
++    let d: &mut [i16; 8] = dst.try_into().unwrap();
++    *d = [
++        i16x8_extract_lane::<0>(v),
++        i16x8_extract_lane::<1>(v),
++        i16x8_extract_lane::<2>(v),
++        i16x8_extract_lane::<3>(v),
++        i16x8_extract_lane::<4>(v),
++        i16x8_extract_lane::<5>(v),
++        i16x8_extract_lane::<6>(v),
++        i16x8_extract_lane::<7>(v),
++    ];
 +}
 +
 +/// Transposes an 8x8 matrix of i16 held as eight row vectors.
@@ -426,114 +1216,188 @@ index 0000000..68cd927
 +const CONST_BITS: u32 = 13;
 +const PASS1_BITS: u32 = 2;
 +
-+const FIX_0_298631336: i32 = 2446;
-+const FIX_0_390180644: i32 = 3196;
-+const FIX_0_541196100: i32 = 4433;
-+const FIX_0_765366865: i32 = 6270;
-+const FIX_0_899976223: i32 = 7373;
-+const FIX_1_175875602: i32 = 9633;
-+const FIX_1_501321110: i32 = 12299;
-+const FIX_1_847759065: i32 = 15137;
-+const FIX_1_961570560: i32 = 16069;
-+const FIX_2_053119869: i32 = 16819;
-+const FIX_2_562915447: i32 = 20995;
-+const FIX_3_072711026: i32 = 25172;
-+
-+#[inline(always)]
-+fn mul(v: v128, c: i32) -> v128 {
-+    i32x4_mul(v, i32x4_splat(c))
-+}
++// Rotator coefficients folded into `(a, b)` pairs so one `vpmaddwd` produces
++// both products of an interleaved vector. Each pair is bit-exact with
++// `fdct.rs`: for example `o1` expands to `t4*2260 + t5*6437 + t6*9633 +
++// t7*11363` once its `z1`, `z4` and `z5` terms are collected.
++const K2: [i16; 2] = [4433, 10703];
++const K6: [i16; 2] = [-10704, 4433];
++const K1_45: [i16; 2] = [2260, 6437];
++const K1_67: [i16; 2] = [9633, 11363];
++const K3_45: [i16; 2] = [-6436, -11362];
++const K3_67: [i16; 2] = [-2259, 9633];
++const K5_45: [i16; 2] = [9633, 2261];
++const K5_67: [i16; 2] = [-11362, 6437];
++const K7_45: [i16; 2] = [-11363, 9633];
++const K7_67: [i16; 2] = [-6436, 2260];
 +
 +#[inline(always)]
 +fn descale(v: v128, n: u32) -> v128 {
 +    i32x4_shr(i32x4_add(v, i32x4_splat(1 << (n - 1))), n)
 +}
 +
-+/// One 1-D islow DCT over four independent lanes, with pass 1's or
-+/// pass 2's output scaling.
++/// Splats `[a, b, a, b, ...]`, the constant operand of a dot product.
 +#[inline(always)]
-+fn dct_1d(x: [v128; 8], pass1: bool) -> [v128; 8] {
-+    let odd_bits = if pass1 {
-+        CONST_BITS - PASS1_BITS
-+    } else {
-+        CONST_BITS + PASS1_BITS
-+    };
++fn pair_i16(a: i16, b: i16) -> v128 {
++    i16x8(a, b, a, b, a, b, a, b)
++}
 +
-+    let tmp0 = i32x4_add(x[0], x[7]);
-+    let tmp7 = i32x4_sub(x[0], x[7]);
-+    let tmp1 = i32x4_add(x[1], x[6]);
-+    let tmp6 = i32x4_sub(x[1], x[6]);
-+    let tmp2 = i32x4_add(x[2], x[5]);
-+    let tmp5 = i32x4_sub(x[2], x[5]);
-+    let tmp3 = i32x4_add(x[3], x[4]);
-+    let tmp4 = i32x4_sub(x[3], x[4]);
++/// Interleaves the low four lanes of `a` and `b` as `(a, b)` pairs.
++#[inline(always)]
++fn zip_lo(a: v128, b: v128) -> v128 {
++    i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(a, b)
++}
 +
-+    let tmp10 = i32x4_add(tmp0, tmp3);
-+    let tmp13 = i32x4_sub(tmp0, tmp3);
-+    let tmp11 = i32x4_add(tmp1, tmp2);
-+    let tmp12 = i32x4_sub(tmp1, tmp2);
++/// Interleaves the high four lanes of `a` and `b` as `(a, b)` pairs.
++#[inline(always)]
++fn zip_hi(a: v128, b: v128) -> v128 {
++    i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(a, b)
++}
 +
-+    let (o0, o4) = if pass1 {
-+        (
-+            i32x4_shl(i32x4_add(tmp10, tmp11), PASS1_BITS),
-+            i32x4_shl(i32x4_sub(tmp10, tmp11), PASS1_BITS),
++/// `descale(dot(a, k_a) + dot(b, k_b), n)` over the low and high halves.
++#[inline(always)]
++fn rotate_odd(
++    a: (v128, v128),
++    k_a: [i16; 2],
++    b: (v128, v128),
++    k_b: [i16; 2],
++    n: u32,
++) -> (v128, v128) {
++    let (k_a, k_b) = (pair_i16(k_a[0], k_a[1]), pair_i16(k_b[0], k_b[1]));
++    let rotate = |a: v128, b: v128| {
++        descale(
++            i32x4_add(i32x4_dot_i16x8(a, k_a), i32x4_dot_i16x8(b, k_b)),
++            n,
 +        )
-+    } else {
-+        (
-+            descale(i32x4_add(tmp10, tmp11), PASS1_BITS),
-+            descale(i32x4_sub(tmp10, tmp11), PASS1_BITS),
-+        )
 +    };
++    (rotate(a.0, b.0), rotate(a.1, b.1))
++}
 +
-+    let z1 = mul(i32x4_add(tmp12, tmp13), FIX_0_541196100);
-+    let o2 = descale(i32x4_add(z1, mul(tmp13, FIX_0_765366865)), odd_bits);
-+    let o6 = descale(i32x4_add(z1, mul(tmp12, -FIX_1_847759065)), odd_bits);
++/// `descale(dot(a, k), n)` over the low and high halves of a row.
++#[inline(always)]
++fn rotate_even(a: (v128, v128), k: [i16; 2], n: u32) -> (v128, v128) {
++    let k = pair_i16(k[0], k[1]);
++    (
++        descale(i32x4_dot_i16x8(a.0, k), n),
++        descale(i32x4_dot_i16x8(a.1, k), n),
++    )
++}
 +
-+    let z1 = i32x4_add(tmp4, tmp7);
-+    let z2 = i32x4_add(tmp5, tmp6);
-+    let z3 = i32x4_add(tmp4, tmp6);
-+    let z4 = i32x4_add(tmp5, tmp7);
-+    let z5 = mul(i32x4_add(z3, z4), FIX_1_175875602);
++/// The eight butterfly sums shared by both passes, as `i16x8` lanes.
++#[inline(always)]
++fn butterflies(v: [v128; 8]) -> ([v128; 4], [v128; 4]) {
++    let t0 = i16x8_add(v[0], v[7]);
++    let t7 = i16x8_sub(v[0], v[7]);
++    let t1 = i16x8_add(v[1], v[6]);
++    let t6 = i16x8_sub(v[1], v[6]);
++    let t2 = i16x8_add(v[2], v[5]);
++    let t5 = i16x8_sub(v[2], v[5]);
++    let t3 = i16x8_add(v[3], v[4]);
++    let t4 = i16x8_sub(v[3], v[4]);
 +
-+    let tmp4 = mul(tmp4, FIX_0_298631336);
-+    let tmp5 = mul(tmp5, FIX_2_053119869);
-+    let tmp6 = mul(tmp6, FIX_3_072711026);
-+    let tmp7 = mul(tmp7, FIX_1_501321110);
-+    let z1 = mul(z1, -FIX_0_899976223);
-+    let z2 = mul(z2, -FIX_2_562915447);
-+    let z3 = i32x4_add(mul(z3, -FIX_1_961570560), z5);
-+    let z4 = i32x4_add(mul(z4, -FIX_0_390180644), z5);
++    let t10 = i16x8_add(t0, t3);
++    let t13 = i16x8_sub(t0, t3);
++    let t11 = i16x8_add(t1, t2);
++    let t12 = i16x8_sub(t1, t2);
 +
-+    let o7 = descale(i32x4_add(i32x4_add(tmp4, z1), z3), odd_bits);
-+    let o5 = descale(i32x4_add(i32x4_add(tmp5, z2), z4), odd_bits);
-+    let o3 = descale(i32x4_add(i32x4_add(tmp6, z2), z3), odd_bits);
-+    let o1 = descale(i32x4_add(i32x4_add(tmp7, z1), z4), odd_bits);
++    ([t10, t11, t12, t13], [t4, t5, t6, t7])
++}
++
++/// Pass 1 of the islow DCT down eight `i16x8` rows, scaled by `PASS1_BITS`.
++/// Inputs are level-shifted samples in `[-128, 127]`, so every `i16` sum
++/// stays within `[-1024, 1024]`; the rotators widen through
++/// `i32x4_dot_i16x8` and narrow back, as each output fits in `i16`.
++#[inline(always)]
++fn dct_pass1(v: [v128; 8]) -> [v128; 8] {
++    let ([t10, t11, t12, t13], [t4, t5, t6, t7]) = butterflies(v);
++    let odd_bits = CONST_BITS - PASS1_BITS;
++
++    let o0 = i16x8_shl(i16x8_add(t10, t11), PASS1_BITS);
++    let o4 = i16x8_shl(i16x8_sub(t10, t11), PASS1_BITS);
++
++    let p12 = (zip_lo(t12, t13), zip_hi(t12, t13));
++    let (lo, hi) = rotate_even(p12, K2, odd_bits);
++    let o2 = i16x8_narrow_i32x4(lo, hi);
++    let (lo, hi) = rotate_even(p12, K6, odd_bits);
++    let o6 = i16x8_narrow_i32x4(lo, hi);
++
++    let p45 = (zip_lo(t4, t5), zip_hi(t4, t5));
++    let p67 = (zip_lo(t6, t7), zip_hi(t6, t7));
++    let (lo, hi) = rotate_odd(p45, K1_45, p67, K1_67, odd_bits);
++    let o1 = i16x8_narrow_i32x4(lo, hi);
++    let (lo, hi) = rotate_odd(p45, K3_45, p67, K3_67, odd_bits);
++    let o3 = i16x8_narrow_i32x4(lo, hi);
++    let (lo, hi) = rotate_odd(p45, K5_45, p67, K5_67, odd_bits);
++    let o5 = i16x8_narrow_i32x4(lo, hi);
++    let (lo, hi) = rotate_odd(p45, K7_45, p67, K7_67, odd_bits);
++    let o7 = i16x8_narrow_i32x4(lo, hi);
 +
 +    [o0, o1, o2, o3, o4, o5, o6, o7]
 +}
 +
-+/// Runs the 1-D DCT on eight i16x8 vectors, widening to i32 so the
-+/// fixed-point products never overflow, and narrows the result back.
-+/// Both passes' outputs fit in i16 for 8-bit samples, so the saturating
-+/// narrow never clamps.
++/// Pass 2 fused with quantization: the rotators keep their `i32` halves and
++/// each natural-order row is quantized as soon as it is produced, so no row
++/// is materialized as `i16` and the sixteen `i32x4` halves never coexist.
++/// `t10 ± t11` can reach 32768, so it is summed by a dot product in `i32`.
 +#[inline(always)]
-+fn dct_pass(v: [v128; 8], pass1: bool) -> [v128; 8] {
-+    let lo = dct_1d(v.map(|x| i32x4_extend_low_i16x8(x)), pass1);
-+    let hi = dct_1d(v.map(|x| i32x4_extend_high_i16x8(x)), pass1);
-+    core::array::from_fn(|i| i16x8_narrow_i32x4(lo[i], hi[i]))
++fn dct_pass2_quantize(v: [v128; 8], table: &QuantizationTable) -> [v128; 8] {
++    let (reciprocals, corrections) = table.reciprocals_and_corrections();
++    let odd_bits = CONST_BITS + PASS1_BITS;
++    let ([t10, t11, t12, t13], [t4, t5, t6, t7]) = butterflies(v);
++
++    let one = pair_i16(1, 1);
++    let minus_one = pair_i16(1, -1);
++    let (lo, hi) = (
++        descale(i32x4_dot_i16x8(zip_lo(t10, t11), one), PASS1_BITS),
++        descale(i32x4_dot_i16x8(zip_hi(t10, t11), one), PASS1_BITS),
++    );
++    let o0 = quantize_row(lo, hi, reciprocals, corrections, 0);
++    let (lo, hi) = (
++        descale(i32x4_dot_i16x8(zip_lo(t10, t11), minus_one), PASS1_BITS),
++        descale(i32x4_dot_i16x8(zip_hi(t10, t11), minus_one), PASS1_BITS),
++    );
++    let o4 = quantize_row(lo, hi, reciprocals, corrections, 32);
++
++    let p12 = (zip_lo(t12, t13), zip_hi(t12, t13));
++    let (lo, hi) = rotate_even(p12, K2, odd_bits);
++    let o2 = quantize_row(lo, hi, reciprocals, corrections, 16);
++    let (lo, hi) = rotate_even(p12, K6, odd_bits);
++    let o6 = quantize_row(lo, hi, reciprocals, corrections, 48);
++
++    let p45 = (zip_lo(t4, t5), zip_hi(t4, t5));
++    let p67 = (zip_lo(t6, t7), zip_hi(t6, t7));
++    let (lo, hi) = rotate_odd(p45, K1_45, p67, K1_67, odd_bits);
++    let o1 = quantize_row(lo, hi, reciprocals, corrections, 8);
++    let (lo, hi) = rotate_odd(p45, K3_45, p67, K3_67, odd_bits);
++    let o3 = quantize_row(lo, hi, reciprocals, corrections, 24);
++    let (lo, hi) = rotate_odd(p45, K5_45, p67, K5_67, odd_bits);
++    let o5 = quantize_row(lo, hi, reciprocals, corrections, 40);
++    let (lo, hi) = rotate_odd(p45, K7_45, p67, K7_67, odd_bits);
++    let o7 = quantize_row(lo, hi, reciprocals, corrections, 56);
++
++    [o0, o1, o2, o3, o4, o5, o6, o7]
 +}
 +
 +#[inline(always)]
-+fn quantize_i32(v: v128, reciprocals: &[i32], corrections: &[i32]) -> v128 {
-+    let reciprocals: &[i32; 4] = reciprocals.try_into().unwrap();
-+    let corrections: &[i32; 4] = corrections.try_into().unwrap();
-+    // SAFETY: both arrays are exactly 16 readable bytes.
-+    let (reciprocals, corrections) = unsafe {
-+        (
-+            v128_load(reciprocals.as_ptr() as *const v128),
-+            v128_load(corrections.as_ptr() as *const v128),
-+        )
-+    };
++fn quantize_i32_at(
++    v: v128,
++    reciprocals: &[i32; 64],
++    corrections: &[i32; 64],
++    offset: usize,
++) -> v128 {
++    debug_assert!(offset + 4 <= 64);
++    let reciprocals = i32x4(
++        reciprocals[offset],
++        reciprocals[offset + 1],
++        reciprocals[offset + 2],
++        reciprocals[offset + 3],
++    );
++    let corrections = i32x4(
++        corrections[offset],
++        corrections[offset + 1],
++        corrections[offset + 2],
++        corrections[offset + 3],
++    );
 +    let sign = i32x4_shr(v, 31);
 +    let product = i32x4_shr(
 +        i32x4_mul(i32x4_add(i32x4_abs(v), corrections), reciprocals),
@@ -542,61 +1406,85 @@ index 0000000..68cd927
 +    i32x4_sub(v128_xor(product, sign), sign)
 +}
 +
-+/// Quantizes a block given as the low and high i32 halves of its eight
-+/// rows and writes it to `q_block` in zigzag order.
++/// Quantizes one natural-order row from the low and high `i32` halves of its
++/// eight lanes and narrows the result. Quantized values fit in `i16` for
++/// 8-bit samples, so the saturating narrow never clamps.
 +#[inline(always)]
-+fn quantize_rows(lo: [v128; 8], hi: [v128; 8], q_block: &mut [i16; 64], table: &QuantizationTable) {
-+    let (reciprocals, corrections) = table.reciprocals_and_corrections();
-+    let natural = core::array::from_fn(|i| {
-+        let r = i * 8;
-+        let lo = quantize_i32(lo[i], &reciprocals[r..r + 4], &corrections[r..r + 4]);
-+        let hi = quantize_i32(hi[i], &reciprocals[r + 4..r + 8], &corrections[r + 4..r + 8]);
-+        i16x8_narrow_i32x4(lo, hi)
-+    });
-+    store_zigzag(natural, q_block);
++fn quantize_row(
++    lo: v128,
++    hi: v128,
++    reciprocals: &[i32; 64],
++    corrections: &[i32; 64],
++    offset: usize,
++) -> v128 {
++    i16x8_narrow_i32x4(
++        quantize_i32_at(lo, reciprocals, corrections, offset),
++        quantize_i32_at(hi, reciprocals, corrections, offset + 4),
++    )
 +}
 +
-+/// Writes eight natural-order rows to `q_block` in zigzag order. Each
-+/// output row gathers its lanes from the source rows with a chain of byte
-+/// shuffles (generated from [`crate::writer::ZIGZAG`]).
++/// Writes eight natural-order rows to `q_block` in zigzag order and returns
++/// the 64-bit mask where bit `i` is set iff `q_block[i] != 0`.
 +#[inline(always)]
-+fn store_zigzag(r: [v128; 8], q_block: &mut [i16; 64]) {
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 16, 17, 6, 7, 18, 19, 4, 5, 6, 7, 20, 21>(r[0], r[1]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 16, 17, 8, 9, 10, 11, 12, 13, 14, 15>(v, r[2]);
++fn store_zigzag(r: [v128; 8], q_block: &mut [i16; 64]) -> u64 {
++    // One cheap 16-bit unpack layer leaves 18 two-source gathers for zigzag.
++    let t = [
++        zip_lo(r[0], r[1]),
++        zip_hi(r[0], r[1]),
++        zip_lo(r[2], r[3]),
++        zip_hi(r[2], r[3]),
++        zip_lo(r[4], r[5]),
++        zip_hi(r[4], r[5]),
++        zip_lo(r[6], r[7]),
++        zip_hi(r[6], r[7]),
++    ];
++    let zero = i16x8_splat(0);
++    let mut mask = 0u64;
++
++    let v = i8x16_shuffle::<0, 1, 4, 5, 2, 3, 16, 17, 6, 7, 8, 9, 12, 13, 10, 11>(t[0], t[2]);
 +    store(&mut q_block[0..8], v);
-+    let v = i8x16_shuffle::<2, 3, 16, 17, 4, 5, 18, 19, 4, 5, 10, 11, 12, 13, 14, 15>(r[2], r[3]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 16, 17, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>(v, r[4]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 22, 23, 12, 13, 14, 15>(v, r[1]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 24, 25, 26, 27>(v, r[0]);
++    mask |= u64::from(i16x8_bitmask(i16x8_eq(v, zero)));
++
++    let v = i8x16_shuffle::<4, 5, 2, 3, 16, 17, 6, 7, 8, 9, 0, 1, 0, 1, 0, 1>(t[2], t[4]);
++    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 30, 31, 0, 1, 0, 1>(v, t[0]);
++    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 20, 21>(v, t[1]);
 +    store(&mut q_block[8..16], v);
-+    let v = i8x16_shuffle::<8, 9, 22, 23, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>(r[1], r[2]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 20, 21, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>(v, r[3]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 18, 19, 8, 9, 10, 11, 12, 13, 20, 21>(v, r[4]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 10, 11, 18, 19, 14, 15>(v, r[5]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 12, 13, 14, 15>(v, r[6]);
++    mask |= u64::from(i16x8_bitmask(i16x8_eq(v, zero))) << 8;
++
++    let v = i8x16_shuffle::<2, 3, 28, 29, 26, 27, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1>(t[1], t[2]);
++    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 20, 21, 18, 19, 0, 1, 22, 23, 24, 25>(v, t[4]);
++    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 12, 13, 14, 15>(v, t[6]);
 +    store(&mut q_block[16..24], v);
-+    let v = i8x16_shuffle::<6, 7, 24, 25, 4, 5, 6, 7, 8, 9, 10, 11, 26, 27, 8, 9>(r[3], r[2]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 26, 27, 6, 7, 8, 9, 28, 29, 12, 13, 14, 15>(v, r[1]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 28, 29, 30, 31, 10, 11, 12, 13, 14, 15>(v, r[0]);
++    mask |= u64::from(i16x8_bitmask(i16x8_eq(v, zero))) << 16;
++
++    let v = i8x16_shuffle::<14, 15, 16, 17, 0, 1, 0, 1, 0, 1, 0, 1, 20, 21, 18, 19>(t[2], t[3]);
++    let v = i8x16_shuffle::<0, 1, 2, 3, 22, 23, 24, 25, 28, 29, 26, 27, 12, 13, 14, 15>(v, t[1]);
 +    store(&mut q_block[24..32], v);
-+    let v = i8x16_shuffle::<6, 7, 20, 21, 4, 5, 6, 7, 8, 9, 10, 11, 22, 23, 8, 9>(r[4], r[5]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 18, 19, 6, 7, 8, 9, 20, 21, 12, 13, 14, 15>(v, r[6]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 16, 17, 18, 19, 10, 11, 12, 13, 14, 15>(v, r[7]);
++    mask |= u64::from(i16x8_bitmask(i16x8_eq(v, zero))) << 24;
++
++    let v =
++        i8x16_shuffle::<12, 13, 10, 11, 20, 21, 18, 19, 22, 23, 24, 25, 14, 15, 0, 1>(t[4], t[6]);
++    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17>(v, t[5]);
 +    store(&mut q_block[32..40], v);
-+    let v = i8x16_shuffle::<10, 11, 28, 29, 4, 5, 30, 31, 12, 13, 10, 11, 12, 13, 14, 15>(r[3], r[2]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 30, 31, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>(v, r[1]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 26, 27, 12, 13, 14, 15>(v, r[4]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 24, 25, 14, 15>(v, r[5]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 22, 23>(v, r[6]);
++    mask |= u64::from(i16x8_bitmask(i16x8_eq(v, zero))) << 32;
++
++    let v = i8x16_shuffle::<6, 7, 8, 9, 30, 31, 12, 13, 10, 11, 0, 1, 0, 1, 0, 1>(t[3], t[1]);
++    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 20, 21, 18, 19, 0, 1>(v, t[5]);
++    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 28, 29>(v, t[6]);
 +    store(&mut q_block[40..48], v);
-+    let v = i8x16_shuffle::<4, 5, 6, 7, 24, 25, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>(r[7], r[6]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 26, 27, 8, 9, 10, 11, 12, 13, 28, 29>(v, r[5]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 28, 29, 10, 11, 30, 31, 14, 15>(v, r[4]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 30, 31, 12, 13, 14, 15>(v, r[3]);
++    mask |= u64::from(i16x8_bitmask(i16x8_eq(v, zero))) << 40;
++
++    let v = i8x16_shuffle::<10, 11, 14, 15, 16, 17, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1>(t[6], t[7]);
++    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 22, 23, 24, 25, 0, 1, 28, 29, 26, 27>(v, t[5]);
++    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 30, 31, 12, 13, 14, 15>(v, t[3]);
 +    store(&mut q_block[48..56], v);
-+    let v = i8x16_shuffle::<10, 11, 24, 25, 26, 27, 12, 13, 8, 9, 14, 15, 28, 29, 30, 31>(r[6], r[7]);
-+    let v = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 30, 31, 10, 11, 12, 13, 14, 15>(v, r[5]);
++    mask |= u64::from(i16x8_bitmask(i16x8_eq(v, zero))) << 48;
++
++    let v = i8x16_shuffle::<4, 5, 2, 3, 6, 7, 8, 9, 30, 31, 12, 13, 10, 11, 14, 15>(t[7], t[5]);
 +    store(&mut q_block[56..64], v);
++    mask |= u64::from(i16x8_bitmask(i16x8_eq(v, zero))) << 56;
++
++    !mask
 +}
 +
 +/// Bit i is set when `block[i] != 0`.
@@ -606,10 +1494,10 @@ index 0000000..68cd927
 +    let mut mask = 0u64;
 +    for i in 0..8 {
 +        let v = load(&block[i * 8..i * 8 + 8]);
-+        let bits = i16x8_bitmask(i16x8_ne(v, zero));
++        let bits = i16x8_bitmask(i16x8_eq(v, zero));
 +        mask |= u64::from(bits) << (i * 8);
 +    }
-+    mask
++    !mask
 +}
 +
 +/// Samples an 8x8 block, level-shifted to i16, as eight row vectors.
@@ -625,140 +1513,339 @@ index 0000000..68cd927
 +    width: usize,
 +) -> [v128; 8] {
 +    let bias = i16x8_splat(128);
-+    // A plain loop rather than `array::from_fn`, whose closure did not
-+    // inline and returned the rows through memory.
++    let mut rows = [bias; 8];
++    let step = row_stride * width;
++    let base = start_y * width + start_x;
++    let last_row = base + 7 * step;
++    if col_stride == 1 && last_row + 8 <= data.len() {
++        let mut off = base;
++        for out in &mut rows {
++            let v = load_u64_zero(data[off..off + 8].try_into().unwrap());
++            *out = i16x8_sub(u16x8_extend_low_u8x16(v), bias);
++            off += step;
++        }
++        return rows;
++    }
++    if col_stride == 2 && last_row + 16 <= data.len() {
++        let mask = u16x8_splat(0xff);
++        let mut off = base;
++        for out in &mut rows {
++            let v = load_u8x16(data[off..off + 16].try_into().unwrap());
++            *out = i16x8_sub(v128_and(v, mask), bias);
++            off += step;
++        }
++        return rows;
++    }
++    sample_rows_fallback(data, base, col_stride, step, bias)
++}
++
++/// Bounds-checked sampler for the strides the two vectorized loads do not
++/// cover, kept out of line so no call site unrolls its 64 bounds checks.
++#[cold]
++#[inline(never)]
++fn sample_rows_fallback(
++    data: &[u8],
++    base: usize,
++    col_stride: usize,
++    step: usize,
++    bias: v128,
++) -> [v128; 8] {
 +    let mut rows = [bias; 8];
 +    for (y, out) in rows.iter_mut().enumerate() {
-+        let start = (start_y + y * row_stride) * width + start_x;
-+        let row = match col_stride {
-+            1 => {
-+                let src: &[u8; 8] = data[start..start + 8].try_into().unwrap();
-+                // SAFETY: `src` is exactly 8 readable bytes.
-+                let v = unsafe { v128_load64_zero(src.as_ptr() as *const u64) };
-+                u16x8_extend_low_u8x16(v)
-+            }
-+            2 if start + 16 <= data.len() => {
-+                let src: &[u8; 16] = data[start..start + 16].try_into().unwrap();
-+                // SAFETY: `src` is exactly 16 readable bytes.
-+                let v = unsafe { v128_load(src.as_ptr() as *const v128) };
-+                // Keeping the low byte of each u16 lane selects even pixels.
-+                v128_and(v, u16x8_splat(0xff))
-+            }
-+            _ => {
-+                let row: [i16; 8] =
-+                    core::array::from_fn(|x| i16::from(data[start + x * col_stride]));
-+                load(&row)
-+            }
-+        };
-+        *out = i16x8_sub(row, bias);
++        let start = base + y * step;
++        let row: [i16; 8] = core::array::from_fn(|x| i16::from(data[start + x * col_stride]));
++        *out = i16x8_sub(load(&row), bias);
 +    }
 +    rows
 +}
 +
-+/// Converts 4 RGBA pixels (one per i32 lane) to one YCbCr channel.
++/// Unpacks 4 RGBA pixels into `[R, G]` and `[B, G]` `i16x8` pairs for `vpmaddwd`.
 +#[inline(always)]
-+fn ycbcr_channel(r: v128, g: v128, b: v128, cr: i32, cg: i32, cb: i32, offset: i32) -> v128 {
-+    let sum = i32x4_add(i32x4_add(mul(r, cr), mul(g, cg)), mul(b, cb));
-+    i32x4_shr(i32x4_add(sum, i32x4_splat(offset + 0x7FFF)), 16)
++fn unpack_rg_bg(px: v128) -> (v128, v128) {
++    let bytes = i8x16_shuffle::<0, 1, 4, 5, 8, 9, 12, 13, 2, 1, 6, 5, 10, 9, 14, 13>(px, px);
++    (
++        u16x8_extend_low_u8x16(bytes),
++        u16x8_extend_high_u8x16(bytes),
++    )
++}
++
++/// Converts 4 RGBA pixels (via `rg`/`bg` `i16x8` pairs) to luma using `i32x4.dot_i16x8_s`
++/// (`vpmaddwd` on x86-64: 2 single-uop instructions instead of 3× 2-uop `vpmulld`).
++/// Exact match: `19595*R + (19235 + 19235)*G + 7471*B = 19595*R + 38470*G + 7471*B`.
++#[inline(always)]
++fn y_from_rg_bg(rg: v128, bg: v128) -> v128 {
++    let k_rg = i16x8(19595, 19235, 19595, 19235, 19595, 19235, 19595, 19235);
++    let k_bg = i16x8(7471, 19235, 7471, 19235, 7471, 19235, 7471, 19235);
++    let sum = i32x4_add(i32x4_dot_i16x8(rg, k_rg), i32x4_dot_i16x8(bg, k_bg));
++    i32x4_shr(i32x4_add(sum, i32x4_splat(0x7FFF)), 16)
 +}
 +
 +#[inline(always)]
-+fn narrow_u8(v: [v128; 4]) -> [u8; 16] {
-+    let v = u8x16_narrow_i16x8(
-+        i16x8_narrow_i32x4(v[0], v[1]),
-+        i16x8_narrow_i32x4(v[2], v[3]),
++fn cb_from_rg(px: v128, rg: v128) -> v128 {
++    let k_cb = i16x8(
++        -11059, -21709, -11059, -21709, -11059, -21709, -11059, -21709,
 +    );
-+    let mut out = [0u8; 16];
-+    // SAFETY: `out` is exactly 16 writable bytes.
-+    unsafe { v128_store(out.as_mut_ptr() as *mut v128, v) };
-+    out
++    // B sits in bits 16..23 of RGBA; `(px & 0x00FF_0000) >> 1` equals `B << 15`.
++    let b_term = u32x4_shr(v128_and(px, u32x4_splat(0x00FF_0000)), 1);
++    let sum = i32x4_add(i32x4_dot_i16x8(rg, k_cb), b_term);
++    i32x4_shr(i32x4_add(sum, i32x4_splat((128 << 16) + 0x7FFF)), 16)
++}
++
++#[inline(always)]
++fn cr_from_bg(px: v128, bg: v128) -> v128 {
++    let k_cr = i16x8(-5329, -27439, -5329, -27439, -5329, -27439, -5329, -27439);
++    let r_term = i32x4_shl(v128_and(px, u32x4_splat(0x0000_00FF)), 15);
++    let sum = i32x4_add(i32x4_dot_i16x8(bg, k_cr), r_term);
++    i32x4_shr(i32x4_add(sum, i32x4_splat((128 << 16) + 0x7FFF)), 16)
++}
++
++/// Packs the low byte of each `i32` lane of `a` and `b` into bytes 0..8.
++#[inline(always)]
++fn pack_u8x8(a: v128, b: v128) -> v128 {
++    i8x16_shuffle::<0, 4, 8, 12, 16, 20, 24, 28, 0, 1, 2, 3, 4, 5, 6, 7>(a, b)
++}
++
++/// Packs the low bytes of four `i32x4` vectors into `u8x16`. Every channel
++/// stays in 0..=255 for `u8` inputs, so the low byte is the exact result.
++#[inline(always)]
++fn pack_u8x16(a: v128, b: v128, c: v128, d: v128) -> v128 {
++    let lo = pack_u8x8(a, b);
++    let hi = pack_u8x8(c, d);
++    i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23>(lo, hi)
++}
++
++/// YCbCr of the last solid 16-pixel run, reused when the next run repeats it.
++struct SolidCache {
++    rgba: u32,
++    y: u8,
++    cb: u8,
++    cr: u8,
++}
++
++/// Converts one 64-byte run of 16 RGBA pixels into the Y/Cb/Cr row chunks.
++/// `CHROMA` and `EVEN` are const, so each instantiation drops the channel
++/// work and branches it does not need. Inlined into `fill_slice`'s loops.
++#[inline(always)]
++fn fill_chunk<const CHROMA: bool, const EVEN: bool>(
++    chunk: &[u8; 64],
++    y_out: &mut [u8; 16],
++    cb_out: &mut [u8; 16],
++    cr_out: &mut [u8; 16],
++    cache: &mut SolidCache,
++) {
++    let first2 = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
++    if (first2 as u32) == (first2 >> 32) as u32 {
++        let (p0, p1, p2, p3) = (
++            load_u8x16(chunk[0..16].try_into().unwrap()),
++            load_u8x16(chunk[16..32].try_into().unwrap()),
++            load_u8x16(chunk[32..48].try_into().unwrap()),
++            load_u8x16(chunk[48..64].try_into().unwrap()),
++        );
++        let px0 = first2 as u32;
++        let splat0 = u32x4_splat(px0);
++        let diff = v128_or(
++            v128_or(v128_xor(p0, splat0), v128_xor(p1, splat0)),
++            v128_or(v128_xor(p2, splat0), v128_xor(p3, splat0)),
++        );
++        if !v128_any_true(diff) {
++            if px0 != cache.rgba {
++                let (yv, cbv, crv) = rgb_to_ycbcr(
++                    (px0 & 0xff) as u8,
++                    ((px0 >> 8) & 0xff) as u8,
++                    ((px0 >> 16) & 0xff) as u8,
++                );
++                *cache = SolidCache {
++                    rgba: px0,
++                    y: yv,
++                    cb: cbv,
++                    cr: crv,
++                };
++            }
++            store_u8x16(y_out, u8x16_splat(cache.y));
++            if CHROMA {
++                store_u8x16(cb_out, u8x16_splat(cache.cb));
++                store_u8x16(cr_out, u8x16_splat(cache.cr));
++            }
++            return;
++        }
++    }
++
++    // Load pixels 0..7 first, narrow/consume them, then load 8..15 so
++    // p2/p3 never overlap p0/p1 on x86-64's 16-XMM register file.
++    let p0 = load_u8x16(chunk[0..16].try_into().unwrap());
++    let p1 = load_u8x16(chunk[16..32].try_into().unwrap());
++
++    if !CHROMA {
++        let (rg0, bg0) = unpack_rg_bg(p0);
++        let y0 = y_from_rg_bg(rg0, bg0);
++        let (rg1, bg1) = unpack_rg_bg(p1);
++        let y1 = y_from_rg_bg(rg1, bg1);
++        let p2 = load_u8x16(chunk[32..48].try_into().unwrap());
++        let p3 = load_u8x16(chunk[48..64].try_into().unwrap());
++        let (rg2, bg2) = unpack_rg_bg(p2);
++        let y2 = y_from_rg_bg(rg2, bg2);
++        let (rg3, bg3) = unpack_rg_bg(p3);
++        let y3 = y_from_rg_bg(rg3, bg3);
++        store_u8x16(y_out, pack_u8x16(y0, y1, y2, y3));
++    } else if EVEN {
++        let (rg0, bg0) = unpack_rg_bg(p0);
++        let y0 = y_from_rg_bg(rg0, bg0);
++        let (rg1, bg1) = unpack_rg_bg(p1);
++        let y1 = y_from_rg_bg(rg1, bg1);
++        let px_e0 = i32x4_shuffle::<0, 2, 4, 6>(p0, p1);
++        let (rge0, bge0) = unpack_rg_bg(px_e0);
++        let (cb0, cr0) = (cb_from_rg(px_e0, rge0), cr_from_bg(px_e0, bge0));
++
++        let p2 = load_u8x16(chunk[32..48].try_into().unwrap());
++        let p3 = load_u8x16(chunk[48..64].try_into().unwrap());
++        let (rg2, bg2) = unpack_rg_bg(p2);
++        let y2 = y_from_rg_bg(rg2, bg2);
++        let (rg3, bg3) = unpack_rg_bg(p3);
++        let y3 = y_from_rg_bg(rg3, bg3);
++        let px_e1 = i32x4_shuffle::<0, 2, 4, 6>(p2, p3);
++        let (rge1, bge1) = unpack_rg_bg(px_e1);
++        let (cb1, cr1) = (cb_from_rg(px_e1, rge1), cr_from_bg(px_e1, bge1));
++
++        let both = pack_u8x16(cb0, cb1, cr0, cr1);
++        let cb = i8x16_shuffle::<0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7>(both, both);
++        let cr =
++            i8x16_shuffle::<8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15>(both, both);
++        store_u8x16(y_out, pack_u8x16(y0, y1, y2, y3));
++        store_u8x16(cb_out, cb);
++        store_u8x16(cr_out, cr);
++    } else {
++        let (rg0, bg0) = unpack_rg_bg(p0);
++        let (y0, cb0, cr0) = (
++            y_from_rg_bg(rg0, bg0),
++            cb_from_rg(p0, rg0),
++            cr_from_bg(p0, bg0),
++        );
++        let (rg1, bg1) = unpack_rg_bg(p1);
++        let (y1, cb1, cr1) = (
++            y_from_rg_bg(rg1, bg1),
++            cb_from_rg(p1, rg1),
++            cr_from_bg(p1, bg1),
++        );
++        let p2 = load_u8x16(chunk[32..48].try_into().unwrap());
++        let p3 = load_u8x16(chunk[48..64].try_into().unwrap());
++        let (rg2, bg2) = unpack_rg_bg(p2);
++        let (y2, cb2, cr2) = (
++            y_from_rg_bg(rg2, bg2),
++            cb_from_rg(p2, rg2),
++            cr_from_bg(p2, bg2),
++        );
++        let (rg3, bg3) = unpack_rg_bg(p3);
++        let (y3, cb3, cr3) = (
++            y_from_rg_bg(rg3, bg3),
++            cb_from_rg(p3, rg3),
++            cr_from_bg(p3, bg3),
++        );
++
++        store_u8x16(y_out, pack_u8x16(y0, y1, y2, y3));
++        store_u8x16(cb_out, pack_u8x16(cb0, cb1, cb2, cb3));
++        store_u8x16(cr_out, pack_u8x16(cr0, cr1, cr2, cr3));
++    }
 +}
 +
 +/// RGBA input with SIMD128 color conversion. Same output as `RgbaImage`.
 +pub(crate) struct RgbaImageSimd128<'a>(pub &'a [u8], pub u16, pub u16);
 +
 +impl RgbaImageSimd128<'_> {
-+    /// Converts row `y`. Without `CHROMA` only luma is computed and the
-+    /// chroma buffers get zeros of the same length, for rows the encoder
-+    /// never reads chroma from. With `EVEN`, chroma is computed for even
-+    /// pixels and copied into the odd ones after them, for rows the
-+    /// encoder reads chroma from only at even columns. The last pixel
-+    /// still gets its own chroma, because edge padding repeats it: a
-+    /// 16-pixel chunk ends on an odd pixel, but a width that is a multiple
-+    /// of 16 needs no padding, and any other width ends in the scalar
-+    /// remainder below.
-+    #[inline(always)]
-+    fn fill_row<const CHROMA: bool, const EVEN: bool>(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
++    /// Drop-free SIMD128 RGBA->YCbCr converter writing directly into
++    /// pre-allocated row slices (`len >= width`). Keeps live `v128` vectors
++    /// within x86-64's 16-XMM budget and leaves `cb_out`/`cr_out` untouched
++    /// when `CHROMA` is `false`.
++    #[inline(never)]
++    fn fill_slice<const CHROMA: bool, const EVEN: bool>(
++        &self,
++        y: u16,
++        y_out: &mut [u8],
++        cb_out: &mut [u8],
++        cr_out: &mut [u8],
++    ) {
 +        let width = usize::from(self.1);
 +        let start = usize::from(y) * width * 4;
 +        let line = &self.0[start..start + width * 4];
-+        let byte = u32x4_splat(0xff);
 +
-+        let mut chunks = line.chunks_exact(64);
-+        for chunk in &mut chunks {
-+            let mut pxs = [i32x4_splat(0); 4];
-+            let mut ys = pxs;
-+            let mut cbs = pxs;
-+            let mut crs = pxs;
-+            for i in 0..4 {
-+                let src: &[u8; 16] = chunk[i * 16..i * 16 + 16].try_into().unwrap();
-+                // SAFETY: `src` is exactly 16 readable bytes.
-+                let px = unsafe { v128_load(src.as_ptr() as *const v128) };
-+                pxs[i] = px;
-+                let r = v128_and(px, byte);
-+                let g = v128_and(u32x4_shr(px, 8), byte);
-+                let b = v128_and(u32x4_shr(px, 16), byte);
-+                ys[i] = ycbcr_channel(r, g, b, 19595, 38470, 7471, 0);
-+                if CHROMA && !EVEN {
-+                    cbs[i] = ycbcr_channel(r, g, b, -11059, -21709, 32768, 128 << 16);
-+                    crs[i] = ycbcr_channel(r, g, b, 32768, -27439, -5329, 128 << 16);
-+                }
++        let simd_chunks = width / 16;
++        let simd_bytes = simd_chunks * 16;
++        assert!(y_out.len() >= width);
++        if CHROMA {
++            assert!(cb_out.len() >= width && cr_out.len() >= width);
++        }
++
++        // Scalar cached YCbCr for solid 16-pixel runs (0 XMM regs held live across
++        // the non-solid SIMD loop on x86-64's 16-XMM register file).
++        let mut cache = SolidCache {
++            rgba: u32::MAX,
++            y: 255,
++            cb: 128,
++            cr: 128,
++        };
++
++        let (in_chunks, tail) = line.as_chunks::<64>();
++        let (y_chunks, _) = y_out[..simd_bytes].as_chunks_mut::<16>();
++        if CHROMA {
++            let (cb_chunks, _) = cb_out[..simd_bytes].as_chunks_mut::<16>();
++            let (cr_chunks, _) = cr_out[..simd_bytes].as_chunks_mut::<16>();
++            let runs = in_chunks
++                .iter()
++                .zip(y_chunks.iter_mut())
++                .zip(cb_chunks.iter_mut().zip(cr_chunks.iter_mut()));
++            for ((chunk, y), (cb, cr)) in runs {
++                fill_chunk::<true, EVEN>(chunk, y, cb, cr, &mut cache);
 +            }
-+            buffers[0].extend_from_slice(&narrow_u8(ys));
-+            if CHROMA && EVEN {
-+                for i in 0..2 {
-+                    let px = i32x4_shuffle::<0, 2, 4, 6>(pxs[2 * i], pxs[2 * i + 1]);
-+                    let r = v128_and(px, byte);
-+                    let g = v128_and(u32x4_shr(px, 8), byte);
-+                    let b = v128_and(u32x4_shr(px, 16), byte);
-+                    cbs[i] = ycbcr_channel(r, g, b, -11059, -21709, 32768, 128 << 16);
-+                    crs[i] = ycbcr_channel(r, g, b, 32768, -27439, -5329, 128 << 16);
-+                }
-+                // Bytes 0..8 are the even pixels' Cb, 8..16 their Cr.
-+                let both = u8x16_narrow_i16x8(
-+                    i16x8_narrow_i32x4(cbs[0], cbs[1]),
-+                    i16x8_narrow_i32x4(crs[0], crs[1]),
-+                );
-+                let cb = i8x16_shuffle::<0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7>(both, both);
-+                let cr = i8x16_shuffle::<8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15>(
-+                    both, both,
-+                );
-+                for (buffer, v) in buffers[1..3].iter_mut().zip([cb, cr]) {
-+                    let mut out = [0u8; 16];
-+                    // SAFETY: `out` is exactly 16 writable bytes.
-+                    unsafe { v128_store(out.as_mut_ptr() as *mut v128, v) };
-+                    buffer.extend_from_slice(&out);
-+                }
-+            } else if CHROMA {
-+                buffers[1].extend_from_slice(&narrow_u8(cbs));
-+                buffers[2].extend_from_slice(&narrow_u8(crs));
++        } else {
++            // `CHROMA = false` never reads the chroma chunks; unused scratch
++            // chunks keep one inlined loop body shared by both instantiations.
++            let mut cb_scratch = [0u8; 16];
++            let mut cr_scratch = [0u8; 16];
++            for (chunk, y) in in_chunks.iter().zip(y_chunks.iter_mut()) {
++                fill_chunk::<false, EVEN>(chunk, y, &mut cb_scratch, &mut cr_scratch, &mut cache);
 +            }
 +        }
 +
-+        for px in chunks.remainder().chunks_exact(4) {
-+            let (y, cb, cr) = rgb_to_ycbcr(px[0], px[1], px[2]);
-+            buffers[0].push(y);
++        let mut col = simd_bytes;
++        for px in tail.chunks_exact(4) {
++            let (yv, cbv, crv) = rgb_to_ycbcr(px[0], px[1], px[2]);
++            y_out[col] = yv;
 +            if CHROMA {
-+                buffers[1].push(cb);
-+                buffers[2].push(cr);
++                cb_out[col] = cbv;
++                cr_out[col] = crv;
 +            }
++            col += 1;
 +        }
 +
-+        if !CHROMA {
-+            for chroma in &mut buffers[1..3] {
-+                chroma.resize(chroma.len() + width, 0);
++        if width > 0 && y_out.len() > width {
++            let last_y = y_out[width - 1];
++            y_out[width..].fill(last_y);
++            if CHROMA {
++                let last_cb = cb_out[width - 1];
++                let last_cr = cr_out[width - 1];
++                cb_out[width..].fill(last_cb);
++                cr_out[width..].fill(last_cr);
 +            }
 +        }
++    }
++
++    /// Converts row `y` into `Vec` buffers by delegating to `fill_slice`.
++    /// Sharing `fill_slice` across both `fill_row` and `fill_row_slices` keeps
++    /// each SIMD loop out-of-line past `wasm-opt`'s single-caller inliner.
++    fn fill_row(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
++        let width = usize::from(self.1);
++        let y_off = buffers[0].len();
++        let cb_off = buffers[1].len();
++        let cr_off = buffers[2].len();
++        buffers[0].resize(y_off + width, 0);
++        buffers[1].resize(cb_off + width, 0);
++        buffers[2].resize(cr_off + width, 0);
++        let [b0, b1, b2, _] = buffers;
++        self.fill_slice::<true, false>(
++            y,
++            &mut b0[y_off..y_off + width],
++            &mut b1[cb_off..cb_off + width],
++            &mut b2[cr_off..cr_off + width],
++        );
 +    }
 +}
 +
@@ -776,76 +1863,410 @@ index 0000000..68cd927
 +    }
 +
 +    fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
-+        self.fill_row::<true, false>(y, buffers);
++        self.fill_row(y, buffers);
 +    }
 +
-+    fn fill_buffers_first_only(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
-+        self.fill_row::<false, false>(y, buffers);
-+    }
++    const SUPPORTS_SLICE_FILL: bool = true;
 +
-+    fn fill_buffers_even_others(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
-+        self.fill_row::<true, true>(y, buffers);
++    #[inline(always)]
++    fn fill_row_slices(
++        &self,
++        y: u16,
++        chroma: bool,
++        even: bool,
++        y_out: &mut [u8],
++        cb_out: &mut [u8],
++        cr_out: &mut [u8],
++    ) {
++        if !chroma {
++            self.fill_slice::<false, false>(y, y_out, cb_out, cr_out);
++        } else if even {
++            self.fill_slice::<true, true>(y, y_out, cb_out, cr_out);
++        } else {
++            self.fill_slice::<true, false>(y, y_out, cb_out, cr_out);
++        }
 +    }
 +}
 diff --git a/src/writer.rs b/src/writer.rs
-index d0dc9cc..a620cbf 100644
+index d0dc9cc..c83cba3 100644
 --- a/src/writer.rs
 +++ b/src/writer.rs
-@@ -67,7 +67,10 @@ pub static ZIGZAG: [u8; 64] = [
+@@ -67,7 +67,9 @@ pub static ZIGZAG: [u8; 64] = [
      52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
  ];
-
+ 
 -const BUFFER_SIZE: usize = core::mem::size_of::<usize>() * 8;
 +// A u64 accumulator even on 32-bit targets (wasm32): flushing 8 bytes at
 +// a time halves the flush count there, and the bitstream is unchanged
 +// because bytes only ever leave the accumulator whole.
-+const BUFFER_SIZE: usize = 64;
-
+ 
  /// A no_std alternative for `std::io::Write`
  ///
-@@ -107,7 +110,7 @@ impl<W: std::io::Write + ?Sized> JfifWrite for W {
-
+@@ -105,10 +107,54 @@ impl<W: std::io::Write + ?Sized> JfifWrite for W {
+     }
+ }
+ 
++const BUFFER_SIZE: usize = 64;
++
++/// Inline staging buffer for entropy bytes so hot `write_bits` flushes
++/// never call `W::write_all` / `Vec::reserve` per 8-byte word.
++const STAGE_BUF_LEN: usize = 4096;
++/// Extra 16-byte headroom so masked `out` windows prove in-bounds.
++const STAGE_BUF_ALLOC: usize = STAGE_BUF_LEN + 16;
++
++/// Big-endian byte serialization of a 64-bit bit-buffer word.
++/// Wasm lacks `i64.bswap`, so `u64::to_be_bytes` lowers to ~28 scalar ops
++/// that clobber GPRs; `i8x16_shuffle` compiles to a single `vpshufb`.
++#[inline(always)]
++fn be_bytes_u64(v: u64) -> [u8; 8] {
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    {
++        use core::arch::wasm32::{i8x16_shuffle, u64x2, u64x2_extract_lane};
++        let vec = u64x2(v, 0);
++        let swapped =
++            i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 8, 9, 10, 11, 12, 13, 14, 15>(vec, vec);
++        u64x2_extract_lane::<0>(swapped).to_le_bytes()
++    }
++    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++    {
++        v.to_be_bytes()
++    }
++}
++
++#[cold]
++#[inline(never)]
++fn write_stuffed_word(dst: &mut [u8; 16], bb: u64) -> usize {
++    let mut n = 0;
++    for b in bb.to_be_bytes() {
++        dst[n] = b;
++        n += 1;
++        if b == 0xFF {
++            dst[n] = 0x00;
++            n += 1;
++        }
++    }
++    n
++}
++
  pub(crate) struct JfifWriter<W: JfifWrite> {
      w: W,
 -    bit_buffer: usize,
 +    bit_buffer: u64,
      free_bits: i8,
++    buf: [u8; STAGE_BUF_ALLOC],
++    buf_len: usize,
  }
-
-@@ -167,7 +170,6 @@ impl<W: JfifWrite> JfifWriter<W> {
+ 
+ impl<W: JfifWrite> JfifWriter<W> {
+@@ -117,27 +163,50 @@ impl<W: JfifWrite> JfifWriter<W> {
+             w,
+             bit_buffer: 0,
+             free_bits: BUFFER_SIZE as i8,
++            buf: [0u8; STAGE_BUF_ALLOC],
++            buf_len: 0,
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn flush_buf(&mut self) -> Result<(), EncodingError> {
++        let len = self.buf_len;
++        if len > 0 {
++            self.buf_len = 0;
++            self.w.write_all(&self.buf[..len])?;
+         }
++        Ok(())
      }
-
+ 
+     #[inline(always)]
+     pub fn write(&mut self, buf: &[u8]) -> Result<(), EncodingError> {
++        if self.buf_len > 0 {
++            self.flush_buf()?;
++        }
+         self.w.write_all(buf)
+     }
+ 
+     #[inline(always)]
+     pub fn write_u8(&mut self, value: u8) -> Result<(), EncodingError> {
++        if self.buf_len > 0 {
++            self.flush_buf()?;
++        }
+         self.w.write_all(&[value])
+     }
+ 
+     #[inline(always)]
+     pub fn write_u16(&mut self, value: u16) -> Result<(), EncodingError> {
++        if self.buf_len > 0 {
++            self.flush_buf()?;
++        }
+         self.w.write_all(&value.to_be_bytes())
+     }
+ 
+     pub fn finalize_bit_buffer(&mut self) -> Result<(), EncodingError> {
+         self.write_bits(0x7F, 7)?;
+         self.flush_bit_buffer()?;
++        self.flush_buf()?;
+         self.bit_buffer = 0;
+         self.free_bits = BUFFER_SIZE as i8;
+ 
+@@ -145,48 +214,53 @@ impl<W: JfifWrite> JfifWriter<W> {
+     }
+ 
+     pub fn flush_bit_buffer(&mut self) -> Result<(), EncodingError> {
++        if self.buf_len + 16 > STAGE_BUF_LEN {
++            self.flush_buf()?;
++        }
+         while self.free_bits <= (BUFFER_SIZE as i8 - 8) {
+-            self.flush_byte_from_bit_buffer(self.free_bits)?;
++            let value =
++                ((self.bit_buffer >> (BUFFER_SIZE as i8 - 8 - self.free_bits)) & 0xFF) as u8;
++            self.buf[self.buf_len] = value;
++            self.buf_len += 1;
++            if value == 0xFF {
++                self.buf[self.buf_len] = 0x00;
++                self.buf_len += 1;
++            }
+             self.free_bits += 8;
+         }
+ 
+         Ok(())
+     }
+ 
+-    #[inline(always)]
+-    fn flush_byte_from_bit_buffer(&mut self, free_bits: i8) -> Result<(), EncodingError> {
+-        let value = (self.bit_buffer >> (BUFFER_SIZE as i8 - 8 - free_bits)) & 0xFF;
+-
+-        self.write_u8(value as u8)?;
+-
+-        if value == 0xFF {
+-            self.write_u8(0x00)?;
++    #[cold]
++    #[inline(never)]
++    fn write_bit_buffer_slow(&mut self, bb: u64) -> Result<(), EncodingError> {
++        if self.buf_len + 16 > STAGE_BUF_LEN {
++            self.flush_buf()?;
+         }
+-
++        let len = self.buf_len;
++        let dst: &mut [u8; 16] = (&mut self.buf[len..len + 16]).try_into().unwrap();
++        self.buf_len = len + write_stuffed_word(dst, bb);
+         Ok(())
+     }
+ 
      #[inline(always)]
 -    #[allow(overflowing_literals)]
      fn write_bit_buffer(&mut self) -> Result<(), EncodingError> {
-         if (self.bit_buffer
-             & 0x8080808080808080
-@@ -183,9 +185,10 @@ impl<W: JfifWrite> JfifWriter<W> {
+-        if (self.bit_buffer
+-            & 0x8080808080808080
+-            & !(self.bit_buffer.wrapping_add(0x0101010101010101)))
+-            != 0
+-        {
+-            for i in 0..(BUFFER_SIZE / 8) {
+-                self.flush_byte_from_bit_buffer((i * 8) as i8)?;
+-            }
++        let bb = self.bit_buffer;
++        let has_ff = (bb & 0x8080_8080_8080_8080 & !(bb.wrapping_add(0x0101_0101_0101_0101))) != 0;
++        let len = self.buf_len;
++        if !has_ff && len + 8 <= STAGE_BUF_LEN {
++            self.buf[len..len + 8].copy_from_slice(&be_bytes_u64(bb));
++            self.buf_len = len + 8;
+             Ok(())
+         } else {
+-            self.w.write_all(&self.bit_buffer.to_be_bytes())
++            self.write_bit_buffer_slow(bb)
          }
      }
-
+ 
+-    pub fn write_bits(&mut self, value: u32, size: u8) -> Result<(), EncodingError> {
 +    #[inline(always)]
-     pub fn write_bits(&mut self, value: u32, size: u8) -> Result<(), EncodingError> {
++    pub fn write_bits_u64(&mut self, value: u64, size: u8) -> Result<(), EncodingError> {
          let size = size as i8;
 -        let value = value as usize;
-+        let value = u64::from(value);
-
+-
          let free_bits = self.free_bits - size;
-
-@@ -360,27 +363,34 @@ impl<W: JfifWrite> JfifWriter<W> {
+ 
+         if free_bits < 0 {
+@@ -201,6 +275,11 @@ impl<W: JfifWrite> JfifWriter<W> {
+         Ok(())
+     }
+ 
++    #[inline(always)]
++    pub fn write_bits(&mut self, value: u32, size: u8) -> Result<(), EncodingError> {
++        self.write_bits_u64(u64::from(value), size)
++    }
++
+     pub fn write_marker(&mut self, marker: Marker) -> Result<(), EncodingError> {
+         self.write(&[0xFF, marker.into()])
+     }
+@@ -307,8 +386,8 @@ impl<W: JfifWrite> JfifWriter<W> {
+ 
+     #[inline]
+     pub fn huffman_encode(&mut self, val: u8, table: &HuffmanTable) -> Result<(), EncodingError> {
+-        let &(size, code) = table.get_for_value(val);
+-        self.write_bits(code as u32, size)
++        let packed = table.get_packed(val);
++        self.write_bits(packed.code(), packed.bits())
+     }
+ 
+     #[inline]
+@@ -319,10 +398,11 @@ impl<W: JfifWrite> JfifWriter<W> {
+         value: u16,
+         table: &HuffmanTable,
+     ) -> Result<(), EncodingError> {
+-        let &(num_bits, code) = table.get_for_value(symbol);
++        let packed = table.get_packed(symbol);
++        let num_bits = packed.bits();
+ 
+         let mut temp = value as u32;
+-        temp |= (code as u32) << size;
++        temp |= packed.code() << size;
+         let size = size + num_bits;
+ 
+         self.write_bits(temp, size)
+@@ -339,6 +419,34 @@ impl<W: JfifWrite> JfifWriter<W> {
+         self.write_ac_block(block, 1, 64, ac_table)
+     }
+ 
++    #[inline(always)]
++    pub fn write_block_with_mask(
++        &mut self,
++        block: &[i16; 64],
++        ac_nonzero: u64,
++        prev_dc: i16,
++        dc_table: &HuffmanTable,
++        ac_table: &HuffmanTable,
++    ) -> Result<(), EncodingError> {
++        if ac_nonzero == 0 {
++            let diff = block[0] - prev_dc;
++            let (size, value) = get_code(diff);
++            let dc = dc_table.get_packed(size);
++            let eob = ac_table.get_packed(0x00);
++            let dc_bits = dc.bits();
++            let eob_bits = eob.bits();
++            let combined = (((u64::from(dc.code()) << size) | u64::from(value)) << eob_bits)
++                | u64::from(eob.code());
++            return self.write_bits_u64(combined, dc_bits + size + eob_bits);
++        }
++        if self.buf_len + 512 > STAGE_BUF_LEN {
++            self.flush_buf()?;
++        }
++        self.write_nonflat_block_with_mask(block, ac_nonzero, prev_dc, dc_table, ac_table);
++        Ok(())
++    }
++
++    #[inline(always)]
+     pub fn write_dc(
+         &mut self,
+         value: i16,
+@@ -353,6 +461,102 @@ impl<W: JfifWrite> JfifWriter<W> {
+         Ok(())
+     }
+ 
++    /// Encodes DC + all nonzero AC coefficients + EOB for a non-flat block directly
++    /// into `self.buf` using a 64-bit bit buffer. Caller guarantees `self.buf_len + 512 <= STAGE_BUF_LEN`
++    /// (max block is 434 B even with 100% 0xFF stuffing), so this hot kernel cannot fail or flush `self.w`.
++    #[inline(never)]
++    fn write_nonflat_block_with_mask(
++        &mut self,
++        block: &[i16; 64],
++        mut nonzero: u64,
++        prev_dc: i16,
++        dc_table: &HuffmanTable,
++        ac_table: &HuffmanTable,
++    ) {
++        let mut bit_buffer = self.bit_buffer;
++        let mut free_bits = self.free_bits;
++        // The caller flushed until `buf_len + 512 <= STAGE_BUF_LEN`, so the
++        // clamped start keeps the 528-byte window in bounds without a branch.
++        let start = self.buf_len.min(STAGE_BUF_LEN - 512);
++        let out: &mut [u8; 528] = (&mut self.buf[start..start + 528]).try_into().unwrap();
++        let mut out_pos = 0usize;
++
++        macro_rules! put_bits {
++            ($val:expr, $sz:expr) => {{
++                let sz = $sz as i8;
++                let v = u64::from($val);
++                let next_free = free_bits - sz;
++                if next_free < 0 {
++                    let bb = (bit_buffer << (sz + next_free)) | (v >> -next_free);
++                    let has_ff =
++                        (bb & 0x8080_8080_8080_8080 & !(bb.wrapping_add(0x0101_0101_0101_0101)))
++                            != 0;
++                    if !has_ff {
++                        let p = out_pos & 511;
++                        out[p..p + 8].copy_from_slice(&be_bytes_u64(bb));
++                        out_pos += 8;
++                    } else {
++                        let p = out_pos & 511;
++                        let dst: &mut [u8; 16] = (&mut out[p..p + 16]).try_into().unwrap();
++                        out_pos += write_stuffed_word(dst, bb);
++                    }
++                    debug_assert!(
++                        out_pos + 16 <= out.len(),
++                        "JPEG block exceeded 512-byte staging window: out_pos={out_pos}"
++                    );
++                    bit_buffer = v;
++                    free_bits = next_free + BUFFER_SIZE as i8;
++                } else {
++                    free_bits = next_free;
++                    bit_buffer = (bit_buffer << sz) | v;
++                }
++            }};
++        }
++
++        // DC coefficient
++        let diff = block[0] - prev_dc;
++        let (dc_size, dc_val) = get_code(diff);
++        let dc = dc_table.get_packed(dc_size);
++        let dc_combined = u32::from(dc_val) | (dc.code() << dc_size);
++        put_bits!(dc_combined, dc_size + dc.bits());
++
++        // AC coefficients. Clearing the lowest set bit makes `bit` the absolute
++        // index of the next nonzero, so `bit - pos` is its zero run and no
++        // variable right shift is needed. Bit 63 is never set: the caller
++        // shifts `nonzero_mask` right by one.
++        let zrl = ac_table.get_packed(0xF0);
++        let eob = ac_table.get_packed(0x00);
++        let mut pos = 0usize;
++        while nonzero != 0 {
++            let bit = nonzero.trailing_zeros() as usize;
++            nonzero &= nonzero - 1;
++
++            let mut zero_run = bit - pos;
++            while zero_run > 15 {
++                put_bits!(zrl.code(), zrl.bits());
++                zero_run -= 16;
++            }
++
++            let idx = (1 + bit) & 63;
++            let coeff = block[idx];
++            let (size, value) = get_code(coeff);
++            let symbol = ((zero_run as u8) << 4) | size;
++            let packed = ac_table.get_packed(symbol);
++            let combined = u32::from(value) | (packed.code() << size);
++            put_bits!(combined, size + packed.bits());
++
++            pos = bit + 1;
++        }
++
++        if pos < 63 {
++            put_bits!(eob.code(), eob.bits());
++        }
++
++        self.bit_buffer = bit_buffer;
++        self.free_bits = free_bits;
++        self.buf_len += out_pos;
++    }
++
+     pub fn write_ac_block(
+         &mut self,
+         block: &[i16; 64],
+@@ -360,27 +564,34 @@ impl<W: JfifWrite> JfifWriter<W> {
          end: usize,
          ac_table: &HuffmanTable,
      ) -> Result<(), EncodingError> {
 -        let mut zero_run = 0;
-+        // Walk only the nonzero coefficients: bit i is set when
-+        // block[start + i] != 0, and the gap to the next set bit is the
-+        // zero run. Most blocks are mostly zeros after quantization.
-+        let len = end - start;
-+        let mut nonzero = nonzero_mask(block) >> start;
-+        if len < 64 {
-+            nonzero &= (1u64 << len) - 1;
-+        }
-
+-
 -        for &value in &block[start..end] {
 -            if value == 0 {
 -                zero_run += 1;
@@ -854,6 +2275,17 @@ index d0dc9cc..a620cbf 100644
 -                    self.huffman_encode(0xF0, ac_table)?;
 -                    zero_run -= 16;
 -                }
++        // Walk only the nonzero coefficients: bit i is set when
++        // block[start + i] != 0, and the gap to the next set bit is the
++        // zero run. Most blocks are mostly zeros after quantization.
++        let len = end - start;
++        let mut nonzero = nonzero_mask(block) >> start;
++        if len < 64 {
++            nonzero &= (1u64 << len) - 1;
++        }
+ 
+-                let (size, value) = get_code(value);
+-                let symbol = (zero_run << 4) | size;
 +        let mut pos = 0;
 +        while nonzero != 0 {
 +            let skip = nonzero.trailing_zeros() as usize;
@@ -862,34 +2294,41 @@ index d0dc9cc..a620cbf 100644
 +                self.huffman_encode(0xF0, ac_table)?;
 +                zero_run -= 16;
 +            }
-
--                let (size, value) = get_code(value);
--                let symbol = (zero_run << 4) | size;
+ 
+-                self.huffman_encode_value(size, symbol, value, ac_table)?;
 +            let (size, value) = get_code(block[start + pos + skip]);
 +            let symbol = ((zero_run as u8) << 4) | size;
-
--                self.huffman_encode_value(size, symbol, value, ac_table)?;
-+            self.huffman_encode_value(size, symbol, value, ac_table)?;
-
+ 
 -                zero_run = 0;
 -            }
++            self.huffman_encode_value(size, symbol, value, ac_table)?;
++
 +            pos += skip + 1;
 +            nonzero = (nonzero >> skip) >> 1;
          }
-
+ 
 -        if zero_run > 0 {
 +        if pos < len {
              self.huffman_encode(0x00, ac_table)?;
          }
-
-@@ -468,3 +478,16 @@ pub(crate) fn get_code(value: i16) -> (u8, u16) {
-
+ 
+@@ -452,7 +663,7 @@ impl<W: JfifWrite> JfifWriter<W> {
+     }
+ }
+ 
+-#[inline]
++#[inline(always)]
+ pub(crate) fn get_code(value: i16) -> (u8, u16) {
+     let temp = value - (value.is_negative() as i16);
+     let temp2 = value.abs();
+@@ -468,3 +679,38 @@ pub(crate) fn get_code(value: i16) -> (u8, u16) {
+ 
      (num_bits as u8, coefficient as u16)
  }
 +
 +/// Bit i is set when `block[i] != 0`.
 +#[inline(always)]
-+fn nonzero_mask(block: &[i16; 64]) -> u64 {
++pub(crate) fn nonzero_mask(block: &[i16; 64]) -> u64 {
 +    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 +    return crate::wasm_simd::nonzero_mask_simd128(block);
 +
@@ -898,4 +2337,26 @@ index d0dc9cc..a620cbf 100644
 +        .iter()
 +        .enumerate()
 +        .fold(0, |mask, (i, &v)| mask | (u64::from(v != 0) << i))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::huffman::HuffmanTable;
++
++    #[test]
++    fn worst_case_block_stays_inside_520_byte_window() {
++        let dc = HuffmanTable::default_luma_dc();
++        let ac = HuffmanTable::default_luma_ac();
++        let mut block = [0i16; 64];
++        block[0] = 1023;
++        for (i, c) in block.iter_mut().enumerate().skip(1) {
++            *c = if i % 2 == 0 { 1023 } else { -1023 };
++        }
++        let mut out = alloc::vec::Vec::new();
++        let mut w = JfifWriter::new(&mut out);
++        w.write_block_with_mask(&block, nonzero_mask(&block) >> 1, -1023, &dc, &ac)
++            .unwrap();
++        assert!(w.buf_len <= 512, "buf_len {} exceeded window", w.buf_len);
++    }
 +}
