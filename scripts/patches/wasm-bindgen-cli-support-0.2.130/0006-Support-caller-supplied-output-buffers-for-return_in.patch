@@ -1,0 +1,418 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Wed, 16 Dec 2026 07:54:50 +0000
+Subject: [PATCH] Support caller-supplied output buffers for return_into
+ exports
+
+---
+ src/js/binding.rs      | 147 ++++++++++++++++++++++++++++++++++++-----
+ src/js/mod.rs          |  33 +++++++++
+ src/wit/mod.rs         |  46 +++++++++----
+ src/wit/nonstandard.rs |   3 +
+ 4 files changed, 201 insertions(+), 28 deletions(-)
+
+diff --git a/src/js/binding.rs b/src/js/binding.rs
+index cdaf7e8..4048fcb 100644
+--- a/src/js/binding.rs
++++ b/src/js/binding.rs
+@@ -45,6 +45,9 @@ pub struct Builder<'a, 'b> {
+     catch: bool,
+     /// Whether or not we're logging the error coming out of this intrinsic
+     log_error: bool,
++    /// Whether this export accepts an optional trailing output buffer or
++    /// allocator callback for a numeric typed-array return value.
++    return_into: bool,
+ }
+
+ /// Helper struct used to create JS to process all instructions in an adapter
+@@ -57,6 +60,9 @@ pub struct JsBuilder<'a, 'b> {
+     /// A debug name for the function being generated, used for error messages
+     debug_name: &'a str,
+
++    /// Optional trailing JS parameter name for `#[wasm_bindgen(return_into)]`.
++    return_into_arg: Option<String>,
++
+     /// The statements of the function body built so far.
+     prelude: Vec<Stmt>,
+
+@@ -326,9 +332,14 @@ impl<'a, 'b> Builder<'a, 'b> {
+             classless_this: false,
+             closure_invoke: false,
+             catch: false,
++            return_into: false,
+         }
+     }
+
++    pub fn return_into(&mut self, return_into: bool) {
++        self.return_into = return_into;
++    }
++
+     pub fn method(&mut self, consumed: bool) {
+         self.method = Some(consumed);
+     }
+@@ -486,6 +497,31 @@ impl<'a, 'b> Builder<'a, 'b> {
+             arg_tys.push(param);
+         }
+
++        let return_into_idx = if self.return_into {
++            let Some(kind) = return_into_vector_kind(instructions) else {
++                bail!(
++                    "`#[wasm_bindgen(return_into)]` on {debug_name} requires a numeric typed-array return (`Vec<T>`, `&[T]`, `Option<Vec<T>>`, or `Option<&[T]>`)"
++                );
++            };
++            let mut out_name = "out".to_string();
++            let mut suffix = 0usize;
++            while function_args.iter().any(|a| a.name == out_name) {
++                out_name = format!("out{suffix}");
++                suffix += 1;
++            }
++            let ts_ty = kind.js_ty();
++            function_args.push(AuxFunctionArgumentData {
++                name: out_name,
++                ty_override: Some(format!("{ts_ty} | ((length: number) => {ts_ty})")),
++                optional: true,
++                desc: None,
++            });
++            arg_tys.push(&AdapterType::Externref);
++            Some(function_args.len() - 1)
++        } else {
++            None
++        };
++
+         // JSPI exports `await` the promising call inside an `async` JS wrapper
+         // so that return-value post-processing and deferred frees in the
+         // `finally` block run only after the fiber has fully completed.  We
+@@ -509,6 +545,7 @@ impl<'a, 'b> Builder<'a, 'b> {
+             adapter,
+             instructions,
+             debug_name,
++            return_into_idx,
+         };
+         let mut js = body.generate(self.cx, &js_names, &mut self.log_error)?;
+         if js_names.iter().any(|name| js.shadows(name)) {
+@@ -658,9 +695,10 @@ impl<'a, 'b> Builder<'a, 'b> {
+             let mut arg = name.to_string();
+             let mut ts = String::new();
+             if let Some(v) = ty_override {
+-                omittable = false;
+                 if *optional {
+                     arg.push('?');
++                } else {
++                    omittable = false;
+                 }
+                 arg.push_str(": ");
+                 ts.push_str(v);
+@@ -933,6 +971,7 @@ struct BodyParams<'p> {
+     adapter: &'p Adapter,
+     instructions: &'p [InstructionData],
+     debug_name: &'p str,
++    return_into_idx: Option<usize>,
+ }
+
+ impl<'p> BodyParams<'p> {
+@@ -946,6 +985,7 @@ impl<'p> BodyParams<'p> {
+         'p: 'a,
+     {
+         let mut js = JsBuilder::new(cx, self.debug_name);
++        js.return_into_arg = self.return_into_idx.map(|i| arg_names[i].clone());
+         if self.ctor_is_subclass {
+             js.prelude("super(__wbgSuperSkip);");
+         }
+@@ -1057,6 +1097,7 @@ impl<'a, 'b> JsBuilder<'a, 'b> {
+         JsBuilder {
+             cx,
+             debug_name,
++            return_into_arg: None,
+             args: Vec::new(),
+             locals: HashSet::new(),
+             tmp: 0,
+@@ -2762,14 +2803,32 @@ fn instruction(
+                 SeqValue::View => SeqValue::Copy,
+                 mode => *mode,
+             };
+-            let load = seq_value_expr(format!("{f}({ptr}, {len})"), kind, mode);
+             let i = js.tmp();
+             let free = js.cx.wasm_export_of(*free);
+-            js.prelude(&format!("var v{i} = {load};"));
+-            js.prelude(&format!(
+-                "{free}({ptr}, {len} * {size}, {size});",
+-                size = kind.size()
+-            ));
++            if let Some(out_arg) = js
++                .return_into_arg
++                .as_deref()
++                .filter(|_| is_typed_array_kind(kind) && mode != SeqValue::Array)
++                .map(str::to_owned)
++            {
++                let copy = js.cx.expose_copy_to_out();
++                js.prelude(&format!("var v{i};"));
++                js.prelude("try {");
++                js.prelude(&format!("v{i} = {copy}({f}({ptr}, {len}), {out_arg});"));
++                js.prelude("} finally {");
++                js.prelude(&format!(
++                    "{free}({ptr}, {len} * {size}, {size});",
++                    size = kind.size()
++                ));
++                js.prelude("}");
++            } else {
++                let load = seq_value_expr(format!("{f}({ptr}, {len})"), kind, mode);
++                js.prelude(&format!("var v{i} = {load};"));
++                js.prelude(&format!(
++                    "{free}({ptr}, {len} * {size}, {size});",
++                    size = kind.size()
++                ));
++            }
+             let v = js.local(format!("v{i}"));
+             js.push(v)
+         }
+@@ -2788,17 +2847,34 @@ fn instruction(
+                 SeqValue::View => SeqValue::Copy,
+                 mode => *mode,
+             };
+-            let load = seq_value_expr(format!("{f}({ptr}, {len})"), kind, mode);
+             let i = js.tmp();
+             let free = js.cx.wasm_export_of(*free);
+             let init = empty_vector_init(&len, *option_kind);
+             js.prelude(&format!("let v{i}{init};"));
+             js.prelude(&format!("if ({ptr} !== 0) {{"));
+-            js.prelude(&format!("v{i} = {load};"));
+-            js.prelude(&format!(
+-                "{free}({ptr}, {len} * {size}, {size});",
+-                size = kind.size()
+-            ));
++            if let Some(out_arg) = js
++                .return_into_arg
++                .as_deref()
++                .filter(|_| is_typed_array_kind(kind) && mode != SeqValue::Array)
++                .map(str::to_owned)
++            {
++                let copy = js.cx.expose_copy_to_out();
++                js.prelude("try {");
++                js.prelude(&format!("v{i} = {copy}({f}({ptr}, {len}), {out_arg});"));
++                js.prelude("} finally {");
++                js.prelude(&format!(
++                    "{free}({ptr}, {len} * {size}, {size});",
++                    size = kind.size()
++                ));
++                js.prelude("}");
++            } else {
++                let load = seq_value_expr(format!("{f}({ptr}, {len})"), kind, mode);
++                js.prelude(&format!("v{i} = {load};"));
++                js.prelude(&format!(
++                    "{free}({ptr}, {len} * {size}, {size});",
++                    size = kind.size()
++                ));
++            }
+             js.prelude("}");
+             let v = js.local(format!("v{i}"));
+             js.push(v);
+@@ -2960,7 +3036,17 @@ fn instruction(
+             let len = js.pop();
+             let ptr = js.pop();
+             let f = view_from_wasm(js, kind, *mem);
+-            js.push(seq_value_expr(format!("{f}({ptr}, {len})"), kind, *mode));
++            if let Some(out_arg) = js
++                .return_into_arg
++                .as_deref()
++                .filter(|_| is_typed_array_kind(kind) && *mode != SeqValue::Array)
++                .map(str::to_owned)
++            {
++                let copy = js.cx.expose_copy_to_out();
++                js.push(format!("{copy}({f}({ptr}, {len}), {out_arg})"));
++            } else {
++                js.push(seq_value_expr(format!("{f}({ptr}, {len})"), kind, *mode));
++            }
+         }
+
+         Instruction::OptionView {
+@@ -2972,7 +3058,17 @@ fn instruction(
+             let len = js.pop();
+             let ptr = js.pop();
+             let f = view_from_wasm(js, kind, *mem);
+-            let view = seq_value_expr(format!("{f}({ptr}, {len})"), kind, *mode);
++            let view = if let Some(out_arg) = js
++                .return_into_arg
++                .as_deref()
++                .filter(|_| is_typed_array_kind(kind) && *mode != SeqValue::Array)
++                .map(str::to_owned)
++            {
++                let copy = js.cx.expose_copy_to_out();
++                format!("{copy}({f}({ptr}, {len}), {out_arg})")
++            } else {
++                seq_value_expr(format!("{f}({ptr}, {len})"), kind, *mode)
++            };
+             let empty = empty_vector_value(&len, *option_kind);
+             js.push(format!("{ptr} === 0 ? {empty} : {view}"));
+         }
+@@ -3104,6 +3200,27 @@ fn encoded_slice_layout(
+     Ok((fields, stride.next_multiple_of(align), align))
+ }
+
++fn is_typed_array_kind(kind: &VectorKind) -> bool {
++    !matches!(
++        kind,
++        VectorKind::String | VectorKind::Externref | VectorKind::NamedExternref(_)
++    )
++}
++
++fn return_into_vector_kind(instructions: &[InstructionData]) -> Option<VectorKind> {
++    instructions.iter().rev().find_map(|d| match &d.instr {
++        Instruction::VectorLoad { kind, mode, .. }
++        | Instruction::OptionVectorLoad { kind, mode, .. }
++        | Instruction::View { kind, mode, .. }
++        | Instruction::OptionView { kind, mode, .. }
++            if is_typed_array_kind(kind) && *mode != SeqValue::Array =>
++        {
++            Some(kind.clone())
++        }
++        _ => None,
++    })
++}
++
+ /// The JS value for the vector `load` of `kind` per `mode`. Only typed kinds
+ /// load as a view of wasm memory; string and externref loaders already build
+ /// a fresh value, which no mode changes.
+diff --git a/src/js/mod.rs b/src/js/mod.rs
+index f8667d9..6451104 100644
+--- a/src/js/mod.rs
++++ b/src/js/mod.rs
+@@ -4416,6 +4416,38 @@ if (require('worker_threads').isMainThread) {{
+         );
+     }
+
++    fn expose_copy_to_out(&mut self) -> &'static str {
++        self.intrinsic(
++            "copy_to_out".into(),
++            "copyToOut".into(),
++            "
++            function copyToOut(src, out) {
++                if (out === undefined || out === null) {
++                    return src.slice();
++                }
++                if (typeof out === 'function') {
++                    const dst = out(src.length);
++                    if (!dst || dst.length < src.length) {
++                        return src.slice();
++                    }
++                    const view = dst.length === src.length ? dst : dst.subarray(0, src.length);
++                    view.set(src);
++                    return view;
++                }
++                if (out.length >= src.length) {
++                    const dst = out.length === src.length ? out : out.subarray(0, src.length);
++                    dst.set(src);
++                    return dst;
++                }
++                return src.slice();
++            }
++            "
++            .into(),
++            &[],
++        );
++        "copyToOut"
++    }
++
+     fn expose_is_like_none(&mut self) {
+         self.intrinsic(
+             "is_like_none".into(),
+@@ -5523,6 +5555,7 @@ addToLibrary({
+                 generate_jsdoc = export.generate_jsdoc;
+                 ret_ty_override = &export.fn_ret_ty_override;
+                 ret_desc = &export.fn_ret_desc;
++                builder.return_into(export.return_into);
+                 match &export.kind {
+                     AuxExportKind::Function(_) => {}
+                     AuxExportKind::FunctionThis(_) => {
+diff --git a/src/wit/mod.rs b/src/wit/mod.rs
+index 530cfa4..9311e6d 100644
+--- a/src/wit/mod.rs
++++ b/src/wit/mod.rs
+@@ -1339,20 +1339,37 @@ impl<'a> Context<'a> {
+             }
+         };
+
+-        let args = Some(
+-            export
+-                .function
+-                .args
+-                .into_iter()
+-                .map(|v| AuxFunctionArgumentData {
+-                    name: v.name,
+-                    ty_override: v.ty_override.map(String::from),
+-                    optional: v.optional,
+-                    desc: v.desc.map(String::from),
+-                })
+-                .collect::<Vec<_>>(),
+-        );
++        let mut raw_args: Vec<AuxFunctionArgumentData> = export
++            .function
++            .args
++            .into_iter()
++            .map(|v| AuxFunctionArgumentData {
++                name: v.name,
++                ty_override: v.ty_override.map(String::from),
++                optional: v.optional,
++                desc: v.desc.map(String::from),
++            })
++            .collect();
+         let id = self.export_adapter(export_id, descriptor)?;
++        let has_receiver = matches!(
++            &kind,
++            AuxExportKind::Method {
++                receiver: AuxReceiverKind::Borrowed | AuxReceiverKind::Owned,
++                ..
++            } | AuxExportKind::FunctionThis(_)
++        );
++        let expected_args = self.adapters.adapters[&id]
++            .params
++            .len()
++            .saturating_sub(usize::from(has_receiver));
++        let return_into = raw_args.len() == expected_args + 1
++            && raw_args
++                .last()
++                .is_some_and(|a| a.name == "__wbindgen_return_into");
++        if return_into {
++            raw_args.pop();
++        }
++        let args = Some(raw_args);
+         self.aux.export_map.insert(
+             id,
+             AuxExport {
+@@ -1370,6 +1387,7 @@ impl<'a> Context<'a> {
+                 variadic: export.function.variadic,
+                 fn_ret_ty_override: export.function.ret_ty_override.map(String::from),
+                 fn_ret_desc: export.function.ret_desc.map(String::from),
++                return_into,
+             },
+         );
+         Ok(())
+@@ -2196,6 +2214,7 @@ impl<'a> Context<'a> {
+                     variadic: false,
+                     fn_ret_ty_override: None,
+                     fn_ret_desc: None,
++                    return_into: false,
+                 },
+             );
+
+@@ -2236,6 +2255,7 @@ impl<'a> Context<'a> {
+                     variadic: false,
+                     fn_ret_ty_override: None,
+                     fn_ret_desc: None,
++                    return_into: false,
+                 },
+             );
+         }
+diff --git a/src/wit/nonstandard.rs b/src/wit/nonstandard.rs
+index 8f6868d..92eb0bd 100644
+--- a/src/wit/nonstandard.rs
++++ b/src/wit/nonstandard.rs
+@@ -166,6 +166,9 @@ pub struct AuxExport {
+     pub fn_ret_ty_override: Option<String>,
+     /// Function's return description
+     pub fn_ret_desc: Option<String>,
++    /// Whether this export accepts an optional trailing output buffer or
++    /// allocator callback for a numeric typed-array return value.
++    pub return_into: bool,
+ }
+
+ /// Information about a functions' argument

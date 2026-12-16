@@ -214,9 +214,11 @@ One-line orientation (see each series' patches for the full why):
   `String.fromCharCode` instead of `TextDecoder`; `JsValue::kind`
   classifies any JS value in a single crossing; `js_sys::js_str!`
   creates fixed JS string literals once per thread in static externref
-  table slots; and `#[wasm_bindgen(object_literal)]` emits plain JS
+  table slots; `#[wasm_bindgen(object_literal)]` emits plain JS
   object literals (with optional `null_proto` and `skip_if_undefined`)
-  in one crossing. The halves only work
+  in one crossing; and `#[wasm_bindgen(return_into)]` lets typed-array
+  exports copy directly into a caller-supplied buffer or allocator
+  callback. The halves only work
   together: `scripts/wasm-bindgen` builds the CLI from the patched support
   crate, and Bazel and `get-wasm-bindgen.mjs` both use it instead of the
   upstream release binary.
