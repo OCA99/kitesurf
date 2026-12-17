@@ -1,0 +1,582 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 17:54:59 +0000
+Subject: [PATCH] parser: avoid unnecessary token drops and cloning on cursor
+ and assignment paths
+
+---
+ src/parser/cursor/buffered_lexer/mod.rs       |  30 +++--
+ src/parser/cursor/mod.rs                      | 126 +++++++++++++-----
+ .../expression/assignment/conditional.rs      |  11 +-
+ src/parser/expression/assignment/mod.rs       |  60 ++++++---
+ src/parser/expression/mod.rs                  |   1 +
+ .../primary/class_expression/mod.rs           |   4 +-
+ .../declaration/hoistable/class_decl/mod.rs   |   7 +-
+ src/parser/statement/declaration/mod.rs       |   4 +-
+ src/parser/statement/mod.rs                   |   2 -
+ 9 files changed, 174 insertions(+), 71 deletions(-)
+
+diff --git a/src/parser/cursor/buffered_lexer/mod.rs b/src/parser/cursor/buffered_lexer/mod.rs
+index be9dea9..a135393 100644
+--- a/src/parser/cursor/buffered_lexer/mod.rs
++++ b/src/parser/cursor/buffered_lexer/mod.rs
+@@ -303,13 +303,27 @@ where
+         drop(token);
+     }
+
+-    /// Clears and drops a ring slot in place, keeping the token temporary out of callers.
++    /// Clears a ring slot without moving the token, dropping a bigint when present.
++    #[inline]
++    fn clear_slot(slot: &mut Option<ManuallyDrop<Token>>) {
++        let owns_bigint = slot.as_deref().is_some_and(|token| {
++            matches!(
++                token.kind(),
++                TokenKind::NumericLiteral(crate::lexer::token::Numeric::BigInt(_))
++            )
++        });
++        if owns_bigint {
++            Self::drop_owned_slot(slot);
++        } else {
++            *slot = None;
++        }
++    }
++
++    /// Drops a slot whose token owns heap memory (a numeric bigint).
+     #[cold]
+     #[inline(never)]
+-    fn drop_slot_in_place(slot: &mut Option<ManuallyDrop<Token>>) {
+-        if let Some(token) = slot.take() {
+-            drop(ManuallyDrop::into_inner(token));
+-        }
++    fn drop_owned_slot(slot: &mut Option<ManuallyDrop<Token>>) {
++        drop(slot.take().map(ManuallyDrop::into_inner));
+     }
+
+     /// Converts a boxed lexer error into a parser error on a cold path.
+@@ -512,7 +526,7 @@ where
+         if skip_line_terminators && matches!(token.kind(), TokenKind::LineTerminator) {
+             // We only store 1 contiguous line terminator, so if the one at `read_index` was a line
+             // terminator, we know that the next won't be one.
+-            Self::drop_slot_in_place(&mut self.peeked[read_index]);
++            Self::clear_slot(&mut self.peeked[read_index]);
+             let next_index = (read_index + 1) & PEEK_BUF_MASK;
+             self.read_index = next_index;
+             if next_index == self.write_index {
+@@ -537,7 +551,7 @@ where
+                 && !matches!(token.kind(), TokenKind::LineTerminator)
+             {
+                 let end = token.linear_span().end();
+-                Self::drop_slot_in_place(&mut self.peeked[read_index]);
++                Self::clear_slot(&mut self.peeked[read_index]);
+                 self.read_index = (read_index + 1) & PEEK_BUF_MASK;
+                 self.last_linear_pos = end;
+                 return;
+@@ -558,7 +572,7 @@ where
+                 && matches!(token.kind(), TokenKind::LineTerminator)
+             {
+                 let end = token.linear_span().end();
+-                Self::drop_slot_in_place(&mut self.peeked[read_index]);
++                Self::clear_slot(&mut self.peeked[read_index]);
+                 self.read_index = (read_index + 1) & PEEK_BUF_MASK;
+                 self.last_linear_pos = end;
+                 return;
+diff --git a/src/parser/cursor/mod.rs b/src/parser/cursor/mod.rs
+index cdaff64..95407c0 100644
+--- a/src/parser/cursor/mod.rs
++++ b/src/parser/cursor/mod.rs
+@@ -4,7 +4,10 @@ mod buffered_lexer;
+ use crate::{
+     Error,
+     lexer::{InputElement, Lexer, Token, TokenKind},
+-    parser::{OrAbrupt, ParseResult},
++    parser::{
++        OrAbrupt, ParseResult,
++        expression::{Pending, PendingAssign},
++    },
+     source::ReadChar,
+ };
+ use boa_ast::{LinearPosition, Position, PositionGroup, Punctuator, Spanned};
+@@ -43,26 +46,33 @@ struct CursorMeta {
+     /// Tracks the number of tagged templates that are currently being parsed.
+     tagged_templates_count: u32,
+
+-    /// Tracks if the cursor is in a arrow function declaration.
+-    arrow: bool,
++    /// Number of `Call` nodes built with a callee that flattens to `eval`.
++    eval_call_count: u32,
+
+-    /// Indicate if the cursor is used in `JSON.parse`.
+-    json_parse: bool,
++    /// Single-bit parser state flags.
++    flags: u8,
+
+-    /// Whether a `CoverInitializedName` was parsed since the last
+-    /// [`Self::take_cover_initialized_name`]. A body whose flag is clear cannot contain an
+-    /// invalid object literal, so it skips the AST walk that looks for one.
+-    cover_initialized_name: bool,
++    /// Spare pending-operator stack for binary expressions.
++    pending: Vec<Pending>,
+
+-    /// Whether a `new.target` expression was parsed anywhere in this parse.
+-    saw_new_target: bool,
++    /// Spare pending-target buffer for assignment chains.
++    pending_assign: Vec<PendingAssign>,
++}
+
+-    /// Number of `Call` nodes built with a callee that flattens to `eval`.
+-    eval_call_count: u32,
++const META_ARROW: u8 = 1 << 0;
++const META_JSON_PARSE: u8 = 1 << 1;
++const META_COVER_INITIALIZED_NAME: u8 = 1 << 2;
++const META_SAW_NEW_TARGET: u8 = 1 << 3;
++const META_NEEDS_LABEL_CHECK: u8 = 1 << 4;
++
++/// Scratch buffers with more capacity than this are dropped instead of retained.
++const MAX_POOLED_CAPACITY: usize = 32;
+
+-    /// Whether a `break`, `continue` or labelled statement was parsed anywhere in this
+-    /// parse. Without one, `check_labels` cannot reject a body.
+-    needs_label_check: bool,
++/// Drops a scratch buffer that is not kept in the pool.
++#[cold]
++#[inline(never)]
++fn discard_scratch<T>(value: T) {
++    drop(value);
+ }
+
+ impl CursorMeta {
+@@ -70,12 +80,24 @@ impl CursorMeta {
+         Self {
+             identifier: 0,
+             tagged_templates_count: 0,
+-            arrow: false,
+-            json_parse: false,
+-            cover_initialized_name: false,
+-            saw_new_target: false,
+             eval_call_count: 0,
+-            needs_label_check: false,
++            flags: 0,
++            pending: Vec::new(),
++            pending_assign: Vec::new(),
++        }
++    }
++
++    #[inline]
++    const fn flag(&self, bit: u8) -> bool {
++        self.flags & bit != 0
++    }
++
++    #[inline]
++    fn set_flag(&mut self, bit: u8, value: bool) {
++        if value {
++            self.flags |= bit;
++        } else {
++            self.flags &= !bit;
+         }
+     }
+ }
+@@ -238,31 +260,31 @@ where
+     /// Returns if the cursor is currently in an arrow function declaration.
+     #[inline]
+     pub(super) fn arrow(&self) -> bool {
+-        self.meta.arrow
++        self.meta.flag(META_ARROW)
+     }
+
+     /// Set if the cursor is currently in a arrow function declaration.
+     #[inline]
+     pub(super) fn set_arrow(&mut self, arrow: bool) {
+-        self.meta.arrow = arrow;
++        self.meta.set_flag(META_ARROW, arrow);
+     }
+
+     /// Returns if the cursor is currently used in `JSON.parse`.
+     #[inline]
+     pub(super) fn json_parse(&self) -> bool {
+-        self.meta.json_parse
++        self.meta.flag(META_JSON_PARSE)
+     }
+
+     /// Set if the cursor is currently used in `JSON.parse`.
+     #[inline]
+     pub(super) fn set_json_parse(&mut self, json_parse: bool) {
+-        self.meta.json_parse = json_parse;
++        self.meta.set_flag(META_JSON_PARSE, json_parse);
+     }
+
+     /// Records that a `CoverInitializedName` was parsed at the current nesting level.
+     #[inline]
+     pub(super) fn mark_cover_initialized_name(&mut self) {
+-        self.meta.cover_initialized_name = true;
++        self.meta.flags |= META_COVER_INITIALIZED_NAME;
+     }
+
+     /// Returns whether a `CoverInitializedName` was parsed and clears the flag.
+@@ -271,13 +293,16 @@ where
+     /// second take reports only the `CoverInitializedName`s that body owns.
+     #[inline]
+     pub(super) fn take_cover_initialized_name(&mut self) -> bool {
+-        std::mem::take(&mut self.meta.cover_initialized_name)
++        let seen = self.meta.flags & META_COVER_INITIALIZED_NAME != 0;
++        self.meta.flags &= !META_COVER_INITIALIZED_NAME;
++        seen
+     }
+
+     /// Restores the flag a nested body saved before parsing its own statement list.
+     #[inline]
+     pub(super) fn set_cover_initialized_name(&mut self, cover_initialized_name: bool) {
+-        self.meta.cover_initialized_name = cover_initialized_name;
++        self.meta
++            .set_flag(META_COVER_INITIALIZED_NAME, cover_initialized_name);
+     }
+
+     /// Returns whether a `PrivateIdentifier` token was seen anywhere in this parse.
+@@ -310,7 +335,7 @@ where
+     /// Records that a `new.target` expression was parsed.
+     #[inline]
+     pub(super) fn mark_new_target(&mut self) {
+-        self.meta.saw_new_target = true;
++        self.meta.flags |= META_SAW_NEW_TARGET;
+     }
+
+     /// Returns whether a `new.target` expression was parsed anywhere in this parse.
+@@ -319,7 +344,7 @@ where
+     /// `new.target` validity walk can be skipped.
+     #[inline]
+     pub(super) const fn saw_new_target(&self) -> bool {
+-        self.meta.saw_new_target
++        self.meta.flags & META_SAW_NEW_TARGET != 0
+     }
+
+     /// Returns the number of `eval(...)` call expressions parsed so far.
+@@ -337,16 +362,53 @@ where
+         self.meta.eval_call_count = self.meta.eval_call_count.wrapping_add(1);
+     }
+
++    /// Moves the spare pending-operator stack into `out` when present.
++    #[inline(never)]
++    pub(super) fn take_pending_into(&mut self, out: &mut Vec<Pending>) {
++        *out = core::mem::take(&mut self.meta.pending);
++        debug_assert!(out.is_empty());
++    }
++
++    /// Keeps an empty pending-operator stack as the spare when the slot is free.
++    #[inline(never)]
++    pub(super) fn recycle_pending(&mut self, pending: Vec<Pending>) {
++        debug_assert!(pending.is_empty());
++        if pending.capacity() <= MAX_POOLED_CAPACITY && self.meta.pending.capacity() == 0 {
++            self.meta.pending = pending;
++            return;
++        }
++        discard_scratch(pending);
++    }
++
++    /// Takes the spare pending-assignment buffer when present.
++    #[inline(never)]
++    pub(super) fn take_pending_assign(&mut self) -> Vec<PendingAssign> {
++        let pending = core::mem::take(&mut self.meta.pending_assign);
++        debug_assert!(pending.is_empty());
++        pending
++    }
++
++    /// Keeps an empty pending-assignment buffer as the spare when the slot is free.
++    #[inline(never)]
++    pub(super) fn recycle_pending_assign(&mut self, pending: Vec<PendingAssign>) {
++        debug_assert!(pending.is_empty());
++        if pending.capacity() <= MAX_POOLED_CAPACITY && self.meta.pending_assign.capacity() == 0 {
++            self.meta.pending_assign = pending;
++            return;
++        }
++        discard_scratch(pending);
++    }
++
+     /// Records that a construct checked by `check_labels` was parsed.
+     #[inline]
+     pub(super) fn mark_label_check_needed(&mut self) {
+-        self.meta.needs_label_check = true;
++        self.meta.flags |= META_NEEDS_LABEL_CHECK;
+     }
+
+     /// Returns whether any parsed statement needs the `check_labels` walk.
+     #[inline]
+     pub(super) const fn needs_label_check(&self) -> bool {
+-        self.meta.needs_label_check
++        self.meta.flags & META_NEEDS_LABEL_CHECK != 0
+     }
+
+     /// Runs `parse` with the flag cleared, returning its result and whether `parse` set it.
+diff --git a/src/parser/expression/assignment/conditional.rs b/src/parser/expression/assignment/conditional.rs
+index d6a28c7..8e714f6 100644
+--- a/src/parser/expression/assignment/conditional.rs
++++ b/src/parser/expression/assignment/conditional.rs
+@@ -94,7 +94,8 @@ const fn precedence(op: BinaryOp) -> u8 {
+
+ /// A left operand and its operator, waiting for the right operand. `#x in o` has no
+ /// `Binary` node, so its private name waits in a variant of its own.
+-enum Pending {
++#[derive(Debug)]
++pub(in crate::parser) enum Pending {
+     Binary(ast::Expression, BinaryOp),
+     PrivateIn(PrivateName),
+ }
+@@ -126,8 +127,12 @@ struct BinaryState {
+
+ impl BinaryState {
+     fn new() -> Self {
++        Self::with_pending(Vec::new())
++    }
++
++    fn with_pending(pending: Vec<Pending>) -> Self {
+         Self {
+-            pending: Vec::new(),
++            pending,
+             prev_prec: 0,
+             seen_logical: false,
+             seen_coalesce: false,
+@@ -570,6 +575,7 @@ impl ConditionalExpression {
+     ) -> ParseResult<(FormalParameterListOrExpression, ConditionalTail)> {
+         let mut lhs = take_expression(operand)?;
+         let mut state = BinaryState::new();
++        cursor.take_pending_into(&mut state.pending);
+         self.push_binary_op(&mut state, &mut lhs, op, cursor, interner)?;
+         self.parse_binary_operands(&mut state, cursor, interner)
+     }
+@@ -682,6 +688,7 @@ impl ConditionalExpression {
+         while let Some(top) = state.pending.pop() {
+             rhs = top.reduce(rhs);
+         }
++        cursor.recycle_pending(core::mem::take(&mut state.pending));
+         if question {
+             return self.parse_ternary_rhs(rhs, cursor, interner);
+         }
+diff --git a/src/parser/expression/assignment/mod.rs b/src/parser/expression/assignment/mod.rs
+index 9e4c06f..6dae936 100644
+--- a/src/parser/expression/assignment/mod.rs
++++ b/src/parser/expression/assignment/mod.rs
+@@ -48,6 +48,7 @@ use boa_ast::{
+ use boa_interner::Interner;
+
+ pub(super) use exponentiation::ExponentiationExpression;
++pub(in crate::parser) use conditional::Pending;
+
+ /// Assignment expression parsing.
+ ///
+@@ -92,7 +93,7 @@ impl AssignmentExpression {
+
+ /// One `target op` of an assignment chain, waiting for its right-hand side, and the name an
+ /// anonymous function on that side takes from the target.
+-type PendingAssign = (AssignTarget, AssignOp, Option<Identifier>);
++pub(in crate::parser) type PendingAssign = (AssignTarget, AssignOp, Option<Identifier>);
+
+ /// A parsed arrow function parameter head.
+ struct ArrowParameters {
+@@ -244,19 +245,29 @@ impl AssignmentExpression {
+         self,
+         cursor: &mut Cursor<R>,
+         interner: &mut Interner,
+-        lhs: Expression,
++        mut lhs: Expression,
+         tail: ConditionalTail,
+     ) -> ParseResult<Expression> {
+         // `a = (b = ...)` recursed into this frame for every right-hand side, two frames per
+         // nesting level; a loop keeps one, and `a = b = c` does not recurse at all.
+-        let mut pending: Vec<PendingAssign> = Vec::new();
++        let mut pending: Vec<PendingAssign> = cursor.take_pending_assign();
+         match tail {
+-            ConditionalTail::Other => return Ok(lhs),
++            ConditionalTail::Other => {
++                cursor.recycle_pending_assign(pending);
++                return Ok(lhs);
++            }
+             ConditionalTail::Assign(pos) => {
+-                self.parse_assign_target(cursor, interner, &lhs, pos, &mut pending)?;
++                self.parse_assign_target(cursor, interner, &mut lhs, pos, &mut pending)?;
+             }
+             ConditionalTail::AssignOp(assignop, pos) => {
+-                self.parse_assign_op_target(cursor, interner, &lhs, assignop, pos, &mut pending)?;
++                self.parse_assign_op_target(
++                    cursor,
++                    interner,
++                    &mut lhs,
++                    assignop,
++                    pos,
++                    &mut pending,
++                )?;
+             }
+         }
+         let mut rhs = loop {
+@@ -265,9 +276,11 @@ impl AssignmentExpression {
+             }
+         };
+         if pending.is_empty() {
++            cursor.recycle_pending_assign(pending);
+             return Ok(rhs);
+         }
+         Self::apply_pending(&mut pending, &mut rhs);
++        cursor.recycle_pending_assign(pending);
+         Ok(rhs)
+     }
+
+@@ -302,7 +315,7 @@ impl AssignmentExpression {
+             _ => {}
+         }
+         cursor.set_goal(InputElement::Div);
+-        let (lhs, tail) = self.parse_conditional_from(
++        let (mut lhs, tail) = self.parse_conditional_from(
+             cursor,
+             interner,
+             position,
+@@ -312,11 +325,11 @@ impl AssignmentExpression {
+         match tail {
+             ConditionalTail::Other => Ok(Some(lhs)),
+             ConditionalTail::Assign(pos) => {
+-                self.parse_assign_target(cursor, interner, &lhs, pos, pending)?;
++                self.parse_assign_target(cursor, interner, &mut lhs, pos, pending)?;
+                 Ok(None)
+             }
+             ConditionalTail::AssignOp(assignop, pos) => {
+-                self.parse_assign_op_target(cursor, interner, &lhs, assignop, pos, pending)?;
++                self.parse_assign_op_target(cursor, interner, &mut lhs, assignop, pos, pending)?;
+                 Ok(None)
+             }
+         }
+@@ -715,20 +728,19 @@ impl AssignmentExpression {
+         self,
+         cursor: &mut Cursor<R>,
+         interner: &mut Interner,
+-        lhs: &Expression,
++        lhs: &mut Expression,
+         pos: Position,
+         pending: &mut Vec<PendingAssign>,
+     ) -> ParseResult<()> {
+         cursor.advance(interner);
+         cursor.set_goal(InputElement::RegExp);
+
+-        let lhs_name = if let Expression::Identifier(ident) = lhs {
+-            Some(*ident)
+-        } else {
+-            None
++        let lhs_name = match &*lhs {
++            Expression::Identifier(ident) => Some(*ident),
++            _ => None,
+         };
+
+-        if let Some(target) = AssignTarget::from_expression(lhs, cursor.strict()) {
++        if let Some(target) = take_assign_target(lhs, cursor.strict()) {
+             pending.push((target, AssignOp::Assign, lhs_name));
+             return Ok(());
+         }
+@@ -744,13 +756,13 @@ impl AssignmentExpression {
+         self,
+         cursor: &mut Cursor<R>,
+         interner: &mut Interner,
+-        lhs: &Expression,
++        lhs: &mut Expression,
+         assignop: AssignOp,
+         pos: Position,
+         pending: &mut Vec<PendingAssign>,
+     ) -> ParseResult<()> {
+         cursor.advance(interner);
+-        if let Some(target) = AssignTarget::from_expression_simple(lhs, cursor.strict()) {
++        if let Some(target) = take_assign_op_target(lhs, cursor.strict()) {
+             let name = if (assignop == AssignOp::BoolAnd
+                 || assignop == AssignOp::BoolOr
+                 || assignop == AssignOp::Coalesce)
+@@ -770,6 +782,20 @@ impl AssignmentExpression {
+     }
+ }
+
++/// Moves the left-hand side out of its slot and converts it to an assignment target.
++#[inline(never)]
++fn take_assign_target(lhs: &mut Expression, strict: bool) -> Option<AssignTarget> {
++    let owned = std::mem::replace(lhs, placeholder_expression());
++    AssignTarget::from_expression_owned(owned, strict)
++}
++
++/// Moves the left-hand side out of its slot and converts it to a simple assignment target.
++#[inline(never)]
++fn take_assign_op_target(lhs: &mut Expression, strict: bool) -> Option<AssignTarget> {
++    let owned = std::mem::replace(lhs, placeholder_expression());
++    AssignTarget::from_expression_simple_owned(owned, strict)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use crate::{Parser, Source};
+diff --git a/src/parser/expression/mod.rs b/src/parser/expression/mod.rs
+index 4900995..b28e189 100644
+--- a/src/parser/expression/mod.rs
++++ b/src/parser/expression/mod.rs
+@@ -39,6 +39,7 @@ use boa_interner::{Interner, Sym};
+ pub(super) use self::{
+     assignment::{AssignmentExpression, AssignmentToken}, primary::Initializer,
+ };
++pub(in crate::parser) use self::assignment::{Pending, PendingAssign};
+ pub(in crate::parser) use {
+     fpl_or_exp::FormalParameterListOrExpression,
+     identifiers::{BindingIdentifier, LabelIdentifier},
+diff --git a/src/parser/expression/primary/class_expression/mod.rs b/src/parser/expression/primary/class_expression/mod.rs
+index 9dfcc6c..33e2265 100644
+--- a/src/parser/expression/primary/class_expression/mod.rs
++++ b/src/parser/expression/primary/class_expression/mod.rs
+@@ -76,10 +76,10 @@ where
+         let (super_ref, constructor, elements, end) =
+             ClassTail::new(name, self.allow_yield, self.allow_await).parse(cursor, interner)?;
+
+-        Ok(ClassExpressionNode::new(
++        Ok(ClassExpressionNode::new_with_boxed_constructor(
+             name,
+             super_ref,
+-            constructor.map(|constructor| *constructor),
++            constructor,
+             elements,
+             name.is_some(),
+             Span::new(class_span_start, end),
+diff --git a/src/parser/statement/declaration/hoistable/class_decl/mod.rs b/src/parser/statement/declaration/hoistable/class_decl/mod.rs
+index 573a22b..a91a501 100644
+--- a/src/parser/statement/declaration/hoistable/class_decl/mod.rs
++++ b/src/parser/statement/declaration/hoistable/class_decl/mod.rs
+@@ -118,12 +118,7 @@ impl ClassDeclaration {
+         constructor: Option<Box<FunctionExpression>>,
+         elements: Box<[function::ClassElement]>,
+     ) -> ClassDeclarationNode {
+-        ClassDeclarationNode::new(
+-            name,
+-            super_ref,
+-            constructor.map(|constructor| *constructor),
+-            elements,
+-        )
++        ClassDeclarationNode::new_with_boxed_constructor(name, super_ref, constructor, elements)
+     }
+ }
+
+diff --git a/src/parser/statement/declaration/mod.rs b/src/parser/statement/declaration/mod.rs
+index b318fa7..0d85123 100644
+--- a/src/parser/statement/declaration/mod.rs
++++ b/src/parser/statement/declaration/mod.rs
+@@ -282,10 +282,10 @@ fn build_class_declaration_value(
+     name: ast::expression::Identifier,
+     tail: &mut ClassTailOutput,
+ ) -> ast::function::ClassDeclaration {
+-    ast::function::ClassDeclaration::new(
++    ast::function::ClassDeclaration::new_with_boxed_constructor(
+         name,
+         tail.0.take(),
+-        tail.1.take().map(|constructor| *constructor),
++        tail.1.take(),
+         core::mem::take(&mut tail.2),
+     )
+ }
+diff --git a/src/parser/statement/mod.rs b/src/parser/statement/mod.rs
+index 65edfbc..bafe35d 100644
+--- a/src/parser/statement/mod.rs
++++ b/src/parser/statement/mod.rs
+@@ -787,8 +787,6 @@ impl StatementItems {
+             }
+             self.rest = rest;
+             self.len = 0;
+-        } else {
+-            self.rest.reserve_exact(1);
+         }
+         self.rest.push(item);
+     }
