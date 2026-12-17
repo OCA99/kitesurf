@@ -9,11 +9,9 @@ export interface InitialLayoutDclGate {
   resolveInitialLayoutOnce(): boolean;
 }
 
-/**
- * Resolves initial layout at DCL when no critical stylesheet is pending, after flushing parser
- * subresource microtasks so FetchSlots opens outbound image sockets before synchronous layout.
- * Returns null on the synchronous fast path.
- */
+// Resolves initial layout at DCL when no critical stylesheet is pending, after flushing parser
+// subresource microtasks so FetchSlots opens outbound image sockets before synchronous layout.
+// Returns null on the synchronous fast path.
 export function resolveInitialLayoutAtDcl(gate: InitialLayoutDclGate): Promise<void> | null {
   if (gate.hasPendingCriticalResources()) return null;
   if (gate.blockingInflightCount() === 0) {
