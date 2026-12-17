@@ -1,3 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 12 Dec 2026 18:08:33 +0000
+Subject: [PATCH] Avoid full-slab scans on incremental and animation resolves
+
+Walk only damaged subtrees in accumulate_damage_summary (matching
+clear_damage_and_dirty_flags), track query size containers in a
+self-pruning list instead of scanning the full slab twice per resolve,
+short-circuit zero-damage resolves once the initial resolve has run, and
+expose last_resolve_damage/layout_changed/background_attachment_changed
+for embedder cache gating.
+
+Subdocuments still advance to the parent frame time and update the
+parent's animating state on zero-damage resolves.
+---
+ src/document.rs             | 209 +++++++++++++++++----
+ src/layout/construct.rs     |  20 +-
+ src/layout/counters.rs      |  45 +----
+ src/layout/damage.rs        |   1 +
+ src/layout/inline/layout.rs |  12 +-
+ src/layout/list.rs          |   1 +
+ src/layout/mod.rs           |  79 +++++++-
+ src/layout/writing_mode.rs  | 122 ++++++++++--
+ src/mutator.rs              |   6 +
+ src/node/element.rs         |  46 ++++-
+ src/node/mod.rs             |   4 +
+ src/resolve.rs              | 356 ++++++++++++++++++++++++------------
+ src/stylo/traversal.rs      | 189 +++++++++++++++----
+ 13 files changed, 829 insertions(+), 261 deletions(-)
+
 diff --git a/src/document.rs b/src/document.rs
 index 3b4fa51..d28431b 100644
 --- a/src/document.rs
@@ -54,7 +84,7 @@ index 3b4fa51..d28431b 100644
 +            self.force_round_layout = true;
 +        }
      }
- 
+
      /// The grid layout rounds boxes to: whole pixels unless a coarser grid was
 @@ -1245,6 +1274,15 @@ impl BaseDocument {
              inline_pass_kept: 0,
@@ -87,7 +117,7 @@ index 3b4fa51..d28431b 100644
 -        self.last_pseudo_scan_epoch = self.style_traversal_epoch;
 +        self.last_pseudo_scan_epoch = self.pseudo_style_epoch;
      }
- 
+
      /// Record text creation or a text write, indexing connected text.
 @@ -3541,6 +3580,12 @@ impl BaseDocument {
      /// Fold connected text into the range index and advance the script-text probe.
@@ -126,7 +156,7 @@ index 3b4fa51..d28431b 100644
          }
 +        self.device_layout_dirty = true;
 +        self.force_round_layout = true;
- 
+
          let media_data = make_media_data(&self.viewport, self.media_type.clone(), self.quirks_mode);
          let device = self.stylist.device_mut();
 @@ -5786,6 +5833,8 @@ impl BaseDocument {
@@ -137,7 +167,7 @@ index 3b4fa51..d28431b 100644
 +        self.force_round_layout = true;
          self.restyle_for_device_change(viewport_size_changed && styles_used_viewport_units);
      }
- 
+
 @@ -7938,42 +7987,137 @@ impl BaseDocument {
          let repaint_bits = RestyleDamage::REPAINT.bits();
          let overflow_bits = RestyleDamage::RECALCULATE_OVERFLOW.bits();
@@ -301,7 +331,7 @@ index 3b4fa51..d28431b 100644
 +    pub fn take_background_attachment_changed(&mut self) -> bool {
 +        std::mem::take(&mut self.background_attachment_changed)
      }
- 
+
      /// A box that moved with no damage of its own (a sticky pin written through
 @@ -7993,6 +8137,7 @@ impl BaseDocument {
              return;
@@ -332,7 +362,7 @@ index dd39bbe..156d8c9 100644
 +                    }
                  }
              }
- 
+
              doc.nodes[new_node_id].record_out_of_flow(pe_style);
 +            if !pe_style.get_box().slow_clone_container_type().is_normal() {
 +                doc.size_container_nodes.push(new_node_id);
@@ -343,7 +373,7 @@ index dd39bbe..156d8c9 100644
 @@ -1822,7 +1834,8 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
      let placeholder_color = placeholder_look.map(|(color, _)| color);
      let placeholder_font_style = placeholder_look.map(|(_, font_style)| font_style);
- 
+
 -    if !matches!(element.special_data(), SpecialElementData::TextInput(_)) {
 +    let created_editor = !matches!(element.special_data(), SpecialElementData::TextInput(_));
 +    if created_editor {
@@ -358,7 +388,7 @@ index dd39bbe..156d8c9 100644
 +        doc.mark_round_dirty(input_element_id, false);
 +    }
  }
- 
+
  fn create_checkbox_input(doc: &mut BaseDocument, input_element_id: NodeId) {
 diff --git a/src/layout/counters.rs b/src/layout/counters.rs
 index 56fbc67..eac3558 100644
@@ -366,7 +396,7 @@ index 56fbc67..eac3558 100644
 +++ b/src/layout/counters.rs
 @@ -914,50 +914,7 @@ impl BaseDocument {
      }
- 
+
      fn document_uses_counters(&self) -> bool {
 -        for (_, node) in self.tree().iter() {
 -            let Some(styles) = node.primary_styles() else {
@@ -414,7 +444,7 @@ index 56fbc67..eac3558 100644
 -        false
 +        self.uses_counters
      }
- 
+
      fn resolve_counters_for(
 diff --git a/src/layout/damage.rs b/src/layout/damage.rs
 index 73743b0..b85920f 100644
@@ -426,7 +456,7 @@ index 73743b0..b85920f 100644
              damage.insert(CONSTRUCT_BOX);
 +            damage_for_parent.insert(CONSTRUCT_DESCENDENT);
          }
- 
+
          // Reconstruction replaces the anonymous boxes with freshly styled ones.
 diff --git a/src/layout/inline/layout.rs b/src/layout/inline/layout.rs
 index 377fb41..d3b7b1b 100644
@@ -444,13 +474,13 @@ index 377fb41..d3b7b1b 100644
          layout.margin = margin;
 -        float_node.set_unrounded_layout(&layout);
 +        taffy::LayoutPartialTree::set_unrounded_layout(self, crate::taffy_node_id(node_id), &layout);
- 
+
          // Translate anchors from item-relative to container-relative
          // coordinates and collect candidates bubbled from the float's subtree
 @@ -2284,8 +2283,7 @@ impl LayoutPassState<'_> {
              taffy::Point::ZERO
          };
- 
+
 -        let node = &mut self.nodes[box_id];
 -        let mut layout = node.unrounded_layout();
 +        let mut layout = self.nodes[box_id].unrounded_layout();
@@ -463,7 +493,7 @@ index 377fb41..d3b7b1b 100644
          layout.margin = margin;
 -        node.set_unrounded_layout(&layout);
 +        taffy::LayoutPartialTree::set_unrounded_layout(self, crate::taffy_node_id(box_id), &layout);
- 
+
          if !output.oof_candidates.is_empty() {
              let location = layout.location;
 @@ -2419,6 +2417,8 @@ impl crate::BaseDocument {
@@ -474,7 +504,7 @@ index 377fb41..d3b7b1b 100644
 +        self.mark_round_dirty(node_id, false);
          self.inline_roots_put = true;
      }
- 
+
 diff --git a/src/layout/list.rs b/src/layout/list.rs
 index a2240fd..a608991 100644
 --- a/src/layout/list.rs
@@ -494,7 +524,7 @@ index 52762d2..ca772f7 100644
 @@ -256,6 +256,30 @@ impl LayoutPassState<'_> {
          &mut self.nodes[dom_node_id(node_id)]
      }
- 
+
 +    #[cfg(feature = "writing-mode")]
 +    fn round_dirty_wm(
 +        &self,
@@ -524,7 +554,7 @@ index 52762d2..ca772f7 100644
      /// cache wrapper so that cache hits do not re-run the out-of-flow pass.
 @@ -1023,12 +1047,28 @@ impl LayoutPartialTree for LayoutPassState<'_> {
      }
- 
+
      fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
 -        // round_layout is a pure function of these, so noting whether any of
 -        // them actually moved lets resolve skip the whole rounding walk.
@@ -553,11 +583,11 @@ index 52762d2..ca772f7 100644
 +            self.mark_round_dirty(dom_id, dirty_descendants);
 +        }
      }
- 
+
      fn resolve_calc_value(&self, calc: CalcHandle, parent_size: f32) -> f32 {
 @@ -1059,7 +1099,25 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
      }
- 
+
      fn clear_hoisted_children(&mut self, node_id: NodeId) {
 -        self.doc.clear_hoisted_children(self.node_from_id(node_id));
 +        let containing_block = dom_node_id(node_id);
@@ -580,7 +610,7 @@ index 52762d2..ca772f7 100644
 +            }
 +        }
      }
- 
+
      fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]) {
 @@ -1073,6 +1131,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
          for &hoisted_id in hoisted {
@@ -589,10 +619,10 @@ index 52762d2..ca772f7 100644
 +            self.mark_round_dirty(dom_node_id(hoisted_id), true);
          }
      }
- 
+
 @@ -1320,12 +1379,18 @@ impl RoundTree for LayoutPassState<'_> {
      }
- 
+
      fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
 -        let layout_data = self.node_from_id_mut(node_id).layout_data_mut();
 +        let dom_id = dom_node_id(node_id);
@@ -609,7 +639,7 @@ index 52762d2..ca772f7 100644
 +        }
 +        self.clamp_node_scroll_offset(dom_id);
      }
- 
+
      fn is_out_of_flow(&self, node_id: NodeId) -> bool {
 diff --git a/src/layout/writing_mode.rs b/src/layout/writing_mode.rs
 index 683ae49..f73b5d3 100644
@@ -644,7 +674,7 @@ index 683ae49..f73b5d3 100644
 +            .try_layout_data()
 +            .is_none_or(|ld| ld.needs_round())
      }
- 
+
      fn physicalise_and_round_inner(
 @@ -259,11 +273,35 @@ impl LayoutPassState<'_> {
          placer_size: Size<f32>,
@@ -753,13 +783,13 @@ index 683ae49..f73b5d3 100644
 @@ -377,11 +472,10 @@ impl LayoutPassState<'_> {
              },
          };
- 
+
 -        // `unrounded_layout` is left in the placer's writing mode: Taffy's cache may skip re-placing
 -        // this node on a later layout, and only `final_layout` is read downstream.
 +        // `unrounded_layout` is left in the placer's writing mode: Taffy's cache may skip
 +        // re-placing this node on a later layout, and only `final_layout` is read downstream.
          self.set_final_layout(node_id, &layout);
- 
+
 -        let wm = self.layout_wm_of(dom_node_id(node_id));
          let node = self.node_from_id_mut(node_id);
          node.layout_data_mut().writing_mode = wm;
@@ -780,7 +810,7 @@ index 683ae49..f73b5d3 100644
 -        }
      }
  }
- 
+
 diff --git a/src/mutator.rs b/src/mutator.rs
 index dde814d..8dbb22a 100644
 --- a/src/mutator.rs
@@ -792,7 +822,7 @@ index dde814d..8dbb22a 100644
 +            self.doc.nodes[target_id].mark_damaged();
              self.doc.nodes[target_id].mark_ancestors_dirty();
          }
- 
+
 @@ -3056,6 +3057,7 @@ impl<'doc> DocumentMutator<'doc> {
          // pass has run create_text_editor (script during parse):
          // there is no editor yet and the write would be dropped.
@@ -818,7 +848,7 @@ index dde814d..8dbb22a 100644
 +        }
          true
      }
- 
+
 diff --git a/src/node/element.rs b/src/node/element.rs
 index 891e29f..1c29ef1 100644
 --- a/src/node/element.rs
@@ -833,18 +863,18 @@ index 891e29f..1c29ef1 100644
 +#[cfg(feature = "writing-mode")]
 +const FLAG_ROUND_ANY_DIRTY: u8 =
 +    FLAG_ROUND_SELF_DIRTY | FLAG_ROUND_SUBTREE_DIRTY | FLAG_ROUND_DESCENDANTS_DIRTY;
- 
+
  fn classify_overflow(ovf: taffy::ScrollableOverflow, size: taffy::Size<f32>) -> u8 {
      let rev = ovf.is_reversed();
 @@ -369,10 +375,48 @@ impl LayoutData {
      }
- 
+
      #[inline]
 -    fn has_final(&self) -> bool {
 +    pub(crate) fn has_final(&self) -> bool {
          self.flags.load(Ordering::Relaxed) & FLAG_HAS_FINAL != 0
      }
- 
+
 +    #[cfg(feature = "writing-mode")]
 +    #[inline]
 +    pub(crate) fn round_flags(&self) -> u8 {
@@ -902,7 +932,7 @@ index 774f2e8..6ceec54 100644
      CanvasData, DocumentData, ElementData, ElementStateBits, ImageData, ImageResourceData,
      LayoutData, ListItemLayout, ListItemLayoutPosition, Marker, RasterImageData, SelectorFlagsRef,
 diff --git a/src/resolve.rs b/src/resolve.rs
-index 183efa4..fff4644 100644
+index 183efa4..1b21c7b 100644
 --- a/src/resolve.rs
 +++ b/src/resolve.rs
 @@ -100,11 +100,20 @@ fn is_size_container(node: &crate::node::Node) -> bool {
@@ -929,7 +959,7 @@ index 183efa4..fff4644 100644
 +        .map(|&id| (id, doc.nodes[id].final_layout().size))
          .collect()
  }
- 
+
 @@ -238,6 +247,8 @@ impl BaseDocument {
      /// frame's paint.
      pub fn resolve_at_frame_time(&mut self) {
@@ -939,14 +969,14 @@ index 183efa4..fff4644 100644
          if self.root_node().first_element_child().is_none() {
              #[cfg(feature = "tracing")]
              tracing::warn!("No DOM - not resolving");
-@@ -298,9 +309,33 @@ impl BaseDocument {
+@@ -298,9 +309,34 @@ impl BaseDocument {
          // everything damaged), and record the construct-damage bit the
          // counters gate below reads. Consumed by the embedder via
          // take_damage_summary (partial-frame gating).
 +        self.last_resolve_damage = style::selector_parser::RestyleDamage::empty();
          self.accumulate_damage_summary();
          timer.record_time("dmgsummary");
- 
+
 +        let device_dirty = std::mem::take(&mut self.device_layout_dirty);
 +        let no_work = self.had_initial_resolve
 +            && self.incremental_layout
@@ -961,6 +991,7 @@ index 183efa4..fff4644 100644
 +            self.clamp_scroll_animation();
 +            self.queue_scrollend_events();
 +            self.check_resize_observers();
++            self.resolve_subdocuments();
 +            timer.record_time("end");
 +            #[cfg(feature = "tracing")]
 +            tracing::info!("Resolved styles and layout in {}", timer);
@@ -973,7 +1004,7 @@ index 183efa4..fff4644 100644
          // @container rules resolve against the container's laid-out
          // size, which the cascade below can only read from last resolve's box.
          // Snapshot the sizes it styles against, so the pass after layout can
-@@ -318,28 +353,53 @@ impl BaseDocument {
+@@ -318,28 +354,53 @@ impl BaseDocument {
          // everything.
          if !self.incremental_layout {
              self.mark_all_damaged();
@@ -981,7 +1012,7 @@ index 183efa4..fff4644 100644
 +            self.force_round_layout = true;
              timer.record_time("mark_all");
          }
- 
+
 -        // Propagate damage flags (from mutation and restyles) up and down the tree
 -        self.propagate_damage_flags(root_node_id);
 +        // Propagate damage flags (from mutation and restyles) up and down the tree.
@@ -991,7 +1022,7 @@ index 183efa4..fff4644 100644
 +        self.last_resolve_damage |= propagated_damage;
 +        let combined_damage = self.last_resolve_damage;
          timer.record_time("damage");
- 
+
 -        // Fix up tree for layout (insert anonymous blocks as necessary, etc)
 -        self.resolve_layout_children();
 -        #[cfg(debug_assertions)]
@@ -1006,7 +1037,7 @@ index 183efa4..fff4644 100644
 +            self.assert_layout_parents_consistent();
 +        }
          timer.record_time("construct");
- 
+
 -        self.resolve_deferred_tasks();
 +        if !self.deferred_construction_nodes.is_empty() {
 +            self.resolve_deferred_tasks();
@@ -1019,7 +1050,7 @@ index 183efa4..fff4644 100644
 +            self.flush_pending_style_images();
 +        }
          timer.record_time("pconstruct");
- 
+
 -        // Next we resolve layout with the data resolved by stlist
 -        self.resolve_layout();
 +        let needs_layout = needs_construct
@@ -1037,7 +1068,7 @@ index 183efa4..fff4644 100644
          self.clamp_viewport_scroll();
          self.clamp_scroll_animation();
          self.queue_scrollend_events();
-@@ -351,31 +411,34 @@ impl BaseDocument {
+@@ -351,31 +412,34 @@ impl BaseDocument {
          // the snapshot above and nothing else. Construction alone is enough
          // to need the scan: a container built this pass is not in the
          // snapshot, and its @container rules cascaded against no size at all.
@@ -1084,7 +1115,7 @@ index 183efa4..fff4644 100644
                  for id in &changed_containers {
                      self.nodes[*id].set_restyle_hint(
                          style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
-@@ -388,7 +451,8 @@ impl BaseDocument {
+@@ -388,7 +452,8 @@ impl BaseDocument {
                  if !self.incremental_layout {
                      self.mark_all_damaged();
                  }
@@ -1094,7 +1125,7 @@ index 183efa4..fff4644 100644
                  self.resolve_layout_children();
                  self.resolve_deferred_tasks();
                  // The corrective cascade can change a node's background/mask
-@@ -397,22 +461,39 @@ impl BaseDocument {
+@@ -397,22 +462,39 @@ impl BaseDocument {
                  // defers the fetch) until another resolve.
                  self.flush_pending_style_images();
                  self.resolve_layout();
@@ -1103,7 +1134,7 @@ index 183efa4..fff4644 100644
              }
 +            self.layout_changed = moved_any;
          }
- 
+
 -        self.nodes.bump_geometry_generation();
 -
 -        // Resolve transforms
@@ -1128,7 +1159,7 @@ index 183efa4..fff4644 100644
 +            self.resolve_transforms(root_node_id, resolve_all);
 +        }
          timer.record_time("transform");
- 
+
          // Build paint children / stacking contexts for damaged subtrees. Runs
          // after layout and transforms so that stacking-context roots created by
          // this frame's transforms are picked up, and before damage is cleared.
@@ -1137,9 +1168,9 @@ index 183efa4..fff4644 100644
 +            self.build_paint_tree(root_node_id);
 +        }
          timer.record_time("paint_tree");
- 
+
          // Re-homed paint boxes live outside their flow parent's taffy
-@@ -421,7 +502,13 @@ impl BaseDocument {
+@@ -421,7 +503,13 @@ impl BaseDocument {
          // that is never stale), after the transform pass, whose transforms
          // and overflow it maps each re-homed box through, and after the
          // paint tree records re-homes.
@@ -1152,30 +1183,71 @@ index 183efa4..fff4644 100644
 +            self.compute_rehomed_reach();
 +        }
          timer.record_time("rehomed");
- 
+
          // Clear all damage and dirty flags, walking only subtrees which are
-@@ -429,6 +516,9 @@ impl BaseDocument {
+@@ -429,6 +517,9 @@ impl BaseDocument {
          let doc_node_id = self.root_node().id();
          self.clear_damage_and_dirty_flags(doc_node_id);
          timer.record_time("c_damage");
 +        self.had_initial_resolve = true;
 +        self.clamp_viewport_scroll();
 +        self.clamp_scroll_animation();
- 
+
          // Re-resolve the hover node from the pointer position against the fresh
          // layout. This must run *after* the damage/dirty flags are cleared
-@@ -808,6 +898,10 @@ impl BaseDocument {
+@@ -460,13 +551,20 @@ impl BaseDocument {
+         }
+         timer.record_time("evict");
+
++        self.resolve_subdocuments();
++        timer.record_time("subdocs");
++
++        timer.print_times(&format!("Resolve({}): ", self.id()));
++    }
++
++    /// Sync each subdocument's viewport and advance it to this document's frame time.
++    fn resolve_subdocuments(&mut self) {
+         let mut subdoc_is_animating = false;
+         for &node_id in &self.sub_document_nodes {
+             let node = &mut self.nodes[node_id];
+             let size = node.final_layout().size;
+             if let Some(mut sub_doc) = node.subdoc_mut().map(|doc| doc.inner_mut()) {
+-                // Set viewport
+-                // viewport_mut handles change detection. So we just unconditionally set the values;
++                // viewport_mut handles change detection, so set values unconditionally.
+                 let mut sub_viewport = sub_doc.viewport_mut();
+                 sub_viewport.hidpi_scale = self.viewport.hidpi_scale;
+                 sub_viewport.zoom = self.viewport.zoom;
+@@ -479,16 +577,13 @@ impl BaseDocument {
+                 );
+                 drop(sub_viewport);
+
+-                // Sub-documents share the embedder's clock
++                // Sub-documents share the embedder's clock.
+                 sub_doc.resolve_frame(self.frame_time);
+
+                 subdoc_is_animating |= sub_doc.is_animating();
+             }
+         }
+         self.subdoc_is_animating = subdoc_is_animating;
+-        timer.record_time("subdocs");
+-
+-        timer.print_times(&format!("Resolve({}): ", self.id()));
+     }
+
+     fn resolve_transforms(&mut self, node_id: NodeId, resolve_all: bool) -> Rect {
+@@ -808,6 +903,10 @@ impl BaseDocument {
                  }
- 
+
                  doc.nodes[node_id].set_layout_children(Some(layout_children));
 +                // Rebuilding a container's layout children can reparent boxes out of removed
 +                // anonymous blocks or recreate list markers/text editors without moving their
 +                // unrounded_layout; force this container's rounding subtree to refresh.
 +                doc.mark_round_dirty(node_id, true);
- 
+
                  damage.remove(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                  // damage.insert(RestyleDamage::RELAYOUT | RestyleDamage::REPAINT);
-@@ -935,14 +1029,8 @@ impl BaseDocument {
+@@ -935,14 +1034,8 @@ impl BaseDocument {
                  layout.set_content_widths(None);
                  layout.last_break_width = f32::NAN;
                  layout.set_unbuilt(EvictedLayout::unbuilt(task.node_id, self.viewport.scale()));
@@ -1191,8 +1263,8 @@ index 183efa4..fff4644 100644
              }
              return;
          }
-@@ -1017,15 +1105,9 @@ impl BaseDocument {
- 
+@@ -1017,15 +1110,9 @@ impl BaseDocument {
+
          for result in results {
              match result.data {
 -                ConstructionTaskResultData::InlineLayout(mut layout) => {
@@ -1209,16 +1281,16 @@ index 183efa4..fff4644 100644
                  }
              }
          }
-@@ -1047,37 +1129,48 @@ impl BaseDocument {
+@@ -1047,37 +1134,48 @@ impl BaseDocument {
              height: AvailableSpace::Definite(size.height.to_f32_px()),
          };
- 
+
 -        let root_element_id = crate::taffy_node_id(self.root_element().id());
 +        let root_dom_id = self.root_element().id();
 +        let root_element_id = crate::taffy_node_id(root_dom_id);
- 
+
          // println!("\n\nRESOLVE LAYOUT\n===========\n");
- 
+
          self.layout_changed = false;
 +        let force_round = std::mem::take(&mut self.force_round_layout);
          let mut state = LayoutPassState::new(self);
@@ -1258,7 +1330,7 @@ index 183efa4..fff4644 100644
              #[cfg(not(feature = "writing-mode"))]
              taffy::round_layout(&mut state, root_element_id);
          }
- 
+
          // Paint reads table tracks rather than the cell layouts rounded above.
          let (grid_x, grid_y) = self.round_grid;
 -        if grid_x > 1.0 || grid_y > 1.0 {
@@ -1266,10 +1338,10 @@ index 183efa4..fff4644 100644
              for (node_id, node) in self.nodes.iter() {
                  let Some(element) = node.element_data() else {
                      continue;
-@@ -1119,6 +1212,26 @@ impl BaseDocument {
+@@ -1119,6 +1217,26 @@ impl BaseDocument {
          // taffy::print_tree(self, root_node_id)
      }
- 
+
 +    #[inline]
 +    fn stale_inline_break_width(&self, id: NodeId, width_tol: f32) -> Option<f32> {
 +        let node = self.nodes.get(id)?;
@@ -1293,7 +1365,7 @@ index 183efa4..fff4644 100644
      /// A measure pass can run after a container's final layout pass and
      /// leave parley broken at max-content, so card text painted on one
      /// 474px line inside a 249px block. Nothing dirties afterwards,
-@@ -1131,75 +1244,77 @@ impl BaseDocument {
+@@ -1131,75 +1249,77 @@ impl BaseDocument {
      /// if an ancestor relaid out: so construct damage under a warm
      /// ancestor left todomvc's quote paragraph correctly sized and blank.
      ///
@@ -1467,7 +1539,7 @@ index a7cf033..e9f2883 100644
 +    /// Whether this traversal changed any element's ::before/::after computed style.
 +    pseudo_styles_changed: AtomicBool,
  }
- 
+
  impl<'a> RecalcStyle<'a> {
 @@ -851,20 +872,89 @@ impl<'a> RecalcStyle<'a> {
              nodes_needing_style_image_flush: Mutex::new(Vec::new()),
@@ -1481,7 +1553,7 @@ index a7cf033..e9f2883 100644
          }
      }
  }
- 
+
 -fn is_size_container_style(style: &ComputedValues) -> bool {
 -    !style.get_box().slow_clone_container_type().is_normal()
 +fn styles_use_counters(styles: &style::data::ElementStyles) -> bool {
@@ -1555,7 +1627,7 @@ index a7cf033..e9f2883 100644
 +        .0
 +        .contains(&Attachment::Fixed)
  }
- 
+
 -/// Whether this element or one of its eager pseudo-elements styles as a query container.
 -fn styles_a_size_container(styles: &style::data::ElementStyles) -> bool {
 -    let pseudos = styles.pseudos.as_optional_array();
@@ -1564,7 +1636,7 @@ index a7cf033..e9f2883 100644
 +fn is_size_container_style(style: &ComputedValues) -> bool {
 +    !style.get_box().slow_clone_container_type().is_normal()
  }
- 
+
  #[allow(unsafe_code)]
 @@ -884,11 +974,16 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                  .styles
@@ -1664,7 +1736,7 @@ index a7cf033..e9f2883 100644
 +                    self.size_container_nodes.lock().unwrap().push(el.0.id());
 +                }
              }
- 
+
 -            if !self.saw_size_container.load(Ordering::Relaxed)
 -                && styles_a_size_container(&data.styles)
 +            if !primary_is_container
@@ -1691,7 +1763,7 @@ index a7cf033..e9f2883 100644
 @@ -1084,6 +1202,13 @@ fn sync_pseudo_element_styles(
              continue;
          }
- 
+
 +        if has_fixed_background_attachment(&old_style) != has_fixed_background_attachment(&pe_style)
 +        {
 +            background_attachment_changed.store(true, Ordering::Relaxed);
