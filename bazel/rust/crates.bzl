@@ -137,6 +137,52 @@ def _registry_packages(lock):
         packages.append(package)
     return [item for item in packages if item.get("source", "").startswith("registry+")]
 
+def _boa_workspace_impl(rctx):
+    rctx.download_and_extract(
+        url = "https://codeload.github.com/boa-dev/boa/tar.gz/" + rctx.attr.revision,
+        sha256 = rctx.attr.sha256,
+        type = "tar.gz",
+        strip_prefix = "boa-" + rctx.attr.revision,
+        output = "boa",
+    )
+
+    # The tester needs its own locked Intl/Temporal dependencies. Only replace the
+    # sources, not its workspace manifests, with the exact crates patched for core.
+    for name, label in rctx.attr.patched.items():
+        dst = "boa/core/%s/src" % name.removeprefix("boa_")
+        if not rctx.path(dst).exists:
+            fail("missing upstream Boa source: " + dst)
+        rctx.delete(dst)
+        rctx.symlink(rctx.path(label).dirname.get_child("src"), dst)
+
+    downloads = [
+        rctx.download(
+            url = _CRATES_IO_API.format(name = pkg["name"], version = pkg["version"]),
+            output = "crates/%s-%s.crate" % (pkg["name"], pkg["version"]),
+            sha256 = pkg["checksum"],
+            block = False,
+        )
+        for pkg in _registry_packages(rctx.read("boa/Cargo.lock"))
+    ]
+    for download in downloads:
+        download.wait()
+    rctx.file("BUILD.bazel", """exports_files(["boa/Cargo.lock", "boa/test262_config.toml"])
+filegroup(
+    name = "sources",
+    srcs = glob(["boa/**", "crates/*.crate"]),
+    visibility = ["//visibility:public"],
+)
+""")
+
+_boa_workspace = repository_rule(
+    implementation = _boa_workspace_impl,
+    attrs = {
+        "patched": attr.string_keyed_label_dict(mandatory = True),
+        "revision": attr.string(mandatory = True),
+        "sha256": attr.string(mandatory = True),
+    },
+)
+
 def _manifest_stub(rctx, source, destination):
     rctx.file(
         destination + "/Cargo.toml",
@@ -283,6 +329,13 @@ def _cargo_workspaces_impl(mctx):
             _standalone_workspace(name = ws.name, lockfile = ws.lockfile, members = ws.members)
         if not tags:
             continue
+        for tester in mod.tags.boa_tester:
+            _boa_workspace(
+                name = tester.name,
+                revision = tester.revision,
+                sha256 = tester.sha256,
+                patched = {name: label for name, label in patched.items() if name.startswith("boa_")},
+            )
         for vendor in mod.tags.vendor:
             _cargo_vendor(
                 name = vendor.name,
@@ -304,6 +357,11 @@ def _cargo_workspaces_impl(mctx):
 cargo_workspaces = module_extension(
     implementation = _cargo_workspaces_impl,
     tag_classes = {
+        "boa_tester": tag_class(attrs = {
+            "name": attr.string(mandatory = True),
+            "revision": attr.string(mandatory = True),
+            "sha256": attr.string(mandatory = True),
+        }),
         "patched": tag_class(attrs = {
             "manifest": attr.label(mandatory = True),
             "patches_marker": attr.label(mandatory = True),

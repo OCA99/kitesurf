@@ -177,11 +177,20 @@ Pass a file-name substring to `test:e2e` to run only the files you touched. For
 Rust changes, also run `pnpm run test:rust` and `pnpm run lint:rust` (the Rust
 gates as Bazel tests). CI runs
 the build, the checks, the Rust host tests, the vitest suite, the e2e suite, the
-Playwright and Puppeteer lanes and the WPT expectations gate
+Playwright and Puppeteer lanes, Test262 and the WPT expectations gate
 (`scripts/wpt-ci.sh`). CI builds on bazelflare, except for a pull request from a
 fork: GitHub gives its jobs no token to authenticate with, so they build on the
 runner, which takes longer, and skip the e2e suite, the Playwright and Puppeteer
-lanes and the WPT gate, which main runs once the change merges.
+lanes, Test262 and the WPT gate, which main runs once the change merges.
+
+Run `bazel test --config=bazelflare --test_output=all //tests/test262:gate`
+to check native Boa, not the Wasm bridge. Bazel builds Boa's own tester
+offline using its locked dependencies and the core's patched crate sources.
+The Test262 archive must match the commit in Boa's `test262_config.toml`.
+When updating Boa, update the two pins in `MODULE.bazel` together.
+The gate compares each file with `tests/test262/expectations.txt`: `F` means
+a known failure, `I` means ignored by Boa, and unlisted tests must pass.
+Review differences before updating expectations, including unexpected passes.
 
 Bazel fetches pinned archives for the browser suites. The Playwright and
 Puppeteer actions use the upstream lockfiles to fetch npm tarballs, build
