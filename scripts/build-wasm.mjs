@@ -440,6 +440,167 @@ console.log("[build-wasm] post-pass: capture queueMicrotask for the futures exec
   }
 }
 
+console.log("[build-wasm] post-pass: direct bridge trampolines");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  if (original.includes("// BRIDGE-TRAMP-MARKER-v1")) {
+    console.log("[build-wasm]   marker present; skipping");
+  } else if (!original.includes("export function ks_bridge_call0(")) {
+    console.error(
+      "[build-wasm] FATAL: expected export function ks_bridge_call0( in glue; " +
+        "wasm-bindgen codegen shape may have changed, revisit the post-pass.",
+    );
+    process.exit(1);
+  } else {
+    const preamble = `// BRIDGE-TRAMP-MARKER-v1 — see scripts/build-wasm.mjs post-pass
+// Module-private direct bridge trampolines: fixed arity crosses a kind tag and unboxed number.
+const __ksBridgeGlobal = globalThis;
+function __ksValTag(v) {
+  if (v === undefined) return 0;
+  if (v === null) return 1;
+  switch (typeof v) {
+    case "boolean":
+      return v ? 3 : 2;
+    case "number":
+      return 4;
+    case "string":
+      return 5;
+    case "function":
+      return 6;
+    case "object":
+      return 7;
+    case "symbol":
+      return 8;
+    default:
+      return 9;
+  }
+}
+let __ksBridgeTrampShims = null;
+function __ks_bridge_tramp_shims() {
+  if (__ksBridgeTrampShims !== null) return __ksBridgeTrampShims;
+  function callDispatch(h, t, a) {
+    return ks_bridge_call_var(h, t, a);
+  }
+  callDispatch.c0 = function (h, t) {
+    const tt = t === undefined ? 0 : __ksValTag(t);
+    return ks_bridge_call0(h, tt, tt === 4 ? t : 0, tt === 4 ? undefined : t);
+  };
+  callDispatch.c1 = function (h, t, a0) {
+    const tt = t === undefined ? 0 : __ksValTag(t);
+    const t0 = typeof a0 === "number" ? 4 : __ksValTag(a0);
+    return ks_bridge_call1(
+      h,
+      tt | (t0 << 4),
+      tt === 4 ? t : 0,
+      tt === 4 ? undefined : t,
+      t0 === 4 ? a0 : 0,
+      t0 === 4 ? undefined : a0,
+    );
+  };
+  callDispatch.c2 = function (h, t, a0, a1) {
+    const tt = t === undefined ? 0 : __ksValTag(t);
+    const t0 = typeof a0 === "number" ? 4 : __ksValTag(a0);
+    const t1 = typeof a1 === "number" ? 4 : __ksValTag(a1);
+    return ks_bridge_call2(
+      h,
+      tt | (t0 << 4) | (t1 << 8),
+      tt === 4 ? t : 0,
+      tt === 4 ? undefined : t,
+      t0 === 4 ? a0 : 0,
+      t0 === 4 ? undefined : a0,
+      t1 === 4 ? a1 : 0,
+      t1 === 4 ? undefined : a1,
+    );
+  };
+  callDispatch.c3 = function (h, t, a0, a1, a2) {
+    const tt = t === undefined ? 0 : __ksValTag(t);
+    const t0 = typeof a0 === "number" ? 4 : __ksValTag(a0);
+    const t1 = typeof a1 === "number" ? 4 : __ksValTag(a1);
+    const t2 = typeof a2 === "number" ? 4 : __ksValTag(a2);
+    return ks_bridge_call3(
+      h,
+      tt | (t0 << 4) | (t1 << 8) | (t2 << 12),
+      tt === 4 ? t : 0,
+      tt === 4 ? undefined : t,
+      t0 === 4 ? a0 : 0,
+      t0 === 4 ? undefined : a0,
+      t1 === 4 ? a1 : 0,
+      t1 === 4 ? undefined : a1,
+      t2 === 4 ? a2 : 0,
+      t2 === 4 ? undefined : a2,
+    );
+  };
+  callDispatch.cv = ks_bridge_call_var;
+  function methodDispatch(fh, rh, a, t) {
+    return ks_bridge_method_var(fh, rh, a, t === __ksBridgeGlobal ? undefined : t);
+  }
+  methodDispatch.m0 = function (fh, rh, t) {
+    const s = t === __ksBridgeGlobal ? undefined : t;
+    const tt = s === undefined ? 0 : __ksValTag(s);
+    return ks_bridge_method0(fh, rh, tt, tt === 4 ? s : 0, tt === 4 ? undefined : s);
+  };
+  methodDispatch.m1 = function (fh, rh, t, a0) {
+    const s = t === __ksBridgeGlobal ? undefined : t;
+    const tt = s === undefined ? 0 : __ksValTag(s);
+    const t0 = typeof a0 === "number" ? 4 : __ksValTag(a0);
+    return ks_bridge_method1(
+      fh,
+      rh,
+      tt | (t0 << 4),
+      tt === 4 ? s : 0,
+      tt === 4 ? undefined : s,
+      t0 === 4 ? a0 : 0,
+      t0 === 4 ? undefined : a0,
+    );
+  };
+  methodDispatch.m2 = function (fh, rh, t, a0, a1) {
+    const s = t === __ksBridgeGlobal ? undefined : t;
+    const tt = s === undefined ? 0 : __ksValTag(s);
+    const t0 = typeof a0 === "number" ? 4 : __ksValTag(a0);
+    const t1 = typeof a1 === "number" ? 4 : __ksValTag(a1);
+    return ks_bridge_method2(
+      fh,
+      rh,
+      tt | (t0 << 4) | (t1 << 8),
+      tt === 4 ? s : 0,
+      tt === 4 ? undefined : s,
+      t0 === 4 ? a0 : 0,
+      t0 === 4 ? undefined : a0,
+      t1 === 4 ? a1 : 0,
+      t1 === 4 ? undefined : a1,
+    );
+  };
+  methodDispatch.m3 = function (fh, rh, t, a0, a1, a2) {
+    const s = t === __ksBridgeGlobal ? undefined : t;
+    const tt = s === undefined ? 0 : __ksValTag(s);
+    const t0 = typeof a0 === "number" ? 4 : __ksValTag(a0);
+    const t1 = typeof a1 === "number" ? 4 : __ksValTag(a1);
+    const t2 = typeof a2 === "number" ? 4 : __ksValTag(a2);
+    return ks_bridge_method3(
+      fh,
+      rh,
+      tt | (t0 << 4) | (t1 << 8) | (t2 << 12),
+      tt === 4 ? s : 0,
+      tt === 4 ? undefined : s,
+      t0 === 4 ? a0 : 0,
+      t0 === 4 ? undefined : a0,
+      t1 === 4 ? a1 : 0,
+      t1 === 4 ? undefined : a1,
+      t2 === 4 ? a2 : 0,
+      t2 === 4 ? undefined : a2,
+    );
+  };
+  methodDispatch.mv = methodDispatch;
+  __ksBridgeTrampShims = [callDispatch, ks_bridge_construct_var, methodDispatch];
+  return __ksBridgeTrampShims;
+}
+`;
+    writeFileSync(gluePath, preamble + original);
+    console.log("[build-wasm]   prepended direct bridge trampolines");
+  }
+}
+
 console.log("[build-wasm] cp kitesurf_core.js → kitesurf_core.glue.js");
 copyFileSync(resolve(PKG_DIR, "kitesurf_core.js"), resolve(PKG_DIR, "kitesurf_core.glue.js"));
 

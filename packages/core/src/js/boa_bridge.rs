@@ -39,6 +39,7 @@ fn error_to_v8(e: &JsError, ctx: &mut Context) -> JsValue {
 }
 use js_sys::{Array, Function, Object, Promise, Proxy, Reflect, Symbol, WeakMap};
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 
@@ -450,6 +451,15 @@ fn finalize_held(held: JsValue) {
                 s.wrapper_gen += 1;
             }
         });
+        let tramp_key = METHOD_TRAMP_BY_PIN.with(|m| m.borrow_mut().remove(&pin));
+        if let Some(key) = tramp_key {
+            METHOD_TRAMP_CACHE.with(|m| {
+                let mut map = m.borrow_mut();
+                if map.get(&key).is_some_and(|&(p, _)| p == pin) {
+                    map.remove(&key);
+                }
+            });
+        }
     }
     if slot >= 0.0 {
         BOA_V8.with(|t| {
@@ -4671,24 +4681,144 @@ pub(crate) fn healed_at_entry() -> u64 {
     HEALED_AT_ENTRY.with(Cell::get)
 }
 
-fn tramp_call_body(handle: f64, this_v8: JsValue, args_v8: JsValue) -> Result<JsValue, JsValue> {
+#[cold]
+#[inline(never)]
+fn finish_tramp_error(e: &JsError, ctx: &mut Context) -> Result<JsValue, JsValue> {
+    if boa_strict() {
+        Err(error_to_v8(e, ctx))
+    } else {
+        Ok(JsValue::UNDEFINED)
+    }
+}
+
+fn finish_tramp_call(res: JsResult<BoaValue>, ctx: &mut Context) -> Result<JsValue, JsValue> {
+    match res {
+        Ok(res) => Ok(boa_to_v8(&res, ctx)),
+        Err(e) => finish_tramp_error(&e, ctx),
+    }
+}
+
+fn v8_to_boa_tagged(tag: u32, num: f64, v: JsValue, ctx: &mut Context) -> BoaValue {
+    drain_v8_releases();
+    match tag {
+        V8_KIND_UNDEFINED => BoaValue::undefined(),
+        V8_KIND_NULL => BoaValue::null(),
+        V8_KIND_FALSE => BoaValue::from(false),
+        V8_KIND_TRUE => BoaValue::from(true),
+        V8_KIND_NUMBER => BoaValue::from(num),
+        _ => v8_to_boa_kind(tag, v, None, ctx),
+    }
+}
+
+#[inline(never)]
+pub(crate) fn bridge_call0(
+    handle: f64,
+    this_tag: u32,
+    this_num: f64,
+    this_v8: JsValue,
+) -> Result<JsValue, JsValue> {
     with_context(|ctx| {
         heal_at_entry(ctx);
         let Some(jsfn) = get_boa(handle as u64).and_then(JsFunction::from_object) else {
             return Ok(JsValue::UNDEFINED);
         };
-        let this_boa = v8_to_boa(this_v8.clone(), ctx);
+        let this_boa = v8_to_boa_tagged(this_tag, this_num, this_v8, ctx);
+        let res = jsfn.call(&this_boa, &[], ctx);
+        finish_tramp_call(res, ctx)
+    })
+    .unwrap_or(Ok(JsValue::UNDEFINED))
+}
+
+#[inline(never)]
+pub(crate) fn bridge_call1(
+    handle: f64,
+    tags: u32,
+    this_num: f64,
+    this_v8: JsValue,
+    a0_num: f64,
+    a0: JsValue,
+) -> Result<JsValue, JsValue> {
+    with_context(|ctx| {
+        heal_at_entry(ctx);
+        let Some(jsfn) = get_boa(handle as u64).and_then(JsFunction::from_object) else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let this_boa = v8_to_boa_tagged(tags & 0xf, this_num, this_v8, ctx);
+        let b0 = v8_to_boa_tagged((tags >> 4) & 0xf, a0_num, a0, ctx);
+        let res = jsfn.call(&this_boa, &[b0], ctx);
+        finish_tramp_call(res, ctx)
+    })
+    .unwrap_or(Ok(JsValue::UNDEFINED))
+}
+
+#[inline(never)]
+pub(crate) fn bridge_call2(
+    handle: f64,
+    tags: u32,
+    this_num: f64,
+    this_v8: JsValue,
+    a0_num: f64,
+    a0: JsValue,
+    a1_num: f64,
+    a1: JsValue,
+) -> Result<JsValue, JsValue> {
+    with_context(|ctx| {
+        heal_at_entry(ctx);
+        let Some(jsfn) = get_boa(handle as u64).and_then(JsFunction::from_object) else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let this_boa = v8_to_boa_tagged(tags & 0xf, this_num, this_v8, ctx);
+        let b0 = v8_to_boa_tagged((tags >> 4) & 0xf, a0_num, a0, ctx);
+        let b1 = v8_to_boa_tagged((tags >> 8) & 0xf, a1_num, a1, ctx);
+        let res = jsfn.call(&this_boa, &[b0, b1], ctx);
+        finish_tramp_call(res, ctx)
+    })
+    .unwrap_or(Ok(JsValue::UNDEFINED))
+}
+
+#[inline(never)]
+pub(crate) fn bridge_call3(
+    handle: f64,
+    tags: u32,
+    this_num: f64,
+    this_v8: JsValue,
+    a0_num: f64,
+    a0: JsValue,
+    a1_num: f64,
+    a1: JsValue,
+    a2_num: f64,
+    a2: JsValue,
+) -> Result<JsValue, JsValue> {
+    with_context(|ctx| {
+        heal_at_entry(ctx);
+        let Some(jsfn) = get_boa(handle as u64).and_then(JsFunction::from_object) else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let this_boa = v8_to_boa_tagged(tags & 0xf, this_num, this_v8, ctx);
+        let b0 = v8_to_boa_tagged((tags >> 4) & 0xf, a0_num, a0, ctx);
+        let b1 = v8_to_boa_tagged((tags >> 8) & 0xf, a1_num, a1, ctx);
+        let b2 = v8_to_boa_tagged((tags >> 12) & 0xf, a2_num, a2, ctx);
+        let res = jsfn.call(&this_boa, &[b0, b1, b2], ctx);
+        finish_tramp_call(res, ctx)
+    })
+    .unwrap_or(Ok(JsValue::UNDEFINED))
+}
+
+#[inline(never)]
+pub(crate) fn bridge_call_var(
+    handle: f64,
+    this_v8: JsValue,
+    args_v8: JsValue,
+) -> Result<JsValue, JsValue> {
+    with_context(|ctx| {
+        heal_at_entry(ctx);
+        let Some(jsfn) = get_boa(handle as u64).and_then(JsFunction::from_object) else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let this_boa = v8_to_boa(this_v8, ctx);
         let args = unpack_args(&args_v8, ctx);
-        match jsfn.call(&this_boa, &args, ctx) {
-            Ok(res) => Ok(boa_to_v8(&res, ctx)),
-            Err(e) => {
-                if boa_strict() {
-                    Err(error_to_v8(&e, ctx))
-                } else {
-                    Ok(JsValue::UNDEFINED)
-                }
-            }
-        }
+        let res = jsfn.call(&this_boa, &args, ctx);
+        finish_tramp_call(res, ctx)
     })
     .unwrap_or(Ok(JsValue::UNDEFINED))
 }
@@ -4732,26 +4862,118 @@ fn tramp_construct_invoke(
 }
 
 #[inline(never)]
-fn tramp_construct_ctx(
-    handle: u64,
-    args_v8: &JsValue,
-    ctx: &mut Context,
-) -> Result<JsValue, JsValue> {
-    heal_at_entry(ctx);
-    let Some(o) = get_boa(handle) else {
-        return Ok(JsValue::UNDEFINED);
-    };
-    let args = tramp_construct_args(args_v8, ctx);
-    tramp_construct_invoke(&o, &args, ctx)
+pub(crate) fn bridge_construct_var(handle: f64, args_v8: JsValue) -> Result<JsValue, JsValue> {
+    with_context(|ctx| {
+        heal_at_entry(ctx);
+        let Some(o) = get_boa(handle as u64) else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let args = tramp_construct_args(&args_v8, ctx);
+        tramp_construct_invoke(&o, &args, ctx)
+    })
+    .unwrap_or(Ok(JsValue::UNDEFINED))
 }
 
 #[inline(never)]
-fn tramp_construct_body(handle: f64, args_v8: JsValue) -> Result<JsValue, JsValue> {
-    with_context(|ctx| tramp_construct_ctx(handle as u64, &args_v8, ctx))
-        .unwrap_or(Ok(JsValue::UNDEFINED))
+pub(crate) fn bridge_method0(
+    fn_handle: f64,
+    recv_handle: f64,
+    this_tag: u32,
+    this_num: f64,
+    this_v8: JsValue,
+) -> Result<JsValue, JsValue> {
+    with_context(|ctx| {
+        heal_at_entry(ctx);
+        let Some(jsfn) = get_boa(fn_handle as u64).and_then(JsFunction::from_object) else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let this = method_receiver_tagged(this_tag, this_num, this_v8, recv_handle as u64, ctx);
+        let res = jsfn.call(&this, &[], ctx);
+        finish_tramp_call(res, ctx)
+    })
+    .unwrap_or(Ok(JsValue::UNDEFINED))
 }
 
-fn tramp_method_body(
+#[inline(never)]
+pub(crate) fn bridge_method1(
+    fn_handle: f64,
+    recv_handle: f64,
+    tags: u32,
+    this_num: f64,
+    this_v8: JsValue,
+    a0_num: f64,
+    a0: JsValue,
+) -> Result<JsValue, JsValue> {
+    with_context(|ctx| {
+        heal_at_entry(ctx);
+        let Some(jsfn) = get_boa(fn_handle as u64).and_then(JsFunction::from_object) else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let this = method_receiver_tagged(tags & 0xf, this_num, this_v8, recv_handle as u64, ctx);
+        let b0 = v8_to_boa_tagged((tags >> 4) & 0xf, a0_num, a0, ctx);
+        let res = jsfn.call(&this, &[b0], ctx);
+        finish_tramp_call(res, ctx)
+    })
+    .unwrap_or(Ok(JsValue::UNDEFINED))
+}
+
+#[inline(never)]
+pub(crate) fn bridge_method2(
+    fn_handle: f64,
+    recv_handle: f64,
+    tags: u32,
+    this_num: f64,
+    this_v8: JsValue,
+    a0_num: f64,
+    a0: JsValue,
+    a1_num: f64,
+    a1: JsValue,
+) -> Result<JsValue, JsValue> {
+    with_context(|ctx| {
+        heal_at_entry(ctx);
+        let Some(jsfn) = get_boa(fn_handle as u64).and_then(JsFunction::from_object) else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let this = method_receiver_tagged(tags & 0xf, this_num, this_v8, recv_handle as u64, ctx);
+        let b0 = v8_to_boa_tagged((tags >> 4) & 0xf, a0_num, a0, ctx);
+        let b1 = v8_to_boa_tagged((tags >> 8) & 0xf, a1_num, a1, ctx);
+        let res = jsfn.call(&this, &[b0, b1], ctx);
+        finish_tramp_call(res, ctx)
+    })
+    .unwrap_or(Ok(JsValue::UNDEFINED))
+}
+
+#[inline(never)]
+pub(crate) fn bridge_method3(
+    fn_handle: f64,
+    recv_handle: f64,
+    tags: u32,
+    this_num: f64,
+    this_v8: JsValue,
+    a0_num: f64,
+    a0: JsValue,
+    a1_num: f64,
+    a1: JsValue,
+    a2_num: f64,
+    a2: JsValue,
+) -> Result<JsValue, JsValue> {
+    with_context(|ctx| {
+        heal_at_entry(ctx);
+        let Some(jsfn) = get_boa(fn_handle as u64).and_then(JsFunction::from_object) else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let this = method_receiver_tagged(tags & 0xf, this_num, this_v8, recv_handle as u64, ctx);
+        let b0 = v8_to_boa_tagged((tags >> 4) & 0xf, a0_num, a0, ctx);
+        let b1 = v8_to_boa_tagged((tags >> 8) & 0xf, a1_num, a1, ctx);
+        let b2 = v8_to_boa_tagged((tags >> 12) & 0xf, a2_num, a2, ctx);
+        let res = jsfn.call(&this, &[b0, b1, b2], ctx);
+        finish_tramp_call(res, ctx)
+    })
+    .unwrap_or(Ok(JsValue::UNDEFINED))
+}
+
+#[inline(never)]
+pub(crate) fn bridge_method_var(
     fn_handle: f64,
     recv_handle: f64,
     args_v8: JsValue,
@@ -4764,25 +4986,30 @@ fn tramp_method_body(
         };
         let this = method_receiver(this_v8, recv_handle as u64, ctx);
         let args = unpack_args(&args_v8, ctx);
-        match jsfn.call(&this, &args, ctx) {
-            Ok(res) => Ok(boa_to_v8(&res, ctx)),
-            Err(e) => {
-                if boa_strict() {
-                    Err(error_to_v8(&e, ctx))
-                } else {
-                    Ok(JsValue::UNDEFINED)
-                }
-            }
-        }
+        let res = jsfn.call(&this, &args, ctx);
+        finish_tramp_call(res, ctx)
     })
     .unwrap_or(Ok(JsValue::UNDEFINED))
+}
+
+thread_local! {
+    static V8_GLOBAL: RefCell<Option<JsValue>> = const { RefCell::new(None) };
+}
+
+fn cached_v8_global() -> JsValue {
+    if let Some(g) = V8_GLOBAL.with(|g| g.borrow().clone()) {
+        return g;
+    }
+    let g: JsValue = js_sys::global().into();
+    V8_GLOBAL.with(|c| *c.borrow_mut() = Some(g.clone()));
+    g
 }
 
 // A method trampoline is bound to the object it was read from, which a detached call still
 // uses. A call with a `this` (a wrapper's `original.call(this)` on an instance) runs on it.
 fn method_receiver(this_v8: JsValue, recv_handle: u64, ctx: &mut Context) -> BoaValue {
     // A sloppy-mode detached call passes the global as `this`.
-    if this_v8.is_undefined() || this_v8 == JsValue::from(js_sys::global()) {
+    if this_v8.is_undefined() || Object::is(&this_v8, &cached_v8_global()) {
         return get_boa(recv_handle)
             .map(Into::into)
             .unwrap_or_else(BoaValue::undefined);
@@ -4794,25 +5021,37 @@ fn method_receiver(this_v8: JsValue, recv_handle: u64, ctx: &mut Context) -> Boa
     v8_to_boa(this_v8, ctx)
 }
 
-// Build the three shims once; deliberately leaked for the isolate's
-// life (same bounded-singleton class as the proxy shims + FR callback).
+fn method_receiver_tagged(
+    this_tag: u32,
+    this_num: f64,
+    this_v8: JsValue,
+    recv_handle: u64,
+    ctx: &mut Context,
+) -> BoaValue {
+    if this_tag == V8_KIND_UNDEFINED {
+        return get_boa(recv_handle)
+            .map(Into::into)
+            .unwrap_or_else(BoaValue::undefined);
+    }
+    if this_tag == V8_KIND_OBJECT || this_tag == V8_KIND_FUNCTION {
+        if let Some(o) = boa_unwrap_handle(&this_v8).and_then(get_boa) {
+            return o.into();
+        }
+    }
+    v8_to_boa_tagged(this_tag, this_num, this_v8, ctx)
+}
+
+#[wasm_bindgen]
+extern "C" {
+    fn __ks_bridge_tramp_shims() -> JsValue;
+}
+
 fn tramp_shims() -> (JsValue, JsValue, JsValue) {
     if let Some(t) = TRAMP_SHIMS.with(|c| c.borrow().clone()) {
         return t;
     }
-    type J = JsValue;
-    type R = Result<JsValue, JsValue>;
-    let call = Closure::<dyn Fn(f64, J, J) -> R>::new(tramp_call_body);
-    let ctor = Closure::<dyn Fn(f64, J) -> R>::new(tramp_construct_body);
-    let method = Closure::<dyn Fn(f64, f64, J, J) -> R>::new(tramp_method_body);
-    let t = (
-        call.as_ref().clone(),
-        ctor.as_ref().clone(),
-        method.as_ref().clone(),
-    );
-    call.forget();
-    ctor.forget();
-    method.forget();
+    let arr: Array = __ks_bridge_tramp_shims().unchecked_into();
+    let t = (arr.get(0), arr.get(1), arr.get(2));
     TRAMP_SHIMS.with(|c| *c.borrow_mut() = Some(t.clone()));
     t
 }
@@ -4912,8 +5151,23 @@ fn make_boa_fn_trampoline(boa_fn: JsObject, ctx: &mut Context) -> (JsValue, u64)
     (f, unwrap_handle)
 }
 
+thread_local! {
+    static METHOD_TRAMP_CACHE: RefCell<rustc_hash::FxHashMap<(u64, usize), (u64, u64)>> =
+        const { RefCell::new(std::collections::HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
+    static METHOD_TRAMP_BY_PIN: RefCell<rustc_hash::FxHashMap<u64, (u64, usize)>> =
+        const { RefCell::new(std::collections::HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
+}
+
 #[inline(never)]
 fn make_boa_method_trampoline(boa_fn: JsObject, recv_handle: u64, ctx: &mut Context) -> JsValue {
+    let key = (recv_handle, boa_fn.as_ref() as *const _ as usize);
+    if let Some((fn_pin, slot)) = METHOD_TRAMP_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        if get_boa(fn_pin).is_some_and(|pinned| JsObject::equals(&pinned, &boa_fn)) {
+            if let Some(cached) = boa_v8_get(slot) {
+                return cached;
+            }
+        }
+    }
     let named = boa_fn.clone();
     let unwrap_handle = pin_boa(boa_fn);
     let (_, _, method) = tramp_shims();
@@ -4930,9 +5184,12 @@ fn make_boa_method_trampoline(boa_fn: JsObject, recv_handle: u64, ctx: &mut Cont
     );
     stamp_fn_name(&f, &named, ctx);
     our_v8_register(&f, unwrap_handle);
-    // Method trampolines have no wrapper-cache slot; only the pin
-    // releases when V8 drops the wrapper.
-    fr_register(&f, unwrap_handle, None);
+    let weak_slot = make_weak(&f).map(boa_v8_push);
+    fr_register(&f, unwrap_handle, weak_slot);
+    if let Some(slot) = weak_slot {
+        METHOD_TRAMP_CACHE.with(|c| c.borrow_mut().insert(key, (unwrap_handle, slot)));
+        METHOD_TRAMP_BY_PIN.with(|m| m.borrow_mut().insert(unwrap_handle, key));
+    }
     f
 }
 

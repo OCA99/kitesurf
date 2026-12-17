@@ -15,12 +15,12 @@ function ensureBridgeInternals() {
   }
   if (!rec.wrapBoaFunction) {
     rec.wrapBoaFunction = function (call, ctor, handle) {
-      const c0 = call.c0;
-      if (c0) {
+      if (typeof call?.c0 === "function") {
+        const c0 = call.c0;
         const c1 = call.c1;
         const c2 = call.c2;
         const c3 = call.c3;
-        return function (a0, a1, a2) {
+        return function () {
           if (new.target !== undefined) {
             return ctor(handle, Array.prototype.slice.call(arguments));
           }
@@ -28,11 +28,11 @@ function ensureBridgeInternals() {
             case 0:
               return c0(handle, this);
             case 1:
-              return c1(handle, this, a0);
+              return c1(handle, this, arguments[0]);
             case 2:
-              return c2(handle, this, a0, a1);
+              return c2(handle, this, arguments[0], arguments[1]);
             case 3:
-              return c3(handle, this, a0, a1, a2);
+              return c3(handle, this, arguments[0], arguments[1], arguments[2]);
             default:
               return call(handle, this, Array.prototype.slice.call(arguments));
           }
@@ -48,21 +48,21 @@ function ensureBridgeInternals() {
   }
   if (!rec.wrapBoaMethod) {
     rec.wrapBoaMethod = function (call, fnHandle, recvHandle) {
-      const m0 = call.m0;
-      if (m0) {
+      if (typeof call?.m0 === "function") {
+        const m0 = call.m0;
         const m1 = call.m1;
         const m2 = call.m2;
         const m3 = call.m3;
-        return function (a0, a1, a2) {
+        return function () {
           switch (arguments.length) {
             case 0:
               return m0(fnHandle, recvHandle, this);
             case 1:
-              return m1(fnHandle, recvHandle, this, a0);
+              return m1(fnHandle, recvHandle, this, arguments[0]);
             case 2:
-              return m2(fnHandle, recvHandle, this, a0, a1);
+              return m2(fnHandle, recvHandle, this, arguments[0], arguments[1]);
             case 3:
-              return m3(fnHandle, recvHandle, this, a0, a1, a2);
+              return m3(fnHandle, recvHandle, this, arguments[0], arguments[1], arguments[2]);
             default:
               return call(fnHandle, recvHandle, Array.prototype.slice.call(arguments), this);
           }
