@@ -1,0 +1,309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 18:31:12 +0000
+Subject: [PATCH] interner: use direct SliceHasher and shrink UTF-16 stack
+ frames
+
+---
+ src/interned_str.rs | 122 ++++++++++++++++++++++++++++++++++++++------
+ src/lib.rs          |  63 +++++++++++++++++++++--
+ src/raw.rs          |   7 ++-
+ 3 files changed, 169 insertions(+), 23 deletions(-)
+
+diff --git a/src/interned_str.rs b/src/interned_str.rs
+index af34c7c..e09f584 100644
+--- a/src/interned_str.rs
++++ b/src/interned_str.rs
+@@ -92,6 +92,53 @@ where
+     }
+ }
+
++/// Hasher used by the interner's symbol cache.
++///
++/// `hash_bytes` and `hash_units` already fold the length and final-mix the slice hash, so
++/// storing that value directly avoids the extra multiply and rotate `FxHasher` would add on
++/// every probe. The final xor-shift leaves the low bucket bits and top tag bits mixed.
++#[derive(Debug, Default, Clone, Copy)]
++pub(super) struct SliceHasher {
++    hash: u64,
++}
++
++impl Hasher for SliceHasher {
++    #[inline]
++    fn finish(&self) -> u64 {
++        self.hash
++    }
++
++    #[inline]
++    fn write(&mut self, bytes: &[u8]) {
++        self.hash = hash_bytes(bytes);
++    }
++
++    #[inline]
++    fn write_u8(&mut self, i: u8) {
++        self.hash = u64::from(i);
++    }
++
++    #[inline]
++    fn write_u16(&mut self, i: u16) {
++        self.hash = u64::from(i);
++    }
++
++    #[inline]
++    fn write_u32(&mut self, i: u32) {
++        self.hash = u64::from(i);
++    }
++
++    #[inline]
++    fn write_u64(&mut self, i: u64) {
++        self.hash = i;
++    }
++
++    #[inline]
++    fn write_usize(&mut self, i: usize) {
++        self.hash = i as u64;
++    }
++}
++
+ /// Hashes an interned slice, folding its length into the hash so equal bytes of
+ /// different lengths stay distinct without a separate length prefix write.
+ pub(super) trait SliceHash: Sized {
+@@ -102,15 +149,10 @@ pub(super) trait SliceHash: Sized {
+     fn eq_slice(a: &[Self], b: &[Self]) -> bool;
+ }
+
+-/// Feeds a pre-mixed 64-bit slice hash into the map's hasher. On 32-bit Wasm a
+-/// `write_u64` folds both halves with two multiplies, so fold to one `write_u32`
+-/// there instead; the resulting hash still has full 32-bit entropy.
++/// Feeds a pre-mixed 64-bit slice hash into the map's hasher.
+ #[inline]
+ fn write_slice_hash<H: Hasher>(state: &mut H, hash: u64) {
+-    #[cfg(target_pointer_width = "64")]
+     state.write_u64(hash);
+-    #[cfg(target_pointer_width = "32")]
+-    state.write_u32((hash ^ (hash >> 32)) as u32);
+ }
+
+ impl SliceHash for u8 {
+@@ -125,16 +167,19 @@ impl SliceHash for u8 {
+     }
+ }
+
+-/// Hash of a byte slice: one multiply per 8-byte word instead of
+-/// `FxHasher::write`'s 16-byte double-stream mix, whose 32-bit path on Wasm
+-/// decomposes the widening multiply into two 32x32 multiplies per chunk.
++/// Hash of a byte slice: one multiply per 8-byte word, with the length folded in and the
++/// result final-mixed for both bucket and tag bits.
+ #[inline]
+ fn hash_bytes(slice: &[u8]) -> u64 {
+-    if slice.len() <= 7 {
+-        return pack_short_bytes(slice);
+-    }
+     const K: u64 = 0x517c_c1b7_2722_0a95;
+     let len = slice.len();
++    if len <= 7 {
++        // The packed value holds the length in the top byte; multiplying and rotating
++        // spreads every byte into the low bucket bits and top tag bits.
++        return pack_short_bytes(slice)
++            .wrapping_mul(K)
++            .rotate_left(26);
++    }
+     let mut hash = (len as u64).wrapping_mul(K);
+     let (chunks, rest) = slice.as_chunks::<8>();
+     for chunk in chunks {
+@@ -154,7 +199,7 @@ fn hash_bytes(slice: &[u8]) -> u64 {
+ }
+
+ /// Packs a slice of at most 7 bytes and its length into one `u64`, so short
+-/// identifiers hash in a single `write_u64` without `FxHasher::write`'s mix.
++/// identifiers hash without per-byte mixing.
+ #[inline]
+ fn pack_short_bytes(slice: &[u8]) -> u64 {
+     let len = slice.len();
+@@ -179,10 +224,48 @@ fn pack_short_bytes(slice: &[u8]) -> u64 {
+     data | ((len as u64) << 56)
+ }
+
++/// Hash of a slice of UTF-16 code units, matching the length-folded byte hash shape.
++#[inline]
++fn hash_units(slice: &[u16]) -> u64 {
++    const K: u64 = 0x517c_c1b7_2722_0a95;
++    let len = slice.len();
++    if len <= 3 {
++        let mut packed = 0u64;
++        let mut i = 0;
++        while i < len {
++            packed |= u64::from(slice[i]) << (16 * i);
++            i += 1;
++        }
++        return packed.wrapping_mul(K).rotate_left(26);
++    }
++    let mut hash = (len as u64).wrapping_mul(K);
++    let (chunks, rest) = slice.as_chunks::<4>();
++    for &[a, b, c, d] in chunks {
++        let word = u64::from(a)
++            | (u64::from(b) << 16)
++            | (u64::from(c) << 32)
++            | (u64::from(d) << 48);
++        hash = (hash ^ word).wrapping_mul(K);
++        hash = hash.rotate_left(29);
++    }
++    if !rest.is_empty() {
++        let mut word = 0u64;
++        let mut i = 0;
++        while i < rest.len() {
++            word |= u64::from(rest[i]) << (16 * i);
++            i += 1;
++        }
++        hash = (hash ^ word).wrapping_mul(K);
++    }
++    hash ^= hash >> 32;
++    hash = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
++    hash ^ (hash >> 32)
++}
++
+ impl SliceHash for u16 {
+     #[inline]
+     fn hash_slice<H: Hasher>(slice: &[Self], state: &mut H) {
+-        <u16 as Hash>::hash_slice(slice, state);
++        write_slice_hash(state, hash_units(slice));
+     }
+
+     #[inline]
+@@ -239,11 +322,18 @@ pub(super) fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+     match len {
+         0 => true,
+         1 => a[0] == b[0],
+-        2 => a[0] == b[0] && a[1] == b[1],
+-        _ => a[0] == b[0] && a[1] == b[1] && a[2] == b[2],
++        2 => load_u16(a, 0) == load_u16(b, 0),
++        _ => load_u16(a, 0) == load_u16(b, 0) && a[2] == b[2],
+     }
+ }
+
++#[inline]
++fn load_u16(slice: &[u8], start: usize) -> u16 {
++    let mut bytes = [0u8; 2];
++    bytes.copy_from_slice(&slice[start..start + 2]);
++    u16::from_ne_bytes(bytes)
++}
++
+ #[inline]
+ fn load_u64(slice: &[u8], start: usize) -> u64 {
+     let mut bytes = [0u8; 8];
+diff --git a/src/lib.rs b/src/lib.rs
+index c36d389..6630fb2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -42,12 +42,12 @@ use raw::{RawCheckpoint, RawInterner};
+ /// Maximum code-unit count handled by the allocation-free stack buffers in
+ /// [`Interner::get_or_intern`]. Covers almost every JS identifier without
+ /// touching the heap while keeping the cold companion frames small.
+-const STACK_BUF_LEN: usize = 64;
++const STACK_BUF_LEN: usize = 32;
+
+ /// Largest UTF-16 unit count encoded into the stack buffer by
+ /// [`with_utf16_utf8`]. Three UTF-8 bytes per unit fit in the buffer, and the
+-/// 96-byte buffer keeps the outlined helper frame below 160 bytes.
+-const UTF16_UTF8_STACK_UNITS: usize = 32;
++/// 72-byte buffer keeps the outlined helper frame below 160 bytes.
++const UTF16_UTF8_STACK_UNITS: usize = 24;
+
+ /// Size in bytes of the stack buffer used by [`with_utf16_utf8`].
+ const UTF16_UTF8_STACK_BYTES: usize = UTF16_UTF8_STACK_UNITS * 3;
+@@ -1386,6 +1386,63 @@ mod tests_get_or_intern {
+         }
+     }
+
++    /// Short hash buckets, stack-buffer thresholds, and UTF-8/UTF-16 cache
++    /// equivalence stay in lockstep across enough inserts to rehash.
++    #[test]
++    fn short_hash_boundaries_and_utf16_equivalence() {
++        let lengths = [
++            1usize, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33,
++        ];
++        let mut interner = Interner::default();
++        let mut symbols = alloc::vec::Vec::new();
++        for &len in &lengths {
++            let ascii = "q".repeat(len);
++            let wide: alloc::vec::Vec<u16> = ascii.bytes().map(u16::from).collect();
++            let utf8_first = interner.get_or_intern(ascii.as_str());
++            assert!(utf8_first.get() > COMMON_STRINGS_UTF8.len(), "len {len}");
++            assert_eq!(
++                interner.get_or_intern(wide.as_slice()),
++                utf8_first,
++                "wide hit len {len}"
++            );
++            assert_eq!(interner.get(ascii.as_str()), Some(utf8_first), "len {len}");
++            assert_eq!(interner.get(wide.as_slice()), Some(utf8_first), "len {len}");
++            let resolved = interner.resolve_expect(utf8_first);
++            assert_eq!(resolved.utf8(), Some(ascii.as_str()), "len {len}");
++            assert_eq!(resolved.utf16(), wide.as_slice(), "len {len}");
++            assert!(interner.is_latin1(utf8_first), "len {len}");
++            symbols.push(utf8_first);
++        }
++        assert_eq!(interner.dynamic_len(), lengths.len());
++
++        // Inserting UTF-16 first also goes through the shared UTF-8 cache.
++        let mut wide_first = Interner::default();
++        for &len in &lengths {
++            let ascii = "w".repeat(len);
++            let wide: alloc::vec::Vec<u16> = ascii.bytes().map(u16::from).collect();
++            let sym = wide_first.get_or_intern(wide.as_slice());
++            assert_eq!(
++                wide_first.get_or_intern(ascii.as_str()),
++                sym,
++                "wide-first len {len}"
++            );
++            let resolved = wide_first.resolve_expect(sym);
++            assert_eq!(resolved.utf8(), Some(ascii.as_str()), "len {len}");
++            assert_eq!(resolved.utf16(), wide.as_slice(), "len {len}");
++        }
++        assert_eq!(wide_first.dynamic_len(), lengths.len());
++
++        // Every symbol from the first batch still resolves after later inserts.
++        for (&len, &sym) in lengths.iter().zip(&symbols) {
++            let expected = "q".repeat(len);
++            assert_eq!(
++                interner.resolve_expect(sym).utf8(),
++                Some(expected.as_str()),
++                "post-insert len {len}"
++            );
++        }
++    }
++
+     /// Covers the `UTF-16` companion encoder at the stack-buffer and heap
+     /// thresholds, including BMP and surrogate-pair characters.
+     #[test]
+diff --git a/src/raw.rs b/src/raw.rs
+index 4b94757..b307729 100644
+--- a/src/raw.rs
++++ b/src/raw.rs
+@@ -1,6 +1,6 @@
+ use crate::{
+     fixed_string::FixedString,
+-    interned_str::{BorrowedKey, InternedStr, SliceHash},
++    interned_str::{BorrowedKey, InternedStr, SliceHash, SliceHasher},
+ };
+ use alloc::vec::Vec;
+ use core::hash::{BuildHasher, BuildHasherDefault, Hasher};
+@@ -8,9 +8,8 @@ use hashbrown::{
+     HashMap,
+     hash_map::{RawEntryMut, RawVacantEntryMut},
+ };
+-use rustc_hash::FxHasher;
+
+-type Map<T, U> = HashMap<T, U, BuildHasherDefault<FxHasher>>;
++type Map<T, U> = HashMap<T, U, BuildHasherDefault<SliceHasher>>;
+
+ /// Top bit of a [`RawInterner::get_or_intern_packed`] result, set when the
+ /// call inserted a new span. A `Vec` index never reaches the sign bit, so the
+@@ -312,7 +311,7 @@ where
+ #[cold]
+ #[inline(never)]
+ fn insert_vacant<Char>(
+-    entry: RawVacantEntryMut<'_, InternedStr<Char>, usize, BuildHasherDefault<FxHasher>>,
++    entry: RawVacantEntryMut<'_, InternedStr<Char>, usize, BuildHasherDefault<SliceHasher>>,
+     hash: u64,
+     head: &mut FixedString<Char>,
+     full: &mut Vec<FixedString<Char>>,

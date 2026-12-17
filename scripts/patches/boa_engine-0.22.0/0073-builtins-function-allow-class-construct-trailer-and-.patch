@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 18:31:12 +0000
+Subject: [PATCH] builtins/function: allow class construct trailer and inline
+ sloppy call this
+
+---
+ src/builtins/function/mod.rs | 171 +++++++++++++++++++++--------------
+ 1 file changed, 105 insertions(+), 66 deletions(-)
+
+diff --git a/src/builtins/function/mod.rs b/src/builtins/function/mod.rs
+index 1f6ed8b..a8752d2 100644
+--- a/src/builtins/function/mod.rs
++++ b/src/builtins/function/mod.rs
+@@ -215,6 +215,7 @@ impl JsData for OrdinaryFunction {
+ }
+
+ impl OrdinaryFunction {
++    #[inline]
+     pub(crate) fn new(
+         code: Gc<CodeBlock>,
+         environments: EnvironmentStack,
+@@ -1482,6 +1483,7 @@ fn clone_environments(environments: &EnvironmentStack) -> EnvironmentStack {
+ fn take_call_setup(
+     function: &OrdinaryFunction,
+     code_flags: CodeBlockFlags,
++    lexical_this: bool,
+     current_realm: &Realm,
+ ) -> CallSetup {
+     // Clone the environments first: it is the only clone that can allocate, so no already
+@@ -1495,7 +1497,7 @@ fn take_call_setup(
+         } else {
+             Some(function.realm.clone())
+         },
+-        lexical_this: function.code.this_mode == ThisMode::Lexical,
++        lexical_this,
+         code_flags,
+     }
+ }
+@@ -1589,7 +1591,15 @@ fn push_ordinary_frame(
+         has_function_scope: code_flags.has_function_scope(),
+     };
+
+-    let mut frame = make_frame(
++    // The calling convention already put `this` in the frame's slot, so the flag is passed to
++    // `make_frame`: `This` then reads the slot without a frame reload, and a sloppy call only
++    // rewrites the value it names.
++    let frame_flags = if lexical_this {
++        CallFrameFlags::empty()
++    } else {
++        CallFrameFlags::THIS_VALUE_CACHED
++    };
++    let frame = make_frame(
+         code,
+         code_flags,
+         environments,
+@@ -1597,16 +1607,9 @@ fn push_ordinary_frame(
+         realm,
+         argument_count,
+         env_fp,
+-        CallFrameFlags::empty(),
++        frame_flags,
+     );
+
+-    // The calling convention already put `this` in the frame's slot, so the flag can be set
+-    // here instead of through a second `frame_mut()` in each caller: `This` then reads the
+-    // slot without a frame reload, and a sloppy call only rewrites the value it names.
+-    if !lexical_this {
+-        frame.flags |= CallFrameFlags::THIS_VALUE_CACHED;
+-    }
+-
+     #[cfg(feature = "native-backtrace")]
+     {
+         let native_source_info = context.native_source_info();
+@@ -1655,27 +1658,20 @@ fn bind_call_this(
+     let context = context.context();
+     // Only a function scope stores the `this` binding, and only a non-lexical `this` reads it
+     // from the stack. An object `this` is its own `ToObject` result, so nothing is rewritten.
+-    if flags.has_function_scope {
+-        let this = if replace_this_with_global {
+-            let global_this = context.realm().global_this().clone();
+-            if let Some(frame) = context.vm.frames.last() {
+-                context.vm.stack.set_this(frame, global_this.clone().into());
+-            }
+-            ThisBindingStatus::Initialized(global_this.into())
+-        } else if flags.lexical_this {
+-            ThisBindingStatus::Lexical
+-        } else {
+-            ThisBindingStatus::Initialized(context.vm.stack.get_this(context.vm.frame()))
+-        };
+-        // The fast path rejects `HAS_BINDING_IDENTIFIER`, so its scope is constant 0.
+-        let scope = context.vm.frame().code_block().constant_scope(0);
+-        push_function_environment(function_object, this, scope, context);
+-    } else {
++    let this = if replace_this_with_global {
+         let global_this = context.realm().global_this().clone();
+         if let Some(frame) = context.vm.frames.last() {
+-            context.vm.stack.set_this(frame, global_this.into());
++            context.vm.stack.set_this(frame, global_this.clone().into());
+         }
+-    }
++        ThisBindingStatus::Initialized(global_this.into())
++    } else if flags.lexical_this {
++        ThisBindingStatus::Lexical
++    } else {
++        ThisBindingStatus::Initialized(context.vm.stack.get_this(context.vm.frame()))
++    };
++    // The fast path rejects `HAS_BINDING_IDENTIFIER`, so its scope is constant 0.
++    let scope = context.vm.frame().code_block().constant_scope(0);
++    push_function_environment(function_object, this, scope, context);
+ }
+
+ /// `[[Call]]` for an ordinary function whose `this` needs no `ToObject` and that binds no
+@@ -1691,8 +1687,15 @@ fn function_call_fast(
+     context: &mut InternalMethodCallContext<'_>,
+ ) {
+     let flags = push_ordinary_frame(setup, argument_count, context);
+-    if flags.has_function_scope || replace_this_with_global {
++    if flags.has_function_scope {
+         bind_call_this(function_object, flags, replace_this_with_global, context);
++    } else if replace_this_with_global {
++        // A sloppy undefined `this` without a function scope only rewrites the frame's slot.
++        let global_this = context.realm().global_this().clone();
++        let context = context.context();
++        if let Some(frame) = context.vm.frames.last() {
++            context.vm.stack.set_this(frame, global_this.into());
++        }
+     }
+ }
+
+@@ -1719,7 +1722,8 @@ fn function_call_slow(
+         );
+         return Err(class_constructor_called(&function.realm));
+     }
+-    let setup = take_call_setup(&function, code_flags, context.realm());
++    let lexical_this = function.code.this_mode == ThisMode::Lexical;
++    let setup = take_call_setup(&function, code_flags, lexical_this, context.realm());
+     drop(function);
+
+     let flags = push_ordinary_frame(setup, argument_count, context);
+@@ -1890,8 +1894,8 @@ fn function_call_borrowed(
+     // needs no `ToObject` (lexical, strict, an object, or sloppy null/undefined becoming the
+     // global object), and that binds no name of its own. Decide before cloning the frame
+     // slots, so the slow path never clones them and no `CallSetup` drop glue covers its branch.
+-    let is_sloppy = !((function.code.this_mode == ThisMode::Lexical)
+-        | code_flags.contains(CodeBlockFlags::STRICT));
++    let lexical_this = function.code.this_mode == ThisMode::Lexical;
++    let is_sloppy = !(lexical_this | code_flags.contains(CodeBlockFlags::STRICT));
+     let this_needs_boxing = !(this_is_object | this_is_null_or_undefined);
+     let replace_this_with_global = is_sloppy & this_is_null_or_undefined;
+     let slow = (code_flags.bits() & SLOW_CALL_MASK) | u16::from(is_sloppy & this_needs_boxing);
+@@ -1900,7 +1904,7 @@ fn function_call_borrowed(
+         return function_call_slow(function_object, argument_count, context);
+     }
+
+-    let setup = take_call_setup(&function, code_flags, context.realm());
++    let setup = take_call_setup(&function, code_flags, lexical_this, context.realm());
+     // The borrow ends here: the frame's `Gc` clones are all it needs from the function object.
+     drop(function);
+
+@@ -2025,6 +2029,7 @@ mod simple_construct {
+         Context, JsObject, JsValue,
+         builtins::OrdinaryObject,
+         object::{
++            PROTOTYPE,
+             internal_methods::ORDINARY_INTERNAL_METHODS,
+             shape::{
+                 Shape, SharedShape,
+@@ -2033,7 +2038,7 @@ mod simple_construct {
+             },
+         },
+         property::PropertyKey,
+-        vm::{CodeBlock, CodeBlockFlags, Constant, Opcode},
++        vm::{CallFrame, CodeBlock, CodeBlockFlags, Constant, Opcode},
+     };
+     use boa_gc::GcRefCell;
+     use core::ptr::fn_addr_eq;
+@@ -2228,6 +2233,18 @@ mod simple_construct {
+         {
+             return true;
+         }
++        if bytes.get(pc) == Some(&(Opcode::SetAccumulator as u8)) {
++            // A class constructor sets the accumulator to the persistent undefined
++            // register before the implicit return check.
++            let mut cursor = pc + 1;
++            let Some(src) = take_reg(bytes, &mut cursor) else {
++                return false;
++            };
++            return src == CallFrame::UNDEFINED_REGISTER_INDEX
++                && bytes.get(cursor..cursor + 2)
++                    == Some(&[Opcode::CheckReturn as u8, Opcode::Return as u8])
++                && cursor + 2 == bytes.len();
++        }
+         if bytes.get(pc) == Some(&(Opcode::StoreUndefined as u8)) {
+             let mut cursor = pc + 1;
+             let Some(dst) = take_reg(bytes, &mut cursor) else {
+@@ -2464,34 +2481,51 @@ mod simple_construct {
+
+     #[inline(never)]
+     fn validate_construct_proto_hops(prototype: &JsObject, entry: &ConstructShapeEntry) -> bool {
+-        let count = usize::from(entry.hop_count);
+-        if count == 0 {
+-            return true;
+-        }
+-        let mut owned: Option<JsObject> = None;
+-        for index in 0..count {
+-            let current = owned.as_ref().unwrap_or(prototype);
+-            let next = {
+-                let Ok(borrowed) = current.try_borrow() else {
+-                    return false;
+-                };
+-                let shape = borrowed.shape();
+-                if shape.to_addr_usize() != entry.hop_addrs[index]
+-                    || shape.unique_version() != entry.hop_versions[index]
+-                {
+-                    return false;
+-                }
+-                if index + 1 == count {
+-                    return true;
+-                }
+-                shape.with_prototype(|prototype| prototype.cloned())
+-            };
+-            let Some(next) = next else {
++        fn check_hop(hop: &JsObject, entry: &ConstructShapeEntry, index: usize) -> bool {
++            let Ok(borrowed) = hop.try_borrow() else {
+                 return false;
+             };
+-            owned = Some(next);
++            let shape = borrowed.shape();
++            if shape.to_addr_usize() != entry.hop_addrs[index]
++                || shape.unique_version() != entry.hop_versions[index]
++            {
++                return false;
++            }
++            let next_index = index + 1;
++            if next_index == usize::from(entry.hop_count) {
++                return true;
++            }
++            shape.with_prototype(|next| {
++                next.is_some_and(|next| check_hop(next, entry, next_index))
++            })
+         }
+-        true
++        if entry.hop_count == 0 {
++            return true;
++        }
++        check_hop(prototype, entry, 0)
++    }
++
++    /// Calls `f` with the constructor's own `"prototype"` data property value when it is an
++    /// object, without cloning the handle out of the constructor's storage.
++    fn with_instance_prototype_ref<R>(
++        constructor: &JsObject,
++        f: impl FnOnce(&JsObject) -> R,
++    ) -> Option<R> {
++        if !super::has_ordinary_get(constructor) {
++            return None;
++        }
++        const PROTOTYPE_KEY: PropertyKey = PropertyKey::String(PROTOTYPE);
++        let borrowed = constructor.borrow();
++        let properties = borrowed.properties();
++        let slot = if let Some(shared) = properties.shape.as_shared() {
++            shared.lookup(&PROTOTYPE_KEY)?
++        } else {
++            super::lookup_unique_property(&properties.shape, &PROTOTYPE_KEY)?
++        };
++        if slot.attributes.is_accessor_descriptor() {
++            return None;
++        }
++        properties.storage.get(slot.index as usize)?.with_object(f)
+     }
+
+     #[inline(never)]
+@@ -2792,20 +2826,25 @@ mod simple_construct {
+                 code.simple_construct_state.set(2);
+                 return false;
+             };
+-            let Some(prototype) = instance_prototype_fast_ref(None, this_function_object) else {
+-                return false;
+-            };
+-            match lookup_construct_shape(plan, &prototype) {
+-                ShapeLookup::Hit(Some(shape)) => {
++            let lookup = with_instance_prototype_ref(this_function_object, |prototype| {
++                lookup_construct_shape(plan, prototype)
++            });
++            match lookup {
++                Some(ShapeLookup::Hit(Some(shape))) => {
+                     execute_simple_construct(plan, code, shape, argument_count, context)
+                 }
+-                ShapeLookup::Hit(None) => false,
+-                ShapeLookup::Miss => {
++                Some(ShapeLookup::Hit(None)) => false,
++                Some(ShapeLookup::Miss) => {
++                    let Some(prototype) = instance_prototype_fast_ref(None, this_function_object)
++                    else {
++                        return false;
++                    };
+                     let Some(shape) = arm_construct_shape(plan, code, prototype, context) else {
+                         return false;
+                     };
+                     execute_simple_construct(plan, code, shape, argument_count, context)
+                 }
++                None => false,
+             }
+         })
+     }

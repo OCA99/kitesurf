@@ -1,0 +1,458 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 18:31:12 +0000
+Subject: [PATCH] vm/numeric: use 4-way plan caches and single-pass typed check
+
+---
+ src/vm/numeric.rs | 338 ++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 297 insertions(+), 41 deletions(-)
+
+diff --git a/src/vm/numeric.rs b/src/vm/numeric.rs
+index a49ef32..952d471 100644
+--- a/src/vm/numeric.rs
++++ b/src/vm/numeric.rs
+@@ -177,6 +177,7 @@ const REGISTERS: usize = 64;
+ const ARRAYS: usize = 8;
+ const STEPS: usize = 128;
+ const CACHE_SLOTS: usize = 16;
++const CACHE_WAYS: usize = 4;
+ // 256 slots let masked `u8` step operands index `values` statically in bounds.
+ const VALUE_SLOTS: usize = 256;
+ const VALUE_MASK: usize = VALUE_SLOTS - 1;
+@@ -645,8 +646,8 @@ impl CachedPlanData {
+ #[cold]
+ #[inline(never)]
+ fn new_cache() -> Box<[Option<Box<CachedPlan>>]> {
+-    let mut slots = Vec::with_capacity(CACHE_SLOTS);
+-    slots.resize_with(CACHE_SLOTS, || None);
++    let mut slots = Vec::with_capacity(CACHE_SLOTS * CACHE_WAYS);
++    slots.resize_with(CACHE_SLOTS * CACHE_WAYS, || None);
+     slots.into_boxed_slice()
+ }
+
+@@ -2758,10 +2759,12 @@ fn run_cached(
+             return None;
+         };
+         let slots = guard.as_deref()?;
+-        let entry = slots[key.slot()].as_deref()?;
+-        if entry.key != key {
+-            return None;
+-        }
++        let base = key.slot() * CACHE_WAYS;
++        let entry = slots
++            .get(base..base + CACHE_WAYS)?
++            .iter()
++            .filter_map(|slot| slot.as_deref())
++            .find(|entry| entry.key == key)?;
+         let data = entry.data.as_deref()?;
+         {
+             let regs = vm.stack.stack.get(rp..rp + n)?;
+@@ -2798,9 +2801,27 @@ fn store_cached(
+             return;
+         };
+         let slots = guard.get_or_insert_with(new_cache);
+-        let slot = &mut slots[key.slot()];
+-        let entry = slot.get_or_insert_with(|| new_cached_plan(key));
+-        entry.fill(key, plan, i32_masks, math_mask, two_d_prefix);
++        let base = key.slot() * CACHE_WAYS;
++        let bucket = &mut slots[base..base + CACHE_WAYS];
++        let index = if let Some(index) = bucket
++            .iter()
++            .position(|slot| slot.as_deref().is_some_and(|entry| entry.key == key))
++        {
++            index
++        } else if let Some(index) = bucket.iter().position(Option::is_none) {
++            bucket[index] = Some(new_cached_plan(key));
++            index
++        } else {
++            for index in 0..CACHE_WAYS - 1 {
++                bucket[index] = bucket[index + 1].take();
++            }
++            bucket[CACHE_WAYS - 1] = Some(new_cached_plan(key));
++            CACHE_WAYS - 1
++        };
++        bucket[index]
++            .as_deref_mut()
++            .expect("plan slot filled")
++            .fill(key, plan, i32_masks, math_mask, two_d_prefix);
+     });
+ }
+
+@@ -4977,6 +4998,7 @@ const STRAIGHT_VALUE_SLOTS: usize = 256;
+ const STRAIGHT_VALUE_MASK: usize = STRAIGHT_VALUE_SLOTS - 1;
+ const STRAIGHT_STEPS: usize = 384;
+ const STRAIGHT_CACHE_SLOTS: usize = 16;
++const STRAIGHT_CACHE_WAYS: usize = 4;
+ const STRAIGHT_MAX_INDEX: usize = u8::MAX as usize;
+ const STRAIGHT_MAX_LOOP_ITERS: u32 = 64;
+ const STRAIGHT_DONE: usize = 1 << (usize::BITS - 1);
+@@ -5549,8 +5571,8 @@ fn new_straight_buffer() -> Option<Box<[f64; STRAIGHT_VALUE_SLOTS]>> {
+ #[cold]
+ #[inline(never)]
+ fn new_straight_cache() -> Box<[Option<StraightCacheEntry>]> {
+-    let mut slots = Vec::with_capacity(STRAIGHT_CACHE_SLOTS);
+-    slots.resize_with(STRAIGHT_CACHE_SLOTS, || None);
++    let mut slots = Vec::with_capacity(STRAIGHT_CACHE_SLOTS * STRAIGHT_CACHE_WAYS);
++    slots.resize_with(STRAIGHT_CACHE_SLOTS * STRAIGHT_CACHE_WAYS, || None);
+     slots.into_boxed_slice()
+ }
+
+@@ -6725,25 +6747,14 @@ fn exec_straight_typed(
+     max_idx: &[u8; STRAIGHT_ARRAYS],
+     canon: &[u8; STRAIGHT_MAX_PARAMS],
+ ) -> bool {
+-    let mut all_f32 = true;
+-    for obj in objects {
+-        let Some(ta) = obj.downcast_ref::<TypedArray>() else {
+-            return false;
+-        };
+-        match ta.kind() {
+-            TypedArrayKind::Float32 => {}
+-            TypedArrayKind::Float64 => all_f32 = false,
+-            _ => return false,
+-        }
+-        drop(ta);
+-    }
+-    if all_f32 {
+-        exec_straight_typed_f32(plan, values, params, objects, max_idx, canon)
+-    } else {
+-        exec_straight_typed_wide(plan, values, params, objects, max_idx, canon)
++    if let Some(handled) = exec_straight_typed_f32(plan, values, params, objects, max_idx, canon) {
++        return handled;
+     }
++    exec_straight_typed_wide(plan, values, params, objects, max_idx, canon)
+ }
+
++// Returns `None` when the arguments are not all Float32 views, so the caller
++// can run the mixed Float32/Float64 path instead.
+ #[inline(never)]
+ fn exec_straight_typed_f32(
+     plan: &StraightPlan,
+@@ -6752,17 +6763,17 @@ fn exec_straight_typed_f32(
+     objects: &[JsObject],
+     max_idx: &[u8; STRAIGHT_ARRAYS],
+     canon: &[u8; STRAIGHT_MAX_PARAMS],
+-) -> bool {
++) -> Option<bool> {
+     let mut buffers = ArrayVec::<JsObject<ArrayBuffer>, STRAIGHT_ARRAYS>::new();
+     for obj in objects {
+         let Some(ta) = obj.downcast_ref::<TypedArray>() else {
+-            return false;
++            return None;
+         };
+         if ta.kind() != TypedArrayKind::Float32 {
+-            return false;
++            return None;
+         }
+         let BufferObject::Buffer(buffer) = ta.viewed_array_buffer() else {
+-            return false;
++            return Some(false);
+         };
+         buffers.push(buffer.clone());
+         drop(ta);
+@@ -6770,7 +6781,7 @@ fn exec_straight_typed_f32(
+     let mut guards = ArrayVec::<RefMut<'_, Object<ArrayBuffer>>, STRAIGHT_ARRAYS>::new();
+     for buffer in &buffers {
+         let Ok(guard) = buffer.try_borrow_mut() else {
+-            return false;
++            return Some(false);
+         };
+         guards.push(guard);
+     }
+@@ -6778,18 +6789,18 @@ fn exec_straight_typed_f32(
+         std::array::from_fn(|_| -> &mut [[u8; 4]] { &mut [] });
+     for (i, (guard, obj)) in guards.iter_mut().zip(objects).enumerate() {
+         let Some(chunks) = elements_f32(guard, obj) else {
+-            return false;
++            return Some(false);
+         };
+         if chunks.len() <= usize::from(max_idx[i]) {
+-            return false;
++            return Some(false);
+         }
+         slices[i] = chunks;
+     }
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     if plan.matrix_f32 && exec_matrix_f64x2(&mut slices, canon) {
+-        return true;
++        return Some(true);
+     }
+-    exec_straight_f32(plan, values, params, &mut slices, canon)
++    Some(exec_straight_f32(plan, values, params, &mut slices, canon))
+ }
+
+ #[inline(never)]
+@@ -7026,10 +7037,12 @@ pub(super) fn run_straight_numeric(vm: &mut Vm, code: &CodeBlock, argc: usize) -
+     let handled = STRAIGHT_CACHE.with(|cell| {
+         let guard = cell.try_borrow().ok()?;
+         let slots = guard.as_deref()?;
+-        let entry = slots[key.slot()].as_ref()?;
+-        if entry.key != key {
+-            return None;
+-        }
++        let base = key.slot() * STRAIGHT_CACHE_WAYS;
++        let entry = slots
++            .get(base..base + STRAIGHT_CACHE_WAYS)?
++            .iter()
++            .filter_map(|slot| slot.as_ref())
++            .find(|entry| entry.key == key)?;
+         Some(execute_straight(vm, &entry.plan, argc))
+     });
+     if let Some(handled) = handled {
+@@ -7071,7 +7084,22 @@ fn store_straight_plan(key: StraightKey, plan: Box<StraightPlan>) {
+             return;
+         };
+         let slots = guard.get_or_insert_with(new_straight_cache);
+-        slots[key.slot()] = Some(StraightCacheEntry { key, plan });
++        let base = key.slot() * STRAIGHT_CACHE_WAYS;
++        let bucket = &mut slots[base..base + STRAIGHT_CACHE_WAYS];
++        let index = if let Some(index) = bucket
++            .iter()
++            .position(|slot| slot.as_ref().is_some_and(|entry| entry.key == key))
++        {
++            index
++        } else if let Some(index) = bucket.iter().position(Option::is_none) {
++            index
++        } else {
++            for index in 0..STRAIGHT_CACHE_WAYS - 1 {
++                bucket[index] = bucket[index + 1].take();
++            }
++            STRAIGHT_CACHE_WAYS - 1
++        };
++        bucket[index] = Some(StraightCacheEntry { key, plan });
+     });
+ }
+
+@@ -10589,4 +10617,232 @@ mod tests {
+             .expect("detached call should evaluate");
+         assert_eq!(result.as_boolean(), Some(true));
+     }
++
++    #[test]
++    fn caches_keep_colliding_entries_in_a_bucket() {
++        let mut context = Context::default();
++        let code = function_code(
++            &mut context,
++            "(function () { return function (dst) { dst[0] = 1; return dst; }; })()",
++        );
++        let straight_slot = StraightKey { debug_id: 1, len: 7 }.slot();
++        let mut straight_keys = Vec::new();
++        let mut id = 2u64;
++        while straight_keys.len() <= STRAIGHT_CACHE_WAYS {
++            let key = StraightKey { debug_id: id, len: 7 };
++            if key.slot() == straight_slot {
++                straight_keys.push(key);
++            }
++            id += 1;
++        }
++        for key in &straight_keys[..STRAIGHT_CACHE_WAYS] {
++            store_straight_plan(*key, build_straight_plan(&code).expect("plan"));
++        }
++        let present = |key: StraightKey| {
++            STRAIGHT_CACHE.with(|cell| {
++                let guard = cell.borrow();
++                let slots = guard.as_ref().expect("straight cache");
++                let base = straight_slot * STRAIGHT_CACHE_WAYS;
++                slots[base..base + STRAIGHT_CACHE_WAYS]
++                    .iter()
++                    .any(|entry| entry.as_ref().is_some_and(|entry| entry.key == key))
++            })
++        };
++        for key in &straight_keys[..STRAIGHT_CACHE_WAYS] {
++            assert!(present(*key));
++        }
++        store_straight_plan(
++            straight_keys[STRAIGHT_CACHE_WAYS],
++            build_straight_plan(&code).expect("plan"),
++        );
++        assert!(!present(straight_keys[0]));
++        for key in &straight_keys[1..=STRAIGHT_CACHE_WAYS] {
++            assert!(present(*key));
++        }
++
++        let plan_slot = PlanKey {
++            code_block: 1,
++            bytecode: 2,
++            bytecode_len: 3,
++            start: 1,
++            sweep_epoch: 0,
++            initial_numeric: 0,
++        }
++        .slot();
++        let mut plan_keys = Vec::new();
++        let mut start = 2usize;
++        while plan_keys.len() <= CACHE_WAYS {
++            let key = PlanKey {
++                code_block: 1,
++                bytecode: 2,
++                bytecode_len: 3,
++                start,
++                sweep_epoch: 0,
++                initial_numeric: 0,
++            };
++            if key.slot() == plan_slot {
++                plan_keys.push(key);
++            }
++            start += 1;
++        }
++        let plan = init_scratch_plan();
++        for key in &plan_keys[..CACHE_WAYS] {
++            store_cached(*key, &plan, None, 0, 0);
++        }
++        let present = |key: PlanKey| {
++            PLAN_CACHE.with(|cell| {
++                let guard = cell.borrow();
++                let slots = guard.as_ref().expect("plan cache");
++                let base = plan_slot * CACHE_WAYS;
++                slots[base..base + CACHE_WAYS]
++                    .iter()
++                    .any(|entry| entry.as_deref().is_some_and(|entry| entry.key == key))
++            })
++        };
++        for key in &plan_keys[..CACHE_WAYS] {
++            assert!(present(*key));
++        }
++        store_cached(plan_keys[CACHE_WAYS], &plan, None, 0, 0);
++        assert!(!present(plan_keys[0]));
++        for key in &plan_keys[1..=CACHE_WAYS] {
++            assert!(present(*key));
++        }
++    }
++
++    #[test]
++    fn straight_cache_ways_and_typed_paths_preserve_semantics() {
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++                function proxyOf(a) {
++                    return new Proxy(a, {
++                        get(t, k) { return t[k]; },
++                        set(t, k, v) { t[k] = v; return true; },
++                    });
++                }
++                function f(dst, a, b) {
++                    dst[0] = a[0] * b[0] + 1.5;
++                    dst[1] = a[1] - b[1];
++                    dst[2] = -a[2];
++                    dst[3] = a[3] / b[3];
++                    return dst;
++                }
++                function refCall(dst, a, b) {
++                    return f(proxyOf(dst), proxyOf(a), proxyOf(b));
++                }
++                function same(a, b) {
++                    if (a.length !== b.length) return false;
++                    for (let i = 0; i < a.length; i++) {
++                        if (!Object.is(a[i], b[i])) return false;
++                    }
++                    return true;
++                }
++                const special = [1.5, -0, NaN, Infinity];
++                for (let round = 0; round < 3; round++) {
++                    const a = new Float32Array(special);
++                    const b = new Float32Array([-2.25, 3.5, 4, 0]);
++                    const out = new Float32Array(4);
++                    const want = new Float32Array(4);
++                    f(out, a, b);
++                    refCall(want, a, b);
++                    if (!same(out, want)) return false;
++
++                    const a64 = new Float64Array(special);
++                    const outMixed = new Float32Array(4);
++                    const wantMixed = new Float32Array(4);
++                    f(outMixed, a64, b);
++                    refCall(wantMixed, a64, b);
++                    if (!same(outMixed, wantMixed)) return false;
++
++                    const alias = new Float32Array([1, 2, 3, 4]);
++                    const aliasRef = new Float32Array([1, 2, 3, 4]);
++                    f(alias, alias, alias);
++                    refCall(aliasRef, aliasRef, aliasRef);
++                    if (!same(alias, aliasRef)) return false;
++
++                    const sparse = [];
++                    sparse.length = 4;
++                    sparse[0] = 2;
++                    sparse[3] = -1;
++                    const sparseOut = [];
++                    const sparseWant = [];
++                    f(sparseOut, sparse, sparse);
++                    refCall(sparseWant, sparse, sparse);
++                    if (!same(sparseOut, sparseWant)) return false;
++
++                    Object.defineProperty(Array.prototype, "2", {
++                        get() { return 6.25; },
++                        configurable: true,
++                    });
++                    const hole = [1, , , 4];
++                    const holeOut = [];
++                    const holeWant = [];
++                    f(holeOut, hole, hole);
++                    refCall(holeWant, hole, hole);
++                    delete Array.prototype[2];
++                    if (!same(holeOut, holeWant)) return false;
++
++                    const getterInput = [1, 2, 3, 4];
++                    Object.defineProperty(getterInput, "0", {
++                        get() { return 3.5; },
++                        configurable: true,
++                    });
++                    const getterOut = [0, 0, 0, 0];
++                    const getterWant = [0, 0, 0, 0];
++                    f(getterOut, getterInput, b);
++                    refCall(getterWant, getterInput, b);
++                    if (!same(getterOut, getterWant)) return false;
++
++                    const setLogA = [];
++                    const setLogB = [];
++                    const setterOutA = [0, 0, 0, 0];
++                    const setterOutB = [0, 0, 0, 0];
++                    Object.defineProperty(setterOutA, "0", {
++                        get() { return 0; },
++                        set(v) { setLogA.push(v); },
++                        configurable: true,
++                    });
++                    Object.defineProperty(setterOutB, "0", {
++                        get() { return 0; },
++                        set(v) { setLogB.push(v); },
++                        configurable: true,
++                    });
++                    f(setterOutA, a, b);
++                    refCall(setterOutB, a, b);
++                    if (setLogA.length !== 1 || setLogB.length !== 1
++                        || !Object.is(setLogA[0], setLogB[0])) return false;
++                }
++
++                function rot(dst, x) {
++                    dst[0] = Math.sin(x);
++                    dst[1] = Math.cos(x);
++                    return dst;
++                }
++                const r = new Float32Array(2);
++                const s32 = new Float32Array([Math.sin(0.5)])[0];
++                const c32 = new Float32Array([Math.cos(0.5)])[0];
++                for (let i = 0; i < 3; i++) {
++                    rot(r, 0.5);
++                    if (!Object.is(r[0], s32) || !Object.is(r[1], c32)) return false;
++                }
++                const origSin = Math.sin;
++                const origCos = Math.cos;
++                const origTan = Math.tan;
++                const origPI = Math.PI;
++                const origMath = globalThis.Math;
++                Math.sin = function () { return 7; };
++                rot(r, 0.5);
++                if (r[0] !== 7) return false;
++                Math.sin = origSin;
++                globalThis.Math = { sin() { return 9; }, cos: origCos, tan: origTan, PI: origPI };
++                rot(r, 0.5);
++                if (r[0] !== 9) return false;
++                globalThis.Math = origMath;
++                rot(r, 0.5);
++                if (!Object.is(r[0], s32) || !Object.is(r[1], c32)) return false;
++                return true;
++            })()
++            "#,
++        )]);
++    }
+ }
