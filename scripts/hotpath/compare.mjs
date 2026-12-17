@@ -139,6 +139,36 @@ function summarize(cases, key) {
 /** @param {object} report
  * @returns {object} */
 export function analyze(report) {
+  if (report?.comparisons === undefined) return analyzeOne(report);
+  if (!Array.isArray(report.comparisons) || report.comparisons.length < 2) {
+    throw new Error("expected multiple comparisons");
+  }
+  const comparisons = report.comparisons.map(analyzeOne);
+  const first = comparisons[0];
+  const names = first.cases.map((row) => row.name);
+  for (const item of comparisons) {
+    if (
+      !item.baseline ||
+      !item.candidate ||
+      item.calibration ||
+      item.pairCount !== first.pairCount ||
+      !isDeepStrictEqual(item.candidate, first.candidate) ||
+      !item.inputs?.candidate ||
+      !item.inputs.workload ||
+      !isDeepStrictEqual(item.inputs.candidate, first.inputs.candidate) ||
+      item.inputs.workload !== first.inputs.workload ||
+      !isDeepStrictEqual(
+        item.cases.map((row) => row.name),
+        names,
+      )
+    ) {
+      throw new Error("expected the same candidate and workload across comparisons");
+    }
+  }
+  return { comparisons };
+}
+
+function analyzeOne(report) {
   const quick = report?.pairCount === sampling(true).pairCount;
   const { confidence, pairCount } = sampling(quick);
   const aa = report?.calibration === true;
@@ -199,7 +229,7 @@ export function analyze(report) {
 export function outputComparison(report, json) {
   const result = analyze(report);
   if (json) console.log(JSON.stringify(result));
-  else printComparison(result);
+  else for (const item of result.comparisons ?? [result]) printComparison(item);
 }
 
 function time(ns) {

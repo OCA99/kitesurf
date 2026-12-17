@@ -5,10 +5,10 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { isDeepStrictEqual, parseArgs } from "node:util";
-import { calibration, outputComparison } from "./compare.mjs";
+import { parseArgs } from "node:util";
+import { outputComparison } from "./compare.mjs";
 import { filters, mergeReports, readReports, selectCases } from "./remote.mjs";
-import { buildBaseline, candidateRevision } from "./revision.mjs";
+import { compareRevisions } from "./revision.mjs";
 
 const prefix = "//scripts/hotpath:remote_";
 
@@ -30,16 +30,14 @@ async function remote(args) {
       aa: { type: "boolean" },
       quick: { type: "boolean" },
       json: { type: "boolean" },
-      compare: { type: "string" },
+      compare: { type: "string", multiple: true },
     },
   });
-  if (Boolean(values.aa) === Boolean(values.compare) || values.compare === "")
+  if (Boolean(values.aa) === Boolean(values.compare) || values.compare?.includes(""))
     throw new Error(
-      "usage: bench:core [case-glob | name ...] --remote (--compare ref | --aa) [--quick] [--json]",
+      "usage: bench:core [case-glob | name ...] --remote (--compare ref ... | --aa) [--quick] [--json]",
     );
   if (process.env.HOTPATH_OUTPUT_PATH) throw new Error("Use --json and redirect stdout");
-  const root = process.cwd();
-  const candidate = candidateRevision(root);
   const labels = query(
     "query",
     "--noshow_progress",
@@ -47,26 +45,27 @@ async function remote(args) {
   );
   const available = labels.split("\n").map((label) => label.slice(prefix.length));
   const names = filters(positionals).flatMap((pattern) => selectCases(available, pattern));
+  if (values.quick) console.error("Smoke test only: do not compare --quick timings");
+  const report = await compareRevisions(process.cwd(), values, (dir) =>
+    measureRemote(dir, names, values.quick),
+  );
+  outputComparison(report, values.json || process.env.HOTPATH_OUTPUT_FORMAT === "json");
+}
+
+function measureRemote(dir, names, quick) {
   const config = ["--config=bazelflare"];
-  let baseline;
-  if (values.aa) {
-    config.push("--//scripts/hotpath:baseline=//packages/core/pkg:kitesurf_core_bg.wasm");
-    console.error("A/A: both sides use the current Wasm and bindings");
-  } else {
-    const { commit, dir } = await buildBaseline(root, values.compare, true);
+  if (dir) {
     config.push(
       "--inject_repository=bench_baseline=" + dir,
       "--//scripts/hotpath:baseline=@bench_baseline//:core",
     );
-    baseline = { ref: values.compare, commit };
-    console.error(
-      `Plain Wasm: ${commit} → ${candidate.commit}${candidate.dirty ? " (dirty)" : ""}`,
-    );
+  } else {
+    config.push("--//scripts/hotpath:baseline=//packages/core/pkg:kitesurf_core_bg.wasm");
+    console.error("A/A: both sides use the current Wasm and bindings");
   }
   // Another client can replace bazel-testlogs as soon as the command exits.
   // Collect this invocation's test output directly, before Bazel releases it.
   const invocation = randomUUID();
-  if (values.quick) console.error("Smoke test only: do not compare --quick timings");
   const output = query(
     "test",
     ...config,
@@ -74,19 +73,12 @@ async function remote(args) {
     "--nocache_test_results",
     "--test_output=all",
     "--test_arg=" + invocation,
-    "--test_arg=" + (values.quick ? "quick" : "full"),
+    "--test_arg=" + (quick ? "quick" : "full"),
     ...names.map((name) => prefix + name),
   );
 
-  if (!isDeepStrictEqual(candidateRevision(root), candidate))
-    throw new Error("checkout changed while benchmarking");
   const reports = readReports(output);
-  const paired = mergeReports(names, invocation, values.quick, (name) => reports.get(name));
-  const report = values.aa ? calibration(paired) : paired;
-  outputComparison(
-    { baseline, candidate, ...report },
-    values.json || process.env.HOTPATH_OUTPUT_FORMAT === "json",
-  );
+  return mergeReports(names, invocation, quick, (name) => reports.get(name));
 }
 
 const args = process.argv.slice(2);

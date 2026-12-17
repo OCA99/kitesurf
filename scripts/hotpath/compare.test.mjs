@@ -197,3 +197,26 @@ test("no suite speedup for smoke, calibration or an incomplete set of ratios", (
   full.cases[1].cpuNs.pairs.pop();
   assert.throws(() => analyze(full), /pairs/);
 });
+
+test("multiple baselines stay independent and require the same measured candidate", () => {
+  const against = (ref, before) => ({
+    baseline: { ref, commit: ref },
+    candidate: { commit: "tip", dirty: true },
+    inputs: { candidate: { wasm: "tip", glue: "same" }, workload: "suite" },
+    ...compare((side) => report(result("a", side === "baseline" ? before : 100))),
+  });
+  const parent = against("parent", 50);
+  const main = against("main", 200);
+  const multi = { comparisons: [parent, main] };
+  const analyzed = analyze(multi);
+  assert.deepEqual(
+    analyzed.comparisons.map((r) => r.summary.wallNs.geomean),
+    [0.5, 2],
+  );
+  assert.deepEqual(analyze(analyzed), analyzed);
+  main.inputs.candidate.wasm = "other";
+  assert.throws(() => analyze(multi), /same candidate/);
+  main.inputs.candidate.wasm = "tip";
+  main.cases[0].name = "other";
+  assert.throws(() => analyze(multi), /same candidate/);
+});

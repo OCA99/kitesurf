@@ -6,8 +6,8 @@ import { resolve } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { filters } from "./remote.mjs";
 import { comparisonInputs, core, run } from "./runner.mjs";
-import { calibration, compare, outputComparison } from "./compare.mjs";
-import { buildBaseline, candidateRevision } from "./revision.mjs";
+import { compare, outputComparison } from "./compare.mjs";
+import { compareRevisions } from "./revision.mjs";
 
 const [profiler, ...args] = process.argv.slice(2);
 const { values, positionals } = parseArgs({
@@ -17,16 +17,18 @@ const { values, positionals } = parseArgs({
     aa: { type: "boolean" },
     quick: { type: "boolean" },
     json: { type: "boolean" },
-    compare: { type: "string" },
+    compare: { type: "string", multiple: true },
   },
 });
 const paired = values.aa || values.compare !== undefined;
 if (
   (!paired && positionals.length > 1) ||
-  values.compare === "" ||
+  values.compare?.includes("") ||
   (values.aa && values.compare !== undefined)
 )
-  throw new Error("usage: bench:core [case-glob] [--compare ref | --aa] [--quick] [--json]");
+  throw new Error(
+    "usage: bench:core [case-glob | name ...] [--compare ref ... | --aa] [--quick] [--json]",
+  );
 const json = values.json || process.env.HOTPATH_OUTPUT_FORMAT === "json";
 const options = {
   profiler,
@@ -42,19 +44,23 @@ if (process.env.HOTPATH_OUTPUT_PATH) {
 if (values.quick) console.error("Smoke test only: do not compare --quick timings");
 if (paired) {
   const selected = filters(positionals);
-  const root = process.env.BUILD_WORKSPACE_DIRECTORY;
-  if (!root && !values.aa) throw new Error("Use pnpm run bench:core to compare a Git revision");
-  const candidate = root && candidateRevision(root);
-  const base = values.aa ? { dir: core } : await buildBaseline(root, values.compare);
-  const baseline = values.aa ? undefined : { ref: values.compare, commit: base.commit };
-  if (baseline)
-    console.error(
-      `Plain Wasm: ${base.commit} → ${candidate.commit}${candidate.dirty ? " (dirty)" : ""}`,
-    );
-  const inputs = comparisonInputs(base.dir);
+  const report = await compareRevisions(process.env.BUILD_WORKSPACE_DIRECTORY, values, (dir) =>
+    measure(dir ?? core, selected),
+  );
+  outputComparison(report, json);
+} else {
+  console.error("workerd bench: uninstrumented Wasm (native wall and CPU clocks)");
+  const workerdReport = run("plain", core, options);
+  console.error("hotpath: separate instrumented run (inclusive Wasm timings, 1 ms clock)");
+  const hotpath = run("profile", resolve(core, "hotpath"), options);
+  if (json) console.log(JSON.stringify({ workerd: workerdReport, hotpath }));
+}
+
+function measure(baseline, selected) {
+  const inputs = comparisonInputs(baseline);
   const comparison = compare((side, pair) => {
     console.error(`Pair ${pair}: ${side}`);
-    const dir = side === "baseline" ? base.dir : core;
+    const dir = side === "baseline" ? baseline : core;
     const reports = selected.map((filter) => run("plain", dir, { ...options, filter }));
     const { environment } = reports[0];
     const groups = reports.flatMap((report, i) => {
@@ -67,14 +73,7 @@ if (paired) {
     });
     return { environment, groups };
   }, values.quick);
-  if (!isDeepStrictEqual(inputs, comparisonInputs(base.dir)))
+  if (!isDeepStrictEqual(inputs, comparisonInputs(baseline)))
     throw new Error("benchmark inputs changed");
-  const report = values.aa ? calibration(comparison) : comparison;
-  outputComparison({ baseline, candidate, inputs, ...report }, json);
-} else {
-  console.error("workerd bench: uninstrumented Wasm (native wall and CPU clocks)");
-  const workerdReport = run("plain", core, options);
-  console.error("hotpath: separate instrumented run (inclusive Wasm timings, 1 ms clock)");
-  const hotpath = run("profile", resolve(core, "hotpath"), options);
-  if (json) console.log(JSON.stringify({ workerd: workerdReport, hotpath }));
+  return { inputs, ...comparison };
 }

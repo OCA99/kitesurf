@@ -158,13 +158,41 @@ Counters and phase exports use separate opt-in Wasm builds. Neither changes
 the ordinary benchmark target. Use them for attribution, then verify speed
 on the uninstrumented comparison and the CDP workload.
 
-## Compare the working tree to a Git revision
+## Experiment protocol
+
+1. Name the work you expect to eliminate and the cases it affects. Pick
+   at least one independent workload before tuning. Use counters or
+   internal probes to check the mechanism, not to claim a speedup.
+2. For a small expected gain, measure A/A variation on the same cases
+   and host class. Choose your primary metric and confirmation run up
+   front. Don't keep sampling until the verdict changes.
+3. Compare uninstrumented Wasm directly to the parent to decide whether
+   to keep the change. Compare to main separately for cumulative impact.
+   Don't multiply speedups from separate runs.
+4. Confirm promising gains and suspected regressions with fresh pairs,
+   especially when CPU and wall time disagree. Report both runs, including
+   inconclusive results. Check the independent workload for regressions.
+5. Check relevant correctness tests, memory use and binary size. For
+   Boa semantics, check Test262 and exercise the affected Wasm path.
+   Repeat the same `profile:core` workload to establish client-visible impact.
+
+## Compare the working tree to Git revisions
 
 ```bash
 pnpm run bench:core layout.reflow --compare origin/main
 pnpm run bench:core boa.class_try boa.aquarium_tdl --compare HEAD
+pnpm run bench:core 'layout.*' --compare HEAD^ --compare origin/main
 pnpm --silent run bench:core 'layout.*' --compare HEAD --json
 ```
+
+Use `HEAD` for uncommitted changes or `HEAD^` for the latest commit.
+Repeat `--compare` locally or with `--remote` to measure against more
+than one baseline. The runner resolves the refs before measuring, then
+runs independent comparisons in order. The candidate and workload must
+match across comparisons. Each baseline gets fresh candidate measurements;
+the runner never pools timings. With multiple refs, JSON wraps the
+individual reports in `comparisons`. A single ref keeps the original
+report shape. Both formats work with `--report`.
 
 Use a trusted local ref: the first run builds its plain Wasm and bindings
 with Bazel in a temporary source tree. No checkout or fetch is needed.
@@ -204,8 +232,8 @@ This is a suggestion, not another significance test.
 The range of the six changes is a 96.875% confidence interval for their
 median assuming independent pairs with a common median. It applies to one
 metric on one case, not the whole suite. Only a range entirely above
-or below zero gives a regression or improvement. Treat
-`highVariance` as a reason to repeat under quieter conditions. Results at
+or below zero gives a regression or improvement. A `highVariance` flag
+alone does not establish a regression or require a rerun. Results at
 the measurement floor are inconclusive. `--quick` runs two pairs to check
 the setup and gives no verdict.
 
