@@ -1,0 +1,963 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 19:28:18 +0000
+Subject: [PATCH] realm: defer Object and Function static and prototype methods
+
+---
+ src/builtins/mod.rs                        | 411 +++++++++++++--------
+ src/builtins/object/mod.rs                 |  15 +
+ src/context/intrinsics.rs                  |  54 ++-
+ src/object/internal_methods/global.rs      |  14 +
+ src/object/internal_methods/lazy_object.rs |  54 +++
+ src/object/internal_methods/mod.rs         |   6 +
+ src/realm.rs                               |  91 +++++
+ 7 files changed, 483 insertions(+), 162 deletions(-)
+ create mode 100644 src/object/internal_methods/lazy_object.rs
+
+diff --git a/src/builtins/mod.rs b/src/builtins/mod.rs
+index 861eee0..3c58533 100644
+--- a/src/builtins/mod.rs
++++ b/src/builtins/mod.rs
+@@ -115,7 +115,10 @@ use crate::{
+         Intrinsics, LazyGroup, LazyInitGuard, StandardConstructor, StandardConstructors,
+     },
+     js_string,
+-    object::{JsObject, shape::property_table::PropertyTableInner},
++    object::{
++        JsObject,
++        shape::{property_table::PropertyTableInner, slot::SlotAttributes},
++    },
+     property::{Attribute, PropertyDescriptor, PropertyKey},
+     realm::{GlobalObjectData, Realm},
+ };
+@@ -373,26 +376,6 @@ fn define_global_value_binding(
+     )
+ }
+
+-/// Defines an eager builtin global binding on `global_object`.
+-#[inline(never)]
+-fn define_eager_global(
+-    context: &mut Context,
+-    global_object: &JsObject,
+-    name: JsString,
+-    value_fn: fn(&Intrinsics) -> JsObject,
+-    attr: Attribute,
+-    fresh: bool,
+-) -> JsResult<()> {
+-    define_global_binding(
+-        global_object,
+-        context,
+-        name,
+-        value_fn(context.intrinsics()),
+-        attr,
+-        fresh,
+-    )
+-}
+-
+ /// Defines a deferred builtin global binding on `global_object`.
+ #[inline(never)]
+ fn define_deferred_global(
+@@ -430,22 +413,141 @@ fn define_deferred_global(
+     )
+ }
+
+-#[inline(always)]
+-fn eager_global_binding<B: BuiltInObject>(
+-    context: &mut Context,
+-    global_object: &JsObject,
+-    fresh: bool,
+-) -> JsResult<()> {
+-    define_eager_global(context, global_object, B::NAME, B::get, B::ATTRIBUTE, fresh)
++/// Fills the global object's bindings, either into a fresh property table or one by one.
++enum GlobalBindings {
++    Fresh {
++        table: PropertyTableInner,
++        storage: Vec<JsValue>,
++        lazy: bool,
++    },
++    Fallback {
++        fresh: bool,
++    },
+ }
+
+-#[inline(always)]
+-fn deferred_global_binding<B: BuiltInObject>(
+-    context: &mut Context,
+-    global_object: &JsObject,
+-    fresh: bool,
+-) -> JsResult<()> {
+-    define_deferred_global(context, global_object, B::NAME, B::get, B::ATTRIBUTE, fresh)
++impl GlobalBindings {
++    /// Appends one entry to a fresh table with its final slot attributes.
++    #[inline]
++    fn push_fresh(
++        table: &mut PropertyTableInner,
++        storage: &mut Vec<JsValue>,
++        key: PropertyKey,
++        value: JsValue,
++        attr: Attribute,
++        not_cacheable: bool,
++    ) {
++        let mut attributes = SlotAttributes::from_bits_truncate(attr.bits());
++        if not_cacheable {
++            attributes |= SlotAttributes::NOT_CACHEABLE;
++        }
++        table.insert(key, attributes);
++        storage.push(value);
++    }
++
++    #[inline]
++    fn constant(
++        &mut self,
++        context: &mut Context,
++        global_object: &JsObject,
++        name: JsString,
++        value: JsValue,
++        attr: Attribute,
++    ) -> JsResult<()> {
++        match self {
++            Self::Fresh { table, storage, .. } => {
++                Self::push_fresh(table, storage, PropertyKey::from(name), value, attr, false);
++                Ok(())
++            }
++            Self::Fallback { fresh } => {
++                define_global_value_binding(global_object, context, name, value, attr, *fresh)
++            }
++        }
++    }
++
++    #[inline]
++    fn eager<B: BuiltInObject>(
++        &mut self,
++        context: &mut Context,
++        global_object: &JsObject,
++    ) -> JsResult<()> {
++        match self {
++            Self::Fresh { table, storage, .. } => {
++                let value = B::get(context.intrinsics()).into();
++                Self::push_fresh(table, storage, PropertyKey::from(B::NAME), value, B::ATTRIBUTE, false);
++                Ok(())
++            }
++            Self::Fallback { fresh } => define_global_binding(
++                global_object,
++                context,
++                B::NAME,
++                B::get(context.intrinsics()),
++                B::ATTRIBUTE,
++                *fresh,
++            ),
++        }
++    }
++
++    #[inline]
++    fn deferred<B: BuiltInObject>(
++        &mut self,
++        context: &mut Context,
++        global_object: &JsObject,
++    ) -> JsResult<()> {
++        match self {
++            Self::Fresh {
++                table,
++                storage,
++                lazy,
++            } => {
++                let (value, not_cacheable) = if *lazy {
++                    (JsValue::undefined(), true)
++                } else {
++                    (B::get(context.intrinsics()).into(), false)
++                };
++                Self::push_fresh(
++                    table,
++                    storage,
++                    PropertyKey::from(B::NAME),
++                    value,
++                    B::ATTRIBUTE,
++                    not_cacheable,
++                );
++                Ok(())
++            }
++            Self::Fallback { fresh } => define_deferred_global(
++                context,
++                global_object,
++                B::NAME,
++                B::get,
++                B::ATTRIBUTE,
++                *fresh,
++            ),
++        }
++    }
++
++    /// Writes a completed fresh table onto the global object in one shape update.
++    #[inline(never)]
++    fn finish(self, global_object: &JsObject) {
++        if let Self::Fresh { table, storage, .. } = self {
++            let mut borrowed = global_object.borrow_mut();
++            let properties = borrowed.properties_mut();
++            let unique = properties.shape.as_unique().expect("fresh global shape is unique");
++            let prototype = unique.prototype();
++            unique.override_internal(table, prototype);
++            properties.storage = storage;
++        }
++    }
++}
++
++/// Whether `global_object` is an empty unique-shape object that can take the table directly.
++#[inline]
++fn can_build_fresh_global(global_object: &JsObject) -> bool {
++    if !(global_object.is_ordinary() || global_object.is::<GlobalObjectData>()) {
++        return false;
++    }
++    let borrowed = global_object.borrow();
++    let properties = borrowed.properties();
++    properties.storage.is_empty() && properties.extensible() && properties.shape.as_unique().is_some()
+ }
+
+ /// [`CanonicalizeKeyedCollectionKey ( key )`][spec]
+@@ -494,10 +596,6 @@ impl Realm {
+     /// [spec]: https://tc39.es/ecma262/#sec-createintrinsics
+     #[inline(never)]
+     pub(crate) fn initialize(&self) {
+-        // Out-of-line phases keep the wasm small and low-spill.
+-        self.reserve_builtin_properties();
+-        self.init_foundation_builtins();
+-        self.init_symbol_and_error_builtins();
+         // A host-provided global object has no lazy property hook, so it keeps
+         // the eager initialization of every builtin group.
+         if !self.lazy_globals_enabled() {
+@@ -507,26 +605,6 @@ impl Realm {
+         }
+     }
+
+-    /// Preallocates the intrinsic objects their initializers fill one property at a time.
+-    #[inline(never)]
+-    fn reserve_builtin_properties(&self) {
+-        let intrinsics = self.intrinsics();
+-        let objects = intrinsics.objects();
+-        reserve_object_properties(&intrinsics.constructors().function().prototype(), 2);
+-        reserve_object_properties(&objects.throw_type_error(), 2);
+-    }
+-
+-    #[inline(never)]
+-    fn init_foundation_builtins(&self) {
+-        init_intrinsic::<BuiltInFunctionObject>(self);
+-        init_intrinsic::<OrdinaryObject>(self);
+-    }
+-
+-    #[inline(never)]
+-    fn init_symbol_and_error_builtins(&self) {
+-        init_intrinsic::<ThrowTypeError>(self);
+-    }
+-
+     #[inline(never)]
+     fn init_async_and_generator_builtins(&self) {
+         init_intrinsic::<Generator>(self);
+@@ -652,6 +730,23 @@ fn init_json_group(realm: &Realm) {
+     init_intrinsic::<Json>(realm);
+ }
+
++#[cold]
++#[inline(never)]
++fn init_function_group(realm: &Realm) {
++    let intrinsics = realm.intrinsics();
++    reserve_object_properties(&intrinsics.constructors().function().prototype(), 2);
++    let throw_type_error = intrinsics.objects().throw_type_error();
++    reserve_object_properties(&throw_type_error, 2);
++    init_intrinsic::<ThrowTypeError>(realm);
++    init_intrinsic::<BuiltInFunctionObject>(realm);
++}
++
++#[cold]
++#[inline(never)]
++fn init_object_group(realm: &Realm) {
++    init_intrinsic::<OrdinaryObject>(realm);
++}
++
+ #[cold]
+ #[inline(never)]
+ fn init_math_group(realm: &Realm) {
+@@ -772,6 +867,8 @@ fn init_float64_typed_array(realm: &Realm) {
+ #[inline(never)]
+ pub(crate) fn init_lazy_group(realm: &Realm, group: LazyGroup) {
+     match group {
++        LazyGroup::Function => init_function_group(realm),
++        LazyGroup::Object => init_object_group(realm),
+         LazyGroup::TypedArrayBase => init_shared_typed_array_builtins(realm),
+         LazyGroup::TypedFloat32Array => init_float32_typed_array(realm),
+         LazyGroup::TypedFloat64Array => init_float64_typed_array(realm),
+@@ -805,6 +902,16 @@ pub(crate) struct LazyGlobal {
+
+ /// Deferred global bindings, indexed by their bit in the realm's unresolved mask.
+ pub(crate) static LAZY_GLOBALS: &[LazyGlobal] = &[
++    LazyGlobal {
++        name: "Function",
++        group: LazyGroup::Function,
++        value: <BuiltInFunctionObject as IntrinsicObject>::get,
++    },
++    LazyGlobal {
++        name: "Object",
++        group: LazyGroup::Object,
++        value: <OrdinaryObject as IntrinsicObject>::get,
++    },
+     LazyGlobal {
+         name: "JSON",
+         group: LazyGroup::Json,
+@@ -1128,161 +1235,167 @@ pub(crate) fn set_default_global_bindings(context: &mut Context) -> JsResult<()>
+     // Bind the shells of the lazy builtins without initializing their groups.
+     let _guard = LazyInitGuard::suppress();
+     let global_object = context.global_object();
+-    let fresh = (global_object.is_ordinary() || global_object.is::<GlobalObjectData>())
+-        && reserve_object_properties(&global_object, global_property_capacity());
+-    define_global_constants(&global_object, context, fresh)?;
+-    define_core_global_bindings(&global_object, context, fresh)?;
+-    define_type_global_bindings(&global_object, context, fresh)?;
+-    define_uri_and_weak_global_bindings(&global_object, context, fresh)?;
++    let capacity = global_property_capacity();
++    let mut bindings = if can_build_fresh_global(&global_object) {
++        GlobalBindings::Fresh {
++            table: PropertyTableInner::with_capacity(capacity),
++            storage: Vec::with_capacity(capacity),
++            lazy: context.realm().lazy_globals_enabled(),
++        }
++    } else {
++        GlobalBindings::Fallback { fresh: false }
++    };
++    define_global_constants(&mut bindings, context, &global_object)?;
++    define_core_global_bindings(&mut bindings, context, &global_object)?;
++    define_type_global_bindings(&mut bindings, context, &global_object)?;
++    define_uri_and_weak_global_bindings(&mut bindings, context, &global_object)?;
+     #[cfg(any(feature = "annex-b", feature = "intl", feature = "temporal"))]
+-    define_optional_global_bindings(&global_object, context, fresh)?;
++    define_optional_global_bindings(&mut bindings, context, &global_object)?;
++    bindings.finish(&global_object);
+     Ok(())
+ }
+
+ #[inline(never)]
+ fn define_global_constants(
+-    global_object: &JsObject,
++    bindings: &mut GlobalBindings,
+     context: &mut Context,
+-    fresh: bool,
++    global_object: &JsObject,
+ ) -> JsResult<()> {
+-    define_global_value_binding(
+-        global_object,
++    let global_this = context.realm().global_this().clone().into();
++    bindings.constant(
+         context,
++        global_object,
+         js_string!("globalThis"),
+-        context.realm().global_this().clone().into(),
++        global_this,
+         Attribute::WRITABLE | Attribute::CONFIGURABLE,
+-        fresh,
+     )?;
+-    define_global_value_binding(
+-        global_object,
++    bindings.constant(
+         context,
++        global_object,
+         js_string!("Infinity"),
+         JsValue::new(f64::INFINITY),
+         Attribute::empty(),
+-        fresh,
+     )?;
+-    define_global_value_binding(
+-        global_object,
++    bindings.constant(
+         context,
++        global_object,
+         js_string!("NaN"),
+         JsValue::new(f64::NAN),
+         Attribute::empty(),
+-        fresh,
+     )?;
+-    define_global_value_binding(
+-        global_object,
++    bindings.constant(
+         context,
++        global_object,
+         js_string!("undefined"),
+         JsValue::undefined(),
+         Attribute::empty(),
+-        fresh,
+     )?;
+     Ok(())
+ }
+
+ #[inline(never)]
+ fn define_core_global_bindings(
+-    global_object: &JsObject,
++    bindings: &mut GlobalBindings,
+     context: &mut Context,
+-    fresh: bool,
++    global_object: &JsObject,
+ ) -> JsResult<()> {
+-    eager_global_binding::<BuiltInFunctionObject>(context, global_object, fresh)?;
+-    eager_global_binding::<OrdinaryObject>(context, global_object, fresh)?;
+-    deferred_global_binding::<Math>(context, global_object, fresh)?;
+-    deferred_global_binding::<Json>(context, global_object, fresh)?;
+-    deferred_global_binding::<Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Proxy>(context, global_object, fresh)?;
+-    deferred_global_binding::<ArrayBuffer>(context, global_object, fresh)?;
+-    deferred_global_binding::<SharedArrayBuffer>(context, global_object, fresh)?;
+-    deferred_global_binding::<BigInt>(context, global_object, fresh)?;
+-    deferred_global_binding::<Boolean>(context, global_object, fresh)?;
+-    deferred_global_binding::<Date>(context, global_object, fresh)?;
+-    deferred_global_binding::<DataView>(context, global_object, fresh)?;
+-    deferred_global_binding::<Map>(context, global_object, fresh)?;
+-    deferred_global_binding::<IsFinite>(context, global_object, fresh)?;
+-    deferred_global_binding::<IsNaN>(context, global_object, fresh)?;
+-    deferred_global_binding::<ParseInt>(context, global_object, fresh)?;
+-    deferred_global_binding::<ParseFloat>(context, global_object, fresh)?;
+-    deferred_global_binding::<Number>(context, global_object, fresh)?;
+-    deferred_global_binding::<Eval>(context, global_object, fresh)?;
+-    deferred_global_binding::<Set>(context, global_object, fresh)?;
+-    deferred_global_binding::<String>(context, global_object, fresh)?;
++    bindings.deferred::<BuiltInFunctionObject>(context, global_object)?;
++    bindings.deferred::<OrdinaryObject>(context, global_object)?;
++    bindings.deferred::<Math>(context, global_object)?;
++    bindings.deferred::<Json>(context, global_object)?;
++    bindings.deferred::<Array>(context, global_object)?;
++    bindings.deferred::<Proxy>(context, global_object)?;
++    bindings.deferred::<ArrayBuffer>(context, global_object)?;
++    bindings.deferred::<SharedArrayBuffer>(context, global_object)?;
++    bindings.deferred::<BigInt>(context, global_object)?;
++    bindings.deferred::<Boolean>(context, global_object)?;
++    bindings.deferred::<Date>(context, global_object)?;
++    bindings.deferred::<DataView>(context, global_object)?;
++    bindings.deferred::<Map>(context, global_object)?;
++    bindings.deferred::<IsFinite>(context, global_object)?;
++    bindings.deferred::<IsNaN>(context, global_object)?;
++    bindings.deferred::<ParseInt>(context, global_object)?;
++    bindings.deferred::<ParseFloat>(context, global_object)?;
++    bindings.deferred::<Number>(context, global_object)?;
++    bindings.deferred::<Eval>(context, global_object)?;
++    bindings.deferred::<Set>(context, global_object)?;
++    bindings.deferred::<String>(context, global_object)?;
+     Ok(())
+ }
+
+ #[inline(never)]
+ fn define_type_global_bindings(
+-    global_object: &JsObject,
++    bindings: &mut GlobalBindings,
+     context: &mut Context,
+-    fresh: bool,
++    global_object: &JsObject,
+ ) -> JsResult<()> {
+-    deferred_global_binding::<RegExp>(context, global_object, fresh)?;
+-    deferred_global_binding::<BuiltinTypedArray>(context, global_object, fresh)?;
+-    deferred_global_binding::<Int8Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Uint8Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Uint8ClampedArray>(context, global_object, fresh)?;
+-    deferred_global_binding::<Int16Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Uint16Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Int32Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Uint32Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<BigInt64Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<BigUint64Array>(context, global_object, fresh)?;
++    bindings.deferred::<RegExp>(context, global_object)?;
++    bindings.deferred::<BuiltinTypedArray>(context, global_object)?;
++    bindings.deferred::<Int8Array>(context, global_object)?;
++    bindings.deferred::<Uint8Array>(context, global_object)?;
++    bindings.deferred::<Uint8ClampedArray>(context, global_object)?;
++    bindings.deferred::<Int16Array>(context, global_object)?;
++    bindings.deferred::<Uint16Array>(context, global_object)?;
++    bindings.deferred::<Int32Array>(context, global_object)?;
++    bindings.deferred::<Uint32Array>(context, global_object)?;
++    bindings.deferred::<BigInt64Array>(context, global_object)?;
++    bindings.deferred::<BigUint64Array>(context, global_object)?;
+     #[cfg(feature = "float16")]
+-    deferred_global_binding::<typed_array::Float16Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Float32Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Float64Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Symbol>(context, global_object, fresh)?;
+-    deferred_global_binding::<Error>(context, global_object, fresh)?;
+-    deferred_global_binding::<RangeError>(context, global_object, fresh)?;
+-    deferred_global_binding::<ReferenceError>(context, global_object, fresh)?;
+-    deferred_global_binding::<TypeError>(context, global_object, fresh)?;
+-    deferred_global_binding::<SyntaxError>(context, global_object, fresh)?;
+-    deferred_global_binding::<EvalError>(context, global_object, fresh)?;
+-    deferred_global_binding::<UriError>(context, global_object, fresh)?;
+-    deferred_global_binding::<AggregateError>(context, global_object, fresh)?;
+-    deferred_global_binding::<Reflect>(context, global_object, fresh)?;
+-    deferred_global_binding::<Promise>(context, global_object, fresh)?;
++    bindings.deferred::<typed_array::Float16Array>(context, global_object)?;
++    bindings.deferred::<Float32Array>(context, global_object)?;
++    bindings.deferred::<Float64Array>(context, global_object)?;
++    bindings.deferred::<Symbol>(context, global_object)?;
++    bindings.deferred::<Error>(context, global_object)?;
++    bindings.deferred::<RangeError>(context, global_object)?;
++    bindings.deferred::<ReferenceError>(context, global_object)?;
++    bindings.deferred::<TypeError>(context, global_object)?;
++    bindings.deferred::<SyntaxError>(context, global_object)?;
++    bindings.deferred::<EvalError>(context, global_object)?;
++    bindings.deferred::<UriError>(context, global_object)?;
++    bindings.deferred::<AggregateError>(context, global_object)?;
++    bindings.deferred::<Reflect>(context, global_object)?;
++    bindings.deferred::<Promise>(context, global_object)?;
+     Ok(())
+ }
+
+ #[inline(never)]
+ fn define_uri_and_weak_global_bindings(
+-    global_object: &JsObject,
++    bindings: &mut GlobalBindings,
+     context: &mut Context,
+-    fresh: bool,
++    global_object: &JsObject,
+ ) -> JsResult<()> {
+-    deferred_global_binding::<EncodeUri>(context, global_object, fresh)?;
+-    deferred_global_binding::<EncodeUriComponent>(context, global_object, fresh)?;
+-    deferred_global_binding::<DecodeUri>(context, global_object, fresh)?;
+-    deferred_global_binding::<DecodeUriComponent>(context, global_object, fresh)?;
+-    deferred_global_binding::<WeakRef>(context, global_object, fresh)?;
+-    deferred_global_binding::<WeakMap>(context, global_object, fresh)?;
+-    deferred_global_binding::<WeakSet>(context, global_object, fresh)?;
+-    deferred_global_binding::<IteratorConstructor>(context, global_object, fresh)?;
+-    deferred_global_binding::<Atomics>(context, global_object, fresh)?;
+-    deferred_global_binding::<FinalizationRegistry>(context, global_object, fresh)?;
++    bindings.deferred::<EncodeUri>(context, global_object)?;
++    bindings.deferred::<EncodeUriComponent>(context, global_object)?;
++    bindings.deferred::<DecodeUri>(context, global_object)?;
++    bindings.deferred::<DecodeUriComponent>(context, global_object)?;
++    bindings.deferred::<WeakRef>(context, global_object)?;
++    bindings.deferred::<WeakMap>(context, global_object)?;
++    bindings.deferred::<WeakSet>(context, global_object)?;
++    bindings.deferred::<IteratorConstructor>(context, global_object)?;
++    bindings.deferred::<Atomics>(context, global_object)?;
++    bindings.deferred::<FinalizationRegistry>(context, global_object)?;
+     Ok(())
+ }
+
+ #[cfg(any(feature = "annex-b", feature = "intl", feature = "temporal"))]
+ #[inline(never)]
+ fn define_optional_global_bindings(
+-    global_object: &JsObject,
++    bindings: &mut GlobalBindings,
+     context: &mut Context,
+-    fresh: bool,
++    global_object: &JsObject,
+ ) -> JsResult<()> {
+     #[cfg(feature = "annex-b")]
+     {
+-        deferred_global_binding::<escape::Escape>(context, global_object, fresh)?;
+-        deferred_global_binding::<escape::Unescape>(context, global_object, fresh)?;
++        bindings.deferred::<escape::Escape>(context, global_object)?;
++        bindings.deferred::<escape::Unescape>(context, global_object)?;
+     }
+
+     #[cfg(feature = "intl")]
+-    deferred_global_binding::<intl::Intl>(context, global_object, fresh)?;
++    bindings.deferred::<intl::Intl>(context, global_object)?;
+
+     #[cfg(feature = "temporal")]
+     {
+-        deferred_global_binding::<temporal::Temporal>(context, global_object, fresh)?;
++        bindings.deferred::<temporal::Temporal>(context, global_object)?;
+     }
+     Ok(())
+ }
+diff --git a/src/builtins/object/mod.rs b/src/builtins/object/mod.rs
+index fcbf49d..e9db12d 100644
+--- a/src/builtins/object/mod.rs
++++ b/src/builtins/object/mod.rs
+@@ -65,6 +65,21 @@ pub struct OrdinaryObject;
+
+ impl IntrinsicObject for OrdinaryObject {
+     fn init(realm: &Realm) {
++        // The realm creates these shells on the shared root shape; the builder
++        // below rewrites their property tables in place, which needs unique shapes.
++        let constructors = realm.intrinsics().constructors();
++        for object in [
++            constructors.object().constructor(),
++            constructors.object().prototype(),
++        ] {
++            let mut borrowed = object.borrow_mut();
++            let properties = borrowed.properties_mut();
++            if let Some(shared) = properties.shape.as_shared() {
++                let unique = shared.to_unique();
++                properties.replace_shape(unique.into());
++            }
++        }
++
+         let legacy_proto_getter = BuiltInBuilder::callable(realm, Self::legacy_proto_getter)
+             .name(js_string!("get __proto__"))
+             .build();
+diff --git a/src/context/intrinsics.rs b/src/context/intrinsics.rs
+index 834d73b..c722bdb 100644
+--- a/src/context/intrinsics.rs
++++ b/src/context/intrinsics.rs
+@@ -11,7 +11,6 @@ use crate::{
+     js_string,
+     object::{
+         JsFunction, JsObject, Object, PropertyMap,
+-        internal_methods::immutable_prototype::IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS,
+         shape::{RootShape, Shape, SharedShape, shared_shape::template::ObjectTemplate},
+     },
+     property::{Attribute, PropertyKey},
+@@ -26,6 +25,8 @@ use crate::{
+ /// so only their properties and method objects are deferred until the group is observed.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) enum LazyGroup {
++    Function,
++    Object,
+     TypedArrayBase,
+     TypedFloat32Array,
+     TypedFloat64Array,
+@@ -61,7 +62,9 @@ impl LazyGroup {
+     }
+
+     /// Every group, for realms whose global object cannot defer them.
+-    pub(crate) const ALL: [Self; 21] = [
++    pub(crate) const ALL: [Self; 23] = [
++        Self::Function,
++        Self::Object,
+         Self::TypedArrayBase,
+         Self::TypedFloat32Array,
+         Self::TypedFloat64Array,
+@@ -188,7 +191,7 @@ impl Intrinsics {
+     /// [`Realm::initialize`]: crate::realm::Realm::initialize
+     #[inline(never)]
+     pub(crate) fn uninit(root_shape: &RootShape) -> Option<Box<Self>> {
+-        let constructors = StandardConstructors::default();
++        let constructors = StandardConstructors::new(root_shape);
+         let templates = ObjectTemplates::new(root_shape, &constructors);
+
+         Some(Box::new(Self {
+@@ -469,11 +472,19 @@ pub struct StandardConstructors {
+ impl Default for StandardConstructors {
+     #[inline(never)]
+     fn default() -> Self {
++        Self::new(&RootShape::default())
++    }
++}
++
++impl StandardConstructors {
++    /// Creates the constructors with the empty shells that must exist for a new realm.
++    #[inline(never)]
++    pub(crate) fn new(root_shape: &RootShape) -> Self {
+         let mut slots = Vec::with_capacity(StandardConstructorId::Count as usize);
+         for index in 0..StandardConstructorId::Count as usize {
+             let slot = OnceCell::new();
+             if is_eager_standard_constructor(index) {
+-                let _result = slot.set(standard_constructor(index));
++                let _result = slot.set(standard_constructor(index, Some(root_shape)));
+             }
+             slots.push(slot);
+         }
+@@ -486,12 +497,26 @@ impl Default for StandardConstructors {
+
+ /// Builds the standard constructor stored at `index`.
+ #[inline(never)]
+-fn standard_constructor(index: usize) -> StandardConstructor {
++fn standard_constructor(index: usize, root_shape: Option<&RootShape>) -> StandardConstructor {
+     if index == StandardConstructorId::Object as usize {
+-        StandardConstructor::with_prototype(JsObject::from_object_and_vtable(
++        let root_shape = root_shape.expect("the Object constructor shell is eager");
++        let constructor = JsObject::from_shared_shape_and_data(
++            root_shape.shape().clone(),
++            crate::native_function::NativeFunctionObject {
++                f: crate::native_function::NativeFunction::from_fn_ptr(|_, _, _| {
++                    Ok(JsValue::undefined())
++                }),
++                name: js_string!(),
++                constructor: Some(crate::builtins::function::ConstructorKind::Base),
++                realm: None,
++            },
++        )
++        .upcast();
++        let prototype = JsObject::from_object_and_vtable(
+             Object::<OrdinaryObject>::default(),
+-            &IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS,
+-        ))
++            &crate::object::internal_methods::lazy_object::LAZY_OBJECT_PROTOTYPE_INTERNAL_METHODS,
++        );
++        StandardConstructor::new(JsFunction::from_object_unchecked(constructor), prototype)
+     } else if index == StandardConstructorId::Function as usize {
+         StandardConstructor {
+             constructor: JsFunction::empty_intrinsic_function(true),
+@@ -528,7 +553,7 @@ impl StandardConstructors {
+         if let Some(group) = lazy_group_for_constructor(id) {
+             self.lazy.ensure(group);
+         }
+-        self.slots[id as usize].get_or_init(|| standard_constructor(id as usize))
++        self.slots[id as usize].get_or_init(|| standard_constructor(id as usize, None))
+     }
+
+     /// Returns the `AsyncGeneratorFunction` constructor.
+@@ -1409,9 +1434,6 @@ impl IntrinsicObjects {
+             .collect::<Vec<_>>()
+             .into_boxed_slice();
+
+-        let _result =
+-            functions[IntrinsicFunctionId::ThrowTypeError as usize]
+-                .set(JsFunction::empty_intrinsic_function(false));
+         let iterator_prototypes =
+             from_closure(|slot| slot.write(IteratorPrototypes::default())).boxed();
+         let uri_functions = UriFunctions::new();
+@@ -1504,7 +1526,8 @@ impl IntrinsicObjects {
+     #[inline]
+     #[must_use]
+     pub fn throw_type_error(&self) -> JsFunction {
+-        self.eager_function(IntrinsicFunctionId::ThrowTypeError)
++        self.ensure(LazyGroup::Function);
++        self.function_slot(IntrinsicFunctionId::ThrowTypeError, None)
+     }
+
+     /// Gets the [`%Array.prototype.values%`][spec] intrinsic function.
+@@ -2013,6 +2036,11 @@ impl ObjectTemplates {
+     #[cold]
+     #[inline(never)]
+     fn init_template_cold(&self, id: ObjectTemplateId) -> &ObjectTemplate {
++        let inner = self
++            .lazy
++            .realm()
++            .expect("object templates require a realm");
++        let _ = Realm::from_inner(inner).ensure_group(LazyGroup::Function);
+         self.templates[id as usize].get_or_init(|| self.build_template(id))
+     }
+
+diff --git a/src/object/internal_methods/global.rs b/src/object/internal_methods/global.rs
+index 45695c7..282039f 100644
+--- a/src/object/internal_methods/global.rs
++++ b/src/object/internal_methods/global.rs
+@@ -43,6 +43,20 @@ fn resolve_lazy_global(
+         return;
+     }
+     let Some((index, entry)) = crate::builtins::lazy_global_entry(key) else {
++        let (realm, primed) = {
++            let Some(data) = obj.downcast_ref::<GlobalObjectData>() else {
++                return;
++            };
++            (data.realm(), data.is_primed())
++        };
++        if !primed {
++            let realm = realm.map_or_else(|| context.realm().clone(), Realm::from_inner);
++            if realm.ensure_group(crate::context::intrinsics::LazyGroup::Function)
++                && let Some(data) = obj.downcast_ref::<GlobalObjectData>()
++            {
++                data.mark_primed();
++            }
++        }
+         return;
+     };
+
+diff --git a/src/object/internal_methods/lazy_object.rs b/src/object/internal_methods/lazy_object.rs
+new file mode 100644
+index 0000000..9e20d84
+--- /dev/null
++++ b/src/object/internal_methods/lazy_object.rs
+@@ -0,0 +1,54 @@
++use crate::{
++    Context, JsResult,
++    context::intrinsics::LazyGroup,
++    object::JsObject,
++    property::PropertyKey,
++};
++
++use super::{
++    InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
++    immutable_prototype::immutable_prototype_exotic_set_prototype_of, ordinary_own_property_keys,
++};
++
++/// Internal methods of the deferred `%Object.prototype%` shell.
++pub(crate) static LAZY_OBJECT_PROTOTYPE_INTERNAL_METHODS: InternalObjectMethods =
++    InternalObjectMethods {
++        __set_prototype_of__: immutable_prototype_exotic_set_prototype_of,
++        __own_property_keys__: lazy_own_property_keys,
++        ..ORDINARY_INTERNAL_METHODS
++    };
++
++/// Whether `object` is the deferred `%Object.prototype%` shell.
++#[inline]
++pub(crate) fn is_lazy_object_prototype(object: &JsObject) -> bool {
++    std::ptr::eq(object.vtable(), &LAZY_OBJECT_PROTOTYPE_INTERNAL_METHODS)
++}
++
++/// Materializes the `Object` group if `object` is the still-empty shell.
++#[inline]
++pub(crate) fn ensure_initialized(object: &JsObject, context: &mut Context) {
++    if !is_lazy_object_prototype(object) {
++        return;
++    }
++    if object.borrow().properties().storage.is_empty() {
++        let _ = context.realm().ensure_group(LazyGroup::Object);
++    }
++}
++
++/// Materializes the shell and returns `true` when the caller should retry its lookup.
++#[inline]
++pub(crate) fn materialize_if_needed(object: &JsObject, context: &mut Context) -> bool {
++    if !is_lazy_object_prototype(object) || !object.borrow().properties().storage.is_empty() {
++        return false;
++    }
++    context.realm().ensure_group(LazyGroup::Object)
++}
++
++#[inline(never)]
++fn lazy_own_property_keys(
++    object: &JsObject,
++    context: &mut Context,
++) -> JsResult<Vec<PropertyKey>> {
++    ensure_initialized(object, context);
++    ordinary_own_property_keys(object, context)
++}
+diff --git a/src/object/internal_methods/mod.rs b/src/object/internal_methods/mod.rs
+index 0f412ce..71b6209 100644
+--- a/src/object/internal_methods/mod.rs
++++ b/src/object/internal_methods/mod.rs
+@@ -26,6 +26,7 @@ use boa_string::StaticJsStrings;
+
+ pub(crate) mod global;
+ pub(crate) mod immutable_prototype;
++pub(crate) mod lazy_object;
+ pub(crate) mod string;
+
+ /// A lightweight wrapper around [`Context`] used in [`InternalObjectMethods`].
+@@ -679,6 +680,10 @@ pub(crate) fn ordinary_get_own_property(
+     };
+     let properties = borrowed.properties();
+     let Some(slot) = properties.shape.lookup(key) else {
++        drop(borrowed);
++        if lazy_object::materialize_if_needed(obj, context) {
++            return ordinary_get_own_property(obj, key, context);
++        }
+         return Ok(None);
+     };
+     let out_slot = context.slot();
+@@ -805,6 +810,7 @@ fn own_property_lookup(
+     key: &PropertyKey,
+     context: &mut InternalMethodPropertyContext<'_>,
+ ) -> OwnPropertyLookup {
++    lazy_object::ensure_initialized(obj, context);
+     let borrowed = obj.borrow();
+     let properties = borrowed.properties();
+     if let PropertyKey::Index(index) = key {
+diff --git a/src/realm.rs b/src/realm.rs
+index 0d01273..dcfcae4 100644
+--- a/src/realm.rs
++++ b/src/realm.rs
+@@ -246,6 +246,7 @@ struct InnerAux {
+ pub(crate) struct GlobalObjectData {
+     realm: GcRefCell<Option<Gc<Inner>>>,
+     unresolved: Cell<u64>,
++    primed: Cell<bool>,
+ }
+
+ impl GlobalObjectData {
+@@ -253,9 +254,18 @@ impl GlobalObjectData {
+         Self {
+             realm: GcRefCell::new(None),
+             unresolved: Cell::new(u64::MAX),
++            primed: Cell::new(false),
+         }
+     }
+
++    pub(crate) fn is_primed(&self) -> bool {
++        self.primed.get()
++    }
++
++    pub(crate) fn mark_primed(&self) {
++        self.primed.set(true);
++    }
++
+     pub(crate) fn set_realm(&self, realm: Gc<Inner>) {
+         *self.realm.borrow_mut() = Some(realm);
+     }
+@@ -536,6 +546,20 @@ impl Realm {
+             return true;
+         }
+         self.inner.aux.lazy_mask.set(self.inner.aux.lazy_mask.get() | bit);
++        // Built-in functions inherit from Function.prototype and ordinary objects
++        // from Object.prototype, so materialize both before any other group.
++        if group != LazyGroup::Function
++            && self.inner.aux.lazy_mask.get() & LazyGroup::Function.bit() == 0
++            && !self.ensure_group(LazyGroup::Function)
++        {
++            return false;
++        }
++        if group != LazyGroup::Object
++            && self.inner.aux.lazy_mask.get() & LazyGroup::Object.bit() == 0
++            && !self.ensure_group(LazyGroup::Object)
++        {
++            return false;
++        }
+         crate::builtins::init_lazy_group(self, group);
+         true
+     }
+@@ -807,6 +831,73 @@ mod tests {
+         ]);
+     }
+
++    #[test]
++    fn deferred_object_and_function_preserve_global_order_and_surface() {
++        run_test_actions([
++            TestAction::assert(
++                "const names = Object.getOwnPropertyNames(globalThis); \
++                 names.indexOf('Function') + 1 === names.indexOf('Object') && \
++                 names.indexOf('Object') + 1 === names.indexOf('Math')",
++            ),
++            TestAction::assert(
++                "const of = Object.getOwnPropertyDescriptor(globalThis, 'Function'); \
++                 const oo = Object.getOwnPropertyDescriptor(globalThis, 'Object'); \
++                 of.value === Function && oo.value === Object && \
++                 of.writable && oo.writable && !of.enumerable && !oo.enumerable && \
++                 of.configurable && oo.configurable",
++            ),
++            TestAction::assert("Object.keys({ a: 1 }).join() === 'a'"),
++            TestAction::assert("({}).constructor === Object && ({}).toString() === '[object Object]'"),
++            TestAction::assert("({}).hasOwnProperty('x') === false"),
++            TestAction::assert(
++                "Object.getOwnPropertyNames(Object.prototype).join() === \
++                 '__proto__,hasOwnProperty,propertyIsEnumerable,toString,toLocaleString,valueOf,\
++isPrototypeOf,__defineGetter__,__defineSetter__,__lookupGetter__,__lookupSetter__,constructor'",
++            ),
++            TestAction::assert(
++                "Object.getOwnPropertyNames(Function.prototype).join() === \
++                 'apply,bind,call,toString,caller,arguments,constructor,length,name'",
++            ),
++            TestAction::assert(
++                "Function.prototype.call.call(function (a, b) { return a + b; }, null, 1, 2) === 3",
++            ),
++            TestAction::assert("Object.getPrototypeOf(Object) === Function.prototype"),
++            TestAction::assert("Object.getPrototypeOf(Function.prototype) === Object.prototype"),
++        ]);
++    }
++
++    #[test]
++    fn deferred_object_and_function_can_be_deleted_or_redefined_before_read() {
++        run_test_actions([
++            TestAction::assert("delete globalThis.Object && !('Object' in globalThis)"),
++            TestAction::assert("delete globalThis.Function && !('Function' in globalThis)"),
++            TestAction::run("globalThis.Object = 7; globalThis.Function = 8;"),
++            TestAction::assert("globalThis.Object === 7 && globalThis.Function === 8"),
++        ]);
++        run_test_actions([
++            TestAction::run(
++                "Object.defineProperty(globalThis, 'Function', { value: 9, configurable: true }); \
++                 Object.defineProperty(globalThis, 'Object', { value: 10, configurable: true });",
++            ),
++            TestAction::assert("globalThis.Function === 9 && globalThis.Object === 10"),
++        ]);
++    }
++
++    #[test]
++    fn deferred_function_accessors_throw_after_materialization() {
++        run_test_actions([
++            TestAction::assert(
++                "(() => { \
++                   try { \
++                     const getter = Object.getOwnPropertyDescriptor(Function.prototype, 'caller').get; \
++                     getter.call(function () { 'use strict'; }); \
++                     return false; \
++                   } catch (e) { return e instanceof TypeError; } \
++                 })()",
++            ),
++        ]);
++    }
++
+     #[test]
+     fn intrinsics_survive_force_collect() {
+         run_test_actions([

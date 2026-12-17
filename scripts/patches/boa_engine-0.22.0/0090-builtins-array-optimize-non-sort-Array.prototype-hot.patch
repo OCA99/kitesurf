@@ -1,0 +1,964 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 19:28:46 +0000
+Subject: [PATCH] builtins/array: optimize non-sort Array.prototype hot
+ builtins
+
+---
+ src/builtins/array/mod.rs   | 398 +++++++++++++++++++++++++++++-------
+ src/builtins/array/tests.rs | 270 ++++++++++++++++++++++++
+ 2 files changed, 594 insertions(+), 74 deletions(-)
+
+diff --git a/src/builtins/array/mod.rs b/src/builtins/array/mod.rs
+index a2d4713..5824534 100644
+--- a/src/builtins/array/mod.rs
++++ b/src/builtins/array/mod.rs
+@@ -26,7 +26,7 @@ use crate::{
+     js_string,
+     native_function::{NativeFunction, NativeFunctionObject, NativeFunctionPointer},
+     object::{
+-        CONSTRUCTOR, IndexedProperties, JsData, JsFunction, JsObject, PROTOTYPE,
++        CONSTRUCTOR, IndexedProperties, JsData, JsFunction, JsObject, PROTOTYPE, PropertyMap,
+         internal_methods::{
+             InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
+             dense_length, get_prototype_from_constructor, has_ordinary_get_own_property,
+@@ -637,6 +637,23 @@ fn array_dense_len(object: &JsObject) -> Option<usize> {
+     dense_length(&borrowed.properties().indexed_properties)
+ }
+
++/// Kitesurf: writable own `length` slot of an array, skipping the shape scan for plain arrays.
++#[inline]
++fn array_length_slot(properties: &PropertyMap, context: &Context) -> Option<(usize, u32)> {
++    if properties.shape.to_addr_usize()
++        == context
++            .intrinsics()
++            .templates()
++            .array()
++            .shape()
++            .to_addr_usize()
++        && let Some(length) = properties.storage.first().and_then(array_template_length)
++    {
++        return Some((0, length));
++    }
++    writable_own_length(properties)
++}
++
+ #[cold]
+ #[inline(never)]
+ fn try_get_array_elem_slow(
+@@ -741,13 +758,21 @@ fn map_finish_after_dense_break(
+     Ok(a)
+ }
+
+-/// Kitesurf: extend `out` with a dense array whose storage length equals `len`.
+-fn extend_from_dense_array(out: &mut ThinVec<JsValue>, element: &JsObject, len: usize) -> bool {
++/// Kitesurf: extend `out` with a dense array whose storage length equals its `length`.
++fn extend_from_dense_array(out: &mut ThinVec<JsValue>, element: &JsObject) -> bool {
+     if !element.is_array() {
+         return false;
+     }
+     let borrowed = element.borrow();
+     let properties = borrowed.properties();
++    let Some(len) = properties
++        .storage
++        .first()
++        .and_then(JsValue::as_integer32)
++        .and_then(|len| usize::try_from(len).ok())
++    else {
++        return false;
++    };
+     if dense_length(&properties.indexed_properties) != Some(len) {
+         return false;
+     }
+@@ -783,6 +808,9 @@ fn flatten_flat_map_element(
+         out.push(element);
+         return Ok(());
+     };
++    if extend_from_dense_array(out, &element_object) {
++        return Ok(());
++    }
+     if !element_object.is_array_abstract()? {
+         out.push(element);
+         return Ok(());
+@@ -790,11 +818,6 @@ fn flatten_flat_map_element(
+
+     // 3. Let elementLen be ? LengthOfArrayLike(element)
+     let element_len = element_object.length_of_array_like(context)?;
+-    if let Ok(dense_len) = usize::try_from(element_len)
+-        && extend_from_dense_array(out, &element_object, dense_len)
+-    {
+-        return Ok(());
+-    }
+
+     // 4. Set targetIndex to ? FlattenIntoArray(target, element, elementLen, targetIndex, newDepth)
+     for p in 0..element_len {
+@@ -979,6 +1002,38 @@ fn search_dense_array(
+     DenseSearch::Exhausted(end)
+ }
+
++/// Kitesurf: scan a fully dense array backwards from `start`, returning the found index or -1.
++fn search_dense_array_last(
++    object: &JsObject,
++    len: usize,
++    start: usize,
++    search: &JsValue,
++) -> Option<JsValue> {
++    if !object.is_array() {
++        return None;
++    }
++    let borrowed = object.borrow();
++    let properties = borrowed.properties();
++    if dense_length(&properties.indexed_properties) != Some(len) {
++        return None;
++    }
++    let found = match &*properties.indexed_properties {
++        IndexedProperties::DenseI32(elements) => (0..=start)
++            .rev()
++            .find(|&index| search.strict_equals(&JsValue::from(elements[index]))),
++        IndexedProperties::DenseF64(elements) => (0..=start)
++            .rev()
++            .find(|&index| search.strict_equals(&JsValue::from(elements[index]))),
++        IndexedProperties::DenseElement(elements) => (0..=start)
++            .rev()
++            .find(|&index| search.strict_equals(&elements[index])),
++        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
++            return None;
++        }
++    };
++    Some(JsValue::new(found.map_or(-1, |index| index as i64)))
++}
++
+ /// Kitesurf: copy the dense `[start, end)` range of an array whose dense length equals `len`.
+ /// Returns `None` for sparse storage, holes, and lengths that do not match the storage.
+ fn dense_slice(object: &JsObject, len: u64, start: usize, end: usize) -> Option<IndexedProperties> {
+@@ -1016,6 +1071,7 @@ fn append_dense_to_plain_array(
+     source: &JsObject,
+     source_len: u64,
+     start: u64,
++    context: &Context,
+ ) -> bool {
+     if !source.is_array() {
+         return false;
+@@ -1040,7 +1096,7 @@ fn append_dense_to_plain_array(
+     }
+     let slot_index = {
+         let properties = dest_borrowed.properties();
+-        let Some((slot_index, dest_len)) = writable_own_length(properties) else {
++        let Some((slot_index, dest_len)) = array_length_slot(properties, context) else {
+             return false;
+         };
+         if dest_len != start_u32
+@@ -1103,7 +1159,7 @@ fn append_dense_to_plain_array(
+ }
+
+ /// Kitesurf: append one value to a fresh plain array whose dense storage ends at `n`.
+-fn append_plain_array_value(arr: &JsObject, item: &JsValue, n: u64) -> bool {
++fn append_plain_array_value(arr: &JsObject, item: &JsValue, n: u64, context: &Context) -> bool {
+     let Ok(n_u32) = u32::try_from(n) else {
+         return false;
+     };
+@@ -1116,7 +1172,7 @@ fn append_plain_array_value(arr: &JsObject, item: &JsValue, n: u64) -> bool {
+     }
+     let slot_index = {
+         let properties = borrowed.properties();
+-        let Some((slot_index, length)) = writable_own_length(properties) else {
++        let Some((slot_index, length)) = array_length_slot(properties, context) else {
+             return false;
+         };
+         if length != n_u32 || dense_length(&properties.indexed_properties) != Some(n_u32 as usize) {
+@@ -1464,12 +1520,12 @@ fn has_intrinsic_map_iterator_next(context: &Context) -> bool {
+ /// and it returns the new length. `None` whenever any of those steps could observably differ:
+ /// a non-extensible array, a hole, a sparse storage, an argument the storage kind cannot hold,
+ /// and a length past `2^32 - 1` (where `push` must throw a `TypeError`).
+-fn push_dense(array: &JsObject, args: &[JsValue]) -> Option<u32> {
++fn push_dense(array: &JsObject, args: &[JsValue], context: &Context) -> Option<u32> {
+     let mut borrowed = array.borrow_mut();
+     if !borrowed.extensible() {
+         return None;
+     }
+-    let (slot_index, length) = writable_own_length(borrowed.properties())?;
++    let (slot_index, length) = array_length_slot(borrowed.properties(), context)?;
+
+     let new_length = u64::from(length).checked_add(args.len() as u64)?;
+     if new_length > u64::from(u32::MAX) {
+@@ -1484,13 +1540,23 @@ fn push_dense(array: &JsObject, args: &[JsValue]) -> Option<u32> {
+             if elements.len() != old_len {
+                 return None;
+             }
+-            elements.extend_from_slice(args);
++            if let [arg] = args {
++                elements.push(arg.clone());
++            } else {
++                elements.extend_from_slice(args);
++            }
+         }
+         IndexedProperties::DenseI32(elements) => {
+             if elements.len() != old_len {
+                 return None;
+             }
+-            if args.iter().all(|arg| arg.as_i32().is_some()) {
++            if let [arg] = args {
++                if let Some(value) = arg.as_i32() {
++                    elements.push(value);
++                } else {
++                    widen = true;
++                }
++            } else if args.iter().all(|arg| arg.as_i32().is_some()) {
+                 elements.reserve(args.len());
+                 elements.extend(args.iter().filter_map(JsValue::as_i32));
+             } else {
+@@ -1501,7 +1567,13 @@ fn push_dense(array: &JsObject, args: &[JsValue]) -> Option<u32> {
+             if elements.len() != old_len {
+                 return None;
+             }
+-            if args.iter().all(|arg| arg.as_number().is_some()) {
++            if let [arg] = args {
++                if let Some(value) = arg.as_number() {
++                    elements.push(value);
++                } else {
++                    widen = true;
++                }
++            } else if args.iter().all(|arg| arg.as_number().is_some()) {
+                 elements.reserve(args.len());
+                 elements.extend(args.iter().filter_map(JsValue::as_number));
+             } else {
+@@ -1529,11 +1601,11 @@ fn push_dense(array: &JsObject, args: &[JsValue]) -> Option<u32> {
+ /// Dense elements are always own configurable data properties, so the `[[Delete]]` and
+ /// `[[Set]]` of `pop` reduce to popping the storage and rewriting `length`. `None` for a
+ /// non-writable `length`, a hole and a sparse storage, which the slow path handles.
+-fn pop_dense(array: &JsObject) -> Option<JsValue> {
++fn pop_dense(array: &JsObject, context: &Context) -> Option<JsValue> {
+     let mut borrowed = array.borrow_mut();
+     let (slot_index, length) = {
+         let properties = borrowed.properties();
+-        let (slot_index, length) = writable_own_length(properties)?;
++        let (slot_index, length) = array_length_slot(properties, context)?;
+         if dense_length(&properties.indexed_properties) != Some(length as usize) {
+             return None;
+         }
+@@ -1555,6 +1627,154 @@ fn pop_dense(array: &JsObject) -> Option<JsValue> {
+     Some(popped)
+ }
+
++/// Kitesurf: remove the first dense element and shorten the array in one mutable borrow.
++fn shift_dense(array: &JsObject, len: u64, context: &Context) -> Option<JsValue> {
++    let mut borrowed = array.borrow_mut();
++    let (slot_index, length) = array_length_slot(borrowed.properties(), context)?;
++    let properties = borrowed.properties_mut();
++    if u64::from(length) != len
++        || dense_length(&properties.indexed_properties) != Some(length as usize)
++    {
++        return None;
++    }
++    let first = match &mut *properties.indexed_properties {
++        IndexedProperties::DenseI32(elements) => JsValue::from(elements.remove(0)),
++        IndexedProperties::DenseF64(elements) => JsValue::from(elements.remove(0)),
++        IndexedProperties::DenseElement(elements) => elements.remove(0),
++        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => return None,
++    };
++    properties.storage[slot_index] = JsValue::from(length - 1);
++    Some(first)
++}
++
++/// Kitesurf: prepend arguments to a dense plain array in its indexed storage.
++fn unshift_dense(
++    array: &JsObject,
++    len: u64,
++    args: &[JsValue],
++    context: &Context,
++) -> Option<u32> {
++    if !proto_chain_has_no_indexed_props(array) {
++        return None;
++    }
++    let new_len = len.checked_add(args.len() as u64)?;
++    let new_len_u32 = u32::try_from(new_len).ok()?;
++    let mut borrowed = array.borrow_mut();
++    if !borrowed.extensible() {
++        return None;
++    }
++    let (slot_index, length) = array_length_slot(borrowed.properties(), context)?;
++    if u64::from(length) != len {
++        return None;
++    }
++    let properties = borrowed.properties_mut();
++    if dense_length(&properties.indexed_properties) != Some(length as usize) {
++        return None;
++    }
++    splice_dense_storage(&mut *properties.indexed_properties, 0, 0, args)?;
++    properties.storage[slot_index] = JsValue::from(new_len_u32);
++    Some(new_len_u32)
++}
++
++/// Kitesurf: fill a dense plain array range directly in its indexed storage.
++fn fill_dense(
++    array: &JsObject,
++    len: usize,
++    start: usize,
++    end: usize,
++    value: &JsValue,
++) -> bool {
++    let Ok(mut borrowed) = array.try_borrow_mut() else {
++        object_already_mutably_borrowed();
++    };
++    let properties = borrowed.properties_mut();
++    let indexed = &mut *properties.indexed_properties;
++    if dense_length(indexed) != Some(len) {
++        return false;
++    }
++    if start >= end {
++        return true;
++    }
++    match indexed {
++        IndexedProperties::DenseI32(elements) => {
++            if let Some(integer) = value.as_i32() {
++                elements[start..end].fill(integer);
++            } else if let Some(number) = value.as_number() {
++                let mut widened: ThinVec<f64> =
++                    elements.iter().copied().map(f64::from).collect();
++                widened[start..end].fill(number);
++                *indexed = IndexedProperties::DenseF64(widened);
++            } else {
++                let mut widened: ThinVec<JsValue> =
++                    elements.iter().copied().map(JsValue::from).collect();
++                widened[start..end].fill(value.clone());
++                *indexed = IndexedProperties::DenseElement(widened);
++            }
++        }
++        IndexedProperties::DenseF64(elements) => {
++            if let Some(number) = value.as_number() {
++                elements[start..end].fill(number);
++            } else {
++                let mut widened: ThinVec<JsValue> =
++                    elements.iter().copied().map(JsValue::from).collect();
++                widened[start..end].fill(value.clone());
++                *indexed = IndexedProperties::DenseElement(widened);
++            }
++        }
++        IndexedProperties::DenseElement(elements) => {
++            elements[start..end].fill(value.clone());
++        }
++        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => return false,
++    }
++    true
++}
++
++/// Kitesurf: copy `count` dense elements from `from` to `to` in one mutable borrow.
++fn copy_within_dense(
++    array: &JsObject,
++    len: usize,
++    from: usize,
++    to: usize,
++    count: usize,
++) -> bool {
++    let Ok(mut borrowed) = array.try_borrow_mut() else {
++        object_already_mutably_borrowed();
++    };
++    let properties = borrowed.properties_mut();
++    let indexed = &mut *properties.indexed_properties;
++    if dense_length(indexed) != Some(len) {
++        return false;
++    }
++    if from.checked_add(count).is_none_or(|end| end > len)
++        || to.checked_add(count).is_none_or(|end| end > len)
++    {
++        return false;
++    }
++    match indexed {
++        IndexedProperties::DenseI32(elements) => {
++            let slice: &mut [i32] = elements;
++            slice.copy_within(from..from + count, to);
++        }
++        IndexedProperties::DenseF64(elements) => {
++            let slice: &mut [f64] = elements;
++            slice.copy_within(from..from + count, to);
++        }
++        IndexedProperties::DenseElement(elements) => {
++            if from < to {
++                for i in (0..count).rev() {
++                    elements[to + i] = elements[from + i].clone();
++                }
++            } else {
++                for i in 0..count {
++                    elements[to + i] = elements[from + i].clone();
++                }
++            }
++        }
++        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => return false,
++    }
++    true
++}
++
+ /// Kitesurf: decimal magnitude of a non-negative `i32` as `ToString` formats it.
+ #[inline]
+ fn decimal_magnitude(mut value: u32, buf: &mut [u8; 12]) -> &[u8] {
+@@ -2203,7 +2423,7 @@ fn splice_dense(
+ ) -> JsResult<Option<JsValue>> {
+     if !o.is_array()
+         || !is_default_array_species(o, context)
+-        || !proto_chain_has_no_indexed_props(o)
++        || (items.len() as u64 > actual_delete_count && !proto_chain_has_no_indexed_props(o))
+     {
+         return Ok(None);
+     }
+@@ -2241,7 +2461,7 @@ fn splice_dense(
+             return Ok(None);
+         }
+         let properties = borrowed.properties_mut();
+-        let Some((slot_index, length)) = writable_own_length(properties) else {
++        let Some((slot_index, length)) = array_length_slot(properties, context) else {
+             return Ok(None);
+         };
+         if u64::from(length) != len || dense_length(&properties.indexed_properties) != Some(len_usize)
+@@ -2341,11 +2561,11 @@ fn splice_dense_storage(
+
+ /// Kitesurf: reverse dense storage in place when its length matches the array length.
+ #[inline(never)]
+-fn reverse_dense(array: &JsObject) -> Option<JsValue> {
++fn reverse_dense(array: &JsObject, context: &Context) -> Option<JsValue> {
+     {
+         let mut borrowed = array.borrow_mut();
+         let properties = borrowed.properties_mut();
+-        let (_, length) = writable_own_length(properties)?;
++        let (_, length) = array_length_slot(properties, context)?;
+         if dense_length(&properties.indexed_properties) != Some(length as usize) {
+             return None;
+         }
+@@ -3164,6 +3384,9 @@ impl Array {
+         //6. if k < 0  or k >= len,
+         //handled by the above match guards
+         //7. Return ? Get(O, !ToString(𝔽(k)))
++        if let Some(value) = try_get_dense_array_elem(&obj, k as usize) {
++            return Ok(value);
++        }
+         obj.get(k, context)
+     }
+
+@@ -3232,7 +3455,7 @@ impl Array {
+                     .into());
+             }
+             // iv. Repeat, while k < len,
+-            if plain_result && append_dense_to_plain_array(arr, &item, len, *n) {
++            if plain_result && append_dense_to_plain_array(arr, &item, len, *n, context) {
+                 *n += len;
+                 return Ok(());
+             }
+@@ -3248,7 +3471,7 @@ impl Array {
+                     .into());
+             }
+             // iii. Perform ? CreateDataPropertyOrThrow(A, ! ToString(𝔽(n)), E).
+-            if plain_result && append_plain_array_value(arr, item, *n) {
++            if plain_result && append_plain_array_value(arr, item, *n, context) {
+                 *n += 1;
+                 return Ok(());
+             }
+@@ -3304,9 +3527,9 @@ impl Array {
+         // data property and whose prototype chain cannot intercept the new indices. Every case
+         // this cannot answer exactly falls through to the steps below.
+         if let Some(array) = this.as_object()
+-            && array.is::<Array>()
++            && array.is_array()
+             && proto_chain_has_no_indexed_props(&array)
+-            && let Some(length) = push_dense(&array, args)
++            && let Some(length) = push_dense(&array, args, context)
+         {
+             return Ok(JsValue::from(length));
+         }
+@@ -3353,8 +3576,8 @@ impl Array {
+         // Fast path: popping the dense storage of an array whose `length` is a writable own data
+         // property. A hole, a sparse storage and a non-writable `length` fall through.
+         if let Some(array) = this.as_object()
+-            && array.is::<Array>()
+-            && let Some(popped) = pop_dense(&array)
++            && array.is_array()
++            && let Some(popped) = pop_dense(&array, context)
+         {
+             return Ok(popped);
+         }
+@@ -3851,7 +4074,7 @@ impl Array {
+         // Kitesurf: reverse dense storage in one borrow instead of per-element Get/Set.
+         if let Some(o) = this.as_object()
+             && o.is_array()
+-            && let Some(result) = reverse_dense(&o)
++            && let Some(result) = reverse_dense(&o, context)
+         {
+             return Ok(result);
+         }
+@@ -3984,36 +4207,10 @@ impl Array {
+         }
+
+         // Small optimization for arrays using dense properties
+-        // TODO: this optimization could be generalized to many other objects with
+-        // slot-based dense property maps.
+-        if o.is_array() {
+-            let mut o_borrow = o.borrow_mut();
+-            if let IndexedProperties::DenseI32(dense) =
+-                &mut *o_borrow.properties_mut().indexed_properties
+-                && len <= dense.len() as u64
+-            {
+-                let v = dense.remove(0);
+-                drop(o_borrow);
+-                Self::set_length(&o, len - 1, context)?;
+-                return Ok(v.into());
+-            }
+-            if let IndexedProperties::DenseF64(dense) =
+-                &mut *o_borrow.properties_mut().indexed_properties
+-                && len <= dense.len() as u64
+-            {
+-                let v = dense.remove(0);
+-                drop(o_borrow);
+-                Self::set_length(&o, len - 1, context)?;
+-                return Ok(v.into());
+-            }
+-            if let Some(dense) = o_borrow.properties_mut().dense_indexed_properties_mut()
+-                && len <= dense.len() as u64
+-            {
+-                let v = dense.remove(0);
+-                drop(o_borrow);
+-                Self::set_length(&o, len - 1, context)?;
+-                return Ok(v);
+-            }
++        if o.is_array()
++            && let Some(first) = shift_dense(&o, len, context)
++        {
++            return Ok(first);
+         }
+
+         // 4. Let first be ? Get(O, "0").
+@@ -4070,6 +4267,12 @@ impl Array {
+         let len = o.length_of_array_like(context)?;
+         // 3. Let argCount be the number of elements in items.
+         let arg_count = args.len() as u64;
++        if arg_count > 0
++            && o.is_array()
++            && unshift_dense(&o, len, args, context).is_some()
++        {
++            return Ok((len + arg_count).into());
++        }
+         // 4. If argCount > 0, then
+         if arg_count > 0 {
+             // a. If len + argCount > 2^53 - 1, throw a TypeError exception.
+@@ -4385,6 +4588,12 @@ impl Array {
+
+         let search_element = args.get_or_undefined(0);
+
++        if k >= 0
++            && let Some(index) = search_dense_array_last(&o, len as usize, k as usize, search_element)
++        {
++            return Ok(index);
++        }
++
+         // 8. Repeat, while k ≥ 0,
+         while k >= 0 {
+             // a. Let kPresent be ? HasProperty(O, ! ToString(𝔽(k))).
+@@ -4664,6 +4873,7 @@ impl Array {
+                 JsValue::undefined(),
+                 JsValue::new(o.clone()),
+             ];
++            let simple = source_len_usize != 0 && callback_plan_ready(&mapper_function, context);
+             let mut k = 0;
+             while k < source_len_usize {
+                 let Some(k_value) = dense_array_elem(&o, k) else {
+@@ -4671,7 +4881,8 @@ impl Array {
+                 };
+                 call_args[0] = k_value;
+                 call_args[1] = JsValue::new(k);
+-                let element = mapper_function.call(this_arg, &call_args, context)?;
++                let element =
++                    call_array_callback(&mapper_function, this_arg, &call_args, context, simple)?;
+                 flatten_flat_map_element(&mut out, element, context)?;
+                 k += 1;
+             }
+@@ -4854,6 +5065,18 @@ impl Array {
+
+         let value = args.get_or_undefined(0);
+
++        // Kitesurf: fill dense arrays directly in their indexed storage.
++        if o.is_array()
++            && let (Ok(len_usize), Ok(start), Ok(end)) = (
++                usize::try_from(len),
++                usize::try_from(k),
++                usize::try_from(final_),
++            )
++            && fill_dense(&o, len_usize, start, end, value)
++        {
++            return Ok(o.into());
++        }
++
+         // 11. Repeat, while k < final,
+         while k < final_ {
+             // a. Let Pk be ! ToString(𝔽(k)).
+@@ -5162,6 +5385,9 @@ impl Array {
+         }
+         // 10. Else,
+         else if let Some(delete_count) = delete_count {
++            if delete_count.is_undefined() {
++                return Ok(0);
++            }
+             // a. Let dc be ? ToIntegerOrInfinity(deleteCount).
+             let dc = delete_count.to_integer_or_infinity(context)?;
+
+@@ -6047,6 +6273,22 @@ impl Array {
+         // 15. Let count be min(final - from, len - to).
+         let count = min(final_ - from, len as i64 - to);
+
++        // Kitesurf: copy dense ranges directly in indexed storage.
++        if count <= 0 {
++            return Ok(o.into());
++        }
++        if o.is_array()
++            && let (Ok(len_usize), Ok(from_usize), Ok(to_usize), Ok(count_usize)) = (
++                usize::try_from(len),
++                usize::try_from(from),
++                usize::try_from(to),
++                usize::try_from(count),
++            )
++            && copy_within_dense(&o, len_usize, from_usize, to_usize, count_usize)
++        {
++            return Ok(o.into());
++        }
++
+         // 16. If from < to and to < from + count, then
+         let direction = if from < to && to < from + count {
+             // b. Set from to from + count - 1.
+@@ -6251,6 +6493,9 @@ impl Array {
+         len: u64,
+     ) -> JsResult<u64> {
+         // 1. Let relativeStart be ? ToIntegerOrInfinity(start).
++        if arg.is_undefined() {
++            return Ok(0);
++        }
+         let relative_start = arg.to_integer_or_infinity(context)?;
+         let start = match relative_start {
+             // 2. If relativeStart is -∞, let k be 0.
+@@ -6442,6 +6687,15 @@ fn compare_array_elements(
+     Ok(x_str.cmp(&y_str))
+ }
+
++/// Kitesurf: cold predicate validation error for `FindViaPredicate`.
++#[cold]
++#[inline(never)]
++fn predicate_not_callable(caller_name: &str) -> crate::JsError {
++    JsNativeError::typ()
++        .with_message(format!("{caller_name}: predicate is not callable"))
++        .into()
++}
++
+ /// `FindViaPredicate ( O, len, direction, predicate, thisArg )`
+ ///
+ /// More information:
+@@ -6458,18 +6712,9 @@ pub(crate) fn find_via_predicate(
+     caller_name: &str,
+ ) -> JsResult<(JsValue, JsValue)> {
+     // 1. If IsCallable(predicate) is false, throw a TypeError exception.
+-    let predicate = predicate.as_callable().ok_or_else(|| {
+-        JsNativeError::typ().with_message(format!("{caller_name}: predicate is not callable"))
+-    })?;
+-
+-    let indices = match direction {
+-        // 2. If direction is ascending, then
+-        // a. Let indices be a List of the integers in the interval from 0 (inclusive) to len (exclusive), in ascending order.
+-        Direction::Ascending => itertools::Either::Left(0..len),
+-        // 3. Else,
+-        // a. Let indices be a List of the integers in the interval from 0 (inclusive) to len (exclusive), in descending order.
+-        Direction::Descending => itertools::Either::Right((0..len).rev()),
+-    };
++    let predicate = predicate
++        .as_callable()
++        .ok_or_else(|| predicate_not_callable(caller_name))?;
+
+     let dense_array = o.is_array();
+     let mut call_args = [
+@@ -6479,8 +6724,13 @@ pub(crate) fn find_via_predicate(
+     ];
+     let simple = len != 0 && callback_plan_ready(&predicate, context);
+
+-    // 4. For each integer k of indices, do
+-    for k in indices {
++    // 4. For each integer k of the indices interval, do
++    for step in 0..len {
++        let k = match direction {
++            Direction::Ascending => step,
++            Direction::Descending => len - 1 - step,
++        };
++
+         // a. Let Pk be ! ToString(𝔽(k)).
+         let pk = k;
+
+diff --git a/src/builtins/array/tests.rs b/src/builtins/array/tests.rs
+index 373a269..7fe96ad 100644
+--- a/src/builtins/array/tests.rs
++++ b/src/builtins/array/tests.rs
+@@ -2461,3 +2461,273 @@ fn array_outlined_phases_preserve_behavior() {
+         ),
+     ]);
+ }
++
++/// Kitesurf: dense fill, copyWithin, unshift, shift and lookup fast paths match the spec.
++#[test]
++fn dense_array_mutation_and_lookup_paths() {
++    run_test_actions([
++        TestAction::run_harness(),
++        // fill across storage kinds, negative bounds and widening.
++        TestAction::assert_eq("[1, 2, 3].fill(9, 1).join(',')", js_str!("1,9,9")),
++        TestAction::assert_eq("[1, 2, 3].fill('x', -2).join(',')", js_str!("1,x,x")),
++        TestAction::assert_eq("[1, 2].fill(2.5).join(',')", js_str!("2.5,2.5")),
++        TestAction::assert_eq(
++            "var fillF = [1.5, 2.5, 3.5]; fillF.fill('a', 1, 2); fillF.join(',')",
++            js_str!("1.5,a,3.5"),
++        ),
++        TestAction::assert_eq(
++            "var fillU = [1, 2, 3]; fillU.fill(undefined, 0, 1); fillU.join(',')",
++            js_str!(",2,3"),
++        ),
++        TestAction::assert_eq(
++            "var fillE = [1, 2]; fillE.fill(7, 2, 1); fillE.join(',')",
++            js_str!("1,2"),
++        ),
++        // copyWithin both overlap directions and all storage kinds.
++        TestAction::assert_eq("[1, 2, 3, 4, 5].copyWithin(1, 0, 3).join(',')", js_str!("1,1,2,3,5")),
++        TestAction::assert_eq("[1, 2, 3, 4, 5].copyWithin(0, 2, 4).join(',')", js_str!("3,4,3,4,5")),
++        TestAction::assert_eq(
++            "var cwF = [1.5, 2.5, 3.5, 4.5]; cwF.copyWithin(0, 1); cwF.join(',')",
++            js_str!("2.5,3.5,4.5,4.5"),
++        ),
++        TestAction::assert_eq(
++            "var cwS = ['a', 'b', 'c', 'd']; cwS.copyWithin(1, 2); cwS.join(',')",
++            js_str!("a,c,d,d"),
++        ),
++        TestAction::assert_eq(
++            "var cwN = [1, 2, 3]; cwN.copyWithin(0, 1, 1).join(',')",
++            js_str!("1,2,3"),
++        ),
++        // unshift widening and return value.
++        TestAction::run("var unA = [1, 2, 3]; var unRet = unA.unshift(7, 8);"),
++        TestAction::assert_eq("unRet", 5),
++        TestAction::assert_eq("unA.join(',')", js_str!("7,8,1,2,3")),
++        TestAction::assert_eq(
++            "var unF = [1, 2, 3]; unF.unshift(1.5); unF.join(',')",
++            js_str!("1.5,1,2,3"),
++        ),
++        TestAction::assert_eq(
++            "var unS = [1, 2, 3]; unS.unshift('x'); unS.join(',')",
++            js_str!("x,1,2,3"),
++        ),
++        // shift, pop and splice across storage kinds.
++        TestAction::run("var shA = [1, 2, 3]; var shFirst = shA.shift();"),
++        TestAction::assert_eq("shFirst", 1),
++        TestAction::assert_eq("shA.join(',')", js_str!("2,3")),
++        TestAction::assert_eq("shA.length", 2),
++        TestAction::assert_eq(
++            "var shF = [1.5, 2.5]; shF.shift()",
++            1.5,
++        ),
++        TestAction::assert_eq(
++            "var shS = ['a', 'b']; shS.shift()",
++            js_str!("a"),
++        ),
++        TestAction::run("var spA = [1, 2, 3, 4]; var spDel = spA.splice(1, 2);"),
++        TestAction::assert_eq("spDel.join(',')", js_str!("2,3")),
++        TestAction::assert_eq("spA.join(',')", js_str!("1,4")),
++        TestAction::assert_eq(
++            "var spB = [1, 2, 3, 4]; var spDelB = spB.splice(1, 2, 'a', 'b', 'c'); spDelB.join(',') + '|' + spB.join(',')",
++            js_str!("2,3|1,a,b,c,4"),
++        ),
++        // at, lastIndexOf and includes agree with strict equality and SameValueZero.
++        TestAction::assert_eq("[1, 2, 3].at(1)", 2),
++        TestAction::assert_eq("[1, 2, 3].at(-1)", 3),
++        TestAction::assert_eq("[1, 2, 3].at(9)", JsValue::undefined()),
++        TestAction::assert_eq("[1, 2, 3, 2].lastIndexOf(2)", 3),
++        TestAction::assert_eq("[1, 2, 3, 2].lastIndexOf(2, 2)", 1),
++        TestAction::assert_eq("[1, 2, 3].lastIndexOf(9)", -1),
++        TestAction::assert_eq("[NaN].lastIndexOf(NaN)", -1),
++        TestAction::assert("[NaN].includes(NaN)"),
++        TestAction::assert_eq("[1, , 3].lastIndexOf(3)", 2),
++        // concat dense append result length.
++        TestAction::assert_eq(
++            "var cc = [1, 2].concat([3, 4], 5); cc.join(',') + '|' + cc.length",
++            js_str!("1,2,3,4,5|5"),
++        ),
++    ]);
++}
++
++/// Kitesurf: dense mutation fast paths still honour holes, species, frozen and Proxy receivers.
++#[test]
++fn dense_array_mutation_negative_controls() {
++    run_test_actions([
++        TestAction::run_harness(),
++        // Sparse arrays read holes through the prototype and fill hits a prototype setter.
++        TestAction::run(indoc! {r#"
++            var sparse = [1, , 3];
++            Array.prototype[1] = 'p';
++            var sparseLast = sparse.lastIndexOf('p');
++            var sparseAt = sparse.at(1);
++            delete Array.prototype[1];
++
++            var trailing = [1, 2];
++            trailing.length = 4;
++            Array.prototype[3] = 'tail';
++            var trailingLast = trailing.lastIndexOf('tail');
++            var trailingAt = trailing.at(-1);
++            delete Array.prototype[3];
++
++            var setterHits = 0;
++            var fillTarget = [1, , 3];
++            Object.defineProperty(Array.prototype, '1', {
++                set(v) { setterHits++; },
++                configurable: true,
++            });
++            fillTarget.fill(9);
++            var fillHoles = (1 in fillTarget) || setterHits !== 1;
++            delete Array.prototype[1];
++        "#}),
++        TestAction::assert_eq("sparseLast", 1),
++        TestAction::assert_eq("sparseAt", js_str!("p")),
++        TestAction::assert_eq("trailingLast", 3),
++        TestAction::assert_eq("trailingAt", js_str!("tail")),
++        TestAction::assert_eq("setterHits", 1),
++        TestAction::assert("fillHoles"),
++        // Prototype setters for push and growing splice fall back to the spec path.
++        TestAction::run(indoc! {r#"
++            var pushHits = 0;
++            var pushTarget = [1, 2, 3];
++            Object.defineProperty(Array.prototype, '3', {
++                set(v) { pushHits++; },
++                configurable: true,
++            });
++            pushTarget.push(4);
++            var pushLength = pushTarget.length;
++            var pushOwn = Object.prototype.hasOwnProperty.call(pushTarget, '3');
++            delete Array.prototype[3];
++
++            var spliceHits = 0;
++            var spliceTarget = [1, 2];
++            Object.defineProperty(Array.prototype, '2', {
++                set(v) { spliceHits++; },
++                configurable: true,
++            });
++            spliceTarget.splice(2, 0, 9);
++            var spliceLength = spliceTarget.length;
++            delete Array.prototype[2];
++        "#}),
++        TestAction::assert_eq("pushHits", 1),
++        TestAction::assert_eq("pushLength", 4),
++        TestAction::assert("!pushOwn"),
++        TestAction::assert_eq("spliceHits", 1),
++        TestAction::assert_eq("spliceLength", 3),
++        // Species and subclasses are honoured by splice and unshift paths.
++        TestAction::run(indoc! {r#"
++            class MutationSub extends Array {}
++            var subArray = MutationSub.from([1, 2, 3]);
++            var subSpliced = subArray.splice(1, 1);
++            var subUnshifted = subArray.unshift(0);
++        "#}),
++        TestAction::assert("subSpliced instanceof MutationSub"),
++        TestAction::assert_eq("subSpliced.join(',')", js_str!("2")),
++        TestAction::assert_eq("subArray.join(',')", js_str!("0,1,3")),
++        TestAction::assert_eq("subUnshifted", 3),
++        // Frozen, sealed and non-writable lengths reject the mutating fast paths.
++        TestAction::run(indoc! {r#"
++            function expectTypeError(fn) {
++                try { fn(); return false; } catch (e) { return e instanceof TypeError; }
++            }
++            var frozen = Object.freeze([1, 2, 3]);
++            var frozenFill = expectTypeError(function() { frozen.fill(9); });
++            var frozenCopy = expectTypeError(function() { frozen.copyWithin(0, 1); });
++            var frozenPush = expectTypeError(function() { frozen.push(4); });
++            var frozenSplice = expectTypeError(function() { frozen.splice(0, 1); });
++            var frozenUnshift = expectTypeError(function() { frozen.unshift(0); });
++            var frozenShift = expectTypeError(function() { frozen.shift(); });
++
++            var sealed = Object.seal([1, 2, 3]);
++            sealed.fill(4, 0, 1);
++            sealed.copyWithin(1, 2);
++            var sealedValues = sealed.join(',');
++            var sealedPush = expectTypeError(function() { sealed.push(4); });
++            var sealedUnshift = expectTypeError(function() { sealed.unshift(0); });
++
++            var locked = [1, 2, 3];
++            Object.defineProperty(locked, 'length', { writable: false });
++            var lockedPush = expectTypeError(function() { locked.push(4); });
++            var lockedPop = expectTypeError(function() { locked.pop(); });
++            var lockedSplice = expectTypeError(function() { locked.splice(0, 1); });
++            var lockedUnshift = expectTypeError(function() { locked.unshift(0); });
++            var lockedShift = expectTypeError(function() { locked.shift(); });
++            locked.fill(8);
++            locked.copyWithin(0, 1);
++            var lockedValues = locked.join(',');
++
++            var noExtend = [1, 2, 3];
++            Object.preventExtensions(noExtend);
++            noExtend.fill(4, 0, 2);
++            noExtend.copyWithin(1, 2);
++            var noExtendValues = noExtend.join(',');
++            var noExtendPush = expectTypeError(function() { noExtend.push(9); });
++            var noExtendUnshift = expectTypeError(function() { noExtend.unshift(0); });
++            var noExtendGrow = expectTypeError(function() { noExtend.splice(0, 0, 9); });
++            noExtend.splice(1, 2);
++            var noExtendShrunk = noExtend.join(',');
++        "#}),
++        TestAction::assert("frozenFill && frozenCopy && frozenPush && frozenSplice"),
++        TestAction::assert("frozenUnshift && frozenShift"),
++        TestAction::assert_eq("sealedValues", js_str!("4,3,3")),
++        TestAction::assert("sealedPush && sealedUnshift"),
++        TestAction::assert("lockedPush && lockedPop && lockedSplice && lockedUnshift && lockedShift"),
++        TestAction::assert_eq("lockedValues", js_str!("8,8,8")),
++        TestAction::assert_eq("noExtendValues", js_str!("4,3,3")),
++        TestAction::assert("noExtendPush && noExtendUnshift && noExtendGrow"),
++        TestAction::assert_eq("noExtendShrunk", js_str!("4")),
++        // Proxy receivers must observe the generic Get/Has/Set traps.
++        TestAction::run(indoc! {r#"
++            var log = [];
++            var target = [1, 2, 3];
++            var proxy = new Proxy(target, {
++                get(t, k) { log.push('get:' + String(k)); return t[k]; },
++                has(t, k) { log.push('has:' + String(k)); return k in t; },
++                set(t, k, v) { log.push('set:' + String(k)); t[k] = v; return true; },
++            });
++            proxy.fill(7, 0, 1);
++            var proxyFill = target[0] === 7 && log.indexOf('set:0') >= 0;
++            log.length = 0;
++            var proxyAt = proxy.at(1) === 2 && log.indexOf('get:1') >= 0;
++            log.length = 0;
++            var proxyLast = proxy.lastIndexOf(2) === 1 && log.some(x => x.indexOf('has:') === 0);
++            log.length = 0;
++            var proxyShift = proxy.shift() === 7 && log.some(x => x.indexOf('has:') === 0);
++            log.length = 0;
++            var proxyUnshift = proxy.unshift(5) === 3 && log.indexOf('set:0') >= 0;
++        "#}),
++        TestAction::assert("proxyFill && proxyAt && proxyLast && proxyShift && proxyUnshift"),
++    ]);
++}
++
++/// Kitesurf: join conversion runs user code and observes array mutations while joining.
++#[test]
++fn join_conversion_and_mutation_negative_controls() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            var mutatedArray = [
++                { toString() { mutatedArray[1] = 'X'; return 'A'; } },
++                'B',
++            ];
++            var mutatedJoined = mutatedArray.join(',');
++
++            var separatorArray = ['a', 'b'];
++            var separator = { toString() { separatorArray[1] = 'Z'; return '-'; } };
++            var separatorJoined = separatorArray.join(separator);
++
++            var threw = false;
++            try {
++                [{ toString() { throw new RangeError('join boom'); } }, 'B'].join(',');
++            } catch (e) {
++                threw = e instanceof RangeError && e.message === 'join boom';
++            }
++
++            var self = [];
++            self.push(self);
++            var selfJoined = self.join('-');
++        "#}),
++        TestAction::assert_eq("mutatedJoined", js_str!("A,X")),
++        TestAction::assert_eq("separatorJoined", js_str!("a-Z")),
++        TestAction::assert("threw"),
++        TestAction::assert_eq("selfJoined", js_str!("")),
++    ]);
++}

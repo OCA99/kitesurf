@@ -1,0 +1,673 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 19:28:18 +0000
+Subject: [PATCH] gc: add sorted slab trim and direct GcBox::write_new
+
+---
+ src/internals/gc_box.rs |  19 +++
+ src/internals/slab.rs   | 267 ++++++++++++++++++++++++----------------
+ src/lib.rs              |  20 ++-
+ src/pointers/gc.rs      |   2 +-
+ src/test/mod.rs         |   1 +
+ src/test/slab.rs        |  65 ++++++++++
+ src/test/stress.rs      |  88 +++++++++++++
+ 7 files changed, 346 insertions(+), 116 deletions(-)
+ create mode 100644 src/test/stress.rs
+
+diff --git a/src/internals/gc_box.rs b/src/internals/gc_box.rs
+index 8e66a56..8d1e543 100644
+--- a/src/internals/gc_box.rs
++++ b/src/internals/gc_box.rs
+@@ -1,3 +1,5 @@
++use std::ptr::NonNull;
++
+ use crate::Trace;
+
+ use super::{DropFn, GcHeader, RunFinalizerFn, TraceFn, TraceNonRootsFn, VTable, vtable_of};
+@@ -22,6 +24,23 @@ impl<T: Trace> GcBox<T> {
+             value,
+         }
+     }
++
++    /// Writes a new rooted `GcBox` for `value` directly into `ptr`.
++    ///
++    /// # Safety
++    ///
++    /// `ptr` must point to writable, uninitialized storage for `GcBox<T>`.
++    #[inline]
++    pub(crate) unsafe fn write_new(ptr: NonNull<Self>, value: T) {
++        let raw = ptr.as_ptr();
++        // SAFETY: the caller guarantees `raw` is valid uninitialized storage
++        // for all three fields, and no reference to it exists yet.
++        unsafe {
++            std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new());
++            std::ptr::addr_of_mut!((*raw).vtable).write(vtable_of::<T>());
++            std::ptr::addr_of_mut!((*raw).value).write(value);
++        }
++    }
+ }
+
+ impl<T: Trace + ?Sized> GcBox<T> {
+diff --git a/src/internals/slab.rs b/src/internals/slab.rs
+index c9cd794..e989563 100644
+--- a/src/internals/slab.rs
++++ b/src/internals/slab.rs
+@@ -44,6 +44,9 @@ pub(crate) const fn slab_class_for(size: usize, align: usize) -> u8 {
+ struct SlabChunk {
+     base: NonNull<u8>,
+     layout: Layout,
++    // Free-slot count and trim remap recorded by the last trim walk.
++    free_count: u32,
++    remap: u32,
+ }
+
+ impl Drop for SlabChunk {
+@@ -60,18 +63,21 @@ struct SlabClass {
+     bump_end: *mut u8,
+     free_head: Option<NonNull<u8>>,
+     free_count: usize,
+-    slot_size: usize,
++    slot_size: u16,
++    max_free_slots: u16,
+ }
+
+ impl SlabClass {
+     const fn new(slot_size: usize) -> Self {
++        let max_free_slots = (MAX_FREE_BYTES_PER_CLASS / slot_size) as u16;
+         Self {
+             chunks: Vec::new(),
+             bump_ptr: ptr::null_mut(),
+             bump_end: ptr::null_mut(),
+             free_head: None,
+             free_count: 0,
+-            slot_size,
++            slot_size: slot_size as u16,
++            max_free_slots,
+         }
+     }
+
+@@ -87,7 +93,7 @@ impl SlabClass {
+         let ptr = self.bump_ptr;
+         if ptr != self.bump_end {
+             // SAFETY: `ptr` is inside the active chunk, one slot before the cursor update.
+-            self.bump_ptr = unsafe { ptr.add(self.slot_size) };
++            self.bump_ptr = unsafe { ptr.add(usize::from(self.slot_size)) };
+             // SAFETY: the bump cursor is non-null whenever it differs from `bump_end`.
+             return unsafe { NonNull::new_unchecked(ptr) };
+         }
+@@ -110,92 +116,153 @@ impl SlabClass {
+     #[cold]
+     #[inline(never)]
+     fn alloc_chunk(&mut self) -> NonNull<u8> {
+-        let layout = Layout::from_size_align(self.slot_size * SLOTS_PER_CHUNK, SLAB_ALIGN)
++        let slot_size = usize::from(self.slot_size);
++        let layout = Layout::from_size_align(slot_size * SLOTS_PER_CHUNK, SLAB_ALIGN)
+             .expect("slab chunk layout fits");
+         // SAFETY: `layout` has non-zero size; null is handled below.
+         let base = unsafe { alloc(layout) };
+         let Some(base) = NonNull::new(base) else {
+             handle_alloc_error(layout);
+         };
+-        self.chunks.push(SlabChunk { base, layout });
++        let chunk = SlabChunk {
++            base,
++            layout,
++            free_count: 0,
++            remap: u32::MAX,
++        };
++        // Keep chunks sorted by address so trim can binary search a slot's chunk.
++        let sorted_after_last = self
++            .chunks
++            .last()
++            .is_none_or(|last| last.base.as_ptr() < base.as_ptr());
++        if sorted_after_last {
++            self.chunks.push(chunk);
++        } else {
++            let position = self
++                .chunks
++                .partition_point(|chunk| chunk.base.as_ptr() < base.as_ptr());
++            self.chunks.insert(position, chunk);
++        }
+         // SAFETY: the new chunk holds `SLOTS_PER_CHUNK` slots of `slot_size` bytes.
+-        self.bump_ptr = unsafe { base.as_ptr().add(self.slot_size) };
+-        self.bump_end = unsafe { base.as_ptr().add(self.slot_size * SLOTS_PER_CHUNK) };
++        self.bump_ptr = unsafe { base.as_ptr().add(slot_size) };
++        self.bump_end = unsafe { base.as_ptr().add(slot_size * SLOTS_PER_CHUNK) };
+         base
+     }
+
++    #[inline]
+     fn trim_empty_chunks(&mut self) {
+-        let total_slots = self.chunks.len().saturating_mul(SLOTS_PER_CHUNK);
+-        if self.chunks.len() <= MIN_TRIM_CHUNKS
+-            || (self.free_count < total_slots - total_slots / 4
+-                && self.free_count < MAX_FREE_BYTES_PER_CLASS / self.slot_size)
++        let chunks = self.chunks.len();
++        if chunks <= MIN_TRIM_CHUNKS {
++            return;
++        }
++        let total_slots = chunks * SLOTS_PER_CHUNK;
++        if self.free_count >= total_slots - total_slots / 4
++            || self.free_count >= usize::from(self.max_free_slots)
+         {
++            self.trim_empty_chunks_slow();
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn trim_empty_chunks_slow(&mut self) {
++        let chunk_bytes = usize::from(self.slot_size) * SLOTS_PER_CHUNK;
++        let active_index = self.count_free_slots(chunk_bytes);
++        let kept = self.plan_trim(active_index);
++        if kept as usize == self.chunks.len() {
+             return;
+         }
+-        let chunk_bytes = self.slot_size * SLOTS_PER_CHUNK;
+-        let mut order: Vec<usize> = (0..self.chunks.len()).collect();
+-        order.sort_unstable_by_key(|&index| self.chunks[index].base.as_ptr() as usize);
++        self.rebuild_free_list();
++        if active_index.is_some_and(|index| self.chunks[index].remap == u32::MAX) {
++            self.bump_ptr = ptr::null_mut();
++            self.bump_end = ptr::null_mut();
++        }
++        self.chunks.retain(|chunk| chunk.remap != u32::MAX);
++    }
+
+-        let mut free_per_chunk = vec![0usize; self.chunks.len()];
++    /// Counts free slots per chunk and records each free slot's chunk index for
++    /// the rebuild walk, returning the active chunk's sorted index.
++    #[inline(never)]
++    fn count_free_slots(&mut self, chunk_bytes: usize) -> Option<usize> {
++        for chunk in &mut self.chunks {
++            chunk.free_count = 0;
++            chunk.remap = u32::MAX;
++        }
+         let mut cache = usize::MAX;
+         let mut cursor = self.free_head;
+         while let Some(ptr) = cursor {
+             // SAFETY: freed slots store the next free slot at offset 0.
+-            cursor = unsafe { ptr.as_ptr().cast::<Option<NonNull<u8>>>().read() };
+-            let index = chunk_index_of(&order, &self.chunks, ptr.as_ptr(), chunk_bytes, &mut cache);
+-            free_per_chunk[index] += 1;
++            let next = unsafe { ptr.as_ptr().cast::<Option<NonNull<u8>>>().read() };
++            let index = self.chunk_index_of(ptr.as_ptr(), chunk_bytes, &mut cache);
++            self.chunks[index].free_count += 1;
++            // SAFETY: slots are at least 32 bytes, so the second word fits and
++            // only the trim walk reads it.
++            unsafe {
++                ptr.as_ptr()
++                    .add(size_of::<usize>())
++                    .cast::<u32>()
++                    .write(index as u32);
++            }
++            cursor = next;
+         }
+-
+-        let active_index = if self.bump_end.is_null() {
+-            None
+-        } else {
+-            // SAFETY: `bump_end` is always `base + chunk_bytes` of the active chunk.
+-            let base = unsafe { self.bump_end.sub(chunk_bytes) };
+-            let mut active_cache = cache;
+-            Some(chunk_index_of(
+-                &order,
+-                &self.chunks,
+-                base,
+-                chunk_bytes,
+-                &mut active_cache,
+-            ))
+-        };
+-        if let Some(index) = active_index {
+-            let tail = (self.bump_end as usize - self.bump_ptr as usize) / self.slot_size;
+-            free_per_chunk[index] += tail;
++        if self.bump_end.is_null() {
++            return None;
+         }
++        // SAFETY: `bump_end` is always `base + chunk_bytes` of the active chunk.
++        let base = unsafe { self.bump_end.sub(chunk_bytes) };
++        let mut active_cache = cache;
++        let index = self.chunk_index_of(base, chunk_bytes, &mut active_cache);
++        let tail = (self.bump_end as usize - self.bump_ptr as usize)
++            / usize::from(self.slot_size);
++        self.chunks[index].free_count += tail as u32;
++        Some(index)
++    }
+
++    /// Assigns each kept chunk its post-trim index and returns the kept count.
++    #[inline(never)]
++    fn plan_trim(&mut self, active_index: Option<usize>) -> u32 {
+         // Keep the active empty chunk first so its bump cursor stays usable.
+-        let keep_active = active_index.filter(|&index| free_per_chunk[index] == SLOTS_PER_CHUNK);
++        let keep_active = active_index
++            .filter(|&index| self.chunks[index].free_count as usize >= SLOTS_PER_CHUNK);
+         let mut warm = WARM_EMPTY_CHUNKS - usize::from(keep_active.is_some());
+-        let keep: Vec<bool> = free_per_chunk
+-            .iter()
+-            .enumerate()
+-            .map(|(index, &free)| {
+-                if free < SLOTS_PER_CHUNK || Some(index) == keep_active {
+-                    true
+-                } else if warm > 0 {
+-                    warm -= 1;
+-                    true
+-                } else {
+-                    false
+-                }
+-            })
+-            .collect();
+-
+-        if keep.iter().all(|&keep| keep) {
+-            return;
++        let mut kept = 0u32;
++        for (index, chunk) in self.chunks.iter_mut().enumerate() {
++            let empty = chunk.free_count as usize >= SLOTS_PER_CHUNK;
++            let keep = if !empty || Some(index) == keep_active {
++                true
++            } else if warm > 0 {
++                warm -= 1;
++                true
++            } else {
++                false
++            };
++            if keep {
++                chunk.remap = kept;
++                kept += 1;
++            } else {
++                chunk.remap = u32::MAX;
++            }
+         }
++        kept
++    }
+
+-        let mut kept_free = 0usize;
++    /// Drops free slots of chunks marked for removal from the intrusive list.
++    #[inline(never)]
++    fn rebuild_free_list(&mut self) {
+         let mut head = None;
+-        let mut cache = usize::MAX;
++        let mut kept_free = 0usize;
+         let mut cursor = self.free_head;
+         while let Some(ptr) = cursor {
+-            // SAFETY: freed slots store the next free slot at offset 0.
++            // SAFETY: freed slots store the next link at offset 0 and the chunk
++            // index counted by `count_free_slots` at the second word.
+             let next = unsafe { ptr.as_ptr().cast::<Option<NonNull<u8>>>().read() };
+-            let index = chunk_index_of(&order, &self.chunks, ptr.as_ptr(), chunk_bytes, &mut cache);
+-            if keep[index] {
++            let old = unsafe {
++                ptr.as_ptr()
++                    .add(size_of::<usize>())
++                    .cast::<u32>()
++                    .read() as usize
++            };
++            if self.chunks[old].remap != u32::MAX {
+                 // SAFETY: kept slot is wide enough for the intrusive free-list link.
+                 unsafe {
+                     ptr.as_ptr().cast::<Option<NonNull<u8>>>().write(head);
+@@ -207,20 +274,29 @@ impl SlabClass {
+         }
+         self.free_head = head;
+         self.free_count = kept_free;
++    }
+
+-        if let Some(index) = active_index
+-            && !keep[index]
+-        {
+-            self.bump_ptr = ptr::null_mut();
+-            self.bump_end = ptr::null_mut();
++    #[inline]
++    fn chunk_index_of(&self, ptr: *mut u8, chunk_bytes: usize, cache: &mut usize) -> usize {
++        let addr = ptr as usize;
++        let cached = *cache;
++        if let Some(chunk) = self.chunks.get(cached) {
++            let base = chunk.base.as_ptr() as usize;
++            if addr >= base && addr < base + chunk_bytes {
++                return cached;
++            }
+         }
+-
+-        let mut index = 0;
+-        self.chunks.retain(|_| {
+-            let keep_chunk = keep[index];
+-            index += 1;
+-            keep_chunk
+-        });
++        let position = self
++            .chunks
++            .partition_point(|chunk| chunk.base.as_ptr() as usize <= addr);
++        debug_assert!(position > 0, "slab slot must belong to a chunk");
++        let index = position - 1;
++        debug_assert!(
++            addr < self.chunks[index].base.as_ptr() as usize + chunk_bytes,
++            "slab slot must be inside its chunk"
++        );
++        *cache = index;
++        index
+     }
+
+     fn clear(&mut self) {
+@@ -232,36 +308,12 @@ impl SlabClass {
+     }
+ }
+
+-fn chunk_index_of(
+-    order: &[usize],
+-    chunks: &[SlabChunk],
+-    ptr: *mut u8,
+-    chunk_bytes: usize,
+-    cache: &mut usize,
+-) -> usize {
+-    let addr = ptr as usize;
+-    let cached = *cache;
+-    if cached < chunks.len() {
+-        let base = chunks[cached].base.as_ptr() as usize;
+-        if addr >= base && addr < base + chunk_bytes {
+-            return cached;
+-        }
+-    }
+-    let position = order.partition_point(|&index| chunks[index].base.as_ptr() as usize <= addr);
+-    debug_assert!(position > 0, "slab slot must belong to a chunk");
+-    let index = order[position - 1];
+-    debug_assert!(
+-        addr < chunks[index].base.as_ptr() as usize + chunk_bytes,
+-        "slab slot must be inside its chunk"
+-    );
+-    *cache = index;
+-    index
+-}
+-
+-/// Owns the slab classes of one collector.
++/// Owns the slab classes of one collector. The array has power-of-two length
++/// so indexing masks the class byte and avoids a bounds check on the hot
++/// allocation and sweep paths; entries past `SLAB_CLASSES` are unused.
+ #[derive(Debug)]
+ pub(crate) struct SlabAllocator {
+-    classes: [SlabClass; SLAB_CLASSES.len()],
++    classes: [SlabClass; 8],
+ }
+
+ impl SlabAllocator {
+@@ -273,28 +325,32 @@ impl SlabAllocator {
+                 SlabClass::new(SLAB_CLASSES[2]),
+                 SlabClass::new(SLAB_CLASSES[3]),
+                 SlabClass::new(SLAB_CLASSES[4]),
++                SlabClass::new(SLAB_CLASSES[0]),
++                SlabClass::new(SLAB_CLASSES[0]),
++                SlabClass::new(SLAB_CLASSES[0]),
+             ],
+         }
+     }
+
+     #[inline]
+     pub(crate) fn alloc(&mut self, class: u8) -> NonNull<u8> {
+-        self.classes[usize::from(class)].alloc()
++        debug_assert_ne!(class, NO_SLAB);
++        self.classes[usize::from(class) & 7].alloc()
+     }
+
+     #[inline]
+     pub(crate) fn free(&mut self, class: u8, ptr: NonNull<u8>) {
+-        self.classes[usize::from(class)].free(ptr);
++        self.classes[usize::from(class) & 7].free(ptr);
+     }
+
+     pub(crate) fn trim_empty_chunks(&mut self) {
+-        for class in &mut self.classes {
++        for class in &mut self.classes[..SLAB_CLASSES.len()] {
+             class.trim_empty_chunks();
+         }
+     }
+
+     pub(crate) fn clear(&mut self) {
+-        for class in &mut self.classes {
++        for class in &mut self.classes[..SLAB_CLASSES.len()] {
+             class.clear();
+         }
+     }
+@@ -309,6 +365,9 @@ impl SlabAllocator {
+
+     #[cfg(test)]
+     pub(crate) fn total_chunk_count(&self) -> usize {
+-        self.classes.iter().map(|class| class.chunks.len()).sum()
++        self.classes[..SLAB_CLASSES.len()]
++            .iter()
++            .map(|class| class.chunks.len())
++            .sum()
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 1e351ee..df03744 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -305,26 +305,24 @@ pub fn bump_sweep_epoch() {
+ struct Allocator;
+
+ impl Allocator {
+-    /// Allocate a new garbage collected value to the Garbage Collector's heap.
++    /// Allocates a heap slot and writes a new `GcBox` for `value` into it.
+     #[inline]
+-    fn alloc_gc<T: Trace>(gc_box: GcBox<T>) -> NonNull<GcBox<T>> {
++    fn alloc_gc_new<T: Trace>(value: T) -> NonNull<GcBox<T>> {
+         let element_size = size_of::<GcBox<T>>();
+         let slab_class = const { slab_class_for(size_of::<GcBox<T>>(), align_of::<GcBox<T>>()) };
+         if slab_class != NO_SLAB {
+-            let ptr = Self::alloc_slab_slot(slab_class, element_size);
+-            // SAFETY: `alloc_slab_slot` returned an uninitialized slot in the
+-            // class matching `GcBox<T>` (at least `element_size` bytes and
+-            // `SLAB_ALIGN`-aligned, which covers `GcBox<T>`'s alignment). The
+-            // slot is already registered in `strongs`, and no collection,
+-            // user code, or panic can run before this write completes.
++            let ptr = Self::alloc_slab_slot(slab_class, element_size).cast::<GcBox<T>>();
++            // SAFETY: `alloc_slab_slot` returned an uninitialized slot for
++            // `GcBox<T>`, already registered in `strongs`; no collection, user
++            // code, or panic runs between registration and this write.
+             unsafe {
+-                ptr.cast::<GcBox<T>>().write(gc_box);
++                GcBox::write_new(ptr, value);
+             }
+-            return ptr.cast::<GcBox<T>>();
++            return ptr;
+         }
+
+         // Safety: value cannot be a null pointer, since `Box` cannot return null pointers.
+-        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(gc_box))) };
++        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(GcBox::new(value)))) };
+
+         // A panic after `into_raw` leaks this one box, which is safe; keeping it
+         // alive across `register_strong` would add an unwind cleanup to every
+diff --git a/src/pointers/gc.rs b/src/pointers/gc.rs
+index c4ea05c..d15409d 100644
+--- a/src/pointers/gc.rs
++++ b/src/pointers/gc.rs
+@@ -167,7 +167,7 @@ impl<T: Trace + ?Sized> Gc<T> {
+         // Create GcBox and allocate it to heap.
+         //
+         // Note: Allocator can cause Collector to run
+-        let inner_ptr = Allocator::alloc_gc(GcBox::new(value));
++        let inner_ptr = Allocator::alloc_gc_new(value);
+
+         Self {
+             inner_ptr,
+diff --git a/src/test/mod.rs b/src/test/mod.rs
+index ec9e3bc..77de1c8 100644
+--- a/src/test/mod.rs
++++ b/src/test/mod.rs
+@@ -8,6 +8,7 @@ mod hot_path;
+ mod mark;
+ mod slab;
+ mod std_types;
++mod stress;
+ mod sweep_epoch;
+ mod weak;
+ mod weak_map;
+diff --git a/src/test/slab.rs b/src/test/slab.rs
+index 86cebcd..9f07e14 100644
+--- a/src/test/slab.rs
++++ b/src/test/slab.rs
+@@ -526,6 +526,71 @@ fn repeated_alloc_collect_cycles_reuse_freelist_slots() {
+     });
+ }
+
++#[test]
++fn interleaved_slab_classes_survive_wrap_and_trim_stress() {
++    run_test(|| {
++        let mut live64 = Vec::new();
++        let mut live32 = Vec::new();
++        let mut live160 = Vec::new();
++        let mut expected = Vec::new();
++        for round in 0..3_u64 {
++            let mut batch64 = Vec::new();
++            let mut batch32 = Vec::new();
++            let mut batch160 = Vec::new();
++            for index in 0..3000_u64 {
++                batch64.push(Gc::new(SlabSlot::<64> {
++                    value: round * 10_000 + index,
++                    pad: [0; 64],
++                }));
++                if index % 13 == 0 {
++                    batch32.push(Gc::new(SlabSlot::<32> {
++                        value: index,
++                        pad: [0; 32],
++                    }));
++                }
++                if index % 7 == 0 {
++                    batch160.push(Gc::new(SlabSlot::<160> {
++                        value: index,
++                        pad: [0; 160],
++                    }));
++                }
++            }
++            for (position, gc) in batch64.into_iter().enumerate() {
++                if position % 1000 == 0 {
++                    expected.push(round * 10_000 + position as u64);
++                    live64.push(gc);
++                }
++            }
++            for (position, gc) in batch32.into_iter().enumerate() {
++                if position % 100 == 0 {
++                    live32.push(gc);
++                }
++            }
++            for (position, gc) in batch160.into_iter().enumerate() {
++                if position % 200 == 0 {
++                    live160.push(gc);
++                }
++            }
++            force_collect();
++        }
++        assert_eq!(live64.len(), expected.len());
++        assert_eq!(live32.len(), 9);
++        assert_eq!(live160.len(), 9);
++        for (gc, value) in live64.iter().zip(&expected) {
++            assert_eq!(gc.value, *value);
++        }
++        assert!(live32.iter().all(|gc| gc.value < 3000));
++        assert!(live160.iter().all(|gc| gc.value < 3000));
++        drop(live64);
++        drop(live32);
++        drop(live160);
++        force_collect();
++        force_collect();
++        Harness::assert_empty_gc();
++        assert!(total_chunks() <= 12, "trim kept {} chunks", total_chunks());
++    });
++}
++
+ #[cfg(ks_boa_counts)]
+ #[test]
+ fn slab_allocations_update_ks_boa_counts() {
+diff --git a/src/test/stress.rs b/src/test/stress.rs
+new file mode 100644
+index 0000000..1122932
+--- /dev/null
++++ b/src/test/stress.rs
+@@ -0,0 +1,88 @@
++use super::{Harness, run_test};
++use crate::{
++    Ephemeron, Finalize, Gc, GcRefCell, Trace, WeakGc, WeakMap, census, force_collect,
++};
++
++#[derive(Trace, Finalize)]
++struct Node {
++    next: GcRefCell<Option<Gc<Node>>>,
++}
++
++fn collect_partial() {
++    crate::BOA_GC.with(|current| crate::Collector::collect(&mut current.borrow_mut(), true));
++}
++
++#[test]
++fn partial_and_full_collections_preserve_weak_ephemeron_and_census_state() {
++    run_test(|| {
++        let root = Gc::new(Node {
++            next: GcRefCell::new(None),
++        });
++        let child = Gc::new(Node {
++            next: GcRefCell::new(None),
++        });
++        *root.next.borrow_mut() = Some(child.clone());
++        let root_key = root.census_key();
++        let child_key = child.census_key();
++        let root_weak = WeakGc::new(&root);
++        let child_weak = WeakGc::new(&child);
++        let eph = Ephemeron::new(&root, Gc::new(5u32));
++        let mut map = WeakMap::new();
++        map.insert(&root, Gc::new(7u32));
++
++        let dead_leaf = Gc::new(Node {
++            next: GcRefCell::new(None),
++        });
++        let dead = Gc::new(Node {
++            next: GcRefCell::new(Some(dead_leaf)),
++        });
++        let dead_weak = WeakGc::new(&dead);
++        drop(dead);
++
++        collect_partial();
++        assert!(root_weak.upgrade().is_some());
++        assert!(child_weak.upgrade().is_some());
++        assert!(dead_weak.upgrade().is_none());
++        assert_eq!(**eph.value().unwrap(), 5);
++        assert_eq!(**map.get(&root).unwrap().value().unwrap(), 7);
++
++        let held_root = root.clone();
++        // SAFETY: root and child stay live, and the callback only reads marks.
++        unsafe {
++            census(&[root_key], |c| {
++                assert!(c.is_marked(root_key));
++                assert!(c.is_marked(child_key));
++            });
++        }
++        drop(held_root);
++
++        let cycle = Gc::new(Node {
++            next: GcRefCell::new(None),
++        });
++        *cycle.next.borrow_mut() = Some(cycle.clone());
++        let cycle_weak = WeakGc::new(&cycle);
++        drop(cycle);
++        collect_partial();
++        assert!(cycle_weak.upgrade().is_some(), "partial keeps cycles");
++        force_collect();
++        assert!(cycle_weak.upgrade().is_none());
++
++        drop(root);
++        drop(child);
++        force_collect();
++        assert!(root_weak.upgrade().is_none());
++        assert!(child_weak.upgrade().is_none());
++        assert!(eph.value().is_none());
++
++        drop(map);
++        drop(eph);
++        drop(root_weak);
++        drop(child_weak);
++        drop(cycle_weak);
++        drop(dead_weak);
++        for _ in 0..4 {
++            force_collect();
++        }
++        Harness::assert_empty_gc();
++    });
++}
