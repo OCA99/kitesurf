@@ -153,9 +153,11 @@ bazel test --config=sysroot //bazel/cc:sysroot_test //scripts/lint/rust-check:ru
 
 The manual C++ test checks the headers used during compilation and runs
 the linked binary. The Rust test also exercises host build scripts.
-These checks don't cover the entire execution environment: the compiler
-binaries still need runtime libraries, and native macOS requires an
-installed SDK.
+The target sysroot does not supply the tools' own runtime libraries.
+Bazelflare pins the generic Linux image by a digest-based name in
+`bazel/bazelflare/BUILD.bazel`, so changing the loader, libraries or shell
+changes remote action keys. Provision the new name before switching to it.
+Local builds still use the host runtime, including the installed SDK on macOS.
 
 Maintainers can select **Check native and remote Bazel builds from Apple
 Silicon** when running the CI workflow manually. It checks both toolchains
