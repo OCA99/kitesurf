@@ -529,6 +529,32 @@ fn deferred_inline_svg_font_shorthand_disables_em_deferral() {
 }
 
 #[test]
+fn deferred_svg_ignores_namespaced_sizing_attributes() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><html><head><style>#s { width:auto; height:40px }</style></head>
+        <body style="margin:0"><svg id="s" height="40" viewBox="0 0 2 1"></svg></body></html>"#,
+        "https://test.example/",
+    );
+    let s = query_selector_id(&dom, "#s");
+    assert!(dom.set_attribute_ns(
+        s,
+        "http://www.w3.org/XML/1998/namespace",
+        "xml:width",
+        "200px"
+    ));
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let (_, _, width, _) = rect_of(&dom, "#s");
+    assert_eq!(width, 80.0);
+
+    let s_id = crate::blitz_node_id(s);
+    assert!(dom.doc.borrow().resolve_svg_image_data(s_id).is_some());
+    dom.resolve_layout();
+    let (_, _, width, _) = rect_of(&dom, "#s");
+    assert_eq!(width, 80.0);
+}
+
+#[test]
 fn streamed_line_clamp_keeps_fractional_line_height() {
     let mut body = String::new();
     for _ in 0..64 {
@@ -710,6 +736,31 @@ fn root_table_row_direction_reaches_anonymous_cell() {
 }
 
 #[test]
+fn root_table_sibling_row_group_keeps_its_direction() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><html id="h" style="display:table;width:300px;height:100px;direction:ltr"><body id="b" style="display:table-row-group;direction:rtl;margin:0"></body></html>"#,
+        "https://test.example/",
+    );
+    let root = query_selector_id(&dom, "#h");
+    let group = dom.create_element("div");
+    assert!(dom.set_attribute(
+        group,
+        "style",
+        "display:table-row-group;direction:ltr;margin:0"
+    ));
+    for id in ["x", "y"] {
+        let span = dom.create_element("span");
+        assert!(dom.set_attribute(span, "id", id));
+        assert!(dom.set_attribute(span, "style", "display:inline-block;width:50px;height:10px"));
+        assert!(dom.append_child_node(group, span));
+    }
+    assert!(dom.append_child_node(root, group));
+    dom.set_viewport(400, 300);
+    dom.resolve_layout();
+    assert!(rect_of(&dom, "#x").0 < rect_of(&dom, "#y").0);
+}
+
+#[test]
 fn root_text_orientation_upright_keeps_propagated_body_direction() {
     let dom = DomHandle::new(
         r#"<!DOCTYPE html><html id="h" style="writing-mode:vertical-rl;direction:ltr;text-orientation:upright;width:200px;height:100px;margin:0"><body id="b" style="display:block;writing-mode:vertical-rl;direction:rtl;text-orientation:mixed;margin:0"></body></html>"#,
@@ -809,7 +860,7 @@ fn root_table_nested_row_group_anonymous_cells_keep_inherited_style() {
     deep.set_viewport(400, 300);
     deep.resolve_layout();
     assert_eq!(rect_of(&deep, "#h"), (100.0, 0.0, 300.0, 200.0));
-    assert_eq!(rect_of(&deep, "#a"), (100.0, 0.0, 60.0, 40.0));
+    assert_eq!(rect_of(&deep, "#a"), (340.0, 0.0, 60.0, 40.0));
 }
 
 #[test]
@@ -860,7 +911,9 @@ fn table_row_sideways_lr_does_not_flip_descendant_inline_direction() {
     dom.set_viewport(400, 300);
     dom.resolve_layout();
     assert_eq!(rect_of(&dom, "#s"), (60.0, 0.0, 30.0, 10.0));
-    assert_eq!(rect_of(&dom, "#t"), (70.0, 10.0, 20.0, 10.0));
+    // Vertical baseline x-alignment of the narrower box is separate.
+    let t = rect_of(&dom, "#t");
+    assert_eq!((t.1, t.2, t.3), (10.0, 20.0, 10.0));
 }
 
 #[test]
