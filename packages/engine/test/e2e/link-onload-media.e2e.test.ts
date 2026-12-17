@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import { expect, test } from "./harness";
+import { setContent } from "./set-content";
 
 test("stylesheet link onload flips media and the sheet applies", async ({ page }) => {
   await page.goto("https://ks.invalid/__fixtures/link-onload-media.html", {
@@ -19,6 +20,17 @@ test("stylesheet link onload flips media and the sheet applies", async ({ page }
   expect(probe.color).toBe("rgb(184, 63, 69)");
   expect(probe.fontSize).toBe("80px");
 }, 120_000);
+
+test("a stylesheet whose href is not fetchable does not block load", async ({ page }) => {
+  await setContent(
+    page,
+    `<link id="link" rel="stylesheet"><script>document.getElementById("link").href = "about:blank";</script>`,
+    { waitUntil: "load", timeout: 5_000 },
+  );
+  expect(await page.evaluate(`document.getElementById("link").getAttribute("href")`)).toBe(
+    "about:blank",
+  );
+}, 60_000);
 
 test("media attr mutation re-scopes an installed sheet both ways", async ({ page }) => {
   await page.goto("https://ks.invalid/__fixtures/link-media.html", {

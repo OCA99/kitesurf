@@ -5140,6 +5140,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         while (true) {
           if (sessionClosing) throw SESSION_CLOSED_ERROR;
           if (pollCount > MAX_RESOURCE_DRAIN_POLLS) break;
+          // Synchronous settles (non-HTTP or data URLs) queue ResourceLoad without a host fetch.
+          try {
+            (state.dom as { pumpResourceMessages?: () => void } | null)?.pumpResourceMessages?.();
+          } catch {}
           let hasCriticalResources = hasPendingCriticalResources();
           try {
             reevaluateDeferredUrls();
