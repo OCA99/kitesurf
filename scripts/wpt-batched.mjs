@@ -322,34 +322,24 @@ async function killChild(child) {
     ),
   );
 }
-function pidsOnPort(port) {
-  const r = spawnSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], { encoding: "utf8" });
-  if (r.status !== 0) return [];
-  return r.stdout
-    .split("\n")
-    .filter((p) => p.trim())
-    .map((p) => parseInt(p, 10));
+function portFree(port) {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", (err) => {
+      if (err.code === "EADDRINUSE") resolve(false);
+      else reject(err);
+    });
+    server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)));
+  });
 }
-function foreignListeners(ports) {
-  const held = [];
-  for (const port of ports) {
-    for (const pid of pidsOnPort(port)) {
-      const cmd = spawnSync("ps", ["-o", "command=", "-p", String(pid)], {
-        encoding: "utf8",
-      }).stdout.trim();
-      held.push({ port, pid, cmd: cmd.slice(0, 80) });
-    }
-  }
-  return held;
-}
-function refuseHeldPorts(ports) {
-  const held = foreignListeners(ports);
-  if (held.length === 0) return false;
-  console.error(red(`[batched] port(s) in this run's range are already in use:`));
-  for (const h of held) console.error(red(`           :${h.port}  pid ${h.pid}  ${h.cmd}`));
+
+async function refuseHeldPorts(ports) {
+  const free = await Promise.all(ports.map(portFree));
+  const held = ports.filter((_, index) => !free[index]);
+  if (!held.length) return false;
   console.error(
     red(
-      `           a run uses ${ports.length} port(s) from ${ports[0]}; stop those processes or pass --port / KITESURF_PORT`,
+      `[batched] port(s) already in use: ${held.join(", ")}; stop those processes or pass --port / KITESURF_PORT`,
     ),
   );
   return true;
@@ -387,7 +377,7 @@ const PORT_RELEASE_POLL_INTERVAL_MS = 500;
 async function waitPortFree(port, deadlineMs = 15000) {
   const t0 = Date.now();
   while (Date.now() - t0 < deadlineMs) {
-    if (pidsOnPort(port).length === 0) return true;
+    if (await portFree(port)) return true;
     await sleep(PORT_RELEASE_POLL_INTERVAL_MS);
   }
   return false;
@@ -510,7 +500,7 @@ function bootSet(count) {
     const t0 = Date.now();
     const freed = await Promise.all(ports.map((p) => waitPortFree(p)));
     set.freeMs = Date.now() - t0;
-    if (set.cancelled || shuttingDown || !freed.every(Boolean) || refuseHeldPorts(ports))
+    if (set.cancelled || shuttingDown || !freed.every(Boolean) || (await refuseHeldPorts(ports)))
       return null;
     for (const [i, port] of ports.entries()) spawnEngine(set, i, port);
     const up = await Promise.all(ports.map((port, i) => bootEngine(set, i, port, t0)));
@@ -788,7 +778,7 @@ function runDiscover() {
     process.exit(2);
   }
 
-  if (refuseHeldPorts(runPorts())) process.exit(2);
+  if (await refuseHeldPorts(runPorts())) process.exit(2);
   if (opts.build) runPrebuild();
   if (opts.engineLauncher === "miniflare") {
     if (opts.build) await prepareEngineDist(opts.engineDist);

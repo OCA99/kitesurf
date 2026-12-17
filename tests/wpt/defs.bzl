@@ -42,6 +42,7 @@ def wpt_bucket(name, tests, runplan = "runplan", engines = 2, exec_properties = 
             ":" + name + "_tests",
             expectations,
             "//:wpt_revision",
+            "//bazel:wpt_runtime",
             "//packages/engine:assets",
             "//packages/engine:dist",
         ],
@@ -61,8 +62,7 @@ def wpt_bucket(name, tests, runplan = "runplan", engines = 2, exec_properties = 
             "-j",
             str(engines),
         ],
-        # Build actions see host variables only through --action_env.
-        use_default_shell_env = True,
+        env = {"KITESURF_WPT_RUNTIME": exec_path("//bazel:wpt_runtime")},
         exec_properties = exec_properties,
         mnemonic = "WptBucket",
         progress_message = "WPT bucket %{label}",
@@ -98,13 +98,14 @@ def _wpt_retry_impl(ctx):
         fail("--//tests/wpt:retry_draws must be at least 1")
     dist = ctx.files._dist[0]
     inputs = depset(
-        [ctx.file._expectations, ctx.file._revision, dist] + ctx.files._public,
+        [ctx.file._expectations, ctx.file._revision, ctx.file._runtime, dist] + ctx.files._public,
         transitive = [ctx.attr._bucket_data[OutputGroupInfo].execroot_data_files],
     )
     env = {
         "BAZEL_BINDIR": ctx.bin_dir.path,
         "JS_BINARY__PATCH_NODE_FS": "0",
         "JS_BINARY__USE_EXECROOT_ENTRY_POINT": "1",
+        "KITESURF_WPT_RUNTIME": "../../../" + ctx.file._runtime.path,
         "WPT_RETRY_NONCE": ctx.attr._nonce[_SettingInfo].value,
     }
     # The bucket starts in bazel-out/<config>/bin, three levels below the execroot.
@@ -145,7 +146,6 @@ def _wpt_retry_impl(ctx):
                     "300000",
                 ],
                 env = env,
-                use_default_shell_env = True,
                 execution_requirements = {"no-cache": "1"},
                 mnemonic = "WptRetry",
                 progress_message = "WPT retry draw %d of %s" % (draw, test),
@@ -174,6 +174,7 @@ wpt_retry = rule(
         "_nonce": attr.label(default = "//tests/wpt:retry_nonce"),
         "_public": attr.label(default = "//packages/engine:assets"),
         "_revision": attr.label(default = "//:wpt_revision", allow_single_file = True),
+        "_runtime": attr.label(default = "//bazel:wpt_runtime", allow_single_file = True),
         "_tests": attr.label(default = "//tests/wpt:retry_test"),
     },
 )

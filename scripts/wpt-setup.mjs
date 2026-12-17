@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
@@ -76,11 +77,16 @@ if (update) {
   run("git", ["fetch", "--depth=1", "origin", "master"], { cwd: WPT_DIR });
   run("git", ["checkout", "--quiet", "--force", "FETCH_HEAD"], { cwd: WPT_DIR });
   const sha = headSha();
+  const archive = await fetch(`https://codeload.github.com/web-platform-tests/wpt/tar.gz/${sha}`);
+  if (!archive.ok) throw new Error(`WPT archive: HTTP ${archive.status}`);
+  const hash = createHash("sha256");
+  for await (const chunk of archive.body) hash.update(chunk);
+  const sha256 = hash.digest("hex");
   const when = tryRun("git", ["log", "-1", "--format=%cI"], { cwd: WPT_DIR }).stdout.trim();
   const pin = readPin();
   writeFileSync(
     REVISION_FILE,
-    JSON.stringify({ ...pin, revision: sha, bumpedAt: when }, null, 2) + "\n",
+    JSON.stringify({ ...pin, revision: sha, sha256, bumpedAt: when }, null, 2) + "\n",
   );
   console.log(`[wpt-setup] pin rewritten: ${pin.revision} → ${sha}`);
   console.log(`[wpt-setup] commit tests/wpt-revision.json in its OWN MR and rebaseline there`);

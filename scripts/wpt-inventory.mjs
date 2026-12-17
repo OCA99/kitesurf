@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { stageWpt } from "./wpt-runtime.mjs";
 import { REPORT_DIR, WPT_ROOT } from "./wpt-shared.mjs";
 
 export const INVENTORY_FILE = resolve(REPORT_DIR, "inventory.json");
@@ -141,7 +142,7 @@ function buildManifest(path, options, scratch) {
   const env = { ...process.env };
   if (options.pythonPath)
     env.PYTHONPATH = [options.pythonPath, env.PYTHONPATH].filter(Boolean).join(":");
-  const run = spawnSync("python3", args, {
+  const run = spawnSync(process.env.KITESURF_WPT_PYTHON ?? "python3", args, {
     cwd: options.wptDir,
     stdio: "inherit",
     env,
@@ -179,6 +180,7 @@ async function tryFetchReference(revision, tests) {
 }
 
 async function main() {
+  stageWpt({ serve: false });
   const opts = parseArgs(process.argv.slice(2));
   if (opts.addReference) {
     const inventory = JSON.parse(readFileSync(opts.addReference, "utf8"));

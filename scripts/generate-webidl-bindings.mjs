@@ -19,7 +19,9 @@ if (wptDirArg >= 0 && !process.argv[wptDirArg + 1]) {
 }
 const wptDir = path.resolve(
   wptDirArg < 0
-    ? (process.env.KITESURF_WPT_DIR ?? path.join(root, ".wpt"))
+    ? process.env.KITESURF_WPT_IDL
+      ? path.join(process.env.TEST_SRCDIR, process.env.KITESURF_WPT_IDL)
+      : (process.env.KITESURF_WPT_DIR ?? path.join(root, ".wpt"))
     : process.argv[wptDirArg + 1],
 );
 const wptPath = (input) =>

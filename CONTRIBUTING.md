@@ -176,6 +176,16 @@ fork: GitHub gives its jobs no token to authenticate with, so they build on the
 runner, which takes longer, and skip the e2e suite, the Playwright and Puppeteer
 lanes and the WPT gate, which main runs once the change merges.
 
+Bazel fetches pinned archives for the browser suites. The Playwright and
+Puppeteer actions use the upstream lockfiles to fetch npm tarballs, build
+each workspace offline, and unpack a private copy for each spec. Update the
+commit and checksum in `MODULE.bazel` together with the corresponding setup
+script's tag. For WPT, `pnpm run wpt:setup --update` records the revision
+and archive checksum. GitHub can recompress a source archive without
+changing the commit. If a checksum stops matching, verify the extracted
+tree against the pinned commit before refreshing the checksum. The Bazel
+lanes do not use a developer's local checkout of any of these suites.
+
 ## Commits
 
 - Keep one reason in each commit. The commit body explains why the change is

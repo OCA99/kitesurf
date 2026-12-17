@@ -24,6 +24,7 @@ import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { STOP_GRACE_MS, stopProcessGroup } from "./process-group.mjs";
 
+import { stageWpt } from "./wpt-runtime.mjs";
 import { isMain } from "./wpt-shared.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -277,7 +278,7 @@ async function startWptServe(options, env, scratch) {
   const fd = openSync(log, "w");
   const child = track(
     spawn(
-      "python3",
+      process.env.KITESURF_WPT_PYTHON ?? "python3",
       [
         "wpt",
         "--venv",
@@ -457,6 +458,7 @@ async function attempt(options, env, scratch, limitMs) {
 
 async function main(argv) {
   installSignalHandlers();
+  stageWpt({ serve: true });
   const options = parseArgs(argv);
   if (options.draw) drawOut = options.outDir;
   checkRevision(options);
