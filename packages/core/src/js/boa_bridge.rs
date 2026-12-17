@@ -224,6 +224,16 @@ struct PinSlab<T> {
 
 const PIN_GEN_MASK: u32 = 0xf_ffff;
 
+impl<T> PinSlab<T> {
+    fn get_ref(&self, h: u64) -> Option<&T> {
+        let e = self.entries.get((h & 0xffff_ffff) as usize)?;
+        if e.0 & PIN_GEN_MASK != (h >> 32) as u32 {
+            return None;
+        }
+        e.1.as_ref()
+    }
+}
+
 impl<T: Clone> PinSlab<T> {
     const fn new() -> Self {
         PinSlab {
@@ -295,6 +305,7 @@ pub(crate) fn ever_minted() -> bool {
 }
 
 pub(crate) fn bridge_pin_stats() -> (usize, usize, usize, u64, u64) {
+    __ks_host_clear_val();
     (
         V8.with(|t| t.borrow().live()),
         BOA.with(|t| t.borrow().live()),
@@ -661,7 +672,15 @@ fn cc_revoke(c: usize) {
             let mut s = s.borrow_mut();
             match target {
                 Some(v) => {
-                    V8.with(|t| t.borrow_mut().replace(h, v));
+                    V8.with(|t| {
+                        let mut t = t.borrow_mut();
+                        let restored = t.replace(h, v).is_some();
+                        if restored {
+                            if let Some(vref) = t.get_ref(h) {
+                                __ks_v8_mirror_set(h as u32, vref);
+                            }
+                        }
+                    });
                     s.weak.remove(&h);
                 }
                 None => {
@@ -1115,7 +1134,10 @@ fn cc_weaken_replace(h: u64, v: &JsValue) -> bool {
     let Some(w) = make_weak(v) else {
         return false;
     };
-    V8.with(|t| t.borrow_mut().replace(h, w));
+    let replaced = V8.with(|t| t.borrow_mut().replace(h, w)).is_some();
+    if replaced {
+        __ks_v8_mirror_del(h as u32);
+    }
     true
 }
 
@@ -1211,6 +1233,7 @@ pub(crate) fn cycle_collect(idle_skip: bool) -> f64 {
     if cc_should_skip(idle_skip) {
         return 0.0;
     }
+    __ks_host_clear_val();
     let started = js_sys::Date::now();
     drain_v8_releases();
     // The census reads only the boa heap and which pins have wrappers, never
@@ -1294,6 +1317,7 @@ impl Drop for KsV8Release {
 }
 
 pub(crate) fn drain_v8_release_queue() {
+    __ks_host_clear_val();
     drain_v8_releases();
 }
 
@@ -1356,7 +1380,9 @@ fn drain_release_pins(pending: &[u64]) {
             // Brand verdicts are keyed by pin handle; a released pin's
             // slot will be reused, so the stale verdict must go too.
             crate::js::dom_fastpath::evict_handle(h);
-            t.release(h);
+            if t.release(h).is_some() {
+                __ks_v8_mirror_del(h as u32);
+            }
         }
     });
 }
@@ -1384,6 +1410,13 @@ fn drain_cc_weak(pending: &[u64]) {
             s.weak.remove(&h);
         }
     });
+}
+
+#[inline]
+fn maybe_drain_v8_releases() {
+    if V8_RELEASE_PENDING.with(Cell::get) {
+        drain_v8_releases();
+    }
 }
 
 // Out of line: the common empty-queue check is two loads, and inlining the drains put their
@@ -1488,7 +1521,23 @@ pub(crate) fn bridged_v8_handle(o: &JsObject, ctx: &mut Context) -> Option<u64> 
 }
 
 fn pin(v: JsValue) -> u64 {
-    V8.with(|t| t.borrow_mut().insert(v))
+    V8.with(|t| {
+        let mut t = t.borrow_mut();
+        let h = t.insert(v);
+        if let Some(vref) = t.get_ref(h) {
+            __ks_v8_mirror_set(h as u32, vref);
+        }
+        h
+    })
+}
+
+#[inline]
+fn fast_v8_slot(handle: u64) -> Option<u32> {
+    if cc_weak_state(handle).is_some() {
+        return None;
+    }
+    V8.with(|t| t.borrow().contains(handle))
+        .then_some(handle as u32)
 }
 
 pub(crate) fn pin_v8_value(v: JsValue) -> u64 {
@@ -1508,13 +1557,23 @@ pub(crate) fn get_v8(handle: u64) -> JsValue {
 }
 
 pub(crate) fn replace_v8_value(handle: u64, value: JsValue) -> bool {
-    V8.with(|t| t.borrow_mut().replace(handle, value)).is_some()
+    V8.with(|t| {
+        let mut t = t.borrow_mut();
+        let updated = t.replace(handle, value).is_some();
+        if updated {
+            if let Some(vref) = t.get_ref(handle) {
+                __ks_v8_mirror_set(handle as u32, vref);
+            }
+        }
+        updated
+    })
 }
 
 pub(crate) fn release_v8_value(handle: u64) {
-    V8.with(|t| {
-        t.borrow_mut().release(handle);
-    });
+    let released = V8.with(|t| t.borrow_mut().release(handle)).is_some();
+    if released {
+        __ks_v8_mirror_del(handle as u32);
+    }
 }
 
 thread_local! {
@@ -1540,15 +1599,19 @@ thread_local! {
     static BRIDGE_MAPS_READY: Cell<bool> = const { Cell::new(false) };
 }
 
-// The glue preamble owns both maps; share its instances so the JS traps and Rust
+// The glue preamble owns the maps; share its instances so the JS traps and Rust
 // read and write the same WeakMaps.
 #[inline(never)]
 fn init_bridge_maps() {
     let maps: Array = __ks_bridge_maps().unchecked_into();
     let target: WeakMap = maps.get(0).unchecked_into();
     let our: WeakMap = maps.get(1).unchecked_into();
+    let boa_cache: WeakMap = maps.get(2).unchecked_into();
+    let fn_handles: WeakMap = maps.get(3).unchecked_into();
     TARGET_HANDLES.with(|c| *c.borrow_mut() = Some(target));
     OUR_V8.with(|c| *c.borrow_mut() = Some(our));
+    V8_BOA_CACHE.with(|c| *c.borrow_mut() = Some(boa_cache));
+    V8_FN_HANDLES.with(|c| *c.borrow_mut() = Some(fn_handles));
     BRIDGE_MAPS_READY.with(|r| r.set(true));
 }
 
@@ -1977,6 +2040,42 @@ fn boa_key_str_to_v8(s: &JsString) -> JsValue {
     }
 }
 
+// Bounded key-id cache shared with the glue's `__ksBoaKeys` array: ids 1..=2048 once per key.
+const BOA_KEY_IDS_CAP: u32 = 2048;
+const BOA_KEY_IDS_MAX_LEN: usize = 64;
+
+thread_local! {
+    static BOA_KEY_IDS: RefCell<rustc_hash::FxHashMap<JsString, u32>> =
+        const { RefCell::new(std::collections::HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
+    static BOA_KEY_NEXT: Cell<u32> = const { Cell::new(1) };
+}
+
+#[inline(never)]
+fn resolve_boa_key_id(key: &JsString) -> Option<u32> {
+    if key.len() > BOA_KEY_IDS_MAX_LEN {
+        return None;
+    }
+    if let Some(id) = BOA_KEY_IDS.with(|m| m.borrow().get(key).copied()) {
+        return Some(id);
+    }
+    let id = BOA_KEY_NEXT.with(|c| {
+        let next = c.get();
+        if next <= BOA_KEY_IDS_CAP {
+            c.set(next + 1);
+            next
+        } else {
+            0
+        }
+    });
+    if id == 0 {
+        return None;
+    }
+    let v8key = boa_key_str_to_v8(key);
+    __ks_v8_key_set(id, &v8key);
+    BOA_KEY_IDS.with(|m| m.borrow_mut().insert(key.clone(), id));
+    Some(id)
+}
+
 // Borrow a short ASCII JsString as `&str` without allocating on the heap.
 fn short_ascii_key<'a>(s: &'a JsString, buf: &'a mut [u8; 24]) -> Option<&'a str> {
     let len = s.len();
@@ -2307,6 +2406,7 @@ thread_local! {
 // both paths pin only after those checks miss. A hit also revalidates the pin, which the
 // collector releases once its last proxy dies.
 fn lookup_pinned_v8_fn(v: &JsValue) -> Option<u64> {
+    ensure_bridge_maps();
     let cached = V8_FN_HANDLES.with(|c| {
         let b = c.borrow();
         let m = b.as_ref()?;
@@ -2314,8 +2414,12 @@ fn lookup_pinned_v8_fn(v: &JsValue) -> Option<u64> {
         // one read instead of has() then get().
         weakmap_get_u64(m, v.unchecked_ref::<Object>())
     })?;
-    // One weak-state read answers both questions: a pin the collector never weakened needs
-    // only the slab check, and a weakened one is made strong again before it.
+    validate_pinned_v8_fn(cached)
+}
+
+// One weak-state read answers both questions: a pin the collector never weakened needs
+// only the slab check, and a weakened one is made strong again before it.
+fn validate_pinned_v8_fn(cached: u64) -> Option<u64> {
     match cc_weak_state(cached) {
         None => V8.with(|t| t.borrow().contains(cached)).then_some(cached),
         Some(None) => None,
@@ -2332,6 +2436,7 @@ fn pin_v8_fn(v: &JsValue) -> u64 {
         return h;
     }
     let h = pin(v.clone());
+    ensure_bridge_maps();
     V8_FN_HANDLES.with(|c| {
         let mut b = c.borrow_mut();
         let m = b.get_or_insert_with(WeakMap::new);
@@ -2437,6 +2542,7 @@ fn boa_v8_stamp(o: &JsObject, idx: u64) {
 }
 
 fn v8_boa_cache_get_obj(v: &JsValue) -> Option<u64> {
+    ensure_bridge_maps();
     V8_BOA_CACHE.with(|c| {
         let b = c.borrow();
         let m = b.as_ref()?;
@@ -2457,6 +2563,7 @@ fn v8_boa_cache_set(v: &JsValue, handle: u64) {
     if !v.is_object() {
         return;
     }
+    ensure_bridge_maps();
     V8_BOA_CACHE.with(|c| {
         let mut b = c.borrow_mut();
         let m = b.get_or_insert_with(WeakMap::new);
@@ -3439,6 +3546,260 @@ fn property_key_to_v8(key: &PropertyKey, ctx: &mut Context) -> JsValue {
     }
 }
 
+const HOST_TAG_UNDEFINED: u32 = 0;
+const HOST_TAG_NULL: u32 = 1;
+const HOST_TAG_FALSE: u32 = 2;
+const HOST_TAG_TRUE: u32 = 3;
+const HOST_TAG_NAN: u32 = 4;
+const HOST_TAG_STRING: u32 = 5;
+const HOST_TAG_FUNCTION: u32 = 6;
+const HOST_TAG_OBJECT: u32 = 7;
+const HOST_TAG_SYMBOL: u32 = 8;
+const HOST_TAG_OTHER: u32 = 9;
+const HOST_TAG_WEAK_BOA: u32 = 10;
+const HOST_TAG_OUR_V8: u32 = 11;
+const HOST_TAG_FN_HANDLE: u32 = 12;
+const ARG_TAG_NUMBER: u32 = 4;
+const ARG_TAG_V8_SLOT: u32 = 13;
+const ARG_TAG_JSVAL: u32 = 14;
+
+#[inline(never)]
+fn host_take_string() -> BoaValue {
+    let v = __ks_host_take_val();
+    BoaValue::from(v8_string_to_boa(v.unchecked_ref::<js_sys::JsString>()))
+}
+
+#[inline(never)]
+fn host_take_symbol(ctx: &mut Context) -> BoaValue {
+    let v = __ks_host_take_val();
+    BoaValue::from(v8_symbol_to_boa(v.unchecked_into::<Symbol>(), ctx))
+}
+
+#[inline(never)]
+fn host_take_plain_object(ctx: &mut Context) -> BoaValue {
+    let v = __ks_host_take_val();
+    v8_plain_object_to_boa(v, true, ctx)
+}
+
+#[inline(never)]
+fn host_take_other_object(ctx: &mut Context) -> BoaValue {
+    let v = __ks_host_take_val();
+    v8_object_to_boa(v, ctx)
+}
+
+#[inline(never)]
+fn host_take_function(
+    key: Option<&str>,
+    recv: Option<(u64, &JsObject)>,
+    ctx: &mut Context,
+) -> BoaValue {
+    let v = __ks_host_take_val();
+    v8_function_to_boa(&v, recv.map(|r| (key, r)), ctx)
+}
+
+#[inline(never)]
+fn host_take_our_v8() -> BoaValue {
+    let h = __ks_host_ret_handle() as u64;
+    get_boa(h)
+        .map(Into::into)
+        .unwrap_or_else(BoaValue::undefined)
+}
+
+#[inline(never)]
+fn host_take_fn_handle(
+    key: Option<&str>,
+    recv: Option<(u64, &JsObject)>,
+    ctx: &mut Context,
+) -> BoaValue {
+    let h = __ks_host_ret_handle() as u64;
+    if matches!(key, Some("constructor" | "DOMException")) {
+        let v = __ks_host_take_val();
+        return v8_function_to_boa(&v, recv.map(|r| (key, r)), ctx);
+    }
+    if let Some(fh) = validate_pinned_v8_fn(h) {
+        return v8_fn_to_boa_proxy_with_handle(fh, recv, ctx).into();
+    }
+    let v = __ks_host_take_val();
+    v8_function_to_boa(&v, recv.map(|r| (key, r)), ctx)
+}
+
+#[inline(never)]
+fn host_take_weak_boa(ctx: &mut Context) -> BoaValue {
+    let slot = __ks_host_ret_handle() as u64;
+    if let Some(o) = weak_boa_get(slot) {
+        if CC_ACTIVE.with(Cell::get) {
+            if let Some(n) = bridged_v8_handle(&o, ctx) {
+                cc_touch_v8(n);
+            }
+        }
+        return o.into();
+    }
+    let v = __ks_host_take_val();
+    v8_plain_object_to_boa(v, true, ctx)
+}
+
+#[inline(never)]
+fn v8_host_ret(
+    r: f64,
+    key: Option<&str>,
+    recv: Option<(u64, &JsObject)>,
+    ctx: &mut Context,
+) -> BoaValue {
+    if !r.is_nan() {
+        return BoaValue::from(r);
+    }
+    let tag = __ks_host_ret_tag();
+    match tag {
+        HOST_TAG_UNDEFINED => BoaValue::undefined(),
+        HOST_TAG_NULL => BoaValue::null(),
+        HOST_TAG_FALSE => BoaValue::from(false),
+        HOST_TAG_TRUE => BoaValue::from(true),
+        HOST_TAG_NAN => BoaValue::from(f64::NAN),
+        HOST_TAG_STRING => host_take_string(),
+        HOST_TAG_FUNCTION => host_take_function(key, recv, ctx),
+        HOST_TAG_OBJECT => host_take_plain_object(ctx),
+        HOST_TAG_SYMBOL => host_take_symbol(ctx),
+        HOST_TAG_OTHER => host_take_other_object(ctx),
+        HOST_TAG_WEAK_BOA => host_take_weak_boa(ctx),
+        HOST_TAG_OUR_V8 => host_take_our_v8(),
+        HOST_TAG_FN_HANDLE => host_take_fn_handle(key, recv, ctx),
+        _ => BoaValue::undefined(),
+    }
+}
+
+#[inline(never)]
+fn classify_boa_object(o: &JsObject, ctx: &mut Context) -> (u32, f64, JsValue) {
+    if let Some(n) = bridged_v8_handle(o, ctx) {
+        if let Some(slot) = fast_v8_slot(n) {
+            return (ARG_TAG_V8_SLOT, f64::from(slot), JsValue::UNDEFINED);
+        }
+        return (ARG_TAG_JSVAL, 0.0, get_v8(n));
+    }
+    if let Some(cached) = boa_v8_lookup(o, ctx) {
+        return (ARG_TAG_JSVAL, 0.0, cached);
+    }
+    let v8 = if o.is_callable() {
+        boa_to_v8_callable(o, ctx)
+    } else {
+        boa_to_v8_object(o, ctx)
+    };
+    (ARG_TAG_JSVAL, 0.0, v8)
+}
+
+#[inline(never)]
+fn classify_boa_value(value: &BoaValue, ctx: &mut Context) -> (u32, f64, JsValue) {
+    maybe_drain_v8_releases();
+    match value.variant() {
+        JsVariant::Null => (HOST_TAG_NULL, 0.0, JsValue::UNDEFINED),
+        JsVariant::Undefined => (HOST_TAG_UNDEFINED, 0.0, JsValue::UNDEFINED),
+        JsVariant::Boolean(b) => (
+            if b { HOST_TAG_TRUE } else { HOST_TAG_FALSE },
+            0.0,
+            JsValue::UNDEFINED,
+        ),
+        JsVariant::Integer32(i) => (ARG_TAG_NUMBER, f64::from(i), JsValue::UNDEFINED),
+        JsVariant::Float64(r) => (ARG_TAG_NUMBER, r, JsValue::UNDEFINED),
+        JsVariant::String(s) => (ARG_TAG_JSVAL, 0.0, boa_str_to_v8(&s)),
+        JsVariant::Symbol(s) => (ARG_TAG_JSVAL, 0.0, boa_symbol_to_v8(&s, ctx).into()),
+        JsVariant::Object(o) => classify_boa_object(&o, ctx),
+        _ => (HOST_TAG_UNDEFINED, 0.0, JsValue::UNDEFINED),
+    }
+}
+
+#[inline(never)]
+fn classify_js_value_for_call(v: JsValue) -> (u32, f64, JsValue) {
+    if v.is_undefined() {
+        return (HOST_TAG_UNDEFINED, 0.0, JsValue::UNDEFINED);
+    }
+    if v.is_null() {
+        return (HOST_TAG_NULL, 0.0, JsValue::UNDEFINED);
+    }
+    if let Some(b) = v.as_bool() {
+        return (
+            if b { HOST_TAG_TRUE } else { HOST_TAG_FALSE },
+            0.0,
+            JsValue::UNDEFINED,
+        );
+    }
+    if let Some(n) = v.as_f64() {
+        return (ARG_TAG_NUMBER, n, JsValue::UNDEFINED);
+    }
+    (ARG_TAG_JSVAL, 0.0, v)
+}
+
+#[inline(never)]
+fn classify_call_this(
+    this_arg: &BoaValue,
+    this_handle: Option<u64>,
+    ctx: &mut Context,
+) -> (u32, f64, JsValue) {
+    if let Some(h) = this_handle {
+        let direct = this_arg
+            .with_object(|t| bridged_v8_handle_slots(t) == Some(h))
+            .unwrap_or(true);
+        if direct {
+            if let Some(slot) = fast_v8_slot(h) {
+                return (ARG_TAG_V8_SLOT, f64::from(slot), JsValue::UNDEFINED);
+            }
+        }
+    } else if this_arg
+        .with_object(|o| JsObject::equals(o, &ctx.global_object()))
+        .unwrap_or(false)
+    {
+        return (ARG_TAG_JSVAL, 0.0, js_sys::global().into());
+    } else {
+        return classify_boa_value(this_arg, ctx);
+    }
+    let v = host_trap_call_this(this_arg, this_handle, ctx);
+    classify_js_value_for_call(v)
+}
+
+#[inline(never)]
+fn host_trap_call_fused(
+    fn_slot: u32,
+    this_handle: Option<u64>,
+    this_arg: &BoaValue,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
+    let (this_tag, this_num, this_v8) = classify_call_this(this_arg, this_handle, ctx);
+    let res: Result<f64, JsValue> = match args {
+        [] => with_v8(ctx, || __ks_v8_call0(fn_slot, this_tag, this_num, &this_v8)),
+        [a0] => {
+            let (t0, n0, v0) = classify_boa_value(a0, ctx);
+            let tags = this_tag | (t0 << 4);
+            with_v8(ctx, || {
+                __ks_v8_call1(fn_slot, tags, this_num, &this_v8, n0, &v0)
+            })
+        }
+        [a0, a1] => {
+            let (t0, n0, v0) = classify_boa_value(a0, ctx);
+            let (t1, n1, v1) = classify_boa_value(a1, ctx);
+            let tags = this_tag | (t0 << 4) | (t1 << 8);
+            with_v8(ctx, || {
+                __ks_v8_call2(fn_slot, tags, this_num, &this_v8, n0, &v0, n1, &v1)
+            })
+        }
+        [a0, a1, a2] => {
+            let (t0, n0, v0) = classify_boa_value(a0, ctx);
+            let (t1, n1, v1) = classify_boa_value(a1, ctx);
+            let (t2, n2, v2) = classify_boa_value(a2, ctx);
+            let tags = this_tag | (t0 << 4) | (t1 << 8) | (t2 << 12);
+            with_v8(ctx, || {
+                __ks_v8_call3(fn_slot, tags, this_num, &this_v8, n0, &v0, n1, &v1, n2, &v2)
+            })
+        }
+        _ => unreachable!("caller checked args.len() <= 3"),
+    };
+    match res {
+        Ok(r) => {
+            maybe_drain_v8_releases();
+            Ok(v8_host_ret(r, None, None, ctx))
+        }
+        Err(e) => Err(v8_error_to_boa(e, ctx)),
+    }
+}
+
 fn host_trap_get(
     target: &JsObject,
     key: &PropertyKey,
@@ -3462,6 +3823,20 @@ fn host_trap_get(
                 }
             }
             let recv = inheriting_receiver_for_target(Some(receiver), target, handle, ctx);
+            if recv.is_none() {
+                if let Some(slot) = fast_v8_slot(handle) {
+                    if let Some(key_id) = resolve_boa_key_id(key_js) {
+                        let res = with_v8(ctx, || __ks_v8_get_id(slot, key_id));
+                        return match res {
+                            Ok(r) => {
+                                maybe_drain_v8_releases();
+                                Ok(v8_host_ret(r, ascii, Some((handle, target)), ctx))
+                            }
+                            Err(e) => getter_threw(e, ctx),
+                        };
+                    }
+                }
+            }
             let v8 = get_v8(handle);
             let v8_prop = boa_key_str_to_v8(key_js);
             match with_v8(ctx, || reflect_get(&v8, &v8_prop, recv.as_ref())) {
@@ -3493,9 +3868,8 @@ fn try_dom_fast_get(
     dom_fastpath::try_fast_get(verdict, handle, key, target, ctx)
 }
 
-// Index and symbol reads are rare next to named properties, and each carries enough
-// bridging to keep it out of the string arm's frame.
-#[cold]
+// Index reads include dense arrays and typed arrays, so this keeps the string arm's frame
+// small without marking the fused path cold.
 #[inline(never)]
 fn host_trap_get_index(
     target: &JsObject,
@@ -3505,6 +3879,18 @@ fn host_trap_get_index(
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
     let recv = inheriting_receiver_for_target(Some(receiver), target, handle, ctx);
+    if recv.is_none() {
+        if let Some(slot) = fast_v8_slot(handle) {
+            let res = with_v8(ctx, || __ks_v8_get_idx(slot, idx));
+            return match res {
+                Ok(r) => {
+                    maybe_drain_v8_releases();
+                    Ok(v8_host_ret(r, None, Some((handle, target)), ctx))
+                }
+                Err(e) => getter_threw(e, ctx),
+            };
+        }
+    }
     let v8 = get_v8(handle);
     let v8_idx = JsValue::from_f64(f64::from(idx));
     match with_v8(ctx, || reflect_get(&v8, &v8_idx, recv.as_ref())) {
@@ -3513,6 +3899,8 @@ fn host_trap_get_index(
     }
 }
 
+// Symbol reads are rare next to named properties and carry enough bridging to keep them
+// out of the string arm's frame.
 #[cold]
 #[inline(never)]
 fn host_trap_get_symbol(
@@ -3784,6 +4172,11 @@ fn host_trap_call(
     let Some((fn_handle, this_handle)) = read_v8_call_handles(target, ctx) else {
         return Ok(BoaValue::undefined());
     };
+    if args.len() <= 3 {
+        if let Some(fn_slot) = fast_v8_slot(fn_handle) {
+            return host_trap_call_fused(fn_slot, this_handle, this_arg, args, ctx);
+        }
+    }
     let this_v8 = host_trap_call_this(this_arg, this_handle, ctx);
     let func: Function = get_v8(fn_handle).unchecked_into();
     let res = host_trap_call_invoke(&func, &this_v8, args, ctx);
@@ -3920,6 +4313,34 @@ fn host_trap_set_inherited(
     Some(set_on_receiver(handle, Some(&key_val), value.clone(), recv, ctx).map(|v| v.to_boolean()))
 }
 
+#[inline(never)]
+fn host_trap_set_idx(slot: u32, idx: u32, value: &BoaValue, ctx: &mut Context) -> JsResult<bool> {
+    let (tag, num, v8val) = classify_boa_value(value, ctx);
+    let res = if tag == ARG_TAG_JSVAL {
+        with_v8(ctx, || __ks_v8_set_idx_val(slot, idx, &v8val))
+    } else {
+        with_v8(ctx, || __ks_v8_set_idx(slot, idx, tag, num))
+    };
+    match res {
+        Ok(ok) => Ok(ok),
+        Err(e) => Err(v8_error_to_boa(e, ctx)),
+    }
+}
+
+#[inline(never)]
+fn host_trap_set_id(slot: u32, key_id: u32, value: &BoaValue, ctx: &mut Context) -> JsResult<bool> {
+    let (tag, num, v8val) = classify_boa_value(value, ctx);
+    let res = if tag == ARG_TAG_JSVAL {
+        with_v8(ctx, || __ks_v8_set_id_val(slot, key_id, &v8val))
+    } else {
+        with_v8(ctx, || __ks_v8_set_id(slot, key_id, tag, num))
+    };
+    match res {
+        Ok(ok) => Ok(ok),
+        Err(e) => Err(v8_error_to_boa(e, ctx)),
+    }
+}
+
 fn host_trap_set(
     target: &JsObject,
     key: &PropertyKey,
@@ -3939,6 +4360,18 @@ fn host_trap_set(
             if let Some(result) = host_trap_set_inherited(handle, key, value, recv, ctx) {
                 return result;
             }
+        }
+    }
+    if let Some(slot) = fast_v8_slot(handle) {
+        match key {
+            PropertyKey::Index(idx) => return host_trap_set_idx(slot, idx.get(), value, ctx),
+            PropertyKey::String(key_js) => {
+                maybe_drain_v8_releases();
+                if let Some(key_id) = resolve_boa_key_id(key_js) {
+                    return host_trap_set_id(slot, key_id, value, ctx);
+                }
+            }
+            PropertyKey::Symbol(_) => {}
         }
     }
     let v8val = boa_to_v8(value, ctx);
@@ -5159,6 +5592,75 @@ extern "C" {
     fn __ks_bridge_tramp_shims() -> JsValue;
     fn __ks_bridge_proxy_traps() -> JsValue;
     fn __ks_bridge_maps() -> JsValue;
+    fn __ks_v8_mirror_set(slot: u32, v: &JsValue);
+    fn __ks_v8_mirror_del(slot: u32);
+    fn __ks_v8_key_set(id: u32, key: &JsValue);
+    fn __ks_host_ret_tag() -> u32;
+    fn __ks_host_ret_handle() -> f64;
+    fn __ks_host_take_val() -> JsValue;
+    fn __ks_host_clear_val();
+
+    #[wasm_bindgen(catch)]
+    fn __ks_v8_get_id(slot: u32, key_id: u32) -> Result<f64, JsValue>;
+
+    #[wasm_bindgen(catch)]
+    fn __ks_v8_get_idx(slot: u32, idx: u32) -> Result<f64, JsValue>;
+
+    #[wasm_bindgen(catch)]
+    fn __ks_v8_set_idx(slot: u32, idx: u32, tag: u32, num: f64) -> Result<bool, JsValue>;
+
+    #[wasm_bindgen(catch)]
+    fn __ks_v8_set_id(slot: u32, key_id: u32, tag: u32, num: f64) -> Result<bool, JsValue>;
+
+    #[wasm_bindgen(catch)]
+    fn __ks_v8_set_idx_val(slot: u32, idx: u32, val: &JsValue) -> Result<bool, JsValue>;
+
+    #[wasm_bindgen(catch)]
+    fn __ks_v8_set_id_val(slot: u32, key_id: u32, val: &JsValue) -> Result<bool, JsValue>;
+
+    #[wasm_bindgen(catch)]
+    fn __ks_v8_call0(
+        fn_slot: u32,
+        tags: u32,
+        this_num: f64,
+        this_v8: &JsValue,
+    ) -> Result<f64, JsValue>;
+
+    #[wasm_bindgen(catch)]
+    fn __ks_v8_call1(
+        fn_slot: u32,
+        tags: u32,
+        this_num: f64,
+        this_v8: &JsValue,
+        a0_num: f64,
+        a0_v8: &JsValue,
+    ) -> Result<f64, JsValue>;
+
+    #[wasm_bindgen(catch)]
+    fn __ks_v8_call2(
+        fn_slot: u32,
+        tags: u32,
+        this_num: f64,
+        this_v8: &JsValue,
+        a0_num: f64,
+        a0_v8: &JsValue,
+        a1_num: f64,
+        a1_v8: &JsValue,
+    ) -> Result<f64, JsValue>;
+
+    #[wasm_bindgen(catch)]
+    fn __ks_v8_call3(
+        fn_slot: u32,
+        tags: u32,
+        this_num: f64,
+        this_v8: &JsValue,
+        a0_num: f64,
+        a0_v8: &JsValue,
+        a1_num: f64,
+        a1_v8: &JsValue,
+        a2_num: f64,
+        a2_v8: &JsValue,
+    ) -> Result<f64, JsValue>;
 
     #[wasm_bindgen(catch)]
     fn __ks_v8_own_keys_str(obj: &JsValue) -> Result<JsValue, JsValue>;

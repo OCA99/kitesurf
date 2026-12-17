@@ -469,10 +469,212 @@ const __ksHasOwn = Object.prototype.hasOwnProperty;
 const __ksFromCharCode = String.fromCharCode;
 const __ksNul = __ksBridgeApply(__ksFromCharCode, undefined, [0]);
 const __ksMark = __ksBridgeApply(__ksFromCharCode, undefined, [1]);
+const __ksReflectGet = Reflect.get;
+const __ksReflectSet = Reflect.set;
+const __ksReflectDefine = Reflect.defineProperty;
+const __ksFnCall = Function.prototype.call;
+const __ksFnBind = Function.prototype.bind;
+const __ksDirectCall = __ksBridgeApply(__ksFnBind, __ksFnCall, [__ksFnCall]);
+const __ksWmGetFn = __ksBridgeApply(__ksFnBind, __ksFnCall, [__ksWmGet]);
 const __ksTargetHandles = new WeakMap();
 const __ksOurV8 = new WeakMap();
+const __ksV8BoaCache = new WeakMap();
+const __ksV8FnHandles = new WeakMap();
 function __ks_bridge_maps() {
-  return [__ksTargetHandles, __ksOurV8];
+  return [__ksTargetHandles, __ksOurV8, __ksV8BoaCache, __ksV8FnHandles];
+}
+const __ksV8Mirror = [];
+const __ksMirrorDesc = { value: undefined, writable: true, enumerable: true, configurable: true };
+function __ks_v8_mirror_set(slot, v) {
+  __ksMirrorDesc.value = v;
+  __ksReflectDefine(__ksV8Mirror, slot, __ksMirrorDesc);
+}
+function __ks_v8_mirror_del(slot) {
+  __ks_v8_mirror_set(slot, undefined);
+}
+function __ks_v8_mirror_clear() {
+  __ksV8Mirror.length = 0;
+}
+const __ksBoaKeys = [undefined];
+const __ksBoaKeyDesc = { value: undefined, writable: true, enumerable: true, configurable: true };
+function __ks_v8_key_set(id, key) {
+  __ksBoaKeyDesc.value = key;
+  __ksReflectDefine(__ksBoaKeys, id, __ksBoaKeyDesc);
+}
+let __ksHostTag = 0;
+let __ksHostHandle = 0;
+let __ksHostVal = undefined;
+const __ksNaN = 0 / 0;
+function __ks_host_ret_tag() {
+  return __ksHostTag;
+}
+function __ks_host_ret_handle() {
+  return __ksHostHandle;
+}
+function __ks_host_take_val() {
+  const v = __ksHostVal;
+  __ksHostVal = undefined;
+  return v;
+}
+function __ks_host_clear_val() {
+  __ksHostVal = undefined;
+}
+function __ksPackHostRet(v) {
+  __ksHostTag = 0;
+  __ksHostHandle = 0;
+  __ksHostVal = undefined;
+  if (v === undefined) return __ksNaN;
+  if (v === null) {
+    __ksHostTag = 1;
+    return __ksNaN;
+  }
+  const t = typeof v;
+  if (t === "boolean") {
+    __ksHostTag = v ? 3 : 2;
+    return __ksNaN;
+  }
+  if (t === "number") {
+    __ksHostTag = 4;
+    return __ksNaN;
+  }
+  if (t === "object") {
+    const weak = __ksWmGetFn(__ksV8BoaCache, v);
+    if (weak !== undefined) {
+      __ksHostTag = 10;
+      __ksHostHandle = weak;
+      __ksHostVal = v;
+      return __ksNaN;
+    }
+    const our = __ksWmGetFn(__ksOurV8, v);
+    if (our !== undefined) {
+      __ksHostTag = 11;
+      __ksHostHandle = our;
+      return __ksNaN;
+    }
+    __ksHostTag = 7;
+    __ksHostVal = v;
+    return __ksNaN;
+  }
+  if (t === "function") {
+    const fn = __ksWmGetFn(__ksV8FnHandles, v);
+    if (fn !== undefined) {
+      __ksHostTag = 12;
+      __ksHostHandle = fn;
+      __ksHostVal = v;
+      return __ksNaN;
+    }
+    const our = __ksWmGetFn(__ksOurV8, v);
+    if (our !== undefined) {
+      __ksHostTag = 11;
+      __ksHostHandle = our;
+      return __ksNaN;
+    }
+    __ksHostTag = 6;
+    __ksHostVal = v;
+    return __ksNaN;
+  }
+  if (t === "string") {
+    __ksHostTag = 5;
+    __ksHostVal = v;
+    return __ksNaN;
+  }
+  if (t === "symbol") {
+    __ksHostTag = 8;
+    __ksHostVal = v;
+    return __ksNaN;
+  }
+  __ksHostTag = 9;
+  __ksHostVal = v;
+  return __ksNaN;
+}
+function __ksHostRet(v) {
+  __ksHostVal = undefined;
+  if (typeof v === "number" && v === v) return v;
+  return __ksPackHostRet(v);
+}
+function __ks_v8_get_id(slot, keyId) {
+  return __ksHostRet(__ksReflectGet(__ksV8Mirror[slot], __ksBoaKeys[keyId]));
+}
+function __ks_v8_get_idx(slot, idx) {
+  return __ksHostRet(__ksReflectGet(__ksV8Mirror[slot], idx));
+}
+function __ksSetVal(tag, num) {
+  switch (tag) {
+    case 0:
+      return undefined;
+    case 1:
+      return null;
+    case 2:
+      return false;
+    case 3:
+      return true;
+    case 4:
+      return num;
+    case 13:
+      return __ksV8Mirror[num];
+    default:
+      return undefined;
+  }
+}
+function __ks_v8_set_idx(slot, idx, tag, num) {
+  __ksHostVal = undefined;
+  return __ksReflectSet(__ksV8Mirror[slot], idx, __ksSetVal(tag, num));
+}
+function __ks_v8_set_id(slot, keyId, tag, num) {
+  __ksHostVal = undefined;
+  return __ksReflectSet(__ksV8Mirror[slot], __ksBoaKeys[keyId], __ksSetVal(tag, num));
+}
+function __ks_v8_set_idx_val(slot, idx, val) {
+  __ksHostVal = undefined;
+  return __ksReflectSet(__ksV8Mirror[slot], idx, val);
+}
+function __ks_v8_set_id_val(slot, keyId, val) {
+  __ksHostVal = undefined;
+  return __ksReflectSet(__ksV8Mirror[slot], __ksBoaKeys[keyId], val);
+}
+function __ksCallVal(tag, num, v8) {
+  switch (tag) {
+    case 0:
+      return undefined;
+    case 1:
+      return null;
+    case 2:
+      return false;
+    case 3:
+      return true;
+    case 4:
+      return num;
+    case 13:
+      return __ksV8Mirror[num];
+    default:
+      return v8;
+  }
+}
+function __ks_v8_call0(fnSlot, tags, thisNum, thisV8) {
+  const fn = __ksV8Mirror[fnSlot];
+  const thisArg = __ksCallVal(tags & 15, thisNum, thisV8);
+  return __ksHostRet(__ksDirectCall(fn, thisArg));
+}
+function __ks_v8_call1(fnSlot, tags, thisNum, thisV8, a0Num, a0V8) {
+  const fn = __ksV8Mirror[fnSlot];
+  const thisArg = __ksCallVal(tags & 15, thisNum, thisV8);
+  const arg0 = __ksCallVal((tags >> 4) & 15, a0Num, a0V8);
+  return __ksHostRet(__ksDirectCall(fn, thisArg, arg0));
+}
+function __ks_v8_call2(fnSlot, tags, thisNum, thisV8, a0Num, a0V8, a1Num, a1V8) {
+  const fn = __ksV8Mirror[fnSlot];
+  const thisArg = __ksCallVal(tags & 15, thisNum, thisV8);
+  const arg0 = __ksCallVal((tags >> 4) & 15, a0Num, a0V8);
+  const arg1 = __ksCallVal((tags >> 8) & 15, a1Num, a1V8);
+  return __ksHostRet(__ksDirectCall(fn, thisArg, arg0, arg1));
+}
+function __ks_v8_call3(fnSlot, tags, thisNum, thisV8, a0Num, a0V8, a1Num, a1V8, a2Num, a2V8) {
+  const fn = __ksV8Mirror[fnSlot];
+  const thisArg = __ksCallVal(tags & 15, thisNum, thisV8);
+  const arg0 = __ksCallVal((tags >> 4) & 15, a0Num, a0V8);
+  const arg1 = __ksCallVal((tags >> 8) & 15, a1Num, a1V8);
+  const arg2 = __ksCallVal((tags >> 12) & 15, a2Num, a2V8);
+  return __ksHostRet(__ksDirectCall(fn, thisArg, arg0, arg1, arg2));
 }
 const __ksKeyIds = new Map();
 let __ksKeyNext = 1;
