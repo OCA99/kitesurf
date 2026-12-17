@@ -6,7 +6,8 @@
 
 import { existsSync, readFileSync } from "node:fs";
 
-/** @typedef {{file: string, only: string[] | null}} AllowEntry */
+/** @typedef {{file: string, only: string[] | null}} AllowEntry
+ * @typedef {{expected?: string, allowFailureContaining?: string}} Expectation */
 
 /** @param {string} path @returns {AllowEntry[]} */
 export function loadAllowList(path) {
@@ -17,7 +18,8 @@ export function loadAllowList(path) {
   );
 }
 
-/** @param {string} path @returns {Record<string, {expected?: string}>} */
+/** @param {string} path
+ * @returns {Record<string, Expectation>} */
 export function loadExpectations(path) {
   return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
 }
@@ -37,8 +39,9 @@ function resultStatus(status) {
 
 // Ids are `<file>::<describe titles and test title, joined by " › ">`, the
 // same path --grep matches, so a pin's id can select or skip that test.
-/** @param {{suites?: object[]}} report Playwright JSON reporter output @returns {Record<string, string>} */
-export function reportResults(report) {
+/** @param {{suites?: object[]}} report Playwright JSON reporter output
+ * @param {Record<string, Expectation>} expectations @returns {Record<string, string>} */
+export function reportResults(report, expectations = {}) {
   const output = {};
   const walk = (suite, titles) => {
     for (const child of suite.suites ?? [])
@@ -47,9 +50,16 @@ export function reportResults(report) {
       const file = spec.file.replace(/\\/g, "/");
       for (const run of spec.tests ?? []) {
         const last = run.results?.[run.results.length - 1];
-        output[`${file}::${[...titles, spec.title].join(" › ")}`] = last
-          ? resultStatus(last.status)
-          : "SKIP";
+        const id = `${file}::${[...titles, spec.title].join(" › ")}`;
+        const allowed = expectations[id]?.allowFailureContaining;
+        const status = last ? resultStatus(last.status) : "SKIP";
+        output[id] =
+          allowed &&
+          last?.status === "failed" &&
+          last.errors?.length === 1 &&
+          last.errors[0].message?.includes(allowed)
+            ? "KNOWN_FAILURE"
+            : status;
       }
     }
   };
@@ -57,11 +67,13 @@ export function reportResults(report) {
   return output;
 }
 
-/** @param {Record<string, string>} results @param {Record<string, {expected?: string}>} expectations @returns {{id: string, expected: string, actual: string}[]} */
+/** @param {Record<string, string>} results @param {Record<string, Expectation>} expectations
+ * @returns {{id: string, expected: string, actual: string}[]} */
 export function deviations(results, expectations) {
   const output = [];
   for (const [id, actual] of Object.entries(results)) {
     const expected = expectations[id]?.expected ?? "PASS";
+    if (actual === "KNOWN_FAILURE" && expectations[id]?.allowFailureContaining) continue;
     if (actual !== expected) output.push({ id, expected, actual });
   }
   return output;

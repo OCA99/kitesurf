@@ -28,6 +28,28 @@ test("a missing entry expects PASS", () => {
   ]);
 });
 
+test("a timeout race permits only the pinned alternative error", () => {
+  const id = "a.spec.ts::race";
+  const pins = { [id]: { expected: "PASS", allowFailureContaining: "iteration limit" } };
+  const run = (status, ...messages) => {
+    const errors = messages.map((message) => ({ message }));
+    const spec = { file: "a.spec.ts", title: "race", tests: [{ results: [{ status, errors }] }] };
+    return reportResults({ suites: [{ specs: [spec] }] }, pins);
+  };
+  const known = run("failed", "Received: iteration limit");
+  assert.equal(known[id], "KNOWN_FAILURE");
+  assert.deepEqual(deviations(known, pins), []);
+  assert.deepEqual(deviations(run("passed"), pins), []);
+  assert.equal(deviations(known, {}).length, 1);
+  for (const result of [
+    run("failed", "unrelated"),
+    run("failed", "iteration limit", "cleanup failed"),
+    run("timedOut", "iteration limit"),
+    run("skipped"),
+  ])
+    assert.equal(deviations(result, pins).length, 1);
+});
+
 test("coverage identifies empty specs and vanished pins", () => {
   assert.deepEqual(coverageGaps(results, specs, expectations), {
     emptyFiles: ["c.spec.ts"],

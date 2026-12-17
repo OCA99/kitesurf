@@ -142,7 +142,7 @@ function runPlaywright(wsEndpoint, specFiles, grep, tag) {
 }
 
 function collectResults(jsonPath) {
-  return reportResults(JSON.parse(readFileSync(jsonPath, "utf8")));
+  return reportResults(JSON.parse(readFileSync(jsonPath, "utf8")), loadExpectations());
 }
 
 function deviations(results) {
