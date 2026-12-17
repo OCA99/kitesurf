@@ -12,6 +12,7 @@ if (process.env.KITESURF_TEST_GIT) {
   const root = join(process.env.TEST_SRCDIR, process.env.KITESURF_TEST_GIT);
   const bin = join(root, "libexec/git-core");
   accessSync(join(bin, "git"), constants.X_OK);
+  if (process.platform === "linux") process.env.LD_LIBRARY_PATH = join(root, "lib");
   process.env.GIT_EXEC_PATH = bin;
   process.env.GIT_TEMPLATE_DIR = join(root, "share/git-core/templates");
   process.env.GIT_CONFIG_NOSYSTEM = "1";

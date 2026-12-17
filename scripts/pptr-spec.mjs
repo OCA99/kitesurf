@@ -17,10 +17,13 @@ import {
 import { resolve } from "node:path";
 import { checkoutBase, checkoutProblem, copyWritable, overlay } from "./pptr-checkout.mjs";
 
+import { unpackWorkspace } from "./browser-workspace.mjs";
+
 const ROOT = resolve(import.meta.dirname, "..");
-const USAGE = `usage: node scripts/pptr-spec.mjs --spec <file> --test-project <dir> --dist <engine dist>
+const USAGE = `usage: node scripts/pptr-spec.mjs --spec <file> [--test-project <dir>] --dist <engine dist>
        --out-dir <dir> [--pptr-base <directory>] [--max-wall-ms <ms>] [--keep-deviations]
---test-project is pptr-build's output. --pptr-base defaults to KITESURF_PPTR_BASE or .puppeteer,
+Bazel supplies a workspace instead of --test-project and --pptr-base. Outside Bazel, --test-project
+is pptr-build's output. --pptr-base defaults to KITESURF_PPTR_BASE or .puppeteer,
 and must be the checkout pptr-build used. It exits 2 when the spec deviates from its expectations
 after the retry; --keep-deviations writes the results and exits 0 instead, as rebaselining needs.`;
 
@@ -38,9 +41,12 @@ function parseArgs(argv) {
     else if (arg === "--keep-deviations") options.keepDeviations = true;
     else fail(`unknown option ${arg}\n${USAGE}`);
   }
-  options.base = checkoutBase(argv);
-  if (!options.spec || !options.testProject || !options.dist || !options.outDir)
-    fail(`--spec, --test-project, --dist, and --out-dir are required\n${USAGE}`);
+  if (!options.spec || !options.dist || !options.outDir)
+    fail(`--spec, --dist, and --out-dir are required\n${USAGE}`);
+  options.workspace = unpackWorkspace();
+  if (!options.workspace && !options.testProject)
+    fail(`--test-project is required outside Bazel\n${USAGE}`);
+  options.base = options.workspace ?? checkoutBase(argv);
   return options;
 }
 
@@ -65,7 +71,7 @@ function main(options) {
   const problem = checkoutProblem(options.base);
   if (problem) fail(problem);
   mkdirSync(options.outDir, { recursive: true });
-  const puppeteerDir = checkout(options);
+  const puppeteerDir = options.workspace ?? checkout(options);
   const log = resolve(options.outDir, "pptr-run.log");
   const results = resolve(options.outDir, "results.json");
   const fd = openSync(log, "w");
@@ -96,7 +102,7 @@ function main(options) {
     },
   );
   closeSync(fd);
-  rmSync(puppeteerDir, { recursive: true, force: true });
+  if (!options.workspace) rmSync(puppeteerDir, { recursive: true, force: true });
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
   if (result.error?.code === "ETIMEDOUT" || result.signal)
     fail(`pptr-run killed after ${seconds}s (${result.signal ?? result.error.code})`, log);

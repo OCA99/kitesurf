@@ -9,6 +9,8 @@ import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, writeFileSy
 import os from "node:os";
 import { join, resolve } from "node:path";
 
+import { unpackWorkspace } from "./browser-workspace.mjs";
+
 const ROOT = resolve(import.meta.dirname, "..");
 const USAGE = `usage: node scripts/pw-html-report.mjs --runs <dir> --out <dir> [--pw-base <directory>]
 --runs holds one directory per spec action, each with test-results/blob/*.zip, as tests/pw writes them.
@@ -29,7 +31,10 @@ function parseArgs(argv) {
     else if (arg === "--pw-base") options.base = resolve(next());
     else fail(`unknown option ${arg}\n${USAGE}`);
   }
-  options.base ??= resolve(process.env.KITESURF_PW_BASE ?? resolve(ROOT, ".playwright"));
+  options.base =
+    options.base ??
+    unpackWorkspace() ??
+    resolve(process.env.KITESURF_PW_BASE ?? resolve(ROOT, ".playwright"));
   if (!options.runs || !options.out) fail(`--runs and --out are required\n${USAGE}`);
   return options;
 }
@@ -55,7 +60,7 @@ function main(options) {
   const count = collectBlobs(options.runs, directory);
   if (count === 0) fail(`no blob reports under ${options.runs}`);
   // Each spec ran in its own copy of the checkout, so the blobs disagree on rootDir. The base's
-  // tests/page holds the same specs, unpatched, which also gives the report its code snippets.
+  // tests/page holds the same specs, which also gives the report its code snippets.
   const config = join(directory, "merge.config.mjs");
   const testDir = resolve(options.base, "tests/page");
   writeFileSync(config, `export default { testDir: ${JSON.stringify(testDir)} };\n`);

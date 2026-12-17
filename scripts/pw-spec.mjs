@@ -20,6 +20,8 @@ import {
 import os from "node:os";
 import { dirname, join, resolve } from "node:path";
 
+import { unpackWorkspace } from "./browser-workspace.mjs";
+
 const ROOT = resolve(import.meta.dirname, "..");
 const PATCH_DIR = resolve(ROOT, "scripts/patches/playwright");
 const USAGE = `usage: node scripts/pw-spec.mjs --spec <file> --dist <engine dist> --out-dir <dir>
@@ -41,7 +43,11 @@ function parseArgs(argv) {
     else if (arg === "--keep-deviations") options.keepDeviations = true;
     else fail(`unknown option ${arg}\n${USAGE}`);
   }
-  options.base ??= resolve(process.env.KITESURF_PW_BASE ?? resolve(ROOT, ".playwright"));
+  options.workspace = options.base ? undefined : unpackWorkspace();
+  options.base =
+    options.workspace ??
+    options.base ??
+    resolve(process.env.KITESURF_PW_BASE ?? resolve(ROOT, ".playwright"));
   if (!options.spec || !options.dist || !options.outDir)
     fail(`--spec, --dist, and --out-dir are required\n${USAGE}`);
   return options;
@@ -94,7 +100,7 @@ function overlay(base) {
 function main(options) {
   checkTag(options.base);
   mkdirSync(options.outDir, { recursive: true });
-  const playwrightDir = overlay(options.base);
+  const playwrightDir = options.workspace ?? overlay(options.base);
   const log = resolve(options.outDir, "pw-run.log");
   const results = resolve(options.outDir, "results.json");
   const fd = openSync(log, "w");
@@ -125,7 +131,7 @@ function main(options) {
     },
   );
   closeSync(fd);
-  rmSync(playwrightDir, { recursive: true, force: true });
+  if (!options.workspace) rmSync(playwrightDir, { recursive: true, force: true });
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
   if (result.error?.code === "ETIMEDOUT" || result.signal)
     fail(`pw-run killed after ${seconds}s (${result.signal ?? result.error.code})`, log);

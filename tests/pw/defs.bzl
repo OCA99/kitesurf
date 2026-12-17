@@ -2,7 +2,7 @@
 
 load("@aspect_rules_js//js:defs.bzl", "js_run_binary")
 load("//bazel:executors.bzl", "PW")
-load("//bazel:paths.bzl", "bin_relative")
+load("//bazel:paths.bzl", "bin_relative", "exec_path")
 
 def pw_spec(name, spec, exec_properties = PW, **kwargs):
     """Run one allow-listed spec file on a fresh engine, writing <name>/results.json."""
@@ -10,6 +10,8 @@ def pw_spec(name, spec, exec_properties = PW, **kwargs):
         name = name,
         tool = "//scripts:pw_spec",
         srcs = [
+            ":workspace",
+            "//bazel:archive_tar",
             "//packages/engine:assets",
             "//packages/engine:dist",
         ],
@@ -26,8 +28,10 @@ def pw_spec(name, spec, exec_properties = PW, **kwargs):
             "//bazel:keep_deviations_on": ["--keep-deviations"],
             "//conditions:default": [],
         }),
-        # Build actions see host variables only through --action_env.
-        use_default_shell_env = True,
+        env = {
+            "KITESURF_BROWSER_WORKSPACE": exec_path(":workspace"),
+            "KITESURF_ARCHIVE_TAR": exec_path("//bazel:archive_tar"),
+        },
         exec_properties = exec_properties,
         # Each spec boots an engine; run locally all at once, they time out and drop connections.
         # The reservation only affects local scheduling and is not part of the action key.
@@ -43,7 +47,7 @@ def pw_html_report(name, specs, exec_properties = PW, **kwargs):
     js_run_binary(
         name = name,
         tool = "//scripts:pw_html_report",
-        srcs = specs,
+        srcs = specs + [":workspace", "//bazel:archive_tar"],
         out_dirs = [name + "/report"],
         args = [
             "--runs",
@@ -51,7 +55,10 @@ def pw_html_report(name, specs, exec_properties = PW, **kwargs):
             "--out",
             bin_relative(native.package_name() + "/" + name + "/report"),
         ],
-        use_default_shell_env = True,
+        env = {
+            "KITESURF_BROWSER_WORKSPACE": exec_path(":workspace"),
+            "KITESURF_ARCHIVE_TAR": exec_path("//bazel:archive_tar"),
+        },
         exec_properties = exec_properties,
         mnemonic = "PwHtmlReport",
         progress_message = "playwright html report",

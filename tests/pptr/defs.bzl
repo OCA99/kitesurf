@@ -2,36 +2,17 @@
 
 load("@aspect_rules_js//js:defs.bzl", "js_run_binary")
 load("//bazel:executors.bzl", "PPTR")
-load("//bazel:paths.bzl", "bin_relative")
+load("//bazel:paths.bzl", "bin_relative", "exec_path")
 
-def pptr_test_project(name, exec_properties = PPTR, **kwargs):
-    """Patch and build Puppeteer's test project once, for every pptr_spec to copy."""
-    js_run_binary(
-        name = name,
-        tool = "//scripts:pptr_build",
-        out_dirs = [name],
-        args = [
-            "--out-dir",
-            bin_relative(native.package_name() + "/" + name),
-        ],
-        # Build actions see host variables only through --action_env.
-        use_default_shell_env = True,
-        exec_properties = exec_properties,
-        mnemonic = "PptrBuild",
-        progress_message = "puppeteer test project",
-        **kwargs
-    )
-
-def pptr_spec(name, spec, test_project, exec_properties = PPTR, **kwargs):
-    """Run one allow-listed spec file on a fresh engine, writing <name>/results.json.
-
-    test_project names this package's pptr_test_project target.
-    """
+def pptr_spec(name, spec, exec_properties = PPTR, **kwargs):
+    """Each spec needs its own engine and writable workspace, because
+    Puppeteer's test harness may write output next to the sources."""
     js_run_binary(
         name = name,
         tool = "//scripts:pptr_spec",
         srcs = [
-            ":" + test_project,
+            ":workspace",
+            "//bazel:archive_tar",
             "//packages/engine:assets",
             "//packages/engine:dist",
         ],
@@ -40,8 +21,6 @@ def pptr_spec(name, spec, test_project, exec_properties = PPTR, **kwargs):
         args = [
             "--spec",
             spec,
-            "--test-project",
-            bin_relative(native.package_name() + "/" + test_project),
             "--dist",
             bin_relative("packages/engine/dist"),
             "--out-dir",
@@ -50,7 +29,10 @@ def pptr_spec(name, spec, test_project, exec_properties = PPTR, **kwargs):
             "//bazel:keep_deviations_on": ["--keep-deviations"],
             "//conditions:default": [],
         }),
-        use_default_shell_env = True,
+        env = {
+            "KITESURF_BROWSER_WORKSPACE": exec_path(":workspace"),
+            "KITESURF_ARCHIVE_TAR": exec_path("//bazel:archive_tar"),
+        },
         exec_properties = exec_properties,
         # Each spec boots an engine; run locally all at once, they time out and drop connections.
         # The reservation only affects local scheduling and is not part of the action key.
