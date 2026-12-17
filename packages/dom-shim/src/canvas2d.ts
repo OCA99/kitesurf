@@ -1662,7 +1662,7 @@ function buildContextImpl(canvas: CanvasHost) {
     }
   }
 
-  function flushOps(): void {
+  function flushOps(force = false): void {
     if (!isLive()) {
       q = [];
       pendingFullPut = null;
@@ -1672,6 +1672,7 @@ function buildContextImpl(canvas: CanvasHost) {
     sendPendingPut();
     if (q.length === 0) return;
     if (
+      !force &&
       fontHold &&
       q.length < OP_QUEUE_HIGH_WATER * OP_QUEUE_FONT_HOLD_LIMIT_FACTOR &&
       batchHasTextOp(q)
@@ -2652,7 +2653,7 @@ function buildContextImpl(canvas: CanvasHost) {
         const pathOps = opsOf(path, "isPointInPath");
         for (let i = 0; i < pathOps.length; i++) enqueue(pathOps[i]);
       }
-      flushOps();
+      flushOps(true);
       try {
         return !!dom.canvasIsPointInPath(canvas._id, nx, ny, fillRule(rule) === "evenodd");
       } catch {
@@ -2678,7 +2679,7 @@ function buildContextImpl(canvas: CanvasHost) {
         const pathOps = opsOf(path, "isPointInStroke");
         for (let i = 0; i < pathOps.length; i++) enqueue(pathOps[i]);
       }
-      flushOps();
+      flushOps(true);
       try {
         // The engine hook is optional until the wasm build exports it.
         const stroke: unknown = Reflect.get(dom, "canvasIsPointInStroke");
@@ -3116,7 +3117,7 @@ function buildContextImpl(canvas: CanvasHost) {
         }
         ensureSize();
         if (q.length > 0) {
-          flushOps();
+          flushOps(true);
         }
         const byteLength = srcW * srcH * 4;
         if (data.length === byteLength) {
@@ -3134,7 +3135,7 @@ function buildContextImpl(canvas: CanvasHost) {
         return;
       }
       ensureSize();
-      flushOps();
+      flushOps(true);
       try {
         const bytes = new Uint8Array(data.buffer, data.byteOffset, srcW * srcH * 4);
         dom.canvasPutImageData(canvas._id, x0, y0, srcW, srcH, bytes);
@@ -3175,7 +3176,7 @@ function buildContextImpl(canvas: CanvasHost) {
       const float16 =
         imageDataPixelFormat(rest[0]) === "rgba-float16" ? makeFloat16ImageData(w, h) : null;
       if (!isLive()) return float16 ?? makeImageData(w, h);
-      flushOps();
+      flushOps(true);
       try {
         if (!dom.canvasIsOriginClean(canvas._id)) {
           throw domExc("The canvas has been tainted by cross-origin data.", "SecurityError");
@@ -3206,7 +3207,7 @@ function buildContextImpl(canvas: CanvasHost) {
     },
 
     __ksFlushForRead() {
-      flushOps();
+      flushOps(true);
     },
 
     __ksConnectedPush() {

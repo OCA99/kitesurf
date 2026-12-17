@@ -224,6 +224,7 @@ import solidRedPng from "../assets/solid-red.png";
 import spriteIconsHtml from "../assets/sprite-icons.html";
 import stickyBodyOverflowHtml from "../assets/sticky-body-overflow.html";
 import stickyRootOverflowHtml from "../assets/sticky-root-overflow.html";
+import svgAuthorWebfontHtml from "../assets/svg-author-webfont.html";
 import svgCssAttrsHtml from "../assets/svg-css-attrs.html";
 import svgOverflowClipHtml from "../assets/svg-overflow-clip.html";
 import svgSizingHtml from "../assets/svg-sizing.html";
@@ -274,6 +275,7 @@ export const STATIC_FIXTURES: Record<string, string | ArrayBuffer> = {
   "sticky-root-overflow.html": stickyRootOverflowHtml,
   "sticky-body-overflow.html": stickyBodyOverflowHtml,
   "svg-sizing.html": svgSizingHtml,
+  "svg-author-webfont.html": svgAuthorWebfontHtml,
   "svg-css-attrs.html": svgCssAttrsHtml,
   "cross-origin-font.html": crossOriginFontHtml,
   "reload-loop.html": reloadLoopHtml,

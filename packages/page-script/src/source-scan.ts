@@ -602,6 +602,9 @@ function scanOutlineConsumers(
     const block = html.slice(pos, end);
     if (!/<text[\t\n\f\r />]/i.test(block)) continue;
     hasSvgText = true;
+    if (/\bfont-family\s*[=:]|\bfont\s*:|<style(?=[\t\n\f\r />])/i.test(block)) {
+      return { outline: true, outlineNonLatin: true };
+    }
     if (!docHasNonLatin) return { outline: true, outlineNonLatin: false };
     if (block.includes("&") && hasUncommonNamedRef(block)) {
       return { outline: true, outlineNonLatin: true };

@@ -8,6 +8,7 @@
 
 import { WorkerEntrypoint, RpcTarget, abortIsolate } from "cloudflare:workers";
 import { pdfScenePages } from "./pdf-stream.ts";
+import { resolveInitialLayoutAtDcl } from "./initial-layout.ts";
 import { createFrameBitmapDeliveryGate } from "./frame-bitmap-gate.ts";
 import type {
   ArgSpec,
@@ -5077,16 +5078,13 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         return false;
       }
     };
-    if (!hasPendingCriticalResources()) {
-      // Flush queued parser/DCL subresource microtasks so FetchSlots opens outbound
-      // image sockets before initialLayout blocks the isolate on synchronous layout.
-      if (blockingInflightCount() > 0) {
-        await drainSettleMicrotasks();
-      }
-      if (!hasPendingCriticalResources()) {
-        resolveInitialLayoutOnce();
-      }
-    }
+    const initialLayoutWait = resolveInitialLayoutAtDcl({
+      hasPendingCriticalResources,
+      blockingInflightCount,
+      drainSettleMicrotasks,
+      resolveInitialLayoutOnce,
+    });
+    if (initialLayoutWait) await initialLayoutWait;
 
     // Stop buffering before loadCompletion so async scripts and load handlers stream live.
     bufferingSameDocumentNavigations = false;

@@ -132,6 +132,17 @@ describe("scanLinkPrefetches", () => {
       preloadScripts: ["https://example.com/ok.js"],
     });
   });
+
+  it("only ends a raw script block on a complete closing tag name", () => {
+    const markup =
+      `<script type="application/json">{"example":"</scriptx><link rel=stylesheet href=/ghost.css>"}</script>` +
+      `<link rel=stylesheet href=/real.css>`;
+    for (const html of [markup, markup + " ".repeat(4 * 1024 * 1024)]) {
+      expect(scanLinkPrefetches(html, "https://example.com/").stylesheets).toEqual([
+        { url: "https://example.com/real.css", corsMode: "no-cors" },
+      ]);
+    }
+  });
 });
 
 describe("startStylesheetPrefetch", () => {

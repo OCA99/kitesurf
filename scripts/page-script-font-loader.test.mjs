@@ -679,7 +679,10 @@ test("Latin-only SVG text via ensureFontsRegistered fetches full core faces and 
   await done;
 
   assert.equal(page.calls[0][0], "register_ua_fonts");
-  assert.deepEqual(page.lazyTransitions, [[true, 1]]);
+  assert.deepEqual(page.lazyTransitions, [
+    [true, 1],
+    [false, 2],
+  ]);
 });
 
 test("non-Latin SVG text via ensureFontsRegistered keeps full mode for both core and non-Latin faces", async () => {
@@ -729,7 +732,7 @@ test("dynamic non-Latin script write on a Latin-only SVG page upgrades outlines 
   page.arriveFull("sansItalic");
   await done;
   assert.equal(page.loader.fontLoaderMode(), "lazy");
-  assert.deepEqual(page.lazyTransitions, [[true, 1]]);
+  assert.deepEqual(page.lazyTransitions, []);
 
   const dom = {
     writes: 0,
@@ -757,7 +760,7 @@ test("dynamic non-Latin script write on a Latin-only SVG page upgrades outlines 
 
   await page.loader.upgradePendingPromise();
   assert.equal(page.loader.fontLoaderMode(), "full");
-  assert.equal(page.finishUpgradeCalls(), 1);
+  assert.equal(page.finishUpgradeCalls(), 0);
   await drainFetchCallbacks();
   assert.equal(
     page.requested.includes(ASSET_ORIGIN + FACES.cjk.url),
@@ -890,10 +893,12 @@ test("deferred prefetch only runs in pixelFree mode where upgradeToFullFonts is 
 test("a failed script-write upgrade does not refetch per subsequent non-Latin text write", async () => {
   const cjkPath = `/fonts/${FACES.cjk.fallback}`;
   const page = loadFontLoader({}, { lazy: true, pendingLazy: [cjkPath] });
-  const done = page.loader.ensureFontsRegistered(scan("<svg><text>Hello</text></svg>"));
+  const done = page.loader.ensureFontsRegistered(scan("<p>漢字</p><svg><text>Hello</text></svg>"));
   page.arriveFull("sans");
   page.arriveFull("sansItalic");
+  page.arrive("cjk");
   await done;
+  await page.loader.cjkPendingPromise();
   assert.equal(page.loader.fontLoaderMode(), "lazy");
   page.failFull("cjk");
 
@@ -1011,11 +1016,10 @@ test("symbol-only SVG text keeps CJK on shaping-only while registering symbols i
   await Promise.all([...page.loader.symbolPendingPromises(), page.loader.cjkPendingPromise()]);
 
   assert.equal(page.calls[0][0], "register_ua_fonts");
-  // UA faces flip core to Lazy, symbol registration temporarily toggles Full and restores Lazy.
+  // CJK shaping registration toggles Lazy only for its synchronous register, then restores Full.
   assert.deepEqual(page.lazyTransitions, [
-    [true, 1],
-    [false, 1],
     [true, 2],
+    [false, 3],
   ]);
 
   // Dynamic non-Latin write inside SVG promotes remaining lazy CJK face to full outlines.
@@ -1059,11 +1063,7 @@ test("CJK-only SVG text loads full CJK while keeping unrelated script faces shap
   page.arriveFull("cjk");
   await done;
   await page.loader.cjkPendingPromise();
-  assert.deepEqual(page.lazyTransitions, [
-    [true, 1],
-    [false, 1],
-    [true, 2],
-  ]);
+  assert.deepEqual(page.lazyTransitions, []);
 });
 
 test("box drawing in <svg><text> fails safe to full mode so CJK keeps outlines", () => {
@@ -1071,6 +1071,37 @@ test("box drawing in <svg><text> fails safe to full mode so CJK keeps outlines",
   page.loader.ensureFontsRegistered(scan("<p>漢字</p><svg><text>\u2501</text></svg>"));
   assert.equal(page.loader.fontLoaderMode(), "full");
   assert.equal(page.requested.includes(ASSET_ORIGIN + FACES.cjk.fallback), true);
+});
+
+test("explicit font-family on SVG text selects full mode instead of scoped lazy outlines", () => {
+  const page = loadFontLoader({}, { lazy: true });
+  page.loader.ensureFontsRegistered(
+    scan(
+      '<p>漢字</p><svg width="100" height="50"><text y="35" font-size="32" font-family="Noto Sans CJK SC">✓</text></svg>',
+    ),
+  );
+  assert.equal(page.loader.fontLoaderMode(), "full");
+  assert.equal(page.requested.includes(ASSET_ORIGIN + FACES.cjk.fallback), true);
+  assert.equal(page.requested.includes(ASSET_ORIGIN + FACES.cjk.url), false);
+  assert.equal(page.requested.includes(ASSET_ORIGIN + FACES.symbols.fallback), true);
+  assert.equal(page.requested.includes(ASSET_ORIGIN + FACES.symbols.url), false);
+  assert.deepEqual(page.lazyTransitions, []);
+});
+
+test("SVG outline pages keep core Full for author webfonts while recording lazy UA faces", async () => {
+  const page = loadFontLoader({}, { lazy: true });
+  const done = page.loader.ensureFontsRegistered(scan("<p>漢字</p><svg><text>Hello</text></svg>"));
+  page.arriveFull("sans");
+  page.arriveFull("sansItalic");
+  page.arrive("cjk");
+  await done;
+  await page.loader.cjkPendingPromise();
+  assert.equal(page.loader.fontLoaderMode(), "lazy");
+  // Core only enters Lazy around the synchronous shaping registration, then restores Full.
+  assert.deepEqual(page.lazyTransitions, [
+    [true, 1],
+    [false, 2],
+  ]);
 });
 
 test("scoped SVG outlines force region, script, and split symbol faces individually", async () => {

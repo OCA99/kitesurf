@@ -135,4 +135,24 @@ describe("scanSourceFonts outline scoping", () => {
     expect(truncated.outline).toBe(false);
     expect(truncated.outlineNonLatin).toBe(false);
   });
+
+  it("falls back to full outlines when static SVG text names a font explicitly", () => {
+    const explicit = scanSourceFonts(
+      '<p>漢字</p><svg width="100" height="50"><text y="35" font-size="32" font-family="Noto Sans CJK SC">✓</text></svg>',
+    );
+    expect(explicit.outline).toBe(true);
+    expect(explicit.outlineNonLatin).toBe(true);
+    expect(explicit.outlineGroups).toBeUndefined();
+
+    const styled = scanSourceFonts(
+      "<p>漢字</p><svg><style>text { font: 12px sans-serif; }</style><text>✓</text></svg>",
+    );
+    expect(styled.outline).toBe(true);
+    expect(styled.outlineNonLatin).toBe(true);
+    expect(styled.outlineGroups).toBeUndefined();
+
+    // Negative control: font-size does not name a font, so the scoped groups still apply.
+    const sizeOnly = scanSourceFonts('<p>漢字</p><svg><text font-size="32">✓</text></svg>');
+    expect(sizeOnly.outlineGroups).toBeDefined();
+  });
 });

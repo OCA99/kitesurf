@@ -170,10 +170,15 @@ const RAW_BLOCK_CLOSE: ReadonlyArray<readonly [string, RegExp | null]> = [
 function skipRawBlock(html: string, from: number, limit: number, closeRe: RegExp | null): number {
   if (!closeRe) return limit;
   closeRe.lastIndex = from;
-  const end = closeRe.exec(html);
-  if (!end || end.index >= limit) return limit;
-  const gt = html.indexOf(">", end.index + end[0].length);
-  return gt < 0 || gt >= limit ? limit : gt + 1;
+  for (let end = closeRe.exec(html); end !== null; end = closeRe.exec(html)) {
+    if (end.index >= limit) return limit;
+    const afterName = end.index + end[0].length;
+    if (afterName >= limit) return limit;
+    if (!isTagBoundary(html.charCodeAt(afterName))) continue;
+    const gt = html.indexOf(">", afterName);
+    return gt < 0 || gt >= limit ? limit : gt + 1;
+  }
+  return limit;
 }
 
 function findTagEnd(html: string, from: number, limit: number): number {

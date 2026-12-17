@@ -128,15 +128,6 @@ function registerUaFaces(faces: Uint8Array[], mono: Uint8Array): boolean {
     mono,
     activeUaFontProfile().name,
   );
-  // Latin-only `<svg><text>` registered full UA faces in Full mode; flip core to Lazy now so
-  // non-Latin faces arriving after `uaFacesRegistered()` stay on `.shaping.otf`, unless an
-  // upgrade already promoted the session to Full while UA faces were in flight.
-  if (latinOutlinesFull && fontMode === "lazy") {
-    try {
-      setFontShapingLazy(true);
-      coreFlippedToLazy = true;
-    } catch {}
-  }
   return ok;
 }
 
@@ -197,13 +188,13 @@ function registerSymbolsIfNeeded(wantSymbols2: boolean): Promise<void> {
       }
       const symbols = ready0.bytes;
       const symbols2 = ready1 ? ready1.bytes : EMPTY_FACE;
-      if (wantSymbols2 && force0 !== force1) {
-        withFullRegistration(force0, () => register_symbol_fonts(symbols, EMPTY_FACE));
-        withFullRegistration(force1, () => register_symbol_fonts(EMPTY_FACE, symbols2));
+      const full0 = force0 || ready0.isFull;
+      const full1 = wantSymbols2 && (force1 || (ready1 !== null && ready1.isFull));
+      if (wantSymbols2 && full0 !== full1) {
+        registerWithSessionMode(full0, !full0, () => register_symbol_fonts(symbols, EMPTY_FACE));
+        registerWithSessionMode(full1, !full1, () => register_symbol_fonts(EMPTY_FACE, symbols2));
       } else {
-        withFullRegistration(force0 || (wantSymbols2 && force1), () =>
-          register_symbol_fonts(symbols, symbols2),
-        );
+        registerWithSessionMode(full0, !full0, () => register_symbol_fonts(symbols, symbols2));
       }
       console.log(
         `[kitesurf-fonts] registered ${wantSymbols2 ? 2 : 1} symbol font(s) (${symbols.byteLength + symbols2.byteLength} bytes)`,
@@ -364,17 +355,30 @@ async function resolveFullFace(fetched: FetchedFace, path: string): Promise<Fetc
   return fetched;
 }
 
-// Registers one face with outlines intact while the session remains in Lazy mode for other faces.
-function withFullRegistration<T>(forceFull: boolean, register: () => T): T {
-  const restoreLazy = forceFull && fontMode === "lazy" && coreFlippedToLazy;
+// Registers a face in the core mode its bytes need, restoring the session mode synchronously so a
+// fetched author webfont never sees Lazy mode and loses its outlines.
+function registerWithSessionMode<T>(full: boolean, shapingOnly: boolean, register: () => T): T {
+  const restoreLazy = full && fontMode === "lazy" && coreFlippedToLazy;
   if (restoreLazy) {
     try {
       setFontShapingLazy(false);
     } catch {}
   }
+  const temporaryLazy = shapingOnly && fontMode === "lazy" && !coreFlippedToLazy;
+  if (temporaryLazy) {
+    try {
+      setFontShapingLazy(true);
+      lazyFacesRecorded = true;
+    } catch {}
+  }
   try {
     return register();
   } finally {
+    if (temporaryLazy) {
+      try {
+        setFontShapingLazy(false);
+      } catch {}
+    }
     if (restoreLazy && fontMode === "lazy" && coreFlippedToLazy) {
       try {
         setFontShapingLazy(true);
@@ -395,7 +399,8 @@ async function registerAfterSettle<T>(
   while (!ready.isFull && (upgradePending !== null || fontLoaderMode() === "full")) {
     ready = await resolveFullFace(ready, path);
   }
-  return withFullRegistration(forceFull, () => register(ready.bytes));
+  const full = forceFull || ready.isFull;
+  return registerWithSessionMode(full, !full, () => register(ready.bytes));
 }
 
 async function loadShapingFace<T>(
@@ -415,9 +420,28 @@ let latinOutlinesFull = false;
 let svgOutlineGroups: SourceOutlineGroups | null = null;
 let latinTextUpgradeTried = false;
 let coreFlippedToLazy = false;
+let lazyFacesRecorded = false;
 
 export function fontLoaderMode(): "full" | "pixelFree" | "lazy" {
   return fontMode ?? "full";
+}
+
+function withCoreLazyCall<T>(run: () => T): T {
+  if (coreFlippedToLazy) return run();
+  let toggled = false;
+  try {
+    setFontShapingLazy(true);
+    toggled = true;
+  } catch {}
+  try {
+    return run();
+  } finally {
+    if (toggled) {
+      try {
+        setFontShapingLazy(false);
+      } catch {}
+    }
+  }
 }
 
 type OutlineGroupQuery =
@@ -501,7 +525,7 @@ export function upgradePendingPromise(): Promise<void> | null {
 export function upgradeToFullFonts(): Promise<void> | null {
   if (fontLoaderMode() !== "lazy") return upgradePending;
   if (upgradePending) return upgradePending;
-  if (!coreFlippedToLazy) {
+  if (!coreFlippedToLazy && !lazyFacesRecorded) {
     fontMode = "full";
     latinOutlinesFull = false;
     svgOutlineGroups = null;
@@ -521,7 +545,9 @@ export function upgradeToFullFonts(): Promise<void> | null {
     const attempted = new Set<string>();
     const nextPending = (): string[] => {
       try {
-        return pendingLazyFontPaths().filter((fontPath) => !attempted.has(fontPath));
+        return withCoreLazyCall(() => pendingLazyFontPaths()).filter(
+          (fontPath) => !attempted.has(fontPath),
+        );
       } catch {
         return [];
       }
@@ -543,7 +569,7 @@ export function upgradeToFullFonts(): Promise<void> | null {
       for (const [fontPath, fontBytes] of fetchedFonts) {
         if (!fontBytes) continue;
         try {
-          if (upgradeFontFace(fontPath, fontBytes)) swappedCount++;
+          if (withCoreLazyCall(() => upgradeFontFace(fontPath, fontBytes))) swappedCount++;
         } catch (e) {
           console.warn(`[kitesurf-fonts] upgrade swap ${fontPath} failed:`, String(e));
         }
@@ -554,7 +580,7 @@ export function upgradeToFullFonts(): Promise<void> | null {
         } catch {}
       }
       try {
-        finished = finishFontUpgrade();
+        finished = withCoreLazyCall(() => finishFontUpgrade());
       } catch {}
       if (finished) break;
       fontPaths = nextPending();
@@ -565,6 +591,7 @@ export function upgradeToFullFonts(): Promise<void> | null {
       latinOutlinesFull = false;
       svgOutlineGroups = null;
       coreFlippedToLazy = false;
+      lazyFacesRecorded = false;
     } else {
       upgradePending = null;
     }
