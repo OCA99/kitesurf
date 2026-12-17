@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 18:31:14 +0000
+Subject: [PATCH] vm/opcode: optimize JumpIfNotEqual, class accessors, DefVar
+ and rest parameters
+
+---
+ src/vm/opcode/control_flow/jump.rs   |  6 +++
+ src/vm/opcode/define/class/mod.rs    | 62 +++++++++++++++++++++++++++-
+ src/vm/opcode/define/mod.rs          | 23 +++++++----
+ src/vm/opcode/define/own_property.rs |  6 ++-
+ src/vm/opcode/rest_parameter/mod.rs  | 33 ++++++++++++---
+ 5 files changed, 114 insertions(+), 16 deletions(-)
+
+diff --git a/src/vm/opcode/control_flow/jump.rs b/src/vm/opcode/control_flow/jump.rs
+index b1d21b5..ed77ab4 100644
+--- a/src/vm/opcode/control_flow/jump.rs
++++ b/src/vm/opcode/control_flow/jump.rs
+@@ -275,6 +275,12 @@ impl JumpIfNotEqual {
+     ) {
+         let lhs = context.vm.get_register(lhs.into());
+         let rhs = context.vm.get_register(rhs.into());
++        if let (Some(lhs), Some(rhs)) = (lhs.as_integer32(), rhs.as_integer32()) {
++            if lhs != rhs {
++                context.vm.frame_mut().pc = u32::from(address);
++            }
++            return;
++        }
+         if lhs != rhs {
+             context.vm.frame_mut().pc = u32::from(address);
+         }
+diff --git a/src/vm/opcode/define/class/mod.rs b/src/vm/opcode/define/class/mod.rs
+index d05c609..3c2b8ae 100644
+--- a/src/vm/opcode/define/class/mod.rs
++++ b/src/vm/opcode/define/class/mod.rs
+@@ -5,7 +5,7 @@ use crate::{
+     builtins::function::{OrdinaryFunction, set_function_name},
+     object::{
+         internal_methods::InternalMethodPropertyContext,
+-        shape::slot::SlotAttributes,
++        shape::{shared_shape::TransitionKey, slot::SlotAttributes},
+     },
+     property::{PropertyDescriptor, PropertyKey},
+     string::JsStr,
+@@ -262,6 +262,60 @@ fn define_class_static_accessor_property(
+     Ok(())
+ }
+
++/// Defines a class accessor on an ordinary extensible class or class prototype object.
++/// Mirrors `ordinary_define_own_property` for an absent key and for a configurable accessor:
++/// defaulting fills both slots, so a fresh shape carries both accessor bits and two storage
++/// values. Returns `false` for an indexed, exotic, non-extensible or incompatible target.
++fn try_define_class_accessor(
++    class: &JsObject,
++    key: &PropertyKey,
++    function: &JsValue,
++    is_setter: bool,
++) -> bool {
++    if !has_ordinary_property_methods(class) {
++        return false;
++    }
++    let mut object = class.borrow_mut();
++    if !object.extensible() {
++        return false;
++    }
++    let properties = object.properties_mut();
++    if matches!(key, PropertyKey::Index(_)) {
++        return false;
++    }
++    if let Some(slot) = properties.shape.lookup(key) {
++        let attributes = slot.attributes;
++        let accessor = SlotAttributes::CONFIGURABLE | SlotAttributes::GET | SlotAttributes::SET;
++        if !attributes.contains(accessor)
++            || attributes.intersects(SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE)
++        {
++            return false;
++        }
++        let index = slot.index as usize + usize::from(is_setter);
++        let Some(value) = properties.storage.get_mut(index) else {
++            return false;
++        };
++        *value = function.clone();
++        return true;
++    }
++    let attributes = SlotAttributes::CONFIGURABLE | SlotAttributes::GET | SlotAttributes::SET;
++    let next = properties
++        .shape
++        .insert_property_transition(TransitionKey { property_key: key.clone(), attributes });
++    properties.replace_shape(next);
++    if properties.storage.capacity() == 0 {
++        properties.storage.reserve_exact(4);
++    }
++    let (getter, setter) = if is_setter {
++        (JsValue::undefined(), function.clone())
++    } else {
++        (function.clone(), JsValue::undefined())
++    };
++    properties.storage.push(getter);
++    properties.storage.push(setter);
++    true
++}
++
+ /// Builds and defines a non-static accessor.
+ #[inline(never)]
+ fn define_class_accessor_own(
+@@ -271,6 +325,9 @@ fn define_class_accessor_own(
+     is_setter: bool,
+     context: &mut Context,
+ ) -> JsResult<()> {
++    if try_define_class_accessor(class, key, function, is_setter) {
++        return Ok(());
++    }
+     let desc = class_accessor_descriptor(class, key, function, is_setter, context)?;
+     define_class_accessor_property(class, key, desc, context)
+ }
+@@ -284,6 +341,9 @@ fn define_class_static_accessor(
+     is_setter: bool,
+     context: &mut Context,
+ ) -> JsResult<()> {
++    if try_define_class_accessor(class, key, function, is_setter) {
++        return Ok(());
++    }
+     let desc = class_accessor_descriptor(class, key, function, is_setter, context)?;
+     define_class_static_accessor_property(class, key.clone(), desc, context)
+ }
+diff --git a/src/vm/opcode/define/mod.rs b/src/vm/opcode/define/mod.rs
+index c6f5236..cf7bc5e 100644
+--- a/src/vm/opcode/define/mod.rs
++++ b/src/vm/opcode/define/mod.rs
+@@ -18,14 +18,17 @@ impl DefVar {
+     #[inline(always)]
+     pub(super) fn operation(index: IndexOperand, context: &mut Context) {
+         // TODO: spec specifies to return `empty` on empty vars, but we're trying to initialize.
+-        let binding_locator = context.vm.frame().code_block.body().bindings[usize::from(index)].clone();
++        let (scope, binding_index) = {
++            let binding = &context.vm.frame().code_block.body().bindings[usize::from(index)];
++            (binding.scope(), binding.binding_index())
++        };
+
+         {
+             let (frame, realm) = context.vm.frame_mut_with_realm();
+             let global = realm.environment();
+             frame.environments.put_value_if_uninitialized(
+-                binding_locator.scope(),
+-                binding_locator.binding_index(),
++                scope,
++                binding_index,
+                 JsValue::undefined(),
+                 global,
+             );
+@@ -51,12 +54,13 @@ impl DefEvalVar {
+             context.restore_deleted_binding(&binding_locator);
+         }
+
++        let (scope, binding_index) = (binding_locator.scope(), binding_locator.binding_index());
+         {
+             let (frame, realm) = context.vm.frame_mut_with_realm();
+             let global = realm.environment();
+             frame.environments.put_value_if_uninitialized(
+-                binding_locator.scope(),
+-                binding_locator.binding_index(),
++                scope,
++                binding_index,
+                 JsValue::undefined(),
+                 global,
+             );
+@@ -119,13 +123,16 @@ impl PutLexicalValue {
+         context: &mut Context,
+     ) {
+         let value = context.vm.get_register(value.into()).clone();
+-        let binding_locator = context.vm.frame().code_block.body().bindings[usize::from(index)].clone();
++        let (scope, binding_index) = {
++            let binding = &context.vm.frame().code_block.body().bindings[usize::from(index)];
++            (binding.scope(), binding.binding_index())
++        };
+         {
+             let (frame, realm) = context.vm.frame_mut_with_realm();
+             let global = realm.environment();
+             frame.environments.put_lexical_value(
+-                binding_locator.scope(),
+-                binding_locator.binding_index(),
++                scope,
++                binding_index,
+                 value,
+                 global,
+             );
+diff --git a/src/vm/opcode/define/own_property.rs b/src/vm/opcode/define/own_property.rs
+index 8e8b2bc..0ef3a90 100644
+--- a/src/vm/opcode/define/own_property.rs
++++ b/src/vm/opcode/define/own_property.rs
+@@ -116,6 +116,10 @@ pub(crate) fn has_ordinary_property_methods(object: &JsObject) -> bool {
+     )
+ }
+
++/// Initial property storage slots for class prototypes and accessors.
++/// Their typical 3-4 properties would otherwise grow a 2-slot start on the third property.
++const INITIAL_STORAGE_CAPACITY: usize = 4;
++
+ /// Defines `key` on `object` as a new writable, enumerable and configurable data property, which
+ /// is what `ordinary_define_own_property` does for an absent property on an extensible object.
+ ///
+@@ -156,7 +160,7 @@ pub(crate) fn define_new_data_property_owned(
+     let next = properties.shape.insert_property_transition(transition_key);
+     properties.replace_shape(next);
+     if properties.storage.capacity() == 0 {
+-        properties.storage.reserve_exact(2);
++        properties.storage.reserve_exact(INITIAL_STORAGE_CAPACITY);
+     }
+     properties.storage.push(value);
+     Ok(())
+diff --git a/src/vm/opcode/rest_parameter/mod.rs b/src/vm/opcode/rest_parameter/mod.rs
+index efd8bb0..be8722f 100644
+--- a/src/vm/opcode/rest_parameter/mod.rs
++++ b/src/vm/opcode/rest_parameter/mod.rs
+@@ -3,8 +3,33 @@ use crate::{
+     Context, JsValue,
+     builtins::Array,
+     object::IndexedProperties,
+-    vm::opcode::Operation,
++    vm::{CallFrame, opcode::Operation},
+ };
++use thin_vec::ThinVec;
++
++/// Drains the current frame's rest arguments into a dense `ThinVec`.
++/// The caller's registers sit above the argument slots, so the drain shifts them down; the
++/// caller adjusts `rp` and `argument_count` by the returned count.
++fn take_rest_arguments(context: &mut Context) -> Option<(ThinVec<JsValue>, u32)> {
++    let (argument_count, param_count, args_end) = {
++        let frame = context.vm.frame();
++        let argument_count = frame.argument_count as usize;
++        let param_count = frame.code_block().body().parameter_length as usize;
++        if argument_count < param_count {
++            return None;
++        }
++        let args_start = frame.fp as usize + CallFrame::FUNCTION_PROLOGUE as usize;
++        (argument_count, param_count, args_start + argument_count)
++    };
++    let rest_count = argument_count - param_count + 1;
++    let start = args_end - rest_count;
++
++    let mut rest = ThinVec::with_capacity(rest_count);
++    for value in context.vm.stack.stack.drain(start..args_end) {
++        rest.push(value);
++    }
++    Some((rest, rest_count as u32))
++}
+
+ /// `RestParameterInit` implements the Opcode Operation for `Opcode::RestParameterInit`
+ ///
+@@ -16,11 +41,7 @@ pub(crate) struct RestParameterInit;
+ impl RestParameterInit {
+     #[inline(always)]
+     pub(super) fn operation(dst: RegisterOperand, context: &mut Context) {
+-        let array = if let Some((rest, rest_count)) = context
+-            .vm
+-            .stack
+-            .pop_rest_arguments(context.vm.frames.last().expect("frame must exist"))
+-        {
++        let array = if let Some((rest, rest_count)) = take_rest_arguments(context) {
+             let length = rest.len();
+             let array = context
+                 .intrinsics()

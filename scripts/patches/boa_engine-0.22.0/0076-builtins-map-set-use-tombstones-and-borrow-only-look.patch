@@ -1,0 +1,627 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 18:31:13 +0000
+Subject: [PATCH] builtins/map,set: use tombstones and borrow-only lookups
+
+---
+ src/builtins/map/mod.rs         |  15 +--
+ src/builtins/map/ordered_map.rs | 192 ++++++++++++++++++++++++--------
+ src/builtins/map/tests.rs       |  15 +++
+ src/builtins/set/mod.rs         |  34 +++---
+ src/builtins/set/ordered_set.rs |  98 ++++++++++------
+ src/builtins/set/tests.rs       |  31 ++++++
+ 6 files changed, 273 insertions(+), 112 deletions(-)
+
+diff --git a/src/builtins/map/mod.rs b/src/builtins/map/mod.rs
+index 741d8c6..26d2fe0 100644
+--- a/src/builtins/map/mod.rs
++++ b/src/builtins/map/mod.rs
+@@ -231,16 +231,13 @@ enum MapGroupByFlow {
+ fn map_set_entry(map: &mut OrderedMap<JsValue>, key: &JsValue, value: &JsValue) {
+     // 4.a. If p.[[Key]] matches, set p.[[Value]] to value.
+     // 5-6. Otherwise append { [[Key]]: key, [[Value]]: value }.
+-    if key.is_heap() {
+-        if !map.update_existing(key, value.clone()) {
+-            map.insert(key.clone(), value.clone());
+-        }
++    const POSITIVE_ZERO: &JsValue = &JsValue::zero();
++    let key = if key.is_negative_zero() {
++        POSITIVE_ZERO
+     } else {
+-        // Primitive keys clone for free and are never -0 after canonicalization, so one
+-        // `insert` probe beats a lookup followed by an insert on new keys.
+-        let key = canonicalize_keyed_collection_key_ref(key);
+-        map.insert(key.clone(), value.clone());
+-    }
++        key
++    };
++    map.insert_borrowed(key, value.clone());
+ }
+
+ /// Kitesurf: read one `Map` entry value.
+diff --git a/src/builtins/map/ordered_map.rs b/src/builtins/map/ordered_map.rs
+index 5ccdb72..cca1e3d 100644
+--- a/src/builtins/map/ordered_map.rs
++++ b/src/builtins/map/ordered_map.rs
+@@ -1,8 +1,12 @@
+ //! Implements a map type that preserves insertion order.
+
+-use crate::{JsData, JsValue, object::JsObject};
++use crate::{JsData, JsString, JsValue, object::JsObject};
+ use boa_gc::{Finalize, Trace, custom_trace};
+-use indexmap::{Equivalent, IndexMap};
++use boa_string::JsStrVariant;
++use indexmap::{
++    Equivalent, IndexMap,
++    map::{RawEntryApiV1, raw_entry_v1::RawEntryMut},
++};
+ use rustc_hash::{FxHasher, FxSeededState};
+ use std::{
+     collections::hash_map::RandomState,
+@@ -16,6 +20,51 @@ pub(crate) enum MapKey {
+     Empty(usize), // Necessary to ensure empty keys are still unique.
+ }
+
++/// Hashes string code units four per word, packing any shorter tail into one word.
++///
++/// Latin1 and UTF-16 strings with the same characters produce the same word stream, and the
++/// length prefix keeps zero-padded tails distinct.
++#[inline]
++fn hash_string<H: Hasher>(string: &JsString, state: &mut H) {
++    match string.variant() {
++        JsStrVariant::Latin1(bytes) => {
++            state.write_usize(bytes.len());
++            let (chunks, remainder) = bytes.as_chunks::<4>();
++            for chunk in chunks {
++                let word = u32::from_le_bytes(*chunk);
++                let lo = (word & 0xFF) | ((word & 0xFF00) << 8);
++                let hi = ((word >> 16) & 0xFF) | ((word >> 8) & 0xFF0000);
++                state.write_u64(u64::from(lo) | (u64::from(hi) << 32));
++            }
++            if !remainder.is_empty() {
++                let mut word = 0u64;
++                for (lane, &byte) in remainder.iter().enumerate() {
++                    word |= u64::from(byte) << (lane * 16);
++                }
++                state.write_u64(word);
++            }
++        }
++        JsStrVariant::Utf16(units) => {
++            state.write_usize(units.len());
++            let (chunks, remainder) = units.as_chunks::<4>();
++            for &[a, b, c, d] in chunks {
++                let word = u64::from(a)
++                    | (u64::from(b) << 16)
++                    | (u64::from(c) << 32)
++                    | (u64::from(d) << 48);
++                state.write_u64(word);
++            }
++            if !remainder.is_empty() {
++                let mut word = 0u64;
++                for (lane, &unit) in remainder.iter().enumerate() {
++                    word |= u64::from(unit) << (lane * 16);
++                }
++                state.write_u64(word);
++            }
++        }
++    }
++}
++
+ /// Hashes a key under `SameValueZero` equality without cloning heap handles.
+ ///
+ /// `JsValue::hash` goes through `JsValue::variant`, which clones strings, objects, symbols and
+@@ -33,7 +82,7 @@ fn hash_key<H: Hasher>(key: &JsValue, state: &mut H) {
+         } else {
+             state.write_u64(number.to_bits());
+         }
+-    } else if key.with_string(|string| string.hash(state)).is_none() {
++    } else if key.with_string(|string| hash_string(string, state)).is_none() {
+         if key.with_object(|object| object.hash(state)).is_none() {
+             key.hash(state);
+         }
+@@ -43,26 +92,34 @@ fn hash_key<H: Hasher>(key: &JsValue, state: &mut H) {
+ /// `SameValueZero` for two keys, avoiding `JsValue::variant` handle clones.
+ #[inline]
+ fn same_value_zero(a: &JsValue, b: &JsValue) -> bool {
+-    if a.is_number() || b.is_number() {
+-        return match (a.as_number(), b.as_number()) {
+-            (Some(x), Some(y)) => x == y || (x.is_nan() && y.is_nan()),
+-            _ => false,
++    if let Some(x) = a.as_integer32() {
++        return match b.as_integer32() {
++            Some(y) => x == y,
++            None => b.as_number().is_some_and(|y| f64::from(x) == y),
+         };
+     }
+-    if a.is_string() || b.is_string() {
+-        return a.with_string(|x| b.with_string(|y| x == y)) == Some(Some(true));
++    if let Some(x) = a.as_number() {
++        return b
++            .as_number()
++            .is_some_and(|y| x == y || (x.is_nan() && y.is_nan()));
+     }
+-    if a.is_object() || b.is_object() {
+-        return a.with_object(|x| b.with_object(|y| JsObject::equals(x, y))) == Some(Some(true));
++    if let Some(result) = a.with_string(|x| b.with_string(|y| x == y)) {
++        return result == Some(true);
+     }
+-    if a.is_boolean() || b.is_boolean() {
+-        return match (a.as_boolean(), b.as_boolean()) {
+-            (Some(x), Some(y)) => x == y,
+-            _ => false,
+-        };
++    if let Some(result) = a.with_object(|x| b.with_object(|y| JsObject::equals(x, y))) {
++        return result == Some(true);
++    }
++    if let Some(x) = a.as_boolean() {
++        return b.as_boolean() == Some(x);
+     }
+-    if a.is_null() || a.is_undefined() || b.is_null() || b.is_undefined() {
+-        return (a.is_null() && b.is_null()) || (a.is_undefined() && b.is_undefined());
++    if a.is_null() {
++        return b.is_null();
++    }
++    if a.is_undefined() {
++        return b.is_undefined();
++    }
++    if b.is_null() || b.is_undefined() {
++        return false;
+     }
+     a == b
+ }
+@@ -252,45 +309,58 @@ impl<V> OrderedMap<V> {
+     ///
+     /// Computes in **O(1)** time (amortized average).
+     pub fn insert(&mut self, key: JsValue, value: V) -> Option<V> {
++        self.maybe_compact();
+         self.map.insert(MapKey::Key(key), Some(value)).flatten()
+     }
+
+-    /// Remove the key-value pair equivalent to `key` and return
+-    /// its value.
+-    ///
+-    /// Like `Vec::remove`, the pair is removed by shifting all of the
+-    /// elements that follow it, preserving their relative order.
+-    /// **This perturbs the index of all of those elements!**
++    pub(crate) fn insert_borrowed(&mut self, key: &JsValue, value: V) {
++        self.maybe_compact();
++        let key_ref = MapKeyRef(key);
++        let hash = self.map.hasher().hash_one(&key_ref);
++        match self.map.raw_entry_mut_v1().from_key_hashed_nocheck(hash, &key_ref) {
++            RawEntryMut::Occupied(mut entry) => {
++                entry.insert(Some(value));
++            }
++            RawEntryMut::Vacant(entry) => {
++                entry.insert_hashed_nocheck(hash, MapKey::Key(key.clone()), Some(value));
++            }
++        }
++    }
++
++    /// Kitesurf: bound retained placeholders when an insert runs outside iteration.
++    #[inline]
++    fn maybe_compact(&mut self) {
++        if self.lock == 0 && self.empty_count > self.map.len() / 2 {
++            self.compact();
++        }
++    }
++
++    /// Remove the key-value pair equivalent to `key` and return its value.
+     ///
++    /// Leaves a placeholder so live cursor indices stay stable, preserving insertion order.
+     /// Return `None` if `key` is not in map.
+     ///
+-    /// Computes in **O(n)** time (average).
++    /// Computes in **O(1)** time (average).
+     pub fn remove(&mut self, key: &JsValue) -> Option<V> {
+-        if self.lock == 0 {
+-            self.remove_unlocked(key)
+-        } else {
+-            self.remove_locked(key)
+-        }
++        self.remove_tombstone(key)
+     }
+
+-    /// Kitesurf: unlocked removal path kept out of hot callers.
++    /// Kitesurf: remove by swapping in a placeholder, avoiding an O(n) shift of later entries.
+     #[inline(never)]
+-    fn remove_unlocked(&mut self, key: &JsValue) -> Option<V> {
+-        self.map.shift_remove(&MapKeyRef(key)).flatten()
++    fn remove_tombstone(&mut self, key: &JsValue) -> Option<V> {
++        let index = self.map.get_index_of(&MapKeyRef(key))?;
++        self.map.insert(MapKey::Empty(self.empty_count), None);
++        self.empty_count += 1;
++        self.map
++            .swap_remove_index(index)
++            .and_then(|(_, value)| value)
+     }
+
+-    /// Kitesurf: locked removal path kept out of hot callers.
++    /// Kitesurf: drop placeholders once no live cursor depends on their positions.
+     #[inline(never)]
+-    fn remove_locked(&mut self, key: &JsValue) -> Option<V> {
+-        if let Some(index) = self.map.get_index_of(&MapKeyRef(key)) {
+-            self.map.insert(MapKey::Empty(self.empty_count), None);
+-            self.empty_count += 1;
+-            self.map
+-                .swap_remove_index(index)
+-                .and_then(|(_, value)| value)
+-        } else {
+-            None
+-        }
++    fn compact(&mut self) {
++        self.map.retain(|k, _| matches!(k, MapKey::Key(_)));
++        self.empty_count = 0;
+     }
+
+     /// Removes all elements from the map and resets the counter of
+@@ -390,9 +460,8 @@ impl<V> OrderedMap<V> {
+     /// Decreases the lock counter and, if 0, removes all empty entries.
+     pub(crate) fn unlock(&mut self) {
+         self.lock -= 1;
+-        if self.lock == 0 {
+-            self.map.retain(|k, _| matches!(k, MapKey::Key(_)));
+-            self.empty_count = 0;
++        if self.lock == 0 && self.empty_count != 0 {
++            self.compact();
+         }
+     }
+ }
+@@ -486,6 +555,35 @@ mod tests {
+         assert_eq!(map.remove(&object), Some(50));
+     }
+
++    /// Equal Latin1 and UTF-16 strings hash and compare alike as map keys.
++    #[test]
++    fn latin1_and_utf16_strings_share_the_same_key() {
++        use crate::JsString;
++        use boa_string::JsStr;
++
++        let units = [
++            u16::from(b'a'),
++            0x00E9,
++            u16::from(b'z'),
++            u16::from(b'!'),
++            u16::from(b'?'),
++        ];
++        let utf16 = JsString::from(JsStr::utf16(&units));
++        let text = String::from("a\u{00E9}z!?");
++        let latin1 = JsString::from(text.as_str());
++        assert!(matches!(utf16.variant(), boa_string::JsStrVariant::Utf16(_)));
++        assert!(matches!(latin1.variant(), boa_string::JsStrVariant::Latin1(_)));
++
++        let mut map = OrderedMap::new();
++        assert!(map.insert(JsValue::new(utf16), 1).is_none());
++        assert_eq!(map.get(&JsValue::new(latin1)), Some(&1));
++        assert!(map.contains_key(&JsValue::new(JsString::from(text.as_str()))));
++        assert_eq!(
++            map.remove(&JsValue::new(JsString::from(text.as_str()))),
++            Some(1)
++        );
++    }
++
+     /// The lock defers removals, and unlocking drops the placeholders.
+     #[test]
+     fn locked_removals_preserve_order() {
+diff --git a/src/builtins/map/tests.rs b/src/builtins/map/tests.rs
+index a9483fe..000c94f 100644
+--- a/src/builtins/map/tests.rs
++++ b/src/builtins/map/tests.rs
+@@ -574,3 +574,18 @@ fn canonicalize_key_ref_borrows_non_negative_zero() {
+     assert!(!map.update_existing(&JsValue::new(3), 30));
+     assert_eq!(map.len(), 2);
+ }
++
++#[test]
++fn heap_keys_and_values_survive_collection_and_updates() {
++    run_test_actions([
++        TestAction::run(
++            "const m = new Map();
++             m.set({ id: 1 }, { value: 10 });
++             m.set('key' + 1, { value: 20 });
++             m.set('key' + 1, { value: 30 });",
++        ),
++        TestAction::inspect_context(|_| boa_gc::force_collect()),
++        TestAction::assert("m.size === 2 && m.get('key1').value === 30"),
++        TestAction::assert("Array.from(m)[0][0].id === 1 && Array.from(m)[0][1].value === 10"),
++    ]);
++}
+diff --git a/src/builtins/set/mod.rs b/src/builtins/set/mod.rs
+index 0683c22..32caaf5 100644
+--- a/src/builtins/set/mod.rs
++++ b/src/builtins/set/mod.rs
+@@ -524,6 +524,7 @@ fn is_disjoint_from_this(
+     other_rec: &SetRecord,
+     context: &mut Context,
+ ) -> JsResult<bool> {
++    let _lock = SetLock::new(this);
+     let mut this_size = this.borrow().data().full_len();
+     let mut index = 0;
+     while index < this_size {
+@@ -564,6 +565,7 @@ fn is_subset_of_this(
+     other_rec: &SetRecord,
+     context: &mut Context,
+ ) -> JsResult<bool> {
++    let _lock = SetLock::new(this);
+     let mut this_size = this.borrow().data().full_len();
+     let mut index = 0;
+     while index < this_size {
+@@ -644,6 +646,7 @@ fn intersection_this(
+     result_set: &mut OrderedSet,
+     context: &mut Context,
+ ) -> JsResult<()> {
++    let _lock = SetLock::new(this);
+     let mut this_size = this.borrow().data().full_len();
+     let mut index = 0;
+     while index < this_size {
+@@ -692,13 +695,12 @@ fn difference_this(
+     let mut index = 0;
+     while index < this_size {
+         let e = result_set.get_index(index).cloned();
+-        if let Some(e) = e {
+-            if set_record_has(other, other_rec, &e, context)? {
+-                result_set.delete(&e);
+-                continue;
+-            }
+-        }
+         index += 1;
++        if let Some(e) = e
++            && set_record_has(other, other_rec, &e, context)?
++        {
++            result_set.delete(&e);
++        }
+     }
+     Ok(())
+ }
+@@ -726,20 +728,14 @@ fn set_add_receiver(this: &JsValue, value: &JsValue) -> JsResult<JsValue> {
+             let mut set = obj.downcast_mut::<OrderedSet>()?;
+
+             // 3. Set value to CanonicalizeKeyedCollectionKey(value).
+-            if value.is_heap() {
+-                // 4. For each element e of S.[[SetData]], do
+-                //   a. If e is not empty and SameValueZero(e, value) is true, then
+-                //     i. Return S.
+-                if !set.contains(value) {
+-                    // 5. Append value to S.[[SetData]].
+-                    set.add(value.clone());
+-                }
++            // 4-5. Update an existing value or append the new one in one probe.
++            const POSITIVE_ZERO: &JsValue = &JsValue::zero();
++            let value = if value.is_negative_zero() {
++                POSITIVE_ZERO
+             } else {
+-                // Primitive values clone for free, so one `insert` probe beats a
+-                // `contains` followed by an `add` on new values.
+-                let value = canonicalize_keyed_collection_key_ref(value);
+-                set.add(value.clone());
+-            }
++                value
++            };
++            set.add_borrowed(value);
+             Some(())
+         })
+         .flatten()
+diff --git a/src/builtins/set/ordered_set.rs b/src/builtins/set/ordered_set.rs
+index 9bb690c..f74f135 100644
+--- a/src/builtins/set/ordered_set.rs
++++ b/src/builtins/set/ordered_set.rs
+@@ -6,13 +6,16 @@ use crate::{
+     object::JsObject,
+ };
+ use boa_gc::{Finalize, Trace, custom_trace};
+-use indexmap::IndexSet;
+-use std::fmt::Debug;
++use indexmap::{
++    IndexMap,
++    map::{RawEntryApiV1, raw_entry_v1::RawEntryMut},
++};
++use std::{fmt::Debug, hash::BuildHasher};
+
+-/// A type wrapping `indexmap::IndexSet`
++/// A type wrapping `indexmap::IndexMap`
+ #[derive(Default, Clone, Finalize, JsData)]
+ pub struct OrderedSet {
+-    inner: IndexSet<MapKey, CachedRandomState>,
++    inner: IndexMap<MapKey, (), CachedRandomState>,
+     lock: u32,
+     empty_count: usize,
+     generation: u64,
+@@ -20,8 +23,8 @@ pub struct OrderedSet {
+
+ unsafe impl Trace for OrderedSet {
+     custom_trace!(this, mark, {
+-        for v in &this.inner {
+-            if let MapKey::Key(v) = v {
++        for (k, _) in &this.inner {
++            if let MapKey::Key(v) = k {
+                 mark(v);
+             }
+         }
+@@ -45,7 +48,7 @@ impl OrderedSet {
+     #[must_use]
+     pub fn with_capacity(capacity: usize) -> Self {
+         Self {
+-            inner: IndexSet::with_capacity_and_hasher(capacity, CachedRandomState::default()),
++            inner: IndexMap::with_capacity_and_hasher(capacity, CachedRandomState::default()),
+             lock: 0,
+             empty_count: 0,
+             generation: 0,
+@@ -73,7 +76,7 @@ impl OrderedSet {
+     /// Computes in **O(1)** time.
+     #[must_use]
+     pub fn is_empty(&self) -> bool {
+-        self.inner.len() == 0
++        self.len() == 0
+     }
+
+     /// Insert a value pair in the set.
+@@ -86,38 +89,61 @@ impl OrderedSet {
+     ///
+     /// Computes in **O(1)** time (amortized average).
+     pub fn add(&mut self, value: JsValue) -> bool {
+-        self.inner.insert(MapKey::Key(value))
++        self.maybe_compact();
++        self.inner.insert(MapKey::Key(value), ()).is_none()
++    }
++
++    /// Insert `value` if absent, hashing the borrowed value once.
++    ///
++    /// Returns `true` if the value was inserted and `false` if an equivalent one was already
++    /// present, which keeps the existing element and its order.
++    pub(crate) fn add_borrowed(&mut self, value: &JsValue) -> bool {
++        self.maybe_compact();
++        let key_ref = MapKeyRef(value);
++        let hash = self.inner.hasher().hash_one(&key_ref);
++        match self.inner.raw_entry_mut_v1().from_key_hashed_nocheck(hash, &key_ref) {
++            RawEntryMut::Occupied(_) => false,
++            RawEntryMut::Vacant(entry) => {
++                entry.insert_hashed_nocheck(hash, MapKey::Key(value.clone()), ());
++                true
++            }
++        }
++    }
++
++    /// Kitesurf: bound retained placeholders when an insert runs outside iteration.
++    #[inline]
++    fn maybe_compact(&mut self) {
++        if self.lock == 0 && self.empty_count > self.inner.len() / 2 {
++            self.compact();
++        }
+     }
+
+     /// Delete the `value` from the set and return true if successful
+     ///
++    /// Leaves a placeholder so live cursor indices stay stable, preserving insertion order.
+     /// Return `false` if `value` is not in set.
+     ///
+-    /// Computes in **O(n)** time (average).
++    /// Computes in **O(1)** time (average).
+     pub fn delete(&mut self, value: &JsValue) -> bool {
+-        if self.lock == 0 {
+-            self.delete_unlocked(value)
+-        } else {
+-            self.delete_locked(value)
+-        }
++        self.delete_tombstone(value)
+     }
+
+-    /// Kitesurf: unlocked removal path kept out of hot callers.
++    /// Kitesurf: delete by swapping in a placeholder, avoiding an O(n) shift of later entries.
+     #[inline(never)]
+-    fn delete_unlocked(&mut self, value: &JsValue) -> bool {
+-        self.inner.shift_remove(&MapKeyRef(value))
++    fn delete_tombstone(&mut self, value: &JsValue) -> bool {
++        let Some(index) = self.inner.get_index_of(&MapKeyRef(value)) else {
++            return false;
++        };
++        self.inner.insert(MapKey::Empty(self.empty_count), ());
++        self.empty_count += 1;
++        self.inner.swap_remove_index(index).is_some()
+     }
+
+-    /// Kitesurf: locked removal path kept out of hot callers.
++    /// Kitesurf: drop placeholders once no live cursor depends on their positions.
+     #[inline(never)]
+-    fn delete_locked(&mut self, value: &JsValue) -> bool {
+-        if let Some(index) = self.inner.get_index_of(&MapKeyRef(value)) {
+-            self.inner.insert(MapKey::Empty(self.empty_count));
+-            self.empty_count += 1;
+-            self.inner.swap_remove_index(index).is_some()
+-        } else {
+-            false
+-        }
++    fn compact(&mut self) {
++        self.inner.retain(|k, _| matches!(k, MapKey::Key(_)));
++        self.empty_count = 0;
+     }
+
+     /// Removes all elements in the set, while preserving its capacity.
+@@ -138,7 +164,7 @@ impl OrderedSet {
+     /// Computes in **O(n)** time (average).
+     #[must_use]
+     pub fn contains(&self, value: &JsValue) -> bool {
+-        self.inner.contains(&MapKeyRef(value))
++        self.inner.contains_key(&MapKeyRef(value))
+     }
+
+     /// Get a key-value pair by index
+@@ -146,17 +172,16 @@ impl OrderedSet {
+     /// Computes in O(1) time.
+     #[must_use]
+     pub fn get_index(&self, index: usize) -> Option<&JsValue> {
+-        if let MapKey::Key(value) = self.inner.get_index(index)? {
+-            Some(value)
+-        } else {
+-            None
++        match self.inner.get_index(index)? {
++            (MapKey::Key(value), _) => Some(value),
++            _ => None,
+         }
+     }
+
+     /// Return an iterator over the values of the set, in their order
+     pub fn iter(&self) -> impl Iterator<Item = &JsValue> {
+-        self.inner.iter().filter_map(|v| {
+-            if let MapKey::Key(v) = v {
++        self.inner.iter().filter_map(|(k, _)| {
++            if let MapKey::Key(v) = k {
+                 Some(v)
+             } else {
+                 None
+@@ -184,9 +209,8 @@ impl OrderedSet {
+     /// Decreases the lock counter and, if 0, removes all empty entries.
+     pub(crate) fn unlock(&mut self) {
+         self.lock -= 1;
+-        if self.lock == 0 {
+-            self.inner.retain(|k| matches!(k, MapKey::Key(_)));
+-            self.empty_count = 0;
++        if self.lock == 0 && self.empty_count != 0 {
++            self.compact();
+         }
+     }
+ }
+diff --git a/src/builtins/set/tests.rs b/src/builtins/set/tests.rs
+index c0699a8..f73a132 100644
+--- a/src/builtins/set/tests.rs
++++ b/src/builtins/set/tests.rs
+@@ -524,6 +524,16 @@ fn for_of_sees_set_mutation() {
+              }",
+         ),
+         TestAction::assert_eq("seenReAdded.join(',')", js_str!("1,2,3")),
++        // Clearing the set ends the iteration.
++        TestAction::run(
++            "const cleared = new Set([1, 2]);
++             const seenCleared = [];
++             for (const v of cleared) {
++                 seenCleared.push(v);
++                 cleared.clear();
++             }",
++        ),
++        TestAction::assert_eq("seenCleared.join(',')", js_str!("1")),
+     ]);
+ }
+
+@@ -621,3 +631,24 @@ fn value_types_round_trip_and_re_add_preserves_order() {
+         TestAction::assert("set.delete(7) && set.size === 5 && !set.has(7)"),
+     ]);
+ }
++
++#[test]
++fn nested_iteration_retains_live_values_after_deletion() {
++    run_test_actions([
++        TestAction::run(
++            "const set = new Set([{ id: 1 }, { id: 2 }, { id: 3 }]);
++             const seen = [];
++             set.forEach(v => {
++                 if (v.id === 1) {
++                     set.forEach(inner => {
++                         if (inner.id === 2) set.delete(inner);
++                     });
++                 }
++                 seen.push(v.id);
++             });",
++        ),
++        TestAction::inspect_context(|_| boa_gc::force_collect()),
++        TestAction::assert_eq("seen.join(',')", js_str!("1,3")),
++        TestAction::assert_eq("Array.from(set).map(v => v.id).join(',')", js_str!("1,3")),
++    ]);
++}

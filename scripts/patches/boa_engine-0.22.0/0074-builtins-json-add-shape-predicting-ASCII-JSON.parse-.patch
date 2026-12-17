@@ -1,0 +1,411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 18:31:12 +0000
+Subject: [PATCH] builtins/json: add shape-predicting ASCII JSON.parse fast
+ path
+
+---
+ src/builtins/json/mod.rs | 332 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 332 insertions(+)
+
+diff --git a/src/builtins/json/mod.rs b/src/builtins/json/mod.rs
+index 10f8252..60166a3 100644
+--- a/src/builtins/json/mod.rs
++++ b/src/builtins/json/mod.rs
+@@ -16,6 +16,7 @@
+ use std::cell::RefCell;
+ use std::fmt;
+ use std::hash::Hasher;
++use std::rc::Rc;
+
+ use arrayvec::ArrayVec;
+ use dynify::{Dynify, from_closure};
+@@ -873,11 +874,56 @@ fn insert_json_property_descriptor(object: &JsObject, key: PropertyKey, value: J
+ /// Maximum nesting depth handled by the ASCII `JSON.parse` fast path.
+ const JSON_ASCII_MAX_DEPTH: u8 = 32;
+
++/// Maximum number of predicted shapes kept for each nesting depth.
++const JSON_PREDICTED_SHAPES_PER_DEPTH: usize = 4;
++
++/// Maximum key bytes cached with one predicted shape.
++const JSON_PREDICTED_KEY_BYTES_MAX: usize = 256;
++
++/// Byte range of one key in a [`PredictedKeys`] arena.
++#[derive(Clone, Copy)]
++struct PredictedKeyRange {
++    start: u16,
++    end: u16,
++}
++
++/// Key bytes copied from a shape once, avoiding property-table lookups on predicted objects.
++struct PredictedKeys {
++    bytes: Box<[u8]>,
++    ranges: Box<[PredictedKeyRange]>,
++}
++
++impl PredictedKeys {
++    #[inline]
++    fn get(&self, index: usize) -> Option<&[u8]> {
++        let range = self.ranges.get(index)?;
++        self.bytes.get(range.start as usize..range.end as usize)
++    }
++}
++
++/// One cached object shape with its key bytes.
++struct PredictedShape {
++    shape: SharedShape,
++    keys: PredictedKeys,
++}
++
++/// Recently parsed object shapes per nesting depth, bounded by the ASCII parser's depth limit.
++#[derive(Default)]
++struct JsonShapeCache {
++    by_depth: Vec<ArrayVec<Rc<PredictedShape>, JSON_PREDICTED_SHAPES_PER_DEPTH>>,
++}
++
++/// Shared handle to this context's predicted object shapes.
++#[derive(Clone, Default)]
++struct JsonShapePredictions(Rc<RefCell<JsonShapeCache>>);
++
+ /// Cursor state for the zero-copy ASCII `JSON.parse` fast path.
+ struct JsonAsciiParser<'a, 'ctx> {
+     bytes: &'a [u8],
+     pos: usize,
+     cache: JsonStringCache,
++    predictions: Rc<RefCell<JsonShapeCache>>,
++    ordinary_proto: Option<JsObject>,
+     context: &'ctx mut Context,
+ }
+
+@@ -965,6 +1011,9 @@ impl JsonAsciiParser<'_, '_> {
+         if depth >= JSON_ASCII_MAX_DEPTH {
+             return None;
+         }
++        if let Some(value) = self.try_predicted_object(depth) {
++            return Some(value);
++        }
+         self.pos += 1;
+         self.skip_ws();
+         if self.bytes.get(self.pos) == Some(&b'}') {
+@@ -1029,6 +1078,7 @@ impl JsonAsciiParser<'_, '_> {
+                 Some(&b',') => self.pos += 1,
+                 Some(&b'}') => {
+                     self.pos += 1;
++                    self.remember_object_shape(depth, &shape);
+                     let template = ObjectTemplate::new(&shape);
+                     let object = template.create(OrdinaryObject, storage);
+                     return Some(object.into());
+@@ -1038,6 +1088,148 @@ impl JsonAsciiParser<'_, '_> {
+         }
+     }
+
++    /// Tries a shape from this context, restoring the cursor on any mismatch.
++    fn try_predicted_object(&mut self, depth: u8) -> Option<JsValue> {
++        let mut candidates = ArrayVec::<Rc<PredictedShape>, JSON_PREDICTED_SHAPES_PER_DEPTH>::new();
++        let mut first_key_end = None;
++        {
++            let cache = self.predictions.borrow();
++            let shapes = cache.by_depth.get(depth as usize)?;
++            if shapes.is_empty() {
++                return None;
++            }
++            if shapes.len() == 1 {
++                let predicted = &shapes[0];
++                if predicted.shape.prototype_ref() != self.ordinary_proto.as_ref() {
++                    return None;
++                }
++                candidates.push(Rc::clone(predicted));
++            } else {
++                let mut quote_pos = self.pos + 1;
++                while matches!(
++                    self.bytes.get(quote_pos),
++                    Some(b' ' | b'\t' | b'\n' | b'\r')
++                ) {
++                    quote_pos += 1;
++                }
++                if self.bytes.get(quote_pos) != Some(&b'"') {
++                    return None;
++                }
++                for predicted in shapes {
++                    if predicted.shape.prototype_ref() != self.ordinary_proto.as_ref() {
++                        continue;
++                    }
++                    let Some(key0) = predicted.keys.get(0) else {
++                        continue;
++                    };
++                    if let Some(end) = predicted_key_end(self.bytes, quote_pos, key0) {
++                        first_key_end = Some(end);
++                        candidates.push(Rc::clone(predicted));
++                    }
++                }
++            }
++        }
++        let start = self.pos;
++        for predicted in &candidates {
++            if let Some(value) =
++                self.parse_predicted_object(depth, predicted, first_key_end)
++            {
++                return Some(value);
++            }
++            self.pos = start;
++        }
++        None
++    }
++
++    /// Checks every key and delimiter before constructing from the predicted shape.
++    fn parse_predicted_object(
++        &mut self,
++        depth: u8,
++        predicted: &PredictedShape,
++        first_key_end: Option<usize>,
++    ) -> Option<JsValue> {
++        let shape = &predicted.shape;
++        let count = shape.property_count() as usize;
++        if count == 0 || count > JSON_PARSE_MAX_OBJECT_PREALLOC {
++            return None;
++        }
++        let mut storage = Vec::with_capacity(count);
++        self.pos = match first_key_end {
++            Some(end) => end,
++            None => self.pos + 1,
++        };
++        for index in 0..count {
++            if index != 0 || first_key_end.is_none() {
++                self.skip_ws();
++                if self.bytes.get(self.pos) != Some(&b'"') {
++                    return None;
++                }
++                let key_start = self.pos + 1;
++                let Some(expected) = predicted.keys.get(index) else {
++                    return None;
++                };
++                let key_end = key_start + expected.len();
++                let Some(input) = self.bytes.get(key_start..key_end) else {
++                    return None;
++                };
++                if !json_cached_bytes_eq(expected, input)
++                    || self.bytes.get(key_end) != Some(&b'"')
++                {
++                    return None;
++                }
++                self.pos = key_end + 1;
++            }
++            self.skip_ws();
++            if self.bytes.get(self.pos) != Some(&b':') {
++                return None;
++            }
++            self.pos += 1;
++            self.skip_ws();
++            let value = match *self.bytes.get(self.pos)? {
++                b'"' => self.parse_ascii_string_value()?,
++                b'-' | b'0'..=b'9' => parse_json_ascii_number(self)?,
++                _ => self.parse_value(depth + 1)?,
++            };
++            storage.push(value);
++            self.skip_ws();
++            let delimiter = if index + 1 == count { b'}' } else { b',' };
++            if self.bytes.get(self.pos) != Some(&delimiter) {
++                return None;
++            }
++            self.pos += 1;
++        }
++        Some(ObjectTemplate::new(shape).create(OrdinaryObject, storage).into())
++    }
++
++    /// Stores only bounded, ordinary-object shapes owned by this context.
++    fn remember_object_shape(&mut self, depth: u8, shape: &SharedShape) {
++        if shape.property_count() as usize > JSON_PARSE_MAX_OBJECT_PREALLOC {
++            return;
++        }
++        let index = depth as usize;
++        let mut cache = self.predictions.borrow_mut();
++        if cache.by_depth.len() <= index {
++            cache.by_depth.resize_with(index + 1, ArrayVec::new);
++        }
++        let shapes = &mut cache.by_depth[index];
++        if shapes
++            .iter()
++            .any(|existing| existing.shape.to_addr_usize() == shape.to_addr_usize())
++        {
++            return;
++        }
++        let Some(keys) = build_predicted_keys(shape) else {
++            return;
++        };
++        if shapes.is_full() {
++            shapes.remove(0);
++        }
++        shapes.push(Rc::new(PredictedShape {
++            shape: shape.clone(),
++            keys,
++        }));
++    }
++
+     /// Parses an array of plain ASCII strings straight into dense element storage.
+     /// Restores the cursor and returns `None` when the array holds anything else.
+     #[inline(never)]
+@@ -1140,6 +1332,52 @@ impl JsonAsciiParser<'_, '_> {
+     }
+ }
+
++/// Copies the shape's string keys into a bounded arena for predicted-object matching.
++#[cold]
++#[inline(never)]
++fn build_predicted_keys(shape: &SharedShape) -> Option<PredictedKeys> {
++    let count = shape.property_count() as usize;
++    if count == 0 || count > JSON_PARSE_MAX_OBJECT_PREALLOC {
++        return None;
++    }
++    let table = shape.property_table().inner().borrow();
++    let mut bytes = Vec::new();
++    let mut ranges = Vec::with_capacity(count);
++    for index in 0..count {
++        let (PropertyKey::String(name), _) = table.keys.get(index)? else {
++            return None;
++        };
++        let name_str = name.as_str();
++        let key = name_str.as_latin1()?;
++        let start = bytes.len();
++        let end = start.checked_add(key.len())?;
++        if end > JSON_PREDICTED_KEY_BYTES_MAX {
++            return None;
++        }
++        bytes.extend_from_slice(key);
++        ranges.push(PredictedKeyRange {
++            start: start as u16,
++            end: end as u16,
++        });
++    }
++    Some(PredictedKeys {
++        bytes: bytes.into_boxed_slice(),
++        ranges: ranges.into_boxed_slice(),
++    })
++}
++
++/// Returns the cursor past a quoted key at `quote_pos` if it equals `expected`.
++#[inline]
++fn predicted_key_end(bytes: &[u8], quote_pos: usize, expected: &[u8]) -> Option<usize> {
++    let key_start = quote_pos + 1;
++    let key_end = key_start + expected.len();
++    let input = bytes.get(key_start..key_end)?;
++    if !json_cached_bytes_eq(expected, input) || bytes.get(key_end) != Some(&b'"') {
++        return None;
++    }
++    Some(key_end + 1)
++}
++
+ /// Sentinel returned by [`scan_json_ascii_string_end`] when the string is not plain ASCII.
+ const JSON_ASCII_SCAN_FAIL: usize = usize::MAX;
+
+@@ -1236,10 +1474,28 @@ fn parse_json_ascii_number(parser: &mut JsonAsciiParser<'_, '_>) -> Option<JsVal
+ /// Parses plain ASCII JSON without a reviver, returning `None` to use `serde_json`.
+ #[inline(never)]
+ fn try_parse_json_ascii(bytes: &[u8], context: &mut Context) -> Option<JsValue> {
++    let predictions = match context.get_data::<JsonShapePredictions>() {
++        Some(predictions) => predictions.0.clone(),
++        None => {
++            let predictions = JsonShapePredictions::default();
++            let handle = predictions.0.clone();
++            context.insert_data(predictions);
++            handle
++        }
++    };
++    let ordinary_proto = context
++        .intrinsics()
++        .templates()
++        .ordinary_object()
++        .shape()
++        .prototype_ref()
++        .cloned();
+     let mut parser = JsonAsciiParser {
+         bytes,
+         pos: 0,
+         cache: JsonStringCache::take_from_tls(),
++        predictions,
++        ordinary_proto,
+         context,
+     };
+     let value = parser.parse_document();
+@@ -1355,6 +1611,82 @@ mod shared_shape_tests {
+             ),
+         ]);
+     }
++
++    #[test]
++    fn json_parse_shape_prediction_rejects_mismatches() {
++        run_test_actions([
++            TestAction::assert_eq(
++                r#"JSON.stringify(JSON.parse('{"a":1,"b":{"x":2,"y":3}}'))"#,
++                js_string!(r#"{"a":1,"b":{"x":2,"y":3}}"#),
++            ),
++            TestAction::assert_eq(
++                r#"JSON.stringify(JSON.parse('{"a":4,"b":{"x":5,"y":6}}'))"#,
++                js_string!(r#"{"a":4,"b":{"x":5,"y":6}}"#),
++            ),
++            TestAction::assert_eq(
++                r#"JSON.stringify(JSON.parse('{"a":1,"b":{"x":2,"z":3},"a":4}'))"#,
++                js_string!(r#"{"a":4,"b":{"x":2,"z":3}}"#),
++            ),
++            TestAction::assert_eq(
++                r#"JSON.stringify(JSON.parse('{"b":1,"a":2,"0":3}'))"#,
++                js_string!(r#"{"0":3,"b":1,"a":2}"#),
++            ),
++            TestAction::assert(
++                r#"Object.prototype.hasOwnProperty.call(JSON.parse('{"__proto__":1}'), "__proto__")"#,
++            ),
++            TestAction::assert(
++                r#"(() => { try { JSON.parse('{"a":1,"b":2,}'); return false; } catch (e) { return e instanceof SyntaxError; } })()"#,
++            ),
++        ]);
++    }
++
++    #[test]
++    fn json_parse_shape_prediction_is_realm_local_and_survives_gc() {
++        let mut context = Context::default();
++        let source = r#"Object.getPrototypeOf(JSON.parse('{"a":1,"b":2}')) === Object.prototype"#;
++        assert!(context.eval(Source::from_bytes(source)).unwrap().to_boolean());
++        let other = context.create_realm().unwrap();
++        let first = context.enter_realm(other);
++        boa_gc::force_collect();
++        assert!(context.eval(Source::from_bytes(source)).unwrap().to_boolean());
++        context.enter_realm(first);
++        boa_gc::force_collect();
++        assert!(context.eval(Source::from_bytes(source)).unwrap().to_boolean());
++    }
++
++    #[test]
++    fn json_parse_predicted_shapes_handle_mixed_whitespace_and_eviction() {
++        run_test_actions([
++            TestAction::assert_eq(
++                r#"JSON.stringify(JSON.parse('[ {"a":1,"b":{"x":2}}, {"c":3,"d":{"y":4}}, {"a":5,"b":{"x":6}}, {"c":7,"d":{"y":8}} ]'))"#,
++                js_string!(
++                    r#"[{"a":1,"b":{"x":2}},{"c":3,"d":{"y":4}},{"a":5,"b":{"x":6}},{"c":7,"d":{"y":8}}]"#
++                ),
++            ),
++            TestAction::assert_eq(
++                r#"JSON.stringify(JSON.parse('{ "a b" : [ 1, 2 ] , "c d" : { "e" : true } }'))"#,
++                js_string!(r#"{"a b":[1,2],"c d":{"e":true}}"#),
++            ),
++            TestAction::assert_eq(
++                r#"JSON.stringify(JSON.parse('{"":1,"":2}'))"#,
++                js_string!(r#"{"":2}"#),
++            ),
++            TestAction::run(
++                r#"var escaped = JSON.stringify(JSON.parse('{"ab":1}')) + JSON.stringify(JSON.parse('{"a\\u0062":2}')) + JSON.stringify(JSON.parse('{"ab":3}'));"#,
++            ),
++            TestAction::assert_eq("escaped", js_string!(r#"{"ab":1}{"ab":2}{"ab":3}"#)),
++            TestAction::run(
++                r#"var many = JSON.parse('[{"a":1},{"b":2},{"c":3},{"d":4},{"e":5},{"f":6},{"a":7}]');"#,
++            ),
++            TestAction::assert_eq(
++                "many.map(x => JSON.stringify(x)).join(',')",
++                js_string!(r#"{"a":1},{"b":2},{"c":3},{"d":4},{"e":5},{"f":6},{"a":7}"#),
++            ),
++            TestAction::assert(
++                r#"(() => { const o = JSON.parse('{"__proto__":1,"a":2}'); return Object.getPrototypeOf(o) === Object.prototype && Object.prototype.hasOwnProperty.call(o, "__proto__") && o.a === 2; })()"#,
++            ),
++        ]);
++    }
+ }
+
+ #[cfg(test)]

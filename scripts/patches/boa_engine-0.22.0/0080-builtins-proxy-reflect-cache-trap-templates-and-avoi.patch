@@ -1,0 +1,679 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 18:31:14 +0000
+Subject: [PATCH] builtins/proxy,reflect: cache trap templates and avoid
+ argument clones
+
+---
+ src/builtins/proxy/mod.rs   | 382 +++++++++++++++++++++++++++---------
+ src/builtins/proxy/tests.rs |  47 +++++
+ src/builtins/reflect/mod.rs |  98 +++++----
+ 3 files changed, 395 insertions(+), 132 deletions(-)
+
+diff --git a/src/builtins/proxy/mod.rs b/src/builtins/proxy/mod.rs
+index 9f5e7e1..7a63d24 100644
+--- a/src/builtins/proxy/mod.rs
++++ b/src/builtins/proxy/mod.rs
+@@ -22,7 +22,7 @@ use crate::{
+     js_string,
+     native_function::NativeFunction,
+     object::{
+-        IndexedProperties, JsData, JsFunction, JsObject, JsPrototype,
++        IndexedProperties, JsData, JsFunction, JsObject, JsPrototype, PropertyMap,
+         internal_methods::{
+             CallValue, InternalMethodPropertyContext, InternalObjectMethods,
+             ORDINARY_INTERNAL_METHODS, dense_length, has_ordinary_get_own_property,
+@@ -418,16 +418,45 @@ fn revoked_error() -> JsError {
+ // JavaScript traps must receive string or symbol property keys.
+ #[inline]
+ fn trap_key(key: &PropertyKey) -> JsValue {
+-    key.clone().into()
++    match key {
++        PropertyKey::String(string) => string.clone().into(),
++        PropertyKey::Symbol(symbol) => symbol.clone().into(),
++        PropertyKey::Index(index) => js_string!(index.get()).into(),
++    }
+ }
+
+-/// Borrows the target object held in a trap's argument array.
++/// Calls a trap with owned arguments pushed straight onto the VM stack, avoiding argument clones.
+ #[inline]
+-fn with_object_arg<R>(value: &JsValue, f: impl FnOnce(&JsObject) -> R) -> R {
+-    match value.with_object(f) {
+-        Some(result) => result,
+-        None => unreachable!("proxy trap target argument must be an object"),
++fn call_trap_owned<const N: usize>(
++    trap: &JsObject,
++    this: JsValue,
++    args: [JsValue; N],
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    context.vm.stack.push(this);
++    context.vm.stack.push(trap.clone());
++    for arg in args {
++        context.vm.stack.push(arg);
+     }
++    trap.call_prepared(N, context)
++}
++
++/// Fresh ordinary object from the cached template, with storage sized for the descriptor fields.
++#[inline]
++fn new_descriptor_object(context: &Context, capacity: usize) -> JsObject {
++    context
++        .intrinsics()
++        .templates()
++        .ordinary_object()
++        .create(crate::builtins::object::OrdinaryObject, Vec::with_capacity(capacity))
++        .upcast()
++}
++
++/// Inserts one data field into a fresh descriptor object without the define-property machinery.
++#[inline]
++fn insert_descriptor_field(properties: &mut PropertyMap, key: &PropertyKey, value: &JsValue) {
++    let inserted = properties.insert_new_data(key, value);
++    debug_assert!(inserted);
+ }
+
+ /// `FromPropertyDescriptor` from a borrowed descriptor, cloning each field once.
+@@ -436,24 +465,49 @@ fn descriptor_object_from_ref(
+     desc: &PropertyDescriptor,
+     context: &mut Context,
+ ) -> JsResult<JsValue> {
+-    let object = JsObject::with_object_proto(context.intrinsics());
+-    if let Some(value) = desc.value() {
+-        object.create_data_property_or_throw(js_string!("value"), value.clone(), context)?;
+-    }
+-    if let Some(writable) = desc.writable() {
+-        object.create_data_property_or_throw(js_string!("writable"), writable, context)?;
+-    }
+-    if let Some(get) = desc.get() {
+-        object.create_data_property_or_throw(js_string!("get"), get.clone(), context)?;
+-    }
+-    if let Some(set) = desc.set() {
+-        object.create_data_property_or_throw(js_string!("set"), set.clone(), context)?;
+-    }
+-    if let Some(enumerable) = desc.enumerable() {
+-        object.create_data_property_or_throw(js_string!("enumerable"), enumerable, context)?;
+-    }
+-    if let Some(configurable) = desc.configurable() {
+-        object.create_data_property_or_throw(js_string!("configurable"), configurable, context)?;
++    let field_count = usize::from(desc.value().is_some())
++        + usize::from(desc.writable().is_some())
++        + usize::from(desc.get().is_some())
++        + usize::from(desc.set().is_some())
++        + usize::from(desc.enumerable().is_some())
++        + usize::from(desc.configurable().is_some());
++    let object = new_descriptor_object(context, field_count);
++    {
++        let mut borrowed = object.borrow_mut();
++        let properties = borrowed.properties_mut();
++        if let Some(value) = desc.value() {
++            insert_descriptor_field(properties, &PropertyKey::String(js_string!("value")), value);
++        }
++        if let Some(writable) = desc.writable() {
++            let value = JsValue::from(writable);
++            insert_descriptor_field(
++                properties,
++                &PropertyKey::String(js_string!("writable")),
++                &value,
++            );
++        }
++        if let Some(get) = desc.get() {
++            insert_descriptor_field(properties, &PropertyKey::String(js_string!("get")), get);
++        }
++        if let Some(set) = desc.set() {
++            insert_descriptor_field(properties, &PropertyKey::String(js_string!("set")), set);
++        }
++        if let Some(enumerable) = desc.enumerable() {
++            let value = JsValue::from(enumerable);
++            insert_descriptor_field(
++                properties,
++                &PropertyKey::String(js_string!("enumerable")),
++                &value,
++            );
++        }
++        if let Some(configurable) = desc.configurable() {
++            let value = JsValue::from(configurable);
++            insert_descriptor_field(
++                properties,
++                &PropertyKey::String(js_string!("configurable")),
++                &value,
++            );
++        }
+     }
+     Ok(object.into())
+ }
+@@ -849,23 +903,25 @@ pub(crate) fn proxy_exotic_get_own_property(
+     };
+
+     // 7. Let trapResultObj be ? Call(trap, handler, « target, P »).
+-    let args = [JsValue::from(target), trap_key(key)];
+-    let trap_result_obj = trap.call(&JsValue::from(handler), &args, context)?;
++    let trap_result_obj = call_trap_owned(
++        &trap,
++        handler.into(),
++        [JsValue::from(target.clone()), trap_key(key)],
++        context,
++    )?;
+
+-    with_object_arg(&args[0], |target| {
+-        // 8. If Type(trapResultObj) is neither Object nor Undefined, throw a TypeError exception.
+-        if !trap_result_obj.is_object() && !trap_result_obj.is_undefined() {
+-            return Err(proxy_trap_type_error(
+-                "Proxy trap result is neither object nor undefined",
+-            ));
+-        }
++    // 8. If Type(trapResultObj) is neither Object nor Undefined, throw a TypeError exception.
++    if !trap_result_obj.is_object() && !trap_result_obj.is_undefined() {
++        return Err(proxy_trap_type_error(
++            "Proxy trap result is neither object nor undefined",
++        ));
++    }
+
+-        if trap_result_obj.is_undefined() {
+-            return proxy_exotic_get_own_property_undefined_result(target, key, context);
+-        }
++    if trap_result_obj.is_undefined() {
++        return proxy_exotic_get_own_property_undefined_result(&target, key, context);
++    }
+
+-        proxy_exotic_get_own_property_validate_result(target, key, trap_result_obj, context)
+-    })
++    proxy_exotic_get_own_property_validate_result(&target, key, trap_result_obj, context)
+ }
+
+ /// Validates a `getOwnPropertyDescriptor` trap result of `undefined`.
+@@ -915,13 +971,135 @@ fn proxy_exotic_get_own_property_undefined_result(
+     Ok(None)
+ }
+
++/// Own data field of an ordinary descriptor object; outer `None` falls back to the generic path.
++#[inline]
++fn lookup_descriptor_data_field(
++    properties: &PropertyMap,
++    key: &PropertyKey,
++) -> Option<Option<JsValue>> {
++    let Some(slot) = properties.shape.lookup(key) else {
++        return Some(None);
++    };
++    if slot.attributes.is_accessor_descriptor() {
++        return None;
++    }
++    let value = properties.storage.get(slot.index as usize)?.clone();
++    Some(Some(value))
++}
++
++/// Prototype chain cap matching `OrdinaryObject`'s descriptor fast path.
++const DESCRIPTOR_PROTOTYPE_LIMIT: usize = 64;
++
++/// `ToPropertyDescriptor` for an ordinary descriptor object with own plain data fields and no
++/// descriptor keys on its ordinary prototype chain. Returns `None` to keep generic errors.
++#[inline(never)]
++fn fast_ordinary_property_descriptor(obj: &JsObject) -> Option<PropertyDescriptor> {
++    if !obj.is_ordinary() || !has_ordinary_get_own_property(obj) {
++        return None;
++    }
++    let object = obj.borrow();
++    let properties = object.properties();
++    let enumerable =
++        lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("enumerable")))?
++            .map(|value| value.to_boolean());
++    let configurable =
++        lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("configurable")))?
++            .map(|value| value.to_boolean());
++    let value =
++        lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("value")))?;
++    let writable =
++        lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("writable")))?
++            .map(|value| value.to_boolean());
++    let get = lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("get")))?;
++    let set = lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("set")))?;
++    let prototype = object.prototype();
++    drop(object);
++
++    let mut prototype = prototype;
++    for _ in 0..DESCRIPTOR_PROTOTYPE_LIMIT {
++        let Some(proto) = prototype else {
++            break;
++        };
++        if !proto.is_ordinary() || !has_ordinary_get_own_property(&proto) {
++            return None;
++        }
++        {
++            let borrowed = proto.borrow();
++            let shape = &borrowed.properties().shape;
++            if (enumerable.is_none()
++                && shape
++                    .lookup(&PropertyKey::String(js_string!("enumerable")))
++                    .is_some())
++                || (configurable.is_none()
++                    && shape
++                        .lookup(&PropertyKey::String(js_string!("configurable")))
++                        .is_some())
++                || (value.is_none()
++                    && shape
++                        .lookup(&PropertyKey::String(js_string!("value")))
++                        .is_some())
++                || (writable.is_none()
++                    && shape
++                        .lookup(&PropertyKey::String(js_string!("writable")))
++                        .is_some())
++                || (get.is_none()
++                    && shape
++                        .lookup(&PropertyKey::String(js_string!("get")))
++                        .is_some())
++                || (set.is_none()
++                    && shape
++                        .lookup(&PropertyKey::String(js_string!("set")))
++                        .is_some())
++            {
++                return None;
++            }
++        }
++        prototype = proto.prototype();
++    }
++    if prototype.is_some() {
++        return None;
++    }
++
++    if let Some(ref getter) = get
++        && !getter.is_undefined()
++        && !getter.is_callable()
++    {
++        return None;
++    }
++    if let Some(ref setter) = set
++        && !setter.is_undefined()
++        && !setter.is_callable()
++    {
++        return None;
++    }
++    if (value.is_some() || writable.is_some()) && (get.is_some() || set.is_some()) {
++        return None;
++    }
++
++    Some(
++        PropertyDescriptor::builder()
++            .maybe_enumerable(enumerable)
++            .maybe_configurable(configurable)
++            .maybe_value(value)
++            .maybe_writable(writable)
++            .maybe_get(get)
++            .maybe_set(set)
++            .build(),
++    )
++}
++
+ /// Converts an object trap result into a descriptor without cloning its `Gc` handle.
+ #[inline(never)]
+ fn trap_result_property_descriptor(
+     trap_result_obj: &JsValue,
+     context: &mut Context,
+ ) -> JsResult<PropertyDescriptor> {
+-    match trap_result_obj.with_object(|obj| obj.to_property_descriptor(context)) {
++    match trap_result_obj.with_object(|obj| {
++        if let Some(desc) = fast_ordinary_property_descriptor(obj) {
++            return Ok(desc);
++        }
++        obj.to_property_descriptor(context)
++    }) {
+         Some(result) => result,
+         None => Err(proxy_trap_type_error(
+             "Proxy trap result is neither object nor undefined",
+@@ -1081,37 +1259,38 @@ pub(crate) fn proxy_exotic_define_own_property(
+     let desc_obj = descriptor_object_from_ref(&desc, context)?;
+
+     // 8. Let booleanTrapResult be ! ToBoolean(? Call(trap, handler, « target, P, descObj »)).
+-    let args = [JsValue::from(target), trap_key(key), desc_obj];
+-    let boolean_trap_result = trap
+-        .call(&JsValue::from(handler), &args, context)?
+-        .to_boolean();
++    let boolean_trap_result = call_trap_owned(
++        &trap,
++        handler.into(),
++        [JsValue::from(target.clone()), trap_key(key), desc_obj],
++        context,
++    )?
++    .to_boolean();
+
+     // 9. If booleanTrapResult is false, return false.
+     if !boolean_trap_result {
+         return Ok(false);
+     }
+
+-    with_object_arg(&args[0], |target| {
+-        // A configurable target descriptor is compatible with every descriptor, and an absent one
+-        // needs only an extensible target and a configurable request.
+-        if !matches!(desc.configurable(), Some(false)) {
+-            match ordinary_target_own_property(target, key) {
+-                OrdinaryTargetOwnProperty::Configurable
+-                    if target_has_ordinary_is_extensible(target) =>
+-                {
+-                    return Ok(true);
+-                }
+-                OrdinaryTargetOwnProperty::Missing
+-                    if target_is_extensible_ordinary(target) == Some(true) =>
+-                {
+-                    return Ok(true);
+-                }
+-                _ => {}
++    // A configurable target descriptor is compatible with every descriptor, and an absent one
++    // needs only an extensible target and a configurable request.
++    if !matches!(desc.configurable(), Some(false)) {
++        match ordinary_target_own_property(&target, key) {
++            OrdinaryTargetOwnProperty::Configurable
++                if target_has_ordinary_is_extensible(&target) =>
++            {
++                return Ok(true);
++            }
++            OrdinaryTargetOwnProperty::Missing
++                if target_is_extensible_ordinary(&target) == Some(true) =>
++            {
++                return Ok(true);
+             }
++            _ => {}
+         }
++    }
+
+-        proxy_exotic_define_own_property_check_invariants(target, key, &desc, context)
+-    })
++    proxy_exotic_define_own_property_check_invariants(&target, key, &desc, context)
+ }
+
+ /// Validates a successful `defineProperty` trap result against the target.
+@@ -1221,13 +1400,14 @@ pub(crate) fn proxy_exotic_has_property(
+             };
+
+             // 7. Let booleanTrapResult be ! ToBoolean(? Call(trap, handler, « target, P »)).
+-            let args = [JsValue::from(target), trap_key(key)];
+-            let boolean_trap_result = trap
+-                .call(&JsValue::from(handler), &args, context)?
+-                .to_boolean();
+-            with_object_arg(&args[0], |target| {
+-                finish_proxy_has_property(target, key, boolean_trap_result, context)
+-            })
++            let boolean_trap_result = call_trap_owned(
++                &trap,
++                handler.into(),
++                [JsValue::from(target.clone()), trap_key(key)],
++                context,
++            )?
++            .to_boolean();
++            finish_proxy_has_property(&target, key, boolean_trap_result, context)
+         }
+     }
+ }
+@@ -1349,11 +1529,13 @@ pub(crate) fn proxy_exotic_get(
+             };
+
+             // 7. Let trapResult be ? Call(trap, handler, « target, P, Receiver »).
+-            let args = [JsValue::from(target), trap_key(key), receiver];
+-            let trap_result = trap.call(&JsValue::from(handler), &args, context)?;
+-            with_object_arg(&args[0], |target| {
+-                finish_proxy_get_result(target, key, trap_result, context)
+-            })
++            let trap_result = call_trap_owned(
++                &trap,
++                handler.into(),
++                [JsValue::from(target.clone()), trap_key(key), receiver],
++                context,
++            )?;
++            finish_proxy_get_result(&target, key, trap_result, context)
+         }
+     }
+ }
+@@ -1457,18 +1639,19 @@ pub(crate) fn proxy_exotic_set(
+             };
+
+             // 7. Let booleanTrapResult be ! ToBoolean(? Call(trap, handler, « target, P, V, Receiver »)).
+-            let args = [
+-                JsValue::from(target),
+-                trap_key(&key),
+-                value.clone(),
+-                receiver,
+-            ];
+-            let boolean_trap_result = trap
+-                .call(&JsValue::from(handler), &args, context)?
+-                .to_boolean();
+-            with_object_arg(&args[0], |target| {
+-                finish_proxy_set_result(target, &key, &value, boolean_trap_result, context)
+-            })
++            let boolean_trap_result = call_trap_owned(
++                &trap,
++                handler.into(),
++                [
++                    JsValue::from(target.clone()),
++                    trap_key(&key),
++                    value.clone(),
++                    receiver,
++                ],
++                context,
++            )?
++            .to_boolean();
++            finish_proxy_set_result(&target, &key, &value, boolean_trap_result, context)
+         }
+     }
+ }
+@@ -1574,13 +1757,14 @@ pub(crate) fn proxy_exotic_delete(
+     };
+
+     // 7. Let booleanTrapResult be ! ToBoolean(? Call(trap, handler, « target, P »)).
+-    let args = [JsValue::from(target), trap_key(key)];
+-    let boolean_trap_result = trap
+-        .call(&JsValue::from(handler), &args, context)?
+-        .to_boolean();
+-    with_object_arg(&args[0], |target| {
+-        finish_proxy_delete_result(target, key, boolean_trap_result, context)
+-    })
++    let boolean_trap_result = call_trap_owned(
++        &trap,
++        handler.into(),
++        [JsValue::from(target.clone()), trap_key(key)],
++        context,
++    )?
++    .to_boolean();
++    finish_proxy_delete_result(&target, key, boolean_trap_result, context)
+ }
+
+ /// Validates a successful `deleteProperty` trap result against the target.
+@@ -1675,14 +1859,16 @@ pub(crate) fn proxy_exotic_own_property_keys(
+     };
+
+     // 7. Let trapResultArray be ? Call(trap, handler, « target »).
+-    let args = [JsValue::from(target)];
+-    let trap_result_array = trap.call(&JsValue::from(handler), &args, context)?;
++    let trap_result_array = call_trap_owned(
++        &trap,
++        handler.into(),
++        [JsValue::from(target.clone())],
++        context,
++    )?;
+
+     // 8. Let trapResult be ? CreateListFromArrayLike(trapResultArray, « String, Symbol »).
+     let trap_result_raw = create_own_keys_list(&trap_result_array, context)?;
+-    with_object_arg(&args[0], |target| {
+-        proxy_exotic_own_property_keys_validate(target, trap_result_raw, context)
+-    })
++    proxy_exotic_own_property_keys_validate(&target, trap_result_raw, context)
+ }
+
+ /// Runs the duplicate check and invariant validation for an `ownKeys` trap result.
+diff --git a/src/builtins/proxy/tests.rs b/src/builtins/proxy/tests.rs
+index e65ab8b..74b885e 100644
+--- a/src/builtins/proxy/tests.rs
++++ b/src/builtins/proxy/tests.rs
+@@ -27,6 +27,53 @@ fn traps_receive_string_indices_and_unchanged_symbols() {
+     "#})]);
+ }
+
++#[test]
++fn handler_getter_and_nested_proxy_observe_each_lookup() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            let lookups = 0;
++            const target = { x: 42 };
++            const inner = new Proxy(target, {
++                get(target, key, receiver) { return Reflect.get(target, key, receiver); }
++            });
++            const handler = {
++                get get() {
++                    if (this !== handler) throw new Error("wrong receiver");
++                    lookups++;
++                    return (target, key, receiver) => Reflect.get(target, key, receiver);
++                }
++            };
++            const outer = new Proxy(inner, handler);
++            return outer.x === 42 && outer.x === 42 && lookups === 2;
++        })()
++    "#})]);
++}
++
++#[test]
++fn revoked_and_frozen_targets_keep_proxy_invariants() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const throwsTypeError = f => {
++                try { f(); return false; } catch (error) { return error instanceof TypeError; }
++            };
++            const { proxy, revoke } = Proxy.revocable({}, {});
++            revoke();
++            if (!throwsTypeError(() => proxy.x)) return false;
++
++            const target = Object.freeze({ x: 1 });
++            const badGet = new Proxy(target, { get() { return 2; } });
++            const badSet = new Proxy(target, { set() { return true; } });
++            const good = new Proxy(target, {
++                get() { return 1; },
++                set() { return true; }
++            });
++            return throwsTypeError(() => badGet.x)
++                && throwsTypeError(() => Reflect.set(badSet, "x", 2))
++                && good.x === 1 && Reflect.set(good, "x", 1);
++        })()
++    "#})]);
++}
++
+ #[test]
+ fn proxy_cannot_report_non_configurable_as_configurable() {
+     run_test_actions([TestAction::assert_native_error(
+diff --git a/src/builtins/reflect/mod.rs b/src/builtins/reflect/mod.rs
+index c12e437..0918772 100644
+--- a/src/builtins/reflect/mod.rs
++++ b/src/builtins/reflect/mod.rs
+@@ -323,29 +323,55 @@ fn ordinary_delete_property(target: &JsObject, key: &PropertyKey) -> Option<bool
+     Some(borrowed.properties_mut().delete_own_property(key))
+ }
+
++/// Fresh ordinary object from the cached template, with storage sized for the descriptor fields.
++#[inline]
++fn ordinary_descriptor_object(context: &Context, capacity: usize) -> JsObject {
++    context
++        .intrinsics()
++        .templates()
++        .ordinary_object()
++        .create(builtins::object::OrdinaryObject, Vec::with_capacity(capacity))
++        .upcast()
++}
++
++/// Inserts one data field into a fresh descriptor object without the define-property machinery.
++#[inline]
++fn insert_descriptor_field(
++    properties: &mut crate::object::PropertyMap,
++    key: &PropertyKey,
++    value: &JsValue,
++) {
++    let inserted = properties.insert_new_data(key, value);
++    debug_assert!(inserted);
++}
++
+ /// Builds the descriptor object for an ordinary data property.
+ fn ordinary_data_descriptor_object(
+     value: JsValue,
+     attributes: SlotAttributes,
+     context: &mut Context,
+ ) -> JsResult<JsValue> {
+-    let object = JsObject::with_object_proto(context.intrinsics());
+-    object.create_data_property_or_throw(js_string!("value"), value, context)?;
+-    object.create_data_property_or_throw(
+-        js_string!("writable"),
+-        attributes.contains(SlotAttributes::WRITABLE),
+-        context,
+-    )?;
+-    object.create_data_property_or_throw(
+-        js_string!("enumerable"),
+-        attributes.contains(SlotAttributes::ENUMERABLE),
+-        context,
+-    )?;
+-    object.create_data_property_or_throw(
+-        js_string!("configurable"),
+-        attributes.contains(SlotAttributes::CONFIGURABLE),
+-        context,
+-    )?;
++    let object = ordinary_descriptor_object(context, 4);
++    {
++        let mut borrowed = object.borrow_mut();
++        let properties = borrowed.properties_mut();
++        insert_descriptor_field(properties, &PropertyKey::String(js_string!("value")), &value);
++        insert_descriptor_field(
++            properties,
++            &PropertyKey::String(js_string!("writable")),
++            &JsValue::from(attributes.contains(SlotAttributes::WRITABLE)),
++        );
++        insert_descriptor_field(
++            properties,
++            &PropertyKey::String(js_string!("enumerable")),
++            &JsValue::from(attributes.contains(SlotAttributes::ENUMERABLE)),
++        );
++        insert_descriptor_field(
++            properties,
++            &PropertyKey::String(js_string!("configurable")),
++            &JsValue::from(attributes.contains(SlotAttributes::CONFIGURABLE)),
++        );
++    }
+     Ok(object.into())
+ }
+
+@@ -356,22 +382,26 @@ fn ordinary_accessor_descriptor_object(
+     attributes: SlotAttributes,
+     context: &mut Context,
+ ) -> JsResult<JsValue> {
+-    let object = JsObject::with_object_proto(context.intrinsics());
+-    if let Some(get) = get {
+-        object.create_data_property_or_throw(js_string!("get"), get, context)?;
+-    }
+-    if let Some(set) = set {
+-        object.create_data_property_or_throw(js_string!("set"), set, context)?;
+-    }
+-    object.create_data_property_or_throw(
+-        js_string!("enumerable"),
+-        attributes.contains(SlotAttributes::ENUMERABLE),
+-        context,
+-    )?;
+-    object.create_data_property_or_throw(
+-        js_string!("configurable"),
+-        attributes.contains(SlotAttributes::CONFIGURABLE),
+-        context,
+-    )?;
++    let object = ordinary_descriptor_object(context, 4);
++    {
++        let mut borrowed = object.borrow_mut();
++        let properties = borrowed.properties_mut();
++        if let Some(get) = get {
++            insert_descriptor_field(properties, &PropertyKey::String(js_string!("get")), &get);
++        }
++        if let Some(set) = set {
++            insert_descriptor_field(properties, &PropertyKey::String(js_string!("set")), &set);
++        }
++        insert_descriptor_field(
++            properties,
++            &PropertyKey::String(js_string!("enumerable")),
++            &JsValue::from(attributes.contains(SlotAttributes::ENUMERABLE)),
++        );
++        insert_descriptor_field(
++            properties,
++            &PropertyKey::String(js_string!("configurable")),
++            &JsValue::from(attributes.contains(SlotAttributes::CONFIGURABLE)),
++        );
++    }
+     Ok(object.into())
+ }

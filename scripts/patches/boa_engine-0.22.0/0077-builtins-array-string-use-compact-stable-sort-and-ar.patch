@@ -1,0 +1,490 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 18:31:13 +0000
+Subject: [PATCH] builtins/array,string: use compact stable sort and arrow
+ numeric comparator
+
+---
+ src/builtins/array/mod.rs   | 268 ++++++++++++++++++++++++------------
+ src/builtins/array/tests.rs |  80 +++++++++++
+ src/builtins/string/mod.rs  |  11 ++
+ 3 files changed, 273 insertions(+), 86 deletions(-)
+
+diff --git a/src/builtins/array/mod.rs b/src/builtins/array/mod.rs
+index 0cdd6df..a2d4713 100644
+--- a/src/builtins/array/mod.rs
++++ b/src/builtins/array/mod.rs
+@@ -1601,6 +1601,96 @@ fn compare_string_or_undefined(a: &JsValue, b: &JsValue) -> Ordering {
+     }
+ }
+
++/// Kitesurf: stable insertion/bottom-up merge sort with a compact stack frame.
++/// Replaces core slice sorts whose `quicksort::<JsValue, …>` and `driftsort_main`
++/// instantiations carry large Wasm frames.
++fn sort_compact<T: Default>(items: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
++    const INSERTION_SORT_MAX: usize = 16;
++    const BINARY_INSERTION_SORT_MAX: usize = 128;
++    let len = items.len();
++    if len < 2 {
++        return;
++    }
++    if len <= INSERTION_SORT_MAX {
++        let mut i = 1;
++        while i < len {
++            let mut j = i;
++            while j > 0 && cmp(&items[j - 1], &items[j]) == Ordering::Greater {
++                items.swap(j - 1, j);
++                j -= 1;
++            }
++            i += 1;
++        }
++        return;
++    }
++    if len <= BINARY_INSERTION_SORT_MAX {
++        let mut i = 1;
++        while i < len {
++            let item = std::mem::take(&mut items[i]);
++            let mut lo = 0;
++            let mut hi = i;
++            while lo < hi {
++                let mid = (lo + hi) / 2;
++                if cmp(&items[mid], &item) == Ordering::Greater {
++                    hi = mid;
++                } else {
++                    lo = mid + 1;
++                }
++            }
++            let mut j = i;
++            while j > lo {
++                items[j] = std::mem::take(&mut items[j - 1]);
++                j -= 1;
++            }
++            items[lo] = item;
++            i += 1;
++        }
++        return;
++    }
++    let mut buf: Vec<T> = (0..len).map(|_| T::default()).collect();
++    let mut width = 1usize;
++    let mut in_items = true;
++    while width < len {
++        let (src, dst): (&mut [T], &mut [T]) = if in_items {
++            (&mut *items, &mut buf[..])
++        } else {
++            (&mut buf[..], &mut *items)
++        };
++        let mut i = 0;
++        while i < len {
++            let mid = (i + width).min(len);
++            let end = (i + width * 2).min(len);
++            let (mut a, mut b, mut k) = (i, mid, i);
++            while a < mid && b < end {
++                if cmp(&src[a], &src[b]) == Ordering::Greater {
++                    dst[k] = std::mem::take(&mut src[b]);
++                    b += 1;
++                } else {
++                    dst[k] = std::mem::take(&mut src[a]);
++                    a += 1;
++                }
++                k += 1;
++            }
++            while a < mid {
++                dst[k] = std::mem::take(&mut src[a]);
++                a += 1;
++                k += 1;
++            }
++            while b < end {
++                dst[k] = std::mem::take(&mut src[b]);
++                b += 1;
++                k += 1;
++            }
++            i = end;
++        }
++        in_items = !in_items;
++        width *= 2;
++    }
++    if !in_items {
++        items.swap_with_slice(&mut buf);
++    }
++}
++
+ /// Kitesurf: sort a dense array without per-element `HasProperty`/`Get`/`Set`.
+ ///
+ /// `None` keeps the caller on the generic path and only happens before any user code runs.
+@@ -1653,7 +1743,7 @@ fn sort_dense_default(array: &JsObject, len: usize) -> JsResult<Option<JsValue>>
+                         .iter()
+                         .all(|value| value.is_string() || value.is_undefined()) =>
+             {
+-                elements.sort_by(compare_string_or_undefined);
++                sort_compact(elements, compare_string_or_undefined);
+                 true
+             }
+             _ => false,
+@@ -1818,22 +1908,11 @@ fn string_comparator(cmp: &JsObject) -> bool {
+     {
+         return false;
+     }
+-    matches!(
+-        (
+-            iter.next(),
+-            iter.next(),
+-            iter.next(),
+-            iter.next(),
+-            iter.next()
+-        ),
+-        (
+-            Some((_, _, Instruction::CheckReturn)),
+-            Some((_, _, Instruction::Return)),
+-            Some((_, _, Instruction::CheckReturn)),
+-            Some((_, _, Instruction::Return)),
+-            None
+-        )
+-    )
++    matches!(iter.next(), Some((_, _, Instruction::CheckReturn)))
++        && matches!(iter.next(), Some((_, _, Instruction::Return)))
++        && matches!(iter.next(), Some((_, _, Instruction::CheckReturn)))
++        && matches!(iter.next(), Some((_, _, Instruction::Return)))
++        && iter.next().is_none()
+ }
+
+ /// Kitesurf: sort a dense all-string array in place for a proven string comparator.
+@@ -1884,7 +1963,7 @@ fn sort_dense_strings(
+         if elements.len() != len || !elements.iter().all(JsValue::is_string) {
+             return Ok(None);
+         }
+-        elements.sort_unstable_by(|a, b| {
++        sort_compact(elements, |a, b| {
+             a.with_string(|x| b.with_string(|y| x.cmp(y)).unwrap_or(Ordering::Equal))
+                 .unwrap_or(Ordering::Equal)
+         });
+@@ -1892,6 +1971,74 @@ fn sort_dense_strings(
+     Ok(Some(array.clone().into()))
+ }
+
++/// Kitesurf: recognizes `return a - b` and `return b - a`, including arrow bodies.
++#[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
++#[inline(never)]
++fn sort_numeric_comparator(cmp: &JsObject) -> Option<bool> {
++    if let Some(descending) = crate::vm::numeric_comparator(cmp) {
++        return Some(descending);
++    }
++    use crate::vm::{CodeBlockFlags, Instruction, InstructionIterator};
++    let func = cmp.downcast_ref::<crate::builtins::function::OrdinaryFunction>()?;
++    let code = &func.code;
++    let flags = code.flags.get();
++    if !flags.contains(CodeBlockFlags::KS_RAN)
++        || flags.intersects(
++            CodeBlockFlags::IS_CLASS_CONSTRUCTOR
++                | CodeBlockFlags::HAS_BINDING_IDENTIFIER
++                | CodeBlockFlags::HAS_FUNCTION_SCOPE
++                | CodeBlockFlags::IS_ASYNC
++                | CodeBlockFlags::IS_GENERATOR,
++        )
++        || code.bytecode.is_packed()
++        || code
++            .resident_body()
++            .is_none_or(|body| !body.handlers.is_empty())
++    {
++        return None;
++    }
++    let mut iter = InstructionIterator::new(&code.bytecode);
++    let Some((_, _, Instruction::GetArgument { index, dst: first })) = iter.next() else {
++        return None;
++    };
++    if usize::from(index) != 0 {
++        return None;
++    }
++    let Some((_, _, Instruction::GetArgument { index, dst: second })) = iter.next() else {
++        return None;
++    };
++    if usize::from(index) != 1 || usize::from(second) == usize::from(first) {
++        return None;
++    }
++    let Some((_, _, Instruction::Sub { dst, lhs, rhs })) = iter.next() else {
++        return None;
++    };
++    if usize::from(dst) == usize::from(first) || usize::from(dst) == usize::from(second) {
++        return None;
++    }
++    let Some((_, _, Instruction::SetAccumulator { src })) = iter.next() else {
++        return None;
++    };
++    if usize::from(src) != usize::from(dst)
++        || !matches!(iter.next(), Some((_, _, Instruction::Return)))
++        || !matches!(iter.next(), Some((_, _, Instruction::Return)))
++        || iter.next().is_some()
++    {
++        return None;
++    }
++    let (first, second, lhs, rhs) = (
++        usize::from(first),
++        usize::from(second),
++        usize::from(lhs),
++        usize::from(rhs),
++    );
++    match (lhs, rhs) {
++        (x, y) if x == first && y == second => Some(false),
++        (x, y) if x == second && y == first => Some(true),
++        _ => None,
++    }
++}
++
+ /// Kitesurf: dispatch `sort`'s proven-pure comparators before the snapshot path.
+ #[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
+ #[inline(never)]
+@@ -1901,7 +2048,7 @@ fn sort_dense_proven(
+     comparefn: &JsObject,
+     context: &mut Context,
+ ) -> JsResult<Option<JsValue>> {
+-    if let Some(descending) = crate::vm::numeric_comparator(comparefn)
++    if let Some(descending) = sort_numeric_comparator(comparefn)
+         && let Some(result) = sort_dense_numeric_i32(array, len, comparefn, descending, context)?
+     {
+         return Ok(Some(result));
+@@ -1957,7 +2104,7 @@ fn sort_dense_compare(
+         }
+     });
+     sort_err?;
+-    if sort_write_dense(array, &sorted, len) {
++    if sort_write_dense(array, &mut sorted, len) {
+         return Ok(Some(array.clone().into()));
+     }
+     Array::sort_write_back(array, sorted, len as u64, context)?;
+@@ -1966,7 +2113,7 @@ fn sort_dense_compare(
+
+ /// Kitesurf: write a sorted snapshot back into dense storage, or report that the array changed.
+ #[inline(never)]
+-fn sort_write_dense(array: &JsObject, sorted: &[JsValue], len: usize) -> bool {
++fn sort_write_dense(array: &JsObject, sorted: &mut [JsValue], len: usize) -> bool {
+     if sorted.len() != len {
+         return false;
+     }
+@@ -1986,7 +2133,9 @@ fn sort_write_dense(array: &JsObject, sorted: &[JsValue], len: usize) -> bool {
+             if elements.len() != len {
+                 return false;
+             }
+-            elements.clone_from_slice(sorted);
++            for (slot, value) in elements.iter_mut().zip(sorted.iter_mut()) {
++                std::mem::swap(slot, value);
++            }
+             true
+         }
+         IndexedProperties::DenseI32(elements) => {
+@@ -5512,9 +5661,7 @@ impl Array {
+         // std's driftsort panics on an incoherent comparator (NaN returns,
+         // mutation), which the spec allows; under panic=unwind that poisons the VM.
+         let mut sort_err = Ok(());
+-        let mut sort_compare = sort_compare;
+-        let sort_compare: &mut dyn FnMut(&JsValue, &JsValue, &mut Context) -> JsResult<Ordering> =
+-            &mut sort_compare;
++        let sort_compare = sort_compare;
+         Self::ks_tolerant_sort_by(&mut items, &mut |x, y| {
+             if sort_err.is_ok() {
+                 sort_compare(x, y, context).unwrap_or_else(|err| {
+@@ -5533,65 +5680,11 @@ impl Array {
+
+     /// Stable bottom-up merge sort that never verifies comparator coherence,
+     /// so any comparefn yields some permutation (the spec's implementation-defined order).
+-    fn ks_tolerant_sort_by(
++    fn ks_tolerant_sort_by<F: FnMut(&JsValue, &JsValue) -> Ordering>(
+         items: &mut [JsValue],
+-        cmp: &mut dyn FnMut(&JsValue, &JsValue) -> Ordering,
++        cmp: &mut F,
+     ) {
+-        fn merge_pass(
+-            src: &mut [JsValue],
+-            dst: &mut [JsValue],
+-            width: usize,
+-            cmp: &mut dyn FnMut(&JsValue, &JsValue) -> Ordering,
+-        ) {
+-            let len = src.len();
+-            let mut i = 0;
+-            while i < len {
+-                let mid = (i + width).min(len);
+-                let end = (i + 2 * width).min(len);
+-                let (mut a, mut b, mut k) = (i, mid, i);
+-                while a < mid && b < end {
+-                    if cmp(&src[a], &src[b]) == Ordering::Greater {
+-                        dst[k] = std::mem::take(&mut src[b]);
+-                        b += 1;
+-                    } else {
+-                        dst[k] = std::mem::take(&mut src[a]);
+-                        a += 1;
+-                    }
+-                    k += 1;
+-                }
+-                while a < mid {
+-                    dst[k] = std::mem::take(&mut src[a]);
+-                    a += 1;
+-                    k += 1;
+-                }
+-                while b < end {
+-                    dst[k] = std::mem::take(&mut src[b]);
+-                    b += 1;
+-                    k += 1;
+-                }
+-                i = end;
+-            }
+-        }
+-
+-        let len = items.len();
+-        if len < 2 {
+-            return;
+-        }
+-        let mut buf: Vec<JsValue> = vec![JsValue::undefined(); len];
+-        let mut width = 1usize;
+-        let mut in_items = true;
+-        while width < len {
+-            if in_items {
+-                merge_pass(items, &mut buf, width, cmp);
+-            } else {
+-                merge_pass(&mut buf, items, width, cmp);
+-            }
+-            in_items = !in_items;
+-            width *= 2;
+-        }
+-        if !in_items {
+-            items.swap_with_slice(&mut buf);
+-        }
++        sort_compact(items, |x, y| cmp(x, y));
+     }
+
+     /// Array.prototype.sort ( comparefn )
+@@ -6293,7 +6386,7 @@ fn array_comparator(
+         let result = compare_array_elements(x, y, comparefn, context)?;
+         #[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
+         if reverse.get().is_none() && !x.is_undefined() && !y.is_undefined() {
+-            let _ = reverse.set(comparefn.and_then(crate::vm::numeric_comparator));
++            let _ = reverse.set(comparefn.and_then(sort_numeric_comparator));
+         }
+         Ok(result)
+     }
+@@ -6322,9 +6415,12 @@ fn compare_array_elements(
+     if let Some(cmp) = comparefn {
+         let args = [x.clone(), y.clone()];
+         //     a. Let v be ? ToNumber(? Call(comparefn, undefined, « x, y »)).
+-        let v = cmp
+-            .call(&JsValue::undefined(), &args, context)?
+-            .to_number(context)?;
++        let v = cmp.call(&JsValue::undefined(), &args, context)?;
++        let v = if let Some(number) = v.as_number() {
++            number
++        } else {
++            v.to_number(context)?
++        };
+         //     b. If v is NaN, return +0𝔽.
+         //     c. Return v.
+         return Ok(v.partial_cmp(&0.0).unwrap_or(Ordering::Equal));
+diff --git a/src/builtins/array/tests.rs b/src/builtins/array/tests.rs
+index 720a935..373a269 100644
+--- a/src/builtins/array/tests.rs
++++ b/src/builtins/array/tests.rs
+@@ -1090,6 +1090,86 @@ fn array_sort() {
+     ]);
+ }
+
++#[test]
++fn array_sort_stability_and_fallbacks() {
++    run_test_actions([
++        TestAction::assert(indoc! {r#"
++            (function () {
++                const values = [{ key: 1, id: 0 }, { key: 0, id: 1 },
++                                { key: 1, id: 2 }, { key: 0, id: 3 }];
++                return values.sort((a, b) => a.key - b.key).map(x => x.id).join() === "1,3,0,2";
++            })()
++        "#}),
++        TestAction::assert(indoc! {r#"
++            (function () {
++                const values = ["b", , undefined, "a", , undefined];
++                values.sort();
++                return values[0] === "a" && values[1] === "b" &&
++                    2 in values && 3 in values && !(4 in values) && !(5 in values) &&
++                    values[2] === undefined && values[3] === undefined;
++            })()
++        "#}),
++        TestAction::assert(indoc! {r#"
++            (function () {
++                let n = 0;
++                const values = Array.from({ length: 80 }, (_, i) => i);
++                values.sort(() => ++n % 2 ? -1 : 1);
++                return values.length === 80 && n > 0;
++            })()
++        "#}),
++        TestAction::assert(indoc! {r#"
++            (function () {
++                const values = [];
++                for (let i = 0; i < 200; i++) values.push({ key: (i * 37) % 5, id: i });
++                values.sort((a, b) => a.key - b.key);
++                for (let i = 1; i < values.length; i++) {
++                    if (values[i - 1].key === values[i].key && values[i - 1].id > values[i].id) {
++                        return false;
++                    }
++                }
++                return values.length === 200;
++            })()
++        "#}),
++        TestAction::assert(indoc! {r#"
++            (function () {
++                const error = {};
++                const value = { toString() { throw error; } };
++                try { [value, "a"].sort(); } catch (e) { return e === error; }
++                return false;
++            })()
++        "#}),
++        TestAction::assert(indoc! {r#"
++            (function () {
++                const error = {};
++                try { [2, 1].sort(() => { throw error; }); } catch (e) { return e === error; }
++                return false;
++            })()
++        "#}),
++        TestAction::assert(indoc! {r#"
++            (function () {
++                let calls = 0;
++                const value = { toString() { calls++; return "a"; } };
++                return ["b", value].sort()[0] === value && calls > 0;
++            })()
++        "#}),
++        TestAction::assert(indoc! {r#"
++            (function () {
++                const values = ["\uE000", "\uD83D\uDE00", "\u00FF", "a", "\u0100"];
++                return values.sort().join() === "a,\u00FF,\u0100,\uD83D\uDE00,\uE000";
++            })()
++        "#}),
++        TestAction::assert(indoc! {r#"
++            (function () {
++                function compare(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
++                const values = ["\uE000", "\uD83D\uDE00", "\u00FF", "a", "\u0100", "a"];
++                values.sort(compare);
++                values.reverse();
++                return values.sort(compare).join() === "a,a,\u00FF,\u0100,\uD83D\uDE00,\uE000";
++            })()
++        "#}),
++    ]);
++}
++
+ #[test]
+ fn array_of_neg_zero() {
+     run_test_actions([
+diff --git a/src/builtins/string/mod.rs b/src/builtins/string/mod.rs
+index 5e7bba2..2d600fb 100644
+--- a/src/builtins/string/mod.rs
++++ b/src/builtins/string/mod.rs
+@@ -3300,6 +3300,17 @@ fn case_string<const UPPER: bool>(string: &JsString) -> JsString {
+                 if !needs_change {
+                     return string.clone_ref();
+                 }
++                if bytes.len() <= 64 {
++                    return JsString::from_latin1_with(bytes.len(), |builder| {
++                        for &b in bytes {
++                            builder.push(if UPPER {
++                                b.to_ascii_uppercase()
++                            } else {
++                                b.to_ascii_lowercase()
++                            });
++                        }
++                    });
++                }
+                 JsString::from_latin1_map(bytes, |b| {
+                     if UPPER {
+                         b.to_ascii_uppercase()

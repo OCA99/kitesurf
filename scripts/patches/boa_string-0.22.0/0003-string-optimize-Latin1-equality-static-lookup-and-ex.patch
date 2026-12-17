@@ -1,0 +1,640 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 18:31:11 +0000
+Subject: [PATCH] string: optimize Latin1 equality, static lookup and exact
+ builder
+
+---
+ src/builder.rs |  46 ++++++++++++-----
+ src/common.rs  | 123 ++++++++++++++++++++++++++++---------------
+ src/lib.rs     |  67 ++++++++++++++++--------
+ src/str.rs     | 138 ++++++++++++++++++++++++++++++-------------------
+ src/tests.rs   |  51 +++++++++++++++++-
+ 5 files changed, 296 insertions(+), 129 deletions(-)
+
+diff --git a/src/builder.rs b/src/builder.rs
+index 96acb7b..9445377 100644
+--- a/src/builder.rs
++++ b/src/builder.rs
+@@ -332,21 +332,32 @@ impl<D: InternalStringType> JsStringBuilder<D> {
+         }
+     }
+
+-    /// Builds `JsString` from `JsStringBuilder`
++    /// Builds `JsString` from `JsStringBuilder`.
++    ///
++    /// `EXACT` skips the shrink-to-fit layout check when the caller guarantees the allocation
++    /// layout already matches `len` (a builder created with `with_capacity(len)` and filled).
+     #[inline]
+     #[must_use]
+-    fn build_inner(mut self) -> JsString {
+-        if self.is_empty() {
+-            return JsString::default();
++    fn build_inner<const EXACT: bool>(mut self) -> JsString {
++        if EXACT {
++            debug_assert!(!self.is_empty());
++            debug_assert_eq!(
++                self.capacity(),
++                Self::capacity_from_layout(Self::new_layout(self.len()))
++            );
++        } else {
++            if self.is_empty() {
++                return JsString::default();
++            }
++            let len = self.len();
++            // Shrink to fit the length, unless the padded allocation layout is already exact.
++            let layout = Self::new_layout(len);
++            if Self::capacity_from_layout(layout) != self.capacity() {
++                self.allocate_inner(layout);
++            }
+         }
+         let len = self.len();
+
+-        // Shrink to fit the length, unless the padded allocation layout is already exact.
+-        let layout = Self::new_layout(len);
+-        if Self::capacity_from_layout(layout) != self.capacity() {
+-            self.allocate_inner(layout);
+-        }
+-
+         let inner = self.inner;
+
+         // SAFETY:
+@@ -554,7 +565,7 @@ impl Latin1JsStringBuilder {
+     #[must_use]
+     pub fn build(self) -> Option<JsString> {
+         if self.is_ascii() {
+-            Some(self.build_inner())
++            Some(self.build_inner::<false>())
+         } else {
+             None
+         }
+@@ -572,7 +583,7 @@ impl Latin1JsStringBuilder {
+     #[inline]
+     #[must_use]
+     pub unsafe fn build_as_latin1(self) -> JsString {
+-        self.build_inner()
++        self.build_inner::<false>()
+     }
+
+     /// Builds a Latin-1 encoded `JsString` from this builder.
+@@ -581,7 +592,14 @@ impl Latin1JsStringBuilder {
+     #[inline]
+     #[must_use]
+     pub fn build_latin1(self) -> JsString {
+-        self.build_inner()
++        self.build_inner::<false>()
++    }
++
++    /// Builds a non-empty Latin-1 encoded `JsString` whose allocation was created with
++    /// `with_capacity(self.len())` and filled to that length, skipping the shrink check.
++    #[inline]
++    pub(crate) fn build_latin1_exact(self) -> JsString {
++        self.build_inner::<true>()
+     }
+ }
+
+@@ -603,7 +621,7 @@ impl Utf16JsStringBuilder {
+     #[inline]
+     #[must_use]
+     pub fn build(self) -> JsString {
+-        self.build_inner()
++        self.build_inner::<false>()
+     }
+ }
+
+diff --git a/src/common.rs b/src/common.rs
+index e64404f..838ff7b 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -81,38 +81,21 @@ impl StaticJsStrings {
+         }
+     }
+
++    /// Gets the `JsString` for a Latin1 byte slice, or `None` if not static.
++    #[inline]
++    pub(crate) fn get_latin1(bytes: &[u8]) -> Option<JsString> {
++        match find_static_latin1(bytes) {
++            StaticLookup::Empty => Some(Self::EMPTY_STRING),
++            StaticLookup::Found(static_str) => Some(JsString::from_static(static_str)),
++            StaticLookup::Missing => None,
++        }
++    }
++
+     /// Classifies `string` as empty, static, or not static.
+     #[inline]
+     fn find_static(string: &JsStr<'_>) -> StaticLookup {
+-        let last = match string.variant() {
+-            JsStrVariant::Latin1(bytes) => {
+-                let len = bytes.len();
+-                if len == 0 {
+-                    return StaticLookup::Empty;
+-                }
+-                if len > MAX_STATIC_LENGTH {
+-                    return StaticLookup::Missing;
+-                }
+-                let first = u16::from(bytes[0]);
+-                // Every static string is ASCII, so the first, second and last code units index
+-                // the masks.
+-                if first >= 128
+-                    || (STATIC_FIRST_LEN_MASK[usize::from(first)] & (1u64 << len)) == 0
+-                {
+-                    return StaticLookup::Missing;
+-                }
+-                if len >= 2 {
+-                    let second = u16::from(bytes[1]);
+-                    if second >= 128
+-                        || (STATIC_FIRST_SECOND_MASK[usize::from(first)]
+-                            & (1u64 << (second & 63)))
+-                            == 0
+-                    {
+-                        return StaticLookup::Missing;
+-                    }
+-                }
+-                u16::from(bytes[len - 1])
+-            }
++        match string.variant() {
++            JsStrVariant::Latin1(bytes) => find_static_latin1(bytes),
+             JsStrVariant::Utf16(units) => {
+                 let len = units.len();
+                 if len == 0 {
+@@ -137,19 +120,19 @@ impl StaticJsStrings {
+                         return StaticLookup::Missing;
+                     }
+                 }
+-                units[len - 1]
+-            }
+-        };
+-
+-        if last >= 128
+-            || (STATIC_LAST_ASCII_MASK[usize::from(last >> 6)] & (1u64 << (last & 63))) == 0
+-        {
+-            return StaticLookup::Missing;
+-        }
++                let last = units[len - 1];
++                if last >= 128
++                    || (STATIC_LAST_ASCII_MASK[usize::from(last >> 6)] & (1u64 << (last & 63)))
++                        == 0
++                {
++                    return StaticLookup::Missing;
++                }
+
+-        match lookup_static_candidate(string) {
+-            Some(static_str) => StaticLookup::Found(static_str),
+-            None => StaticLookup::Missing,
++                match lookup_static_candidate(string) {
++                    Some(static_str) => StaticLookup::Found(static_str),
++                    None => StaticLookup::Missing,
++                }
++            }
+         }
+     }
+
+@@ -472,6 +455,64 @@ const STATIC_LOOKUP: [u16; STATIC_LOOKUP_LEN] = {
+     table
+ };
+
++/// Classifies a Latin1 slice as empty, static, or not static.
++///
++/// The length/first/second/last filter is inline so hot callers reject non-static strings
++/// without a call into the hashing probe.
++#[inline]
++fn find_static_latin1(bytes: &[u8]) -> StaticLookup {
++    let len = bytes.len();
++    if len == 0 {
++        return StaticLookup::Empty;
++    }
++    if len > MAX_STATIC_LENGTH {
++        return StaticLookup::Missing;
++    }
++    let first = u16::from(bytes[0]);
++    if first >= 128 || (STATIC_FIRST_LEN_MASK[usize::from(first)] & (1u64 << len)) == 0 {
++        return StaticLookup::Missing;
++    }
++    if len >= 2 {
++        let second = u16::from(bytes[1]);
++        if second >= 128
++            || (STATIC_FIRST_SECOND_MASK[usize::from(first)] & (1u64 << (second & 63))) == 0
++        {
++            return StaticLookup::Missing;
++        }
++    }
++    let last = u16::from(bytes[len - 1]);
++    if last >= 128
++        || (STATIC_LAST_ASCII_MASK[usize::from(last >> 6)] & (1u64 << (last & 63))) == 0
++    {
++        return StaticLookup::Missing;
++    }
++    match lookup_static_candidate_latin1(bytes) {
++        Some(static_str) => StaticLookup::Found(static_str),
++        None => StaticLookup::Missing,
++    }
++}
++
++/// Looks up a Latin1 slice that already passed the inline filter.
++#[inline(never)]
++#[allow(clippy::cast_possible_truncation)]
++fn lookup_static_candidate_latin1(bytes: &[u8]) -> Option<&'static StaticString> {
++    let hash = static_hash_latin1(bytes);
++    let mut slot = (hash as usize) & STATIC_LOOKUP_MASK;
++    loop {
++        let index = STATIC_LOOKUP[slot];
++        if index == EMPTY_LOOKUP_SLOT {
++            return None;
++        }
++        let Some(candidate) = RAW_STATICS.get(usize::from(index)) else {
++            return None;
++        };
++        if candidate.str.as_latin1().is_some_and(|candidate| candidate == bytes) {
++            return Some(candidate);
++        }
++        slot = (slot + 1) & STATIC_LOOKUP_MASK;
++    }
++}
++
+ /// Looks up a string that already passed the inline length/first-unit filter.
+ #[inline(never)]
+ #[allow(clippy::cast_possible_truncation)]
+diff --git a/src/lib.rs b/src/lib.rs
+index a7887d3..5691f3b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -822,15 +822,26 @@ impl JsString {
+             return StaticJsStrings::EMPTY_STRING;
+         }
+         let mut builder = Latin1JsStringBuilder::with_capacity(len);
++        let exact_cap = builder.capacity();
+         fill(&mut builder);
+         debug_assert_eq!(builder.len(), len);
+-        let string = builder.build_latin1();
+-        if len <= common::MAX_STATIC_LENGTH {
+-            if let Some(static_string) = StaticJsStrings::get_string(&string.as_str()) {
+-                return static_string;
+-            }
++        if let Some(static_string) = StaticJsStrings::get_latin1(builder.as_slice()) {
++            return static_string;
++        }
++        if builder.len() == len && builder.capacity() == exact_cap {
++            builder.build_latin1_exact()
++        } else {
++            builder.build_latin1()
+         }
+-        string
++    }
++
++    /// Builds a Latin-1 string from bytes, returning a static string on a match.
++    #[inline]
++    fn from_latin1_bytes(bytes: &[u8]) -> Self {
++        if let Some(static_string) = StaticJsStrings::get_latin1(bytes) {
++            return static_string;
++        }
++        Self::from_slice_skip_interning(JsStr::latin1(bytes))
+     }
+
+     /// Builds a Latin-1 string by mapping every byte of `bytes` through `map`.
+@@ -1181,14 +1192,9 @@ impl FromIterator<u16> for JsString {
+ impl From<&str> for JsString {
+     #[inline]
+     fn from(s: &str) -> Self {
+-        if str::is_ascii_bytes(s.as_bytes()) {
+-            let js_str = JsStr::latin1(s.as_bytes());
+-            if s.len() <= common::MAX_STATIC_LENGTH {
+-                if let Some(static_string) = StaticJsStrings::get_string(&js_str) {
+-                    return static_string;
+-                }
+-            }
+-            return JsString::from_slice_skip_interning(js_str);
++        let bytes = s.as_bytes();
++        if str::is_ascii_bytes(bytes) {
++            return JsString::from_latin1_bytes(bytes);
+         }
+         Self::from_non_ascii_str(s)
+     }
+@@ -1213,8 +1219,11 @@ impl JsString {
+ impl From<JsStr<'_>> for JsString {
+     #[inline]
+     fn from(value: JsStr<'_>) -> Self {
+-        StaticJsStrings::get_string(&value)
+-            .unwrap_or_else(|| JsString::from_slice_skip_interning(value))
++        match value.variant() {
++            JsStrVariant::Latin1(bytes) => Self::from_latin1_bytes(bytes),
++            JsStrVariant::Utf16(_) => StaticJsStrings::get_string(&value)
++                .unwrap_or_else(|| JsString::from_slice_skip_interning(value)),
++        }
+     }
+ }
+
+@@ -1285,10 +1294,7 @@ impl Ord for JsString {
+ #[inline]
+ fn latin1_string_bytes(ptr: NonNull<JsStringVTable>, kind: JsStringKind) -> Option<&'static [u8]> {
+     if kind == JsStringKind::Latin1Sequence {
+-        match seq_as_str::<Latin1>(ptr).variant() {
+-            JsStrVariant::Latin1(bytes) => Some(bytes),
+-            JsStrVariant::Utf16(_) => None,
+-        }
++        latin1_sequence_bytes(ptr)
+     } else {
+         match static_as_str(ptr).variant() {
+             JsStrVariant::Latin1(bytes) => Some(bytes),
+@@ -1297,6 +1303,15 @@ fn latin1_string_bytes(ptr: NonNull<JsStringVTable>, kind: JsStringKind) -> Opti
+     }
+ }
+
++/// Returns the Latin1 bytes of a `Latin1Sequence` string.
++#[inline]
++fn latin1_sequence_bytes(ptr: NonNull<JsStringVTable>) -> Option<&'static [u8]> {
++    match seq_as_str::<Latin1>(ptr).variant() {
++        JsStrVariant::Latin1(bytes) => Some(bytes),
++        JsStrVariant::Utf16(_) => None,
++    }
++}
++
+ impl JsString {
+     /// Content comparison for distinct allocations, kept out of line so `PartialEq::eq` stays a
+     /// pointer and length check that LLVM inlines into every caller.
+@@ -1306,6 +1321,16 @@ impl JsString {
+     fn eq_slow(&self, other: &Self) -> bool {
+         let lhs_kind = self.kind();
+         let rhs_kind = other.kind();
++        // Both heap Latin1 sequences are the common content-compare case; specialize their
++        // kind check so the tail call only extracts two pointers and lengths.
++        if lhs_kind == JsStringKind::Latin1Sequence && rhs_kind == JsStringKind::Latin1Sequence
++            && let (Some(lhs), Some(rhs)) = (
++                latin1_sequence_bytes(self.ptr),
++                latin1_sequence_bytes(other.ptr),
++            )
++        {
++            return lhs.is_empty() || str::latin1_eq_bytes(lhs, rhs);
++        }
+         let lhs_latin1 = matches!(
+             lhs_kind,
+             JsStringKind::Latin1Sequence | JsStringKind::Static
+@@ -1475,7 +1500,7 @@ macro_rules! impl_js_string_slice_index {
+                 } else if end - start <= SHORT_SLICE_COPY_MAX
+                     && let JsStrVariant::Latin1(bytes) = str.as_str().variant()
+                 {
+-                    Some(JsString::from(JsStr::latin1(&bytes[start..end])))
++                    Some(JsString::from_latin1_bytes(&bytes[start..end]))
+                 } else {
+                     // SAFETY: we just checked the indices.
+                     Some(unsafe { JsString::slice_unchecked(str, start, end) })
+diff --git a/src/str.rs b/src/str.rs
+index 66be43b..e78db91 100644
+--- a/src/str.rs
++++ b/src/str.rs
+@@ -647,8 +647,8 @@ fn find_byte(hay: &[u8], b: u8) -> Option<usize> {
+     }
+ }
+
+-/// Feeds Latin1 `bytes` to `state` in `u64` words of four 16-bit lanes, then a `u16` per
+-/// remaining byte.
++/// Feeds Latin1 `bytes` to `state` in `u64` words of four 16-bit lanes, then one narrower word
++/// for the remaining one to three bytes.
+ ///
+ /// `Latin1` and `Utf16` strings with the same characters must write the exact same word stream,
+ /// so the Latin1 packing matches `hash_code_units_utf16`.
+@@ -661,13 +661,19 @@ fn hash_code_units_latin1<H: Hasher>(bytes: &[u8], state: &mut H) {
+         let hi = ((word >> 16) & 0xFF) | ((word >> 8) & 0xFF0000);
+         state.write_u64(u64::from(lo) | (u64::from(hi) << 32));
+     }
+-    for &byte in remainder {
+-        state.write_u16(u16::from(byte));
++    match remainder {
++        [] => {}
++        [a] => state.write_u16(u16::from(*a)),
++        [a, b] => state.write_u32(u32::from(*a) | (u32::from(*b) << 16)),
++        [a, b, c] => state.write_u64(
++            u64::from(*a) | (u64::from(*b) << 16) | (u64::from(*c) << 32),
++        ),
++        _ => {}
+     }
+ }
+
+-/// Feeds `units` to `state` in `u64` words of four 16-bit code units, then a `u16` per remaining
+-/// code unit.
++/// Feeds `units` to `state` in `u64` words of four 16-bit code units, then one narrower word
++/// for the remaining one to three code units.
+ #[inline]
+ fn hash_code_units_utf16<H: Hasher>(units: &[u16], state: &mut H) {
+     let (chunks, remainder) = units.as_chunks::<4>();
+@@ -678,8 +684,14 @@ fn hash_code_units_utf16<H: Hasher>(units: &[u16], state: &mut H) {
+             | (u64::from(d) << 48);
+         state.write_u64(word);
+     }
+-    for &unit in remainder {
+-        state.write_u16(unit);
++    match remainder {
++        [] => {}
++        [a] => state.write_u16(*a),
++        [a, b] => state.write_u32(u32::from(*a) | (u32::from(*b) << 16)),
++        [a, b, c] => state.write_u64(
++            u64::from(*a) | (u64::from(*b) << 16) | (u64::from(*c) << 32),
++        ),
++        _ => {}
+     }
+ }
+
+@@ -727,15 +739,11 @@ impl Ord for JsStr<'_> {
+
+ impl Eq for JsStr<'_> {}
+
+-/// Code-unit count at or below which equality compares fixed words instead of calling into
+-/// `memcmp`, which costs more than two loads for short identifiers and property names.
+-const SHORT_STRING_MAX_LEN: usize = 8;
+-
+-/// Compares the 5..=8 code units of two equal-length slices whose first unit already matched.
++/// Compares the head and tail 4-byte words of two equal-length slices of 5..=8 bytes.
+ ///
+-/// The head and tail words overlap, so two loads cover the whole slice without reading past it.
++/// The words overlap, so two loads cover the whole slice without reading past it.
+ #[inline]
+-fn short_latin1_eq(lhs: &[u8], rhs: &[u8]) -> bool {
++fn latin1_eq_5_to_8(lhs: &[u8], rhs: &[u8]) -> bool {
+     let (Some(lhs_head), Some(rhs_head), Some(lhs_tail), Some(rhs_tail)) = (
+         lhs.first_chunk::<4>(),
+         rhs.first_chunk::<4>(),
+@@ -748,53 +756,79 @@ fn short_latin1_eq(lhs: &[u8], rhs: &[u8]) -> bool {
+         && u32::from_le_bytes(*lhs_tail) == u32::from_le_bytes(*rhs_tail)
+ }
+
++/// Compares the head and tail 8-byte words of two equal-length slices of 9..=16 bytes.
++#[inline]
++fn latin1_eq_9_to_16(lhs: &[u8], rhs: &[u8]) -> bool {
++    let (Some(lhs_head), Some(rhs_head), Some(lhs_tail), Some(rhs_tail)) = (
++        lhs.first_chunk::<8>(),
++        rhs.first_chunk::<8>(),
++        lhs.last_chunk::<8>(),
++        rhs.last_chunk::<8>(),
++    ) else {
++        return false;
++    };
++    u64::from_le_bytes(*lhs_head) == u64::from_le_bytes(*rhs_head)
++        && u64::from_le_bytes(*lhs_tail) == u64::from_le_bytes(*rhs_tail)
++}
++
++/// Compares the overlapping 2-byte words at offsets 0 and 1 of equal-length 3-byte slices.
++#[inline]
++fn latin1_eq_3(lhs: &[u8], rhs: &[u8]) -> bool {
++    let (Some(lhs_head), Some(rhs_head), Some(lhs_tail), Some(rhs_tail)) = (
++        lhs.first_chunk::<2>(),
++        rhs.first_chunk::<2>(),
++        lhs.last_chunk::<2>(),
++        rhs.last_chunk::<2>(),
++    ) else {
++        return false;
++    };
++    u16::from_le_bytes(*lhs_head) == u16::from_le_bytes(*rhs_head)
++        && u16::from_le_bytes(*lhs_tail) == u16::from_le_bytes(*rhs_tail)
++}
++
+ /// Compares two Latin1 slices out of line so callers such as `Scope::find_pos_str` stay compact.
++///
++/// Lengths up to 16 compare two overlapping words, so each byte is loaded once per side with
++/// no first-byte precheck; longer slices compare 8 bytes per word instead of the byte-at-a-time
++/// wasm memcmp.
+ #[inline(never)]
+ pub(crate) fn latin1_eq_bytes(lhs: &[u8], rhs: &[u8]) -> bool {
+     let len = lhs.len();
+     if len != rhs.len() {
+         return false;
+     }
+-    if len == 0 {
+-        return true;
+-    }
+-    // Same length, so a first-unit mismatch decides the comparison in one load.
+-    if lhs[0] != rhs[0] {
+-        return false;
+-    }
+-    if len == 1 {
+-        return true;
+-    }
+-    if len == 2 {
+-        return lhs[1] == rhs[1];
+-    }
+-    if len == 3 {
+-        return lhs[1] == rhs[1] && lhs[2] == rhs[2];
+-    }
+-    if len <= SHORT_STRING_MAX_LEN {
+-        if len == 4 {
+-            return match (lhs.first_chunk::<4>(), rhs.first_chunk::<4>()) {
+-                (Some(lhs), Some(rhs)) => u32::from_le_bytes(*lhs) == u32::from_le_bytes(*rhs),
+-                _ => false,
++    match len {
++        0 => true,
++        1 => lhs[0] == rhs[0],
++        2 => match (lhs.first_chunk::<2>(), rhs.first_chunk::<2>()) {
++            (Some(lhs), Some(rhs)) => u16::from_le_bytes(*lhs) == u16::from_le_bytes(*rhs),
++            _ => false,
++        },
++        3 => latin1_eq_3(lhs, rhs),
++        4 => match (lhs.first_chunk::<4>(), rhs.first_chunk::<4>()) {
++            (Some(lhs), Some(rhs)) => u32::from_le_bytes(*lhs) == u32::from_le_bytes(*rhs),
++            _ => false,
++        },
++        5..=8 => latin1_eq_5_to_8(lhs, rhs),
++        9..=16 => latin1_eq_9_to_16(lhs, rhs),
++        _ => {
++            let (lhs_chunks, lhs_rem) = lhs.as_chunks::<8>();
++            let (rhs_chunks, _) = rhs.as_chunks::<8>();
++            for (lhs_chunk, rhs_chunk) in lhs_chunks.iter().zip(rhs_chunks) {
++                if u64::from_le_bytes(*lhs_chunk) != u64::from_le_bytes(*rhs_chunk) {
++                    return false;
++                }
++            }
++            if lhs_rem.is_empty() {
++                return true;
++            }
++            let (Some(lhs_tail), Some(rhs_tail)) = (lhs.last_chunk::<8>(), rhs.last_chunk::<8>())
++            else {
++                return false;
+             };
++            u64::from_le_bytes(*lhs_tail) == u64::from_le_bytes(*rhs_tail)
+         }
+-        return short_latin1_eq(lhs, rhs);
+-    }
+-    // Long slices compare 8 bytes per word instead of the byte-at-a-time wasm memcmp.
+-    let (lhs_chunks, lhs_rem) = lhs.as_chunks::<8>();
+-    let (rhs_chunks, _) = rhs.as_chunks::<8>();
+-    for (lhs_chunk, rhs_chunk) in lhs_chunks.iter().zip(rhs_chunks) {
+-        if u64::from_le_bytes(*lhs_chunk) != u64::from_le_bytes(*rhs_chunk) {
+-            return false;
+-        }
+-    }
+-    if lhs_rem.is_empty() {
+-        return true;
+     }
+-    let (Some(lhs_tail), Some(rhs_tail)) = (lhs.last_chunk::<8>(), rhs.last_chunk::<8>()) else {
+-        return false;
+-    };
+-    u64::from_le_bytes(*lhs_tail) == u64::from_le_bytes(*rhs_tail)
+ }
+
+ impl PartialEq for JsStr<'_> {
+diff --git a/src/tests.rs b/src/tests.rs
+index 2f359da..6a659ba 100644
+--- a/src/tests.rs
++++ b/src/tests.rs
+@@ -698,7 +698,7 @@ fn js_str_eq_fast_path() {
+ }
+
+ /// Lengths that exercise the empty, sub-word, word-aligned and wide-comparison equality paths.
+-const EQ_TEST_LENS: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 32];
++const EQ_TEST_LENS: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 32];
+
+ /// Deterministic bytes, all distinct for `len <= 32`, so a change at any offset is visible.
+ fn pattern_bytes(len: usize) -> Vec<u8> {
+@@ -1413,6 +1413,55 @@ fn static_lookup_non_static_lengths() {
+     assert!(StaticJsStrings::get_string(&JsStr::utf16(&ascii_to_utf16(b"aa"))).is_none());
+ }
+
++#[test]
++fn from_latin1_with_exact_build_and_static_identity() {
++    let empty = JsString::from_latin1_with(0, |_| {});
++    assert!(empty.is_static());
++    assert_eq!(empty, StaticJsStrings::EMPTY_STRING);
++
++    // Exact fills across the padded layout boundary keep their length and refcount.
++    for (requested, bytes) in [
++        (2usize, &b"ab"[..]),
++        (8, &b"abcdefgh"[..]),
++        (9, &b"abcdefghi"[..]),
++        (16, &b"0123456789abcdef"[..]),
++        (17, &b"0123456789abcdefg"[..]),
++        (24, &b"0123456789abcdefghijklmn"[..]),
++    ] {
++        assert_eq!(bytes.len(), requested);
++        let string = JsString::from_latin1_with(requested, |builder| {
++            builder.extend_from_slice(bytes);
++        });
++        assert_eq!(string.as_str(), JsStr::latin1(bytes));
++        assert_eq!(string.len(), requested);
++        assert_eq!(string.refcount(), Some(1));
++    }
++
++    // Exact fills that spell a static string keep static identity.
++    let static_exact = JsString::from_latin1_with(6, |builder| {
++        builder.extend_from_slice(b"length");
++    });
++    assert!(static_exact.is_static());
++    assert_eq!(static_exact, StaticJsStrings::LENGTH);
++
++    // Negative control: a non-ASCII Latin1 fill stays dynamic and keeps its bytes.
++    let latin1 = JsString::from_latin1_with(2, |builder| {
++        builder.extend_from_slice(&[0xE9, 0xFF]);
++    });
++    assert!(!latin1.is_static());
++    assert_eq!(latin1.as_str().as_latin1(), Some(&[0xE9u8, 0xFF][..]));
++    assert_eq!(latin1.refcount(), Some(1));
++
++    // Negative control: a closure that over-reserves falls back to the shrink path.
++    let over_reserved = JsString::from_latin1_with(4, |builder| {
++        builder.reserve(64);
++        builder.extend_from_slice(b"abcd");
++    });
++    assert_eq!(over_reserved.as_str(), JsStr::latin1(b"abcd"));
++    assert_eq!(over_reserved.len(), 4);
++    assert_eq!(over_reserved.refcount(), Some(1));
++}
++
+ #[test]
+ fn string_from_and_concat_static_lookup() {
+     // Non-ASCII Latin1 strings bypass interning and stay dynamic.
