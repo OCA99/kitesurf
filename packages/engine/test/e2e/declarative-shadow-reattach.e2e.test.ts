@@ -98,7 +98,7 @@ test("declarative shadow roots attach inside template content", async ({ page })
     { waitUntil: "domcontentloaded" },
   );
   const got = await page.evaluate(() => {
-    const light = document.getElementById("light")!.children[0].shadowRoot;
+    const light = document.getElementById("light")!.children[0]?.shadowRoot;
     const templateSpan = (document.getElementById("templateSource") as HTMLTemplateElement).content
       .children[0];
     return [light?.innerHTML ?? null, templateSpan?.shadowRoot?.innerHTML ?? null];
