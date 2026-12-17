@@ -157,6 +157,11 @@ These checks don't cover the entire execution environment: the compiler
 binaries still need runtime libraries, and native macOS requires an
 installed SDK.
 
+Maintainers can select **Check native and remote Bazel builds from Apple
+Silicon** when running the CI workflow manually. It checks both toolchains
+on the same Mac, prepares the browser workspaces and WPT inventory locally,
+and runs representative browser and WPT actions on Linux.
+
 ## Checks
 
 Before you open a pull request, run:
