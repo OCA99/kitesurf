@@ -104,8 +104,8 @@ export interface BroadcastChannel extends EventTarget {
   readonly name: string;
   postMessage(message: any): void;
   close(): void;
-  // onmessage: EventHandler;
-  // onmessageerror: EventHandler;
+  onmessage: EventHandler;
+  onmessageerror: EventHandler;
 }
 export interface CDATASection extends Text {
 }
@@ -371,7 +371,7 @@ export interface CanvasRenderingContext2D {
   // getContextAttributes(): CanvasRenderingContext2DSettings;
   save(): void;
   restore(): void;
-  // reset(): void;
+  reset(): void;
   // isContextLost(): boolean;
   scale(x: number, y: number): void;
   rotate(angle: number): void;
@@ -391,10 +391,10 @@ export interface CanvasRenderingContext2D {
   createRadialGradient(x0: number, y0: number, r0: number, x1: number, y1: number, r1: number): CanvasGradient;
   createConicGradient(startAngle: number, x: number, y: number): CanvasGradient;
   createPattern(image: CanvasImageSource, repetition: string): CanvasPattern | null;
-  // shadowOffsetX: number;
-  // shadowOffsetY: number;
-  // shadowBlur: number;
-  // shadowColor: string;
+  shadowOffsetX: number;
+  shadowOffsetY: number;
+  shadowBlur: number;
+  shadowColor: string;
   // filter: string;
   clearRect(x: number, y: number, w: number, h: number): void;
   fillRect(x: number, y: number, w: number, h: number): void;
@@ -430,7 +430,7 @@ export interface CanvasRenderingContext2D {
   setLineDash(segments: Array<number>): void;
   getLineDash(): Array<number>;
   lineDashOffset: number;
-  // lang: string;
+  lang: string;
   font: string;
   textAlign: CanvasTextAlign;
   textBaseline: CanvasTextBaseline;
@@ -995,7 +995,7 @@ export interface Element extends Node {
   setAttributeNode(attr: Attr): Attr | null;
   setAttributeNodeNS(attr: Attr): Attr | null;
   removeAttributeNode(attr: Attr): Attr;
-  // attachShadow(init: ShadowRootInit): ShadowRoot;
+  attachShadow(init: ShadowRootInit): ShadowRoot;
   readonly shadowRoot: ShadowRoot | null;
   // readonly customElementRegistry: CustomElementRegistry | null;
   closest(selectors: string): Element | null;
@@ -1084,7 +1084,7 @@ export interface Element extends Node {
   animate(keyframes: object | null, options?: number | KeyframeAnimationOptions): Animation;
   getAnimations(options?: GetAnimationsOptions): Array<Animation>;
   role: string | null;
-  // ariaActiveDescendantElement: Element | null;
+  ariaActiveDescendantElement: Element | null;
   ariaAtomic: string | null;
   ariaAutoComplete: string | null;
   ariaBrailleLabel: string | null;
@@ -1095,28 +1095,28 @@ export interface Element extends Node {
   ariaColIndex: string | null;
   ariaColIndexText: string | null;
   ariaColSpan: string | null;
-  // ariaControlsElements: ReadonlyArray<Element> | null;
+  ariaControlsElements: ReadonlyArray<Element> | null;
   ariaCurrent: string | null;
-  // ariaDescribedByElements: ReadonlyArray<Element> | null;
+  ariaDescribedByElements: ReadonlyArray<Element> | null;
   ariaDescription: string | null;
-  // ariaDetailsElements: ReadonlyArray<Element> | null;
+  ariaDetailsElements: ReadonlyArray<Element> | null;
   ariaDisabled: string | null;
-  // ariaErrorMessageElements: ReadonlyArray<Element> | null;
+  ariaErrorMessageElements: ReadonlyArray<Element> | null;
   ariaExpanded: string | null;
-  // ariaFlowToElements: ReadonlyArray<Element> | null;
+  ariaFlowToElements: ReadonlyArray<Element> | null;
   ariaHasPopup: string | null;
   ariaHidden: string | null;
   ariaInvalid: string | null;
   ariaKeyShortcuts: string | null;
   ariaLabel: string | null;
-  // ariaLabelledByElements: ReadonlyArray<Element> | null;
+  ariaLabelledByElements: ReadonlyArray<Element> | null;
   ariaLevel: string | null;
   ariaLive: string | null;
   ariaModal: string | null;
   ariaMultiLine: string | null;
   ariaMultiSelectable: string | null;
   ariaOrientation: string | null;
-  // ariaOwnsElements: ReadonlyArray<Element> | null;
+  ariaOwnsElements: ReadonlyArray<Element> | null;
   ariaPlaceholder: string | null;
   ariaPosInSet: string | null;
   ariaPressed: string | null;
@@ -2225,7 +2225,7 @@ export interface HTMLTrackElement extends HTMLElement {
   srclang: string;
   label: string;
   default: boolean;
-  // readonly readyState: number;
+  readonly readyState: number;
   readonly track: TextTrack;
 }
 export interface HTMLUListElement extends HTMLElement {
@@ -2257,9 +2257,9 @@ export interface History {
   // replaceState(data: any, unused: string, url?: string | null): void;
 }
 export interface ImageBitmap {
-  // readonly width: number;
-  // readonly height: number;
-  // close(): void;
+  readonly width: number;
+  readonly height: number;
+  close(): void;
 }
 export interface ImageBitmapRenderingContext {
   // readonly canvas: HTMLCanvasElement | OffscreenCanvas;
@@ -2357,7 +2357,7 @@ export interface MessagePort extends EventTarget {
   start(): void;
   close(): void;
   onmessage: EventHandler;
-  // onmessageerror: EventHandler;
+  onmessageerror: EventHandler;
 }
 export interface MimeType {
   // readonly type: string;
@@ -2960,39 +2960,39 @@ export interface TextMetrics {
   // readonly ideographicBaseline: number;
 }
 export interface TextTrack extends EventTarget {
-  // readonly kind: TextTrackKind;
-  // readonly label: string;
-  // readonly language: string;
-  // readonly id: string;
-  // readonly inBandMetadataTrackDispatchType: string;
-  // mode: TextTrackMode;
-  // readonly cues: TextTrackCueList | null;
-  // readonly activeCues: TextTrackCueList | null;
-  // addCue(cue: TextTrackCue): void;
-  // removeCue(cue: TextTrackCue): void;
-  // oncuechange: EventHandler;
+  readonly kind: TextTrackKind;
+  readonly label: string;
+  readonly language: string;
+  readonly id: string;
+  readonly inBandMetadataTrackDispatchType: string;
+  mode: TextTrackMode;
+  readonly cues: TextTrackCueList | null;
+  readonly activeCues: TextTrackCueList | null;
+  addCue(cue: TextTrackCue): void;
+  removeCue(cue: TextTrackCue): void;
+  oncuechange: EventHandler;
 }
 export interface TextTrackCue extends EventTarget {
-  // readonly track: TextTrack | null;
-  // id: string;
-  // startTime: number;
-  // endTime: number;
-  // pauseOnExit: boolean;
-  // onenter: EventHandler;
-  // onexit: EventHandler;
+  readonly track: TextTrack | null;
+  id: string;
+  startTime: number;
+  endTime: number;
+  pauseOnExit: boolean;
+  onenter: EventHandler;
+  onexit: EventHandler;
 }
 export interface TextTrackCueList {
-  // readonly length: number;
+  readonly length: number;
   readonly [index: number]: TextTrackCue;
-  // getCueById(id: string): TextTrackCue | null;
+  getCueById(id: string): TextTrackCue | null;
 }
 export interface TextTrackList extends EventTarget {
-  // readonly length: number;
+  readonly length: number;
   readonly [index: number]: TextTrack;
-  // getTrackById(id: string): TextTrack | null;
-  // onchange: EventHandler;
-  // onaddtrack: EventHandler;
-  // onremovetrack: EventHandler;
+  getTrackById(id: string): TextTrack | null;
+  onchange: EventHandler;
+  onaddtrack: EventHandler;
+  onremovetrack: EventHandler;
 }
 export interface TimeRanges {
   // readonly length: number;
@@ -3053,7 +3053,7 @@ export interface TouchList {
   item(index: number): Touch | null;
 }
 export interface TrackEvent extends Event {
-  // readonly track: (VideoTrack | AudioTrack | TextTrack) | null;
+  readonly track: (VideoTrack | AudioTrack | TextTrack) | null;
 }
 export interface TransitionEvent extends Event {
   readonly propertyName: string;

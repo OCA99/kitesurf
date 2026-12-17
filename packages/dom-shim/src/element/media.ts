@@ -51,6 +51,10 @@ const TEXT_TRACK_KINDS: ReadonlySet<string> = new Set([
   "chapters",
   "metadata",
 ]);
+function isTextTrackKind(value: string): value is Idl.TextTrackKind {
+  return TEXT_TRACK_KINDS.has(value);
+}
+
 const VTT_VERTICAL_VALUES: ReadonlySet<string> = new Set(["", "rl", "lr"]);
 const VTT_ALIGN_VALUES: ReadonlySet<string> = new Set(["start", "center", "end", "left", "right"]);
 const VTT_LINE_ALIGN_VALUES: ReadonlySet<string> = new Set(["start", "center", "end"]);
@@ -166,6 +170,8 @@ function defineEventHandler(proto: object, name: string, eventType: string): voi
 }
 
 class TextTrackCue extends KsEventTarget {
+  declare onenter: Idl.EventHandler;
+  declare onexit: Idl.EventHandler;
   #track: TextTrack | null = null;
   #id = "";
   #startTime: number;
@@ -333,6 +339,7 @@ class VTTCue extends TextTrackCue {
 }
 
 class TextTrackCueList {
+  readonly [index: number]: TextTrackCue;
   #getCues: () => readonly TextTrackCue[];
 
   constructor(token: symbol, getCues: () => readonly TextTrackCue[]) {
@@ -377,7 +384,7 @@ function compareCueEntries(a: CueEntry, b: CueEntry): number {
 const defaultModeMedia = new WeakSet<object>();
 
 interface TextTrackInit {
-  readonly kind: () => string;
+  readonly kind: () => Idl.TextTrackKind;
   readonly label: () => string;
   readonly language: () => string;
   readonly id: () => string;
@@ -388,7 +395,8 @@ interface TextTrackInit {
 }
 
 class TextTrack extends KsEventTarget {
-  #kind: () => string;
+  declare oncuechange: Idl.EventHandler;
+  #kind: () => Idl.TextTrackKind;
   #label: () => string;
   #language: () => string;
   #id: () => string;
@@ -415,7 +423,7 @@ class TextTrack extends KsEventTarget {
     this.#trackElement = init.trackElement;
   }
 
-  get kind(): string {
+  get kind(): Idl.TextTrackKind {
     return this.#kind();
   }
 
@@ -675,11 +683,11 @@ function trackAttribute(trackEl: Element, name: string): string {
   return trackEl.getAttribute(name) ?? "";
 }
 
-function trackKind(trackEl: Element): string {
+function trackKind(trackEl: Element): Idl.TextTrackKind {
   const raw = trackEl.getAttribute("kind");
   if (raw === null) return "subtitles";
   const lower = asciiLowercaseFast(raw);
-  return TEXT_TRACK_KINDS.has(lower) ? lower : "metadata";
+  return isTextTrackKind(lower) ? lower : "metadata";
 }
 
 function mediaAncestor(trackEl: Element): Element | null {
@@ -1056,7 +1064,7 @@ class HTMLMediaElement extends HTMLElement implements Idl.HTMLMediaElement {
     }
   }
   addTextTrack(kind: string, label?: string | null, language?: string | null): TextTrack {
-    if (typeof kind !== "string" || !TEXT_TRACK_KINDS.has(kind)) {
+    if (typeof kind !== "string" || !isTextTrackKind(kind)) {
       throw new TypeError("Failed to execute 'addTextTrack': invalid kind.");
     }
     const media = this;

@@ -98,8 +98,9 @@ describe("IDL conformance", () => {
     // @ts-expect-error Idl.HTMLDivElement has no charset.
     assertType(C.HTMLDivElement.prototype.charset);
     // A gap in type-gaps.json or idl-gaps.json is commented out of the IDL type.
-    // @ts-expect-error Idl.HTMLTrackElement leaves out readyState.
-    assertType(C.HTMLTrackElement.prototype.readyState);
+    // @ts-expect-error Idl.HTMLLinkElement leaves out the differently typed blocking attribute.
+    assertType(C.HTMLLinkElement.prototype.blocking);
+    expectTypeOf(C.HTMLTrackElement.prototype.readyState).toEqualTypeOf<number>();
   });
 
   test("a legacy extra adds a member the IDL lacks", () => {
