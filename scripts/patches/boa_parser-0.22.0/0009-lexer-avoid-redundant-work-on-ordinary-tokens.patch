@@ -1,0 +1,3490 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 02:36:16 +0000
+Subject: [PATCH] lexer: avoid redundant work on ordinary tokens
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Identifiers and punctuation dominate token traffic. Reject impossible keyword matches early and defer allocation and Unicode handling until the token needs them.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/lexer/identifier.rs         | 1082 ++++++++++++++++++++++++++--
+ src/lexer/mod.rs                | 1165 +++++++++++++++++++++++++++----
+ src/lexer/operator.rs           |  334 +++++----
+ src/lexer/private_identifier.rs |  138 +++-
+ src/lexer/spread.rs             |   24 +
+ src/lexer/token.rs              |  354 +++++++++-
+ 6 files changed, 2733 insertions(+), 364 deletions(-)
+
+diff --git a/src/lexer/identifier.rs b/src/lexer/identifier.rs
+index 114fac5..d2878b7 100644
+--- a/src/lexer/identifier.rs
++++ b/src/lexer/identifier.rs
+@@ -1,13 +1,39 @@
+ //! This module implements lexing for identifiers (foo, myvar, etc.) used in ECMAScript.
+
+ use crate::lexer::{
+-    Cursor, Error, StringLiteral, Token, TokenKind, Tokenizer, token::ContainsEscapeSequence,
++    Cursor, Error, StringLiteral, Token, TokenKind, Tokenizer, keyword_saw_flag,
++    token::ContainsEscapeSequence,
+ };
+ use crate::source::ReadChar;
+-use boa_ast::PositionGroup;
++use boa_ast::{Keyword, Position, PositionGroup};
+ use boa_interner::Interner;
+ use icu_properties::props::{IdContinue, IdStart};
+ use icu_properties::{CodePointSetData, CodePointSetDataBorrowed};
++
++/// 1 for ASCII identifier-continue bytes (`[a-zA-Z0-9_$]`), 0 otherwise.
++const ASCII_IDENT_CONTINUE: [u8; 256] = {
++    let mut table = [0u8; 256];
++    let mut i = 0;
++    while i < 256 {
++        let b = i as u8;
++        table[i] = if matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'$' | b'_') {
++            1
++        } else {
++            0
++        };
++        i += 1;
++    }
++    table
++};
++
++/// Length of the ASCII identifier-continue prefix of `bytes`.
++#[inline]
++fn ascii_ident_continue_len(bytes: &[u8]) -> usize {
++    bytes
++        .iter()
++        .position(|&b| ASCII_IDENT_CONTINUE[usize::from(b)] == 0)
++        .unwrap_or(bytes.len())
++}
+ /// Identifier lexing.
+ ///
+ /// More information:
+@@ -33,9 +59,22 @@ impl Identifier {
+     ///  - [ECMAScript reference][spec]
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-names-and-keywords
++    #[inline]
+     pub(super) fn is_identifier_start(ch: u32) -> bool {
++        // ASCII is by far the common case; answer it without touching the ICU4X
++        // property set, which is much more expensive than a byte comparison.
++        if ch <= 0x7F {
++            return matches!(ch as u8, b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_');
++        }
++        Self::is_identifier_start_non_ascii(ch)
++    }
++
++    /// Non-ASCII `IdentifierStart` lookup through the ICU4X property set.
++    #[cold]
++    #[inline(never)]
++    fn is_identifier_start_non_ascii(ch: u32) -> bool {
+         const ID_START: CodePointSetDataBorrowed<'static> = CodePointSetData::new::<IdStart>();
+-        matches!(ch, 0x0024 /* $ */ | 0x005F /* _ */) || ID_START.contains32(ch)
++        ID_START.contains32(ch)
+     }
+
+     /// Checks if a character is `IdentifierPart` as per ECMAScript standards.
+@@ -44,17 +83,29 @@ impl Identifier {
+     ///  - [ECMAScript reference][spec]
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-names-and-keywords
+-    fn is_identifier_part(ch: u32) -> bool {
++    #[inline]
++    pub(super) fn is_identifier_part(ch: u32) -> bool {
++        // Same ASCII fast path as `is_identifier_start`, plus digits.
++        if ch <= 0x7F {
++            return ASCII_IDENT_CONTINUE[ch as usize] != 0;
++        }
++        Self::is_identifier_part_non_ascii(ch)
++    }
++
++    /// Non-ASCII `IdentifierPart` lookup through the ICU4X property set.
++    #[cold]
++    #[inline(never)]
++    fn is_identifier_part_non_ascii(ch: u32) -> bool {
+         const ID_CONTINUE: CodePointSetDataBorrowed<'static> =
+             CodePointSetData::new::<IdContinue>();
+-        matches!(
+-            ch,
+-            0x0024 /* $ */ | 0x005F /* _ */ | 0x200C /* <ZWNJ> */ | 0x200D /* <ZWJ> */
+-        ) || ID_CONTINUE.contains32(ch)
++        matches!(ch, 0x200C /* <ZWNJ> */ | 0x200D /* <ZWJ> */) || ID_CONTINUE.contains32(ch)
+     }
+ }
+
+ impl<R> Tokenizer<R> for Identifier {
++    // Out of line: the keyword table and the interner call are large, and
++    // `next_no_skip` reaches this from two of its dispatch arms.
++    #[inline(never)]
+     fn lex(
+         &mut self,
+         cursor: &mut Cursor<R>,
+@@ -64,27 +115,267 @@ impl<R> Tokenizer<R> for Identifier {
+     where
+         R: ReadChar,
+     {
+-        let (identifier_name, contains_escaped_chars) =
+-            Self::take_identifier_name(cursor, start_pos, self.init)?;
++        if let Some(token) = Self::lex_ascii_slice(cursor, start_pos, self.init, interner) {
++            return Ok(token);
++        }
+
+-        let token_kind = match identifier_name.parse() {
+-            Ok(keyword) => TokenKind::Keyword((keyword, contains_escaped_chars)),
+-            Err(_) if identifier_name == "true" => {
+-                TokenKind::BooleanLiteral((true, ContainsEscapeSequence(contains_escaped_chars)))
+-            }
+-            Err(_) if identifier_name == "false" => {
+-                TokenKind::BooleanLiteral((false, ContainsEscapeSequence(contains_escaped_chars)))
+-            }
+-            Err(_) if identifier_name == "null" => {
+-                TokenKind::NullLiteral(ContainsEscapeSequence(contains_escaped_chars))
+-            }
+-            Err(_) => TokenKind::IdentifierName((
+-                interner.get_or_intern(identifier_name.as_str()),
++        Self::lex_general(cursor, start_pos, self.init, interner)
++    }
++}
++
++impl Identifier {
++    /// General identifier path: escapes, non-ASCII names and inputs without a
++    /// contiguous slice. Cold: plain ASCII names on a slice never reach it, and
++    /// keeping it out of line keeps the `IdentBuf` stack frame off the hot path.
++    #[cold]
++    #[inline(never)]
++    pub(super) fn lex_general<R>(
++        cursor: &mut Cursor<R>,
++        start_pos: PositionGroup,
++        init: char,
++        interner: &mut Interner,
++    ) -> Result<Token, Error>
++    where
++        R: ReadChar,
++    {
++        let mut identifier_name = IdentBuf::Inline {
++            buf: [0; IDENT_INLINE_CAPACITY],
++            len: 0,
++        };
++        let contains_escaped_chars =
++            Self::take_identifier_name_into(cursor, start_pos, init, &mut identifier_name)?;
++        let (token_kind, _flag) =
++            Self::token_kind(identifier_name.as_str(), contains_escaped_chars, interner);
++        Ok(Token::new_by_position_group(
++            token_kind,
++            start_pos,
++            cursor.pos_group(),
++        ))
++    }
++}
++
++impl Identifier {
++    /// Shortest and longest keyword or literal word, i.e. `do`, `if`, `in`, `of` and `instanceof`.
++    const KEYWORD_LEN: std::ops::RangeInclusive<usize> = 2..=10;
++
++    /// Every keyword and literal word; kept in sync with `boa_ast::Keyword` by the
++    /// `token_kind_gate_keeps_every_keyword` test.
++    const KEYWORD_WORDS: &[&str] = &[
++        "await",
++        "async",
++        "break",
++        "case",
++        "catch",
++        "class",
++        "continue",
++        "const",
++        "debugger",
++        "default",
++        "delete",
++        "do",
++        "else",
++        "enum",
++        "extends",
++        "export",
++        "finally",
++        "for",
++        "function",
++        "if",
++        "in",
++        "instanceof",
++        "import",
++        "let",
++        "new",
++        "of",
++        "return",
++        "super",
++        "switch",
++        "this",
++        "throw",
++        "try",
++        "typeof",
++        "var",
++        "void",
++        "while",
++        "with",
++        "yield",
++        "using",
++        "true",
++        "false",
++        "null",
++    ];
++
++    /// Hashes the shape `(len, first, penultimate, last)` of a lowercase ASCII
++    /// word into [`Self::KEYWORD_SHAPE_BITS`].
++    #[inline]
++    const fn keyword_shape_hash(len: usize, first: u8, penult: u8, last: u8) -> usize {
++        let shape = ((len as u32) << 20)
++            | ((first as u32) << 15)
++            | ((penult as u32) << 10)
++            | ((last as u32) << 5);
++        (shape.wrapping_mul(0xd425_c89f) >> 22) as usize
++    }
++
++    /// Bitmask over the hashed shapes of `KEYWORD_WORDS`. The hash is
++    /// collision-free for the keyword words themselves and rejects almost every
++    /// other identifier before the keyword parser runs.
++    const KEYWORD_SHAPE_BITS: [u64; 16] = {
++        let mut bits = [0u64; 16];
++        let mut i = 0;
++        while i < Self::KEYWORD_WORDS.len() {
++            let bytes = Self::KEYWORD_WORDS[i].as_bytes();
++            let len = bytes.len();
++            let index = Self::keyword_shape_hash(
++                len,
++                bytes[0] - b'a',
++                bytes[len - 2] - b'a',
++                bytes[len - 1] - b'a',
++            );
++            bits[index / 64] |= 1u64 << (index % 64);
++            i += 1;
++        }
++        bits
++    };
++
++    /// Whether `bytes` has the shape of a keyword or literal word: a lowercase
++    /// ASCII word within [`Self::KEYWORD_LEN`] whose shape hash is in the table.
++    #[inline]
++    fn has_keyword_shape(bytes: &[u8]) -> bool {
++        let len = bytes.len();
++        if !Self::KEYWORD_LEN.contains(&len) {
++            return false;
++        }
++        let first = bytes[0].wrapping_sub(b'a');
++        let penult = bytes[len - 2].wrapping_sub(b'a');
++        let last = bytes[len - 1].wrapping_sub(b'a');
++        if first >= 26 || penult >= 26 || last >= 26 {
++            return false;
++        }
++        let index = Self::keyword_shape_hash(len, first, penult, last);
++        (Self::KEYWORD_SHAPE_BITS[index / 64] >> (index % 64)) & 1 != 0
++    }
++
++    /// Classifies an identifier name as a keyword, a literal word or a name, plus
++    /// the keyword's rare-token flag bit (`0` for non-keywords).
++    #[inline]
++    fn token_kind(
++        identifier_name: &str,
++        contains_escaped_chars: bool,
++        interner: &mut Interner,
++    ) -> (TokenKind, u8) {
++        let bytes = identifier_name.as_bytes();
++        if Self::has_keyword_shape(bytes)
++            && let Some(found) = Self::keyword_or_literal(identifier_name, contains_escaped_chars)
++        {
++            return found;
++        }
++        (
++            TokenKind::IdentifierName((
++                interner.get_or_intern(identifier_name),
+                 ContainsEscapeSequence(contains_escaped_chars),
+             )),
+-        };
++            0,
++        )
++    }
+
+-        Ok(Token::new_by_position_group(
++    /// Resolves a word that passed [`Self::has_keyword_shape`] into a keyword or
++    /// literal token. Out of line so the keyword parser and literal comparisons
++    /// stay off the common identifier path.
++    #[inline(never)]
++    fn keyword_or_literal(
++        identifier_name: &str,
++        contains_escaped_chars: bool,
++    ) -> Option<(TokenKind, u8)> {
++        match identifier_name {
++            "true" => Some((
++                TokenKind::BooleanLiteral((true, ContainsEscapeSequence(contains_escaped_chars))),
++                0,
++            )),
++            "false" => Some((
++                TokenKind::BooleanLiteral((false, ContainsEscapeSequence(contains_escaped_chars))),
++                0,
++            )),
++            "null" => Some((
++                TokenKind::NullLiteral(ContainsEscapeSequence(contains_escaped_chars)),
++                0,
++            )),
++            _ => identifier_name.parse().ok().map(|keyword: Keyword| {
++                let flag = keyword_saw_flag(keyword);
++                (TokenKind::Keyword((keyword, contains_escaped_chars)), flag)
++            }),
++        }
++    }
++
++    /// Classifies an ASCII identifier name already validated as ASCII.
++    #[inline]
++    fn token_kind_for_ascii_bytes(bytes: &[u8], interner: &mut Interner) -> (TokenKind, u8) {
++        // SAFETY: every caller passes bytes scanned as ASCII identifier parts,
++        // and ASCII is valid UTF-8.
++        let identifier_name = unsafe { std::str::from_utf8_unchecked(bytes) };
++        Self::token_kind(identifier_name, false, interner)
++    }
++
++    /// Lexes the plain ASCII identifier starting at `rest[0]`, with the first
++    /// byte not yet consumed. Returns the token kind, byte length to commit and
++    /// the keyword flag bit, or `None` when a `\` escape or non-ASCII byte may
++    /// continue the name and [`Self::lex_general`] must decode it.
++    #[inline(always)]
++    pub(super) fn lex_ascii_start(
++        rest: &[u8],
++        interner: &mut Interner,
++    ) -> Option<(TokenKind, usize, u8)> {
++        // `rest[0]` is an ASCII identifier start, already checked by the caller.
++        let tail = rest.get(1..)?;
++        let end = 1 + ascii_ident_continue_len(tail);
++        let stop = rest.get(end).copied().unwrap_or(0);
++        // A `\` may open an escape and any non-ASCII byte may start an
++        // identifier part (`café`), so both keep the whole name on the slow path
++        // that decodes them. Any other byte cannot continue the name.
++        if stop >= 0x80 || stop == b'\\' {
++            return None;
++        }
++        let name = rest.get(..end)?;
++        let (kind, flag) = Self::token_kind_for_ascii_bytes(name, interner);
++        Some((kind, end, flag))
++    }
++
++    /// Lexes an identifier that is one contiguous ASCII run of the input slice.
++    /// Returns `None` when the cursor has no such slice or the run ends at a
++    /// `\` that may open an escape, which [`Self::take_identifier_name`] owns.
++    #[inline]
++    fn lex_ascii_slice<R>(
++        cursor: &mut Cursor<R>,
++        start_pos: PositionGroup,
++        init: char,
++        interner: &mut Interner,
++    ) -> Option<Token>
++    where
++        R: ReadChar,
++    {
++        // Only a plain ASCII start takes the slice path; `\` opens an escape and
++        // a non-ASCII start is a multibyte sequence, both owned by the fallback.
++        if !matches!(init, 'a'..='z' | 'A'..='Z' | '$' | '_') {
++            return None;
++        }
++
++        let (bytes, offset) = cursor.ascii_source()?;
++        // `init` is the byte just before the cursor, already a valid start.
++        let start = offset.checked_sub(1)?;
++        debug_assert_eq!(bytes[start], init as u8, "the start byte was not consumed");
++        let end = start + 1 + ascii_ident_continue_len(&bytes[start + 1..]);
++
++        // A `\` may open an escape and any non-ASCII byte may start an
++        // identifier part (`café`), so both keep the whole name on the slow path
++        // that decodes them. Any other byte cannot continue the name.
++        if bytes.get(end).is_some_and(|&b| b >= 0x80 || b == b'\\') {
++            return None;
++        }
++
++        let (token_kind, _flag) = Self::token_kind_for_ascii_bytes(&bytes[start..end], interner);
++
++        cursor.commit_ascii_run(end - start - 1);
++
++        Some(Token::new_by_position_group(
+             token_kind,
+             start_pos,
+             cursor.pos_group(),
+@@ -92,58 +383,729 @@ impl<R> Tokenizer<R> for Identifier {
+     }
+ }
+
++/// Identifier name storage.
++///
++/// Identifiers are overwhelmingly short ASCII names (`i`, `this`, `function`),
++/// so the common case is kept on the stack. The heap is only used for names
++/// that are escaped, non-ASCII or longer than [`IDENT_INLINE_CAPACITY`].
++pub(super) enum IdentBuf {
++    /// ASCII identifier stored inline as bytes.
++    Inline {
++        buf: [u8; IDENT_INLINE_CAPACITY],
++        len: usize,
++    },
++    /// Escaped, non-ASCII or overlong identifier.
++    Heap(String),
++}
++
++/// Maximum number of bytes kept in an [`IdentBuf::Inline`].
++const IDENT_INLINE_CAPACITY: usize = 64;
++
++/// Borrows bytes that are known to be ASCII as a `&str`, skipping the UTF-8
++/// validation pass.
++///
++/// # Safety
++///
++/// `bytes` must be ASCII (every byte below `0x80`). ASCII is a subset of valid
++/// UTF-8, so the result is always a valid `&str`; the `debug_assert` documents
++/// the precondition and checks it in tests.
++#[inline]
++pub(super) unsafe fn ascii_str_unchecked(bytes: &[u8]) -> &str {
++    debug_assert!(
++        bytes.is_ascii(),
++        "the inline identifier and string buffers only store ASCII bytes",
++    );
++    // SAFETY: guaranteed by the caller, and ASCII is valid UTF-8.
++    unsafe { std::str::from_utf8_unchecked(bytes) }
++}
++
++impl IdentBuf {
++    /// Creates an identifier buffer from a valid identifier start character.
++    #[inline]
++    fn from_char(ch: char) -> Self {
++        if ch.is_ascii() {
++            let mut buf = [0u8; IDENT_INLINE_CAPACITY];
++            buf[0] = ch as u8;
++            Self::Inline { buf, len: 1 }
++        } else {
++            Self::from_non_ascii_char(ch)
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn from_non_ascii_char(ch: char) -> Self {
++        let mut name = String::with_capacity(4);
++        name.push(ch);
++        Self::Heap(name)
++    }
++
++    /// Appends a valid identifier part character.
++    #[inline]
++    fn push(&mut self, ch: char) {
++        if let Self::Inline { buf, len } = self
++            && ch.is_ascii()
++            && *len < IDENT_INLINE_CAPACITY
++        {
++            buf[*len] = ch as u8;
++            *len += 1;
++            return;
++        }
++        self.push_slow(ch);
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn push_slow(&mut self, ch: char) {
++        match self {
++            Self::Inline { buf, len } => {
++                let mut name = String::with_capacity(*len + ch.len_utf8());
++                // SAFETY: every byte below `len` was written under an ASCII guard.
++                name.push_str(unsafe { ascii_str_unchecked(&buf[..*len]) });
++                name.push(ch);
++                *self = Self::Heap(name);
++            }
++            Self::Heap(name) => name.push(ch),
++        }
++    }
++
++    /// Appends a run of valid ASCII identifier part bytes.
++    ///
++    /// The caller guarantees every byte is an ASCII identifier part.
++    #[inline]
++    pub(super) fn push_ascii_bytes(&mut self, bytes: &[u8]) {
++        if let Self::Inline { buf, len } = self
++            && *len + bytes.len() <= IDENT_INLINE_CAPACITY
++        {
++            buf[*len..*len + bytes.len()].copy_from_slice(bytes);
++            *len += bytes.len();
++            return;
++        }
++        self.push_ascii_bytes_slow(bytes);
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn push_ascii_bytes_slow(&mut self, bytes: &[u8]) {
++        // SAFETY: the caller guarantees every byte is below `0x80`.
++        let as_str = unsafe { ascii_str_unchecked(bytes) };
++        match self {
++            Self::Inline { buf, len } => {
++                let mut name = String::with_capacity(*len + bytes.len());
++                // SAFETY: every byte below `len` was written under an ASCII guard.
++                name.push_str(unsafe { ascii_str_unchecked(&buf[..*len]) });
++                name.push_str(as_str);
++                *self = Self::Heap(name);
++            }
++            Self::Heap(name) => name.push_str(as_str),
++        }
++    }
++
++    /// Borrows the identifier as a `&str`.
++    #[inline]
++    pub(super) fn as_str(&self) -> &str {
++        match self {
++            // SAFETY: the inline buffer only ever holds bytes written under an
++            // ASCII guard (`from_char`, `push`, `push_ascii_bytes`).
++            Self::Inline { buf, len } => unsafe { ascii_str_unchecked(&buf[..*len]) },
++            Self::Heap(name) => name.as_str(),
++        }
++    }
++}
++
+ impl Identifier {
+     pub(super) fn take_identifier_name<R>(
+         cursor: &mut Cursor<R>,
+         start_pos: PositionGroup,
+         init: char,
+-    ) -> Result<(String, bool), Error>
++    ) -> Result<(IdentBuf, bool), Error>
+     where
+         R: ReadChar,
+     {
+-        let mut contains_escaped_chars = false;
+-        let mut identifier_name = if init == '\\' && cursor.next_if(0x75 /* u */)? {
+-            let ch = StringLiteral::take_unicode_escape_sequence(cursor, start_pos.position())?;
+-
+-            if Self::is_identifier_start(ch) {
+-                contains_escaped_chars = true;
+-                String::from(
+-                    char::try_from(ch)
+-                        .expect("all identifier starts must be convertible to strings"),
+-                )
+-            } else {
+-                return Err(Error::syntax("invalid identifier start", start_pos));
++        let mut identifier_name = IdentBuf::Inline {
++            buf: [0; IDENT_INLINE_CAPACITY],
++            len: 0,
++        };
++        let escaped =
++            Self::take_identifier_name_into(cursor, start_pos, init, &mut identifier_name)?;
++        Ok((identifier_name, escaped))
++    }
++
++    #[inline(never)]
++    pub(super) fn take_identifier_name_into<R>(
++        cursor: &mut Cursor<R>,
++        start_pos: PositionGroup,
++        init: char,
++        identifier_name: &mut IdentBuf,
++    ) -> Result<bool, Error>
++    where
++        R: ReadChar,
++    {
++        if init == '\\' || !init.is_ascii() {
++            return Self::take_identifier_name_slow(cursor, start_pos, init, identifier_name);
++        }
++
++        // The caller guarantees that `init` is a valid identifier start.
++        *identifier_name = IdentBuf::from_char(init);
++
++        loop {
++            cursor.take_ascii_ident_parts(identifier_name)?;
++
++            let Some(ch) = cursor.peek_char()? else {
++                return Ok(false);
++            };
++            if ch >= 0x80 || ch == 0x005C
++            /* \ */
++            {
++                let mut escaped = false;
++                Self::take_identifier_name_slow_continuation(
++                    cursor,
++                    identifier_name,
++                    ch,
++                    &mut escaped,
++                )?;
++                return Ok(escaped);
+             }
++            if !Self::is_identifier_part(ch) {
++                return Ok(false);
++            }
++            cursor.next_char()?;
++            identifier_name.push(char::try_from(ch).expect("checked character value"));
++        }
++    }
++
++    /// Cold entry for escaped or non-ASCII identifier starts.
++    #[cold]
++    #[inline(never)]
++    fn take_identifier_name_slow<R>(
++        cursor: &mut Cursor<R>,
++        start_pos: PositionGroup,
++        init: char,
++        identifier_name: &mut IdentBuf,
++    ) -> Result<bool, Error>
++    where
++        R: ReadChar,
++    {
++        let (init_ch, mut contains_escaped_chars) = if init == '\\' {
++            Self::take_escaped_identifier_init(cursor, start_pos)?
+         } else {
+-            // The caller guarantees that `init` is a valid identifier start
+-            String::from(init)
++            (init, false)
++        };
++        *identifier_name = IdentBuf::from_char(init_ch);
++        cursor.take_ascii_ident_parts(identifier_name)?;
++        let Some(ch) = cursor.peek_char()? else {
++            return Ok(contains_escaped_chars);
+         };
++        Self::take_identifier_name_slow_continuation(
++            cursor,
++            identifier_name,
++            ch,
++            &mut contains_escaped_chars,
++        )?;
++        Ok(contains_escaped_chars)
++    }
+
++    /// Cold continuation after a `\` escape or non-ASCII identifier part.
++    #[cold]
++    #[inline(never)]
++    fn take_identifier_name_slow_continuation<R>(
++        cursor: &mut Cursor<R>,
++        identifier_name: &mut IdentBuf,
++        mut ch: u32,
++        contains_escaped_chars: &mut bool,
++    ) -> Result<(), Error>
++    where
++        R: ReadChar,
++    {
+         loop {
+-            let ch = match cursor.peek_char()? {
+-                Some(0x005C /* \ */) if cursor.peek_n(2)?[1] == Some(0x75) /* u */ => {
+-                    let pos = cursor.pos();
+-                    let _next = cursor.next_char();
+-                    let _next = cursor.next_char();
+-                    let ch = StringLiteral::take_unicode_escape_sequence(cursor, pos)?;
+-
+-                    if Self::is_identifier_part(ch) {
+-                        contains_escaped_chars = true;
+-                        ch
+-                    } else {
+-                        return Err(Error::Syntax("invalid identifier part".into(), pos));
+-                    }
++            if ch >= 0x80 || ch == 0x005C
++            /* \ */
++            {
++                if !Self::take_slow_identifier_part(
++                    cursor,
++                    identifier_name,
++                    contains_escaped_chars,
++                    ch,
++                )? {
++                    return Ok(());
+                 }
+-                Some(ch) if Self::is_identifier_part(ch) => {
+-                    cursor.next_char()?;
+-                    ch
+-                },
+-                _ => break,
++            } else if !Self::is_identifier_part(ch) {
++                return Ok(());
++            } else {
++                cursor.next_char()?;
++                identifier_name.push(char::try_from(ch).expect("checked character value"));
++            }
++            cursor.take_ascii_ident_parts(identifier_name)?;
++            let Some(next) = cursor.peek_char()? else {
++                return Ok(());
+             };
++            ch = next;
++        }
++    }
+
+-            identifier_name.push(char::try_from(ch).expect("checked character value"));
++    /// Decodes an identifier start that begins with `\`, or keeps the backslash
++    /// when no `u` follows.
++    #[cold]
++    #[inline(never)]
++    fn take_escaped_identifier_init<R>(
++        cursor: &mut Cursor<R>,
++        start_pos: PositionGroup,
++    ) -> Result<(char, bool), Error>
++    where
++        R: ReadChar,
++    {
++        if cursor.next_if(0x75 /* u */)? {
++            let start_escape: fn(&mut Cursor<R>, PositionGroup) -> Result<u32, Error> =
++                Self::take_escaped_identifier_start;
++            let ch = std::hint::black_box(start_escape)(cursor, start_pos)?;
++            Ok((
++                char::try_from(ch).expect("all identifier starts must be convertible to strings"),
++                true,
++            ))
++        } else {
++            Ok(('\\', false))
++        }
++    }
++
++    /// Consumes a `\` escape or non-ASCII identifier part, reporting whether the
++    /// name continues.
++    #[cold]
++    #[inline(never)]
++    fn take_slow_identifier_part<R>(
++        cursor: &mut Cursor<R>,
++        identifier_name: &mut IdentBuf,
++        contains_escaped_chars: &mut bool,
++        ch: u32,
++    ) -> Result<bool, Error>
++    where
++        R: ReadChar,
++    {
++        let part = if ch == 0x005C
++        /* \ */
++        {
++            let take_escape: fn(&mut Cursor<R>) -> Result<Option<u32>, Error> =
++                Self::take_escaped_identifier_part_if_u;
++            match std::hint::black_box(take_escape)(cursor)? {
++                Some(part) => {
++                    *contains_escaped_chars = true;
++                    part
++                }
++                None => return Ok(false),
++            }
++        } else {
++            let take_non_ascii: fn(&mut Cursor<R>, u32) -> Result<Option<u32>, Error> =
++                Self::take_non_ascii_identifier_part;
++            match std::hint::black_box(take_non_ascii)(cursor, ch)? {
++                Some(part) => part,
++                None => return Ok(false),
++            }
++        };
++
++        identifier_name.push(char::try_from(part).expect("checked character value"));
++        Ok(true)
++    }
++
++    /// Decodes a `\u` escape inside an identifier name when the peeked `\` is
++    /// followed by `u`, otherwise leaves the input for the caller to stop on.
++    #[cold]
++    #[inline(never)]
++    fn take_escaped_identifier_part_if_u<R>(cursor: &mut Cursor<R>) -> Result<Option<u32>, Error>
++    where
++        R: ReadChar,
++    {
++        if cursor.peek_n(2)?[1] != 0x75 /* u */ {
++            return Ok(None);
++        }
++        let pos = cursor.pos();
++        Ok(Some(Self::take_escaped_identifier_part(cursor, pos)?))
++    }
++
++    /// Decodes a `\u` escape that starts an identifier, after the `u` is consumed.
++    #[cold]
++    #[inline(never)]
++    fn take_escaped_identifier_start<R>(
++        cursor: &mut Cursor<R>,
++        start_pos: PositionGroup,
++    ) -> Result<u32, Error>
++    where
++        R: ReadChar,
++    {
++        let ch = StringLiteral::take_unicode_escape_sequence(cursor, start_pos.position())?;
++        if Self::is_identifier_start(ch) {
++            Ok(ch)
++        } else {
++            Err(Error::syntax("invalid identifier start", start_pos))
++        }
++    }
++
++    /// Decodes a `\u` escape inside an identifier name.
++    #[cold]
++    #[inline(never)]
++    fn take_escaped_identifier_part<R>(cursor: &mut Cursor<R>, pos: Position) -> Result<u32, Error>
++    where
++        R: ReadChar,
++    {
++        let _next = cursor.next_char();
++        let _next = cursor.next_char();
++        let ch = StringLiteral::take_unicode_escape_sequence(cursor, pos)?;
++        if Self::is_identifier_part(ch) {
++            Ok(ch)
++        } else {
++            Err(Error::Syntax("invalid identifier part".into(), pos))
+         }
++    }
++
++    /// Consumes a non-ASCII `IdentifierPart` if `ch` is one, leaving it peeked
++    /// otherwise.
++    #[cold]
++    #[inline(never)]
++    fn take_non_ascii_identifier_part<R>(
++        cursor: &mut Cursor<R>,
++        ch: u32,
++    ) -> Result<Option<u32>, Error>
++    where
++        R: ReadChar,
++    {
++        if Self::is_identifier_part_non_ascii(ch) {
++            cursor.next_char()?;
++            Ok(Some(ch))
++        } else {
++            Ok(None)
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::Identifier;
++    use crate::lexer::token::ContainsEscapeSequence;
++    use crate::lexer::{Cursor, Lexer, Token, TokenKind};
++    use crate::source::{Source, UTF8SliceInput};
++    use boa_ast::Keyword;
++    use boa_interner::Interner;
++
++    /// Lexes `src` through the zero-copy path, or `None` when it declines.
++    fn slice_path(src: &[u8], interner: &mut Interner) -> Option<Token> {
++        let mut cursor = Cursor::new(UTF8SliceInput::new(src));
++        let start = cursor.pos_group();
++        let init = char::try_from(cursor.next_char().expect("valid").expect("start")).unwrap();
++        Identifier::lex_ascii_slice(&mut cursor, start, init, interner)
++    }
++
++    /// Lexes the first token of `src` through the buffered reader, which takes
++    /// the `IdentBuf` path the slice path must match.
++    fn full(src: &[u8], interner: &mut Interner) -> Token {
++        let mut lexer = Lexer::new(Source::from_reader(src, None).reader);
++        lexer.next(interner).expect("valid").expect("one token")
++    }
++
++    /// Every plain ASCII name must be one interned slice, with the same token,
++    /// span and linear span as the `IdentBuf` path produces.
++    #[test]
++    fn zero_copy_path_matches_the_full_lexer() {
++        let interner = &mut Interner::default();
++        let long = "a".repeat(200);
++
++        for src in [
++            &b"a"[..],
++            b"$",
++            b"_",
++            b"$x_1",
++            b"foo",
++            b"variableName",
++            long.as_bytes(),
++        ] {
++            let token = slice_path(src, interner).expect("the slice path must take a plain name");
++            let expected = full(src, interner);
++
++            assert_eq!(token, expected, "token differs for {src:02x?}");
++            assert_eq!(
++                token.kind(),
++                &TokenKind::identifier(
++                    interner.get_or_intern(std::str::from_utf8(src).expect("ASCII name")),
++                ),
++                "a name must intern the exact slice for {src:02x?}",
++            );
++        }
++    }
++
++    /// The slice-start path (first byte not yet consumed) must classify and
++    /// consume exactly like the full lexer, and decline escapes and non-ASCII
++    /// continuations so the caller can commit the first byte and fall back.
++    #[test]
++    fn slice_start_path_matches_the_full_lexer() {
++        let interner = &mut Interner::default();
++        let long = "a".repeat(200);
+
+-        Ok((identifier_name, contains_escaped_chars))
++        for src in [
++            &b"a"[..],
++            b"$",
++            b"_",
++            b"$x_1",
++            b"foo",
++            b"function",
++            b"true",
++            b"false",
++            b"null",
++            b"await",
++            b"x1",
++            b"a_b$9",
++            long.as_bytes(),
++        ] {
++            let mut cursor = Cursor::new(UTF8SliceInput::new(src));
++            let start = cursor.pos_group();
++            let (kind, len, _flag) = Identifier::lex_ascii_start(src, interner)
++                .expect("the slice-start path must take a plain name");
++            cursor.commit_ascii_run(len);
++            let token = Token::new_by_position_group(kind, start, cursor.pos_group());
++            assert_eq!(token, full(src, interner), "token differs for {src:02x?}");
++        }
++
++        assert!(Identifier::lex_ascii_start(b"x\\u0078", interner).is_none());
++        assert!(Identifier::lex_ascii_start("xé".as_bytes(), interner).is_none());
++    }
++
++    /// Keywords and literal words are classified from the borrowed slice.
++    #[test]
++    fn zero_copy_path_classifies_keywords_and_literals() {
++        let interner = &mut Interner::default();
++
++        for src in [&b"function"[..], b"true", b"false", b"null", b"await"] {
++            assert_eq!(
++                slice_path(src, interner).expect("the slice path must take a word"),
++                full(src, interner),
++                "token differs for {src:02x?}",
++            );
++        }
++
++        assert_eq!(
++            slice_path(b"function", interner).expect("keyword").kind(),
++            &TokenKind::Keyword((Keyword::Function, false)),
++        );
++        assert_eq!(
++            slice_path(b"true", interner).expect("literal").kind(),
++            &TokenKind::BooleanLiteral((true, ContainsEscapeSequence(false))),
++        );
++        assert_eq!(
++            slice_path(b"null", interner).expect("literal").kind(),
++            &TokenKind::NullLiteral(ContainsEscapeSequence(false)),
++        );
++    }
++
++    /// An escape, a `\` start or a non-ASCII byte keeps the whole input off the
++    /// slice path, so the `IdentBuf` path decodes it.
++    #[test]
++    fn zero_copy_path_declines_escapes_and_non_ascii() {
++        let interner = &mut Interner::default();
++
++        // A `\u` escape can continue the name, so the fast path must not stop at it.
++        assert!(slice_path(b"x\\u0078", interner).is_none());
++        assert!(slice_path(b"\\u0078", interner).is_none());
++        // A non-ASCII start is a multibyte sequence, and a non-ASCII part keeps
++        // the input off the direct path entirely.
++        assert!(slice_path("é".as_bytes(), interner).is_none());
++        assert!(slice_path("xé".as_bytes(), interner).is_none());
++
++        // The fallback still lexes each of them.
++        assert_eq!(
++            full(b"x\\u0078", interner).kind(),
++            &TokenKind::IdentifierName((
++                interner.get_or_intern("xx"),
++                ContainsEscapeSequence(true),
++            )),
++        );
++        assert_eq!(
++            full("xé".as_bytes(), interner).kind(),
++            &TokenKind::identifier(interner.get_or_intern("xé")),
++        );
++    }
++
++    /// A `\` that cannot open an escape still ends the name, and the fallback
++    /// path takes over without consuming anything.
++    #[test]
++    fn zero_copy_path_declines_a_trailing_backslash() {
++        let interner = &mut Interner::default();
++
++        assert!(slice_path(b"foo\\", interner).is_none());
++        assert_eq!(
++            full(b"foo\\", interner).kind(),
++            &TokenKind::identifier(interner.get_or_intern("foo")),
++        );
++    }
++
++    /// Escaped keyword forms and non-ASCII identifiers stay on the fallback path
++    /// and intern the decoded name.
++    #[test]
++    fn escaped_keywords_and_unicode_identifiers() {
++        let interner = &mut Interner::default();
++
++        assert!(slice_path(b"if\\u0065", interner).is_none());
++        assert!(slice_path(b"\\u0069f", interner).is_none());
++        assert!(slice_path("café".as_bytes(), interner).is_none());
++
++        assert_eq!(
++            full(b"if\\u0065", interner).kind(),
++            &TokenKind::IdentifierName((
++                interner.get_or_intern("ife"),
++                ContainsEscapeSequence(true),
++            )),
++        );
++        assert_eq!(
++            full(b"\\u0069f", interner).kind(),
++            &TokenKind::Keyword((Keyword::If, true)),
++        );
++        assert_eq!(
++            full("café".as_bytes(), interner).kind(),
++            &TokenKind::identifier(interner.get_or_intern("café")),
++        );
++    }
++
++    /// The length and case gate must let through every keyword the table knows, and
++    /// must not change the classification of any other name shape.
++    #[test]
++    fn token_kind_gate_keeps_every_keyword() {
++        let interner = &mut Interner::default();
++
++        // Mirrors the `FromStr` table of `boa_ast::Keyword`.
++        let keywords = [
++            "await",
++            "async",
++            "break",
++            "case",
++            "catch",
++            "class",
++            "continue",
++            "const",
++            "debugger",
++            "default",
++            "delete",
++            "do",
++            "else",
++            "enum",
++            "extends",
++            "export",
++            "finally",
++            "for",
++            "function",
++            "if",
++            "in",
++            "instanceof",
++            "import",
++            "let",
++            "new",
++            "of",
++            "return",
++            "super",
++            "switch",
++            "this",
++            "throw",
++            "try",
++            "typeof",
++            "var",
++            "void",
++            "while",
++            "with",
++            "yield",
++            "using",
++        ];
++        for keyword in keywords {
++            assert!(
++                (2..=10).contains(&keyword.len()),
++                "{keyword} is outside the gate's length range",
++            );
++            assert!(
++                keyword.as_bytes()[0].is_ascii_lowercase(),
++                "{keyword} is not lowercase",
++            );
++            assert!(
++                Identifier::has_keyword_shape(keyword.as_bytes()),
++                "{keyword} was rejected by the shape filter",
++            );
++            assert!(
++                matches!(
++                    Identifier::token_kind(keyword, false, interner).0,
++                    TokenKind::Keyword(_),
++                ),
++                "{keyword} must stay a keyword",
++            );
++        }
++
++        // The literal words sit inside the same bounds.
++        for literal in ["true", "false", "null"] {
++            assert!(
++                Identifier::has_keyword_shape(literal.as_bytes()),
++                "{literal} was rejected by the shape filter",
++            );
++            assert!(
++                matches!(
++                    Identifier::token_kind(literal, false, interner).0,
++                    TokenKind::BooleanLiteral(_) | TokenKind::NullLiteral(_),
++                ),
++                "{literal} must stay a literal",
++            );
++        }
++
++        // Common non-keyword names are rejected before the keyword table.
++        for name in [
++            "string",
++            "object",
++            "parent",
++            "target",
++            "source",
++            "error",
++            "prototype",
++            "undefined",
++            "arguments",
++            "createElement",
++            "querySelector",
++            "style",
++            "body",
++            "script",
++            "module",
++            "textContent",
++            "addEventListener",
++            "getElementById",
++            "setAttribute",
++            "a1",
++            "Zz",
++            "expect",
++            "define",
++            "type",
++        ] {
++            assert!(
++                !Identifier::has_keyword_shape(name.as_bytes()),
++                "{name} must not pass the shape filter",
++            );
++        }
++
++        // The gate rejects every shape the keyword table cannot match.
++        for name in [
++            "a",
++            "e",
++            "t",
++            "n",
++            "r",
++            "i",
++            "$",
++            "_",
++            "$$",
++            "__",
++            "Array",
++            "Object",
++            "TRUE",
++            "Null",
++            "instanceofX",
++            "debuggers",
++            "\u{00E9}",
++            "caf\u{00E9}",
++        ] {
++            assert!(
++                matches!(
++                    Identifier::token_kind(name, false, interner).0,
++                    TokenKind::IdentifierName(_),
++                ),
++                "{name} must stay an identifier name",
++            );
++        }
+     }
+ }
+diff --git a/src/lexer/mod.rs b/src/lexer/mod.rs
+index 21961a8..c23aeb5 100644
+--- a/src/lexer/mod.rs
++++ b/src/lexer/mod.rs
+@@ -40,10 +40,12 @@ use self::{
+     spread::SpreadLiteral,
+     string::StringLiteral,
+     template::TemplateLiteral,
++    token::Numeric,
+ };
+ use crate::source::{ReadChar, UTF8Input};
+-use boa_ast::{PositionGroup, Punctuator};
++use boa_ast::{Keyword, PositionGroup, Punctuator};
+ use boa_interner::Interner;
++use core::mem::ManuallyDrop;
+
+ pub use self::{
+     error::Error,
+@@ -62,11 +64,40 @@ trait Tokenizer<R> {
+         R: ReadChar;
+ }
+
++/// Bits in [`Lexer::saw_flags`], one per rare token the parser checks for.
++const SAW_PRIVATE_IDENTIFIER: u8 = 1 << 0;
++const SAW_SUPER: u8 = 1 << 1;
++const SAW_YIELD: u8 = 1 << 2;
++const SAW_AWAIT: u8 = 1 << 3;
++
++/// The flag bit for a keyword that the parser's `ContainsSymbol` guards check.
++const fn keyword_saw_flag(keyword: Keyword) -> u8 {
++    match keyword {
++        Keyword::Super => SAW_SUPER,
++        Keyword::Yield => SAW_YIELD,
++        Keyword::Await => SAW_AWAIT,
++        _ => 0,
++    }
++}
++
+ /// Lexer or tokenizer for the Boa JavaScript Engine.
+ #[derive(Debug)]
+ pub struct Lexer<R> {
+     cursor: Cursor<R>,
+     goal_symbol: InputElement,
++    saw_flags: u8,
++}
++
++#[cfg(ks_boa_phases)]
++#[doc(hidden)]
++pub fn ks_lex(bytes: &[u8], interner: &mut Interner) -> Result<usize, Error> {
++    let mut lexer = Lexer::new(crate::source::UTF8SliceInput::new(bytes));
++    lexer.set_goal(InputElement::Div);
++    let mut tokens = 0;
++    while lexer.next(interner)?.is_some() {
++        tokens += 1;
++    }
++    Ok(tokens)
+ }
+
+ impl<R> Lexer<R> {
+@@ -100,6 +131,38 @@ impl<R> Lexer<R> {
+         self.cursor.set_module(module);
+     }
+
++    /// Returns whether the lexer has emitted any `PrivateIdentifier` token.
++    #[inline]
++    pub(super) const fn saw_private_identifier(&self) -> bool {
++        self.saw_flags & SAW_PRIVATE_IDENTIFIER != 0
++    }
++
++    /// Returns whether the lexer has emitted a `super` keyword token.
++    #[inline]
++    pub(super) const fn saw_super(&self) -> bool {
++        self.saw_flags & SAW_SUPER != 0
++    }
++
++    /// Returns whether the lexer has emitted a `yield` keyword token.
++    #[inline]
++    pub(super) const fn saw_yield(&self) -> bool {
++        self.saw_flags & SAW_YIELD != 0
++    }
++
++    /// Returns whether the lexer has emitted an `await` keyword token.
++    #[inline]
++    pub(super) const fn saw_await(&self) -> bool {
++        self.saw_flags & SAW_AWAIT != 0
++    }
++
++    /// Records the keyword flag of a token produced on a cold path.
++    #[inline]
++    fn note_keyword_token(&mut self, token: &Token) {
++        if let TokenKind::Keyword((keyword, _)) = token.kind() {
++            self.saw_flags |= keyword_saw_flag(*keyword);
++        }
++    }
++
+     /// Creates a new lexer.
+     pub fn new(reader: R) -> Self
+     where
+@@ -108,6 +171,7 @@ impl<R> Lexer<R> {
+         Self {
+             cursor: Cursor::new(reader),
+             goal_symbol: InputElement::default(),
++            saw_flags: 0,
+         }
+     }
+
+@@ -120,12 +184,86 @@ impl<R> Lexer<R> {
+     /// that means it could be multiple different tokens depending on the input token.
+     ///
+     /// As per <https://tc39.es/ecma262/#sec-ecmascript-language-lexical-grammar>
++    #[inline(never)]
+     pub(crate) fn lex_slash_token(
+         &mut self,
+         start: PositionGroup,
+         interner: &mut Interner,
+         init_with_eq: bool,
+     ) -> Result<Token, Error>
++    where
++        R: ReadChar,
++    {
++        if let Some((bytes, offset)) = self.cursor.ascii_source() {
++            let next = bytes.get(offset).copied();
++            return self.lex_slash_token_slice(next, start, interner, init_with_eq);
++        }
++        self.lex_slash_token_general(start, interner, init_with_eq)
++    }
++
++    /// Lexes the token starting with `/` from the contiguous input slice,
++    /// reading the following bytes without peeking or decoding characters.
++    #[inline(never)]
++    fn lex_slash_token_slice(
++        &mut self,
++        next: Option<u8>,
++        start: PositionGroup,
++        interner: &mut Interner,
++        init_with_eq: bool,
++    ) -> Result<Token, Error>
++    where
++        R: ReadChar,
++    {
++        let Some(next) = next else {
++            return Ok(Token::new_by_position_group(
++                Punctuator::Div.into(),
++                start,
++                self.cursor.pos_group(),
++            ));
++        };
++        match (next, init_with_eq) {
++            (b'/', false) => {
++                self.cursor.commit_ascii_run(1);
++                SingleLineComment.lex(&mut self.cursor, start, interner)
++            }
++            (b'*', false) => {
++                self.cursor.commit_ascii_run(1);
++                MultiLineComment.lex(&mut self.cursor, start, interner)
++            }
++            _ => match self.get_goal() {
++                InputElement::Div | InputElement::TemplateTail => {
++                    if init_with_eq || next == b'=' {
++                        if !init_with_eq {
++                            self.cursor.commit_ascii_run(1);
++                        }
++                        Ok(Token::new_by_position_group(
++                            Punctuator::AssignDiv.into(),
++                            start,
++                            self.cursor.pos_group(),
++                        ))
++                    } else {
++                        Ok(Token::new_by_position_group(
++                            Punctuator::Div.into(),
++                            start,
++                            self.cursor.pos_group(),
++                        ))
++                    }
++                }
++                InputElement::RegExp => {
++                    RegexLiteral::new(init_with_eq).lex(&mut self.cursor, start, interner)
++                }
++            },
++        }
++    }
++
++    /// General `/` token path for readers without a contiguous input slice.
++    #[inline(never)]
++    fn lex_slash_token_general(
++        &mut self,
++        start: PositionGroup,
++        interner: &mut Interner,
++        init_with_eq: bool,
++    ) -> Result<Token, Error>
+     where
+         R: ReadChar,
+     {
+@@ -167,7 +305,7 @@ impl<R> Lexer<R> {
+                                 ))
+                             }
+                         }
+-                        InputElement::RegExp | InputElement::HashbangOrRegExp => {
++                        InputElement::RegExp => {
+                             // Can be a regular expression.
+                             RegexLiteral::new(init_with_eq).lex(&mut self.cursor, start, interner)
+                         }
+@@ -184,6 +322,7 @@ impl<R> Lexer<R> {
+     }
+
+     /// Skips an HTML close comment (`-->`) if the `annex-b` feature is enabled.
++    #[inline(never)]
+     pub(crate) fn skip_html_close(&mut self, interner: &mut Interner) -> Result<(), Error>
+     where
+         R: ReadChar,
+@@ -192,12 +331,33 @@ impl<R> Lexer<R> {
+             return Ok(());
+         }
+
++        // Almost every line in Script mode is followed by a byte that cannot start `-->`, and
++        // the byte after the inline whitespace run answers that without decoding a character.
++        // `is_whitespace` holds no line terminator, so a CR, LF, LS or PS here ends the check.
++        self.cursor.skip_ascii_inline_whitespace()?;
++        if let Some((bytes, offset)) = self.cursor.ascii_source()
++            && let Some(&byte) = bytes.get(offset)
++            && byte < 0x80
++        {
++            // `-->` is the only HTML close comment, and no other ASCII byte can start one.
++            if byte != b'-' || !bytes[offset..].starts_with(b"-->") {
++                return Ok(());
++            }
++            // The three bytes are ASCII and none of them is a line terminator, so this leaves the
++            // position where consuming them one at a time does.
++            self.cursor.commit_ascii_run(3);
++
++            let start = self.cursor.pos_group();
++            SingleLineComment.lex(&mut self.cursor, start, interner)?;
++            return Ok(());
++        }
++
+         while self.cursor.peek_char()?.is_some_and(is_whitespace) {
+             let _next = self.cursor.next_char();
+         }
+
+         // -->
+-        if self.cursor.peek_n(3)?[..3] == [Some(0x2D), Some(0x2D), Some(0x3E)] {
++        if self.cursor.peek_n(3)?[..3] == [0x2D, 0x2D, 0x3E] {
+             let _next = self.cursor.next_char();
+             let _next = self.cursor.next_char();
+             let _next = self.cursor.next_char();
+@@ -209,37 +369,436 @@ impl<R> Lexer<R> {
+         Ok(())
+     }
+
++    /// Consumes a leading `#!` hashbang comment at the very start of the input.
++    ///
++    /// The parser calls this before lexing the first token, so `next_no_skip`
++    /// does not need a hashbang goal check on every token.
++    pub(crate) fn skip_hashbang(&mut self, interner: &mut Interner) -> Result<(), Error>
++    where
++        R: ReadChar,
++    {
++        self.set_goal(InputElement::RegExp);
++        if let Some((bytes, offset)) = self.cursor.ascii_source() {
++            if bytes.get(offset) == Some(&b'#') && bytes.get(offset + 1) == Some(&b'!') {
++                let start = self.cursor.pos_group();
++                self.cursor.commit_ascii_run(2);
++                let _token = HashbangComment.lex(&mut self.cursor, start, interner)?;
++            }
++            return Ok(());
++        }
++        let peek = *self.cursor.peek_n(2)?;
++        if peek[0] == 0x23 && peek[1] == 0x21 {
++            let start = self.cursor.pos_group();
++            let _ = self.cursor.next_char()?;
++            let _ = self.cursor.next_char()?;
++            let _token = HashbangComment.lex(&mut self.cursor, start, interner)?;
++        }
++        Ok(())
++    }
++
+     /// Retrieves the next token from the lexer.
+     ///
+     /// # Errors
+     ///
+     /// Will return `Err` on invalid tokens and invalid reads of the bytes being lexed.
+     // We intentionally don't implement Iterator trait as Result<Option> is cleaner to handle.
+-    pub(crate) fn next_no_skip(&mut self, interner: &mut Interner) -> Result<Option<Token>, Error>
++    pub(crate) fn next_no_skip(
++        &mut self,
++        interner: &mut Interner,
++        out: &mut Option<ManuallyDrop<Token>>,
++    ) -> Result<(), Box<Error>>
+     where
+         R: ReadChar,
+     {
+-        let mut start = self.cursor.pos_group();
+-        let Some(mut next_ch) = self.cursor.next_char()? else {
+-            return Ok(None);
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::lex_calls(1);
++        let Some((bytes, offset)) = self.cursor.ascii_source() else {
++            return self.next_no_skip_cold(interner, out, ColdToken::General);
++        };
++        let rest0 = bytes.get(offset..).unwrap_or(&[]);
++        let Some(&first) = rest0.first() else {
++            return self.next_no_skip_cold(interner, out, ColdToken::Eof);
+         };
++        // Most tokens start at a non-whitespace byte, so reuse the byte already
++        // read; inline whitespace is skipped straight from the slice and committed
++        // with the token, so the bulk helper and a second slice lookup stay out of
++        // this path.
++        let (skip, byte, rest) = if first > b' ' {
++            (0, first, rest0)
++        } else {
++            let mut skip = 0;
++            while let Some(&b) = rest0.get(skip) {
++                if !ASCII_INLINE_WHITESPACE[usize::from(b)] {
++                    break;
++                }
++                skip += 1;
++            }
++            let Some(&next) = rest0.get(skip) else {
++                if skip != 0 {
++                    self.commit_ascii(skip);
++                }
++                return self.next_no_skip_cold(interner, out, ColdToken::Eof);
++            };
++            (skip, next, &rest0[skip..])
++        };
++        if byte >= 0x80 {
++            if skip != 0 {
++                self.commit_ascii(skip);
++            }
++            return self.next_no_skip_cold(interner, out, ColdToken::General);
++        }
+
+-        // If the goal symbol is HashbangOrRegExp, then we need to check if the next token is a hashbang comment.
+-        // Since the goal symbol is only valid for the first token, we need to change it to RegExp after the first token.
+-        if self.get_goal() == InputElement::HashbangOrRegExp {
+-            self.set_goal(InputElement::RegExp);
+-            if next_ch == 0x23 && self.cursor.peek_char()? == Some(0x21) {
+-                let _token = HashbangComment.lex(&mut self.cursor, start, interner);
+-                return self.next(interner);
++        if byte == b'\r' || byte == b'\n' {
++            if skip != 0 {
++                self.commit_ascii(skip);
+             }
++            return self.next_no_skip_cold(interner, out, ColdToken::LineTerminator(byte));
+         }
++        let (kind, commit_len) = if let Some(punctuator) = single_byte_punctuator(byte) {
++            (TokenKind::Punctuator(punctuator), 1)
++        } else if matches!(byte, b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_') {
++            let Some((kind, commit_len, saw_flag)) = Identifier::lex_ascii_start(rest, interner)
++            else {
++                if skip != 0 {
++                    self.commit_ascii(skip);
++                }
++                return self.next_no_skip_cold(
++                    interner,
++                    out,
++                    ColdToken::EscapedIdentifier(byte),
++                );
++            };
++            self.saw_flags |= saw_flag;
++            (kind, commit_len)
++        } else if byte == b'.' {
++            if let Some(found) = NumberLiteral::lex_ascii_start(rest) {
++                found
++            } else if rest.get(1).is_some_and(|&b| b == b'.') {
++                if skip != 0 {
++                    self.commit_ascii(skip);
++                }
++                return self.next_no_skip_cold(interner, out, ColdToken::OtherAscii(byte));
++            } else {
++                (TokenKind::Punctuator(Punctuator::Dot), 1)
++            }
++        } else if matches!(byte, b'0'..=b'9') {
++            if let Some(found) = short_decimal_literal(byte, rest) {
++                found
++            } else if let Some(found) = NumberLiteral::lex_ascii_start(rest) {
++                found
++            } else {
++                if skip != 0 {
++                    self.commit_ascii(skip);
++                }
++                return self.next_no_skip_cold(interner, out, ColdToken::OtherAscii(byte));
++            }
++        } else if byte == b'"' || byte == b'\'' {
++            let Some((kind, commit_len)) = StringLiteral::lex_ascii_start(rest, interner) else {
++                if skip != 0 {
++                    self.commit_ascii(skip);
++                }
++                return self.next_no_skip_cold(interner, out, ColdToken::OtherAscii(byte));
++            };
++            (kind, commit_len)
++        } else if let Some((punctuator, commit_len)) = short_operator(byte, rest) {
++            (TokenKind::Punctuator(punctuator), commit_len)
++        } else {
++            if skip != 0 {
++                self.commit_ascii(skip);
++            }
++            return self.next_no_skip_cold(interner, out, ColdToken::OtherAscii(byte));
++        };
++        self.finish_token(out, kind, skip, commit_len)
++    }
++
++    /// Finishes [`Self::next_no_skip`] for the cold token classes.
++    #[cold]
++    #[inline(never)]
++    fn next_no_skip_cold(
++        &mut self,
++        interner: &mut Interner,
++        out: &mut Option<ManuallyDrop<Token>>,
++        which: ColdToken,
++    ) -> Result<(), Box<Error>>
++    where
++        R: ReadChar,
++    {
++        let token = match which {
++            ColdToken::Eof => self.eof_token(),
++            ColdToken::General => self.next_no_skip_general(interner),
++            ColdToken::LineTerminator(byte) => self.lex_line_terminator(byte),
++            ColdToken::EscapedIdentifier(byte) => {
++                self.lex_escaped_or_unicode_identifier(byte, interner)
++            }
++            ColdToken::OtherAscii(byte) => self.lex_other_ascii_slice(byte, interner),
++        };
++        match token {
++            Ok(token) => {
++                *out = Some(ManuallyDrop::new(token));
++                Ok(())
++            }
++            Err(err) => Err(Box::new(err)),
++        }
++    }
++
++    /// Commits an ASCII run already scanned on the contiguous slice. Out of
++    /// line: `Cursor::commit_ascii_run` carries source collection and position
++    /// checks that stay out of `next_no_skip`.
++    #[cold]
++    #[inline(never)]
++    fn commit_ascii(&mut self, len: usize)
++    where
++        R: ReadChar,
++    {
++        self.cursor.commit_ascii_run(len);
++    }
++
++    /// Commits the hot slice token and builds its token in one fused cursor update.
++    #[inline]
++    fn finish_token(
++        &mut self,
++        out: &mut Option<ManuallyDrop<Token>>,
++        kind: TokenKind,
++        skip: usize,
++        commit_len: usize,
++    ) -> Result<(), Box<Error>>
++    where
++        R: ReadChar,
++    {
++        let Some((span, linear_span)) = self.cursor.commit_ascii_token_fast(skip, commit_len)
++        else {
++            let slow: &mut dyn FinishTokenSlow = self;
++            finish_token_slow_dispatch(slow, out, kind, skip, commit_len);
++            return Ok(());
++        };
++        *out = Some(ManuallyDrop::new(Token::new(kind, span, linear_span)));
++        Ok(())
++    }
++
++    /// Cold half of [`Self::finish_token`]: commits a non-direct input or an
++    /// overflowing position, taking `kind` by value so the hot path needs no
++    /// drop cleanup while committing.
++    #[cold]
++    #[inline(never)]
++    fn finish_token_slow(
++        &mut self,
++        out: &mut Option<ManuallyDrop<Token>>,
++        kind: TokenKind,
++        skip: usize,
++        commit_len: usize,
++    ) where
++        R: ReadChar,
++    {
++        let (span, linear_span) = self.cursor.commit_ascii_token(skip, commit_len);
++        *out = Some(ManuallyDrop::new(Token::new(kind, span, linear_span)));
++    }
++
++    /// Commits an ASCII line terminator and builds its token. Out of line for
++    /// the same reason as [`Self::finish_token`].
++    #[cold]
++    #[inline(never)]
++    fn lex_line_terminator(&mut self, byte: u8) -> Result<Token, Error>
++    where
++        R: ReadChar,
++    {
++        let start = self.cursor.pos_group();
++        self.cursor.commit_ascii_line_terminator(byte);
++        Ok(Token::new_by_position_group(
++            TokenKind::LineTerminator,
++            start,
++            self.cursor.pos_group(),
++        ))
++    }
++
++    /// Commits the first byte of an identifier whose continuation is an escape
++    /// or a non-ASCII identifier part, then hands it to the general decoder.
++    /// Cold: plain ASCII names never reach it.
++    #[cold]
++    #[inline(never)]
++    fn lex_escaped_or_unicode_identifier(
++        &mut self,
++        init: u8,
++        interner: &mut Interner,
++    ) -> Result<Token, Error>
++    where
++        R: ReadChar,
++    {
++        let start = self.cursor.pos_group();
++        self.commit_ascii(1);
++        let token = Identifier::lex_general(&mut self.cursor, start, char::from(init), interner)?;
++        self.note_keyword_token(&token);
++        Ok(token)
++    }
++
++    /// Lexes an ASCII token outside the inline hot cases (whitespace, line
++    /// terminators, single-byte punctuators, identifiers and `.`). Out of line
++    /// so the tokenizer dispatch stays out of `next_no_skip`.
++    #[cold]
++    #[inline(never)]
++    fn lex_other_ascii_slice(
++        &mut self,
++        byte: u8,
++        interner: &mut Interner,
++    ) -> Result<Token, Error>
++    where
++        R: ReadChar,
++    {
++        let start = self.cursor.pos_group();
++        let next_byte = if byte == b'.' {
++            self.cursor.ascii_source().and_then(|(bytes, offset)| {
++                bytes
++                    .get(offset..)
++                    .and_then(|rest| rest.get(1..))
++                    .and_then(|tail| tail.first().copied())
++            })
++        } else {
++            None
++        };
++        #[cfg(feature = "annex-b")]
++        let html_open = byte == b'<'
++            && !self.module()
++            && self.cursor.ascii_source().is_some_and(|(bytes, offset)| {
++                bytes
++                    .get(offset..)
++                    .and_then(|rest| rest.get(1..))
++                    .is_some_and(|tail| tail.starts_with(b"!--"))
++            });
++        self.commit_ascii(1);
++        match byte {
++            b'"' | b'\'' => {
++                StringLiteral::new(char::from(byte)).lex(&mut self.cursor, start, interner)
++            }
++            b'`' => TemplateLiteral.lex(&mut self.cursor, start, interner),
++            b'.' => {
++                if next_byte.is_some_and(|b| b.is_ascii_digit()) {
++                    NumberLiteral::new(b'.').lex(&mut self.cursor, start, interner)
++                } else {
++                    SpreadLiteral::new().lex(&mut self.cursor, start, interner)
++                }
++            }
++            b'#' => {
++                let token = PrivateIdentifier::new().lex(&mut self.cursor, start, interner)?;
++                self.saw_flags |= SAW_PRIVATE_IDENTIFIER;
++                Ok(token)
++            }
++            b'/' => self.lex_slash_token(start, interner, false),
++            #[cfg(feature = "annex-b")]
++            b'<' if html_open => {
++                let open_comment: fn(&mut Self, &mut Interner) -> Result<Token, Error> =
++                    Self::lex_html_open_comment;
++                std::hint::black_box(open_comment)(self, interner)
++            }
++            b'=' | b'*' | b'+' | b'-' | b'%' | b'|' | b'&' | b'^' | b'<' | b'>' | b'!' | b'?' => {
++                Operator::new(byte).lex(&mut self.cursor, start, interner)
++            }
++            b'\\' => self.lex_escape_identifier(start, interner),
++            b'0'..=b'9' => NumberLiteral::new(byte).lex(&mut self.cursor, start, interner),
++            _ => Err(unexpected_ascii_error(byte, start)),
++        }
++    }
++
++    /// Lexes an identifier that starts with a `\u` escape. Cold: plain names
++    /// never take this arm.
++    #[cold]
++    #[inline(never)]
++    fn lex_escape_identifier(
++        &mut self,
++        start: PositionGroup,
++        interner: &mut Interner,
++    ) -> Result<Token, Error>
++    where
++        R: ReadChar,
++    {
++        let next_is_u = self
++            .cursor
++            .ascii_source()
++            .and_then(|(bytes, offset)| bytes.get(offset).copied())
++            == Some(b'u');
++        if next_is_u {
++            let token = Identifier::new('\\').lex(&mut self.cursor, start, interner)?;
++            self.note_keyword_token(&token);
++            Ok(token)
++        } else {
++            Err(unexpected_ascii_error(b'\\', start))
++        }
++    }
++
++    /// Lexes an Annex B HTML open comment (`<!--`). Cold.
++    #[cfg(feature = "annex-b")]
++    #[cold]
++    #[inline(never)]
++    fn lex_html_open_comment(&mut self, interner: &mut Interner) -> Result<Token, Error>
++    where
++        R: ReadChar,
++    {
++        self.cursor.commit_ascii_run(3);
++        let start = self.cursor.pos_group();
++        SingleLineComment.lex(&mut self.cursor, start, interner)
++    }
++
++    /// Builds the sentinel token that marks the end of the input. Cold: callers
++    /// translate it back to `None`.
++    #[cold]
++    #[inline(never)]
++    fn eof_token(&self) -> Result<Token, Error> {
++        let pos = self.cursor.pos_group();
++        Ok(Token::new_by_position_group(TokenKind::EOF, pos, pos))
++    }
++
++    /// General token path for readers without a contiguous input slice, and for
++    /// a leading non-ASCII byte on a slice. Out of line so the slice fast path
++    /// in `next_no_skip` stays small.
++    #[cold]
++    #[inline(never)]
++    fn next_no_skip_general(&mut self, interner: &mut Interner) -> Result<Token, Error>
++    where
++        R: ReadChar,
++    {
++        let mut skip_whitespace = true;
++        let mut ascii_non_whitespace = false;
++
++        // Minified code has no whitespace between most tokens, so a non-whitespace byte at the
++        // cursor skips the scan, and a single-byte punctuator that never extends is emitted
++        // without decoding a character.
++        if skip_whitespace
++            && let Some((bytes, offset)) = self.cursor.ascii_source()
++            && let Some(&byte) = bytes.get(offset)
++            && byte > b' '
++        {
++            // The direct path is pure ASCII, so the byte is one code unit as it stands.
++            skip_whitespace = false;
++            // A byte above the ASCII space is never whitespace; a multibyte start still has to
++            // decode to tell (e.g. U+00A0).
++            ascii_non_whitespace = byte < 0x80;
++
++            if let Some(punctuator) = single_byte_punctuator(byte) {
++                let start = self.cursor.pos_group();
++                self.cursor.commit_ascii_run(1);
++                return Ok(Token::new_by_position_group(
++                    TokenKind::Punctuator(punctuator),
++                    start,
++                    self.cursor.pos_group(),
++                ));
++            }
++        }
++
++        if skip_whitespace {
++            self.cursor.skip_ascii_inline_whitespace()?;
++        }
++
++        let mut start = self.cursor.pos_group();
++        let Some(mut next_ch) = self.cursor.next_char()? else {
++            return self.eof_token();
++        };
+
+         // Ignore whitespace
+-        if is_whitespace(next_ch) {
++        if !ascii_non_whitespace && is_whitespace(next_ch) {
+             loop {
++                self.cursor.skip_ascii_inline_whitespace()?;
++
+                 start = self.cursor.pos_group();
+                 let Some(next) = self.cursor.next_char()? else {
+-                    return Ok(None);
++                    return self.eof_token();
+                 };
+                 if !is_whitespace(next) {
+                     next_ch = next;
+@@ -248,115 +807,195 @@ impl<R> Lexer<R> {
+             }
+         }
+
+-        if let Ok(c) = char::try_from(next_ch) {
+-            let token = match c {
+-                '\r' | '\n' | '\u{2028}' | '\u{2029}' => Ok(Token::new_by_position_group(
+-                    TokenKind::LineTerminator,
+-                    start,
+-                    self.cursor.pos_group(),
+-                )),
+-                '"' | '\'' => StringLiteral::new(c).lex(&mut self.cursor, start, interner),
+-                '`' => TemplateLiteral.lex(&mut self.cursor, start, interner),
+-                ';' => Ok(Token::new_by_position_group(
+-                    Punctuator::Semicolon.into(),
+-                    start,
+-                    self.cursor.pos_group(),
+-                )),
+-                ':' => Ok(Token::new_by_position_group(
+-                    Punctuator::Colon.into(),
+-                    start,
+-                    self.cursor.pos_group(),
+-                )),
+-                '.' => {
+-                    if self
+-                        .cursor
+-                        .peek_char()?
+-                        .as_ref()
+-                        .is_some_and(|c| (0x30..=0x39/* 0..=9 */).contains(c))
+-                    {
+-                        NumberLiteral::new(b'.').lex(&mut self.cursor, start, interner)
+-                    } else {
+-                        SpreadLiteral::new().lex(&mut self.cursor, start, interner)
+-                    }
+-                }
+-                '(' => Ok(Token::new_by_position_group(
+-                    Punctuator::OpenParen.into(),
+-                    start,
+-                    self.cursor.pos_group(),
+-                )),
+-                ')' => Ok(Token::new_by_position_group(
+-                    Punctuator::CloseParen.into(),
+-                    start,
+-                    self.cursor.pos_group(),
+-                )),
+-                ',' => Ok(Token::new_by_position_group(
+-                    Punctuator::Comma.into(),
+-                    start,
+-                    self.cursor.pos_group(),
+-                )),
+-                '{' => Ok(Token::new_by_position_group(
+-                    Punctuator::OpenBlock.into(),
+-                    start,
+-                    self.cursor.pos_group(),
+-                )),
+-                '}' => Ok(Token::new_by_position_group(
+-                    Punctuator::CloseBlock.into(),
+-                    start,
+-                    self.cursor.pos_group(),
+-                )),
+-                '[' => Ok(Token::new_by_position_group(
+-                    Punctuator::OpenBracket.into(),
+-                    start,
+-                    self.cursor.pos_group(),
+-                )),
+-                ']' => Ok(Token::new_by_position_group(
+-                    Punctuator::CloseBracket.into(),
++        // ASCII is the overwhelmingly common case, so dispatch on the byte and keep the checked
++        // `char` conversion for the non-ASCII code points only.
++        if next_ch < 0x80 {
++            #[allow(clippy::cast_possible_truncation)]
++            let byte = next_ch as u8;
++            return self.lex_general_ascii_byte(byte, start, interner);
++        }
++
++        let non_ascii: fn(
++            &mut Self,
++            u32,
++            PositionGroup,
++            &mut Interner,
++        ) -> Result<Token, Error> = Self::lex_general_non_ascii;
++        std::hint::black_box(non_ascii)(self, next_ch, start, interner)
++    }
++
++    /// Dispatches an ASCII token on the general path, where the cursor may not
++    /// expose a contiguous slice. Out of line so `next_no_skip_general` stays
++    /// small.
++    #[inline(never)]
++    fn lex_general_ascii_byte(
++        &mut self,
++        byte: u8,
++        start: PositionGroup,
++        interner: &mut Interner,
++    ) -> Result<Token, Error>
++    where
++        R: ReadChar,
++    {
++        match byte {
++            b'\r' | b'\n' => Ok(Token::new_by_position_group(
++                TokenKind::LineTerminator,
++                start,
++                self.cursor.pos_group(),
++            )),
++            b'"' | b'\'' => {
++                StringLiteral::new(char::from(byte)).lex(&mut self.cursor, start, interner)
++            }
++            b'`' => TemplateLiteral.lex(&mut self.cursor, start, interner),
++            // The single-byte punctuators the fast path above also emits.
++            b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b':' | b'~' => {
++                Ok(Token::new_by_position_group(
++                    TokenKind::Punctuator(
++                        single_byte_punctuator(byte).expect("a listed byte is a punctuator"),
++                    ),
+                     start,
+                     self.cursor.pos_group(),
+-                )),
+-                '#' => PrivateIdentifier::new().lex(&mut self.cursor, start, interner),
+-                '/' => self.lex_slash_token(start, interner, false),
+-                #[cfg(feature = "annex-b")]
+-                // <!--
+-                '<' if !self.module()
+-                    && self.cursor.peek_n(3)?[..3] == [Some(0x21), Some(0x2D), Some(0x2D)] =>
++                ))
++            }
++            b'.' => {
++                if self
++                    .cursor
++                    .peek_char()?
++                    .as_ref()
++                    .is_some_and(|c| (0x30..=0x39/* 0..=9 */).contains(c))
+                 {
+-                    let _next = self.cursor.next_char();
+-                    let _next = self.cursor.next_char();
+-                    let _next = self.cursor.next_char();
+-                    let start = self.cursor.pos_group();
+-                    SingleLineComment.lex(&mut self.cursor, start, interner)
+-                }
+-                #[allow(clippy::cast_possible_truncation)]
+-                '=' | '*' | '+' | '-' | '%' | '|' | '&' | '^' | '<' | '>' | '!' | '~' | '?' => {
+-                    Operator::new(next_ch as u8).lex(&mut self.cursor, start, interner)
+-                }
+-                '\\' if self.cursor.peek_char()? == Some(0x0075 /* u */) => {
+-                    Identifier::new(c).lex(&mut self.cursor, start, interner)
+-                }
+-                _ if Identifier::is_identifier_start(c as u32) => {
+-                    Identifier::new(c).lex(&mut self.cursor, start, interner)
+-                }
+-                #[allow(clippy::cast_possible_truncation)]
+-                _ if c.is_ascii_digit() => {
+-                    NumberLiteral::new(next_ch as u8).lex(&mut self.cursor, start, interner)
++                    NumberLiteral::new(b'.').lex(&mut self.cursor, start, interner)
++                } else {
++                    SpreadLiteral::new().lex(&mut self.cursor, start, interner)
+                 }
+-                _ => {
+-                    let details = format!("unexpected '{c}'");
+-                    Err(Error::syntax(details, start.position()))
+-                }
+-            }?;
++            }
++            b'#' => {
++                let private: fn(
++                    &mut Self,
++                    PositionGroup,
++                    &mut Interner,
++                ) -> Result<Token, Error> = Self::lex_general_private_identifier;
++                std::hint::black_box(private)(self, start, interner)
++            }
++            b'/' => self.lex_slash_token(start, interner, false),
++            b'<' => {
++                let less_than: fn(
++                    &mut Self,
++                    PositionGroup,
++                    &mut Interner,
++                ) -> Result<Token, Error> = Self::lex_general_less_than;
++                std::hint::black_box(less_than)(self, start, interner)
++            }
++            b'=' | b'*' | b'+' | b'-' | b'%' | b'|' | b'&' | b'^' | b'>' | b'!' | b'?' => {
++                Operator::new(byte).lex(&mut self.cursor, start, interner)
++            }
++            b'\\' => {
++                let backslash: fn(
++                    &mut Self,
++                    PositionGroup,
++                    &mut Interner,
++                ) -> Result<Token, Error> = Self::lex_general_backslash;
++                std::hint::black_box(backslash)(self, start, interner)
++            }
++            b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_' => {
++                let token =
++                    Identifier::new(char::from(byte)).lex(&mut self.cursor, start, interner)?;
++                self.note_keyword_token(&token);
++                Ok(token)
++            }
++            b'0'..=b'9' => NumberLiteral::new(byte).lex(&mut self.cursor, start, interner),
++            _ => Err(unexpected_ascii_error(byte, start)),
++        }
++    }
++
++    /// Lexes a `#name` private identifier. Cold: private names are rare.
++    #[cold]
++    #[inline(never)]
++    fn lex_general_private_identifier(
++        &mut self,
++        start: PositionGroup,
++        interner: &mut Interner,
++    ) -> Result<Token, Error>
++    where
++        R: ReadChar,
++    {
++        let token = PrivateIdentifier::new().lex(&mut self.cursor, start, interner)?;
++        self.saw_flags |= SAW_PRIVATE_IDENTIFIER;
++        Ok(token)
++    }
++
++    /// Lexes `<`, including an Annex B `<!--` open comment. Cold: rare on the
++    /// general path and its peek/comment logic must stay out of the dispatch.
++    #[cold]
++    #[inline(never)]
++    fn lex_general_less_than(
++        &mut self,
++        start: PositionGroup,
++        interner: &mut Interner,
++    ) -> Result<Token, Error>
++    where
++        R: ReadChar,
++    {
++        #[cfg(feature = "annex-b")]
++        {
++            if !self.module()
++                && self.cursor.peek_n(3)?[..3] == [0x21, 0x2D, 0x2D]
++            {
++                let _next = self.cursor.next_char();
++                let _next = self.cursor.next_char();
++                let _next = self.cursor.next_char();
++                let start = self.cursor.pos_group();
++                return SingleLineComment.lex(&mut self.cursor, start, interner);
++            }
++        }
++        Operator::new(b'<').lex(&mut self.cursor, start, interner)
++    }
+
+-            Ok(Some(token))
++    /// Lexes a `\` that starts an escaped identifier, or reports it. Cold.
++    #[cold]
++    #[inline(never)]
++    fn lex_general_backslash(
++        &mut self,
++        start: PositionGroup,
++        interner: &mut Interner,
++    ) -> Result<Token, Error>
++    where
++        R: ReadChar,
++    {
++        if self.cursor.peek_char()? == Some(0x75 /* u */) {
++            let token = Identifier::new('\\').lex(&mut self.cursor, start, interner)?;
++            self.note_keyword_token(&token);
++            Ok(token)
+         } else {
+-            Err(Error::syntax(
+-                format!(
+-                    "unexpected utf-8 char '\\u{next_ch}' at line {}, column {}",
+-                    start.line_number(),
+-                    start.column_number()
+-                ),
+-                start.position(),
+-            ))
++            Err(unexpected_ascii_error(b'\\', start))
++        }
++    }
++
++    /// Lexes a leading non-ASCII code point on the general path. Cold.
++    #[cold]
++    #[inline(never)]
++    fn lex_general_non_ascii(
++        &mut self,
++        next_ch: u32,
++        start: PositionGroup,
++        interner: &mut Interner,
++    ) -> Result<Token, Error>
++    where
++        R: ReadChar,
++    {
++        match char::try_from(next_ch) {
++            Ok('\u{2028}' | '\u{2029}') => Ok(Token::new_by_position_group(
++                TokenKind::LineTerminator,
++                start,
++                self.cursor.pos_group(),
++            )),
++            Ok(c) if Identifier::is_identifier_start(c as u32) => {
++                let token = Identifier::new(c).lex(&mut self.cursor, start, interner)?;
++                self.note_keyword_token(&token);
++                Ok(token)
++            }
++            Ok(c) => Err(unexpected_non_ascii_error(c, start)),
++            Err(_) => Err(unexpected_codepoint_error(next_ch, start)),
+         }
+     }
+
+@@ -371,13 +1010,20 @@ impl<R> Lexer<R> {
+     where
+         R: ReadChar,
+     {
++        let mut slot = None;
+         loop {
+-            let Some(next) = self.next_no_skip(interner)? else {
++            self.next_no_skip(interner, &mut slot)
++                .map_err(|err| *err)?;
++            let token = slot.take().map(ManuallyDrop::into_inner);
++            let Some(token) = token else {
+                 return Ok(None);
+             };
+
+-            if next.kind() != &TokenKind::Comment {
+-                return Ok(Some(next));
++            if token.kind() == &TokenKind::EOF {
++                return Ok(None);
++            }
++            if token.kind() != &TokenKind::Comment {
++                return Ok(Some(token));
+             }
+         }
+     }
+@@ -399,6 +1045,52 @@ impl<R> Lexer<R> {
+     }
+ }
+
++/// The cold token classes [`Lexer::next_no_skip_cold`] finishes.
++enum ColdToken {
++    Eof,
++    General,
++    LineTerminator(u8),
++    EscapedIdentifier(u8),
++    OtherAscii(u8),
++}
++
++/// Trait-object dispatch for the cold [`Lexer::finish_token_slow`] path.
++trait FinishTokenSlow {
++    fn finish_token_slow_dyn(
++        &mut self,
++        out: &mut Option<ManuallyDrop<Token>>,
++        kind: TokenKind,
++        skip: usize,
++        commit_len: usize,
++    );
++}
++
++impl<R: ReadChar> FinishTokenSlow for Lexer<R> {
++    #[inline]
++    fn finish_token_slow_dyn(
++        &mut self,
++        out: &mut Option<ManuallyDrop<Token>>,
++        kind: TokenKind,
++        skip: usize,
++        commit_len: usize,
++    ) {
++        self.finish_token_slow(out, kind, skip, commit_len);
++    }
++}
++
++/// Keeps the cold trait-object call out of `next_no_skip`.
++#[cold]
++#[inline(never)]
++fn finish_token_slow_dispatch(
++    slow: &mut dyn FinishTokenSlow,
++    out: &mut Option<ManuallyDrop<Token>>,
++    kind: TokenKind,
++    skip: usize,
++    commit_len: usize,
++) {
++    slow.finish_token_slow_dyn(out, kind, skip, commit_len);
++}
++
+ impl<'a> From<&'a [u8]> for Lexer<UTF8Input<&'a [u8]>> {
+     fn from(input: &'a [u8]) -> Self {
+         Self::new(UTF8Input::new(input))
+@@ -414,7 +1106,6 @@ pub(crate) enum InputElement {
+     #[default]
+     RegExp,
+     TemplateTail,
+-    HashbangOrRegExp,
+ }
+
+ /// Checks if a character is whitespace as per ECMAScript standards.
+@@ -426,10 +1117,236 @@ pub(crate) enum InputElement {
+ ///
+ /// [More information](https://tc39.es/ecma262/#table-32)
+ const fn is_whitespace(ch: u32) -> bool {
++    if ch <= 0x20 {
++        return matches!(ch, 0x0020 | 0x0009 | 0x000B | 0x000C);
++    }
++    if ch < 0x00A0 {
++        return false;
++    }
+     matches!(
+         ch,
+-        0x0020 | 0x0009 | 0x000B | 0x000C | 0x00A0 | 0xFEFF |
++        0x00A0 | 0xFEFF |
+             // Unicode Space_Separator category (minus \u{0020} and \u{00A0} which are already stated above)
+             0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000
+     )
+ }
++
++/// Builds the error for an unexpected ASCII byte. Cold: only a malformed source
++/// reaches it, so the format string stays out of `next_no_skip`.
++#[cold]
++#[inline(never)]
++fn unexpected_ascii_error(byte: u8, start: PositionGroup) -> Error {
++    let details = format!("unexpected '{}'", char::from(byte));
++    Error::syntax(details, start.position())
++}
++
++/// Builds the error for an unexpected non-ASCII character. Cold.
++#[cold]
++#[inline(never)]
++fn unexpected_non_ascii_error(ch: char, start: PositionGroup) -> Error {
++    let details = format!("unexpected '{ch}'");
++    Error::syntax(details, start.position())
++}
++
++/// Builds the error for a code point that is not a valid Unicode scalar value. Cold.
++#[cold]
++#[inline(never)]
++fn unexpected_codepoint_error(next_ch: u32, start: PositionGroup) -> Error {
++    Error::syntax(
++        format!(
++            "unexpected utf-8 char '\\u{next_ch}' at line {}, column {}",
++            start.line_number(),
++            start.column_number()
++        ),
++        start.position(),
++    )
++}
++
++/// ASCII horizontal whitespace bytes (`\t`, `\v`, `\f`, space), the only bytes
++/// at or below `0x20` that [`is_whitespace`] accepts besides line terminators.
++const ASCII_INLINE_WHITESPACE: [bool; 256] = {
++    let mut table = [false; 256];
++    table[0x09] = true;
++    table[0x0B] = true;
++    table[0x0C] = true;
++    table[0x20] = true;
++    table
++};
++
++/// The ASCII punctuators that no longer token can extend, as their punctuator.
++/// `?` and `.` extend into `??`, `?.` and `...`; `#`, `\`, `<`, `/`, the quotes
++/// and the backtick start longer tokens. A byte table answers the check.
++const SINGLE_BYTE_PUNCTUATORS: [Option<Punctuator>; 256] = {
++    let mut table = [None; 256];
++    table[b'(' as usize] = Some(Punctuator::OpenParen);
++    table[b')' as usize] = Some(Punctuator::CloseParen);
++    table[b'[' as usize] = Some(Punctuator::OpenBracket);
++    table[b']' as usize] = Some(Punctuator::CloseBracket);
++    table[b'{' as usize] = Some(Punctuator::OpenBlock);
++    table[b'}' as usize] = Some(Punctuator::CloseBlock);
++    table[b',' as usize] = Some(Punctuator::Comma);
++    table[b';' as usize] = Some(Punctuator::Semicolon);
++    table[b':' as usize] = Some(Punctuator::Colon);
++    table[b'~' as usize] = Some(Punctuator::Neg);
++    table
++};
++
++#[inline(always)]
++const fn single_byte_punctuator(byte: u8) -> Option<Punctuator> {
++    SINGLE_BYTE_PUNCTUATORS[byte as usize]
++}
++
++/// Whether `byte` can end a decimal literal, matching `number::is_decimal_terminator`.
++#[inline]
++const fn is_decimal_literal_terminator(byte: u8) -> bool {
++    !matches!(
++        byte,
++        b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_' | b'.' | 0x80..=0xFF
++    )
++}
++
++/// Lexes a one- or two-digit ASCII integer when the next byte cannot continue it.
++/// Returns `None` for every other numeric literal, which uses `NumberLiteral`.
++#[inline(always)]
++fn short_decimal_literal(init: u8, rest: &[u8]) -> Option<(TokenKind, usize)> {
++    let next = rest.get(1).copied();
++    if next.is_none_or(is_decimal_literal_terminator) {
++        return Some((
++            TokenKind::NumericLiteral(Numeric::Integer(i32::from(init - b'0'))),
++            1,
++        ));
++    }
++    // A leading zero can start a legacy octal, separator or base prefix.
++    if init == b'0' {
++        return None;
++    }
++    let next = next?;
++    if !next.is_ascii_digit() || !rest.get(2).copied().is_none_or(is_decimal_literal_terminator) {
++        return None;
++    }
++    let first = i32::from(init - b'0');
++    let second = i32::from(next - b'0');
++    Some((
++        TokenKind::NumericLiteral(Numeric::Integer(first * 10 + second)),
++        2,
++    ))
++}
++
++/// Lexes the common one- and two-byte ASCII punctuators that have no longer
++/// form here. Returns `None` for the full `Operator` cascade.
++#[inline(always)]
++fn short_operator(byte: u8, rest: &[u8]) -> Option<(Punctuator, usize)> {
++    let next = rest.get(1).copied();
++    Some(match byte {
++        b'+' => match next {
++            Some(b'=') => (Punctuator::AssignAdd, 2),
++            Some(b'+') => (Punctuator::Inc, 2),
++            _ => (Punctuator::Add, 1),
++        },
++        b'-' => match next {
++            Some(b'=') => (Punctuator::AssignSub, 2),
++            Some(b'-') => (Punctuator::Dec, 2),
++            _ => (Punctuator::Sub, 1),
++        },
++        b'=' => match next {
++            Some(b'=') => {
++                if rest.get(2).copied() == Some(b'=') {
++                    (Punctuator::StrictEq, 3)
++                } else {
++                    (Punctuator::Eq, 2)
++                }
++            }
++            Some(b'>') => (Punctuator::Arrow, 2),
++            _ => (Punctuator::Assign, 1),
++        },
++        b'!' => match next {
++            Some(b'=') => {
++                if rest.get(2).copied() == Some(b'=') {
++                    (Punctuator::StrictNotEq, 3)
++                } else {
++                    (Punctuator::NotEq, 2)
++                }
++            }
++            _ => (Punctuator::Not, 1),
++        },
++        b'<' => match next {
++            Some(b'=') => (Punctuator::LessThanOrEq, 2),
++            Some(b'<' | b'!') => return None,
++            _ => (Punctuator::LessThan, 1),
++        },
++        b'>' => match next {
++            Some(b'=') => (Punctuator::GreaterThanOrEq, 2),
++            Some(b'>') => return None,
++            _ => (Punctuator::GreaterThan, 1),
++        },
++        b'&' => match next {
++            Some(b'&') => {
++                if rest.get(2).copied() == Some(b'=') {
++                    return None;
++                }
++                (Punctuator::BoolAnd, 2)
++            }
++            Some(b'=') => (Punctuator::AssignAnd, 2),
++            _ => (Punctuator::And, 1),
++        },
++        b'|' => match next {
++            Some(b'|') => {
++                if rest.get(2).copied() == Some(b'=') {
++                    return None;
++                }
++                (Punctuator::BoolOr, 2)
++            }
++            Some(b'=') => (Punctuator::AssignOr, 2),
++            _ => (Punctuator::Or, 1),
++        },
++        _ => return None,
++    })
++}
++
++#[cfg(test)]
++mod whitespace_tests {
++    use super::is_whitespace;
++    use crate::lexer::{Lexer, TokenKind};
++    use crate::source::Source;
++    use boa_interner::Interner;
++
++    #[test]
++    fn whitespace_fast_rejection_matches_ecmascript_set() {
++        for ch in 0..=0x3100 {
++            let expected = matches!(
++                ch,
++                0x0020
++                    | 0x0009
++                    | 0x000B
++                    | 0x000C
++                    | 0x00A0
++                    | 0xFEFF
++                    | 0x1680
++                    | 0x2000..=0x200A
++                    | 0x202F
++                    | 0x205F
++                    | 0x3000
++            );
++            assert_eq!(
++                is_whitespace(ch),
++                expected,
++                "whitespace classification differs for {ch:#06x}",
++            );
++        }
++    }
++
++    #[test]
++    fn non_ascii_whitespace_still_skips_and_line_terminators_stay() {
++        let interner = &mut Interner::default();
++        let mut lexer = Lexer::new(Source::from_bytes("a\u{00A0}b\u{2028}c").reader);
++        let mut kinds = Vec::new();
++        while let Some(token) = lexer.next(interner).expect("lexing succeeds") {
++            kinds.push(token.kind().clone());
++        }
++        assert_eq!(kinds.len(), 4);
++        assert!(matches!(kinds[0], TokenKind::IdentifierName(_)));
++        assert!(matches!(kinds[1], TokenKind::IdentifierName(_)));
++        assert_eq!(kinds[2], TokenKind::LineTerminator);
++        assert!(matches!(kinds[3], TokenKind::IdentifierName(_)));
++    }
++}
+diff --git a/src/lexer/operator.rs b/src/lexer/operator.rs
+index 46dbce1..3e6776d 100644
+--- a/src/lexer/operator.rs
++++ b/src/lexer/operator.rs
+@@ -1,59 +1,12 @@
+ //! Boa's lexing for ECMAScript operators (+, - etc.).
+
+-use crate::lexer::{Cursor, Error, Token, TokenKind, Tokenizer};
++use crate::lexer::{Cursor, Error, Token, Tokenizer, cursor::PEEK_NONE};
+ use crate::source::ReadChar;
+ use boa_ast::{PositionGroup, Punctuator};
+ use boa_interner::Interner;
+
+ const CHAR_ASSIGN: u32 = '=' as u32;
+
+-/// `vop` tests the next token to see if we're on an assign operation of just a plain binary operation.
+-///
+-/// If the next value is not an assignment operation it will pattern match  the provided values and return the corresponding token.
+-macro_rules! vop {
+-    ($cursor:ident, $assign_op:expr, $op:expr) => ({
+-        match $cursor.peek_char()? {
+-            None => $op,
+-            Some(CHAR_ASSIGN) => {
+-                $cursor.next_char()?.expect("= token vanished");
+-                $assign_op
+-            }
+-            Some(_) => $op,
+-        }
+-    });
+-    ($cursor:ident, $assign_op:expr, $op:expr, {$($case:pat => $block:expr), +}) => ({
+-        match $cursor.peek_char()? {
+-            None => $op,
+-            Some(CHAR_ASSIGN) => {
+-                $cursor.next_char()?.expect("= token vanished");
+-                $assign_op
+-            },
+-            $($case => {
+-                $cursor.next_char()?.expect("Token vanished");
+-                $block
+-            })+,
+-            Some(_) => $op,
+-        }
+-    });
+-}
+-
+-/// The `op` macro handles binary operations or assignment operations and converts them into tokens.
+-macro_rules! op {
+-    ($cursor:ident, $start_pos:expr, $assign_op:expr, $op:expr) => ({
+-        Token::new_by_position_group(
+-            vop!($cursor, $assign_op, $op).into(),
+-            $start_pos, $cursor.pos_group(),
+-        )
+-    });
+-    ($cursor:ident, $start_pos:expr, $assign_op:expr, $op:expr, {$($case:pat => $block:expr),+}) => ({
+-        let punc: Punctuator = vop!($cursor, $assign_op, $op, {$($case => $block),+});
+-        Token::new_by_position_group(
+-            punc.into(),
+-            $start_pos, $cursor.pos_group(),
+-        )
+-    });
+-}
+-
+ #[derive(Debug, Clone, Copy)]
+ pub(super) struct Operator {
+     init: u8,
+@@ -77,6 +30,9 @@ impl Operator {
+ }
+
+ impl<R> Tokenizer<R> for Operator {
++    // Out of line: the punctuator cascade and its lookaheads stay one copy
++    // instead of being duplicated into `next_no_skip`.
++    #[inline(never)]
+     fn lex(
+         &mut self,
+         cursor: &mut Cursor<R>,
+@@ -86,82 +42,69 @@ impl<R> Tokenizer<R> for Operator {
+     where
+         R: ReadChar,
+     {
+-        Ok(match self.init {
+-            b'*' => op!(cursor, start_pos, Punctuator::AssignMul, Punctuator::Mul, {
+-                Some(0x2A /* * */) => vop!(cursor, Punctuator::AssignPow, Punctuator::Exp)
+-            }),
+-            b'+' => op!(cursor, start_pos, Punctuator::AssignAdd, Punctuator::Add, {
+-                Some(0x2B /* + */) => Punctuator::Inc
+-            }),
+-            b'-' => op!(cursor, start_pos, Punctuator::AssignSub, Punctuator::Sub, {
+-                Some(0x2D /* - */) => Punctuator::Dec
+-            }),
+-            b'%' => op!(cursor, start_pos, Punctuator::AssignMod, Punctuator::Mod),
+-            b'|' => op!(cursor, start_pos, Punctuator::AssignOr, Punctuator::Or, {
+-                Some(0x7C /* | */) => vop!(cursor, Punctuator::AssignBoolOr, Punctuator::BoolOr)
+-            }),
+-            b'&' => op!(cursor, start_pos, Punctuator::AssignAnd, Punctuator::And, {
+-                Some(0x26 /* & */) => vop!(cursor, Punctuator::AssignBoolAnd, Punctuator::BoolAnd)
+-            }),
+-            b'?' => {
+-                let (first, second) = (cursor.peek_char()?, cursor.peek_n(2)?[1]);
+-                match first {
+-                    Some(0x3F /* ? */) => {
+-                        cursor.next_char()?.expect("? vanished");
+-                        op!(
+-                            cursor,
+-                            start_pos,
+-                            Punctuator::AssignCoalesce,
+-                            Punctuator::Coalesce
+-                        )
+-                    }
+-                    Some(0x2E /* . */) if !matches!(second, Some(second) if (0x30..=0x39 /* 0..=9 */).contains(&second)) =>
+-                    {
+-                        cursor.next_char()?.expect(". vanished");
+-                        Token::new_by_position_group(
+-                            TokenKind::Punctuator(Punctuator::Optional),
+-                            start_pos,
+-                            cursor.pos_group(),
+-                        )
+-                    }
+-                    _ => Token::new_by_position_group(
+-                        TokenKind::Punctuator(Punctuator::Question),
+-                        start_pos,
+-                        cursor.pos_group(),
+-                    ),
++        if let Some((bytes, offset)) = cursor.ascii_source() {
++            if let Some((punc, consumed)) = slice_operator(&bytes[offset..], self.init) {
++                if consumed > 0 {
++                    cursor.commit_ascii_run(consumed);
+                 }
++                return Ok(Token::new_by_position_group(
++                    punc.into(),
++                    start_pos,
++                    cursor.pos_group(),
++                ));
+             }
+-            b'^' => op!(cursor, start_pos, Punctuator::AssignXor, Punctuator::Xor),
+-            b'=' => op!(cursor, start_pos, if cursor.next_if(0x3D /* = */)? {
+-                Punctuator::StrictEq
++        }
++        Self::lex_general(cursor, start_pos, self.init)
++    }
++}
++
++impl Operator {
++    /// Reads an operator from the contiguous input slice without peeking or
++    /// decoding characters. Returns `None` for an invalid initial byte so the
++    /// general path reports it.
++    #[inline(never)]
++    fn lex_general<R: ReadChar>(
++        cursor: &mut Cursor<R>,
++        start_pos: PositionGroup,
++        init: u8,
++    ) -> Result<Token, Error> {
++        if init == b'~' {
++            return finish_operator(cursor, start_pos, Punctuator::Neg);
++        }
++        // `next_no_skip_general` peeks three characters for the Annex B `<!--`
++        // check before dispatching `<`, so this arm must not call `peek_n` with
++        // a smaller count.
++        if init == b'<' {
++            let punc = if consume_if(cursor, 0x3C /* < */)? {
++                assign_or(cursor, Punctuator::LeftSh, Punctuator::AssignLeftSh)?
+             } else {
+-                Punctuator::Eq
+-            }, Punctuator::Assign, {
+-                Some(0x3E /* > */) => {
+-                    Punctuator::Arrow
+-                }
+-            }),
+-            b'<' => {
+-                op!(cursor, start_pos, Punctuator::LessThanOrEq, Punctuator::LessThan, {
+-                    Some(0x3C /* < */) => vop!(cursor, Punctuator::AssignLeftSh, Punctuator::LeftSh)
+-                })
+-            }
++                assign_or(cursor, Punctuator::LessThan, Punctuator::LessThanOrEq)?
++            };
++            return finish_operator(cursor, start_pos, punc);
++        }
++
++        let rest = match init {
+             b'>' => {
+-                op!(cursor, start_pos, Punctuator::GreaterThanOrEq, Punctuator::GreaterThan, {
+-                    Some(0x3E /* > */) => vop!(cursor, Punctuator::AssignRightSh, Punctuator::RightSh, {
+-                        Some(0x3E /* > */) => vop!(cursor, Punctuator::AssignURightSh, Punctuator::URightSh)
+-                    })
+-                })
++                let mut rest = [0xFFu8; 3];
++                let first = peek_operator_byte(cursor)?;
++                rest[0] = first;
++                if first == b'>' {
++                    let peeked = cursor.peek_n(3)?;
++                    rest[0] = byte_or_sentinel(peeked[0]);
++                    rest[1] = byte_or_sentinel(peeked[1]);
++                    rest[2] = byte_or_sentinel(peeked[2]);
++                }
++                rest
+             }
+-            b'!' => op!(
+-                cursor,
+-                start_pos,
+-                vop!(cursor, Punctuator::StrictNotEq, Punctuator::NotEq),
+-                Punctuator::Not
+-            ),
+-            b'~' => {
+-                Token::new_by_position_group(Punctuator::Neg.into(), start_pos, cursor.pos_group())
++            b'*' | b'|' | b'&' | b'?' | b'=' | b'!' => {
++                let peeked = cursor.peek_n(2)?;
++                [
++                    byte_or_sentinel(peeked[0]),
++                    byte_or_sentinel(peeked[1]),
++                    0xFF,
++                ]
+             }
++            b'+' | b'-' | b'%' | b'^' => [peek_operator_byte(cursor)?, 0xFF, 0xFF],
+             op => {
+                 return Err(Error::unexpected(
+                     char::from(op),
+@@ -169,6 +112,159 @@ impl<R> Tokenizer<R> for Operator {
+                     start_pos.position(),
+                 ));
+             }
+-        })
++        };
++        let Some((punc, consumed)) = slice_operator(&rest, init) else {
++            unreachable!("the init byte was validated above");
++        };
++        for _ in 0..consumed {
++            cursor.next_char()?.expect("peeked operator character vanished");
++        }
++        finish_operator(cursor, start_pos, punc)
++    }
++}
++
++/// Converts a peeked code point to a byte, using a sentinel for non-ASCII and EOF.
++#[inline]
++fn byte_or_sentinel(ch: u32) -> u8 {
++    match u8::try_from(ch) {
++        Ok(byte) => byte,
++        Err(_) => 0xFF,
++    }
++}
++
++/// Peeks the next character as an operator byte, leaving it buffered.
++#[inline]
++fn peek_operator_byte<R: ReadChar>(cursor: &mut Cursor<R>) -> Result<u8, Error> {
++    Ok(byte_or_sentinel(cursor.peek_char()?.unwrap_or(PEEK_NONE)))
++}
++
++/// Consumes `ch` if it is next, leaving it peeked otherwise.
++#[inline(never)]
++fn consume_if<R: ReadChar>(cursor: &mut Cursor<R>, ch: u32) -> Result<bool, Error> {
++    Ok(cursor.next_if(ch)?)
++}
++
++/// Consumes `=` if it is next and returns the assignment form of `op`.
++#[inline(never)]
++fn assign_or<R: ReadChar>(
++    cursor: &mut Cursor<R>,
++    op: Punctuator,
++    assign: Punctuator,
++) -> Result<Punctuator, Error> {
++    if consume_if(cursor, CHAR_ASSIGN)? {
++        Ok(assign)
++    } else {
++        Ok(op)
+     }
+ }
++
++/// Wraps a punctuator and its span in a token.
++#[inline(never)]
++fn finish_operator<R: ReadChar>(
++    cursor: &mut Cursor<R>,
++    start_pos: PositionGroup,
++    punc: Punctuator,
++) -> Result<Token, Error> {
++    Ok(Token::new_by_position_group(
++        punc.into(),
++        start_pos,
++        cursor.pos_group(),
++    ))
++}
++
++/// Maps an operator initial byte and the bytes that follow it to the punctuator
++/// and the number of continuation bytes it consumes.
++#[inline]
++fn slice_operator(rest: &[u8], init: u8) -> Option<(Punctuator, usize)> {
++    let next = |index: usize| rest.get(index).copied();
++    let (punc, consumed) = match init {
++        b'*' => match next(0) {
++            Some(b'=') => (Punctuator::AssignMul, 1),
++            Some(b'*') => match next(1) {
++                Some(b'=') => (Punctuator::AssignPow, 2),
++                _ => (Punctuator::Exp, 1),
++            },
++            _ => (Punctuator::Mul, 0),
++        },
++        b'+' => match next(0) {
++            Some(b'=') => (Punctuator::AssignAdd, 1),
++            Some(b'+') => (Punctuator::Inc, 1),
++            _ => (Punctuator::Add, 0),
++        },
++        b'-' => match next(0) {
++            Some(b'=') => (Punctuator::AssignSub, 1),
++            Some(b'-') => (Punctuator::Dec, 1),
++            _ => (Punctuator::Sub, 0),
++        },
++        b'%' => match next(0) {
++            Some(b'=') => (Punctuator::AssignMod, 1),
++            _ => (Punctuator::Mod, 0),
++        },
++        b'|' => match next(0) {
++            Some(b'=') => (Punctuator::AssignOr, 1),
++            Some(b'|') => match next(1) {
++                Some(b'=') => (Punctuator::AssignBoolOr, 2),
++                _ => (Punctuator::BoolOr, 1),
++            },
++            _ => (Punctuator::Or, 0),
++        },
++        b'&' => match next(0) {
++            Some(b'=') => (Punctuator::AssignAnd, 1),
++            Some(b'&') => match next(1) {
++                Some(b'=') => (Punctuator::AssignBoolAnd, 2),
++                _ => (Punctuator::BoolAnd, 1),
++            },
++            _ => (Punctuator::And, 0),
++        },
++        b'?' => match next(0) {
++            Some(b'?') => match next(1) {
++                Some(b'=') => (Punctuator::AssignCoalesce, 2),
++                _ => (Punctuator::Coalesce, 1),
++            },
++            Some(b'.') if !matches!(next(1), Some(b'0'..=b'9')) => (Punctuator::Optional, 1),
++            _ => (Punctuator::Question, 0),
++        },
++        b'^' => match next(0) {
++            Some(b'=') => (Punctuator::AssignXor, 1),
++            _ => (Punctuator::Xor, 0),
++        },
++        b'=' => match next(0) {
++            Some(b'=') => match next(1) {
++                Some(b'=') => (Punctuator::StrictEq, 2),
++                _ => (Punctuator::Eq, 1),
++            },
++            Some(b'>') => (Punctuator::Arrow, 1),
++            _ => (Punctuator::Assign, 0),
++        },
++        b'<' => match next(0) {
++            Some(b'=') => (Punctuator::LessThanOrEq, 1),
++            Some(b'<') => match next(1) {
++                Some(b'=') => (Punctuator::AssignLeftSh, 2),
++                _ => (Punctuator::LeftSh, 1),
++            },
++            _ => (Punctuator::LessThan, 0),
++        },
++        b'>' => match next(0) {
++            Some(b'=') => (Punctuator::GreaterThanOrEq, 1),
++            Some(b'>') => match next(1) {
++                Some(b'=') => (Punctuator::AssignRightSh, 2),
++                Some(b'>') => match next(2) {
++                    Some(b'=') => (Punctuator::AssignURightSh, 3),
++                    _ => (Punctuator::URightSh, 2),
++                },
++                _ => (Punctuator::RightSh, 1),
++            },
++            _ => (Punctuator::GreaterThan, 0),
++        },
++        b'!' => match next(0) {
++            Some(b'=') => match next(1) {
++                Some(b'=') => (Punctuator::StrictNotEq, 2),
++                _ => (Punctuator::NotEq, 1),
++            },
++            _ => (Punctuator::Not, 0),
++        },
++        b'~' => (Punctuator::Neg, 0),
++        _ => return None,
++    };
++    Some((punc, consumed))
++}
+diff --git a/src/lexer/private_identifier.rs b/src/lexer/private_identifier.rs
+index b675a43..2455850 100644
+--- a/src/lexer/private_identifier.rs
++++ b/src/lexer/private_identifier.rs
+@@ -1,6 +1,9 @@
+ //! Boa's lexing for ECMAScript private identifiers (#foo, #myvar, etc.).
+
+-use crate::lexer::{Cursor, Error, Token, TokenKind, Tokenizer, identifier::Identifier};
++use crate::lexer::{
++    Cursor, Error, Token, TokenKind, Tokenizer,
++    identifier::{IdentBuf, Identifier},
++};
+ use crate::source::ReadChar;
+ use boa_ast::PositionGroup;
+ use boa_interner::Interner;
+@@ -19,9 +22,100 @@ impl PrivateIdentifier {
+     pub(super) const fn new() -> Self {
+         Self
+     }
++
++    /// Lexes a plain ASCII private name directly from the contiguous input slice.
++    #[inline]
++    fn lex_ascii_slice<R: ReadChar>(
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> Option<boa_interner::Sym> {
++        let (bytes, offset) = cursor.ascii_source()?;
++        let &first = bytes.get(offset)?;
++        if !matches!(first, b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_') {
++            return None;
++        }
++        let len = 1 + super::cursor::ascii_ident_prefix(&bytes[offset + 1..]);
++        if bytes
++            .get(offset + len)
++            .is_some_and(|&b| b >= 0x80 || b == b'\\')
++        {
++            return None;
++        }
++        let name = std::str::from_utf8(&bytes[offset..offset + len])
++            .expect("ASCII private identifier bytes");
++        let sym = interner.get_or_intern(name);
++        cursor.commit_ascii_run(len);
++        Some(sym)
++    }
++
++    /// Decodes an escaped or non-ASCII private name into its interned symbol.
++    #[cold]
++    #[inline(never)]
++    fn take_name<R: ReadChar>(
++        cursor: &mut Cursor<R>,
++        start_pos: PositionGroup,
++        init: char,
++        interner: &mut Interner,
++    ) -> Result<boa_interner::Sym, Error> {
++        let mut name = IdentBuf::Heap(String::new());
++        Identifier::take_identifier_name_into(cursor, start_pos, init, &mut name)?;
++        Ok(interner.get_or_intern(name.as_str()))
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn abrupt(start_pos: PositionGroup) -> Error {
++        Error::syntax("Abrupt end: Expecting private identifier", start_pos)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn unexpected_char(next_ch: u32, start_pos: PositionGroup) -> Error {
++        Error::syntax(
++            format!(
++                "unexpected utf-8 char '\\u{next_ch}' at line {}, column {}",
++                start_pos.line_number(),
++                start_pos.column_number()
++            ),
++            start_pos,
++        )
++    }
++
++    /// Slow path for escaped, non-ASCII or non-slice private identifiers.
++    #[cold]
++    #[inline(never)]
++    fn lex_slow<R: ReadChar>(
++        cursor: &mut Cursor<R>,
++        start_pos: PositionGroup,
++        interner: &mut Interner,
++    ) -> Result<Token, Error> {
++        let Some(next_ch) = cursor.next_char()? else {
++            return Err(Self::abrupt(start_pos));
++        };
++
++        let Ok(c) = char::try_from(next_ch) else {
++            return Err(Self::unexpected_char(next_ch, start_pos));
++        };
++
++        let init = match c {
++            '\\' if cursor.peek_char()? == Some(0x0075 /* u */) => c,
++            _ if Identifier::is_identifier_start(c as u32) => c,
++            _ => return Err(Self::abrupt(start_pos)),
++        };
++        let sym = Self::take_name(cursor, start_pos, init, interner)?;
++        Ok(Token::new_by_position_group(
++            TokenKind::PrivateIdentifier(sym),
++            start_pos,
++            cursor.pos_group(),
++        ))
++    }
+ }
+
+ impl<R> Tokenizer<R> for PrivateIdentifier {
++    // Cold: `#name` is rare, and its escapes and error strings must not sit in
++    // the hot dispatch of `next_no_skip`.
++    #[cold]
++    #[inline(never)]
+     fn lex(
+         &mut self,
+         cursor: &mut Cursor<R>,
+@@ -31,45 +125,13 @@ impl<R> Tokenizer<R> for PrivateIdentifier {
+     where
+         R: ReadChar,
+     {
+-        let Some(next_ch) = cursor.next_char()? else {
+-            return Err(Error::syntax(
+-                "Abrupt end: Expecting private identifier",
++        if let Some(sym) = Self::lex_ascii_slice(cursor, interner) {
++            return Ok(Token::new_by_position_group(
++                TokenKind::PrivateIdentifier(sym),
+                 start_pos,
++                cursor.pos_group(),
+             ));
+-        };
+-
+-        let Ok(c) = char::try_from(next_ch) else {
+-            return Err(Error::syntax(
+-                format!(
+-                    "unexpected utf-8 char '\\u{next_ch}' at line {}, column {}",
+-                    start_pos.line_number(),
+-                    start_pos.column_number()
+-                ),
+-                start_pos,
+-            ));
+-        };
+-
+-        match c {
+-            '\\' if cursor.peek_char()? == Some(0x0075 /* u */) => {
+-                let (name, _) = Identifier::take_identifier_name(cursor, start_pos, c)?;
+-                Ok(Token::new_by_position_group(
+-                    TokenKind::PrivateIdentifier(interner.get_or_intern(name.as_str())),
+-                    start_pos,
+-                    cursor.pos_group(),
+-                ))
+-            }
+-            _ if Identifier::is_identifier_start(c as u32) => {
+-                let (name, _) = Identifier::take_identifier_name(cursor, start_pos, c)?;
+-                Ok(Token::new_by_position_group(
+-                    TokenKind::PrivateIdentifier(interner.get_or_intern(name.as_str())),
+-                    start_pos,
+-                    cursor.pos_group(),
+-                ))
+-            }
+-            _ => Err(Error::syntax(
+-                "Abrupt end: Expecting private identifier",
+-                start_pos,
+-            )),
+         }
++        Self::lex_slow(cursor, start_pos, interner)
+     }
+ }
+diff --git a/src/lexer/spread.rs b/src/lexer/spread.rs
+index bbbb216..c4ff4a5 100644
+--- a/src/lexer/spread.rs
++++ b/src/lexer/spread.rs
+@@ -35,6 +35,30 @@ impl<R> Tokenizer<R> for SpreadLiteral {
+     where
+         R: ReadChar,
+     {
++        if let Some((bytes, offset)) = cursor.ascii_source() {
++            let rest = &bytes[offset..];
++            if rest.first() == Some(&b'.') {
++                if rest.get(1) == Some(&b'.') {
++                    cursor.commit_ascii_run(2);
++                    return Ok(Token::new_by_position_group(
++                        Punctuator::Spread.into(),
++                        start_pos,
++                        cursor.pos_group(),
++                    ));
++                }
++                cursor.commit_ascii_run(1);
++                return Err(Error::syntax(
++                    "Expecting Token '.' as part of spread",
++                    cursor.pos(),
++                ));
++            }
++            return Ok(Token::new_by_position_group(
++                Punctuator::Dot.into(),
++                start_pos,
++                cursor.pos_group(),
++            ));
++        }
++
+         // . or ...
+         if cursor.next_if(0x2E /* . */)? {
+             if cursor.next_if(0x2E /* . */)? {
+diff --git a/src/lexer/token.rs b/src/lexer/token.rs
+index 5f52f11..6c22c8f 100644
+--- a/src/lexer/token.rs
++++ b/src/lexer/token.rs
+@@ -7,6 +7,7 @@
+
+ use crate::lexer::template::TemplateString;
+ use bitflags::bitflags;
++use boa_ast::expression::literal::LiteralKind;
+ use boa_ast::{Keyword, LinearSpan, PositionGroup, Punctuator, Span, Spanned};
+ use boa_interner::{Interner, Sym};
+ use num_bigint::BigInt;
+@@ -89,11 +90,74 @@ impl Spanned for Token {
+     }
+ }
+
++/// The bit pattern of an `f64`, stored as two `u32` words.
++///
++/// An `f64` field is 8-byte aligned, which makes [`Numeric`] 16 bytes and 8-byte aligned.
++/// [`TokenKind`] then inherits that alignment and pads every other variant by four bytes, and
++/// [`Token`] grows by the same four. Keeping the bits in two 4-byte-aligned words shrinks
++/// `Numeric` to 12 bytes, `TokenKind` to 12 and `Token` to 36, so the peek buffer and every
++/// parser frame holding a token shrink with it.
++#[derive(Clone, Copy)]
++pub struct F64Bits([u32; 2]);
++
++impl F64Bits {
++    /// The IEEE-754 binary64 value these bits represent.
++    #[inline]
++    #[must_use]
++    pub fn to_f64(self) -> f64 {
++        let lo = self.0[0].to_le_bytes();
++        let hi = self.0[1].to_le_bytes();
++        f64::from_le_bytes([lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]])
++    }
++}
++
++impl From<f64> for F64Bits {
++    #[inline]
++    fn from(n: f64) -> Self {
++        let bytes = n.to_le_bytes();
++        Self([
++            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
++            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
++        ])
++    }
++}
++
++impl From<F64Bits> for f64 {
++    #[inline]
++    fn from(bits: F64Bits) -> Self {
++        bits.to_f64()
++    }
++}
++
++impl PartialEq for F64Bits {
++    /// Compares as `f64` does, so a NaN never equals itself and `-0.0` equals `0.0`, which is
++    /// what the derived [`Numeric`] comparison did when the field was an `f64`.
++    #[inline]
++    #[allow(clippy::float_cmp)]
++    fn eq(&self, other: &Self) -> bool {
++        self.to_f64() == other.to_f64()
++    }
++}
++
++impl core::fmt::Debug for F64Bits {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        core::fmt::Debug::fmt(&self.to_f64(), f)
++    }
++}
++
++/// Lets the parser hand a token's rational straight to `Literal::new` without unwrapping it.
++impl From<F64Bits> for LiteralKind {
++    #[inline]
++    fn from(bits: F64Bits) -> Self {
++        Self::Num(bits.to_f64())
++    }
++}
++
+ /// Represents the type different types of numeric literals.
+ #[derive(Clone, PartialEq, Debug)]
+ pub enum Numeric {
+     /// A floating point number.
+-    Rational(f64),
++    Rational(F64Bits),
+
+     /// An integer.
+     Integer(i32),
+@@ -105,7 +169,7 @@ pub enum Numeric {
+ impl From<f64> for Numeric {
+     #[inline]
+     fn from(n: f64) -> Self {
+-        Self::Rational(n)
++        Self::Rational(n.into())
+     }
+ }
+
+@@ -124,7 +188,7 @@ impl From<BigInt> for Numeric {
+ }
+
+ /// Represents the type of Token and the data it has inside.
+-#[derive(Clone, PartialEq, Debug)]
++#[derive(Clone, Debug)]
+ pub enum TokenKind {
+     /// A boolean literal, which is either `true` or `false`.
+     BooleanLiteral((bool, ContainsEscapeSequence)),
+@@ -181,6 +245,72 @@ pub enum TokenKind {
+     Comment,
+ }
+
++impl PartialEq for TokenKind {
++    /// Compares two token kinds.
++    ///
++    /// The parser mostly compares a peeked token against a fixed punctuator or keyword, and those
++    /// lookaheads fail on the variant almost every time. Answering the mismatch from the
++    /// discriminant first keeps that path to a tag compare, and the payload-heavy variants are
++    /// compared out of line so the inlined fast path stays small.
++    #[inline]
++    fn eq(&self, other: &Self) -> bool {
++        if core::mem::discriminant(self) != core::mem::discriminant(other) {
++            return false;
++        }
++
++        match (self, other) {
++            (Self::BooleanLiteral((lhs, lhs_esc)), Self::BooleanLiteral((rhs, rhs_esc))) => {
++                lhs == rhs && lhs_esc == rhs_esc
++            }
++            (Self::EOF, Self::EOF)
++            | (Self::LineTerminator, Self::LineTerminator)
++            | (Self::Comment, Self::Comment) => true,
++            (Self::IdentifierName((lhs, lhs_esc)), Self::IdentifierName((rhs, rhs_esc))) => {
++                lhs == rhs && lhs_esc == rhs_esc
++            }
++            (Self::PrivateIdentifier(lhs), Self::PrivateIdentifier(rhs)) => lhs == rhs,
++            (Self::Keyword((lhs, lhs_esc)), Self::Keyword((rhs, rhs_esc))) => {
++                lhs == rhs && lhs_esc == rhs_esc
++            }
++            (Self::NullLiteral(lhs), Self::NullLiteral(rhs)) => lhs == rhs,
++            (Self::Punctuator(lhs), Self::Punctuator(rhs)) => lhs == rhs,
++            (Self::StringLiteral((lhs, lhs_esc)), Self::StringLiteral((rhs, rhs_esc))) => {
++                lhs == rhs && lhs_esc == rhs_esc
++            }
++            (Self::NumericLiteral(_), Self::NumericLiteral(_))
++            | (Self::TemplateNoSubstitution(_), Self::TemplateNoSubstitution(_))
++            | (Self::TemplateMiddle(_), Self::TemplateMiddle(_))
++            | (Self::RegularExpressionLiteral(..), Self::RegularExpressionLiteral(..)) => {
++                eq_rare(self, other)
++            }
++            // Unreachable once the discriminants match, because every same-variant pair is covered
++            // above; the arm exists because the compiler cannot see that the tags are equal.
++            _ => false,
++        }
++    }
++}
++
++/// Compares the variants whose payloads are large or need more than a scalar compare.
++///
++/// Kept out of line so the inlined [`TokenKind::eq`] fast path does not pay for code that the
++/// parser's punctuator and keyword lookaheads never execute.
++#[cold]
++#[inline(never)]
++fn eq_rare(lhs: &TokenKind, rhs: &TokenKind) -> bool {
++    match (lhs, rhs) {
++        // `Numeric::Rational` compares as an `f64`, so this keeps the derived semantics where a
++        // NaN payload never compares equal to itself.
++        (TokenKind::NumericLiteral(lhs), TokenKind::NumericLiteral(rhs)) => lhs == rhs,
++        (
++            TokenKind::RegularExpressionLiteral(lhs_body, lhs_flags),
++            TokenKind::RegularExpressionLiteral(rhs_body, rhs_flags),
++        ) => lhs_body == rhs_body && lhs_flags == rhs_flags,
++        (TokenKind::TemplateNoSubstitution(lhs), TokenKind::TemplateNoSubstitution(rhs))
++        | (TokenKind::TemplateMiddle(lhs), TokenKind::TemplateMiddle(rhs)) => lhs == rhs,
++        _ => false,
++    }
++}
++
+ impl From<bool> for TokenKind {
+     #[inline]
+     fn from(oth: bool) -> Self {
+@@ -290,36 +420,100 @@ impl TokenKind {
+     }
+
+     /// Implements the `ToString` functionality for the `TokenKind`.
++    ///
++    /// Only error messages call this, so every arm is outlined into a cold helper: the entry
++    /// point is a pure dispatch instead of one large function carrying the allocation, interner
++    /// and `fmt` code of every variant.
+     #[must_use]
+     pub fn to_string(&self, interner: &Interner) -> String {
+-        match *self {
+-            Self::BooleanLiteral((val, _)) => val.to_string(),
+-            Self::EOF => "end of file".to_owned(),
+-            Self::IdentifierName((ident, _)) => interner.resolve_expect(ident).to_string(),
+-            Self::PrivateIdentifier(ident) => format!("#{}", interner.resolve_expect(ident)),
+-            Self::Keyword((word, _)) => word.to_string(),
+-            Self::NullLiteral(_) => "null".to_owned(),
+-            Self::NumericLiteral(Numeric::Rational(num)) => num.to_string(),
+-            Self::NumericLiteral(Numeric::Integer(num)) => num.to_string(),
+-            Self::NumericLiteral(Numeric::BigInt(ref num)) => format!("{num}n"),
+-            Self::Punctuator(punc) => punc.to_string(),
+-            Self::StringLiteral((lit, _)) => interner.resolve_expect(lit).to_string(),
++        match self {
++            Self::EOF => static_str_to_string("end of file"),
++            Self::LineTerminator => static_str_to_string("line terminator"),
++            Self::Comment => static_str_to_string("comment"),
++            Self::NullLiteral(_) => static_str_to_string("null"),
++            Self::IdentifierName((ident, _)) => interned_to_string(*ident, interner),
++            Self::StringLiteral((lit, _)) => interned_to_string(*lit, interner),
+             Self::TemplateNoSubstitution(ts) | Self::TemplateMiddle(ts) => {
+-                interner.resolve_expect(ts.raw()).to_string()
++                interned_to_string(ts.raw(), interner)
+             }
++            Self::BooleanLiteral((val, _)) => boolean_literal_to_string(*val),
++            Self::PrivateIdentifier(ident) => private_identifier_to_string(*ident, interner),
++            Self::Keyword((word, _)) => keyword_to_string(*word),
++            Self::NumericLiteral(num) => numeric_literal_to_string(num),
++            Self::Punctuator(punc) => punctuator_to_string(*punc),
+             Self::RegularExpressionLiteral(body, flags) => {
+-                format!(
+-                    "/{}/{}",
+-                    interner.resolve_expect(body),
+-                    interner.resolve_expect(flags),
+-                )
++                regular_expression_to_string(*body, *flags, interner)
+             }
+-            Self::LineTerminator => "line terminator".to_owned(),
+-            Self::Comment => "comment".to_owned(),
+         }
+     }
+ }
+
++/// Copies a fixed token description into a fresh `String`. Cold: only error messages use it.
++#[cold]
++#[inline(never)]
++fn static_str_to_string(s: &'static str) -> String {
++    s.to_owned()
++}
++
++/// Resolves an interned symbol and copies it into a fresh `String`. Cold: only error messages
++/// use it.
++#[cold]
++#[inline(never)]
++fn interned_to_string(sym: Sym, interner: &Interner) -> String {
++    interner.resolve_expect(sym).to_string()
++}
++
++/// Formats a boolean literal token. Cold: only error messages use it.
++#[cold]
++#[inline(never)]
++fn boolean_literal_to_string(val: bool) -> String {
++    val.to_string()
++}
++
++/// Formats a `#name` private identifier token. Cold: only error messages use it.
++#[cold]
++#[inline(never)]
++fn private_identifier_to_string(ident: Sym, interner: &Interner) -> String {
++    format!("#{}", interner.resolve_expect(ident))
++}
++
++/// Formats a keyword token through its own `Display`. Cold: only error messages use it.
++#[cold]
++#[inline(never)]
++fn keyword_to_string(word: Keyword) -> String {
++    word.to_string()
++}
++
++/// Formats a numeric literal token, including the float and `BigInt` formatting paths.
++/// Cold: only error messages use it.
++#[cold]
++#[inline(never)]
++fn numeric_literal_to_string(num: &Numeric) -> String {
++    match num {
++        Numeric::Rational(num) => num.to_f64().to_string(),
++        Numeric::Integer(num) => num.to_string(),
++        Numeric::BigInt(num) => format!("{num}n"),
++    }
++}
++
++/// Formats a punctuator token through its own `Display`. Cold: only error messages use it.
++#[cold]
++#[inline(never)]
++fn punctuator_to_string(punc: Punctuator) -> String {
++    punc.to_string()
++}
++
++/// Formats a `/body/flags` regular expression token. Cold: only error messages use it.
++#[cold]
++#[inline(never)]
++fn regular_expression_to_string(body: Sym, flags: Sym, interner: &Interner) -> String {
++    format!(
++        "/{}/{}",
++        interner.resolve_expect(body),
++        interner.resolve_expect(flags),
++    )
++}
++
+ bitflags! {
+     /// Indicates the set of escape sequences a string contains.
+     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -355,3 +549,117 @@ bitflags! {
+ /// Indicates if an identifier contains an escape sequence.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct ContainsEscapeSequence(pub bool);
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// One representative of every [`TokenKind`] variant, so the pairwise comparison below covers
++    /// each discriminant the hand-written `PartialEq` has to keep distinct.
++    fn every_variant(interner: &mut Interner) -> Vec<TokenKind> {
++        let a = interner.get_or_intern("a");
++        let b = interner.get_or_intern("b");
++        vec![
++            TokenKind::BooleanLiteral((true, ContainsEscapeSequence(false))),
++            TokenKind::EOF,
++            TokenKind::IdentifierName((a, ContainsEscapeSequence(false))),
++            TokenKind::PrivateIdentifier(a),
++            TokenKind::Keyword((Keyword::If, false)),
++            TokenKind::NullLiteral(ContainsEscapeSequence(false)),
++            TokenKind::NumericLiteral(Numeric::Integer(1)),
++            TokenKind::Punctuator(Punctuator::Semicolon),
++            TokenKind::StringLiteral((a, EscapeSequence::empty())),
++            TokenKind::template_no_substitution(TemplateString::new(a, interner)),
++            TokenKind::template_middle(TemplateString::new(a, interner)),
++            TokenKind::regular_expression_literal(a, b),
++            TokenKind::LineTerminator,
++            TokenKind::Comment,
++        ]
++    }
++
++    #[test]
++    fn equality_matches_variant() {
++        let interner = &mut Interner::default();
++        let variants = every_variant(interner);
++
++        for (lhs_index, lhs) in variants.iter().enumerate() {
++            for (rhs_index, rhs) in variants.iter().enumerate() {
++                assert_eq!(
++                    lhs == rhs,
++                    lhs_index == rhs_index,
++                    "comparing {lhs:?} with {rhs:?}"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn equality_compares_payloads() {
++        let interner = &mut Interner::default();
++        let a = interner.get_or_intern("a");
++        let b = interner.get_or_intern("b");
++
++        assert_eq!(
++            TokenKind::IdentifierName((a, ContainsEscapeSequence(false))),
++            TokenKind::IdentifierName((a, ContainsEscapeSequence(false))),
++        );
++        assert_ne!(
++            TokenKind::IdentifierName((a, ContainsEscapeSequence(false))),
++            TokenKind::IdentifierName((a, ContainsEscapeSequence(true))),
++        );
++        assert_ne!(
++            TokenKind::PrivateIdentifier(a),
++            TokenKind::PrivateIdentifier(b)
++        );
++        assert_ne!(
++            TokenKind::Keyword((Keyword::If, false)),
++            TokenKind::Keyword((Keyword::If, true)),
++        );
++        assert_ne!(
++            TokenKind::Keyword((Keyword::If, false)),
++            TokenKind::Keyword((Keyword::Else, false)),
++        );
++        assert_ne!(
++            TokenKind::Punctuator(Punctuator::Semicolon),
++            TokenKind::Punctuator(Punctuator::Comma),
++        );
++        assert_ne!(
++            TokenKind::regular_expression_literal(a, b),
++            TokenKind::regular_expression_literal(a, a),
++        );
++        assert_ne!(
++            TokenKind::template_middle(TemplateString::new(a, interner)),
++            TokenKind::template_no_substitution(TemplateString::new(a, interner)),
++        );
++    }
++
++    #[test]
++    fn numeric_rational_keeps_float_equality() {
++        // `Numeric::Rational` holds an `f64` bit pattern, so equality has to stay identical to
++        // the derived `PartialEq` it replaced: NaN is never equal to itself, and the two zeroes
++        // are equal even though their bits differ.
++        let lhs = TokenKind::NumericLiteral(Numeric::Rational(f64::NAN.into()));
++        let rhs = TokenKind::NumericLiteral(Numeric::Rational(f64::NAN.into()));
++        assert_ne!(lhs, rhs);
++        assert_eq!(
++            TokenKind::NumericLiteral(Numeric::Rational(1.5.into())),
++            TokenKind::NumericLiteral(Numeric::Rational(1.5.into())),
++        );
++        assert_ne!(
++            TokenKind::NumericLiteral(Numeric::Rational(1.5.into())),
++            TokenKind::NumericLiteral(Numeric::Rational(2.5.into())),
++        );
++        assert_eq!(
++            TokenKind::NumericLiteral(Numeric::Rational(0.0.into())),
++            TokenKind::NumericLiteral(Numeric::Rational((-0.0_f64).into())),
++        );
++        assert_ne!(
++            TokenKind::NumericLiteral(Numeric::Rational(1.0.into())),
++            TokenKind::NumericLiteral(Numeric::Integer(1)),
++        );
++        assert_eq!(
++            TokenKind::NumericLiteral(Numeric::BigInt(Box::new(1.into()))),
++            TokenKind::NumericLiteral(Numeric::BigInt(Box::new(1.into()))),
++        );
++    }
++}

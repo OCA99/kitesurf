@@ -163,8 +163,9 @@ test("only real importScripts calls are prefetched, and a deep script leaves the
       }
       postMessage(log);`;
     const lib = blobUrl("self.lib = 1;");
-    // Deeper than Boa parses within its stack budget, within what V8 in the worker parses.
-    const depth = 500;
+    // Smaller parser frames let Boa prefetch at 500 levels. Stay beyond its stack budget
+    // while keeping the source valid for V8, which executes it in the worker.
+    const depth = 900;
     const deep = `
       var nested = ${"(".repeat(depth)}1${")".repeat(depth)};
       try { importScripts(${JSON.stringify(lib)}); postMessage([nested, self.lib]); }

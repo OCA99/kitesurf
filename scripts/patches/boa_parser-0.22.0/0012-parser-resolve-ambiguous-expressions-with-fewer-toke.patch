@@ -1,0 +1,4108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 02:36:16 +0000
+Subject: [PATCH] parser: resolve ambiguous expressions with fewer token probes
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A single lookahead can often distinguish assignments and arrow parameters. Preserve precedence and the checks that distinguish cover grammar from ordinary expressions.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ .../expression/assignment/arrow_function.rs   |  18 +-
+ .../assignment/async_arrow_function.rs        | 354 +++++--
+ .../expression/assignment/conditional.rs      | 801 ++++++++++++++-
+ .../expression/assignment/exponentiation.rs   | 407 +++++++-
+ src/parser/expression/assignment/mod.rs       | 937 ++++++++++++++----
+ src/parser/expression/fpl_or_exp.rs           |   8 +-
+ src/parser/expression/identifiers.rs          |  12 +-
+ src/parser/expression/mod.rs                  | 340 ++-----
+ src/parser/expression/tests.rs                | 143 ++-
+ src/parser/expression/unary.rs                | 254 +++--
+ src/parser/expression/update.rs               | 275 ++---
+ 11 files changed, 2704 insertions(+), 845 deletions(-)
+
+diff --git a/src/parser/expression/assignment/arrow_function.rs b/src/parser/expression/assignment/arrow_function.rs
+index 4d94562..240dfc7 100644
+--- a/src/parser/expression/assignment/arrow_function.rs
++++ b/src/parser/expression/assignment/arrow_function.rs
+@@ -15,11 +15,10 @@ use crate::{
+         AllowAwait, AllowIn, AllowYield, Cursor, OrAbrupt, TokenParser,
+         expression::BindingIdentifier,
+         function::{FormalParameters, FunctionBody},
+-        name_in_lexically_declared_names,
++        params_in_lexically_declared_names,
+     },
+     source::ReadChar,
+ };
+-use ast::operations::{bound_names, lexically_declared_names};
+ use boa_ast::{
+     self as ast, Expression, Punctuator, Span, Spanned, StatementList,
+     declaration::Variable,
+@@ -67,6 +66,7 @@ where
+     type Output = ast::function::ArrowFunction;
+
+     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
++        let eval_mark = cursor.eval_call_count();
+         let next_token = cursor.peek(0, interner).or_abrupt()?;
+         let start_linear_span = next_token.linear_span();
+
+@@ -105,7 +105,7 @@ where
+         }
+
+         // Early Error: It is a Syntax Error if ArrowParameters Contains YieldExpression is true.
+-        if contains(&params, ContainsSymbol::YieldExpression) {
++        if cursor.saw_yield() && contains(&params, ContainsSymbol::YieldExpression) {
+             return Err(Error::lex(LexError::Syntax(
+                 "Yield expression not allowed in this context".into(),
+                 params_start_position,
+@@ -113,7 +113,7 @@ where
+         }
+
+         // Early Error: It is a Syntax Error if ArrowParameters Contains AwaitExpression is true.
+-        if contains(&params, ContainsSymbol::AwaitExpression) {
++        if cursor.saw_await() && contains(&params, ContainsSymbol::AwaitExpression) {
+             return Err(Error::lex(LexError::Syntax(
+                 "Await expression not allowed in this context".into(),
+                 params_start_position,
+@@ -144,23 +144,19 @@ where
+         // It is a Syntax Error if any element of the BoundNames of ArrowParameters
+         // also occurs in the LexicallyDeclaredNames of ConciseBody.
+         // https://tc39.es/ecma262/#sec-arrow-function-definitions-static-semantics-early-errors
+-        name_in_lexically_declared_names(
+-            &bound_names(&params),
+-            &lexically_declared_names(&body),
+-            params_start_position,
+-            interner,
+-        )?;
++        params_in_lexically_declared_names(&params, &body, params_start_position, interner)?;
+
+         let linear_pos_end = body.linear_pos_end();
+         let linear_span = start_linear_span.union(linear_pos_end);
+
+         let body_span_end = body.span().end();
+-        Ok(ast::function::ArrowFunction::new(
++        Ok(ast::function::ArrowFunction::new_with_direct_eval(
+             None,
+             params,
+             body,
+             linear_span,
+             Span::new(params_start_position, body_span_end),
++            cursor.eval_call_count() != eval_mark,
+         ))
+     }
+ }
+diff --git a/src/parser/expression/assignment/async_arrow_function.rs b/src/parser/expression/assignment/async_arrow_function.rs
+index 7d3d65a..d9fe523 100644
+--- a/src/parser/expression/assignment/async_arrow_function.rs
++++ b/src/parser/expression/assignment/async_arrow_function.rs
+@@ -15,16 +15,13 @@ use crate::{
+         AllowIn, AllowYield, Cursor, OrAbrupt, TokenParser,
+         expression::BindingIdentifier,
+         function::{FormalParameters, FunctionBody},
+-        name_in_lexically_declared_names,
++        params_in_lexically_declared_names,
+     },
+     source::ReadChar,
+ };
+-use ast::{
+-    Keyword,
+-    operations::{ContainsSymbol, bound_names, contains, lexically_declared_names},
+-};
++use ast::{Keyword, operations::{ContainsSymbol, contains}};
+ use boa_ast::{
+-    self as ast, Punctuator, Span, Spanned, StatementList,
++    self as ast, LinearPosition, LinearSpan, Position, Punctuator, Span, Spanned, StatementList,
+     declaration::Variable,
+     function::{FormalParameter, FormalParameterList},
+     statement::Return,
+@@ -57,107 +54,270 @@ impl AsyncArrowFunction {
+             allow_yield: allow_yield.into(),
+         }
+     }
+-}
+-
+-impl<R> TokenParser<R> for AsyncArrowFunction
+-where
+-    R: ReadChar,
+-{
+-    type Output = ast::function::AsyncArrowFunction;
+
+-    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
++    #[inline(never)]
++    fn expect_async_token<R: ReadChar>(
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(LinearSpan, Position)> {
+         let async_token =
+             cursor.expect((Keyword::Async, false), "async arrow function", interner)?;
+         let start_linear_span = async_token.linear_span();
+-        let async_token_span = async_token.span();
++        let async_token_start = async_token.span().start();
+         cursor.peek_expect_no_lineterminator(0, "async arrow function", interner)?;
++        Ok((start_linear_span, async_token_start))
++    }
+
++    #[inline(never)]
++    fn parse_params<R: ReadChar>(
++        allow_yield: AllowYield,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterList, Position)> {
+         let next_token = cursor.peek(0, interner).or_abrupt()?;
+-        let (params, params_start_position) =
+-            if next_token.kind() == &TokenKind::Punctuator(Punctuator::OpenParen) {
+-                let params_start_position = cursor
+-                    .expect(Punctuator::OpenParen, "async arrow function", interner)?
+-                    .span()
+-                    .end();
+-
+-                let params = FormalParameters::new(false, true).parse(cursor, interner)?;
+-                cursor.expect(Punctuator::CloseParen, "async arrow function", interner)?;
+-                (params, params_start_position)
+-            } else {
+-                let params_start_position = next_token.span().start();
+-                let param = BindingIdentifier::new(self.allow_yield, true)
+-                    .parse(cursor, interner)
+-                    .set_context("async arrow function")?;
+-                (
+-                    FormalParameterList::from(FormalParameter::new(
+-                        Variable::from_identifier(param, None),
+-                        false,
+-                    )),
+-                    params_start_position,
+-                )
+-            };
++        let is_parenthesized = next_token.kind() == &TokenKind::Punctuator(Punctuator::OpenParen);
++        let next_start = next_token.span().start();
++        if is_parenthesized {
++            Self::parse_parenthesized_params(cursor, interner)
++        } else {
++            Self::parse_single_param(allow_yield, next_start, cursor, interner)
++        }
++    }
++
++    #[inline(never)]
++    fn parse_parenthesized_params<R: ReadChar>(
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterList, Position)> {
++        let params_start_position = cursor
++            .expect(Punctuator::OpenParen, "async arrow function", interner)?
++            .span()
++            .end();
++
++        let params = FormalParameters::new(false, true).parse(cursor, interner)?;
++        cursor.expect(Punctuator::CloseParen, "async arrow function", interner)?;
++        Ok((params, params_start_position))
++    }
++
++    #[inline(never)]
++    fn parse_single_param<R: ReadChar>(
++        allow_yield: AllowYield,
++        params_start_position: Position,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterList, Position)> {
++        let param = BindingIdentifier::new(allow_yield, true)
++            .parse(cursor, interner)
++            .set_context("async arrow function")?;
++        Ok((
++            FormalParameterList::from(FormalParameter::new(
++                Variable::from_identifier(param, None),
++                false,
++            )),
++            params_start_position,
++        ))
++    }
+
++    #[inline(never)]
++    fn expect_arrow<R: ReadChar>(
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<()> {
+         cursor.peek_expect_no_lineterminator(0, "async arrow function", interner)?;
+         cursor.expect(Punctuator::Arrow, "async arrow function", interner)?;
++        Ok(())
++    }
+
+-        let body = AsyncConciseBody::new(self.allow_in).parse(cursor, interner)?;
++    #[inline(never)]
++    fn check_early_errors(
++        params: &FormalParameterList,
++        params_start_position: Position,
++        body: &ast::function::FunctionBody,
++        interner: &Interner,
++        saw_yield: bool,
++        saw_await: bool,
++    ) -> ParseResult<()> {
++        Self::check_duplicate_params(params, params_start_position)?;
++        Self::check_contains_yield(params, params_start_position, saw_yield)?;
++        Self::check_contains_await(params, params_start_position, saw_await)?;
++        Self::check_strict_body(params, body, params_start_position)?;
++        Self::check_lexical_names(params, body, params_start_position, interner)
++    }
+
+-        // Early Error: ArrowFormalParameters are UniqueFormalParameters.
++    #[inline(never)]
++    fn check_duplicate_params(params: &FormalParameterList, position: Position) -> ParseResult<()> {
+         if params.has_duplicates() {
+-            return Err(Error::lex(LexError::Syntax(
+-                "Duplicate parameter name not allowed in this context".into(),
+-                params_start_position,
+-            )));
++            return Err(Self::duplicate_params_error(position));
+         }
++        Ok(())
++    }
+
+-        // Early Error: It is a Syntax Error if CoverCallExpressionAndAsyncArrowHead Contains YieldExpression is true.
+-        if contains(&params, ContainsSymbol::YieldExpression) {
+-            return Err(Error::lex(LexError::Syntax(
+-                "Yield expression not allowed in this context".into(),
+-                params_start_position,
+-            )));
++    #[inline(never)]
++    fn check_contains_yield(
++        params: &FormalParameterList,
++        position: Position,
++        saw_yield: bool,
++    ) -> ParseResult<()> {
++        if saw_yield && contains(params, ContainsSymbol::YieldExpression) {
++            return Err(Self::yield_expression_error(position));
+         }
++        Ok(())
++    }
+
+-        // Early Error: It is a Syntax Error if CoverCallExpressionAndAsyncArrowHead Contains AwaitExpression is true.
+-        if contains(&params, ContainsSymbol::AwaitExpression) {
+-            return Err(Error::lex(LexError::Syntax(
+-                "Await expression not allowed in this context".into(),
+-                params_start_position,
+-            )));
++    #[inline(never)]
++    fn check_contains_await(
++        params: &FormalParameterList,
++        position: Position,
++        saw_await: bool,
++    ) -> ParseResult<()> {
++        if saw_await && contains(params, ContainsSymbol::AwaitExpression) {
++            return Err(Self::await_expression_error(position));
+         }
++        Ok(())
++    }
+
+-        // Early Error: It is a Syntax Error if AsyncConciseBodyContainsUseStrict of AsyncConciseBody is true and
+-        // IsSimpleParameterList of CoverCallExpressionAndAsyncArrowHead is false.
++    #[inline(never)]
++    fn check_strict_body(
++        params: &FormalParameterList,
++        body: &ast::function::FunctionBody,
++        position: Position,
++    ) -> ParseResult<()> {
+         if body.strict() && !params.is_simple() {
+-            return Err(Error::lex(LexError::Syntax(
+-                "Illegal 'use strict' directive in function with non-simple parameter list".into(),
+-                params_start_position,
+-            )));
++            return Err(Self::strict_non_simple_error(position));
+         }
++        Ok(())
++    }
+
+-        // Early Error: It is a Syntax Error if any element of the BoundNames of CoverCallExpressionAndAsyncArrowHead
+-        // also occurs in the LexicallyDeclaredNames of AsyncConciseBody.
+-        name_in_lexically_declared_names(
+-            &bound_names(&params),
+-            &lexically_declared_names(&body),
+-            params_start_position,
+-            interner,
+-        )?;
++    #[inline(never)]
++    fn check_lexical_names(
++        params: &FormalParameterList,
++        body: &ast::function::FunctionBody,
++        position: Position,
++        interner: &Interner,
++    ) -> ParseResult<()> {
++        params_in_lexically_declared_names(params, body, position, interner)
++    }
+
++    #[inline(never)]
++    fn finish_expression(
++        params: FormalParameterList,
++        body: ast::function::FunctionBody,
++        start_linear_span: LinearSpan,
++        async_token_start: Position,
++        maybe_has_direct_eval: bool,
++    ) -> ast::Expression {
+         let linear_pos_end = body.linear_pos_end();
+         let linear_span = start_linear_span.union(linear_pos_end);
+
+         let body_span_end = body.span().end();
+-        Ok(ast::function::AsyncArrowFunction::new(
++        ast::function::AsyncArrowFunction::new_with_direct_eval(
+             None,
+             params,
+             body,
+             linear_span,
+-            Span::new(async_token_span.start(), body_span_end),
++            Span::new(async_token_start, body_span_end),
++            maybe_has_direct_eval,
++        )
++        .into()
++    }
++
++    #[inline(never)]
++    fn parse_rest<R: ReadChar>(
++        self,
++        params: FormalParameterList,
++        params_start_position: Position,
++        start_linear_span: LinearSpan,
++        async_token_start: Position,
++        eval_mark: u32,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<ast::Expression> {
++        Self::expect_arrow(cursor, interner)?;
++
++        let body = AsyncConciseBody::new(self.allow_in).parse(cursor, interner)?;
++
++        Self::check_early_errors(
++            &params,
++            params_start_position,
++            &body,
++            interner,
++            cursor.saw_yield(),
++            cursor.saw_await(),
++        )?;
++
++        Ok(Self::finish_expression(
++            params,
++            body,
++            start_linear_span,
++            async_token_start,
++            cursor.eval_call_count() != eval_mark,
++        ))
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn duplicate_params_error(position: Position) -> Error {
++        Error::lex(LexError::Syntax(
++            "Duplicate parameter name not allowed in this context".into(),
++            position,
++        ))
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn yield_expression_error(position: Position) -> Error {
++        Error::lex(LexError::Syntax(
++            "Yield expression not allowed in this context".into(),
++            position,
++        ))
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn await_expression_error(position: Position) -> Error {
++        Error::lex(LexError::Syntax(
++            "Await expression not allowed in this context".into(),
++            position,
++        ))
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn strict_non_simple_error(position: Position) -> Error {
++        Error::lex(LexError::Syntax(
++            "Illegal 'use strict' directive in function with non-simple parameter list".into(),
++            position,
+         ))
+     }
+ }
+
++impl<R> TokenParser<R> for AsyncArrowFunction
++where
++    R: ReadChar,
++{
++    type Output = ast::Expression;
++
++    #[inline(never)]
++    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
++        let (start_linear_span, async_token_start) = Self::expect_async_token(cursor, interner)?;
++        let eval_mark = cursor.eval_call_count();
++
++        let (params, params_start_position) =
++            Self::parse_params(self.allow_yield, cursor, interner)?;
++
++        Self::parse_rest(
++            self,
++            params,
++            params_start_position,
++            start_linear_span,
++            async_token_start,
++            eval_mark,
++            cursor,
++            interner,
++        )
++    }
++}
++
+ /// <https://tc39.es/ecma262/#prod-AsyncConciseBody>
+ #[derive(Debug, Clone, Copy)]
+ pub(in crate::parser) struct AsyncConciseBody {
+@@ -182,24 +342,38 @@ where
+ {
+     type Output = ast::function::FunctionBody;
+
++    #[inline(never)]
+     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+-        let body = if let TokenKind::Punctuator(Punctuator::OpenBlock) =
+-            cursor.peek(0, interner).or_abrupt()?.kind()
+-        {
+-            FunctionBody::new(false, true, "async arrow function").parse(cursor, interner)?
+-        } else {
+-            let expression = ExpressionBody::new(self.allow_in, true).parse(cursor, interner)?;
+-            let span = expression.span();
+-            ast::function::FunctionBody::new(
+-                StatementList::new(
+-                    [ast::Statement::Return(Return::new(expression.into())).into()],
+-                    cursor.linear_pos(),
+-                    false,
+-                ),
+-                span,
+-            )
+-        };
+-
+-        Ok(body)
++        if matches!(
++            cursor.peek(0, interner).or_abrupt()?.kind(),
++            TokenKind::Punctuator(Punctuator::OpenBlock)
++        ) {
++            return FunctionBody::new(false, true, "async arrow function")
++                .parse(cursor, interner);
++        }
++        let expression = ExpressionBody::new(self.allow_in, true).parse(cursor, interner)?;
++        Self::build_expression_body(expression, cursor.linear_pos())
++    }
++}
++
++impl AsyncConciseBody {
++    /// Wraps a concise expression body in its implicit return statement.
++    #[inline(never)]
++    fn build_expression_body(
++        expression: ast::Expression,
++        linear_pos: LinearPosition,
++    ) -> ParseResult<ast::function::FunctionBody> {
++        let span = expression.span();
++        let statement = Self::return_statement(expression);
++        Ok(ast::function::FunctionBody::new(
++            StatementList::new([statement], linear_pos, false),
++            span,
++        ))
++    }
++
++    /// Builds the implicit return statement of a concise expression body.
++    #[inline(never)]
++    fn return_statement(expression: ast::Expression) -> ast::StatementListItem {
++        ast::Statement::Return(Return::new(expression.into())).into()
+     }
+ }
+diff --git a/src/parser/expression/assignment/conditional.rs b/src/parser/expression/assignment/conditional.rs
+index f96f064..d6a28c7 100644
+--- a/src/parser/expression/assignment/conditional.rs
++++ b/src/parser/expression/assignment/conditional.rs
+@@ -8,19 +8,32 @@
+ //! [spec]: https://tc39.es/ecma262/#sec-conditional-operator
+
+ use crate::{
+-    lexer::TokenKind,
++    Error,
++    lexer::{InputElement, Token, TokenKind},
+     parser::{
+-        AllowAwait, AllowIn, AllowYield, Cursor, ParseResult, TokenParser,
++        AllowAwait, AllowIn, AllowYield, Cursor, OrAbrupt, ParseResult, TokenParser,
+         expression::{
+-            AssignmentExpression, FormalParameterListOrExpression, ShortCircuitExpression,
++            AssignmentExpression, FormalParameterListOrExpression,
++            assignment::ExponentiationExpression,
+         },
+     },
+     source::ReadChar,
+ };
+-use boa_ast::{Punctuator, expression::operator::Conditional};
+-use boa_interner::Interner;
++use boa_ast::{
++    self as ast, Keyword, Position, Punctuator, Span, Spanned,
++    expression::operator::{
++        Binary, BinaryInPrivate, Conditional,
++        assign::AssignOp,
++        binary::{ArithmeticOp, BinaryOp, BitwiseOp, LogicalOp, RelationalOp},
++    },
++    function::PrivateName,
++};
++use boa_interner::{Interner, Sym};
+
+-/// Conditional expression parsing.
++/// Conditional expression parsing: every binary operator looser than `**`, parsed in one frame
++/// by operator precedence, and the conditional operator on top of it. A parser per grammar level
++/// cost nine frames per operand, ~4 KiB of wasm stack per nesting level, and the conditional
++/// level was one more frame on every expression.
+ ///
+ /// More information:
+ ///  - [MDN documentation][mdn]
+@@ -55,6 +68,684 @@ impl ConditionalExpression {
+     }
+ }
+
++const PREC_LOGICAL_OR: u8 = 1; // `||` and `??`, which cannot mix without parentheses
++const PREC_RELATIONAL: u8 = 7;
++const PREC_MULTIPLICATIVE: u8 = 10;
++
++const fn precedence(op: BinaryOp) -> u8 {
++    match op {
++        BinaryOp::Logical(LogicalOp::Or | LogicalOp::Coalesce) => PREC_LOGICAL_OR,
++        BinaryOp::Logical(LogicalOp::And) => 2,
++        BinaryOp::Bitwise(BitwiseOp::Or) => 3,
++        BinaryOp::Bitwise(BitwiseOp::Xor) => 4,
++        BinaryOp::Bitwise(BitwiseOp::And) => 5,
++        BinaryOp::Relational(
++            RelationalOp::Equal
++            | RelationalOp::NotEqual
++            | RelationalOp::StrictEqual
++            | RelationalOp::StrictNotEqual,
++        ) => 6,
++        BinaryOp::Relational(_) => PREC_RELATIONAL,
++        BinaryOp::Bitwise(BitwiseOp::Shl | BitwiseOp::Shr | BitwiseOp::UShr) => 8,
++        BinaryOp::Arithmetic(ArithmeticOp::Add | ArithmeticOp::Sub) => 9,
++        BinaryOp::Arithmetic(_) | BinaryOp::Comma => PREC_MULTIPLICATIVE,
++    }
++}
++
++/// A left operand and its operator, waiting for the right operand. `#x in o` has no
++/// `Binary` node, so its private name waits in a variant of its own.
++enum Pending {
++    Binary(ast::Expression, BinaryOp),
++    PrivateIn(PrivateName),
++}
++
++impl Pending {
++    const fn precedence(&self) -> u8 {
++        match self {
++            Self::Binary(_, op) => precedence(*op),
++            Self::PrivateIn(_) => PREC_RELATIONAL,
++        }
++    }
++
++    fn reduce(self, rhs: ast::Expression) -> ast::Expression {
++        match self {
++            Self::Binary(lhs, op) => Binary::new(op, lhs, rhs).into(),
++            Self::PrivateIn(name) => BinaryInPrivate::new(name, rhs).into(),
++        }
++    }
++}
++
++/// State of the binary-operator precedence loop: operators waiting for their right
++/// operand, the previous operator's precedence, and the logical/coalesce mixing flags.
++struct BinaryState {
++    pending: Vec<Pending>,
++    prev_prec: u8,
++    seen_logical: bool,
++    seen_coalesce: bool,
++}
++
++impl BinaryState {
++    fn new() -> Self {
++        Self {
++            pending: Vec::new(),
++            prev_prec: 0,
++            seen_logical: false,
++            seen_coalesce: false,
++        }
++    }
++}
++
++/// Builds the error for an escaped `in` or `instanceof` keyword.
++#[cold]
++#[inline(never)]
++fn escaped_keyword_error(token: &Token) -> Error {
++    Error::general(
++        "Keyword must not contain escaped characters",
++        token.span().start(),
++    )
++}
++
++/// Builds the error for `&&` or `||` mixed with an unparenthesized `??`.
++#[cold]
++#[inline(never)]
++fn coalesce_in_logical_error(token: &Token, interner: &Interner) -> Error {
++    Error::expected(
++        ["??".to_owned()],
++        token.to_string(interner),
++        token.span(),
++        "logical expression (cannot use '??' without parentheses within '||' or '&&')",
++    )
++}
++
++/// Builds the error for an unparenthesized `??` mixed with `&&` or `||`.
++#[cold]
++#[inline(never)]
++fn logical_in_coalesce_error(token: &Token, interner: &Interner) -> Error {
++    Error::expected(
++        ["&&".to_owned(), "||".to_owned()],
++        token.to_string(interner),
++        token.span(),
++        "cannot use '??' unparenthesized within '||' or '&&'",
++    )
++}
++
++/// The token after a conditional expression that decides whether the enclosing
++/// assignment expression is an assignment. `Other` covers terminators and EOF.
++#[derive(Debug, Clone, Copy)]
++pub(super) enum ConditionalTail {
++    /// `=` at this position.
++    Assign(Position),
++    /// A compound assignment operator at this position.
++    AssignOp(AssignOp, Position),
++    /// Any other token, or the end of the input.
++    Other,
++}
++
++/// The token after an exponentiation expression, classified once for its callers.
++#[derive(Debug, Clone, Copy)]
++pub(super) enum ExprTail {
++    /// End of the input.
++    End,
++    /// A binary operator at this position.
++    Binary(BinaryOp),
++    /// `?` at this position.
++    Question,
++    /// `=` at this position.
++    Assign(Position),
++    /// A compound assignment operator at this position.
++    AssignOp(AssignOp, Position),
++    /// Any other token.
++    Other,
++}
++
++/// Classifies the token after an exponentiation expression.
++#[inline]
++pub(super) fn classify_tail(tok: &Token, allow_in: AllowIn) -> ParseResult<ExprTail> {
++    if let Some(op) = binary_operator(tok, allow_in)? {
++        return Ok(ExprTail::Binary(op));
++    }
++    if matches!(tok.kind(), TokenKind::Punctuator(Punctuator::Question)) {
++        return Ok(ExprTail::Question);
++    }
++    Ok(match conditional_tail(tok) {
++        ConditionalTail::Assign(position) => ExprTail::Assign(position),
++        ConditionalTail::AssignOp(op, position) => ExprTail::AssignOp(op, position),
++        ConditionalTail::Other => ExprTail::Other,
++    })
++}
++
++/// Classifies `tok` as the assignment tail of a conditional expression.
++#[inline]
++fn conditional_tail(tok: &Token) -> ConditionalTail {
++    match tok.kind() {
++        TokenKind::Punctuator(Punctuator::Assign) => ConditionalTail::Assign(tok.span().start()),
++        TokenKind::Punctuator(p) => match p.as_assign_op() {
++            Some(op) => ConditionalTail::AssignOp(op, tok.span().start()),
++            None => ConditionalTail::Other,
++        },
++        _ => ConditionalTail::Other,
++    }
++}
++
++/// The binary operator `tok` stands for, if it is one parsed here. `in` only counts when
++/// `allow_in`, but an escaped `in` or `instanceof` is an error either way.
++#[inline]
++fn binary_operator(tok: &Token, allow_in: AllowIn) -> ParseResult<Option<BinaryOp>> {
++    Ok(match *tok.kind() {
++        TokenKind::Punctuator(
++            op @ (Punctuator::Coalesce
++            | Punctuator::BoolOr
++            | Punctuator::BoolAnd
++            | Punctuator::Or
++            | Punctuator::Xor
++            | Punctuator::And
++            | Punctuator::Eq
++            | Punctuator::NotEq
++            | Punctuator::StrictEq
++            | Punctuator::StrictNotEq
++            | Punctuator::LessThan
++            | Punctuator::GreaterThan
++            | Punctuator::LessThanOrEq
++            | Punctuator::GreaterThanOrEq
++            | Punctuator::LeftSh
++            | Punctuator::RightSh
++            | Punctuator::URightSh
++            | Punctuator::Add
++            | Punctuator::Sub
++            | Punctuator::Mul
++            | Punctuator::Div
++            | Punctuator::Mod),
++        ) => op.as_binary_op(),
++        TokenKind::Keyword((Keyword::InstanceOf | Keyword::In, true)) => {
++            return Err(escaped_keyword_error(tok));
++        }
++        TokenKind::Keyword((op @ Keyword::InstanceOf, false)) => op.as_binary_op(),
++        TokenKind::Keyword((op @ Keyword::In, false)) if allow_in.0 => op.as_binary_op(),
++        _ => None,
++    })
++}
++
++/// Consumes `#name in` and returns the name, if that is what comes next. Only valid where a
++/// `RelationalExpression` may start: `#x in o` is not a `ShiftExpression`.
++#[inline(never)]
++fn private_in<R: ReadChar>(
++    cursor: &mut Cursor<R>,
++    interner: &mut Interner,
++) -> ParseResult<Option<PrivateName>> {
++    let token = cursor.peek(0, interner).or_abrupt()?;
++    let TokenKind::PrivateIdentifier(identifier) = *token.kind() else {
++        return Ok(None);
++    };
++    let identifier_span = token.span();
++    let token = cursor.peek(1, interner).or_abrupt()?;
++    match token.kind() {
++        TokenKind::Keyword((Keyword::In, true)) => Err(escaped_keyword_error(token)),
++        TokenKind::Keyword((Keyword::In, false)) => {
++            cursor.advance(interner);
++            cursor.advance(interner);
++            Ok(Some(PrivateName::new(identifier, identifier_span)))
++        }
++        _ => Ok(None),
++    }
++}
++
++/// Returns whether `#name in` starts at the cursor.
++#[inline]
++fn private_in_prefix<R: ReadChar>(
++    cursor: &mut Cursor<R>,
++    interner: &mut Interner,
++) -> ParseResult<bool> {
++    let token = cursor.peek(0, interner).or_abrupt()?;
++    if !matches!(*token.kind(), TokenKind::PrivateIdentifier(_)) {
++        return Ok(false);
++    }
++    let token = cursor.peek(1, interner).or_abrupt()?;
++    match token.kind() {
++        TokenKind::Keyword((Keyword::In, true)) => Err(escaped_keyword_error(token)),
++        TokenKind::Keyword((Keyword::In, false)) => Ok(true),
++        _ => Ok(false),
++    }
++}
++
++/// A throwaway expression used to move the first operand out of its enum in place.
++#[inline(always)]
++fn placeholder_expression() -> ast::Expression {
++    ast::Expression::Identifier(ast::expression::Identifier::new(
++        Sym::EMPTY_STRING,
++        Span::new(Position::new(1, 1), Position::new(1, 1)),
++    ))
++}
++
++/// Moves an expression out of its slot, leaving a placeholder behind.
++#[inline(never)]
++fn take_expression_value(expression: &mut ast::Expression) -> ast::Expression {
++    core::mem::replace(expression, placeholder_expression())
++}
++
++/// Builds the conditional expression from owned operands in its own frame.
++#[inline(never)]
++fn build_conditional(
++    condition: ast::Expression,
++    if_true: ast::Expression,
++    if_false: ast::Expression,
++    tail: ConditionalTail,
++) -> ParseResult<(FormalParameterListOrExpression, ConditionalTail)> {
++    Ok((
++        Conditional::new(condition, if_true, if_false).into(),
++        tail,
++    ))
++}
++
++/// Moves the two borrowed operands out and builds the conditional expression.
++#[inline(never)]
++fn finish_ternary(
++    condition: &mut ast::Expression,
++    if_true: &mut ast::Expression,
++    if_false: ast::Expression,
++    tail: ConditionalTail,
++) -> ParseResult<(FormalParameterListOrExpression, ConditionalTail)> {
++    let condition = core::mem::replace(condition, placeholder_expression());
++    let if_true = core::mem::replace(if_true, placeholder_expression());
++    build_conditional(condition, if_true, if_false, tail)
++}
++
++/// Moves the expression out of a first operand that is known not to be a parameter list.
++#[inline(never)]
++fn take_expression(operand: &mut FormalParameterListOrExpression) -> ParseResult<ast::Expression> {
++    let taken = std::mem::replace(
++        operand,
++        FormalParameterListOrExpression::Expression(placeholder_expression()),
++    );
++    taken.try_into_expression()
++}
++
++/// Converts a parsed operand to an expression in its own frame.
++#[inline(never)]
++fn expression_from_operand(
++    operand: FormalParameterListOrExpression,
++) -> ParseResult<ast::Expression> {
++    operand.try_into_expression()
++}
++
++/// Parses one binary operand, converts it to an expression and classifies its tail.
++#[inline(never)]
++fn parse_binary_operand<R: ReadChar>(
++    allow_in: AllowIn,
++    allow_yield: AllowYield,
++    allow_await: AllowAwait,
++    cursor: &mut Cursor<R>,
++    interner: &mut Interner,
++) -> ParseResult<(ast::Expression, ExprTail)> {
++    let mut operand = FormalParameterListOrExpression::Expression(placeholder_expression());
++    let tail = ExponentiationExpression::new(allow_in, allow_yield, allow_await)
++        .parse_into_with_tail(&mut operand, cursor, interner)?;
++    let expression = expression_from_operand(operand)?;
++    Ok((expression, tail))
++}
++
++impl ConditionalExpression {
++    /// Parses a conditional expression and classifies the token that follows it for
++    /// [`AssignmentExpression`], so the caller does not peek the same token again.
++    ///
++    /// The common case, an operand not followed by a binary operator or `?`, returns
++    /// before the binary and ternary loops are entered.
++    #[inline]
++    pub(super) fn parse_with_tail<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterListOrExpression, ConditionalTail)> {
++        let starts_private = matches!(
++            *cursor.peek(0, interner).or_abrupt()?.kind(),
++            TokenKind::PrivateIdentifier(_)
++        );
++        self.parse_with_tail_from(starts_private, cursor, interner)
++    }
++
++    /// Parses a conditional expression when the caller has already checked
++    /// whether the current token is a private identifier.
++    #[inline]
++    pub(super) fn parse_with_tail_from<R: ReadChar>(
++        self,
++        starts_private: bool,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterListOrExpression, ConditionalTail)> {
++        if self.allow_in.0 && starts_private {
++            return self.parse_private_in_or_conditional(cursor, interner);
++        }
++        self.parse_plain_with_tail(cursor, interner)
++    }
++
++    /// Parses a leading `#name in` conditional, or falls back to the plain path.
++    #[inline(never)]
++    fn parse_private_in_or_conditional<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterListOrExpression, ConditionalTail)> {
++        if private_in_prefix(cursor, interner)? {
++            return self.parse_private_in_tail(cursor, interner);
++        }
++        self.parse_plain_with_tail(cursor, interner)
++    }
++
++    /// The common non-private path: one operand and its tail.
++    #[inline(always)]
++    fn parse_plain_with_tail<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterListOrExpression, ConditionalTail)> {
++        // The per-level parsers set the goal on entering MultiplicativeExpression, which
++        // the right operand of `*`, `/` and `%` skipped.
++        cursor.set_goal(InputElement::Div);
++        let mut operand = FormalParameterListOrExpression::Expression(placeholder_expression());
++        let tail = ExponentiationExpression::new(
++            self.allow_in,
++            self.allow_yield,
++            self.allow_await,
++        )
++        .parse_into_with_tail(&mut operand, cursor, interner)?;
++        // A parameter list is only produced where an arrow head follows, which no
++        // binary operator or `?` can extend.
++        if matches!(
++            &operand,
++            FormalParameterListOrExpression::FormalParameterList { .. }
++        ) {
++            return Ok((operand, ConditionalTail::Other));
++        }
++
++        match tail {
++            ExprTail::End | ExprTail::Other => Ok((operand, ConditionalTail::Other)),
++            ExprTail::Binary(op) => self.parse_binary_tail(&mut operand, op, cursor, interner),
++            ExprTail::Question => self.parse_ternary_tail(&mut operand, cursor, interner),
++            ExprTail::Assign(position) => Ok((operand, ConditionalTail::Assign(position))),
++            ExprTail::AssignOp(op, position) => {
++                Ok((operand, ConditionalTail::AssignOp(op, position)))
++            }
++        }
++    }
++
++    /// Consumes `op` at the cursor and pushes `lhs op` onto the pending stack, reducing
++    /// operators that bind tighter first.
++    fn push_binary_op<R: ReadChar>(
++        self,
++        state: &mut BinaryState,
++        lhs: &mut ast::Expression,
++        op: BinaryOp,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<()> {
++        match op {
++            BinaryOp::Logical(LogicalOp::And | LogicalOp::Or) => {
++                if state.seen_coalesce {
++                    let tok = cursor.peek(0, interner).or_abrupt()?;
++                    return Err(coalesce_in_logical_error(tok, interner));
++                }
++                state.seen_logical = true;
++            }
++            BinaryOp::Logical(LogicalOp::Coalesce) => {
++                if state.seen_logical {
++                    let tok = cursor.peek(0, interner).or_abrupt()?;
++                    return Err(logical_in_coalesce_error(tok, interner));
++                }
++                state.seen_coalesce = true;
++            }
++            _ => {}
++        }
++        cursor.advance(interner);
++
++        let prec = precedence(op);
++        if let Some(top) = state.pending.last() {
++            // boa always built `a || b || c` leaning right; keep that tree so the bytecode
++            // does not change. Every other level leans left, as the grammar does.
++            let right_assoc = op == BinaryOp::Logical(LogicalOp::Or)
++                && matches!(top, Pending::Binary(_, BinaryOp::Logical(LogicalOp::Or)));
++            let top_prec = top.precedence();
++            if !(top_prec < prec || (top_prec == prec && right_assoc)) {
++                Self::reduce_pending_in_place(state, lhs, op, prec);
++            }
++        }
++        Self::push_pending_binary(state, lhs, op, prec);
++        Ok(())
++    }
++
++    /// Reduces pending operators into `lhs` in place.
++    #[inline(never)]
++    fn reduce_pending_in_place(
++        state: &mut BinaryState,
++        lhs: &mut ast::Expression,
++        op: BinaryOp,
++        prec: u8,
++    ) {
++        let current = take_expression_value(lhs);
++        *lhs = Self::reduce_pending(state, current, op, prec);
++    }
++
++    /// Pushes a pending binary operator onto the precedence stack.
++    #[inline(never)]
++    fn push_pending_binary(
++        state: &mut BinaryState,
++        lhs: &mut ast::Expression,
++        op: BinaryOp,
++        prec: u8,
++    ) {
++        let lhs = take_expression_value(lhs);
++        state.pending.push(Pending::Binary(lhs, op));
++        state.prev_prec = prec;
++    }
++
++    /// Reduces pending operators that bind tighter than `op`.
++    #[inline(never)]
++    fn reduce_pending(
++        state: &mut BinaryState,
++        mut lhs: ast::Expression,
++        op: BinaryOp,
++        prec: u8,
++    ) -> ast::Expression {
++        while let Some(top) = state.pending.last() {
++            // boa always built `a || b || c` leaning right; keep that tree so the bytecode
++            // does not change. Every other level leans left, as the grammar does.
++            let right_assoc = op == BinaryOp::Logical(LogicalOp::Or)
++                && matches!(top, Pending::Binary(_, BinaryOp::Logical(LogicalOp::Or)));
++            let top_prec = top.precedence();
++            if top_prec < prec || (top_prec == prec && right_assoc) {
++                break;
++            }
++            let top = state.pending.pop().expect("peeked above");
++            lhs = top.reduce(lhs);
++        }
++        lhs
++    }
++
++    /// Parses the binary-operator precedence loop after the first operator.
++    #[inline(never)]
++    fn parse_binary_tail<R: ReadChar>(
++        self,
++        operand: &mut FormalParameterListOrExpression,
++        op: BinaryOp,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterListOrExpression, ConditionalTail)> {
++        let mut lhs = take_expression(operand)?;
++        let mut state = BinaryState::new();
++        self.push_binary_op(&mut state, &mut lhs, op, cursor, interner)?;
++        self.parse_binary_operands(&mut state, cursor, interner)
++    }
++
++    /// Parses the rest of a binary expression that starts with `#name in`.
++    #[inline(never)]
++    fn parse_private_in_tail<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterListOrExpression, ConditionalTail)> {
++        let name = private_in(cursor, interner)?.expect("private_in_prefix returned true");
++        let mut state = BinaryState::new();
++        state.pending.push(Pending::PrivateIn(name));
++        state.prev_prec = PREC_RELATIONAL;
++        self.parse_binary_operands(&mut state, cursor, interner)
++    }
++
++    /// Parses operands and operators until the next token is not a binary operator,
++    /// then reduces the pending operators and handles a trailing `?`.
++    #[inline(never)]
++    fn parse_binary_operands<R: ReadChar>(
++        self,
++        state: &mut BinaryState,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterListOrExpression, ConditionalTail)> {
++        loop {
++            if self.allow_in.0
++                && state.prev_prec < PREC_RELATIONAL
++                && let Some(name) = private_in(cursor, interner)?
++            {
++                state.pending.push(Pending::PrivateIn(name));
++                state.prev_prec = PREC_RELATIONAL;
++                continue;
++            }
++
++            // The per-level parsers set the goal on entering MultiplicativeExpression, which
++            // the right operand of `*`, `/` and `%` skipped.
++            if state.prev_prec != PREC_MULTIPLICATIVE {
++                cursor.set_goal(InputElement::Div);
++            }
++            let (mut operand, tail) = parse_binary_operand(
++                self.allow_in,
++                self.allow_yield,
++                self.allow_await,
++                cursor,
++                interner,
++            )?;
++
++            match tail {
++                ExprTail::End | ExprTail::Other => {
++                    return self.finish_binary(
++                        state,
++                        operand,
++                        false,
++                        ConditionalTail::Other,
++                        cursor,
++                        interner,
++                    );
++                }
++                ExprTail::Question => {
++                    return self.finish_binary(
++                        state,
++                        operand,
++                        true,
++                        ConditionalTail::Other,
++                        cursor,
++                        interner,
++                    );
++                }
++                ExprTail::Assign(position) => {
++                    return self.finish_binary(
++                        state,
++                        operand,
++                        false,
++                        ConditionalTail::Assign(position),
++                        cursor,
++                        interner,
++                    );
++                }
++                ExprTail::AssignOp(op, position) => {
++                    return self.finish_binary(
++                        state,
++                        operand,
++                        false,
++                        ConditionalTail::AssignOp(op, position),
++                        cursor,
++                        interner,
++                    );
++                }
++                ExprTail::Binary(op) => {
++                    self.push_binary_op(state, &mut operand, op, cursor, interner)?;
++                }
++            }
++        }
++    }
++
++    /// Reduces the pending operators and parses a trailing `? then : else` if present.
++    #[inline(never)]
++    fn finish_binary<R: ReadChar>(
++        self,
++        state: &mut BinaryState,
++        mut rhs: ast::Expression,
++        question: bool,
++        tail: ConditionalTail,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterListOrExpression, ConditionalTail)> {
++        while let Some(top) = state.pending.pop() {
++            rhs = top.reduce(rhs);
++        }
++        if question {
++            return self.parse_ternary_rhs(rhs, cursor, interner);
++        }
++        Ok((rhs.into(), tail))
++    }
++
++    /// Parses a ternary whose condition is the first operand.
++    #[inline(never)]
++    fn parse_ternary_tail<R: ReadChar>(
++        self,
++        operand: &mut FormalParameterListOrExpression,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterListOrExpression, ConditionalTail)> {
++        let rhs = take_expression(operand)?;
++        self.parse_ternary_rhs(rhs, cursor, interner)
++    }
++
++    /// Parses `? AssignmentExpression : AssignmentExpression` and the assignment tail
++    /// that follows the conditional expression.
++    #[inline(never)]
++    fn parse_ternary_rhs<R: ReadChar>(
++        self,
++        rhs: ast::Expression,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterListOrExpression, ConditionalTail)> {
++        cursor.advance(interner);
++        let then_clause = AssignmentExpression::new(true, self.allow_yield, self.allow_await)
++            .parse(cursor, interner)?;
++        self.parse_ternary_else(rhs, then_clause, cursor, interner)
++    }
++
++    /// Parses the `: else` clause of a conditional expression.
++    #[inline(never)]
++    fn parse_ternary_else<R: ReadChar>(
++        self,
++        mut rhs: ast::Expression,
++        mut then_clause: ast::Expression,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterListOrExpression, ConditionalTail)> {
++        cursor.expect_kind(Punctuator::Colon, "conditional expression", interner)?;
++
++        let else_clause =
++            AssignmentExpression::new(self.allow_in, self.allow_yield, self.allow_await)
++                .parse(cursor, interner)?;
++        let tail = Self::ternary_tail(cursor, interner)?;
++        finish_ternary(&mut rhs, &mut then_clause, else_clause, tail)
++    }
++
++    /// Classifies the token that follows the `: else` operand.
++    #[inline(never)]
++    fn ternary_tail<R: ReadChar>(
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<ConditionalTail> {
++        Ok(match cursor.peek(0, interner)? {
++            Some(tok) => conditional_tail(tok),
++            None => ConditionalTail::Other,
++        })
++    }
++}
++
+ impl<R> TokenParser<R> for ConditionalExpression
+ where
+     R: ReadChar,
+@@ -62,25 +753,93 @@ where
+     type Output = FormalParameterListOrExpression;
+
+     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+-        let lhs = ShortCircuitExpression::new(self.allow_in, self.allow_yield, self.allow_await)
+-            .parse(cursor, interner)?;
++        Ok(self.parse_with_tail(cursor, interner)?.0)
++    }
++}
+
+-        if let Some(tok) = cursor.peek(0, interner)?
+-            && tok.kind() == &TokenKind::Punctuator(Punctuator::Question)
+-        {
+-            let lhs = lhs.try_into_expression()?;
++#[cfg(test)]
++mod tests {
++    use crate::{Parser, Source};
++    use boa_ast::{
++        Expression, Statement, StatementListItem,
++        expression::operator::binary::{ArithmeticOp, BinaryOp, LogicalOp},
++        scope::Scope,
++    };
++    use boa_interner::Interner;
+
+-            cursor.advance(interner);
+-            let then_clause = AssignmentExpression::new(true, self.allow_yield, self.allow_await)
+-                .parse(cursor, interner)?;
+-            cursor.expect(Punctuator::Colon, "conditional expression", interner)?;
++    fn parse_script(js: &str) -> Result<boa_ast::Script, crate::Error> {
++        Parser::new(Source::from_bytes(js))
++            .parse_script(&Scope::new_global(), &mut Interner::default())
++    }
+
+-            let else_clause =
+-                AssignmentExpression::new(self.allow_in, self.allow_yield, self.allow_await)
+-                    .parse(cursor, interner)?;
+-            return Ok(Conditional::new(lhs, then_clause, else_clause).into());
++    fn first_expression(js: &str) -> Expression {
++        let script = parse_script(js).expect("script parses");
++        let StatementListItem::Statement(statement) =
++            script.statements().iter().next().expect("one statement")
++        else {
++            panic!("expected a statement");
++        };
++        let Statement::Expression(expression) = &**statement else {
++            panic!("expected an expression statement");
++        };
++        expression.clone()
++    }
++
++    #[test]
++    fn single_peek_tail_keeps_assignment_and_ternary_shapes() {
++        for js in [
++            "a = b",
++            "a += b",
++            "a &&= b",
++            "a ||= b",
++            "a ??= b",
++            "a = b ? c : d",
++        ] {
++            assert!(parse_script(js).is_ok(), "`{js}` must parse");
+         }
++        assert!(parse_script("a + b = c").is_err());
++        assert!(parse_script("1 = 2").is_err());
++
++        let Expression::Assign(assign) = first_expression("a = b ? c : d") else {
++            panic!("expected an assignment");
++        };
++        assert!(matches!(assign.rhs(), Expression::Conditional(_)));
++
++        let Expression::Conditional(cond) = first_expression("a ? b : c = d") else {
++            panic!("expected a conditional");
++        };
++        assert!(matches!(cond.if_false(), Expression::Assign(_)));
++    }
++
++    #[test]
++    fn binary_precedence_and_right_associative_or_are_unchanged() {
++        let Expression::Binary(add) = first_expression("a + b * c") else {
++            panic!("expected a binary expression");
++        };
++        assert_eq!(add.op(), BinaryOp::Arithmetic(ArithmeticOp::Add));
++        let Expression::Binary(mul) = add.rhs() else {
++            panic!("expected a nested multiplication");
++        };
++        assert_eq!(mul.op(), BinaryOp::Arithmetic(ArithmeticOp::Mul));
++
++        let Expression::Binary(or) = first_expression("a || b || c") else {
++            panic!("expected a logical expression");
++        };
++        assert_eq!(or.op(), BinaryOp::Logical(LogicalOp::Or));
++        let Expression::Binary(inner) = or.rhs() else {
++            panic!("`||` must stay right-associative");
++        };
++        assert_eq!(inner.op(), BinaryOp::Logical(LogicalOp::Or));
++    }
+
+-        Ok(lhs)
++    #[test]
++    fn private_in_and_coalesce_checks_survive_the_tail_peek() {
++        assert!(parse_script("class C { #x; has(o) { return #x in o; } }").is_ok());
++        assert!(parse_script("class C { #x; has(o) { return #x in o ? 1 : 2; } }").is_ok());
++        assert!(parse_script("a || b ?? c").is_err());
++        assert!(parse_script("a ?? b && c").is_err());
++        assert!(parse_script("(a || b) ?? c").is_ok());
++        assert!(parse_script("a \\u0069n b").is_err());
++        assert!(parse_script("a \\u0069nstanceof b").is_err());
+     }
+ }
+diff --git a/src/parser/expression/assignment/exponentiation.rs b/src/parser/expression/assignment/exponentiation.rs
+index b5a206f..dfcc8b2 100644
+--- a/src/parser/expression/assignment/exponentiation.rs
++++ b/src/parser/expression/assignment/exponentiation.rs
+@@ -8,9 +8,12 @@
+ //! [spec]: https://tc39.es/ecma262/#sec-exp-operator
+
+ use crate::{
+-    lexer::TokenKind,
++    lexer::{
++        InputElement, TokenKind,
++        token::{ContainsEscapeSequence, Numeric},
++    },
+     parser::{
+-        AllowAwait, AllowYield, Cursor, OrAbrupt, ParseResult, TokenParser,
++        AllowAwait, AllowIn, AllowYield, Cursor, OrAbrupt, ParseResult, TokenParser,
+         expression::{
+             FormalParameterListOrExpression, unary::UnaryExpression, update::UpdateExpression,
+         },
+@@ -18,10 +21,17 @@ use crate::{
+     source::ReadChar,
+ };
+ use boa_ast::{
+-    Keyword, Punctuator,
+-    expression::operator::{Binary, binary::ArithmeticOp},
++    Expression, Keyword, Position, Punctuator, Spanned,
++    expression::{
++        Identifier, This,
++        literal::{Literal, LiteralKind},
++        operator::{Binary, binary::ArithmeticOp, update::UpdateOp},
++    },
+ };
+-use boa_interner::Interner;
++use boa_interner::{Interner, Sym};
++
++use super::conditional::{ExprTail, classify_tail};
++use boa_ast::expression::RegExpLiteral as AstRegExp;
+
+ /// Parses an exponentiation expression.
+ ///
+@@ -33,22 +43,371 @@ use boa_interner::Interner;
+ /// [spec]: https://tc39.es/ecma262/#prod-ExponentiationExpression
+ #[derive(Debug, Clone, Copy)]
+ pub(in crate::parser::expression) struct ExponentiationExpression {
++    allow_in: AllowIn,
+     allow_yield: AllowYield,
+     allow_await: AllowAwait,
+ }
+
++enum Head {
++    Unary,
++    Done(ExprTail),
++    UpdatePrefix(UpdateOp, Position),
++    Update,
++}
++
++/// A throwaway expression used to move a parsed operand out of its slot.
++fn placeholder_expression() -> Expression {
++    Expression::Identifier(Identifier::new(
++        Sym::EMPTY_STRING,
++        boa_ast::Span::new(Position::new(1, 1), Position::new(1, 1)),
++    ))
++}
++
+ impl ExponentiationExpression {
++    /// Whether the next token continues a member, call, update or exponent expression.
++    #[inline]
++    fn is_member_suffix(kind: &TokenKind) -> bool {
++        matches!(
++            kind,
++            TokenKind::Punctuator(
++                Punctuator::OpenParen
++                    | Punctuator::OpenBracket
++                    | Punctuator::Dot
++                    | Punctuator::Optional
++                    | Punctuator::Inc
++                    | Punctuator::Dec
++                    | Punctuator::Exp,
++            ) | TokenKind::TemplateNoSubstitution(_)
++                | TokenKind::TemplateMiddle(_)
++        )
++    }
++
++    /// Finishes a fast primary expression built from the token at the cursor.
++    #[inline(never)]
++    fn finish_fast_primary<R: ReadChar>(
++        self,
++        expression: Expression,
++        out: &mut FormalParameterListOrExpression,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<Head> {
++        cursor.set_goal(InputElement::TemplateTail);
++        match cursor.peek(1, interner)? {
++            None => {
++                cursor.advance(interner);
++                *out = expression.into();
++                Ok(Head::Done(ExprTail::End))
++            }
++            Some(token) => {
++                if Self::is_member_suffix(token.kind()) {
++                    return Ok(Head::Update);
++                }
++                let tail = classify_tail(token, self.allow_in)?;
++                cursor.advance(interner);
++                *out = expression.into();
++                Ok(Head::Done(tail))
++            }
++        }
++    }
++
++    /// Finishes a fast identifier primary from the token at the cursor.
++    #[inline(never)]
++    fn finish_fast_identifier<R: ReadChar>(
++        self,
++        ident: Identifier,
++        out: &mut FormalParameterListOrExpression,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<Head> {
++        cursor.set_goal(InputElement::TemplateTail);
++        match cursor.peek(1, interner)? {
++            None => {
++                cursor.advance(interner);
++                *out = ident.into();
++                Ok(Head::Done(ExprTail::End))
++            }
++            Some(token) => {
++                if Self::is_member_suffix(token.kind()) {
++                    return Ok(Head::Update);
++                }
++                let tail = classify_tail(token, self.allow_in)?;
++                cursor.advance(interner);
++                *out = ident.into();
++                Ok(Head::Done(tail))
++            }
++        }
++    }
++
++    // Keep lookahead temporaries off the recursive path. A longer-lived frame
++    // here reduces the nesting depth the Wasm parser can accept.
++    #[inline(never)]
++    fn classify<R: ReadChar>(
++        self,
++        out: &mut FormalParameterListOrExpression,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<Head> {
++        let tok = cursor.peek(0, interner).or_abrupt()?;
++        match tok.kind() {
++            TokenKind::Keyword((Keyword::Delete | Keyword::Void | Keyword::TypeOf, _))
++            | TokenKind::Punctuator(
++                Punctuator::Add | Punctuator::Sub | Punctuator::Not | Punctuator::Neg,
++            ) => return Ok(Head::Unary),
++            TokenKind::Keyword((Keyword::Await, _)) if self.allow_await.0 => {
++                return Ok(Head::Unary);
++            }
++            TokenKind::Keyword((Keyword::This, false)) => {
++                let expression = This::new(tok.span()).into();
++                return self.finish_fast_primary(expression, out, cursor, interner);
++            }
++            TokenKind::BooleanLiteral((boolean, ContainsEscapeSequence(false))) => {
++                let expression =
++                    Literal::with_linear_span(*boolean, tok.span(), tok.linear_span()).into();
++                return self.finish_fast_primary(expression, out, cursor, interner);
++            }
++            TokenKind::NullLiteral(ContainsEscapeSequence(false)) => {
++                let expression = Literal::with_linear_span(
++                    LiteralKind::Null,
++                    tok.span(),
++                    tok.linear_span(),
++                )
++                .into();
++                return self.finish_fast_primary(expression, out, cursor, interner);
++            }
++            TokenKind::StringLiteral((literal, _)) => {
++                let expression =
++                    Literal::with_linear_span(*literal, tok.span(), tok.linear_span()).into();
++                return self.finish_fast_primary(expression, out, cursor, interner);
++            }
++            TokenKind::NumericLiteral(Numeric::Integer(number)) => {
++                let expression =
++                    Literal::with_linear_span(*number, tok.span(), tok.linear_span()).into();
++                return self.finish_fast_primary(expression, out, cursor, interner);
++            }
++            TokenKind::NumericLiteral(Numeric::Rational(number)) => {
++                let expression =
++                    Literal::with_linear_span(*number, tok.span(), tok.linear_span()).into();
++                return self.finish_fast_primary(expression, out, cursor, interner);
++            }
++            TokenKind::NumericLiteral(Numeric::BigInt(number)) => {
++                let expression = Literal::with_linear_span(
++                    number.clone(),
++                    tok.span(),
++                    tok.linear_span(),
++                )
++                .into();
++                return self.finish_fast_primary(expression, out, cursor, interner);
++            }
++            TokenKind::RegularExpressionLiteral(body, flags) => {
++                let expression = AstRegExp::new(*body, *flags, tok.span()).into();
++                return self.finish_fast_primary(expression, out, cursor, interner);
++            }
++            TokenKind::Punctuator(Punctuator::Inc) => {
++                return Ok(Head::UpdatePrefix(
++                    UpdateOp::IncrementPre,
++                    tok.span().start(),
++                ));
++            }
++            TokenKind::Punctuator(Punctuator::Dec) => {
++                return Ok(Head::UpdatePrefix(
++                    UpdateOp::DecrementPre,
++                    tok.span().start(),
++                ));
++            }
++            // An invalid identifier must fail before any lexer error in the next
++            // token. Contextual and reserved words stay on the normal path.
++            TokenKind::IdentifierName((sym, _))
++                if !sym.is_reserved_identifier()
++                    && !sym.is_strict_reserved_identifier()
++                    && *sym != Sym::AWAIT =>
++            {
++                let ident = Identifier::new(*sym, tok.span());
++                return self.finish_fast_identifier(ident, out, cursor, interner);
++            }
++            _ => Ok(Head::Update),
++        }
++    }
++
+     /// Creates a new `ExponentiationExpression` parser.
+-    pub(in crate::parser::expression) fn new<Y, A>(allow_yield: Y, allow_await: A) -> Self
++    pub(in crate::parser::expression) fn new<I, Y, A>(
++        allow_in: I,
++        allow_yield: Y,
++        allow_await: A,
++    ) -> Self
+     where
++        I: Into<AllowIn>,
+         Y: Into<AllowYield>,
+         A: Into<AllowAwait>,
+     {
+         Self {
++            allow_in: allow_in.into(),
+             allow_yield: allow_yield.into(),
+             allow_await: allow_await.into(),
+         }
+     }
++
++    /// Parses a `**` right-hand side.
++    #[cold]
++    #[inline(never)]
++    fn parse_exponent<R: ReadChar>(
++        self,
++        lhs: Expression,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<FormalParameterListOrExpression> {
++        cursor.advance(interner);
++        let rhs = self.parse_exponent_rhs(cursor, interner)?;
++        Ok(Self::make_exponent(lhs, rhs).into())
++    }
++
++    /// Parses the right-hand side of a `**` operator as an expression.
++    #[cold]
++    #[inline(never)]
++    fn parse_exponent_rhs<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<Expression> {
++        let mut out = FormalParameterListOrExpression::Expression(placeholder_expression());
++        let _tail = self.parse_into_with_tail(&mut out, cursor, interner)?;
++        out.try_into_expression()
++    }
++
++    /// Builds the exponentiation binary expression in its own frame.
++    #[cold]
++    #[inline(never)]
++    fn make_exponent(lhs: Expression, rhs: Expression) -> Expression {
++        Binary::new(ArithmeticOp::Exp.into(), lhs, rhs).into()
++    }
++
++    /// Parses a unary expression. Cold: only unary operators take this path.
++    #[cold]
++    #[inline(never)]
++    fn parse_unary<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<FormalParameterListOrExpression> {
++        UnaryExpression::new(self.allow_yield, self.allow_await).parse(cursor, interner)
++    }
++
++    /// Classifies the token at the cursor as the tail of an expression.
++    #[inline(never)]
++    fn peek_tail<R: ReadChar>(
++        allow_in: AllowIn,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<ExprTail> {
++        match cursor.peek(0, interner)? {
++            Some(tok) => classify_tail(tok, allow_in),
++            None => Ok(ExprTail::End),
++        }
++    }
++
++    /// Consumes a trailing `**`, parses its right-hand side and classifies the next token.
++    #[cold]
++    #[inline(never)]
++    fn finish_exponent_operator<R: ReadChar>(
++        self,
++        out: &mut FormalParameterListOrExpression,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<ExprTail> {
++        let taken = core::mem::replace(
++            out,
++            FormalParameterListOrExpression::Expression(placeholder_expression()),
++        );
++        let FormalParameterListOrExpression::Expression(lhs) = taken else {
++            unreachable!("checked not a formal parameter list");
++        };
++        let parsed = self.parse_exponent(lhs, cursor, interner)?;
++        *out = parsed;
++        Self::peek_tail(self.allow_in, cursor, interner)
++    }
++
++    /// Checks for a trailing `**`, parses the exponentiation tail and classifies the next token.
++    #[inline(never)]
++    fn finish_exponent_in_place<R: ReadChar>(
++        self,
++        out: &mut FormalParameterListOrExpression,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<ExprTail> {
++        if matches!(
++            out,
++            FormalParameterListOrExpression::FormalParameterList { .. }
++        ) {
++            return Ok(ExprTail::Other);
++        }
++        let Some(tok) = cursor.peek(0, interner)? else {
++            return Ok(ExprTail::End);
++        };
++        if tok.kind() == &TokenKind::Punctuator(Punctuator::Exp) {
++            return self.finish_exponent_operator(out, cursor, interner);
++        }
++        classify_tail(tok, self.allow_in)
++    }
++}
++
++impl ExponentiationExpression {
++    /// Finishes an exponentiation expression from its classified head.
++    #[inline(never)]
++    fn finish_head<R: ReadChar>(
++        self,
++        head: Head,
++        out: &mut FormalParameterListOrExpression,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<ExprTail> {
++        let value = match head {
++            Head::Done(tail) => return Ok(tail),
++            Head::Unary => {
++                let parsed = self.parse_unary(cursor, interner)?;
++                *out = parsed;
++                if matches!(
++                    out,
++                    FormalParameterListOrExpression::FormalParameterList { .. }
++                ) {
++                    return Ok(ExprTail::Other);
++                }
++                return Self::peek_tail(self.allow_in, cursor, interner);
++            }
++            Head::UpdatePrefix(op, position) => {
++                UpdateExpression::new(self.allow_yield, self.allow_await).parse_prefix(
++                    op, position, cursor, interner,
++                )?
++            }
++            Head::Update => UpdateExpression::new(self.allow_yield, self.allow_await)
++                .parse_without_prefix(cursor, interner)?,
++        };
++        *out = value;
++        self.finish_exponent_in_place(out, cursor, interner)
++    }
++
++    /// Parses an exponentiation expression into `out` and classifies the token that follows it.
++    #[inline(never)]
++    pub(super) fn parse_into_with_tail<R: ReadChar>(
++        self,
++        out: &mut FormalParameterListOrExpression,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<ExprTail> {
++        let head = self.classify(out, cursor, interner)?;
++        self.finish_head(head, out, cursor, interner)
++    }
++
++    /// Parses an exponentiation expression and classifies the token that follows it.
++    #[inline(never)]
++    pub(super) fn parse_with_tail<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterListOrExpression, ExprTail)> {
++        let mut out = FormalParameterListOrExpression::Expression(placeholder_expression());
++        let head = self.classify(&mut out, cursor, interner)?;
++        let tail = self.finish_head(head, &mut out, cursor, interner)?;
++        Ok((out, tail))
++    }
+ }
+
+ impl<R> TokenParser<R> for ExponentiationExpression
+@@ -58,39 +417,7 @@ where
+     type Output = FormalParameterListOrExpression;
+
+     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+-        let next = cursor.peek(0, interner).or_abrupt()?;
+-        match next.kind() {
+-            TokenKind::Keyword((Keyword::Delete | Keyword::Void | Keyword::TypeOf, _))
+-            | TokenKind::Punctuator(
+-                Punctuator::Add | Punctuator::Sub | Punctuator::Not | Punctuator::Neg,
+-            ) => {
+-                return UnaryExpression::new(self.allow_yield, self.allow_await)
+-                    .parse(cursor, interner);
+-            }
+-            TokenKind::Keyword((Keyword::Await, _)) if self.allow_await.0 => {
+-                return UnaryExpression::new(self.allow_yield, self.allow_await)
+-                    .parse(cursor, interner);
+-            }
+-            _ => {}
+-        }
+-
+-        let lhs =
+-            UpdateExpression::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;
+-        let FormalParameterListOrExpression::Expression(lhs) = lhs else {
+-            return Ok(lhs);
+-        };
+-
+-        if let Some(tok) = cursor.peek(0, interner)?
+-            && tok.kind() == &TokenKind::Punctuator(Punctuator::Exp)
+-        {
+-            cursor.advance(interner);
+-            return Ok(Binary::new(
+-                ArithmeticOp::Exp.into(),
+-                lhs,
+-                self.parse(cursor, interner)?.try_into_expression()?,
+-            )
+-            .into());
+-        }
+-        Ok(lhs.into())
++        self.parse_with_tail(cursor, interner)
++            .map(|(expression, _)| expression)
+     }
+ }
+diff --git a/src/parser/expression/assignment/mod.rs b/src/parser/expression/assignment/mod.rs
+index 31260fd..9e4c06f 100644
+--- a/src/parser/expression/assignment/mod.rs
++++ b/src/parser/expression/assignment/mod.rs
+@@ -7,6 +7,7 @@
+ //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Assignment_Operators#Assignment
+ //! [spec]: https://tc39.es/ecma262/#sec-assignment-operators
+
++#[allow(dead_code)]
+ mod arrow_function;
+ mod async_arrow_function;
+ mod conditional;
+@@ -15,29 +16,34 @@ mod r#yield;
+
+ use crate::{
+     Error,
+-    lexer::{Error as LexError, InputElement, TokenKind},
++    error::ErrorContext,
++    lexer::{Error as LexError, InputElement, Token, TokenKind},
+     parser::{
+         AllowAwait, AllowIn, AllowYield, Cursor, OrAbrupt, ParseResult, TokenParser,
+         expression::{
+-            FormalParameterListOrExpression,
++            BindingIdentifier, FormalParameterListOrExpression,
+             assignment::{
+-                arrow_function::{ArrowFunction, ConciseBody},
+                 async_arrow_function::AsyncArrowFunction,
+-                conditional::ConditionalExpression,
++                conditional::{ConditionalExpression, ConditionalTail},
+                 r#yield::YieldExpression,
+             },
+         },
+-        name_in_lexically_declared_names,
++        function::{FormalParameters, FunctionBody as FunctionBodyParser},
++        params_in_lexically_declared_names,
+     },
+     source::ReadChar,
+ };
+ use boa_ast::{
+-    Expression, Keyword, Punctuator, Span, Spanned,
++    Expression, Keyword, LinearPosition, LinearSpan, Position, Punctuator, Span, Spanned,
++    StatementList,
++    declaration::Variable,
+     expression::{
+         Identifier,
+         operator::assign::{Assign, AssignOp, AssignTarget},
+     },
+-    operations::{ContainsSymbol, bound_names, contains, lexically_declared_names},
++    function::{FormalParameter, FormalParameterList, FunctionBody as FunctionBodyAst},
++    operations::{ContainsSymbol, contains},
++    statement::Return,
+ };
+ use boa_interner::Interner;
+
+@@ -88,11 +94,99 @@ impl AssignmentExpression {
+ /// anonymous function on that side takes from the target.
+ type PendingAssign = (AssignTarget, AssignOp, Option<Identifier>);
+
+-/// What one step of [`AssignmentExpression`] parsed: the final value of the chain, or an
+-/// assignment target whose right-hand side starts at the next token.
+-enum AssignmentStep {
+-    Value(Expression),
+-    Target(PendingAssign),
++/// A parsed arrow function parameter head.
++struct ArrowParameters {
++    params: FormalParameterList,
++    position: Position,
++    start_linear_span: LinearSpan,
++}
++
++/// The assignment-expression form a leading token starts.
++#[derive(Debug, Clone, Copy)]
++enum AssignmentStart {
++    Yield,
++    ArrowCandidate,
++    AsyncArrow,
++    Other,
++}
++
++/// The leading token information an assignment expression needs, copied out of a peek.
++#[derive(Debug, Clone, Copy)]
++pub(in crate::parser) struct AssignmentToken {
++    start: AssignmentStart,
++    position: Position,
++    linear_span: LinearSpan,
++    starts_private: bool,
++}
++
++impl AssignmentExpression {
++    /// Classifies a peeked token for [`Self::parse_with_token`].
++    #[inline]
++    pub(in crate::parser) fn classify_token(tok: &Token, allow_yield: bool) -> AssignmentToken {
++        let start = match tok.kind() {
++            // [+Yield]YieldExpression[?In, ?Await]
++            TokenKind::Keyword((Keyword::Yield, _)) if allow_yield => AssignmentStart::Yield,
++            // ArrowFunction[?In, ?Yield, ?Await] -> ArrowParameters[?Yield, ?Await]
++            // -> BindingIdentifier[?Yield, ?Await]
++            TokenKind::IdentifierName(_)
++            | TokenKind::Keyword((Keyword::Yield | Keyword::Await | Keyword::Using, _)) => {
++                AssignmentStart::ArrowCandidate
++            }
++            // AsyncArrowFunction[?In, ?Yield, ?Await]
++            TokenKind::Keyword((Keyword::Async, false)) => AssignmentStart::AsyncArrow,
++            _ => AssignmentStart::Other,
++        };
++        AssignmentToken {
++            start,
++            position: tok.span().start(),
++            linear_span: tok.linear_span(),
++            starts_private: matches!(tok.kind(), TokenKind::PrivateIdentifier(_)),
++        }
++    }
++
++    /// Parses an assignment expression whose leading token was already peeked and classified.
++    #[inline(never)]
++    pub(in crate::parser) fn parse_with_token<R: ReadChar>(
++        self,
++        token: AssignmentToken,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<Expression> {
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::assignment_expressions(1);
++        cursor.set_goal(InputElement::RegExp);
++
++        match token.start {
++            AssignmentStart::Yield => {
++                return self.parse_yield(cursor, interner);
++            }
++            AssignmentStart::ArrowCandidate => {
++                cursor.set_goal(InputElement::Div);
++
++                // A line terminator before the identifier is fine (`peek(0)` skipped it),
++                // but `x\n=> x` is not an arrow function.
++                if cursor.peek_ident_arrow(interner)? {
++                    return self.parse_arrow(cursor, interner);
++                }
++            }
++            AssignmentStart::AsyncArrow => {
++                if let Some(value) = self.try_parse_async_arrow(cursor, interner)? {
++                    return Ok(value);
++                }
++            }
++            AssignmentStart::Other => {}
++        }
++
++        cursor.set_goal(InputElement::Div);
++
++        self.parse_conditional_or_chain_from(
++            cursor,
++            interner,
++            token.position,
++            token.linear_span,
++            token.starts_private,
++        )
++    }
+ }
+
+ impl<R> TokenParser<R> for AssignmentExpression
+@@ -102,229 +196,678 @@ where
+     type Output = Expression;
+
+     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Expression> {
++        cursor.set_goal(InputElement::RegExp);
++
++        // Every branch below starts at this token, and `set_goal` only changes how later
++        // tokens are lexed, so the buffered token and its spans stay valid after switching
++        // to `Div`.
++        let token = {
++            let peek_token = cursor.peek(0, interner).or_abrupt()?;
++            Self::classify_token(peek_token, self.allow_yield.0)
++        };
++        self.parse_with_token(token, cursor, interner)
++    }
++}
++
++fn placeholder_expression() -> Expression {
++    Expression::Identifier(Identifier::new(
++        boa_interner::Sym::EMPTY_STRING,
++        Span::new(Position::new(1, 1), Position::new(1, 1)),
++    ))
++}
++
++impl AssignmentExpression {
++    #[inline(never)]
++    fn parse_conditional_or_chain_from<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++        position: Position,
++        start_linear_span: LinearSpan,
++        starts_private: bool,
++    ) -> ParseResult<Expression> {
++        let (lhs, tail) = self.parse_conditional_from(
++            cursor,
++            interner,
++            position,
++            start_linear_span,
++            starts_private,
++        )?;
++        match tail {
++            ConditionalTail::Other => Ok(lhs),
++            tail => self.parse_assignment_chain(cursor, interner, lhs, tail),
++        }
++    }
++
++    #[inline(never)]
++    fn parse_assignment_chain<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++        lhs: Expression,
++        tail: ConditionalTail,
++    ) -> ParseResult<Expression> {
+         // `a = (b = ...)` recursed into this frame for every right-hand side, two frames per
+         // nesting level; a loop keeps one, and `a = b = c` does not recurse at all.
+         let mut pending: Vec<PendingAssign> = Vec::new();
++        match tail {
++            ConditionalTail::Other => return Ok(lhs),
++            ConditionalTail::Assign(pos) => {
++                self.parse_assign_target(cursor, interner, &lhs, pos, &mut pending)?;
++            }
++            ConditionalTail::AssignOp(assignop, pos) => {
++                self.parse_assign_op_target(cursor, interner, &lhs, assignop, pos, &mut pending)?;
++            }
++        }
+         let mut rhs = loop {
+-            match self.step(cursor, interner)? {
+-                AssignmentStep::Value(value) => break value,
+-                AssignmentStep::Target(target) => pending.push(target),
++            if let Some(value) = self.parse_chain_step(cursor, interner, &mut pending)? {
++                break value;
+             }
+         };
+-        while let Some((target, op, name)) = pending.pop() {
+-            if let Some(ident) = name {
+-                rhs.set_anonymous_function_definition_name(&ident);
+-            }
+-            rhs = Assign::new(op, target, rhs).into();
++        if pending.is_empty() {
++            return Ok(rhs);
+         }
++        Self::apply_pending(&mut pending, &mut rhs);
+         Ok(rhs)
+     }
+-}
+
+-impl AssignmentExpression {
+-    fn step<R: ReadChar>(
++    #[inline(never)]
++    fn parse_chain_step<R: ReadChar>(
+         self,
+         cursor: &mut Cursor<R>,
+         interner: &mut Interner,
+-    ) -> ParseResult<AssignmentStep> {
++        pending: &mut Vec<PendingAssign>,
++    ) -> ParseResult<Option<Expression>> {
+         cursor.set_goal(InputElement::RegExp);
+-
+-        match cursor.peek(0, interner).or_abrupt()?.kind() {
+-            // [+Yield]YieldExpression[?In, ?Await]
++        let peek_token = cursor.peek(0, interner).or_abrupt()?;
++        let position = peek_token.span().start();
++        let start_linear_span = peek_token.linear_span();
++        let starts_private = matches!(peek_token.kind(), TokenKind::PrivateIdentifier(_));
++        match peek_token.kind() {
+             TokenKind::Keyword((Keyword::Yield, _)) if self.allow_yield.0 => {
+-                return YieldExpression::new(self.allow_in, self.allow_await)
+-                    .parse(cursor, interner)
+-                    .map(AssignmentStep::Value);
++                return self.parse_yield(cursor, interner).map(Some);
+             }
+-            // ArrowFunction[?In, ?Yield, ?Await] -> ArrowParameters[?Yield, ?Await] -> BindingIdentifier[?Yield, ?Await]
+             TokenKind::IdentifierName(_)
+             | TokenKind::Keyword((Keyword::Yield | Keyword::Await | Keyword::Using, _)) => {
+                 cursor.set_goal(InputElement::Div);
+-
+-                // Because we already peeked the identifier token, there may be a line terminator before the identifier token.
+-                // In that case we have to skip an additional token on the next peek.
+-                let skip_n = if cursor.peek_is_line_terminator(0, interner).or_abrupt()? {
+-                    2
+-                } else {
+-                    1
+-                };
+-                if let Some(tok) = cursor.peek_no_skip_line_term(skip_n, interner)?
+-                    && tok.kind() == &TokenKind::Punctuator(Punctuator::Arrow)
+-                {
+-                    return ArrowFunction::new(self.allow_in, self.allow_yield, self.allow_await)
+-                        .parse(cursor, interner)
+-                        .map(|arrow| AssignmentStep::Value(arrow.into()));
++                if cursor.peek_ident_arrow(interner)? {
++                    return self.parse_arrow(cursor, interner).map(Some);
+                 }
+             }
+-            //  AsyncArrowFunction[?In, ?Yield, ?Await]
+             TokenKind::Keyword((Keyword::Async, false)) => {
+-                let skip_n = if cursor.peek_is_line_terminator(0, interner).or_abrupt()? {
+-                    2
+-                } else {
+-                    1
+-                };
+-
+-                let peek_1 = cursor.peek(1, interner).or_abrupt()?.kind().clone();
+-                if !cursor
+-                    .peek_is_line_terminator(skip_n, interner)
+-                    .or_abrupt()?
+-                    && (matches!(peek_1, TokenKind::Punctuator(Punctuator::OpenParen))
+-                        || (matches!(
+-                            peek_1,
+-                            TokenKind::IdentifierName(_)
+-                                | TokenKind::Keyword((
+-                                    Keyword::Yield | Keyword::Await | Keyword::Of | Keyword::Using,
+-                                    _
+-                                ))
+-                        ) && matches!(
+-                            cursor.peek(2, interner).or_abrupt()?.kind(),
+-                            TokenKind::Punctuator(Punctuator::Arrow)
+-                        )))
+-                {
+-                    return Ok(AssignmentStep::Value(
+-                        AsyncArrowFunction::new(self.allow_in, self.allow_yield)
+-                            .parse(cursor, interner)?
+-                            .into(),
+-                    ));
++                if let Some(value) = self.try_parse_async_arrow(cursor, interner)? {
++                    return Ok(Some(value));
+                 }
+             }
+             _ => {}
+         }
+-
+         cursor.set_goal(InputElement::Div);
++        let (lhs, tail) = self.parse_conditional_from(
++            cursor,
++            interner,
++            position,
++            start_linear_span,
++            starts_private,
++        )?;
++        match tail {
++            ConditionalTail::Other => Ok(Some(lhs)),
++            ConditionalTail::Assign(pos) => {
++                self.parse_assign_target(cursor, interner, &lhs, pos, pending)?;
++                Ok(None)
++            }
++            ConditionalTail::AssignOp(assignop, pos) => {
++                self.parse_assign_op_target(cursor, interner, &lhs, assignop, pos, pending)?;
++                Ok(None)
++            }
++        }
++    }
+
+-        let peek_token = cursor.peek(0, interner).or_abrupt()?;
+-        let position = peek_token.span().start();
+-        let start_linear_span = peek_token.linear_span();
+-        let lhs = ConditionalExpression::new(self.allow_in, self.allow_yield, self.allow_await)
++    #[inline(never)]
++    fn parse_conditional_from<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++        position: Position,
++        start_linear_span: LinearSpan,
++        starts_private: bool,
++    ) -> ParseResult<(Expression, ConditionalTail)> {
++        let eval_mark = cursor.eval_call_count();
++
++        let (operand, tail) =
++            ConditionalExpression::new(self.allow_in, self.allow_yield, self.allow_await)
++                .parse_with_tail_from(starts_private, cursor, interner)?;
++        match operand {
++            FormalParameterListOrExpression::Expression(expression) => Ok((expression, tail)),
++            FormalParameterListOrExpression::FormalParameterList { fpl: parameters, .. } => {
++                self.finish_conditional_arrow_parameters(
++                    cursor,
++                    interner,
++                    parameters,
++                    position,
++                    start_linear_span,
++                    eval_mark,
++                )
++            }
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn finish_conditional_arrow_parameters<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++        parameters: FormalParameterList,
++        position: Position,
++        start_linear_span: LinearSpan,
++        eval_mark: u32,
++    ) -> ParseResult<(Expression, ConditionalTail)> {
++        self.finish_arrow_parameters(
++            cursor,
++            interner,
++            parameters,
++            position,
++            start_linear_span,
++            eval_mark,
++        )
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn apply_pending(pending: &mut Vec<PendingAssign>, rhs: &mut Expression) {
++        while let Some((target, op, name)) = pending.pop() {
++            if let Some(ident) = name {
++                rhs.set_anonymous_function_definition_name(&ident);
++            }
++            let previous = std::mem::replace(rhs, placeholder_expression());
++            *rhs = Assign::new(op, target, previous).into();
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn parse_yield<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<Expression> {
++        YieldExpression::new(self.allow_in, self.allow_await).parse(cursor, interner)
++    }
++
++    /// Parses an arrow head from a single identifier or a parenthesized parameter list.
++    #[inline(never)]
++    fn parse_arrow_params<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<ArrowParameters> {
++        let next_token = cursor.peek(0, interner).or_abrupt()?;
++        let start_linear_span = next_token.linear_span();
++        let is_parenthesized = next_token.kind() == &TokenKind::Punctuator(Punctuator::OpenParen);
++        let next_start = next_token.span().start();
++
++        let (params, position) = if is_parenthesized {
++            self.parse_parenthesized_arrow_params(cursor, interner)?
++        } else {
++            let params = self.parse_single_arrow_param(cursor, interner)?;
++            (params, next_start)
++        };
++
++        Ok(ArrowParameters {
++            params,
++            position,
++            start_linear_span,
++        })
++    }
++
++    /// Parses a parenthesized arrow parameter list.
++    #[inline(never)]
++    fn parse_parenthesized_arrow_params<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<(FormalParameterList, Position)> {
++        let position = cursor
++            .expect(Punctuator::OpenParen, "arrow function", interner)?
++            .span()
++            .start();
++        let params =
++            FormalParameters::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;
++        cursor.expect(Punctuator::CloseParen, "arrow function", interner)?;
++        Ok((params, position))
++    }
++
++    /// Parses a single-identifier arrow parameter.
++    #[inline(never)]
++    fn parse_single_arrow_param<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<FormalParameterList> {
++        let param = BindingIdentifier::new(self.allow_yield, self.allow_await)
++            .parse(cursor, interner)
++            .set_context("arrow function")?;
++        Ok(FormalParameterList::from(FormalParameter::new(
++            Variable::from_identifier(param, None),
++            false,
++        )))
++    }
++
++    /// Validates the arrow parameter early errors.
++    #[cold]
++    #[inline(never)]
++    fn validate_arrow_params(
++        params: &FormalParameterList,
++        position: Position,
++        saw_yield: bool,
++        saw_await: bool,
++    ) -> ParseResult<()> {
++        // Early Error: ArrowFormalParameters are UniqueFormalParameters.
++        if params.has_duplicates() {
++            return Err(Error::lex(LexError::Syntax(
++                "Duplicate parameter name not allowed in this context".into(),
++                position,
++            )));
++        }
++
++        // Early Error: It is a Syntax Error if ArrowParameters Contains YieldExpression is true.
++        if saw_yield && contains(params, ContainsSymbol::YieldExpression) {
++            return Err(Error::lex(LexError::Syntax(
++                "Yield expression not allowed in this context".into(),
++                position,
++            )));
++        }
++
++        // Early Error: It is a Syntax Error if ArrowParameters Contains AwaitExpression is true.
++        if saw_await && contains(params, ContainsSymbol::AwaitExpression) {
++            return Err(Error::lex(LexError::Syntax(
++                "Await expression not allowed in this context".into(),
++                position,
++            )));
++        }
++
++        Ok(())
++    }
++
++    /// Parses the arrow token and the concise or block body.
++    #[inline(never)]
++    fn parse_arrow_body<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<FunctionBodyAst> {
++        cursor.peek_expect_no_lineterminator(0, "arrow function", interner)?;
++
++        cursor.expect(
++            TokenKind::Punctuator(Punctuator::Arrow),
++            "arrow function",
++            interner,
++        )?;
++        let arrow = cursor.arrow();
++        cursor.set_arrow(true);
++        let body = Self::parse_concise_body(self.allow_in, cursor, interner)?;
++        cursor.set_arrow(arrow);
++        Ok(body)
++    }
++
++    /// Parses an arrow function's block or concise expression body.
++    #[inline(never)]
++    fn parse_concise_body<R: ReadChar>(
++        allow_in: AllowIn,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<FunctionBodyAst> {
++        if matches!(
++            cursor.peek(0, interner).or_abrupt()?.kind(),
++            TokenKind::Punctuator(Punctuator::OpenBlock)
++        ) {
++            return FunctionBodyParser::new(false, false, "arrow function")
++                .parse(cursor, interner);
++        }
++        let expression = AssignmentExpression::new(allow_in, false, false)
+             .parse(cursor, interner)?;
++        Self::build_concise_expression_body(expression, cursor.linear_pos())
++    }
+
+-        // If the left hand side is a parameter list, we must parse an arrow function.
+-        let lhs = match lhs {
+-            FormalParameterListOrExpression::FormalParameterList {
+-                fpl: parameters, ..
+-            } => {
+-                cursor.peek_expect_no_lineterminator(0, "arrow function", interner)?;
++    /// Wraps a concise expression body in its implicit return statement.
++    #[inline(never)]
++    fn build_concise_expression_body(
++        expression: Expression,
++        linear_pos: LinearPosition,
++    ) -> ParseResult<FunctionBodyAst> {
++        let span = expression.span();
++        let statement = Self::concise_return_statement(expression);
++        Ok(FunctionBodyAst::new(
++            StatementList::new([statement], linear_pos, false),
++            span,
++        ))
++    }
+
+-                cursor.expect(
+-                    TokenKind::Punctuator(Punctuator::Arrow),
+-                    "arrow function",
+-                    interner,
+-                )?;
+-                let arrow = cursor.arrow();
+-                cursor.set_arrow(true);
+-                let body = ConciseBody::new(self.allow_in).parse(cursor, interner)?;
+-                cursor.set_arrow(arrow);
+-
+-                // Early Error: ArrowFormalParameters are UniqueFormalParameters.
+-                if parameters.has_duplicates() {
+-                    return Err(Error::lex(LexError::Syntax(
+-                        "Duplicate parameter name not allowed in this context".into(),
+-                        position,
+-                    )));
+-                }
++    /// Builds the implicit return statement of a concise expression body.
++    #[inline(never)]
++    fn concise_return_statement(expression: Expression) -> boa_ast::StatementListItem {
++        boa_ast::Statement::Return(Return::new(expression.into())).into()
++    }
+
+-                // Early Error: It is a Syntax Error if ArrowParameters Contains YieldExpression is true.
+-                if contains(&parameters, ContainsSymbol::YieldExpression) {
+-                    return Err(Error::lex(LexError::Syntax(
+-                        "Yield expression not allowed in this context".into(),
+-                        position,
+-                    )));
+-                }
++    /// Validates the arrow body early errors.
++    #[cold]
++    #[inline(never)]
++    fn validate_arrow_body(
++        params: &FormalParameterList,
++        body: &FunctionBodyAst,
++        position: Position,
++        interner: &mut Interner,
++    ) -> ParseResult<()> {
++        // Early Error: It is a Syntax Error if ConciseBodyContainsUseStrict of ConciseBody is true
++        // and IsSimpleParameterList of ArrowParameters is false.
++        if body.strict() && !params.is_simple() {
++            return Err(Error::lex(LexError::Syntax(
++                "Illegal 'use strict' directive in function with non-simple parameter list".into(),
++                position,
++            )));
++        }
+
+-                // Early Error: It is a Syntax Error if ArrowParameters Contains AwaitExpression is true.
+-                if contains(&parameters, ContainsSymbol::AwaitExpression) {
+-                    return Err(Error::lex(LexError::Syntax(
+-                        "Await expression not allowed in this context".into(),
+-                        position,
+-                    )));
+-                }
++        // It is a Syntax Error if any element of the BoundNames of ArrowParameters
++        // also occurs in the LexicallyDeclaredNames of ConciseBody.
++        // https://tc39.es/ecma262/#sec-arrow-function-definitions-static-semantics-early-errors
++        params_in_lexically_declared_names(params, body, position, interner)?;
++        Ok(())
++    }
+
+-                // Early Error: It is a Syntax Error if ConciseBodyContainsUseStrict of ConciseBody is true
+-                // and IsSimpleParameterList of ArrowParameters is false.
+-                if body.strict() && !parameters.is_simple() {
+-                    return Err(Error::lex(LexError::Syntax(
+-                        "Illegal 'use strict' directive in function with non-simple parameter list"
+-                            .into(),
+-                        position,
+-                    )));
+-                }
++    /// Builds the arrow function expression from its validated parts.
++    #[inline(never)]
++    fn finish_arrow_function(
++        params: FormalParameterList,
++        body: FunctionBodyAst,
++        position: Position,
++        start_linear_span: LinearSpan,
++        maybe_has_direct_eval: bool,
++    ) -> Expression {
++        let linear_pos_end = body.linear_pos_end();
++        let linear_span = start_linear_span.union(linear_pos_end);
+
+-                // It is a Syntax Error if any element of the BoundNames of ArrowParameters
+-                // also occurs in the LexicallyDeclaredNames of ConciseBody.
+-                // https://tc39.es/ecma262/#sec-arrow-function-definitions-static-semantics-early-errors
+-                name_in_lexically_declared_names(
+-                    &bound_names(&parameters),
+-                    &lexically_declared_names(&body),
+-                    position,
+-                    interner,
+-                )?;
+-
+-                let linear_pos_end = body.linear_pos_end();
+-                let linear_span = start_linear_span.union(linear_pos_end);
+-
+-                let body_span_end = body.span().end();
+-                return Ok(AssignmentStep::Value(
+-                    boa_ast::function::ArrowFunction::new(
+-                        None,
+-                        parameters,
+-                        body,
+-                        linear_span,
+-                        Span::new(position, body_span_end),
+-                    )
+-                    .into(),
+-                ));
+-            }
+-            FormalParameterListOrExpression::Expression(expression) => expression,
++        let body_span_end = body.span().end();
++        boa_ast::function::ArrowFunction::new_with_direct_eval(
++            None,
++            params,
++            body,
++            linear_span,
++            Span::new(position, body_span_end),
++            maybe_has_direct_eval,
++        )
++        .into()
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn parse_arrow<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<Expression> {
++        let eval_mark = cursor.eval_call_count();
++        let ArrowParameters {
++            params,
++            position,
++            start_linear_span,
++        } = self.parse_arrow_params(cursor, interner)?;
++        Self::validate_arrow_params(
++            &params,
++            position,
++            cursor.saw_yield(),
++            cursor.saw_await(),
++        )?;
++        let body = self.parse_arrow_body(cursor, interner)?;
++        Self::validate_arrow_body(&params, &body, position, interner)?;
++        Ok(Self::finish_arrow_function(
++            params,
++            body,
++            position,
++            start_linear_span,
++            cursor.eval_call_count() != eval_mark,
++        ))
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn try_parse_async_arrow<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<Option<Expression>> {
++        let skip_n = if cursor.peek_is_line_terminator(0, interner).or_abrupt()? {
++            2
++        } else {
++            1
+         };
+
+-        // Review if we are trying to assign to an invalid left hand side expression.
+-        if let Some(tok) = cursor.peek(0, interner)?.cloned() {
+-            match tok.kind() {
+-                TokenKind::Punctuator(Punctuator::Assign) => {
+-                    cursor.advance(interner);
+-                    cursor.set_goal(InputElement::RegExp);
+-
+-                    let lhs_name = if let Expression::Identifier(ident) = lhs {
+-                        Some(ident)
+-                    } else {
+-                        None
+-                    };
+-
+-                    if let Some(target) = AssignTarget::from_expression(&lhs, cursor.strict()) {
+-                        return Ok(AssignmentStep::Target((target, AssignOp::Assign, lhs_name)));
+-                    }
+-                    return Err(Error::lex(LexError::Syntax(
+-                        "Invalid left-hand side in assignment".into(),
+-                        tok.span().start(),
+-                    )));
+-                }
+-                TokenKind::Punctuator(p) if p.as_assign_op().is_some() => {
+-                    cursor.advance(interner);
+-                    if let Some(target) =
+-                        AssignTarget::from_expression_simple(&lhs, cursor.strict())
+-                    {
+-                        let assignop = p.as_assign_op().expect("assignop disappeared");
+-                        let name = if (assignop == AssignOp::BoolAnd
+-                            || assignop == AssignOp::BoolOr
+-                            || assignop == AssignOp::Coalesce)
+-                            && let AssignTarget::Identifier(ident) = target
+-                        {
+-                            Some(ident)
+-                        } else {
+-                            None
+-                        };
+-                        return Ok(AssignmentStep::Target((target, assignop, name)));
+-                    }
+-                    return Err(Error::lex(LexError::Syntax(
+-                        "Invalid left-hand side in assignment".into(),
+-                        tok.span().start(),
+-                    )));
+-                }
+-                _ => {}
+-            }
++        let peek_1 = cursor.peek(1, interner).or_abrupt()?.kind();
++        let starts_parameters = matches!(peek_1, TokenKind::Punctuator(Punctuator::OpenParen));
++        let starts_identifier = matches!(
++            peek_1,
++            TokenKind::IdentifierName(_)
++                | TokenKind::Keyword((
++                    Keyword::Yield | Keyword::Await | Keyword::Of | Keyword::Using,
++                    _
++                ))
++        );
++        if !cursor
++            .peek_is_line_terminator(skip_n, interner)
++            .or_abrupt()?
++            && (starts_parameters
++                || (starts_identifier
++                    && matches!(
++                        cursor.peek(2, interner).or_abrupt()?.kind(),
++                        TokenKind::Punctuator(Punctuator::Arrow)
++                    )))
++        {
++            return self.parse_async_arrow(cursor, interner);
+         }
++        Ok(None)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn parse_async_arrow<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<Option<Expression>> {
++        Ok(Some(
++            AsyncArrowFunction::new(self.allow_in, self.allow_yield).parse(cursor, interner)?,
++        ))
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn finish_arrow_parameters<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++        parameters: FormalParameterList,
++        position: Position,
++        start_linear_span: LinearSpan,
++        eval_mark: u32,
++    ) -> ParseResult<(Expression, ConditionalTail)> {
++        let body = self.parse_arrow_body(cursor, interner)?;
++        Self::validate_arrow_params(
++            &parameters,
++            position,
++            cursor.saw_yield(),
++            cursor.saw_await(),
++        )?;
++        Self::validate_arrow_body(&parameters, &body, position, interner)?;
++        Ok((
++            Self::finish_arrow_function(
++                parameters,
++                body,
++                position,
++                start_linear_span,
++                cursor.eval_call_count() != eval_mark,
++            ),
++            ConditionalTail::Other,
++        ))
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn parse_assign_target<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++        lhs: &Expression,
++        pos: Position,
++        pending: &mut Vec<PendingAssign>,
++    ) -> ParseResult<()> {
++        cursor.advance(interner);
++        cursor.set_goal(InputElement::RegExp);
++
++        let lhs_name = if let Expression::Identifier(ident) = lhs {
++            Some(*ident)
++        } else {
++            None
++        };
++
++        if let Some(target) = AssignTarget::from_expression(lhs, cursor.strict()) {
++            pending.push((target, AssignOp::Assign, lhs_name));
++            return Ok(());
++        }
++        Err(Error::lex(LexError::Syntax(
++            "Invalid left-hand side in assignment".into(),
++            pos,
++        )))
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn parse_assign_op_target<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++        lhs: &Expression,
++        assignop: AssignOp,
++        pos: Position,
++        pending: &mut Vec<PendingAssign>,
++    ) -> ParseResult<()> {
++        cursor.advance(interner);
++        if let Some(target) = AssignTarget::from_expression_simple(lhs, cursor.strict()) {
++            let name = if (assignop == AssignOp::BoolAnd
++                || assignop == AssignOp::BoolOr
++                || assignop == AssignOp::Coalesce)
++                && let AssignTarget::Identifier(ident) = target
++            {
++                Some(ident)
++            } else {
++                None
++            };
++            pending.push((target, assignop, name));
++            return Ok(());
++        }
++        Err(Error::lex(LexError::Syntax(
++            "Invalid left-hand side in assignment".into(),
++            pos,
++        )))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use crate::{Parser, Source};
++    use boa_ast::{
++        Expression, Statement, StatementListItem, expression::operator::assign::AssignOp,
++        scope::Scope,
++    };
++    use boa_interner::Interner;
++
++    fn parse_script(js: &str) -> Result<boa_ast::Script, crate::Error> {
++        Parser::new(Source::from_bytes(js))
++            .parse_script(&Scope::new_global(), &mut Interner::default())
++    }
++
++    fn first_expression(js: &str) -> Expression {
++        let script = parse_script(js).expect("script parses");
++        let StatementListItem::Statement(statement) =
++            script.statements().iter().next().expect("one statement")
++        else {
++            panic!("expected a statement");
++        };
++        let Statement::Expression(expression) = &**statement else {
++            panic!("expected an expression statement");
++        };
++        expression.clone()
++    }
++
++    #[test]
++    fn assignment_chain_and_compound_ops_still_parse() {
++        for js in [
++            "a = b = c",
++            "a += b",
++            "a.b = c",
++            "a[b] ||= c",
++            "a &&= b",
++            "a ??= b",
++            "a = b ? c : d",
++        ] {
++            assert!(parse_script(js).is_ok(), "`{js}` must parse");
++        }
++        assert!(parse_script("a + b = c").is_err());
++
++        let Expression::Assign(outer) = first_expression("a = b = c") else {
++            panic!("expected assignment");
++        };
++        assert_eq!(outer.op(), AssignOp::Assign);
++        assert!(matches!(outer.rhs(), Expression::Assign(_)));
++    }
++
++    #[test]
++    fn arrow_forms_and_ternary_bodies_still_parse() {
++        for js in [
++            "x => x",
++            "(a, b) => a + b",
++            "async x => x",
++            "x => x ? 1 : 2",
++            "x => a = b",
++            "() => ({ a: 1 })",
++        ] {
++            assert!(parse_script(js).is_ok(), "`{js}` must parse");
++        }
++        assert!(parse_script("x\n=> x").is_err());
++        assert!(parse_script("async\nx => x").is_ok());
++        assert!(parse_script("async\n(x) => x").is_err());
++    }
++
++    #[test]
++    fn unicode_and_escaped_keyword_identifiers_parse() {
++        assert!(parse_script("let café = 1; café++;").is_ok());
++        assert!(parse_script("var if\\u0065 = 1;").is_ok());
++        assert!(parse_script("var a\\u0062 = 1;").is_ok());
++        assert!(parse_script("var \\u0069f = 1;").is_err());
++    }
++
++    #[test]
++    fn identifier_lookahead_preserves_suffixes_and_line_terminators() {
++        assert!(matches!(first_expression("x"), Expression::Identifier(_)));
++        for js in [
++            "a\n.b()",
++            "x\n[0]++",
++            "a?.(1)",
++            "f\n(2)",
++            "tag\n`x${1}`",
++            "'str'.length",
++            "a ** 3 ** 2",
++            "a / /b/.test(s)",
++            "a\n++b",
++            "let x = 1; x--",
++        ] {
++            assert!(parse_script(js).is_ok(), "`{js}` must parse");
++        }
++        assert!(parse_script("1++").is_err());
++        assert!(parse_script("'use strict'; implements + 1").is_err());
++    }
+
+-        Ok(AssignmentStep::Value(lhs))
++    #[test]
++    fn regex_literals_after_newlines_parse() {
++        assert!(parse_script("var r = /a/g;\nvar s = 1;").is_ok());
++        assert!(parse_script("function f() { return /a/g; }").is_ok());
+     }
+ }
+diff --git a/src/parser/expression/fpl_or_exp.rs b/src/parser/expression/fpl_or_exp.rs
+index 9867c1f..fc87b20 100644
+--- a/src/parser/expression/fpl_or_exp.rs
++++ b/src/parser/expression/fpl_or_exp.rs
+@@ -14,10 +14,10 @@ impl FormalParameterListOrExpression {
+         match self {
+             FormalParameterListOrExpression::Expression(expr) => Ok(expr),
+             FormalParameterListOrExpression::FormalParameterList { span_start, .. } => {
+-                Err(Error::General {
+-                    message: "invalid arrow-function arguments (parentheses around the arrow-function may help)".into(),
+-                    position: span_start,
+-                })
++                Err(Error::general(
++                    "invalid arrow-function arguments (parentheses around the arrow-function may help)",
++                    span_start,
++                ))
+             }
+         }
+     }
+diff --git a/src/parser/expression/identifiers.rs b/src/parser/expression/identifiers.rs
+index 34d5f1a..4ecbc0a 100644
+--- a/src/parser/expression/identifiers.rs
++++ b/src/parser/expression/identifiers.rs
+@@ -49,17 +49,16 @@ where
+     type Output = AstIdentifier;
+
+     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+-        let span = cursor.peek(0, interner).or_abrupt()?.span();
+         let ident = Identifier.parse(cursor, interner)?;
+         match ident.sym() {
+             Sym::YIELD if self.allow_yield.0 => Err(Error::unexpected(
+                 "yield",
+-                span,
++                ident.span(),
+                 "keyword `yield` not allowed in this context",
+             )),
+             Sym::AWAIT if self.allow_await.0 => Err(Error::unexpected(
+                 "await",
+-                span,
++                ident.span(),
+                 "keyword `await` not allowed in this context",
+             )),
+             _ => Ok(ident),
+@@ -102,7 +101,6 @@ where
+
+     /// Strict mode parsing as per <https://tc39.es/ecma262/#sec-identifiers-static-semantics-early-errors>.
+     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+-        let span = cursor.peek(0, interner).or_abrupt()?.span();
+         let ident = Identifier.parse(cursor, interner)?;
+         match ident.sym() {
+             Sym::ARGUMENTS | Sym::EVAL if cursor.strict() => {
+@@ -112,16 +110,16 @@ where
+                     .expect("keyword must be utf-8");
+                 Err(Error::general(
+                     format!("binding identifier `{name}` not allowed in strict mode"),
+-                    span.start(),
++                    ident.span().start(),
+                 ))
+             }
+             Sym::YIELD if self.allow_yield.0 => Err(Error::general(
+                 "keyword `yield` not allowed in this context",
+-                span.start(),
++                ident.span().start(),
+             )),
+             Sym::AWAIT if self.allow_await.0 => Err(Error::general(
+                 "keyword `await` not allowed in this context",
+-                span.start(),
++                ident.span().start(),
+             )),
+             _ => Ok(ident),
+         }
+diff --git a/src/parser/expression/mod.rs b/src/parser/expression/mod.rs
+index e95e0b7..4900995 100644
+--- a/src/parser/expression/mod.rs
++++ b/src/parser/expression/mod.rs
+@@ -15,6 +15,7 @@ mod primary;
+ mod unary;
+ mod update;
+
++#[allow(dead_code)]
+ pub(in crate::parser) mod await_expr;
+
+ #[cfg(test)]
+@@ -22,27 +23,22 @@ mod tests;
+
+ use crate::{
+     Error,
+-    lexer::{InputElement, Token, TokenKind},
+-    parser::{
+-        AllowAwait, AllowIn, AllowYield, Cursor, OrAbrupt, ParseResult, TokenParser,
+-        expression::assignment::ExponentiationExpression,
+-    },
++    lexer::TokenKind,
++    parser::{AllowAwait, AllowIn, AllowYield, Cursor, OrAbrupt, ParseResult, TokenParser},
+     source::ReadChar,
+ };
+ use boa_ast::{
+-    self as ast, Keyword, Position, Punctuator, Spanned,
++    self as ast, Position, Punctuator,
+     expression::{
+         Identifier,
+-        operator::{
+-            Binary, BinaryInPrivate,
+-            binary::{ArithmeticOp, BinaryOp, BitwiseOp, LogicalOp, RelationalOp},
+-        },
++        operator::{Binary, binary::BinaryOp},
+     },
+-    function::PrivateName,
+ };
+ use boa_interner::{Interner, Sym};
+
+-pub(super) use self::{assignment::AssignmentExpression, primary::Initializer};
++pub(super) use self::{
++    assignment::{AssignmentExpression, AssignmentToken}, primary::Initializer,
++};
+ pub(in crate::parser) use {
+     fpl_or_exp::FormalParameterListOrExpression,
+     identifiers::{BindingIdentifier, LabelIdentifier},
+@@ -92,6 +88,42 @@ where
+     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+         let first = AssignmentExpression::new(self.allow_in, self.allow_yield, self.allow_await)
+             .parse(cursor, interner)?;
++        if let Some(tok) = cursor.peek(0, interner)?
++            && tok.kind() == &TokenKind::Punctuator(Punctuator::Comma)
++        {
++            return self.parse_comma_list(first, cursor, interner);
++        }
++        Ok(first)
++    }
++}
++
++impl Expression {
++    /// Parses an expression whose leading assignment token was already peeked and classified.
++    #[inline(never)]
++    pub(in crate::parser) fn parse_with_token<R: ReadChar>(
++        self,
++        token: AssignmentToken,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<ast::Expression> {
++        let first = AssignmentExpression::new(self.allow_in, self.allow_yield, self.allow_await)
++            .parse_with_token(token, cursor, interner)?;
++        if let Some(tok) = cursor.peek(0, interner)?
++            && tok.kind() == &TokenKind::Punctuator(Punctuator::Comma)
++        {
++            return self.parse_comma_list(first, cursor, interner);
++        }
++        Ok(first)
++    }
++
++    /// Parses the rest of a comma expression after its first operand.
++    #[inline(never)]
++    fn parse_comma_list<R: ReadChar>(
++        self,
++        first: ast::Expression,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<ast::Expression> {
+         let mut rest = Vec::new();
+         while let Some(tok) = cursor.peek(0, interner)? {
+             match *tok.kind() {
+@@ -108,16 +140,7 @@ where
+                         break;
+                     }
+
+-                    cursor.advance(interner);
+-
+-                    rest.push(
+-                        AssignmentExpression::new(
+-                            self.allow_in,
+-                            self.allow_yield,
+-                            self.allow_await,
+-                        )
+-                        .parse(cursor, interner)?,
+-                    );
++                    self.push_comma_operand(&mut rest, cursor, interner)?;
+                 }
+                 _ => break,
+             }
+@@ -125,6 +148,22 @@ where
+
+         Ok(comma_chain(first, rest))
+     }
++
++    /// Parses one comma-separated operand and appends it to the list.
++    #[inline(never)]
++    fn push_comma_operand<R: ReadChar>(
++        self,
++        rest: &mut Vec<ast::Expression>,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<()> {
++        cursor.advance(interner);
++        rest.push(
++            AssignmentExpression::new(self.allow_in, self.allow_yield, self.allow_await)
++                .parse(cursor, interner)?,
++        );
++        Ok(())
++    }
+ }
+
+ /// Chains shorter than this keep upstream's left-leaning tree, so nearly all code
+@@ -133,7 +172,27 @@ const LEFT_LEANING_COMMA_OPERANDS: usize = 32;
+
+ /// `a, b, c` runs the same operands in the same order whatever the tree's shape, so long
+ /// chains build balanced: scope analysis, bytecompile and drop recurse log2(n) deep, not n.
++#[inline(never)]
+ fn comma_chain(first: ast::Expression, rest: Vec<ast::Expression>) -> ast::Expression {
++    if rest.len() < LEFT_LEANING_COMMA_OPERANDS {
++        comma_fold(first, rest)
++    } else {
++        comma_balanced(first, rest)
++    }
++}
++
++/// Builds a left-leaning comma chain for the common short list.
++#[inline(never)]
++fn comma_fold(first: ast::Expression, rest: Vec<ast::Expression>) -> ast::Expression {
++    fn comma(lhs: ast::Expression, rhs: ast::Expression) -> ast::Expression {
++        Binary::new(BinaryOp::Comma, lhs, rhs).into()
++    }
++    rest.into_iter().fold(first, comma)
++}
++
++/// Builds a balanced comma tree for a long list.
++#[inline(never)]
++fn comma_balanced(first: ast::Expression, rest: Vec<ast::Expression>) -> ast::Expression {
+     fn comma(lhs: ast::Expression, rhs: ast::Expression) -> ast::Expression {
+         Binary::new(BinaryOp::Comma, lhs, rhs).into()
+     }
+@@ -145,9 +204,6 @@ fn comma_chain(first: ast::Expression, rest: Vec<ast::Expression>) -> ast::Expre
+         let rhs = balanced(items, n - n / 2);
+         comma(lhs, rhs)
+     }
+-    if rest.len() < LEFT_LEANING_COMMA_OPERANDS {
+-        return rest.into_iter().fold(first, comma);
+-    }
+     let n = rest.len() + 1;
+     let mut all = Vec::with_capacity(n);
+     all.push(first);
+@@ -155,240 +211,6 @@ fn comma_chain(first: ast::Expression, rest: Vec<ast::Expression>) -> ast::Expre
+     balanced(&mut all.into_iter(), n)
+ }
+
+-/// Parses every binary operator looser than `**` in one frame, by operator precedence: a
+-/// parser per grammar level cost nine frames per operand, ~4 KiB of wasm stack per nesting.
+-#[derive(Debug, Clone, Copy)]
+-struct ShortCircuitExpression {
+-    allow_in: AllowIn,
+-    allow_yield: AllowYield,
+-    allow_await: AllowAwait,
+-}
+-
+-impl ShortCircuitExpression {
+-    /// Creates a new `ShortCircuitExpression` parser.
+-    pub(super) fn new<I, Y, A>(allow_in: I, allow_yield: Y, allow_await: A) -> Self
+-    where
+-        I: Into<AllowIn>,
+-        Y: Into<AllowYield>,
+-        A: Into<AllowAwait>,
+-    {
+-        Self {
+-            allow_in: allow_in.into(),
+-            allow_yield: allow_yield.into(),
+-            allow_await: allow_await.into(),
+-        }
+-    }
+-}
+-
+-const PREC_LOGICAL_OR: u8 = 1; // `||` and `??`, which cannot mix without parentheses
+-const PREC_RELATIONAL: u8 = 7;
+-const PREC_MULTIPLICATIVE: u8 = 10;
+-
+-const fn precedence(op: BinaryOp) -> u8 {
+-    match op {
+-        BinaryOp::Logical(LogicalOp::Or | LogicalOp::Coalesce) => PREC_LOGICAL_OR,
+-        BinaryOp::Logical(LogicalOp::And) => 2,
+-        BinaryOp::Bitwise(BitwiseOp::Or) => 3,
+-        BinaryOp::Bitwise(BitwiseOp::Xor) => 4,
+-        BinaryOp::Bitwise(BitwiseOp::And) => 5,
+-        BinaryOp::Relational(
+-            RelationalOp::Equal
+-            | RelationalOp::NotEqual
+-            | RelationalOp::StrictEqual
+-            | RelationalOp::StrictNotEqual,
+-        ) => 6,
+-        BinaryOp::Relational(_) => PREC_RELATIONAL,
+-        BinaryOp::Bitwise(BitwiseOp::Shl | BitwiseOp::Shr | BitwiseOp::UShr) => 8,
+-        BinaryOp::Arithmetic(ArithmeticOp::Add | ArithmeticOp::Sub) => 9,
+-        BinaryOp::Arithmetic(_) | BinaryOp::Comma => PREC_MULTIPLICATIVE,
+-    }
+-}
+-
+-/// A left operand and its operator, waiting for the right operand. `#x in o` has no
+-/// `Binary` node, so its private name waits in a variant of its own.
+-enum Pending {
+-    Binary(ast::Expression, BinaryOp),
+-    PrivateIn(PrivateName),
+-}
+-
+-impl Pending {
+-    const fn precedence(&self) -> u8 {
+-        match self {
+-            Self::Binary(_, op) => precedence(*op),
+-            Self::PrivateIn(_) => PREC_RELATIONAL,
+-        }
+-    }
+-
+-    fn reduce(self, rhs: ast::Expression) -> ast::Expression {
+-        match self {
+-            Self::Binary(lhs, op) => Binary::new(op, lhs, rhs).into(),
+-            Self::PrivateIn(name) => BinaryInPrivate::new(name, rhs).into(),
+-        }
+-    }
+-}
+-
+-/// The binary operator `tok` stands for, if it is one parsed here. `in` only counts when
+-/// `allow_in`, but an escaped `in` or `instanceof` is an error either way.
+-fn binary_operator(tok: &Token, allow_in: AllowIn) -> ParseResult<Option<BinaryOp>> {
+-    Ok(match *tok.kind() {
+-        TokenKind::Punctuator(
+-            op @ (Punctuator::Coalesce
+-            | Punctuator::BoolOr
+-            | Punctuator::BoolAnd
+-            | Punctuator::Or
+-            | Punctuator::Xor
+-            | Punctuator::And
+-            | Punctuator::Eq
+-            | Punctuator::NotEq
+-            | Punctuator::StrictEq
+-            | Punctuator::StrictNotEq
+-            | Punctuator::LessThan
+-            | Punctuator::GreaterThan
+-            | Punctuator::LessThanOrEq
+-            | Punctuator::GreaterThanOrEq
+-            | Punctuator::LeftSh
+-            | Punctuator::RightSh
+-            | Punctuator::URightSh
+-            | Punctuator::Add
+-            | Punctuator::Sub
+-            | Punctuator::Mul
+-            | Punctuator::Div
+-            | Punctuator::Mod),
+-        ) => op.as_binary_op(),
+-        TokenKind::Keyword((Keyword::InstanceOf | Keyword::In, true)) => {
+-            return Err(Error::general(
+-                "Keyword must not contain escaped characters",
+-                tok.span().start(),
+-            ));
+-        }
+-        TokenKind::Keyword((op @ Keyword::InstanceOf, false)) => op.as_binary_op(),
+-        TokenKind::Keyword((op @ Keyword::In, false)) if allow_in.0 => op.as_binary_op(),
+-        _ => None,
+-    })
+-}
+-
+-/// Consumes `#name in` and returns the name, if that is what comes next. Only valid where a
+-/// `RelationalExpression` may start: `#x in o` is not a `ShiftExpression`.
+-fn private_in<R: ReadChar>(
+-    cursor: &mut Cursor<R>,
+-    interner: &mut Interner,
+-) -> ParseResult<Option<PrivateName>> {
+-    let token = cursor.peek(0, interner).or_abrupt()?;
+-    let TokenKind::PrivateIdentifier(identifier) = *token.kind() else {
+-        return Ok(None);
+-    };
+-    let identifier_span = token.span();
+-    let token = cursor.peek(1, interner).or_abrupt()?;
+-    match token.kind() {
+-        TokenKind::Keyword((Keyword::In, true)) => Err(Error::general(
+-            "Keyword must not contain escaped characters",
+-            token.span().start(),
+-        )),
+-        TokenKind::Keyword((Keyword::In, false)) => {
+-            cursor.advance(interner);
+-            cursor.advance(interner);
+-            Ok(Some(PrivateName::new(identifier, identifier_span)))
+-        }
+-        _ => Ok(None),
+-    }
+-}
+-
+-impl<R> TokenParser<R> for ShortCircuitExpression
+-where
+-    R: ReadChar,
+-{
+-    type Output = FormalParameterListOrExpression;
+-
+-    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+-        let mut pending: Vec<Pending> = Vec::new();
+-        let mut prev_prec = 0; // the operator before this operand; 0 before the first
+-        let mut seen_logical = false;
+-        let mut seen_coalesce = false;
+-
+-        let mut rhs = loop {
+-            if self.allow_in.0
+-                && prev_prec < PREC_RELATIONAL
+-                && let Some(name) = private_in(cursor, interner)?
+-            {
+-                pending.push(Pending::PrivateIn(name));
+-                prev_prec = PREC_RELATIONAL;
+-                continue;
+-            }
+-
+-            // The per-level parsers set the goal on entering MultiplicativeExpression, which
+-            // the right operand of `*`, `/` and `%` skipped.
+-            if prev_prec != PREC_MULTIPLICATIVE {
+-                cursor.set_goal(InputElement::Div);
+-            }
+-            let operand = ExponentiationExpression::new(self.allow_yield, self.allow_await)
+-                .parse(cursor, interner)?;
+-            let operand = if pending.is_empty() {
+-                match operand {
+-                    FormalParameterListOrExpression::Expression(expr) => expr,
+-                    params => return Ok(params),
+-                }
+-            } else {
+-                operand.try_into_expression()?
+-            };
+-
+-            let Some(tok) = cursor.peek(0, interner)? else {
+-                break operand;
+-            };
+-            let Some(op) = binary_operator(tok, self.allow_in)? else {
+-                break operand;
+-            };
+-            match op {
+-                BinaryOp::Logical(LogicalOp::And | LogicalOp::Or) => {
+-                    if seen_coalesce {
+-                        return Err(Error::expected(
+-                            ["??".to_owned()],
+-                            tok.to_string(interner),
+-                            tok.span(),
+-                            "logical expression (cannot use '??' without parentheses within '||' or '&&')",
+-                        ));
+-                    }
+-                    seen_logical = true;
+-                }
+-                BinaryOp::Logical(LogicalOp::Coalesce) => {
+-                    if seen_logical {
+-                        return Err(Error::expected(
+-                            ["&&".to_owned(), "||".to_owned()],
+-                            tok.to_string(interner),
+-                            tok.span(),
+-                            "cannot use '??' unparenthesized within '||' or '&&'",
+-                        ));
+-                    }
+-                    seen_coalesce = true;
+-                }
+-                _ => {}
+-            }
+-            cursor.advance(interner);
+-
+-            let prec = precedence(op);
+-            let mut lhs = operand;
+-            while let Some(top) = pending.last() {
+-                // boa always built `a || b || c` leaning right; keep that tree so the bytecode
+-                // does not change. Every other level leans left, as the grammar does.
+-                let right_assoc = op == BinaryOp::Logical(LogicalOp::Or)
+-                    && matches!(top, Pending::Binary(_, BinaryOp::Logical(LogicalOp::Or)));
+-                let top_prec = top.precedence();
+-                if top_prec < prec || (top_prec == prec && right_assoc) {
+-                    break;
+-                }
+-                let top = pending.pop().expect("peeked above");
+-                lhs = top.reduce(lhs);
+-            }
+-            pending.push(Pending::Binary(lhs, op));
+-            prev_prec = prec;
+-        };
+-
+-        while let Some(top) = pending.pop() {
+-            rhs = top.reduce(rhs);
+-        }
+-        Ok(rhs.into())
+-    }
+-}
+-
+ /// Returns an error if `arguments` or `eval` are used as identifier in strict mode.
+ fn check_strict_arguments_or_eval(ident: Identifier, position: Position) -> ParseResult<()> {
+     match ident.sym() {
+diff --git a/src/parser/expression/tests.rs b/src/parser/expression/tests.rs
+index 642047f..a7ae25b 100644
+--- a/src/parser/expression/tests.rs
++++ b/src/parser/expression/tests.rs
+@@ -4,6 +4,7 @@ use crate::{
+ };
+ use boa_ast::{
+     Declaration, Expression, LinearPosition, LinearSpan, Span, Statement, StatementList,
++    StatementListItem,
+     declaration::{LexicalDeclaration, Variable},
+     expression::{
+         Call, Identifier, Parenthesized, RegExpLiteral,
+@@ -11,7 +12,7 @@ use boa_ast::{
+         operator::{
+             Assign, Binary,
+             assign::AssignOp,
+-            binary::{ArithmeticOp, BitwiseOp, LogicalOp, RelationalOp},
++            binary::{ArithmeticOp, BinaryOp, BitwiseOp, LogicalOp, RelationalOp},
+         },
+     },
+     function::{AsyncArrowFunction, FormalParameter, FormalParameterList, FunctionBody},
+@@ -1173,6 +1174,13 @@ fn check_logical_expressions() {
+     check_invalid_script("a && b ?? c");
+     check_invalid_script("a ?? b || c");
+     check_invalid_script("a || b ?? c");
++
++    // Parentheses are the way to mix them, and keep the two levels apart.
++    assert_eq!(binary_op(&parse_expression("(a ?? b) || c", interner)), LogicalOp::Or.into());
++    assert_eq!(
++        binary_op(&parse_expression("a ?? (b || c)", interner)),
++        LogicalOp::Coalesce.into()
++    );
+ }
+
+ #[test]
+@@ -1270,3 +1278,136 @@ fn check_non_reserved_identifiers() {
+     check_non_reserved_identifier!("set");
+     check_non_reserved_identifier!("target");
+ }
++
++/// Parses `js` as a script and returns the expression of its single expression statement.
++#[track_caller]
++fn parse_expression(js: &str, interner: &mut Interner) -> Expression {
++    let script = Parser::new(Source::from_bytes(js))
++        .parse_script(&Scope::new_global(), interner)
++        .unwrap_or_else(|err| panic!("`{js}` should parse, got {err:?}"));
++    let [StatementListItem::Statement(statement)] = script.statements().statements() else {
++        panic!("`{js}` should be one expression statement");
++    };
++    let Statement::Expression(expression) = &**statement else {
++        panic!("`{js}` should be one expression statement");
++    };
++    expression.clone()
++}
++
++/// Returns the operator of `expression`, which must be a binary expression.
++#[track_caller]
++fn binary_op(expression: &Expression) -> BinaryOp {
++    match expression {
++        Expression::Binary(binary) => binary.op(),
++        other => panic!("expected a binary expression, got {other:?}"),
++    }
++}
++
++/// The single-parameter arrow head is an identifier with `=>` right after it, and no line
++/// terminator in between; a line terminator before the identifier does not matter.
++#[test]
++fn arrow_function_head() {
++    let interner = &mut Interner::default();
++
++    for js in ["x => x", "\nx => x"] {
++        assert!(
++            matches!(parse_expression(js, interner), Expression::ArrowFunction(_)),
++            "{js:?} should be an arrow function"
++        );
++    }
++    check_invalid_script("x\n=> x");
++
++    for js in ["async x => x", "async (x) => x"] {
++        assert!(
++            matches!(
++                parse_expression(js, interner),
++                Expression::AsyncArrowFunction(_)
++            ),
++            "{js:?} should be an async arrow function"
++        );
++    }
++
++    // With a line terminator after it, `async` is an identifier of its own, so this is two
++    // statements: `async` and `x => x`.
++    let script = Parser::new(Source::from_bytes("async\nx => x"))
++        .parse_script(&Scope::new_global(), interner)
++        .expect("`async` then `x => x`");
++    let statements = script.statements().statements();
++    let [StatementListItem::Statement(first), StatementListItem::Statement(second)] = statements
++    else {
++        panic!("expected two expression statements, got {statements:?}");
++    };
++    let Statement::Expression(identifier) = &**first else {
++        panic!("expected `async` to be an expression statement");
++    };
++    let Statement::Expression(arrow) = &**second else {
++        panic!("expected `x => x` to be an expression statement");
++    };
++    assert!(matches!(identifier, Expression::Identifier(_)));
++    assert!(matches!(arrow, Expression::ArrowFunction(_)));
++
++    check_invalid_script("async\n(x) => x");
++}
++
++/// The conditional operator sits on top of the binary precedence loop: its condition is a binary
++/// expression, its arms are assignments, and an arrow parameter list still reaches it.
++#[test]
++fn conditional_expression_arms() {
++    let interner = &mut Interner::default();
++
++    let Expression::Conditional(conditional) = parse_expression("a ? b : c", interner) else {
++        panic!("`a ? b : c` should be a conditional expression");
++    };
++    assert!(matches!(conditional.condition(), Expression::Identifier(_)));
++    assert!(matches!(conditional.if_true(), Expression::Identifier(_)));
++    assert!(matches!(conditional.if_false(), Expression::Identifier(_)));
++
++    let Expression::Conditional(conditional) = parse_expression("a ? b = 1 : c = 2", interner)
++    else {
++        panic!("`a ? b = 1 : c = 2` should be a conditional expression");
++    };
++    assert!(matches!(conditional.if_true(), Expression::Assign(_)));
++    assert!(matches!(conditional.if_false(), Expression::Assign(_)));
++
++    assert!(matches!(
++        parse_expression("(a, b) => a ? b : 0", interner),
++        Expression::ArrowFunction(_)
++    ));
++}
++
++/// `**` is right-associative, and its left operand must be an `UpdateExpression`: a unary
++/// operator needs parentheses there.
++#[test]
++fn exponentiation_associativity_and_left_operand() {
++    let interner = &mut Interner::default();
++
++    let expression = parse_expression("2 ** 3 ** 2", interner);
++    assert_eq!(binary_op(&expression), ArithmeticOp::Exp.into());
++    let Expression::Binary(outer) = &expression else {
++        panic!("`2 ** 3 ** 2` should be a binary expression");
++    };
++    assert!(matches!(outer.lhs(), Expression::Literal(_)));
++    assert_eq!(binary_op(outer.rhs()), ArithmeticOp::Exp.into());
++    let Expression::Binary(inner) = outer.rhs() else {
++        panic!("the right operand should be `3 ** 2`");
++    };
++    assert!(matches!(inner.lhs(), Expression::Literal(_)));
++    assert!(matches!(inner.rhs(), Expression::Literal(_)));
++
++    for js in ["(-2) ** 2", "2 ** -3", "++x ** 2", "x++ ** 2"] {
++        assert_eq!(
++            binary_op(&parse_expression(js, interner)),
++            ArithmeticOp::Exp.into(),
++            "{js:?} should parse as `**`"
++        );
++    }
++    for js in [
++        "-2 ** 2",
++        "delete x ** 2",
++        "void 0 ** 2",
++        "typeof x ** 2",
++        "!x ** 2",
++    ] {
++        check_invalid_script(js);
++    }
++}
+diff --git a/src/parser/expression/unary.rs b/src/parser/expression/unary.rs
+index 7b3f5d1..942c3b7 100644
+--- a/src/parser/expression/unary.rs
++++ b/src/parser/expression/unary.rs
+@@ -13,16 +13,17 @@ use crate::{
+     parser::{
+         AllowAwait, AllowYield, Cursor, OrAbrupt, ParseResult, TokenParser,
+         expression::{
+-            FormalParameterListOrExpression, await_expr::AwaitExpression, update::UpdateExpression,
++            FormalParameterListOrExpression, update::UpdateExpression,
+         },
+     },
+     source::ReadChar,
+ };
+ use boa_ast::{
+-    Expression, Keyword, Punctuator, Span, Spanned,
++    Expression, Keyword, Position, Punctuator, Span, Spanned,
+     expression::{
++        Await,
+         access::PropertyAccess,
+-        operator::{Unary, unary::UnaryOp},
++        operator::{Unary, unary::UnaryOp, update::UpdateOp},
+     },
+ };
+ use boa_interner::Interner;
+@@ -53,6 +54,132 @@ impl UnaryExpression {
+             allow_await: allow_await.into(),
+         }
+     }
++
++    #[cold]
++    #[inline(never)]
++    fn escaped_keyword_error(position: Position, message: &'static str) -> Error {
++        Error::general(message, position)
++    }
++
++    #[inline(never)]
++    fn parse_unary_operator<R: ReadChar>(
++        self,
++        op: UnaryOp,
++        token_start: Position,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<FormalParameterListOrExpression> {
++        cursor.advance(interner);
++        let target = self.parse(cursor, interner)?.try_into_expression()?;
++        let target_span_end = target.span().end();
++        Ok(Unary::new(op, target, Span::new(token_start, target_span_end)).into())
++    }
++
++    /// Builds the error for deleting an identifier in strict mode.
++    #[cold]
++    #[inline(never)]
++    fn delete_identifier_error(position: Position) -> Error {
++        Error::lex(LexError::Syntax(
++            "cannot delete variables in strict mode".into(),
++            position,
++        ))
++    }
++
++    /// Builds the error for deleting a private field.
++    #[cold]
++    #[inline(never)]
++    fn delete_private_error(position: Position) -> Error {
++        Error::lex(LexError::Syntax(
++            "cannot delete private fields".into(),
++            position,
++        ))
++    }
++
++    /// Converts a parsed unary operand into an expression.
++    #[inline(never)]
++    fn expression_from_operand(
++        operand: FormalParameterListOrExpression,
++    ) -> ParseResult<Expression> {
++        operand.try_into_expression()
++    }
++
++    /// Parses a unary operand and converts it to an expression.
++    #[inline(never)]
++    fn parse_operand_expression<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<Expression> {
++        let operand = self.parse(cursor, interner)?;
++        Self::expression_from_operand(operand)
++    }
++
++    /// Builds a unary expression node from its operand.
++    #[inline(never)]
++    fn build_unary(
++        op: UnaryOp,
++        target: Expression,
++        token_start: Position,
++    ) -> ParseResult<FormalParameterListOrExpression> {
++        let target_span_end = target.span().end();
++        Ok(Unary::new(op, target, Span::new(token_start, target_span_end)).into())
++    }
++
++    #[inline(never)]
++    fn parse_delete<R: ReadChar>(
++        self,
++        token_start: Position,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<FormalParameterListOrExpression> {
++        cursor.advance(interner);
++        let position = cursor.peek(0, interner).or_abrupt()?.span().start();
++        let target = Self::parse_operand_expression(self, cursor, interner)?;
++
++        match target.flatten() {
++            Expression::Identifier(_) if cursor.strict() => {
++                return Err(Self::delete_identifier_error(token_start));
++            }
++            Expression::PropertyAccess(PropertyAccess::Private(_)) => {
++                return Err(Self::delete_private_error(position));
++            }
++            _ => {}
++        }
++
++        Self::build_unary(UnaryOp::Delete, target, token_start)
++    }
++
++    /// Builds an await expression node from its operand.
++    #[inline(never)]
++    fn build_await(
++        expr: Expression,
++        await_span_start: Position,
++    ) -> ParseResult<FormalParameterListOrExpression> {
++        let expr_span_end = expr.span().end();
++        Ok(Await::new(expr.into(), Span::new(await_span_start, expr_span_end)).into())
++    }
++
++    #[inline(never)]
++    fn parse_await<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<FormalParameterListOrExpression> {
++        let await_span_start = cursor
++            .expect(
++                TokenKind::Keyword((Keyword::Await, false)),
++                "Await expression parsing",
++                interner,
++            )?
++            .span()
++            .start();
++        let expr = Self::parse_operand_expression(
++            UnaryExpression::new(self.allow_yield, true),
++            cursor,
++            interner,
++        )?;
++        Self::build_await(expr, await_span_start)
++    }
+ }
+
+ impl<R> TokenParser<R> for UnaryExpression
+@@ -65,119 +192,54 @@ where
+         let tok = cursor.peek(0, interner).or_abrupt()?;
+         let token_start = tok.span().start();
+         match tok.kind() {
+-            TokenKind::Keyword((Keyword::Delete | Keyword::Void | Keyword::TypeOf, true)) => Err(
+-                Error::general("Keyword must not contain escaped characters", token_start),
+-            ),
++            TokenKind::Keyword((Keyword::Delete | Keyword::Void | Keyword::TypeOf, true)) => {
++                Err(Self::escaped_keyword_error(
++                    token_start,
++                    "Keyword must not contain escaped characters",
++                ))
++            }
+             TokenKind::Keyword((Keyword::Delete, false)) => {
+-                cursor.advance(interner);
+-                let position = cursor.peek(0, interner).or_abrupt()?.span().start();
+-                let target = self.parse(cursor, interner)?.try_into_expression()?;
+-
+-                match target.flatten() {
+-                    Expression::Identifier(_) if cursor.strict() => {
+-                        return Err(Error::lex(LexError::Syntax(
+-                            "cannot delete variables in strict mode".into(),
+-                            token_start,
+-                        )));
+-                    }
+-                    Expression::PropertyAccess(PropertyAccess::Private(_)) => {
+-                        return Err(Error::lex(LexError::Syntax(
+-                            "cannot delete private fields".into(),
+-                            position,
+-                        )));
+-                    }
+-                    _ => {}
+-                }
+-
+-                let target_span_end = target.span().end();
+-                Ok(Unary::new(
+-                    UnaryOp::Delete,
+-                    target,
+-                    Span::new(token_start, target_span_end),
+-                )
+-                .into())
++                self.parse_delete(token_start, cursor, interner)
+             }
+             TokenKind::Keyword((Keyword::Void, false)) => {
+-                cursor.advance(interner);
+-                let target = self.parse(cursor, interner)?.try_into_expression()?;
+-                let target_span_end = target.span().end();
+-                Ok(Unary::new(
+-                    UnaryOp::Void,
+-                    target,
+-                    Span::new(token_start, target_span_end),
+-                )
+-                .into())
++                self.parse_unary_operator(UnaryOp::Void, token_start, cursor, interner)
+             }
+             TokenKind::Keyword((Keyword::TypeOf, false)) => {
+-                cursor.advance(interner);
+-
+-                let target = self.parse(cursor, interner)?.try_into_expression()?;
+-                let target_span_end = target.span().end();
+-                Ok(Unary::new(
+-                    UnaryOp::TypeOf,
+-                    target,
+-                    Span::new(token_start, target_span_end),
+-                )
+-                .into())
++                self.parse_unary_operator(UnaryOp::TypeOf, token_start, cursor, interner)
+             }
+             TokenKind::Punctuator(Punctuator::Add) => {
+-                cursor.advance(interner);
+-
+-                let target = self.parse(cursor, interner)?.try_into_expression()?;
+-                let target_span_end = target.span().end();
+-                Ok(Unary::new(
+-                    UnaryOp::Plus,
+-                    target,
+-                    Span::new(token_start, target_span_end),
+-                )
+-                .into())
++                self.parse_unary_operator(UnaryOp::Plus, token_start, cursor, interner)
+             }
+             TokenKind::Punctuator(Punctuator::Sub) => {
+-                cursor.advance(interner);
+-
+-                let target = self.parse(cursor, interner)?.try_into_expression()?;
+-                let target_span_end = target.span().end();
+-                Ok(Unary::new(
+-                    UnaryOp::Minus,
+-                    target,
+-                    Span::new(token_start, target_span_end),
+-                )
+-                .into())
++                self.parse_unary_operator(UnaryOp::Minus, token_start, cursor, interner)
+             }
+             TokenKind::Punctuator(Punctuator::Neg) => {
+-                cursor.advance(interner);
+-
+-                let target = self.parse(cursor, interner)?.try_into_expression()?;
+-                let target_span_end = target.span().end();
+-                Ok(Unary::new(
+-                    UnaryOp::Tilde,
+-                    target,
+-                    Span::new(token_start, target_span_end),
+-                )
+-                .into())
++                self.parse_unary_operator(UnaryOp::Tilde, token_start, cursor, interner)
+             }
+             TokenKind::Punctuator(Punctuator::Not) => {
+-                cursor.advance(interner);
+-
+-                let target = self.parse(cursor, interner)?.try_into_expression()?;
+-                let target_span_end = target.span().end();
+-                Ok(Unary::new(
+-                    UnaryOp::Not,
+-                    target,
+-                    Span::new(token_start, target_span_end),
+-                )
+-                .into())
++                self.parse_unary_operator(UnaryOp::Not, token_start, cursor, interner)
+             }
+             TokenKind::Keyword((Keyword::Await, true)) if self.allow_await.0 => {
+-                Err(Error::general(
+-                    "Keyword 'await' must not contain escaped characters",
++                Err(Self::escaped_keyword_error(
+                     token_start,
++                    "Keyword 'await' must not contain escaped characters",
+                 ))
+             }
+             TokenKind::Keyword((Keyword::Await, false)) if self.allow_await.0 => {
+-                Ok((AwaitExpression::new(self.allow_yield).parse(cursor, interner)?).into())
++                self.parse_await(cursor, interner)
+             }
+-            _ => UpdateExpression::new(self.allow_yield, self.allow_await).parse(cursor, interner),
++            TokenKind::Punctuator(Punctuator::Inc) => UpdateExpression::new(
++                self.allow_yield,
++                self.allow_await,
++            )
++            .parse_prefix(UpdateOp::IncrementPre, token_start, cursor, interner),
++            TokenKind::Punctuator(Punctuator::Dec) => UpdateExpression::new(
++                self.allow_yield,
++                self.allow_await,
++            )
++            .parse_prefix(UpdateOp::DecrementPre, token_start, cursor, interner),
++            _ => UpdateExpression::new(self.allow_yield, self.allow_await)
++                .parse_without_prefix(cursor, interner),
+         }
+     }
+ }
+diff --git a/src/parser/expression/update.rs b/src/parser/expression/update.rs
+index b5ecd28..ff665c2 100644
+--- a/src/parser/expression/update.rs
++++ b/src/parser/expression/update.rs
+@@ -12,7 +12,7 @@ use crate::{
+         AllowAwait, AllowYield, Cursor, OrAbrupt, ParseResult, TokenParser,
+         expression::{
+             FormalParameterListOrExpression, check_strict_arguments_or_eval,
+-            left_hand_side::LeftHandSideExpression, unary::UnaryExpression,
++            left_hand_side::{LeftHandSideExpression, PostfixTail}, unary::UnaryExpression,
+         },
+     },
+     source::ReadChar,
+@@ -50,6 +50,118 @@ impl UpdateExpression {
+             allow_await: allow_await.into(),
+         }
+     }
++
++    #[cold]
++    #[inline(never)]
++    fn invalid_update_target(position: Position) -> Error {
++        Error::lex(LexError::Syntax(
++            "Invalid left-hand side in assignment".into(),
++            position,
++        ))
++    }
++
++    /// Parses a prefix `++`/`--` at the cursor.
++    #[cold]
++    #[inline(never)]
++    pub(super) fn parse_prefix<R: ReadChar>(
++        self,
++        op: UpdateOp,
++        position: Position,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<FormalParameterListOrExpression> {
++        let missing_token = if op == UpdateOp::IncrementPre {
++            "Punctuator::Inc token disappeared"
++        } else {
++            "Punctuator::Dec token disappeared"
++        };
++        self.parse_prefix_update(op, missing_token, position, cursor, interner)
++    }
++
++    #[inline(never)]
++    fn parse_prefix_update<R: ReadChar>(
++        self,
++        op: UpdateOp,
++        missing_token: &'static str,
++        position: Position,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<FormalParameterListOrExpression> {
++        cursor.next(interner)?.expect(missing_token);
++
++        let target =
++            Self::parse_prefix_operand(cursor, interner, self.allow_yield, self.allow_await)?;
++        Self::finish_prefix_update(op, target, position, cursor.strict())
++    }
++
++    /// Parses the operand of a prefix `++`/`--` as a plain expression.
++    #[inline(never)]
++    fn parse_prefix_operand<R: ReadChar>(
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++        allow_yield: AllowYield,
++        allow_await: AllowAwait,
++    ) -> ParseResult<Expression> {
++        UnaryExpression::new(allow_yield, allow_await)
++            .parse(cursor, interner)?
++            .try_into_expression()
++    }
++
++    /// Validates the prefix operand and builds the update expression.
++    #[inline(never)]
++    fn finish_prefix_update(
++        op: UpdateOp,
++        target: Expression,
++        position: Position,
++        strict: bool,
++    ) -> ParseResult<FormalParameterListOrExpression> {
++        let target_span_end = target.span().end();
++
++        // https://tc39.es/ecma262/#sec-update-expressions-static-semantics-early-errors
++        let Some(target) = as_simple(&target, position, strict)? else {
++            return Err(Self::invalid_update_target(position));
++        };
++        Ok(Update::new(op, target, Span::new(position, target_span_end)).into())
++    }
++
++    #[inline]
++    fn peek_postfix_update<R: ReadChar>(
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<Option<UpdateOp>> {
++        let Some(tok) = cursor.peek_no_skip_line_term(0, interner)? else {
++            return Ok(None);
++        };
++        Ok(match tok.kind() {
++            TokenKind::Punctuator(Punctuator::Inc) => Some(UpdateOp::IncrementPost),
++            TokenKind::Punctuator(Punctuator::Dec) => Some(UpdateOp::DecrementPost),
++            _ => None,
++        })
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn parse_postfix_update<R: ReadChar>(
++        op: UpdateOp,
++        lhs: &Expression,
++        position: Position,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<FormalParameterListOrExpression> {
++        let missing_token = if op == UpdateOp::IncrementPost {
++            "Punctuator::Inc token disappeared"
++        } else {
++            "Punctuator::Dec token disappeared"
++        };
++        let token_span = cursor.peek(0, interner)?.expect(missing_token).span();
++        cursor.next(interner)?.expect(missing_token);
++
++        // https://tc39.es/ecma262/#sec-update-expressions-static-semantics-early-errors
++        let Some(target) = as_simple(lhs, position, cursor.strict())? else {
++            return Err(Self::invalid_update_target(token_span.start()));
++        };
++        Ok(Update::new(op, target, Span::new(lhs.span().start(), token_span.end())).into())
++    }
+ }
+
+ /// Check if the assignment target type is simple and return the target as an `UpdateTarget`.
+@@ -58,6 +170,7 @@ impl UpdateExpression {
+ ///  - [ECMAScript specification][spec]
+ ///
+ /// [spec]: https://tc39.es/ecma262/#sec-static-semantics-assignmenttargettype
++#[inline(never)]
+ fn as_simple(
+     expr: &Expression,
+     position: Position,
+@@ -78,6 +191,45 @@ fn as_simple(
+     }
+ }
+
++impl UpdateExpression {
++    /// Parses an update expression whose token was already checked not to be a prefix update.
++    #[inline(never)]
++    pub(super) fn parse_without_prefix<R: ReadChar>(
++        self,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<FormalParameterListOrExpression> {
++        let (lhs, tail) = LeftHandSideExpression::new(self.allow_yield, self.allow_await)
++            .parse_with_tail(cursor, interner)?;
++        self.finish_lhs(lhs, tail, cursor, interner)
++    }
++
++    /// Applies a postfix `++`/`--` to the parsed left-hand side when one follows.
++    #[inline(never)]
++    fn finish_lhs<R: ReadChar>(
++        self,
++        lhs: FormalParameterListOrExpression,
++        tail: PostfixTail,
++        cursor: &mut Cursor<R>,
++        interner: &mut Interner,
++    ) -> ParseResult<FormalParameterListOrExpression> {
++        let FormalParameterListOrExpression::Expression(lhs) = lhs else {
++            return Ok(lhs);
++        };
++
++        match tail {
++            PostfixTail::No => Ok(lhs.into()),
++            PostfixTail::Postfix | PostfixTail::Unknown => {
++                if let Some(op) = Self::peek_postfix_update(cursor, interner)? {
++                    let position = lhs.span().start();
++                    return Self::parse_postfix_update(op, &lhs, position, cursor, interner);
++                }
++                Ok(lhs.into())
++            }
++        }
++    }
++}
++
+ impl<R> TokenParser<R> for UpdateExpression
+ where
+     R: ReadChar,
+@@ -89,129 +241,14 @@ where
+         let position = tok.span().start();
+         match tok.kind() {
+             TokenKind::Punctuator(Punctuator::Inc) => {
+-                cursor
+-                    .next(interner)?
+-                    .expect("Punctuator::Inc token disappeared");
+-
+-                let target = UnaryExpression::new(self.allow_yield, self.allow_await)
+-                    .parse(cursor, interner)?
+-                    .try_into_expression()?;
+-                let target_span_end = target.span().end();
+-
+-                // https://tc39.es/ecma262/#sec-update-expressions-static-semantics-early-errors
+-                return (as_simple(&target, position, cursor.strict())?).map_or_else(
+-                    || {
+-                        Err(Error::lex(LexError::Syntax(
+-                            "Invalid left-hand side in assignment".into(),
+-                            position,
+-                        )))
+-                    },
+-                    |target| {
+-                        Ok(Update::new(
+-                            UpdateOp::IncrementPre,
+-                            target,
+-                            Span::new(position, target_span_end),
+-                        )
+-                        .into())
+-                    },
+-                );
++                return self.parse_prefix(UpdateOp::IncrementPre, position, cursor, interner);
+             }
+             TokenKind::Punctuator(Punctuator::Dec) => {
+-                cursor
+-                    .next(interner)?
+-                    .expect("Punctuator::Dec token disappeared");
+-
+-                let target = UnaryExpression::new(self.allow_yield, self.allow_await)
+-                    .parse(cursor, interner)?
+-                    .try_into_expression()?;
+-                let target_span_end = target.span().end();
+-
+-                // https://tc39.es/ecma262/#sec-update-expressions-static-semantics-early-errors
+-                return (as_simple(&target, position, cursor.strict())?).map_or_else(
+-                    || {
+-                        Err(Error::lex(LexError::Syntax(
+-                            "Invalid left-hand side in assignment".into(),
+-                            position,
+-                        )))
+-                    },
+-                    |target| {
+-                        Ok(Update::new(
+-                            UpdateOp::DecrementPre,
+-                            target,
+-                            Span::new(position, target_span_end),
+-                        )
+-                        .into())
+-                    },
+-                );
++                return self.parse_prefix(UpdateOp::DecrementPre, position, cursor, interner);
+             }
+             _ => {}
+         }
+
+-        let lhs = LeftHandSideExpression::new(self.allow_yield, self.allow_await)
+-            .parse(cursor, interner)?;
+-        let FormalParameterListOrExpression::Expression(lhs) = lhs else {
+-            return Ok(lhs);
+-        };
+-        let lhs_span_start = lhs.span().start();
+-
+-        if cursor.peek_is_line_terminator(0, interner)?.unwrap_or(true) {
+-            return Ok(lhs.into());
+-        }
+-
+-        if let Some(tok) = cursor.peek(0, interner)? {
+-            let token_start = tok.span().start();
+-            let token_end = tok.span().end();
+-            match tok.kind() {
+-                TokenKind::Punctuator(Punctuator::Inc) => {
+-                    cursor
+-                        .next(interner)?
+-                        .expect("Punctuator::Inc token disappeared");
+-
+-                    // https://tc39.es/ecma262/#sec-update-expressions-static-semantics-early-errors
+-                    return (as_simple(&lhs, position, cursor.strict())?).map_or_else(
+-                        || {
+-                            Err(Error::lex(LexError::Syntax(
+-                                "Invalid left-hand side in assignment".into(),
+-                                token_start,
+-                            )))
+-                        },
+-                        |target| {
+-                            Ok(Update::new(
+-                                UpdateOp::IncrementPost,
+-                                target,
+-                                Span::new(lhs_span_start, token_end),
+-                            )
+-                            .into())
+-                        },
+-                    );
+-                }
+-                TokenKind::Punctuator(Punctuator::Dec) => {
+-                    cursor
+-                        .next(interner)?
+-                        .expect("Punctuator::Dec token disappeared");
+-
+-                    // https://tc39.es/ecma262/#sec-update-expressions-static-semantics-early-errors
+-                    return (as_simple(&lhs, position, cursor.strict())?).map_or_else(
+-                        || {
+-                            Err(Error::lex(LexError::Syntax(
+-                                "Invalid left-hand side in assignment".into(),
+-                                token_start,
+-                            )))
+-                        },
+-                        |target| {
+-                            Ok(Update::new(
+-                                UpdateOp::DecrementPost,
+-                                target,
+-                                Span::new(lhs_span_start, token_end),
+-                            )
+-                            .into())
+-                        },
+-                    );
+-                }
+-                _ => {}
+-            }
+-        }
+-
+-        Ok(lhs.into())
++        self.parse_without_prefix(cursor, interner)
+     }
+ }

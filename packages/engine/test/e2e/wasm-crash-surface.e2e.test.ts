@@ -8,13 +8,16 @@ import type { CDPSession, Page } from "@cloudflare/puppeteer";
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
-// Overflows boa's recursive-descent parser on the 1 MiB wasm stack, where ~230 levels fit. If
-// the parser ever stops recursing per level, this needs another way to trap the module.
+// Overflows boa's recursive-descent parser on V8's native stack, or on the 1 MiB wasm stack if
+// parser frames grow. If the parser ever stops recursing per level, trap the module another way.
 function overflowingChain(depth = 3000): string {
   let chain = "1";
   for (let i = 0; i < depth; i++) chain = `o.p${i}=(${chain})`;
   return `var o = {}; ${chain};`;
 }
+
+const STACK_TRAP =
+  /page engine crashed \((memory access out of bounds|Maximum call stack size exceeded)\)/;
 
 function watchCrash(page: Page, cdp: CDPSession) {
   const crashed = new Promise<void>((resolve) =>
@@ -45,11 +48,10 @@ test("a trap inside Runtime.evaluate settles it and crashes the target", async (
 
   // The trap lands in the async wasm task behind this evaluate, which then never settled and
   // left the CDP call hanging.
-  expect(await evaluateText(cdp, overflowingChain())).toMatch(
-    /page engine crashed \(memory access out of bounds\)/,
-  );
+  const reply = await evaluateText(cdp, overflowingChain());
+  expect(reply).toMatch(STACK_TRAP);
   await crashed;
-  expect(await notice).toContain("the page's engine crashed (memory access out of bounds)");
+  expect(await notice).toContain(`the page's engine crashed (${reply.match(STACK_TRAP)?.[1]})`);
   expect(await evaluateText(cdp, "1 + [1].length")).toMatch(
     /session is dead \(page engine crashed/,
   );

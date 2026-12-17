@@ -1,0 +1,3604 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 02:36:16 +0000
+Subject: [PATCH] parser: keep lookahead and errors out of recursive frames
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Keep the cursor small and reuse peeked tokens without losing line terminators, early errors or the parser stack budget.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ Cargo.toml                                |   1 +
+ src/error/mod.rs                          |  90 +-
+ src/error/tests.rs                        |  35 +-
+ src/lib.rs                                |  11 +
+ src/parser/cursor/buffered_lexer/mod.rs   | 987 ++++++++++++++++++++--
+ src/parser/cursor/buffered_lexer/tests.rs | 477 ++++++++++-
+ src/parser/cursor/mod.rs                  | 675 +++++++++++++--
+ src/parser/list.rs                        |  73 ++
+ src/parser/mod.rs                         | 447 +++++++---
+ 9 files changed, 2501 insertions(+), 295 deletions(-)
+ create mode 100644 src/parser/list.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index d294012..14d9de5 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -122,6 +122,7 @@ level = "warn"
+ priority = -1
+
+ [lints.rust]
++unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ks_boa_counts)", "cfg(ks_boa_phases)"] }
+ macro_use_extern_crate = "warn"
+ meta_variable_misuse = "warn"
+ missing_abi = "warn"
+diff --git a/src/error/mod.rs b/src/error/mod.rs
+index 6a7211b..68725fb 100644
+--- a/src/error/mod.rs
++++ b/src/error/mod.rs
+@@ -31,20 +31,20 @@ impl<T> ErrorContext for ParseResult<T> {
+
+ impl ErrorContext for Error {
+     fn set_context(self, new_context: &'static str) -> Self {
+-        match self {
+-            Self::Expected {
++        match *self.0 {
++            ErrorKind::Expected {
+                 expected,
+                 found,
+                 span,
+                 ..
+             } => Self::expected(expected, found, span, new_context),
+-            e => e,
++            _ => self,
+         }
+     }
+
+     fn context(&self) -> Option<&'static str> {
+-        if let Self::Expected { context, .. } = self {
+-            Some(context)
++        if let ErrorKind::Expected { context, .. } = &*self.0 {
++            Some(*context)
+         } else {
+             None
+         }
+@@ -52,15 +52,28 @@ impl ErrorContext for Error {
+ }
+
+ impl From<LexError> for Error {
+-    #[inline]
++    #[cold]
++    #[inline(never)]
+     fn from(e: LexError) -> Self {
+         Self::lex(e)
+     }
+ }
+
++/// A parsing error.
++///
++/// The kind sits behind a pointer: every one of the 100+ recursive-descent
++/// `parse()` functions returns a `ParseResult<T>`, and an unboxed error is
++/// ~44 bytes on wasm32, so each of those frames would carry it in its return
++/// slot. Errors are cold, so the box is only allocated on a failure path.
++#[derive(Debug)]
++pub struct Error(Box<ErrorKind>);
++
++/// The error slot of every `ParseResult<T>` is one pointer wide.
++const _: () = assert!(size_of::<Error>() == size_of::<usize>());
++
+ /// An enum which represents errors encountered during parsing an expression
+ #[derive(Debug)]
+-pub enum Error {
++enum ErrorKind {
+     /// When it expected a certain kind of token, but got another as part of something
+     Expected {
+         /// The token(s) that were expected.
+@@ -113,8 +126,12 @@ pub enum Error {
+     },
+ }
+
++// Every constructor below is cold and out of line: they only run on a failure
++// path, so they must not add code to the parser's hot return paths.
+ impl Error {
+     /// Creates an `Expected` parsing error.
++    #[cold]
++    #[inline(never)]
+     pub(crate) fn expected<E, F>(expected: E, found: F, span: Span, context: &'static str) -> Self
+     where
+         E: Into<Box<[String]>>,
+@@ -123,75 +140,94 @@ impl Error {
+         let expected = expected.into();
+         debug_assert_ne!(expected.len(), 0);
+
+-        Self::Expected {
++        Self(Box::new(ErrorKind::Expected {
+             expected,
+             found: found.into(),
+             span,
+             context,
+-        }
++        }))
+     }
+
+     /// Creates an `Unexpected` parsing error.
++    #[cold]
++    #[inline(never)]
+     pub(crate) fn unexpected<F, C>(found: F, span: Span, message: C) -> Self
+     where
+         F: Into<Box<str>>,
+         C: Into<Box<str>>,
+     {
+-        Self::Unexpected {
++        Self(Box::new(ErrorKind::Unexpected {
+             found: found.into(),
+             span,
+             message: message.into(),
+-        }
++        }))
++    }
++
++    /// Creates an `AbruptEnd` parsing error.
++    #[cold]
++    #[inline(never)]
++    pub(crate) fn abrupt_end() -> Self {
++        Self(Box::new(ErrorKind::AbruptEnd))
+     }
+
+     /// Creates a `ScopeAnalysis` parsing error.
++    #[cold]
++    #[inline(never)]
+     pub(crate) fn scope_analysis(err: &'static str) -> Self {
+-        Self::ScopeAnalysis { err }
++        Self(Box::new(ErrorKind::ScopeAnalysis { err }))
+     }
+
+     /// Creates a "general" parsing error.
++    #[cold]
++    #[inline(never)]
+     pub(crate) fn general<S, P>(message: S, position: P) -> Self
+     where
+         S: Into<Box<str>>,
+         P: Into<Position>,
+     {
+-        Self::General {
++        Self(Box::new(ErrorKind::General {
+             message: message.into(),
+             position: position.into(),
+-        }
++        }))
+     }
+
+     /// Creates a "general" parsing error with the specific error message for a misplaced function declaration.
++    #[cold]
++    #[inline(never)]
+     pub(crate) fn misplaced_function_declaration(position: Position, strict: bool) -> Self {
+-        Self::General {
++        Self(Box::new(ErrorKind::General {
+             message: format!(
+                 "{}functions can only be declared at the top level or inside a block.",
+                 if strict { "in strict mode code, " } else { "" }
+             )
+             .into(),
+             position,
+-        }
++        }))
+     }
+
+     /// Creates a "general" parsing error with the specific error message for a wrong function declaration with label.
++    #[cold]
++    #[inline(never)]
+     pub(crate) fn wrong_labelled_function_declaration(position: Position) -> Self {
+-        Self::General {
++        Self(Box::new(ErrorKind::General {
+             message: "labelled functions can only be declared at the top level or inside a block"
+                 .into(),
+             position,
+-        }
++        }))
+     }
+
+     /// Creates a parsing error from a lexing error.
+-    pub(crate) const fn lex(e: LexError) -> Self {
+-        Self::Lex { err: e }
++    #[cold]
++    #[inline(never)]
++    pub(crate) fn lex(e: LexError) -> Self {
++        Self(Box::new(ErrorKind::Lex { err: e }))
+     }
+ }
+
+ impl fmt::Display for Error {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        match self {
+-            Self::Expected {
++        match &*self.0 {
++            ErrorKind::Expected {
+                 expected,
+                 found,
+                 span,
+@@ -230,7 +266,7 @@ impl fmt::Display for Error {
+                     )
+                 }
+             }
+-            Self::Unexpected {
++            ErrorKind::Unexpected {
+                 found,
+                 span,
+                 message,
+@@ -240,15 +276,15 @@ impl fmt::Display for Error {
+                 span.start().line_number(),
+                 span.start().column_number()
+             ),
+-            Self::AbruptEnd => f.write_str("abrupt end"),
+-            Self::General { message, position } => write!(
++            ErrorKind::AbruptEnd => f.write_str("abrupt end"),
++            ErrorKind::General { message, position } => write!(
+                 f,
+                 "{message} at line {}, col {}",
+                 position.line_number(),
+                 position.column_number()
+             ),
+-            Self::Lex { err } => err.fmt(f),
+-            Self::ScopeAnalysis { err } => write!(f, "invalid scope analysis: {err}"),
++            ErrorKind::Lex { err } => err.fmt(f),
++            ErrorKind::ScopeAnalysis { err } => write!(f, "invalid scope analysis: {err}"),
+         }
+     }
+ }
+diff --git a/src/error/tests.rs b/src/error/tests.rs
+index 9359606..79ac5bc 100644
+--- a/src/error/tests.rs
++++ b/src/error/tests.rs
+@@ -16,12 +16,12 @@ fn context() {
+     assert_eq!(result.context(), Some("after"));
+
+     let error = result.unwrap_err();
+-    if let Error::Expected {
++    if let ErrorKind::Expected {
+         expected,
+         found,
+         span,
+         context,
+-    } = error
++    } = *error.0
+     {
+         assert_eq!(expected.as_ref(), &["testing".to_owned()]);
+         assert_eq!(found, "nottesting".into());
+@@ -31,29 +31,43 @@ fn context() {
+         unreachable!();
+     }
+
+-    let err = Error::AbruptEnd;
++    let err = Error::abrupt_end();
+     assert!(err.context().is_none());
+     let err = err.set_context("ignored");
+     assert!(err.context().is_none());
+ }
+
++/// The error payload is boxed, so a `ParseResult<T>` carries one pointer and
++/// every recursive `parse()` frame has a one-word error slot.
++#[test]
++fn error_is_one_pointer() {
++    assert_eq!(size_of::<Error>(), size_of::<usize>());
++    if cfg!(target_pointer_width = "32") {
++        assert!(size_of::<Error>() <= 8);
++    } else {
++        assert!(size_of::<Error>() <= 16);
++    }
++    // The unboxed payload is what the box keeps out of the return slot.
++    assert!(size_of::<ErrorKind>() > size_of::<Error>());
++}
++
+ #[test]
+ fn from_lex_error() {
+     let lex_err = LexError::syntax("testing", Position::new(1, 1));
+     let parse_err: Error = lex_err.into();
+
+-    assert!(matches!(parse_err, Error::Lex { .. }));
++    assert!(matches!(*parse_err.0, ErrorKind::Lex { .. }));
+
+     let lex_err = LexError::syntax("testing", Position::new(1, 1));
+     let parse_err = Error::lex(lex_err);
+
+-    assert!(matches!(parse_err, Error::Lex { .. }));
++    assert!(matches!(*parse_err.0, ErrorKind::Lex { .. }));
+ }
+
+ #[test]
+ fn misplaced_function_declaration() {
+     let err = Error::misplaced_function_declaration(Position::new(1, 1), false);
+-    if let Error::General { message, position } = err {
++    if let ErrorKind::General { message, position } = *err.0 {
+         assert_eq!(
+             message.as_ref(),
+             "functions can only be declared at the top level or inside a block."
+@@ -64,7 +78,7 @@ fn misplaced_function_declaration() {
+     }
+
+     let err = Error::misplaced_function_declaration(Position::new(1, 1), true);
+-    if let Error::General { message, position } = err {
++    if let ErrorKind::General { message, position } = *err.0 {
+         assert_eq!(
+             message.as_ref(),
+             "in strict mode code, functions can only be declared at the top level or inside a block."
+@@ -78,7 +92,7 @@ fn misplaced_function_declaration() {
+ #[test]
+ fn wrong_labelled_function_declaration() {
+     let err = Error::wrong_labelled_function_declaration(Position::new(1, 1));
+-    if let Error::General { message, position } = err {
++    if let ErrorKind::General { message, position } = *err.0 {
+         assert_eq!(
+             message.as_ref(),
+             "labelled functions can only be declared at the top level or inside a block"
+@@ -156,9 +170,12 @@ fn display() {
+         "this is a general error message at line 1, col 1"
+     );
+
+-    let err = Error::AbruptEnd;
++    let err = Error::abrupt_end();
+     assert_eq!(err.to_string(), "abrupt end");
+
++    let err = Error::scope_analysis("testing");
++    assert_eq!(err.to_string(), "invalid scope analysis: testing");
++
+     let lex_err = LexError::syntax("testing", Position::new(1, 1));
+     let err = Error::lex(lex_err);
+
+diff --git a/src/lib.rs b/src/lib.rs
+index 2ff2f75..b231787 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -26,6 +26,17 @@
+ )]
+
+ pub mod error;
++#[cfg(ks_boa_counts)]
++boa_ast::ks_counters!(
++    lex_calls,
++    ascii_punctuators,
++    ring_fills,
++    peeks,
++    repeated_peeks,
++    slow_peeks,
++    assignment_expressions,
++);
++
+ pub mod lexer;
+ pub mod parser;
+ pub mod source;
+diff --git a/src/parser/cursor/buffered_lexer/mod.rs b/src/parser/cursor/buffered_lexer/mod.rs
+index 67ba7ae..be9dea9 100644
+--- a/src/parser/cursor/buffered_lexer/mod.rs
++++ b/src/parser/cursor/buffered_lexer/mod.rs
+@@ -4,8 +4,9 @@ use crate::{
+     parser::ParseResult,
+     source::{ReadChar, UTF8Input},
+ };
+-use boa_ast::{LinearPosition, PositionGroup};
++use boa_ast::{LinearPosition, PositionGroup, Punctuator};
+ use boa_interner::Interner;
++use core::mem::ManuallyDrop;
+
+ #[cfg(test)]
+ mod tests;
+@@ -15,21 +16,71 @@ const MAX_PEEK_SKIP: usize = 3;
+
+ /// The fixed size of the buffer used for storing values that are peeked ahead.
+ ///
+-/// The size is calculated for a worst case scenario, where we want to peek `MAX_PEEK_SKIP` tokens
+-/// skipping line terminators, and the stream ends just after:
++/// The worst case is a stream that ends just after `MAX_PEEK_SKIP` tokens separated by line
++/// terminators, since only one contiguous terminator is stored:
+ /// ```text
+ /// [\n, B, \n, C, \n, D, \n, E, \n, F, None]
+ ///   0  0   1  1   2  2   3  3   4  4  5
+ /// ```
+-const PEEK_BUF_SIZE: usize = (MAX_PEEK_SKIP + 1) * 2 + 1;
++/// which needs `(MAX_PEEK_SKIP + 1) * 2 + 1` slots. The buffer is rounded up to the next power of
++/// two so that wrapping an index is a mask instead of a division.
++const PEEK_BUF_SIZE: usize = 16;
++
++/// Mask used to wrap the ring buffer indices; valid because `PEEK_BUF_SIZE` is a power of two.
++const PEEK_BUF_MASK: usize = PEEK_BUF_SIZE - 1;
++
++/// Sentinel returned by [`BufferedLexer::peek_slow`] for `None` or an error, keeping its
++/// return value a scalar so callers do not allocate an `sret` slot on the shadow stack.
++const PEEK_INDEX_NONE: usize = PEEK_BUF_SIZE;
++
++const _: () = assert!(
++    PEEK_BUF_SIZE.is_power_of_two() && PEEK_BUF_SIZE > (MAX_PEEK_SKIP + 1) * 2,
++    "the peek buffer must be a power of two that fits the worst-case peek window",
++);
+
+ #[derive(Debug)]
+ pub(super) struct BufferedLexer<R> {
+     lexer: Lexer<R>,
+-    peeked: [Option<Token>; PEEK_BUF_SIZE],
++    /// Ring slots hold a token only while it is buffered. `ManuallyDrop` keeps
++    /// the token's drop glue out of the hot `fill`/`next`/`peek` assignments;
++    /// overwrites of heap-owning slots drop explicitly through
++    /// [`Self::drop_replaced_token`], and [`Drop`] releases buffered tokens.
++    peeked: Box<[Option<ManuallyDrop<Token>>; PEEK_BUF_SIZE]>,
++    /// Ring slot of the front token, always masked to `PEEK_BUF_SIZE` when stored.
+     read_index: usize,
++    /// Ring slot one past the last buffered token, always masked like `read_index`.
++    ///
++    /// Both are masked again at every ring index: the mask is what proves the index is in
++    /// bounds to the optimizer, so dropping it adds a bounds check to every push and pop.
+     write_index: usize,
+     last_linear_pos: LinearPosition,
++    #[cfg(ks_boa_counts)]
++    last_peek: Option<(LinearPosition, usize, bool)>,
++    /// Error stored by [`Self::peek_slow`] for [`Self::peek`] to return.
++    peek_error: Option<Error>,
++    last_was_line_term: bool,
++}
++
++/// Allocates the peek buffer directly on the heap, avoiding a 768-byte stack temporary in
++/// `Cursor::new_boxed`.
++#[inline(never)]
++fn new_peek_buffer() -> Box<[Option<ManuallyDrop<Token>>; PEEK_BUF_SIZE]> {
++    let mut buf = Vec::with_capacity(PEEK_BUF_SIZE);
++    buf.resize_with(PEEK_BUF_SIZE, || None);
++    buf.into_boxed_slice()
++        .try_into()
++        .unwrap_or_else(|_| unreachable!())
++}
++
++impl<R> Drop for BufferedLexer<R> {
++    /// Releases any tokens still buffered in the ring.
++    fn drop(&mut self) {
++        for slot in self.peeked.iter_mut() {
++            if let Some(token) = slot.take() {
++                drop(ManuallyDrop::into_inner(token));
++            }
++        }
++    }
+ }
+
+ impl<R> From<Lexer<R>> for BufferedLexer<R>
+@@ -39,20 +90,14 @@ where
+     fn from(lexer: Lexer<R>) -> Self {
+         Self {
+             lexer,
+-            peeked: [
+-                None::<Token>,
+-                None::<Token>,
+-                None::<Token>,
+-                None::<Token>,
+-                None::<Token>,
+-                None::<Token>,
+-                None::<Token>,
+-                None::<Token>,
+-                None::<Token>,
+-            ],
++            peeked: new_peek_buffer(),
+             read_index: 0,
+             write_index: 0,
+             last_linear_pos: LinearPosition::default(),
++            #[cfg(ks_boa_counts)]
++            last_peek: None,
++            peek_error: None,
++            last_was_line_term: false,
+         }
+     }
+ }
+@@ -81,6 +126,35 @@ where
+         self.lexer.set_goal(elm);
+     }
+
++    /// Returns whether the lexer has emitted any `PrivateIdentifier` token.
++    #[inline]
++    pub(super) const fn saw_private_identifier(&self) -> bool {
++        self.lexer.saw_private_identifier()
++    }
++
++    /// Returns whether the lexer has emitted a `super` keyword token.
++    #[inline]
++    pub(super) const fn saw_super(&self) -> bool {
++        self.lexer.saw_super()
++    }
++
++    /// Returns whether the lexer has emitted a `yield` keyword token.
++    #[inline]
++    pub(super) const fn saw_yield(&self) -> bool {
++        self.lexer.saw_yield()
++    }
++
++    /// Returns whether the lexer has emitted an `await` keyword token.
++    #[inline]
++    pub(super) const fn saw_await(&self) -> bool {
++        self.lexer.saw_await()
++    }
++
++    /// Consumes a leading `#!` hashbang comment and sets the RegExp goal.
++    pub(super) fn skip_hashbang(&mut self, interner: &mut Interner) -> ParseResult<()> {
++        self.lexer.skip_hashbang(interner).map_err(Error::from)
++    }
++
+     /// Lexes the next tokens as a regex assuming that the starting '/' has already been consumed.
+     /// If `init_with_eq` is `true`, then assuming that the starting '/=' has already been consumed.
+     pub(super) fn lex_regex(
+@@ -90,9 +164,13 @@ where
+         init_with_eq: bool,
+     ) -> ParseResult<Token> {
+         self.set_goal(InputElement::RegExp);
+-        self.lexer
++        let token = self
++            .lexer
+             .lex_slash_token(start, interner, init_with_eq)
+-            .map_err(Into::into)
++            .map_err(Error::from)?;
++        // A regex or division token is never a line terminator.
++        self.last_was_line_term = false;
++        Ok(token)
+     }
+
+     /// Lexes the next tokens as template middle or template tail assuming that the starting
+@@ -102,9 +180,13 @@ where
+         start: PositionGroup,
+         interner: &mut Interner,
+     ) -> ParseResult<Token> {
+-        self.lexer
++        let token = self
++            .lexer
+             .lex_template(start, interner)
+-            .map_err(Error::from)
++            .map_err(Error::from)?;
++        // A template token is never a line terminator.
++        self.last_was_line_term = false;
++        Ok(token)
+     }
+
+     pub(super) const fn strict(&self) -> bool {
+@@ -123,54 +205,256 @@ where
+         self.lexer.set_module(module);
+     }
+
+-    /// Fills the peeking buffer with the next token.
++    /// Lexes the next token from the underlying lexer into `out`.
+     ///
+-    /// It will not fill two line terminators one after the other.
+-    fn fill(&mut self, interner: &mut Interner) -> ParseResult<()> {
+-        debug_assert!(
+-            self.write_index < PEEK_BUF_SIZE,
+-            "write index went out of bounds"
+-        );
++    /// It will not return two line terminators one after the other.
++    #[inline(never)]
++    fn lex_one_fields(
++        lexer: &mut Lexer<R>,
++        last_was_line_term: &mut bool,
++        interner: &mut Interner,
++        out: &mut Option<ManuallyDrop<Token>>,
++    ) -> ParseResult<()> {
++        if *last_was_line_term {
++            Self::lex_one_after_line_term(lexer, interner, out)?;
++            // The helper only leaves a token that is not a line terminator.
++            *last_was_line_term = false;
++            return Ok(());
++        }
+
+-        let previous_index = self.write_index.checked_sub(1).unwrap_or(PEEK_BUF_SIZE - 1);
++        // The common path: skip comments without the `Lexer::next` call frame.
++        loop {
++            if let Err(err) = lexer.next_no_skip(interner, out) {
++                return Err(Self::lex_error_to_parse(err));
++            }
++            let Some(token) = out.as_deref() else {
++                return Ok(());
++            };
++            // Keep these as separate `matches!` tests: each single-variant test compares the
++            // raw discriminant directly, while a multi-arm `match` makes LLVM decode the niche
++            // encoding through a jump table.
++            if matches!(token.kind(), TokenKind::Comment) {
++                *out = None;
++                continue;
++            }
++            if matches!(token.kind(), TokenKind::EOF) {
++                *out = None;
++                return Ok(());
++            }
++            *last_was_line_term = matches!(token.kind(), TokenKind::LineTerminator);
++            return Ok(());
++        }
++    }
+
+-        if let Some(ref token) = self.peeked[previous_index]
+-            && token.kind() == &TokenKind::LineTerminator
+-        {
+-            // We don't want to have multiple contiguous line terminators in the buffer, since
+-            // they have no meaning.
+-            let next = loop {
+-                self.lexer.skip_html_close(interner)?;
+-                let next = self.lexer.next_no_skip(interner)?;
+-                if let Some(ref token) = next {
+-                    match token.kind() {
+-                        TokenKind::LineTerminator => { /* skip */ }
+-                        TokenKind::Comment => self.lexer.skip_html_close(interner)?,
+-                        _ => break next,
+-                    }
+-                } else {
+-                    break None;
+-                }
++    /// Skips contiguous line terminators and comments after one line
++    /// terminator was returned. Out of line: this path runs once per line, not
++    /// once per token.
++    #[cold]
++    #[inline(never)]
++    fn lex_one_after_line_term(
++        lexer: &mut Lexer<R>,
++        interner: &mut Interner,
++        out: &mut Option<ManuallyDrop<Token>>,
++    ) -> ParseResult<()> {
++        // We don't want to have multiple contiguous line terminators, since they have no
++        // meaning. `next_no_skip` returns comments, so skip those here too.
++        loop {
++            lexer.skip_html_close(interner)?;
++            lexer
++                .next_no_skip(interner, out)
++                .map_err(Self::lex_error_to_parse)?;
++            let Some(next) = out.as_deref() else {
++                break Ok(());
+             };
++            if matches!(next.kind(), TokenKind::EOF) {
++                *out = None;
++                break Ok(());
++            }
++            if matches!(next.kind(), TokenKind::LineTerminator) {
++                *out = None;
++                continue;
++            }
++            if matches!(next.kind(), TokenKind::Comment) {
++                *out = None;
++                lexer.skip_html_close(interner)?;
++                continue;
++            }
++            break Ok(());
++        }
++    }
+
+-            self.peeked[self.write_index] = next;
+-        } else {
+-            self.peeked[self.write_index] = self.lexer.next(interner)?;
++    /// Stores `token` at the write index and advances it.
++    #[inline]
++    fn push(&mut self, token: Option<Token>) {
++        let write_index = self.write_index & PEEK_BUF_MASK;
++        self.peeked[write_index] = token.map(ManuallyDrop::new);
++        self.write_index = (write_index + 1) & PEEK_BUF_MASK;
++        debug_assert_ne!(
++            self.read_index, self.write_index,
++            "we reached the read index with the write index"
++        );
++    }
++
++    /// Drops the token a ring slot held before it was overwritten. Out of line so the
++    /// `TokenKind` drop glue does not land in the hot fill/next paths.
++    #[cold]
++    #[inline(never)]
++    fn drop_replaced_token(token: Token) {
++        drop(token);
++    }
++
++    /// Clears and drops a ring slot in place, keeping the token temporary out of callers.
++    #[cold]
++    #[inline(never)]
++    fn drop_slot_in_place(slot: &mut Option<ManuallyDrop<Token>>) {
++        if let Some(token) = slot.take() {
++            drop(ManuallyDrop::into_inner(token));
++        }
++    }
++
++    /// Converts a boxed lexer error into a parser error on a cold path.
++    #[cold]
++    #[inline(never)]
++    fn lex_error_to_parse(err: Box<crate::lexer::Error>) -> Error {
++        Error::from(*err)
++    }
++
++    /// Fills the peeking buffer with the next token.
++    ///
++    /// Outlined out of [`Self::peek`] and [`Self::next`] to keep their inlined fast paths small at
++    /// the parser's many lookahead call sites. The token is written straight into the ring slot,
++    /// and the line-terminator and error paths are outlined so the hot body stays small. The
++    /// line-terminator result is read back from [`Self::last_was_line_term`], keeping the return
++    /// value a scalar instead of an `sret` aggregate.
++    #[inline(never)]
++    fn fill(&mut self, interner: &mut Interner) -> ParseResult<()> {
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::ring_fills(1);
++        if self.last_was_line_term {
++            return self.fill_after_line_term(interner);
++        }
++
++        let write_index = self.write_index & PEEK_BUF_MASK;
++        let slot = &mut self.peeked[write_index];
++        debug_assert!(slot.is_none(), "the write slot must be empty");
++        if let Err(err) = self.lexer.next_no_skip(interner, slot) {
++            return Err(Self::lex_error_to_parse(err));
++        }
++        // Keep these as separate `matches!` tests: a multi-arm `match` decodes
++        // the niche encoding through a jump table.
++        let special = slot.as_deref().is_some_and(|token| {
++            matches!(token.kind(), TokenKind::Comment)
++                || matches!(token.kind(), TokenKind::EOF)
++                || matches!(token.kind(), TokenKind::LineTerminator)
++        });
++        if special {
++            return self.fill_special(write_index, interner);
+         }
+
+-        self.write_index = (self.write_index + 1) % PEEK_BUF_SIZE;
++        self.write_index = (write_index + 1) & PEEK_BUF_MASK;
+         debug_assert_ne!(
+             self.read_index, self.write_index,
+             "we reached the read index with the write index"
+         );
+-        debug_assert!(
+-            self.read_index < PEEK_BUF_SIZE,
+-            "read index went out of bounds"
++        Ok(())
++    }
++
++    /// Finishes [`Self::fill`] for a comment, `EOF` marker or line terminator.
++    #[cold]
++    #[inline(never)]
++    fn fill_special(
++        &mut self,
++        write_index: usize,
++        interner: &mut Interner,
++    ) -> ParseResult<()> {
++        loop {
++            let is_comment = self.peeked[write_index]
++                .as_ref()
++                .is_some_and(|token| matches!(token.kind(), TokenKind::Comment));
++            if is_comment {
++                if let Err(err) = self
++                    .lexer
++                    .next_no_skip(interner, &mut self.peeked[write_index])
++                {
++                    return Err(Self::lex_error_to_parse(err));
++                }
++                continue;
++            }
++            let is_eof = self.peeked[write_index]
++                .as_ref()
++                .is_some_and(|token| matches!(token.kind(), TokenKind::EOF));
++            if is_eof {
++                self.peeked[write_index] = None;
++                break;
++            }
++            let is_line_term = self.peeked[write_index]
++                .as_ref()
++                .is_some_and(|token| matches!(token.kind(), TokenKind::LineTerminator));
++            if is_line_term {
++                self.last_was_line_term = true;
++            }
++            break;
++        }
++
++        self.write_index = (write_index + 1) & PEEK_BUF_MASK;
++        debug_assert_ne!(
++            self.read_index, self.write_index,
++            "we reached the read index with the write index"
+         );
++        Ok(())
++    }
+
++    /// Fills the peeking buffer after a line terminator, collapsing contiguous
++    /// terminators and comments. Out of line: this runs once per line.
++    #[cold]
++    #[inline(never)]
++    fn fill_after_line_term(&mut self, interner: &mut Interner) -> ParseResult<()> {
++        let write_index = self.write_index & PEEK_BUF_MASK;
++        let mut slot = None;
++        Self::lex_one_after_line_term(&mut self.lexer, interner, &mut slot)?;
++        self.last_was_line_term = false;
++        let old = core::mem::replace(&mut self.peeked[write_index], slot);
++        if let Some(old) = old {
++            Self::drop_replaced_token(ManuallyDrop::into_inner(old));
++        }
++        self.write_index = (write_index + 1) & PEEK_BUF_MASK;
++        debug_assert_ne!(
++            self.read_index, self.write_index,
++            "we reached the read index with the write index"
++        );
+         Ok(())
+     }
+
++    /// Buffers the end-of-stream marker once so later reads stay `None` without re-lexing.
++    #[cold]
++    #[inline(never)]
++    fn buffer_eof(&mut self) {
++        self.push(None);
++    }
++
++    /// Number of tokens buffered between the read and write indices.
++    ///
++    /// `fill` asserts that the two indices differ after every push, so the buffer is never full and
++    /// a zero count means empty.
++    #[inline]
++    const fn buffered_len(&self) -> usize {
++        self.write_index.wrapping_sub(self.read_index) & PEEK_BUF_MASK
++    }
++
++    /// Removes and returns the token at the read index, advancing the cursor past it.
++    #[inline]
++    fn take_front(&mut self) -> Option<Token> {
++        let read_index = self.read_index & PEEK_BUF_MASK;
++        let token = self.peeked[read_index].take().map(ManuallyDrop::into_inner);
++        self.read_index = (read_index + 1) & PEEK_BUF_MASK;
++
++        if let Some(token) = &token {
++            self.last_linear_pos = token.linear_span().end();
++        }
++
++        token
++    }
++
+     /// Moves the cursor to the next token and returns the token.
+     ///
+     /// If `skip_line_terminators` is true then line terminators will be discarded.
+@@ -178,36 +462,116 @@ where
+     /// This follows iterator semantics in that a `peek(0, false)` followed by a `next(false)` will
+     /// return the same value. Note that because a `peek(n, false)` may return a line terminator a
+     /// subsequent `next(true)` may not return the same value.
++    #[inline]
+     pub(super) fn next(
+         &mut self,
+         skip_line_terminators: bool,
+         interner: &mut Interner,
+     ) -> ParseResult<Option<Token>> {
++        // Fast path: with an empty buffer, lex straight into the empty ring slot.
+         if self.read_index == self.write_index {
+-            self.fill(interner)?;
++            let write_index = self.write_index & PEEK_BUF_MASK;
++            let slot = &mut self.peeked[write_index];
++            Self::lex_one_fields(
++                &mut self.lexer,
++                &mut self.last_was_line_term,
++                interner,
++                slot,
++            )?;
++            if skip_line_terminators && Self::is_line_term(slot) {
++                *slot = None;
++                Self::lex_one_fields(
++                    &mut self.lexer,
++                    &mut self.last_was_line_term,
++                    interner,
++                    slot,
++                )?;
++            }
++            if slot.is_some() {
++                let token = self.peeked[write_index]
++                    .take()
++                    .map(ManuallyDrop::into_inner);
++                let next_index = (write_index + 1) & PEEK_BUF_MASK;
++                self.write_index = next_index;
++                self.read_index = next_index;
++                if let Some(token) = token {
++                    self.last_linear_pos = token.linear_span().end();
++                    return Ok(Some(token));
++                }
++            }
++            self.buffer_eof();
++            return Ok(None);
+         }
+
+-        if let Some(ref token) = self.peeked[self.read_index] {
+-            if skip_line_terminators && token.kind() == &TokenKind::LineTerminator {
+-                // We only store 1 contiguous line terminator, so if the one at `self.read_index`
+-                // was a line terminator, we know that the next won't be one.
+-                self.read_index = (self.read_index + 1) % PEEK_BUF_SIZE;
+-                if self.read_index == self.write_index {
+-                    self.fill(interner)?;
+-                }
++        let read_index = self.read_index & PEEK_BUF_MASK;
++        let Some(token) = self.peeked[read_index].as_deref() else {
++            // We do not update the read index, since we should always return `None` from now on.
++            return Ok(None);
++        };
++
++        if skip_line_terminators && matches!(token.kind(), TokenKind::LineTerminator) {
++            // We only store 1 contiguous line terminator, so if the one at `read_index` was a line
++            // terminator, we know that the next won't be one.
++            Self::drop_slot_in_place(&mut self.peeked[read_index]);
++            let next_index = (read_index + 1) & PEEK_BUF_MASK;
++            self.read_index = next_index;
++            if next_index == self.write_index {
++                self.fill(interner)?;
+             }
+-            let tok = self.peeked[self.read_index].take();
+-            self.read_index = (self.read_index + 1) % PEEK_BUF_SIZE;
++        }
+
+-            if let Some(tok) = &tok {
+-                self.last_linear_pos = tok.linear_span().end();
++        Ok(self.take_front())
++    }
++
++    /// Advances past the front buffered token without copying it out of the buffer.
++    ///
++    /// # Panics
++    ///
++    /// Panics if there is no further token in the cursor.
++    #[inline]
++    #[track_caller]
++    pub(super) fn advance(&mut self, interner: &mut Interner) {
++        if self.read_index != self.write_index {
++            let read_index = self.read_index & PEEK_BUF_MASK;
++            if let Some(token) = self.peeked[read_index].as_deref()
++                && !matches!(token.kind(), TokenKind::LineTerminator)
++            {
++                let end = token.linear_span().end();
++                Self::drop_slot_in_place(&mut self.peeked[read_index]);
++                self.read_index = (read_index + 1) & PEEK_BUF_MASK;
++                self.last_linear_pos = end;
++                return;
+             }
++        }
++        drop(
++            self.next(true, interner)
++                .expect("tried to advance cursor, but the buffer was empty"),
++        );
++    }
+
+-            Ok(tok)
+-        } else {
+-            // We do not update the read index, since we should always return `None` from now on.
+-            Ok(None)
++    /// Advances past a buffered line terminator without copying the token out.
++    #[inline]
++    pub(super) fn advance_line_terminator(&mut self, interner: &mut Interner) {
++        if self.read_index != self.write_index {
++            let read_index = self.read_index & PEEK_BUF_MASK;
++            if let Some(token) = self.peeked[read_index].as_deref()
++                && matches!(token.kind(), TokenKind::LineTerminator)
++            {
++                let end = token.linear_span().end();
++                Self::drop_slot_in_place(&mut self.peeked[read_index]);
++                self.read_index = (read_index + 1) & PEEK_BUF_MASK;
++                self.last_linear_pos = end;
++                return;
++            }
+         }
++        drop(self.next(false, interner));
++    }
++
++    /// Whether a buffered slot holds a line terminator.
++    #[inline]
++    fn is_line_term(slot: &Option<ManuallyDrop<Token>>) -> bool {
++        slot.as_deref()
++            .is_some_and(|token| matches!(token.kind(), TokenKind::LineTerminator))
+     }
+
+     /// Peeks the `n`th token after the next token.
+@@ -227,44 +591,197 @@ where
+     ///  - `peek(1, false) == \n`
+     ///  - `peek(2, true) == None` (End of stream)
+     ///  - `peek(2, false) == B`
++    /// Panics for an out-of-range `peek` skip count without keeping the panic formatting in the
++    /// hot `peek` body.
++    #[cold]
++    #[inline(never)]
++    fn peek_skip_out_of_range() -> ! {
++        panic!("you cannot skip more than {MAX_PEEK_SKIP} elements");
++    }
++
++    #[inline]
+     pub(super) fn peek(
+         &mut self,
+         skip_n: usize,
+         skip_line_terminators: bool,
+         interner: &mut Interner,
+     ) -> ParseResult<Option<&Token>> {
+-        assert!(
+-            skip_n <= MAX_PEEK_SKIP,
+-            "you cannot skip more than {MAX_PEEK_SKIP} elements",
+-        );
++        if skip_n > MAX_PEEK_SKIP {
++            Self::peek_skip_out_of_range();
++        }
++
++        let read_index = self.read_index & PEEK_BUF_MASK;
++        let buffered = self.buffered_len();
++
++        #[cfg(ks_boa_counts)]
++        {
++            crate::ks_counts::peeks(1);
++            let query = (self.last_linear_pos, skip_n, skip_line_terminators);
++            if self.last_peek.replace(query) == Some(query) {
++                crate::ks_counts::repeated_peeks(1);
++            }
++        }
+
+-        let mut read_index = self.read_index;
++        // Without line terminator skipping the slot itself is the answer, including `None` for the
++        // end of the stream.
++        if !skip_line_terminators {
++            if skip_n == 0 && buffered == 0 {
++                self.fill(interner)?;
++                return Ok(self.peeked[read_index].as_deref());
++            }
++            if skip_n < buffered {
++                return Ok(self.peeked[(read_index + skip_n) & PEEK_BUF_MASK].as_deref());
++            }
++            if skip_n == buffered {
++                self.fill(interner)?;
++                return Ok(self.peeked[(read_index + skip_n) & PEEK_BUF_MASK].as_deref());
++            }
++        } else if skip_n == 0 {
++            if buffered == 0 {
++                self.fill(interner)?;
++                if !self.last_was_line_term {
++                    return Ok(self.peeked[read_index].as_deref());
++                }
++                // The slot just filled holds the line terminator; fill the next
++                // slot past it without consuming it, as `peek_slow` would.
++                return self.peek_after_line_term(read_index, interner);
++            } else if Self::is_line_term(&self.peeked[read_index]) {
++                // `fill` never stores two line terminators in a row, so the next slot is the
++                // answer when it is buffered.
++                if buffered > 1 {
++                    return Ok(self.peeked[(read_index + 1) & PEEK_BUF_MASK].as_deref());
++                }
++            } else {
++                return Ok(self.peeked[read_index].as_deref());
++            }
++        } else if skip_n == 1 && buffered > 1 {
++            let next_index = (read_index + 1) & PEEK_BUF_MASK;
++            if !Self::is_line_term(&self.peeked[read_index])
++                && !Self::is_line_term(&self.peeked[next_index])
++            {
++                return Ok(self.peeked[next_index].as_deref());
++            }
++        } else if skip_n == 1
++            && buffered == 1
++            && !Self::is_line_term(&self.peeked[read_index])
++        {
++            self.fill(interner)?;
++            if !self.last_was_line_term {
++                let next_index = (read_index + 1) & PEEK_BUF_MASK;
++                return Ok(self.peeked[next_index].as_deref());
++            }
++        }
++
++        self.peek_slow_result(skip_n, skip_line_terminators, interner)
++    }
++
++    /// Fills the slot after a line terminator [`Self::fill`] just lexed, keeping
++    /// the terminator at `read_index` so `peek` stays non-consuming.
++    #[inline(never)]
++    fn peek_after_line_term(
++        &mut self,
++        read_index: usize,
++        interner: &mut Interner,
++    ) -> ParseResult<Option<&Token>> {
++        let next_index = (read_index + 1) & PEEK_BUF_MASK;
++        self.fill(interner)?;
++        Ok(self.peeked[next_index].as_deref())
++    }
++
++    /// Turns the scalar result of [`Self::peek_slow`] back into a token reference or error.
++    #[cold]
++    #[inline(never)]
++    fn peek_slow_result(
++        &mut self,
++        skip_n: usize,
++        skip_line_terminators: bool,
++        interner: &mut Interner,
++    ) -> ParseResult<Option<&Token>> {
++        let index = self.peek_slow(skip_n, skip_line_terminators, interner);
++        if let Some(err) = self.peek_error.take() {
++            return Err(err);
++        }
++        if index == PEEK_INDEX_NONE {
++            return Ok(None);
++        }
++        Ok(self.peeked[index].as_deref())
++    }
++
++    /// Outlined refill and skip loop of [`Self::peek`].
++    ///
++    /// Returns the ring index of the token, or [`PEEK_INDEX_NONE`] for `None` or an error stored
++    /// in [`Self::peek_error`], so callers need no `sret` slot for the result.
++    #[cold]
++    #[inline(never)]
++    fn peek_slow(
++        &mut self,
++        skip_n: usize,
++        skip_line_terminators: bool,
++        interner: &mut Interner,
++    ) -> usize {
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::slow_peeks(1);
++        let mut read_index = self.read_index & PEEK_BUF_MASK;
+         let mut count = 0;
+-        let res_token = loop {
++        loop {
+             if read_index == self.write_index {
+-                self.fill(interner)?;
++                if let Err(err) = self.fill(interner) {
++                    self.peek_error = Some(err);
++                    return PEEK_INDEX_NONE;
++                }
+             }
+
+-            if let Some(ref token) = self.peeked[read_index] {
+-                if skip_line_terminators && token.kind() == &TokenKind::LineTerminator {
+-                    read_index = (read_index + 1) % PEEK_BUF_SIZE;
+-                    // We only store 1 contiguous line terminator, so if the one at `self.read_index`
+-                    // was a line terminator, we know that the next won't be one.
+-                    if read_index == self.write_index {
+-                        self.fill(interner)?;
++            let Some(token) = self.peeked[read_index].as_deref() else {
++                return PEEK_INDEX_NONE;
++            };
++            let is_line_term =
++                skip_line_terminators && matches!(token.kind(), TokenKind::LineTerminator);
++
++            if is_line_term {
++                read_index = (read_index + 1) & PEEK_BUF_MASK;
++                // We only store 1 contiguous line terminator, so if the one at `read_index` was a
++                // line terminator, we know that the next won't be one.
++                if read_index == self.write_index {
++                    if let Err(err) = self.fill(interner) {
++                        self.peek_error = Some(err);
++                        return PEEK_INDEX_NONE;
+                     }
+                 }
+-                if count == skip_n {
+-                    break self.peeked[read_index].as_ref();
+-                }
+-            } else {
+-                break None;
+             }
+-            read_index = (read_index + 1) % PEEK_BUF_SIZE;
++
++            if count == skip_n {
++                return read_index;
++            }
++
++            read_index = (read_index + 1) & PEEK_BUF_MASK;
+             count += 1;
+-        };
++        }
++    }
+
+-        Ok(res_token)
++    /// Returns `true` if the token `peek(0, true)` returns is an identifier with `=>` immediately
++    /// after it and no line terminator between the two: the shape of a single-parameter arrow
++    /// head. A line terminator before the identifier is skipped, one after it is not. The caller
++    /// must have peeked an identifier at `0`.
++    #[inline]
++    pub(super) fn peek_ident_arrow(&mut self, interner: &mut Interner) -> ParseResult<bool> {
++        let mut read_index = self.read_index & PEEK_BUF_MASK;
++
++        // `fill` never stores two line terminators in a row, so one step covers the skip.
++        if let Some(token) = self.peeked[read_index].as_deref()
++            && matches!(token.kind(), TokenKind::LineTerminator)
++        {
++            read_index = (read_index + 1) & PEEK_BUF_MASK;
++        }
++
++        // Step over the identifier itself; only the token after it has to be there.
++        read_index = (read_index + 1) & PEEK_BUF_MASK;
++        if read_index == self.write_index {
++            self.fill(interner)?;
++        }
++
++        Ok(self.peeked[read_index]
++            .as_deref()
++            .is_some_and(|token| token.kind() == &TokenKind::Punctuator(Punctuator::Arrow)))
+     }
+
+     /// Gets current linear position in the source code.
+@@ -277,3 +794,291 @@ where
+         self.lexer.take_source()
+     }
+ }
++
++/// Coverage for the `peek`/`next` fast paths; the general ring buffer behaviour is in `tests.rs`.
++#[cfg(test)]
++mod fast_paths {
++    use super::{BufferedLexer, MAX_PEEK_SKIP, PEEK_BUF_SIZE};
++    use crate::lexer::{Token, TokenKind};
++    use crate::source::UTF8Input;
++    use boa_ast::Punctuator;
++    use boa_interner::Interner;
++
++    type TestLexer = BufferedLexer<UTF8Input<&'static [u8]>>;
++
++    fn lexer(src: &'static [u8]) -> TestLexer {
++        BufferedLexer::from(src)
++    }
++
++    fn identifier(interner: &mut Interner, name: &str) -> TokenKind {
++        TokenKind::identifier(interner.get_or_intern(name))
++    }
++
++    fn kind_of(token: Option<&Token>) -> Option<TokenKind> {
++        token.map(|token| token.kind().clone())
++    }
++
++    /// The read slot can already hold a line terminator when `peek(0, true)` runs; the fast path
++    /// must not return it.
++    #[test]
++    fn peek_zero_skips_a_buffered_line_terminator() {
++        let mut cur = lexer(b"A\nB");
++        let interner = &mut Interner::default();
++
++        // Buffer `A` and the terminator after it, then consume only `A`.
++        assert_eq!(
++            kind_of(cur.peek(1, false, interner).unwrap()),
++            Some(TokenKind::LineTerminator)
++        );
++        let a = cur.next(false, interner).unwrap().expect("`A` expected");
++        assert_eq!(a.kind(), &identifier(interner, "A"));
++
++        // `peek(0, true)` must skip the terminator that is already buffered...
++        assert_eq!(
++            kind_of(cur.peek(0, true, interner).unwrap()),
++            Some(identifier(interner, "B"))
++        );
++        // ...while `peek(0, false)` still sees it.
++        assert_eq!(
++            kind_of(cur.peek(0, false, interner).unwrap()),
++            Some(TokenKind::LineTerminator)
++        );
++
++        // Neither peek consumed anything.
++        assert_eq!(
++            kind_of(cur.next(false, interner).unwrap().as_ref()),
++            Some(TokenKind::LineTerminator)
++        );
++        assert_eq!(
++            kind_of(cur.next(true, interner).unwrap().as_ref()),
++            Some(identifier(interner, "B"))
++        );
++    }
++
++    /// Repeated `peek(0, _)` calls return the same buffered token without consuming it.
++    #[test]
++    fn peek_zero_is_repeatable() {
++        let mut cur = lexer(b"A B");
++        let interner = &mut Interner::default();
++
++        let first = cur
++            .peek(0, true, interner)
++            .unwrap()
++            .expect("`A` expected")
++            .clone();
++
++        assert_eq!(
++            kind_of(cur.peek(0, true, interner).unwrap()),
++            Some(first.kind().clone())
++        );
++        assert_eq!(
++            kind_of(cur.peek(0, false, interner).unwrap()),
++            Some(first.kind().clone())
++        );
++        assert_eq!(cur.next(true, interner).unwrap(), Some(first));
++    }
++
++    /// The whole `MAX_PEEK_SKIP` window, with and without line terminator skipping.
++    #[test]
++    fn peek_window_across_line_terminators() {
++        let mut cur = lexer(b"A\nB\nC");
++        let interner = &mut Interner::default();
++
++        for (skip_n, name) in [(0_usize, "A"), (1, "B"), (2, "C")] {
++            assert_eq!(
++                kind_of(cur.peek(skip_n, true, interner).unwrap()),
++                Some(identifier(interner, name)),
++                "peek({skip_n}, true)"
++            );
++        }
++        assert_eq!(
++            kind_of(cur.peek(MAX_PEEK_SKIP, true, interner).unwrap()),
++            None,
++            "the stream ends after `C`"
++        );
++
++        // Without skipping, every other token is the single stored terminator.
++        assert_eq!(
++            kind_of(cur.peek(0, false, interner).unwrap()),
++            Some(identifier(interner, "A"))
++        );
++        assert_eq!(
++            kind_of(cur.peek(1, false, interner).unwrap()),
++            Some(TokenKind::LineTerminator)
++        );
++        assert_eq!(
++            kind_of(cur.peek(2, false, interner).unwrap()),
++            Some(identifier(interner, "B"))
++        );
++        assert_eq!(
++            kind_of(cur.peek(3, false, interner).unwrap()),
++            Some(TokenKind::LineTerminator)
++        );
++    }
++
++    /// `peek` and `next` at the end of the stream stay `None` and do not move the read index.
++    #[test]
++    fn peek_and_next_at_end_of_stream() {
++        let mut cur = lexer(b"A");
++        let interner = &mut Interner::default();
++
++        assert_eq!(
++            kind_of(cur.peek(0, true, interner).unwrap()),
++            Some(identifier(interner, "A"))
++        );
++        assert_eq!(kind_of(cur.peek(1, true, interner).unwrap()), None);
++        // The buffered `A` is still there after peeking past the end.
++        assert_eq!(
++            kind_of(cur.peek(0, true, interner).unwrap()),
++            Some(identifier(interner, "A"))
++        );
++        assert_eq!(
++            kind_of(cur.peek(0, false, interner).unwrap()),
++            Some(identifier(interner, "A"))
++        );
++        assert_eq!(kind_of(cur.peek(1, false, interner).unwrap()), None);
++
++        assert_eq!(
++            kind_of(cur.next(true, interner).unwrap().as_ref()),
++            Some(identifier(interner, "A"))
++        );
++        assert!(cur.next(true, interner).unwrap().is_none());
++        assert!(cur.next(true, interner).unwrap().is_none());
++        assert!(cur.next(false, interner).unwrap().is_none());
++        assert!(cur.peek(0, true, interner).unwrap().is_none());
++        assert!(cur.peek(0, false, interner).unwrap().is_none());
++    }
++
++    /// `next` skips a line terminator that is already buffered at the read index.
++    #[test]
++    fn next_skips_a_buffered_line_terminator() {
++        let mut cur = lexer(b"A\nB");
++        let interner = &mut Interner::default();
++
++        // Fill the buffer so that `next` meets the terminator at the read index.
++        assert_eq!(
++            kind_of(cur.peek(1, false, interner).unwrap()),
++            Some(TokenKind::LineTerminator)
++        );
++        assert_eq!(
++            kind_of(cur.next(true, interner).unwrap().as_ref()),
++            Some(identifier(interner, "A"))
++        );
++        assert_eq!(
++            kind_of(cur.next(true, interner).unwrap().as_ref()),
++            Some(identifier(interner, "B"))
++        );
++        assert!(cur.next(true, interner).unwrap().is_none());
++    }
++
++    /// `peek_ident_arrow` answers the single-parameter arrow head from one walk of the buffer.
++    #[test]
++    fn peek_ident_arrow_walks_the_buffer_once() {
++        let interner = &mut Interner::default();
++
++        let mut cur = lexer(b"x => x");
++        assert_eq!(
++            kind_of(cur.peek(0, true, interner).unwrap()),
++            Some(identifier(interner, "x"))
++        );
++        assert!(cur.peek_ident_arrow(interner).unwrap());
++        // The walk filled the buffer and consumed nothing.
++        assert_eq!(
++            kind_of(cur.peek(0, true, interner).unwrap()),
++            Some(identifier(interner, "x"))
++        );
++
++        // A line terminator before the identifier is skipped; one after it is not.
++        let mut cur = lexer(b"\nx => x");
++        assert_eq!(
++            kind_of(cur.peek(0, true, interner).unwrap()),
++            Some(identifier(interner, "x"))
++        );
++        assert!(cur.peek_ident_arrow(interner).unwrap());
++
++        let mut cur = lexer(b"x\n=> x");
++        assert_eq!(
++            kind_of(cur.peek(0, true, interner).unwrap()),
++            Some(identifier(interner, "x"))
++        );
++        assert!(!cur.peek_ident_arrow(interner).unwrap());
++
++        // Another punctuator after the identifier, and the end of the stream, are not arrows.
++        let mut cur = lexer(b"x + 1");
++        assert_eq!(
++            kind_of(cur.peek(0, true, interner).unwrap()),
++            Some(identifier(interner, "x"))
++        );
++        assert!(!cur.peek_ident_arrow(interner).unwrap());
++
++        let mut cur = lexer(b"x");
++        assert_eq!(
++            kind_of(cur.peek(0, true, interner).unwrap()),
++            Some(identifier(interner, "x"))
++        );
++        assert!(!cur.peek_ident_arrow(interner).unwrap());
++
++        // The two slots the walk reads wrap around the ring buffer.
++        let names: Vec<String> = (0..20).map(|i| format!("a{i}")).collect();
++        let src: String = names.iter().map(|name| format!("{name} => ")).collect();
++        let mut cur = BufferedLexer::from(src.as_bytes());
++        for name in &names {
++            assert_eq!(
++                kind_of(cur.peek(0, true, interner).unwrap()),
++                Some(identifier(interner, name)),
++                "{name}"
++            );
++            assert!(cur.peek_ident_arrow(interner).unwrap(), "{name}");
++            assert_eq!(
++                kind_of(cur.next(true, interner).unwrap().as_ref()),
++                Some(identifier(interner, name))
++            );
++            assert_eq!(
++                kind_of(cur.next(true, interner).unwrap().as_ref()),
++                Some(TokenKind::Punctuator(Punctuator::Arrow))
++            );
++        }
++    }
++
++    /// Draining the whole window on every step wraps the ring buffer many times over.
++    #[test]
++    fn peek_window_wraps_the_ring_buffer() {
++        let names: Vec<String> = (0..40).map(|i| format!("a{i}")).collect();
++        assert!(names.len() > 2 * PEEK_BUF_SIZE);
++        let src = names.join(" ");
++        let mut cur = BufferedLexer::from(src.as_bytes());
++        let interner = &mut Interner::default();
++
++        let expected: Vec<TokenKind> = names
++            .iter()
++            .map(|name| identifier(interner, name))
++            .collect();
++        let mut seen = Vec::new();
++
++        loop {
++            let window: Vec<Option<TokenKind>> = (0..=MAX_PEEK_SKIP)
++                .map(|skip_n| kind_of(cur.peek(skip_n, false, interner).unwrap()))
++                .collect();
++            let at_end = window[0].is_none();
++            assert!(
++                cur.buffered_len() < PEEK_BUF_SIZE,
++                "the buffer overflowed its ring"
++            );
++
++            for expected_slot in window {
++                let next = cur.next(false, interner).unwrap();
++                assert_eq!(
++                    next.as_ref().map(|token| token.kind().clone()),
++                    expected_slot
++                );
++                seen.extend(next.map(|token| token.kind().clone()));
++            }
++
++            if at_end {
++                break;
++            }
++        }
++
++        assert_eq!(seen, expected);
++    }
++}
+diff --git a/src/parser/cursor/buffered_lexer/tests.rs b/src/parser/cursor/buffered_lexer/tests.rs
+index 7dc8c58..de7b99b 100644
+--- a/src/parser/cursor/buffered_lexer/tests.rs
++++ b/src/parser/cursor/buffered_lexer/tests.rs
+@@ -1,10 +1,20 @@
+ use crate::{
+-    lexer::{Token, TokenKind},
++    lexer::{InputElement, Token, TokenKind},
+     parser::cursor::BufferedLexer,
++    source::UTF8Input,
+ };
++use boa_ast::Punctuator;
+ use boa_interner::Interner;
+ use boa_macros::utf16;
+
++fn identifier(interner: &mut Interner, name: &str) -> TokenKind {
++    TokenKind::identifier(interner.get_or_intern(name))
++}
++
++fn kind_of(token: Option<&Token>) -> Option<TokenKind> {
++    token.map(|token| token.kind().clone())
++}
++
+ #[test]
+ fn peek_skip_ascending() {
+     let mut cur = BufferedLexer::from(&b"a b c d e f g h i"[..]);
+@@ -287,3 +297,468 @@ fn issue_1768() {
+
+     assert!(cur.peek(3, true, interner).unwrap().is_none());
+ }
++
++/// Drains the lexer while peeking the whole `MAX_PEEK_SKIP` window on every step.
++///
++/// Every token returned by `next` is compared with the window that was peeked before it, so a
++/// wrong ring buffer wrap shows up as a token from the wrong slot.
++fn drain_with_peek_window(
++    cur: &mut BufferedLexer<UTF8Input<&[u8]>>,
++    skip_line_terminators: bool,
++    interner: &mut Interner,
++) -> Vec<Token> {
++    let mut peeked: [Option<Token>; super::MAX_PEEK_SKIP + 1] =
++        [None::<Token>, None::<Token>, None::<Token>, None::<Token>];
++    let mut tokens = Vec::new();
++
++    loop {
++        for (i, peek) in peeked.iter_mut().enumerate() {
++            *peek = cur
++                .peek(i, skip_line_terminators, interner)
++                .unwrap()
++                .cloned();
++        }
++
++        for peek in &peeked {
++            let next = cur.next(skip_line_terminators, interner).unwrap();
++            assert_eq!(&next, peek);
++            tokens.extend(next);
++        }
++
++        if peeked[0].is_none() {
++            break;
++        }
++    }
++
++    tokens
++}
++
++fn identifier_names() -> Vec<String> {
++    (0..40).map(|i| format!("a{i}")).collect()
++}
++
++fn token_kinds(tokens: &[Token]) -> Vec<TokenKind> {
++    tokens.iter().map(|token| token.kind().clone()).collect()
++}
++
++#[test]
++fn peek_skip_next_wraps_ring_buffer() {
++    let names = identifier_names();
++    assert!(names.len() > 2 * super::PEEK_BUF_SIZE);
++
++    let src = names.join(" ");
++    let mut cur = BufferedLexer::from(src.as_bytes());
++    let interner = &mut Interner::default();
++
++    let expected: Vec<TokenKind> = names
++        .iter()
++        .map(|name| TokenKind::identifier(interner.get_or_intern(name.as_str())))
++        .collect();
++
++    let tokens = drain_with_peek_window(&mut cur, false, interner);
++
++    assert_eq!(token_kinds(&tokens), expected);
++}
++
++/// Same wraparound coverage while skipping line terminators, which also exercises the single
++/// stored terminator in `fill`.
++#[test]
++fn peek_skip_next_wraps_ring_buffer_skipping_terminators() {
++    let names = identifier_names();
++    let src = format!("\n{}", names.join("\n"));
++    let interner = &mut Interner::default();
++
++    let expected: Vec<TokenKind> = names
++        .iter()
++        .map(|name| TokenKind::identifier(interner.get_or_intern(name.as_str())))
++        .collect();
++
++    let mut cur = BufferedLexer::from(src.as_bytes());
++    let tokens = drain_with_peek_window(&mut cur, true, interner);
++    assert_eq!(token_kinds(&tokens), expected);
++
++    // Without skipping, every identifier is preceded by one line terminator.
++    let mut cur = BufferedLexer::from(src.as_bytes());
++    let tokens = drain_with_peek_window(&mut cur, false, interner);
++    assert_eq!(tokens.len(), expected.len() * 2);
++    assert!(
++        tokens
++            .iter()
++            .step_by(2)
++            .all(|token| *token.kind() == TokenKind::LineTerminator)
++    );
++    let identifiers: Vec<TokenKind> = tokens
++        .iter()
++        .skip(1)
++        .step_by(2)
++        .map(|token| token.kind().clone())
++        .collect();
++    assert_eq!(identifiers, expected);
++}
++
++/// The widest window the buffer has to hold: `MAX_PEEK_SKIP` tokens each preceded by a line
++/// terminator. Overflowing `PEEK_BUF_SIZE` would trip the `debug_assert`s in `fill`.
++#[test]
++fn peek_max_skip_worst_case_window() {
++    let mut cur = BufferedLexer::from(&b"\nB\nC\nD\nE"[..]);
++    let interner = &mut Interner::default();
++
++    for skip_n in 0..=super::MAX_PEEK_SKIP {
++        assert!(
++            cur.peek(skip_n, true, interner).unwrap().is_some(),
++            "peek({skip_n}, true) should still be inside the stream"
++        );
++    }
++    assert!(
++        cur.peek(super::MAX_PEEK_SKIP, false, interner)
++            .unwrap()
++            .is_some()
++    );
++    assert!(cur.peek(0, false, interner).unwrap().is_some());
++}
++
++/// `next` on an empty buffer collapses consecutive line terminators and stays `None` at EOF.
++#[test]
++fn empty_buffer_next_collapses_line_terminators() {
++    let interner = &mut Interner::default();
++    let a = identifier(interner, "A");
++    let b = identifier(interner, "B");
++    let c = identifier(interner, "C");
++
++    let mut cur = BufferedLexer::from(&b"A\n\n\nB\r\n\r\nC"[..]);
++    assert_eq!(
++        kind_of(cur.next(true, interner).unwrap().as_ref()),
++        Some(a.clone())
++    );
++    assert_eq!(
++        kind_of(cur.next(true, interner).unwrap().as_ref()),
++        Some(b.clone())
++    );
++    assert_eq!(
++        kind_of(cur.next(true, interner).unwrap().as_ref()),
++        Some(c.clone())
++    );
++    for _ in 0..3 {
++        assert!(cur.next(true, interner).unwrap().is_none());
++        assert!(cur.next(false, interner).unwrap().is_none());
++        assert!(cur.peek(0, true, interner).unwrap().is_none());
++        assert!(cur.peek(0, false, interner).unwrap().is_none());
++        assert!(cur.peek(1, false, interner).unwrap().is_none());
++    }
++
++    let mut cur = BufferedLexer::from(&b"A\n\n\nB\r\n\r\nC"[..]);
++    assert_eq!(
++        kind_of(cur.next(false, interner).unwrap().as_ref()),
++        Some(a)
++    );
++    assert_eq!(
++        kind_of(cur.next(false, interner).unwrap().as_ref()),
++        Some(TokenKind::LineTerminator)
++    );
++    assert_eq!(
++        kind_of(cur.next(false, interner).unwrap().as_ref()),
++        Some(b)
++    );
++    assert_eq!(
++        kind_of(cur.next(false, interner).unwrap().as_ref()),
++        Some(TokenKind::LineTerminator)
++    );
++    assert_eq!(
++        kind_of(cur.next(false, interner).unwrap().as_ref()),
++        Some(c)
++    );
++    assert!(cur.next(false, interner).unwrap().is_none());
++}
++
++/// Comments and HTML close comments between line terminators are skipped by the empty-buffer path.
++#[test]
++fn empty_buffer_next_skips_comments_between_line_terminators() {
++    let interner = &mut Interner::default();
++    let a = identifier(interner, "A");
++    let b = identifier(interner, "B");
++
++    let src = &b"A\n// line\n/* block\ncomment */\nB"[..];
++    let mut cur = BufferedLexer::from(src);
++    assert_eq!(
++        kind_of(cur.next(true, interner).unwrap().as_ref()),
++        Some(a.clone())
++    );
++    assert_eq!(
++        kind_of(cur.next(true, interner).unwrap().as_ref()),
++        Some(b.clone())
++    );
++    assert!(cur.next(true, interner).unwrap().is_none());
++
++    let mut cur = BufferedLexer::from(src);
++    assert_eq!(
++        kind_of(cur.next(false, interner).unwrap().as_ref()),
++        Some(a)
++    );
++    assert_eq!(
++        kind_of(cur.next(false, interner).unwrap().as_ref()),
++        Some(TokenKind::LineTerminator)
++    );
++    assert_eq!(
++        kind_of(cur.next(false, interner).unwrap().as_ref()),
++        Some(b)
++    );
++    assert!(cur.next(false, interner).unwrap().is_none());
++}
++
++/// Annex B HTML close comments after a line terminator are skipped on the empty-buffer path.
++#[cfg(feature = "annex-b")]
++#[test]
++fn empty_buffer_next_skips_html_close_comment() {
++    let interner = &mut Interner::default();
++    let a = identifier(interner, "A");
++    let b = identifier(interner, "B");
++
++    let src = &b"A\n-->\nB"[..];
++    let mut cur = BufferedLexer::from(src);
++    assert_eq!(
++        kind_of(cur.next(true, interner).unwrap().as_ref()),
++        Some(a.clone())
++    );
++    assert_eq!(
++        kind_of(cur.next(true, interner).unwrap().as_ref()),
++        Some(b.clone())
++    );
++    assert!(cur.next(true, interner).unwrap().is_none());
++
++    let mut cur = BufferedLexer::from(src);
++    assert_eq!(
++        kind_of(cur.next(false, interner).unwrap().as_ref()),
++        Some(a)
++    );
++    assert_eq!(
++        kind_of(cur.next(false, interner).unwrap().as_ref()),
++        Some(TokenKind::LineTerminator)
++    );
++    assert_eq!(
++        kind_of(cur.next(false, interner).unwrap().as_ref()),
++        Some(b)
++    );
++    assert!(cur.next(false, interner).unwrap().is_none());
++}
++
++/// `advance` matches `next` and preserves `last_linear_pos`, including across a terminator.
++#[test]
++fn advance_matches_next_and_updates_linear_pos() {
++    let interner = &mut Interner::default();
++    let src = &b"A\n\nB + C"[..];
++    let mut by_next = BufferedLexer::from(src);
++    let mut by_advance = BufferedLexer::from(src);
++
++    loop {
++        let peeked = kind_of(by_advance.peek(0, true, interner).unwrap());
++        let next = by_next.next(true, interner).unwrap();
++        assert_eq!(next.as_ref().map(|token| token.kind().clone()), peeked);
++        if peeked.is_none() {
++            break;
++        }
++        by_advance.advance(interner);
++        assert_eq!(by_advance.linear_pos(), by_next.linear_pos());
++        assert_eq!(
++            kind_of(by_advance.peek(0, true, interner).unwrap()),
++            kind_of(by_next.peek(0, true, interner).unwrap())
++        );
++    }
++
++    // A buffered line terminator is skipped when `advance` falls back to `next(true)`.
++    let mut cur = BufferedLexer::from(&b"A\nB"[..]);
++    let mut reference = BufferedLexer::from(&b"A\nB"[..]);
++    assert_eq!(
++        kind_of(cur.peek(1, false, interner).unwrap()),
++        Some(TokenKind::LineTerminator)
++    );
++    let a = reference.next(false, interner).unwrap();
++    assert_eq!(a.as_ref().map(|token| token.kind().clone()), Some(identifier(interner, "A")));
++    cur.advance(interner);
++    assert_eq!(cur.linear_pos(), reference.linear_pos());
++
++    let b = reference.next(true, interner).unwrap();
++    assert_eq!(b.as_ref().map(|token| token.kind().clone()), Some(identifier(interner, "B")));
++    assert_eq!(
++        kind_of(cur.peek(0, false, interner).unwrap()),
++        Some(TokenKind::LineTerminator)
++    );
++    cur.advance(interner);
++    assert_eq!(cur.linear_pos(), reference.linear_pos());
++    assert_eq!(kind_of(cur.peek(0, true, interner).unwrap()), None);
++
++    // Advancing over a front token buffered behind another token drops it without a copy.
++    let mut cur = BufferedLexer::from(&b"A B"[..]);
++    assert_eq!(
++        kind_of(cur.peek(1, false, interner).unwrap()),
++        Some(identifier(interner, "B"))
++    );
++    let end_a = cur
++        .peek(0, false, interner)
++        .unwrap()
++        .expect("`A` expected")
++        .linear_span()
++        .end();
++    cur.advance(interner);
++    assert_eq!(cur.linear_pos(), end_a);
++    assert_eq!(
++        kind_of(cur.peek(0, false, interner).unwrap()),
++        Some(identifier(interner, "B"))
++    );
++}
++
++/// `lex_regex` and `lex_template` reset line terminator tracking for the following token.
++#[test]
++fn lex_regex_and_template_reset_line_term_tracking() {
++    let interner = &mut Interner::default();
++    let b = identifier(interner, "B");
++
++    let mut cur = BufferedLexer::from(&b"/re/g\nB"[..]);
++    cur.set_goal(InputElement::Div);
++    let slash = cur
++        .peek(0, true, interner)
++        .unwrap()
++        .expect("`/` expected")
++        .clone();
++    assert_eq!(slash.kind(), &TokenKind::Punctuator(Punctuator::Div));
++    let start = slash.start_group();
++    cur.advance(interner);
++    assert_eq!(cur.linear_pos(), slash.linear_span().end());
++    let regex = cur.lex_regex(start, interner, false).unwrap();
++    assert!(matches!(
++        regex.kind(),
++        TokenKind::RegularExpressionLiteral(..)
++    ));
++    assert_eq!(
++        kind_of(cur.peek(0, false, interner).unwrap()),
++        Some(TokenKind::LineTerminator)
++    );
++    assert_eq!(
++        kind_of(cur.peek(0, true, interner).unwrap()),
++        Some(b.clone())
++    );
++
++    let mut cur = BufferedLexer::from(&b"}tail`\nB"[..]);
++    let close = cur
++        .peek(0, true, interner)
++        .unwrap()
++        .expect("`}` expected")
++        .clone();
++    assert_eq!(close.kind(), &TokenKind::Punctuator(Punctuator::CloseBlock));
++    let start = close.start_group();
++    cur.advance(interner);
++    let template = cur.lex_template(start, interner).unwrap();
++    assert!(matches!(
++        template.kind(),
++        TokenKind::TemplateNoSubstitution(_)
++    ));
++    assert_eq!(
++        kind_of(cur.peek(0, false, interner).unwrap()),
++        Some(TokenKind::LineTerminator)
++    );
++    assert_eq!(
++        kind_of(cur.peek(0, true, interner).unwrap()),
++        Some(b.clone())
++    );
++
++    let mut cur = BufferedLexer::from(&b"}mid${ B"[..]);
++    let close = cur
++        .peek(0, true, interner)
++        .unwrap()
++        .expect("`}` expected")
++        .clone();
++    let start = close.start_group();
++    cur.advance(interner);
++    let template = cur.lex_template(start, interner).unwrap();
++    assert!(matches!(template.kind(), TokenKind::TemplateMiddle(_)));
++    assert_eq!(
++        kind_of(cur.peek(0, true, interner).unwrap()),
++        Some(identifier(interner, "B"))
++    );
++}
++
++/// Negative control: the wider `peek` windows across line terminators stay exact.
++#[test]
++fn peek_window_across_line_terminators_is_exact() {
++    let interner = &mut Interner::default();
++    let a = identifier(interner, "A");
++    let b = identifier(interner, "B");
++    let c = identifier(interner, "C");
++    let d = identifier(interner, "D");
++
++    let mut cur = BufferedLexer::from(&b"A\nB\nC\nD"[..]);
++    for (skip_n, expected) in [
++        (0, a.clone()),
++        (1, b.clone()),
++        (2, c.clone()),
++        (3, d.clone()),
++    ] {
++        assert_eq!(
++            kind_of(cur.peek(skip_n, true, interner).unwrap()),
++            Some(expected),
++            "peek({skip_n}, true)"
++        );
++    }
++    assert_eq!(
++        kind_of(cur.peek(1, false, interner).unwrap()),
++        Some(TokenKind::LineTerminator)
++    );
++    assert_eq!(
++        kind_of(cur.peek(2, false, interner).unwrap()),
++        Some(b.clone())
++    );
++    assert_eq!(
++        kind_of(cur.peek(3, false, interner).unwrap()),
++        Some(TokenKind::LineTerminator)
++    );
++    assert_eq!(
++        kind_of(cur.next(false, interner).unwrap().as_ref()),
++        Some(a)
++    );
++
++    let mut cur = BufferedLexer::from(&b"\nB\nC\nD"[..]);
++    assert_eq!(
++        kind_of(cur.peek(0, true, interner).unwrap()),
++        Some(b.clone())
++    );
++    assert_eq!(
++        kind_of(cur.peek(1, true, interner).unwrap()),
++        Some(c.clone())
++    );
++    assert_eq!(
++        kind_of(cur.peek(2, true, interner).unwrap()),
++        Some(d.clone())
++    );
++    assert_eq!(kind_of(cur.peek(3, true, interner).unwrap()), None);
++    assert_eq!(
++        kind_of(cur.peek(1, false, interner).unwrap()),
++        Some(b)
++    );
++}
++
++/// Negative control: `peek_ident_arrow` stays exact around line terminators and does not consume.
++#[test]
++fn peek_ident_arrow_stays_exact() {
++    let interner = &mut Interner::default();
++    let x = identifier(interner, "x");
++
++    for (src, expected) in [
++        (&b"x => x"[..], true),
++        (&b"\nx => x"[..], true),
++        (&b"x\n=> x"[..], false),
++        (&b"x + 1"[..], false),
++        (&b"x"[..], false),
++    ] {
++        let mut cur = BufferedLexer::from(src);
++        assert_eq!(
++            kind_of(cur.peek(0, true, interner).unwrap()),
++            Some(x.clone()),
++            "{src:?}"
++        );
++        assert_eq!(cur.peek_ident_arrow(interner).unwrap(), expected, "{src:?}");
++        assert_eq!(
++            kind_of(cur.peek(0, true, interner).unwrap()),
++            Some(x.clone()),
++            "{src:?}"
++        );
++    }
++}
+diff --git a/src/parser/cursor/mod.rs b/src/parser/cursor/mod.rs
+index 8102b6c..cdaff64 100644
+--- a/src/parser/cursor/mod.rs
++++ b/src/parser/cursor/mod.rs
+@@ -25,12 +25,17 @@ pub(super) enum SemicolonResult<'s> {
+ pub(super) struct Cursor<R> {
+     buffered_lexer: BufferedLexer<R>,
+
+-    /// Tracks if the cursor is in a arrow function declaration.
+-    arrow: bool,
++    /// Cold metadata boxed so the cursor stays at 96 bytes on wasm32.
++    meta: Box<CursorMeta>,
+
+-    /// Indicate if the cursor is used in `JSON.parse`.
+-    json_parse: bool,
++    /// The stack address below which reading a token fails, or 0 for no limit. The stack grows
++    /// down on every target Boa supports, so a deep nesting fails here before it overflows.
++    stack_floor: usize,
++}
+
++/// Rarely read parser state kept off the hot cursor struct.
++#[derive(Debug)]
++struct CursorMeta {
+     /// A unique identifier for each parser instance.
+     /// This is used to generate unique identifiers tagged template literals.
+     identifier: u32,
+@@ -38,9 +43,41 @@ pub(super) struct Cursor<R> {
+     /// Tracks the number of tagged templates that are currently being parsed.
+     tagged_templates_count: u32,
+
+-    /// The stack address below which reading a token fails, or 0 for no limit. The stack grows
+-    /// down on every target Boa supports, so a deep nesting fails here before it overflows.
+-    stack_floor: usize,
++    /// Tracks if the cursor is in a arrow function declaration.
++    arrow: bool,
++
++    /// Indicate if the cursor is used in `JSON.parse`.
++    json_parse: bool,
++
++    /// Whether a `CoverInitializedName` was parsed since the last
++    /// [`Self::take_cover_initialized_name`]. A body whose flag is clear cannot contain an
++    /// invalid object literal, so it skips the AST walk that looks for one.
++    cover_initialized_name: bool,
++
++    /// Whether a `new.target` expression was parsed anywhere in this parse.
++    saw_new_target: bool,
++
++    /// Number of `Call` nodes built with a callee that flattens to `eval`.
++    eval_call_count: u32,
++
++    /// Whether a `break`, `continue` or labelled statement was parsed anywhere in this
++    /// parse. Without one, `check_labels` cannot reject a body.
++    needs_label_check: bool,
++}
++
++impl CursorMeta {
++    const fn new() -> Self {
++        Self {
++            identifier: 0,
++            tagged_templates_count: 0,
++            arrow: false,
++            json_parse: false,
++            cover_initialized_name: false,
++            saw_new_target: false,
++            eval_call_count: 0,
++            needs_label_check: false,
++        }
++    }
+ }
+
+ /// The address of a local, which approximates the stack pointer.
+@@ -55,17 +92,26 @@ where
+     R: ReadChar,
+ {
+     /// Creates a new cursor with the given reader.
++    #[cfg(test)]
+     pub(super) fn new(reader: R) -> Self {
+         Self {
+             buffered_lexer: Lexer::new(reader).into(),
+-            arrow: false,
+-            json_parse: false,
+-            identifier: 0,
+-            tagged_templates_count: 0,
++            meta: Box::new(CursorMeta::new()),
+             stack_floor: 0,
+         }
+     }
+
++    /// Creates a new cursor on the heap, keeping its large inline lexer state out of caller
++    /// frames. One heap cursor per parse replaces it on every parse entry's stack.
++    #[inline(never)]
++    pub(super) fn new_boxed(lexer: Lexer<R>) -> Box<Self> {
++        Box::new(Self {
++            meta: Box::new(CursorMeta::new()),
++            buffered_lexer: lexer.into(),
++            stack_floor: 0,
++        })
++    }
++
+     /// Fails token reads once parsing uses more than `budget` bytes of stack below this call.
+     pub(super) fn set_stack_budget(&mut self, budget: usize) {
+         self.stack_floor = stack_position().saturating_sub(budget).max(1);
+@@ -73,8 +119,19 @@ where
+
+     #[inline]
+     fn check_stack(&self) -> ParseResult<()> {
+-        if self.stack_floor != 0 && stack_position() < self.stack_floor {
+-            return Err(Error::general("nesting is too deep", Position::new(1, 1)));
++        if self.stack_floor == 0 {
++            return Ok(());
++        }
++        self.check_stack_slow()
++    }
++
++    /// Checks the stack budget when one is configured. Out of line so the
++    /// hot inline `peek` path only loads the floor and branches.
++    #[cold]
++    #[inline(never)]
++    fn check_stack_slow(&self) -> ParseResult<()> {
++        if stack_position() < self.stack_floor {
++            return Err(stack_too_deep_error());
+         }
+         Ok(())
+     }
+@@ -85,14 +142,21 @@ where
+     }
+
+     /// Returns `true` if the cursor is currently parsing a `Module`.
++    #[inline]
+     pub(super) const fn module(&self) -> bool {
+         self.buffered_lexer.module()
+     }
+
++    #[inline]
+     pub(super) fn set_goal(&mut self, elm: InputElement) {
+         self.buffered_lexer.set_goal(elm);
+     }
+
++    /// Consumes a leading `#!` hashbang comment and sets the RegExp goal.
++    pub(super) fn skip_hashbang(&mut self, interner: &mut Interner) -> ParseResult<()> {
++        self.buffered_lexer.skip_hashbang(interner)
++    }
++
+     /// Lexes the next tokens as a regex assuming that the starting '/' has already been consumed.
+     /// If `init_with_eq` is `true`, then assuming that the starting '/=' has already been consumed.
+     pub(super) fn lex_regex(
+@@ -113,6 +177,7 @@ where
+     }
+
+     /// Advances the cursor and returns the next token.
++    #[inline]
+     pub(super) fn next(&mut self, interner: &mut Interner) -> ParseResult<Option<Token>> {
+         self.check_stack()?;
+         self.buffered_lexer.next(true, interner)
+@@ -123,18 +188,18 @@ where
+     /// # Panics
+     ///
+     /// This function will panic if there is no further token in the cursor.
++    #[inline]
+     #[track_caller]
+     pub(super) fn advance(&mut self, interner: &mut Interner) {
+         // No stack check: the caller has peeked this token, which checked it.
+-        self.buffered_lexer
+-            .next(true, interner)
+-            .expect("tried to advance cursor, but the buffer was empty");
++        self.buffered_lexer.advance(interner);
+     }
+
+     /// Peeks a future token, without consuming it or advancing the cursor.
+     /// This peeking **skips** line terminators.
+     ///
+     /// You can skip some tokens with the `skip_n` option.
++    #[inline]
+     pub(super) fn peek(
+         &mut self,
+         skip_n: usize,
+@@ -148,6 +213,7 @@ where
+     /// This peeking **does not skips** line terminators.
+     ///
+     /// You can skip some tokens with the `skip_n` option.
++    #[inline]
+     pub(super) fn peek_no_skip_line_term(
+         &mut self,
+         skip_n: usize,
+@@ -158,53 +224,167 @@ where
+     }
+
+     /// Gets the current strict mode for the cursor.
++    #[inline]
+     pub(super) const fn strict(&self) -> bool {
+         self.buffered_lexer.strict()
+     }
+
+     /// Sets the strict mode to strict or non-strict.
++    #[inline]
+     pub(super) fn set_strict(&mut self, strict: bool) {
+         self.buffered_lexer.set_strict(strict);
+     }
+
+     /// Returns if the cursor is currently in an arrow function declaration.
+-    pub(super) const fn arrow(&self) -> bool {
+-        self.arrow
++    #[inline]
++    pub(super) fn arrow(&self) -> bool {
++        self.meta.arrow
+     }
+
+     /// Set if the cursor is currently in a arrow function declaration.
++    #[inline]
+     pub(super) fn set_arrow(&mut self, arrow: bool) {
+-        self.arrow = arrow;
++        self.meta.arrow = arrow;
+     }
+
+     /// Returns if the cursor is currently used in `JSON.parse`.
+-    pub(super) const fn json_parse(&self) -> bool {
+-        self.json_parse
++    #[inline]
++    pub(super) fn json_parse(&self) -> bool {
++        self.meta.json_parse
+     }
+
+     /// Set if the cursor is currently used in `JSON.parse`.
++    #[inline]
+     pub(super) fn set_json_parse(&mut self, json_parse: bool) {
+-        self.json_parse = json_parse;
++        self.meta.json_parse = json_parse;
++    }
++
++    /// Records that a `CoverInitializedName` was parsed at the current nesting level.
++    #[inline]
++    pub(super) fn mark_cover_initialized_name(&mut self) {
++        self.meta.cover_initialized_name = true;
++    }
++
++    /// Returns whether a `CoverInitializedName` was parsed and clears the flag.
++    ///
++    /// A body takes the flag before parsing its statement list and takes it again after, so the
++    /// second take reports only the `CoverInitializedName`s that body owns.
++    #[inline]
++    pub(super) fn take_cover_initialized_name(&mut self) -> bool {
++        std::mem::take(&mut self.meta.cover_initialized_name)
++    }
++
++    /// Restores the flag a nested body saved before parsing its own statement list.
++    #[inline]
++    pub(super) fn set_cover_initialized_name(&mut self, cover_initialized_name: bool) {
++        self.meta.cover_initialized_name = cover_initialized_name;
++    }
++
++    /// Returns whether a `PrivateIdentifier` token was seen anywhere in this parse.
++    ///
++    /// A parse that never saw one cannot contain a private name node, so the private
++    /// identifier validity walk can be skipped.
++    #[inline]
++    pub(super) const fn saw_private_identifier(&self) -> bool {
++        self.buffered_lexer.saw_private_identifier()
++    }
++
++    /// Returns whether a `super` keyword token was seen anywhere in this parse.
++    #[inline]
++    pub(super) const fn saw_super(&self) -> bool {
++        self.buffered_lexer.saw_super()
++    }
++
++    /// Returns whether a `yield` keyword token was seen anywhere in this parse.
++    #[inline]
++    pub(super) const fn saw_yield(&self) -> bool {
++        self.buffered_lexer.saw_yield()
++    }
++
++    /// Returns whether an `await` keyword token was seen anywhere in this parse.
++    #[inline]
++    pub(super) const fn saw_await(&self) -> bool {
++        self.buffered_lexer.saw_await()
++    }
++
++    /// Records that a `new.target` expression was parsed.
++    #[inline]
++    pub(super) fn mark_new_target(&mut self) {
++        self.meta.saw_new_target = true;
++    }
++
++    /// Returns whether a `new.target` expression was parsed anywhere in this parse.
++    ///
++    /// A parse that never built a `NewTarget` node cannot contain one, so the
++    /// `new.target` validity walk can be skipped.
++    #[inline]
++    pub(super) const fn saw_new_target(&self) -> bool {
++        self.meta.saw_new_target
++    }
++
++    /// Returns the number of `eval(...)` call expressions parsed so far.
++    ///
++    /// Comparing this count before and after parsing a node's children tells the AST
++    /// constructor whether it can skip the `contains(..., DirectEval)` walk.
++    #[inline]
++    pub(super) const fn eval_call_count(&self) -> u32 {
++        self.meta.eval_call_count
++    }
++
++    /// Records a `Call` whose callee flattens to the `eval` identifier.
++    #[inline]
++    pub(super) fn note_eval_call(&mut self) {
++        self.meta.eval_call_count = self.meta.eval_call_count.wrapping_add(1);
++    }
++
++    /// Records that a construct checked by `check_labels` was parsed.
++    #[inline]
++    pub(super) fn mark_label_check_needed(&mut self) {
++        self.meta.needs_label_check = true;
++    }
++
++    /// Returns whether any parsed statement needs the `check_labels` walk.
++    #[inline]
++    pub(super) const fn needs_label_check(&self) -> bool {
++        self.meta.needs_label_check
++    }
++
++    /// Runs `parse` with the flag cleared, returning its result and whether `parse` set it.
++    ///
++    /// The saved flag is restored even when `parse` fails, so only the
++    /// `CoverInitializedName`s parsed by this call are reported.
++    #[inline]
++    pub(crate) fn parse_with_cover_initialized_name<T>(
++        &mut self,
++        parse: impl FnOnce(&mut Self) -> ParseResult<T>,
++    ) -> ParseResult<(T, bool)> {
++        let previous = self.take_cover_initialized_name();
++        let result = parse(self);
++        let saw_cover = self.take_cover_initialized_name();
++        self.set_cover_initialized_name(previous);
++        result.map(|value| (value, saw_cover))
+     }
+
+     /// Set the identifier of the cursor.
+     #[inline]
+     pub(super) fn set_identifier(&mut self, identifier: u32) {
+-        self.identifier = identifier;
++        self.meta.identifier = identifier;
+     }
+
+     /// Get the identifier for a tagged template.
+     #[inline]
+     pub(super) fn tagged_template_identifier(&mut self) -> u64 {
+-        self.tagged_templates_count += 1;
++        self.meta.tagged_templates_count += 1;
+
+-        let identifier = u64::from(self.identifier);
+-        let count = u64::from(self.tagged_templates_count);
++        let identifier = u64::from(self.meta.identifier);
++        let count = u64::from(self.meta.tagged_templates_count);
+
+         (count << 32) | identifier
+     }
+
+     /// Returns an error if the next token is not of kind `kind`.
++    /// Not inlined: ~200 call sites would each duplicate the inlined
++    /// `BufferedLexer::next` this wraps, and the error path is already outlined.
+     pub(super) fn expect<K>(
+         &mut self,
+         kind: K,
+@@ -220,11 +400,40 @@ where
+         if next_token.kind() == &kind {
+             Ok(next_token)
+         } else {
+-            Err(Error::expected(
++            Err(expected_error(
++                [kind.to_string(interner)],
++                &next_token,
++                context,
++                interner,
++            ))
++        }
++    }
++
++    /// Consumes the next token if it matches `kind`, discarding it on success.
++    ///
++    /// Returns `ParseResult<()>` so callers that do not need the token's span avoid a
++    /// large `sret` slot on the shadow stack.
++    pub(super) fn expect_kind<K>(
++        &mut self,
++        kind: K,
++        context: &'static str,
++        interner: &mut Interner,
++    ) -> ParseResult<()>
++    where
++        K: Into<TokenKind>,
++    {
++        let kind = kind.into();
++        let matches = self.peek(0, interner).or_abrupt()?.kind() == &kind;
++        if matches {
++            self.advance(interner);
++            Ok(())
++        } else {
++            let next_token = self.peek(0, interner).or_abrupt()?;
++            Err(expected_error(
+                 [kind.to_string(interner)],
+-                next_token.to_string(interner),
+-                next_token.span(),
++                next_token,
+                 context,
++                interner,
+             ))
+         }
+     }
+@@ -234,6 +443,7 @@ where
+     /// It will automatically insert a semicolon if needed, as specified in the [spec][spec].
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-automatic-semicolon-insertion
++    #[inline]
+     pub(super) fn peek_semicolon(
+         &mut self,
+         interner: &mut Interner,
+@@ -251,26 +461,27 @@ where
+     /// It will automatically insert a semicolon if needed, as specified in the [spec][spec].
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-automatic-semicolon-insertion
++    #[inline]
+     pub(super) fn expect_semicolon(
+         &mut self,
+         context: &'static str,
+         interner: &mut Interner,
+     ) -> ParseResult<()> {
+         match self.peek_semicolon(interner)? {
+-            SemicolonResult::Found(Some(tk)) => match *tk.kind() {
+-                TokenKind::Punctuator(Punctuator::Semicolon) | TokenKind::LineTerminator => {
+-                    let _next = self.buffered_lexer.next(false, interner)?;
+-                    Ok(())
++            SemicolonResult::Found(Some(tk)) => {
++                let semicolon = matches!(tk.kind(), TokenKind::Punctuator(Punctuator::Semicolon));
++                let line_term = matches!(tk.kind(), TokenKind::LineTerminator);
++                if semicolon {
++                    self.buffered_lexer.advance(interner);
++                } else if line_term {
++                    self.buffered_lexer.advance_line_terminator(interner);
+                 }
+-                _ => Ok(()),
+-            },
++                Ok(())
++            }
+             SemicolonResult::Found(None) => Ok(()),
+-            SemicolonResult::NotFound(tk) => Err(Error::expected(
+-                [";".to_owned()],
+-                tk.to_string(interner),
+-                tk.span(),
+-                context,
+-            )),
++            SemicolonResult::NotFound(tk) => {
++                Err(expected_error([";".to_owned()], tk, context, interner))
++            }
+         }
+     }
+
+@@ -280,6 +491,7 @@ where
+     ///
+     /// This is just syntactic sugar for a `.peek(skip_n)` call followed by a check that the result
+     /// is not a line terminator or `None`.
++    #[inline]
+     pub(super) fn peek_expect_no_lineterminator(
+         &mut self,
+         skip_n: usize,
+@@ -289,17 +501,14 @@ where
+         let tok = self.peek_no_skip_line_term(skip_n, interner).or_abrupt()?;
+
+         if tok.kind() == &TokenKind::LineTerminator {
+-            Err(Error::unexpected(
+-                tok.to_string(interner),
+-                tok.span(),
+-                context,
+-            ))
++            Err(unexpected_lineterminator_error(tok, context, interner))
+         } else {
+             Ok(tok)
+         }
+     }
+
+     /// Check if the peeked token is a line terminator.
++    #[inline]
+     pub(super) fn peek_is_line_terminator(
+         &mut self,
+         skip_n: usize,
+@@ -311,11 +520,22 @@ where
+             })
+     }
+
++    /// Returns `true` if `peek(0)` is an identifier with `=>` immediately after it and no line
++    /// terminator between them, in one walk of the peek buffer.
++    ///
++    /// The caller must have peeked an identifier at `0`.
++    #[inline]
++    pub(super) fn peek_ident_arrow(&mut self, interner: &mut Interner) -> ParseResult<bool> {
++        self.check_stack()?;
++        self.buffered_lexer.peek_ident_arrow(interner)
++    }
++
+     /// Advance the cursor to the next token and retrieve it, only if it's of `kind` type.
+     ///
+     /// When the next token is a `kind` token, get the token, otherwise return `None`.
+-    ///
+     /// No next token also returns None.
++    /// Not inlined: it is a lookahead plus a consume, so every call site would
++    /// otherwise carry its own copy of both `BufferedLexer` fast paths.
+     pub(super) fn next_if<K>(
+         &mut self,
+         kind: K,
+@@ -324,10 +544,17 @@ where
+     where
+         K: Into<TokenKind>,
+     {
+-        if let Some(token) = self.peek(0, interner)?
+-            && token.kind() == &kind.into()
++        let kind = kind.into();
++
++        // One stack check for the lookahead and the consume; nothing grows the stack between them.
++        self.check_stack()?;
++
++        if self
++            .buffered_lexer
++            .peek(0, true, interner)?
++            .is_some_and(|token| token.kind() == &kind)
+         {
+-            self.next(interner)
++            self.buffered_lexer.next(true, interner)
+         } else {
+             Ok(None)
+         }
+@@ -343,3 +570,351 @@ where
+         self.buffered_lexer.take_source()
+     }
+ }
++
++/// Builds the "nesting is too deep" error. Cold, like [`expected_error`].
++#[cold]
++#[inline(never)]
++fn stack_too_deep_error() -> Error {
++    Error::general("nesting is too deep", Position::new(1, 1))
++}
++
++/// Builds the "expected one of" error for a token that did not match.
++///
++/// Cold: it only runs on a parse error, so it stays out of the inlined
++/// lookahead path.
++#[cold]
++#[inline(never)]
++fn expected_error(
++    expected: [String; 1],
++    found: &Token,
++    context: &'static str,
++    interner: &mut Interner,
++) -> Error {
++    Error::expected(expected, found.to_string(interner), found.span(), context)
++}
++
++/// Builds the "unexpected line terminator" error. Cold, like [`expected_error`].
++#[cold]
++#[inline(never)]
++fn unexpected_lineterminator_error(
++    found: &Token,
++    context: &'static str,
++    interner: &mut Interner,
++) -> Error {
++    Error::unexpected(found.to_string(interner), found.span(), context)
++}
++
++/// Coverage for the lookahead and consume paths of the cursor, including the ones the
++/// `BufferedLexer` fast paths answer.
++#[cfg(test)]
++mod tests {
++    use super::{Cursor, SemicolonResult};
++    use crate::lexer::{Token, TokenKind};
++    use crate::source::UTF8Input;
++    use boa_ast::Punctuator;
++    use boa_interner::Interner;
++
++    /// The widest lookahead the buffer supports; mirrors `MAX_PEEK_SKIP` in `buffered_lexer`.
++    const WINDOW: usize = 4;
++
++    fn cursor(src: &[u8]) -> Cursor<UTF8Input<&[u8]>> {
++        Cursor::new(UTF8Input::new(src))
++    }
++
++    fn identifier(interner: &mut Interner, name: &str) -> TokenKind {
++        TokenKind::identifier(interner.get_or_intern(name))
++    }
++
++    fn kind_of(token: Option<&Token>) -> Option<TokenKind> {
++        token.map(|token| token.kind().clone())
++    }
++
++    /// `peek` skips line terminators, `peek_no_skip_line_term` keeps them, and neither consumes.
++    #[test]
++    fn peek_window_across_line_terminators() {
++        let mut cur = cursor(b"a \n b \n c");
++        let interner = &mut Interner::default();
++
++        for (skip_n, name) in [(0_usize, "a"), (1, "b"), (2, "c")] {
++            assert_eq!(
++                kind_of(cur.peek(skip_n, interner).unwrap()),
++                Some(identifier(interner, name)),
++                "peek({skip_n})"
++            );
++        }
++        assert_eq!(
++            kind_of(cur.peek(3, interner).unwrap()),
++            None,
++            "the stream ends after `c`"
++        );
++
++        assert_eq!(
++            kind_of(cur.peek_no_skip_line_term(0, interner).unwrap()),
++            Some(identifier(interner, "a"))
++        );
++        assert_eq!(
++            kind_of(cur.peek_no_skip_line_term(1, interner).unwrap()),
++            Some(TokenKind::LineTerminator)
++        );
++        assert_eq!(
++            kind_of(cur.peek_no_skip_line_term(2, interner).unwrap()),
++            Some(identifier(interner, "b"))
++        );
++        assert_eq!(
++            kind_of(cur.peek_no_skip_line_term(3, interner).unwrap()),
++            Some(TokenKind::LineTerminator)
++        );
++
++        assert_eq!(
++            cur.peek_is_line_terminator(0, interner).unwrap(),
++            Some(false)
++        );
++        assert_eq!(
++            cur.peek_is_line_terminator(1, interner).unwrap(),
++            Some(true)
++        );
++        assert!(
++            cur.peek_expect_no_lineterminator(1, "test", interner)
++                .is_err()
++        );
++
++        // Nothing above consumed anything.
++        assert_eq!(
++            kind_of(cur.next(interner).unwrap().as_ref()),
++            Some(identifier(interner, "a"))
++        );
++    }
++
++    /// `next` returns the token `peek(0)` returned and skips the terminator after it.
++    #[test]
++    fn next_consumes_the_peeked_token() {
++        let mut cur = cursor(b"a\nb");
++        let interner = &mut Interner::default();
++
++        let peeked = cur
++            .peek(0, interner)
++            .unwrap()
++            .expect("`a` expected")
++            .clone();
++        assert_eq!(cur.next(interner).unwrap(), Some(peeked));
++        assert_eq!(
++            kind_of(cur.next(interner).unwrap().as_ref()),
++            Some(identifier(interner, "b"))
++        );
++        assert_eq!(cur.next(interner).unwrap(), None);
++        assert_eq!(cur.peek(0, interner).unwrap(), None);
++    }
++
++    /// Every shape `peek_semicolon` accepts, and `expect_semicolon` on both outcomes.
++    #[test]
++    fn peek_semicolon_variants() {
++        let interner = &mut Interner::default();
++
++        // A plain token is not a semicolon.
++        let mut cur = cursor(b"a;b");
++        assert_eq!(
++            kind_of(cur.peek(0, interner).unwrap()),
++            Some(identifier(interner, "a"))
++        );
++        match cur.peek_semicolon(interner).unwrap() {
++            SemicolonResult::NotFound(token) => {
++                assert_eq!(token.kind(), &identifier(interner, "a"))
++            }
++            other => panic!("expected `a` not to be a semicolon, got {other:?}"),
++        }
++        assert!(cur.expect_semicolon("test", interner).is_err());
++
++        // An explicit semicolon is consumed.
++        drop(cur.next(interner).unwrap());
++        match cur.peek_semicolon(interner).unwrap() {
++            SemicolonResult::Found(Some(token)) => {
++                assert_eq!(token.kind(), &TokenKind::Punctuator(Punctuator::Semicolon));
++            }
++            other => panic!("expected an explicit semicolon, got {other:?}"),
++        }
++        assert!(cur.expect_semicolon("test", interner).is_ok());
++        assert_eq!(
++            kind_of(cur.next(interner).unwrap().as_ref()),
++            Some(identifier(interner, "b"))
++        );
++
++        // A line terminator inserts the semicolon and is consumed.
++        let mut cur = cursor(b"a\nb");
++        drop(cur.next(interner).unwrap());
++        match cur.peek_semicolon(interner).unwrap() {
++            SemicolonResult::Found(Some(token)) => {
++                assert_eq!(token.kind(), &TokenKind::LineTerminator);
++            }
++            other => panic!("expected a line terminator, got {other:?}"),
++        }
++        assert!(cur.expect_semicolon("test", interner).is_ok());
++        assert_eq!(
++            kind_of(cur.next(interner).unwrap().as_ref()),
++            Some(identifier(interner, "b"))
++        );
++
++        // `}` also ends a statement.
++        let mut cur = cursor(b"a}");
++        drop(cur.next(interner).unwrap());
++        match cur.peek_semicolon(interner).unwrap() {
++            SemicolonResult::Found(Some(token)) => {
++                assert_eq!(token.kind(), &TokenKind::Punctuator(Punctuator::CloseBlock));
++            }
++            other => panic!("expected `}}`, got {other:?}"),
++        }
++
++        // The end of the stream inserts one too.
++        let mut cur = cursor(b"a");
++        drop(cur.next(interner).unwrap());
++        match cur.peek_semicolon(interner).unwrap() {
++            SemicolonResult::Found(None) => {}
++            other => panic!("expected the end of the stream, got {other:?}"),
++        }
++        assert!(cur.expect_semicolon("test", interner).is_ok());
++    }
++
++    /// `next_if` consumes only a matching token, skipping line terminators on the way.
++    #[test]
++    fn next_if_takes_only_the_matching_token() {
++        let mut cur = cursor(b"a\n+ b");
++        let interner = &mut Interner::default();
++        drop(cur.next(interner).unwrap());
++
++        let plus = cur
++            .next_if(Punctuator::Add, interner)
++            .unwrap()
++            .expect("`+` expected");
++        assert_eq!(plus.kind(), &TokenKind::Punctuator(Punctuator::Add));
++
++        assert!(cur.next_if(Punctuator::Add, interner).unwrap().is_none());
++        assert_eq!(
++            kind_of(cur.peek(0, interner).unwrap()),
++            Some(identifier(interner, "b"))
++        );
++
++        drop(cur.next(interner).unwrap());
++        assert!(cur.next_if(Punctuator::Add, interner).unwrap().is_none());
++    }
++
++    /// `expect` consumes a matching token and reports a mismatch or an abrupt end.
++    #[test]
++    fn expect_passes_and_fails() {
++        let interner = &mut Interner::default();
++
++        let mut cur = cursor(b"\n+");
++        let plus = cur.expect(Punctuator::Add, "test", interner).unwrap();
++        assert_eq!(plus.kind(), &TokenKind::Punctuator(Punctuator::Add));
++
++        let mut cur = cursor(b"*");
++        assert!(cur.expect(Punctuator::Add, "test", interner).is_err());
++
++        let mut cur = cursor(b"");
++        assert!(cur.expect(Punctuator::Add, "test", interner).is_err());
++    }
++
++    /// Reading past the end of the stream is `None`, never a panic.
++    #[test]
++    fn abrupt_end_is_reported() {
++        let mut cur = cursor(b"");
++        let interner = &mut Interner::default();
++
++        assert_eq!(cur.peek(0, interner).unwrap(), None);
++        assert_eq!(cur.peek_no_skip_line_term(0, interner).unwrap(), None);
++        assert_eq!(cur.next(interner).unwrap(), None);
++        assert_eq!(cur.next_if(Punctuator::Add, interner).unwrap(), None);
++        assert!(cur.expect(Punctuator::Add, "test", interner).is_err());
++        assert_eq!(cur.peek_is_line_terminator(0, interner).unwrap(), None);
++        assert!(
++            cur.peek_expect_no_lineterminator(0, "test", interner)
++                .is_err()
++        );
++        match cur.peek_semicolon(interner).unwrap() {
++            SemicolonResult::Found(None) => {}
++            other => panic!("expected the end of the stream, got {other:?}"),
++        }
++        assert!(cur.expect_semicolon("test", interner).is_ok());
++    }
++
++    /// The private-identifier flag is set only by a `PrivateIdentifier` token, not by a `#`
++    /// inside a string, comment or hashbang.
++    #[test]
++    fn saw_private_identifier_tracks_private_tokens_only() {
++        let mut interner = Interner::default();
++        for (src, expected) in [
++            (&b"a.b + c"[..], false),
++            (b"\"#x\" // #y", false),
++            (b"class C { #x; }", true),
++            (b"o.#x", true),
++            (b"#x in o", true),
++        ] {
++            let mut cur = cursor(src);
++            while cur.next(&mut interner).unwrap().is_some() {}
++            assert_eq!(cur.saw_private_identifier(), expected, "{src:?}");
++        }
++
++        let mut cur = cursor(b"#! comment\n a");
++        cur.skip_hashbang(&mut interner).unwrap();
++        while cur.next(&mut interner).unwrap().is_some() {}
++        assert!(!cur.saw_private_identifier());
++    }
++
++    /// The super/yield/await flags track keyword tokens only, including escaped keywords.
++    #[test]
++    fn saw_keyword_flags_track_keyword_tokens() {
++        let mut interner = Interner::default();
++        for (src, super_, yield_, await_) in [
++            (&b"a + 1"[..], false, false, false),
++            (b"\"super\" // yield await", false, false, false),
++            (b"super.x", true, false, false),
++            (b"function* g() { yield 1; }", false, true, false),
++            (b"async function f() { await x; }", false, false, true),
++            (b"\\u0073uper.x", true, false, false),
++            (b"\\u0079ield \\u0061wait", false, true, true),
++        ] {
++            let mut cur = cursor(src);
++            while cur.next(&mut interner).unwrap().is_some() {}
++            assert_eq!(
++                (cur.saw_super(), cur.saw_yield(), cur.saw_await()),
++                (super_, yield_, await_),
++                "{src:?}"
++            );
++        }
++    }
++
++    /// Draining the widest lookahead window on every step wraps the ring buffer many times over.
++    #[test]
++    fn lookahead_wraps_the_ring_buffer() {
++        let names: Vec<String> = (0..40).map(|i| format!("a{i}")).collect();
++        let src = names.join("\n");
++        let mut cur = cursor(src.as_bytes());
++        let interner = &mut Interner::default();
++
++        let expected: Vec<TokenKind> = names
++            .iter()
++            .map(|name| identifier(interner, name))
++            .collect();
++        let mut seen = Vec::new();
++
++        loop {
++            let window: Vec<Option<TokenKind>> = (0..WINDOW)
++                .map(|skip_n| kind_of(cur.peek(skip_n, interner).unwrap()))
++                .collect();
++            let at_end = window[0].is_none();
++
++            for expected_slot in window {
++                let next = cur.next(interner).unwrap();
++                assert_eq!(
++                    next.as_ref().map(|token| token.kind().clone()),
++                    expected_slot
++                );
++                seen.extend(next.map(|token| token.kind().clone()));
++            }
++
++            if at_end {
++                break;
++            }
++        }
++
++        assert_eq!(seen, expected);
++    }
++}
+diff --git a/src/parser/list.rs b/src/parser/list.rs
+new file mode 100644
+index 0000000..6162606
+--- /dev/null
++++ b/src/parser/list.rs
+@@ -0,0 +1,73 @@
++//! Builds the boxed slice of a parsed list.
++
++/// Collects list items without over-allocating a one-item list.
++///
++/// A `Vec` starts at capacity 4, and `into_boxed_slice` then reallocates it
++/// down to the length, so a one-item list pays two allocator calls. The first
++/// item stays on the stack and the `Vec` is only created for a second item.
++#[derive(Debug)]
++pub(in crate::parser) struct ListBuilder<T> {
++    first: Option<T>,
++    rest: Vec<T>,
++}
++
++impl<T> ListBuilder<T> {
++    /// Creates an empty builder.
++    pub(in crate::parser) const fn new() -> Self {
++        Self {
++            first: None,
++            rest: Vec::new(),
++        }
++    }
++
++    /// Appends an item.
++    pub(in crate::parser) fn push(&mut self, item: T) {
++        if self.first.is_none() && self.rest.is_empty() {
++            self.first = Some(item);
++            return;
++        }
++        if let Some(first) = self.first.take() {
++            self.rest.push(first);
++        }
++        self.rest.push(item);
++    }
++
++    /// Returns `true` if no item was pushed.
++    pub(in crate::parser) const fn is_empty(&self) -> bool {
++        self.first.is_none() && self.rest.is_empty()
++    }
++
++    /// Returns the last pushed item, if any.
++    pub(in crate::parser) fn last(&self) -> Option<&T> {
++        self.rest.last().or(self.first.as_ref())
++    }
++
++    /// Returns the collected items as a boxed slice.
++    pub(in crate::parser) fn finish(self) -> Box<[T]> {
++        match self.first {
++            Some(item) => box_single(item),
++            None => self.rest.into_boxed_slice(),
++        }
++    }
++
++    /// Returns the collected items as a boxed slice, leaving an empty builder.
++    #[inline(never)]
++    pub(in crate::parser) fn finish_in_place(&mut self) -> Box<[T]> {
++        match self.first.take() {
++            Some(item) => box_single(item),
++            None => core::mem::take(&mut self.rest).into_boxed_slice(),
++        }
++    }
++}
++
++/// Boxes a single item as a one-element slice in its own frame.
++#[inline(never)]
++fn box_single<T>(item: T) -> Box<[T]> {
++    Box::new([item])
++}
++
++impl<T> Default for ListBuilder<T> {
++    fn default() -> Self {
++        Self::new()
++    }
++}
+diff --git a/src/parser/mod.rs b/src/parser/mod.rs
+index 4d17997..315e3ca 100644
+--- a/src/parser/mod.rs
++++ b/src/parser/mod.rs
+@@ -2,6 +2,7 @@
+
+ mod cursor;
+ mod expression;
++mod list;
+ mod statement;
+
+ pub(crate) mod function;
+@@ -12,7 +13,7 @@ mod tests;
+ use crate::{
+     Error, Source,
+     error::ParseResult,
+-    lexer::{Error as LexError, InputElement},
++    lexer::Error as LexError,
+     parser::{
+         cursor::Cursor,
+         function::{FormalParameters, FunctionStatementList},
+@@ -20,10 +21,11 @@ use crate::{
+     source::ReadChar,
+ };
+ use boa_ast::{
+-    Position, StatementList,
++    Declaration, Position, StatementList, StatementListItem,
++    declaration::Binding,
+     function::{FormalParameterList, FunctionBody},
+     operations::{
+-        ContainsSymbol, all_private_identifiers_valid, check_labels, contains,
++        ContainsSymbol, all_private_identifiers_valid, bound_names, check_labels, contains,
+         contains_invalid_object_literal, lexically_declared_names, var_declared_names,
+     },
+     scope::Scope,
+@@ -37,6 +39,15 @@ use self::statement::ModuleItemList;
+ type ScriptParseOutput = (boa_ast::Script, boa_ast::SourceText);
+ type ModuleParseOutput = (boa_ast::Module, boa_ast::SourceText);
+
++/// Returns whether a call's callee flattens to the `eval` identifier.
++#[inline]
++pub(super) fn callee_is_eval(callee: &boa_ast::Expression) -> bool {
++    matches!(
++        callee.flatten(),
++        boa_ast::Expression::Identifier(ident) if ident.sym() == Sym::EVAL
++    )
++}
++
+ /// Trait implemented by parsers.
+ ///
+ /// This makes it possible to abstract over the underlying implementation of a parser.
+@@ -122,18 +133,27 @@ pub struct Parser<'a, R> {
+     #[allow(unused)] // Good to have for future improvements.
+     path: Option<&'a Path>,
+     /// Cursor of the parser, pointing to the lexer and used to get tokens for the parser.
+-    cursor: Cursor<R>,
++    /// Boxed so the large inline lexer state stays out of every parse entry's stack frame.
++    cursor: Box<Cursor<R>>,
+ }
+
+ impl<'a, R: ReadChar> Parser<'a, R> {
+     /// Create a new `Parser` with a `Source` as the input to parse.
++    #[inline(never)]
+     pub fn new(source: Source<'a, R>) -> Self {
+         Self {
+             path: source.path,
+-            cursor: Cursor::new(source.reader),
++            cursor: Cursor::new_boxed(crate::lexer::Lexer::new(source.reader)),
+         }
+     }
+
++    #[cfg(ks_boa_phases)]
++    #[doc(hidden)]
++    pub fn ks_parse_syntax(&mut self, interner: &mut Interner) -> ParseResult<ScriptParseOutput> {
++        self.cursor.skip_hashbang(interner)?;
++        ScriptParser::new(false).parse(&mut *self.cursor, interner)
++    }
++
+     /// Makes parsing fail with a syntax error, instead of overflowing the stack, once it uses
+     /// more than `budget` bytes of stack below this call. Call it near where parsing starts.
+     pub fn set_stack_budget(&mut self, budget: usize) {
+@@ -148,6 +168,7 @@ impl<'a, R: ReadChar> Parser<'a, R> {
+     /// Will return `Err` on any parsing error, including invalid reads of the bytes being parsed.
+     ///
+     /// [spec]: https://tc39.es/ecma262/#prod-Script
++    #[inline(never)]
+     pub fn parse_script(
+         &mut self,
+         scope: &Scope,
+@@ -164,13 +185,14 @@ impl<'a, R: ReadChar> Parser<'a, R> {
+     /// Will return `Err` on any parsing error, including invalid reads of the bytes being parsed.
+     ///
+     /// [spec]: https://tc39.es/ecma262/#prod-Script
++    #[inline(never)]
+     pub fn parse_script_with_source(
+         &mut self,
+         scope: &Scope,
+         interner: &mut Interner,
+     ) -> ParseResult<ScriptParseOutput> {
+-        self.cursor.set_goal(InputElement::HashbangOrRegExp);
+-        let (mut ast, source) = ScriptParser::new(false).parse(&mut self.cursor, interner)?;
++        self.cursor.skip_hashbang(interner)?;
++        let (mut ast, source) = ScriptParser::new(false).parse(&mut *self.cursor, interner)?;
+         if let Err(reason) = ast.analyze_scope(scope, interner) {
+             return Err(Error::scope_analysis(reason));
+         }
+@@ -185,6 +207,7 @@ impl<'a, R: ReadChar> Parser<'a, R> {
+     /// Will return `Err` on any parsing error, including invalid reads of the bytes being parsed.
+     ///
+     /// [spec]: https://tc39.es/ecma262/#prod-Module
++    #[inline(never)]
+     pub fn parse_module(
+         &mut self,
+         scope: &Scope,
+@@ -204,6 +227,7 @@ impl<'a, R: ReadChar> Parser<'a, R> {
+     /// Will return `Err` on any parsing error, including invalid reads of the bytes being parsed.
+     ///
+     /// [spec]: https://tc39.es/ecma262/#prod-Module
++    #[inline(never)]
+     pub fn parse_module_with_source(
+         &mut self,
+         scope: &Scope,
+@@ -212,8 +236,8 @@ impl<'a, R: ReadChar> Parser<'a, R> {
+     where
+         R: ReadChar,
+     {
+-        self.cursor.set_goal(InputElement::HashbangOrRegExp);
+-        let (mut module, source) = ModuleParser.parse(&mut self.cursor, interner)?;
++        self.cursor.skip_hashbang(interner)?;
++        let (mut module, source) = ModuleParser.parse(&mut *self.cursor, interner)?;
+         if let Err(reason) = module.analyze_scope(scope, interner) {
+             return Err(Error::scope_analysis(reason));
+         }
+@@ -229,13 +253,14 @@ impl<'a, R: ReadChar> Parser<'a, R> {
+     /// Will return `Err` on any parsing error, including invalid reads of the bytes being parsed.
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-performeval
++    #[inline(never)]
+     pub fn parse_eval(
+         &mut self,
+         direct: bool,
+         interner: &mut Interner,
+     ) -> ParseResult<ScriptParseOutput> {
+-        self.cursor.set_goal(InputElement::HashbangOrRegExp);
+-        ScriptParser::new(direct).parse(&mut self.cursor, interner)
++        self.cursor.skip_hashbang(interner)?;
++        ScriptParser::new(direct).parse(&mut *self.cursor, interner)
+     }
+
+     /// Parses the full input as an [ECMAScript `FunctionBody`][spec] into the boa AST representation.
+@@ -245,6 +270,7 @@ impl<'a, R: ReadChar> Parser<'a, R> {
+     /// Will return `Err` on any parsing error, including invalid reads of the bytes being parsed.
+     ///
+     /// [spec]: https://tc39.es/ecma262/#prod-FunctionBody
++    #[inline(never)]
+     pub fn parse_function_body(
+         &mut self,
+         interner: &mut Interner,
+@@ -253,7 +279,7 @@ impl<'a, R: ReadChar> Parser<'a, R> {
+     ) -> ParseResult<FunctionBody> {
+         let mut parser = FunctionStatementList::new(allow_yield, allow_await, "function body");
+         parser.parse_full_input(true);
+-        parser.parse(&mut self.cursor, interner)
++        parser.parse(&mut *self.cursor, interner)
+     }
+
+     /// Parses the full input as an [ECMAScript `FormalParameterList`][spec] into the boa AST representation.
+@@ -263,13 +289,14 @@ impl<'a, R: ReadChar> Parser<'a, R> {
+     /// Will return `Err` on any parsing error, including invalid reads of the bytes being parsed.
+     ///
+     /// [spec]: https://tc39.es/ecma262/#prod-FormalParameterList
++    #[inline(never)]
+     pub fn parse_formal_parameters(
+         &mut self,
+         interner: &mut Interner,
+         allow_yield: bool,
+         allow_await: bool,
+     ) -> ParseResult<FormalParameterList> {
+-        FormalParameters::new(allow_yield, allow_await).parse(&mut self.cursor, interner)
++        FormalParameters::new(allow_yield, allow_await).parse(&mut *self.cursor, interner)
+     }
+ }
+
+@@ -387,27 +414,32 @@ where
+     type Output = StatementList;
+
+     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+-        let (body, _end) = statement::StatementList::new(
+-            false,
+-            false,
+-            false,
+-            &[],
+-            self.directive_prologues,
+-            self.strict,
+-        )
+-        .parse(cursor, interner)?;
++        // Only a body that parsed a `CoverInitializedName` can contain an invalid object
++        // literal, so this body's flag is the only one the check below can see.
++        let ((body, _end), has_cover_initialized_name) = cursor
++            .parse_with_cover_initialized_name(|cursor| {
++                statement::StatementList::new(
++                    false,
++                    false,
++                    false,
++                    &[],
++                    self.directive_prologues,
++                    self.strict,
++                )
++                .parse(cursor, interner)
++            })?;
+
+         if !self.direct_eval {
+             // It is a Syntax Error if StatementList Contains super unless the source text containing super is eval
+             // code that is being processed by a direct eval.
+             // Additional early error rules for super within direct eval are defined in 19.2.1.1.
+-            if contains(&body, ContainsSymbol::Super) {
++            if cursor.saw_super() && contains(&body, ContainsSymbol::Super) {
+                 return Err(Error::general("invalid super usage", Position::new(1, 1)));
+             }
+             // It is a Syntax Error if StatementList Contains NewTarget unless the source text containing NewTarget
+             // is eval code that is being processed by a direct eval.
+             // Additional early error rules for NewTarget in direct eval are defined in 19.2.1.1.
+-            if contains(&body, ContainsSymbol::NewTarget) {
++            if cursor.saw_new_target() && contains(&body, ContainsSymbol::NewTarget) {
+                 return Err(Error::general(
+                     "invalid new.target usage",
+                     Position::new(1, 1),
+@@ -416,8 +448,11 @@ where
+
+             // It is a Syntax Error if AllPrivateIdentifiersValid of StatementList with
+             // argument « » is false unless the source text containing ScriptBody is
+-            // eval code that is being processed by a direct eval.
+-            if !all_private_identifiers_valid(&body, Vec::new()) {
++            // eval code that is being processed by a direct eval. A body that never lexed
++            // a private identifier token cannot contain a private name node.
++            if cursor.saw_private_identifier()
++                && !all_private_identifiers_valid(&body, Vec::new())
++            {
+                 return Err(Error::general(
+                     "invalid private identifier usage",
+                     Position::new(1, 1),
+@@ -425,14 +460,16 @@ where
+             }
+         }
+
+-        if let Err(error) = check_labels(&body) {
++        if cursor.needs_label_check()
++            && let Err(error) = check_labels(&body)
++        {
+             return Err(Error::lex(LexError::Syntax(
+                 error.message(interner).into(),
+                 Position::new(1, 1),
+             )));
+         }
+
+-        if contains_invalid_object_literal(&body) {
++        if has_cover_initialized_name && contains_invalid_object_literal(&body) {
+             return Err(Error::lex(LexError::Syntax(
+                 "invalid object literal in script statement list".into(),
+                 Position::new(1, 1),
+@@ -458,106 +495,206 @@ where
+ {
+     type Output = ModuleParseOutput;
+
++    #[inline(never)]
+     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+-        cursor.set_module();
++        let module = parse_module_body(cursor, interner)?;
++        let saw_private_identifier = cursor.saw_private_identifier();
++        validate_module(
++            &module,
++            interner,
++            saw_private_identifier,
++            cursor.saw_super(),
++            cursor.saw_new_target(),
++            cursor.needs_label_check(),
++        )?;
++        let source = cursor.take_source();
++        Ok((module, source))
++    }
++}
+
+-        let module = boa_ast::Module::new(ModuleItemList.parse(cursor, interner)?);
++/// Parses the module item list into a `Module`, before the module early-error checks.
++#[inline(never)]
++fn parse_module_body<R: ReadChar>(
++    cursor: &mut Cursor<R>,
++    interner: &mut Interner,
++) -> ParseResult<boa_ast::Module> {
++    cursor.set_module();
++    Ok(boa_ast::Module::new(ModuleItemList.parse(cursor, interner)?))
++}
+
+-        // It is a Syntax Error if the LexicallyDeclaredNames of ModuleItemList contains any duplicate entries.
+-        let mut bindings = FxHashSet::default();
+-        for name in lexically_declared_names(&module) {
+-            if !bindings.insert(name) {
+-                return Err(Error::general(
+-                    format!(
+-                        "lexical name `{}` declared multiple times",
+-                        interner.resolve_expect(name)
+-                    ),
+-                    Position::new(1, 1),
+-                ));
+-            }
+-        }
++/// Runs the module early-error checks, split from the body parse.
++#[inline(never)]
++fn validate_module(
++    module: &boa_ast::Module,
++    interner: &Interner,
++    saw_private_identifier: bool,
++    saw_super: bool,
++    saw_new_target: bool,
++    needs_label_check: bool,
++) -> ParseResult<()> {
++    validate_module_bindings(module, interner)?;
++    validate_module_items(
++        module,
++        interner,
++        saw_private_identifier,
++        saw_super,
++        saw_new_target,
++        needs_label_check,
++    )
++}
+
+-        // It is a Syntax Error if any element of the LexicallyDeclaredNames of ModuleItemList also occurs in the
+-        // VarDeclaredNames of ModuleItemList.
+-        for name in var_declared_names(&module) {
+-            if !bindings.insert(name) {
+-                return Err(Error::general(
+-                    format!(
+-                        "lexical name `{}` declared multiple times",
+-                        interner.resolve_expect(name)
+-                    ),
+-                    Position::new(1, 1),
+-                ));
+-            }
+-        }
++/// Checks the declared and exported names of a module.
++#[inline(never)]
++fn validate_module_bindings(module: &boa_ast::Module, interner: &Interner) -> ParseResult<()> {
++    let bindings = validate_module_lex_var_conflicts(module, interner)?;
++    validate_module_exported_names(module, interner)?;
++    validate_module_exported_bindings(module, &bindings, interner)
++}
+
+-        // It is a Syntax Error if the ExportedNames of ModuleItemList contains any duplicate entries.
+-        {
+-            let mut exported_names = FxHashSet::default();
+-            for name in module.items().exported_names() {
+-                if !exported_names.insert(name) {
+-                    return Err(Error::general(
+-                        format!(
+-                            "exported name `{}` declared multiple times",
+-                            interner.resolve_expect(name)
+-                        ),
+-                        Position::new(1, 1),
+-                    ));
+-                }
+-            }
++/// Checks lexical declarations don't duplicate each other or var declarations.
++#[inline(never)]
++fn validate_module_lex_var_conflicts(
++    module: &boa_ast::Module,
++    interner: &Interner,
++) -> ParseResult<FxHashSet<Sym>> {
++    // It is a Syntax Error if the LexicallyDeclaredNames of ModuleItemList contains any duplicate entries.
++    let mut bindings = FxHashSet::default();
++    for name in lexically_declared_names(module) {
++        if !bindings.insert(name) {
++            return Err(duplicate_module_name_error(name, interner));
+         }
++    }
+
+-        // It is a Syntax Error if any element of the ExportedBindings of ModuleItemList does not also occur in either
+-        // the VarDeclaredNames of ModuleItemList, or the LexicallyDeclaredNames of ModuleItemList.
+-        for name in module.items().exported_bindings() {
+-            if !bindings.contains(&name) {
+-                return Err(Error::general(
+-                    format!(
+-                        "could not find the exported binding `{}` in the declared names of the module",
+-                        interner.resolve_expect(name)
+-                    ),
+-                    Position::new(1, 1),
+-                ));
+-            }
++    // It is a Syntax Error if any element of the LexicallyDeclaredNames of ModuleItemList also occurs in the
++    // VarDeclaredNames of ModuleItemList.
++    for name in var_declared_names(module) {
++        if !bindings.insert(name) {
++            return Err(duplicate_module_name_error(name, interner));
+         }
++    }
+
+-        // It is a Syntax Error if ModuleItemList Contains super.
+-        if contains(&module, ContainsSymbol::Super) {
+-            return Err(Error::general(
+-                "module cannot contain `super` on the top-level",
+-                Position::new(1, 1),
+-            ));
++    Ok(bindings)
++}
++
++/// Checks the exported names of a module are unique.
++#[inline(never)]
++fn validate_module_exported_names(
++    module: &boa_ast::Module,
++    interner: &Interner,
++) -> ParseResult<()> {
++    // It is a Syntax Error if the ExportedNames of ModuleItemList contains any duplicate entries.
++    let mut exported_names = FxHashSet::default();
++    for name in module.items().exported_names() {
++        if !exported_names.insert(name) {
++            return Err(duplicate_exported_name_error(name, interner));
+         }
++    }
+
+-        // It is a Syntax Error if ModuleItemList Contains NewTarget.
+-        if contains(&module, ContainsSymbol::NewTarget) {
+-            return Err(Error::general(
+-                "module cannot contain `new.target` on the top-level",
+-                Position::new(1, 1),
+-            ));
++    Ok(())
++}
++
++/// Checks every exported binding is declared in the module.
++#[inline(never)]
++fn validate_module_exported_bindings(
++    module: &boa_ast::Module,
++    bindings: &FxHashSet<Sym>,
++    interner: &Interner,
++) -> ParseResult<()> {
++    // It is a Syntax Error if any element of the ExportedBindings of ModuleItemList does not also occur in either
++    // the VarDeclaredNames of ModuleItemList, or the LexicallyDeclaredNames of ModuleItemList.
++    for name in module.items().exported_bindings() {
++        if !bindings.contains(&name) {
++            return Err(missing_exported_binding_error(name, interner));
+         }
++    }
++
++    Ok(())
++}
++
++/// Checks the top-level constructs a module cannot contain.
++#[inline(never)]
++fn validate_module_items(
++    module: &boa_ast::Module,
++    interner: &Interner,
++    saw_private_identifier: bool,
++    saw_super: bool,
++    saw_new_target: bool,
++    needs_label_check: bool,
++) -> ParseResult<()> {
++    // It is a Syntax Error if ModuleItemList Contains super.
++    if saw_super && contains(module, ContainsSymbol::Super) {
++        return Err(Error::general(
++            "module cannot contain `super` on the top-level",
++            Position::new(1, 1),
++        ));
++    }
++
++    // It is a Syntax Error if ModuleItemList Contains NewTarget.
++    if saw_new_target && contains(module, ContainsSymbol::NewTarget) {
++        return Err(Error::general(
++            "module cannot contain `new.target` on the top-level",
++            Position::new(1, 1),
++        ));
++    }
+
+-        // It is a Syntax Error if ContainsDuplicateLabels of ModuleItemList with argument « » is true.
+-        // It is a Syntax Error if ContainsUndefinedBreakTarget of ModuleItemList with argument « » is true.
+-        // It is a Syntax Error if ContainsUndefinedContinueTarget of ModuleItemList with arguments « » and « » is true.
+-        check_labels(&module).map_err(|error| {
++    // It is a Syntax Error if ContainsDuplicateLabels of ModuleItemList with argument « » is true.
++    // It is a Syntax Error if ContainsUndefinedBreakTarget of ModuleItemList with argument « » is true.
++    // It is a Syntax Error if ContainsUndefinedContinueTarget of ModuleItemList with arguments « » and « » is true.
++    if needs_label_check {
++        check_labels(module).map_err(|error| {
+             Error::lex(LexError::Syntax(
+                 error.message(interner).into(),
+                 Position::new(1, 1),
+             ))
+         })?;
++    }
+
+-        // It is a Syntax Error if AllPrivateIdentifiersValid of ModuleItemList with argument « » is false.
+-        if !all_private_identifiers_valid(&module, Vec::new()) {
+-            return Err(Error::general(
+-                "invalid private identifier usage",
+-                Position::new(1, 1),
+-            ));
+-        }
+-
+-        let source = cursor.take_source();
+-        Ok((module, source))
++    // It is a Syntax Error if AllPrivateIdentifiersValid of ModuleItemList with argument « » is false.
++    // A module that never lexed a private identifier token cannot contain a private name node.
++    if saw_private_identifier && !all_private_identifiers_valid(module, Vec::new()) {
++        return Err(Error::general(
++            "invalid private identifier usage",
++            Position::new(1, 1),
++        ));
+     }
++
++    Ok(())
++}
++
++#[cold]
++#[inline(never)]
++fn duplicate_module_name_error(name: Sym, interner: &Interner) -> Error {
++    Error::general(
++        format!(
++            "lexical name `{}` declared multiple times",
++            interner.resolve_expect(name)
++        ),
++        Position::new(1, 1),
++    )
++}
++
++#[cold]
++#[inline(never)]
++fn duplicate_exported_name_error(name: Sym, interner: &Interner) -> Error {
++    Error::general(
++        format!(
++            "exported name `{}` declared multiple times",
++            interner.resolve_expect(name)
++        ),
++        Position::new(1, 1),
++    )
++}
++
++#[cold]
++#[inline(never)]
++fn missing_exported_binding_error(name: Sym, interner: &Interner) -> Error {
++    Error::general(
++        format!(
++            "could not find the exported binding `{}` in the declared names of the module",
++            interner.resolve_expect(name)
++        ),
++        Position::new(1, 1),
++    )
+ }
+
+ /// Helper to check if any parameter names are declared in the given list.
+@@ -569,26 +706,102 @@ fn name_in_lexically_declared_names(
+ ) -> ParseResult<()> {
+     for name in bound_names {
+         if lexical_names.contains(name) {
+-            return Err(Error::general(
+-                format!(
+-                    "formal parameter `{}` declared in lexically declared names",
+-                    interner.resolve_expect(*name)
+-                ),
+-                position,
+-            ));
++            return Err(formal_param_lexical_error(*name, position, interner));
+         }
+     }
+     Ok(())
+ }
+
++/// Builds the error for a parameter name that is also lexically declared.
++#[cold]
++#[inline(never)]
++fn formal_param_lexical_error(name: Sym, position: Position, interner: &Interner) -> Error {
++    Error::general(
++        format!(
++            "formal parameter `{}` declared in lexically declared names",
++            interner.resolve_expect(name)
++        ),
++        position,
++    )
++}
++
++/// Checks parameter names against a function body's top-level lexical names,
++/// avoiding temporary lists when both sides are plain identifiers.
++pub(in crate::parser) fn params_in_lexically_declared_names(
++    params: &FormalParameterList,
++    body: &FunctionBody,
++    position: Position,
++    interner: &Interner,
++) -> ParseResult<()> {
++    let params_slice = params.as_ref();
++    if params_slice
++        .iter()
++        .all(|parameter| matches!(parameter.variable().binding(), Binding::Identifier(_)))
++    {
++        for parameter in params_slice {
++            let Binding::Identifier(ident) = parameter.variable().binding() else {
++                unreachable!("checked all parameters above");
++            };
++            let name = ident.sym();
++            for item in body.statements() {
++                let StatementListItem::Declaration(declaration) = item else {
++                    continue;
++                };
++                match declaration.as_ref() {
++                    Declaration::Lexical(lexical) => {
++                        for variable in lexical.variable_list().as_ref() {
++                            match variable.binding() {
++                                Binding::Identifier(bound) => {
++                                    if bound.sym() == name {
++                                        return Err(formal_param_lexical_error(
++                                            name, position, interner,
++                                        ));
++                                    }
++                                }
++                                Binding::Pattern(_) => {
++                                    return params_in_lexically_declared_names_slow(
++                                        params, body, position, interner,
++                                    );
++                                }
++                            }
++                        }
++                    }
++                    Declaration::ClassDeclaration(class) if class.name().sym() == name => {
++                        return Err(formal_param_lexical_error(name, position, interner));
++                    }
++                    _ => {}
++                }
++            }
++        }
++        return Ok(());
++    }
++    params_in_lexically_declared_names_slow(params, body, position, interner)
++}
++
++/// Slow path of [`params_in_lexically_declared_names`] for pattern bindings.
++#[inline(never)]
++fn params_in_lexically_declared_names_slow(
++    params: &FormalParameterList,
++    body: &FunctionBody,
++    position: Position,
++    interner: &Interner,
++) -> ParseResult<()> {
++    name_in_lexically_declared_names(
++        &bound_names(params),
++        &lexically_declared_names(body),
++        position,
++        interner,
++    )
++}
++
+ /// Trait to reduce boilerplate in the parser.
+ trait OrAbrupt<T> {
+-    /// Will convert an `Ok(None)` to an [`Error::AbruptEnd`] or return the inner type if not.
++    /// Will convert an `Ok(None)` to an [`Error::abrupt_end`] or return the inner type if not.
+     fn or_abrupt(self) -> ParseResult<T>;
+ }
+
+ impl<T> OrAbrupt<T> for ParseResult<Option<T>> {
+     fn or_abrupt(self) -> ParseResult<T> {
+-        self?.ok_or(Error::AbruptEnd)
++        self?.ok_or_else(Error::abrupt_end)
+     }
+ }
