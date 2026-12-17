@@ -1,0 +1,2057 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 22:59:44 +0000
+Subject: [PATCH] vm,compiler: add GetThisPropertyByName, SetThisPropertyByName
+ and fused property-branch opcodes
+
+---
+ src/builtins/function/mod.rs          |  24 +-
+ src/bytecompiler/class.rs             |  11 +-
+ src/bytecompiler/expression/assign.rs |   7 +
+ src/bytecompiler/mod.rs               | 126 +++++--
+ src/fast_compile/emit.rs              | 124 +++++--
+ src/vm/code_block.rs                  |  27 +-
+ src/vm/flowgraph/mod.rs               |  12 +-
+ src/vm/mod.rs                         | 501 ++++++++++++++++++++++----
+ src/vm/numeric.rs                     | 100 ++++-
+ src/vm/opcode/environment/mod.rs      |  39 +-
+ src/vm/opcode/get/property.rs         | 114 +++++-
+ src/vm/opcode/mod.rs                  |  26 +-
+ src/vm/opcode/set/property.rs         |  21 ++
+ src/vm/simple_prop.rs                 |  82 +++++
+ src/vm/tests.rs                       | 281 +++++++++++++++
+ 15 files changed, 1305 insertions(+), 190 deletions(-)
+
+diff --git a/src/builtins/function/mod.rs b/src/builtins/function/mod.rs
+index e5a7fe3..cfa5c0f 100644
+--- a/src/builtins/function/mod.rs
++++ b/src/builtins/function/mod.rs
+@@ -2477,14 +2477,26 @@ mod simple_construct {
+                     }
+                     regs[dst] = RegSource::Const(ConstructConst::Literal(index));
+                 }
+-                Opcode::SetPropertyByName => {
+-                    let value = take_reg(bytes, &mut pc)?;
+-                    let object = take_reg(bytes, &mut pc)?;
+-                    let ic_index = take_u32(bytes, &mut pc)?;
+-                    if value >= register_count || object >= register_count {
++                Opcode::SetPropertyByName | Opcode::SetThisPropertyByName => {
++                    let (value, object, ic_index) = if opcode == Opcode::SetThisPropertyByName {
++                        let value = take_reg(bytes, &mut pc)?;
++                        let ic_index = take_u32(bytes, &mut pc)?;
++                        (value, None, ic_index)
++                    } else {
++                        let value = take_reg(bytes, &mut pc)?;
++                        let object = take_reg(bytes, &mut pc)?;
++                        let ic_index = take_u32(bytes, &mut pc)?;
++                        if object >= register_count {
++                            return None;
++                        }
++                        (value, Some(object), ic_index)
++                    };
++                    if value >= register_count {
+                         return None;
+                     }
+-                    if !matches!(regs[object], RegSource::This) {
++                    if let Some(object) = object
++                        && !matches!(regs[object], RegSource::This)
++                    {
+                         return None;
+                     }
+                     let source = match regs[value] {
+diff --git a/src/bytecompiler/class.rs b/src/bytecompiler/class.rs
+index b9b485e..6a570dc 100644
+--- a/src/bytecompiler/class.rs
++++ b/src/bytecompiler/class.rs
+@@ -202,6 +202,11 @@ impl ByteCompiler<'_> {
+         );
+
+         compiler.code_block_flags |= CodeBlockFlags::IS_CLASS_CONSTRUCTOR;
++        // Known before the body: a derived `this` must stay on the binding path.
++        compiler.code_block_flags.set(
++            CodeBlockFlags::IS_DERIVED_CONSTRUCTOR,
++            class.super_ref.is_some(),
++        );
+
+         if let Some(expr) = &class.constructor {
+             // A base frame already holds this. Follow the analyzer's scope
+@@ -250,12 +255,6 @@ impl ByteCompiler<'_> {
+             );
+         }
+
+-        // 17. If ClassHeritageopt is present, set F.[[ConstructorKind]] to derived.
+-        compiler.code_block_flags.set(
+-            CodeBlockFlags::IS_DERIVED_CONSTRUCTOR,
+-            class.super_ref.is_some(),
+-        );
+-
+         let code = compiler.finish_gc();
+         self.push_function_to_constants(code)
+     }
+diff --git a/src/bytecompiler/expression/assign.rs b/src/bytecompiler/expression/assign.rs
+index ac53faf..4038361 100644
+--- a/src/bytecompiler/expression/assign.rs
++++ b/src/bytecompiler/expression/assign.rs
+@@ -526,6 +526,13 @@ impl ByteCompiler<'_> {
+         rhs: &Expression,
+         dst: Option<&Register>,
+     ) {
++        if matches!(access.target(), Expression::This(_)) && self.can_fuse_this() {
++            self.emit_simple_property_value(rhs, dst, |compiler, value| {
++                let value = Register::persistent(u32::from(value));
++                compiler.emit_set_this_property_by_name(&value, name.sym());
++            });
++            return;
++        }
+         let base_local = self.lookup_local_operand(access.target());
+         let reuse_base = base_local.is_some()
+             && match access.target() {
+diff --git a/src/bytecompiler/mod.rs b/src/bytecompiler/mod.rs
+index 53f6569..6fd393d 100644
+--- a/src/bytecompiler/mod.rs
++++ b/src/bytecompiler/mod.rs
+@@ -66,6 +66,7 @@ use boa_ast::{
+             Assign, Binary,
+             assign::{AssignOp, AssignTarget},
+             binary::{BinaryOp, RelationalOp},
++            unary::UnaryOp,
+             update::{UpdateOp, UpdateTarget},
+         },
+     },
+@@ -2200,6 +2201,38 @@ impl<'ctx> ByteCompiler<'ctx> {
+         }
+     }
+
++    /// Reserve an inline-cache slot for `ident` and return its index and name.
++    fn push_property_ic(&mut self, ident: Sym) -> (crate::vm::opcode::IndexOperand, JsString) {
++        let ic_index = self.ic.len() as u32;
++        let name_index = self.get_or_insert_name(ident);
++        let name = match &self.constants[name_index as usize] {
++            Constant::String(name) => name.clone_ref(),
++            _ => unreachable!("there should be a string at index"),
++        };
++        self.ic.push(name.clone_ref());
++        (ic_index.into(), name)
++    }
++
++    /// `this` is bound at frame entry outside arrows and derived constructors.
++    pub(crate) fn can_fuse_this(&self) -> bool {
++        self.this_mode != ThisMode::Lexical
++            && !self
++                .code_block_flags
++                .contains(CodeBlockFlags::IS_DERIVED_CONSTRUCTOR)
++    }
++
++    fn emit_get_this_property_by_name(&mut self, dst: &Register, ident: Sym) {
++        let (ic_index, _) = self.push_property_ic(ident);
++        self.bytecode
++            .emit_get_this_property_by_name(dst.variable(), ic_index);
++    }
++
++    pub(crate) fn emit_set_this_property_by_name(&mut self, value: &Register, ident: Sym) {
++        let (ic_index, _) = self.push_property_ic(ident);
++        self.bytecode
++            .emit_set_this_property_by_name(value.variable(), ic_index);
++    }
++
+     fn emit_get_property_by_name(
+         &mut self,
+         dst: &Register,
+@@ -2207,34 +2240,27 @@ impl<'ctx> ByteCompiler<'ctx> {
+         value: &Register,
+         ident: Sym,
+     ) {
+-        let ic_index = self.ic.len() as u32;
+-
+-        let name_index = self.get_or_insert_name(ident);
+-        let name = match &self.constants[name_index as usize] {
+-            Constant::String(name) => name.clone_ref(),
+-            _ => unreachable!("there should be a string at index"),
+-        };
+-        let is_length = receiver.is_none() && &name == &StaticJsStrings::LENGTH;
+-        self.ic.push(name);
++        let (ic_index, name) = self.push_property_ic(ident);
++        let is_length = receiver.is_none() && name == StaticJsStrings::LENGTH;
+
+         if let Some(receiver) = receiver {
+             self.bytecode.emit_get_property_by_name_with_this(
+                 dst.variable(),
+                 receiver.variable(),
+                 value.variable(),
+-                ic_index.into(),
++                ic_index,
+             );
+         } else if is_length {
+             self.bytecode.emit_get_length_property(
+                 dst.variable(),
+                 value.variable(),
+-                ic_index.into(),
++                ic_index,
+             );
+         } else {
+             self.bytecode.emit_get_property_by_name(
+                 dst.variable(),
+                 value.variable(),
+-                ic_index.into(),
++                ic_index,
+             );
+         }
+     }
+@@ -2246,27 +2272,20 @@ impl<'ctx> ByteCompiler<'ctx> {
+         object: &Register,
+         ident: Sym,
+     ) {
+-        let ic_index = self.ic.len() as u32;
+-
+-        let name_index = self.get_or_insert_name(ident);
+-        let name = match &self.constants[name_index as usize] {
+-            Constant::String(name) => name.clone_ref(),
+-            _ => unreachable!("there should be a string at index"),
+-        };
+-        self.ic.push(name);
++        let (ic_index, _) = self.push_property_ic(ident);
+
+         if let Some(receiver) = receiver {
+             self.bytecode.emit_set_property_by_name_with_this(
+                 value.variable(),
+                 receiver.variable(),
+                 object.variable(),
+-                ic_index.into(),
++                ic_index,
+             );
+         } else {
+             self.bytecode.emit_set_property_by_name(
+                 value.variable(),
+                 object.variable(),
+-                ic_index.into(),
++                ic_index,
+             );
+         }
+     }
+@@ -2434,6 +2453,11 @@ impl<'ctx> ByteCompiler<'ctx> {
+         {
+             return label;
+         }
++        if hoisted.is_none()
++            && let Some(label) = self.try_fused_property_branch(condition)
++        {
++            return label;
++        }
+         // Fallback: compile expr + jump_if_false
+         let value = self.register_allocator.alloc();
+         self.compile_expr(condition, &value);
+@@ -2442,6 +2466,47 @@ impl<'ctx> ByteCompiler<'ctx> {
+         label
+     }
+
++    /// Emits a fused property read and conditional branch for `obj.name` and `!obj.name`.
++    fn try_fused_property_branch(&mut self, condition: &Expression) -> Option<Label> {
++        let (access, jump_on_true) = match condition.flatten() {
++            Expression::PropertyAccess(PropertyAccess::Simple(access)) => (access, false),
++            Expression::Unary(unary) if unary.op() == UnaryOp::Not => {
++                let Expression::PropertyAccess(PropertyAccess::Simple(access)) =
++                    unary.target().flatten()
++                else {
++                    return None;
++                };
++                (access, true)
++            }
++            _ => return None,
++        };
++        let PropertyAccessField::Const(ident) = access.field() else {
++            return None;
++        };
++        if ident.to_js_string(self.interner()) == StaticJsStrings::LENGTH {
++            return None;
++        }
++        let object = self.register_allocator.alloc();
++        self.compile_expr(access.target(), &object);
++        let (ic_index, _) = self.push_property_ic(ident.sym());
++        let index = self.next_opcode_location();
++        if jump_on_true {
++            self.bytecode.emit_get_property_by_name_jump_if_true(
++                Self::DUMMY_ADDRESS,
++                object.variable(),
++                ic_index,
++            );
++        } else {
++            self.bytecode.emit_get_property_by_name_jump_if_false(
++                Self::DUMMY_ADDRESS,
++                object.variable(),
++                ic_index,
++            );
++        }
++        self.register_allocator.dealloc(object);
++        Some(Label { index })
++    }
++
+     /// Try to hoist a constant operand from a loop condition into a register
+     /// that is loaded once before the loop, rather than on every iteration.
+     ///
+@@ -2695,15 +2760,20 @@ impl<'ctx> ByteCompiler<'ctx> {
+     fn access_get_simple_property(&mut self, access: &SimplePropertyAccess, dst: &Register) {
+         let mut compiler = self.position_guard_at(Self::property_field_start(access.field()));
+
+-        // A temporary may hold the receiver until the read succeeds.
+-        // A persistent local must still have its old value on throw.
+         if matches!(access.target(), Expression::This(_))
+-            && !dst.is_persistent()
++            && compiler.can_fuse_this()
+             && let PropertyAccessField::Const(ident) = access.field()
+         {
+-            compiler.compile_expr(access.target(), dst);
+-            compiler.emit_get_property_by_name(dst, None, dst, ident.sym());
+-            return;
++            if ident.to_js_string(compiler.interner()) == StaticJsStrings::LENGTH {
++                if !dst.is_persistent() {
++                    compiler.compile_expr(access.target(), dst);
++                    compiler.emit_get_property_by_name(dst, None, dst, ident.sym());
++                    return;
++                }
++            } else {
++                compiler.emit_get_this_property_by_name(dst, ident.sym());
++                return;
++            }
+         }
+
+         // Keep the original base across a key that could reassign it. Uncaptured
+diff --git a/src/fast_compile/emit.rs b/src/fast_compile/emit.rs
+index 6fc34c4..5cbc608 100644
+--- a/src/fast_compile/emit.rs
++++ b/src/fast_compile/emit.rs
+@@ -874,6 +874,36 @@ impl<'a, 'i> Emitter<'a, 'i> {
+         self.emit_binding_access(BindingAccess::GetName, bk, dst);
+     }
+
++    /// Reserve an inline-cache slot for `ident` and return its index and name.
++    fn push_property_ic(&mut self, ident: Sym) -> (IndexOperand, JsString) {
++        let ic_index = self.ic.len() as u32;
++        let name_index = self.get_or_insert_name(ident);
++        let name = match &self.constants[name_index as usize] {
++            Constant::String(s) => s.clone_ref(),
++            _ => unreachable!(),
++        };
++        self.ic.push(name.clone_ref());
++        (ic_index.into(), name)
++    }
++
++    /// `this` is bound at frame entry outside arrows and derived constructors.
++    fn can_fuse_this(&self) -> bool {
++        self.this_mode != ThisMode::Lexical
++            && !self.flags.contains(CodeBlockFlags::IS_DERIVED_CONSTRUCTOR)
++    }
++
++    fn emit_get_this_property_by_name(&mut self, dst: &Register, ident: Sym) {
++        let (ic_index, _) = self.push_property_ic(ident);
++        self.bytecode
++            .emit_get_this_property_by_name(dst.variable(), ic_index);
++    }
++
++    fn emit_set_this_property_by_name(&mut self, value: &Register, ident: Sym) {
++        let (ic_index, _) = self.push_property_ic(ident);
++        self.bytecode
++            .emit_set_this_property_by_name(value.variable(), ic_index);
++    }
++
+     fn emit_get_property_by_name(
+         &mut self,
+         dst: &Register,
+@@ -881,32 +911,26 @@ impl<'a, 'i> Emitter<'a, 'i> {
+         value: &Register,
+         ident: Sym,
+     ) {
+-        let ic_index = self.ic.len() as u32;
+-        let name_index = self.get_or_insert_name(ident);
+-        let name = match &self.constants[name_index as usize] {
+-            Constant::String(s) => s.clone_ref(),
+-            _ => unreachable!(),
+-        };
++        let (ic_index, name) = self.push_property_ic(ident);
+         let is_length = receiver.is_none() && name == StaticJsStrings::LENGTH;
+-        self.ic.push(name);
+         if let Some(receiver) = receiver {
+             self.bytecode.emit_get_property_by_name_with_this(
+                 dst.variable(),
+                 receiver.variable(),
+                 value.variable(),
+-                ic_index.into(),
++                ic_index,
+             );
+         } else if is_length {
+             self.bytecode.emit_get_length_property(
+                 dst.variable(),
+                 value.variable(),
+-                ic_index.into(),
++                ic_index,
+             );
+         } else {
+             self.bytecode.emit_get_property_by_name(
+                 dst.variable(),
+                 value.variable(),
+-                ic_index.into(),
++                ic_index,
+             );
+         }
+     }
+@@ -918,25 +942,19 @@ impl<'a, 'i> Emitter<'a, 'i> {
+         object: &Register,
+         ident: Sym,
+     ) {
+-        let ic_index = self.ic.len() as u32;
+-        let name_index = self.get_or_insert_name(ident);
+-        let name = match &self.constants[name_index as usize] {
+-            Constant::String(s) => s.clone_ref(),
+-            _ => unreachable!(),
+-        };
+-        self.ic.push(name);
++        let (ic_index, _) = self.push_property_ic(ident);
+         if let Some(receiver) = receiver {
+             self.bytecode.emit_set_property_by_name_with_this(
+                 value.variable(),
+                 receiver.variable(),
+                 object.variable(),
+-                ic_index.into(),
++                ic_index,
+             );
+         } else {
+             self.bytecode.emit_set_property_by_name(
+                 value.variable(),
+                 object.variable(),
+-                ic_index.into(),
++                ic_index,
+             );
+         }
+     }
+@@ -1393,10 +1411,17 @@ impl<'a, 'i> Emitter<'a, 'i> {
+         let target = n.x[0];
+         let sym = self.sym(n.x[1]);
+         self.with_pos(field_pos, |this| {
+-            if this.arena.exprs[target as usize].tag == etag::THIS && !dst.is_persistent() {
+-                this.emit_expr(target, dst);
+-                this.emit_get_property_by_name(dst, None, dst, sym);
+-                return;
++            if this.arena.exprs[target as usize].tag == etag::THIS && this.can_fuse_this() {
++                if this.name_js(sym) == StaticJsStrings::LENGTH {
++                    if !dst.is_persistent() {
++                        this.emit_expr(target, dst);
++                        this.emit_get_property_by_name(dst, None, dst, sym);
++                        return;
++                    }
++                } else {
++                    this.emit_get_this_property_by_name(dst, sym);
++                    return;
++                }
+             }
+             this.compile_read_register(target, true, |this2, object| {
+                 this2.emit_get_property_by_name(dst, None, object, sym);
+@@ -1885,6 +1910,13 @@ impl<'a, 'i> Emitter<'a, 'i> {
+             etag::MEMBER => {
+                 let target = ln.x[0];
+                 let sym = self.sym(ln.x[1]);
++                if self.arena.exprs[target as usize].tag == etag::THIS && self.can_fuse_this() {
++                    self.emit_simple_property_value(rhs, dst, |this2, value_op| {
++                        let value = Register::persistent(u32::from(value_op));
++                        this2.emit_set_this_property_by_name(&value, sym);
++                    });
++                    return;
++                }
+                 let base_local = self.lookup_local_operand(target);
+                 let reuse = base_local.is_some()
+                     && match self.arena.exprs[target as usize].tag {
+@@ -2113,6 +2145,11 @@ impl<'a, 'i> Emitter<'a, 'i> {
+         {
+             return self.emit_fused_comparison_branch(cond, hoisted);
+         }
++        if hoisted.is_none()
++            && let Some(label) = self.try_fused_property_branch(cond)
++        {
++            return label;
++        }
+         let value = self.alloc();
+         self.emit_expr(cond, &value);
+         let label = self.jump_if_false(&value);
+@@ -2120,6 +2157,47 @@ impl<'a, 'i> Emitter<'a, 'i> {
+         label
+     }
+
++    /// Emits a fused property read and conditional branch for `obj.name` and `!obj.name`.
++    fn try_fused_property_branch(&mut self, cond: ExprId) -> Option<Address> {
++        let n = self.arena.exprs[cond as usize];
++        let (member_expr, jump_on_true) = match n.tag {
++            etag::MEMBER => (cond, false),
++            etag::UNARY if n.flags == unop::NOT => {
++                let target = n.x[0];
++                if self.arena.exprs[target as usize].tag != etag::MEMBER {
++                    return None;
++                }
++                (target, true)
++            }
++            _ => return None,
++        };
++        let m = self.arena.exprs[member_expr as usize];
++        let target = m.x[0];
++        let sym = self.sym(m.x[1]);
++        if self.name_js(sym) == StaticJsStrings::LENGTH {
++            return None;
++        }
++        let object = self.alloc();
++        self.emit_expr(target, &object);
++        let (ic_index, _) = self.push_property_ic(sym);
++        let at = self.next_loc();
++        if jump_on_true {
++            self.bytecode.emit_get_property_by_name_jump_if_true(
++                DUMMY,
++                object.variable(),
++                ic_index,
++            );
++        } else {
++            self.bytecode.emit_get_property_by_name_jump_if_false(
++                DUMMY,
++                object.variable(),
++                ic_index,
++            );
++        }
++        self.dealloc(object);
++        Some(at)
++    }
++
+     fn emit_fused_comparison_branch(
+         &mut self,
+         cond: ExprId,
+diff --git a/src/vm/code_block.rs b/src/vm/code_block.rs
+index e2de7a9..b5bba5d 100644
+--- a/src/vm/code_block.rs
++++ b/src/vm/code_block.rs
+@@ -894,6 +894,19 @@ impl CodeBlock {
+             | Instruction::JumpIfNotEqual { address, lhs, rhs } => {
+                 format!("lhs:{lhs}, rhs:{rhs}, address:{address}")
+             }
++            Instruction::GetPropertyByNameJumpIfFalse {
++                address,
++                object,
++                ic_index,
++            }
++            | Instruction::GetPropertyByNameJumpIfTrue {
++                address,
++                object,
++                ic_index,
++            } => {
++                let ic = &self.body().ic_names[u32::from(*ic_index) as usize].display_escaped();
++                format!("object:{object}, ic:{ic}, address:{address}")
++            }
+             Instruction::Case {
+                 address,
+                 value,
+@@ -1068,6 +1081,14 @@ impl CodeBlock {
+                 let ic = &self.body().ic_names[u32::from(*ic_index) as usize].display_escaped();
+                 format!("dst:{dst}, receiver:{receiver}, value:{value}, ic:{ic}")
+             }
++            Instruction::GetThisPropertyByName { dst, ic_index } => {
++                let ic = &self.body().ic_names[u32::from(*ic_index) as usize].display_escaped();
++                format!("dst:{dst}, ic:{ic}")
++            }
++            Instruction::SetThisPropertyByName { value, ic_index } => {
++                let ic = &self.body().ic_names[u32::from(*ic_index) as usize].display_escaped();
++                format!("value:{value}, ic:{ic}")
++            }
+             Instruction::SetPropertyByName {
+                 value,
+                 object,
+@@ -1332,11 +1353,7 @@ impl CodeBlock {
+             | Instruction::Reserved52
+             | Instruction::Reserved53
+             | Instruction::Reserved54
+-            | Instruction::Reserved55
+-            | Instruction::Reserved56
+-            | Instruction::Reserved57
+-            | Instruction::Reserved58
+-            | Instruction::Reserved59 => unreachable!("Reserved opcodes are unreachable"),
++            | Instruction::Reserved55 => unreachable!("Reserved opcodes are unreachable"),
+         }
+     }
+ }
+diff --git a/src/vm/flowgraph/mod.rs b/src/vm/flowgraph/mod.rs
+index a25f429..2e079b2 100644
+--- a/src/vm/flowgraph/mod.rs
++++ b/src/vm/flowgraph/mod.rs
+@@ -102,7 +102,9 @@ impl CodeBlock {
+                 | Instruction::JumpIfNotLessThanOrEqual { address, .. }
+                 | Instruction::JumpIfNotGreaterThan { address, .. }
+                 | Instruction::JumpIfNotGreaterThanOrEqual { address, .. }
+-                | Instruction::JumpIfNotEqual { address, .. } => {
++                | Instruction::JumpIfNotEqual { address, .. }
++                | Instruction::GetPropertyByNameJumpIfFalse { address, .. }
++                | Instruction::GetPropertyByNameJumpIfTrue { address, .. } => {
+                     graph.add_node(previous_pc, NodeShape::Diamond, label.into(), Color::None);
+                     graph.add_edge(
+                         previous_pc,
+@@ -206,6 +208,8 @@ impl CodeBlock {
+                 | Instruction::GetPropertyByValuePush { .. }
+                 | Instruction::SetPropertyByName { .. }
+                 | Instruction::SetPropertyByNameWithThis { .. }
++                | Instruction::GetThisPropertyByName { .. }
++                | Instruction::SetThisPropertyByName { .. }
+                 | Instruction::DefineOwnPropertyByName { .. }
+                 | Instruction::DefineClassStaticMethodByName { .. }
+                 | Instruction::DefineClassMethodByName { .. }
+@@ -429,11 +433,7 @@ impl CodeBlock {
+                 | Instruction::Reserved52
+                 | Instruction::Reserved53
+                 | Instruction::Reserved54
+-                | Instruction::Reserved55
+-                | Instruction::Reserved56
+-                | Instruction::Reserved57
+-                | Instruction::Reserved58
+-                | Instruction::Reserved59 => unreachable!("Reserved opcodes are unreachable"),
++                | Instruction::Reserved55 => unreachable!("Reserved opcodes are unreachable"),
+             }
+         }
+
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index 4b41411..90cd005 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -346,6 +346,8 @@ impl_safe_decode_tuple!(RegisterOperand, a, IndexOperand, b, IndexOperand, c);
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ impl_safe_decode_tuple!(Address, a, RegisterOperand, b, RegisterOperand, c);
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++impl_safe_decode_tuple!(Address, a, RegisterOperand, b, IndexOperand, c);
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ impl_safe_decode_tuple!(RegisterOperand, a, RegisterOperand, b, RegisterOperand, c, RegisterOperand, d);
+
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+@@ -504,6 +506,13 @@ fn drop_value(value: JsValue) {
+     }
+ }
+
++/// Drops a replaced heap value out of line so the dispatch loop needs no stack slot for it.
++#[cold]
++#[inline(never)]
++fn drop_heap_value(value: JsValue) {
++    drop(value);
++}
++
+ #[derive(Clone, Debug, Trace, Finalize)]
+ pub(crate) struct Stack {
+     stack: Vec<JsValue>,
+@@ -1809,20 +1818,66 @@ fn simple_call_kind(code: &CodeBlock) -> Option<CodeBlockFlags> {
+     } else {
+         None
+     };
+-    let this = take::<Reg>(bytes, &mut pc, Opcode::This)?;
+-    // A compound assignment reads through its saved receiver; the
+-    // expanded assignment evaluates this again for the right side.
+-    let base = if argument.is_none() && bytes.get(pc) == Some(&(Opcode::This as u8)) {
+-        take::<Reg>(bytes, &mut pc, Opcode::This)?
++    let fused_get = bytes.get(pc) == Some(&(Opcode::GetThisPropertyByName as u8));
++    let (this, base, dst, site) = if fused_get {
++        let (dst, site) =
++            take::<(Reg, Index)>(bytes, &mut pc, Opcode::GetThisPropertyByName)?;
++        (dst, dst, dst, site)
+     } else {
+-        this
++        let this = take::<Reg>(bytes, &mut pc, Opcode::This)?;
++        // A compound assignment reads through its saved receiver; the
++        // expanded assignment evaluates this again for the right side.
++        let base = if argument.is_none() && bytes.get(pc) == Some(&(Opcode::This as u8)) {
++            take::<Reg>(bytes, &mut pc, Opcode::This)?
++        } else {
++            this
++        };
++        let (dst, value, site) =
++            take::<(Reg, Reg, Index)>(bytes, &mut pc, Opcode::GetPropertyByName)?;
++        if usize::from(value) != usize::from(base) {
++            return None;
++        }
++        (this, base, dst, site)
+     };
+-    let (dst, value, site) = take::<(Reg, Reg, Index)>(bytes, &mut pc, Opcode::GetPropertyByName)?;
+-    if usize::from(value) != usize::from(base) || usize::from(site) != 0 {
++    if usize::from(site) != 0 {
+         return None;
+     }
+     let field = usize::from(dst);
+     let receiver = usize::from(this);
++    if argument.is_none() && fused_get {
++        let mut cursor = pc;
++        let update = (|| {
++            let (global, binding, mask_site) =
++                take::<(Reg, Index, Index)>(bytes, &mut cursor, Opcode::GetNameGlobal)?;
++            let op = Opcode::decode(*bytes.get(cursor)?);
++            if !matches!(op, Opcode::BitAnd | Opcode::BitOr) {
++                return None;
++            }
++            let (result, lhs, rhs) = take::<(Reg, Reg, Reg)>(bytes, &mut cursor, op)?;
++            let (value, write_site) =
++                take::<(Reg, Index)>(bytes, &mut cursor, Opcode::SetThisPropertyByName)?;
++            let global = usize::from(global);
++            let result = usize::from(result);
++            let body = code.resident_body()?;
++            if usize::from(lhs) != field
++                || usize::from(rhs) != global
++                || usize::from(value) != result
++                || usize::from(mask_site) != 1
++                || !body.bindings.get(usize::from(binding))?.is_global()
++                || code.initialized_ic(0)?.name
++                    != code.initialized_ic(write_site.into())?.name
++                || !simple_return(bytes, cursor)
++            {
++                return None;
++            }
++            let mut kind = CodeBlockFlags::FLAG_UPDATE;
++            kind.set(CodeBlockFlags::INDEX_OR_REJECTED, op == Opcode::BitAnd);
++            Some(kind)
++        })();
++        if let Some(kind) = update {
++            return Some(kind);
++        }
++    }
+     if argument.is_none() && field != receiver {
+         let body = code.resident_body()?;
+         if !body.handlers.is_empty() {
+@@ -2335,36 +2390,46 @@ fn read_predicate(
+         let op = Opcode::decode(*raw.get(pc)?);
+         pc += 1;
+         let (dst, x, boolean) = match op {
+-            Opcode::This | Opcode::GetNameGlobal => {
+-                let (obj, dst, site) = if op == Opcode::This {
+-                    let (reg, end) = Reg::safe_decode(raw, pc);
+-                    if raw.get(end) != Some(&(Opcode::GetPropertyByName as u8)) {
+-                        return reject();
++            Opcode::This | Opcode::GetThisPropertyByName | Opcode::GetNameGlobal => {
++                let (prop_obj, dst, site) = match op {
++                    Opcode::GetThisPropertyByName => {
++                        let ((dst, site), end) =
++                            <(Reg, Index) as SafeDecode>::safe_decode(raw, pc);
++                        pc = end;
++                        (&obj, dst, site)
+                     }
+-                    let ((dst, src, site), end) =
+-                        <(Reg, Reg, Index) as SafeDecode>::safe_decode(raw, end + 1);
+-                    if usize::from(reg) != usize::from(src) || usize::from(reg) != usize::from(dst)
+-                    {
+-                        return reject();
++                    Opcode::This => {
++                        let (reg, end) = Reg::safe_decode(raw, pc);
++                        if raw.get(end) != Some(&(Opcode::GetPropertyByName as u8)) {
++                            return reject();
++                        }
++                        let ((dst, src, site), end) =
++                            <(Reg, Reg, Index) as SafeDecode>::safe_decode(raw, end + 1);
++                        if usize::from(reg) != usize::from(src)
++                            || usize::from(reg) != usize::from(dst)
++                        {
++                            return reject();
++                        }
++                        pc = end;
++                        (&obj, dst, site)
+                     }
+-                    pc = end;
+-                    (&obj, dst, site)
+-                } else {
+-                    let ((dst, binding, site), end) =
+-                        <(Reg, Index, Index) as SafeDecode>::safe_decode(raw, pc);
+-                    if !body.bindings.get(usize::from(binding))?.is_global() {
+-                        return reject();
++                    _ => {
++                        let ((dst, binding, site), end) =
++                            <(Reg, Index, Index) as SafeDecode>::safe_decode(raw, pc);
++                        if !body.bindings.get(usize::from(binding))?.is_global() {
++                            return reject();
++                        }
++                        pc = end;
++                        (&global, dst, site)
+                     }
+-                    pc = end;
+-                    (&global, dst, site)
+                 };
+-                let slot = caches.get(usize::from(site))?.get_slot(obj.shape())?;
++                let slot = caches.get(usize::from(site))?.get_slot(prop_obj.shape())?;
+                 if slot.attributes.intersects(
+                     SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::PROTOTYPE,
+                 ) {
+                     return reject();
+                 }
+-                let prop = obj.properties().storage.get(slot.index as usize)?;
++                let prop = prop_obj.properties().storage.get(slot.index as usize)?;
+                 if raw.get(pc) == Some(&(Opcode::Jump as u8)) {
+                     let (target, end) = Address::safe_decode(raw, pc + 1);
+                     pc = u32::from(target) as usize;
+@@ -3200,6 +3265,249 @@ fn get_property_by_name_fast(
+     next_pc
+ }
+
++/// The cached `this.<name>` read of `GetThisPropertyByName`.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[cfg_attr(not(debug_assertions), inline(always))]
++fn get_this_property_by_name_fast(
++    context: &mut Context,
++    rp: usize,
++    fp: usize,
++    has_this_cached: bool,
++    dst: RegisterOperand,
++    ic_index: IndexOperand,
++    next_pc: usize,
++    code: &CodeBlock,
++) -> usize {
++    if !has_this_cached {
++        return NO_BYTECODE_END;
++    }
++    let Some(this) = context.vm.stack.stack.get(fp) else {
++        return NO_BYTECODE_END;
++    };
++    let cached = this
++        .with_object(|object| {
++            let ic = code.initialized_ic(ic_index.into())?;
++            let object_borrowed = object.try_borrow().ok()?;
++            let slot = ic.get_slot(object_borrowed.shape())?;
++            if slot.attributes.intersects(
++                SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::PROTOTYPE,
++            ) {
++                return None;
++            }
++            object_borrowed
++                .properties()
++                .storage
++                .get(slot.index as usize)
++                .cloned()
++        })
++        .flatten();
++    let Some(result) = cached else {
++        return NO_BYTECODE_END;
++    };
++    context.set_register_at(rp, dst.into(), result);
++    next_pc
++}
++
++/// Runs the handler table after a fused property opcode fell back, with `pc` already advanced.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn run_property_miss(
++    context: &mut Context,
++    pc: usize,
++    bytes: *const [u8],
++    opcode: Opcode,
++    next_pc: usize,
++) -> ControlFlow<CompletionRecord, usize> {
++    context.vm.frame_mut().pc = next_pc as u32;
++    run_opcode_handler(context, pc, bytes, opcode)
++}
++
++/// The boolean IC hit of `GetPropertyByNameJumpIfFalse` and `GetPropertyByNameJumpIfTrue`.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[cfg_attr(not(debug_assertions), inline(always))]
++fn get_property_by_name_bool_fast(
++    context: &Context,
++    rp: usize,
++    object: RegisterOperand,
++    ic_index: IndexOperand,
++    code: &CodeBlock,
++) -> Option<bool> {
++    let base = context.register_at(rp, object.into());
++    base.with_object(|object| {
++        let ic = code.initialized_ic(ic_index.into())?;
++        let object_borrowed = object.try_borrow().ok()?;
++        let slot = ic.get_slot(object_borrowed.shape())?;
++        if slot.attributes.intersects(
++            SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::PROTOTYPE,
++        ) {
++            return None;
++        }
++        Some(
++            object_borrowed
++                .properties()
++                .storage
++                .get(slot.index as usize)?
++                .to_boolean(),
++        )
++    })
++    .flatten()
++}
++
++/// The cached `this.<name> = value` store of `SetThisPropertyByName`.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[cfg_attr(not(debug_assertions), inline(always))]
++fn set_this_property_by_name_fast(
++    context: &mut Context,
++    rp: usize,
++    fp: usize,
++    has_this_cached: bool,
++    value: RegisterOperand,
++    ic_index: IndexOperand,
++    next_pc: usize,
++    code: &CodeBlock,
++) -> usize {
++    if !has_this_cached {
++        return NO_BYTECODE_END;
++    }
++    let Some(base) = context.vm.stack.stack.get(fp) else {
++        return NO_BYTECODE_END;
++    };
++    let stored = base
++        .with_object(|object| {
++            let Some(ic) = code.initialized_ic(ic_index.into()) else {
++                return false;
++            };
++            let Ok(mut object_borrowed) = object.try_borrow_mut() else {
++                return false;
++            };
++            let Some(slot) = ic
++                .get_slot(object_borrowed.shape())
++                .filter(|slot| {
++                    let attributes = slot.attributes;
++                    attributes.contains(SlotAttributes::WRITABLE)
++                        && !attributes.intersects(
++                            SlotAttributes::PROTOTYPE | SlotAttributes::GET | SlotAttributes::SET,
++                        )
++                })
++            else {
++                return false;
++            };
++            let value = context.register_at(rp, value.into()).clone();
++            let Some(slot) = object_borrowed
++                .properties_mut()
++                .storage
++                .get_mut(slot.index as usize)
++            else {
++                return false;
++            };
++            let old = std::mem::replace(slot, value);
++            drop(object_borrowed);
++            if old.is_heap() {
++                drop_heap_value(old);
++            } else {
++                std::mem::forget(old);
++            }
++            true
++        })
++        .unwrap_or(false);
++    if stored { next_pc } else { NO_BYTECODE_END }
++}
++
++/// The transition and handler fallback of `SetThisPropertyByName`, out of line so the loop
++/// keeps only the existing-slot cache hit.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++fn set_this_property_by_name_miss(
++    context: &mut Context,
++    pc: usize,
++    bytes: *const [u8],
++    opcode: Opcode,
++    next_pc: usize,
++    value: RegisterOperand,
++    ic_index: IndexOperand,
++    rp: usize,
++    fp: usize,
++    has_this_cached: bool,
++    code: &CodeBlock,
++) -> ControlFlow<CompletionRecord, usize> {
++    context.vm.frame_mut().pc = next_pc as u32;
++    if has_this_cached {
++        let transitioned = context
++            .vm
++            .stack
++            .stack
++            .get(fp)
++            .is_some_and(|base| {
++                base.with_object(|object| {
++                    let Some(ic) = code.initialized_ic(ic_index.into()) else {
++                        return false;
++                    };
++                    set_property_by_name_transition(
++                        object,
++                        ic,
++                        context.register_at(rp, value.into()),
++                    )
++                })
++                .unwrap_or(false)
++            });
++        if transitioned {
++            return ControlFlow::Continue(next_pc);
++        }
++    }
++    run_opcode_handler(context, pc, bytes, opcode)
++}
++
++/// The string-indexing and own-string-property hit of `GetPropertyByValue`.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn get_property_by_value_slow_fast(
++    context: &mut Context,
++    rp: usize,
++    dst: RegisterOperand,
++    object: RegisterOperand,
++    key: RegisterOperand,
++) -> bool {
++    let element = {
++        let base = context.register_at(rp, object.into());
++        let key_value = context.register_at(rp, key.into());
++        let element = if let Some(index) = key_value.as_integer32() {
++            if index < 0 {
++                None
++            } else {
++                base.with_string(|string| {
++                    let unit = string.code_unit_at(index as usize)?;
++                    Some(JsValue::from(
++                        crate::builtins::string::code_unit_to_js_string(unit),
++                    ))
++                })
++                .flatten()
++                .or_else(|| {
++                    base.with_object(|object| {
++                        if !has_ordinary_get_own_property(object) {
++                            get_typed_array_element_fast(object, index as usize)
++                        } else {
++                            None
++                        }
++                    })
++                    .flatten()
++                })
++            }
++        } else if key_value.is_string() {
++            base.with_object(|object| get_own_string_property(object, key_value))
++                .flatten()
++        } else {
++            None
++        };
++        element
++    };
++    let Some(element) = element else {
++        return false;
++    };
++    context.set_register_at(rp, dst.into(), element);
++    true
++}
++
+ /// The array and string `.length` branches of `GetLengthProperty`.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+@@ -3264,46 +3572,23 @@ fn get_property_by_value_fast(
+                     let borrowed = object.try_borrow().ok()?;
+                     borrowed.properties().get_indexed_data(index as u32)
+                 } else {
+-                    get_typed_array_element_fast(object, index as usize)
++                    None
+                 }
+             })
+             .flatten()
+         } else {
+             None
+         };
+-        element.or_else(|| get_property_by_value_str_fast(base, key))
++        element
+     };
+-    let Some(element) = element else {
+-        return NO_BYTECODE_END;
+-    };
+-    context.set_register_at(rp, dst.into(), element);
+-    next_pc
+-}
+-
+-/// String indexing on a string primitive and own data properties under non-index string keys,
+-/// kept out of line so the lookup's borrow and value temporaries stay off `run_loop`.
+-#[cfg(not(any(feature = "fuzz", feature = "trace")))]
+-#[inline(never)]
+-fn get_property_by_value_str_fast(base: &JsValue, key: &JsValue) -> Option<JsValue> {
+-    if let Some(index) = key.as_integer32() {
+-        if index < 0 {
+-            return None;
+-        }
+-        return base
+-            .with_string(|string| {
+-                let unit = string.code_unit_at(index as usize)?;
+-                Some(JsValue::from(
+-                    crate::builtins::string::code_unit_to_js_string(unit),
+-                ))
+-            })
+-            .flatten();
++    if let Some(element) = element {
++        context.set_register_at(rp, dst.into(), element);
++        return next_pc;
+     }
+-    if key.is_string() {
+-        return base
+-            .with_object(|object| get_own_string_property(object, key))
+-            .flatten();
++    if get_property_by_value_slow_fast(context, rp, dst, object, key) {
++        return next_pc;
+     }
+-    None
++    NO_BYTECODE_END
+ }
+
+ /// The dense-element store and string-key own data store of `SetPropertyByValue`.
+@@ -5356,7 +5641,11 @@ impl Context {
+                                     };
+                                     let old = std::mem::replace(slot, value);
+                                     drop(object_borrowed);
+-                                    drop_value(old);
++                                    if old.is_heap() {
++                                        drop_heap_value(old);
++                                    } else {
++                                        std::mem::forget(old);
++                                    }
+                                     true
+                                 })
+                             }
+@@ -5373,6 +5662,46 @@ impl Context {
+                             }
+                             pc = next - 1;
+                         }
++                        Opcode::SetThisPropertyByName => {
++                            let ((value, ic_index), next_pc) =
++                                <(RegisterOperand, IndexOperand) as SafeDecode>::safe_decode(
++                                    raw, next,
++                                );
++                            let has_this_cached =
++                                flags.contains(CallFrameFlags::THIS_VALUE_CACHED);
++                            let end = set_this_property_by_name_fast(
++                                self,
++                                rp,
++                                fp,
++                                has_this_cached,
++                                value,
++                                ic_index,
++                                next_pc,
++                                code,
++                            );
++                            if end != NO_BYTECODE_END {
++                                pc = end;
++                                continue 'inner;
++                            }
++                            let end = set_this_property_by_name_miss(
++                                self,
++                                pc,
++                                bytes,
++                                opcode,
++                                next_pc,
++                                value,
++                                ic_index,
++                                rp,
++                                fp,
++                                has_this_cached,
++                                code,
++                            )?;
++                            if end != NO_BYTECODE_END {
++                                pc = end;
++                                continue 'inner;
++                            }
++                            continue 'frame;
++                        }
+                         Opcode::IteratorNext => {
+                             let Some(iterator) = self.vm.frame_mut().iterators.last_mut() else {
+                                 break 'fast;
+@@ -5661,6 +5990,56 @@ impl Context {
+                             }
+                             continue 'frame;
+                         }
++                        Opcode::GetThisPropertyByName => {
++                            let ((dst, ic_index), next_pc) =
++                                <(RegisterOperand, IndexOperand) as SafeDecode>::safe_decode(
++                                    raw, next,
++                                );
++                            let end = get_this_property_by_name_fast(
++                                self,
++                                rp,
++                                fp,
++                                flags.contains(CallFrameFlags::THIS_VALUE_CACHED),
++                                dst,
++                                ic_index,
++                                next_pc,
++                                code,
++                            );
++                            if end != NO_BYTECODE_END {
++                                pc = end;
++                                continue 'inner;
++                            }
++                            let end = run_property_miss(self, pc, bytes, opcode, next_pc)?;
++                            if end != NO_BYTECODE_END {
++                                pc = end;
++                                continue 'inner;
++                            }
++                            continue 'frame;
++                        }
++                        Opcode::GetPropertyByNameJumpIfFalse | Opcode::GetPropertyByNameJumpIfTrue => {
++                            let ((address, object, ic_index), next_pc) =
++                                <(Address, RegisterOperand, IndexOperand) as SafeDecode>::safe_decode(
++                                    raw, next,
++                                );
++                            if let Some(truthy) =
++                                get_property_by_name_bool_fast(self, rp, object, ic_index, code)
++                            {
++                                pc = if truthy
++                                    == matches!(opcode, Opcode::GetPropertyByNameJumpIfTrue)
++                                {
++                                    u32::from(address) as usize
++                                } else {
++                                    next_pc
++                                };
++                                continue 'inner;
++                            }
++                            let end = run_property_miss(self, pc, bytes, opcode, next_pc)?;
++                            if end != NO_BYTECODE_END {
++                                pc = end;
++                                continue 'inner;
++                            }
++                            continue 'frame;
++                        }
+                         // The array and string branches of `get_by_name::<true>`, which is what
+                         // `GetLengthProperty` runs for `.length`. Every other base falls
+                         // through, where the handler walks the base class and the cache.
+diff --git a/src/vm/numeric.rs b/src/vm/numeric.rs
+index 54377c8..c69aaf4 100644
+--- a/src/vm/numeric.rs
++++ b/src/vm/numeric.rs
+@@ -956,6 +956,22 @@ impl Plan {
+         index
+     }
+
++    #[inline(never)]
++    fn decode_named_property(vm: &Vm, obj: &JsObject, ic_index: IndexOperand) -> Option<f64> {
++        if !has_ordinary_get_own_property(obj) {
++            return None;
++        }
++        let name = vm
++            .frame()
++            .code_block()
++            .body()
++            .ic_names
++            .get(usize::from(ic_index))?;
++        let key = PropertyKey::from(name.clone());
++        let borrowed = obj.try_borrow().ok()?;
++        borrowed.properties().get_value_ref(&key)?.as_number()
++    }
++
+     #[inline(never)]
+     fn decode_get_property_by_name(
+         &mut self,
+@@ -981,18 +997,7 @@ impl Plan {
+             self.inputs |= 1 << i;
+             (obj, PropertyBase::Register(i as u8))
+         };
+-        if !has_ordinary_get_own_property(&obj) {
+-            return None;
+-        }
+-        let name = vm
+-            .frame()
+-            .code_block()
+-            .body()
+-            .ic_names
+-            .get(usize::from(ic_index))?;
+-        let key = PropertyKey::from(name.clone());
+-        let borrowed = obj.try_borrow().ok()?;
+-        let value = borrowed.properties().get_value_ref(&key)?.as_number()?;
++        let value = Self::decode_named_property(vm, &obj, ic_index)?;
+         Some((value, property_base))
+     }
+
+@@ -2171,6 +2176,36 @@ impl Plan {
+                     continue;
+                 }
+                 Opcode::This => self.decode_this_op(vm, bytes, &mut pc, &mut constant)?,
++                Opcode::GetThisPropertyByName => {
++                    let ((dst, ic_index), end) =
++                        decode_arg::<(RegisterOperand, IndexOperand)>(bytes, pc);
++                    pc = end;
++                    if math.is_some() || constant >= REGISTERS * 2 {
++                        return None;
++                    }
++                    let frame = vm.frame();
++                    if !frame.has_this_value_cached() {
++                        return None;
++                    }
++                    let this = vm.stack.stack.get(frame.this_index())?;
++                    let slot = self.array_val(this.as_object()?, THIS_ARRAY);
++                    if slot == NONE {
++                        return None;
++                    }
++                    self.bindings.this_consts.push(ThisBinding::Object(slot));
++                    let obj = self.arrays.get(usize::from(slot)).cloned()?;
++                    let value = Self::decode_named_property(vm, &obj, ic_index)?;
++                    let constant_index = u8::try_from(constant).ok()?;
++                    *self.values.get_mut(constant)? = value;
++                    self.bindings.props.push(PropertyBinding {
++                        base: PropertyBase::Slot(slot),
++                        ic_index,
++                        constant: constant_index,
++                    });
++                    constant += 1;
++                    self.record_step(Op::Move, dst, constant_index, 0, at)?;
++                    continue;
++                }
+                 Opcode::Move | Opcode::Inc | Opcode::Dec => {
+                     self.decode_move_op(opcode, bytes, &mut pc, regs)?
+                 }
+@@ -2262,6 +2297,47 @@ impl Plan {
+                     pc = end;
+                     continue;
+                 }
++                Opcode::GetPropertyByNameJumpIfFalse | Opcode::GetPropertyByNameJumpIfTrue => {
++                    let ((address, object, ic_index), end) =
++                        decode_arg::<(Address, RegisterOperand, IndexOperand)>(bytes, pc);
++                    pc = end;
++                    if math.is_some() || constant >= REGISTERS * 2 {
++                        return None;
++                    }
++                    let target = address.as_u32() as usize;
++                    if target <= pc || target > bytes.len() {
++                        return None;
++                    }
++                    let constant_index = u8::try_from(constant).ok()?;
++                    let (value, property_base) =
++                        self.decode_get_property_by_name(vm, object, ic_index, regs)?;
++                    *self.values.get_mut(constant)? = value;
++                    self.bindings.props.push(PropertyBinding {
++                        base: property_base,
++                        ic_index,
++                        constant: constant_index,
++                    });
++                    constant += 1;
++                    let invert = opcode == Opcode::GetPropertyByNameJumpIfTrue;
++                    let steps_base = self.steps.len();
++                    let mut scratch = SCRATCH_BASE as u16;
++                    let end = self.decode_diamond(
++                        vm,
++                        bytes,
++                        regs,
++                        pc,
++                        target,
++                        constant_index,
++                        invert,
++                        at,
++                        steps_base,
++                        None,
++                        &mut scratch,
++                        &mut constant,
++                    )?;
++                    pc = end;
++                    continue;
++                }
+                 Opcode::JumpIfNotLessThan
+                 | Opcode::JumpIfNotLessThanOrEqual
+                 | Opcode::JumpIfNotGreaterThan
+diff --git a/src/vm/opcode/environment/mod.rs b/src/vm/opcode/environment/mod.rs
+index 49f9fc3..8041e5f 100644
+--- a/src/vm/opcode/environment/mod.rs
++++ b/src/vm/opcode/environment/mod.rs
+@@ -68,6 +68,27 @@ impl Operation for GetFunctionObject {
+     const COST: u8 = 4;
+ }
+
++/// Returns the current `this`, caching it in the frame on its first binding read.
++#[inline(always)]
++pub(crate) fn this_value(context: &mut Context) -> JsResult<JsValue> {
++    if context.vm.frame().has_this_value_cached() {
++        return Ok(context.vm.stack.get_this(context.vm.frame()));
++    }
++
++    let this = context
++        .vm
++        .frame()
++        .environments
++        .get_this_binding()?
++        .unwrap_or(context.realm().global_this().clone().into());
++    context.vm.frame_mut().flags |= CallFrameFlags::THIS_VALUE_CACHED;
++    context.vm.stack.set_this(
++        context.vm.frames.last().js_expect("frame must exist")?,
++        this.clone(),
++    );
++    Ok(this)
++}
++
+ /// `This` implements the Opcode Operation for `Opcode::This`
+ ///
+ /// Operation:
+@@ -78,23 +99,7 @@ pub(crate) struct This;
+ impl This {
+     #[inline(always)]
+     pub(super) fn operation(dst: RegisterOperand, context: &mut Context) -> JsResult<()> {
+-        if context.vm.frame().has_this_value_cached() {
+-            let this = context.vm.stack.get_this(context.vm.frame());
+-            context.vm.set_register(dst.into(), this);
+-            return Ok(());
+-        }
+-
+-        let this = context
+-            .vm
+-            .frame()
+-            .environments
+-            .get_this_binding()?
+-            .unwrap_or(context.realm().global_this().clone().into());
+-        context.vm.frame_mut().flags |= CallFrameFlags::THIS_VALUE_CACHED;
+-        context.vm.stack.set_this(
+-            context.vm.frames.last().js_expect("frame must exist")?,
+-            this.clone(),
+-        );
++        let this = this_value(context)?;
+         context.vm.set_register(dst.into(), this);
+         Ok(())
+     }
+diff --git a/src/vm/opcode/get/property.rs b/src/vm/opcode/get/property.rs
+index 62e6911..07b97a5 100644
+--- a/src/vm/opcode/get/property.rs
++++ b/src/vm/opcode/get/property.rs
+@@ -9,7 +9,7 @@ use crate::{
+     },
+     property::PropertyKey,
+     vm::opcode::{
+-        Access, IndexOperand, Operation, RegisterOperand, describe_key, null_base_error,
++        Access, Address, IndexOperand, Operation, RegisterOperand, describe_key, null_base_error,
+         null_base_error_by_name,
+     },
+ };
+@@ -39,22 +39,32 @@ fn get_by_name<const LENGTH: bool>(
+         }
+     }
+
++    let value = get_by_name_value(object, receiver, index, context)?;
++    context.vm.set_register(dst.into(), value);
++    Ok(())
++}
++
++fn get_by_name_value(
++    object: &JsValue,
++    receiver: &JsValue,
++    index: IndexOperand,
++    context: &mut Context,
++) -> JsResult<JsValue> {
+     if let Some(result) =
+-        object.with_object(|obj| get_by_name_object(dst, obj, receiver, index, context))
++        object.with_object(|obj| get_by_name_object(obj, receiver, index, context))
+     {
+         return result;
+     }
+-    get_by_name_primitive(dst, object, receiver, index, context)
++    get_by_name_primitive(object, receiver, index, context)
+ }
+
+ #[inline(always)]
+ fn get_by_name_object(
+-    dst: RegisterOperand,
+     object: &JsObject,
+     receiver: &JsValue,
+     index: IndexOperand,
+     context: &mut Context,
+-) -> JsResult<()> {
++) -> JsResult<JsValue> {
+     let ic = &context.vm.frame().code_block().ic()[usize::from(index)];
+     let object_borrowed = object.borrow();
+     if let Some(slot) = ic.get_slot(object_borrowed.shape()) {
+@@ -72,8 +82,7 @@ fn get_by_name_object(
+         if slot.attributes.has_get() && result.is_object() {
+             result = call_get_by_name_getter(result, receiver, context)?;
+         }
+-        context.vm.set_register(dst.into(), result);
+-        return Ok(());
++        return Ok(result);
+     }
+     let proto_hops = ic.proto_hops.get();
+
+@@ -81,11 +90,10 @@ fn get_by_name_object(
+     if proto_hops >= 2
+         && let Some(result) = get_by_name_proto_slot(object, index, context)
+     {
+-        context.vm.set_register(dst.into(), result);
+-        return Ok(());
++        return Ok(result);
+     }
+
+-    get_by_name_miss(dst, object, receiver, index, context)
++    get_by_name_miss(object, receiver, index, context)
+ }
+
+ /// Answers a cached 2-3 hop prototype data property for `object`; out of line so the miss
+@@ -104,14 +112,13 @@ fn get_by_name_proto_slot(
+ #[cold]
+ #[inline(never)]
+ fn get_by_name_primitive(
+-    dst: RegisterOperand,
+     object: &JsValue,
+     receiver: &JsValue,
+     index: IndexOperand,
+     context: &mut Context,
+-) -> JsResult<()> {
++) -> JsResult<JsValue> {
+     let object = get_by_name_base_class_slow(object, index, context)?;
+-    get_by_name_object(dst, &object, receiver, index, context)
++    get_by_name_object(&object, receiver, index, context)
+ }
+
+ #[cold]
+@@ -177,12 +184,11 @@ fn get_by_name_miss_cache_proto_chain(
+
+ #[inline(never)]
+ fn get_by_name_miss(
+-    dst: RegisterOperand,
+     object: &JsObject,
+     receiver: &JsValue,
+     index: IndexOperand,
+     context: &mut Context,
+-) -> JsResult<()> {
++) -> JsResult<JsValue> {
+     let key: PropertyKey = context.vm.frame().code_block().ic()[usize::from(index)]
+         .name
+         .clone()
+@@ -200,8 +206,7 @@ fn get_by_name_miss(
+         get_by_name_miss_cache_proto_chain(object, &key, index, context);
+     }
+
+-    context.vm.set_register(dst.into(), result);
+-    Ok(())
++    Ok(result)
+ }
+
+ #[cold]
+@@ -665,6 +670,81 @@ impl Operation for GetPropertyByNameWithThis {
+     const COST: u8 = 4;
+ }
+
++/// `GetThisPropertyByName` reads a named property from the current `this`.
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct GetThisPropertyByName;
++
++impl GetThisPropertyByName {
++    #[inline(always)]
++    pub(crate) fn operation(
++        (dst, index): (RegisterOperand, IndexOperand),
++        context: &mut Context,
++    ) -> JsResult<()> {
++        let this = super::super::this_value(context)?;
++        get_by_name::<false>((dst, &this, &this, index), context)
++    }
++}
++
++impl Operation for GetThisPropertyByName {
++    const NAME: &'static str = "GetThisPropertyByName";
++    const INSTRUCTION: &'static str = "INST - GetThisPropertyByName";
++    const COST: u8 = 4;
++}
++
++/// Reads `object.<name>` and jumps to `address` when the result is falsy or truthy.
++fn get_property_by_name_branch(
++    (address, object, index): (Address, RegisterOperand, IndexOperand),
++    jump_on_true: bool,
++    context: &mut Context,
++) -> JsResult<()> {
++    let base = context.vm.get_register(object.into()).clone();
++    let value = get_by_name_value(&base, &base, index, context)?;
++    if value.to_boolean() == jump_on_true {
++        context.vm.frame_mut().pc = u32::from(address);
++    }
++    Ok(())
++}
++
++/// `GetPropertyByNameJumpIfFalse` jumps when the named property is falsy.
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct GetPropertyByNameJumpIfFalse;
++
++impl GetPropertyByNameJumpIfFalse {
++    #[inline(always)]
++    pub(crate) fn operation(
++        args: (Address, RegisterOperand, IndexOperand),
++        context: &mut Context,
++    ) -> JsResult<()> {
++        get_property_by_name_branch(args, false, context)
++    }
++}
++
++impl Operation for GetPropertyByNameJumpIfFalse {
++    const NAME: &'static str = "GetPropertyByNameJumpIfFalse";
++    const INSTRUCTION: &'static str = "INST - GetPropertyByNameJumpIfFalse";
++    const COST: u8 = 4;
++}
++
++/// `GetPropertyByNameJumpIfTrue` jumps when the named property is truthy.
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct GetPropertyByNameJumpIfTrue;
++
++impl GetPropertyByNameJumpIfTrue {
++    #[inline(always)]
++    pub(crate) fn operation(
++        args: (Address, RegisterOperand, IndexOperand),
++        context: &mut Context,
++    ) -> JsResult<()> {
++        get_property_by_name_branch(args, true, context)
++    }
++}
++
++impl Operation for GetPropertyByNameJumpIfTrue {
++    const NAME: &'static str = "GetPropertyByNameJumpIfTrue";
++    const INSTRUCTION: &'static str = "INST - GetPropertyByNameJumpIfTrue";
++    const COST: u8 = 4;
++}
++
+ /// `GetPropertyByValue` implements the Opcode Operation for `Opcode::GetPropertyByValue`
+ ///
+ /// Operation:
+diff --git a/src/vm/opcode/mod.rs b/src/vm/opcode/mod.rs
+index ad2f6f9..c919cd2 100644
+--- a/src/vm/opcode/mod.rs
++++ b/src/vm/opcode/mod.rs
+@@ -1118,7 +1118,7 @@ const fn pack_layout(kinds: &[OperandKind]) -> PackLayout {
+         [Reg, Idx, Idx] => PackLayout::RegIdxIdx,
+         [Reg, Idx, Reg] => PackLayout::RegIdxReg,
+         [Addr, Reg] => PackLayout::AddrReg,
+-        [Addr, Reg, Reg] => PackLayout::AddrRegReg,
++        [Addr, Reg, Reg] | [Addr, Reg, Idx] => PackLayout::AddrRegReg,
+         [Reg, Reg, Reg, Idx] => PackLayout::RegRegRegIdx,
+         [Reg, I8] => PackLayout::RegI8,
+         [Reg, I16] => PackLayout::RegI16,
+@@ -3421,14 +3421,22 @@ generate_opcodes! {
+     Reserved54 => Reserved,
+     /// Reserved [`Opcode`].
+     Reserved55 => Reserved,
+-    /// Reserved [`Opcode`].
+-    Reserved56 => Reserved,
+-    /// Reserved [`Opcode`].
+-    Reserved57 => Reserved,
+-    /// Reserved [`Opcode`].
+-    Reserved58 => Reserved,
+-    /// Reserved [`Opcode`].
+-    Reserved59 => Reserved,
++    /// Read `this.<name>` through the inline cache at `ic_index`.
++    GetThisPropertyByName { dst: RegisterOperand, ic_index: IndexOperand },
++    /// Write `this.<name>` through the inline cache at `ic_index`.
++    SetThisPropertyByName { value: RegisterOperand, ic_index: IndexOperand },
++    /// Jump to `address` when `object.<name>` is falsy.
++    GetPropertyByNameJumpIfFalse {
++        address: Address,
++        object: RegisterOperand,
++        ic_index: IndexOperand
++    },
++    /// Jump to `address` when `object.<name>` is truthy.
++    GetPropertyByNameJumpIfTrue {
++        address: Address,
++        object: RegisterOperand,
++        ic_index: IndexOperand
++    },
+     /// Declare `var` type variable during eval declaration instantiation.
+     ///
+     /// - Operands:
+diff --git a/src/vm/opcode/set/property.rs b/src/vm/opcode/set/property.rs
+index 14cce38..40c7a51 100644
+--- a/src/vm/opcode/set/property.rs
++++ b/src/vm/opcode/set/property.rs
+@@ -257,6 +257,27 @@ impl Operation for SetPropertyByName {
+     const COST: u8 = 4;
+ }
+
++/// `SetThisPropertyByName` writes a named property on the current `this`.
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct SetThisPropertyByName;
++
++impl SetThisPropertyByName {
++    #[inline(always)]
++    pub(crate) fn operation(
++        (value, index): (RegisterOperand, IndexOperand),
++        context: &mut Context,
++    ) -> JsResult<()> {
++        let this = super::super::this_value(context)?;
++        set_by_name(value, &this, &this, index, context)
++    }
++}
++
++impl Operation for SetThisPropertyByName {
++    const NAME: &'static str = "SetThisPropertyByName";
++    const INSTRUCTION: &'static str = "INST - SetThisPropertyByName";
++    const COST: u8 = 4;
++}
++
+ /// Converts a Number key to a non-negative `usize` index without allocating a property key.
+ #[inline]
+ #[allow(clippy::float_cmp)]
+diff --git a/src/vm/simple_prop.rs b/src/vm/simple_prop.rs
+index 03db79d..725db63 100644
+--- a/src/vm/simple_prop.rs
++++ b/src/vm/simple_prop.rs
+@@ -526,6 +526,24 @@ pub(super) fn build_simple_prop_plan(code: &CodeBlock) -> Option<Box<SimplePropP
+                 plan.object_source = THIS_SOURCE;
+                 plan.kinds[usize::from(dst)] = RK_OBJ;
+             }
++            Opcode::GetThisPropertyByName => {
++                let (dst, ic) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let ic = ic as usize;
++                if ic >= body.ic_names.len() || ic > u8::MAX as usize {
++                    return None;
++                }
++                if code.this_mode == ThisMode::Lexical {
++                    return None;
++                }
++                if plan.object_source != NO_SOURCE && plan.object_source != THIS_SOURCE {
++                    return None;
++                }
++                plan.object_source = THIS_SOURCE;
++                plan.kinds[usize::from(dst)] = RK_PROP;
++                reg_step[usize::from(dst)] = plan.step_count;
++                plan.push(OP_GET, dst, ic as u8, 0)?;
++            }
+             Opcode::StoreZero | Opcode::StoreOne => {
+                 let dst = reg_byte(read_u32(bytes, &mut pc)?);
+                 plan.kinds[usize::from(dst)] = RK_OTHER;
+@@ -765,6 +783,39 @@ pub(super) fn build_simple_prop_plan(code: &CodeBlock) -> Option<Box<SimplePropP
+                 }
+                 plan.push(OP_SET, 0, ic as u8, value)?;
+             }
++            Opcode::SetThisPropertyByName => {
++                let (value, ic) = read_u32s2(bytes, &mut pc)?;
++                let value = reg_byte(value);
++                let ic = ic as usize;
++                if ic >= body.ic_names.len() || ic > u8::MAX as usize {
++                    return None;
++                }
++                if code.this_mode == ThisMode::Lexical {
++                    return None;
++                }
++                if plan.object_source != NO_SOURCE && plan.object_source != THIS_SOURCE {
++                    return None;
++                }
++                plan.object_source = THIS_SOURCE;
++                let value_kind = plan.kinds[usize::from(value)];
++                if matches!(
++                    value_kind,
++                    RK_OBJ
++                        | RK_STR_CONST
++                        | RK_STR_SRC
++                        | RK_SLOT
++                        | RK_BOOL
++                        | RK_MATH
++                        | RK_IMUL
++                ) {
++                    return None;
++                }
++                write_steps += 1;
++                if write_steps as usize > MAX_WRITES {
++                    return None;
++                }
++                plan.push(OP_SET, 0, ic as u8, value)?;
++            }
+             Opcode::Add
+             | Opcode::Sub
+             | Opcode::Mul
+@@ -2022,4 +2073,35 @@ mod tests {
+             "#,
+         )]);
+     }
++
++    #[test]
++    fn this_property_methods_hit_plan() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              function Reader() {}
++              Reader.prototype.read = function () {
++                return (this.x + this.y) & 0xffff;
++              };
++              Reader.prototype.write = function (v) {
++                this.x = v;
++                return this.x;
++              };
++              const r = new Reader();
++              r.x = 3;
++              r.y = 4;
++              for (let i = 0; i < 8; i++) {
++                if (r.write(i + 10) !== i + 10 || r.x !== i + 10) return false;
++                if (r.read() !== ((i + 10 + 4) & 0xffff)) return false;
++              }
++              const other = { x: 1, y: 2 };
++              if (Reader.prototype.read.call(other) !== 3) return false;
++              if (Reader.prototype.write.call(other, 9) !== 9 || other.x !== 9) return false;
++              return true;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
+ }
+diff --git a/src/vm/tests.rs b/src/vm/tests.rs
+index d70058f..0615ec8 100644
+--- a/src/vm/tests.rs
++++ b/src/vm/tests.rs
+@@ -4661,3 +4661,284 @@ fn jump_if_not_equal_helper_matches_same_value_zero() {
+         Some(false)
+     );
+ }
++
++fn collect_opcode_names(code: &crate::vm::CodeBlock, names: &mut Vec<&'static str>) {
++    for (_, opcode, _) in crate::vm::InstructionIterator::new(&code.bytecode) {
++        names.push(opcode.as_str());
++    }
++    for constant in &code.body().constants {
++        if let crate::vm::Constant::Function(function) = constant {
++            collect_opcode_names(function, names);
++        }
++    }
++}
++
++fn fast_compile_opcode_names(source: &str) -> Vec<&'static str> {
++    let context = &mut Context::default();
++    let (root, _) = crate::fast_compile::try_compile(source.as_bytes(), None, context)
++        .expect("fast compiler accepts the source");
++    let mut names = Vec::new();
++    collect_opcode_names(&root, &mut names);
++    names
++}
++
++fn bytecompiler_opcode_names(source: &str) -> Vec<&'static str> {
++    let context = &mut Context::default();
++    let script = crate::Script::parse(Source::from_bytes(source), None, context)
++        .expect("parser accepts the source");
++    let root = script.codeblock(context).expect("compiler accepts the source");
++    let mut names = Vec::new();
++    collect_opcode_names(&root, &mut names);
++    names
++}
++
++#[test]
++fn both_compilers_emit_fused_superinstructions() {
++    let cases = [
++        (
++            "function f() { return this.x; }",
++            "GetThisPropertyByName",
++        ),
++        (
++            "function f(o) { this.x = o; }",
++            "SetThisPropertyByName",
++        ),
++        (
++            "function f(o) { if (o.flag) return 1; return 0; }",
++            "GetPropertyByNameJumpIfFalse",
++        ),
++        (
++            "function f(o) { if (!o.ok) return 1; return 0; }",
++            "GetPropertyByNameJumpIfTrue",
++        ),
++        (
++            "function f(node) { while (node.next) { node = node.next; } return node; }",
++            "GetPropertyByNameJumpIfFalse",
++        ),
++    ];
++    for (source, expected) in cases {
++        assert!(
++            fast_compile_opcode_names(source).contains(&expected),
++            "fast compiler: {source} -> {expected}"
++        );
++        assert!(
++            bytecompiler_opcode_names(source).contains(&expected),
++            "bytecompiler: {source} -> {expected}"
++        );
++    }
++
++    let lexical = "function f() { return (() => this.x)(); }";
++    assert!(
++        !fast_compile_opcode_names(lexical).contains(&"GetThisPropertyByName"),
++        "arrow this must stay lexical in the fast compiler"
++    );
++    assert!(
++        !bytecompiler_opcode_names(lexical).contains(&"GetThisPropertyByName"),
++        "arrow this must stay lexical in the bytecompiler"
++    );
++
++    let derived = "class A {} class B extends A { constructor() { this.x = 1; super(); } }";
++    let names = bytecompiler_opcode_names(derived);
++    assert!(
++        !names.contains(&"GetThisPropertyByName") && !names.contains(&"SetThisPropertyByName"),
++        "derived constructor this must stay on the binding path"
++    );
++}
++
++#[test]
++fn fused_this_property_and_branch_semantics() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (() => {
++                function sloppyRead() { return this.x; }
++                function sloppyWrite(v) { this.x = v; return this.x; }
++                const obj = { x: 3 };
++                if (sloppyRead.call(obj) !== 3) return 1;
++                if (sloppyWrite.call(obj, 7) !== 7 || obj.x !== 7) return 2;
++                function strictRead() { "use strict"; return this.x; }
++                function strictWrite(v) { "use strict"; this.x = v; return v; }
++                if (strictRead.call(obj) !== 7) return 3;
++                const strictObj = { x: 1 };
++                if (strictWrite.call(strictObj, 5) !== 5 || strictObj.x !== 5) return 4;
++                class Box {
++                    constructor(x) { this.x = x; this.empty = 0; }
++                    getX() { return this.x; }
++                    setX(v) { this.x = v; return this; }
++                    truthy() { if (this.x) return 1; return 0; }
++                    falsy() { if (!this.empty) return 1; return 0; }
++                }
++                const b = new Box(4);
++                if (b.getX() !== 4 || !b.truthy() || b.falsy() !== 1) return 5;
++                b.setX(0);
++                if (b.getX() !== 0 || b.truthy() !== 0) return 6;
++                let gets = 0;
++                const cond = {};
++                Object.defineProperty(cond, "flag", {
++                    get() { gets++; return 0; }, configurable: true,
++                });
++                Object.defineProperty(cond, "ok", {
++                    get() { gets++; return 0; }, configurable: true,
++                });
++                Object.defineProperty(cond, "on", {
++                    get() { gets++; return 1; }, configurable: true,
++                });
++                let branch = 0;
++                if (cond.flag) branch += 1;
++                if (!cond.ok) branch += 2;
++                if (cond.on) branch += 4;
++                if (branch !== 6 || gets !== 3) return 7;
++                if ((cond.on ? 10 : 20) !== 10 || (cond.flag ? 10 : 20) !== 20) return 8;
++                const head = {};
++                head.next = { next: { next: null } };
++                let steps = 0;
++                let node = head;
++                while (node.next) { steps++; node = node.next; }
++                if (steps !== 2 || node === head) return 9;
++                const log = [];
++                const acc = {
++                    get x() { log.push("g"); return 11; },
++                    set x(v) { log.push("s" + v); },
++                    read() { return this.x; },
++                    write(v) { this.x = v; return v; },
++                    test() { if (this.x) return 1; return 0; },
++                };
++                if (acc.read() !== 11 || acc.write(4) !== 4 || acc.test() !== 1) return 10;
++                if (log.join(",") !== "g,s4,g") return 11;
++                const target = { x: 1, flag: 1 };
++                const plog = [];
++                const proxy = new Proxy(target, {
++                    get(t, k, r) {
++                        plog.push("g:" + String(k));
++                        return Reflect.get(t, k, r);
++                    },
++                    set(t, k, v, r) {
++                        plog.push("s:" + String(k));
++                        return Reflect.set(t, k, v, r);
++                    },
++                });
++                function proxyRead() { return this.x; }
++                function proxyWrite(v) { this.x = v; return v; }
++                function proxyTest(o) { if (o.flag) return 1; return 0; }
++                if (proxyRead.call(proxy) !== 1) return 12;
++                if (proxyWrite.call(proxy, 6) !== 6 || target.x !== 6) return 13;
++                if (proxyTest(proxy) !== 1) return 14;
++                if (plog.join(",") !== "g:x,s:x,g:flag") return 15;
++                const holder = {
++                    x: 9,
++                    read() { const f = () => this.x; return f(); },
++                    write(v) {
++                        const f = () => { this.x = v; return this.x; };
++                        return f();
++                    },
++                    cond() {
++                        const f = () => { if (!this.x) return 1; return 0; };
++                        return f();
++                    },
++                };
++                if (holder.read() !== 9) return 16;
++                if (holder.write(12) !== 12 || holder.x !== 12) return 17;
++                if (holder.cond() !== 0) return 18;
++                class Base { constructor() { this.base = 2; } }
++                class Derived extends Base {
++                    constructor() { super(); this.derived = this.base + 1; }
++                }
++                if (new Derived().derived !== 3) return 19;
++                return 0;
++            })()
++        "#},
++        JsValue::new(0),
++    )]);
++}
++
++#[test]
++fn fused_this_property_negative_controls() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (() => {
++                let readThrew = false;
++                try {
++                    (function () { "use strict"; return this.x; }).call(undefined);
++                } catch (e) {
++                    readThrew = e instanceof TypeError;
++                }
++                if (!readThrew) return 1;
++                let rhs = 0;
++                let writeThrew = false;
++                try {
++                    (function () { "use strict"; this.x = (rhs++, 1); }).call(null);
++                } catch (e) {
++                    writeThrew = e instanceof TypeError;
++                }
++                if (!writeThrew || rhs !== 1) return 2;
++                class Base {}
++                class Derived extends Base {
++                    constructor() {
++                        let readThrew = false;
++                        try {
++                            void this.x;
++                        } catch (e) {
++                            readThrew = e instanceof ReferenceError &&
++                                /super constructor/.test(e.message);
++                        }
++                        if (!readThrew) return 3;
++                        let writeThrew = false;
++                        try {
++                            this.x = 1;
++                        } catch (e) {
++                            writeThrew = e instanceof ReferenceError;
++                        }
++                        if (!writeThrew) return 4;
++                        super();
++                        this.x = 5;
++                    }
++                }
++                if (new Derived().x !== 5) return 5;
++                let calls = 0;
++                const bad = {
++                    get x() { calls++; throw new RangeError("boom"); },
++                };
++                function readBad() { return this.x; }
++                function readPreserve() {
++                    let result = 42;
++                    try {
++                        result = this.x;
++                    } catch (e) {
++                        return result;
++                    }
++                    return -1;
++                }
++                let threw = false;
++                try {
++                    readBad.call(bad);
++                } catch (e) {
++                    threw = e instanceof RangeError;
++                }
++                if (!threw || calls !== 1) return 6;
++                if (readPreserve.call(bad) !== 42 || calls !== 2) return 7;
++                const badSet = {
++                    set x(v) { calls++; throw new RangeError("set"); },
++                };
++                threw = false;
++                try {
++                    (function () { "use strict"; this.x = 1; }).call(badSet);
++                } catch (e) {
++                    threw = e instanceof RangeError;
++                }
++                if (!threw || calls !== 3) return 8;
++                const trap = new Proxy({}, {
++                    get() { throw new SyntaxError("trap"); },
++                });
++                function cond(o) { if (o.flag) return 1; return 0; }
++                threw = false;
++                try {
++                    cond(trap);
++                } catch (e) {
++                    threw = e instanceof SyntaxError;
++                }
++                if (!threw) return 9;
++                return 0;
++            })()
++        "#},
++        JsValue::new(0),
++    )]);
++}
