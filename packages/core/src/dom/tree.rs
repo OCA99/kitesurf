@@ -1829,32 +1829,17 @@ impl DomHandle {
             let mut child_in_svg = in_svg;
             let mut child_in_template = in_template;
             if let Some(data) = node.element_data() {
-                if !in_template && !data.attrs.is_empty() {
-                    record_bare_named_id(data, &mut seen_ids, &mut out);
-                }
-                let local = &data.name.local;
-                if *local == local_name!("template") {
-                    if has_unprefixed_attr(data, &local_name!("shadowrootmode")) {
-                        out.shadow_templates.push(handles.external_for(id));
-                    }
-                    // Template contents stay inert for document buckets, but declarative
-                    // shadow roots nested inside them still attach.
-                    child_in_template = true;
-                } else if !in_template {
-                    if *local == local_name!("svg") {
-                        child_in_svg = true;
-                    } else if in_svg && *local == local_name!("use") {
-                        out.svg_uses.push(handles.external_for(id));
-                    } else if *local == local_name!("link") {
-                        if has_preload_rel(data) {
-                            out.preload_links.push(handles.external_for(id));
-                        }
-                    } else if *local == local_name!("iframe") {
-                        out.iframes.push(handles.external_for(id));
-                    } else if *local == local_name!("script") {
-                        out.scripts.push(handles.external_for(id));
-                    }
-                }
+                let state = scan_startup_element(
+                    data,
+                    id,
+                    in_svg,
+                    in_template,
+                    &mut handles,
+                    &mut seen_ids,
+                    &mut out,
+                );
+                child_in_svg = state.0;
+                child_in_template = state.1;
             }
             // Most nodes are leaves, so skip building the child iterator for them.
             let children = node.children();
@@ -2291,6 +2276,47 @@ impl DomHandle {
             .map_err(|e| JsError::new(&format!("serialized DOM is not UTF-8: {e}")))?;
         Ok(DomHandle::new(html, base_url))
     }
+}
+
+fn scan_startup_element<'a>(
+    data: &'a ElementData,
+    id: NodeId,
+    in_svg: bool,
+    in_template: bool,
+    handles: &mut NodeHandleMap,
+    seen_ids: &mut rustc_hash::FxHashSet<&'a str>,
+    out: &mut StartupScanResult,
+) -> (bool, bool) {
+    if !in_template && !data.attrs.is_empty() {
+        record_bare_named_id(data, seen_ids, out);
+    }
+    let local = &data.name.local;
+    if *local == local_name!("template") {
+        if has_unprefixed_attr(data, &local_name!("shadowrootmode")) {
+            out.shadow_templates.push(handles.external_for(id));
+        }
+        // Template contents stay inert for document buckets, but declarative
+        // shadow roots nested inside them still attach.
+        return (in_svg, true);
+    }
+    if in_template {
+        return (in_svg, true);
+    }
+    let mut child_in_svg = in_svg;
+    if *local == local_name!("svg") {
+        child_in_svg = true;
+    } else if in_svg && *local == local_name!("use") {
+        out.svg_uses.push(handles.external_for(id));
+    } else if *local == local_name!("link") {
+        if has_preload_rel(data) {
+            out.preload_links.push(handles.external_for(id));
+        }
+    } else if *local == local_name!("iframe") {
+        out.iframes.push(handles.external_for(id));
+    } else if *local == local_name!("script") {
+        out.scripts.push(handles.external_for(id));
+    }
+    (child_in_svg, false)
 }
 
 #[derive(Default, serde::Serialize)]
