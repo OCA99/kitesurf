@@ -105,8 +105,10 @@ pub struct TtyGrid {
     pub images_missing: u32,
     image_mode: ImageMode,
     pub placements: Vec<KittyPlacement>,
-    pattern_rep_cache: Option<(Arc<[u8]>, [u32; 4], Option<RepresentativePaint>)>,
+    pattern_rep_cache: Option<PatternRepCacheEntry>,
 }
+
+type PatternRepCacheEntry = (Arc<[u8]>, [u32; 4], Option<RepresentativePaint>);
 
 impl TtyGrid {
     pub fn new(cols: usize, rows: usize, cell_w: f32, cell_h: f32) -> Self {
