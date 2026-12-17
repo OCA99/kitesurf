@@ -131,6 +131,85 @@ export function registerStringCases({ run, create, check, laidOut }) {
       ),
     batch: 64,
   });
+  run("dom.node-identity", (state) => (state.result = state.doc.nodeIdentity(state.node)), {
+    setup() {
+      const state = laidOut();
+      state.node = state.doc.querySelector("#s40");
+      state.result = null;
+      return state;
+    },
+    verify: ({ result }) =>
+      check(result?.nodeType === 1 && result?.localName === "h2", "dom.node-identity: bad info"),
+    batch: 64,
+  });
+  run("dom.attribute-list", (state) => (state.result = state.doc.attributeList(state.node)), {
+    setup() {
+      const state = laidOut();
+      state.node = state.doc.querySelector("#s40");
+      state.result = null;
+      return state;
+    },
+    verify: ({ result }) =>
+      check(result?.attributes?.[1] === "s40", "dom.attribute-list: bad attrs"),
+    batch: 64,
+  });
+  run("dom.get-document", (state) => (state.result = state.doc.getDocument(-1, false)), {
+    setup() {
+      const state = laidOut();
+      state.result = null;
+      return state;
+    },
+    verify: ({ result }) =>
+      check(
+        result?.nodeType === 9 && Array.isArray(result?.children) && result.children.length > 0,
+        "dom.get-document: bad document",
+      ),
+    batch: 4,
+  });
+  run("dom.computed-style", (state) => (state.result = state.doc.computedStyle(state.body)), {
+    setup() {
+      const state = laidOut();
+      state.result = null;
+      return state;
+    },
+    verify: ({ result }) =>
+      check(Array.isArray(result) && result.length > 200, "dom.computed-style: bad props"),
+    batch: 8,
+  });
+
+  const inlineStyle = "color: red !important; margin: 4px 8px; padding: 2px; display: flex;";
+  run(
+    "css.parse-inline-style",
+    (state) => (state.result = core.ks_parse_inline_style(inlineStyle)),
+    {
+      setup: () => ({ result: null }),
+      verify: ({ result }) =>
+        check(
+          Array.isArray(result) && result.length >= 4 && result[0].important === true,
+          "css.parse-inline-style: bad props",
+        ),
+      batch: 64,
+    },
+  );
+
+  const sheetCss = Array.from(
+    { length: 100 },
+    (_, i) =>
+      `.c${i}, #id${i} > span { color: red !important; margin: ${i}px; padding: 4px 8px; display: flex; }`,
+  ).join("\n");
+  run(
+    "css.parse-stylesheet",
+    (state) => (state.result = core.ks_parse_stylesheet_structured(sheetCss)),
+    {
+      setup: () => ({ result: null }),
+      verify: ({ result }) =>
+        check(
+          Array.isArray(result?.rules) && result.rules.length === 100,
+          "css.parse-stylesheet: bad sheet",
+        ),
+      batch: 4,
+    },
+  );
 
   // About 1 MiB of markup, serialized and read in the chunk size page-script uses. The document
   // outlives the samples; a reader is single-use, so each call makes its own.

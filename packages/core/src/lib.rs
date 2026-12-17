@@ -19,9 +19,12 @@ use blitz_traits::NodeId;
 use wasm_bindgen::prelude::*;
 
 use paint::render::{DamageFanout, RbiImageRecency};
-use style::transitions::{
-    collect_animation_events, AnimationEvent, AnimationStates, TransitionEvent, TransitionStates,
-};
+pub use dom::cdp::{AttributeList, CdpAttributeNamespace, CdpNode, NotRenderedIds};
+pub use layout::geometry::Rect;
+pub use style::computed::CdpComputedProp;
+pub use style::cssom::{CdpInlineProp, CdpParsedRule, CdpParsedSheet};
+pub use style::transitions::{AnimationEvent, TransitionEvent};
+use style::transitions::{collect_animation_events, AnimationStates, TransitionStates};
 
 mod dom;
 mod js;

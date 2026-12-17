@@ -38,12 +38,12 @@ use style::values::specified::calc::{CalcNode, CalcParseFlags, PercentageContext
 use style_traits::{CssWriter, ParseError, ParsingMode, StyleParseErrorKind, ToCss};
 use wasm_bindgen::prelude::*;
 
-#[derive(serde::Serialize)]
-struct CdpInlineProp {
+#[wasm_bindgen(plain_object)]
+pub struct CdpInlineProp {
     name: String,
     value: String,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    important: bool,
+    #[wasm_bindgen(skip_if_undefined)]
+    important: Option<bool>,
 }
 
 pub(crate) fn init_style_prefs() {
@@ -73,17 +73,18 @@ pub(crate) fn init_style_prefs() {
     });
 }
 
-#[derive(serde::Serialize)]
-struct CdpParsedRule {
+#[wasm_bindgen(plain_object)]
+pub struct CdpParsedRule {
     selector_text: String,
+    #[wasm_bindgen(vec = array)]
     selector_specificities: Vec<u32>,
     declarations: Vec<CdpInlineProp>,
     source_line: u32,
     source_column: u32,
 }
 
-#[derive(serde::Serialize)]
-struct CdpParsedSheet {
+#[wasm_bindgen(plain_object)]
+pub struct CdpParsedSheet {
     rules: Vec<CdpParsedRule>,
 }
 
@@ -717,13 +718,15 @@ pub(crate) fn cssom_property_name(id: LonghandId) -> &'static str {
 }
 
 #[wasm_bindgen]
-pub fn ks_parse_inline_style(css: &str) -> Result<JsValue, JsError> {
+pub fn ks_parse_inline_style(css: &str) -> Vec<CdpInlineProp> {
+    parse_inline_style_inner(css)
+}
+
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+fn parse_inline_style_inner(css: &str) -> Vec<CdpInlineProp> {
     let url_data = match url::Url::parse("about:kitesurf-inline-style") {
         Ok(u) => UrlExtraData::from(u),
-        Err(_) => {
-            return serde_wasm_bindgen::to_value(&Vec::<CdpInlineProp>::new())
-                .map_err(|e| JsError::new(&e.to_string()));
-        }
+        Err(_) => return Vec::new(),
     };
 
     let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
@@ -747,13 +750,12 @@ pub fn ks_parse_inline_style(css: &str) -> Result<JsValue, JsError> {
             out.push(CdpInlineProp {
                 name,
                 value,
-                important: importance.important(),
+                important: importance.important().then_some(true),
             });
         }
         out
     }));
-    let props = result.unwrap_or_default();
-    serde_wasm_bindgen::to_value(&props).map_err(|e| JsError::new(&e.to_string()))
+    result.unwrap_or_default()
 }
 
 #[derive(Clone)]
@@ -1342,16 +1344,18 @@ pub fn ks_get_property_value(css: &str, property: &str) -> String {
 }
 
 #[wasm_bindgen]
-pub fn ks_parse_stylesheet_structured(css: &str) -> Result<JsValue, JsError> {
+pub fn ks_parse_stylesheet_structured(css: &str) -> CdpParsedSheet {
+    parse_stylesheet_structured_inner(css)
+}
+
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+fn parse_stylesheet_structured_inner(css: &str) -> CdpParsedSheet {
     use cssparser::ToCss;
     use style::stylesheets::CssRule;
 
     let url_data = match url::Url::parse("about:kitesurf-stylesheet") {
         Ok(u) => UrlExtraData::from(u),
-        Err(_) => {
-            return serde_wasm_bindgen::to_value(&CdpParsedSheet { rules: Vec::new() })
-                .map_err(|e| JsError::new(&e.to_string()));
-        }
+        Err(_) => return CdpParsedSheet { rules: Vec::new() },
     };
 
     let lock = SharedRwLock::new();
@@ -1402,7 +1406,7 @@ pub fn ks_parse_stylesheet_structured(css: &str) -> Result<JsValue, JsError> {
                 declarations.push(CdpInlineProp {
                     name,
                     value,
-                    important: importance.important(),
+                    important: importance.important().then_some(true),
                 });
             }
 
@@ -1416,8 +1420,7 @@ pub fn ks_parse_stylesheet_structured(css: &str) -> Result<JsValue, JsError> {
         }
         CdpParsedSheet { rules }
     }));
-    let sheet = result.unwrap_or(CdpParsedSheet { rules: Vec::new() });
-    serde_wasm_bindgen::to_value(&sheet).map_err(|e| JsError::new(&e.to_string()))
+    result.unwrap_or(CdpParsedSheet { rules: Vec::new() })
 }
 
 #[cfg(test)]

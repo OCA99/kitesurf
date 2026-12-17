@@ -14,7 +14,7 @@ use wasm_bindgen::prelude::*;
 use crate::{DomHandle, LayoutMode, NodeHandleMap};
 use crate::dom::cdp::{
     check_node_budget, check_subtree_budget, describe_attributes, describe_node,
-    describe_node_identity, subtree_size, AttributeList, Subtree, SubtreeBudgetError,
+    describe_node_identity, subtree_size, AttributeList, CdpNode, Subtree, SubtreeBudgetError,
     SUBTREE_BUDGET_BYTES,
 };
 
@@ -1238,11 +1238,16 @@ impl DomHandle {
 
     /// The document described as CDP `DOM.getDocument` with `depth` (negative for the whole
     /// tree) and `pierce`.
-    #[wasm_bindgen(js_name = "getDocument", unchecked_return_type = "KsNodeInfo | null")]
-    pub fn get_document(&self, depth: i32, pierce: bool) -> Result<JsValue, JsError> {
+    #[wasm_bindgen(js_name = "getDocument")]
+    pub fn get_document(&self, depth: i32, pierce: bool) -> Result<Nullable<CdpNode>, JsError> {
+        self.get_document_inner(depth, pierce)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn get_document_inner(&self, depth: i32, pierce: bool) -> Result<Nullable<CdpNode>, JsError> {
         let doc = match self.doc.try_borrow() {
             Ok(d) => d,
-            Err(_) => return Ok(JsValue::NULL),
+            Err(_) => return Ok(Nullable::Null),
         };
         let doc_id = doc.root_node().id();
         let subtree = Subtree { depth, pierce };
@@ -1257,22 +1262,22 @@ impl DomHandle {
         drop(node_handles);
         drop(doc);
         let node = cdp.ok_or_else(|| JsError::new("document node missing"))?;
-        Ok(node.to_js())
+        Ok(Nullable::Value(node))
     }
 
     /// `node_id` with its children to `depth` (negative for all), as CDP describes a node.
-    #[wasm_bindgen(js_name = "nodeSubtree", unchecked_return_type = "KsNodeInfo | null")]
-    pub fn node_subtree(&self, node_id: u32, depth: i32, pierce: bool) -> JsValue {
+    #[wasm_bindgen(js_name = "nodeSubtree")]
+    pub fn node_subtree(&self, node_id: u32, depth: i32, pierce: bool) -> Nullable<CdpNode> {
         let Some(internal_id) = self.resolve_node_id(node_id) else {
-            return JsValue::NULL;
+            return Nullable::Null;
         };
         let doc = match self.doc.try_borrow() {
             Ok(d) => d,
-            Err(_) => return JsValue::NULL,
+            Err(_) => return Nullable::Null,
         };
         if doc.get_node(internal_id).is_none() {
             drop(doc);
-            return JsValue::NULL;
+            return Nullable::Null;
         }
         let subtree = Subtree { depth, pierce };
         let mut node_handles = self.node_handles.borrow_mut();
@@ -1285,10 +1290,7 @@ impl DomHandle {
         );
         drop(node_handles);
         drop(doc);
-        match cdp {
-            Some(node) => node.to_js(),
-            None => JsValue::NULL,
-        }
+        Nullable::from(cdp)
     }
 
     #[wasm_bindgen(
@@ -1723,19 +1725,19 @@ impl DomHandle {
         }
     }
 
-    #[wasm_bindgen(js_name = "nodeInfo", unchecked_return_type = "KsNodeInfo | null")]
-    pub fn node_info(&self, node_id: u32) -> Result<JsValue, JsError> {
+    #[wasm_bindgen(js_name = "nodeInfo")]
+    pub fn node_info(&self, node_id: u32) -> Result<Nullable<CdpNode>, JsError> {
         self.node_info_inner(node_id)
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    fn node_info_inner(&self, node_id: u32) -> Result<JsValue, JsError> {
+    fn node_info_inner(&self, node_id: u32) -> Result<Nullable<CdpNode>, JsError> {
         let internal_id = self
             .resolve_node_id(node_id)
             .ok_or_else(|| JsError::new("node not found"))?;
         let doc = match self.doc.try_borrow() {
             Ok(d) => d,
-            Err(_) => return Ok(JsValue::NULL),
+            Err(_) => return Ok(Nullable::Null),
         };
         let info = describe_node(
             &doc,
@@ -1745,23 +1747,21 @@ impl DomHandle {
             &mut self.node_handles.borrow_mut(),
         )
         .ok_or_else(|| JsError::new("node not found"))?;
-        Ok(info.to_js())
+        Ok(Nullable::Value(info))
     }
 
     /// `nodeInfo`'s `attributes` and `attributeNamespaces` alone. The shim's attribute cache
     /// reads it, so an element wrapper never keeps a full `nodeInfo` record.
-    #[wasm_bindgen(
-        js_name = "attributeList",
-        unchecked_return_type = "KsAttributeList | null"
-    )]
-    pub fn attribute_list(&self, node_id: u32) -> Result<JsValue, JsError> {
+    #[wasm_bindgen(js_name = "attributeList")]
+    pub fn attribute_list(&self, node_id: u32) -> Result<Nullable<AttributeList>, JsError> {
         match self.read_attribute_list(node_id) {
             NodeRead::Missing => Err(JsError::new("node not found")),
-            NodeRead::Busy => Ok(JsValue::NULL),
-            NodeRead::Read(list) => Ok(list.to_js()),
+            NodeRead::Busy => Ok(Nullable::Null),
+            NodeRead::Read(list) => Ok(Nullable::Value(list)),
         }
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub(crate) fn read_attribute_list(&self, node_id: u32) -> NodeRead<AttributeList> {
         let Some(internal_id) = self.resolve_node_id(node_id) else {
             return NodeRead::Missing;
@@ -1864,6 +1864,11 @@ impl DomHandle {
         unchecked_return_type = "KsNodeIdentity | null"
     )]
     pub fn node_identity(&self, node_id: u32) -> Result<JsValue, JsError> {
+        self.node_identity_inner(node_id)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn node_identity_inner(&self, node_id: u32) -> Result<JsValue, JsError> {
         let internal_id = self
             .resolve_node_id(node_id)
             .ok_or_else(|| JsError::new("node not found"))?;

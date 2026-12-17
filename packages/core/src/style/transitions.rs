@@ -82,27 +82,29 @@ pub(crate) struct TrackedAnimation {
     iteration: f64,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
-pub(crate) struct TransitionEvent {
-    #[serde(rename = "nodeId")]
+#[wasm_bindgen::prelude::wasm_bindgen(plain_object)]
+#[derive(Clone, Debug)]
+pub struct TransitionEvent {
+    #[wasm_bindgen(js_name = "nodeId")]
     pub node_id: u32,
-    #[serde(rename = "type")]
+    #[wasm_bindgen(js_name = "type")]
     pub kind: &'static str,
-    #[serde(rename = "propertyName")]
+    #[wasm_bindgen(js_name = "propertyName")]
     pub property_name: String,
-    #[serde(rename = "elapsedTime")]
+    #[wasm_bindgen(js_name = "elapsedTime")]
     pub elapsed_time: f64,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
-pub(crate) struct AnimationEvent {
-    #[serde(rename = "nodeId")]
+#[wasm_bindgen::prelude::wasm_bindgen(plain_object)]
+#[derive(Clone, Debug)]
+pub struct AnimationEvent {
+    #[wasm_bindgen(js_name = "nodeId")]
     pub node_id: u32,
-    #[serde(rename = "type")]
+    #[wasm_bindgen(js_name = "type")]
     pub kind: &'static str,
-    #[serde(rename = "animationName")]
+    #[wasm_bindgen(js_name = "animationName")]
     pub animation_name: String,
-    #[serde(rename = "elapsedTime")]
+    #[wasm_bindgen(js_name = "elapsedTime")]
     pub elapsed_time: f64,
 }
 

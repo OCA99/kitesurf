@@ -17,9 +17,12 @@ use crate::{DomHandle, LayoutMode, NodeHandleMap};
 /// the output Vec once at the call site.
 /// Wire shape for `notRenderedNodeIds`. Two lists, not one: see the
 /// method doc for why display:none and visibility must stay apart.
+#[wasm_bindgen(plain_object)]
 #[derive(Default)]
-pub(crate) struct NotRenderedIds {
+pub struct NotRenderedIds {
+    #[wasm_bindgen(js_name = "displayNone", vec = array)]
     pub(crate) display_none: Vec<u32>,
+    #[wasm_bindgen(vec = array)]
     pub(crate) invisible: Vec<u32>,
 }
 
@@ -60,27 +63,16 @@ fn next_visibility_node(doc: &BaseDocument, stack: &mut Vec<VisibilityCursor>) -
     }
 }
 
-// The TypeScript shape of CdpNode (nodeInfo, getDocument, nodeSubtree) and AttributeList
-// (attributeList). `object_literal` omits `None` fields with `skip_if_undefined`, hence the
-// optional members. Keep it in step with CdpNode, AttributeList and CdpAttributeNamespace.
+// The TypeScript shapes of NodeIdentity, SubtreeBudgetError (which stay on `object_literal`),
+// and KsNodeInfo (whose `shadowRootType` narrows to `"open" | "closed"` for CDP `DOM.Node`).
 #[wasm_bindgen(typescript_custom_section)]
 const TS_CDP_NODE: &str = r#"
-export interface KsAttributeNamespace {
-    qualifiedName: string;
-    namespaceURI: string;
-    prefix?: string;
-    localName: string;
-}
 export interface KsNodeIdentity {
     nodeType: number;
     nodeName: string;
     localName: string;
     nodeValue: string;
     namespaceURI?: string;
-}
-export interface KsAttributeList {
-    attributes?: string[];
-    attributeNamespaces?: KsAttributeNamespace[];
 }
 export interface KsNodeInfo extends KsNodeIdentity {
     nodeId: number;
@@ -184,52 +176,73 @@ pub(crate) fn describe_node_identity(node: &Node) -> NodeIdentity {
     }
 }
 
+#[wasm_bindgen(plain_object, js_name = "KsNodeInfo", skip_typescript)]
 #[derive(Serialize)]
-pub(crate) struct CdpNode {
+pub struct CdpNode {
+    #[wasm_bindgen(js_name = "nodeId")]
     #[serde(rename = "nodeId")]
     node_id: u32,
+    #[wasm_bindgen(js_name = "backendNodeId")]
     #[serde(rename = "backendNodeId")]
     backend_node_id: u32,
+    #[wasm_bindgen(js_name = "nodeType")]
     #[serde(rename = "nodeType")]
     node_type: u32,
+    #[wasm_bindgen(js_name = "nodeName")]
     #[serde(rename = "nodeName")]
     node_name: String,
+    #[wasm_bindgen(js_name = "localName")]
     #[serde(rename = "localName")]
     local_name: String,
+    #[wasm_bindgen(js_name = "nodeValue")]
     #[serde(rename = "nodeValue")]
     node_value: String,
+    #[wasm_bindgen(js_name = "childNodeCount")]
     #[serde(rename = "childNodeCount")]
     child_node_count: u32,
+    #[wasm_bindgen(skip_if_undefined)]
     #[serde(skip_serializing_if = "Option::is_none")]
     attributes: Option<Vec<String>>,
+    #[wasm_bindgen(js_name = "attributeNamespaces", skip_if_undefined)]
     #[serde(
         rename = "attributeNamespaces",
         skip_serializing_if = "Option::is_none"
     )]
     attribute_namespaces: Option<Vec<CdpAttributeNamespace>>,
+    #[wasm_bindgen(js_name = "documentURL", skip_if_undefined)]
     #[serde(rename = "documentURL", skip_serializing_if = "Option::is_none")]
     document_url: Option<String>,
+    #[wasm_bindgen(js_name = "baseURL", skip_if_undefined)]
     #[serde(rename = "baseURL", skip_serializing_if = "Option::is_none")]
     base_url: Option<String>,
+    #[wasm_bindgen(js_name = "xmlVersion", skip_if_undefined)]
     #[serde(rename = "xmlVersion", skip_serializing_if = "Option::is_none")]
     xml_version: Option<String>,
+    #[wasm_bindgen(skip_if_undefined)]
     #[serde(skip_serializing_if = "Option::is_none")]
     children: Option<Vec<CdpNode>>,
+    #[wasm_bindgen(js_name = "shadowRoots", skip_if_undefined)]
     #[serde(rename = "shadowRoots", skip_serializing_if = "Option::is_none")]
     shadow_roots: Option<Vec<CdpNode>>,
+    #[wasm_bindgen(js_name = "shadowRootType", skip_if_undefined)]
     #[serde(rename = "shadowRootType", skip_serializing_if = "Option::is_none")]
     shadow_root_type: Option<String>,
+    #[wasm_bindgen(js_name = "namespaceURI", skip_if_undefined)]
     #[serde(rename = "namespaceURI", skip_serializing_if = "Option::is_none")]
     namespace_uri: Option<String>,
 }
 
+#[wasm_bindgen(plain_object, js_name = "KsAttributeNamespace")]
 #[derive(Serialize)]
-pub(crate) struct CdpAttributeNamespace {
+pub struct CdpAttributeNamespace {
+    #[wasm_bindgen(js_name = "qualifiedName")]
     #[serde(rename = "qualifiedName")]
     qualified_name: String,
+    #[wasm_bindgen(js_name = "namespaceURI")]
     #[serde(rename = "namespaceURI")]
     namespace_uri: String,
     prefix: Option<String>,
+    #[wasm_bindgen(js_name = "localName")]
     #[serde(rename = "localName")]
     local_name: String,
 }
@@ -697,10 +710,13 @@ fn budget_error(size: SubtreeSize) -> Option<SubtreeBudgetError> {
 
 /// A node's attributes as `nodeInfo` reports them: flat qualified-name/value pairs, plus the
 /// namespace of each namespaced attribute. Both are absent when empty or for a non-element.
+#[wasm_bindgen(plain_object, js_name = "KsAttributeList")]
 #[derive(Serialize)]
-pub(crate) struct AttributeList {
+pub struct AttributeList {
+    #[wasm_bindgen(skip_if_undefined)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) attributes: Option<Vec<String>>,
+    #[wasm_bindgen(js_name = "attributeNamespaces", skip_if_undefined)]
     #[serde(
         rename = "attributeNamespaces",
         skip_serializing_if = "Option::is_none"
@@ -851,58 +867,11 @@ fn describe_shadow_root(
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(object_literal)]
-    fn js_not_rendered_ids(
-        #[wasm_bindgen(js_name = "displayNone", slice = array)] display_none: &[u32],
-        #[wasm_bindgen(slice = array)] invisible: &[u32],
-    ) -> JsValue;
-
-    #[wasm_bindgen(object_literal)]
     fn js_node_identity(
         #[wasm_bindgen(js_name = "nodeType")] node_type: u32,
         #[wasm_bindgen(js_name = "nodeName")] node_name: &str,
         #[wasm_bindgen(js_name = "localName")] local_name: &str,
         #[wasm_bindgen(js_name = "nodeValue")] node_value: &str,
-        #[wasm_bindgen(js_name = "namespaceURI", skip_if_undefined)] namespace_uri: Option<&str>,
-    ) -> JsValue;
-
-    #[wasm_bindgen(object_literal)]
-    fn js_cdp_attribute_namespace(
-        #[wasm_bindgen(js_name = "qualifiedName")] qualified_name: &str,
-        #[wasm_bindgen(js_name = "namespaceURI")] namespace_uri: &str,
-        prefix: Option<&str>,
-        #[wasm_bindgen(js_name = "localName")] local_name: &str,
-    ) -> JsValue;
-
-    #[wasm_bindgen(object_literal)]
-    fn js_attribute_list(
-        #[wasm_bindgen(skip_if_undefined)] attributes: Option<&js_sys::Array>,
-        #[wasm_bindgen(js_name = "attributeNamespaces", skip_if_undefined)]
-        attribute_namespaces: Option<&js_sys::Array>,
-    ) -> JsValue;
-
-    #[wasm_bindgen(object_literal)]
-    #[allow(clippy::too_many_arguments)]
-    fn js_cdp_node(
-        #[wasm_bindgen(js_name = "nodeId")] node_id: u32,
-        #[wasm_bindgen(js_name = "backendNodeId")] backend_node_id: u32,
-        #[wasm_bindgen(js_name = "nodeType")] node_type: u32,
-        #[wasm_bindgen(js_name = "nodeName")] node_name: &str,
-        #[wasm_bindgen(js_name = "localName")] local_name: &str,
-        #[wasm_bindgen(js_name = "nodeValue")] node_value: &str,
-        #[wasm_bindgen(js_name = "childNodeCount")] child_node_count: u32,
-        #[wasm_bindgen(skip_if_undefined)] attributes: Option<&js_sys::Array>,
-        #[wasm_bindgen(js_name = "attributeNamespaces", skip_if_undefined)]
-        attribute_namespaces: Option<&js_sys::Array>,
-        #[wasm_bindgen(js_name = "documentURL", skip_if_undefined)] document_url: Option<&str>,
-        #[wasm_bindgen(js_name = "baseURL", skip_if_undefined)] base_url: Option<&str>,
-        #[wasm_bindgen(js_name = "xmlVersion", skip_if_undefined)] xml_version: Option<&str>,
-        #[wasm_bindgen(skip_if_undefined)] children: Option<&js_sys::Array>,
-        #[wasm_bindgen(js_name = "shadowRoots", skip_if_undefined)] shadow_roots: Option<
-            &js_sys::Array,
-        >,
-        #[wasm_bindgen(js_name = "shadowRootType", skip_if_undefined)] shadow_root_type: Option<
-            &str,
-        >,
         #[wasm_bindgen(js_name = "namespaceURI", skip_if_undefined)] namespace_uri: Option<&str>,
     ) -> JsValue;
 
@@ -915,38 +884,6 @@ extern "C" {
     ) -> JsValue;
 }
 
-fn strings_to_js_array(items: &[String]) -> js_sys::Array {
-    let arr = js_sys::Array::new_with_length(items.len() as u32);
-    for (i, s) in items.iter().enumerate() {
-        arr.set(i as u32, JsValue::from_str(s));
-    }
-    arr
-}
-
-fn attr_namespaces_to_js_array(items: &[CdpAttributeNamespace]) -> js_sys::Array {
-    let arr = js_sys::Array::new_with_length(items.len() as u32);
-    for (i, ns) in items.iter().enumerate() {
-        arr.set(
-            i as u32,
-            js_cdp_attribute_namespace(
-                &ns.qualified_name,
-                &ns.namespace_uri,
-                ns.prefix.as_deref(),
-                &ns.local_name,
-            ),
-        );
-    }
-    arr
-}
-
-fn cdp_nodes_to_js_array(items: &[CdpNode]) -> js_sys::Array {
-    let arr = js_sys::Array::new_with_length(items.len() as u32);
-    for (i, node) in items.iter().enumerate() {
-        arr.set(i as u32, node.to_js());
-    }
-    arr
-}
-
 impl NodeIdentity {
     pub(crate) fn to_js(&self) -> JsValue {
         js_node_identity(
@@ -954,47 +891,6 @@ impl NodeIdentity {
             &self.node_name,
             &self.local_name,
             &self.node_value,
-            self.namespace_uri.as_deref(),
-        )
-    }
-}
-
-impl AttributeList {
-    pub(crate) fn to_js(&self) -> JsValue {
-        let attributes = self.attributes.as_deref().map(strings_to_js_array);
-        let attribute_namespaces = self
-            .attribute_namespaces
-            .as_deref()
-            .map(attr_namespaces_to_js_array);
-        js_attribute_list(attributes.as_ref(), attribute_namespaces.as_ref())
-    }
-}
-
-impl CdpNode {
-    pub(crate) fn to_js(&self) -> JsValue {
-        let attributes = self.attributes.as_deref().map(strings_to_js_array);
-        let attribute_namespaces = self
-            .attribute_namespaces
-            .as_deref()
-            .map(attr_namespaces_to_js_array);
-        let children = self.children.as_deref().map(cdp_nodes_to_js_array);
-        let shadow_roots = self.shadow_roots.as_deref().map(cdp_nodes_to_js_array);
-        js_cdp_node(
-            self.node_id,
-            self.backend_node_id,
-            self.node_type,
-            &self.node_name,
-            &self.local_name,
-            &self.node_value,
-            self.child_node_count,
-            attributes.as_ref(),
-            attribute_namespaces.as_ref(),
-            self.document_url.as_deref(),
-            self.base_url.as_deref(),
-            self.xml_version.as_deref(),
-            children.as_ref(),
-            shadow_roots.as_ref(),
-            self.shadow_root_type.as_deref(),
             self.namespace_uri.as_deref(),
         )
     }
@@ -1014,9 +910,8 @@ impl SubtreeBudgetError {
 #[wasm_bindgen]
 impl DomHandle {
     #[wasm_bindgen(js_name = "notRenderedNodeIds")]
-    pub fn not_rendered_node_ids(&self) -> JsValue {
-        let ids = self.not_rendered_ids();
-        js_not_rendered_ids(&ids.display_none, &ids.invisible)
+    pub fn not_rendered_node_ids(&self) -> NotRenderedIds {
+        self.not_rendered_ids()
     }
 }
 
