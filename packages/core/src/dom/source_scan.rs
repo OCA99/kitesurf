@@ -602,31 +602,6 @@ fn is_event_handler_attr(bytes: &[u8]) -> bool {
         && bytes[2..].iter().all(|&b| is_ascii_word(b))
 }
 
-/// Matches `/\son\w+\s*=/i` on raw UTF-8 bytes (used for XHTML `<script>` bodies).
-fn has_raw_event_handler_attr(bytes: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 4 < bytes.len() {
-        if bytes[i].is_ascii_whitespace()
-            && (bytes[i + 1] | ASCII_CASE_BIT) == b'o'
-            && (bytes[i + 2] | ASCII_CASE_BIT) == b'n'
-            && is_ascii_word(bytes[i + 3])
-        {
-            let mut j = i + 4;
-            while j < bytes.len() && is_ascii_word(bytes[j]) {
-                j += 1;
-            }
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'=' {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
 #[inline]
 fn matches_ja_lang(val: &str) -> bool {
     let b = val.as_bytes();
@@ -660,6 +635,12 @@ fn matches_tc_lang(val: &str) -> bool {
 fn is_js_whitespace(ch: char) -> bool {
     let mut buf = [0u8; 4];
     js_ws_len(ch.encode_utf8(&mut buf).as_bytes()) == ch.len_utf8()
+}
+
+/// HTML ASCII whitespace, as the initial insertion mode skips before a doctype.
+#[inline]
+fn is_html_whitespace(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\x0C' | '\r' | ' ')
 }
 
 #[inline]
@@ -1470,17 +1451,22 @@ impl DoctypeBodyParser {
                 }
             }
             DoctypeBodyStage::InKeyword => {
+                let keyword = self.keyword_from_text();
                 if is_js_whitespace(ch) {
-                    self.keyword = match self.keyword_text.to_ascii_uppercase().as_str() {
-                        "PUBLIC" => Some(DoctypeKeyword::Public),
-                        "SYSTEM" => Some(DoctypeKeyword::System),
-                        _ => None,
-                    };
+                    self.keyword = keyword;
                     self.stage = if self.keyword.is_some() {
                         DoctypeBodyStage::BeforeFirstQuote
                     } else {
                         DoctypeBodyStage::Invalid
                     };
+                } else if ch == '"' || ch == '\'' {
+                    self.keyword = keyword;
+                    if self.keyword.is_some() {
+                        self.quote = ch;
+                        self.stage = DoctypeBodyStage::InFirstId;
+                    } else {
+                        self.stage = DoctypeBodyStage::Invalid;
+                    }
                 } else if !push_bounded(&mut self.retained, &mut self.keyword_text, ch)
                     || self.keyword_text.len() > 6
                 {
@@ -1529,6 +1515,14 @@ impl DoctypeBodyParser {
                 }
             }
             DoctypeBodyStage::Invalid => {}
+        }
+    }
+
+    fn keyword_from_text(&self) -> Option<DoctypeKeyword> {
+        match self.keyword_text.to_ascii_uppercase().as_str() {
+            "PUBLIC" => Some(DoctypeKeyword::Public),
+            "SYSTEM" => Some(DoctypeKeyword::System),
+            _ => None,
         }
     }
 
@@ -1668,7 +1662,7 @@ impl DoctypeScanner {
     fn step(&mut self, ch: char) {
         match self.state {
             DoctypeState::Leading => {
-                if is_js_whitespace(ch) {
+                if is_html_whitespace(ch) {
                     return;
                 }
                 self.state = if ch == '<' {
@@ -1819,13 +1813,26 @@ fn normalize_doctype(raw: &str) -> ParsedDoctype {
             markup: format!("<!DOCTYPE {name_lower}>"),
         };
     }
-    let Some((kw, after_kw)) = split_first_token(rest) else {
-        return raw_result(name_owned, String::new(), String::new());
+    let (kw_upper, after_kw) = match keyword_prefix(rest) {
+        Some((kw, after)) => (kw, after),
+        None => {
+            let Some((kw, after)) = split_first_token(rest) else {
+                return raw_result(name_owned, String::new(), String::new());
+            };
+            let upper = kw.to_ascii_uppercase();
+            if upper != "PUBLIC" && upper != "SYSTEM" {
+                return raw_result(name_owned, String::new(), String::new());
+            }
+            (
+                if upper == "PUBLIC" {
+                    "PUBLIC"
+                } else {
+                    "SYSTEM"
+                },
+                after,
+            )
+        }
     };
-    let kw_upper = kw.to_ascii_uppercase();
-    if kw_upper != "PUBLIC" && kw_upper != "SYSTEM" {
-        return raw_result(name_owned, String::new(), String::new());
-    }
     let Some((first_id, after_first)) = take_quoted(trim_start_js_whitespace(after_kw)) else {
         return raw_result(name_owned, String::new(), String::new());
     };
@@ -1872,6 +1879,21 @@ fn normalize_doctype(raw: &str) -> ParsedDoctype {
         };
     }
     raw_result(name_owned, public_id, system_id)
+}
+
+/// Splits a leading `PUBLIC`/`SYSTEM` keyword that abuts its quote or whitespace.
+fn keyword_prefix(rest: &str) -> Option<(&'static str, &str)> {
+    let head = rest.get(..6)?;
+    let keyword = if head.eq_ignore_ascii_case("PUBLIC") {
+        "PUBLIC"
+    } else if head.eq_ignore_ascii_case("SYSTEM") {
+        "SYSTEM"
+    } else {
+        return None;
+    };
+    let after = &rest[6..];
+    let next = after.chars().next()?;
+    (is_js_whitespace(next) || next == '"' || next == '\'').then_some((keyword, after))
 }
 
 fn split_first_token(s: &str) -> Option<(&str, &str)> {
@@ -2025,6 +2047,14 @@ impl SourceScanState {
         }
     }
 
+    /// Scans complete inline `<script>` bodies for mono font hints.
+    #[inline]
+    pub(crate) fn scan_script_mono(&mut self, body: &[u8]) {
+        if !self.mono && has_mono_face(body) {
+            self.mono = true;
+        }
+    }
+
     /// Scans complete raw `<script>` bodies for named references outside the plain face set.
     pub(crate) fn scan_script_named_refs(&mut self, body: &[u8]) {
         if self.named_refs || find_byte(body, b'&').is_none() {
@@ -2120,48 +2150,6 @@ impl SourceScanState {
             self.scan_attr_codepoints(val);
         }
         self.scan_attr_metadata(name, val);
-    }
-
-    /// Detects `on*=` attributes in unescaped XML markup inside XHTML `<script>` bodies, which
-    /// `xml5ever` parses as real DOM elements outside `<![CDATA[...]]>`, comments, and PIs.
-    /// Other raw-text elements (`<style>`, `<title>`) are left untouched; markup there is rare.
-    pub(crate) fn scan_xhtml_raw_markup(&mut self, text: &str) {
-        if self.event_handler_attributes {
-            return;
-        }
-        let bytes = text.as_bytes();
-        let mut i = 0;
-        let mut seg_start = 0;
-        while let Some(rel) = text[i..].find('<') {
-            let pos = i + rel;
-            let tail = &text[pos..];
-            let skip = if tail.starts_with("<![CDATA[") {
-                Some((9, "]]>"))
-            } else if tail.starts_with("<!--") {
-                Some((4, "-->"))
-            } else if tail.starts_with("<?") {
-                Some((2, "?>"))
-            } else {
-                None
-            };
-            if let Some((open_len, close)) = skip {
-                if has_raw_event_handler_attr(&bytes[seg_start..pos]) {
-                    self.event_handler_attributes = true;
-                    return;
-                }
-                let after = pos + open_len;
-                let Some(end) = text[after..].find(close) else {
-                    return;
-                };
-                i = after + end + close.len();
-                seg_start = i;
-            } else {
-                i = pos + 1;
-            }
-        }
-        if has_raw_event_handler_attr(&bytes[seg_start..]) {
-            self.event_handler_attributes = true;
-        }
     }
 
     #[inline]
@@ -2260,6 +2248,71 @@ mod tests {
         assert_eq!(doctype["name"], "html\u{0085}PUBLIC");
         assert_eq!(doctype["publicId"], "");
         assert_eq!(doctype["systemId"], "");
+    }
+
+    #[test]
+    fn doctype_leading_uses_html_ascii_whitespace() {
+        let nbsp = scan_source("\u{00A0}<!doctype html>");
+        assert!(nbsp["doctype"].is_null(), "{nbsp}");
+
+        let whitespace = " \t\n\u{000C}\r<!doctype html>";
+        let source = scan_source(whitespace);
+        let doctype = &source["doctype"];
+        assert_eq!(doctype["markup"], "<!DOCTYPE html>");
+        assert_eq!(doctype["name"], "html");
+        assert_eq!(doctype["utf8End"], whitespace.len());
+    }
+
+    #[test]
+    fn doctype_keyword_quote_without_whitespace() {
+        let public = r#"<!DOCTYPE html PUBLIC"example" "example.dtd">"#;
+        let source = scan_source(public);
+        let doctype = &source["doctype"];
+        assert_eq!(
+            doctype["markup"],
+            r#"<!DOCTYPE html PUBLIC "example" "example.dtd">"#
+        );
+        assert_eq!(doctype["name"], "html");
+        assert_eq!(doctype["publicId"], "example");
+        assert_eq!(doctype["systemId"], "example.dtd");
+        assert_eq!(doctype["utf8End"], public.len());
+
+        let system = "<!DOCTYPE html SYSTEM'example.dtd'>";
+        let source = scan_source(system);
+        let doctype = &source["doctype"];
+        assert_eq!(doctype["markup"], r#"<!DOCTYPE html SYSTEM "example.dtd">"#);
+        assert_eq!(doctype["name"], "html");
+        assert_eq!(doctype["publicId"], "");
+        assert_eq!(doctype["systemId"], "example.dtd");
+        assert_eq!(doctype["utf8End"], system.len());
+
+        let public_fallback = r#"<!DOCTYPE html PUBLIC"example" "example.dtd" junk>"#;
+        let source = scan_source(public_fallback);
+        let doctype = &source["doctype"];
+        assert_eq!(doctype["markup"], public_fallback);
+        assert_eq!(doctype["publicId"], "example");
+        assert_eq!(doctype["systemId"], "example.dtd");
+
+        let system_fallback = "<!DOCTYPE html SYSTEM'example.dtd' junk>";
+        let source = scan_source(system_fallback);
+        let doctype = &source["doctype"];
+        assert_eq!(doctype["markup"], system_fallback);
+        assert_eq!(doctype["publicId"], "");
+        assert_eq!(doctype["systemId"], "example.dtd");
+
+        let long = format!(
+            "<!DOCTYPE html PUBLIC\"example\" \"example.dtd\"{}>",
+            " ".repeat(4097)
+        );
+        let source = scan_source(&long);
+        let doctype = &source["doctype"];
+        assert_eq!(
+            doctype["markup"],
+            r#"<!DOCTYPE html PUBLIC "example" "example.dtd">"#
+        );
+        assert_eq!(doctype["publicId"], "example");
+        assert_eq!(doctype["systemId"], "example.dtd");
+        assert_eq!(doctype["utf8End"], long.len());
     }
 
     #[test]

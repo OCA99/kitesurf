@@ -20,7 +20,6 @@ use integration_html::IntegrationHtml;
 /// Initial byte slice size used to settle XHTML sniffing, BOM stripping, and leading DOCTYPE
 /// before feeding the rest of a chunk through the tokenizer without extra prefix copies.
 const INITIAL_SNIFF_STEP_BYTES: usize = 512;
-const MAX_XML_ENTITY_LOOKAHEAD_CHARS: usize = 10;
 const MAX_UTF8_CONT_BACKUP_BYTES: usize = 3;
 const UTF8_CONT_MASK: u8 = 0xC0;
 const UTF8_CONT_TAG: u8 = 0x80;
@@ -155,72 +154,6 @@ impl ScriptAttrs {
     }
 }
 
-fn decode_xml_refs(text: &str) -> String {
-    if !text.contains('&') {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let tail = &rest[amp..];
-        let semi = tail[1..]
-            .char_indices()
-            .take(MAX_XML_ENTITY_LOOKAHEAD_CHARS)
-            .find(|(_, c)| *c == ';')
-            .map(|(i, _)| i + 1);
-        let Some(semi) = semi else {
-            out.push('&');
-            rest = &tail[1..];
-            continue;
-        };
-        let name = &tail[1..semi];
-        let decoded = match name {
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "amp" => Some('&'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ => name
-                .strip_prefix('#')
-                .and_then(|n| match n.strip_prefix(['x', 'X']) {
-                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                    None => n.parse::<u32>().ok(),
-                })
-                .and_then(char::from_u32),
-        };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                rest = &tail[semi + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &tail[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn xml_script_text(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut rest = body;
-    while let Some(start) = rest.find("<![CDATA[") {
-        out.push_str(&decode_xml_refs(&rest[..start]));
-        let after = &rest[start + "<![CDATA[".len()..];
-        let Some(end) = after.find("]]>") else {
-            out.push_str(after);
-            return out;
-        };
-        out.push_str(&after[..end]);
-        rest = &after[end + "]]>".len()..];
-    }
-    out.push_str(&decode_xml_refs(rest));
-    out
-}
-
 fn tag_attr<'a>(tag: &'a Tag, name: &str) -> Option<&'a str> {
     tag.attrs
         .iter()
@@ -328,7 +261,7 @@ fn is_foreign_breakout_start(tag: &Tag) -> bool {
                 .any(|a| matches!(a.name.local.as_ref(), "color" | "face" | "size")))
 }
 
-const FOREIGN_SCOPE_COUNT: usize = 12;
+const FOREIGN_SCOPE_COUNT: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -345,6 +278,10 @@ enum ForeignScope {
     MathMn = 9,
     MathMs = 10,
     MathMtext = 11,
+    MathAnnotationXml = 12,
+    MathAnnotationXmlHtml = 13,
+    OtherSvg = 14,
+    OtherMath = 15,
 }
 
 impl ForeignScope {
@@ -352,13 +289,34 @@ impl ForeignScope {
     fn is_foreign_content(self) -> bool {
         matches!(
             self,
-            Self::Svg | Self::Math | Self::MathMglyph | Self::MathMalignmark
+            Self::Svg
+                | Self::Math
+                | Self::MathMglyph
+                | Self::MathMalignmark
+                | Self::MathAnnotationXml
+                | Self::OtherSvg
+                | Self::OtherMath
+        )
+    }
+
+    #[inline]
+    fn is_svg_content(self) -> bool {
+        matches!(
+            self,
+            Self::Svg | Self::SvgForeignObject | Self::SvgDesc | Self::SvgTitle | Self::OtherSvg
         )
     }
 
     #[inline]
     fn is_mathml_content(self) -> bool {
-        matches!(self, Self::Math | Self::MathMglyph | Self::MathMalignmark)
+        matches!(
+            self,
+            Self::Math
+                | Self::MathMglyph
+                | Self::MathMalignmark
+                | Self::MathAnnotationXml
+                | Self::OtherMath
+        )
     }
 
     #[inline]
@@ -372,10 +330,64 @@ impl ForeignScope {
     /// Whether a start tag with this scope needs an SVG (rather than MathML) parent.
     #[inline]
     fn svg_parent(self) -> bool {
-        matches!(
-            self,
-            Self::Svg | Self::SvgForeignObject | Self::SvgDesc | Self::SvgTitle
-        )
+        self.is_svg_content()
+    }
+
+    #[inline]
+    fn tag_name(self) -> &'static [u8] {
+        match self {
+            Self::Svg => b"svg",
+            Self::Math => b"math",
+            Self::MathMglyph => b"mglyph",
+            Self::MathMalignmark => b"malignmark",
+            Self::SvgForeignObject => b"foreignobject",
+            Self::SvgDesc => b"desc",
+            Self::SvgTitle => b"title",
+            Self::MathMi => b"mi",
+            Self::MathMo => b"mo",
+            Self::MathMn => b"mn",
+            Self::MathMs => b"ms",
+            Self::MathMtext => b"mtext",
+            Self::MathAnnotationXml | Self::MathAnnotationXmlHtml => b"annotation-xml",
+            Self::OtherSvg | Self::OtherMath => b"",
+        }
+    }
+}
+
+/// Inline tag name for anonymous foreign elements, spilling to the heap past 16 bytes.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ForeignTagName {
+    Inline { bytes: [u8; 16], len: u8 },
+    Heap(Box<[u8]>),
+}
+
+impl ForeignTagName {
+    fn new(name: &[u8]) -> Self {
+        if name.len() <= 16 {
+            let mut bytes = [0u8; 16];
+            for (dst, &src) in bytes.iter_mut().zip(name) {
+                *dst = src.to_ascii_lowercase();
+            }
+            Self::Inline {
+                bytes,
+                len: name.len() as u8,
+            }
+        } else {
+            Self::Heap(
+                name.iter()
+                    .map(|b| b.to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            )
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..*len as usize],
+            Self::Heap(bytes) => bytes,
+        }
     }
 }
 
@@ -402,8 +414,19 @@ fn foreign_scope_of(name: &[u8]) -> Option<ForeignScope> {
 #[derive(Clone)]
 struct ForeignFrame {
     scope: ForeignScope,
+    other_name: Option<ForeignTagName>,
     html_open: IntegrationHtml,
     foreign_templates: usize,
+}
+
+impl ForeignFrame {
+    #[inline]
+    fn tag_name(&self) -> &[u8] {
+        match &self.other_name {
+            Some(name) => name.as_bytes(),
+            None => self.scope.tag_name(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -428,6 +451,9 @@ struct ScanState {
     /// closes O(1).
     segment_counts: [u32; FOREIGN_SCOPE_COUNT],
     saved_segment_counts: Vec<[u32; FOREIGN_SCOPE_COUNT]>,
+    /// Per-name counts for anonymous foreign elements in the same trailing segment.
+    other_counts: std::collections::HashMap<ForeignTagName, u32>,
+    saved_other_counts: Vec<std::collections::HashMap<ForeignTagName, u32>>,
     in_html_title: bool,
     script_counter: usize,
     is_xhtml: bool,
@@ -562,16 +588,43 @@ impl ScanState {
 
     #[inline]
     fn push_foreign_scope(&mut self, scope: ForeignScope) {
+        self.push_foreign_frame(scope, None);
+    }
+
+    #[inline]
+    fn push_other_foreign_scope(&mut self, name: &[u8]) {
+        let scope = if self
+            .foreign_stack
+            .last()
+            .is_some_and(|frame| frame.scope.is_svg_content())
+        {
+            ForeignScope::OtherSvg
+        } else {
+            ForeignScope::OtherMath
+        };
+        let key = ForeignTagName::new(name);
+        self.push_foreign_frame(scope, Some(key));
+    }
+
+    #[inline]
+    fn push_foreign_frame(&mut self, scope: ForeignScope, other_name: Option<ForeignTagName>) {
         if self.in_integration_html() {
             self.saved_segment_counts.push(self.segment_counts);
             self.segment_counts = [0; FOREIGN_SCOPE_COUNT];
+            self.saved_other_counts
+                .push(std::mem::take(&mut self.other_counts));
+        }
+        if let Some(name) = &other_name {
+            *self.other_counts.entry(name.clone()).or_insert(0) += 1;
+        } else {
+            self.segment_counts[scope as usize] += 1;
         }
         self.foreign_stack.push(ForeignFrame {
             scope,
+            other_name,
             html_open: IntegrationHtml::new(),
             foreign_templates: 0,
         });
-        self.segment_counts[scope as usize] += 1;
         if scope == ForeignScope::Svg {
             self.source.on_svg_start();
         }
@@ -583,7 +636,20 @@ impl ScanState {
             return;
         };
         debug_assert!(frame.html_open.is_empty());
-        self.segment_counts[frame.scope as usize] -= 1;
+        if let Some(name) = &frame.other_name {
+            let remove = match self.other_counts.get_mut(name) {
+                Some(count) => {
+                    *count -= 1;
+                    *count == 0
+                }
+                None => false,
+            };
+            if remove {
+                self.other_counts.remove(name);
+            }
+        } else {
+            self.segment_counts[frame.scope as usize] -= 1;
+        }
         if frame.scope == ForeignScope::Svg {
             self.source.on_svg_end();
         }
@@ -592,6 +658,7 @@ impl ScanState {
                 .saved_segment_counts
                 .pop()
                 .unwrap_or([0; FOREIGN_SCOPE_COUNT]);
+            self.other_counts = self.saved_other_counts.pop().unwrap_or_default();
         }
     }
 
@@ -620,8 +687,28 @@ impl ScanState {
         self.leave_foreign_element();
     }
 
-    fn close_foreign_scope(&mut self, target: ForeignScope) {
-        if !self.current_node_is_foreign() || self.segment_counts[target as usize] == 0 {
+    #[inline]
+    fn segment_has_tag(&self, name: &[u8]) -> bool {
+        if name == b"annotation-xml"
+            && (self.segment_counts[ForeignScope::MathAnnotationXml as usize] > 0
+                || self.segment_counts[ForeignScope::MathAnnotationXmlHtml as usize] > 0)
+        {
+            return true;
+        }
+        if let Some(scope) = foreign_scope_of(name) {
+            if self.segment_counts[scope as usize] > 0 {
+                return true;
+            }
+        }
+        if self.other_counts.is_empty() {
+            return false;
+        }
+        let key = ForeignTagName::new(name);
+        self.other_counts.get(&key).is_some_and(|&count| count > 0)
+    }
+
+    fn close_foreign_tag(&mut self, name: &[u8]) {
+        if !self.current_node_is_foreign() || !self.segment_has_tag(name) {
             return;
         }
         let idx = self
@@ -630,7 +717,7 @@ impl ScanState {
             .enumerate()
             .rev()
             .take_while(|(_, frame)| frame.html_open.is_empty())
-            .find(|(_, frame)| frame.scope == target)
+            .find(|(_, frame)| frame.tag_name().eq_ignore_ascii_case(name))
             .map(|(i, _)| i);
         let Some(idx) = idx else {
             return;
@@ -649,13 +736,28 @@ impl ScanState {
             return false;
         }
         let top = self.foreign_stack.last().map(|f| f.scope);
-        let in_svg = top == Some(ForeignScope::Svg);
+        let in_svg = top.is_some_and(ForeignScope::is_svg_content);
         let in_math = top.is_some_and(ForeignScope::is_mathml_content);
         let name: &str = tag.name.as_ref();
+        let name_bytes = name.as_bytes();
         if name == "text" && in_svg {
             self.source.on_svg_text();
         }
-        if let Some(scope) = foreign_scope_of(name.as_bytes()) {
+        let known_scope = foreign_scope_of(name_bytes);
+        let annotation_xml = in_math && name == "annotation-xml";
+        if annotation_xml {
+            if !tag.self_closing {
+                let encoding = tag_attr(tag, "encoding").unwrap_or("");
+                let scope = if encoding.eq_ignore_ascii_case("text/html")
+                    || encoding.eq_ignore_ascii_case("application/xhtml+xml")
+                {
+                    ForeignScope::MathAnnotationXmlHtml
+                } else {
+                    ForeignScope::MathAnnotationXml
+                };
+                self.push_foreign_scope(scope);
+            }
+        } else if let Some(scope) = known_scope {
             // `mglyph`/`malignmark` only nest inside MathML text integration points.
             let nests = !matches!(
                 scope,
@@ -665,6 +767,16 @@ impl ScanState {
             if nests && parent_ok && !tag.self_closing {
                 self.push_foreign_scope(scope);
             }
+        }
+        if top == Some(ForeignScope::MathAnnotationXml) && name == "svg" && !tag.self_closing {
+            self.push_foreign_scope(ForeignScope::Svg);
+        }
+        if !tag.self_closing
+            && known_scope.is_none()
+            && !annotation_xml
+            && !matches!(name, "script" | "template")
+        {
+            self.push_other_foreign_scope(name_bytes);
         }
         match name {
             "canvas" => self.source.on_full_outline(),
@@ -720,6 +832,7 @@ impl ScanState {
             return;
         }
         if name == b"style" {
+            self.close_foreign_tag(name);
             self.end_style();
             return;
         }
@@ -727,16 +840,18 @@ impl ScanState {
             if self.in_html_title {
                 self.in_html_title = false;
             } else {
-                self.close_foreign_scope(ForeignScope::SvgTitle);
+                self.close_foreign_tag(name);
             }
             return;
         }
-        if let Some(scope) = foreign_scope_of(name) {
-            self.close_foreign_scope(scope);
+        if name == b"template" {
+            if !self.close_foreign_template() {
+                self.close_html_template();
+            }
             return;
         }
-        if name == b"template" && !self.close_foreign_template() {
-            self.close_html_template();
+        if self.current_node_is_foreign() {
+            self.close_foreign_tag(name);
         }
     }
 
@@ -745,6 +860,7 @@ impl ScanState {
             Some(Capture::Script {
                 attrs, body, index, ..
             }) => {
+                self.source.scan_script_mono(body.as_bytes());
                 self.source.scan_script_numeric_refs(body.as_bytes());
                 self.source.scan_script_named_refs(body.as_bytes());
                 self.finish_script(attrs, body, index);
@@ -757,9 +873,6 @@ impl ScanState {
     }
 
     fn finish_script(&mut self, attrs: ScriptAttrs, body: String, index: Option<usize>) {
-        if self.is_xhtml && !body.is_empty() {
-            self.source.scan_xhtml_raw_markup(&body);
-        }
         let Some(index) = index else { return };
         let raw_type = attrs.type_.as_deref().unwrap_or("");
         if raw_type == "importmap" {
@@ -786,11 +899,6 @@ impl ScanState {
         }
         let src = attrs.src.as_deref().unwrap_or("");
         let body = if src.is_empty() { body } else { String::new() };
-        let body = if self.is_xhtml {
-            xml_script_text(&body)
-        } else {
-            body
-        };
         if src.is_empty() && body.trim().is_empty() {
             return;
         }
@@ -966,6 +1074,7 @@ impl TokenSink for ScanSink {
                     | b"mtext"
                     | b"mglyph"
                     | b"malignmark"
+                    | b"annotation-xml"
                     | b"style"
                     | b"script"
                     | b"text"
@@ -975,6 +1084,9 @@ impl TokenSink for ScanSink {
             ) || (!s.is_xhtml && (is_foreign_breakout_tag(name_bytes) || name_bytes == b"font"))
             {
                 return false;
+            }
+            if !self_closing {
+                s.push_other_foreign_scope(name_bytes);
             }
         } else {
             let tag = classify_fast_tag(name_bytes);
@@ -1040,6 +1152,7 @@ impl TokenSink for ScanSink {
         }
 
         if s.capture.is_some() {
+            let is_xhtml = s.is_xhtml;
             let done = match (&mut s.capture, &token) {
                 (Some(Capture::Script { body, .. }), Token::CharacterTokens(t)) => {
                     s.source.scan_text(t.as_bytes(), false);
@@ -1056,10 +1169,10 @@ impl TokenSink for ScanSink {
                     }),
                     Token::TagToken(tag),
                 ) if &*tag.name == "script" => match tag.kind {
-                    // Only reachable for foreign scripts: raw-text
+                    // Only reachable for foreign or XHTML scripts: raw-text
                     // script content never tokenizes nested tags.
                     TagKind::StartTag => {
-                        if *foreign && !tag.self_closing {
+                        if (*foreign || is_xhtml) && !tag.self_closing {
                             *nesting += 1;
                         }
                         false
@@ -1151,7 +1264,7 @@ impl TokenSink for ScanSink {
                     "script" => {
                         s.start_script(tag, false);
                         self.text_slow.set(s.in_style || s.capture.is_some());
-                        if xml_closed {
+                        if xml_closed || s.is_xhtml {
                             TokenSinkResult::Continue
                         } else {
                             TokenSinkResult::RawData(RawKind::ScriptData)
@@ -1169,7 +1282,11 @@ impl TokenSink for ScanSink {
                             s.in_html_title = true;
                         }
                         self.text_slow.set(s.in_style || s.capture.is_some());
-                        TokenSinkResult::RawData(RawKind::Rcdata)
+                        if s.is_xhtml {
+                            TokenSinkResult::Continue
+                        } else {
+                            TokenSinkResult::RawData(RawKind::Rcdata)
+                        }
                     }
                     "style" => {
                         if xml_closed {
@@ -1177,23 +1294,37 @@ impl TokenSink for ScanSink {
                         }
                         s.in_style = true;
                         self.text_slow.set(s.in_style || s.capture.is_some());
-                        TokenSinkResult::RawData(RawKind::Rawtext)
+                        if s.is_xhtml {
+                            TokenSinkResult::Continue
+                        } else {
+                            TokenSinkResult::RawData(RawKind::Rawtext)
+                        }
                     }
-                    "textarea" if !xml_closed => TokenSinkResult::RawData(RawKind::Rcdata),
+                    "textarea" if !xml_closed => {
+                        if s.is_xhtml {
+                            TokenSinkResult::Continue
+                        } else {
+                            TokenSinkResult::RawData(RawKind::Rcdata)
+                        }
+                    }
                     "xmp" => {
                         s.source.mono = true;
-                        if xml_closed {
+                        if xml_closed || s.is_xhtml {
                             TokenSinkResult::Continue
                         } else {
                             TokenSinkResult::RawData(RawKind::Rawtext)
                         }
                     }
                     "noembed" | "noframes" | "noscript" if !xml_closed => {
-                        TokenSinkResult::RawData(RawKind::Rawtext)
+                        if s.is_xhtml {
+                            TokenSinkResult::Continue
+                        } else {
+                            TokenSinkResult::RawData(RawKind::Rawtext)
+                        }
                     }
                     "plaintext" => {
                         s.source.mono = true;
-                        if xml_closed {
+                        if xml_closed || s.is_xhtml {
                             TokenSinkResult::Continue
                         } else {
                             TokenSinkResult::Plaintext
@@ -1215,7 +1346,7 @@ impl TokenSink for ScanSink {
                                 doc_order_index: idx,
                             });
                         }
-                        if xml_closed {
+                        if xml_closed || s.is_xhtml {
                             TokenSinkResult::Continue
                         } else {
                             TokenSinkResult::RawData(RawKind::Rawtext)

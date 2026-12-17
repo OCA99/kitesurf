@@ -2571,3 +2571,79 @@ fn iframes_inside_svg_integration_points_are_scanned() {
     assert_eq!(iframes[0]["src"], "inside.html");
     assert_eq!(iframes[1]["src"], "after.html");
 }
+
+#[test]
+fn mathml_annotation_xml_integration_and_svg_transition() {
+    let html = concat!(
+        "<script>window.ran = false</script>",
+        "<math><annotation-xml encoding=\"image/svg+xml\"><svg>",
+        "<foreignObject><div></div></foreignObject><style/>",
+        "</svg></annotation-xml></math>",
+        "<script>window.ran = true</script>",
+        "<iframe src=\"/child\"></iframe>",
+    );
+    check(html);
+    let value = scan_value(html);
+    let scripts = value["scripts"].as_array().unwrap();
+    assert_eq!(scripts.len(), 2, "{value}");
+    assert_eq!(scripts[0]["body"], "window.ran = false");
+    assert_eq!(scripts[1]["body"], "window.ran = true");
+    let iframes = value["iframes"].as_array().unwrap();
+    assert_eq!(iframes.len(), 1, "{value}");
+    assert_eq!(iframes[0]["src"], "/child");
+    for chunk in [1usize, 7, 64] {
+        assert_eq!(scan_in_chunks(html, chunk), value, "chunk={chunk}");
+    }
+}
+
+#[test]
+fn arbitrary_foreign_ancestor_closes_integration_point() {
+    let html = concat!(
+        "<script>window.ran = false</script>",
+        "<svg><g><title>Icon</g><style/></svg>",
+        "<script>window.ran = true</script>",
+    );
+    check(html);
+    let value = scan_value(html);
+    let scripts = value["scripts"].as_array().unwrap();
+    assert_eq!(scripts.len(), 2, "{value}");
+    assert_eq!(scripts[0]["body"], "window.ran = false");
+    assert_eq!(scripts[1]["body"], "window.ran = true");
+    for chunk in [1usize, 7, 64] {
+        assert_eq!(scan_in_chunks(html, chunk), value, "chunk={chunk}");
+    }
+}
+
+#[test]
+fn xhtml_script_in_foreign_object_keeps_cdata_script_text() {
+    let html = concat!(
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title></head>",
+        "<body><svg><foreignObject><div><script><![CDATA[\n",
+        "window.result = 1; // </script>\n",
+        "window.result = 2;\n",
+        "]]></script></div></foreignObject></svg></body></html>",
+    );
+    check(html);
+    let value = scan_value(html);
+    let scripts = value["scripts"].as_array().unwrap();
+    assert_eq!(scripts.len(), 1, "{value}");
+    let body = scripts[0]["body"].as_str().unwrap();
+    assert!(body.contains("window.result = 1;"), "{body:?}");
+    assert!(body.contains("window.result = 2;"), "{body:?}");
+    for chunk in [1usize, 7, 64] {
+        assert_eq!(scan_in_chunks(html, chunk), value, "chunk={chunk}");
+    }
+}
+
+#[test]
+fn script_body_mono_font_hint() {
+    let mono =
+        "<script>out.innerHTML = '<span style=\"font-family:monospace\">iiiiWWWW</span>'</script>";
+    assert_eq!(scan_value(mono)["source"]["fonts"]["mono"], true);
+    for chunk in [1usize, 7, 64] {
+        assert_eq!(scan_in_chunks(mono, chunk)["source"]["fonts"]["mono"], true);
+    }
+    let plain =
+        "<script>out.innerHTML = '<span style=\"font-family:sans-serif\">iiiiWWWW</span>'</script>";
+    assert_eq!(scan_value(plain)["source"]["fonts"]["mono"], false);
+}
