@@ -4,8 +4,9 @@
 
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { calibration, printComparison } from "./compare.mjs";
+import { calibration, outputComparison } from "./compare.mjs";
 import { filters, mergeReports, readReports, selectCases } from "./remote.mjs";
 import { buildBaseline, candidateRevision } from "./revision.mjs";
 
@@ -82,9 +83,10 @@ async function remote(args) {
   const reports = readReports(output);
   const paired = mergeReports(names, invocation, values.quick, (name) => reports.get(name));
   const report = values.aa ? calibration(paired) : paired;
-  if (values.json || process.env.HOTPATH_OUTPUT_FORMAT === "json")
-    console.log(JSON.stringify({ baseline, candidate, ...report }));
-  else printComparison(report);
+  outputComparison(
+    { baseline, candidate, ...report },
+    values.json || process.env.HOTPATH_OUTPUT_FORMAT === "json",
+  );
 }
 
 const args = process.argv.slice(2);
@@ -95,7 +97,16 @@ const target = args.includes("--counters")
     : args.some((arg) => arg === "--aa" || arg === "--compare" || arg.startsWith("--compare="))
       ? "compare"
       : "bench";
-if (args.includes("--remote")) await remote(args);
+if (args.some((arg) => arg === "--report" || arg.startsWith("--report="))) {
+  const { values } = parseArgs({
+    args,
+    options: { report: { type: "string" }, json: { type: "boolean" } },
+  });
+  outputComparison(
+    JSON.parse(readFileSync(values.report, "utf8")),
+    values.json || process.env.HOTPATH_OUTPUT_FORMAT === "json",
+  );
+} else if (args.includes("--remote")) await remote(args);
 else
   execFileSync(
     "bazel",

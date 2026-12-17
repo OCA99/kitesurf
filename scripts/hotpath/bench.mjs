@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { filters } from "./remote.mjs";
 import { comparisonInputs, core, run } from "./runner.mjs";
-import { calibration, compare, printComparison } from "./compare.mjs";
+import { calibration, compare, outputComparison } from "./compare.mjs";
 import { buildBaseline, candidateRevision } from "./revision.mjs";
 
 const [profiler, ...args] = process.argv.slice(2);
@@ -70,8 +70,7 @@ if (paired) {
   if (!isDeepStrictEqual(inputs, comparisonInputs(base.dir)))
     throw new Error("benchmark inputs changed");
   const report = values.aa ? calibration(comparison) : comparison;
-  if (json) console.log(JSON.stringify({ baseline, candidate, inputs, ...report }));
-  else printComparison(report);
+  outputComparison({ baseline, candidate, inputs, ...report }, json);
 } else {
   console.error("workerd bench: uninstrumented Wasm (native wall and CPU clocks)");
   const workerdReport = run("plain", core, options);

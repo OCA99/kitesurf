@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { calibration, compare } from "./compare.mjs";
+import { analyze, calibration, compare } from "./compare.mjs";
 import { filters, mergeReports, readReports, selectCases } from "./remote.mjs";
 
 function result(name, ns, flags = []) {
@@ -159,4 +159,41 @@ test("reject missing, mismatched, failed or malformed cases", () => {
     /invalid case/,
   );
   assert.throws(() => compare(() => report(result("a", NaN))), /invalid wallNs/);
+});
+
+test("speedup inverts the median paired ratio and weights cases equally", () => {
+  const reportFor = (side, pair) =>
+    report(result("a", side === "baseline" ? 100 : pair % 2 ? 20 : 30), result("b", 1e6));
+  const saved = compare(reportFor);
+  saved.cases[0].wallNs.changePct = 999;
+  const { cases, summary } = analyze(saved);
+  assert.equal(cases[0].wallNs.speedup, 4);
+  assert.equal(cases[0].wallNs.wins, 6);
+  assert.equal(cases[1].wallNs.wins, 0);
+  assert.equal(summary.wallNs.geomean, 2);
+  assert.deepEqual(summary.cpuNs, { geomean: 2, improved: 1, regressed: 0, inconclusive: 1 });
+  assert.deepEqual(summary.confirm, []);
+});
+
+test("confirm differing verdicts, not every variance warning", () => {
+  const paired = compare((side) =>
+    report(
+      { ...result("wall", side === "baseline" ? 100 : 125), cpuNs: { median: 90 } },
+      result("both", side === "baseline" ? 100 : 50, ["highVariance"]),
+    ),
+  );
+  assert.deepEqual(analyze(paired).summary.confirm, ["wall"]);
+});
+
+test("no suite speedup for smoke, calibration or an incomplete set of ratios", () => {
+  const run = () => report(result("a", 10), result("b", 50, ["atFloor"]));
+  const full = compare(run);
+  assert.equal(analyze(full).summary.wallNs.geomean, null);
+  assert.equal(analyze(full).cases[1].wallNs.speedup, null);
+  assert.equal(analyze(compare(run, true)).summary, undefined);
+  assert.equal(analyze(calibration(full)).summary, undefined);
+  assert.throws(() => analyze(report(result("a", 100))), /comparison/);
+  assert.throws(() => analyze({ ...full, cases: [full.cases[0], full.cases[0]] }), /case/);
+  full.cases[1].cpuNs.pairs.pop();
+  assert.throws(() => analyze(full), /pairs/);
 });

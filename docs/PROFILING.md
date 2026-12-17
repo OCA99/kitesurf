@@ -178,14 +178,33 @@ fixtures). A dirty Git revision alone does not identify the binary.
 
 Each case runs in six pairs of fresh workerd processes. The baseline runs
 first in odd pairs and second in even pairs. The table shows the median
-wall time for each version and the median of the six paired percentage
-changes, not the percentage change between the two displayed medians.
-Negative means faster. JSON includes thread CPU timings and the per-run
-medians in `[baseline, candidate]` order.
+wall and thread CPU times for each version and the median of the six
+paired percentage changes, not the change between the displayed medians.
+Negative means faster. A win is a pair in which the candidate took less
+time. Speedup is the reciprocal of the median candidate/baseline ratio,
+not the median of the reciprocals. The summary gives each case equal
+weight in the geometric mean. If a metric hits the measurement floor or
+has a zero time, its suite speedup is omitted rather than dropping cases.
+
+Save a paired comparison or A/A run with `--json`. Use `--report` to
+recompute the table or JSON from its raw `[baseline, candidate]` pairs,
+without running Bazel, checking out a revision or repeating measurements:
+
+```bash
+run=~/.cache/kitesurf/layout.json
+pnpm --silent run bench:core 'layout.*' --compare HEAD --json > "$run"
+pnpm run bench:core --report "$run"
+pnpm --silent run bench:core --report "$run" --json
+```
+
+For full comparisons, `summary.confirm` lists cases whose wall and CPU
+verdicts disagree. Rerun those separately before attributing the change.
+This is a suggestion, not another significance test.
 
 The range of the six changes is a 96.875% confidence interval for their
-median assuming independent pairs with a common median. Only a range
-entirely above or below zero gives a regression or improvement. Treat
+median assuming independent pairs with a common median. It applies to one
+metric on one case, not the whole suite. Only a range entirely above
+or below zero gives a regression or improvement. Treat
 `highVariance` as a reason to repeat under quieter conditions. Results at
 the measurement floor are inconclusive. `--quick` runs two pairs to check
 the setup and gives no verdict.

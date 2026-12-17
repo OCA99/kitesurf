@@ -123,6 +123,85 @@ export function calibration(report) {
   return { ...report, calibration: true, confidence: null, quick, cases };
 }
 
+function summarize(cases, key) {
+  const counts = { improved: 0, regressed: 0, inconclusive: 0 };
+  let sum = 0;
+  let complete = true;
+  for (const row of cases) {
+    const { verdict, speedup } = row[key];
+    counts[verdict]++;
+    if (speedup === null) complete = false;
+    else sum += Math.log(speedup);
+  }
+  return { geomean: complete ? Math.exp(sum / cases.length) : null, ...counts };
+}
+
+/** @param {object} report
+ * @returns {object} */
+export function analyze(report) {
+  const quick = report?.pairCount === sampling(true).pairCount;
+  const { confidence, pairCount } = sampling(quick);
+  const aa = report?.calibration === true;
+  if (
+    report?.pairCount !== pairCount ||
+    report.confidence !== (aa ? null : confidence) ||
+    !Array.isArray(report.cases) ||
+    !report.cases.length
+  ) {
+    throw new Error("expected a paired comparison or A/A report");
+  }
+  const names = new Set();
+  const cases = report.cases.map((row) => {
+    if (
+      typeof row?.name !== "string" ||
+      !row.name ||
+      names.has(row.name) ||
+      !Array.isArray(row.flags)
+    ) {
+      throw new Error("invalid or duplicate case");
+    }
+    names.add(row.name);
+    const read = (key) => {
+      const pairs = row[key]?.pairs;
+      if (
+        !Array.isArray(pairs) ||
+        pairs.length !== pairCount ||
+        pairs.some(
+          (p) => !Array.isArray(p) || p.length !== 2 || p.some((n) => !Number.isFinite(n) || n < 0),
+        )
+      ) {
+        throw new Error("invalid " + key + " pairs for " + row.name);
+      }
+      const m = metric(pairs, row.flags.includes("atFloor"), quick);
+      if (aa) return noise(m, quick);
+      if (quick) return m;
+      const speedup =
+        m.changePct === null ? null : 1 / median(pairs.map(([before, after]) => after / before));
+      const wins =
+        speedup === null ? null : pairs.filter(([before, after]) => after < before).length;
+      return { ...m, speedup, wins };
+    };
+    return { ...row, wallNs: read("wallNs"), cpuNs: read("cpuNs") };
+  });
+  const summary =
+    quick || aa
+      ? undefined
+      : {
+          wallNs: summarize(cases, "wallNs"),
+          cpuNs: summarize(cases, "cpuNs"),
+          confirm: cases.filter((c) => c.wallNs.verdict !== c.cpuNs.verdict).map((c) => c.name),
+        };
+  return { ...report, cases, summary };
+}
+
+/** @param {object} report @param {boolean} json
+ * @returns {void} */
+export function outputComparison(report, json) {
+  const result = analyze(report);
+  if (json) console.log(JSON.stringify(result));
+  else printComparison(result);
+}
+
 function time(ns) {
   if (ns < 1000) return ns.toFixed(1) + " ns";
   if (ns < 1e6) return (ns / 1000).toFixed(2) + " µs";
@@ -134,6 +213,17 @@ const pct = (n) => (n == null ? "—" : (n > 0 ? "+" : "") + n.toFixed(1) + "%")
 /** @param {object} report
  * @returns {void} */
 export function printComparison(report) {
+  if (report.baseline) {
+    console.log(
+      `${report.baseline.ref} (${report.baseline.commit}) → ${report.candidate.commit}${report.candidate.dirty ? " (dirty)" : ""}`,
+    );
+  }
+  if (report.inputs) {
+    const { baseline, candidate, workload } = report.inputs;
+    console.log(
+      `SHA-256 (prefixes) Wasm ${baseline.wasm.slice(0, 12)} → ${candidate.wasm.slice(0, 12)}, glue ${baseline.glue.slice(0, 12)} → ${candidate.glue.slice(0, 12)}, workload ${workload.slice(0, 12)}`,
+    );
+  }
   if (report.calibration) {
     console.log(`A/A, ${report.pairCount} pairs of the same Wasm (absolute changes)`);
     console.log("Case                  Wall median   Wall max   CPU median    CPU max");
@@ -150,28 +240,56 @@ export function printComparison(report) {
   for (const warning of warnings) console.error(warning);
 }
 
+function factor(value) {
+  return value == null ? "—" : value.toFixed(3) + "×";
+}
+
 function printChanges(report) {
   const ci = report.confidence ? `${(report.confidence * 100).toFixed(1)}% CI` : "CI";
-  console.log(`Wall time, ${report.pairCount} pairs (negative is faster)`);
+  console.log(`${report.pairCount} pairs (negative change is faster; intervals are per case)`);
   console.log(
-    "Case                 Baseline    Candidate    Change    " + ci.padEnd(19) + "Verdict",
+    "Case                      Clock   Baseline    Candidate    Change    " +
+      ci.padEnd(19) +
+      "Speedup  Wins  Verdict",
   );
-  for (const { name, wallNs: m, flags, liveBytesDelta } of report.cases) {
-    const range = m.intervalPct ? m.intervalPct.map(pct).join(" to ") : "—";
-    console.log(
-      [
-        name.padEnd(18),
-        time(m.baseline).padStart(10),
-        time(m.candidate).padStart(12),
-        pct(m.changePct).padStart(9),
-        "  " + range.padEnd(18),
-        m.verdict,
-        ...flags,
-      ].join(" "),
-    );
+  for (const { name, wallNs, cpuNs, flags, liveBytesDelta } of report.cases) {
+    for (const [clock, m] of [
+      ["wall", wallNs],
+      ["CPU", cpuNs],
+    ]) {
+      const range = m.intervalPct ? m.intervalPct.map(pct).join(" to ") : "—";
+      console.log(
+        [
+          name.padEnd(25),
+          clock.padEnd(5),
+          time(m.baseline).padStart(10),
+          time(m.candidate).padStart(12),
+          pct(m.changePct).padStart(9),
+          "  " + range.padEnd(18),
+          factor(m.speedup).padStart(7),
+          (m.wins == null ? "—" : m.wins + "/" + report.pairCount).padStart(5),
+          m.verdict,
+          ...flags,
+        ].join(" "),
+      );
+    }
     if (liveBytesDelta)
       console.log(
         `  Median live byte change per batch: ${liveBytesDelta.baseline} → ${liveBytesDelta.candidate}`,
       );
+  }
+  if (!report.summary) return;
+  for (const [clock, stats] of [
+    ["Wall", report.summary.wallNs],
+    ["CPU", report.summary.cpuNs],
+  ]) {
+    console.log(
+      `${clock} geometric mean: ${factor(stats.geomean)} | ${stats.improved} improved, ${stats.regressed} regressed, ${stats.inconclusive} inconclusive`,
+    );
+  }
+  if (report.summary.confirm.length) {
+    console.log(
+      "Confirm separately (wall and CPU verdicts differ): " + report.summary.confirm.join(" "),
+    );
   }
 }
