@@ -110,12 +110,54 @@ pub fn ks_bridge_ever_minted() -> bool {
 }
 
 #[wasm_bindgen]
+pub fn ks_bridge_take_ret() -> JsValue {
+    super::boa_bridge::bridge_take_ret()
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_shim_get(
+    handle: f64,
+    key_id: u32,
+    flags: u32,
+    key: JsValue,
+    target: JsValue,
+    recv: JsValue,
+) -> f64 {
+    super::boa_bridge::bridge_shim_get(handle, key_id, flags, key, target, recv)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_shim_set(
+    handle: f64,
+    key_id: u32,
+    flags: u32,
+    val_num: f64,
+    val_v8: JsValue,
+    key: JsValue,
+    target: JsValue,
+    recv: JsValue,
+) -> bool {
+    super::boa_bridge::bridge_shim_set(handle, key_id, flags, val_num, val_v8, key, target, recv)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_shim_has(
+    handle: f64,
+    key_id: u32,
+    flags: u32,
+    key: JsValue,
+    target: JsValue,
+) -> bool {
+    super::boa_bridge::bridge_shim_has(handle, key_id, flags, key, target)
+}
+
+#[wasm_bindgen]
 pub fn ks_bridge_call0(
     handle: f64,
     this_tag: u32,
     this_num: f64,
     this_v8: JsValue,
-) -> Result<JsValue, JsValue> {
+) -> Result<f64, JsValue> {
     super::boa_bridge::bridge_call0(handle, this_tag, this_num, this_v8)
 }
 
@@ -127,7 +169,7 @@ pub fn ks_bridge_call1(
     this_v8: JsValue,
     a0_num: f64,
     a0: JsValue,
-) -> Result<JsValue, JsValue> {
+) -> Result<f64, JsValue> {
     super::boa_bridge::bridge_call1(handle, tags, this_num, this_v8, a0_num, a0)
 }
 
@@ -141,7 +183,7 @@ pub fn ks_bridge_call2(
     a0: JsValue,
     a1_num: f64,
     a1: JsValue,
-) -> Result<JsValue, JsValue> {
+) -> Result<f64, JsValue> {
     super::boa_bridge::bridge_call2(
         handle, tags, this_num, this_v8, a0_num, a0, a1_num, a1,
     )
@@ -159,7 +201,7 @@ pub fn ks_bridge_call3(
     a1: JsValue,
     a2_num: f64,
     a2: JsValue,
-) -> Result<JsValue, JsValue> {
+) -> Result<f64, JsValue> {
     super::boa_bridge::bridge_call3(
         handle, tags, this_num, this_v8, a0_num, a0, a1_num, a1, a2_num, a2,
     )
@@ -186,7 +228,7 @@ pub fn ks_bridge_method0(
     this_tag: u32,
     this_num: f64,
     this_v8: JsValue,
-) -> Result<JsValue, JsValue> {
+) -> Result<f64, JsValue> {
     super::boa_bridge::bridge_method0(fn_handle, recv_handle, this_tag, this_num, this_v8)
 }
 
@@ -199,7 +241,7 @@ pub fn ks_bridge_method1(
     this_v8: JsValue,
     a0_num: f64,
     a0: JsValue,
-) -> Result<JsValue, JsValue> {
+) -> Result<f64, JsValue> {
     super::boa_bridge::bridge_method1(
         fn_handle, recv_handle, tags, this_num, this_v8, a0_num, a0,
     )
@@ -216,7 +258,7 @@ pub fn ks_bridge_method2(
     a0: JsValue,
     a1_num: f64,
     a1: JsValue,
-) -> Result<JsValue, JsValue> {
+) -> Result<f64, JsValue> {
     super::boa_bridge::bridge_method2(
         fn_handle, recv_handle, tags, this_num, this_v8, a0_num, a0, a1_num, a1,
     )
@@ -235,7 +277,7 @@ pub fn ks_bridge_method3(
     a1: JsValue,
     a2_num: f64,
     a2: JsValue,
-) -> Result<JsValue, JsValue> {
+) -> Result<f64, JsValue> {
     super::boa_bridge::bridge_method3(
         fn_handle, recv_handle, tags, this_num, this_v8, a0_num, a0, a1_num, a1, a2_num, a2,
     )

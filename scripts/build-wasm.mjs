@@ -456,6 +456,132 @@ console.log("[build-wasm] post-pass: direct bridge trampolines");
     const preamble = `// BRIDGE-TRAMP-MARKER-v1 — see scripts/build-wasm.mjs post-pass
 // Module-private direct bridge trampolines: fixed arity crosses a kind tag and unboxed number.
 const __ksBridgeGlobal = globalThis;
+const __ksBridgeApply = Reflect.apply;
+const __ksWmGet = WeakMap.prototype.get;
+const __ksWmSet = WeakMap.prototype.set;
+const __ksMapGet = Map.prototype.get;
+const __ksMapSet = Map.prototype.set;
+const __ksReflectOwnKeys = Reflect.ownKeys;
+const __ksReflectGopd = Reflect.getOwnPropertyDescriptor;
+const __ksArrayJoin = Array.prototype.join;
+const __ksStrIndexOf = String.prototype.indexOf;
+const __ksHasOwn = Object.prototype.hasOwnProperty;
+const __ksFromCharCode = String.fromCharCode;
+const __ksNul = __ksBridgeApply(__ksFromCharCode, undefined, [0]);
+const __ksMark = __ksBridgeApply(__ksFromCharCode, undefined, [1]);
+const __ksTargetHandles = new WeakMap();
+const __ksOurV8 = new WeakMap();
+function __ks_bridge_maps() {
+  return [__ksTargetHandles, __ksOurV8];
+}
+const __ksKeyIds = new Map();
+let __ksKeyNext = 1;
+const __ksKeyMax = 2048;
+function __ksInternKey(k) {
+  if (typeof k !== "string") return 0;
+  const hit = __ksBridgeApply(__ksMapGet, __ksKeyIds, [k]);
+  if (hit !== undefined) return hit;
+  if (__ksKeyNext <= __ksKeyMax) {
+    const id = __ksKeyNext++;
+    __ksBridgeApply(__ksMapSet, __ksKeyIds, [k, id]);
+    return id | 0x80000000;
+  }
+  return 0;
+}
+function __ksBridgeHandle(target, isFn) {
+  if (isFn) {
+    const h = __ksBridgeApply(__ksWmGet, __ksOurV8, [target]);
+    if (h !== undefined) return h;
+  }
+  return __ksBridgeApply(__ksWmGet, __ksTargetHandles, [target]);
+}
+function __ksBridgeInherited(recv, handle) {
+  if (recv === undefined) return false;
+  if (recv === null || (typeof recv !== "object" && typeof recv !== "function")) return true;
+  return __ksBridgeApply(__ksWmGet, __ksOurV8, [recv]) !== handle;
+}
+function __ksBridgeTrapGet(target, key, recv) {
+  const isFn = typeof target === "function";
+  const handle = __ksBridgeHandle(target, isFn);
+  if (handle === undefined) return undefined;
+  if (key === "__ks_boa_handle_unwrap_7f2a__") return handle;
+  const inherited = __ksBridgeInherited(recv, handle);
+  const raw = __ksInternKey(key);
+  const isNew = (raw & 0x80000000) !== 0;
+  const keyId = raw & 0x7fffffff;
+  const flags = (isFn ? 1 : 0) | (inherited ? 2 : 0) | (isNew ? 4 : 0);
+  const r = ks_bridge_shim_get(
+    handle,
+    keyId,
+    flags,
+    keyId === 0 || isNew ? key : undefined,
+    target,
+    recv,
+  );
+  return r === r ? r : ks_bridge_take_ret();
+}
+function __ksBridgeTrapSet(target, key, val, recv) {
+  const isFn = typeof target === "function";
+  const handle = __ksBridgeHandle(target, isFn);
+  if (handle === undefined) return false;
+  const inherited = __ksBridgeInherited(recv, handle);
+  const raw = __ksInternKey(key);
+  const isNew = (raw & 0x80000000) !== 0;
+  const keyId = raw & 0x7fffffff;
+  const vt = typeof val === "number" ? 4 : __ksValTag(val);
+  const flags = (inherited ? 2 : 0) | (isNew ? 4 : 0) | (vt << 4);
+  return ks_bridge_shim_set(
+    handle,
+    keyId,
+    flags,
+    vt === 4 ? val : 0,
+    vt === 4 ? undefined : val,
+    keyId === 0 || isNew ? key : undefined,
+    target,
+    recv,
+  );
+}
+function __ksBridgeTrapHas(target, key) {
+  const isFn = typeof target === "function";
+  const handle = __ksBridgeHandle(target, isFn);
+  if (handle === undefined) return false;
+  if (isFn && key === "prototype") return true;
+  const raw = __ksInternKey(key);
+  const isNew = (raw & 0x80000000) !== 0;
+  const keyId = raw & 0x7fffffff;
+  const flags = (isFn ? 1 : 0) | (isNew ? 4 : 0);
+  return ks_bridge_shim_has(handle, keyId, flags, keyId === 0 || isNew ? key : undefined, target);
+}
+let __ksBridgeProxyTraps = null;
+function __ks_bridge_proxy_traps() {
+  if (__ksBridgeProxyTraps !== null) return __ksBridgeProxyTraps;
+  __ksBridgeProxyTraps = [__ksBridgeTrapGet, __ksBridgeTrapSet, __ksBridgeTrapHas];
+  return __ksBridgeProxyTraps;
+}
+function __ks_v8_own_keys_str(obj) {
+  const keys = __ksReflectOwnKeys(obj);
+  const n = keys.length;
+  if (n === 0) return "";
+  for (let i = 0; i < n; i++) {
+    const k = keys[i];
+    if (typeof k !== "string" || __ksBridgeApply(__ksStrIndexOf, k, [__ksNul]) !== -1) {
+      return null;
+    }
+  }
+  return __ksMark + __ksBridgeApply(__ksArrayJoin, keys, [__ksNul]);
+}
+function __ks_v8_is_enum(obj, key) {
+  const d = __ksReflectGopd(obj, key);
+  return d === undefined ? -1 : d.enumerable ? 1 : 0;
+}
+function __ks_v8_gopd_pack(obj, key) {
+  const d = __ksReflectGopd(obj, key);
+  if (d === undefined) return null;
+  const isAcc =
+    __ksBridgeApply(__ksHasOwn, d, ["get"]) || __ksBridgeApply(__ksHasOwn, d, ["set"]);
+  const flags = (d.enumerable ? 1 : 0) | (isAcc ? 2 : 0);
+  return isAcc ? [flags, d.get, d.set] : [flags, d.value];
+}
 function __ksValTag(v) {
   if (v === undefined) return 0;
   if (v === null) return 1;
@@ -484,12 +610,13 @@ function __ks_bridge_tramp_shims() {
   }
   callDispatch.c0 = function (h, t) {
     const tt = t === undefined ? 0 : __ksValTag(t);
-    return ks_bridge_call0(h, tt, tt === 4 ? t : 0, tt === 4 ? undefined : t);
+    const r = ks_bridge_call0(h, tt, tt === 4 ? t : 0, tt === 4 ? undefined : t);
+    return r === r ? r : ks_bridge_take_ret();
   };
   callDispatch.c1 = function (h, t, a0) {
     const tt = t === undefined ? 0 : __ksValTag(t);
     const t0 = typeof a0 === "number" ? 4 : __ksValTag(a0);
-    return ks_bridge_call1(
+    const r = ks_bridge_call1(
       h,
       tt | (t0 << 4),
       tt === 4 ? t : 0,
@@ -497,12 +624,13 @@ function __ks_bridge_tramp_shims() {
       t0 === 4 ? a0 : 0,
       t0 === 4 ? undefined : a0,
     );
+    return r === r ? r : ks_bridge_take_ret();
   };
   callDispatch.c2 = function (h, t, a0, a1) {
     const tt = t === undefined ? 0 : __ksValTag(t);
     const t0 = typeof a0 === "number" ? 4 : __ksValTag(a0);
     const t1 = typeof a1 === "number" ? 4 : __ksValTag(a1);
-    return ks_bridge_call2(
+    const r = ks_bridge_call2(
       h,
       tt | (t0 << 4) | (t1 << 8),
       tt === 4 ? t : 0,
@@ -512,13 +640,14 @@ function __ks_bridge_tramp_shims() {
       t1 === 4 ? a1 : 0,
       t1 === 4 ? undefined : a1,
     );
+    return r === r ? r : ks_bridge_take_ret();
   };
   callDispatch.c3 = function (h, t, a0, a1, a2) {
     const tt = t === undefined ? 0 : __ksValTag(t);
     const t0 = typeof a0 === "number" ? 4 : __ksValTag(a0);
     const t1 = typeof a1 === "number" ? 4 : __ksValTag(a1);
     const t2 = typeof a2 === "number" ? 4 : __ksValTag(a2);
-    return ks_bridge_call3(
+    const r = ks_bridge_call3(
       h,
       tt | (t0 << 4) | (t1 << 8) | (t2 << 12),
       tt === 4 ? t : 0,
@@ -530,6 +659,7 @@ function __ks_bridge_tramp_shims() {
       t2 === 4 ? a2 : 0,
       t2 === 4 ? undefined : a2,
     );
+    return r === r ? r : ks_bridge_take_ret();
   };
   callDispatch.cv = ks_bridge_call_var;
   function methodDispatch(fh, rh, a, t) {
@@ -538,13 +668,14 @@ function __ks_bridge_tramp_shims() {
   methodDispatch.m0 = function (fh, rh, t) {
     const s = t === __ksBridgeGlobal ? undefined : t;
     const tt = s === undefined ? 0 : __ksValTag(s);
-    return ks_bridge_method0(fh, rh, tt, tt === 4 ? s : 0, tt === 4 ? undefined : s);
+    const r = ks_bridge_method0(fh, rh, tt, tt === 4 ? s : 0, tt === 4 ? undefined : s);
+    return r === r ? r : ks_bridge_take_ret();
   };
   methodDispatch.m1 = function (fh, rh, t, a0) {
     const s = t === __ksBridgeGlobal ? undefined : t;
     const tt = s === undefined ? 0 : __ksValTag(s);
     const t0 = typeof a0 === "number" ? 4 : __ksValTag(a0);
-    return ks_bridge_method1(
+    const r = ks_bridge_method1(
       fh,
       rh,
       tt | (t0 << 4),
@@ -553,13 +684,14 @@ function __ks_bridge_tramp_shims() {
       t0 === 4 ? a0 : 0,
       t0 === 4 ? undefined : a0,
     );
+    return r === r ? r : ks_bridge_take_ret();
   };
   methodDispatch.m2 = function (fh, rh, t, a0, a1) {
     const s = t === __ksBridgeGlobal ? undefined : t;
     const tt = s === undefined ? 0 : __ksValTag(s);
     const t0 = typeof a0 === "number" ? 4 : __ksValTag(a0);
     const t1 = typeof a1 === "number" ? 4 : __ksValTag(a1);
-    return ks_bridge_method2(
+    const r = ks_bridge_method2(
       fh,
       rh,
       tt | (t0 << 4) | (t1 << 8),
@@ -570,6 +702,7 @@ function __ks_bridge_tramp_shims() {
       t1 === 4 ? a1 : 0,
       t1 === 4 ? undefined : a1,
     );
+    return r === r ? r : ks_bridge_take_ret();
   };
   methodDispatch.m3 = function (fh, rh, t, a0, a1, a2) {
     const s = t === __ksBridgeGlobal ? undefined : t;
@@ -577,7 +710,7 @@ function __ks_bridge_tramp_shims() {
     const t0 = typeof a0 === "number" ? 4 : __ksValTag(a0);
     const t1 = typeof a1 === "number" ? 4 : __ksValTag(a1);
     const t2 = typeof a2 === "number" ? 4 : __ksValTag(a2);
-    return ks_bridge_method3(
+    const r = ks_bridge_method3(
       fh,
       rh,
       tt | (t0 << 4) | (t1 << 8) | (t2 << 12),
@@ -590,6 +723,7 @@ function __ks_bridge_tramp_shims() {
       t2 === 4 ? a2 : 0,
       t2 === 4 ? undefined : a2,
     );
+    return r === r ? r : ks_bridge_take_ret();
   };
   methodDispatch.mv = methodDispatch;
   __ksBridgeTrampShims = [callDispatch, ks_bridge_construct_var, methodDispatch];
