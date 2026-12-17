@@ -1815,20 +1815,21 @@ impl DomHandle {
         };
         let mut handles = self.node_handles.borrow_mut();
         let mut seen_ids: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
-        let mut stack: Vec<(NodeId, bool)> = doc
+        let mut stack: Vec<(NodeId, bool, bool)> = doc
             .root_node()
             .children()
             .into_iter()
             .rev()
-            .map(|id| (id, false))
+            .map(|id| (id, false, false))
             .collect();
-        while let Some((id, in_svg)) = stack.pop() {
+        while let Some((id, in_svg, in_template)) = stack.pop() {
             let Some(node) = doc.get_node(id) else {
                 continue;
             };
             let mut child_in_svg = in_svg;
+            let mut child_in_template = in_template;
             if let Some(data) = node.element_data() {
-                if !data.attrs.is_empty() {
+                if !in_template && !data.attrs.is_empty() {
                     record_bare_named_id(data, &mut seen_ids, &mut out);
                 }
                 let local = &data.name.local;
@@ -1836,20 +1837,23 @@ impl DomHandle {
                     if has_unprefixed_attr(data, &local_name!("shadowrootmode")) {
                         out.shadow_templates.push(handles.external_for(id));
                     }
-                    // Template contents stay inert until cloned or attached as a shadow root.
-                    continue;
-                } else if *local == local_name!("svg") {
-                    child_in_svg = true;
-                } else if in_svg && *local == local_name!("use") {
-                    out.svg_uses.push(handles.external_for(id));
-                } else if *local == local_name!("link") {
-                    if has_preload_rel(data) {
-                        out.preload_links.push(handles.external_for(id));
+                    // Template contents stay inert for document buckets, but declarative
+                    // shadow roots nested inside them still attach.
+                    child_in_template = true;
+                } else if !in_template {
+                    if *local == local_name!("svg") {
+                        child_in_svg = true;
+                    } else if in_svg && *local == local_name!("use") {
+                        out.svg_uses.push(handles.external_for(id));
+                    } else if *local == local_name!("link") {
+                        if has_preload_rel(data) {
+                            out.preload_links.push(handles.external_for(id));
+                        }
+                    } else if *local == local_name!("iframe") {
+                        out.iframes.push(handles.external_for(id));
+                    } else if *local == local_name!("script") {
+                        out.scripts.push(handles.external_for(id));
                     }
-                } else if *local == local_name!("iframe") {
-                    out.iframes.push(handles.external_for(id));
-                } else if *local == local_name!("script") {
-                    out.scripts.push(handles.external_for(id));
                 }
             }
             // Most nodes are leaves, so skip building the child iterator for them.
@@ -1859,7 +1863,7 @@ impl DomHandle {
                     children
                         .into_iter()
                         .rev()
-                        .map(|child| (child, child_in_svg)),
+                        .map(|child| (child, child_in_svg, child_in_template)),
                 );
             }
         }

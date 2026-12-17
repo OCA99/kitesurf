@@ -88,3 +88,20 @@ test("attachShadow takes over a declarative shadow root once", async ({ page }) 
     nestedRoot: ["one", '<template shadowrootmode="open">two</template>'],
   });
 });
+
+test("declarative shadow roots attach inside template content", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html>
+<div id="light"><span><template shadowrootmode="open"><i>light</i></template></span></div>
+<template id="templateSource"><span><template shadowrootmode="open"><b>in-template</b></template></span></template>`,
+    { waitUntil: "domcontentloaded" },
+  );
+  const got = await page.evaluate(() => {
+    const light = document.getElementById("light")!.children[0].shadowRoot;
+    const templateSpan = (document.getElementById("templateSource") as HTMLTemplateElement).content
+      .children[0];
+    return [light?.innerHTML ?? null, templateSpan?.shadowRoot?.innerHTML ?? null];
+  });
+  expect(got).toEqual(["<i>light</i>", "<b>in-template</b>"]);
+});
