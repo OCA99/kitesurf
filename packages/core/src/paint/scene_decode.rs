@@ -1730,7 +1730,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Result of the zero-allocation composition pre-scan.
+/// Result of the composition pre-scan.
 #[derive(Default, Debug, PartialEq, Eq)]
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 pub(crate) struct CompositionScan {
@@ -1742,8 +1742,9 @@ pub(crate) struct CompositionScan {
     pub opaque_background: bool,
 }
 
-/// Fast zero-allocation pre-scan for `scene_replay::scan_layer_composition`.
-/// Skips geometry, paint stops, glyphs, and text runs without allocating.
+/// Fast pre-scan for `scene_replay::scan_layer_composition`.
+/// Skips payload decoding (paint stops, glyphs, and resource lookups), tracking only layer
+/// compositing, filters, and opaque full-frame backgrounds.
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 pub(crate) fn scan_composition_ops<F, C>(
     bytes: &[u8],

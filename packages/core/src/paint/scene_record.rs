@@ -190,7 +190,7 @@ const FONT_METRICS_HEADER_BYTES: usize = 8;
 const FONT_CMAP_ENTRY_BYTES: usize = 6;
 const FONT_GLYPH_ADVANCE_BYTES: usize = 2;
 
-pub(crate) const MAX_PATTERN_DEPTH: u8 = 4;
+pub(crate) const MAX_PATTERN_DEPTH: u8 = 16;
 
 pub struct RecordingScene {
     buf: Vec<u8>,
@@ -970,14 +970,15 @@ impl RecordingScene {
         }
     }
 
-    fn w_path(&mut self, shape: &impl Shape) -> bool {
-        self.w_path_opt_rect(shape, false).0
+    fn w_path(&mut self, shape: &impl Shape, transform: Affine) -> bool {
+        self.w_path_opt_rect(shape, false, transform).0
     }
 
     fn w_path_opt_rect(
         &mut self,
         shape: &impl Shape,
         fold_bez_rect: bool,
+        transform: Affine,
     ) -> (bool, Option<[f32; 4]>) {
         if let Some(rect) = shape.as_rect() {
             let coords = [
@@ -1055,7 +1056,9 @@ impl RecordingScene {
             return (false, None);
         }
         if fold_bez_rect {
-            if let Some((rx0, ry0, rx1, ry1)) = els_as_axis_aligned_rect(&els) {
+            if let Some((rx0, ry0, rx1, ry1)) = els_as_axis_aligned_rect(&els).filter(|rect| {
+                rect_fold_matches_transform(transform, rect.0, rect.1, rect.2, rect.3)
+            }) {
                 self.w_rect_coords(rx0, ry0, rx1, ry1);
                 return (true, Some([rx0, ry0, rx1, ry1]));
             }
@@ -1626,7 +1629,7 @@ impl anyrender::PaintScene for RecordingScene {
         self.w_u16(mix_byte | (compose_byte << 8));
         self.w_f32(alpha);
         self.w_transform(transform);
-        if !self.w_path(clip) {
+        if !self.w_path(clip, transform) {
             self.dropped_paths += 1;
         }
         self.depth += 1;
@@ -1641,7 +1644,7 @@ impl anyrender::PaintScene for RecordingScene {
         }
         self.tag(TAG_PUSH_CLIP_LAYER, OP_PUSH_CLIP_LAYER);
         self.w_transform(transform);
-        if !self.w_path_opt_rect(clip, true).0 {
+        if !self.w_path_opt_rect(clip, true, transform).0 {
             self.dropped_paths += 1;
         }
         self.depth += 1;
@@ -1668,7 +1671,7 @@ impl anyrender::PaintScene for RecordingScene {
             MaskMode::Luminance => 1,
         });
         self.w_transform(transform);
-        if !self.w_path(clip) {
+        if !self.w_path(clip, transform) {
             self.dropped_paths += 1;
         }
         self.depth += 1;
@@ -1728,7 +1731,7 @@ impl anyrender::PaintScene for RecordingScene {
         self.w_transform(transform);
         self.w_brush_transform(brush_transform);
         self.w_paint(&paint_ref, affine_scale(transform));
-        if !self.w_path(shape) {
+        if !self.w_path(shape, transform) {
             self.dropped_paths += 1;
         }
     }
@@ -1757,7 +1760,7 @@ impl anyrender::PaintScene for RecordingScene {
         self.w_transform(transform);
         self.w_brush_transform(brush_transform);
         self.w_paint(&paint_ref, affine_scale(transform));
-        let (has_path, maybe_rect) = self.w_path_opt_rect(shape, true);
+        let (has_path, maybe_rect) = self.w_path_opt_rect(shape, true, transform);
         if !has_path {
             self.dropped_paths += 1;
         }
@@ -1928,6 +1931,8 @@ impl anyrender::PaintScene for RecordingScene {
                 rgba.a = ((rgba.a as f32) * brush_alpha.clamp(0.0, 1.0)).round() as u8;
                 self.w_solid_paint(rgba);
             }
+            // Non-solid glyph brushes ignore `brush_alpha`: no caller passes
+            // `brush_alpha < 1.0` with a Pattern or Gradient paint.
             _ => self.w_paint(&paint_ref, affine_scale(transform)),
         }
 
@@ -1989,6 +1994,16 @@ impl anyrender::PaintScene for RecordingScene {
             BoxShadowKind::Inset => 2,
         });
     }
+}
+
+fn rect_fold_matches_transform(transform: Affine, rx0: f32, ry0: f32, rx1: f32, ry1: f32) -> bool {
+    const EPS: f64 = 1e-3;
+    let c = transform.as_coeffs();
+    let w = (rx1 - rx0).abs() as f64;
+    let h = (ry1 - ry0).abs() as f64;
+    let axis_aligned = c[1].abs() * w <= EPS && c[2].abs() * h <= EPS;
+    let quarter_turn = c[0].abs() * w <= EPS && c[3].abs() * h <= EPS;
+    axis_aligned || quarter_turn
 }
 
 fn els_as_axis_aligned_rect(els: &[(u8, [f32; 6])]) -> Option<(f32, f32, f32, f32)> {

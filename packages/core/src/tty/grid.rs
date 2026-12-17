@@ -589,7 +589,7 @@ impl PatternPaintScan {
                 let color = [*r, *g, *b, *a];
                 self.first_solid.get_or_insert(color);
                 if *a >= 250 {
-                    self.opaque_solid.get_or_insert(color);
+                    self.opaque_solid = Some(color);
                 }
             }
             DecodedPaint::Image { content_hash } => {
@@ -626,7 +626,9 @@ impl PatternPaintScan {
                 };
                 let (first, opaque, image) = result;
                 self.first_solid = self.first_solid.or(first);
-                self.opaque_solid = self.opaque_solid.or(opaque);
+                if let Some(color) = opaque {
+                    self.opaque_solid = Some(color);
+                }
                 self.image = self.image.or(image);
             }
             DecodedPaint::Gradient(_) => {}
@@ -1456,6 +1458,42 @@ mod tests {
         let ansi = g.render_ansi();
         assert!(ansi.contains("20;20;20"));
         assert!(!ansi.contains("10;10;10"));
+    }
+
+    #[test]
+    fn an_overpainted_pattern_tile_keeps_the_last_opaque_color() {
+        use crate::paint::scene_decode::decode;
+        use crate::paint::scene_record::RecordingScene;
+        use anyrender::PaintScene as _;
+        let mut tile_scene = anyrender::recording::Scene::new();
+        let tile = kurbo::Rect::new(0.0, 0.0, f64::from(CW), f64::from(CH));
+        let aa = anyrender::AntiAliasing::Enabled;
+        let fill_tile = |scene: &mut anyrender::recording::Scene, color: peniko::Color| {
+            scene.fill(
+                peniko::Fill::NonZero,
+                kurbo::Affine::IDENTITY,
+                color,
+                None,
+                &tile,
+                aa,
+            );
+        };
+        fill_tile(&mut tile_scene, peniko::Color::from_rgba8(255, 0, 0, 255));
+        fill_tile(&mut tile_scene, peniko::Color::from_rgba8(0, 0, 255, 255));
+        let pattern = anyrender::Pattern::new(tile_scene, tile);
+        let mut record = RecordingScene::for_replay();
+        record.set_viewport(CW as u32, CH as u32, 0, 0);
+        record.fill(
+            peniko::Fill::NonZero,
+            kurbo::Affine::IDENTITY,
+            &pattern,
+            None,
+            &tile,
+            aa,
+        );
+        let mut g = grid(1, 1);
+        decode(&record.finish_framed(), &mut g).expect("scene decodes");
+        assert_eq!(g.page_bg, Some([0, 0, 255]));
     }
 
     #[test]

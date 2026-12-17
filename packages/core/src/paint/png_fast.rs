@@ -1020,7 +1020,23 @@ pub(crate) fn encode_png_rgba(buffer: &[u8], width: u32, height: u32) -> Result<
     }
     comp.finish(&mut out);
 
-    let idat_data_len = out.len() - idat_data_start;
+    let mut idat_data_len = out.len() - idat_data_start;
+    let stored_len = (stride + 1)
+        .checked_mul(height as usize)
+        .and_then(|raw_len| {
+            let blocks = raw_len.div_ceil(u16::MAX as usize).max(1);
+            raw_len
+                .checked_add(5 * blocks)
+                .and_then(|len| len.checked_add(6))
+        });
+    if let Some(stored_len) = stored_len {
+        if idat_data_len > stored_len {
+            out.truncate(idat_data_start);
+            write_stored_zlib(&buffer[..expected], stride, height, &mut filtered, &mut out);
+            idat_data_len = out.len() - idat_data_start;
+        }
+    }
+
     let idat_u32 = u32::try_from(idat_data_len).map_err(|_| "png idat overflow".to_string())?;
     out[idat_len_pos..idat_len_pos + 4].copy_from_slice(&idat_u32.to_be_bytes());
     let mut crc = crc32fast::Hasher::new();
@@ -1030,6 +1046,46 @@ pub(crate) fn encode_png_rgba(buffer: &[u8], width: u32, height: u32) -> Result<
 
     append_chunk(&mut out, b"IEND", &[]);
     Ok(out)
+}
+
+/// Emit an uncompressed zlib stream of filter-0 rows for a frame deflate expanded.
+#[cold]
+#[inline(never)]
+fn write_stored_zlib(
+    rows: &[u8],
+    stride: usize,
+    height: u32,
+    row_buf: &mut [u8],
+    out: &mut Vec<u8>,
+) {
+    const MAX_BLOCK: usize = u16::MAX as usize;
+    let raw_len = (stride + 1) * height as usize;
+    out.extend_from_slice(&[0x78, 0x01]);
+    out.reserve(raw_len + 5 * raw_len.div_ceil(MAX_BLOCK).max(1));
+    let mut adler = FastAdler32::new();
+    let mut remaining = raw_len;
+    let mut block_remaining = 0usize;
+    for row in rows.chunks_exact(stride) {
+        row_buf[0] = 0;
+        row_buf[1..].copy_from_slice(row);
+        adler.update(row_buf);
+        let mut data = &row_buf[..];
+        while !data.is_empty() {
+            if block_remaining == 0 {
+                let size = remaining.min(MAX_BLOCK) as u16;
+                out.push(u8::from(usize::from(size) == remaining));
+                out.extend_from_slice(&size.to_le_bytes());
+                out.extend_from_slice(&(!size).to_le_bytes());
+                block_remaining = usize::from(size);
+            }
+            let n = data.len().min(block_remaining);
+            out.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            block_remaining -= n;
+            remaining -= n;
+        }
+    }
+    out.extend_from_slice(&adler.finish().to_be_bytes());
 }
 
 /// Write the 8-byte PNG signature and 13-byte RGBA8 IHDR chunk.
@@ -1117,5 +1173,47 @@ mod tests {
         assert!(encode_png_rgba(&[], 0, 4).is_err());
         assert!(encode_png_rgba(&[], 4, 0).is_err());
         assert!(encode_png_rgba(&[0u8; 12], 2, 2).is_err());
+    }
+
+    #[test]
+    fn encode_png_rgba_incompressible_checkerboard_falls_back_to_stored() {
+        let (width, height) = (2560u32, 1440u32);
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let v = if (x + y) & 1 == 0 { 0x80 } else { 0x00 };
+                rgba.extend_from_slice(&[v, v, v, 0xFF]);
+            }
+        }
+        let png_bytes = encode_png_rgba(&rgba, width, height).expect("encode_png_rgba");
+        let stride = width as usize * 4;
+        let raw_len = (stride + 1) * height as usize;
+        let blocks = raw_len.div_ceil(u16::MAX as usize).max(1);
+        let stored_zlib_len = 2 + raw_len + 5 * blocks + 4;
+        let stored_png_len = 57 + stored_zlib_len;
+        assert!(
+            png_bytes.len() <= stored_png_len,
+            "checkerboard PNG {} bytes exceeded stored {} bytes",
+            png_bytes.len(),
+            stored_png_len
+        );
+        assert!(
+            png_bytes.len() < 16_777_216,
+            "checkerboard PNG {} bytes exceeds 16 MiB",
+            png_bytes.len()
+        );
+        assert_eq!(&png_bytes[41..43], &[0x78, 0x01]);
+        assert!(
+            png_bytes[43] <= 1,
+            "expected a stored DEFLATE block header, got {}",
+            png_bytes[43]
+        );
+        let mut dec = png::Decoder::new(std::io::Cursor::new(&png_bytes))
+            .read_info()
+            .expect("read_info");
+        let mut out = vec![0u8; dec.output_buffer_size().unwrap()];
+        let info = dec.next_frame(&mut out).expect("next_frame");
+        assert_eq!((info.width, info.height), (width, height));
+        assert_eq!(&out[..info.buffer_size()], &rgba[..]);
     }
 }

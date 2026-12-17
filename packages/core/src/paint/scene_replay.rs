@@ -60,6 +60,8 @@ const MAX_CACHED_PATTERN_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const MAX_PATTERN_RASTER_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+const MAX_PATTERN_FALLBACK_TILES: usize = 64;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PatternCacheKey {
     tile_bits: [u32; 4],
@@ -1511,6 +1513,7 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                 ops_hash,
             } => {
                 if !pattern_raster_fits(*tile, t * brush_transform.unwrap_or(Affine::IDENTITY)) {
+                    self.replay_pattern_tiles(rule, t, brush_transform, *tile, ops, t, path);
                     return;
                 }
                 if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
@@ -1525,6 +1528,117 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                 }
             }
         }
+    }
+
+    /// Replay an oversized pattern tile as clipped vector content, one tile at a time.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Tile replay mirrors the PaintScene call fields."
+    )]
+    fn replay_pattern_tiles<Sh: Shape>(
+        &mut self,
+        rule: Fill,
+        t: Affine,
+        brush_transform: Option<Affine>,
+        tile: [f32; 4],
+        ops: &Arc<[u8]>,
+        clip_transform: Affine,
+        clip_shape: &Sh,
+    ) {
+        if self.pattern_depth >= MAX_PATTERN_DEPTH {
+            return;
+        }
+        if !tile.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let tile_w = tile[2] as f64 - tile[0] as f64;
+        let tile_h = tile[3] as f64 - tile[1] as f64;
+        if !(tile_w > 0.0 && tile_h > 0.0) {
+            return;
+        }
+        let bt = brush_transform.unwrap_or(Affine::IDENTITY);
+        let pattern_to_painter = t * bt;
+        if bt.determinant() == 0.0 || pattern_to_painter.determinant() == 0.0 {
+            return;
+        }
+        let bounds = bt.inverse().transform_rect_bbox(clip_shape.bounding_box());
+        if !bounds.is_finite() || bounds.is_zero_area() {
+            return;
+        }
+        let tx0 = tile[0] as f64;
+        let ty0 = tile[1] as f64;
+        let first_x = ((bounds.x0 - tx0) / tile_w).floor();
+        let last_x = ((bounds.x1 - tx0) / tile_w).ceil();
+        let first_y = ((bounds.y0 - ty0) / tile_h).floor();
+        let last_y = ((bounds.y1 - ty0) / tile_h).ceil();
+        if !(first_x.is_finite()
+            && last_x.is_finite()
+            && first_y.is_finite()
+            && last_y.is_finite()
+            && last_x > first_x
+            && last_y > first_y)
+        {
+            return;
+        }
+        let tile_rect = kurbo::Rect::new(tx0, ty0, tx0 + tile_w, ty0 + tile_h);
+        self.scene.push_clip_layer(rule, clip_transform, clip_shape);
+        let mut drawn = 0usize;
+        'tiles: for ty in (first_y as i64)..(last_y as i64) {
+            for tx in (first_x as i64)..(last_x as i64) {
+                if drawn >= MAX_PATTERN_FALLBACK_TILES {
+                    break 'tiles;
+                }
+                let tile_transform = pattern_to_painter
+                    * Affine::translate((tx as f64 * tile_w, ty as f64 * tile_h));
+                self.scene
+                    .push_clip_layer(Fill::NonZero, tile_transform, &tile_rect);
+                let (stats, res) = {
+                    let mut child = ReplayVisitor {
+                        scene: &mut *self.scene,
+                        ctx: self.ctx,
+                        missing_fonts: 0,
+                        missing_images: 0,
+                        text_runs: 0,
+                        clip_needs_layer: Vec::new(),
+                        default_clip_needs_layer: true,
+                        next_clip: 0,
+                        open_clip_paths: Vec::new(),
+                        glyph_text_pending: false,
+                        aliased: false,
+                        rect_clip: false,
+                        has_filter: false,
+                        pending_filter: None,
+                        pending_backdrop_filter: None,
+                        path_buf: BezPath::new(),
+                        pattern_depth: self.pattern_depth + 1,
+                        gradient_cache: None,
+                        pattern_cache: None,
+                        retained_bytes: 0,
+                        pattern_resource_fingerprint: None,
+                    };
+                    let res = scene_decode::decode_sub_ops(ops.as_ref(), &mut child);
+                    (
+                        (
+                            child.missing_fonts,
+                            child.missing_images,
+                            child.text_runs,
+                            child.retained_bytes,
+                        ),
+                        res,
+                    )
+                };
+                self.missing_fonts += stats.0;
+                self.missing_images += stats.1;
+                self.text_runs += stats.2;
+                self.retained_bytes = self.retained_bytes.saturating_add(stats.3);
+                self.scene.pop_layer();
+                drawn += 1;
+                if res.is_err() {
+                    break 'tiles;
+                }
+            }
+        }
+        self.scene.pop_layer();
     }
 }
 
@@ -1836,7 +1950,18 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                 ops,
                 ops_hash,
             } => {
-                if !pattern_raster_fits(*tile, t * bt_wire.unwrap_or(Affine::IDENTITY)) {
+                let total = t * bt_wire.unwrap_or(Affine::IDENTITY);
+                if !pattern_raster_fits(*tile, total) {
+                    let [a, b, c, d, _, _] = total.as_coeffs();
+                    let scale = a.hypot(b).max(c.hypot(d));
+                    let tolerance = if scale > 0.0 { 0.1 / scale } else { 0.1 };
+                    let outline = kurbo::stroke(
+                        self.path_buf.path_elements(tolerance),
+                        &style,
+                        &kurbo::StrokeOpts::default(),
+                        tolerance,
+                    );
+                    self.replay_pattern_tiles(Fill::NonZero, t, bt_wire, *tile, ops, t, &outline);
                     return;
                 }
                 if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
@@ -1955,7 +2080,23 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                 ops_hash,
             } => {
                 if !pattern_raster_fits(*tile, t) {
-                    if glyph_text_pending {
+                    if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
+                        anyrender::draw_glyphs_pattern_tiles(
+                            self.scene,
+                            &pat,
+                            font,
+                            font_size,
+                            GlyphPixelSnap::Hinted,
+                            normalized_coords,
+                            Vec2::ZERO,
+                            Fill::NonZero,
+                            1.0,
+                            t,
+                            None,
+                            glyph_iter,
+                            None,
+                        );
+                    } else if glyph_text_pending {
                         self.scene.glyph_text("", &[]);
                     }
                     return;
@@ -5072,6 +5213,149 @@ mod tests {
         assert_eq!(stats.missing_images, 0);
         let direct = direct_render(None, None);
         assert_buffers_close(&buf, &direct, 0.001);
+    }
+
+    #[test]
+    fn a_skewed_tall_rect_path_keeps_its_path() {
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(W, H, 0, 0);
+        let mut path = kurbo::BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((100.0, 0.0));
+        path.line_to((100.0, 100_000.0));
+        path.line_to((0.0, 100_000.0));
+        path.close_path();
+        rec.fill(
+            Fill::NonZero,
+            Affine::new([1.0, 0.0, 0.0002, 0.001, 0.0, 0.0]),
+            Color::WHITE,
+            None,
+            &path,
+            AntiAliasing::Enabled,
+        );
+        let (buf, w, h, _) =
+            replay_to_rgba(&rec.finish_framed(), &ResourceStore::default()).unwrap();
+        assert_eq!((w, h), (W, H));
+        let alpha = |x: usize, y: usize| buf[(y * W as usize + x) * 4 + 3];
+        assert_eq!(
+            alpha(5, 90),
+            0,
+            "pixel (5, 90) outside the skewed rect filled"
+        );
+        assert!(
+            alpha(50, 50) > 0,
+            "pixel (50, 50) inside the skewed rect empty"
+        );
+    }
+
+    fn assert_scene_meta_matches_scan(build: impl FnOnce(&mut RecordingScene)) {
+        use crate::paint::scene_record::{
+            SCENE_FLAG_HAS_FILTER, SCENE_FLAG_HAS_NON_SOURCE_OVER, SCENE_FLAG_OPAQUE_BG,
+            SCENE_FLAG_UNBALANCED,
+        };
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(W, H, 0, 0);
+        build(&mut rec);
+        let framed = rec.finish_framed();
+        let header = scene_decode::parse_header(&framed).expect("header");
+        let flags = scene_decode::peek_scene_meta(&framed, &header).expect("scene meta");
+        let scan = scan_layer_composition(&framed, (W, H));
+        assert_eq!(
+            flags & SCENE_FLAG_HAS_FILTER != 0,
+            scan.has_filter,
+            "has_filter"
+        );
+        assert_eq!(
+            flags & SCENE_FLAG_HAS_NON_SOURCE_OVER != 0,
+            scan.non_source_over,
+            "non_source_over"
+        );
+        assert_eq!(
+            flags & SCENE_FLAG_OPAQUE_BG != 0,
+            scan.opaque_background,
+            "opaque_background"
+        );
+        assert_eq!(
+            flags & SCENE_FLAG_UNBALANCED != 0,
+            scan.unbalanced,
+            "unbalanced"
+        );
+    }
+
+    #[test]
+    fn scene_meta_flags_match_the_layer_composition_scan() {
+        assert_scene_meta_matches_scan(|scene| {
+            let clip = Rect::new(10.0, 10.0, 80.0, 80.0);
+            let filter = anyrender::Filter::linear_list(
+                [anyrender::filters::FilterEffect::blur(2.0)],
+                Rect::new(0.0, 0.0, W as f64, H as f64),
+            );
+            scene.push_layer(
+                Fill::NonZero,
+                BlendMode::new(peniko::Mix::Normal, peniko::Compose::SrcOver),
+                1.0,
+                Affine::IDENTITY,
+                &clip,
+                Some(Arc::new(filter)),
+                None,
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::WHITE,
+                None,
+                &clip,
+                AntiAliasing::Enabled,
+            );
+            scene.pop_layer();
+        });
+        assert_scene_meta_matches_scan(|scene| {
+            let clip = Rect::new(10.0, 10.0, 80.0, 80.0);
+            scene.push_layer(
+                Fill::NonZero,
+                BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut),
+                1.0,
+                Affine::IDENTITY,
+                &clip,
+                None,
+                None,
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::BLACK,
+                None,
+                &clip,
+                AntiAliasing::Enabled,
+            );
+            scene.pop_layer();
+        });
+        assert_scene_meta_matches_scan(|scene| {
+            let clip = Rect::new(10.0, 10.0, 80.0, 80.0);
+            scene.push_mask_layer(Fill::NonZero, MaskMode::Alpha, Affine::IDENTITY, &clip);
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::BLACK,
+                None,
+                &clip,
+                AntiAliasing::Enabled,
+            );
+            scene.pop_layer();
+        });
+        assert_scene_meta_matches_scan(|scene| {
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::WHITE,
+                None,
+                &Rect::new(0.0, 0.0, W as f64, H as f64),
+                AntiAliasing::Enabled,
+            );
+        });
+        assert_scene_meta_matches_scan(|scene| {
+            scene.pop_layer();
+        });
     }
 
     fn translucent_overlaps_in_fractional_clip<S: PaintScene>(scene: &mut S) {
