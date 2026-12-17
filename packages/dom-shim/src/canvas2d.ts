@@ -44,6 +44,7 @@ const CanvasString = String;
 const stringToLowerCase = bindMethod<(s: string) => string>(String.prototype.toLowerCase);
 const stringCharCodeAt = bindMethod<(s: string, i: number) => number>(String.prototype.charCodeAt);
 const stringSlice = bindMethod<(s: string, a: number, b: number) => string>(String.prototype.slice);
+const regexpTest = bindMethod<(re: RegExp, s: string) => boolean>(RegExp.prototype.test);
 const urlHref = bindMethod<(url: URL) => string>(canvasUrlHref);
 const urlOrigin = bindMethod<(url: URL) => string>(canvasUrlOrigin);
 const urlProtocol = bindMethod<(url: URL) => string>(canvasUrlProtocol);
@@ -117,12 +118,30 @@ function noteOutlineDemand(): void {
   }
 }
 
+// Mirrors page-script's NON_LATIN_SVG: codepoints outside the UA faces' guaranteed
+// Latin, Greek/Cyrillic, punctuation and currency coverage need full outlines.
+const NON_LATIN_TEXT = /[\u0530-\u1DFF\u1F00-\u1FFF\u2070-\u209F\u20D0-\u{10FFFF}]/u;
+
 function batchHasTextOp(ops: CanvasOp[]): boolean {
   for (let i = 0; i < ops.length; i++) {
     const op = ops[i];
     if (op && (op.o === "fillText" || op.o === "strokeText")) return true;
   }
   return false;
+}
+
+function textNeedsNonLatinOutlines(text: string): boolean {
+  return regexpTest(NON_LATIN_TEXT, text);
+}
+
+function firstNonLatinTextOpIndex(ops: CanvasOp[]): number {
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (!op || (op.o !== "fillText" && op.o !== "strokeText")) continue;
+    const text = op.s;
+    if (typeof text === "string" && textNeedsNonLatinOutlines(text)) return i;
+  }
+  return -1;
 }
 
 function bumpPaintNeutral(nodeId?: number): void {
@@ -1671,18 +1690,42 @@ function buildContextImpl(canvas: CanvasHost) {
     }
     sendPendingPut();
     if (q.length === 0) return;
-    if (
-      !force &&
-      fontHold &&
-      q.length < OP_QUEUE_HIGH_WATER * OP_QUEUE_FONT_HOLD_LIMIT_FACTOR &&
-      batchHasTextOp(q)
-    ) {
-      heldPushes.add(pushNow);
-      dbg.last = "font-hold";
-      return;
+    if (fontHold && q.length < OP_QUEUE_HIGH_WATER * OP_QUEUE_FONT_HOLD_LIMIT_FACTOR) {
+      if (!force && batchHasTextOp(q)) {
+        heldPushes.add(pushNow);
+        dbg.last = "font-hold";
+        return;
+      }
+      if (force) {
+        const first = firstNonLatinTextOpIndex(q);
+        if (first >= 0) {
+          holdOpsFromNonLatin(first);
+          return;
+        }
+      }
     }
     const batch = q;
     q = [];
+    sendBatch(batch);
+  }
+
+  function holdOpsFromNonLatin(first: number): void {
+    if (first > 0) {
+      const prefix: CanvasOp[] = [];
+      const held: CanvasOp[] = [];
+      for (let i = 0; i < q.length; i++) {
+        if (i < first) appendPrivate(prefix, q[i]);
+        else appendPrivate(held, q[i]);
+      }
+      q = held;
+      sendBatch(prefix);
+    }
+    // Non-Latin text and later ops replay in order after full outlines load.
+    heldPushes.add(pushNow);
+    dbg.last = "font-hold";
+  }
+
+  function sendBatch(batch: CanvasOp[]): void {
     // Gradient styles were queued by reference so stops added after the
     // assignment still apply; read them now, at flush time. Walk with a plain
     // loop so a page-replaced Array.prototype.map never sees the batch.

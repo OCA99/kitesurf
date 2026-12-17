@@ -60,3 +60,29 @@ it("forces held draw batches before synchronous getImageData readback", () => {
   expect(names.indexOf("fillText")).toBeGreaterThan(names.indexOf("fillRect"));
   expect(Array.from(data)).toEqual([255, 0, 0, 255]);
 });
+
+it("keeps non-Latin text held on readback until font outlines arrive", async () => {
+  vi.useFakeTimers();
+  const canvas = { _id: 1, width: 40, height: 40, isConnected: true };
+  canvas2dCache.set(1, { deref: () => canvas });
+  const ctx = makeCanvas2DContext(canvas);
+  ctx.fillRect(0, 0, 10, 10);
+  ctx.fillText("漢", 20, 20);
+
+  ctx.__ksConnectedPush();
+  expect(batches).toEqual([]);
+
+  ctx.getImageData(0, 0, 1, 1);
+  expect(batches).toHaveLength(1);
+  const flushed = JSON.parse(batches[0]) as Array<{ o: string }>;
+  const flushedNames = flushed.map((op) => op.o);
+  expect(flushedNames).toContain("fillRect");
+  expect(flushedNames).not.toContain("fillText");
+
+  held.release();
+  await Promise.resolve();
+  expect(batches).toHaveLength(2);
+  const replayed = JSON.parse(batches[1]) as Array<{ o: string; s?: string }>;
+  expect(replayed.map((op) => op.o)).toContain("fillText");
+  expect(replayed.some((op) => op.o === "fillText" && op.s === "漢")).toBe(true);
+});
