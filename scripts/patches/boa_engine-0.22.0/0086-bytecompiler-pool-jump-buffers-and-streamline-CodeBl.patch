@@ -1,0 +1,760 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 19:28:45 +0000
+Subject: [PATCH] bytecompiler: pool jump buffers and streamline CodeBlock
+ construction
+
+---
+ src/bytecompiler/generator.rs          |  24 +---
+ src/bytecompiler/jump_control.rs       |   8 +-
+ src/bytecompiler/mod.rs                | 177 ++++++++++++++++++-------
+ src/bytecompiler/statement/break.rs    |   4 +-
+ src/bytecompiler/statement/continue.rs |   4 +-
+ src/bytecompiler/statement/mod.rs      |   4 +-
+ src/bytecompiler/statement/switch.rs   |  10 +-
+ src/vm/opcode/mod.rs                   | 148 ++++++++++++++++++---
+ src/vm/source_info/mod.rs              |  32 ++++-
+ 9 files changed, 310 insertions(+), 101 deletions(-)
+
+diff --git a/src/bytecompiler/generator.rs b/src/bytecompiler/generator.rs
+index ca74387..aa0dcc2 100644
+--- a/src/bytecompiler/generator.rs
++++ b/src/bytecompiler/generator.rs
+@@ -1,5 +1,3 @@
+-use thin_vec::thin_vec;
+-
+ use crate::{
+     bytecompiler::{ByteCompiler, Label, Register},
+     js_string,
+@@ -10,14 +8,9 @@ impl ByteCompiler<'_> {
+     pub(crate) fn generator_next(&mut self, value: &Register, resume_kind: &Register) {
+         // NOTE: +4 to jump past the index operand.
+         let jump_table_index = self.next_opcode_location() + size_of::<u32>() as u32;
+-        self.bytecode.emit_jump_table(
+-            resume_kind.index(),
+-            thin_vec![
+-                Self::DUMMY_ADDRESS, // GeneratorResumeKind::Normal
+-                Self::DUMMY_ADDRESS, // GeneratorResumeKind::Throw
+-                                     // GeneratorResumeKind::Return is the default case
+-            ],
+-        );
++        // Normal and Throw entries; Return is the default case.
++        self.bytecode
++            .emit_jump_table_placeholders(resume_kind.index(), 2);
+         // Return branch
+         self.bytecode.emit_set_accumulator(value.variable());
+         self.bytecode.emit_re_throw();
+@@ -48,14 +41,9 @@ impl ByteCompiler<'_> {
+
+         // NOTE: +4 to jump past the index operand.
+         let jump_table_index = self.next_opcode_location() + size_of::<u32>() as u32;
+-        self.bytecode.emit_jump_table(
+-            resume_kind.index(),
+-            thin_vec![
+-                Self::DUMMY_ADDRESS, // GeneratorResumeKind::Normal
+-                Self::DUMMY_ADDRESS, // GeneratorResumeKind::Throw
+-                                     // GeneratorResumeKind::Return is the default case
+-            ],
+-        );
++        // Normal and Throw entries; Return is the default case.
++        self.bytecode
++            .emit_jump_table_placeholders(resume_kind.index(), 2);
+
+         // GeneratorResumeKind::Return
+         let name_index = self.get_or_insert_string(js_string!("return"));
+diff --git a/src/bytecompiler/jump_control.rs b/src/bytecompiler/jump_control.rs
+index beaea66..01956f1 100644
+--- a/src/bytecompiler/jump_control.rs
++++ b/src/bytecompiler/jump_control.rs
+@@ -112,6 +112,8 @@ impl JumpRecord {
+         }
+
+         // If there are no actions left, finalize the jump record.
++        let actions = std::mem::take(&mut self.actions);
++        compiler.scratch.recycle_jump_actions(actions);
+         self.finish(start_address, compiler);
+     }
+
+@@ -675,10 +677,8 @@ impl ByteCompiler<'_> {
+         // to the registered jump records and are selected by `HandleFinally`.
+         // NOTE: +4 to jump past the index operand.
+         let jump_table_index = self.next_opcode_location() + size_of::<u32>() as u32;
+-        self.bytecode.emit_jump_table(
+-            finally_throw_index,
+-            thin_vec![Self::DUMMY_ADDRESS; jumps.len() + 1],
+-        );
++        self.bytecode
++            .emit_jump_table_placeholders(finally_throw_index, jumps.len() + 1);
+
+         // Skip the jump-record handlers when falling through.
+         let fallthrough = self.jump();
+diff --git a/src/bytecompiler/mod.rs b/src/bytecompiler/mod.rs
+index 7d8ab1e..4884de9 100644
+--- a/src/bytecompiler/mod.rs
++++ b/src/bytecompiler/mod.rs
+@@ -222,6 +222,11 @@ const MAX_POOLED_BINDINGS_CAPACITY: usize = 1024;
+ /// Largest bytecode buffer a recycled emitter may keep before it is dropped instead.
+ const MAX_BYTECODE_SCRATCH_CAPACITY: usize = 65_536;
+
++/// Source maps cover a whole function, so their scratch buffers outgrow the per-table cap.
++const MAX_SOURCE_MAP_ENTRIES_CAPACITY: usize = 1024;
++const MAX_SOURCE_MAP_DATA_CAPACITY: usize = 4096;
++const MAX_SOURCE_MAP_CHECKPOINT_CAPACITY: usize = 128;
++
+ /// Largest element capacity a spilled scratch table may keep before it is dropped instead.
+ const MAX_SCRATCH_MAP_CAPACITY: usize = 2048;
+
+@@ -412,6 +417,8 @@ enum BindingMutability {
+ #[derive(Debug, Clone)]
+ struct CachedIdentifier {
+     binding: IdentifierReference,
++    /// Persistent register backing a local binding, or [`u32::MAX`] until known.
++    local_reg: u32,
+     mutability: Option<BindingMutability>,
+ }
+
+@@ -461,6 +468,7 @@ struct CompilerScratch {
+
+     /// Recycled per-function temporary buffers; they stay empty and keep only capacity.
+     jump_record_vecs: Vec<Vec<jump_control::JumpRecord>>,
++    jump_action_vecs: Vec<Vec<jump_control::JumpRecordAction>>,
+     optional_jumps: Vec<Vec<Label>>,
+     address_vecs: Vec<Vec<Address>>,
+     bindings_pool: Option<Vec<BindingLocator>>,
+@@ -491,6 +499,7 @@ impl Default for CompilerScratch {
+             source_map_checkpoints: Vec::new(),
+             bytecode: Vec::new(),
+             jump_record_vecs: Vec::new(),
++            jump_action_vecs: Vec::new(),
+             optional_jumps: Vec::new(),
+             address_vecs: Vec::new(),
+             bindings_pool: None,
+@@ -505,12 +514,34 @@ impl Default for CompilerScratch {
+
+ const SOURCE_MAP_CHECKPOINT_EVERY: usize = 32;
+
+-fn write_source_varint(out: &mut Vec<u8>, mut value: u32) {
+-    while value >= 0x80 {
+-        out.push((value as u8) | 0x80);
+-        value >>= 7;
++#[inline(always)]
++fn write_source_varint(out: &mut Vec<u8>, value: u32) {
++    if value < 0x80 {
++        out.push(value as u8);
++    } else if value < 0x4000 {
++        out.extend_from_slice(&[(value as u8) | 0x80, (value >> 7) as u8]);
++    } else if value < 0x20_0000 {
++        out.extend_from_slice(&[
++            (value as u8) | 0x80,
++            ((value >> 7) as u8) | 0x80,
++            (value >> 14) as u8,
++        ]);
++    } else if value < 0x1000_0000 {
++        out.extend_from_slice(&[
++            (value as u8) | 0x80,
++            ((value >> 7) as u8) | 0x80,
++            ((value >> 14) as u8) | 0x80,
++            (value >> 21) as u8,
++        ]);
++    } else {
++        out.extend_from_slice(&[
++            (value as u8) | 0x80,
++            ((value >> 7) as u8) | 0x80,
++            ((value >> 14) as u8) | 0x80,
++            ((value >> 21) as u8) | 0x80,
++            (value >> 28) as u8,
++        ]);
+     }
+-    out.push(value as u8);
+ }
+
+ const fn source_zigzag(value: i64) -> u32 {
+@@ -551,6 +582,9 @@ impl CompilerScratch {
+         if !self.jump_record_vecs.is_empty() {
+             recycle_vec_pool(&mut self.jump_record_vecs);
+         }
++        if !self.jump_action_vecs.is_empty() {
++            recycle_vec_pool(&mut self.jump_action_vecs);
++        }
+         if !self.optional_jumps.is_empty() {
+             recycle_vec_pool(&mut self.optional_jumps);
+         }
+@@ -576,49 +610,46 @@ impl CompilerScratch {
+             panic!("popped more than pushed");
+         };
+
+-        self.source_map_entries[index].end = current_start_pc;
++        let mut child = self.source_map_entries[index];
++        child.end = current_start_pc;
++        self.source_map_entries[index] = child;
+
+-        if self.source_map_entries[index].is_empty() {
++        if child.is_empty() {
+             return;
+         }
+
+-        let Some(parent) = self.source_map_stack.last().copied().map(|index| index as usize) else {
++        let Some(parent_index) = self.source_map_stack.last().copied().map(|index| index as usize)
++        else {
+             return;
+         };
++        let parent = self.source_map_entries[parent_index];
+
+         // A child with its parent's position needs no split: the parent range already covers it.
+-        if self.source_map_entries[parent].position == self.source_map_entries[index].position {
++        if parent.position == child.position {
+             return;
+         }
+
+-        let ordering = self.source_map_entries[parent]
+-            .start
+-            .cmp(&self.source_map_entries[index].start);
+-
+-        let new_parent_index = match ordering {
++        let new_parent_index = match parent.start.cmp(&child.start) {
+             std::cmp::Ordering::Equal => {
+-                self.source_map_entries.swap(parent, index);
+-                let (parent, index) = (index, parent);
++                self.source_map_entries.swap(parent_index, index);
++                let (parent, index) = (index, parent_index);
+                 self.source_map_entries[parent].start = self.source_map_entries[index].end;
+                 parent
+             }
+             std::cmp::Ordering::Less => {
+-                let old_end = self.source_map_entries[parent].end;
+                 assert_eq!(
+-                    old_end,
++                    parent.end,
+                     u32::MAX,
+                     "parent end position should not be set"
+                 );
+
+-                self.source_map_entries[parent].end = self.source_map_entries[index].start;
++                self.source_map_entries[parent_index].end = child.start;
+
+                 let new_index = self.source_map_entries.len();
+-                let start = self.source_map_entries[index].end;
+-                let position = self.source_map_entries[parent].position;
+                 self.source_map_entries.push(SourceEntryRange {
+-                    start,
++                    start: child.end,
+                     end: u32::MAX,
+-                    position,
++                    position: parent.position,
+                 });
+                 new_index
+             }
+@@ -683,16 +714,18 @@ impl CompilerScratch {
+             match entry.position {
+                 None => write_source_varint(source_map_data, 0),
+                 Some(position) => {
++                    let next_line = position.line_number();
++                    let next_column = position.column_number();
+                     write_source_varint(
+                         source_map_data,
+-                        source_zigzag(i64::from(position.line_number()) - i64::from(line)) + 1,
++                        source_zigzag(i64::from(next_line) - i64::from(line)) + 1,
+                     );
+                     write_source_varint(
+                         source_map_data,
+-                        source_zigzag(i64::from(position.column_number()) - i64::from(column)),
++                        source_zigzag(i64::from(next_column) - i64::from(column)),
+                     );
+-                    line = position.line_number();
+-                    column = position.column_number();
++                    line = next_line;
++                    column = next_column;
+                 }
+             }
+             index += 1;
+@@ -707,10 +740,10 @@ impl CompilerScratch {
+                 path,
+             )
+         };
+-        recycle_vec(source_map_entries);
+-        recycle_vec(source_map_stack);
+-        recycle_vec(source_map_data);
+-        recycle_vec(source_map_checkpoints);
++        recycle_vec_capped(source_map_entries, MAX_SOURCE_MAP_ENTRIES_CAPACITY);
++        recycle_vec_capped(source_map_stack, MAX_SCRATCH_CAPACITY);
++        recycle_vec_capped(source_map_data, MAX_SOURCE_MAP_DATA_CAPACITY);
++        recycle_vec_capped(source_map_checkpoints, MAX_SOURCE_MAP_CHECKPOINT_CAPACITY);
+         source_map
+     }
+
+@@ -735,6 +768,14 @@ impl CompilerScratch {
+         push_vec_pool(&mut self.jump_record_vecs, vec);
+     }
+
++    fn take_jump_actions(&mut self) -> Vec<jump_control::JumpRecordAction> {
++        self.jump_action_vecs.pop().unwrap_or_default()
++    }
++
++    fn recycle_jump_actions(&mut self, vec: Vec<jump_control::JumpRecordAction>) {
++        push_vec_pool(&mut self.jump_action_vecs, vec);
++    }
++
+     fn take_label_vec(&mut self) -> Vec<Label> {
+         self.optional_jumps.pop().unwrap_or_default()
+     }
+@@ -794,11 +835,6 @@ fn recycle_vec_capped<T>(vec: &mut Vec<T>, max_capacity: usize) {
+     }
+ }
+
+-#[inline(never)]
+-fn recycle_vec<T>(vec: &mut Vec<T>) {
+-    recycle_vec_capped(vec, MAX_SCRATCH_CAPACITY);
+-}
+-
+ #[inline(never)]
+ fn recycle_vec_pool<T>(pool: &mut Vec<Vec<T>>) {
+     pool.retain(|vec| vec.capacity() <= MAX_SCRATCH_CAPACITY);
+@@ -1675,6 +1711,7 @@ impl<'ctx> ByteCompiler<'ctx> {
+             key,
+             CachedIdentifier {
+                 binding: binding.clone(),
++                local_reg: u32::MAX,
+                 mutability: None,
+             },
+         );
+@@ -1707,6 +1744,7 @@ impl<'ctx> ByteCompiler<'ctx> {
+             key,
+             CachedIdentifier {
+                 binding: binding.clone(),
++                local_reg: u32::MAX,
+                 mutability: None,
+             },
+         );
+@@ -1801,6 +1839,7 @@ impl<'ctx> ByteCompiler<'ctx> {
+                 key,
+                 CachedIdentifier {
+                     binding: binding.clone(),
++                    local_reg: u32::MAX,
+                     mutability: Some(state),
+                 },
+             );
+@@ -3119,23 +3158,59 @@ impl<'ctx> ByteCompiler<'ctx> {
+
+     /// Return the persistent register backing a simple identifier operand, if any.
+     fn lookup_local_operand(&mut self, expr: &Expression) -> Option<Register> {
+-        if let Expression::Identifier(name) = expr {
+-            let binding = self.resolve_identifier(*name);
+-            if binding.local() {
+-                return self
+-                    .scratch
+-                    .local_binding_registers
+-                    .get(&binding)
+-                    .copied()
+-                    .map(Register::persistent);
+-            }
+-            if !self.in_with
+-                && !self.scratch.const_binding_cache.is_empty()
+-                && let Some(&cached_reg) = self.scratch.const_binding_cache.get(&binding)
+-            {
+-                return Some(Register::persistent(cached_reg));
++        let Expression::Identifier(name) = expr else {
++            return None;
++        };
++        let sym = name.sym();
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::identifier_reads(1);
++        let key = self.identifier_key(sym);
++        let in_with = self.in_with;
++        {
++            let CompilerScratch {
++                identifiers_map,
++                local_binding_registers,
++                const_binding_cache,
++                ..
++            } = &mut *self.scratch;
++            if let Some(cached) = identifiers_map.get_mut(&key) {
++                #[cfg(ks_boa_counts)]
++                crate::ks_counts::read_hits(1);
++                if cached.binding.local() {
++                    let reg = if cached.local_reg != u32::MAX {
++                        cached.local_reg
++                    } else if let Some(&reg) = local_binding_registers.get(&cached.binding) {
++                        cached.local_reg = reg;
++                        reg
++                    } else {
++                        return None;
++                    };
++                    return Some(Register::persistent(reg));
++                }
++                if !in_with
++                    && !const_binding_cache.is_empty()
++                    && let Some(&cached_reg) = const_binding_cache.get(&cached.binding)
++                {
++                    return Some(Register::persistent(cached_reg));
++                }
++                return None;
+             }
+         }
++        let binding = self.resolve_identifier_slow(sym, *name);
++        if binding.local() {
++            return self
++                .scratch
++                .local_binding_registers
++                .get(&binding)
++                .copied()
++                .map(Register::persistent);
++        }
++        if !self.in_with
++            && !self.scratch.const_binding_cache.is_empty()
++            && let Some(&cached_reg) = self.scratch.const_binding_cache.get(&binding)
++        {
++            return Some(Register::persistent(cached_reg));
++        }
+         None
+     }
+
+diff --git a/src/bytecompiler/statement/break.rs b/src/bytecompiler/statement/break.rs
+index e81f09b..f16d4dd 100644
+--- a/src/bytecompiler/statement/break.rs
++++ b/src/bytecompiler/statement/break.rs
+@@ -12,8 +12,8 @@ impl ByteCompiler<'_> {
+         JumpRecord::new(JumpRecordKind::Break, actions).perform_actions(Self::DUMMY_ADDRESS, self);
+     }
+
+-    fn break_jump_record_actions(&self, node: Break) -> Vec<JumpRecordAction> {
+-        let mut actions = Vec::default();
++    fn break_jump_record_actions(&mut self, node: Break) -> Vec<JumpRecordAction> {
++        let mut actions = self.scratch.take_jump_actions();
+         for (i, info) in self.scratch.jump_info.iter().enumerate().rev() {
+             let count = self.jump_info_open_environment_count(i);
+             actions.push(JumpRecordAction::PopEnvironments { count });
+diff --git a/src/bytecompiler/statement/continue.rs b/src/bytecompiler/statement/continue.rs
+index ae126cc..7080265 100644
+--- a/src/bytecompiler/statement/continue.rs
++++ b/src/bytecompiler/statement/continue.rs
+@@ -13,8 +13,8 @@ impl ByteCompiler<'_> {
+             .perform_actions(Self::DUMMY_ADDRESS, self);
+     }
+
+-    fn continue_jump_record_actions(&self, node: Continue) -> Vec<JumpRecordAction> {
+-        let mut actions = Vec::default();
++    fn continue_jump_record_actions(&mut self, node: Continue) -> Vec<JumpRecordAction> {
++        let mut actions = self.scratch.take_jump_actions();
+         for (i, info) in self.scratch.jump_info.iter().enumerate().rev() {
+             let count = self.jump_info_open_environment_count(i);
+             actions.push(JumpRecordAction::PopEnvironments { count });
+diff --git a/src/bytecompiler/statement/mod.rs b/src/bytecompiler/statement/mod.rs
+index 020bada..735e090 100644
+--- a/src/bytecompiler/statement/mod.rs
++++ b/src/bytecompiler/statement/mod.rs
+@@ -208,8 +208,8 @@ impl ByteCompiler<'_> {
+         .perform_actions(Self::DUMMY_ADDRESS, self);
+     }
+
+-    fn return_jump_record_actions(&self) -> Vec<JumpRecordAction> {
+-        let mut actions = Vec::default();
++    fn return_jump_record_actions(&mut self) -> Vec<JumpRecordAction> {
++        let mut actions = self.scratch.take_jump_actions();
+         for (i, info) in self.scratch.jump_info.iter().enumerate().rev() {
+             let count = self.jump_info_open_environment_count(i);
+             actions.push(JumpRecordAction::PopEnvironments { count });
+diff --git a/src/bytecompiler/statement/switch.rs b/src/bytecompiler/statement/switch.rs
+index c63bf4d..167c08e 100644
+--- a/src/bytecompiler/statement/switch.rs
++++ b/src/bytecompiler/statement/switch.rs
+@@ -43,7 +43,11 @@ impl ByteCompiler<'_> {
+
+     #[inline(never)]
+     fn compile_switch_case_conditions(&mut self, switch: &Switch, value: &Register) -> Vec<Label> {
+-        let mut labels = Vec::with_capacity(switch.cases().len());
++        let mut labels = self.scratch.take_label_vec();
++        labels.clear();
++        if labels.capacity() < switch.cases().len() {
++            labels.reserve(switch.cases().len());
++        }
+         let condition = self.register_allocator.alloc();
+
+         for case in switch.cases() {
+@@ -71,8 +75,9 @@ impl ByteCompiler<'_> {
+         use_expr: bool,
+     ) -> bool {
+         let mut default_label_set = false;
++        let mut labels = labels;
+
+-        for (label, case) in labels.into_iter().zip(switch.cases()) {
++        for (label, case) in labels.drain(..).zip(switch.cases()) {
+             // Check if it's the default case.
+             let label = if label == Self::DUMMY_LABEL {
+                 default_label_set = true;
+@@ -84,6 +89,7 @@ impl ByteCompiler<'_> {
+
+             self.compile_statement_list(case.body(), use_expr, true);
+         }
++        self.scratch.recycle_label_vec(labels);
+
+         default_label_set
+     }
+diff --git a/src/vm/opcode/mod.rs b/src/vm/opcode/mod.rs
+index c6ba49d..ad2f6f9 100644
+--- a/src/vm/opcode/mod.rs
++++ b/src/vm/opcode/mod.rs
+@@ -241,6 +241,15 @@ impl BytecodeEmitter {
+         Self { bytes }
+     }
+
++    /// Emits a jump table whose addresses are patched later, without a temporary list.
++    pub(crate) fn emit_jump_table_placeholders(&mut self, index: u32, len: usize) {
++        encode_instruction(
++            Opcode::JumpTable,
++            (index, PlaceholderAddresses(len)),
++            &mut self.bytes,
++        );
++    }
++
+     /// Pack the emitted bytecode and return the cleared buffer for reuse.
+     pub(crate) fn finish_and_take_buffer(&mut self) -> (Bytecode, Vec<u8>) {
+         let mut buffer = std::mem::take(&mut self.bytes);
+@@ -449,6 +458,15 @@ impl Bytecode {
+     }
+
+     fn pack_bytes(bytes: &[u8]) -> Box<[u8]> {
++        if bytes.is_empty() {
++            #[cfg(ks_boa_counts)]
++            {
++                crate::ks_counts::code_blocks(1);
++                crate::ks_counts::bytecode_bytes(0);
++                crate::ks_counts::packed_bytes(0);
++            }
++            return Box::default();
++        }
+         // Packing runs once per compiled function, so a fresh `Vec` per function reallocates
+         // while it grows and again when it becomes a boxed slice. A thread-local buffer keeps
+         // its pre-sized length for reuse; re-entrancy falls back to a fresh one.
+@@ -481,7 +499,27 @@ impl Bytecode {
+             let opcode = bytes[pc];
+             out[out_len] = opcode;
+             out_len += 1;
+-            pc = OPCODE_PACK_LAYOUT[opcode as usize].pack(bytes, pc + 1, out, &mut out_len);
++            let count = OPCODE_VARINT_COUNT[opcode as usize];
++            if count == 0 {
++                pc += 1;
++            } else if count == VARINT_SLOW {
++                pc = OPCODE_PACK_LAYOUT[opcode as usize].pack_slow(
++                    bytes,
++                    pc + 1,
++                    out,
++                    &mut out_len,
++                );
++            } else {
++                let mut pos = pc + 1;
++                let mut out_pos = out_len;
++                let mut remaining = count;
++                while remaining != 0 {
++                    pos = pack_varint_fast(bytes, pos, out, &mut out_pos);
++                    remaining -= 1;
++                }
++                out_len = out_pos;
++                pc = pos;
++            }
+         }
+         #[cfg(ks_boa_counts)]
+         crate::ks_counts::code_blocks(1);
+@@ -501,7 +539,27 @@ impl Bytecode {
+             let opcode = packed[pos];
+             out[dst] = opcode;
+             dst += 1;
+-            pos = OPCODE_PACK_LAYOUT[opcode as usize].unpack(packed, pos + 1, out, &mut dst);
++            let count = OPCODE_VARINT_COUNT[opcode as usize];
++            if count == 0 {
++                pos += 1;
++            } else if count == VARINT_SLOW {
++                pos = OPCODE_PACK_LAYOUT[opcode as usize].unpack_slow(
++                    packed,
++                    pos + 1,
++                    out,
++                    &mut dst,
++                );
++            } else {
++                let mut in_pos = pos + 1;
++                let mut out_pos = dst;
++                let mut remaining = count;
++                while remaining != 0 {
++                    in_pos = unpack_varint_fast(packed, in_pos, out, &mut out_pos);
++                    remaining -= 1;
++                }
++                dst = out_pos;
++                pos = in_pos;
++            }
+         }
+         debug_assert_eq!(dst, self.exec_len());
+         bytes
+@@ -1171,19 +1229,39 @@ const LAYOUT_OPERANDS: [[u8; 4]; 27] = [
+
+ /// Encodes one `u32` value as a varint into `out` at `*dst`.
+ #[inline(always)]
+-fn pack_varint_value(mut value: u32, out: &mut [u8], dst: &mut usize) {
++fn pack_varint_value(value: u32, out: &mut [u8], dst: &mut usize) {
++    let at = *dst;
+     if value < 0x80 {
+-        out[*dst] = value as u8;
+-        *dst += 1;
+-        return;
+-    }
+-    while value >= 0x80 {
+-        out[*dst] = (value as u8) | 0x80;
+-        *dst += 1;
+-        value >>= 7;
++        out[at] = value as u8;
++        *dst = at + 1;
++    } else if value < 0x4000 {
++        out[at..at + 2].copy_from_slice(&[(value as u8) | 0x80, (value >> 7) as u8]);
++        *dst = at + 2;
++    } else if value < 0x20_0000 {
++        out[at..at + 3].copy_from_slice(&[
++            (value as u8) | 0x80,
++            ((value >> 7) as u8) | 0x80,
++            (value >> 14) as u8,
++        ]);
++        *dst = at + 3;
++    } else if value < 0x1000_0000 {
++        out[at..at + 4].copy_from_slice(&[
++            (value as u8) | 0x80,
++            ((value >> 7) as u8) | 0x80,
++            ((value >> 14) as u8) | 0x80,
++            (value >> 21) as u8,
++        ]);
++        *dst = at + 4;
++    } else {
++        out[at..at + 5].copy_from_slice(&[
++            (value as u8) | 0x80,
++            ((value >> 7) as u8) | 0x80,
++            ((value >> 14) as u8) | 0x80,
++            ((value >> 21) as u8) | 0x80,
++            (value >> 28) as u8,
++        ]);
++        *dst = at + 5;
+     }
+-    out[*dst] = value as u8;
+-    *dst += 1;
+ }
+
+ /// Encodes one `u32`-sized operand as a varint, returning the position after it.
+@@ -1269,11 +1347,12 @@ const LAYOUT_VARINT_COUNT: [u8; 27] = [
+ impl PackLayout {
+     /// Re-encodes the operands at `bytes[pos..]` into their packed form, returning the position
+     /// after them.
++    #[cfg(test)]
+     #[inline(never)]
+     fn pack(self, bytes: &[u8], mut pos: usize, out: &mut [u8], dst: &mut usize) -> usize {
+         let count = LAYOUT_VARINT_COUNT[self as usize];
+         if count == VARINT_SLOW {
+-            return Self::pack_slow(self, bytes, pos, out, dst);
++            return self.pack_slow(bytes, pos, out, dst);
+         }
+         let mut out_pos = *dst;
+         let mut remaining = count;
+@@ -1306,11 +1385,12 @@ impl PackLayout {
+     }
+
+     /// The inverse of [`Self::pack`], writing the executable operands back out.
++    #[cfg(test)]
+     #[inline(never)]
+     fn unpack(self, packed: &[u8], mut pos: usize, out: &mut [u8], dst: &mut usize) -> usize {
+         let count = LAYOUT_VARINT_COUNT[self as usize];
+         if count == VARINT_SLOW {
+-            return Self::unpack_slow(self, packed, pos, out, dst);
++            return self.unpack_slow(packed, pos, out, dst);
+         }
+         let mut out_pos = *dst;
+         let mut remaining = count;
+@@ -1357,6 +1437,32 @@ impl Opcode {
+ /// four 32-bit operands (or an address, a `u64` and a register).
+ const MAX_FIXED_INSTRUCTION_SIZE: usize = 17;
+
++/// Jump-table addresses that are patched before the block runs, written without a list.
++#[derive(Debug)]
++struct PlaceholderAddresses(usize);
++
++impl Argument for PlaceholderAddresses {
++    fn encode(self, bytes: &mut Vec<u8>) {
++        bytes.extend_from_slice(&(self.0 as u32).to_le_bytes());
++        bytes.reserve(self.0 * size_of::<u32>());
++        for _ in 0..self.0 {
++            bytes.extend_from_slice(&u32::MAX.to_le_bytes());
++        }
++    }
++
++    fn decode(_: &[u8], _: usize) -> (Self, usize) {
++        unreachable!("placeholder addresses are only emitted")
++    }
++
++    fn pack(_: &[u8], _: usize, _: &mut Vec<u8>) -> usize {
++        unreachable!("placeholder addresses are only emitted")
++    }
++
++    fn unpack(_: &[u8], _: usize, _: &mut Vec<u8>) -> usize {
++        unreachable!("placeholder addresses are only emitted")
++    }
++}
++
+ #[inline(never)]
+ fn encode_instruction<A: Argument>(opcode: Opcode, args: A, bytes: &mut Vec<u8>) {
+     #[cfg(ks_boa_counts)]
+@@ -1516,6 +1622,18 @@ macro_rules! generate_opcodes {
+             table
+         };
+
++        /// The number of leading varint operands of each opcode, indexed by the opcode byte.
++        #[allow(unused_parens)]
++        pub(crate) const OPCODE_VARINT_COUNT: [u8; 256] = {
++            let mut table = [0u8; 256];
++            $(
++                table[Opcode::$Variant as usize] = LAYOUT_VARINT_COUNT[
++                    <($($($FieldType),*)?) as PackOperands>::LAYOUT as usize
++                ];
++            )*
++            table
++        };
++
+         pub(crate) enum Instruction {
+             $(
+                 $Variant $({
+diff --git a/src/vm/source_info/mod.rs b/src/vm/source_info/mod.rs
+index 24236ac..d569484 100644
+--- a/src/vm/source_info/mod.rs
++++ b/src/vm/source_info/mod.rs
+@@ -326,12 +326,34 @@ struct Checkpoint {
+     column: u32,
+ }
+
+-fn write_varint(out: &mut Vec<u8>, mut v: u32) {
+-    while v >= 0x80 {
+-        out.push((v as u8) | 0x80);
+-        v >>= 7;
++#[inline(always)]
++fn write_varint(out: &mut Vec<u8>, v: u32) {
++    if v < 0x80 {
++        out.push(v as u8);
++    } else if v < 0x4000 {
++        out.extend_from_slice(&[(v as u8) | 0x80, (v >> 7) as u8]);
++    } else if v < 0x20_0000 {
++        out.extend_from_slice(&[
++            (v as u8) | 0x80,
++            ((v >> 7) as u8) | 0x80,
++            (v >> 14) as u8,
++        ]);
++    } else if v < 0x1000_0000 {
++        out.extend_from_slice(&[
++            (v as u8) | 0x80,
++            ((v >> 7) as u8) | 0x80,
++            ((v >> 14) as u8) | 0x80,
++            (v >> 21) as u8,
++        ]);
++    } else {
++        out.extend_from_slice(&[
++            (v as u8) | 0x80,
++            ((v >> 7) as u8) | 0x80,
++            ((v >> 14) as u8) | 0x80,
++            ((v >> 21) as u8) | 0x80,
++            (v >> 28) as u8,
++        ]);
+     }
+-    out.push(v as u8);
+ }
+
+ fn read_varint(data: &[u8], pos: &mut usize) -> u32 {

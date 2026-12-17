@@ -1,0 +1,1200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 19:28:46 +0000
+Subject: [PATCH] object: streamline PropertyMap transitions and ordinary
+ operations
+
+---
+ src/builtins/mod.rs                |   3 +
+ src/object/internal_methods/mod.rs | 468 ++++++++++++++++++++++++++++-
+ src/object/property_map.rs         | 276 ++++++++++-------
+ src/vm/numeric.rs                  |   8 +-
+ src/vm/opcode/get/property.rs      |  54 +---
+ 5 files changed, 630 insertions(+), 179 deletions(-)
+
+diff --git a/src/builtins/mod.rs b/src/builtins/mod.rs
+index 3c58533..0e294e4 100644
+--- a/src/builtins/mod.rs
++++ b/src/builtins/mod.rs
+@@ -602,6 +602,9 @@ impl Realm {
+             for group in LazyGroup::ALL {
+                 self.ensure_group(group);
+             }
++        } else {
++            #[cfg(ks_boa_counts)]
++            crate::ks_counts::intrinsics(2);
+         }
+     }
+
+diff --git a/src/object/internal_methods/mod.rs b/src/object/internal_methods/mod.rs
+index 71b6209..aacd33d 100644
+--- a/src/object/internal_methods/mod.rs
++++ b/src/object/internal_methods/mod.rs
+@@ -428,6 +428,46 @@ fn has_ordinary_get_prototype_of(object: &JsObject) -> bool {
+     )
+ }
+
++/// Whether `object`'s `[[DefineOwnProperty]]` is the ordinary one.
++#[inline]
++fn has_ordinary_define_own_property(object: &JsObject) -> bool {
++    std::ptr::fn_addr_eq(
++        object.vtable().__define_own_property__,
++        ORDINARY_INTERNAL_METHODS.__define_own_property__,
++    )
++}
++
++/// Whether `object`'s `[[IsExtensible]]` is the ordinary one.
++#[inline]
++fn has_ordinary_is_extensible(object: &JsObject) -> bool {
++    std::ptr::fn_addr_eq(
++        object.vtable().__is_extensible__,
++        ORDINARY_INTERNAL_METHODS.__is_extensible__,
++    )
++}
++
++/// Whether `object`'s `[[Set]]` is the ordinary one.
++#[inline]
++fn has_ordinary_set(object: &JsObject) -> bool {
++    const ORDINARY_SET: fn(
++        &JsObject,
++        PropertyKey,
++        JsValue,
++        JsValue,
++        &mut InternalMethodPropertyContext<'_>,
++    ) -> JsResult<bool> = ordinary_set;
++    std::ptr::fn_addr_eq(object.vtable().__set__, ORDINARY_SET)
++}
++
++/// Whether `object`'s property map is the complete source of truth for own data updates:
++/// ordinary `[[GetOwnProperty]]`, `[[DefineOwnProperty]]` and `[[IsExtensible]]`.
++#[inline]
++fn has_ordinary_data_object_methods(object: &JsObject) -> bool {
++    has_ordinary_get_own_property(object)
++        && has_ordinary_define_own_property(object)
++        && has_ordinary_is_extensible(object)
++}
++
+ /// The internal representation of the internal methods of a `JsObject`.
+ ///
+ /// This struct allows us to dynamically dispatch exotic objects with their
+@@ -725,6 +765,22 @@ pub(crate) fn ordinary_define_own_property(
+     desc: PropertyDescriptor,
+     context: &mut InternalMethodPropertyContext<'_>,
+ ) -> JsResult<bool> {
++    if !matches!(key, PropertyKey::Index(_)) && has_ordinary_data_object_methods(obj) {
++        let desc = match define_ordinary_fast(obj, key, desc, context.slot()) {
++            Ok(result) => return Ok(result),
++            Err(desc) => desc,
++        };
++        // 1. Let current be ? O.[[GetOwnProperty]](P).
++        let current = obj.__get_own_property__(key, context)?;
++        let extensible = obj.__is_extensible__(context)?;
++        return Ok(validate_and_apply_property_descriptor(
++            Some((obj, key)),
++            extensible,
++            desc,
++            current,
++            context.slot(),
++        ));
++    }
+     // 1. Let current be ? O.[[GetOwnProperty]](P).
+     let current = obj.__get_own_property__(key, context)?;
+
+@@ -741,6 +797,66 @@ pub(crate) fn ordinary_define_own_property(
+     ))
+ }
+
++/// Defines `desc` on an ordinary object's named property when the map can answer without the
++/// descriptor path. Returns `desc` unchanged when validation needs the generic step: an
++/// attribute or kind change, a non-writable or accessor current property, or a borrowed map.
++fn define_ordinary_fast(
++    obj: &JsObject,
++    key: &PropertyKey,
++    desc: PropertyDescriptor,
++    slot: &mut Slot,
++) -> Result<bool, PropertyDescriptor> {
++    let Ok(mut borrowed) = obj.try_borrow_mut() else {
++        return Err(desc);
++    };
++    let properties = borrowed.properties_mut();
++    let Some(current_slot) = properties.shape.lookup(key) else {
++        if !properties.extensible() {
++            return Ok(false);
++        }
++        let property = if desc.is_generic_descriptor() || desc.is_data_descriptor() {
++            desc.into_data_defaulted()
++        } else {
++            desc.into_accessor_defaulted()
++        };
++        properties.insert_absent_with_slot(key, property, slot);
++        return Ok(true);
++    };
++    PropertyMap::fill_slot(current_slot, slot);
++    if current_slot.attributes.is_accessor_descriptor()
++        || !current_slot.attributes.contains(SlotAttributes::WRITABLE)
++        || !desc.is_data_descriptor()
++    {
++        return Err(desc);
++    }
++    let configurable = current_slot.attributes.contains(SlotAttributes::CONFIGURABLE);
++    let enumerable = current_slot.attributes.contains(SlotAttributes::ENUMERABLE);
++    if !configurable {
++        if matches!(desc.configurable(), Some(true)) {
++            return Ok(false);
++        }
++        if matches!(desc.enumerable(), Some(value) if value != enumerable) {
++            return Ok(false);
++        }
++    }
++    let new_configurable = desc.configurable().unwrap_or(configurable);
++    let new_enumerable = desc.enumerable().unwrap_or(enumerable);
++    let new_writable = desc.writable().unwrap_or(true);
++    if new_configurable != configurable
++        || new_enumerable != enumerable
++        || !new_writable
++    {
++        return Err(desc);
++    }
++    if let Some(value) = desc.value() {
++        let Some(element) = properties.storage.get_mut(current_slot.index as usize) else {
++            return Err(desc);
++        };
++        *element = value.clone();
++    }
++    Ok(true)
++}
++
+ /// Abstract operation `OrdinaryHasProperty`.
+ ///
+ /// More information:
+@@ -752,6 +868,19 @@ pub(crate) fn ordinary_has_property(
+     key: &PropertyKey,
+     context: &mut InternalMethodPropertyContext<'_>,
+ ) -> JsResult<bool> {
++    if !matches!(key, PropertyKey::Index(_)) && has_ordinary_get_own_property(obj) {
++        match own_property_lookup(obj, key, context) {
++            OwnPropertyLookup::Data(_)
++            | OwnPropertyLookup::Accessor(_)
++            | OwnPropertyLookup::Descriptor => return Ok(true),
++            OwnPropertyLookup::Missing => {
++                let parent = obj.__get_prototype_of__(context)?;
++                context.slot().set_not_cacheable_if_already_prototype();
++                context.slot().attributes |= SlotAttributes::PROTOTYPE;
++                return parent.map_or(Ok(false), |obj| obj.__has_property__(key, context));
++            }
++        }
++    }
+     // 1. Assert: IsPropertyKey(P) is true.
+     // 2. Let hasOwn be ? O.[[GetOwnProperty]](P).
+     // 3. If hasOwn is not undefined, return true.
+@@ -792,9 +921,13 @@ pub(crate) fn ordinary_get(
+     match own_property_lookup(obj, key, context) {
+         // 4. If IsDataDescriptor(desc) is true, return desc.[[Value]].
+         OwnPropertyLookup::Data(value) => Ok(value),
++        OwnPropertyLookup::Accessor(getter) => match getter {
++            Some(getter) if !getter.is_undefined() => call_getter(&getter, &receiver, context),
++            _ => Ok(JsValue::undefined()),
++        },
+         // 3. If desc is undefined, then
+         OwnPropertyLookup::Missing => prototype_get(obj, key, receiver, context),
+-        // An accessor or an indexed property with a full descriptor needs the descriptor path.
++        // An indexed property with a full descriptor needs the descriptor path.
+         OwnPropertyLookup::Descriptor => get_own_descriptor(obj, key, receiver, context),
+     }
+ }
+@@ -877,6 +1010,7 @@ fn dispatch_exotic_get(
+ /// The result of walking an ordinary prototype chain without running JS.
+ enum PrototypeLookup {
+     Value(JsValue),
++    Getter(Option<JsValue>),
+     Descriptor(JsObject),
+     Dispatch(JsObject),
+ }
+@@ -904,6 +1038,7 @@ fn lookup_prototype_chain(
+     }
+     match own_property_lookup(parent, key, context) {
+         OwnPropertyLookup::Data(value) => PrototypeLookup::Value(value),
++        OwnPropertyLookup::Accessor(getter) => PrototypeLookup::Getter(getter),
+         OwnPropertyLookup::Descriptor => PrototypeLookup::Descriptor(parent.clone()),
+         OwnPropertyLookup::Missing => {
+             if !has_ordinary_get_prototype_of(parent) {
+@@ -936,6 +1071,10 @@ fn resolve_prototype_lookup(
+ ) -> JsResult<JsValue> {
+     match lookup {
+         PrototypeLookup::Value(value) => Ok(value),
++        PrototypeLookup::Getter(getter) => match getter {
++            Some(getter) if !getter.is_undefined() => call_getter(&getter, &receiver, context),
++            _ => Ok(JsValue::undefined()),
++        },
+         PrototypeLookup::Descriptor(obj) => get_own_descriptor(&obj, key, receiver, context),
+         PrototypeLookup::Dispatch(obj) => dispatch_exotic_get(&obj, key, receiver, context),
+     }
+@@ -994,6 +1133,30 @@ pub(crate) fn ordinary_try_get(
+     receiver: JsValue,
+     context: &mut InternalMethodPropertyContext<'_>,
+ ) -> JsResult<Option<JsValue>> {
++    if !matches!(key, PropertyKey::Index(_)) && has_ordinary_get_own_property(obj) {
++        match own_property_lookup(obj, key, context) {
++            OwnPropertyLookup::Data(value) => return Ok(Some(value)),
++            OwnPropertyLookup::Accessor(getter) => {
++                return match getter {
++                    Some(getter) if !getter.is_undefined() => {
++                        call_getter(&getter, &receiver, context).map(Some)
++                    }
++                    _ => Ok(Some(JsValue::undefined())),
++                };
++            }
++            OwnPropertyLookup::Missing => {
++                let parent = obj.__get_prototype_of__(context)?;
++                return if let Some(parent) = parent {
++                    context.slot().set_not_cacheable_if_already_prototype();
++                    context.slot().attributes |= SlotAttributes::PROTOTYPE;
++                    parent.__try_get__(key, receiver, context)
++                } else {
++                    Ok(None)
++                };
++            }
++            OwnPropertyLookup::Descriptor => {}
++        }
++    }
+     // 1. Assert: IsPropertyKey(P) is true.
+     // 2. Let desc be ? O.[[GetOwnProperty]](P).
+     match obj.__get_own_property__(key, context)? {
+@@ -1064,6 +1227,23 @@ pub(crate) fn ordinary_set(
+         return Ok(true);
+     }
+
++    let value = if !matches!(key, PropertyKey::Index(_))
++        && receiver
++            .with_object(|receiver_object| JsObject::equals(obj, receiver_object))
++            .unwrap_or(false)
++        && has_ordinary_data_object_methods(obj)
++    {
++        match set_self_named_property(obj, &key, value, context) {
++            SelfNamedSet::Applied(result) => return Ok(result),
++            SelfNamedSet::Missing(value) => {
++                return set_missing_own_property(obj, key, value, receiver, context);
++            }
++            SelfNamedSet::Fallback(value) => value,
++        }
++    } else {
++        value
++    };
++
+     // 1. Assert: IsPropertyKey(P) is true.
+     let Some(own_desc) = obj.__get_own_property__(&key, context)? else {
+         // 2. If ownDesc is undefined, then delegate to the prototype chain or create a new
+@@ -1116,9 +1296,52 @@ fn value_descriptor(value: JsValue) -> PropertyDescriptor {
+     PropertyDescriptor::builder().value(value).build()
+ }
+
++/// Outcome of the named self-receiver fast path of `OrdinarySet`.
++enum SelfNamedSet {
++    Applied(bool),
++    Missing(JsValue),
++    Fallback(JsValue),
++}
++
++/// Updates an own named property when `obj` is an ordinary object and the receiver is `obj`.
++/// Returns `Missing` when the map has no such key and `Fallback` for accessors, non-writable
++/// properties and maps that cannot be borrowed mutably.
++fn set_self_named_property(
++    obj: &JsObject,
++    key: &PropertyKey,
++    value: JsValue,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> SelfNamedSet {
++    let Ok(mut borrowed) = obj.try_borrow_mut() else {
++        return SelfNamedSet::Fallback(value);
++    };
++    let slot = {
++        let properties = borrowed.properties_mut();
++        let Some(slot) = properties.shape.lookup(key) else {
++            return SelfNamedSet::Missing(value);
++        };
++        if slot.attributes.is_accessor_descriptor()
++            || !slot.attributes.contains(SlotAttributes::WRITABLE)
++        {
++            return SelfNamedSet::Fallback(value);
++        }
++        let Some(element) = properties.storage.get_mut(slot.index as usize) else {
++            return SelfNamedSet::Fallback(value);
++        };
++        *element = value;
++        slot
++    };
++    drop(borrowed);
++    let out_slot = context.slot();
++    out_slot.index = slot.index;
++    out_slot.attributes = (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS)
++        | slot.attributes
++        | SlotAttributes::FOUND;
++    SelfNamedSet::Applied(true)
++}
++
+ /// The missing-own-property branch of `OrdinarySet`: walk the prototype chain or define a new
+ /// data property on the receiver.
+-#[cold]
+ #[inline(never)]
+ fn set_missing_own_property(
+     obj: &JsObject,
+@@ -1126,6 +1349,129 @@ fn set_missing_own_property(
+     value: JsValue,
+     receiver: JsValue,
+     context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<bool> {
++    if !matches!(key, PropertyKey::Index(_))
++        && has_ordinary_get_own_property(obj)
++        && has_ordinary_get_prototype_of(obj)
++        && receiver
++            .with_object(|receiver_object| has_ordinary_data_object_methods(receiver_object))
++            .unwrap_or(false)
++    {
++        return fast_set_missing_walk(obj, 0, &key, value, &receiver, context);
++    }
++    set_missing_own_property_generic(obj, key, value, receiver, context)
++}
++
++/// Walks an ordinary prototype chain while `key` is absent, then updates or creates the data
++/// property on the receiver. Stops at the first prototype with a property or exotic methods.
++fn fast_set_missing_walk(
++    current: &JsObject,
++    hops: usize,
++    key: &PropertyKey,
++    value: JsValue,
++    receiver: &JsValue,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<bool> {
++    let parent = current
++        .borrow()
++        .properties()
++        .shape
++        .with_prototype(|prototype| prototype.cloned());
++    let Some(parent) = parent else {
++        return finish_missing_at_null(current, key, value, receiver, context);
++    };
++    let hop = hops + 1;
++    let can_walk = has_ordinary_set(&parent)
++        && has_ordinary_get_own_property(&parent)
++        && has_ordinary_get_prototype_of(&parent)
++        && parent.borrow().properties().shape.lookup(key).is_none();
++    if !can_walk {
++        apply_prototype_marks(context, hop);
++        return parent.__set__(key.clone(), value, receiver.clone(), context);
++    }
++    fast_set_missing_walk(&parent, hop, key, value, receiver, context)
++}
++
++/// Applies the prototype slot bits for `hops` prototype links without repeating idempotent work.
++fn apply_prototype_marks(context: &mut InternalMethodPropertyContext<'_>, hops: usize) {
++    for _ in 0..hops.min(2) {
++        mark_prototype_hop(context);
++    }
++}
++
++/// Creates or updates the property on the receiver after the prototype chain ended at `null`.
++fn finish_missing_at_null(
++    current: &JsObject,
++    key: &PropertyKey,
++    value: JsValue,
++    receiver: &JsValue,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<bool> {
++    context
++        .slot()
++        .attributes
++        .remove(SlotAttributes::PROTOTYPE | SlotAttributes::NOT_CACHEABLE);
++    let outcome = receiver.with_object(|receiver_object| {
++        let obj_is_receiver = JsObject::equals(current, receiver_object);
++        context
++            .slot()
++            .attributes
++            .set(SlotAttributes::NOT_CACHEABLE, !obj_is_receiver);
++        set_on_ordinary_receiver(receiver_object, key, value, context.slot())
++    });
++    match outcome {
++        None => Ok(false),
++        Some(Ok(result)) => Ok(result),
++        Some(Err(value)) => {
++            let receiver_object = receiver
++                .as_object()
++                .expect("receiver was checked as object");
++            set_data_on_receiver(current, receiver_object, key.clone(), value, context)
++        }
++    }
++}
++
++/// Updates an existing writable data property or creates a new one on an ordinary receiver.
++fn set_on_ordinary_receiver(
++    receiver: &JsObject,
++    key: &PropertyKey,
++    value: JsValue,
++    out_slot: &mut Slot,
++) -> Result<bool, JsValue> {
++    let Ok(mut borrowed) = receiver.try_borrow_mut() else {
++        return Err(value);
++    };
++    let properties = borrowed.properties_mut();
++    if let Some(slot) = properties.shape.lookup(key) {
++        out_slot.index = slot.index;
++        out_slot.attributes = (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS)
++            | slot.attributes
++            | SlotAttributes::FOUND;
++        if slot.attributes.is_accessor_descriptor()
++            || !slot.attributes.contains(SlotAttributes::WRITABLE)
++        {
++            return Ok(false);
++        }
++        let Some(element) = properties.storage.get_mut(slot.index as usize) else {
++            return Err(value);
++        };
++        *element = value;
++        return Ok(true);
++    }
++    if !properties.extensible() {
++        return Ok(false);
++    }
++    properties.insert_absent_data_with_slot(key, value, out_slot);
++    Ok(true)
++}
++
++/// The generic missing-own-property branch of `OrdinarySet`.
++fn set_missing_own_property_generic(
++    obj: &JsObject,
++    key: PropertyKey,
++    value: JsValue,
++    receiver: JsValue,
++    context: &mut InternalMethodPropertyContext<'_>,
+ ) -> JsResult<bool> {
+     // 2. If ownDesc is undefined, then
+     // a. Let parent be ? O.[[GetPrototypeOf]]().
+@@ -1181,6 +1527,17 @@ fn set_data_on_receiver(
+         .attributes
+         .set(SlotAttributes::NOT_CACHEABLE, !obj_is_receiver);
+
++    let value = if !matches!(key, PropertyKey::Index(_))
++        && has_ordinary_data_object_methods(&receiver)
++    {
++        match set_on_ordinary_receiver(&receiver, &key, value, context.slot()) {
++            Ok(result) => return Ok(result),
++            Err(value) => value,
++        }
++    } else {
++        value
++    };
++
+     // c. Let existingDescriptor be ? Receiver.[[GetOwnProperty]](P).
+     if let Some(ref existing_desc) = receiver.__get_own_property__(&key, context)? {
+         // d. If existingDescriptor is not undefined, then
+@@ -1338,23 +1695,24 @@ pub(crate) fn dense_length(indexed: &IndexedProperties) -> Option<usize> {
+ /// check is the one that excludes it. A `null` prototype ends the walk, and a chain longer
+ /// than four hops falls back.
+ pub(crate) fn proto_chain_has_no_indexed_props(object: &JsObject) -> bool {
+-    /// The `[[Get]]` slot an ordinary object carries, named so the comparison can use it.
+-    const ORDINARY_GET: fn(
+-        &JsObject,
+-        &PropertyKey,
+-        JsValue,
+-        &mut InternalMethodPropertyContext<'_>,
+-    ) -> JsResult<JsValue> = ordinary_get;
+-
+     const MAX_HOPS: usize = 4;
+
+-    let mut prototype = object.prototype();
+-    for _ in 0..MAX_HOPS {
++    fn chain_ok(prototype: Option<&JsObject>, hops_left: usize) -> bool {
++        /// The `[[Get]]` slot an ordinary object carries, named so the comparison can use it.
++        const ORDINARY_GET: fn(
++            &JsObject,
++            &PropertyKey,
++            JsValue,
++            &mut InternalMethodPropertyContext<'_>,
++        ) -> JsResult<JsValue> = ordinary_get;
+         let Some(current) = prototype else {
+             return true;
+         };
++        if hops_left == 0 {
++            return false;
++        }
+         if !std::ptr::fn_addr_eq(current.vtable().__get__, ORDINARY_GET)
+-            || !has_ordinary_get_own_property(&current)
++            || !has_ordinary_get_own_property(current)
+         {
+             return false;
+         }
+@@ -1362,9 +1720,17 @@ pub(crate) fn proto_chain_has_no_indexed_props(object: &JsObject) -> bool {
+         if !has_no_indexed_properties(&borrowed.properties().indexed_properties) {
+             return false;
+         }
+-        prototype = borrowed.prototype();
++        borrowed
++            .properties()
++            .shape
++            .with_prototype(|prototype| chain_ok(prototype, hops_left - 1))
+     }
+-    prototype.is_none()
++
++    let borrowed = object.borrow();
++    borrowed
++        .properties()
++        .shape
++        .with_prototype(|prototype| chain_ok(prototype, MAX_HOPS))
+ }
+
+ /// Abstract operation `OrdinaryDelete`.
+@@ -1378,6 +1744,20 @@ pub(crate) fn ordinary_delete(
+     key: &PropertyKey,
+     context: &mut InternalMethodPropertyContext<'_>,
+ ) -> JsResult<bool> {
++    if !matches!(key, PropertyKey::Index(_)) && has_ordinary_get_own_property(obj) {
++        if let Ok(mut borrowed) = obj.try_borrow_mut() {
++            let properties = borrowed.properties_mut();
++            let Some(slot) = properties.shape.lookup(key) else {
++                return Ok(true);
++            };
++            PropertyMap::fill_slot(slot, context.slot());
++            if !slot.attributes.contains(SlotAttributes::CONFIGURABLE) {
++                return Ok(false);
++            }
++            properties.remove_with_slot(key, slot);
++            return Ok(true);
++        }
++    }
+     // 1. Assert: IsPropertyKey(P) is true.
+     Ok(
+         // 2. Let desc be ? O.[[GetOwnProperty]](P).
+@@ -1656,3 +2036,61 @@ fn non_existent_construct(
+         .with_realm(context.realm().clone())
+         .into())
+ }
++
++#[cfg(test)]
++mod tests {
++    use crate::{TestAction, run_test_actions};
++    use indoc::indoc;
++
++    #[test]
++    fn ordinary_define_and_set_fast_paths_match_validation_and_proxy_prototypes() {
++        run_test_actions([
++            TestAction::run_harness(),
++            TestAction::run(indoc! {r#"
++                var writable = { a: 1 };
++                Object.defineProperty(writable, "a", {
++                    value: 2, writable: true, enumerable: true, configurable: true
++                });
++
++                var fixed = {};
++                Object.defineProperty(fixed, "x", {
++                    value: 1, writable: true, enumerable: true, configurable: false
++                });
++                var fixedConfig = Reflect.defineProperty(fixed, "x", { configurable: true });
++                var fixedEnum = Reflect.defineProperty(fixed, "x", { enumerable: false });
++                var fixedValue = Reflect.defineProperty(fixed, "x", { value: 2 });
++                var fixedWrite = Reflect.defineProperty(fixed, "x", { writable: false });
++                var fixedAgain = Reflect.defineProperty(fixed, "x", { value: 3 });
++
++                var accessor = {};
++                var getter = function () { return 4; };
++                Object.defineProperty(accessor, "g", { get: getter, configurable: true });
++                Object.defineProperty(accessor, "g", {
++                    value: 5, writable: true, enumerable: false, configurable: true
++                });
++
++                var frozen = Object.freeze({ q: 1 });
++                var frozenDefine = Reflect.defineProperty(frozen, "z", { value: 1 });
++
++                var log = [];
++                var proxy = new Proxy({}, {
++                    set(target, key, value) { log.push(key); target[key] = value * 2; return true; }
++                });
++                var child = Object.create(proxy);
++                child.k = 3;
++            "#}),
++            TestAction::assert(indoc! {r#"
++                arrayEquals(
++                    [writable.a, fixedConfig, fixedEnum, fixedValue, fixed.x,
++                     fixedWrite, fixedAgain, fixed.x,
++                     accessor.g, accessor.get, frozenDefine, frozen.z,
++                     log.length, log[0], child.hasOwnProperty("k"), proxy.k],
++                    [2, false, false, true, 2,
++                     true, false, 2,
++                     5, undefined, false, undefined,
++                     1, "k", false, 6]
++                )
++            "#}),
++        ]);
++    }
++}
+diff --git a/src/object/property_map.rs b/src/object/property_map.rs
+index 4995aa2..474966f 100644
+--- a/src/object/property_map.rs
++++ b/src/object/property_map.rs
+@@ -65,15 +65,16 @@ unsafe impl Trace for IndexedProperties {
+     }}
+ }
+
+-/// The result of an own-property lookup that avoids building a [`PropertyDescriptor`].
++/// Result of an own-property lookup that avoids building a [`PropertyDescriptor`].
+ ///
+-/// Dense and sparse element storage only holds the default writable, enumerable and
+-/// configurable data attributes, so their value needs no descriptor; everything else keeps
+-/// the `[[GetOwnProperty]]` path, which also reports accessors.
++/// Dense and `SparseElement` storage holds only default data attributes, named accessors
++/// carry their getter, and everything else keeps the `[[GetOwnProperty]]` path.
+ pub(crate) enum OwnPropertyLookup {
+     /// An own data property; the value is all `OrdinaryGet` needs.
+     Data(JsValue),
+-    /// A property that needs its descriptor: an accessor, or any other storage kind.
++    /// An own accessor property; the getter value, or `None` when absent.
++    Accessor(Option<JsValue>),
++    /// A property that needs its descriptor: any other storage kind.
+     Descriptor,
+     /// No own property with this key.
+     Missing,
+@@ -333,7 +334,8 @@ impl IndexedProperties {
+         len: u32,
+         num: f64,
+     ) -> (IndexedProperties, bool) {
+-        let mut converted = vec.iter().copied().map(f64::from).collect::<ThinVec<_>>();
++        let mut converted = ThinVec::with_capacity(vec.len() + (key == len) as usize);
++        converted.extend(vec.iter().copied().map(f64::from));
+         if key == len {
+             converted.push(num);
+             (Self::DenseF64(converted), false)
+@@ -351,11 +353,8 @@ impl IndexedProperties {
+         len: u32,
+         value: &JsValue,
+     ) -> (IndexedProperties, bool) {
+-        let mut converted = vec
+-            .iter()
+-            .copied()
+-            .map(JsValue::from)
+-            .collect::<ThinVec<JsValue>>();
++        let mut converted = ThinVec::with_capacity(vec.len() + (key == len) as usize);
++        converted.extend(vec.iter().copied().map(JsValue::from));
+         if key == len {
+             converted.push(value.clone());
+             (Self::DenseElement(converted), false)
+@@ -385,11 +384,8 @@ impl IndexedProperties {
+         len: u32,
+         value: &JsValue,
+     ) -> (IndexedProperties, bool) {
+-        let mut converted = vec
+-            .iter()
+-            .copied()
+-            .map(JsValue::from)
+-            .collect::<ThinVec<JsValue>>();
++        let mut converted = ThinVec::with_capacity(vec.len() + (key == len) as usize);
++        converted.extend(vec.iter().copied().map(JsValue::from));
+         if key == len {
+             converted.push(value.clone());
+             (Self::DenseElement(converted), false)
+@@ -536,12 +532,13 @@ impl IndexedProperties {
+     fn push_dense_from_i32(&mut self, value: &JsValue) {
+         if let Self::DenseI32(vec) = self {
+             if let Some(n) = value.as_number() {
+-                let mut new_vec: ThinVec<f64> = vec.iter().copied().map(f64::from).collect();
++                let mut new_vec = ThinVec::with_capacity(vec.len() + 1);
++                new_vec.extend(vec.iter().copied().map(f64::from));
+                 new_vec.push(n);
+                 *self = Self::DenseF64(new_vec);
+             } else {
+-                let mut new_vec: ThinVec<JsValue> =
+-                    vec.iter().copied().map(JsValue::from).collect();
++                let mut new_vec = ThinVec::with_capacity(vec.len() + 1);
++                new_vec.extend(vec.iter().copied().map(JsValue::from));
+                 push_dense_element(&mut new_vec, value);
+                 *self = Self::DenseElement(new_vec);
+             }
+@@ -553,7 +550,8 @@ impl IndexedProperties {
+     #[inline(never)]
+     fn push_dense_from_f64(&mut self, value: &JsValue) {
+         if let Self::DenseF64(vec) = self {
+-            let mut new_vec: ThinVec<JsValue> = vec.iter().copied().map(JsValue::from).collect();
++            let mut new_vec = ThinVec::with_capacity(vec.len() + 1);
++            new_vec.extend(vec.iter().copied().map(JsValue::from));
+             push_dense_element(&mut new_vec, value);
+             *self = Self::DenseElement(new_vec);
+         }
+@@ -719,19 +717,6 @@ impl std::ops::DerefMut for IndexedStorage {
+     }
+ }
+
+-impl IndexedStorage {
+-    /// Returns `true` when this storage is owned dense numeric storage.
+-    ///
+-    /// Ordinary objects default to this state, which holds no `Gc` handles, so the
+-    /// trace and finalizer paths skip `Deref` and the inner storage match with one test.
+-    #[inline]
+-    fn is_owned_dense_numeric(&self) -> bool {
+-        matches!(
+-            self,
+-            Self::Owned(IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_))
+-        )
+-    }
+-}
+
+ /// Copies a shared literal into owned storage for the first in-place write.
+ #[cold]
+@@ -920,24 +905,22 @@ unsafe impl Trace for PropertyMap {
+         unsafe {
+             trace_values(&self.storage, tracer);
+         }
+-        if !self.indexed_properties.is_owned_dense_numeric() {
+-            match &*self.indexed_properties {
+-                IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
+-                IndexedProperties::DenseElement(elements) => {
+-                    if !elements.is_empty() {
+-                        // SAFETY: the implementor must ensure that `trace` is correctly implemented.
+-                        unsafe {
+-                            trace_values(elements, tracer);
+-                        }
+-                    }
+-                }
+-                _ => {
++        match &*self.indexed_properties {
++            IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
++            IndexedProperties::DenseElement(elements) => {
++                if !elements.is_empty() {
+                     // SAFETY: the implementor must ensure that `trace` is correctly implemented.
+                     unsafe {
+-                        trace_sparse(&self.indexed_properties, tracer);
++                        trace_values(elements, tracer);
+                     }
+                 }
+             }
++            _ => {
++                // SAFETY: the implementor must ensure that `trace` is correctly implemented.
++                unsafe {
++                    trace_sparse(&self.indexed_properties, tracer);
++                }
++            }
+         }
+     }
+
+@@ -953,24 +936,22 @@ unsafe impl Trace for PropertyMap {
+                 trace_values_non_roots(&self.storage);
+             }
+         }
+-        if !self.indexed_properties.is_owned_dense_numeric() {
+-            match &*self.indexed_properties {
+-                IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
+-                IndexedProperties::DenseElement(elements) => {
+-                    if !elements.is_empty() {
+-                        // SAFETY: `trace_non_roots` is implemented correctly for the map.
+-                        unsafe {
+-                            trace_values_non_roots(elements);
+-                        }
+-                    }
+-                }
+-                _ => {
++        match &*self.indexed_properties {
++            IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
++            IndexedProperties::DenseElement(elements) => {
++                if !elements.is_empty() {
+                     // SAFETY: `trace_non_roots` is implemented correctly for the map.
+                     unsafe {
+-                        trace_sparse_non_roots(&self.indexed_properties);
++                        trace_values_non_roots(elements);
+                     }
+                 }
+             }
++            _ => {
++                // SAFETY: `trace_non_roots` is implemented correctly for the map.
++                unsafe {
++                    trace_sparse_non_roots(&self.indexed_properties);
++                }
++            }
+         }
+     }
+
+@@ -983,18 +964,16 @@ unsafe impl Trace for PropertyMap {
+                 finalize_value(value);
+             }
+         }
+-        if !self.indexed_properties.is_owned_dense_numeric() {
+-            match &*self.indexed_properties {
+-                IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
+-                IndexedProperties::DenseElement(elements) => {
+-                    if !elements.is_empty() {
+-                        for value in elements {
+-                            finalize_value(value);
+-                        }
++        match &*self.indexed_properties {
++            IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
++            IndexedProperties::DenseElement(elements) => {
++                if !elements.is_empty() {
++                    for value in elements {
++                        finalize_value(value);
+                     }
+                 }
+-                _ => finalize_sparse(&self.indexed_properties),
+             }
++            _ => finalize_sparse(&self.indexed_properties),
+         }
+     }
+ }
+@@ -1164,7 +1143,7 @@ impl PropertyMap {
+
+     /// Records `slot` as the lookup result, keeping the inline cache bits already in `out_slot`.
+     #[inline]
+-    fn fill_slot(slot: Slot, out_slot: &mut Slot) {
++    pub(crate) fn fill_slot(slot: Slot, out_slot: &mut Slot) {
+         out_slot.index = slot.index;
+         // Remove all descriptor attributes, but keep inline caching bits.
+         out_slot.attributes = (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS)
+@@ -1193,7 +1172,15 @@ impl PropertyMap {
+         };
+         Self::fill_slot(slot, out_slot);
+         if slot.attributes.is_accessor_descriptor() {
+-            return OwnPropertyLookup::Descriptor;
++            if !slot.attributes.has_get() {
++                return OwnPropertyLookup::Accessor(None);
++            }
++            return self
++                .storage
++                .get(slot.index as usize)
++                .map_or(OwnPropertyLookup::Descriptor, |getter| {
++                    OwnPropertyLookup::Accessor(Some(getter.clone()))
++                });
+         }
+         // A shape slot without storage is a broken invariant; the descriptor path reports it
+         // with the same index instead of returning a wrong value here.
+@@ -1332,39 +1319,84 @@ impl PropertyMap {
+             return true;
+         }
+
+-        let transition_key = TransitionKey {
+-            property_key: key.clone(),
+-            attributes,
+-        };
+-        self.replace_shape(self.shape.insert_property_transition(transition_key));
++        self.insert_absent_with_slot(key, property, out_slot);
++        false
++    }
+
+-        // Make Sure that if we are inserting, it has the correct slot index.
++    /// Inserts a descriptor under a named key already known to be absent.
++    pub(crate) fn insert_absent_with_slot(
++        &mut self,
++        key: &PropertyKey,
++        property: PropertyDescriptor,
++        out_slot: &mut Slot,
++    ) {
++        let attributes = property.to_slot_attributes();
++        let default_attributes =
++            SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
++        let index =
++            self.insert_absent_shape(key, attributes, out_slot, attributes == default_attributes);
+         debug_assert_eq!(
+             self.shape.lookup(key),
+-            Some(Slot {
+-                index: self.storage.len() as u32,
+-                attributes
+-            })
++            Some(Slot { index, attributes })
+         );
+
+-        out_slot.index = self.storage.len() as u32;
+-        out_slot.attributes =
+-            (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS) | attributes;
+-
+-        // Start at two slots, not Vec's four; most objects built a property at a
+-        // time (literals, `this.x = ...`) have one or two, and the rest double from here.
+-        if self.storage.capacity() == 0 {
+-            Self::reserve_initial_storage(&mut self.storage);
+-        }
+-
+         if attributes.is_accessor_descriptor() {
+             Self::push_accessor_slots(&mut self.storage, &property);
+         } else {
+             self.storage
+                 .push(property.value().cloned().unwrap_or_default());
+         }
++    }
+
+-        false
++    /// Inserts a writable, enumerable and configurable data property under a named key already
++    /// known to be absent, moving `value` into storage.
++    pub(crate) fn insert_absent_data_with_slot(
++        &mut self,
++        key: &PropertyKey,
++        value: JsValue,
++        out_slot: &mut Slot,
++    ) {
++        let attributes =
++            SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
++        let index = self.insert_absent_shape(key, attributes, out_slot, true);
++        debug_assert_eq!(
++            self.shape.lookup(key),
++            Some(Slot { index, attributes })
++        );
++        self.storage.push(value);
++    }
++
++    /// Transitions the shape for a property key known absent and fills `out_slot`.
++    #[inline]
++    fn insert_absent_shape(
++        &mut self,
++        key: &PropertyKey,
++        attributes: SlotAttributes,
++        out_slot: &mut Slot,
++        use_cached_data: bool,
++    ) -> u32 {
++        let shape = if use_cached_data
++            && let Some(shape) = self.shape.try_insert_data_transition(key)
++        {
++            shape
++        } else {
++            let transition_key = TransitionKey {
++                property_key: key.clone(),
++                attributes,
++            };
++            self.shape.insert_property_transition(transition_key)
++        };
++        self.replace_shape(shape);
++        let index = self.storage.len() as u32;
++        out_slot.index = index;
++        out_slot.attributes = (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS) | attributes;
++
++        // Start at two slots, not Vec's four; most objects built a property at a
++        // time (literals, `this.x = ...`) have one or two, and the rest double from here.
++        if self.storage.capacity() == 0 {
++            Self::reserve_initial_storage(&mut self.storage);
++        }
++        index
+     }
+
+     #[cold]
+@@ -1530,7 +1562,7 @@ impl PropertyMap {
+
+     /// Removes an own named property given its already-resolved `slot`.
+     #[inline]
+-    fn remove_with_slot(&mut self, key: &PropertyKey, slot: Slot) {
++    pub(crate) fn remove_with_slot(&mut self, key: &PropertyKey, slot: Slot) {
+         // shift all elements when removing.
+         if slot.attributes.is_accessor_descriptor() {
+             self.storage.remove(slot.index as usize + 1);
+@@ -1756,11 +1788,8 @@ impl PropertyMap {
+         index: usize,
+         value: f64,
+     ) -> IndexedProperties {
+-        let mut converted = properties
+-            .iter()
+-            .copied()
+-            .map(f64::from)
+-            .collect::<ThinVec<_>>();
++        let mut converted = ThinVec::with_capacity(properties.len());
++        converted.extend(properties.iter().copied().map(f64::from));
+         converted[index] = value;
+         IndexedProperties::DenseF64(converted)
+     }
+@@ -1772,11 +1801,8 @@ impl PropertyMap {
+         index: usize,
+         value: &JsValue,
+     ) -> IndexedProperties {
+-        let mut converted = properties
+-            .iter()
+-            .copied()
+-            .map(JsValue::from)
+-            .collect::<ThinVec<JsValue>>();
++        let mut converted = ThinVec::with_capacity(properties.len());
++        converted.extend(properties.iter().copied().map(JsValue::from));
+         converted[index] = value.clone();
+         IndexedProperties::DenseElement(converted)
+     }
+@@ -1788,11 +1814,8 @@ impl PropertyMap {
+         index: usize,
+         value: &JsValue,
+     ) -> IndexedProperties {
+-        let mut converted = properties
+-            .iter()
+-            .copied()
+-            .map(JsValue::from)
+-            .collect::<ThinVec<JsValue>>();
++        let mut converted = ThinVec::with_capacity(properties.len());
++        converted.extend(properties.iter().copied().map(JsValue::from));
+         converted[index] = value.clone();
+         IndexedProperties::DenseElement(converted)
+     }
+@@ -2262,6 +2285,7 @@ mod tests {
+     fn data_value(lookup: OwnPropertyLookup) -> JsValue {
+         match lookup {
+             OwnPropertyLookup::Data(value) => value,
++            OwnPropertyLookup::Accessor(_) => panic!("expected a data value, got an accessor"),
+             OwnPropertyLookup::Descriptor => panic!("expected a data value, got a descriptor"),
+             OwnPropertyLookup::Missing => panic!("expected a data value, got a missing property"),
+         }
+@@ -2305,6 +2329,7 @@ mod tests {
+         let mut map = PropertyMap::from_prototype_unique_shape(None);
+         let data = PropertyKey::from(js_string!("data"));
+         let accessor = PropertyKey::from(js_string!("accessor"));
++        let getter = JsObject::with_null_proto();
+         map.insert(
+             &data,
+             PropertyDescriptor::builder()
+@@ -2317,7 +2342,7 @@ mod tests {
+         map.insert(
+             &accessor,
+             PropertyDescriptor::builder()
+-                .get(JsObject::with_null_proto())
++                .get(getter.clone())
+                 .enumerable(true)
+                 .configurable(true)
+                 .build(),
+@@ -2349,13 +2374,16 @@ mod tests {
+             SlotAttributes::PROTOTYPE | fast_slot.attributes
+         );
+
+-        // An accessor and a missing key need the descriptor path; only the accessor records
+-        // its slot, and the missing key leaves the slot alone.
++        // An accessor returns its getter and records its slot like the descriptor path; a
++        // missing key still leaves the slot alone.
+         let mut accessor_slot = Slot::new();
+         assert!(matches!(
+             map.lookup_named_value(&accessor, &mut accessor_slot),
+-            OwnPropertyLookup::Descriptor
++            OwnPropertyLookup::Accessor(Some(value)) if value.as_object().is_some_and(|o| JsObject::equals(&o, &getter))
+         ));
++        let mut slow_accessor_slot = Slot::new();
++        assert!(map.get_with_slot(&accessor, &mut slow_accessor_slot).is_some());
++        assert_eq!(accessor_slot, slow_accessor_slot);
+         let mut missing_slot = Slot::new();
+         assert!(matches!(
+             map.lookup_named_value(&PropertyKey::from(js_string!("missing")), &mut missing_slot),
+@@ -2952,6 +2980,32 @@ mod tests {
+         assert_eq!(map.get_indexed_data(6), Some(JsValue::from(11)));
+     }
+
++    #[test]
++    fn named_keys_keep_creation_order_after_delete_and_reinsert() {
++        let mut map = PropertyMap::from_prototype_unique_shape(None);
++        let keys = ["a", "b", "c"].map(|name| PropertyKey::from(js_string!(name)));
++        for key in &keys {
++            map.insert_new_data(key, &JsValue::undefined());
++        }
++        assert!(map.remove(&keys[1]));
++        assert!(map.insert_new_data(&keys[1], &JsValue::undefined()));
++        assert_eq!(map.shape.keys(), vec![keys[0].clone(), keys[2].clone(), keys[1].clone()]);
++    }
++
++    #[test]
++    fn indexed_keys_stay_out_of_named_key_order() {
++        let mut map = PropertyMap::from_prototype_unique_shape(None);
++        let first = PropertyKey::from(js_string!("first"));
++        let second = PropertyKey::from(js_string!("second"));
++        let index = PropertyKey::from(5u32);
++        assert!(map.insert_new_data(&first, &JsValue::undefined()));
++        assert!(map.insert_new_data(&index, &JsValue::undefined()));
++        assert!(map.insert_new_data(&second, &JsValue::undefined()));
++        assert_eq!(map.shape.keys(), vec![first, second]);
++        assert_eq!(map.index_property_keys().collect::<Vec<_>>(), vec![5]);
++        assert_eq!(map.get(&index).expect("indexed property").value(), Some(&JsValue::undefined()));
++    }
++
+     #[test]
+     fn property_map_trace_keeps_objects_after_primitive_slots() {
+         let kept = JsObject::with_null_proto();
+diff --git a/src/vm/numeric.rs b/src/vm/numeric.rs
+index 0fd31be..e19604b 100644
+--- a/src/vm/numeric.rs
++++ b/src/vm/numeric.rs
+@@ -6577,11 +6577,11 @@ fn exec_straight_elements(
+             SOP_HYPOT => {
+                 let base = usize::from(step.a);
+                 let x = values[base];
+-                let y = values[base + 1];
++                let y = values[(base + 1) & (STRAIGHT_VALUE_SLOTS - 1)];
+                 values[d] = if step.b == 2 {
+                     hypot_norm2(x, y)
+                 } else {
+-                    hypot_norm3(x, y, values[base + 2])
++                    hypot_norm3(x, y, values[(base + 2) & (STRAIGHT_VALUE_SLOTS - 1)])
+                 };
+             }
+             SOP_CMP_EQ => {
+@@ -6679,11 +6679,11 @@ fn exec_straight_f32(
+             SOP_HYPOT => {
+                 let base = usize::from(step.a);
+                 let x = values[base];
+-                let y = values[base + 1];
++                let y = values[(base + 1) & (STRAIGHT_VALUE_SLOTS - 1)];
+                 values[d] = if step.b == 2 {
+                     hypot_norm2(x, y)
+                 } else {
+-                    hypot_norm3(x, y, values[base + 2])
++                    hypot_norm3(x, y, values[(base + 2) & (STRAIGHT_VALUE_SLOTS - 1)])
+                 };
+             }
+             _ => return false,
+diff --git a/src/vm/opcode/get/property.rs b/src/vm/opcode/get/property.rs
+index 61b7d08..62e6911 100644
+--- a/src/vm/opcode/get/property.rs
++++ b/src/vm/opcode/get/property.rs
+@@ -4,7 +4,7 @@ use crate::{
+     Context, JsResult, JsValue, js_string,
+     builtins::typed_array::TypedArray,
+     object::{
+-        JsObject, OwnPropertyLookup, internal_methods::InternalMethodPropertyContext,
++        JsObject, internal_methods::InternalMethodPropertyContext,
+         shape::slot::{Slot, SlotAttributes},
+     },
+     property::PropertyKey,
+@@ -183,53 +183,9 @@ fn get_by_name_miss(
+     index: IndexOperand,
+     context: &mut Context,
+ ) -> JsResult<()> {
+-    let ic = &context.vm.frame().code_block().ic()[usize::from(index)];
+-    let key: PropertyKey = ic.name.clone().into();
+-    if object.is_ordinary()
+-        && matches!(key, PropertyKey::String(_))
+-        && let Ok(borrowed) = object.try_borrow()
+-    {
+-        let shape = borrowed.shape();
+-        let mut slot = Slot::new();
+-        match borrowed.properties().lookup_named_value(&key, &mut slot) {
+-            OwnPropertyLookup::Data(value)
+-                if !slot.attributes.contains(SlotAttributes::NOT_CACHEABLE) =>
+-            {
+-                if slot.is_cacheable() {
+-                    ic.set(shape, slot);
+-                }
+-                drop(borrowed);
+-                context.vm.set_register(dst.into(), value);
+-                return Ok(());
+-            }
+-            OwnPropertyLookup::Missing => {
+-                let found = shape.with_prototype(|prototype| {
+-                    let prototype = prototype.filter(|prototype| prototype.is_ordinary())?;
+-                    let proto_borrowed = prototype.try_borrow().ok()?;
+-                    let properties = proto_borrowed.properties();
+-                    let proto_slot = properties.shape.lookup(&key)?;
+-                    let attributes = proto_slot.attributes;
+-                    if attributes.intersects(
+-                        SlotAttributes::GET
+-                            | SlotAttributes::SET
+-                            | SlotAttributes::NOT_CACHEABLE,
+-                    ) {
+-                        return None;
+-                    }
+-                    let value = properties.storage.get(proto_slot.index as usize)?.clone();
+-                    Some((value, proto_slot))
+-                });
+-                if let Some((value, proto_slot)) = found {
+-                    let mut cached = proto_slot;
+-                    cached.attributes |= SlotAttributes::FOUND | SlotAttributes::PROTOTYPE;
+-                    ic.set(shape, cached);
+-                    drop(borrowed);
+-                    context.vm.set_register(dst.into(), value);
+-                    return Ok(());
+-                }
+-            }
+-            OwnPropertyLookup::Data(_) | OwnPropertyLookup::Descriptor => {}
+-        }
+-    }
++    let key: PropertyKey = context.vm.frame().code_block().ic()[usize::from(index)]
++        .name
++        .clone()
++        .into();
+
+     let (result, slot) = get_by_name_miss_lookup(object, &key, receiver, context)?;
