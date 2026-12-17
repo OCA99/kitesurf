@@ -163,6 +163,31 @@ fn backgrounds_without_a_url_keep_no_image_storage() {
 }
 
 #[test]
+fn data_uri_img_lays_out_after_clean_settle_pass() {
+    let html = r##"<!DOCTYPE html>
+<html><body style="margin:0">
+<img id="i" src="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20width%3D%2760%27%20height%3D%2740%27%3E%3Crect%20width%3D%2760%27%20height%3D%2740%27%20fill%3D%27red%27/%3E%3C/svg%3E">
+</body></html>"##;
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.layout_dirty.set(false);
+    let pending = dom.discover_pending_images();
+    assert_eq!(pending, 0, "data: image remained pending after discovery");
+    let img = dom.query_selector("#i").expect("img") as u32;
+    let doc = dom.doc_for_test().borrow();
+    let node = doc
+        .as_ref()
+        .get_node(crate::blitz_node_id(img))
+        .expect("img node");
+    let layout = node.final_layout();
+    assert!(
+        (layout.size.width - 60.0).abs() < 0.5 && (layout.size.height - 40.0).abs() < 0.5,
+        "data: SVG img box was {}x{}",
+        layout.size.width,
+        layout.size.height
+    );
+}
+
+#[test]
 fn pump_resource_messages_dirties_layout_only_when_messages_arrive() {
     let dom = DomHandle::new(
         "<!DOCTYPE html><html><head></head><body><p id=\"p\">x</p></body></html>",

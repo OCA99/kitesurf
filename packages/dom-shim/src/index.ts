@@ -568,6 +568,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   finalizeInterface(KsEventTarget, idlInterfaceMeta("EventTarget", { brandOps: true }));
   finalizeObservableInterfaces();
   finalizeInterface(NodeBase, idlInterfaceMeta("Node", BRANDED_NODE));
+  // shadow.ts adds attachShadow/shadowRoot/getHTML/setHTMLUnsafe to Element.prototype after
+  // html-element.ts runs; finalizeInterface skips members it already wrapped.
+  finalizeInterface(Element, idlInterfaceMeta("Element", BRANDED_NODE));
   finalizeInterface(HTMLElement, idlInterfaceMeta("HTMLElement", BRANDED_NODE));
   finalizeInterface(
     KsAnimationTimeline,

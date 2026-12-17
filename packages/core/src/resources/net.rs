@@ -37,6 +37,8 @@ pub struct KitesurfNetProvider {
     /// Set when a synchronous data: fetch delivers a non-Image resource
     /// during a resolve pass.
     sync_layout_resource_delivered: AtomicBool,
+    /// URLs of synchronous data: images delivered since the last settle pass.
+    sync_image_urls: Mutex<Vec<String>>,
 }
 
 impl Default for KitesurfNetProvider {
@@ -45,6 +47,7 @@ impl Default for KitesurfNetProvider {
             next_id: Mutex::new(1),
             pending: Mutex::new(std::collections::HashMap::new()),
             sync_layout_resource_delivered: AtomicBool::new(false),
+            sync_image_urls: Mutex::new(Vec::new()),
         }
     }
 }
@@ -62,6 +65,13 @@ impl KitesurfNetProvider {
         self.sync_layout_resource_delivered
             .swap(false, Ordering::Relaxed)
     }
+
+    pub fn take_sync_image_urls(&self) -> Vec<String> {
+        self.sync_image_urls
+            .lock()
+            .map(|mut urls| std::mem::take(&mut *urls))
+            .unwrap_or_default()
+    }
 }
 
 impl NetProvider for KitesurfNetProvider {
@@ -77,9 +87,15 @@ impl NetProvider for KitesurfNetProvider {
             let defer_stylesheet_to_pagescript =
                 kind == "Stylesheet" && cfg!(target_arch = "wasm32");
             if !defer_stylesheet_to_pagescript {
-                if deliver_decoded_data_url(&url, kind, handler) && kind != "Image" {
-                    self.sync_layout_resource_delivered
-                        .store(true, Ordering::Relaxed);
+                if deliver_decoded_data_url(&url, kind, handler) {
+                    if kind == "Image" {
+                        if let Ok(mut urls) = self.sync_image_urls.lock() {
+                            urls.push(url);
+                        }
+                    } else {
+                        self.sync_layout_resource_delivered
+                            .store(true, Ordering::Relaxed);
+                    }
                 }
                 return;
             }

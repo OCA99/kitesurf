@@ -1278,12 +1278,19 @@ impl DomHandle {
         for _ in 0..MAX_RESOURCE_SETTLE_PASSES {
             self.net_provider.take_sync_layout_resource_delivered();
             self.ensure_layout();
+            let sync_image_urls = self.net_provider.take_sync_image_urls();
+            let mut layout_image_applied = false;
             if let Ok(mut d) = self.doc.try_borrow_mut() {
-                // Drain synchronous data: URI responses dispatched during resolve;
-                // only non-Image resources (stylesheets, fonts) can alter layout.
+                // Replaced images (ImageType::Image) change a box's intrinsic size; background and
+                // mask layers do not. Check waiters before draining, which consumes them.
+                layout_image_applied = sync_image_urls
+                    .iter()
+                    .any(|url| !d.as_ref().pending_image_nodes(url).is_empty());
+                // Drain synchronous data: URI responses queued during resolve or before a clean
+                // ensure_layout that returned without draining them.
                 self.drain_document_messages(d.as_mut());
             }
-            if !self.net_provider.take_sync_layout_resource_delivered() {
+            if !layout_image_applied && !self.net_provider.take_sync_layout_resource_delivered() {
                 break;
             }
             self.layout_dirty.set(true);

@@ -387,10 +387,10 @@ export function setHTMLUnsafeOn(node: Element, html: unknown): void {
 }
 
 // Defaults keep the WebIDL lengths: getHTML takes 0 required arguments, setHTMLUnsafe 1.
-Element.prototype.getHTML = function (this: Element, options: unknown = undefined): string {
+Element.prototype.getHTML = function getHTML(this: Element, options: unknown = undefined): string {
   return getHTMLOf(this, options);
 };
-Element.prototype.setHTMLUnsafe = function (this: Element, html: unknown): void {
+Element.prototype.setHTMLUnsafe = function setHTMLUnsafe(this: Element, html: unknown): void {
   setHTMLUnsafeOn(this, html);
 };
 
