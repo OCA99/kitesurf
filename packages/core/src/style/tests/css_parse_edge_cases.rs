@@ -156,11 +156,11 @@ fn style_and_script_rawdata_edge_cases() {
     let pad = " ".repeat(20);
     let html = format!(
         "<!DOCTYPE html>\
-        <style>{pad}#p &gt; span {{ color: rgb(1, 2, 3); }}\r\n\
+        <style>{pad}span {{ color: rgb(0, 0, 255); }} #p &gt; span {{ color: rgb(1, 2, 3); }}\r\n\
         /* \u{1F600} < not-a-tag */\r\
         #q::before {{ content: \"a < b\"; }}\
         #r {{ color: rgb(4, 5, 6); }}</style>\
-        <style>{pad}#p &gt; span {{ color: rgb(1, 2, 3); }}\r\n\
+        <style>{pad}span {{ color: rgb(0, 0, 255); }} #p &gt; span {{ color: rgb(1, 2, 3); }}\r\n\
         /* \u{1F600} < not-a-tag */\r\
         #q::before {{ content: \"a < b\"; }}\
         #r {{ color: rgb(4, 5, 6); }}</style>\
@@ -174,9 +174,10 @@ fn style_and_script_rawdata_edge_cases() {
     let ps = query_selector_id(&dom, "#ps");
     let r = query_selector_id(&dom, "#r");
     let s = query_selector_id(&dom, "#s");
+    // `<style>` is raw text: `&gt;` is not decoded, so the `#p &gt; span` rule does not match.
     assert_eq!(
         dom.computed_style_value(ps, "color").as_deref(),
-        Some("rgb(1, 2, 3)")
+        Some("rgb(0, 0, 255)")
     );
     assert_eq!(
         dom.computed_style_value(r, "color").as_deref(),
@@ -195,6 +196,22 @@ fn style_and_script_rawdata_edge_cases() {
         script_text.contains('\u{FFFD}'),
         "NUL must become U+FFFD: {script_text:?}"
     );
+}
+
+#[test]
+fn author_sheet_cache_hash_collision_keeps_distinct_sheets() {
+    // These equal-length sheets collide under the document hash fingerprinter for some seeds.
+    let html = r#"<style>#target0abc0{color:red}</style>
+    <style>#targetpabc2{color:red}</style>
+    <style>#targetpabc6{color:red}</style>
+    <div id="target0abc0">A</div><div id="targetpabc2">B</div><div id="targetpabc6">C</div>"#;
+    for selector in ["#target0abc0", "#targetpabc2", "#targetpabc6"] {
+        assert_eq!(
+            computed(html, selector, "color").as_deref(),
+            Some("rgb(255, 0, 0)"),
+            "{selector}"
+        );
+    }
 }
 
 #[test]

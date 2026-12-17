@@ -3,14 +3,14 @@ From: bpereira <bpereira@cloudflare.com>
 Date: Wed, 16 Dec 2026 18:27:45 +0000
 Subject: [PATCH] Speed up style CSS caching and stylesheet scope lookup
 
-Borrow single-child style text, skip entity decoding when no '&' is present, use the document InternHasher for author sheet keys, and track the last document stylesheet to avoid O(S*N) scope walks.
+Borrow single-child style text, treat <style> as raw text without entity decoding, use the document InternHasher for author sheet keys while verifying source CSS equality before reuse, and track the last document stylesheet to avoid O(S*N) scope walks.
 
 Signed-off-by: bpereira <bpereira@cloudflare.com>
 ---
- src/css_compat.rs |  74 +++++++++++++++-
- src/document.rs   | 220 +++++++++++++++++++++++++++++++++++++---------
+ src/css_compat.rs |  74 ++++++++++++++-
+ src/document.rs   | 233 +++++++++++++++++++++++++++++++++-------------
  src/mutator.rs    |   8 +-
- 3 files changed, 256 insertions(+), 46 deletions(-)
+ 3 files changed, 248 insertions(+), 67 deletions(-)
 
 diff --git a/src/css_compat.rs b/src/css_compat.rs
 index 7bf22dc..1f316ec 100644
@@ -108,17 +108,16 @@ index 7bf22dc..1f316ec 100644
                  seg_start = i;
              }
 diff --git a/src/document.rs b/src/document.rs
-index 53e3373..ec34349 100644
+index 53e3373..298ffc4 100644
 --- a/src/document.rs
 +++ b/src/document.rs
-@@ -291,20 +291,35 @@ pub struct AuthorFontRegistration {
+@@ -291,21 +291,7 @@ pub struct AuthorFontRegistration {
  #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
  pub(crate) struct AuthorSheetCssKey {
      len: usize,
 -    hash: u128,
-+    hash: u64,
- }
-
+-}
+-
 -fn author_sheet_css_key(css: &str) -> AuthorSheetCssKey {
 -    use std::hash::{DefaultHasher, Hasher};
 -    let half = |seed: u8| {
@@ -130,36 +129,12 @@ index 53e3373..ec34349 100644
 -    AuthorSheetCssKey {
 -        len: css.len(),
 -        hash: half(0) << 64 | half(1),
-+#[inline]
-+fn contains_byte_fast(bytes: &[u8], needle: u8) -> bool {
-+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-+    {
-+        use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, i8x16_splat, u64x2};
-+        let target = i8x16_splat(needle as i8);
-+        let mut chunks = bytes.chunks_exact(16);
-+        for chunk in &mut chunks {
-+            let Ok(arr) = <&[u8; 16]>::try_from(chunk) else {
-+                break;
-+            };
-+            let lo = u64::from_le_bytes([
-+                arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7],
-+            ]);
-+            let hi = u64::from_le_bytes([
-+                arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15],
-+            ]);
-+            if i8x16_bitmask(i8x16_eq(u64x2(lo, hi), target)) != 0 {
-+                return true;
-+            }
-+        }
-+        chunks.remainder().contains(&needle)
-+    }
-+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-+    {
-+        bytes.contains(&needle)
-     }
+-    }
++    hash: u64,
  }
 
-@@ -805,12 +820,17 @@ pub struct BaseDocument {
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -805,12 +791,18 @@ pub struct BaseDocument {
      // Some(id) = that shadow root) so removal targets the right set:
      // a <style> can be processed detached first and scoped later.
      pub(crate) nodes_to_stylesheet: BTreeMap<NodeId, (DocumentStyleSheet, Option<NodeId>)>,
@@ -170,14 +145,17 @@ index 53e3373..ec34349 100644
      /// added, replaced or removed), so that CSSOM wrappers can detect that
      /// their cached rule data is stale.
      pub(crate) stylesheet_generation: u64,
-     /// Parsed author sheets keyed by CSS fingerprint, then media text.
-     pub(crate) author_sheet_cache: HashMap<AuthorSheetCssKey, DocumentStyleSheet>,
+-    /// Parsed author sheets keyed by CSS fingerprint, then media text.
+-    pub(crate) author_sheet_cache: HashMap<AuthorSheetCssKey, DocumentStyleSheet>,
++    /// Parsed author sheets keyed by CSS fingerprint, carrying the source CSS so
++    /// a hash collision never reuses a different sheet.
++    pub(crate) author_sheet_cache: HashMap<AuthorSheetCssKey, (Box<str>, DocumentStyleSheet)>,
 +    /// Per-document seeded 64-bit hasher for `author_sheet_cache` keys.
 +    pub(crate) css_hasher: crate::node::shared_str::InternHasher,
      /// Registered <style> nodes whose text changed since the last
      /// resolve. CSSOM insertRule rewrites the whole sheet text per call, so
      /// reparsing on every mutate session was quadratic; resolve reparses once.
-@@ -1188,6 +1208,7 @@ impl BaseDocument {
+@@ -1188,6 +1180,7 @@ impl BaseDocument {
              stale_font_families: Vec::new(),
              stale_font_family_unknown: false,
              author_sheet_cache: HashMap::new(),
@@ -185,7 +163,7 @@ index 53e3373..ec34349 100644
              pending_style_nodes: HashSet::new(),
              author_sheet_keys: HashMap::new(),
              seen_font_faces: std::collections::HashSet::new(),
-@@ -1196,6 +1217,7 @@ impl BaseDocument {
+@@ -1196,6 +1189,7 @@ impl BaseDocument {
              slot_assignments_dirty: true,
              signal_slots: Vec::new(),
              nodes_to_stylesheet: BTreeMap::new(),
@@ -193,7 +171,7 @@ index 53e3373..ec34349 100644
              stylesheet_generation: 0,
              font_ctx,
              #[cfg(feature = "parallel-construct")]
-@@ -2885,12 +2907,32 @@ impl BaseDocument {
+@@ -2885,29 +2879,53 @@ impl BaseDocument {
          }
      }
 
@@ -210,6 +188,23 @@ index 53e3373..ec34349 100644
          // HTML raw text and XML CDATA must retain literal entity spellings.
 -        let css = self.nodes[target_id].text_content();
 -        let cache_key = author_sheet_css_key(&css);
+-        let sheet = if let Some(cached) = self.author_sheet_cache.get(&cache_key) {
+-            // Stylo identifies document sheets by the outer Arc and rejects
+-            // registering the same one twice. Reuse the parsed contents while
+-            // giving each <style> node its own registration identity, and its
+-            // own media list for add_stylesheet_for_node to fill from its media attribute.
+-            let guard = self.guard.read();
+-            let contents = cached.0.contents.read_with(&guard).clone();
+-            DocumentStyleSheet(ServoArc::new(Stylesheet {
+-                contents: self.guard.wrap(contents),
+-                shared_lock: self.guard.clone(),
+-                media: ServoArc::new(self.guard.wrap(MediaList::empty())),
+-                disabled: Default::default(),
+-            }))
+-        } else {
+-            let sheet = self.make_stylesheet(&css, Origin::Author);
+-            self.author_sheet_cache.insert(cache_key, sheet.clone());
+-            sheet
 +        let css: std::borrow::Cow<'_, str> = {
 +            let node = &self.nodes[target_id];
 +            let single_text = node
@@ -225,24 +220,31 @@ index 53e3373..ec34349 100644
 +            }
 +        };
 +        let cache_key = self.author_sheet_css_key(&css);
-         let sheet = if let Some(cached) = self.author_sheet_cache.get(&cache_key) {
-             // Stylo identifies document sheets by the outer Arc and rejects
-             // registering the same one twice. Reuse the parsed contents while
-@@ -2905,7 +2947,12 @@ impl BaseDocument {
-                 disabled: Default::default(),
-             }))
-         } else {
--            let sheet = self.make_stylesheet(&css, Origin::Author);
-+            let decoded: std::borrow::Cow<'_, str> = if contains_byte_fast(css.as_bytes(), b'&') {
-+                html_escape::decode_html_entities(&css)
-+            } else {
-+                std::borrow::Cow::Borrowed(&css)
-+            };
-+            let sheet = self.make_stylesheet(&decoded, Origin::Author);
-             self.author_sheet_cache.insert(cache_key, sheet.clone());
-             sheet
++        let sheet = match self.author_sheet_cache.get(&cache_key) {
++            Some((cached_css, cached)) if cached_css.as_ref() == css.as_ref() => {
++                // Stylo identifies document sheets by the outer Arc and rejects
++                // registering the same one twice. Reuse the parsed contents while
++                // giving each <style> node its own registration identity, and its
++                // own media list for add_stylesheet_for_node to fill from its media attribute.
++                let guard = self.guard.read();
++                let contents = cached.0.contents.read_with(&guard).clone();
++                DocumentStyleSheet(ServoArc::new(Stylesheet {
++                    contents: self.guard.wrap(contents),
++                    shared_lock: self.guard.clone(),
++                    media: ServoArc::new(self.guard.wrap(MediaList::empty())),
++                    disabled: Default::default(),
++                }))
++            }
++            _ => {
++                let sheet = self.make_stylesheet(&css, Origin::Author);
++                self.author_sheet_cache
++                    .insert(cache_key, (css.as_ref().into(), sheet.clone()));
++                sheet
++            }
          };
-@@ -3073,7 +3120,12 @@ impl BaseDocument {
+         // A <style> element's text is parsed here, not through the CSS net
+         // handler, so its @font-face rules were never queued: the sheet
+@@ -3073,7 +3091,12 @@ impl BaseDocument {
          if let Some((old_sheet, old_scope)) = old {
              match old_scope {
                  Some(shadow_root_id) => self.remove_shadow_stylesheet(shadow_root_id, old_sheet),
@@ -256,7 +258,7 @@ index 53e3373..ec34349 100644
              }
          }
 
-@@ -3114,7 +3166,25 @@ impl BaseDocument {
+@@ -3114,7 +3137,25 @@ impl BaseDocument {
          // order: a `<style>` reparse or an adopted-sheet mirror that moves in
          // the DOM keeps its node id, so node-id order stops matching tree
          // order as soon as the sheet moves.
@@ -283,7 +285,7 @@ index 53e3373..ec34349 100644
 
          if let Some(insertion_point) = insertion_point {
              self.stylist.insert_stylesheet_before(
-@@ -3152,40 +3222,105 @@ impl BaseDocument {
+@@ -3152,40 +3193,105 @@ impl BaseDocument {
          self.next_stylesheet_in_scope(node_id, None, self.root_node_id)
      }
 
@@ -414,7 +416,7 @@ index 53e3373..ec34349 100644
      }
 
      /// The sheets registered in `scope` (`None` for the document's author
-@@ -3299,6 +3434,7 @@ impl BaseDocument {
+@@ -3299,6 +3405,7 @@ impl BaseDocument {
          if moved_sheets.is_empty() {
              return;
          }
