@@ -3,11 +3,26 @@ From: bpereira <bpereira@cloudflare.com>
 Date: Sun, 13 Dec 2026 00:08:18 +0000
 Subject: [PATCH] Fast-path initial-parse append, ElementData::new, O(1) dense
 
-Also speed up shrink_node_storage with a single contiguous NodeTree::for_each_live_mut pass, 1-bit SeenFilter (128 KiB max), seeded 64-bit InternHasher, 1-slot-per-hash pool, first-sighting backfill bitmap, inline CompactString shrink guard, and #[inline(never)].
+Add a fused initial-parse append path that creates and connects a fresh
+element without a second node lookup or redundant flag writes, and
+speed up ElementData::new, the dense id map, and query selector matching.
+Also speed up shrink_node_storage with a single contiguous
+NodeTree::for_each_live_mut pass, 1-bit SeenFilter (128 KiB max), seeded
+64-bit InternHasher, 1-slot-per-hash pool, first-sighting backfill
+bitmap, inline CompactString shrink guard, and #[inline(never)].
+
+Restrict the single-node append fast path to initial parse: it skips
+invalidate_keyframe_dependents and restyle_dir_auto_ancestors, which the
+slow path runs for a single fresh node. A page script appending a node
+after the first layout took the fast path and left computed styles stale
+for sibling-count() keyframes and dir=auto ancestors. Only take it before
+the first style pass, when every element is still styled from scratch.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
 ---
  src/document.rs                   | 186 +++++---
  src/lib.rs                        |   4 +-
- src/mutator.rs                    | 761 ++++++++++++++++++++++++------
+ src/mutator.rs                    | 762 ++++++++++++++++++++++++------
  src/node/attributes.rs            |  30 +-
  src/node/child_list.rs            |  61 ++-
  src/node/element.rs               | 243 +++++++++-
@@ -19,7 +34,7 @@ Also speed up shrink_node_storage with a single contiguous NodeTree::for_each_li
  src/query_selector.rs             | 216 ++++++---
  src/stylo/presentational_hints.rs |   6 +
  src/tree.rs                       | 149 +++++-
- 14 files changed, 1784 insertions(+), 461 deletions(-)
+ 14 files changed, 1785 insertions(+), 461 deletions(-)
 
 diff --git a/src/document.rs b/src/document.rs
 index b541c1a..53e3373 100644
@@ -332,7 +347,7 @@ index 6b60360..2a950be 100644
  pub use scrolling::{ScrollBehavior, ScrollLogicalPosition};
  pub use stylo::UserAgentStylesheet;
 diff --git a/src/mutator.rs b/src/mutator.rs
-index dde814d..9613eaf 100644
+index dde814d..35825c4 100644
 --- a/src/mutator.rs
 +++ b/src/mutator.rs
 @@ -8,7 +8,6 @@ use std::collections::HashSet;
@@ -808,7 +823,7 @@ index dde814d..9613eaf 100644
      /// Remove all of the children from old_parent_id and append them to new_parent_id
      pub fn append_children(&mut self, parent_id: NodeId, child_ids: &[NodeId]) {
          self.add_children_to_parent(parent_id, child_ids, &|parent, child_ids| {
-@@ -1443,15 +1813,58 @@ impl DocumentMutator<'_> {
+@@ -1443,15 +1813,59 @@ impl DocumentMutator<'_> {
          // Any child-list mutation can reshape slot assignment (host
          // children, slot fallback, or slot discovery in a shadow tree).
          self.doc.slot_assignments_dirty = true;
@@ -819,8 +834,9 @@ index dde814d..9613eaf 100644
 +            parent_node.flags.is_in_document() && !is_template_node(parent_node);
          self.mutations_occurred |= new_parent_is_in_document && !child_ids.is_empty();
 
-+        // Fast path for the common parser/DOM case: appending a single fresh, unparented node.
-+        if child_ids.len() == 1 {
++        // Fast path for the common parser/DOM case: appending a single fresh, unparented node
++        // before the first style pass, when every element is still styled from scratch.
++        if child_ids.len() == 1 && self.doc.style_traversal_epoch == 0 {
 +            let child_id = child_ids[0];
 +            let child = &self.doc.nodes[child_id];
 +            if child.parent_id().is_none()
@@ -872,7 +888,7 @@ index dde814d..9613eaf 100644
              }
          }
 
-@@ -1469,10 +1882,8 @@ impl DocumentMutator<'_> {
+@@ -1469,10 +1883,8 @@ impl DocumentMutator<'_> {
          //
          // A connected-to-connected move never flips is_in_document, so the id map is not
          // re-derived below. Collect the moved nodes that cross a shadow boundary instead.
@@ -885,7 +901,7 @@ index dde814d..9613eaf 100644
          let mut crossed_shadow_boundary = Vec::new();
          // A reparent (as opposed to inserting a freshly created node) keeps a
          // `<style>`'s node id, so its sheet needs re-anchoring after the move.
-@@ -1504,12 +1915,16 @@ impl DocumentMutator<'_> {
+@@ -1504,12 +1916,16 @@ impl DocumentMutator<'_> {
              if child_was_in_doc {
                  self.doc.base_epoch = self.doc.base_epoch.wrapping_add(1);
              }
@@ -907,7 +923,7 @@ index dde814d..9613eaf 100644
              // Reparenting invalidates any slot assignment; the next
              // resolve's flush_slot_assignments re-establishes it.
              child.set_assigned_slot(None);
-@@ -1577,14 +1992,7 @@ impl DocumentMutator<'_> {
+@@ -1577,14 +1993,7 @@ impl DocumentMutator<'_> {
              }
 
              if new_parent_is_in_document {
@@ -923,7 +939,7 @@ index dde814d..9613eaf 100644
              }
 
              if new_parent_is_in_document && !child_was_in_doc {
-@@ -1593,8 +2001,10 @@ impl DocumentMutator<'_> {
+@@ -1593,8 +2002,10 @@ impl DocumentMutator<'_> {
                  self.process_removed_subtree(child_id);
              }
          }
@@ -936,7 +952,7 @@ index dde814d..9613eaf 100644
          }
 
          // Transfer :focus-within from the old ancestor chain to the new one (the
-@@ -1631,8 +2041,10 @@ impl DocumentMutator<'_> {
+@@ -1631,8 +2042,10 @@ impl DocumentMutator<'_> {
              if child_ids.iter().any(|&id| self.doc.nodes[id].is_element()) {
                  self.invalidate_keyframe_dependents(parent_id);
              }
@@ -949,7 +965,7 @@ index dde814d..9613eaf 100644
              }
          }
 
-@@ -2139,112 +2551,165 @@ impl<'doc> DocumentMutator<'doc> {
+@@ -2139,112 +2552,165 @@ impl<'doc> DocumentMutator<'doc> {
      }
 
      fn process_added_subtree(&mut self, node_id: NodeId) {
@@ -1209,7 +1225,7 @@ index dde814d..9613eaf 100644
      }
 
      fn process_removed_subtree(&mut self, node_id: NodeId) {
-@@ -2375,13 +2840,11 @@ impl<'doc> DocumentMutator<'doc> {
+@@ -2375,13 +2841,11 @@ impl<'doc> DocumentMutator<'doc> {
              return;
          };
 
