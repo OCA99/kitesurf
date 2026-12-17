@@ -4978,6 +4978,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           if (loadError) {
             dispatchModuleLoadError(loadError, parserScripts);
             moduleSuccessCount++;
+            await NativePromise.resolve();
             continue;
           }
           const moduleUrl = startupModuleScriptUrls[moduleIndex] ?? "";

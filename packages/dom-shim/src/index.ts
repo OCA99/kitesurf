@@ -568,7 +568,6 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   finalizeInterface(KsEventTarget, idlInterfaceMeta("EventTarget", { brandOps: true }));
   finalizeObservableInterfaces();
   finalizeInterface(NodeBase, idlInterfaceMeta("Node", BRANDED_NODE));
-  finalizeInterface(Element, idlInterfaceMeta("Element", BRANDED_NODE));
   finalizeInterface(HTMLElement, idlInterfaceMeta("HTMLElement", BRANDED_NODE));
   finalizeInterface(
     KsAnimationTimeline,

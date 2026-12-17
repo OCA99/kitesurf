@@ -2288,7 +2288,7 @@ fn scan_startup_element<'a>(
     out: &mut StartupScanResult,
 ) -> (bool, bool) {
     if !in_template && !data.attrs.is_empty() {
-        record_bare_named_id(data, seen_ids, out);
+        record_named_id(data, seen_ids, out);
     }
     let local = &data.name.local;
     if *local == local_name!("template") {
@@ -2353,23 +2353,8 @@ fn has_preload_rel(data: &ElementData) -> bool {
     })
 }
 
-/// Only valid bare JS identifiers need accessors on `namedPropertiesObject`; hyphenated and
-/// punctuated ids remain reachable on `window`/`self` via the Proxy. Keep in sync with
-/// `isBareNamedProperty` in `packages/dom-shim/src/window.ts`.
-fn is_bare_named_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    let Some(&first) = bytes.first() else {
-        return false;
-    };
-    if first.is_ascii() && !first.is_ascii_alphabetic() {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || !b.is_ascii())
-}
-
-fn record_bare_named_id<'a>(
+// Every non-empty id is a named property, not only valid JS identifiers.
+fn record_named_id<'a>(
     data: &'a ElementData,
     seen: &mut rustc_hash::FxHashSet<&'a str>,
     out: &mut StartupScanResult,
@@ -2377,7 +2362,7 @@ fn record_bare_named_id<'a>(
     let Some(id_val) = unprefixed_id(data) else {
         return;
     };
-    if !is_bare_named_id(id_val) || !seen.insert(id_val) {
+    if !seen.insert(id_val) {
         return;
     }
     if !out.named_ids.is_empty() {

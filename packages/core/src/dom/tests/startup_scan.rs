@@ -18,7 +18,7 @@ fn startup_scan_collects_all_buckets_and_skips_inert_templates() {
   <script src="/s1.js"></script>
 </head>
 <body>
-  <div id="hero"><span id="hero"></span><i id="0num"></i><i id="_priv"></i><i id="$dlr"></i><b id="hyphen-id"></b><u id="foo_1$x"></u></div>
+  <div id="hero"><span id="hero"></span><i id="0num"></i><i id="_priv"></i><i id="$dlr"></i><b id="hyphen-id"></b><u id="foo_1$x"></u><em id=""></em></div>
   <div id="host"><template id="tplSelf" shadowrootmode="open"><span id="insideShadowTpl"></span><script src="/inside-tpl.js"></script><iframe srcdoc=""></iframe></template></div>
   <template><div id="insideInertTpl"><svg><use href="#x"></use></svg><link rel="preload" as="style" href="/inert.css"></div><span><template id="nestedShadowTpl" shadowrootmode="open"><script src="/nested-tpl.js"></script></template></span></template>
   <svg><g><use href="/sprite.svg#a"></use></g></svg>
@@ -31,7 +31,19 @@ fn startup_scan_collects_all_buckets_and_skips_inert_templates() {
     let scan = dom.collect_startup_scan();
 
     let ids: Vec<&str> = scan.named_ids.split('\0').collect();
-    assert_eq!(ids, vec!["hero", "foo_1$x", "host", "tplSelf"]);
+    assert_eq!(
+        ids,
+        vec![
+            "hero",
+            "0num",
+            "_priv",
+            "$dlr",
+            "hyphen-id",
+            "foo_1$x",
+            "host",
+            "tplSelf"
+        ]
+    );
 
     let to_u32 = |sel: &str| -> Vec<u32> {
         dom.query_selector_all(sel)

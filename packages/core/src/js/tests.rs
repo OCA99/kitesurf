@@ -4,6 +4,7 @@
 
 //! Tests for the js stage; they use crate internals.
 
+mod boa_array_iter;
 mod boa_cc_graph;
 mod boa_panic_recovery;
 mod boa_source_swap;

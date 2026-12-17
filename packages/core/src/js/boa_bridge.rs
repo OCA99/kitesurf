@@ -27,6 +27,9 @@ use boa_engine::{
     Context, JsError, JsNativeError, JsResult, JsString, JsSymbol, JsValue as BoaValue,
 };
 
+use crate::js::boa_array_iter::{
+    boa_array_iter_method, snapshot_boa_array_iter_methods, ARRAY_ITER_METHOD_NAMES,
+};
 use crate::js::{dom_fastpath, internals};
 
 // A runtime-limit (engine) error has no JS value, so page code cannot catch boa's
@@ -1983,8 +1986,6 @@ fn v8_key(key: &str) -> JsValue {
     })
 }
 
-const ARRAY_ITER_METHOD_NAMES: [&str; 4] = ["entries", "keys", "values", "forEach"];
-
 struct V8Intrinsics {
     // Indexed like INTRINSIC_CTOR_NAMES.
     ctors: Vec<Option<JsValue>>,
@@ -2098,12 +2099,7 @@ pub(crate) fn snapshot_v8_intrinsics() {
 
 fn boa_array_iter_method_for(v: &JsValue, ctx: &mut Context) -> Option<JsObject> {
     let index = v8_intrinsics().by_array_iter_fn.get(v).as_f64()? as usize;
-    let name = *ARRAY_ITER_METHOD_NAMES.get(index)?;
-    let array_proto = ctx.intrinsics().constructors().array().prototype();
-    array_proto
-        .get(JsString::from(name), ctx)
-        .ok()
-        .and_then(|val| val.as_object())
+    boa_array_iter_method(index, ctx)
 }
 
 #[inline(never)]
@@ -6822,6 +6818,7 @@ fn live_export_resolve(
 }
 
 pub(crate) fn install_global_bridge(ctx: &mut Context) {
+    snapshot_boa_array_iter_methods(ctx);
     capture_symbol_builtins(ctx);
     boa_engine::module::set_live_resolve_hook(live_export_resolve);
     let v8_global: JsValue = js_sys::global().into();
@@ -6832,6 +6829,7 @@ pub(crate) fn install_global_bridge(ctx: &mut Context) {
 }
 
 pub(crate) fn install_realm_bridge(v8_global: JsValue, ctx: &mut Context) -> u64 {
+    snapshot_boa_array_iter_methods(ctx);
     let is_array = Array::is_array(&v8_global);
     let handle = pin(v8_global);
     let proxy = make_v8_proxy(handle, is_array, None, false, ctx);

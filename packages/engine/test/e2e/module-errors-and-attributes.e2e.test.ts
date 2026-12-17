@@ -77,6 +77,30 @@ test("a module script that fails to fetch fires element error, not window error"
   expect(result.windowErrors).toBe(0);
 }, 60_000);
 
+test("consecutive module load errors run the first error listener's microtasks first", async ({
+  page,
+}) => {
+  await page.goto(
+    docUrl(`<script>
+  window.__order = [];
+  window.recordModuleError = (label) => {
+    __order.push(label + "-start");
+    Promise.resolve().then(() => __order.push(label + "-after"));
+  };
+</script>
+<script type="module" src="/__fixtures/module-missing-w9-a.js"
+  onerror="recordModuleError('a')"></script>
+<script type="module" src="/__fixtures/module-missing-w9-b.js"
+  onerror="recordModuleError('b')"></script>`),
+    { waitUntil: "load" },
+  );
+
+  await settled(page, () => ((globalThis as { __order?: string[] }).__order ?? []).length >= 4);
+
+  const order = await page.evaluate(() => (globalThis as { __order?: string[] }).__order ?? []);
+  expect(order).toEqual(["a-start", "a-after", "b-start", "b-after"]);
+}, 60_000);
+
 test("valid JavaScript and JSON modules still import cleanly", async ({ page }) => {
   await page.goto(
     docUrl(`<script>

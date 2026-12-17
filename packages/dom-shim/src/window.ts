@@ -1548,15 +1548,6 @@ export function installNamedPropertiesObject(): void {
   Object.setPrototypeOf(ksGlobal, object);
 }
 
-// Only valid bare JS identifiers need accessors on `namedPropertiesObject`; hyphenated and
-// punctuated ids remain reachable on `window`/`self` via the Proxy (not on `globalThis`,
-// which cannot be a Proxy). Keep in sync with `is_bare_named_id` in `core/src/dom/tree.rs`.
-const BARE_NAMED_ID = /^[A-Za-z\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*$/;
-
-function isBareNamedProperty(name: string): boolean {
-  return BARE_NAMED_ID.test(name);
-}
-
 // The wasm id map answers the connected light-tree element that carries an id: shadow-tree ids
 // and template contents stay out of it, and no page-replaceable method is involved.
 function hasDocumentOwner(name: string): boolean {
@@ -1607,7 +1598,7 @@ function markNamedAccessorSources([getter, setter]: NamedAccessors): void {
 
 function installNamedGlobal(name: string, parentKeys?: ReadonlySet<string>): void {
   const props = namedProperties;
-  if (props === null || origHasOwnProperty.call(props.object, name) || !isBareNamedProperty(name)) {
+  if (props === null || name.length === 0 || origHasOwnProperty.call(props.object, name)) {
     return;
   }
   if (parentKeys ? parentKeys.has(name) : Reflect.has(props.parent, name)) return;
