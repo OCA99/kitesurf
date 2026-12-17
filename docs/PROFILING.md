@@ -162,6 +162,7 @@ on the uninstrumented comparison and the CDP workload.
 
 ```bash
 pnpm run bench:core layout.reflow --compare origin/main
+pnpm run bench:core boa.class_try boa.aquarium_tdl --compare HEAD
 pnpm --silent run bench:core 'layout.*' --compare HEAD --json
 ```
 
@@ -169,7 +170,11 @@ Use a trusted local ref: the first run builds its plain Wasm and bindings
 with Bazel in a temporary source tree. No checkout or fetch is needed.
 The build cache under `~/.cache/kitesurf/bench-core` holds artifacts keyed
 by commit, **not timings**. Both versions use the current cases, fixtures
-and workerd. Comparison skips the separate hotpath pass.
+and workerd. Comparisons and A/A runs build only plain Wasm. Pass one
+glob or several exact case names; each exact name runs in a separate
+workerd process. JSON `inputs` records SHA-256 hashes of the measured
+Wasm and glue on each side and the shared workload (config, cases and
+fixtures). A dirty Git revision alone does not identify the binary.
 
 Each case runs in six pairs of fresh workerd processes. The baseline runs
 first in odd pairs and second in even pairs. The table shows the median

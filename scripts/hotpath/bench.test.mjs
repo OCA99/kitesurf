@@ -6,6 +6,10 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { boaCases, registerBoaCases } from "./boa-cases.mjs";
+import { selectCases } from "./remote.mjs";
+
+const names = process.argv.slice(3);
+for (const name of names) assert.deepEqual(selectCases(names, name), [name]);
 
 const [selected] = boaCases;
 const runs = [];
@@ -34,17 +38,23 @@ const smoke = execFileSync(
   [
     resolve(import.meta.dirname, "bench.mjs"),
     process.argv[2],
-    "boa.numeric",
+    "boa.class_try",
+    "boa.aquarium_tdl",
     "--aa",
     "--quick",
     "--json",
   ],
   { encoding: "utf8" },
 );
-const { calibration, cases: noise } = JSON.parse(smoke);
+const { calibration, cases: noise, inputs } = JSON.parse(smoke);
+assert.deepEqual(inputs.baseline, inputs.candidate);
+for (const hash of [inputs.baseline.wasm, inputs.baseline.glue, inputs.workload])
+  assert.match(hash, /^[a-f0-9]{64}$/);
 assert.equal(calibration, true);
-assert.equal(noise.length, 1);
-assert.equal(noise[0].name, "boa.numeric");
+assert.deepEqual(
+  noise.map((c) => c.name),
+  ["boa.class_try", "boa.aquarium_tdl"],
+);
 assert.equal(noise[0].wallNs.pairs.length, 2);
 
 const output = execFileSync(

@@ -97,7 +97,13 @@ export async function buildBaseline(root, ref, remote = false) {
 `,
       );
     }
-    renameSync(built, dir);
+    try {
+      renameSync(built, dir);
+    } catch (error) {
+      // Two clients can finish the same cold build together. Only complete
+      // directories are published, so the first rename wins.
+      if (!["EEXIST", "ENOTEMPTY"].includes(error.code) || !existsSync(dir)) throw error;
+    }
     return { commit, dir };
   } finally {
     // Bazel makes tree artifacts read-only. Restore directory permissions only:

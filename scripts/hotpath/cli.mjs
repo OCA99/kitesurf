@@ -4,17 +4,20 @@
 
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { calibration, printComparison } from "./compare.mjs";
-import { mergeReports, selectCases } from "./remote.mjs";
+import { filters, mergeReports, readReports, selectCases } from "./remote.mjs";
 import { buildBaseline, candidateRevision } from "./revision.mjs";
 
 const prefix = "//scripts/hotpath:remote_";
 
 function query(...args) {
-  return execFileSync("bazel", args, { encoding: "utf8", stdio: ["ignore", "pipe", 2] }).trim();
+  try {
+    return execFileSync("bazel", args, { encoding: "utf8", stdio: ["ignore", "pipe", 2] }).trim();
+  } catch (error) {
+    if (error.stdout) console.error(error.stdout);
+    throw error;
+  }
 }
 
 async function remote(args) {
@@ -29,13 +32,9 @@ async function remote(args) {
       compare: { type: "string" },
     },
   });
-  if (
-    Boolean(values.aa) === Boolean(values.compare) ||
-    values.compare === "" ||
-    positionals.length > 1
-  )
+  if (Boolean(values.aa) === Boolean(values.compare) || values.compare === "")
     throw new Error(
-      "usage: bench:core [case-glob] --remote (--compare ref | --aa) [--quick] [--json]",
+      "usage: bench:core [case-glob | name ...] --remote (--compare ref | --aa) [--quick] [--json]",
     );
   if (process.env.HOTPATH_OUTPUT_PATH) throw new Error("Use --json and redirect stdout");
   const root = process.cwd();
@@ -45,10 +44,8 @@ async function remote(args) {
     "--noshow_progress",
     `filter("^${prefix}", kind(js_test, //scripts/hotpath:*))`,
   );
-  const names = selectCases(
-    labels.split("\n").map((label) => label.slice(prefix.length)),
-    positionals[0],
-  );
+  const available = labels.split("\n").map((label) => label.slice(prefix.length));
+  const names = filters(positionals).flatMap((pattern) => selectCases(available, pattern));
   const config = ["--config=bazelflare"];
   let baseline;
   if (values.aa) {
@@ -65,33 +62,25 @@ async function remote(args) {
       `Plain Wasm: ${commit} → ${candidate.commit}${candidate.dirty ? " (dirty)" : ""}`,
     );
   }
-  // Test output paths survive between runs. Reject files left by a prior run
-  // or overwritten by another client before we collect the reports.
+  // Another client can replace bazel-testlogs as soon as the command exits.
+  // Collect this invocation's test output directly, before Bazel releases it.
   const invocation = randomUUID();
   if (values.quick) console.error("Smoke test only: do not compare --quick timings");
-  execFileSync(
-    "bazel",
-    [
-      "test",
-      ...config,
-      "--strategy=TestRunner=remote",
-      "--nocache_test_results",
-      "--nozip_undeclared_test_outputs",
-      "--test_output=errors",
-      "--test_arg=" + invocation,
-      "--test_arg=" + (values.quick ? "quick" : "full"),
-      ...names.map((name) => prefix + name),
-    ],
-    { stdio: ["ignore", 2, 2] },
+  const output = query(
+    "test",
+    ...config,
+    "--strategy=TestRunner=remote",
+    "--nocache_test_results",
+    "--test_output=all",
+    "--test_arg=" + invocation,
+    "--test_arg=" + (values.quick ? "quick" : "full"),
+    ...names.map((name) => prefix + name),
   );
 
   if (!isDeepStrictEqual(candidateRevision(root), candidate))
     throw new Error("checkout changed while benchmarking");
-  const logs = query("info", ...config, "bazel-testlogs");
-  const paired = mergeReports(names, invocation, values.quick, (name) => {
-    const path = join(logs, "scripts/hotpath/remote_" + name, "test.outputs/report.json");
-    return JSON.parse(readFileSync(path, "utf8"));
-  });
+  const reports = readReports(output);
+  const paired = mergeReports(names, invocation, values.quick, (name) => reports.get(name));
   const report = values.aa ? calibration(paired) : paired;
   if (values.json || process.env.HOTPATH_OUTPUT_FORMAT === "json")
     console.log(JSON.stringify({ baseline, candidate, ...report }));
@@ -103,7 +92,9 @@ const target = args.includes("--counters")
   ? "counters"
   : args.includes("--phases")
     ? "phases"
-    : "bench";
+    : args.some((arg) => arg === "--aa" || arg === "--compare" || arg.startsWith("--compare="))
+      ? "compare"
+      : "bench";
 if (args.includes("--remote")) await remote(args);
 else
   execFileSync(

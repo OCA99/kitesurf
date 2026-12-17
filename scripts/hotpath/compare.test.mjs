@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { calibration, compare } from "./compare.mjs";
-import { mergeReports, selectCases } from "./remote.mjs";
+import { filters, mergeReports, readReports, selectCases } from "./remote.mjs";
 
 function result(name, ns, flags = []) {
   return { name, status: "ok", flags, wallNs: { median: ns }, cpuNs: { median: ns / 2 } };
@@ -101,6 +101,12 @@ test("a pair must use the same environment even on a shared executor", () => {
 
 test("remote filters select whole case names in a stable order", () => {
   const names = ["layout.text", "dom.parse", "layout.flex"];
+  assert.deepEqual(filters([]), ["*"]);
+  assert.deepEqual(filters(["dom.parse", "boa.class_try", "dom.parse"]), [
+    "dom.parse",
+    "boa.class_try",
+  ]);
+  assert.throws(() => filters(["boa.*", "dom.parse"]), /exact case/);
   assert.deepEqual(selectCases(names, "layout.*"), ["layout.flex", "layout.text"]);
   assert.deepEqual(selectCases(names, "*.te?t"), ["layout.text"]);
   assert.deepEqual(selectCases(names, "dom.parse"), ["dom.parse"]);
@@ -113,9 +119,23 @@ test("remote reports keep machine details per case and reject stale or partial r
   const read = (name) => ({
     ...compare(() => report(result(name, 100)), true),
     invocation: "current",
+    inputs: { workload: "same" },
     environment: { cpuModel: name },
   });
-  const merged = mergeReports(["a", "b"], "current", true, read);
+  const lines = ["b", "a"].map((name) => "HOTPATH_RESULT:" + JSON.stringify(read(name)));
+  const reports = readReports(["Bazel log", ...lines, "PASSED"].join("\n"));
+  assert.throws(() => readReports([...lines, ...lines].join("\n")), /duplicate result/);
+  const merged = mergeReports(["a", "b"], "current", true, (name) => reports.get(name));
+  assert.deepEqual(merged.inputs, { workload: "same" });
+  assert.throws(() => mergeReports(["a"], "current", true, () => undefined), /missing result/);
+  assert.throws(
+    () =>
+      mergeReports(["a", "b"], "current", true, (name) => ({
+        ...read(name),
+        inputs: { workload: name },
+      })),
+    /inputs changed/,
+  );
   assert.deepEqual(
     merged.cases.map((row) => row.environment.cpuModel),
     ["a", "b"],

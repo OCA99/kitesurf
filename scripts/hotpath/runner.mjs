@@ -3,6 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { median } from "./compare.mjs";
@@ -13,6 +15,35 @@ const fromServer = createRequire(
 const workerd = createRequire(fromServer.resolve("miniflare"))("workerd").default;
 
 export const core = resolve(import.meta.dirname, "../../packages/core/pkg");
+
+function sha256(file) {
+  return createHash("sha256").update(readFileSync(file)).digest("hex");
+}
+
+function artifacts(dir) {
+  return {
+    wasm: sha256(resolve(dir, "kitesurf_core_bg.wasm")),
+    glue: sha256(resolve(dir, "kitesurf_core.glue.js")),
+  };
+}
+
+/** @param {string} baseline
+ * @returns {object} */
+export function comparisonInputs(baseline) {
+  // The same commit can have different local edits. Hash the actual runfiles,
+  // including the fixtures and fonts embedded by the current workload.
+  const config = readFileSync(resolve(import.meta.dirname, "plain.capnp"), "utf8");
+  const hash = createHash("sha256").update(config);
+  for (const [, file] of config.matchAll(/embed "([^/][^"]*)"/g)) {
+    hash.update(sha256(resolve(import.meta.dirname, file)));
+  }
+  const candidate = artifacts(core);
+  return {
+    workload: hash.digest("hex"),
+    baseline: baseline === core ? candidate : artifacts(baseline),
+    candidate,
+  };
+}
 
 /** @param {string} mode @param {string} dir
  * @returns {object | undefined} */
