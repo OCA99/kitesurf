@@ -1967,6 +1967,59 @@ fn integration_form_end_tag_preserves_descendants() {
 }
 
 #[test]
+fn deeply_nested_unclosed_foreign_elements_match_full_parse() {
+    let html = format!(
+        "<svg>{}<script>inside()</script>{}<script>after()</script>",
+        "<g>".repeat(500),
+        "</g>".repeat(500)
+    );
+    check(&html);
+    let value = scan_value(&html);
+    let scripts = value["scripts"].as_array().unwrap();
+    assert_eq!(scripts.len(), 2, "{value}");
+    assert_eq!(scripts[0]["body"], "inside()");
+    assert_eq!(scripts[1]["body"], "after()");
+
+    // Unclosed foreign elements accumulate without allocating integration-HTML state.
+    let unclosed = format!("<svg>{}<script>inside()</script>", "<g>".repeat(20_000));
+    let value = scan_value(&unclosed);
+    let scripts = value["scripts"].as_array().unwrap();
+    assert_eq!(scripts.len(), 1, "{value}");
+    assert_eq!(scripts[0]["body"], "inside()");
+    assert_eq!(value["source"]["fonts"]["outline"], false);
+}
+
+#[test]
+fn lazy_integration_html_tracks_foreign_object_children() {
+    // An open HTML child switches the current node to HTML, so CDATA is a bogus comment and the
+    // trailing script is a real script.
+    let open_child = "<svg><foreignObject><div><![CDATA[1 > 0 <script src=real.js></script>]]></div></foreignObject></svg>";
+    check(open_child);
+    assert_eq!(
+        scan_value(open_child)["scripts"].as_array().unwrap().len(),
+        1
+    );
+
+    // After the HTML child closes, the integration point returns to foreign content: the same
+    // CDATA is text, not markup, and no script is found.
+    let closed_child = "<svg><foreignObject><div></div><![CDATA[1 > 0 <script src=evil.js></script>]]></foreignObject></svg>";
+    check(closed_child);
+    assert_eq!(
+        scan_value(closed_child)["scripts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Implied closes inside the integration point keep tracking: `<p><div>` closes `p`, and
+    // `</div>` clears the HTML stack back to foreign content.
+    let implied = "<svg><foreignObject><p>a<div>b</div><![CDATA[<script src=evil.js></script>]]></foreignObject></svg>";
+    check(implied);
+    assert_eq!(scan_value(implied)["scripts"].as_array().unwrap().len(), 0);
+}
+
+#[test]
 fn uppercase_attrs_and_mixed_case_tags_match_lowercase_scan() {
     let cases = [
         (

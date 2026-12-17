@@ -571,7 +571,7 @@ function parseDoctypeFields(body: string): { name: string; publicId: string; sys
   const name = nameMatch[1] ?? "";
   let rest = body.slice(nameMatch[0].length).trimStart();
   if (rest.length === 0) return { name, publicId: "", systemId: "" };
-  const keywordMatch = /^(public|system)(?=\s|$)/i.exec(rest);
+  const keywordMatch = /^(public|system)(?=[\s"']|$)/i.exec(rest);
   if (!keywordMatch) return { name, publicId: "", systemId: "" };
   const isPublic = (keywordMatch[1] ?? "").toLowerCase() === "public";
   rest = rest.slice(keywordMatch[0].length);

@@ -415,7 +415,7 @@ fn foreign_scope_of(name: &[u8]) -> Option<ForeignScope> {
 struct ForeignFrame {
     scope: ForeignScope,
     other_name: Option<ForeignTagName>,
-    html_open: IntegrationHtml,
+    html_open: Option<Box<IntegrationHtml>>,
     foreign_templates: usize,
 }
 
@@ -470,16 +470,21 @@ impl ScanState {
 
     #[inline]
     fn open_html_template(&mut self) {
-        let html_open_len = self
-            .foreign_stack
-            .last()
-            .map_or(0, |frame| frame.html_open.len());
+        let html_open_len = self.foreign_stack.last().map_or(0, |frame| {
+            frame
+                .html_open
+                .as_ref()
+                .map_or(0, |html_open| html_open.len())
+        });
         self.html_templates.push(HtmlTemplateContext {
             foreign_len: self.foreign_stack.len(),
             html_open_len,
         });
         if let Some(frame) = self.foreign_stack.last_mut() {
-            frame.html_open.push_template_barrier();
+            frame
+                .html_open
+                .get_or_insert_with(|| Box::new(IntegrationHtml::new()))
+                .push_template_barrier();
         }
     }
 
@@ -490,12 +495,16 @@ impl ScanState {
         };
         while self.foreign_stack.len() > context.foreign_len {
             if let Some(frame) = self.foreign_stack.last_mut() {
-                frame.html_open.clear();
+                if let Some(html_open) = frame.html_open.as_mut() {
+                    html_open.clear();
+                }
             }
             self.pop_foreign_frame();
         }
         if let Some(frame) = self.foreign_stack.last_mut() {
-            frame.html_open.truncate(context.html_open_len);
+            if let Some(html_open) = frame.html_open.as_mut() {
+                html_open.truncate(context.html_open_len);
+            }
         }
     }
 
@@ -569,9 +578,12 @@ impl ScanState {
 
     #[inline]
     fn in_integration_html(&self) -> bool {
-        self.foreign_stack
-            .last()
-            .is_some_and(|frame| !frame.html_open.is_empty())
+        self.foreign_stack.last().is_some_and(|frame| {
+            frame
+                .html_open
+                .as_ref()
+                .is_some_and(|html_open| !html_open.is_empty())
+        })
     }
 
     #[inline]
@@ -582,7 +594,11 @@ impl ScanState {
     #[inline]
     fn in_mathml_text_integration_direct(&self) -> bool {
         self.foreign_stack.last().is_some_and(|frame| {
-            frame.html_open.is_empty() && frame.scope.is_mathml_text_integration()
+            frame
+                .html_open
+                .as_ref()
+                .is_none_or(|html_open| html_open.is_empty())
+                && frame.scope.is_mathml_text_integration()
         })
     }
 
@@ -622,7 +638,7 @@ impl ScanState {
         self.foreign_stack.push(ForeignFrame {
             scope,
             other_name,
-            html_open: IntegrationHtml::new(),
+            html_open: None,
             foreign_templates: 0,
         });
         if scope == ForeignScope::Svg {
@@ -635,7 +651,10 @@ impl ScanState {
         let Some(frame) = self.foreign_stack.pop() else {
             return;
         };
-        debug_assert!(frame.html_open.is_empty());
+        debug_assert!(frame
+            .html_open
+            .as_ref()
+            .is_none_or(|html_open| html_open.is_empty()));
         if let Some(name) = &frame.other_name {
             let remove = match self.other_counts.get_mut(name) {
                 Some(count) => {
@@ -716,7 +735,12 @@ impl ScanState {
             .iter()
             .enumerate()
             .rev()
-            .take_while(|(_, frame)| frame.html_open.is_empty())
+            .take_while(|(_, frame)| {
+                frame
+                    .html_open
+                    .as_ref()
+                    .is_none_or(|html_open| html_open.is_empty())
+            })
             .find(|(_, frame)| frame.tag_name().eq_ignore_ascii_case(name))
             .map(|(i, _)| i);
         let Some(idx) = idx else {
@@ -818,7 +842,9 @@ impl ScanState {
             }
             let html_rules = !self.is_xhtml;
             if let Some(top) = self.foreign_stack.last_mut() {
-                top.html_open.close_end(name, html_rules);
+                if let Some(html_open) = top.html_open.as_mut() {
+                    html_open.close_end(name, html_rules);
+                }
             }
             return;
         }
@@ -1257,7 +1283,9 @@ impl TokenSink for ScanSink {
                 {
                     let html_rules = !s.is_xhtml;
                     if let Some(top) = s.foreign_stack.last_mut() {
-                        top.html_open.push_start(name.as_bytes(), html_rules);
+                        top.html_open
+                            .get_or_insert_with(|| Box::new(IntegrationHtml::new()))
+                            .push_start(name.as_bytes(), html_rules);
                     }
                 }
                 match name {
