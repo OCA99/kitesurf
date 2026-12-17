@@ -72,6 +72,17 @@ impl KitesurfNetProvider {
             .map(|mut urls| std::mem::take(&mut *urls))
             .unwrap_or_default()
     }
+
+    fn record_sync_data_delivery(&self, url: String, kind: &str) {
+        if kind != "Image" {
+            self.sync_layout_resource_delivered
+                .store(true, Ordering::Relaxed);
+            return;
+        }
+        if let Ok(mut urls) = self.sync_image_urls.lock() {
+            urls.push(url);
+        }
+    }
 }
 
 impl NetProvider for KitesurfNetProvider {
@@ -88,14 +99,7 @@ impl NetProvider for KitesurfNetProvider {
                 kind == "Stylesheet" && cfg!(target_arch = "wasm32");
             if !defer_stylesheet_to_pagescript {
                 if deliver_decoded_data_url(&url, kind, handler) {
-                    if kind == "Image" {
-                        if let Ok(mut urls) = self.sync_image_urls.lock() {
-                            urls.push(url);
-                        }
-                    } else {
-                        self.sync_layout_resource_delivered
-                            .store(true, Ordering::Relaxed);
-                    }
+                    self.record_sync_data_delivery(url, kind);
                 }
                 return;
             }
