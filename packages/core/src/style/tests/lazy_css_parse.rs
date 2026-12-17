@@ -19,6 +19,24 @@ fn computed(html: &str, selector: &str, prop: &str) -> Option<String> {
     dom.computed_style_value(node, prop)
 }
 
+fn inline_style_pending(dom: &DomHandle, node: u32) -> bool {
+    let internal = dom.resolve_node_id(node).expect("live node");
+    let doc = dom.doc_for_test().borrow();
+    doc.get_node(internal)
+        .expect("node exists")
+        .flags
+        .contains(blitz_dom::node::NodeFlags::INLINE_STYLE_PENDING)
+}
+
+fn inline_style_parsed(dom: &DomHandle, node: u32) -> bool {
+    let internal = dom.resolve_node_id(node).expect("live node");
+    let doc = dom.doc_for_test().borrow();
+    doc.get_node(internal)
+        .expect("node exists")
+        .element_data()
+        .is_some_and(|element| element.style_attribute().is_some())
+}
+
 #[test]
 fn lazy_style_rules_defer_unmatched_and_materialize_on_match_or_cssom() {
     let pad = " ".repeat(260);
@@ -172,7 +190,7 @@ fn lazy_style_rules_defer_unmatched_and_materialize_on_match_or_cssom() {
 fn lazy_parse_preserves_source_locations_source_map_url_and_unicode() {
     let pad = "a".repeat(260);
     let css = format!(
-        ".first {{ /* {pad}\r\n😀 */ color: rgb(1, 2, 3); content: \"😀\"; }}\n\
+        ".first {{ /* {pad}\r\n😀 */ color: rgb(1, 2, 3); content: \"😀\"; }} .same_line {{ color: rgb(2, 3, 4); }}\n\
         .second {{ /*# sourceMappingURL=app.css.map */ color: rgb(4, 5, 6); }}\n\
         .third {{ color: rgb(7, 8, 9); }}"
     );
@@ -203,8 +221,14 @@ fn lazy_parse_preserves_source_locations_source_map_url_and_unicode() {
         })
         .collect();
     assert_eq!(locs[0].line, 0);
-    assert_eq!(locs[1].line, 2);
-    assert_eq!(locs[2].line, 3);
+    assert_eq!(locs[0].column, 1);
+    assert_eq!(locs[1].line, 1);
+    // `.same_line` follows two emoji on line 1; the column counts UTF-16 code units.
+    assert_eq!(locs[1].column, 45);
+    assert_eq!(locs[2].line, 2);
+    assert_eq!(locs[2].column, 1);
+    assert_eq!(locs[3].line, 3);
+    assert_eq!(locs[3].column, 1);
 
     // Unbalanced parens, CSS escapes, and `#url({})` inside flat-looking rules fall back cleanly.
     let edge_html = format!(
@@ -266,6 +290,221 @@ fn lazy_parse_preserves_source_locations_source_map_url_and_unicode() {
         nul_rules.0.len(),
         1,
         "NUL-prefixed url( must not close rule early and expose `b`"
+    );
+}
+
+#[test]
+fn lazy_parse_falls_back_on_ambiguous_url_token_boundary() {
+    let css = format!(
+        "{}a{{--x:<!--url(/*)}} #target{{opacity:.5}} b{{--y:url(*/)}}",
+        " ".repeat(256)
+    );
+    let html = format!("<!DOCTYPE html><style>{css}</style><div id=\"target\"></div>");
+    assert_eq!(
+        computed(&html, "#target", "opacity").as_deref(),
+        Some("0.5")
+    );
+}
+
+#[test]
+fn deferred_inline_style_resolves_on_style_and_layout_resolve() {
+    let html =
+        r#"<!DOCTYPE html><body><div id="d" style="opacity: 0.5; color: rgb(1, 2, 3);"></div>"#;
+    let dom = DomHandle::new(html, "https://example.com/");
+    let d = query_selector_id(&dom, "#d");
+    assert!(inline_style_pending(&dom, d));
+    assert!(!inline_style_parsed(&dom, d));
+
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    assert!(!inline_style_pending(&dom, d));
+    assert!(inline_style_parsed(&dom, d));
+    assert_eq!(
+        dom.computed_style_value(d, "opacity").as_deref(),
+        Some("0.5")
+    );
+    assert_eq!(
+        dom.computed_style_value(d, "color").as_deref(),
+        Some("rgb(1, 2, 3)")
+    );
+
+    let dom = DomHandle::new(html, "https://example.com/");
+    let d = query_selector_id(&dom, "#d");
+    assert!(inline_style_pending(&dom, d));
+    dom.flush_styles();
+    assert!(!inline_style_pending(&dom, d));
+    assert!(inline_style_parsed(&dom, d));
+    assert_eq!(
+        dom.computed_style_value(d, "opacity").as_deref(),
+        Some("0.5")
+    );
+}
+
+#[test]
+fn inline_style_attribute_writes_before_first_resolve_flush_pending() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><body>
+           <div id="set" style="opacity: .5"></div>
+           <div id="remove" style="opacity: .5"></div>
+        </body>"#,
+        "https://example.com/",
+    );
+    let set = query_selector_id(&dom, "#set");
+    let remove = query_selector_id(&dom, "#remove");
+    assert!(inline_style_pending(&dom, set));
+    assert!(inline_style_pending(&dom, remove));
+
+    assert!(dom.set_attribute(set, "style", "opacity: .25"));
+    assert!(!inline_style_pending(&dom, set));
+    assert!(inline_style_parsed(&dom, set));
+    assert!(dom.remove_attribute(remove, "style"));
+    assert!(!inline_style_pending(&dom, remove));
+    assert!(!inline_style_parsed(&dom, remove));
+
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    assert_eq!(
+        dom.computed_style_value(set, "opacity").as_deref(),
+        Some("0.25")
+    );
+    assert_eq!(
+        dom.computed_style_value(remove, "opacity").as_deref(),
+        Some("1")
+    );
+}
+
+#[test]
+fn pending_inline_style_survives_clone_and_detach_reinsertion() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><body><div id="src" style="opacity: .5"></div>"#,
+        "https://example.com/",
+    );
+    let body = query_selector_id(&dom, "body");
+    let src = query_selector_id(&dom, "#src");
+    assert!(inline_style_pending(&dom, src));
+
+    // A deep clone is detached and keeps the deferred style until it is inserted.
+    let clone = dom.deep_clone_node(src);
+    assert!(inline_style_pending(&dom, clone));
+    assert!(dom.append_child_node(body, clone));
+
+    // Detaching a pending node flushes it; reinserting keeps the parsed style.
+    assert!(dom.remove_node(src));
+    assert!(!inline_style_pending(&dom, src));
+    assert!(dom.append_child_node(body, src));
+
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    assert_eq!(
+        dom.computed_style_value(clone, "opacity").as_deref(),
+        Some("0.5")
+    );
+    assert_eq!(
+        dom.computed_style_value(src, "opacity").as_deref(),
+        Some("0.5")
+    );
+}
+
+#[test]
+fn pending_inline_style_in_detached_subtree_flushes_when_inserted() {
+    let source = DomHandle::new(
+        r#"<!DOCTYPE html><body><div id="src" style="opacity: .5"></div>"#,
+        "https://example.com/",
+    );
+    let src = query_selector_id(&source, "#src");
+    let dom = DomHandle::new("<!DOCTYPE html><body></body>", "https://example.com/");
+    let imported = dom.import_subtree(&source, src);
+    assert_eq!(imported.len(), 1);
+    let child = imported[0];
+    assert!(inline_style_pending(&dom, child));
+
+    let body = query_selector_id(&dom, "body");
+    assert!(dom.append_child_node(body, child));
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    assert_eq!(
+        dom.computed_style_value(child, "opacity").as_deref(),
+        Some("0.5")
+    );
+}
+
+#[test]
+fn inline_style_url_image_set_backslash_and_base_href_parse_eagerly() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><head><base href="https://first.example/dir/"></head><body>
+           <div id="url" style="background-image: url(p.png)"></div>
+           <div id="set" style="background-image: image-set(url(p.png) 1x)"></div>
+           <div id="esc" style="color: \72 ed"></div>
+           <div id="deferred" style="opacity: .5"></div>
+        </body>"#,
+        "https://example.com/",
+    );
+    let url = query_selector_id(&dom, "#url");
+    let set = query_selector_id(&dom, "#set");
+    let esc = query_selector_id(&dom, "#esc");
+    let deferred = query_selector_id(&dom, "#deferred");
+    assert!(inline_style_parsed(&dom, url));
+    assert!(inline_style_parsed(&dom, set));
+    assert!(inline_style_parsed(&dom, esc));
+    assert!(inline_style_pending(&dom, deferred));
+
+    let base = query_selector_id(&dom, "base");
+    assert!(dom.set_attribute(base, "href", "https://second.example/other/"));
+    assert!(inline_style_pending(&dom, deferred));
+
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let url_value = dom.computed_style_value(url, "background-image").unwrap();
+    assert!(
+        url_value.contains("https://first.example/dir/p.png"),
+        "{url_value}"
+    );
+    assert!(!url_value.contains("second.example"), "{url_value}");
+    let set_value = dom.computed_style_value(set, "background-image").unwrap();
+    assert!(
+        set_value.contains("https://first.example/dir/p.png"),
+        "{set_value}"
+    );
+    assert!(!set_value.contains("second.example"), "{set_value}");
+    assert_eq!(
+        dom.computed_style_value(esc, "color").as_deref(),
+        Some("rgb(255, 0, 0)")
+    );
+    assert_eq!(
+        dom.computed_style_value(deferred, "opacity").as_deref(),
+        Some("0.5")
+    );
+}
+
+#[test]
+fn removing_xml_namespaced_style_attribute_keeps_deferred_html_style() {
+    let source = DomHandle::new(
+        r#"<!DOCTYPE html><body><div id="src" style="opacity:.5"></div>"#,
+        "https://example.com/",
+    );
+    let src = query_selector_id(&source, "#src");
+    let dom = DomHandle::new("<!DOCTYPE html><body></body>", "https://example.com/");
+    let imported = dom.import_subtree(&source, src);
+    assert_eq!(imported.len(), 1);
+    let div = imported[0];
+    assert!(inline_style_pending(&dom, div));
+
+    assert!(dom.set_attribute_ns(
+        div,
+        "http://www.w3.org/XML/1998/namespace",
+        "xml:style",
+        "opacity:.2"
+    ));
+    assert!(dom.remove_attribute(div, "xml:style"));
+    assert!(inline_style_pending(&dom, div));
+
+    let body = query_selector_id(&dom, "body");
+    assert!(dom.append_child_node(body, div));
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    assert_eq!(
+        dom.computed_style_value(div, "opacity").as_deref(),
+        Some("0.5")
     );
 }
 
