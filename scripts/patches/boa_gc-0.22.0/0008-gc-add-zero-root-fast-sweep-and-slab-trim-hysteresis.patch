@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 16:50:29 +0000
+Subject: [PATCH] gc: add zero-root fast sweep and slab trim hysteresis
+
+Skip unnecessary tracing when there are no roots and avoid repeatedly trimming reusable slabs.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/internals/slab.rs | 33 ++++++++++++++++++++-------
+ src/lib.rs            |  6 +++++
+ src/test/hot_path.rs  | 23 +++++++++++++++++++
+ src/test/slab.rs      | 52 ++++++++++++++++++++++++++++++++++++++-----
+ 4 files changed, 101 insertions(+), 13 deletions(-)
+
+diff --git a/src/internals/slab.rs b/src/internals/slab.rs
+index 39f4e8d..c9cd794 100644
+--- a/src/internals/slab.rs
++++ b/src/internals/slab.rs
+@@ -12,6 +12,9 @@ const SLAB_ALIGN: usize = 8;
+ const SLAB_CLASSES: [usize; 5] = [32, 64, 96, 128, 192];
+ pub(crate) const NO_SLAB: u8 = u8::MAX;
+ const SLOTS_PER_CHUNK: usize = 256;
++const MIN_TRIM_CHUNKS: usize = 8;
++const WARM_EMPTY_CHUNKS: usize = 4;
++const MAX_FREE_BYTES_PER_CLASS: usize = 1024 * 1024;
+
+ /// Returns the slab class index for a `GcBox<T>` of `size` bytes and `align`
+ /// alignment, or [`NO_SLAB`] when it stays on the general allocator.
+@@ -122,7 +125,11 @@ impl SlabClass {
+     }
+
+     fn trim_empty_chunks(&mut self) {
+-        if self.free_count < SLOTS_PER_CHUNK * 4 || self.chunks.len() <= 4 {
++        let total_slots = self.chunks.len().saturating_mul(SLOTS_PER_CHUNK);
++        if self.chunks.len() <= MIN_TRIM_CHUNKS
++            || (self.free_count < total_slots - total_slots / 4
++                && self.free_count < MAX_FREE_BYTES_PER_CLASS / self.slot_size)
++        {
+             return;
+         }
+         let chunk_bytes = self.slot_size * SLOTS_PER_CHUNK;
+@@ -158,18 +165,28 @@ impl SlabClass {
+             free_per_chunk[index] += tail;
+         }
+
+-        let all_empty = free_per_chunk.iter().all(|&free| free == SLOTS_PER_CHUNK);
+-        let keep_warm = if all_empty {
+-            active_index.unwrap_or(0)
+-        } else {
+-            usize::MAX
+-        };
++        // Keep the active empty chunk first so its bump cursor stays usable.
++        let keep_active = active_index.filter(|&index| free_per_chunk[index] == SLOTS_PER_CHUNK);
++        let mut warm = WARM_EMPTY_CHUNKS - usize::from(keep_active.is_some());
+         let keep: Vec<bool> = free_per_chunk
+             .iter()
+             .enumerate()
+-            .map(|(index, &free)| free < SLOTS_PER_CHUNK || index == keep_warm)
++            .map(|(index, &free)| {
++                if free < SLOTS_PER_CHUNK || Some(index) == keep_active {
++                    true
++                } else if warm > 0 {
++                    warm -= 1;
++                    true
++                } else {
++                    false
++                }
++            })
+             .collect();
+
++        if keep.iter().all(|&keep| keep) {
++            return;
++        }
++
+         let mut kept_free = 0usize;
+         let mut head = None;
+         let mut cache = usize::MAX;
+diff --git a/src/lib.rs b/src/lib.rs
+index d793ba2..1e351ee 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -783,6 +783,12 @@ impl Collector {
+                 tracer.push_marked(node);
+             }
+         }
++        if tracer.is_empty() && weaks.is_empty() {
++            // With no roots or ephemerons nothing can mark a strong node.
++            // Finalization and resurrection still run on this complete list.
++            strong_dead.extend_from_slice(strongs);
++            return;
++        }
+         if !tracer.is_empty() {
+             // SAFETY: all nodes must be valid as this phase cannot drop any node.
+             unsafe {
+diff --git a/src/test/hot_path.rs b/src/test/hot_path.rs
+index a7a9e34..c58589d 100644
+--- a/src/test/hot_path.rs
++++ b/src/test/hot_path.rs
+@@ -470,6 +470,29 @@ fn finalizer_that_does_not_resurrect_sweeps_the_subtree() {
+     });
+ }
+
++#[test]
++fn repeated_zero_threshold_collections_preserve_roots_and_clear_cycles() {
++    run_test(|| {
++        #[derive(crate::Trace, crate::Finalize)]
++        struct Link(crate::GcRefCell<Option<Gc<Link>>>);
++
++        for _ in 0..128 {
++            crate::BOA_GC.with(|gc| gc.borrow_mut().config.threshold = 0);
++            let root = Gc::new(Link(crate::GcRefCell::new(None)));
++            *root.0.borrow_mut() = Some(root.clone());
++            let weak = crate::WeakGc::new(&root);
++            force_collect();
++            assert!(weak.upgrade().is_some());
++            drop(root);
++            force_collect();
++            assert!(weak.upgrade().is_none());
++            drop(weak);
++            force_collect();
++            Harness::assert_empty_gc();
++        }
++    });
++}
++
+ struct Allocated;
+
+ impl Finalize for Allocated {}
+diff --git a/src/test/slab.rs b/src/test/slab.rs
+index d71d811..86cebcd 100644
+--- a/src/test/slab.rs
++++ b/src/test/slab.rs
+@@ -431,11 +431,10 @@ fn spike_and_trim_frees_empty_slab_chunks() {
+         force_collect();
+
+         let after = chunks_for::<SlabSlot<64>>();
+-        assert_eq!(after, 1, "empty slab chunks must be freed after the spike");
++        assert_eq!(after, 5, "keep four empty chunks alongside the survivor");
+         assert_eq!(survivor.value, 0xfeed);
+
+-        // The active chunk was dropped by the trim, so the bump cursor is
+-        // cleared and new allocations must allocate fresh chunks cleanly.
++        // Reuse the retained chunks without moving the survivor.
+         let more: Vec<Gc<SlabSlot<64>>> = (0..600_u64)
+             .map(|index| {
+                 Gc::new(SlabSlot::<64> {
+@@ -444,7 +443,7 @@ fn spike_and_trim_frees_empty_slab_chunks() {
+                 })
+             })
+             .collect();
+-        assert_eq!(chunks_for::<SlabSlot<64>>(), 3);
++        assert_eq!(chunks_for::<SlabSlot<64>>(), 5);
+         assert_eq!(survivor.value, 0xfeed);
+         assert!(
+             more.iter()
+@@ -455,6 +454,49 @@ fn spike_and_trim_frees_empty_slab_chunks() {
+         drop(more);
+         drop(survivor);
+         force_collect();
+-        assert_eq!(chunks_for::<SlabSlot<64>>(), 1);
++        assert_eq!(chunks_for::<SlabSlot<64>>(), 5);
++    });
++}
++
++#[test]
++fn medium_repeated_batches_keep_their_slab_chunks() {
++    run_test(|| {
++        for _ in 0..3 {
++            let batch: Vec<_> = (0..1600)
++                .map(|_| {
++                    Gc::new(SlabSlot::<64> {
++                        value: 1,
++                        pad: [0; 64],
++                    })
++                })
++                .collect();
++            assert_eq!(chunks_for::<SlabSlot<64>>(), 7);
++            drop(batch);
++            force_collect();
++            assert_eq!(chunks_for::<SlabSlot<64>>(), 7);
++        }
++    });
++}
++
++#[test]
++fn large_free_region_is_trimmed_below_the_density_trigger() {
++    run_test(|| {
++        let mut values: Vec<_> = (0..24_000)
++            .map(|index| {
++                Gc::new(SlabSlot::<64> {
++                    value: index,
++                    pad: [0; 64],
++                })
++            })
++            .collect();
++        let before = chunks_for::<SlabSlot<64>>();
++        drop(values.drain(..12_000));
++        force_collect();
++        let after = chunks_for::<SlabSlot<64>>();
++        assert!(after < before, "a large free region must not remain pinned");
++        assert_eq!(values[0].value, 12_000);
++        drop(values);
++        force_collect();
++        assert_eq!(chunks_for::<SlabSlot<64>>(), 4);
+     });
+ }
