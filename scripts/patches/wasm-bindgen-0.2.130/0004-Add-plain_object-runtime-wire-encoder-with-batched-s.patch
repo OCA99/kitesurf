@@ -1,0 +1,672 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Thu, 17 Dec 2026 07:02:14 +0000
+Subject: [PATCH] Add plain_object runtime wire encoder with batched string
+ slab
+
+Signed-off-by: Rui Figueira <rfigueira@cloudflare.com>
+---
+ src/describe.rs        |   8 +
+ src/rt/mod.rs          |   1 +
+ src/rt/plain_object.rs | 621 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 630 insertions(+)
+ create mode 100644 src/rt/plain_object.rs
+
+diff --git a/src/describe.rs b/src/describe.rs
+index ec9e4ff..f5a95f3 100644
+--- a/src/describe.rs
++++ b/src/describe.rs
+@@ -15,6 +15,14 @@ use cfg_if::cfg_if;
+
+ pub use wasm_bindgen_shared::tys::*;
+
++pub const PLAIN_OBJECT_DEF: u32 = 200;
++pub const PLAIN_OBJECT_REF: u32 = 201;
++pub const PLAIN_STRUCT_NULL_PROTO: u32 = 1 << 0;
++pub const PLAIN_STRUCT_SKIP_TYPESCRIPT: u32 = 1 << 1;
++pub const PLAIN_FIELD_SKIP_IF_UNDEFINED: u32 = 1 << 0;
++pub const PLAIN_FIELD_IN_MASK: u32 = 1 << 1;
++pub const PLAIN_FIELD_SLICE_AS_ARRAY: u32 = 1 << 2;
++
+ #[inline(always)] // see the wasm-interpreter module
+ #[cfg_attr(wasm_bindgen_unstable_test_coverage, coverage(off))]
+ pub fn inform(a: u32) {
+diff --git a/src/rt/mod.rs b/src/rt/mod.rs
+index 8b06eaf..aeeb8bd 100644
+--- a/src/rt/mod.rs
++++ b/src/rt/mod.rs
+@@ -28,6 +28,7 @@ pub extern crate core;
+ pub extern crate std;
+
+ pub mod marker;
++pub mod plain_object;
+
+ pub use wasm_bindgen_macro::BindgenedStruct;
+
+diff --git a/src/rt/plain_object.rs b/src/rt/plain_object.rs
+new file mode 100644
+index 0000000..d13dec3
+--- /dev/null
++++ b/src/rt/plain_object.rs
+@@ -0,0 +1,621 @@
++use crate::convert::WasmSlice;
++use alloc::borrow::Cow;
++use alloc::boxed::Box;
++use alloc::string::String;
++use alloc::vec::Vec;
++#[cfg(target_family = "wasm")]
++use core::cell::RefCell;
++
++#[cfg(target_family = "wasm")]
++use super::ThreadLocalWrapper;
++
++/// Maximum retained buffer capacity per scratch buffer (`data` and `strs`).
++/// Payloads exceeding this threshold are packed into a `Box<[u8]>` freed via
++/// `__wbindgen_free` in the JS `finally` block.
++#[cfg(target_family = "wasm")]
++const MAX_RETAINED_PLAIN_BUF: usize = 64 * 1024;
++
++/// Size in bytes of the string-slab header `(str_ptr, str_byte_len)` at the
++/// start of every encoded plain-object buffer.
++#[cfg(target_arch = "wasm64")]
++const HEADER_BYTES: usize = 16;
++#[cfg(not(target_arch = "wasm64"))]
++const HEADER_BYTES: usize = 8;
++
++#[cfg(target_family = "wasm")]
++struct PlainScratch {
++    data: Vec<u8>,
++    strs: Vec<u8>,
++}
++
++#[cfg(target_family = "wasm")]
++#[cfg_attr(target_feature = "atomics", thread_local)]
++static PLAIN_SCRATCH: ThreadLocalWrapper<RefCell<PlainScratch>> =
++    ThreadLocalWrapper(RefCell::new(PlainScratch {
++        data: Vec::new(),
++        strs: Vec::new(),
++    }));
++
++/// Trait implemented by all types that can be encoded into a `PlainEncoder`
++/// byte stream for a `#[wasm_bindgen(plain_object)]` struct.
++pub trait PlainEncode {
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>);
++}
++
++/// Marker trait implemented by structs annotated with `#[wasm_bindgen(plain_object)]`.
++pub trait PlainObject: PlainEncode {}
++
++/// Compact little-endian wire encoder for `#[wasm_bindgen(plain_object)]` values.
++///
++/// Struct fields write into `data`, while all strings are concatenated into a
++/// contiguous UTF-8 slab `strs` so JS decodes every string in one batched
++/// `TextDecoder.decode` (or `decodeShortAscii`) call and slices substrings out.
++/// Because all bytes are copied into the scratch/owned buffer before returning,
++/// the Rust value is dropped immediately without a separate owner allocation or
++/// cleanup crossing on payloads up to 64 KiB.
++pub struct PlainEncoder<'a> {
++    data: &'a mut Vec<u8>,
++    strs: &'a mut Vec<u8>,
++}
++
++impl<'a> PlainEncoder<'a> {
++    #[inline]
++    pub fn new(data: &'a mut Vec<u8>, strs: &'a mut Vec<u8>) -> Self {
++        Self { data, strs }
++    }
++
++    #[inline]
++    pub fn push_bool(&mut self, v: bool) {
++        self.data.push(u8::from(v));
++    }
++
++    #[inline]
++    pub fn push_u8(&mut self, v: u8) {
++        self.data.push(v);
++    }
++
++    #[inline]
++    pub fn push_i8(&mut self, v: i8) {
++        self.data.push(v as u8);
++    }
++
++    #[inline]
++    pub fn push_u16(&mut self, v: u16) {
++        self.data.extend_from_slice(&v.to_le_bytes());
++    }
++
++    #[inline]
++    pub fn push_i16(&mut self, v: i16) {
++        self.data.extend_from_slice(&v.to_le_bytes());
++    }
++
++    #[inline]
++    pub fn push_u32(&mut self, v: u32) {
++        self.data.extend_from_slice(&v.to_le_bytes());
++    }
++
++    #[inline]
++    pub fn push_i32(&mut self, v: i32) {
++        self.data.extend_from_slice(&v.to_le_bytes());
++    }
++
++    #[inline]
++    pub fn push_u64(&mut self, v: u64) {
++        self.data.extend_from_slice(&v.to_le_bytes());
++    }
++
++    #[inline]
++    pub fn push_i64(&mut self, v: i64) {
++        self.data.extend_from_slice(&v.to_le_bytes());
++    }
++
++    #[inline]
++    pub fn push_f32(&mut self, v: f32) {
++        self.data.extend_from_slice(&v.to_le_bytes());
++    }
++
++    #[inline]
++    pub fn push_f64(&mut self, v: f64) {
++        self.data.extend_from_slice(&v.to_le_bytes());
++    }
++
++    #[inline]
++    pub fn push_word(&mut self, v: usize) {
++        #[cfg(target_arch = "wasm64")]
++        {
++            self.push_f64(v as f64);
++        }
++        #[cfg(not(target_arch = "wasm64"))]
++        {
++            self.push_u32(v as u32);
++        }
++    }
++
++    /// Encodes a length as 1 byte for `0..255`, or `0xFF` followed by a
++    /// little-endian `u32` for `>= 255`.
++    #[inline]
++    pub fn push_len(&mut self, len: usize) {
++        if len < 255 {
++            self.data.push(len as u8);
++        } else {
++            self.data.push(255);
++            self.push_u32(len as u32);
++        }
++    }
++
++    /// Appends `s` to the contiguous UTF-8 string slab and records its UTF-16
++    /// code-unit length in `data`.
++    #[inline]
++    pub fn push_str(&mut self, s: &str) {
++        if s.is_empty() {
++            self.data.push(0);
++            return;
++        }
++        self.strs.extend_from_slice(s.as_bytes());
++        let utf16_len = if s.is_ascii() {
++            s.len()
++        } else {
++            s.encode_utf16().count()
++        };
++        self.push_len(utf16_len);
++    }
++
++    #[inline]
++    fn push_raw_slice<T: PlainFixedPrimitive>(&mut self, s: &[T]) {
++        self.push_len(s.len());
++        if !s.is_empty() {
++            #[cfg(target_endian = "little")]
++            {
++                // SAFETY: `PlainFixedPrimitive` is only implemented for fixed-width
++                // numeric primitives with no padding bytes; `u8` has alignment 1 and
++                // `size_of_val(s)` equals the initialized byte length of `s`.
++                let bytes = unsafe {
++                    core::slice::from_raw_parts(
++                        s.as_ptr() as *const u8,
++                        core::mem::size_of_val(s),
++                    )
++                };
++                self.data.extend_from_slice(bytes);
++            }
++            #[cfg(not(target_endian = "little"))]
++            {
++                for item in s {
++                    item.plain_encode(self);
++                }
++            }
++        }
++    }
++}
++
++trait PlainFixedPrimitive: PlainEncode + Copy {}
++impl PlainFixedPrimitive for u8 {}
++impl PlainFixedPrimitive for i8 {}
++impl PlainFixedPrimitive for u16 {}
++impl PlainFixedPrimitive for i16 {}
++impl PlainFixedPrimitive for u32 {}
++impl PlainFixedPrimitive for i32 {}
++impl PlainFixedPrimitive for u64 {}
++impl PlainFixedPrimitive for i64 {}
++impl PlainFixedPrimitive for f32 {}
++impl PlainFixedPrimitive for f64 {}
++
++impl PlainEncode for bool {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_bool(*self);
++    }
++}
++
++impl PlainEncode for u8 {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_u8(*self);
++    }
++}
++
++impl PlainEncode for i8 {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_i8(*self);
++    }
++}
++
++impl PlainEncode for u16 {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_u16(*self);
++    }
++}
++
++impl PlainEncode for i16 {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_i16(*self);
++    }
++}
++
++impl PlainEncode for u32 {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_u32(*self);
++    }
++}
++
++impl PlainEncode for i32 {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_i32(*self);
++    }
++}
++
++impl PlainEncode for u64 {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_u64(*self);
++    }
++}
++
++impl PlainEncode for i64 {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_i64(*self);
++    }
++}
++
++impl PlainEncode for usize {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_word(*self);
++    }
++}
++
++impl PlainEncode for isize {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        #[cfg(target_arch = "wasm64")]
++        {
++            enc.push_f64(*self as f64);
++        }
++        #[cfg(not(target_arch = "wasm64"))]
++        {
++            enc.push_i32(*self as i32);
++        }
++    }
++}
++
++impl PlainEncode for f32 {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_f32(*self);
++    }
++}
++
++impl PlainEncode for f64 {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_f64(*self);
++    }
++}
++
++impl PlainEncode for char {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_u32(*self as u32);
++    }
++}
++
++impl PlainEncode for str {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_str(self);
++    }
++}
++
++impl PlainEncode for &str {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_str(self);
++    }
++}
++
++impl PlainEncode for String {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_str(self.as_str());
++    }
++}
++
++impl PlainEncode for Box<str> {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_str(self);
++    }
++}
++
++impl PlainEncode for Cow<'_, str> {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_str(self);
++    }
++}
++
++macro_rules! impl_plain_encode_num_vec {
++    ($($t:ty)*) => ($(
++        impl PlainEncode for Vec<$t> {
++            #[inline]
++            fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++                enc.push_raw_slice(self.as_slice());
++            }
++        }
++
++        impl PlainEncode for Box<[$t]> {
++            #[inline]
++            fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++                enc.push_raw_slice(self);
++            }
++        }
++
++        impl PlainEncode for &[$t] {
++            #[inline]
++            fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++                enc.push_raw_slice(self);
++            }
++        }
++    )*)
++}
++
++impl_plain_encode_num_vec! {
++    u8 i8 u16 i16 u32 i32 u64 i64 f32 f64
++}
++
++macro_rules! impl_plain_encode_word_vec {
++    ($($t:ty)*) => ($(
++        impl PlainEncode for Vec<$t> {
++            #[inline]
++            fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++                enc.push_len(self.len());
++                for item in self {
++                    item.plain_encode(enc);
++                }
++            }
++        }
++
++        impl PlainEncode for Box<[$t]> {
++            #[inline]
++            fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++                enc.push_len(self.len());
++                for item in self.iter() {
++                    item.plain_encode(enc);
++                }
++            }
++        }
++
++        impl PlainEncode for &[$t] {
++            #[inline]
++            fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++                enc.push_len(self.len());
++                for item in *self {
++                    item.plain_encode(enc);
++                }
++            }
++        }
++    )*)
++}
++
++impl_plain_encode_word_vec! {
++    usize isize
++}
++
++impl PlainEncode for Vec<String> {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_len(self.len());
++        for s in self {
++            enc.push_str(s.as_str());
++        }
++    }
++}
++
++impl PlainEncode for Box<[String]> {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_len(self.len());
++        for s in self.iter() {
++            enc.push_str(s.as_str());
++        }
++    }
++}
++
++impl PlainEncode for Vec<bool> {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_len(self.len());
++        for &b in self {
++            enc.push_bool(b);
++        }
++    }
++}
++
++impl PlainEncode for Box<[bool]> {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_len(self.len());
++        for &b in self.iter() {
++            enc.push_bool(b);
++        }
++    }
++}
++
++impl PlainEncode for Vec<char> {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_len(self.len());
++        for &c in self {
++            enc.push_u32(c as u32);
++        }
++    }
++}
++
++impl PlainEncode for Box<[char]> {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_len(self.len());
++        for &c in self.iter() {
++            enc.push_u32(c as u32);
++        }
++    }
++}
++
++impl<T: PlainObject> PlainEncode for Vec<T> {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_len(self.len());
++        for item in self {
++            item.plain_encode(enc);
++        }
++    }
++}
++
++impl<T: PlainObject> PlainEncode for Box<[T]> {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        enc.push_len(self.len());
++        for item in self.iter() {
++            item.plain_encode(enc);
++        }
++    }
++}
++
++impl<T: PlainEncode> PlainEncode for Option<T> {
++    #[inline]
++    fn plain_encode(&self, enc: &mut PlainEncoder<'_>) {
++        match self {
++            Some(v) => {
++                enc.push_u8(1);
++                v.plain_encode(enc);
++            }
++            None => enc.push_u8(0),
++        }
++    }
++}
++
++#[inline]
++fn write_header(buf: &mut [u8], str_ptr: usize, str_len: usize) {
++    #[cfg(target_arch = "wasm64")]
++    {
++        buf[0..8].copy_from_slice(&(str_ptr as f64).to_le_bytes());
++        buf[8..16].copy_from_slice(&(str_len as f64).to_le_bytes());
++    }
++    #[cfg(not(target_arch = "wasm64"))]
++    {
++        buf[0..4].copy_from_slice(&(str_ptr as u32).to_le_bytes());
++        buf[4..8].copy_from_slice(&(str_len as u32).to_le_bytes());
++    }
++}
++
++fn finish_owned(mut data: Vec<u8>, strs: Vec<u8>) -> WasmSlice {
++    let str_len = strs.len();
++    let str_off = data.len();
++    if str_len != 0 {
++        data.extend_from_slice(&strs);
++    }
++    let mut owned = data.into_boxed_slice();
++    let base_ptr = owned.as_ptr() as usize;
++    let str_ptr = if str_len == 0 { 0 } else { base_ptr + str_off };
++    write_header(&mut owned, str_ptr, str_len);
++    let len = owned.len();
++    let ptr = Box::into_raw(owned) as *mut u8 as usize;
++    WasmSlice::from_usize(ptr, len)
++}
++
++#[inline]
++fn encode_root(f: impl FnOnce(&mut PlainEncoder<'_>)) -> WasmSlice {
++    #[cfg(target_family = "wasm")]
++    {
++        let mut scratch = PLAIN_SCRATCH.0.borrow_mut();
++        let PlainScratch { data, strs } = &mut *scratch;
++        data.clear();
++        strs.clear();
++        data.resize(HEADER_BYTES, 0);
++        let mut enc = PlainEncoder::new(data, strs);
++        f(&mut enc);
++        let result = if data.len() <= MAX_RETAINED_PLAIN_BUF
++            && strs.len() <= MAX_RETAINED_PLAIN_BUF
++            && data.capacity() <= MAX_RETAINED_PLAIN_BUF
++            && strs.capacity() <= MAX_RETAINED_PLAIN_BUF
++        {
++            let str_len = strs.len();
++            let str_ptr = if str_len == 0 {
++                0
++            } else {
++                strs.as_ptr() as usize
++            };
++            write_header(data, str_ptr, str_len);
++            let ptr = data.as_ptr() as usize;
++            // `data` always holds at least `HEADER_BYTES` (>= 8) so `ptr` is a real heap
++            // allocation (never 0 or the empty-vec sentinel 1). Both buffers stay valid until
++            // the next `encode_root` call clears them on entry.
++            WasmSlice::from_usize(ptr, 0)
++        } else {
++            let owned_data = core::mem::take(data);
++            let owned_strs = core::mem::take(strs);
++            finish_owned(owned_data, owned_strs)
++        };
++        drop(scratch);
++        result
++    }
++    #[cfg(not(target_family = "wasm"))]
++    {
++        let mut data = alloc::vec![0u8; HEADER_BYTES];
++        let mut strs = Vec::new();
++        let mut enc = PlainEncoder::new(&mut data, &mut strs);
++        f(&mut enc);
++        finish_owned(data, strs)
++    }
++}
++
++#[inline]
++pub fn encode_into_abi<T: PlainObject>(value: T) -> WasmSlice {
++    encode_root(|enc| value.plain_encode(enc))
++}
++
++#[inline]
++pub fn encode_ref_into_abi<T: PlainObject>(value: &T) -> WasmSlice {
++    encode_root(|enc| value.plain_encode(enc))
++}
++
++#[inline]
++pub fn encode_vec_into_abi<T: PlainObject>(vector: Box<[T]>) -> WasmSlice {
++    if vector.is_empty() {
++        return WasmSlice::from_usize(1, 0);
++    }
++    encode_root(|enc| {
++        enc.push_len(vector.len());
++        for item in vector.iter() {
++            item.plain_encode(enc);
++        }
++    })
++}
++
++#[inline]
++pub fn encode_slice_into_abi<T: PlainObject>(slice: &[T]) -> WasmSlice {
++    if slice.is_empty() {
++        return WasmSlice::from_usize(1, 0);
++    }
++    encode_root(|enc| {
++        enc.push_len(slice.len());
++        for item in slice {
++            item.plain_encode(enc);
++        }
++    })
++}
++
++#[inline]
++pub fn none_abi() -> WasmSlice {
++    WasmSlice::from_usize(0, 0)
++}
++
++#[inline]
++pub fn null_abi() -> WasmSlice {
++    WasmSlice::from_usize(0, super::JSIDX_NULL as usize)
++}
