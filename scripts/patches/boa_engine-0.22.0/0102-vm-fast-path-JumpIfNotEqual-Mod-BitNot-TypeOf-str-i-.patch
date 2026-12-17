@@ -1,0 +1,865 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 21:45:18 +0000
+Subject: [PATCH] vm: fast-path JumpIfNotEqual, Mod, BitNot, TypeOf, str[i],
+ obj[str] and jump fusion
+
+---
+ src/builtins/string/mod.rs |   2 +-
+ src/vm/mod.rs              | 399 +++++++++++++++++++++++++++++++------
+ src/vm/tests.rs            | 326 ++++++++++++++++++++++++++++++
+ 3 files changed, 665 insertions(+), 62 deletions(-)
+
+diff --git a/src/builtins/string/mod.rs b/src/builtins/string/mod.rs
+index 737fec8..c400031 100644
+--- a/src/builtins/string/mod.rs
++++ b/src/builtins/string/mod.rs
+@@ -2925,7 +2925,7 @@ fn repeat_string(string: &JsString, n: i64, context: &mut Context) -> JsResult<J
+ }
+
+ /// Kitesurf: builds a one-code-unit string without allocating a slice wrapper.
+-fn code_unit_to_js_string(unit: u16) -> JsString {
++pub(crate) fn code_unit_to_js_string(unit: u16) -> JsString {
+     if unit < 128 {
+         return JsString::from_static(&ASCII_SINGLE_CHARS[unit as usize]);
+     }
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index d900bfb..4b41411 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -1493,6 +1493,19 @@ fn int_binary(opcode: Opcode, lhs: i32, rhs: i32) -> Option<JsValue> {
+             quotient if rhs.checked_mul(quotient) == Some(lhs) => JsValue::from(quotient),
+             _ => return None,
+         },
++        // The result takes the sign of the dividend, so an exact negative multiple is `-0`.
++        Opcode::Mod => {
++            if rhs == 0 {
++                JsValue::nan()
++            } else {
++                match lhs.checked_rem(rhs) {
++                    Some(rem) if rem == 0 && lhs < 0 => JsValue::from(-0.0),
++                    Some(rem) => JsValue::from(rem),
++                    // `i32::MIN % -1` is an exact negative multiple.
++                    None => JsValue::from(-0.0),
++                }
++            }
++        }
+         Opcode::BitAnd => JsValue::from(lhs & rhs),
+         Opcode::BitOr => JsValue::from(lhs | rhs),
+         Opcode::BitXor => JsValue::from(lhs ^ rhs),
+@@ -1564,6 +1577,7 @@ fn float_binary(opcode: Opcode, lhs: f64, rhs: f64) -> Option<JsValue> {
+         Opcode::Sub => JsValue::from(lhs - rhs),
+         Opcode::Mul => JsValue::from(lhs * rhs),
+         Opcode::Div => JsValue::from(lhs / rhs),
++        Opcode::Mod => JsValue::from((lhs % rhs).copysign(lhs)),
+         Opcode::LessThan => JsValue::from(lhs < rhs),
+         Opcode::GreaterThan => JsValue::from(lhs > rhs),
+         Opcode::LessThanOrEq => JsValue::from(lhs <= rhs),
+@@ -2620,33 +2634,39 @@ fn get_own_string_property(object: &JsObject, key: &JsValue) -> Option<JsValue>
+         &mut InternalMethodPropertyContext<'_>,
+     ) -> JsResult<JsValue> = ordinary_get;
+
+-    if !std::ptr::fn_addr_eq(object.vtable().__get__, ORDINARY_GET) {
+-        return None;
+-    }
+-    let string = key.as_string()?;
+-    if !matches!(
+-        string.as_str().get(0),
+-        Some(first) if !(u16::from(b'0')..=u16::from(b'9')).contains(&first)
+-    ) {
+-        return None;
+-    }
+-    let key = PropertyKey::String(string);
+-
+-    let borrowed = object.borrow();
+-    let slot = borrowed.properties().shape.lookup(&key)?;
+-    // A deferred global has ordinary [[Get]] but stores a placeholder until
+-    // [[GetOwnProperty]] materializes the binding and clears NOT_CACHEABLE.
+-    if slot
+-        .attributes
+-        .intersects(SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::NOT_CACHEABLE)
++    if !std::ptr::fn_addr_eq(object.vtable().__get__, ORDINARY_GET)
++        || !has_ordinary_get_own_property(object)
+     {
+         return None;
+     }
+-    borrowed
+-        .properties()
+-        .storage
+-        .get(slot.index as usize)
+-        .cloned()
++    key.with_string(|string| {
++        let text = string.as_str();
++        let digit_leading = text
++            .get(0)
++            .is_some_and(|first| (u16::from(b'0')..=u16::from(b'9')).contains(&first));
++        if digit_leading {
++            return None;
++        }
++        let key = PropertyKey::String(string.clone());
++        let borrowed = object.try_borrow().ok()?;
++        let slot = borrowed.properties().shape.lookup(&key)?;
++        // A deferred global has ordinary [[Get]] but stores a placeholder until
++        // [[GetOwnProperty]] materializes the binding and clears NOT_CACHEABLE.
++        if slot.attributes.intersects(
++            SlotAttributes::GET
++                | SlotAttributes::SET
++                | SlotAttributes::PROTOTYPE
++                | SlotAttributes::NOT_CACHEABLE,
++        ) {
++            return None;
++        }
++        borrowed
++            .properties()
++            .storage
++            .get(slot.index as usize)
++            .cloned()
++    })
++    .flatten()
+ }
+
+ /// Runs a `Proxy`'s `[[Get]]` from `run_loop`'s named-load IC miss.
+@@ -3220,7 +3240,7 @@ fn get_length_property_fast(
+     next_pc
+ }
+
+-/// The dense-element hit of `GetPropertyByValue`.
++/// The dense-element and string-key hits of `GetPropertyByValue`.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn get_property_by_value_fast(
+@@ -3237,20 +3257,21 @@ fn get_property_by_value_fast(
+     ) as SafeDecode>::safe_decode(raw, next);
+     let element = {
+         let base = context.register_at(rp, object.into());
+-        let key = context.register_at(rp, key.into()).as_integer32();
+-        match key {
+-            Some(index) if index >= 0 => base
+-                .with_object(|object| {
+-                    if has_ordinary_get_own_property(object) {
+-                        let borrowed = object.try_borrow().ok()?;
+-                        borrowed.properties().get_indexed_data(index as u32)
+-                    } else {
+-                        get_typed_array_element_fast(object, index as usize)
+-                    }
+-                })
+-                .flatten(),
+-            _ => None,
+-        }
++        let key = context.register_at(rp, key.into());
++        let element = if let Some(index) = key.as_integer32().filter(|&index| index >= 0) {
++            base.with_object(|object| {
++                if has_ordinary_get_own_property(object) {
++                    let borrowed = object.try_borrow().ok()?;
++                    borrowed.properties().get_indexed_data(index as u32)
++                } else {
++                    get_typed_array_element_fast(object, index as usize)
++                }
++            })
++            .flatten()
++        } else {
++            None
++        };
++        element.or_else(|| get_property_by_value_str_fast(base, key))
+     };
+     let Some(element) = element else {
+         return NO_BYTECODE_END;
+@@ -3259,7 +3280,33 @@ fn get_property_by_value_fast(
+     next_pc
+ }
+
+-/// The existing dense-element store of `SetPropertyByValue`.
++/// String indexing on a string primitive and own data properties under non-index string keys,
++/// kept out of line so the lookup's borrow and value temporaries stay off `run_loop`.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn get_property_by_value_str_fast(base: &JsValue, key: &JsValue) -> Option<JsValue> {
++    if let Some(index) = key.as_integer32() {
++        if index < 0 {
++            return None;
++        }
++        return base
++            .with_string(|string| {
++                let unit = string.code_unit_at(index as usize)?;
++                Some(JsValue::from(
++                    crate::builtins::string::code_unit_to_js_string(unit),
++                ))
++            })
++            .flatten();
++    }
++    if key.is_string() {
++        return base
++            .with_object(|object| get_own_string_property(object, key))
++            .flatten();
++    }
++    None
++}
++
++/// The dense-element store and string-key own data store of `SetPropertyByValue`.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn set_property_by_value_fast(
+@@ -3274,30 +3321,189 @@ fn set_property_by_value_fast(
+         RegisterOperand,
+         RegisterOperand,
+     ) as SafeDecode>::safe_decode(raw, next);
+-    let base = context.register_at(rp, object.into());
+-    let key = context.register_at(rp, key.into()).as_integer32();
+-    let Some(index) = key.filter(|&index| {
+-        index >= 0 && u32::from(receiver) == u32::from(object)
+-    }) else {
++    if u32::from(receiver) != u32::from(object) {
+         return NO_BYTECODE_END;
+-    };
++    }
++    let base = context.register_at(rp, object.into());
++    let key = context.register_at(rp, key.into());
++    if let Some(index) = key.as_integer32() {
++        if index < 0 {
++            return NO_BYTECODE_END;
++        }
++        let value = context.register_at(rp, value.into());
++        let stored = base
++            .with_object(|base_object| {
++                if !has_ordinary_get_own_property(base_object) {
++                    return set_typed_array_element_fast(base_object, index as usize, value);
++                }
++                let Ok(mut object) = base_object.try_borrow_mut() else {
++                    return false;
++                };
++                object
++                    .properties_mut()
++                    .set_existing_element(index as u32, value)
++            })
++            .unwrap_or(false);
++        return if stored { next_pc } else { NO_BYTECODE_END };
++    }
+     let value = context.register_at(rp, value.into());
+     let stored = base
+-        .with_object(|base_object| {
+-            if !has_ordinary_get_own_property(base_object) {
+-                return set_typed_array_element_fast(base_object, index as usize, &value);
+-            }
+-            let Ok(mut object) = base_object.try_borrow_mut() else {
+-                return false;
+-            };
+-            object
+-                .properties_mut()
+-                .set_existing_element(index as u32, value)
+-        })
++        .with_object(|base_object| set_property_by_value_str_fast(base_object, key, value))
+         .unwrap_or(false);
+     if stored { next_pc } else { NO_BYTECODE_END }
+ }
+
++/// Overwrites an own writable data property under a non-index string key, dropping the old
++/// value after releasing the borrow. Missing, accessor, non-writable and exotic cases decline.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn set_property_by_value_str_fast(object: &JsObject, key: &JsValue, value: &JsValue) -> bool {
++    if !object.is_ordinary() || !has_ordinary_get_own_property(object) {
++        return false;
++    }
++    let Some(property_key) = key
++        .with_string(|string| {
++            let text = string.as_str();
++            let digit_leading = text
++                .get(0)
++                .is_some_and(|first| (u16::from(b'0')..=u16::from(b'9')).contains(&first));
++            if digit_leading {
++                return None;
++            }
++            Some(PropertyKey::String(string.clone()))
++        })
++        .flatten()
++    else {
++        return false;
++    };
++    let old = {
++        let Ok(mut borrowed) = object.try_borrow_mut() else {
++            return false;
++        };
++        let properties = borrowed.properties_mut();
++        let Some(slot) = properties.shape.lookup(&property_key) else {
++            return false;
++        };
++        let attributes = slot.attributes;
++        if !attributes.contains(SlotAttributes::WRITABLE)
++            || attributes.intersects(
++                SlotAttributes::PROTOTYPE
++                    | SlotAttributes::GET
++                    | SlotAttributes::SET
++                    | SlotAttributes::NOT_CACHEABLE,
++            )
++        {
++            return false;
++        }
++        let Some(storage) = properties.storage.get_mut(slot.index as usize) else {
++            return false;
++        };
++        std::mem::replace(storage, value.clone())
++    };
++    drop_value(old);
++    true
++}
++
++/// The `TypeOf` result for every JavaScript type, out of line so the object and string
++/// temporaries stay off the dispatch loop's frame.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn typeof_fast(value: &JsValue) -> Option<JsValue> {
++    let kind = if value.is_object() {
++        value.with_object(|object| {
++            #[cfg(feature = "annex-b")]
++            if object.is::<crate::builtins::is_html_dda::IsHTMLDDA>() {
++                return crate::js_string!("undefined");
++            }
++            if object.is_callable() {
++                crate::js_string!("function")
++            } else {
++                crate::js_string!("object")
++            }
++        })
++    } else if value.is_number() {
++        Some(crate::js_string!("number"))
++    } else if value.is_string() {
++        Some(crate::js_string!("string"))
++    } else if value.is_boolean() {
++        Some(crate::js_string!("boolean"))
++    } else if value.is_undefined() {
++        Some(crate::js_string!("undefined"))
++    } else if value.is_null() {
++        Some(crate::js_string!("object"))
++    } else if value.is_symbol() {
++        Some(crate::js_string!("symbol"))
++    } else if value.is_bigint() {
++        Some(crate::js_string!("bigint"))
++    } else {
++        None
++    };
++    kind.map(JsValue::from)
++}
++
++/// The non-integer half of `JumpIfNotEqual`, matching the handler's `JsValue` equality
++/// (`SameValueZero`), so two NaNs compare equal; BigInt and Symbol defer to the handler.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn jump_if_not_equal_slow(lhs: &JsValue, rhs: &JsValue) -> Option<bool> {
++    if lhs.get_type() != rhs.get_type() {
++        return Some(false);
++    }
++    if lhs.is_number() {
++        let (Some(lhs), Some(rhs)) = (lhs.as_number(), rhs.as_number()) else {
++            return None;
++        };
++        return Some(lhs == rhs || (lhs.is_nan() && rhs.is_nan()));
++    }
++    if lhs.is_string() {
++        return lhs
++            .with_string(|lhs| rhs.with_string(|rhs| lhs == rhs))
++            .flatten();
++    }
++    if lhs.is_object() {
++        return Some(objects_equal(lhs, rhs));
++    }
++    if lhs.is_boolean() {
++        return Some(lhs.as_boolean() == rhs.as_boolean());
++    }
++    if lhs.is_null() || lhs.is_undefined() {
++        return Some(true);
++    }
++    None
++}
++
++/// Follows a conditional jump on `dst` immediately after a fast binary opcode wrote its
++/// boolean result, returning the fused next `pc`; the caller still stores the result.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn fused_conditional_jump(
++    raw: &[u8],
++    next_pc: usize,
++    dst: RegisterOperand,
++    value: &JsValue,
++) -> usize {
++    let Some(&byte) = raw.get(next_pc) else {
++        return next_pc;
++    };
++    let jumps_on_true = if byte == Opcode::JumpIfTrue as u8 {
++        true
++    } else if byte == Opcode::JumpIfFalse as u8 {
++        false
++    } else {
++        return next_pc;
++    };
++    let ((address, cond), after) =
++        <(Address, RegisterOperand) as SafeDecode>::safe_decode(raw, next_pc + 1);
++    if u32::from(cond) != u32::from(dst) {
++        return next_pc;
++    }
++    if value.to_boolean() == jumps_on_true {
++        u32::from(address) as usize
++    } else {
++        after
++    }
++}
++
+ /// The outcome of a call that did not stay in `run_loop`'s inner loop: a pending call resolved
+ /// here, or the throw that ended it. `Complete` and `Ready` need nothing, since the frame loop
+ /// reloads either way: a call that pushed a frame changed the bytecode, and one that did not
+@@ -4889,6 +5095,33 @@ impl Context {
+                                 continue 'inner;
+                             }
+                         }
++                        Opcode::JumpIfNotEqual => {
++                            let ((address, lhs, rhs), next_pc) = <(
++                                Address,
++                                RegisterOperand,
++                                RegisterOperand,
++                            ) as SafeDecode>::safe_decode(
++                                raw, next
++                            );
++                            let lhs = self.register_at(rp, lhs.into());
++                            let rhs = self.register_at(rp, rhs.into());
++                            let equal = if let (Some(lhs), Some(rhs)) =
++                                (lhs.as_integer32(), rhs.as_integer32())
++                            {
++                                Some(lhs == rhs)
++                            } else {
++                                jump_if_not_equal_slow(lhs, rhs)
++                            };
++                            let Some(equal) = equal else {
++                                break 'fast;
++                            };
++                            pc = if equal {
++                                next_pc
++                            } else {
++                                address.as_u32() as usize
++                            };
++                            continue 'inner;
++                        }
+                         Opcode::SetAccumulator => {
+                             let (src, next_pc) =
+                                 <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+@@ -4976,8 +5209,18 @@ impl Context {
+                                 _ => x.not_equals_fast(y),
+                             };
+                             if let Some(value) = value {
++                                let next_after = if matches!(
++                                    raw.get(next_pc),
++                                    Some(&byte)
++                                        if byte == Opcode::JumpIfFalse as u8
++                                            || byte == Opcode::JumpIfTrue as u8
++                                ) {
++                                    fused_conditional_jump(raw, next_pc, dst, &value)
++                                } else {
++                                    next_pc
++                                };
+                                 self.set_register_at(rp, dst.into(), value);
+-                                pc = next_pc;
++                                pc = next_after;
+                                 continue 'inner;
+                             }
+                         }
+@@ -5310,8 +5553,8 @@ impl Context {
+                         // no `ToPrimitive`; a string, bigint or object operand falls through to
+                         // the handler, which produces the same result through the full
+                         // operation.
+-                        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::BitAnd
+-                        | Opcode::BitOr | Opcode::BitXor | Opcode::LessThan
++                        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Mod
++                        | Opcode::BitAnd | Opcode::BitOr | Opcode::BitXor | Opcode::LessThan
+                         | Opcode::GreaterThan | Opcode::LessThanOrEq | Opcode::GreaterThanOrEq
+                         | Opcode::StrictEq | Opcode::StrictNotEq => {
+                             let ((dst, lhs, rhs), next_pc) = <(
+@@ -5327,8 +5570,18 @@ impl Context {
+                                 self.register_at(rp, rhs.into()),
+                             );
+                             if let Some(value) = value {
++                                let next_after = if matches!(
++                                    raw.get(next_pc),
++                                    Some(&byte)
++                                        if byte == Opcode::JumpIfFalse as u8
++                                            || byte == Opcode::JumpIfTrue as u8
++                                ) {
++                                    fused_conditional_jump(raw, next_pc, dst, &value)
++                                } else {
++                                    next_pc
++                                };
+                                 self.set_register_at(rp, dst.into(), value);
+-                                pc = next_pc;
++                                pc = next_after;
+                                 continue 'inner;
+                             }
+                             if opcode == Opcode::Add && add_strings_at(self, rp, lhs, rhs, dst) {
+@@ -5352,6 +5605,11 @@ impl Context {
+                             }) {
+                                 self.set_register_at(rp, dst.into(), value);
+                                 pc = next_pc;
++                                if raw.get(next_pc) == Some(&(Opcode::Jump as u8)) {
++                                    let (address, _) =
++                                        <Address as SafeDecode>::safe_decode(raw, next_pc + 1);
++                                    pc = u32::from(address) as usize;
++                                }
+                                 continue 'inner;
+                             }
+                         }
+@@ -5472,6 +5730,25 @@ impl Context {
+                             pc = next_pc;
+                             continue 'inner;
+                         }
++                        Opcode::BitNot => {
++                            let (value, next_pc) =
++                                <RegisterOperand as SafeDecode>::safe_decode(raw, next);
++                            if let Some(integer) = self.register_at(rp, value.into()).as_integer32()
++                            {
++                                self.set_register_at(rp, value.into(), JsValue::from(!integer));
++                                pc = next_pc;
++                                continue 'inner;
++                            }
++                        }
++                        Opcode::TypeOf => {
++                            let (value, next_pc) =
++                                <RegisterOperand as SafeDecode>::safe_decode(raw, next);
++                            if let Some(kind) = typeof_fast(self.register_at(rp, value.into())) {
++                                self.set_register_at(rp, value.into(), kind);
++                                pc = next_pc;
++                                continue 'inner;
++                            }
++                        }
+                         Opcode::JumpIfNotUndefined => {
+                             let ((address, value), next_pc) =
+                                 <(Address, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+diff --git a/src/vm/tests.rs b/src/vm/tests.rs
+index b77a236..d70058f 100644
+--- a/src/vm/tests.rs
++++ b/src/vm/tests.rs
+@@ -4335,3 +4335,329 @@ fn string_equality_fast_paths() {
+         JsValue::new(0),
+     )]);
+ }
++
++#[test]
++fn string_index_fast_path_and_prototype_fallback() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            if ("abc"[0] !== "a" || "abc"[2] !== "c") return false;
++            if ("\u00E9"[0] !== "\u00E9" || "\u1234"[0] !== "\u1234") return false;
++            const emoji = "\uD83D\uDE00";
++            if (emoji.length !== 2) return false;
++            if (emoji[0] !== "\uD83D" || emoji[1] !== "\uDE00") return false;
++            if (emoji[0] + emoji[1] !== emoji) return false;
++            if ("abc"[3] !== undefined || "abc"[-1] !== undefined) return false;
++            Object.defineProperty(String.prototype, "5", {
++                value: "proto-five", configurable: true
++            });
++            Object.defineProperty(String.prototype, "1", {
++                value: "proto-one", configurable: true
++            });
++            String.prototype.foo = "proto-foo";
++            try {
++                if (new String("abc")[5] !== "proto-five") return false;
++                if ("abc"["foo"] !== "proto-foo") return false;
++                if ("abc"[1] !== "b") return false;
++            } finally {
++                delete String.prototype[5];
++                delete String.prototype[1];
++                delete String.prototype.foo;
++            }
++            return true;
++        })()
++    "#})]);
++}
++
++#[test]
++fn string_key_property_fast_paths_and_negative_controls() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            function get(o, k) { return o[k]; }
++            function set(o, k, v) { o[k] = v; return o[k]; }
++            function setOnly(o, k, v) { o[k] = v; }
++            function setStrict(o, k, v) { "use strict"; o[k] = v; }
++
++            let o = { foo: 1 };
++            if (get(o, "foo") !== 1) return false;
++            if (set(o, "foo", 2) !== 2 || get(o, "foo") !== 2) return false;
++            o[""] = 7;
++            if (get(o, "") !== 7) return false;
++            set(o, "", 8);
++            if (get(o, "") !== 8) return false;
++
++            const indexed = {};
++            indexed["0"] = "zero";
++            indexed["1"] = "one";
++            if (get(indexed, "0") !== "zero" || get(indexed, "1") !== "one") return false;
++            if (set(indexed, "0", "ZERO") !== "ZERO") return false;
++            if (indexed[0] !== "ZERO" || !Object.hasOwn(indexed, "0")) return false;
++            indexed["01"] = "leading";
++            if (get(indexed, "01") !== "leading" || set(indexed, "01", "L") !== "L") {
++                return false;
++            }
++
++            const proto = { inherited: 3 };
++            const child = Object.create(proto);
++            if (get(child, "inherited") !== 3) return false;
++            if (get(child, "missing") !== undefined) return false;
++            set(child, "inherited", 4);
++            if (child.inherited !== 4 || proto.inherited !== 3) return false;
++            let protoSet = 0;
++            const setterProto = { set p(v) { protoSet += v; } };
++            const setterChild = Object.create(setterProto);
++            setOnly(setterChild, "p", 4);
++            if (protoSet !== 4 || Object.hasOwn(setterChild, "p")) return false;
++
++            let calls = 0;
++            const acc = {
++                get value() { calls += 1; return 11; },
++                set value(v) { calls += v; }
++            };
++            if (get(acc, "value") !== 11 || calls !== 1) return false;
++            setOnly(acc, "value", 5);
++            if (calls !== 6) return false;
++
++            const fixed = {};
++            Object.defineProperty(fixed, "ro", { value: 1, writable: false });
++            if (get(fixed, "ro") !== 1) return false;
++            setOnly(fixed, "ro", 2);
++            if (get(fixed, "ro") !== 1) return false;
++            let threw = false;
++            try { setStrict(fixed, "ro", 2); } catch (e) { threw = e instanceof TypeError; }
++            if (!threw) return false;
++            const frozen = Object.freeze({ a: 1 });
++            setOnly(frozen, "a", 2);
++            if (get(frozen, "a") !== 1) return false;
++
++            let trapReads = 0;
++            let trapWrites = 0;
++            const target = { x: 1 };
++            const proxy = new Proxy(target, {
++                get(t, k, r) { trapReads += 1; return Reflect.get(t, k, r); },
++                set(t, k, v, r) { trapWrites += 1; return Reflect.set(t, k, v, r); }
++            });
++            if (get(proxy, "x") !== 1 || trapReads !== 1) return false;
++            setOnly(proxy, "x", 9);
++            if (trapWrites !== 1 || trapReads !== 1 || target.x !== 9) return false;
++
++            const sym = Symbol("s");
++            const symObj = { [sym]: 5 };
++            if (get(symObj, sym) !== 5) return false;
++            set(symObj, sym, 6);
++            if (get(symObj, sym) !== 6) return false;
++            return true;
++        })()
++    "#})]);
++}
++
++#[test]
++fn switch_and_jump_if_not_equal_semantics() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            function classify(v) {
++                switch (v) {
++                    case 1: return "int1";
++                    case 2.5: return "float";
++                    case -0: return "negzero";
++                    case "s": return "string";
++                    case NaN: return "nan";
++                    default: return "default";
++                }
++            }
++            if (classify(1) !== "int1") return false;
++            if (classify(2.5) !== "float") return false;
++            if (classify(0) !== "negzero") return false;
++            if (classify(-0) !== "negzero") return false;
++            if (classify(NaN) !== "default") return false;
++            if (classify("s") !== "string") return false;
++            if (classify("other") !== "default") return false;
++            const obj = { a: 1 };
++            if (classify(obj) !== "default") return false;
++            switch (obj) {
++                case obj: break;
++                default: return false;
++            }
++            function* gen() {
++                try {
++                    const a = yield 1;
++                    return a;
++                } catch (e) {
++                    return "caught:" + e;
++                }
++            }
++            const g = gen();
++            if (g.next().value !== 1) return false;
++            if (g.next(5).value !== 5) return false;
++            const g2 = gen();
++            if (g2.next().value !== 1) return false;
++            if (g2.throw("boom").value !== "caught:boom") return false;
++            return true;
++        })()
++    "#})]);
++}
++
++#[test]
++fn mod_fast_path_matches_js_semantics() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            function mod(a, b) { return a % b; }
++            if (!Number.isNaN(mod(1, 0))) return false;
++            if (!Number.isNaN(mod(0, 0))) return false;
++            if (!Number.isNaN(mod(-1, 0))) return false;
++            if (!Number.isNaN(mod(NaN, 2))) return false;
++            if (!Number.isNaN(mod(2, NaN))) return false;
++            if (!Number.isNaN(mod(Infinity, 2))) return false;
++            if (mod(2, Infinity) !== 2) return false;
++            if (!Object.is(mod(-4, 2), -0)) return false;
++            if (!Object.is(mod(-4.0, 2), -0)) return false;
++            if (!Object.is(mod(4, -2), 0)) return false;
++            if (!Object.is(mod(-0, 5), -0)) return false;
++            if (mod(5.5, 2) !== 1.5 || mod(-5.5, 2) !== -1.5) return false;
++            let min = -2147483647;
++            min = min - 1;
++            if (!Object.is(mod(min, -1), -0)) return false;
++            if (!Object.is(mod(min, 2), -0)) return false;
++            if (mod(10n, 3n) !== 1n) return false;
++            let threw = false;
++            try { mod(10n, 3); } catch (e) { threw = e instanceof TypeError; }
++            return threw;
++        })()
++    "#})]);
++}
++
++#[test]
++fn bit_not_fast_path_and_fallbacks() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            function bitNot(x) { return ~x; }
++            if (bitNot(0) !== -1 || bitNot(5) !== -6 || bitNot(-1) !== 0) return false;
++            if (bitNot(1.9) !== -2 || bitNot(-1.9) !== 0) return false;
++            if (bitNot(NaN) !== -1 || bitNot(Infinity) !== -1) return false;
++            if (bitNot("5") !== -6 || bitNot(" 0x10 ") !== -17) return false;
++            if (bitNot(true) !== -2 || bitNot(null) !== -1) return false;
++            if (bitNot(5n) !== -6n || bitNot(0n) !== -1n) return false;
++            let calls = 0;
++            const o = { valueOf() { calls += 1; return 2; } };
++            if (bitNot(o) !== -3 || calls !== 1) return false;
++            let threw = false;
++            try { bitNot(Symbol()); } catch (e) { threw = e instanceof TypeError; }
++            return threw;
++        })()
++    "#})]);
++}
++
++#[test]
++fn typeof_fast_path_all_types() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            if (typeof undefined !== "undefined") return false;
++            if (typeof null !== "object") return false;
++            if (typeof true !== "boolean" || typeof false !== "boolean") return false;
++            if (typeof 0 !== "number" || typeof 1.5 !== "number" || typeof NaN !== "number") {
++                return false;
++            }
++            if (typeof "x" !== "string" || typeof "" !== "string") return false;
++            if (typeof 1n !== "bigint") return false;
++            if (typeof Symbol("x") !== "symbol") return false;
++            if (typeof {} !== "object" || typeof [] !== "object") return false;
++            function f() {}
++            const arrow = () => {};
++            class C {}
++            if (typeof f !== "function" || typeof arrow !== "function" || typeof C !== "function") {
++                return false;
++            }
++            if (typeof Math.max !== "function" || typeof Object !== "function") return false;
++            if (typeof new Proxy({}, {}) !== "object") return false;
++            if (typeof new Proxy(function () {}, {}) !== "function") return false;
++            return true;
++        })()
++    "#})]);
++}
++
++#[test]
++fn loop_inc_and_comparison_jump_fusion_preserve_registers() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            let sum = 0;
++            for (let i = 0; i < 100; i++) {
++                sum += i;
++            }
++            if (sum !== 4950) return false;
++
++            function check(n) {
++                let hits = 0;
++                let last = null;
++                for (let i = 0; i < n; i++) {
++                    const even = (i % 2) === 0;
++                    if (even) hits++;
++                    last = even;
++                }
++                return hits * 1000 + (last ? 1 : 0);
++            }
++            if (check(5) !== 3001) return false;
++            if (check(4) !== 2000) return false;
++
++            function cmp(a, b) {
++                const lt = a < b;
++                let out = 0;
++                if (lt) out += 10;
++                if (!lt) out += 1;
++                return out + (lt ? 100 : 200);
++            }
++            if (cmp(1, 2) !== 110) return false;
++            if (cmp(2, 1) !== 201) return false;
++            return true;
++        })()
++    "#})]);
++}
++
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[test]
++fn jump_if_not_equal_helper_matches_same_value_zero() {
++    use super::jump_if_not_equal_slow;
++
++    assert_eq!(
++        jump_if_not_equal_slow(&JsValue::from(1i32), &JsValue::from(1i32)),
++        Some(true)
++    );
++    assert_eq!(
++        jump_if_not_equal_slow(&JsValue::from(1i32), &JsValue::from(2i32)),
++        Some(false)
++    );
++    assert_eq!(
++        jump_if_not_equal_slow(&JsValue::from(1i32), &JsValue::from(1.0)),
++        Some(true)
++    );
++    assert_eq!(
++        jump_if_not_equal_slow(&JsValue::from(f64::NAN), &JsValue::from(f64::NAN)),
++        Some(true)
++    );
++    assert_eq!(
++        jump_if_not_equal_slow(&JsValue::from(-0.0), &JsValue::from(0i32)),
++        Some(true)
++    );
++    assert_eq!(
++        jump_if_not_equal_slow(&JsValue::from(true), &JsValue::from(true)),
++        Some(true)
++    );
++    assert_eq!(
++        jump_if_not_equal_slow(&JsValue::from(true), &JsValue::from(false)),
++        Some(false)
++    );
++    assert_eq!(
++        jump_if_not_equal_slow(&JsValue::null(), &JsValue::null()),
++        Some(true)
++    );
++    assert_eq!(
++        jump_if_not_equal_slow(&JsValue::undefined(), &JsValue::null()),
++        Some(false)
++    );
++    assert_eq!(
++        jump_if_not_equal_slow(&JsValue::from(js_string!("a")), &JsValue::from(js_string!("a"))),
++        Some(true)
++    );
++    assert_eq!(
++        jump_if_not_equal_slow(&JsValue::from(js_string!("a")), &JsValue::from(js_string!("b"))),
++        Some(false)
++    );
++}

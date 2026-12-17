@@ -1,0 +1,486 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 21:14:46 +0000
+Subject: [PATCH] vm: optimize hot opcode and runtime fast paths
+
+---
+ .../shape/shared_shape/forward_transition.rs  | 32 +++++++++
+ src/object/shape/shared_shape/mod.rs          | 59 +++++++++++-----
+ src/object/shape/shared_shape/template.rs     | 28 ++++----
+ src/value/inner/nan_boxed.rs                  | 69 ++++++++++++-------
+ src/vm/inline_cache/mod.rs                    | 56 ++++++++-------
+ 5 files changed, 164 insertions(+), 80 deletions(-)
+
+diff --git a/src/object/shape/shared_shape/forward_transition.rs b/src/object/shape/shared_shape/forward_transition.rs
+index d8f6ab0..61f9c37 100644
+--- a/src/object/shape/shared_shape/forward_transition.rs
++++ b/src/object/shape/shared_shape/forward_transition.rs
+@@ -337,6 +337,38 @@ impl ForwardTransition {
+             .insert(StoreKey::Prototype(key), new_weak_transition(value));
+     }
+
++    /// Look up a live property transition, returning its upgraded target.
++    #[inline]
++    pub(super) fn lookup_property_live(
++        &self,
++        key: &PropertyKey,
++        attributes: SlotAttributes,
++    ) -> Option<Gc<SharedShapeInner>> {
++        let transitions = self.transitions.borrow();
++        match &*transitions {
++            PropertyTransitions::Empty => None,
++            PropertyTransitions::Single(transition_key, weak) => {
++                if !transition_key.is_property(key, attributes) {
++                    return None;
++                }
++                weak.upgrade()
++            }
++            transitions => Self::lookup_property_live_slow(transitions, key, attributes),
++        }
++    }
++
++    /// The `Small` and `Map` half of [`Self::lookup_property_live`].
++    #[inline(never)]
++    fn lookup_property_live_slow(
++        transitions: &PropertyTransitions,
++        key: &PropertyKey,
++        attributes: SlotAttributes,
++    ) -> Option<Gc<SharedShapeInner>> {
++        transitions
++            .get_property_ref(key, attributes)
++            .and_then(WeakGc::upgrade)
++    }
++
+     /// Look up a property transition for `key` with `attributes`, borrowing the key and
+     /// upgrading the weak target without cloning either.
+     pub(super) fn lookup_property(
+diff --git a/src/object/shape/shared_shape/mod.rs b/src/object/shape/shared_shape/mod.rs
+index 2fb5980..98e82f6 100644
+--- a/src/object/shape/shared_shape/mod.rs
++++ b/src/object/shape/shared_shape/mod.rs
+@@ -279,13 +279,10 @@ impl SharedShape {
+         // The lookup borrows the key: a data transition is stored under the writable,
+         // enumerable, configurable attributes, and cloning/hashing the key here was measured
+         // on every object-literal property write.
+-        let inner = match self.forward_transitions().lookup_property(
++        let inner = self.forward_transitions().lookup_property_live(
+             key,
+             SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE,
+-        ) {
+-            PropertyTransitionLookup::Live(inner) => inner,
+-            PropertyTransitionLookup::Dead | PropertyTransitionLookup::Missing => return None,
+-        };
++        )?;
+         let next = Self { inner };
+
+         (next.property_count() == self.property_count() + 1).then_some(next)
+@@ -422,7 +419,7 @@ impl SharedShape {
+             base.change_prototype_transition(self.prototype())
+         };
+         for index in prefix..self.property_count() {
+-            let transition = {
++            let slow = {
+                 let table = self.property_table().inner().borrow();
+                 let (property_key, slot) = &table.keys[index as usize];
+                 let attributes = if index == position {
+@@ -433,12 +430,21 @@ impl SharedShape {
+                 } else {
+                     slot.attributes
+                 };
+-                TransitionKey {
+-                    property_key: property_key.clone(),
+-                    attributes,
++                // Reuse a live transition without cloning the key first; only a miss or a dead
++                // target needs an owned key to build the replacement shape.
++                if let Some(inner) = shape
++                    .forward_transitions()
++                    .lookup_property_live(property_key, attributes)
++                {
++                    shape = SharedShape { inner };
++                    continue;
+                 }
++                (property_key.clone(), attributes)
+             };
+-            shape = shape.insert_property_transition(transition);
++            shape = shape.insert_property_transition_uncached(TransitionKey {
++                property_key: slow.0,
++                attributes: slow.1,
++            });
+         }
+         shape
+     }
+@@ -480,7 +486,8 @@ impl SharedShape {
+                 }
+                 None
+             }
+-            _ => lookup_keys_non_string(keys, limit, key),
++            PropertyKey::Symbol(query) => lookup_symbol_keys(keys, limit, query),
++            PropertyKey::Index(query) => lookup_index_keys(keys, limit, query),
+         }
+     }
+
+@@ -540,18 +547,38 @@ impl SharedShape {
+     }
+ }
+
+-/// Linear scan for non-string keys; kept out of line so string lookups stay small.
++/// Linear scan for a symbol key in a small shape, kept out of line so string lookups stay
++/// compact; the common symbol query (for example `Symbol.hasInstance`) scans string keys with
++/// a tag check per entry.
++#[inline(never)]
++fn lookup_symbol_keys(
++    keys: &[(PropertyKey, Slot)],
++    limit: usize,
++    query: &crate::JsSymbol,
++) -> Option<Slot> {
++    keys[..limit]
++        .iter()
++        .find_map(|(candidate, slot)| match candidate {
++            PropertyKey::Symbol(candidate_symbol) if candidate_symbol == query => Some(*slot),
++            _ => None,
++        })
++}
++
++/// Linear scan for an indexed key in a small shape; shape tables hold named properties, so
++/// this path is kept cold.
+ #[cold]
+ #[inline(never)]
+-fn lookup_keys_non_string(
++fn lookup_index_keys(
+     keys: &[(PropertyKey, Slot)],
+     limit: usize,
+-    key: &PropertyKey,
++    query: &crate::property::NonMaxU32,
+ ) -> Option<Slot> {
+     keys[..limit]
+         .iter()
+-        .find(|(candidate, _)| candidate == key)
+-        .map(|(_, slot)| *slot)
++        .find_map(|(candidate, slot)| match candidate {
++            PropertyKey::Index(candidate_index) if candidate_index == query => Some(*slot),
++            _ => None,
++        })
+ }
+
+ /// Represents a weak reference to [`SharedShape`].
+diff --git a/src/object/shape/shared_shape/template.rs b/src/object/shape/shared_shape/template.rs
+index b2971c8..504f7d0 100644
+--- a/src/object/shape/shared_shape/template.rs
++++ b/src/object/shape/shared_shape/template.rs
+@@ -115,14 +115,17 @@ impl ObjectTemplate {
+     pub(crate) fn create<T: NativeObject>(&self, data: T, storage: Vec<JsValue>) -> JsObject {
+         let internal_methods = data.internal_methods();
+
++        // Build the property map before moving `data`, so a shape-clone panic has no
++        // half-initialized object field to drop and `data` needs no separate stack copy.
++        let properties = PropertyMap::with_storage(
++            self.shape.clone().into(),
++            IndexedProperties::default(),
++            storage,
++        );
+         let object = Object {
+-            data: ObjectData::new(data),
+-            properties: PropertyMap::with_storage(
+-                self.shape.clone().into(),
+-                IndexedProperties::default(),
+-                storage,
+-            ),
++            properties,
+             private_elements: ThinVec::new(),
++            data: ObjectData::new(data),
+         };
+
+         JsObject::from_object_and_vtable(object, internal_methods)
+@@ -140,14 +143,15 @@ impl ObjectTemplate {
+         indexed_properties: IndexedProperties,
+     ) -> JsObject {
+         let internal_methods = data.internal_methods();
++        let properties = PropertyMap::with_storage(
++            self.shape.clone().into(),
++            indexed_properties,
++            storage,
++        );
+         let object = Object {
+-            data: ObjectData::new(data),
+-            properties: PropertyMap::with_storage(
+-                self.shape.clone().into(),
+-                indexed_properties,
+-                storage,
+-            ),
++            properties,
+             private_elements: ThinVec::new(),
++            data: ObjectData::new(data),
+         };
+
+         JsObject::from_object_and_vtable(object, internal_methods)
+diff --git a/src/value/inner/nan_boxed.rs b/src/value/inner/nan_boxed.rs
+index 0dd4ced..48f0d84 100644
+--- a/src/value/inner/nan_boxed.rs
++++ b/src/value/inner/nan_boxed.rs
+@@ -151,8 +151,6 @@ mod bits {
+     pub(super) const MASK_KIND: u64 = MASK_NAN | 0xF_0000_0000_0000;
+
+     // The tag bits for the different kinds of values.
+-    const TAG_INF: u64 = 0x0_0000_0000_0000;
+-    const TAG_NAN: u64 = 0x8_0000_0000_0000;
+     const TAG_INT32: u64 = 0x9_0000_0000_0000;
+     const TAG_BOOLEAN: u64 = 0xA_0000_0000_0000;
+     const TAG_OTHER: u64 = 0xB_0000_0000_0000;
+@@ -193,30 +191,54 @@ mod bits {
+     // The constant `-0` value.
+     pub(super) const VALUE_NEGATIVE_ZERO: u64 = (-0f64).to_bits();
+
++    /// The 15-bit kind field of a 64-bit value (`bits 48..62`), so tag comparisons use
++    /// immediates instead of materializing full 64-bit masks.
++    #[cfg(not(target_pointer_width = "32"))]
++    #[inline(always)]
++    pub(super) const fn kind(value: u64) -> u32 {
++        ((value >> 48) as u32) & 0x7FFF
++    }
++
++    #[cfg(not(target_pointer_width = "32"))]
++    pub(super) const KIND_INT32: u32 = 0x7FF9;
++    #[cfg(not(target_pointer_width = "32"))]
++    pub(super) const KIND_BOOLEAN: u32 = 0x7FFA;
++    #[cfg(not(target_pointer_width = "32"))]
++    pub(super) const KIND_OTHER: u32 = 0x7FFB;
++    #[cfg(not(target_pointer_width = "32"))]
++    pub(super) const KIND_OBJECT: u32 = 0x7FFC;
++    #[cfg(not(target_pointer_width = "32"))]
++    pub(super) const KIND_STRING: u32 = 0x7FFD;
++    #[cfg(not(target_pointer_width = "32"))]
++    pub(super) const KIND_SYMBOL: u32 = 0x7FFE;
++    #[cfg(not(target_pointer_width = "32"))]
++    pub(super) const KIND_BIGINT: u32 = 0x7FFF;
++
+     /// Checks that a value is a valid boolean (either true or false).
+     ///
+     /// Only the 64-bit layout needs this: the 32-bit one checks its upper half directly.
+     #[cfg(not(target_pointer_width = "32"))]
+     #[inline(always)]
+     pub(super) const fn is_bool(value: u64) -> bool {
+-        value & MASK_KIND == MASK_BOOLEAN
++        kind(value) == KIND_BOOLEAN
+     }
+
+     /// Checks that a value is a valid float, not a tagged nan boxed value.
++    ///
++    /// The kind tag orders every float value (`+Inf`, NaN and any exponent bit pattern that is
++    /// not all ones) below `KIND_INT32`, and every tagged non-float at or above it, so one
++    /// unsigned compare replaces the exponent and tag tests.
+     #[cfg(not(target_pointer_width = "32"))]
+     #[inline(always)]
+     pub(super) const fn is_float(value: u64) -> bool {
+-        (value & MASK_NAN != MASK_NAN)
+-            || (value & MASK_KIND) == (MASK_NAN | TAG_INF)
+-            || (value & MASK_KIND) == (MASK_NAN | TAG_NAN)
++        kind(value) < KIND_INT32
+     }
+
+     /// Checks that an upper half is a valid float, not a tagged nan boxed value.
+     #[cfg(target_pointer_width = "32")]
+     #[inline(always)]
+     pub(super) const fn is_float_half(half: u32) -> bool {
+-        let kind = half & HALF_MASK_KIND;
+-        (half & HALF_MASK_NAN) != HALF_MASK_NAN || kind == HALF_INF || kind == HALF_NAN
++        (half & HALF_MASK_KIND) < HALF_INT32
+     }
+
+     /// Checks that a value is a negative zero (`-0`).
+@@ -232,7 +254,7 @@ mod bits {
+     #[cfg(not(target_pointer_width = "32"))]
+     #[inline(always)]
+     pub(super) const fn is_integer32(value: u64) -> bool {
+-        value & MASK_KIND == MASK_INT32
++        kind(value) == KIND_INT32
+     }
+
+     /// Checks that a value is a valid `BigInt`.
+@@ -241,7 +263,7 @@ mod bits {
+     #[cfg(not(target_pointer_width = "32"))]
+     #[inline(always)]
+     pub(super) const fn is_bigint(value: u64) -> bool {
+-        value & MASK_KIND == MASK_BIGINT
++        kind(value) == KIND_BIGINT
+     }
+
+     /// Checks that a value is a valid Object.
+@@ -250,7 +272,7 @@ mod bits {
+     #[cfg(not(target_pointer_width = "32"))]
+     #[inline(always)]
+     pub(super) const fn is_object(value: u64) -> bool {
+-        value & MASK_KIND == MASK_OBJECT
++        kind(value) == KIND_OBJECT
+     }
+
+     /// Checks that a value is a valid Symbol.
+@@ -259,7 +281,7 @@ mod bits {
+     #[cfg(not(target_pointer_width = "32"))]
+     #[inline(always)]
+     pub(super) const fn is_symbol(value: u64) -> bool {
+-        value & MASK_KIND == MASK_SYMBOL
++        kind(value) == KIND_SYMBOL
+     }
+
+     /// Checks that a value is a valid String.
+@@ -268,7 +290,7 @@ mod bits {
+     #[cfg(not(target_pointer_width = "32"))]
+     #[inline(always)]
+     pub(super) const fn is_string(value: u64) -> bool {
+-        value & MASK_KIND == MASK_STRING
++        kind(value) == KIND_STRING
+     }
+
+     /// Returns a tagged u64 of a 64-bits float.
+@@ -367,9 +389,7 @@ mod bits {
+     #[cfg(target_pointer_width = "32")]
+     pub(super) const HALF_MASK_NAN: u32 = (MASK_NAN >> 32) as u32;
+     #[cfg(target_pointer_width = "32")]
+-    pub(super) const HALF_INF: u32 = ((MASK_NAN | TAG_INF) >> 32) as u32;
+-    #[cfg(target_pointer_width = "32")]
+-    pub(super) const HALF_NAN: u32 = ((MASK_NAN | TAG_NAN) >> 32) as u32;
++    pub(super) const HALF_NAN: u32 = 0x7FF8_0000;
+     #[cfg(target_pointer_width = "32")]
+     pub(super) const HALF_NEGATIVE_ZERO: u32 = (VALUE_NEGATIVE_ZERO >> 32) as u32;
+ }
+@@ -447,10 +467,7 @@ unsafe impl Trace for NanBoxedValue {
+     }}
+ }
+
+-#[cfg(target_pointer_width = "32")]
+ type HeapKind = u32;
+-#[cfg(not(target_pointer_width = "32"))]
+-type HeapKind = u64;
+
+ #[cfg(target_pointer_width = "32")]
+ const KIND_OBJECT: HeapKind = bits::HALF_OBJECT;
+@@ -461,13 +478,13 @@ const KIND_SYMBOL: HeapKind = bits::HALF_SYMBOL;
+ #[cfg(target_pointer_width = "32")]
+ const KIND_BIGINT: HeapKind = bits::HALF_BIGINT;
+ #[cfg(not(target_pointer_width = "32"))]
+-const KIND_OBJECT: HeapKind = bits::MASK_OBJECT;
++const KIND_OBJECT: HeapKind = bits::KIND_OBJECT;
+ #[cfg(not(target_pointer_width = "32"))]
+-const KIND_STRING: HeapKind = bits::MASK_STRING;
++const KIND_STRING: HeapKind = bits::KIND_STRING;
+ #[cfg(not(target_pointer_width = "32"))]
+-const KIND_SYMBOL: HeapKind = bits::MASK_SYMBOL;
++const KIND_SYMBOL: HeapKind = bits::KIND_SYMBOL;
+ #[cfg(not(target_pointer_width = "32"))]
+-const KIND_BIGINT: HeapKind = bits::MASK_BIGINT;
++const KIND_BIGINT: HeapKind = bits::KIND_BIGINT;
+
+ #[cfg(target_pointer_width = "32")]
+ #[inline(always)]
+@@ -478,7 +495,7 @@ fn heap_kind(val: &NanBoxedValue) -> HeapKind {
+ #[cfg(not(target_pointer_width = "32"))]
+ #[inline(always)]
+ fn heap_kind(val: &NanBoxedValue) -> HeapKind {
+-    val.value() & bits::MASK_KIND
++    bits::kind(val.value())
+ }
+
+ impl Clone for NanBoxedValue {
+@@ -589,7 +606,7 @@ impl NanBoxedValue {
+         }
+         #[cfg(not(target_pointer_width = "32"))]
+         {
+-            (self.value() & bits::MASK_KIND) >= bits::MASK_OBJECT
++            bits::kind(self.value()) >= bits::KIND_OBJECT
+         }
+     }
+
+@@ -751,7 +768,7 @@ impl NanBoxedValue {
+         }
+         #[cfg(not(target_pointer_width = "32"))]
+         {
+-            self.value() & bits::MASK_KIND == bits::MASK_OTHER
++            bits::kind(self.value()) == bits::KIND_OTHER
+         }
+     }
+
+diff --git a/src/vm/inline_cache/mod.rs b/src/vm/inline_cache/mod.rs
+index 06fa32a..52c398c 100644
+--- a/src/vm/inline_cache/mod.rs
++++ b/src/vm/inline_cache/mod.rs
+@@ -738,16 +738,26 @@ impl InlineCache {
+             return;
+         }
+
++        // A monomorphic or two-shape site keeps no weak entry and has a free inline fast slot;
++        // arming it directly skips the box borrow and capacity checks that `set_shared_slow`
++        // runs on a new shape or after an epoch reset.
++        let flags = self.flags.get();
++        let simple_free = flags & (HAS_EXTRA_SLOTS | FLAGS_HAS_WEAK_ENTRIES | HAS_TRANS) == 0
++            && (self.first_addr.get() == 0 || self.second_addr.get() == 0);
+         // A shape at a recorded address is unchanged: the current epoch proves a unique shape
+         // has not mutated since its slot was armed, and a shared shape is immutable.
+-        if self.update_fast_slot(shape_addr, slot) {
++        if !simple_free && self.update_fast_slot(shape_addr, slot) {
+             if self.has_weak_entries() {
+                 self.update_entry_slot(shape_addr, slot);
+             }
+             return;
+         }
+         if shape.is_shared() {
+-            self.set_shared_slow(shape, slot, shape_addr);
++            if simple_free {
++                self.arm_fast_slot(shape, slot);
++            } else {
++                self.set_shared_slow(shape, slot, shape_addr);
++            }
+         } else {
+             self.set_unique_slow(shape, slot, shape_addr);
+         }
+@@ -1128,33 +1138,27 @@ impl InlineCache {
+         if !(2..=MAX_PROTO_HOPS).contains(&hops) {
+             return None;
+         }
+-        shape.with_prototype(|p0| {
+-            let p0 = p0?;
+-            let b0 = p0.borrow();
+-            let s0 = b0.shape();
+-            if s0.to_addr_usize() != hop_shapes[0].get() {
+-                return None;
+-            }
+-            s0.with_prototype(|p1| {
+-                let p1 = p1?;
+-                let b1 = p1.borrow();
+-                let s1 = b1.shape();
+-                if s1.to_addr_usize() != hop_shapes[1].get() {
++        let mut current = shape.prototype();
++        for index in 0..hops {
++            let prototype = current?;
++            let (next, value) = {
++                let borrowed = prototype.borrow();
++                let prototype_shape = borrowed.shape();
++                if prototype_shape.to_addr_usize() != hop_shapes[index].get() {
+                     return None;
+                 }
+-                if hops == 2 {
+-                    return b1.properties().storage.get(slot_index).cloned();
++                if index + 1 == hops {
++                    (None, borrowed.properties().storage.get(slot_index).cloned())
++                } else {
++                    (prototype_shape.prototype(), None)
+                 }
+-                s1.with_prototype(|p2| {
+-                    let p2 = p2?;
+-                    let b2 = p2.borrow();
+-                    if b2.shape().to_addr_usize() != hop_shapes[2].get() {
+-                        return None;
+-                    }
+-                    b2.properties().storage.get(slot_index).cloned()
+-                })
+-            })
+-        })
++            };
++            if let Some(value) = value {
++                return Some(value);
++            }
++            current = next;
++        }
++        None
+     }
+
+     /// Arms the multi-hop prototype fast slot for a data property `key` found 2-3 hops away.

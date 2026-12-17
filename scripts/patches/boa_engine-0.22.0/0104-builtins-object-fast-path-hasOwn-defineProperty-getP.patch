@@ -1,0 +1,898 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 21:45:38 +0000
+Subject: [PATCH] builtins/object: fast-path hasOwn, defineProperty,
+ getPrototypeOf and freeze/seal
+
+---
+ src/builtins/object/mod.rs   | 377 +++++++++++++++++++++++++++++---
+ src/builtins/object/tests.rs | 411 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 762 insertions(+), 26 deletions(-)
+
+diff --git a/src/builtins/object/mod.rs b/src/builtins/object/mod.rs
+index 32ba599..7039fc1 100644
+--- a/src/builtins/object/mod.rs
++++ b/src/builtins/object/mod.rs
+@@ -1133,10 +1133,7 @@ fn lookup_descriptor_data_field(
+ /// data properties and whose prototype chain has none of the descriptor keys. Returns `None` when
+ /// a getter, exotic object or invalid descriptor must take the generic path and its exact errors.
+ #[inline(never)]
+-fn fast_ordinary_property_descriptor(
+-    obj: &JsObject,
+-    _context: &Context,
+-) -> Option<PropertyDescriptor> {
++fn fast_ordinary_property_descriptor(obj: &JsObject) -> Option<PropertyDescriptor> {
+     if !obj.is_ordinary() || !has_ordinary_get_own_property(obj) {
+         return None;
+     }
+@@ -1240,6 +1237,305 @@ fn fast_ordinary_property_descriptor(
+     )
+ }
+
++/// Kitesurf: whether `object` has the ordinary `[[DefineOwnProperty]]` internal method.
++#[inline]
++fn has_ordinary_define_own_property(object: &JsObject) -> bool {
++    std::ptr::fn_addr_eq(
++        object.vtable().__define_own_property__,
++        ORDINARY_INTERNAL_METHODS.__define_own_property__,
++    )
++}
++
++/// Kitesurf: whether `object` has the ordinary `[[IsExtensible]]` internal method.
++#[inline]
++fn has_ordinary_is_extensible_method(object: &JsObject) -> bool {
++    std::ptr::fn_addr_eq(
++        object.vtable().__is_extensible__,
++        ORDINARY_INTERNAL_METHODS.__is_extensible__,
++    )
++}
++
++/// Kitesurf: whether `object` has the ordinary `[[GetPrototypeOf]]` internal method.
++#[inline]
++fn has_ordinary_get_prototype_of_method(object: &JsObject) -> bool {
++    std::ptr::fn_addr_eq(
++        object.vtable().__get_prototype_of__,
++        ORDINARY_INTERNAL_METHODS.__get_prototype_of__,
++    )
++}
++
++/// Kitesurf: whether `object`'s property map is the source of truth for ordinary data updates.
++#[inline]
++fn has_ordinary_data_object_methods(object: &JsObject) -> bool {
++    has_ordinary_get_own_property(object)
++        && has_ordinary_define_own_property(object)
++        && has_ordinary_is_extensible_method(object)
++}
++
++/// Kitesurf: whether an ordinary object's integrity-level operations stay in its property map.
++#[inline]
++fn has_ordinary_integrity_methods(object: &JsObject) -> bool {
++    has_ordinary_data_object_methods(object)
++        && std::ptr::fn_addr_eq(
++            object.vtable().__prevent_extensions__,
++            ORDINARY_INTERNAL_METHODS.__prevent_extensions__,
++        )
++        && std::ptr::fn_addr_eq(
++            object.vtable().__own_property_keys__,
++            ORDINARY_INTERNAL_METHODS.__own_property_keys__,
++        )
++}
++
++/// Kitesurf: insert an absent named data property from a validated fast descriptor.
++#[inline(never)]
++fn define_absent_data_property(
++    properties: &mut PropertyMap,
++    key: &PropertyKey,
++    desc: &PropertyDescriptor,
++) -> bool {
++    let enumerable = desc.enumerable().unwrap_or(false);
++    let configurable = desc.configurable().unwrap_or(false);
++    let writable = desc.writable().unwrap_or(false);
++    let mut slot = Slot::new();
++    if writable && enumerable && configurable {
++        let value = desc.value().cloned().unwrap_or_default();
++        properties.insert_absent_data_with_slot(key, value, &mut slot);
++    } else {
++        let complete = PropertyDescriptor::builder()
++            .value(desc.value().cloned().unwrap_or_default())
++            .writable(writable)
++            .enumerable(enumerable)
++            .configurable(configurable)
++            .build();
++        properties.insert_absent_with_slot(key, complete, &mut slot);
++    }
++    true
++}
++
++/// Kitesurf: update an existing named data property in place from a validated fast descriptor.
++#[inline(never)]
++fn update_existing_data_property(
++    properties: &mut PropertyMap,
++    key: &PropertyKey,
++    slot: Slot,
++    desc: &PropertyDescriptor,
++) -> bool {
++    let attributes = slot.attributes;
++    let configurable = attributes.contains(SlotAttributes::CONFIGURABLE);
++    let enumerable = attributes.contains(SlotAttributes::ENUMERABLE);
++    let writable = attributes.contains(SlotAttributes::WRITABLE);
++    if !configurable {
++        if desc.configurable() == Some(true) {
++            return false;
++        }
++        if let Some(new_enumerable) = desc.enumerable()
++            && new_enumerable != enumerable
++        {
++            return false;
++        }
++        if !writable {
++            if desc.writable() == Some(true) {
++                return false;
++            }
++            if let Some(value) = desc.value() {
++                let Some(current) = properties.storage.get(slot.index as usize) else {
++                    return false;
++                };
++                if !JsValue::same_value(value, current) {
++                    return false;
++                }
++            }
++            return true;
++        }
++    }
++    let new_configurable = desc.configurable().unwrap_or(configurable);
++    let new_enumerable = desc.enumerable().unwrap_or(enumerable);
++    let new_writable = desc.writable().unwrap_or(writable);
++    let mut new_attributes = SlotAttributes::empty();
++    new_attributes.set(SlotAttributes::CONFIGURABLE, new_configurable);
++    new_attributes.set(SlotAttributes::ENUMERABLE, new_enumerable);
++    new_attributes.set(SlotAttributes::WRITABLE, new_writable);
++    if new_attributes == attributes {
++        if let Some(value) = desc.value() {
++            let Some(storage) = properties.storage.get_mut(slot.index as usize) else {
++                return false;
++            };
++            *storage = value.clone();
++        }
++        return true;
++    }
++    let value = match desc.value() {
++        Some(value) => value.clone(),
++        None => {
++            let Some(current) = properties.storage.get(slot.index as usize) else {
++                return false;
++            };
++            current.clone()
++        }
++    };
++    let complete = PropertyDescriptor::builder()
++        .value(value)
++        .writable(new_writable)
++        .enumerable(new_enumerable)
++        .configurable(new_configurable)
++        .build();
++    let mut updated_slot = Slot::new();
++    properties.insert_with_slot(key, complete, &mut updated_slot)
++}
++
++/// Kitesurf: define a named data property directly on an ordinary object. Returns `false` when
++/// the generic `[[DefineOwnProperty]]` path must run for validation or exact errors.
++#[inline(never)]
++fn try_define_ordinary_data_property(
++    object: &JsObject,
++    key: &PropertyKey,
++    desc: &PropertyDescriptor,
++) -> bool {
++    if matches!(key, PropertyKey::Index(_))
++        || desc.is_accessor_descriptor()
++        || !has_ordinary_data_object_methods(object)
++    {
++        return false;
++    }
++    let Ok(mut borrowed) = object.try_borrow_mut() else {
++        return false;
++    };
++    let properties = borrowed.properties_mut();
++    let Some(slot) = properties.shape.lookup(key) else {
++        if !properties.extensible() {
++            return false;
++        }
++        return define_absent_data_property(properties, key, desc);
++    };
++    if slot.attributes.is_accessor_descriptor() {
++        return false;
++    }
++    update_existing_data_property(properties, key, slot, desc)
++}
++
++/// Kitesurf: whether every own indexed property has the requested integrity level.
++#[inline(never)]
++fn indexed_properties_have_integrity(
++    properties: &PropertyMap,
++    frozen: bool,
++) -> bool {
++    match &*properties.indexed_properties {
++        IndexedProperties::DenseI32(elements) => elements.is_empty(),
++        IndexedProperties::DenseF64(elements) => elements.is_empty(),
++        IndexedProperties::DenseElement(elements) => elements.is_empty(),
++        IndexedProperties::SparseElement(elements) => elements.is_empty(),
++        IndexedProperties::SparseProperty(elements) => elements.values().all(|descriptor| {
++            descriptor.configurable() == Some(false)
++                && (!frozen
++                    || !descriptor.is_data_descriptor()
++                    || descriptor.writable() == Some(false))
++        }),
++    }
++}
++
++/// Kitesurf: whether all named property slots have the requested integrity level.
++#[inline]
++fn named_slots_have_integrity(entries: &[(PropertyKey, Slot)], frozen: bool) -> bool {
++    entries.iter().all(|(_, slot)| {
++        !slot.attributes.contains(SlotAttributes::CONFIGURABLE)
++            && (!frozen
++                || slot.attributes.is_accessor_descriptor()
++                || !slot.attributes.contains(SlotAttributes::WRITABLE))
++    })
++}
++
++/// Kitesurf: fast `TestIntegrityLevel` for an ordinary object. Returns `None` when the generic
++/// path must run for exotic internal methods.
++#[inline(never)]
++fn fast_test_integrity_level(object: &JsObject, level: IntegrityLevel) -> Option<bool> {
++    if !has_ordinary_get_own_property(object)
++        || !has_ordinary_is_extensible_method(object)
++        || !std::ptr::fn_addr_eq(
++            object.vtable().__own_property_keys__,
++            ORDINARY_INTERNAL_METHODS.__own_property_keys__,
++        )
++    {
++        return None;
++    }
++    let borrowed = object.try_borrow().ok()?;
++    let properties = borrowed.properties();
++    if properties.extensible() {
++        return Some(false);
++    }
++    let frozen = level.is_frozen();
++    if !indexed_properties_have_integrity(properties, frozen) {
++        return Some(false);
++    }
++    if let Some(shared) = properties.shape.as_shared() {
++        let count = shared.property_count() as usize;
++        let table = shared.property_table().inner().borrow();
++        let entries = table.keys.get(..count)?;
++        return Some(named_slots_have_integrity(entries, frozen));
++    }
++    let unique = properties.shape.as_unique()?;
++    let table = unique.property_table().borrow();
++    Some(named_slots_have_integrity(&table.keys, frozen))
++}
++
++/// Kitesurf: apply the integrity descriptor to one existing key of an ordinary object.
++#[inline(never)]
++fn define_integrity_key(
++    object: &JsObject,
++    key: PropertyKey,
++    frozen: bool,
++    context: &mut Context,
++) -> JsResult<()> {
++    let accessor = if frozen {
++        object
++            .try_borrow()
++            .ok()
++            .and_then(|borrowed| borrowed.properties().shape.lookup(&key))
++            .is_some_and(|slot| slot.attributes.is_accessor_descriptor())
++    } else {
++        true
++    };
++    let descriptor = if frozen && !accessor {
++        PropertyDescriptor::builder()
++            .configurable(false)
++            .writable(false)
++            .build()
++    } else {
++        PropertyDescriptor::builder().configurable(false).build()
++    };
++    if !try_define_ordinary_data_property(object, &key, &descriptor) {
++        object.define_property_or_throw(key, descriptor, context)?;
++    }
++    Ok(())
++}
++
++/// Kitesurf: fast `SetIntegrityLevel` for an ordinary object without indexed properties.
++/// Returns `None` when the generic path must run.
++#[inline(never)]
++fn fast_set_integrity_level(
++    object: &JsObject,
++    level: IntegrityLevel,
++    context: &mut Context,
++) -> JsResult<Option<()>> {
++    if !has_ordinary_integrity_methods(object) {
++        return Ok(None);
++    }
++    let Ok(mut borrowed) = object.try_borrow_mut() else {
++        return Ok(None);
++    };
++    let properties = borrowed.properties_mut();
++    if !properties.indexed_properties.is_empty() {
++        return Ok(None);
++    }
++    properties.set_extensible(false);
++    let keys = properties.shape.keys();
++    drop(borrowed);
++    let frozen = level.is_frozen();
++    for key in keys {
++        define_integrity_key(object, key, frozen, context)?;
++    }
++    Ok(Some(()))
++}
++
+ type ObjectGroupByGroups = IndexMap<PropertyKey, Vec<JsValue>, BuildHasherDefault<FxHasher>>;
+
+ enum ObjectGroupByOutcome {
+@@ -1426,7 +1722,11 @@ impl OrdinaryObject {
+         let obj = this.to_object(context)?;
+
+         // 2. Return ? O.[[GetPrototypeOf]]().
+-        let proto = obj.__get_prototype_of__(&mut InternalMethodPropertyContext::new(context))?;
++        let proto = if has_ordinary_get_prototype_of_method(&obj) {
++            obj.prototype()
++        } else {
++            obj.__get_prototype_of__(&mut InternalMethodPropertyContext::new(context))?
++        };
+
+         Ok(proto.map_or(JsValue::null(), JsValue::new))
+     }
+@@ -1860,12 +2160,15 @@ impl OrdinaryObject {
+         }
+
+         // 1. Let obj be ? ToObject(O).
+-        let obj = args[0].clone().to_object(context)?;
++        let obj = args[0].to_object(context)?;
+
+         // 2. Return ? obj.[[GetPrototypeOf]]().
+-        Ok(obj
+-            .__get_prototype_of__(&mut InternalMethodPropertyContext::new(context))?
+-            .map_or(JsValue::null(), JsValue::new))
++        let proto = if has_ordinary_get_prototype_of_method(&obj) {
++            obj.prototype()
++        } else {
++            obj.__get_prototype_of__(&mut InternalMethodPropertyContext::new(context))?
++        };
++        Ok(proto.map_or(JsValue::null(), JsValue::new))
+     }
+
+     /// Set the `prototype` of an object.
+@@ -1953,11 +2256,16 @@ impl OrdinaryObject {
+                 .unwrap_or(&JsValue::undefined())
+                 .to_property_key(context)?;
+             let desc_arg = args.get_or_undefined(2);
+-            let desc = match desc_arg
+-                .with_object(|obj| fast_ordinary_property_descriptor(obj, context))
++            let desc = if let Some(desc) = desc_arg
++                .with_object(|obj| fast_ordinary_property_descriptor(obj))
++                .flatten()
+             {
+-                Some(Some(desc)) => desc,
+-                _ => desc_arg.to_property_descriptor(context)?,
++                if try_define_ordinary_data_property(&object, &key, &desc) {
++                    return Ok(object.into());
++                }
++                desc
++            } else {
++                desc_arg.to_property_descriptor(context)?
+             };
+
+             object.define_property_or_throw(key, desc, context)?;
+@@ -2131,9 +2439,7 @@ impl OrdinaryObject {
+     /// Whether `object` has own property `key` when its property map is authoritative.
+     /// `None` when the generic `[[GetOwnProperty]]` path must run.
+     fn fast_own_property_exists(object: &JsObject, key: &PropertyKey) -> Option<bool> {
+-        if !matches!(key, PropertyKey::String(_) | PropertyKey::Index(_))
+-            || !has_ordinary_get_own_property(object)
+-        {
++        if !has_ordinary_get_own_property(object) {
+             return None;
+         }
+         Some(object.borrow().properties().contains_key(key))
+@@ -2451,10 +2757,12 @@ impl OrdinaryObject {
+
+         if let Some(o) = o.as_object() {
+             // 2. Let status be ? SetIntegrityLevel(O, sealed).
+-            let status = o.set_integrity_level(IntegrityLevel::Sealed, context)?;
+-            // 3. If status is false, throw a TypeError exception.
+-            if !status {
+-                return Err(js_error!(TypeError: "cannot seal object"));
++            if fast_set_integrity_level(&o, IntegrityLevel::Sealed, context)?.is_none() {
++                let status = o.set_integrity_level(IntegrityLevel::Sealed, context)?;
++                // 3. If status is false, throw a TypeError exception.
++                if !status {
++                    return Err(js_error!(TypeError: "cannot seal object"));
++                }
+             }
+         }
+         // 1. If Type(O) is not Object, return O.
+@@ -2476,6 +2784,9 @@ impl OrdinaryObject {
+         // 1. If Type(O) is not Object, return true.
+         // 2. Return ? TestIntegrityLevel(O, sealed).
+         if let Some(o) = o.as_object() {
++            if let Some(result) = fast_test_integrity_level(&o, IntegrityLevel::Sealed) {
++                return Ok(result.into());
++            }
+             Ok(o.test_integrity_level(IntegrityLevel::Sealed, context)?
+                 .into())
+         } else {
+@@ -2496,10 +2807,12 @@ impl OrdinaryObject {
+
+         if let Some(o) = o.as_object() {
+             // 2. Let status be ? SetIntegrityLevel(O, frozen).
+-            let status = o.set_integrity_level(IntegrityLevel::Frozen, context)?;
+-            // 3. If status is false, throw a TypeError exception.
+-            if !status {
+-                return Err(js_error!(TypeError: "cannot freeze object"));
++            if fast_set_integrity_level(&o, IntegrityLevel::Frozen, context)?.is_none() {
++                let status = o.set_integrity_level(IntegrityLevel::Frozen, context)?;
++                // 3. If status is false, throw a TypeError exception.
++                if !status {
++                    return Err(js_error!(TypeError: "cannot freeze object"));
++                }
+             }
+         }
+         // 1. If Type(O) is not Object, return O.
+@@ -2521,6 +2834,9 @@ impl OrdinaryObject {
+         // 1. If Type(O) is not Object, return true.
+         // 2. Return ? TestIntegrityLevel(O, frozen).
+         if let Some(o) = o.as_object() {
++            if let Some(result) = fast_test_integrity_level(&o, IntegrityLevel::Frozen) {
++                return Ok(result.into());
++            }
+             Ok(o.test_integrity_level(IntegrityLevel::Frozen, context)?
+                 .into())
+         } else {
+@@ -2802,7 +3118,14 @@ fn collect_define_property_descriptor(
+         let desc_obj = props.get(next_key.clone(), context)?;
+
+         // ii. Let desc be ? ToPropertyDescriptor(descObj).
+-        let desc = desc_obj.to_property_descriptor(context)?;
++        let desc = if let Some(desc) = desc_obj
++            .with_object(|obj| fast_ordinary_property_descriptor(obj))
++            .flatten()
++        {
++            desc
++        } else {
++            desc_obj.to_property_descriptor(context)?
++        };
+
+         // iii. Append the pair (a two element List) consisting of nextKey and desc to the end of descriptors.
+         descriptors.push((next_key, desc));
+@@ -2823,7 +3146,9 @@ fn apply_define_property_descriptors(
+     // b. Let desc be the second element of pair.
+     for (p, d) in descriptors {
+         // c. Perform ? DefinePropertyOrThrow(O, P, desc).
+-        object.define_property_or_throw(p, d, context)?;
++        if !try_define_ordinary_data_property(object, &p, &d) {
++            object.define_property_or_throw(p, d, context)?;
++        }
+     }
+
+     // 7. Return O.
+diff --git a/src/builtins/object/tests.rs b/src/builtins/object/tests.rs
+index e4e2aa1..6d20ff0 100644
+--- a/src/builtins/object/tests.rs
++++ b/src/builtins/object/tests.rs
+@@ -1222,3 +1222,414 @@ fn object_has_own_checks_own_properties_only() {
+         TestAction::assert("!object.hasOwnProperty('missing')"),
+     ]);
+ }
++
++#[test]
++fn object_create_null_prototype_and_properties() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const nullProto = Object.create(null);
++            const proto = { inherited: 7 };
++            const child = Object.create(proto, {
++                a: {
++                    value: 1,
++                    writable: true,
++                    enumerable: true,
++                    configurable: true,
++                },
++                b: { value: 2 },
++            });
++            const getterChild = Object.create(null, {
++                get p() {
++                    return { value: 9, enumerable: true };
++                },
++            });
++        "#}),
++        TestAction::assert("Object.getPrototypeOf(nullProto) === null"),
++        TestAction::assert("!Object.hasOwn(nullProto, 'toString')"),
++        TestAction::assert("Object.getPrototypeOf(child) === proto"),
++        TestAction::assert("Object.getPrototypeOf(getterChild) === null"),
++        TestAction::assert("child.inherited === 7 && child.a === 1 && child.b === 2"),
++        TestAction::assert(r#"arrayEquals(Object.keys(child), ["a"])"#),
++        TestAction::assert(indoc! {r#"
++            (() => {
++                const a = Object.getOwnPropertyDescriptor(child, "a");
++                const b = Object.getOwnPropertyDescriptor(child, "b");
++                return a.writable && a.enumerable && a.configurable
++                    && !b.writable && !b.enumerable && !b.configurable
++                    && b.value === 2;
++            })()
++        "#}),
++        TestAction::assert("getterChild.p === 9"),
++        TestAction::assert(r#"Object.keys(getterChild).join() === "p""#),
++    ]);
++}
++
++#[test]
++fn object_has_own_handles_symbols_indices_strings_and_proxies() {
++    run_test_actions([
++        TestAction::run(indoc! {r#"
++            const symbol = Symbol("s");
++            const otherSymbol = Symbol("t");
++            const proto = { inherited: 1 };
++            const object = Object.create(proto);
++            object.own = 2;
++            object[0] = 5;
++            object[10] = 6;
++            object[symbol] = 7;
++            Object.defineProperty(object, "hidden", { value: 3 });
++            const text = "abc";
++            const textObject = new String("abc");
++            let proxyCalls = 0;
++            const proxy = new Proxy({ trapKey: 1 }, {
++                getOwnPropertyDescriptor(target, key) {
++                    proxyCalls++;
++                    if (key === "trapKey") {
++                        return {
++                            value: target[key],
++                            writable: true,
++                            enumerable: true,
++                            configurable: true,
++                        };
++                    }
++                    return undefined;
++                },
++            });
++        "#}),
++        TestAction::assert("Object.hasOwn(object, symbol)"),
++        TestAction::assert("object.hasOwnProperty(symbol)"),
++        TestAction::assert("!Object.hasOwn(object, otherSymbol)"),
++        TestAction::assert("!object.hasOwnProperty(otherSymbol)"),
++        TestAction::assert("Object.hasOwn(object, 'own')"),
++        TestAction::assert("Object.hasOwn(object, 'hidden')"),
++        TestAction::assert("!Object.hasOwn(object, 'inherited')"),
++        TestAction::assert("!object.hasOwnProperty('inherited')"),
++        TestAction::assert("Object.hasOwn(object, '0')"),
++        TestAction::assert("object.hasOwnProperty('0')"),
++        TestAction::assert("Object.hasOwn(object, 10)"),
++        TestAction::assert("!Object.hasOwn(object, '01')"),
++        TestAction::assert("!Object.hasOwn(object, '1000')"),
++        TestAction::assert("Object.hasOwn(text, '0')"),
++        TestAction::assert("Object.hasOwn(text, 'length')"),
++        TestAction::assert("!Object.hasOwn(text, '3')"),
++        TestAction::assert("Object.prototype.hasOwnProperty.call(text, '1')"),
++        TestAction::assert("text.hasOwnProperty('length')"),
++        TestAction::assert("Object.hasOwn(textObject, '0')"),
++        TestAction::assert("Object.hasOwn(textObject, 'length')"),
++        TestAction::assert("Object.hasOwn(proxy, 'trapKey')"),
++        TestAction::assert("!Object.hasOwn(proxy, 'missing')"),
++        TestAction::assert("Object.prototype.hasOwnProperty.call(proxy, 'trapKey')"),
++        TestAction::assert("proxyCalls === 3"),
++    ]);
++}
++
++#[test]
++fn object_define_property_fast_path_negative_controls() {
++    run_test_actions([
++        TestAction::run(indoc! {r#"
++            const log = [];
++            const object = {};
++            Object.defineProperty(object, "a", {
++                value: 1,
++                writable: true,
++                enumerable: true,
++                configurable: true,
++            });
++            Object.defineProperty(object, "a", {
++                value: 2,
++                writable: true,
++                enumerable: true,
++                configurable: true,
++            });
++            let descriptorGetterCalls = 0;
++            Object.defineProperty(object, "b", {
++                get value() {
++                    descriptorGetterCalls++;
++                    return 5;
++                },
++                enumerable: true,
++            });
++            Object.defineProperty(Object.prototype, "writable", {
++                value: true,
++                configurable: true,
++            });
++            let inheritedWritable = false;
++            try {
++                Object.defineProperty(object, "c", { value: 6 });
++                inheritedWritable = Object.getOwnPropertyDescriptor(object, "c").writable;
++            } finally {
++                delete Object.prototype.writable;
++            }
++            Object.defineProperty(Object.prototype, "get", {
++                value: undefined,
++                configurable: true,
++            });
++            let inheritedGetThrew = false;
++            try {
++                Object.defineProperty(object, "d", { value: 7 });
++            } catch (error) {
++                inheritedGetThrew = error instanceof TypeError;
++            } finally {
++                delete Object.prototype.get;
++            }
++            let invalidDataAccessorThrew = false;
++            try {
++                Object.defineProperty(object, "e", { value: 8, get: undefined });
++            } catch (error) {
++                invalidDataAccessorThrew = error instanceof TypeError;
++            }
++            let invalidGetterThrew = false;
++            try {
++                Object.defineProperty(object, "e", { get: 5 });
++            } catch (error) {
++                invalidGetterThrew = error instanceof TypeError;
++            }
++            let nonObjectDescriptorThrew = false;
++            try {
++                Object.defineProperty(object, "e", 1);
++            } catch (error) {
++                nonObjectDescriptorThrew = error instanceof TypeError;
++            }
++            Object.defineProperty(object, "locked", {
++                value: 10,
++                writable: true,
++                enumerable: true,
++                configurable: false,
++            });
++            Object.defineProperty(object, "locked", { value: 11, writable: false });
++            let configurableThrew = false;
++            try {
++                Object.defineProperty(object, "locked", { configurable: true });
++            } catch (error) {
++                configurableThrew = error instanceof TypeError;
++            }
++            let valueThrew = false;
++            try {
++                Object.defineProperty(object, "locked", { value: 12 });
++            } catch (error) {
++                valueThrew = error instanceof TypeError;
++            }
++            let enumerableThrew = false;
++            try {
++                Object.defineProperty(object, "locked", { enumerable: false });
++            } catch (error) {
++                enumerableThrew = error instanceof TypeError;
++            }
++            Object.defineProperty(object, "locked", { value: 11 });
++            Object.defineProperty(object, "ro", {
++                value: 1,
++                writable: false,
++                configurable: true,
++            });
++            Object.defineProperty(object, "ro", { value: 2 });
++            const nonExtensible = Object.preventExtensions({});
++            let nonExtensibleThrew = false;
++            try {
++                Object.defineProperty(nonExtensible, "x", { value: 1 });
++            } catch (error) {
++                nonExtensibleThrew = error instanceof TypeError;
++            }
++            const symbol = Symbol("d");
++            Object.defineProperty(object, symbol, { value: 3, enumerable: true });
++            Object.defineProperty(object, "0", {
++                value: 4,
++                writable: true,
++                enumerable: true,
++                configurable: true,
++            });
++            let accessorValue = 1;
++            Object.defineProperty(object, "acc", {
++                get() {
++                    return accessorValue;
++                },
++                configurable: true,
++            });
++            accessorValue = 2;
++            Object.defineProperty(object, "acc", {
++                get() {
++                    return 4;
++                },
++                configurable: true,
++            });
++            const logProxyKey = [];
++            const proxy = new Proxy({}, {
++                defineProperty(target, key, desc) {
++                    logProxyKey.push(String(key));
++                    target[key] = desc.value;
++                    return true;
++                },
++            });
++            Object.defineProperty(proxy, "px", { value: 3 });
++        "#}),
++        TestAction::assert("object.a === 2 && object.b === 5 && object.c === 6"),
++        TestAction::assert("descriptorGetterCalls === 1"),
++        TestAction::assert("inheritedWritable === true"),
++        TestAction::assert("inheritedGetThrew"),
++        TestAction::assert("invalidDataAccessorThrew && invalidGetterThrew"),
++        TestAction::assert("nonObjectDescriptorThrew"),
++        TestAction::assert("!Object.hasOwn(object, 'd') && !Object.hasOwn(object, 'e')"),
++        TestAction::assert("object.locked === 11"),
++        TestAction::assert("configurableThrew && valueThrew && enumerableThrew"),
++        TestAction::assert(indoc! {r#"
++            (() => {
++                const locked = Object.getOwnPropertyDescriptor(object, "locked");
++                return locked.value === 11
++                    && !locked.writable
++                    && !locked.configurable
++                    && locked.enumerable;
++            })()
++        "#}),
++        TestAction::assert("object.ro === 2"),
++        TestAction::assert("nonExtensibleThrew && !Object.hasOwn(nonExtensible, 'x')"),
++        TestAction::assert("object[symbol] === 3 && object[0] === 4"),
++        TestAction::assert("object.acc === 4"),
++        TestAction::assert(
++            r#"Object.getOwnPropertyDescriptor(object, "b").enumerable === true"#,
++        ),
++        TestAction::assert("proxy.px === 3 && logProxyKey.join() === 'px'"),
++    ]);
++}
++
++#[test]
++fn object_assign_negative_controls() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const log = [];
++            const target = Object.defineProperty({}, "a", {
++                set(value) {
++                    log.push("set-a:" + value);
++                },
++                configurable: true,
++            });
++            const source = {
++                a: 1,
++                get b() {
++                    log.push("get-b");
++                    return 2;
++                },
++            };
++            const assigned = Object.assign(target, source, { c: 3 });
++            const nonExtensible = Object.preventExtensions({});
++            let threwOnNonExtensible = false;
++            try {
++                Object.assign(nonExtensible, { x: 1 });
++            } catch (error) {
++                threwOnNonExtensible = error instanceof TypeError;
++            }
++            const sourceProxyLog = [];
++            const sourceProxy = new Proxy({ p: 1 }, {
++                ownKeys(inner) {
++                    sourceProxyLog.push("ownKeys");
++                    return ["p"];
++                },
++                getOwnPropertyDescriptor(inner, key) {
++                    sourceProxyLog.push("desc:" + key);
++                    return {
++                        value: inner[key],
++                        writable: true,
++                        enumerable: true,
++                        configurable: true,
++                    };
++                },
++                get(inner, key) {
++                    sourceProxyLog.push("get:" + key);
++                    return inner[key];
++                },
++            });
++            const targetProxyLog = [];
++            const targetProxy = new Proxy({}, {
++                set(inner, key, value) {
++                    targetProxyLog.push("set:" + key);
++                    inner[key] = value;
++                    return true;
++                },
++            });
++            Object.assign(targetProxy, sourceProxy);
++        "#}),
++        TestAction::assert("assigned === target"),
++        TestAction::assert(r#"arrayEquals(log, ["set-a:1", "get-b"])"#),
++        TestAction::assert("target.a === undefined && target.b === 2 && target.c === 3"),
++        TestAction::assert("threwOnNonExtensible && !Object.hasOwn(nonExtensible, 'x')"),
++        TestAction::assert(
++            r#"sourceProxyLog.join() === "ownKeys,desc:p,get:p""#,
++        ),
++        TestAction::assert("targetProxyLog.join() === 'set:p' && targetProxy.p === 1"),
++    ]);
++}
++
++#[test]
++fn object_get_prototype_of_fast_path_controls() {
++    run_test_actions([
++        TestAction::run(indoc! {r#"
++            const proto = { x: 1 };
++            const child = Object.create(proto);
++            const nullProto = Object.create(null);
++            let proxyCalls = 0;
++            const proxy = new Proxy({}, {
++                getPrototypeOf() {
++                    proxyCalls++;
++                    return proto;
++                },
++            });
++        "#}),
++        TestAction::assert("Object.getPrototypeOf(child) === proto"),
++        TestAction::assert("Object.getPrototypeOf(nullProto) === null"),
++        TestAction::assert("Object.getPrototypeOf({}) === Object.prototype"),
++        TestAction::assert("Object.getPrototypeOf(1) === Number.prototype"),
++        TestAction::assert(r#"Object.getPrototypeOf("s") === String.prototype"#),
++        TestAction::assert("Object.getPrototypeOf(proxy) === proto && proxyCalls === 1"),
++        TestAction::assert("child.__proto__ === proto"),
++    ]);
++}
++
++#[test]
++fn object_integrity_fast_path_controls() {
++    run_test_actions([
++        TestAction::run(indoc! {r#"
++            const proto = { shared: 1 };
++            const object = Object.create(proto);
++            object.a = 1;
++            object[0] = 5;
++            Object.defineProperty(object, "hidden", {
++                value: 2,
++                writable: true,
++                configurable: true,
++            });
++            const sealedAccessor = {};
++            Object.defineProperty(sealedAccessor, "acc", {
++                get() {
++                    return 3;
++                },
++                configurable: true,
++            });
++            Object.seal(sealedAccessor);
++            const sealed = { a: 1 };
++            Object.seal(sealed);
++            const extensible = { a: 1 };
++            const prevented = Object.preventExtensions({});
++            Object.freeze(object);
++            const array = [1, 2];
++            Object.freeze(array);
++        "#}),
++        TestAction::assert("Object.isFrozen(object) && Object.isSealed(object)"),
++        TestAction::assert("!Object.isFrozen(sealed) && Object.isSealed(sealed)"),
++        TestAction::assert("sealed.a === 1"),
++        TestAction::assert("Object.isFrozen(sealedAccessor) && Object.isSealed(sealedAccessor)"),
++        TestAction::assert("!Object.isFrozen(extensible) && !Object.isSealed(extensible)"),
++        TestAction::assert("Object.isFrozen(prevented) && Object.isSealed(prevented)"),
++        TestAction::assert("Object.isFrozen(array) && Object.isSealed(array)"),
++        TestAction::assert(indoc! {r#"
++            (() => {
++                const a = Object.getOwnPropertyDescriptor(object, "a");
++                const zero = Object.getOwnPropertyDescriptor(object, "0");
++                return object.a === 1
++                    && !a.writable
++                    && !a.configurable
++                    && !zero.writable
++                    && !zero.configurable
++                    && Object.getPrototypeOf(object) === proto;
++            })()
++        "#}),
++    ]);
++}

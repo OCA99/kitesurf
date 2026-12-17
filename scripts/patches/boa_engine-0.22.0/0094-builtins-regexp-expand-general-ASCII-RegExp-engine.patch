@@ -1,0 +1,1194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 21:14:46 +0000
+Subject: [PATCH] builtins/regexp: expand general ASCII RegExp engine
+
+---
+ src/builtins/regexp/mod.rs | 977 +++++++++++++++++++++++++++++++++++--
+ 1 file changed, 929 insertions(+), 48 deletions(-)
+
+diff --git a/src/builtins/regexp/mod.rs b/src/builtins/regexp/mod.rs
+index f48f197..8de418c 100644
+--- a/src/builtins/regexp/mod.rs
++++ b/src/builtins/regexp/mod.rs
+@@ -46,22 +46,27 @@ pub(crate) use regexp_string_iterator::RegExpStringIterator;
+ #[cfg(test)]
+ mod tests;
+
+-/// Kitesurf: single-digit match strings shared by the functional replace callbacks.
+-static DIGIT_STRINGS: [StaticString; 10] = [
+-    StaticString::new(js_str!("0")),
+-    StaticString::new(js_str!("1")),
+-    StaticString::new(js_str!("2")),
+-    StaticString::new(js_str!("3")),
+-    StaticString::new(js_str!("4")),
+-    StaticString::new(js_str!("5")),
+-    StaticString::new(js_str!("6")),
+-    StaticString::new(js_str!("7")),
+-    StaticString::new(js_str!("8")),
+-    StaticString::new(js_str!("9")),
+-];
++/// Kitesurf: every single-code-unit Latin-1 string, shared by match results.
++static BYTE_STRINGS: [[u8; 1]; 256] = {
++    let mut bytes = [[0u8]; 256];
++    let mut index = 0;
++    while index < 256 {
++        bytes[index][0] = index as u8;
++        index += 1;
++    }
++    bytes
++};
+
+-/// Kitesurf: the slash match string shared by exec, split and replace results.
+-static SLASH_STRING: StaticString = StaticString::new(js_str!("/"));
++/// Kitesurf: static strings for each of the 256 single Latin-1 code units.
++static BYTE_STATIC_STRINGS: [StaticString; 256] = {
++    let mut strings = [StaticString::new(JsStr::latin1(b"")); 256];
++    let mut index = 0;
++    while index < 256 {
++        strings[index] = StaticString::new(JsStr::latin1(&BYTE_STRINGS[index]));
++        index += 1;
++    }
++    strings
++};
+
+ /// Kitesurf: one match or capture substring, reusing the static single-char strings.
+ fn match_substring(source: &JsString, start: usize, end: usize) -> JsString {
+@@ -69,17 +74,23 @@ fn match_substring(source: &JsString, start: usize, end: usize) -> JsString {
+         return JsString::default();
+     }
+     if end == start + 1 {
+-        if let Some(bytes) = source.as_str().as_latin1() {
+-            let byte = bytes[start];
+-            if byte.is_ascii_digit() {
+-                return JsString::from_static(&DIGIT_STRINGS[usize::from(byte - b'0')]);
++        match source.as_str().variant() {
++            JsStrVariant::Latin1(bytes) => {
++                let byte = bytes[start];
++                return JsString::from_static(&BYTE_STATIC_STRINGS[usize::from(byte)]);
+             }
+-            if byte == b'/' {
+-                return JsString::from_static(&SLASH_STRING);
++            JsStrVariant::Utf16(units) => {
++                let unit = units[start];
++                if unit <= 0xFF {
++                    return JsString::from_static(&BYTE_STATIC_STRINGS[usize::from(unit as u8)]);
++                }
+             }
+         }
+     }
+-    source.get_expect(start..end)
++    if start == 0 && end == source.len() {
++        return source.clone_ref();
++    }
++    source.slice(start, end)
+ }
+
+ /// Kitesurf: the `%RegExp.prototype%` properties the regexp fast paths pin.
+@@ -283,6 +294,45 @@ impl FastLiteral {
+     }
+ }
+
++/// Kitesurf: `^LIT.*$`, matched line by line without `regress`.
++#[derive(Debug, Clone, Copy)]
++struct FastLineLiteral {
++    literal: FastLiteral,
++    multiline: bool,
++}
++
++impl FastLineLiteral {
++    fn parse(pattern: JsStr<'_>, flags: RegExpFlags) -> Option<Self> {
++        if flags.contains(RegExpFlags::DOT_ALL) {
++            return None;
++        }
++        let len = pattern.len();
++        if len < 5
++            || pattern.get(0)? != 0x5E
++            || pattern.get(len - 3)? != 0x2E
++            || pattern.get(len - 2)? != 0x2A
++            || pattern.get(len - 1)? != 0x24
++        {
++            return None;
++        }
++        let literal = FastLiteral::parse(pattern.get(1..len - 3)?, flags)?;
++        Some(Self {
++            literal,
++            multiline: flags.contains(RegExpFlags::MULTILINE),
++        })
++    }
++}
++
++/// Kitesurf: whether `unit` is an ECMAScript line terminator.
++fn is_line_terminator_unit(unit: u16) -> bool {
++    matches!(unit, 0x0A | 0x0D | 0x2028 | 0x2029)
++}
++
++/// Kitesurf: whether a Latin-1 byte is an ECMAScript line terminator.
++fn is_line_terminator_byte(byte: u8) -> bool {
++    matches!(byte, 0x0A | 0x0D)
++}
++
+ fn hex_digit(unit: u16) -> Option<u8> {
+     match unit {
+         0x30..=0x39 => Some((unit - 0x30) as u8),
+@@ -450,6 +500,16 @@ impl FastClass {
+         })
+     }
+
++    /// Kitesurf: a single capturing group around one simple class, e.g. `(\d+)`.
++    fn parse_captured(pattern: JsStr<'_>, flags: RegExpFlags) -> Option<Self> {
++        let len = pattern.len();
++        if len < 3 || pattern.get(0)? != 0x28 || pattern.get(len - 1)? != 0x29 {
++            return None;
++        }
++        let inner = pattern.get(1..len - 1)?;
++        Self::parse(inner, flags)
++    }
++
+     #[inline(never)]
+     fn matches(&self, unit: u16) -> bool {
+         let member = if unit <= 0xFF {
+@@ -462,6 +522,54 @@ impl FastClass {
+     }
+ }
+
++/// Kitesurf: a single-class capturing group, one separator byte and a backreference.
++#[derive(Debug, Clone, Copy)]
++struct FastBackref {
++    class: FastClass,
++    sep: u8,
++}
++
++impl FastBackref {
++    /// Kitesurf: parses `(C)sep\1` or `(C+)sep\1` where `C` is a simple class.
++    fn parse(pattern: JsStr<'_>, flags: RegExpFlags) -> Option<Self> {
++        if flags.contains(RegExpFlags::IGNORE_CASE)
++            || flags.contains(RegExpFlags::UNICODE)
++            || flags.contains(RegExpFlags::UNICODE_SETS)
++        {
++            return None;
++        }
++        let len = pattern.len();
++        if len < 7
++            || pattern.get(0)? != 0x28
++            || pattern.get(len - 4)? != 0x29
++            || pattern.get(len - 2)? != 0x5C
++            || pattern.get(len - 1)? != 0x31
++        {
++            return None;
++        }
++        let class = FastClass::parse(pattern.get(1..len - 4)?, flags)?;
++        if !matches!(class.quant, ClassQuant::One | ClassQuant::Plus) {
++            return None;
++        }
++        let sep_unit = pattern.get(len - 3)?;
++        if sep_unit == 0x5C || sep_unit > 0xFF {
++            return None;
++        }
++        let sep = sep_unit as u8;
++        if sep < 0x80 && is_regex_syntax(sep) {
++            return None;
++        }
++        // A separator inside the class would let shorter captures end mid-run.
++        if class.matches(sep_unit) {
++            return None;
++        }
++        Some(Self { class, sep })
++    }
++}
++
++/// Kitesurf: longest class run the backreference fast path scans before deferring.
++const FAST_BACKREF_RUN_MAX: usize = 64;
++
+ #[inline(never)]
+ fn fold_ascii_class(bits: &mut [u8; 32]) {
+     for upper in b'A'..=b'Z' {
+@@ -519,6 +627,9 @@ enum FastPath {
+     None,
+     Literal(FastLiteral),
+     Class(FastClass),
++    Capture(FastClass),
++    Backref(FastBackref),
++    Line(FastLineLiteral),
+ }
+
+ impl FastPath {
+@@ -526,18 +637,55 @@ impl FastPath {
+         if let Some(literal) = FastLiteral::parse(pattern, flags) {
+             return Self::Literal(literal);
+         }
++        if let Some(line) = FastLineLiteral::parse(pattern, flags) {
++            return Self::Line(line);
++        }
+         if let Some(class) = FastClass::parse(pattern, flags) {
+             return Self::Class(class);
+         }
++        if let Some(class) = FastClass::parse_captured(pattern, flags) {
++            return Self::Capture(class);
++        }
++        if let Some(backref) = FastBackref::parse(pattern, flags) {
++            return Self::Backref(backref);
++        }
+         Self::None
+     }
++
++    fn is_capture(&self) -> bool {
++        matches!(self, Self::Capture(_))
++    }
++}
++
++/// Kitesurf: a fast-path range that may carry the single capturing group.
++enum FastFound {
++    Range(Range),
++    Capture { range: Range, capture: Range },
++}
++
++impl FastFound {
++    fn range(&self) -> Range {
++        match self {
++            Self::Range(range) | Self::Capture { range, .. } => range.clone(),
++        }
++    }
++
++    fn into_match_value(self) -> MatchValue {
++        match self {
++            Self::Range(range) => MatchValue::Literal(range),
++            Self::Capture { range, capture } => MatchValue::Capture {
++                range,
++                captures: [Some(capture)],
++            },
++        }
++    }
+ }
+
+ /// Kitesurf: outcome of trying the fast path for one search.
+ enum FastMatch {
+     Fallback,
+     NoMatch,
+-    Found(Range),
++    Found(FastFound),
+ }
+
+ /// Kitesurf: a compiled matcher with its optional fast path.
+@@ -556,10 +704,18 @@ impl<'a> Matcher<'a> {
+         let range = match self.fast {
+             FastPath::None => return FastMatch::Fallback,
+             FastPath::Literal(literal) => find_literal_bytes(haystack, start, literal.as_bytes()),
+-            FastPath::Class(class) => find_class_bytes(haystack, start, class),
++            FastPath::Class(class) | FastPath::Capture(class) => {
++                find_class_bytes(haystack, start, class)
++            }
++            FastPath::Backref(backref) => {
++                return find_backref_bytes(haystack, start, backref);
++            }
++            FastPath::Line(line) => {
++                find_line_literal_bytes(haystack, start, line.literal.as_bytes(), line.multiline)
++            }
+         };
+         match range {
+-            Some(range) => FastMatch::Found(range),
++            Some(range) => FastMatch::Found(self.found(range)),
+             None => FastMatch::NoMatch,
+         }
+     }
+@@ -568,33 +724,104 @@ impl<'a> Matcher<'a> {
+         let range = match self.fast {
+             FastPath::None => return FastMatch::Fallback,
+             FastPath::Literal(literal) => find_literal_units(units, start, literal.as_bytes()),
+-            FastPath::Class(class) => find_class_units(units, start, class),
++            FastPath::Class(class) | FastPath::Capture(class) => {
++                find_class_units(units, start, class)
++            }
++            FastPath::Backref(backref) => {
++                return find_backref_units(units, start, backref);
++            }
++            FastPath::Line(line) => {
++                find_line_literal_units(units, start, line.literal.as_bytes(), line.multiline)
++            }
+         };
+         match range {
+-            Some(range) => FastMatch::Found(range),
++            Some(range) => FastMatch::Found(self.found(range)),
+             None => FastMatch::NoMatch,
+         }
+     }
++
++    /// Kitesurf: fast-path match anchored at `start` (sticky semantics).
++    fn match_at_bytes(&self, haystack: &[u8], start: usize) -> FastMatch {
++        let range = match self.fast {
++            FastPath::None => return FastMatch::Fallback,
++            FastPath::Literal(literal) => {
++                match_at_literal_bytes(haystack, start, literal.as_bytes())
++            }
++            FastPath::Class(class) | FastPath::Capture(class) => {
++                match_at_class_bytes(haystack, start, class)
++            }
++            FastPath::Backref(backref) => {
++                return match_at_backref_bytes(haystack, start, backref);
++            }
++            FastPath::Line(line) => match_at_line_literal_bytes(
++                haystack,
++                start,
++                line.literal.as_bytes(),
++                line.multiline,
++            ),
++        };
++        match range {
++            Some(range) => FastMatch::Found(self.found(range)),
++            None => FastMatch::NoMatch,
++        }
++    }
++
++    /// Kitesurf: fast-path match anchored at `start` (sticky semantics).
++    fn match_at_units(&self, units: &[u16], start: usize) -> FastMatch {
++        let range = match self.fast {
++            FastPath::None => return FastMatch::Fallback,
++            FastPath::Literal(literal) => match_at_literal_units(units, start, literal.as_bytes()),
++            FastPath::Class(class) | FastPath::Capture(class) => {
++                match_at_class_units(units, start, class)
++            }
++            FastPath::Backref(backref) => {
++                return match_at_backref_units(units, start, backref);
++            }
++            FastPath::Line(line) => match_at_line_literal_units(
++                units,
++                start,
++                line.literal.as_bytes(),
++                line.multiline,
++            ),
++        };
++        match range {
++            Some(range) => FastMatch::Found(self.found(range)),
++            None => FastMatch::NoMatch,
++        }
++    }
++
++    fn found(&self, range: Range) -> FastFound {
++        if self.fast.is_capture() {
++            let capture = range.clone();
++            FastFound::Capture { range, capture }
++        } else {
++            FastFound::Range(range)
++        }
++    }
+ }
+
+-/// Kitesurf: one match result, either from `regress` or the pure-literal fast path.
++/// Kitesurf: one match result, either from `regress` or the fast path.
+ enum MatchValue {
+     Regex(regress::Match),
+     Literal(Range),
++    Capture {
++        range: Range,
++        captures: [Option<Range>; 1],
++    },
+ }
+
+ impl MatchValue {
+     fn start(&self) -> usize {
+         match self {
+             Self::Regex(m) => m.start(),
+-            Self::Literal(range) => range.start,
++            Self::Literal(range) | Self::Capture { range, .. } => range.start,
+         }
+     }
+
+     fn end(&self) -> usize {
+         match self {
+             Self::Regex(m) => m.end(),
+-            Self::Literal(range) => range.end,
++            Self::Literal(range) | Self::Capture { range, .. } => range.end,
+         }
+     }
+
+@@ -602,13 +829,14 @@ impl MatchValue {
+         match self {
+             Self::Regex(m) => &m.captures,
+             Self::Literal(_) => &[],
++            Self::Capture { captures, .. } => captures,
+         }
+     }
+
+     fn has_named_groups(&self) -> bool {
+         match self {
+             Self::Regex(m) => m.named_groups().next().is_some(),
+-            Self::Literal(_) => false,
++            Self::Literal(_) | Self::Capture { .. } => false,
+         }
+     }
+ }
+@@ -1911,11 +2139,19 @@ fn build_exec_result_array(
+     let n = match_value.captures().len();
+
+     let mut elements: ThinVec<JsValue> = ThinVec::with_capacity(n + 1);
+-    elements.push(match_substring(input, start, end).into());
++    let matched: JsValue = match_substring(input, start, end).into();
++    elements.push(matched.clone());
+     for capture in match_value.captures() {
+-        let captured_value = capture.as_ref().map_or_else(JsValue::undefined, |range| {
+-            match_substring(input, range.start, range.end).into()
+-        });
++        let captured_value = capture.as_ref().map_or_else(
++            JsValue::undefined,
++            |range| {
++                if range.start == start && range.end == end {
++                    matched.clone()
++                } else {
++                    match_substring(input, range.start, range.end).into()
++                }
++            },
++        );
+         elements.push(captured_value);
+     }
+
+@@ -2804,10 +3040,12 @@ fn build_exec_result_array(
+         let mut q = 0usize;
+
+         while q < size {
+-            let Some(match_value) = subject
+-                .find(matcher, q)
+-                .filter(|match_value| !sticky || match_value.start() == q)
+-            else {
++            let matched = if sticky {
++                subject.find_at(matcher, q)
++            } else {
++                subject.find(matcher, q)
++            };
++            let Some(match_value) = matched else {
+                 q = advance_string_index(arg_str, q as u64, unicode) as usize;
+                 continue;
+             };
+@@ -2819,7 +3057,7 @@ fn build_exec_result_array(
+
+             elements.push(match_substring(arg_str, p, q).into());
+             if elements.len() == lim as usize {
+-                return Ok(Array::create_array_from_list(elements, context).into());
++                return Array::array_from_dense_list(elements, context);
+             }
+             p = e;
+
+@@ -2829,14 +3067,14 @@ fn build_exec_result_array(
+                 });
+                 elements.push(next_capture);
+                 if elements.len() == lim as usize {
+-                    return Ok(Array::create_array_from_list(elements, context).into());
++                    return Array::array_from_dense_list(elements, context);
+                 }
+             }
+             q = p;
+         }
+
+         elements.push(match_substring(arg_str, p, size).into());
+-        Ok(Array::create_array_from_list(elements, context).into())
++        Array::array_from_dense_list(elements, context)
+     }
+
+     /// Steps 19.a and 19.b of `RegExp.prototype [ @@split ]`.
+@@ -4936,7 +5174,7 @@ impl<'a> MatchInput<'a> {
+
+     fn find_fast(&self, matcher: Matcher<'_>, pos: usize) -> FastMatch {
+         // Preserve regress's non-ASCII case mapping, including without the Unicode flag.
+-        if matches!(matcher.fast, FastPath::Class(class) if class.ascii_only)
++        if matches!(matcher.fast, FastPath::Class(c) | FastPath::Capture(c) if c.ascii_only)
+             && !matches!(self, Self::Ascii(_))
+         {
+             return FastMatch::Fallback;
+@@ -4951,7 +5189,7 @@ impl<'a> MatchInput<'a> {
+
+     fn find(&self, matcher: Matcher<'_>, pos: usize) -> Option<MatchValue> {
+         match self.find_fast(matcher, pos) {
+-            FastMatch::Found(range) => return Some(MatchValue::Literal(range)),
++            FastMatch::Found(found) => return Some(found.into_match_value()),
+             FastMatch::NoMatch => return None,
+             FastMatch::Fallback => {}
+         }
+@@ -4969,9 +5207,29 @@ impl<'a> MatchInput<'a> {
+         }
+     }
+
++    /// Kitesurf: sticky match at exactly `pos`, avoiding a scan to later matches.
++    fn find_at(&self, matcher: Matcher<'_>, pos: usize) -> Option<MatchValue> {
++        if matches!(matcher.fast, FastPath::Class(c) | FastPath::Capture(c) if c.ascii_only)
++            && !matches!(self, Self::Ascii(_))
++        {
++            return self.find(matcher, pos).filter(|m| m.start() == pos);
++        }
++        let fast = match self {
++            Self::Ascii(ascii) => matcher.match_at_bytes(ascii.as_bytes(), pos),
++            Self::Latin1 { bytes, .. } => matcher.match_at_bytes(bytes, pos),
++            Self::Ucs2(units) => matcher.match_at_units(units, pos),
++            Self::Utf16(units) => matcher.match_at_units(units, pos),
++        };
++        match fast {
++            FastMatch::Found(found) => Some(found.into_match_value()),
++            FastMatch::NoMatch => None,
++            FastMatch::Fallback => self.find(matcher, pos).filter(|m| m.start() == pos),
++        }
++    }
++
+     fn find_range(&self, matcher: Matcher<'_>, pos: usize) -> Option<Range> {
+         match self.find_fast(matcher, pos) {
+-            FastMatch::Found(range) => return Some(range),
++            FastMatch::Found(found) => return Some(found.range()),
+             FastMatch::NoMatch => return None,
+             FastMatch::Fallback => {}
+         }
+@@ -5123,10 +5381,476 @@ fn find_class_units(units: &[u16], start: usize, class: &FastClass) -> Option<Ra
+     }
+ }
+
++/// Kitesurf: matches one simple class anchored at `start` in Latin-1 bytes.
++fn match_at_class_bytes(bytes: &[u8], start: usize, class: &FastClass) -> Option<Range> {
++    let end = bytes.len();
++    if start >= end {
++        if class.quant == ClassQuant::Star && start == end {
++            return Some(start..start);
++        }
++        return None;
++    }
++    let bits = &class.bits;
++    let negated = class.negated;
++    let matches = |byte: u8| {
++        (bits[usize::from(byte >> 3) & 0x1F] & (1 << (byte & 7)) != 0) != negated
++    };
++    if !matches(bytes[start]) {
++        return if class.quant == ClassQuant::Star {
++            Some(start..start)
++        } else {
++            None
++        };
++    }
++    if class.quant == ClassQuant::One {
++        return Some(start..start + 1);
++    }
++    let mut pos = start + 1;
++    while pos < end && matches(bytes[pos]) {
++        pos += 1;
++    }
++    Some(start..pos)
++}
++
++/// Kitesurf: matches one simple class anchored at `start` in UTF-16 code units.
++fn match_at_class_units(units: &[u16], start: usize, class: &FastClass) -> Option<Range> {
++    let end = units.len();
++    if start >= end {
++        if class.quant == ClassQuant::Star && start == end {
++            return Some(start..start);
++        }
++        return None;
++    }
++    if !class.matches(units[start]) {
++        return if class.quant == ClassQuant::Star {
++            Some(start..start)
++        } else {
++            None
++        };
++    }
++    if class.quant == ClassQuant::One {
++        return Some(start..start + 1);
++    }
++    let mut pos = start + 1;
++    while pos < end && class.matches(units[pos]) {
++        pos += 1;
++    }
++    Some(start..pos)
++}
++
++/// Kitesurf: matches a literal anchored at `start` in Latin-1 bytes.
++fn match_at_literal_bytes(haystack: &[u8], start: usize, literal: &[u8]) -> Option<Range> {
++    let end = start.checked_add(literal.len())?;
++    if end <= haystack.len() && &haystack[start..end] == literal {
++        Some(start..end)
++    } else {
++        None
++    }
++}
++
++/// Kitesurf: matches a literal anchored at `start` in UTF-16 code units.
++fn match_at_literal_units(units: &[u16], start: usize, literal: &[u8]) -> Option<Range> {
++    let end = start.checked_add(literal.len())?;
++    if end <= units.len()
++        && units[start..end]
++            .iter()
++            .zip(literal)
++            .all(|(&unit, &byte)| unit == u16::from(byte))
++    {
++        Some(start..end)
++    } else {
++        None
++    }
++}
++
++/// Kitesurf: finds the first `^LIT.*$` match in Latin-1 bytes at or after `start`.
++fn find_line_literal_bytes(
++    haystack: &[u8],
++    start: usize,
++    literal: &[u8],
++    multiline: bool,
++) -> Option<Range> {
++    let end = haystack.len();
++    let n = literal.len();
++    if start > end || n == 0 {
++        return None;
++    }
++    if !multiline {
++        if start > 0 || end < n || &haystack[..n] != literal {
++            return None;
++        }
++        let mut line_end = n;
++        while line_end < end && !is_line_terminator_byte(haystack[line_end]) {
++            line_end += 1;
++        }
++        return (line_end == end).then_some(0..line_end);
++    }
++    let mut pos = start;
++    while pos <= end {
++        let line_start = pos == 0 || is_line_terminator_byte(haystack[pos - 1]);
++        if line_start && pos + n <= end && &haystack[pos..pos + n] == literal {
++            let mut line_end = pos + n;
++            while line_end < end && !is_line_terminator_byte(haystack[line_end]) {
++                line_end += 1;
++            }
++            return Some(pos..line_end);
++        }
++        if pos >= end {
++            break;
++        }
++        let mut next = pos;
++        while next < end && !is_line_terminator_byte(haystack[next]) {
++            next += 1;
++        }
++        if next >= end {
++            break;
++        }
++        pos = next + 1;
++    }
++    None
++}
++
++/// Kitesurf: finds the first `^LIT.*$` match in UTF-16 code units at or after `start`.
++fn find_line_literal_units(
++    units: &[u16],
++    start: usize,
++    literal: &[u8],
++    multiline: bool,
++) -> Option<Range> {
++    let end = units.len();
++    let n = literal.len();
++    if start > end || n == 0 {
++        return None;
++    }
++    let literal_matches = |pos: usize| {
++        units[pos..pos + n]
++            .iter()
++            .zip(literal)
++            .all(|(&unit, &byte)| unit == u16::from(byte))
++    };
++    if !multiline {
++        if start > 0 || end < n || !literal_matches(0) {
++            return None;
++        }
++        let mut line_end = n;
++        while line_end < end && !is_line_terminator_unit(units[line_end]) {
++            line_end += 1;
++        }
++        return (line_end == end).then_some(0..line_end);
++    }
++    let mut pos = start;
++    while pos <= end {
++        let line_start = pos == 0 || is_line_terminator_unit(units[pos - 1]);
++        if line_start && pos + n <= end && literal_matches(pos) {
++            let mut line_end = pos + n;
++            while line_end < end && !is_line_terminator_unit(units[line_end]) {
++                line_end += 1;
++            }
++            return Some(pos..line_end);
++        }
++        if pos >= end {
++            break;
++        }
++        let mut next = pos;
++        while next < end && !is_line_terminator_unit(units[next]) {
++            next += 1;
++        }
++        if next >= end {
++            break;
++        }
++        pos = next + 1;
++    }
++    None
++}
++
++/// Kitesurf: finds the first `(C+)sep\1` match in Latin-1 bytes at or after `start`.
++fn find_backref_bytes(haystack: &[u8], start: usize, backref: &FastBackref) -> FastMatch {
++    let end = haystack.len();
++    if start > end {
++        return FastMatch::NoMatch;
++    }
++    let sep = backref.sep;
++    let negated = backref.class.negated;
++    let bits = &backref.class.bits;
++    let matches = |byte: u8| {
++        (bits[usize::from(byte >> 3) & 0x1F] & (1 << (byte & 7)) != 0) != negated
++    };
++    let mut pos = start;
++    if backref.class.quant == ClassQuant::One {
++        while pos + 3 <= end {
++            if matches(haystack[pos])
++                && haystack[pos + 1] == sep
++                && haystack[pos + 2] == haystack[pos]
++            {
++                return FastMatch::Found(FastFound::Capture {
++                    range: pos..pos + 3,
++                    capture: pos..pos + 1,
++                });
++            }
++            pos += 1;
++        }
++        return FastMatch::NoMatch;
++    }
++    while pos < end {
++        if !matches(haystack[pos]) {
++            pos += 1;
++            continue;
++        }
++        let run_start = pos;
++        let mut run_end = pos + 1;
++        while run_end < end && matches(haystack[run_end]) {
++            run_end += 1;
++        }
++        let run_len = run_end - run_start;
++        if run_len > FAST_BACKREF_RUN_MAX {
++            return FastMatch::Fallback;
++        }
++        if run_end >= end || haystack[run_end] != sep {
++            pos = if run_end < end { run_end + 1 } else { end };
++            continue;
++        }
++        let ref_start = run_end + 1;
++        let mut capture_start = run_start;
++        while capture_start < run_end {
++            let len = run_end - capture_start;
++            if ref_start + len <= end
++                && haystack[capture_start..run_end] == haystack[ref_start..ref_start + len]
++            {
++                return FastMatch::Found(FastFound::Capture {
++                    range: capture_start..ref_start + len,
++                    capture: capture_start..run_end,
++                });
++            }
++            capture_start += 1;
++        }
++        pos = ref_start;
++    }
++    FastMatch::NoMatch
++}
++
++/// Kitesurf: finds the first `(C+)sep\1` match in UTF-16 code units at or after `start`.
++fn find_backref_units(units: &[u16], start: usize, backref: &FastBackref) -> FastMatch {
++    let end = units.len();
++    if start > end {
++        return FastMatch::NoMatch;
++    }
++    let sep = u16::from(backref.sep);
++    let class = &backref.class;
++    let mut pos = start;
++    if class.quant == ClassQuant::One {
++        while pos + 3 <= end {
++            if class.matches(units[pos]) && units[pos + 1] == sep && units[pos + 2] == units[pos] {
++                return FastMatch::Found(FastFound::Capture {
++                    range: pos..pos + 3,
++                    capture: pos..pos + 1,
++                });
++            }
++            pos += 1;
++        }
++        return FastMatch::NoMatch;
++    }
++    while pos < end {
++        if !class.matches(units[pos]) {
++            pos += 1;
++            continue;
++        }
++        let run_start = pos;
++        let mut run_end = pos + 1;
++        while run_end < end && class.matches(units[run_end]) {
++            run_end += 1;
++        }
++        let run_len = run_end - run_start;
++        if run_len > FAST_BACKREF_RUN_MAX {
++            return FastMatch::Fallback;
++        }
++        if run_end >= end || units[run_end] != sep {
++            pos = if run_end < end { run_end + 1 } else { end };
++            continue;
++        }
++        let ref_start = run_end + 1;
++        let mut capture_start = run_start;
++        while capture_start < run_end {
++            let len = run_end - capture_start;
++            if ref_start + len <= end
++                && units[capture_start..run_end] == units[ref_start..ref_start + len]
++            {
++                return FastMatch::Found(FastFound::Capture {
++                    range: capture_start..ref_start + len,
++                    capture: capture_start..run_end,
++                });
++            }
++            capture_start += 1;
++        }
++        pos = ref_start;
++    }
++    FastMatch::NoMatch
++}
++
++/// Kitesurf: matches `(C)sep\1` or `(C+)sep\1` anchored at `start` in Latin-1 bytes.
++fn match_at_backref_bytes(haystack: &[u8], start: usize, backref: &FastBackref) -> FastMatch {
++    let end = haystack.len();
++    if start >= end {
++        return FastMatch::NoMatch;
++    }
++    let sep = backref.sep;
++    let negated = backref.class.negated;
++    let bits = &backref.class.bits;
++    let matches = |byte: u8| {
++        (bits[usize::from(byte >> 3) & 0x1F] & (1 << (byte & 7)) != 0) != negated
++    };
++    if !matches(haystack[start]) {
++        return FastMatch::NoMatch;
++    }
++    if backref.class.quant == ClassQuant::One {
++        if start + 3 <= end && haystack[start + 1] == sep && haystack[start + 2] == haystack[start]
++        {
++            return FastMatch::Found(FastFound::Capture {
++                range: start..start + 3,
++                capture: start..start + 1,
++            });
++        }
++        return FastMatch::NoMatch;
++    }
++    let mut run_end = start + 1;
++    while run_end < end && matches(haystack[run_end]) {
++        run_end += 1;
++    }
++    let len = run_end - start;
++    if len > FAST_BACKREF_RUN_MAX {
++        return FastMatch::Fallback;
++    }
++    if run_end >= end || haystack[run_end] != sep {
++        return FastMatch::NoMatch;
++    }
++    let ref_start = run_end + 1;
++    if ref_start + len <= end && haystack[start..run_end] == haystack[ref_start..ref_start + len] {
++        return FastMatch::Found(FastFound::Capture {
++            range: start..ref_start + len,
++            capture: start..run_end,
++        });
++    }
++    FastMatch::NoMatch
++}
++
++/// Kitesurf: matches `(C)sep\1` or `(C+)sep\1` anchored at `start` in UTF-16 code units.
++fn match_at_backref_units(units: &[u16], start: usize, backref: &FastBackref) -> FastMatch {
++    let end = units.len();
++    if start >= end {
++        return FastMatch::NoMatch;
++    }
++    let sep = u16::from(backref.sep);
++    let class = &backref.class;
++    if !class.matches(units[start]) {
++        return FastMatch::NoMatch;
++    }
++    if class.quant == ClassQuant::One {
++        if start + 3 <= end
++            && units[start + 1] == sep
++            && units[start + 2] == units[start]
++        {
++            return FastMatch::Found(FastFound::Capture {
++                range: start..start + 3,
++                capture: start..start + 1,
++            });
++        }
++        return FastMatch::NoMatch;
++    }
++    let mut run_end = start + 1;
++    while run_end < end && class.matches(units[run_end]) {
++        run_end += 1;
++    }
++    let len = run_end - start;
++    if len > FAST_BACKREF_RUN_MAX {
++        return FastMatch::Fallback;
++    }
++    if run_end >= end || units[run_end] != sep {
++        return FastMatch::NoMatch;
++    }
++    let ref_start = run_end + 1;
++    if ref_start + len <= end && units[start..run_end] == units[ref_start..ref_start + len] {
++        return FastMatch::Found(FastFound::Capture {
++            range: start..ref_start + len,
++            capture: start..run_end,
++        });
++    }
++    FastMatch::NoMatch
++}
++
++/// Kitesurf: matches `^LIT.*$` anchored at `start` in Latin-1 bytes.
++fn match_at_line_literal_bytes(
++    haystack: &[u8],
++    start: usize,
++    literal: &[u8],
++    multiline: bool,
++) -> Option<Range> {
++    let end = haystack.len();
++    let n = literal.len();
++    if start > end || n == 0 {
++        return None;
++    }
++    if multiline {
++        if start > 0 && !is_line_terminator_byte(haystack[start - 1]) {
++            return None;
++        }
++    } else if start != 0 {
++        return None;
++    }
++    let literal_end = start.checked_add(n)?;
++    if literal_end > end || &haystack[start..literal_end] != literal {
++        return None;
++    }
++    let mut line_end = literal_end;
++    while line_end < end && !is_line_terminator_byte(haystack[line_end]) {
++        line_end += 1;
++    }
++    if !multiline && line_end != end {
++        return None;
++    }
++    Some(start..line_end)
++}
++
++/// Kitesurf: matches `^LIT.*$` anchored at `start` in UTF-16 code units.
++fn match_at_line_literal_units(
++    units: &[u16],
++    start: usize,
++    literal: &[u8],
++    multiline: bool,
++) -> Option<Range> {
++    let end = units.len();
++    let n = literal.len();
++    if start > end || n == 0 {
++        return None;
++    }
++    if multiline {
++        if start > 0 && !is_line_terminator_unit(units[start - 1]) {
++            return None;
++        }
++    } else if start != 0 {
++        return None;
++    }
++    let literal_end = start.checked_add(n)?;
++    if literal_end > end
++        || !units[start..literal_end]
++            .iter()
++            .zip(literal)
++            .all(|(&unit, &byte)| unit == u16::from(byte))
++    {
++        return None;
++    }
++    let mut line_end = literal_end;
++    while line_end < end && !is_line_terminator_unit(units[line_end]) {
++        line_end += 1;
++    }
++    if !multiline && line_end != end {
++        return None;
++    }
++    Some(start..line_end)
++}
++
+ /// Kitesurf: runs the fast path on any input encoding.
+ fn find_fast_match(matcher: Matcher<'_>, input: &JsString, start: usize) -> FastMatch {
+     // Repeated exec calls must not rescan the entire input to establish ASCII.
+-    if matches!(matcher.fast, FastPath::Class(class) if class.ascii_only) {
++    if matches!(matcher.fast, FastPath::Class(c) | FastPath::Capture(c) if c.ascii_only) {
+         return FastMatch::Fallback;
+     }
+     match input.as_str().variant() {
+@@ -5197,7 +5921,7 @@ fn match_global_fast(
+         return Ok(JsValue::null());
+     }
+     // 2. Return A.
+-    Ok(Array::create_array_from_list(results, context).into())
++    Array::array_from_dense_list(results, context)
+ }
+
+ /// Kitesurf: the UCS-2 arm of `MatchInput::find` and `run_matcher`.
+@@ -5259,7 +5983,7 @@ fn run_matcher(
+     full_unicode: bool,
+ ) -> Option<MatchValue> {
+     match find_fast_match(matcher, input, last_index) {
+-        FastMatch::Found(range) => return Some(MatchValue::Literal(range)),
++        FastMatch::Found(found) => return Some(found.into_match_value()),
+         FastMatch::NoMatch => return None,
+         FastMatch::Fallback => {}
+     }
+@@ -6066,5 +6790,162 @@ mod test_tests {
+             }
+         }
+     }
++
++    /// Kitesurf: the extended fast paths agree with the general `regress` path across flags,
++    /// encodings, sticky and global loops, split limits, zero-length matches and replacement.
++    #[test]
++    fn extended_fast_paths_agree_with_general_path() {
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              function same(actual, expected, label) {
++                if (actual !== expected) throw new Error(label + ": " + actual + " != " + expected);
++              }
++              const cases = [
++                ["(\\d+)", "(?:(\\d+))", ["", "g", "y", "gy", "d", "dg", "i"]],
++                ["([a-z]+)", "(?:([a-z]+))", ["", "g", "y", "gy", "d", "i"]],
++                ["([a-z]+)-\\1", "(?:([a-z]+)-\\1)", ["", "g", "y", "gy", "gi", "m", "d"]],
++                ["(\\w+)-\\1", "(?:(\\w+)-\\1)", ["", "g", "y", "gy", "d"]],
++                ["^ERROR.*$", "(?:^ERROR.*$)", ["gm", "g", "m", "", "gd"]],
++                ["[^\\s]+", "(?:[^\\s]+)", ["g", "y", "gy"]],
++              ];
++              const long = "a".repeat(80) + "-" + "a".repeat(80);
++              const inputs = [
++                "", "a", "a-a", "aaa-a", "abc-def", "abc-abc abc-xyz", "word-word-",
++                "123 abc 45 678", "ERROR one\nWARN\nERROR two", "ERROR final", "xERROR y",
++                "caf\u00e9", "\u65e5\u672c\u8a9e", "\uD83D\uDE00-\uD83D\uDE00", long,
++                "x" + long + "y", "ERROR\r\nERROR\n", "a\nb\nERROR c\n",
++              ];
++              for (const [fastPattern, generalPattern, flagsList] of cases) {
++                for (const flags of flagsList) {
++                  const fast = new RegExp(fastPattern, flags);
++                  const general = new RegExp(generalPattern, flags);
++                  for (const input of inputs) {
++                    const checkExec = (re) => {
++                      const out = [];
++                      const saved = re.lastIndex;
++                      for (let step = 0; step < 12; step++) {
++                        const m = re.exec(input);
++                        out.push([m === null ? null : Array.from(m), re.lastIndex, m === null ? null : m.index,
++                                  m === null ? null : m.indices === undefined ? null : Array.from(m.indices)]);
++                        if (m === null) break;
++                        if (!re.global && !re.sticky) break;
++                        if (m[0] === "") re.lastIndex = re.lastIndex + 1;
++                      }
++                      re.lastIndex = saved;
++                      return JSON.stringify(out);
++                    };
++                    same(checkExec(fast), checkExec(general), fastPattern + "/" + flags + " exec " + input);
++                    const savedFast = fast.lastIndex, savedGeneral = general.lastIndex;
++                    same(fast.test(input), general.test(input), fastPattern + "/" + flags + " test " + input);
++                    same(fast.lastIndex, general.lastIndex, fastPattern + "/" + flags + " test lastIndex");
++                    fast.lastIndex = general.lastIndex = 1;
++                    same(fast.test(input), general.test(input), fastPattern + "/" + flags + " sticky test " + input);
++                    same(fast.lastIndex, general.lastIndex, fastPattern + "/" + flags + " sticky lastIndex");
++                    fast.lastIndex = savedFast; general.lastIndex = savedGeneral;
++                    same(JSON.stringify(input.match(fast)), JSON.stringify(input.match(general)),
++                         fastPattern + "/" + flags + " match " + input);
++                    same(fast.lastIndex, general.lastIndex, fastPattern + "/" + flags + " match lastIndex");
++                    same(JSON.stringify(input.split(fast, 5)), JSON.stringify(input.split(general, 5)),
++                         fastPattern + "/" + flags + " split " + input);
++                    same(fast.lastIndex, general.lastIndex, fastPattern + "/" + flags + " split lastIndex");
++                    same(input.replace(fast, "[$&]"), input.replace(general, "[$&]"),
++                         fastPattern + "/" + flags + " replace string " + input);
++                    same(fast.lastIndex, general.lastIndex, fastPattern + "/" + flags + " replace lastIndex");
++                    same(input.replace(fast, (m, ...rest) => "<" + m + rest.slice(0, -2).join(",") + ">"),
++                         input.replace(general, (m, ...rest) => "<" + m + rest.slice(0, -2).join(",") + ">"),
++                         fastPattern + "/" + flags + " replace fn " + input);
++                    same(fast.lastIndex, general.lastIndex, fastPattern + "/" + flags + " replace fn lastIndex");
++                  }
++                }
++              }
++              return true;
++            })()
++            "#,
++        )]);
++    }
++
++    /// Kitesurf: non-pristine `lastIndex`, unicode surrogate pairs, named and `d` groups,
++    /// species subclasses, overridden `exec` and zero-length matches stay exact.
++    #[test]
++    fn fast_paths_keep_negative_controls_exact() {
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              function same(actual, expected, label) {
++                if (actual !== expected) throw new Error(label + ": " + actual + " != " + expected);
++              }
++              let coerced = 0;
++              const boxed = /a/g;
++              boxed.lastIndex = { valueOf: function () { coerced++; return 1; } };
++              same(boxed.exec('ba') !== null, true, 'boxed exec');
++              same(coerced, 1, 'boxed coerced');
++              same(boxed.lastIndex, 2, 'boxed lastIndex');
++              const readOnly = /a/g;
++              Object.defineProperty(readOnly, 'lastIndex', { value: 0, writable: false });
++              let threw = false;
++              try { readOnly.test('a'); } catch (e) { threw = e instanceof TypeError; }
++              same(threw, true, 'read-only throw');
++              same(/\u{1F600}/u.test('\uD83D\uDE00'), true, 'u pair');
++              same(new RegExp('\\uD842\\uDFB7', 'v').test('\uD842\uDFB7'), true, 'v pair');
++              same(new RegExp('^.$', 'v').test('\uD842\uDFB7'), true, 'v dot');
++              const named = /(?<w>[a-z]+)-(?<n>\d+)/d.exec('ab-12');
++              same(named.indices.groups.n.join(','), '3,5', 'named d');
++              let speciesCalls = 0;
++              const re = /a/;
++              re.constructor = {
++                [Symbol.species]: function (pattern, flags) {
++                  speciesCalls++;
++                  return new RegExp(pattern, flags);
++                },
++              };
++              same('banana'.split(re).join(','), 'b,n,n,', 'species split');
++              same(speciesCalls, 1, 'species calls');
++              let execCalls = 0;
++              const custom = /a/g;
++              custom.exec = function () { execCalls++; return null; };
++              same(custom.test('aa'), false, 'custom test');
++              same(execCalls, 1, 'custom test calls');
++              same('aa'.replace(custom, 'x'), 'aa', 'custom replace');
++              same(execCalls, 2, 'custom replace calls');
++              const zero = /a*/g;
++              const seen = [];
++              let m;
++              while ((m = zero.exec('aba')) !== null) {
++                seen.push(m.index + ':' + m[0] + ':' + zero.lastIndex);
++                if (m[0] === '') zero.lastIndex++;
++              }
++              same(seen.join('|'), '0:a:1|1::1|2:a:3|3::3', 'zero loop');
++              return true;
++            })()
++            "#,
++        )]);
++    }
++
++    /// Kitesurf: the fast path only claims patterns whose behavior it exactly preserves.
++    #[test]
++    fn fast_path_variants_and_declines() {
++        fn parse(pattern: &str, flags: &str) -> FastPath {
++            let pattern = js_string!(pattern);
++            let flags = js_string!(flags);
++            let flags = parse_regexp_flags(flags.as_str()).expect("valid flags");
++            FastPath::parse(pattern.as_str(), flags)
++        }
++        assert!(matches!(parse("abc", ""), FastPath::Literal(_)));
++        assert!(matches!(parse("\\d+", ""), FastPath::Class(_)));
++        assert!(matches!(parse("(\\d+)", ""), FastPath::Capture(_)));
++        assert!(matches!(parse("([a-z]+)-\\1", ""), FastPath::Backref(_)));
++        assert!(matches!(parse("(\\w+)-\\1", "g"), FastPath::Backref(_)));
++        assert!(matches!(parse("^ERROR.*$", "gm"), FastPath::Line(_)));
++        assert!(matches!(parse("(\\d+)", "u"), FastPath::None));
++        assert!(matches!(parse("(\\d+)", "v"), FastPath::None));
++        assert!(matches!(parse("(\\d+)+", ""), FastPath::None));
++        assert!(matches!(parse("(?<x>\\d+)", ""), FastPath::None));
++        assert!(matches!(parse("([a-z]+)-\\1", "i"), FastPath::None));
++        assert!(matches!(parse("([a-z]+)-\\1", "u"), FastPath::None));
++        assert!(matches!(parse("([a-z]+)-\\2", ""), FastPath::None));
++        assert!(matches!(parse("^ERROR.*$", "gs"), FastPath::None));
++        assert!(matches!(parse("(\\w+)_\\1", ""), FastPath::None));
++    }
+ }
+

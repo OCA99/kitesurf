@@ -1,0 +1,1135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 21:14:46 +0000
+Subject: [PATCH] builtins/collections,typed_array: optimize Map/Set bulk ops
+ and TypedArray copies
+
+---
+ src/builtins/array_buffer/mod.rs    |  46 +++++-
+ src/builtins/map/mod.rs             |  71 ++++-----
+ src/builtins/map/ordered_map.rs     |  55 ++++---
+ src/builtins/map/tests.rs           |  70 +++++++++
+ src/builtins/set/mod.rs             |  27 +++-
+ src/builtins/set/ordered_set.rs     |  12 ++
+ src/builtins/set/tests.rs           |  71 +++++++++
+ src/builtins/typed_array/builtin.rs |  92 ++++++++----
+ src/builtins/typed_array/mod.rs     | 219 +++++++++++++++++++++++++++-
+ src/builtins/typed_array/tests.rs   |  83 +++++++++++
+ 10 files changed, 639 insertions(+), 107 deletions(-)
+
+diff --git a/src/builtins/array_buffer/mod.rs b/src/builtins/array_buffer/mod.rs
+index c7e25cc..9ed2c55 100644
+--- a/src/builtins/array_buffer/mod.rs
++++ b/src/builtins/array_buffer/mod.rs
+@@ -449,7 +449,11 @@ impl BuiltInConstructor for ArrayBuffer {
+         let byte_len = to_index_fast(args.get_or_undefined(0), context)?;
+
+         // 3. Let requestedMaxByteLength be ? GetArrayBufferMaxByteLengthOption(options).
+-        let max_byte_len = get_max_byte_len(args.get_or_undefined(1), context)?;
++        let max_byte_len = if args.len() > 1 {
++            get_max_byte_len(&args[1], context)?
++        } else {
++            None
++        };
+
+         // 4. Return ? AllocateArrayBuffer(NewTarget, byteLength, requestedMaxByteLength).
+         Ok(Self::allocate(new_target, byte_len, max_byte_len, context)?
+@@ -619,7 +623,7 @@ impl ArrayBuffer {
+         // 3. If IsSharedArrayBuffer(O) is true, throw a TypeError exception.
+         let buf = this
+             .as_object()
+-            .and_then(|o| o.clone().downcast::<Self>().ok())
++            .and_then(|o| o.downcast::<Self>().ok())
+             .ok_or_else(|| {
+                 JsNativeError::typ()
+                     .with_message("ArrayBuffer.prototype.resize called with invalid `this`")
+@@ -683,7 +687,7 @@ impl ArrayBuffer {
+         // 3. If IsSharedArrayBuffer(O) is true, throw a TypeError exception.
+         let buf = this
+             .as_object()
+-            .and_then(|o| o.clone().downcast::<Self>().ok())
++            .and_then(|o| o.downcast::<Self>().ok())
+             .ok_or_else(|| {
+                 JsNativeError::typ()
+                     .with_message("ArrayBuffer.slice called with invalid `this` value")
+@@ -837,7 +841,7 @@ impl ArrayBuffer {
+         // 2. If IsSharedArrayBuffer(arrayBuffer) is true, throw a TypeError exception.
+         let buf = this
+             .as_object()
+-            .and_then(|o| o.clone().downcast::<Self>().ok())
++            .and_then(|o| o.downcast::<Self>().ok())
+             .ok_or_else(|| {
+                 JsNativeError::typ().with_message(if TO_FIXED_LENGTH {
+                     "ArrayBuffer.prototype.transferToFixedLength called with invalid `this`"
+@@ -1013,6 +1017,40 @@ fn get_max_byte_len(options: &JsValue, context: &mut Context) -> JsResult<Option
+     to_index_fast(&max_byte_len, context).map(Some)
+ }
+
++/// Allocates an aligned byte block initialized with a copy of `bytes`.
++pub(crate) fn clone_byte_data_block(
++    bytes: &[u8],
++    context: &mut Context,
++) -> JsResult<AlignedVec<u8>> {
++    if bytes.len() as u64 > context.host_hooks().max_buffer_size(context) {
++        return Err(byte_block_too_large_error());
++    }
++    let mut data_block = AlignedVec::<u8>::new(64);
++    if data_block.try_reserve_exact(bytes.len()).is_err() {
++        return Err(byte_block_alloc_error(bytes.len() as u64));
++    }
++    data_block.extend_from_slice(bytes);
++    Ok(data_block)
++}
++
++/// Cold error for a `clone_byte_data_block` allocation beyond the host limit.
++#[cold]
++#[inline(never)]
++fn byte_block_too_large_error() -> crate::JsError {
++    JsNativeError::range()
++        .with_message("cannot allocate a buffer that exceeds the maximum buffer size")
++        .into()
++}
++
++/// Cold error for a `clone_byte_data_block` reservation failure.
++#[cold]
++#[inline(never)]
++fn byte_block_alloc_error(size: u64) -> crate::JsError {
++    JsNativeError::range()
++        .with_message(format!("couldn't allocate the data block of size {size}"))
++        .into()
++}
++
+ /// `CreateByteDataBlock ( size )` abstract operation.
+ ///
+ /// The abstract operation `CreateByteDataBlock` takes argument `size` (a non-negative
+diff --git a/src/builtins/map/mod.rs b/src/builtins/map/mod.rs
+index 26d2fe0..1957960 100644
+--- a/src/builtins/map/mod.rs
++++ b/src/builtins/map/mod.rs
+@@ -194,7 +194,15 @@ impl BuiltInConstructor for Map {
+ /// Kitesurf: create a new `Map` instance for the constructor.
+ #[inline(never)]
+ fn create_map_object(new_target: &JsValue, context: &mut Context) -> JsResult<JsObject> {
+-    let prototype = get_prototype_from_constructor(new_target, StandardConstructors::map, context)?;
++    let standard = StandardConstructors::map(context.intrinsics().constructors());
++    let prototype = if new_target
++        .with_object(|target| JsObject::equals(target, &standard.constructor()))
++        .unwrap_or(false)
++    {
++        standard.prototype()
++    } else {
++        get_prototype_from_constructor(new_target, StandardConstructors::map, context)?
++    };
+     Ok(JsObject::from_proto_and_data_with_shared_shape(
+         context.root_shape(),
+         prototype,
+@@ -1241,8 +1249,9 @@ fn fill_map_from_map(target: &mut OrderedMap<JsValue>, source: &JsObject) -> boo
+     let Some(source_map) = source.downcast_ref::<OrderedMap<JsValue>>() else {
+         return false;
+     };
++    target.reserve(source_map.len());
+     for (key, value) in source_map.iter() {
+-        target.insert(key.clone(), value.clone());
++        target.insert_borrowed_fresh(key, value.clone());
+     }
+     true
+ }
+@@ -1282,20 +1291,6 @@ fn dense_pair_values(object: &JsObject) -> Option<(JsValue, JsValue)> {
+     }
+ }
+
+-/// Kitesurf: insert every outer dense array element as a `[key, value]` entry.
+-#[inline]
+-fn fill_map_pairs<I>(target: &mut OrderedMap<JsValue>, values: I)
+-where
+-    I: Iterator<Item = JsValue>,
+-{
+-    for item in values {
+-        if let Some((key, value)) = item.with_object(dense_pair_values).flatten() {
+-            let key = canonicalize_keyed_collection_key_ref(&key);
+-            target.insert(key.clone(), value);
+-        }
+-    }
+-}
+-
+ /// Kitesurf: copy a dense array of dense `[key, value]` arrays into a new `Map` data buffer.
+ #[inline(never)]
+ fn fill_map_from_dense_array(target: &mut OrderedMap<JsValue>, array: &JsObject) -> bool {
+@@ -1311,38 +1306,26 @@ fn fill_map_from_dense_array(target: &mut OrderedMap<JsValue>, array: &JsObject)
+     if dense_length(&properties.indexed_properties) != Some(len) {
+         return false;
+     }
+-    let all_pairs = match &*properties.indexed_properties {
+-        IndexedProperties::DenseI32(elements) => elements.iter().all(|&value| {
+-            JsValue::from(value)
+-                .with_object(is_dense_pair_array)
+-                .unwrap_or(false)
+-        }),
+-        IndexedProperties::DenseF64(elements) => elements.iter().all(|&value| {
+-            JsValue::from(value)
+-                .with_object(is_dense_pair_array)
+-                .unwrap_or(false)
+-        }),
+-        IndexedProperties::DenseElement(elements) => elements
+-            .iter()
+-            .all(|value| value.with_object(is_dense_pair_array).unwrap_or(false)),
+-        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => false,
++    let IndexedProperties::DenseElement(elements) = &*properties.indexed_properties else {
++        return false;
+     };
+-    if !all_pairs {
++    if !elements
++        .iter()
++        .all(|value| value.with_object(is_dense_pair_array).unwrap_or(false))
++    {
+         return false;
+     }
+-    match &*properties.indexed_properties {
+-        IndexedProperties::DenseI32(elements) => {
+-            fill_map_pairs(target, elements.iter().map(|&value| JsValue::from(value)));
+-        }
+-        IndexedProperties::DenseF64(elements) => {
+-            fill_map_pairs(target, elements.iter().map(|&value| JsValue::from(value)));
+-        }
+-        IndexedProperties::DenseElement(elements) => {
+-            fill_map_pairs(target, elements.iter().cloned());
+-        }
+-        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
++    target.reserve(len);
++    for item in elements.iter() {
++        let Some((key, value)) = item.with_object(dense_pair_values).flatten() else {
+             return false;
+-        }
++        };
++        let key = if key.is_negative_zero() {
++            JsValue::zero()
++        } else {
++            key
++        };
++        target.insert_fresh(key, value);
+     }
+     true
+ }
+diff --git a/src/builtins/map/ordered_map.rs b/src/builtins/map/ordered_map.rs
+index cca1e3d..b6c82dd 100644
+--- a/src/builtins/map/ordered_map.rs
++++ b/src/builtins/map/ordered_map.rs
+@@ -36,12 +36,13 @@ fn hash_string<H: Hasher>(string: &JsString, state: &mut H) {
+                 let hi = ((word >> 16) & 0xFF) | ((word >> 8) & 0xFF0000);
+                 state.write_u64(u64::from(lo) | (u64::from(hi) << 32));
+             }
+-            if !remainder.is_empty() {
+-                let mut word = 0u64;
+-                for (lane, &byte) in remainder.iter().enumerate() {
+-                    word |= u64::from(byte) << (lane * 16);
+-                }
+-                state.write_u64(word);
++            match remainder {
++                [a] => state.write_u64(u64::from(*a)),
++                [a, b] => state.write_u64(u64::from(*a) | (u64::from(*b) << 16)),
++                [a, b, c] => state.write_u64(
++                    u64::from(*a) | (u64::from(*b) << 16) | (u64::from(*c) << 32),
++                ),
++                _ => {}
+             }
+         }
+         JsStrVariant::Utf16(units) => {
+@@ -54,12 +55,13 @@ fn hash_string<H: Hasher>(string: &JsString, state: &mut H) {
+                     | (u64::from(d) << 48);
+                 state.write_u64(word);
+             }
+-            if !remainder.is_empty() {
+-                let mut word = 0u64;
+-                for (lane, &unit) in remainder.iter().enumerate() {
+-                    word |= u64::from(unit) << (lane * 16);
+-                }
+-                state.write_u64(word);
++            match remainder {
++                [a] => state.write_u64(u64::from(*a)),
++                [a, b] => state.write_u64(u64::from(*a) | (u64::from(*b) << 16)),
++                [a, b, c] => state.write_u64(
++                    u64::from(*a) | (u64::from(*b) << 16) | (u64::from(*c) << 32),
++                ),
++                _ => {}
+             }
+         }
+     }
+@@ -72,9 +74,7 @@ fn hash_string<H: Hasher>(string: &JsString, state: &mut H) {
+ /// path, and normalizing zero and NaN keeps equal keys on the same hash.
+ #[inline]
+ fn hash_key<H: Hasher>(key: &JsValue, state: &mut H) {
+-    if let Some(integer) = key.as_integer32() {
+-        state.write_u32(integer as u32);
+-    } else if let Some(number) = key.as_number() {
++    if let Some(number) = key.as_number() {
+         if (number as i32) as f64 == number {
+             state.write_u32(number as i32 as u32);
+         } else if number.is_nan() {
+@@ -82,10 +82,10 @@ fn hash_key<H: Hasher>(key: &JsValue, state: &mut H) {
+         } else {
+             state.write_u64(number.to_bits());
+         }
+-    } else if key.with_string(|string| hash_string(string, state)).is_none() {
+-        if key.with_object(|object| object.hash(state)).is_none() {
+-            key.hash(state);
+-        }
++    } else if key.with_string(|string| hash_string(string, state)).is_none()
++        && key.with_object(|object| object.hash(state)).is_none()
++    {
++        key.hash(state);
+     }
+ }
+
+@@ -274,6 +274,13 @@ impl<V> OrderedMap<V> {
+         }
+     }
+
++    /// Reserves capacity for at least `additional` more entries.
++    pub(crate) fn reserve(&mut self, additional: usize) {
++        if additional != 0 {
++            self.map.reserve(additional);
++        }
++    }
++
+     /// Return the number of key-value pairs in the map, including empty values.
+     ///
+     /// Computes in **O(1)** time.
+@@ -315,6 +322,11 @@ impl<V> OrderedMap<V> {
+
+     pub(crate) fn insert_borrowed(&mut self, key: &JsValue, value: V) {
+         self.maybe_compact();
++        self.insert_borrowed_fresh(key, value);
++    }
++
++    /// Inserts borrowing `key` into a map that has no placeholders to compact.
++    pub(crate) fn insert_borrowed_fresh(&mut self, key: &JsValue, value: V) {
+         let key_ref = MapKeyRef(key);
+         let hash = self.map.hasher().hash_one(&key_ref);
+         match self.map.raw_entry_mut_v1().from_key_hashed_nocheck(hash, &key_ref) {
+@@ -327,6 +339,11 @@ impl<V> OrderedMap<V> {
+         }
+     }
+
++    /// Inserts an owned key-value pair into a map that has no placeholders to compact.
++    pub(crate) fn insert_fresh(&mut self, key: JsValue, value: V) -> Option<V> {
++        self.map.insert(MapKey::Key(key), Some(value)).flatten()
++    }
++
+     /// Kitesurf: bound retained placeholders when an insert runs outside iteration.
+     #[inline]
+     fn maybe_compact(&mut self) {
+diff --git a/src/builtins/map/tests.rs b/src/builtins/map/tests.rs
+index 000c94f..9c7c405 100644
+--- a/src/builtins/map/tests.rs
++++ b/src/builtins/map/tests.rs
+@@ -589,3 +589,73 @@ fn heap_keys_and_values_survive_collection_and_updates() {
+         TestAction::assert("Array.from(m)[0][0].id === 1 && Array.from(m)[0][1].value === 10"),
+     ]);
+ }
++
++#[test]
++fn dense_array_constructor_bulk_fill_preserves_order_and_duplicates() {
++    run_test_actions([
++        TestAction::run(
++            "const map = new Map([['a', 1], ['b', 2], ['a', 3]]);
++             const zero = new Map([[-0, 'z']]);",
++        ),
++        TestAction::assert_eq("map.size", 2),
++        TestAction::assert_eq("map.get('a')", 3),
++        TestAction::assert_eq("Array.from(map.keys()).join(',')", js_str!("a,b")),
++        TestAction::assert_eq("zero.get(0)", js_str!("z")),
++        TestAction::assert("Object.is(Array.from(zero.keys())[0], 0)"),
++    ]);
++}
++
++#[test]
++fn modified_constructor_adder_and_array_iterator_take_generic_paths() {
++    run_test_actions([
++        TestAction::run(
++            "let setterCalls = 0;
++             const originalSet = Map.prototype.set;
++             Map.prototype.set = function (key, value) {
++                 setterCalls++;
++                 return originalSet.call(this, key, value);
++             };
++             const viaAdder = new Map([['a', 1], ['b', 2]]);
++             Map.prototype.set = originalSet;
++             let iteratorCalls = 0;
++             const originalIterator = Array.prototype[Symbol.iterator];
++             Array.prototype[Symbol.iterator] = function () {
++                 iteratorCalls++;
++                 return originalIterator.call(this);
++             };
++             const viaIterator = new Map([['c', 3]]);
++             Array.prototype[Symbol.iterator] = originalIterator;",
++        ),
++        TestAction::assert_eq("setterCalls", 2),
++        TestAction::assert_eq("iteratorCalls", 1),
++        TestAction::assert("viaAdder.size === 2 && viaAdder.get('b') === 2"),
++        TestAction::assert("viaIterator.size === 1 && viaIterator.get('c') === 3"),
++    ]);
++}
++
++#[test]
++fn for_each_observes_live_additions_and_deletions() {
++    run_test_actions([
++        TestAction::run(
++            "const map = new Map([[1, 'a'], [2, 'b'], [3, 'c']]);
++             const seen = [];
++             let moved = false;
++             map.forEach((value, key) => {
++                 seen.push(key);
++                 if (key === 1) {
++                     map.delete(2);
++                     map.set(4, 'd');
++                 }
++                 if (key === 3 && !moved) {
++                     moved = true;
++                     map.delete(3);
++                     map.set(3, 'c2');
++                 }
++             });",
++        ),
++        TestAction::assert_eq("seen.join(',')", js_str!("1,3,4,3")),
++        TestAction::assert_eq("map.size", 3),
++        TestAction::assert_eq("Array.from(map.keys()).join(',')", js_str!("1,4,3")),
++        TestAction::assert("!map.has(2) && map.get(3) === 'c2'"),
++    ]);
++}
+diff --git a/src/builtins/set/mod.rs b/src/builtins/set/mod.rs
+index 32caaf5..076f486 100644
+--- a/src/builtins/set/mod.rs
++++ b/src/builtins/set/mod.rs
+@@ -154,7 +154,15 @@ fn get_set_record(obj: &JsValue, context: &mut Context) -> JsResult<SetRecord> {
+ fn create_set_object(new_target: &JsValue, context: &mut Context) -> JsResult<JsObject> {
+     // 2. Let set be ? OrdinaryCreateFromConstructor(NewTarget, "%Set.prototype%", « [[SetData]] »).
+     // 3. Set set.[[SetData]] to a new empty List.
+-    let prototype = get_prototype_from_constructor(new_target, StandardConstructors::set, context)?;
++    let standard = StandardConstructors::set(context.intrinsics().constructors());
++    let prototype = if new_target
++        .with_object(|target| JsObject::equals(target, &standard.constructor()))
++        .unwrap_or(false)
++    {
++        standard.prototype()
++    } else {
++        get_prototype_from_constructor(new_target, StandardConstructors::set, context)?
++    };
+     Ok(JsObject::from_proto_and_data_with_shared_shape(
+         context.root_shape(),
+         prototype,
+@@ -263,8 +271,9 @@ fn fill_set_from_set(target: &mut OrderedSet, source: &JsObject) -> bool {
+     let Some(source_set) = source.downcast_ref::<OrderedSet>() else {
+         return false;
+     };
++    target.reserve(source_set.len());
+     for value in source_set.iter() {
+-        target.add(value.clone());
++        target.add_borrowed_fresh(value);
+     }
+     true
+ }
+@@ -272,6 +281,7 @@ fn fill_set_from_set(target: &mut OrderedSet, source: &JsObject) -> bool {
+ /// Kitesurf: copy a dense array's values into a new `Set` data buffer.
+ #[inline(never)]
+ fn fill_set_from_dense_array(target: &mut OrderedSet, array: &JsObject) -> bool {
++    const POSITIVE_ZERO: &JsValue = &JsValue::zero();
+     if !array.is_array() {
+         return false;
+     }
+@@ -284,21 +294,28 @@ fn fill_set_from_dense_array(target: &mut OrderedSet, array: &JsObject) -> bool
+     if dense_length(&properties.indexed_properties) != Some(len) {
+         return false;
+     }
++    target.reserve(len);
+     match &*properties.indexed_properties {
+         IndexedProperties::DenseI32(elements) => {
+             for &value in elements.iter() {
+-                target.add(JsValue::from(value));
++                target.add_borrowed_fresh(&JsValue::from(value));
+             }
+         }
+         IndexedProperties::DenseF64(elements) => {
+             for &value in elements.iter() {
+                 let value = JsValue::from(value);
+-                target.add(canonicalize_keyed_collection_key_ref(&value).clone());
++                let key = if value.is_negative_zero() {
++                    POSITIVE_ZERO
++                } else {
++                    &value
++                };
++                target.add_borrowed_fresh(key);
+             }
+         }
+         IndexedProperties::DenseElement(elements) => {
+             for value in elements.iter() {
+-                target.add(canonicalize_keyed_collection_key_ref(value).clone());
++                let key = canonicalize_keyed_collection_key_ref(value);
++                target.add_borrowed_fresh(key);
+             }
+         }
+         IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => return false,
+diff --git a/src/builtins/set/ordered_set.rs b/src/builtins/set/ordered_set.rs
+index f74f135..17c6bd5 100644
+--- a/src/builtins/set/ordered_set.rs
++++ b/src/builtins/set/ordered_set.rs
+@@ -55,6 +55,13 @@ impl OrderedSet {
+         }
+     }
+
++    /// Reserves capacity for at least `additional` more elements.
++    pub(crate) fn reserve(&mut self, additional: usize) {
++        if additional != 0 {
++            self.inner.reserve(additional);
++        }
++    }
++
+     /// Return the number of elements in the set, including empty elements.
+     ///
+     /// Computes in **O(1)** time.
+@@ -99,6 +106,11 @@ impl OrderedSet {
+     /// present, which keeps the existing element and its order.
+     pub(crate) fn add_borrowed(&mut self, value: &JsValue) -> bool {
+         self.maybe_compact();
++        self.add_borrowed_fresh(value)
++    }
++
++    /// Inserts borrowing `value` into a set that has no placeholders to compact.
++    pub(crate) fn add_borrowed_fresh(&mut self, value: &JsValue) -> bool {
+         let key_ref = MapKeyRef(value);
+         let hash = self.inner.hasher().hash_one(&key_ref);
+         match self.inner.raw_entry_mut_v1().from_key_hashed_nocheck(hash, &key_ref) {
+diff --git a/src/builtins/set/tests.rs b/src/builtins/set/tests.rs
+index f73a132..afb07b3 100644
+--- a/src/builtins/set/tests.rs
++++ b/src/builtins/set/tests.rs
+@@ -652,3 +652,74 @@ fn nested_iteration_retains_live_values_after_deletion() {
+         TestAction::assert_eq("Array.from(set).map(v => v.id).join(',')", js_str!("1,3")),
+     ]);
+ }
++
++#[test]
++fn dense_array_constructor_bulk_fill_canonicalizes_and_keeps_order() {
++    run_test_actions([
++        TestAction::run(
++            "const set = new Set([3, 1, 3, -0, 0, NaN, NaN]);
++             const copied = new Set(set);",
++        ),
++        TestAction::assert_eq("set.size", 4),
++        TestAction::assert_eq("Array.from(set).join(',')", js_str!("3,1,0,NaN")),
++        TestAction::assert("Object.is(Array.from(set)[2], 0)"),
++        TestAction::assert("set.has(NaN) && set.has(-0) && set.has(0)"),
++        TestAction::assert_eq("copied.size", 4),
++        TestAction::assert_eq("Array.from(copied).join(',')", js_str!("3,1,0,NaN")),
++    ]);
++}
++
++#[test]
++fn modified_constructor_adder_and_array_iterator_take_generic_paths() {
++    run_test_actions([
++        TestAction::run(
++            "let adderCalls = 0;
++             const originalAdd = Set.prototype.add;
++             Set.prototype.add = function (value) {
++                 adderCalls++;
++                 return originalAdd.call(this, value);
++             };
++             const viaAdder = new Set([1, 2, 2]);
++             Set.prototype.add = originalAdd;
++             let iteratorCalls = 0;
++             const originalIterator = Array.prototype[Symbol.iterator];
++             Array.prototype[Symbol.iterator] = function () {
++                 iteratorCalls++;
++                 return originalIterator.call(this);
++             };
++             const viaIterator = new Set([3]);
++             Array.prototype[Symbol.iterator] = originalIterator;",
++        ),
++        TestAction::assert_eq("adderCalls", 3),
++        TestAction::assert_eq("iteratorCalls", 1),
++        TestAction::assert_eq("viaAdder.size", 2),
++        TestAction::assert_eq("viaIterator.size", 1),
++    ]);
++}
++
++#[test]
++fn for_each_observes_live_additions_and_deletions() {
++    run_test_actions([
++        TestAction::run(
++            "const set = new Set([1, 2, 3]);
++             const seen = [];
++             let moved = false;
++             set.forEach(value => {
++                 seen.push(value);
++                 if (value === 1) {
++                     set.delete(2);
++                     set.add(4);
++                 }
++                 if (value === 3 && !moved) {
++                     moved = true;
++                     set.delete(3);
++                     set.add(3);
++                 }
++             });",
++        ),
++        TestAction::assert_eq("seen.join(',')", js_str!("1,3,4,3")),
++        TestAction::assert_eq("set.size", 3),
++        TestAction::assert_eq("Array.from(set).join(',')", js_str!("1,4,3")),
++        TestAction::assert("!set.has(2) && set.has(4)"),
++    ]);
++}
+diff --git a/src/builtins/typed_array/builtin.rs b/src/builtins/typed_array/builtin.rs
+index d11e4e2..58bbfc6 100644
+--- a/src/builtins/typed_array/builtin.rs
++++ b/src/builtins/typed_array/builtin.rs
+@@ -6,7 +6,8 @@ use std::{
+ use num_traits::Zero;
+
+ use super::{
+-    ContentType, TypedArray, TypedArrayElement, TypedArrayKind, object::typed_array_set_element,
++    ContentType, TypedArray, TypedArrayElement, TypedArrayKind, dense_array_values,
++    object::typed_array_set_element, write_number_values_to_typed_array,
+ };
+ use crate::{
+     Context, JsArgs, JsBigInt, JsError, JsExpect, JsNativeError, JsObject, JsResult, JsString,
+@@ -19,6 +20,7 @@ use crate::{
+             utils::{SliceRef, SliceRefMut, memcpy, memmove},
+         },
+         builder::BuiltInConstructorWithPrototype,
++        iterable::{has_intrinsic_next_method, is_native_fn_ptr},
+         number::{f64_to_int32, f64_to_uint32},
+     },
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+@@ -726,18 +728,7 @@ impl BuiltinTypedArray {
+         end_index: u64,
+         context: &mut Context,
+     ) -> JsResult<bool> {
+-        let (kind, byte_offset, buffer_obj) = {
+-            let ta_borrow = ta.borrow();
+-            let data = ta_borrow.data();
+-            (
+-                data.kind(),
+-                data.byte_offset(),
+-                data.viewed_array_buffer().clone(),
+-            )
+-        };
+-        let BufferObject::Buffer(buffer) = buffer_obj else {
+-            return Ok(false);
+-        };
++        let kind = ta.borrow().data().kind();
+
+         // `+0` encodes as all-zero bytes for every numeric kind, including `-0.0`-sensitive
+         // float kinds where `-0` still needs its sign bit. Skip the element conversion.
+@@ -754,18 +745,20 @@ impl BuiltinTypedArray {
+             &pattern_bytes[8 - element_size..]
+         };
+
++        let ta_borrow = ta.borrow();
++        let data = ta_borrow.data();
++        let BufferObject::Buffer(buffer) = data.viewed_array_buffer() else {
++            return Ok(false);
++        };
++        let byte_offset = data.byte_offset();
+         let mut buffer_borrow = buffer.borrow_mut();
+         let Some(bytes) = buffer_borrow.data_mut().bytes_mut() else {
+             return Ok(false);
+         };
+-        let len = {
+-            let ta_borrow = ta.borrow();
+-            let data = ta_borrow.data();
+-            if data.is_out_of_bounds(bytes.len()) {
+-                return Ok(false);
+-            }
+-            data.array_length(bytes.len())
+-        };
++        if data.is_out_of_bounds(bytes.len()) {
++            return Ok(false);
++        }
++        let len = data.array_length(bytes.len());
+         let end_index = min(end_index, len);
+         if start_index >= end_index {
+             return Ok(true);
+@@ -1624,7 +1617,7 @@ impl BuiltinTypedArray {
+         // 3. Assert: target has a [[ViewedArrayBuffer]] internal slot.
+         let target = this
+             .as_object()
+-            .and_then(|o| o.clone().downcast::<TypedArray>().ok())
++            .and_then(|o| o.downcast::<TypedArray>().ok())
+             .ok_or_else(|| {
+                 typed_error("TypedArray.set must be called on typed array object")
+             })?;
+@@ -1649,7 +1642,7 @@ impl BuiltinTypedArray {
+         let source = args.get_or_undefined(0);
+         if let Some(source) = source
+             .as_object()
+-            .and_then(|o| o.clone().downcast::<TypedArray>().ok())
++            .and_then(|o| o.downcast::<TypedArray>().ok())
+         {
+             // a. Perform ? SetTypedArrayFromTypedArray(target, targetOffset, source).
+             Self::set_typed_array_from_typed_array(&target, &target_offset, &source, context)?;
+@@ -2119,7 +2112,7 @@ impl BuiltinTypedArray {
+         // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
+         let Some(src) = this
+             .as_object()
+-            .and_then(|o| o.clone().downcast::<TypedArray>().ok())
++            .and_then(|o| o.downcast::<TypedArray>().ok())
+         else {
+             return Err(typed_error("Value is not a typed array object"));
+         };
+@@ -2648,6 +2641,9 @@ fn typed_array_to_integer_or_infinity(
+     value: &JsValue,
+     context: &mut Context,
+ ) -> JsResult<IntegerOrInfinity> {
++    if value.is_undefined() {
++        return Ok(IntegerOrInfinity::Integer(0));
++    }
+     value.to_integer_or_infinity(context)
+ }
+
+@@ -2826,6 +2822,16 @@ fn from_iterable_values(
+     using_iterator: &JsObject,
+     context: &mut Context,
+ ) -> JsResult<Vec<JsValue>> {
++    if is_native_fn_ptr(using_iterator, Array::values)
++        && has_intrinsic_next_method(
++            &context.intrinsics().objects().iterator_prototypes().array(),
++            ArrayIterator::next,
++        )
++        && let Some(array) = source.as_object()
++        && let Some(values) = dense_array_values(&array)
++    {
++        return Ok(values);
++    }
+     source
+         .get_iterator_from_method(using_iterator, context)?
+         .into_list(context)
+@@ -2840,6 +2846,9 @@ fn from_iterable_elements(
+     this_arg: &JsValue,
+     context: &mut Context,
+ ) -> JsResult<()> {
++    if mapping.is_none() && write_number_values_to_typed_array(target_obj, values) {
++        return Ok(());
++    }
+     for (k, k_value) in values.iter().enumerate() {
+         // i. Let Pk be ! ToString(𝔽(k)).
+         // ii. Let kValue be the first element of values and remove that element from values.
+@@ -3547,13 +3556,34 @@ fn typed_array_fill_pattern(
+
+ #[inline(never)]
+ fn fill_byte_range(dst: &mut [u8], pattern: &[u8], element_size: usize) {
+-    if element_size == 1 {
+-        dst.fill(pattern[0]);
+-    } else if pattern.iter().all(|&b| b == 0) {
++    if pattern.iter().all(|&b| b == 0) {
+         dst.fill(0);
+-    } else {
+-        for chunk in dst.chunks_exact_mut(element_size) {
+-            chunk.copy_from_slice(pattern);
++        return;
++    }
++    match (element_size, pattern) {
++        (1, [a]) => dst.fill(*a),
++        (2, [a, b]) => {
++            let bytes = [*a, *b];
++            for chunk in dst.chunks_exact_mut(2) {
++                chunk.copy_from_slice(&bytes);
++            }
++        }
++        (4, [a, b, c, d]) => {
++            let bytes = [*a, *b, *c, *d];
++            for chunk in dst.chunks_exact_mut(4) {
++                chunk.copy_from_slice(&bytes);
++            }
++        }
++        (8, [a, b, c, d, e, f, g, h]) => {
++            let bytes = [*a, *b, *c, *d, *e, *f, *g, *h];
++            for chunk in dst.chunks_exact_mut(8) {
++                chunk.copy_from_slice(&bytes);
++            }
++        }
++        _ => {
++            for chunk in dst.chunks_exact_mut(element_size) {
++                chunk.copy_from_slice(&pattern[..element_size]);
++            }
+         }
+     }
+ }
+@@ -3850,7 +3880,7 @@ fn slice_cross_kind(
+ /// The caller has already checked that `kind` has `ContentType::Number` and is not `Float16`
+ /// and that `dst.len() == count * kind.element_size()`.
+ #[inline(never)]
+-fn write_dense_number_elements(
++pub(super) fn write_dense_number_elements(
+     kind: TypedArrayKind,
+     dst: &mut [u8],
+     count: usize,
+diff --git a/src/builtins/typed_array/mod.rs b/src/builtins/typed_array/mod.rs
+index e03c006..064ac40 100644
+--- a/src/builtins/typed_array/mod.rs
++++ b/src/builtins/typed_array/mod.rs
+@@ -17,17 +17,22 @@ use std::{borrow::Cow, sync::atomic::Ordering};
+ use crate::{
+     Context, JsArgs, JsError, JsExpect, JsResult, JsString,
+     builtins::{
+-        BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject,
++        Array, BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject,
++        array::ArrayIterator,
+         array_buffer::{
+-            ArrayBuffer, BufferObject, create_byte_data_block,
++            ArrayBuffer, BufferObject, clone_byte_data_block, create_byte_data_block,
+             utils::{SliceRef, SliceRefMut, to_index_fast},
+         },
+         builder::BuiltInConstructorWithPrototype,
++        iterable::{has_intrinsic_next_method, is_native_fn_ptr},
+     },
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+     error::JsNativeError,
+     js_string,
+-    object::{JsObject, internal_methods::get_prototype_from_constructor},
++    object::{
++        IndexedProperties, JsObject,
++        internal_methods::{dense_length, get_prototype_from_constructor, writable_own_length},
++    },
+     property::Attribute,
+     realm::Realm,
+     string::StaticJsStrings,
+@@ -40,6 +45,7 @@ mod builtin;
+ mod element;
+ mod object;
+
++use self::builtin::write_dense_number_elements;
+ pub(crate) use builtin::{BuiltinTypedArray, is_valid_integer_index};
+ #[cfg(feature = "float16")]
+ pub(crate) use element::Float16;
+@@ -281,6 +287,16 @@ fn from_iterable_or_array_like(
+
+     // 3. If usingIterator is not undefined, then
+     if let Some(using_iterator) = using_iterator {
++        if is_native_fn_ptr(&using_iterator, Array::values)
++            && has_intrinsic_next_method(
++                &context.intrinsics().objects().iterator_prototypes().array(),
++                ArrayIterator::next,
++            )
++            && let Some(result) =
++                try_initialize_from_dense_array(kind, &proto, first_argument, context)
++        {
++            return result.map(JsValue::from);
++        }
+         // a. Let values be ? IteratorToList(? GetIteratorFromMethod(firstArgument, usingIterator)).
+         let values = JsValue::from(first_argument.clone())
+             .get_iterator_from_method(&using_iterator, context)?
+@@ -297,6 +313,184 @@ fn from_iterable_or_array_like(
+     .map(JsValue::from)
+ }
+
++/// Whether dense numbers can be written directly into `kind` without BigInt conversion.
++fn supports_dense_number_write(kind: TypedArrayKind) -> bool {
++    if kind.content_type() != ContentType::Number {
++        return false;
++    }
++    #[cfg(feature = "float16")]
++    if kind == TypedArrayKind::Float16 {
++        return false;
++    }
++    true
++}
++
++/// Bulk-fills a new typed array from a dense numeric array without iterator objects.
++#[inline(never)]
++fn try_initialize_from_dense_array(
++    kind: TypedArrayKind,
++    proto: &JsObject,
++    array: &JsObject,
++    context: &mut Context,
++) -> Option<JsResult<JsObject>> {
++    if !supports_dense_number_write(kind) || !array.is_array() {
++        return None;
++    }
++    let len = {
++        let borrowed = array.borrow();
++        let properties = borrowed.properties();
++        let (_, len) = writable_own_length(properties)?;
++        let len = len as usize;
++        if dense_length(&properties.indexed_properties) != Some(len) {
++            return None;
++        }
++        match &*properties.indexed_properties {
++            IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => len,
++            _ => return None,
++        }
++    };
++    Some(fill_typed_array_from_dense_numbers(
++        kind, proto, array, len, context,
++    ))
++}
++
++/// Allocates and writes `len` dense numeric elements into a new typed array.
++#[inline(never)]
++fn fill_typed_array_from_dense_numbers(
++    kind: TypedArrayKind,
++    proto: &JsObject,
++    array: &JsObject,
++    len: usize,
++    context: &mut Context,
++) -> JsResult<JsObject> {
++    let buf = allocate_typed_array_buffer(kind, len as u64, context)?;
++    write_dense_array_numbers(kind, &buf, array);
++    Ok(JsObject::from_proto_and_data_with_shared_shape(
++        context.root_shape(),
++        proto.clone(),
++        buf,
++    )
++    .upcast())
++}
++
++/// Writes a dense numeric array into the typed array's backing buffer.
++#[inline(never)]
++fn write_dense_array_numbers(kind: TypedArrayKind, typed: &TypedArray, array: &JsObject) {
++    let BufferObject::Buffer(buffer) = typed.viewed_array_buffer() else {
++        return;
++    };
++    let mut buffer_borrow = buffer.borrow_mut();
++    let Some(bytes) = buffer_borrow.data_mut().bytes_mut() else {
++        return;
++    };
++    let borrowed = array.borrow();
++    match &*borrowed.properties().indexed_properties {
++        IndexedProperties::DenseI32(elements) => write_dense_i32_numbers(kind, bytes, elements),
++        IndexedProperties::DenseF64(elements) => write_dense_f64_numbers(kind, bytes, elements),
++        _ => {}
++    }
++}
++
++/// Writes dense `i32` elements into a typed array's buffer.
++#[inline(never)]
++fn write_dense_i32_numbers(kind: TypedArrayKind, bytes: &mut [u8], elements: &[i32]) {
++    let Some(byte_len) = (elements.len() as u64)
++        .checked_mul(kind.element_size())
++        .and_then(|n| usize::try_from(n).ok())
++        .filter(|&n| n <= bytes.len())
++    else {
++        return;
++    };
++    write_dense_number_elements(kind, &mut bytes[..byte_len], elements.len(), |i| {
++        f64::from(elements[i])
++    });
++}
++
++/// Writes dense `f64` elements into a typed array's buffer.
++#[inline(never)]
++fn write_dense_f64_numbers(kind: TypedArrayKind, bytes: &mut [u8], elements: &[f64]) {
++    let Some(byte_len) = (elements.len() as u64)
++        .checked_mul(kind.element_size())
++        .and_then(|n| usize::try_from(n).ok())
++        .filter(|&n| n <= bytes.len())
++    else {
++        return;
++    };
++    write_dense_number_elements(kind, &mut bytes[..byte_len], elements.len(), |i| elements[i]);
++}
++
++/// Writes `values` into a plain typed array when every value is a number.
++#[inline(never)]
++fn write_number_values_to_typed_array(target: &JsObject, values: &[JsValue]) -> bool {
++    let Some(typed) = target.downcast_ref::<TypedArray>() else {
++        return false;
++    };
++    let data = &*typed;
++    let kind = data.kind();
++    if !supports_dense_number_write(kind) || !values.iter().all(|value| value.as_number().is_some())
++    {
++        return false;
++    }
++    let BufferObject::Buffer(buffer) = data.viewed_array_buffer() else {
++        return false;
++    };
++    let count = values.len();
++    let Some(byte_len) = (count as u64)
++        .checked_mul(kind.element_size())
++        .and_then(|n| usize::try_from(n).ok())
++    else {
++        return false;
++    };
++    let Ok(start) = usize::try_from(data.byte_offset()) else {
++        return false;
++    };
++    let Some(end) = start.checked_add(byte_len) else {
++        return false;
++    };
++    let mut buffer_borrow = buffer.borrow_mut();
++    let Some(bytes) = buffer_borrow.data_mut().bytes_mut() else {
++        return false;
++    };
++    if data.is_out_of_bounds(bytes.len()) || data.array_length(bytes.len()) < count as u64 {
++        return false;
++    }
++    let Some(dst) = bytes.get_mut(start..end) else {
++        return false;
++    };
++    write_dense_number_elements(kind, dst, count, |i| {
++        values[i].as_number().unwrap_or(f64::NAN)
++    });
++    true
++}
++
++/// Clones dense array values into a `Vec`, or returns `None` when iteration must run.
++fn dense_array_values(array: &JsObject) -> Option<Vec<JsValue>> {
++    if !array.is_array() {
++        return None;
++    }
++    let borrowed = array.borrow();
++    let properties = borrowed.properties();
++    let (_, len) = writable_own_length(properties)?;
++    let len = len as usize;
++    if dense_length(&properties.indexed_properties) != Some(len) {
++        return None;
++    }
++    let mut values = Vec::with_capacity(len);
++    match &*properties.indexed_properties {
++        IndexedProperties::DenseI32(elements) => {
++            values.extend(elements.iter().map(|&value| JsValue::from(value)));
++        }
++        IndexedProperties::DenseF64(elements) => {
++            values.extend(elements.iter().map(|&value| JsValue::from(value)));
++        }
++        IndexedProperties::DenseElement(elements) => {
++            values.extend(elements.iter().cloned());
++        }
++        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => return None,
++    }
++    Some(values)
++}
++
+ /// Builds the `new target was undefined` error without inlining the formatting path.
+ #[cold]
+ #[inline(never)]
+@@ -362,6 +556,9 @@ fn initialize_from_list(
+     let buf = allocate_typed_array_buffer(kind, len, context)?;
+     let obj =
+         JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), proto, buf).upcast();
++    if supports_dense_number_write(kind) && write_number_values_to_typed_array(&obj, &values) {
++        return Ok(obj);
++    }
+
+     // 3. Let k be 0.
+     // 4. Repeat, while k < len,
+@@ -695,7 +892,7 @@ fn initialize_from_typed_array_buffer(
+ }
+
+ /// Same-kind `InitializeTypedArrayFromTypedArray` path: clones the source bytes into a new
+-/// buffer with a single `memcpy` (lowered to `memory.copy`).
++/// buffer with a single copy (lowered to `memory.copy`).
+ #[inline(never)]
+ fn initialize_from_typed_array_same_kind(
+     src_data: SliceRef<'_>,
+@@ -706,6 +903,20 @@ fn initialize_from_typed_array_same_kind(
+     let start = src_byte_offset as usize;
+     let count = byte_length as usize;
+     // 11.a. Let data be ? CloneArrayBuffer(srcData, srcByteOffset, byteLength).
++    if let SliceRef::Slice(bytes) = src_data {
++        let Some(slice) = bytes.get(start..start + count) else {
++            return Err(typed_error(
++                "Cannot initialize typed array from invalid buffer",
++            ));
++        };
++        let block = clone_byte_data_block(slice, context)?;
++        let prototype = context.intrinsics().constructors().array_buffer().prototype();
++        return Ok(JsObject::new(
++            context.root_shape(),
++            prototype,
++            ArrayBuffer::from_data(block, JsValue::undefined()),
++        ));
++    }
+     src_data.subslice(start..start + count).clone(context)
+ }
+
+diff --git a/src/builtins/typed_array/tests.rs b/src/builtins/typed_array/tests.rs
+index 9eb70b0..fb21da0 100644
+--- a/src/builtins/typed_array/tests.rs
++++ b/src/builtins/typed_array/tests.rs
+@@ -488,3 +488,86 @@ fn typedarray_prototype_slice_default_and_species() {
+         TestAction::assert("Array.from(subSliced).join(',') === '4,5'"),
+     ]);
+ }
++
++#[test]
++fn typedarray_constructor_from_dense_array_and_typed_array_copy() {
++    run_test_actions([
++        TestAction::run(
++            "const bytes = new Uint8ClampedArray([255.5, 254.5, -1]);
++             const floats = new Float32Array([1.5, 2.5, -3]);
++             const ints = new Int32Array([4294967297, -1, 1.9]);
++             const empty = new Float64Array([]);",
++        ),
++        TestAction::assert("Array.from(bytes).join(',') === '255,254,0'"),
++        TestAction::assert("floats[0] === 1.5 && floats[1] === 2.5 && floats[2] === -3"),
++        TestAction::assert("ints[0] === 1 && ints[1] === -1 && ints[2] === 1"),
++        TestAction::assert_eq("empty.length", 0),
++        TestAction::run(
++            "const source = new Float32Array([1.5, -2.5, 3.5, 4.5]);
++             const copy = new Float32Array(source);
++             const view = new Float32Array(source.buffer, 4, 2);
++             const viewCopy = new Float32Array(view);",
++        ),
++        TestAction::assert("copy.buffer !== source.buffer"),
++        TestAction::assert("Array.from(copy).join(',') === '1.5,-2.5,3.5,4.5'"),
++        TestAction::assert("Array.from(viewCopy).join(',') === '-2.5,3.5'"),
++        TestAction::run("copy[0] = 9;"),
++        TestAction::assert("source[0] === 1.5 && copy[0] === 9"),
++    ]);
++}
++
++#[test]
++fn typedarray_dense_constructors_respect_getters_and_custom_iterators() {
++    run_test_actions([
++        TestAction::run(
++            "let getterCalls = 0;
++             const withGetter = [1, 2];
++             Object.defineProperty(withGetter, 1, {
++                 get() { getterCalls++; return 9; }
++             });
++             const fromGetter = new Int32Array(withGetter);",
++        ),
++        TestAction::assert_eq("getterCalls", 1),
++        TestAction::assert("Array.from(fromGetter).join(',') === '1,9'"),
++        TestAction::run(
++            "let iteratorCalls = 0;
++             const originalIterator = Array.prototype[Symbol.iterator];
++             Array.prototype[Symbol.iterator] = function () {
++                 iteratorCalls++;
++                 return originalIterator.call(this);
++             };
++             const direct = new Int32Array([4, 5]);
++             const fromStatic = Uint8Array.from([6, 7]);
++             Array.prototype[Symbol.iterator] = originalIterator;",
++        ),
++        TestAction::assert_eq("iteratorCalls", 2),
++        TestAction::assert("Array.from(direct).join(',') === '4,5'"),
++        TestAction::assert("Array.from(fromStatic).join(',') === '6,7'"),
++        TestAction::run(
++            "const mapped = Float32Array.from([1, 2], value => value * 3);
++             const fromTyped = Int16Array.from(new Int8Array([8, -9]));",
++        ),
++        TestAction::assert("Array.from(mapped).join(',') === '3,6'"),
++        TestAction::assert("Array.from(fromTyped).join(',') === '8,-9'"),
++    ]);
++}
++
++#[test]
++fn typedarray_fill_negative_and_out_of_range_indices() {
++    run_test_actions([
++        TestAction::run(
++            "const a = new Uint8Array(5);
++             a.fill(7, -3, -1);
++             a.fill(9, 3, 100);
++             a.fill(1, 10, 20);
++             a.fill(2, -100, -50);",
++        ),
++        TestAction::assert("Array.from(a).join(',') === '0,0,7,9,9'"),
++        TestAction::run("const f = new Float32Array(4); f.fill(-0, -2);"),
++        TestAction::assert(
++            "Object.is(f[2], -0) && Object.is(f[3], -0) && f[0] === 0 && f[1] === 0",
++        ),
++        TestAction::run("const b = new BigInt64Array(4); b.fill(5n, -3, 100);"),
++        TestAction::assert("b[0] === 0n && b[1] === 5n && b[2] === 5n && b[3] === 5n"),
++    ]);
++}

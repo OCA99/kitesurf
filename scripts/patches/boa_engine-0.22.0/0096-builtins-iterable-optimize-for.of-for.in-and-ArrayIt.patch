@@ -1,0 +1,1438 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 21:14:46 +0000
+Subject: [PATCH] builtins/iterable: optimize for..of, for..in and
+ ArrayIterator hot paths
+
+---
+ src/builtins/array/array_iterator.rs   | 260 ++++++++++++++++++++-
+ src/builtins/iterable/mod.rs           | 237 ++++++++++++++++---
+ src/builtins/iterable/tests.rs         | 191 +++++++++++++++
+ src/builtins/object/for_in_iterator.rs | 307 +++++++++++++++----------
+ src/vm/opcode/iteration/iterator.rs    |  25 +-
+ src/vm/opcode/push/array.rs            |  52 ++++-
+ 6 files changed, 889 insertions(+), 183 deletions(-)
+
+diff --git a/src/builtins/array/array_iterator.rs b/src/builtins/array/array_iterator.rs
+index 211d69a..e3b4e07 100644
+--- a/src/builtins/array/array_iterator.rs
++++ b/src/builtins/array/array_iterator.rs
+@@ -14,12 +14,16 @@ use crate::{
+     context::intrinsics::Intrinsics,
+     error::JsNativeError,
+     js_string,
+-    object::JsObject,
++    object::{
++        IndexedProperties, JsObject,
++        internal_methods::dense_length,
++    },
+     property::{Attribute, PropertyNameKind},
+     realm::Realm,
+     symbol::JsSymbol,
+ };
+ use boa_gc::{Finalize, Trace};
++use thin_vec::ThinVec;
+
+ /// The Array Iterator object represents an iteration over an array. It implements the iterator protocol.
+ ///
+@@ -55,21 +59,153 @@ impl IntrinsicObject for ArrayIterator {
+ }
+
+ impl ArrayIterator {
+-    pub(crate) fn direct_value(&mut self) -> Option<JsValue> {
+-        if self.done || !matches!(self.kind, PropertyNameKind::Value) {
+-            return None;
++    /// Kitesurf: reads an element from dense array storage or a plain typed array.
++    #[inline(never)]
++    fn direct_element(&self, index: u64) -> Option<JsValue> {
++        if self.array.is_array() {
++            let index = u32::try_from(index).ok()?;
++            self.array.borrow().properties().get_indexed_data(index)
++        } else {
++            let index = usize::try_from(index).ok()?;
++            self.array.downcast_ref::<TypedArray>()?.fast_get_index(index)
++        }
++    }
++
++    /// Kitesurf: whether `index` is an own indexed property of the array.
++    #[inline(never)]
++    fn array_has_index(&self, index: u64) -> bool {
++        let Ok(index) = u32::try_from(index) else {
++            return false;
++        };
++        let borrowed = self.array.borrow();
++        match &*borrowed.properties().indexed_properties {
++            IndexedProperties::DenseI32(elements) => index < elements.len() as u32,
++            IndexedProperties::DenseF64(elements) => index < elements.len() as u32,
++            IndexedProperties::DenseElement(elements) => index < elements.len() as u32,
++            IndexedProperties::SparseElement(elements) => elements.contains_key(&index),
++            IndexedProperties::SparseProperty(elements) => elements.contains_key(&index),
+         }
+-        let value = if self.array.is_array() {
+-            let index = u32::try_from(self.next_index).ok()?;
+-            self.array.borrow().properties().get_indexed_data(index)?
++    }
++
++    #[inline(never)]
++    fn direct_key_value(&mut self) -> Option<JsValue> {
++        if self.array.is_array() {
++            if !self.array_has_index(self.next_index) {
++                return None;
++            }
+         } else {
+             let index = usize::try_from(self.next_index).ok()?;
+-            self.array.downcast_ref::<TypedArray>()?.fast_get_index(index)?
+-        };
++            self.array.downcast_ref::<TypedArray>()?.fast_get_index(index)?;
++        }
++        let index = self.next_index;
++        self.next_index += 1;
++        Some(index.into())
++    }
++
++    #[inline(never)]
++    fn direct_element_value(&mut self) -> Option<JsValue> {
++        let value = self.direct_element(self.next_index)?;
+         self.next_index += 1;
+         Some(value)
+     }
+
++    pub(crate) fn direct_value(&mut self) -> Option<JsValue> {
++        if self.done {
++            return None;
++        }
++        match self.kind {
++            PropertyNameKind::Key => self.direct_key_value(),
++            PropertyNameKind::Value => self.direct_element_value(),
++            PropertyNameKind::KeyAndValue => None,
++        }
++    }
++
++    /// Kitesurf: append the dense tail starting at `start` into `out`, returning its length.
++    #[inline]
++    fn dense_tail_len(indexed: &IndexedProperties, start: usize) -> usize {
++        match indexed {
++            IndexedProperties::DenseI32(elements) => elements.len().saturating_sub(start),
++            IndexedProperties::DenseF64(elements) => elements.len().saturating_sub(start),
++            IndexedProperties::DenseElement(elements) => elements.len().saturating_sub(start),
++            _ => 0,
++        }
++    }
++
++    /// Kitesurf: copy the remaining dense/typed prefix into `out` without per-step bookkeeping.
++    #[inline(never)]
++    pub(crate) fn drain_direct_values(&mut self, out: &mut ThinVec<JsValue>) -> bool {
++        if self.done || !matches!(self.kind, PropertyNameKind::Value) {
++            return false;
++        }
++        let Ok(start) = usize::try_from(self.next_index) else {
++            return false;
++        };
++        let added = if self.array.is_array() {
++            let Ok(source) = self.array.try_borrow() else {
++                return false;
++            };
++            let properties = source.properties();
++            match &*properties.indexed_properties {
++                IndexedProperties::DenseI32(elements) if start < elements.len() => {
++                    out.extend(elements[start..].iter().copied().map(JsValue::from));
++                    elements.len() - start
++                }
++                IndexedProperties::DenseF64(elements) if start < elements.len() => {
++                    out.extend(elements[start..].iter().copied().map(JsValue::from));
++                    elements.len() - start
++                }
++                IndexedProperties::DenseElement(elements) if start < elements.len() => {
++                    out.extend(elements[start..].iter().cloned());
++                    elements.len() - start
++                }
++                _ => 0,
++            }
++        } else if let Some(typed) = self.array.downcast_ref::<TypedArray>() {
++            let mut count = 0usize;
++            while let Some(index) = start.checked_add(count) {
++                let Some(value) = typed.fast_get_index(index) else {
++                    break;
++                };
++                out.push(value);
++                count += 1;
++            }
++            count
++        } else {
++            0
++        };
++        if added == 0 {
++            return false;
++        }
++        self.next_index += added as u64;
++        true
++    }
++
++    /// Kitesurf: append the remaining dense/typed prefix straight into `target`'s dense storage.
++    #[inline(never)]
++    pub(crate) fn drain_direct_into_array(&mut self, target: &JsObject) -> bool {
++        if self.done || !matches!(self.kind, PropertyNameKind::Value) {
++            return false;
++        }
++        let Ok(start) = usize::try_from(self.next_index) else {
++            return false;
++        };
++        let appended = if self.array.is_array() {
++            if JsObject::equals(&self.array, target) {
++                return false;
++            }
++            append_dense_source(&self.array, start, target)
++        } else if let Some(typed) = self.array.downcast_ref::<TypedArray>() {
++            append_typed_source(&*typed, start, target)
++        } else {
++            0
++        };
++        if appended == 0 {
++            return false;
++        }
++        self.next_index += appended as u64;
++        true
++    }
++
+     fn new(array: JsObject, kind: PropertyNameKind) -> Self {
+         Self {
+             array,
+@@ -180,10 +316,114 @@ impl ArrayIterator {
+                 Ok(Some(element_value))
+             }
+             PropertyNameKind::KeyAndValue => {
+-                let element_value = array_iterator.array.get(index, context)?;
++                let element_value = match array_iterator.direct_element(index) {
++                    Some(value) => value,
++                    None => array_iterator.array.get(index, context)?,
++                };
+                 let result = Array::create_array_from_list([index.into(), element_value], context);
+                 Ok(Some(result.into()))
+             }
+         }
+     }
+ }
++
++/// Kitesurf: append `source`'s dense tail into `target`'s dense storage, returning the count.
++#[inline(never)]
++fn append_dense_source(source: &JsObject, start: usize, target: &JsObject) -> usize {
++    let Ok(source) = source.try_borrow() else {
++        return 0;
++    };
++    let Ok(mut target) = target.try_borrow_mut() else {
++        return 0;
++    };
++    let Some(len) = target
++        .properties()
++        .storage
++        .first()
++        .and_then(|value| value.as_i32())
++    else {
++        return 0;
++    };
++    if len < 0 {
++        return 0;
++    }
++    let source_properties = source.properties();
++    let count = ArrayIterator::dense_tail_len(&source_properties.indexed_properties, start);
++    if count == 0 {
++        return 0;
++    }
++    let target_properties = target.properties_mut();
++    if dense_length(&target_properties.indexed_properties) != Some(len as usize) {
++        return 0;
++    }
++    let Ok(count_i32) = i32::try_from(count) else {
++        return 0;
++    };
++    let Some(new_len) = len.checked_add(count_i32) else {
++        return 0;
++    };
++    match &*source_properties.indexed_properties {
++        IndexedProperties::DenseI32(elements) => {
++            for &value in &elements[start..] {
++                target_properties
++                    .indexed_properties
++                    .push_dense(&JsValue::from(value));
++            }
++        }
++        IndexedProperties::DenseF64(elements) => {
++            for &value in &elements[start..] {
++                target_properties
++                    .indexed_properties
++                    .push_dense(&JsValue::from(value));
++            }
++        }
++        IndexedProperties::DenseElement(elements) => {
++            for value in &elements[start..] {
++                target_properties.indexed_properties.push_dense(value);
++            }
++        }
++        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => return 0,
++    }
++    target_properties.storage[0] = JsValue::new(new_len);
++    count
++}
++
++/// Kitesurf: append a typed array's remaining elements into `target`'s dense storage.
++#[inline(never)]
++fn append_typed_source(typed: &TypedArray, start: usize, target: &JsObject) -> usize {
++    let Ok(mut target) = target.try_borrow_mut() else {
++        return 0;
++    };
++    let Some(len) = target
++        .properties()
++        .storage
++        .first()
++        .and_then(|value| value.as_i32())
++    else {
++        return 0;
++    };
++    if len < 0 {
++        return 0;
++    }
++    let target_properties = target.properties_mut();
++    if dense_length(&target_properties.indexed_properties) != Some(len as usize) {
++        return 0;
++    }
++    let max_count = usize::try_from(i64::from(i32::MAX) - i64::from(len)).unwrap_or(usize::MAX);
++    let mut count = 0usize;
++    while count < max_count {
++        let Some(index) = start.checked_add(count) else {
++            break;
++        };
++        let Some(value) = typed.fast_get_index(index) else {
++            break;
++        };
++        target_properties.indexed_properties.push_dense(&value);
++        count += 1;
++    }
++    if count == 0 {
++        return 0;
++    }
++    target_properties.storage[0] = JsValue::new(len + count as i32);
++    count
++}
+diff --git a/src/builtins/iterable/mod.rs b/src/builtins/iterable/mod.rs
+index 2051eb9..8cea3ac 100644
+--- a/src/builtins/iterable/mod.rs
++++ b/src/builtins/iterable/mod.rs
+@@ -1,14 +1,14 @@
+ //! Boa's implementation of ECMAScript's `IteratorRecord` and iterator prototype objects.
+
+ use crate::{
+-    Context, JsResult, JsValue,
++    Context, JsResult, JsString, JsValue,
+     builtins::{
+-        BuiltInBuilder, IntrinsicObject,
++        Array, BuiltInBuilder, IntrinsicObject,
+         array::ArrayIterator,
+-        map::MapIterator,
++        map::{Map, MapIterator, ordered_map::OrderedMap},
+         object::for_in_iterator::ForInIterator,
+-        set::SetIterator,
+-        string::StringIterator,
++        set::{Set, SetIterator, ordered_set::OrderedSet},
++        string::{String, StringIterator},
+     },
+     context::intrinsics::{Intrinsics, LazyGroup, LazyHandle},
+     error::JsNativeError,
+@@ -17,12 +17,13 @@ use crate::{
+         CoroutineBranch, CoroutineState, NativeFunctionObject, NativeFunctionPointer,
+     },
+     object::JsObject,
+-    property::PropertyKey,
++    property::{PropertyKey, PropertyNameKind},
+     realm::Realm,
+     symbol::JsSymbol,
+     vm::CompletionRecord,
+ };
+ use std::cell::OnceCell;
++use thin_vec::ThinVec;
+
+ use boa_gc::{Finalize, Trace};
+
+@@ -270,22 +271,16 @@ impl JsValue {
+     ///  - [ECMA reference][spec]
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-getiteratorfrommethod
++    #[inline(never)]
+     pub fn get_iterator_from_method(
+         &self,
+         method: &JsObject,
+         context: &mut Context,
+     ) -> JsResult<IteratorRecord> {
+-        // 1. Let iterator be ? Call(method, obj).
+-        let iterator = method.call(self, &[], context)?;
+-        // 2. If iterator is not an Object, throw a TypeError exception.
+-        let iterator_obj = iterator.as_object().ok_or_else(|| {
+-            JsNativeError::typ().with_message("returned iterator is not an object")
+-        })?;
+-        // 3. Let nextMethod be ? Get(iterator, "next").
+-        let next_method = iterator_obj.get(js_string!("next"), context)?;
+-        // 4. Let iteratorRecord be the Iterator Record { [[Iterator]]: iterator, [[NextMethod]]: nextMethod, [[Done]]: false }.
+-        // 5. Return iteratorRecord.
+-        Ok(IteratorRecord::new(iterator_obj.clone(), next_method))
++        if let Some(record) = fast_builtin_iterator(self, method, context) {
++            return Ok(record);
++        }
++        get_iterator_from_method_slow(self, method, context)
+     }
+
+     /// Kitesurf: `GetIterator` for a sync method already fetched with `GetMethod`.
+@@ -351,6 +346,27 @@ impl JsValue {
+     }
+ }
+
++/// Kitesurf: the generic `GetIteratorFromMethod` path, kept out of line for the wrapper frame.
++#[inline(never)]
++fn get_iterator_from_method_slow(
++    value: &JsValue,
++    method: &JsObject,
++    context: &mut Context,
++) -> JsResult<IteratorRecord> {
++    // 1. Let iterator be ? Call(method, obj).
++    let iterator = method.call(value, &[], context)?;
++    // 2. If iterator is not an Object, throw a TypeError exception.
++    let iterator_obj = iterator
++        .as_object()
++        .ok_or_else(|| JsNativeError::typ().with_message("returned iterator is not an object"))?;
++    // 3. Let nextMethod be ? Get(iterator, "next").
++    let next_method = iterator_obj.get(js_string!("next"), context)?;
++    // 4. Let iteratorRecord be the Iterator Record { [[Iterator]]: iterator,
++    //    [[NextMethod]]: nextMethod, [[Done]]: false }.
++    // 5. Return iteratorRecord.
++    Ok(IteratorRecord::new(iterator_obj, next_method))
++}
++
+ /// The result of the iteration process.
+ #[derive(Debug, Clone, Trace, Finalize)]
+ pub enum IteratorResult {
+@@ -457,6 +473,137 @@ pub(crate) fn has_intrinsic_next_method(
+         .unwrap_or(false)
+ }
+
++/// Kitesurf: whether `method` is `pointer` and belongs to the current realm.
++#[inline]
++fn is_same_realm_fn_ptr(
++    method: &JsObject,
++    pointer: NativeFunctionPointer,
++    context: &Context,
++) -> bool {
++    method
++        .downcast_ref::<NativeFunctionObject>()
++        .is_some_and(|native| {
++            native.f.is_fn_ptr(pointer)
++                && native
++                    .realm
++                    .as_ref()
++                    .is_none_or(|realm| realm == context.realm())
++        })
++}
++
++/// Kitesurf: own `next` property value when it is the intrinsic `next_fn` in this realm.
++fn intrinsic_next_method_value(
++    prototype: &JsObject,
++    next_fn: NativeFunctionPointer,
++    context: &Context,
++) -> Option<JsValue> {
++    let key = PropertyKey::from(js_string!("next"));
++    let borrowed = prototype.borrow();
++    let value = borrowed.properties().get_value_ref(&key)?;
++    value
++        .with_object(|function| is_same_realm_fn_ptr(function, next_fn, context))
++        .unwrap_or(false)
++        .then(|| value.clone())
++}
++
++/// Kitesurf: build the intrinsic `ArrayIterator` directly for a pristine array iterator.
++#[inline(never)]
++fn fast_array_iterator(
++    value: &JsValue,
++    context: &mut Context,
++) -> Option<(JsObject, JsValue)> {
++    let object = value.as_object()?;
++    if !object.is_array() {
++        return None;
++    }
++    let prototype = context.intrinsics().objects().iterator_prototypes().array();
++    let next = intrinsic_next_method_value(&prototype, ArrayIterator::next, context)?;
++    let iterator = ArrayIterator::create_array_iterator(object, PropertyNameKind::Value, context)
++        .into_object()?;
++    Some((iterator, next))
++}
++
++/// Kitesurf: build the intrinsic `StringIterator` directly for a pristine string primitive.
++#[inline(never)]
++fn fast_string_iterator(
++    value: &JsValue,
++    context: &mut Context,
++) -> Option<(JsObject, JsValue)> {
++    let string = value.with_string(JsString::clone)?;
++    let prototype = context.intrinsics().objects().iterator_prototypes().string();
++    let next = intrinsic_next_method_value(&prototype, StringIterator::next, context)?;
++    let iterator = StringIterator::create_string_iterator(string, context);
++    Some((iterator, next))
++}
++
++/// Kitesurf: build the intrinsic `MapIterator` directly for a pristine map iterator.
++#[inline(never)]
++fn fast_map_iterator(
++    value: &JsValue,
++    context: &mut Context,
++) -> Option<(JsObject, JsValue)> {
++    let object = value.as_object()?;
++    let map = object.downcast::<OrderedMap<JsValue>>().ok()?;
++    let prototype = context.intrinsics().objects().iterator_prototypes().map();
++    let next = intrinsic_next_method_value(&prototype, MapIterator::next, context)?;
++    let iterator = MapIterator::create_map_iterator(map, PropertyNameKind::KeyAndValue, context)
++        .into_object()?;
++    Some((iterator, next))
++}
++
++/// Kitesurf: build the intrinsic `SetIterator` directly for a pristine set iterator.
++#[inline(never)]
++fn fast_set_iterator(
++    value: &JsValue,
++    context: &mut Context,
++) -> Option<(JsObject, JsValue)> {
++    let object = value.as_object()?;
++    let set = object.downcast::<OrderedSet>().ok()?;
++    let prototype = context.intrinsics().objects().iterator_prototypes().set();
++    let next = intrinsic_next_method_value(&prototype, SetIterator::next, context)?;
++    let iterator = SetIterator::create_set_iterator(set, PropertyNameKind::Value, context)
++        .into_object()?;
++    Some((iterator, next))
++}
++
++/// Kitesurf: `GetIteratorFromMethod` without calling the native factory or reading `next`
++/// when the method is a built-in factory and the iterator prototype's `next` is pristine.
++#[inline(never)]
++fn fast_builtin_iterator(
++    value: &JsValue,
++    method: &JsObject,
++    context: &mut Context,
++) -> Option<IteratorRecord> {
++    let kind = {
++        let native = method.downcast_ref::<NativeFunctionObject>()?;
++        if !native
++            .realm
++            .as_ref()
++            .is_none_or(|realm| realm == context.realm())
++        {
++            return None;
++        }
++        if native.f.is_fn_ptr(Array::values) {
++            0
++        } else if native.f.is_fn_ptr(String::iterator) {
++            1
++        } else if native.f.is_fn_ptr(Map::entries) {
++            2
++        } else if native.f.is_fn_ptr(Set::values) {
++            3
++        } else {
++            return None;
++        }
++    };
++    let (iterator, next) = match kind {
++        0 => fast_array_iterator(value, context)?,
++        1 => fast_string_iterator(value, context)?,
++        2 => fast_map_iterator(value, context)?,
++        _ => fast_set_iterator(value, context)?,
++    };
++    Some(IteratorRecord::new(iterator, next))
++}
++
+ /// Kitesurf: dispatch tags for `[[NextMethod]]` matching a built-in iterator's own `next`.
+ const FAST_NEXT_GENERIC: u8 = 0;
+ const FAST_NEXT_FOR_IN: u8 = 1;
+@@ -528,7 +675,14 @@ impl IteratorRecord {
+     #[inline]
+     #[must_use]
+     pub fn new(iterator: JsObject, next_method: JsValue) -> Self {
+-        let fast_kind = fast_next_kind(&next_method);
++        // Kitesurf: for-in records carry no `next` function; dispatch follows the iterator type.
++        let fast_kind = if next_method.is_undefined()
++            && iterator.downcast_ref::<Box<ForInIterator>>().is_some()
++        {
++            FAST_NEXT_FOR_IN
++        } else {
++            fast_next_kind(&next_method)
++        };
+         Self {
+             iterator,
+             next_method,
+@@ -585,25 +739,42 @@ impl IteratorRecord {
+     #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+     #[inline(never)]
+     pub(crate) fn step_direct(&mut self) -> Option<()> {
+-        let value = self.next_method.with_object(|f| {
+-            let native = f.downcast_ref::<NativeFunctionObject>()?;
+-            if native.f.is_fn_ptr(ArrayIterator::next) {
+-                self.iterator
+-                    .downcast_mut::<ArrayIterator>()?
+-                    .direct_value()
+-            } else if native.f.is_fn_ptr(SetIterator::next) {
+-                self.iterator.downcast_mut::<SetIterator>()?.direct_value()
+-            } else if native.f.is_fn_ptr(MapIterator::next) {
+-                self.iterator.downcast_mut::<MapIterator>()?.direct_value()
+-            } else {
+-                None
+-            }
+-        })??;
+-        self.done = false;
++        if self.done {
++            return None;
++        }
++        let value = match self.fast_kind {
++            FAST_NEXT_FOR_IN => ForInIterator::direct_key(&self.iterator)?,
++            FAST_NEXT_ARRAY => self.iterator.downcast_mut::<ArrayIterator>()?.direct_value()?,
++            FAST_NEXT_SET => self.iterator.downcast_mut::<SetIterator>()?.direct_value()?,
++            FAST_NEXT_MAP => self.iterator.downcast_mut::<MapIterator>()?.direct_value()?,
++            _ => return None,
++        };
+         self.last_result = IteratorResult::Direct { value, done: false };
+         Some(())
+     }
+
++    /// Kitesurf: copy a direct dense/typed prefix of a built-in array iterator into `out`.
++    pub(crate) fn drain_direct_values(&mut self, out: &mut ThinVec<JsValue>) -> bool {
++        if self.fast_kind != FAST_NEXT_ARRAY {
++            return false;
++        }
++        let Some(mut iterator) = self.iterator.downcast_mut::<ArrayIterator>() else {
++            return false;
++        };
++        iterator.drain_direct_values(out)
++    }
++
++    /// Kitesurf: append a direct dense/typed prefix of a built-in array iterator to `array`.
++    pub(crate) fn drain_direct_into_array(&mut self, array: &JsObject) -> bool {
++        if self.fast_kind != FAST_NEXT_ARRAY {
++            return false;
++        }
++        let Some(mut iterator) = self.iterator.downcast_mut::<ArrayIterator>() else {
++            return false;
++        };
++        iterator.drain_direct_into_array(array)
++    }
++
+     // User-provided result objects can run a getter on every read.
+     // Only a built-in pair is safe to read without entering a handler.
+     #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+diff --git a/src/builtins/iterable/tests.rs b/src/builtins/iterable/tests.rs
+index 46440f1..fc43aa5 100644
+--- a/src/builtins/iterable/tests.rs
++++ b/src/builtins/iterable/tests.rs
+@@ -1079,3 +1079,194 @@ fn step_fast_path_yield_delegate() {
+         ),
+     ]);
+ }
++
++// ── General iteration fast paths ──────────────────────────────────────────────
++
++#[test]
++fn iterator_fast_paths_defer_to_patched_array_iteration() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const calls = [];
++            const iteratorProto = Object.getPrototypeOf([][Symbol.iterator]());
++            const originalNext = iteratorProto.next;
++            const originalIterator = Array.prototype[Symbol.iterator];
++            const baseline = [];
++            for (const v of [1, 2]) baseline.push(v);
++            const baselineSpread = [...[3, 4]];
++            const [baseA, baseB] = [5, 6];
++            if (baseline.join() !== "1,2" || baselineSpread.join() !== "3,4" ||
++                baseA !== 5 || baseB !== 6) return false;
++
++            Array.prototype[Symbol.iterator] = function () {
++                calls.push("iter");
++                return originalIterator.call(this);
++            };
++            const iterValues = [];
++            for (const v of [7, 8]) iterValues.push(v);
++            const spread = [...[9, 10]];
++            const [x, y] = [11, 12];
++            Array.prototype[Symbol.iterator] = originalIterator;
++            if (iterValues.join() !== "7,8" || spread.join() !== "9,10" ||
++                x !== 11 || y !== 12) return false;
++            if (calls.join() !== "iter,iter,iter") return false;
++
++            calls.length = 0;
++            iteratorProto.next = function () {
++                calls.push("next");
++                return originalNext.call(this);
++            };
++            const nextValues = [];
++            for (const v of [13, 14]) nextValues.push(v);
++            const spread2 = [...[15, 16]];
++            iteratorProto.next = originalNext;
++            return nextValues.join() === "13,14" && spread2.join() === "15,16" &&
++                calls.length === 6 && calls.every(v => v === "next");
++        })()
++    "#})]);
++}
++
++#[test]
++fn dense_iteration_observes_holes_with_prototype_getters() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const log = [];
++            const proto = Object.create(Array.prototype);
++            Object.defineProperty(proto, 1, {
++                get() { log.push("p1"); return "two"; },
++                enumerable: true,
++                configurable: true,
++            });
++            const arr = [1, , 3];
++            Object.setPrototypeOf(arr, proto);
++            const spread = [...arr];
++            const [a, b, c] = arr;
++            const [first, ...tail] = arr;
++            const entries = [...arr.entries()];
++            const keys = [...arr.keys()];
++            const values = [];
++            for (const v of arr) values.push(v);
++            return spread.join(",") === "1,two,3" &&
++                a === 1 && b === "two" && c === 3 &&
++                first === 1 && tail.join(",") === "two,3" &&
++                entries.map(e => e.join(":")).join(",") === "0:1,1:two,2:3" &&
++                keys.join(",") === "0,1,2" &&
++                values.join(",") === "1,two,3" &&
++                log.length === 5 && log.every(v => v === "p1");
++        })()
++    "#})]);
++}
++
++#[test]
++fn for_in_fast_path_tracks_dense_mutation_and_shadowing() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const arr = [10, 20, 30, 40];
++            const keys = [];
++            for (const k in arr) {
++                keys.push(k);
++                if (k === "0") {
++                    delete arr[2];
++                    arr[5] = 50;
++                }
++            }
++            if (keys.join() !== "0,1,3") return false;
++
++            const proto = { a: 1, b: 2, 0: "proto-zero" };
++            const child = Object.create(proto);
++            child.x = 1;
++            Object.defineProperty(child, "b", { value: 0, enumerable: false });
++            child.a = 3;
++            child[0] = "own-zero";
++            const childKeys = [];
++            for (const k in child) childKeys.push(k);
++            return childKeys.join() === "0,x,a";
++        })()
++    "#})]);
++}
++
++#[test]
++fn typed_array_iteration_and_spread_use_dense_paths() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const ta = new Uint8Array([1, 2, 3, 4]);
++            const ofValues = [];
++            for (const v of ta) ofValues.push(v);
++            const spread = [...ta];
++            const [first, second, ...rest] = ta;
++            const entries = [...ta.entries()].map(([i, v]) => i + ":" + v);
++            const keys = [...ta.keys()].join(",");
++            const values = [...ta.values()].join(",");
++            return ofValues.join(",") === "1,2,3,4" &&
++                spread.join(",") === "1,2,3,4" &&
++                first === 1 && second === 2 && rest.join(",") === "3,4" &&
++                entries.join(",") === "0:1,1:2,2:3,3:4" &&
++                keys === "0,1,2,3" &&
++                values === "1,2,3,4";
++        })()
++    "#})]);
++}
++
++#[test]
++fn map_and_set_iteration_and_spread_use_fast_paths() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const map = new Map([["a", 1], ["b", 2]]);
++            const pairs = [];
++            for (const [k, v] of map) pairs.push(k + v);
++            const spreadMap = [...map].map(([k, v]) => k + v);
++            const [firstPair, ...otherPairs] = map;
++            const mapKeys = [];
++            for (const k of map.keys()) mapKeys.push(k);
++            const mapValues = [...map.values()];
++            const set = new Set([1, 2, 3]);
++            const setValues = [];
++            for (const v of set) setValues.push(v);
++            const spreadSet = [...set];
++            const [firstSet, ...restSet] = set;
++            const setEntries = [...set.entries()].map(([a, b]) => a + ":" + b);
++            if (pairs.join(",") !== "a1,b2" || spreadMap.join(",") !== "a1,b2" ||
++                firstPair.join(":") !== "a:1" || otherPairs.length !== 1 ||
++                otherPairs[0].join(":") !== "b:2" ||
++                mapKeys.join(",") !== "a,b" || mapValues.join(",") !== "1,2" ||
++                setValues.join(",") !== "1,2,3" || spreadSet.join(",") !== "1,2,3" ||
++                firstSet !== 1 || restSet.join(",") !== "2,3" ||
++                setEntries.join(",") !== "1:1,2:2,3:3") return false;
++
++            const originalMapIterator = Map.prototype[Symbol.iterator];
++            Map.prototype[Symbol.iterator] = function* () { yield ["z", 9]; };
++            const customMap = [...new Map([[1, 2]])].map(([k, v]) => k + v);
++            Map.prototype[Symbol.iterator] = originalMapIterator;
++            const originalSetIterator = Set.prototype[Symbol.iterator];
++            Set.prototype[Symbol.iterator] = function* () { yield 42; };
++            const customSet = [...new Set([1])];
++            Set.prototype[Symbol.iterator] = originalSetIterator;
++            return customMap.join(",") === "z9" && customSet.join(",") === "42";
++        })()
++    "#})]);
++}
++
++#[test]
++fn for_in_fast_path_defers_to_proxies_and_primitives() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const log = [];
++            const target = { a: 1, b: 2 };
++            const proxy = new Proxy(target, {
++                ownKeys(t) { log.push("keys"); return Reflect.ownKeys(t); },
++                getOwnPropertyDescriptor(t, k) {
++                    log.push("desc:" + k);
++                    return Reflect.getOwnPropertyDescriptor(t, k);
++                },
++            });
++            const keys = [];
++            for (const k in proxy) keys.push(k);
++            if (keys.join() !== "a,b" || log[0] !== "keys" || !log.includes("desc:a")) return false;
++
++            const stringKeys = [];
++            for (const k in "ab") stringKeys.push(k);
++            const nullKeys = [];
++            for (const k in null) nullKeys.push(k);
++            return stringKeys.join() === "0,1" && nullKeys.length === 0;
++        })()
++    "#})]);
++}
+diff --git a/src/builtins/object/for_in_iterator.rs b/src/builtins/object/for_in_iterator.rs
+index 724d435..0dfba1e 100644
+--- a/src/builtins/object/for_in_iterator.rs
++++ b/src/builtins/object/for_in_iterator.rs
+@@ -6,12 +6,11 @@
+ //! [spec]: https://tc39.es/ecma262/#sec-for-in-iterator-objects
+
+ use crate::{
+-    Context, JsData, JsError, JsResult, JsString, JsValue, NativeFunction,
++    Context, JsData, JsError, JsResult, JsString, JsValue,
+     builtins::iterable::create_iter_result_object,
+     error::JsNativeError,
+-    js_string,
+     object::{
+-        FunctionObjectBuilder, IndexedProperties, JsFunction, JsObject,
++        IndexedProperties, JsObject,
+         internal_methods::{
+             InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS,
+             has_ordinary_get_own_property,
+@@ -123,6 +122,9 @@ pub(crate) struct ForInIterator {
+     object: JsValue,
+     visited_keys: VisitedKeys,
+     remaining_keys: VecDeque<ForInKey>,
++    /// Kitesurf: dense indexed keys snapshot as a range instead of queued entries.
++    dense_next: u32,
++    dense_end: u32,
+     object_was_visited: bool,
+     /// The first object's own keys are unique, so the visited check starts at its prototype.
+     check_visited: bool,
+@@ -150,100 +152,86 @@ fn has_ordinary_own_property_enumeration(object: &JsObject) -> bool {
+ /// Kitesurf: snapshot the object's own property keys for `ForInIterator`.
+ #[inline(never)]
+ fn collect_for_in_own_keys(
+-    iterator: &mut ForInIterator,
++    remaining_keys: &mut VecDeque<ForInKey>,
++    dense_next: &mut u32,
++    dense_end: &mut u32,
++    object_was_visited: &mut bool,
+     object: &JsObject,
+     context: &mut Context,
+ ) -> JsResult<()> {
+     if has_ordinary_own_property_enumeration(object) {
+-        collect_ordinary_for_in_own_keys(iterator, object);
+-        iterator.object_was_visited = true;
++        collect_ordinary_for_in_own_keys(remaining_keys, dense_next, dense_end, object);
++        *object_was_visited = true;
+         return Ok(());
+     }
++    *dense_next = 0;
++    *dense_end = 0;
+     let keys = object.__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
+-    iterator.remaining_keys.reserve(keys.len());
++    remaining_keys.reserve(keys.len());
+     for k in keys {
+         if let Some(key) = ForInKey::from_property_key(k) {
+-            iterator.remaining_keys.push_back(key);
++            remaining_keys.push_back(key);
+         }
+     }
+-    iterator.object_was_visited = true;
++    *object_was_visited = true;
+     Ok(())
+ }
+
+ /// Kitesurf: snapshot own keys directly from the property map when it is authoritative.
+ #[inline(never)]
+-fn collect_ordinary_for_in_own_keys(iterator: &mut ForInIterator, object: &JsObject) {
++fn collect_ordinary_for_in_own_keys(
++    remaining_keys: &mut VecDeque<ForInKey>,
++    dense_next: &mut u32,
++    dense_end: &mut u32,
++    object: &JsObject,
++) {
+     let borrowed = object.borrow();
+     let properties = borrowed.properties();
+-    let indexed_count = match &*properties.indexed_properties {
+-        IndexedProperties::DenseI32(elements) => elements.len(),
+-        IndexedProperties::DenseF64(elements) => elements.len(),
+-        IndexedProperties::DenseElement(elements) => elements.len(),
+-        IndexedProperties::SparseElement(elements) => elements.len(),
+-        IndexedProperties::SparseProperty(elements) => elements.len(),
+-    };
+     let shared_count = properties
+         .shape
+         .as_shared()
+         .map_or(0, |shared| shared.property_count() as usize);
+-    if properties.shape.is_shared() {
+-        iterator
+-            .remaining_keys
+-            .reserve(indexed_count + shared_count);
+-    }
+-    match &*properties.indexed_properties {
+-        IndexedProperties::DenseI32(elements) => {
+-            push_dense_for_in_indexes(&mut iterator.remaining_keys, elements.len());
+-        }
+-        IndexedProperties::DenseF64(elements) => {
+-            push_dense_for_in_indexes(&mut iterator.remaining_keys, elements.len());
+-        }
+-        IndexedProperties::DenseElement(elements) => {
+-            push_dense_for_in_indexes(&mut iterator.remaining_keys, elements.len());
+-        }
++    let dense_len = match &*properties.indexed_properties {
++        IndexedProperties::DenseI32(elements) => elements.len(),
++        IndexedProperties::DenseF64(elements) => elements.len(),
++        IndexedProperties::DenseElement(elements) => elements.len(),
+         IndexedProperties::SparseElement(elements) => {
+-            push_sparse_for_in_indexes(&mut iterator.remaining_keys, elements.keys().copied());
++            push_sparse_for_in_indexes(remaining_keys, elements.keys().copied());
++            0
+         }
+         IndexedProperties::SparseProperty(elements) => {
+-            push_sparse_for_in_indexes(&mut iterator.remaining_keys, elements.keys().copied());
++            push_sparse_for_in_indexes(remaining_keys, elements.keys().copied());
++            0
+         }
+-    }
++    };
++    *dense_next = 0;
++    *dense_end = dense_len.min(u32::MAX as usize) as u32;
+     if let Some(shared) = properties.shape.as_shared() {
+         if shared_count == 0 {
+             return;
+         }
++        remaining_keys.reserve(shared_count);
+         let table = shared.property_table().inner().borrow();
+         for (key, _) in &table.keys[..shared_count] {
+             match key {
+-                PropertyKey::String(string) => iterator
+-                    .remaining_keys
++                PropertyKey::String(string) => remaining_keys
+                     .push_back(ForInKey::String(string.clone_ref())),
+-                PropertyKey::Index(index) => iterator
+-                    .remaining_keys
++                PropertyKey::Index(index) => remaining_keys
+                     .push_back(ForInKey::Index(index.get())),
+                 PropertyKey::Symbol(_) => {}
+             }
+         }
+     } else {
+         let keys = properties.shape.keys();
+-        iterator.remaining_keys.reserve(keys.len());
++        remaining_keys.reserve(keys.len());
+         for key in keys {
+             if let Some(key) = ForInKey::from_property_key(key) {
+-                iterator.remaining_keys.push_back(key);
++                remaining_keys.push_back(key);
+             }
+         }
+     }
+ }
+
+-/// Kitesurf: push dense indexed keys for `for..in` in ascending order.
+-#[inline(never)]
+-fn push_dense_for_in_indexes(remaining: &mut VecDeque<ForInKey>, len: usize) {
+-    let len = len as u32;
+-    for index in 0..len {
+-        remaining.push_back(ForInKey::Index(index));
+-    }
+-}
+-
+ /// Kitesurf: push sparse indexed keys for `for..in` in ascending order.
+ #[inline(never)]
+ fn push_sparse_for_in_indexes(
+@@ -296,21 +284,18 @@ fn for_in_chain_has_no_enumerable_property(object: &JsObject) -> bool {
+
+ /// Kitesurf: whether a non-ordinary object's key was already visited.
+ #[inline(never)]
+-fn for_in_key_visited(iterator: &ForInIterator, key: &JsString) -> bool {
+-    iterator.visited_keys.contains(key)
++fn for_in_key_visited(visited_keys: &VisitedKeys, key: &JsString) -> bool {
++    visited_keys.contains(key)
+ }
+
+-/// Kitesurf: own-property lookup for `ForInIterator`, returning its enumerability.
++/// Kitesurf: own-property lookup for exotic `ForInIterator` objects.
++#[cold]
+ #[inline(never)]
+-fn for_in_own_property_enumerable(
++fn for_in_exotic_own_property_enumerable(
+     object: &JsObject,
+     key: &PropertyKey,
+     context: &mut Context,
+ ) -> JsResult<Option<bool>> {
+-    if has_ordinary_get_own_property(object) {
+-        let borrowed = object.borrow();
+-        return Ok(borrowed.properties().own_property_enumerable(key));
+-    }
+     let Some(desc) = object.__get_own_property__(
+         key,
+         &mut InternalMethodPropertyContext::new(context),
+@@ -322,23 +307,48 @@ fn for_in_own_property_enumerable(
+     Ok(Some(desc.expect_enumerable()))
+ }
+
++/// Kitesurf: enumerability of an ordinary object's own property.
++#[inline]
++fn ordinary_property_enumerable(object: &JsObject, key: &PropertyKey) -> Option<bool> {
++    object.borrow().properties().own_property_enumerable(key)
++}
++
+ /// Kitesurf: record a non-enumerable key that shadows a prototype property.
+ #[inline(never)]
+-fn for_in_record_shadow_key(iterator: &mut ForInIterator, key: ForInKey) {
+-    iterator.visited_keys.push(key.into_js_string());
++fn for_in_record_shadow_key(visited_keys: &mut VisitedKeys, key: ForInKey) {
++    visited_keys.push(key.into_js_string());
+ }
+
+ /// Kitesurf: record an enumerable key, returning `false` for a duplicate.
+ #[inline(never)]
+-fn for_in_accept_visited_key(iterator: &mut ForInIterator, key: JsString) -> bool {
+-    if iterator.check_visited {
+-        iterator.visited_keys.insert(key)
++fn for_in_accept_visited_key(
++    visited_keys: &mut VisitedKeys,
++    check_visited: bool,
++    key: JsString,
++) -> bool {
++    if check_visited {
++        visited_keys.insert(key)
+     } else {
+-        iterator.visited_keys.push(key);
++        visited_keys.push(key);
+         true
+     }
+ }
+
++/// Kitesurf: next key from the dense index range, then the queued keys.
++#[inline]
++fn pop_for_in_key(
++    dense_next: &mut u32,
++    dense_end: u32,
++    remaining_keys: &mut VecDeque<ForInKey>,
++) -> Option<ForInKey> {
++    if *dense_next < dense_end {
++        let index = *dense_next;
++        *dense_next += 1;
++        return Some(ForInKey::Index(index));
++    }
++    remaining_keys.pop_front()
++}
++
+ /// Boxes the iterator data so the object layout stays small.
+ #[inline(never)]
+ fn box_for_in_iterator(object: JsValue) -> Box<ForInIterator> {
+@@ -357,42 +367,14 @@ fn create_for_in_iterator_object(object: JsValue, context: &Context) -> JsObject
+     .upcast()
+ }
+
+-/// Builds the `next` method out of line so `create_for_in_iterator` keeps no builder frame.
+-#[inline(never)]
+-fn create_for_in_iterator_next(context: &Context) -> JsFunction {
+-    FunctionObjectBuilder::new(
+-        context.realm(),
+-        NativeFunction::from_fn_ptr(ForInIterator::next),
+-    )
+-    .name(js_string!("next"))
+-    .length(0)
+-    .build()
+-}
+-
+-/// Kitesurf: advance the `ForInIterator` to the next prototype in the chain.
+-#[inline(never)]
+-fn advance_for_in_prototype(iterator: &mut ForInIterator, object: &mut JsObject) -> bool {
+-    let proto = object.prototype().clone();
+-    match proto {
+-        Some(o) => {
+-            *object = o;
+-        }
+-        _ => {
+-            return false;
+-        }
+-    }
+-    iterator.object = JsValue::new(object.clone());
+-    iterator.object_was_visited = false;
+-    iterator.check_visited = true;
+-    true
+-}
+-
+ impl ForInIterator {
+     fn new(object: JsValue) -> Self {
+         Self {
+             object,
+             visited_keys: VisitedKeys::List(Vec::new()),
+             remaining_keys: VecDeque::default(),
++            dense_next: 0,
++            dense_end: 0,
+             object_was_visited: false,
+             check_visited: false,
+         }
+@@ -402,8 +384,8 @@ impl ForInIterator {
+     ///
+     /// Creates a new iterator over the given object.
+     ///
+-    /// Returns the iterator object and its `next` method as a pair,
+-    /// avoiding the need to look up `next` through the prototype chain.
++    /// Kitesurf: the `next` placeholder stays `undefined`; `IteratorRecord` dispatches the key
++    /// walk by iterator type, so no function object is allocated per `for..in` loop.
+     ///
+     /// More information:
+     ///  - [ECMA reference][spec]
+@@ -413,9 +395,10 @@ impl ForInIterator {
+         object: JsValue,
+         context: &Context,
+     ) -> (JsObject, JsValue) {
+-        let iterator = create_for_in_iterator_object(object, context);
+-        let next_method = create_for_in_iterator_next(context);
+-        (iterator, next_method.into())
++        (
++            create_for_in_iterator_object(object, context),
++            JsValue::undefined(),
++        )
+     }
+
+     /// %ForInIteratorPrototype%.next( )
+@@ -437,6 +420,64 @@ impl ForInIterator {
+         })
+     }
+
++    /// Kitesurf: advance an ordinary `for..in` walk without a context or result object.
++    ///
++    /// Returns `None` for exotic objects, non-object targets and exhaustion; the caller falls
++    /// back to `next_value`, which owns the error and completion paths.
++    pub(crate) fn direct_key(iterator: &JsObject) -> Option<JsValue> {
++        let mut iterator = iterator.downcast_mut::<Box<Self>>()?;
++        let ForInIterator {
++            object,
++            visited_keys,
++            remaining_keys,
++            dense_next,
++            dense_end,
++            object_was_visited,
++            check_visited,
++        } = &mut **iterator;
++        loop {
++            let current = object.as_object()?;
++            if !has_ordinary_get_own_property(&current) {
++                return None;
++            }
++            if !*object_was_visited {
++                if *check_visited && for_in_chain_has_no_enumerable_property(&current) {
++                    return None;
++                }
++                collect_ordinary_for_in_own_keys(
++                    remaining_keys,
++                    dense_next,
++                    dense_end,
++                    &current,
++                );
++                *object_was_visited = true;
++            }
++            while let Some(key) = pop_for_in_key(dense_next, *dense_end, remaining_keys) {
++                let property_key = key.to_property_key();
++                let Some(enumerable) = ordinary_property_enumerable(&current, &property_key) else {
++                    continue;
++                };
++                if !enumerable {
++                    for_in_record_shadow_key(visited_keys, key);
++                    continue;
++                }
++                let key_string = key.into_js_string();
++                if !for_in_accept_visited_key(
++                    visited_keys,
++                    *check_visited,
++                    key_string.clone_ref(),
++                ) {
++                    continue;
++                }
++                return Some(JsValue::from(key_string));
++            }
++            let proto = current.prototype()?;
++            *object = JsValue::new(proto);
++            *object_was_visited = false;
++            *check_visited = true;
++        }
++    }
++
+     /// Gets the next key of the iteration, or `None` once the object has no more enumerable keys.
+     ///
+     /// `next` wraps this in the result object; `IteratorRecord::step` reads the key directly.
+@@ -447,31 +488,45 @@ impl ForInIterator {
+         let mut iterator = iterator
+             .downcast_mut::<Box<Self>>()
+             .ok_or_else(for_in_iterator_type_error)?;
+-        let mut object = match iterator.object.as_object() {
+-            Some(object) => object.clone(),
+-            None => iterator.object.to_object(context)?,
+-        };
++        if iterator.object.as_object().is_none() {
++            let object = iterator.object.to_object(context)?;
++            iterator.object = JsValue::new(object);
++        }
++        let ForInIterator {
++            object,
++            visited_keys,
++            remaining_keys,
++            dense_next,
++            dense_end,
++            object_was_visited,
++            check_visited,
++        } = &mut **iterator;
+         loop {
++            let current = object.as_object().expect("object was converted above");
+             // An ordinary `[[GetOwnProperty]]` is a pure lookup, so its descriptor can
+             // be read before the visited check. An exotic one can run a trap there, and the
+             // visited check has to stay in front of it.
+-            let ordinary = has_ordinary_get_own_property(&object);
+-            if !iterator.object_was_visited {
+-                if iterator.check_visited
+-                    && ordinary
+-                    && for_in_chain_has_no_enumerable_property(&object)
+-                {
++            let ordinary = has_ordinary_get_own_property(&current);
++            if !*object_was_visited {
++                if *check_visited && ordinary && for_in_chain_has_no_enumerable_property(&current) {
+                     return Ok(None);
+                 }
+-                collect_for_in_own_keys(&mut iterator, &object, context)?;
++                collect_for_in_own_keys(
++                    remaining_keys,
++                    dense_next,
++                    dense_end,
++                    object_was_visited,
++                    &current,
++                    context,
++                )?;
+             }
+-            while let Some(key) = iterator.remaining_keys.pop_front() {
+-                if !ordinary && iterator.check_visited {
++            while let Some(key) = pop_for_in_key(dense_next, *dense_end, remaining_keys) {
++                if !ordinary && *check_visited {
+                     let visited = match &key {
+-                        ForInKey::String(string) => for_in_key_visited(&iterator, string),
++                        ForInKey::String(string) => for_in_key_visited(visited_keys, string),
+                         ForInKey::Index(index) => {
+                             let string: JsString = (*index).into();
+-                            for_in_key_visited(&iterator, &string)
++                            for_in_key_visited(visited_keys, &string)
+                         }
+                     };
+                     if visited {
+@@ -479,25 +534,35 @@ impl ForInIterator {
+                     }
+                 }
+                 let property_key = key.to_property_key();
+-                let Some(enumerable) =
+-                    for_in_own_property_enumerable(&object, &property_key, context)?
+-                else {
++                let enumerable = if ordinary {
++                    ordinary_property_enumerable(&current, &property_key)
++                } else {
++                    for_in_exotic_own_property_enumerable(&current, &property_key, context)?
++                };
++                let Some(enumerable) = enumerable else {
+                     continue;
+                 };
+                 if !enumerable {
+                     // Not yielded, but it still shadows a same-named property further up the chain.
+-                    for_in_record_shadow_key(&mut iterator, key);
++                    for_in_record_shadow_key(visited_keys, key);
+                     continue;
+                 }
+                 let key_string = key.into_js_string();
+-                if !for_in_accept_visited_key(&mut iterator, key_string.clone_ref()) {
++                if !for_in_accept_visited_key(
++                    visited_keys,
++                    *check_visited,
++                    key_string.clone_ref(),
++                ) {
+                     continue;
+                 }
+                 return Ok(Some(JsValue::from(key_string)));
+             }
+-            if !advance_for_in_prototype(&mut iterator, &mut object) {
++            let Some(proto) = current.prototype() else {
+                 return Ok(None);
+-            }
++            };
++            *object = JsValue::new(proto);
++            *object_was_visited = false;
++            *check_visited = true;
+         }
+     }
+ }
+diff --git a/src/vm/opcode/iteration/iterator.rs b/src/vm/opcode/iteration/iterator.rs
+index ae4d362..5e7845b 100644
+--- a/src/vm/opcode/iteration/iterator.rs
++++ b/src/vm/opcode/iteration/iterator.rs
+@@ -10,6 +10,7 @@ use crate::{
+         opcode::{IndexOperand, Operation, RegisterOperand},
+     },
+ };
++use thin_vec::ThinVec;
+
+ /// `IteratorPop` implements the Opcode Operation for `Opcode::IteratorPop`
+ ///
+@@ -363,23 +364,13 @@ impl IteratorToArray {
+             .pop()
+             .expect("iterator on the call frame must exist");
+
+-        let mut values = Vec::new();
++        let mut values = ThinVec::new();
+
+         while !iterator.done() {
+-            let done = match iterator.step(context) {
+-                Ok(done) => done,
+-                Err(err) => {
+-                    context.vm.frame_mut().iterators.push(iterator);
+-                    return Err(err);
+-                }
+-            };
+-
+-            if done {
+-                break;
+-            }
+-
+-            match iterator.value(context) {
+-                Ok(value) => values.push(value),
++            iterator.drain_direct_values(&mut values);
++            match iterator.step_value(context) {
++                Ok(Some(value)) => values.push(value),
++                Ok(None) => break,
+                 Err(err) => {
+                     context.vm.frame_mut().iterators.push(iterator);
+                     return Err(err);
+@@ -388,8 +379,8 @@ impl IteratorToArray {
+         }
+
+         context.vm.frame_mut().iterators.push(iterator);
+-        let result = Array::create_array_from_list(values, context);
+-        context.vm.set_register(array.into(), result.into());
++        let result = Array::array_from_dense_list(values, context)?;
++        context.vm.set_register(array.into(), result);
+         Ok(())
+     }
+ }
+diff --git a/src/vm/opcode/push/array.rs b/src/vm/opcode/push/array.rs
+index 9f3a209..818e366 100644
+--- a/src/vm/opcode/push/array.rs
++++ b/src/vm/opcode/push/array.rs
+@@ -1,6 +1,7 @@
+ use crate::{
+     Context, JsExpect, JsResult, JsValue,
+     builtins::Array,
++    object::JsObject,
+     string::StaticJsStrings,
+     vm::opcode::{Operation, RegisterOperand},
+ };
+@@ -119,19 +120,66 @@ impl PushIteratorToArray {
+     #[inline(always)]
+     pub(crate) fn operation(array: RegisterOperand, context: &mut Context) -> JsResult<()> {
+         let array = context.vm.get_register(array.into()).clone();
++        let array_obj = array
++            .as_object()
++            .js_expect("array literal spread target should be an object")?;
+         let mut iterator = context
+             .vm
+             .frame_mut()
+             .iterators
+             .pop()
+             .js_expect("iterator stack should have at least an iterator")?;
+-        while let Some(next) = iterator.step_value(context)? {
+-            Array::push(&array, &[next], context)?;
++        while !iterator.done() {
++            iterator.drain_direct_into_array(&array_obj);
++            let Some(next) = iterator.step_value(context)? else {
++                break;
++            };
++            append_iter_array_value(&array_obj, next, context)?;
+         }
+         Ok(())
+     }
+ }
+
++/// Kitesurf: append one spread value to a `StoreNewArray` target without `Array::push`'s walk.
++#[inline(never)]
++fn append_iter_array_value(
++    array: &JsObject,
++    value: JsValue,
++    context: &mut Context,
++) -> JsResult<()> {
++    if push_iter_dense_value(array, &value) {
++        return Ok(());
++    }
++    let array_value: JsValue = array.clone().into();
++    Array::push(&array_value, &[value], context)?;
++    Ok(())
++}
++
++/// Kitesurf: push to a fresh dense array's storage, growing its length slot in place.
++#[inline(never)]
++fn push_iter_dense_value(array: &JsObject, value: &JsValue) -> bool {
++    let Ok(mut borrowed) = array.try_borrow_mut() else {
++        return false;
++    };
++    let Some(len) = borrowed
++        .properties()
++        .storage
++        .first()
++        .and_then(|value| value.as_i32())
++    else {
++        return false;
++    };
++    let Some(next_len) = len.checked_add(1) else {
++        return false;
++    };
++    let properties = borrowed.properties_mut();
++    if !properties.indexed_properties.push_dense(value) {
++        return false;
++    }
++    properties.storage[0] = JsValue::new(next_len);
++    true
++}
++
+ impl Operation for PushIteratorToArray {
+     const NAME: &'static str = "PushIteratorToArray";
+     const INSTRUCTION: &'static str = "INST - PushIteratorToArray";

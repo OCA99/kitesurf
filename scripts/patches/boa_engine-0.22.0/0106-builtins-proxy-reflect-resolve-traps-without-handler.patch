@@ -1,0 +1,1350 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 21:45:39 +0000
+Subject: [PATCH] builtins/proxy,reflect: resolve traps without handler clone
+ and fast-path indexed Reflect
+
+---
+ src/builtins/proxy/mod.rs     | 594 ++++++++++++++++++----------------
+ src/builtins/proxy/tests.rs   |  68 ++++
+ src/builtins/reflect/mod.rs   | 183 ++++++++---
+ src/builtins/reflect/tests.rs |  68 ++++
+ 4 files changed, 604 insertions(+), 309 deletions(-)
+
+diff --git a/src/builtins/proxy/mod.rs b/src/builtins/proxy/mod.rs
+index 7a63d24..8d4db02 100644
+--- a/src/builtins/proxy/mod.rs
++++ b/src/builtins/proxy/mod.rs
+@@ -414,6 +414,26 @@ fn revoked_error() -> JsError {
+         .into()
+ }
+
++/// Fixed trap and descriptor keys, each a static string with no per-call allocation.
++const TRAP_GET_PROTOTYPE_OF: PropertyKey = PropertyKey::String(js_string!("getPrototypeOf"));
++const TRAP_SET_PROTOTYPE_OF: PropertyKey = PropertyKey::String(js_string!("setPrototypeOf"));
++const TRAP_IS_EXTENSIBLE: PropertyKey = PropertyKey::String(js_string!("isExtensible"));
++const TRAP_PREVENT_EXTENSIONS: PropertyKey = PropertyKey::String(js_string!("preventExtensions"));
++const TRAP_GET_OWN_PROPERTY_DESCRIPTOR: PropertyKey =
++    PropertyKey::String(js_string!("getOwnPropertyDescriptor"));
++const TRAP_DEFINE_PROPERTY: PropertyKey = PropertyKey::String(js_string!("defineProperty"));
++const TRAP_HAS: PropertyKey = PropertyKey::String(js_string!("has"));
++const TRAP_GET: PropertyKey = PropertyKey::String(js_string!("get"));
++const TRAP_SET: PropertyKey = PropertyKey::String(js_string!("set"));
++const TRAP_DELETE_PROPERTY: PropertyKey = PropertyKey::String(js_string!("deleteProperty"));
++const TRAP_OWN_KEYS: PropertyKey = PropertyKey::String(js_string!("ownKeys"));
++const TRAP_APPLY: PropertyKey = PropertyKey::String(js_string!("apply"));
++const TRAP_CONSTRUCT: PropertyKey = PropertyKey::String(js_string!("construct"));
++const KEY_VALUE: PropertyKey = PropertyKey::String(js_string!("value"));
++const KEY_WRITABLE: PropertyKey = PropertyKey::String(js_string!("writable"));
++const KEY_ENUMERABLE: PropertyKey = PropertyKey::String(js_string!("enumerable"));
++const KEY_CONFIGURABLE: PropertyKey = PropertyKey::String(js_string!("configurable"));
++
+ // The borrowed conversion exposes internal indices as numbers.
+ // JavaScript traps must receive string or symbol property keys.
+ #[inline]
+@@ -476,72 +496,44 @@ fn descriptor_object_from_ref(
+         let mut borrowed = object.borrow_mut();
+         let properties = borrowed.properties_mut();
+         if let Some(value) = desc.value() {
+-            insert_descriptor_field(properties, &PropertyKey::String(js_string!("value")), value);
++            insert_descriptor_field(properties, &KEY_VALUE, value);
+         }
+         if let Some(writable) = desc.writable() {
+             let value = JsValue::from(writable);
+-            insert_descriptor_field(
+-                properties,
+-                &PropertyKey::String(js_string!("writable")),
+-                &value,
+-            );
++            insert_descriptor_field(properties, &KEY_WRITABLE, &value);
+         }
+         if let Some(get) = desc.get() {
+-            insert_descriptor_field(properties, &PropertyKey::String(js_string!("get")), get);
++            insert_descriptor_field(properties, &TRAP_GET, get);
+         }
+         if let Some(set) = desc.set() {
+-            insert_descriptor_field(properties, &PropertyKey::String(js_string!("set")), set);
++            insert_descriptor_field(properties, &TRAP_SET, set);
+         }
+         if let Some(enumerable) = desc.enumerable() {
+             let value = JsValue::from(enumerable);
+-            insert_descriptor_field(
+-                properties,
+-                &PropertyKey::String(js_string!("enumerable")),
+-                &value,
+-            );
++            insert_descriptor_field(properties, &KEY_ENUMERABLE, &value);
+         }
+         if let Some(configurable) = desc.configurable() {
+             let value = JsValue::from(configurable);
+-            insert_descriptor_field(
+-                properties,
+-                &PropertyKey::String(js_string!("configurable")),
+-                &value,
+-            );
++            insert_descriptor_field(properties, &KEY_CONFIGURABLE, &value);
+         }
+     }
+     Ok(object.into())
+ }
+
+-/// Where a proxy operation gets its trap: an embedder's direct host hook, or the handler whose
+-/// own property holds the JS trap.
++/// Where a proxy operation gets its trap: an embedder's direct host hook, the rooted JS trap
++/// and handler, or no trap at all.
+ enum TrapSource<T> {
+     Host(T),
+-    Js(JsObject),
++    Js { trap: JsObject, handler: JsObject },
++    None,
+ }
+
+-/// Reads the proxy's target and either its direct host trap `trap` or the handler for a JS trap.
+-///
+-/// The handler is cloned only on the JS path, where it must stay rooted across the trap call
+-/// because the trap runs arbitrary JS and can revoke the proxy.
+-#[inline]
+-fn target_and_trap<T: Copy>(
+-    obj: &JsObject,
+-    trap: impl FnOnce(&HostProxyTraps) -> Option<T>,
+-) -> JsResult<(JsObject, TrapSource<T>)> {
+-    let proxy = obj
+-        .downcast_ref::<Proxy>()
+-        .js_expect("Proxy object internal internal method called on non-proxy object")?;
+-    let Some((target, handler)) = proxy.target_and_handler_ref() else {
+-        return Err(revoked_error());
+-    };
+-    let host_trap = handler.downcast_ref::<HostProxyTraps>().and_then(|h| trap(&h));
+-    let target = target.clone();
+-    let source = match host_trap {
+-        Some(host) => TrapSource::Host(host),
+-        None => TrapSource::Js(handler.clone()),
+-    };
+-
+-    Ok((target, source))
++/// Outcome of the non-JS trap lookup on a borrowed handler.
++enum TrapLookup {
++    Found(JsObject),
++    Absent,
++    NotCallable,
++    Slow,
+ }
+
+ /// The `TypeError` for a trap property that is neither callable nor undefined or null.
+@@ -553,39 +545,148 @@ fn trap_not_callable_error() -> JsError {
+         .into()
+ }
+
+-/// `GetMethod(handler, key)`, reading an own ordinary data property without the `[[Get]]` walk.
++/// Whether `object`'s ordinary prototype chain has no own property `key`.
++/// Returns `false` for exotic objects, deep chains and any matching own key.
++#[inline(never)]
++fn ordinary_prototype_chain_misses(object: &JsObject, key: &PropertyKey, depth: usize) -> bool {
++    if depth >= DESCRIPTOR_PROTOTYPE_LIMIT {
++        return false;
++    }
++    let methods = object.vtable();
++    if !ptr::fn_addr_eq(methods.__get__, ORDINARY_INTERNAL_METHODS.__get__)
++        || !ptr::fn_addr_eq(
++            methods.__get_own_property__,
++            ORDINARY_INTERNAL_METHODS.__get_own_property__,
++        )
++        || !ptr::fn_addr_eq(
++            methods.__get_prototype_of__,
++            ORDINARY_INTERNAL_METHODS.__get_prototype_of__,
++        )
++    {
++        return false;
++    }
++    let borrowed = object.borrow();
++    let properties = borrowed.properties();
++    if properties.shape.lookup(key).is_some() {
++        return false;
++    }
++    properties.shape.with_prototype(|prototype| match prototype {
++        None => true,
++        Some(prototype) => ordinary_prototype_chain_misses(prototype, key, depth + 1),
++    })
++}
++
++/// `GetMethod(handler, key)` without running JS or cloning when the chain has no key.
+ ///
+-/// The JS-trap handlers in this engine are plain objects whose trap methods are own data
+-/// properties, so this skips the vtable dispatch, prototype walk and repeated value clones that
+-/// `JsObject::get_method` performs. Any other shape falls back to `get_method`.
++/// Own ordinary data traps are read directly; a missing own property on an ordinary handler
++/// whose ordinary prototype chain also misses returns `Absent` in one borrow.
+ #[inline(never)]
+-fn proxy_trap_method(
+-    handler: &JsObject,
+-    key: &PropertyKey,
+-    context: &mut Context,
+-) -> JsResult<Option<JsObject>> {
++fn proxy_trap_method_fast(handler: &JsObject, key: &PropertyKey) -> TrapLookup {
+     let methods = handler.vtable();
+-    if ptr::fn_addr_eq(methods.__get__, ORDINARY_INTERNAL_METHODS.__get__)
+-        && ptr::fn_addr_eq(
++    if !ptr::fn_addr_eq(methods.__get__, ORDINARY_INTERNAL_METHODS.__get__)
++        || !ptr::fn_addr_eq(
+             methods.__get_own_property__,
+             ORDINARY_INTERNAL_METHODS.__get_own_property__,
+         )
++    {
++        return TrapLookup::Slow;
++    }
+     {
+         let borrowed = handler.borrow();
+         let properties = borrowed.properties();
+-        if let Some(slot) = properties.shape.lookup(key)
+-            && !slot.attributes.is_accessor_descriptor()
+-            && let Some(value) = properties.storage.get(slot.index as usize)
+-        {
++        if let Some(slot) = properties.shape.lookup(key) {
++            if slot.attributes.is_accessor_descriptor() {
++                return TrapLookup::Slow;
++            }
++            let Some(value) = properties.storage.get(slot.index as usize) else {
++                return TrapLookup::Slow;
++            };
+             return match value.variant() {
+-                JsVariant::Undefined | JsVariant::Null => Ok(None),
+-                JsVariant::Object(obj) if obj.is_callable() => Ok(Some(obj.clone())),
+-                _ => Err(trap_not_callable_error()),
++                JsVariant::Undefined | JsVariant::Null => TrapLookup::Absent,
++                JsVariant::Object(obj) if obj.is_callable() => TrapLookup::Found(obj.clone()),
++                _ => TrapLookup::NotCallable,
+             };
+         }
+     }
++    if ordinary_prototype_chain_misses(handler, key, 0) {
++        TrapLookup::Absent
++    } else {
++        TrapLookup::Slow
++    }
++}
+
+-    handler.get_method(key.clone(), context)
++/// `GetMethod(handler, key)`, reading an own ordinary data property without the `[[Get]]` walk.
++///
++/// Handlers that miss the trap on an all-ordinary prototype chain skip `get_method` entirely.
++/// Any other shape falls back to `get_method`, which preserves getters and `TypeError`s.
++#[inline(never)]
++fn proxy_trap_method(
++    handler: &JsObject,
++    key: &PropertyKey,
++    context: &mut Context,
++) -> JsResult<Option<JsObject>> {
++    match proxy_trap_method_fast(handler, key) {
++        TrapLookup::Found(trap) => Ok(Some(trap)),
++        TrapLookup::Absent => Ok(None),
++        TrapLookup::NotCallable => Err(trap_not_callable_error()),
++        TrapLookup::Slow => handler.get_method(key.clone(), context),
++    }
++}
++
++/// Resolves a proxy's target and trap, cloning the handler only when a JS trap exists or runs.
++#[inline(never)]
++fn resolve_trap<T: Copy>(
++    obj: &JsObject,
++    key: &PropertyKey,
++    host: impl FnOnce(&HostProxyTraps) -> Option<T>,
++    context: &mut Context,
++) -> JsResult<(JsObject, TrapSource<T>)> {
++    let (target, handler) = {
++        let proxy = obj
++            .downcast_ref::<Proxy>()
++            .js_expect("Proxy object internal internal method called on non-proxy object")?;
++        let Some((target_ref, handler_ref)) = proxy.target_and_handler_ref() else {
++            return Err(revoked_error());
++        };
++        if let Some(host_trap) = handler_ref
++            .downcast_ref::<HostProxyTraps>()
++            .and_then(|h| host(&h))
++        {
++            return Ok((target_ref.clone(), TrapSource::Host(host_trap)));
++        }
++        match proxy_trap_method_fast(handler_ref, key) {
++            TrapLookup::Found(trap) => {
++                return Ok((
++                    target_ref.clone(),
++                    TrapSource::Js {
++                        trap,
++                        handler: handler_ref.clone(),
++                    },
++                ));
++            }
++            TrapLookup::Absent => return Ok((target_ref.clone(), TrapSource::None)),
++            TrapLookup::NotCallable => return Err(trap_not_callable_error()),
++            TrapLookup::Slow => (target_ref.clone(), handler_ref.clone()),
++        }
++    };
++    resolve_trap_slow(target, handler, key, context)
++}
++
++/// Generic trap lookup after the proxy's borrow ends, so getters may revoke the proxy.
++#[inline(never)]
++fn resolve_trap_slow<T: Copy>(
++    target: JsObject,
++    handler: JsObject,
++    key: &PropertyKey,
++    context: &mut Context,
++) -> JsResult<(JsObject, TrapSource<T>)> {
++    match handler.get_method(key.clone(), context)? {
++        Some(trap) => Ok((
++            target,
++            TrapSource::Js { trap, handler },
++        )),
++        None => Ok((target, TrapSource::None)),
++    }
+ }
+
+ /// `10.5.1 [[GetPrototypeOf]] ( )`
+@@ -633,17 +734,13 @@ fn proxy_exotic_get_prototype_of_js_trap(
+     context: &mut Context,
+ ) -> JsResult<Option<JsPrototype>> {
+     // 5. Let trap be ? GetMethod(handler, "getPrototypeOf").
+-    let Some(trap) = proxy_trap_method(
+-        &handler,
+-        &PropertyKey::String(js_string!("getPrototypeOf")),
+-        context,
+-    )?
+-    else {
++    let Some(trap) = proxy_trap_method(&handler, &TRAP_GET_PROTOTYPE_OF, context)? else {
+         return Ok(None);
+     };
+
+     // 7. Let handlerProto be ? Call(trap, handler, « target »).
+-    let handler_proto = trap.call(&handler.into(), &[target.clone().into()], context)?;
++    let handler_proto =
++        call_trap_owned(&trap, handler.into(), [target.clone().into()], context)?;
+
+     // 8. If Type(handlerProto) is neither Object nor Null, throw a TypeError exception.
+     match handler_proto.variant() {
+@@ -729,19 +826,15 @@ fn proxy_exotic_set_prototype_of_js_trap(
+     context: &mut Context,
+ ) -> JsResult<Option<bool>> {
+     // 5. Let trap be ? GetMethod(handler, "setPrototypeOf").
+-    let Some(trap) = proxy_trap_method(
+-        &handler,
+-        &PropertyKey::String(js_string!("setPrototypeOf")),
+-        context,
+-    )?
+-    else {
++    let Some(trap) = proxy_trap_method(&handler, &TRAP_SET_PROTOTYPE_OF, context)? else {
+         return Ok(None);
+     };
+
+     // 7. Let booleanTrapResult be ! ToBoolean(? Call(trap, handler, « target, V »)).
+-    trap.call(
+-        &handler.into(),
+-        &[
++    call_trap_owned(
++        &trap,
++        handler.into(),
++        [
+             target.clone().into(),
+             val.clone().map_or(JsValue::null(), Into::into),
+         ],
+@@ -789,21 +882,15 @@ pub(crate) fn proxy_exotic_is_extensible(obj: &JsObject, context: &mut Context)
+         .try_data()?;
+
+     // 5. Let trap be ? GetMethod(handler, "isExtensible").
+-    let Some(trap) = proxy_trap_method(
+-        &handler,
+-        &PropertyKey::String(js_string!("isExtensible")),
+-        context,
+-    )?
+-    else {
++    let Some(trap) = proxy_trap_method(&handler, &TRAP_IS_EXTENSIBLE, context)? else {
+         // 6. If trap is undefined, then
+         // a. Return ? IsExtensible(target).
+         return target.is_extensible(context);
+     };
+
+     // 7. Let booleanTrapResult be ! ToBoolean(? Call(trap, handler, « target »)).
+-    let boolean_trap_result = trap
+-        .call(&handler.into(), &[target.clone().into()], context)?
+-        .to_boolean();
++    let boolean_trap_result =
++        call_trap_owned(&trap, handler.into(), [target.clone().into()], context)?.to_boolean();
+
+     // 8. Let targetResult be ? IsExtensible(target).
+     let target_result = target.is_extensible(context)?;
+@@ -839,21 +926,15 @@ pub(crate) fn proxy_exotic_prevent_extensions(
+         .try_data()?;
+
+     // 5. Let trap be ? GetMethod(handler, "preventExtensions").
+-    let Some(trap) = proxy_trap_method(
+-        &handler,
+-        &PropertyKey::String(js_string!("preventExtensions")),
+-        context,
+-    )?
+-    else {
++    let Some(trap) = proxy_trap_method(&handler, &TRAP_PREVENT_EXTENSIONS, context)? else {
+         // 6. If trap is undefined, then
+         // a. Return ? target.[[PreventExtensions]]().
+         return target.__prevent_extensions__(context);
+     };
+
+     // 7. Let booleanTrapResult be ! ToBoolean(? Call(trap, handler, « target »)).
+-    let boolean_trap_result = trap
+-        .call(&handler.into(), &[target.clone().into()], context)?
+-        .to_boolean();
++    let boolean_trap_result =
++        call_trap_owned(&trap, handler.into(), [target.clone().into()], context)?.to_boolean();
+
+     // 8. If booleanTrapResult is true, then
+     if boolean_trap_result && target.is_extensible(context)? {
+@@ -891,11 +972,7 @@ pub(crate) fn proxy_exotic_get_own_property(
+         .try_data()?;
+
+     // 5. Let trap be ? GetMethod(handler, "getOwnPropertyDescriptor").
+-    let Some(trap) = proxy_trap_method(
+-        &handler,
+-        &PropertyKey::String(js_string!("getOwnPropertyDescriptor")),
+-        context,
+-    )?
++    let Some(trap) = proxy_trap_method(&handler, &TRAP_GET_OWN_PROPERTY_DESCRIPTOR, context)?
+     else {
+         // 6. If trap is undefined, then
+         // a. Return ? target.[[GetOwnProperty]](P).
+@@ -999,19 +1076,15 @@ fn fast_ordinary_property_descriptor(obj: &JsObject) -> Option<PropertyDescripto
+     }
+     let object = obj.borrow();
+     let properties = object.properties();
+-    let enumerable =
+-        lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("enumerable")))?
+-            .map(|value| value.to_boolean());
+-    let configurable =
+-        lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("configurable")))?
+-            .map(|value| value.to_boolean());
+-    let value =
+-        lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("value")))?;
++    let enumerable = lookup_descriptor_data_field(properties, &KEY_ENUMERABLE)?
++        .map(|value| value.to_boolean());
++    let configurable = lookup_descriptor_data_field(properties, &KEY_CONFIGURABLE)?
++        .map(|value| value.to_boolean());
++    let value = lookup_descriptor_data_field(properties, &KEY_VALUE)?;
+     let writable =
+-        lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("writable")))?
+-            .map(|value| value.to_boolean());
+-    let get = lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("get")))?;
+-    let set = lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("set")))?;
++        lookup_descriptor_data_field(properties, &KEY_WRITABLE)?.map(|value| value.to_boolean());
++    let get = lookup_descriptor_data_field(properties, &TRAP_GET)?;
++    let set = lookup_descriptor_data_field(properties, &TRAP_SET)?;
+     let prototype = object.prototype();
+     drop(object);
+
+@@ -1026,30 +1099,12 @@ fn fast_ordinary_property_descriptor(obj: &JsObject) -> Option<PropertyDescripto
+         {
+             let borrowed = proto.borrow();
+             let shape = &borrowed.properties().shape;
+-            if (enumerable.is_none()
+-                && shape
+-                    .lookup(&PropertyKey::String(js_string!("enumerable")))
+-                    .is_some())
+-                || (configurable.is_none()
+-                    && shape
+-                        .lookup(&PropertyKey::String(js_string!("configurable")))
+-                        .is_some())
+-                || (value.is_none()
+-                    && shape
+-                        .lookup(&PropertyKey::String(js_string!("value")))
+-                        .is_some())
+-                || (writable.is_none()
+-                    && shape
+-                        .lookup(&PropertyKey::String(js_string!("writable")))
+-                        .is_some())
+-                || (get.is_none()
+-                    && shape
+-                        .lookup(&PropertyKey::String(js_string!("get")))
+-                        .is_some())
+-                || (set.is_none()
+-                    && shape
+-                        .lookup(&PropertyKey::String(js_string!("set")))
+-                        .is_some())
++            if (enumerable.is_none() && shape.lookup(&KEY_ENUMERABLE).is_some())
++                || (configurable.is_none() && shape.lookup(&KEY_CONFIGURABLE).is_some())
++                || (value.is_none() && shape.lookup(&KEY_VALUE).is_some())
++                || (writable.is_none() && shape.lookup(&KEY_WRITABLE).is_some())
++                || (get.is_none() && shape.lookup(&TRAP_GET).is_some())
++                || (set.is_none() && shape.lookup(&TRAP_SET).is_some())
+             {
+                 return None;
+             }
+@@ -1244,12 +1299,7 @@ pub(crate) fn proxy_exotic_define_own_property(
+         .try_data()?;
+
+     // 5. Let trap be ? GetMethod(handler, "defineProperty").
+-    let Some(trap) = proxy_trap_method(
+-        &handler,
+-        &PropertyKey::String(js_string!("defineProperty")),
+-        context,
+-    )?
+-    else {
++    let Some(trap) = proxy_trap_method(&handler, &TRAP_DEFINE_PROPERTY, context)? else {
+         // 6. If trap is undefined, then
+         // a. Return ? target.[[DefineOwnProperty]](P, Desc).
+         return target.__define_own_property__(key, desc, context);
+@@ -1378,40 +1428,45 @@ pub(crate) fn proxy_exotic_has_property(
+     // 2. If handler is null, throw a TypeError exception.
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+-    let (target, trap_source) = target_and_trap(obj, |h| h.has)?;
++    let (target, trap_source) = resolve_trap(obj, &TRAP_HAS, |h| h.has, context)?;
+
+     match trap_source {
+         TrapSource::Host(has) => {
+             let boolean_trap_result = has(&target, key, context)?;
+             finish_proxy_has_property(&target, key, boolean_trap_result, context)
+         }
+-        TrapSource::Js(handler) => {
++        TrapSource::Js { trap, handler } => {
++            proxy_exotic_has_property_js_trap(target, trap, handler, key, context)
++        }
++        TrapSource::None => {
+             // 5. Let trap be ? GetMethod(handler, "has").
+-            let Some(trap) = proxy_trap_method(
+-                &handler,
+-                &PropertyKey::String(js_string!("has")),
+-                context,
+-            )?
+-            else {
+-                // 6. If trap is undefined, then
+-                // a. Return ? target.[[HasProperty]](P).
+-                return target
+-                    .__has_property__(key, &mut InternalMethodPropertyContext::new(context));
+-            };
+-
+-            // 7. Let booleanTrapResult be ! ToBoolean(? Call(trap, handler, « target, P »)).
+-            let boolean_trap_result = call_trap_owned(
+-                &trap,
+-                handler.into(),
+-                [JsValue::from(target.clone()), trap_key(key)],
+-                context,
+-            )?
+-            .to_boolean();
+-            finish_proxy_has_property(&target, key, boolean_trap_result, context)
++            // 6. If trap is undefined, then
++            // a. Return ? target.[[HasProperty]](P).
++            target.__has_property__(key, &mut InternalMethodPropertyContext::new(context))
+         }
+     }
+ }
+
++/// Invokes the `has` trap and validates its result against the target.
++#[inline(never)]
++fn proxy_exotic_has_property_js_trap(
++    target: JsObject,
++    trap: JsObject,
++    handler: JsObject,
++    key: &PropertyKey,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<bool> {
++    // 7. Let booleanTrapResult be ! ToBoolean(? Call(trap, handler, « target, P »)).
++    let boolean_trap_result = call_trap_owned(
++        &trap,
++        handler.into(),
++        [JsValue::from(target.clone()), trap_key(key)],
++        context,
++    )?
++    .to_boolean();
++    finish_proxy_has_property(&target, key, boolean_trap_result, context)
++}
++
+ /// Validates a `has` trap result against the target's own property descriptors.
+ #[inline]
+ fn finish_proxy_has_property(
+@@ -1508,38 +1563,45 @@ pub(crate) fn proxy_exotic_get(
+     // 2. If handler is null, throw a TypeError exception.
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+-    let (target, trap_source) = target_and_trap(obj, |h| h.get)?;
++    let (target, trap_source) = resolve_trap(obj, &TRAP_GET, |h| h.get, context)?;
+
+     match trap_source {
+         TrapSource::Host(get) => {
+             let trap_result = get(&target, key, &receiver, context)?;
+             finish_proxy_get_result(&target, key, trap_result, context)
+         }
+-        TrapSource::Js(handler) => {
++        TrapSource::Js { trap, handler } => {
++            proxy_exotic_get_js_trap(target, trap, handler, key, receiver, context)
++        }
++        TrapSource::None => {
+             // 5. Let trap be ? GetMethod(handler, "get").
+-            let Some(trap) = proxy_trap_method(
+-                &handler,
+-                &PropertyKey::String(js_string!("get")),
+-                context,
+-            )?
+-            else {
+-                // 6. If trap is undefined, then
+-                // a. Return ? target.[[Get]](P, Receiver).
+-                return target.__get__(key, receiver, context);
+-            };
+-
+-            // 7. Let trapResult be ? Call(trap, handler, « target, P, Receiver »).
+-            let trap_result = call_trap_owned(
+-                &trap,
+-                handler.into(),
+-                [JsValue::from(target.clone()), trap_key(key), receiver],
+-                context,
+-            )?;
+-            finish_proxy_get_result(&target, key, trap_result, context)
++            // 6. If trap is undefined, then
++            // a. Return ? target.[[Get]](P, Receiver).
++            target.__get__(key, receiver, context)
+         }
+     }
+ }
+
++/// Invokes the `get` trap with owned arguments and validates its result.
++#[inline(never)]
++fn proxy_exotic_get_js_trap(
++    target: JsObject,
++    trap: JsObject,
++    handler: JsObject,
++    key: &PropertyKey,
++    receiver: JsValue,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<JsValue> {
++    // 7. Let trapResult be ? Call(trap, handler, « target, P, Receiver »).
++    let trap_result = call_trap_owned(
++        &trap,
++        handler.into(),
++        [JsValue::from(target.clone()), trap_key(key), receiver],
++        context,
++    )?;
++    finish_proxy_get_result(&target, key, trap_result, context)
++}
++
+ /// Validates a `get` trap result against a target that owns properties, out of the fast path.
+ #[inline]
+ fn finish_proxy_get_result(
+@@ -1618,44 +1680,58 @@ pub(crate) fn proxy_exotic_set(
+     // 2. If handler is null, throw a TypeError exception.
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+-    let (target, trap_source) = target_and_trap(obj, |h| h.set)?;
++    let (target, trap_source) = resolve_trap(obj, &TRAP_SET, |h| h.set, context)?;
+
+     match trap_source {
+         TrapSource::Host(set) => {
+             let boolean_trap_result = set(&target, &key, &value, &receiver, context)?;
+             finish_proxy_set_result(&target, &key, &value, boolean_trap_result, context)
+         }
+-        TrapSource::Js(handler) => {
++        TrapSource::Js { trap, handler } => proxy_exotic_set_js_trap(
++            target,
++            trap,
++            handler,
++            key,
++            value,
++            receiver,
++            context,
++        ),
++        TrapSource::None => {
+             // 5. Let trap be ? GetMethod(handler, "set").
+-            let Some(trap) = proxy_trap_method(
+-                &handler,
+-                &PropertyKey::String(js_string!("set")),
+-                context,
+-            )?
+-            else {
+-                // 6. If trap is undefined, then
+-                // a. Return ? target.[[Set]](P, V, Receiver).
+-                return target.__set__(key, value, receiver, context);
+-            };
+-
+-            // 7. Let booleanTrapResult be ! ToBoolean(? Call(trap, handler, « target, P, V, Receiver »)).
+-            let boolean_trap_result = call_trap_owned(
+-                &trap,
+-                handler.into(),
+-                [
+-                    JsValue::from(target.clone()),
+-                    trap_key(&key),
+-                    value.clone(),
+-                    receiver,
+-                ],
+-                context,
+-            )?
+-            .to_boolean();
+-            finish_proxy_set_result(&target, &key, &value, boolean_trap_result, context)
++            // 6. If trap is undefined, then
++            // a. Return ? target.[[Set]](P, V, Receiver).
++            target.__set__(key, value, receiver, context)
+         }
+     }
+ }
+
++/// Invokes the `set` trap with owned arguments and validates its result.
++#[inline(never)]
++fn proxy_exotic_set_js_trap(
++    target: JsObject,
++    trap: JsObject,
++    handler: JsObject,
++    key: PropertyKey,
++    value: JsValue,
++    receiver: JsValue,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<bool> {
++    // 7. Let booleanTrapResult be ! ToBoolean(? Call(trap, handler, « target, P, V, Receiver »)).
++    let boolean_trap_result = call_trap_owned(
++        &trap,
++        handler.into(),
++        [
++            JsValue::from(target.clone()),
++            trap_key(&key),
++            value.clone(),
++            receiver,
++        ],
++        context,
++    )?
++    .to_boolean();
++    finish_proxy_set_result(&target, &key, &value, boolean_trap_result, context)
++}
++
+ /// Validates a successful `set` trap result against the target's own property descriptors.
+ #[inline]
+ fn finish_proxy_set_result(
+@@ -1745,12 +1821,7 @@ pub(crate) fn proxy_exotic_delete(
+         .try_data()?;
+
+     // 5. Let trap be ? GetMethod(handler, "deleteProperty").
+-    let Some(trap) = proxy_trap_method(
+-        &handler,
+-        &PropertyKey::String(js_string!("deleteProperty")),
+-        context,
+-    )?
+-    else {
++    let Some(trap) = proxy_trap_method(&handler, &TRAP_DELETE_PROPERTY, context)? else {
+         // 6. If trap is undefined, then
+         // a. Return ? target.[[Delete]](P).
+         return target.__delete__(key, context);
+@@ -1847,12 +1918,7 @@ pub(crate) fn proxy_exotic_own_property_keys(
+         .try_data()?;
+
+     // 5. Let trap be ? GetMethod(handler, "ownKeys").
+-    let Some(trap) = proxy_trap_method(
+-        &handler,
+-        &PropertyKey::String(js_string!("ownKeys")),
+-        context,
+-    )?
+-    else {
++    let Some(trap) = proxy_trap_method(&handler, &TRAP_OWN_KEYS, context)? else {
+         // 6. If trap is undefined, then
+         // a. Return ? target.[[OwnPropertyKeys]]().
+         return target.__own_property_keys__(context);
+@@ -2246,14 +2312,20 @@ fn proxy_exotic_call(
+     // 2. If handler is null, throw a TypeError exception.
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+-    let (target, trap_source) = target_and_trap(obj, |h| h.call)?;
++    let (target, trap_source) = resolve_trap(obj, &TRAP_APPLY, |h| h.call, context)?;
+
+     match trap_source {
+         TrapSource::Host(call) => {
+             proxy_exotic_call_host_trap(target, call, argument_count, context)
+         }
+-        TrapSource::Js(handler) => {
+-            proxy_exotic_call_js_trap(handler, target, argument_count, context)
++        TrapSource::Js { trap, handler } => {
++            proxy_exotic_call_js_trap(trap, handler, target, argument_count, context)
++        }
++        TrapSource::None => {
++            // 5. Let trap be ? GetMethod(handler, "apply").
++            // 6. If trap is undefined, then
++            // a. Return ? Call(target, thisArgument, argumentsList).
++            Ok(target.__call__(argument_count))
+         }
+     }
+ }
+@@ -2282,23 +2354,12 @@ fn proxy_exotic_call_host_trap(
+ /// The JS-trap path of [`proxy_exotic_call`].
+ #[inline(never)]
+ fn proxy_exotic_call_js_trap(
++    trap: JsObject,
+     handler: JsObject,
+     target: JsObject,
+     argument_count: usize,
+     context: &mut InternalMethodCallContext<'_>,
+ ) -> JsResult<CallValue> {
+-    // 5. Let trap be ? GetMethod(handler, "apply").
+-    let Some(trap) = proxy_trap_method(
+-        &handler,
+-        &PropertyKey::String(js_string!("apply")),
+-        context,
+-    )?
+-    else {
+-        // 6. If trap is undefined, then
+-        // a. Return ? Call(target, thisArgument, argumentsList).
+-        return Ok(target.__call__(argument_count));
+-    };
+-
+     let args = context
+         .vm
+         .stack
+@@ -2335,38 +2396,24 @@ fn proxy_exotic_construct(
+     // 2. If handler is null, throw a TypeError exception.
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+-    let (target, handler) = obj
+-        .downcast_ref::<Proxy>()
+-        .js_expect("Proxy object internal internal method called on non-proxy object")?
+-        .try_data()?;
++    let (target, trap_source) =
++        resolve_trap(obj, &TRAP_CONSTRUCT, |_| Option::<()>::None, context)?;
+
+     // 5. Assert: IsConstructor(target) is true.
+     assert!(target.is_constructor());
+
+-    proxy_exotic_construct_trap(target, handler, argument_count, context)
+-}
+-
+-/// Invokes the `construct` trap and pushes the constructed object.
+-#[inline(never)]
+-fn proxy_exotic_construct_trap(
+-    target: JsObject,
+-    handler: JsObject,
+-    argument_count: usize,
+-    context: &mut InternalMethodCallContext<'_>,
+-) -> JsResult<CallValue> {
+-    // 6. Let trap be ? GetMethod(handler, "construct").
+-    let Some(trap) = proxy_trap_method(
+-        &handler,
+-        &PropertyKey::String(js_string!("construct")),
+-        context,
+-    )?
+-    else {
+-        // 7. If trap is undefined, then
+-        // a. Return ? Construct(target, argumentsList, newTarget).
+-        return Ok(target.__construct__(argument_count));
+-    };
+-
+-    proxy_exotic_construct_call_trap(trap, handler, target, argument_count, context)
++    match trap_source {
++        TrapSource::Js { trap, handler } => {
++            proxy_exotic_construct_call_trap(trap, handler, target, argument_count, context)
++        }
++        TrapSource::None => {
++            // 6. Let trap be ? GetMethod(handler, "construct").
++            // 7. If trap is undefined, then
++            // a. Return ? Construct(target, argumentsList, newTarget).
++            Ok(target.__construct__(argument_count))
++        }
++        TrapSource::Host(()) => unreachable!("construct trap has no host hook"),
++    }
+ }
+
+ /// Calls the `construct` trap and validates the returned object.
+@@ -2382,9 +2429,10 @@ fn proxy_exotic_construct_call_trap(
+         proxy_exotic_construct_arg_array(argument_count, context);
+
+     // 9. Let newObj be ? Call(trap, handler, « target, argArray, newTarget »).
+-    let new_obj = trap.call(
+-        &handler.into(),
+-        &[target.into(), arg_array.into(), new_target],
++    let new_obj = call_trap_owned(
++        &trap,
++        handler.into(),
++        [target.into(), arg_array.into(), new_target],
+         context,
+     )?;
+
+diff --git a/src/builtins/proxy/tests.rs b/src/builtins/proxy/tests.rs
+index 74b885e..10d8d67 100644
+--- a/src/builtins/proxy/tests.rs
++++ b/src/builtins/proxy/tests.rs
+@@ -627,3 +627,71 @@ fn host_proxy_traps_keep_the_target_across_a_trap_that_revokes_the_proxy() {
+         }
+     })]);
+ }
++
++#[test]
++fn fast_trap_lookup_respects_prototypes_and_shadowing() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const inherited = Object.create({ get(t, k) { return 17; } });
++            if (new Proxy({ x: 1 }, inherited).x !== 17) return false;
++
++            const accessorProto = { get get() { return (t, k) => 23; } };
++            if (new Proxy({ x: 1 }, Object.create(accessorProto)).x !== 23) return false;
++
++            const shadow = Object.create({ get(t, k) { return 99; } });
++            shadow.get = undefined;
++            if (new Proxy({ x: 3 }, shadow).x !== 3) return false;
++
++            const missing = new Proxy({ y: 4 }, {});
++            if (missing.y !== 4 || !("y" in missing)) return false;
++
++            const callable = new Proxy(function () { return 8; }, {});
++            const Constructor = new Proxy(function () { this.v = 5; }, {});
++            if (callable() !== 8 || new Constructor().v !== 5) return false;
++
++            return true;
++        })()
++    "#})]);
++}
++
++#[test]
++fn object_prototype_traps_apply_to_plain_handlers() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            Object.prototype.get = function (target, key) { return 11; };
++            let inherited;
++            try {
++                inherited = new Proxy({ x: 1 }, {}).x;
++            } finally {
++                delete Object.prototype.get;
++            }
++            return inherited === 11 && new Proxy({ x: 1 }, {}).x === 1;
++        })()
++    "#})]);
++}
++
++#[test]
++fn non_callable_traps_and_target_invariants_throw_type_errors() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const throwsTypeError = f => {
++                try { f(); return false; } catch (error) { return error instanceof TypeError; }
++            };
++            const ownBad = new Proxy({}, { get: 1 });
++            const inheritedBad = new Proxy({}, Object.create({ get: 1 }));
++            if (!throwsTypeError(() => ownBad.x)) return false;
++            if (!throwsTypeError(() => inheritedBad.x)) return false;
++
++            const frozen = Object.freeze({ x: 1 });
++            const badGet = new Proxy(frozen, { get() { return 2; } });
++            const badSet = new Proxy(frozen, { set() { return true; } });
++            if (!throwsTypeError(() => badGet.x)) return false;
++            if (!throwsTypeError(() => Reflect.set(badSet, "x", 2))) return false;
++
++            const { proxy, revoke } = Proxy.revocable({}, {});
++            revoke();
++            if (!throwsTypeError(() => proxy.x)) return false;
++            return new Proxy({ z: 6 }, {}).z === 6;
++        })()
++    "#})]);
++}
+diff --git a/src/builtins/reflect/mod.rs b/src/builtins/reflect/mod.rs
+index 0918772..a285527 100644
+--- a/src/builtins/reflect/mod.rs
++++ b/src/builtins/reflect/mod.rs
+@@ -19,7 +19,7 @@ use crate::{
+     error::JsNativeError,
+     js_string,
+     object::{
+-        IndexedProperties, JsObject,
++        IndexedProperties, JsObject, OwnPropertyLookup,
+         internal_methods::{
+             InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS, dense_length,
+             has_ordinary_get_own_property, writable_own_length,
+@@ -41,6 +41,14 @@ mod tests;
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+ pub(crate) struct Reflect;
+
++/// Fixed descriptor field keys, each a static string with no per-call allocation.
++const KEY_VALUE: PropertyKey = PropertyKey::String(js_string!("value"));
++const KEY_WRITABLE: PropertyKey = PropertyKey::String(js_string!("writable"));
++const KEY_GET: PropertyKey = PropertyKey::String(js_string!("get"));
++const KEY_SET: PropertyKey = PropertyKey::String(js_string!("set"));
++const KEY_ENUMERABLE: PropertyKey = PropertyKey::String(js_string!("enumerable"));
++const KEY_CONFIGURABLE: PropertyKey = PropertyKey::String(js_string!("configurable"));
++
+ impl IntrinsicObject for Reflect {
+     fn init(realm: &Realm) {
+         let to_string_tag = JsSymbol::to_string_tag();
+@@ -170,6 +178,81 @@ fn create_list_from_array_like_fast(
+     value.create_list_from_array_like(&[], context)
+ }
+
++/// Calls a prepared target from a small frame, isolating `call_prepared`'s locals.
++#[inline(never)]
++fn call_prepared_dense(
++    target: &JsObject,
++    count: usize,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    target.call_prepared(count, context)
++}
++
++/// Calls `target` with dense array elements pushed as owned arguments, without a `Vec`.
++#[inline(never)]
++fn apply_dense_array_object(
++    target: &JsObject,
++    this_arg: &JsValue,
++    array: &JsObject,
++    context: &mut Context,
++) -> Option<JsResult<JsValue>> {
++    if !array.is_array() || !has_ordinary_get_own_property(array) {
++        return None;
++    }
++    let count = {
++        let borrowed = array.borrow();
++        let properties = borrowed.properties();
++        let (_, len) = writable_own_length(properties)?;
++        let len = len as usize;
++        if dense_length(&properties.indexed_properties) != Some(len) {
++            return None;
++        }
++        match &*properties.indexed_properties {
++            IndexedProperties::DenseI32(elements) => {
++                context.vm.stack.push(this_arg.clone());
++                context.vm.stack.push(target.clone());
++                for &value in elements {
++                    context.vm.stack.push(JsValue::from(value));
++                }
++                elements.len()
++            }
++            IndexedProperties::DenseF64(elements) => {
++                context.vm.stack.push(this_arg.clone());
++                context.vm.stack.push(target.clone());
++                for &value in elements {
++                    context.vm.stack.push(JsValue::from(value));
++                }
++                elements.len()
++            }
++            IndexedProperties::DenseElement(elements) => {
++                context.vm.stack.push(this_arg.clone());
++                context.vm.stack.push(target.clone());
++                for value in elements {
++                    context.vm.stack.push(value.clone());
++                }
++                elements.len()
++            }
++            IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
++                return None;
++            }
++        }
++    };
++    Some(call_prepared_dense(target, count, context))
++}
++
++/// `Reflect.apply` with a dense array argument list and no intermediate `Vec`.
++#[inline(never)]
++fn apply_dense_array(
++    target: &JsObject,
++    this_arg: &JsValue,
++    args_list: &JsValue,
++    context: &mut Context,
++) -> Option<JsResult<JsValue>> {
++    args_list
++        .with_object(|array| apply_dense_array_object(target, this_arg, array, context))
++        .flatten()
++}
++
+ /// Own slot read from an ordinary target's property map without building a descriptor.
+ enum OrdinaryOwnSlot {
+     Data {
+@@ -183,9 +266,9 @@ enum OrdinaryOwnSlot {
+     },
+ }
+
+-/// `OrdinaryGet` for an own non-index property of an ordinary target.
++/// `OrdinaryGet` for an own property of an ordinary target.
+ /// An own data property ignores `receiver`; an own accessor calls its getter with it.
+-/// Missing, indexed and exotic lookups return `None` for the generic internal method.
++/// Missing, exotic and sparse indexed lookups return `None` for the generic internal method.
+ #[inline(never)]
+ fn ordinary_own_get(
+     target: &JsObject,
+@@ -194,9 +277,6 @@ fn ordinary_own_get(
+     target_value: &JsValue,
+     context: &mut Context,
+ ) -> Option<JsResult<JsValue>> {
+-    if matches!(key, PropertyKey::Index(_)) {
+-        return None;
+-    }
+     let methods = target.vtable();
+     if !ptr::fn_addr_eq(methods.__get__, ORDINARY_INTERNAL_METHODS.__get__)
+         || !ptr::fn_addr_eq(
+@@ -209,6 +289,12 @@ fn ordinary_own_get(
+     let getter = {
+         let borrowed = target.borrow();
+         let properties = borrowed.properties();
++        if let PropertyKey::Index(index) = key {
++            return match properties.lookup_indexed(index.get()) {
++                OwnPropertyLookup::Data(value) => Some(Ok(value)),
++                _ => None,
++            };
++        }
+         let slot = properties.shape.lookup(key)?;
+         let index = slot.index as usize;
+         if !slot.attributes.is_accessor_descriptor() {
+@@ -235,9 +321,6 @@ fn ordinary_own_get(
+ /// storage slot, so the value can be stored directly. Any other case returns `false`.
+ #[inline(never)]
+ fn ordinary_own_set_value(target: &JsObject, key: &PropertyKey, value: &JsValue) -> bool {
+-    if matches!(key, PropertyKey::Index(_)) {
+-        return false;
+-    }
+     let methods = target.vtable();
+     if !ptr::fn_addr_eq(methods.__set__, ORDINARY_INTERNAL_METHODS.__set__)
+         || !ptr::fn_addr_eq(
+@@ -257,6 +340,9 @@ fn ordinary_own_set_value(target: &JsObject, key: &PropertyKey, value: &JsValue)
+     }
+     let mut borrowed = target.borrow_mut();
+     let properties = borrowed.properties_mut();
++    if let PropertyKey::Index(index) = key {
++        return properties.overwrite_indexed_data_value(index.get(), value);
++    }
+     let Some(slot) = properties.shape.lookup(key) else {
+         return false;
+     };
+@@ -275,9 +361,6 @@ fn ordinary_own_set_value(target: &JsObject, key: &PropertyKey, value: &JsValue)
+ /// `OrdinaryHasProperty` over a chain of ordinary objects without descriptors or vtable calls.
+ #[inline(never)]
+ fn ordinary_has_property_chain(target: &JsObject, key: &PropertyKey) -> Option<bool> {
+-    if matches!(key, PropertyKey::Index(_)) {
+-        return None;
+-    }
+     let methods = target.vtable();
+     if !ptr::fn_addr_eq(
+         methods.__has_property__,
+@@ -293,7 +376,14 @@ fn ordinary_has_property_chain(target: &JsObject, key: &PropertyKey) -> Option<b
+     }
+     let borrowed = target.borrow();
+     let properties = borrowed.properties();
+-    if properties.shape.lookup(key).is_some() {
++    let has_own = match key {
++        PropertyKey::Index(index) => !matches!(
++            properties.lookup_indexed(index.get()),
++            OwnPropertyLookup::Missing
++        ),
++        _ => properties.shape.lookup(key).is_some(),
++    };
++    if has_own {
+         return Some(true);
+     }
+     properties
+@@ -307,9 +397,6 @@ fn ordinary_has_property_chain(target: &JsObject, key: &PropertyKey) -> Option<b
+ /// `OrdinaryDelete` for an ordinary target without building a descriptor.
+ #[inline(never)]
+ fn ordinary_delete_property(target: &JsObject, key: &PropertyKey) -> Option<bool> {
+-    if matches!(key, PropertyKey::Index(_)) {
+-        return None;
+-    }
+     let methods = target.vtable();
+     if !ptr::fn_addr_eq(methods.__delete__, ORDINARY_INTERNAL_METHODS.__delete__)
+         || !ptr::fn_addr_eq(
+@@ -355,20 +442,20 @@ fn ordinary_data_descriptor_object(
+     {
+         let mut borrowed = object.borrow_mut();
+         let properties = borrowed.properties_mut();
+-        insert_descriptor_field(properties, &PropertyKey::String(js_string!("value")), &value);
++        insert_descriptor_field(properties, &KEY_VALUE, &value);
+         insert_descriptor_field(
+             properties,
+-            &PropertyKey::String(js_string!("writable")),
++            &KEY_WRITABLE,
+             &JsValue::from(attributes.contains(SlotAttributes::WRITABLE)),
+         );
+         insert_descriptor_field(
+             properties,
+-            &PropertyKey::String(js_string!("enumerable")),
++            &KEY_ENUMERABLE,
+             &JsValue::from(attributes.contains(SlotAttributes::ENUMERABLE)),
+         );
+         insert_descriptor_field(
+             properties,
+-            &PropertyKey::String(js_string!("configurable")),
++            &KEY_CONFIGURABLE,
+             &JsValue::from(attributes.contains(SlotAttributes::CONFIGURABLE)),
+         );
+     }
+@@ -387,35 +474,52 @@ fn ordinary_accessor_descriptor_object(
+         let mut borrowed = object.borrow_mut();
+         let properties = borrowed.properties_mut();
+         if let Some(get) = get {
+-            insert_descriptor_field(properties, &PropertyKey::String(js_string!("get")), &get);
++            insert_descriptor_field(properties, &KEY_GET, &get);
+         }
+         if let Some(set) = set {
+-            insert_descriptor_field(properties, &PropertyKey::String(js_string!("set")), &set);
++            insert_descriptor_field(properties, &KEY_SET, &set);
+         }
+         insert_descriptor_field(
+             properties,
+-            &PropertyKey::String(js_string!("enumerable")),
++            &KEY_ENUMERABLE,
+             &JsValue::from(attributes.contains(SlotAttributes::ENUMERABLE)),
+         );
+         insert_descriptor_field(
+             properties,
+-            &PropertyKey::String(js_string!("configurable")),
++            &KEY_CONFIGURABLE,
+             &JsValue::from(attributes.contains(SlotAttributes::CONFIGURABLE)),
+         );
+     }
+     Ok(object.into())
+ }
+
+-/// `Reflect.getOwnPropertyDescriptor` for an ordinary target's non-index own property.
++/// Descriptor object for a dense or default-attribute indexed own property.
++#[inline(never)]
++fn ordinary_indexed_property_descriptor_value(
++    target: &JsObject,
++    index: u32,
++    context: &mut Context,
++) -> Option<JsResult<JsValue>> {
++    let value = {
++        let borrowed = target.borrow();
++        match borrowed.properties().lookup_indexed(index) {
++            OwnPropertyLookup::Data(value) => value,
++            OwnPropertyLookup::Missing => return Some(Ok(JsValue::undefined())),
++            OwnPropertyLookup::Accessor(_) | OwnPropertyLookup::Descriptor => return None,
++        }
++    };
++    let attributes =
++        SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
++    Some(ordinary_data_descriptor_object(value, attributes, context))
++}
++
++/// `Reflect.getOwnPropertyDescriptor` for an ordinary target's own property.
+ #[inline(never)]
+ fn ordinary_own_property_descriptor_value(
+     target: &JsObject,
+     key: &PropertyKey,
+     context: &mut Context,
+ ) -> Option<JsResult<JsValue>> {
+-    if matches!(key, PropertyKey::Index(_)) {
+-        return None;
+-    }
+     let methods = target.vtable();
+     if !ptr::fn_addr_eq(
+         methods.__get_own_property__,
+@@ -423,6 +527,9 @@ fn ordinary_own_property_descriptor_value(
+     ) {
+         return None;
+     }
++    if let PropertyKey::Index(index) = key {
++        return ordinary_indexed_property_descriptor_value(target, index.get(), context);
++    }
+     let own = {
+         let borrowed = target.borrow();
+         let properties = borrowed.properties();
+@@ -547,8 +654,7 @@ fn ordinary_define_value_only(
+     key: &PropertyKey,
+     desc: &PropertyDescriptor,
+ ) -> Option<bool> {
+-    if matches!(key, PropertyKey::Index(_))
+-        || !desc.is_data_descriptor()
++    if !desc.is_data_descriptor()
+         || desc.writable().is_some()
+         || desc.enumerable().is_some()
+         || desc.configurable().is_some()
+@@ -571,6 +677,11 @@ fn ordinary_define_value_only(
+     }
+     let mut borrowed = target.borrow_mut();
+     let properties = borrowed.properties_mut();
++    if let PropertyKey::Index(index) = key {
++        return properties
++            .overwrite_indexed_data_value(index.get(), value)
++            .then_some(true);
++    }
+     let Some(slot) = properties.shape.lookup(key) else {
+         return None;
+     };
+@@ -597,17 +708,17 @@ impl Reflect {
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Reflect/apply
+     pub(crate) fn apply(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+         let target = args.get_or_undefined(0);
+-        if !target.is_callable() {
++        let Some(target_obj) = target.as_callable() else {
+             return Err(target_must_be_function());
+-        }
++        };
+         let this_arg = args.get_or_undefined(1);
+         let args_list = args.get_or_undefined(2);
++        if let Some(result) = apply_dense_array(&target_obj, this_arg, args_list, context) {
++            return result;
++        }
+         let list = create_list_from_array_like_fast(args_list, context)?;
+
+-        match target.with_object(|target| target.call(this_arg, &list, context)) {
+-            Some(result) => result,
+-            None => Err(target_must_be_function()),
+-        }
++        target_obj.call(this_arg, &list, context)
+     }
+
+     /// Calls a target function as a constructor with arguments.
+diff --git a/src/builtins/reflect/tests.rs b/src/builtins/reflect/tests.rs
+index 4ddd3bb..e5230e0 100644
+--- a/src/builtins/reflect/tests.rs
++++ b/src/builtins/reflect/tests.rs
+@@ -135,3 +135,71 @@ fn set_prototype_of() {
+         TestAction::assert_eq("Reflect.getPrototypeOf(obj).name", js_str!("F")),
+     ]);
+ }
++
++#[test]
++fn get_and_set_keep_custom_receiver_and_getter_semantics() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const obj = { get p() { return this.marker; }, q: 5 };
++            if (Reflect.get(obj, "p", { marker: 7 }) !== 7) return false;
++            if (Reflect.get(obj, "p") !== undefined) return false;
++            if (Reflect.get(obj, "q", { q: 9 }) !== 5) return false;
++            const proto = { r: 8 };
++            if (Reflect.get(Object.create(proto), "r") !== 8) return false;
++
++            const target = { x: 1 };
++            const receiver = {};
++            if (!Reflect.set(target, "x", 2, receiver)) return false;
++            if (receiver.x !== 2 || target.x !== 1) return false;
++            if (!Reflect.set(target, "x", 3) || target.x !== 3) return false;
++            return true;
++        })()
++    "#})]);
++}
++
++#[test]
++fn indexed_fast_paths_preserve_array_and_object_semantics() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const arr = [10, 20, 30];
++            if (Reflect.get(arr, 0) !== 10) return false;
++            if (!Reflect.has(arr, 2) || Reflect.has(arr, 3)) return false;
++            const desc = Reflect.getOwnPropertyDescriptor(arr, 1);
++            if (desc.value !== 20 || !desc.writable || !desc.enumerable || !desc.configurable)
++                return false;
++            if (Reflect.getOwnPropertyDescriptor(arr, 9) !== undefined) return false;
++            if (!Reflect.set(arr, 0, 11) || arr[0] !== 11 || arr.length !== 3) return false;
++            if (!Reflect.defineProperty(arr, 1, { value: 22 }) || arr[1] !== 22) return false;
++            if (!Reflect.deleteProperty(arr, 0) || 0 in arr || arr.length !== 3) return false;
++
++            const obj = { 0: 4 };
++            if (Reflect.get(obj, 0) !== 4 || !Reflect.has(obj, 0)) return false;
++            if (!Reflect.set(obj, "0", 6) || obj[0] !== 6) return false;
++            if (!Reflect.defineProperty(obj, "0", { value: 9 }) || obj[0] !== 9) return false;
++            if (!Reflect.deleteProperty(obj, "0") || "0" in obj) return false;
++            return true;
++        })()
++    "#})]);
++}
++
++#[test]
++fn apply_reads_dense_and_array_like_argument_lists() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            if (Reflect.apply(function (a, b) { return this.v + a + b; }, { v: 1 }, [2, 3]) !== 6)
++                return false;
++            if (Reflect.apply(function () { return arguments.length; }, null, []) !== 0)
++                return false;
++            if (Reflect.apply(function () { return arguments.length; }, null, [1, "a", {}]) !== 3)
++                return false;
++            if (Reflect.apply(function (a, b) { return a + b; }, null,
++                { length: 2, 0: "x", 1: "y" }) !== "xy") return false;
++            const throwsTypeError = f => {
++                try { f(); return false; } catch (e) { return e instanceof TypeError; }
++            };
++            if (!throwsTypeError(() => Reflect.apply(1, null, []))) return false;
++            if (!throwsTypeError(() => Reflect.apply(function () {}, null, null))) return false;
++            return Reflect.apply(function () { return 5; }, null, []) === 5;
++        })()
++    "#})]);
++}

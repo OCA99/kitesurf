@@ -1,0 +1,1457 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 21:45:38 +0000
+Subject: [PATCH] builtins/array: add dense fast loops for Array.prototype
+ higher-order methods
+
+---
+ src/builtins/array/mod.rs   | 827 ++++++++++++++++++++++++++++--------
+ src/builtins/array/tests.rs | 454 ++++++++++++++++++++
+ 2 files changed, 1111 insertions(+), 170 deletions(-)
+
+diff --git a/src/builtins/array/mod.rs b/src/builtins/array/mod.rs
+index 5824534..51467a3 100644
+--- a/src/builtins/array/mod.rs
++++ b/src/builtins/array/mod.rs
+@@ -598,8 +598,8 @@ const DENSE_RESULT_PREALLOC_CAP: usize = 64 * 1024;
+
+ /// Kitesurf: element `k` of dense storage, for callers that already know `object` is an array.
+ ///
+-/// The common `DenseElement` and `DenseI32` reads stay in this wrapper so TurboFan inlines them
+-/// into array loops; the remaining storage kinds go to a small out-of-line helper.
++/// All dense storage kinds are read directly under one short borrow, so return the value before
++/// invoking any callback that could mutate the array. Sparse storage returns `None`.
+ #[inline]
+ fn dense_array_elem(object: &JsObject, k: usize) -> Option<JsValue> {
+     let Ok(borrowed) = object.try_borrow() else {
+@@ -608,7 +608,8 @@ fn dense_array_elem(object: &JsObject, k: usize) -> Option<JsValue> {
+     match &*borrowed.properties().indexed_properties {
+         IndexedProperties::DenseElement(elements) => elements.get(k).cloned(),
+         IndexedProperties::DenseI32(elements) => elements.get(k).copied().map(JsValue::from),
+-        indexed => dense_indexed_elem(indexed, k),
++        IndexedProperties::DenseF64(elements) => elements.get(k).copied().map(JsValue::from),
++        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => None,
+     }
+ }
+
+@@ -619,15 +620,6 @@ fn object_already_mutably_borrowed() -> ! {
+     panic!("Object already mutably borrowed");
+ }
+
+-/// Reads one dense element from the remaining indexed storage kinds without a descriptor.
+-#[inline(never)]
+-fn dense_indexed_elem(indexed: &IndexedProperties, k: usize) -> Option<JsValue> {
+-    match indexed {
+-        IndexedProperties::DenseF64(elements) => elements.get(k).copied().map(JsValue::from),
+-        _ => None,
+-    }
+-}
+-
+ /// Kitesurf: the length of an array's dense storage, or `None` for sparse or non-array objects.
+ fn array_dense_len(object: &JsObject) -> Option<usize> {
+     if !object.is_array() {
+@@ -758,6 +750,370 @@ fn map_finish_after_dense_break(
+     Ok(a)
+ }
+
++/// Kitesurf: cold continuation of `forEach` once dense storage stops answering.
++#[cold]
++#[inline(never)]
++fn for_each_finish_after_dense_break(
++    o: &JsObject,
++    len: usize,
++    start: usize,
++    callback: &JsObject,
++    this_arg: &JsValue,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let mut call_args = [
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::new(o.clone()),
++    ];
++    for k in start..len {
++        if let Some(k_value) = try_get_array_elem(o, k, context)? {
++            call_args[0] = k_value;
++            call_args[1] = JsValue::new(k);
++            callback.call(this_arg, &call_args, context)?;
++        }
++    }
++    Ok(JsValue::undefined())
++}
++
++/// Kitesurf: generic `forEach` for non-arrays and lengths past `usize`.
++#[cold]
++#[inline(never)]
++fn for_each_generic(
++    o: &JsObject,
++    len: u64,
++    callback: &JsObject,
++    this_arg: &JsValue,
++    context: &mut Context,
++) -> JsResult<()> {
++    let dense_array = o.is_array();
++    let mut call_args = [
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::new(o.clone()),
++    ];
++    let simple = len != 0 && callback_plan_ready(callback, context);
++    for k in 0..len {
++        if let Some(k_value) = try_get_elem(o, dense_array, k, context)? {
++            call_args[0] = k_value;
++            call_args[1] = JsValue::new(k);
++            call_array_callback(callback, this_arg, &call_args, context, simple)?;
++        }
++    }
++    Ok(())
++}
++
++/// Kitesurf: cold continuation of `every` once dense storage stops answering.
++#[cold]
++#[inline(never)]
++fn every_finish_after_dense_break(
++    o: &JsObject,
++    len: usize,
++    start: usize,
++    callback: &JsObject,
++    this_arg: &JsValue,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let mut call_args = [
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::new(o.clone()),
++    ];
++    for k in start..len {
++        if let Some(k_value) = try_get_array_elem(o, k, context)? {
++            call_args[0] = k_value;
++            call_args[1] = JsValue::new(k);
++            if !callback
++                .call(this_arg, &call_args, context)?
++                .to_boolean()
++            {
++                return Ok(JsValue::new(false));
++            }
++        }
++    }
++    Ok(JsValue::new(true))
++}
++
++/// Kitesurf: generic `every` for non-arrays and lengths past `usize`.
++#[cold]
++#[inline(never)]
++fn every_generic(
++    o: &JsObject,
++    len: u64,
++    callback: &JsObject,
++    this_arg: &JsValue,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let dense_array = o.is_array();
++    let mut call_args = [
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::new(o.clone()),
++    ];
++    let simple = len != 0 && callback_plan_ready(callback, context);
++    for k in 0..len {
++        if let Some(k_value) = try_get_elem(o, dense_array, k, context)? {
++            call_args[0] = k_value;
++            call_args[1] = JsValue::new(k);
++            if !call_array_callback(callback, this_arg, &call_args, context, simple)?
++                .to_boolean()
++            {
++                return Ok(JsValue::new(false));
++            }
++        }
++    }
++    Ok(JsValue::new(true))
++}
++
++/// Kitesurf: cold continuation of `some` once dense storage stops answering.
++#[cold]
++#[inline(never)]
++fn some_finish_after_dense_break(
++    o: &JsObject,
++    len: usize,
++    start: usize,
++    callback: &JsObject,
++    this_arg: &JsValue,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let mut call_args = [
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::new(o.clone()),
++    ];
++    for k in start..len {
++        if let Some(k_value) = try_get_array_elem(o, k, context)? {
++            call_args[0] = k_value;
++            call_args[1] = JsValue::new(k);
++            if callback
++                .call(this_arg, &call_args, context)?
++                .to_boolean()
++            {
++                return Ok(JsValue::new(true));
++            }
++        }
++    }
++    Ok(JsValue::new(false))
++}
++
++/// Kitesurf: generic `some` for non-arrays and lengths past `usize`.
++#[cold]
++#[inline(never)]
++fn some_generic(
++    o: &JsObject,
++    len: u64,
++    callback: &JsObject,
++    this_arg: &JsValue,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let dense_array = o.is_array();
++    let mut call_args = [
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::new(o.clone()),
++    ];
++    let simple = len != 0 && callback_plan_ready(callback, context);
++    for k in 0..len {
++        if let Some(k_value) = try_get_elem(o, dense_array, k, context)? {
++            call_args[0] = k_value;
++            call_args[1] = JsValue::new(k);
++            if call_array_callback(callback, this_arg, &call_args, context, simple)?
++                .to_boolean()
++            {
++                return Ok(JsValue::new(true));
++            }
++        }
++    }
++    Ok(JsValue::new(false))
++}
++
++/// Kitesurf: cold continuation of `filter` once dense storage stops answering.
++#[cold]
++#[inline(never)]
++fn filter_finish_after_dense_break(
++    o: &JsObject,
++    length: usize,
++    start: usize,
++    mut kept: ThinVec<JsValue>,
++    callback: &JsObject,
++    this_arg: &JsValue,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let mut call_args = [
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::new(o.clone()),
++    ];
++    for idx in start..length {
++        let Some(element) = try_get_array_elem(o, idx, context)? else {
++            continue;
++        };
++        call_args[0] = element;
++        call_args[1] = JsValue::new(idx);
++        if callback.call(this_arg, &call_args, context)?.to_boolean() {
++            kept.push(std::mem::take(&mut call_args[0]));
++        }
++    }
++    Ok(Array::create_array_from_thinvec(kept, context).into())
++}
++
++/// Kitesurf: cold continuation of `reduce` once dense storage stops answering.
++#[cold]
++#[inline(never)]
++fn reduce_finish_after_dense_break(
++    o: &JsObject,
++    len: usize,
++    start: usize,
++    acc: JsValue,
++    callback: &JsObject,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let undefined = JsValue::undefined();
++    let mut call_args = [
++        acc,
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::new(o.clone()),
++    ];
++    for k in start..len {
++        if let Some(k_value) = try_get_array_elem(o, k, context)? {
++            call_args[1] = k_value;
++            call_args[2] = JsValue::new(k);
++            call_args[0] = callback.call(&undefined, &call_args, context)?;
++        }
++    }
++    Ok(std::mem::take(&mut call_args[0]))
++}
++
++/// Kitesurf: generic `reduce` for non-arrays and lengths past `usize`.
++#[cold]
++#[inline(never)]
++fn reduce_generic(
++    o: &JsObject,
++    len: u64,
++    callback: &JsObject,
++    initial: Option<JsValue>,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let dense_array = o.is_array();
++    let mut call_args = [
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::new(o.clone()),
++    ];
++    let mut k = 0u64;
++    if let Some(initial) = initial {
++        call_args[0] = initial;
++    } else {
++        let mut k_present = false;
++        while !k_present && k < len {
++            if let Some(v) = try_get_elem(o, dense_array, k, context)? {
++                call_args[0] = v;
++                k_present = true;
++            }
++            k += 1;
++        }
++        if !k_present {
++            return Err(JsNativeError::typ()
++                .with_message(
++                    "Array.prototype.reduce: called on an empty array and with no initial value",
++                )
++                .into());
++        }
++    }
++    let simple = len != 0 && callback_plan_ready(callback, context);
++    let undefined = JsValue::undefined();
++    while k < len {
++        if let Some(k_value) = try_get_elem(o, dense_array, k, context)? {
++            call_args[1] = k_value;
++            call_args[2] = JsValue::new(k);
++            call_args[0] =
++                call_array_callback(callback, &undefined, &call_args, context, simple)?;
++        }
++        k += 1;
++    }
++    Ok(std::mem::take(&mut call_args[0]))
++}
++
++/// Kitesurf: cold continuation of `reduceRight` once dense storage stops answering.
++#[cold]
++#[inline(never)]
++fn reduce_right_finish_after_dense_break(
++    o: &JsObject,
++    remaining: usize,
++    acc: JsValue,
++    callback: &JsObject,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let undefined = JsValue::undefined();
++    let mut call_args = [
++        acc,
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::new(o.clone()),
++    ];
++    for k in (0..remaining).rev() {
++        if let Some(k_value) = try_get_array_elem(o, k, context)? {
++            call_args[1] = k_value;
++            call_args[2] = JsValue::new(k);
++            call_args[0] = callback.call(&undefined, &call_args, context)?;
++        }
++    }
++    Ok(std::mem::take(&mut call_args[0]))
++}
++
++/// Kitesurf: generic `reduceRight` for non-arrays and lengths past `usize`.
++#[cold]
++#[inline(never)]
++fn reduce_right_generic(
++    o: &JsObject,
++    len: u64,
++    callback: &JsObject,
++    initial: Option<JsValue>,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let dense_array = o.is_array();
++    let mut call_args = [
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::new(o.clone()),
++    ];
++    let mut k = len as i64 - 1;
++    if let Some(initial) = initial {
++        call_args[0] = initial;
++    } else {
++        let mut k_present = false;
++        while !k_present && k >= 0 {
++            if let Some(v) = try_get_elem(o, dense_array, k as u64, context)? {
++                call_args[0] = v;
++                k_present = true;
++            }
++            k -= 1;
++        }
++        if !k_present {
++            return Err(JsNativeError::typ()
++                .with_message(
++                    "Array.prototype.reduceRight: called on an empty array and with no initial value",
++                )
++                .into());
++        }
++    }
++    let simple = len != 0 && callback_plan_ready(callback, context);
++    let undefined = JsValue::undefined();
++    while k >= 0 {
++        if let Some(k_value) = try_get_elem(o, dense_array, k as u64, context)? {
++            call_args[1] = k_value;
++            call_args[2] = JsValue::new(k);
++            call_args[0] =
++                call_array_callback(callback, &undefined, &call_args, context, simple)?;
++        }
++        k -= 1;
++    }
++    Ok(std::mem::take(&mut call_args[0]))
++}
++
+ /// Kitesurf: extend `out` with a dense array whose storage length equals its `length`.
+ fn extend_from_dense_array(out: &mut ThinVec<JsValue>, element: &JsObject) -> bool {
+     if !element.is_array() {
+@@ -3635,29 +3991,37 @@ impl Array {
+             JsNativeError::typ().with_message("Array.prototype.forEach: invalid callback function")
+         })?;
+         let this_arg = args.get_or_undefined(1);
+-        let dense_array = o.is_array();
+-        let mut call_args = [
+-            JsValue::undefined(),
+-            JsValue::undefined(),
+-            JsValue::new(o.clone()),
+-        ];
+         let simple = len != 0 && callback_plan_ready(&callback, context);
+
+         // 4. Let k be 0.
+         // 5. Repeat, while k < len,
+-        for k in 0..len {
+-            // a. Let Pk be ! ToString(𝔽(k)).
+-            // b. Let kPresent be ? HasProperty(O, Pk).
+-            // c. If kPresent is true, then
+-            // c.i. Let kValue be ? Get(O, Pk).
+-            if let Some(k_value) = try_get_elem(&o, dense_array, k, context)? {
++        if o.is_array()
++            && let Ok(len_usize) = usize::try_from(len)
++        {
++            let mut call_args = [
++                JsValue::undefined(),
++                JsValue::undefined(),
++                JsValue::new(o.clone()),
++            ];
++            let mut k = 0;
++            while k < len_usize {
++                // Dense storage answers HasProperty and Get while it stays dense; read one
++                // element per borrow because the callback can mutate the array.
++                let Some(k_value) = dense_array_elem(&o, k) else {
++                    return for_each_finish_after_dense_break(
++                        &o, len_usize, k, &callback, this_arg, context,
++                    );
++                };
+                 // ii. Perform ? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »).
+                 call_args[0] = k_value;
+                 call_args[1] = JsValue::new(k);
+                 call_array_callback(&callback, this_arg, &call_args, context, simple)?;
++                // d. Set k to k + 1.
++                k += 1;
+             }
+-            // d. Set k to k + 1.
++            return Ok(JsValue::undefined());
+         }
++        for_each_generic(&o, len, &callback, this_arg, context)?;
+         // 6. Return undefined.
+         Ok(JsValue::undefined())
+     }
+@@ -4347,23 +4711,26 @@ impl Array {
+         })?;
+
+         let this_arg = args.get_or_undefined(1);
+-        let dense_array = o.is_array();
+-        let mut call_args = [
+-            JsValue::undefined(),
+-            JsValue::undefined(),
+-            JsValue::new(o.clone()),
+-        ];
+         let simple = len != 0 && callback_plan_ready(&callback, context);
+
+         // 4. Let k be 0.
+         // 5. Repeat, while k < len,
+-        for k in 0..len {
+-            // a. Let Pk be ! ToString(𝔽(k)).
+-            // b. Let kPresent be ? HasProperty(O, Pk).
+-            // c. If kPresent is true, then
+-            // c.i. Let kValue be ? Get(O, Pk).
+-            if let Some(k_value) = try_get_elem(&o, dense_array, k, context)? {
+-                // ii. Let testResult be ! ToBoolean(? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »)).
++        if o.is_array()
++            && let Ok(len_usize) = usize::try_from(len)
++        {
++            let mut call_args = [
++                JsValue::undefined(),
++                JsValue::undefined(),
++                JsValue::new(o.clone()),
++            ];
++            let mut k = 0;
++            while k < len_usize {
++                let Some(k_value) = dense_array_elem(&o, k) else {
++                    return every_finish_after_dense_break(
++                        &o, len_usize, k, &callback, this_arg, context,
++                    );
++                };
++                // ii. Let testResult be ToBoolean(Call(callbackfn, thisArg, « kValue, k, O »)).
+                 call_args[0] = k_value;
+                 call_args[1] = JsValue::new(k);
+                 let test_result =
+@@ -4373,11 +4740,13 @@ impl Array {
+                 if !test_result {
+                     return Ok(JsValue::new(false));
+                 }
++                // d. Set k to k + 1.
++                k += 1;
+             }
+-            // d. Set k to k + 1.
++            // 6. Return true.
++            return Ok(JsValue::new(true));
+         }
+-        // 6. Return true.
+-        Ok(JsValue::new(true))
++        every_generic(&o, len, &callback, this_arg, context)
+     }
+
+     /// `Array.prototype.map( callback, [ thisArg ] )`
+@@ -5754,16 +6123,21 @@ impl Array {
+             JsValue::new(o.clone()),
+         ];
+         let simple = length_usize != 0 && callback_plan_ready(callback, context);
+-        for idx in 0..length_usize {
++        let mut idx = 0;
++        while idx < length_usize {
+             // b. Let kPresent be ? HasProperty(O, Pk).
+             // c. If kPresent is true, then
+             // c.i. Let kValue be ? Get(O, Pk).
+-            let element = match dense_array_elem(o, idx) {
+-                Some(element) => element,
+-                None => match try_get_array_elem_slow(o, idx as u64, context)? {
+-                    Some(element) => element,
+-                    None => continue,
+-                },
++            let Some(element) = dense_array_elem(o, idx) else {
++                return filter_finish_after_dense_break(
++                    o,
++                    length_usize,
++                    idx,
++                    kept,
++                    callback,
++                    this_arg,
++                    context,
++                );
+             };
+             call_args[0] = element;
+             call_args[1] = JsValue::new(idx);
+@@ -5776,6 +6150,7 @@ impl Array {
+             if selected {
+                 kept.push(std::mem::take(&mut call_args[0]));
+             }
++            idx += 1;
+         }
+         Ok(Self::create_array_from_thinvec(kept, context).into())
+     }
+@@ -5809,23 +6184,26 @@ impl Array {
+             JsNativeError::typ().with_message("Array.prototype.some: callback is not callable")
+         })?;
+         let this_arg = args.get_or_undefined(1);
+-        let dense_array = o.is_array();
+-        let mut call_args = [
+-            JsValue::undefined(),
+-            JsValue::undefined(),
+-            JsValue::new(o.clone()),
+-        ];
+         let simple = len != 0 && callback_plan_ready(&callback, context);
+
+         // 4. Let k be 0.
+         // 5. Repeat, while k < len,
+-        for k in 0..len {
+-            // a. Let Pk be ! ToString(𝔽(k)).
+-            // b. Let kPresent be ? HasProperty(O, Pk).
+-            // c. If kPresent is true, then
+-            // c.i. Let kValue be ? Get(O, Pk).
+-            if let Some(k_value) = try_get_elem(&o, dense_array, k, context)? {
+-                // ii. Let testResult be ! ToBoolean(? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »)).
++        if o.is_array()
++            && let Ok(len_usize) = usize::try_from(len)
++        {
++            let mut call_args = [
++                JsValue::undefined(),
++                JsValue::undefined(),
++                JsValue::new(o.clone()),
++            ];
++            let mut k = 0;
++            while k < len_usize {
++                let Some(k_value) = dense_array_elem(&o, k) else {
++                    return some_finish_after_dense_break(
++                        &o, len_usize, k, &callback, this_arg, context,
++                    );
++                };
++                // ii. Let testResult be ToBoolean(Call(callbackfn, thisArg, « kValue, k, O »)).
+                 call_args[0] = k_value;
+                 call_args[1] = JsValue::new(k);
+                 let test_result =
+@@ -5835,11 +6213,13 @@ impl Array {
+                 if test_result {
+                     return Ok(JsValue::new(true));
+                 }
++                // d. Set k to k + 1.
++                k += 1;
+             }
+-            // d. Set k to k + 1.
++            // 6. Return false.
++            return Ok(JsValue::new(false));
+         }
+-        // 6. Return false.
+-        Ok(JsValue::new(false))
++        some_generic(&o, len, &callback, this_arg, context)
+     }
+
+     /// [`SortIndexedProperties ( obj, len, SortCompare, holes )`][spec]
+@@ -6071,68 +6451,52 @@ impl Array {
+                 .into());
+         }
+
++        let initial = args.get(1);
+         // 5. Let k be 0.
+-        let mut k = 0;
+-        let dense_array = o.is_array();
+-        let undefined = JsValue::undefined();
+-        let mut call_args = [
+-            JsValue::undefined(),
+-            JsValue::undefined(),
+-            JsValue::undefined(),
+-            JsValue::new(o.clone()),
+-        ];
+-
+-        // 7. If initialValue is present, then
+-        if let Some(initial_value) = args.get(1) {
+-            // a. Set accumulator to initialValue.
+-            call_args[0] = initial_value.clone();
+-        // 8. Else,
+-        } else {
+-            // a. Let kPresent be false.
+-            let mut k_present = false;
+-            // b. Repeat, while kPresent is false and k < len,
+-            while !k_present && k < len {
+-                // i. Let Pk be ! ToString(𝔽(k)).
+-                // ii. Set kPresent to ? HasProperty(O, Pk).
+-                // iii. If kPresent is true, then
+-                // iii.1. Set accumulator to ? Get(O, Pk).
+-                if let Some(v) = try_get_elem(&o, dense_array, k, context)? {
+-                    call_args[0] = v;
+-                    k_present = true;
+-                } else {
+-                    k_present = false;
+-                }
+-                // iv. Set k to k + 1.
+-                k += 1;
+-            }
+-            // c. If kPresent is false, throw a TypeError exception.
+-            if !k_present {
+-                return Err(JsNativeError::typ().with_message(
+-                    "Array.prototype.reduce: called on an empty array and with no initial value",
+-                ).into());
+-            }
+-        }
+-
+         // 9. Repeat, while k < len,
+-        let simple = len != 0 && callback_plan_ready(&callback, context);
+-        while k < len {
+-            // a. Let Pk be ! ToString(𝔽(k)).
+-            // b. Let kPresent be ? HasProperty(O, Pk).
+-            // c. If kPresent is true, then
+-            // c.i. Let kValue be ? Get(O, Pk).
+-            if let Some(k_value) = try_get_elem(&o, dense_array, k, context)? {
+-                // ii. Set accumulator to ? Call(callbackfn, undefined, « accumulator, kValue, 𝔽(k), O »).
++        if o.is_array()
++            && let Ok(len_usize) = usize::try_from(len)
++        {
++            let mut call_args = [
++                initial.cloned().unwrap_or_default(),
++                JsValue::undefined(),
++                JsValue::undefined(),
++                JsValue::new(o.clone()),
++            ];
++            let mut k = 0;
++            // 8. Else, scan for the first present element as the accumulator.
++            if initial.is_none() {
++                let Some(first) = dense_array_elem(&o, 0) else {
++                    return reduce_generic(&o, len, &callback, None, context);
++                };
++                call_args[0] = first;
++                k = 1;
++            }
++            let simple = len != 0 && callback_plan_ready(&callback, context);
++            let undefined = JsValue::undefined();
++            while k < len_usize {
++                let Some(k_value) = dense_array_elem(&o, k) else {
++                    return reduce_finish_after_dense_break(
++                        &o,
++                        len_usize,
++                        k,
++                        std::mem::take(&mut call_args[0]),
++                        &callback,
++                        context,
++                    );
++                };
++                // ii. accumulator = Call(callbackfn, undefined, «acc, kValue, k, O»).
+                 call_args[1] = k_value;
+                 call_args[2] = JsValue::new(k);
+                 call_args[0] =
+                     call_array_callback(&callback, &undefined, &call_args, context, simple)?;
++                k += 1;
+             }
+-            // d. Set k to k + 1.
+-            k += 1;
++            // 10. Return accumulator.
++            return Ok(std::mem::take(&mut call_args[0]));
+         }
+
+-        // 10. Return accumulator.
+-        Ok(std::mem::take(&mut call_args[0]))
++        reduce_generic(&o, len, &callback, initial.cloned(), context)
+     }
+
+     /// `Array.prototype.reduceRight( callbackFn [ , initialValue ] )`
+@@ -6170,64 +6534,55 @@ impl Array {
+             ).into());
+         }
+
++        let initial = args.get(1);
+         // 5. Let k be len - 1.
+-        let mut k = len as i64 - 1;
+-        let dense_array = o.is_array();
+-        let mut call_args = [
+-            JsValue::undefined(),
+-            JsValue::undefined(),
+-            JsValue::undefined(),
+-            JsValue::new(o.clone()),
+-        ];
+-        // 7. If initialValue is present, then
+-        if let Some(initial_value) = args.get(1) {
+-            // a. Set accumulator to initialValue.
+-            call_args[0] = initial_value.clone();
+-        // 8. Else,
+-        } else {
+-            // a. Let kPresent be false.
+-            let mut k_present = false;
+-            // b. Repeat, while kPresent is false and k ≥ 0,
+-            while !k_present && k >= 0 {
+-                // i. Let Pk be ! ToString(𝔽(k)).
+-                // ii. Set kPresent to ? HasProperty(O, Pk).
+-                // iii. If kPresent is true, then
+-                // iii.1. Set accumulator to ? Get(O, Pk).
+-                if let Some(v) = try_get_elem(&o, dense_array, k as u64, context)? {
+-                    k_present = true;
+-                    call_args[0] = v;
+-                } else {
+-                    k_present = false;
+-                }
+-                // iv. Set k to k - 1.
+-                k -= 1;
+-            }
+-            // c. If kPresent is false, throw a TypeError exception.
+-            if !k_present {
+-                return Err(JsNativeError::typ().with_message(
+-                    "Array.prototype.reduceRight: called on an empty array and with no initial value",
+-                ).into());
++        // 9. Repeat, while k >= 0,
++        if o.is_array()
++            && let Ok(len_usize) = usize::try_from(len)
++        {
++            let mut call_args = [
++                initial.cloned().unwrap_or_default(),
++                JsValue::undefined(),
++                JsValue::undefined(),
++                JsValue::new(o.clone()),
++            ];
++            let mut remaining = len_usize;
++            // 8. Else, scan backwards for the first present element as the accumulator.
++            if initial.is_none() {
++                let Some(last) = len_usize
++                    .checked_sub(1)
++                    .and_then(|last| dense_array_elem(&o, last))
++                else {
++                    return reduce_right_generic(&o, len, &callback, None, context);
++                };
++                call_args[0] = last;
++                remaining = len_usize - 1;
+             }
+-        }
+-
+-        // 9. Repeat, while k ≥ 0,
+-        while k >= 0 {
+-            // a. Let Pk be ! ToString(𝔽(k)).
+-            // b. Let kPresent be ? HasProperty(O, Pk).
+-            // c. If kPresent is true, then
+-            // c.i. Let kValue be ? Get(O, Pk).
+-            if let Some(k_value) = try_get_elem(&o, dense_array, k as u64, context)? {
+-                // ii. Set accumulator to ? Call(callbackfn, undefined, « accumulator, kValue, 𝔽(k), O »).
++            let simple = len != 0 && callback_plan_ready(&callback, context);
++            let undefined = JsValue::undefined();
++            while remaining > 0 {
++                let k = remaining - 1;
++                let Some(k_value) = dense_array_elem(&o, k) else {
++                    return reduce_right_finish_after_dense_break(
++                        &o,
++                        remaining,
++                        std::mem::take(&mut call_args[0]),
++                        &callback,
++                        context,
++                    );
++                };
++                // ii. accumulator = Call(callbackfn, undefined, «acc, kValue, k, O»).
+                 call_args[1] = k_value;
+                 call_args[2] = JsValue::new(k);
+-                call_args[0] = callback.call(&JsValue::undefined(), &call_args, context)?;
++                call_args[0] =
++                    call_array_callback(&callback, &undefined, &call_args, context, simple)?;
++                remaining = k;
+             }
+-            // d. Set k to k - 1.
+-            k -= 1;
++            // 10. Return accumulator.
++            return Ok(std::mem::take(&mut call_args[0]));
+         }
+
+-        // 10. Return accumulator.
+-        Ok(std::mem::take(&mut call_args[0]))
++        reduce_right_generic(&o, len, &callback, initial.cloned(), context)
+     }
+
+     /// `Array.prototype.copyWithin ( target, start [ , end ] )`
+@@ -6715,14 +7070,146 @@ pub(crate) fn find_via_predicate(
+     let predicate = predicate
+         .as_callable()
+         .ok_or_else(|| predicate_not_callable(caller_name))?;
++    if o.is_array()
++        && let Ok(len_usize) = usize::try_from(len)
++    {
++        return find_via_predicate_dense(o, len_usize, direction, &predicate, this_arg, context);
++    }
++    find_via_predicate_generic(o, len, direction, &predicate, this_arg, context)
++}
++
++/// Kitesurf: dense `FindViaPredicate` loops with per-step mutation checks.
++#[inline(never)]
++fn find_via_predicate_dense(
++    o: &JsObject,
++    len: usize,
++    direction: Direction,
++    predicate: &JsObject,
++    this_arg: &JsValue,
++    context: &mut Context,
++) -> JsResult<(JsValue, JsValue)> {
++    let simple = len != 0 && callback_plan_ready(predicate, context);
++    let mut call_args = [
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::new(o.clone()),
++    ];
++    match direction {
++        Direction::Ascending => {
++            for k in 0..len {
++                let Some(k_value) = dense_array_elem(o, k) else {
++                    return find_finish_after_dense_break_asc(
++                        o, len, k, predicate, this_arg, context,
++                    );
++                };
++                call_args[0] = k_value;
++                call_args[1] = JsValue::new(k);
++                let test_result =
++                    call_array_callback(predicate, this_arg, &call_args, context, simple)?
++                        .to_boolean();
++                if test_result {
++                    let [value, _, _] = call_args;
++                    return Ok((JsValue::new(k), value));
++                }
++            }
++        }
++        Direction::Descending => {
++            let mut remaining = len;
++            while remaining > 0 {
++                let k = remaining - 1;
++                let Some(k_value) = dense_array_elem(o, k) else {
++                    return find_finish_after_dense_break_desc(
++                        o, remaining, predicate, this_arg, context,
++                    );
++                };
++                call_args[0] = k_value;
++                call_args[1] = JsValue::new(k);
++                let test_result =
++                    call_array_callback(predicate, this_arg, &call_args, context, simple)?
++                        .to_boolean();
++                if test_result {
++                    let [value, _, _] = call_args;
++                    return Ok((JsValue::new(k), value));
++                }
++                remaining = k;
++            }
++        }
++    }
++    // 5. Return the Record { [[Index]]: -1𝔽, [[Value]]: undefined }
++    Ok((JsValue::new(-1), JsValue::undefined()))
++}
+
++/// Kitesurf: ascending cold continuation of `FindViaPredicate` after a dense read fails.
++#[cold]
++#[inline(never)]
++fn find_finish_after_dense_break_asc(
++    o: &JsObject,
++    len: usize,
++    start: usize,
++    predicate: &JsObject,
++    this_arg: &JsValue,
++    context: &mut Context,
++) -> JsResult<(JsValue, JsValue)> {
++    let mut call_args = [
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::new(o.clone()),
++    ];
++    for k in start..len {
++        call_args[0] = o.get(k, context)?;
++        call_args[1] = JsValue::new(k);
++        if predicate.call(this_arg, &call_args, context)?.to_boolean() {
++            let [value, _, _] = call_args;
++            return Ok((JsValue::new(k), value));
++        }
++    }
++    Ok((JsValue::new(-1), JsValue::undefined()))
++}
++
++/// Kitesurf: descending cold continuation of `FindViaPredicate` after a dense read fails.
++#[cold]
++#[inline(never)]
++fn find_finish_after_dense_break_desc(
++    o: &JsObject,
++    remaining: usize,
++    predicate: &JsObject,
++    this_arg: &JsValue,
++    context: &mut Context,
++) -> JsResult<(JsValue, JsValue)> {
++    let mut call_args = [
++        JsValue::undefined(),
++        JsValue::undefined(),
++        JsValue::new(o.clone()),
++    ];
++    for k in (0..remaining).rev() {
++        call_args[0] = o.get(k, context)?;
++        call_args[1] = JsValue::new(k);
++        if predicate.call(this_arg, &call_args, context)?.to_boolean() {
++            let [value, _, _] = call_args;
++            return Ok((JsValue::new(k), value));
++        }
++    }
++    Ok((JsValue::new(-1), JsValue::undefined()))
++}
++
++/// Kitesurf: generic `FindViaPredicate` for non-arrays and lengths past `usize`.
++#[cold]
++#[inline(never)]
++fn find_via_predicate_generic(
++    o: &JsObject,
++    len: u64,
++    direction: Direction,
++    predicate: &JsObject,
++    this_arg: &JsValue,
++    context: &mut Context,
++) -> JsResult<(JsValue, JsValue)> {
+     let dense_array = o.is_array();
+     let mut call_args = [
+         JsValue::undefined(),
+         JsValue::undefined(),
+         JsValue::new(o.clone()),
+     ];
+-    let simple = len != 0 && callback_plan_ready(&predicate, context);
++    let simple = len != 0 && callback_plan_ready(predicate, context);
+
+     // 4. For each integer k of the indices interval, do
+     for step in 0..len {
+@@ -6751,7 +7238,7 @@ pub(crate) fn find_via_predicate(
+         call_args[0] = k_value;
+         call_args[1] = JsValue::new(k);
+         let test_result =
+-            call_array_callback(&predicate, this_arg, &call_args, context, simple)?.to_boolean();
++            call_array_callback(predicate, this_arg, &call_args, context, simple)?.to_boolean();
+
+         if test_result {
+             // e. If ToBoolean(testResult) is true, return the Record { [[Index]]: 𝔽(k), [[Value]]: kValue }.
+diff --git a/src/builtins/array/tests.rs b/src/builtins/array/tests.rs
+index 7fe96ad..f191b1d 100644
+--- a/src/builtins/array/tests.rs
++++ b/src/builtins/array/tests.rs
+@@ -2731,3 +2731,457 @@ fn join_conversion_and_mutation_negative_controls() {
+         TestAction::assert_eq("selfJoined", js_str!("")),
+     ]);
+ }
++
++/// Kitesurf: dense HOF loops observe callback mutations, getters and holes correctly.
++#[test]
++fn dense_hof_mutation_and_hole_controls() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            var mapPopped = [1, 2, 3, 4];
++            var mapPoppedResult = mapPopped.map(function (x, i, arr) {
++                if (i === 1) arr.pop();
++                return x * 2;
++            });
++            var mapDeleted = [1, 2, 3, 4];
++            var mapDeletedResult = mapDeleted.map(function (x, i, arr) {
++                if (i === 0) delete arr[1];
++                return x;
++            });
++            var mapGetterCalls = 0;
++            var mapGetterTarget = [1, 2, 3];
++            var mapGetterResult = mapGetterTarget.map(function (x, i, arr) {
++                if (i === 0) {
++                    Object.defineProperty(arr, '1', {
++                        get: function () { mapGetterCalls++; return 42; },
++                        configurable: true,
++                    });
++                }
++                return x;
++            });
++            var filterMut = [1, 2, 3, 4, 5];
++            var filterMutResult = filterMut.filter(function (x, i, arr) {
++                if (i === 0) arr[3] = 40;
++                if (i === 1) delete arr[2];
++                return x % 2 === 0 || x === 40;
++            });
++            var filterGetterCalls = 0;
++            var filterGetterTarget = [1, 2, 3];
++            var filterGetterResult = filterGetterTarget.filter(function (x, i, arr) {
++                if (i === 0) {
++                    Object.defineProperty(arr, '1', {
++                        get: function () { filterGetterCalls++; return 42; },
++                        configurable: true,
++                    });
++                }
++                return x % 2 === 0;
++            });
++            var forEachMut = [1, 2, 3];
++            var forEachSeen = [];
++            forEachMut.forEach(function (x, i, arr) {
++                forEachSeen.push(x);
++                if (i === 0) arr.pop();
++            });
++        "#}),
++        TestAction::assert_eq("mapPoppedResult.length", 4),
++        TestAction::assert_eq("mapPoppedResult.join(',')", js_str!("2,4,6,")),
++        TestAction::assert("!(3 in mapPoppedResult)"),
++        TestAction::assert_eq("mapDeletedResult.join(',')", js_str!("1,,3,4")),
++        TestAction::assert("!(1 in mapDeletedResult)"),
++        TestAction::assert_eq("mapGetterResult.join(',')", js_str!("1,42,3")),
++        TestAction::assert_eq("mapGetterCalls", 1),
++        TestAction::assert_eq("filterMutResult.join(',')", js_str!("2,40")),
++        TestAction::assert_eq("filterGetterResult.join(',')", js_str!("42")),
++        TestAction::assert_eq("filterGetterCalls", 1),
++        TestAction::assert_eq("forEachSeen.join(',')", js_str!("1,2")),
++    ]);
++}
++
++/// Kitesurf: dense some/every/reduce/reduceRight/find loops match mutation semantics.
++#[test]
++fn dense_hof_reducer_and_predicate_controls() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            var someMut = [1, 2, 3];
++            var someSeen = [];
++            var someResult = someMut.some(function (x, i, arr) {
++                someSeen.push(i);
++                if (i === 0) delete arr[1];
++                return x === 3;
++            });
++            var everyMut = [1, 2, 3];
++            var everySeen = [];
++            var everyResult = everyMut.every(function (x, i, arr) {
++                everySeen.push(i);
++                if (i === 1) arr.length = 2;
++                return x > 0;
++            });
++            var reduceMut = [1, 2, 3];
++            var reduceMutResult = reduceMut.reduce(function (acc, x, i, arr) {
++                if (i === 1) arr.pop();
++                return acc + x;
++            }, 0);
++            var reduceNoInitMut = [1, 2, 3];
++            var reduceNoInitResult = reduceNoInitMut.reduce(function (acc, x, i, arr) {
++                if (i === 1) delete arr[2];
++                return acc + x;
++            });
++            var reduceGetterCalls = 0;
++            var reduceGetterTarget = [1, 2];
++            var reduceGetterResult = reduceGetterTarget.reduce(function (acc, x, i, arr) {
++                if (i === 0) {
++                    Object.defineProperty(arr, '1', {
++                        get: function () { reduceGetterCalls++; return 5; },
++                        configurable: true,
++                    });
++                }
++                return acc + x;
++            }, 0);
++            var reduceRightMut = [1, 2, 3];
++            var reduceRightSeen = [];
++            var reduceRightMutResult = reduceRightMut.reduceRight(function (acc, x, i, arr) {
++                reduceRightSeen.push(i);
++                if (i === 2) delete arr[1];
++                return acc + x;
++            }, 0);
++            var reduceRightNoInit = [1, 2, 3];
++            var reduceRightNoInitResult = reduceRightNoInit.reduceRight(function (acc, x) {
++                return acc * 10 + x;
++            });
++            var findMut = [1, 2, 3];
++            var findSeen = [];
++            var findResult = findMut.find(function (x, i, arr) {
++                findSeen.push(i);
++                if (i === 0) delete arr[1];
++                return x === undefined;
++            });
++            var findIndexMut = [1, 2, 3];
++            var findIndexResult = findIndexMut.findIndex(function (x, i, arr) {
++                if (i === 0) delete arr[1];
++                return x === undefined;
++            });
++            var findLastMut = [1, 2, 3];
++            var findLastSeen = [];
++            var findLastResult = findLastMut.findLast(function (x, i, arr) {
++                findLastSeen.push(i);
++                if (i === 2) delete arr[1];
++                return x === undefined;
++            });
++            var findLastIndexMut = [1, 2, 3];
++            var findLastIndexResult = findLastIndexMut.findLastIndex(function (x, i, arr) {
++                if (i === 2) delete arr[1];
++                return x === undefined;
++            });
++        "#}),
++        TestAction::assert_eq("someResult", true),
++        TestAction::assert_eq("someSeen.join(',')", js_str!("0,2")),
++        TestAction::assert_eq("everyResult", true),
++        TestAction::assert_eq("everySeen.join(',')", js_str!("0,1")),
++        TestAction::assert_eq("reduceMutResult", 3),
++        TestAction::assert_eq("reduceNoInitResult", 3),
++        TestAction::assert_eq("reduceGetterResult", 6),
++        TestAction::assert_eq("reduceGetterCalls", 1),
++        TestAction::assert_eq("reduceRightMutResult", 4),
++        TestAction::assert_eq("reduceRightSeen.join(',')", js_str!("2,0")),
++        TestAction::assert_eq("reduceRightNoInitResult", 321),
++        TestAction::assert_eq("findResult", JsValue::undefined()),
++        TestAction::assert_eq("findSeen.join(',')", js_str!("0,1")),
++        TestAction::assert_eq("findIndexResult", 1),
++        TestAction::assert_eq("findLastResult", JsValue::undefined()),
++        TestAction::assert_eq("findLastSeen.join(',')", js_str!("2,1")),
++        TestAction::assert_eq("findLastIndexResult", 1),
++    ]);
++}
++
++/// Kitesurf: sparse arrays read prototype indices through HasProperty/Get in dense HOF paths.
++#[test]
++fn dense_hof_sparse_prototype_controls() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            Array.prototype[1] = 99;
++            var sparse = [1, , 3];
++            var sparseMap = sparse.map(function (x) { return x * 2; });
++            var sparseFilter = sparse.filter(function (x) { return x > 2; });
++            var sparseForEachSum = 0;
++            sparse.forEach(function (x) { sparseForEachSum += x; });
++            var sparseReduce = sparse.reduce(function (a, b) { return a + b; }, 0);
++            var sparseFind = sparse.find(function (x) { return x === 99; });
++            var sparseFindIndex = sparse.findIndex(function (x) { return x === 99; });
++            var sparseSome = sparse.some(function (x) { return x === 99; });
++            var sparseEvery = sparse.every(function (x) { return x > 0; });
++            var sparseIndexOf = sparse.indexOf(99);
++            var sparseIncludes = sparse.includes(99);
++            delete Array.prototype[1];
++
++            var holey = [1, , 3];
++            var holeyMap = holey.map(function (x) { return x; });
++            var holeyFilter = holey.filter(function (x) { return true; });
++            var holeySlice = holey.slice();
++            var holesOnly = [ , , 5];
++            var holesReduceCalls = 0;
++            var holesReduce = holesOnly.reduce(function (a, b) {
++                holesReduceCalls++;
++                return a + b;
++            });
++            var holesReduceRight = [ , , 5].reduceRight(function (a, b) {
++                return a * 10 + b;
++            });
++        "#}),
++        TestAction::assert_eq("sparseMap.join(',')", js_str!("2,198,6")),
++        TestAction::assert_eq("sparseFilter.join(',')", js_str!("99,3")),
++        TestAction::assert_eq("sparseForEachSum", 103),
++        TestAction::assert_eq("sparseReduce", 103),
++        TestAction::assert_eq("sparseFind", 99),
++        TestAction::assert_eq("sparseFindIndex", 1),
++        TestAction::assert_eq("sparseSome", true),
++        TestAction::assert_eq("sparseEvery", true),
++        TestAction::assert_eq("sparseIndexOf", 1),
++        TestAction::assert_eq("sparseIncludes", true),
++        TestAction::assert_eq("holeyMap.length", 3),
++        TestAction::assert("!(1 in holeyMap)"),
++        TestAction::assert_eq("holeyMap.join(',')", js_str!("1,,3")),
++        TestAction::assert_eq("holeyFilter.join(',')", js_str!("1,3")),
++        TestAction::assert_eq("holeySlice.length", 3),
++        TestAction::assert("!(1 in holeySlice)"),
++        TestAction::assert_eq("holeySlice.join(',')", js_str!("1,,3")),
++        TestAction::assert_eq("holesReduce", 5),
++        TestAction::assert_eq("holesReduceCalls", 0),
++        TestAction::assert_eq("holesReduceRight", 5),
++    ]);
++}
++
++/// Kitesurf: dense HOF storage kinds, species, subclasses and own constructors are honoured.
++#[test]
++fn dense_hof_storage_species_and_subclass_controls() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            var floats = [1.5, 2.5, 3.5];
++            var floatMap = floats.map(function (x) { return x + 1; });
++            var floatFilter = floats.filter(function (x) { return x > 2; });
++            var floatFindIndex = floats.findIndex(function (x) { return x > 2; });
++            var floatReduce = floats.reduce(function (a, b) { return a + b; });
++            var floatForEach = 0;
++            floats.forEach(function (x) { floatForEach += x; });
++
++            var pushMap = [1, 2, 3];
++            var pushMapResult = pushMap.map(function (x, i, arr) {
++                if (i === 0) arr.push(4);
++                return x * 2;
++            });
++            var widenForEach = [1, 2, 3];
++            var widenSeen = [];
++            widenForEach.forEach(function (x, i, arr) {
++                widenSeen.push(x);
++                if (i === 0) arr.push('x');
++            });
++
++            class SubArray extends Array {}
++            var sub = new SubArray();
++            sub.push(1, 2, 3);
++            var subMap = sub.map(function (x) { return x * 2; });
++            var subFilter = sub.filter(function (x) { return x > 1; });
++            var subSlice = sub.slice(1);
++            var subFlatMap = sub.flatMap(function (x) { return [x]; });
++            var subForEach = 0;
++            sub.forEach(function (x) { subForEach += x; });
++            var subSplice = sub.splice(1, 1);
++
++            class SpeciesPlain extends Array {
++                static get [Symbol.species]() { return Array; }
++            }
++            var sp = new SpeciesPlain();
++            sp.push(1, 2, 3);
++            var spMap = sp.map(function (x) { return x * 2; });
++            var spFilter = sp.filter(function (x) { return x > 1; });
++            var spSlice = sp.slice(1);
++
++            var ownCtor = [1, 2, 3];
++            var speciesHolder = {};
++            speciesHolder[Symbol.species] = SubArray;
++            ownCtor.constructor = speciesHolder;
++            var ownCtorMap = ownCtor.map(function (x) { return x * 2; });
++
++            var originalSpecies = Object.getOwnPropertyDescriptor(Array, Symbol.species);
++            Object.defineProperty(Array, Symbol.species, {
++                get: function () { return SubArray; },
++                configurable: true,
++            });
++            var overriddenSpeciesMap = [1, 2].map(function (x) { return x; });
++            Object.defineProperty(Array, Symbol.species, originalSpecies);
++            var restoredSpeciesMap = [1, 2].map(function (x) { return x; });
++        "#}),
++        TestAction::assert_eq("floatMap.join(',')", js_str!("2.5,3.5,4.5")),
++        TestAction::assert_eq("floatFilter.join(',')", js_str!("2.5,3.5")),
++        TestAction::assert_eq("floatFindIndex", 1),
++        TestAction::assert_eq("floatReduce", 7.5),
++        TestAction::assert_eq("floatForEach", 7.5),
++        TestAction::assert_eq("pushMapResult.join(',')", js_str!("2,4,6")),
++        TestAction::assert_eq("pushMap.join(',')", js_str!("1,2,3,4")),
++        TestAction::assert_eq("widenSeen.join(',')", js_str!("1,2,3")),
++        TestAction::assert_eq("widenForEach.join(',')", js_str!("1,2,3,x")),
++        TestAction::assert("subMap instanceof SubArray"),
++        TestAction::assert("subFilter instanceof SubArray"),
++        TestAction::assert("subSlice instanceof SubArray"),
++        TestAction::assert("subFlatMap instanceof SubArray"),
++        TestAction::assert("subSplice instanceof SubArray"),
++        TestAction::assert_eq("subMap.join(',')", js_str!("2,4,6")),
++        TestAction::assert_eq("subFilter.join(',')", js_str!("2,3")),
++        TestAction::assert_eq("subFlatMap.join(',')", js_str!("1,2,3")),
++        TestAction::assert_eq("subSplice.join(',')", js_str!("2")),
++        TestAction::assert_eq("subForEach", 6),
++        TestAction::assert("sp instanceof SpeciesPlain"),
++        TestAction::assert("!(spMap instanceof SpeciesPlain)"),
++        TestAction::assert("spMap instanceof Array"),
++        TestAction::assert("!(spFilter instanceof SpeciesPlain)"),
++        TestAction::assert("!(spSlice instanceof SpeciesPlain)"),
++        TestAction::assert_eq("spMap.join(',')", js_str!("2,4,6")),
++        TestAction::assert("ownCtorMap instanceof SubArray"),
++        TestAction::assert_eq("ownCtorMap.join(',')", js_str!("2,4,6")),
++        TestAction::assert("overriddenSpeciesMap instanceof SubArray"),
++        TestAction::assert_eq("overriddenSpeciesMap.join(',')", js_str!("1,2")),
++        TestAction::assert("!(restoredSpeciesMap instanceof SubArray)"),
++        TestAction::assert_eq("restoredSpeciesMap.join(',')", js_str!("1,2")),
++    ]);
++}
++
++/// Kitesurf: join fast path handles objects, circular arrays, symbols and separators.
++#[test]
++fn dense_join_negative_controls() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            var joinObject = [1, { toString: function () { return 'x'; } }, null, undefined];
++            var joinObjectResult = joinObject.join('|');
++            var joinMutated = [
++                { toString: function () { joinMutated[1] = 'Z'; return 'A'; } },
++                'B',
++            ];
++            var joinMutatedResult = joinMutated.join(',');
++            var joinSeparator = [1, 2];
++            var joinSeparatorResult = joinSeparator.join({
++                toString: function () { joinSeparator[1] = 9; return '+'; },
++            });
++            var circular = [];
++            circular.push(circular);
++            circular.push(circular);
++            var circularDash = circular.join('-');
++            var circularEmpty = circular.join('');
++            var circularString = circular.toString();
++            var symbolThrew = false;
++            try { [Symbol('x')].join(','); } catch (e) { symbolThrew = e instanceof TypeError; }
++        "#}),
++        TestAction::assert_eq("joinObjectResult", js_str!("1|x||")),
++        TestAction::assert_eq("joinMutatedResult", js_str!("A,Z")),
++        TestAction::assert_eq("joinSeparatorResult", js_str!("1+9")),
++        TestAction::assert_eq("circularDash", js_str!("-")),
++        TestAction::assert_eq("circularEmpty", js_string!()),
++        TestAction::assert_eq("circularString", js_str!(",")),
++        TestAction::assert("symbolThrew"),
++        TestAction::assert_eq(
++            "['é', '😀', 1, null].join('|')",
++            js_str!("é|😀|1|"),
++        ),
++        TestAction::assert_eq("[1.5, -0, NaN, Infinity, -Infinity, 2].join(',')", js_str!("1.5,0,NaN,Infinity,-Infinity,2")),
++        TestAction::assert_eq("[1, 2, 3].join()", js_str!("1,2,3")),
++        TestAction::assert_eq("['a', 'b', 'c'].join('')", js_str!("abc")),
++    ]);
++}
++
++/// Kitesurf: dense mutator and search fast paths honour frozen, non-writable and NaN cases.
++#[test]
++fn dense_mutator_and_search_negative_controls() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            function expectTypeError(fn) {
++                try { fn(); return false; } catch (e) { return e instanceof TypeError; }
++            }
++            var frozen = Object.freeze([1, 2]);
++            var frozenPop = expectTypeError(function () { frozen.pop(); });
++            var frozenShift = expectTypeError(function () { frozen.shift(); });
++
++            var lockedPop = [1, 2];
++            Object.defineProperty(lockedPop, 'length', { writable: false });
++            var lockedPopThrew = expectTypeError(function () { lockedPop.pop(); });
++
++            var lockedShift = [1, 2];
++            Object.defineProperty(lockedShift, 'length', { writable: false });
++            var lockedShiftThrew = expectTypeError(function () { lockedShift.shift(); });
++
++            var sealedPop = Object.seal([1, 2]);
++            var sealedPopThrew = expectTypeError(function () { sealedPop.pop(); });
++            var sealedShift = Object.seal([1, 2]);
++            var sealedShiftThrew = expectTypeError(function () { sealedShift.shift(); });
++
++            var densePop = [1, 2, 3];
++            var densePopResult = densePop.pop();
++            var denseShift = ['a', 'b', 'c'];
++            var denseShiftResult = denseShift.shift();
++            var densePush = [1, 2];
++            var densePushResult = densePush.push(3, 4);
++            var denseSlice = [1, 2, 3, 4].slice(1, 3);
++            var denseConcat = [1, 2].concat([3, 4], 5);
++            var denseSplice = [1, 2, 3, 4];
++            var denseSpliceDeleted = denseSplice.splice(1, 2, 9);
++
++            Array.prototype[2] = 'proto';
++            var popProto = [1, 2];
++            var popProtoResult = popProto.pop();
++            var shiftProto = [1, 2];
++            var shiftProtoResult = shiftProto.shift();
++            var popProtoTail = popProto[2];
++            var shiftProtoTail = shiftProto[2];
++            delete Array.prototype[2];
++
++            var nanIndexOf = [NaN].indexOf(NaN);
++            var nanIncludes = [NaN].includes(NaN);
++            var negZeroIndexOf = [-0].indexOf(0);
++            var zeroNegIndexOf = [0].indexOf(-0);
++            var zeroNegIncludes = [0].includes(-0);
++            var negZeroIncludes = [-0].includes(0);
++            var holeIncludes = [,].includes(undefined);
++            var holeIndexOf = [,].indexOf(undefined);
++            var fromIndexIncludes = [1, 2, 3].includes(2, -2);
++            var fromIndexMissing = [1, 2, 3].includes(2, 2);
++        "#}),
++        TestAction::assert("frozenPop && frozenShift"),
++        TestAction::assert("lockedPopThrew"),
++        TestAction::assert_eq("lockedPop.length", 2),
++        TestAction::assert("!(1 in lockedPop)"),
++        TestAction::assert_eq("lockedPop.join(',')", js_str!("1,")),
++        TestAction::assert("lockedShiftThrew"),
++        TestAction::assert_eq("lockedShift.length", 2),
++        TestAction::assert("!(1 in lockedShift)"),
++        TestAction::assert_eq("lockedShift.join(',')", js_str!("2,")),
++        TestAction::assert("sealedPopThrew && sealedShiftThrew"),
++        TestAction::assert_eq("densePopResult", 3),
++        TestAction::assert_eq("densePop.join(',')", js_str!("1,2")),
++        TestAction::assert_eq("denseShiftResult", js_str!("a")),
++        TestAction::assert_eq("denseShift.join(',')", js_str!("b,c")),
++        TestAction::assert_eq("densePushResult", 4),
++        TestAction::assert_eq("densePush.join(',')", js_str!("1,2,3,4")),
++        TestAction::assert_eq("denseSlice.join(',')", js_str!("2,3")),
++        TestAction::assert_eq("denseConcat.join(',')", js_str!("1,2,3,4,5")),
++        TestAction::assert_eq("denseSpliceDeleted.join(',')", js_str!("2,3")),
++        TestAction::assert_eq("denseSplice.join(',')", js_str!("1,9,4")),
++        TestAction::assert_eq("popProtoResult", 2),
++        TestAction::assert_eq("popProto.join(',')", js_str!("1")),
++        TestAction::assert_eq("popProtoTail", js_str!("proto")),
++        TestAction::assert_eq("shiftProtoResult", 1),
++        TestAction::assert_eq("shiftProto.join(',')", js_str!("2")),
++        TestAction::assert_eq("shiftProtoTail", js_str!("proto")),
++        TestAction::assert_eq("nanIndexOf", -1),
++        TestAction::assert_eq("nanIncludes", true),
++        TestAction::assert_eq("negZeroIndexOf", 0),
++        TestAction::assert_eq("zeroNegIndexOf", 0),
++        TestAction::assert_eq("zeroNegIncludes", true),
++        TestAction::assert_eq("negZeroIncludes", true),
++        TestAction::assert_eq("holeIncludes", true),
++        TestAction::assert_eq("holeIndexOf", -1),
++        TestAction::assert_eq("fromIndexIncludes", true),
++        TestAction::assert_eq("fromIndexMissing", false),
++    ]);
++}

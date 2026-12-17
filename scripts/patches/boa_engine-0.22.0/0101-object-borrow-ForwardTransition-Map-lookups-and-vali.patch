@@ -1,0 +1,918 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 21:24:55 +0000
+Subject: [PATCH] object: borrow ForwardTransition Map lookups and validate
+ cached transitions
+
+---
+ src/object/property_map.rs                    | 142 ++++++++++++++++++
+ src/object/shape/property_table.rs            |   2 +-
+ .../shape/shared_shape/forward_transition.rs  |  86 +++++++++--
+ src/object/shape/shared_shape/mod.rs          |  16 ++
+ src/object/shape/shared_shape/tests.rs        |  93 +++++++++++-
+ src/vm/inline_cache/mod.rs                    |  98 +++++++++++-
+ src/vm/mod.rs                                 |  26 +---
+ src/vm/opcode/define/own_property.rs          | 137 +++++++++++++++++
+ src/vm/opcode/set/property.rs                 |  28 ++--
+ 9 files changed, 577 insertions(+), 51 deletions(-)
+
+diff --git a/src/object/property_map.rs b/src/object/property_map.rs
+index 474966f..df525f3 100644
+--- a/src/object/property_map.rs
++++ b/src/object/property_map.rs
+@@ -627,6 +627,16 @@ fn push_storage_value(storage: &mut ObjectStorage, value: &JsValue) {
+     storage.push(value.clone());
+ }
+
++/// Grows full property storage for a cached transition; out of line so the hit stays small.
++#[cold]
++#[inline(never)]
++fn push_grown_transition_storage(storage: &mut ObjectStorage, value: JsValue) {
++    if storage.capacity() == 0 {
++        storage.reserve_exact(2);
++    }
++    storage.push(value);
++}
++
+ /// Pushes a cloned value into dense element storage; shared by the dense and widening paths.
+ #[inline(never)]
+ fn push_dense_element(vec: &mut ThinVec<JsValue>, value: &JsValue) {
+@@ -1503,6 +1513,29 @@ impl PropertyMap {
+         self.insert_new_data_slow(key, value)
+     }
+
++    /// Applies a cached add-property transition from `from_addr` to `to_shape`, pushing `value`
++    /// at `slot_index` only when the map still holds the pre-transition shape and that many
++    /// storage slots. Returns the value unchanged otherwise.
++    #[inline]
++    pub(crate) fn apply_cached_transition(
++        &mut self,
++        from_addr: usize,
++        to_shape: Shape,
++        slot_index: usize,
++        value: JsValue,
++    ) -> Result<(), JsValue> {
++        if self.shape.to_addr_usize() != from_addr || self.storage.len() != slot_index {
++            return Err(value);
++        }
++        self.replace_shape(to_shape);
++        if self.storage.len() == self.storage.capacity() {
++            push_grown_transition_storage(&mut self.storage, value);
++        } else {
++            self.storage.push(value);
++        }
++        Ok(())
++    }
++
+     #[cold]
+     #[inline(never)]
+     fn insert_new_indexed_data(&mut self, index: u32, value: &JsValue) -> bool {
+@@ -2194,6 +2227,115 @@ mod tests {
+         assert_eq!(second.storage.len(), 1);
+     }
+
++    #[test]
++    fn cached_add_transition_updates_shape_and_storage_together() {
++        let root = RootShape::default();
++        let key = PropertyKey::from(js_string!("a"));
++        let data_attrs = SlotAttributes::WRITABLE
++            | SlotAttributes::ENUMERABLE
++            | SlotAttributes::CONFIGURABLE;
++
++        let mut first = PropertyMap::from_prototype_with_shared_shape(&root, None);
++        let from_addr = first.shape.to_addr_usize();
++        assert!(first.insert_new_data(&key, &JsValue::from(1)));
++        let to_shape = first.shape.clone();
++        let slot = to_shape.lookup(&key).expect("the property exists").index as usize;
++        assert_eq!(slot, 0);
++
++        let mut second = PropertyMap::from_prototype_with_shared_shape(&root, None);
++        assert!(
++            second
++                .apply_cached_transition(from_addr, to_shape.clone(), slot, JsValue::from(2))
++                .is_ok()
++        );
++        assert_eq!(second.shape.to_addr_usize(), to_shape.to_addr_usize());
++        assert_eq!(second.storage, vec![JsValue::from(2)]);
++        assert_eq!(
++            second.get(&key).expect("the property is there").value(),
++            Some(&JsValue::from(2))
++        );
++
++        // Wrong pre-shape or storage length leaves the map unchanged and returns the value.
++        let mut wrong = PropertyMap::from_prototype_with_shared_shape(&root, None);
++        let wrong_addr = wrong.shape.to_addr_usize();
++        assert_eq!(
++            wrong.apply_cached_transition(from_addr + 1, to_shape.clone(), slot, JsValue::from(3)),
++            Err(JsValue::from(3))
++        );
++        assert_eq!(wrong.storage.len(), 0);
++        assert_eq!(wrong.shape.to_addr_usize(), wrong_addr);
++        assert_eq!(
++            wrong.apply_cached_transition(from_addr, to_shape.clone(), slot + 1, JsValue::from(4)),
++            Err(JsValue::from(4))
++        );
++        assert_eq!(wrong.storage.len(), 0);
++        assert_eq!(wrong.shape.to_addr_usize(), wrong_addr);
++
++        // An object already on the post-transition shape is not pushed a second time.
++        assert_eq!(
++            second.apply_cached_transition(from_addr, to_shape, slot, JsValue::from(5)),
++            Err(JsValue::from(5))
++        );
++        assert_eq!(second.storage, vec![JsValue::from(2)]);
++
++        // The cached transition reports the slot index written into shape slots.
++        let rebuilt = second.shape.insert_property_transition(TransitionKey {
++            property_key: PropertyKey::from(js_string!("b")),
++            attributes: data_attrs,
++        });
++        assert_eq!(
++            rebuilt.lookup(&PropertyKey::from(js_string!("b"))).unwrap().index,
++            1
++        );
++    }
++
++    #[test]
++    fn cached_add_transition_uses_storage_slot_after_accessor() {
++        use crate::object::shape::SharedShape;
++
++        let root = SharedShape::root();
++        let accessor_attrs =
++            SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::CONFIGURABLE;
++        let data_attrs = SlotAttributes::WRITABLE
++            | SlotAttributes::ENUMERABLE
++            | SlotAttributes::CONFIGURABLE;
++        let accessor = PropertyKey::from(js_string!("acc"));
++        let data = PropertyKey::from(js_string!("data"));
++        let with_accessor = root.insert_property_transition(TransitionKey {
++            property_key: accessor,
++            attributes: accessor_attrs,
++        });
++        let from_addr = with_accessor.to_addr_usize();
++        let with_data = with_accessor.insert_property_transition(TransitionKey {
++            property_key: data.clone(),
++            attributes: data_attrs,
++        });
++        let slot = with_data.lookup(&data).expect("the data property exists").index as usize;
++        assert_eq!(slot, 2, "an accessor occupies two storage slots");
++        assert_eq!(with_data.last_property_slot_index(), Some(2));
++
++        let mut map = PropertyMap::with_storage(
++            with_accessor.into(),
++            IndexedProperties::default(),
++            vec![JsValue::undefined(), JsValue::undefined()],
++        );
++        // The property count is 1, so only the true slot index (2) is accepted.
++        assert_eq!(
++            map.apply_cached_transition(from_addr, with_data.clone().into(), 1, JsValue::from(7)),
++            Err(JsValue::from(7))
++        );
++        assert_eq!(map.storage.len(), 2);
++        assert!(
++            map.apply_cached_transition(from_addr, with_data.into(), slot, JsValue::from(7))
++                .is_ok()
++        );
++        assert_eq!(map.storage.len(), 3);
++        assert_eq!(
++            map.get(&data).expect("the property is there").value(),
++            Some(&JsValue::from(7))
++        );
++    }
++
+     #[test]
+     fn get_value_ref_borrows_data_property_values_only() {
+         let mut map = PropertyMap::from_prototype_unique_shape(None);
+diff --git a/src/object/shape/property_table.rs b/src/object/shape/property_table.rs
+index 595e97c..2f270b2 100644
+--- a/src/object/shape/property_table.rs
++++ b/src/object/shape/property_table.rs
+@@ -161,7 +161,7 @@ fn hash_symbol_property_key(key: &PropertyKey) -> u64 {
+
+ /// Folds the 64-bit Fx hash into a 32-bit tag.
+ #[inline(never)]
+-fn hash_property_key(key: &PropertyKey) -> u32 {
++pub(crate) fn hash_property_key(key: &PropertyKey) -> u32 {
+     let hash = match key {
+         PropertyKey::String(string) => hash_js_string(string),
+         PropertyKey::Index(index) => return fx32(0x517c_c1b7, index.get()),
+diff --git a/src/object/shape/shared_shape/forward_transition.rs b/src/object/shape/shared_shape/forward_transition.rs
+index 61f9c37..629d54c 100644
+--- a/src/object/shape/shared_shape/forward_transition.rs
++++ b/src/object/shape/shared_shape/forward_transition.rs
+@@ -1,23 +1,82 @@
+-use std::fmt::Debug;
++use std::{
++    fmt::Debug,
++    hash::{BuildHasher, Hash, Hasher},
++};
+
+ use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc};
+-use rustc_hash::FxHashMap;
++use hashbrown::HashMap;
++use rustc_hash::FxBuildHasher;
+
+-use crate::{object::JsPrototype, property::PropertyKey};
++use crate::{
++    object::{JsPrototype, shape::property_table::hash_property_key},
++    property::PropertyKey,
++};
+
+ use super::{Inner as SharedShapeInner, SlotAttributes, TransitionKey};
+
++/// Discriminant tags for the two halves of the shared transition map hash.
++const PROPERTY_STORE_TAG: u32 = 0;
++const PROTOTYPE_STORE_TAG: u32 = 1;
++
++/// Hashes one property transition key into `state`.
++#[inline]
++fn hash_property_transition<H: Hasher>(
++    key: &PropertyKey,
++    attributes: SlotAttributes,
++    state: &mut H,
++) {
++    state.write_u32(PROPERTY_STORE_TAG);
++    state.write_u32(hash_property_key(key));
++    state.write_u8(attributes.bits());
++}
++
+ /// Key of a forward transition.
+ ///
+ /// Property and prototype transitions share one store. A separate prototype field costs every
+ /// shape in the engine four bytes even when no shape ever changes its prototype, and a shape
+ /// that did change it still wants its property transitions compared rather than hashed.
+-#[derive(Debug, Clone, PartialEq, Eq, Hash, Trace, Finalize)]
++#[derive(Debug, Clone, PartialEq, Eq, Trace, Finalize)]
+ enum StoreKey {
+     Property(TransitionKey),
+     Prototype(JsPrototype),
+ }
+
++impl Hash for StoreKey {
++    #[inline]
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        match self {
++            Self::Property(transition_key) => {
++                hash_property_transition(
++                    &transition_key.property_key,
++                    transition_key.attributes,
++                    state,
++                );
++            }
++            Self::Prototype(prototype) => {
++                state.write_u32(PROTOTYPE_STORE_TAG);
++                prototype.hash(state);
++            }
++        }
++    }
++}
++
++impl StoreKey {
++    /// The hash [`StoreKey::Property`] would compute for a borrowed key and attributes.
++    fn property_hash(key: &PropertyKey, attributes: SlotAttributes) -> u64 {
++        let mut hasher = FxBuildHasher.build_hasher();
++        hash_property_transition(key, attributes, &mut hasher);
++        hasher.finish()
++    }
++
++    /// The hash [`StoreKey::Prototype`] would compute for a borrowed prototype.
++    fn prototype_hash(prototype: &JsPrototype) -> u64 {
++        let mut hasher = FxBuildHasher.build_hasher();
++        hasher.write_u32(PROTOTYPE_STORE_TAG);
++        prototype.hash(&mut hasher);
++        hasher.finish()
++    }
++}
++
+ impl StoreKey {
+     /// Returns `true` when this key is the property transition for `key` with `attributes`.
+     #[inline]
+@@ -71,7 +130,7 @@ fn new_weak_transition(value: &Gc<SharedShapeInner>) -> WeakGc<SharedShapeInner>
+ /// grows past [`SMALL_TRANSITION_LIMIT`], so both stay bounded without one.
+ #[derive(Debug, Trace, Finalize)]
+ struct TransitionMap {
+-    map: FxHashMap<StoreKey, WeakGc<SharedShapeInner>>,
++    map: HashMap<StoreKey, WeakGc<SharedShapeInner>, FxBuildHasher>,
+
+     /// This counts the number of insertions after a prune operation.
+     insertion_count_since_prune: u8,
+@@ -80,7 +139,7 @@ struct TransitionMap {
+ impl Default for TransitionMap {
+     fn default() -> Self {
+         Self {
+-            map: FxHashMap::default(),
++            map: HashMap::default(),
+             insertion_count_since_prune: 0,
+         }
+     }
+@@ -178,10 +237,11 @@ impl PropertyTransitions {
+         key: &PropertyKey,
+         attributes: SlotAttributes,
+     ) -> Option<&'a WeakGc<SharedShapeInner>> {
+-        map.map.get(&StoreKey::Property(TransitionKey {
+-            property_key: key.clone(),
+-            attributes,
+-        }))
++        let hash = StoreKey::property_hash(key, attributes);
++        map.map
++            .raw_entry()
++            .from_hash(hash, |stored| stored.is_property(key, attributes))
++            .map(|(_, value)| value)
+     }
+
+     /// The prototype transition for `prototype`, if one was recorded.
+@@ -205,7 +265,11 @@ impl PropertyTransitions {
+         map: &'a TransitionMap,
+         prototype: &JsPrototype,
+     ) -> Option<&'a WeakGc<SharedShapeInner>> {
+-        map.map.get(&StoreKey::Prototype(prototype.clone()))
++        let hash = StoreKey::prototype_hash(prototype);
++        map.map
++            .raw_entry()
++            .from_hash(hash, |stored| stored.is_prototype(prototype))
++            .map(|(_, value)| value)
+     }
+
+     /// Stores `value` under `key`, replacing a previous transition for the same key.
+diff --git a/src/object/shape/shared_shape/mod.rs b/src/object/shape/shared_shape/mod.rs
+index 98e82f6..cb73c21 100644
+--- a/src/object/shape/shared_shape/mod.rs
++++ b/src/object/shape/shared_shape/mod.rs
+@@ -288,6 +288,22 @@ impl SharedShape {
+         (next.property_count() == self.property_count() + 1).then_some(next)
+     }
+
++    /// The storage slot index of this shape's last property, if it has one.
++    ///
++    /// Cold: only the transition armer reads it to record where an added data property
++    /// lands in storage, so a cached transition can verify the object has that many slots.
++    pub(crate) fn last_property_slot_index(&self) -> Option<u32> {
++        let count = self.property_count() as usize;
++        if count == 0 {
++            return None;
++        }
++        let table = self.property_table().inner().borrow();
++        table
++            .keys
++            .get(count - 1)
++            .map(|(_, slot)| slot.index)
++    }
++
+     /// Create a [`SharedShape`] change prototype transition, returning [`ChangeTransition`].
+     #[cold]
+     #[inline(never)]
+diff --git a/src/object/shape/shared_shape/tests.rs b/src/object/shape/shared_shape/tests.rs
+index e666537..a543071 100644
+--- a/src/object/shape/shared_shape/tests.rs
++++ b/src/object/shape/shared_shape/tests.rs
+@@ -1,4 +1,8 @@
+-use crate::{JsObject, JsSymbol, object::shape::slot::SlotAttributes, property::PropertyKey};
++use crate::{
++    JsObject, JsString, JsSymbol,
++    object::shape::slot::SlotAttributes,
++    property::PropertyKey,
++};
+
+ use super::{SharedShape, TransitionKey};
+
+@@ -133,3 +137,90 @@ fn property_and_prototype_transitions_share_one_store() {
+     );
+     assert_ne!(with_property.to_addr_usize(), with_prototype.to_addr_usize());
+ }
++
++/// The hashed map representation finds borrowed property and prototype keys after promotion.
++#[test]
++fn map_transitions_find_borrowed_keys_across_kinds() {
++    let shape = SharedShape::root();
++    let data_attrs = SlotAttributes::WRITABLE
++        | SlotAttributes::ENUMERABLE
++        | SlotAttributes::CONFIGURABLE;
++    let mut targets = Vec::new();
++    for index in 0..8 {
++        let key = PropertyKey::from(JsString::from(format!("k{index}").as_str()));
++        let next = shape.insert_property_transition(TransitionKey {
++            property_key: key.clone(),
++            attributes: data_attrs,
++        });
++        targets.push((key, next));
++    }
++    assert_eq!(shape.forward_transitions().property_transitions_count().0, 8);
++
++    for (key, next) in &targets {
++        let found = shape
++            .try_insert_data_transition(key)
++            .expect("the map lookup finds the transition");
++        assert_eq!(found.to_addr_usize(), next.to_addr_usize());
++    }
++    let missing = PropertyKey::from(JsString::from("missing"));
++    assert!(shape.try_insert_data_transition(&missing).is_none());
++
++    // A prototype transition shares the same map and is found by its borrowed lookup too.
++    let prototype = JsObject::with_null_proto();
++    let with_proto = shape.change_prototype_transition(Some(prototype.clone()));
++    assert_eq!(
++        shape.forward_transitions().prototype_transitions_count().0,
++        1
++    );
++    assert_eq!(
++        shape
++            .change_prototype_transition(Some(prototype))
++            .to_addr_usize(),
++        with_proto.to_addr_usize()
++    );
++    assert!(
++        shape
++            .try_insert_data_transition(&targets[0].0)
++            .is_some_and(|found| found.to_addr_usize() == targets[0].1.to_addr_usize())
++    );
++}
++
++/// A transition target held only weakly is collectable and is not reused once collected.
++#[test]
++fn collected_transition_target_is_not_reused() {
++    let shape = SharedShape::root();
++    let key = PropertyKey::from(JsString::from("weak"));
++    let attrs = SlotAttributes::WRITABLE
++        | SlotAttributes::ENUMERABLE
++        | SlotAttributes::CONFIGURABLE;
++    let target_addr = {
++        let child = shape.insert_property_transition(TransitionKey {
++            property_key: key.clone(),
++            attributes: attrs,
++        });
++        let addr = child.to_addr_usize();
++        assert_eq!(
++            shape
++                .try_insert_data_transition(&key)
++                .map(|shape| shape.to_addr_usize()),
++            Some(addr)
++        );
++        addr
++    };
++    boa_gc::force_collect();
++    assert!(
++        shape.try_insert_data_transition(&key).is_none(),
++        "a collected transition target must not upgrade"
++    );
++    let rebuilt = shape.insert_property_transition(TransitionKey {
++        property_key: key.clone(),
++        attributes: attrs,
++    });
++    assert_eq!(
++        shape
++            .try_insert_data_transition(&key)
++            .map(|shape| shape.to_addr_usize()),
++        Some(rebuilt.to_addr_usize())
++    );
++    assert_ne!(rebuilt.to_addr_usize(), 0);
++}
+diff --git a/src/vm/inline_cache/mod.rs b/src/vm/inline_cache/mod.rs
+index 52c398c..626b572 100644
+--- a/src/vm/inline_cache/mod.rs
++++ b/src/vm/inline_cache/mod.rs
+@@ -83,6 +83,14 @@ impl CacheEntry {
+     }
+ }
+
++/// A validated cached add-property transition hit: the post-transition shape and the
++/// storage slot the new property occupies.
++#[derive(Debug)]
++pub(crate) struct TransitionHit {
++    pub(crate) shape: Shape,
++    pub(crate) slot: u16,
++}
++
+ /// One cached adding-property transition, armed by [`InlineCache::set_transition`].
+ ///
+ /// `from_addr -> to` is the insert that a `this.x = ...` in a constructor repeats on every
+@@ -98,6 +106,9 @@ pub(crate) struct TransitionEntry {
+     // Low bits hold the hop count; bits 2-3 hold the validated prefix through the last shared hop.
+     #[unsafe_ignore_trace]
+     proto_len: Cell<u8>,
++    /// Storage slot the added data property occupies; shared shapes stay below 2048 slots.
++    #[unsafe_ignore_trace]
++    added_slot: Cell<u16>,
+     #[unsafe_ignore_trace]
+     proto_addrs: [Cell<usize>; MAX_TRANSITION_PROTO_HOPS],
+     // `0` for a shared shape, which its address alone proves unchanged, and the mutation
+@@ -118,6 +129,7 @@ impl TransitionEntry {
+             from_addr: Cell::new(0),
+             epoch: Cell::new(0),
+             proto_len: Cell::new(0),
++            added_slot: Cell::new(0),
+             proto_addrs: [const { Cell::new(0) }; MAX_TRANSITION_PROTO_HOPS],
+             proto_versions: [const { Cell::new(0) }; MAX_TRANSITION_PROTO_HOPS],
+             to_addr: Cell::new(0),
+@@ -127,7 +139,14 @@ impl TransitionEntry {
+
+     /// Records `from_addr -> to` and the validated prototype hops, writing `from_addr` last so
+     /// an entry interrupted before that point reads as empty.
+-    fn set(&mut self, from_addr: usize, to: &Shape, proto_hops: &[(usize, u32)], epoch: u32) {
++    fn set(
++        &mut self,
++        from_addr: usize,
++        to: &Shape,
++        proto_hops: &[(usize, u32)],
++        added_slot: u16,
++        epoch: u32,
++    ) {
+         let Some(shared) = to.as_shared() else {
+             return;
+         };
+@@ -143,6 +162,7 @@ impl TransitionEntry {
+         self.proto_len.set(
+             proto_hops.len() as u8 | (validate_len << VALIDATE_LEN_SHIFT),
+         );
++        self.added_slot.set(added_slot);
+         self.to_addr.set(to.to_addr_usize());
+         self.epoch.set(epoch);
+         // Last, so an entry interrupted before this point reads as empty.
+@@ -924,6 +944,15 @@ impl InlineCache {
+         })
+     }
+
++    #[cfg(test)]
++    fn trans_slot(&self) -> u16 {
++        self.extra_fields().map_or(0, |e| {
++            e.trans
++                .as_deref()
++                .map_or(0, |trans| trans[0].added_slot.get())
++        })
++    }
++
+     #[cfg(test)]
+     fn trans_proto_len(&self) -> u8 {
+         self.extra_fields().map_or(0, |e| {
+@@ -1332,6 +1361,15 @@ impl InlineCache {
+         let Some(insert) = from.try_insert_data_transition(key) else {
+             return;
+         };
++        let Some(slot) = insert
++            .as_shared()
++            .and_then(|shape| shape.last_property_slot_index())
++        else {
++            return;
++        };
++        let Ok(added_slot) = u16::try_from(slot) else {
++            return;
++        };
+
+         let to = object.borrow().shape().clone();
+         if !to.is_shared() || to.to_addr_usize() != insert.to_addr_usize() {
+@@ -1362,7 +1400,7 @@ impl InlineCache {
+             len += 1;
+         }
+
+-        self.set_transition(from.to_addr_usize(), &to, &hops[..len], epoch);
++        self.set_transition(from.to_addr_usize(), &to, &hops[..len], added_slot, epoch);
+     }
+
+     /// Records the transition armed by [`Self::arm_transition`]; `epoch` is the sweep epoch
+@@ -1372,6 +1410,7 @@ impl InlineCache {
+         from_addr: usize,
+         to: &Shape,
+         proto_hops: &[(usize, u32)],
++        added_slot: u16,
+         epoch: u32,
+     ) {
+         if proto_hops.len() > MAX_TRANSITION_PROTO_HOPS {
+@@ -1389,7 +1428,7 @@ impl InlineCache {
+             .position(|entry| entry.from_addr.get() == from_addr)
+             .or_else(|| trans.iter().position(|entry| entry.from_addr.get() == 0))
+             .unwrap_or(0);
+-        trans[index].set(from_addr, to, proto_hops, epoch);
++        trans[index].set(from_addr, to, proto_hops, added_slot, epoch);
+         drop(extra_guard);
+         self.set_flag(HAS_TRANS, true);
+     }
+@@ -1413,16 +1452,16 @@ impl InlineCache {
+         let Ok(borrowed) = object.try_borrow() else {
+             return None;
+         };
+-        self.try_transition_borrowed(object, &borrowed)
++        Some(self.try_transition_borrowed(object, &borrowed)?.shape)
+     }
+
+-    /// [`Self::try_transition`] for a caller that already holds an immutable borrow of `object`.
++    /// [`Self::try_transition`] for a caller that already holds a borrow of `object`.
+     #[inline(always)]
+     pub(crate) fn try_transition_borrowed(
+         &self,
+         object: &JsObject,
+         borrowed: &crate::object::ErasedObject,
+-    ) -> Option<Shape> {
++    ) -> Option<TransitionHit> {
+         if !self.has_trans() {
+             return None;
+         }
+@@ -1475,7 +1514,10 @@ impl InlineCache {
+         if to_shared.to_addr_usize() != entry.to_addr.get() {
+             return None;
+         }
+-        Some(to_shared.into())
++        Some(TransitionHit {
++            shape: to_shared.into(),
++            slot: entry.added_slot.get(),
++        })
+     }
+
+     /// Finds a matching armed transition among the entries after the first; out of line so the
+@@ -1745,6 +1787,48 @@ mod proto_chain_tests {
+         );
+     }
+
++    #[test]
++    fn transition_hit_records_the_added_storage_slot() {
++        let context = &mut Context::default();
++        let key = property_key("a");
++        let ic = InlineCache::new(js_string!("a"));
++        let (_first, from, to) = arm_insert(&ic, context, None, &key);
++        assert_eq!(ic.trans_slot(), 0);
++
++        let next = shared_instance(context, None);
++        assert_eq!(next.borrow().shape().to_addr_usize(), from.to_addr_usize());
++        let borrowed = next.borrow();
++        let hit = ic
++            .try_transition_borrowed(&next, &borrowed)
++            .expect("the entry should hit");
++        assert_eq!(hit.shape.to_addr_usize(), to.to_addr_usize());
++        assert_eq!(hit.slot, 0);
++        drop(borrowed);
++
++        // A second property transition on the next shape records its own slot.
++        let second_key = property_key("b");
++        let from2 = _first.borrow().shape().clone();
++        _first
++            .set(second_key.clone(), 2, true, context)
++            .expect("the second property should insert");
++        let ic2 = InlineCache::new(js_string!("b"));
++        ic2.arm_transition(&_first, &from2, &second_key);
++        assert_eq!(ic2.trans_slot(), 1);
++        let mut second = shared_instance(context, None);
++        second
++            .set(key, 9, true, context)
++            .expect("the first property should insert");
++        assert_eq!(
++            second.borrow().shape().to_addr_usize(),
++            from2.to_addr_usize()
++        );
++        let borrowed = second.borrow();
++        let hit = ic2
++            .try_transition_borrowed(&second, &borrowed)
++            .expect("the second property transition should hit");
++        assert_eq!(hit.slot, 1);
++    }
++
+     #[test]
+     fn zero_hop_transition_hits_and_negative_control_misses_other_shape() {
+         let context = &mut Context::default();
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index 19ec93b..d900bfb 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -3436,17 +3436,6 @@ fn set_property_by_name_transition_fast(
+     .unwrap_or(false)
+ }
+
+-/// Grows full property storage and pushes the value. Out of line so the common in-capacity push
+-/// keeps no growth branch or unwind pad.
+-#[cfg(not(any(feature = "fuzz", feature = "trace")))]
+-#[cold]
+-#[inline(never)]
+-fn push_grown_object_storage(storage: &mut Vec<JsValue>, value: JsValue) {
+-    // `Vec::push` grows an empty `JsValue` vec to four slots and doubles after, matching
+-    // the former explicit reserve helper.
+-    storage.push(value);
+-}
+-
+ /// The shape-adding transition of `SetPropertyByName`'s cache-hit path. The storage growth and
+ /// shape replacement stay out of `run_loop` while the existing-slot hit remains inline.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+@@ -3455,18 +3444,15 @@ fn set_property_by_name_transition(object: &JsObject, ic: &InlineCache, value: &
+     let Ok(mut object_borrowed) = object.try_borrow_mut() else {
+         return false;
+     };
+-    let Some(shape) = ic.try_transition_borrowed(object, &object_borrowed) else {
++    let Some(hit) = ic.try_transition_borrowed(object, &object_borrowed) else {
+         return false;
+     };
++    let from_addr = object_borrowed.shape().to_addr_usize();
+     let value = value.clone();
+-    let properties = object_borrowed.properties_mut();
+-    properties.replace_shape(shape);
+-    if properties.storage.len() == properties.storage.capacity() {
+-        push_grown_object_storage(&mut properties.storage, value);
+-    } else {
+-        properties.storage.push(value);
+-    }
+-    true
++    object_borrowed
++        .properties_mut()
++        .apply_cached_transition(from_addr, hit.shape, usize::from(hit.slot), value)
++        .is_ok()
+ }
+
+ /// The `TypedArray` branch of `GetPropertyByValue`, out of line so its match tables do not
+diff --git a/src/vm/opcode/define/own_property.rs b/src/vm/opcode/define/own_property.rs
+index 0ef3a90..f1dfc98 100644
+--- a/src/vm/opcode/define/own_property.rs
++++ b/src/vm/opcode/define/own_property.rs
+@@ -289,6 +289,8 @@ impl Operation for DefineOwnPropertyByValue {
+ mod tests {
+     use super::*;
+     use crate::{JsObject, TestAction, js_string, object::builtins::JsArray, run_test_actions};
++    use boa_parser::Source;
++    use indoc::indoc;
+
+     #[test]
+     fn fast_path_guards() {
+@@ -328,4 +330,139 @@ mod tests {
+             assert!(array.borrow().properties.get(&key).is_none());
+         })]);
+     }
++
++    #[test]
++    fn repeated_literals_and_constructors_share_transitions() {
++        run_test_actions([TestAction::inspect_context(|context| {
++            let source = r#"
++            (function () {
++                function Point(x, y, z) { this.x = x; this.y = y; this.z = z; }
++                class Box { constructor(a, b) { this.a = a; this.b = b; } }
++                const point1 = new Point(1, 2, 3);
++                const point2 = new Point(4, 5, 6);
++                const box1 = new Box(7, 8);
++                const box2 = new Box(9, 10);
++                const lit1 = { a: 1, b: 2, c: 3 };
++                const lit2 = { a: 4, b: 5, c: 6 };
++                return [point1, point2, box1, box2, lit1, lit2];
++            })()
++            "#;
++            let result = context
++                .eval(Source::from_bytes(source))
++                .expect("the script should evaluate");
++            let array = result.as_object().expect("the result is an array").clone();
++            let objects: Vec<JsObject> = (0..6)
++                .map(|index| {
++                    array
++                        .get(index, context)
++                        .expect("the element exists")
++                        .as_object()
++                        .expect("the element is an object")
++                        .clone()
++                })
++                .collect();
++            let shapes: Vec<usize> = objects
++                .iter()
++                .map(|object| object.borrow().shape().to_addr_usize())
++                .collect();
++            assert_eq!(
++                shapes[0], shapes[1],
++                "function constructor instances share one final shape"
++            );
++            assert_eq!(
++                shapes[2], shapes[3],
++                "class constructor instances share one final shape"
++            );
++            assert_eq!(shapes[4], shapes[5], "repeated literals share one shape");
++            assert_ne!(shapes[0], shapes[2]);
++            let read = |object: &JsObject, name: &str, context: &mut Context| {
++                object
++                    .get(PropertyKey::from(crate::JsString::from(name)), context)
++                    .expect("the property exists")
++            };
++            assert_eq!(read(&objects[0], "x", context), JsValue::from(1));
++            assert_eq!(read(&objects[0], "z", context), JsValue::from(3));
++            assert_eq!(read(&objects[1], "y", context), JsValue::from(5));
++            assert_eq!(read(&objects[2], "a", context), JsValue::from(7));
++            assert_eq!(read(&objects[3], "b", context), JsValue::from(10));
++            assert_eq!(read(&objects[4], "c", context), JsValue::from(3));
++            assert_eq!(read(&objects[5], "a", context), JsValue::from(4));
++        })]);
++    }
++
++    #[test]
++    fn transitions_respect_prototypes_extensibility_and_polymorphism() {
++        run_test_actions([TestAction::assert(indoc! {r#"
++            (function () {
++                let calls = 0;
++                const proto = {};
++                Object.defineProperty(proto, "acc", {
++                    set(v) { calls += v; },
++                    configurable: true,
++                });
++                Object.defineProperty(proto, "ro", {
++                    value: 42,
++                    writable: false,
++                    configurable: true,
++                });
++                function writeAcc(o, v) { o.acc = v; }
++                function writeRo(o, v) { o.ro = v; }
++                const one = Object.create(proto);
++                const two = Object.create(proto);
++                writeAcc(one, 1);
++                writeAcc(two, 2);
++                writeRo(one, 5);
++                writeRo(two, 6);
++                const setterAndReadOnly =
++                    !Object.hasOwn(one, "acc") && !Object.hasOwn(two, "acc") &&
++                    !Object.hasOwn(one, "ro") && !Object.hasOwn(two, "ro") &&
++                    calls === 3 && one.ro === 42 && two.ro === 42;
++
++                // DefineOwnPropertyByName from a literal defines own properties regardless of
++                // the prototype's setter or read-only data property.
++                const lit = { __proto__: proto, acc: 7, ro: 8 };
++                const literalOwn =
++                    Object.hasOwn(lit, "acc") && lit.acc === 7 &&
++                    Object.hasOwn(lit, "ro") && lit.ro === 8 &&
++                    calls === 3;
++
++                // An armed add transition is invalidated when the prototype gains a setter.
++                const proto2 = {};
++                function writeZ(o, v) { o.z = v; }
++                const before = Object.create(proto2);
++                writeZ(before, 1);
++                const after = Object.create(proto2);
++                Object.defineProperty(proto2, "z", {
++                    set(v) { calls += v; },
++                    configurable: true,
++                });
++                writeZ(after, 2);
++                const invalidated =
++                    before.z === 1 && !Object.hasOwn(after, "z") && calls === 5;
++
++                function setX(o, v) { o.x = v; }
++                const open = {};
++                setX(open, 1);
++                const locked = {};
++                Object.preventExtensions(locked);
++                setX(locked, 2);
++                const extensibleGuard =
++                    open.x === 1 && !Object.hasOwn(locked, "x");
++
++                function add(o, v) { o.k = v; }
++                const objects = [];
++                for (let i = 0; i < 9; i++) {
++                    const o = {};
++                    for (let j = 0; j < i; j++) o["m" + j] = j;
++                    add(o, i);
++                    objects.push(o);
++                }
++                const polymorphic = objects.every((o, i) =>
++                    Object.hasOwn(o, "k") && o.k === i);
++
++                return setterAndReadOnly && literalOwn && invalidated &&
++                    extensibleGuard && polymorphic;
++            })()
++        "#})]);
++    }
+ }
+diff --git a/src/vm/opcode/set/property.rs b/src/vm/opcode/set/property.rs
+index 16479af..14cce38 100644
+--- a/src/vm/opcode/set/property.rs
++++ b/src/vm/opcode/set/property.rs
+@@ -61,28 +61,34 @@ fn set_by_name_object(
+     };
+     if same_receiver {
+         let ic = &context.vm.frame().code_block().ic()[usize::from(index)];
++        let mut value = value;
+         let mut borrowed = object.borrow_mut();
+         if let Some(slot) = ic.get_slot(borrowed.shape()) {
+             borrowed.properties_mut().storage[slot.index as usize] = value;
+             drop(borrowed);
+             return Ok(());
+         }
+-        drop(borrowed);
+
+         // Adding-property transition hit: the same insert `OrdinarySet` would perform, with the
+         // prototype chain, the extensibility and the internal methods checked against the entry.
+-        if let Some(to) = ic.try_transition(object) {
+-            let mut object_borrowed = object.borrow_mut();
+-            let properties = object_borrowed.properties_mut();
+-            properties.replace_shape(to);
+-            // The storage `insert_with_slot` would produce for the new last property.
+-            if properties.storage.capacity() == 0 {
+-                properties.storage.reserve_exact(2);
++        if let Some(hit) = ic.try_transition_borrowed(object, &borrowed) {
++            let from_addr = borrowed.shape().to_addr_usize();
++            let properties = borrowed.properties_mut();
++            match properties.apply_cached_transition(
++                from_addr,
++                hit.shape,
++                usize::from(hit.slot),
++                value,
++            ) {
++                Ok(()) => {
++                    drop(borrowed);
++                    return Ok(());
++                }
++                Err(returned) => value = returned,
+             }
+-            properties.storage.push(value);
+-            drop(object_borrowed);
+-            return Ok(());
+         }
++        drop(borrowed);
++        return set_by_name_slow(value, object, receiver, index, same_receiver, context);
+     }
+
+     set_by_name_slow(value, object, receiver, index, same_receiver, context)
