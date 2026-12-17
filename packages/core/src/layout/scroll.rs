@@ -144,13 +144,17 @@ fn transformed_child_overflow_end(
     } else {
         0.0
     };
+    // Sticky pin shifts are visual-only; measure overflow from the static layout box.
+    let pin = child.pin_offset();
     let Some(t) = own_transform else {
+        let static_x = layout.location.x - pin.x;
+        let static_y = layout.location.y - pin.y;
         let right = if parent_is_rtl {
-            parent_layout.size.width - (layout.location.x + local_left) - parent_layout.border.right
+            parent_layout.size.width - (static_x + local_left) - parent_layout.border.right
         } else {
-            layout.location.x + local_left + own_right - parent_layout.border.left
+            static_x + local_left + own_right - parent_layout.border.left
         };
-        let bottom = layout.location.y + own_bottom - parent_layout.border.top;
+        let bottom = static_y + own_bottom - parent_layout.border.top;
         return ((right, bottom), subtree_transformed);
     };
     let local = Rect::new(
@@ -159,8 +163,6 @@ fn transformed_child_overflow_end(
         (local_left + own_right) as f64 * scale,
         own_bottom as f64 * scale,
     );
-    // Sticky pin shifts are visual-only; measure overflow from the static layout box.
-    let pin = child.pin_offset();
     let translate = Affine::translate((
         (layout.location.x - pin.x) as f64 * scale,
         (layout.location.y - pin.y) as f64 * scale,
@@ -500,13 +502,7 @@ impl DomHandle {
                 })
                 .unwrap_or((false, false, false, false, false, false));
             let has_box = generates_box(&doc, node);
-            let scale = doc.viewport().scale_f64();
-            let root = doc.root_element();
-            let (mut scroll_width, mut scroll_height) = if node.id() == root.id() {
-                self.cached_root_scroll_excess(&doc, node, &layout, scale)
-            } else {
-                node_scroll_excess(&doc, node, scale)
-            };
+            let (mut scroll_width, scroll_height) = self.node_scroll_range(&doc, node.id())?;
             let single_line_input = node
                 .element_data()
                 .and_then(|element| element.text_input_data())
@@ -521,38 +517,16 @@ impl DomHandle {
                     // plus the captions and outer border-spacing CSS places outside it. CSSOM
                     // View includes the table's own border there and reports clientLeft and
                     // clientTop as zero, collapsed or separated.
-                    let (width, height, left, top) = if is_table {
+                    if is_table {
                         (rect.width, rect.height, 0.0, 0.0)
                     } else {
                         (
                             (rect.width - layout.border.left - layout.border.right).max(0.0),
                             (rect.height - layout.border.top - layout.border.bottom).max(0.0),
-                            layout.border.left,
                             layout.border.top,
+                            layout.border.left,
                         )
-                    };
-                    if is_table {
-                        // `scroll_width`/`scroll_height` are the excess over the client box,
-                        // which `Element.scrollWidth` adds to `clientWidth`. The wrapper already
-                        // contains the grid's border box and captions, so only overflow past the
-                        // grid box can exceed it.
-
-                        // Blitz's grid box also carries outer `border-spacing` and caption rows
-                        // that CSS puts outside the wrapper; that is spacing, not scrollable
-                        // overflow, so a table that fits its wrapper has no excess.
-                        // https://drafts.csswg.org/cssom-view/#dom-element-scrollwidth
-                        let grid_width = layout.size.width;
-                        let grid_height = layout.size.height;
-                        scroll_width = (grid_width + scroll_width - width.max(grid_width)).max(0.0);
-                        scroll_height =
-                            (grid_height + scroll_height - height.max(grid_height)).max(0.0);
-                    } else {
-                        // `scroll_width`/`scroll_height` are excess over the client box,
-                        // so a row, cell, or caption that fits reports no overflow.
-                        scroll_width = scroll_width.max(0.0);
-                        scroll_height = scroll_height.max(0.0);
                     }
-                    (width, height, top, left)
                 }
                 None => {
                     // A single-line text input clips its inline content at the
@@ -588,15 +562,15 @@ impl DomHandle {
                 let max_x = input
                     .max_scroll_offset(layout.content_box_width(), layout.content_box_height());
                 scroll_left = f64::from(input.scroll_offset);
-                scroll_width = max_x;
+                scroll_width = f64::from(max_x);
                 // Only real overflow may fire a `scroll` event for a `scrollLeft` write.
                 overflows_x = max_x > 0.0;
             }
             Some(ScrollInfo {
                 scroll_top: node.scroll_offset().y,
                 scroll_left,
-                scroll_width: scroll_width as f64,
-                scroll_height: scroll_height as f64,
+                scroll_width,
+                scroll_height,
                 client_width: client_width as f64,
                 client_height: client_height as f64,
                 client_top: client_top as f64,
@@ -640,13 +614,9 @@ impl DomHandle {
         let node_id = self.resolve_node_id(node_id)?;
         let mut doc = self.doc.try_borrow_mut().ok()?;
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            let (scroll_width, scroll_height) = self.node_scroll_range(&doc, node_id)?;
             let node = doc.get_node_mut(node_id)?;
-            if !has_layout_data(node) {
-                return None;
-            }
             let layout = node.final_layout();
-            let scroll_width = layout.scroll_width() as f64;
-            let scroll_height = layout.scroll_height() as f64;
             let clamped_y = y.clamp(0.0, scroll_height.max(0.0));
             // A text input's `scrollLeft` is the offset of its own text, clamped to the
             // text's overflow past the content box, not to the element's block scroll range.
@@ -717,6 +687,49 @@ impl DomHandle {
             self.apply_sticky(false);
         }
         scrolled
+    }
+
+    // Scrollable range (excess over the client box) for `node_id`, shared by scroll
+    // reads and writes so both clamp to the same transformed, sticky-aware range.
+    fn node_scroll_range(&self, doc: &BaseDocument, node_id: NodeId) -> Option<(f64, f64)> {
+        let node = doc.get_node(node_id)?;
+        if !has_layout_data(node) {
+            return None;
+        }
+        let layout = node.final_layout();
+        let scale = doc.viewport().scale_f64();
+        let root = doc.root_element();
+        let (mut scroll_width, mut scroll_height) = if node.id() == root.id() {
+            self.cached_root_scroll_excess(doc, node, &layout, scale)
+        } else {
+            node_scroll_excess(doc, node, scale)
+        };
+        if let Some(rect) = crate::layout::geometry::table_part_box_rect(doc, node) {
+            use ::style::values::specified::box_::DisplayInside;
+            let is_table = node
+                .primary_styles()
+                .is_some_and(|s| s.clone_display().inside() == DisplayInside::Table);
+            let (width, height) = if is_table {
+                (rect.width, rect.height)
+            } else {
+                (
+                    (rect.width - layout.border.left - layout.border.right).max(0.0),
+                    (rect.height - layout.border.top - layout.border.bottom).max(0.0),
+                )
+            };
+            if is_table {
+                // Blitz's grid box carries outer border-spacing and caption rows CSS
+                // puts outside the table wrapper; those are spacing, not overflow.
+                let grid_width = layout.size.width;
+                let grid_height = layout.size.height;
+                scroll_width = (grid_width + scroll_width - width.max(grid_width)).max(0.0);
+                scroll_height = (grid_height + scroll_height - height.max(grid_height)).max(0.0);
+            } else {
+                scroll_width = scroll_width.max(0.0);
+                scroll_height = scroll_height.max(0.0);
+            }
+        }
+        Some((scroll_width as f64, scroll_height as f64))
     }
 
     fn cached_root_scroll_excess(
@@ -913,5 +926,29 @@ mod tests {
         assert_eq!(scroll_info(&dom, "html").scroll_height, 150.0);
         dom.set_page_scroll(0.0, 300.0);
         assert_eq!(scroll_info(&dom, "html").scroll_height, 150.0);
+    }
+
+    #[test]
+    fn scroll_range_and_write_clamp_include_transformed_sticky_overflow() {
+        let dom = document(
+            r#"<!DOCTYPE html><body style="margin:0">
+            <div id="scroller" style="height:100px;overflow:auto">
+              <div style="height:50px"></div>
+              <div style="height:50px;position:sticky;bottom:20px;transform:translateY(20px)"></div>
+            </div>
+            <div style="height:2000px"></div></body>"#,
+        );
+        let scroller = query_selector_id(&dom, "#scroller");
+        let info = scroll_info(&dom, "#scroller");
+        assert_eq!(info.client_height, 100.0);
+        assert_eq!(info.scroll_height, 20.0);
+        let accepted = dom
+            .write_scroll_offset(scroller, 0.0, 20.0)
+            .expect("write y=20");
+        assert_eq!((accepted.x, accepted.y), (0.0, 20.0));
+        let clamped = dom
+            .write_scroll_offset(scroller, 0.0, 50.0)
+            .expect("write y=50");
+        assert_eq!((clamped.x, clamped.y), (0.0, 20.0));
     }
 }

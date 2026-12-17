@@ -181,11 +181,17 @@ function scrollNodeByWheel(
     return false;
   }
 
-  let offset: unknown = null;
+  let offset: { x: number; y: number } | null = null;
   try {
     offset = dom.setNodeScrollOffset(nodeId, targetX, targetY);
   } catch {}
   if (!offset) {
+    stopWheelScrollChain(info, state);
+    return false;
+  }
+  const movedX = offset.x - beforeX;
+  const movedY = offset.y - beforeY;
+  if (movedX === 0 && movedY === 0) {
     stopWheelScrollChain(info, state);
     return false;
   }
@@ -197,8 +203,8 @@ function scrollNodeByWheel(
     const element = nodeFor(nodeId);
     if (element) fireElementScroll(element);
   } catch {}
-  state.remainingX -= targetX - beforeX;
-  state.remainingY -= targetY - beforeY;
+  state.remainingX -= movedX;
+  state.remainingY -= movedY;
   if (wheelRemainderIsSmall(state)) return true;
   stopWheelScrollChain(info, state);
   return false;

@@ -301,3 +301,28 @@ fn a_transformed_child_keeps_the_scroller_border_out_of_the_excess() {
     assert_eq!(info.client_width, 200.0);
     assert_eq!(info.scroll_width, 110.0);
 }
+
+#[test]
+fn nontransformed_sticky_sibling_does_not_grow_scroll_height_when_scrolled() {
+    let html = r#"<!doctype html><html style="height:100%"><body style="margin:0;height:600px">
+      <div style="height:700px"></div>
+      <div style="height:10px;width:10px;transform:translateX(1px)"></div>
+      <div id="s" style="position:sticky;bottom:0;height:50px;width:100px"></div>
+      </body></html>"#;
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+
+    let root_id = dom.query_selector("html").expect("html") as u32;
+    let initial = dom
+        .read_scroll_info(root_id)
+        .expect("root scroll info")
+        .scroll_height;
+    assert_eq!(initial, 160.0);
+    dom.set_page_scroll(0.0, 300.0);
+    let scrolled = dom
+        .read_scroll_info(root_id)
+        .expect("root scroll info")
+        .scroll_height;
+    assert_eq!(scrolled, initial);
+}
