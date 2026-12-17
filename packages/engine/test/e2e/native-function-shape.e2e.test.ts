@@ -41,6 +41,35 @@ test("engine functions stringify as native code under their own names", async ({
   });
 }, 60_000);
 
+test("every interface attribute accessor has distinct function objects", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><title>t</title><script>
+    var seenPrototypes = new WeakSet([Function.prototype]);
+    var seenFunctions = new WeakMap();
+    var duplicates = [];
+    function check(fn, label) {
+      if (seenFunctions.has(fn)) duplicates.push(label + " == " + seenFunctions.get(fn));
+      else seenFunctions.set(fn, label);
+    }
+    for (var windowKey of Object.getOwnPropertyNames(window)) {
+      var windowValue = window[windowKey];
+      if (typeof windowValue !== "function") continue;
+      var prototype = windowValue.prototype;
+      if (!prototype || seenPrototypes.has(prototype)) continue;
+      seenPrototypes.add(prototype);
+      for (var key of Object.getOwnPropertyNames(prototype)) {
+        var desc = Object.getOwnPropertyDescriptor(prototype, key);
+        if (desc.get) check(desc.get, windowKey + "." + key + ".get");
+        if (desc.set) check(desc.set, windowKey + "." + key + ".set");
+      }
+    }
+    document.title = JSON.stringify(duplicates);
+  </script>`,
+  );
+  expect(JSON.parse(await page.title())).toEqual([]);
+}, 60_000);
+
 test("WebIDL prototypes, patched globals, and ES intrinsics stringify as native code", async ({
   page,
 }) => {

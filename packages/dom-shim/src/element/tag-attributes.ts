@@ -166,11 +166,28 @@ defineAttribute(HTMLScriptElement.prototype, "text", {
 });
 
 // Consent and lazy-load scripts wrap these through the interface's own descriptor, e.g.
-// Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, "src"). Element's accessor
-// already has the behavior, so each interface gets that same accessor as its own.
+// Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, "src"). Each interface needs
+// distinct accessor functions (WebIDL), so wrap Element's behavior in fresh functions that
+// finalizeInterface brands for this interface.
 const ownElementAccessor = (cls: { prototype: object }, name: "src" | "type"): void => {
   const accessor = Object.getOwnPropertyDescriptor(Element.prototype, name);
-  if (accessor) Object.defineProperty(cls.prototype, name, accessor);
+  if (!accessor) return;
+  const get = accessor.get;
+  const set = accessor.set;
+  Object.defineProperty(cls.prototype, name, {
+    configurable: true,
+    enumerable: true,
+    get: get
+      ? function (this: unknown) {
+          return get.call(this);
+        }
+      : undefined,
+    set: set
+      ? function (this: unknown, value: unknown) {
+          set.call(this, value);
+        }
+      : undefined,
+  });
 };
 for (const cls of [
   HTMLEmbedElement,
