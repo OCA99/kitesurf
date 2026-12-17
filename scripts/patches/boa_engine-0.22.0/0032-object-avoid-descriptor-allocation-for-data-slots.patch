@@ -1,0 +1,2969 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 18:33:21 +0000
+Subject: [PATCH] object: avoid descriptor allocation for data slots
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Dense storage and ordinary data properties need not manufacture descriptors for every access. Preserve sparse holes, shared literal storage and exceptional attributes.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/object/property_map.rs | 2589 +++++++++++++++++++++++++++++++-----
+ src/property/mod.rs        |   72 +-
+ 2 files changed, 2343 insertions(+), 318 deletions(-)
+
+diff --git a/src/object/property_map.rs b/src/object/property_map.rs
+index 7947f14..4995aa2 100644
+--- a/src/object/property_map.rs
++++ b/src/object/property_map.rs
+@@ -3,13 +3,12 @@ use super::{
+     shape::{
+         ChangeTransitionAction, RootShape, Shape, UniqueShape,
+         property_table::PropertyTableInner,
+-        shared_shape::TransitionKey,
++        shared_shape::{TransitionKey, change_shape_attributes_transition},
+         slot::{Slot, SlotAttributes},
+     },
+ };
+-use crate::value::JsVariant;
+ use crate::{JsValue, property::PropertyDescriptorBuilder};
+-use boa_gc::{Finalize, Trace};
++use boa_gc::{Finalize, Trace, custom_trace};
+ use rustc_hash::FxHashMap;
+ use std::{collections::hash_map, iter::FusedIterator};
+ use thin_vec::ThinVec;
+@@ -33,7 +32,7 @@ use thin_vec::ThinVec;
+ ///
+ /// This method uses more space, since we also have to store the property descriptors, not just the value.
+ /// It is also slower because we need to do a hash lookup.
+-#[derive(Debug, Trace, Finalize)]
++#[derive(Debug, Finalize)]
+ pub enum IndexedProperties {
+     /// Dense [`i32`] storage.
+     DenseI32(ThinVec<i32>),
+@@ -51,6 +50,35 @@ pub enum IndexedProperties {
+     SparseProperty(Box<FxHashMap<u32, PropertyDescriptor>>),
+ }
+
++// SAFETY: the two dense numeric storages hold no `Gc`, and every other variant marks all
++// of its values. The derived impl walked `DenseI32` and `DenseF64` element by element
++// through a `&dyn Trace` call that did nothing, so an integer array cost one indirect call
++// per element on every collection.
++unsafe impl Trace for IndexedProperties {
++    custom_trace! {this, mark, {
++        match this {
++            Self::DenseI32(_) | Self::DenseF64(_) => {}
++            Self::DenseElement(elements) => mark(elements),
++            Self::SparseElement(elements) => mark(elements),
++            Self::SparseProperty(elements) => mark(elements),
++        }
++    }}
++}
++
++/// The result of an own-property lookup that avoids building a [`PropertyDescriptor`].
++///
++/// Dense and sparse element storage only holds the default writable, enumerable and
++/// configurable data attributes, so their value needs no descriptor; everything else keeps
++/// the `[[GetOwnProperty]]` path, which also reports accessors.
++pub(crate) enum OwnPropertyLookup {
++    /// An own data property; the value is all `OrdinaryGet` needs.
++    Data(JsValue),
++    /// A property that needs its descriptor: an accessor, or any other storage kind.
++    Descriptor,
++    /// No own property with this key.
++    Missing,
++}
++
+ impl Default for IndexedProperties {
+     #[inline]
+     fn default() -> Self {
+@@ -66,6 +94,19 @@ impl IndexedProperties {
+         Self::DenseElement(elements)
+     }
+
++    /// Returns `true` if there are no indexed properties.
++    #[inline]
++    #[must_use]
++    pub(crate) fn is_empty(&self) -> bool {
++        match self {
++            Self::DenseI32(vec) => vec.is_empty(),
++            Self::DenseF64(vec) => vec.is_empty(),
++            Self::DenseElement(vec) => vec.is_empty(),
++            Self::SparseElement(map) => map.is_empty(),
++            Self::SparseProperty(map) => map.is_empty(),
++        }
++    }
++
+     #[inline]
+     fn property_simple_value(property: &PropertyDescriptor) -> Option<&JsValue> {
+         if property.writable().unwrap_or(false)
+@@ -98,7 +139,31 @@ impl IndexedProperties {
+         )
+     }
+
++    /// Look up an indexed property without building its [`PropertyDescriptor`].
++    ///
++    /// Dense storage and `SparseElement` only hold default data attributes, so their value is
++    /// the whole property; `SparseProperty` keeps full descriptors and needs the slow path.
++    fn lookup(&self, key: u32) -> OwnPropertyLookup {
++        let value = match self {
++            Self::DenseI32(vec) => vec.get(key as usize).copied().map(JsValue::from),
++            Self::DenseF64(vec) => vec.get(key as usize).copied().map(JsValue::from),
++            Self::DenseElement(vec) => vec.get(key as usize).cloned(),
++            Self::SparseElement(map) => map.get(&key).cloned(),
++            Self::SparseProperty(map) => {
++                return if map.contains_key(&key) {
++                    OwnPropertyLookup::Descriptor
++                } else {
++                    OwnPropertyLookup::Missing
++                };
++            }
++        };
++
++        value.map_or(OwnPropertyLookup::Missing, OwnPropertyLookup::Data)
++    }
++
+     /// Helper function for converting from a dense storage type to sparse storage type.
++    #[cold]
++    #[inline(never)]
+     fn convert_dense_to_sparse<T>(vec: &mut ThinVec<T>) -> FxHashMap<u32, PropertyDescriptor>
+     where
+         T: Into<JsValue>,
+@@ -121,6 +186,8 @@ impl IndexedProperties {
+             .collect()
+     }
+
++    #[cold]
++    #[inline(never)]
+     fn convert_dense_to_sparse_values<T>(vec: &mut ThinVec<T>) -> FxHashMap<u32, JsValue>
+     where
+         T: Into<JsValue>,
+@@ -133,6 +200,8 @@ impl IndexedProperties {
+             .collect()
+     }
+
++    #[cold]
++    #[inline(never)]
+     fn convert_to_sparse_and_insert(&mut self, key: u32, property: PropertyDescriptor) -> bool {
+         let mut descriptors = match self {
+             Self::DenseI32(vec) => Self::convert_dense_to_sparse(vec),
+@@ -174,141 +243,205 @@ impl IndexedProperties {
+                 let len = vec.len() as u32;
+
+                 if let Some(val) = value.as_i32() {
+-                    // If the key is pointing one past the last element, we push it!
+-                    //
+-                    // Since the previous key is the current key - 1. Meaning that the elements are continuous.
+                     if key == len {
+                         vec.push(val);
+                         return false;
+                     }
+-
+-                    // If the key points at an already taken index, set it.
+                     vec[key as usize] = val;
+                     return true;
+                 }
+-
+-                if let Some(num) = value.as_number() {
+-                    let mut vec = vec.iter().copied().map(f64::from).collect::<ThinVec<_>>();
+-
+-                    // If the key is pointing one past the last element, we push it!
+-                    //
+-                    // Since the previous key is the current key - 1. Meaning that the elements are continuous.
+-                    if key == len {
+-                        vec.push(num);
+-                        *self = Self::DenseF64(vec);
+-                        return false;
+-                    }
+-
+-                    // If the key points at an already taken index, set it.
+-                    vec[key as usize] = num;
+-                    *self = Self::DenseF64(vec);
+-                    return true;
+-                }
+-
+-                let mut vec = vec
+-                    .iter()
+-                    .copied()
+-                    .map(JsValue::from)
+-                    .collect::<ThinVec<JsValue>>();
+-
+-                // If the key is pointing one past the last element, we push it!
+-                //
+-                // Since the previous key is the current key - 1. Meaning that the elements are continuous.
+-                if key == len {
+-                    vec.push(value.clone());
+-                    *self = Self::DenseElement(vec);
+-                    return false;
+-                }
+-
+-                // If the key points at an already taken index, set it.
+-                vec[key as usize] = value.clone();
+-                *self = Self::DenseElement(vec);
+-                true
+             }
+             Self::DenseF64(vec) if key <= vec.len() as u32 => {
+                 let len = vec.len() as u32;
+
+                 if let Some(num) = value.as_number() {
+-                    // If the key is pointing one past the last element, we push it!
+-                    //
+-                    // Since the previous key is the current key - 1. Meaning that the elements are continuous.
+                     if key == len {
+                         vec.push(num);
+                         return false;
+                     }
+-
+-                    // If the key points at an already taken index, swap and return it.
+                     vec[key as usize] = num;
+                     return true;
+                 }
+-
+-                let mut vec = vec
+-                    .iter()
+-                    .copied()
+-                    .map(JsValue::from)
+-                    .collect::<ThinVec<JsValue>>();
+-
+-                // If the key is pointing one past the last element, we push it!
+-                //
+-                // Since the previous key is the current key - 1. Meaning that the elements are continuous.
+-                if key == len {
+-                    vec.push(value.clone());
+-                    *self = Self::DenseElement(vec);
+-                    return false;
+-                }
+-
+-                // If the key points at an already taken index, set it.
+-                vec[key as usize] = value.clone();
+-                *self = Self::DenseElement(vec);
+-                true
+             }
+             Self::DenseElement(vec) if key <= vec.len() as u32 => {
+                 let len = vec.len() as u32;
+
+-                // If the key is pointing one past the last element, we push it!
+-                //
+-                // Since the previous key is the current key - 1. Meaning that the elements are continuous.
+                 if key == len {
+                     vec.push(value.clone());
+                     return false;
+                 }
+-
+-                // If the key points at an already taken index, set it.
+                 vec[key as usize] = value.clone();
+-                true
++                return true;
++            }
++            _ => {}
++        }
++
++        self.insert_slow(key, value)
++    }
++
++    /// Storage upgrades, holes and sparse inserts; the dense fast path is in [`Self::insert`].
++    #[cold]
++    #[inline(never)]
++    fn insert_slow(&mut self, key: u32, value: &JsValue) -> bool {
++        match self {
++            Self::DenseI32(vec) if key <= vec.len() as u32 => {
++                let len = vec.len() as u32;
++                let (storage, replaced) = if let Some(num) = value.as_number() {
++                    Self::insert_dense_i32_number(vec, key, len, num)
++                } else {
++                    Self::insert_dense_i32_element(vec, key, len, value)
++                };
++                *self = storage;
++                replaced
++            }
++            Self::DenseF64(vec) if key <= vec.len() as u32 => {
++                let len = vec.len() as u32;
++                if let Some(num) = value.as_number() {
++                    Self::insert_dense_f64_number(vec, key, len, num)
++                } else {
++                    let (storage, replaced) = Self::insert_dense_f64_element(vec, key, len, value);
++                    *self = storage;
++                    replaced
++                }
+             }
+             // Creating a hole: transition dense storage into sparse element storage.
+             Self::DenseI32(vec) => {
+-                let mut values = Self::convert_dense_to_sparse_values(vec);
+-                let replaced = values.insert(key, value.clone()).is_some();
+-                *self = Self::SparseElement(Box::new(values));
++                let (storage, replaced) = Self::insert_dense_hole(vec, key, value);
++                *self = storage;
+                 replaced
+             }
+             Self::DenseF64(vec) => {
+-                let mut values = Self::convert_dense_to_sparse_values(vec);
+-                let replaced = values.insert(key, value.clone()).is_some();
+-                *self = Self::SparseElement(Box::new(values));
++                let (storage, replaced) = Self::insert_dense_hole(vec, key, value);
++                *self = storage;
+                 replaced
+             }
+             Self::DenseElement(vec) => {
+-                let mut values = Self::convert_dense_to_sparse_values(vec);
+-                let replaced = values.insert(key, value.clone()).is_some();
+-                *self = Self::SparseElement(Box::new(values));
++                let (storage, replaced) = Self::insert_dense_hole(vec, key, value);
++                *self = storage;
+                 replaced
+             }
+-            Self::SparseElement(map) => map.insert(key, value.clone()).is_some(),
+-            Self::SparseProperty(map) => {
+-                let descriptor = PropertyDescriptorBuilder::new()
+-                    .value(value.clone())
+-                    .writable(true)
+-                    .enumerable(true)
+-                    .configurable(true)
+-                    .build();
+-                map.insert(key, descriptor).is_some()
+-            }
++            Self::SparseElement(map) => Self::insert_sparse_element(map, key, value),
++            Self::SparseProperty(map) => Self::insert_sparse_property(map, key, value),
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn insert_dense_i32_number(
++        vec: &mut ThinVec<i32>,
++        key: u32,
++        len: u32,
++        num: f64,
++    ) -> (IndexedProperties, bool) {
++        let mut converted = vec.iter().copied().map(f64::from).collect::<ThinVec<_>>();
++        if key == len {
++            converted.push(num);
++            (Self::DenseF64(converted), false)
++        } else {
++            converted[key as usize] = num;
++            (Self::DenseF64(converted), true)
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn insert_dense_i32_element(
++        vec: &mut ThinVec<i32>,
++        key: u32,
++        len: u32,
++        value: &JsValue,
++    ) -> (IndexedProperties, bool) {
++        let mut converted = vec
++            .iter()
++            .copied()
++            .map(JsValue::from)
++            .collect::<ThinVec<JsValue>>();
++        if key == len {
++            converted.push(value.clone());
++            (Self::DenseElement(converted), false)
++        } else {
++            converted[key as usize] = value.clone();
++            (Self::DenseElement(converted), true)
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn insert_dense_f64_number(vec: &mut ThinVec<f64>, key: u32, len: u32, num: f64) -> bool {
++        if key == len {
++            vec.push(num);
++            false
++        } else {
++            vec[key as usize] = num;
++            true
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn insert_dense_f64_element(
++        vec: &mut ThinVec<f64>,
++        key: u32,
++        len: u32,
++        value: &JsValue,
++    ) -> (IndexedProperties, bool) {
++        let mut converted = vec
++            .iter()
++            .copied()
++            .map(JsValue::from)
++            .collect::<ThinVec<JsValue>>();
++        if key == len {
++            converted.push(value.clone());
++            (Self::DenseElement(converted), false)
++        } else {
++            converted[key as usize] = value.clone();
++            (Self::DenseElement(converted), true)
+         }
+     }
+
++    #[cold]
++    #[inline(never)]
++    fn insert_dense_hole<T>(
++        vec: &mut ThinVec<T>,
++        key: u32,
++        value: &JsValue,
++    ) -> (IndexedProperties, bool)
++    where
++        T: Into<JsValue>,
++    {
++        let mut values = Self::convert_dense_to_sparse_values(vec);
++        let replaced = values.insert(key, value.clone()).is_some();
++        (Self::SparseElement(Box::new(values)), replaced)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn insert_sparse_element(
++        map: &mut FxHashMap<u32, JsValue>,
++        key: u32,
++        value: &JsValue,
++    ) -> bool {
++        map.insert(key, value.clone()).is_some()
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn insert_sparse_property(
++        map: &mut FxHashMap<u32, PropertyDescriptor>,
++        key: u32,
++        value: &JsValue,
++    ) -> bool {
++        let descriptor = PropertyDescriptorBuilder::new()
++            .value(value.clone())
++            .writable(true)
++            .enumerable(true)
++            .configurable(true)
++            .build();
++        map.insert(key, descriptor).is_some()
++    }
++
++    #[cold]
++    #[inline(never)]
+     fn convert_to_sparse_and_remove(&mut self, key: u32) -> bool {
+         let mut descriptors = match self {
+             IndexedProperties::DenseI32(vec) => Self::convert_dense_to_sparse_values(vec),
+@@ -376,37 +509,56 @@ impl IndexedProperties {
+             Self::DenseI32(vec) => {
+                 if let Some(i) = value.as_i32() {
+                     vec.push(i);
+-                } else if let Some(n) = value.as_number() {
+-                    let mut new_vec: ThinVec<f64> = vec.iter().copied().map(f64::from).collect();
+-                    new_vec.push(n);
+-                    *self = Self::DenseF64(new_vec);
+-                } else {
+-                    let mut new_vec: ThinVec<JsValue> =
+-                        vec.iter().copied().map(JsValue::from).collect();
+-                    new_vec.push(value.clone());
+-                    *self = Self::DenseElement(new_vec);
++                    return true;
+                 }
++                self.push_dense_from_i32(value);
+                 true
+             }
+             Self::DenseF64(vec) => {
+                 if let Some(n) = value.as_number() {
+                     vec.push(n);
+-                } else {
+-                    let mut new_vec: ThinVec<JsValue> =
+-                        vec.iter().copied().map(JsValue::from).collect();
+-                    new_vec.push(value.clone());
+-                    *self = Self::DenseElement(new_vec);
++                    return true;
+                 }
++                self.push_dense_from_f64(value);
+                 true
+             }
+             Self::DenseElement(vec) => {
+-                vec.push(value.clone());
++                push_dense_element(vec, value);
+                 true
+             }
+             Self::SparseElement(_) | Self::SparseProperty(_) => false,
+         }
+     }
+
++    /// Widens `DenseI32` storage to `DenseF64` or `DenseElement` for a non-integer value.
++    #[cold]
++    #[inline(never)]
++    fn push_dense_from_i32(&mut self, value: &JsValue) {
++        if let Self::DenseI32(vec) = self {
++            if let Some(n) = value.as_number() {
++                let mut new_vec: ThinVec<f64> = vec.iter().copied().map(f64::from).collect();
++                new_vec.push(n);
++                *self = Self::DenseF64(new_vec);
++            } else {
++                let mut new_vec: ThinVec<JsValue> =
++                    vec.iter().copied().map(JsValue::from).collect();
++                push_dense_element(&mut new_vec, value);
++                *self = Self::DenseElement(new_vec);
++            }
++        }
++    }
++
++    /// Widens `DenseF64` storage to `DenseElement` for a non-number value.
++    #[cold]
++    #[inline(never)]
++    fn push_dense_from_f64(&mut self, value: &JsValue) {
++        if let Self::DenseF64(vec) = self {
++            let mut new_vec: ThinVec<JsValue> = vec.iter().copied().map(JsValue::from).collect();
++            push_dense_element(&mut new_vec, value);
++            *self = Self::DenseElement(new_vec);
++        }
++    }
++
+     /// Transform this array into a sparse array if it isn't so already.
+     pub(crate) fn transform_to_sparse(&mut self) {
+         match &*self {
+@@ -471,6 +623,24 @@ impl IndexedProperties {
+     }
+ }
+
++/// Pushes a cloned value into property storage; shared by the insert paths.
++#[inline(never)]
++fn push_storage_value(storage: &mut ObjectStorage, value: &JsValue) {
++    storage.push(value.clone());
++}
++
++/// Pushes a cloned value into dense element storage; shared by the dense and widening paths.
++#[inline(never)]
++fn push_dense_element(vec: &mut ThinVec<JsValue>, value: &JsValue) {
++    vec.push(value.clone());
++}
++
++/// Overwrites a dense element in place; kept out of line so `set_existing_element` stays small.
++#[inline(never)]
++fn replace_dense_element(element: &mut JsValue, value: &JsValue) {
++    *element = value.clone();
++}
++
+ impl<'a> IntoIterator for &'a IndexedProperties {
+     type IntoIter = IndexProperties<'a>;
+     type Item = (u32, PropertyDescriptor);
+@@ -479,169 +649,680 @@ impl<'a> IntoIterator for &'a IndexedProperties {
+     }
+ }
+
+-/// A [`PropertyMap`] contains all the properties of an object.
++// Only plain numbers may be shared. A GC handle counted in two maps
++// would make their non-root counts disagree with the actual references.
++#[derive(Debug, Clone)]
++pub(crate) struct IntegerLiteral(std::rc::Rc<IndexedProperties>);
++
++impl IntegerLiteral {
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    pub(crate) fn share(cache: &mut Option<Self>, values: &[i32]) -> Self {
++        if let Some(cached) = cache
++            && cached.values() == values
++        {
++            return cached.clone();
++        }
++        let mut data = ThinVec::with_capacity(values.len());
++        data.extend_from_slice(values);
++        let literal = Self(std::rc::Rc::new(IndexedProperties::DenseI32(data)));
++        *cache = Some(literal.clone());
++        literal
++    }
++
++    pub(crate) fn values(&self) -> &[i32] {
++        let IndexedProperties::DenseI32(values) = self.0.as_ref() else {
++            unreachable!()
++        };
++        values
++    }
++}
++
++/// Indexed property storage of a [`PropertyMap`].
+ ///
+-/// The property values are stored in different data structures based on keys.
+-#[derive(Default, Debug, Trace, Finalize)]
+-pub struct PropertyMap {
+-    /// Properties stored with integers as keys.
+-    pub(crate) indexed_properties: IndexedProperties,
++/// The `Frozen*` variants hold the same storage for a non-extensible object. Their
++/// tags reuse discriminant values [`IndexedProperties`] leaves free, so the flag is free.
++#[derive(Debug)]
++pub(crate) enum IndexedStorage {
++    Owned(IndexedProperties),
++    Literal(IntegerLiteral),
++    FrozenOwned(Box<IndexedProperties>),
++    FrozenLiteral(IntegerLiteral),
++}
+
+-    pub(crate) shape: Shape,
+-    pub(crate) storage: ObjectStorage,
++impl Default for IndexedStorage {
++    fn default() -> Self {
++        Self::Owned(IndexedProperties::default())
++    }
+ }
+
+-impl PropertyMap {
+-    /// Create a new [`PropertyMap`].
+-    #[must_use]
++impl std::ops::Deref for IndexedStorage {
++    type Target = IndexedProperties;
++
+     #[inline]
+-    pub fn new(shape: Shape, indexed_properties: IndexedProperties) -> Self {
+-        Self {
+-            indexed_properties,
+-            shape,
+-            storage: Vec::default(),
++    fn deref(&self) -> &Self::Target {
++        match self {
++            Self::Owned(data) => data,
++            Self::FrozenOwned(data) => data,
++            Self::Literal(literal) | Self::FrozenLiteral(literal) => &literal.0,
+         }
+     }
++}
+
+-    /// Construct a [`PropertyMap`] with the given prototype with a unique [`Shape`].
+-    #[must_use]
++impl std::ops::DerefMut for IndexedStorage {
+     #[inline]
+-    pub fn from_prototype_unique_shape(prototype: JsPrototype) -> Self {
+-        Self {
+-            indexed_properties: IndexedProperties::default(),
+-            shape: UniqueShape::new(prototype, PropertyTableInner::default()).into(),
+-            storage: Vec::default(),
++    fn deref_mut(&mut self) -> &mut Self::Target {
++        match self {
++            Self::Owned(data) => data,
++            Self::FrozenOwned(data) => data,
++            Self::Literal(_) | Self::FrozenLiteral(_) => materialize_literal(self),
+         }
+     }
++}
+
+-    /// Construct a [`PropertyMap`] with the given prototype with a shared shape [`Shape`].
+-    #[must_use]
++impl IndexedStorage {
++    /// Returns `true` when this storage is owned dense numeric storage.
++    ///
++    /// Ordinary objects default to this state, which holds no `Gc` handles, so the
++    /// trace and finalizer paths skip `Deref` and the inner storage match with one test.
+     #[inline]
+-    pub fn from_prototype_with_shared_shape(
+-        root_shape: &RootShape,
+-        prototype: JsPrototype,
+-    ) -> Self {
+-        let shape = root_shape.shape().change_prototype_transition(prototype);
+-        Self {
+-            indexed_properties: IndexedProperties::default(),
+-            shape: shape.into(),
+-            storage: Vec::default(),
++    fn is_owned_dense_numeric(&self) -> bool {
++        matches!(
++            self,
++            Self::Owned(IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_))
++        )
++    }
++}
++
++/// Copies a shared literal into owned storage for the first in-place write.
++#[cold]
++#[inline(never)]
++fn materialize_literal(storage: &mut IndexedStorage) -> &mut IndexedProperties {
++    let frozen = matches!(storage, IndexedStorage::FrozenLiteral(_));
++    if let IndexedStorage::Literal(literal) | IndexedStorage::FrozenLiteral(literal) = storage {
++        let original = literal.values();
++        let mut values = ThinVec::with_capacity(original.len() + 1);
++        values.extend_from_slice(original);
++        let converted = IndexedProperties::DenseI32(values);
++        *storage = if frozen {
++            IndexedStorage::FrozenOwned(Box::new(converted))
++        } else {
++            IndexedStorage::Owned(converted)
++        };
++    }
++    match storage {
++        IndexedStorage::Owned(data) => data,
++        IndexedStorage::FrozenOwned(data) => data,
++        IndexedStorage::Literal(_) | IndexedStorage::FrozenLiteral(_) => {
++            unreachable!("literal storage was just materialized")
+         }
+     }
++}
+
+-    /// Get the property with the given key from the [`PropertyMap`].
+-    #[must_use]
+-    pub fn get(&self, key: &PropertyKey) -> Option<PropertyDescriptor> {
+-        if let PropertyKey::Index(index) = key {
+-            return self.indexed_properties.get(index.get());
++/// A [`PropertyMap`] contains all the properties of an object.
++///
++/// The property values are stored in different data structures based on keys.
++#[derive(Default, Debug)]
++pub struct PropertyMap {
++    /// Properties stored with integers as keys.
++    pub(crate) indexed_properties: IndexedStorage,
++
++    pub(crate) shape: Shape,
++    pub(crate) storage: ObjectStorage,
++}
++
++impl Finalize for PropertyMap {}
++
++// SAFETY: every `Gc` this map owns is marked. The shape branch skips the derived
++// `Shape`/`Inner` enum matches, storage and dense element loops skip non-object values
++// before tracing the `JsObject`'s inner `Gc` handle directly, and numeric indexed
++// storage is skipped without a trace call.
++#[inline]
++unsafe fn trace_shape(shape: &Shape, tracer: &mut boa_gc::Tracer) {
++    if let Some(shared) = shape.as_shared() {
++        // SAFETY: the implementor must ensure that `trace` is correctly implemented.
++        unsafe {
++            Trace::trace(shared, tracer);
+         }
+-        if let Some(slot) = self.shape.lookup(key) {
+-            return Some(self.get_storage(slot));
++    } else if let Some(unique) = shape.as_unique() {
++        // SAFETY: the implementor must ensure that `trace` is correctly implemented.
++        unsafe {
++            Trace::trace(unique, tracer);
++        }
++    } else {
++        // SAFETY: the implementor must ensure that `trace` is correctly implemented.
++        unsafe {
++            Trace::trace(shape, tracer);
+         }
+-
+-        None
+     }
++}
+
+-    /// Get the property with the given key from the [`PropertyMap`].
+-    #[must_use]
+-    pub(crate) fn get_with_slot(
+-        &self,
+-        key: &PropertyKey,
+-        out_slot: &mut Slot,
+-    ) -> Option<PropertyDescriptor> {
+-        if let PropertyKey::Index(index) = key {
+-            return self.indexed_properties.get(index.get());
++#[inline]
++unsafe fn trace_value(value: &JsValue, tracer: &mut boa_gc::Tracer) {
++    // Only the object variant of a `JsValue` owns a `Gc` handle; strings, symbols
++    // and bigints have empty `Trace` impls. `with_object` tests the tag once.
++    let _ = value.with_object(|object| {
++        // SAFETY: the value keeps the object alive for the whole call, and the derived
++        // `JsObject` trace only traces this inner `Gc` handle.
++        unsafe {
++            Trace::trace(object.inner(), tracer);
+         }
+-        if let Some(slot) = self.shape.lookup(key) {
+-            out_slot.index = slot.index;
++    });
++}
+
+-            // Remove all descriptor attributes, but keep inline caching bits.
+-            out_slot.attributes = (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS)
+-                | slot.attributes
+-                | SlotAttributes::FOUND;
+-            return Some(self.get_storage(slot));
++#[inline]
++unsafe fn trace_values(values: &[JsValue], tracer: &mut boa_gc::Tracer) {
++    for value in values {
++        // SAFETY: the caller upholds the `Trace` contract for this map.
++        unsafe {
++            trace_value(value, tracer);
+         }
+-
+-        None
+     }
++}
+
+-    /// Get the property with the given key from the [`PropertyMap`].
+-    #[must_use]
+-    pub(crate) fn get_storage(&self, Slot { index, attributes }: Slot) -> PropertyDescriptor {
+-        let index = index as usize;
+-        let mut builder = PropertyDescriptor::builder()
+-            .configurable(attributes.contains(SlotAttributes::CONFIGURABLE))
+-            .enumerable(attributes.contains(SlotAttributes::ENUMERABLE));
+-        if attributes.is_accessor_descriptor() {
+-            if attributes.has_get() {
+-                builder = builder.get(self.storage[index].clone());
++#[cold]
++#[inline(never)]
++unsafe fn trace_sparse(indexed: &IndexedProperties, tracer: &mut boa_gc::Tracer) {
++    match indexed {
++        IndexedProperties::SparseElement(elements) => {
++            for value in elements.values() {
++                // SAFETY: the caller upholds the `Trace` contract for this map.
++                unsafe {
++                    trace_value(value, tracer);
++                }
+             }
+-            if attributes.has_set() {
+-                builder = builder.set(self.storage[index + 1].clone());
++        }
++        IndexedProperties::SparseProperty(elements) => {
++            for descriptor in elements.values() {
++                // SAFETY: the caller upholds the `Trace` contract for this map.
++                unsafe {
++                    Trace::trace(descriptor, tracer);
++                }
+             }
+-        } else {
+-            builder = builder.writable(attributes.contains(SlotAttributes::WRITABLE));
+-            builder = builder.value(self.storage[index].clone());
+         }
+-        builder.build()
+-    }
+-
+-    /// Insert the given property descriptor with the given key [`PropertyMap`].
+-    pub fn insert(&mut self, key: &PropertyKey, property: PropertyDescriptor) -> bool {
+-        let mut dummy_slot = Slot::new();
+-        self.insert_with_slot(key, property, &mut dummy_slot)
++        IndexedProperties::DenseI32(_)
++        | IndexedProperties::DenseF64(_)
++        | IndexedProperties::DenseElement(_) => {}
+     }
++}
+
+-    /// Insert the given property descriptor with the given key [`PropertyMap`].
+-    pub(crate) fn insert_with_slot(
+-        &mut self,
+-        key: &PropertyKey,
+-        property: PropertyDescriptor,
+-        out_slot: &mut Slot,
+-    ) -> bool {
+-        if let PropertyKey::Index(index) = key {
+-            return self.indexed_properties.insert(index.get(), property);
++#[inline]
++unsafe fn trace_value_non_roots(value: &JsValue) {
++    // Only the object variant of a `JsValue` owns a `Gc` handle; `with_object` is
++    // the single tag test, and the derived `JsObject` impl dispatches statically.
++    let _ = value.with_object(|object| {
++        // SAFETY: the value keeps the object alive for the whole call.
++        unsafe {
++            Trace::trace_non_roots(object);
+         }
++    });
++}
+
+-        let attributes = property.to_slot_attributes();
+-
+-        if let Some(slot) = self.shape.lookup(key) {
+-            let index = slot.index as usize;
++#[inline]
++unsafe fn trace_values_non_roots(values: &[JsValue]) {
++    for value in values {
++        // SAFETY: the caller upholds the `Trace` contract for this map.
++        unsafe {
++            trace_value_non_roots(value);
++        }
++    }
++}
+
+-            if slot.attributes != attributes {
+-                let key = TransitionKey {
+-                    property_key: key.clone(),
+-                    attributes,
+-                };
+-                let transition = self.shape.change_attributes_transition(key);
+-                self.shape = transition.shape;
+-                match transition.action {
+-                    ChangeTransitionAction::Nothing => {}
+-                    ChangeTransitionAction::Remove => {
+-                        self.storage.remove(slot.index as usize + 1);
+-                    }
+-                    ChangeTransitionAction::Insert => {
+-                        // insert after index which is (index + 1).
+-                        self.storage.insert(index, JsValue::undefined());
+-                    }
++#[cold]
++#[inline(never)]
++unsafe fn trace_sparse_non_roots(indexed: &IndexedProperties) {
++    match indexed {
++        IndexedProperties::SparseElement(elements) => {
++            for value in elements.values() {
++                // SAFETY: the caller upholds the `Trace` contract for this map.
++                unsafe {
++                    trace_value_non_roots(value);
+                 }
+             }
++        }
++        IndexedProperties::SparseProperty(elements) => {
++            for descriptor in elements.values() {
++                // SAFETY: the caller upholds the `Trace` contract for this map.
++                unsafe {
++                    Trace::trace_non_roots(descriptor);
++                }
++            }
++        }
++        IndexedProperties::DenseI32(_)
++        | IndexedProperties::DenseF64(_)
++        | IndexedProperties::DenseElement(_) => {}
++    }
++}
+
+-            if attributes.is_accessor_descriptor() {
+-                if attributes.has_get() {
+-                    self.storage[index] = property
+-                        .get()
+-                        .cloned()
+-                        .map(JsValue::new)
+-                        .unwrap_or_default();
++#[inline]
++fn finalize_shape(shape: &Shape) {
++    if let Some(shared) = shape.as_shared() {
++        Trace::run_finalizer(shared);
++    } else if let Some(unique) = shape.as_unique() {
++        Trace::run_finalizer(unique);
++    } else {
++        Trace::run_finalizer(shape);
++    }
++}
++
++#[inline]
++fn finalize_value(value: &JsValue) {
++    let _ = value.with_object(|object| Trace::run_finalizer(object.inner()));
++}
++
++unsafe impl Trace for PropertyMap {
++    #[inline]
++    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
++        // SAFETY: the implementor must ensure that `trace` is correctly implemented.
++        unsafe {
++            trace_shape(&self.shape, tracer);
++        }
++        // SAFETY: the implementor must ensure that `trace` is correctly implemented.
++        unsafe {
++            trace_values(&self.storage, tracer);
++        }
++        if !self.indexed_properties.is_owned_dense_numeric() {
++            match &*self.indexed_properties {
++                IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
++                IndexedProperties::DenseElement(elements) => {
++                    if !elements.is_empty() {
++                        // SAFETY: the implementor must ensure that `trace` is correctly implemented.
++                        unsafe {
++                            trace_values(elements, tracer);
++                        }
++                    }
+                 }
+-                if attributes.has_set() {
+-                    self.storage[index + 1] = property
+-                        .set()
+-                        .cloned()
+-                        .map(JsValue::new)
+-                        .unwrap_or_default();
++                _ => {
++                    // SAFETY: the implementor must ensure that `trace` is correctly implemented.
++                    unsafe {
++                        trace_sparse(&self.indexed_properties, tracer);
++                    }
+                 }
++            }
++        }
++    }
++
++    #[inline]
++    unsafe fn trace_non_roots(&self) {
++        // SAFETY: the derived `Shape` impl dispatches statically for `trace_non_roots`.
++        unsafe {
++            Trace::trace_non_roots(&self.shape);
++        }
++        if !self.storage.is_empty() {
++            // SAFETY: the implementor must ensure that `trace_non_roots` is correctly implemented.
++            unsafe {
++                trace_values_non_roots(&self.storage);
++            }
++        }
++        if !self.indexed_properties.is_owned_dense_numeric() {
++            match &*self.indexed_properties {
++                IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
++                IndexedProperties::DenseElement(elements) => {
++                    if !elements.is_empty() {
++                        // SAFETY: `trace_non_roots` is implemented correctly for the map.
++                        unsafe {
++                            trace_values_non_roots(elements);
++                        }
++                    }
++                }
++                _ => {
++                    // SAFETY: `trace_non_roots` is implemented correctly for the map.
++                    unsafe {
++                        trace_sparse_non_roots(&self.indexed_properties);
++                    }
++                }
++            }
++        }
++    }
++
++    #[inline]
++    fn run_finalizer(&self) {
++        Finalize::finalize(self);
++        finalize_shape(&self.shape);
++        if !self.storage.is_empty() {
++            for value in &self.storage {
++                finalize_value(value);
++            }
++        }
++        if !self.indexed_properties.is_owned_dense_numeric() {
++            match &*self.indexed_properties {
++                IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
++                IndexedProperties::DenseElement(elements) => {
++                    if !elements.is_empty() {
++                        for value in elements {
++                            finalize_value(value);
++                        }
++                    }
++                }
++                _ => finalize_sparse(&self.indexed_properties),
++            }
++        }
++    }
++}
++
++/// Finalizes sparse indexed values; kept out of line so the dense sweep loop stays compact.
++#[cold]
++#[inline(never)]
++fn finalize_sparse(indexed: &IndexedProperties) {
++    match indexed {
++        IndexedProperties::SparseElement(elements) => {
++            for value in elements.values() {
++                finalize_value(value);
++            }
++        }
++        IndexedProperties::SparseProperty(elements) => {
++            for descriptor in elements.values() {
++                Trace::run_finalizer(descriptor);
++            }
++        }
++        IndexedProperties::DenseI32(_)
++        | IndexedProperties::DenseF64(_)
++        | IndexedProperties::DenseElement(_) => {}
++    }
++}
++
++impl PropertyMap {
++    /// Create a new [`PropertyMap`].
++    #[must_use]
++    #[inline]
++    pub fn new(shape: Shape, indexed_properties: IndexedProperties) -> Self {
++        Self {
++            indexed_properties: IndexedStorage::Owned(indexed_properties),
++            shape,
++            storage: Vec::default(),
++        }
++    }
++
++    /// Create a new [`PropertyMap`] with its storage already populated.
++    ///
++    /// `storage` must hold one slot per property in `shape`, in the same order.
++    #[must_use]
++    #[inline]
++    pub fn with_storage(
++        shape: Shape,
++        indexed_properties: IndexedProperties,
++        storage: ObjectStorage,
++    ) -> Self {
++        Self {
++            indexed_properties: IndexedStorage::Owned(indexed_properties),
++            shape,
++            storage,
++        }
++    }
++
++    // Changing the holder can move a slot without changing the receiver.
++    // Route every replacement through here, including cached transitions.
++    #[inline]
++    pub(crate) fn replace_shape(&mut self, next: Shape) {
++        self.shape.invalidate_holder();
++        self.shape = next;
++    }
++
++    /// Returns `true` if the owning object can gain new properties.
++    #[inline]
++    #[must_use]
++    pub(crate) fn extensible(&self) -> bool {
++        !matches!(
++            self.indexed_properties,
++            IndexedStorage::FrozenOwned(_) | IndexedStorage::FrozenLiteral(_)
++        )
++    }
++
++    /// Sets whether the owning object can gain new properties.
++    #[inline]
++    pub(crate) fn set_extensible(&mut self, extensible: bool) {
++        if extensible == self.extensible() {
++            return;
++        }
++        self.indexed_properties = match std::mem::replace(
++            &mut self.indexed_properties,
++            IndexedStorage::default(),
++        ) {
++            IndexedStorage::Owned(properties) => {
++                IndexedStorage::FrozenOwned(Box::new(properties))
++            }
++            IndexedStorage::Literal(literal) => IndexedStorage::FrozenLiteral(literal),
++            IndexedStorage::FrozenOwned(properties) => IndexedStorage::Owned(*properties),
++            IndexedStorage::FrozenLiteral(literal) => IndexedStorage::Literal(literal),
++        };
++    }
++
++    /// Construct a [`PropertyMap`] with the given prototype with a unique [`Shape`].
++    #[must_use]
++    #[inline]
++    pub fn from_prototype_unique_shape(prototype: JsPrototype) -> Self {
++        Self {
++            indexed_properties: IndexedStorage::default(),
++            shape: UniqueShape::new(prototype, PropertyTableInner::default()).into(),
++            storage: Vec::default(),
++        }
++    }
++
++    /// Construct a [`PropertyMap`] with the given prototype with a shared shape [`Shape`].
++    #[must_use]
++    #[inline]
++    pub fn from_prototype_with_shared_shape(
++        root_shape: &RootShape,
++        prototype: JsPrototype,
++    ) -> Self {
++        let shape = root_shape.shape().change_prototype_transition(prototype);
++        Self {
++            indexed_properties: IndexedStorage::default(),
++            shape: shape.into(),
++            storage: Vec::default(),
++        }
++    }
++
++    /// Get the property with the given key from the [`PropertyMap`].
++    #[must_use]
++    pub fn get(&self, key: &PropertyKey) -> Option<PropertyDescriptor> {
++        if let PropertyKey::Index(index) = key {
++            return self.indexed_properties.get(index.get());
++        }
++        if let Some(slot) = self.shape.lookup(key) {
++            return Some(self.get_storage(slot));
++        }
++
++        None
++    }
++
++    /// Overwrites the stored value of an existing own property without changing its shape.
++    pub(crate) fn set_existing_value(&mut self, key: &PropertyKey, value: JsValue) -> bool {
++        let Some(slot) = self.shape.lookup(key) else {
++            return false;
++        };
++        let Some(storage) = self.storage.get_mut(slot.index as usize) else {
++            return false;
++        };
++        *storage = value;
++        true
++    }
++
++    /// Toggles the inline-cache exclusion bit of an existing own property's slot.
++    pub(crate) fn set_not_cacheable(&mut self, key: &PropertyKey, not_cacheable: bool) -> bool {
++        self.shape
++            .as_unique()
++            .is_some_and(|unique| unique.set_not_cacheable(key, not_cacheable))
++    }
++
++    /// Get the property with the given key from the [`PropertyMap`].
++    #[must_use]
++    pub(crate) fn get_with_slot(
++        &self,
++        key: &PropertyKey,
++        out_slot: &mut Slot,
++    ) -> Option<PropertyDescriptor> {
++        if let PropertyKey::Index(index) = key {
++            return self.indexed_properties.get(index.get());
++        }
++        if let Some(slot) = self.shape.lookup(key) {
++            Self::fill_slot(slot, out_slot);
++            return Some(self.get_storage(slot));
++        }
++
++        None
++    }
++
++    /// Records `slot` as the lookup result, keeping the inline cache bits already in `out_slot`.
++    #[inline]
++    fn fill_slot(slot: Slot, out_slot: &mut Slot) {
++        out_slot.index = slot.index;
++        // Remove all descriptor attributes, but keep inline caching bits.
++        out_slot.attributes = (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS)
++            | slot.attributes
++            | SlotAttributes::FOUND;
++    }
++
++    /// Look up the own indexed property `index` without building a [`PropertyDescriptor`].
++    #[must_use]
++    pub(crate) fn lookup_indexed(&self, index: u32) -> OwnPropertyLookup {
++        self.indexed_properties.lookup(index)
++    }
++
++    /// Look up the own non-indexed property `key` without building a [`PropertyDescriptor`].
++    ///
++    /// A data property fills `out_slot` exactly as [`Self::get_with_slot`] does, so the inline
++    /// cache a caller records from it is the one the descriptor path would record.
++    #[must_use]
++    pub(crate) fn lookup_named_value(
++        &self,
++        key: &PropertyKey,
++        out_slot: &mut Slot,
++    ) -> OwnPropertyLookup {
++        let Some(slot) = self.shape.lookup(key) else {
++            return OwnPropertyLookup::Missing;
++        };
++        Self::fill_slot(slot, out_slot);
++        if slot.attributes.is_accessor_descriptor() {
++            return OwnPropertyLookup::Descriptor;
++        }
++        // A shape slot without storage is a broken invariant; the descriptor path reports it
++        // with the same index instead of returning a wrong value here.
++        self.storage
++            .get(slot.index as usize)
++            .map_or(OwnPropertyLookup::Descriptor, |value| {
++                OwnPropertyLookup::Data(value.clone())
++            })
++    }
++
++    /// Overwrite an own indexed data property with `value`.
++    ///
++    /// This is what `[[DefineOwnProperty]]` with only `[[Value]]` present does to an existing
++    /// writable data property, without building the descriptor. Returns `false` without
++    /// writing for an absent element, an accessor and a non-writable data property.
++    pub(crate) fn overwrite_indexed_data_value(&mut self, index: u32, value: &JsValue) -> bool {
++        match &mut *self.indexed_properties {
++            // Dense storage only holds default data attributes, so the value is the update.
++            IndexedProperties::DenseI32(_)
++            | IndexedProperties::DenseF64(_)
++            | IndexedProperties::DenseElement(_) => self.set_existing_element(index, value),
++            _ => self.overwrite_sparse_indexed_data_value(index, value),
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn overwrite_sparse_indexed_data_value(&mut self, index: u32, value: &JsValue) -> bool {
++        match &mut *self.indexed_properties {
++            IndexedProperties::SparseElement(elements) => {
++                let Some(element) = elements.get_mut(&index) else {
++                    return false;
++                };
++                *element = value.clone();
++                true
++            }
++            IndexedProperties::SparseProperty(properties) => {
++                let Some(descriptor) = properties.get_mut(&index) else {
++                    return false;
++                };
++                // Only a full descriptor can be an accessor or non-writable; the value write
++                // keeps `[[Enumerable]]` and `[[Configurable]]`, as `ValidateAndApply` does.
++                if !descriptor.is_data_descriptor() || descriptor.writable() != Some(true) {
++                    return false;
++                }
++                descriptor.fill_with(PropertyDescriptor::builder().value(value.clone()).build());
++                true
++            }
++            IndexedProperties::DenseI32(_)
++            | IndexedProperties::DenseF64(_)
++            | IndexedProperties::DenseElement(_) => false,
++        }
++    }
++
++    /// Get the property with the given key from the [`PropertyMap`].
++    #[must_use]
++    pub(crate) fn get_storage(&self, Slot { index, attributes }: Slot) -> PropertyDescriptor {
++        if attributes.is_accessor_descriptor() {
++            return self.get_accessor_storage(index as usize, attributes);
++        }
++        let value = self.storage[index as usize].clone();
++        PropertyDescriptor::builder()
++            .value(value)
++            .writable(attributes.contains(SlotAttributes::WRITABLE))
++            .enumerable(attributes.contains(SlotAttributes::ENUMERABLE))
++            .configurable(attributes.contains(SlotAttributes::CONFIGURABLE))
++            .build()
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn get_accessor_storage(&self, index: usize, attributes: SlotAttributes) -> PropertyDescriptor {
++        let mut builder = PropertyDescriptor::builder()
++            .configurable(attributes.contains(SlotAttributes::CONFIGURABLE))
++            .enumerable(attributes.contains(SlotAttributes::ENUMERABLE));
++        if attributes.has_get() {
++            builder = builder.get(self.storage[index].clone());
++        }
++        if attributes.has_set() {
++            builder = builder.set(self.storage[index + 1].clone());
++        }
++        builder.build()
++    }
++
++    /// Borrows the stored value of an own non-indexed data property without
++    /// building a [`PropertyDescriptor`] or cloning the [`JsValue`].
++    #[must_use]
++    pub fn get_value_ref(&self, key: &PropertyKey) -> Option<&JsValue> {
++        if matches!(key, PropertyKey::Index(_)) {
++            return None;
++        }
++        let slot = self.shape.lookup(key)?;
++        // Accessor slots hold the getter and setter instead of a value, and their slot has
++        // width 2, so only a data descriptor's single slot is the property's value.
++        if !slot.attributes.is_accessor_descriptor() {
++            self.storage.get(slot.index as usize)
++        } else {
++            None
++        }
++    }
++
++    /// Insert the given property descriptor with the given key [`PropertyMap`].
++    pub fn insert(&mut self, key: &PropertyKey, property: PropertyDescriptor) -> bool {
++        let mut dummy_slot = Slot::new();
++        self.insert_with_slot(key, property, &mut dummy_slot)
++    }
++
++    /// Insert the given property descriptor with the given key [`PropertyMap`].
++    pub(crate) fn insert_with_slot(
++        &mut self,
++        key: &PropertyKey,
++        property: PropertyDescriptor,
++        out_slot: &mut Slot,
++    ) -> bool {
++        if let PropertyKey::Index(index) = key {
++            return self.indexed_properties.insert(index.get(), property);
++        }
++
++        let attributes = property.to_slot_attributes();
++
++        if let Some(slot) = self.shape.lookup(key) {
++            let index = slot.index as usize;
++
++            if slot.attributes != attributes {
++                self.change_existing_slot_attributes(key, slot, attributes);
++            }
++
++            if attributes.is_accessor_descriptor() {
++                Self::write_accessor_slots(&mut self.storage, index, &property, attributes);
+             } else {
+                 self.storage[index] = property.expect_value().clone();
+             }
+@@ -655,7 +1336,7 @@ impl PropertyMap {
+             property_key: key.clone(),
+             attributes,
+         };
+-        self.shape = self.shape.insert_property_transition(transition_key);
++        self.replace_shape(self.shape.insert_property_transition(transition_key));
+
+         // Make Sure that if we are inserting, it has the correct slot index.
+         debug_assert_eq!(
+@@ -673,24 +1354,11 @@ impl PropertyMap {
+         // Start at two slots, not Vec's four; most objects built a property at a
+         // time (literals, `this.x = ...`) have one or two, and the rest double from here.
+         if self.storage.capacity() == 0 {
+-            self.storage.reserve_exact(2);
++            Self::reserve_initial_storage(&mut self.storage);
+         }
+
+         if attributes.is_accessor_descriptor() {
+-            self.storage.push(
+-                property
+-                    .get()
+-                    .cloned()
+-                    .map(JsValue::new)
+-                    .unwrap_or_default(),
+-            );
+-            self.storage.push(
+-                property
+-                    .set()
+-                    .cloned()
+-                    .map(JsValue::new)
+-                    .unwrap_or_default(),
+-            );
++            Self::push_accessor_slots(&mut self.storage, &property);
+         } else {
+             self.storage
+                 .push(property.value().cloned().unwrap_or_default());
+@@ -699,120 +1367,463 @@ impl PropertyMap {
+         false
+     }
+
++    #[cold]
++    #[inline(never)]
++    fn reserve_initial_storage(storage: &mut ObjectStorage) {
++        storage.reserve_exact(2);
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn change_existing_slot_attributes(
++        &mut self,
++        key: &PropertyKey,
++        slot: Slot,
++        attributes: SlotAttributes,
++    ) {
++        let transition_key = TransitionKey {
++            property_key: key.clone(),
++            attributes,
++        };
++        let transition = change_shape_attributes_transition(&self.shape, transition_key);
++        self.replace_shape(transition.shape);
++        match transition.action {
++            ChangeTransitionAction::Nothing => {}
++            ChangeTransitionAction::Remove => {
++                self.storage.remove(slot.index as usize + 1);
++            }
++            ChangeTransitionAction::Insert => {
++                // insert after index which is (index + 1).
++                self.storage.insert(slot.index as usize, JsValue::undefined());
++            }
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn write_accessor_slots(
++        storage: &mut ObjectStorage,
++        index: usize,
++        property: &PropertyDescriptor,
++        attributes: SlotAttributes,
++    ) {
++        if attributes.has_get() {
++            storage[index] = property
++                .get()
++                .cloned()
++                .map(JsValue::new)
++                .unwrap_or_default();
++        }
++        if attributes.has_set() {
++            storage[index + 1] = property
++                .set()
++                .cloned()
++                .map(JsValue::new)
++                .unwrap_or_default();
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn push_accessor_slots(storage: &mut ObjectStorage, property: &PropertyDescriptor) {
++        storage.push(
++            property
++                .get()
++                .cloned()
++                .map(JsValue::new)
++                .unwrap_or_default(),
++        );
++        storage.push(
++            property
++                .set()
++                .cloned()
++                .map(JsValue::new)
++                .unwrap_or_default(),
++        );
++    }
++
++    /// Insert `value` as a new writable, enumerable and configurable data property under `key`.
++    ///
++    /// Returns `false` if `key` is already present, in which case nothing changes. This is the
++    /// object-literal case of `[[DefineOwnProperty]]`: it checks for the property and inserts it
++    /// with one shape lookup, where `contains_key` followed by `insert` walks the shape twice,
++    /// and it writes the storage slot directly instead of building a descriptor for `insert` to
++    /// take apart again.
++    pub(crate) fn insert_new_data(&mut self, key: &PropertyKey, value: &JsValue) -> bool {
++        if let PropertyKey::Index(index) = key {
++            return self.insert_new_indexed_data(index.get(), value);
++        }
++
++        // A repeated object literal reaches the same insert transition from the same shared
++        // shape, so reuse it instead of scanning the shape's property table (and comparing
++        // the key's string) to prove the key is absent.
++        if let Some(shape) = self.shape.try_insert_data_transition(key) {
++            self.replace_shape(shape);
++            // Same storage a data property inserted through `insert_with_slot` gets: a new slot
++            // at the end, two reserved up front for the objects built a property at a time.
++            if self.storage.capacity() == 0 {
++                Self::reserve_initial_storage(&mut self.storage);
++            }
++            push_storage_value(&mut self.storage, value);
++            return true;
++        }
++
++        self.insert_new_data_slow(key, value)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn insert_new_indexed_data(&mut self, index: u32, value: &JsValue) -> bool {
++        // The indexed map answers presence from the same dense slot, and its `insert` covers
++        // the storage-type transitions, so an index key keeps that path.
++        if self.indexed_properties.contains_key(index) {
++            return false;
++        }
++        self.indexed_properties.insert(
++            index,
++            PropertyDescriptor::builder()
++                .value(value.clone())
++                .writable(true)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++        true
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn insert_new_data_slow(&mut self, key: &PropertyKey, value: &JsValue) -> bool {
++        if self.shape.lookup(key).is_some() {
++            return false;
++        }
++
++        let attributes =
++            SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
++        let transition_key = TransitionKey {
++            property_key: key.clone(),
++            attributes,
++        };
++        self.replace_shape(self.shape.insert_property_transition(transition_key));
++
++        // Same storage a data property inserted through `insert_with_slot` gets: a new slot at
++        // the end, two reserved up front for the objects built a property at a time.
++        if self.storage.capacity() == 0 {
++            Self::reserve_initial_storage(&mut self.storage);
++        }
++        push_storage_value(&mut self.storage, value);
++        true
++    }
++
+     /// Remove the property with the given key from the [`PropertyMap`].
+     pub fn remove(&mut self, key: &PropertyKey) -> bool {
+         if let PropertyKey::Index(index) = key {
+             return self.indexed_properties.remove(index.get());
+         }
+         if let Some(slot) = self.shape.lookup(key) {
+-            // shift all elements when removing.
+-            if slot.attributes.is_accessor_descriptor() {
+-                self.storage.remove(slot.index as usize + 1);
++            self.remove_with_slot(key, slot);
++            return true;
++        }
++
++        false
++    }
++
++    /// Removes an own named property given its already-resolved `slot`.
++    #[inline]
++    fn remove_with_slot(&mut self, key: &PropertyKey, slot: Slot) {
++        // shift all elements when removing.
++        if slot.attributes.is_accessor_descriptor() {
++            self.storage.remove(slot.index as usize + 1);
++        }
++        self.storage.remove(slot.index as usize);
++        self.replace_shape(self.shape.remove_property_transition(key));
++    }
++
++    /// Whether the own property `key` exists and is enumerable.
++    ///
++    /// `None` when there is no own property with `key`. Accessors report their
++    /// `[[Enumerable]]` attribute without building a descriptor or reading storage.
++    #[must_use]
++    pub(crate) fn own_property_enumerable(&self, key: &PropertyKey) -> Option<bool> {
++        match key {
++            PropertyKey::Index(index) => self.indexed_property_enumerable(index.get()),
++            _ => self
++                .shape
++                .lookup(key)
++                .map(|slot| slot.attributes.contains(SlotAttributes::ENUMERABLE)),
++        }
++    }
++
++    /// Enumerability of an own indexed property; `None` when it is absent.
++    #[inline]
++    fn indexed_property_enumerable(&self, index: u32) -> Option<bool> {
++        match &*self.indexed_properties {
++            IndexedProperties::DenseI32(elements) => {
++                ((index as usize) < elements.len()).then_some(true)
+             }
+-            self.storage.remove(slot.index as usize);
++            IndexedProperties::DenseF64(elements) => {
++                ((index as usize) < elements.len()).then_some(true)
++            }
++            IndexedProperties::DenseElement(elements) => {
++                ((index as usize) < elements.len()).then_some(true)
++            }
++            IndexedProperties::SparseElement(elements) => {
++                elements.contains_key(&index).then_some(true)
++            }
++            IndexedProperties::SparseProperty(elements) => elements
++                .get(&index)
++                .map(PropertyDescriptor::expect_enumerable),
++        }
++    }
+
+-            self.shape = self.shape.remove_property_transition(key);
++    /// `OrdinaryDelete` against this map: returns `false` only for an own non-configurable
++    /// property. Missing keys return `true`.
++    pub(crate) fn delete_own_property(&mut self, key: &PropertyKey) -> bool {
++        if let PropertyKey::Index(index) = key {
++            return self.delete_indexed_own_property(index.get());
++        }
++        let Some(slot) = self.shape.lookup(key) else {
+             return true;
++        };
++        if !slot.attributes.contains(SlotAttributes::CONFIGURABLE) {
++            return false;
+         }
++        self.remove_with_slot(key, slot);
++        true
++    }
+
+-        false
++    /// Removes an own indexed property if it exists and is configurable.
++    #[inline]
++    fn delete_indexed_own_property(&mut self, index: u32) -> bool {
++        let removable = match &*self.indexed_properties {
++            IndexedProperties::DenseI32(elements) => {
++                if index as usize >= elements.len() {
++                    return true;
++                }
++                true
++            }
++            IndexedProperties::DenseF64(elements) => {
++                if index as usize >= elements.len() {
++                    return true;
++                }
++                true
++            }
++            IndexedProperties::DenseElement(elements) => {
++                if index as usize >= elements.len() {
++                    return true;
++                }
++                true
++            }
++            IndexedProperties::SparseElement(elements) => {
++                if !elements.contains_key(&index) {
++                    return true;
++                }
++                true
++            }
++            IndexedProperties::SparseProperty(elements) => match elements.get(&index) {
++                Some(descriptor) => descriptor.expect_configurable(),
++                None => return true,
++            },
++        };
++        if !removable {
++            return false;
++        }
++        self.indexed_properties.remove(index);
++        true
+     }
+
+     /// Overrides all the indexed properties, setting it to dense storage.
+     pub(crate) fn override_indexed_properties(&mut self, properties: ThinVec<JsValue>) {
+-        self.indexed_properties = IndexedProperties::DenseElement(properties);
++        let dense = IndexedProperties::DenseElement(properties);
++        self.indexed_properties = if self.extensible() {
++            IndexedStorage::Owned(dense)
++        } else {
++            IndexedStorage::FrozenOwned(Box::new(dense))
++        };
+     }
+
+-    pub(crate) fn get_dense_property(&self, index: u32) -> Option<JsValue> {
+-        let index = index as usize;
+-        match &self.indexed_properties {
++    #[inline(always)]
++    pub(crate) fn get_indexed_data(&self, key: u32) -> Option<JsValue> {
++        let index = key as usize;
++        match &*self.indexed_properties {
+             IndexedProperties::DenseI32(properties) => {
+                 properties.get(index).copied().map(JsValue::from)
+             }
+             IndexedProperties::DenseF64(properties) => {
+                 properties.get(index).copied().map(JsValue::from)
+             }
+-            IndexedProperties::DenseElement(properties) => properties.get(index).cloned(),
+-            IndexedProperties::SparseProperty(_) | IndexedProperties::SparseElement(_) => None,
++            IndexedProperties::DenseElement(properties) => properties.get(index).cloned(),
++            sparse => Self::get_sparse_indexed_data(sparse, key),
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn get_sparse_indexed_data(storage: &IndexedProperties, key: u32) -> Option<JsValue> {
++        match storage {
++            IndexedProperties::SparseElement(properties) => properties.get(&key).cloned(),
++            IndexedProperties::SparseProperty(properties) => {
++                properties.get(&key)?.value().cloned()
++            }
++            IndexedProperties::DenseI32(_)
++            | IndexedProperties::DenseF64(_)
++            | IndexedProperties::DenseElement(_) => None,
++        }
++    }
++
++    #[inline]
++    pub(crate) fn set_existing_element(&mut self, key: u32, value: &JsValue) -> bool {
++        let index = key as usize;
++
++        match &mut *self.indexed_properties {
++            IndexedProperties::DenseI32(properties) => {
++                let Some(element) = properties.get_mut(index) else {
++                    return false;
++                };
++                let Some(integer) = value.as_i32() else {
++                    return self.set_existing_element_cold(key, value);
++                };
++                *element = integer;
++                true
++            }
++            IndexedProperties::DenseF64(properties) => {
++                let Some(element) = properties.get_mut(index) else {
++                    return false;
++                };
++                let Some(number) = value.as_number() else {
++                    return self.set_existing_element_cold(key, value);
++                };
++                *element = number;
++                true
++            }
++            IndexedProperties::DenseElement(properties) => {
++                let Some(element) = properties.get_mut(index) else {
++                    return false;
++                };
++                replace_dense_element(element, value);
++                true
++            }
++            _ => self.set_existing_element_cold(key, value),
+         }
+     }
+
+-    pub(crate) fn set_dense_property(&mut self, index: u32, value: &JsValue) -> bool {
+-        let index = index as usize;
++    #[cold]
++    #[inline(never)]
++    fn set_existing_element_cold(&mut self, key: u32, value: &JsValue) -> bool {
++        let index = key as usize;
+
+-        match &mut self.indexed_properties {
++        match &mut *self.indexed_properties {
+             IndexedProperties::DenseI32(properties) => {
+-                let Some(element) = properties.get_mut(index) else {
++                if index >= properties.len() {
+                     return false;
+-                };
+-
+-                // If it can fit in a i32 and the truncated version is
+-                // equal to the original then it is an integer.
+-                let is_rational_integer = |n: f64| n.to_bits() == f64::from(n as i32).to_bits();
+-
+-                let value = match value.variant() {
+-                    JsVariant::Integer32(n) => n,
+-                    JsVariant::Float64(n) if is_rational_integer(n) => n as i32,
+-                    JsVariant::Float64(value) => {
+-                        let mut properties = properties
+-                            .iter()
+-                            .copied()
+-                            .map(f64::from)
+-                            .collect::<ThinVec<_>>();
+-                        properties[index] = value;
+-                        self.indexed_properties = IndexedProperties::DenseF64(properties);
+-
+-                        return true;
+-                    }
+-                    _ => {
+-                        let mut properties = properties
+-                            .iter()
+-                            .copied()
+-                            .map(JsValue::from)
+-                            .collect::<ThinVec<_>>();
+-                        properties[index] = value.clone();
+-                        self.indexed_properties = IndexedProperties::DenseElement(properties);
+-
+-                        return true;
++                }
++                let converted = match value.as_number() {
++                    Some(n) if value.as_integer32().is_none() => {
++                        Self::dense_i32_to_f64(properties, index, n)
+                     }
++                    _ => Self::dense_i32_to_element(properties, index, value),
+                 };
+-
+-                *element = value;
++                *self.indexed_properties = converted;
+                 true
+             }
+             IndexedProperties::DenseF64(properties) => {
+-                let Some(element) = properties.get_mut(index) else {
++                if index >= properties.len() {
+                     return false;
+-                };
+-
+-                let Some(value) = value.as_number() else {
+-                    let mut properties = properties
+-                        .iter()
+-                        .copied()
+-                        .map(JsValue::from)
+-                        .collect::<ThinVec<_>>();
+-                    properties[index] = value.clone();
+-                    self.indexed_properties = IndexedProperties::DenseElement(properties);
++                }
++                let Some(number) = value.as_number() else {
++                    let converted = Self::dense_f64_to_element(properties, index, value);
++                    *self.indexed_properties = converted;
+                     return true;
+                 };
+-
+-                *element = value;
++                properties[index] = number;
+                 true
+             }
+             IndexedProperties::DenseElement(properties) => {
+                 let Some(element) = properties.get_mut(index) else {
+                     return false;
+                 };
++                replace_dense_element(element, value);
++                true
++            }
++            sparse => Self::set_sparse_existing_element(sparse, key, value),
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn dense_i32_to_f64(
++        properties: &ThinVec<i32>,
++        index: usize,
++        value: f64,
++    ) -> IndexedProperties {
++        let mut converted = properties
++            .iter()
++            .copied()
++            .map(f64::from)
++            .collect::<ThinVec<_>>();
++        converted[index] = value;
++        IndexedProperties::DenseF64(converted)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn dense_i32_to_element(
++        properties: &ThinVec<i32>,
++        index: usize,
++        value: &JsValue,
++    ) -> IndexedProperties {
++        let mut converted = properties
++            .iter()
++            .copied()
++            .map(JsValue::from)
++            .collect::<ThinVec<JsValue>>();
++        converted[index] = value.clone();
++        IndexedProperties::DenseElement(converted)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn dense_f64_to_element(
++        properties: &ThinVec<f64>,
++        index: usize,
++        value: &JsValue,
++    ) -> IndexedProperties {
++        let mut converted = properties
++            .iter()
++            .copied()
++            .map(JsValue::from)
++            .collect::<ThinVec<JsValue>>();
++        converted[index] = value.clone();
++        IndexedProperties::DenseElement(converted)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn set_sparse_existing_element(
++        storage: &mut IndexedProperties,
++        key: u32,
++        value: &JsValue,
++    ) -> bool {
++        // A hole may have an inherited setter, and an extension may have
++        // to grow length. Only replace existing default data properties.
++        match storage {
++            IndexedProperties::SparseElement(properties) => {
++                let Some(element) = properties.get_mut(&key) else {
++                    return false;
++                };
+                 *element = value.clone();
+                 true
+             }
+-            IndexedProperties::SparseProperty(_) | IndexedProperties::SparseElement(_) => false,
++            IndexedProperties::SparseProperty(_) => false,
++            IndexedProperties::DenseI32(_)
++            | IndexedProperties::DenseF64(_)
++            | IndexedProperties::DenseElement(_) => false,
+         }
+     }
+
+     /// Returns the vec of dense indexed properties if they exist.
+     pub(crate) fn to_dense_indexed_properties(&self) -> Option<ThinVec<JsValue>> {
+-        match &self.indexed_properties {
++        match &*self.indexed_properties {
+             IndexedProperties::DenseI32(properties) => {
+                 Some(properties.iter().copied().map(JsValue::from).collect())
+             }
+@@ -826,7 +1837,7 @@ impl PropertyMap {
+
+     /// Returns the vec of dense indexed properties if they exist.
+     pub(crate) fn dense_indexed_properties_mut(&mut self) -> Option<&mut ThinVec<JsValue>> {
+-        if let IndexedProperties::DenseElement(properties) = &mut self.indexed_properties {
++        if let IndexedProperties::DenseElement(properties) = &mut *self.indexed_properties {
+             Some(properties)
+         } else {
+             None
+@@ -1066,3 +2077,947 @@ impl ExactSizeIterator for IndexPropertyValues<'_> {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{JsObject, js_string};
++
++    #[test]
++    fn insert_new_data_matches_contains_key_then_insert() {
++        let key = PropertyKey::from(js_string!("a"));
++
++        let mut fast = PropertyMap::from_prototype_unique_shape(None);
++        assert!(fast.insert_new_data(&key, &JsValue::from(1)));
++
++        // The same property through the two-step path lands in the same shape and storage.
++        let mut slow = PropertyMap::from_prototype_unique_shape(None);
++        assert!(!slow.contains_key(&key));
++        slow.insert(
++            &key,
++            PropertyDescriptor::builder()
++                .value(1)
++                .writable(true)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++        assert_eq!(fast.shape.keys(), slow.shape.keys());
++        assert_eq!(fast.storage, slow.storage);
++
++        let descriptor = fast.get(&key).expect("the property is there");
++        assert_eq!(descriptor.value(), Some(&JsValue::from(1)));
++        assert_eq!(descriptor.writable(), Some(true));
++        assert_eq!(descriptor.enumerable(), Some(true));
++        assert_eq!(descriptor.configurable(), Some(true));
++
++        // A key that is already present changes nothing.
++        assert!(!fast.insert_new_data(&key, &JsValue::from(2)));
++        assert_eq!(
++            fast.get(&key).expect("still there").value(),
++            Some(&JsValue::from(1))
++        );
++
++        // A second named property takes the next slot.
++        let second = PropertyKey::from(js_string!("b"));
++        assert!(fast.insert_new_data(&second, &JsValue::from(2)));
++        assert_eq!(fast.storage.len(), 2);
++        assert_eq!(
++            fast.get(&second).expect("the property is there").value(),
++            Some(&JsValue::from(2))
++        );
++
++        // Canonical index keys go to the indexed map, not to the named storage.
++        let index = PropertyKey::from(js_string!("0"));
++        assert!(fast.insert_new_data(&index, &JsValue::from(3)));
++        assert_eq!(
++            fast.get(&index).expect("the element is there").value(),
++            Some(&JsValue::from(3))
++        );
++        assert_eq!(fast.storage.len(), 2);
++        assert!(!fast.insert_new_data(&index, &JsValue::from(4)));
++        assert_eq!(
++            fast.get(&index).expect("the element is there").value(),
++            Some(&JsValue::from(3))
++        );
++    }
++
++    #[test]
++    fn insert_new_data_reuses_a_cached_insert_transition() {
++        let key = PropertyKey::from(js_string!("a"));
++        let root = RootShape::default();
++
++        // The first map builds the insert transition from the shared prototype shape.
++        let mut first = PropertyMap::from_prototype_with_shared_shape(&root, None);
++        assert!(first.insert_new_data(&key, &JsValue::from(1)));
++
++        // The second map starts from the same shared shape and reuses that transition.
++        let mut second = PropertyMap::from_prototype_with_shared_shape(&root, None);
++        assert!(second.insert_new_data(&key, &JsValue::from(2)));
++
++        assert_eq!(first.shape.to_addr_usize(), second.shape.to_addr_usize());
++        assert_eq!(second.storage, vec![JsValue::from(2)]);
++        assert_eq!(
++            second.get(&key).expect("the property is there").value(),
++            Some(&JsValue::from(2))
++        );
++
++        // The key is present now, so a second insert reports it and keeps the value.
++        assert!(!second.insert_new_data(&key, &JsValue::from(3)));
++        assert_eq!(
++            second.get(&key).expect("still there").value(),
++            Some(&JsValue::from(2))
++        );
++        assert_eq!(second.storage.len(), 1);
++    }
++
++    #[test]
++    fn get_value_ref_borrows_data_property_values_only() {
++        let mut map = PropertyMap::from_prototype_unique_shape(None);
++
++        let data = PropertyKey::from(js_string!("data"));
++        map.insert(
++            &data,
++            PropertyDescriptor::builder()
++                .value(7)
++                .writable(true)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++        assert_eq!(map.get_value_ref(&data), Some(&JsValue::from(7)));
++
++        // An accessor slot stores the getter and setter, not a value.
++        let accessor = PropertyKey::from(js_string!("accessor"));
++        map.insert(
++            &accessor,
++            PropertyDescriptor::builder()
++                .get(JsObject::with_null_proto())
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++        assert_eq!(map.get(&accessor).expect("the accessor is there").value(), None);
++        assert_eq!(map.get_value_ref(&accessor), None);
++
++        // A missing key and an index key both have no borrowed value.
++        assert_eq!(
++            map.get_value_ref(&PropertyKey::from(js_string!("missing"))),
++            None
++        );
++        let index = PropertyKey::from(js_string!("0"));
++        map.insert(&index, PropertyDescriptor::builder().value(1).build());
++        assert_eq!(
++            map.get(&index).expect("the element is there").value(),
++            Some(&JsValue::from(1))
++        );
++        assert_eq!(map.get_value_ref(&index), None);
++
++        // The data property keeps its slot after both insertions.
++        assert_eq!(map.get_value_ref(&data), Some(&JsValue::from(7)));
++    }
++
++    #[test]
++    fn insert_new_data_rejects_a_change_attributes_transition() {
++        let key = PropertyKey::from(js_string!("x"));
++        let root = RootShape::default();
++
++        // A shared shape holding `x` as writable and configurable, but not enumerable.
++        let mut map = PropertyMap::from_prototype_with_shared_shape(&root, None);
++        map.shape = map.shape.insert_property_transition(TransitionKey {
++            property_key: key.clone(),
++            attributes: SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE,
++        });
++        map.storage.push(JsValue::from(1));
++
++        // Changing `x` to writable, enumerable and configurable records a forward transition
++        // under the same key `insert_new_data` looks up, but the resulting shape keeps the
++        // property count. Keep it alive so the transition's weak reference can be upgraded.
++        let change = map.shape.change_attributes_transition(TransitionKey {
++            property_key: key.clone(),
++            attributes: SlotAttributes::WRITABLE
++                | SlotAttributes::ENUMERABLE
++                | SlotAttributes::CONFIGURABLE,
++        });
++        assert_eq!(
++            change.shape.lookup(&key).map(|slot| slot.attributes),
++            Some(
++                SlotAttributes::WRITABLE
++                    | SlotAttributes::ENUMERABLE
++                    | SlotAttributes::CONFIGURABLE
++            )
++        );
++
++        // `insert_new_data` must not take the count-preserving transition and append a second
++        // value for `x`; it must report the property as present and leave storage alone.
++        assert!(!map.insert_new_data(&key, &JsValue::from(2)));
++        assert_eq!(map.storage.len(), 1);
++        assert_eq!(
++            map.get(&key).expect("the property is there").value(),
++            Some(&JsValue::from(1))
++        );
++    }
++
++    /// The value of a `Data` lookup, panicking for the other outcomes.
++    fn data_value(lookup: OwnPropertyLookup) -> JsValue {
++        match lookup {
++            OwnPropertyLookup::Data(value) => value,
++            OwnPropertyLookup::Descriptor => panic!("expected a data value, got a descriptor"),
++            OwnPropertyLookup::Missing => panic!("expected a data value, got a missing property"),
++        }
++    }
++
++    #[test]
++    fn lookup_indexed_reports_each_storage_kind() {
++        let mut map = PropertyMap::from_prototype_unique_shape(None);
++
++        *map.indexed_properties = IndexedProperties::DenseI32(vec![7, 8].into());
++        assert_eq!(data_value(map.lookup_indexed(1)), JsValue::from(8));
++        assert!(matches!(map.lookup_indexed(2), OwnPropertyLookup::Missing));
++
++        *map.indexed_properties = IndexedProperties::DenseF64(vec![1.5].into());
++        assert_eq!(data_value(map.lookup_indexed(0)), JsValue::from(1.5));
++
++        *map.indexed_properties = IndexedProperties::DenseElement(vec![JsValue::from(3)].into());
++        assert_eq!(data_value(map.lookup_indexed(0)), JsValue::from(3));
++
++        // Sparse storage keeps the same simple attributes as the dense kinds.
++        let mut sparse = FxHashMap::default();
++        sparse.insert(3, JsValue::from(9));
++        *map.indexed_properties = IndexedProperties::SparseElement(Box::new(sparse));
++        assert_eq!(data_value(map.lookup_indexed(3)), JsValue::from(9));
++        assert!(matches!(map.lookup_indexed(0), OwnPropertyLookup::Missing));
++
++        // A full descriptor may be an accessor or carry non-default attributes, so it keeps
++        // the `[[GetOwnProperty]]` path; an absent one is still missing.
++        let mut properties = FxHashMap::default();
++        properties.insert(4, PropertyDescriptor::builder().value(4).build());
++        *map.indexed_properties = IndexedProperties::SparseProperty(Box::new(properties));
++        assert!(matches!(
++            map.lookup_indexed(4),
++            OwnPropertyLookup::Descriptor
++        ));
++        assert!(matches!(map.lookup_indexed(5), OwnPropertyLookup::Missing));
++    }
++
++    #[test]
++    fn lookup_named_value_fills_the_slot_like_get_with_slot() {
++        let mut map = PropertyMap::from_prototype_unique_shape(None);
++        let data = PropertyKey::from(js_string!("data"));
++        let accessor = PropertyKey::from(js_string!("accessor"));
++        map.insert(
++            &data,
++            PropertyDescriptor::builder()
++                .value(7)
++                .writable(true)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++        map.insert(
++            &accessor,
++            PropertyDescriptor::builder()
++                .get(JsObject::with_null_proto())
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++
++        // The data path records the same slot as the descriptor path, so a caller's inline
++        // cache sees exactly what `[[GetOwnProperty]]` would have recorded.
++        let mut fast_slot = Slot::new();
++        assert_eq!(
++            data_value(map.lookup_named_value(&data, &mut fast_slot)),
++            JsValue::from(7)
++        );
++        let mut slow_slot = Slot::new();
++        assert!(map.get_with_slot(&data, &mut slow_slot).is_some());
++        assert_eq!(fast_slot, slow_slot);
++
++        // The inline cache bits already in the slot survive, which is how a prototype hop
++        // recorded by an earlier lookup reaches the cache.
++        let mut inherited_slot = Slot {
++            index: 0,
++            attributes: SlotAttributes::PROTOTYPE,
++        };
++        assert_eq!(
++            data_value(map.lookup_named_value(&data, &mut inherited_slot)),
++            JsValue::from(7)
++        );
++        assert_eq!(
++            inherited_slot.attributes,
++            SlotAttributes::PROTOTYPE | fast_slot.attributes
++        );
++
++        // An accessor and a missing key need the descriptor path; only the accessor records
++        // its slot, and the missing key leaves the slot alone.
++        let mut accessor_slot = Slot::new();
++        assert!(matches!(
++            map.lookup_named_value(&accessor, &mut accessor_slot),
++            OwnPropertyLookup::Descriptor
++        ));
++        let mut missing_slot = Slot::new();
++        assert!(matches!(
++            map.lookup_named_value(&PropertyKey::from(js_string!("missing")), &mut missing_slot),
++            OwnPropertyLookup::Missing
++        ));
++        assert_eq!(missing_slot, Slot::new());
++    }
++
++    #[test]
++    fn overwrite_indexed_data_value_writes_simple_storage_in_place() {
++        let mut map = PropertyMap::from_prototype_unique_shape(None);
++
++        // An integer element keeps `DenseI32` when the value fits.
++        *map.indexed_properties = IndexedProperties::DenseI32(vec![1, 2].into());
++        assert!(map.overwrite_indexed_data_value(1, &JsValue::from(9)));
++        assert!(matches!(
++            &*map.indexed_properties,
++            IndexedProperties::DenseI32(elements) if elements.as_slice() == [1, 9]
++        ));
++
++        // A float element moves the storage to `DenseF64`, as `insert` would.
++        *map.indexed_properties = IndexedProperties::DenseI32(vec![1].into());
++        assert!(map.overwrite_indexed_data_value(0, &JsValue::from(1.5)));
++        assert!(matches!(
++            &*map.indexed_properties,
++            IndexedProperties::DenseF64(elements) if elements.as_slice() == [1.5]
++        ));
++
++        // A non-numeric element moves `DenseF64` to `DenseElement`.
++        *map.indexed_properties = IndexedProperties::DenseF64(vec![1.5].into());
++        assert!(map.overwrite_indexed_data_value(0, &JsValue::from(js_string!("text"))));
++        assert!(matches!(
++            &*map.indexed_properties,
++            IndexedProperties::DenseElement(elements)
++                if elements.as_slice() == [JsValue::from(js_string!("text"))]
++        ));
++
++        // Sparse element storage takes the value directly.
++        let mut sparse = FxHashMap::default();
++        sparse.insert(2, JsValue::from(1));
++        *map.indexed_properties = IndexedProperties::SparseElement(Box::new(sparse));
++        assert!(map.overwrite_indexed_data_value(2, &JsValue::from(5)));
++        assert_eq!(data_value(map.lookup_indexed(2)), JsValue::from(5));
++
++        // A writable sparse descriptor keeps its other attributes.
++        let mut properties = FxHashMap::default();
++        properties.insert(
++            6,
++            PropertyDescriptor::builder()
++                .value(1)
++                .writable(true)
++                .enumerable(false)
++                .configurable(false)
++                .build(),
++        );
++        *map.indexed_properties = IndexedProperties::SparseProperty(Box::new(properties));
++        assert!(map.overwrite_indexed_data_value(6, &JsValue::from(2)));
++        let descriptor = map.get(&PropertyKey::from(6u32)).expect("element is there");
++        assert_eq!(descriptor.value(), Some(&JsValue::from(2)));
++        assert_eq!(descriptor.writable(), Some(true));
++        assert_eq!(descriptor.enumerable(), Some(false));
++        assert_eq!(descriptor.configurable(), Some(false));
++    }
++
++    #[test]
++    fn overwrite_indexed_data_value_rejects_everything_else() {
++        let mut map = PropertyMap::from_prototype_unique_shape(None);
++
++        // An index past the dense storage is absent, not an in-place write.
++        *map.indexed_properties = IndexedProperties::DenseI32(vec![1].into());
++        assert!(!map.overwrite_indexed_data_value(1, &JsValue::from(9)));
++        assert!(matches!(
++            &*map.indexed_properties,
++            IndexedProperties::DenseI32(elements) if elements.as_slice() == [1]
++        ));
++
++        // A missing sparse element and a missing sparse descriptor are absent too.
++        *map.indexed_properties = IndexedProperties::SparseElement(Box::default());
++        assert!(!map.overwrite_indexed_data_value(0, &JsValue::from(9)));
++        *map.indexed_properties = IndexedProperties::SparseProperty(Box::default());
++        assert!(!map.overwrite_indexed_data_value(0, &JsValue::from(9)));
++
++        // A non-writable data property keeps its value.
++        let mut properties = FxHashMap::default();
++        properties.insert(
++            0,
++            PropertyDescriptor::builder()
++                .value(1)
++                .writable(false)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++        *map.indexed_properties = IndexedProperties::SparseProperty(Box::new(properties));
++        assert!(!map.overwrite_indexed_data_value(0, &JsValue::from(9)));
++        assert_eq!(
++            map.get(&PropertyKey::from(0u32))
++                .expect("element is there")
++                .value(),
++            Some(&JsValue::from(1))
++        );
++
++        // An accessor keeps its getter and setter.
++        let getter = JsObject::with_null_proto();
++        let mut properties = FxHashMap::default();
++        properties.insert(
++            0,
++            PropertyDescriptor::builder()
++                .get(getter.clone())
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++        *map.indexed_properties = IndexedProperties::SparseProperty(Box::new(properties));
++        assert!(!map.overwrite_indexed_data_value(0, &JsValue::from(9)));
++        let descriptor = map.get(&PropertyKey::from(0u32)).expect("element is there");
++        assert_eq!(descriptor.get(), Some(&JsValue::from(getter)));
++        assert_eq!(descriptor.value(), None);
++    }
++
++    #[test]
++    fn property_map_trace_marks_shape_storage_and_indexed_properties() {
++        let prototype = JsObject::with_null_proto();
++        let data_value = JsObject::with_null_proto();
++        let getter = JsObject::with_null_proto();
++        let dense_element = JsObject::with_null_proto();
++        let sparse_element = JsObject::with_null_proto();
++        let sparse_getter = JsObject::with_null_proto();
++
++        let weaks = [
++            prototype.downgrade(),
++            data_value.downgrade(),
++            getter.downgrade(),
++            dense_element.downgrade(),
++            sparse_element.downgrade(),
++            sparse_getter.downgrade(),
++        ];
++
++        // The prototype, a named data property and a named accessor share one holder.
++        let mut named = PropertyMap::from_prototype_unique_shape(Some(prototype.clone()));
++        named.insert(
++            &PropertyKey::from(js_string!("data")),
++            PropertyDescriptor::builder()
++                .value(data_value.clone())
++                .writable(true)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++        named.insert(
++            &PropertyKey::from(js_string!("accessor")),
++            PropertyDescriptor::builder()
++                .get(getter.clone())
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++
++        // A map holds exactly one indexed storage kind, so each kind gets its own holder.
++        let mut dense = PropertyMap::from_prototype_unique_shape(None);
++        dense.insert(
++            &PropertyKey::from(0u32),
++            PropertyDescriptor::builder()
++                .value(dense_element.clone())
++                .writable(true)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++        assert!(matches!(
++            &*dense.indexed_properties,
++            IndexedProperties::DenseElement(_)
++        ));
++
++        let mut sparse = PropertyMap::from_prototype_unique_shape(None);
++        *sparse.indexed_properties = IndexedProperties::SparseElement(Box::default());
++        sparse.insert(
++            &PropertyKey::from(3u32),
++            PropertyDescriptor::builder()
++                .value(sparse_element.clone())
++                .writable(true)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++        assert!(matches!(
++            &*sparse.indexed_properties,
++            IndexedProperties::SparseElement(_)
++        ));
++
++        let mut sparse_property = PropertyMap::from_prototype_unique_shape(None);
++        sparse_property.insert(
++            &PropertyKey::from(0u32),
++            PropertyDescriptor::builder()
++                .get(sparse_getter.clone())
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++        assert!(matches!(
++            &*sparse_property.indexed_properties,
++            IndexedProperties::SparseProperty(_)
++        ));
++
++        let holders = [named, dense, sparse, sparse_property].map(|map| {
++            let holder = JsObject::with_null_proto();
++            *holder.borrow_mut().properties_mut() = map;
++            holder
++        });
++
++        // Only the holders' property maps reference the values from here on.
++        drop((
++            prototype,
++            data_value,
++            getter,
++            dense_element,
++            sparse_element,
++            sparse_getter,
++        ));
++
++        boa_gc::force_collect();
++        for weak in &weaks {
++            assert!(
++                weak.upgrade().is_some(),
++                "a reachable PropertyMap must keep its handles alive"
++            );
++        }
++
++        // Negative control: with the holders gone, nothing marks those values.
++        drop(holders);
++        boa_gc::force_collect();
++        boa_gc::force_collect();
++        for weak in &weaks {
++            assert!(
++                weak.upgrade().is_none(),
++                "an unreachable PropertyMap must not keep its handles alive"
++            );
++        }
++    }
++
++    #[test]
++    fn property_map_cycles_collect_through_custom_trace() {
++        let first = JsObject::with_null_proto();
++        let second = JsObject::with_null_proto();
++        let weak_first = first.downgrade();
++        let weak_second = second.downgrade();
++
++        // A cycle through named storage and dense indexed storage; neither refcount alone
++        // nor a trace that misses either half can free it.
++        first.borrow_mut().insert(
++            PropertyKey::from(js_string!("next")),
++            PropertyDescriptor::builder()
++                .value(second.clone())
++                .writable(true)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++        second.borrow_mut().insert(
++            PropertyKey::from(0u32),
++            PropertyDescriptor::builder()
++                .value(first.clone())
++                .writable(true)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++
++        boa_gc::force_collect();
++        assert!(weak_first.upgrade().is_some());
++        assert!(weak_second.upgrade().is_some());
++
++        drop(first);
++        drop(second);
++        boa_gc::force_collect();
++        boa_gc::force_collect();
++        assert!(weak_first.upgrade().is_none());
++        assert!(weak_second.upgrade().is_none());
++    }
++
++    #[test]
++    fn indexed_properties_is_empty_covers_every_storage_kind() {
++        assert!(IndexedProperties::default().is_empty());
++        assert!(!IndexedProperties::DenseI32(vec![1].into()).is_empty());
++        assert!(!IndexedProperties::DenseF64(vec![1.5].into()).is_empty());
++        assert!(!IndexedProperties::DenseElement(vec![JsValue::from(1)].into()).is_empty());
++        assert!(IndexedProperties::SparseElement(Box::default()).is_empty());
++        assert!(IndexedProperties::SparseProperty(Box::default()).is_empty());
++    }
++
++    #[test]
++    fn property_map_trace_handles_mixed_primitives_and_objects() {
++        let kept = JsObject::with_null_proto();
++        let weak_kept = kept.downgrade();
++
++        let holder = JsObject::with_null_proto();
++        {
++            let mut object = holder.borrow_mut();
++            let map = object.properties_mut();
++            for (name, value) in [
++                ("number", JsValue::from(1)),
++                ("float", JsValue::from(1.5)),
++                ("bool", JsValue::from(true)),
++                ("null", JsValue::null()),
++                ("undefined", JsValue::undefined()),
++                ("string", JsValue::from(js_string!("s"))),
++                ("object", JsValue::from(kept.clone())),
++            ] {
++                map.insert(
++                    &PropertyKey::from(js_string!(name)),
++                    PropertyDescriptor::builder()
++                        .value(value)
++                        .writable(true)
++                        .enumerable(true)
++                        .configurable(true)
++                        .build(),
++                );
++            }
++            // Dense element storage with an object handle next to primitives.
++            map.insert(
++                &PropertyKey::from(0u32),
++                PropertyDescriptor::builder()
++                    .value(kept.clone())
++                    .writable(true)
++                    .enumerable(true)
++                    .configurable(true)
++                    .build(),
++            );
++            map.insert(
++                &PropertyKey::from(1u32),
++                PropertyDescriptor::builder()
++                    .value(2)
++                    .writable(true)
++                    .enumerable(true)
++                    .configurable(true)
++                    .build(),
++            );
++        }
++        drop(kept);
++
++        boa_gc::force_collect();
++        assert!(
++            weak_kept.upgrade().is_some(),
++            "primitive siblings must not hide object handles from the trace"
++        );
++
++        // Negative control: once the holder is gone, the object must be collected.
++        drop(holder);
++        boa_gc::force_collect();
++        boa_gc::force_collect();
++        assert!(
++            weak_kept.upgrade().is_none(),
++            "an unreachable mixed PropertyMap must not keep object handles alive"
++        );
++    }
++
++    #[test]
++    fn insert_with_slot_handles_data_accessor_and_attribute_transitions() {
++        let root = RootShape::default();
++        let mut map = PropertyMap::from_prototype_with_shared_shape(&root, None);
++        let key = PropertyKey::from(js_string!("x"));
++        let data_attributes = SlotAttributes::WRITABLE
++            | SlotAttributes::ENUMERABLE
++            | SlotAttributes::CONFIGURABLE;
++
++        // A new data property on a shared shape appends one storage slot.
++        let mut slot = Slot::new();
++        assert!(!map.insert_with_slot(
++            &key,
++            PropertyDescriptor::builder()
++                .value(1)
++                .writable(true)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++            &mut slot,
++        ));
++        assert_eq!(slot.index, 0);
++        assert_eq!(slot.attributes, data_attributes);
++        assert_eq!(map.storage, vec![JsValue::from(1)]);
++
++        // Updating an existing data property keeps its slot and replaces the value.
++        let mut slot = Slot::new();
++        assert!(map.insert_with_slot(
++            &key,
++            PropertyDescriptor::builder()
++                .value(2)
++                .writable(true)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++            &mut slot,
++        ));
++        assert_eq!(slot.index, 0);
++        assert_eq!(map.storage, vec![JsValue::from(2)]);
++
++        // A width-preserving attribute change keeps storage length and updates attributes.
++        let mut slot = Slot::new();
++        assert!(map.insert_with_slot(
++            &key,
++            PropertyDescriptor::builder()
++                .value(3)
++                .writable(false)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++            &mut slot,
++        ));
++        assert_eq!(slot.index, 0);
++        assert_eq!(map.storage.len(), 1);
++        let descriptor = map.get(&key).expect("the property is there");
++        assert_eq!(descriptor.value(), Some(&JsValue::from(3)));
++        assert_eq!(descriptor.writable(), Some(false));
++
++        // Data to accessor inserts a second storage slot for the setter.
++        let getter = JsObject::with_null_proto();
++        let mut slot = Slot::new();
++        assert!(map.insert_with_slot(
++            &key,
++            PropertyDescriptor::builder()
++                .get(getter.clone())
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++            &mut slot,
++        ));
++        assert_eq!(slot.index, 0);
++        assert_eq!(map.storage.len(), 2);
++        let descriptor = map.get(&key).expect("the accessor is there");
++        assert_eq!(descriptor.get(), Some(&JsValue::from(getter)));
++        assert_eq!(descriptor.value(), None);
++
++        // Accessor to data removes the extra slot and writes the value in place.
++        let mut slot = Slot::new();
++        assert!(map.insert_with_slot(
++            &key,
++            PropertyDescriptor::builder()
++                .value(4)
++                .writable(true)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++            &mut slot,
++        ));
++        assert_eq!(slot.index, 0);
++        assert_eq!(map.storage, vec![JsValue::from(4)]);
++        let descriptor = map.get(&key).expect("the data property is there");
++        assert_eq!(descriptor.value(), Some(&JsValue::from(4)));
++        assert_eq!(descriptor.writable(), Some(true));
++    }
++
++    #[test]
++    fn insert_with_slot_handles_unique_shapes_and_index_keys() {
++        let mut map = PropertyMap::from_prototype_unique_shape(None);
++        let data = PropertyKey::from(js_string!("a"));
++        let accessor = PropertyKey::from(js_string!("b"));
++        let data_attributes = SlotAttributes::WRITABLE
++            | SlotAttributes::ENUMERABLE
++            | SlotAttributes::CONFIGURABLE;
++
++        let mut slot = Slot::new();
++        assert!(!map.insert_with_slot(
++            &data,
++            PropertyDescriptor::builder()
++                .value(10)
++                .writable(true)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++            &mut slot,
++        ));
++        assert_eq!(slot.index, 0);
++        assert_eq!(slot.attributes, data_attributes);
++
++        let getter = JsObject::with_null_proto();
++        let setter = JsObject::with_null_proto();
++        let mut slot = Slot::new();
++        assert!(!map.insert_with_slot(
++            &accessor,
++            PropertyDescriptor::builder()
++                .get(getter.clone())
++                .set(setter.clone())
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++            &mut slot,
++        ));
++        assert_eq!(slot.index, 1);
++        assert_eq!(map.storage.len(), 3);
++        let descriptor = map.get(&accessor).expect("the accessor is there");
++        assert_eq!(descriptor.get(), Some(&JsValue::from(getter)));
++        assert_eq!(descriptor.set(), Some(&JsValue::from(setter)));
++
++        // Attribute change on a unique shape keeps the slot and rewrites the value.
++        let mut slot = Slot::new();
++        assert!(map.insert_with_slot(
++            &data,
++            PropertyDescriptor::builder()
++                .value(11)
++                .writable(false)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++            &mut slot,
++        ));
++        assert_eq!(slot.index, 0);
++        assert_eq!(map.storage.len(), 3);
++        let descriptor = map.get(&data).expect("the data property is there");
++        assert_eq!(descriptor.value(), Some(&JsValue::from(11)));
++        assert_eq!(descriptor.writable(), Some(false));
++
++        // Index keys take the indexed-storage path through the same entry point.
++        let index = PropertyKey::from(0u32);
++        let mut slot = Slot::new();
++        assert!(!map.insert_with_slot(
++            &index,
++            PropertyDescriptor::builder()
++                .value(7)
++                .writable(true)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++            &mut slot,
++        ));
++        assert_eq!(map.get_indexed_data(0), Some(JsValue::from(7)));
++    }
++
++    #[test]
++    fn indexed_data_access_covers_dense_and_sparse_storage() {
++        let mut map = PropertyMap::from_prototype_unique_shape(None);
++
++        // DenseI32 reads, in-place integer updates, and rational float updates.
++        *map.indexed_properties = IndexedProperties::DenseI32(vec![1, 2].into());
++        assert_eq!(map.get_indexed_data(1), Some(JsValue::from(2)));
++        assert_eq!(map.get_indexed_data(2), None);
++        assert!(map.set_existing_element(1, &JsValue::from(9)));
++        assert!(matches!(
++            &*map.indexed_properties,
++            IndexedProperties::DenseI32(values) if values.as_slice() == [1, 9]
++        ));
++        assert!(map.set_existing_element(0, &JsValue::from(3.0)));
++        assert!(matches!(
++            &*map.indexed_properties,
++            IndexedProperties::DenseI32(values) if values.as_slice() == [3, 9]
++        ));
++
++        // A non-integer float upgrades DenseI32 to DenseF64.
++        assert!(map.set_existing_element(0, &JsValue::from(1.5)));
++        assert_eq!(map.get_indexed_data(0), Some(JsValue::from(1.5)));
++        assert!(matches!(
++            &*map.indexed_properties,
++            IndexedProperties::DenseF64(values) if values.as_slice() == [1.5, 9.0]
++        ));
++        assert!(!map.set_existing_element(2, &JsValue::from(1.0)));
++
++        // DenseF64 updates in place and upgrades to DenseElement for a non-number.
++        assert!(map.set_existing_element(1, &JsValue::from(2.25)));
++        assert_eq!(map.get_indexed_data(1), Some(JsValue::from(2.25)));
++        assert!(map.set_existing_element(0, &JsValue::from(js_string!("x"))));
++        assert_eq!(
++            map.get_indexed_data(0),
++            Some(JsValue::from(js_string!("x")))
++        );
++        assert!(matches!(
++            &*map.indexed_properties,
++            IndexedProperties::DenseElement(values) if values.len() == 2
++        ));
++
++        // DenseElement reads and writes in place.
++        assert!(map.set_existing_element(1, &JsValue::from(js_string!("y"))));
++        assert_eq!(
++            map.get_indexed_data(1),
++            Some(JsValue::from(js_string!("y")))
++        );
++        assert_eq!(map.get_indexed_data(2), None);
++
++        // SparseElement reads and updates only existing keys.
++        let mut sparse = FxHashMap::default();
++        sparse.insert(4, JsValue::from(7));
++        *map.indexed_properties = IndexedProperties::SparseElement(Box::new(sparse));
++        assert_eq!(map.get_indexed_data(4), Some(JsValue::from(7)));
++        assert_eq!(map.get_indexed_data(5), None);
++        assert!(map.set_existing_element(4, &JsValue::from(8)));
++        assert_eq!(map.get_indexed_data(4), Some(JsValue::from(8)));
++        assert!(!map.set_existing_element(5, &JsValue::from(8)));
++
++        // SparseProperty reads its value but rejects the simple data write path.
++        let mut properties = FxHashMap::default();
++        properties.insert(6, PropertyDescriptor::builder().value(11).build());
++        *map.indexed_properties = IndexedProperties::SparseProperty(Box::new(properties));
++        assert_eq!(map.get_indexed_data(6), Some(JsValue::from(11)));
++        assert_eq!(map.get_indexed_data(7), None);
++        assert!(!map.set_existing_element(6, &JsValue::from(12)));
++        assert_eq!(map.get_indexed_data(6), Some(JsValue::from(11)));
++    }
++
++    #[test]
++    fn property_map_trace_keeps_objects_after_primitive_slots() {
++        let kept = JsObject::with_null_proto();
++        let weak_kept = kept.downgrade();
++
++        let holder = JsObject::with_null_proto();
++        {
++            let mut object = holder.borrow_mut();
++            let map = object.properties_mut();
++            for index in 0..32u32 {
++                let name = format!("p{index}");
++                map.insert(
++                    &PropertyKey::from(js_string!(name)),
++                    PropertyDescriptor::builder()
++                        .value(index)
++                        .writable(true)
++                        .enumerable(true)
++                        .configurable(true)
++                        .build(),
++                );
++            }
++            map.insert(
++                &PropertyKey::from(js_string!("object")),
++                PropertyDescriptor::builder()
++                    .value(kept.clone())
++                    .writable(true)
++                    .enumerable(true)
++                    .configurable(true)
++                    .build(),
++            );
++            for index in 0..32u32 {
++                map.insert(
++                    &PropertyKey::from(index),
++                    PropertyDescriptor::builder()
++                        .value(index)
++                        .writable(true)
++                        .enumerable(true)
++                        .configurable(true)
++                        .build(),
++                );
++            }
++            map.insert(
++                &PropertyKey::from(32u32),
++                PropertyDescriptor::builder()
++                    .value(kept.clone())
++                    .writable(true)
++                    .enumerable(true)
++                    .configurable(true)
++                    .build(),
++            );
++        }
++        drop(kept);
++
++        boa_gc::force_collect();
++        assert!(
++            weak_kept.upgrade().is_some(),
++            "primitive slots before object handles must not hide them from the trace"
++        );
++
++        // Negative control: once the holder is gone, the object must be collected.
++        drop(holder);
++        boa_gc::force_collect();
++        boa_gc::force_collect();
++        assert!(
++            weak_kept.upgrade().is_none(),
++            "an unreachable mixed PropertyMap must not keep object handles alive"
++        );
++    }
++}
+diff --git a/src/property/mod.rs b/src/property/mod.rs
+index 4bad2a2..040218d 100644
+--- a/src/property/mod.rs
++++ b/src/property/mod.rs
+@@ -624,6 +624,11 @@ pub enum PropertyKey {
+ }
+
+ /// Utility function for parsing [`PropertyKey`].
++///
++/// Kept out of line: callers fast-reject every string that cannot be an index before calling
++/// this, so the hot path stays small and this only runs for digit-leading strings.
++#[cold]
++#[inline(never)]
+ fn parse_u32_index<I, T>(mut input: I) -> Option<NonMaxU32>
+ where
+     I: Iterator<Item = T> + ExactSizeIterator + FusedIterator,
+@@ -695,7 +700,21 @@ impl From<JsStr<'_>> for PropertyKey {
+ impl From<JsString> for PropertyKey {
+     #[inline]
+     fn from(string: JsString) -> Self {
+-        parse_u32_index(string.as_str().iter()).map_or(Self::String(string), Self::Index)
++        // Fast reject: an array index is 1 to 10 ASCII digits, so every other string (an
++        // identifier, in almost every call) skips `parse_u32_index` entirely.
++        let string_str = string.as_str();
++        let len = string_str.len();
++        if len == 0 || len > 10 {
++            return Self::String(string);
++        }
++
++        const CHAR_ZERO: u16 = b'0' as u16;
++        const CHAR_NINE: u16 = b'9' as u16;
++        if !matches!(string_str.get(0), Some(first) if (CHAR_ZERO..=CHAR_NINE).contains(&first)) {
++            return Self::String(string);
++        }
++
++        parse_u32_index(string_str.iter()).map_or(Self::String(string), Self::Index)
+     }
+ }
+
+@@ -832,3 +851,54 @@ pub(crate) enum PropertyNameKind {
+     Value,
+     KeyAndValue,
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{JsString, PropertyKey, js_string};
++
++    fn string_key(value: &str) -> PropertyKey {
++        JsString::from(value).into()
++    }
++
++    /// Only canonical `u32` array index strings become [`PropertyKey::Index`]; everything the
++    /// fast reject lets through has to agree with `parse_u32_index`.
++    #[test]
++    fn from_js_string_only_indexes_canonical_u32_strings() {
++        assert_eq!(string_key("0"), PropertyKey::from(0_u32));
++        assert_eq!(string_key("42"), PropertyKey::from(42_u32));
++        assert_eq!(
++            string_key("4294967294"),
++            PropertyKey::from(4_294_967_294_u32)
++        );
++
++        for string in [
++            // `u32::MAX` is not a valid array index.
++            "4294967295",
++            // Leading zeros are not canonical.
++            "01",
++            // Not a number at all, or longer than any `u32`.
++            "",
++            "id",
++            "12345678901",
++            "1a",
++            "-1",
++            " 1",
++        ] {
++            assert_eq!(
++                string_key(string),
++                PropertyKey::String(JsString::from(string)),
++                "{string:?} must stay a string key"
++            );
++        }
++    }
++
++    /// A UTF-16 digit is not an ASCII digit, so it must never be parsed as an index.
++    #[test]
++    fn from_js_string_rejects_utf16_digits() {
++        let string = js_string!("\u{0661}\u{0662}");
++        assert_eq!(
++            PropertyKey::from(string.clone()),
++            PropertyKey::String(string)
++        );
++    }
++}

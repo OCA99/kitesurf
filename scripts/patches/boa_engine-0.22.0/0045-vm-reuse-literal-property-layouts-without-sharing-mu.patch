@@ -1,0 +1,1000 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 15:25:50 +0000
+Subject: [PATCH] vm: reuse literal property layouts without sharing mutable
+ results
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Repeated literals can reuse their layouts, but property definitions still have to respect order, duplicate keys, fresh identities and holes.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/vm/opcode/define/mod.rs          |  12 +-
+ src/vm/opcode/define/own_property.rs | 311 +++++++++++++++++++++++----
+ src/vm/opcode/templates/mod.rs       | 280 ++++++++++++++++++------
+ src/vm/tests.rs                      | 250 +++++++++++++++++++++
+ 4 files changed, 743 insertions(+), 110 deletions(-)
+
+diff --git a/src/vm/opcode/define/mod.rs b/src/vm/opcode/define/mod.rs
+index fd1184e..c6f5236 100644
+--- a/src/vm/opcode/define/mod.rs
++++ b/src/vm/opcode/define/mod.rs
+@@ -21,8 +21,8 @@ impl DefVar {
+         let binding_locator = context.vm.frame().code_block.body().bindings[usize::from(index)].clone();
+
+         {
+-            let frame = context.vm.frame_mut();
+-            let global = frame.realm.environment();
++            let (frame, realm) = context.vm.frame_mut_with_realm();
++            let global = realm.environment();
+             frame.environments.put_value_if_uninitialized(
+                 binding_locator.scope(),
+                 binding_locator.binding_index(),
+@@ -52,8 +52,8 @@ impl DefEvalVar {
+         }
+
+         {
+-            let frame = context.vm.frame_mut();
+-            let global = frame.realm.environment();
++            let (frame, realm) = context.vm.frame_mut_with_realm();
++            let global = realm.environment();
+             frame.environments.put_value_if_uninitialized(
+                 binding_locator.scope(),
+                 binding_locator.binding_index(),
+@@ -121,8 +121,8 @@ impl PutLexicalValue {
+         let value = context.vm.get_register(value.into()).clone();
+         let binding_locator = context.vm.frame().code_block.body().bindings[usize::from(index)].clone();
+         {
+-            let frame = context.vm.frame_mut();
+-            let global = frame.realm.environment();
++            let (frame, realm) = context.vm.frame_mut_with_realm();
++            let global = realm.environment();
+             frame.environments.put_lexical_value(
+                 binding_locator.scope(),
+                 binding_locator.binding_index(),
+diff --git a/src/vm/opcode/define/own_property.rs b/src/vm/opcode/define/own_property.rs
+index e3c8c5a..8e8b2bc 100644
+--- a/src/vm/opcode/define/own_property.rs
++++ b/src/vm/opcode/define/own_property.rs
+@@ -1,9 +1,17 @@
+ use crate::{
+-    Context, JsNativeError, JsResult,
+-    object::internal_methods::InternalMethodPropertyContext,
+-    property::PropertyDescriptor,
++    Context, JsNativeError, JsObject, JsResult, JsValue,
++    object::{
++        internal_methods::{InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS},
++        shape::{shared_shape::TransitionKey, slot::SlotAttributes},
++    },
++    property::{PropertyDescriptor, PropertyKey},
+     vm::opcode::{IndexOperand, Operation, RegisterOperand},
+ };
++use std::ptr;
++
++// The `run_loop` fast path below only exists without the fuzz/trace instrumentation.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++use crate::JsString;
+
+ /// `DefineOwnPropertyByName` implements the Opcode Operation for `Opcode::DefineOwnPropertyByName`
+ ///
+@@ -18,26 +26,140 @@ impl DefineOwnPropertyByName {
+         (object, value, index): (RegisterOperand, RegisterOperand, IndexOperand),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        let object = context.vm.get_register(object.into()).clone();
+-        let value = context.vm.get_register(value.into()).clone();
+         let name = context
+             .vm
+             .frame()
+             .code_block()
+             .constant_string(index.into());
+-        let object = object.to_object(context)?;
+-        object.__define_own_property__(
+-            &name.into(),
+-            PropertyDescriptor::builder()
+-                .value(value.clone())
+-                .writable(true)
+-                .enumerable(true)
+-                .configurable(true)
+-                .build(),
+-            &mut InternalMethodPropertyContext::new(context),
+-        )?;
+-        Ok(())
++        let key = PropertyKey::from(name);
++        // The object-literal case: a new property on a plain, extensible object. The register
++        // borrows are enough here, so the fast path clones neither the object nor the value
++        // before it knows the property is absent.
++        let defined = context.vm.get_register(object.into()).with_object(|object| {
++            define_new_data_property(
++                object,
++                &key,
++                context.vm.get_register(value.into()),
++            )
++        });
++        if defined == Some(true) {
++            return Ok(());
++        }
++        define_own_property_slow(object, value, &key, context)
++    }
++}
++
++/// The internal-method path of [`DefineOwnPropertyByName`], kept out of the inlined fast path.
++///
++/// Outlining it keeps `handle_define_own_property_by_name`'s hot frame to the property-map
++/// check instead of carrying the descriptor builder, the object clone and the
++/// `__define_own_property__` call with it.
++#[cold]
++#[inline(never)]
++fn define_own_property_slow(
++    object: RegisterOperand,
++    value: RegisterOperand,
++    key: &PropertyKey,
++    context: &mut Context,
++) -> JsResult<()> {
++    let object = context.vm.get_register(object.into()).clone();
++    let value = context.vm.get_register(value.into()).clone();
++    let object = object.to_object(context)?;
++    object.__define_own_property__(
++        key,
++        PropertyDescriptor::builder()
++            .value(value)
++            .writable(true)
++            .enumerable(true)
++            .configurable(true)
++            .build(),
++        &mut InternalMethodPropertyContext::new(context),
++    )?;
++    Ok(())
++}
++
++/// [`DefineOwnPropertyByName`]'s object-literal fast path, for `run_loop`'s inline arm.
++///
++/// The arm holds the register base and the decoded operands already, so this takes the two
++/// register values and the constant name instead of a `Context` to walk the frame again.
++/// Returns `false` for anything the fast path does not cover, which leaves the handler to
++/// repeat the check and then take the internal-method path.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++pub(crate) fn define_new_data_property_by_name(
++    object: &JsValue,
++    value: &JsValue,
++    name: JsString,
++) -> bool {
++    let Some(object) = object.as_object() else {
++        return false;
++    };
++    define_new_data_property(&object, &PropertyKey::from(name), value)
++}
++
++/// Whether `object` uses the ordinary internal methods that the fast path replicates.
++///
++/// `ordinary_define_own_property` reaches `[[GetOwnProperty]]`, `[[IsExtensible]]` and
++/// `[[DefineOwnProperty]]`, and the fast path stands in for all three with the property map, so
++/// all three must be the ordinary ones. The table itself is a `const`, copied into each use
++/// site, so its address differs between sites; the functions it holds are the same.
++pub(crate) fn has_ordinary_property_methods(object: &JsObject) -> bool {
++    let methods = object.vtable();
++    ptr::fn_addr_eq(
++        methods.__define_own_property__,
++        ORDINARY_INTERNAL_METHODS.__define_own_property__,
++    ) && ptr::fn_addr_eq(
++        methods.__get_own_property__,
++        ORDINARY_INTERNAL_METHODS.__get_own_property__,
++    ) && ptr::fn_addr_eq(
++        methods.__is_extensible__,
++        ORDINARY_INTERNAL_METHODS.__is_extensible__,
++    )
++}
++
++/// Defines `key` on `object` as a new writable, enumerable and configurable data property, which
++/// is what `ordinary_define_own_property` does for an absent property on an extensible object.
++///
++/// Returns `false` for anything that needs the internal-method path: an exotic object, a
++/// non-extensible one, or one that already has `key`.
++fn define_new_data_property(object: &JsObject, key: &PropertyKey, value: &JsValue) -> bool {
++    if !has_ordinary_property_methods(object) {
++        return false;
+     }
++    let mut object = object.borrow_mut();
++    object.extensible() && object.properties.insert_new_data(key, value)
++}
++
++/// [`define_new_data_property`] for other attributes, taking ownership of the value so the
++/// caller's only handle clone lands directly in the property storage. Returns the value back
++/// for anything that needs the internal-method path.
++pub(crate) fn define_new_data_property_owned(
++    object: &JsObject,
++    key: &PropertyKey,
++    value: JsValue,
++    attributes: SlotAttributes,
++) -> Result<(), JsValue> {
++    if !has_ordinary_property_methods(object) {
++        return Err(value);
++    }
++    let mut object = object.borrow_mut();
++    if !object.extensible() {
++        return Err(value);
++    }
++    let properties = object.properties_mut();
++    if matches!(key, PropertyKey::Index(_)) || properties.shape.lookup(key).is_some() {
++        return Err(value);
++    }
++    let transition_key = TransitionKey {
++        property_key: key.clone(),
++        attributes,
++    };
++    let next = properties.shape.insert_property_transition(transition_key);
++    properties.replace_shape(next);
++    if properties.storage.capacity() == 0 {
++        properties.storage.reserve_exact(2);
++    }
++    properties.storage.push(value);
++    Ok(())
+ }
+
+ impl Operation for DefineOwnPropertyByName {
+@@ -59,32 +181,147 @@ impl DefineOwnPropertyByValue {
+         (value, key, object): (RegisterOperand, RegisterOperand, RegisterOperand),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        let value = context.vm.get_register(value.into()).clone();
+-        let key = context.vm.get_register(key.into()).clone();
+-        let object = context.vm.get_register(object.into()).clone();
+-        let object = object.to_object(context)?;
+-        let key = key.to_property_key(context)?;
+-        let success = object.__define_own_property__(
+-            &key,
+-            PropertyDescriptor::builder()
+-                .value(value.clone())
+-                .writable(true)
+-                .enumerable(true)
+-                .configurable(true)
+-                .build(),
+-            &mut InternalMethodPropertyContext::new(context),
+-        )?;
+-        if !success {
+-            return Err(JsNativeError::typ()
+-                .with_message("failed to defined own property")
+-                .into());
++        // A computed property definition whose key is already a property key (`ToPropertyKey`
++        // ran before the opcode) and whose target is a plain object: insert the new data
++        // property without cloning the object or building a descriptor.
++        let fast_key = {
++            let key_value = context.vm.get_register(key.into());
++            match key_value.variant() {
++                crate::value::JsVariant::String(string) => {
++                    Some(PropertyKey::from(string.clone()))
++                }
++                crate::value::JsVariant::Symbol(symbol) => {
++                    Some(PropertyKey::from(symbol.clone()))
++                }
++                crate::value::JsVariant::Integer32(integer) => {
++                    Some(PropertyKey::from(integer))
++                }
++                _ => None,
++            }
++        };
++        let Some(property_key) = fast_key else {
++            return define_own_property_by_value_slow(value, key, object, context);
++        };
++        let target = context.vm.get_register(object.into()).with_object(|target| {
++            if define_new_data_property(
++                target,
++                &property_key,
++                context.vm.get_register(value.into()),
++            ) {
++                None
++            } else {
++                Some(target.clone())
++            }
++        });
++        match target {
++            Some(None) => Ok(()),
++            Some(Some(target)) => {
++                let value = context.vm.get_register(value.into()).clone();
++                define_own_property_by_value_with_key(target, value, property_key, context)
++            }
++            None => {
++                let object = context.vm.get_register(object.into()).clone();
++                let object = object.to_object(context)?;
++                let value = context.vm.get_register(value.into()).clone();
++                define_own_property_by_value_with_key(object, value, property_key, context)
++            }
+         }
+-        Ok(())
+     }
+ }
+
++/// The internal-method path of [`DefineOwnPropertyByValue`] for a primitive target or a key
++/// that still needs conversion, kept out of the inlined fast path.
++#[cold]
++#[inline(never)]
++fn define_own_property_by_value_slow(
++    value: RegisterOperand,
++    key: RegisterOperand,
++    object: RegisterOperand,
++    context: &mut Context,
++) -> JsResult<()> {
++    let value = context.vm.get_register(value.into()).clone();
++    let key = context.vm.get_register(key.into()).clone();
++    let object = context.vm.get_register(object.into()).clone();
++    let object = object.to_object(context)?;
++    let key = key.to_property_key(context)?;
++    define_own_property_by_value_with_key(object, value, key, context)
++}
++
++/// Defines `key` on `object` through the object's own internal method, throwing when the
++/// definition reports failure.
++#[cold]
++#[inline(never)]
++fn define_own_property_by_value_with_key(
++    object: JsObject,
++    value: JsValue,
++    key: PropertyKey,
++    context: &mut Context,
++) -> JsResult<()> {
++    let success = object.__define_own_property__(
++        &key,
++        PropertyDescriptor::builder()
++            .value(value)
++            .writable(true)
++            .enumerable(true)
++            .configurable(true)
++            .build(),
++        &mut InternalMethodPropertyContext::new(context),
++    )?;
++    if !success {
++        return Err(JsNativeError::typ()
++            .with_message("failed to defined own property")
++            .into());
++    }
++    Ok(())
++}
++
+ impl Operation for DefineOwnPropertyByValue {
+     const NAME: &'static str = "DefineOwnPropertyByValue";
+     const INSTRUCTION: &'static str = "INST - DefineOwnPropertyByValue";
+     const COST: u8 = 4;
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{JsObject, TestAction, js_string, object::builtins::JsArray, run_test_actions};
++
++    #[test]
++    fn fast_path_guards() {
++        run_test_actions([TestAction::inspect_context(|context| {
++            let key = PropertyKey::from(js_string!("a"));
++            let value = JsValue::from(1);
++
++            // A new property on a plain, extensible object takes the fast path, with the same
++            // attributes `ordinary_define_own_property` gives it.
++            let plain = JsObject::with_null_proto();
++            assert!(has_ordinary_property_methods(&plain));
++            assert!(define_new_data_property(&plain, &key, &value));
++            assert_eq!(plain.get(key.clone(), context).unwrap(), value);
++            let descriptor = plain.borrow().properties.get(&key).unwrap();
++            assert_eq!(descriptor.writable(), Some(true));
++            assert_eq!(descriptor.enumerable(), Some(true));
++            assert_eq!(descriptor.configurable(), Some(true));
++
++            // An existing property falls back to the internal method.
++            assert!(!define_new_data_property(&plain, &key, &value));
++
++            // A canonical index key is inserted like any other key.
++            let index = PropertyKey::from(js_string!("0"));
++            let indexed = JsObject::with_null_proto();
++            assert!(define_new_data_property(&indexed, &index, &value));
++            assert_eq!(indexed.get(0u32, context).unwrap(), value);
++
++            // So does a non-extensible object, and nothing is defined.
++            let frozen = JsObject::with_null_proto();
++            frozen.borrow_mut().set_extensible(false);
++            assert!(!define_new_data_property(&frozen, &key, &value));
++            assert!(frozen.borrow().properties.get(&key).is_none());
++
++            // And an exotic object, which has internal methods of its own.
++            let array = JsObject::from(JsArray::from_iter([value.clone()], context));
++            assert!(!define_new_data_property(&array, &key, &value));
++            assert!(array.borrow().properties.get(&key).is_none());
++        })]);
++    }
++}
+diff --git a/src/vm/opcode/templates/mod.rs b/src/vm/opcode/templates/mod.rs
+index f01c2a1..a2bd0fb 100644
+--- a/src/vm/opcode/templates/mod.rs
++++ b/src/vm/opcode/templates/mod.rs
+@@ -1,10 +1,13 @@
+-use super::RegisterOperand;
++use super::{
++    RegisterOperand,
++    define::class::{clone_js_object, clone_register},
++};
+ use crate::{
+-    Context, JsExpect, JsResult,
++    Context, JsError, JsExpect, JsNativeError, JsObject, JsResult, JsValue,
+     builtins::array::Array,
+     js_string,
+-    object::IntegrityLevel,
+-    property::PropertyDescriptor,
++    object::{IntegrityLevel, internal_methods::InternalMethodPropertyContext},
++    property::{PropertyDescriptor, PropertyKey},
+     vm::opcode::{Address, Operation},
+ };
+ use thin_vec::ThinVec;
+@@ -35,6 +38,211 @@ impl Operation for TemplateLookup {
+     const COST: u8 = 3;
+ }
+
++/// Creates the cooked and raw arrays for a tagged template.
++#[inline(never)]
++fn create_template_arrays(count: u64, context: &mut Context) -> JsResult<(JsObject, JsObject)> {
++    let template =
++        Array::array_create(count, None, context).js_expect("cannot fail per spec")?;
++    let raw_obj =
++        Array::array_create(count, None, context).js_expect("cannot fail per spec")?;
++    Ok((template, raw_obj))
++}
++
++/// Builds a template element's data descriptor.
++#[inline(never)]
++fn template_element_descriptor(value: JsValue) -> PropertyDescriptor {
++    PropertyDescriptor::builder()
++        .value(value)
++        .writable(false)
++        .enumerable(true)
++        .configurable(false)
++        .build()
++}
++
++/// Formats the TypeError message for a failed template property definition.
++#[inline(never)]
++fn template_redefine_message(key: &PropertyKey) -> String {
++    format!("cannot redefine property: {key}")
++}
++
++/// Builds the TypeError thrown when defining a template property fails.
++#[inline(never)]
++fn template_redefine_error(key: PropertyKey) -> JsError {
++    let message = template_redefine_message(&key);
++    JsNativeError::typ().with_message(message).into()
++}
++
++/// Defines a template property, returning the same error `DefinePropertyOrThrow` would.
++#[inline(never)]
++fn template_own_property_result(
++    target: &JsObject,
++    key: PropertyKey,
++    desc: PropertyDescriptor,
++    context: &mut Context,
++) -> JsResult<()> {
++    let success = target.__define_own_property__(
++        &key,
++        desc,
++        &mut InternalMethodPropertyContext::new(context),
++    )?;
++    if success {
++        Ok(())
++    } else {
++        Err(template_redefine_error(key))
++    }
++}
++
++/// Defines a template property with the same throw semantics as `DefinePropertyOrThrow`.
++#[inline(never)]
++fn define_template_own_property(
++    target: &JsObject,
++    key: PropertyKey,
++    desc: PropertyDescriptor,
++    message: &'static str,
++    context: &mut Context,
++) -> JsResult<()> {
++    template_own_property_result(target, key, desc, context).js_expect(message)?;
++    Ok(())
++}
++
++/// Defines a template element property on its array.
++#[inline(never)]
++fn define_template_property(
++    target: &JsObject,
++    index: i32,
++    desc: PropertyDescriptor,
++    context: &mut Context,
++) -> JsResult<()> {
++    define_template_own_property(
++        target,
++        PropertyKey::from(index),
++        desc,
++        "should not fail on new array",
++        context,
++    )
++}
++
++/// Defines one cooked or raw template element from a register.
++#[inline(never)]
++fn define_template_element(
++    target: &JsObject,
++    index: i32,
++    register: u32,
++    context: &mut Context,
++) -> JsResult<()> {
++    let value = clone_register(register.into(), context);
++    let desc = template_element_descriptor(value);
++    define_template_property(target, index, desc, context)
++}
++
++/// Fills the cooked and raw arrays from the template values.
++#[inline(never)]
++fn fill_template_values(
++    template: &JsObject,
++    raw_obj: &JsObject,
++    values: ThinVec<u32>,
++    context: &mut Context,
++) -> JsResult<()> {
++    let mut index = 0;
++    let mut cooked = true;
++    for value in values {
++        let target = if cooked { template } else { raw_obj };
++        define_template_element(target, index, value, context)?;
++        if !cooked {
++            index += 1;
++        }
++        cooked = !cooked;
++    }
++    Ok(())
++}
++
++/// Freezes an object at the frozen integrity level.
++#[inline(never)]
++fn freeze_object(object: &JsObject, context: &mut Context) -> JsResult<()> {
++    object
++        .set_integrity_level(IntegrityLevel::Frozen, context)
++        .js_expect("should never fail per spec")?;
++    Ok(())
++}
++
++/// Builds the template's non-writable `raw` descriptor.
++#[inline(never)]
++fn template_raw_descriptor(raw_obj: JsObject) -> PropertyDescriptor {
++    PropertyDescriptor::builder()
++        .value(raw_obj)
++        .writable(false)
++        .enumerable(false)
++        .configurable(false)
++        .build()
++}
++
++/// Installs the frozen raw array on the template.
++#[inline(never)]
++fn set_template_raw_property(
++    template: &JsObject,
++    raw_obj: JsObject,
++    context: &mut Context,
++) -> JsResult<()> {
++    let desc = template_raw_descriptor(raw_obj);
++    define_template_own_property(
++        template,
++        js_string!("raw").into(),
++        desc,
++        "should never fail per spec",
++        context,
++    )
++}
++
++/// Freezes the raw array and installs the frozen `raw` property on the template.
++#[inline(never)]
++fn finalize_template_object(
++    template: &JsObject,
++    raw_obj: JsObject,
++    context: &mut Context,
++) -> JsResult<()> {
++    freeze_object(&raw_obj, context)?;
++    set_template_raw_property(template, raw_obj, context)?;
++    freeze_object(template, context)
++}
++
++/// Builds a tagged template object from its value registers.
++#[inline(never)]
++fn build_template_object(values: ThinVec<u32>, context: &mut Context) -> JsResult<JsObject> {
++    let count = values.len() / 2;
++    let (template, raw_obj) = create_template_arrays(count as u64, context)?;
++    fill_template_values(&template, &raw_obj, values, context)?;
++    finalize_template_object(&template, raw_obj, context)?;
++    Ok(template)
++}
++
++/// Caches the created template object in the realm.
++#[inline(never)]
++fn cache_template(site: u64, template: &JsObject, context: &mut Context) {
++    context
++        .realm()
++        .push_template(site, clone_js_object(template));
++}
++
++/// Stores the created template object into its destination register.
++#[inline(never)]
++fn store_template_register(dst: RegisterOperand, template: JsObject, context: &mut Context) {
++    context.vm.set_register(dst.into(), template.into());
++}
++
++/// Shared body of `TemplateCreate`, including caching and register store.
++#[inline(never)]
++fn create_template(
++    site: u64,
++    dst: RegisterOperand,
++    values: ThinVec<u32>,
++    context: &mut Context,
++) -> JsResult<()> {
++    let template = build_template_object(values, context)?;
++    cache_template(site, &template, context);
++    store_template_register(dst, template, context);
++    Ok(())
++}
++
+ /// `TemplateCreate` implements the Opcode Operation for `Opcode::TemplateCreate`
+ ///
+ /// Operation:
+@@ -48,69 +256,7 @@ impl TemplateCreate {
+         (site, dst, values): (u64, RegisterOperand, ThinVec<u32>),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        let count = values.len() / 2;
+-        let template =
+-            Array::array_create(count as u64, None, context).js_expect("cannot fail per spec")?;
+-        let raw_obj =
+-            Array::array_create(count as u64, None, context).js_expect("cannot fail per spec")?;
+-
+-        let mut index = 0;
+-        let mut cooked = true;
+-        for value in values {
+-            if cooked {
+-                let cooked_value = context.vm.get_register(value as usize);
+-                template
+-                    .define_property_or_throw(
+-                        index,
+-                        PropertyDescriptor::builder()
+-                            .value(cooked_value.clone())
+-                            .writable(false)
+-                            .enumerable(true)
+-                            .configurable(false),
+-                        context,
+-                    )
+-                    .js_expect("should not fail on new array")?;
+-            } else {
+-                let raw_value = context.vm.get_register(value as usize);
+-                raw_obj
+-                    .define_property_or_throw(
+-                        index,
+-                        PropertyDescriptor::builder()
+-                            .value(raw_value.clone())
+-                            .writable(false)
+-                            .enumerable(true)
+-                            .configurable(false),
+-                        context,
+-                    )
+-                    .js_expect("should not fail on new array")?;
+-                index += 1;
+-            }
+-
+-            cooked = !cooked;
+-        }
+-
+-        raw_obj
+-            .set_integrity_level(IntegrityLevel::Frozen, context)
+-            .js_expect("should never fail per spec")?;
+-        template
+-            .define_property_or_throw(
+-                js_string!("raw"),
+-                PropertyDescriptor::builder()
+-                    .value(raw_obj)
+-                    .writable(false)
+-                    .enumerable(false)
+-                    .configurable(false),
+-                context,
+-            )
+-            .js_expect("should never fail per spec")?;
+-        template
+-            .set_integrity_level(IntegrityLevel::Frozen, context)
+-            .js_expect("should never fail per spec")?;
+-
+-        context.realm().push_template(site, template.clone());
+-
+-        context.vm.set_register(dst.into(), template.into());
+-        Ok(())
++        create_template(site, dst, values, context)
+     }
+ }
+
+diff --git a/src/vm/tests.rs b/src/vm/tests.rs
+index b6f85f0..6748755 100644
+--- a/src/vm/tests.rs
++++ b/src/vm/tests.rs
+@@ -545,6 +545,60 @@ fn loose_equality_object_fast_paths() {
+     "#})]);
+ }
+
++#[test]
++fn literal_plans_preserve_order_and_fresh_objects() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            let steps = 0, last, failures = 0;
++            function value(n) {
++                steps++;
++                if (n === 17) throw n;
++                return n;
++            }
++            function build(n) {
++                return { x: value(n), n, x: ++n, 4: n, y: n++ };
++            }
++            for (let i = 0; i < 200; ++i) {
++                try {
++                    const o = build(i);
++                    if (i === 17 || last === o || o.n !== i || o.x !== i + 1
++                        || o.y !== o.x || o[4] !== o.y || Object.keys(o).join() !== "4,x,n,y")
++                        return false;
++                    o.n = -1;
++                    last = o;
++                } catch (e) {
++                    if (i !== 17 || e !== 17) return false;
++                    failures++;
++                }
++            }
++            return steps === 200 && failures === 1;
++        })()
++    "#})]);
++}
++
++#[test]
++fn literal_plans_do_not_mix_calls_or_prototypes() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            const proto = { set a(_) { throw 1; } };
++            function tree(n) {
++                if (!n) return { a: n, b: n + 1 };
++                return { a: tree(n - 1), b: n };
++            }
++            function other(n) { return { x: n, y: n + 1 }; }
++            for (let i = 0; i < 100; i++) {
++                const o = tree(3), p = other(i);
++                const own = { __proto__: proto, a: o, b: p };
++                if (Object.getPrototypeOf(own) !== proto || own.a.a.a.a.b !== 1
++                    || own.b.x !== i || own.b.y !== i + 1 || o.b !== 3) return false;
++                Object.setPrototypeOf(o, null);
++                Object.defineProperty(p, "x", {get() { return -1; }});
++            }
++            return true;
++        })()
++    "#})]);
++}
++
+ #[test]
+ fn loop_runtime_limit() {
+     run_test_actions([
+@@ -1007,6 +1061,31 @@ fn code_block_child_function_flag_survives_a_body_swap() {
+     crate::ks_set_code_store(None);
+ }
+
++#[test]
++fn object_literal_property_definition() {
++    run_test_actions([
++        // A duplicate key replaces the value it was given before.
++        TestAction::assert_eq("({ a: 1, a: 2 }).a", 2),
++        // Canonical index keys land in the same place as string keys.
++        TestAction::assert_eq("(() => { const o = { '0': 1, a: 2 }; return o[0] + o.a; })()", 3),
++        TestAction::assert_eq(
++            "(() => { const o = { 0: 1, 1: 2, length: 3 }; return o[0] + o[1] + o.length; })()",
++            6,
++        ),
++        // A non-extensible target still fails to define the property.
++        TestAction::assert(
++            "(() => { const o = Object.preventExtensions({}); o.a = 1; return !('a' in o); })()",
++        ),
++        // Accessors and computed keys keep their own opcodes.
++        TestAction::assert_eq("(() => { const o = { get a() { return 7; } }; return o.a; })()", 7),
++        TestAction::assert_eq(
++            "(() => { const s = Symbol('s'); const o = { [s]: 1 }; return o[s]; })()",
++            1,
++        ),
++        TestAction::assert_eq("(() => { const o = { a: 1, b: 2 }; return o.a + o.b; })()", 3),
++    ]);
++}
++
+ #[test]
+ fn prototype_property_inline_cache() {
+     run_test_actions([
+@@ -1385,6 +1464,94 @@ fn adding_property_transition_survives_a_sweep() {
+     ]);
+ }
+
++#[cfg(not(any(feature = "trace", feature = "fuzz")))]
++#[test]
++fn integer_literals_share_storage_but_not_array_identity() {
++    use crate::object::IndexedStorage;
++
++    let context = &mut Context::default();
++    let mut create = || {
++        context
++            .eval(Source::from_bytes("[0, 1, 127, 256, 65536]"))
++            .unwrap()
++            .as_object()
++            .unwrap()
++    };
++    let first = create();
++    let second = create();
++    assert!(!crate::JsObject::equals(&first, &second));
++    {
++        let first = first.borrow();
++        let second = second.borrow();
++        let IndexedStorage::Literal(a) = &first.properties().indexed_properties else {
++            panic!("expected shared integer elements");
++        };
++        let IndexedStorage::Literal(b) = &second.properties().indexed_properties else {
++            panic!("expected shared integer elements");
++        };
++        assert!(std::ptr::eq(a.values(), b.values()));
++    }
++    first.set(2, 9, true, context).unwrap();
++    boa_gc::force_collect();
++    assert_eq!(first.get(2, context).unwrap(), JsValue::from(9));
++    assert_eq!(second.get(2, context).unwrap(), JsValue::from(127));
++}
++
++#[test]
++fn integer_literal_writes_do_not_change_other_instances() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        function make() { return [0, 1, 127, 256, 65536]; }
++        const mutations = [
++            a => a[0] = -0, a => a[0] = {}, a => delete a[2],
++            a => a.length = 2, a => a[100] = 1, a => a.reverse(),
++            a => a.shift(), a => a.push(9), a => a.pop(),
++            a => Object.defineProperty(a, 0, {get() { return 9; }}),
++            a => Object.freeze(a)
++        ];
++        const original = make();
++        mutations.every(change => {
++            let a = make();
++            change(a);
++            return a !== original && original.length === 5 &&
++                original.join() === "0,1,127,256,65536" && Object.is(original[0], 0) &&
++                Object.isExtensible(original) && make().join() === original.join();
++        })
++    "#})]);
++}
++
++#[test]
++fn integer_literal_prefix_preserves_evaluation_order_and_holes() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        let i = 0;
++        function make() { return [0, 1, 127, 256, ++i, , ...[i + 1], 3.5, {i}]; }
++        let a = make(), b = make();
++        a.length === 9 && !(5 in a) && a[4] === 1 && a[6] === 2 && a[8].i === 1 &&
++            b[4] === 2 && b[6] === 3 && b[7] === 3.5 && b[8].i === 2 && i === 2
++    "#})]);
++}
++
++#[test]
++fn define_own_property_by_name_paths() {
++    run_test_actions([
++        // A new property on a fresh object literal takes the property-map fast path.
++        TestAction::assert_eq("({ a: 1 }).a", 1),
++        // A duplicate key redefines the existing property through the outlined slow path.
++        TestAction::assert_eq("({ a: 1, a: 2 }).a", 2),
++        TestAction::assert_eq(
++            "(() => { const o = { a: 1, b: 2, a: 3 }; return o.a + o.b; })()",
++            5,
++        ),
++        // Index-like keys and computed keys keep their own paths.
++        TestAction::assert_eq(
++            "(() => { const o = { 0: 1, 1: 2, length: 3 }; return o[0] + o[1] + o.length; })()",
++            6,
++        ),
++        TestAction::assert_eq("(() => { const k = 'a'; return { [k]: 7 }[k]; })()", 7),
++        // An accessor keeps its own opcode and is not defined as a data property.
++        TestAction::assert_eq("(() => { const o = { get a() { return 8; } }; return o.a; })()", 8),
++    ]);
++}
++
+ #[test]
+ fn inherited_reads_track_changes_to_the_holder() {
+     run_test_actions([TestAction::assert(indoc! {r#"
+@@ -1504,6 +1671,41 @@ fn get_property_by_name_string_and_prototype_paths() {
+     ]);
+ }
+
++#[test]
++fn store_literal_loads_string_and_bigint_constants() {
++    run_test_actions([
++        // A string literal is a constant that the opcode clones into a register.
++        TestAction::assert_eq("'kitesurf'", js_str!("kitesurf")),
++        TestAction::assert_eq("('a' + 'b') === 'ab'", true),
++        TestAction::assert_eq("'abc'.charAt(1)", js_str!("b")),
++        // A bigint literal takes the other arm of the same constant match.
++        TestAction::assert("10n === 10n"),
++        TestAction::assert_eq("typeof 10n", js_str!("bigint")),
++        TestAction::assert("(2n ** 64n) === 18446744073709551616n"),
++    ]);
++}
++
++#[test]
++fn define_own_property_by_name_duplicate_keys() {
++    run_test_actions([
++        // The second `a` is not a new property, so the fast path declines it and the
++        // internal-method path replaces the value in place.
++        TestAction::assert_eq("({ a: 1, b: 2, a: 3 }).a", 3),
++        TestAction::assert_eq("({ a: 1, b: 2, a: 3 }).b", 2),
++        TestAction::assert_eq("Object.keys({ a: 1, b: 2, a: 3 }).join(',')", js_str!("a,b")),
++        // The replacement keeps the attributes a literal property gets.
++        TestAction::assert(
++            "(() => { const d = Object.getOwnPropertyDescriptor({ a: 1, a: 2 }, 'a'); \
++             return d.value === 2 && d.writable && d.enumerable && d.configurable; })()",
++        ),
++        // An index key takes the fast path's indexed branch, and a repeat still replaces.
++        TestAction::assert_eq("({ 1: 'b' })[1]", js_str!("b")),
++        TestAction::assert_eq("({ 0: 'a', 0: 'b' })[0]", js_str!("b")),
++        // A computed key is not a constant name, so it keeps the by-value path.
++        TestAction::assert_eq("(() => { const k = 'a'; return ({ [k]: 1 })[k]; })()", 1),
++    ]);
++}
++
+ /// `SetPropertyByValue`'s dense-array fast path updates `DenseElement` in place, and the
+ /// handler still covers the storage shapes the fast path must not touch.
+ #[test]
+@@ -1918,6 +2120,54 @@ fn gc_collects_a_cycle_held_only_by_traced_handles() {
+     );
+ }
+
++/// `run_loop` inlines `StoreEmptyObject`, so `{}` must still be exactly the realm's
++/// ordinary-object template: `Object.prototype`-prototyped, extensible, empty, and a new
++/// object for every evaluation.
++#[test]
++fn store_empty_object_matches_the_object_template() {
++    run_test_actions([
++        TestAction::assert_eq(
++            indoc! {r#"
++                (() => {
++                    const empty = {};
++                    // The template's prototype is the realm's `Object.prototype`.
++                    if (Object.getPrototypeOf(empty) !== Object.prototype) return 1;
++                    if (empty.constructor !== Object) return 2;
++                    // No own properties, and the object is extensible.
++                    if (Object.getOwnPropertyNames(empty).length !== 0) return 3;
++                    if (Object.getOwnPropertySymbols(empty).length !== 0) return 4;
++                    if (!Object.isExtensible(empty)) return 5;
++                    if (Object.keys(empty).length !== 0) return 6;
++                    // Two literals are two objects.
++                    if ({} === {}) return 7;
++                    // Adding a property does not touch the template the next literal uses.
++                    const withProperty = {};
++                    withProperty.added = 1;
++                    if (Object.getOwnPropertyNames({}).length !== 0) return 8;
++                    if (withProperty.added !== 1) return 9;
++                    // The literal's data is an `OrdinaryObject`: no exotic behaviour.
++                    if (Object.prototype.toString.call(empty) !== "[object Object]") return 10;
++                    if (typeof empty.valueOf() !== "object") return 11;
++                    return 0;
++                })()
++            "#},
++            JsValue::new(0),
++        ),
++        // Mutating `Object.prototype` shows up on the next literal, because the template
++        // holds the prototype object itself rather than a copy of it.
++        TestAction::run("Object.prototype.added = 42;"),
++        TestAction::assert_eq("({}).added", JsValue::new(42)),
++        TestAction::assert_eq("({}).hasOwnProperty('added')", JsValue::new(false)),
++        TestAction::run("delete Object.prototype.added;"),
++        TestAction::assert_eq("({}).added", JsValue::undefined()),
++        // `__proto__` in a literal is still `SetPrototype` on the new object.
++        TestAction::assert_eq(
++            "Object.getPrototypeOf({ __proto__: null })",
++            JsValue::null(),
++        ),
++    ]);
++}
++
+ /// `Opcode::GetNameAndLocator` is the read half of every assignment to a `var` or a global:
+ /// the inline declarative hit stores the value and the locator the write pops. A closure
+ /// write, a `with` object environment and a global binding must all keep their exact target.

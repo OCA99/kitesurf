@@ -1,0 +1,2823 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 20:05:11 +0000
+Subject: [PATCH] iterator: avoid generic result handling for built-in steps
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Custom iterators can run arbitrary code. Keep exhaustion sticky and close a dropped source only once, even when a consumer calls return repeatedly.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ .../iterable/async_from_sync_iterator.rs      | 473 +++++++++-----
+ src/builtins/iterable/iterator_constructor.rs |  37 +-
+ .../iterable/iterator_helper/concat.rs        | 177 ++++--
+ src/builtins/iterable/iterator_helper/drop.rs | 122 ++--
+ .../iterable/iterator_helper/filter.rs        | 164 +++--
+ .../iterable/iterator_helper/flat_map.rs      | 340 +++++++----
+ src/builtins/iterable/mod.rs                  | 354 +++++++++--
+ src/builtins/iterable/tests.rs                | 577 ++++++++++++++++++
+ src/vm/opcode/iteration/iterator.rs           |  23 +-
+ 9 files changed, 1727 insertions(+), 540 deletions(-)
+
+diff --git a/src/builtins/iterable/async_from_sync_iterator.rs b/src/builtins/iterable/async_from_sync_iterator.rs
+index 56b198e..781613a 100644
+--- a/src/builtins/iterable/async_from_sync_iterator.rs
++++ b/src/builtins/iterable/async_from_sync_iterator.rs
+@@ -3,12 +3,12 @@ use crate::{
+     builtins::{
+         BuiltInBuilder, IntrinsicObject, Promise,
+         iterable::{IteratorRecord, IteratorResult, create_iter_result_object},
+-        promise::{PromiseCapability, if_abrupt_reject_promise},
++        promise::PromiseCapability,
+     },
+     context::intrinsics::Intrinsics,
+     js_string,
+     native_function::NativeFunction,
+-    object::{FunctionObjectBuilder, JsObject},
++    object::{FunctionObjectBuilder, JsFunction, JsObject},
+     realm::Realm,
+ };
+ use boa_gc::{Finalize, Trace};
+@@ -117,7 +117,10 @@ impl AsyncFromSyncIterator {
+         let result = sync_iterator_record.next(args.first(), context);
+
+         // 7. IfAbruptRejectPromise(result, promiseCapability).
+-        let result = if_abrupt_reject_promise!(result, promise_capability, context);
++        let result = match result {
++            Ok(result) => result,
++            Err(err) => return reject_abrupt_promise(&promise_capability, err, context),
++        };
+
+         // 8. Return AsyncFromSyncIteratorContinuation(result, promiseCapability, syncIteratorRecord, true).
+         Self::continuation(
+@@ -138,79 +141,104 @@ impl AsyncFromSyncIterator {
+     fn r#return(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+         // 1. Let O be the this value.
+         // 2. Assert: O is an Object that has a [[SyncIteratorRecord]] internal slot.
+-        // 4. Let syncIteratorRecord be O.[[SyncIteratorRecord]].
+-        let object = this.as_object();
+-        let sync_iterator_record = object
+-            .as_ref()
+-            .and_then(JsObject::downcast_ref::<Self>)
+-            .js_expect("async from sync iterator prototype must be object")?
+-            .sync_iterator_record
+-            .clone();
+         // 5. Let syncIterator be syncIteratorRecord.[[Iterator]].
+-        let sync_iterator = sync_iterator_record.iterator().clone();
++        let sync_iterator = Self::sync_iterator(this)?;
+
+         // 3. Let promiseCapability be ! NewPromiseCapability(%Promise%).
+-        let promise_capability = PromiseCapability::new(
+-            &context.intrinsics().constructors().promise().constructor(),
+-            context,
+-        )
+-        .js_expect("cannot fail with promise constructor")?;
++        let promise_capability = Self::new_promise_capability(context)?;
+
+         // 6. Let return be Completion(GetMethod(syncIterator, "return")).
+         let r#return = sync_iterator.get_method(js_string!("return"), context);
+
+         // 7. IfAbruptRejectPromise(return, promiseCapability).
+-        let r#return = if_abrupt_reject_promise!(r#return, promise_capability, context);
+-
+-        let result = match (r#return, args.first()) {
+-            // 8. If return is undefined, then
+-            (None, _) => {
+-                // a. Let iterResult be CreateIterResultObject(value, true).
+-                let iter_result =
+-                    create_iter_result_object(args.get_or_undefined(0).clone(), true, context);
+-
+-                // b. Perform ! Call(promiseCapability.[[Resolve]], undefined, « iterResult »).
+-                promise_capability
+-                    .resolve()
+-                    .call(&JsValue::undefined(), &[iter_result], context)
+-                    .js_expect("cannot fail according to spec")?;
+-
+-                // c. Return promiseCapability.[[Promise]].
+-                return Ok(promise_capability.promise().clone().into());
++        let r#return = match r#return {
++            Ok(r#return) => r#return,
++            Err(err) => return reject_abrupt_promise(&promise_capability, err, context),
++        };
++
++        // 8. If return is undefined, then
++        let result = match r#return {
++            None => {
++                return Self::return_without_method(args, promise_capability, context);
+             }
+             // 9. If value is present, then
+-            (Some(r#return), Some(value)) => {
+-                // a. Let result be Completion(Call(return, syncIterator, « value »)).
+-                r#return.call(
+-                    &sync_iterator.clone().into(),
+-                    std::slice::from_ref(value),
+-                    context,
+-                )
+-            }
+             // 10. Else,
+-            (Some(r#return), None) => {
+-                // a. Let result be Completion(Call(return, syncIterator)).
+-                r#return.call(&sync_iterator.clone().into(), &[], context)
++            Some(r#return) => {
++                Self::call_return_method(&r#return, &sync_iterator, args, context)
+             }
+         };
+
+-        // 12. If Type(result) is not Object, then
+-        //     a. Perform ! Call(promiseCapability.[[Reject]], undefined, « a newly created TypeError object »).
+-        let result = result.and_then(IteratorResult::from_value);
++        Self::finish_return(this, result, &promise_capability, context)
++    }
+
++    #[inline(never)]
++    fn finish_return(
++        this: &JsValue,
++        result: JsResult<IteratorResult>,
++        promise_capability: &PromiseCapability,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
+         // 11. IfAbruptRejectPromise(result, promiseCapability).
+-        let result = if_abrupt_reject_promise!(result, promise_capability, context);
++        let result = match result {
++            Ok(result) => result,
++            Err(err) => return reject_abrupt_promise(promise_capability, err, context),
++        };
+
+         // 13. Return AsyncFromSyncIteratorContinuation(result, promiseCapability, syncIteratorRecord, false).
++        let sync_iterator_record = Self::sync_iterator_record(this)?;
+         Self::continuation(
+             &result,
+-            &promise_capability,
++            promise_capability,
+             sync_iterator_record,
+             false,
+             context,
+         )
+     }
+
++    #[inline(never)]
++    fn return_without_method(
++        args: &[JsValue],
++        promise_capability: PromiseCapability,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        // a. Let iterResult be CreateIterResultObject(value, true).
++        let iter_result = create_iter_result_object(args.get_or_undefined(0).clone(), true, context);
++
++        // b. Perform ! Call(promiseCapability.[[Resolve]], undefined, « iterResult »).
++        promise_capability
++            .resolve()
++            .call(&JsValue::undefined(), &[iter_result], context)
++            .js_expect("cannot fail according to spec")?;
++
++        // c. Return promiseCapability.[[Promise]].
++        Ok(promise_capability.promise().clone().into())
++    }
++
++    #[inline(never)]
++    fn call_return_method(
++        r#return: &JsObject,
++        sync_iterator: &JsObject,
++        args: &[JsValue],
++        context: &mut Context,
++    ) -> JsResult<IteratorResult> {
++        let result = match args.first() {
++            // 9. If value is present, then
++            // a. Let result be Completion(Call(return, syncIterator, « value »)).
++            Some(value) => r#return.call(
++                &sync_iterator.clone().into(),
++                std::slice::from_ref(value),
++                context,
++            ),
++            // 10. Else,
++            // a. Let result be Completion(Call(return, syncIterator)).
++            None => r#return.call(&sync_iterator.clone().into(), &[], context),
++        };
++
++        // 12. If Type(result) is not Object, then
++        // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « a newly created TypeError object »).
++        result.and_then(IteratorResult::from_value)
++    }
++
+     /// `%AsyncFromSyncIteratorPrototype%.throw ( [ value ] )`
+     ///
+     /// More information:
+@@ -221,96 +249,157 @@ impl AsyncFromSyncIterator {
+         // 1. Let O be the this value.
+         // 2. Assert: O is an Object that has a [[SyncIteratorRecord]] internal slot.
+         // 4. Let syncIteratorRecord be O.[[SyncIteratorRecord]].
+-        let object = this.as_object();
+-        let sync_iterator_record = object
+-            .as_ref()
+-            .and_then(JsObject::downcast_ref::<Self>)
+-            .js_expect("async from sync iterator prototype must be object")?
+-            .sync_iterator_record
+-            .clone();
+         // 5. Let syncIterator be syncIteratorRecord.[[Iterator]].
+-        let sync_iterator = sync_iterator_record.iterator().clone();
++        let sync_iterator = Self::sync_iterator(this)?;
+
+         // 3. Let promiseCapability be ! NewPromiseCapability(%Promise%).
+-        let promise_capability = PromiseCapability::new(
+-            &context.intrinsics().constructors().promise().constructor(),
+-            context,
+-        )
+-        .js_expect("cannot fail with promise constructor")?;
++        let promise_capability = Self::new_promise_capability(context)?;
+
+         // 6. Let throw be Completion(GetMethod(syncIterator, "throw")).
+         let throw = sync_iterator.get_method(js_string!("throw"), context);
+
+         // 7. IfAbruptRejectPromise(throw, promiseCapability).
+-        let throw = if_abrupt_reject_promise!(throw, promise_capability, context);
+-
+-        let result = match (throw, args.first()) {
+-            // 8. If throw is undefined, then
+-            (None, _) => {
+-                // a. NOTE: If syncIterator does not have a throw method, close it to give it a chance to clean up before we reject the capability.
+-                // b. Let closeCompletion be NormalCompletion(empty).
+-                // c. Let result be Completion(IteratorClose(syncIteratorRecord, closeCompletion)).
+-                let result = sync_iterator_record.close(Ok(JsValue::undefined()), context);
+-                // d. IfAbruptRejectPromise(result, promiseCapability).
+-                if_abrupt_reject_promise!(result, promise_capability, context);
+-
+-                // e. NOTE: The next step throws a TypeError to indicate that there was a protocol violation: syncIterator does not have a throw method.
+-                // f. NOTE: If closing syncIterator does not throw then the result of that operation is ignored, even if it yields a rejected promise.
+-                // g. Perform ! Call(promiseCapability.[[Reject]], undefined, « a newly created TypeError object »).
+-                promise_capability
+-                    .reject()
+-                    .call(
+-                        &JsValue::undefined(),
+-                        &[JsNativeError::typ()
+-                            .with_message("sync iterator does not have a throw method")
+-                            .into_opaque(context)
+-                            .into()],
+-                        context,
+-                    )
+-                    .js_expect("cannot fail according to spec")?;
+-
+-                // h. Return promiseCapability.[[Promise]].
+-                return Ok(promise_capability.promise().clone().into());
++        let throw = match throw {
++            Ok(throw) => throw,
++            Err(err) => return reject_abrupt_promise(&promise_capability, err, context),
++        };
++
++        // 8. If throw is undefined, then
++        let result = match throw {
++            None => {
++                return Self::throw_without_method(this, promise_capability, context);
+             }
+             // 9. If value is present, then
+-            (Some(throw), Some(value)) => {
+-                // a. Let result be Completion(Call(throw, syncIterator, « value »)).
+-                throw.call(
+-                    &sync_iterator.clone().into(),
+-                    std::slice::from_ref(value),
+-                    context,
+-                )
+-            }
+             // 10. Else,
+-            (Some(throw), None) => {
+-                // a. Let result be Completion(Call(throw, syncIterator)).
+-                throw.call(&sync_iterator.clone().into(), &[], context)
+-            }
++            Some(throw) => Self::call_throw_method(&throw, &sync_iterator, args, context),
+         };
+
+-        // 12. If Type(result) is not Object, then
+-        // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « a newly created TypeError object »).
+-        let result = result.and_then(IteratorResult::from_value);
++        Self::finish_throw(this, result, &promise_capability, context)
++    }
+
++    #[inline(never)]
++    fn new_promise_capability(context: &mut Context) -> JsResult<PromiseCapability> {
++        Ok(PromiseCapability::new(
++            &context.intrinsics().constructors().promise().constructor(),
++            context,
++        )
++        .js_expect("cannot fail with promise constructor")?)
++    }
++
++    #[inline(never)]
++    fn sync_iterator(this: &JsValue) -> JsResult<JsObject> {
++        let object = this.as_object();
++        let sync_iterator_record = object
++            .as_ref()
++            .and_then(JsObject::downcast_ref::<Self>)
++            .js_expect("async from sync iterator prototype must be object")?
++            .sync_iterator_record
++            .clone();
++        Ok(sync_iterator_record.iterator().clone())
++    }
++
++    #[inline(never)]
++    fn sync_iterator_record(this: &JsValue) -> JsResult<IteratorRecord> {
++        let object = this.as_object();
++        Ok(object
++            .as_ref()
++            .and_then(JsObject::downcast_ref::<Self>)
++            .js_expect("async from sync iterator prototype must be object")?
++            .sync_iterator_record
++            .clone())
++    }
++
++    #[inline(never)]
++    fn finish_throw(
++        this: &JsValue,
++        result: JsResult<IteratorResult>,
++        promise_capability: &PromiseCapability,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
+         // 11. IfAbruptRejectPromise(result, promiseCapability).
+-        let result = if_abrupt_reject_promise!(result, promise_capability, context);
++        let result = match result {
++            Ok(result) => result,
++            Err(err) => return reject_abrupt_promise(promise_capability, err, context),
++        };
+
+-        // 13. Return Return AsyncFromSyncIteratorContinuation(result, promiseCapability, syncIteratorRecord, true).
++        // 13. Return AsyncFromSyncIteratorContinuation(result, promiseCapability, syncIteratorRecord, true).
++        let sync_iterator_record = Self::sync_iterator_record(this)?;
+         Self::continuation(
+             &result,
+-            &promise_capability,
++            promise_capability,
+             sync_iterator_record,
+             true,
+             context,
+         )
+     }
+
++    #[inline(never)]
++    fn throw_without_method(
++        this: &JsValue,
++        promise_capability: PromiseCapability,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        let sync_iterator_record = Self::sync_iterator_record(this)?;
++        // a. NOTE: If syncIterator does not have a throw method, close it to give it a chance to clean up before we reject the capability.
++        // b. Let closeCompletion be NormalCompletion(empty).
++        // c. Let result be Completion(IteratorClose(syncIteratorRecord, closeCompletion)).
++        let result = sync_iterator_record.close(Ok(JsValue::undefined()), context);
++        // d. IfAbruptRejectPromise(result, promiseCapability).
++        if let Err(err) = result {
++            return reject_abrupt_promise(&promise_capability, err, context);
++        }
++
++        // e. NOTE: The next step throws a TypeError to indicate that there was a protocol violation: syncIterator does not have a throw method.
++        // f. NOTE: If closing syncIterator does not throw then the result of that operation is ignored, even if it yields a rejected promise.
++        // g. Perform ! Call(promiseCapability.[[Reject]], undefined, « a newly created TypeError object »).
++        promise_capability
++            .reject()
++            .call(
++                &JsValue::undefined(),
++                &[JsNativeError::typ()
++                    .with_message("sync iterator does not have a throw method")
++                    .into_opaque(context)
++                    .into()],
++                context,
++            )
++            .js_expect("cannot fail according to spec")?;
++
++        // h. Return promiseCapability.[[Promise]].
++        Ok(promise_capability.promise().clone().into())
++    }
++
++    #[inline(never)]
++    fn call_throw_method(
++        throw: &JsObject,
++        sync_iterator: &JsObject,
++        args: &[JsValue],
++        context: &mut Context,
++    ) -> JsResult<IteratorResult> {
++        let result = match args.first() {
++            // 9. If value is present, then
++            // a. Let result be Completion(Call(throw, syncIterator, « value »)).
++            Some(value) => throw.call(
++                &sync_iterator.clone().into(),
++                std::slice::from_ref(value),
++                context,
++            ),
++            // 10. Else,
++            // a. Let result be Completion(Call(throw, syncIterator)).
++            None => throw.call(&sync_iterator.clone().into(), &[], context),
++        };
++
++        // 12. If Type(result) is not Object, then
++        // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « a newly created TypeError object »).
++        result.and_then(IteratorResult::from_value)
++    }
++
+     /// `AsyncFromSyncIteratorContinuation ( result, promiseCapability )`
+     ///
+     /// More information:
+     ///  - [ECMA reference][spec]
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-asyncfromsynciteratorcontinuation
++    #[inline(never)]
+     fn continuation(
+         result: &IteratorResult,
+         promise_capability: &PromiseCapability,
+@@ -323,57 +412,31 @@ impl AsyncFromSyncIterator {
+         // use IfAbruptRejectPromise below are guaranteed not to throw.
+
+         // 2. Let done be Completion(IteratorComplete(result)).
+-        let done = result.complete(context);
+-
+-        // 3. IfAbruptRejectPromise(done, promiseCapability).
+-        let done = if_abrupt_reject_promise!(done, promise_capability, context);
+-
+         // 4. Let value be Completion(IteratorValue(result)).
+-        let value = result.value(context);
+-
+-        // 5. IfAbruptRejectPromise(value, promiseCapability).
+-        let value = if_abrupt_reject_promise!(value, promise_capability, context);
++        let (done, value) = match result_done_and_value(result, context) {
++            // 3. IfAbruptRejectPromise(done, promiseCapability).
++            // 5. IfAbruptRejectPromise(value, promiseCapability).
++            Ok(pair) => pair,
++            Err(err) => return reject_abrupt_promise(promise_capability, err, context),
++        };
+
+         // 6. Let valueWrapper be Completion(PromiseResolve(%Promise%, value)).
+-        let value_wrapper = match Promise::promise_resolve(
+-            &context.intrinsics().constructors().promise().constructor(),
++        let value_wrapper = match resolve_value_wrapper(
+             value,
++            done,
++            close_on_rejection,
++            &sync_iterator_record,
+             context,
+         ) {
+-            // 7. If valueWrapper is an abrupt completion, done is false, and closeOnRejection is
+-            //    true, then
+-            Err(e) if !done && close_on_rejection => {
+-                // a. Set valueWrapper to Completion(IteratorClose(syncIteratorRecord, valueWrapper)).
+-                Err(sync_iterator_record.close(Err(e), context).expect_err(
+-                    "closing an iterator with an error must always return an error back",
+-                ))
+-            }
+-            other => other.map(|o| {
+-                o.downcast::<Promise>()
+-                    .expect("%Promise% constructor must return a `Promise` object")
+-            }),
++            // 8. IfAbruptRejectPromise(valueWrapper, promiseCapability).
++            Ok(value_wrapper) => value_wrapper,
++            Err(err) => return reject_abrupt_promise(promise_capability, err, context),
+         };
+
+-        // 8. IfAbruptRejectPromise(valueWrapper, promiseCapability).
+-        let value_wrapper = if_abrupt_reject_promise!(value_wrapper, promise_capability, context);
+-
+         // 9. Let unwrap be a new Abstract Closure with parameters (value)
+         // that captures done and performs the following steps when called:
+         // 10. Let onFulfilled be CreateBuiltinFunction(unwrap, 1, "", « »).
+-        let on_fulfilled = FunctionObjectBuilder::new(
+-            context.realm(),
+-            NativeFunction::from_copy_closure(move |_this, args, context| {
+-                // a. Return CreateIterResultObject(value, done).
+-                Ok(create_iter_result_object(
+-                    args.get_or_undefined(0).clone(),
+-                    done,
+-                    context,
+-                ))
+-            }),
+-        )
+-        .name(js_string!())
+-        .length(1)
+-        .build();
++        let on_fulfilled = create_on_fulfilled(done, context);
+
+         // 11. NOTE: onFulfilled is used when processing the "value" property of an
+         // IteratorResult object in order to wait for its value if it is a promise and
+@@ -390,24 +453,7 @@ impl AsyncFromSyncIterator {
+             //     b. Let onRejected be CreateBuiltinFunction(closeIterator, 1, "", « »).
+             //     c. NOTE: onRejected is used to close the Iterator when the "value" property of an
+             //        IteratorResult object it yields is a rejected promise.
+-            Some(
+-                FunctionObjectBuilder::new(
+-                    context.realm(),
+-                    NativeFunction::from_copy_closure_with_captures(
+-                        |_this, args, iter, context| {
+-                            // i. Return ? IteratorClose(syncIteratorRecord, ThrowCompletion(error)).
+-                            iter.close(
+-                                Err(JsError::from_opaque(args.get_or_undefined(0).clone())),
+-                                context,
+-                            )
+-                        },
+-                        sync_iterator_record,
+-                    ),
+-                )
+-                .name(js_string!())
+-                .length(1)
+-                .build(),
+-            )
++            Some(create_on_rejected(sync_iterator_record, context))
+         };
+
+         // 14. Perform PerformPromiseThen(valueWrapper, onFulfilled, undefined, promiseCapability).
+@@ -423,3 +469,94 @@ impl AsyncFromSyncIterator {
+         Ok(promise_capability.promise().clone().into())
+     }
+ }
++
++/// Kitesurf: reject `capability` with `err` and return its promise on an abrupt completion.
++#[cold]
++#[inline(never)]
++fn reject_abrupt_promise(
++    capability: &PromiseCapability,
++    err: JsError,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let err = err.into_opaque(context)?;
++    capability
++        .reject()
++        .call(&JsValue::undefined(), &[err], context)?;
++    Ok(capability.promise().clone().into())
++}
++
++#[inline(never)]
++fn result_done_and_value(
++    result: &IteratorResult,
++    context: &mut Context,
++) -> JsResult<(bool, JsValue)> {
++    let done = result.complete(context)?;
++    let value = result.value(context)?;
++    Ok((done, value))
++}
++
++#[inline(never)]
++fn resolve_value_wrapper(
++    value: JsValue,
++    done: bool,
++    close_on_rejection: bool,
++    sync_iterator_record: &IteratorRecord,
++    context: &mut Context,
++) -> JsResult<JsObject<Promise>> {
++    match Promise::promise_resolve(
++        &context.intrinsics().constructors().promise().constructor(),
++        value,
++        context,
++    ) {
++        // 7. If valueWrapper is an abrupt completion, done is false, and closeOnRejection is
++        //    true, then
++        Err(e) if !done && close_on_rejection => {
++            // a. Set valueWrapper to Completion(IteratorClose(syncIteratorRecord, valueWrapper)).
++            Err(sync_iterator_record.close(Err(e), context).expect_err(
++                "closing an iterator with an error must always return an error back",
++            ))
++        }
++        other => other.map(|o| {
++            o.downcast::<Promise>()
++                .expect("%Promise% constructor must return a `Promise` object")
++        }),
++    }
++}
++
++#[inline(never)]
++fn create_on_fulfilled(done: bool, context: &mut Context) -> JsFunction {
++    FunctionObjectBuilder::new(
++        context.realm(),
++        NativeFunction::from_copy_closure(move |_this, args, context| {
++            // a. Return CreateIterResultObject(value, done).
++            Ok(create_iter_result_object(
++                args.get_or_undefined(0).clone(),
++                done,
++                context,
++            ))
++        }),
++    )
++    .name(js_string!())
++    .length(1)
++    .build()
++}
++
++#[inline(never)]
++fn create_on_rejected(sync_iterator_record: IteratorRecord, context: &mut Context) -> JsFunction {
++    FunctionObjectBuilder::new(
++        context.realm(),
++        NativeFunction::from_copy_closure_with_captures(
++            |_this, args, iter, context| {
++                // i. Return ? IteratorClose(syncIteratorRecord, ThrowCompletion(error)).
++                iter.close(
++                    Err(JsError::from_opaque(args.get_or_undefined(0).clone())),
++                    context,
++                )
++            },
++            sync_iterator_record,
++        ),
++    )
++    .name(js_string!())
++    .length(1)
++    .build()
++}
+diff --git a/src/builtins/iterable/iterator_constructor.rs b/src/builtins/iterable/iterator_constructor.rs
+index 3f9b2c2..61c368d 100644
+--- a/src/builtins/iterable/iterator_constructor.rs
++++ b/src/builtins/iterable/iterator_constructor.rs
+@@ -28,7 +28,28 @@ use crate::{
+ };
+ use boa_gc::{Finalize, Trace};
+
+-use super::{iterator_helper::IteratorHelper, wrap_for_valid_iterator::WrapForValidIterator};
++use super::{
++    IteratorRecord, iterator_helper::IteratorHelper, wrap_for_valid_iterator::WrapForValidIterator,
++};
++
++/// Kitesurf: wrap a valid iterator record in a `WrapForValidIterator`, out of `Iterator.from`.
++#[inline(never)]
++fn wrap_for_valid_iterator(
++    iterator_record: IteratorRecord,
++    context: &mut Context,
++) -> JsObject<WrapForValidIterator> {
++    JsObject::from_proto_and_data_with_shared_shape(
++        context.root_shape(),
++        context
++            .intrinsics()
++            .objects()
++            .iterator_prototypes()
++            .wrap_for_valid_iterator(),
++        WrapForValidIterator {
++            iterated: iterator_record,
++        },
++    )
++}
+
+ /// The `Iterator` constructor.
+ ///
+@@ -140,19 +161,7 @@ impl IteratorConstructor {
+         // 4. Let wrapper be OrdinaryObjectCreate(%WrapForValidIteratorPrototype%, « [[Iterated]] »).
+         // 5. Set wrapper.[[Iterated]] to iteratorRecord.
+         // 6. Return wrapper.
+-        let wrapper = JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            context
+-                .intrinsics()
+-                .objects()
+-                .iterator_prototypes()
+-                .wrap_for_valid_iterator(),
+-            WrapForValidIterator {
+-                iterated: iterator_record,
+-            },
+-        );
+-
+-        Ok(wrapper.into())
++        Ok(wrap_for_valid_iterator(iterator_record, context).into())
+     }
+
+     /// `Iterator.concat ( ...items )`
+diff --git a/src/builtins/iterable/iterator_helper/concat.rs b/src/builtins/iterable/iterator_helper/concat.rs
+index cbda860..bcc0cad 100644
+--- a/src/builtins/iterable/iterator_helper/concat.rs
++++ b/src/builtins/iterable/iterator_helper/concat.rs
+@@ -3,11 +3,12 @@ use std::{cell::Cell, collections::VecDeque};
+ use boa_gc::{Finalize, Trace};
+
+ use crate::{
+-    JsObject,
++    Context, JsObject,
+     builtins::iterable::IteratorRecord,
+     js_error,
+     native_function::{CoroutineBranch, CoroutineState, NativeCoroutine},
+     object::JsFunction,
++    vm::CompletionRecord,
+ };
+
+ use super::super::get_iterator_direct;
+@@ -39,6 +40,114 @@ pub(crate) enum Concat {
+ }
+
+ impl Concat {
++    #[inline(never)]
++    fn resume(
++        completion: CompletionRecord,
++        state: &Cell<Self>,
++        context: &mut Context,
++    ) -> CoroutineState {
++        let st = state.take();
++        match &st {
++            Self::Yielding { current, .. } => {
++                // b. If completion is an abrupt completion, then
++                //        i. Return ? IteratorClose(iteratorRecord, completion).
++                current.if_abrupt_close_iterator(completion, context)?;
++            }
++            Self::OpeningNextIterable { .. } => {
++                completion.branch()?;
++            }
++            Self::Completed => {}
++        }
++        state.set(st);
++        Self::drive(state, context)
++    }
++
++    #[inline(never)]
++    fn drive(state: &Cell<Self>, context: &mut Context) -> CoroutineState {
++        loop {
++            let st = state.take();
++
++            match st {
++                Self::Completed => return CoroutineState::Break(Ok(())),
++                Self::OpeningNextIterable { iterables } => {
++                    if let Err(result) = Self::step_opening(iterables, state, context) {
++                        return result;
++                    }
++                }
++                Self::Yielding { iterables, current } => {
++                    if let Err(result) = Self::step_yielding(iterables, current, state, context) {
++                        return result;
++                    }
++                }
++            }
++        }
++    }
++
++    #[inline(never)]
++    fn step_opening(
++        mut iterables: VecDeque<IterableRecord>,
++        state: &Cell<Self>,
++        context: &mut Context,
++    ) -> Result<(), CoroutineState> {
++        // a. For each Record iterable of iterables, do
++        let Some(IterableRecord {
++            iterable,
++            open_method,
++        }) = iterables.pop_front()
++        else {
++            return Err(CoroutineState::Break(Ok(())));
++        };
++
++        // i. Let iter be ? Call(iterable.[[OpenMethod]], iterable.[[Iterable]]).
++        let iter = match open_method.call(&iterable.into(), &[], context) {
++            Ok(iter) => iter,
++            Err(err) => return Err(CoroutineState::Break(Err(err))),
++        };
++        let Some(iter) = iter.as_object() else {
++            // ii. If iter is not an Object, throw a TypeError exception.
++            return Err(CoroutineState::Break(Err(
++                js_error!(TypeError: "Iterator.concat: open method of iterable did not return an object"),
++            )));
++        };
++        // iii. Let iteratorRecord be ? GetIteratorDirect(iter).
++        let iter = match get_iterator_direct(&iter, context) {
++            Ok(iter) => iter,
++            Err(err) => return Err(CoroutineState::Break(Err(err))),
++        };
++        state.set(Self::Yielding {
++            iterables,
++            current: iter,
++        });
++        Ok(())
++    }
++
++    #[inline(never)]
++    fn step_yielding(
++        iterables: VecDeque<IterableRecord>,
++        mut current: IteratorRecord,
++        state: &Cell<Self>,
++        context: &mut Context,
++    ) -> Result<(), CoroutineState> {
++        // iv. Let innerAlive be true.
++        // v. Repeat, while innerAlive is true,
++        //        1. Let innerValue be ? IteratorStepValue(iteratorRecord).
++        match current.step_value(context) {
++            // 3. Else,
++            Ok(Some(value)) => {
++                state.set(Self::Yielding { iterables, current });
++                // a. Let completion be Completion(Yield(innerValue)).
++                Err(CoroutineState::Continue(value))
++            }
++            // 2. If innerValue is done, then
++            //    a. Set innerAlive to false.
++            Ok(None) => {
++                state.set(Self::OpeningNextIterable { iterables });
++                Ok(())
++            }
++            Err(err) => Err(CoroutineState::Break(Err(err))),
++        }
++    }
++
+     #[allow(
+         clippy::new_ret_no_self,
+         reason = "slightly cleaner to have this be a `new` method"
+@@ -48,71 +157,7 @@ impl Concat {
+         //    iterables and performs the following steps when called:
+         NativeCoroutine::from_copy_closure_with_captures(
+             // a. For each Record iterable of iterables, do
+-            |completion, state, context| {
+-                let st = state.take();
+-                match &st {
+-                    Self::Yielding { current, .. } => {
+-                        // b. If completion is an abrupt completion, then
+-                        //        i. Return ? IteratorClose(iteratorRecord, completion).
+-                        current.if_abrupt_close_iterator(completion, context)?;
+-                    }
+-                    Self::OpeningNextIterable { .. } => {
+-                        completion.branch()?;
+-                    }
+-                    Self::Completed => {}
+-                }
+-                state.set(st);
+-
+-                loop {
+-                    let st = state.take();
+-
+-                    match st {
+-                        Self::Completed => return CoroutineState::Break(Ok(())),
+-                        Self::OpeningNextIterable { mut iterables } => {
+-                            // a. For each Record iterable of iterables, do
+-                            let Some(IterableRecord {
+-                                iterable,
+-                                open_method,
+-                            }) = iterables.pop_front()
+-                            else {
+-                                return CoroutineState::Break(Ok(()));
+-                            };
+-
+-                            // i. Let iter be ? Call(iterable.[[OpenMethod]], iterable.[[Iterable]]).
+-                            let iter = open_method.call(&iterable.into(), &[], context).branch()?;
+-                            let Some(iter) = iter.as_object() else {
+-                                // ii. If iter is not an Object, throw a TypeError exception.
+-                                return CoroutineState::Break(Err(
+-                                    js_error!(TypeError: "Iterator.concat: open method of iterable did not return an object"),
+-                                ));
+-                            };
+-                            // iii. Let iteratorRecord be ? GetIteratorDirect(iter).
+-                            let iter = get_iterator_direct(&iter, context).branch()?;
+-                            state.set(Self::Yielding {
+-                                iterables,
+-                                current: iter,
+-                            });
+-                        }
+-                        // iv. Let innerAlive be true.
+-                        // v. Repeat, while innerAlive is true,
+-                        //        1. Let innerValue be ? IteratorStepValue(iteratorRecord).
+-                        Self::Yielding {
+-                            iterables,
+-                            mut current,
+-                        } => match current.step_value(context).branch()? {
+-                            // 3. Else,
+-                            Some(value) => {
+-                                state.set(Self::Yielding { iterables, current });
+-                                // a. Let completion be Completion(Yield(innerValue)).
+-                                return CoroutineState::Continue(value);
+-                            }
+-                            // 2. If innerValue is done, then
+-                            //    a. Set innerAlive to false.
+-                            None => state.set(Self::OpeningNextIterable { iterables }),
+-                        },
+-                    }
+-                }
+-            },
++            |completion, state, context| Self::resume(completion, state, context),
+             Cell::new(Self::OpeningNextIterable { iterables }),
+         )
+     }
+diff --git a/src/builtins/iterable/iterator_helper/drop.rs b/src/builtins/iterable/iterator_helper/drop.rs
+index ffc4326..d318301 100644
+--- a/src/builtins/iterable/iterator_helper/drop.rs
++++ b/src/builtins/iterable/iterator_helper/drop.rs
+@@ -27,6 +27,68 @@ pub(crate) enum Drop {
+ }
+
+ impl Drop {
++    #[inline(never)]
++    fn close_if_abrupt(
++        state: &Cell<Self>,
++        completion: crate::vm::CompletionRecord,
++        context: &mut crate::Context,
++    ) -> CoroutineState {
++        let st = state.take();
++        let res = match &st {
++            Self::Completed => CoroutineState::Continue(crate::JsValue::undefined()),
++            Self::Dropping { iterated, .. } | Self::Yielding { iterated } => {
++                // iv. IfAbruptCloseIterator(completion, iterated).
++                iterated.if_abrupt_close_iterator(completion, context)
++            }
++        };
++        // An abrupt close completes the helper even if return throws. Restoring
++        // the suspended state would close the same source on the next return.
++        if matches!(res, CoroutineState::Continue(_)) {
++            state.set(st);
++        }
++        res
++    }
++
++    #[inline(never)]
++    fn step_dropping(
++        limit: Option<u64>,
++        mut iterated: IteratorRecord,
++        state: &Cell<Self>,
++        context: &mut crate::Context,
++    ) -> CoroutineState {
++        match limit {
++            None => {
++                while !iterated.step(context).branch()? {}
++                CoroutineState::Break(Ok(()))
++            }
++            Some(mut limit) => {
++                while let Some(next) = limit.checked_sub(1) {
++                    limit = next;
++                    if iterated.step(context).branch()? {
++                        return CoroutineState::Break(Ok(()));
++                    }
++                }
++                state.set(Self::Yielding { iterated });
++                CoroutineState::Continue(crate::JsValue::undefined())
++            }
++        }
++    }
++
++    #[inline(never)]
++    fn step_yielding(
++        mut iterated: IteratorRecord,
++        state: &Cell<Self>,
++        context: &mut crate::Context,
++    ) -> CoroutineState {
++        match iterated.step_value(context).branch()? {
++            Some(value) => {
++                state.set(Self::Yielding { iterated });
++                CoroutineState::Continue(value)
++            }
++            None => CoroutineState::Break(Ok(())),
++        }
++    }
++
+     #[allow(
+         clippy::new_ret_no_self,
+         reason = "slightly cleaner to have this be a `new` method"
+@@ -39,61 +101,23 @@ impl Drop {
+             // a. Let remaining be integerLimit.
+             // c. Repeat,
+             |completion, state, context| {
+-                let st = state.take();
+-
+-                match &st {
+-                    Self::Completed => {}
+-                    Self::Dropping { iterated, .. } | Self::Yielding { iterated } => {
+-                        // iv. IfAbruptCloseIterator(completion, iterated).
+-                        iterated.if_abrupt_close_iterator(completion, context)?;
+-                    }
++                if let CoroutineState::Break(res) = Self::close_if_abrupt(state, completion, context)
++                {
++                    return CoroutineState::Break(res);
+                 }
+
+-                state.set(st);
+-
+                 loop {
+-                    let st = state.take();
+-                    match st {
++                    match state.take() {
+                         Self::Completed => return CoroutineState::Break(Ok(())),
+-                        Self::Dropping {
+-                            limit: None,
+-                            mut iterated,
+-                        } => {
+-                            // ii. Let next be ? IteratorStep(iterated).
+-                            // iii. If next is done, return ReturnCompletion(undefined).
+-                            while !iterated.step(context).branch()? {}
+-                            return CoroutineState::Break(Ok(()));
+-                        }
+-                        Self::Dropping {
+-                            limit: Some(mut limit),
+-                            mut iterated,
+-                        } => {
+-                            // b. Repeat, while remaining > 0,
+-                            // i. If remaining ≠ +∞, then
+-                            //    1. Set remaining to remaining - 1.
+-                            while let Some(next) = limit.checked_sub(1) {
+-                                limit = next;
+-
+-                                // ii. Let next be ? IteratorStep(iterated).
+-                                // iii. If next is done, return ReturnCompletion(undefined).
+-                                if iterated.step(context).branch()? {
+-                                    return CoroutineState::Break(Ok(()));
+-                                }
++                        Self::Dropping { limit, iterated } => {
++                            if let CoroutineState::Break(res) =
++                                Self::step_dropping(limit, iterated, state, context)
++                            {
++                                return CoroutineState::Break(res);
+                             }
+-
+-                            state.set(Self::Yielding { iterated });
+                         }
+-                        Self::Yielding { mut iterated } => {
+-                            // i. Let value be ? IteratorStepValue(iterated).
+-                            return match iterated.step_value(context).branch()? {
+-                                Some(value) => {
+-                                    state.set(Self::Yielding { iterated });
+-                                    // iii. Let completion be Completion(Yield(value)).
+-                                    CoroutineState::Continue(value)
+-                                }
+-                                // ii. If value is done, return ReturnCompletion(undefined).
+-                                None => CoroutineState::Break(Ok(())),
+-                            };
++                        Self::Yielding { iterated } => {
++                            return Self::step_yielding(iterated, state, context);
+                         }
+                     }
+                 }
+diff --git a/src/builtins/iterable/iterator_helper/filter.rs b/src/builtins/iterable/iterator_helper/filter.rs
+index 93e74bc..1a333ce 100644
+--- a/src/builtins/iterable/iterator_helper/filter.rs
++++ b/src/builtins/iterable/iterator_helper/filter.rs
+@@ -3,10 +3,11 @@ use std::cell::Cell;
+ use boa_gc::{Finalize, Trace};
+
+ use crate::{
+-    JsValue,
++    Context, JsValue,
+     builtins::iterable::IteratorRecord,
+     native_function::{CoroutineBranch, CoroutineState, NativeCoroutine},
+     object::JsFunction,
++    vm::CompletionRecord,
+ };
+
+ /// [`Iterator.prototype.filter(predicate)`][spec]
+@@ -27,6 +28,108 @@ pub(crate) enum Filter {
+ }
+
+ impl Filter {
++    #[inline(never)]
++    fn resume(
++        completion: CompletionRecord,
++        state: &Cell<Self>,
++        context: &mut Context,
++    ) -> CoroutineState {
++        let st = state.take();
++
++        match &st {
++            Self::Completed => {}
++            Self::Yielding { iterated, .. } => {
++                // 2. IfAbruptCloseIterator(completion, iterated).
++                iterated.if_abrupt_close_iterator(completion, context)?;
++            }
++        }
++
++        state.set(st);
++        Self::drive(state, context)
++    }
++
++    #[inline(never)]
++    fn drive(state: &Cell<Self>, context: &mut Context) -> CoroutineState {
++        loop {
++            let st = state.take();
++            match st {
++                Self::Completed => {
++                    return CoroutineState::Break(Ok(()));
++                }
++                Self::Yielding {
++                    iterated,
++                    predicate,
++                    counter,
++                } => {
++                    if let Err(result) = Self::step(iterated, predicate, counter, state, context) {
++                        return result;
++                    }
++                }
++            }
++        }
++    }
++
++    #[inline(never)]
++    fn step(
++        mut iterated: IteratorRecord,
++        predicate: JsFunction,
++        counter: u64,
++        state: &Cell<Self>,
++        context: &mut Context,
++    ) -> Result<(), CoroutineState> {
++        // i. Let value be ? IteratorStepValue(iterated).
++        // ii. If value is done, return ReturnCompletion(undefined).
++        let value = match iterated.step_value(context) {
++            Ok(Some(value)) => value,
++            Ok(None) => return Err(CoroutineState::Break(Ok(()))),
++            Err(err) => return Err(CoroutineState::Break(Err(err))),
++        };
++
++        // iii. Let selected be Completion(Call(predicate, undefined, « value, 𝔽(counter) »)).
++        let selected = match Self::select_value(
++            &iterated,
++            &predicate,
++            value.clone(),
++            counter,
++            context,
++        ) {
++            Ok(selected) => selected,
++            Err(result) => return Err(result),
++        };
++
++        state.set(Self::Yielding {
++            iterated,
++            predicate,
++            // vi. Set counter to counter + 1.
++            counter: counter + 1,
++        });
++
++        // v. If ToBoolean(selected) is true, then
++        if selected.to_boolean() {
++            // 1. Let completion be Completion(Yield(value)).
++            Err(CoroutineState::Continue(value))
++        } else {
++            Ok(())
++        }
++    }
++
++    #[inline(never)]
++    fn select_value(
++        iterated: &IteratorRecord,
++        predicate: &JsFunction,
++        value: JsValue,
++        counter: u64,
++        context: &mut Context,
++    ) -> Result<JsValue, CoroutineState> {
++        match predicate.call(&JsValue::undefined(), &[value, counter.into()], context) {
++            Ok(selected) => Ok(selected),
++            Err(err) => {
++                // iv. IfAbruptCloseIterator(selected, iterated).
++                Err(iterated.close(Err(err), context).branch())
++            }
++        }
++    }
++
+     #[allow(
+         clippy::new_ret_no_self,
+         reason = "slightly cleaner to have this be a `new` method"
+@@ -37,64 +140,7 @@ impl Filter {
+         NativeCoroutine::from_copy_closure_with_captures(
+             // a. Let counter be 0.
+             // b. Repeat,
+-            |completion, state, context| {
+-                let st = state.take();
+-
+-                match &st {
+-                    Self::Completed => {}
+-                    Self::Yielding { iterated, .. } => {
+-                        // 2. IfAbruptCloseIterator(completion, iterated).
+-                        iterated.if_abrupt_close_iterator(completion, context)?;
+-                    }
+-                }
+-
+-                state.set(st);
+-                loop {
+-                    let st = state.take();
+-                    match st {
+-                        Self::Completed => {
+-                            return CoroutineState::Break(Ok(()));
+-                        }
+-                        Self::Yielding {
+-                            mut iterated,
+-                            predicate,
+-                            counter,
+-                        } => {
+-                            // i. Let value be ? IteratorStepValue(iterated).
+-                            // ii. If value is done, return ReturnCompletion(undefined).
+-                            let Some(value) = iterated.step_value(context).branch()? else {
+-                                return CoroutineState::Break(Ok(()));
+-                            };
+-
+-                            // iii. Let selected be Completion(Call(predicate, undefined, « value, 𝔽(counter) »)).
+-                            let selected = match predicate.call(
+-                                &JsValue::undefined(),
+-                                &[value.clone(), counter.into()],
+-                                context,
+-                            ) {
+-                                Ok(val) => val,
+-                                Err(err) => {
+-                                    // iv. IfAbruptCloseIterator(selected, iterated).
+-                                    return iterated.close(Err(err), context).branch();
+-                                }
+-                            };
+-
+-                            state.set(Self::Yielding {
+-                                iterated,
+-                                predicate,
+-                                // vi. Set counter to counter + 1.
+-                                counter: counter + 1,
+-                            });
+-
+-                            // v. If ToBoolean(selected) is true, then
+-                            if selected.to_boolean() {
+-                                // 1. Let completion be Completion(Yield(value)).
+-                                return CoroutineState::Continue(value);
+-                            }
+-                        }
+-                    }
+-                }
+-            },
++            |completion, state, context| Self::resume(completion, state, context),
+             Cell::new(Self::Yielding {
+                 iterated,
+                 predicate,
+diff --git a/src/builtins/iterable/iterator_helper/flat_map.rs b/src/builtins/iterable/iterator_helper/flat_map.rs
+index 9652938..5ca87ef 100644
+--- a/src/builtins/iterable/iterator_helper/flat_map.rs
++++ b/src/builtins/iterable/iterator_helper/flat_map.rs
+@@ -3,7 +3,7 @@ use std::cell::Cell;
+ use boa_gc::{Finalize, Trace};
+
+ use crate::{
+-    JsValue,
++    Context, JsResult, JsValue,
+     builtins::iterable::{IteratorRecord, get_iterator_flattenable},
+     native_function::{CoroutineBranch, CoroutineState, NativeCoroutine},
+     object::JsFunction,
+@@ -35,6 +35,228 @@ pub(crate) enum FlatMap {
+ }
+
+ impl FlatMap {
++    #[inline(never)]
++    fn resume(
++        completion: CompletionRecord,
++        state: &Cell<Self>,
++        context: &mut Context,
++    ) -> CoroutineState {
++        let st = state.take();
++        match st {
++            Self::Completed => CoroutineState::Break(Ok(())),
++            Self::Mapping {
++                iterated,
++                mapper,
++                counter,
++            } => Self::resume_mapping(iterated, mapper, counter, completion, state, context),
++            Self::Yielding {
++                iterated,
++                inner_iterator,
++                mapper,
++                counter,
++            } => Self::resume_yielding(
++                iterated,
++                inner_iterator,
++                mapper,
++                counter,
++                completion,
++                state,
++                context,
++            ),
++        }
++    }
++
++    #[inline(never)]
++    fn resume_mapping(
++        iterated: IteratorRecord,
++        mapper: JsFunction,
++        counter: u64,
++        completion: CompletionRecord,
++        state: &Cell<Self>,
++        context: &mut Context,
++    ) -> CoroutineState {
++        match completion {
++            CompletionRecord::Normal(_) => {}
++            abrupt => match iterated.if_abrupt_close_iterator(abrupt, context) {
++                CoroutineState::Break(result) => return CoroutineState::Break(result),
++                CoroutineState::Continue(_) => {}
++            },
++        }
++        state.set(Self::Mapping {
++            iterated,
++            mapper,
++            counter,
++        });
++        Self::drive(state, context)
++    }
++
++    // b. If completion is an abrupt completion, then
++    #[inline(never)]
++    fn resume_yielding(
++        iterated: IteratorRecord,
++        inner_iterator: IteratorRecord,
++        mapper: JsFunction,
++        counter: u64,
++        completion: CompletionRecord,
++        state: &Cell<Self>,
++        context: &mut Context,
++    ) -> CoroutineState {
++        match completion {
++            CompletionRecord::Normal(_) => {
++                state.set(Self::Yielding {
++                    iterated,
++                    inner_iterator,
++                    mapper,
++                    counter,
++                });
++                Self::drive(state, context)
++            }
++            CompletionRecord::Return(value) => {
++                Self::close_after_abrupt(iterated, inner_iterator, Ok(value), context)
++            }
++            CompletionRecord::Throw(err) => {
++                Self::close_after_abrupt(iterated, inner_iterator, Err(err), context)
++            }
++        }
++    }
++
++    #[inline(never)]
++    fn close_after_abrupt(
++        iterated: IteratorRecord,
++        inner_iterator: IteratorRecord,
++        completion: JsResult<JsValue>,
++        context: &mut Context,
++    ) -> CoroutineState {
++        // i. Let backupCompletion be Completion(IteratorClose(innerIterator, completion)).
++        // ii. IfAbruptCloseIterator(backupCompletion, iterated).
++        if_abrupt_close_iterator!(
++            inner_iterator.close(completion.clone(), context),
++            iterated,
++            context
++        );
++
++        // iii. Return ? IteratorClose(iterated, completion).
++        CoroutineState::Break(iterated.close(completion, context).map(|_| ()))
++    }
++
++    #[inline(never)]
++    fn drive(state: &Cell<Self>, context: &mut Context) -> CoroutineState {
++        loop {
++            let st = state.take();
++            match st {
++                Self::Completed => return CoroutineState::Break(Ok(())),
++                Self::Mapping {
++                    iterated,
++                    mapper,
++                    counter,
++                } => {
++                    if let Err(result) =
++                        Self::step_mapping(iterated, mapper, counter, state, context)
++                    {
++                        return result;
++                    }
++                }
++                // viii. Repeat, while innerAlive is true,
++                Self::Yielding {
++                    iterated,
++                    inner_iterator,
++                    mapper,
++                    counter,
++                } => {
++                    if let Err(result) =
++                        Self::step_yielding(iterated, inner_iterator, mapper, counter, state, context)
++                    {
++                        return result;
++                    }
++                }
++            }
++        }
++    }
++
++    #[inline(never)]
++    fn map_value(
++        iterated: &IteratorRecord,
++        mapper: &JsFunction,
++        value: JsValue,
++        counter: u64,
++        context: &mut Context,
++    ) -> Result<IteratorRecord, CoroutineState> {
++        let mapped_value = match mapper.call(
++            &JsValue::undefined(),
++            &[value, counter.into()],
++            context,
++        ) {
++            Ok(value) => value,
++            Err(err) => return Err(iterated.close(Err(err), context).branch()),
++        };
++
++        match get_iterator_flattenable(&mapped_value, false, context) {
++            Ok(inner_iterator) => Ok(inner_iterator),
++            Err(err) => Err(iterated.close(Err(err), context).branch()),
++        }
++    }
++
++    #[inline(never)]
++    fn step_mapping(
++        mut iterated: IteratorRecord,
++        mapper: JsFunction,
++        counter: u64,
++        state: &Cell<Self>,
++        context: &mut Context,
++    ) -> Result<(), CoroutineState> {
++        let value = match iterated.step_value(context) {
++            Ok(Some(value)) => value,
++            Ok(None) => return Err(CoroutineState::Break(Ok(()))),
++            Err(err) => return Err(CoroutineState::Break(Err(err))),
++        };
++
++        let inner_iterator = Self::map_value(&iterated, &mapper, value, counter, context)?;
++
++        state.set(Self::Yielding {
++            iterated,
++            inner_iterator,
++            mapper,
++            counter,
++        });
++        Ok(())
++    }
++
++    #[inline(never)]
++    fn step_yielding(
++        iterated: IteratorRecord,
++        mut inner_iterator: IteratorRecord,
++        mapper: JsFunction,
++        counter: u64,
++        state: &Cell<Self>,
++        context: &mut Context,
++    ) -> Result<(), CoroutineState> {
++        // 1. Let innerValue be Completion(IteratorStepValue(innerIterator)).
++        // 2. IfAbruptCloseIterator(innerValue, iterated).
++        match inner_iterator.step_value(context) {
++            Ok(Some(inner_value)) => {
++                state.set(Self::Yielding {
++                    iterated,
++                    inner_iterator,
++                    mapper,
++                    counter,
++                });
++                Err(CoroutineState::Continue(inner_value))
++            }
++            // 3. If innerValue is done, then
++            Ok(None) => {
++                // a. Set innerAlive to false.
++                state.set(Self::Mapping {
++                    iterated,
++                    mapper,
++                    // ix. Set counter to counter + 1.
++                    counter: counter + 1,
++                });
++                Ok(())
++            }
++            Err(err) => Err(iterated.close(Err(err), context).branch()),
++        }
++    }
++
+     #[allow(
+         clippy::new_ret_no_self,
+         reason = "slightly cleaner to have this be a `new` method"
+@@ -45,121 +267,7 @@ impl FlatMap {
+         NativeCoroutine::from_copy_closure_with_captures(
+             // a. Let counter be 0.
+             // b. Repeat,
+-            |completion, state, context| {
+-                let st = state.take();
+-
+-                // Handle abrupt resumption first to avoid cloning the initial
+-                // completion too much.
+-                'guard: {
+-                    match &st {
+-                        Self::Mapping { iterated, .. } => {
+-                            iterated.if_abrupt_close_iterator(completion, context)?;
+-                        }
+-                        // b. If completion is an abrupt completion, then
+-                        Self::Yielding {
+-                            iterated,
+-                            inner_iterator,
+-                            ..
+-                        } => {
+-                            let completion = match completion {
+-                                CompletionRecord::Normal(_) => break 'guard,
+-                                CompletionRecord::Return(val) => Ok(val),
+-                                CompletionRecord::Throw(err) => Err(err),
+-                            };
+-
+-                            // i. Let backupCompletion be Completion(IteratorClose(innerIterator, completion)).
+-                            // ii. IfAbruptCloseIterator(backupCompletion, iterated).
+-                            if_abrupt_close_iterator!(
+-                                inner_iterator.close(completion.clone(), context),
+-                                iterated,
+-                                context
+-                            );
+-
+-                            // iii. Return ? IteratorClose(iterated, completion).
+-                            return CoroutineState::Break(
+-                                iterated.close(completion, context).map(|_| ()),
+-                            );
+-                        }
+-                        Self::Completed => {}
+-                    }
+-                }
+-
+-                state.set(st);
+-
+-                loop {
+-                    let st = state.take();
+-                    match st {
+-                        Self::Completed => return CoroutineState::Break(Ok(())),
+-                        Self::Mapping {
+-                            mut iterated,
+-                            mapper,
+-                            counter,
+-                        } => {
+-                            let Some(value) = iterated.step_value(context).branch()? else {
+-                                return CoroutineState::Break(Ok(()));
+-                            };
+-
+-                            let mapped_value = if_abrupt_close_iterator!(
+-                                mapper.call(
+-                                    &JsValue::undefined(),
+-                                    &[value, counter.into()],
+-                                    context
+-                                ),
+-                                iterated,
+-                                context
+-                            );
+-
+-                            let inner_iterator = if_abrupt_close_iterator!(
+-                                get_iterator_flattenable(&mapped_value, false, context),
+-                                iterated,
+-                                context
+-                            );
+-
+-                            state.set(Self::Yielding {
+-                                iterated,
+-                                inner_iterator,
+-                                mapper,
+-                                counter,
+-                            });
+-                        }
+-                        // viii. Repeat, while innerAlive is true,
+-                        Self::Yielding {
+-                            iterated,
+-                            mut inner_iterator,
+-                            mapper,
+-                            counter,
+-                        } => {
+-                            // 1. Let innerValue be Completion(IteratorStepValue(innerIterator)).
+-                            // 2. IfAbruptCloseIterator(innerValue, iterated).
+-                            match if_abrupt_close_iterator!(
+-                                inner_iterator.step_value(context),
+-                                iterated,
+-                                context
+-                            ) {
+-                                Some(inner_value) => {
+-                                    state.set(Self::Yielding {
+-                                        iterated,
+-                                        inner_iterator,
+-                                        mapper,
+-                                        counter,
+-                                    });
+-                                    return CoroutineState::Continue(inner_value);
+-                                }
+-                                // 3. If innerValue is done, then
+-                                None => {
+-                                    // a. Set innerAlive to false.
+-                                    state.set(Self::Mapping {
+-                                        iterated,
+-                                        mapper,
+-                                        // ix. Set counter to counter + 1.
+-                                        counter: counter + 1,
+-                                    });
+-                                }
+-                            }
+-                        }
+-                    }
+-                }
+-            },
++            |completion, state, context| Self::resume(completion, state, context),
+             Cell::new(Self::Mapping {
+                 iterated,
+                 mapper,
+diff --git a/src/builtins/iterable/mod.rs b/src/builtins/iterable/mod.rs
+index 837f6da..2051eb9 100644
+--- a/src/builtins/iterable/mod.rs
++++ b/src/builtins/iterable/mod.rs
+@@ -2,16 +2,28 @@
+
+ use crate::{
+     Context, JsResult, JsValue,
+-    builtins::{BuiltInBuilder, IntrinsicObject},
+-    context::intrinsics::Intrinsics,
++    builtins::{
++        BuiltInBuilder, IntrinsicObject,
++        array::ArrayIterator,
++        map::MapIterator,
++        object::for_in_iterator::ForInIterator,
++        set::SetIterator,
++        string::StringIterator,
++    },
++    context::intrinsics::{Intrinsics, LazyGroup, LazyHandle},
+     error::JsNativeError,
+     js_string,
+-    native_function::{CoroutineBranch, CoroutineState},
++    native_function::{
++        CoroutineBranch, CoroutineState, NativeFunctionObject, NativeFunctionPointer,
++    },
+     object::JsObject,
++    property::PropertyKey,
+     realm::Realm,
+     symbol::JsSymbol,
+     vm::CompletionRecord,
+ };
++use std::cell::OnceCell;
++
+ use boa_gc::{Finalize, Trace};
+
+ mod async_from_sync_iterator;
+@@ -54,108 +66,118 @@ use super::OrdinaryObject;
+ /// The built-in iterator prototypes.
+ #[derive(Debug, Trace, Finalize)]
+ pub struct IteratorPrototypes {
+-    /// The `IteratorPrototype` object.
+-    iterator: JsObject,
+-
+     /// The `AsyncIteratorPrototype` object.
+-    async_iterator: JsObject,
++    async_iterator: OnceCell<JsObject>,
+
+     /// The `AsyncFromSyncIteratorPrototype` prototype object.
+-    async_from_sync_iterator: JsObject,
++    async_from_sync_iterator: OnceCell<JsObject>,
+
+     /// The `ArrayIteratorPrototype` prototype object.
+-    array: JsObject,
++    array: OnceCell<JsObject>,
+
+     /// The `SetIteratorPrototype` prototype object.
+-    set: JsObject,
++    set: OnceCell<JsObject>,
+
+     /// The `StringIteratorPrototype` prototype object.
+-    string: JsObject,
++    string: OnceCell<JsObject>,
+
+     /// The `RegExpStringIteratorPrototype` prototype object.
+-    regexp_string: JsObject,
++    regexp_string: OnceCell<JsObject>,
+
+     /// The `MapIteratorPrototype` prototype object.
+-    map: JsObject,
++    map: OnceCell<JsObject>,
+
+     /// The `%SegmentIteratorPrototype%` prototype object.
+     #[cfg(feature = "intl")]
+-    segment: JsObject,
++    segment: OnceCell<JsObject>,
+
+     /// The `%IteratorHelperPrototype%` prototype object.
+-    iterator_helper: JsObject,
++    iterator_helper: OnceCell<JsObject>,
+
+     /// The `%WrapForValidIteratorPrototype%` prototype object.
+-    wrap_for_valid_iterator: JsObject,
++    wrap_for_valid_iterator: OnceCell<JsObject>,
++
++    /// Realm pointer and materialized groups.
++    lazy: LazyHandle,
+ }
+
+ impl Default for IteratorPrototypes {
+     fn default() -> Self {
+         Self {
+-            iterator: JsObject::with_null_proto(),
+-            async_iterator: JsObject::with_null_proto(),
+-            async_from_sync_iterator: JsObject::with_null_proto(),
+-            array: JsObject::with_null_proto(),
+-            set: JsObject::with_null_proto(),
+-            string: JsObject::with_null_proto(),
+-            regexp_string: JsObject::with_null_proto(),
+-            map: JsObject::with_null_proto(),
++            async_iterator: OnceCell::new(),
++            async_from_sync_iterator: OnceCell::new(),
++            array: OnceCell::new(),
++            set: OnceCell::new(),
++            string: OnceCell::new(),
++            regexp_string: OnceCell::new(),
++            map: OnceCell::new(),
+             #[cfg(feature = "intl")]
+-            segment: JsObject::with_null_proto(),
+-            iterator_helper: JsObject::with_null_proto(),
+-            wrap_for_valid_iterator: JsObject::with_null_proto(),
++            segment: OnceCell::new(),
++            iterator_helper: OnceCell::new(),
++            wrap_for_valid_iterator: OnceCell::new(),
++            lazy: LazyHandle::new(),
+         }
+     }
+ }
+
+ impl IteratorPrototypes {
++    pub(crate) fn set_lazy_realm(&self, realm: boa_gc::WeakGc<crate::realm::Inner>) {
++        self.lazy.set_realm(realm);
++    }
++
++    #[inline(never)]
++    fn slot(&self, cell: &OnceCell<JsObject>, group: LazyGroup) -> JsObject {
++        self.lazy.ensure(group);
++        cell.get_or_init(|| JsObject::with_null_proto()).clone()
++    }
++
+     /// Returns the `ArrayIteratorPrototype` object.
+     #[inline]
+     #[must_use]
+     pub fn array(&self) -> JsObject {
+-        self.array.clone()
++        self.slot(&self.array, LazyGroup::Iterators)
+     }
+
+     /// Returns the `AsyncIteratorPrototype` object.
+     #[inline]
+     #[must_use]
+     pub fn async_iterator(&self) -> JsObject {
+-        self.async_iterator.clone()
++        self.slot(&self.async_iterator, LazyGroup::Iterators)
+     }
+
+     /// Returns the `AsyncFromSyncIteratorPrototype` object.
+     #[inline]
+     #[must_use]
+     pub fn async_from_sync_iterator(&self) -> JsObject {
+-        self.async_from_sync_iterator.clone()
++        self.slot(&self.async_from_sync_iterator, LazyGroup::Iterators)
+     }
+
+     /// Returns the `SetIteratorPrototype` object.
+     #[inline]
+     #[must_use]
+     pub fn set(&self) -> JsObject {
+-        self.set.clone()
++        self.slot(&self.set, LazyGroup::Collections)
+     }
+
+     /// Returns the `StringIteratorPrototype` object.
+     #[inline]
+     #[must_use]
+     pub fn string(&self) -> JsObject {
+-        self.string.clone()
++        self.slot(&self.string, LazyGroup::Iterators)
+     }
+
+     /// Returns the `RegExpStringIteratorPrototype` object.
+     #[inline]
+     #[must_use]
+     pub fn regexp_string(&self) -> JsObject {
+-        self.regexp_string.clone()
++        self.slot(&self.regexp_string, LazyGroup::RegExp)
+     }
+
+     /// Returns the `MapIteratorPrototype` object.
+     #[inline]
+     #[must_use]
+     pub fn map(&self) -> JsObject {
+-        self.map.clone()
++        self.slot(&self.map, LazyGroup::Collections)
+     }
+
+     /// Returns the `%SegmentIteratorPrototype%` object.
+@@ -163,21 +185,21 @@ impl IteratorPrototypes {
+     #[must_use]
+     #[cfg(feature = "intl")]
+     pub fn segment(&self) -> JsObject {
+-        self.segment.clone()
++        self.slot(&self.segment, LazyGroup::Optional)
+     }
+
+     /// Returns the `%IteratorHelperPrototype%` object.
+     #[inline]
+     #[must_use]
+     pub fn iterator_helper(&self) -> JsObject {
+-        self.iterator_helper.clone()
++        self.slot(&self.iterator_helper, LazyGroup::Iterators)
+     }
+
+     /// Returns the `%WrapForValidIteratorPrototype%` object.
+     #[inline]
+     #[must_use]
+     pub fn wrap_for_valid_iterator(&self) -> JsObject {
+-        self.wrap_for_valid_iterator.clone()
++        self.slot(&self.wrap_for_valid_iterator, LazyGroup::Iterators)
+     }
+ }
+
+@@ -229,6 +251,18 @@ pub enum IteratorHint {
+     Async,
+ }
+
++/// Kitesurf: the `TypeError` for a value that is not iterable.
++#[cold]
++#[inline(never)]
++fn not_iterable_error(value: &JsValue) -> crate::JsError {
++    JsNativeError::typ()
++        .with_message(format!(
++            "value with type `{}` is not iterable",
++            value.type_of()
++        ))
++        .into()
++}
++
+ impl JsValue {
+     /// `GetIteratorFromMethod ( obj, method )`
+     ///
+@@ -254,6 +288,19 @@ impl JsValue {
+         Ok(IteratorRecord::new(iterator_obj.clone(), next_method))
+     }
+
++    /// Kitesurf: `GetIterator` for a sync method already fetched with `GetMethod`.
++    ///
++    /// Keeps the property read observable once when a caller inspects the method before deciding
++    /// whether to build an iterator.
++    pub(crate) fn get_iterator_from_sync_method(
++        &self,
++        method: Option<JsObject>,
++        context: &mut Context,
++    ) -> JsResult<IteratorRecord> {
++        let method = method.ok_or_else(|| not_iterable_error(self))?;
++        self.get_iterator_from_method(&method, context)
++    }
++
+     /// `GetIterator ( obj, kind )`
+     ///
+     /// More information:
+@@ -276,10 +323,7 @@ impl JsValue {
+                         self.get_method(JsSymbol::iterator(), context)?
+                             .ok_or_else(|| {
+                                 // ii. If syncMethod is undefined, throw a TypeError exception.
+-                                JsNativeError::typ().with_message(format!(
+-                                    "value with type `{}` is not iterable",
+-                                    self.type_of()
+-                                ))
++                                not_iterable_error(self)
+                             })?;
+                     // iii. Let syncIteratorRecord be ? GetIteratorFromMethod(obj, syncMethod).
+                     let sync_iterator_record =
+@@ -299,10 +343,7 @@ impl JsValue {
+
+         let method = method.ok_or_else(|| {
+             // 3. If method is undefined, throw a TypeError exception.
+-            JsNativeError::typ().with_message(format!(
+-                "value with type `{}` is not iterable",
+-                self.type_of()
+-            ))
++            not_iterable_error(self)
+         })?;
+
+         // 4. Return ? GetIteratorFromMethod(obj, method).
+@@ -312,8 +353,20 @@ impl JsValue {
+
+ /// The result of the iteration process.
+ #[derive(Debug, Clone, Trace, Finalize)]
+-pub struct IteratorResult {
+-    object: JsObject,
++pub enum IteratorResult {
++    /// The object returned by `[[NextMethod]]`.
++    Object(JsObject),
++    /// The `(value, done)` pair a built-in iterator's own `next` would have wrapped in an object.
++    ///
++    /// Only produced when `[[NextMethod]]` is that exact builtin, so `IteratorComplete` and
++    /// `IteratorValue` read the pair directly and the result object is created only if something
++    /// observes it (`yield*` and `for await`, through `Opcode::IteratorResult`).
++    Direct {
++        /// The value the result object's `value` property would have held.
++        value: JsValue,
++        /// The value the result object's `done` property would have held.
++        done: bool,
++    },
+ }
+
+ impl IteratorResult {
+@@ -321,7 +374,7 @@ impl IteratorResult {
+     /// the value is not a [`JsObject`]
+     pub(crate) fn from_value(value: JsValue) -> JsResult<Self> {
+         if let Some(object) = value.into_object() {
+-            Ok(Self { object })
++            Ok(Self::Object(object))
+         } else {
+             Err(JsNativeError::typ()
+                 .with_message("next value should be an object")
+@@ -329,9 +382,14 @@ impl IteratorResult {
+         }
+     }
+
+-    /// Gets the inner object of this `IteratorResult`.
+-    pub(crate) const fn object(&self) -> &JsObject {
+-        &self.object
++    /// Gets the inner object of this `IteratorResult`, creating it if it was not materialized.
++    pub(crate) fn object(&self, context: &mut Context) -> JsValue {
++        match self {
++            Self::Object(object) => object.clone().into(),
++            Self::Direct { value, done } => {
++                create_iter_result_object(value.clone(), *done, context)
++            }
++        }
+     }
+
+     /// `IteratorComplete ( iterResult )`
+@@ -346,7 +404,12 @@ impl IteratorResult {
+     #[inline]
+     pub fn complete(&self, context: &mut Context) -> JsResult<bool> {
+         // 1. Return ToBoolean(? Get(iterResult, "done")).
+-        Ok(self.object.get(js_string!("done"), context)?.to_boolean())
++        match self {
++            Self::Object(object) => Ok(object.get(js_string!("done"), context)?.to_boolean()),
++            // The builtin's own `next` would have written this exact boolean to an own data
++            // property, which the prototype chain cannot shadow.
++            Self::Direct { done, .. } => Ok(*done),
++        }
+     }
+
+     /// `IteratorValue ( iterResult )`
+@@ -362,10 +425,71 @@ impl IteratorResult {
+     #[inline]
+     pub fn value(&self, context: &mut Context) -> JsResult<JsValue> {
+         // 1. Return ? Get(iterResult, "value").
+-        self.object.get(js_string!("value"), context)
++        match self {
++            Self::Object(object) => object.get(js_string!("value"), context),
++            Self::Direct { value, .. } => Ok(value.clone()),
++        }
+     }
+ }
+
++/// Kitesurf: whether `method` is exactly the built-in function `function`.
++pub(crate) fn is_native_fn_ptr(method: &JsObject, function: NativeFunctionPointer) -> bool {
++    method
++        .downcast_ref::<NativeFunctionObject>()
++        .is_some_and(|native| native.f.is_fn_ptr(function))
++}
++
++/// Kitesurf: whether `prototype`'s own `next` property is the intrinsic data property `next_fn`.
++///
++/// Reads the own property map without invoking getters or walking the prototype chain, so a
++/// caller can prove `Get(iterator, "next")` would find that function without running user code.
++pub(crate) fn has_intrinsic_next_method(
++    prototype: &JsObject,
++    next_fn: NativeFunctionPointer,
++) -> bool {
++    let key = PropertyKey::from(js_string!("next"));
++    let borrowed = prototype.borrow();
++    let Some(value) = borrowed.properties().get_value_ref(&key) else {
++        return false;
++    };
++    value
++        .with_object(|function| is_native_fn_ptr(function, next_fn))
++        .unwrap_or(false)
++}
++
++/// Kitesurf: dispatch tags for `[[NextMethod]]` matching a built-in iterator's own `next`.
++const FAST_NEXT_GENERIC: u8 = 0;
++const FAST_NEXT_FOR_IN: u8 = 1;
++const FAST_NEXT_ARRAY: u8 = 2;
++const FAST_NEXT_MAP: u8 = 3;
++const FAST_NEXT_SET: u8 = 4;
++const FAST_NEXT_STRING: u8 = 5;
++
++/// Kitesurf: classify `next_method` once when building an `IteratorRecord`.
++fn fast_next_kind(next_method: &JsValue) -> u8 {
++    next_method
++        .with_object(|function| {
++            let Some(function) = function.downcast_ref::<NativeFunctionObject>() else {
++                return FAST_NEXT_GENERIC;
++            };
++            let function = &function.f;
++            if function.is_fn_ptr(ForInIterator::next) {
++                FAST_NEXT_FOR_IN
++            } else if function.is_fn_ptr(ArrayIterator::next) {
++                FAST_NEXT_ARRAY
++            } else if function.is_fn_ptr(MapIterator::next) {
++                FAST_NEXT_MAP
++            } else if function.is_fn_ptr(SetIterator::next) {
++                FAST_NEXT_SET
++            } else if function.is_fn_ptr(StringIterator::next) {
++                FAST_NEXT_STRING
++            } else {
++                FAST_NEXT_GENERIC
++            }
++        })
++        .unwrap_or(FAST_NEXT_GENERIC)
++}
++
+ /// Iterator Record
+ ///
+ /// An Iterator Record is a Record value used to encapsulate an
+@@ -392,6 +516,9 @@ pub struct IteratorRecord {
+     /// Whether the iterator has been closed.
+     done: bool,
+
++    /// Kitesurf: cached dispatch tag for `[[NextMethod]]` being a built-in iterator's own `next`.
++    fast_kind: u8,
++
+     /// The result of the last call to `next`.
+     last_result: IteratorResult,
+ }
+@@ -401,12 +528,17 @@ impl IteratorRecord {
+     #[inline]
+     #[must_use]
+     pub fn new(iterator: JsObject, next_method: JsValue) -> Self {
++        let fast_kind = fast_next_kind(&next_method);
+         Self {
+             iterator,
+             next_method,
+             done: false,
+-            last_result: IteratorResult {
+-                object: JsObject::with_null_proto(),
++            fast_kind,
++            // `IteratorValue` and `IteratorComplete` on a record that never stepped read
++            // `undefined` and `false`, which is what the empty result object gave them.
++            last_result: IteratorResult::Direct {
++                value: JsValue::undefined(),
++                done: false,
+             },
+         }
+     }
+@@ -421,9 +553,9 @@ impl IteratorRecord {
+         &self.next_method
+     }
+
+-    /// Gets the last result object of the iterator record.
+-    pub(crate) const fn last_result(&self) -> &IteratorResult {
+-        &self.last_result
++    /// Gets the last result object of the iterator record, creating it if it was not materialized.
++    pub(crate) fn last_result_object(&self, context: &mut Context) -> JsValue {
++        self.last_result.object(context)
+     }
+
+     /// Runs `f`, setting the `done` field of this `IteratorRecord` to `true` if `f` returns
+@@ -441,9 +573,47 @@ impl IteratorRecord {
+
+     /// Gets the current value of the `IteratorRecord`.
+     pub(crate) fn value(&mut self, context: &mut Context) -> JsResult<JsValue> {
++        // Kitesurf: a kept pair's value cannot fail, so skip the error bookkeeping.
++        if let IteratorResult::Direct { value, .. } = &self.last_result {
++            return Ok(value.clone());
++        }
+         self.set_done_on_err(|iter| iter.last_result.value(context))
+     }
+
++    // A single value can stay in the frame. A getter, pair allocation
++    // or failed step must still pass through the normal handler.
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    #[inline(never)]
++    pub(crate) fn step_direct(&mut self) -> Option<()> {
++        let value = self.next_method.with_object(|f| {
++            let native = f.downcast_ref::<NativeFunctionObject>()?;
++            if native.f.is_fn_ptr(ArrayIterator::next) {
++                self.iterator
++                    .downcast_mut::<ArrayIterator>()?
++                    .direct_value()
++            } else if native.f.is_fn_ptr(SetIterator::next) {
++                self.iterator.downcast_mut::<SetIterator>()?.direct_value()
++            } else if native.f.is_fn_ptr(MapIterator::next) {
++                self.iterator.downcast_mut::<MapIterator>()?.direct_value()
++            } else {
++                None
++            }
++        })??;
++        self.done = false;
++        self.last_result = IteratorResult::Direct { value, done: false };
++        Some(())
++    }
++
++    // User-provided result objects can run a getter on every read.
++    // Only a built-in pair is safe to read without entering a handler.
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    pub(crate) fn direct_value(&self) -> Option<&JsValue> {
++        match &self.last_result {
++            IteratorResult::Direct { value, .. } => Some(value),
++            IteratorResult::Object(_) => None,
++        }
++    }
++
+     /// Get the `[[Done]]` field of the `IteratorRecord`.
+     pub(crate) const fn done(&self) -> bool {
+         self.done
+@@ -523,6 +693,17 @@ impl IteratorRecord {
+     /// [spec]: https://tc39.es/ecma262/#sec-iteratorstep
+     pub(crate) fn step(&mut self, context: &mut Context) -> JsResult<bool> {
+         self.set_done_on_err(|iter| {
++            // Kitesurf: when `[[NextMethod]]` is one of the built-in iterators' own `next`, the
++            // `{ value, done }` object it returns is never observed here — this record reads only
++            // its `done` and `value` properties, and both are exactly what `next` would have
++            // written. Run the body directly and keep the pair instead of the object.
++            if let Some((value, done)) = iter.builtin_next(context)? {
++                iter.done = done;
++                iter.last_result = IteratorResult::Direct { value, done };
++
++                return Ok(done);
++            }
++
+             // 1. Let result be ? IteratorNext(iteratorRecord).
+             let result = iter.next(None, context)?;
+
+@@ -543,6 +724,42 @@ impl IteratorRecord {
+         })
+     }
+
++    /// Runs the body of a built-in iterator's `next` without building its result object.
++    ///
++    /// Returns `None` when `[[NextMethod]]` is not one of those builtins, leaving the caller to
++    /// call it. Dispatch uses the tag cached at record creation, and each `next_value` re-checks
++    /// that the iterator is its own type, so a mismatched pairing throws the same `TypeError`
++    /// that calling the function would.
++    fn builtin_next(&self, context: &mut Context) -> JsResult<Option<(JsValue, bool)>> {
++        let iterator = &self.iterator;
++        let value = match self.fast_kind {
++            FAST_NEXT_FOR_IN => ForInIterator::next_value(iterator, context)?,
++            FAST_NEXT_ARRAY => ArrayIterator::next_value(iterator, context)?,
++            FAST_NEXT_MAP => MapIterator::next_value(iterator, context)?,
++            FAST_NEXT_SET => SetIterator::next_value(iterator, context)?,
++            FAST_NEXT_STRING if !context.runtime_limits_exceeded() => {
++                let same_realm = self.next_method.with_object(|f| {
++                    f.downcast_ref::<NativeFunctionObject>().is_some_and(|native| {
++                        native.realm.as_ref().is_none_or(|realm| realm == context.realm())
++                    })
++                });
++                if same_realm != Some(true) {
++                    return Ok(None);
++                }
++                let Some(mut iter) = iterator.downcast_mut::<StringIterator>() else {
++                    return Ok(None);
++                };
++                iter.next_value()
++            }
++            _ => return Ok(None),
++        };
++
++        Ok(Some(match value {
++            Some(value) => (value, false),
++            None => (JsValue::undefined(), true),
++        }))
++    }
++
+     /// `IteratorStepValue ( iteratorRecord )`
+     ///
+     /// Updates the `IteratorRecord` and returns `Some(value)` if the next result record returned
+@@ -553,6 +770,27 @@ impl IteratorRecord {
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-iteratorstepvalue
+     pub(crate) fn step_value(&mut self, context: &mut Context) -> JsResult<Option<JsValue>> {
++        // Kitesurf: built-in `next` bodies already return the pair, so skip the second
++        // `IteratorValue` round-trip and keep the pair in `last_result` for later observers.
++        if self.fast_kind != FAST_NEXT_GENERIC
++            && let Some((value, done)) =
++                self.set_done_on_err(|iter| iter.builtin_next(context))?
++        {
++            self.done = done;
++            if done {
++                self.last_result = IteratorResult::Direct {
++                    value: JsValue::undefined(),
++                    done: true,
++                };
++                return Ok(None);
++            }
++            self.last_result = IteratorResult::Direct {
++                value: value.clone(),
++                done: false,
++            };
++            return Ok(Some(value));
++        }
++
+         // 1. Let result be ? IteratorStep(iteratorRecord).
+         if self.step(context)? {
+             // 2. If result is done, then
+diff --git a/src/builtins/iterable/tests.rs b/src/builtins/iterable/tests.rs
+index b19660f..46440f1 100644
+--- a/src/builtins/iterable/tests.rs
++++ b/src/builtins/iterable/tests.rs
+@@ -2,6 +2,7 @@
+
+ use crate::{JsNativeErrorKind, JsValue, TestAction, run_test_actions};
+ use boa_macros::js_str;
++use indoc::indoc;
+
+ // ── Iterator Constructor ──────────────────────────────────────────────────────
+
+@@ -320,6 +321,23 @@ fn iterator_helper_to_string_tag() {
+     )]);
+ }
+
++#[test]
++fn drop_closes_its_source_only_once() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        let closes = 0;
++        class Source extends Iterator {
++            next() { return { value: 1, done: false }; }
++            return() { ++closes; return {}; }
++        }
++        function check(started) {
++            const helper = new Source().drop(1);
++            if (started) helper.next();
++            return helper.return().done && helper.return().done && helper.next().done;
++        }
++        check(false) && check(true) && closes === 2
++    "#})]);
++}
++
+ #[test]
+ fn iterator_helper_return_closes_underlying() {
+     run_test_actions([
+@@ -502,3 +520,562 @@ fn iterator_includes_errors() {
+         ),
+     ]);
+ }
++
++// ── `IteratorRecord::step` built-in fast paths ────────────────────────────────
++//
++// `step` runs the body of the built-in `next` methods directly when `[[NextMethod]]` is that
++// exact function, and keeps the `(value, done)` pair instead of the result object. These tests
++// pin the observable behavior of that shortcut: the values, the ordering, and every case that
++// must still go through the real `next` call.
++
++/// Positive control: the shortcut is taken for the built-ins and only for them.
++#[test]
++fn step_keeps_the_builtin_pair_and_defers_everything_else() {
++    use super::{IteratorHint, IteratorResult};
++    use crate::builtins::object::for_in_iterator::ForInIterator;
++    use boa_parser::Source;
++
++    run_test_actions([TestAction::inspect_context(|context| {
++        // A plain array iterator, stepped through a record built by `GetIterator`.
++        let array = context.eval(Source::from_bytes("[10, 20]")).unwrap();
++        let mut record = array.get_iterator(IteratorHint::Sync, context).unwrap();
++        assert!(!record.step(context).unwrap());
++        assert!(
++            matches!(record.last_result, IteratorResult::Direct { done: false, .. }),
++            "the built-in `ArrayIterator::next` result is kept as a pair"
++        );
++        assert_eq!(record.value(context).unwrap(), JsValue::new(10));
++
++        // The same iterator with an own `next` has to keep the object it returns.
++        let overridden = context
++            .eval(Source::from_bytes(
++                "(() => {
++                     const iterator = [10][Symbol.iterator]();
++                     const next = iterator.next;
++                     iterator.next = function () { return next.call(this); };
++                     return iterator;
++                 })()",
++            ))
++            .unwrap();
++        let mut record = overridden.get_iterator(IteratorHint::Sync, context).unwrap();
++        assert!(!record.step(context).unwrap());
++        assert!(
++            matches!(record.last_result, IteratorResult::Object(_)),
++            "an overridden `next` result stays an object"
++        );
++
++        // `for..in`, `Map` and `Set` iterators take the same shortcut.
++        let object = context.eval(Source::from_bytes("({ a: 1 })")).unwrap();
++        let (iterator, next_method) =
++            ForInIterator::create_for_in_iterator(object, context);
++        let mut record = super::IteratorRecord::new(iterator, next_method);
++        assert!(!record.step(context).unwrap());
++        assert!(matches!(
++            record.last_result,
++            IteratorResult::Direct { done: false, .. }
++        ));
++        assert_eq!(record.value(context).unwrap(), JsValue::new(js_str!("a")));
++
++        for source in ["new Map([[1, 2]])", "new Set([1])"] {
++            let value = context.eval(Source::from_bytes(source)).unwrap();
++            let mut record = value.get_iterator(IteratorHint::Sync, context).unwrap();
++            assert!(!record.step(context).unwrap(), "{source} has an element");
++            assert!(
++                matches!(record.last_result, IteratorResult::Direct { done: false, .. }),
++                "{source} keeps the pair"
++            );
++            assert!(record.step(context).unwrap(), "{source} is exhausted");
++            assert!(
++                matches!(record.last_result, IteratorResult::Direct { done: true, .. }),
++                "{source} reports done without an object"
++            );
++        }
++    })]);
++}
++
++#[test]
++fn step_fast_path_iterates_builtin_iterators() {
++    run_test_actions([
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const v of [1, 2, 3]) out.push(v); return out.join(','); })()",
++            js_str!("1,2,3"),
++        ),
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const [k, v] of new Map([['a', 1], ['b', 2]])) out.push(k + v); return out.join(','); })()",
++            js_str!("a1,b2"),
++        ),
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const k of new Map([[1, 'x'], [2, 'y']]).keys()) out.push(k); return out.join(','); })()",
++            js_str!("1,2"),
++        ),
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const v of new Map([[1, 'x']]).values()) out.push(v); return out.join(','); })()",
++            js_str!("x"),
++        ),
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const v of new Set([1, 2, 1])) out.push(v); return out.join(','); })()",
++            js_str!("1,2"),
++        ),
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const v of new Set(['a']).entries()) out.push(v.join(':')); return out.join(','); })()",
++            js_str!("a:a"),
++        ),
++        // Typed arrays iterate through the same `ArrayIterator`.
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const v of new Uint8Array([7, 8])) out.push(v); return out.join(','); })()",
++            js_str!("7,8"),
++        ),
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const v of 'ab') out.push(v); return out.join(','); })()",
++            js_str!("a,b"),
++        ),
++    ]);
++}
++
++#[test]
++fn step_fast_path_reads_elements_through_get() {
++    run_test_actions([
++        TestAction::run(
++            "let log = [];
++             const sparse = [1, , 3];
++             Object.defineProperty(sparse, 1, {
++                 get() { log.push('getter'); return 'two'; },
++                 enumerable: true,
++                 configurable: true,
++             });",
++        ),
++        // A hole that became an accessor is read like any other index.
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const v of sparse) out.push(v); return out.join(','); })()",
++            js_str!("1,two,3"),
++        ),
++        TestAction::assert_eq("log.join(',')", js_str!("getter")),
++        // A proxy's `get` trap still runs for every index.
++        TestAction::run(
++            "log = [];
++             const proxied = new Proxy([10, 20], {
++                 get(target, key, receiver) {
++                     if (typeof key === 'string' && /^\\d+$/.test(key)) log.push(key);
++                     return Reflect.get(target, key, receiver);
++                 },
++             });",
++        ),
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const v of proxied) out.push(v); return out.join(','); })()",
++            js_str!("10,20"),
++        ),
++        TestAction::assert_eq("log.join(',')", js_str!("0,1")),
++    ]);
++}
++
++#[test]
++fn step_fast_path_tracks_array_mutation() {
++    run_test_actions([
++        // `length` is read on every step, so elements appended during the loop are visited.
++        TestAction::run(
++            "const grown = [1, 2];
++             const seenGrown = [];
++             for (const v of grown) {
++                 seenGrown.push(v);
++                 if (v === 1) grown.push(3);
++             }",
++        ),
++        TestAction::assert_eq("seenGrown.join(',')", js_str!("1,2,3")),
++        // And a shrunk array ends the loop early.
++        TestAction::run(
++            "const shrunk = [1, 2, 3];
++             const seenShrunk = [];
++             for (const v of shrunk) {
++                 seenShrunk.push(v);
++                 if (v === 1) shrunk.length = 1;
++             }",
++        ),
++        TestAction::assert_eq("seenShrunk.join(',')", js_str!("1")),
++    ]);
++}
++
++#[test]
++fn step_fast_path_defers_to_overridden_next() {
++    run_test_actions([
++        // An own `next` on the iterator object must be called, not bypassed.
++        TestAction::run(
++            "let ownCalls = 0;
++             const ownIter = [1, 2][Symbol.iterator]();
++             const originalNext = ownIter.next;
++             ownIter.next = function () { ownCalls += 1; return originalNext.call(this); };
++             const seenOwn = [];
++             for (const v of { [Symbol.iterator]: () => ownIter }) seenOwn.push(v);",
++        ),
++        TestAction::assert_eq("seenOwn.join(',')", js_str!("1,2")),
++        TestAction::assert_eq("ownCalls", 3),
++        // Overriding the prototype method must be observed too.
++        TestAction::run(
++            "let protoCalls = 0;
++             const arrayIteratorProto = Object.getPrototypeOf([][Symbol.iterator]());
++             const originalProtoNext = arrayIteratorProto.next;
++             arrayIteratorProto.next = function () { protoCalls += 1; return originalProtoNext.call(this); };
++             const seenProto = [];
++             for (const v of [1, 2]) seenProto.push(v);
++             arrayIteratorProto.next = originalProtoNext;",
++        ),
++        TestAction::assert_eq("seenProto.join(',')", js_str!("1,2")),
++        TestAction::assert_eq("protoCalls", 3),
++        // Same for `MapIterator.prototype.next`.
++        TestAction::run(
++            "let mapCalls = 0;
++             const mapIteratorProto = Object.getPrototypeOf(new Map().entries());
++             const originalMapNext = mapIteratorProto.next;
++             mapIteratorProto.next = function () { mapCalls += 1; return originalMapNext.call(this); };
++             const seenMap = [];
++             for (const [k, v] of new Map([[1, 'a']])) seenMap.push(k + v);
++             mapIteratorProto.next = originalMapNext;",
++        ),
++        TestAction::assert_eq("seenMap.join(',')", js_str!("1a")),
++        TestAction::assert_eq("mapCalls", 2),
++        // Same for `SetIterator.prototype.next`.
++        TestAction::run(
++            "let setCalls = 0;
++             const setIteratorProto = Object.getPrototypeOf(new Set().values());
++             const originalSetNext = setIteratorProto.next;
++             setIteratorProto.next = function () { setCalls += 1; return originalSetNext.call(this); };
++             const seenSet = [];
++             for (const v of new Set([1, 2])) seenSet.push(v);
++             setIteratorProto.next = originalSetNext;",
++        ),
++        TestAction::assert_eq("seenSet.join(',')", js_str!("1,2")),
++        TestAction::assert_eq("setCalls", 3),
++        // And an iterator handed out by a replaced `@@iterator` is used as-is.
++        TestAction::run(
++            "const replaced = [1, 2];
++             replaced[Symbol.iterator] = function* () { yield 'custom'; };",
++        ),
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const v of replaced) out.push(v); return out.join(','); })()",
++            js_str!("custom"),
++        ),
++    ]);
++}
++
++#[test]
++fn step_fast_path_ignores_object_prototype_value_and_done() {
++    // The result object the built-ins would build has own `value` and `done` data properties, so
++    // nothing on `Object.prototype` can be reached through them.
++    run_test_actions([
++        TestAction::run(
++            "Object.defineProperty(Object.prototype, 'done', {
++                 get() { throw new Error('Object.prototype.done was read'); },
++                 configurable: true,
++             });
++             // `value` goes last: `ToPropertyDescriptor` reads `value` off the descriptor object,
++             // which would find this getter through the prototype chain.
++             Object.defineProperty(Object.prototype, 'value', {
++                 get() { throw new Error('Object.prototype.value was read'); },
++                 configurable: true,
++             });",
++        ),
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const v of [1, 2]) out.push(v); return out.join(','); })()",
++            js_str!("1,2"),
++        ),
++        TestAction::assert_eq("[...new Set([3])].join(',')", js_str!("3")),
++        TestAction::assert_eq("[...new Map([[4, 5]])].join(',')", js_str!("4,5")),
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const k in { a: 1 }) out.push(k); return out.join(','); })()",
++            js_str!("a"),
++        ),
++        TestAction::run(
++            "delete Object.prototype.value;
++             delete Object.prototype.done;",
++        ),
++    ]);
++}
++
++#[test]
++fn clearing_a_collection_preserves_live_cursors() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            for (const c of [new Map(), new Set()]) {
++                function add(i) { c instanceof Map ? c.set(i, i) : c.add(i); }
++                add(1);
++                add(2);
++                const a = c.keys(), b = c.values();
++                a.next();
++                a.next();
++                b.next();
++                c.clear();
++                add(3);
++                if (a.next().value !== 3 || b.next().value !== 3) return false;
++                if (!a.next().done) return false;
++                const seen = [];
++                c.forEach(value => {
++                    seen.push(value);
++                    if (value === 3) {
++                        c.clear();
++                        add(4);
++                    }
++                });
++                if (seen.join() !== "3,4" || !a.next().done || b.next().value !== 4) return false;
++            }
++            return true;
++        })()
++    "#})]);
++}
++
++#[test]
++fn string_steps_preserve_the_native_call_limit() {
++    use crate::error::{EngineError, RuntimeLimitError};
++
++    let mut context = crate::Context::default();
++    let mut iter = JsValue::from(crate::js_string!("x"))
++        .get_iterator(super::IteratorHint::Sync, &mut context)
++        .unwrap();
++    context.runtime_limits_mut().set_recursion_limit(0);
++    let error = iter.step(&mut context).unwrap_err();
++    assert!(matches!(
++        error.as_engine(),
++        Some(EngineError::RuntimeLimit(RuntimeLimitError::Recursion))
++    ));
++}
++
++#[test]
++fn string_steps_check_the_stack_after_consuming_the_call_slots() {
++    use crate::error::{EngineError, RuntimeLimitError};
++
++    let mut context = crate::Context::default();
++    let mut iter = JsValue::from(crate::js_string!("xy"))
++        .get_iterator(super::IteratorHint::Sync, &mut context)
++        .unwrap();
++    let size = context.vm.stack.len();
++    context.runtime_limits_mut().set_stack_size_limit(size + 1);
++    assert!(iter.step_value(&mut context).unwrap().is_some());
++    context.runtime_limits_mut().set_stack_size_limit(size);
++    let error = iter.step_value(&mut context).unwrap_err();
++    assert!(matches!(
++        error.as_engine(),
++        Some(EngineError::RuntimeLimit(RuntimeLimitError::StackSize))
++    ));
++}
++
++#[test]
++fn string_steps_keep_surrogate_pairs_and_lone_units() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const s = "a\ud800\ud83d\ude00\udc00b";
++            const expected = ["a", "\ud800", "\ud83d\ude00", "\udc00", "b"];
++            const values = [];
++            for (const x of s) values.push(x);
++            const it = s[Symbol.iterator]();
++            if (values.length !== expected.length) return false;
++            for (let i = 0; i < values.length; i++) {
++                if (values[i] !== expected[i] || it.next().value !== expected[i]) return false;
++            }
++            return it.next().done && it.next().done;
++        })()
++    "#})]);
++}
++
++#[test]
++fn array_patterns_do_not_advance_an_exhausted_iterator() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            let calls = 0;
++            const iter = {
++                [Symbol.iterator]() { return this },
++                next() {
++                    if (++calls > 1) throw Error("advanced twice");
++                    return { done: true, get value() { throw Error("read past end") } };
++                },
++                return() { throw Error("already closed"); }
++            };
++            const [a = 1, , b = 2, ...rest] = iter;
++            return calls === 1 && a === 1 && b === 2 && rest.length === 0;
++        })()
++    "#})]);
++}
++
++#[test]
++fn direct_steps_keep_the_saved_next_method() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            for (const it of [[1, 2].values(), new Map([[1, 1], [2, 2]]).keys(), new Set([1, 2]).values()]) {
++                const out = [];
++                for (const n of it) {
++                    out.push(n);
++                    it.next = () => { throw Error("unexpected next"); };
++                }
++                if (out.join() !== "1,2") return false;
++            }
++            const it = [1, 2].values();
++            const next = it.next;
++            it.next = () => ({ value: 9, done: next.call(it).done });
++            const values = [];
++            for (const n of it) values.push(n);
++            return values.join() === "9,9";
++        })()
++    "#})]);
++}
++
++#[test]
++fn iterator_value_reads_custom_result_only_when_needed() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const log = [];
++            const iterable = {
++                [Symbol.iterator]() {
++                    let i = 0;
++                    return {
++                        next() {
++                            const n = i++;
++                            return {
++                                get done() { log.push("d" + n); return n > 0; },
++                                get value() { log.push("v" + n); return n; }
++                            };
++                        },
++                        return() { log.push("close"); return {}; }
++                    };
++                }
++            };
++            for (const n of iterable) log.push(n);
++            for (const n of iterable) break;
++            return log.join() === "d0,v0,0,d1,d0,v0,close";
++        })()
++    "#})]);
++}
++
++#[test]
++fn step_fast_path_for_in_walks_the_prototype_chain() {
++    run_test_actions([
++        TestAction::run(
++            "const grandparent = { g: 1 };
++             const parent = Object.create(grandparent);
++             parent.p = 2;
++             const child = Object.create(parent);
++             child.c = 3;
++             Object.defineProperty(child, 'hidden', { value: 4, enumerable: false });
++             const keys = [];
++             for (const k in child) keys.push(k);",
++        ),
++        TestAction::assert_eq("keys.join(',')", js_str!("c,p,g")),
++        // A non-enumerable own property still shadows the enumerable one further up the chain.
++        TestAction::run(
++            "const shadowParent = { s: 1 };
++             const shadowChild = Object.create(shadowParent);
++             Object.defineProperty(shadowChild, 's', { value: 2, enumerable: false });
++             const shadowKeys = [];
++             for (const k in shadowChild) shadowKeys.push(k);",
++        ),
++        TestAction::assert_eq("shadowKeys.join(',')", js_str!("")),
++    ]);
++}
++
++#[test]
++fn step_fast_path_for_in_sees_mutation_during_iteration() {
++    run_test_actions([
++        TestAction::run(
++            "const proto = { p1: 1 };
++             const target = Object.create(proto);
++             target.a = 1;
++             target.b = 2;
++             const visited = [];
++             for (const k in target) {
++                 visited.push(k);
++                 if (k === 'a') {
++                     // A key deleted after the snapshot is not visited; one added after it is not
++                     // visited either; the prototype's keys are snapshotted when it is reached.
++                     delete target.b;
++                     target.c = 3;
++                     proto.p2 = 2;
++                 }
++             }",
++        ),
++        TestAction::assert_eq("visited.join(',')", js_str!("a,p1,p2")),
++        // Swapping the prototype mid-iteration changes where the walk continues.
++        TestAction::run(
++            "const firstProto = { f: 1 };
++             const secondProto = { s: 1 };
++             const swapped = Object.create(firstProto);
++             swapped.own = 1;
++             const swappedVisited = [];
++             for (const k in swapped) {
++                 swappedVisited.push(k);
++                 if (k === 'own') Object.setPrototypeOf(swapped, secondProto);
++             }",
++        ),
++        TestAction::assert_eq("swappedVisited.join(',')", js_str!("own,s")),
++    ]);
++}
++
++#[test]
++fn step_fast_path_for_await_of_builtin_iterator() {
++    // `for await` reads the result object back through `Opcode::IteratorResult`, which has to
++    // recreate it for the shortcut path.
++    run_test_actions([
++        TestAction::run(indoc! {r#"
++            var awaited = [];
++            const syncIterable = [1, 2, 3];
++            syncIterable[Symbol.asyncIterator] = Array.prototype[Symbol.iterator];
++            void async function () {
++                for await (const v of syncIterable) awaited.push(v);
++                awaited.push('done');
++            }();
++        "#}),
++        TestAction::inspect_context(|ctx| ctx.run_jobs().unwrap()),
++        TestAction::assert_eq("awaited.join(',')", js_str!("1,2,3,done")),
++    ]);
++}
++
++#[test]
++fn step_fast_path_closes_the_iterator_on_abrupt_completion() {
++    run_test_actions([
++        TestAction::run(indoc! {r#"
++            var closed = false;
++            const closable = {
++                [Symbol.iterator]() {
++                    let i = 0;
++                    return {
++                        next() { return { value: i++, done: false }; },
++                        return() { closed = true; return { done: true }; },
++                    };
++                },
++            };
++            for (const _ of closable) break;
++        "#}),
++        TestAction::assert_eq("closed", true),
++    ]);
++}
++
++#[test]
++fn step_fast_path_yield_delegate() {
++    run_test_actions([
++        TestAction::run(indoc! {r#"
++            function* fromArray() { yield* [1, 2]; }
++            function* fromMap() { yield* new Map([[1, 'a']]); }
++            function* fromSet() { yield* new Set(['s']); }
++            function* inner() { yield 'i'; }
++            function* fromGenerator() { yield* inner(); }
++            function* withReturn() { const r = yield* [7]; return r; }
++        "#}),
++        TestAction::assert_eq("[...fromArray()].join(',')", js_str!("1,2")),
++        TestAction::assert_eq("[...fromMap()].join(',')", js_str!("1,a")),
++        TestAction::assert_eq("[...fromSet()].join(',')", js_str!("s")),
++        TestAction::assert_eq("[...fromGenerator()].join(',')", js_str!("i")),
++        // The delegation's value is the inner iterator's return value, and the generator then
++        // completes with its own return value.
++        TestAction::assert_eq(
++            "(() => { const it = withReturn(); it.next(); const last = it.next(); return String(last.done) + ':' + String(last.value); })()",
++            js_str!("true:undefined"),
++        ),
++        TestAction::assert_eq("JSON.stringify(fromArray().next())", js_str!("{\"value\":1,\"done\":false}")),
++        // A delegating generator forwards `throw` to the inner iterator, which has no `throw`
++        // method, so the generator sees the resulting `TypeError`.
++        TestAction::assert_eq(
++            "(() => {
++                 function* g() { try { yield* [1]; } catch (e) { return e instanceof TypeError; } }
++                 const it = g();
++                 it.next();
++                 return JSON.stringify(it.throw('boom'));
++             })()",
++            js_str!("{\"value\":true,\"done\":true}"),
++        ),
++    ]);
++}
+diff --git a/src/vm/opcode/iteration/iterator.rs b/src/vm/opcode/iteration/iterator.rs
+index b053816..ae4d362 100644
+--- a/src/vm/opcode/iteration/iterator.rs
++++ b/src/vm/opcode/iteration/iterator.rs
+@@ -145,7 +145,11 @@ impl IteratorNext {
+             .pop()
+             .expect("iterator stack should have at least an iterator");
+
+-        iterator.step(context)?;
++        // A binding pattern may have more elements after exhaustion.
++        // Calling next again could run user code or resurrect a value.
++        if !iterator.done() {
++            iterator.step(context)?;
++        }
+
+         context.vm.frame_mut().iterators.push(iterator);
+
+@@ -215,16 +219,15 @@ pub(crate) struct IteratorResult;
+ impl IteratorResult {
+     #[inline(always)]
+     pub(crate) fn operation(value: RegisterOperand, context: &mut Context) {
+-        let last_result = context
++        let iterator = context
+             .vm
+-            .frame()
++            .frame_mut()
+             .iterators
+-            .last()
+-            .expect("iterator on the call frame must exist")
+-            .last_result()
+-            .object()
+-            .clone();
+-        context.vm.set_register(value.into(), last_result.into());
++            .pop()
++            .expect("iterator on the call frame must exist");
++        let last_result = iterator.last_result_object(context);
++        context.vm.set_register(value.into(), last_result);
++        context.vm.frame_mut().iterators.push(iterator);
+     }
+ }
+
+@@ -362,7 +365,7 @@ impl IteratorToArray {
+
+         let mut values = Vec::new();
+
+-        loop {
++        while !iterator.done() {
+             let done = match iterator.step(context) {
+                 Ok(done) => done,
+                 Err(err) => {

@@ -1,0 +1,3010 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 03:08:49 +0000
+Subject: [PATCH] compiler: reuse local operands without changing evaluation
+ order
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A direct register destination is only valid when it cannot overwrite an input early. Keep computed keys, side effects and throwing updates in source order.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/bytecompiler/expression/assign.rs         | 886 ++++++++++++------
+ src/bytecompiler/expression/binary.rs         |  11 +-
+ src/bytecompiler/expression/mod.rs            | 822 ++++++++++------
+ src/bytecompiler/expression/object_literal.rs | 321 +++++--
+ src/bytecompiler/expression/unary.rs          |  64 +-
+ src/bytecompiler/expression/update.rs         | 549 ++++++-----
+ src/vm/tests.rs                               |  40 +
+ 7 files changed, 1716 insertions(+), 977 deletions(-)
+
+diff --git a/src/bytecompiler/expression/assign.rs b/src/bytecompiler/expression/assign.rs
+index 8613087..ac53faf 100644
+--- a/src/bytecompiler/expression/assign.rs
++++ b/src/bytecompiler/expression/assign.rs
+@@ -1,308 +1,640 @@
+ use crate::{
+-    bytecompiler::{Access, BindingAccessOpcode, ByteCompiler, Label, Register, ToJsString},
+-    vm::opcode::BindingOpcode,
++    bytecompiler::{
++        Access, BindingAccessOpcode, BindingKind, ByteCompiler, Label, Register, ToJsString,
++    },
++    vm::opcode::{BindingOpcode, RegisterOperand},
+ };
+ use boa_ast::{
+     Expression,
+     expression::{
+-        access::{PropertyAccess, PropertyAccessField},
+-        operator::{Assign, assign::AssignOp},
++        Identifier,
++        access::{
++            PrivatePropertyAccess, PropertyAccess, PropertyAccessField, SimplePropertyAccess,
++            SuperPropertyAccess,
++        },
++        operator::{
++            Assign,
++            assign::AssignOp,
++            binary::{BinaryOp, LogicalOp},
++        },
+     },
++    pattern::Pattern,
+     scope::BindingLocatorError,
+ };
+
+ impl ByteCompiler<'_> {
++    #[inline(never)]
+     pub(crate) fn compile_assign(&mut self, assign: &Assign, dst: &Register) {
+-        let mut compiler = self.position_guard(assign);
+-
+         if assign.op() == AssignOp::Assign {
+-            match Access::from_assign_target(assign.lhs()) {
+-                Ok(access) => {
+-                    compiler.access_set(access, |compiler| {
+-                        compiler.compile_expr(assign.rhs(), dst);
+-                        dst
+-                    });
++            let mut compiler = self.position_guard_at(Self::assign_start(assign));
++            compiler.compile_simple_assign(assign, Some(dst));
++        } else {
++            self.compile_compound_assign(assign, dst);
++        }
++    }
++
++    #[inline(never)]
++    fn compile_compound_assign(&mut self, assign: &Assign, dst: &Register) {
++        let mut compiler = self.position_guard_at(Self::assign_start(assign));
++        let access = Access::from_assign_target(assign.lhs())
++            .expect("patterns should throw early errors on complex assignment operators");
++
++        let early_exit = match access {
++            Access::Variable { name } => {
++                compiler.compile_compound_variable_assign(name, assign.rhs(), assign.op(), dst)
++            }
++            Access::Property { access } => {
++                compiler.compile_compound_property_assign(access, assign.rhs(), assign.op(), dst)
++            }
++            Access::This => unreachable!(),
++        };
++
++        if let Some(early_exit) = early_exit {
++            let skip = compiler.jump();
++            compiler.patch_jump(early_exit);
++            compiler.patch_jump(skip);
++        }
++    }
++
++    #[inline(never)]
++    fn compile_compound_assign_rhs(
++        &mut self,
++        dst: &Register,
++        expr: &Expression,
++        op: AssignOp,
++    ) -> Option<Label> {
++        if matches!(
++            op,
++            AssignOp::BoolAnd | AssignOp::BoolOr | AssignOp::Coalesce
++        ) {
++            let next = self.next_opcode_location();
++            match op {
++                AssignOp::BoolAnd => self
++                    .bytecode
++                    .emit_logical_and(Self::DUMMY_ADDRESS, dst.variable()),
++                AssignOp::BoolOr => self
++                    .bytecode
++                    .emit_logical_or(Self::DUMMY_ADDRESS, dst.variable()),
++                AssignOp::Coalesce => self
++                    .bytecode
++                    .emit_coalesce(Self::DUMMY_ADDRESS, dst.variable()),
++                _ => unreachable!(),
++            }
++            self.compile_expr(expr, dst);
++            Some(Label { index: next })
++        } else {
++            let rhs = self.register_allocator.alloc();
++            self.compile_expr(expr, &rhs);
++            match op {
++                AssignOp::Add => self.bytecode.emit_add(
++                    dst.variable(),
++                    dst.variable(),
++                    rhs.variable(),
++                ),
++                AssignOp::Sub => self.bytecode.emit_sub(
++                    dst.variable(),
++                    dst.variable(),
++                    rhs.variable(),
++                ),
++                AssignOp::Mul => self.bytecode.emit_mul(
++                    dst.variable(),
++                    dst.variable(),
++                    rhs.variable(),
++                ),
++                AssignOp::Div => self.bytecode.emit_div(
++                    dst.variable(),
++                    dst.variable(),
++                    rhs.variable(),
++                ),
++                AssignOp::Mod => self.bytecode.emit_mod(
++                    dst.variable(),
++                    dst.variable(),
++                    rhs.variable(),
++                ),
++                AssignOp::Exp => self.bytecode.emit_pow(
++                    dst.variable(),
++                    dst.variable(),
++                    rhs.variable(),
++                ),
++                AssignOp::And => self.bytecode.emit_bit_and(
++                    dst.variable(),
++                    dst.variable(),
++                    rhs.variable(),
++                ),
++                AssignOp::Or => self.bytecode.emit_bit_or(
++                    dst.variable(),
++                    dst.variable(),
++                    rhs.variable(),
++                ),
++                AssignOp::Xor => self.bytecode.emit_bit_xor(
++                    dst.variable(),
++                    dst.variable(),
++                    rhs.variable(),
++                ),
++                AssignOp::Shl => self.bytecode.emit_shift_left(
++                    dst.variable(),
++                    dst.variable(),
++                    rhs.variable(),
++                ),
++                AssignOp::Shr => self.bytecode.emit_shift_right(
++                    dst.variable(),
++                    dst.variable(),
++                    rhs.variable(),
++                ),
++                AssignOp::Ushr => self.bytecode.emit_unsigned_shift_right(
++                    dst.variable(),
++                    dst.variable(),
++                    rhs.variable(),
++                ),
++                _ => unreachable!(),
++            }
++            self.register_allocator.dealloc(rhs);
++            None
++        }
++    }
++
++    #[inline(never)]
++    fn compile_compound_variable_assign(
++        &mut self,
++        name: Identifier,
++        rhs: &Expression,
++        op: AssignOp,
++        dst: &Register,
++    ) -> Option<Label> {
++        let binding = self.resolve_identifier(name);
++        let is_lexical = binding.is_lexical();
++        let index = self.get_binding(&binding);
++
++        if is_lexical {
++            self.emit_binding_access(BindingAccessOpcode::GetName, &index, dst);
++        } else {
++            self.emit_binding_access(BindingAccessOpcode::GetNameAndLocator, &index, dst);
++        }
++
++        let early_exit = self.compile_compound_assign_rhs(dst, rhs, op);
++
++        if is_lexical {
++            match self.resolve_mutable_identifier(name) {
++                Ok(binding) => {
++                    let index = self.insert_binding(binding);
++                    self.emit_binding_access(BindingAccessOpcode::SetName, &index, dst);
+                 }
+-                Err(pattern) => {
+-                    compiler.compile_expr(assign.rhs(), dst);
+-                    compiler.compile_declaration_pattern(pattern, BindingOpcode::SetName, dst);
++                Err(BindingLocatorError::MutateImmutable) => {
++                    let name = name.to_js_string(self.interner());
++                    let index = self.get_or_insert_string(name);
++                    self.bytecode.emit_throw_mutate_immutable(index.into());
+                 }
++                Err(BindingLocatorError::Silent) => {}
+             }
+         } else {
+-            let access = Access::from_assign_target(assign.lhs())
+-                .expect("patterns should throw early errors on complex assignment operators");
+-
+-            let short_circuit = matches!(
+-                assign.op(),
+-                AssignOp::BoolAnd | AssignOp::BoolOr | AssignOp::Coalesce
+-            );
+-
+-            let emit = |compiler: &mut Self,
+-                        dst: &Register,
+-                        expr: &Expression,
+-                        op: AssignOp|
+-             -> Option<Label> {
+-                if short_circuit {
+-                    let next = compiler.next_opcode_location();
+-                    match op {
+-                        AssignOp::BoolAnd => compiler
+-                            .bytecode
+-                            .emit_logical_and(Self::DUMMY_ADDRESS, dst.variable()),
+-                        AssignOp::BoolOr => compiler
+-                            .bytecode
+-                            .emit_logical_or(Self::DUMMY_ADDRESS, dst.variable()),
+-                        AssignOp::Coalesce => compiler
+-                            .bytecode
+-                            .emit_coalesce(Self::DUMMY_ADDRESS, dst.variable()),
+-                        _ => unreachable!(),
+-                    }
+-                    compiler.compile_expr(expr, dst);
+-                    Some(Label { index: next })
+-                } else {
+-                    let rhs = compiler.register_allocator.alloc();
+-                    compiler.compile_expr(expr, &rhs);
+-                    match op {
+-                        AssignOp::Add => compiler.bytecode.emit_add(
+-                            dst.variable(),
+-                            dst.variable(),
+-                            rhs.variable(),
+-                        ),
+-                        AssignOp::Sub => compiler.bytecode.emit_sub(
+-                            dst.variable(),
+-                            dst.variable(),
+-                            rhs.variable(),
+-                        ),
+-                        AssignOp::Mul => compiler.bytecode.emit_mul(
+-                            dst.variable(),
+-                            dst.variable(),
+-                            rhs.variable(),
+-                        ),
+-                        AssignOp::Div => compiler.bytecode.emit_div(
+-                            dst.variable(),
+-                            dst.variable(),
+-                            rhs.variable(),
+-                        ),
+-                        AssignOp::Mod => compiler.bytecode.emit_mod(
+-                            dst.variable(),
+-                            dst.variable(),
+-                            rhs.variable(),
+-                        ),
+-                        AssignOp::Exp => compiler.bytecode.emit_pow(
+-                            dst.variable(),
+-                            dst.variable(),
+-                            rhs.variable(),
+-                        ),
+-                        AssignOp::And => compiler.bytecode.emit_bit_and(
+-                            dst.variable(),
+-                            dst.variable(),
+-                            rhs.variable(),
+-                        ),
+-                        AssignOp::Or => compiler.bytecode.emit_bit_or(
+-                            dst.variable(),
+-                            dst.variable(),
+-                            rhs.variable(),
+-                        ),
+-                        AssignOp::Xor => compiler.bytecode.emit_bit_xor(
+-                            dst.variable(),
+-                            dst.variable(),
+-                            rhs.variable(),
+-                        ),
+-                        AssignOp::Shl => compiler.bytecode.emit_shift_left(
+-                            dst.variable(),
+-                            dst.variable(),
+-                            rhs.variable(),
+-                        ),
+-                        AssignOp::Shr => compiler.bytecode.emit_shift_right(
+-                            dst.variable(),
+-                            dst.variable(),
+-                            rhs.variable(),
+-                        ),
+-                        AssignOp::Ushr => compiler.bytecode.emit_unsigned_shift_right(
+-                            dst.variable(),
+-                            dst.variable(),
+-                            rhs.variable(),
+-                        ),
+-                        _ => unreachable!(),
+-                    }
+-                    compiler.register_allocator.dealloc(rhs);
+-                    None
+-                }
+-            };
++            self.emit_binding_access(BindingAccessOpcode::SetNameByLocator, &index, dst);
++        }
+
+-            let early_exit;
++        early_exit
++    }
+
+-            match access {
+-                Access::Variable { name } => {
+-                    let name = name.to_js_string(compiler.interner());
++    #[inline(never)]
++    fn compile_compound_property_assign(
++        &mut self,
++        access: &PropertyAccess,
++        rhs: &Expression,
++        op: AssignOp,
++        dst: &Register,
++    ) -> Option<Label> {
++        match access {
++            PropertyAccess::Simple(access) => {
++                self.compile_compound_simple_property_assign(access, rhs, op, dst)
++            }
++            PropertyAccess::Private(access) => {
++                self.compile_compound_private_property_assign(access, rhs, op, dst)
++            }
++            PropertyAccess::Super(access) => {
++                self.compile_compound_super_property_assign(access, rhs, op, dst)
++            }
++        }
++    }
+
+-                    let binding = compiler
+-                        .lexical_scope
+-                        .get_identifier_reference(name.clone());
+-                    let is_lexical = binding.is_lexical();
+-                    let index = compiler.get_binding(&binding);
++    #[inline(never)]
++    fn compile_compound_simple_property_assign(
++        &mut self,
++        access: &SimplePropertyAccess,
++        rhs: &Expression,
++        op: AssignOp,
++        dst: &Register,
++    ) -> Option<Label> {
++        match access.field() {
++            PropertyAccessField::Const(name) => {
++                let object = self.register_allocator.alloc();
++                self.compile_expr(access.target(), &object);
+
+-                    if is_lexical {
+-                        compiler.emit_binding_access(BindingAccessOpcode::GetName, &index, dst);
+-                    } else {
+-                        compiler.emit_binding_access(
+-                            BindingAccessOpcode::GetNameAndLocator,
+-                            &index,
+-                            dst,
+-                        );
+-                    }
+-
+-                    early_exit = emit(&mut compiler, dst, assign.rhs(), assign.op());
+-
+-                    if is_lexical {
+-                        match compiler.lexical_scope.set_mutable_binding(name.clone()) {
+-                            Ok(binding) => {
+-                                let index = compiler.insert_binding(binding);
+-                                compiler.emit_binding_access(
+-                                    BindingAccessOpcode::SetName,
+-                                    &index,
+-                                    dst,
+-                                );
+-                            }
+-                            Err(BindingLocatorError::MutateImmutable) => {
+-                                let index = compiler.get_or_insert_string(name);
+-                                compiler.bytecode.emit_throw_mutate_immutable(index.into());
+-                            }
+-                            Err(BindingLocatorError::Silent) => {}
+-                        }
+-                    } else {
+-                        compiler.emit_binding_access(
+-                            BindingAccessOpcode::SetNameByLocator,
+-                            &index,
+-                            dst,
+-                        );
+-                    }
+-                }
+-                Access::Property { access } => match access {
+-                    PropertyAccess::Simple(access) => match access.field() {
+-                        PropertyAccessField::Const(name) => {
+-                            let object = compiler.register_allocator.alloc();
+-                            compiler.compile_expr(access.target(), &object);
+-
+-                            compiler.emit_get_property_by_name(dst, None, &object, name.sym());
+-
+-                            early_exit = emit(&mut compiler, dst, assign.rhs(), assign.op());
+-
+-                            compiler.emit_set_property_by_name(dst, None, &object, name.sym());
+-
+-                            compiler.register_allocator.dealloc(object);
+-                        }
+-                        PropertyAccessField::Expr(expr) => {
+-                            let object = compiler.register_allocator.alloc();
+-                            compiler.compile_expr(access.target(), &object);
+-
+-                            let key = compiler.register_allocator.alloc();
+-                            compiler.compile_expr(expr, &key);
+-
+-                            compiler.bytecode.emit_get_property_by_value_push(
+-                                dst.variable(),
+-                                key.variable(),
+-                                object.variable(),
+-                                object.variable(),
+-                            );
+-
+-                            early_exit = emit(&mut compiler, dst, assign.rhs(), assign.op());
+-
+-                            compiler.bytecode.emit_set_property_by_value(
+-                                dst.variable(),
+-                                key.variable(),
+-                                object.variable(),
+-                                object.variable(),
+-                            );
+-
+-                            compiler.register_allocator.dealloc(key);
+-                            compiler.register_allocator.dealloc(object);
+-                        }
+-                    },
+-                    PropertyAccess::Private(access) => {
+-                        let index = compiler.get_or_insert_private_name(access.field());
++                self.emit_get_property_by_name(dst, None, &object, name.sym());
+
+-                        let object = compiler.register_allocator.alloc();
+-                        compiler.compile_expr(access.target(), &object);
++                let early_exit = self.compile_compound_assign_rhs(dst, rhs, op);
+
+-                        compiler.bytecode.emit_get_private_field(
+-                            dst.variable(),
+-                            object.variable(),
+-                            index.into(),
+-                        );
++                self.emit_set_property_by_name(dst, None, &object, name.sym());
++
++                self.register_allocator.dealloc(object);
++                early_exit
++            }
++            PropertyAccessField::Expr(expr) => {
++                let object = self.register_allocator.alloc();
++                self.compile_expr(access.target(), &object);
++
++                let key = self.register_allocator.alloc();
++                self.compile_expr(expr, &key);
++
++                self.bytecode.emit_get_property_by_value_push(
++                    dst.variable(),
++                    key.variable(),
++                    object.variable(),
++                    object.variable(),
++                );
++
++                let early_exit = self.compile_compound_assign_rhs(dst, rhs, op);
++
++                self.bytecode.emit_set_property_by_value(
++                    dst.variable(),
++                    key.variable(),
++                    object.variable(),
++                    object.variable(),
++                );
++
++                self.register_allocator.dealloc(key);
++                self.register_allocator.dealloc(object);
++                early_exit
++            }
++        }
++    }
+
+-                        early_exit = emit(&mut compiler, dst, assign.rhs(), assign.op());
++    #[inline(never)]
++    fn compile_compound_private_property_assign(
++        &mut self,
++        access: &PrivatePropertyAccess,
++        rhs: &Expression,
++        op: AssignOp,
++        dst: &Register,
++    ) -> Option<Label> {
++        let index = self.get_or_insert_private_name(access.field());
++
++        let object = self.register_allocator.alloc();
++        self.compile_expr(access.target(), &object);
++
++        self.bytecode.emit_get_private_field(
++            dst.variable(),
++            object.variable(),
++            index.into(),
++        );
++
++        let early_exit = self.compile_compound_assign_rhs(dst, rhs, op);
++
++        self.bytecode.emit_set_private_field(
++            dst.variable(),
++            object.variable(),
++            index.into(),
++        );
++
++        self.register_allocator.dealloc(object);
++        early_exit
++    }
+
+-                        compiler.bytecode.emit_set_private_field(
+-                            dst.variable(),
+-                            object.variable(),
+-                            index.into(),
+-                        );
++    #[inline(never)]
++    fn compile_compound_super_property_assign(
++        &mut self,
++        access: &SuperPropertyAccess,
++        rhs: &Expression,
++        op: AssignOp,
++        dst: &Register,
++    ) -> Option<Label> {
++        match access.field() {
++            PropertyAccessField::Const(name) => {
++                let object = self.register_allocator.alloc();
++                let receiver = self.register_allocator.alloc();
++                self.super_(&receiver, &object);
++
++                self.emit_get_property_by_name(
++                    dst,
++                    Some(&receiver),
++                    &object,
++                    name.sym(),
++                );
++
++                let early_exit = self.compile_compound_assign_rhs(dst, rhs, op);
++
++                self.emit_set_property_by_name(
++                    dst,
++                    Some(&receiver),
++                    &object,
++                    name.sym(),
++                );
++
++                self.register_allocator.dealloc(receiver);
++                self.register_allocator.dealloc(object);
++                early_exit
++            }
++            PropertyAccessField::Expr(expr) => {
++                let object = self.register_allocator.alloc();
++                let receiver = self.register_allocator.alloc();
++                self.super_(&receiver, &object);
++
++                let key = self.register_allocator.alloc();
++                self.compile_expr(expr, &key);
++
++                self.bytecode.emit_get_property_by_value_push(
++                    dst.variable(),
++                    key.variable(),
++                    receiver.variable(),
++                    object.variable(),
++                );
++
++                let early_exit = self.compile_compound_assign_rhs(dst, rhs, op);
++
++                self.bytecode.emit_set_property_by_value(
++                    dst.variable(),
++                    key.variable(),
++                    receiver.variable(),
++                    object.variable(),
++                );
++
++                self.register_allocator.dealloc(key);
++                self.register_allocator.dealloc(receiver);
++                self.register_allocator.dealloc(object);
++                early_exit
++            }
++        }
++    }
+
+-                        compiler.register_allocator.dealloc(object);
+-                    }
+-                    PropertyAccess::Super(access) => match access.field() {
+-                        PropertyAccessField::Const(name) => {
+-                            let object = compiler.register_allocator.alloc();
+-                            let receiver = compiler.register_allocator.alloc();
+-                            compiler.super_(&receiver, &object);
+-
+-                            compiler.emit_get_property_by_name(
+-                                dst,
+-                                Some(&receiver),
+-                                &object,
+-                                name.sym(),
+-                            );
+-
+-                            early_exit = emit(&mut compiler, dst, assign.rhs(), assign.op());
+-
+-                            compiler.emit_set_property_by_name(
+-                                dst,
+-                                Some(&receiver),
+-                                &object,
+-                                name.sym(),
+-                            );
+-
+-                            compiler.register_allocator.dealloc(receiver);
+-                            compiler.register_allocator.dealloc(object);
+-                        }
+-                        PropertyAccessField::Expr(expr) => {
+-                            let object = compiler.register_allocator.alloc();
+-                            let receiver = compiler.register_allocator.alloc();
+-                            compiler.super_(&receiver, &object);
+-
+-                            let key = compiler.register_allocator.alloc();
+-                            compiler.compile_expr(expr, &key);
+-
+-                            compiler.bytecode.emit_get_property_by_value_push(
+-                                dst.variable(),
+-                                key.variable(),
+-                                receiver.variable(),
+-                                object.variable(),
+-                            );
+-
+-                            early_exit = emit(&mut compiler, dst, assign.rhs(), assign.op());
+-
+-                            compiler.bytecode.emit_set_property_by_value(
+-                                dst.variable(),
+-                                key.variable(),
+-                                receiver.variable(),
+-                                object.variable(),
+-                            );
+-
+-                            compiler.register_allocator.dealloc(key);
+-                            compiler.register_allocator.dealloc(receiver);
+-                            compiler.register_allocator.dealloc(object);
+-                        }
+-                    },
+-                },
+-                Access::This => unreachable!(),
++    #[inline(never)]
++    pub(crate) fn compile_assign_for_side_effects(&mut self, assign: &Assign) {
++        if assign.op() == AssignOp::Assign {
++            let mut compiler = self.position_guard_at(Self::assign_start(assign));
++            compiler.compile_simple_assign(assign, None);
++        } else {
++            let tmp = self.register_allocator.alloc();
++            self.compile_compound_assign(assign, &tmp);
++            self.register_allocator.dealloc(tmp);
++        }
++    }
++
++    #[inline(never)]
++    fn compile_simple_assign(&mut self, assign: &Assign, dst: Option<&Register>) {
++        match Access::from_assign_target(assign.lhs()) {
++            Ok(Access::Variable { name }) => {
++                self.compile_simple_variable_assign(name, assign.rhs(), dst);
++            }
++            Ok(Access::Property { access }) => {
++                self.compile_simple_property_assign(access, assign.rhs(), dst);
++            }
++            Ok(Access::This) => {
++                unreachable!("assignment target cannot be `this`");
++            }
++            Err(pattern) => {
++                self.compile_destructuring_assign(pattern, assign.rhs(), dst);
++            }
++        }
++    }
++
++    #[inline(never)]
++    fn compile_destructuring_assign(
++        &mut self,
++        pattern: &Pattern,
++        rhs: &Expression,
++        dst: Option<&Register>,
++    ) {
++        self.with_value_register(dst, |compiler, value| {
++            compiler.compile_expr(rhs, value);
++            compiler.compile_declaration_pattern(pattern, BindingOpcode::SetName, value);
++        });
++    }
++
++    #[inline(never)]
++    fn with_value_register(
++        &mut self,
++        dst: Option<&Register>,
++        f: impl FnOnce(&mut Self, &Register),
++    ) {
++        if let Some(dst) = dst {
++            f(self, dst);
++            return;
++        }
++        let value = self.register_allocator.alloc();
++        f(self, &value);
++        self.register_allocator.dealloc(value);
++    }
++
++    #[inline(never)]
++    fn compile_simple_variable_assign(
++        &mut self,
++        name: Identifier,
++        rhs: &Expression,
++        dst: Option<&Register>,
++    ) {
++        let binding = self.resolve_identifier(name);
++        let index = self.get_binding(&binding);
++
++        if let BindingKind::Local(Some(local)) = index
++            && Self::expr_can_store_directly_in_local(rhs)
++            && self.resolve_mutable_identifier(name).is_ok()
++        {
++            let local = Register::persistent(local);
++            self.compile_expr(rhs, &local);
++            if let Some(dst) = dst
++                && dst.index() != local.index()
++            {
++                self.bytecode.emit_move(dst.variable(), local.variable());
++            }
++            return;
++        }
++
++        // `x = x || y` and friends: the local already holds the left operand, so branch on it
++        // and compile the right operand straight into it.
++        if let BindingKind::Local(Some(local)) = index
++            && self.resolve_mutable_identifier(name).is_ok()
++            && let Expression::Binary(binary) = rhs
++            && let BinaryOp::Logical(op) = binary.op()
++            && let Expression::Identifier(lhs) = binary.lhs().flatten()
++            && lhs.sym() == name.sym()
++            && Self::expr_can_store_directly_in_local(binary.rhs())
++        {
++            let local = Register::persistent(local);
++            let exit = self.next_opcode_location();
++            match op {
++                LogicalOp::And => self
++                    .bytecode
++                    .emit_logical_and(Self::DUMMY_ADDRESS, local.variable()),
++                LogicalOp::Or => self
++                    .bytecode
++                    .emit_logical_or(Self::DUMMY_ADDRESS, local.variable()),
++                LogicalOp::Coalesce => self
++                    .bytecode
++                    .emit_coalesce(Self::DUMMY_ADDRESS, local.variable()),
++            }
++            self.compile_expr(binary.rhs(), &local);
++            self.patch_jump(Label { index: exit });
++            if let Some(dst) = dst
++                && dst.index() != local.index()
++            {
++                self.bytecode.emit_move(dst.variable(), local.variable());
++            }
++            return;
++        }
++
++        self.with_value_register(dst, |compiler, value| {
++            compiler.access_set(Access::Variable { name }, &mut |compiler| {
++                compiler.compile_expr(rhs, value);
++                value.index()
++            });
++        });
++    }
++
++    #[inline(never)]
++    fn compile_simple_property_assign(
++        &mut self,
++        access: &PropertyAccess,
++        rhs: &Expression,
++        dst: Option<&Register>,
++    ) {
++        match access {
++            PropertyAccess::Simple(access) => match access.field() {
++                PropertyAccessField::Const(name) => {
++                    self.compile_simple_property_assign_const(access, name, rhs, dst);
++                }
++                PropertyAccessField::Expr(key_expr) => {
++                    self.compile_simple_property_assign_expr(
++                        access,
++                        key_expr.as_ref(),
++                        rhs,
++                        dst,
++                    );
++                }
++            },
++            _ => {
++                self.with_value_register(dst, |compiler, value| {
++                    compiler.access_set(Access::Property { access }, &mut |compiler| {
++                        compiler.compile_expr(rhs, value);
++                        value.index()
++                    });
++                });
+             }
++        }
++    }
++
++    #[inline(never)]
++    fn compile_simple_property_assign_const(
++        &mut self,
++        access: &SimplePropertyAccess,
++        name: &Identifier,
++        rhs: &Expression,
++        dst: Option<&Register>,
++    ) {
++        let base_local = self.lookup_local_operand(access.target());
++        let reuse_base = base_local.is_some()
++            && match access.target() {
++                Expression::Identifier(ident) => !Self::expr_may_write_identifier(
++                    rhs,
++                    ident.sym(),
++                    Self::MAX_SCAN_DEPTH,
++                ),
++                _ => false,
++            };
++        let base_local = if reuse_base { base_local } else { None };
++        self.compile_read_register_with_local(
++            access.target(),
++            base_local,
++            |compiler, object| {
++                compiler.emit_simple_property_value(rhs, dst, |compiler, value| {
++                    let value = Register::persistent(u32::from(value));
++                    compiler.emit_set_property_by_name(
++                        &value,
++                        None,
++                        object,
++                        name.sym(),
++                    );
++                });
++            },
++        );
++    }
++
++    #[inline(never)]
++    fn compile_simple_property_assign_expr(
++        &mut self,
++        access: &SimplePropertyAccess,
++        key_expr: &Expression,
++        rhs: &Expression,
++        dst: Option<&Register>,
++    ) {
++        let base_local = self.lookup_local_operand(access.target());
++        let reuse_base = base_local.is_some()
++            && match access.target() {
++                Expression::Identifier(ident) => {
++                    !Self::expr_may_write_identifier(
++                        key_expr,
++                        ident.sym(),
++                        Self::MAX_SCAN_DEPTH,
++                    ) && !Self::expr_may_write_identifier(
++                        rhs,
++                        ident.sym(),
++                        Self::MAX_SCAN_DEPTH,
++                    )
++                }
++                _ => false,
++            };
++        let base_local = if reuse_base { base_local } else { None };
++        self.compile_read_register_with_local(
++            access.target(),
++            base_local,
++            |compiler, object| {
++                let key_local = compiler.lookup_local_operand(key_expr);
++                let reuse_key = key_local.is_some()
++                    && match key_expr {
++                        Expression::Identifier(ident) => !Self::expr_may_write_identifier(
++                            rhs,
++                            ident.sym(),
++                            Self::MAX_SCAN_DEPTH,
++                        ),
++                        _ => false,
++                    };
++                let key_local = if reuse_key { key_local } else { None };
++                compiler.compile_read_register_with_local(
++                    key_expr,
++                    key_local,
++                    |compiler, key| {
++                        compiler.emit_simple_property_value(
++                            rhs,
++                            dst,
++                            |compiler, value| {
++                                compiler.bytecode.emit_set_property_by_value(
++                                    value,
++                                    key.variable(),
++                                    object.variable(),
++                                    object.variable(),
++                                );
++                            },
++                        );
++                    },
++                );
++            },
++        );
++    }
+
+-            if let Some(early_exit) = early_exit {
+-                let skip = compiler.jump();
+-                compiler.patch_jump(early_exit);
+-                compiler.patch_jump(skip);
++    #[inline(never)]
++    fn emit_simple_property_value(
++        &mut self,
++        rhs: &Expression,
++        dst: Option<&Register>,
++        emit: impl FnOnce(&mut Self, RegisterOperand),
++    ) {
++        if let Some(value) = self.lookup_local_operand(rhs) {
++            emit(self, value.variable());
++            if let Some(dst) = dst
++                && dst.index() != value.index()
++            {
++                self.bytecode.emit_move(dst.variable(), value.variable());
+             }
++            return;
+         }
++        self.with_value_register(dst, |compiler, value| {
++            compiler.compile_expr(rhs, value);
++            emit(compiler, value.variable());
++        });
+     }
+ }
+diff --git a/src/bytecompiler/expression/binary.rs b/src/bytecompiler/expression/binary.rs
+index 66a80a2..cc6e639 100644
+--- a/src/bytecompiler/expression/binary.rs
++++ b/src/bytecompiler/expression/binary.rs
+@@ -11,20 +11,21 @@ use boa_ast::{
+ };
+
+ impl ByteCompiler<'_> {
++    #[inline(never)]
+     pub(crate) fn compile_binary(&mut self, binary: &Binary, dst: &Register) {
+         match binary.op() {
+             BinaryOp::Arithmetic(op) => {
+-                self.compile_expr_operand(binary.lhs(), |self_, lhs| {
++                self.compile_binary_lhs(binary.lhs(), binary.rhs(), |self_, lhs| {
+                     self_.compile_binary_arithmetic(op, binary.rhs(), dst, lhs);
+                 });
+             }
+             BinaryOp::Bitwise(op) => {
+-                self.compile_expr_operand(binary.lhs(), |self_, lhs| {
++                self.compile_binary_lhs(binary.lhs(), binary.rhs(), |self_, lhs| {
+                     self_.compile_binary_bitwise(op, binary.rhs(), dst, lhs);
+                 });
+             }
+             BinaryOp::Relational(op) => {
+-                self.compile_expr_operand(binary.lhs(), |self_, lhs| {
++                self.compile_binary_lhs(binary.lhs(), binary.rhs(), |self_, lhs| {
+                     self_.compile_binary_relational(op, binary.rhs(), dst, lhs);
+                 });
+             }
+@@ -53,6 +54,7 @@ impl ByteCompiler<'_> {
+         }
+     }
+
++    #[inline(never)]
+     fn compile_binary_arithmetic(
+         &mut self,
+         op: ArithmeticOp,
+@@ -73,6 +75,7 @@ impl ByteCompiler<'_> {
+         });
+     }
+
++    #[inline(never)]
+     fn compile_binary_bitwise(
+         &mut self,
+         op: BitwiseOp,
+@@ -99,6 +102,7 @@ impl ByteCompiler<'_> {
+         });
+     }
+
++    #[inline(never)]
+     fn compile_binary_relational(
+         &mut self,
+         op: RelationalOp,
+@@ -139,6 +143,7 @@ impl ByteCompiler<'_> {
+         });
+     }
+
++    #[inline(never)]
+     pub(crate) fn compile_binary_in_private(&mut self, binary: &BinaryInPrivate, dst: &Register) {
+         let index = self.get_or_insert_private_name(*binary.lhs());
+         self.compile_expr(binary.rhs(), dst);
+diff --git a/src/bytecompiler/expression/mod.rs b/src/bytecompiler/expression/mod.rs
+index cb6acd1..3d1504a 100644
+--- a/src/bytecompiler/expression/mod.rs
++++ b/src/bytecompiler/expression/mod.rs
+@@ -13,44 +13,58 @@ mod object_literal;
+ mod unary;
+ mod update;
+
+-use std::ops::Deref;
+-
+-use super::{Access, CallResultDest, Callable, NodeKind, Register, ToJsString};
++use super::{Access, CallResultDest, Callable, Label, NodeKind, Register, ToJsString};
+ use crate::{
+-    bytecompiler::{ByteCompiler, Literal},
+-    vm::{CallFrame, GeneratorResumeKind},
++    bytecompiler::{ByteCompiler, FunctionSpec, Literal},
++    vm::{CallFrame, GeneratorResumeKind, opcode::Address},
+ };
+ use boa_ast::{
+     Expression,
+     expression::{
+-        ImportPhase,
++        Await, Call, ImportCall, ImportPhase, New, Optional, RegExpLiteral, Spread, SuperCall,
++        TaggedTemplate, Yield,
+         access::{PropertyAccess, PropertyAccessField},
+         literal::{
+-            Literal as AstLiteral, LiteralKind as AstLiteralKind, TemplateElement, TemplateLiteral,
++            ArrayLiteral, Literal as AstLiteral, LiteralKind as AstLiteralKind, ObjectLiteral,
++            TemplateElement, TemplateLiteral,
+         },
+         operator::Conditional,
+     },
++    function::ClassExpression,
+ };
+ use thin_vec::ThinVec;
+
+ impl ByteCompiler<'_> {
++    #[inline]
+     fn compile_literal(&mut self, lit: &AstLiteral, dst: &Register) {
+         match lit.kind() {
++            AstLiteralKind::Int(v) => self.emit_store_integer(*v, dst),
++            AstLiteralKind::Bool(true) => self.bytecode.emit_store_true(dst.variable()),
++            AstLiteralKind::Bool(false) => self.bytecode.emit_store_false(dst.variable()),
++            AstLiteralKind::Null => self.bytecode.emit_store_null(dst.variable()),
++            AstLiteralKind::Undefined => self.bytecode.emit_store_undefined(dst.variable()),
++            kind => self.compile_literal_slow(kind, dst),
++        }
++    }
++
++    #[inline(never)]
++    fn compile_literal_slow(&mut self, kind: &AstLiteralKind, dst: &Register) {
++        match kind {
+             AstLiteralKind::String(v) => {
+                 self.emit_store_literal(Literal::String(v.to_js_string(self.interner())), dst);
+             }
+-            AstLiteralKind::Int(v) => self.emit_store_integer(*v, dst),
+             AstLiteralKind::Num(v) => self.emit_store_rational(*v, dst),
+             AstLiteralKind::BigInt(v) => {
+                 self.emit_store_literal(Literal::BigInt(v.clone().into()), dst);
+             }
+-            AstLiteralKind::Bool(true) => self.bytecode.emit_store_true(dst.variable()),
+-            AstLiteralKind::Bool(false) => self.bytecode.emit_store_false(dst.variable()),
+-            AstLiteralKind::Null => self.bytecode.emit_store_null(dst.variable()),
+-            AstLiteralKind::Undefined => self.bytecode.emit_store_undefined(dst.variable()),
++            AstLiteralKind::Int(_)
++            | AstLiteralKind::Bool(_)
++            | AstLiteralKind::Null
++            | AstLiteralKind::Undefined => unreachable!("hot literal is compiled inline"),
+         }
+     }
+
++    #[inline(never)]
+     fn compile_conditional(&mut self, op: &Conditional, dst: &Register) {
+         self.compile_if_else(
+             op.condition(),
+@@ -59,6 +73,147 @@ impl ByteCompiler<'_> {
+         );
+     }
+
++    #[inline(never)]
++    pub(crate) fn compile_expr_impl(&mut self, expr: &Expression, dst: &Register) {
++        match expr {
++            Expression::Literal(lit) => self.compile_literal(lit, dst),
++            Expression::Identifier(name) => self.access_get(Access::Variable { name: *name }, dst),
++            Expression::PropertyAccess(access) => self.access_get(Access::Property { access }, dst),
++            Expression::This(_this) => self.access_get(Access::This, dst),
++            Expression::Binary(binary) => self.compile_binary(binary, dst),
++            Expression::Assign(assign) => self.compile_assign(assign, dst),
++            Expression::Call(call) => {
++                self.compile_call(call, dst);
++            }
++            Expression::Parenthesized(parenthesized) => {
++                self.compile_expr(parenthesized.expression(), dst);
++            }
++            _ => self.compile_expr_secondary(expr, dst),
++        }
++    }
++
++    #[inline(never)]
++    fn compile_expr_secondary(&mut self, expr: &Expression, dst: &Register) {
++        match expr {
++            Expression::RegExpLiteral(regexp) => self.compile_regexp_literal(regexp, dst),
++            Expression::Unary(unary) => self.compile_unary(unary, dst),
++            Expression::Update(update) => self.compile_update(update, dst, false),
++            Expression::BinaryInPrivate(binary) => self.compile_binary_in_private(binary, dst),
++            Expression::ObjectLiteral(object) => self.compile_object_literal_expr(object, dst),
++            Expression::Conditional(op) => self.compile_conditional(op, dst),
++            Expression::ArrayLiteral(literal) => self.compile_array_literal(literal, dst),
++            Expression::Spread(spread) => self.compile_spread(spread, dst),
++            Expression::FunctionExpression(_)
++            | Expression::ArrowFunction(_)
++            | Expression::AsyncArrowFunction(_)
++            | Expression::GeneratorExpression(_)
++            | Expression::AsyncFunctionExpression(_)
++            | Expression::AsyncGeneratorExpression(_) => {
++                self.compile_function_expression(expr, dst);
++            }
++            Expression::New(new) => {
++                self.compile_new(new, dst);
++            }
++            Expression::TemplateLiteral(template_literal) => {
++                self.compile_template_literal(template_literal, dst);
++            }
++            Expression::Await(expr) => self.compile_await(expr, dst),
++            Expression::Yield(r#yield) => self.compile_yield(r#yield, dst),
++            Expression::TaggedTemplate(template) => self.compile_tagged_template(template, dst),
++            Expression::ClassExpression(class) => {
++                self.compile_class_expression(class, dst);
++            }
++            Expression::SuperCall(super_call) => self.compile_super_call(super_call, dst),
++            Expression::ImportCall(import) => self.compile_import_call(import, dst),
++            Expression::NewTarget(_new_target) => {
++                self.bytecode.emit_new_target(dst.variable());
++            }
++            Expression::ImportMeta(_import_meta) => self.compile_import_meta(dst),
++            Expression::Optional(opt) => self.compile_optional(opt, dst),
++            Expression::Literal(_)
++            | Expression::Identifier(_)
++            | Expression::PropertyAccess(_)
++            | Expression::This(_)
++            | Expression::Binary(_)
++            | Expression::Assign(_)
++            | Expression::Call(_)
++            | Expression::Parenthesized(_) => {
++                unreachable!("hot expression is compiled inline")
++            }
++        }
++    }
++
++    #[inline(never)]
++    fn compile_regexp_literal(&mut self, regexp: &RegExpLiteral, dst: &Register) {
++        let pattern_index = self.get_or_insert_name(regexp.pattern());
++        let flags_index = self.get_or_insert_name(regexp.flags());
++        self.bytecode.emit_store_regexp(
++            dst.variable(),
++            pattern_index.into(),
++            flags_index.into(),
++        );
++    }
++
++    #[inline(never)]
++    fn compile_array_literal(&mut self, literal: &ArrayLiteral, dst: &Register) {
++        let dst_op = dst.variable();
++        self.bytecode.emit_store_new_array(dst_op);
++
++        for element in literal.as_ref() {
++            match element {
++                Some(Expression::Spread(spread)) => {
++                    let value = self.register_allocator.alloc();
++                    self.compile_expr(spread.target(), &value);
++                    self.bytecode.emit_get_iterator(value.variable());
++                    self.bytecode.emit_push_iterator_to_array(dst_op);
++                    self.register_allocator.dealloc(value);
++                }
++                Some(elem) => {
++                    self.compile_expr_operand(elem, |this, op| {
++                        this.bytecode.emit_push_value_to_array(op, dst_op);
++                    });
++                }
++                None => {
++                    self.bytecode.emit_push_elision_to_array(dst_op);
++                }
++            }
++        }
++    }
++
++    #[inline(never)]
++    fn compile_spread(&mut self, spread: &Spread, dst: &Register) {
++        self.compile_expr(spread.target(), dst);
++    }
++
++    #[inline(never)]
++    fn compile_function_expression(&mut self, expr: &Expression, dst: &Register) {
++        let function = match expr {
++            Expression::FunctionExpression(function) => FunctionSpec::from(function.as_ref()),
++            Expression::ArrowFunction(function) => FunctionSpec::from(function.as_ref()),
++            Expression::AsyncArrowFunction(function) => FunctionSpec::from(function.as_ref()),
++            Expression::GeneratorExpression(function) => FunctionSpec::from(function.as_ref()),
++            Expression::AsyncFunctionExpression(function) => {
++                FunctionSpec::from(function.as_ref())
++            }
++            Expression::AsyncGeneratorExpression(function) => {
++                FunctionSpec::from(function.as_ref())
++            }
++            _ => unreachable!("expected function expression"),
++        };
++        self.function_with_binding(function, NodeKind::Expression, dst);
++    }
++
++    #[inline(never)]
++    fn compile_new(&mut self, new: &New, dst: &Register) {
++        self.call(Callable::New(new), CallResultDest::Register(dst));
++    }
++
++    #[inline(never)]
++    fn compile_call(&mut self, call: &Call, dst: &Register) {
++        self.call(Callable::Call(call), CallResultDest::Register(dst));
++    }
++
++    #[inline(never)]
+     fn compile_template_literal(&mut self, template_literal: &TemplateLiteral, dst: &Register) {
+         let mut registers = Vec::with_capacity(template_literal.elements().len());
+         for element in template_literal.elements() {
+@@ -87,342 +242,389 @@ impl ByteCompiler<'_> {
+         }
+     }
+
+-    pub(crate) fn compile_expr_impl(&mut self, expr: &Expression, dst: &Register) {
+-        match expr {
+-            Expression::Literal(lit) => self.compile_literal(lit, dst),
+-            Expression::RegExpLiteral(regexp) => {
+-                let pattern_index = self.get_or_insert_name(regexp.pattern());
+-                let flags_index = self.get_or_insert_name(regexp.flags());
+-                self.bytecode.emit_store_regexp(
+-                    dst.variable(),
+-                    pattern_index.into(),
+-                    flags_index.into(),
+-                );
+-            }
+-            Expression::Unary(unary) => self.compile_unary(unary, dst),
+-            Expression::Update(update) => self.compile_update(update, dst, false),
+-            Expression::Binary(binary) => self.compile_binary(binary, dst),
+-            Expression::BinaryInPrivate(binary) => self.compile_binary_in_private(binary, dst),
+-            Expression::Assign(assign) => self.compile_assign(assign, dst),
+-            Expression::ObjectLiteral(object) => self.compile_object_literal(object, dst),
+-            Expression::Identifier(name) => self.access_get(Access::Variable { name: *name }, dst),
+-            Expression::PropertyAccess(access) => self.access_get(Access::Property { access }, dst),
+-            Expression::Conditional(op) => self.compile_conditional(op, dst),
+-            Expression::ArrayLiteral(literal) => {
+-                let dst_op = dst.variable();
+-                self.bytecode.emit_store_new_array(dst_op);
+-
+-                for element in literal.as_ref() {
+-                    match element {
+-                        Some(Expression::Spread(spread)) => {
+-                            let value = self.register_allocator.alloc();
+-                            self.compile_expr(spread.target(), &value);
+-                            self.bytecode.emit_get_iterator(value.variable());
+-                            self.bytecode.emit_push_iterator_to_array(dst_op);
+-                            self.register_allocator.dealloc(value);
+-                        }
+-                        Some(elem) => {
+-                            self.compile_expr_operand(elem, |this, op| {
+-                                this.bytecode.emit_push_value_to_array(op, dst_op);
+-                            });
+-                        }
+-                        None => {
+-                            self.bytecode.emit_push_elision_to_array(dst_op);
+-                        }
+-                    }
+-                }
+-            }
+-            Expression::This(_this) => self.access_get(Access::This, dst),
+-            Expression::Spread(spread) => self.compile_expr(spread.target(), dst),
+-            Expression::FunctionExpression(function) => {
+-                self.function_with_binding(function.as_ref().into(), NodeKind::Expression, dst);
+-            }
+-            Expression::ArrowFunction(function) => {
+-                self.function_with_binding(function.as_ref().into(), NodeKind::Expression, dst);
+-            }
+-            Expression::AsyncArrowFunction(function) => {
+-                self.function_with_binding(function.as_ref().into(), NodeKind::Expression, dst);
+-            }
+-            Expression::GeneratorExpression(function) => {
+-                self.function_with_binding(function.as_ref().into(), NodeKind::Expression, dst);
+-            }
+-            Expression::AsyncFunctionExpression(function) => {
+-                self.function_with_binding(function.as_ref().into(), NodeKind::Expression, dst);
+-            }
+-            Expression::AsyncGeneratorExpression(function) => {
+-                self.function_with_binding(function.as_ref().into(), NodeKind::Expression, dst);
+-            }
+-            Expression::Call(call) => {
+-                self.call(Callable::Call(call), CallResultDest::Register(dst));
+-            }
+-            Expression::New(new) => {
+-                self.call(Callable::New(new), CallResultDest::Register(dst));
+-            }
+-            Expression::TemplateLiteral(template_literal) => {
+-                self.compile_template_literal(template_literal, dst);
+-            }
+-            Expression::Await(expr) => {
+-                self.compile_expr(expr.target(), dst);
+-                self.bytecode.emit_await(dst.variable());
+-                let resume_kind = self.register_allocator.alloc();
+-                self.pop_into_register(&resume_kind);
+-                self.pop_into_register(dst);
+-                self.generator_next(dst, &resume_kind);
+-                self.register_allocator.dealloc(resume_kind);
+-            }
+-            Expression::Yield(r#yield) => {
+-                if let Some(expr) = r#yield.target() {
+-                    self.compile_expr(expr, dst);
+-                } else {
+-                    self.bytecode.emit_store_undefined(dst.variable());
+-                }
++    #[inline(never)]
++    fn compile_await(&mut self, expr: &Await, dst: &Register) {
++        self.compile_expr(expr.target(), dst);
++        self.bytecode.emit_await(dst.variable());
++        let resume_kind = self.register_allocator.alloc();
++        self.pop_into_register(&resume_kind);
++        self.pop_into_register(dst);
++        self.generator_next(dst, &resume_kind);
++        self.register_allocator.dealloc(resume_kind);
++    }
+
+-                if !r#yield.delegate() {
+-                    self.r#yield(dst);
+-                    return;
+-                }
++    #[inline(never)]
++    fn compile_yield(&mut self, yield_expr: &Yield, dst: &Register) {
++        if let Some(expr) = yield_expr.target() {
++            self.compile_expr(expr, dst);
++        } else {
++            self.bytecode.emit_store_undefined(dst.variable());
++        }
++
++        if yield_expr.delegate() {
++            self.compile_yield_delegate(dst);
++        } else {
++            self.compile_yield_simple(dst);
++        }
++    }
+
+-                // need to delegate to an inner iterator
++    #[inline(never)]
++    fn compile_yield_simple(&mut self, dst: &Register) {
++        self.r#yield(dst);
++    }
+
+-                if self.is_async() {
+-                    self.bytecode.emit_get_async_iterator(dst.variable());
+-                } else {
+-                    self.bytecode.emit_get_iterator(dst.variable());
+-                }
++    #[inline(never)]
++    fn compile_yield_delegate(&mut self, dst: &Register) {
++        // need to delegate to an inner iterator
+
+-                let resume_kind = self.register_allocator.alloc();
+-                let is_return = self.register_allocator.alloc();
+-                self.bytecode.emit_store_undefined(dst.variable());
+-                self.emit_resume_kind(GeneratorResumeKind::Normal, &resume_kind);
++        if self.is_async() {
++            self.bytecode.emit_get_async_iterator(dst.variable());
++        } else {
++            self.bytecode.emit_get_iterator(dst.variable());
++        }
+
+-                let start_address = self.next_opcode_location();
++        let resume_kind = self.register_allocator.alloc();
++        let is_return = self.register_allocator.alloc();
++        self.bytecode.emit_store_undefined(dst.variable());
++        self.yield_emit_resume_kind(GeneratorResumeKind::Normal, &resume_kind);
+
+-                let (return_method_undefined, throw_method_undefined) =
+-                    self.generator_delegate_next(dst, &resume_kind, &is_return);
++        let start_address = self.yield_next_opcode_location();
+
+-                if self.is_async() {
+-                    self.bytecode.emit_await(dst.variable());
+-                    self.pop_into_register(&resume_kind);
+-                    self.pop_into_register(dst);
+-                } else {
+-                    self.emit_resume_kind(GeneratorResumeKind::Normal, &resume_kind);
+-                }
++        let (return_method_undefined, throw_method_undefined) =
++            self.yield_delegate_next(dst, &resume_kind, &is_return);
+
+-                let (resume_return, resume_exit) =
+-                    self.generator_delegate_resume(dst, &resume_kind, &is_return);
++        self.yield_delegate_after_next(dst, &resume_kind);
+
+-                if self.is_async() {
+-                    self.bytecode.emit_iterator_value(dst.variable());
+-                    self.async_generator_yield(dst, &resume_kind);
+-                } else {
+-                    self.bytecode.emit_iterator_result(dst.variable());
+-                    self.bytecode.emit_generator_yield(dst.variable());
+-                    self.pop_into_register(&resume_kind);
+-                    self.pop_into_register(dst);
+-                }
+-                self.bytecode.emit_jump(start_address);
++        let (resume_return, resume_exit) =
++            self.yield_delegate_resume(dst, &resume_kind, &is_return);
+
+-                self.register_allocator.dealloc(resume_kind);
+-                self.register_allocator.dealloc(is_return);
++        self.yield_delegate_emit(dst, &resume_kind);
++        self.yield_emit_jump(start_address);
+
+-                self.patch_jump(return_method_undefined);
+-                self.patch_jump(resume_return);
++        self.register_allocator.dealloc(resume_kind);
++        self.register_allocator.dealloc(is_return);
+
+-                if self.is_async() {
+-                    self.bytecode.emit_await(dst.variable());
+-                    self.bytecode.emit_pop();
+-                } else {
+-                    self.push_from_register(dst);
+-                }
+-                self.close_active_iterators();
++        self.yield_patch_jump(return_method_undefined);
++        self.yield_patch_jump(resume_return);
+
+-                self.r#return(true);
++        self.yield_delegate_return(dst);
+
+-                self.patch_jump(throw_method_undefined);
++        self.yield_patch_jump(throw_method_undefined);
+
+-                self.iterator_close(self.is_async());
+-                self.emit_type_error("iterator does not have a throw method");
++        self.yield_delegate_throw();
+
+-                self.patch_jump(resume_exit);
+-            }
+-            Expression::TaggedTemplate(template) => {
+-                let this = self.register_allocator.alloc();
+-                let function = self.register_allocator.alloc();
+-
+-                match template.tag() {
+-                    Expression::PropertyAccess(PropertyAccess::Simple(access)) => {
+-                        self.compile_expr(access.target(), &this);
+-                        match access.field() {
+-                            PropertyAccessField::Const(ident) => {
+-                                self.emit_get_property_by_name(&function, None, &this, ident.sym());
+-                            }
+-                            PropertyAccessField::Expr(field) => {
+-                                let key = self.register_allocator.alloc();
+-                                self.compile_expr(field, &key);
+-                                self.bytecode.emit_get_property_by_value(
+-                                    function.variable(),
+-                                    key.variable(),
+-                                    this.variable(),
+-                                    this.variable(),
+-                                );
+-                                self.register_allocator.dealloc(key);
+-                            }
+-                        }
++        self.yield_patch_jump(resume_exit);
++    }
++
++    #[inline(never)]
++    fn yield_emit_resume_kind(&mut self, resume_kind: GeneratorResumeKind, dst: &Register) {
++        self.emit_resume_kind(resume_kind, dst);
++    }
++
++    #[inline(never)]
++    fn yield_next_opcode_location(&mut self) -> Address {
++        self.next_opcode_location()
++    }
++
++    #[inline(never)]
++    fn yield_delegate_next(
++        &mut self,
++        dst: &Register,
++        resume_kind: &Register,
++        is_return: &Register,
++    ) -> (Label, Label) {
++        self.generator_delegate_next(dst, resume_kind, is_return)
++    }
++
++    #[inline(never)]
++    fn yield_delegate_after_next(&mut self, dst: &Register, resume_kind: &Register) {
++        if self.is_async() {
++            self.bytecode.emit_await(dst.variable());
++            self.pop_into_register(resume_kind);
++            self.pop_into_register(dst);
++        } else {
++            self.yield_emit_resume_kind(GeneratorResumeKind::Normal, resume_kind);
++        }
++    }
++
++    #[inline(never)]
++    fn yield_delegate_resume(
++        &mut self,
++        dst: &Register,
++        resume_kind: &Register,
++        is_return: &Register,
++    ) -> (Label, Label) {
++        self.generator_delegate_resume(dst, resume_kind, is_return)
++    }
++
++    #[inline(never)]
++    fn yield_delegate_emit(&mut self, dst: &Register, resume_kind: &Register) {
++        if self.is_async() {
++            self.bytecode.emit_iterator_value(dst.variable());
++            self.yield_async_generator_yield(dst, resume_kind);
++        } else {
++            self.bytecode.emit_iterator_result(dst.variable());
++            self.bytecode.emit_generator_yield(dst.variable());
++            self.pop_into_register(resume_kind);
++            self.pop_into_register(dst);
++        }
++    }
++
++    #[inline(never)]
++    fn yield_async_generator_yield(&mut self, dst: &Register, resume_kind: &Register) {
++        self.async_generator_yield(dst, resume_kind);
++    }
++
++    #[inline(never)]
++    fn yield_emit_jump(&mut self, address: Address) {
++        self.bytecode.emit_jump(address);
++    }
++
++    #[inline(never)]
++    fn yield_patch_jump(&mut self, label: Label) {
++        self.patch_jump(label);
++    }
++
++    #[inline(never)]
++    fn yield_delegate_return(&mut self, dst: &Register) {
++        if self.is_async() {
++            self.bytecode.emit_await(dst.variable());
++            self.bytecode.emit_pop();
++        } else {
++            self.push_from_register(dst);
++        }
++        self.yield_close_active_iterators();
++        self.yield_return();
++    }
++
++    #[inline(never)]
++    fn yield_close_active_iterators(&mut self) {
++        self.close_active_iterators();
++    }
++
++    #[inline(never)]
++    fn yield_return(&mut self) {
++        self.r#return(true);
++    }
++
++    #[inline(never)]
++    fn yield_delegate_throw(&mut self) {
++        self.yield_iterator_close();
++        self.yield_emit_type_error();
++    }
++
++    #[inline(never)]
++    fn yield_iterator_close(&mut self) {
++        self.iterator_close(self.is_async());
++    }
++
++    #[inline(never)]
++    fn yield_emit_type_error(&mut self) {
++        self.emit_type_error("iterator does not have a throw method");
++    }
++
++    #[inline(never)]
++    fn compile_tagged_template(&mut self, template: &TaggedTemplate, dst: &Register) {
++        self.tagged_template_callee(template);
++        self.tagged_template_site(template, dst);
++        self.tagged_template_invoke(template, dst);
++    }
++
++    /// Compiles the tag expression and pushes it with its receiver.
++    #[inline(never)]
++    fn tagged_template_callee(&mut self, template: &TaggedTemplate) {
++        let this = self.register_allocator.alloc();
++        let function = self.register_allocator.alloc();
++
++        match template.tag() {
++            Expression::PropertyAccess(PropertyAccess::Simple(access)) => {
++                self.compile_expr(access.target(), &this);
++                match access.field() {
++                    PropertyAccessField::Const(ident) => {
++                        self.emit_get_property_by_name(&function, None, &this, ident.sym());
+                     }
+-                    Expression::PropertyAccess(PropertyAccess::Private(access)) => {
+-                        let index = self.get_or_insert_private_name(access.field());
+-                        self.compile_expr(access.target(), &this);
+-                        self.bytecode.emit_get_private_field(
++                    PropertyAccessField::Expr(field) => {
++                        let key = self.register_allocator.alloc();
++                        self.compile_expr(field, &key);
++                        self.bytecode.emit_get_property_by_value(
+                             function.variable(),
++                            key.variable(),
++                            this.variable(),
+                             this.variable(),
+-                            index.into(),
+                         );
+-                    }
+-                    expr => {
+-                        self.bytecode.emit_store_undefined(this.variable());
+-                        self.compile_expr(expr, &function);
++                        self.register_allocator.dealloc(key);
+                     }
+                 }
++            }
++            Expression::PropertyAccess(PropertyAccess::Private(access)) => {
++                let index = self.get_or_insert_private_name(access.field());
++                self.compile_expr(access.target(), &this);
++                self.bytecode.emit_get_private_field(
++                    function.variable(),
++                    this.variable(),
++                    index.into(),
++                );
++            }
++            expr => {
++                self.bytecode.emit_store_undefined(this.variable());
++                self.compile_expr(expr, &function);
++            }
++        }
+
+-                self.push_from_register(&this);
+-                self.push_from_register(&function);
++        self.push_from_register(&this);
++        self.push_from_register(&function);
+
+-                self.register_allocator.dealloc(this);
+-                self.register_allocator.dealloc(function);
++        self.register_allocator.dealloc(this);
++        self.register_allocator.dealloc(function);
++    }
+
+-                let site = template.identifier();
+-                let count = template.cookeds().len() as u32;
+-                let jump_label = self.template_lookup(dst, site);
++    /// Emits (or reuses) the template object for this site and leaves it on the stack.
++    #[inline(never)]
++    fn tagged_template_site(&mut self, template: &TaggedTemplate, dst: &Register) {
++        let site = template.identifier();
++        let count = template.cookeds().len() as u32;
++        let jump_label = self.template_lookup(dst, site);
+
+-                let mut part_registers = Vec::with_capacity(count as usize * 2);
++        let mut part_registers = Vec::with_capacity(count as usize * 2);
+
+-                for (cooked, raw) in template.cookeds().iter().zip(template.raws()) {
+-                    let value = self.register_allocator.alloc();
+-                    if let Some(cooked) = cooked {
+-                        self.emit_store_literal(
+-                            Literal::String(cooked.to_js_string(self.interner())),
+-                            &value,
+-                        );
+-                    } else {
+-                        self.bytecode.emit_store_undefined(value.variable());
+-                    }
+-                    part_registers.push(value);
+-                    let value = self.register_allocator.alloc();
+-                    self.emit_store_literal(
+-                        Literal::String(raw.to_js_string(self.interner())),
+-                        &value,
+-                    );
+-                    part_registers.push(value);
+-                }
++        for (cooked, raw) in template.cookeds().iter().zip(template.raws()) {
++            let value = self.register_allocator.alloc();
++            if let Some(cooked) = cooked {
++                self.emit_store_literal(
++                    Literal::String(cooked.to_js_string(self.interner())),
++                    &value,
++                );
++            } else {
++                self.bytecode.emit_store_undefined(value.variable());
++            }
++            part_registers.push(value);
++            let value = self.register_allocator.alloc();
++            self.emit_store_literal(
++                Literal::String(raw.to_js_string(self.interner())),
++                &value,
++            );
++            part_registers.push(value);
++        }
+
+-                let mut values = ThinVec::with_capacity(count as usize * 2);
+-                for r in &part_registers {
+-                    values.push(r.index());
+-                }
+-                self.bytecode
+-                    .emit_template_create(site, dst.variable(), values);
+-                for r in part_registers {
+-                    self.register_allocator.dealloc(r);
+-                }
++        let mut values = ThinVec::with_capacity(count as usize * 2);
++        for r in &part_registers {
++            values.push(r.index());
++        }
++        self.bytecode
++            .emit_template_create(site, dst.variable(), values);
++        for r in part_registers {
++            self.register_allocator.dealloc(r);
++        }
+
+-                self.patch_jump(jump_label);
+-                self.push_from_register(dst);
++        self.patch_jump(jump_label);
++        self.push_from_register(dst);
++    }
+
+-                for expr in template.exprs() {
+-                    self.compile_expr_to_stack(expr);
+-                }
++    /// Pushes the substitution values and emits the call, storing the result in `dst`.
++    #[inline(never)]
++    fn tagged_template_invoke(&mut self, template: &TaggedTemplate, dst: &Register) {
++        for expr in template.exprs() {
++            self.compile_expr_to_stack(expr);
++        }
+
+-                self.bytecode
+-                    .emit_call((template.exprs().len() as u32 + 1).into());
+-                self.pop_into_register(dst);
+-            }
+-            Expression::ClassExpression(class) => {
+-                self.compile_class(class.deref().into(), Some(dst));
+-            }
+-            Expression::SuperCall(super_call) => {
+-                let value = self.register_allocator.alloc();
+-
+-                self.bytecode.emit_get_function_object(value.variable());
+-                self.bytecode.emit_get_prototype(value.variable());
+-
+-                self.push_from_register(&CallFrame::undefined_register());
+-                self.push_from_register(&value);
+-                self.register_allocator.dealloc(value);
+-
+-                let contains_spread = super_call
+-                    .arguments()
+-                    .iter()
+-                    .any(|arg| matches!(arg, Expression::Spread(_)));
+-
+-                if contains_spread {
+-                    let array = self.register_allocator.alloc();
+-                    let array_op = array.variable();
+-
+-                    self.bytecode.emit_store_new_array(array_op);
+-
+-                    for arg in super_call.arguments() {
+-                        if let Expression::Spread(spread) = arg {
+-                            let value = self.register_allocator.alloc();
+-                            self.compile_expr(spread.target(), &value);
+-                            self.bytecode.emit_get_iterator(value.variable());
+-                            self.bytecode.emit_push_iterator_to_array(array_op);
+-                            self.register_allocator.dealloc(value);
+-                        } else {
+-                            self.compile_expr_operand(arg, |this, op| {
+-                                this.bytecode.emit_push_value_to_array(op, array_op);
+-                            });
+-                        }
+-                    }
++        self.bytecode
++            .emit_call((template.exprs().len() as u32 + 1).into());
++        self.pop_into_register(dst);
++    }
+
+-                    self.push_from_register(&array);
+-                    self.register_allocator.dealloc(array);
+-                } else {
+-                    for arg in super_call.arguments() {
+-                        self.compile_expr_to_stack(arg);
+-                    }
+-                }
++    #[inline(never)]
++    fn compile_class_expression(&mut self, class: &ClassExpression, dst: &Register) {
++        self.compile_class(class.into(), Some(dst));
++    }
++
++    #[inline(never)]
++    fn compile_super_call(&mut self, super_call: &SuperCall, dst: &Register) {
++        let value = self.register_allocator.alloc();
+
+-                if contains_spread {
+-                    self.bytecode.emit_super_call_spread();
++        self.bytecode.emit_get_function_object(value.variable());
++        self.bytecode.emit_get_prototype(value.variable());
++
++        self.push_from_register(&CallFrame::undefined_register());
++        self.push_from_register(&value);
++        self.register_allocator.dealloc(value);
++
++        let contains_spread = super_call
++            .arguments()
++            .iter()
++            .any(|arg| matches!(arg, Expression::Spread(_)));
++
++        if contains_spread {
++            let array = self.register_allocator.alloc();
++            let array_op = array.variable();
++
++            self.bytecode.emit_store_new_array(array_op);
++
++            for arg in super_call.arguments() {
++                if let Expression::Spread(spread) = arg {
++                    let value = self.register_allocator.alloc();
++                    self.compile_expr(spread.target(), &value);
++                    self.bytecode.emit_get_iterator(value.variable());
++                    self.bytecode.emit_push_iterator_to_array(array_op);
++                    self.register_allocator.dealloc(value);
+                 } else {
+-                    self.bytecode
+-                        .emit_super_call((super_call.arguments().len() as u32).into());
++                    self.compile_expr_operand(arg, |this, op| {
++                        this.bytecode.emit_push_value_to_array(op, array_op);
++                    });
+                 }
+-                self.pop_into_register(dst);
+-                self.bytecode.emit_bind_this_value(dst.variable());
+             }
+-            Expression::ImportCall(import) => {
+-                self.compile_expr(import.specifier(), dst);
+-                let options = self.register_allocator.alloc();
+-                if let Some(opts) = import.options() {
+-                    self.compile_expr(opts, &options);
+-                } else {
+-                    self.bytecode.emit_store_undefined(options.variable());
+-                }
+
+-                let phase: u32 = match import.phase() {
+-                    ImportPhase::Evaluation => 0,
+-                    ImportPhase::Defer => 1,
+-                    ImportPhase::Source => 2,
+-                };
+-                self.bytecode
+-                    .emit_import_call(dst.variable(), options.variable(), phase.into());
+-                self.register_allocator.dealloc(options);
+-            }
+-            Expression::NewTarget(_new_target) => {
+-                self.bytecode.emit_new_target(dst.variable());
+-            }
+-            Expression::ImportMeta(_import_meta) => {
+-                self.bytecode.emit_import_meta(dst.variable());
+-            }
+-            Expression::Optional(opt) => {
+-                let this = self.register_allocator.alloc();
+-                self.compile_optional_preserve_this(opt, &this, dst);
+-                self.register_allocator.dealloc(this);
+-            }
+-            Expression::Parenthesized(parenthesized) => {
+-                self.compile_expr(parenthesized.expression(), dst);
++            self.push_from_register(&array);
++            self.register_allocator.dealloc(array);
++        } else {
++            for arg in super_call.arguments() {
++                self.compile_expr_to_stack(arg);
+             }
+         }
++
++        if contains_spread {
++            self.bytecode.emit_super_call_spread();
++        } else {
++            self.bytecode
++                .emit_super_call((super_call.arguments().len() as u32).into());
++        }
++        self.pop_into_register(dst);
++        self.bytecode.emit_bind_this_value(dst.variable());
++    }
++
++    #[inline(never)]
++    fn compile_import_call(&mut self, import: &ImportCall, dst: &Register) {
++        self.compile_expr(import.specifier(), dst);
++        let options = self.register_allocator.alloc();
++        if let Some(opts) = import.options() {
++            self.compile_expr(opts, &options);
++        } else {
++            self.bytecode.emit_store_undefined(options.variable());
++        }
++
++        let phase: u32 = match import.phase() {
++            ImportPhase::Evaluation => 0,
++            ImportPhase::Defer => 1,
++            ImportPhase::Source => 2,
++        };
++        self.bytecode
++            .emit_import_call(dst.variable(), options.variable(), phase.into());
++        self.register_allocator.dealloc(options);
++    }
++
++    #[inline(never)]
++    fn compile_import_meta(&mut self, dst: &Register) {
++        self.bytecode.emit_import_meta(dst.variable());
++    }
++
++    #[inline(never)]
++    fn compile_optional(&mut self, opt: &Optional, dst: &Register) {
++        let this = self.register_allocator.alloc();
++        self.compile_optional_preserve_this(opt, &this, dst);
++        self.register_allocator.dealloc(this);
++    }
++
++    #[inline(never)]
++    fn compile_object_literal_expr(&mut self, object: &ObjectLiteral, dst: &Register) {
++        self.compile_object_literal(object, dst);
+     }
+ }
+diff --git a/src/bytecompiler/expression/object_literal.rs b/src/bytecompiler/expression/object_literal.rs
+index a5cc1e8..5fdb82c 100644
+--- a/src/bytecompiler/expression/object_literal.rs
++++ b/src/bytecompiler/expression/object_literal.rs
+@@ -1,129 +1,250 @@
+ use crate::bytecompiler::{Access, ByteCompiler, FunctionSpec, MethodKind, Register};
+ use boa_ast::{
+     Expression,
+-    expression::literal::{ObjectLiteral, PropertyDefinition},
++    expression::{
++        Identifier,
++        literal::{ObjectLiteral, ObjectMethodDefinition, PropertyDefinition},
++    },
+     property::{MethodDefinitionKind, PropertyName},
+ };
+ use boa_interner::Sym;
+ use thin_vec::ThinVec;
+
+ impl ByteCompiler<'_> {
++    #[inline(never)]
+     pub(crate) fn compile_object_literal(&mut self, literal: &ObjectLiteral, dst: &Register) {
++        let fields = literal.properties();
++        // Static data fields cannot observe the unfinished object. Bound
++        // the extra registers needed to keep the values until allocation.
++        if (2..=8).contains(&fields.len())
++            && fields.iter().all(|property| match property {
++                PropertyDefinition::Property(PropertyName::Literal(name), _) => {
++                    *name != Sym::__PROTO__
++                }
++                PropertyDefinition::IdentifierReference(_) => true,
++                _ => false,
++            })
++        {
++            if fields.len() <= 4 {
++                self.compile_small_object_literal(fields, dst);
++            } else {
++                self.compile_medium_object_literal(fields, dst);
++            }
++            return;
++        }
+         self.bytecode.emit_store_empty_object(dst.variable());
+
+-        for property in literal.properties() {
+-            match property {
+-                PropertyDefinition::IdentifierReference(ident) => {
+-                    let value = self.register_allocator.alloc();
+-                    self.access_get(Access::Variable { name: *ident }, &value);
+-                    let index = self.get_or_insert_name(ident.sym());
++        for property in fields {
++            self.compile_object_literal_property(property, dst);
++        }
++    }
++
++    #[inline(never)]
++    fn compile_small_object_literal(&mut self, fields: &[PropertyDefinition], dst: &Register) {
++        debug_assert!(fields.len() <= 4);
++        let mut values: [(u32, Option<Register>); 4] = [const { (0, None) }; 4];
++        for (slot, property) in fields.iter().enumerate() {
++            let (index, value) = self.compile_object_literal_data_property(property);
++            values[slot].0 = index;
++            values[slot].1 = Some(value);
++        }
++        self.emit_object_literal_data_properties(dst, &mut values[..fields.len()]);
++    }
++
++    #[inline(never)]
++    fn compile_medium_object_literal(&mut self, fields: &[PropertyDefinition], dst: &Register) {
++        let mut values = Vec::with_capacity(fields.len());
++        for property in fields {
++            let (index, value) = self.compile_object_literal_data_property(property);
++            values.push((index, Some(value)));
++        }
++        self.emit_object_literal_data_properties(dst, &mut values);
++    }
++
++    #[inline(never)]
++    fn compile_object_literal_data_property(
++        &mut self,
++        property: &PropertyDefinition,
++    ) -> (u32, Register) {
++        let value = self.register_allocator.alloc();
++        let name = match property {
++            PropertyDefinition::Property(PropertyName::Literal(name), expr) => {
++                self.compile_expr(expr, &value);
++                name.sym()
++            }
++            PropertyDefinition::IdentifierReference(ident) => {
++                self.access_get(Access::Variable { name: *ident }, &value);
++                ident.sym()
++            }
++            _ => unreachable!(),
++        };
++        (self.get_or_insert_name(name), value)
++    }
++
++    #[inline(never)]
++    fn emit_object_literal_data_properties(
++        &mut self,
++        dst: &Register,
++        values: &mut [(u32, Option<Register>)],
++    ) {
++        self.bytecode.emit_store_empty_object(dst.variable());
++        for (index, value) in values {
++            let Some(value) = value.take() else {
++                continue;
++            };
++            self.bytecode.emit_define_own_property_by_name(
++                dst.variable(),
++                value.variable(),
++                (*index).into(),
++            );
++            self.register_allocator.dealloc(value);
++        }
++    }
++
++    #[inline(never)]
++    fn compile_object_literal_property(
++        &mut self,
++        property: &PropertyDefinition,
++        dst: &Register,
++    ) {
++        match property {
++            PropertyDefinition::IdentifierReference(ident) => {
++                self.compile_object_literal_identifier(*ident, dst);
++            }
++            PropertyDefinition::Property(name, expr) => {
++                self.compile_object_literal_named_property(name, expr, dst);
++            }
++            PropertyDefinition::MethodDefinition(m) => {
++                self.compile_object_literal_method(m, dst);
++            }
++            PropertyDefinition::SpreadObject(expr) => {
++                self.compile_object_literal_spread(expr, dst);
++            }
++            PropertyDefinition::CoverInitializedName(_, _) => {
++                unreachable!("invalid assignment pattern in object literal")
++            }
++        }
++    }
++
++    #[inline(never)]
++    fn compile_object_literal_identifier(&mut self, ident: Identifier, dst: &Register) {
++        let value = self.register_allocator.alloc();
++        self.access_get(Access::Variable { name: ident }, &value);
++        let index = self.get_or_insert_name(ident.sym());
++        self.bytecode.emit_define_own_property_by_name(
++            dst.variable(),
++            value.variable(),
++            index.into(),
++        );
++        self.register_allocator.dealloc(value);
++    }
++
++    #[inline(never)]
++    fn compile_object_literal_named_property(
++        &mut self,
++        name: &PropertyName,
++        expr: &Expression,
++        dst: &Register,
++    ) {
++        match name {
++            PropertyName::Literal(name) => {
++                let value = self.register_allocator.alloc();
++                self.compile_expr(expr, &value);
++                if *name == Sym::__PROTO__ && !self.json_parse {
++                    self.bytecode
++                        .emit_set_prototype(dst.variable(), value.variable());
++                } else {
++                    let index = self.get_or_insert_name(name.sym());
+                     self.bytecode.emit_define_own_property_by_name(
+                         dst.variable(),
+                         value.variable(),
+                         index.into(),
+                     );
+-                    self.register_allocator.dealloc(value);
+                 }
+-                PropertyDefinition::Property(name, expr) => match name {
+-                    PropertyName::Literal(name) => {
+-                        let value = self.register_allocator.alloc();
+-                        self.compile_expr(expr, &value);
+-                        if *name == Sym::__PROTO__ && !self.json_parse {
+-                            self.bytecode
+-                                .emit_set_prototype(dst.variable(), value.variable());
+-                        } else {
+-                            let index = self.get_or_insert_name(name.sym());
+-                            self.bytecode.emit_define_own_property_by_name(
+-                                dst.variable(),
+-                                value.variable(),
+-                                index.into(),
+-                            );
+-                        }
+-                        self.register_allocator.dealloc(value);
+-                    }
+-                    PropertyName::Computed(name_node) => {
+-                        let key = self.register_allocator.alloc();
+-                        self.compile_expr(name_node, &key);
+-                        self.bytecode
+-                            .emit_to_property_key(key.variable(), key.variable());
+-                        let function = self.register_allocator.alloc();
+-                        self.compile_expr(expr, &function);
+-                        if expr.is_anonymous_function_definition() {
+-                            self.bytecode.emit_set_function_name(
+-                                function.variable(),
+-                                key.variable(),
+-                                0u32.into(),
+-                            );
+-                        }
+-                        self.bytecode.emit_define_own_property_by_value(
+-                            function.variable(),
+-                            key.variable(),
++                self.register_allocator.dealloc(value);
++            }
++            PropertyName::Computed(name_node) => {
++                let key = self.register_allocator.alloc();
++                self.compile_expr(name_node, &key);
++                self.bytecode
++                    .emit_to_property_key(key.variable(), key.variable());
++                let function = self.register_allocator.alloc();
++                self.compile_expr(expr, &function);
++                if expr.is_anonymous_function_definition() {
++                    self.bytecode.emit_set_function_name(
++                        function.variable(),
++                        key.variable(),
++                        0u32.into(),
++                    );
++                }
++                self.bytecode.emit_define_own_property_by_value(
++                    function.variable(),
++                    key.variable(),
++                    dst.variable(),
++                );
++                self.register_allocator.dealloc(key);
++                self.register_allocator.dealloc(function);
++            }
++        }
++    }
++
++    #[inline(never)]
++    fn compile_object_literal_method(
++        &mut self,
++        m: &ObjectMethodDefinition,
++        dst: &Register,
++    ) {
++        let kind = match m.kind() {
++            MethodDefinitionKind::Get => MethodKind::Get,
++            MethodDefinitionKind::Set => MethodKind::Set,
++            _ => MethodKind::Ordinary,
++        };
++        match m.name() {
++            PropertyName::Literal(name) => {
++                let method = self.object_method(m.into(), kind);
++                self.bytecode
++                    .emit_set_home_object(method.variable(), dst.variable());
++                let index = self.get_or_insert_name(name.sym());
++                match kind {
++                    MethodKind::Get => self.bytecode.emit_set_property_getter_by_name(
++                        dst.variable(),
++                        method.variable(),
++                        index.into(),
++                    ),
++                    MethodKind::Set => self.bytecode.emit_set_property_setter_by_name(
++                        dst.variable(),
++                        method.variable(),
++                        index.into(),
++                    ),
++                    MethodKind::Ordinary => {
++                        self.bytecode.emit_define_own_property_by_name(
+                             dst.variable(),
++                            method.variable(),
++                            index.into(),
+                         );
+-                        self.register_allocator.dealloc(key);
+-                        self.register_allocator.dealloc(function);
+-                    }
+-                },
+-                PropertyDefinition::MethodDefinition(m) => {
+-                    let kind = match m.kind() {
+-                        MethodDefinitionKind::Get => MethodKind::Get,
+-                        MethodDefinitionKind::Set => MethodKind::Set,
+-                        _ => MethodKind::Ordinary,
+-                    };
+-                    match m.name() {
+-                        PropertyName::Literal(name) => {
+-                            let method = self.object_method(m.into(), kind);
+-                            self.bytecode
+-                                .emit_set_home_object(method.variable(), dst.variable());
+-                            let index = self.get_or_insert_name(name.sym());
+-                            match kind {
+-                                MethodKind::Get => self.bytecode.emit_set_property_getter_by_name(
+-                                    dst.variable(),
+-                                    method.variable(),
+-                                    index.into(),
+-                                ),
+-                                MethodKind::Set => self.bytecode.emit_set_property_setter_by_name(
+-                                    dst.variable(),
+-                                    method.variable(),
+-                                    index.into(),
+-                                ),
+-                                MethodKind::Ordinary => {
+-                                    self.bytecode.emit_define_own_property_by_name(
+-                                        dst.variable(),
+-                                        method.variable(),
+-                                        index.into(),
+-                                    );
+-                                }
+-                            }
+-                            self.register_allocator.dealloc(method);
+-                        }
+-                        PropertyName::Computed(name_node) => {
+-                            self.compile_object_literal_computed_method(
+-                                name_node,
+-                                m.into(),
+-                                kind,
+-                                dst,
+-                            );
+-                        }
+                     }
+                 }
+-                PropertyDefinition::SpreadObject(expr) => {
+-                    let source = self.register_allocator.alloc();
+-                    self.compile_expr(expr, &source);
+-                    self.bytecode.emit_copy_data_properties(
+-                        dst.variable(),
+-                        source.variable(),
+-                        ThinVec::new(),
+-                    );
+-                    self.register_allocator.dealloc(source);
+-                }
+-                PropertyDefinition::CoverInitializedName(_, _) => {
+-                    unreachable!("invalid assignment pattern in object literal")
+-                }
++                self.register_allocator.dealloc(method);
++            }
++            PropertyName::Computed(name_node) => {
++                self.compile_object_literal_computed_method(name_node, m.into(), kind, dst);
+             }
+         }
+     }
+
++    #[inline(never)]
++    fn compile_object_literal_spread(&mut self, expr: &Expression, dst: &Register) {
++        let source = self.register_allocator.alloc();
++        self.compile_expr(expr, &source);
++        self.bytecode.emit_copy_data_properties(
++            dst.variable(),
++            source.variable(),
++            ThinVec::new(),
++        );
++        self.register_allocator.dealloc(source);
++    }
++
++    #[inline(never)]
+     fn compile_object_literal_computed_method(
+         &mut self,
+         expr: &Expression,
+diff --git a/src/bytecompiler/expression/unary.rs b/src/bytecompiler/expression/unary.rs
+index c5d4a40..02267ca 100644
+--- a/src/bytecompiler/expression/unary.rs
++++ b/src/bytecompiler/expression/unary.rs
+@@ -1,22 +1,12 @@
+-use crate::bytecompiler::{Access, BindingAccessOpcode, ByteCompiler, Register, ToJsString};
++use crate::bytecompiler::{Access, BindingAccessOpcode, ByteCompiler, Register};
+ use boa_ast::Expression;
+ use boa_ast::expression::operator::{Unary, unary::UnaryOp};
+
+ impl ByteCompiler<'_> {
++    #[inline(never)]
+     pub(crate) fn compile_unary(&mut self, unary: &Unary, dst: &Register) {
+         match unary.op() {
+-            UnaryOp::Delete => {
+-                let mut compiler = self.position_guard(unary);
+-
+-                if let Some(access) = Access::from_expression(unary.target()) {
+-                    compiler.access_delete(access, dst);
+-                } else if let Expression::Optional(opt) = unary.target() {
+-                    compiler.compile_optional_delete(opt, dst);
+-                } else {
+-                    compiler.compile_expr(unary.target(), dst);
+-                    compiler.bytecode.emit_store_true(dst.variable());
+-                }
+-            }
++            UnaryOp::Delete => self.compile_unary_delete(unary, dst),
+             UnaryOp::Minus => {
+                 self.compile_expr(unary.target(), dst);
+                 self.bytecode.emit_neg(dst.variable());
+@@ -33,26 +23,42 @@ impl ByteCompiler<'_> {
+                 self.compile_expr(unary.target(), dst);
+                 self.bytecode.emit_bit_not(dst.variable());
+             }
+-            UnaryOp::TypeOf => {
+-                match unary.target().flatten() {
+-                    Expression::Identifier(identifier) => {
+-                        let identifier = identifier.to_js_string(self.interner());
+-                        let binding = self.lexical_scope.get_identifier_reference(identifier);
+-                        let index = self.get_binding(&binding);
+-                        self.emit_binding_access(
+-                            BindingAccessOpcode::GetNameOrUndefined,
+-                            &index,
+-                            dst,
+-                        );
+-                    }
+-                    expr => self.compile_expr(expr, dst),
+-                }
+-                self.bytecode.emit_type_of(dst.variable());
+-            }
++            UnaryOp::TypeOf => self.compile_unary_typeof(unary, dst),
+             UnaryOp::Void => {
+                 self.compile_expr(unary.target(), dst);
+                 self.bytecode.emit_store_undefined(dst.variable());
+             }
+         }
+     }
++
++    #[inline(never)]
++    fn compile_unary_delete(&mut self, unary: &Unary, dst: &Register) {
++        let mut compiler = self.position_guard(unary);
++
++        if let Some(access) = Access::from_expression(unary.target()) {
++            compiler.access_delete(access, dst);
++        } else if let Expression::Optional(opt) = unary.target() {
++            compiler.compile_optional_delete(opt, dst);
++        } else {
++            compiler.compile_expr(unary.target(), dst);
++            compiler.bytecode.emit_store_true(dst.variable());
++        }
++    }
++
++    #[inline(never)]
++    fn compile_unary_typeof(&mut self, unary: &Unary, dst: &Register) {
++        match unary.target().flatten() {
++            Expression::Identifier(identifier) => {
++                let binding = self.resolve_identifier(*identifier);
++                let index = self.get_binding(&binding);
++                self.emit_binding_access(
++                    BindingAccessOpcode::GetNameOrUndefined,
++                    &index,
++                    dst,
++                );
++            }
++            expr => self.compile_expr(expr, dst),
++        }
++        self.bytecode.emit_type_of(dst.variable());
++    }
+ }
+diff --git a/src/bytecompiler/expression/update.rs b/src/bytecompiler/expression/update.rs
+index 7caf49f..bc5a933 100644
+--- a/src/bytecompiler/expression/update.rs
++++ b/src/bytecompiler/expression/update.rs
+@@ -1,301 +1,334 @@
+-use crate::bytecompiler::{
+-    Access, BindingAccessOpcode, BindingKind, ByteCompiler, Register, ToJsString,
++use crate::{
++    JsString,
++    bytecompiler::{Access, BindingAccessOpcode, BindingKind, ByteCompiler, Register, ToJsString},
+ };
+ use boa_ast::{
+     expression::{
+-        access::{PropertyAccess, PropertyAccessField},
++        access::{
++            PrivatePropertyAccess, PropertyAccess, PropertyAccessField, SimplePropertyAccess,
++            SuperPropertyAccess,
++        },
+         operator::{Update, update::UpdateOp},
+     },
+     scope::BindingLocatorError,
+ };
+
++#[derive(Clone, Copy)]
++struct UpdateFlags {
++    increment: bool,
++    post: bool,
++    discard: bool,
++}
++
++impl UpdateFlags {
++    fn new(update: &Update, discard: bool) -> Self {
++        Self {
++            increment: matches!(
++                update.op(),
++                UpdateOp::IncrementPost | UpdateOp::IncrementPre
++            ),
++            post: matches!(
++                update.op(),
++                UpdateOp::IncrementPost | UpdateOp::DecrementPost
++            ),
++            discard,
++        }
++    }
++}
++
+ impl ByteCompiler<'_> {
++    #[inline(never)]
+     pub(crate) fn compile_update(&mut self, update: &Update, dst: &Register, discard: bool) {
+         let mut compiler = self.position_guard(update);
+-        let increment = matches!(
+-            update.op(),
+-            UpdateOp::IncrementPost | UpdateOp::IncrementPre
+-        );
+-        let post = matches!(
+-            update.op(),
+-            UpdateOp::IncrementPost | UpdateOp::DecrementPost
+-        );
++        let flags = UpdateFlags::new(update, discard);
+
+         match Access::from_update_target(update.target()) {
+             Access::Variable { name } => {
+-                let name = name.to_js_string(compiler.interner());
+-                let binding = compiler
+-                    .lexical_scope
+-                    .get_identifier_reference(name.clone());
++                let binding = compiler.resolve_identifier(name);
+                 let is_lexical = binding.is_lexical();
+                 let index = compiler.get_binding(&binding);
+
+-                // Fast path: for mutable local bindings with (post/pre)-increment/decrement,
+-                // use the local register directly to avoid unnecessary Move instructions.
+-                //
+-                // Pre-increment (++i):
+-                //   Inc(dst, local); Move(local, dst) → 2 ops
+-                //
+-                // Post-increment (i++):
+-                //   Move(dst, local); Inc(local, local) → 2 ops
+-                //
+-                // Inc(local, local) works because Inc writes new to dst AFTER old to src,
+-                // so when dst==src the new value wins.
+-                //
+-                // Skip for const bindings — they must fall through to emit ThrowMutateImmutable.
+-                if is_lexical
+-                    && compiler
+-                        .lexical_scope
+-                        .set_mutable_binding(name.clone())
+-                        .is_ok()
+-                    && let BindingKind::Local(Some(local_reg)) = &index
++                // Uncaptured var bindings live in registers just like let bindings. Inc/Dec
++                // leave the converted old value in src and write the new value to dst last.
++                if let BindingKind::Local(Some(local)) = index
++                    && compiler.resolve_mutable_identifier(name).is_ok()
+                 {
+-                    let local_op = (*local_reg).into();
+-
+-                    if discard {
+-                        // Result unused — just increment in-place.
+-                        if increment {
+-                            compiler.bytecode.emit_inc(local_op, local_op);
+-                        } else {
+-                            compiler.bytecode.emit_dec(local_op, local_op);
+-                        }
+-                        return;
+-                    }
+-
+-                    if post {
+-                        // Save old value to dst (post-increment returns old value).
+-                        compiler.bytecode.emit_move(dst.variable(), local_op);
+-                        // Increment in-place.
+-                        if increment {
+-                            compiler.bytecode.emit_inc(local_op, local_op);
+-                        } else {
+-                            compiler.bytecode.emit_dec(local_op, local_op);
+-                        }
++                    let local = local.into();
++                    let src = if flags.post && !flags.discard {
++                        compiler.bytecode.emit_move(dst.variable(), local);
++                        dst.variable()
+                     } else {
+-                        if increment {
+-                            compiler.bytecode.emit_inc(dst.variable(), local_op);
+-                        } else {
+-                            compiler.bytecode.emit_dec(dst.variable(), local_op);
+-                        }
+-                        // Write the new value back to the local register.
+-                        compiler.bytecode.emit_move(local_op, dst.variable());
++                        local
++                    };
++                    if flags.increment {
++                        compiler.bytecode.emit_inc(local, src);
++                    } else {
++                        compiler.bytecode.emit_dec(local, src);
++                    }
++                    if !flags.post && !flags.discard {
++                        compiler.bytecode.emit_move(dst.variable(), local);
+                     }
+                     return;
+                 }
+
+-                if is_lexical {
+-                    compiler.emit_binding_access(BindingAccessOpcode::GetName, &index, dst);
+-                } else {
+-                    compiler.emit_binding_access(
+-                        BindingAccessOpcode::GetNameAndLocator,
+-                        &index,
+-                        dst,
+-                    );
++                let name_string = name.to_js_string(compiler.interner());
++                compiler.compile_update_non_local_variable(
++                    name_string,
++                    is_lexical,
++                    index,
++                    dst,
++                    flags,
++                );
++            }
++            Access::Property { access } => {
++                compiler.compile_update_property(access, dst, flags);
++            }
++            Access::This => unreachable!(),
++        }
++    }
++
++    #[inline(never)]
++    fn compile_update_non_local_variable(
++        &mut self,
++        name: JsString,
++        is_lexical: bool,
++        index: BindingKind,
++        dst: &Register,
++        flags: UpdateFlags,
++    ) {
++        if is_lexical {
++            self.emit_binding_access(BindingAccessOpcode::GetName, &index, dst);
++        } else {
++            self.emit_binding_access(BindingAccessOpcode::GetNameAndLocator, &index, dst);
++        }
++
++        let value = self.register_allocator.alloc();
++        if flags.increment {
++            self.bytecode.emit_inc(value.variable(), dst.variable());
++        } else {
++            self.bytecode.emit_dec(value.variable(), dst.variable());
++        }
++
++        if is_lexical {
++            match self.lexical_scope.set_mutable_binding(name.clone_ref()) {
++                Ok(binding) => {
++                    let index = self.insert_binding(binding);
++                    self.emit_binding_access(BindingAccessOpcode::SetName, &index, &value);
++                }
++                Err(BindingLocatorError::MutateImmutable) => {
++                    let index = self.get_or_insert_string(name);
++                    self.bytecode.emit_throw_mutate_immutable(index.into());
+                 }
++                Err(BindingLocatorError::Silent) => {}
++            }
++        } else {
++            self.emit_binding_access(BindingAccessOpcode::SetNameByLocator, &index, &value);
++        }
++        if !flags.post && !flags.discard {
++            self.bytecode.emit_move(dst.variable(), value.variable());
++        }
++
++        self.register_allocator.dealloc(value);
++    }
+
+-                let value = compiler.register_allocator.alloc();
+-                if increment {
+-                    compiler.bytecode.emit_inc(value.variable(), dst.variable());
++    #[inline(never)]
++    fn compile_update_property(
++        &mut self,
++        access: &PropertyAccess,
++        dst: &Register,
++        flags: UpdateFlags,
++    ) {
++        match access {
++            PropertyAccess::Simple(access) => {
++                self.compile_update_simple_property(access, dst, flags);
++            }
++            PropertyAccess::Private(access) => {
++                self.compile_update_private_property(access, dst, flags);
++            }
++            PropertyAccess::Super(access) => {
++                self.compile_update_super_property(access, dst, flags);
++            }
++        }
++    }
++
++    #[inline(never)]
++    fn compile_update_simple_property(
++        &mut self,
++        access: &SimplePropertyAccess,
++        dst: &Register,
++        flags: UpdateFlags,
++    ) {
++        let object = self.register_allocator.alloc();
++        self.compile_expr(access.target(), &object);
++
++        match access.field() {
++            PropertyAccessField::Const(ident) => {
++                self.emit_get_property_by_name(dst, None, &object, ident.sym());
++                let value = self.register_allocator.alloc();
++                if flags.increment {
++                    self.bytecode.emit_inc(value.variable(), dst.variable());
+                 } else {
+-                    compiler.bytecode.emit_dec(value.variable(), dst.variable());
++                    self.bytecode.emit_dec(value.variable(), dst.variable());
+                 }
+
+-                if is_lexical {
+-                    match compiler.lexical_scope.set_mutable_binding(name.clone()) {
+-                        Ok(binding) => {
+-                            let index = compiler.insert_binding(binding);
+-                            compiler.emit_binding_access(
+-                                BindingAccessOpcode::SetName,
+-                                &index,
+-                                &value,
+-                            );
+-                        }
+-                        Err(BindingLocatorError::MutateImmutable) => {
+-                            let index = compiler.get_or_insert_string(name);
+-                            compiler.bytecode.emit_throw_mutate_immutable(index.into());
+-                        }
+-                        Err(BindingLocatorError::Silent) => {}
+-                    }
++                self.emit_set_property_by_name(&value, None, &object, ident.sym());
++
++                if !flags.post {
++                    self.bytecode
++                        .emit_move(dst.variable(), value.variable());
++                }
++
++                self.register_allocator.dealloc(object);
++                self.register_allocator.dealloc(value);
++            }
++            PropertyAccessField::Expr(expr) => {
++                let key = self.register_allocator.alloc();
++                self.compile_expr(expr, &key);
++
++                self.bytecode.emit_get_property_by_value_push(
++                    dst.variable(),
++                    key.variable(),
++                    object.variable(),
++                    object.variable(),
++                );
++
++                let value = self.register_allocator.alloc();
++                if flags.increment {
++                    self.bytecode.emit_inc(value.variable(), dst.variable());
+                 } else {
+-                    compiler.emit_binding_access(
+-                        BindingAccessOpcode::SetNameByLocator,
+-                        &index,
+-                        &value,
+-                    );
++                    self.bytecode.emit_dec(value.variable(), dst.variable());
+                 }
+-                if !post && !discard {
+-                    compiler
+-                        .bytecode
++
++                self.bytecode.emit_set_property_by_value(
++                    value.variable(),
++                    key.variable(),
++                    object.variable(),
++                    object.variable(),
++                );
++
++                if !flags.post {
++                    self.bytecode
+                         .emit_move(dst.variable(), value.variable());
+                 }
+
+-                compiler.register_allocator.dealloc(value);
++                self.register_allocator.dealloc(key);
++                self.register_allocator.dealloc(object);
++                self.register_allocator.dealloc(value);
+             }
+-            Access::Property { access } => match access {
+-                PropertyAccess::Simple(access) => {
+-                    let object = compiler.register_allocator.alloc();
+-                    compiler.compile_expr(access.target(), &object);
+-
+-                    match access.field() {
+-                        PropertyAccessField::Const(ident) => {
+-                            compiler.emit_get_property_by_name(dst, None, &object, ident.sym());
+-                            let value = compiler.register_allocator.alloc();
+-                            if increment {
+-                                compiler.bytecode.emit_inc(value.variable(), dst.variable());
+-                            } else {
+-                                compiler.bytecode.emit_dec(value.variable(), dst.variable());
+-                            }
+-
+-                            compiler.emit_set_property_by_name(&value, None, &object, ident.sym());
+-
+-                            if !post {
+-                                compiler
+-                                    .bytecode
+-                                    .emit_move(dst.variable(), value.variable());
+-                            }
+-
+-                            compiler.register_allocator.dealloc(object);
+-                            compiler.register_allocator.dealloc(value);
+-                        }
+-                        PropertyAccessField::Expr(expr) => {
+-                            let key = compiler.register_allocator.alloc();
+-                            compiler.compile_expr(expr, &key);
+-
+-                            compiler.bytecode.emit_get_property_by_value_push(
+-                                dst.variable(),
+-                                key.variable(),
+-                                object.variable(),
+-                                object.variable(),
+-                            );
+-
+-                            let value = compiler.register_allocator.alloc();
+-                            if increment {
+-                                compiler.bytecode.emit_inc(value.variable(), dst.variable());
+-                            } else {
+-                                compiler.bytecode.emit_dec(value.variable(), dst.variable());
+-                            }
+-
+-                            compiler.bytecode.emit_set_property_by_value(
+-                                value.variable(),
+-                                key.variable(),
+-                                object.variable(),
+-                                object.variable(),
+-                            );
+-
+-                            if !post {
+-                                compiler
+-                                    .bytecode
+-                                    .emit_move(dst.variable(), value.variable());
+-                            }
+-
+-                            compiler.register_allocator.dealloc(key);
+-                            compiler.register_allocator.dealloc(object);
+-                            compiler.register_allocator.dealloc(value);
+-                        }
+-                    }
++        }
++    }
++
++    #[inline(never)]
++    fn compile_update_private_property(
++        &mut self,
++        access: &PrivatePropertyAccess,
++        dst: &Register,
++        flags: UpdateFlags,
++    ) {
++        let index = self.get_or_insert_private_name(access.field());
++
++        let object = self.register_allocator.alloc();
++        self.compile_expr(access.target(), &object);
++
++        self.bytecode.emit_get_private_field(
++            dst.variable(),
++            object.variable(),
++            index.into(),
++        );
++
++        let value = self.register_allocator.alloc();
++        if flags.increment {
++            self.bytecode.emit_inc(value.variable(), dst.variable());
++        } else {
++            self.bytecode.emit_dec(value.variable(), dst.variable());
++        }
++        self.bytecode.emit_set_private_field(
++            value.variable(),
++            object.variable(),
++            index.into(),
++        );
++
++        if !flags.post {
++            self.bytecode
++                .emit_move(dst.variable(), value.variable());
++        }
++
++        self.register_allocator.dealloc(value);
++        self.register_allocator.dealloc(object);
++    }
++
++    #[inline(never)]
++    fn compile_update_super_property(
++        &mut self,
++        access: &SuperPropertyAccess,
++        dst: &Register,
++        flags: UpdateFlags,
++    ) {
++        match access.field() {
++            PropertyAccessField::Const(ident) => {
++                let object = self.register_allocator.alloc();
++                let receiver = self.register_allocator.alloc();
++                self.super_(&receiver, &object);
++
++                self.emit_get_property_by_name(
++                    dst,
++                    Some(&receiver),
++                    &object,
++                    ident.sym(),
++                );
++
++                let value = self.register_allocator.alloc();
++                if flags.increment {
++                    self.bytecode.emit_inc(value.variable(), dst.variable());
++                } else {
++                    self.bytecode.emit_dec(value.variable(), dst.variable());
+                 }
+-                PropertyAccess::Private(access) => {
+-                    let index = compiler.get_or_insert_private_name(access.field());
+
+-                    let object = compiler.register_allocator.alloc();
+-                    compiler.compile_expr(access.target(), &object);
++                self.emit_set_property_by_name(
++                    &value,
++                    Some(&receiver),
++                    &object,
++                    ident.sym(),
++                );
++                if !flags.post {
++                    self.bytecode
++                        .emit_move(dst.variable(), value.variable());
++                }
+
+-                    compiler.bytecode.emit_get_private_field(
+-                        dst.variable(),
+-                        object.variable(),
+-                        index.into(),
+-                    );
++                self.register_allocator.dealloc(receiver);
++                self.register_allocator.dealloc(object);
++                self.register_allocator.dealloc(value);
++            }
++            PropertyAccessField::Expr(expr) => {
++                let object = self.register_allocator.alloc();
++                let receiver = self.register_allocator.alloc();
++                self.super_(&receiver, &object);
+
+-                    let value = compiler.register_allocator.alloc();
+-                    if increment {
+-                        compiler.bytecode.emit_inc(value.variable(), dst.variable());
+-                    } else {
+-                        compiler.bytecode.emit_dec(value.variable(), dst.variable());
+-                    }
+-                    compiler.bytecode.emit_set_private_field(
+-                        value.variable(),
+-                        object.variable(),
+-                        index.into(),
+-                    );
+-
+-                    if !post {
+-                        compiler
+-                            .bytecode
+-                            .emit_move(dst.variable(), value.variable());
+-                    }
++                let key = self.register_allocator.alloc();
++                self.compile_expr(expr, &key);
+
+-                    compiler.register_allocator.dealloc(value);
+-                    compiler.register_allocator.dealloc(object);
++                self.bytecode.emit_get_property_by_value(
++                    dst.variable(),
++                    key.variable(),
++                    receiver.variable(),
++                    object.variable(),
++                );
++                if flags.increment {
++                    self.bytecode.emit_inc(dst.variable(), dst.variable());
++                } else {
++                    self.bytecode.emit_dec(dst.variable(), dst.variable());
+                 }
+-                PropertyAccess::Super(access) => match access.field() {
+-                    PropertyAccessField::Const(ident) => {
+-                        let object = compiler.register_allocator.alloc();
+-                        let receiver = compiler.register_allocator.alloc();
+-                        compiler.super_(&receiver, &object);
+-
+-                        compiler.emit_get_property_by_name(
+-                            dst,
+-                            Some(&receiver),
+-                            &object,
+-                            ident.sym(),
+-                        );
+-
+-                        let value = compiler.register_allocator.alloc();
+-                        if increment {
+-                            compiler.bytecode.emit_inc(value.variable(), dst.variable());
+-                        } else {
+-                            compiler.bytecode.emit_dec(value.variable(), dst.variable());
+-                        }
+-
+-                        compiler.emit_set_property_by_name(
+-                            &value,
+-                            Some(&receiver),
+-                            &object,
+-                            ident.sym(),
+-                        );
+-                        if !post {
+-                            compiler
+-                                .bytecode
+-                                .emit_move(dst.variable(), value.variable());
+-                        }
+-
+-                        compiler.register_allocator.dealloc(receiver);
+-                        compiler.register_allocator.dealloc(object);
+-                        compiler.register_allocator.dealloc(value);
+-                    }
+-                    PropertyAccessField::Expr(expr) => {
+-                        let object = compiler.register_allocator.alloc();
+-                        let receiver = compiler.register_allocator.alloc();
+-                        compiler.super_(&receiver, &object);
+-
+-                        let key = compiler.register_allocator.alloc();
+-                        compiler.compile_expr(expr, &key);
+-
+-                        compiler.bytecode.emit_get_property_by_value(
+-                            dst.variable(),
+-                            key.variable(),
+-                            receiver.variable(),
+-                            object.variable(),
+-                        );
+-                        if increment {
+-                            compiler.bytecode.emit_inc(dst.variable(), dst.variable());
+-                        } else {
+-                            compiler.bytecode.emit_dec(dst.variable(), dst.variable());
+-                        }
+-                        compiler.bytecode.emit_set_property_by_value(
+-                            dst.variable(),
+-                            key.variable(),
+-                            receiver.variable(),
+-                            object.variable(),
+-                        );
+-
+-                        compiler.register_allocator.dealloc(receiver);
+-                        compiler.register_allocator.dealloc(object);
+-                        compiler.register_allocator.dealloc(key);
+-                    }
+-                },
+-            },
+-            Access::This => unreachable!(),
++                self.bytecode.emit_set_property_by_value(
++                    dst.variable(),
++                    key.variable(),
++                    receiver.variable(),
++                    object.variable(),
++                );
++
++                self.register_allocator.dealloc(receiver);
++                self.register_allocator.dealloc(object);
++                self.register_allocator.dealloc(key);
++            }
+         }
+     }
+ }
+diff --git a/src/vm/tests.rs b/src/vm/tests.rs
+index 514d3a5..bd79df8 100644
+--- a/src/vm/tests.rs
++++ b/src/vm/tests.rs
+@@ -279,6 +279,46 @@ fn super_call_get_constructor_before_arguments_execution() {
+     "#})]);
+ }
+
++#[test]
++fn assigning_a_local_only_replaces_it_after_the_rhs_succeeds() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            function fail() { throw 1; }
++            const old = { get x() { throw 2; }, valueOf: fail };
++            let n = old;
++            var v = old;
++            let errors = 0;
++            try { n = n.x; } catch { errors++; }
++            try { n = n + 1; } catch { errors++; }
++            try { var v = fail(); } catch { errors++; }
++            try { n = 1 && fail(); } catch { errors++; }
++            try { v = [v, fail()]; } catch { errors++; }
++            return errors === 5 && n === old && v === old;
++        })()
++    "#})]);
++}
++
++#[test]
++fn local_destinations_can_also_be_inputs() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            function twice(x) { return x * 2; }
++            var x = 4;
++            var x = x + x;
++            x = twice(x);
++            let y = [3, 5];
++            y = y[1];
++            let z = { n: 13 };
++            z = z.n;
++            const fixed = 12;
++            try { fixed = x * 2; } catch (e) {
++                return e instanceof TypeError && x === 16 && y === 5 && z === 13;
++            }
++            return false;
++        })()
++    "#})]);
++}
++
+ #[test]
+ fn order_of_execution_in_assignment() {
+     run_test_actions([

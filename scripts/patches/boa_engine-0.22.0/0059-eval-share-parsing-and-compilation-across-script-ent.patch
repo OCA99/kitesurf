@@ -1,0 +1,1474 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 02:38:37 +0000
+Subject: [PATCH] eval: share parsing and compilation across script entry
+ points
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Use the same parser for byte sources and expose the separate phases to instrumentation without conflating direct and indirect eval.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/builtins/eval/mod.rs | 956 ++++++++++++++++++++++++++++++---------
+ src/script.rs            | 346 ++++++++++----
+ 2 files changed, 994 insertions(+), 308 deletions(-)
+
+diff --git a/src/builtins/eval/mod.rs b/src/builtins/eval/mod.rs
+index 6650440..bed1f3f 100644
+--- a/src/builtins/eval/mod.rs
++++ b/src/builtins/eval/mod.rs
+@@ -10,9 +10,9 @@
+ //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/eval
+
+ use crate::{
+-    Context, JsArgs, JsExpect, JsResult, JsString, JsValue, SpannedSourceText,
++    Context, JsArgs, JsError, JsExpect, JsResult, JsString, JsValue, SpannedSourceText,
+     builtins::{BuiltInObject, function::OrdinaryFunction},
+-    bytecompiler::{ByteCompiler, prepare_eval_declaration_instantiation},
++    bytecompiler::ByteCompiler,
+     context::intrinsics::Intrinsics,
+     environments::SavedEnvironments,
+     error::JsNativeError,
+@@ -21,17 +21,43 @@ use crate::{
+     realm::Realm,
+     spanned_source_text::SourceText,
+     string::StaticJsStrings,
+-    vm::{CallFrame, CallFrameFlags, source_info::SourcePath},
++    vm::{CallFrame, CallFrameFlags, CodeBlock, source_info::SourcePath},
+ };
+ use boa_ast::{
+-    operations::{ContainsSymbol, contains, contains_arguments},
++    operations::{ContainsSymbol, all_private_identifiers_valid, contains, contains_arguments},
+     scope::Scope,
+ };
++#[cfg(feature = "annex-b")]
++use boa_ast::operations::{
++    VarScopedDeclaration, annex_b_function_declarations_names, lexically_declared_names,
++    var_scoped_declarations,
++};
++#[cfg(feature = "annex-b")]
++use crate::bytecompiler::ToJsString;
+ use boa_gc::Gc;
+-use boa_parser::{Parser, Source};
++use boa_interner::{Interner, JStrRef};
++use boa_parser::{Parser, Source, source::ReadChar};
+
+ use super::{BuiltInBuilder, IntrinsicObject};
+
++bitflags::bitflags! {
++    /// Flags used to throw early errors on invalid `eval` calls.
++    #[derive(Default)]
++    struct EvalFlags: u8 {
++        const IN_FUNCTION = 0b0001;
++        const IN_METHOD = 0b0010;
++        const IN_DERIVED_CONSTRUCTOR = 0b0100;
++        const IN_CLASS_FIELD_INITIALIZER = 0b1000;
++    }
++}
++
++/// Possible actions that can be executed after exiting `perform_eval` to restore
++/// the environment to its original state.
++enum EvalEnvStackAction {
++    Truncate(usize),
++    Restore(SavedEnvironments),
++}
++
+ #[derive(Debug, Clone, Copy)]
+ pub(crate) struct Eval;
+
+@@ -77,24 +103,6 @@ impl Eval {
+         mut strict: bool,
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+-        bitflags::bitflags! {
+-            /// Flags used to throw early errors on invalid `eval` calls.
+-            #[derive(Default)]
+-            struct Flags: u8 {
+-                const IN_FUNCTION = 0b0001;
+-                const IN_METHOD = 0b0010;
+-                const IN_DERIVED_CONSTRUCTOR = 0b0100;
+-                const IN_CLASS_FIELD_INITIALIZER = 0b1000;
+-            }
+-        }
+-
+-        /// Possible actions that can be executed after exiting this function to restore the environment to its
+-        /// original state.
+-        enum EnvStackAction {
+-            Truncate(usize),
+-            Restore(SavedEnvironments),
+-        }
+-
+         // 1. Assert: If direct is false, then strictCaller is also false.
+         debug_assert!(direct || !strict);
+
+@@ -121,247 +129,751 @@ impl Eval {
+         //     b. If script is a List of errors, throw a SyntaxError exception.
+         //     c. If script Contains ScriptBody is false, return undefined.
+         //     d. Let body be the ScriptBody of script.
+-        let x = x.to_vec();
+-        let source = Source::from_utf16(&x);
+-
+-        let mut parser = Parser::new(source);
+-        parser.set_identifier(context.next_parser_identifier());
+-        if strict {
+-            parser.set_strict();
+-        }
+-        let (mut body, source) = parser.parse_eval(direct, context.interner_mut())?;
++        let (body, source) = parse_eval_source(&x, direct, strict, context)?;
+
+         // 6. Let inFunction be false.
+         // 7. Let inMethod be false.
+         // 8. Let inDerivedConstructor be false.
+         // 9. Let inClassFieldInitializer be false.
+-        // a. Let thisEnvRec be GetThisEnvironment().
+-        let flags = match {
+-            let frame = context.vm.frame();
+-            frame
+-                .environments
+-                .get_this_environment(frame.realm.environment())
++        validate_eval_declarations(&body, direct, context)?;
++
++        strict |= body.strict();
++
++        // Because our environment model does not map directly to the spec, this section looks very different.
++        // 12 - 13 are implicit in the call of `Context::compile_with_new_declarative`.
++        // 14 - 33 are in the following section, together with EvalDeclarationInstantiation.
++        if direct {
++            run_direct_eval(body, source, strict, lexical_scope, context)
++        } else {
++            run_indirect_eval(body, source, strict, lexical_scope, context)
+         }
+-        .as_function()
++    }
++}
++
++#[inline(never)]
++fn run_direct_eval(
++    body: boa_ast::Script,
++    source: boa_ast::SourceText,
++    strict: bool,
++    lexical_scope: Option<Scope>,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    // If the call to eval is direct, the code is executed in the current environment.
++
++    // Poison the last parent function environment, because it may contain new declarations after/during eval.
++    if !strict {
+         {
+-            // 10. If direct is true, then
+-            //     b. If thisEnvRec is a Function Environment Record, then
+-            Some(function_env) if direct => {
+-                // i. Let F be thisEnvRec.[[FunctionObject]].
+-                let function_object = function_env
+-                    .slots()
+-                    .function_object()
+-                    .downcast_ref::<OrdinaryFunction>()
+-                    .js_expect("must be function object")?;
+-
+-                // ii. Set inFunction to true.
+-                let mut flags = Flags::IN_FUNCTION;
+-
+-                // iii. Set inMethod to thisEnvRec.HasSuperBinding().
+-                if function_env.has_super_binding() {
+-                    flags |= Flags::IN_METHOD;
+-                }
++            let frame = context.vm.frame_mut();
++            let global = frame.realm.environment();
++            frame.environments.poison_until_last_function(global);
++        }
++    }
+
+-                // iv. If F.[[ConstructorKind]] is derived, set inDerivedConstructor to true.
+-                if function_object.is_derived_constructor() {
+-                    flags |= Flags::IN_DERIVED_CONSTRUCTOR;
+-                }
++    // Set the compile time environment to the current running environment and save the number of current environments.
++    let environments_len = context.vm.frame().environments.len();
+
+-                // v. Let classFieldInitializerName be F.[[ClassFieldInitializerName]].
+-                // vi. If classFieldInitializerName is not empty, set inClassFieldInitializer to true.
+-                if function_object.in_class_field_initializer() {
+-                    flags |= Flags::IN_CLASS_FIELD_INITIALIZER;
+-                }
++    // Pop any added runtime environments that were not removed during the eval execution.
++    let action = EvalEnvStackAction::Truncate(environments_len);
+
+-                flags
+-            }
+-            _ => Flags::default(),
+-        };
++    execute_eval_body(body, source, strict, lexical_scope, action, context)
++}
++
++#[inline(never)]
++fn run_indirect_eval(
++    body: boa_ast::Script,
++    source: boa_ast::SourceText,
++    strict: bool,
++    lexical_scope: Option<Scope>,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    // If the call to eval is indirect, the code is executed in the global environment.
++
++    // Pop all environments before the eval execution.
++    let saved = context.vm.frame_mut().environments.pop_to_global();
++
++    // Restore all environments to the state from before the eval execution.
++    let action = EvalEnvStackAction::Restore(saved);
+
+-        if !flags.contains(Flags::IN_FUNCTION) && contains(&body, ContainsSymbol::NewTarget) {
+-            return Err(JsNativeError::syntax()
+-                .with_message("invalid `new.target` expression inside eval")
+-                .into());
++    execute_eval_body(body, source, strict, lexical_scope, action, context)
++}
++
++#[inline(never)]
++fn execute_eval_body(
++    mut body: boa_ast::Script,
++    source: boa_ast::SourceText,
++    strict: bool,
++    lexical_scope: Option<Scope>,
++    action: EvalEnvStackAction,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let context = &mut context.guard(move |ctx| match action {
++        EvalEnvStackAction::Truncate(len) => ctx.vm.frame_mut().environments.truncate(len),
++        EvalEnvStackAction::Restore(saved) => {
++            ctx.vm.frame_mut().environments.truncate(0);
++            ctx.vm.frame_mut().environments.restore_from_saved(saved);
+         }
+-        if !flags.contains(Flags::IN_METHOD) && contains(&body, ContainsSymbol::SuperProperty) {
+-            return Err(JsNativeError::syntax()
+-                .with_message("invalid `super` reference inside eval")
+-                .into());
++    });
++
++    let (var_environment, variable_scope) =
++        if let Some(e) = context.vm.frame().environments.outer_function_environment() {
++            (e.0, e.1)
++        } else {
++            (
++                context.realm().environment().clone(),
++                context.realm().scope().clone(),
++            )
++        };
++
++    let lexical_scope = lexical_scope.unwrap_or(context.realm().scope().clone());
++    let lexical_scope = Scope::new(lexical_scope, strict);
++
++    let code_block = compile_eval_body(
++        &mut body,
++        source,
++        strict,
++        variable_scope,
++        &lexical_scope,
++        context,
++    )?;
++
++    // Strict calls don't need extensions, since all strict eval calls push a new
++    // function environment before evaluating.
++    if !strict {
++        var_environment.extend_from_compile();
++    }
++
++    instantiate_eval_declarations(&code_block, &lexical_scope, context)?;
++
++    let record = context.run();
++    context.vm.pop_frame();
++
++    record.consume()
++}
++
++/// Parses the source of an `eval` call, using the UTF-8 slice parser when the
++/// string is ASCII (identical to its UTF-16 form) and permissive UTF-8 otherwise.
++#[inline(never)]
++fn parse_eval_source(
++    x: &JsString,
++    direct: bool,
++    strict: bool,
++    context: &mut Context,
++) -> JsResult<(boa_ast::Script, boa_ast::SourceText)> {
++    let identifier = context.next_parser_identifier();
++    let js_str = x.as_str();
++    if let Some(bytes) = js_str.as_latin1() {
++        if js_str.is_ascii() {
++            return parse_eval_with_source(
++                Source::from_bytes(bytes),
++                direct,
++                strict,
++                identifier,
++                context.interner_mut(),
++            );
+         }
+-        if !flags.contains(Flags::IN_DERIVED_CONSTRUCTOR)
+-            && contains(&body, ContainsSymbol::SuperCall)
++    }
++    let mut utf8 = Vec::with_capacity(js_str.len());
++    push_wtf8_bytes(&mut utf8, x);
++    parse_eval_with_source(
++        Source::from_bytes(&utf8),
++        direct,
++        strict,
++        identifier,
++        context.interner_mut(),
++    )
++}
++
++/// Appends `string` to `dst` as permissive UTF-8, encoding lone surrogates in their three-byte
++/// form. `boa_parser`'s permissive UTF-8 reader decodes each encoded surrogate back to its
++/// original code unit, so the parser sees the same code points as its UTF-16 reader would.
++#[inline(never)]
++fn push_wtf8_bytes(dst: &mut Vec<u8>, string: &JsString) {
++    let mut units = string.iter().peekable();
++    while let Some(unit) = units.next() {
++        let mut code_point = u32::from(unit);
++        if (0xD800..=0xDBFF).contains(&unit)
++            && let Some(&low) = units.peek()
++            && (0xDC00..=0xDFFF).contains(&low)
+         {
+-            return Err(JsNativeError::syntax()
+-                .with_message("invalid `super` call inside eval")
+-                .into());
+-        }
+-        if flags.contains(Flags::IN_CLASS_FIELD_INITIALIZER) && contains_arguments(&body) {
+-            return Err(JsNativeError::syntax()
+-                .with_message("invalid `arguments` reference inside eval")
+-                .into());
++            units.next();
++            code_point =
++                0x10000 + ((u32::from(unit - 0xD800) << 10) | u32::from(low - 0xDC00));
+         }
++        push_wtf8_code_point(dst, code_point);
++    }
++}
+
+-        strict |= body.strict();
++fn push_wtf8_code_point(dst: &mut Vec<u8>, code_point: u32) {
++    if code_point < 0x80 {
++        dst.push(code_point as u8);
++    } else if code_point < 0x800 {
++        dst.push(0xC0 | (code_point >> 6) as u8);
++        dst.push(0x80 | (code_point & 0x3F) as u8);
++    } else if code_point < 0x10000 {
++        dst.push(0xE0 | (code_point >> 12) as u8);
++        dst.push(0x80 | ((code_point >> 6) & 0x3F) as u8);
++        dst.push(0x80 | (code_point & 0x3F) as u8);
++    } else {
++        dst.push(0xF0 | (code_point >> 18) as u8);
++        dst.push(0x80 | ((code_point >> 12) & 0x3F) as u8);
++        dst.push(0x80 | ((code_point >> 6) & 0x3F) as u8);
++        dst.push(0x80 | (code_point & 0x3F) as u8);
++    }
++}
+
+-        // Because our environment model does not map directly to the spec, this section looks very different.
+-        // 12 - 13 are implicit in the call of `Context::compile_with_new_declarative`.
+-        // 14 - 33 are in the following section, together with EvalDeclarationInstantiation.
+-        let action = if direct {
+-            // If the call to eval is direct, the code is executed in the current environment.
+-
+-            // Poison the last parent function environment, because it may contain new declarations after/during eval.
+-            if !strict {
+-                {
+-                    let frame = context.vm.frame_mut();
+-                    let global = frame.realm.environment();
+-                    frame.environments.poison_until_last_function(global);
+-                }
++#[inline(never)]
++fn parse_eval_with_source<R: ReadChar>(
++    source: Source<'_, R>,
++    direct: bool,
++    strict: bool,
++    identifier: u32,
++    interner: &mut Interner,
++) -> JsResult<(boa_ast::Script, boa_ast::SourceText)> {
++    parse_eval_leaf(source, direct, strict, identifier, interner).map_err(eval_parse_error)
++}
++
++#[inline(never)]
++fn parse_eval_leaf<R: ReadChar>(
++    source: Source<'_, R>,
++    direct: bool,
++    strict: bool,
++    identifier: u32,
++    interner: &mut Interner,
++) -> Result<(boa_ast::Script, boa_ast::SourceText), boa_parser::Error> {
++    let mut parser = Parser::new(source);
++    parser.set_identifier(identifier);
++    if strict {
++        parser.set_strict();
++    }
++    parser.parse_eval(direct, interner)
++}
++
++#[cold]
++#[inline(never)]
++fn eval_parse_error(err: boa_parser::Error) -> JsError {
++    JsNativeError::from(err).into()
++}
++
++#[inline(never)]
++fn validate_eval_declarations(
++    body: &boa_ast::Script,
++    direct: bool,
++    context: &Context,
++) -> JsResult<()> {
++    // a. Let thisEnvRec be GetThisEnvironment().
++    let flags = match {
++        let frame = context.vm.frame();
++        frame
++            .environments
++            .get_this_environment(frame.realm.environment())
++    }
++    .as_function()
++    {
++        // 10. If direct is true, then
++        //     b. If thisEnvRec is a Function Environment Record, then
++        Some(function_env) if direct => {
++            // i. Let F be thisEnvRec.[[FunctionObject]].
++            let function_object = function_env
++                .slots()
++                .function_object()
++                .downcast_ref::<OrdinaryFunction>()
++                .js_expect("must be function object")?;
++
++            // ii. Set inFunction to true.
++            let mut flags = EvalFlags::IN_FUNCTION;
++
++            // iii. Set inMethod to thisEnvRec.HasSuperBinding().
++            if function_env.has_super_binding() {
++                flags |= EvalFlags::IN_METHOD;
+             }
+
+-            // Set the compile time environment to the current running environment and save the number of current environments.
+-            let environments_len = context.vm.frame().environments.len();
++            // iv. If F.[[ConstructorKind]] is derived, set inDerivedConstructor to true.
++            if function_object.is_derived_constructor() {
++                flags |= EvalFlags::IN_DERIVED_CONSTRUCTOR;
++            }
+
+-            // Pop any added runtime environments that were not removed during the eval execution.
+-            EnvStackAction::Truncate(environments_len)
+-        } else {
+-            // If the call to eval is indirect, the code is executed in the global environment.
++            // v. Let classFieldInitializerName be F.[[ClassFieldInitializerName]].
++            // vi. If classFieldInitializerName is not empty, set inClassFieldInitializer to true.
++            if function_object.in_class_field_initializer() {
++                flags |= EvalFlags::IN_CLASS_FIELD_INITIALIZER;
++            }
++
++            flags
++        }
++        _ => EvalFlags::default(),
++    };
++
++    if !flags.contains(EvalFlags::IN_FUNCTION) && contains(body, ContainsSymbol::NewTarget) {
++        return Err(JsNativeError::syntax()
++            .with_message("invalid `new.target` expression inside eval")
++            .into());
++    }
++    if !flags.contains(EvalFlags::IN_METHOD) && contains(body, ContainsSymbol::SuperProperty) {
++        return Err(JsNativeError::syntax()
++            .with_message("invalid `super` reference inside eval")
++            .into());
++    }
++    if !flags.contains(EvalFlags::IN_DERIVED_CONSTRUCTOR)
++        && contains(body, ContainsSymbol::SuperCall)
++    {
++        return Err(JsNativeError::syntax()
++            .with_message("invalid `super` call inside eval")
++            .into());
++    }
++    if flags.contains(EvalFlags::IN_CLASS_FIELD_INITIALIZER) && contains_arguments(body) {
++        return Err(JsNativeError::syntax()
++            .with_message("invalid `arguments` reference inside eval")
++            .into());
++    }
+
+-            // Pop all environments before the eval execution.
+-            let saved = context.vm.frame_mut().environments.pop_to_global();
++    Ok(())
++}
++
++#[inline(never)]
++fn compile_eval_body(
++    body: &mut boa_ast::Script,
++    source: boa_ast::SourceText,
++    strict: bool,
++    variable_scope: Scope,
++    lexical_scope: &Scope,
++    context: &mut Context,
++) -> JsResult<Gc<CodeBlock>> {
++    let mut annex_b_function_names = Vec::new();
++
++    prepare_eval_scope(
++        &mut annex_b_function_names,
++        body,
++        strict,
++        &variable_scope,
++        lexical_scope,
++        context,
++    )?;
++
++    compile_eval_bytecode(
++        body,
++        source,
++        strict,
++        variable_scope,
++        lexical_scope,
++        &annex_b_function_names,
++        context,
++    )
++}
++
++/// `EvalDeclarationInstantiation` steps 4-7: validates the private identifiers
++/// referenced by `body` against the private environment.
++#[inline(never)]
++fn validate_eval_private_identifiers(
++    body: &boa_ast::Script,
++    context: &Context,
++) -> JsResult<()> {
++    let private_identifiers = context.vm.frame().environments.private_name_descriptions();
++    let private_identifiers = private_identifiers
++        .into_iter()
++        .map(|ident| {
++            // TODO: Replace JStrRef with JsStr this would eliminate the to_vec call.
++            let ident = ident.to_vec();
++            context
++                .interner()
++                .get(JStrRef::Utf16(&ident))
++                .expect("string should be in interner")
++        })
++        .collect();
++
++    if !all_private_identifiers_valid(body, private_identifiers) {
++        return Err(JsNativeError::syntax()
++            .with_message("invalid private identifier")
++            .into());
++    }
+
+-            // Restore all environments to the state from before the eval execution.
+-            EnvStackAction::Restore(saved)
++    Ok(())
++}
++
++/// `EvalDeclarationInstantiation` steps 2 and 9-10: collects the names of the
++/// top-level function declarations, last declaration first.
++#[cfg(feature = "annex-b")]
++#[inline(never)]
++fn collect_eval_declared_function_names(body: &boa_ast::Script) -> Vec<boa_interner::Sym> {
++    let var_declarations = var_scoped_declarations(body);
++    let mut declared_function_names = Vec::new();
++    for declaration in var_declarations.iter().rev() {
++        let name = match &declaration {
++            VarScopedDeclaration::FunctionDeclaration(f) => f.name(),
++            VarScopedDeclaration::GeneratorDeclaration(f) => f.name(),
++            VarScopedDeclaration::AsyncFunctionDeclaration(f) => f.name(),
++            VarScopedDeclaration::AsyncGeneratorDeclaration(f) => f.name(),
++            VarScopedDeclaration::VariableDeclaration(_) => continue,
+         };
++        if !declared_function_names.contains(&name.sym()) {
++            declared_function_names.push(name.sym());
++        }
++    }
++    declared_function_names
++}
++
++/// `EvalDeclarationInstantiation` step 11 (Annex B.3.2.3): hoists the block-level
++/// function declarations of a sloppy `eval` body into its variable environment.
++#[cfg(feature = "annex-b")]
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++fn hoist_eval_annex_b_functions(
++    annex_b_function_names: &mut Vec<boa_interner::Sym>,
++    body: &boa_ast::Script,
++    strict: bool,
++    var_env: &Scope,
++    lex_env: &Scope,
++    declared_function_names: &mut Vec<boa_interner::Sym>,
++    context: &mut Context,
++) -> JsResult<()> {
++    if strict {
++        return Ok(());
++    }
++
++    let lexically_declared_names = lexically_declared_names(body);
++
++    // a. Let declaredFunctionOrVarNames be the list-concatenation of declaredFunctionNames and declaredVarNames.
++    // b. For each FunctionDeclaration f that is directly contained in the StatementList
++    //    of a Block, CaseClause, or DefaultClause Contained within body, do
++    for f in annex_b_function_declarations_names(body) {
++        // i. Let F be StringValue of the BindingIdentifier of f.
++        // ii. If replacing the FunctionDeclaration f with a VariableStatement that has F
++        //     as a BindingIdentifier would not produce any Early Errors for body, then
++        if !lexically_declared_names.contains(&f) {
++            // 1. Let bindingExists be false.
++            let mut binding_exists = false;
++
++            // 2. Let thisEnv be lexEnv.
++            let mut this_env = lex_env;
++
++            // 3. Assert: The following loop will terminate.
++            // 4. Repeat, while thisEnv is not varEnv,
++            while this_env.scope_index() != lex_env.scope_index() {
++                let f = f.to_js_string(context.interner());
++
++                // a. If thisEnv is not an Object Environment Record, then
++                // i. If ! thisEnv.HasBinding(F) is true, then
++                if this_env.has_binding(&f) {
++                    // i. Let bindingExists be true.
++                    binding_exists = true;
++                    break;
++                }
+
+-        let context = &mut context.guard(move |ctx| match action {
+-            EnvStackAction::Truncate(len) => ctx.vm.frame_mut().environments.truncate(len),
+-            EnvStackAction::Restore(saved) => {
+-                ctx.vm.frame_mut().environments.truncate(0);
+-                ctx.vm.frame_mut().environments.restore_from_saved(saved);
++                // b. Set thisEnv to thisEnv.[[OuterEnv]].
++                if let Some(outer) = this_env.outer() {
++                    this_env = outer;
++                } else {
++                    break;
++                }
++            }
++
++            // 5. If bindingExists is false and varEnv is a Global Environment Record, then
++            let fn_definable = if !binding_exists && var_env.is_global() {
++                let f = f.to_js_string(context.interner());
++
++                // a. If varEnv.HasLexicalDeclaration(F) is false, then
++                // b. Else,
++                if var_env.has_lex_binding(&f) {
++                    // i. Let fnDefinable be false.
++                    false
++                } else {
++                    // i. Let fnDefinable be ? varEnv.CanDeclareGlobalVar(F).
++                    context.can_declare_global_var(&f)?
++                }
+             }
+-        });
+-
+-        let (var_environment, mut variable_scope) =
+-            if let Some(e) = context.vm.frame().environments.outer_function_environment() {
+-                (e.0, e.1)
+-            } else {
+-                (
+-                    context.realm().environment().clone(),
+-                    context.realm().scope().clone(),
+-                )
++            // 6. Else,
++            else {
++                // a. Let fnDefinable be true.
++                true
+             };
+
+-        let lexical_scope = lexical_scope.unwrap_or(context.realm().scope().clone());
+-        let lexical_scope = Scope::new(lexical_scope, strict);
++            // 7. If bindingExists is false and fnDefinable is true, then
++            if !binding_exists && fn_definable {
++                // a. If declaredFunctionOrVarNames does not contain F, then
++                if !declared_function_names.contains(&f) {
++                    // i. If varEnv is a Global Environment Record, then
++                    if var_env.is_global() {
++                        let f = f.to_js_string(context.interner());
+
+-        let mut annex_b_function_names = Vec::new();
++                        // i. Perform ? varEnv.CreateGlobalVarBinding(F, true).
++                        context.create_global_var_binding(f, true)?;
++                    }
+
+-        prepare_eval_declaration_instantiation(
+-            &mut annex_b_function_names,
+-            &body,
++                    // SKIP: ii. Else,
++                    // SKIP: iii. Append F to declaredFunctionOrVarNames.
++                }
++
++                // b. When the FunctionDeclaration f is evaluated, perform the following steps
++                //    in place of the FunctionDeclaration Evaluation algorithm provided in 15.2.6:
++                //     i. Let genv be the running execution context's VariableEnvironment.
++                //     ii. Let benv be the running execution context's LexicalEnvironment.
++                //     iii. Let fobj be ! benv.GetBindingValue(F, false).
++                //     iv. Perform ? genv.SetMutableBinding(F, fobj, false).
++                //     v. Return unused.
++                annex_b_function_names.push(f);
++            }
++        }
++    }
++
++    Ok(())
++}
++
++#[inline(never)]
++fn prepare_eval_scope(
++    annex_b_function_names: &mut Vec<boa_interner::Sym>,
++    body: &boa_ast::Script,
++    strict: bool,
++    variable_scope: &Scope,
++    lexical_scope: &Scope,
++    context: &mut Context,
++) -> JsResult<()> {
++    validate_eval_private_identifiers(body, context)?;
++
++    #[cfg(feature = "annex-b")]
++    {
++        let var_env = if strict {
++            lexical_scope
++        } else {
++            variable_scope
++        };
++        let mut declared_function_names = collect_eval_declared_function_names(body);
++        hoist_eval_annex_b_functions(
++            annex_b_function_names,
++            body,
+             strict,
+-            if strict {
+-                &lexical_scope
+-            } else {
+-                &variable_scope
+-            },
+-            &lexical_scope,
++            var_env,
++            lexical_scope,
++            &mut declared_function_names,
+             context,
+         )?;
++    }
+
+-        let in_with = context.vm.frame().environments.has_object_environment();
+-
+-        let source_text = SourceText::new(source);
+-        let spanned_source_text = SpannedSourceText::new_source_only(source_text);
+-
+-        let mut compiler = ByteCompiler::new(
+-            js_string!("<eval>"),
+-            body.strict(),
+-            false,
+-            variable_scope.clone(),
+-            lexical_scope.clone(),
+-            false,
+-            false,
+-            context.interner_mut(),
+-            in_with,
+-            spanned_source_text,
+-            // TODO: Could give more information from previous shadow stack.
+-            SourcePath::Eval,
+-        );
+-
+-        // Increments the number of open environments to
+-        // account for the environment scope pushed to
+-        // the context at the end of `perform_eval`.
+-        compiler.current_open_environments_count += 1;
+-
+-        if strict {
+-            variable_scope = lexical_scope.clone();
+-            compiler.variable_scope = lexical_scope.clone();
+-        }
++    #[cfg(not(feature = "annex-b"))]
++    let _ = (
++        annex_b_function_names,
++        strict,
++        variable_scope,
++        lexical_scope,
++    );
+
+-        #[cfg(feature = "annex-b")]
+-        {
+-            compiler
+-                .annex_b_function_names
+-                .clone_from(&annex_b_function_names);
+-        }
++    Ok(())
++}
+
+-        let bindings = body
+-            .analyze_scope_eval(
+-                strict,
+-                &variable_scope,
+-                &lexical_scope,
+-                &annex_b_function_names,
+-                compiler.interner(),
+-            )
+-            .map_err(|e| JsNativeError::syntax().with_message(e))?;
++#[cold]
++#[inline(never)]
++fn eval_scope_analysis_error(message: String) -> JsError {
++    JsNativeError::syntax().with_message(message).into()
++}
+
+-        compiler.eval_declaration_instantiation(&body, strict, &variable_scope, bindings);
++#[inline(never)]
++fn analyze_eval_scope(
++    body: &mut boa_ast::Script,
++    strict: bool,
++    variable_scope: &Scope,
++    lexical_scope: &Scope,
++    annex_b_function_names: &[boa_interner::Sym],
++    interner: &Interner,
++) -> JsResult<boa_ast::scope_analyzer::EvalDeclarationBindings> {
++    body.analyze_scope_eval(
++        strict,
++        variable_scope,
++        lexical_scope,
++        annex_b_function_names,
++        interner,
++    )
++    .map_err(eval_scope_analysis_error)
++}
+
+-        compiler.compile_statement_list(body.statements(), true, false);
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++fn new_boxed_eval_byte_compiler<'ctx>(
++    name: JsString,
++    strict: bool,
++    variable_scope: Scope,
++    lexical_scope: Scope,
++    in_with: bool,
++    spanned_source_text: SpannedSourceText,
++    interner: &'ctx mut Interner,
++) -> Box<ByteCompiler<'ctx>> {
++    Box::new(ByteCompiler::new(
++        name,
++        strict,
++        false,
++        variable_scope,
++        lexical_scope,
++        false,
++        false,
++        interner,
++        in_with,
++        spanned_source_text,
++        // TODO: Could give more information from previous shadow stack.
++        SourcePath::Eval,
++    ))
++}
+
+-        let code_block = Gc::new(compiler.finish());
+-        crate::ks_swap::remember_root(&code_block, false);
++#[inline(never)]
++fn compile_eval_bytecode(
++    body: &mut boa_ast::Script,
++    source: boa_ast::SourceText,
++    strict: bool,
++    mut variable_scope: Scope,
++    lexical_scope: &Scope,
++    annex_b_function_names: &[boa_interner::Sym],
++    context: &mut Context,
++) -> JsResult<Gc<CodeBlock>> {
++    let in_with = context.vm.frame().environments.has_object_environment();
++
++    let source_text = SourceText::new(source);
++    let spanned_source_text = SpannedSourceText::new_source_only(source_text);
++
++    let mut compiler = new_boxed_eval_byte_compiler(
++        js_string!("<eval>"),
++        body.strict(),
++        variable_scope.clone(),
++        lexical_scope.clone(),
++        in_with,
++        spanned_source_text,
++        context.interner_mut(),
++    );
++
++    // Increments the number of open environments to
++    // account for the environment scope pushed to
++    // the context at the end of `perform_eval`.
++    compiler.current_open_environments_count += 1;
++
++    if strict {
++        variable_scope = lexical_scope.clone();
++        compiler.variable_scope = lexical_scope.clone();
++    }
+
+-        // Strict calls don't need extensions, since all strict eval calls push a new
+-        // function environment before evaluating.
+-        if !strict {
+-            var_environment.extend_from_compile();
+-        }
++    #[cfg(feature = "annex-b")]
++    {
++        compiler.annex_b_function_names.clear();
++        compiler
++            .annex_b_function_names
++            .extend_from_slice(annex_b_function_names);
++    }
+
+-        let env_fp = context.vm.frame().environments.len() as u32;
+-        let environments = context.vm.frame().environments.clone();
+-        let realm = context.realm().clone();
+-        context.vm.push_frame_with_stack(
+-            CallFrame::new(code_block.clone(), None, environments, realm)
+-                .with_env_fp(env_fp)
+-                .with_flags(CallFrameFlags::EXIT_EARLY),
+-            JsValue::undefined(),
+-            JsValue::null(),
+-        );
+-
+-        context.realm().resize_global_env();
+-
+-        // Pushing the scope here ensures any function objects created
+-        // in `eval_declaration_instantiation` get their proper
+-        // environment stack.
+-        {
+-            let frame = context.vm.frame_mut();
+-            let global = frame.realm.environment();
+-            frame
+-                .environments
+-                .push_lexical(lexical_scope.num_bindings_non_local(), global);
+-        }
++    let bindings = analyze_eval_scope(
++        body,
++        strict,
++        &variable_scope,
++        lexical_scope,
++        annex_b_function_names,
++        compiler.interner(),
++    )?;
+
+-        context
+-            .eval_declaration_instantiation(&code_block)
+-            .inspect_err(|_| {
+-                context.vm.pop_frame();
+-            })?;
++    compiler.eval_declaration_instantiation(body, strict, &variable_scope, bindings);
++
++    compile_eval_statements(&mut compiler, body);
++
++    build_eval_code_block(compiler)
++}
++
++#[inline(never)]
++fn compile_eval_statements(compiler: &mut ByteCompiler<'_>, body: &boa_ast::Script) {
++    compiler.compile_statement_list(body.statements(), true, false);
++}
++
++#[inline(never)]
++fn build_eval_code_block(compiler: Box<ByteCompiler<'_>>) -> JsResult<Gc<CodeBlock>> {
++    // `finish_boxed` finishes in place, so this frame never materializes the
++    // 312-byte `ByteCompiler` copy that moving out of the box would need.
++    let code_block = ByteCompiler::finish_boxed(compiler);
++    crate::ks_swap::remember_root(&code_block, false);
++
++    Ok(code_block)
++}
+
+-        let record = context.run();
+-        context.vm.pop_frame();
++/// Pushes the eval declaration frame and its lexical scope in a separate frame so
++/// the 72-byte `CallFrame` stays out of `instantiate_eval_declarations`.
++#[inline(never)]
++fn setup_eval_declaration_frame(
++    code_block: &Gc<CodeBlock>,
++    lexical_scope: &Scope,
++    context: &mut Context,
++) {
++    let env_fp = context.vm.frame().environments.len() as u32;
++    let environments = context.vm.frame().environments.clone();
++    let realm = context.realm().clone();
++    context.vm.push_frame_with_stack(
++        CallFrame::new(code_block.clone(), None, environments, realm)
++            .with_env_fp(env_fp)
++            .with_flags(CallFrameFlags::EXIT_EARLY),
++        JsValue::undefined(),
++        JsValue::null(),
++    );
++
++    context.realm().resize_global_env();
++
++    // Pushing the scope here ensures any function objects created
++    // in `eval_declaration_instantiation` get their proper
++    // environment stack.
++    let frame = context.vm.frame_mut();
++    let global = frame.realm.environment();
++    frame
++        .environments
++        .push_lexical(lexical_scope.num_bindings_non_local(), global);
++}
++
++/// Pops the eval declaration frame after a failed instantiation without moving
++/// the `CallFrame` onto the stack.
++#[cold]
++#[inline(never)]
++fn pop_eval_declaration_frame(context: &mut Context) {
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    {
++        let _ = context.vm.pop_frame_in_place();
++    }
++    #[cfg(any(feature = "fuzz", feature = "trace"))]
++    {
++        drop(context.vm.pop_frame());
++    }
++}
++
++#[inline(never)]
++fn instantiate_eval_declarations(
++    code_block: &Gc<CodeBlock>,
++    lexical_scope: &Scope,
++    context: &mut Context,
++) -> JsResult<()> {
++    setup_eval_declaration_frame(code_block, lexical_scope, context);
++
++    let result = context.eval_declaration_instantiation(code_block);
++    if result.is_err() {
++        pop_eval_declaration_frame(context);
++    }
++    result
++}
+
+-        record.consume()
++#[cfg(test)]
++mod tests {
++    use crate::{TestAction, run_test_actions};
++
++    #[test]
++    fn eval_parses_ascii_and_non_ascii_sources() {
++        run_test_actions([
++            TestAction::assert_eq(r#"eval("'abc'") === 'abc'"#, true),
++            TestAction::assert_eq(r#"eval("'\u{00E9}'") === '\u{00E9}'"#, true),
++            TestAction::assert_eq(r#"eval("'\u{00E9}'").charCodeAt(0)"#, 0xE9),
++            TestAction::assert_eq(r#"eval("'\u{2603}'") === '\u{2603}'"#, true),
++            TestAction::assert_eq(r#"eval("'\u{1F600}'") === '\u{1F600}'"#, true),
++            TestAction::assert_eq(r#"eval("'\u{1F600}'").length"#, 2),
++            TestAction::assert_eq(
++                r#"eval("'" + String.fromCharCode(0xD800) + "'") === String.fromCharCode(0xD800)"#,
++                true,
++            ),
++            TestAction::assert_eq(
++                r#"eval("'" + String.fromCharCode(0xD800) + "'").length"#,
++                1,
++            ),
++            TestAction::assert_eq(
++                r#"eval("'" + String.fromCharCode(0xD800) + "'").charCodeAt(0)"#,
++                0xD800,
++            ),
++            TestAction::assert_eq(
++                r#"eval("'" + String.fromCharCode(0xDC00) + "'") === String.fromCharCode(0xDC00)"#,
++                true,
++            ),
++        ]);
+     }
+ }
+diff --git a/src/script.rs b/src/script.rs
+index 91b706e..9a03c0f 100644
+--- a/src/script.rs
++++ b/src/script.rs
+@@ -45,7 +45,7 @@ impl std::fmt::Debug for Script {
+
+ #[derive(Trace, Debug, Finalize)]
+ enum ScriptPhase {
+-    Ast(#[unsafe_ignore_trace] boa_ast::Script),
++    Ast(#[unsafe_ignore_trace] Box<boa_ast::Script>),
+     Codeblock(Gc<CodeBlock>),
+ }
+
+@@ -56,7 +56,7 @@ struct Inner {
+     source_text: SourceText,
+     loaded_modules: GcRefCell<FxHashMap<JsString, Module>>,
+     host_defined: HostDefined,
+-    path: Option<PathBuf>,
++    path: Option<Box<PathBuf>>,
+ }
+
+ impl Script {
+@@ -79,88 +79,90 @@ impl Script {
+         &self.inner.loaded_modules
+     }
+
++    /// Parses a classic script from UTF-8 bytes with a custom parser stack budget.
++    ///
++    /// Non-generic so callers outside `boa_engine` reuse its `UTF8SliceInput` parser
++    /// instantiation instead of monomorphizing a copy of `boa_parser`.
++    #[inline(never)]
++    pub fn parse_ast_bytes(
++        source: &[u8],
++        stack_budget: usize,
++        scope: &boa_ast::scope::Scope,
++        interner: &mut boa_interner::Interner,
++    ) -> Result<boa_ast::Script, boa_parser::Error> {
++        let mut parser = Parser::new(Source::from_bytes(source));
++        parser.set_stack_budget(stack_budget);
++        parser.parse_script(scope, interner)
++    }
++
+     /// Abstract operation [`ParseScript ( sourceText, realm, hostDefined )`][spec].
+     ///
+     /// Parses the provided `src` as an ECMAScript script, returning an error if parsing fails.
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-parse-script
++    #[inline(never)]
+     pub fn parse<R: ReadChar>(
+         src: Source<'_, R>,
+         realm: Option<Realm>,
+         context: &mut Context,
+     ) -> JsResult<Self> {
+-        let path = src.path().map(Path::to_path_buf);
+-        let mut parser = Parser::new(src);
+-        parser.set_identifier(context.next_parser_identifier());
+-        if context.is_strict() {
+-            parser.set_strict();
+-        }
+-        let scope = context.realm().scope().clone();
+-        let (mut code, source) = parser.parse_script_with_source(&scope, context.interner_mut())?;
++        let path = src.path().map(|path| Box::new(path.to_path_buf()));
++        let (mut code, source) = {
++            let mut parser = Parser::new(src);
++            parser.set_identifier(context.next_parser_identifier());
++            if context.is_strict() {
++                parser.set_strict();
++            }
++            let scope = context.realm().scope().clone();
++            parser.parse_script_with_source(&scope, context.interner_mut())?
++        };
+         if !context.optimizer_options().is_empty() {
+             context.optimize_statement_list(code.statements_mut());
+         }
+
+         let source_text = SourceText::new(source);
++        let realm = realm.unwrap_or_else(|| context.realm().clone());
++
++        Ok(new_script_inner(
++            realm,
++            Box::new(code),
++            source_text,
++            path,
++        ))
++    }
+
+-        Ok(Self {
+-            inner: Gc::new(Inner {
+-                realm: realm.unwrap_or_else(|| context.realm().clone()),
+-                phase: GcRefCell::new(ScriptPhase::Ast(code)),
+-                source_text,
+-                loaded_modules: GcRefCell::default(),
+-                host_defined: HostDefined::default(),
+-                path,
+-            }),
+-        })
++    #[cfg(ks_boa_phases)]
++    #[doc(hidden)]
++    pub fn ks_pack_inputs(&self, context: &mut Context) -> JsResult<Vec<Vec<u8>>> {
++        let mut pending = vec![self.codeblock(context)?];
++        let mut inputs = Vec::new();
++        while let Some(code) = pending.pop() {
++            for c in code.body().constants.iter() {
++                if let crate::vm::Constant::Function(child) = c {
++                    pending.push(child.clone());
++                }
++            }
++            inputs.push(code.bytecode.bytes().to_vec());
++        }
++        Ok(inputs)
++    }
++
++    #[cfg(ks_boa_phases)]
++    #[doc(hidden)]
++    pub fn ks_pack(bytes: &[u8]) -> Box<[u8]> {
++        crate::vm::opcode::Bytecode::ks_repack(bytes)
+     }
+
+     /// Compiles the codeblock of this script.
+     ///
+     /// This is a no-op if this has been called previously.
+     pub fn codeblock(&self, context: &mut Context) -> JsResult<Gc<CodeBlock>> {
+-        let cb = {
+-            let phase = self.inner.phase.borrow();
+-            let source = match &*phase {
+-                ScriptPhase::Codeblock(codeblock) => return Ok(codeblock.clone()),
+-                ScriptPhase::Ast(source) => source,
+-            };
+-
+-            let mut annex_b_function_names = Vec::new();
+-
+-            global_declaration_instantiation_context(
+-                &mut annex_b_function_names,
+-                source,
+-                self.inner.realm.scope(),
+-                context,
+-            )?;
+-
+-            let spanned_source_text = SpannedSourceText::new_source_only(self.get_source());
+-
+-            let mut compiler = ByteCompiler::new(
+-                js_string!("<main>"),
+-                source.strict(),
+-                false,
+-                self.inner.realm.scope().clone(),
+-                self.inner.realm.scope().clone(),
+-                false,
+-                false,
+-                context.interner_mut(),
+-                false,
+-                spanned_source_text,
+-                self.path().map(Path::to_owned).into(),
+-            );
+-
+-            #[cfg(feature = "annex-b")]
+-            {
+-                compiler.annex_b_function_names = annex_b_function_names;
+-            }
+-
+-            compiler.global_declaration_instantiation(source);
+-            compiler.compile_statement_list(source.statements(), true, false);
+-
+-            Gc::new(compiler.finish())
++        let phase = self.inner.phase.borrow();
++        let cb = match &*phase {
++            ScriptPhase::Codeblock(codeblock) => return Ok(codeblock.clone()),
++            ScriptPhase::Ast(source) => self.compile_ast(source, context)?,
+         };
++        drop(phase);
+         crate::ks_swap::remember_root(&cb, false);
+
+         *self.inner.phase.borrow_mut() = ScriptPhase::Codeblock(cb.clone());
+@@ -168,6 +170,131 @@ impl Script {
+         Ok(cb)
+     }
+
++    #[inline(never)]
++    fn compile_ast(
++        &self,
++        source: &boa_ast::Script,
++        context: &mut Context,
++    ) -> JsResult<Gc<CodeBlock>> {
++        let annex_b_function_names = self.script_scope_analysis(source, context)?;
++        let mut compiler = Some(self.new_script_compiler(source, annex_b_function_names, context));
++        Ok(Self::finish_script_codeblock(&mut compiler, source))
++    }
++
++    #[inline(never)]
++    fn script_scope_analysis(
++        &self,
++        source: &boa_ast::Script,
++        context: &mut Context,
++    ) -> JsResult<Vec<boa_interner::Sym>> {
++        let mut annex_b_function_names = Vec::new();
++        global_declaration_instantiation_context(
++            &mut annex_b_function_names,
++            source,
++            self.inner.realm.scope(),
++            context,
++        )?;
++        Ok(annex_b_function_names)
++    }
++
++    #[inline(never)]
++    fn new_script_compiler<'ctx>(
++        &self,
++        source: &boa_ast::Script,
++        annex_b_function_names: Vec<boa_interner::Sym>,
++        context: &'ctx mut Context,
++    ) -> Box<ByteCompiler<'ctx>> {
++        let spanned_source_text = SpannedSourceText::new_source_only(self.get_source());
++        Self::new_boxed_script_byte_compiler(
++            source.strict(),
++            self.inner.realm.scope().clone(),
++            self.inner.realm.scope().clone(),
++            context.interner_mut(),
++            spanned_source_text,
++            self.path().map(Path::to_owned).into(),
++            annex_b_function_names,
++        )
++    }
++
++    #[inline(never)]
++    #[allow(clippy::too_many_arguments)]
++    fn new_boxed_script_byte_compiler<'ctx>(
++        strict: bool,
++        variable_scope: boa_ast::scope::Scope,
++        lexical_scope: boa_ast::scope::Scope,
++        interner: &'ctx mut boa_interner::Interner,
++        spanned_source_text: SpannedSourceText,
++        source_path: crate::vm::source_info::SourcePath,
++        annex_b_function_names: Vec<boa_interner::Sym>,
++    ) -> Box<ByteCompiler<'ctx>> {
++        let compiler = Box::new(ByteCompiler::new(
++            js_string!("<main>"),
++            strict,
++            false,
++            variable_scope,
++            lexical_scope,
++            false,
++            false,
++            interner,
++            false,
++            spanned_source_text,
++            source_path,
++        ));
++        #[cfg(feature = "annex-b")]
++        let mut compiler = compiler;
++        #[cfg(feature = "annex-b")]
++        {
++            compiler.annex_b_function_names = annex_b_function_names;
++        }
++        #[cfg(not(feature = "annex-b"))]
++        drop(annex_b_function_names);
++        compiler
++    }
++
++    #[inline(never)]
++    fn instantiate_script_declarations<'ctx>(
++        compiler: &mut ByteCompiler<'ctx>,
++        source: &boa_ast::Script,
++    ) {
++        let instantiate: fn(&mut ByteCompiler<'ctx>, &boa_ast::Script) =
++            ByteCompiler::global_declaration_instantiation;
++        std::hint::black_box(instantiate)(compiler, source);
++    }
++
++    #[inline(never)]
++    fn compile_script_statements<'ctx>(
++        compiler: &mut ByteCompiler<'ctx>,
++        source: &boa_ast::Script,
++    ) {
++        let compile: fn(&mut ByteCompiler<'ctx>, &boa_ast::StatementList, bool, bool) =
++            ByteCompiler::compile_statement_list;
++        std::hint::black_box(compile)(compiler, source.statements(), true, false);
++    }
++
++    #[inline(never)]
++    fn finish_script_bytecode<'ctx>(
++        compiler_slot: &mut Option<Box<ByteCompiler<'ctx>>>,
++    ) -> Gc<CodeBlock> {
++        // Keep `ByteCompiler::finish` out of this frame; its `#[inline]` would
++        // otherwise pull CodeBlock assembly into the caller.
++        let finish: fn(ByteCompiler<'ctx>) -> CodeBlock = ByteCompiler::finish;
++        let compiler = compiler_slot.take().expect("script compiler is present");
++        wrap_codeblock(std::hint::black_box(finish)(*compiler))
++    }
++
++    #[inline(never)]
++    fn finish_script_codeblock(
++        compiler_slot: &mut Option<Box<ByteCompiler<'_>>>,
++        source: &boa_ast::Script,
++    ) -> Gc<CodeBlock> {
++        let Some(compiler) = compiler_slot.as_deref_mut() else {
++            unreachable!("script compiler is present");
++        };
++        Self::instantiate_script_declarations(compiler, source);
++        Self::compile_script_statements(compiler, source);
++        Self::finish_script_bytecode(compiler_slot)
++    }
++
+     /// Evaluates this script and returns its result.
+     ///
+     /// Note that this won't run any scheduled promise jobs; you need to call [`Context::run_jobs`]
+@@ -216,39 +343,86 @@ impl Script {
+         record.consume()
+     }
+
++    #[inline(never)]
+     fn prepare_run(&self, context: &mut Context) -> JsResult<()> {
+         let codeblock = self.codeblock(context)?;
+-
+-        let global_env = EnvironmentStack::new();
+-        context.vm.push_frame_with_stack(
+-            CallFrame::new(
+-                codeblock.clone(),
+-                Some(ActiveRunnable::Script(self.clone())),
+-                global_env,
+-                self.inner.realm.clone(),
+-            )
+-            .with_env_fp(0)
+-            .with_flags(CallFrameFlags::EXIT_EARLY),
+-            JsValue::undefined(),
+-            JsValue::null(),
+-        );
+-
+-        self.realm().resize_global_env();
+-
+-        context
+-            .global_declaration_instantiation(&codeblock)
+-            .inspect_err(|_| {
+-                context.vm.pop_frame();
+-            })?;
+-
+-        Ok(())
++        push_script_frame(self, codeblock.clone(), context);
++        prepare_script_globals(self, &codeblock, context)
+     }
+
+     pub(super) fn path(&self) -> Option<&Path> {
+-        self.inner.path.as_deref()
++        self.inner.path.as_deref().map(PathBuf::as_path)
+     }
+
+     pub(super) fn get_source(&self) -> SourceText {
+         self.inner.source_text.clone()
+     }
+ }
++
++#[inline(never)]
++fn wrap_codeblock(codeblock: CodeBlock) -> Gc<CodeBlock> {
++    Gc::new(codeblock)
++}
++
++/// Allocates the script record out of line so `Script::parse` carries no `Inner` temporary.
++#[inline(never)]
++fn new_script_inner(
++    realm: Realm,
++    code: Box<boa_ast::Script>,
++    source_text: SourceText,
++    path: Option<Box<PathBuf>>,
++) -> Script {
++    Script {
++        inner: Gc::new(Inner {
++            realm,
++            phase: GcRefCell::new(ScriptPhase::Ast(code)),
++            source_text,
++            loaded_modules: GcRefCell::default(),
++            host_defined: HostDefined::default(),
++            path,
++        }),
++    }
++}
++
++/// Pushes the script's `EXIT_EARLY` frame. The `CallFrame` temporary is large, so it stays
++/// out of `Script::prepare_run`'s frame.
++#[inline(never)]
++fn push_script_frame(script: &Script, codeblock: Gc<CodeBlock>, context: &mut Context) {
++    context.vm.push_frame_with_stack(
++        CallFrame::new(
++            codeblock,
++            Some(ActiveRunnable::Script(script.clone())),
++            EnvironmentStack::new(),
++            script.inner.realm.clone(),
++        )
++        .with_env_fp(0)
++        .with_flags(CallFrameFlags::EXIT_EARLY),
++        JsValue::undefined(),
++        JsValue::null(),
++    );
++}
++
++/// Resizes the realm's global environment. Out of line so `prepare_script_globals` carries
++/// neither the scope walk nor the bindings resize.
++#[inline(never)]
++fn resize_script_global_env(script: &Script) {
++    script.realm().resize_global_env();
++}
++
++/// Instantiates a script's global declarations and pops its frame on failure.
++#[inline(never)]
++fn prepare_script_globals(
++    script: &Script,
++    codeblock: &Gc<CodeBlock>,
++    context: &mut Context,
++) -> JsResult<()> {
++    resize_script_global_env(script);
++
++    match context.global_declaration_instantiation(codeblock) {
++        Ok(()) => Ok(()),
++        Err(err) => {
++            context.vm.pop_frame();
++            Err(err)
++        }
++    }
++}

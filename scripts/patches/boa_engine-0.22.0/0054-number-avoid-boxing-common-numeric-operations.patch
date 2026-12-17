@@ -1,0 +1,1905 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 20:05:11 +0000
+Subject: [PATCH] number: avoid boxing common numeric operations
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Numeric inputs need not repeat generic conversion. Keep signed zero, NaN and user-defined coercions observable.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/builtins/bigint/mod.rs     | 187 +++++++++++---
+ src/builtins/math/mod.rs       | 453 +++++++++++++++++++++++----------
+ src/builtins/math/tests.rs     | 167 ++++++++++++
+ src/builtins/number/globals.rs | 270 +++++++++++++-------
+ src/builtins/number/mod.rs     | 269 ++++++++++++++++++--
+ src/builtins/number/tests.rs   | 121 ++++++++-
+ 6 files changed, 1198 insertions(+), 269 deletions(-)
+
+diff --git a/src/builtins/bigint/mod.rs b/src/builtins/bigint/mod.rs
+index f22f3c8..c85c9cb 100644
+--- a/src/builtins/bigint/mod.rs
++++ b/src/builtins/bigint/mod.rs
+@@ -26,6 +26,7 @@ use crate::{
+     value::{IntegerOrInfinity, PreferredType},
+ };
+ use num_bigint::ToBigInt;
++use num_traits::ToPrimitive;
+
+ use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
+
+@@ -93,6 +94,17 @@ impl BuiltInConstructor for BigInt {
+
+         let value = args.get_or_undefined(0);
+
++        // Fast paths for primitives, where `ToPrimitive` is the identity.
++        if let Some(integer) = value.as_integer32() {
++            return Ok(JsBigInt::from(integer).into());
++        }
++        if let Some(number) = value.as_number() {
++            return Self::number_to_bigint(number);
++        }
++        if let Some(bigint) = value.as_bigint() {
++            return Ok(JsValue::from(bigint));
++        }
++
+         // 2. Let prim be ? ToPrimitive(value, number).
+         let prim = value.to_primitive(context, PreferredType::Number)?;
+
+@@ -106,6 +118,13 @@ impl BuiltInConstructor for BigInt {
+     }
+ }
+
++/// Input to `BigInt.asIntN`/`BigInt.asUintN`, keeping values that fit in 64 bits unboxed.
++enum AsNInput {
++    I64(i64),
++    U64(u64),
++    Big(JsBigInt),
++}
++
+ impl BigInt {
+     /// `NumberToBigInt ( number )`
+     ///
+@@ -116,9 +135,15 @@ impl BigInt {
+     fn number_to_bigint(number: f64) -> JsResult<JsValue> {
+         // 1. If IsIntegralNumber(number) is false, throw a RangeError exception.
+         if number.is_nan() || number.is_infinite() || number.fract() != 0.0 {
+-            return Err(JsNativeError::range()
+-                .with_message(format!("cannot convert {number} to a BigInt"))
+-                .into());
++            return Err(Self::number_to_bigint_error(number).into());
++        }
++
++        // Fast paths for integral numbers that fit in 64 bits.
++        if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&number) {
++            return Ok(JsBigInt::from(number as i64).into());
++        }
++        if (9_223_372_036_854_775_808.0..18_446_744_073_709_551_616.0).contains(&number) {
++            return Ok(JsBigInt::from(number as u64).into());
+         }
+
+         // 2. Return the BigInt value that represents ℝ(number).
+@@ -130,6 +155,12 @@ impl BigInt {
+         .into())
+     }
+
++    #[cold]
++    #[inline(never)]
++    fn number_to_bigint_error(number: f64) -> JsNativeError {
++        JsNativeError::range().with_message(format!("cannot convert {number} to a BigInt"))
++    }
++
+     /// The abstract operation `thisBigIntValue` takes argument value.
+     ///
+     /// The phrase “this `BigInt` value” within the specification of a method refers to the
+@@ -275,18 +306,27 @@ impl BigInt {
+         args: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+-        let (modulo, bits) = Self::calculate_as_uint_n(args, context)?;
++        let (input, bits) = Self::as_n_args(args, context)?;
++
++        let signed = match input {
++            AsNInput::I64(value) => {
++                if bits <= 64 {
++                    Self::truncate_int_n(value as u64, bits)
++                } else {
++                    JsBigInt::from(value)
++                }
++            }
++            AsNInput::U64(value) => {
++                if bits <= 64 {
++                    Self::truncate_int_n(value, bits)
++                } else {
++                    JsBigInt::from(value)
++                }
++            }
++            AsNInput::Big(bigint) => Self::as_int_n_slow(bigint, bits)?,
++        };
+
+-        if bits > 0
+-            && modulo >= JsBigInt::pow(&JsBigInt::new(2), &JsBigInt::new(i64::from(bits) - 1))?
+-        {
+-            Ok(JsValue::new(JsBigInt::sub(
+-                &modulo,
+-                &JsBigInt::pow(&JsBigInt::new(2), &JsBigInt::new(i64::from(bits)))?,
+-            )))
+-        } else {
+-            Ok(JsValue::new(modulo))
+-        }
++        Ok(JsValue::new(signed))
+     }
+
+     /// `BigInt.asUintN()`
+@@ -301,31 +341,120 @@ impl BigInt {
+         args: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+-        let (modulo, _) = Self::calculate_as_uint_n(args, context)?;
++        let (input, bits) = Self::as_n_args(args, context)?;
++
++        let modulo = match input {
++            AsNInput::I64(value) => {
++                if bits <= 64 {
++                    JsBigInt::from(Self::truncate_to_bits(value as u64, bits))
++                } else if value >= 0 {
++                    JsBigInt::from(value)
++                } else {
++                    Self::as_uint_n_slow(JsBigInt::from(value), bits)?
++                }
++            }
++            AsNInput::U64(value) => {
++                if bits <= 64 {
++                    JsBigInt::from(Self::truncate_to_bits(value, bits))
++                } else {
++                    JsBigInt::from(value)
++                }
++            }
++            AsNInput::Big(bigint) => Self::as_uint_n_slow(bigint, bits)?,
++        };
+
+         Ok(JsValue::new(modulo))
+     }
+
+-    /// Helper function to wrap the value of a `BigInt` to an unsigned integer.
+-    ///
+-    /// This function expects the same arguments as `as_uint_n` and wraps the value of a `BigInt`.
+-    /// Additionally to the wrapped unsigned value it returns the converted `bits` argument, so it
+-    /// can be reused from the `as_int_n` method.
+-    fn calculate_as_uint_n(args: &[JsValue], context: &mut Context) -> JsResult<(JsBigInt, u32)> {
++    /// Evaluates the `bits` and `bigint` arguments of `asIntN`/`asUintN` in order.
++    fn as_n_args(args: &[JsValue], context: &mut Context) -> JsResult<(AsNInput, u32)> {
+         let bits_arg = args.get_or_undefined(0);
+         let bigint_arg = args.get_or_undefined(1);
+
+-        let bits = bits_arg.to_index(context)?;
++        let bits = if let Some(index) = bits_arg.as_i32() {
++            if index >= 0 {
++                index as u64
++            } else {
++                bits_arg.to_index(context)?
++            }
++        } else {
++            bits_arg.to_index(context)?
++        };
+         let bits = u32::try_from(bits).unwrap_or(u32::MAX);
+
+-        let bigint = bigint_arg.to_bigint(context)?;
++        let bigint = if let Some(bigint) = bigint_arg.as_bigint() {
++            AsNInput::from_bigint(bigint)
++        } else {
++            AsNInput::from_bigint(bigint_arg.to_bigint(context)?)
++        };
+
+-        Ok((
+-            JsBigInt::mod_floor(
+-                &bigint,
+-                &JsBigInt::pow(&JsBigInt::new(2), &JsBigInt::new(i64::from(bits)))?,
+-            ),
+-            bits,
++        Ok((bigint, bits))
++    }
++
++    #[inline]
++    fn truncate_to_bits(value: u64, bits: u32) -> u64 {
++        if bits == 0 {
++            0
++        } else if bits >= 64 {
++            value
++        } else {
++            value & ((1_u64 << bits) - 1)
++        }
++    }
++
++    #[inline]
++    fn truncate_int_n(value: u64, bits: u32) -> JsBigInt {
++        if bits == 0 {
++            return JsBigInt::zero();
++        }
++        if bits == 64 {
++            return JsBigInt::from(value as i64);
++        }
++        let mask = (1_u64 << bits) - 1;
++        let low = value & mask;
++        if low & (1_u64 << (bits - 1)) != 0 {
++            JsBigInt::from((low | !mask) as i64)
++        } else {
++            JsBigInt::from(low)
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn as_uint_n_slow(bigint: JsBigInt, bits: u32) -> JsResult<JsBigInt> {
++        Ok(JsBigInt::mod_floor(
++            &bigint,
++            &JsBigInt::pow(&JsBigInt::new(2), &JsBigInt::new(i64::from(bits)))?,
+         ))
+     }
++
++    #[cold]
++    #[inline(never)]
++    fn as_int_n_slow(bigint: JsBigInt, bits: u32) -> JsResult<JsBigInt> {
++        let modulo = Self::as_uint_n_slow(bigint, bits)?;
++        if bits > 0
++            && modulo >= JsBigInt::pow(&JsBigInt::new(2), &JsBigInt::new(i64::from(bits) - 1))?
++        {
++            Ok(JsBigInt::sub(
++                &modulo,
++                &JsBigInt::pow(&JsBigInt::new(2), &JsBigInt::new(i64::from(bits)))?,
++            ))
++        } else {
++            Ok(modulo)
++        }
++    }
++}
++
++impl AsNInput {
++    fn from_bigint(bigint: JsBigInt) -> Self {
++        let converted = {
++            let inner = bigint.as_inner();
++            if let Some(value) = inner.to_i64() {
++                Some(Self::I64(value))
++            } else {
++                inner.to_u64().map(Self::U64)
++            }
++        };
++        converted.unwrap_or(Self::Big(bigint))
++    }
+ }
+diff --git a/src/builtins/math/mod.rs b/src/builtins/math/mod.rs
+index 9d84218..3737866 100644
+--- a/src/builtins/math/mod.rs
++++ b/src/builtins/math/mod.rs
+@@ -12,9 +12,15 @@
+ //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math
+
+ use crate::{
+-    Context, JsArgs, JsResult, JsString, JsValue, builtins::BuiltInObject,
+-    context::intrinsics::Intrinsics, js_string, object::JsObject, property::Attribute,
+-    realm::Realm, string::StaticJsStrings, symbol::JsSymbol,
++    Context, JsArgs, JsResult, JsString, JsValue,
++    builtins::{BuiltInObject, number::f64_to_uint32},
++    context::intrinsics::Intrinsics,
++    js_string,
++    object::JsObject,
++    property::Attribute,
++    realm::Realm,
++    string::StaticJsStrings,
++    symbol::JsSymbol,
+ };
+
+ use super::{BuiltInBuilder, IntrinsicObject};
+@@ -101,6 +107,133 @@ impl BuiltInObject for Math {
+     const NAME: JsString = StaticJsStrings::MATH;
+ }
+
++/// Boxes an integral `f64` that fits exactly in an `i32` using the integer tag.
++/// Comparing bits keeps `-0.0` and out-of-range values as `Float64`.
++#[inline]
++fn box_f64_or_i32(n: f64) -> JsValue {
++    let i = n as i32;
++    if f64::from(i).to_bits() == n.to_bits() {
++        JsValue::from(i)
++    } else {
++        JsValue::from(n)
++    }
++}
++
++#[inline]
++#[allow(clippy::float_cmp)]
++fn max_pair(a: f64, b: f64) -> f64 {
++    if a > b {
++        a
++    } else if b > a {
++        b
++    } else if a == 0.0 && b == 0.0 {
++        if a.is_sign_negative() && !b.is_sign_negative() {
++            0.0
++        } else {
++            a
++        }
++    } else if a.is_nan() || b.is_nan() {
++        f64::NAN
++    } else {
++        a
++    }
++}
++
++#[inline]
++#[allow(clippy::float_cmp)]
++fn min_pair(a: f64, b: f64) -> f64 {
++    if a < b {
++        a
++    } else if b < a {
++        b
++    } else if a == 0.0 && b == 0.0 {
++        if a.is_sign_negative() || b.is_sign_negative() {
++            -0.0
++        } else {
++            a
++        }
++    } else if a.is_nan() || b.is_nan() {
++        f64::NAN
++    } else {
++        a
++    }
++}
++
++const HYPOT_MIN_SCALE: f64 = 3.054_936_363_499_605e-151;
++const HYPOT_MAX_SCALE: f64 = 3.273_390_607_896_142e150;
++
++/// Returns the norm of two values, checking infinity before NaN.
++/// Rescales outside `[2^-500, 2^500]` to avoid square overflow and underflow.
++#[inline]
++#[allow(clippy::float_cmp)]
++fn hypot_norm2(x: f64, y: f64) -> f64 {
++    let ax = x.abs();
++    let ay = y.abs();
++    if ax == f64::INFINITY || ay == f64::INFINITY {
++        return f64::INFINITY;
++    }
++    if ax.is_nan() || ay.is_nan() {
++        return f64::NAN;
++    }
++    let max = if ax > ay { ax } else { ay };
++    if max == 0.0 {
++        return 0.0;
++    }
++    if (HYPOT_MIN_SCALE..=HYPOT_MAX_SCALE).contains(&max) {
++        return (x * x + y * y).sqrt();
++    }
++    let x = x / max;
++    let y = y / max;
++    max * (x * x + y * y).sqrt()
++}
++
++/// Returns the norm of three values, checking infinity before NaN.
++/// Rescales outside `[2^-500, 2^500]` to avoid square overflow and underflow.
++#[inline]
++#[allow(clippy::float_cmp)]
++fn hypot_norm3(x: f64, y: f64, z: f64) -> f64 {
++    let ax = x.abs();
++    let ay = y.abs();
++    let az = z.abs();
++    if ax == f64::INFINITY || ay == f64::INFINITY || az == f64::INFINITY {
++        return f64::INFINITY;
++    }
++    if ax.is_nan() || ay.is_nan() || az.is_nan() {
++        return f64::NAN;
++    }
++    let max = if ax > ay { ax } else { ay };
++    let max = if az > max { az } else { max };
++    if max == 0.0 {
++        return 0.0;
++    }
++    if (HYPOT_MIN_SCALE..=HYPOT_MAX_SCALE).contains(&max) {
++        return (x * x + y * y + z * z).sqrt();
++    }
++    let x = x / max;
++    let y = y / max;
++    let z = z / max;
++    max * (x * x + y * y + z * z).sqrt()
++}
++
++#[inline]
++fn to_number_fast(value: &JsValue, context: &mut Context) -> JsResult<f64> {
++    if let Some(number) = value.as_number() {
++        return Ok(number);
++    }
++    value.to_number(context)
++}
++
++#[inline]
++fn to_u32_fast(value: &JsValue, context: &mut Context) -> JsResult<u32> {
++    if let Some(integer) = value.as_integer32() {
++        return Ok(integer as u32);
++    }
++    if let Some(number) = value.as_number() {
++        return Ok(f64_to_uint32(number));
++    }
++    value.to_u32(context)
++}
++
+ impl Math {
+     /// Get the absolute value of a number.
+     ///
+@@ -111,17 +244,22 @@ impl Math {
+     /// [spec]: https://tc39.es/ecma262/#sec-math.abs
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/abs
+     pub(crate) fn abs(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-        Ok(args
+-            .get_or_undefined(0)
+-            // 1. Let n be ? ToNumber(x).
+-            .to_number(context)?
+-            // 3. If n is -0𝔽, return +0𝔽.
+-            // 2. If n is NaN, return NaN.
+-            // 4. If n is -∞𝔽, return +∞𝔽.
+-            // 5. If n < +0𝔽, return -n.
+-            // 6. Return n.
+-            .abs()
+-            .into())
++        let value = args.get_or_undefined(0);
++        if let Some(integer) = value.as_integer32() {
++            return Ok(if integer == i32::MIN {
++                JsValue::from(2_147_483_648.0_f64)
++            } else {
++                JsValue::from(integer.abs())
++            });
++        }
++        // 1. Let n be ? ToNumber(x).
++        let n = to_number_fast(value, context)?;
++        // 3. If n is -0𝔽, return +0𝔽.
++        // 2. If n is NaN, return NaN.
++        // 4. If n is -∞𝔽, return +∞𝔽.
++        // 5. If n < +0𝔽, return -n.
++        // 6. Return n.
++        Ok(box_f64_or_i32(n.abs()))
+     }
+
+     /// Get the arccos of a number.
+@@ -328,16 +466,17 @@ impl Math {
+     /// [spec]: https://tc39.es/ecma262/#sec-math.ceil
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/ceil
+     pub(crate) fn ceil(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-        Ok(args
+-            .get_or_undefined(0)
+-            // 1. Let n be ? ToNumber(x).
+-            .to_number(context)?
+-            // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
+-            // 3. If n < +0𝔽 and n > -1𝔽, return -0𝔽.
+-            // 4. If n is an integral Number, return n.
+-            // 5. Return the smallest (closest to -∞) integral Number value that is not less than n.
+-            .ceil()
+-            .into())
++        let value = args.get_or_undefined(0);
++        if let Some(integer) = value.as_integer32() {
++            return Ok(JsValue::from(integer));
++        }
++        // 1. Let n be ? ToNumber(x).
++        let n = to_number_fast(value, context)?;
++        // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
++        // 3. If n < +0𝔽 and n > -1𝔽, return -0𝔽.
++        // 4. If n is an integral Number, return n.
++        // 5. Return the smallest (closest to -∞) integral Number value that is not less than n.
++        Ok(box_f64_or_i32(n.ceil()))
+     }
+
+     /// Get the number of leading zeros in the 32 bit representation of a number
+@@ -349,14 +488,11 @@ impl Math {
+     /// [spec]: https://tc39.es/ecma262/#sec-math.clz32
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/clz32
+     pub(crate) fn clz32(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-        Ok(args
+-            .get_or_undefined(0)
+-            // 1. Let n be ? ToUint32(x).
+-            .to_u32(context)?
+-            // 2. Let p be the number of leading zero bits in the unsigned 32-bit binary representation of n.
+-            // 3. Return 𝔽(p).
+-            .leading_zeros()
+-            .into())
++        // 1. Let n be ? ToUint32(x).
++        let n = to_u32_fast(args.get_or_undefined(0), context)?;
++        // 2. Let p be the number of leading zero bits in the unsigned 32-bit binary representation of n.
++        // 3. Return 𝔽(p).
++        Ok(n.leading_zeros().into())
+     }
+
+     /// Get the cosine of a number.
+@@ -368,15 +504,17 @@ impl Math {
+     /// [spec]: https://tc39.es/ecma262/#sec-math.cos
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/cos
+     pub(crate) fn cos(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-        Ok(args
+-            .get_or_undefined(0)
++        let value = args.get_or_undefined(0);
++        let n = if let Some(number) = value.as_number() {
++            number
++        } else {
+             // 1. Let n be ? ToNumber(x).
+-            .to_number(context)?
+-            // 2. If n is NaN, n is +∞𝔽, or n is -∞𝔽, return NaN.
+-            // 3. If n is +0𝔽 or n is -0𝔽, return 1𝔽.
+-            // 4. Return an implementation-approximated value representing the result of the cosine of ℝ(n).
+-            .cos()
+-            .into())
++            value.to_number(context)?
++        };
++        // 2. If n is NaN, n is +∞𝔽, or n is -∞𝔽, return NaN.
++        // 3. If n is +0𝔽 or n is -0𝔽, return 1𝔽.
++        // 4. Return an implementation-approximated value representing the result of the cosine of ℝ(n).
++        Ok(n.cos().into())
+     }
+
+     /// Get the hyperbolic cosine of a number.
+@@ -452,16 +590,17 @@ impl Math {
+     /// [spec]: https://tc39.es/ecma262/#sec-math.floor
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/floor
+     pub(crate) fn floor(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-        Ok(args
+-            .get_or_undefined(0)
+-            // 1. Let n be ? ToNumber(x).
+-            .to_number(context)?
+-            // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
+-            // 3. If n < 1𝔽 and n > +0𝔽, return +0𝔽.
+-            // 4. If n is an integral Number, return n.
+-            // 5. Return the greatest (closest to +∞) integral Number value that is not greater than n.
+-            .floor()
+-            .into())
++        let value = args.get_or_undefined(0);
++        if let Some(integer) = value.as_integer32() {
++            return Ok(JsValue::from(integer));
++        }
++        // 1. Let n be ? ToNumber(x).
++        let n = to_number_fast(value, context)?;
++        // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
++        // 3. If n < 1𝔽 and n > +0𝔽, return +0𝔽.
++        // 4. If n is an integral Number, return n.
++        // 5. Return the greatest (closest to +∞) integral Number value that is not greater than n.
++        Ok(box_f64_or_i32(n.floor()))
+     }
+
+     /// The `Math.f16round()` static method returns the nearest 16-bit half precision
+@@ -526,6 +665,20 @@ impl Math {
+     /// [spec]: https://tc39.es/ecma262/#sec-math.hypot
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/hypot
+     pub(crate) fn hypot(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++        if let [x] = args {
++            if let Some(a) = x.as_number() {
++                return Ok(a.abs().into());
++            }
++        } else if let [x, y] = args {
++            if let (Some(a), Some(b)) = (x.as_number(), y.as_number()) {
++                return Ok(hypot_norm2(a, b).into());
++            }
++        } else if let [x, y, z] = args {
++            if let (Some(a), Some(b), Some(c)) = (x.as_number(), y.as_number(), z.as_number()) {
++                return Ok(hypot_norm3(a, b, c).into());
++            }
++        }
++
+         // 1. Let coerced be a new empty List.
+         // 2. For each element arg of args, do
+         // a. Let n be ? ToNumber(arg).
+@@ -534,7 +687,7 @@ impl Math {
+         // 5. For each element number of coerced, do
+         let mut result = 0f64;
+         for arg in args {
+-            let num = arg.to_number(context)?;
++            let num = to_number_fast(arg, context)?;
+             // a. If number is +∞𝔽 or number is -∞𝔽, return +∞𝔽.
+             // 4. Let onlyZero be true.
+             // a. If number is NaN, return NaN.
+@@ -557,10 +710,10 @@ impl Math {
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/imul
+     pub(crate) fn imul(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+         // 1. Let a be ℝ(? ToUint32(x)).
+-        let x = args.get_or_undefined(0).to_u32(context)?;
++        let x = to_u32_fast(args.get_or_undefined(0), context)?;
+
+         // 2. Let b be ℝ(? ToUint32(y)).
+-        let y = args.get_or_undefined(1).to_u32(context)?;
++        let y = to_u32_fast(args.get_or_undefined(1), context)?;
+
+         // 3. Let product be (a × b) modulo 2^32.
+         // 4. If product ≥ 2^31, return 𝔽(product - 2^32); otherwise return 𝔽(product).
+@@ -663,6 +816,30 @@ impl Math {
+     /// [spec]: https://tc39.es/ecma262/#sec-math.max
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/max
+     pub(crate) fn max(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++        if let [x] = args {
++            if let Some(a) = x.as_integer32() {
++                return Ok(JsValue::from(a));
++            }
++            if let Some(a) = x.as_number() {
++                return Ok(box_f64_or_i32(a));
++            }
++        } else if let [x, y] = args {
++            if let (Some(a), Some(b)) = (x.as_integer32(), y.as_integer32()) {
++                return Ok(JsValue::from(if a >= b { a } else { b }));
++            }
++            if let (Some(a), Some(b)) = (x.as_number(), y.as_number()) {
++                return Ok(box_f64_or_i32(max_pair(a, b)));
++            }
++        } else if let [x, y, z] = args {
++            if let (Some(a), Some(b), Some(c)) = (x.as_integer32(), y.as_integer32(), z.as_integer32()) {
++                let m = if a >= b { a } else { b };
++                return Ok(JsValue::from(if c > m { c } else { m }));
++            }
++            if let (Some(a), Some(b), Some(c)) = (x.as_number(), y.as_number(), z.as_number()) {
++                return Ok(box_f64_or_i32(max_pair(max_pair(a, b), c)));
++            }
++        }
++
+         // 1. Let coerced be a new empty List.
+         // 2. For each element arg of args, do
+         // b. Append n to coerced.
+@@ -672,24 +849,12 @@ impl Math {
+         // 4. For each element number of coerced, do
+         for arg in args {
+             // a. Let n be ? ToNumber(arg).
+-            let num = arg.to_number(context)?;
++            let num = to_number_fast(arg, context)?;
+
+-            highest = if highest.is_nan() {
+-                continue;
+-            } else if num.is_nan() {
+-                // a. If number is NaN, return NaN.
+-                f64::NAN
+-            } else {
+-                match (highest, num) {
+-                    // b. When x and y are +0𝔽 -0𝔽, return +0𝔽.
+-                    (x, y) if x == 0f64 && y == 0f64 && x.signum() != y.signum() => 0f64,
+-                    // c. Otherwise, return the maximum value.
+-                    (x, y) => x.max(y),
+-                }
+-            };
++            highest = max_pair(highest, num);
+         }
+         // 5. Return highest.
+-        Ok(highest.into())
++        Ok(box_f64_or_i32(highest))
+     }
+
+     /// Get the minimum of several numbers.
+@@ -701,6 +866,30 @@ impl Math {
+     /// [spec]: https://tc39.es/ecma262/#sec-math.min
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/min
+     pub(crate) fn min(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++        if let [x] = args {
++            if let Some(a) = x.as_integer32() {
++                return Ok(JsValue::from(a));
++            }
++            if let Some(a) = x.as_number() {
++                return Ok(box_f64_or_i32(a));
++            }
++        } else if let [x, y] = args {
++            if let (Some(a), Some(b)) = (x.as_integer32(), y.as_integer32()) {
++                return Ok(JsValue::from(if a <= b { a } else { b }));
++            }
++            if let (Some(a), Some(b)) = (x.as_number(), y.as_number()) {
++                return Ok(box_f64_or_i32(min_pair(a, b)));
++            }
++        } else if let [x, y, z] = args {
++            if let (Some(a), Some(b), Some(c)) = (x.as_integer32(), y.as_integer32(), z.as_integer32()) {
++                let m = if a <= b { a } else { b };
++                return Ok(JsValue::from(if c < m { c } else { m }));
++            }
++            if let (Some(a), Some(b), Some(c)) = (x.as_number(), y.as_number(), z.as_number()) {
++                return Ok(box_f64_or_i32(min_pair(min_pair(a, b), c)));
++            }
++        }
++
+         // 1. Let coerced be a new empty List.
+         // 2. For each element arg of args, do
+         // b. Append n to coerced.
+@@ -710,24 +899,12 @@ impl Math {
+         // 4. For each element number of coerced, do
+         for arg in args {
+             // a. Let n be ? ToNumber(arg).
+-            let num = arg.to_number(context)?;
++            let num = to_number_fast(arg, context)?;
+
+-            lowest = if lowest.is_nan() {
+-                continue;
+-            } else if num.is_nan() {
+-                // a. If number is NaN, return NaN.
+-                f64::NAN
+-            } else {
+-                match (lowest, num) {
+-                    // b. When x and y are +0𝔽 -0𝔽, return -0𝔽.
+-                    (x, y) if x == 0f64 && y == 0f64 && x.signum() != y.signum() => -0f64,
+-                    // c. Otherwise, return the minimum value.
+-                    (x, y) => x.min(y),
+-                }
+-            };
++            lowest = min_pair(lowest, num);
+         }
+         // 5. Return lowest.
+-        Ok(lowest.into())
++        Ok(box_f64_or_i32(lowest))
+     }
+
+     /// Raise a number to a power.
+@@ -794,23 +971,28 @@ impl Math {
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-math.round
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/round
+-    #[allow(clippy::float_cmp)]
+     pub(crate) fn round(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-        let num = args
+-            .get_or_undefined(0)
+-            //1. Let n be ? ToNumber(x).
+-            .to_number(context)?;
++        let value = args.get_or_undefined(0);
++        if let Some(integer) = value.as_integer32() {
++            return Ok(JsValue::from(integer));
++        }
++        //1. Let n be ? ToNumber(x).
++        let num = to_number_fast(value, context)?;
+
+         //2. If n is NaN, +∞𝔽, -∞𝔽, or an integral Number, return n.
+         //3. If n < 0.5𝔽 and n > +0𝔽, return +0𝔽.
+         //4. If n < +0𝔽 and n ≥ -0.5𝔽, return -0𝔽.
+         //5. Return the integral Number closest to n, preferring the Number closer to +∞ in the case of a tie.
+-
+-        if num.fract() == -0.5 {
+-            Ok(num.ceil().into())
++        let truncated = num.trunc();
++        let frac = num - truncated;
++        let rounded = if frac >= 0.5 {
++            truncated + 1.0
++        } else if frac < -0.5 {
++            truncated - 1.0
+         } else {
+-            Ok(num.round().into())
+-        }
++            truncated
++        };
++        Ok(box_f64_or_i32(rounded))
+     }
+
+     /// Get the sign of a number.
+@@ -822,16 +1004,20 @@ impl Math {
+     /// [spec]: https://tc39.es/ecma262/#sec-math.sign
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/sign
+     pub(crate) fn sign(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++        let value = args.get_or_undefined(0);
++        if let Some(integer) = value.as_integer32() {
++            return Ok(JsValue::from(integer.signum()));
++        }
+         // 1. Let n be ? ToNumber(x).
+-        let n = args.get_or_undefined(0).to_number(context)?;
++        let n = to_number_fast(value, context)?;
+
+         // 2. If n is NaN, n is +0𝔽, or n is -0𝔽, return n.
+         if n == 0f64 {
+-            return Ok(n.into());
++            return Ok(box_f64_or_i32(n));
+         }
+         // 3. If n < +0𝔽, return -1𝔽.
+         // 4. Return 1𝔽.
+-        Ok(n.signum().into())
++        Ok(box_f64_or_i32(n.signum()))
+     }
+
+     /// Get the sine of a number.
+@@ -843,15 +1029,17 @@ impl Math {
+     /// [spec]: https://tc39.es/ecma262/#sec-math.sin
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/sin
+     pub(crate) fn sin(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-        Ok(args
+-            .get_or_undefined(0)
++        let value = args.get_or_undefined(0);
++        let n = if let Some(number) = value.as_number() {
++            number
++        } else {
+             // 1. Let n be ? ToNumber(x).
+-            .to_number(context)?
+-            // 2. If n is NaN, n is +0𝔽, or n is -0𝔽, return n.
+-            // 3. If n is +∞𝔽 or n is -∞𝔽, return NaN.
+-            // 4. Return an implementation-approximated value representing the result of the sine of ℝ(n).
+-            .sin()
+-            .into())
++            value.to_number(context)?
++        };
++        // 2. If n is NaN, n is +0𝔽, or n is -0𝔽, return n.
++        // 3. If n is +∞𝔽 or n is -∞𝔽, return NaN.
++        // 4. Return an implementation-approximated value representing the result of the sine of ℝ(n).
++        Ok(n.sin().into())
+     }
+
+     /// Get the hyperbolic sine of a number.
+@@ -882,15 +1070,17 @@ impl Math {
+     /// [spec]: https://tc39.es/ecma262/#sec-math.sqrt
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/sqrt
+     pub(crate) fn sqrt(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-        Ok(args
+-            .get_or_undefined(0)
++        let value = args.get_or_undefined(0);
++        let n = if let Some(number) = value.as_number() {
++            number
++        } else {
+             // 1. Let n be ? ToNumber(x).
+-            .to_number(context)?
+-            // 2. If n is NaN, n is +0𝔽, n is -0𝔽, or n is +∞𝔽, return n.
+-            // 3. If n < +0𝔽, return NaN.
+-            // 4. Return an implementation-approximated value representing the result of the square root of ℝ(n).
+-            .sqrt()
+-            .into())
++            value.to_number(context)?
++        };
++        // 2. If n is NaN, n is +0𝔽, n is -0𝔽, or n is +∞𝔽, return n.
++        // 3. If n < +0𝔽, return NaN.
++        // 4. Return an implementation-approximated value representing the result of the square root of ℝ(n).
++        Ok(n.sqrt().into())
+     }
+
+     /// Get the tangent of a number.
+@@ -902,15 +1092,17 @@ impl Math {
+     /// [spec]: https://tc39.es/ecma262/#sec-math.tan
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/tan
+     pub(crate) fn tan(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-        Ok(args
+-            .get_or_undefined(0)
++        let value = args.get_or_undefined(0);
++        let n = if let Some(number) = value.as_number() {
++            number
++        } else {
+             // 1. Let n be ? ToNumber(x).
+-            .to_number(context)?
+-            // 2. If n is NaN, n is +0𝔽, or n is -0𝔽, return n.
+-            // 3. If n is +∞𝔽, or n is -∞𝔽, return NaN.
+-            // 4. Return an implementation-approximated value representing the result of the tangent of ℝ(n).
+-            .tan()
+-            .into())
++            value.to_number(context)?
++        };
++        // 2. If n is NaN, n is +0𝔽, or n is -0𝔽, return n.
++        // 3. If n is +∞𝔽, or n is -∞𝔽, return NaN.
++        // 4. Return an implementation-approximated value representing the result of the tangent of ℝ(n).
++        Ok(n.tan().into())
+     }
+
+     /// Get the hyperbolic tangent of a number.
+@@ -943,16 +1135,17 @@ impl Math {
+     /// [spec]: https://tc39.es/ecma262/#sec-math.trunc
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/trunc
+     pub(crate) fn trunc(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-        Ok(args
+-            .get_or_undefined(0)
+-            // 1. Let n be ? ToNumber(x).
+-            .to_number(context)?
+-            // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
+-            // 3. If n < 1𝔽 and n > +0𝔽, return +0𝔽.
+-            // 4. If n < +0𝔽 and n > -1𝔽, return -0𝔽.
+-            // 5. Return the integral Number nearest n in the direction of +0𝔽.
+-            .trunc()
+-            .into())
++        let value = args.get_or_undefined(0);
++        if let Some(integer) = value.as_integer32() {
++            return Ok(JsValue::from(integer));
++        }
++        // 1. Let n be ? ToNumber(x).
++        let n = to_number_fast(value, context)?;
++        // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
++        // 3. If n < 1𝔽 and n > +0𝔽, return +0𝔽.
++        // 4. If n < +0𝔽 and n > -1𝔽, return -0𝔽.
++        // 5. Return the integral Number nearest n in the direction of +0𝔽.
++        Ok(box_f64_or_i32(n.trunc()))
+     }
+
+     /// Sum each value in an iterable
+diff --git a/src/builtins/math/tests.rs b/src/builtins/math/tests.rs
+index 48734a9..e1b4012 100644
+--- a/src/builtins/math/tests.rs
++++ b/src/builtins/math/tests.rs
+@@ -329,3 +329,170 @@ fn trunc() {
+         TestAction::assert_eq("Math.trunc(0.123)", 0.0),
+     ]);
+ }
++
++#[test]
++fn negative_zero_preservation() {
++    run_test_actions([
++        TestAction::assert("Object.is(Math.floor(-0), -0)"),
++        TestAction::assert("Object.is(Math.ceil(-0.5), -0)"),
++        TestAction::assert("Object.is(Math.round(-0.1), -0)"),
++        TestAction::assert("Object.is(Math.trunc(-0.5), -0)"),
++        TestAction::assert("Object.is(Math.abs(-0), 0)"),
++        TestAction::assert("Object.is(Math.min(0, -0), -0)"),
++        TestAction::assert("Object.is(Math.max(0, -0), 0)"),
++        TestAction::assert("Object.is(Math.min(-0, 0), -0)"),
++        TestAction::assert("Object.is(Math.max(-0, 0), 0)"),
++        TestAction::assert("Object.is(Math.min(1, 0, -0), -0)"),
++        TestAction::assert("Object.is(Math.max(-1, 0, -0), 0)"),
++        TestAction::assert("Object.is(Math.sign(-0), -0)"),
++        TestAction::assert("Object.is(Math.sign(0), 0)"),
++        TestAction::assert("Object.is(Math.floor(-2147483648 | 0), -2147483648)"),
++        TestAction::assert("Object.is(Math.abs(-2147483648 | 0), 2147483648)"),
++        TestAction::assert("Object.is(Math.sign(-2147483648 | 0), -1)"),
++        TestAction::assert("Object.is(Math.min(0, -0), -0)"),
++        TestAction::assert("Object.is(Math.max(-0, 0), 0)"),
++    ]);
++}
++
++#[test]
++fn min_max_coerce_all_arguments() {
++    run_test_actions([
++        TestAction::assert(
++            "(function () { \
++                try { Math.min(NaN, { valueOf() { throw new Error('boom'); } }); } \
++                catch (e) { return e.message === 'boom'; } \
++                return false; \
++            })()",
++        ),
++        TestAction::assert(
++            "(function () { \
++                try { Math.max(NaN, { valueOf() { throw new Error('boom'); } }); } \
++                catch (e) { return e.message === 'boom'; } \
++                return false; \
++            })()",
++        ),
++        TestAction::assert(
++            "(function () { \
++                const calls = []; \
++                const a = { valueOf() { calls.push('a'); return 1; } }; \
++                const b = { valueOf() { calls.push('b'); return 2; } }; \
++                Math.min(NaN, a, b); \
++                return calls.join(',') === 'a,b'; \
++            })()",
++        ),
++        TestAction::assert_eq("Math.min()", f64::INFINITY),
++        TestAction::assert_eq("Math.max()", f64::NEG_INFINITY),
++        TestAction::assert_eq("Math.min(1)", 1.0),
++        TestAction::assert_eq("Math.max(1)", 1.0),
++        TestAction::assert_eq("Math.min(NaN, 1)", f64::NAN),
++        TestAction::assert_eq("Math.max(1, NaN)", f64::NAN),
++        TestAction::assert_eq("Math.min(Infinity, 1)", 1.0),
++        TestAction::assert_eq("Math.max(-Infinity, 1)", 1.0),
++        TestAction::assert_eq("Math.min(1, -Infinity)", f64::NEG_INFINITY),
++        TestAction::assert_eq("Math.max(1, Infinity)", f64::INFINITY),
++    ]);
++}
++
++#[test]
++fn integer_tag_and_boundaries() {
++    run_test_actions([
++        TestAction::assert_with_op("Math.floor(3.7)", |v, _| v.as_integer32() == Some(3)),
++        TestAction::assert_with_op("Math.ceil(3.2)", |v, _| v.as_integer32() == Some(4)),
++        TestAction::assert_with_op("Math.round(3.7)", |v, _| v.as_integer32() == Some(4)),
++        TestAction::assert_with_op("Math.trunc(3.7)", |v, _| v.as_integer32() == Some(3)),
++        TestAction::assert_with_op("Math.abs(-3)", |v, _| v.as_integer32() == Some(3)),
++        TestAction::assert_with_op("Math.sign(-3)", |v, _| v.as_integer32() == Some(-1)),
++        TestAction::assert_with_op("Math.min(10, 20)", |v, _| v.as_integer32() == Some(10)),
++        TestAction::assert_with_op("Math.max(10, 20)", |v, _| v.as_integer32() == Some(20)),
++        TestAction::assert_with_op("Math.floor(2147483647.5)", |v, _| {
++            v.as_integer32() == Some(i32::MAX)
++        }),
++        TestAction::assert_with_op("Math.ceil(-2147483648.5)", |v, _| {
++            v.as_integer32() == Some(i32::MIN)
++        }),
++        TestAction::assert_with_op("Math.floor(2147483648.5)", |v, _| {
++            v.as_integer32().is_none() && v.as_number() == Some(2_147_483_648.0)
++        }),
++        TestAction::assert_with_op("Math.ceil(-2147483649.5)", |v, _| {
++            v.as_integer32().is_none() && v.as_number() == Some(-2_147_483_649.0)
++        }),
++        TestAction::assert_with_op("Math.abs(-2147483648)", |v, _| {
++            v.as_integer32().is_none() && v.as_number() == Some(2_147_483_648.0)
++        }),
++        TestAction::assert_with_op("Math.floor(NaN)", |v, _| {
++            v.as_integer32().is_none() && v.as_number().is_some_and(f64::is_nan)
++        }),
++        TestAction::assert_with_op("Math.floor(Infinity)", |v, _| {
++            v.as_integer32().is_none() && v.as_number() == Some(f64::INFINITY)
++        }),
++        TestAction::assert_with_op("Math.floor(-Infinity)", |v, _| {
++            v.as_integer32().is_none() && v.as_number() == Some(f64::NEG_INFINITY)
++        }),
++        TestAction::assert_with_op("Math.abs(-2147483648 | 0)", |v, _| {
++            v.as_integer32().is_none() && v.as_number() == Some(2_147_483_648.0)
++        }),
++        TestAction::assert_with_op("Math.imul(2, 3)", |v, _| v.as_integer32() == Some(6)),
++        TestAction::assert_with_op("Math.imul(-1, 5)", |v, _| v.as_integer32() == Some(-5)),
++        TestAction::assert_with_op("Math.imul(2147483647, 2)", |v, _| {
++            v.as_integer32() == Some(-2)
++        }),
++        TestAction::assert_with_op("Math.clz32(0)", |v, _| v.as_integer32() == Some(32)),
++        TestAction::assert_with_op("Math.clz32(1)", |v, _| v.as_integer32() == Some(31)),
++        TestAction::assert_with_op("Math.clz32(-1)", |v, _| v.as_integer32() == Some(0)),
++        TestAction::assert_eq("Math.floor(2147483647.5)", 2_147_483_647.0),
++        TestAction::assert_eq("Math.floor(2147483648.5)", 2_147_483_648.0),
++        TestAction::assert_eq("Math.ceil(-2147483648.5)", -2_147_483_648.0),
++        TestAction::assert_eq("Math.ceil(-2147483649.5)", -2_147_483_649.0),
++        TestAction::assert_eq("Math.abs(-Infinity)", f64::INFINITY),
++        TestAction::assert_eq("Math.abs(Infinity)", f64::INFINITY),
++        TestAction::assert_eq("Math.abs(NaN)", f64::NAN),
++        TestAction::assert_eq("Math.sign(Infinity)", 1.0),
++        TestAction::assert_eq("Math.sign(-Infinity)", -1.0),
++        TestAction::assert_eq("Math.sign(NaN)", f64::NAN),
++    ]);
++}
++
++#[test]
++fn to_number_coercions() {
++    run_test_actions([
++        TestAction::assert_eq("Math.abs('3')", 3.0),
++        TestAction::assert_eq("Math.abs(null)", 0.0),
++        TestAction::assert_eq("Math.abs(undefined)", f64::NAN),
++        TestAction::assert_eq("Math.abs(true)", 1.0),
++        TestAction::assert_eq("Math.abs({ valueOf() { return 5; } })", 5.0),
++        TestAction::assert_eq("Math.abs({ toString() { return '6'; } })", 6.0),
++        TestAction::assert_native_error(
++            "Math.abs(Symbol())",
++            crate::JsNativeErrorKind::Type,
++            "argument must not be a symbol",
++        ),
++        TestAction::assert_native_error(
++            "Math.abs(1n)",
++            crate::JsNativeErrorKind::Type,
++            "argument must not be a bigint",
++        ),
++    ]);
++}
++
++#[test]
++fn round_and_hypot_edge_cases() {
++    run_test_actions([
++        TestAction::assert("Object.is(Math.round(-0.5), -0)"),
++        TestAction::assert("Object.is(Math.round(-0.49999999999999994), -0)"),
++        TestAction::assert_eq("Math.round(0.49999999999999994)", 0.0),
++        TestAction::assert_eq("Math.round(-1.5)", -1.0),
++        TestAction::assert_eq("Math.round(-2.5)", -2.0),
++        TestAction::assert_eq("Math.round(4503599627370495.5)", 4_503_599_627_370_496.0),
++        TestAction::assert_eq("Math.round(4503599627370497)", 4_503_599_627_370_497.0),
++        TestAction::assert_eq("Math.hypot(NaN, Infinity)", f64::INFINITY),
++        TestAction::assert_eq("Math.hypot(Infinity, NaN)", f64::INFINITY),
++        TestAction::assert_eq("Math.hypot(-0, -0)", 0.0),
++        TestAction::assert("Object.is(Math.hypot(-0), 0)"),
++        TestAction::assert_eq("Math.hypot(3, 4, 12)", 13.0),
++        TestAction::assert_eq("Math.hypot(1e300, 1e300)", 1.414_213_562_373_095_2e300),
++        TestAction::assert("Math.hypot(1e-300, 1e-300) > 1e-300"),
++        TestAction::assert("Math.hypot(1e-300, 1e-300) < 2e-300"),
++        TestAction::assert_eq("Math.max(1, NaN, 3)", f64::NAN),
++        TestAction::assert_eq("Math.min(NaN, 1, 3)", f64::NAN),
++    ]);
++}
+diff --git a/src/builtins/number/globals.rs b/src/builtins/number/globals.rs
+index 39c8c92..9f631f7 100644
+--- a/src/builtins/number/globals.rs
++++ b/src/builtins/number/globals.rs
+@@ -94,6 +94,41 @@ impl BuiltInObject for IsNaN {
+     const NAME: JsString = StaticJsStrings::IS_NAN;
+ }
+
++const fn to_radix_digit(input: u8, radix: u8) -> Option<u8> {
++    // If not a digit, a number greater than radix will be created.
++    let mut digit = input.wrapping_sub(b'0');
++    if radix > 10 {
++        debug_assert!(radix <= 36, "to_radix_digit: radix is too high (maximum 36)");
++        if digit < 10 {
++            return Some(digit);
++        }
++        // Force the 6th bit to be set to ensure ascii is lower case.
++        digit = (input | 0b10_0000).wrapping_sub(b'a').saturating_add(10);
++    }
++    // FIXME: once then_some is const fn, use it here
++    if digit < radix { Some(digit) } else { None }
++}
++
++#[inline(always)]
++fn radix_digit_fast(byte: u8, radix: u8) -> Option<u8> {
++    if radix == 10 {
++        if byte.wrapping_sub(b'0') < 10 {
++            Some(byte - b'0')
++        } else {
++            None
++        }
++    } else {
++        match byte {
++            b'0'..=b'9' => Some(byte - b'0'),
++            b'a'..=b'f' => Some(byte - b'a' + 10),
++            b'A'..=b'F' => Some(byte - b'A' + 10),
++            _ => None,
++        }
++    }
++}
++
++#[cold]
++#[inline(never)]
+ fn from_js_str_radix(src: JsStr<'_>, radix: u8) -> Option<f64> {
+     /// Determines if a string of text of that length of that radix could be guaranteed to be
+     /// stored in the given type T.
+@@ -103,35 +138,20 @@ fn from_js_str_radix(src: JsStr<'_>, radix: u8) -> Option<f64> {
+         usize::from(radix) <= 16 && digits_len <= size_of::<u64>() * 2
+     }
+
+-    const fn to_digit(input: u8, radix: u8) -> Option<u8> {
+-        // If not a digit, a number greater than radix will be created.
+-        let mut digit = input.wrapping_sub(b'0');
+-        if radix > 10 {
+-            debug_assert!(radix <= 36, "to_digit: radix is too high (maximum 36)");
+-            if digit < 10 {
+-                return Some(digit);
+-            }
+-            // Force the 6th bit to be set to ensure ascii is lower case.
+-            digit = (input | 0b10_0000).wrapping_sub(b'a').saturating_add(10);
+-        }
+-        // FIXME: once then_some is const fn, use it here
+-        if digit < radix { Some(digit) } else { None }
+-    }
+-
+-    let src = src
+-        .iter()
+-        .map(|x| u8::try_from(x).expect("should be ascii string"));
++    let src = src.iter().map(|x| u8::try_from(x).ok());
+
+     let result = if can_not_overflow(radix, src.len()) {
+         let mut result = 0;
+         for c in src {
+-            result = result * u64::from(radix) + u64::from(to_digit(c, radix)?);
++            let c = c?;
++            result = result * u64::from(radix) + u64::from(to_radix_digit(c, radix)?);
+         }
+         result as f64
+     } else {
+         let mut result = 0f64;
+         for c in src {
+-            result = result * f64::from(radix) + f64::from(to_digit(c, radix)?);
++            let c = c?;
++            result = result * f64::from(radix) + f64::from(to_radix_digit(c, radix)?);
+         }
+         result
+     };
+@@ -139,6 +159,103 @@ fn from_js_str_radix(src: JsStr<'_>, radix: u8) -> Option<f64> {
+     Some(result)
+ }
+
++/// Scans the leading radix-`radix` digits of `src` and converts them, returning `NaN` if empty.
++#[cold]
++#[inline(never)]
++fn parse_radix_digits_slow(src: JsStr<'_>, radix: u8) -> f64 {
++    let mut end = 0;
++    match src.variant() {
++        JsStrVariant::Latin1(bytes) => {
++            while end < bytes.len() {
++                if to_radix_digit(bytes[end], radix).is_none() {
++                    break;
++                }
++                end += 1;
++            }
++        }
++        JsStrVariant::Utf16(units) => {
++            while end < units.len() {
++                let unit = units[end];
++                if unit > 0x7F || to_radix_digit(unit as u8, radix).is_none() {
++                    break;
++                }
++                end += 1;
++            }
++        }
++    }
++    if end == 0 {
++        return f64::NAN;
++    }
++    let z = src.get(..end).expect("should be in range");
++    from_js_str_radix(z, radix).unwrap_or(f64::NAN)
++}
++
++/// Returns the input slice with leading whitespace trimmed.
++#[inline(never)]
++fn trim_start_str(input: &JsString) -> JsStr<'_> {
++    let trimmed_len = input.trim_start().len();
++    let start = input.len() - trimmed_len;
++    input.as_str().get(start..).expect("should be in range")
++}
++
++/// Converts the `parseInt` argument to its input string out of line.
++#[inline(never)]
++fn to_parse_int_string(value: &JsValue, context: &mut Context) -> JsResult<JsString> {
++    if let Some(string) = value.as_string() {
++        return Ok(string);
++    }
++    value.to_string(context)
++}
++
++/// Returns the integer value of a numeric `parseInt` argument with no radix, if any.
++#[inline(never)]
++fn parse_int_number_i32(value: &JsValue, radix: &JsValue) -> Option<i32> {
++    if value.is_number() && radix.is_null_or_undefined() {
++        return value.as_i32();
++    }
++    None
++}
++
++/// Removes a leading sign from `s` and returns `-1` for a minus sign, `1` otherwise.
++#[inline(never)]
++fn strip_parse_int_sign(s: &mut JsStr<'_>) -> i32 {
++    let first = s.get(0);
++    let sign = if first == Some(b'-' as u16) { -1 } else { 1 };
++    if matches!(first, Some(0x2B | 0x2D)) {
++        *s = s.get(1..).expect("already checked that it's not empty");
++    }
++    sign
++}
++
++/// Removes a leading `0x`/`0X` prefix from `s`, returning the radix to parse with.
++#[inline(never)]
++fn strip_parse_int_hex_prefix(s: &mut JsStr<'_>, radix: u8) -> u8 {
++    if s.len() >= 2
++        && s.get(0) == Some(b'0' as u16)
++        && matches!(s.get(1), Some(0x78 | 0x58))
++    {
++        *s = s
++            .get(2..)
++            .expect("already checked that it contains at least two chars");
++        16
++    } else {
++        radix
++    }
++}
++
++/// Converts and validates the radix, returning `radix | (strip_prefix << 7)` or 0 if invalid.
++#[inline(never)]
++fn resolve_parse_int_radix(radix: &JsValue, context: &mut Context) -> JsResult<u8> {
++    let r = radix.to_i32(context)?;
++    if r == 0 {
++        return Ok(10 | 0x80);
++    }
++    if !(2..=36).contains(&r) {
++        return Ok(0);
++    }
++    Ok(r as u8 | if r == 16 { 0x80 } else { 0 })
++}
++
+ /// Builtin javascript 'parseInt(str, radix)' function.
+ ///
+ /// Parses the given string as an integer using the given radix as a base.
+@@ -160,95 +277,72 @@ pub(crate) fn parse_int(_: &JsValue, args: &[JsValue], context: &mut Context) ->
+     };
+
+     // OPTIMIZATION: We can skip the round-trip when the value is already a number.
+-    if let Some(int) = string.as_i32()
+-        && radix.is_null_or_undefined()
+-    {
++    if let Some(int) = parse_int_number_i32(string, radix) {
+         return Ok(JsValue::new(int));
+     }
+
+     // 1. Let inputString be ? ToString(string).
+-    let input_string = string.to_string(context)?;
++    let input_string = to_parse_int_string(string, context)?;
+
+     // 2. Let S be ! TrimString(inputString, start).
+-    let mut s = input_string.trim_start();
++    let mut s = trim_start_str(&input_string);
+
+     // 3. Let sign be 1.
+     // 4. If S is not empty and the first code unit of S is the code unit 0x002D (HYPHEN-MINUS),
+     //    set sign to -1.
+-    let sign = if !s.is_empty() && s.starts_with(js_str!("-")) {
+-        -1
+-    } else {
+-        1
+-    };
+-
+     // 5. If S is not empty and the first code unit of S is the code unit 0x002B (PLUS SIGN) or
+     //    the code unit 0x002D (HYPHEN-MINUS), remove the first code unit from S.
+-    if !s.is_empty() && (s.starts_with(js_str!("+")) || s.starts_with(js_str!("-"))) {
+-        s = s.get(1..).expect("already checked that it's not empty");
+-    }
++    let sign = strip_parse_int_sign(&mut s);
+
+     // 6. Let R be ℝ(? ToInt32(radix)).
+-    let r = radix.to_i32(context)?;
+-
+-    // 7. Let stripPrefix be true.
+-    let mut strip_prefix = true;
+-
+-    // 8. If R ≠ 0, then
+-    #[allow(clippy::if_not_else)]
+-    let mut r = if r != 0 {
+-        //     a. If R < 2 or R > 36, return NaN.
+-        if !(2..=36).contains(&r) {
+-            return Ok(JsValue::nan());
+-        }
+-
+-        //     b. If R ≠ 16, set stripPrefix to false.
+-        if r != 16 {
+-            strip_prefix = false;
+-        }
+-        r as u8
+-    } else {
+-        // 9. Else,
+-        //     a. Set R to 10.
+-        10
+-    };
++    // 7-9. Validate R and decide whether to strip a "0x" prefix.
++    let radix_code = resolve_parse_int_radix(radix, context)?;
++    if radix_code == 0 {
++        return Ok(JsValue::nan());
++    }
++    let strip_prefix = radix_code & 0x80 != 0;
++    let mut r = radix_code & 0x7F;
+
+     // 10. If stripPrefix is true, then
+     //     a. If the length of S is at least 2 and the first two code units of S are either "0x" or "0X", then
+     //         i. Remove the first two code units from S.
+     //         ii. Set R to 16.
+-    if strip_prefix
+-        && s.len() >= 2
+-        && (s.starts_with(js_str!("0x")) || s.starts_with(js_str!("0X")))
+-    {
+-        s = s
+-            .get(2..)
+-            .expect("already checked that it contains at least two chars");
+-
+-        r = 16;
++    if strip_prefix {
++        r = strip_parse_int_hex_prefix(&mut s, r);
+     }
+
+-    // 11. If S contains a code unit that is not a radix-R digit, let end be the index within S of the
+-    //     first such code unit; otherwise, let end be the length of S.
+-    let end = char::decode_utf16(s.iter())
+-        .position(|code| !code.is_ok_and(|c| c.is_digit(u32::from(r))))
+-        .unwrap_or(s.len());
+-
+-    // 12. Let Z be the substring of S from 0 to end.
+-    let z = s.get(..end).expect("should be in range");
+-
+-    // 13. If Z is empty, return NaN.
+-    if z.is_empty() {
++    // 11-14. Scan the leading radix-R digits and convert them.
++    let math_int = match r {
++        10 | 16 => {
++            if let Some(bytes) = s.as_latin1() {
++                let limit = bytes.len().min(16);
++                let mut result = 0u64;
++                let mut index = 0;
++                while index < limit {
++                    let Some(digit) = radix_digit_fast(bytes[index], r) else {
++                        break;
++                    };
++                    result = result * u64::from(r) + u64::from(digit);
++                    index += 1;
++                }
++                if index == 0 {
++                    return Ok(JsValue::nan());
++                }
++                if index == limit && index < bytes.len() {
++                    parse_radix_digits_slow(s, r)
++                } else {
++                    result as f64
++                }
++            } else {
++                parse_radix_digits_slow(s, r)
++            }
++        }
++        _ => parse_radix_digits_slow(s, r),
++    };
++    if math_int.is_nan() {
+         return Ok(JsValue::nan());
+     }
+
+-    // 14. Let mathInt be the integer value that is represented by Z in radix-R notation, using the
+-    //     letters A-Z and a-z for digits with values 10 through 35. (However, if R is 10 and Z contains
+-    //     more than 20 significant digits, every significant digit after the 20th may be replaced by a
+-    //     0 digit, at the option of the implementation; and if R is not 2, 4, 8, 10, 16, or 32, then
+-    //     mathInt may be an implementation-approximated value representing the integer value that is
+-    //     represented by Z in radix-R notation.)
+-    let math_int = from_js_str_radix(z.as_str(), r).expect("Already checked");
+-
+     // 15. If mathInt = 0, then
+     //     a. If sign = -1, return -0𝔽.
+     //     b. Return +0𝔽.
+@@ -268,10 +362,11 @@ pub(crate) struct ParseInt;
+
+ impl IntrinsicObject for ParseInt {
+     fn init(realm: &Realm) {
+-        BuiltInBuilder::callable_with_intrinsic::<Self>(realm, parse_int)
++        let function = BuiltInBuilder::callable(realm, parse_int)
+             .name(Self::NAME)
+             .length(2)
+             .build();
++        realm.intrinsics().objects().set_parse_int(function);
+     }
+
+     fn get(intrinsics: &Intrinsics) -> JsObject {
+@@ -384,10 +479,11 @@ pub(crate) struct ParseFloat;
+
+ impl IntrinsicObject for ParseFloat {
+     fn init(realm: &Realm) {
+-        BuiltInBuilder::callable_with_intrinsic::<Self>(realm, parse_float)
++        let function = BuiltInBuilder::callable(realm, parse_float)
+             .name(Self::NAME)
+             .length(1)
+             .build();
++        realm.intrinsics().objects().set_parse_float(function);
+     }
+
+     fn get(intrinsics: &Intrinsics) -> JsObject {
+diff --git a/src/builtins/number/mod.rs b/src/builtins/number/mod.rs
+index b4a0ad6..22f5a01 100644
+--- a/src/builtins/number/mod.rs
++++ b/src/builtins/number/mod.rs
+@@ -14,15 +14,15 @@
+ //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Number
+
+ use crate::{
+-    Context, JsArgs, JsResult, JsString,
++    Context, JsArgs, JsResult, JsStr, JsString,
+     builtins::BuiltInObject,
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+     error::JsNativeError,
+-    js_string,
++    js_str, js_string,
+     object::{JsObject, internal_methods::get_prototype_from_constructor},
+     property::Attribute,
+     realm::Realm,
+-    string::StaticJsStrings,
++    string::{StaticJsStrings, StaticString},
+     value::{AbstractRelation, IntegerOrInfinity, JsValue},
+ };
+ use cow_utils::CowUtils;
+@@ -42,6 +42,131 @@ mod tests;
+
+ const BUF_SIZE: usize = 2200;
+
++/// Single-digit decimal strings, returned without allocating a `JsString`.
++static DIGIT_STRINGS: [StaticString; 10] = [
++    StaticString::new(js_str!("0")),
++    StaticString::new(js_str!("1")),
++    StaticString::new(js_str!("2")),
++    StaticString::new(js_str!("3")),
++    StaticString::new(js_str!("4")),
++    StaticString::new(js_str!("5")),
++    StaticString::new(js_str!("6")),
++    StaticString::new(js_str!("7")),
++    StaticString::new(js_str!("8")),
++    StaticString::new(js_str!("9")),
++];
++
++/// Formats an `i32` in base 10 with a stack buffer, avoiding the `f64` formatter.
++pub(crate) fn i32_to_js_string(value: i32) -> JsString {
++    if (0..=9).contains(&value) {
++        return JsString::from_static(&DIGIT_STRINGS[value as usize]);
++    }
++
++    let mut buffer = [0u8; 12];
++    let mut cursor = buffer.len();
++    let negative = value < 0;
++    let mut magnitude = value.unsigned_abs();
++    loop {
++        cursor -= 1;
++        buffer[cursor] = b'0' + (magnitude % 10) as u8;
++        magnitude /= 10;
++        if magnitude == 0 {
++            break;
++        }
++    }
++    if negative {
++        cursor -= 1;
++        buffer[cursor] = b'-';
++    }
++    JsString::from(JsStr::latin1(&buffer[cursor..]))
++}
++
++/// Formats an `i32` in lowercase hexadecimal with a stack buffer, avoiding division.
++pub(crate) fn i32_to_js_string_hex(value: i32) -> JsString {
++    if (0..=9).contains(&value) {
++        return JsString::from_static(&DIGIT_STRINGS[value as usize]);
++    }
++
++    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
++    let mut buffer = [0u8; 11];
++    let mut cursor = buffer.len();
++    let negative = value < 0;
++    let mut magnitude = value.unsigned_abs();
++    loop {
++        cursor -= 1;
++        buffer[cursor] = HEX_DIGITS[(magnitude & 0xf) as usize];
++        magnitude >>= 4;
++        if magnitude == 0 {
++            break;
++        }
++    }
++    if negative {
++        cursor -= 1;
++        buffer[cursor] = b'-';
++    }
++    JsString::from(JsStr::latin1(&buffer[cursor..]))
++}
++
++/// Formats an `f64` as a JS string, using the integer path when the value is an exact `i32`.
++///
++/// `-0.0` formats as `"0"`, matching `Number::toString`.
++#[allow(clippy::float_cmp)]
++pub(crate) fn f64_to_js_string(value: f64) -> JsString {
++    let integer = value as i32;
++    if value == 0.0 || f64::from(integer).to_bits() == value.to_bits() {
++        i32_to_js_string(integer)
++    } else {
++        JsString::from(value)
++    }
++}
++
++/// Parses an ASCII decimal integer of at most nine digits, without allocating or calling the
++/// float parser.
++///
++/// Returns `None` for `"-0"` so the caller keeps the negative-zero float representation.
++pub(crate) fn parse_ascii_int_fast(string: &JsString) -> Option<i32> {
++    let string = string.as_str();
++    let bytes = string.as_latin1()?;
++    if bytes.is_empty() {
++        return Some(0);
++    }
++
++    let (negative, digits) = match bytes.split_first() {
++        Some((b'-', rest)) => (true, rest),
++        _ => (false, bytes),
++    };
++    if digits.is_empty() || digits.len() > 9 {
++        return None;
++    }
++
++    let mut value = 0_i32;
++    for &byte in digits {
++        if !byte.is_ascii_digit() {
++            return None;
++        }
++        value = value * 10 + i32::from(byte - b'0');
++    }
++
++    if negative {
++        if value == 0 {
++            return None;
++        }
++        Some(-value)
++    } else {
++        Some(value)
++    }
++}
++
++/// Boxes an `f64` as an `Integer32` when it is bit-exactly representable as one, preserving `-0.0`.
++fn box_f64_or_i32(value: f64) -> JsValue {
++    let integer = value as i32;
++    if f64::from(integer).to_bits() == value.to_bits() {
++        JsValue::from(integer)
++    } else {
++        JsValue::from(value)
++    }
++}
++
+ /// `Number` implementation.
+ #[derive(Debug, Clone, Copy)]
+ pub(crate) struct Number;
+@@ -117,13 +242,33 @@ impl BuiltInConstructor for Number {
+         args: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
++        if new_target.is_undefined() {
++            let Some(value) = args.first() else {
++                return Ok(JsValue::from(0_i32));
++            };
++            if let Some(integer) = value.as_integer32() {
++                return Ok(JsValue::from(integer));
++            }
++            if let Some(number) = value.as_number() {
++                return Ok(box_f64_or_i32(number));
++            }
++            if let Some(bigint) = value.as_bigint() {
++                return Ok(box_f64_or_i32(bigint.to_f64()));
++            }
++            if let Some(boolean) = value.as_boolean() {
++                return Ok(JsValue::from(i32::from(boolean)));
++            }
++            if let Some(integer) = value.with_string(parse_ascii_int_fast).flatten() {
++                return Ok(JsValue::from(integer));
++            }
++            let data = value.to_numeric_number(context)?;
++            return Ok(box_f64_or_i32(data));
++        }
++
+         let data = match args.first() {
+             Some(value) => value.to_numeric_number(context)?,
+             None => 0.0,
+         };
+-        if new_target.is_undefined() {
+-            return Ok(JsValue::new(data));
+-        }
+         let prototype =
+             get_prototype_from_constructor(new_target, StandardConstructors::number, context)?;
+         let this =
+@@ -562,7 +707,67 @@ impl Number {
+
+     // https://chromium.googlesource.com/v8/v8/+/refs/heads/master/src/numbers/conversions.cc#1230
+     #[allow(clippy::wrong_self_convention)]
+-    pub(crate) fn to_js_string_radix(mut value: f64, radix: u8) -> JsString {
++    #[inline(never)]
++    pub(crate) fn to_js_string_radix(value: f64, radix: u8) -> JsString {
++        assert!(radix >= 2);
++        assert!(radix <= 36);
++        assert!(value.is_finite());
++
++        if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
++            return Self::integer_to_js_string_radix(value, radix);
++        }
++
++        Self::to_js_string_radix_general(value, radix)
++    }
++
++    /// Formats an integer-valued float (at most 54 bits including sign) in a radix, with a small
++    /// stack buffer and no heap allocation.
++    #[inline(never)]
++    fn integer_to_js_string_radix(value: f64, radix: u8) -> JsString {
++        const INT_BUF_SIZE: usize = 68;
++
++        let mut buffer = [0u8; INT_BUF_SIZE];
++        let mut cursor = INT_BUF_SIZE;
++        let negative = value.is_sign_negative();
++        let mut magnitude = value.abs() as u64;
++        if radix == 16 {
++            const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
++            loop {
++                cursor -= 1;
++                buffer[cursor] = HEX_DIGITS[(magnitude & 0xf) as usize];
++                magnitude >>= 4;
++                if magnitude == 0 {
++                    break;
++                }
++            }
++        } else {
++            let radix = u64::from(radix);
++            loop {
++                cursor -= 1;
++                let digit = (magnitude % radix) as u8;
++                buffer[cursor] = if digit < 10 {
++                    b'0' + digit
++                } else {
++                    b'a' + (digit - 10)
++                };
++                magnitude /= radix;
++                if magnitude == 0 {
++                    break;
++                }
++            }
++        }
++        if negative {
++            cursor -= 1;
++            buffer[cursor] = b'-';
++        }
++        JsString::from(JsStr::latin1(&buffer[cursor..]))
++    }
++
++    /// Formats a non-integer or very large float in a radix, allocating the wide scratch buffer
++    /// on the heap so the shadow-stack frame stays small.
++    #[cold]
++    #[inline(never)]
++    fn to_js_string_radix_general(mut value: f64, radix: u8) -> JsString {
+         assert!(radix >= 2);
+         assert!(radix <= 36);
+         assert!(value.is_finite());
+@@ -574,7 +779,7 @@ impl Number {
+         // fractional part. 1024 characters for the exponent and 52 for the mantissa
+         // either way, with additional space for sign, decimal point and string
+         // termination should be sufficient.
+-        let mut buffer: [u8; BUF_SIZE] = [0; BUF_SIZE];
++        let mut buffer: Vec<u8> = vec![0; BUF_SIZE];
+         let (int_buf, frac_buf) = buffer.split_at_mut(BUF_SIZE / 2);
+         let mut fraction_cursor = 0;
+         let negative = value.is_sign_negative();
+@@ -689,6 +894,10 @@ impl Number {
+     ) -> JsResult<JsValue> {
+         // 1. Let x be ? thisNumberValue(this value).
+         let x = Self::this_number_value(this)?;
++        let integer = this.as_integer32().or_else(|| {
++            (x.fract() == 0.0 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x))
++                .then_some(x as i32)
++        });
+
+         let radix = args.get_or_undefined(0);
+         let radix_number = if radix.is_undefined() {
+@@ -709,29 +918,45 @@ impl Number {
+
+         // 5. If radixNumber = 10, return ! ToString(x).
+         if radix_number == 10 {
+-            return Ok(JsValue::new(JsString::from(x)));
++            let string = match integer {
++                Some(integer) => i32_to_js_string(integer),
++                None => Self::f64_to_js_string_slow(x),
++            };
++            return Ok(JsValue::new(string));
+         }
+
++        if radix_number == 16 {
++            if let Some(integer) = integer {
++                return Ok(JsValue::new(i32_to_js_string_hex(integer)));
++            }
++        }
++
++        Ok(JsValue::new(Self::to_string_radix_slow(x, radix_number)))
++    }
++
++    /// Formats a non-`i32` float in base 10, kept out of line so `to_string` has no `ryu_js` buffer.
++    #[cold]
++    #[inline(never)]
++    fn f64_to_js_string_slow(value: f64) -> JsString {
++        JsString::from(value)
++    }
++
++    /// Formats a number in a radix other than 10, including the non-finite cases.
++    #[cold]
++    #[inline(never)]
++    fn to_string_radix_slow(x: f64, radix_number: u8) -> JsString {
+         if x == -0. {
+-            return Ok(JsValue::new(js_string!("0")));
++            return js_string!("0");
+         } else if x.is_nan() {
+-            return Ok(JsValue::new(js_string!("NaN")));
++            return js_string!("NaN");
+         } else if x.is_infinite() && x.is_sign_positive() {
+-            return Ok(JsValue::new(js_string!("Infinity")));
++            return js_string!("Infinity");
+         } else if x.is_infinite() && x.is_sign_negative() {
+-            return Ok(JsValue::new(js_string!("-Infinity")));
++            return js_string!("-Infinity");
+         }
+
+-        // This is a Optimization from the v8 source code to print values that can fit in a single character
+-        // Since the actual num_to_string allocates a 2200 bytes buffer for actual conversion
+-        // I am not sure if this part is effective as the v8 equivalent https://chromium.googlesource.com/v8/v8/+/refs/heads/master/src/builtins/number.tq#53
+-        // // Fast case where the result is a one character string.
+-        // if x.is_sign_positive() && x.fract() == 0.0 && x < radix_number as f64 {
+-        //     return Ok(std::char::from_digit(x as u32, radix_number as u32).unwrap().to_string().into())
+-        // }
+-
+         // 6. Return the String representation of this Number value using the radix specified by radixNumber.
+-        Ok(JsValue::new(Self::to_js_string_radix(x, radix_number)))
++        Self::to_js_string_radix(x, radix_number)
+     }
+
+     /// `Number.prototype.toString()`
+diff --git a/src/builtins/number/tests.rs b/src/builtins/number/tests.rs
+index a9c1f41..9f619f4 100644
+--- a/src/builtins/number/tests.rs
++++ b/src/builtins/number/tests.rs
+@@ -1,7 +1,9 @@
+ use boa_macros::js_str;
++use indoc::indoc;
+
+ use crate::{
+-    JsNativeErrorKind, TestAction, builtins::Number, run_test_actions, value::AbstractRelation,
++    JsNativeErrorKind, TestAction, builtins::Number, js_string, run_test_actions,
++    value::AbstractRelation,
+ };
+
+ #[test]
+@@ -660,6 +662,123 @@ fn issue_2717() {
+     ]);
+ }
+
++#[test]
++fn to_string_integer_fast_paths() {
++    const RADIX_ERROR: &str = "radix must be an integer at least 2 and no greater than 36";
++    run_test_actions([
++        TestAction::assert_eq("(0).toString()", js_str!("0")),
++        TestAction::assert_eq("(-0).toString()", js_str!("0")),
++        TestAction::assert_eq("(9).toString()", js_str!("9")),
++        TestAction::assert_eq("(-9).toString()", js_str!("-9")),
++        TestAction::assert_eq("(10).toString()", js_str!("10")),
++        TestAction::assert_eq("(2147483647).toString()", js_str!("2147483647")),
++        TestAction::assert_eq("(-2147483648).toString()", js_str!("-2147483648")),
++        TestAction::assert_eq("(-2147483647 - 1).toString()", js_str!("-2147483648")),
++        TestAction::assert_eq("(2147483648).toString()", js_str!("2147483648")),
++        TestAction::assert_eq("(-2147483649).toString()", js_str!("-2147483649")),
++        // A boxed Number is stored as a float but still takes the integer path.
++        TestAction::assert_eq("(new Number(42)).toString()", js_str!("42")),
++        TestAction::assert_eq("(new Number(-0)).toString()", js_str!("0")),
++        // Float and large integer values stay on the general path.
++        TestAction::assert_eq("(42.5).toString()", js_str!("42.5")),
++        TestAction::assert_eq("(9007199254740991).toString()", js_str!("9007199254740991")),
++        TestAction::assert_eq("(1e21).toString()", js_str!("1e+21")),
++        TestAction::assert_eq("(NaN).toString()", js_str!("NaN")),
++        TestAction::assert_eq("(1/0).toString()", js_str!("Infinity")),
++        // Explicit radix 10 uses the same path.
++        TestAction::assert_eq("(42).toString(10)", js_str!("42")),
++        // Other radices keep the existing conversion.
++        TestAction::assert_eq("(255).toString(2)", js_str!("11111111")),
++        TestAction::assert_eq("(255).toString(16)", js_str!("ff")),
++        TestAction::assert_eq("(35).toString(36)", js_str!("z")),
++        TestAction::assert_eq("(-2147483648).toString(16)", js_str!("-80000000")),
++        // Invalid radices still throw for integer values.
++        TestAction::assert_native_error("(42).toString(1)", JsNativeErrorKind::Range, RADIX_ERROR),
++        TestAction::assert_native_error("(42).toString(37)", JsNativeErrorKind::Range, RADIX_ERROR),
++        TestAction::assert_native_error(
++            "(42).toString(1.5)",
++            JsNativeErrorKind::Range,
++            RADIX_ERROR,
++        ),
++        // Radix conversion side effects still run before the integer fast path.
++        TestAction::run(indoc! {r#"
++            var radixCalls = 0;
++            var radix = {
++                valueOf: function() {
++                    radixCalls++;
++                    return 10;
++                },
++            };
++        "#}),
++        TestAction::assert_eq("(123).toString(radix)", js_str!("123")),
++        TestAction::assert_eq("radixCalls", 1),
++    ]);
++}
++
++#[test]
++fn to_string_radix_fast_and_general_paths() {
++    let max_value_binary = format!(
++        "100011100110011110011100001011110101111001000101{}",
++        "0".repeat(1024 - 48)
++    );
++    let min_value_binary = format!("0.{}1", "0".repeat(1073));
++
++    run_test_actions([
++        TestAction::assert_eq("(0).toString(16)", js_str!("0")),
++        TestAction::assert_eq("(-0).toString(16)", js_str!("0")),
++        TestAction::assert_eq("(255).toString(16)", js_str!("ff")),
++        TestAction::assert_eq("(-255).toString(16)", js_str!("-ff")),
++        TestAction::assert_eq(
++            "(Number.MAX_SAFE_INTEGER).toString(2)",
++            js_str!("11111111111111111111111111111111111111111111111111111"),
++        ),
++        TestAction::assert_eq(
++            "(-Number.MAX_SAFE_INTEGER).toString(36)",
++            js_str!("-2gosa7pa2gv"),
++        ),
++        TestAction::assert_eq("(0.5).toString(2)", js_str!("0.1")),
++        TestAction::assert_eq("(0.1).toString(16)", js_str!("0.1999999999999a")),
++        TestAction::assert_eq("(1e308).toString(2)", js_string!(max_value_binary)),
++        TestAction::assert_eq("(5e-324).toString(2)", js_string!(min_value_binary)),
++        TestAction::assert_eq("(NaN).toString(16)", js_str!("NaN")),
++        TestAction::assert_eq("(Infinity).toString(16)", js_str!("Infinity")),
++    ]);
++}
++
++#[test]
++fn number_constructor_fast_paths() {
++    run_test_actions([
++        TestAction::assert_eq("Number()", 0),
++        TestAction::assert_eq("Number('0')", 0),
++        TestAction::assert_eq("Number('42')", 42),
++        TestAction::assert_eq("Number('-42')", -42),
++        TestAction::assert_eq("Number('999999999')", 999_999_999),
++        TestAction::assert_eq("Number('2147483647')", 2_147_483_647),
++        TestAction::assert_eq("Number('2147483648')", 2_147_483_648_i64),
++        TestAction::assert_eq("Number('-2147483648')", i32::MIN),
++        TestAction::assert_eq("Number('')", 0),
++        TestAction::assert_eq("Number('   42  ')", 42),
++        TestAction::assert_eq("Number('0x10')", 16),
++        TestAction::assert_eq("Number('1e5')", 100_000),
++        TestAction::assert_eq("Number('123abc')", f64::NAN),
++        TestAction::assert_eq("Number(123n)", 123),
++        // Negative zero must keep its sign bit through the integer fast path.
++        TestAction::assert("Object.is(Number('-0'), -0)"),
++        TestAction::assert("Object.is(Number(-0), -0)"),
++        TestAction::assert("Object.is(Number(null), 0)"),
++        TestAction::assert_native_error(
++            "Number(Symbol())",
++            JsNativeErrorKind::Type,
++            "argument must not be a symbol",
++        ),
++        // Unary `+` shares the string fast path.
++        TestAction::assert_eq("+'42'", 42),
++        TestAction::assert("Object.is(+'-0', -0)"),
++        TestAction::assert_eq("+'2147483648'", 2_147_483_648_i64),
++        TestAction::assert_eq("+' 42 '", 42),
++    ]);
++}
++
+ #[test]
+ fn to_precision_edge_cases() {
+     run_test_actions([

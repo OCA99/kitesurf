@@ -12,32 +12,64 @@ use boa_engine::ast::expression::literal::{LiteralKind, TemplateElement};
 use boa_engine::ast::expression::Call;
 use boa_engine::ast::scope::Scope;
 use boa_engine::ast::visitor::{VisitWith, Visitor};
-use boa_engine::ast::Expression;
+use boa_engine::ast::{Expression, Script as AstScript};
 use boa_engine::interner::{Interner, Sym};
-use boa_engine::parser::{Parser, Source};
+use boa_engine::Script;
 
-// Of the 1 MiB wasm stack; the walks over the tree after the parse use the rest. In a release
-// build this parses about 150 nested parentheses or 450 nested blocks.
+// Leave the rest of the 1 MiB wasm stack for the walks over the parsed tree.
+// The nesting depth this permits varies with parser frame sizes and syntax.
 const STACK_BUDGET: usize = 768 * 1024;
 
 /// The string-literal arguments of each `importScripts(...)` or `<object>.importScripts(...)`
 /// call, in source order, up to the first argument of any other kind. A script that does not
 /// parse, or nests deeper than the stack budget allows, gives none.
 pub(crate) fn import_scripts_literals(source: &str) -> Vec<String> {
+    // Opaque call keeps wasm-opt's one-caller inline from folding the parser,
+    // the interner and the AST walk back into the export wrapper's frame.
+    let f: fn(&str) -> Vec<String> = find_import_scripts_literals;
+    std::hint::black_box(f)(source)
+}
+
+// The interner must outlive parse and walk, so it lives here: 120 B plus the 104 B
+// `default()` temporary the unwind path keeps alive. Boxing it measured larger (240 B),
+// because `Box::new` adds a 120 B copy slot beside that temporary.
+#[inline(never)]
+fn find_import_scripts_literals(source: &str) -> Vec<String> {
     let mut interner = Interner::default();
-    let mut parser = Parser::new(Source::from_bytes(source));
-    parser.set_stack_budget(STACK_BUDGET);
-    let Ok(script) = parser.parse_script(&Scope::new_global(), &mut interner) else {
+    let Some(script) = parse_script(source, &mut interner) else {
         return Vec::new();
     };
-    let name = interner.get_or_intern("importScripts");
+    let name = import_scripts_name(&mut interner);
     let mut finder = Finder {
         interner: &interner,
         name,
         urls: Vec::new(),
     };
-    let _ = finder.visit_script(&script);
+    walk_script(&mut finder, &script);
     finder.urls
+}
+
+// Keeps `Scope::new_global` and the parse error's drop glue out of the caller's frame.
+#[inline(never)]
+fn parse_script(source: &str, interner: &mut Interner) -> Option<AstScript> {
+    Script::parse_ast_bytes(
+        source.as_bytes(),
+        STACK_BUDGET,
+        &Scope::new_global(),
+        interner,
+    )
+    .ok()
+}
+
+// Interning the name inlines the whole interner growth path; give it its own frame.
+#[inline(never)]
+fn import_scripts_name(interner: &mut Interner) -> Sym {
+    interner.get_or_intern("importScripts")
+}
+
+#[inline(never)]
+fn walk_script(finder: &mut Finder<'_>, script: &AstScript) {
+    let _ = finder.visit_script(script);
 }
 
 struct Finder<'i> {

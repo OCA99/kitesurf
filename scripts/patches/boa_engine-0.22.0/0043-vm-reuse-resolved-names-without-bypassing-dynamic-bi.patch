@@ -1,0 +1,674 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 20:05:11 +0000
+Subject: [PATCH] vm: reuse resolved names without bypassing dynamic bindings
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Resolve common names directly while preserving temporal dead zones, shadowing, getters and invalidation after prototype changes.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/vm/opcode/environment/mod.rs  |  10 +-
+ src/vm/opcode/get/name.rs         | 133 +++++++++------
+ src/vm/opcode/push/environment.rs |   4 +-
+ src/vm/opcode/set/name.rs         |  85 +++++----
+ src/vm/tests.rs                   | 275 ++++++++++++++++++++++++++++++
+ 5 files changed, 414 insertions(+), 93 deletions(-)
+
+diff --git a/src/vm/opcode/environment/mod.rs b/src/vm/opcode/environment/mod.rs
+index ee471b4..57c5d2e 100644
+--- a/src/vm/opcode/environment/mod.rs
++++ b/src/vm/opcode/environment/mod.rs
+@@ -26,7 +26,7 @@ impl GetFunctionObject {
+             let frame = context.vm.frame();
+             frame
+                 .environments
+-                .get_this_environment(frame.realm.environment())
++                .get_this_environment(context.realm().environment())
+                 .as_function()
+                 .js_expect("must be in a function environment")?
+         };
+@@ -139,7 +139,7 @@ impl SuperCall {
+             let frame = context.vm.frame();
+             frame
+                 .environments
+-                .get_this_environment(frame.realm.environment())
++                .get_this_environment(context.realm().environment())
+                 .as_function()
+                 .js_expect("super call must be in function environment")?
+         };
+@@ -205,7 +205,7 @@ impl SuperCallSpread {
+             let frame = context.vm.frame();
+             frame
+                 .environments
+-                .get_this_environment(frame.realm.environment())
++                .get_this_environment(context.realm().environment())
+                 .as_function()
+                 .js_expect("super call must be in function environment")?
+         };
+@@ -245,7 +245,7 @@ impl SuperCallDerived {
+             let frame = context.vm.frame();
+             frame
+                 .environments
+-                .get_this_environment(frame.realm.environment())
++                .get_this_environment(context.realm().environment())
+                 .as_function()
+                 .js_expect("super call must be in function environment")?
+         };
+@@ -312,7 +312,7 @@ impl BindThisValue {
+             let frame = context.vm.frame();
+             frame
+                 .environments
+-                .get_this_environment(frame.realm.environment())
++                .get_this_environment(context.realm().environment())
+                 .as_function()
+                 .js_expect("super call must be in function environment")?
+         };
+diff --git a/src/vm/opcode/get/name.rs b/src/vm/opcode/get/name.rs
+index 5338428..d875964 100644
+--- a/src/vm/opcode/get/name.rs
++++ b/src/vm/opcode/get/name.rs
+@@ -1,7 +1,9 @@
+ use crate::{
+     Context, JsResult, JsValue,
+     error::JsNativeError,
+-    object::{internal_methods::InternalMethodPropertyContext, shape::slot::SlotAttributes},
++    object::{
++        JsObject, internal_methods::InternalMethodPropertyContext, shape::slot::SlotAttributes,
++    },
+     property::PropertyKey,
+     vm::opcode::{IndexOperand, Operation, RegisterOperand},
+ };
+@@ -54,66 +56,93 @@ impl GetNameGlobal {
+             context.vm.frame().code_block.body().bindings[usize::from(index)].clone();
+         context.find_runtime_binding(&mut binding_locator)?;
+
+-        if binding_locator.is_global() {
+-            let object = context.global_object();
+-
+-            let ic = &context.vm.frame().code_block().ic()[usize::from(ic_index)];
+-
+-            let object_borrowed = object.borrow();
+-            if let Some((shape, slot)) = ic.get(object_borrowed.shape()) {
+-                let mut result = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+-                    let prototype = shape.prototype().expect("prototype should have value");
+-                    let prototype = prototype.borrow();
+-                    prototype.properties().storage[slot.index as usize].clone()
+-                } else {
+-                    object_borrowed.properties().storage[slot.index as usize].clone()
+-                };
+-
+-                drop(object_borrowed);
+-                if slot.attributes.has_get() && result.is_object() {
+-                    result = result.as_object().expect("should contain getter").call(
+-                        &object.clone().into(),
+-                        &[],
+-                        context,
+-                    )?;
+-                }
+-                context.vm.set_register(dst.into(), result);
+-                return Ok(());
+-            }
++        if !binding_locator.is_global() {
++            return get_name_non_global(dst, &binding_locator, context);
++        }
+
++        let object = context.global_object();
++        let ic = &context.vm.frame().code_block().ic()[usize::from(ic_index)];
++        let object_borrowed = object.borrow();
++        if let Some(slot) = ic.get_slot(object_borrowed.shape())
++            && !slot.attributes.contains(SlotAttributes::PROTOTYPE)
++            && let Some(mut result) = object_borrowed
++                .properties()
++                .storage
++                .get(slot.index as usize)
++                .cloned()
++        {
+             drop(object_borrowed);
+-
+-            let key: PropertyKey = ic.name.clone().into();
+-
+-            let context = &mut InternalMethodPropertyContext::new(context);
+-            let Some(result) = object.__try_get__(&key, object.clone().into(), context)? else {
+-                let name = binding_locator.name().to_std_string_escaped();
+-                return Err(JsNativeError::reference()
+-                    .with_message(format!("{name} is not defined"))
+-                    .into());
+-            };
+-
+-            // Cache the property.
+-            let slot = *context.slot();
+-            if slot.is_cacheable() {
+-                let ic = &context.vm.frame().code_block.ic()[usize::from(ic_index)];
+-                let object_borrowed = object.borrow();
+-                let shape = object_borrowed.shape();
+-                ic.set(shape, slot);
++            if slot.attributes.has_get() && result.is_object() {
++                result = call_global_getter(result, &object, context)?;
+             }
+-
+             context.vm.set_register(dst.into(), result);
+             return Ok(());
+         }
++        drop(object_borrowed);
+
+-        let result = context.get_binding_live(&binding_locator)?.ok_or_else(|| {
+-            let name = binding_locator.name().to_std_string_escaped();
+-            JsNativeError::reference().with_message(format!("{name} is not defined"))
+-        })?;
++        get_name_global_slow(dst, index, ic_index, context)
++    }
++}
+
+-        context.vm.set_register(dst.into(), result);
+-        Ok(())
++#[cold]
++#[inline(never)]
++fn get_name_non_global(
++    dst: RegisterOperand,
++    binding_locator: &boa_ast::scope::BindingLocator,
++    context: &mut Context,
++) -> JsResult<()> {
++    let result = context.get_binding_live(binding_locator)?.ok_or_else(|| {
++        let name = binding_locator.name().to_std_string_escaped();
++        JsNativeError::reference().with_message(format!("{name} is not defined"))
++    })?;
++    context.vm.set_register(dst.into(), result);
++    Ok(())
++}
++
++#[inline(never)]
++fn call_global_getter(
++    getter: JsValue,
++    object: &JsObject,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    getter
++        .as_object()
++        .expect("should contain getter")
++        .call(&object.clone().into(), &[], context)
++}
++
++#[inline(never)]
++fn get_name_global_slow(
++    dst: RegisterOperand,
++    index: IndexOperand,
++    ic_index: IndexOperand,
++    context: &mut Context,
++) -> JsResult<()> {
++    let object = context.global_object();
++    let ic = &context.vm.frame().code_block().ic()[usize::from(ic_index)];
++    let key: PropertyKey = ic.name.clone().into();
++
++    let context = &mut InternalMethodPropertyContext::new(context);
++    let Some(result) = object.__try_get__(&key, object.clone().into(), context)? else {
++        let name = context.vm.frame().code_block.body().bindings[usize::from(index)]
++            .name()
++            .to_std_string_escaped();
++        return Err(JsNativeError::reference()
++            .with_message(format!("{name} is not defined"))
++            .into());
++    };
++
++    // Cache the property.
++    let slot = *context.slot();
++    if slot.is_cacheable() {
++        let ic = &context.vm.frame().code_block.ic()[usize::from(ic_index)];
++        let object_borrowed = object.borrow();
++        let shape = object_borrowed.shape();
++        ic.set(shape, slot);
+     }
++
++    context.vm.set_register(dst.into(), result);
++    Ok(())
+ }
+
+ impl Operation for GetNameGlobal {
+diff --git a/src/vm/opcode/push/environment.rs b/src/vm/opcode/push/environment.rs
+index debccae..8438b50 100644
+--- a/src/vm/opcode/push/environment.rs
++++ b/src/vm/opcode/push/environment.rs
+@@ -18,8 +18,8 @@ impl PushScope {
+     #[inline(always)]
+     pub(crate) fn operation(index: IndexOperand, context: &mut Context) {
+         let scope = context.vm.frame().code_block().constant_scope(index.into());
+-        let frame = context.vm.frame_mut();
+-        let global = frame.realm.environment();
++        let (frame, realm) = context.vm.frame_mut_with_realm();
++        let global = realm.environment();
+         frame
+             .environments
+             .push_lexical(scope.num_bindings_non_local(), global);
+diff --git a/src/vm/opcode/set/name.rs b/src/vm/opcode/set/name.rs
+index 7a19f0d..842ecce 100644
+--- a/src/vm/opcode/set/name.rs
++++ b/src/vm/opcode/set/name.rs
+@@ -14,7 +14,9 @@ use crate::{
+ pub(crate) struct ThrowMutateImmutable;
+
+ impl ThrowMutateImmutable {
+-    #[inline(always)]
++    // Only reached when a `const` binding is reassigned; keeping it out of line
++    // keeps the message formatting out of the dispatch site.
++    #[inline(never)]
+     pub(crate) fn operation(index: IndexOperand, context: &mut Context) -> JsError {
+         let name = context
+             .vm
+@@ -59,7 +61,7 @@ impl SetName {
+
+         verify_initialized(&binding_locator, context)?;
+
+-        context.set_binding(&binding_locator, value.clone(), strict)?;
++        context.set_binding(&binding_locator, value, strict)?;
+
+         Ok(())
+     }
+@@ -95,7 +97,7 @@ impl SetNameByLocator {
+
+         verify_initialized(&binding_locator, context)?;
+
+-        context.set_binding(&binding_locator, value.clone(), strict)?;
++        context.set_binding(&binding_locator, value, strict)?;
+
+         Ok(())
+     }
+@@ -108,38 +110,53 @@ impl Operation for SetNameByLocator {
+ }
+
+ /// Checks that the binding pointed by `locator` exists and is initialized.
++///
++/// Kitesurf: the common stack declarative binding is read inline; every other scope and the
++/// `ReferenceError` path stay in the cold helper.
++#[inline]
+ fn verify_initialized(locator: &BindingLocator, context: &mut Context) -> JsResult<()> {
+-    if !context.is_initialized_binding(locator)? {
+-        let key = locator.name();
+-        let strict = context.vm.frame().code_block.strict();
+-
+-        let message = match locator.scope() {
+-            BindingLocatorScope::GlobalObject if strict => Some(format!(
+-                "cannot assign to uninitialized global property `{}`",
+-                key.to_std_string_escaped()
+-            )),
+-            BindingLocatorScope::GlobalObject => None,
+-            BindingLocatorScope::GlobalDeclarative => Some(format!(
+-                "cannot assign to uninitialized binding `{}`",
+-                key.to_std_string_escaped()
+-            )),
+-            BindingLocatorScope::Stack(index) => match context.environment_expect(index) {
+-                Environment::Declarative(_) => Some(format!(
+-                    "cannot assign to uninitialized binding `{}`",
+-                    key.to_std_string_escaped()
+-                )),
+-                Environment::Object(_) if strict => Some(format!(
+-                    "cannot assign to uninitialized property `{}`",
+-                    key.to_std_string_escaped()
+-                )),
+-                Environment::Object(_) => None,
+-            },
+-        };
+-
+-        if let Some(message) = message {
+-            return Err(JsNativeError::reference().with_message(message).into());
+-        }
++    if let BindingLocatorScope::Stack(index) = locator.scope()
++        && let Environment::Declarative(env) = context.environment_expect(index)
++        && env.get(locator.binding_index()).is_some()
++    {
++        return Ok(());
++    }
++    verify_initialized_cold(locator, context)
++}
++
++#[cold]
++#[inline(never)]
++fn verify_initialized_cold(locator: &BindingLocator, context: &mut Context) -> JsResult<()> {
++    if context.is_initialized_binding(locator)? {
++        return Ok(());
+     }
++    uninitialized_binding(locator, context)
++}
+
+-    Ok(())
++// Reached only from a temporal dead zone or a missing sloppy-mode property, so
++// the environment walk and message formatting stay off the assignment path.
++// Sloppy assignment to an absent property is a silent no-op, not an error.
++#[cold]
++#[inline(never)]
++fn uninitialized_binding(locator: &BindingLocator, context: &mut Context) -> JsResult<()> {
++    let strict = context.vm.frame().code_block.strict();
++    let reason = match locator.scope() {
++        BindingLocatorScope::GlobalObject if strict => {
++            "cannot assign to uninitialized global property"
++        }
++        BindingLocatorScope::GlobalObject => return Ok(()),
++        BindingLocatorScope::GlobalDeclarative => "cannot assign to uninitialized binding",
++        BindingLocatorScope::Stack(index) => match context.environment_expect(index) {
++            Environment::Declarative(_) => "cannot assign to uninitialized binding",
++            Environment::Object(_) if strict => "cannot assign to uninitialized property",
++            Environment::Object(_) => return Ok(()),
++        },
++    };
++
++    Err(JsNativeError::reference()
++        .with_message(format!(
++            "{reason} `{}`",
++            locator.name().to_std_string_escaped()
++        ))
++        .into())
+ }
+diff --git a/src/vm/tests.rs b/src/vm/tests.rs
+index 0aa5bd6..f3337d1 100644
+--- a/src/vm/tests.rs
++++ b/src/vm/tests.rs
+@@ -397,6 +397,40 @@ fn order_of_execution_in_assignment_with_comma_expressions() {
+     )]);
+ }
+
++#[test]
++fn computed_global_reads_materialize_deferred_bindings() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        function read(key) { return globalThis[key]; }
++        const check = read("isFinite");
++        const ctor = read("Float64Array");
++        const same = check === isFinite && ctor === Float64Array;
++        globalThis.isFinite = 17;
++        same && typeof check === "function" && new ctor(3).length === 3 &&
++            read("isFinite") === 17
++    "#})]);
++}
++
++#[test]
++fn global_read_respects_dynamic_bindings_and_getters() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        globalThis.sample = 2;
++        function read() { return sample; }
++        function shadow() {
++            let before, after;
++            for (let i = 0; i < 2; i++) {
++                if (i) eval("var sample = 5");
++                let v = sample;
++                if (i) after = v; else before = v;
++            }
++            return before === 2 && after === 5;
++        }
++        let calls = 0;
++        let ok = read() === 2 && read() === 2 && shadow();
++        Object.defineProperty(globalThis, "sample", {get() { return ++calls; }});
++        ok && read() === 1 && read() === 2
++    "#})]);
++}
++
+ #[test]
+ fn loose_nullish_comparison_does_not_coerce_objects() {
+     run_test_actions([TestAction::assert(indoc! {r#"
+@@ -851,6 +885,54 @@ fn prototype_property_inline_cache() {
+     ]);
+ }
+
++#[test]
++fn get_name_reads_declarative_bindings() {
++    run_test_actions([
++        // A closure reads its captured binding through the environment stack.
++        TestAction::assert_eq("(() => { const x = 3; return (() => x)(); })()", 3),
++        // Two levels of closure: the binding sits one environment out from the reader.
++        TestAction::assert_eq(
++            "(() => { const x = 4; const middle = () => (() => x)(); return middle(); })()",
++            4,
++        ),
++        // A function-scoped `var` read through the environment.
++        TestAction::assert_eq("(() => { var x = 5; return x; })()", 5),
++        // A block-scoped binding read inside its block.
++        TestAction::assert_eq("(() => { let x = 6; { const y = x + 1; return y; } })()", 7),
++        // The closure sees every later assignment.
++        TestAction::assert_eq(
++            "(() => { let x = 1; const read = () => x; x = 2; return read(); })()",
++            2,
++        ),
++        // Parameters are bindings too, and a captured one stays readable.
++        TestAction::assert_eq(
++            "((n) => { const read = () => n; n += 1; return read(); })(7)",
++            8,
++        ),
++    ]);
++}
++
++#[test]
++fn get_name_tdz_and_missing_bindings_fall_back() {
++    run_test_actions([
++        // A closure called while its captured `let` is still in the temporal dead zone must
++        // throw the handler's ReferenceError, not read an uninitialized slot.
++        TestAction::assert_native_error(
++            "(() => { let x = (() => x)(); return x; })()",
++            JsNativeErrorKind::Reference,
++            "x is not defined",
++        ),
++        // An unbound identifier still throws.
++        TestAction::assert_native_error(
++            "(() => missingName)()",
++            JsNativeErrorKind::Reference,
++            "missingName is not defined",
++        ),
++        // `typeof` on a missing name stays `undefined` instead of throwing.
++        TestAction::assert_eq("typeof missingName", js_str!("undefined")),
++    ]);
++}
++
+ #[test]
+ fn property_inline_cache_survives_a_sweep() {
+     run_test_actions([
+@@ -1144,6 +1226,54 @@ fn strict_equality_fast_paths() {
+     "#})]);
+ }
+
++/// `SetName` on a declarative binding: the mutable write, the immutable-binding `TypeError` the
++/// compiler raises and the uninitialized-binding `ReferenceError` the handler still reports.
++#[test]
++fn set_name_fast_paths() {
++    run_test_actions([
++        TestAction::assert(indoc! {r#"
++            (() => {
++                let mutable = 1;
++                mutable = 2;
++                if (mutable !== 2) return false;
++
++                var hoisted = 1;
++                hoisted = 3;
++                if (hoisted !== 3) return false;
++
++                let captured = 1;
++                const write = () => { captured = 4; };
++                write();
++                if (captured !== 4) return false;
++
++                let looped = 0;
++                for (let i = 0; i < 3; i++) { looped = i; }
++                if (looped !== 2) return false;
++
++                // An `eval`-poisoned environment re-resolves the binding.
++                function poisoned() { let inner = 1; eval("inner = 5"); return inner; }
++                if (poisoned() !== 5) return false;
++
++                // A `with` environment writes through its object instead.
++                const target = { property: 1 };
++                with (target) { property = 6; }
++                if (target.property !== 6) return false;
++                return true;
++            })()
++        "#}),
++        TestAction::assert_native_error(
++            "const immutable = 1; immutable = 2;",
++            JsNativeErrorKind::Type,
++            "cannot mutate an immutable binding 'immutable'",
++        ),
++        TestAction::assert_native_error(
++            "(function () { const write = () => { uninitialized = 1; }; write(); let uninitialized; }())",
++            JsNativeErrorKind::Reference,
++            "cannot assign to uninitialized binding `uninitialized`",
++        ),
++    ]);
++}
++
+ /// A collection reaches an object's properties and an array's elements only by tracing
+ /// through `NanBoxedValue`, while a register is held by the value stack's counted reference.
+ /// Every one of those values must survive a collection that runs mid-frame.
+@@ -1234,6 +1364,102 @@ fn gc_collects_a_cycle_held_only_by_traced_handles() {
+     );
+ }
+
++/// `Opcode::GetNameAndLocator` is the read half of every assignment to a `var` or a global:
++/// the inline declarative hit stores the value and the locator the write pops. A closure
++/// write, a `with` object environment and a global binding must all keep their exact target.
++#[test]
++fn get_name_and_locator_reads_and_writes_the_right_binding() {
++    run_test_actions([
++        TestAction::assert_eq(
++            indoc! {r#"
++                (() => {
++                    // A `var` in a function scope: the inline declarative hit.
++                    function local() {
++                        var x = 1;
++                        x = x + 2;
++                        return x;
++                    }
++                    if (local() !== 3) return 1;
++                    // The same binding written from a closure, through the arrow's own plain
++                    // environment.
++                    function counter() {
++                        var n = 0;
++                        const next = () => { n = n + 1; return n; };
++                        next();
++                        next();
++                        return n;
++                    }
++                    if (counter() !== 2) return 2;
++                    // `i++` reads through the locator too.
++                    function postfix() {
++                        var i = 0;
++                        i++;
++                        return i;
++                    }
++                    if (postfix() !== 1) return 3;
++                    // A `with` object environment is not a plain declarative tip: the write
++                    // must land on the object's property, not on the outer `var`.
++                    function shadowed() {
++                        var outer = 1;
++                        const object = { outer: 5 };
++                        with (object) { outer = 2; }
++                        return [object.outer, outer].join();
++                    }
++                    if (shadowed() !== "2,1") return 4;
++                    // ...and a `with` read resolves to the object as well.
++                    function shadowedRead() {
++                        var outer = 1;
++                        with ({ outer: 6 }) { return outer; }
++                        return outer;
++                    }
++                    if (shadowedRead() !== 6) return 5;
++                    return 0;
++                })()
++            "#},
++            JsValue::new(0),
++        ),
++        // A global binding takes the handler's `GlobalDeclarative` arm.
++        TestAction::run("var globalCounter = 1; globalCounter = globalCounter + 1;"),
++        TestAction::assert_eq("globalCounter", JsValue::new(2)),
++        TestAction::assert_eq(
++            "Object.getOwnPropertyDescriptor(globalThis, 'globalCounter').writable",
++            JsValue::new(true),
++        ),
++    ]);
++}
++
++/// Negative control for the shared inline declarative read: a closure read of a `let` before
++/// its initializer still throws the handler's `ReferenceError`, and a `var` read before its
++/// hoisted initializer is `undefined` rather than a throw.
++#[test]
++fn declarative_read_keeps_tdz_and_hoisted_vars() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (() => {
++                // TDZ through a closure: the compiler cannot see the state, so the read is a
++                // runtime `GetName` on an uninitialized binding.
++                const readOuter = () => outerTdz;
++                try {
++                    readOuter();
++                    return 1;
++                } catch (e) {
++                    if (!(e instanceof ReferenceError)) return 2;
++                    if (!/outerTdz/.test(e.message)) return 3;
++                }
++                let outerTdz = 1;
++                if (readOuter() !== 1) return 4;
++                // A `var` is hoisted and initialized to `undefined` at function entry.
++                function selfRead() { var value = value; return value; }
++                if (selfRead() !== undefined) return 5;
++                function earlyRead() { var seen = later; var later = 4; return seen; }
++                if (earlyRead() !== undefined) return 6;
++                return 0;
++            })()
++        "#},
++        JsValue::new(0),
++    )]);
++}
++
+ /// The same-realm `PointerFn` path of `native_function_call` records the callee's name on the
+ /// shadow stack and pops it on return, so `Error.stack` names a native frame, the frames
+ /// around it, and nothing a finished native call left behind.
+@@ -1272,3 +1498,52 @@ fn native_frames_keep_their_stack_entries() {
+     )]);
+ }
+
++/// `GetNameGlobal`'s handler ignores stale prototype slots: a `with` scope forces the handler
++/// instead of `run_loop`'s inline read, and deleting the prototype property must not read a
++/// replacement or index past the prototype storage.
++#[test]
++fn get_name_global_handler_rejects_stale_prototype_slots() {
++    run_test_actions([
++        TestAction::run(
++            "Object.defineProperty(Object.prototype, 'gdel', \
++             { value: 5, writable: true, configurable: true }); \
++             function readGdel() { return gdel; } \
++             function readGdelWith() { with ({}) { return gdel; } }",
++        ),
++        TestAction::assert_eq("readGdel()", 5),
++        TestAction::assert_eq("readGdelWith()", 5),
++        // Same prototype storage length: the stale slot points at the replacement property.
++        TestAction::run("delete Object.prototype.gdel; Object.prototype.other = 7;"),
++        TestAction::assert_native_error(
++            "readGdel()",
++            JsNativeErrorKind::Reference,
++            "gdel is not defined",
++        ),
++        TestAction::assert_native_error(
++            "readGdelWith()",
++            JsNativeErrorKind::Reference,
++            "gdel is not defined",
++        ),
++        // Shrinking the prototype's storage: the stale slot would index out of bounds.
++        TestAction::run(
++            "Object.defineProperty(Object.prototype, 'gdel2', \
++             { value: 6, writable: true, configurable: true }); \
++             function readGdel2() { return gdel2; } \
++             function readGdel2With() { with ({}) { return gdel2; } }",
++        ),
++        TestAction::assert_eq("readGdel2()", 6),
++        TestAction::assert_eq("readGdel2With()", 6),
++        TestAction::run("delete Object.prototype.gdel2; delete Object.prototype.other;"),
++        TestAction::assert_native_error(
++            "readGdel2()",
++            JsNativeErrorKind::Reference,
++            "gdel2 is not defined",
++        ),
++        TestAction::assert_native_error(
++            "readGdel2With()",
++            JsNativeErrorKind::Reference,
++            "gdel2 is not defined",
++        ),
++    ]);
++}
++

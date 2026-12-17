@@ -1,0 +1,2788 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 20:05:11 +0000
+Subject: [PATCH] object: reuse enumerable keys when enumeration is
+ unobservable
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Avoid generic descriptor work on plain objects. Preserve ordering and fall back when getters, prototypes or mutations can affect enumeration.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/builtins/object/for_in_iterator.rs |  485 +++++++--
+ src/builtins/object/mod.rs             | 1376 +++++++++++++++++++++---
+ src/builtins/object/tests.rs           |  647 ++++++++++-
+ 3 files changed, 2290 insertions(+), 218 deletions(-)
+
+diff --git a/src/builtins/object/for_in_iterator.rs b/src/builtins/object/for_in_iterator.rs
+index 980d772..724d435 100644
+--- a/src/builtins/object/for_in_iterator.rs
++++ b/src/builtins/object/for_in_iterator.rs
+@@ -6,17 +6,111 @@
+ //! [spec]: https://tc39.es/ecma262/#sec-for-in-iterator-objects
+
+ use crate::{
+-    Context, JsData, JsResult, JsString, JsValue, NativeFunction,
++    Context, JsData, JsError, JsResult, JsString, JsValue, NativeFunction,
+     builtins::iterable::create_iter_result_object,
+     error::JsNativeError,
+     js_string,
+-    object::{FunctionObjectBuilder, JsObject, internal_methods::InternalMethodPropertyContext},
++    object::{
++        FunctionObjectBuilder, IndexedProperties, JsFunction, JsObject,
++        internal_methods::{
++            InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS,
++            has_ordinary_get_own_property,
++        },
++        shape::slot::SlotAttributes,
++    },
+     property::PropertyKey,
+ };
+ use boa_gc::{Finalize, Trace};
+ use rustc_hash::FxHashSet;
+ use std::collections::VecDeque;
+
++/// Visited keys a linear scan handles before the list is promoted to a set.
++const VISITED_LINEAR_LIMIT: usize = 16;
++
++/// The keys a [`ForInIterator`] has already seen, in the order it saw them.
++/// A chain with no enumerable property never looks a key up, so the list pays one push per key
++/// and hashes nothing; a chain that does look keys up promotes it past [`VISITED_LINEAR_LIMIT`].
++#[derive(Debug, Clone, Finalize, Trace)]
++enum VisitedKeys {
++    List(Vec<JsString>),
++    Set(Box<FxHashSet<JsString>>),
++}
++
++impl VisitedKeys {
++    /// Records a key that cannot be yielded; a duplicate is harmless, since the list is only
++    /// searched and the promotion deduplicates.
++    fn push(&mut self, key: JsString) {
++        match self {
++            Self::List(keys) => keys.push(key),
++            Self::Set(keys) => {
++                keys.insert(key);
++            }
++        }
++    }
++
++    /// Records an enumerable key, returning `false` when it had already been seen.
++    fn insert(&mut self, key: JsString) -> bool {
++        match self {
++            Self::List(keys) => {
++                if keys.contains(&key) {
++                    return false;
++                }
++                if keys.len() >= VISITED_LINEAR_LIMIT {
++                    let mut set: FxHashSet<JsString> = keys.iter().cloned().collect();
++                    set.insert(key);
++                    *self = Self::Set(Box::new(set));
++                    return true;
++                }
++                keys.push(key);
++                true
++            }
++            Self::Set(keys) => keys.insert(key),
++        }
++    }
++
++    /// Returns `true` if the key has already been seen.
++    fn contains(&self, key: &JsString) -> bool {
++        match self {
++            Self::List(keys) => keys.contains(key),
++            Self::Set(keys) => keys.contains(key),
++        }
++    }
++}
++
++/// A non-symbol `for..in` key, kept in its canonical form to avoid reparsing index strings.
++#[derive(Debug, Clone, Finalize, Trace)]
++enum ForInKey {
++    String(JsString),
++    Index(u32),
++}
++
++impl ForInKey {
++    /// Converts an own property key, dropping symbols that `for..in` never visits.
++    fn from_property_key(key: PropertyKey) -> Option<Self> {
++        match key {
++            PropertyKey::String(string) => Some(Self::String(string)),
++            PropertyKey::Index(index) => Some(Self::Index(index.get())),
++            PropertyKey::Symbol(_) => None,
++        }
++    }
++
++    /// Borrows the canonical property key for a property map lookup.
++    fn to_property_key(&self) -> PropertyKey {
++        match self {
++            Self::String(string) => PropertyKey::String(string.clone_ref()),
++            Self::Index(index) => PropertyKey::from(*index),
++        }
++    }
++
++    /// Converts the key into the string `for..in` yields.
++    fn into_js_string(mut self) -> JsString {
++        match &mut self {
++            Self::String(string) => std::mem::take(string),
++            Self::Index(index) => (*index).into(),
++        }
++    }
++}
++
+ /// The `ForInIterator` object represents an iteration over some specific object.
+ /// It implements the iterator protocol.
+ ///
+@@ -27,18 +121,280 @@ use std::collections::VecDeque;
+ #[derive(Debug, Clone, Finalize, Trace, JsData)]
+ pub(crate) struct ForInIterator {
+     object: JsValue,
+-    visited_keys: FxHashSet<JsString>,
+-    remaining_keys: VecDeque<JsString>,
++    visited_keys: VisitedKeys,
++    remaining_keys: VecDeque<ForInKey>,
+     object_was_visited: bool,
++    /// The first object's own keys are unique, so the visited check starts at its prototype.
++    check_visited: bool,
++}
++
++/// Kitesurf: type error for a non-`ForInIterator` receiver.
++#[cold]
++#[inline(never)]
++fn for_in_iterator_type_error() -> JsError {
++    JsNativeError::typ()
++        .with_message("`this` is not a ForInIterator")
++        .into()
++}
++
++/// Kitesurf: whether `object`'s own-property enumeration methods are the ordinary ones.
++#[inline]
++fn has_ordinary_own_property_enumeration(object: &JsObject) -> bool {
++    has_ordinary_get_own_property(object)
++        && std::ptr::fn_addr_eq(
++            object.vtable().__own_property_keys__,
++            ORDINARY_INTERNAL_METHODS.__own_property_keys__,
++        )
++}
++
++/// Kitesurf: snapshot the object's own property keys for `ForInIterator`.
++#[inline(never)]
++fn collect_for_in_own_keys(
++    iterator: &mut ForInIterator,
++    object: &JsObject,
++    context: &mut Context,
++) -> JsResult<()> {
++    if has_ordinary_own_property_enumeration(object) {
++        collect_ordinary_for_in_own_keys(iterator, object);
++        iterator.object_was_visited = true;
++        return Ok(());
++    }
++    let keys = object.__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
++    iterator.remaining_keys.reserve(keys.len());
++    for k in keys {
++        if let Some(key) = ForInKey::from_property_key(k) {
++            iterator.remaining_keys.push_back(key);
++        }
++    }
++    iterator.object_was_visited = true;
++    Ok(())
++}
++
++/// Kitesurf: snapshot own keys directly from the property map when it is authoritative.
++#[inline(never)]
++fn collect_ordinary_for_in_own_keys(iterator: &mut ForInIterator, object: &JsObject) {
++    let borrowed = object.borrow();
++    let properties = borrowed.properties();
++    let indexed_count = match &*properties.indexed_properties {
++        IndexedProperties::DenseI32(elements) => elements.len(),
++        IndexedProperties::DenseF64(elements) => elements.len(),
++        IndexedProperties::DenseElement(elements) => elements.len(),
++        IndexedProperties::SparseElement(elements) => elements.len(),
++        IndexedProperties::SparseProperty(elements) => elements.len(),
++    };
++    let shared_count = properties
++        .shape
++        .as_shared()
++        .map_or(0, |shared| shared.property_count() as usize);
++    if properties.shape.is_shared() {
++        iterator
++            .remaining_keys
++            .reserve(indexed_count + shared_count);
++    }
++    match &*properties.indexed_properties {
++        IndexedProperties::DenseI32(elements) => {
++            push_dense_for_in_indexes(&mut iterator.remaining_keys, elements.len());
++        }
++        IndexedProperties::DenseF64(elements) => {
++            push_dense_for_in_indexes(&mut iterator.remaining_keys, elements.len());
++        }
++        IndexedProperties::DenseElement(elements) => {
++            push_dense_for_in_indexes(&mut iterator.remaining_keys, elements.len());
++        }
++        IndexedProperties::SparseElement(elements) => {
++            push_sparse_for_in_indexes(&mut iterator.remaining_keys, elements.keys().copied());
++        }
++        IndexedProperties::SparseProperty(elements) => {
++            push_sparse_for_in_indexes(&mut iterator.remaining_keys, elements.keys().copied());
++        }
++    }
++    if let Some(shared) = properties.shape.as_shared() {
++        if shared_count == 0 {
++            return;
++        }
++        let table = shared.property_table().inner().borrow();
++        for (key, _) in &table.keys[..shared_count] {
++            match key {
++                PropertyKey::String(string) => iterator
++                    .remaining_keys
++                    .push_back(ForInKey::String(string.clone_ref())),
++                PropertyKey::Index(index) => iterator
++                    .remaining_keys
++                    .push_back(ForInKey::Index(index.get())),
++                PropertyKey::Symbol(_) => {}
++            }
++        }
++    } else {
++        let keys = properties.shape.keys();
++        iterator.remaining_keys.reserve(keys.len());
++        for key in keys {
++            if let Some(key) = ForInKey::from_property_key(key) {
++                iterator.remaining_keys.push_back(key);
++            }
++        }
++    }
++}
++
++/// Kitesurf: push dense indexed keys for `for..in` in ascending order.
++#[inline(never)]
++fn push_dense_for_in_indexes(remaining: &mut VecDeque<ForInKey>, len: usize) {
++    let len = len as u32;
++    for index in 0..len {
++        remaining.push_back(ForInKey::Index(index));
++    }
++}
++
++/// Kitesurf: push sparse indexed keys for `for..in` in ascending order.
++#[inline(never)]
++fn push_sparse_for_in_indexes(
++    remaining: &mut VecDeque<ForInKey>,
++    indexes: impl Iterator<Item = u32>,
++) {
++    let mut indexes: Vec<u32> = indexes.collect();
++    indexes.sort_unstable();
++    for index in indexes {
++        remaining.push_back(ForInKey::Index(index));
++    }
++}
++
++/// Kitesurf: whether a prototype chain has no enumerable own property to visit.
++///
++/// Only ordinary objects with shared shapes are proven empty; anything else falls back to
++/// collecting keys so exotic traps and unique shapes keep their semantics.
++#[inline(never)]
++fn for_in_chain_has_no_enumerable_property(object: &JsObject) -> bool {
++    let mut current = Some(object.clone());
++    while let Some(object) = current {
++        if !has_ordinary_own_property_enumeration(&object) {
++            return false;
++        }
++        let next = {
++            let borrowed = object.borrow();
++            let properties = borrowed.properties();
++            if !properties.indexed_properties.is_empty() {
++                return false;
++            }
++            let Some(shared) = properties.shape.as_shared() else {
++                return false;
++            };
++            let count = shared.property_count() as usize;
++            if count != 0 {
++                let table = shared.property_table().inner().borrow();
++                if table.keys[..count]
++                    .iter()
++                    .any(|(_, slot)| slot.attributes.contains(SlotAttributes::ENUMERABLE))
++                {
++                    return false;
++                }
++            }
++            borrowed.prototype()
++        };
++        current = next;
++    }
++    true
++}
++
++/// Kitesurf: whether a non-ordinary object's key was already visited.
++#[inline(never)]
++fn for_in_key_visited(iterator: &ForInIterator, key: &JsString) -> bool {
++    iterator.visited_keys.contains(key)
++}
++
++/// Kitesurf: own-property lookup for `ForInIterator`, returning its enumerability.
++#[inline(never)]
++fn for_in_own_property_enumerable(
++    object: &JsObject,
++    key: &PropertyKey,
++    context: &mut Context,
++) -> JsResult<Option<bool>> {
++    if has_ordinary_get_own_property(object) {
++        let borrowed = object.borrow();
++        return Ok(borrowed.properties().own_property_enumerable(key));
++    }
++    let Some(desc) = object.__get_own_property__(
++        key,
++        &mut InternalMethodPropertyContext::new(context),
++    )?
++    else {
++        // Deleted after the key snapshot; a `for..in` must not visit it.
++        return Ok(None);
++    };
++    Ok(Some(desc.expect_enumerable()))
++}
++
++/// Kitesurf: record a non-enumerable key that shadows a prototype property.
++#[inline(never)]
++fn for_in_record_shadow_key(iterator: &mut ForInIterator, key: ForInKey) {
++    iterator.visited_keys.push(key.into_js_string());
++}
++
++/// Kitesurf: record an enumerable key, returning `false` for a duplicate.
++#[inline(never)]
++fn for_in_accept_visited_key(iterator: &mut ForInIterator, key: JsString) -> bool {
++    if iterator.check_visited {
++        iterator.visited_keys.insert(key)
++    } else {
++        iterator.visited_keys.push(key);
++        true
++    }
++}
++
++/// Boxes the iterator data so the object layout stays small.
++#[inline(never)]
++fn box_for_in_iterator(object: JsValue) -> Box<ForInIterator> {
++    Box::new(ForInIterator::new(object))
++}
++
++/// Builds the `ForInIterator` object out of line so `create_for_in_iterator` keeps no
++/// `Object<ForInIterator>` temporary in its frame.
++#[inline(never)]
++fn create_for_in_iterator_object(object: JsValue, context: &Context) -> JsObject {
++    JsObject::from_proto_and_data_with_shared_shape(
++        context.root_shape(),
++        context.intrinsics().constructors().iterator().prototype(),
++        box_for_in_iterator(object),
++    )
++    .upcast()
++}
++
++/// Builds the `next` method out of line so `create_for_in_iterator` keeps no builder frame.
++#[inline(never)]
++fn create_for_in_iterator_next(context: &Context) -> JsFunction {
++    FunctionObjectBuilder::new(
++        context.realm(),
++        NativeFunction::from_fn_ptr(ForInIterator::next),
++    )
++    .name(js_string!("next"))
++    .length(0)
++    .build()
++}
++
++/// Kitesurf: advance the `ForInIterator` to the next prototype in the chain.
++#[inline(never)]
++fn advance_for_in_prototype(iterator: &mut ForInIterator, object: &mut JsObject) -> bool {
++    let proto = object.prototype().clone();
++    match proto {
++        Some(o) => {
++            *object = o;
++        }
++        _ => {
++            return false;
++        }
++    }
++    iterator.object = JsValue::new(object.clone());
++    iterator.object_was_visited = false;
++    iterator.check_visited = true;
++    true
+ }
+
+ impl ForInIterator {
+     fn new(object: JsValue) -> Self {
+         Self {
+             object,
+-            visited_keys: FxHashSet::default(),
++            visited_keys: VisitedKeys::List(Vec::new()),
+             remaining_keys: VecDeque::default(),
+             object_was_visited: false,
++            check_visited: false,
+         }
+     }
+
+@@ -57,19 +413,8 @@ impl ForInIterator {
+         object: JsValue,
+         context: &Context,
+     ) -> (JsObject, JsValue) {
+-        let iterator = JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            context.intrinsics().constructors().iterator().prototype(),
+-            Self::new(object),
+-        )
+-        .upcast();
+-
+-        let next_method =
+-            FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(Self::next))
+-                .name(js_string!("next"))
+-                .length(0)
+-                .build();
+-
++        let iterator = create_for_in_iterator_object(object, context);
++        let next_method = create_for_in_iterator_next(context);
+         (iterator, next_method.into())
+     }
+
+@@ -82,57 +427,77 @@ impl ForInIterator {
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-%foriniteratorprototype%.next
+     pub(crate) fn next(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-        let object = this.as_object();
+-        let mut iterator = object
+-            .as_ref()
+-            .and_then(|o| o.downcast_mut::<Self>())
+-            .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a ForInIterator"))?;
+-        let mut object = iterator.object.to_object(context)?;
++        let object = this.as_object().ok_or_else(|| {
++            JsNativeError::typ().with_message("`this` is not a ForInIterator")
++        })?;
++
++        Ok(match Self::next_value(&object, context)? {
++            Some(value) => create_iter_result_object(value, false, context),
++            None => create_iter_result_object(JsValue::undefined(), true, context),
++        })
++    }
++
++    /// Gets the next key of the iteration, or `None` once the object has no more enumerable keys.
++    ///
++    /// `next` wraps this in the result object; `IteratorRecord::step` reads the key directly.
++    pub(crate) fn next_value(
++        iterator: &JsObject,
++        context: &mut Context,
++    ) -> JsResult<Option<JsValue>> {
++        let mut iterator = iterator
++            .downcast_mut::<Box<Self>>()
++            .ok_or_else(for_in_iterator_type_error)?;
++        let mut object = match iterator.object.as_object() {
++            Some(object) => object.clone(),
++            None => iterator.object.to_object(context)?,
++        };
+         loop {
++            // An ordinary `[[GetOwnProperty]]` is a pure lookup, so its descriptor can
++            // be read before the visited check. An exotic one can run a trap there, and the
++            // visited check has to stay in front of it.
++            let ordinary = has_ordinary_get_own_property(&object);
+             if !iterator.object_was_visited {
+-                let keys = object
+-                    .__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
+-                for k in keys {
+-                    match k {
+-                        PropertyKey::String(ref k) => {
+-                            iterator.remaining_keys.push_back(k.clone());
+-                        }
+-                        PropertyKey::Index(i) => {
+-                            iterator.remaining_keys.push_back(i.get().into());
+-                        }
+-                        PropertyKey::Symbol(_) => {}
+-                    }
++                if iterator.check_visited
++                    && ordinary
++                    && for_in_chain_has_no_enumerable_property(&object)
++                {
++                    return Ok(None);
+                 }
+-                iterator.object_was_visited = true;
++                collect_for_in_own_keys(&mut iterator, &object, context)?;
+             }
+-            while let Some(r) = iterator.remaining_keys.pop_front() {
+-                if !iterator.visited_keys.contains(&r)
+-                    && let Some(desc) = object.__get_own_property__(
+-                        &PropertyKey::from(r.clone()),
+-                        &mut InternalMethodPropertyContext::new(context),
+-                    )?
+-                {
+-                    iterator.visited_keys.insert(r.clone());
+-                    if desc.expect_enumerable() {
+-                        return Ok(create_iter_result_object(JsValue::new(r), false, context));
++            while let Some(key) = iterator.remaining_keys.pop_front() {
++                if !ordinary && iterator.check_visited {
++                    let visited = match &key {
++                        ForInKey::String(string) => for_in_key_visited(&iterator, string),
++                        ForInKey::Index(index) => {
++                            let string: JsString = (*index).into();
++                            for_in_key_visited(&iterator, &string)
++                        }
++                    };
++                    if visited {
++                        continue;
+                     }
+                 }
+-            }
+-            let proto = object.prototype().clone();
+-            match proto {
+-                Some(o) => {
+-                    object = o;
++                let property_key = key.to_property_key();
++                let Some(enumerable) =
++                    for_in_own_property_enumerable(&object, &property_key, context)?
++                else {
++                    continue;
++                };
++                if !enumerable {
++                    // Not yielded, but it still shadows a same-named property further up the chain.
++                    for_in_record_shadow_key(&mut iterator, key);
++                    continue;
+                 }
+-                _ => {
+-                    return Ok(create_iter_result_object(
+-                        JsValue::undefined(),
+-                        true,
+-                        context,
+-                    ));
++                let key_string = key.into_js_string();
++                if !for_in_accept_visited_key(&mut iterator, key_string.clone_ref()) {
++                    continue;
+                 }
++                return Ok(Some(JsValue::from(key_string)));
++            }
++            if !advance_for_in_prototype(&mut iterator, &mut object) {
++                return Ok(None);
+             }
+-            iterator.object = JsValue::new(object.clone());
+-            iterator.object_was_visited = false;
+         }
+     }
+ }
+diff --git a/src/builtins/object/mod.rs b/src/builtins/object/mod.rs
+index 1947101..5b511bf 100644
+--- a/src/builtins/object/mod.rs
++++ b/src/builtins/object/mod.rs
+@@ -19,14 +19,23 @@ use super::{
+ use crate::builtins::function::arguments::{MappedArguments, UnmappedArguments};
+ use crate::value::JsVariant;
+ use crate::{
+-    Context, JsArgs, JsData, JsExpect, JsResult, JsString,
+-    builtins::{BuiltInObject, iterable::IteratorHint, map},
++    Context, JsArgs, JsData, JsError, JsExpect, JsResult, JsString,
++    builtins::{
++        BuiltInObject, Number,
++        iterable::{IteratorHint, IteratorRecord},
++        map,
++    },
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
++    error::PanicError,
+     js_error, js_string,
+     native_function::NativeFunction,
+     object::{
+-        FunctionObjectBuilder, IntegrityLevel, JsObject,
+-        internal_methods::{InternalMethodPropertyContext, get_prototype_from_constructor},
++        FunctionObjectBuilder, IndexedProperties, IntegrityLevel, JsFunction, JsObject, PropertyMap,
++        internal_methods::{
++            InternalMethodPropertyContext, get_prototype_from_constructor,
++            has_ordinary_get_own_property,
++        },
++        shape::slot::{Slot, SlotAttributes},
+     },
+     property::{Attribute, PropertyDescriptor, PropertyKey, PropertyNameKind},
+     realm::Realm,
+@@ -36,7 +45,11 @@ use crate::{
+ };
+ use boa_gc::{Finalize, Trace};
+ use boa_macros::js_str;
++use indexmap::IndexMap;
++use rustc_hash::{FxHashMap, FxHasher};
++use std::hash::BuildHasherDefault;
+ use tap::{Conv, Pipe};
++use thin_vec::ThinVec;
+
+ pub(crate) mod for_in_iterator;
+ #[cfg(test)]
+@@ -191,6 +204,938 @@ impl BuiltInConstructor for OrdinaryObject {
+     }
+ }
+
++/// Kitesurf: unique-shape fallback for `fast_enumerable_own_data_properties`.
++#[cold]
++#[inline(never)]
++fn collect_unique_shape_own_data_properties(
++    properties: &PropertyMap,
++    result: &mut Vec<(PropertyKey, JsValue)>,
++) -> Option<()> {
++    for key in properties.shape.keys() {
++        let Some(slot) = properties.shape.lookup(&key) else {
++            return None;
++        };
++        if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
++            continue;
++        }
++        if slot.attributes.is_accessor_descriptor() {
++            return None;
++        }
++        let value = properties.storage.get(slot.index as usize)?.clone();
++        result.push((key, value));
++    }
++    Some(())
++}
++
++/// Kitesurf: symbol pass of the shared-shape data-property scan.
++#[cold]
++#[inline(never)]
++fn collect_shared_symbol_data_properties(
++    properties: &PropertyMap,
++    entries: &[(PropertyKey, Slot)],
++    result: &mut Vec<(PropertyKey, JsValue)>,
++) -> Option<()> {
++    for (key, slot) in entries {
++        if !matches!(key, PropertyKey::Symbol(_)) {
++            continue;
++        }
++        if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
++            continue;
++        }
++        if slot.attributes.is_accessor_descriptor() {
++            return None;
++        }
++        let value = properties.storage.get(slot.index as usize)?.clone();
++        result.push((key.clone(), value));
++    }
++    Some(())
++}
++
++/// Kitesurf: indexed property key string for entry collection.
++#[inline(never)]
++fn indexed_string_key(index: u32) -> JsValue {
++    js_string!(index).into()
++}
++
++/// Kitesurf: build a dense `Array` from values that already have their final length.
++#[inline(never)]
++fn create_dense_array(elements: ThinVec<JsValue>, context: &Context) -> JsObject {
++    let length = elements.len();
++    context
++        .intrinsics()
++        .templates()
++        .array()
++        .create_with_indexed_properties(
++            Array,
++            vec![JsValue::new(length)],
++            IndexedProperties::from_dense_js_value(elements),
++        )
++}
++
++/// Kitesurf: which own string properties `EnumerableOwnPropertyNames` collects.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum OwnStringKind {
++    Key,
++    Value,
++    KeyAndValue,
++}
++
++/// Kitesurf: collects one `EnumerableOwnPropertyNames` kind into dense array elements.
++struct OwnStringCollector<'ctx> {
++    kind: OwnStringKind,
++    out: ThinVec<JsValue>,
++    context: &'ctx Context,
++}
++
++impl OwnStringCollector<'_> {
++    #[inline]
++    fn is_key_only(&self) -> bool {
++        self.kind == OwnStringKind::Key
++    }
++
++    /// Kitesurf: push an indexed property's key.
++    #[inline]
++    fn push_indexed_key(&mut self, index: u32) {
++        self.out.push(indexed_string_key(index));
++    }
++
++    /// Kitesurf: push an indexed property for `values` or `entries`.
++    #[inline]
++    fn push_indexed_value(&mut self, index: u32, value: JsValue) {
++        match self.kind {
++            OwnStringKind::Key => self.push_indexed_key(index),
++            OwnStringKind::Value => self.out.push(value),
++            OwnStringKind::KeyAndValue => {
++                let key = indexed_string_key(index);
++                self.push_entry(key, value);
++            }
++        }
++    }
++
++    /// Kitesurf: push a named property's key.
++    #[inline]
++    fn push_named_key(&mut self, key: &PropertyKey) {
++        self.out.push(string_key_value(key));
++    }
++
++    /// Kitesurf: push a named property for `values` or `entries`.
++    #[inline]
++    fn push_named_value(&mut self, key: &PropertyKey, value: JsValue) {
++        match self.kind {
++            OwnStringKind::Key => self.push_named_key(key),
++            OwnStringKind::Value => self.out.push(value),
++            OwnStringKind::KeyAndValue => {
++                let key_value = string_key_value(key);
++                self.push_entry(key_value, value);
++            }
++        }
++    }
++
++    /// Kitesurf: push an owned named property for `values` or `entries`.
++    #[inline]
++    fn push_owned_named(&mut self, key: PropertyKey, value: JsValue) {
++        match self.kind {
++            OwnStringKind::Key => self.push_owned_key(key),
++            OwnStringKind::Value => self.out.push(value),
++            OwnStringKind::KeyAndValue => {
++                let key_value = owned_string_key_value(key);
++                self.push_entry(key_value, value);
++            }
++        }
++    }
++
++    /// Kitesurf: push an owned named key without reading its value.
++    #[inline]
++    fn push_owned_key(&mut self, key: PropertyKey) {
++        self.out.push(owned_string_key_value(key));
++    }
++
++    /// Kitesurf: push a `[key, value]` entry array.
++    #[inline]
++    fn push_entry(&mut self, key: JsValue, value: JsValue) {
++        let mut pair = ThinVec::with_capacity(2);
++        pair.push(key);
++        pair.push(value);
++        self.out.push(create_dense_array(pair, self.context).into());
++    }
++}
++
++/// Kitesurf: string-key `JsValue` cloned from a property key.
++#[inline(never)]
++fn string_key_value(key: &PropertyKey) -> JsValue {
++    match key {
++        PropertyKey::String(string) => JsValue::from(string.clone_ref()),
++        PropertyKey::Index(index) => indexed_string_key(index.get()),
++        PropertyKey::Symbol(symbol) => JsValue::from(symbol.clone()),
++    }
++}
++
++/// Kitesurf: string-key `JsValue` taken from an owned property key.
++#[inline(never)]
++fn owned_string_key_value(key: PropertyKey) -> JsValue {
++    match key {
++        PropertyKey::String(string) => JsValue::from(string),
++        PropertyKey::Index(index) => indexed_string_key(index.get()),
++        PropertyKey::Symbol(symbol) => JsValue::from(symbol),
++    }
++}
++
++/// Kitesurf: indexed own enumerable properties for `EnumerableOwnPropertyNames`.
++#[inline(never)]
++fn collect_indexed_own_string_properties(
++    properties: &PropertyMap,
++    collector: &mut OwnStringCollector<'_>,
++) -> Option<()> {
++    match &*properties.indexed_properties {
++        IndexedProperties::DenseI32(elements) => {
++            collect_dense_i32_own_string(elements, collector);
++        }
++        IndexedProperties::DenseF64(elements) => {
++            collect_dense_f64_own_string(elements, collector);
++        }
++        IndexedProperties::DenseElement(elements) => {
++            collect_dense_element_own_string(elements, collector);
++        }
++        IndexedProperties::SparseElement(elements) => {
++            collect_sparse_element_own_string(elements, collector);
++        }
++        IndexedProperties::SparseProperty(elements) => {
++            collect_sparse_property_own_string(elements, collector)?;
++        }
++    }
++    Some(())
++}
++
++/// Kitesurf: dense i32 indexed own enumerable properties.
++#[inline(never)]
++fn collect_dense_i32_own_string(elements: &[i32], collector: &mut OwnStringCollector<'_>) {
++    if collector.is_key_only() {
++        for index in 0..elements.len() as u32 {
++            collector.push_indexed_key(index);
++        }
++        return;
++    }
++    for (index, value) in elements.iter().enumerate() {
++        collector.push_indexed_value(index as u32, JsValue::from(*value));
++    }
++}
++
++/// Kitesurf: dense f64 indexed own enumerable properties.
++#[inline(never)]
++fn collect_dense_f64_own_string(elements: &[f64], collector: &mut OwnStringCollector<'_>) {
++    if collector.is_key_only() {
++        for index in 0..elements.len() as u32 {
++            collector.push_indexed_key(index);
++        }
++        return;
++    }
++    for (index, value) in elements.iter().enumerate() {
++        collector.push_indexed_value(index as u32, JsValue::from(*value));
++    }
++}
++
++/// Kitesurf: dense element indexed own enumerable properties.
++#[inline(never)]
++fn collect_dense_element_own_string(elements: &[JsValue], collector: &mut OwnStringCollector<'_>) {
++    if collector.is_key_only() {
++        for index in 0..elements.len() as u32 {
++            collector.push_indexed_key(index);
++        }
++        return;
++    }
++    for (index, value) in elements.iter().enumerate() {
++        collector.push_indexed_value(index as u32, value.clone());
++    }
++}
++
++/// Kitesurf: sparse element indexed own enumerable properties.
++#[inline(never)]
++fn collect_sparse_element_own_string(
++    elements: &FxHashMap<u32, JsValue>,
++    collector: &mut OwnStringCollector<'_>,
++) {
++    if collector.is_key_only() {
++        let mut indexes: Vec<u32> = elements.keys().copied().collect();
++        indexes.sort_unstable();
++        for index in indexes {
++            collector.push_indexed_key(index);
++        }
++        return;
++    }
++    let mut pairs: Vec<(u32, JsValue)> = elements
++        .iter()
++        .map(|(&index, value)| (index, value.clone()))
++        .collect();
++    pairs.sort_unstable_by_key(|(index, _)| *index);
++    for (index, value) in pairs {
++        collector.push_indexed_value(index, value);
++    }
++}
++
++/// Kitesurf: sparse descriptor indexed own enumerable properties.
++#[inline(never)]
++fn collect_sparse_property_own_string(
++    elements: &FxHashMap<u32, PropertyDescriptor>,
++    collector: &mut OwnStringCollector<'_>,
++) -> Option<()> {
++    if collector.is_key_only() {
++        let mut indexes: Vec<u32> = elements
++            .iter()
++            .filter(|(_, descriptor)| descriptor.enumerable() == Some(true))
++            .map(|(&index, _)| index)
++            .collect();
++        indexes.sort_unstable();
++        for index in indexes {
++            collector.push_indexed_key(index);
++        }
++        return Some(());
++    }
++    let mut pairs: Vec<(u32, JsValue)> = Vec::new();
++    for (&index, descriptor) in elements.iter() {
++        if descriptor.enumerable() != Some(true) {
++            continue;
++        }
++        if descriptor.is_accessor_descriptor() {
++            return None;
++        }
++        pairs.push((index, descriptor.value()?.clone()));
++    }
++    pairs.sort_unstable_by_key(|(index, _)| *index);
++    for (index, value) in pairs {
++        collector.push_indexed_value(index, value);
++    }
++    Some(())
++}
++
++/// Kitesurf: shared-shape own enumerable string properties.
++#[inline(never)]
++fn collect_shared_shape_own_string_properties(
++    properties: &PropertyMap,
++    collector: &mut OwnStringCollector<'_>,
++) -> Option<()> {
++    let shared = properties.shape.as_shared()?;
++    let count = shared.property_count() as usize;
++    if count == 0 {
++        return Some(());
++    }
++    let table = shared.property_table().inner().borrow();
++    let key_only = collector.is_key_only();
++    for (key, slot) in &table.keys[..count] {
++        if matches!(key, PropertyKey::Symbol(_)) {
++            continue;
++        }
++        if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
++            continue;
++        }
++        if key_only {
++            collector.push_named_key(key);
++            continue;
++        }
++        if slot.attributes.is_accessor_descriptor() {
++            return None;
++        }
++        let value = properties.storage.get(slot.index as usize)?.clone();
++        collector.push_named_value(key, value);
++    }
++    Some(())
++}
++
++/// Kitesurf: unique-shape own enumerable string properties.
++#[cold]
++#[inline(never)]
++fn collect_unique_shape_own_string_properties(
++    properties: &PropertyMap,
++    collector: &mut OwnStringCollector<'_>,
++) -> Option<()> {
++    let key_only = collector.is_key_only();
++    let keys = properties.shape.keys();
++    collector.out.reserve(keys.len());
++    for key in keys {
++        if matches!(key, PropertyKey::Symbol(_)) {
++            continue;
++        }
++        let Some(slot) = properties.shape.lookup(&key) else {
++            return None;
++        };
++        if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
++            continue;
++        }
++        if key_only {
++            collector.push_owned_key(key);
++            continue;
++        }
++        if slot.attributes.is_accessor_descriptor() {
++            return None;
++        }
++        let value = properties.storage.get(slot.index as usize)?.clone();
++        collector.push_owned_named(key, value);
++    }
++    Some(())
++}
++
++/// Kitesurf: generic `EnumerableOwnPropertyNames(obj, key)` slow path for `Object.keys`.
++#[cold]
++#[inline(never)]
++fn enumerable_own_string_keys_slow(
++    obj: &JsObject,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let name_list = obj.enumerable_own_property_names(PropertyNameKind::Key, context)?;
++    Ok(Array::create_array_from_list(name_list, context).into())
++}
++
++/// Kitesurf: generic `EnumerableOwnPropertyNames(obj, value)` slow path for `Object.values`.
++#[cold]
++#[inline(never)]
++fn enumerable_own_string_values_slow(
++    obj: &JsObject,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let name_list = obj.enumerable_own_property_names(PropertyNameKind::Value, context)?;
++    Ok(Array::create_array_from_list(name_list, context).into())
++}
++
++/// Kitesurf: generic `EnumerableOwnPropertyNames(obj, key+value)` slow path for `Object.entries`.
++#[cold]
++#[inline(never)]
++fn enumerable_own_string_entries_slow(
++    obj: &JsObject,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let name_list = obj.enumerable_own_property_names(PropertyNameKind::KeyAndValue, context)?;
++    Ok(Array::create_array_from_list(name_list, context).into())
++}
++
++/// Kitesurf: iterator-driven `Object.fromEntries` slow path.
++#[cold]
++#[inline(never)]
++fn add_entries_from_iterable_slow(
++    obj: &JsObject,
++    iterable: &JsValue,
++    adder: &JsFunction,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    map::add_entries_from_iterable(obj, iterable, adder, context)
++}
++
++/// Kitesurf: arity error for `Object.setPrototypeOf`.
++#[cold]
++#[inline(never)]
++fn set_prototype_of_arity_error(len: usize) -> JsError {
++    js_error!(TypeError:
++        "Object.setPrototypeOf: At least 2 arguments required, but only {} passed",
++        len
++    )
++}
++
++/// Kitesurf: proto type error for `Object.setPrototypeOf`.
++#[cold]
++#[inline(never)]
++fn set_prototype_of_proto_error(proto_type: &'static str) -> JsError {
++    js_error!(TypeError:
++        "Object.setPrototypeOf: expected 'proto' to be an Object or null, got `{}`",
++        proto_type
++    )
++}
++
++/// Kitesurf: rejection error for `Object.setPrototypeOf`.
++#[cold]
++#[inline(never)]
++fn set_prototype_of_rejected_error() -> JsError {
++    js_error!(TypeError: "can't set prototype of this object")
++}
++
++/// Kitesurf: generic `Object.assign` copy loop for one source object.
++#[cold]
++#[inline(never)]
++fn assign_source_properties(
++    to: &JsObject,
++    from: &JsObject,
++    context: &mut Context,
++) -> JsResult<()> {
++    // 3.a.ii. Let keys be ? from.[[OwnPropertyKeys]]().
++    let keys = from.__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
++    // 3.a.iii. For each element nextKey of keys, do
++    for key in keys {
++        // 3.a.iii.1. Let desc be ? from.[[GetOwnProperty]](nextKey).
++        if let Some(desc) =
++            from.__get_own_property__(&key, &mut InternalMethodPropertyContext::new(context))?
++        {
++            // 3.a.iii.2. If desc is not undefined and desc.[[Enumerable]] is true, then
++            if desc.expect_enumerable() {
++                // 3.a.iii.2.a. Let propValue be ? Get(from, nextKey).
++                let property = from.get(key.clone(), context)?;
++                // 3.a.iii.2.b. Perform ? Set(to, nextKey, propValue, true).
++                to.set(key, property, true, context)?;
++            }
++        }
++    }
++    Ok(())
++}
++
++/// Kitesurf: prototype-chain check for `Object.assign` when `to` has no own property.
++#[cold]
++#[inline(never)]
++fn assign_writes_own_data_via_prototype(to: &JsObject, key: &PropertyKey) -> bool {
++    let mut prototype = to.prototype();
++    for _ in 0..OrdinaryObject::PROTOTYPE_CHAIN_LIMIT {
++        let Some(object) = prototype else {
++            return true;
++        };
++        if !object.is_ordinary() {
++            return false;
++        }
++        if let Some(slot) = object.borrow().properties().shape.lookup(key) {
++            return OrdinaryObject::is_writable_data(slot);
++        }
++        prototype = object.prototype();
++    }
++    false
++}
++
++/// Kitesurf: whether `Object.assign` can write into `to` via the data fast path.
++#[inline(never)]
++fn assign_target_ready(to: &JsObject) -> bool {
++    if !to.is_ordinary() {
++        return false;
++    }
++    let target = to.borrow();
++    target.extensible() && target.properties().index_property_keys().next().is_none()
++}
++
++/// Kitesurf: whether `[[Set]]` on a target without an own `key` writes an own data property,
++/// walking the prototype chain from `prototype` without running JavaScript.
++#[inline(never)]
++fn assign_proto_chain_allows(prototype: &Option<JsObject>, key: &PropertyKey) -> bool {
++    let Some(first) = prototype else {
++        return true;
++    };
++    if !first.is_ordinary() {
++        return false;
++    }
++    {
++        let borrowed = first.borrow();
++        if let Some(slot) = borrowed.properties().shape.lookup(key) {
++            return OrdinaryObject::is_writable_data(slot);
++        }
++    }
++    let mut prototype = first.prototype();
++    for _ in 1..OrdinaryObject::PROTOTYPE_CHAIN_LIMIT {
++        let Some(object) = prototype else {
++            return true;
++        };
++        if !object.is_ordinary() {
++            return false;
++        }
++        {
++            let borrowed = object.borrow();
++            if let Some(slot) = borrowed.properties().shape.lookup(key) {
++                return OrdinaryObject::is_writable_data(slot);
++            }
++        }
++        prototype = object.prototype();
++    }
++    false
++}
++
++/// Kitesurf: allocation-free `Object.assign` copy for an ordinary target and a shared-shape
++/// data-only source. Returns `false` when the generic loop must run; any writes it made before
++/// returning are plain data writes with no observable JavaScript, so the generic loop's replay
++/// is equivalent.
++#[inline(never)]
++fn assign_shared_data_properties(to: &JsObject, from: &JsObject) -> bool {
++    if JsObject::equals(to, from) || !has_ordinary_get_own_property(from) {
++        return false;
++    }
++    let source = from.borrow();
++    let source_properties = source.properties();
++    if !source_properties.indexed_properties.is_empty() {
++        return false;
++    }
++    let Some(shared) = source_properties.shape.as_shared() else {
++        return false;
++    };
++    let count = shared.property_count() as usize;
++    let prototype_head = to.prototype();
++    let mut target = to.borrow_mut();
++    let target_properties = target.properties_mut();
++    let target_empty = target_properties
++        .shape
++        .as_shared()
++        .is_some_and(|shared| shared.property_count() == 0);
++    let table = shared.property_table().inner();
++    let mut has_symbol = false;
++    for symbols in [false, true] {
++        if symbols && !has_symbol {
++            break;
++        }
++        for index in 0..count {
++            let (key, value) = {
++                let table = table.borrow();
++                let Some((key, slot)) = table.keys.get(index) else {
++                    break;
++                };
++                let is_symbol = matches!(key, PropertyKey::Symbol(_));
++                if is_symbol {
++                    has_symbol = true;
++                }
++                if is_symbol != symbols {
++                    continue;
++                }
++                if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
++                    continue;
++                }
++                if slot.attributes.is_accessor_descriptor() {
++                    return false;
++                }
++                if !matches!(key, PropertyKey::String(_) | PropertyKey::Symbol(_)) {
++                    return false;
++                }
++                let Some(value) = source_properties.storage.get(slot.index as usize) else {
++                    return false;
++                };
++                (key.clone(), value.clone())
++            };
++            if !target_empty
++                && let Some(target_slot) = target_properties.shape.lookup(&key)
++            {
++                if !OrdinaryObject::is_writable_data(target_slot) {
++                    return false;
++                }
++                target_properties.storage[target_slot.index as usize] = value;
++            } else {
++                if !assign_proto_chain_allows(&prototype_head, &key) {
++                    return false;
++                }
++                if !target_properties.insert_new_data(&key, &value) {
++                    return false;
++                }
++            }
++        }
++    }
++    true
++}
++
++/// Kitesurf: validate that every snapshotted key writes an own data property on `to`.
++#[inline(never)]
++fn assign_data_properties_writable(to: &JsObject, properties: &[(PropertyKey, JsValue)]) -> bool {
++    properties
++        .iter()
++        .all(|(key, _)| OrdinaryObject::assign_writes_own_data(to, key))
++}
++
++/// Kitesurf: apply validated data properties to `to`.
++#[inline(never)]
++fn assign_apply_data_properties(to: &JsObject, properties: Vec<(PropertyKey, JsValue)>) {
++    let mut target = to.borrow_mut();
++    let target = target.properties_mut();
++    for (key, value) in properties {
++        let existing = target.shape.lookup(&key);
++        match existing {
++            // An own writable data property keeps its attributes and takes the new value.
++            Some(slot) => target.storage[slot.index as usize] = value,
++            None => {
++                target.insert_new_data(&key, &value);
++            }
++        }
++    }
++}
++
++/// Kitesurf: own data field of a property descriptor object.
++/// Outer `None` means the generic path must run; inner `None` means the key is absent.
++#[inline]
++fn lookup_descriptor_data_field(
++    properties: &PropertyMap,
++    key: &PropertyKey,
++) -> Option<Option<JsValue>> {
++    let Some(slot) = properties.shape.lookup(key) else {
++        return Some(None);
++    };
++    if slot.attributes.is_accessor_descriptor() {
++        return None;
++    }
++    let Some(value) = properties.storage.get(slot.index as usize) else {
++        return None;
++    };
++    Some(Some(value.clone()))
++}
++
++/// Kitesurf: direct `ToPropertyDescriptor` for an ordinary descriptor object whose fields are own
++/// data properties and whose prototype chain has none of the descriptor keys. Returns `None` when
++/// a getter, exotic object or invalid descriptor must take the generic path and its exact errors.
++#[inline(never)]
++fn fast_ordinary_property_descriptor(
++    obj: &JsObject,
++    _context: &Context,
++) -> Option<PropertyDescriptor> {
++    if !obj.is_ordinary() || !has_ordinary_get_own_property(obj) {
++        return None;
++    }
++
++    let object = obj.borrow();
++    let properties = object.properties();
++    let enumerable = lookup_descriptor_data_field(
++        properties,
++        &PropertyKey::String(js_string!("enumerable")),
++    )?
++    .map(|value| value.to_boolean());
++    let configurable = lookup_descriptor_data_field(
++        properties,
++        &PropertyKey::String(js_string!("configurable")),
++    )?
++    .map(|value| value.to_boolean());
++    let value =
++        lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("value")))?;
++    let writable = lookup_descriptor_data_field(
++        properties,
++        &PropertyKey::String(js_string!("writable")),
++    )?
++    .map(|value| value.to_boolean());
++    let get = lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("get")))?;
++    let set = lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("set")))?;
++    let prototype = object.prototype();
++    drop(object);
++
++    let mut prototype = prototype;
++    for _ in 0..OrdinaryObject::PROTOTYPE_CHAIN_LIMIT {
++        let Some(proto) = prototype else {
++            break;
++        };
++        if !proto.is_ordinary() || !has_ordinary_get_own_property(&proto) {
++            return None;
++        }
++        {
++            let borrowed = proto.borrow();
++            let shape = &borrowed.properties().shape;
++            if (enumerable.is_none()
++                && shape
++                    .lookup(&PropertyKey::String(js_string!("enumerable")))
++                    .is_some())
++                || (configurable.is_none()
++                    && shape
++                        .lookup(&PropertyKey::String(js_string!("configurable")))
++                        .is_some())
++                || (value.is_none()
++                    && shape
++                        .lookup(&PropertyKey::String(js_string!("value")))
++                        .is_some())
++                || (writable.is_none()
++                    && shape
++                        .lookup(&PropertyKey::String(js_string!("writable")))
++                        .is_some())
++                || (get.is_none()
++                    && shape
++                        .lookup(&PropertyKey::String(js_string!("get")))
++                        .is_some())
++                || (set.is_none()
++                    && shape
++                        .lookup(&PropertyKey::String(js_string!("set")))
++                        .is_some())
++            {
++                return None;
++            }
++        }
++        prototype = proto.prototype();
++    }
++    if prototype.is_some() {
++        return None;
++    }
++
++    if let Some(ref getter) = get
++        && !getter.is_undefined()
++        && !getter.is_callable()
++    {
++        return None;
++    }
++    if let Some(ref setter) = set
++        && !setter.is_undefined()
++        && !setter.is_callable()
++    {
++        return None;
++    }
++    let has_data = value.is_some() || writable.is_some();
++    let has_accessor = get.is_some() || set.is_some();
++    if has_data && has_accessor {
++        return None;
++    }
++
++    Some(
++        PropertyDescriptor::builder()
++            .maybe_enumerable(enumerable)
++            .maybe_configurable(configurable)
++            .maybe_value(value)
++            .maybe_writable(writable)
++            .maybe_get(get)
++            .maybe_set(set)
++            .build(),
++    )
++}
++
++type ObjectGroupByGroups = IndexMap<PropertyKey, Vec<JsValue>, BuildHasherDefault<FxHasher>>;
++
++enum ObjectGroupByOutcome {
++    Groups,
++    Closed(JsResult<JsValue>),
++}
++
++/// Kitesurf: acquire the sync iterator for `Object.groupBy`.
++#[inline(never)]
++fn get_object_group_by_iterator(
++    items: &JsValue,
++    context: &mut Context,
++) -> JsResult<IteratorRecord> {
++    items.get_iterator(IteratorHint::Sync, context)
++}
++
++/// Kitesurf: step the `Object.groupBy` iterator.
++#[inline(never)]
++fn step_object_group_by_iterator(
++    iterator: &mut IteratorRecord,
++    context: &mut Context,
++) -> JsResult<Option<JsValue>> {
++    iterator.step_value(context)
++}
++
++/// Kitesurf: invoke the `Object.groupBy` callback, coerce its key, and close on abrupt.
++#[inline(never)]
++fn object_group_by_callback_key(
++    callback: &JsObject,
++    value: &JsValue,
++    k: u64,
++    iterator: &IteratorRecord,
++    context: &mut Context,
++) -> Result<PropertyKey, JsResult<JsValue>> {
++    let key = match callback.call(&JsValue::undefined(), &[value.clone(), k.into()], context) {
++        Ok(key) => key,
++        Err(err) => return Err(close_object_group_by_iterator(iterator, err, context)),
++    };
++    match key.to_property_key(context) {
++        Ok(key) => Ok(key),
++        Err(err) => Err(close_object_group_by_iterator(iterator, err, context)),
++    }
++}
++
++/// Kitesurf: add a value to its keyed group in `Object.groupBy`.
++#[inline(never)]
++fn insert_object_group_by_value(
++    groups: &mut ObjectGroupByGroups,
++    key: PropertyKey,
++    value: JsValue,
++) {
++    groups.entry(key).or_default().push(value);
++}
++
++/// Kitesurf: `k` overflow error path for `Object.groupBy`.
++#[cold]
++#[inline(never)]
++fn object_group_by_max_k_error(
++    iterator: &IteratorRecord,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let error = js_error!(TypeError: "exceeded maximum safe integer");
++    close_object_group_by_iterator(iterator, error, context)
++}
++
++/// Kitesurf: `GroupBy` iterator loop for `Object.groupBy`.
++#[inline(never)]
++fn collect_object_group_by(
++    iterator: &mut IteratorRecord,
++    groups: &mut ObjectGroupByGroups,
++    callback: &JsObject,
++    context: &mut Context,
++) -> JsResult<ObjectGroupByOutcome> {
++    // 5. Let k be 0.
++    let mut k = 0u64;
++
++    // 6. Repeat,
++    loop {
++        // a. If k ≥ 2^53 - 1, then
++        if k >= Number::MAX_SAFE_INTEGER as u64 {
++            // i. Let error be ThrowCompletion(a newly created TypeError object).
++            // ii. Return ? IteratorClose(iteratorRecord, error).
++            return Ok(ObjectGroupByOutcome::Closed(
++                object_group_by_max_k_error(iterator, context),
++            ));
++        }
++
++        // b. Let next be ? IteratorStepValue(iteratorRecord).
++        let Some(next) = step_object_group_by_iterator(iterator, context)? else {
++            // c. If next is false, then
++            // i. Return groups.
++            break;
++        };
++
++        // d. Let value be next.
++        let value = next;
++
++        // e. Let key be Completion(Call(callbackfn, undefined, « value, 𝔽(k) »)).
++        // f. IfAbruptCloseIterator(key, iteratorRecord).
++        // g. If keyCoercion is property, then
++        //     i. Set key to Completion(ToPropertyKey(key)).
++        //     ii. IfAbruptCloseIterator(key, iteratorRecord).
++        let key = match object_group_by_callback_key(callback, &value, k, iterator, context) {
++            Ok(key) => key,
++            Err(closed) => return Ok(ObjectGroupByOutcome::Closed(closed)),
++        };
++
++        // i. Perform AddValueToKeyedGroup(groups, key, value).
++        insert_object_group_by_value(groups, key, value);
++
++        // j. Set k to k + 1.
++        k += 1;
++    }
++
++    Ok(ObjectGroupByOutcome::Groups)
++}
++
++/// Kitesurf: abrupt `IteratorClose` path for `Object.groupBy`.
++#[cold]
++#[inline(never)]
++fn close_object_group_by_iterator(
++    iterator: &IteratorRecord,
++    error: JsError,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    iterator.close(Err(error), context)
++}
++
++/// Kitesurf: error path for `CreateDataPropertyOrThrow` on the fresh `Object.groupBy` result.
++#[cold]
++#[inline(never)]
++fn object_group_by_property_error(err: Option<JsError>) -> JsResult<JsValue> {
++    let error = match err {
++        Some(err) => PanicError::new("cannot fail for a newly created object").with_source(err),
++        None => PanicError::new("cannot fail for a newly created object"),
++    };
++    Err(error.into())
++}
++
++/// Kitesurf: build the `Object.groupBy` result object from collected groups.
++#[inline(never)]
++fn build_object_group_by(
++    groups: ObjectGroupByGroups,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    // 2. Let obj be OrdinaryObjectCreate(null).
++    let obj = JsObject::with_null_proto();
++
++    // 3. For each Record { [[Key]], [[Elements]] } g of groups, do
++    for (key, elements) in groups {
++        // a. Let elements be CreateArrayFromList(g.[[Elements]]).
++        let elements = Array::create_array_from_list(elements, context);
++
++        // b. Perform ! CreateDataPropertyOrThrow(obj, g.[[Key]], elements).
++        match obj.create_data_property(key, elements, context) {
++            Ok(true) => {}
++            Ok(false) => return object_group_by_property_error(None),
++            Err(err) => return object_group_by_property_error(Some(err)),
++        }
++    }
++
++    // 4. Return obj.
++    Ok(obj.into())
++}
++
+ impl OrdinaryObject {
+     /// `get Object.prototype.__proto__`
+     ///
+@@ -665,30 +1610,17 @@ impl OrdinaryObject {
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+         if args.len() < 2 {
+-            return Err(js_error!(TypeError:
+-                "Object.setPrototypeOf: At least 2 arguments required, but only {} passed",
+-                args.len()
+-            ));
++            return Err(set_prototype_of_arity_error(args.len()));
+         }
+
+         // 1. Set O to ? RequireObjectCoercible(O).
+-        let o = args
+-            .first()
+-            .cloned()
+-            .unwrap_or_default()
+-            .require_object_coercible()?
+-            .clone();
++        let o = args.get_or_undefined(0).require_object_coercible()?.clone();
+
+         let proto = match args.get_or_undefined(1).variant() {
+             JsVariant::Object(obj) => Some(obj.clone()),
+             JsVariant::Null => None,
+             // 2. If Type(proto) is neither Object nor Null, throw a TypeError exception.
+-            val => {
+-                return Err(js_error!(TypeError:
+-                    "Object.setPrototypeOf: expected 'proto' to be an Object or null, got `{}`",
+-                    val.type_of()
+-                ));
+-            }
++            val => return Err(set_prototype_of_proto_error(val.type_of())),
+         };
+
+         let Some(obj) = o.as_object() else {
+@@ -701,7 +1633,7 @@ impl OrdinaryObject {
+             obj.__set_prototype_of__(proto, &mut InternalMethodPropertyContext::new(context))?;
+
+         if !status {
+-            return Err(js_error!(TypeError: "can't set prototype of this object"));
++            return Err(set_prototype_of_rejected_error());
+         }
+
+         // 6. Return O.
+@@ -751,14 +1683,17 @@ impl OrdinaryObject {
+                 .get(1)
+                 .unwrap_or(&JsValue::undefined())
+                 .to_property_key(context)?;
+-            let desc = args
+-                .get(2)
+-                .unwrap_or(&JsValue::undefined())
+-                .to_property_descriptor(context)?;
++            let desc_arg = args.get_or_undefined(2);
++            let desc = match desc_arg
++                .with_object(|obj| fast_ordinary_property_descriptor(obj, context))
++            {
++                Some(Some(desc)) => desc,
++                _ => desc_arg.to_property_descriptor(context)?,
++            };
+
+             object.define_property_or_throw(key, desc, context)?;
+
+-            Ok(object.clone().into())
++            Ok(object.into())
+         } else {
+             Err(js_error!(TypeError: "Object.defineProperty: expected 'this' to be an Object"))
+         }
+@@ -909,6 +1844,14 @@ impl OrdinaryObject {
+         // 1. Let P be ? ToPropertyKey(V).
+         let key = args.get_or_undefined(0).to_property_key(context)?;
+
++        // Fast path avoids cloning an ordinary object's `Gc` handle.
++        if let Some(found) = this
++            .with_object(|object| Self::fast_own_property_exists(object, &key))
++            .flatten()
++        {
++            return Ok(found.into());
++        }
++
+         // 2. Let O be ? ToObject(this value).
+         let object = this.to_object(context)?;
+
+@@ -916,6 +1859,17 @@ impl OrdinaryObject {
+         Ok(object.has_own_property(key, context)?.into())
+     }
+
++    /// Whether `object` has own property `key` when its property map is authoritative.
++    /// `None` when the generic `[[GetOwnProperty]]` path must run.
++    fn fast_own_property_exists(object: &JsObject, key: &PropertyKey) -> Option<bool> {
++        if !matches!(key, PropertyKey::String(_) | PropertyKey::Index(_))
++            || !has_ordinary_get_own_property(object)
++        {
++            return None;
++        }
++        Some(object.borrow().properties().contains_key(key))
++    }
++
+     /// `Object.prototype.propertyIsEnumerable( property )`
+     ///
+     /// This method returns a Boolean indicating whether the specified property is
+@@ -950,6 +1904,140 @@ impl OrdinaryObject {
+             .pipe(Ok)
+     }
+
++    /// Prototype links `Object.assign` walks before it gives up on its fast path.
++    const PROTOTYPE_CHAIN_LIMIT: usize = 64;
++
++    /// The own enumerable properties of `obj`, or `None` when the generic algorithm must run.
++    /// The values come from data slots, so collecting them cannot run a getter.
++    #[inline(never)]
++    fn fast_enumerable_own_data_properties(obj: &JsObject) -> Option<Vec<(PropertyKey, JsValue)>> {
++        if !has_ordinary_get_own_property(obj) {
++            return None;
++        }
++
++        let object = obj.borrow();
++        let properties = object.properties();
++        if !properties.indexed_properties.is_empty() {
++            return None;
++        }
++
++        let mut result = Vec::new();
++        if let Some(shared) = properties.shape.as_shared() {
++            let count = shared.property_count() as usize;
++            if count == 0 {
++                return Some(result);
++            }
++            let table = shared.property_table().inner().borrow();
++            let entries = &table.keys[..count];
++            let mut has_symbol = false;
++            for (key, slot) in entries {
++                if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
++                    continue;
++                }
++                if slot.attributes.is_accessor_descriptor() {
++                    return None;
++                }
++                if matches!(key, PropertyKey::Symbol(_)) {
++                    has_symbol = true;
++                    continue;
++                }
++                let value = properties.storage.get(slot.index as usize)?.clone();
++                result.push((key.clone(), value));
++            }
++            if has_symbol {
++                collect_shared_symbol_data_properties(properties, entries, &mut result)?;
++            }
++        } else {
++            collect_unique_shape_own_data_properties(properties, &mut result)?;
++        }
++        Some(result)
++    }
++
++    /// The own enumerable string properties of `obj` for `Object.keys`, `values` and `entries`.
++    /// `None` when the generic algorithm must run: an exotic `[[GetOwnProperty]]`, or an
++    /// accessor that could run a getter and delete later keys.
++    #[inline(never)]
++    fn fast_own_enumerable_strings(
++        obj: &JsObject,
++        kind: OwnStringKind,
++        context: &Context,
++    ) -> Option<ThinVec<JsValue>> {
++        if !has_ordinary_get_own_property(obj) {
++            return None;
++        }
++
++        let object = obj.borrow();
++        let properties = object.properties();
++        let indexed_len = match &*properties.indexed_properties {
++            IndexedProperties::DenseI32(elements) => elements.len(),
++            IndexedProperties::DenseF64(elements) => elements.len(),
++            IndexedProperties::DenseElement(elements) => elements.len(),
++            IndexedProperties::SparseElement(elements) => elements.len(),
++            IndexedProperties::SparseProperty(elements) => elements.len(),
++        };
++        let named_len = properties
++            .shape
++            .as_shared()
++            .map_or(0, |shared| shared.property_count() as usize);
++        let mut collector = OwnStringCollector {
++            kind,
++            out: ThinVec::with_capacity(indexed_len + named_len),
++            context,
++        };
++
++        if !properties.indexed_properties.is_empty() {
++            collect_indexed_own_string_properties(properties, &mut collector)?;
++        }
++
++        if properties.shape.is_shared() {
++            collect_shared_shape_own_string_properties(properties, &mut collector)?;
++        } else {
++            collect_unique_shape_own_string_properties(properties, &mut collector)?;
++        }
++
++        Some(collector.out)
++    }
++
++    /// Copies the own enumerable properties of `from` onto `to` when that equals `[[Set]]`.
++    /// Returns `false` when the generic loop must run. Every write is validated before any of them
++    /// is applied, because a single `[[Set]]` can run JavaScript that changes `from`: a snapshot is
++    /// only equivalent to the generic loop when the whole copy is side effect free.
++    fn assign_data_properties(to: &JsObject, from: &JsObject) -> bool {
++        if !assign_target_ready(to) {
++            return false;
++        }
++        if assign_shared_data_properties(to, from) {
++            return true;
++        }
++
++        let Some(properties) = Self::fast_enumerable_own_data_properties(from) else {
++            return false;
++        };
++        if !assign_data_properties_writable(to, &properties) {
++            return false;
++        }
++
++        assign_apply_data_properties(to, properties);
++        true
++    }
++
++    /// Whether `[[Set]]` on `to` for `key` writes an own data property without running JavaScript.
++    fn assign_writes_own_data(to: &JsObject, key: &PropertyKey) -> bool {
++        if let Some(slot) = to.borrow().properties().shape.lookup(key) {
++            return Self::is_writable_data(slot);
++        }
++
++        // Without an own property, `[[Set]]` only creates one when nothing further up the chain
++        // shadows the key with a setter or a non-writable data property.
++        assign_writes_own_data_via_prototype(to, key)
++    }
++
++    /// Whether the slot holds a writable data property, which `[[Set]]` can write or shadow.
++    fn is_writable_data(slot: Slot) -> bool {
++        !slot.attributes.is_accessor_descriptor()
++            && slot.attributes.contains(SlotAttributes::WRITABLE)
++    }
++
+     /// `Object.assign( target, ...sources )`
+     ///
+     /// This method copies all enumerable own properties from one or more
+@@ -978,25 +2066,10 @@ impl OrdinaryObject {
+                 let from = source
+                     .to_object(context)
+                     .js_expect("this ToObject call must not fail")?;
+-                // 3.a.ii. Let keys be ? from.[[OwnPropertyKeys]]().
+-                let keys =
+-                    from.__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
+-                // 3.a.iii. For each element nextKey of keys, do
+-                for key in keys {
+-                    // 3.a.iii.1. Let desc be ? from.[[GetOwnProperty]](nextKey).
+-
+-                    if let Some(desc) = from.__get_own_property__(
+-                        &key,
+-                        &mut InternalMethodPropertyContext::new(context),
+-                    )? {
+-                        // 3.a.iii.2. If desc is not undefined and desc.[[Enumerable]] is true, then
+-                        if desc.expect_enumerable() {
+-                            // 3.a.iii.2.a. Let propValue be ? Get(from, nextKey).
+-                            let property = from.get(key.clone(), context)?;
+-                            // 3.a.iii.2.b. Perform ? Set(to, nextKey, propValue, true).
+-                            to.set(key, property, true, context)?;
+-                        }
+-                    }
++
++                // Fast path for the common `Object.assign({}, plainObject)` shape.
++                if !Self::assign_data_properties(&to, &from) {
++                    assign_source_properties(&to, &from, context)?;
+                 }
+             }
+         }
+@@ -1018,19 +2091,19 @@ impl OrdinaryObject {
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/keys
+     pub fn keys(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+         // 1. Let obj be ? ToObject(target).
+-        let obj = args
+-            .first()
+-            .cloned()
+-            .unwrap_or_default()
+-            .to_object(context)?;
++        let obj = args.get_or_undefined(0).to_object(context)?;
+
+         // 2. Let nameList be ? EnumerableOwnPropertyNames(obj, key).
+-        let name_list = obj.enumerable_own_property_names(PropertyNameKind::Key, context)?;
+-
+         // 3. Return CreateArrayFromList(nameList).
+-        let result = Array::create_array_from_list(name_list, context);
++        let result = if let Some(keys) =
++            Self::fast_own_enumerable_strings(&obj, OwnStringKind::Key, context)
++        {
++            create_dense_array(keys, context).into()
++        } else {
++            enumerable_own_string_keys_slow(&obj, context)?
++        };
+
+-        Ok(result.into())
++        Ok(result)
+     }
+
+     /// `Object.values( target )`
+@@ -1043,19 +2116,19 @@ impl OrdinaryObject {
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/values
+     pub fn values(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+         // 1. Let obj be ? ToObject(target).
+-        let obj = args
+-            .first()
+-            .cloned()
+-            .unwrap_or_default()
+-            .to_object(context)?;
++        let obj = args.get_or_undefined(0).to_object(context)?;
+
+         // 2. Let nameList be ? EnumerableOwnPropertyNames(obj, value).
+-        let name_list = obj.enumerable_own_property_names(PropertyNameKind::Value, context)?;
+-
+         // 3. Return CreateArrayFromList(nameList).
+-        let result = Array::create_array_from_list(name_list, context);
++        let result = if let Some(values) =
++            Self::fast_own_enumerable_strings(&obj, OwnStringKind::Value, context)
++        {
++            create_dense_array(values, context).into()
++        } else {
++            enumerable_own_string_values_slow(&obj, context)?
++        };
+
+-        Ok(result.into())
++        Ok(result)
+     }
+
+     /// `Object.entries( target )`
+@@ -1072,20 +2145,19 @@ impl OrdinaryObject {
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/entries
+     pub fn entries(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+         // 1. Let obj be ? ToObject(target).
+-        let obj = args
+-            .first()
+-            .cloned()
+-            .unwrap_or_default()
+-            .to_object(context)?;
++        let obj = args.get_or_undefined(0).to_object(context)?;
+
+         // 2. Let nameList be ? EnumerableOwnPropertyNames(obj, key+value).
+-        let name_list =
+-            obj.enumerable_own_property_names(PropertyNameKind::KeyAndValue, context)?;
+-
+         // 3. Return CreateArrayFromList(nameList).
+-        let result = Array::create_array_from_list(name_list, context);
++        let result = if let Some(entries) =
++            Self::fast_own_enumerable_strings(&obj, OwnStringKind::KeyAndValue, context)
++        {
++            create_dense_array(entries, context).into()
++        } else {
++            enumerable_own_string_entries_slow(&obj, context)?
++        };
+
+-        Ok(result.into())
++        Ok(result)
+     }
+
+     /// `Object.seal( target )`
+@@ -1275,12 +2347,32 @@ impl OrdinaryObject {
+     /// [spec]: https://tc39.es/ecma262/#sec-object.hasown
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/hasOwn
+     pub fn has_own(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++        let target = args.get_or_undefined(0);
++
+         // 1. Let obj be ? ToObject(O).
+-        let obj = args.get_or_undefined(0).to_object(context)?;
++        // `ToObject` on an object cannot throw, so the key converts first for the fast path.
++        if !target.is_object() {
++            let obj = target.to_object(context)?;
++
++            // 2. Let key be ? ToPropertyKey(P).
++            let key = args.get_or_undefined(1).to_property_key(context)?;
++
++            // 3. Return ? HasOwnProperty(obj, key).
++            return Ok(obj.has_own_property(key, context)?.into());
++        }
+
+         // 2. Let key be ? ToPropertyKey(P).
+         let key = args.get_or_undefined(1).to_property_key(context)?;
+
++        if let Some(found) = target
++            .with_object(|object| Self::fast_own_property_exists(object, &key))
++            .flatten()
++        {
++            return Ok(found.into());
++        }
++
++        let obj = target.to_object(context)?;
++
+         // 3. Return ? HasOwnProperty(obj, key).
+         Ok(obj.has_own_property(key, context)?.into())
+     }
+@@ -1327,7 +2419,7 @@ impl OrdinaryObject {
+         let adder = closure.length(2).name("").build();
+
+         // 6. Return ? AddEntriesFromIterable(obj, iterable, adder).
+-        map::add_entries_from_iterable(&obj, iterable, &adder, context)
++        add_entries_from_iterable_slow(&obj, iterable, &adder, context)
+     }
+
+     /// [`Object.groupBy ( items, callbackfn )`][spec]
+@@ -1338,13 +2430,6 @@ impl OrdinaryObject {
+         args: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+-        use std::hash::BuildHasherDefault;
+-
+-        use indexmap::IndexMap;
+-        use rustc_hash::FxHasher;
+-
+-        use crate::builtins::{Number, iterable::if_abrupt_close_iterator};
+-
+         let items = args.get_or_undefined(0);
+         let callback = args.get_or_undefined(1);
+         // 1. Let groups be ? GroupBy(items, callbackfn, property).
+@@ -1362,71 +2447,17 @@ impl OrdinaryObject {
+             .ok_or_else(|| js_error!(TypeError: "callback must be a callable object"))?;
+
+         // 3. Let groups be a new empty List.
+-        let mut groups: IndexMap<PropertyKey, Vec<JsValue>, BuildHasherDefault<FxHasher>> =
+-            IndexMap::default();
++        let mut groups: ObjectGroupByGroups = IndexMap::default();
+
+         // 4. Let iteratorRecord be ? GetIterator(items, sync).
+-        let mut iterator = items.get_iterator(IteratorHint::Sync, context)?;
+-
+-        // 5. Let k be 0.
+-        let mut k = 0u64;
+-
+-        // 6. Repeat,
+-        loop {
+-            // a. If k ≥ 2^53 - 1, then
+-            if k >= Number::MAX_SAFE_INTEGER as u64 {
+-                // i. Let error be ThrowCompletion(a newly created TypeError object).
+-                let error = js_error!(TypeError: "exceeded maximum safe integer");
+-
+-                // ii. Return ? IteratorClose(iteratorRecord, error).
+-                return iterator.close(Err(error), context);
+-            }
+-
+-            // b. Let next be ? IteratorStepValue(iteratorRecord).
+-            let Some(next) = iterator.step_value(context)? else {
+-                // c. If next is false, then
+-                // i. Return groups.
+-                break;
+-            };
+-
+-            // d. Let value be next.
+-            let value = next;
+-
+-            // e. Let key be Completion(Call(callbackfn, undefined, « value, 𝔽(k) »)).
+-            let key = callback.call(&JsValue::undefined(), &[value.clone(), k.into()], context);
+-
+-            // f. IfAbruptCloseIterator(key, iteratorRecord).
+-            let key = if_abrupt_close_iterator!(key, iterator, context);
+-
+-            // g. If keyCoercion is property, then
+-            //     i. Set key to Completion(ToPropertyKey(key)).
+-            let key = key.to_property_key(context);
++        let mut iterator = get_object_group_by_iterator(items, context)?;
+
+-            //     ii. IfAbruptCloseIterator(key, iteratorRecord).
+-            let key = if_abrupt_close_iterator!(key, iterator, context);
+-
+-            // i. Perform AddValueToKeyedGroup(groups, key, value).
+-            groups.entry(key).or_default().push(value);
+-
+-            // j. Set k to k + 1.
+-            k += 1;
+-        }
+-
+-        // 2. Let obj be OrdinaryObjectCreate(null).
+-        let obj = JsObject::with_null_proto();
+-
+-        // 3. For each Record { [[Key]], [[Elements]] } g of groups, do
+-        for (key, elements) in groups {
+-            // a. Let elements be CreateArrayFromList(g.[[Elements]]).
+-            let elements = Array::create_array_from_list(elements, context);
+-
+-            // b. Perform ! CreateDataPropertyOrThrow(obj, g.[[Key]], elements).
+-            obj.create_data_property_or_throw(key, elements, context)
+-                .js_expect("cannot fail for a newly created object")?;
++        match collect_object_group_by(&mut iterator, &mut groups, &callback, context)? {
++            ObjectGroupByOutcome::Groups => {}
++            ObjectGroupByOutcome::Closed(result) => return result,
+         }
+
+-        // 4. Return obj.
+-        Ok(obj.into())
++        build_object_group_by(groups, context)
+     }
+ }
+
+@@ -1445,6 +2476,17 @@ fn object_define_properties(
+     // 2. Let props be ? ToObject(Properties).
+     let props = &props.to_object(context)?;
+
++    let descriptors = collect_define_property_descriptors(props, context)?;
++    apply_define_property_descriptors(object, descriptors, context)
++}
++
++/// Kitesurf: descriptor collection loop for `ObjectDefineProperties`.
++#[cold]
++#[inline(never)]
++fn collect_define_property_descriptors(
++    props: &JsObject,
++    context: &mut Context,
++) -> JsResult<Vec<(PropertyKey, PropertyDescriptor)>> {
+     // 3. Let keys be ? props.[[OwnPropertyKeys]]().
+     let keys = props.__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
+
+@@ -1453,24 +2495,46 @@ fn object_define_properties(
+
+     // 5. For each element nextKey of keys, do
+     for next_key in keys {
+-        // a. Let propDesc be ? props.[[GetOwnProperty]](nextKey).
+-        // b. If propDesc is not undefined and propDesc.[[Enumerable]] is true, then
+-
+-        if let Some(prop_desc) = props
+-            .__get_own_property__(&next_key, &mut InternalMethodPropertyContext::new(context))?
+-            && prop_desc.expect_enumerable()
+-        {
+-            // i. Let descObj be ? Get(props, nextKey).
+-            let desc_obj = props.get(next_key.clone(), context)?;
++        collect_define_property_descriptor(props, next_key, &mut descriptors, context)?;
++    }
+
+-            // ii. Let desc be ? ToPropertyDescriptor(descObj).
+-            let desc = desc_obj.to_property_descriptor(context)?;
++    Ok(descriptors)
++}
+
+-            // iii. Append the pair (a two element List) consisting of nextKey and desc to the end of descriptors.
+-            descriptors.push((next_key, desc));
+-        }
++/// Kitesurf: convert one enumerable own descriptor for `ObjectDefineProperties`.
++#[inline(never)]
++fn collect_define_property_descriptor(
++    props: &JsObject,
++    next_key: PropertyKey,
++    descriptors: &mut Vec<(PropertyKey, PropertyDescriptor)>,
++    context: &mut Context,
++) -> JsResult<()> {
++    // a. Let propDesc be ? props.[[GetOwnProperty]](nextKey).
++    // b. If propDesc is not undefined and propDesc.[[Enumerable]] is true, then
++    if let Some(prop_desc) = props
++        .__get_own_property__(&next_key, &mut InternalMethodPropertyContext::new(context))?
++        && prop_desc.expect_enumerable()
++    {
++        // i. Let descObj be ? Get(props, nextKey).
++        let desc_obj = props.get(next_key.clone(), context)?;
++
++        // ii. Let desc be ? ToPropertyDescriptor(descObj).
++        let desc = desc_obj.to_property_descriptor(context)?;
++
++        // iii. Append the pair (a two element List) consisting of nextKey and desc to the end of descriptors.
++        descriptors.push((next_key, desc));
+     }
++    Ok(())
++}
+
++/// Kitesurf: descriptor application loop for `ObjectDefineProperties`.
++#[cold]
++#[inline(never)]
++fn apply_define_property_descriptors(
++    object: &JsObject,
++    descriptors: Vec<(PropertyKey, PropertyDescriptor)>,
++    context: &mut Context,
++) -> JsResult<()> {
+     // 6. For each element pair of descriptors, do
+     // a. Let P be the first element of pair.
+     // b. Let desc be the second element of pair.
+diff --git a/src/builtins/object/tests.rs b/src/builtins/object/tests.rs
+index 38888b1..7499eb1 100644
+--- a/src/builtins/object/tests.rs
++++ b/src/builtins/object/tests.rs
+@@ -239,7 +239,7 @@ fn object_is_prototype_of() {
+
+ #[test]
+ fn object_get_own_property_names_invalid_args() {
+-    const ERROR: &str = "cannot convert 'null' or 'undefined' to object";
++    const ERROR: &str = "cannot convert 'null' or 'undefined' to object (in fn '<main>')";
+
+     run_test_actions([
+         TestAction::assert_native_error(
+@@ -316,7 +316,7 @@ fn object_get_own_property_names() {
+
+ #[test]
+ fn object_get_own_property_symbols_invalid_args() {
+-    const ERROR: &str = "cannot convert 'null' or 'undefined' to object";
++    const ERROR: &str = "cannot convert 'null' or 'undefined' to object (in fn '<main>')";
+
+     run_test_actions([
+         TestAction::assert_native_error(
+@@ -439,3 +439,646 @@ fn object_prototype_proto_accessor_properties() {
+         TestAction::assert_eq("desc.set.name", js_str!("set __proto__")),
+     ]);
+ }
++
++#[test]
++fn for_in_walks_own_keys_then_the_prototype_chain() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const inherited = { shared: 1, own: "shadowed" };
++            const object = Object.create(inherited);
++            object.own = 2;
++        "#}),
++        TestAction::assert(indoc! {r#"
++            (() => {
++                const keys = [];
++                for (const key in object) {
++                    keys.push(key);
++                }
++                return arrayEquals(keys, ["own", "shared"]);
++            })()
++        "#}),
++    ]);
++}
++
++#[test]
++fn for_in_distinguishes_hidden_and_deleted_keys() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const proto = { 1: 1, 3: 3, hidden: 1, removed: 1, last: 1 };
++            const object = Object.create(proto);
++            object[0] = 0;
++            object[1] = 1;
++            object[3] = 3;
++            object.hidden = 2;
++            object.removed = 3;
++            Object.defineProperty(object, "visible", {
++                enumerable: true, get() { throw 1; }
++            });
++            const keys = [];
++            for (const key in object) {
++                if (key === "0") {
++                    Object.defineProperty(object, "1", { enumerable: false });
++                    Object.defineProperty(object, "hidden", { enumerable: false });
++                    delete object[3];
++                    delete object.removed;
++                }
++                keys.push(key);
++            }
++            return keys.join() === "0,visible,3,removed,last";
++        })()
++    "#})]);
++}
++
++#[test]
++fn changing_slot_width_preserves_other_descriptors_and_key_order() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const proto = {};
++            const object = { a: 10, b: 20, c: 30, d: 40 };
++            Object.defineProperty(object, "c", { writable: false });
++            Object.defineProperty(object, "a", { configurable: false });
++            Object.setPrototypeOf(object, proto);
++            Object.defineProperty(object, "b", { get() { return 21; } });
++            if (object.b !== 21 || Reflect.deleteProperty(object, "a")) return false;
++            Object.defineProperty(object, "b", { value: 22 });
++            return !Reflect.set(object, "c", 0)
++                && Object.getPrototypeOf(object) === proto
++                && Object.keys(object).join() === "a,b,c,d"
++                && Object.values(object).join() === "10,22,30,40";
++        })()
++    "#})]);
++}
++
++#[test]
++fn for_in_skips_a_key_deleted_during_iteration() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run("const object = { a: 1, b: 2, c: 3 };"),
++        TestAction::assert(indoc! {r#"
++            (() => {
++                const keys = [];
++                for (const key in object) {
++                    keys.push(key);
++                    if (key === "a") {
++                        delete object.c;
++                    }
++                }
++                return arrayEquals(keys, ["a", "b"]);
++            })()
++        "#}),
++    ]);
++}
++
++#[test]
++fn for_in_does_not_repeat_a_key_the_prototype_gains_during_iteration() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const proto = {};
++            const object = Object.create(proto);
++            object.a = 1;
++            object.b = 2;
++        "#}),
++        TestAction::assert(indoc! {r#"
++            (() => {
++                const keys = [];
++                for (const key in object) {
++                    keys.push(key);
++                    // The prototype gains a key that the object already yielded.
++                    proto.a = "duplicate";
++                    proto.b = "duplicate";
++                }
++                return arrayEquals(keys, ["a", "b"]);
++            })()
++        "#}),
++    ]);
++}
++
++#[test]
++fn for_in_visits_a_key_the_prototype_gains_during_iteration() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const proto = {};
++            const object = Object.create(proto);
++            object.a = 1;
++            object.b = 2;
++        "#}),
++        TestAction::assert(indoc! {r#"
++            (() => {
++                const keys = [];
++                for (const key in object) {
++                    keys.push(key);
++                    if (key === "a") {
++                        proto.later = 3;
++                    }
++                }
++                return arrayEquals(keys, ["a", "b", "later"]);
++            })()
++        "#}),
++    ]);
++}
++
++#[test]
++fn for_in_visits_an_enumerable_key_added_to_object_prototype() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run("const object = { a: 1 };"),
++        TestAction::assert(indoc! {r#"
++            (() => {
++                const keys = [];
++                for (const key in object) {
++                    keys.push(key);
++                    if (key === "a") {
++                        Object.prototype.addedDuringForIn = true;
++                    }
++                }
++                delete Object.prototype.addedDuringForIn;
++                return arrayEquals(keys, ["a", "addedDuringForIn"]);
++            })()
++        "#}),
++    ]);
++}
++
++#[test]
++fn for_in_ignores_symbol_keys() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run("const sym = Symbol('s');"),
++        TestAction::assert(indoc! {r#"
++            (() => {
++                const object = { a: 1, [sym]: 2 };
++                const keys = [];
++                for (const key in object) {
++                    keys.push(key);
++                }
++                return arrayEquals(keys, ["a"]);
++            })()
++        "#}),
++    ]);
++}
++
++#[test]
++fn for_in_deduplicates_a_shadowed_key_across_many_keys() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const proto = { shared: 1 };
++            const object = Object.create(proto);
++            for (let i = 0; i < 20; i++) {
++                object["k" + i] = i;
++            }
++            proto.k5 = "shadowed";
++        "#}),
++        TestAction::assert(indoc! {r#"
++            (() => {
++                const keys = [];
++                for (const key in object) {
++                    keys.push(key);
++                }
++                const expected = [];
++                for (let i = 0; i < 20; i++) {
++                    expected.push("k" + i);
++                }
++                expected.push("shared");
++                return arrayEquals(keys, expected);
++            })()
++        "#}),
++    ]);
++}
++
++#[test]
++fn object_spread_copies_own_enumerable_properties() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const sym = Symbol("s");
++            const source = Object.defineProperty({ a: 1, [sym]: 2 }, "hidden", {
++                value: 3,
++                enumerable: false,
++            });
++            const copy = { ...source };
++        "#}),
++        TestAction::assert("copy.a === 1"),
++        TestAction::assert("copy[sym] === 2"),
++        TestAction::assert(r#"!("hidden" in copy)"#),
++        TestAction::assert(r#"arrayEquals(Object.keys(copy), ["a"])"#),
++    ]);
++}
++
++#[test]
++fn object_spread_reads_getters_in_key_order() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const log = [];
++            const source = {
++                get a() {
++                    log.push("a");
++                    return 1;
++                },
++                get b() {
++                    log.push("b");
++                    return 2;
++                },
++            };
++            const copy = { ...source, c: 3 };
++        "#}),
++        TestAction::assert(r#"arrayEquals(log, ["a", "b"])"#),
++        TestAction::assert("copy.a === 1 && copy.b === 2 && copy.c === 3"),
++    ]);
++}
++
++#[test]
++fn object_spread_uses_the_source_traps_in_order() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const log = [];
++            const source = new Proxy({ a: 1 }, {
++                ownKeys(target) {
++                    log.push("ownKeys");
++                    return ["a"];
++                },
++                getOwnPropertyDescriptor(target, key) {
++                    log.push("desc:" + key);
++                    return { value: 2, enumerable: true, configurable: true, writable: true };
++                },
++                get(target, key) {
++                    log.push("get:" + key);
++                    return 3;
++                },
++            });
++            const copy = { ...source };
++        "#}),
++        TestAction::assert("copy.a === 3"),
++        TestAction::assert(r#"arrayEquals(log, ["ownKeys", "desc:a", "get:a"])"#),
++    ]);
++}
++
++#[test]
++fn object_rest_excludes_destructured_keys() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const sym = Symbol("s");
++            const source = { a: 1, b: 2, [sym]: 3 };
++            const { a, ...rest } = source;
++        "#}),
++        TestAction::assert("a === 1"),
++        TestAction::assert("rest.b === 2 && rest[sym] === 3"),
++        TestAction::assert(r#"!("a" in rest)"#),
++        TestAction::assert(r#"arrayEquals(Object.keys(rest), ["b"])"#),
++    ]);
++}
++
++#[test]
++fn object_assign_copies_own_enumerable_properties() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const sym = Symbol("s");
++            const source = Object.defineProperty({ a: 1, [sym]: 2 }, "hidden", {
++                value: 3,
++                enumerable: false,
++            });
++            const target = Object.assign({}, source, { b: 4 });
++        "#}),
++        TestAction::assert("target.a === 1 && target[sym] === 2 && target.b === 4"),
++        TestAction::assert(r#"!("hidden" in target)"#),
++        TestAction::assert(r#"arrayEquals(Object.keys(target), ["a", "b"])"#),
++    ]);
++}
++
++#[test]
++fn object_assign_updates_existing_own_properties_in_place() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const target = { a: 1, b: 2 };
++            Object.assign(target, { a: 9 });
++        "#}),
++        TestAction::assert("target.a === 9 && target.b === 2"),
++        TestAction::assert(r#"arrayEquals(Object.keys(target), ["a", "b"])"#),
++    ]);
++}
++
++#[test]
++fn object_assign_calls_a_target_setter() {
++    run_test_actions([
++        TestAction::run(indoc! {r#"
++            const log = [];
++            const target = { set a(value) { log.push(value); } };
++            Object.assign(target, { a: 1, b: 2 });
++        "#}),
++        TestAction::assert("log.length === 1 && log[0] === 1"),
++        TestAction::assert("target.a === undefined && target.b === 2"),
++    ]);
++}
++
++#[test]
++fn object_assign_respects_a_setter_on_object_prototype() {
++    run_test_actions([
++        TestAction::run(indoc! {r#"
++            const log = [];
++            Object.defineProperty(Object.prototype, "inherited", {
++                set(value) {
++                    log.push(value);
++                },
++                configurable: true,
++            });
++            const target = Object.assign({}, { inherited: 7 });
++            delete Object.prototype.inherited;
++        "#}),
++        TestAction::assert("log.length === 1 && log[0] === 7"),
++        TestAction::assert(r#"!Object.prototype.hasOwnProperty.call(target, "inherited")"#),
++    ]);
++}
++
++#[test]
++fn object_assign_throws_on_a_non_writable_target_property() {
++    run_test_actions([
++        TestAction::run(indoc! {r#"
++            const target = Object.defineProperty({}, "a", { value: 1, writable: false });
++            let threw = false;
++            try {
++                Object.assign(target, { a: 2 });
++            } catch (error) {
++                threw = error instanceof TypeError;
++            }
++        "#}),
++        TestAction::assert("threw"),
++        TestAction::assert("target.a === 1"),
++    ]);
++}
++
++#[test]
++fn object_assign_reads_a_source_getter_in_key_order() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const log = [];
++            const source = {
++                get a() {
++                    log.push("a");
++                    return 1;
++                },
++                get b() {
++                    log.push("b");
++                    return 2;
++                },
++            };
++            const target = Object.assign({}, source);
++        "#}),
++        TestAction::assert(r#"arrayEquals(log, ["a", "b"])"#),
++        TestAction::assert("target.a === 1 && target.b === 2"),
++    ]);
++}
++
++#[test]
++fn object_assign_matches_a_proxy_source() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const sym = Symbol.for("s");
++            const plain = { a: 1, b: 2, [sym]: 3 };
++            const proxied = new Proxy(plain, {});
++            const fast = Object.assign({}, plain);
++            const generic = Object.assign({}, proxied);
++        "#}),
++        TestAction::assert(r#"arrayEquals(Object.keys(fast), Object.keys(generic))"#),
++        TestAction::assert("fast.a === generic.a && fast.b === generic.b"),
++        TestAction::assert(r#"fast[Symbol.for("s")] === generic[Symbol.for("s")]"#),
++    ]);
++}
++
++#[test]
++fn object_keys_values_entries_skip_non_enumerable_and_symbol_properties() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const sym = Symbol("s");
++            const object = Object.defineProperty({ a: 1, [sym]: 2 }, "hidden", {
++                value: 3,
++                enumerable: false,
++            });
++        "#}),
++        TestAction::assert(r#"arrayEquals(Object.keys(object), ["a"])"#),
++        TestAction::assert(r#"arrayEquals(Object.values(object), [1])"#),
++        TestAction::assert(r#"arrayEquals(Object.entries(object), [["a", 1]])"#),
++    ]);
++}
++
++#[test]
++fn object_values_calls_getters() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const log = [];
++            const object = {
++                get a() {
++                    log.push("a");
++                    return 1;
++                },
++                b: 2,
++            };
++            const values = Object.values(object);
++            const entries = Object.entries(object);
++        "#}),
++        TestAction::assert(r#"arrayEquals(log, ["a", "a"])"#),
++        TestAction::assert(r#"arrayEquals(values, [1, 2])"#),
++        TestAction::assert(r#"arrayEquals(entries, [["a", 1], ["b", 2]])"#),
++    ]);
++}
++
++#[test]
++fn object_keys_values_entries_order_index_keys_first() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const object = { b: 1, a: 2 };
++            object[2] = "two";
++            object[1] = "one";
++        "#}),
++        TestAction::assert(r#"arrayEquals(Object.keys(object), ["1", "2", "b", "a"])"#),
++        TestAction::assert(r#"arrayEquals(Object.values(object), ["one", "two", 1, 2])"#),
++        TestAction::assert(indoc! {r#"
++            arrayEquals(Object.entries(object), [
++                ["1", "one"],
++                ["2", "two"],
++                ["b", 1],
++                ["a", 2],
++            ])
++        "#}),
++    ]);
++}
++
++#[test]
++fn object_keys_matches_a_proxy_object() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const plain = { a: 1, b: 2 };
++            const proxied = new Proxy(plain, {});
++        "#}),
++        TestAction::assert(r#"arrayEquals(Object.keys(plain), Object.keys(proxied))"#),
++        TestAction::assert(r#"arrayEquals(Object.values(plain), Object.values(proxied))"#),
++        TestAction::assert(r#"arrayEquals(Object.entries(plain), Object.entries(proxied))"#),
++    ]);
++}
++
++#[test]
++fn object_keys_values_entries_order_indexes_strings_symbols_and_non_enumerables() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const sym = Symbol("s");
++            const object = { b: 2, [sym]: "sym", a: 1 };
++            object[10] = "ten";
++            object[2] = "two";
++            Object.defineProperty(object, "hidden", { value: 0, enumerable: false });
++            Object.defineProperty(object, "0", { value: "zero", enumerable: true });
++            Object.defineProperty(object, "5", { value: "five", enumerable: false });
++        "#}),
++        TestAction::assert(r#"arrayEquals(Object.keys(object), ["0", "2", "10", "b", "a"])"#),
++        TestAction::assert(
++            r#"arrayEquals(Object.values(object), ["zero", "two", "ten", 2, 1])"#,
++        ),
++        TestAction::assert(indoc! {r#"
++            arrayEquals(Object.entries(object), [
++                ["0", "zero"],
++                ["2", "two"],
++                ["10", "ten"],
++                ["b", 2],
++                ["a", 1],
++            ])
++        "#}),
++        TestAction::assert(r#"arrayEquals(Object.getOwnPropertySymbols(object), [sym])"#),
++    ]);
++}
++
++#[test]
++fn object_keys_values_entries_and_assign_keep_a_property_deleted_by_a_getter() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            function makeSource() {
++                return {
++                    get a() {
++                        delete this.b;
++                        return 1;
++                    },
++                    b: 2,
++                };
++            }
++            const keys = Object.keys(makeSource());
++            const values = Object.values(makeSource());
++            const entries = Object.entries(makeSource());
++            const target = Object.assign({}, makeSource());
++        "#}),
++        TestAction::assert(r#"arrayEquals(keys, ["a", "b"])"#),
++        TestAction::assert(r#"arrayEquals(values, [1])"#),
++        TestAction::assert(r#"arrayEquals(entries, [["a", 1]])"#),
++        TestAction::assert(r#"arrayEquals(Object.keys(target), ["a"])"#),
++        TestAction::assert("target.a === 1 && target.b === undefined"),
++    ]);
++}
++
++#[test]
++fn object_keys_values_entries_and_assign_use_proxy_traps() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            const log = [];
++            function makeProxy() {
++                return new Proxy({}, {
++                    ownKeys() {
++                        log.push("ownKeys");
++                        return ["a", "b"];
++                    },
++                    getOwnPropertyDescriptor(target, key) {
++                        log.push("desc:" + key);
++                        return {
++                            value: key === "a" ? 1 : 2,
++                            enumerable: true,
++                            configurable: true,
++                            writable: true,
++                        };
++                    },
++                    get(target, key) {
++                        log.push("get:" + key);
++                        return target[key];
++                    },
++                });
++            }
++            log.length = 0;
++            Object.keys(makeProxy());
++            const keysLog = log.slice();
++            log.length = 0;
++            Object.values(makeProxy());
++            const valuesLog = log.slice();
++            log.length = 0;
++            Object.entries(makeProxy());
++            const entriesLog = log.slice();
++            log.length = 0;
++            Object.assign({}, makeProxy());
++            const assignLog = log.slice();
++        "#}),
++        TestAction::assert(r#"arrayEquals(keysLog, ["ownKeys", "desc:a", "desc:b"])"#),
++        TestAction::assert(
++            r#"arrayEquals(valuesLog, ["ownKeys", "desc:a", "get:a", "desc:b", "get:b"])"#,
++        ),
++        TestAction::assert(
++            r#"arrayEquals(entriesLog, ["ownKeys", "desc:a", "get:a", "desc:b", "get:b"])"#,
++        ),
++        TestAction::assert(
++            r#"arrayEquals(assignLog, ["ownKeys", "desc:a", "get:a", "desc:b", "get:b"])"#,
++        ),
++    ]);
++}
++
++#[test]
++fn object_assign_does_not_write_before_a_non_writable_target_property_throws() {
++    run_test_actions([
++        TestAction::run(indoc! {r#"
++            const target = { b: 1 };
++            Object.defineProperty(target, "a", { value: 1, writable: false });
++            let threw = false;
++            try {
++                Object.assign(target, { a: 2, b: 3 });
++            } catch (error) {
++                threw = error instanceof TypeError;
++            }
++        "#}),
++        TestAction::assert("threw"),
++        TestAction::assert("target.a === 1 && target.b === 1"),
++    ]);
++}
++
++#[test]
++fn object_has_own_checks_own_properties_only() {
++    run_test_actions([
++        TestAction::run(indoc! {r#"
++            const sym = Symbol("s");
++            const proto = { inherited: 1 };
++            const object = Object.create(proto);
++            object.own = 2;
++            object[0] = 5;
++            Object.defineProperty(object, "hidden", { value: 3, enumerable: false });
++            object[sym] = 4;
++        "#}),
++        TestAction::assert("Object.hasOwn(object, 'own')"),
++        TestAction::assert("object.hasOwnProperty('own')"),
++        TestAction::assert("Object.hasOwn(object, 0)"),
++        TestAction::assert("object.hasOwnProperty('0')"),
++        TestAction::assert("!Object.hasOwn(object, 'inherited')"),
++        TestAction::assert("!object.hasOwnProperty('inherited')"),
++        TestAction::assert("Object.hasOwn(object, 'hidden')"),
++        TestAction::assert("object.hasOwnProperty('hidden')"),
++        TestAction::assert("Object.hasOwn(object, sym)"),
++        TestAction::assert("object.hasOwnProperty(sym)"),
++        TestAction::assert("!Object.hasOwn(object, 'missing')"),
++        TestAction::assert("!object.hasOwnProperty('missing')"),
++    ]);
++}

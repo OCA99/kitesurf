@@ -24,6 +24,14 @@ test("boa recursion far deeper than 256 frames runs from an event listener", asy
   expect(depth).toBe(4000);
 });
 
+test("an infinite loop hits Boa's iteration limit without killing the page", async ({ page }) => {
+  await setContent(page, "<title>alive</title>");
+  await expect(page.evaluate("while (true) {}")).rejects.toThrow(
+    /RuntimeLimitError: reached the maximum number of iteration loops/,
+  );
+  expect(await page.evaluate(() => document.title)).toBe("alive");
+}, 60_000);
+
 test("runs nested on the native stack keep the old bound", async ({ page }) => {
   await setContent(page, "<script>globalThis.__apply = (fn) => fn();</script>");
   // A generator resume costs one nested run, as it cost one frame under the old limit of 256.

@@ -1,0 +1,2175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 23:24:20 +0000
+Subject: [PATCH] vm: keep active frames small across calls and body swaps
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Keep frequently accessed state close together and materialize infrequent data only when needed. Preserve live registers, source locations and nested function metadata when a body is restored.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/ks_body.rs            | 449 +++++++++++++++++++++++++++++++-------
+ src/vm/call_frame/mod.rs  | 165 +++++++++++---
+ src/vm/code_block.rs      | 399 ++++++++++++++++++++++++++-------
+ src/vm/shadow_stack.rs    | 223 +++++++++++++------
+ src/vm/source_info/mod.rs | 187 ++++++++++++----
+ src/vm/tests.rs           | 183 ++++++++++++++++
+ 6 files changed, 1307 insertions(+), 299 deletions(-)
+
+diff --git a/src/ks_body.rs b/src/ks_body.rs
+index 25d3716..3f9ab1c 100644
+--- a/src/ks_body.rs
++++ b/src/ks_body.rs
+@@ -158,6 +158,8 @@ impl Strings {
+             }
+         }
+     }
++    #[cold]
++    #[inline(never)]
+     fn read(r: &mut Reader<'_>) -> Vec<JsString> {
+         let n = r.u32() as usize;
+         let mut out = Vec::with_capacity(n);
+@@ -285,30 +287,66 @@ impl ScopeTable {
+         }
+     }
+
++    #[cold]
++    #[inline(never)]
++    fn read_scope_outer(
++        r: &mut Reader<'_>,
++        scopes: &[Scope],
++        anchor: Option<&Scope>,
++    ) -> Option<Scope> {
++        match r.u32() {
++            0 => None,
++            1 => anchor.cloned(),
++            i => Some(scopes[i as usize - 2].clone()),
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn read_scope_bindings(r: &mut Reader<'_>, strings: &[JsString]) -> Vec<(JsString, u32, u8)> {
++        let count = r.u32() as usize;
++        (0..count)
++            .map(|_| (strings[r.u32() as usize].clone(), r.u32(), r.u8()))
++            .collect()
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn rebuild_scope(outer: Option<Scope>, parts: KsScopeParts) -> Scope {
++        Scope::ks_rebuild(outer, parts)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn read_scope(
++        r: &mut Reader<'_>,
++        strings: &[JsString],
++        scopes: &[Scope],
++        anchor: Option<&Scope>,
++    ) -> Scope {
++        let outer = Self::read_scope_outer(r, scopes, anchor);
++        let unique_id = r.u32();
++        let index = r.u32();
++        let flags = r.u8();
++        let bindings = Self::read_scope_bindings(r, strings);
++        let parts = KsScopeParts {
++            unique_id,
++            index,
++            function: flags & 1 != 0,
++            this_escaped: flags & 2 != 0,
++            bindings,
++        };
++        Self::rebuild_scope(outer, parts)
++    }
++
++    #[cold]
++    #[inline(never)]
+     fn read(r: &mut Reader<'_>, strings: &[JsString], anchor: Option<&Scope>) -> Vec<Scope> {
+         let n = r.u32() as usize;
+         let mut scopes: Vec<Scope> = Vec::with_capacity(n);
+         for _ in 0..n {
+-            let outer = match r.u32() {
+-                0 => None,
+-                1 => anchor.cloned(),
+-                i => Some(scopes[i as usize - 2].clone()),
+-            };
+-            let unique_id = r.u32();
+-            let index = r.u32();
+-            let flags = r.u8();
+-            let count = r.u32() as usize;
+-            let bindings = (0..count)
+-                .map(|_| (strings[r.u32() as usize].clone(), r.u32(), r.u8()))
+-                .collect();
+-            let parts = KsScopeParts {
+-                unique_id,
+-                index,
+-                function: flags & 1 != 0,
+-                this_escaped: flags & 2 != 0,
+-                bindings,
+-            };
+-            scopes.push(Scope::ks_rebuild(outer, parts));
++            let scope = Self::read_scope(r, strings, &scopes, anchor);
++            scopes.push(scope);
+         }
+         scopes
+     }
+@@ -532,10 +570,7 @@ pub(crate) fn swap_out(block: &CodeBlock, store: &dyn CodeStore, outside: &FxHas
+
+ #[cold]
+ #[inline(never)]
+-pub(crate) fn fault_in(block: &CodeBlock) -> &CodeBody {
+-    let Some(desc) = block.body_desc() else {
+-        return block.resident_body().expect("a block's body is resident or swapped");
+-    };
++fn read_record(desc: &BodyDesc) -> Vec<u8> {
+     let mut bytes = Vec::new();
+     let ok = crate::ks_code_store::current().is_some_and(|store| {
+         store.read(desc.key, 0, desc.len as usize, &mut bytes)
+@@ -546,95 +581,347 @@ pub(crate) fn fault_in(block: &CodeBlock) -> &CodeBody {
+         crate::ks_code_stats::update(|s| s.store_failures += 1);
+         panic!("kitesurf: a swapped function body could not be read back intact");
+     }
+-    let path = desc.path.clone();
+-    let mut r = Reader { buf: &bytes, pos: 0 };
++    bytes
++}
++
++#[cold]
++#[inline(never)]
++fn read_header(desc: &BodyDesc, r: &mut Reader<'_>) -> (Vec<JsString>, Rc<[Scope]>) {
+     assert_eq!(r.u8(), VERSION, "kitesurf: a body record of another version");
+     let with_table = r.u8() != 0;
+-    let strings = Strings::read(&mut r);
+-    let table: Rc<[Scope]> = match (&desc.scopes, with_table) {
+-        (ScopeCtx::Anchor(anchor), true) => ScopeTable::read(&mut r, &strings, anchor.as_ref()).into(),
++    let strings = Strings::read(r);
++    let table = match (&desc.scopes, with_table) {
++        (ScopeCtx::Anchor(anchor), true) => ScopeTable::read(r, &strings, anchor.as_ref()).into(),
+         (ScopeCtx::Table(table), false) => table.clone(),
+         _ => panic!("kitesurf: a body record that does not match its descriptor"),
+     };
+-    let body = read_body(block, &mut r, &strings, &table, &path);
++    (strings, table)
++}
++
++#[cold]
++#[inline(never)]
++fn rebuild_body(block: &CodeBlock, desc: &BodyDesc) -> Box<CodeBody> {
++    let bytes = read_record(desc);
++    let path = desc.path.clone();
++    let mut r = Reader { buf: &bytes, pos: 0 };
++    let (strings, table) = read_header(desc, &mut r);
++    read_body(block, &mut r, &strings, &table, &path)
++}
++
++#[cold]
++#[inline(never)]
++fn body_charge(body: &CodeBody) -> (usize, usize) {
+     let fixed = size_of::<CodeBlock>() + body.ks_fixed_bytes();
+-    let map = body.source_info.map().ks_heap_bytes();
+-    // SAFETY: the body was swapped, so no reference into it exists, and `desc` (the only
+-    // reference taken above) is not used past this point.
+-    let old = unsafe { block.replace_body(BodyState::Resident(Box::new(body))) };
++    (fixed, body.source_info.map().ks_heap_bytes())
++}
++
++#[cold]
++#[inline(never)]
++fn drop_old_body(old: BodyState) {
+     drop(old);
++}
++
++#[cold]
++#[inline(never)]
++fn finish_fault_in(block: &CodeBlock, fixed: usize, map: usize) {
+     block.ks_charge.recharge(fixed, map);
+     crate::ks_code_stats::update(|s| s.body_faults += 1);
++}
++
++#[cold]
++#[inline(never)]
++pub(crate) fn fault_in(block: &CodeBlock) -> &CodeBody {
++    let Some(desc) = block.body_desc() else {
++        return block.resident_body().expect("a block's body is resident or swapped");
++    };
++    let body = rebuild_body(block, desc);
++    let (fixed, map) = body_charge(&body);
++    // SAFETY: the body was swapped, so no reference into it exists, and `desc`'s borrow
++    // ended when `rebuild_body` returned.
++    let old = unsafe { block.replace_body(BodyState::Resident(body)) };
++    drop_old_body(old);
++    finish_fault_in(block, fixed, map);
+     block.resident_body().expect("installed just above")
+ }
+
+-fn read_body(block: &CodeBlock, r: &mut Reader<'_>, strings: &[JsString], table: &Rc<[Scope]>, path: &SourcePath) -> CodeBody {
+-    let parameter_length = r.u32();
+-    let register_count = r.u32();
+-    let mapped_arguments_binding_indices = (0..r.u32())
++#[cold]
++#[inline(never)]
++fn read_mapped_arguments(r: &mut Reader<'_>) -> ThinVec<Option<u32>> {
++    (0..r.u32())
+         .map(|_| r.u32().checked_sub(1))
+-        .collect::<ThinVec<_>>();
++        .collect()
++}
++
++#[cold]
++#[inline(never)]
++fn read_optional_span(r: &mut Reader<'_>) -> Option<LinearSpan> {
++    if r.u8() == 0 {
++        return None;
++    }
++    let start = LinearPosition::new(r.var() as usize);
++    Some(LinearSpan::new(start, LinearPosition::new(r.var() as usize)))
++}
++
++#[cold]
++#[inline(never)]
++fn read_bytecode_export(r: &mut Reader<'_>) -> KsBytecodeExport {
++    if r.u8() == 0 {
++        KsBytecodeExport::Desc { key: r.u32(), len: r.u32(), hash: r.u32() }
++    } else {
++        KsBytecodeExport::Inline(r.bytes().into())
++    }
++}
++
++struct FunctionConstHeader {
++    key: u32,
++    len: u32,
++    hash: u32,
++    flags: CodeBlockFlags,
++    length: u32,
++    this_mode: ThisMode,
++    name: JsString,
++    span: Option<LinearSpan>,
++    debug_id: u64,
++}
++
++struct FunctionConstMeta {
++    key: u32,
++    len: u32,
++    hash: u32,
++    flags: CodeBlockFlags,
++    length: u32,
++    this_mode: ThisMode,
++}
++
++struct FunctionConstName {
++    name: JsString,
++    span: Option<LinearSpan>,
++    debug_id: u64,
++}
++
++#[cold]
++#[inline(never)]
++fn read_function_meta(r: &mut Reader<'_>) -> FunctionConstMeta {
++    let (key, len, hash) = (r.u32(), r.u32(), r.u32());
++    let flags = CodeBlockFlags::from_bits_retain(r.u32() as u16);
++    let length = r.u32();
++    let this_mode = this_mode_of(r.u8());
++    FunctionConstMeta { key, len, hash, flags, length, this_mode }
++}
++
++#[cold]
++#[inline(never)]
++fn read_function_name(r: &mut Reader<'_>, strings: &[JsString]) -> FunctionConstName {
++    let name = strings[r.u32() as usize].clone();
++    let span = read_optional_span(r);
++    let debug_id = r.var();
++    FunctionConstName { name, span, debug_id }
++}
++
++#[cold]
++#[inline(never)]
++fn read_function_header(r: &mut Reader<'_>, strings: &[JsString]) -> FunctionConstHeader {
++    let meta = read_function_meta(r);
++    let named = read_function_name(r, strings);
++    FunctionConstHeader {
++        key: meta.key,
++        len: meta.len,
++        hash: meta.hash,
++        flags: meta.flags,
++        length: meta.length,
++        this_mode: meta.this_mode,
++        name: named.name,
++        span: named.span,
++        debug_id: named.debug_id,
++    }
++}
++
++#[cold]
++#[inline(never)]
++fn read_function_bytecode(r: &mut Reader<'_>) -> Bytecode {
++    let export = read_bytecode_export(r);
++    Bytecode::ks_import(export, r.u32())
++}
++
++#[cold]
++#[inline(never)]
++fn assemble_function_constant(
++    block: &CodeBlock,
++    header: FunctionConstHeader,
++    table: &Rc<[Scope]>,
++    path: &SourcePath,
++    bytecode: Bytecode,
++) -> Constant {
++    let desc = BodyDesc::new(
++        header.key,
++        header.len,
++        header.hash,
++        ScopeCtx::Table(table.clone()),
++        path.clone(),
++    );
++    let text = SpannedSourceText::new(block.text_spanned.source_text(), header.span);
++    Constant::Function(Gc::new(CodeBlock::ks_shell(
++        header.flags,
++        header.length,
++        header.this_mode,
++        header.name,
++        text,
++        bytecode,
++        header.debug_id,
++        desc,
++    )))
++}
++
++#[cold]
++#[inline(never)]
++fn read_function_constant(
++    block: &CodeBlock,
++    r: &mut Reader<'_>,
++    strings: &[JsString],
++    table: &Rc<[Scope]>,
++    path: &SourcePath,
++) -> Constant {
++    let header = read_function_header(r, strings);
++    let bytecode = read_function_bytecode(r);
++    assemble_function_constant(block, header, table, path, bytecode)
++}
++
++#[cold]
++#[inline(never)]
++fn read_bigint_constant(r: &mut Reader<'_>) -> Constant {
++    let digits = std::str::from_utf8(r.bytes()).unwrap_or_default();
++    Constant::BigInt(JsBigInt::from_string(digits).expect("a stored BigInt"))
++}
++
++#[cold]
++#[inline(never)]
++fn read_constant(
++    block: &CodeBlock,
++    r: &mut Reader<'_>,
++    strings: &[JsString],
++    table: &Rc<[Scope]>,
++    path: &SourcePath,
++) -> Constant {
++    match r.u8() {
++        0 => Constant::String(strings[r.u32() as usize].clone()),
++        1 => read_function_constant(block, r, strings, table, path),
++        2 => read_bigint_constant(r),
++        _ => Constant::Scope(table[r.u32() as usize].clone()),
++    }
++}
++
++#[cold]
++#[inline(never)]
++fn read_constants(
++    block: &CodeBlock,
++    r: &mut Reader<'_>,
++    strings: &[JsString],
++    table: &Rc<[Scope]>,
++    path: &SourcePath,
++) -> ThinVec<Constant> {
+     let n = r.u32() as usize;
+     let mut constants = ThinVec::with_capacity(n);
+     for _ in 0..n {
+-        let constant = match r.u8() {
+-            0 => Constant::String(strings[r.u32() as usize].clone()),
+-            1 => {
+-                let (key, len, hash) = (r.u32(), r.u32(), r.u32());
+-                let flags = CodeBlockFlags::from_bits_retain(r.u32() as u16);
+-                let length = r.u32();
+-                let this_mode = this_mode_of(r.u8());
+-                let name = strings[r.u32() as usize].clone();
+-                let span = (r.u8() != 0).then(|| {
+-                    let start = LinearPosition::new(r.var() as usize);
+-                    LinearSpan::new(start, LinearPosition::new(r.var() as usize))
+-                });
+-                let debug_id = r.var();
+-                let export = if r.u8() == 0 {
+-                    KsBytecodeExport::Desc { key: r.u32(), len: r.u32(), hash: r.u32() }
+-                } else {
+-                    KsBytecodeExport::Inline(r.bytes().into())
+-                };
+-                let bytecode = Bytecode::ks_import(export, r.u32());
+-                let desc = BodyDesc::new(key, len, hash, ScopeCtx::Table(table.clone()), path.clone());
+-                let text = SpannedSourceText::new(block.text_spanned.source_text(), span);
+-                Constant::Function(Gc::new(CodeBlock::ks_shell(
+-                    flags, length, this_mode, name, text, bytecode, debug_id, desc,
+-                )))
+-            }
+-            2 => {
+-                let digits = std::str::from_utf8(r.bytes()).unwrap_or_default();
+-                Constant::BigInt(JsBigInt::from_string(digits).expect("a stored BigInt"))
+-            }
+-            _ => Constant::Scope(table[r.u32() as usize].clone()),
+-        };
+-        constants.push(constant);
++        constants.push(read_constant(block, r, strings, table, path));
+     }
+-    let bindings = (0..r.u32())
++    constants
++}
++
++#[cold]
++#[inline(never)]
++fn read_bindings(r: &mut Reader<'_>, strings: &[JsString]) -> Box<[BindingLocator]> {
++    (0..r.u32())
+         .map(|_| {
+             let name = strings[r.u32() as usize].clone();
+             BindingLocator::ks_from_parts(name, r.u32(), r.u32(), r.u32())
+         })
+-        .collect::<Box<[_]>>();
+-    let handlers = (0..r.u32())
++        .collect()
++}
++
++#[cold]
++#[inline(never)]
++fn read_handlers(r: &mut Reader<'_>) -> ThinVec<Handler> {
++    (0..r.u32())
+         .map(|_| Handler {
+             start: Address::from(r.u32()),
+             end: Address::from(r.u32()),
+             environment_count: r.u32(),
+         })
+-        .collect::<ThinVec<_>>();
+-    let ic_names = (0..r.u32())
++        .collect()
++}
++
++#[cold]
++#[inline(never)]
++fn read_ic_names(r: &mut Reader<'_>, strings: &[JsString]) -> Box<[JsString]> {
++    (0..r.u32())
+         .map(|_| strings[r.u32() as usize].clone())
+-        .collect::<Box<[_]>>();
++        .collect()
++}
++
++#[cold]
++#[inline(never)]
++fn read_source_checkpoints(r: &mut Reader<'_>) -> Vec<[u32; 4]> {
++    (0..r.u32())
++        .map(|_| [r.u32(), r.u32(), r.u32(), r.u32()])
++        .collect()
++}
++
++#[cold]
++#[inline(never)]
++fn assemble_source_info(
++    data: Box<[u8]>,
++    checkpoints: Vec<[u32; 4]>,
++    path: SourcePath,
++    name: JsString,
++) -> SourceInfo {
++    let from_parts: fn(Box<[u8]>, &[[u32; 4]], SourcePath) -> SourceMap =
++        std::hint::black_box(SourceMap::ks_from_parts);
++    let map = from_parts(data, &checkpoints, path);
++    let new_info: fn(SourceMap, JsString) -> SourceInfo =
++        std::hint::black_box(SourceInfo::new);
++    new_info(map, name)
++}
++
++#[cold]
++#[inline(never)]
++fn read_source_info(block: &CodeBlock, r: &mut Reader<'_>, path: &SourcePath) -> SourceInfo {
+     let data: Box<[u8]> = r.bytes().into();
+-    let checkpoints: Vec<[u32; 4]> = (0..r.u32()).map(|_| [r.u32(), r.u32(), r.u32(), r.u32()]).collect();
+-    let source_info = SourceInfo::new(SourceMap::ks_from_parts(data, &checkpoints, path.clone()), block.name.clone());
++    let checkpoints = read_source_checkpoints(r);
++    assemble_source_info(data, checkpoints, path.clone(), block.name.clone())
++}
++
++#[cold]
++#[inline(never)]
++fn read_global_tables(
++    r: &mut Reader<'_>,
++) -> (Box<[u32]>, Box<[GlobalFunctionBinding]>, Box<[u32]>) {
+     let global_lexs = (0..r.u32()).map(|_| r.u32()).collect::<Box<[_]>>();
+     let global_fns = (0..r.u32())
+         .map(|_| GlobalFunctionBinding { name_index: r.u32(), function_index: r.u32() })
+         .collect::<Box<[_]>>();
+     let global_vars = (0..r.u32()).map(|_| r.u32()).collect::<Box<[_]>>();
+-    CodeBody {
++    (global_lexs, global_fns, global_vars)
++}
++
++#[cold]
++#[inline(never)]
++fn read_body(
++    block: &CodeBlock,
++    r: &mut Reader<'_>,
++    strings: &[JsString],
++    table: &Rc<[Scope]>,
++    path: &SourcePath,
++) -> Box<CodeBody> {
++    let parameter_length = r.u32();
++    let register_count = r.u32();
++    let mapped_arguments_binding_indices = read_mapped_arguments(r);
++    let constants = read_constants(block, r, strings, table, path);
++    let bindings = read_bindings(r, strings);
++    let handlers = read_handlers(r);
++    let ic_names = read_ic_names(r, strings);
++    let source_info = read_source_info(block, r, path);
++    let (global_lexs, global_fns, global_vars) = read_global_tables(r);
++    Box::new(CodeBody {
+         parameter_length,
+         register_count,
+         mapped_arguments_binding_indices,
+@@ -647,7 +934,7 @@ fn read_body(block: &CodeBlock, r: &mut Reader<'_>, strings: &[JsString], table:
+         global_lexs,
+         global_fns,
+         global_vars,
+-    }
++    })
+ }
+
+ /// Kitesurf: a compiled tree as text (each block's disassembly and its scopes' parts),
+diff --git a/src/vm/call_frame/mod.rs b/src/vm/call_frame/mod.rs
+index 8c02a60..566fba4 100644
+--- a/src/vm/call_frame/mod.rs
++++ b/src/vm/call_frame/mod.rs
+@@ -2,7 +2,7 @@
+ //!
+ //! This module will provides everything needed to implement the `CallFrame`
+
+-use super::ActiveRunnable;
++use super::{ActiveRunnable, CodeBlockFlags};
+ use crate::{
+     JsValue,
+     builtins::iterable::IteratorRecord,
+@@ -15,6 +15,7 @@ use boa_ast::Position;
+ use boa_ast::scope::BindingLocator;
+ use boa_gc::{Finalize, Gc, Trace};
+ use boa_string::JsString;
++use std::ops::Deref;
+ use thin_vec::ThinVec;
+
+ bitflags::bitflags! {
+@@ -43,45 +44,139 @@ pub struct CallFrameLocation {
+     pub position: Option<Position>,
+ }
+
++/// The realm handle of a frame; same-realm calls move the caller's top handle into the
++/// callee so no `Gc` is cloned, and a frame carrying its own realm leaves the caller's
++/// handle in place for the pop restore.
++#[repr(transparent)]
++#[derive(Debug, Finalize, Trace)]
++pub(crate) struct FrameRealm(Option<Realm>);
++
++impl FrameRealm {
++    #[inline]
++    pub(crate) const fn some(realm: Realm) -> Self {
++        Self(Some(realm))
++    }
++
++    #[inline]
++    pub(crate) const fn from_option(realm: Option<Realm>) -> Self {
++        Self(realm)
++    }
++
++    #[inline]
++    pub(crate) fn take(&mut self) -> Option<Realm> {
++        self.0.take()
++    }
++
++    /// Replaces a known-empty slot without emitting drop glue for the old value.
++    #[inline]
++    pub(crate) fn set(&mut self, realm: Option<Realm>) {
++        std::mem::forget(std::mem::replace(&mut self.0, realm));
++    }
++
++    #[inline]
++    pub(crate) fn is_some(&self) -> bool {
++        self.0.is_some()
++    }
++
++    #[inline]
++    pub(crate) fn as_ref(&self) -> Option<&Realm> {
++        self.0.as_ref()
++    }
++}
++
++impl Deref for FrameRealm {
++    type Target = Realm;
++
++    #[inline]
++    fn deref(&self) -> &Realm {
++        match &self.0 {
++            Some(realm) => realm,
++            None => missing_frame_realm(),
++        }
++    }
++}
++
++#[cold]
++#[inline(never)]
++fn missing_frame_realm() -> ! {
++    panic!("active call frame must have a realm")
++}
++
+ /// A `CallFrame` holds the state of a function call.
+-#[derive(Clone, Debug, Finalize, Trace)]
++///
++/// The fields are ordered by how often a call, return, step or loop iteration touches them: on
++/// wasm32 everything up to and including `loop_iteration_count` is in the first cache line, and
++/// only the cold binding stack spills into the second. `repr(C)` keeps that order, which
++/// `repr(Rust)` would reorder to sort by alignment.
++#[repr(C)]
++#[derive(Debug, Finalize, Trace)]
+ pub struct CallFrame {
+     pub(crate) code_block: Gc<CodeBlock>,
++
++    /// \[\[Environment\]\]
++    pub(crate) environments: EnvironmentStack,
++
++    /// \[\[Realm\]\]
++    pub(crate) realm: FrameRealm,
++
+     pub(crate) pc: u32,
++
++    /// The register pointer, points to the start of this frame's registers on the stack.
++    pub(crate) rp: u32,
++
+     /// The frame pointer, points to the start of this frame's data in the stack
+     /// (i.e., the `this` value position).
+     pub(crate) fp: u32,
+     pub(crate) argument_count: u32,
+     pub(crate) env_fp: u32,
+
+-    /// The register pointer, points to the start of this frame's registers on the stack.
+-    pub(crate) rp: u32,
++    // SAFETY: Nothing in `CallFrameFlags` requires tracing, so this is safe.
++    #[unsafe_ignore_trace]
++    pub(crate) flags: CallFrameFlags,
++
++    /// `[[ScriptOrModule]]`
++    pub(crate) active_runnable: Option<ActiveRunnable>,
+
+     // Iterators and their `[[Done]]` flags that must be closed when an abrupt completion is thrown.
+     pub(crate) iterators: ThinVec<IteratorRecord>,
+
++    /// How many iterations a loop has done.
++    pub(crate) loop_iteration_count: u64,
++
+     // The stack of bindings being updated.
+     // SAFETY: Nothing in `BindingLocator` requires tracing, so this is safe.
+     #[unsafe_ignore_trace]
+     pub(crate) binding_stack: ThinVec<BindingLocator>,
++}
+
+-    /// How many iterations a loop has done.
+-    pub(crate) loop_iteration_count: u64,
+-
+-    /// `[[ScriptOrModule]]`
+-    pub(crate) active_runnable: Option<ActiveRunnable>,
+-
+-    /// \[\[Environment\]\]
+-    pub(crate) environments: EnvironmentStack,
+-
+-    /// \[\[Realm\]\]
+-    pub(crate) realm: Realm,
+-
+-    // SAFETY: Nothing in `CallFrameFlags` requires tracing, so this is safe.
+-    #[unsafe_ignore_trace]
+-    pub(crate) flags: CallFrameFlags,
++impl Clone for CallFrame {
++    fn clone(&self) -> Self {
++        Self {
++            code_block: self.code_block.clone(),
++            environments: self.environments.clone(),
++            realm: FrameRealm(self.realm.0.clone()),
++            pc: self.pc,
++            rp: self.rp,
++            fp: self.fp,
++            argument_count: self.argument_count,
++            env_fp: self.env_fp,
++            flags: self.flags,
++            active_runnable: self.active_runnable.clone(),
++            iterators: self.iterators.clone(),
++            loop_iteration_count: self.loop_iteration_count,
++            binding_stack: self.binding_stack.clone(),
++        }
++    }
+ }
+
++// The layout is a performance contract: every field a call, return, step or loop iteration
++// touches stays in the first cache line on wasm32, and only the cold binding stack follows.
++// The payload is 65 bytes with an 8-byte `u64`, so 72 is the smallest size the fields allow.
++#[cfg(target_pointer_width = "32")]
++const _: () = assert!(size_of::<CallFrame>() <= 72);
++#[cfg(target_pointer_width = "64")]
++const _: () = assert!(size_of::<CallFrame>() <= 104);
++
+ /// ---- `CallFrame` public API ----
+ impl CallFrame {
+     /// Retrieves the [`CodeBlock`] of this call frame.
+@@ -135,85 +230,100 @@ impl CallFrame {
+     }
+
+     /// Creates a new `CallFrame` with the provided `CodeBlock`.
++    #[inline]
+     pub(crate) fn new(
+         code_block: Gc<CodeBlock>,
+         active_runnable: Option<ActiveRunnable>,
+         environments: EnvironmentStack,
+         realm: Realm,
+     ) -> Self {
+-        code_block.ks_mark_ran();
++        let code_flags = code_block.flags.get();
++        if !code_flags.contains(CodeBlockFlags::KS_RAN) {
++            code_block.flags.set(code_flags | CodeBlockFlags::KS_RAN);
++        }
+         Self {
++            code_block,
++            environments,
++            realm: FrameRealm::some(realm),
+             pc: 0,
++            rp: 0,
+             fp: 0,
+-            env_fp: 0,
+             argument_count: 0,
+-            rp: 0,
++            env_fp: 0,
++            flags: CallFrameFlags::empty(),
++            active_runnable,
+             iterators: ThinVec::new(),
+             binding_stack: ThinVec::new(),
+-            code_block,
+             loop_iteration_count: 0,
+-            active_runnable,
+-            environments,
+-            realm,
+-            flags: CallFrameFlags::empty(),
+         }
+     }
+
+     /// Updates a `CallFrame`'s `argument_count` field with the value provided.
++    #[inline]
+     pub(crate) fn with_argument_count(mut self, count: u32) -> Self {
+         self.argument_count = count;
+         self
+     }
+
+     /// Updates a `CallFrame`'s `env_fp` field with the value provided.
++    #[inline]
+     pub(crate) fn with_env_fp(mut self, env_fp: u32) -> Self {
+         self.env_fp = env_fp;
+         self
+     }
+
+     /// Updates a `CallFrame`'s `flags` field with the value provided.
++    #[inline]
+     pub(crate) fn with_flags(mut self, flags: CallFrameFlags) -> Self {
+         self.flags = flags;
+         self
+     }
+
+     /// Returns the index of `this` in the stack.
++    #[inline]
+     pub(crate) fn this_index(&self) -> usize {
+         self.fp as usize
+     }
+
+     /// Returns the index of the function in the stack.
++    #[inline]
+     pub(crate) fn function_index(&self) -> usize {
+         self.fp as usize + 1
+     }
+
+     /// Returns the range of the arguments in the stack.
++    #[inline]
+     pub(crate) fn arguments_range(&self) -> std::ops::Range<usize> {
+         let start = self.fp as usize + Self::FUNCTION_PROLOGUE as usize;
+         start..start + self.argument_count as usize
+     }
+
+     /// Returns the frame pointer of this `CallFrame`.
++    #[inline]
+     pub(crate) fn frame_pointer(&self) -> usize {
+         self.fp as usize
+     }
+
+     /// Does this have the [`CallFrameFlags::EXIT_EARLY`] flag.
++    #[inline]
+     pub(crate) fn exit_early(&self) -> bool {
+         self.flags.contains(CallFrameFlags::EXIT_EARLY)
+     }
+
+     /// Set the [`CallFrameFlags::EXIT_EARLY`] flag.
++    #[inline]
+     pub(crate) fn set_exit_early(&mut self, early_exit: bool) {
+         self.flags.set(CallFrameFlags::EXIT_EARLY, early_exit);
+     }
+
+     /// Does this have the [`CallFrameFlags::CONSTRUCT`] flag.
++    #[inline]
+     pub(crate) fn construct(&self) -> bool {
+         self.flags.contains(CallFrameFlags::CONSTRUCT)
+     }
+
+     /// Does this [`CallFrame`] need to push registers on [`super::Vm::push_frame()`].
++    #[inline]
+     pub(crate) fn registers_already_pushed(&self) -> bool {
+         self.flags
+             .contains(CallFrameFlags::REGISTERS_ALREADY_PUSHED)
+@@ -222,6 +332,7 @@ impl CallFrame {
+     /// Does this [`CallFrame`] have a cached `this` value.
+     ///
+     /// The cached value is placed in the `this` position.
++    #[inline]
+     pub(crate) fn has_this_value_cached(&self) -> bool {
+         self.flags.contains(CallFrameFlags::THIS_VALUE_CACHED)
+     }
+diff --git a/src/vm/code_block.rs b/src/vm/code_block.rs
+index 41383dc..81c7555 100644
+--- a/src/vm/code_block.rs
++++ b/src/vm/code_block.rs
+@@ -18,7 +18,7 @@ use std::{cell::Cell, cell::OnceCell, cell::UnsafeCell, fmt::Display, fmt::Write
+ use thin_vec::ThinVec;
+
+ use super::{
+-    InlineCache,
++    ActiveRunnable, InlineCache,
+     opcode::{Address, Bytecode, Instruction, InstructionIterator},
+     source_info::{SourceInfo, SourceMap, SourcePath},
+ };
+@@ -55,6 +55,32 @@ bitflags! {
+         /// leave its body to the code store: no frame and no nested function hold it yet.
+         const KS_RAN = 0b10_0000_0000;
+
++        /// Kitesurf: the body's constants hold at least one nested function, the only `Gc`
++        /// pointers they can hold. Tracing skips the array when it is clear.
++        const HAS_CHILD_FUNCTIONS = 0b100_0000_0000;
++
++        /// Kitesurf: the body's inline caches were built and hold at least one cache, the other
++        /// `Gc` pointers a body can hold. Tracing skips the caches, and the body, when clear.
++        const HAS_IC = 0b1000_0000_0000;
++
++        /// Kitesurf: a numeric loop plan in this block ran, so short loops can probe at
++        /// their first iteration instead of waiting for the eighth.
++        const HAS_NUMERIC_PLAN = 0b1_0000_0000_0000;
++
++        // A reader needs just one bit to select an index or a length.
++        // When ARRAY_READER is clear, the second bit records a rejected body.
++        const INDEX_OR_REJECTED = 0x2000;
++        const ARRAY_READER = 0x4000;
++        #[cfg(not(any(feature = "trace", feature = "fuzz")))]
++        const PREDICATE = 0x8000;
++        #[cfg(not(any(feature = "trace", feature = "fuzz")))]
++        const FLAG_UPDATE = Self::PREDICATE.bits() | Self::ARRAY_READER.bits();
++        /// Kitesurf: straight-line numeric plan (distinguished from `FLAG_UPDATE` by
++        /// `HAS_NUMERIC_PLAN`, which loop-free flag-update methods never set).
++        #[cfg(not(any(feature = "trace", feature = "fuzz")))]
++        const STRAIGHT_NUMERIC =
++            Self::HAS_NUMERIC_PLAN.bits() | Self::PREDICATE.bits() | Self::ARRAY_READER.bits();
++
+         /// Trace instruction execution to `stdout`.
+         #[cfg(feature = "trace")]
+         const TRACEABLE = 0b1000_0000_0000_0000;
+@@ -137,6 +163,11 @@ pub struct CodeBlock {
+     /// `[[ThisMode]]`
+     pub(crate) this_mode: ThisMode,
+
++    /// Kitesurf: cached probe state for frame-free base constructors (`0` = unprobed,
++    /// `1` = simple, `2` = rejected). Lives in the padding byte after `this_mode`.
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    pub(crate) simple_construct_state: Cell<u8>,
++
+     /// The function's name, for function objects and call frames; kept beside the body's
+     /// source info so that making a function object reads nothing else.
+     pub(crate) name: JsString,
+@@ -174,8 +205,28 @@ pub(crate) enum BodyState {
+ // edges in the store. A fault-in installs the body only once it is complete.
+ unsafe impl Trace for CodeBlock {
+     custom_trace!(this, mark, {
++        // Most of a bundle's functions never run, so neither of a body's two `Gc` edges is set
++        // for them, and the body is not touched at all.
++        let flags = this.flags.get();
++        if !flags.intersects(CodeBlockFlags::HAS_CHILD_FUNCTIONS | CodeBlockFlags::HAS_IC) {
++            return;
++        }
+         if let Some(body) = this.resident_body() {
+-            mark(body);
++            // A block's nested functions live in its constants, and only a block that has one
++            // needs the array walked; the flag is read off the array when the block is built.
++            if flags.contains(CodeBlockFlags::HAS_CHILD_FUNCTIONS) {
++                for constant in &body.constants {
++                    if let Constant::Function(function) = constant {
++                        mark(function);
++                    }
++                }
++            }
++            // The caches are built on first use, and the flag is only set once one exists.
++            if flags.contains(CodeBlockFlags::HAS_IC) {
++                if let Some(ic) = body.ic.get() {
++                    mark(ic);
++                }
++            }
+         }
+     });
+ }
+@@ -194,24 +245,21 @@ impl std::fmt::Debug for CodeBlock {
+
+ /// Kitesurf: the part of a [`CodeBlock`] that only running it reads: constants, bindings,
+ /// handlers, inline caches, source map and global tables.
+-#[derive(Debug, Trace, Finalize)]
++#[derive(Debug, Finalize)]
+ pub(crate) struct CodeBody {
+     pub(crate) parameter_length: u32,
+
+     pub(crate) register_count: u32,
+
+     /// Used for constructing a `MappedArguments` object.
+-    #[unsafe_ignore_trace]
+     pub(crate) mapped_arguments_binding_indices: ThinVec<Option<u32>>,
+
+     pub(crate) constants: ThinVec<Constant>,
+
+     /// Locators for all bindings in the codeblock.
+-    #[unsafe_ignore_trace]
+     pub(crate) bindings: Box<[BindingLocator]>,
+
+     /// Exception [`Handler`]s.
+-    #[unsafe_ignore_trace]
+     pub(crate) handlers: ThinVec<Handler>,
+
+     /// Property names of the inline caches, by IC index.
+@@ -229,6 +277,34 @@ pub(crate) struct CodeBody {
+     pub(crate) global_vars: Box<[u32]>,
+ }
+
++// SAFETY: `constants` is the only field that can hold a `Gc`, in its `Function` arms, and `ic`
++// holds the caches once they are built; `Constant::String`/`BigInt`/`Scope`, `ic_names`,
++// `source_info` and `global_fns` are all empty traces. This is the conservative form, since a
++// `CodeBlock` reads its flag and skips the constants of a block without nested functions.
++unsafe impl Trace for CodeBody {
++    custom_trace!(this, mark, {
++        for constant in &this.constants {
++            if let Constant::Function(function) = constant {
++                mark(function);
++            }
++        }
++        if let Some(ic) = this.ic.get() {
++            mark(ic);
++        }
++    });
++}
++
++// Kitesurf: wasm32 layout budget (`-Zprint-type-sizes`). `CodeBlock` and its boxed `CodeBody`
++// are allocated once per compiled function, so a growth here moves a block up a malloc slab.
++#[cfg(target_pointer_width = "32")]
++const _: () = {
++    assert!(size_of::<CodeBlock>() <= 96);
++    assert!(size_of::<CodeBody>() <= 72);
++    assert!(size_of::<Constant>() <= 8);
++    assert!(size_of::<Handler>() <= 12);
++    assert!(size_of::<SourceInfo>() <= 4);
++};
++
+ impl CodeBody {
+     /// Kitesurf: the heap bytes this body owns, apart from its source map: the box and the
+     /// arrays. Shared strings, scopes and nested blocks are not its own.
+@@ -247,6 +323,14 @@ impl CodeBody {
+
+ /// ---- `CodeBlock` public API ----
+ impl CodeBlock {
++    // A cold site cannot have a hit. Leave cache allocation and body
++    // faulting to the miss handler, outside the dispatch loop.
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    #[inline(always)]
++    pub(crate) fn initialized_ic(&self, index: usize) -> Option<&InlineCache> {
++        self.resident_body()?.ic.get()?.get(index)
++    }
++
+     /// The inline caches, built from [`Self::ic_names`] the first time any is used.
+     #[inline]
+     pub(crate) fn ic(&self) -> &[InlineCache] {
+@@ -254,6 +338,12 @@ impl CodeBlock {
+         body.ic.get_or_init(|| {
+             let ic: Box<[InlineCache]> =
+                 body.ic_names.iter().cloned().map(InlineCache::new).collect();
++            // Tracing skips the caches, and the body, until this flag says there is one; a block
++            // whose sites are all builtin reads never allocates a cache and keeps skipping.
++            if !ic.is_empty() {
++                let flags = self.flags.get();
++                self.flags.set(flags | CodeBlockFlags::HAS_IC);
++            }
+             self.ks_charge.charge_ic(size_of_val::<[InlineCache]>(&ic));
+             ic
+         })
+@@ -293,6 +383,8 @@ impl CodeBlock {
+             flags: Cell::new(flags),
+             length,
+             this_mode: ThisMode::Global,
++            #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++            simple_construct_state: Cell::new(0),
+             name,
+             text_spanned: SpannedSourceText::new_empty(),
+             bytecode: Bytecode::default(),
+@@ -374,6 +466,8 @@ impl CodeBlock {
+             flags: Cell::new(flags),
+             length,
+             this_mode,
++            #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++            simple_construct_state: Cell::new(0),
+             name,
+             text_spanned,
+             bytecode,
+@@ -413,10 +507,21 @@ impl CodeBlock {
+         bytecode: Bytecode,
+         body: CodeBody,
+     ) -> Self {
++        // A body's nested functions are its only `Gc` pointers, so the flag that lets tracing
++        // skip the constants array is read off the array itself, before the body is boxed.
++        let mut flags = flags;
++        flags.set(
++            CodeBlockFlags::HAS_CHILD_FUNCTIONS,
++            body.constants
++                .iter()
++                .any(|constant| matches!(constant, Constant::Function(_))),
++        );
+         Self {
+             flags: Cell::new(flags),
+             length,
+             this_mode,
++            #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++            simple_construct_state: Cell::new(0),
+             name,
+             text_spanned,
+             bytecode,
+@@ -510,6 +615,32 @@ impl CodeBlock {
+         self.flags.get().has_function_scope()
+     }
+
++    /// Kitesurf: whether a numeric loop plan in this block has executed.
++    #[inline]
++    pub(crate) fn has_numeric_plan(&self) -> bool {
++        self.flags
++            .get()
++            .contains(CodeBlockFlags::HAS_NUMERIC_PLAN)
++    }
++
++    /// Kitesurf: records that a numeric loop plan in this block executed.
++    #[inline]
++    pub(crate) fn set_has_numeric_plan(&self) {
++        let flags = self.flags.get();
++        if !flags.contains(CodeBlockFlags::HAS_NUMERIC_PLAN) {
++            self.flags.set(flags | CodeBlockFlags::HAS_NUMERIC_PLAN);
++        }
++    }
++
++    /// Kitesurf: whether the body's constants hold a nested function, the only `Gc` pointers
++    /// they can hold. `trace` reads the flag directly; only the swap tests read it here.
++    #[cfg(test)]
++    pub(crate) fn has_child_functions(&self) -> bool {
++        self.flags
++            .get()
++            .contains(CodeBlockFlags::HAS_CHILD_FUNCTIONS)
++    }
++
+     /// Find exception [`Handler`] in the code block given the current program counter (`pc`).
+     #[inline]
+     pub(crate) fn find_handler(&self, pc: u32) -> Option<(usize, &Handler)> {
+@@ -1293,6 +1424,101 @@ impl Display for CodeBlock {
+     }
+ }
+
++/// Builds the `OrdinaryFunction` data for a dynamically created function.
++#[cold]
++#[inline(never)]
++fn new_dynamic_ordinary_function(
++    code: Gc<CodeBlock>,
++    script_or_module: Option<ActiveRunnable>,
++    context: &mut Context,
++) -> OrdinaryFunction {
++    OrdinaryFunction::new(
++        code,
++        context.vm.frame().environments.snapshot_for_closure(),
++        script_or_module,
++        context.realm().clone(),
++    )
++}
++
++/// Creates a generator or async generator function object with a fresh prototype property.
++#[cold]
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++fn create_generator_function_object(
++    code: Gc<CodeBlock>,
++    name: JsValue,
++    length: JsValue,
++    prototype: JsObject,
++    is_async: bool,
++    script_or_module: Option<ActiveRunnable>,
++    context: &mut Context,
++) -> JsObject {
++    let function = new_dynamic_ordinary_function(code, script_or_module, context);
++    let generator_prototype = JsObject::from_proto_and_data_with_shared_shape(
++        context.root_shape(),
++        if is_async {
++            context.intrinsics().objects().async_generator()
++        } else {
++            context.intrinsics().objects().generator()
++        },
++        OrdinaryObject,
++    );
++    let mut template = context
++        .intrinsics()
++        .templates()
++        .function_with_prototype_without_proto()
++        .clone();
++    template.set_prototype(prototype);
++    template.create(function, vec![length, name, generator_prototype.into()])
++}
++
++/// Creates an async function object.
++#[cold]
++#[inline(never)]
++fn create_async_function_object(
++    code: Gc<CodeBlock>,
++    name: JsValue,
++    length: JsValue,
++    prototype: JsObject,
++    script_or_module: Option<ActiveRunnable>,
++    context: &mut Context,
++) -> JsObject {
++    let function = new_dynamic_ordinary_function(code, script_or_module, context);
++    let mut template = context
++        .intrinsics()
++        .templates()
++        .function_without_proto()
++        .clone();
++    template.set_prototype(prototype);
++    template.create(function, vec![length, name])
++}
++
++/// Creates an ordinary function object with its constructor prototype pair.
++#[cold]
++#[inline(never)]
++fn create_ordinary_function_object(
++    code: Gc<CodeBlock>,
++    name: JsValue,
++    length: JsValue,
++    prototype: JsObject,
++    script_or_module: Option<ActiveRunnable>,
++    context: &mut Context,
++) -> JsObject {
++    let function = new_dynamic_ordinary_function(code, script_or_module, context);
++    let templates = context.intrinsics().templates();
++    let constructor_prototype = templates
++        .function_prototype()
++        .create(OrdinaryObject, vec![JsValue::undefined()]);
++    let mut template = templates.function_with_prototype_without_proto().clone();
++    template.set_prototype(prototype);
++    let constructor = template.create(
++        function,
++        vec![length, name, constructor_prototype.clone().into()],
++    );
++    constructor_prototype.borrow_mut().properties_mut().storage[0] = constructor.clone().into();
++    constructor
++}
++
+ /// Creates a new function object.
+ ///
+ /// This is used in cases that the prototype is not known if it's [`None`] or [`Some`].
+@@ -1307,66 +1533,26 @@ pub(crate) fn create_function_object(
+     prototype: JsObject,
+     context: &mut Context,
+ ) -> JsObject {
++    let is_async = code.is_async();
++    let is_generator = code.is_generator();
+     let name: JsValue = code.name().clone().into();
+     let length: JsValue = code.length.into();
+-
+     let script_or_module = context.get_active_script_or_module();
+-
+-    let is_async = code.is_async();
+-    let is_generator = code.is_generator();
+-    let function = OrdinaryFunction::new(
+-        code,
+-        context.vm.frame().environments.snapshot_for_closure(),
+-        script_or_module,
+-        context.realm().clone(),
+-    );
+-
+-    let templates = context.intrinsics().templates();
+-
+-    let (mut template, storage, constructor_prototype) = if is_generator {
+-        let prototype = JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            if is_async {
+-                context.intrinsics().objects().async_generator()
+-            } else {
+-                context.intrinsics().objects().generator()
+-            },
+-            OrdinaryObject,
+-        );
+-
+-        (
+-            templates.function_with_prototype_without_proto().clone(),
+-            vec![length, name, prototype.into()],
+-            None,
++    if is_generator {
++        create_generator_function_object(
++            code,
++            name,
++            length,
++            prototype,
++            is_async,
++            script_or_module,
++            context,
+         )
+     } else if is_async {
+-        (
+-            templates.function_without_proto().clone(),
+-            vec![length, name],
+-            None,
+-        )
++        create_async_function_object(code, name, length, prototype, script_or_module, context)
+     } else {
+-        let constructor_prototype = templates
+-            .function_prototype()
+-            .create(OrdinaryObject, vec![JsValue::undefined()]);
+-
+-        let template = templates.function_with_prototype_without_proto();
+-
+-        (
+-            template.clone(),
+-            vec![length, name, constructor_prototype.clone().into()],
+-            Some(constructor_prototype),
+-        )
+-    };
+-
+-    template.set_prototype(prototype);
+-
+-    let constructor = template.create(function, storage);
+-
+-    if let Some(constructor_prototype) = &constructor_prototype {
+-        constructor_prototype.borrow_mut().properties_mut().storage[0] = constructor.clone().into();
++        create_ordinary_function_object(code, name, length, prototype, script_or_module, context)
+     }
+-    constructor
+ }
+
+ /// Creates a new function object.
+@@ -1375,14 +1561,10 @@ pub(crate) fn create_function_object(
+ /// because it constructs the function from a pre-initialized object template,
+ /// with all the properties and prototype set.
+ pub(crate) fn create_function_object_fast(code: Gc<CodeBlock>, context: &mut Context) -> JsObject {
+-    let name: JsValue = code.name().clone().into();
+-    let length: JsValue = code.length.into();
+-
+-    let script_or_module = context.get_active_script_or_module();
+-
+     let is_async = code.is_async();
+     let is_generator = code.is_generator();
+     let has_prototype_property = code.has_prototype_property();
++    let script_or_module = context.get_active_script_or_module();
+     let function = OrdinaryFunction::new(
+         code,
+         context.vm.frame().environments.snapshot_for_closure(),
+@@ -1390,6 +1572,34 @@ pub(crate) fn create_function_object_fast(code: Gc<CodeBlock>, context: &mut Con
+         context.realm().clone(),
+     );
+
++    if is_generator || is_async || !has_prototype_property {
++        return create_cold_function_object_fast(function, is_async, is_generator, context);
++    }
++
++    let name: JsValue = function.code.name().clone().into();
++    let length: JsValue = function.code.length.into();
++    let templates = context.intrinsics().templates();
++    let prototype = templates
++        .function_prototype()
++        .create(OrdinaryObject, vec![JsValue::undefined()]);
++    let constructor = templates
++        .function_with_prototype()
++        .create(function, vec![length, name, prototype.clone().into()]);
++    prototype.borrow_mut().properties_mut().storage[0] = constructor.clone().into();
++    constructor
++}
++
++/// Creates a generator, async, arrow, method or class closure from the fast template path.
++#[cold]
++#[inline(never)]
++fn create_cold_function_object_fast(
++    function: OrdinaryFunction,
++    is_async: bool,
++    is_generator: bool,
++    context: &mut Context,
++) -> JsObject {
++    let name: JsValue = function.code.name().clone().into();
++    let length: JsValue = function.code.length.into();
+     if is_generator {
+         let prototype = JsObject::from_proto_and_data_with_shared_shape(
+             context.root_shape(),
+@@ -1405,7 +1615,6 @@ pub(crate) fn create_function_object_fast(code: Gc<CodeBlock>, context: &mut Con
+         } else {
+             context.intrinsics().templates().generator_function()
+         };
+-
+         template.create(function, vec![length, name, prototype.into()])
+     } else if is_async {
+         context
+@@ -1413,27 +1622,59 @@ pub(crate) fn create_function_object_fast(code: Gc<CodeBlock>, context: &mut Con
+             .templates()
+             .async_function()
+             .create(function, vec![length, name])
+-    } else if !has_prototype_property {
++    } else {
+         context
+             .intrinsics()
+             .templates()
+             .function()
+             .create(function, vec![length, name])
+-    } else {
+-        let prototype = context
+-            .intrinsics()
+-            .templates()
+-            .function_prototype()
+-            .create(OrdinaryObject, vec![JsValue::undefined()]);
++    }
++}
+
+-        let constructor = context
+-            .intrinsics()
+-            .templates()
+-            .function_with_prototype()
+-            .create(function, vec![length, name, prototype.clone().into()]);
++#[cfg(test)]
++mod tests {
++    use super::{CodeBlock, CodeBlockFlags, Constant};
++    use crate::{Context, Script, Source};
++    use boa_gc::Gc;
++
++    /// Compiles `source` and returns the block of its first nested function.
++    fn function_block(context: &mut Context, source: &str) -> Gc<CodeBlock> {
++        let root = Script::parse(Source::from_bytes(source), None, context)
++            .expect("the script parses")
++            .codeblock(context)
++            .expect("the script compiles");
++
++        root.body()
++            .constants
++            .iter()
++            .find_map(|constant| match constant {
++                Constant::Function(function) => Some(function.clone()),
++                _ => None,
++            })
++            .expect("the script declares a function")
++    }
+
+-        prototype.borrow_mut().properties_mut().storage[0] = constructor.clone().into();
++    fn has_ic(block: &CodeBlock) -> bool {
++        block.flags.get().contains(CodeBlockFlags::HAS_IC)
++    }
+
+-        constructor
++    #[test]
++    fn has_ic_flag_tracks_the_caches() {
++        let context = &mut Context::default();
++
++        // A property read gives the block one cache name, so building the caches allocates.
++        let read = function_block(context, "function read(o) { return o.a; }");
++        assert!(!has_ic(&read));
++        assert_eq!(read.ic().len(), 1);
++        assert!(has_ic(&read));
++        // Building them again neither clears nor moves the flag.
++        assert_eq!(read.ic().len(), 1);
++        assert!(has_ic(&read));
++
++        // A block with no property access builds no cache, so it keeps skipping the body.
++        let leaf = function_block(context, "function leaf() { return 1; }");
++        assert!(!has_ic(&leaf));
++        assert!(leaf.ic().is_empty());
++        assert!(!has_ic(&leaf));
+     }
+ }
+diff --git a/src/vm/shadow_stack.rs b/src/vm/shadow_stack.rs
+index ec64996..acdec71 100644
+--- a/src/vm/shadow_stack.rs
++++ b/src/vm/shadow_stack.rs
+@@ -4,7 +4,10 @@ use boa_gc::{Finalize, Trace};
+ use boa_string::JsString;
+ use thin_vec::ThinVec;
+
+-use super::source_info::{NativeSourceInfo, SourceInfo};
++use super::{
++    CallFrame,
++    source_info::{NativeSourceInfo, SourceInfo},
++};
+
+ #[derive(Debug, Default, Clone, Trace, Finalize)]
+ pub(crate) struct Backtrace {
+@@ -134,103 +137,187 @@ impl Display for DisplayShadowEntry<'_> {
+     }
+ }
+
++#[derive(Debug, Clone)]
++struct LiveNativeEntry {
++    function_name: JsString,
++    source_info: NativeSourceInfo,
++    /// `Vm::frames.len()` when the native function was entered.
++    frame_len: u32,
++    /// `Vm::frame().pc` when the native function was entered.
++    caller_pc: u32,
++}
++
+ #[derive(Debug, Default, Clone)]
+ pub(crate) struct ShadowStack {
+-    stack: ThinVec<ShadowEntry>,
++    natives: Vec<LiveNativeEntry>,
++}
++
++#[cold]
++#[inline(never)]
++fn push_native_grow(stack: &mut Vec<LiveNativeEntry>, entry: LiveNativeEntry) {
++    stack.reserve(32);
++    stack.push(entry);
+ }
+
+ impl ShadowStack {
++    #[inline]
+     pub(crate) fn push_native(
+         &mut self,
++        frame_len: u32,
+         last_pc: u32,
+         function_name: JsString,
+         native_source_info: NativeSourceInfo,
+     ) {
+-        // NOTE: pc points to the next opcode, so we offset by -1 to put it within range.
+-        let last_pc = last_pc.saturating_sub(1);
+-
+-        match self.stack.last_mut() {
+-            Some(ShadowEntry::Bytecode { pc, .. }) => *pc = last_pc,
+-            Some(ShadowEntry::Native { source_info, .. }) => *source_info = native_source_info,
+-            _ => {}
++        if let Some(top) = self.natives.last_mut()
++            && top.frame_len == frame_len
++        {
++            top.source_info = native_source_info;
+         }
+-        self.stack.push(ShadowEntry::Native {
+-            function_name: Some(function_name),
++        let entry = LiveNativeEntry {
++            function_name,
+             source_info: native_source_info,
+-        });
++            frame_len,
++            caller_pc: last_pc,
++        };
++        if self.natives.len() < self.natives.capacity() {
++            self.natives.push(entry);
++        } else {
++            push_native_grow(&mut self.natives, entry);
++        }
+     }
+
+-    pub(crate) fn push_bytecode(&mut self, last_pc: u32, source_info: SourceInfo) {
+-        // NOTE: pc points to the next opcode, so we offset by -1 to put it within range.
+-        let last_pc = last_pc.saturating_sub(1);
+-
+-        if let Some(ShadowEntry::Bytecode { pc, .. }) = self.stack.last_mut() {
+-            *pc = last_pc;
++    #[inline(always)]
++    pub(crate) fn pop_native(&mut self) {
++        if let Some(LiveNativeEntry { function_name, .. }) = self.natives.pop() {
++            function_name.drop_ref();
+         }
+-        self.stack
+-            .push(ShadowEntry::Bytecode { pc: 0, source_info });
+     }
+
+-    pub(crate) fn pop(&mut self) -> Option<ShadowEntry> {
+-        self.stack.pop()
++    /// Materializes the last `n` entries of the logical call stack, bottom-up. The logical
++    /// stack interleaves the live bytecode frames (`frames[1..]`) with the native entries
++    /// pushed at each frame depth. `skip_top` drops the most recent entry, and `current_pc`
++    /// overrides the top bytecode frame's pc.
++    #[cold]
++    #[inline(never)]
++    fn recent_entries(
++        &self,
++        n: usize,
++        current_pc: u32,
++        frames: &[CallFrame],
++        skip_top: usize,
++    ) -> ThinVec<ShadowEntry> {
++        let frame_count = frames.len();
++        let capacity = n.min(frame_count.saturating_sub(1) + self.natives.len());
++        let mut stack = ThinVec::with_capacity(capacity);
++        if n == 0 {
++            return stack;
++        }
++        let mut ni = self.natives.len();
++        // Drop natives left behind by a panic unwind that skipped their pop.
++        while ni > 0 && self.natives[ni - 1].frame_len as usize > frame_count {
++            ni -= 1;
++        }
++        let mut skipped = skip_top;
++        let mut remaining = n;
++        for d in (1..=frame_count).rev() {
++            let frame_pc = frames[d - 1].pc;
++            let mut oldest_caller_pc = None;
++            while ni > 0 && self.natives[ni - 1].frame_len as usize == d {
++                ni -= 1;
++                let native = &self.natives[ni];
++                // A native above `frames[d - 1]` froze that frame's pc at entry.
++                if native.caller_pc != frame_pc {
++                    continue;
++                }
++                oldest_caller_pc = Some(native.caller_pc);
++                if skipped > 0 {
++                    skipped -= 1;
++                } else if remaining > 0 {
++                    stack.push(ShadowEntry::Native {
++                        function_name: Some(native.function_name.clone_ref()),
++                        source_info: native.source_info,
++                    });
++                    remaining -= 1;
++                    if remaining == 0 {
++                        break;
++                    }
++                }
++            }
++            if remaining == 0 {
++                break;
++            }
++            if d >= 2 {
++                if skipped > 0 {
++                    skipped -= 1;
++                    continue;
++                }
++                let source_pc = if let Some(pc) = oldest_caller_pc {
++                    pc
++                } else if d == frame_count {
++                    current_pc
++                } else {
++                    frame_pc
++                };
++                stack.push(ShadowEntry::Bytecode {
++                    pc: source_pc.saturating_sub(1),
++                    source_info: frames
++                        .get(d - 1)
++                        .map_or_else(SourceInfo::default, |f| {
++                            f.code_block.body().source_info.clone()
++                        }),
++                });
++                remaining -= 1;
++                if remaining == 0 {
++                    break;
++                }
++            }
++        }
++        stack.reverse();
++        stack
+     }
+
+-    pub(crate) fn take(&self, n: usize, last_pc: u32) -> Backtrace {
+-        let mut stack = self
+-            .stack
+-            .iter()
+-            .rev()
+-            .take(n)
+-            .rev()
+-            .cloned()
+-            .collect::<ThinVec<_>>();
+-
+-        if let Some(ShadowEntry::Bytecode { pc, .. }) = stack.last_mut() {
+-            // NOTE: pc points to the next opcode, so we offset by -1 to put it within range.
+-            *pc = last_pc.saturating_sub(1);
++    #[cold]
++    #[inline(never)]
++    pub(crate) fn take(&self, n: usize, last_pc: u32, frames: &[CallFrame]) -> Backtrace {
++        Backtrace {
++            stack: self.recent_entries(n, last_pc, frames, 0),
+         }
+-        Backtrace { stack }
+     }
+
+-    pub(crate) fn take_and_push(&self, n: usize, last_pc: u32, value: ShadowEntry) -> Backtrace {
+-        let mut stack = self
+-            .stack
+-            .iter()
+-            .rev()
+-            .take(n)
+-            .rev()
+-            .cloned()
+-            .chain(std::iter::once(value))
+-            .collect::<ThinVec<_>>();
+-
+-        let last = stack.len() - 2;
+-        if let Some(ShadowEntry::Bytecode { pc, .. }) = stack.get_mut(last) {
+-            // NOTE: pc points to the next opcode, so we offset by -1 to put it within range.
+-            *pc = last_pc.saturating_sub(1);
+-        }
++    #[cold]
++    #[inline(never)]
++    pub(crate) fn take_and_push(
++        &self,
++        n: usize,
++        last_pc: u32,
++        value: ShadowEntry,
++        frames: &[CallFrame],
++    ) -> Backtrace {
++        let mut stack = self.recent_entries(n, last_pc, frames, 0);
++        stack.push(value);
+         Backtrace { stack }
+     }
+
+-    pub(crate) fn caller_position(&self, n: usize) -> Backtrace {
+-        // NOTE: We push the function that is currently executing, so skip the last one.
+-        let stack = self
+-            .stack
+-            .iter()
+-            .rev()
+-            .skip(1)
+-            .take(n)
+-            .rev()
+-            .cloned()
+-            .collect::<ThinVec<_>>();
+-
+-        Backtrace { stack }
++    #[cold]
++    #[inline(never)]
++    pub(crate) fn caller_position(&self, n: usize, frames: &[CallFrame]) -> Backtrace {
++        Backtrace {
++            stack: self.recent_entries(n, 0, frames, 1),
++        }
+     }
+
+     #[cfg(feature = "native-backtrace")]
+-    pub(crate) fn patch_last_native(&mut self, new_source_info: NativeSourceInfo) {
+-        let Some(ShadowEntry::Native { source_info, .. }) = self.stack.last_mut() else {
++    pub(crate) fn patch_last_native(
++        &mut self,
++        frame_len: u32,
++        new_source_info: NativeSourceInfo,
++    ) {
++        let Some(entry) = self.natives.last_mut() else {
+             return;
+         };
+-        *source_info = new_source_info;
++        if entry.frame_len != frame_len {
++            return;
++        }
++        entry.source_info = new_source_info;
+     }
+ }
+diff --git a/src/vm/source_info/mod.rs b/src/vm/source_info/mod.rs
+index 57043f2..c409746 100644
+--- a/src/vm/source_info/mod.rs
++++ b/src/vm/source_info/mod.rs
+@@ -17,14 +17,24 @@ pub(crate) use builder::SourceMapBuilder;
+ mod tests;
+
+ /// Source information.
+-#[derive(Debug, Default, Clone, Finalize, Trace)]
++#[derive(Debug, Default, Finalize, Trace)]
+ // SAFETY: Nothing in Inner needs tracing, so this is safe.
+ #[boa_gc(unsafe_empty_trace)]
+ pub(crate) struct SourceInfo {
+     inner: Rc<Inner>,
+ }
+
++impl Clone for SourceInfo {
++    #[inline(always)]
++    fn clone(&self) -> Self {
++        Self {
++            inner: Rc::clone(&self.inner),
++        }
++    }
++}
++
+ impl SourceInfo {
++    #[inline]
+     pub(crate) fn new(source_map: SourceMap, function_name: JsString) -> Self {
+         Self {
+             inner: Rc::new(Inner {
+@@ -34,10 +44,12 @@ impl SourceInfo {
+         }
+     }
+
++    #[inline]
+     pub(crate) fn map(&self) -> &SourceMap {
+         &self.inner.map
+     }
+
++    #[inline]
+     pub(crate) fn function_name(&self) -> &JsString {
+         &self.inner.function_name
+     }
+@@ -52,39 +64,111 @@ struct Inner {
+
+ /// Bytecode to source code mapping.
+ ///
+-/// Entries are delta/varint-encoded (about 3-4 bytes each instead of 12),
+-/// with a checkpoint every [`CHECKPOINT_EVERY`] entries so a lookup decodes few.
++/// One buffer holds a 4-byte checkpoint count, that many 16-byte checkpoints
++/// (`pc, offset, line, column`), then the delta/varint-encoded entries (about 3-4 bytes each
++/// instead of 12). A checkpoint every [`CHECKPOINT_EVERY`] entries keeps a lookup to a few
++/// decodes, and the whole map is one allocation.
+ #[derive(Debug, Default, Clone)]
+ pub(crate) struct SourceMap {
+     data: Box<[u8]>,
+-    checkpoints: Box<[Checkpoint]>,
+     path: SourcePath,
+ }
+
++// Kitesurf: wasm32 layout budget (`-Zprint-type-sizes`); one `Inner` is allocated per
++// compiled function, so a growth here costs every block.
++#[cfg(target_pointer_width = "32")]
++const _: () = {
++    assert!(size_of::<SourceMap>() <= 20);
++    assert!(size_of::<SourceInfo>() <= 4);
++};
++
+ const CHECKPOINT_EVERY: usize = 32;
++const HEADER_BYTES: usize = 4;
++const CHECKPOINT_BYTES: usize = 16;
++
++/// Reads a little-endian `u32` from the start of `bytes`, which holds at least four.
++#[inline]
++fn le_u32(bytes: &[u8]) -> u32 {
++    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
++}
+
+ impl SourceMap {
++    fn checkpoint_count(&self) -> usize {
++        if self.data.len() < HEADER_BYTES {
++            0
++        } else {
++            le_u32(&self.data[..HEADER_BYTES]) as usize
++        }
++    }
++
++    fn entries_start(&self) -> usize {
++        HEADER_BYTES + self.checkpoint_count() * CHECKPOINT_BYTES
++    }
++
++    fn entries_data(&self) -> &[u8] {
++        if self.data.len() < HEADER_BYTES {
++            &[]
++        } else {
++            &self.data[self.entries_start()..]
++        }
++    }
++
++    fn checkpoint(&self, index: usize) -> Checkpoint {
++        let at = HEADER_BYTES + index * CHECKPOINT_BYTES;
++        let bytes = &self.data[at..at + CHECKPOINT_BYTES];
++        Checkpoint {
++            pc: le_u32(&bytes[0..4]),
++            offset: le_u32(&bytes[4..8]),
++            line: le_u32(&bytes[8..12]),
++            column: le_u32(&bytes[12..16]),
++        }
++    }
++
+     /// Kitesurf: the heap bytes of the encoded entries and their checkpoints, for the code
+     /// counters. The path is shared with the rest of the script, so it is left out.
+     pub(crate) fn ks_heap_bytes(&self) -> usize {
+-        self.data.len() + size_of_val::<[Checkpoint]>(&self.checkpoints)
++        self.data.len()
+     }
+
+     /// Kitesurf: the encoded entries and checkpoints (`pc, offset, line, column`), for an
+     /// embedder that moves the map out of memory; [`Self::ks_from_parts`] rebuilds it.
+     pub(crate) fn ks_parts(&self) -> (&[u8], impl Iterator<Item = [u32; 4]> + '_) {
+-        let checkpoints = self.checkpoints.iter().map(|c| [c.pc, c.offset, c.line, c.column]);
+-        (&self.data, checkpoints)
++        let checkpoints = (0..self.checkpoint_count()).map(|index| {
++            let c = self.checkpoint(index);
++            [c.pc, c.offset, c.line, c.column]
++        });
++        (self.entries_data(), checkpoints)
+     }
+
+     /// Kitesurf: the map [`Self::ks_parts`] read, rebuilt for `path`, which every block of
+     /// a script shares and so is not stored with each.
+     pub(crate) fn ks_from_parts(data: Box<[u8]>, checkpoints: &[[u32; 4]], path: SourcePath) -> Self {
+-        let checkpoints = checkpoints
+-            .iter()
+-            .map(|&[pc, offset, line, column]| Checkpoint { pc, offset, line, column })
+-            .collect();
+-        Self { data, checkpoints, path }
++        Self::ks_from_parts_slice(&data, checkpoints, path)
++    }
++
++    /// Kitesurf: as [`Self::ks_from_parts`], copying the entries from a borrowed slice so the
++    /// compiler builds the map straight into its single allocation.
++    pub(crate) fn ks_from_parts_slice(
++        data: &[u8],
++        checkpoints: &[[u32; 4]],
++        path: SourcePath,
++    ) -> Self {
++        if checkpoints.is_empty() && data.is_empty() {
++            return Self { data: Box::default(), path };
++        }
++        let mut buf =
++            Vec::with_capacity(HEADER_BYTES + checkpoints.len() * CHECKPOINT_BYTES + data.len());
++        buf.extend_from_slice(&(checkpoints.len() as u32).to_le_bytes());
++        let mut checkpoint = [0u8; CHECKPOINT_BYTES];
++        for &[pc, offset, line, column] in checkpoints {
++            checkpoint[0..4].copy_from_slice(&pc.to_le_bytes());
++            checkpoint[4..8].copy_from_slice(&offset.to_le_bytes());
++            checkpoint[8..12].copy_from_slice(&line.to_le_bytes());
++            checkpoint[12..16].copy_from_slice(&column.to_le_bytes());
++            buf.extend_from_slice(&checkpoint);
++        }
++        buf.extend_from_slice(data);
++        Self { data: buf.into_boxed_slice(), path }
+     }
+ }
+
+@@ -158,42 +242,44 @@ impl Decoder<'_> {
+
+ impl SourceMap {
+     pub(crate) fn new(entries: Box<[Entry]>, path: SourcePath) -> Self {
+-        let mut data = Vec::new();
+-        let mut checkpoints = Vec::with_capacity(entries.len().div_ceil(CHECKPOINT_EVERY));
++        if entries.is_empty() {
++            return Self { data: Box::default(), path };
++        }
++        let count = entries.len().div_ceil(CHECKPOINT_EVERY);
++        let header = HEADER_BYTES + count * CHECKPOINT_BYTES;
++        let mut buf = Vec::with_capacity(header + entries.len() * 4);
++        buf.extend_from_slice(&(count as u32).to_le_bytes());
++        buf.resize(header, 0);
+         let (mut pc, mut line, mut column) = (0u32, 0u32, 0u32);
+         for (i, entry) in entries.iter().enumerate() {
+             if i % CHECKPOINT_EVERY == 0 {
+-                checkpoints.push(Checkpoint {
+-                    pc: entry.pc,
+-                    offset: data.len() as u32,
+-                    line,
+-                    column,
+-                });
++                let at = HEADER_BYTES + (i / CHECKPOINT_EVERY) * CHECKPOINT_BYTES;
++                let offset = (buf.len() - header) as u32;
++                buf[at..at + 4].copy_from_slice(&entry.pc.to_le_bytes());
++                buf[at + 4..at + 8].copy_from_slice(&offset.to_le_bytes());
++                buf[at + 8..at + 12].copy_from_slice(&line.to_le_bytes());
++                buf[at + 12..at + 16].copy_from_slice(&column.to_le_bytes());
+                 // The checkpoint already holds the pc, so the delta restarts from it.
+                 pc = entry.pc;
+             }
+-            write_varint(&mut data, entry.pc - pc);
++            write_varint(&mut buf, entry.pc - pc);
+             pc = entry.pc;
+             match entry.position {
+-                None => write_varint(&mut data, 0),
++                None => write_varint(&mut buf, 0),
+                 Some(p) => {
+-                    write_varint(&mut data, zigzag(i64::from(p.line_number()) - i64::from(line)) + 1);
+-                    write_varint(&mut data, zigzag(i64::from(p.column_number()) - i64::from(column)));
++                    write_varint(&mut buf, zigzag(i64::from(p.line_number()) - i64::from(line)) + 1);
++                    write_varint(&mut buf, zigzag(i64::from(p.column_number()) - i64::from(column)));
+                     line = p.line_number();
+                     column = p.column_number();
+                 }
+             }
+         }
+-        Self {
+-            data: data.into_boxed_slice(),
+-            checkpoints: checkpoints.into_boxed_slice(),
+-            path,
+-        }
++        Self { data: buf.into_boxed_slice(), path }
+     }
+
+     fn decoder(&self, checkpoint: &Checkpoint) -> Decoder<'_> {
+         Decoder {
+-            data: &self.data,
++            data: self.entries_data(),
+             pos: checkpoint.offset as usize,
+             pc: checkpoint.pc,
+             line: checkpoint.line,
+@@ -203,15 +289,16 @@ impl SourceMap {
+
+     /// Every entry, decoded (only the code block printer wants them all).
+     pub(crate) fn entries(&self) -> Vec<Entry> {
+-        let Some(first) = self.checkpoints.first() else {
++        let count = self.checkpoint_count();
++        if count == 0 {
+             return Vec::new();
+-        };
+-        let mut decoder = self.decoder(first);
++        }
++        let mut decoder = self.decoder(&self.checkpoint(0));
+         let mut out = Vec::new();
+         let mut i = 0;
+         while let Some(mut entry) = decoder.next() {
+             if i % CHECKPOINT_EVERY == 0 {
+-                entry.pc = self.checkpoints[i / CHECKPOINT_EVERY].pc;
++                entry.pc = self.checkpoint(i / CHECKPOINT_EVERY).pc;
+                 decoder.pc = entry.pc;
+             }
+             out.push(entry);
+@@ -221,18 +308,30 @@ impl SourceMap {
+     }
+
+     pub(crate) fn find(&self, pc: u32) -> Option<Position> {
+-        let first = self.checkpoints.first()?;
+-        if pc < first.pc {
++        let count = self.checkpoint_count();
++        if count == 0 || pc < self.checkpoint(0).pc {
+             return None;
+         }
+-        let index = self.checkpoints.partition_point(|c| c.pc <= pc) - 1;
+-        let checkpoint = &self.checkpoints[index];
+-        let end = self
+-            .checkpoints
+-            .get(index + 1)
+-            .map_or(self.data.len(), |c| c.offset as usize);
+-        let mut decoder = self.decoder(checkpoint);
+-        decoder.data = &self.data[..end];
++        // The last checkpoint whose `pc` is at or before `pc`.
++        let (mut low, mut high) = (0, count);
++        while low < high {
++            let mid = low.midpoint(high);
++            if self.checkpoint(mid).pc <= pc {
++                low = mid + 1;
++            } else {
++                high = mid;
++            }
++        }
++        let index = low - 1;
++        let checkpoint = self.checkpoint(index);
++        let entries = self.entries_data();
++        let end = if index + 1 < count {
++            self.checkpoint(index + 1).offset as usize
++        } else {
++            entries.len()
++        };
++        let mut decoder = self.decoder(&checkpoint);
++        decoder.data = &entries[..end];
+         let mut current = decoder.next()?;
+         while let Some(next) = decoder.next() {
+             if pc < next.pc {
+diff --git a/src/vm/tests.rs b/src/vm/tests.rs
+index bd79df8..0aa5bd6 100644
+--- a/src/vm/tests.rs
++++ b/src/vm/tests.rs
+@@ -11,6 +11,53 @@ use boa_macros::js_str;
+ use boa_parser::Source;
+ use indoc::indoc;
+
++#[test]
++fn call_frame_layout_keeps_hot_fields_first() {
++    use std::mem::{offset_of, size_of};
++
++    // `repr(C)` keeps the declaration order, so every field a call or return touches is
++    // contiguous at the front of the struct.
++    assert_eq!(offset_of!(CallFrame, code_block), 0);
++    assert_eq!(
++        offset_of!(CallFrame, environments),
++        offset_of!(CallFrame, code_block) + size_of::<boa_gc::Gc<crate::vm::CodeBlock>>()
++    );
++    assert_eq!(
++        offset_of!(CallFrame, realm),
++        offset_of!(CallFrame, environments) + size_of::<crate::environments::EnvironmentStack>()
++    );
++    assert_eq!(
++        offset_of!(CallFrame, pc),
++        offset_of!(CallFrame, realm) + size_of::<crate::realm::Realm>()
++    );
++    assert_eq!(offset_of!(CallFrame, rp), offset_of!(CallFrame, pc) + 4);
++    assert_eq!(offset_of!(CallFrame, fp), offset_of!(CallFrame, rp) + 4);
++    assert_eq!(
++        offset_of!(CallFrame, argument_count),
++        offset_of!(CallFrame, fp) + 4
++    );
++    assert_eq!(
++        offset_of!(CallFrame, env_fp),
++        offset_of!(CallFrame, argument_count) + 4
++    );
++    assert_eq!(
++        offset_of!(CallFrame, flags),
++        offset_of!(CallFrame, env_fp) + 4
++    );
++
++    // The hot fields fit in the first 64-byte cache line...
++    assert!(offset_of!(CallFrame, flags) + 1 <= 64);
++    // ...and the cold loop counter no longer sorts to offset 0.
++    assert!(offset_of!(CallFrame, loop_iteration_count) > offset_of!(CallFrame, flags));
++
++    // The reorder did not grow the `repr(Rust)` layout it replaced (104 bytes on 64-bit,
++    // 72 bytes on wasm32).
++    #[cfg(target_pointer_width = "64")]
++    assert!(size_of::<CallFrame>() <= 104);
++    #[cfg(target_pointer_width = "32")]
++    assert!(size_of::<CallFrame>() <= 72);
++}
++
+ #[test]
+ fn typeof_string() {
+     run_test_actions([TestAction::assert_eq(
+@@ -667,6 +714,104 @@ fn recursion_in_setter_throws_uncatchable_error() {
+         ),
+     ]);
+ }
++/// The first nested function constant of `block`, faulting the body in if it was swapped out.
++fn child_function(block: &crate::vm::CodeBlock) -> Option<boa_gc::Gc<crate::vm::CodeBlock>> {
++    use crate::vm::Constant;
++
++    block.body().constants.iter().find_map(|constant| {
++        if let Constant::Function(function) = constant {
++            Some(function.clone())
++        } else {
++            None
++        }
++    })
++}
++
++/// An in-memory [`crate::CodeStore`] for the swap round trip below.
++#[derive(Default)]
++struct TestStore {
++    values: std::cell::RefCell<Vec<Vec<u8>>>,
++}
++
++impl crate::CodeStore for TestStore {
++    fn min_bytes(&self) -> usize {
++        0
++    }
++
++    fn put(&self, bytes: &[u8]) -> Option<u32> {
++        let mut values = self.values.borrow_mut();
++        values.push(bytes.to_vec());
++        Some(values.len() as u32 - 1)
++    }
++
++    fn read(&self, key: u32, offset: usize, len: usize, out: &mut Vec<u8>) -> bool {
++        let values = self.values.borrow();
++        let Some(bytes) = values.get(key as usize).and_then(|v| v.get(offset..offset + len)) else {
++            return false;
++        };
++        out.extend_from_slice(bytes);
++        true
++    }
++
++    fn release(&self, _key: u32, _len: usize) {}
++
++    fn flush(&self) {}
++}
++
++#[test]
++fn code_block_child_function_flag_survives_a_body_swap() {
++    use crate::Script;
++    use rustc_hash::FxHashSet;
++    use std::rc::Rc;
++
++    let context = &mut Context::default();
++    let script = Script::parse(
++        Source::from_bytes(
++            "function outer() { function middle() { function leaf() { return 1; } \
++             return leaf; } return middle; }",
++        ),
++        None,
++        context,
++    )
++    .expect("the script parses");
++    let root = script.codeblock(context).expect("the script compiles");
++
++    let outer = child_function(&root).expect("`outer` is a constant of the script");
++    let middle = child_function(&outer).expect("`middle` is a constant of `outer`");
++    let leaf = child_function(&middle).expect("`leaf` is a constant of `middle`");
++    assert!(outer.has_child_functions());
++    assert!(middle.has_child_functions());
++    assert!(!leaf.has_child_functions());
++
++    // A block with a captured scope but no nested function keeps the flag clear.
++    let plain = Script::parse(
++        Source::from_bytes("function plain() { const x = 1; return x; }"),
++        None,
++        context,
++    )
++    .expect("the script parses")
++    .codeblock(context)
++    .expect("the script compiles");
++    let plain = child_function(&plain).expect("`plain` is a constant of the script");
++    assert!(!plain.has_child_functions());
++
++    // A swap writes each block's flags with its record and a fault-in reads them back; tracing
++    // decides whether to walk a body's constants from that flag, so it must survive.
++    let store = Rc::new(TestStore::default());
++    crate::ks_set_code_store(Some(store.clone()));
++    let outside = FxHashSet::default();
++    assert!(crate::ks_body::swap_out(&outer, store.as_ref(), &outside) > 0);
++    assert!(outer.body_desc().is_some());
++
++    let middle = child_function(&outer).expect("the fault-in rebuilds `middle`");
++    assert!(middle.has_child_functions());
++    let leaf = child_function(&middle).expect("the fault-in rebuilds `leaf`");
++    assert!(!leaf.has_child_functions());
++    assert_eq!(leaf.length, 0);
++
++    crate::ks_set_code_store(None);
++}
++
+ #[test]
+ fn prototype_property_inline_cache() {
+     run_test_actions([
+@@ -1089,3 +1234,41 @@ fn gc_collects_a_cycle_held_only_by_traced_handles() {
+     );
+ }
+
++/// The same-realm `PointerFn` path of `native_function_call` records the callee's name on the
++/// shadow stack and pops it on return, so `Error.stack` names a native frame, the frames
++/// around it, and nothing a finished native call left behind.
++#[test]
++fn native_frames_keep_their_stack_entries() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (() => {
++                function capture() { return new Error("boom").stack; }
++                // A native frame between two bytecode frames.
++                const mapped = [1].map(capture)[0];
++                if (!mapped.startsWith("Error: boom")) return 1;
++                if (!mapped.includes("at map (native)")) return 2;
++                if (!mapped.includes("at capture")) return 3;
++                // A native callback re-enters the VM: the inner native's frame is gone once
++                // it returned, and the outer native's frame is still there.
++                function inner() { return Math.max(1, 2); }
++                const nested = [1].map(() => {
++                    if (inner() !== 2) return "inner";
++                    return new Error("nested").stack;
++                })[0];
++                if (!nested.includes("at map (native)")) return 4;
++                if (nested.includes("at max (native)")) return 5;
++                // A throwing native pops its shadow entry as well.
++                try { JSON.parse("{"); } catch (e) {}
++                if (new Error("after").stack.includes("at parse (native)")) return 6;
++                // `Function.prototype.call` rewrites the calling convention instead of
++                // running a frame of its own, and the callee still gets its `this`.
++                function readThis() { return this.value; }
++                if (readThis.call({ value: 42 }) !== 42) return 7;
++                if (readThis.call({ value: 43 }, 1) !== 43) return 8;
++                return 0;
++            })()
++        "#},
++        JsValue::new(0),
++    )]);
++}
++

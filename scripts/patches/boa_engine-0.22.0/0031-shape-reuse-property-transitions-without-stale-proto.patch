@@ -1,0 +1,3193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 13:00:39 +0000
+Subject: [PATCH] shape: reuse property transitions without stale prototype
+ reads
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Shape changes can invalidate inherited reads even when the receiver is unchanged. Track affected holders and keep descriptor attributes intact when rebuilding a shared shape.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/object/shape/mod.rs                       |  103 +-
+ src/object/shape/property_table.rs            | 1211 ++++++++++++++++-
+ .../shape/shared_shape/forward_transition.rs  |  396 +++++-
+ src/object/shape/shared_shape/mod.rs          |  511 ++++---
+ src/object/shape/shared_shape/template.rs     |   24 +-
+ src/object/shape/shared_shape/tests.rs        |  158 ++-
+ src/object/shape/unique_shape.rs              |  134 +-
+ 7 files changed, 2116 insertions(+), 421 deletions(-)
+
+diff --git a/src/object/shape/mod.rs b/src/object/shape/mod.rs
+index bfb7b51..7d3e4e8 100644
+--- a/src/object/shape/mod.rs
++++ b/src/object/shape/mod.rs
+@@ -14,7 +14,7 @@ use std::fmt::Debug;
+
+ use boa_gc::{Finalize, Trace};
+
+-use crate::property::PropertyKey;
++use crate::{JsObject, property::PropertyKey};
+
+ use self::{
+     shared_shape::{TransitionKey, WeakSharedShape},
+@@ -59,7 +59,9 @@ pub(crate) struct ChangeTransition<T> {
+ #[derive(Debug, Trace, Finalize, Clone)]
+ enum Inner {
+     Unique(UniqueShape),
+-    Shared(SharedShape),
++    // The bit belongs to the object using this shape, not to every
++    // instance sharing the layout. Unique shapes already expire the epoch.
++    Shared(SharedShape, #[unsafe_ignore_trace] std::cell::Cell<bool>),
+ }
+
+ /// Represents the shape of an object.
+@@ -76,6 +78,22 @@ impl Default for Shape {
+ }
+
+ impl Shape {
++    #[inline]
++    pub(crate) fn watch_holder(&self) {
++        if let Inner::Shared(_, watched) = &self.inner {
++            watched.set(true);
++        }
++    }
++
++    #[inline]
++    pub(crate) fn invalidate_holder(&self) {
++        if let Inner::Shared(_, watched) = &self.inner
++            && watched.get()
++        {
++            boa_gc::bump_sweep_epoch();
++        }
++    }
++
+     /// The max transition count of a [`SharedShape`] from the root node,
+     /// before the shape will be converted into a [`UniqueShape`]
+     ///
+@@ -86,7 +104,7 @@ impl Shape {
+     #[inline]
+     #[must_use]
+     pub const fn is_shared(&self) -> bool {
+-        matches!(self.inner, Inner::Shared(_))
++        matches!(self.inner, Inner::Shared(..))
+     }
+
+     /// Returns `true` if it's a unique shape, `false` otherwise.
+@@ -96,6 +114,15 @@ impl Shape {
+         matches!(self.inner, Inner::Unique(_))
+     }
+
++    #[inline]
++    pub(crate) const fn as_shared(&self) -> Option<&SharedShape> {
++        if let Inner::Shared(shape, _) = &self.inner {
++            return Some(shape);
++        }
++        None
++    }
++
++    #[inline]
+     pub(crate) const fn as_unique(&self) -> Option<&UniqueShape> {
+         if let Inner::Unique(shape) = &self.inner {
+             return Some(shape);
+@@ -108,7 +135,7 @@ impl Shape {
+     /// NOTE: This assumes that there is no property with the given key!
+     pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
+         match &self.inner {
+-            Inner::Shared(shape) => {
++            Inner::Shared(shape, _) => {
+                 let shape = shape.insert_property_transition(key);
+                 if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
+                     return shape.to_unique().into();
+@@ -119,6 +146,24 @@ impl Shape {
+         }
+     }
+
++    /// Reuse a cached insert transition for a writable, enumerable, configurable data property.
++    ///
++    /// `None` for a unique shape, for a missing transition, and for a transition that does not
++    /// add exactly one property, so the caller falls back to `lookup` and
++    /// `insert_property_transition` unchanged.
++    pub(crate) fn try_insert_data_transition(&self, key: &PropertyKey) -> Option<Self> {
++        match &self.inner {
++            Inner::Shared(shape, _) => {
++                let shape = shape.try_insert_data_transition(key)?;
++                if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
++                    return None;
++                }
++                Some(shape.into())
++            }
++            Inner::Unique(_) => None,
++        }
++    }
++
+     /// Create a change attribute property transitions returning [`ChangeTransition`] containing the new [`Shape`]
+     /// and actions to be performed
+     ///
+@@ -128,7 +173,7 @@ impl Shape {
+         key: TransitionKey,
+     ) -> ChangeTransition<Self> {
+         match &self.inner {
+-            Inner::Shared(shape) => {
++            Inner::Shared(shape, _) => {
+                 let change_transition = shape.change_attributes_transition(key);
+                 let shape =
+                     if change_transition.shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
+@@ -150,7 +195,7 @@ impl Shape {
+     /// NOTE: This assumes that there already is a property with the given key!
+     pub(crate) fn remove_property_transition(&self, key: &PropertyKey) -> Self {
+         match &self.inner {
+-            Inner::Shared(shape) => {
++            Inner::Shared(shape, _) => {
+                 let shape = shape.remove_property_transition(key);
+                 if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
+                     return shape.to_unique().into();
+@@ -164,7 +209,7 @@ impl Shape {
+     /// Create a prototype transitions returning the new transitioned [`Shape`].
+     pub(crate) fn change_prototype_transition(&self, prototype: JsPrototype) -> Self {
+         match &self.inner {
+-            Inner::Shared(shape) => {
++            Inner::Shared(shape, _) => {
+                 let shape = shape.change_prototype_transition(prototype);
+                 if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
+                     return shape.to_unique().into();
+@@ -179,16 +224,37 @@ impl Shape {
+     #[must_use]
+     pub fn prototype(&self) -> JsPrototype {
+         match &self.inner {
+-            Inner::Shared(shape) => shape.prototype(),
++            Inner::Shared(shape, _) => shape.prototype(),
+             Inner::Unique(shape) => shape.prototype(),
+         }
+     }
+
++    /// Calls `f` with the prototype, without cloning the [`JsObject`].
++    #[inline]
++    pub(crate) fn with_prototype<R>(&self, f: impl FnOnce(Option<&JsObject>) -> R) -> R {
++        match &self.inner {
++            Inner::Shared(shape, _) => f(shape.prototype_ref()),
++            Inner::Unique(shape) => shape.with_prototype(f),
++        }
++    }
++
++    /// The mutation counter of a unique shape, or `0` for a shared shape.
++    ///
++    /// An inline cache records this next to the address of a prototype hop: a shared shape is
++    /// immutable, so its address alone is proof, while a unique shape mutates in place.
++    #[inline]
++    pub(crate) fn unique_version(&self) -> u32 {
++        match &self.inner {
++            Inner::Shared(..) => 0,
++            Inner::Unique(shape) => shape.version(),
++        }
++    }
++
+     /// Lookup a property in the shape
+     #[inline]
+     pub(crate) fn lookup(&self, key: &PropertyKey) -> Option<Slot> {
+         match &self.inner {
+-            Inner::Shared(shape) => shape.lookup(key),
++            Inner::Shared(shape, _) => shape.lookup(key),
+             Inner::Unique(shape) => shape.lookup(key),
+         }
+     }
+@@ -198,7 +264,7 @@ impl Shape {
+     #[must_use]
+     pub fn keys(&self) -> Vec<PropertyKey> {
+         match &self.inner {
+-            Inner::Shared(shape) => shape.keys(),
++            Inner::Shared(shape, _) => shape.keys(),
+             Inner::Unique(shape) => shape.keys(),
+         }
+     }
+@@ -208,13 +274,14 @@ impl Shape {
+     #[must_use]
+     pub fn to_addr_usize(&self) -> usize {
+         match &self.inner {
+-            Inner::Shared(shape) => shape.to_addr_usize(),
++            Inner::Shared(shape, _) => shape.to_addr_usize(),
+             Inner::Unique(shape) => shape.to_addr_usize(),
+         }
+     }
+ }
+
+ impl From<UniqueShape> for Shape {
++    #[inline]
+     fn from(shape: UniqueShape) -> Self {
+         Self {
+             inner: Inner::Unique(shape),
+@@ -223,9 +290,10 @@ impl From<UniqueShape> for Shape {
+ }
+
+ impl From<SharedShape> for Shape {
++    #[inline]
+     fn from(shape: SharedShape) -> Self {
+         Self {
+-            inner: Inner::Shared(shape),
++            inner: Inner::Shared(shape, std::cell::Cell::new(false)),
+         }
+     }
+ }
+@@ -238,6 +306,15 @@ pub(crate) enum WeakShape {
+ }
+
+ impl WeakShape {
++    /// The mutation counter recorded for a unique shape, or `0` for a shared shape.
++    #[inline]
++    pub(crate) fn unique_version(&self) -> u32 {
++        match self {
++            WeakShape::Shared(_) => 0,
++            WeakShape::Unique(shape) => shape.version(),
++        }
++    }
++
+     /// Return location in memory of the [`Shape`].
+     ///
+     /// Returns `0` if the shape has been freed.
+@@ -263,7 +340,7 @@ impl WeakShape {
+ impl From<&Shape> for WeakShape {
+     fn from(value: &Shape) -> Self {
+         match &value.inner {
+-            Inner::Shared(shape) => WeakShape::Shared(shape.into()),
++            Inner::Shared(shape, _) => WeakShape::Shared(shape.into()),
+             Inner::Unique(shape) => WeakShape::Unique(shape.into()),
+         }
+     }
+diff --git a/src/object/shape/property_table.rs b/src/object/shape/property_table.rs
+index 9aaa8f7..595e97c 100644
+--- a/src/object/shape/property_table.rs
++++ b/src/object/shape/property_table.rs
+@@ -1,26 +1,392 @@
+ use crate::{
++    JsString,
+     object::shape::slot::{Slot, SlotAttributes},
+     property::PropertyKey,
+ };
+-use rustc_hash::{FxBuildHasher, FxHashMap};
+-use std::{cell::RefCell, rc::Rc};
++use boa_string::JsStrVariant;
++use rustc_hash::FxHasher;
++use std::{
++    cell::RefCell,
++    hash::{Hash, Hasher},
++    rc::Rc,
++};
++
++/// Property count at or below which [`PropertyTableInner`] keeps `table` empty and scans `keys`.
++pub(crate) const LINEAR_LOOKUP_LIMIT: usize = 8;
++
++/// Sentinel `pos` marking an unused slot in the open-addressed index table.
++const EMPTY_POS: u32 = u32::MAX;
++
++/// One slot of the open-addressed index table.
++///
++/// `tag` is the folded 32-bit hash of the key at `keys[pos]`, so probes that don't match skip
++/// `PropertyKey::eq`. `pos == EMPTY_POS` marks the slot empty.
++#[derive(Clone, Copy, Debug)]
++struct IndexEntry {
++    tag: u32,
++    pos: u32,
++}
++
++/// 32-bit FxHash multiplier (odd, so it mixes bits bijectively).
++const K: u32 = 0x9e37_79b9;
++
++/// 64-bit FxHash multiplier for hashing four code units per multiply.
++const K64: u64 = 0x517c_c1b7_2722_0a95;
++
++/// Mixes one 32-bit word into a 32-bit FxHash state.
++#[inline(always)]
++fn fx32(h: u32, word: u32) -> u32 {
++    (h.rotate_left(5) ^ word).wrapping_mul(K)
++}
++
++/// Mixes one 64-bit word into a 64-bit FxHash state.
++#[inline(always)]
++fn fx64(h: u64, word: u64) -> u64 {
++    (h.rotate_left(5) ^ word).wrapping_mul(K64)
++}
++
++/// Packs four 16-bit code units into one 64-bit word.
++#[inline(always)]
++fn pack_code_units(a: u16, b: u16, c: u16, d: u16) -> u64 {
++    u64::from(a) | (u64::from(b) << 16) | (u64::from(c) << 32) | (u64::from(d) << 48)
++}
++
++/// Packs four Latin-1 bytes into four 16-bit code-unit lanes of a `u64`, matching
++/// [`pack_code_units`] on the widened bytes.
++#[inline(always)]
++fn pack_latin1(chunk: &[u8; 4]) -> u64 {
++    let x = u64::from(u32::from_le_bytes(*chunk));
++    let v = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF;
++    (v | (v << 8)) & 0x00FF_00FF_00FF_00FF
++}
++
++/// Hashes the trailing one to three Latin-1 code units after a full four-byte chunk.
++#[inline(always)]
++fn hash_latin1_tail(hash: u64, rest: &[u8]) -> u64 {
++    match rest {
++        [] => hash,
++        [a] => fx64(hash, u64::from(*a)),
++        [a, b] => fx64(hash, u64::from(*a) | (u64::from(*b) << 16)),
++        [a, b, c] => fx64(
++            hash,
++            u64::from(*a) | (u64::from(*b) << 16) | (u64::from(*c) << 32),
++        ),
++        _ => hash,
++    }
++}
++
++/// Hashes a short Latin-1 string (up to seven bytes) without a loop.
++#[inline]
++fn hash_latin1_short(bytes: &[u8]) -> u64 {
++    let mut hash = bytes.len() as u64;
++    let (chunks, rest) = bytes.as_chunks::<4>();
++    match chunks {
++        [] => {}
++        [first] => hash = fx64(hash, pack_latin1(first)),
++        _ => {}
++    }
++    hash_latin1_tail(hash, rest)
++}
++
++/// Hashes a Latin-1 string of eight or more bytes, matching the UTF-16 path.
++#[inline(never)]
++fn hash_latin1_long(bytes: &[u8]) -> u64 {
++    let mut hash = bytes.len() as u64;
++    let (chunks, rest) = bytes.as_chunks::<4>();
++    for chunk in chunks {
++        hash = fx64(hash, pack_latin1(chunk));
++    }
++    hash_latin1_tail(hash, rest)
++}
++
++/// Hashes a UTF-16 string the same way as the Latin-1 paths so equal strings get equal tags.
++#[cold]
++#[inline(never)]
++fn hash_utf16(units: &[u16]) -> u64 {
++    let mut hash = units.len() as u64;
++    let (chunks, rest) = units.as_chunks::<4>();
++    for &[a, b, c, d] in chunks {
++        hash = fx64(hash, pack_code_units(a, b, c, d));
++    }
++    match rest {
++        [] => {}
++        [a] => hash = fx64(hash, u64::from(*a)),
++        [a, b] => hash = fx64(hash, u64::from(*a) | (u64::from(*b) << 16)),
++        [a, b, c] => {
++            hash = fx64(
++                hash,
++                u64::from(*a) | (u64::from(*b) << 16) | (u64::from(*c) << 32),
++            );
++        }
++        _ => {}
++    }
++    hash
++}
++
++/// Hashes a string key's code units directly, packing Latin-1 and UTF-16 the same way so equal
++/// strings get the same tag without going through the generic `Hash` impls. Static strings
++/// return inline from `as_str`; the heap fallback keeps its `sret` call out of this path.
++#[inline]
++fn hash_js_string(string: &JsString) -> u64 {
++    if string.is_static() {
++        return hash_str_variant(string.as_str().variant());
++    }
++    hash_js_string_heap(string)
++}
++
++/// Hashes a heap-backed string key through the out-of-line `as_str` dispatch.
++#[inline(never)]
++fn hash_js_string_heap(string: &JsString) -> u64 {
++    hash_str_variant(string.as_str().variant())
++}
++
++/// Hashes a string variant, packing Latin-1 and UTF-16 code units identically.
++#[inline(always)]
++fn hash_str_variant(variant: JsStrVariant<'_>) -> u64 {
++    match variant {
++        JsStrVariant::Latin1(bytes) if bytes.len() <= 7 => hash_latin1_short(bytes),
++        JsStrVariant::Latin1(bytes) => hash_latin1_long(bytes),
++        JsStrVariant::Utf16(units) => hash_utf16(units),
++    }
++}
++
++/// Hashes a symbol property key through the generic `Hash` impl, kept out of the string hot path.
++#[cold]
++#[inline(never)]
++fn hash_symbol_property_key(key: &PropertyKey) -> u64 {
++    let mut hasher = FxHasher::default();
++    key.hash(&mut hasher);
++    hasher.finish()
++}
++
++/// Folds the 64-bit Fx hash into a 32-bit tag.
++#[inline(never)]
++fn hash_property_key(key: &PropertyKey) -> u32 {
++    let hash = match key {
++        PropertyKey::String(string) => hash_js_string(string),
++        PropertyKey::Index(index) => return fx32(0x517c_c1b7, index.get()),
++        PropertyKey::Symbol(_) => hash_symbol_property_key(key),
++    };
++    (hash ^ (hash >> 32)) as u32
++}
++
++/// Compares a stored key against a string query, keeping the string hot path compact.
++#[inline]
++fn key_matches_string(candidate: &PropertyKey, query: &JsString) -> bool {
++    match candidate {
++        PropertyKey::String(candidate_string) => candidate_string == query,
++        _ => false,
++    }
++}
++
++/// Compares keys for the cold duplicate and table-build checks.
++#[inline(never)]
++fn keys_equal(candidate: &PropertyKey, query: &PropertyKey) -> bool {
++    candidate == query
++}
++
++/// Table capacity for `len` keys: power of two at a <=70% load factor, at least 16.
++#[inline]
++fn required_table_capacity(len: usize) -> usize {
++    (len.saturating_mul(10) / 7).next_power_of_two().max(16)
++}
++
++/// Returns `true` when a power-of-two table of `table_len` slots must grow to hold `len` keys.
++#[inline]
++fn table_needs_grow(table_len: usize, len: usize) -> bool {
++    debug_assert!(table_len >= 16 && table_len.is_power_of_two());
++    len.saturating_mul(10) >= (table_len + 1) * 7
++}
++
++/// An empty open-addressed index table of `capacity` slots.
++#[inline(never)]
++fn empty_index_table(capacity: usize) -> Vec<IndexEntry> {
++    vec![
++        IndexEntry {
++            tag: 0,
++            pos: EMPTY_POS,
++        };
++        capacity
++    ]
++}
+
+ /// The internal representation of [`PropertyTable`].
++///
++/// `table` indexes `keys` only past [`LINEAR_LOOKUP_LIMIT`]; below that `keys` is scanned and
++/// `table` stays empty, so small shapes never hash or allocate an index. Both stay in step
++/// through the methods below.
+ #[derive(Default, Debug, Clone)]
+ pub(crate) struct PropertyTableInner {
+-    pub(crate) map: FxHashMap<PropertyKey, (u32, Slot)>,
++    table: Vec<IndexEntry>,
+     pub(crate) keys: Vec<(PropertyKey, Slot)>,
+ }
+
++/// Linear scan for non-string keys in a small table prefix.
++#[cold]
++#[inline(never)]
++fn get_within_non_string(keys: &[(PropertyKey, Slot)], key: &PropertyKey) -> Option<Slot> {
++    keys.iter()
++        .find(|(candidate, _)| keys_equal(candidate, key))
++        .map(|(_, slot)| *slot)
++}
++
++/// Linear scan for non-string keys in a small table.
++#[cold]
++#[inline(never)]
++fn get_linear_non_string(keys: &[(PropertyKey, Slot)], key: &PropertyKey) -> Option<(u32, Slot)> {
++    keys.iter()
++        .enumerate()
++        .find(|(_, (candidate, _))| keys_equal(candidate, key))
++        .map(|(index, (_, slot))| (index as u32, *slot))
++}
++
++/// Linear membership scan for non-string keys in a small table.
++#[cold]
++#[inline(never)]
++fn contains_key_non_string(keys: &[(PropertyKey, Slot)], key: &PropertyKey) -> bool {
++    keys.iter().any(|(candidate, _)| keys_equal(candidate, key))
++}
++
+ impl PropertyTableInner {
+     /// Returns a new table with a given minimum capacity.
++    ///
++    /// A capacity past the linear limit preallocates the index table once, so filling it needs
++    /// no rehash; smaller tables keep the index empty and scan `keys`.
+     pub(crate) fn with_capacity(capacity: usize) -> Self {
++        let table = if capacity > LINEAR_LOOKUP_LIMIT {
++            empty_index_table(required_table_capacity(capacity))
++        } else {
++            Vec::new()
++        };
+         Self {
+-            map: FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher),
++            table,
+             keys: Vec::with_capacity(capacity),
+         }
+     }
+
++    /// Rebuilds `table` from `keys`; only called when the table grows past the linear limit.
++    #[cold]
++    #[inline(never)]
++    fn build_table(&mut self) {
++        let capacity = required_table_capacity(self.keys.len());
++        let mut table = empty_index_table(capacity);
++        let mask = capacity - 1;
++        let keys = &self.keys;
++        for (index, (key, _)) in keys.iter().enumerate() {
++            let tag = hash_property_key(key);
++            let mut slot = (tag as usize) & mask;
++            loop {
++                let entry = table[slot];
++                if entry.pos == EMPTY_POS {
++                    table[slot] = IndexEntry {
++                        tag,
++                        pos: index as u32,
++                    };
++                    break;
++                }
++                if entry.tag == tag && keys_equal(&keys[entry.pos as usize].0, key) {
++                    table[slot].pos = index as u32;
++                    break;
++                }
++                slot = (slot + 1) & mask;
++            }
++        }
++        self.table = table;
++    }
++
++    /// Grows `table` to fit `keys`, reusing the tags already stored in `table` instead of
++    /// hashing every key again.
++    #[cold]
++    #[inline(never)]
++    fn grow_table(&mut self) {
++        let capacity = required_table_capacity(self.keys.len());
++        let mut table = empty_index_table(capacity);
++        let mask = capacity - 1;
++        for entry in &self.table {
++            if entry.pos == EMPTY_POS {
++                continue;
++            }
++            let mut slot = (entry.tag as usize) & mask;
++            while table[slot].pos != EMPTY_POS {
++                slot = (slot + 1) & mask;
++            }
++            table[slot] = *entry;
++        }
++        self.table = table;
++    }
++
++    /// Rebuilds `table` after `keys` removed `removed`, reusing tags and shifting later positions.
++    #[cold]
++    #[inline(never)]
++    fn rebuild_table_after_remove(&mut self, removed: u32) {
++        let capacity = required_table_capacity(self.keys.len());
++        let mut table = empty_index_table(capacity);
++        let mask = capacity - 1;
++        for entry in &self.table {
++            if entry.pos == EMPTY_POS || entry.pos == removed {
++                continue;
++            }
++            let pos = if entry.pos > removed {
++                entry.pos - 1
++            } else {
++                entry.pos
++            };
++            let tag = entry.tag;
++            let mut slot = (tag as usize) & mask;
++            while table[slot].pos != EMPTY_POS {
++                slot = (slot + 1) & mask;
++            }
++            table[slot] = IndexEntry { tag, pos };
++        }
++        self.table = table;
++    }
++
++    /// Finds the table slot and `keys` position of `key`, assuming `table` is non-empty.
++    #[inline(never)]
++    fn find_entry(&self, key: &PropertyKey) -> Option<(usize, u32)> {
++        debug_assert!(!self.table.is_empty());
++        let tag = hash_property_key(key);
++        match key {
++            PropertyKey::String(query) => self.find_entry_string(query, tag),
++            _ => self.find_entry_non_string(key, tag),
++        }
++    }
++
++    /// The string-key probe of [`Self::find_entry`], kept compact for the common property key.
++    #[inline]
++    fn find_entry_string(&self, query: &JsString, tag: u32) -> Option<(usize, u32)> {
++        let mask = self.table.len() - 1;
++        let mut slot = (tag as usize) & mask;
++        loop {
++            let entry = self.table[slot];
++            if entry.pos == EMPTY_POS {
++                return None;
++            }
++            if entry.tag == tag && key_matches_string(&self.keys[entry.pos as usize].0, query) {
++                return Some((slot, entry.pos));
++            }
++            slot = (slot + 1) & mask;
++        }
++    }
++
++    /// The non-string probe of [`Self::find_entry`], kept out of the string hot path.
++    #[cold]
++    #[inline(never)]
++    fn find_entry_non_string(&self, key: &PropertyKey, tag: u32) -> Option<(usize, u32)> {
++        let mask = self.table.len() - 1;
++        let mut slot = (tag as usize) & mask;
++        loop {
++            let entry = self.table[slot];
++            if entry.pos == EMPTY_POS {
++                return None;
++            }
++            if entry.tag == tag && keys_equal(&self.keys[entry.pos as usize].0, key) {
++                return Some((slot, entry.pos));
++            }
++            slot = (slot + 1) & mask;
++        }
++    }
++
+     /// Returns all the keys, in insertion order.
+     pub(crate) fn keys(&self) -> Vec<PropertyKey> {
+         self.keys_cloned_n(self.keys.len() as u32)
+@@ -51,23 +417,221 @@ impl PropertyTableInner {
+         let n = n as usize;
+
+         let mut keys = Vec::with_capacity(n);
+-        let mut map = FxHashMap::default();
+-
+-        for (index, (key, slot)) in self.keys.iter().take(n).enumerate() {
++        for (key, slot) in self.keys.iter().take(n) {
+             keys.push((key.clone(), *slot));
+-            map.insert(key.clone(), (index as u32, *slot));
+         }
+
+-        Self { map, keys }
++        let mut table = Self {
++            table: Vec::new(),
++            keys,
++        };
++        if table.keys.len() > LINEAR_LOOKUP_LIMIT {
++            table.build_table();
++        }
++        table
+     }
+
+     /// Insert a property entry into the table.
+     pub(crate) fn insert(&mut self, key: PropertyKey, attributes: SlotAttributes) {
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::property_inserts(1);
+         let slot = Slot::from_previous(self.keys.last().map(|x| x.1), attributes);
++        if self.keys.len() == self.keys.capacity() {
++            self.insert_growing(key, slot);
++            return;
++        }
+         let index = self.keys.len() as u32;
+-        self.keys.push((key.clone(), slot));
+-        let value = self.map.insert(key, (index, slot));
+-        debug_assert!(value.is_none());
++        self.keys.push((key, slot));
++        if self.table.is_empty() {
++            // A table preallocated by `with_capacity` is never empty, so this only keeps small
++            // default tables scanning `keys`; build the index on the insert that crosses the
++            // limit, backfilling `keys` so the table has one representation from then on.
++            if self.keys.len() > LINEAR_LOOKUP_LIMIT {
++                self.build_table();
++            }
++            return;
++        }
++        self.insert_indexed(index);
++    }
++
++    /// Pushes `key` after growing `keys`; out of line so the hot insert path has no unwind edge.
++    #[cold]
++    #[inline(never)]
++    fn insert_growing(&mut self, key: PropertyKey, slot: Slot) {
++        let index = self.keys.len() as u32;
++        self.keys.push((key, slot));
++        if self.table.is_empty() {
++            if self.keys.len() > LINEAR_LOOKUP_LIMIT {
++                self.build_table();
++            }
++            return;
++        }
++        self.insert_indexed(index);
++    }
++
++    /// Probes the built index for a freshly pushed key and records it.
++    #[inline(never)]
++    fn insert_indexed(&mut self, index: u32) {
++        let tag = hash_property_key(&self.keys[index as usize].0);
++        if table_needs_grow(self.table.len(), self.keys.len()) {
++            self.grow_table();
++        }
++
++        let keys = &self.keys;
++        let table = &mut self.table;
++        let key = &keys[index as usize].0;
++        let mask = table.len() - 1;
++        let mut slot = (tag as usize) & mask;
++        loop {
++            let entry = table[slot];
++            if entry.pos == EMPTY_POS {
++                table[slot] = IndexEntry { tag, pos: index };
++                return;
++            }
++            if entry.tag == tag && keys_equal(&keys[entry.pos as usize].0, key) {
++                // A duplicate insert overwrote the old map entry in release; flag it in debug
++                // builds as the previous `debug_assert!(value.is_none())` did.
++                debug_assert!(false, "duplicate key inserted into PropertyTableInner");
++                table[slot].pos = index;
++                return;
++            }
++            slot = (slot + 1) & mask;
++        }
++    }
++
++    /// Inserts a property entry, returning `Err(key)` if the key is already present.
++    ///
++    /// The presence check and index probe share one hash, and an absent key is appended only
++    /// after the probe confirms it is missing.
++    #[inline(never)]
++    pub(crate) fn insert_new_if_absent(
++        &mut self,
++        key: PropertyKey,
++        attributes: SlotAttributes,
++    ) -> Result<(), PropertyKey> {
++        if self.table.is_empty() {
++            if self.contains_key(&key) {
++                return Err(key);
++            }
++            let slot = Slot::from_previous(self.keys.last().map(|x| x.1), attributes);
++            self.keys.push((key, slot));
++            if self.keys.len() > LINEAR_LOOKUP_LIMIT {
++                self.build_table();
++            }
++            return Ok(());
++        }
++
++        let index = self.keys.len() as u32;
++        let new_slot = Slot::from_previous(self.keys.last().map(|x| x.1), attributes);
++        self.keys.push((key, new_slot));
++        let tag = hash_property_key(&self.keys[index as usize].0);
++        let mask = self.table.len() - 1;
++        let mut slot = (tag as usize) & mask;
++        let duplicate = loop {
++            let entry = self.table[slot];
++            if entry.pos == EMPTY_POS {
++                break false;
++            }
++            if entry.tag == tag
++                && keys_equal(
++                    &self.keys[entry.pos as usize].0,
++                    &self.keys[index as usize].0,
++                )
++            {
++                break true;
++            }
++            slot = (slot + 1) & mask;
++        };
++        if duplicate {
++            let (key, _) = self.keys.pop().expect("the pushed key is present");
++            return Err(key);
++        }
++
++        if table_needs_grow(self.table.len(), self.keys.len()) {
++            self.grow_table();
++            let mask = self.table.len() - 1;
++            slot = (tag as usize) & mask;
++            while self.table[slot].pos != EMPTY_POS {
++                slot = (slot + 1) & mask;
++            }
++        }
++        self.table[slot] = IndexEntry { tag, pos: index };
++        Ok(())
++    }
++
++    /// Removes the key at `index`, preserving insertion order and refreshing `table`.
++    pub(crate) fn remove_at(&mut self, index: usize) {
++        self.keys.remove(index);
++        if self.table.is_empty() {
++            return;
++        }
++        if self.keys.len() > LINEAR_LOOKUP_LIMIT {
++            self.rebuild_table_after_remove(index as u32);
++        } else {
++            self.table = Vec::new();
++        }
++    }
++
++    /// Lookup a property among the first `limit` keys of the table.
++    #[inline]
++    pub(crate) fn get_within(&self, key: &PropertyKey, limit: u32) -> Option<Slot> {
++        let limit = (limit as usize).min(self.keys.len());
++        if limit <= LINEAR_LOOKUP_LIMIT || self.table.is_empty() {
++            let keys = &self.keys[..limit];
++            return match key {
++                PropertyKey::String(query) => {
++                    for (candidate, slot) in keys {
++                        if key_matches_string(candidate, query) {
++                            return Some(*slot);
++                        }
++                    }
++                    None
++                }
++                _ => get_within_non_string(keys, key),
++            };
++        }
++        self.find_entry(key)
++            .and_then(|(_, pos)| ((pos as usize) < limit).then_some(self.keys[pos as usize].1))
++    }
++
++    /// Lookup a property in the whole table.
++    #[inline]
++    pub(crate) fn get(&self, key: &PropertyKey) -> Option<(u32, Slot)> {
++        if self.table.is_empty() {
++            return match key {
++                PropertyKey::String(query) => {
++                    for (index, (candidate, slot)) in self.keys.iter().enumerate() {
++                        if key_matches_string(candidate, query) {
++                            return Some((index as u32, *slot));
++                        }
++                    }
++                    None
++                }
++                _ => get_linear_non_string(&self.keys, key),
++            };
++        }
++        self.find_entry(key)
++            .map(|(_, pos)| (pos, self.keys[pos as usize].1))
++    }
++
++    /// Returns `true` if the table holds `key`.
++    #[inline]
++    pub(crate) fn contains_key(&self, key: &PropertyKey) -> bool {
++        if self.table.is_empty() {
++            return match key {
++                PropertyKey::String(query) => self
++                    .keys
++                    .iter()
++                    .any(|(candidate, _)| key_matches_string(candidate, query)),
++                _ => contains_key_non_string(&self.keys, key),
++            };
++        }
++        self.find_entry(key).is_some()
++    }
++
++    /// Overwrites the attributes of the slot at `index`.
++    pub(crate) fn set_slot_attributes(&mut self, index: usize, attributes: SlotAttributes) {
++        self.keys[index].1.attributes = attributes;
+     }
+ }
+
+@@ -88,7 +652,7 @@ impl PropertyTable {
+     }
+
+     /// Returns the inner representation of a [`PropertyTable`].
+-    pub(super) fn inner(&self) -> &RefCell<PropertyTableInner> {
++    pub(crate) fn inner(&self) -> &RefCell<PropertyTableInner> {
+         &self.inner
+     }
+
+@@ -100,15 +664,31 @@ impl PropertyTable {
+         attributes: SlotAttributes,
+         property_count: u32,
+     ) -> Self {
+-        {
++        let key = {
+             let mut inner = self.inner.borrow_mut();
+-            if (property_count as usize) == inner.keys.len() && !inner.map.contains_key(&key) {
+-                inner.insert(key, attributes);
+-                return self.clone();
++            if (property_count as usize) == inner.keys.len() {
++                match inner.insert_new_if_absent(key, attributes) {
++                    Ok(()) => return self.clone(),
++                    Err(key) => key,
++                }
++            } else {
++                key
+             }
+-        }
++        };
+
+         // property is already present need to make deep clone of property table.
++        self.deep_clone_and_insert(key, attributes, property_count)
++    }
++
++    /// Deep-clones the table to `property_count` keys and inserts the property.
++    #[cold]
++    #[inline(never)]
++    fn deep_clone_and_insert(
++        &self,
++        key: PropertyKey,
++        attributes: SlotAttributes,
++        property_count: u32,
++    ) -> Self {
+         let this = self.deep_clone(property_count);
+         {
+             let mut inner = this.inner.borrow_mut();
+@@ -138,13 +718,10 @@ impl PropertyTable {
+         property_attributes: SlotAttributes,
+     ) {
+         let mut inner = self.inner.borrow_mut();
+-        let Some((index, slot)) = inner.map.get_mut(key) else {
++        let Some((index, _)) = inner.get(key) else {
+             unreachable!("There should already be a property!")
+         };
+-        slot.attributes = property_attributes;
+-        let index = *index as usize;
+-
+-        inner.keys[index].1.attributes = property_attributes;
++        inner.set_slot_attributes(index as usize, property_attributes);
+     }
+
+     /// Get a property from the [`PropertyTable`].
+@@ -154,9 +731,593 @@ impl PropertyTable {
+     /// If it is not in the [`PropertyTable`].
+     pub(crate) fn get_expect(&self, key: &PropertyKey) -> Slot {
+         let inner = self.inner.borrow();
+-        let Some((_, slot)) = inner.map.get(key) else {
++        let Some((_, slot)) = inner.get(key) else {
+             unreachable!("There should already be a property!")
+         };
+-        *slot
++        slot
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{LINEAR_LOOKUP_LIMIT, PropertyTableInner, hash_property_key, required_table_capacity};
++    use crate::{
++        JsString, JsSymbol,
++        object::shape::{
++            Shape, UniqueShape,
++            shared_shape::{SharedShape, TransitionKey},
++            slot::SlotAttributes,
++        },
++        property::PropertyKey,
++    };
++    use boa_string::{JsStr, JsStrVariant};
++    use std::collections::HashMap;
++
++    fn key(name: &str) -> PropertyKey {
++        JsString::from(name).into()
++    }
++
++    #[test]
++    fn latin1_and_utf16_strings_hash_identically() {
++        for len in [0usize, 1, 2, 3, 4, 5, 8, 9, 17] {
++            let units: Vec<u16> = (0..len).map(|i| 0xE0 + (i as u16 % 16)).collect();
++            let bytes: Vec<u8> = units.iter().map(|&unit| unit as u8).collect();
++            let latin1 = JsString::from(JsStr::latin1(&bytes));
++            let utf16 = JsString::from(JsStr::utf16(&units));
++            if len > 0 {
++                assert!(matches!(latin1.as_str().variant(), JsStrVariant::Latin1(_)));
++                assert!(matches!(utf16.as_str().variant(), JsStrVariant::Utf16(_)));
++            }
++            assert_eq!(
++                hash_property_key(&PropertyKey::from(latin1)),
++                hash_property_key(&PropertyKey::from(utf16)),
++                "len {len}"
++            );
++        }
++    }
++
++    /// A data property: width 1, so slot indices follow insertion order.
++    const DATA: SlotAttributes = SlotAttributes::WRITABLE
++        .union(SlotAttributes::ENUMERABLE)
++        .union(SlotAttributes::CONFIGURABLE);
++
++    const NAMES: [&str; 16] = [
++        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
++    ];
++
++    #[test]
++    fn small_tables_never_build_the_table() {
++        let mut table = PropertyTableInner::default();
++        for (i, name) in NAMES.iter().take(LINEAR_LOOKUP_LIMIT).enumerate() {
++            table.insert(key(name), DATA);
++            assert_eq!(
++                table.table.capacity(),
++                0,
++                "the index table stays unallocated at {} keys",
++                i + 1
++            );
++        }
++
++        for (i, name) in NAMES.iter().take(LINEAR_LOOKUP_LIMIT).enumerate() {
++            assert_eq!(
++                table.get(&key(name)),
++                Some((i as u32, table.keys[i].1)),
++                "{name} should be found by the linear scan"
++            );
++            assert!(table.contains_key(&key(name)));
++            assert_eq!(
++                table.get_within(&key(name), LINEAR_LOOKUP_LIMIT as u32),
++                Some(table.keys[i].1)
++            );
++        }
++        assert!(table.get(&key("missing")).is_none());
++        assert!(!table.contains_key(&key("missing")));
++        assert!(
++            table
++                .get_within(&key("h"), (LINEAR_LOOKUP_LIMIT - 1) as u32)
++                .is_none(),
++            "a lower limit excludes the keys after it"
++        );
++        assert!(table.get_within(&key("a"), 0).is_none());
++    }
++
++    #[test]
++    fn with_capacity_starts_with_empty_table() {
++        let mut small = PropertyTableInner::with_capacity(LINEAR_LOOKUP_LIMIT);
++        assert_eq!(small.table.capacity(), 0);
++        for name in NAMES.iter().take(LINEAR_LOOKUP_LIMIT) {
++            small.insert(key(name), DATA);
++            assert_eq!(small.table.capacity(), 0);
++        }
++        small.insert(key("i"), DATA);
++        assert_eq!(
++            small.table.len(),
++            required_table_capacity(LINEAR_LOOKUP_LIMIT + 1)
++        );
++        assert_eq!(small.get(&key("i")).map(|(index, _)| index), Some(8));
++
++        let mut table = PropertyTableInner::with_capacity(32);
++        assert_eq!(table.table.len(), required_table_capacity(32));
++        assert!(
++            table
++                .table
++                .iter()
++                .all(|entry| entry.pos == super::EMPTY_POS)
++        );
++        let allocated = table.table.as_ptr();
++        for i in 0..32u32 {
++            table.insert(key(&format!("p{i}")), DATA);
++            assert_eq!(
++                table.table.as_ptr(),
++                allocated,
++                "a preallocated table must not rehash while filling at {i}"
++            );
++            assert_eq!(table.table.len(), required_table_capacity(32));
++        }
++        for i in 0..32u32 {
++            let name = key(&format!("p{i}"));
++            assert_eq!(
++                table.get(&name).map(|(index, _)| index),
++                Some(i),
++                "p{i} should be found in the preallocated table"
++            );
++            assert_eq!(table.get_within(&name, 32).map(|slot| slot.index), Some(i));
++        }
++        assert!(table.get(&key("missing")).is_none());
++        assert!(!table.contains_key(&key("p32")));
++    }
++
++    #[test]
++    fn preallocated_small_table_has_no_duplicate_entries() {
++        // Negative control: the preallocated path still hashes and probes every key, so a
++        // missing key cannot match and a grown default table agrees with it.
++        let mut preallocated = PropertyTableInner::with_capacity(32);
++        let mut default = PropertyTableInner::default();
++        for name in NAMES.iter().take(12) {
++            preallocated.insert(key(name), DATA);
++            default.insert(key(name), DATA);
++        }
++        for name in NAMES {
++            assert_eq!(
++                preallocated.get(&key(name)),
++                default.get(&key(name)),
++                "{name}"
++            );
++        }
++        assert!(preallocated.get(&key("missing")).is_none());
++    }
++
++    #[test]
++    fn crossing_the_limit_builds_the_table() {
++        let mut table = PropertyTableInner::default();
++        for (i, name) in NAMES.iter().enumerate() {
++            table.insert(key(name), DATA);
++            if i + 1 > LINEAR_LOOKUP_LIMIT {
++                assert!(
++                    table.table.capacity() > 0,
++                    "the index table is built at {} keys",
++                    i + 1
++                );
++                assert_eq!(
++                    table.table.len(),
++                    required_table_capacity(i + 1),
++                    "table capacity at {} keys",
++                    i + 1
++                );
++            } else {
++                assert_eq!(table.table.capacity(), 0);
++            }
++        }
++
++        for (i, name) in NAMES.iter().enumerate() {
++            assert_eq!(
++                table.get(&key(name)).map(|(index, _)| index),
++                Some(i as u32)
++            );
++            assert_eq!(
++                table
++                    .get_within(&key(name), NAMES.len() as u32)
++                    .map(|slot| slot.index),
++                Some(i as u32)
++            );
++        }
++
++        // A parent shape sharing a grown table still only sees its own prefix.
++        assert!(table.get_within(&key("p"), 4).is_none());
++        assert_eq!(
++            table.get_within(&key("d"), 4).map(|slot| slot.index),
++            Some(3)
++        );
++        assert!(table.get_within(&key("p"), 12).is_none());
++        assert_eq!(
++            table.get_within(&key("k"), 12).map(|slot| slot.index),
++            Some(10)
++        );
++
++        assert_eq!(table.clone_count(4).table.capacity(), 0);
++        assert!(table.clone_count(12).table.capacity() > 0);
++        assert_eq!(
++            table.clone_count(12).get(&key("l")).map(|(index, _)| index),
++            Some(11)
++        );
++        assert!(table.clone_count(12).get(&key("m")).is_none());
++    }
++
++    #[test]
++    fn large_table_resizes_and_keeps_lookups() {
++        let count = 200u32;
++        let mut table = PropertyTableInner::default();
++        for i in 0..count {
++            let name = format!("prop{i}");
++            table.insert(key(&name), DATA);
++            let len = table.keys.len();
++            if len > LINEAR_LOOKUP_LIMIT {
++                assert_eq!(table.table.len(), required_table_capacity(len));
++                assert!(table.table.len().is_power_of_two());
++                assert!(table.table.len() >= 16);
++                assert!(
++                    table.table.len() >= len,
++                    "table must have room for {len} keys"
++                );
++            } else {
++                assert_eq!(table.table.capacity(), 0);
++            }
++        }
++
++        for i in 0..count {
++            let name = format!("prop{i}");
++            assert_eq!(
++                table
++                    .get(&key(&name))
++                    .map(|(index, slot)| (index, slot.index)),
++                Some((i, i)),
++                "{name}"
++            );
++            assert!(table.contains_key(&key(&name)));
++        }
++        assert!(table.get(&key("prop999")).is_none());
++        assert!(table.get(&key("prop-1")).is_none());
++
++        // Resizing never reorders the keys.
++        for i in 0..count {
++            let name = format!("prop{i}");
++            assert_eq!(table.keys[i as usize].0, key(&name));
++            assert_eq!(table.keys[i as usize].1.index, i);
++        }
++    }
++
++    #[test]
++    fn get_within_never_returns_positions_past_limit() {
++        let count = 40u32;
++        let mut table = PropertyTableInner::default();
++        for i in 0..count {
++            table.insert(key(&format!("w{i}")), DATA);
++        }
++        assert!(!table.table.is_empty());
++
++        for i in 0..count {
++            let name = key(&format!("w{i}"));
++            for limit in 0..=count {
++                let expected = (i < limit).then(|| table.keys[i as usize].1);
++                assert_eq!(
++                    table.get_within(&name, limit),
++                    expected,
++                    "key at {i} with limit {limit}"
++                );
++            }
++        }
++        // Missing keys never match, even when the limit exceeds the key count.
++        assert!(table.get_within(&key("missing"), count).is_none());
++    }
++
++    #[test]
++    fn clone_count_preserves_order_slots_and_table() {
++        let mut table = PropertyTableInner::default();
++        for name in NAMES.iter().take(12) {
++            table.insert(key(name), DATA);
++        }
++
++        for n in [0u32, 1, 4, 8, 9, 12, 20] {
++            let cloned = table.clone_count(n);
++            let expected_len = n.min(12) as usize;
++            assert_eq!(cloned.keys.len(), expected_len, "n={n}");
++            if expected_len <= LINEAR_LOOKUP_LIMIT {
++                assert_eq!(cloned.table.capacity(), 0, "n={n}");
++            } else {
++                assert_eq!(cloned.table.len(), required_table_capacity(expected_len));
++            }
++            for i in 0..expected_len {
++                let name = key(NAMES[i]);
++                assert_eq!(
++                    cloned.get(&name),
++                    Some((i as u32, table.keys[i].1)),
++                    "n={n} key {i}"
++                );
++                assert_eq!(
++                    cloned.get_within(&name, expected_len as u32),
++                    Some(table.keys[i].1)
++                );
++            }
++            for name in NAMES.iter().skip(expected_len).take(12 - expected_len) {
++                assert!(cloned.get(&key(name)).is_none(), "n={n} {name}");
++            }
++            assert_eq!(cloned.keys_cloned_n(n), table.keys_cloned_n(n));
++        }
++    }
++
++    #[test]
++    fn remove_at_refreshes_table_and_clears_below_limit() {
++        let mut table = PropertyTableInner::default();
++        for name in NAMES.iter().take(12) {
++            table.insert(key(name), DATA);
++        }
++        assert!(!table.table.is_empty());
++
++        table.remove_at(3); // "d"
++        assert_eq!(table.keys.len(), 11);
++        assert!(!table.table.is_empty());
++        assert!(table.get(&key("d")).is_none());
++        for (expected, name) in ["a", "b", "c", "e", "f", "g", "h", "i", "j", "k", "l"]
++            .iter()
++            .enumerate()
++        {
++            assert_eq!(
++                table.get(&key(name)).map(|(index, _)| index),
++                Some(expected as u32),
++                "{name}"
++            );
++        }
++
++        for _ in 0..3 {
++            table.remove_at(table.keys.len() - 1);
++        }
++        assert_eq!(table.keys.len(), LINEAR_LOOKUP_LIMIT);
++        assert_eq!(table.table.capacity(), 0);
++        for name in ["a", "b", "c", "e", "f", "g", "h", "i"] {
++            assert!(table.get(&key(name)).is_some(), "{name}");
++        }
++        assert!(table.get(&key("d")).is_none());
++        assert!(table.get(&key("missing")).is_none());
++
++        table.insert(key("q"), DATA);
++        assert_eq!(table.keys.len(), LINEAR_LOOKUP_LIMIT + 1);
++        assert!(!table.table.is_empty());
++        assert_eq!(
++            table.get(&key("q")).map(|(index, _)| index),
++            Some(LINEAR_LOOKUP_LIMIT as u32)
++        );
++    }
++
++    #[test]
++    fn set_slot_attributes_updates_lookups() {
++        let mut table = PropertyTableInner::default();
++        for name in NAMES.iter().take(12) {
++            table.insert(key(name), DATA);
++        }
++        let accessor = SlotAttributes::GET | SlotAttributes::SET;
++        table.set_slot_attributes(5, accessor);
++        assert_eq!(table.get(&key("f")).unwrap().1.attributes, accessor);
++        assert_eq!(
++            table.get_within(&key("f"), 12).unwrap().attributes,
++            accessor
++        );
++        assert_eq!(
++            table.get(&key("g")).unwrap().1.attributes,
++            DATA,
++            "neighbours are unchanged"
++        );
++    }
++
++    #[test]
++    fn mixed_key_kinds_and_insertion_order() {
++        let mut table = PropertyTableInner::default();
++        let symbol = JsSymbol::new(None).unwrap();
++        let keys = vec![
++            PropertyKey::from(7u32),
++            key("alpha"),
++            PropertyKey::Symbol(symbol.clone()),
++            PropertyKey::from(42u32),
++            key("beta"),
++        ];
++        for k in &keys {
++            table.insert(k.clone(), DATA);
++        }
++        for i in 8..30u32 {
++            table.insert(key(&format!("extra{i}")), DATA);
++        }
++        assert!(!table.table.is_empty());
++
++        for (i, k) in keys.iter().enumerate() {
++            assert_eq!(
++                table.get(k).map(|(index, slot)| (index, slot.index)),
++                Some((i as u32, i as u32))
++            );
++        }
++        assert!(table.get(&PropertyKey::from(8u32)).is_none());
++        assert!(
++            table
++                .get(&PropertyKey::Symbol(JsSymbol::new(None).unwrap()))
++                .is_none()
++        );
++
++        let cloned_keys = table.keys_cloned_n(5);
++        assert_eq!(cloned_keys[0], key("alpha"));
++        assert_eq!(cloned_keys[1], key("beta"));
++        assert_eq!(cloned_keys[2], PropertyKey::Symbol(symbol));
++        assert_eq!(
++            cloned_keys.len(),
++            3,
++            "index keys are not returned by keys_cloned_n"
++        );
++    }
++
++    #[test]
++    fn hash_tag_collisions_use_linear_probing() {
++        let mut seen: HashMap<u32, String> = HashMap::new();
++        let mut collision = None;
++        for i in 0..1_000_000u32 {
++            let name = format!("collide{i}");
++            let tag = hash_property_key(&key(&name));
++            if let Some(previous) = seen.insert(tag, name.clone()) {
++                collision = Some((previous, name, tag));
++                break;
++            }
++        }
++        let (first, second, tag) = collision.expect("two keys should share a folded tag");
++        assert_ne!(first, second);
++
++        let mut table = PropertyTableInner::default();
++        table.insert(key(&first), DATA);
++        for i in 0..12 {
++            table.insert(key(&format!("filler{i}")), DATA);
++        }
++        table.insert(key(&second), DATA);
++        assert!(!table.table.is_empty());
++        assert_eq!(hash_property_key(&key(&first)), tag);
++        assert_eq!(hash_property_key(&key(&second)), tag);
++
++        let first_pos = table.get(&key(&first)).unwrap().0;
++        let second_pos = table.get(&key(&second)).unwrap().0;
++        assert_eq!(first_pos, 0);
++        assert_eq!(second_pos, 13);
++        assert_eq!(table.get(&key(&second)).unwrap().1.index, 13);
++        assert!(table.get_within(&key(&second), 13).is_none());
++        assert_eq!(table.get_within(&key(&second), 14).unwrap().index, 13);
++        assert!(table.get(&key("collide_missing")).is_none());
++    }
++
++    #[test]
++    fn parent_shape_lookup_ignores_child_properties() {
++        let mut shape = SharedShape::root();
++        let mut shapes = Vec::new();
++        for name in NAMES {
++            shape = shape.insert_property_transition(TransitionKey {
++                property_key: key(name),
++                attributes: DATA,
++            });
++            shapes.push(shape.clone());
++        }
++
++        let parent: Shape = shapes[3].clone().into();
++        let full: Shape = shapes[NAMES.len() - 1].clone().into();
++        for (i, name) in NAMES.iter().enumerate() {
++            assert_eq!(
++                parent.lookup(&key(name)).is_some(),
++                i < 4,
++                "{name} visibility in a 4-property parent"
++            );
++            assert!(full.lookup(&key(name)).is_some(), "{name} in the child");
++        }
++        assert_eq!(parent.lookup(&key("d")).map(|slot| slot.index), Some(3));
++        assert_eq!(full.lookup(&key("p")).map(|slot| slot.index), Some(15));
++    }
++
++    #[test]
++    fn unique_shape_small_table_mutations() {
++        let mut shape = UniqueShape::new(None, PropertyTableInner::default());
++        for name in NAMES.iter().take(4) {
++            shape = shape.insert_property_transition(TransitionKey {
++                property_key: key(name),
++                attributes: DATA,
++            });
++        }
++        for (i, name) in NAMES.iter().take(4).enumerate() {
++            assert_eq!(
++                shape.lookup(&key(name)).map(|slot| slot.index),
++                Some(i as u32)
++            );
++        }
++        assert!(shape.lookup(&key("missing")).is_none());
++
++        // Deleting a middle property shifts the slots after it.
++        let shape = shape.remove_property_transition(&key("b"));
++        assert!(shape.lookup(&key("b")).is_none());
++        assert_eq!(shape.lookup(&key("a")).map(|slot| slot.index), Some(0));
++        assert_eq!(shape.lookup(&key("c")).map(|slot| slot.index), Some(1));
++        assert_eq!(shape.lookup(&key("d")).map(|slot| slot.index), Some(2));
++
++        // A data -> accessor change widens the slot and shifts the ones after it.
++        let change = shape.change_attributes_transition(&TransitionKey {
++            property_key: key("c"),
++            attributes: SlotAttributes::GET | SlotAttributes::SET,
++        });
++        let shape = change.shape;
++        assert_eq!(shape.lookup(&key("c")).map(|slot| slot.index), Some(1));
++        assert_eq!(shape.lookup(&key("c")).map(|slot| slot.width()), Some(2));
++        assert_eq!(shape.lookup(&key("d")).map(|slot| slot.index), Some(3));
++    }
++
++    #[test]
++    fn unique_shape_large_table_mutations() {
++        let mut shape = UniqueShape::new(None, PropertyTableInner::default());
++        for name in NAMES.iter().take(12) {
++            shape = shape.insert_property_transition(TransitionKey {
++                property_key: key(name),
++                attributes: DATA,
++            });
++        }
++        for (i, name) in NAMES.iter().take(12).enumerate() {
++            assert_eq!(
++                shape.lookup(&key(name)).map(|slot| slot.index),
++                Some(i as u32),
++                "{name} before removal"
++            );
++        }
++
++        // Deleting from the middle shifts every later index in the built table.
++        let shape = shape.remove_property_transition(&key("c"));
++        assert!(shape.lookup(&key("c")).is_none());
++        let remaining = ["a", "b", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
++        for (expected, name) in remaining.iter().enumerate() {
++            assert_eq!(
++                shape.lookup(&key(name)).map(|slot| slot.index),
++                Some(expected as u32),
++                "{name} after removal"
++            );
++        }
++
++        // Attribute changes on a large table keep lookups and shift later slots.
++        let change = shape.change_attributes_transition(&TransitionKey {
++            property_key: key("f"),
++            attributes: SlotAttributes::GET | SlotAttributes::SET,
++        });
++        let shape = change.shape;
++        assert_eq!(shape.lookup(&key("f")).map(|slot| slot.index), Some(4));
++        assert_eq!(shape.lookup(&key("f")).map(|slot| slot.width()), Some(2));
++        assert_eq!(shape.lookup(&key("g")).map(|slot| slot.index), Some(6));
++        assert!(shape.lookup(&key("c")).is_none());
++        for name in remaining.iter().skip(1) {
++            assert!(shape.lookup(&key(name)).is_some(), "{name}");
++        }
++    }
++
++    #[test]
++    fn shared_to_unique_keeps_lookups() {
++        let mut shared = SharedShape::root();
++        for name in NAMES.iter().take(12) {
++            shared = shared.insert_property_transition(TransitionKey {
++                property_key: key(name),
++                attributes: DATA,
++            });
++        }
++        let unique = shared.to_unique();
++        for (i, name) in NAMES.iter().take(12).enumerate() {
++            assert_eq!(
++                unique.lookup(&key(name)).map(|slot| slot.index),
++                Some(i as u32)
++            );
++        }
++        assert!(unique.lookup(&key("missing")).is_none());
++
++        let mut small = SharedShape::root();
++        for name in ["a", "b"] {
++            small = small.insert_property_transition(TransitionKey {
++                property_key: key(name),
++                attributes: DATA,
++            });
++        }
++        let unique = small.to_unique();
++        assert_eq!(unique.lookup(&key("b")).map(|slot| slot.index), Some(1));
++        assert!(unique.lookup(&key("c")).is_none());
+     }
+ }
+diff --git a/src/object/shape/shared_shape/forward_transition.rs b/src/object/shape/shared_shape/forward_transition.rs
+index ccaf539..d8f6ab0 100644
+--- a/src/object/shape/shared_shape/forward_transition.rs
++++ b/src/object/shape/shared_shape/forward_transition.rs
+@@ -3,20 +3,81 @@ use std::fmt::Debug;
+ use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc};
+ use rustc_hash::FxHashMap;
+
+-use crate::object::JsPrototype;
++use crate::{object::JsPrototype, property::PropertyKey};
+
+-use super::{Inner as SharedShapeInner, TransitionKey};
++use super::{Inner as SharedShapeInner, SlotAttributes, TransitionKey};
+
+-/// Maps transition key type to a [`SharedShapeInner`] transition.
++/// Key of a forward transition.
++///
++/// Property and prototype transitions share one store. A separate prototype field costs every
++/// shape in the engine four bytes even when no shape ever changes its prototype, and a shape
++/// that did change it still wants its property transitions compared rather than hashed.
++#[derive(Debug, Clone, PartialEq, Eq, Hash, Trace, Finalize)]
++enum StoreKey {
++    Property(TransitionKey),
++    Prototype(JsPrototype),
++}
++
++impl StoreKey {
++    /// Returns `true` when this key is the property transition for `key` with `attributes`.
++    #[inline]
++    fn is_property(&self, key: &PropertyKey, attributes: SlotAttributes) -> bool {
++        match self {
++            Self::Property(transition_key) => {
++                transition_key.attributes == attributes && &transition_key.property_key == key
++            }
++            Self::Prototype(_) => false,
++        }
++    }
++
++    /// Returns `true` when this key is the prototype transition for `prototype`.
++    #[inline]
++    fn is_prototype(&self, prototype: &JsPrototype) -> bool {
++        match self {
++            Self::Prototype(stored) => stored == prototype,
++            Self::Property(_) => false,
++        }
++    }
++
++    /// Returns `true` when this key belongs to the given half of the store.
++    #[cfg(test)]
++    const fn is_property_kind(&self) -> bool {
++        matches!(self, Self::Property(_))
++    }
++}
++
++/// Compares two stored transition keys without inlining the comparison into callers.
++#[inline(never)]
++fn same_transition_key(lhs: &StoreKey, rhs: &StoreKey) -> bool {
++    lhs == rhs
++}
++
++/// Replaces a weak transition target, keeping its drop cleanup out of callers.
++#[inline(never)]
++fn replace_weak(current: &mut WeakGc<SharedShapeInner>, value: WeakGc<SharedShapeInner>) {
++    *current = value;
++}
++
++/// Creates the weak shape reference for a transition, keeping the allocation out of callers.
++#[inline(never)]
++fn new_weak_transition(value: &Gc<SharedShapeInner>) -> WeakGc<SharedShapeInner> {
++    WeakGc::new(value)
++}
++
++/// Maps a [`StoreKey`] to its [`SharedShapeInner`] transition.
++///
++/// The map is the only representation that keeps an insertion counter, because it is the only
++/// one whose length is unbounded: `Single` prunes on a dead lookup and `Small` prunes when it
++/// grows past [`SMALL_TRANSITION_LIMIT`], so both stay bounded without one.
+ #[derive(Debug, Trace, Finalize)]
+-struct TransitionMap<T: Debug + Trace + Finalize> {
+-    map: FxHashMap<T, WeakGc<SharedShapeInner>>,
++struct TransitionMap {
++    map: FxHashMap<StoreKey, WeakGc<SharedShapeInner>>,
+
+     /// This counts the number of insertions after a prune operation.
+     insertion_count_since_prune: u8,
+ }
+
+-impl<T: Debug + Trace + Finalize> Default for TransitionMap<T> {
++impl Default for TransitionMap {
+     fn default() -> Self {
+         Self {
+             map: FxHashMap::default(),
+@@ -25,113 +86,298 @@ impl<T: Debug + Trace + Finalize> Default for TransitionMap<T> {
+     }
+ }
+
+-impl<T: Debug + Trace + Finalize> TransitionMap<T> {
++impl TransitionMap {
++    /// Returns the insertion count before this insertion.
++    ///
++    /// The counter wraps to zero on every 256th insertion, which is also when dead transitions
++    /// are dropped, so a shape that keeps inserting new transitions never grows without bound.
+     fn get_and_increment_count(&mut self) -> u8 {
+         let result = self.insertion_count_since_prune;
+-
+-        // NOTE(HalidOdat): This is done so it overflows to 0, on every 256 insertion
+-        // operations. Fulfills the prune condition every 256 insertions.
+         self.insertion_count_since_prune = self.insertion_count_since_prune.wrapping_add(1);
+-
+         result
+     }
+ }
+
+-/// The internal representation of [`ForwardTransition`].
+-#[derive(Default, Debug, Trace, Finalize)]
+-struct Inner {
+-    properties: Option<Box<TransitionMap<TransitionKey>>>,
+-    prototypes: Option<Box<TransitionMap<JsPrototype>>>,
++/// How many transitions are kept in [`PropertyTransitions::Small`] before hashing.
++///
++/// Object literals build a linear transition chain, so most shapes have exactly one outgoing
++/// transition and almost all of the rest have only a handful.
++const SMALL_TRANSITION_LIMIT: usize = 4;
++
++/// Builds a transition map from the surviving small-vector entries.
++#[cold]
++#[inline(never)]
++fn extend_transition_map(
++    entries: &mut Vec<(StoreKey, WeakGc<SharedShapeInner>)>,
++) -> Box<TransitionMap> {
++    let mut map = Box::new(TransitionMap::default());
++    map.map.extend(std::mem::take(entries));
++    map
+ }
+
+-/// Holds a forward reference to a previously created transition.
++/// The transitions of a [`SharedShape`], in the cheapest representation that fits.
+ ///
+-/// The reference is weak, therefore it can be garbage collected, if it's not in use.
+-#[derive(Default, Debug, Trace, Finalize)]
+-pub(super) struct ForwardTransition {
+-    inner: GcRefCell<Inner>,
++/// `Single` is inline and unboxed: the common one-child shape allocates nothing, and a lookup
++/// is a key comparison instead of a `PropertyKey::hash`. Only `Map` hashes and clones the key.
++#[derive(Debug, Trace, Finalize, Default)]
++enum PropertyTransitions {
++    /// No transition was recorded yet.
++    #[default]
++    Empty,
++    /// Exactly one transition, stored inline.
++    Single(StoreKey, WeakGc<SharedShapeInner>),
++    /// Between two and [`SMALL_TRANSITION_LIMIT`] transitions, scanned linearly.
++    Small(Vec<(StoreKey, WeakGc<SharedShapeInner>)>),
++    /// More than [`SMALL_TRANSITION_LIMIT`] transitions; the only representation that hashes.
++    Map(Box<TransitionMap>),
+ }
+
+-impl ForwardTransition {
+-    /// Insert a property transition.
+-    pub(super) fn insert_property(&self, key: TransitionKey, value: &Gc<SharedShapeInner>) {
+-        let mut this = self.inner.borrow_mut();
+-        let properties = this.properties.get_or_insert_with(Box::default);
++impl PropertyTransitions {
++    /// The number of property or prototype transitions currently stored, whether or not they
++    /// are still upgradable, and the insertion count of the map representation.
++    #[cfg(test)]
++    fn count(&self, property: bool) -> (usize, u8) {
++        let keep = |key: &StoreKey| key.is_property_kind() == property;
++        match self {
++            Self::Empty => (0, 0),
++            Self::Single(key, _) => (usize::from(keep(key)), 0),
++            Self::Small(entries) => (entries.iter().filter(|(key, _)| keep(key)).count(), 0),
++            Self::Map(map) => (
++                map.map.keys().filter(|key| keep(key)).count(),
++                map.insertion_count_since_prune,
++            ),
++        }
++    }
+
+-        if properties.get_and_increment_count() == u8::MAX {
+-            properties.map.retain(|_, v| v.is_upgradable());
++    /// The transition for `key` with `attributes`, if one was recorded.
++    ///
++    /// The inline representations compare the key directly, so they neither clone nor hash it,
++    /// and the borrowed weak target is upgraded in place without cloning it.
++    fn get_property_ref(
++        &self,
++        key: &PropertyKey,
++        attributes: SlotAttributes,
++    ) -> Option<&WeakGc<SharedShapeInner>> {
++        match self {
++            Self::Empty => None,
++            Self::Single(transition_key, value) => {
++                transition_key.is_property(key, attributes).then_some(value)
++            }
++            Self::Small(entries) => entries
++                .iter()
++                .find(|(transition_key, _)| transition_key.is_property(key, attributes))
++                .map(|(_, value)| value),
++            Self::Map(map) => Self::get_map_property(map, key, attributes),
+         }
++    }
+
+-        properties.map.insert(key, WeakGc::new(value));
++    #[cold]
++    #[inline(never)]
++    fn get_map_property<'a>(
++        map: &'a TransitionMap,
++        key: &PropertyKey,
++        attributes: SlotAttributes,
++    ) -> Option<&'a WeakGc<SharedShapeInner>> {
++        map.map.get(&StoreKey::Property(TransitionKey {
++            property_key: key.clone(),
++            attributes,
++        }))
+     }
+
+-    /// Insert a prototype transition.
+-    pub(super) fn insert_prototype(&self, key: JsPrototype, value: &Gc<SharedShapeInner>) {
+-        let mut this = self.inner.borrow_mut();
+-        let prototypes = this.prototypes.get_or_insert_with(Box::default);
++    /// The prototype transition for `prototype`, if one was recorded.
++    fn get_prototype_ref(&self, prototype: &JsPrototype) -> Option<&WeakGc<SharedShapeInner>> {
++        match self {
++            Self::Empty => None,
++            Self::Single(transition_key, value) => {
++                transition_key.is_prototype(prototype).then_some(value)
++            }
++            Self::Small(entries) => entries
++                .iter()
++                .find(|(transition_key, _)| transition_key.is_prototype(prototype))
++                .map(|(_, value)| value),
++            Self::Map(map) => Self::get_map_prototype(map, prototype),
++        }
++    }
+
+-        if prototypes.get_and_increment_count() == u8::MAX {
+-            prototypes.map.retain(|_, v| v.is_upgradable());
++    #[cold]
++    #[inline(never)]
++    fn get_map_prototype<'a>(
++        map: &'a TransitionMap,
++        prototype: &JsPrototype,
++    ) -> Option<&'a WeakGc<SharedShapeInner>> {
++        map.map.get(&StoreKey::Prototype(prototype.clone()))
++    }
++
++    /// Stores `value` under `key`, replacing a previous transition for the same key.
++    ///
++    /// `Single` and `Small` overwrite in place, so re-inserting an existing transition never
++    /// allocates. `Small` only promotes to a map when it grows past [`SMALL_TRANSITION_LIMIT`]
++    /// entries that survive a prune.
++    fn insert(&mut self, key: StoreKey, value: WeakGc<SharedShapeInner>) {
++        match self {
++            Self::Empty => {
++                *self = Self::Single(key, value);
++                return;
++            }
++            Self::Single(transition_key, current) => {
++                if same_transition_key(transition_key, &key) {
++                    replace_weak(current, value);
++                    return;
++                }
++            }
++            Self::Small(entries) => {
++                let existing = entries
++                    .iter_mut()
++                    .find(|(transition_key, _)| same_transition_key(transition_key, &key));
++                if let Some((_, current)) = existing {
++                    replace_weak(current, value);
++                    return;
++                }
++            }
++            Self::Map(map) => {
++                Self::insert_map(map, key, value);
++                return;
++            }
+         }
+
+-        prototypes.map.insert(key, WeakGc::new(value));
++        Self::insert_miss(self, key, value);
+     }
+
+-    /// Get a property transition, return [`None`] otherwise.
+-    pub(super) fn get_property(&self, key: &TransitionKey) -> Option<WeakGc<SharedShapeInner>> {
+-        let this = self.inner.borrow();
+-        let transitions = this.properties.as_ref()?;
+-        transitions.map.get(key).cloned()
++    #[cold]
++    #[inline(never)]
++    fn insert_miss(transitions: &mut Self, key: StoreKey, value: WeakGc<SharedShapeInner>) {
++        match transitions {
++            Self::Single(transition_key, current) => {
++                let previous = (transition_key.clone(), current.clone());
++                *transitions = Self::Small(vec![previous, (key, value)]);
++            }
++            Self::Small(entries) => {
++                entries.push((key, value));
++                if entries.len() > SMALL_TRANSITION_LIMIT {
++                    if let Some(map) = Self::promote_small(entries) {
++                        *transitions = Self::Map(map);
++                    }
++                }
++            }
++            Self::Empty | Self::Map(_) => {}
++        }
+     }
+
+-    /// Get a prototype transition, return [`None`] otherwise.
+-    pub(super) fn get_prototype(&self, key: &JsPrototype) -> Option<WeakGc<SharedShapeInner>> {
+-        let this = self.inner.borrow();
+-        let transitions = this.prototypes.as_ref()?;
+-        transitions.map.get(key).cloned()
++    #[cold]
++    #[inline(never)]
++    fn promote_small(
++        entries: &mut Vec<(StoreKey, WeakGc<SharedShapeInner>)>,
++    ) -> Option<Box<TransitionMap>> {
++        entries.retain(|(_, value)| value.is_upgradable());
++        if entries.len() > SMALL_TRANSITION_LIMIT {
++            Some(extend_transition_map(entries))
++        } else {
++            None
++        }
+     }
+
+-    /// Prunes the [`WeakGc`]s that have been garbage collected.
+-    pub(super) fn prune_property_transitions(&self) {
+-        let mut this = self.inner.borrow_mut();
+-        let Some(transitions) = this.properties.as_deref_mut() else {
+-            return;
+-        };
++    #[cold]
++    #[inline(never)]
++    fn insert_map(map: &mut TransitionMap, key: StoreKey, value: WeakGc<SharedShapeInner>) {
++        if map.get_and_increment_count() == u8::MAX {
++            map.map.retain(|_, value| value.is_upgradable());
++        }
++        map.map.insert(key, value);
++    }
+
+-        transitions.insertion_count_since_prune = 0;
+-        transitions.map.retain(|_, v| v.is_upgradable());
++    /// Drops the transitions whose weak shape was garbage collected.
++    fn prune(&mut self) {
++        match self {
++            Self::Empty => {}
++            Self::Single(_, value) => {
++                if !value.is_upgradable() {
++                    *self = Self::Empty;
++                }
++            }
++            Self::Small(entries) => {
++                entries.retain(|(_, value)| value.is_upgradable());
++            }
++            Self::Map(map) => {
++                map.map.retain(|_, value| value.is_upgradable());
++            }
++        }
+     }
++}
+
+-    /// Prunes the [`WeakGc`]s that have been garbage collected.
+-    pub(super) fn prune_prototype_transitions(&self) {
+-        let mut this = self.inner.borrow_mut();
+-        let Some(transitions) = this.prototypes.as_deref_mut() else {
+-            return;
++/// Result of looking up a forward transition and upgrading its weak target.
++pub(super) enum PropertyTransitionLookup {
++    /// The transition exists and its shape is still alive.
++    Live(Gc<SharedShapeInner>),
++    /// The transition exists but its shape was collected and should be pruned.
++    Dead,
++    /// No transition was recorded for the key.
++    Missing,
++}
++
++/// Holds a forward reference to a previously created transition.
++///
++/// The reference is weak, therefore it can be garbage collected, if it's not in use.
++#[derive(Default, Debug, Trace, Finalize)]
++pub(super) struct ForwardTransition {
++    transitions: GcRefCell<PropertyTransitions>,
++}
++
++impl ForwardTransition {
++    /// Insert a property transition.
++    pub(super) fn insert_property(&self, key: TransitionKey, value: &Gc<SharedShapeInner>) {
++        self.transitions
++            .borrow_mut()
++            .insert(StoreKey::Property(key), new_weak_transition(value));
++    }
++
++    /// Insert a prototype transition.
++    pub(super) fn insert_prototype(&self, key: JsPrototype, value: &Gc<SharedShapeInner>) {
++        self.transitions
++            .borrow_mut()
++            .insert(StoreKey::Prototype(key), new_weak_transition(value));
++    }
++
++    /// Look up a property transition for `key` with `attributes`, borrowing the key and
++    /// upgrading the weak target without cloning either.
++    pub(super) fn lookup_property(
++        &self,
++        key: &PropertyKey,
++        attributes: SlotAttributes,
++    ) -> PropertyTransitionLookup {
++        let transitions = self.transitions.borrow();
++        let Some(weak) = transitions.get_property_ref(key, attributes) else {
++            return PropertyTransitionLookup::Missing;
+         };
++        match weak.upgrade() {
++            Some(inner) => PropertyTransitionLookup::Live(inner),
++            None => PropertyTransitionLookup::Dead,
++        }
++    }
+
+-        transitions.insertion_count_since_prune = 0;
+-        transitions.map.retain(|_, v| v.is_upgradable());
++    /// Look up a prototype transition for `prototype`, upgrading its weak target in place.
++    pub(super) fn lookup_prototype(&self, prototype: &JsPrototype) -> PropertyTransitionLookup {
++        let transitions = self.transitions.borrow();
++        let Some(weak) = transitions.get_prototype_ref(prototype) else {
++            return PropertyTransitionLookup::Missing;
++        };
++        match weak.upgrade() {
++            Some(inner) => PropertyTransitionLookup::Live(inner),
++            None => PropertyTransitionLookup::Dead,
++        }
++    }
++
++    /// Prunes the [`WeakGc`]s that have been garbage collected.
++    pub(super) fn prune_transitions(&self) {
++        self.transitions.borrow_mut().prune();
+     }
+
+     #[cfg(test)]
+     pub(crate) fn property_transitions_count(&self) -> (usize, u8) {
+-        let this = self.inner.borrow();
+-        this.properties.as_ref().map_or((0, 0), |transitions| {
+-            (
+-                transitions.map.len(),
+-                transitions.insertion_count_since_prune,
+-            )
+-        })
++        self.transitions.borrow().count(true)
+     }
+
+     #[cfg(test)]
+     pub(crate) fn prototype_transitions_count(&self) -> (usize, u8) {
+-        let this = self.inner.borrow();
+-        this.prototypes.as_ref().map_or((0, 0), |transitions| {
+-            (
+-                transitions.map.len(),
+-                transitions.insertion_count_since_prune,
+-            )
+-        })
++        self.transitions.borrow().count(false)
+     }
+ }
+diff --git a/src/object/shape/shared_shape/mod.rs b/src/object/shape/shared_shape/mod.rs
+index 13ed5de..2fb5980 100644
+--- a/src/object/shape/shared_shape/mod.rs
++++ b/src/object/shape/shared_shape/mod.rs
+@@ -4,18 +4,17 @@ pub(crate) mod template;
+ #[cfg(test)]
+ mod tests;
+
+-use std::{collections::hash_map::RandomState, hash::Hash};
+-
+ use bitflags::bitflags;
+ use boa_gc::{Finalize, Gc, Trace, WeakGc, empty_trace};
+-use indexmap::IndexMap;
++use boa_string::StaticJsStrings;
+
+ use crate::{JsObject, object::JsPrototype, property::PropertyKey};
+
+-use self::forward_transition::ForwardTransition;
++use self::forward_transition::{ForwardTransition, PropertyTransitionLookup};
+
+ use super::{
+-    ChangeTransition, ChangeTransitionAction, Slot, UniqueShape, property_table::PropertyTable,
++    ChangeTransition, ChangeTransitionAction, Shape, Slot, UniqueShape,
++    property_table::{LINEAR_LOOKUP_LIMIT, PropertyTable},
+     slot::SlotAttributes,
+ };
+
+@@ -107,6 +106,12 @@ struct Inner {
+     flags: ShapeFlags,
+ }
+
++// Every shape in the engine pays for this struct. With the 8-byte `GcBox` header it has to stay
++// inside the 48-byte `small_alloc` class, the last one the allocator rounds to 4 bytes, so a
++// field added here moves every shape in the engine up a whole class.
++#[cfg(target_pointer_width = "32")]
++const _: () = assert!(size_of::<Inner>() <= 40);
++
+ /// Represents a shared object shape.
+ #[derive(Debug, Trace, Finalize, Clone)]
+ pub struct SharedShape {
+@@ -114,17 +119,13 @@ pub struct SharedShape {
+ }
+
+ impl SharedShape {
+-    fn property_table(&self) -> &PropertyTable {
++    pub(crate) fn property_table(&self) -> &PropertyTable {
+         &self.inner.property_table
+     }
+     /// Return the property count that this shape owns in the [`PropertyTable`].
+-    fn property_count(&self) -> u32 {
++    pub(crate) fn property_count(&self) -> u32 {
+         self.inner.property_count
+     }
+-    /// Return the index to the property in the [`PropertyTable`].
+-    fn property_index(&self) -> u32 {
+-        self.inner.property_count.saturating_sub(1)
+-    }
+     /// Getter for the transition count field.
+     #[must_use]
+     pub fn transition_count(&self) -> u16 {
+@@ -140,14 +141,11 @@ impl SharedShape {
+     pub fn prototype(&self) -> JsPrototype {
+         self.inner.prototype.clone()
+     }
+-    /// Get the property this [`SharedShape`] refers to.
+-    pub(crate) fn property(&self) -> (PropertyKey, Slot) {
+-        let inner = self.property_table().inner().borrow();
+-        let (key, slot) = inner
+-            .keys
+-            .get(self.property_index() as usize)
+-            .expect("There should be a property");
+-        (key.clone(), *slot)
++    /// Borrow the prototype of the shape without cloning the [`JsObject`].
++    #[inline]
++    #[must_use]
++    pub(crate) fn prototype_ref(&self) -> Option<&JsObject> {
++        self.inner.prototype.as_ref()
+     }
+     /// Get the flags of the shape.
+     fn flags(&self) -> ShapeFlags {
+@@ -186,42 +184,69 @@ impl SharedShape {
+     }
+
+     /// Create a [`SharedShape`] change prototype transition.
+-    pub(crate) fn change_prototype_transition(&self, prototype: JsPrototype) -> Self {
+-        if let Some(shape) = self.forward_transitions().get_prototype(&prototype) {
+-            if let Some(inner) = shape.upgrade() {
+-                return Self { inner };
+-            }
++    #[must_use]
++    pub fn change_prototype_transition(&self, prototype: JsPrototype) -> Self {
++        let prune = match self.forward_transitions().lookup_prototype(&prototype) {
++            PropertyTransitionLookup::Live(inner) => return Self { inner },
++            PropertyTransitionLookup::Dead => true,
++            PropertyTransitionLookup::Missing => false,
++        };
+
+-            self.forward_transitions().prune_prototype_transitions();
++        self.change_prototype_transition_slow(prototype, prune)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn change_prototype_transition_slow(&self, prototype: JsPrototype, prune: bool) -> Self {
++        if prune {
++            self.forward_transitions().prune_transitions();
+         }
++
++        let new_shape = self.allocate_prototype_transition(prototype.clone());
++        self.insert_prototype_transition(prototype, &new_shape);
++        new_shape
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn allocate_prototype_transition(&self, prototype: JsPrototype) -> Self {
+         let new_inner_shape = Inner {
+             forward_transitions: ForwardTransition::default(),
+-            prototype: prototype.clone(),
++            prototype,
+             property_table: self.property_table().clone(),
+             property_count: self.property_count(),
+             previous: Some(self.clone()),
+             transition_count: self.transition_count() + 1,
+             flags: ShapeFlags::prototype_transition_from(self.flags()),
+         };
+-        let new_shape = Self::new(new_inner_shape);
++        Self::new(new_inner_shape)
++    }
+
++    #[cold]
++    #[inline(never)]
++    fn insert_prototype_transition(&self, prototype: JsPrototype, shape: &Self) {
+         self.forward_transitions()
+-            .insert_prototype(prototype, &new_shape.inner);
+-
+-        new_shape
++            .insert_prototype(prototype, &shape.inner);
+     }
+
+     /// Create a [`SharedShape`] insert property transition.
+     pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
+         // Check if we have already created such a transition, if so use it!
+-        if let Some(shape) = self.forward_transitions().get_property(&key) {
+-            if let Some(inner) = shape.upgrade() {
+-                return Self { inner };
+-            }
+-
+-            self.forward_transitions().prune_property_transitions();
++        match self
++            .forward_transitions()
++            .lookup_property(&key.property_key, key.attributes)
++        {
++            PropertyTransitionLookup::Live(inner) => return Self { inner },
++            PropertyTransitionLookup::Dead => self.forward_transitions().prune_transitions(),
++            PropertyTransitionLookup::Missing => {}
+         }
++        self.insert_property_transition_uncached(key)
++    }
+
++    /// Builds and records the transition for a shape that has none cached for this key.
++    #[cold]
++    #[inline(never)]
++    fn insert_property_transition_uncached(&self, key: TransitionKey) -> Self {
+         let property_table = self.property_table().add_property_deep_clone_if_needed(
+             key.property_key.clone(),
+             key.attributes,
+@@ -244,7 +269,31 @@ impl SharedShape {
+         new_shape
+     }
+
++    /// Reuse the cached insert transition for a writable, enumerable, configurable data property.
++    ///
++    /// Returns `Some` only when the transition adds exactly one property. A
++    /// `change_attributes_transition` entry is stored under the same `(key, attributes)` but keeps
++    /// the property count, so the count check rejects it even when `key` is already a property of
++    /// `self`, which makes the returned shape safe for `PropertyMap::insert_new_data`.
++    pub(crate) fn try_insert_data_transition(&self, key: &PropertyKey) -> Option<Self> {
++        // The lookup borrows the key: a data transition is stored under the writable,
++        // enumerable, configurable attributes, and cloning/hashing the key here was measured
++        // on every object-literal property write.
++        let inner = match self.forward_transitions().lookup_property(
++            key,
++            SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE,
++        ) {
++            PropertyTransitionLookup::Live(inner) => inner,
++            PropertyTransitionLookup::Dead | PropertyTransitionLookup::Missing => return None,
++        };
++        let next = Self { inner };
++
++        (next.property_count() == self.property_count() + 1).then_some(next)
++    }
++
+     /// Create a [`SharedShape`] change prototype transition, returning [`ChangeTransition`].
++    #[cold]
++    #[inline(never)]
+     pub(crate) fn change_attributes_transition(
+         &self,
+         key: TransitionKey,
+@@ -252,73 +301,45 @@ impl SharedShape {
+         let slot = self.property_table().get_expect(&key.property_key);
+
+         // Check if we have already created such a transition, if so use it!
+-        if let Some(shape) = self.forward_transitions().get_property(&key) {
+-            if let Some(inner) = shape.upgrade() {
+-                let action = if slot.attributes.width_match(key.attributes) {
+-                    ChangeTransitionAction::Nothing
+-                } else if slot.attributes.is_accessor_descriptor() {
+-                    // Accessor property --> Data property
+-                    ChangeTransitionAction::Remove
+-                } else {
+-                    // Data property --> Accessor property
+-                    ChangeTransitionAction::Insert
+-                };
+-
+-                return ChangeTransition {
+-                    shape: Self { inner },
+-                    action,
+-                };
+-            }
+-
+-            self.forward_transitions().prune_property_transitions();
++        if let Some(transition) = self.cached_change_attributes_transition(&key, slot) {
++            return transition;
+         }
+
+         // The attribute change transitions, didn't change from accessor to data property or vice-versa.
+         if slot.attributes.width_match(key.attributes) {
+-            let property_table = self.property_table().deep_clone_all();
+-            property_table.set_attributes_at_index(&key.property_key, key.attributes);
+-            let inner_shape = Inner {
+-                forward_transitions: ForwardTransition::default(),
+-                prototype: self.prototype(),
+-                property_table,
+-                property_count: self.property_count(),
+-                previous: Some(self.clone()),
+-                transition_count: self.transition_count() + 1,
+-                flags: ShapeFlags::configure_property_transition_from(self.flags()),
+-            };
+-            let shape = Self::new(inner_shape);
+-
+-            self.forward_transitions()
+-                .insert_property(key, &shape.inner);
+-
+-            return ChangeTransition {
+-                shape,
+-                action: ChangeTransitionAction::Nothing,
+-            };
+-        }
+-
+-        // Rollback before the property has added.
+-        let (mut base, prototype, transitions) = self.rollback_before(&key.property_key);
+-
+-        // Apply prototype transition, if it was found.
+-        if let Some(prototype) = prototype {
+-            base = base.change_prototype_transition(prototype);
++            return self.change_attributes_width_match(key);
+         }
+
+-        // Apply this property.
+-        base = base.insert_property_transition(key);
+-
+-        // Apply previous properties.
+-        for (property_key, attributes) in transitions.into_iter().rev() {
+-            let transition = TransitionKey {
+-                property_key,
+-                attributes,
+-            };
+-            base = base.insert_property_transition(transition);
+-        }
+-
+-        // Determine action to be performed on the storage.
++        let shape = self.rebuild_property(&key.property_key, Some(key.attributes));
+         let action = if slot.attributes.is_accessor_descriptor() {
++            ChangeTransitionAction::Remove
++        } else {
++            ChangeTransitionAction::Insert
++        };
++        ChangeTransition { shape, action }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn cached_change_attributes_transition(
++        &self,
++        key: &TransitionKey,
++        slot: Slot,
++    ) -> Option<ChangeTransition<Self>> {
++        let inner = match self
++            .forward_transitions()
++            .lookup_property(&key.property_key, key.attributes)
++        {
++            PropertyTransitionLookup::Live(inner) => inner,
++            PropertyTransitionLookup::Dead => {
++                self.forward_transitions().prune_transitions();
++                return None;
++            }
++            PropertyTransitionLookup::Missing => return None,
++        };
++        let action = if slot.attributes.width_match(key.attributes) {
++            ChangeTransitionAction::Nothing
++        } else if slot.attributes.is_accessor_descriptor() {
+             // Accessor property --> Data property
+             ChangeTransitionAction::Remove
+         } else {
+@@ -326,127 +347,173 @@ impl SharedShape {
+             ChangeTransitionAction::Insert
+         };
+
+-        ChangeTransition {
+-            shape: base,
++        Some(ChangeTransition {
++            shape: Self { inner },
+             action,
+-        }
++        })
+     }
+
+-    /// Rollback to shape before the insertion of the [`PropertyKey`] that is provided.
+-    ///
+-    /// This returns the shape before the insertion, if it sees a prototype transition it will return the latest one,
+-    /// ignoring any others, [`None`] otherwise. It also will return the property transitions ordered from
+-    /// latest to oldest that it sees.
+-    ///
+-    /// NOTE: In the transitions it does not include the property that we are rolling back.
+-    ///
+-    /// NOTE: The prototype transitions if it sees a property insert and then later an attribute change it will condense
+-    /// into one property insert transition with the new attribute in the change attribute transition,
+-    /// in the same place that the property was inserted initially.
+-    //
+-    // For example with the following chain:
+-    //
+-    //        INSERT(x)             INSERT(y)                INSERT(z)
+-    // { }  ------------>  { x }  ------------>  { x, y }  ------------>  { x, y, z }
+-    //
+-    // Then we call rollback on `y`:
+-    //
+-    //        INSERT(x)             INSERT(y)                INSERT(z)
+-    // { }  ------------>  { x }  ------------>  { x, y }  ------------>  { x, y, z }
+-    //                       ^
+-    //                       \--- base (with array of transitions to be performed: INSERT(z),
+-    //                                                 and protortype: None )
+-    fn rollback_before(
+-        &self,
+-        key: &PropertyKey,
+-    ) -> (
+-        Self,
+-        Option<JsPrototype>,
+-        IndexMap<PropertyKey, SlotAttributes>,
+-    ) {
+-        let mut prototype = None;
+-        let mut transitions: IndexMap<PropertyKey, SlotAttributes, RandomState> =
+-            IndexMap::default();
+-
+-        let mut current = Some(self);
+-        let base = loop {
+-            let Some(current_shape) = current else {
+-                unreachable!("The chain should have insert transition type!")
+-            };
+-
+-            // We only take the latest prototype change it, if it exists.
+-            if current_shape.flags().is_prototype_transition_type() {
+-                if prototype.is_none() {
+-                    prototype = Some(current_shape.prototype().clone());
+-                }
++    #[cold]
++    #[inline(never)]
++    fn change_attributes_width_match(&self, key: TransitionKey) -> ChangeTransition<Self> {
++        let property_table = self.property_table_with_attributes(&key);
++        let inner_shape = Inner {
++            forward_transitions: ForwardTransition::default(),
++            prototype: self.prototype(),
++            property_table,
++            property_count: self.property_count(),
++            previous: Some(self.clone()),
++            transition_count: self.transition_count() + 1,
++            flags: ShapeFlags::configure_property_transition_from(self.flags()),
++        };
++        let shape = Self::new(inner_shape);
+
+-                // Skip when it is a prototype transition.
+-                current = current_shape.previous();
+-                continue;
+-            }
++        self.forward_transitions()
++            .insert_property(key, &shape.inner);
+
+-            let (current_property_key, slot) = current_shape.property();
++        ChangeTransition {
++            shape,
++            action: ChangeTransitionAction::Nothing,
++        }
++    }
+
+-            if current_shape.flags().is_insert_transition_type() && &current_property_key == key {
+-                let base = if let Some(base) = current_shape.previous() {
+-                    base.clone()
+-                } else {
+-                    // It's the root, because it doesn't have previous.
+-                    current_shape.clone()
+-                };
+-                break base;
+-            }
++    #[cold]
++    #[inline(never)]
++    fn property_table_with_attributes(&self, key: &TransitionKey) -> PropertyTable {
++        let property_table = self.property_table().deep_clone_all();
++        property_table.set_attributes_at_index(&key.property_key, key.attributes);
++        property_table
++    }
+
+-            // Do not add property that we are trying to delete.
+-            // this can happen if a configure was called after inserting it into the shape
+-            if &current_property_key != key {
+-                // Only take the latest changes to a property. To try to build a smaller tree.
+-                transitions
+-                    .entry(current_property_key)
+-                    .or_insert(slot.attributes);
++    // An attribute transition may change any key, not necessarily the
++    // newest one. Replay the live table in insertion order, not the edits.
++    #[cold]
++    #[inline(never)]
++    fn rebuild_property(&self, key: &PropertyKey, replacement: Option<SlotAttributes>) -> Self {
++        let (position, _) = self
++            .property_table()
++            .inner()
++            .borrow()
++            .get(key)
++            .expect("the property must exist before a shape change");
++        let mut base = self;
++        let mut prefix = position;
++        while base.property_count() > prefix {
++            let previous = base.previous().expect("a non-empty shape has a parent");
++            let flags = base.flags();
++            if !flags.is_insert_transition_type() && !flags.is_prototype_transition_type() {
++                // Keep the longest prefix unaffected by the attribute
++                // change, even if a later property was reconfigured.
++                let before = previous.property_table().inner().borrow();
++                let after = base.property_table().inner().borrow();
++                if let Some(index) = before.keys[..prefix as usize]
++                    .iter()
++                    .zip(&after.keys)
++                    .position(|((_, a), (_, b))| a.attributes != b.attributes)
++                {
++                    prefix = index as u32;
++                }
+             }
+-
+-            current = current_shape.previous();
++            base = previous;
++        }
++        let mut shape = if base.prototype_ref() == self.prototype_ref() {
++            base.clone()
++        } else {
++            base.change_prototype_transition(self.prototype())
+         };
+-
+-        (base, prototype, transitions)
++        for index in prefix..self.property_count() {
++            let transition = {
++                let table = self.property_table().inner().borrow();
++                let (property_key, slot) = &table.keys[index as usize];
++                let attributes = if index == position {
++                    let Some(attributes) = replacement else {
++                        continue;
++                    };
++                    attributes
++                } else {
++                    slot.attributes
++                };
++                TransitionKey {
++                    property_key: property_key.clone(),
++                    attributes,
++                }
++            };
++            shape = shape.insert_property_transition(transition);
++        }
++        shape
+     }
+
+-    /// Remove a property from [`SharedShape`], returning the new [`SharedShape`].
+     pub(crate) fn remove_property_transition(&self, key: &PropertyKey) -> Self {
+-        let (mut base, prototype, transitions) = self.rollback_before(key);
++        self.rebuild_property(key, None)
++    }
+
+-        // Apply prototype transition, if it was found.
+-        if let Some(prototype) = prototype {
+-            base = base.change_prototype_transition(prototype);
++    /// Do a property lookup, returns [`None`] if property not found.
++    #[inline(never)]
++    pub(crate) fn lookup(&self, key: &PropertyKey) -> Option<Slot> {
++        let property_count = self.property_count();
++        if property_count == 0 {
++            return None;
++        }
++        // Small shapes scan linearly; that path stays inline so callers can inline this.
++        if property_count as usize <= LINEAR_LOOKUP_LIMIT {
++            self.lookup_linear(key, property_count)
++        } else {
++            self.lookup_large(key, property_count)
+         }
++    }
+
+-        for (property_key, attributes) in transitions.into_iter().rev() {
+-            let transition = TransitionKey {
+-                property_key,
+-                attributes,
+-            };
+-            base = base.insert_property_transition(transition);
++    #[inline]
++    fn lookup_linear(&self, key: &PropertyKey, property_count: u32) -> Option<Slot> {
++        let property_table_inner = self.property_table().inner().borrow();
++        // Only the first `property_count` keys belong to this shape; a child shape sharing the
++        // table may have grown it past the linear limit.
++        let keys = &property_table_inner.keys;
++        let limit = (property_count as usize).min(keys.len());
++        match key {
++            PropertyKey::String(query) => {
++                for (candidate, slot) in &keys[..limit] {
++                    if let PropertyKey::String(candidate_string) = candidate
++                        && candidate_string == query
++                    {
++                        return Some(*slot);
++                    }
++                }
++                None
++            }
++            _ => lookup_keys_non_string(keys, limit, key),
+         }
++    }
+
+-        base
++    #[inline(never)]
++    fn lookup_large(&self, key: &PropertyKey, property_count: u32) -> Option<Slot> {
++        let property_table_inner = self.property_table().inner().borrow();
++        property_table_inner.get_within(key, property_count)
+     }
+
+-    /// Do a property lookup, returns [`None`] if property not found.
+-    pub(crate) fn lookup(&self, key: &PropertyKey) -> Option<Slot> {
++    /// Looks up the `"length"` property without constructing an owned [`PropertyKey`].
++    #[inline(never)]
++    pub(crate) fn lookup_length(&self) -> Option<Slot> {
+         let property_count = self.property_count();
+         if property_count == 0 {
+             return None;
+         }
+-
+-        let property_table_inner = self.property_table().inner().borrow();
+-        // Check if we are trying to access properties that belong to another shape.
+-        if let Some((property_table_index, slot)) = property_table_inner.map.get(key)
+-            && *property_table_index < self.property_count()
+-        {
+-            return Some(*slot);
++        if property_count as usize > LINEAR_LOOKUP_LIMIT {
++            return self.lookup_length_large();
+         }
+-        None
++        let property_table_inner = self.property_table().inner().borrow();
++        let keys = &property_table_inner.keys;
++        let limit = (property_count as usize).min(keys.len());
++        let length = std::mem::ManuallyDrop::new(StaticJsStrings::LENGTH);
++        keys[..limit].iter().find_map(|(key, slot)| match key {
++            PropertyKey::String(string) if string == &*length => Some(*slot),
++            _ => None,
++        })
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn lookup_length_large(&self) -> Option<Slot> {
++        self.lookup(&PropertyKey::from(StaticJsStrings::LENGTH))
+     }
+
+     /// Gets all keys first strings then symbols in creation order.
+@@ -473,6 +540,20 @@ impl SharedShape {
+     }
+ }
+
++/// Linear scan for non-string keys; kept out of line so string lookups stay small.
++#[cold]
++#[inline(never)]
++fn lookup_keys_non_string(
++    keys: &[(PropertyKey, Slot)],
++    limit: usize,
++    key: &PropertyKey,
++) -> Option<Slot> {
++    keys[..limit]
++        .iter()
++        .find(|(candidate, _)| candidate == key)
++        .map(|(_, slot)| *slot)
++}
++
+ /// Represents a weak reference to [`SharedShape`].
+ #[derive(Debug, Trace, Finalize, Clone, PartialEq)]
+ pub(crate) struct WeakSharedShape {
+@@ -498,3 +579,47 @@ impl From<&SharedShape> for WeakSharedShape {
+         }
+     }
+ }
++
++/// Dispatches a change-attributes transition on a [`Shape`], keeping the shared and unique
++/// paths out of the caller's inline footprint.
++#[cold]
++#[inline(never)]
++pub(crate) fn change_shape_attributes_transition(
++    shape: &Shape,
++    key: TransitionKey,
++) -> ChangeTransition<Shape> {
++    if let Some(shared) = shape.as_shared() {
++        change_shared_shape_attributes_transition(shared, key)
++    } else if let Some(unique) = shape.as_unique() {
++        change_unique_shape_attributes_transition(unique, key)
++    } else {
++        unreachable!("shape is either shared or unique")
++    }
++}
++
++#[cold]
++#[inline(never)]
++fn change_shared_shape_attributes_transition(
++    shape: &SharedShape,
++    key: TransitionKey,
++) -> ChangeTransition<Shape> {
++    let change = shape.change_attributes_transition(key);
++    let shape = if change.shape.transition_count() >= Shape::TRANSITION_COUNT_MAX {
++        change.shape.to_unique().into()
++    } else {
++        change.shape.into()
++    };
++    ChangeTransition {
++        shape,
++        action: change.action,
++    }
++}
++
++#[cold]
++#[inline(never)]
++fn change_unique_shape_attributes_transition(
++    shape: &UniqueShape,
++    key: TransitionKey,
++) -> ChangeTransition<Shape> {
++    shape.change_attributes_transition(&key)
++}
+diff --git a/src/object/shape/shared_shape/template.rs b/src/object/shape/shared_shape/template.rs
+index 2e6c9fb..1014f72 100644
+--- a/src/object/shape/shared_shape/template.rs
++++ b/src/object/shape/shared_shape/template.rs
+@@ -107,18 +107,20 @@ impl ObjectTemplate {
+     /// Create an object from the [`ObjectTemplate`]
+     ///
+     /// The storage must match the properties provided.
++    #[inline]
+     pub(crate) fn create<T: NativeObject>(&self, data: T, storage: Vec<JsValue>) -> JsObject {
+         let internal_methods = data.internal_methods();
+
+-        let mut object = Object {
++        let object = Object {
+             data: ObjectData::new(data),
+-            extensible: true,
+-            properties: PropertyMap::new(self.shape.clone().into(), IndexedProperties::default()),
++            properties: PropertyMap::with_storage(
++                self.shape.clone().into(),
++                IndexedProperties::default(),
++                storage,
++            ),
+             private_elements: ThinVec::new(),
+         };
+
+-        object.properties.storage = storage;
+-
+         JsObject::from_object_and_vtable(object, internal_methods)
+     }
+
+@@ -126,6 +128,7 @@ impl ObjectTemplate {
+     ///
+     /// The storage must match the properties provided. It does not apply to
+     /// the indexed properties.
++    #[inline]
+     pub(crate) fn create_with_indexed_properties<T: NativeObject>(
+         &self,
+         data: T,
+@@ -133,15 +136,16 @@ impl ObjectTemplate {
+         indexed_properties: IndexedProperties,
+     ) -> JsObject {
+         let internal_methods = data.internal_methods();
+-        let mut object = Object {
++        let object = Object {
+             data: ObjectData::new(data),
+-            extensible: true,
+-            properties: PropertyMap::new(self.shape.clone().into(), indexed_properties),
++            properties: PropertyMap::with_storage(
++                self.shape.clone().into(),
++                indexed_properties,
++                storage,
++            ),
+             private_elements: ThinVec::new(),
+         };
+
+-        object.properties.storage = storage;
+-
+         JsObject::from_object_and_vtable(object, internal_methods)
+     }
+ }
+diff --git a/src/object/shape/shared_shape/tests.rs b/src/object/shape/shared_shape/tests.rs
+index cef2ccd..e666537 100644
+--- a/src/object/shape/shared_shape/tests.rs
++++ b/src/object/shape/shared_shape/tests.rs
+@@ -2,108 +2,134 @@ use crate::{JsObject, JsSymbol, object::shape::slot::SlotAttributes, property::P
+
+ use super::{SharedShape, TransitionKey};
+
++/// More than one counter period, so a store that keeps an insertion counter always prunes.
++const PAST_ONE_COUNTER_PERIOD: usize = 512;
++
++/// A transition key that is never reused, so every insert records a new transition.
++fn fresh_key() -> TransitionKey {
++    TransitionKey {
++        property_key: PropertyKey::Symbol(JsSymbol::new(None).unwrap()),
++        attributes: SlotAttributes::all(),
++    }
++}
++
+ #[test]
+-fn test_prune_property_on_counter_limit() {
++fn collected_property_transitions_are_pruned() {
+     let shape = SharedShape::root();
+-
+-    for i in 0..255 {
+-        assert_eq!(
+-            shape.forward_transitions().property_transitions_count(),
+-            (i, i as u8)
+-        );
+-
+-        shape.insert_property_transition(TransitionKey {
+-            property_key: PropertyKey::Symbol(JsSymbol::new(None).unwrap()),
+-            attributes: SlotAttributes::all(),
+-        });
++    for _ in 0..1000 {
++        shape.insert_property_transition(fresh_key());
+     }
+-
+     assert_eq!(
+-        shape.forward_transitions().property_transitions_count(),
+-        (255, 255)
++        shape.forward_transitions().property_transitions_count().0,
++        1000
+     );
+
+     boa_gc::force_collect();
+
+-    {
+-        shape.insert_property_transition(TransitionKey {
+-            property_key: PropertyKey::Symbol(JsSymbol::new(None).unwrap()),
+-            attributes: SlotAttributes::all(),
+-        });
++    // Past the small representations the store keeps an insertion counter, and wrapping it drops
++    // every transition whose shape was collected, so a shape that keeps recording transitions
++    // stays bounded instead of growing with each one.
++    for _ in 0..PAST_ONE_COUNTER_PERIOD {
++        shape.insert_property_transition(fresh_key());
+     }
+-
+-    assert_eq!(
+-        shape.forward_transitions().property_transitions_count(),
+-        (1, 0)
++    let (count, _) = shape.forward_transitions().property_transitions_count();
++    assert!(
++        count < 1000,
++        "the collected transitions should be pruned, {count} remain"
+     );
++}
+
+-    {
+-        shape.insert_property_transition(TransitionKey {
+-            property_key: PropertyKey::Symbol(JsSymbol::new(None).unwrap()),
+-            attributes: SlotAttributes::all(),
+-        });
+-    }
+-
+-    assert_eq!(
+-        shape.forward_transitions().property_transitions_count(),
+-        (2, 1)
+-    );
++#[test]
++fn live_property_transitions_survive_pruning() {
++    let shape = SharedShape::root();
+
++    // Negative control for the test above: nothing was collected, so the prune keeps every
++    // transition it sees.
++    let live: Vec<_> = (0..1000)
++        .map(|_| shape.insert_property_transition(fresh_key()))
++        .collect();
+     boa_gc::force_collect();
+
++    for _ in 0..PAST_ONE_COUNTER_PERIOD {
++        shape.insert_property_transition(fresh_key());
++    }
+     assert_eq!(
+-        shape.forward_transitions().property_transitions_count(),
+-        (2, 1)
++        shape.forward_transitions().property_transitions_count().0,
++        live.len() + PAST_ONE_COUNTER_PERIOD
+     );
+ }
+
+ #[test]
+-fn test_prune_prototype_on_counter_limit() {
++fn collected_prototype_transitions_are_pruned() {
+     let shape = SharedShape::root();
+-
++    for _ in 0..1000 {
++        shape.change_prototype_transition(Some(JsObject::with_null_proto()));
++    }
+     assert_eq!(
+-        shape.forward_transitions().prototype_transitions_count(),
+-        (0, 0)
++        shape.forward_transitions().prototype_transitions_count().0,
++        1000
+     );
+
+-    for i in 0..255 {
+-        assert_eq!(
+-            shape.forward_transitions().prototype_transitions_count(),
+-            (i, i as u8)
+-        );
++    boa_gc::force_collect();
+
++    for _ in 0..PAST_ONE_COUNTER_PERIOD {
+         shape.change_prototype_transition(Some(JsObject::with_null_proto()));
+     }
++    let (count, _) = shape.forward_transitions().prototype_transitions_count();
++    assert!(
++        count < 1000,
++        "the collected transitions should be pruned, {count} remain"
++    );
++}
+
+-    boa_gc::force_collect();
++#[test]
++fn property_and_prototype_transitions_share_one_store() {
++    let shape = SharedShape::root();
+
++    let prototype = Some(JsObject::with_null_proto());
++    let with_prototype = shape.change_prototype_transition(prototype.clone());
+     assert_eq!(
+-        shape.forward_transitions().prototype_transitions_count(),
+-        (255, 255)
++        shape.forward_transitions().prototype_transitions_count().0,
++        1
+     );
+-
+-    {
+-        shape.change_prototype_transition(Some(JsObject::with_null_proto()));
+-    }
+-
+     assert_eq!(
+-        shape.forward_transitions().prototype_transitions_count(),
+-        (1, 0)
++        shape.forward_transitions().property_transitions_count().0,
++        0,
++        "a prototype transition is not a property transition"
+     );
+
+-    {
+-        shape.change_prototype_transition(Some(JsObject::with_null_proto()));
+-    }
+-
++    // A property transition recorded on the shape that changed its prototype is stored in that
++    // shape's own store, and neither kind of key matches the other.
++    let with_property = with_prototype.insert_property_transition(fresh_key());
+     assert_eq!(
+-        shape.forward_transitions().prototype_transitions_count(),
+-        (2, 1)
++        with_prototype
++            .forward_transitions()
++            .prototype_transitions_count()
++            .0,
++        0,
++        "the prototype transition belongs to the shape that recorded it"
++    );
++    assert_eq!(
++        with_prototype
++            .forward_transitions()
++            .property_transitions_count()
++            .0,
++        1
+     );
+
+-    boa_gc::force_collect();
+-
++    // The prototype transition is still found from the shape that recorded it, and a shape
++    // without a cached prototype transition still gets a new one.
+     assert_eq!(
+-        shape.forward_transitions().prototype_transitions_count(),
+-        (2, 1)
++        shape
++            .change_prototype_transition(prototype.clone())
++            .to_addr_usize(),
++        with_prototype.to_addr_usize()
++    );
++    assert_ne!(
++        with_prototype
++            .change_prototype_transition(prototype)
++            .to_addr_usize(),
++        with_prototype.to_addr_usize()
+     );
++    assert_ne!(with_property.to_addr_usize(), with_prototype.to_addr_usize());
+ }
+diff --git a/src/object/shape/unique_shape.rs b/src/object/shape/unique_shape.rs
+index 915f278..5aee400 100644
+--- a/src/object/shape/unique_shape.rs
++++ b/src/object/shape/unique_shape.rs
+@@ -1,16 +1,19 @@
+-use std::{cell::RefCell, fmt::Debug};
++use std::{
++    cell::{Cell, RefCell},
++    fmt::Debug,
++};
+
+ use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc};
+
+-use crate::property::PropertyKey;
++use crate::{JsObject, property::PropertyKey};
+
+ use super::{
+     ChangeTransition, ChangeTransitionAction, JsPrototype, Shape, Slot,
+-    property_table::PropertyTableInner, shared_shape::TransitionKey,
++    property_table::PropertyTableInner, shared_shape::TransitionKey, slot::SlotAttributes,
+ };
+
+ /// The internal representation of [`UniqueShape`].
+-#[derive(Default, Debug, Trace, Finalize)]
++#[derive(Debug, Trace, Finalize)]
+ struct Inner {
+     /// The property table that maps a [`PropertyKey`] to a slot in the objects storage.
+     //
+@@ -20,6 +23,25 @@ struct Inner {
+
+     /// The prototype of the shape.
+     prototype: GcRefCell<JsPrototype>,
++
++    /// Monotonic counter of the in-place mutations of this shape.
++    ///
++    /// An inline cache validates a recorded `(address, version)` pair instead of looking a
++    /// property up again. It never wraps to `0`, which the cache reads as "shared shape".
++    //
++    // SAFETY: This is safe because nothing in this field needs tracing.
++    #[unsafe_ignore_trace]
++    version: Cell<u32>,
++}
++
++impl Default for Inner {
++    fn default() -> Self {
++        Self {
++            property_table: RefCell::default(),
++            prototype: GcRefCell::default(),
++            version: Cell::new(1),
++        }
++    }
+ }
+
+ /// Represents a [`Shape`] that is not shared with any other object.
+@@ -40,10 +62,33 @@ impl UniqueShape {
+             inner: Gc::new(Inner {
+                 property_table: RefCell::new(property_table),
+                 prototype: GcRefCell::new(prototype),
++                version: Cell::new(1),
+             }),
+         }
+     }
+
++    /// Bumps the mutation counter, so a recorded `(address, version)` pair stops matching.
++    ///
++    /// The counter never wraps to `0`, which an inline cache reads as "shared shape".
++    #[inline]
++    fn bump_version(&self) {
++        let next = self.inner.version.get().wrapping_add(1);
++        self.inner.version.set(if next == 0 { 1 } else { next });
++        boa_gc::bump_sweep_epoch();
++    }
++
++    /// The current mutation counter, always at least `1`.
++    #[inline]
++    pub(crate) fn version(&self) -> u32 {
++        self.inner.version.get()
++    }
++
++    /// Calls `f` with the prototype, borrowing it instead of cloning the [`JsObject`].
++    #[inline]
++    pub(crate) fn with_prototype<R>(&self, f: impl FnOnce(Option<&JsObject>) -> R) -> R {
++        f(self.inner.prototype.borrow().as_ref())
++    }
++
+     pub(crate) fn override_internal(
+         &self,
+         property_table: PropertyTableInner,
+@@ -51,6 +96,7 @@ impl UniqueShape {
+     ) {
+         *self.inner.property_table.borrow_mut() = property_table;
+         *self.inner.prototype.borrow_mut() = prototype;
++        self.bump_version();
+     }
+
+     /// Get the prototype of the [`UniqueShape`].
+@@ -67,6 +113,7 @@ impl UniqueShape {
+     pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
+         let mut property_table = self.property_table().borrow_mut();
+         property_table.insert(key.property_key, key.attributes);
++        self.bump_version();
+         self.clone()
+     }
+
+@@ -75,14 +122,14 @@ impl UniqueShape {
+     /// This will cause the current shape to be invalidated, and a new [`UniqueShape`] will be returned.
+     pub(crate) fn remove_property_transition(&self, key: &PropertyKey) -> Self {
+         let mut property_table = self.property_table().borrow_mut();
+-        let Some((index, _attributes)) = property_table.map.remove(key) else {
++        let Some((index, _attributes)) = property_table.get(key) else {
+             return self.clone();
+         };
+
+         let index = index as usize;
+
+         // shift elements
+-        property_table.keys.remove(index);
++        property_table.remove_at(index);
+
+         // The property that was deleted was not the last property added.
+         // Therefore we need to create a new unique shape,
+@@ -99,32 +146,38 @@ impl UniqueShape {
+             let mut previous_slot = property_table.keys.get(index.wrapping_sub(1)).map(|x| x.1);
+
+             // Update all slot positions
+-            for (index, (key, slot)) in property_table.keys.iter_mut().enumerate().skip(index) {
++            for (_, slot) in property_table.keys.iter_mut().skip(index) {
+                 *slot = Slot::from_previous(previous_slot, slot.attributes);
+-
+-                let Some((map_index, map_slot)) = property_table.map.get_mut(key) else {
+-                    unreachable!("There should already be a property")
+-                };
+-                *map_index = index as u32;
+-                *map_slot = *slot;
+-
+                 previous_slot = Some(*slot);
+             }
+         }
+
+         let prototype = self.inner.prototype.borrow_mut().take();
++        // The new shape has its own address, and this one is left empty, so both its address
++        // and its version have to stop matching a recorded hop.
++        self.bump_version();
+         Self::new(prototype, property_table)
+     }
+
+     /// Does a property lookup on the [`UniqueShape`] returning the [`Slot`] where it's
+     /// located or [`None`] otherwise.
++    #[inline]
+     pub(crate) fn lookup(&self, key: &PropertyKey) -> Option<Slot> {
+         let property_table = self.property_table().borrow();
+-        if let Some((_, slot)) = property_table.map.get(key) {
+-            return Some(*slot);
+-        }
++        property_table.get(key).map(|(_, slot)| slot)
++    }
+
+-        None
++    /// Toggles the inline-cache exclusion bit of `key`'s slot.
++    pub(crate) fn set_not_cacheable(&self, key: &PropertyKey, not_cacheable: bool) -> bool {
++        let mut property_table = self.property_table().borrow_mut();
++        let Some((index, slot)) = property_table.get(key) else {
++            return false;
++        };
++        let mut attributes = slot.attributes;
++        attributes.set(SlotAttributes::NOT_CACHEABLE, not_cacheable);
++        property_table.set_slot_attributes(index as usize, attributes);
++        self.bump_version();
++        true
+     }
+
+     /// Change the attributes of a property from the [`UniqueShape`].
+@@ -137,27 +190,27 @@ impl UniqueShape {
+         key: &TransitionKey,
+     ) -> ChangeTransition<Shape> {
+         let mut property_table = self.property_table().borrow_mut();
+-        let Some((index, slot)) = property_table.map.get_mut(&key.property_key) else {
++        let Some((index, _)) = property_table.get(&key.property_key) else {
+             unreachable!("Attribute change can only happen on existing property")
+         };
+
+-        let index = *index as usize;
++        let index = index as usize;
++        let slot = property_table.keys[index].1;
++        let width_matches = slot.attributes.width_match(key.attributes);
+
+         // If property does not change type, there is no need to shift.
+-        if slot.attributes.width_match(key.attributes) {
+-            slot.attributes = key.attributes;
+-            property_table.keys[index].1.attributes = key.attributes;
++        if width_matches {
++            property_table.set_slot_attributes(index, key.attributes);
+             // TODO: invalidate the pointer.
++            self.bump_version();
+             return ChangeTransition {
+                 shape: self.clone().into(),
+                 action: ChangeTransitionAction::Nothing,
+             };
+         }
+-        slot.attributes = key.attributes;
+-
+-        let mut previous_slot = *slot;
++        property_table.set_slot_attributes(index, key.attributes);
+
+-        property_table.keys[index].1.attributes = key.attributes;
++        let mut previous_slot = property_table.keys[index].1;
+
+         let action = if key.attributes.is_accessor_descriptor() {
+             // Data --> Accessor
+@@ -196,18 +249,13 @@ impl UniqueShape {
+         //                          previous ----/              \-------- next
+         //
+         let next = index + 1;
+-        for (key, slot) in property_table.keys.iter_mut().skip(next) {
++        for (_, slot) in property_table.keys.iter_mut().skip(next) {
+             *slot = Slot::from_previous(Some(previous_slot), slot.attributes);
+-
+-            let Some((_, map_slot)) = property_table.map.get_mut(key) else {
+-                unreachable!("There should already be a property")
+-            };
+-            *map_slot = *slot;
+-
+             previous_slot = *slot;
+         }
+
+         let prototype = self.inner.prototype.borrow_mut().take();
++        self.bump_version();
+         let shape = Self::new(prototype, property_table);
+
+         ChangeTransition {
+@@ -225,6 +273,7 @@ impl UniqueShape {
+         // We need to create a new unique shape,
+         // to invalidate any pointers to this shape i.e inline caches.
+         let property_table = std::mem::take(&mut *property_table);
++        self.bump_version();
+         Self::new(prototype, property_table)
+     }
+
+@@ -244,17 +293,23 @@ impl UniqueShape {
+ #[derive(Debug, Clone, Trace, Finalize, PartialEq)]
+ pub(crate) struct WeakUniqueShape {
+     inner: WeakGc<Inner>,
++    version: u32,
+ }
+
+ impl WeakUniqueShape {
+-    /// Upgrade returns a [`UniqueShape`] pointer for the internal value if the pointer is still live,
+-    /// or [`None`] if the value was already garbage collected.
++    /// The mutation counter recorded when this weak handle was created.
++    #[inline]
++    pub(crate) fn version(&self) -> u32 {
++        self.version
++    }
++
++    // A live unique shape can change a writable property to read-only in place.
++    // A cached slot then has stale attributes despite matching the address.
+     #[inline]
+     #[must_use]
+     pub(crate) fn upgrade(&self) -> Option<UniqueShape> {
+-        Some(UniqueShape {
+-            inner: self.inner.upgrade()?,
+-        })
++        let inner = self.inner.upgrade()?;
++        (inner.version.get() == self.version).then_some(UniqueShape { inner })
+     }
+ }
+
+@@ -262,6 +317,7 @@ impl From<&UniqueShape> for WeakUniqueShape {
+     fn from(value: &UniqueShape) -> Self {
+         WeakUniqueShape {
+             inner: WeakGc::new(&value.inner),
++            version: value.version(),
+         }
+     }
+ }

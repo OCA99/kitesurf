@@ -1,0 +1,724 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Tue, 15 Dec 2026 09:27:17 +0000
+Subject: [PATCH] optimizer: bound the cost of folding syntax trees
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Avoid large recursive frames and redundant visits while preserving evaluation order for expressions that cannot be folded.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/optimizer/mod.rs                   | 168 +++++++++++++--
+ src/optimizer/pass/constant_folding.rs | 271 ++++++++++++++++---------
+ src/optimizer/walker.rs                | 134 +++++++++++-
+ 3 files changed, 455 insertions(+), 118 deletions(-)
+
+diff --git a/src/optimizer/mod.rs b/src/optimizer/mod.rs
+index dc32bb8..195dc12 100644
+--- a/src/optimizer/mod.rs
++++ b/src/optimizer/mod.rs
+@@ -3,7 +3,7 @@ pub(crate) mod walker;
+
+ use self::{
+     pass::{ConstantFolding, DeadCodeElimination, StrengthReduction},
+-    walker::Walker,
++    walker::{is_trivial_expression, Walker},
+ };
+ use crate::Context;
+ use bitflags::bitflags;
+@@ -110,7 +110,11 @@ impl<'context> Optimizer<'context> {
+         for _ in 0..Self::MAX_PASS_ITERATIONS {
+             self.statistics.constant_folding_pass_count += 1;
+             let mut walker = Walker::new(|expr| -> PassAction<Expression> {
+-                ConstantFolding::fold_expression(expr, self.context)
++                if ConstantFolding::fold_expression(expr, self.context) {
++                    PassAction::Modified
++                } else {
++                    PassAction::Keep
++                }
+             });
+             // NOTE: postoder traversal is optimal for constant folding,
+             // since it evaluates the tree bottom-up.
+@@ -146,20 +150,61 @@ impl<'context> Optimizer<'context> {
+         has_changes
+     }
+
++    /// Run constant folding and strength reduction in a single postorder walk, repeating
++    /// until neither pass changes the tree.
++    fn run_fused_passes(&mut self, expr: &mut Expression) -> bool {
++        self.statistics.constant_folding_run_count += 1;
++        self.statistics.strength_reduction_run_count += 1;
++
++        let mut has_changes = false;
++        for pass in 0..Self::MAX_PASS_ITERATIONS {
++            self.statistics.strength_reduction_pass_count += 1;
++
++            // Constant folding reaches its fixpoint in one postorder walk, so later
++            // iterations only finish strength reduction and never re-fold its output.
++            let fold = pass == 0;
++            if fold {
++                self.statistics.constant_folding_pass_count += 1;
++            }
++            let context = &mut *self.context;
++            let mut walker = Walker::new(|expr: &mut Expression| -> PassAction<Expression> {
++                let folded = fold && ConstantFolding::fold_expression(expr, context);
++
++                match StrengthReduction::reduce_expression(expr) {
++                    PassAction::Keep if folded => PassAction::Modified,
++                    PassAction::Keep => PassAction::Keep,
++                    PassAction::Modified => PassAction::Modified,
++                    PassAction::Replace(replacement) => PassAction::Replace(replacement),
++                }
++            });
++            walker.walk_expression_postorder(expr);
++            if !walker.changed() {
++                break;
++            }
++            has_changes = true;
++        }
++        has_changes
++    }
++
+     fn run_all(&mut self, expr: &mut Expression) {
+-        if self
+-            .context
+-            .optimizer_options()
+-            .contains(OptimizerOptions::CONSTANT_FOLDING)
+-        {
+-            self.run_constant_folding_pass(expr);
++        if is_trivial_expression(expr) {
++            return;
+         }
+-        if self
+-            .context
+-            .optimizer_options()
+-            .contains(OptimizerOptions::STRENGTH_REDUCTION)
+-        {
+-            self.run_strength_reduction_pass(expr);
++
++        let options = self.context.optimizer_options();
++        let constant_folding = options.contains(OptimizerOptions::CONSTANT_FOLDING);
++        let strength_reduction = options.contains(OptimizerOptions::STRENGTH_REDUCTION);
++        match (constant_folding, strength_reduction) {
++            (true, true) => {
++                self.run_fused_passes(expr);
++            }
++            (true, false) => {
++                self.run_constant_folding_pass(expr);
++            }
++            (false, true) => {
++                self.run_strength_reduction_pass(expr);
++            }
++            (false, false) => {}
+         }
+     }
+
+@@ -230,3 +275,98 @@ impl<'ast> VisitorMut<'ast> for Optimizer<'_> {
+         ControlFlow::Continue(())
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::interner::ToIndentedString;
++    use crate::parser::{Parser, Source};
++    use boa_ast::{Expression, Statement, StatementListItem};
++
++    fn parse_expression(source: &str, context: &mut Context) -> Expression {
++        let mut parser = Parser::new(Source::from_bytes(source));
++        parser.set_identifier(context.next_parser_identifier());
++        let scope = context.realm().scope().clone();
++        let script = parser
++            .parse_script(&scope, context.interner_mut())
++            .expect("source should parse");
++        let item = script
++            .statements()
++            .statements()
++            .first()
++            .expect("one statement expected");
++        let StatementListItem::Statement(statement) = item else {
++            panic!("expression statement expected");
++        };
++        let Statement::Expression(expression) = statement.as_ref() else {
++            panic!("expression statement expected");
++        };
++        expression.clone()
++    }
++
++    #[test]
++    fn fused_passes_match_separate_passes() {
++        let mut context = Context::default();
++        let cases = [
++            "1 + 2 * 3;",
++            "(1, 2);",
++            "1, x;",
++            "2 && foo();",
++            "0 || foo();",
++            "null ?? foo();",
++            "x ** 2;",
++            "x / 2;",
++            "(1 + 1) ** 2;",
++            "x ** (1 + 1);",
++            "(2, x ** 2);",
++            "2 && x ** 2;",
++            "4 ** 2;",
++            "1 / 2;",
++            "a / 2 + b;",
++            "-1 + +2;",
++            "~3;",
++            "delete 1;",
++            "void 0;",
++            "\"a\" + \"b\";",
++            "x === x;",
++            "!(x < 2);",
++        ];
++
++        for source in cases {
++            let separate = parse_expression(source, &mut context);
++            let mut fused = separate.clone();
++            let mut sequential = separate;
++
++            {
++                let mut optimizer = Optimizer::new(&mut context);
++                optimizer.run_constant_folding_pass(&mut sequential);
++                optimizer.run_strength_reduction_pass(&mut sequential);
++            }
++            {
++                let mut optimizer = Optimizer::new(&mut context);
++                optimizer.run_fused_passes(&mut fused);
++            }
++
++            // Strength reduction changes the span of the replacement binary node, so compare
++            // the rewritten AST structure instead of spans.
++            let fused_string = fused.to_indented_string(context.interner(), 0);
++            let sequential_string = sequential.to_indented_string(context.interner(), 0);
++            assert_eq!(
++                fused_string, sequential_string,
++                "fused result differs for `{source}`"
++            );
++        }
++    }
++
++    #[test]
++    fn trivial_leaves_are_unchanged() {
++        let mut context = Context::default();
++        for source in ["x;", "this;", "1;", "\"s\";", "null;", "true;"] {
++            let mut expression = parse_expression(source, &mut context);
++            let before = expression.clone();
++            let mut optimizer = Optimizer::new(&mut context);
++            optimizer.run_all(&mut expression);
++            assert_eq!(expression, before, "leaf changed for `{source}`");
++        }
++    }
++}
+diff --git a/src/optimizer/pass/constant_folding.rs b/src/optimizer/pass/constant_folding.rs
+index 1de9671..a5612f5 100644
+--- a/src/optimizer/pass/constant_folding.rs
++++ b/src/optimizer/pass/constant_folding.rs
+@@ -1,7 +1,7 @@
+ use crate::value::JsVariant;
+ use crate::{
+-    Context, JsBigInt, JsValue, builtins::Number, bytecompiler::ToJsString, optimizer::PassAction,
+-    value::Numeric,
++    Context, JsBigInt, JsResult, JsValue, builtins::Number, bytecompiler::ToJsString,
++    optimizer::PassAction, value::Numeric,
+ };
+ use boa_ast::expression::literal::Literal;
+ use boa_ast::{
+@@ -17,6 +17,8 @@ use boa_ast::{
+ };
+ use boa_interner::JStrRef;
+
++#[cold]
++#[inline(never)]
+ fn literal_to_js_value(literal: &Literal, context: &mut Context) -> JsValue {
+     match literal.kind() {
+         LiteralKind::String(v) => JsValue::new(v.to_js_string(context.interner())),
+@@ -29,6 +31,8 @@ fn literal_to_js_value(literal: &Literal, context: &mut Context) -> JsValue {
+     }
+ }
+
++#[cold]
++#[inline(never)]
+ fn js_value_to_literal_kind(value: &JsValue, context: &mut Context) -> LiteralKind {
+     match value.variant() {
+         JsVariant::Null => LiteralKind::Null,
+@@ -52,17 +56,36 @@ fn js_value_to_literal_kind(value: &JsValue, context: &mut Context) -> LiteralKi
+ pub(crate) struct ConstantFolding {}
+
+ impl ConstantFolding {
+-    pub(crate) fn fold_expression(
+-        expr: &mut Expression,
+-        context: &mut Context,
+-    ) -> PassAction<Expression> {
++    /// Folds `expr` in place, returning `true` if it changed.
++    pub(crate) fn fold_expression(expr: &mut Expression, context: &mut Context) -> bool {
+         match expr {
++            Expression::Unary(unary) if matches!(unary.target(), Expression::Literal(_)) => {}
++            Expression::Binary(binary) if matches!(binary.lhs(), Expression::Literal(_)) => {}
++            _ => return false,
++        }
++        Self::fold_literal_expression(expr, context)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn fold_literal_expression(expr: &mut Expression, context: &mut Context) -> bool {
++        let action = match expr {
+             Expression::Unary(unary) => Self::constant_fold_unary_expr(unary, context),
+             Expression::Binary(binary) => Self::constant_fold_binary_expr(binary, context),
+-            _ => PassAction::Keep,
++            _ => return false,
++        };
++        match action {
++            PassAction::Keep => false,
++            PassAction::Modified => true,
++            PassAction::Replace(replacement) => {
++                *expr = replacement;
++                true
++            }
+         }
+     }
+
++    #[cold]
++    #[inline(never)]
+     fn constant_fold_unary_expr(
+         unary: &mut Unary,
+         context: &mut Context,
+@@ -111,6 +134,143 @@ impl ConstantFolding {
+         )))
+     }
+
++    #[cold]
++    #[inline(never)]
++    fn fold_comma_expr(binary: &mut Binary) -> PassAction<Expression> {
++        let span = binary.span();
++        if !matches!(binary.rhs(), Expression::Literal(_)) {
++            // If left-hand side is already undefined then just keep it,
++            // so we don't cause an infinite loop.
++            if let Expression::Literal(literal) = binary.lhs()
++                && literal.is_undefined()
++            {
++                return PassAction::Keep;
++            }
++
++            *binary.lhs_mut() = Literal::new(LiteralKind::Undefined, span).into();
++            return PassAction::Modified;
++        }
++
++        // We take rhs, by replacing with a dummy value.
++        let rhs = std::mem::replace(
++            binary.rhs_mut(),
++            Literal::new(LiteralKind::Undefined, span).into(),
++        );
++        PassAction::Replace(rhs)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn fold_logical_expr(
++        op: LogicalOp,
++        binary: &mut Binary,
++        lhs: &JsValue,
++    ) -> PassAction<Expression> {
++        let span = binary.span();
++        let expr = match op {
++            LogicalOp::And => {
++                if lhs.to_boolean() {
++                    std::mem::replace(
++                        binary.rhs_mut(),
++                        Literal::new(LiteralKind::Undefined, span).into(),
++                    )
++                } else {
++                    std::mem::replace(
++                        binary.lhs_mut(),
++                        Literal::new(LiteralKind::Undefined, span).into(),
++                    )
++                }
++            }
++            LogicalOp::Or => {
++                if lhs.to_boolean() {
++                    std::mem::replace(
++                        binary.lhs_mut(),
++                        Literal::new(LiteralKind::Undefined, span).into(),
++                    )
++                } else {
++                    std::mem::replace(
++                        binary.rhs_mut(),
++                        Literal::new(LiteralKind::Undefined, span).into(),
++                    )
++                }
++            }
++            LogicalOp::Coalesce => {
++                if lhs.is_null_or_undefined() {
++                    std::mem::replace(
++                        binary.rhs_mut(),
++                        Literal::new(LiteralKind::Undefined, span).into(),
++                    )
++                } else {
++                    std::mem::replace(
++                        binary.lhs_mut(),
++                        Literal::new(LiteralKind::Undefined, span).into(),
++                    )
++                }
++            }
++        };
++        PassAction::Replace(expr)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn fold_arithmetic_op(
++        op: ArithmeticOp,
++        lhs: &JsValue,
++        rhs: &JsValue,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        match op {
++            ArithmeticOp::Add => lhs.add(rhs, context),
++            ArithmeticOp::Sub => lhs.sub(rhs, context),
++            ArithmeticOp::Div => lhs.div(rhs, context),
++            ArithmeticOp::Mul => lhs.mul(rhs, context),
++            ArithmeticOp::Exp => lhs.pow(rhs, context),
++            ArithmeticOp::Mod => lhs.rem(rhs, context),
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn fold_bitwise_op(
++        op: BitwiseOp,
++        lhs: &JsValue,
++        rhs: &JsValue,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        match op {
++            BitwiseOp::And => lhs.bitand(rhs, context),
++            BitwiseOp::Or => lhs.bitor(rhs, context),
++            BitwiseOp::Xor => lhs.bitxor(rhs, context),
++            BitwiseOp::Shl => lhs.shl(rhs, context),
++            BitwiseOp::Shr => lhs.shr(rhs, context),
++            BitwiseOp::UShr => lhs.ushr(rhs, context),
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn fold_relational_op(
++        op: RelationalOp,
++        lhs: &JsValue,
++        rhs: &JsValue,
++        context: &mut Context,
++    ) -> Option<JsResult<JsValue>> {
++        let value = match op {
++            RelationalOp::In | RelationalOp::InstanceOf => return None,
++            RelationalOp::Equal => lhs.equals(rhs, context).map(JsValue::new),
++            RelationalOp::NotEqual => lhs.equals(rhs, context).map(|x| !x).map(JsValue::new),
++            RelationalOp::StrictEqual => Ok(JsValue::new(lhs.strict_equals(rhs))),
++            RelationalOp::StrictNotEqual => Ok(JsValue::new(!lhs.strict_equals(rhs))),
++            RelationalOp::GreaterThan => lhs.gt(rhs, context).map(JsValue::new),
++            RelationalOp::GreaterThanOrEqual => lhs.ge(rhs, context).map(JsValue::new),
++            RelationalOp::LessThan => lhs.lt(rhs, context).map(JsValue::new),
++            RelationalOp::LessThanOrEqual => lhs.le(rhs, context).map(JsValue::new),
++        };
++        Some(value)
++    }
++
++    #[cold]
++    #[inline(never)]
+     fn constant_fold_binary_expr(
+         binary: &mut Binary,
+         context: &mut Context,
+@@ -132,32 +292,11 @@ impl ConstantFolding {
+         // (complex_pure_expression, eval)                     --> (undefined, eval)
+         // (complex_pure_expression, Object.prototype.valueOf) --> (undefined, Object.prototype.valueOf)
+         if binary.op() == BinaryOp::Comma {
+-            let span = binary.span();
+-            if !matches!(binary.rhs(), Expression::Literal(_)) {
+-                // If left-hand side is already undefined then just keep it,
+-                // so we don't cause an infinite loop.
+-                if let Expression::Literal(literal) = binary.lhs()
+-                    && literal.is_undefined()
+-                {
+-                    return PassAction::Keep;
+-                }
+-
+-                *binary.lhs_mut() = Literal::new(LiteralKind::Undefined, span).into();
+-                return PassAction::Modified;
+-            }
+-
+-            // We take rhs, by replacing with a dummy value.
+-            let rhs = std::mem::replace(
+-                binary.rhs_mut(),
+-                Literal::new(LiteralKind::Undefined, span).into(),
+-            );
+-            return PassAction::Replace(rhs);
++            return Self::fold_comma_expr(binary);
+         }
+
+         let lhs = literal_to_js_value(lhs, context);
+
+-        let span = binary.span();
+-
+         // Do the following optimizations if it's a logical binary expression:
+         //
+         // falsy              && call() --> falsy
+@@ -172,48 +311,7 @@ impl ConstantFolding {
+         // truthy             && call() --> call()
+         // non-null/undefined ?? call() --> non-null/undefined
+         if let BinaryOp::Logical(op) = binary.op() {
+-            let expr = match op {
+-                LogicalOp::And => {
+-                    if lhs.to_boolean() {
+-                        std::mem::replace(
+-                            binary.rhs_mut(),
+-                            Literal::new(LiteralKind::Undefined, span).into(),
+-                        )
+-                    } else {
+-                        std::mem::replace(
+-                            binary.lhs_mut(),
+-                            Literal::new(LiteralKind::Undefined, span).into(),
+-                        )
+-                    }
+-                }
+-                LogicalOp::Or => {
+-                    if lhs.to_boolean() {
+-                        std::mem::replace(
+-                            binary.lhs_mut(),
+-                            Literal::new(LiteralKind::Undefined, span).into(),
+-                        )
+-                    } else {
+-                        std::mem::replace(
+-                            binary.rhs_mut(),
+-                            Literal::new(LiteralKind::Undefined, span).into(),
+-                        )
+-                    }
+-                }
+-                LogicalOp::Coalesce => {
+-                    if lhs.is_null_or_undefined() {
+-                        std::mem::replace(
+-                            binary.rhs_mut(),
+-                            Literal::new(LiteralKind::Undefined, span).into(),
+-                        )
+-                    } else {
+-                        std::mem::replace(
+-                            binary.lhs_mut(),
+-                            Literal::new(LiteralKind::Undefined, span).into(),
+-                        )
+-                    }
+-                }
+-            };
+-            return PassAction::Replace(expr);
++            return Self::fold_logical_expr(op, binary, &lhs);
+         }
+
+         let Expression::Literal(rhs_literal) = binary.rhs() else {
+@@ -223,32 +321,11 @@ impl ConstantFolding {
+         let rhs = literal_to_js_value(rhs_literal, context);
+
+         let value = match binary.op() {
+-            BinaryOp::Arithmetic(op) => match op {
+-                ArithmeticOp::Add => lhs.add(&rhs, context),
+-                ArithmeticOp::Sub => lhs.sub(&rhs, context),
+-                ArithmeticOp::Div => lhs.div(&rhs, context),
+-                ArithmeticOp::Mul => lhs.mul(&rhs, context),
+-                ArithmeticOp::Exp => lhs.pow(&rhs, context),
+-                ArithmeticOp::Mod => lhs.rem(&rhs, context),
+-            },
+-            BinaryOp::Bitwise(op) => match op {
+-                BitwiseOp::And => lhs.bitand(&rhs, context),
+-                BitwiseOp::Or => lhs.bitor(&rhs, context),
+-                BitwiseOp::Xor => lhs.bitxor(&rhs, context),
+-                BitwiseOp::Shl => lhs.shl(&rhs, context),
+-                BitwiseOp::Shr => lhs.shr(&rhs, context),
+-                BitwiseOp::UShr => lhs.ushr(&rhs, context),
+-            },
+-            BinaryOp::Relational(op) => match op {
+-                RelationalOp::In | RelationalOp::InstanceOf => return PassAction::Keep,
+-                RelationalOp::Equal => lhs.equals(&rhs, context).map(JsValue::new),
+-                RelationalOp::NotEqual => lhs.equals(&rhs, context).map(|x| !x).map(JsValue::new),
+-                RelationalOp::StrictEqual => Ok(JsValue::new(lhs.strict_equals(&rhs))),
+-                RelationalOp::StrictNotEqual => Ok(JsValue::new(!lhs.strict_equals(&rhs))),
+-                RelationalOp::GreaterThan => lhs.gt(&rhs, context).map(JsValue::new),
+-                RelationalOp::GreaterThanOrEqual => lhs.ge(&rhs, context).map(JsValue::new),
+-                RelationalOp::LessThan => lhs.lt(&rhs, context).map(JsValue::new),
+-                RelationalOp::LessThanOrEqual => lhs.le(&rhs, context).map(JsValue::new),
++            BinaryOp::Arithmetic(op) => Self::fold_arithmetic_op(op, &lhs, &rhs, context),
++            BinaryOp::Bitwise(op) => Self::fold_bitwise_op(op, &lhs, &rhs, context),
++            BinaryOp::Relational(op) => match Self::fold_relational_op(op, &lhs, &rhs, context) {
++                Some(value) => value,
++                None => return PassAction::Keep,
+             },
+             BinaryOp::Logical(_) => {
+                 unreachable!("We already checked if it's a logical binary expression!")
+diff --git a/src/optimizer/walker.rs b/src/optimizer/walker.rs
+index a8629bd..84db675 100644
+--- a/src/optimizer/walker.rs
++++ b/src/optimizer/walker.rs
+@@ -1,10 +1,36 @@
+ use super::PassAction;
+ use boa_ast::{
+-    Expression,
++    Declaration, Expression, Statement,
++    function::{FormalParameterList, FunctionBody},
+     visitor::{VisitWith, VisitorMut},
+ };
+ use std::{convert::Infallible, ops::ControlFlow};
+
++/// Returns `true` for leaf expressions that neither constant folding nor strength
++/// reduction can rewrite.
++#[inline]
++pub(crate) fn is_trivial_expression(expr: &Expression) -> bool {
++    matches!(
++        expr,
++        Expression::Identifier(_)
++            | Expression::This(_)
++            | Expression::Literal(_)
++            | Expression::RegExpLiteral(_)
++            | Expression::NewTarget(_)
++            | Expression::ImportMeta(_)
++    )
++}
++
++/// Outlined traversal for rare or large AST arms to keep the hot walker frame small.
++#[cold]
++#[inline(never)]
++fn visit_cold<T>(node: &mut T, walker: &mut WalkerCore<'_>)
++where
++    T: VisitWith,
++{
++    let _ = node.visit_with_mut(walker);
++}
++
+ /// The utility structure that traverses the AST.
+ pub(crate) struct Walker<F>
+ where
+@@ -31,19 +57,61 @@ where
+
+     /// Walk the AST in postorder.
+     pub(crate) fn walk_expression_postorder(&mut self, expr: &mut Expression) {
+-        let _ = self.visit_expression_mut(expr);
++        let mut core = WalkerCore { f: &mut self.f, changed: self.changed };
++        let _ = core.visit_expression_mut(expr);
++        self.changed = core.changed;
+     }
+ }
+
+-impl<'ast, F> VisitorMut<'ast> for Walker<F>
+-where
+-    F: FnMut(&mut Expression) -> PassAction<Expression>,
+-{
++/// Non-generic traversal core, so the AST walker is monomorphized once per node
++/// type instead of once per optimizer closure.
++struct WalkerCore<'a> {
++    f: &'a mut dyn FnMut(&mut Expression) -> PassAction<Expression>,
++    changed: bool,
++}
++
++impl<'ast> VisitorMut<'ast> for WalkerCore<'_> {
+     type BreakTy = Infallible;
+
+     /// Visits the tree in postorder.
+     fn visit_expression_mut(&mut self, expr: &'ast mut Expression) -> ControlFlow<Self::BreakTy> {
+-        expr.visit_with_mut(self)?;
++        match expr {
++            Expression::This(_)
++            | Expression::Identifier(_)
++            | Expression::Literal(_)
++            | Expression::RegExpLiteral(_)
++            | Expression::NewTarget(_)
++            | Expression::ImportMeta(_) => return ControlFlow::Continue(()),
++
++            Expression::PropertyAccess(access) => access.visit_with_mut(self)?,
++            Expression::Call(call) => call.visit_with_mut(self)?,
++            Expression::Assign(assign) => assign.visit_with_mut(self)?,
++            Expression::Unary(unary) => unary.visit_with_mut(self)?,
++            Expression::Update(update) => update.visit_with_mut(self)?,
++            Expression::Binary(binary) => binary.visit_with_mut(self)?,
++            Expression::Conditional(conditional) => conditional.visit_with_mut(self)?,
++            Expression::Parenthesized(parenthesized) => parenthesized.visit_with_mut(self)?,
++            Expression::ArrayLiteral(array) => array.visit_with_mut(self)?,
++            Expression::Spread(spread) => spread.visit_with_mut(self)?,
++            Expression::New(new) => new.visit_with_mut(self)?,
++            Expression::TemplateLiteral(template) => template.visit_with_mut(self)?,
++            Expression::Optional(optional) => optional.visit_with_mut(self)?,
++            Expression::Await(await_expr) => await_expr.visit_with_mut(self)?,
++            Expression::Yield(yield_expr) => yield_expr.visit_with_mut(self)?,
++
++            Expression::SuperCall(super_call) => visit_cold(super_call, self),
++            Expression::ImportCall(import_call) => visit_cold(import_call, self),
++            Expression::TaggedTemplate(tagged) => visit_cold(&mut **tagged, self),
++            Expression::BinaryInPrivate(binary) => visit_cold(binary, self),
++            Expression::ObjectLiteral(object) => visit_cold(object, self),
++            Expression::FunctionExpression(func) => visit_cold(&mut **func, self),
++            Expression::ArrowFunction(func) => visit_cold(&mut **func, self),
++            Expression::AsyncArrowFunction(func) => visit_cold(&mut **func, self),
++            Expression::GeneratorExpression(func) => visit_cold(&mut **func, self),
++            Expression::AsyncFunctionExpression(func) => visit_cold(&mut **func, self),
++            Expression::AsyncGeneratorExpression(func) => visit_cold(&mut **func, self),
++            Expression::ClassExpression(class) => visit_cold(&mut **class, self),
++        }
+
+         match (self.f)(expr) {
+             PassAction::Keep => {}
+@@ -56,4 +124,56 @@ where
+
+         ControlFlow::Continue(())
+     }
++
++    fn visit_statement_mut(&mut self, stmt: &'ast mut Statement) -> ControlFlow<Self::BreakTy> {
++        match stmt {
++            Statement::Empty
++            | Statement::Debugger
++            | Statement::Break(_)
++            | Statement::Continue(_) => return ControlFlow::Continue(()),
++
++            Statement::Expression(expr) => self.visit_expression_mut(expr)?,
++            Statement::Block(block) => block.visit_with_mut(self)?,
++            Statement::Var(var) => var.visit_with_mut(self)?,
++            Statement::If(if_stmt) => if_stmt.visit_with_mut(self)?,
++            Statement::DoWhileLoop(loop_stmt) => loop_stmt.visit_with_mut(self)?,
++            Statement::WhileLoop(loop_stmt) => loop_stmt.visit_with_mut(self)?,
++            Statement::ForLoop(loop_stmt) => loop_stmt.visit_with_mut(self)?,
++            Statement::ForInLoop(loop_stmt) => loop_stmt.visit_with_mut(self)?,
++            Statement::ForOfLoop(loop_stmt) => loop_stmt.visit_with_mut(self)?,
++            Statement::Return(return_stmt) => return_stmt.visit_with_mut(self)?,
++            Statement::Throw(throw_stmt) => throw_stmt.visit_with_mut(self)?,
++            Statement::Labelled(labelled) => labelled.visit_with_mut(self)?,
++            Statement::With(with_stmt) => with_stmt.visit_with_mut(self)?,
++            Statement::Switch(switch_stmt) => visit_cold(&mut **switch_stmt, self),
++            Statement::Try(try_stmt) => visit_cold(&mut **try_stmt, self),
++        }
++
++        ControlFlow::Continue(())
++    }
++
++    fn visit_declaration_mut(&mut self, decl: &'ast mut Declaration) -> ControlFlow<Self::BreakTy> {
++        if let Declaration::Lexical(lexical) = decl {
++            lexical.visit_with_mut(self)?;
++            return ControlFlow::Continue(());
++        }
++        visit_cold(decl, self);
++        ControlFlow::Continue(())
++    }
++
++    #[inline(never)]
++    fn visit_formal_parameter_list_mut(
++        &mut self,
++        list: &'ast mut FormalParameterList,
++    ) -> ControlFlow<Self::BreakTy> {
++        list.visit_with_mut(self)
++    }
++
++    #[inline(never)]
++    fn visit_function_body_mut(
++        &mut self,
++        body: &'ast mut FunctionBody,
++    ) -> ControlFlow<Self::BreakTy> {
++        body.visit_with_mut(self)
++    }
+ }

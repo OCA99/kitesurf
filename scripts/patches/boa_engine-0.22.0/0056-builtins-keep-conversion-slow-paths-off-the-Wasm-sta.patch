@@ -1,0 +1,2068 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 13:00:39 +0000
+Subject: [PATCH] builtins: keep conversion slow paths off the Wasm stack
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Separate coercion and formatting from common calls so infrequent errors and temporary strings do not enlarge every activation.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/builtins/date/mod.rs   | 301 +++++++++++-----------
+ src/builtins/date/utils.rs | 499 +++++++++++++++++++++++--------------
+ src/builtins/escape/mod.rs | 134 ++++++----
+ src/builtins/symbol/mod.rs | 445 ++++++++++++++++++++++++++-------
+ src/builtins/uri/mod.rs    | 316 ++++++++++++-----------
+ 5 files changed, 1069 insertions(+), 626 deletions(-)
+
+diff --git a/src/builtins/date/mod.rs b/src/builtins/date/mod.rs
+index bcea09a..9bed0f7 100644
+--- a/src/builtins/date/mod.rs
++++ b/src/builtins/date/mod.rs
+@@ -8,14 +8,14 @@
+ //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Date
+
+ use crate::{
+-    Context, JsArgs, JsData, JsResult, JsString,
++    Context, JsArgs, JsData, JsError, JsResult, JsStr, JsString,
+     builtins::{
+         BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject,
+         date::utils::{
+             MS_PER_MINUTE, date_from_time, date_string, day, hour_from_time, local_time, make_date,
+             make_day, make_full_year, make_time, min_from_time, month_from_time, ms_from_time,
+-            pad_five, pad_four, pad_six, pad_three, pad_two, parse_date, sec_from_time, time_clip,
+-            time_string, time_within_day, time_zone_string, to_date_string_t, utc_t, week_day,
++            parse_date, push_bytes, push_padded, sec_from_time, time_clip, time_within_day,
++            to_date_string_t, utc_t, week_day, write_time_string, write_time_zone_string,
+             year_from_time,
+         },
+     },
+@@ -30,7 +30,6 @@ use crate::{
+     value::{JsValue, PreferredType},
+ };
+ use boa_gc::{Finalize, Trace};
+-use boa_macros::js_str;
+
+ #[cfg(feature = "intl")]
+ use crate::builtins::intl::date_time_format::{
+@@ -87,6 +86,58 @@ impl Date {
+     }
+ }
+
++#[cold]
++#[inline(never)]
++fn invalid_time_value_error() -> JsError {
++    JsNativeError::range()
++        .with_message("Invalid time value")
++        .into()
++}
++
++#[cold]
++#[inline(never)]
++fn date_constructor_call(context: &mut Context) -> JsResult<JsValue> {
++    let now = context.clock().system_time_millis();
++    Ok(JsValue::from(to_date_string_t(
++        now as f64,
++        context.host_hooks().as_ref(),
++    )))
++}
++
++#[cold]
++#[inline(never)]
++fn parse_date_string(date: &JsString, context: &mut Context) -> f64 {
++    parse_date(date, context.host_hooks().as_ref()).map_or(f64::NAN, |t| t as f64)
++}
++
++#[inline(never)]
++fn date_value_from_single_arg(value: &JsValue, context: &mut Context) -> JsResult<f64> {
++    let v = value.to_primitive(context, PreferredType::Default)?;
++    if let Some(v) = v.as_string() {
++        Ok(parse_date_string(&v, context))
++    } else {
++        v.to_number(context)
++    }
++}
++
++#[inline(never)]
++fn date_from_components(args: &[JsValue], context: &mut Context) -> JsResult<Date> {
++    let y = args.get_or_undefined(0).to_number(context)?;
++    let m = args.get_or_undefined(1).to_number(context)?;
++    let dt = args.get(2).map_or(Ok(1.0), |n| n.to_number(context))?;
++    let h = args.get(3).map_or(Ok(0.0), |n| n.to_number(context))?;
++    let min = args.get(4).map_or(Ok(0.0), |n| n.to_number(context))?;
++    let s = args.get(5).map_or(Ok(0.0), |n| n.to_number(context))?;
++    let milli = args.get(6).map_or(Ok(0.0), |n| n.to_number(context))?;
++
++    let yr = make_full_year(y);
++    let final_date = make_date(make_day(yr, m, dt), make_time(h, min, s, milli));
++    Ok(Date(time_clip(utc_t(
++        final_date,
++        context.host_hooks().as_ref(),
++    ))))
++}
++
+ impl IntrinsicObject for Date {
+     fn init(realm: &Realm) {
+         let to_utc_string = BuiltInBuilder::callable(realm, Self::to_utc_string)
+@@ -243,13 +294,8 @@ impl BuiltInConstructor for Date {
+         // 1. If NewTarget is undefined, then
+         if new_target.is_undefined() {
+             // a. Let now be the time value (UTC) identifying the current time.
+-            let now = context.clock().system_time_millis();
+-
+             // b. Return ToDateString(now).
+-            return Ok(JsValue::from(to_date_string_t(
+-                now as f64,
+-                context.host_hooks().as_ref(),
+-            )));
++            return date_constructor_call(context);
+         }
+
+         // 2. Let numberOfArgs be the number of elements in values.
+@@ -271,68 +317,14 @@ impl BuiltInConstructor for Date {
+                     }
+                     // c. Else,
+                     else {
+-                        // i. Let v be ? ToPrimitive(value).
+-                        let v = value.to_primitive(context, PreferredType::Default)?;
+-
+-                        // ii. If v is a String, then
+-                        if let Some(v) = v.as_string() {
+-                            // 1. Assert: The next step never returns an abrupt completion because v is a String.
+-                            // 2. Let tv be the result of parsing v as a date, in exactly the same manner as for the parse method (21.4.3.2).
+-                            let tv = parse_date(&v, context.host_hooks().as_ref());
+-                            if let Some(tv) = tv {
+-                                tv as f64
+-                            } else {
+-                                f64::NAN
+-                            }
+-                        }
+-                        // iii. Else,
+-                        else {
+-                            // 1. Let tv be ? ToNumber(v).
+-                            v.to_number(context)?
+-                        }
++                        date_value_from_single_arg(value, context)?
+                     };
+
+                 // d. Let dv be TimeClip(tv).
+                 Self(time_clip(tv))
+             }
+             // 5. Else,
+-            _ => {
+-                // Separating this into its own function to simplify the logic.
+-                //let dt = Self::construct_date(args, context)?
+-                //    .and_then(|dt| context.host_hooks().local_from_naive_local(dt).earliest());
+-                //Self(dt.map(|dt| dt.timestamp_millis()))
+-
+-                // a. Assert: numberOfArgs ≥ 2.
+-                // b. Let y be ? ToNumber(values[0]).
+-                let y = args.get_or_undefined(0).to_number(context)?;
+-
+-                // c. Let m be ? ToNumber(values[1]).
+-                let m = args.get_or_undefined(1).to_number(context)?;
+-
+-                // d. If numberOfArgs > 2, let dt be ? ToNumber(values[2]); else let dt be 1𝔽.
+-                let dt = args.get(2).map_or(Ok(1.0), |n| n.to_number(context))?;
+-
+-                // e. If numberOfArgs > 3, let h be ? ToNumber(values[3]); else let h be +0𝔽.
+-                let h = args.get(3).map_or(Ok(0.0), |n| n.to_number(context))?;
+-
+-                // f. If numberOfArgs > 4, let min be ? ToNumber(values[4]); else let min be +0𝔽.
+-                let min = args.get(4).map_or(Ok(0.0), |n| n.to_number(context))?;
+-
+-                // g. If numberOfArgs > 5, let s be ? ToNumber(values[5]); else let s be +0𝔽.
+-                let s = args.get(5).map_or(Ok(0.0), |n| n.to_number(context))?;
+-
+-                // h. If numberOfArgs > 6, let milli be ? ToNumber(values[6]); else let milli be +0𝔽.
+-                let milli = args.get(6).map_or(Ok(0.0), |n| n.to_number(context))?;
+-
+-                // i. Let yr be MakeFullYear(y).
+-                let yr = make_full_year(y);
+-
+-                // j. Let finalDate be MakeDate(MakeDay(yr, m, dt), MakeTime(h, min, s, milli)).
+-                let final_date = make_date(make_day(yr, m, dt), make_time(h, min, s, milli));
+-
+-                // k. Let dv be TimeClip(UTC(finalDate)).
+-                Self(time_clip(utc_t(final_date, context.host_hooks().as_ref())))
+-            }
++            _ => date_from_components(args, context)?,
+         };
+
+         // 6. Let O be ? OrdinaryCreateFromConstructor(NewTarget, "%Date.prototype%", « [[DateValue]] »).
+@@ -1448,51 +1440,46 @@ impl Date {
+
+         // 4. If tv is not finite, throw a RangeError exception.
+         if !tv.is_finite() {
+-            return Err(JsNativeError::range()
+-                .with_message("Invalid time value")
+-                .into());
++            return Err(invalid_time_value_error());
+         }
+
+         // 5. If tv corresponds with a year that cannot be represented in the Date Time String Format, throw a RangeError exception.
+         // 6. Return a String representation of tv in the Date Time String Format on the UTC time scale,
+         //    including all format elements and the UTC offset representation "Z".
++        let mut output = [0u8; 32];
++        let mut pos = 0;
+         let year = year_from_time(tv);
+-        let year = if year >= 10000 {
+-            js_string!(js_str!("+"), pad_six(year.unsigned_abs(), &mut [0; 6]))
++        if year >= 10000 {
++            push_bytes(&mut output, &mut pos, b"+");
++            push_padded(&mut output, &mut pos, year.unsigned_abs(), 6);
+         } else if year >= 0 {
+-            pad_four(year.unsigned_abs(), &mut [0; 4]).into()
++            push_padded(&mut output, &mut pos, year.unsigned_abs(), 4);
+         } else {
+-            js_string!(js_str!("-"), pad_six(year.unsigned_abs(), &mut [0; 6]))
+-        };
+-        let mut binding = [0; 2];
+-        let month = pad_two(month_from_time(tv) + 1, &mut binding);
+-        let mut binding = [0; 2];
+-        let day = pad_two(date_from_time(tv), &mut binding);
+-        let mut binding = [0; 2];
+-        let hour = pad_two(hour_from_time(tv), &mut binding);
+-        let mut binding = [0; 2];
+-        let minute = pad_two(min_from_time(tv), &mut binding);
+-        let mut binding = [0; 2];
+-        let second = pad_two(sec_from_time(tv), &mut binding);
+-        let mut binding = [0; 3];
+-        let millisecond = pad_three(ms_from_time(tv), &mut binding);
+-
+-        Ok(JsValue::from(js_string!(
+-            &year,
+-            js_str!("-"),
+-            month,
+-            js_str!("-"),
+-            day,
+-            js_str!("T"),
+-            hour,
+-            js_str!(":"),
+-            minute,
+-            js_str!(":"),
+-            second,
+-            js_str!("."),
+-            millisecond,
+-            js_str!("Z")
+-        )))
++            push_bytes(&mut output, &mut pos, b"-");
++            push_padded(&mut output, &mut pos, year.unsigned_abs(), 6);
++        }
++        push_bytes(&mut output, &mut pos, b"-");
++        push_padded(
++            &mut output,
++            &mut pos,
++            u32::from(month_from_time(tv)) + 1,
++            2,
++        );
++        push_bytes(&mut output, &mut pos, b"-");
++        push_padded(&mut output, &mut pos, u32::from(date_from_time(tv)), 2);
++        push_bytes(&mut output, &mut pos, b"T");
++        push_padded(&mut output, &mut pos, u32::from(hour_from_time(tv)), 2);
++        push_bytes(&mut output, &mut pos, b":");
++        push_padded(&mut output, &mut pos, u32::from(min_from_time(tv)), 2);
++        push_bytes(&mut output, &mut pos, b":");
++        push_padded(&mut output, &mut pos, u32::from(sec_from_time(tv)), 2);
++        push_bytes(&mut output, &mut pos, b".");
++        push_padded(&mut output, &mut pos, u32::from(ms_from_time(tv)), 3);
++        push_bytes(&mut output, &mut pos, b"Z");
++
++        Ok(JsValue::from(JsString::from(JsStr::latin1(
++            &output[..pos],
++        ))))
+     }
+
+     /// [`Date.prototype.toJSON()`][spec].
+@@ -1696,10 +1683,13 @@ impl Date {
+         let t = local_time(tv, context.host_hooks().as_ref());
+
+         // 6. Return the string-concatenation of TimeString(t) and TimeZoneString(tv).
+-        Ok(JsValue::from(js_string!(
+-            &time_string(t),
+-            &time_zone_string(t, context.host_hooks().as_ref())
+-        )))
++        let mut output = [0u8; 24];
++        let mut pos = 0;
++        write_time_string(&mut output, &mut pos, t);
++        write_time_zone_string(&mut output, &mut pos, t, context.host_hooks().as_ref());
++        Ok(JsValue::from(JsString::from(JsStr::latin1(
++            &output[..pos],
++        ))))
+     }
+
+     /// [`Date.prototype.toUTCString()`][spec].
+@@ -1731,79 +1721,70 @@ impl Date {
+         }
+
+         // 5. Let weekday be the Name of the entry in Table 63 with the Number WeekDay(tv).
+-        let weekday = match week_day(tv) {
+-            0 => js_str!("Sun"),
+-            1 => js_str!("Mon"),
+-            2 => js_str!("Tue"),
+-            3 => js_str!("Wed"),
+-            4 => js_str!("Thu"),
+-            5 => js_str!("Fri"),
+-            6 => js_str!("Sat"),
++        let weekday: &[u8] = match week_day(tv) {
++            0 => b"Sun",
++            1 => b"Mon",
++            2 => b"Tue",
++            3 => b"Wed",
++            4 => b"Thu",
++            5 => b"Fri",
++            6 => b"Sat",
+             _ => unreachable!(),
+         };
+
+         // 6. Let month be the Name of the entry in Table 64 with the Number MonthFromTime(tv).
+-        let month = match month_from_time(tv) {
+-            0 => js_str!("Jan"),
+-            1 => js_str!("Feb"),
+-            2 => js_str!("Mar"),
+-            3 => js_str!("Apr"),
+-            4 => js_str!("May"),
+-            5 => js_str!("Jun"),
+-            6 => js_str!("Jul"),
+-            7 => js_str!("Aug"),
+-            8 => js_str!("Sep"),
+-            9 => js_str!("Oct"),
+-            10 => js_str!("Nov"),
+-            11 => js_str!("Dec"),
++        let month: &[u8] = match month_from_time(tv) {
++            0 => b"Jan",
++            1 => b"Feb",
++            2 => b"Mar",
++            3 => b"Apr",
++            4 => b"May",
++            5 => b"Jun",
++            6 => b"Jul",
++            7 => b"Aug",
++            8 => b"Sep",
++            9 => b"Oct",
++            10 => b"Nov",
++            11 => b"Dec",
+             _ => unreachable!(),
+         };
+
+         // 7. Let day be ToZeroPaddedDecimalString(ℝ(DateFromTime(tv)), 2).
+-        let mut binding = [0; 2];
+-        let day = pad_two(date_from_time(tv), &mut binding);
++        let day = u32::from(date_from_time(tv));
+
+         // 8. Let yv be YearFromTime(tv).
+         let yv = year_from_time(tv);
+
+         // 9. If yv is +0𝔽 or yv > +0𝔽, let yearSign be the empty String; otherwise, let yearSign be "-".
+-        let year_sign = if yv >= 0 { js_str!("") } else { js_str!("-") };
++        let year_sign: &[u8] = if yv >= 0 { b"" } else { b"-" };
+
+         // 10. Let paddedYear be ToZeroPaddedDecimalString(abs(ℝ(yv)), 4).
+         let yv = yv.unsigned_abs();
+-        let padded_year: JsString = if yv >= 100_000 {
+-            pad_six(yv, &mut [0; 6]).into()
++        let year_width = if yv >= 100_000 {
++            6
+         } else if yv >= 10000 {
+-            pad_five(yv, &mut [0; 5]).into()
++            5
+         } else {
+-            pad_four(yv, &mut [0; 4]).into()
++            4
+         };
+
+-        // 11. Return the string-concatenation of
+-        // weekday,
+-        // ",",
+-        // the code unit 0x0020 (SPACE),
+-        // day,
+-        // the code unit 0x0020 (SPACE),
+-        // month,
+-        // the code unit 0x0020 (SPACE),
+-        // yearSign,
+-        // paddedYear,
+-        // the code unit 0x0020 (SPACE),
+-        // and TimeString(tv).
+-        Ok(JsValue::from(js_string!(
+-            weekday,
+-            js_str!(","),
+-            js_str!(" "),
+-            day,
+-            js_str!(" "),
+-            month,
+-            js_str!(" "),
+-            year_sign,
+-            &padded_year,
+-            js_str!(" "),
+-            &time_string(tv)
+-        )))
++        // 11. Return the string-concatenation of weekday, ",", SPACE, day, SPACE, month,
++        // SPACE, yearSign, paddedYear, SPACE and TimeString(tv).
++        let mut output = [0u8; 40];
++        let mut pos = 0;
++        push_bytes(&mut output, &mut pos, weekday);
++        push_bytes(&mut output, &mut pos, b", ");
++        push_padded(&mut output, &mut pos, day, 2);
++        push_bytes(&mut output, &mut pos, b" ");
++        push_bytes(&mut output, &mut pos, month);
++        push_bytes(&mut output, &mut pos, b" ");
++        push_bytes(&mut output, &mut pos, year_sign);
++        push_padded(&mut output, &mut pos, yv, year_width);
++        push_bytes(&mut output, &mut pos, b" ");
++        write_time_string(&mut output, &mut pos, tv);
++        Ok(JsValue::from(JsString::from(JsStr::latin1(
++            &output[..pos],
++        ))))
+     }
+
+     /// [`Date.prototype.valueOf()`][spec].
+diff --git a/src/builtins/date/utils.rs b/src/builtins/date/utils.rs
+index 964c63e..965787c 100644
+--- a/src/builtins/date/utils.rs
++++ b/src/builtins/date/utils.rs
+@@ -1,10 +1,9 @@
+ use crate::{JsStr, JsString, context::HostHooks, js_string, value::IntegerOrInfinity};
+-use boa_macros::js_str;
+ use boa_string::JsStrVariant;
+ use std::slice::Iter;
+ use std::str;
+ use std::{borrow::Cow, iter::Peekable};
+-use time::{OffsetDateTime, PrimitiveDateTime, macros::format_description};
++use time::{Date, Month, PrimitiveDateTime, Time, UtcOffset};
+
+ // Time-related Constants
+ //
+@@ -493,127 +492,127 @@ pub(crate) fn time_clip(time: f64) -> f64 {
+     time
+ }
+
+-/// Abstract operation `TimeString ( tv )`
+-///
+-/// More info:
+-/// - [ECMAScript reference][spec]
+-///
+-/// [spec]: https://tc39.es/ecma262/#sec-timestring
+-pub(super) fn time_string(tv: f64) -> JsString {
++#[inline(never)]
++pub(super) fn push_bytes(output: &mut [u8], pos: &mut usize, bytes: &[u8]) {
++    let end = *pos + bytes.len();
++    output[*pos..end].copy_from_slice(bytes);
++    *pos = end;
++}
++
++#[inline(never)]
++pub(super) fn push_padded(output: &mut [u8], pos: &mut usize, value: u32, width: usize) {
++    let start = *pos;
++    let mut i = start + width;
++    let mut value = value;
++    while i > start {
++        i -= 1;
++        output[i] = b'0' + (value % 10) as u8;
++        value /= 10;
++    }
++    *pos = start + width;
++}
++
++#[inline(never)]
++pub(super) fn write_time_string(output: &mut [u8], pos: &mut usize, tv: f64) {
+     // 1. Let hour be ToZeroPaddedDecimalString(ℝ(HourFromTime(tv)), 2).
+-    let mut binding = [0; 2];
+-    let hour = pad_two(hour_from_time(tv), &mut binding);
++    push_padded(output, pos, u32::from(hour_from_time(tv)), 2);
++    push_bytes(output, pos, b":");
+
+     // 2. Let minute be ToZeroPaddedDecimalString(ℝ(MinFromTime(tv)), 2).
+-    let mut binding = [0; 2];
+-    let minute = pad_two(min_from_time(tv), &mut binding);
++    push_padded(output, pos, u32::from(min_from_time(tv)), 2);
++    push_bytes(output, pos, b":");
+
+     // 3. Let second be ToZeroPaddedDecimalStringbindingFromTime(tv)), 2).
+-    let mut binding = [0; 2];
+-    let second = pad_two(sec_from_time(tv), &mut binding);
+-
+-    // 4. Return the string-concatenation of
+-    //  hour,
+-    //  ":",
+-    //  minute,
+-    //  ":",
+-    //  second,
+-    //  the code unit 0x0020 (SPACE),
+-    //  and "GMT".
+-    js_string!(
+-        hour,
+-        js_str!(":"),
+-        minute,
+-        js_str!(":"),
+-        second,
+-        js_str!(" GMT")
+-    )
++    push_padded(output, pos, u32::from(sec_from_time(tv)), 2);
++
++    // 4. Return the string-concatenation of hour, ":", minute, ":", second, SPACE and "GMT".
++    push_bytes(output, pos, b" GMT");
+ }
+
+-/// Abstract operation `DateString ( tv )`
+-///
+-/// More info:
+-/// - [ECMAScript reference][spec]
+-///
+-/// [spec]: https://tc39.es/ecma262/#sec-datestring
+-pub(super) fn date_string(tv: f64) -> JsString {
++/// Abstract operation `DateString ( tv )` helper.
++#[inline(never)]
++fn write_date_string(output: &mut [u8], pos: &mut usize, tv: f64) {
+     // 1. Let weekday be the Name of the entry in Table 63 with the Number WeekDay(tv).
+-    let weekday = match week_day(tv) {
+-        0 => js_str!("Sun"),
+-        1 => js_str!("Mon"),
+-        2 => js_str!("Tue"),
+-        3 => js_str!("Wed"),
+-        4 => js_str!("Thu"),
+-        5 => js_str!("Fri"),
+-        6 => js_str!("Sat"),
++    let weekday: &[u8] = match week_day(tv) {
++        0 => b"Sun",
++        1 => b"Mon",
++        2 => b"Tue",
++        3 => b"Wed",
++        4 => b"Thu",
++        5 => b"Fri",
++        6 => b"Sat",
+         _ => unreachable!(),
+     };
+
+     // 2. Let month be the Name of the entry in Table 64 with the Number MonthFromTime(tv).
+-    let month = match month_from_time(tv) {
+-        0 => js_str!("Jan"),
+-        1 => js_str!("Feb"),
+-        2 => js_str!("Mar"),
+-        3 => js_str!("Apr"),
+-        4 => js_str!("May"),
+-        5 => js_str!("Jun"),
+-        6 => js_str!("Jul"),
+-        7 => js_str!("Aug"),
+-        8 => js_str!("Sep"),
+-        9 => js_str!("Oct"),
+-        10 => js_str!("Nov"),
+-        11 => js_str!("Dec"),
++    let month: &[u8] = match month_from_time(tv) {
++        0 => b"Jan",
++        1 => b"Feb",
++        2 => b"Mar",
++        3 => b"Apr",
++        4 => b"May",
++        5 => b"Jun",
++        6 => b"Jul",
++        7 => b"Aug",
++        8 => b"Sep",
++        9 => b"Oct",
++        10 => b"Nov",
++        11 => b"Dec",
+         _ => unreachable!(),
+     };
+
+     // 3. Let day be ToZeroPaddedDecimalString(ℝ(DateFromTime(tv)), 2).
+-    let mut binding = [0; 2];
+-    let day = pad_two(date_from_time(tv), &mut binding);
++    let day = u32::from(date_from_time(tv));
+
+     // 4. Let yv be YearFromTime(tv).
+     let yv = year_from_time(tv);
+
+     // 5. If yv is +0𝔽 or yv > +0𝔽, let yearSign be the empty String; otherwise, let yearSign be "-".
+-    let year_sign = if yv >= 0 { js_str!("") } else { js_str!("-") };
++    let year_sign: &[u8] = if yv >= 0 { b"" } else { b"-" };
+
+     // 6. Let paddedYear be ToZeroPaddedDecimalString(abs(ℝ(yv)), 4).
+     let yv = yv.unsigned_abs();
+-    let padded_year: JsString = if yv >= 100_000 {
+-        pad_six(yv, &mut [0; 6]).into()
++    let year_width = if yv >= 100_000 {
++        6
+     } else if yv >= 10000 {
+-        pad_five(yv, &mut [0; 5]).into()
++        5
+     } else {
+-        pad_four(yv, &mut [0; 4]).into()
++        4
+     };
+
+-    // 7. Return the string-concatenation of
+-    // weekday,
+-    // the code unit 0x0020 (SPACE),
+-    // month,
+-    // the code unit 0x0020 (SPACE),
+-    // day,
+-    // the code unit 0x0020 (SPACE),
+-    // yearSign,
+-    // and paddedYear.
+-    js_string!(
+-        weekday,
+-        js_str!(" "),
+-        month,
+-        js_str!(" "),
+-        day,
+-        js_str!(" "),
+-        year_sign,
+-        &padded_year
+-    )
++    // 7. Return the string-concatenation of weekday, SPACE, month, SPACE, day, SPACE,
++    // yearSign, and paddedYear.
++    push_bytes(output, pos, weekday);
++    push_bytes(output, pos, b" ");
++    push_bytes(output, pos, month);
++    push_bytes(output, pos, b" ");
++    push_padded(output, pos, day, 2);
++    push_bytes(output, pos, b" ");
++    push_bytes(output, pos, year_sign);
++    push_padded(output, pos, yv, year_width);
+ }
+
+-/// Abstract operation `TimeZoneString ( tv )`
++/// Abstract operation `DateString ( tv )`
+ ///
+ /// More info:
+ /// - [ECMAScript reference][spec]
+ ///
+-/// [spec]: https://tc39.es/ecma262/#sec-timezoneestring
+-pub(super) fn time_zone_string(t: f64, hooks: &dyn HostHooks) -> JsString {
++/// [spec]: https://tc39.es/ecma262/#sec-datestring
++#[inline(never)]
++pub(super) fn date_string(tv: f64) -> JsString {
++    let mut output = [0u8; 24];
++    let mut pos = 0;
++    write_date_string(&mut output, &mut pos, tv);
++    JsString::from(JsStr::latin1(&output[..pos]))
++}
++
++#[inline(never)]
++pub(super) fn write_time_zone_string(
++    output: &mut [u8],
++    pos: &mut usize,
++    t: f64,
++    hooks: &dyn HostHooks,
++) {
+     // 1. Let systemTimeZoneIdentifier be SystemTimeZoneIdentifier().
+     // 2. If IsTimeZoneOffsetString(systemTimeZoneIdentifier) is true, then
+     //     a. Let offsetNs be ParseTimeZoneOffsetString(systemTimeZoneIdentifier).
+@@ -627,28 +626,22 @@ pub(super) fn time_zone_string(t: f64, hooks: &dyn HostHooks) -> JsString {
+     let (offset_sign, abs_offset) = if offset >= 0.0 {
+         // a. Let offsetSign be "+".
+         // b. Let absOffset be offset.
+-        (js_str!("+"), offset)
++        (b'+', offset)
+     }
+     // 6. Else,
+     else {
+         // a. Let offsetSign be "-".
+         // b. Let absOffset be -offset.
+-        (js_str!("-"), -offset)
++        (b'-', -offset)
+     };
+
+     // 7. Let offsetMin be ToZeroPaddedDecimalString(ℝ(MinFromTime(absOffset)), 2).
+-    let mut binding = [0; 2];
+-    let offset_min = pad_two(min_from_time(abs_offset), &mut binding);
+-
+     // 8. Let offsetHour be ToZeroPaddedDecimalString(ℝ(HourFromTime(absOffset)), 2).
+-    let mut binding = [0; 2];
+-    let offset_hour = pad_two(hour_from_time(abs_offset), &mut binding);
+-
+-    // 9. Let tzName be an implementation-defined string that is either the empty String or the
+-    // string-concatenation of the code unit 0x0020 (SPACE), the code unit 0x0028 (LEFT PARENTHESIS),
+-    // an implementation-defined timezone name, and the code unit 0x0029 (RIGHT PARENTHESIS).
++    // 9. Let tzName be empty.
+     // 10. Return the string-concatenation of offsetSign, offsetHour, offsetMin, and tzName.
+-    js_string!(offset_sign, offset_hour, offset_min)
++    push_bytes(output, pos, &[offset_sign]);
++    push_padded(output, pos, u32::from(hour_from_time(abs_offset)), 2);
++    push_padded(output, pos, u32::from(min_from_time(abs_offset)), 2);
+ }
+
+ /// Abstract operation `ToDateString ( tv )`
+@@ -657,6 +650,7 @@ pub(super) fn time_zone_string(t: f64, hooks: &dyn HostHooks) -> JsString {
+ /// - [ECMAScript reference][spec]
+ ///
+ /// [spec]: https://tc39.es/ecma262/#sec-todatestring
++#[inline(never)]
+ pub(super) fn to_date_string_t(tv: f64, hooks: &dyn HostHooks) -> JsString {
+     // 1. If tv is NaN, return "Invalid Date".
+     if tv.is_nan() {
+@@ -666,17 +660,15 @@ pub(super) fn to_date_string_t(tv: f64, hooks: &dyn HostHooks) -> JsString {
+     // 2. Let t be LocalTime(tv).
+     let t = local_time(tv, hooks);
+
+-    // 3. Return the string-concatenation of
+-    // DateString(t),
+-    // the code unit 0x0020 (SPACE),
+-    // TimeString(t),
+-    // and TimeZoneString(tv).
+-    js_string!(
+-        &date_string(t),
+-        js_str!(" "),
+-        &time_string(t),
+-        &time_zone_string(t, hooks)
+-    )
++    // 3. Return the string-concatenation of DateString(t), SPACE, TimeString(t) and
++    // TimeZoneString(t).
++    let mut output = [0u8; 48];
++    let mut pos = 0;
++    write_date_string(&mut output, &mut pos, t);
++    push_bytes(&mut output, &mut pos, b" ");
++    write_time_string(&mut output, &mut pos, t);
++    write_time_zone_string(&mut output, &mut pos, t, hooks);
++    JsString::from(JsStr::latin1(&output[..pos]))
+ }
+
+ fn local_timezone_offset_seconds(t: f64, hooks: &dyn HostHooks) -> i32 {
+@@ -685,63 +677,6 @@ fn local_timezone_offset_seconds(t: f64, hooks: &dyn HostHooks) -> i32 {
+     hooks.local_timezone_offset_seconds(seconds)
+ }
+
+-pub(super) fn pad_two(t: u8, output: &mut [u8; 2]) -> JsStr<'_> {
+-    *output = if t < 10 {
+-        [b'0', b'0' + t]
+-    } else {
+-        [b'0' + (t / 10), b'0' + (t % 10)]
+-    };
+-    debug_assert!(output.is_ascii());
+-
+-    JsStr::latin1(output)
+-}
+-
+-pub(super) fn pad_three(t: u16, output: &mut [u8; 3]) -> JsStr<'_> {
+-    *output = [
+-        b'0' + (t / 100) as u8,
+-        b'0' + ((t / 10) % 10) as u8,
+-        b'0' + (t % 10) as u8,
+-    ];
+-
+-    JsStr::latin1(output)
+-}
+-
+-pub(super) fn pad_four(t: u32, output: &mut [u8; 4]) -> JsStr<'_> {
+-    *output = [
+-        b'0' + (t / 1000) as u8,
+-        b'0' + ((t / 100) % 10) as u8,
+-        b'0' + ((t / 10) % 10) as u8,
+-        b'0' + (t % 10) as u8,
+-    ];
+-
+-    JsStr::latin1(output)
+-}
+-
+-pub(super) fn pad_five(t: u32, output: &mut [u8; 5]) -> JsStr<'_> {
+-    *output = [
+-        b'0' + (t / 10_000) as u8,
+-        b'0' + ((t / 1000) % 10) as u8,
+-        b'0' + ((t / 100) % 10) as u8,
+-        b'0' + ((t / 10) % 10) as u8,
+-        b'0' + (t % 10) as u8,
+-    ];
+-
+-    JsStr::latin1(output)
+-}
+-
+-pub(super) fn pad_six(t: u32, output: &mut [u8; 6]) -> JsStr<'_> {
+-    *output = [
+-        b'0' + (t / 100_000) as u8,
+-        b'0' + ((t / 10_000) % 10) as u8,
+-        b'0' + ((t / 1000) % 10) as u8,
+-        b'0' + ((t / 100) % 10) as u8,
+-        b'0' + ((t / 10) % 10) as u8,
+-        b'0' + (t % 10) as u8,
+-    ];
+-
+-    JsStr::latin1(output)
+-}
+-
+ /// Parse a date string according to the steps specified in [`Date.parse`][spec].
+ ///
+ /// We parse three different formats:
+@@ -772,32 +707,219 @@ pub(super) fn parse_date(date: &JsString, hooks: &dyn HostHooks) -> Option<i64>
+     };
+
+     // Date Time String Format: 'YYYY-MM-DDTHH:mm:ss.sssZ'
+-    if let Some(dt) = DateParser::new(&date, hooks).parse() {
++    if let Some(dt) = parse_iso_date(&date, hooks) {
+         return Some(dt);
+     }
+
+-    // `toString` format: `Thu Jan 01 1970 00:00:00 GMT+0000`
+-    if let Ok(t) = OffsetDateTime::parse(
+-        &date,
+-        &format_description!(
+-            "[weekday repr:short] [month repr:short] [day] [year] [hour]:[minute]:[second] GMT[offset_hour sign:mandatory][offset_minute][end]"
+-        ),
+-    ) {
+-        return Some(t.unix_timestamp() * 1000 + i64::from(t.millisecond()));
++    parse_legacy_date(&date)
++}
++
++#[inline(never)]
++fn parse_iso_date(date: &str, hooks: &dyn HostHooks) -> Option<i64> {
++    DateParser::new(date, hooks).parse()
++}
++
++#[cold]
++#[inline(never)]
++fn parse_legacy_date(date: &str) -> Option<i64> {
++    parse_legacy_to_string(date).or_else(|| parse_legacy_to_utc_string(date))
++}
++
++/// `toString` format: `Thu Jan 01 1970 00:00:00 GMT+0000`.
++#[inline(never)]
++fn parse_legacy_to_string(date: &str) -> Option<i64> {
++    let mut input = date.as_bytes();
++    parse_legacy_weekday(&mut input)?;
++    expect_legacy_literal(&mut input, b" ")?;
++    let month = parse_legacy_month(&mut input)?;
++    expect_legacy_literal(&mut input, b" ")?;
++    let day = parse_legacy_day(&mut input)?;
++    expect_legacy_literal(&mut input, b" ")?;
++    let year = parse_legacy_year(&mut input)?;
++    expect_legacy_literal(&mut input, b" ")?;
++    let (hour, minute, second) = parse_legacy_time(&mut input)?;
++    expect_legacy_literal(&mut input, b" GMT")?;
++    let offset_seconds = parse_legacy_timezone(&mut input)?;
++    if !input.is_empty() {
++        return None;
++    }
++    parse_legacy_timestamp(
++        year,
++        month,
++        day,
++        hour,
++        minute,
++        second,
++        offset_seconds,
++    )
++}
++
++/// `toUTCString` format: `Thu, 01 Jan 1970 00:00:00 GMT`.
++#[inline(never)]
++fn parse_legacy_to_utc_string(date: &str) -> Option<i64> {
++    let mut input = date.as_bytes();
++    parse_legacy_weekday(&mut input)?;
++    expect_legacy_literal(&mut input, b", ")?;
++    let day = parse_legacy_day(&mut input)?;
++    expect_legacy_literal(&mut input, b" ")?;
++    let month = parse_legacy_month(&mut input)?;
++    expect_legacy_literal(&mut input, b" ")?;
++    let year = parse_legacy_year(&mut input)?;
++    expect_legacy_literal(&mut input, b" ")?;
++    let (hour, minute, second) = parse_legacy_time(&mut input)?;
++    expect_legacy_literal(&mut input, b" GMT")?;
++    if !input.is_empty() {
++        return None;
+     }
++    parse_legacy_timestamp(year, month, day, hour, minute, second, 0)
++}
++
++#[inline(never)]
++fn parse_legacy_weekday(input: &mut &[u8]) -> Option<()> {
++    let bytes = *input;
++    let (weekday, rest) = bytes.split_at_checked(3)?;
++    let is_weekday = weekday == &b"Mon"[..]
++        || weekday == &b"Tue"[..]
++        || weekday == &b"Wed"[..]
++        || weekday == &b"Thu"[..]
++        || weekday == &b"Fri"[..]
++        || weekday == &b"Sat"[..]
++        || weekday == &b"Sun"[..];
++    if !is_weekday {
++        return None;
++    }
++    *input = rest;
++    Some(())
++}
+
+-    // `toUTCString` format: `Thu, 01 Jan 1970 00:00:00 GMT`
+-    if let Ok(t) = PrimitiveDateTime::parse(
+-        &date,
+-        &format_description!(
+-            "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT[end]"
+-        ),
+-    ) {
+-        let t = t.assume_utc();
+-        return Some(t.unix_timestamp() * 1000 + i64::from(t.millisecond()));
++#[inline(never)]
++fn parse_legacy_month(input: &mut &[u8]) -> Option<Month> {
++    let bytes = *input;
++    let (month, rest) = bytes.split_at_checked(3)?;
++    let month = if month == &b"Jan"[..] {
++        Month::January
++    } else if month == &b"Feb"[..] {
++        Month::February
++    } else if month == &b"Mar"[..] {
++        Month::March
++    } else if month == &b"Apr"[..] {
++        Month::April
++    } else if month == &b"May"[..] {
++        Month::May
++    } else if month == &b"Jun"[..] {
++        Month::June
++    } else if month == &b"Jul"[..] {
++        Month::July
++    } else if month == &b"Aug"[..] {
++        Month::August
++    } else if month == &b"Sep"[..] {
++        Month::September
++    } else if month == &b"Oct"[..] {
++        Month::October
++    } else if month == &b"Nov"[..] {
++        Month::November
++    } else if month == &b"Dec"[..] {
++        Month::December
++    } else {
++        return None;
++    };
++    *input = rest;
++    Some(month)
++}
++
++#[inline(never)]
++fn parse_legacy_day(input: &mut &[u8]) -> Option<u8> {
++    let day = u8::try_from(parse_legacy_digits(input, 2, 2)?).ok()?;
++    if day == 0 { None } else { Some(day) }
++}
++
++#[inline(never)]
++fn parse_legacy_year(input: &mut &[u8]) -> Option<i32> {
++    let bytes = *input;
++    let (negative, rest) = match bytes.first() {
++        Some(b'+') => (false, &bytes[1..]),
++        Some(b'-') => (true, &bytes[1..]),
++        _ => (false, bytes),
++    };
++    let signed = rest.len() != bytes.len();
++    *input = rest;
++    let value = if signed {
++        parse_legacy_digits(input, 4, 6)?
++    } else {
++        parse_legacy_digits(input, 4, 4)?
++    };
++    let value = i32::try_from(value).ok()?;
++    Some(if negative { -value } else { value })
++}
++
++#[inline(never)]
++fn parse_legacy_time(input: &mut &[u8]) -> Option<(u8, u8, u8)> {
++    let hour = u8::try_from(parse_legacy_digits(input, 2, 2)?).ok()?;
++    expect_legacy_literal(input, b":")?;
++    let minute = u8::try_from(parse_legacy_digits(input, 2, 2)?).ok()?;
++    expect_legacy_literal(input, b":")?;
++    let second = u8::try_from(parse_legacy_digits(input, 2, 2)?).ok()?;
++    Some((hour, minute, second))
++}
++
++#[inline(never)]
++fn parse_legacy_timezone(input: &mut &[u8]) -> Option<i32> {
++    let bytes = *input;
++    let (negative, rest) = match bytes.first() {
++        Some(b'+') => (false, &bytes[1..]),
++        Some(b'-') => (true, &bytes[1..]),
++        _ => return None,
++    };
++    *input = rest;
++    let hour = i8::try_from(parse_legacy_digits(input, 2, 2)?).ok()?;
++    let minute = i8::try_from(parse_legacy_digits(input, 2, 2)?).ok()?;
++    let hour = if negative { -hour } else { hour };
++    let minute = if negative { -minute } else { minute };
++    let offset = UtcOffset::from_hms(hour, minute, 0).ok()?;
++    Some(offset.whole_seconds())
++}
++
++#[inline(never)]
++fn parse_legacy_digits(input: &mut &[u8], min: usize, max: usize) -> Option<u32> {
++    let mut value = 0u32;
++    for i in 0..max {
++        let bytes = *input;
++        let digit = match bytes.first() {
++            Some(digit @ b'0'..=b'9') => u32::from(*digit - b'0'),
++            _ if i >= min => return Some(value),
++            _ => return None,
++        };
++        *input = &bytes[1..];
++        value = value * 10 + digit;
+     }
++    Some(value)
++}
+
+-    None
++#[inline(never)]
++fn expect_legacy_literal(input: &mut &[u8], literal: &[u8]) -> Option<()> {
++    let bytes = *input;
++    let rest = bytes.strip_prefix(literal)?;
++    *input = rest;
++    Some(())
++}
++
++#[inline(never)]
++fn parse_legacy_timestamp(
++    year: i32,
++    month: Month,
++    day: u8,
++    hour: u8,
++    minute: u8,
++    second: u8,
++    offset_seconds: i32,
++) -> Option<i64> {
++    let date = Date::from_calendar_date(year, month, day).ok()?;
++    let time = Time::from_hms(hour, minute, second).ok()?;
++    let timestamp = PrimitiveDateTime::new(date, time)
++        .assume_utc()
++        .unix_timestamp()
++        - i64::from(offset_seconds);
++    Some(timestamp * 1000)
+ }
+
+ /// Parses a date string according to the [`Date Time String Format`][spec].
+@@ -956,6 +1078,7 @@ impl<'a> DateParser<'a> {
+     }
+
+     #[allow(clippy::as_conversions)]
++    #[inline(never)]
+     fn parse(&mut self) -> Option<i64> {
+         self.parse_year()?;
+         match self.input.peek() {
+diff --git a/src/builtins/escape/mod.rs b/src/builtins/escape/mod.rs
+index c74e2b1..4407b48 100644
+--- a/src/builtins/escape/mod.rs
++++ b/src/builtins/escape/mod.rs
+@@ -109,18 +109,84 @@ impl BuiltInObject for Unescape {
+     const NAME: JsString = StaticJsStrings::UNESCAPE;
+ }
+
+-/// Builtin JavaScript `unescape ( string )` function.
+-fn unescape(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-    /// Converts a char `cp` to its corresponding hex digit value.
+-    fn to_hex_digit(cp: u16) -> Option<u16> {
+-        char::from_u32(u32::from(cp))
+-            .and_then(|c| c.to_digit(16))
+-            .and_then(|d| d.try_into().ok())
++/// Converts a char `cp` to its corresponding hex digit value.
++fn to_hex_digit(cp: u16) -> Option<u16> {
++    char::from_u32(u32::from(cp))
++        .and_then(|c| c.to_digit(16))
++        .and_then(|d| d.try_into().ok())
++}
++
++/// Decodes a `%uXXXX` escape sequence from `codepoints`.
++#[inline(never)]
++fn decode_unicode_escape<I>(
++    codepoints: &mut PeekableN<I, 6>,
++    n1: u16,
++    n2: u16,
++    n3: u16,
++    n4: u16,
++) -> Option<u16>
++where
++    I: Iterator<Item = u16>,
++{
++    // 1. Set hexDigits to the substring of string from k + 2 to k + 6.
++    // 2. Set optionalAdvance to 5.
++    let n1 = to_hex_digit(n1)?;
++    let n2 = to_hex_digit(n2)?;
++    let n3 = to_hex_digit(n3)?;
++    let n4 = to_hex_digit(n4)?;
++
++    // TODO: https://github.com/rust-lang/rust/issues/77404
++    for _ in 0..5 {
++        codepoints.next();
+     }
+
+-    // 1. Set string to ? ToString(string).
+-    let string = args.get_or_undefined(0).to_string(context)?;
++    Some((n1 << 12) + (n2 << 8) + (n3 << 4) + n4)
++}
++
++/// Decodes a `%XX` escape sequence from `codepoints`.
++#[inline(never)]
++fn decode_hex_escape<I>(
++    codepoints: &mut PeekableN<I, 6>,
++    n1: u16,
++    n2: u16,
++) -> Option<u16>
++where
++    I: Iterator<Item = u16>,
++{
++    // 1. Set hexDigits to the substring of string from k + 1 to k + 3.
++    // 2. Set optionalAdvance to 2.
++    let n1 = to_hex_digit(n1)?;
++    let n2 = to_hex_digit(n2)?;
++
++    // TODO: https://github.com/rust-lang/rust/issues/77404
++    for _ in 0..2 {
++        codepoints.next();
++    }
+
++    Some((n1 << 4) + n2)
++}
++
++/// Decodes the escape sequence following a `%`.
++#[inline(never)]
++fn decode_escape<I>(codepoints: &mut PeekableN<I, 6>) -> Option<u16>
++where
++    I: Iterator<Item = u16>,
++{
++    match *codepoints.peek_n(5) {
++        // iii. If k + 5 < len and the code unit at index k + 1 within string is the code unit
++        // 0x0075 (LATIN SMALL LETTER U), then
++        [u, n1, n2, n3, n4] if u == u16::from(b'u') => {
++            decode_unicode_escape(codepoints, n1, n2, n3, n4)
++        }
++        // iv. Else if k + 3 ≤ len, then
++        [n1, n2, ..] => decode_hex_escape(codepoints, n1, n2),
++        _ => None,
++    }
++}
++
++/// Decodes every escape sequence in `string`.
++#[inline(never)]
++fn unescape_to_vec(string: &JsString) -> Vec<u16> {
+     // 3. Let R be the empty String.
+     let mut vec = Vec::with_capacity(string.len());
+
+@@ -140,40 +206,7 @@ fn unescape(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<Js
+         //     i. Let hexDigits be the empty String.
+         //     ii. Let optionalAdvance be 0.
+         // TODO: Try blocks :(
+-        let Some(unescaped_cp) = (|| match *codepoints.peek_n(5) {
+-            // iii. If k + 5 < len and the code unit at index k + 1 within string is the code unit
+-            // 0x0075 (LATIN SMALL LETTER U), then
+-            [u, n1, n2, n3, n4] if u == u16::from(b'u') => {
+-                // 1. Set hexDigits to the substring of string from k + 2 to k + 6.
+-                // 2. Set optionalAdvance to 5.
+-                let n1 = to_hex_digit(n1)?;
+-                let n2 = to_hex_digit(n2)?;
+-                let n3 = to_hex_digit(n3)?;
+-                let n4 = to_hex_digit(n4)?;
+-
+-                // TODO: https://github.com/rust-lang/rust/issues/77404
+-                for _ in 0..5 {
+-                    codepoints.next();
+-                }
+-
+-                Some((n1 << 12) + (n2 << 8) + (n3 << 4) + n4)
+-            }
+-            // iv. Else if k + 3 ≤ len, then
+-            [n1, n2, ..] => {
+-                // 1. Set hexDigits to the substring of string from k + 1 to k + 3.
+-                // 2. Set optionalAdvance to 2.
+-                let n1 = to_hex_digit(n1)?;
+-                let n2 = to_hex_digit(n2)?;
+-
+-                // TODO: https://github.com/rust-lang/rust/issues/77404
+-                for _ in 0..2 {
+-                    codepoints.next();
+-                }
+-
+-                Some((n1 << 4) + n2)
+-            }
+-            _ => None,
+-        })() else {
++        let Some(unescaped_cp) = decode_escape(&mut codepoints) else {
+             vec.push(u16::from(b'%'));
+             continue;
+         };
+@@ -187,10 +220,25 @@ fn unescape(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<Js
+         // d. Set k to k + 1.
+         vec.push(unescaped_cp);
+     }
++    vec
++}
++
++/// Converts `value` to a string and decodes its escape sequences.
++#[inline(never)]
++fn unescape_string(value: &JsValue, context: &mut Context) -> JsResult<JsValue> {
++    // 1. Set string to ? ToString(string).
++    let string = value.to_string(context)?;
++
+     // 6. Return R.
++    let vec = unescape_to_vec(&string);
+     Ok(js_string!(&vec[..]).into())
+ }
+
++/// Builtin JavaScript `unescape ( string )` function.
++fn unescape(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    unescape_string(args.get_or_undefined(0), context)
++}
++
+ /// An iterator that can peek `N` items.
+ struct PeekableN<I, const N: usize>
+ where
+diff --git a/src/builtins/symbol/mod.rs b/src/builtins/symbol/mod.rs
+index 91b8717..99a6dc2 100644
+--- a/src/builtins/symbol/mod.rs
++++ b/src/builtins/symbol/mod.rs
+@@ -22,14 +22,18 @@ use std::{hash::BuildHasherDefault, sync::LazyLock};
+
+ use crate::{
+     Context, JsArgs, JsResult, JsString,
+-    builtins::BuiltInObject,
++    builtins::{BuiltInObject, function::ConstructorKind},
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+     error::JsNativeError,
+-    js_string,
+-    object::JsObject,
+-    property::Attribute,
++    js_str, js_string,
++    native_function::{NativeFunction, NativeFunctionObject, NativeFunctionPointer},
++    object::{
++        CONSTRUCTOR, JsFunction, JsObject, PROTOTYPE,
++        shape::{property_table::PropertyTableInner, slot::SlotAttributes},
++    },
++    property::{Attribute, PropertyKey},
+     realm::Realm,
+-    string::StaticJsStrings,
++    string::{StaticJsStrings, StaticString},
+     symbol::JsSymbol,
+     value::JsValue,
+ };
+@@ -62,21 +66,47 @@ impl GlobalSymbolRegistry {
+         }
+     }
+
++    #[inline(never)]
++    fn lookup_symbol(&self, slice: &[u16]) -> Option<JsSymbol> {
++        if let Some(symbol) = self.keys.get(slice) {
++            return Some(symbol.clone());
++        }
++        None
++    }
++
++    #[inline(never)]
++    fn insert_symbol(&self, slice: Vec<u16>, symbol: JsSymbol) -> JsSymbol {
++        self.insert_key_entry(slice.clone(), &symbol);
++        self.insert_reverse_entry(&symbol, slice);
++        symbol
++    }
++
++    /// Inserts the `string -> symbol` entry into the registry.
++    #[inline(never)]
++    fn insert_key_entry(&self, slice: Vec<u16>, symbol: &JsSymbol) {
++        self.keys
++            .insert(slice.into_boxed_slice(), symbol.clone());
++    }
++
++    /// Inserts the `symbol -> string` entry into the registry.
++    #[inline(never)]
++    fn insert_reverse_entry(&self, symbol: &JsSymbol, slice: Vec<u16>) {
++        self.symbols
++            .insert(symbol.clone(), slice.into_boxed_slice());
++    }
++
++    #[inline(never)]
+     fn get_or_create_symbol(&self, key: &JsString) -> JsResult<JsSymbol> {
+         let slice = key.iter().collect::<Vec<_>>();
+-        if let Some(symbol) = self.keys.get(&slice[..]) {
+-            return Ok(symbol.clone());
++        if let Some(symbol) = self.lookup_symbol(&slice) {
++            return Ok(symbol);
+         }
+
+         let symbol = JsSymbol::new(Some(key.clone())).ok_or_else(|| {
+             JsNativeError::range()
+                 .with_message("reached the maximum number of symbols that can be created")
+         })?;
+-        self.keys
+-            .insert(slice.clone().into_boxed_slice(), symbol.clone());
+-        self.symbols
+-            .insert(symbol.clone(), slice.into_boxed_slice());
+-        Ok(symbol)
++        Ok(self.insert_symbol(slice, symbol))
+     }
+
+     fn get_key(&self, sym: &JsSymbol) -> Option<JsString> {
+@@ -92,88 +122,319 @@ impl GlobalSymbolRegistry {
+ #[derive(Debug, Clone, Copy)]
+ pub struct Symbol;
+
++static WELL_KNOWN_SYMBOLS: &[(StaticString, fn() -> JsSymbol)] = &[
++    (
++        StaticString::new(js_str!("asyncIterator")),
++        JsSymbol::async_iterator,
++    ),
++    (
++        StaticString::new(js_str!("hasInstance")),
++        JsSymbol::has_instance,
++    ),
++    (
++        StaticString::new(js_str!("isConcatSpreadable")),
++        JsSymbol::is_concat_spreadable,
++    ),
++    (
++        StaticString::new(js_str!("iterator")),
++        JsSymbol::iterator,
++    ),
++    (StaticString::new(js_str!("match")), JsSymbol::r#match),
++    (
++        StaticString::new(js_str!("matchAll")),
++        JsSymbol::match_all,
++    ),
++    (
++        StaticString::new(js_str!("replace")),
++        JsSymbol::replace,
++    ),
++    (StaticString::new(js_str!("search")), JsSymbol::search),
++    (StaticString::new(js_str!("species")), JsSymbol::species),
++    (StaticString::new(js_str!("split")), JsSymbol::split),
++    (
++        StaticString::new(js_str!("toPrimitive")),
++        JsSymbol::to_primitive,
++    ),
++    (
++        StaticString::new(js_str!("toStringTag")),
++        JsSymbol::to_string_tag,
++    ),
++    (
++        StaticString::new(js_str!("unscopables")),
++        JsSymbol::unscopables,
++    ),
++    (StaticString::new(js_str!("dispose")), JsSymbol::dispose),
++    (
++        StaticString::new(js_str!("asyncDispose")),
++        JsSymbol::async_dispose,
++    ),
++];
++
++struct SymbolInitBuilder<'ctx> {
++    realm: &'ctx Realm,
++    constructor_property_table: Box<PropertyTableInner>,
++    constructor_storage: Box<Vec<JsValue>>,
++    prototype_property_table: Box<PropertyTableInner>,
++    prototype_storage: Box<Vec<JsValue>>,
++    constructor: JsObject,
++    prototype: JsObject,
++}
++
++impl<'ctx> SymbolInitBuilder<'ctx> {
++    fn new(realm: &'ctx Realm) -> Self {
++        let constructor = Symbol::STANDARD_CONSTRUCTOR(realm.intrinsics().constructors());
++        Self {
++            realm,
++            constructor_property_table: Box::new(PropertyTableInner::with_capacity(
++                Symbol::CONSTRUCTOR_STORAGE_SLOTS + 3,
++            )),
++            constructor_storage: Box::new(Vec::with_capacity(Symbol::CONSTRUCTOR_STORAGE_SLOTS + 3)),
++            prototype_property_table: Box::new(PropertyTableInner::with_capacity(
++                Symbol::PROTOTYPE_STORAGE_SLOTS + 1,
++            )),
++            prototype_storage: Box::new(Vec::with_capacity(Symbol::PROTOTYPE_STORAGE_SLOTS + 1)),
++            constructor: constructor.constructor(),
++            prototype: constructor.prototype(),
++        }
++    }
++
++    #[inline(never)]
++    fn add_static_method(
++        &mut self,
++        function: NativeFunctionPointer,
++        name: JsString,
++        length: usize,
++    ) {
++        let binding = name.clone().into();
++        let built = build_callable(self.realm, function, name, length);
++        self.constructor_property_table.insert(
++            binding,
++            SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE,
++        );
++        self.constructor_storage.push(JsValue::new(built));
++    }
++
++    #[inline(never)]
++    fn add_static_property(&mut self, key: PropertyKey, value: JsValue, attribute: Attribute) {
++        self.constructor_property_table.insert(
++            key,
++            SlotAttributes::from_bits_truncate(attribute.bits()),
++        );
++        self.constructor_storage.push(value);
++    }
++
++    #[inline(never)]
++    fn add_method(&mut self, function: NativeFunctionPointer, name: JsString, length: usize) {
++        let binding = name.clone().into();
++        let built = build_callable(self.realm, function, name, length);
++        self.prototype_property_table.insert(
++            binding,
++            SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE,
++        );
++        self.prototype_storage.push(JsValue::new(built));
++    }
++
++    #[inline(never)]
++    fn add_prototype_property(&mut self, key: PropertyKey, value: JsValue, attribute: Attribute) {
++        self.prototype_property_table.insert(
++            key,
++            SlotAttributes::from_bits_truncate(attribute.bits()),
++        );
++        self.prototype_storage.push(value);
++    }
++
++    #[inline(never)]
++    fn add_accessor(
++        &mut self,
++        key: PropertyKey,
++        get: Option<JsFunction>,
++        set: Option<JsFunction>,
++        attribute: Attribute,
++    ) {
++        let mut attributes = SlotAttributes::from_bits_truncate(attribute.bits());
++        attributes.set(SlotAttributes::GET, get.is_some());
++        attributes.set(SlotAttributes::SET, set.is_some());
++        self.prototype_property_table.insert(key, attributes);
++        self.prototype_storage.extend([
++            get.map(JsValue::new).unwrap_or_default(),
++            set.map(JsValue::new).unwrap_or_default(),
++        ]);
++    }
++}
++
++#[inline(never)]
++fn build_callable(
++    realm: &Realm,
++    function: NativeFunctionPointer,
++    name: JsString,
++    length: usize,
++) -> JsFunction {
++    BuiltInBuilder::callable(realm, function)
++        .name(name)
++        .length(length)
++        .build()
++}
++
++#[inline(never)]
++fn new_init_builder(realm: &Realm) -> SymbolInitBuilder<'_> {
++    SymbolInitBuilder::new(realm)
++}
++
++#[inline(never)]
++fn init_static_methods(builder: &mut SymbolInitBuilder<'_>) {
++    builder.add_static_method(Symbol::for_, js_string!("for"), 1);
++    builder.add_static_method(Symbol::key_for, js_string!("keyFor"), 1);
++}
++
++#[inline(never)]
++fn init_well_known_symbols(builder: &mut SymbolInitBuilder<'_>) {
++    let attribute = Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::PERMANENT;
++    for (name, symbol) in WELL_KNOWN_SYMBOLS {
++        let key = JsString::from_static(name).into();
++        builder.add_static_property(key, JsValue::from((*symbol)()), attribute);
++    }
++}
++
++#[inline(never)]
++fn init_prototype_methods(builder: &mut SymbolInitBuilder<'_>) {
++    builder.add_method(Symbol::to_string, js_string!("toString"), 0);
++    builder.add_method(Symbol::value_of, js_string!("valueOf"), 0);
++}
++
++#[inline(never)]
++fn init_prototype_properties(builder: &mut SymbolInitBuilder<'_>) {
++    let to_primitive = build_callable(
++        builder.realm,
++        Symbol::to_primitive,
++        js_string!("[Symbol.toPrimitive]"),
++        1,
++    );
++    let get_description = build_callable(
++        builder.realm,
++        Symbol::get_description,
++        js_string!("get description"),
++        0,
++    );
++    let property_attribute =
++        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE;
++
++    builder.add_accessor(
++        js_string!("description").into(),
++        Some(get_description),
++        None,
++        Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
++    );
++    builder.add_prototype_property(
++        JsSymbol::to_string_tag().into(),
++        JsValue::new(Symbol::NAME),
++        property_attribute,
++    );
++    builder.add_prototype_property(
++        JsSymbol::to_primitive().into(),
++        JsValue::new(to_primitive),
++        property_attribute,
++    );
++}
++
++#[inline(never)]
++fn finish_init_builder(builder: &mut SymbolInitBuilder<'_>) {
++    let prototype_value = JsValue::new(builder.prototype.clone());
++    builder.add_static_property(
++        StaticJsStrings::LENGTH.into(),
++        JsValue::new(Symbol::CONSTRUCTOR_ARGUMENTS),
++        Attribute::CONFIGURABLE,
++    );
++    builder.add_static_property(
++        js_string!("name").into(),
++        JsValue::new(Symbol::NAME),
++        Attribute::CONFIGURABLE,
++    );
++    builder.add_static_property(PROTOTYPE.into(), prototype_value, Attribute::empty());
++
++    let constructor_value = JsValue::new(builder.constructor.clone());
++    builder.add_prototype_property(
++        CONSTRUCTOR.into(),
++        constructor_value,
++        Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
++    );
++
++    #[cfg(debug_assertions)]
++    {
++        debug_assert!(
++            builder.prototype_storage.len() <= Symbol::PROTOTYPE_STORAGE_SLOTS + 1,
++            "Symbol::PROTOTYPE_STORAGE_SLOTS may need to be adjusted"
++        );
++        debug_assert!(
++            builder.constructor_storage.len() <= Symbol::CONSTRUCTOR_STORAGE_SLOTS + 3,
++            "Symbol::CONSTRUCTOR_STORAGE_SLOTS may need to be adjusted"
++        );
++    }
++
++    let inherits = Some(
++        builder
++            .realm
++            .intrinsics()
++            .constructors()
++            .object()
++            .prototype(),
++    );
++    let prototype_table = std::mem::take(&mut *builder.prototype_property_table);
++    let prototype_storage = std::mem::take(&mut *builder.prototype_storage);
++    {
++        let mut prototype = builder.prototype.borrow_mut();
++        prototype
++            .properties_mut()
++            .shape
++            .as_unique()
++            .expect("The object should have a unique shape")
++            .override_internal(prototype_table, inherits);
++        let old = std::mem::replace(
++            &mut prototype.properties_mut().storage,
++            prototype_storage,
++        );
++        debug_assert_eq!(old.len(), 0);
++    }
++
++    let proto = Some(
++        builder
++            .realm
++            .intrinsics()
++            .constructors()
++            .function()
++            .prototype(),
++    );
++    let constructor_table = std::mem::take(&mut *builder.constructor_property_table);
++    let constructor_storage = std::mem::take(&mut *builder.constructor_storage);
++    {
++        let mut function = builder
++            .constructor
++            .downcast_mut::<NativeFunctionObject>()
++            .expect("Builtin must be a function object");
++        function.f = NativeFunction::from_fn_ptr(<Symbol as BuiltInConstructor>::constructor);
++        function.constructor = Some(ConstructorKind::Base);
++        function.realm = Some(builder.realm.clone());
++    }
++    {
++        let mut object = builder.constructor.borrow_mut();
++        object
++            .properties_mut()
++            .shape
++            .as_unique()
++            .expect("The object should have a unique shape")
++            .override_internal(constructor_table, proto);
++        let old = std::mem::replace(&mut object.properties_mut().storage, constructor_storage);
++        debug_assert_eq!(old.len(), 0);
++    }
++}
++
+ impl IntrinsicObject for Symbol {
+     fn init(realm: &Realm) {
+-        let symbol_async_iterator = JsSymbol::async_iterator();
+-        let symbol_has_instance = JsSymbol::has_instance();
+-        let symbol_is_concat_spreadable = JsSymbol::is_concat_spreadable();
+-        let symbol_iterator = JsSymbol::iterator();
+-        let symbol_match = JsSymbol::r#match();
+-        let symbol_match_all = JsSymbol::match_all();
+-        let symbol_replace = JsSymbol::replace();
+-        let symbol_search = JsSymbol::search();
+-        let symbol_species = JsSymbol::species();
+-        let symbol_split = JsSymbol::split();
+-        let symbol_to_primitive = JsSymbol::to_primitive();
+-        let symbol_to_string_tag = JsSymbol::to_string_tag();
+-        let symbol_unscopables = JsSymbol::unscopables();
+-        let symbol_dispose = JsSymbol::dispose();
+-        let symbol_async_dispose = JsSymbol::async_dispose();
+-
+-        let attribute = Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::PERMANENT;
+-
+-        let to_primitive = BuiltInBuilder::callable(realm, Self::to_primitive)
+-            .name(js_string!("[Symbol.toPrimitive]"))
+-            .length(1)
+-            .build();
+-
+-        let get_description = BuiltInBuilder::callable(realm, Self::get_description)
+-            .name(js_string!("get description"))
+-            .build();
+-
+-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+-            .static_method(Self::for_, js_string!("for"), 1)
+-            .static_method(Self::key_for, js_string!("keyFor"), 1)
+-            .static_property(
+-                js_string!("asyncIterator"),
+-                symbol_async_iterator,
+-                attribute,
+-            )
+-            .static_property(js_string!("hasInstance"), symbol_has_instance, attribute)
+-            .static_property(
+-                js_string!("isConcatSpreadable"),
+-                symbol_is_concat_spreadable,
+-                attribute,
+-            )
+-            .static_property(js_string!("iterator"), symbol_iterator, attribute)
+-            .static_property(js_string!("match"), symbol_match, attribute)
+-            .static_property(js_string!("matchAll"), symbol_match_all, attribute)
+-            .static_property(js_string!("replace"), symbol_replace, attribute)
+-            .static_property(js_string!("search"), symbol_search, attribute)
+-            .static_property(js_string!("species"), symbol_species, attribute)
+-            .static_property(js_string!("split"), symbol_split, attribute)
+-            .static_property(
+-                js_string!("toPrimitive"),
+-                symbol_to_primitive.clone(),
+-                attribute,
+-            )
+-            .static_property(
+-                js_string!("toStringTag"),
+-                symbol_to_string_tag.clone(),
+-                attribute,
+-            )
+-            .static_property(js_string!("unscopables"), symbol_unscopables, attribute)
+-            .static_property(js_string!("dispose"), symbol_dispose, attribute)
+-            .static_property(js_string!("asyncDispose"), symbol_async_dispose, attribute)
+-            .method(Self::to_string, js_string!("toString"), 0)
+-            .method(Self::value_of, js_string!("valueOf"), 0)
+-            .accessor(
+-                js_string!("description"),
+-                Some(get_description),
+-                None,
+-                Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
+-            )
+-            .property(
+-                symbol_to_string_tag,
+-                Self::NAME,
+-                Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+-            )
+-            .property(
+-                symbol_to_primitive,
+-                to_primitive,
+-                Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+-            )
+-            .build();
++        let mut builder = new_init_builder(realm);
++        init_static_methods(&mut builder);
++        init_well_known_symbols(&mut builder);
++        init_prototype_methods(&mut builder);
++        init_prototype_properties(&mut builder);
++        finish_init_builder(&mut builder);
+     }
+
+     fn get(intrinsics: &Intrinsics) -> JsObject {
+diff --git a/src/builtins/uri/mod.rs b/src/builtins/uri/mod.rs
+index a8e50d6..0b16f49 100644
+--- a/src/builtins/uri/mod.rs
++++ b/src/builtins/uri/mod.rs
+@@ -12,7 +12,9 @@
+
+ mod consts;
+
+-use boa_gc::{Finalize, Trace};
++use std::cell::OnceCell;
++
++use boa_gc::{Finalize, Trace, WeakGc};
+
+ use self::consts::{
+     is_uri_reserved_or_number_sign, is_uri_reserved_or_uri_unescaped_or_number_sign,
+@@ -21,11 +23,11 @@ use self::consts::{
+
+ use super::{BuiltInBuilder, BuiltInObject, IntrinsicObject};
+ use crate::{
+-    Context, JsArgs, JsExpect, JsNativeError, JsResult, JsString, JsValue,
+-    context::intrinsics::Intrinsics,
++    Context, JsArgs, JsError, JsExpect, JsNativeError, JsResult, JsString, JsValue,
++    context::intrinsics::{Intrinsics, LazyGroup, LazyHandle},
+     js_string,
+     object::{JsFunction, JsObject},
+-    realm::Realm,
++    realm::{Inner, Realm},
+     string::{CodePoint, StaticJsStrings},
+ };
+
+@@ -35,44 +37,56 @@ use crate::{
+ #[derive(Debug, Trace, Finalize)]
+ pub struct UriFunctions {
+     /// %decodeURI%
+-    decode_uri: JsFunction,
++    decode_uri: OnceCell<JsFunction>,
+
+     /// %decodeURI%
+-    decode_uri_component: JsFunction,
++    decode_uri_component: OnceCell<JsFunction>,
+
+     /// %encodeURI%
+-    encode_uri: JsFunction,
++    encode_uri: OnceCell<JsFunction>,
+
+     /// %encodeURIcomponent%
+-    encode_uri_component: JsFunction,
++    encode_uri_component: OnceCell<JsFunction>,
++
++    lazy: LazyHandle,
+ }
+
+-impl Default for UriFunctions {
+-    fn default() -> Self {
++impl UriFunctions {
++    pub(crate) fn new() -> Self {
+         Self {
+-            decode_uri: JsFunction::empty_intrinsic_function(false),
+-            decode_uri_component: JsFunction::empty_intrinsic_function(false),
+-            encode_uri: JsFunction::empty_intrinsic_function(false),
+-            encode_uri_component: JsFunction::empty_intrinsic_function(false),
++            decode_uri: OnceCell::new(),
++            decode_uri_component: OnceCell::new(),
++            encode_uri: OnceCell::new(),
++            encode_uri_component: OnceCell::new(),
++            lazy: LazyHandle::new(),
+         }
+     }
+-}
+
+-impl UriFunctions {
++    pub(crate) fn set_lazy_realm(&self, realm: WeakGc<Inner>) {
++        self.lazy.set_realm(realm);
++    }
++
++    #[inline(never)]
++    fn slot(&self, cell: &OnceCell<JsFunction>) -> JsFunction {
++        self.lazy.ensure(LazyGroup::WeakAndAtomics);
++        cell.get_or_init(|| JsFunction::empty_intrinsic_function(false))
++            .clone()
++    }
++
+     pub(crate) fn decode_uri(&self) -> JsFunction {
+-        self.decode_uri.clone()
++        self.slot(&self.decode_uri)
+     }
+
+     pub(crate) fn decode_uri_component(&self) -> JsFunction {
+-        self.decode_uri_component.clone()
++        self.slot(&self.decode_uri_component)
+     }
+
+     pub(crate) fn encode_uri(&self) -> JsFunction {
+-        self.encode_uri.clone()
++        self.slot(&self.encode_uri)
+     }
+
+     pub(crate) fn encode_uri_component(&self) -> JsFunction {
+-        self.encode_uri_component.clone()
++        self.slot(&self.encode_uri_component)
+     }
+ }
+
+@@ -325,9 +339,7 @@ where
+
+             // ii. If cp.[[IsUnpairedSurrogate]] is true, throw a URIError exception.
+             let CodePoint::Unicode(ch) = cp else {
+-                return Err(JsNativeError::uri()
+-                    .with_message("trying to encode an invalid string")
+-                    .into());
++                return Err(uri_error("trying to encode an invalid string"));
+             };
+
+             // iii. Set k to k + cp.[[CodeUnitCount]].
+@@ -352,6 +364,143 @@ where
+     }
+ }
+
++/// Builds a `URIError` result error with the given message.
++#[inline(never)]
++fn uri_error(message: &'static str) -> JsError {
++    JsNativeError::uri().with_message(message).into()
++}
++
++/// Reads and decodes the two hexadecimal digits of a `%XX` escape starting at `k`.
++///
++/// Callers must have verified that `k + 2 < string.len()`.
++#[inline(never)]
++fn decode_percent_byte(string: &JsString, k: usize) -> JsResult<u8> {
++    // SAFETY: the indices have been verified as valid already.
++    let (high, low) = unsafe {
++        (
++            string.code_unit_at(k + 1).unwrap_unchecked(),
++            string.code_unit_at(k + 2).unwrap_unchecked(),
++        )
++    };
++    decode_hex_byte(high, low).ok_or_else(|| uri_error("invalid hexadecimal digit found"))
++}
++
++/// Decodes the continuation bytes of a multi-byte `%XX` UTF-8 escape into UTF-16 code units.
++#[inline(never)]
++fn decode_utf8_sequence(
++    string: &JsString,
++    k: &mut usize,
++    octets: &mut Vec<u8>,
++    first_byte: u8,
++    n: usize,
++) -> JsResult<Vec<u16>> {
++    // 2. If k + (3 × (n - 1)) ≥ strLen, throw a URIError exception.
++    if *k + (3 * (n - 1)) >= string.len() {
++        return Err(uri_error("non-terminated escape character found"));
++    }
++
++    // 3. Let Octets be « B ».
++    octets.push(first_byte);
++
++    // 4. Let j be 1.
++    // 5. Repeat, while j < n,
++    for _j in 1..n {
++        // a. Set k to k + 1.
++        *k += 1;
++
++        // b. If the code unit at index k within string is not the code unit 0x0025 (PERCENT SIGN), throw a URIError exception.
++        if string.code_unit_at(*k) != Some(0x0025) {
++            return Err(uri_error(
++                "escape characters must be preceded with a % sign",
++            ));
++        }
++
++        // c. If the code units at index (k + 1) and (k + 2) within string do not represent hexadecimal digits, throw a URIError exception.
++        // d. Let B be the 8-bit value represented by the two hexadecimal digits at index (k + 1) and (k + 2).
++        let b = decode_percent_byte(string, *k)?;
++
++        // e. Set k to k + 2.
++        *k += 2;
++
++        // f. Append B to Octets.
++        octets.push(b);
++
++        // g. Set j to j + 1.
++    }
++
++    // 6. Assert: The length of Octets is n.
++    assert_eq!(octets.len(), n);
++
++    // 7. If Octets does not contain a valid UTF-8 encoding of a Unicode code point, throw a URIError exception.
++    let Ok(v) = std::str::from_utf8(octets) else {
++        return Err(uri_error("invalid UTF-8 encoding found"));
++    };
++
++    // 8. Let V be the code point obtained by applying the UTF-8 transformation to Octets, that is, from a List of octets into a 21-bit value.
++
++    // 9. Let S be UTF16EncodeCodePoint(V).
++    // utf16_encode_codepoint(v)
++    let s = v.encode_utf16().collect::<Vec<_>>();
++    octets.clear();
++    Ok(s)
++}
++
++/// Decodes a `%XX` escape or multi-byte UTF-8 sequence starting at `k` into UTF-16 code units.
++#[inline(never)]
++fn decode_percent_escape<F>(
++    string: &JsString,
++    k: &mut usize,
++    reserved_set: &F,
++    octets: &mut Vec<u8>,
++) -> JsResult<Vec<u16>>
++where
++    F: Fn(u16) -> bool,
++{
++    // d. Else,
++    // i. Let start be k.
++    let start = *k;
++
++    // ii. If k + 2 ≥ strLen, throw a URIError exception.
++    if *k + 2 >= string.len() {
++        return Err(uri_error("invalid escape character found"));
++    }
++
++    // iii. If the code units at index (k + 1) and (k + 2) within string do not represent
++    // hexadecimal digits, throw a URIError exception.
++    // iv. Let B be the 8-bit value represented by the two hexadecimal digits at index (k + 1) and (k + 2).
++    let b = decode_percent_byte(string, *k)?;
++
++    // v. Set k to k + 2.
++    *k += 2;
++
++    // vi. Let n be the number of leading 1 bits in B.
++    let n = b.leading_ones() as usize;
++
++    // vii. If n = 0, then
++    if n == 0 {
++        // 1. Let C be the code unit whose value is B.
++        let c = u16::from(b);
++
++        // 2. If C is not in reservedSet, then
++        if !reserved_set(c) {
++            // a. Let S be the String value containing only the code unit C.
++            Ok(Vec::from([c]))
++        } else {
++            // 3. Else,
++            // a. Let S be the substring of string from start to k + 1.
++            Ok(string.get_expect(start..=*k).to_vec())
++        }
++    } else {
++        // viii. Else,
++        // 1. If n = 1 or n > 4, throw a URIError exception.
++        if n == 1 || n > 4 {
++            return Err(uri_error("invalid escaped character found"));
++        }
++
++        decode_utf8_sequence(string, k, octets, b, n)
++    }
++}
++
+ /// The `Decode ( string, reservedSet )` abstract operation.
+ ///
+ /// The abstract operation Decode takes arguments `string` (a String) and `reservedSet` (a String)
+@@ -391,126 +540,7 @@ where
+             Vec::from([c])
+         } else {
+             // d. Else,
+-            // i. Let start be k.
+-            let start = k;
+-
+-            // ii. If k + 2 ≥ strLen, throw a URIError exception.
+-            if k + 2 >= str_len {
+-                return Err(JsNativeError::uri()
+-                    .with_message("invalid escape character found")
+-                    .into());
+-            }
+-
+-            // iii. If the code units at index (k + 1) and (k + 2) within string do not represent
+-            // hexadecimal digits, throw a URIError exception.
+-            // iv. Let B be the 8-bit value represented by the two hexadecimal digits at index (k + 1) and (k + 2).
+-
+-            // SAFETY: the indices have been verified as valid already.
+-            let (high, low) = unsafe {
+-                (
+-                    string.code_unit_at(k + 1).unwrap_unchecked(),
+-                    string.code_unit_at(k + 2).unwrap_unchecked(),
+-                )
+-            };
+-            let b = decode_hex_byte(high, low).ok_or_else(|| {
+-                JsNativeError::uri().with_message("invalid hexadecimal digit found")
+-            })?;
+-
+-            // v. Set k to k + 2.
+-            k += 2;
+-
+-            // vi. Let n be the number of leading 1 bits in B.
+-            let n = b.leading_ones() as usize;
+-
+-            // vii. If n = 0, then
+-            if n == 0 {
+-                // 1. Let C be the code unit whose value is B.
+-                let c = u16::from(b);
+-
+-                // 2. If C is not in reservedSet, then
+-                if !reserved_set(c) {
+-                    // a. Let S be the String value containing only the code unit C.
+-                    Vec::from([c])
+-                } else {
+-                    // 3. Else,
+-                    // a. Let S be the substring of string from start to k + 1.
+-                    string.get_expect(start..=k).to_vec()
+-                }
+-            } else {
+-                // viii. Else,
+-                // 1. If n = 1 or n > 4, throw a URIError exception.
+-                if n == 1 || n > 4 {
+-                    return Err(JsNativeError::uri()
+-                        .with_message("invalid escaped character found")
+-                        .into());
+-                }
+-
+-                // 2. If k + (3 × (n - 1)) ≥ strLen, throw a URIError exception.
+-                if k + (3 * (n - 1)) >= str_len {
+-                    return Err(JsNativeError::uri()
+-                        .with_message("non-terminated escape character found")
+-                        .into());
+-                }
+-
+-                // 3. Let Octets be « B ».
+-                octets.push(b);
+-
+-                // 4. Let j be 1.
+-                // 5. Repeat, while j < n,
+-                for _j in 1..n {
+-                    // a. Set k to k + 1.
+-                    k += 1;
+-
+-                    // b. If the code unit at index k within string is not the code unit 0x0025 (PERCENT SIGN), throw a URIError exception.
+-                    if string.code_unit_at(k) != Some(0x0025) {
+-                        return Err(JsNativeError::uri()
+-                            .with_message("escape characters must be preceded with a % sign")
+-                            .into());
+-                    }
+-
+-                    // c. If the code units at index (k + 1) and (k + 2) within string do not represent hexadecimal digits, throw a URIError exception.
+-                    // d. Let B be the 8-bit value represented by the two hexadecimal digits at index (k + 1) and (k + 2).
+-                    // SAFETY: the indices have been verified as valid already.
+-                    let (high, low) = unsafe {
+-                        (
+-                            string.code_unit_at(k + 1).unwrap_unchecked(),
+-                            string.code_unit_at(k + 2).unwrap_unchecked(),
+-                        )
+-                    };
+-                    let b = decode_hex_byte(high, low).ok_or_else(|| {
+-                        JsNativeError::uri().with_message("invalid hexadecimal digit found")
+-                    })?;
+-
+-                    // e. Set k to k + 2.
+-                    k += 2;
+-
+-                    // f. Append B to Octets.
+-                    octets.push(b);
+-
+-                    // g. Set j to j + 1.
+-                }
+-
+-                // 6. Assert: The length of Octets is n.
+-                assert_eq!(octets.len(), n);
+-
+-                // 7. If Octets does not contain a valid UTF-8 encoding of a Unicode code point, throw a URIError exception.
+-                match std::str::from_utf8(&octets) {
+-                    Err(_) => {
+-                        return Err(JsNativeError::uri()
+-                            .with_message("invalid UTF-8 encoding found")
+-                            .into());
+-                    }
+-                    Ok(v) => {
+-                        // 8. Let V be the code point obtained by applying the UTF-8 transformation to Octets, that is, from a List of octets into a 21-bit value.
+-
+-                        // 9. Let S be UTF16EncodeCodePoint(V).
+-                        // utf16_encode_codepoint(v)
+-                        let s = v.encode_utf16().collect::<Vec<_>>();
+-                        octets.clear();
+-                        s
+-                    }
+-                }
+-            }
++            decode_percent_escape(string, &mut k, &reserved_set, &mut octets)?
+         };
+
+         // e. Set R to the string-concatenation of R and S.

@@ -1,0 +1,4581 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 03:08:49 +0000
+Subject: [PATCH] compiler: avoid redundant register moves and buffer growth
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Keep reusable bytecode scratch space outside recursive frames. Invalidate cached reads when a binding may change, and leave diagnostics opt-in.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ Cargo.toml                   |    1 +
+ src/bytecompiler/env.rs      |    4 +-
+ src/bytecompiler/mod.rs      | 3516 +++++++++++++++++++++++++++-------
+ src/bytecompiler/register.rs |  290 ++-
+ src/lib.rs                   |   20 +
+ 5 files changed, 3102 insertions(+), 729 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 88a88c4..9c0a3f2 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -510,6 +510,7 @@ level = "warn"
+ priority = -1
+
+ [lints.rust]
++unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ks_boa_counts)", "cfg(ks_boa_phases)"] }
+ macro_use_extern_crate = "warn"
+ meta_variable_misuse = "warn"
+ missing_abi = "warn"
+diff --git a/src/bytecompiler/env.rs b/src/bytecompiler/env.rs
+index e6200f1..afe8bb6 100644
+--- a/src/bytecompiler/env.rs
++++ b/src/bytecompiler/env.rs
+@@ -15,7 +15,7 @@ impl ByteCompiler<'_> {
+             self.variable_scope = scope.clone();
+         }
+
+-        self.lexical_scope = scope.clone();
++        self.set_lexical_scope(scope.clone());
+
+         index
+     }
+@@ -33,6 +33,7 @@ impl ByteCompiler<'_> {
+             self.bytecode.emit_push_scope(index.into());
+         }
+         std::mem::swap(&mut self.lexical_scope, &mut scope);
++        self.bump_lexical_scope_epoch();
+         Some(scope)
+     }
+
+@@ -40,6 +41,7 @@ impl ByteCompiler<'_> {
+     pub(crate) fn pop_declarative_scope(&mut self, scope: Option<Scope>) {
+         if let Some(mut scope) = scope {
+             std::mem::swap(&mut self.lexical_scope, &mut scope);
++            self.bump_lexical_scope_epoch();
+             if !scope.all_bindings_local() {
+                 self.current_open_environments_count -= 1;
+                 self.bytecode.emit_pop_environment();
+diff --git a/src/bytecompiler/mod.rs b/src/bytecompiler/mod.rs
+index 4414e5b..0014bf8 100644
+--- a/src/bytecompiler/mod.rs
++++ b/src/bytecompiler/mod.rs
+@@ -35,33 +35,38 @@ mod utils;
+
+ use std::{
+     borrow::{Borrow, BorrowMut},
++    collections::HashMap,
++    hash::{BuildHasher, BuildHasherDefault, Hash, Hasher},
+     ops::{Deref, DerefMut},
+ };
+
+ use crate::{
+     JsBigInt, JsStr, JsString, SourceText, SpannedSourceText,
+-    builtins::function::{ThisMode, arguments::MappedArguments},
++    builtins::function::ThisMode,
+     js_string,
+     vm::{
+         CallFrame, CodeBlock, CodeBlockFlags, CodeBody, Constant, GeneratorResumeKind, GlobalFunctionBinding,
+         Handler,
+-        opcode::{Address, BindingOpcode, BytecodeEmitter, RegisterOperand},
+-        source_info::{SourceInfo, SourceMap, SourceMapBuilder, SourcePath},
++        opcode::{Address, BindingOpcode, Bytecode, BytecodeEmitter, RegisterOperand},
++        source_info::{SourceInfo, SourceMap, SourcePath},
+     },
+ };
+ use boa_ast::{
+     Declaration, Expression, LinearSpan, Position, Spanned, Statement, StatementList,
+     StatementListItem,
+-    declaration::{Binding, LexicalDeclaration, VarDeclaration},
++    declaration::{Binding, LexicalDeclaration, VarDeclaration, Variable},
+     expression::{
+         Call, Identifier, New, Optional, OptionalOperationKind,
+-        access::{PropertyAccess, PropertyAccessField},
+-        literal::ObjectMethodDefinition,
++        access::{
++            PrivatePropertyAccess, PropertyAccess, PropertyAccessField, SimplePropertyAccess,
++            SuperPropertyAccess,
++        },
++        literal::{ObjectMethodDefinition, PropertyDefinition, TemplateElement},
+         operator::{
+-            Binary,
+-            assign::AssignTarget,
++            Assign, Binary,
++            assign::{AssignOp, AssignTarget},
+             binary::{BinaryOp, RelationalOp},
+-            update::UpdateTarget,
++            update::{UpdateOp, UpdateTarget},
+         },
+     },
+     function::{
+@@ -79,12 +84,9 @@ use boa_gc::Gc;
+ use boa_interner::{Interner, Sym};
+ use boa_macros::js_str;
+ use boa_string::StaticJsStrings;
+-use rustc_hash::FxHashMap;
+ use thin_vec::ThinVec;
+
+-pub(crate) use declarations::{
+-    global_declaration_instantiation_context, prepare_eval_declaration_instantiation,
+-};
++pub(crate) use declarations::global_declaration_instantiation_context;
+ pub(crate) use function::FunctionCompiler;
+ pub(crate) use jump_control::JumpControlInfo;
+ pub(crate) use register::*;
+@@ -94,29 +96,72 @@ pub(crate) trait ToJsString {
+ }
+
+ impl ToJsString for Sym {
+-    #[allow(clippy::cast_possible_truncation)]
+     fn to_js_string(&self, interner: &Interner) -> JsString {
+-        let make = || {
+-            let utf16 = interner.resolve_expect(*self).utf16();
+-            if interner.is_latin1(*self) {
+-                let bytes: Vec<u8> = utf16.iter().map(|&c| c as u8).collect();
+-                js_string!(JsStr::latin1(&bytes))
+-            } else {
+-                js_string!(utf16)
++        SYM_STRINGS.with(|cache| {
++            let mut cache = cache.borrow_mut();
++            let Some(strings) = cache.as_mut() else {
++                return sym_to_js_string(*self, interner);
++            };
++
++            let index = self.get();
++            if strings.len() <= index {
++                let needed = index + 1;
++                if strings.capacity() < needed {
++                    let capacity = needed.next_power_of_two().max(64);
++                    strings.reserve(capacity - strings.len());
++                }
++                strings.resize_with(needed, || None);
+             }
+-        };
+-        SYM_STRINGS.with(|cache| match cache.borrow_mut().as_mut() {
+-            Some(map) => map.entry(*self).or_insert_with(make).clone(),
+-            None => make(),
++            strings[index]
++                .get_or_insert_with(|| sym_to_js_string(*self, interner))
++                .clone_ref()
+         })
+     }
+ }
+
++/// Converts a symbol to a [`JsString`] without going through the per-compile cache.
++#[allow(clippy::cast_possible_truncation)]
++fn sym_to_js_string(symbol: Sym, interner: &Interner) -> JsString {
++    let resolved = interner.resolve_expect(symbol);
++    // ASCII is byte-for-byte Latin1, so use the UTF-8 slice directly.
++    if let Some(utf8) = resolved.utf8()
++        && utf8.is_ascii()
++    {
++        return JsString::from(JsStr::latin1(utf8.as_bytes()));
++    }
++
++    let utf16 = resolved.utf16();
++    if interner.is_latin1(symbol) {
++        // Non-ASCII Latin1 code units fit in a `u8`; narrow into a stack buffer
++        // for short strings to avoid the heap `Vec<u8>`.
++        if utf16.len() <= 64 {
++            let mut buf = [0u8; 64];
++            for (dst, &c) in buf.iter_mut().zip(utf16) {
++                *dst = c as u8;
++            }
++            JsString::from(JsStr::latin1(&buf[..utf16.len()]))
++        } else {
++            let bytes: Vec<u8> = utf16.iter().map(|&c| c as u8).collect();
++            JsString::from(JsStr::latin1(&bytes))
++        }
++    } else {
++        JsString::from(utf16)
++    }
++}
++
++/// Largest symbol string table a finished compile keeps for reuse.
++const MAX_SYM_STRING_CAPACITY: usize = 4096;
++
+ thread_local! {
+     // One JsString per symbol for a whole compile, shared by every nested
+     // function's constants, instead of a fresh allocation per function per name.
+-    static SYM_STRINGS: std::cell::RefCell<Option<FxHashMap<Sym, JsString>>> =
++    // Symbols are dense, so index directly by `Sym::get()` instead of hashing.
++    static SYM_STRINGS: std::cell::RefCell<Option<Vec<Option<JsString>>>> =
+         const { std::cell::RefCell::new(None) };
++    // Cleared table buffer kept across compiles so its growth is not repeated.
++    static SYM_STRING_BUFFER: std::cell::RefCell<Vec<Option<JsString>>> =
++        const { std::cell::RefCell::new(Vec::new()) };
++    static SYM_STRINGS_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+ }
+
+ /// Keeps [`SYM_STRINGS`] alive while the outermost [`ByteCompiler`] of a compile lives.
+@@ -124,26 +169,728 @@ thread_local! {
+ pub(crate) struct SymStringsGuard(bool);
+
+ impl SymStringsGuard {
++    #[inline(never)]
+     fn enter() -> Self {
+-        SYM_STRINGS.with(|cache| {
+-            let mut cache = cache.borrow_mut();
+-            let outermost = cache.is_none();
+-            if outermost {
+-                *cache = Some(FxHashMap::default());
+-            }
+-            Self(outermost)
+-        })
++        let depth = SYM_STRINGS_DEPTH.with(|depth| {
++            let current = depth.get();
++            depth.set(current + 1);
++            current
++        });
++        let outermost = depth == 0;
++        if outermost {
++            let buffer = SYM_STRING_BUFFER.with(|buffer| std::mem::take(&mut *buffer.borrow_mut()));
++            SYM_STRINGS.with(|cache| *cache.borrow_mut() = Some(buffer));
++        }
++        Self(outermost)
+     }
+ }
+
+ impl Drop for SymStringsGuard {
+     fn drop(&mut self) {
++        SYM_STRINGS_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+         if self.0 {
+-            SYM_STRINGS.with(|cache| drop(cache.borrow_mut().take()));
++            SYM_STRINGS.with(|cache| {
++                let Some(mut strings) = cache.borrow_mut().take() else {
++                    return;
++                };
++                strings.clear();
++                if strings.capacity() <= MAX_SYM_STRING_CAPACITY {
++                    SYM_STRING_BUFFER.with(|buffer| {
++                        let mut buffer = buffer.borrow_mut();
++                        if strings.capacity() > buffer.capacity() {
++                            *buffer = strings;
++                        }
++                    });
++                }
++            });
+         }
+     }
+ }
+
++/// Number of idle [`CompilerScratch`] tables kept for nested function compilation.
++const MAX_SCRATCH_ENTRIES: usize = 8;
++
++/// Largest capacity a recycled table may keep before it is dropped instead.
++const MAX_SCRATCH_CAPACITY: usize = 256;
++
++/// Largest constants list a recycled body buffer may keep.
++const MAX_POOLED_CONSTANTS_CAPACITY: usize = 2048;
++
++/// Largest binding locator list a recycled body buffer may keep.
++const MAX_POOLED_BINDINGS_CAPACITY: usize = 1024;
++
++/// Largest bytecode buffer a recycled emitter may keep before it is dropped instead.
++const MAX_BYTECODE_SCRATCH_CAPACITY: usize = 65_536;
++
++/// Largest element capacity a spilled scratch table may keep before it is dropped instead.
++const MAX_SCRATCH_MAP_CAPACITY: usize = 2048;
++
++/// Hasher for binding tables keyed by [`IdentifierReference`] or [`BindingLocator`].
++///
++/// Those keys hash their `JsString` name content through `write_usize`/`write_u64`/
++/// `write_u16`; the remaining fields (`scope`, `binding_index`, `unique_scope_id`)
++/// already identify a binding inside a compile, so the name content is skipped.
++#[derive(Default)]
++struct BindingIdentityHasher(u64);
++
++impl BindingIdentityHasher {
++    #[inline]
++    fn mix(&mut self, value: u64) {
++        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
++    }
++}
++
++impl Hasher for BindingIdentityHasher {
++    #[inline]
++    fn finish(&self) -> u64 {
++        self.0
++    }
++
++    #[inline]
++    fn write(&mut self, _bytes: &[u8]) {}
++
++    #[inline]
++    fn write_u8(&mut self, value: u8) {
++        self.mix(u64::from(value));
++    }
++
++    #[inline]
++    fn write_u16(&mut self, _value: u16) {}
++
++    #[inline]
++    fn write_u32(&mut self, value: u32) {
++        self.mix(u64::from(value));
++    }
++
++    #[inline]
++    fn write_u64(&mut self, _value: u64) {}
++
++    #[inline]
++    fn write_usize(&mut self, _value: usize) {}
++}
++
++/// Largest number of entries a [`SmallMap`] keeps in its linear-scan vector before it
++/// spills into its hash table.
++const SMALL_MAP_LIMIT: usize = 16;
++
++/// A per-function table that is small for almost every function, so it scans a vector and
++/// only builds a hash table once it outgrows [`SMALL_MAP_LIMIT`].
++struct SmallMap<K, V, S> {
++    entries: Vec<(K, V)>,
++    map: HashMap<K, V, S>,
++}
++
++impl<K, V, S> std::fmt::Debug for SmallMap<K, V, S> {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("SmallMap")
++            .field("entries", &self.entries.len())
++            .finish_non_exhaustive()
++    }
++}
++
++impl<K, V, S: Default> Default for SmallMap<K, V, S> {
++    fn default() -> Self {
++        Self {
++            entries: Vec::new(),
++            map: HashMap::default(),
++        }
++    }
++}
++
++impl<K: Eq + Hash, V, S: BuildHasher> SmallMap<K, V, S> {
++    #[inline(always)]
++    fn get(&self, key: &K) -> Option<&V> {
++        if self.map.is_empty() {
++            self.entries
++                .iter()
++                .rev()
++                .find(|(entry_key, _)| entry_key == key)
++                .map(|(_, value)| value)
++        } else {
++            self.map.get(key)
++        }
++    }
++
++    #[inline(always)]
++    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
++        if self.map.is_empty() {
++            self.entries
++                .iter_mut()
++                .rev()
++                .find(|(entry_key, _)| entry_key == key)
++                .map(|(_, value)| value)
++        } else {
++            self.map.get_mut(key)
++        }
++    }
++
++    #[inline(always)]
++    fn contains_key(&self, key: &K) -> bool {
++        self.get(key).is_some()
++    }
++
++    #[inline(always)]
++    fn is_empty(&self) -> bool {
++        self.entries.is_empty() && self.map.is_empty()
++    }
++
++    #[inline]
++    fn insert(&mut self, key: K, value: V) {
++        if !self.map.is_empty() {
++            self.map.insert(key, value);
++            return;
++        }
++        if let Some((_, slot)) = self
++            .entries
++            .iter_mut()
++            .rev()
++            .find(|(entry_key, _)| *entry_key == key)
++        {
++            *slot = value;
++            return;
++        }
++        if self.entries.len() < SMALL_MAP_LIMIT {
++            self.entries.push((key, value));
++            return;
++        }
++        self.spill();
++        self.map.insert(key, value);
++    }
++
++    /// Inserts a key the caller has already confirmed is absent.
++    #[inline]
++    fn insert_new(&mut self, key: K, value: V) {
++        if !self.map.is_empty() {
++            self.map.insert(key, value);
++            return;
++        }
++        if self.entries.len() < SMALL_MAP_LIMIT {
++            self.entries.push((key, value));
++            return;
++        }
++        self.spill();
++        self.map.insert(key, value);
++    }
++
++    #[inline(never)]
++    fn spill(&mut self) {
++        self.map.reserve(self.entries.len() + 1);
++        for (key, value) in self.entries.drain(..) {
++            self.map.insert(key, value);
++        }
++    }
++}
++
++impl<K, V, S: Default> SmallMap<K, V, S> {
++    #[inline]
++    fn recycle(&mut self) {
++        if self.entries.is_empty() && self.map.is_empty() {
++            return;
++        }
++        self.entries.clear();
++        if !self.map.is_empty() {
++            self.map.clear();
++        }
++        if self.entries.capacity() > MAX_SCRATCH_CAPACITY {
++            self.entries = Vec::new();
++        }
++        if self.map.capacity() > MAX_SCRATCH_MAP_CAPACITY {
++            self.map = HashMap::default();
++        }
++    }
++}
++
++/// Whether a resolved identifier can be assigned to.
++#[derive(Debug, Clone, Copy)]
++enum BindingMutability {
++    Mutable,
++    ImmutableStrict,
++    ImmutableSilent,
++}
++
++/// A scope-resolved identifier and its lazily computed mutability.
++#[derive(Debug, Clone)]
++struct CachedIdentifier {
++    binding: IdentifierReference,
++    mutability: Option<BindingMutability>,
++}
++
++/// One source-position range while a function is being compiled.
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++struct SourceEntryRange {
++    start: u32,
++    end: u32,
++    position: Option<Position>,
++}
++
++impl SourceEntryRange {
++    fn is_empty(self) -> bool {
++        self.start >= self.end
++    }
++}
++
++/// The per-function hash tables of a [`ByteCompiler`], recycled through [`COMPILER_SCRATCH`].
++/// They are empty for almost every function, so reusing one table across the functions
++/// of a compile avoids a heap allocation and free for each of them.
++#[derive(Debug)]
++struct CompilerScratch {
++    local_binding_registers: SmallMap<IdentifierReference, u32, BuildHasherDefault<BindingIdentityHasher>>,
++    literals_map: SmallMap<Literal, u32, rustc_hash::FxBuildHasher>,
++    names_map: SmallMap<Sym, u32, rustc_hash::FxBuildHasher>,
++    bindings_map: SmallMap<IdentifierReference, u32, BuildHasherDefault<BindingIdentityHasher>>,
++
++    /// Cache of non-local `const` binding values in persistent registers.
++    /// Avoids repeated `GetName` environment lookups for immutable bindings.
++    const_binding_cache:
++        SmallMap<IdentifierReference, u32, BuildHasherDefault<BindingIdentityHasher>>,
++    jump_info: Vec<JumpControlInfo>,
++
++    /// Scope resolution cache keyed by `(scope unique id, symbol)`.
++    identifiers_map: SmallMap<u64, CachedIdentifier, rustc_hash::FxBuildHasher>,
++    scope_id: u32,
++    identifier_epoch: u32,
++
++    /// Source position ranges and the active nesting stack, reused across functions.
++    source_map_entries: Vec<SourceEntryRange>,
++    source_map_stack: Vec<u32>,
++    source_map_data: Vec<u8>,
++    source_map_checkpoints: Vec<[u32; 4]>,
++
++    /// Recycled bytecode emission buffer; it stays empty and keeps only capacity.
++    bytecode: Vec<u8>,
++
++    /// Recycled per-function temporary buffers; they stay empty and keep only capacity.
++    jump_record_vecs: Vec<Vec<jump_control::JumpRecord>>,
++    optional_jumps: Vec<Vec<Label>>,
++    address_vecs: Vec<Vec<Address>>,
++    bindings_pool: Option<Vec<BindingLocator>>,
++    ic_pool: Option<Vec<JsString>>,
++    constants_pool: Option<ThinVec<Constant>>,
++    #[cfg(feature = "annex-b")]
++    annex_b_pool: Option<Vec<Sym>>,
++
++    /// Whether the compiler took its temporary buffers from the pools above.
++    pooled_buffers: bool,
++}
++
++impl Default for CompilerScratch {
++    fn default() -> Self {
++        Self {
++            local_binding_registers: SmallMap::default(),
++            literals_map: SmallMap::default(),
++            names_map: SmallMap::default(),
++            bindings_map: SmallMap::default(),
++            const_binding_cache: SmallMap::default(),
++            jump_info: Vec::new(),
++            identifiers_map: SmallMap::default(),
++            scope_id: 0,
++            identifier_epoch: u32::MAX,
++            source_map_entries: Vec::new(),
++            source_map_stack: Vec::new(),
++            source_map_data: Vec::new(),
++            source_map_checkpoints: Vec::new(),
++            bytecode: Vec::new(),
++            jump_record_vecs: Vec::new(),
++            optional_jumps: Vec::new(),
++            address_vecs: Vec::new(),
++            bindings_pool: None,
++            ic_pool: None,
++            constants_pool: None,
++            #[cfg(feature = "annex-b")]
++            annex_b_pool: None,
++            pooled_buffers: false,
++        }
++    }
++}
++
++const SOURCE_MAP_CHECKPOINT_EVERY: usize = 32;
++
++fn write_source_varint(out: &mut Vec<u8>, mut value: u32) {
++    while value >= 0x80 {
++        out.push((value as u8) | 0x80);
++        value >>= 7;
++    }
++    out.push(value as u8);
++}
++
++const fn source_zigzag(value: i64) -> u32 {
++    ((value << 1) ^ (value >> 63)) as u32
++}
++
++/// Cache key for the nearest enclosing scope that can shadow a name.
++fn identifier_scope_id(scope: &Scope) -> u32 {
++    let mut current = scope;
++    loop {
++        if current.num_bindings() > 0 {
++            return current.unique_id();
++        }
++        match current.outer() {
++            Some(outer) => current = outer,
++            None => return current.unique_id(),
++        }
++    }
++}
++
++impl CompilerScratch {
++    /// Clears every table, dropping the ones that grew past [`MAX_SCRATCH_CAPACITY`].
++    /// The source map, bytecode and slot buffers are already recycled by their finish steps.
++    #[inline(never)]
++    fn recycle(&mut self) {
++        self.local_binding_registers.recycle();
++        self.literals_map.recycle();
++        self.names_map.recycle();
++        self.bindings_map.recycle();
++        self.const_binding_cache.recycle();
++        self.identifiers_map.recycle();
++        if !self.jump_info.is_empty() {
++            self.jump_info.clear();
++            if self.jump_info.capacity() > MAX_SCRATCH_CAPACITY {
++                self.jump_info = Vec::new();
++            }
++        }
++        if !self.jump_record_vecs.is_empty() {
++            recycle_vec_pool(&mut self.jump_record_vecs);
++        }
++        if !self.optional_jumps.is_empty() {
++            recycle_vec_pool(&mut self.optional_jumps);
++        }
++        if !self.address_vecs.is_empty() {
++            recycle_vec_pool(&mut self.address_vecs);
++        }
++        self.identifier_epoch = u32::MAX;
++        self.pooled_buffers = false;
++    }
++
++    fn push_source_position(&mut self, start_pc: u32, position: Option<Position>) {
++        let index = self.source_map_entries.len() as u32;
++        self.source_map_entries.push(SourceEntryRange {
++            start: start_pc,
++            end: u32::MAX,
++            position,
++        });
++        self.source_map_stack.push(index);
++    }
++
++    fn pop_source_position(&mut self, current_start_pc: u32) {
++        let Some(index) = self.source_map_stack.pop().map(|index| index as usize) else {
++            panic!("popped more than pushed");
++        };
++
++        self.source_map_entries[index].end = current_start_pc;
++
++        if self.source_map_entries[index].is_empty() {
++            return;
++        }
++
++        let Some(parent) = self.source_map_stack.last().copied().map(|index| index as usize) else {
++            return;
++        };
++
++        // A child with its parent's position needs no split: the parent range already covers it.
++        if self.source_map_entries[parent].position == self.source_map_entries[index].position {
++            return;
++        }
++
++        let ordering = self.source_map_entries[parent]
++            .start
++            .cmp(&self.source_map_entries[index].start);
++
++        let new_parent_index = match ordering {
++            std::cmp::Ordering::Equal => {
++                self.source_map_entries.swap(parent, index);
++                let (parent, index) = (index, parent);
++                self.source_map_entries[parent].start = self.source_map_entries[index].end;
++                parent
++            }
++            std::cmp::Ordering::Less => {
++                let old_end = self.source_map_entries[parent].end;
++                assert_eq!(
++                    old_end,
++                    u32::MAX,
++                    "parent end position should not be set"
++                );
++
++                self.source_map_entries[parent].end = self.source_map_entries[index].start;
++
++                let new_index = self.source_map_entries.len();
++                let start = self.source_map_entries[index].end;
++                let position = self.source_map_entries[parent].position;
++                self.source_map_entries.push(SourceEntryRange {
++                    start,
++                    end: u32::MAX,
++                    position,
++                });
++                new_index
++            }
++            std::cmp::Ordering::Greater => {
++                unreachable!("Parent source scope cannot be greater than child scope")
++            }
++        };
++
++        if let Some(parent) = self.source_map_stack.last_mut() {
++            *parent = new_parent_index as u32;
++        }
++    }
++
++    #[inline(never)]
++    fn build_source_map(&mut self, final_pc: u32, path: SourcePath) -> SourceMap {
++        assert!(self.source_map_stack.is_empty(), "forgot to pop source scope");
++        let end_entry = self
++            .source_map_entries
++            .last()
++            .copied()
++            .map(|entry| SourceEntryRange {
++                start: entry.end,
++                end: final_pc,
++                position: None,
++            })
++            .unwrap_or_default();
++
++        let Self {
++            source_map_entries,
++            source_map_stack,
++            source_map_data,
++            source_map_checkpoints,
++            ..
++        } = self;
++        source_map_data.clear();
++        source_map_checkpoints.clear();
++        let mut pc = 0u32;
++        let mut line = 0u32;
++        let mut column = 0u32;
++        let mut last_position = None;
++        let mut index = 0usize;
++        for entry in source_map_entries
++            .iter()
++            .copied()
++            .chain(std::iter::once(end_entry))
++        {
++            if entry.is_empty() || last_position == Some(entry.position) {
++                continue;
++            }
++            last_position = Some(entry.position);
++            if index % SOURCE_MAP_CHECKPOINT_EVERY == 0 {
++                source_map_checkpoints.push([
++                    entry.start,
++                    source_map_data.len() as u32,
++                    line,
++                    column,
++                ]);
++                pc = entry.start;
++            }
++            write_source_varint(source_map_data, entry.start - pc);
++            pc = entry.start;
++            match entry.position {
++                None => write_source_varint(source_map_data, 0),
++                Some(position) => {
++                    write_source_varint(
++                        source_map_data,
++                        source_zigzag(i64::from(position.line_number()) - i64::from(line)) + 1,
++                    );
++                    write_source_varint(
++                        source_map_data,
++                        source_zigzag(i64::from(position.column_number()) - i64::from(column)),
++                    );
++                    line = position.line_number();
++                    column = position.column_number();
++                }
++            }
++            index += 1;
++        }
++
++        let source_map = if source_map_checkpoints.is_empty() {
++            SourceMap::new(Box::default(), path)
++        } else {
++            SourceMap::ks_from_parts_slice(
++                source_map_data.as_slice(),
++                source_map_checkpoints,
++                path,
++            )
++        };
++        recycle_vec(source_map_entries);
++        recycle_vec(source_map_stack);
++        recycle_vec(source_map_data);
++        recycle_vec(source_map_checkpoints);
++        source_map
++    }
++
++    fn take_bytecode(&mut self) -> Vec<u8> {
++        std::mem::take(&mut self.bytecode)
++    }
++
++    #[inline(never)]
++    fn recycle_bytecode(&mut self, mut vec: Vec<u8>) {
++        vec.clear();
++        if vec.capacity() > MAX_BYTECODE_SCRATCH_CAPACITY {
++            return;
++        }
++        self.bytecode = vec;
++    }
++
++    fn take_jump_records(&mut self) -> Vec<jump_control::JumpRecord> {
++        self.jump_record_vecs.pop().unwrap_or_default()
++    }
++
++    fn recycle_jump_records(&mut self, vec: Vec<jump_control::JumpRecord>) {
++        push_vec_pool(&mut self.jump_record_vecs, vec);
++    }
++
++    fn take_label_vec(&mut self) -> Vec<Label> {
++        self.optional_jumps.pop().unwrap_or_default()
++    }
++
++    fn recycle_label_vec(&mut self, vec: Vec<Label>) {
++        push_vec_pool(&mut self.optional_jumps, vec);
++    }
++
++    fn take_address_vec(&mut self) -> Vec<Address> {
++        self.address_vecs.pop().unwrap_or_default()
++    }
++
++    fn recycle_address_vec(&mut self, vec: Vec<Address>) {
++        push_vec_pool(&mut self.address_vecs, vec);
++    }
++
++    fn take_bindings(&mut self) -> Vec<BindingLocator> {
++        self.bindings_pool.take().unwrap_or_default()
++    }
++
++    fn recycle_bindings(&mut self, vec: Vec<BindingLocator>) {
++        store_slot_vec(&mut self.bindings_pool, vec, MAX_POOLED_BINDINGS_CAPACITY);
++    }
++
++    fn take_ic(&mut self) -> Vec<JsString> {
++        self.ic_pool.take().unwrap_or_default()
++    }
++
++    fn recycle_ic(&mut self, vec: Vec<JsString>) {
++        store_slot_vec(&mut self.ic_pool, vec, MAX_SCRATCH_CAPACITY);
++    }
++
++    fn take_constants(&mut self) -> ThinVec<Constant> {
++        self.constants_pool.take().unwrap_or_default()
++    }
++
++    fn recycle_constants(&mut self, vec: ThinVec<Constant>) {
++        store_slot_thin_vec(&mut self.constants_pool, vec, MAX_POOLED_CONSTANTS_CAPACITY);
++    }
++
++    #[cfg(feature = "annex-b")]
++    fn take_annex_b(&mut self) -> Vec<Sym> {
++        self.annex_b_pool.take().unwrap_or_default()
++    }
++
++    #[cfg(feature = "annex-b")]
++    fn recycle_annex_b(&mut self, vec: Vec<Sym>) {
++        store_slot_vec(&mut self.annex_b_pool, vec, MAX_SCRATCH_CAPACITY);
++    }
++}
++
++#[inline(never)]
++fn recycle_vec_capped<T>(vec: &mut Vec<T>, max_capacity: usize) {
++    vec.clear();
++    if vec.capacity() > max_capacity {
++        *vec = Vec::new();
++    }
++}
++
++#[inline(never)]
++fn recycle_vec<T>(vec: &mut Vec<T>) {
++    recycle_vec_capped(vec, MAX_SCRATCH_CAPACITY);
++}
++
++#[inline(never)]
++fn recycle_vec_pool<T>(pool: &mut Vec<Vec<T>>) {
++    pool.retain(|vec| vec.capacity() <= MAX_SCRATCH_CAPACITY);
++    pool.truncate(MAX_SCRATCH_ENTRIES);
++}
++
++#[inline(never)]
++fn push_vec_pool<T>(pool: &mut Vec<Vec<T>>, mut vec: Vec<T>) {
++    vec.clear();
++    if vec.capacity() == 0
++        || vec.capacity() > MAX_SCRATCH_CAPACITY
++        || pool.len() >= MAX_SCRATCH_ENTRIES
++    {
++        return;
++    }
++    pool.push(vec);
++}
++
++#[inline]
++fn store_slot_vec<T>(slot: &mut Option<Vec<T>>, mut vec: Vec<T>, max_capacity: usize) {
++    vec.clear();
++    if vec.capacity() == 0 || vec.capacity() > max_capacity || slot.is_some() {
++        return;
++    }
++    *slot = Some(vec);
++}
++
++#[inline]
++fn store_slot_thin_vec<T>(slot: &mut Option<ThinVec<T>>, mut vec: ThinVec<T>, max_capacity: usize) {
++    vec.clear();
++    if vec.capacity() == 0 || vec.capacity() > max_capacity || slot.is_some() {
++        return;
++    }
++    *slot = Some(vec);
++}
++
++thread_local! {
++    // Idle `CompilerScratch` tables, reused by the next `ByteCompiler` on this thread.
++    // They stay behind a `Box` so a compiler carries four bytes instead of the whole
++    // 112-byte table set, and so recycling never moves the tables themselves.
++    static COMPILER_SCRATCH: std::cell::RefCell<Vec<Box<CompilerScratch>>> =
++        const { std::cell::RefCell::new(Vec::new()) };
++}
++
++/// A [`CompilerScratch`] that can be recycled without allocating a replacement.
++#[derive(Debug)]
++struct CompilerScratchSlot(Option<Box<CompilerScratch>>);
++
++impl CompilerScratchSlot {
++    #[inline(never)]
++    fn recycle(&mut self) {
++        if let Some(scratch) = self.0.take() {
++            recycle_compiler_scratch(scratch);
++        }
++    }
++}
++
++impl Deref for CompilerScratchSlot {
++    type Target = CompilerScratch;
++
++    fn deref(&self) -> &CompilerScratch {
++        self.0.as_deref().expect("compiler scratch already recycled")
++    }
++}
++
++impl DerefMut for CompilerScratchSlot {
++    fn deref_mut(&mut self) -> &mut CompilerScratch {
++        self.0.as_deref_mut().expect("compiler scratch already recycled")
++    }
++}
++
++#[inline(never)]
++fn take_compiler_scratch() -> CompilerScratchSlot {
++    COMPILER_SCRATCH.with(|pool| {
++        let mut scratch = pool.borrow_mut().pop().unwrap_or_default();
++        scratch.pooled_buffers = false;
++        scratch.identifier_epoch = u32::MAX;
++        CompilerScratchSlot(Some(scratch))
++    })
++}
++
++#[inline(never)]
++fn recycle_compiler_scratch(mut scratch: Box<CompilerScratch>) {
++    COMPILER_SCRATCH.with(|pool| {
++        let mut pool = pool.borrow_mut();
++        if pool.len() < MAX_SCRATCH_ENTRIES {
++            scratch.recycle();
++            pool.push(scratch);
++        }
++    });
++}
++
+ impl ToJsString for Identifier {
+     fn to_js_string(&self, interner: &Interner) -> JsString {
+         self.sym().to_js_string(interner)
+@@ -408,6 +1155,14 @@ pub(crate) enum MethodKind {
+     Ordinary,
+ }
+
++/// Script-level declaration tables, allocated only for compilers that declare globals.
++#[derive(Debug, Default)]
++pub(crate) struct GlobalTables {
++    lexs: Vec<u32>,
++    fns: Vec<GlobalFunctionBinding>,
++    vars: Vec<u32>,
++}
++
+ /// Represents a callable expression, like `f()` or `new Cl()`
+ #[derive(Debug, Clone, Copy)]
+ enum Callable<'a> {
+@@ -415,6 +1170,13 @@ enum Callable<'a> {
+     New(&'a New),
+ }
+
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum CallKind {
++    CallEval,
++    Call,
++    New,
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+ enum Literal {
+     String(JsString),
+@@ -541,16 +1303,15 @@ pub struct ByteCompiler<'ctx> {
+     /// `[[ThisMode]]`
+     pub(crate) this_mode: ThisMode,
+
+-    /// Parameters passed to this function.
+-    pub(crate) params: FormalParameterList,
++    /// Number of formal parameters of this function.
++    pub(crate) parameter_length: u32,
+
+-    /// Scope of the function parameters.
+-    pub(crate) parameter_scope: Scope,
++    /// Binding indices of the mapped `arguments` object, when one was emitted.
++    pub(crate) mapped_arguments_binding_indices: ThinVec<Option<u32>>,
+
+     /// Bytecode
+     pub(crate) bytecode: BytecodeEmitter,
+
+-    pub(crate) source_map_builder: SourceMapBuilder,
+     pub(crate) source_path: SourcePath,
+
+     pub(crate) constants: ThinVec<Constant>,
+@@ -558,27 +1319,22 @@ pub struct ByteCompiler<'ctx> {
+     /// Locators for all bindings in the codeblock.
+     pub(crate) bindings: Vec<BindingLocator>,
+
+-    pub(crate) local_binding_registers: FxHashMap<IdentifierReference, u32>,
+-
+     /// The current variable scope.
+     pub(crate) variable_scope: Scope,
+
+     /// The current lexical scope.
+     pub(crate) lexical_scope: Scope,
+
++    /// Bumped whenever `lexical_scope` changes, invalidating the identifier cache.
++    lexical_scope_epoch: u32,
++
+     pub(crate) current_open_environments_count: u32,
+     code_block_flags: CodeBlockFlags,
+     handlers: ThinVec<Handler>,
+     pub(crate) ic: Vec<JsString>,
+-    literals_map: FxHashMap<Literal, u32>,
+-    names_map: FxHashMap<Sym, u32>,
+-    bindings_map: FxHashMap<BindingLocator, u32>,
+
+-    /// Cache of non-local `const` binding values in persistent registers.
+-    /// Avoids repeated `GetName` environment lookups for immutable bindings.
+-    const_binding_cache: FxHashMap<BindingLocator, u32>,
+-
+-    jump_info: Vec<JumpControlInfo>,
++    /// Hash tables of this function, taken from and returned to the thread-local pool.
++    scratch: CompilerScratchSlot,
+
+     /// Used to handle exception throws that escape the async function types.
+     ///
+@@ -589,15 +1345,10 @@ pub struct ByteCompiler<'ctx> {
+     /// Whether the function is in a `with` statement.
+     pub(crate) in_with: bool,
+
+-    /// Used to determine if a we emitted a `CreateUnmappedArgumentsObject` opcode
+-    pub(crate) emitted_mapped_arguments_object_opcode: bool,
+-
+     pub(crate) interner: &'ctx mut Interner,
+     spanned_source_text: SpannedSourceText,
+
+-    pub(crate) global_lexs: Vec<u32>,
+-    pub(crate) global_fns: Vec<GlobalFunctionBinding>,
+-    pub(crate) global_vars: Vec<u32>,
++    global_tables: Option<Box<GlobalTables>>,
+
+     #[cfg(feature = "annex-b")]
+     pub(crate) annex_b_function_names: Vec<Sym>,
+@@ -622,6 +1373,107 @@ enum CallResultDest<'a> {
+     Stack,
+ }
+
++/// Allocates the persistent registers reserved by a new [`ByteCompiler`].
++#[inline(never)]
++fn new_register_allocator(is_async: bool, is_generator: bool) -> RegisterAllocator {
++    let mut register_allocator = RegisterAllocator::default();
++    let undefined_register = register_allocator.alloc_persistent();
++    debug_assert_eq!(
++        undefined_register.index(),
++        CallFrame::undefined_register().index()
++    );
++    if is_async {
++        let promise_register = register_allocator.alloc_persistent();
++        let resolve_register = register_allocator.alloc_persistent();
++        let reject_register = register_allocator.alloc_persistent();
++
++        debug_assert_eq!(
++            promise_register.index(),
++            CallFrame::promise_capability_promise_register().index()
++        );
++        debug_assert_eq!(
++            resolve_register.index(),
++            CallFrame::promise_capability_resolve_register().index()
++        );
++        debug_assert_eq!(
++            reject_register.index(),
++            CallFrame::promise_capability_reject_register().index()
++        );
++
++        if is_generator {
++            let async_function_object_register = register_allocator.alloc_persistent();
++            debug_assert_eq!(
++                async_function_object_register.index(),
++                CallFrame::async_generator_object_register().index()
++            );
++        }
++    }
++    register_allocator
++}
++
++/// Initializes the fields of a new [`ByteCompiler`] behind an outlined constructor so the
++/// caller does not carry its drop glue across argument moves.
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++#[allow(clippy::fn_params_excessive_bools)]
++fn new_byte_compiler<'ctx>(
++    name: JsString,
++    json_parse: bool,
++    variable_scope: Scope,
++    lexical_scope: Scope,
++    is_async: bool,
++    is_generator: bool,
++    interner: &'ctx mut Interner,
++    in_with: bool,
++    spanned_source_text: SpannedSourceText,
++    source_path: SourcePath,
++    code_block_flags: CodeBlockFlags,
++) -> ByteCompiler<'ctx> {
++    let register_allocator = new_register_allocator(is_async, is_generator);
++    let mut scratch = take_compiler_scratch();
++    scratch.pooled_buffers = true;
++    let bytecode = BytecodeEmitter::with_buffer(scratch.take_bytecode());
++    let constants = scratch.take_constants();
++    let bindings = scratch.take_bindings();
++    let ic = scratch.take_ic();
++    #[cfg(feature = "annex-b")]
++    let annex_b_function_names = scratch.take_annex_b();
++    let sym_strings = SymStringsGuard::enter();
++    ByteCompiler {
++        function_name: name,
++        length: 0,
++        bytecode,
++        constants,
++        bindings,
++        this_mode: ThisMode::Global,
++        parameter_length: 0,
++        mapped_arguments_binding_indices: ThinVec::default(),
++        current_open_environments_count: 0,
++
++        register_allocator,
++        code_block_flags,
++        handlers: ThinVec::default(),
++        ic,
++        scratch,
++
++        async_handler: None,
++        json_parse,
++        variable_scope,
++        lexical_scope,
++        lexical_scope_epoch: 0,
++        interner,
++        spanned_source_text,
++        source_path,
++
++        #[cfg(feature = "annex-b")]
++        annex_b_function_names,
++        in_with,
++
++        global_tables: None,
++        _sym_strings: sym_strings,
++    }
++}
++
+ impl<'ctx> ByteCompiler<'ctx> {
+     /// Represents a placeholder address that will be patched later.
+     const DUMMY_ADDRESS: Address = Address::new(u32::MAX);
+@@ -650,82 +1502,21 @@ impl<'ctx> ByteCompiler<'ctx> {
+         code_block_flags.set(CodeBlockFlags::STRICT, strict);
+         code_block_flags.set(CodeBlockFlags::IS_ASYNC, is_async);
+         code_block_flags.set(CodeBlockFlags::IS_GENERATOR, is_generator);
+-        code_block_flags |= CodeBlockFlags::HAS_PROTOTYPE_PROPERTY;
+-
+-        let mut register_allocator = RegisterAllocator::default();
+-        let undefined_register = register_allocator.alloc_persistent();
+-        debug_assert_eq!(
+-            undefined_register.index(),
+-            CallFrame::undefined_register().index()
+-        );
+-        if is_async {
+-            let promise_register = register_allocator.alloc_persistent();
+-            let resolve_register = register_allocator.alloc_persistent();
+-            let reject_register = register_allocator.alloc_persistent();
+-
+-            debug_assert_eq!(
+-                promise_register.index(),
+-                CallFrame::promise_capability_promise_register().index()
+-            );
+-            debug_assert_eq!(
+-                resolve_register.index(),
+-                CallFrame::promise_capability_resolve_register().index()
+-            );
+-            debug_assert_eq!(
+-                reject_register.index(),
+-                CallFrame::promise_capability_reject_register().index()
+-            );
+-
+-            if is_generator {
+-                let async_function_object_register = register_allocator.alloc_persistent();
+-                debug_assert_eq!(
+-                    async_function_object_register.index(),
+-                    CallFrame::async_generator_object_register().index()
+-                );
+-            }
+-        }
+-
+-        Self {
+-            function_name: name,
+-            length: 0,
+-            bytecode: BytecodeEmitter::new(),
+-            source_map_builder: SourceMapBuilder::default(),
+-            constants: ThinVec::default(),
+-            bindings: Vec::default(),
+-            local_binding_registers: FxHashMap::default(),
+-            this_mode: ThisMode::Global,
+-            params: FormalParameterList::default(),
+-            parameter_scope: Scope::default(),
+-            current_open_environments_count: 0,
+-
+-            register_allocator,
+-            code_block_flags,
+-            handlers: ThinVec::default(),
+-            ic: Vec::default(),
++        code_block_flags |= CodeBlockFlags::HAS_PROTOTYPE_PROPERTY;
+
+-            literals_map: FxHashMap::default(),
+-            names_map: FxHashMap::default(),
+-            bindings_map: FxHashMap::default(),
+-            const_binding_cache: FxHashMap::default(),
+-            jump_info: Vec::new(),
+-            async_handler: None,
++        new_byte_compiler(
++            name,
+             json_parse,
+             variable_scope,
+             lexical_scope,
++            is_async,
++            is_generator,
+             interner,
++            in_with,
+             spanned_source_text,
+             source_path,
+-
+-            #[cfg(feature = "annex-b")]
+-            annex_b_function_names: Vec::new(),
+-            in_with,
+-            emitted_mapped_arguments_object_opcode: false,
+-
+-            global_lexs: Vec::new(),
+-            global_fns: Vec::new(),
+-            global_vars: Vec::new(),
+-            _sym_strings: SymStringsGuard::enter(),
+-        }
++            code_block_flags,
++        )
+     }
+
+     pub(crate) fn source_text(&self) -> SourceText {
+@@ -748,35 +1539,226 @@ impl<'ctx> ByteCompiler<'ctx> {
+         self.is_async() && self.is_generator()
+     }
+
++    /// Whether this block can be constructed, and so must check its return value on exit.
++    #[inline]
++    pub(crate) const fn needs_return_check(&self) -> bool {
++        self.code_block_flags
++            .contains(CodeBlockFlags::HAS_PROTOTYPE_PROPERTY)
++    }
++
+     pub(crate) fn interner(&self) -> &Interner {
+         self.interner
+     }
+
+-    fn get_or_insert_literal(&mut self, literal: Literal) -> u32 {
+-        if let Some(index) = self.literals_map.get(&literal) {
+-            return *index;
++    /// Replaces the current lexical scope and invalidates cached identifier lookups.
++    pub(crate) fn set_lexical_scope(&mut self, scope: Scope) {
++        self.lexical_scope = scope;
++        self.bump_lexical_scope_epoch();
++    }
++
++    /// Invalidates cached identifier lookups after the lexical scope changes.
++    pub(crate) fn bump_lexical_scope_epoch(&mut self) {
++        self.lexical_scope_epoch = self.lexical_scope_epoch.wrapping_add(1);
++    }
++
++    #[inline]
++    fn ensure_identifier_epoch(&mut self) {
++        if self.scratch.identifier_epoch != self.lexical_scope_epoch {
++            self.scratch.scope_id = identifier_scope_id(&self.lexical_scope);
++            self.scratch.identifier_epoch = self.lexical_scope_epoch;
++        }
++    }
++
++    #[inline]
++    fn identifier_key(&mut self, sym: Sym) -> u64 {
++        self.ensure_identifier_epoch();
++        (u64::from(self.scratch.scope_id) << 32) | sym.get() as u64
++    }
++
++    #[inline]
++    fn resolve_identifier(&mut self, identifier: Identifier) -> IdentifierReference {
++        let sym = identifier.sym();
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::identifier_reads(1);
++        let key = self.identifier_key(sym);
++        if let Some(cached) = self.scratch.identifiers_map.get(&key) {
++            #[cfg(ks_boa_counts)]
++            crate::ks_counts::read_hits(1);
++            return cached.binding.clone();
++        }
++        self.resolve_identifier_slow(sym, identifier)
++    }
++
++    #[inline(never)]
++    fn resolve_identifier_slow(&mut self, sym: Sym, identifier: Identifier) -> IdentifierReference {
++        let name = identifier.to_js_string(self.interner());
++        let binding = self.lexical_scope.get_identifier_reference(name);
++        let key = self.identifier_key(sym);
++        self.scratch.identifiers_map.insert_new(
++            key,
++            CachedIdentifier {
++                binding: binding.clone(),
++                mutability: None,
++            },
++        );
++        binding
++    }
++
++    #[inline]
++    fn resolve_identifier_named(
++        &mut self,
++        identifier: Identifier,
++        name: &JsString,
++    ) -> IdentifierReference {
++        let sym = identifier.sym();
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::identifier_reads(1);
++        let key = self.identifier_key(sym);
++        if let Some(cached) = self.scratch.identifiers_map.get(&key) {
++            #[cfg(ks_boa_counts)]
++            crate::ks_counts::read_hits(1);
++            return cached.binding.clone();
++        }
++        self.resolve_identifier_named_slow(sym, name)
++    }
++
++    #[inline(never)]
++    fn resolve_identifier_named_slow(&mut self, sym: Sym, name: &JsString) -> IdentifierReference {
++        let binding = self.lexical_scope.get_identifier_reference(name.clone_ref());
++        let key = self.identifier_key(sym);
++        self.scratch.identifiers_map.insert_new(
++            key,
++            CachedIdentifier {
++                binding: binding.clone(),
++                mutability: None,
++            },
++        );
++        binding
++    }
++
++    #[inline]
++    fn mutability_result(
++        cached: &CachedIdentifier,
++        state: BindingMutability,
++    ) -> Result<IdentifierReference, BindingLocatorError> {
++        match state {
++            BindingMutability::Mutable => Ok(cached.binding.clone()),
++            BindingMutability::ImmutableStrict => Err(BindingLocatorError::MutateImmutable),
++            BindingMutability::ImmutableSilent => Err(BindingLocatorError::Silent),
++        }
++    }
++
++    #[inline]
++    fn resolve_mutable_identifier(
++        &mut self,
++        identifier: Identifier,
++    ) -> Result<IdentifierReference, BindingLocatorError> {
++        let sym = identifier.sym();
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::mutable_reads(1);
++        let key = self.identifier_key(sym);
++        if let Some(cached) = self.scratch.identifiers_map.get(&key)
++            && let Some(state) = cached.mutability
++        {
++            #[cfg(ks_boa_counts)]
++            crate::ks_counts::mutable_hits(1);
++            return Self::mutability_result(cached, state);
++        }
++        self.resolve_mutable_identifier_slow(sym, identifier)
++    }
++
++    #[inline(never)]
++    fn resolve_mutable_identifier_slow(
++        &mut self,
++        sym: Sym,
++        identifier: Identifier,
++    ) -> Result<IdentifierReference, BindingLocatorError> {
++        let name = identifier.to_js_string(self.interner());
++        self.resolve_mutable_identifier_with_name(sym, &name)
++    }
++
++    #[inline]
++    fn resolve_mutable_identifier_named(
++        &mut self,
++        identifier: Identifier,
++        name: &JsString,
++    ) -> Result<IdentifierReference, BindingLocatorError> {
++        let sym = identifier.sym();
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::mutable_reads(1);
++        let key = self.identifier_key(sym);
++        if let Some(cached) = self.scratch.identifiers_map.get(&key)
++            && let Some(state) = cached.mutability
++        {
++            #[cfg(ks_boa_counts)]
++            crate::ks_counts::mutable_hits(1);
++            return Self::mutability_result(cached, state);
+         }
++        self.resolve_mutable_identifier_with_name(sym, name)
++    }
+
+-        let value = match literal.clone() {
+-            Literal::String(value) => Constant::String(value),
+-            Literal::BigInt(value) => Constant::BigInt(value),
++    #[inline(never)]
++    fn resolve_mutable_identifier_with_name(
++        &mut self,
++        sym: Sym,
++        name: &JsString,
++    ) -> Result<IdentifierReference, BindingLocatorError> {
++        let key = self.identifier_key(sym);
++        let result = self.lexical_scope.set_mutable_binding(name.clone_ref());
++        let (state, binding) = match result {
++            Ok(binding) => (BindingMutability::Mutable, Some(binding)),
++            Err(BindingLocatorError::MutateImmutable) => (BindingMutability::ImmutableStrict, None),
++            Err(BindingLocatorError::Silent) => (BindingMutability::ImmutableSilent, None),
+         };
+
++        if let Some(cached) = self.scratch.identifiers_map.get_mut(&key) {
++            cached.mutability = Some(state);
++            if binding.is_some() {
++                return Ok(cached.binding.clone());
++            }
++            return Self::mutability_result(cached, state);
++        }
++
++        if let Some(binding) = binding {
++            self.scratch.identifiers_map.insert_new(
++                key,
++                CachedIdentifier {
++                    binding: binding.clone(),
++                    mutability: Some(state),
++                },
++            );
++            Ok(binding)
++        } else {
++            match state {
++                BindingMutability::ImmutableStrict => Err(BindingLocatorError::MutateImmutable),
++                BindingMutability::ImmutableSilent => Err(BindingLocatorError::Silent),
++                BindingMutability::Mutable => unreachable!("mutable result carries a binding"),
++            }
++        }
++    }
++
++    fn get_or_insert_literal(&mut self, literal: Literal) -> u32 {
++        if let Some(&index) = self.scratch.literals_map.get(&literal) {
++            return index;
++        }
++        let value = match &literal {
++            Literal::String(value) => Constant::String(value.clone_ref()),
++            Literal::BigInt(value) => Constant::BigInt(value.clone()),
++        };
+         let index = self.constants.len() as u32;
+         self.constants.push(value);
+-        self.literals_map.insert(literal, index);
++        self.scratch.literals_map.insert_new(literal, index);
+         index
+     }
+
+     fn get_or_insert_name(&mut self, name: Sym) -> u32 {
+-        if let Some(index) = self.names_map.get(&name) {
+-            return *index;
++        if let Some(&index) = self.scratch.names_map.get(&name) {
++            return index;
+         }
+-
+         let index = self.constants.len() as u32;
+-        let string = name.to_js_string(self.interner());
++        let string = name.to_js_string(self.interner);
+         self.constants.push(Constant::String(string));
+-        self.names_map.insert(name, index);
++        self.scratch.names_map.insert_new(name, index);
+         index
+     }
+
+@@ -784,6 +1766,11 @@ impl<'ctx> ByteCompiler<'ctx> {
+         self.get_or_insert_literal(Literal::String(value))
+     }
+
++    pub(crate) fn global_tables_mut(&mut self) -> &mut GlobalTables {
++        self.global_tables
++            .get_or_insert_with(|| Box::new(GlobalTables::default()))
++    }
++
+     #[inline]
+     fn get_or_insert_private_name(&mut self, name: PrivateName) -> u32 {
+         self.get_or_insert_name(name.description())
+@@ -793,61 +1780,55 @@ impl<'ctx> ByteCompiler<'ctx> {
+     //       inner field optional.
+     #[inline]
+     pub(crate) fn get_binding(&mut self, binding: &IdentifierReference) -> BindingKind {
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::binding_lookups(1);
+         if binding.is_global_object() {
+-            if let Some(index) = self.bindings_map.get(&binding.locator()) {
+-                return BindingKind::Global(*index);
+-            }
+-
+-            let index = self.bindings.len() as u32;
+-            self.bindings.push(binding.locator().clone());
+-            self.bindings_map.insert(binding.locator(), index);
+-            return BindingKind::Global(index);
++            return BindingKind::Global(self.locator_index(binding));
+         }
+
+         if binding.local() {
+-            return BindingKind::Local(self.local_binding_registers.get(binding).copied());
++            return BindingKind::Local(self.scratch.local_binding_registers.get(binding).copied());
+         }
+
+-        if let Some(index) = self.bindings_map.get(&binding.locator()) {
+-            return BindingKind::Stack(*index);
++        BindingKind::Stack(self.locator_index(binding))
++    }
++
++    /// Index of `binding`'s locator in [`Self::bindings`], appending it on first use.
++    #[inline(never)]
++    fn locator_index(&mut self, binding: &IdentifierReference) -> u32 {
++        if let Some(index) = self.scratch.bindings_map.get(binding) {
++            return *index;
+         }
+
+         let index = self.bindings.len() as u32;
+-        self.bindings.push(binding.locator().clone());
+-        self.bindings_map.insert(binding.locator(), index);
+-        BindingKind::Stack(index)
++        self.bindings.push(binding.locator());
++        self.scratch.bindings_map.insert_new(binding.clone(), index);
++        index
+     }
+
+-    #[inline]
++    #[inline(never)]
+     pub(crate) fn insert_binding(&mut self, binding: IdentifierReference) -> BindingKind {
+         if binding.is_global_object() {
+-            if let Some(index) = self.bindings_map.get(&binding.locator()) {
+-                return BindingKind::Global(*index);
+-            }
+-
+-            let index = self.bindings.len() as u32;
+-            self.bindings.push(binding.locator().clone());
+-            self.bindings_map.insert(binding.locator(), index);
+-            return BindingKind::Global(index);
++            return BindingKind::Global(self.locator_index(&binding));
+         }
+
+         if binding.local() {
+-            return BindingKind::Local(Some(
+-                *self
+-                    .local_binding_registers
+-                    .entry(binding)
+-                    .or_insert_with(|| self.register_allocator.alloc_persistent().index()),
+-            ));
++            return BindingKind::Local(Some(self.local_binding_register(binding)));
+         }
+
+-        if let Some(index) = self.bindings_map.get(&binding.locator()) {
+-            return BindingKind::Stack(*index);
+-        }
++        BindingKind::Stack(self.locator_index(&binding))
++    }
+
+-        let index = self.bindings.len() as u32;
+-        self.bindings.push(binding.locator().clone());
+-        self.bindings_map.insert(binding.locator(), index);
+-        BindingKind::Stack(index)
++    /// Register that backs `binding`, assigning a persistent one on first use.
++    /// Outlined so the table entry and its drop glue stay out of every caller.
++    #[inline(never)]
++    fn local_binding_register(&mut self, binding: IdentifierReference) -> u32 {
++        if let Some(&reg) = self.scratch.local_binding_registers.get(&binding) {
++            return reg;
++        }
++        let reg = self.register_allocator.alloc_persistent().index();
++        self.scratch.local_binding_registers.insert_new(binding, reg);
++        reg
+     }
+
+     #[inline]
+@@ -867,7 +1848,7 @@ impl<'ctx> ByteCompiler<'ctx> {
+                     self.emit_binding_access(BindingAccessOpcode::DefVar, &index, value);
+                 }
+             }
+-            BindingOpcode::InitVar => match self.lexical_scope.set_mutable_binding(name.clone()) {
++            BindingOpcode::InitVar => match self.lexical_scope.set_mutable_binding(name.clone_ref()) {
+                 Ok(binding) => {
+                     let index = self.insert_binding(binding);
+                     self.emit_binding_access(BindingAccessOpcode::DefInitVar, &index, value);
+@@ -883,7 +1864,7 @@ impl<'ctx> ByteCompiler<'ctx> {
+                 let index = self.insert_binding(binding);
+                 self.emit_binding_access(BindingAccessOpcode::PutLexicalValue, &index, value);
+             }
+-            BindingOpcode::SetName => match self.lexical_scope.set_mutable_binding(name.clone()) {
++            BindingOpcode::SetName => match self.lexical_scope.set_mutable_binding(name.clone_ref()) {
+                 Ok(binding) => {
+                     let index = self.insert_binding(binding);
+                     self.emit_binding_access(BindingAccessOpcode::SetName, &index, value);
+@@ -897,6 +1878,7 @@ impl<'ctx> ByteCompiler<'ctx> {
+         }
+     }
+
++    #[inline]
+     fn next_opcode_location(&mut self) -> Address {
+         self.bytecode.next_opcode_location()
+     }
+@@ -908,19 +1890,83 @@ impl<'ctx> ByteCompiler<'ctx> {
+         SourcePositionGuard::new(self, spanned.span().start())
+     }
+
++    /// Position guard for a start position already known without computing a full span.
++    pub(crate) fn position_guard_at(
++        &mut self,
++        position: Position,
++    ) -> SourcePositionGuard<'_, 'ctx> {
++        SourcePositionGuard::new(self, position)
++    }
++
++    /// Start position of an expression without computing its end (and any right-side spans).
++    #[inline]
++    fn expression_start(expr: &Expression) -> Position {
++        match expr {
++            Expression::Binary(binary) => Self::expression_start(binary.lhs()),
++            Expression::Assign(assign) => Self::assign_start(assign),
++            Expression::Conditional(conditional) => {
++                Self::expression_start(conditional.condition())
++            }
++            Expression::Parenthesized(parenthesized) => {
++                Self::expression_start(parenthesized.expression())
++            }
++            Expression::PropertyAccess(PropertyAccess::Simple(access)) => {
++                Self::expression_start(access.target())
++            }
++            Expression::PropertyAccess(PropertyAccess::Private(access)) => {
++                Self::expression_start(access.target())
++            }
++            _ => expr.span().start(),
++        }
++    }
++
++    /// Start position of a property access field.
++    #[inline]
++    fn property_field_start(field: &PropertyAccessField) -> Position {
++        match field {
++            PropertyAccessField::Const(identifier) => identifier.span().start(),
++            PropertyAccessField::Expr(expr) => Self::expression_start(expr),
++        }
++    }
++
++    /// Start position of a property access.
++    #[inline]
++    fn property_access_start(access: &PropertyAccess) -> Position {
++        match access {
++            PropertyAccess::Simple(access) => Self::expression_start(access.target()),
++            PropertyAccess::Private(access) => Self::expression_start(access.target()),
++            PropertyAccess::Super(access) => access.span().start(),
++        }
++    }
++
++    /// Start position of an assignment target.
++    #[inline]
++    fn assign_target_start(target: &AssignTarget) -> Position {
++        match target {
++            AssignTarget::Identifier(identifier) => identifier.span().start(),
++            AssignTarget::Access(access) => Self::property_access_start(access),
++            AssignTarget::Pattern(pattern) => pattern.span().start(),
++        }
++    }
++
++    /// Start position of an assignment.
++    #[inline]
++    fn assign_start(assign: &Assign) -> Position {
++        Self::assign_target_start(assign.lhs())
++    }
++
+     pub(crate) fn push_source_position<T>(&mut self, position: T)
+     where
+         T: Into<Option<Position>>,
+     {
+         let start_pc = self.next_opcode_location();
+-        self.source_map_builder
++        self.scratch
+             .push_source_position(start_pc.as_u32(), position.into());
+     }
+
+     pub(crate) fn pop_source_position(&mut self) {
+         let start_pc = self.next_opcode_location();
+-        self.source_map_builder
+-            .pop_source_position(start_pc.as_u32());
++        self.scratch.pop_source_position(start_pc.as_u32());
+     }
+
+     pub(crate) fn emit_get_function(&mut self, dst: &Register, index: u32) {
+@@ -949,7 +1995,7 @@ impl<'ctx> ByteCompiler<'ctx> {
+                 }
+                 BindingAccessOpcode::GetName => {
+                     let ic_index = self.ic.len() as u32;
+-                    let name = self.bindings[*index as usize].name().clone();
++                    let name = self.bindings[*index as usize].name().clone_ref();
+                     self.ic.push(name);
+                     self.bytecode.emit_get_name_global(
+                         value.variable(),
+@@ -1023,7 +2069,9 @@ impl<'ctx> ByteCompiler<'ctx> {
+                 BindingAccessOpcode::GetName
+                 | BindingAccessOpcode::GetNameOrUndefined
+                 | BindingAccessOpcode::GetNameAndLocator => {
+-                    self.bytecode.emit_move(value.variable(), (*index).into());
++                    if value.index() != *index {
++                        self.bytecode.emit_move(value.variable(), (*index).into());
++                    }
+                 }
+                 BindingAccessOpcode::GetLocator
+                 | BindingAccessOpcode::DefVar
+@@ -1032,7 +2080,9 @@ impl<'ctx> ByteCompiler<'ctx> {
+                 | BindingAccessOpcode::DefInitVar
+                 | BindingAccessOpcode::PutLexicalValue
+                 | BindingAccessOpcode::SetNameByLocator => {
+-                    self.bytecode.emit_move((*index).into(), value.variable());
++                    if *index != value.index() {
++                        self.bytecode.emit_move((*index).into(), value.variable());
++                    }
+                 }
+                 BindingAccessOpcode::DeleteName => self.bytecode.emit_store_false(value.variable()),
+             },
+@@ -1049,10 +2099,12 @@ impl<'ctx> ByteCompiler<'ctx> {
+         let ic_index = self.ic.len() as u32;
+
+         let name_index = self.get_or_insert_name(ident);
+-        let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
+-            unreachable!("there should be a string at index")
++        let name = match &self.constants[name_index as usize] {
++            Constant::String(name) => name.clone_ref(),
++            _ => unreachable!("there should be a string at index"),
+         };
+-        self.ic.push(name.clone());
++        let is_length = receiver.is_none() && &name == &StaticJsStrings::LENGTH;
++        self.ic.push(name);
+
+         if let Some(receiver) = receiver {
+             self.bytecode.emit_get_property_by_name_with_this(
+@@ -1061,7 +2113,7 @@ impl<'ctx> ByteCompiler<'ctx> {
+                 value.variable(),
+                 ic_index.into(),
+             );
+-        } else if name == &StaticJsStrings::LENGTH {
++        } else if is_length {
+             self.bytecode.emit_get_length_property(
+                 dst.variable(),
+                 value.variable(),
+@@ -1086,10 +2138,11 @@ impl<'ctx> ByteCompiler<'ctx> {
+         let ic_index = self.ic.len() as u32;
+
+         let name_index = self.get_or_insert_name(ident);
+-        let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
+-            unreachable!("there should be a string at index")
++        let name = match &self.constants[name_index as usize] {
++            Constant::String(name) => name.clone_ref(),
++            _ => unreachable!("there should be a string at index"),
+         };
+-        self.ic.push(name.clone());
++        self.ic.push(name);
+
+         if let Some(receiver) = receiver {
+             self.bytecode.emit_set_property_by_name_with_this(
+@@ -1332,12 +2385,11 @@ impl<'ctx> ByteCompiler<'ctx> {
+     ///   [`compile_expr_operand`](Self::compile_expr_operand) (i.e., not local
+     ///   and not in `const_binding_cache`), since those are already handled
+     ///   with zero instructions inside the loop.
+-    fn is_loop_invariant(&self, expr: &Expression) -> bool {
++    fn is_loop_invariant(&mut self, expr: &Expression) -> bool {
+         match expr {
+             Expression::Literal(_) => true,
+-            Expression::Identifier(name) => {
+-                let name = self.resolve_identifier_expect(*name);
+-                let binding = self.lexical_scope.get_identifier_reference(name.clone());
++            Expression::Identifier(ident) => {
++                let binding = self.resolve_identifier(*ident);
+                 // Local bindings already use persistent registers directly
+                 // in compile_expr_operand — hoisting would add a redundant Move.
+                 if binding.local() {
+@@ -1345,12 +2397,15 @@ impl<'ctx> ByteCompiler<'ctx> {
+                 }
+                 // Cached const bindings are already handled by compile_expr_operand
+                 // without emitting code — hoisting would add a redundant Move.
+-                if !self.in_with && self.const_binding_cache.contains_key(&binding.locator()) {
++                if !self.in_with
++                    && !self.scratch.const_binding_cache.is_empty()
++                    && self.scratch.const_binding_cache.contains_key(&binding)
++                {
+                     return false;
+                 }
+                 // Only hoist if the binding is immutable (const).
+                 // Mutable bindings (let, var) can change between iterations.
+-                matches!(self.lexical_scope.is_binding_mutable(&name), Some(false))
++                self.resolve_mutable_identifier(*ident).is_err()
+             }
+             _ => false,
+         }
+@@ -1391,7 +2446,7 @@ impl<'ctx> ByteCompiler<'ctx> {
+                 });
+             }
+             None => {
+-                self.compile_expr_operand(binary.lhs(), |compiler, lhs| {
++                self.compile_binary_lhs(binary.lhs(), binary.rhs(), |compiler, lhs| {
+                     compiler.compile_expr_operand(binary.rhs(), |compiler, rhs| {
+                         label_index = compiler.next_opcode_location();
+                         emit_fn(&mut compiler.bytecode, Self::DUMMY_ADDRESS, lhs, rhs);
+@@ -1466,10 +2521,6 @@ impl<'ctx> ByteCompiler<'ctx> {
+         self.patch_jump_with_target(label, target);
+     }
+
+-    fn resolve_identifier_expect(&self, identifier: Identifier) -> JsString {
+-        identifier.to_js_string(self.interner())
+-    }
+-
+     fn super_(&mut self, this: &Register, super_: &Register) {
+         // Reuse super to avoid allocating a register just to get the function object.
+         self.bytecode.emit_this(this.variable());
+@@ -1498,216 +2549,278 @@ impl<'ctx> ByteCompiler<'ctx> {
+         self.patch_jump(skip_eval);
+     }
+
++    #[inline(never)]
+     fn access_get(&mut self, access: Access<'_>, dst: &Register) {
+         match access {
+             Access::Variable { name } => {
+-                let name = self.resolve_identifier_expect(name);
+-                let binding = self.lexical_scope.get_identifier_reference(name);
+-                let index = self.get_binding(&binding);
++                let binding = self.resolve_identifier(name);
+                 if !self.in_with
+-                    && let Some(&cached_reg) = self.const_binding_cache.get(&binding.locator())
++                    && !self.scratch.const_binding_cache.is_empty()
++                    && let Some(&cached_reg) = self.scratch.const_binding_cache.get(&binding)
+                 {
+                     self.bytecode.emit_move(dst.variable(), cached_reg.into());
+                     return;
+                 }
++                let index = self.get_binding(&binding);
+                 self.emit_binding_access(BindingAccessOpcode::GetName, &index, dst);
+             }
+-            Access::Property { access } => match access {
+-                PropertyAccess::Simple(access) => {
+-                    let mut compiler = self.position_guard(access.field());
+-
+-                    let object = compiler.register_allocator.alloc();
+-                    compiler.compile_expr(access.target(), &object);
+-
+-                    match access.field() {
+-                        PropertyAccessField::Const(ident) => {
+-                            compiler.emit_get_property_by_name(dst, None, &object, ident.sym());
+-                        }
+-                        PropertyAccessField::Expr(expr) => {
+-                            let key = compiler.register_allocator.alloc();
+-                            compiler.compile_expr(expr, &key);
+-                            compiler.bytecode.emit_get_property_by_value(
+-                                dst.variable(),
+-                                key.variable(),
+-                                object.variable(),
+-                                object.variable(),
+-                            );
+-                            compiler.register_allocator.dealloc(key);
+-                        }
+-                    }
+-                    compiler.register_allocator.dealloc(object);
+-                }
+-                PropertyAccess::Private(access) => {
+-                    let mut compiler = self.position_guard(access.field());
+-
+-                    let index = compiler.get_or_insert_private_name(access.field());
+-                    let object = compiler.register_allocator.alloc();
+-                    compiler.compile_expr(access.target(), &object);
+-                    compiler.bytecode.emit_get_private_field(
+-                        dst.variable(),
+-                        object.variable(),
+-                        index.into(),
+-                    );
+-                    compiler.register_allocator.dealloc(object);
+-                }
+-                PropertyAccess::Super(access) => {
+-                    let mut compiler = self.position_guard(access.field());
+-
+-                    let value = compiler.register_allocator.alloc();
+-                    let receiver = compiler.register_allocator.alloc();
+-                    compiler.super_(&receiver, &value);
+-
+-                    match access.field() {
+-                        PropertyAccessField::Const(ident) => {
+-                            compiler.emit_get_property_by_name(
+-                                dst,
+-                                Some(&receiver),
+-                                &value,
+-                                ident.sym(),
+-                            );
+-                        }
+-                        PropertyAccessField::Expr(expr) => {
+-                            let key = compiler.register_allocator.alloc();
+-                            compiler.compile_expr(expr, &key);
+-                            compiler.bytecode.emit_get_property_by_value(
+-                                dst.variable(),
+-                                key.variable(),
+-                                receiver.variable(),
+-                                value.variable(),
+-                            );
+-                            compiler.register_allocator.dealloc(key);
+-                        }
+-                    }
+-                    compiler.register_allocator.dealloc(receiver);
+-                    compiler.register_allocator.dealloc(value);
+-                }
+-            },
++            Access::Property { access } => self.access_get_property(access, dst),
+             Access::This => {
+                 self.bytecode.emit_this(dst.variable());
+             }
+         }
+     }
+
+-    fn access_set<'a, F>(&mut self, access: Access<'_>, expr_fn: F)
+-    where
+-        F: FnOnce(&mut ByteCompiler<'_>) -> &'a Register,
+-    {
++    #[inline(never)]
++    fn access_get_property(&mut self, access: &PropertyAccess, dst: &Register) {
+         match access {
+-            Access::Variable { name } => {
+-                let name = self.resolve_identifier_expect(name);
+-                let binding = self.lexical_scope.get_identifier_reference(name.clone());
+-                let is_lexical = binding.is_lexical();
+-                let index = self.get_binding(&binding);
++            PropertyAccess::Simple(access) => self.access_get_simple_property(access, dst),
++            PropertyAccess::Private(access) => self.access_get_private_field(access, dst),
++            PropertyAccess::Super(access) => self.access_get_super_property(access, dst),
++        }
++    }
+
+-                let value = self.register_allocator.alloc();
+-                if !is_lexical {
+-                    self.emit_binding_access(BindingAccessOpcode::GetLocator, &index, &value);
+-                }
+-                self.register_allocator.dealloc(value);
++    #[inline(never)]
++    fn access_get_simple_property(&mut self, access: &SimplePropertyAccess, dst: &Register) {
++        let mut compiler = self.position_guard_at(Self::property_field_start(access.field()));
+
+-                let value = expr_fn(self);
++        // A temporary may hold the receiver until the read succeeds.
++        // A persistent local must still have its old value on throw.
++        if matches!(access.target(), Expression::This(_))
++            && !dst.is_persistent()
++            && let PropertyAccessField::Const(ident) = access.field()
++        {
++            compiler.compile_expr(access.target(), dst);
++            compiler.emit_get_property_by_name(dst, None, dst, ident.sym());
++            return;
++        }
+
+-                if is_lexical {
+-                    match self.lexical_scope.set_mutable_binding(name.clone()) {
+-                        Ok(binding) => {
+-                            let index = self.insert_binding(binding);
+-                            self.emit_binding_access(BindingAccessOpcode::SetName, &index, value);
+-                        }
+-                        Err(BindingLocatorError::MutateImmutable) => {
+-                            let index = self.get_or_insert_string(name);
+-                            self.bytecode.emit_throw_mutate_immutable(index.into());
+-                        }
+-                        Err(BindingLocatorError::Silent) => {}
+-                    }
+-                } else {
+-                    self.emit_binding_access(BindingAccessOpcode::SetNameByLocator, &index, value);
++        // Keep the original base across a key that could reassign it. Uncaptured
++        // locals cannot be changed by getters, only by the key expression itself.
++        let reuse = match access.field() {
++            PropertyAccessField::Const(_) => true,
++            PropertyAccessField::Expr(key) => match key.as_ref() {
++                Expression::Identifier(_) | Expression::Literal(_) => true,
++                Expression::Update(update) => matches!(
++                    (access.target(), update.target()),
++                    (Expression::Identifier(base), UpdateTarget::Identifier(index))
++                        if base.sym() != index.sym()
++                ),
++                _ => false,
++            },
++        };
++        compiler.compile_read_register(access.target(), reuse, |compiler, object| {
++            match access.field() {
++                PropertyAccessField::Const(ident) => {
++                    compiler.emit_get_property_by_name(dst, None, object, ident.sym());
++                }
++                PropertyAccessField::Expr(expr) => {
++                    compiler.compile_index_operand(expr, |compiler, key| {
++                        compiler.bytecode.emit_get_property_by_value(
++                            dst.variable(),
++                            key,
++                            object.variable(),
++                            object.variable(),
++                        );
++                    });
+                 }
+             }
+-            Access::Property { access } => match access {
+-                PropertyAccess::Simple(access) => match access.field() {
+-                    PropertyAccessField::Const(name) => {
+-                        let object = self.register_allocator.alloc();
+-                        self.compile_expr(access.target(), &object);
+-                        let value = expr_fn(self);
+-                        self.emit_set_property_by_name(value, None, &object, name.sym());
+-                        self.register_allocator.dealloc(object);
+-                    }
+-                    PropertyAccessField::Expr(expr) => {
+-                        let object = self.register_allocator.alloc();
+-                        self.compile_expr(access.target(), &object);
++        });
++    }
+
+-                        let key = self.register_allocator.alloc();
+-                        self.compile_expr(expr, &key);
++    #[inline(never)]
++    fn access_get_private_field(&mut self, access: &PrivatePropertyAccess, dst: &Register) {
++        let mut compiler = self.position_guard(access.field());
++
++        let index = compiler.get_or_insert_private_name(access.field());
++        let object = compiler.register_allocator.alloc();
++        compiler.compile_expr(access.target(), &object);
++        compiler.bytecode.emit_get_private_field(
++            dst.variable(),
++            object.variable(),
++            index.into(),
++        );
++        compiler.register_allocator.dealloc(object);
++    }
+
+-                        let value = expr_fn(self);
++    #[inline(never)]
++    fn access_get_super_property(&mut self, access: &SuperPropertyAccess, dst: &Register) {
++        let mut compiler = self.position_guard_at(Self::property_field_start(access.field()));
+
+-                        self.bytecode.emit_set_property_by_value(
+-                            value.variable(),
+-                            key.variable(),
+-                            object.variable(),
+-                            object.variable(),
+-                        );
++        let value = compiler.register_allocator.alloc();
++        let receiver = compiler.register_allocator.alloc();
++        compiler.super_(&receiver, &value);
+
+-                        self.register_allocator.dealloc(object);
+-                        self.register_allocator.dealloc(key);
+-                    }
+-                },
+-                PropertyAccess::Private(access) => {
+-                    let index = self.get_or_insert_private_name(access.field());
++        match access.field() {
++            PropertyAccessField::Const(ident) => {
++                compiler.emit_get_property_by_name(dst, Some(&receiver), &value, ident.sym());
++            }
++            PropertyAccessField::Expr(expr) => {
++                let key = compiler.register_allocator.alloc();
++                compiler.compile_expr(expr, &key);
++                compiler.bytecode.emit_get_property_by_value(
++                    dst.variable(),
++                    key.variable(),
++                    receiver.variable(),
++                    value.variable(),
++                );
++                compiler.register_allocator.dealloc(key);
++            }
++        }
++        compiler.register_allocator.dealloc(receiver);
++        compiler.register_allocator.dealloc(value);
++    }
++
++    /// Emits the store for `access`, calling `value_fn` for the value expression.
++    /// The callback is `dyn` so the branch table is emitted once, and it returns the
++    /// register index so no caller-local register outlives the call.
++    #[inline(never)]
++    fn access_set(
++        &mut self,
++        access: Access<'_>,
++        value_fn: &mut dyn FnMut(&mut ByteCompiler<'_>) -> u32,
++    ) {
++        match access {
++            Access::Variable { name } => self.access_set_variable(name, value_fn),
++            Access::Property { access } => self.access_set_property(access, value_fn),
++            Access::This => {
++                // In non-strict code, assignment to `this` is a no-op per spec; we still evaluate
++                // the RHS for side effects (e.g. `this = foo()` must call foo()).
++                let _ = value_fn(self);
++            }
++        }
++    }
++
++    #[inline(never)]
++    fn access_set_variable(
++        &mut self,
++        name: Identifier,
++        value_fn: &mut dyn FnMut(&mut ByteCompiler<'_>) -> u32,
++    ) {
++        let binding = self.resolve_identifier(name);
++        let is_lexical = binding.is_lexical();
++        let index = self.get_binding(&binding);
++
++        let value = self.register_allocator.alloc();
++        if !is_lexical {
++            self.emit_binding_access(BindingAccessOpcode::GetLocator, &index, &value);
++        }
++        self.register_allocator.dealloc(value);
++
++        let value = Register::persistent(value_fn(self));
++
++        if is_lexical {
++            match self.resolve_mutable_identifier(name) {
++                Ok(binding) => {
++                    let index = self.insert_binding(binding);
++                    self.emit_binding_access(BindingAccessOpcode::SetName, &index, &value);
++                }
++                Err(BindingLocatorError::MutateImmutable) => {
++                    let name = name.to_js_string(self.interner());
++                    let index = self.get_or_insert_string(name);
++                    self.bytecode.emit_throw_mutate_immutable(index.into());
++                }
++                Err(BindingLocatorError::Silent) => {}
++            }
++        } else {
++            self.emit_binding_access(BindingAccessOpcode::SetNameByLocator, &index, &value);
++        }
++    }
+
++    #[inline(never)]
++    fn access_set_property(
++        &mut self,
++        access: &PropertyAccess,
++        value_fn: &mut dyn FnMut(&mut ByteCompiler<'_>) -> u32,
++    ) {
++        match access {
++            PropertyAccess::Simple(access) => match access.field() {
++                PropertyAccessField::Const(name) => {
++                    let object = self.register_allocator.alloc();
++                    self.compile_expr(access.target(), &object);
++                    let value = Register::persistent(value_fn(self));
++                    self.emit_set_property_by_name(&value, None, &object, name.sym());
++                    self.register_allocator.dealloc(object);
++                }
++                PropertyAccessField::Expr(expr) => {
+                     let object = self.register_allocator.alloc();
+                     self.compile_expr(access.target(), &object);
+
+-                    let value = expr_fn(self);
++                    let key = self.register_allocator.alloc();
++                    self.compile_expr(expr, &key);
+
+-                    self.bytecode.emit_set_private_field(
++                    let value = Register::persistent(value_fn(self));
++
++                    self.bytecode.emit_set_property_by_value(
+                         value.variable(),
++                        key.variable(),
++                        object.variable(),
+                         object.variable(),
+-                        index.into(),
+                     );
+
+-                    self.register_allocator.dealloc(object);
+-                }
+-                PropertyAccess::Super(access) => match access.field() {
+-                    PropertyAccessField::Const(name) => {
+-                        let object = self.register_allocator.alloc();
+-                        let receiver = self.register_allocator.alloc();
+-                        self.super_(&receiver, &object);
++                    self.register_allocator.dealloc(object);
++                    self.register_allocator.dealloc(key);
++                }
++            },
++            PropertyAccess::Private(access) => {
++                let index = self.get_or_insert_private_name(access.field());
++
++                let object = self.register_allocator.alloc();
++                self.compile_expr(access.target(), &object);
++
++                let value = Register::persistent(value_fn(self));
++
++                self.bytecode.emit_set_private_field(
++                    value.variable(),
++                    object.variable(),
++                    index.into(),
++                );
++
++                self.register_allocator.dealloc(object);
++            }
++            PropertyAccess::Super(access) => self.access_set_super(access, value_fn),
++        }
++    }
+
+-                        let value = expr_fn(self);
++    #[inline(never)]
++    fn access_set_super(
++        &mut self,
++        access: &SuperPropertyAccess,
++        value_fn: &mut dyn FnMut(&mut ByteCompiler<'_>) -> u32,
++    ) {
++        match access.field() {
++            PropertyAccessField::Const(name) => {
++                let object = self.register_allocator.alloc();
++                let receiver = self.register_allocator.alloc();
++                self.super_(&receiver, &object);
+
+-                        self.emit_set_property_by_name(value, Some(&receiver), &object, name.sym());
++                let value = Register::persistent(value_fn(self));
+
+-                        self.register_allocator.dealloc(receiver);
+-                        self.register_allocator.dealloc(object);
+-                    }
+-                    PropertyAccessField::Expr(expr) => {
+-                        let object = self.register_allocator.alloc();
+-                        let receiver = self.register_allocator.alloc();
+-                        self.super_(&receiver, &object);
++                self.emit_set_property_by_name(&value, Some(&receiver), &object, name.sym());
+
+-                        let key = self.register_allocator.alloc();
+-                        self.compile_expr(expr, &key);
++                self.register_allocator.dealloc(receiver);
++                self.register_allocator.dealloc(object);
++            }
++            PropertyAccessField::Expr(expr) => {
++                let object = self.register_allocator.alloc();
++                let receiver = self.register_allocator.alloc();
++                self.super_(&receiver, &object);
+
+-                        let value = expr_fn(self);
++                let key = self.register_allocator.alloc();
++                self.compile_expr(expr, &key);
+
+-                        self.bytecode.emit_set_property_by_value(
+-                            value.variable(),
+-                            key.variable(),
+-                            receiver.variable(),
+-                            object.variable(),
+-                        );
++                let value = Register::persistent(value_fn(self));
+
+-                        self.register_allocator.dealloc(key);
+-                        self.register_allocator.dealloc(receiver);
+-                        self.register_allocator.dealloc(object);
+-                    }
+-                },
+-            },
+-            Access::This => {
+-                // In non-strict code, assignment to `this` is a no-op per spec; we still evaluate
+-                // the RHS for side effects (e.g. `this = foo()` must call foo()).
+-                let _ = expr_fn(self);
++                self.bytecode.emit_set_property_by_value(
++                    value.variable(),
++                    key.variable(),
++                    receiver.variable(),
++                    object.variable(),
++                );
++
++                self.register_allocator.dealloc(key);
++                self.register_allocator.dealloc(receiver);
++                self.register_allocator.dealloc(object);
+             }
+         }
+     }
+@@ -1737,8 +2850,7 @@ impl<'ctx> ByteCompiler<'ctx> {
+                 }
+             },
+             Access::Variable { name } => {
+-                let name = name.to_js_string(self.interner());
+-                let binding = self.lexical_scope.get_identifier_reference(name);
++                let binding = self.resolve_identifier(name);
+                 let index = self.get_binding(&binding);
+                 self.emit_binding_access(BindingAccessOpcode::DeleteName, &index, dst);
+             }
+@@ -1747,6 +2859,7 @@ impl<'ctx> ByteCompiler<'ctx> {
+     }
+
+     /// Compile a [`StatementList`].
++    #[inline(never)]
+     pub fn compile_statement_list(&mut self, list: &StatementList, use_expr: bool, block: bool) {
+         if use_expr || self.jump_control_info_has_use_expr() {
+             let mut use_expr_index = 0;
+@@ -1778,11 +2891,42 @@ impl<'ctx> ByteCompiler<'ctx> {
+         self.compile_expr_impl(expr, dst);
+     }
+
++    // Only the last instruction may write the target. Otherwise an exception
++    // or a read of that local on the RHS could observe a partial assignment.
++    fn writes_result_last(expr: &Expression) -> bool {
++        match expr {
++            Expression::Identifier(_)
++            | Expression::This(_)
++            | Expression::Literal(_)
++            | Expression::Call(_)
++            | Expression::New(_)
++            | Expression::PropertyAccess(PropertyAccess::Simple(_)) => true,
++            Expression::Binary(op) => {
++                matches!(op.op(), BinaryOp::Arithmetic(_) | BinaryOp::Bitwise(_))
++            }
++            _ => false,
++        }
++    }
++
+     /// Compile an expression purely for its side effects, discarding the result.
+     ///
+     /// This avoids allocating a register and emitting a store for the result
+     /// when it's not needed (e.g., expression statements, for-loop updates).
+     pub(crate) fn compile_expr_for_side_effects(&mut self, expr: &Expression) {
++        if let Expression::Assign(assign) = expr
++            && assign.op() == AssignOp::Assign
++            && let AssignTarget::Identifier(ident) = assign.lhs()
++            && !self.in_with
++            && Self::writes_result_last(assign.rhs())
++            && let Ok(binding) = self.resolve_mutable_identifier(*ident)
++            && binding.local()
++            && let BindingKind::Local(Some(index)) = self.get_binding(&binding)
++        {
++            let mut compiler = self.position_guard_at(Self::assign_start(assign));
++            compiler.compile_expr(assign.rhs(), &Register::persistent(index));
++            return;
++        }
++
+         match expr {
+             Expression::Call(call) => {
+                 self.call(Callable::Call(call), CallResultDest::Discard);
+@@ -1795,6 +2939,9 @@ impl<'ctx> ByteCompiler<'ctx> {
+                 self.compile_update(update, &tmp, true);
+                 self.register_allocator.dealloc(tmp);
+             }
++            Expression::Assign(assign) => {
++                self.compile_assign_for_side_effects(assign);
++            }
+             Expression::Parenthesized(parenthesized) => {
+                 self.compile_expr_for_side_effects(parenthesized.expression());
+             }
+@@ -1843,28 +2990,290 @@ impl<'ctx> ByteCompiler<'ctx> {
+         expr: &Expression,
+         inner_fn: impl FnOnce(&mut Self, RegisterOperand),
+     ) {
+-        if let Expression::Identifier(name) = expr {
+-            let name = self.resolve_identifier_expect(*name);
+-            let binding = self.lexical_scope.get_identifier_reference(name);
+-            let index = self.get_binding(&binding);
+-            if let BindingKind::Local(Some(local_reg)) = &index {
+-                inner_fn(self, RegisterOperand::from(*local_reg));
++        self.compile_read_register(expr, true, |compiler, reg| {
++            inner_fn(compiler, reg.variable());
++        });
++    }
++
++    fn compile_index_operand(
++        &mut self,
++        expr: &Expression,
++        emit: impl FnOnce(&mut Self, RegisterOperand),
++    ) {
++        // A read consumes its key immediately. A prefix update can supply the
++        // new local directly; a postfix update must preserve the old number.
++        if let Expression::Update(update) = expr
++            && matches!(update.op(), UpdateOp::IncrementPre | UpdateOp::DecrementPre)
++            && let UpdateTarget::Identifier(ident) = update.target()
++        {
++            if let Ok(binding) = self.resolve_mutable_identifier(*ident)
++                && let BindingKind::Local(Some(index)) = self.get_binding(&binding)
++            {
++                self.compile_update(update, &Register::persistent(index), true);
++                emit(self, index.into());
+                 return;
+             }
++        }
++        self.compile_expr_operand(expr, emit);
++    }
++
++    // Compile the left operand of a binary expression.
++    // A local left operand is only reused when evaluating the right operand
++    // cannot reassign it; otherwise snapshot it into a temporary first.
++    fn compile_binary_lhs(
++        &mut self,
++        lhs: &Expression,
++        rhs: &Expression,
++        emit: impl FnOnce(&mut Self, RegisterOperand),
++    ) {
++        let local = self.lookup_local_operand(lhs);
++        let reuse = local.is_some()
++            && match lhs {
++                Expression::Identifier(ident) => {
++                    !Self::expr_may_write_identifier(rhs, ident.sym(), Self::MAX_SCAN_DEPTH)
++                }
++                _ => false,
++            };
++        let local = if reuse { local } else { None };
++        self.compile_read_register_with_local(lhs, local, |compiler, reg| {
++            emit(compiler, reg.variable());
++        });
++    }
++
++    /// Return the persistent register backing a simple identifier operand, if any.
++    fn lookup_local_operand(&mut self, expr: &Expression) -> Option<Register> {
++        if let Expression::Identifier(name) = expr {
++            let binding = self.resolve_identifier(*name);
++            if binding.local() {
++                return self
++                    .scratch
++                    .local_binding_registers
++                    .get(&binding)
++                    .copied()
++                    .map(Register::persistent);
++            }
+             if !self.in_with
+-                && let Some(&cached_reg) = self.const_binding_cache.get(&binding.locator())
++                && !self.scratch.const_binding_cache.is_empty()
++                && let Some(&cached_reg) = self.scratch.const_binding_cache.get(&binding)
+             {
+-                inner_fn(self, cached_reg.into());
+-                return;
++                return Some(Register::persistent(cached_reg));
+             }
+         }
++        None
++    }
++
++    fn compile_read_register(
++        &mut self,
++        expr: &Expression,
++        reuse: bool,
++        emit: impl FnOnce(&mut Self, &Register),
++    ) {
++        let local = if reuse {
++            self.lookup_local_operand(expr)
++        } else {
++            None
++        };
++        self.compile_read_register_with_local(expr, local, emit);
++    }
++
++    fn compile_read_register_with_local(
++        &mut self,
++        expr: &Expression,
++        local: Option<Register>,
++        emit: impl FnOnce(&mut Self, &Register),
++    ) {
++        if let Some(reg) = local {
++            emit(self, &reg);
++            return;
++        }
+         let reg = self.register_allocator.alloc();
+         self.compile_expr(expr, &reg);
+-        let op = reg.variable();
+-        inner_fn(self, op);
++        emit(self, &reg);
+         self.register_allocator.dealloc(reg);
+     }
+
++    const MAX_SCAN_DEPTH: usize = 32;
++
++    fn property_field_may_write_identifier(
++        field: &PropertyAccessField,
++        target: Sym,
++        depth: usize,
++    ) -> bool {
++        match field {
++            PropertyAccessField::Const(_) => false,
++            PropertyAccessField::Expr(expr) => {
++                Self::expr_may_write_identifier(expr, target, depth)
++            }
++        }
++    }
++
++    fn property_access_may_write_identifier(
++        access: &PropertyAccess,
++        target: Sym,
++        depth: usize,
++    ) -> bool {
++        match access {
++            PropertyAccess::Simple(access) => {
++                Self::expr_may_write_identifier(access.target(), target, depth)
++                    || Self::property_field_may_write_identifier(access.field(), target, depth)
++            }
++            PropertyAccess::Private(access) => {
++                Self::expr_may_write_identifier(access.target(), target, depth)
++            }
++            PropertyAccess::Super(access) => {
++                Self::property_field_may_write_identifier(access.field(), target, depth)
++            }
++        }
++    }
++
++    // Conservatively check whether evaluating `expr` can assign or update `target`.
++    // Uncaptured locals can only be written by bytecode compiled in this function;
++    // calls and getters cannot reach them, but are still treated as unsafe here.
++    // `depth` bounds the scan so long chains cannot recurse without limit.
++    fn expr_may_write_identifier(expr: &Expression, target: Sym, depth: usize) -> bool {
++        if depth == 0 {
++            return true;
++        }
++        let next = depth - 1;
++        match expr {
++            Expression::This(_)
++            | Expression::Literal(_)
++            | Expression::RegExpLiteral(_)
++            | Expression::NewTarget(_)
++            | Expression::ImportMeta(_)
++            | Expression::Identifier(_) => false,
++            Expression::Call(call) => {
++                Self::expr_may_write_identifier(call.function(), target, next)
++                    || call
++                        .args()
++                        .iter()
++                        .any(|arg| Self::expr_may_write_identifier(arg, target, next))
++            }
++            Expression::New(new) => {
++                Self::expr_may_write_identifier(new.call().function(), target, next)
++                    || new
++                        .call()
++                        .args()
++                        .iter()
++                        .any(|arg| Self::expr_may_write_identifier(arg, target, next))
++            }
++            Expression::FunctionExpression(_)
++            | Expression::ArrowFunction(_)
++            | Expression::AsyncFunctionExpression(_)
++            | Expression::AsyncArrowFunction(_)
++            | Expression::GeneratorExpression(_)
++            | Expression::AsyncGeneratorExpression(_) => false,
++            // A class expression can run `extends` and computed keys while it is created.
++            Expression::ClassExpression(_) => true,
++            // Recurse into no chain of assignments: a long `a = a = ...` is O(n) here.
++            Expression::Assign(_) => true,
++            Expression::Parenthesized(parenthesized) => {
++                Self::expr_may_write_identifier(parenthesized.expression(), target, next)
++            }
++            Expression::PropertyAccess(access) => {
++                Self::property_access_may_write_identifier(access, target, next)
++            }
++            Expression::Unary(unary) => {
++                Self::expr_may_write_identifier(unary.target(), target, next)
++            }
++            Expression::Update(update) => match update.target() {
++                UpdateTarget::Identifier(ident) => ident.sym() == target,
++                UpdateTarget::PropertyAccess(access) => {
++                    Self::property_access_may_write_identifier(access, target, next)
++                }
++            },
++            Expression::Binary(binary) => {
++                Self::expr_may_write_identifier(binary.lhs(), target, next)
++                    || Self::expr_may_write_identifier(binary.rhs(), target, next)
++            }
++            Expression::BinaryInPrivate(binary) => {
++                Self::expr_may_write_identifier(binary.rhs(), target, next)
++            }
++            Expression::Conditional(conditional) => {
++                Self::expr_may_write_identifier(conditional.condition(), target, next)
++                    || Self::expr_may_write_identifier(conditional.if_true(), target, next)
++                    || Self::expr_may_write_identifier(conditional.if_false(), target, next)
++            }
++            Expression::Spread(spread) => {
++                Self::expr_may_write_identifier(spread.target(), target, next)
++            }
++            Expression::TemplateLiteral(template) => template.elements().iter().any(|element| {
++                matches!(element, TemplateElement::Expr(expr)
++                    if Self::expr_may_write_identifier(expr, target, next))
++            }),
++            Expression::ArrayLiteral(array) => array
++                .as_ref()
++                .iter()
++                .flatten()
++                .any(|expr| Self::expr_may_write_identifier(expr, target, next)),
++            Expression::ObjectLiteral(object) => {
++                object.properties().iter().any(|property| match property {
++                    PropertyDefinition::IdentifierReference(_) => false,
++                    PropertyDefinition::Property(name, expr) => {
++                        name.computed().is_some_and(|expr| {
++                            Self::expr_may_write_identifier(expr, target, next)
++                        }) || Self::expr_may_write_identifier(expr, target, next)
++                    }
++                    PropertyDefinition::MethodDefinition(method) => method
++                        .name()
++                        .computed()
++                        .is_some_and(|expr| Self::expr_may_write_identifier(expr, target, next)),
++                    PropertyDefinition::SpreadObject(expr)
++                    | PropertyDefinition::CoverInitializedName(_, expr) => {
++                        Self::expr_may_write_identifier(expr, target, next)
++                    }
++                })
++            }
++            Expression::Optional(optional) => {
++                Self::expr_may_write_identifier(optional.target(), target, next)
++                    || optional.chain().iter().any(|operation| match operation.kind() {
++                        OptionalOperationKind::SimplePropertyAccess { field } => {
++                            Self::property_field_may_write_identifier(field, target, next)
++                        }
++                        OptionalOperationKind::PrivatePropertyAccess { .. } => false,
++                        OptionalOperationKind::Call { args } => args
++                            .iter()
++                            .any(|arg| Self::expr_may_write_identifier(arg, target, next)),
++                    })
++            }
++            Expression::Await(await_expr) => {
++                Self::expr_may_write_identifier(await_expr.target(), target, next)
++            }
++            Expression::Yield(yield_expr) => yield_expr
++                .target()
++                .is_some_and(|expr| Self::expr_may_write_identifier(expr, target, next)),
++            _ => true,
++        }
++    }
++
++    // Check whether `expr` writes its destination register only after all
++    // side effects that can throw have completed.
++    fn expr_can_store_directly_in_local(expr: &Expression) -> bool {
++        match expr {
++            Expression::Literal(_)
++            | Expression::RegExpLiteral(_)
++            | Expression::Identifier(_)
++            | Expression::This(_)
++            | Expression::NewTarget(_)
++            | Expression::ImportMeta(_) => true,
++            Expression::Parenthesized(parenthesized) => {
++                Self::expr_can_store_directly_in_local(parenthesized.expression())
++            }
++            Expression::Binary(binary) => match binary.op() {
++                BinaryOp::Arithmetic(_) | BinaryOp::Bitwise(_) | BinaryOp::Relational(_) => true,
++                BinaryOp::Logical(_) => false,
++                BinaryOp::Comma => Self::expr_can_store_directly_in_local(binary.rhs()),
++            },
++            Expression::PropertyAccess(PropertyAccess::Simple(_)) => true,
++            Expression::Conditional(conditional) => {
++                Self::expr_can_store_directly_in_local(conditional.if_true())
++                    && Self::expr_can_store_directly_in_local(conditional.if_false())
++            }
++            Expression::Call(_) | Expression::New(_) | Expression::TemplateLiteral(_) => true,
++            _ => false,
++        }
++    }
++
+     /// Compile a property access expression, prepending `this` to the property value in the stack.
+     ///
+     /// This compiles the access in a way that the state of the stack after executing the property
+@@ -1945,13 +3354,25 @@ impl<'ctx> ByteCompiler<'ctx> {
+     /// would only return the result of the chain without preserving the `this` value. In other words,
+     /// `this` would be set to `undefined` for that call, which is incorrect since `a` should be the
+     /// `this` value of the call.
++    fn take_optional_jumps(&mut self, capacity: usize) -> Vec<Label> {
++        let mut jumps = self.scratch.take_label_vec();
++        if jumps.capacity() < capacity {
++            jumps.reserve(capacity);
++        }
++        jumps
++    }
++
++    fn recycle_optional_jumps(&mut self, jumps: Vec<Label>) {
++        self.scratch.recycle_label_vec(jumps);
++    }
++
+     fn compile_optional_preserve_this(
+         &mut self,
+         optional: &Optional,
+         this: &Register,
+         value: &Register,
+     ) {
+-        let mut jumps = Vec::with_capacity(optional.chain().len());
++        let mut jumps = self.take_optional_jumps(optional.chain().len());
+
+         match optional.target().flatten() {
+             Expression::PropertyAccess(access) => {
+@@ -1983,12 +3404,13 @@ impl<'ctx> ByteCompiler<'ctx> {
+
+         let skip_undef = self.jump();
+
+-        for label in jumps {
++        for &label in &jumps {
+             self.patch_jump(label);
+             self.bytecode.emit_store_undefined(value.variable());
+         }
+
+         self.patch_jump(skip_undef);
++        self.recycle_optional_jumps(jumps);
+     }
+
+     /// Compile a `delete` expression on an optional chain.
+@@ -2000,7 +3422,7 @@ impl<'ctx> ByteCompiler<'ctx> {
+         let value = self.register_allocator.alloc();
+         let this = self.register_allocator.alloc();
+
+-        let mut jumps = Vec::with_capacity(optional.chain().len());
++        let mut jumps = self.take_optional_jumps(optional.chain().len());
+
+         // Compile the target expression (base of the chain).
+         match optional.target().flatten() {
+@@ -2049,12 +3471,13 @@ impl<'ctx> ByteCompiler<'ctx> {
+         let skip_true = self.jump();
+
+         // Short-circuit path: delete on null/undefined base returns true per spec.
+-        for label in jumps {
++        for &label in &jumps {
+             self.patch_jump(label);
+         }
+         self.bytecode.emit_store_true(dst.variable());
+
+         self.patch_jump(skip_true);
++        self.recycle_optional_jumps(jumps);
+
+         self.register_allocator.dealloc(this);
+         self.register_allocator.dealloc(value);
+@@ -2199,10 +3622,16 @@ impl<'ctx> ByteCompiler<'ctx> {
+         for variable in decl.0.as_ref() {
+             match variable.binding() {
+                 Binding::Identifier(ident) => {
+-                    let ident = ident.to_js_string(self.interner());
+                     if let Some(expr) = variable.init() {
+-                        let binding = self.lexical_scope.get_identifier_reference(ident.clone());
++                        let binding = self.resolve_identifier(*ident);
+                         let index = self.insert_binding(binding);
++                        if let BindingKind::Local(Some(reg)) = index
++                            && !self.in_with
++                            && Self::writes_result_last(expr)
++                        {
++                            self.compile_expr(expr, &Register::persistent(reg));
++                            continue;
++                        }
+                         let value = self.register_allocator.alloc();
+                         self.emit_binding_access(BindingAccessOpcode::GetLocator, &index, &value);
+                         self.compile_expr(expr, &value);
+@@ -2214,6 +3643,7 @@ impl<'ctx> ByteCompiler<'ctx> {
+                         self.register_allocator.dealloc(value);
+                     } else {
+                         let value = self.register_allocator.alloc();
++                        let ident = ident.to_js_string(self.interner());
+                         self.emit_binding(BindingOpcode::Var, ident, &value);
+                         self.register_allocator.dealloc(value);
+                     }
+@@ -2235,189 +3665,191 @@ impl<'ctx> ByteCompiler<'ctx> {
+     /// Compile a [`LexicalDeclaration`].
+     fn compile_lexical_decl(&mut self, decl: &LexicalDeclaration) {
+         match decl {
+-            LexicalDeclaration::Let(decls) => {
+-                for variable in decls.as_ref() {
+-                    match variable.binding() {
+-                        Binding::Identifier(ident) => {
+-                            let ident = ident.to_js_string(self.interner());
+-                            let binding = self.lexical_scope.get_identifier_reference(ident);
+-                            if binding.local() {
+-                                // Pre-allocate the persistent register but do NOT
+-                                // insert into local_binding_registers yet, so that
+-                                // TDZ checks still fire during initializer compilation.
+-                                let reg = self.register_allocator.alloc_persistent();
+-                                if let Some(init) = variable.init() {
+-                                    self.compile_expr(init, &reg);
+-                                } else {
+-                                    self.bytecode.emit_store_undefined(reg.variable());
+-                                }
+-                                self.local_binding_registers.insert(binding, reg.index());
+-                            } else {
+-                                let value = self.register_allocator.alloc();
+-                                if let Some(init) = variable.init() {
+-                                    self.compile_expr(init, &value);
+-                                } else {
+-                                    self.bytecode.emit_store_undefined(value.variable());
+-                                }
+-                                let binding_kind = self.insert_binding(binding);
+-                                self.emit_binding_access(
+-                                    BindingAccessOpcode::PutLexicalValue,
+-                                    &binding_kind,
+-                                    &value,
+-                                );
+-                                self.register_allocator.dealloc(value);
+-                            }
+-                        }
+-                        Binding::Pattern(pattern) => {
+-                            let value = self.register_allocator.alloc();
+-                            if let Some(init) = variable.init() {
+-                                self.compile_expr(init, &value);
+-                            } else {
+-                                self.bytecode.emit_store_undefined(value.variable());
+-                            }
+-                            self.compile_declaration_pattern(
+-                                pattern,
+-                                BindingOpcode::InitLexical,
+-                                &value,
+-                            );
+-                            self.register_allocator.dealloc(value);
+-                        }
+-                    }
+-                }
++            LexicalDeclaration::Let(decls) => self.compile_lexical_let(decls.as_ref()),
++            LexicalDeclaration::Const(decls) => self.compile_lexical_const(decls.as_ref()),
++            LexicalDeclaration::Using(decls) => self.compile_lexical_using(decls.as_ref()),
++            LexicalDeclaration::AwaitUsing(decls) => {
++                self.compile_lexical_await_using(decls.as_ref());
+             }
+-            LexicalDeclaration::Const(decls) => {
+-                for variable in decls.as_ref() {
+-                    match variable.binding() {
+-                        Binding::Identifier(ident) => {
+-                            let ident = ident.to_js_string(self.interner());
+-                            let init = variable
+-                                .init()
+-                                .expect("const declaration must have initializer");
+-                            let binding =
+-                                self.lexical_scope.get_identifier_reference(ident.clone());
+-                            if binding.local() {
+-                                let reg = self.register_allocator.alloc_persistent();
+-                                self.compile_expr(init, &reg);
+-                                self.local_binding_registers.insert(binding, reg.index());
+-                            } else {
+-                                let value = self.register_allocator.alloc();
+-                                self.compile_expr(init, &value);
+-                                let binding_kind = self.insert_binding(binding.clone());
+-                                self.emit_binding_access(
+-                                    BindingAccessOpcode::PutLexicalValue,
+-                                    &binding_kind,
+-                                    &value,
+-                                );
+-                                // Cache non-local const bindings in a persistent register
+-                                // so subsequent reads avoid GetName environment lookups.
+-                                let cache_reg = self.register_allocator.alloc_persistent();
+-                                self.bytecode
+-                                    .emit_move(cache_reg.variable(), value.variable());
+-                                self.const_binding_cache
+-                                    .insert(binding.locator(), cache_reg.index());
+-                                self.register_allocator.dealloc(value);
+-                            }
+-                        }
+-                        Binding::Pattern(pattern) => {
+-                            let value = self.register_allocator.alloc();
+-                            if let Some(init) = variable.init() {
+-                                self.compile_expr(init, &value);
+-                            } else {
+-                                self.bytecode.emit_store_undefined(value.variable());
+-                            }
+-                            self.compile_declaration_pattern(
+-                                pattern,
+-                                BindingOpcode::InitLexical,
+-                                &value,
+-                            );
+-                            self.register_allocator.dealloc(value);
++        }
++    }
++
++    #[inline(never)]
++    fn compile_lexical_let(&mut self, decls: &[Variable]) {
++        for variable in decls {
++            match variable.binding() {
++                Binding::Identifier(ident) => {
++                    let binding = self.resolve_identifier(*ident);
++                    if binding.local() {
++                        // Pre-allocate the persistent register but do NOT
++                        // insert into local_binding_registers yet, so that
++                        // TDZ checks still fire during initializer compilation.
++                        let reg = self.register_allocator.alloc_persistent();
++                        if let Some(init) = variable.init() {
++                            self.compile_expr(init, &reg);
++                        } else {
++                            self.bytecode.emit_store_undefined(reg.variable());
+                         }
++                        self.scratch
++                            .local_binding_registers
++                            .insert(binding, reg.index());
++                    } else {
++                        self.compile_lexical_let_nonlocal(binding, variable.init());
+                     }
+                 }
++                Binding::Pattern(pattern) => {
++                    self.compile_lexical_pattern(pattern, variable.init());
++                }
+             }
+-            LexicalDeclaration::Using(decls) => {
+-                // For each using declaration, we need to:
+-                // 1. Evaluate the initializer
+-                // 2. Add the resource to the disposal stack
+-                // 3. Bind the variable
+-                for variable in decls.as_ref() {
+-                    match variable.binding() {
+-                        Binding::Identifier(ident) => {
+-                            let ident = ident.to_js_string(self.interner());
+-                            let value = self.register_allocator.alloc();
++        }
++    }
++
++    #[inline(never)]
++    fn compile_lexical_let_nonlocal(
++        &mut self,
++        binding: IdentifierReference,
++        init: Option<&Expression>,
++    ) {
++        let value = self.register_allocator.alloc();
++        if let Some(init) = init {
++            self.compile_expr(init, &value);
++        } else {
++            self.bytecode.emit_store_undefined(value.variable());
++        }
++        let binding_kind = self.insert_binding(binding);
++        self.emit_binding_access(
++            BindingAccessOpcode::PutLexicalValue,
++            &binding_kind,
++            &value,
++        );
++        self.register_allocator.dealloc(value);
++    }
+
+-                            if let Some(init) = variable.init() {
+-                                self.compile_expr(init, &value);
+-                            } else {
+-                                self.bytecode.emit_store_undefined(value.variable());
+-                            }
++    #[inline(never)]
++    fn compile_lexical_const(&mut self, decls: &[Variable]) {
++        for variable in decls {
++            match variable.binding() {
++                Binding::Identifier(ident) => {
++                    self.compile_lexical_const_identifier(ident, variable.init());
++                }
++                Binding::Pattern(pattern) => {
++                    self.compile_lexical_pattern(pattern, variable.init());
++                }
++            }
++        }
++    }
+
+-                            // TODO(@abhinavs1920): Add resource to disposal stack
+-                            // For now, we just bind the variable like a let declaration
+-                            // Full implementation will add: AddDisposableResource opcode
++    #[inline(never)]
++    fn compile_lexical_const_identifier(&mut self, ident: &Identifier, init: Option<&Expression>) {
++        let init = init.expect("const declaration must have initializer");
++        let binding = self.resolve_identifier(*ident);
++        if binding.local() {
++            self.compile_lexical_const_local(binding, init);
++        } else {
++            self.compile_lexical_const_nonlocal(binding, init);
++        }
++    }
+
+-                            self.emit_binding(BindingOpcode::InitLexical, ident, &value);
+-                            self.register_allocator.dealloc(value);
+-                        }
+-                        Binding::Pattern(pattern) => {
+-                            let value = self.register_allocator.alloc();
++    #[inline(never)]
++    fn compile_lexical_const_local(
++        &mut self,
++        binding: IdentifierReference,
++        init: &Expression,
++    ) {
++        let reg = self.register_allocator.alloc_persistent();
++        self.compile_expr(init, &reg);
++        self.scratch
++            .local_binding_registers
++            .insert(binding, reg.index());
++    }
+
+-                            if let Some(init) = variable.init() {
+-                                self.compile_expr(init, &value);
+-                            } else {
+-                                self.bytecode.emit_store_undefined(value.variable());
+-                            }
++    #[inline(never)]
++    fn compile_lexical_const_nonlocal(
++        &mut self,
++        binding: IdentifierReference,
++        init: &Expression,
++    ) {
++        let value = self.register_allocator.alloc();
++        self.compile_expr(init, &value);
++        let binding_kind = self.insert_binding(binding.clone());
++        self.emit_binding_access(
++            BindingAccessOpcode::PutLexicalValue,
++            &binding_kind,
++            &value,
++        );
++        // Cache non-local const bindings in a persistent register
++        // so subsequent reads avoid GetName environment lookups.
++        let cache_reg = self.register_allocator.alloc_persistent();
++        self.bytecode
++            .emit_move(cache_reg.variable(), value.variable());
++        self.scratch
++            .const_binding_cache
++            .insert(binding, cache_reg.index());
++        self.register_allocator.dealloc(value);
++    }
+
+-                            // TODO: Same as above
++    #[cold]
++    #[inline(never)]
++    fn compile_lexical_pattern(&mut self, pattern: &Pattern, init: Option<&Expression>) {
++        let value = self.register_allocator.alloc();
++        if let Some(init) = init {
++            self.compile_expr(init, &value);
++        } else {
++            self.bytecode.emit_store_undefined(value.variable());
++        }
++        self.compile_declaration_pattern(pattern, BindingOpcode::InitLexical, &value);
++        self.register_allocator.dealloc(value);
++    }
+
+-                            self.compile_declaration_pattern(
+-                                pattern,
+-                                BindingOpcode::InitLexical,
+-                                &value,
+-                            );
+-                            self.register_allocator.dealloc(value);
+-                        }
++    #[cold]
++    #[inline(never)]
++    fn compile_lexical_using(&mut self, decls: &[Variable]) {
++        // For each using declaration, we need to:
++        // 1. Evaluate the initializer
++        // 2. Add the resource to the disposal stack
++        // 3. Bind the variable
++        for variable in decls {
++            match variable.binding() {
++                Binding::Identifier(ident) => {
++                    let ident = ident.to_js_string(self.interner());
++                    let value = self.register_allocator.alloc();
++                    if let Some(init) = variable.init() {
++                        self.compile_expr(init, &value);
++                    } else {
++                        self.bytecode.emit_store_undefined(value.variable());
+                     }
++                    // TODO(@abhinavs1920): Add resource to disposal stack
++                    // For now, bind the variable like a let declaration.
++                    self.emit_binding(BindingOpcode::InitLexical, ident, &value);
++                    self.register_allocator.dealloc(value);
++                }
++                Binding::Pattern(pattern) => {
++                    self.compile_lexical_pattern(pattern, variable.init());
+                 }
+             }
+-            LexicalDeclaration::AwaitUsing(decls) => {
+-                for variable in decls.as_ref() {
+-                    match variable.binding() {
+-                        Binding::Identifier(ident) => {
+-                            let ident = ident.to_js_string(self.interner());
+-                            let value = self.register_allocator.alloc();
+-
+-                            if let Some(init) = variable.init() {
+-                                self.compile_expr(init, &value);
+-                            } else {
+-                                self.bytecode.emit_store_undefined(value.variable());
+-                            }
+-
+-                            // TODO: Add resource to async disposal stack
+-                            // For now, we just bind the variable like a let declaration
+-                            // Full implementation will add: AddAsyncDisposableResource opcode
+-
+-                            self.emit_binding(BindingOpcode::InitLexical, ident, &value);
+-                            self.register_allocator.dealloc(value);
+-                        }
+-                        Binding::Pattern(pattern) => {
+-                            let value = self.register_allocator.alloc();
++        }
++    }
+
+-                            if let Some(init) = variable.init() {
+-                                self.compile_expr(init, &value);
+-                            } else {
+-                                self.bytecode.emit_store_undefined(value.variable());
+-                            }
+-
+-                            // TODO: SAME
+-                            self.compile_declaration_pattern(
+-                                pattern,
+-                                BindingOpcode::InitLexical,
+-                                &value,
+-                            );
+-                            self.register_allocator.dealloc(value);
+-                        }
++    #[cold]
++    #[inline(never)]
++    fn compile_lexical_await_using(&mut self, decls: &[Variable]) {
++        for variable in decls {
++            match variable.binding() {
++                Binding::Identifier(ident) => {
++                    let ident = ident.to_js_string(self.interner());
++                    let value = self.register_allocator.alloc();
++                    if let Some(init) = variable.init() {
++                        self.compile_expr(init, &value);
++                    } else {
++                        self.bytecode.emit_store_undefined(value.variable());
+                     }
++                    // TODO: Add resource to async disposal stack
++                    // For now, bind the variable like a let declaration.
++                    self.emit_binding(BindingOpcode::InitLexical, ident, &value);
++                    self.register_allocator.dealloc(value);
++                }
++                Binding::Pattern(pattern) => {
++                    self.compile_lexical_pattern(pattern, variable.init());
+                 }
+             }
+         }
+@@ -2439,15 +3871,15 @@ impl<'ctx> ByteCompiler<'ctx> {
+         match decl {
+             #[cfg(feature = "annex-b")]
+             Declaration::FunctionDeclaration(function) if block => {
+-                let name = function.name();
+-                if self.annex_b_function_names.contains(&name.sym()) {
+-                    let name = name.to_js_string(self.interner());
+-                    let binding = self.lexical_scope.get_identifier_reference(name.clone());
++                let ident = function.name();
++                if self.annex_b_function_names.contains(&ident.sym()) {
++                    let name = ident.to_js_string(self.interner());
++                    let binding = self.resolve_identifier_named(ident, &name);
+                     let index = self.get_binding(&binding);
+
+                     let value = self.register_allocator.alloc();
+                     self.emit_binding_access(BindingAccessOpcode::GetName, &index, &value);
+-                    match self.variable_scope.set_mutable_binding_var(name.clone()) {
++                    match self.variable_scope.set_mutable_binding_var(name.clone_ref()) {
+                         Ok(binding) => {
+                             let index = self.get_binding(&binding);
+                             self.emit_binding_access(BindingAccessOpcode::SetName, &index, &value);
+@@ -2565,25 +3997,14 @@ impl<'ctx> ByteCompiler<'ctx> {
+             let name = name.sym().to_js_string(self.interner());
+             match kind {
+                 MethodKind::Ordinary => Some(name),
+-                MethodKind::Get => Some(js_string!(js_str!("get "), &name)),
+-                MethodKind::Set => Some(js_string!(js_str!("set "), &name)),
++                MethodKind::Get | MethodKind::Set => Self::prefixed_method_name(kind, name),
+             }
+         } else {
+             Some(js_string!())
+         };
+
+-        let spanned_source_text = SpannedSourceText::new(self.source_text(), linear_span);
+-
+-        let code = FunctionCompiler::new(spanned_source_text)
+-            .name(name)
+-            .generator(generator)
+-            .r#async(r#async)
+-            .strict(self.strict())
+-            .arrow(arrow)
+-            .method(true)
+-            .in_with(self.in_with)
+-            .name_scope(name_scope.cloned())
+-            .source_path(self.source_path.clone())
++        let code = self
++            .build_object_method_compiler(name, generator, r#async, arrow, name_scope, linear_span)
+             .compile(
+                 parameters,
+                 body,
+@@ -2600,6 +4021,29 @@ impl<'ctx> ByteCompiler<'ctx> {
+         dst
+     }
+
++    /// Kitesurf: build the `FunctionCompiler` for an object method, out of `object_method`'s frame.
++    #[inline(never)]
++    fn build_object_method_compiler(
++        &self,
++        name: Option<JsString>,
++        generator: bool,
++        r#async: bool,
++        arrow: bool,
++        name_scope: Option<&Scope>,
++        linear_span: Option<LinearSpan>,
++    ) -> FunctionCompiler {
++        FunctionCompiler::new(SpannedSourceText::new(self.source_text(), linear_span))
++            .name(name)
++            .generator(generator)
++            .r#async(r#async)
++            .strict(self.strict())
++            .arrow(arrow)
++            .method(true)
++            .in_with(self.in_with)
++            .name_scope(name_scope.cloned())
++            .source_path(self.source_path.clone())
++    }
++
+     /// Compile a class method AST Node into bytecode.
+     fn method(&mut self, function: FunctionSpec<'_>) -> Register {
+         let (generator, r#async, arrow) = (
+@@ -2650,66 +4094,61 @@ impl<'ctx> ByteCompiler<'ctx> {
+         dst
+     }
+
+-    fn call(&mut self, callable: Callable<'_>, dst: CallResultDest<'_>) {
+-        #[derive(PartialEq)]
+-        enum CallKind {
+-            CallEval,
+-            Call,
+-            New,
++    /// Kitesurf: prefix a getter or setter name, out of `ByteCompiler::object_method`.
++    #[cold]
++    #[inline(never)]
++    fn prefixed_method_name(kind: MethodKind, name: JsString) -> Option<JsString> {
++        match kind {
++            MethodKind::Get => Some(js_string!(js_str!("get "), &name)),
++            MethodKind::Set => Some(js_string!(js_str!("set "), &name)),
++            MethodKind::Ordinary => unreachable!("ordinary method names need no prefix"),
+         }
++    }
+
++    fn call(&mut self, callable: Callable<'_>, dst: CallResultDest<'_>) {
+         let (call, mut kind) = match callable {
+             Callable::Call(call) => (call, CallKind::Call),
+             Callable::New(new) => (new.call(), CallKind::New),
+         };
+
++        self.call_compile_callee(call, &mut kind);
++
++        let mut compiler = self.position_guard(call);
++
++        let contains_spread = call
++            .args()
++            .iter()
++            .any(|arg| matches!(arg, Expression::Spread(_)));
++
++        if contains_spread {
++            compiler.call_compile_spread_args(call);
++        } else {
++            compiler.call_compile_args(call);
++        }
++
++        compiler.call_emit_invoke(kind, call, contains_spread);
++        match dst {
++            CallResultDest::Register(dst) => compiler.pop_into_register(dst),
++            CallResultDest::Discard => compiler.bytecode.emit_pop(),
++            CallResultDest::Stack => {} // leave result on stack
++        }
++    }
++
++    #[inline(never)]
++    fn call_compile_callee(&mut self, call: &Call, kind: &mut CallKind) {
+         match call.function().flatten() {
+-            Expression::PropertyAccess(access) if kind == CallKind::Call => {
+-                let this = self.register_allocator.alloc();
+-                let dst = self.register_allocator.alloc();
+-                self.compile_access_preserve_this(access, &this, &dst);
+-                self.push_from_register(&this);
+-                self.push_from_register(&dst);
+-                self.register_allocator.dealloc(this);
+-                self.register_allocator.dealloc(dst);
+-            }
+-            Expression::Optional(opt) if kind == CallKind::Call => {
+-                let this = self.register_allocator.alloc();
+-                let dst = self.register_allocator.alloc();
+-                self.compile_optional_preserve_this(opt, &this, &dst);
+-                self.push_from_register(&this);
+-                self.push_from_register(&dst);
+-                self.register_allocator.dealloc(this);
+-                self.register_allocator.dealloc(dst);
+-            }
+-            expr if kind == CallKind::Call => {
++            Expression::PropertyAccess(access) if *kind == CallKind::Call => {
++                self.call_callee_property(access);
++            }
++            Expression::Optional(opt) if *kind == CallKind::Call => {
++                self.call_callee_optional(opt);
++            }
++            expr if *kind == CallKind::Call => {
+                 if let Expression::Identifier(ident) = expr {
+-                    if ident.sym() == Sym::EVAL {
+-                        kind = CallKind::CallEval;
+-                    }
+-
+-                    if self.in_with {
+-                        let name = self.resolve_identifier_expect(*ident);
+-                        let binding = self.lexical_scope.get_identifier_reference(name);
+-                        let index = self.get_binding(&binding);
+-                        let index = match index {
+-                            BindingKind::Global(index) | BindingKind::Stack(index) => index,
+-                            BindingKind::Local(_) => {
+-                                unreachable!("with binding cannot be local")
+-                            }
+-                        };
+-                        let value = self.register_allocator.alloc();
+-                        self.bytecode
+-                            .emit_this_for_object_environment_name(value.variable(), index.into());
+-                        self.push_from_register(&value);
+-                        self.register_allocator.dealloc(value);
+-                    } else {
+-                        self.push_from_register(&CallFrame::undefined_register());
+-                    }
++                    self.call_callee_identifier(ident, kind);
+                 } else {
+                     self.push_from_register(&CallFrame::undefined_register());
+                 }
+-
+                 self.compile_expr_to_stack(expr);
+             }
+             expr => {
+@@ -2720,71 +4159,125 @@ impl<'ctx> ByteCompiler<'ctx> {
+                 self.register_allocator.dealloc(value);
+             }
+         }
++    }
+
+-        let mut compiler = self.position_guard(call);
++    #[inline(never)]
++    fn call_callee_property(&mut self, access: &PropertyAccess) {
++        if let PropertyAccess::Simple(simple) = access
++            && let PropertyAccessField::Const(ident) = simple.field()
++            && let Some(receiver) = self.lookup_local_operand(simple.target())
++        {
++            let dst = self.register_allocator.alloc();
++            self.emit_get_property_by_name(&dst, None, &receiver, ident.sym());
++            self.push_from_register(&receiver);
++            self.push_from_register(&dst);
++            self.register_allocator.dealloc(dst);
++            return;
++        }
++        let this = self.register_allocator.alloc();
++        let dst = self.register_allocator.alloc();
++        self.compile_access_preserve_this(access, &this, &dst);
++        self.push_from_register(&this);
++        self.push_from_register(&dst);
++        self.register_allocator.dealloc(this);
++        self.register_allocator.dealloc(dst);
++    }
+
+-        let contains_spread = call
+-            .args()
+-            .iter()
+-            .any(|arg| matches!(arg, Expression::Spread(_)));
++    #[inline(never)]
++    fn call_callee_optional(&mut self, opt: &Optional) {
++        let this = self.register_allocator.alloc();
++        let dst = self.register_allocator.alloc();
++        self.compile_optional_preserve_this(opt, &this, &dst);
++        self.push_from_register(&this);
++        self.push_from_register(&dst);
++        self.register_allocator.dealloc(this);
++        self.register_allocator.dealloc(dst);
++    }
+
+-        if contains_spread {
+-            let array = compiler.register_allocator.alloc();
+-            let array_op = array.variable();
+-
+-            compiler.bytecode.emit_store_new_array(array_op);
+-
+-            for arg in call.args() {
+-                if let Expression::Spread(spread) = arg {
+-                    let value = compiler.register_allocator.alloc();
+-                    compiler.compile_expr(spread.target(), &value);
+-                    compiler.bytecode.emit_get_iterator(value.variable());
+-                    compiler.bytecode.emit_push_iterator_to_array(array_op);
+-                    compiler.register_allocator.dealloc(value);
+-                } else {
+-                    compiler.compile_expr_operand(arg, |this, op| {
+-                        this.bytecode.emit_push_value_to_array(op, array_op);
+-                    });
++    #[inline(never)]
++    fn call_callee_identifier(&mut self, ident: &Identifier, kind: &mut CallKind) {
++        if ident.sym() == Sym::EVAL {
++            *kind = CallKind::CallEval;
++        }
++
++        if self.in_with {
++            let binding = self.resolve_identifier(*ident);
++            let index = self.get_binding(&binding);
++            let index = match index {
++                BindingKind::Global(index) | BindingKind::Stack(index) => index,
++                BindingKind::Local(_) => {
++                    unreachable!("with binding cannot be local")
+                 }
++            };
++            let value = self.register_allocator.alloc();
++            self.bytecode
++                .emit_this_for_object_environment_name(value.variable(), index.into());
++            self.push_from_register(&value);
++            self.register_allocator.dealloc(value);
++        } else {
++            self.push_from_register(&CallFrame::undefined_register());
++        }
++    }
++
++    #[inline(never)]
++    fn call_compile_args(&mut self, call: &Call) {
++        for arg in call.args() {
++            self.compile_expr_to_stack(arg);
++        }
++    }
++
++    #[inline(never)]
++    fn call_compile_spread_args(&mut self, call: &Call) {
++        let array = self.register_allocator.alloc();
++        let array_op = array.variable();
++
++        self.bytecode.emit_store_new_array(array_op);
++
++        for arg in call.args() {
++            if let Expression::Spread(spread) = arg {
++                let value = self.register_allocator.alloc();
++                self.compile_expr(spread.target(), &value);
++                self.bytecode.emit_get_iterator(value.variable());
++                self.bytecode.emit_push_iterator_to_array(array_op);
++                self.register_allocator.dealloc(value);
++            } else {
++                self.compile_expr_operand(arg, |this, op| {
++                    this.bytecode.emit_push_value_to_array(op, array_op);
++                });
+             }
++        }
+
+-            compiler.push_from_register(&array);
+-            compiler.register_allocator.dealloc(array);
++        self.push_from_register(&array);
++        self.register_allocator.dealloc(array);
++    }
++
++    #[inline(never)]
++    fn call_emit_eval(&mut self, call: &Call, contains_spread: bool) {
++        let scope_index = self.constants.len() as u32;
++        let lexical_scope = self.lexical_scope.clone();
++        self.constants.push(Constant::Scope(lexical_scope));
++        if contains_spread {
++            self.bytecode.emit_call_eval_spread(scope_index.into());
+         } else {
+-            for arg in call.args() {
+-                compiler.compile_expr_to_stack(arg);
+-            }
++            self.bytecode
++                .emit_call_eval((call.args().len() as u32).into(), scope_index.into());
+         }
++    }
+
++    #[inline(never)]
++    fn call_emit_invoke(&mut self, kind: CallKind, call: &Call, contains_spread: bool) {
+         match kind {
+-            CallKind::CallEval => {
+-                let scope_index = compiler.constants.len() as u32;
+-                let lexical_scope = compiler.lexical_scope.clone();
+-                compiler.constants.push(Constant::Scope(lexical_scope));
+-                if contains_spread {
+-                    compiler.bytecode.emit_call_eval_spread(scope_index.into());
+-                } else {
+-                    compiler
+-                        .bytecode
+-                        .emit_call_eval((call.args().len() as u32).into(), scope_index.into());
+-                }
+-            }
+-            CallKind::Call if contains_spread => compiler.bytecode.emit_call_spread(),
++            CallKind::CallEval => self.call_emit_eval(call, contains_spread),
++            CallKind::Call if contains_spread => self.bytecode.emit_call_spread(),
+             CallKind::Call => {
+-                compiler
+-                    .bytecode
++                self.bytecode
+                     .emit_call((call.args().len() as u32).into());
+             }
+-            CallKind::New if contains_spread => compiler.bytecode.emit_new_spread(),
+-            CallKind::New => compiler
++            CallKind::New if contains_spread => self.bytecode.emit_new_spread(),
++            CallKind::New => self
+                 .bytecode
+                 .emit_new((call.args().len() as u32).into()),
+         }
+-        match dst {
+-            CallResultDest::Register(dst) => compiler.pop_into_register(dst),
+-            CallResultDest::Discard => compiler.bytecode.emit_pop(),
+-            CallResultDest::Stack => {} // leave result on stack
+-        }
+     }
+
+     /// Finish compiling code with the [`ByteCompiler`] and return the generated [`CodeBlock`].
+@@ -2792,60 +4285,265 @@ impl<'ctx> ByteCompiler<'ctx> {
+     #[must_use]
+     #[allow(clippy::missing_const_for_fn)]
+     pub fn finish(mut self) -> CodeBlock {
++        self.finish_in_place()
++    }
++
++    /// Finish compiling a boxed [`ByteCompiler`] without moving it out of its allocation.
++    #[inline(never)]
++    #[must_use]
++    #[allow(clippy::missing_const_for_fn)]
++    pub(crate) fn finish_boxed(mut self: Box<Self>) -> Gc<CodeBlock> {
++        self.finish_patch_async_handler();
++        self.finish_emit_return();
++
++        let final_bytecode_len = self.finish_final_bytecode_len();
++        let register_count = self.finish_register_count();
++
++        Self::finish_build_gc_code_block(self, register_count, final_bytecode_len)
++    }
++
++    #[inline(never)]
++    fn finish_build_gc_code_block(
++        mut self: Box<Self>,
++        register_count: u32,
++        final_bytecode_len: Address,
++    ) -> Gc<CodeBlock> {
++        let source_map = self.finish_build_source_map(final_bytecode_len);
++        Self::finish_drop_scope_lookups(&self.constants);
++        let code = self.finish_build_gc_block(register_count, source_map);
++        drop(self);
++        code
++    }
++
++    #[inline(never)]
++    fn finish_build_gc_block(&mut self, register_count: u32, source_map: SourceMap) -> Gc<CodeBlock> {
++        let bytecode = self.finish_take_bytecode();
++        let function_name = std::mem::take(&mut self.function_name);
++        let source_info = Self::finish_source_info(source_map, function_name.clone_ref());
++        let body = self.finish_build_body(register_count, source_info);
++        // Recycle the table set now that the body holds its own buffers; the compiler
++        // is dropped right after this.
++        self.scratch.recycle();
++        self.finish_assemble_gc_code_block(function_name, bytecode, body)
++    }
++
++    #[inline(never)]
++    #[allow(clippy::missing_const_for_fn)]
++    fn finish_in_place(&mut self) -> CodeBlock {
+         // Push return at the end of the function compilation.
++        self.finish_patch_async_handler();
++        self.finish_emit_return();
++
++        let final_bytecode_len = self.finish_final_bytecode_len();
++
++        let register_count = self.finish_register_count();
++
++        let source_map = self.finish_build_source_map(final_bytecode_len);
++
++        // Kitesurf: names resolved to indices by now, and a later direct eval rebuilds the map
++        // it needs. The realm's scope stays mapped, since every script compiles against it.
++        Self::finish_drop_scope_lookups(&self.constants);
++
++        *self.finish_build_code_block(register_count, source_map)
++    }
++
++    #[inline(never)]
++    fn finish_patch_async_handler(&mut self) {
+         if let Some(async_handler) = self.async_handler {
+             self.patch_handler(async_handler);
+         }
+-        self.r#return(false);
++    }
+
+-        let final_bytecode_len = self.next_opcode_location();
++    #[inline(never)]
++    fn finish_emit_return(&mut self) {
++        self.r#return(false);
++    }
+
+-        let mapped_arguments_binding_indices = if self.emitted_mapped_arguments_object_opcode {
+-            MappedArguments::binding_indices(&self.params, &self.parameter_scope, self.interner)
+-        } else {
+-            ThinVec::default()
+-        };
++    #[inline(never)]
++    fn finish_final_bytecode_len(&mut self) -> Address {
++        self.next_opcode_location()
++    }
+
+-        let register_count = self.register_allocator.finish();
++    #[inline(never)]
++    fn finish_register_count(&mut self) -> u32 {
++        std::mem::take(&mut self.register_allocator).finish()
++    }
+
+-        let source_map_entries = self.source_map_builder.build(final_bytecode_len.as_u32());
++    #[inline(never)]
++    fn finish_build_source_map(&mut self, final_bytecode_len: Address) -> SourceMap {
++        let path = std::mem::take(&mut self.source_path);
++        self.scratch.build_source_map(final_bytecode_len.as_u32(), path)
++    }
+
+-        // Kitesurf: names resolved to indices by now, and a later direct eval rebuilds the map
+-        // it needs. The realm's scope stays mapped, since every script compiles against it.
+-        for constant in &self.constants {
++    #[inline(never)]
++    fn finish_drop_scope_lookups(constants: &[Constant]) {
++        for constant in constants {
+             if let Constant::Scope(scope) = constant {
+                 if !scope.is_global() {
+                     scope.ks_drop_lookup();
+                 }
+             }
+         }
++    }
++
++    #[inline(never)]
++    fn finish_take_bytecode(&mut self) -> Bytecode {
++        let (bytecode, buffer) = self.bytecode.finish_and_take_buffer();
++        if self.scratch.pooled_buffers {
++            self.scratch.recycle_bytecode(buffer);
++        } else {
++            BytecodeEmitter::recycle_bytes(buffer);
++        }
++        bytecode
++    }
++
++    #[inline(never)]
++    fn finish_take_global_tables(
++        &mut self,
++    ) -> (Box<[u32]>, Box<[GlobalFunctionBinding]>, Box<[u32]>) {
++        match self.global_tables.take() {
++            Some(mut tables) => (
++                std::mem::take(&mut tables.lexs).into_boxed_slice(),
++                std::mem::take(&mut tables.fns).into_boxed_slice(),
++                std::mem::take(&mut tables.vars).into_boxed_slice(),
++            ),
++            None => (Box::default(), Box::default(), Box::default()),
++        }
++    }
++
++    #[inline(never)]
++    fn finish_take_constants(&mut self) -> ThinVec<Constant> {
++        if !self.scratch.pooled_buffers {
++            return std::mem::take(&mut self.constants);
++        }
++        let mut old = std::mem::take(&mut self.constants);
++        if old.is_empty() {
++            self.scratch.recycle_constants(old);
++            return ThinVec::new();
++        }
++        let constants: ThinVec<Constant> = old.drain(..).collect();
++        self.scratch.recycle_constants(old);
++        constants
++    }
++
++    #[inline(never)]
++    fn finish_take_bindings(&mut self) -> Box<[BindingLocator]> {
++        if !self.scratch.pooled_buffers {
++            return std::mem::take(&mut self.bindings).into_boxed_slice();
++        }
++        let mut old = std::mem::take(&mut self.bindings);
++        if old.is_empty() {
++            self.scratch.recycle_bindings(old);
++            return Box::default();
++        }
++        let bindings: Box<[BindingLocator]> = old.drain(..).collect();
++        self.scratch.recycle_bindings(old);
++        bindings
++    }
++
++    #[inline(never)]
++    fn finish_take_ic(&mut self) -> Box<[JsString]> {
++        if !self.scratch.pooled_buffers {
++            return std::mem::take(&mut self.ic).into_boxed_slice();
++        }
++        let mut old = std::mem::take(&mut self.ic);
++        if old.is_empty() {
++            self.scratch.recycle_ic(old);
++            return Box::default();
++        }
++        let names: Box<[JsString]> = old.drain(..).collect();
++        self.scratch.recycle_ic(old);
++        names
++    }
++
++    #[cfg(feature = "annex-b")]
++    #[inline(never)]
++    fn finish_recycle_annex_b(&mut self) {
++        let annex = std::mem::take(&mut self.annex_b_function_names);
++        self.scratch.recycle_annex_b(annex);
++    }
++
++    #[inline(never)]
++    fn finish_source_info(source_map: SourceMap, function_name: JsString) -> SourceInfo {
++        SourceInfo::new(source_map, function_name)
++    }
+
+-        let body = CodeBody {
+-            parameter_length: self.params.as_ref().len() as u32,
++    #[inline(never)]
++    fn finish_build_body(&mut self, register_count: u32, source_info: SourceInfo) -> CodeBody {
++        let (global_lexs, global_fns, global_vars) = self.finish_take_global_tables();
++        let constants = self.finish_take_constants();
++        let bindings = self.finish_take_bindings();
++        let ic_names = self.finish_take_ic();
++        #[cfg(feature = "annex-b")]
++        self.finish_recycle_annex_b();
++        CodeBody {
++            parameter_length: self.parameter_length,
+             register_count,
+-            mapped_arguments_binding_indices,
+-            constants: self.constants,
+-            bindings: self.bindings.into_boxed_slice(),
+-            handlers: self.handlers,
+-            ic_names: self.ic.into_boxed_slice(),
+-            ic: std::cell::OnceCell::new(),
+-            source_info: SourceInfo::new(
+-                SourceMap::new(source_map_entries, self.source_path),
+-                self.function_name.clone(),
++            mapped_arguments_binding_indices: std::mem::take(
++                &mut self.mapped_arguments_binding_indices,
+             ),
+-            global_lexs: self.global_lexs.into_boxed_slice(),
+-            global_fns: self.global_fns.into_boxed_slice(),
+-            global_vars: self.global_vars.into_boxed_slice(),
+-        };
+-        CodeBlock::from_parts(
++            constants,
++            bindings,
++            handlers: std::mem::take(&mut self.handlers),
++            ic_names,
++            ic: std::cell::OnceCell::new(),
++            source_info,
++            global_lexs,
++            global_fns,
++            global_vars,
++        }
++    }
++
++    #[inline(never)]
++    fn finish_assemble_code_block(
++        &mut self,
++        function_name: JsString,
++        bytecode: Bytecode,
++        body: CodeBody,
++    ) -> Box<CodeBlock> {
++        Box::new(CodeBlock::from_parts(
+             self.code_block_flags,
+             self.length,
+-            self.this_mode,
+-            self.function_name,
+-            self.spanned_source_text,
+-            self.bytecode.into_bytecode(),
++            self.this_mode.clone(),
++            function_name,
++            std::mem::take(&mut self.spanned_source_text),
++            bytecode,
+             body,
+-        )
++        ))
++    }
++
++    #[inline(never)]
++    fn finish_assemble_gc_code_block(
++        &mut self,
++        function_name: JsString,
++        bytecode: Bytecode,
++        body: CodeBody,
++    ) -> Gc<CodeBlock> {
++        Gc::new(CodeBlock::from_parts(
++            self.code_block_flags,
++            self.length,
++            self.this_mode.clone(),
++            function_name,
++            std::mem::take(&mut self.spanned_source_text),
++            bytecode,
++            body,
++        ))
++    }
++
++    #[inline(never)]
++    fn finish_build_code_block(
++        &mut self,
++        register_count: u32,
++        source_map: SourceMap,
++    ) -> Box<CodeBlock> {
++        let bytecode = self.finish_take_bytecode();
++        let function_name = std::mem::take(&mut self.function_name);
++        let source_info = Self::finish_source_info(source_map, function_name.clone_ref());
++        let body = self.finish_build_body(register_count, source_info);
++        // Recycle the table set now that the body holds its own buffers; the compiler
++        // is dropped right after this.
++        self.scratch.recycle();
++        self.finish_assemble_code_block(function_name, bytecode, body)
+     }
+
+     fn compile_declaration_pattern(
+@@ -2857,3 +4555,417 @@ impl<'ctx> ByteCompiler<'ctx> {
+         self.compile_declaration_pattern_impl(pattern, def, object);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use crate::{Context, Script, Source, TestAction, run_test_actions};
++    use crate::ast::{
++        operations::{ContainsFlags, ContainsSymbol, contains, contains_flags},
++        scope::Scope,
++        visitor::VisitWith,
++    };
++    use crate::interner::{Interner, Sym};
++    use crate::parser::Parser;
++    use crate::vm::{CodeBlock, Constant, InstructionIterator, Opcode};
++    use boa_gc::Gc;
++
++    use super::{CompilerScratch, SYM_STRINGS, SymStringsGuard, ToJsString, sym_to_js_string};
++
++    #[test]
++    fn rest_parameters_use_the_formal_parameter_count() {
++        run_test_actions([
++            TestAction::run("function f(a, b, ...rest) { return rest.length; }"),
++            TestAction::assert_eq("f(1, 2, 3, 4, 5)", 3),
++        ]);
++    }
++
++    #[test]
++    fn mapped_arguments_update_the_parameter_bindings() {
++        run_test_actions([
++            TestAction::run(
++                "function f(a, b) { arguments[0] = 5; arguments[1] = 6; return a + b; }",
++            ),
++            TestAction::assert_eq("f(1, 2)", 11),
++            // Duplicate parameter names map the last property to the single binding.
++            TestAction::run("function g(a, a) { arguments[1] = 9; return a; }"),
++            TestAction::assert_eq("g(1, 2)", 9),
++        ]);
++    }
++
++    #[test]
++    fn non_simple_parameters_are_not_mapped() {
++        run_test_actions([
++            TestAction::run("function f({a}) { arguments[0] = 5; return a; }"),
++            TestAction::assert_eq("f({a: 1})", 1),
++            TestAction::run("'use strict'; function g(a) { arguments[0] = 5; return a; }"),
++            TestAction::assert_eq("g(1)", 1),
++        ]);
++    }
++
++    fn child_function_code(source: &str) -> Gc<CodeBlock> {
++        let context = &mut Context::default();
++        let script = Script::parse(Source::from_bytes(source), None, context)
++            .expect("the script should parse");
++        let root = script.codeblock(context).expect("the script should compile");
++        root.body()
++            .constants
++            .iter()
++            .find_map(|constant| match constant {
++                Constant::Function(function) => Some(function.clone()),
++                _ => None,
++            })
++            .expect("the script should contain a function")
++    }
++
++    fn move_count(code: &CodeBlock) -> usize {
++        InstructionIterator::new(&code.bytecode)
++            .filter(|(_, opcode, _)| *opcode == Opcode::Move)
++            .count()
++    }
++
++    #[test]
++    fn binary_and_local_assignment_reduce_moves() {
++        let code = child_function_code(
++            "function f(a, b) { var s = 0; for (var i = 0; i < b; i++) s = s + a[i]; return s; }",
++        );
++        // Baseline emitted 5 moves, including one copying the loop assignment result into `s`.
++        assert!(
++            move_count(&code) < 5,
++            "expected fewer than 5 moves, got {}",
++            move_count(&code)
++        );
++
++        run_test_actions([
++            TestAction::run(
++                "function f(a, b) { var s = 0; for (var i = 0; i < b; i++) s = s + a[i]; return s; }",
++            ),
++            TestAction::assert_eq("f([1, 2, 3], 3)", 6),
++        ]);
++    }
++
++    #[test]
++    fn indexed_assignment_reuses_local_operands() {
++        let code = child_function_code("function g(a, i, v) { a[i] = v; }");
++        assert_eq!(move_count(&code), 0);
++
++        let code = child_function_code("function h(o, v) { o.x = v; }");
++        assert_eq!(move_count(&code), 0);
++
++        run_test_actions([
++            TestAction::run("function g(a, i, v) { a[i] = v; return a[i]; }"),
++            TestAction::assert_eq("(() => { const a = [0, 0]; return g(a, 1, 7) === 7 && a[1] === 7; })()", true),
++        ]);
++    }
++
++    #[test]
++    fn binary_lhs_is_reused_across_calls_that_do_not_write_it() {
++        let code = child_function_code("function f(x, g) { return x + g(); }");
++        assert_eq!(move_count(&code), 0);
++
++        run_test_actions([
++            TestAction::run("function f(x, g) { return x + g(x = 2); }"),
++            TestAction::assert_eq("f(1, () => 0)", 1),
++            TestAction::assert_eq("f(1, (v) => v)", 3),
++        ]);
++    }
++
++    #[test]
++    fn binary_and_assignment_keep_evaluation_order_and_aliasing() {
++        run_test_actions([
++            TestAction::assert(
++                "(function () { let x = 1; const r = x + (x = 10); return r === 11 && x === 10; })()",
++            ),
++            TestAction::assert(
++                "(function () { let x = 1; const r = x + (++x); return r === 3 && x === 2; })()",
++            ),
++            TestAction::assert(
++                "(function () { let x = 1; function bump() { x = 10; return 2; } return x + bump() === 3 && x === 10; })()",
++            ),
++            TestAction::assert(
++                "(function () { let a = [1, 2], i = 0; a[i] = (i = 1, 99); return a[0] === 99 && a[1] === 2 && i === 1; })()",
++            ),
++            TestAction::assert(
++                "(function () { let a = [1], b = [2]; const orig = a; a[0] = (a = b, 9); return orig[0] === 9 && b[0] === 2 && a === b; })()",
++            ),
++            TestAction::assert(
++                "(function () { let a = [1], b = [2]; const orig = a; a[(a = b, 0)] = 9; return orig[0] === 9 && b[0] === 2 && a === b; })()",
++            ),
++            TestAction::assert(
++                "(function () { let a = [1, 2], i = 0; a[i] = (++i); return a[0] === 1 && a[1] === 2 && i === 1; })()",
++            ),
++            TestAction::assert(
++                "(function () { let o = { x: 1 }; const orig = o; o.x = (o = { x: 2 }, 9); return orig.x === 9 && o.x === 2; })()",
++            ),
++            TestAction::assert(
++                "(function () { try { x + 1; return false; } catch (e) { return e instanceof ReferenceError; } let x = 2; })()",
++            ),
++            TestAction::assert(
++                "(function () { const x = 1; try { x = 2; return false; } catch (e) { return e instanceof TypeError && x === 1; } })()",
++            ),
++            TestAction::assert(
++                "(function () { const orig = { valueOf() { throw 1; } }; let x = orig; try { x = orig + 1; return false; } catch (e) { return x === orig; } })()",
++            ),
++            TestAction::assert(
++                "(function () { let x = 1; try { x = (x = 2, { valueOf() { throw 1; } }) + 1; return false; } catch (e) { return x === 2; } })()",
++            ),
++            TestAction::assert(
++                "(function () { let x = 1; const y = (x = x + 2); return x === 3 && y === 3; })()",
++            ),
++            TestAction::assert(
++                "(function () { const a = [0]; const v = 7; const r = (a[0] = v); return a[0] === 7 && r === 7; })()",
++            ),
++            TestAction::assert(
++                "(function () { const o = {}; const v = 7; const r = (o.x = v); return o.x === 7 && r === 7; })()",
++            ),
++        ]);
++    }
++
++    const ALL_CONTAINS_SYMBOLS: [ContainsSymbol; 12] = [
++        ContainsSymbol::Super,
++        ContainsSymbol::SuperProperty,
++        ContainsSymbol::SuperCall,
++        ContainsSymbol::YieldExpression,
++        ContainsSymbol::AwaitExpression,
++        ContainsSymbol::NewTarget,
++        ContainsSymbol::ClassBody,
++        ContainsSymbol::ClassHeritage,
++        ContainsSymbol::This,
++        ContainsSymbol::MethodDefinition,
++        ContainsSymbol::EvalOrArguments,
++        ContainsSymbol::DirectEval,
++    ];
++
++    fn all_contains_flags() -> ContainsFlags {
++        ALL_CONTAINS_SYMBOLS
++            .into_iter()
++            .fold(ContainsFlags::empty(), |flags, symbol| flags | symbol)
++    }
++
++    fn parse_script_ast(js: &str) -> crate::ast::Script {
++        let mut interner = Interner::default();
++        Parser::new(Source::from_bytes(js))
++            .parse_script(&Scope::new_global(), &mut interner)
++            .expect("test script should parse")
++    }
++
++    fn parse_module_ast(js: &str) -> crate::ast::Module {
++        let mut interner = Interner::default();
++        Parser::new(Source::from_bytes(js))
++            .parse_module(&Scope::new_global(), &mut interner)
++            .expect("test module should parse")
++    }
++
++    fn assert_contains_flags_match<N: VisitWith>(node: &N, label: &str) {
++        let mut expected = ContainsFlags::empty();
++        for symbol in ALL_CONTAINS_SYMBOLS {
++            if contains(node, symbol) {
++                expected.insert(symbol);
++            }
++        }
++        assert_eq!(
++            contains_flags(node, all_contains_flags()),
++            expected,
++            "combined search disagreed with individual searches for {label}"
++        );
++
++        for mask in 0..(1u32 << ALL_CONTAINS_SYMBOLS.len()) {
++            let mut wanted = ContainsFlags::empty();
++            for (index, symbol) in ALL_CONTAINS_SYMBOLS.iter().enumerate() {
++                if mask & (1 << index) != 0 {
++                    wanted.insert(*symbol);
++                }
++            }
++            assert_eq!(
++                contains_flags(node, wanted),
++                wanted.intersection(expected),
++                "combined search disagreed for {label} with wanted mask {mask:#x}"
++            );
++        }
++    }
++
++    #[test]
++    fn contains_flags_matches_individual_contains_on_parsed_scripts() {
++        let scripts = [
++            "eval('x');",
++            "arguments; eval; this;",
++            "function f() { this; new.target; arguments; eval('x'); }",
++            "function f() { (() => { this; arguments; new.target; eval('x'); }); }",
++            "function f() { (() => { () => { this; new.target; eval('x'); }; }); }",
++            "class C extends this.Base { [this.key]() {} static { this; eval('x'); } field = eval('y'); }",
++            "class C { [eval('x')]() {} }",
++            "class C { [this.key]() {} }",
++            "({ [this.key]: 1, [eval('x')]() {}, method() { this; eval('x'); } });",
++            "{ { eval('x'); this; } }",
++            "for (let i = this.x; i < 1; i++) { eval('x'); }",
++            "for (let k in this) { eval('x'); }",
++            "for (let k in eval('x')) { this; }",
++            "for (let v of [eval('x')]) { this; }",
++            "switch (this) { case eval('x'): this; break; default: this; }",
++            "switch (eval('x')) { case this: break; default: eval('y'); }",
++            "switch (eval('x')) { case this: break; }",
++            "try { eval('x'); } catch (eval) { this; } finally { this; }",
++            "function f() { switch (this) { case eval('x'): this; break; default: new.target; } }",
++            "function f() { try { eval('x'); } catch (eval) { this; } finally { new.target; } }",
++        ];
++
++        for script in scripts {
++            assert_contains_flags_match(&parse_script_ast(script), script);
++        }
++
++        // Negative controls for the cached direct-eval shortcuts.
++        let block = parse_script_ast("{ { eval('x'); this; } }");
++        assert!(contains(&block, ContainsSymbol::DirectEval));
++        assert!(contains(&block, ContainsSymbol::This));
++        assert!(!contains(&block, ContainsSymbol::Super));
++
++        let function = parse_script_ast("function f() { this; new.target; eval('x'); }");
++        assert!(contains(&function, ContainsSymbol::DirectEval));
++        assert!(!contains(&function, ContainsSymbol::This));
++        assert!(!contains(&function, ContainsSymbol::NewTarget));
++
++        let class_computed = parse_script_ast("class C { [eval('x')]() {} }");
++        assert!(contains(&class_computed, ContainsSymbol::ClassBody));
++        assert!(!contains(&class_computed, ContainsSymbol::DirectEval));
++        assert!(contains(&class_computed, ContainsSymbol::EvalOrArguments));
++
++        let switch_val = parse_script_ast("switch (eval('x')) { case this: break; }");
++        assert!(contains(&switch_val, ContainsSymbol::DirectEval));
++        assert!(contains(&switch_val, ContainsSymbol::This));
++        assert!(!contains(&switch_val, ContainsSymbol::NewTarget));
++
++        let for_in_target = parse_script_ast("for (let k in eval('x')) { this; }");
++        assert!(contains(&for_in_target, ContainsSymbol::DirectEval));
++        assert!(contains(&for_in_target, ContainsSymbol::This));
++
++        let catch_param = parse_script_ast("try { eval('x'); } catch (eval) { this; }");
++        assert!(contains(&catch_param, ContainsSymbol::DirectEval));
++        assert!(contains(&catch_param, ContainsSymbol::EvalOrArguments));
++        assert!(contains(&catch_param, ContainsSymbol::This));
++    }
++
++    #[test]
++    fn contains_flags_matches_individual_contains_on_parsed_modules() {
++        for module in ["await 1;", "export const x = await this;"] {
++            assert_contains_flags_match(&parse_module_ast(module), module);
++        }
++    }
++
++    #[test]
++    fn sym_string_cache_matches_uncached_conversions() {
++        let mut interner = Interner::default();
++        let ascii = interner.get_or_intern("hello_world");
++        let latin1_short = interner.get_or_intern("café");
++        let latin1_long = interner.get_or_intern("é".repeat(65).as_str());
++        let utf16 = interner.get_or_intern("中文");
++
++        let mut symbols = vec![
++            Sym::EMPTY_STRING,
++            ascii,
++            latin1_short,
++            latin1_long,
++            utf16,
++        ];
++        for index in 0..300 {
++            symbols.push(interner.get_or_intern(format!("ident_{index}").as_str()));
++        }
++
++        // Without an active compile guard, conversion still matches the cached path.
++        assert_eq!(ascii.to_js_string(&interner), sym_to_js_string(ascii, &interner));
++        assert_eq!(sym_to_js_string(ascii, &interner), "hello_world");
++
++        let guard = SymStringsGuard::enter();
++        for symbol in symbols {
++            let expected = sym_to_js_string(symbol, &interner);
++            let cached = symbol.to_js_string(&interner);
++            assert_eq!(cached, expected);
++            assert_eq!(symbol.to_js_string(&interner), cached);
++        }
++
++        // Nested compiles share the cache; only the outermost guard clears it.
++        {
++            let nested = SymStringsGuard::enter();
++            assert_eq!(
++                ascii.to_js_string(&interner),
++                sym_to_js_string(ascii, &interner)
++            );
++            drop(nested);
++        }
++        assert!(SYM_STRINGS.with(|cache| cache.borrow().is_some()));
++        drop(guard);
++        assert!(SYM_STRINGS.with(|cache| cache.borrow().is_none()));
++    }
++
++    #[test]
++    fn compiler_scratch_source_map_matches_builder() {
++        use crate::vm::source_info::{SourceMap, SourceMapBuilder, SourcePath};
++        use boa_ast::Position;
++
++        #[derive(Clone, Copy)]
++        enum Op {
++            Push(u32, Option<Position>),
++            Pop(u32),
++        }
++
++        let cases: &[(&[Op], u32)] = &[
++            (&[], 0),
++            (&[Op::Push(0, None), Op::Pop(4)], 4),
++            (
++                &[
++                    Op::Push(0, Some(Position::new(1, 1))),
++                    Op::Push(4, Some(Position::new(1, 5))),
++                    Op::Push(8, Some(Position::new(1, 9))),
++                    Op::Pop(12),
++                    Op::Pop(16),
++                    Op::Pop(20),
++                ],
++                24,
++            ),
++            (
++                &[
++                    Op::Push(0, Some(Position::new(1, 1))),
++                    Op::Push(0, Some(Position::new(2, 3))),
++                    Op::Pop(4),
++                    Op::Push(4, Some(Position::new(3, 7))),
++                    Op::Pop(8),
++                    Op::Pop(12),
++                ],
++                16,
++            ),
++            (
++                &[
++                    Op::Push(0, None),
++                    Op::Push(2, Some(Position::new(4, 1))),
++                    Op::Pop(2),
++                    Op::Pop(6),
++                ],
++                10,
++            ),
++        ];
++
++        let mut scratch = CompilerScratch::default();
++        for (ops, final_pc) in cases {
++            let mut reference = SourceMapBuilder::default();
++            for &op in *ops {
++                match op {
++                    Op::Push(pc, position) => {
++                        reference.push_source_position(pc, position);
++                        scratch.push_source_position(pc, position);
++                    }
++                    Op::Pop(pc) => {
++                        reference.pop_source_position(pc);
++                        scratch.pop_source_position(pc);
++                    }
++                }
++            }
++            let expected = SourceMap::new(reference.build(*final_pc), SourcePath::None);
++            let actual = scratch.build_source_map(*final_pc, SourcePath::None);
++            let (expected_data, expected_checkpoints) = expected.ks_parts();
++            let (actual_data, actual_checkpoints) = actual.ks_parts();
++            assert_eq!(actual_data, expected_data);
++            assert_eq!(
++                actual_checkpoints.collect::<Vec<_>>(),
++                expected_checkpoints.collect::<Vec<_>>()
++            );
++        }
++    }
++}
+diff --git a/src/bytecompiler/register.rs b/src/bytecompiler/register.rs
+index ecc8f7f..3b2c811 100644
+--- a/src/bytecompiler/register.rs
++++ b/src/bytecompiler/register.rs
+@@ -1,5 +1,6 @@
+ use crate::vm::opcode::RegisterOperand;
+ use std::mem::forget;
++use thin_vec::ThinVec;
+
+ bitflags::bitflags! {
+     #[derive(Debug, Default, Clone, Copy)]
+@@ -42,15 +43,23 @@ pub(crate) struct Register {
+
+ impl Register {
+     /// The index of the [`Register`].
++    #[inline]
+     pub(crate) fn index(&self) -> u32 {
+         self.index
+     }
+
+     /// The index of the [`Register`] as a [`RegisterOperand`].
++    #[inline]
+     pub(crate) fn variable(&self) -> RegisterOperand {
+         self.index.into()
+     }
+
++    #[inline]
++    pub(crate) fn is_persistent(&self) -> bool {
++        self.flags.is_persistent()
++    }
++
++    #[inline]
+     pub(crate) fn persistent(index: u32) -> Self {
+         Self {
+             index,
+@@ -76,46 +85,111 @@ impl Drop for Register {
+     }
+ }
+
++/// Number of registers tracked by the inline bitsets of the [`RegisterAllocator`].
++const INLINE_REGISTERS: u32 = 32;
++
++/// Allocates registers for a single [`ByteCompiler`](super::ByteCompiler).
++/// The first [`INLINE_REGISTERS`] slots live in `used_lo`/`persistent_lo` bitsets, so a
++/// function that needs no more than that never allocates on the heap. Only the slots
++/// past that point are tracked by the `overflow` vector, which starts out empty.
+ #[derive(Debug, Default)]
+ pub(crate) struct RegisterAllocator {
+-    registers: Vec<RegisterEntry>,
++    used_lo: u32,
++    persistent_lo: u32,
++    len: u32,
++    overflow: ThinVec<RegisterEntry>,
+ }
+
+ impl RegisterAllocator {
++    /// Bits of the inline slots that exist, i.e. the ones below `len`.
++    const fn inline_mask(len: u32) -> u32 {
++        if len >= INLINE_REGISTERS {
++            u32::MAX
++        } else {
++            (1u32 << len) - 1
++        }
++    }
++
++    /// Allocates the lowest free inline slot, appending one if the inline file can grow.
++    #[inline]
++    fn alloc_inline(&mut self) -> Option<Register> {
++        let free = !self.used_lo & Self::inline_mask(self.len);
++        let index = if free != 0 {
++            free.trailing_zeros()
++        } else if self.len < INLINE_REGISTERS {
++            self.len
++        } else {
++            return None;
++        };
++        // A persistent slot is never freed, so it can never be picked above.
++        debug_assert_eq!(self.persistent_lo & (1u32 << index), 0);
++
++        self.used_lo |= 1u32 << index;
++        self.len = self.len.max(index + 1);
++
++        Some(Register {
++            index,
++            flags: RegisterFlags::USED,
++        })
++    }
++
++    #[inline]
+     pub(crate) fn alloc(&mut self) -> Register {
+-        if let Some((i, register)) = self
+-            .registers
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::registers(1);
++        if let Some(reg) = self.alloc_inline() {
++            return reg;
++        }
++
++        self.alloc_overflow()
++    }
++
++    #[inline(never)]
++    fn alloc_overflow(&mut self) -> Register {
++        if let Some((i, entry)) = self
++            .overflow
+             .iter_mut()
+             .enumerate()
+-            .find(|(_, reg)| !reg.flags.is_used())
++            .find(|(_, entry)| !entry.flags.is_used())
+         {
+-            assert!(!register.flags.is_persistent());
++            assert!(!entry.flags.is_persistent());
+
+-            register.flags |= RegisterFlags::USED;
++            entry.flags |= RegisterFlags::USED;
+             return Register {
+-                index: i as u32,
+-                flags: register.flags,
++                index: INLINE_REGISTERS + i as u32,
++                flags: entry.flags,
+             };
+         }
+
+-        let flags = RegisterFlags::USED;
++        let index = INLINE_REGISTERS + self.overflow.len() as u32;
++        self.overflow.push(RegisterEntry {
++            flags: RegisterFlags::USED,
++        });
++        self.len += 1;
+
+-        let index = self.registers.len() as u32;
+-        self.registers.push(RegisterEntry { flags });
+-
+-        Register { index, flags }
++        Register {
++            index,
++            flags: RegisterFlags::USED,
++        }
+     }
+
++    #[inline]
+     pub(crate) fn alloc_persistent(&mut self) -> Register {
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::persistent_registers(1);
+         let mut reg = self.alloc();
+
+         let index = reg.index();
+
+-        let register = &mut self.registers[index as usize];
+-
+-        register.flags |= RegisterFlags::PERSISTENT;
++        if index < INLINE_REGISTERS {
++            self.persistent_lo |= 1u32 << index;
++            reg.flags = RegisterFlags::USED | RegisterFlags::PERSISTENT;
++        } else {
++            let entry = &mut self.overflow[(index - INLINE_REGISTERS) as usize];
++            entry.flags |= RegisterFlags::PERSISTENT;
++            reg.flags = entry.flags;
++        }
+
+-        reg.flags = register.flags;
+         reg
+     }
+
+@@ -126,26 +200,190 @@ impl RegisterAllocator {
+             "Trying to deallocate a persistent register"
+         );
+
+-        let register = &mut self.registers[reg.index as usize];
+-
+-        assert!(
+-            register.flags.is_used(),
+-            "Cannot deallocate unused variable"
+-        );
+-        register.flags.set(RegisterFlags::USED, false);
++        let index = reg.index();
++        if index < INLINE_REGISTERS {
++            let bit = 1u32 << index;
++            assert!(self.used_lo & bit != 0, "Cannot deallocate unused variable");
++            self.used_lo &= !bit;
++        } else {
++            let entry = &mut self.overflow[(index - INLINE_REGISTERS) as usize];
++            assert!(entry.flags.is_used(), "Cannot deallocate unused variable");
++            entry.flags.set(RegisterFlags::USED, false);
++        }
+
+         // NOTE: We should not drop it since, dropping it used to detect bugs.
+         forget(reg);
+     }
+
+     pub(crate) fn finish(self) -> u32 {
+-        for register in &self.registers {
++        debug_assert!(
++            self.used_lo & !self.persistent_lo == 0,
++            "forgot to deallocate a register!"
++        );
++        for register in &self.overflow {
+             debug_assert!(
+                 !register.flags.is_used()
+                     || (register.flags.is_used() && register.flags.is_persistent())
+             );
+         }
+
+-        self.registers.len() as u32
++        self.len
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::RegisterAllocator;
++
++    #[test]
++    fn allocates_the_lowest_free_register() {
++        let mut allocator = RegisterAllocator::default();
++
++        let first = allocator.alloc();
++        let second = allocator.alloc();
++        assert_eq!(first.index(), 0);
++        assert_eq!(second.index(), 1);
++
++        allocator.dealloc(first);
++        let reused = allocator.alloc();
++        assert_eq!(reused.index(), 0);
++
++        allocator.dealloc(reused);
++        allocator.dealloc(second);
++        assert_eq!(allocator.finish(), 2);
++    }
++
++    #[test]
++    fn allocates_persistent_registers() {
++        let mut allocator = RegisterAllocator::default();
++
++        let persistent = allocator.alloc_persistent();
++        assert_eq!(persistent.index(), 0);
++        assert!(persistent.flags.is_persistent());
++
++        let temporary = allocator.alloc();
++        assert_eq!(temporary.index(), 1);
++        assert!(!temporary.flags.is_persistent());
++        allocator.dealloc(temporary);
++
++        // The persistent slot is never reused for a temporary register.
++        let reused = allocator.alloc();
++        assert_eq!(reused.index(), 1);
++        allocator.dealloc(reused);
++
++        assert_eq!(allocator.finish(), 2);
++    }
++
++    #[test]
++    fn allocates_persistent_registers_in_the_overflow() {
++        let mut allocator = RegisterAllocator::default();
++
++        let inline: Vec<_> = (0..32).map(|_| allocator.alloc()).collect();
++        let persistent = allocator.alloc_persistent();
++        assert_eq!(persistent.index(), 32);
++        assert!(persistent.flags.is_persistent());
++
++        let temporary = allocator.alloc();
++        assert_eq!(temporary.index(), 33);
++        allocator.dealloc(temporary);
++
++        // The persistent overflow slot is skipped, the freed one is reused.
++        let reused = allocator.alloc();
++        assert_eq!(reused.index(), 33);
++        allocator.dealloc(reused);
++
++        for reg in inline {
++            allocator.dealloc(reg);
++        }
++        assert_eq!(allocator.finish(), 34);
++    }
++
++    #[test]
++    fn fills_the_inline_registers_before_spilling() {
++        let mut allocator = RegisterAllocator::default();
++
++        let registers: Vec<_> = (0..32).map(|_| allocator.alloc()).collect();
++        for (i, reg) in registers.iter().enumerate() {
++            assert_eq!(reg.index(), i as u32);
++        }
++
++        let spilled = allocator.alloc();
++        assert_eq!(spilled.index(), 32);
++        allocator.dealloc(spilled);
++
++        for reg in registers {
++            allocator.dealloc(reg);
++        }
++        assert_eq!(allocator.finish(), 33);
++    }
++
++    #[test]
++    fn reuses_freed_overflow_registers_before_growing() {
++        let mut allocator = RegisterAllocator::default();
++
++        let registers: Vec<_> = (0..48).map(|_| allocator.alloc()).collect();
++        for (i, reg) in registers.iter().enumerate() {
++            assert_eq!(reg.index(), i as u32);
++        }
++
++        let mut kept = Vec::new();
++        for (i, reg) in registers.into_iter().enumerate() {
++            if i == 32 || i == 38 {
++                allocator.dealloc(reg);
++            } else {
++                kept.push(reg);
++            }
++        }
++
++        let first = allocator.alloc();
++        let second = allocator.alloc();
++        assert_eq!(first.index(), 32);
++        assert_eq!(second.index(), 38);
++        allocator.dealloc(first);
++        allocator.dealloc(second);
++
++        // Freeing every slot again must not shrink the frame's register count.
++        for reg in kept {
++            allocator.dealloc(reg);
++        }
++        assert_eq!(allocator.finish(), 48);
++    }
++
++    #[test]
++    fn reuses_freed_inline_registers_after_spilling() {
++        let mut allocator = RegisterAllocator::default();
++
++        let registers: Vec<_> = (0..34).map(|_| allocator.alloc()).collect();
++
++        let mut kept = Vec::new();
++        for (i, reg) in registers.into_iter().enumerate() {
++            if i == 5 || i == 32 {
++                allocator.dealloc(reg);
++            } else {
++                kept.push(reg);
++            }
++        }
++
++        // Freed inline slots are reused before freed overflow slots, as before.
++        let first = allocator.alloc();
++        let second = allocator.alloc();
++        assert_eq!(first.index(), 5);
++        assert_eq!(second.index(), 32);
++        allocator.dealloc(first);
++        allocator.dealloc(second);
++
++        for reg in kept {
++            allocator.dealloc(reg);
++        }
++        assert_eq!(allocator.finish(), 34);
++    }
++
++    #[test]
++    #[should_panic(expected = "Trying to deallocate a persistent register")]
++    fn deallocating_a_persistent_register_panics() {
++        let mut allocator = RegisterAllocator::default();
++
++        let persistent = allocator.alloc_persistent();
++        allocator.dealloc(persistent);
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index a072404..cebeb1e 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -107,6 +107,26 @@ pub mod vm;
+ mod host_defined;
+ mod sys;
+
++#[cfg(ks_boa_counts)]
++boa_ast::ks_counters!(
++    intrinsics,
++    objects,
++    property_inserts,
++    identifier_reads,
++    read_hits,
++    mutable_reads,
++    mutable_hits,
++    scope_invalidations,
++    binding_lookups,
++    registers,
++    persistent_registers,
++    instructions,
++    emitter_grows,
++    code_blocks,
++    bytecode_bytes,
++    packed_bytes,
++);
++
+ mod ks_code_stats;
+ pub use ks_code_stats::ks_code_stats;
+ mod ks_body;

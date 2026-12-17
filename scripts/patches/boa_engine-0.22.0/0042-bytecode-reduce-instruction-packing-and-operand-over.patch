@@ -1,0 +1,1294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 12:43:09 +0000
+Subject: [PATCH] bytecode: reduce instruction packing and operand overhead
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Avoid repeated dispatch for common operand layouts without changing decoding or the lifetime of copied values.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/vm/opcode/copy/mod.rs | 222 +++++++++-
+ src/vm/opcode/meta/mod.rs |   2 +-
+ src/vm/opcode/mod.rs      | 886 ++++++++++++++++++++++++++++++++++++--
+ src/vm/opcode/push/mod.rs |   2 +-
+ 4 files changed, 1064 insertions(+), 48 deletions(-)
+
+diff --git a/src/vm/opcode/copy/mod.rs b/src/vm/opcode/copy/mod.rs
+index 6e76a49..4e8f907 100644
+--- a/src/vm/opcode/copy/mod.rs
++++ b/src/vm/opcode/copy/mod.rs
+@@ -1,7 +1,192 @@
+ use super::RegisterOperand;
+-use crate::{Context, JsResult, vm::opcode::Operation};
++use crate::{
++    Context, JsResult, JsValue,
++    object::{JsObject, internal_methods::InternalMethodPropertyContext},
++    property::PropertyKey,
++    vm::opcode::Operation,
++};
+ use thin_vec::ThinVec;
+
++/// Kitesurf: collect the excluded property keys for `CopyDataProperties`.
++#[cold]
++#[inline(never)]
++fn collect_excluded_keys(
++    keys: ThinVec<RegisterOperand>,
++    context: &mut Context,
++) -> Vec<PropertyKey> {
++    let mut excluded_keys = Vec::with_capacity(keys.len());
++    for key in keys {
++        let key = context.vm.get_register(key.into()).clone();
++        excluded_keys.push(
++            key.to_property_key(context)
++                .expect("key must be property key"),
++        );
++    }
++    excluded_keys
++}
++
++/// Kitesurf: read the register operands of `CopyDataProperties` and collect excluded keys.
++#[inline(never)]
++fn read_copy_data_properties_operands(
++    object: RegisterOperand,
++    source: RegisterOperand,
++    keys: ThinVec<RegisterOperand>,
++    context: &mut Context,
++) -> (JsObject, JsValue, Vec<PropertyKey>) {
++    let object = context.vm.get_register(object.into()).clone();
++    let source = context.vm.get_register(source.into()).clone();
++    let excluded_keys = if keys.is_empty() {
++        Vec::new()
++    } else {
++        collect_excluded_keys(keys, context)
++    };
++    let object = object.as_object().expect("not an object");
++    (object, source, excluded_keys)
++}
++
++/// Kitesurf: snapshot the own enumerable data properties of `from`.
++#[inline(never)]
++fn collect_enumerable_data_property_entries(
++    from: &JsObject,
++) -> Option<Vec<(PropertyKey, JsValue)>> {
++    let mut entries = Vec::new();
++    if from.visit_enumerable_own_data_properties(|k, v| entries.push((k, v.clone()))) {
++        Some(entries)
++    } else {
++        None
++    }
++}
++
++/// Kitesurf: whether `target` is an empty, extensible, ordinary object with a shared shape.
++#[inline(never)]
++fn is_empty_ordinary_target(target: &JsObject) -> bool {
++    target.is_ordinary() && {
++        let obj = target.borrow();
++        obj.extensible()
++            && obj
++                .properties()
++                .shape
++                .as_shared()
++                .is_some_and(|s| s.property_count() == 0)
++            && obj.properties().index_property_keys().next().is_none()
++    }
++}
++
++/// Kitesurf: insert snapshotted data properties into an empty ordinary target.
++#[inline(never)]
++fn insert_data_property_entries(target: &JsObject, entries: Vec<(PropertyKey, JsValue)>) {
++    let mut target = target.borrow_mut();
++    let props = target.properties_mut();
++    for (k, v) in entries {
++        let inserted = props.insert_new_data(&k, &v);
++        debug_assert!(inserted);
++    }
++}
++
++/// Kitesurf: define snapshotted data properties on a non-empty target.
++#[cold]
++#[inline(never)]
++fn define_data_property_entries(
++    target: &JsObject,
++    entries: Vec<(PropertyKey, JsValue)>,
++    context: &mut Context,
++) -> JsResult<()> {
++    for (k, v) in entries {
++        target
++            .create_data_property_or_throw(k, v, context)
++            .expect("CreateDataPropertyOrThrow should never complete abruptly here");
++    }
++    Ok(())
++}
++
++/// Kitesurf: resolve `source` to an object for `CopyDataProperties`.
++#[inline(never)]
++fn source_to_object(source: &JsValue, context: &mut Context) -> JsObject {
++    source
++        .to_object(context)
++        .expect("function ToObject should never complete abruptly here")
++}
++
++/// Kitesurf: whether `key` is listed in `excluded_keys`.
++#[inline(never)]
++fn is_excluded_key(key: &PropertyKey, excluded_keys: &[PropertyKey]) -> bool {
++    excluded_keys.iter().any(|excluded| excluded == key)
++}
++
++/// Kitesurf: collect the own property keys of `from`.
++#[inline(never)]
++fn own_property_keys(from: &JsObject, context: &mut Context) -> JsResult<Vec<PropertyKey>> {
++    from.__own_property_keys__(context)
++}
++
++/// Kitesurf: copy one own enumerable property of `from` onto `object`.
++#[inline(never)]
++fn copy_one_data_property(
++    object: &JsObject,
++    from: &JsObject,
++    key: PropertyKey,
++    excluded_keys: &[PropertyKey],
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<()> {
++    if is_excluded_key(&key, excluded_keys) {
++        return Ok(());
++    }
++    copy_enumerable_data_property(object, from, key, context)
++}
++
++/// Kitesurf: define a single own enumerable property of `from` on `object`.
++#[inline(never)]
++fn copy_enumerable_data_property(
++    object: &JsObject,
++    from: &JsObject,
++    key: PropertyKey,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<()> {
++    let Some(desc) = from.__get_own_property__(&key, context)? else {
++        return Ok(());
++    };
++    if !desc.enumerable().is_some_and(|enumerable| enumerable) {
++        return Ok(());
++    }
++    let prop_value = from.__get__(&key, from.clone().into(), context)?;
++    object
++        .create_data_property_or_throw(key, prop_value, context)
++        .expect("CreateDataPropertyOrThrow should never complete abruptly here");
++    Ok(())
++}
++
++/// Kitesurf: copy the own enumerable properties of `from` in key order.
++#[inline(never)]
++fn copy_own_enumerable_properties(
++    object: &JsObject,
++    from: &JsObject,
++    excluded_keys: Vec<PropertyKey>,
++    context: &mut Context,
++) -> JsResult<()> {
++    let context = &mut InternalMethodPropertyContext::new(context);
++    let keys = own_property_keys(from, context)?;
++    for key in keys {
++        copy_one_data_property(object, from, key, &excluded_keys, context)?;
++    }
++    Ok(())
++}
++
++/// Kitesurf: generic `CopyDataProperties` fallback.
++#[cold]
++#[inline(never)]
++fn copy_data_properties_generic(
++    object: &JsObject,
++    source: &JsValue,
++    excluded_keys: Vec<PropertyKey>,
++    context: &mut Context,
++) -> JsResult<()> {
++    if source.is_null_or_undefined() {
++        return Ok(());
++    }
++    let from = source_to_object(source, context);
++    copy_own_enumerable_properties(object, &from, excluded_keys, context)
++}
++
+ /// `CopyDataProperties` implements the Opcode Operation for `Opcode::CopyDataProperties`
+ ///
+ /// Operation:
+@@ -10,24 +195,33 @@ use thin_vec::ThinVec;
+ pub(crate) struct CopyDataProperties;
+
+ impl CopyDataProperties {
+-    #[inline(always)]
++    #[inline(never)]
+     pub(super) fn operation(
+         (object, source, keys): (RegisterOperand, RegisterOperand, ThinVec<RegisterOperand>),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        let object = context.vm.get_register(object.into()).clone();
+-        let source = context.vm.get_register(source.into()).clone();
+-        let mut excluded_keys = Vec::with_capacity(keys.len());
+-        for key in keys {
+-            let key = context.vm.get_register(key.into()).clone();
+-            excluded_keys.push(
+-                key.to_property_key(context)
+-                    .expect("key must be property key"),
+-            );
++        let (object, source, excluded_keys) =
++            read_copy_data_properties_operands(object, source, keys, context);
++        let object = &object;
++
++        // Fast path for the common `{ ...source }` spread.
++        if excluded_keys.is_empty() && !source.is_null_or_undefined() {
++            let from = source
++                .to_object(context)
++                .expect("function ToObject should never complete abruptly here");
++            if !JsObject::equals(object, &from) {
++                if let Some(entries) = collect_enumerable_data_property_entries(&from) {
++                    if is_empty_ordinary_target(object) {
++                        insert_data_property_entries(object, entries);
++                    } else {
++                        define_data_property_entries(object, entries, context)?;
++                    }
++                    return Ok(());
++                }
++            }
+         }
+-        let object = object.as_object().expect("not an object");
+-        object.copy_data_properties(&source, excluded_keys, context)?;
+-        Ok(())
++
++        copy_data_properties_generic(object, &source, excluded_keys, context)
+     }
+ }
+
+diff --git a/src/vm/opcode/meta/mod.rs b/src/vm/opcode/meta/mod.rs
+index b1ec082..631388d 100644
+--- a/src/vm/opcode/meta/mod.rs
++++ b/src/vm/opcode/meta/mod.rs
+@@ -20,7 +20,7 @@ impl NewTarget {
+             let frame = context.vm.frame();
+             frame
+                 .environments
+-                .get_this_environment(frame.realm.environment())
++                .get_this_environment(context.realm().environment())
+                 .as_function()
+                 .and_then(|env| env.slots().new_target().cloned())
+         } {
+diff --git a/src/vm/opcode/mod.rs b/src/vm/opcode/mod.rs
+index 01d23a3..c6ba49d 100644
+--- a/src/vm/opcode/mod.rs
++++ b/src/vm/opcode/mod.rs
+@@ -17,7 +17,9 @@ use crate::{
+     Context,
+     vm::{completion_record::CompletionRecord, completion_record::IntoCompletionRecord},
+ };
+-use args::{Argument, read};
++use args::read;
++// The `Context::run` fast path decodes operands the same way the generated handlers do.
++pub(crate) use args::Argument;
+
+ // Which side of a property access failed on a null/undefined base, so
+ // the message can say "read" or "set" the way V8's does.
+@@ -74,10 +76,12 @@ pub(crate) fn null_base_error_by_name(
+     let name = context.vm.frame().code_block().body().ic_names[ic_index].to_std_string_escaped();
+     null_base_error(value, access, &name)
+ }
+-use std::cell::{Cell, UnsafeCell};
++use std::cell::{Cell, RefCell, UnsafeCell};
+ use std::ops::ControlFlow;
+ use thin_vec::ThinVec;
+
++// Operand packing/unpacking moved into this module; `args` keeps encode/decode and its tests.
++#[allow(dead_code)]
+ mod args;
+
+ // Operation modules
+@@ -194,15 +198,55 @@ pub(crate) struct BytecodeEmitter {
+     bytes: Vec<u8>,
+ }
+
++// Class member compilers start with their own emitter buffer instead of the compiler
++// scratch pool's, so those buffers are recycled here.
++const EMITTER_BUFFER_MAX: usize = 16_384;
++const EMITTER_BUFFERS_MAX: usize = 8;
++
++thread_local! {
++    static EMITTER_BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
++}
++
+ impl BytecodeEmitter {
+     /// Create a new [`BytecodeEmitter`] instance.
+     pub(crate) fn new() -> Self {
+-        Self { bytes: Vec::new() }
++        let bytes = EMITTER_BUFFERS
++            .try_with(|pool| {
++                pool.try_borrow_mut()
++                    .ok()
++                    .and_then(|mut pool| pool.pop())
++                    .unwrap_or_default()
++            })
++            .unwrap_or_default();
++        Self { bytes }
++    }
++
++    /// Return an emitted buffer to the pool, clearing it first; oversized ones are dropped.
++    pub(crate) fn recycle_bytes(mut bytes: Vec<u8>) {
++        bytes.clear();
++        if bytes.capacity() == 0 || bytes.capacity() > EMITTER_BUFFER_MAX {
++            return;
++        }
++        let _ = EMITTER_BUFFERS.try_with(|pool| {
++            if let Ok(mut pool) = pool.try_borrow_mut()
++                && pool.len() < EMITTER_BUFFERS_MAX
++            {
++                pool.push(bytes);
++            }
++        });
++    }
++
++    /// Create a [`BytecodeEmitter`] over a recycled empty buffer.
++    pub(crate) fn with_buffer(bytes: Vec<u8>) -> Self {
++        Self { bytes }
+     }
+
+-    /// Convert the [`BytecodeEmitter`] into a [`Bytecode`] instance.
+-    pub(crate) fn into_bytecode(self) -> Bytecode {
+-        Bytecode::pack(&self.bytes)
++    /// Pack the emitted bytecode and return the cleared buffer for reuse.
++    pub(crate) fn finish_and_take_buffer(&mut self) -> (Bytecode, Vec<u8>) {
++        let mut buffer = std::mem::take(&mut self.bytes);
++        let bytecode = Bytecode::pack(&buffer);
++        buffer.clear();
++        (bytecode, buffer)
+     }
+
+     /// Get the location of the next opcode in the bytecode.
+@@ -214,10 +258,7 @@ impl BytecodeEmitter {
+     pub(crate) fn patch_jump(&mut self, label: Address, patch: Address) {
+         let pos = u32::from(label) as usize;
+         let bytes = u32::from(patch).to_le_bytes();
+-        self.bytes[pos + 1] = bytes[0];
+-        self.bytes[pos + 2] = bytes[1];
+-        self.bytes[pos + 3] = bytes[2];
+-        self.bytes[pos + 4] = bytes[3];
++        self.bytes[pos + 1..pos + 5].copy_from_slice(&bytes);
+     }
+
+     /// Patch the jump instruction at the given label with jump table addresses.
+@@ -236,6 +277,14 @@ impl BytecodeEmitter {
+     }
+ }
+
++impl Drop for BytecodeEmitter {
++    fn drop(&mut self) {
++        if self.bytes.capacity() != 0 {
++            Self::recycle_bytes(std::mem::take(&mut self.bytes));
++        }
++    }
++}
++
+ /// A codeblock's bytecode, kept packed (u32 operands as varints) until it first runs,
+ /// which most functions of a bundle never do; it is then expanded once to execute.
+ pub(crate) struct Bytecode {
+@@ -246,6 +295,11 @@ pub(crate) struct Bytecode {
+     len_pins: Cell<u32>,
+ }
+
++// Kitesurf: wasm32 layout budget (`-Zprint-type-sizes`). `CodeBlock` holds one inline, so a
++// growth here costs every compiled function.
++#[cfg(target_pointer_width = "32")]
++const _: () = assert!(size_of::<Bytecode>() <= 20);
++
+ // Kitesurf: where the packed form is. Swapped keeps a 12-byte descriptor in a 16-byte chunk,
+ // so a block swaps only when its packed form is bigger than that.
+ pub(crate) enum Packed {
+@@ -275,12 +329,27 @@ pub(crate) struct SwapDesc {
+ }
+
+ const LEN_MASK: u32 = 0x00FF_FFFF;
++
++// The packing scratch buffer is kept for the next function, but a block larger than this
++// gives its capacity back so one huge function does not hold the peak for the whole run.
++const PACK_SCRATCH_MAX: usize = 65_536;
++const PACK_SCRATCH_RETAIN: usize = 16_384;
++
++thread_local! {
++    static PACK_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
++}
+ const PIN: u32 = 0x0100_0000;
+ const PINS_STICKY: u32 = 0xFF;
+ // Kitesurf: a packed form this small frees less than its descriptor costs, so it stays
+ // resident; most blocks are well over it.
+ const MIN_SWAP_BYTES: usize = 24;
+
++/// Worst-case packed size of `unpacked_len` executable bytes: each 4-byte `u32`-sized operand
++/// becomes a varint of up to 5 bytes; opcodes and fixed-width operands keep their width.
++fn packed_len_bound(unpacked_len: usize) -> usize {
++    unpacked_len + (unpacked_len + 3) / 4
++}
++
+ fn fnv1a(bytes: &[u8]) -> u32 {
+     bytes
+         .iter()
+@@ -374,24 +443,68 @@ impl Bytecode {
+         bytecode
+     }
+
++    #[cfg(ks_boa_phases)]
++    pub(crate) fn ks_repack(bytes: &[u8]) -> Box<[u8]> {
++        Self::pack_bytes(bytes)
++    }
++
+     fn pack_bytes(bytes: &[u8]) -> Box<[u8]> {
+-        let mut packed = Vec::with_capacity(bytes.len() / 2);
++        // Packing runs once per compiled function, so a fresh `Vec` per function reallocates
++        // while it grows and again when it becomes a boxed slice. A thread-local buffer keeps
++        // its pre-sized length for reuse; re-entrancy falls back to a fresh one.
++        PACK_SCRATCH.with(|cell| match cell.try_borrow_mut() {
++            Ok(mut scratch) => {
++                let boxed = Self::pack_into(&mut scratch, bytes);
++                // Keep the reuse useful without retaining a large block for the rest of the run.
++                if scratch.capacity() > PACK_SCRATCH_MAX {
++                    scratch.truncate(PACK_SCRATCH_RETAIN);
++                    scratch.shrink_to(PACK_SCRATCH_RETAIN);
++                }
++                boxed
++            }
++            Err(_) => {
++                let mut local = vec![0u8; packed_len_bound(bytes.len())];
++                Self::pack_into(&mut local, bytes)
++            }
++        })
++    }
++
++    fn pack_into(packed: &mut Vec<u8>, bytes: &[u8]) -> Box<[u8]> {
++        let bound = packed_len_bound(bytes.len());
++        if packed.len() < bound {
++            packed.resize(bound, 0);
++        }
++        let out = &mut packed[..bound];
+         let mut pc = 0;
++        let mut out_len = 0;
+         while pc < bytes.len() {
+-            packed.push(bytes[pc]);
+-            pc = Self::pack_operands(Opcode::decode(bytes[pc]), bytes, pc + 1, &mut packed);
++            let opcode = bytes[pc];
++            out[out_len] = opcode;
++            out_len += 1;
++            pc = OPCODE_PACK_LAYOUT[opcode as usize].pack(bytes, pc + 1, out, &mut out_len);
+         }
+-        packed.into_boxed_slice()
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::code_blocks(1);
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::bytecode_bytes(bytes.len());
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::packed_bytes(out_len);
++        Box::<[u8]>::from(&out[..out_len])
+     }
+
+     fn unpack_bytes(&self, packed: &[u8]) -> Box<[u8]> {
+-        let mut bytes = Vec::with_capacity(self.exec_len());
++        let mut bytes = vec![0u8; self.exec_len()].into_boxed_slice();
++        let out: &mut [u8] = &mut bytes;
+         let mut pos = 0;
++        let mut dst = 0;
+         while pos < packed.len() {
+-            bytes.push(packed[pos]);
+-            pos = Self::unpack_operands(Opcode::decode(packed[pos]), packed, pos + 1, &mut bytes);
++            let opcode = packed[pos];
++            out[dst] = opcode;
++            dst += 1;
++            pos = OPCODE_PACK_LAYOUT[opcode as usize].unpack(packed, pos + 1, out, &mut dst);
+         }
+-        bytes.into_boxed_slice()
++        debug_assert_eq!(dst, self.exec_len());
++        bytes
+     }
+
+     // Kitesurf: the packed state, read in place. Only `expand`, the swap rounds, clone and
+@@ -842,6 +955,394 @@ impl std::fmt::Display for IndexOperand {
+     }
+ }
+
++/// The packed form of one operand sequence.
++///
++/// The operands of the 250 opcodes come in only these shapes, so packing and unpacking dispatch
++/// on the layout instead of on the opcode. [`OPCODE_PACK_LAYOUT`] holds the layout of each
++/// opcode, filled in from its operand types at compile time.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum PackLayout {
++    /// No operands.
++    Empty,
++    Reg,
++    Idx,
++    Addr,
++    RegReg,
++    RegIdx,
++    IdxReg,
++    IdxIdx,
++    RegRegReg,
++    RegRegRegReg,
++    RegRegIdx,
++    RegIdxIdx,
++    RegIdxReg,
++    AddrReg,
++    AddrRegReg,
++    RegRegRegIdx,
++    RegI8,
++    RegI16,
++    RegI32,
++    RegF32,
++    RegF64,
++    RegVecU32,
++    RegVecReg,
++    RegRegVecReg,
++    AddrU64Reg,
++    U64RegVecU32,
++    U32VecAddr,
++}
++
++/// One operand's packed form: a `u32`-sized operand becomes a varint, the rest keep their width.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum OperandKind {
++    Reg,
++    Idx,
++    Addr,
++    I8,
++    I16,
++    I32,
++    U32,
++    U64,
++    F32,
++    F64,
++    VecU32,
++    VecReg,
++    VecAddr,
++}
++
++/// The kinds of the types an opcode decodes its operands into.
++trait Operand {
++    const KIND: OperandKind;
++}
++
++macro_rules! impl_operand_kind {
++    ($($kind:ident => $t:ty),* $(,)?) => {
++        $(
++            impl Operand for $t {
++                const KIND: OperandKind = OperandKind::$kind;
++            }
++        )*
++    };
++}
++
++impl_operand_kind! {
++    Reg => RegisterOperand,
++    Idx => IndexOperand,
++    Addr => Address,
++    I8 => i8,
++    I16 => i16,
++    I32 => i32,
++    U32 => u32,
++    U64 => u64,
++    F32 => f32,
++    F64 => f64,
++    VecU32 => ThinVec<u32>,
++    VecReg => ThinVec<RegisterOperand>,
++    VecAddr => ThinVec<Address>,
++}
++
++/// Maps an operand-kind sequence to its layout; unknown sequences fail the build, so a new
++/// operand tuple has to be given a layout here.
++const fn pack_layout(kinds: &[OperandKind]) -> PackLayout {
++    use OperandKind::{Addr, I16, I32, I8, Idx, Reg, U32, U64, F32, F64, VecAddr, VecReg, VecU32};
++    match kinds {
++        [] => PackLayout::Empty,
++        [Reg] => PackLayout::Reg,
++        [Idx] => PackLayout::Idx,
++        [Addr] => PackLayout::Addr,
++        [Reg, Reg] => PackLayout::RegReg,
++        [Reg, Idx] => PackLayout::RegIdx,
++        [Idx, Reg] => PackLayout::IdxReg,
++        [Idx, Idx] => PackLayout::IdxIdx,
++        [Reg, Reg, Reg] => PackLayout::RegRegReg,
++        [Reg, Reg, Reg, Reg] => PackLayout::RegRegRegReg,
++        [Reg, Reg, Idx] => PackLayout::RegRegIdx,
++        [Reg, Idx, Idx] => PackLayout::RegIdxIdx,
++        [Reg, Idx, Reg] => PackLayout::RegIdxReg,
++        [Addr, Reg] => PackLayout::AddrReg,
++        [Addr, Reg, Reg] => PackLayout::AddrRegReg,
++        [Reg, Reg, Reg, Idx] => PackLayout::RegRegRegIdx,
++        [Reg, I8] => PackLayout::RegI8,
++        [Reg, I16] => PackLayout::RegI16,
++        [Reg, I32] => PackLayout::RegI32,
++        [Reg, F32] => PackLayout::RegF32,
++        [Reg, F64] => PackLayout::RegF64,
++        [Reg, VecU32] => PackLayout::RegVecU32,
++        [Reg, VecReg] => PackLayout::RegVecReg,
++        [Reg, Reg, VecReg] => PackLayout::RegRegVecReg,
++        [Addr, U64, Reg] => PackLayout::AddrU64Reg,
++        [U64, Reg, VecU32] => PackLayout::U64RegVecU32,
++        [U32, VecAddr] => PackLayout::U32VecAddr,
++        _ => panic!("opcode operand sequence has no packed layout"),
++    }
++}
++
++/// The packed layout of the whole operand tuple an opcode handler decodes.
++trait PackOperands {
++    const LAYOUT: PackLayout;
++}
++
++impl PackOperands for () {
++    const LAYOUT: PackLayout = PackLayout::Empty;
++}
++
++macro_rules! impl_pack_operands {
++    ($($t:ty),* $(,)?) => {
++        $(
++            impl PackOperands for $t {
++                const LAYOUT: PackLayout = pack_layout(&[<$t as Operand>::KIND]);
++            }
++        )*
++    };
++}
++
++impl_pack_operands! {
++    RegisterOperand,
++    IndexOperand,
++    Address,
++    i8,
++    i16,
++    i32,
++    u32,
++    u64,
++    f32,
++    f64,
++    ThinVec<u32>,
++    ThinVec<RegisterOperand>,
++    ThinVec<Address>,
++}
++
++impl<A: Operand, B: Operand> PackOperands for (A, B) {
++    const LAYOUT: PackLayout = pack_layout(&[A::KIND, B::KIND]);
++}
++
++impl<A: Operand, B: Operand, C: Operand> PackOperands for (A, B, C) {
++    const LAYOUT: PackLayout = pack_layout(&[A::KIND, B::KIND, C::KIND]);
++}
++
++impl<A: Operand, B: Operand, C: Operand, D: Operand> PackOperands for (A, B, C, D) {
++    const LAYOUT: PackLayout = pack_layout(&[A::KIND, B::KIND, C::KIND, D::KIND]);
++}
++
++/// One packed operand kind in [`LAYOUT_OPERANDS`].
++///
++/// Register, index, address and `u32` operands share the varint encoding, and every fixed
++/// operand is a raw copy, so the table needs one code per width instead of one per type.
++const PACK_END: u8 = 0;
++const PACK_VARINT: u8 = 1;
++const PACK_FIXED_1: u8 = 2;
++const PACK_FIXED_2: u8 = 3;
++const PACK_FIXED_4: u8 = 4;
++const PACK_FIXED_8: u8 = 5;
++const PACK_VEC_U32: u8 = 6;
++const PACK_VEC_REG: u8 = 7;
++const PACK_VEC_ADDR: u8 = 8;
++
++/// The operand kinds of each [`PackLayout`], in variant order.
++const LAYOUT_OPERANDS: [[u8; 4]; 27] = [
++    [PACK_END, PACK_END, PACK_END, PACK_END], // Empty
++    [PACK_VARINT, PACK_END, PACK_END, PACK_END], // Reg
++    [PACK_VARINT, PACK_END, PACK_END, PACK_END], // Idx
++    [PACK_VARINT, PACK_END, PACK_END, PACK_END], // Addr
++    [PACK_VARINT, PACK_VARINT, PACK_END, PACK_END], // RegReg
++    [PACK_VARINT, PACK_VARINT, PACK_END, PACK_END], // RegIdx
++    [PACK_VARINT, PACK_VARINT, PACK_END, PACK_END], // IdxReg
++    [PACK_VARINT, PACK_VARINT, PACK_END, PACK_END], // IdxIdx
++    [PACK_VARINT, PACK_VARINT, PACK_VARINT, PACK_END], // RegRegReg
++    [PACK_VARINT, PACK_VARINT, PACK_VARINT, PACK_VARINT], // RegRegRegReg
++    [PACK_VARINT, PACK_VARINT, PACK_VARINT, PACK_END], // RegRegIdx
++    [PACK_VARINT, PACK_VARINT, PACK_VARINT, PACK_END], // RegIdxIdx
++    [PACK_VARINT, PACK_VARINT, PACK_VARINT, PACK_END], // RegIdxReg
++    [PACK_VARINT, PACK_VARINT, PACK_END, PACK_END], // AddrReg
++    [PACK_VARINT, PACK_VARINT, PACK_VARINT, PACK_END], // AddrRegReg
++    [PACK_VARINT, PACK_VARINT, PACK_VARINT, PACK_VARINT], // RegRegRegIdx
++    [PACK_VARINT, PACK_FIXED_1, PACK_END, PACK_END], // RegI8
++    [PACK_VARINT, PACK_FIXED_2, PACK_END, PACK_END], // RegI16
++    [PACK_VARINT, PACK_FIXED_4, PACK_END, PACK_END], // RegI32
++    [PACK_VARINT, PACK_FIXED_4, PACK_END, PACK_END], // RegF32
++    [PACK_VARINT, PACK_FIXED_8, PACK_END, PACK_END], // RegF64
++    [PACK_VARINT, PACK_VEC_U32, PACK_END, PACK_END], // RegVecU32
++    [PACK_VARINT, PACK_VEC_REG, PACK_END, PACK_END], // RegVecReg
++    [PACK_VARINT, PACK_VARINT, PACK_VEC_REG, PACK_END], // RegRegVecReg
++    [PACK_VARINT, PACK_FIXED_8, PACK_VARINT, PACK_END], // AddrU64Reg
++    [PACK_FIXED_8, PACK_VARINT, PACK_VEC_U32, PACK_END], // U64RegVecU32
++    [PACK_VARINT, PACK_VEC_ADDR, PACK_END, PACK_END], // U32VecAddr
++];
++
++/// Encodes one `u32` value as a varint into `out` at `*dst`.
++#[inline(always)]
++fn pack_varint_value(mut value: u32, out: &mut [u8], dst: &mut usize) {
++    if value < 0x80 {
++        out[*dst] = value as u8;
++        *dst += 1;
++        return;
++    }
++    while value >= 0x80 {
++        out[*dst] = (value as u8) | 0x80;
++        *dst += 1;
++        value >>= 7;
++    }
++    out[*dst] = value as u8;
++    *dst += 1;
++}
++
++/// Encodes one `u32`-sized operand as a varint, returning the position after it.
++#[inline(always)]
++fn pack_varint_fast(bytes: &[u8], pos: usize, out: &mut [u8], dst: &mut usize) -> usize {
++    let (value, next) = read::<u32>(bytes, pos);
++    pack_varint_value(value, out, dst);
++    next
++}
++
++/// Decodes one varint operand into its value and the position after it.
++#[inline(always)]
++fn unpack_varint_value(packed: &[u8], pos: usize) -> (u32, usize) {
++    let first = packed[pos];
++    if first < 0x80 {
++        return (u32::from(first), pos + 1);
++    }
++    let mut value = u32::from(first & 0x7f);
++    let mut shift = 7u32;
++    let mut pos = pos + 1;
++    loop {
++        let byte = packed[pos];
++        pos += 1;
++        value |= u32::from(byte & 0x7f) << shift;
++        if byte < 0x80 {
++            return (value, pos);
++        }
++        shift += 7;
++    }
++}
++
++/// Decodes one varint operand into its little-endian `u32` form at `*dst`.
++#[inline(always)]
++fn unpack_varint_fast(packed: &[u8], pos: usize, out: &mut [u8], dst: &mut usize) -> usize {
++    let (value, next) = unpack_varint_value(packed, pos);
++    out[*dst..*dst + 4].copy_from_slice(&value.to_le_bytes());
++    *dst += 4;
++    next
++}
++
++/// Copies one fixed-width operand unchanged into `out` at `*dst`, returning the input position
++/// after it.
++#[inline(always)]
++fn copy_fixed_fast(bytes: &[u8], pos: usize, len: usize, out: &mut [u8], dst: &mut usize) -> usize {
++    out[*dst..*dst + len].copy_from_slice(&bytes[pos..pos + len]);
++    *dst += len;
++    pos + len
++}
++
++/// Packs a vector length and its `u32`-sized elements as varints.
++#[inline(always)]
++fn pack_vec_fast(bytes: &[u8], pos: usize, out: &mut [u8], dst: &mut usize) -> usize {
++    let (len, mut pos) = read::<u32>(bytes, pos);
++    pack_varint_value(len, out, dst);
++    for _ in 0..len {
++        pos = pack_varint_fast(bytes, pos, out, dst);
++    }
++    pos
++}
++
++/// Unpacks a varint length and its varint elements into little-endian `u32`s.
++#[inline(always)]
++fn unpack_vec_fast(packed: &[u8], pos: usize, out: &mut [u8], dst: &mut usize) -> usize {
++    let (len, mut pos) = unpack_varint_value(packed, pos);
++    out[*dst..*dst + 4].copy_from_slice(&len.to_le_bytes());
++    *dst += 4;
++    for _ in 0..len {
++        pos = unpack_varint_fast(packed, pos, out, dst);
++    }
++    pos
++}
++
++/// The number of varint operands of each [`PackLayout`], in variant order, or
++/// [`VARINT_SLOW`] when the layout has a fixed or vector operand.
++const VARINT_SLOW: u8 = u8::MAX;
++const LAYOUT_VARINT_COUNT: [u8; 27] = [
++    0, 1, 1, 1, 2, 2, 2, 2, 3, 4, 3, 3, 3, 2, 3, 4,
++    VARINT_SLOW, VARINT_SLOW, VARINT_SLOW, VARINT_SLOW, VARINT_SLOW,
++    VARINT_SLOW, VARINT_SLOW, VARINT_SLOW, VARINT_SLOW, VARINT_SLOW,
++    VARINT_SLOW,
++];
++
++impl PackLayout {
++    /// Re-encodes the operands at `bytes[pos..]` into their packed form, returning the position
++    /// after them.
++    #[inline(never)]
++    fn pack(self, bytes: &[u8], mut pos: usize, out: &mut [u8], dst: &mut usize) -> usize {
++        let count = LAYOUT_VARINT_COUNT[self as usize];
++        if count == VARINT_SLOW {
++            return Self::pack_slow(self, bytes, pos, out, dst);
++        }
++        let mut out_pos = *dst;
++        let mut remaining = count;
++        while remaining != 0 {
++            pos = pack_varint_fast(bytes, pos, out, &mut out_pos);
++            remaining -= 1;
++        }
++        *dst = out_pos;
++        pos
++    }
++
++    #[inline(never)]
++    fn pack_slow(self, bytes: &[u8], mut pos: usize, out: &mut [u8], dst: &mut usize) -> usize {
++        let mut out_pos = *dst;
++        for &kind in &LAYOUT_OPERANDS[self as usize] {
++            pos = match kind {
++                PACK_VARINT => pack_varint_fast(bytes, pos, out, &mut out_pos),
++                PACK_FIXED_1 => copy_fixed_fast(bytes, pos, 1, out, &mut out_pos),
++                PACK_FIXED_2 => copy_fixed_fast(bytes, pos, 2, out, &mut out_pos),
++                PACK_FIXED_4 => copy_fixed_fast(bytes, pos, 4, out, &mut out_pos),
++                PACK_FIXED_8 => copy_fixed_fast(bytes, pos, 8, out, &mut out_pos),
++                PACK_VEC_U32 | PACK_VEC_REG | PACK_VEC_ADDR => {
++                    pack_vec_fast(bytes, pos, out, &mut out_pos)
++                }
++                _ => break,
++            };
++        }
++        *dst = out_pos;
++        pos
++    }
++
++    /// The inverse of [`Self::pack`], writing the executable operands back out.
++    #[inline(never)]
++    fn unpack(self, packed: &[u8], mut pos: usize, out: &mut [u8], dst: &mut usize) -> usize {
++        let count = LAYOUT_VARINT_COUNT[self as usize];
++        if count == VARINT_SLOW {
++            return Self::unpack_slow(self, packed, pos, out, dst);
++        }
++        let mut out_pos = *dst;
++        let mut remaining = count;
++        while remaining != 0 {
++            pos = unpack_varint_fast(packed, pos, out, &mut out_pos);
++            remaining -= 1;
++        }
++        *dst = out_pos;
++        pos
++    }
++
++    #[inline(never)]
++    fn unpack_slow(self, packed: &[u8], mut pos: usize, out: &mut [u8], dst: &mut usize) -> usize {
++        let mut out_pos = *dst;
++        for &kind in &LAYOUT_OPERANDS[self as usize] {
++            pos = match kind {
++                PACK_VARINT => unpack_varint_fast(packed, pos, out, &mut out_pos),
++                PACK_FIXED_1 => copy_fixed_fast(packed, pos, 1, out, &mut out_pos),
++                PACK_FIXED_2 => copy_fixed_fast(packed, pos, 2, out, &mut out_pos),
++                PACK_FIXED_4 => copy_fixed_fast(packed, pos, 4, out, &mut out_pos),
++                PACK_FIXED_8 => copy_fixed_fast(packed, pos, 8, out, &mut out_pos),
++                PACK_VEC_U32 | PACK_VEC_REG | PACK_VEC_ADDR => {
++                    unpack_vec_fast(packed, pos, out, &mut out_pos)
++                }
++                _ => break,
++            };
++        }
++        *dst = out_pos;
++        pos
++    }
++}
++
+ impl Opcode {
+     fn encode(self) -> u8 {
+         self as u8
+@@ -852,7 +1353,20 @@ impl Opcode {
+     }
+ }
+
++/// Largest encoded size of a fixed-size instruction: the opcode byte plus
++/// four 32-bit operands (or an address, a `u64` and a register).
++const MAX_FIXED_INSTRUCTION_SIZE: usize = 17;
++
++#[inline(never)]
+ fn encode_instruction<A: Argument>(opcode: Opcode, args: A, bytes: &mut Vec<u8>) {
++    #[cfg(ks_boa_counts)]
++    {
++        crate::ks_counts::instructions(1);
++        if bytes.capacity() - bytes.len() < MAX_FIXED_INSTRUCTION_SIZE {
++            crate::ks_counts::emitter_grows(1);
++        }
++    }
++    bytes.reserve(MAX_FIXED_INSTRUCTION_SIZE);
+     bytes.push(opcode.encode());
+     args.encode(bytes);
+ }
+@@ -991,6 +1505,17 @@ macro_rules! generate_opcodes {
+             )?
+         )*
+
++        /// The packed layout of every opcode's operands, indexed by the opcode byte.
++        #[allow(unused_parens)]
++        pub(crate) const OPCODE_PACK_LAYOUT: [PackLayout; 256] = {
++            let mut table = [PackLayout::Empty; 256];
++            $(
++                table[Opcode::$Variant as usize] =
++                    <($($($FieldType),*)?) as PackOperands>::LAYOUT;
++            )*
++            table
++        };
++
+         pub(crate) enum Instruction {
+             $(
+                 $Variant $({
+@@ -1003,20 +1528,6 @@ macro_rules! generate_opcodes {
+         }
+
+         impl Bytecode {
+-            #[allow(unused_parens)]
+-            fn pack_operands(opcode: Opcode, bytes: &[u8], pos: usize, out: &mut Vec<u8>) -> usize {
+-                match opcode {
+-                    $( Opcode::$Variant => <($($($FieldType),*)?)>::pack(bytes, pos, out), )*
+-                }
+-            }
+-
+-            #[allow(unused_parens)]
+-            fn unpack_operands(opcode: Opcode, packed: &[u8], pos: usize, out: &mut Vec<u8>) -> usize {
+-                match opcode {
+-                    $( Opcode::$Variant => <($($($FieldType),*)?)>::unpack(packed, pos, out), )*
+-                }
+-            }
+-
+             #[allow(unused_parens)]
+             pub(crate) fn next_instruction(&self, pc: usize) -> (Instruction, usize) {
+                 let bytes = self.bytes();
+@@ -2806,3 +3317,314 @@ generate_opcodes! {
+     ///   - binding_index: `IndexOperand`
+     DefEvalVar { binding_index: IndexOperand },
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::Bytecode;
++    use crate::{Context, builtins::function::OrdinaryFunction};
++    use boa_parser::Source;
++
++    fn compiled_bytecode(source: &str) -> Vec<u8> {
++        let context = &mut Context::default();
++        let function = context
++            .eval(Source::from_bytes(source))
++            .expect("the function should compile");
++        function
++            .as_object()
++            .expect("a function is an object")
++            .downcast_ref::<OrdinaryFunction>()
++            .expect("a function object")
++            .code
++            .clone()
++            .bytecode
++            .bytes()
++            .to_vec()
++    }
++
++    /// The scratch buffer must not change the packed form: expanding it has to reproduce the
++    /// exact executable bytes for every operand width.
++    #[test]
++    fn pack_bytes_round_trips_compiled_bytecode() {
++        let original = compiled_bytecode(
++            "(function (a, b) { let t = a + b * 2; if (t > 3) { t = t - 1; } return t; })",
++        );
++        assert!(!original.is_empty());
++
++        let packed = Bytecode::pack(&original);
++        assert!(packed.is_packed(), "packing produces the packed form");
++        assert_eq!(
++            packed.bytes(),
++            original.as_slice(),
++            "expanding restores the bytes"
++        );
++    }
++
++    /// A second pack reuses the cleared thread-local buffer, so it must equal the first rather
++    /// than carrying the previous contents over.
++    #[test]
++    fn pack_bytes_reuses_the_scratch_buffer() {
++        let original = compiled_bytecode("(function (x) { return x * 3 + 1; })");
++        let first = Bytecode::pack(&original);
++        let second = Bytecode::pack(&original);
++        assert_eq!(first.bytes(), second.bytes());
++        assert_eq!(second.bytes(), original.as_slice());
++    }
++
++    /// The operand kinds of each layout, written out independently of the packing code.
++    fn kinds(layout: super::PackLayout) -> Vec<super::OperandKind> {
++        use super::OperandKind::{Addr, F32, F64, I16, I32, I8, Idx, Reg, U32, U64, VecAddr, VecReg, VecU32};
++        use super::PackLayout;
++        match layout {
++            PackLayout::Empty => vec![],
++            PackLayout::Reg => vec![Reg],
++            PackLayout::Idx => vec![Idx],
++            PackLayout::Addr => vec![Addr],
++            PackLayout::RegReg => vec![Reg, Reg],
++            PackLayout::RegIdx => vec![Reg, Idx],
++            PackLayout::IdxReg => vec![Idx, Reg],
++            PackLayout::IdxIdx => vec![Idx, Idx],
++            PackLayout::RegRegReg => vec![Reg, Reg, Reg],
++            PackLayout::RegRegRegReg => vec![Reg, Reg, Reg, Reg],
++            PackLayout::RegRegIdx => vec![Reg, Reg, Idx],
++            PackLayout::RegIdxIdx => vec![Reg, Idx, Idx],
++            PackLayout::RegIdxReg => vec![Reg, Idx, Reg],
++            PackLayout::AddrReg => vec![Addr, Reg],
++            PackLayout::AddrRegReg => vec![Addr, Reg, Reg],
++            PackLayout::RegRegRegIdx => vec![Reg, Reg, Reg, Idx],
++            PackLayout::RegI8 => vec![Reg, I8],
++            PackLayout::RegI16 => vec![Reg, I16],
++            PackLayout::RegI32 => vec![Reg, I32],
++            PackLayout::RegF32 => vec![Reg, F32],
++            PackLayout::RegF64 => vec![Reg, F64],
++            PackLayout::RegVecU32 => vec![Reg, VecU32],
++            PackLayout::RegVecReg => vec![Reg, VecReg],
++            PackLayout::RegRegVecReg => vec![Reg, Reg, VecReg],
++            PackLayout::AddrU64Reg => vec![Addr, U64, Reg],
++            PackLayout::U64RegVecU32 => vec![U64, Reg, VecU32],
++            PackLayout::U32VecAddr => vec![U32, VecAddr],
++        }
++    }
++
++    /// Appends the executable encoding of one operand, with `vec_len` elements for vectors.
++    fn encode_with(kind: super::OperandKind, value: u32, vec_len: u32, bytes: &mut Vec<u8>) {
++        use super::OperandKind;
++        use super::{Address, IndexOperand, RegisterOperand, Argument};
++        match kind {
++            OperandKind::Reg => RegisterOperand::new(value).encode(bytes),
++            OperandKind::Idx => IndexOperand::new(value).encode(bytes),
++            OperandKind::Addr => Address::new(value).encode(bytes),
++            OperandKind::I8 => (value as i8).encode(bytes),
++            OperandKind::I16 => (value as i16).encode(bytes),
++            OperandKind::I32 => (value as i32).encode(bytes),
++            OperandKind::U32 => value.encode(bytes),
++            OperandKind::U64 => u64::from(value).encode(bytes),
++            OperandKind::F32 => (value as f32).encode(bytes),
++            OperandKind::F64 => f64::from(value).encode(bytes),
++            OperandKind::VecU32 => {
++                vec_len.encode(bytes);
++                for index in 0..vec_len {
++                    value.wrapping_add(index).encode(bytes);
++                }
++            }
++            OperandKind::VecReg => {
++                vec_len.encode(bytes);
++                for index in 0..vec_len {
++                    RegisterOperand::new(value.wrapping_add(index)).encode(bytes);
++                }
++            }
++            OperandKind::VecAddr => {
++                vec_len.encode(bytes);
++                for index in 0..vec_len {
++                    Address::new(value.wrapping_add(index)).encode(bytes);
++                }
++            }
++        }
++    }
++
++    /// Appends the executable encoding of one operand with two vector elements.
++    fn encode(kind: super::OperandKind, value: u32, bytes: &mut Vec<u8>) {
++        encode_with(kind, value, 2, bytes);
++    }
++
++    const ALL_LAYOUTS: [super::PackLayout; 27] = [
++        super::PackLayout::Empty,
++        super::PackLayout::Reg,
++        super::PackLayout::Idx,
++        super::PackLayout::Addr,
++        super::PackLayout::RegReg,
++        super::PackLayout::RegIdx,
++        super::PackLayout::IdxReg,
++        super::PackLayout::IdxIdx,
++        super::PackLayout::RegRegReg,
++        super::PackLayout::RegRegRegReg,
++        super::PackLayout::RegRegIdx,
++        super::PackLayout::RegIdxIdx,
++        super::PackLayout::RegIdxReg,
++        super::PackLayout::AddrReg,
++        super::PackLayout::AddrRegReg,
++        super::PackLayout::RegRegRegIdx,
++        super::PackLayout::RegI8,
++        super::PackLayout::RegI16,
++        super::PackLayout::RegI32,
++        super::PackLayout::RegF32,
++        super::PackLayout::RegF64,
++        super::PackLayout::RegVecU32,
++        super::PackLayout::RegVecReg,
++        super::PackLayout::RegRegVecReg,
++        super::PackLayout::AddrU64Reg,
++        super::PackLayout::U64RegVecU32,
++        super::PackLayout::U32VecAddr,
++    ];
++
++    /// Packs and unpacks `bytes` with `layout`, asserting the round trip and size bound.
++    fn assert_layout_round_trip(layout: super::PackLayout, bytes: &[u8], context: &str) {
++        let bound = super::packed_len_bound(bytes.len());
++        let mut packed = vec![0u8; bound];
++        let mut packed_len = 0;
++        assert_eq!(
++            layout.pack(bytes, 0, &mut packed, &mut packed_len),
++            bytes.len(),
++            "{layout:?} ({context}) must consume its operands"
++        );
++        assert!(
++            packed_len <= bound,
++            "{layout:?} ({context}) packed {packed_len} bytes over bound {bound}"
++        );
++        let packed = &packed[..packed_len];
++        let mut unpacked = vec![0u8; bytes.len()];
++        let mut unpacked_len = 0;
++        assert_eq!(
++            layout.unpack(packed, 0, &mut unpacked, &mut unpacked_len),
++            packed.len(),
++            "{layout:?} ({context}) must consume its packed form"
++        );
++        assert_eq!(
++            unpacked_len,
++            bytes.len(),
++            "{layout:?} ({context}) unpacked size"
++        );
++        assert_eq!(unpacked, bytes, "{layout:?} ({context}) did not round-trip");
++    }
++
++    /// Every layout in the opcode table packs and unpacks its operands byte for byte, and every
++    /// `PackLayout` variant is the layout of at least one opcode.
++    #[test]
++    fn every_pack_layout_round_trips() {
++        use super::OPCODE_PACK_LAYOUT;
++
++        for layout in ALL_LAYOUTS {
++            let mut bytes = Vec::new();
++            for (index, kind) in kinds(layout).into_iter().enumerate() {
++                encode(kind, 0x1_2345 + index as u32, &mut bytes);
++            }
++            assert_layout_round_trip(layout, &bytes, "0x12345");
++            assert!(
++                OPCODE_PACK_LAYOUT.contains(&layout),
++                "{layout:?} is not the layout of any opcode"
++            );
++        }
++    }
++
++    /// Every layout round-trips at each varint width boundary, fixed-width limits, and signed
++    /// offsets encoded through the 1/2/4-byte fixed operands.
++    #[test]
++    fn pack_layout_round_trips_boundaries() {
++        const VALUES: [u32; 16] = [
++            0,
++            1,
++            127,
++            128,
++            255,
++            16_383,
++            16_384,
++            32_767,
++            32_768,
++            2_097_151,
++            2_097_152,
++            0x0FFF_FFFF,
++            0x1000_0000,
++            0x7FFF_FFFF,
++            0x8000_0000,
++            u32::MAX,
++        ];
++
++        for layout in ALL_LAYOUTS {
++            for value in VALUES {
++                let mut bytes = Vec::new();
++                for (index, kind) in kinds(layout).into_iter().enumerate() {
++                    encode(kind, value.wrapping_add(index as u32), &mut bytes);
++                }
++                assert_layout_round_trip(layout, &bytes, &format!("{value:#x}"));
++            }
++        }
++    }
++
++    /// Vector operands, including jump tables, round-trip with varying lengths whose varints
++    /// cross the one-byte/two-byte boundary.
++    #[test]
++    fn pack_layout_round_trips_varying_vectors() {
++        use super::{OperandKind, PackLayout};
++
++        const VALUES: [u32; 5] = [0, 127, 128, 16_384, u32::MAX - 8];
++        let layouts = [
++            PackLayout::RegVecU32,
++            PackLayout::RegVecReg,
++            PackLayout::RegRegVecReg,
++            PackLayout::U64RegVecU32,
++            PackLayout::U32VecAddr,
++        ];
++
++        for layout in layouts {
++            for len in [0u32, 1, 2, 127, 128, 300] {
++                let mut bytes = Vec::new();
++                for (index, kind) in kinds(layout).into_iter().enumerate() {
++                    let value = VALUES[index % VALUES.len()];
++                    let vec_len = match kind {
++                        OperandKind::VecU32 | OperandKind::VecReg | OperandKind::VecAddr => len,
++                        _ => 2,
++                    };
++                    encode_with(kind, value, vec_len, &mut bytes);
++                }
++                assert_layout_round_trip(layout, &bytes, &format!("len {len}"));
++            }
++        }
++    }
++
++    /// Whole-block packing round-trips every layout's opcode, including boundary varints and
++    /// varying jump-table lengths, through `pack_into` and `unpack_bytes`.
++    #[test]
++    fn bytecode_pack_round_trips_all_layouts() {
++        use super::OPCODE_PACK_LAYOUT;
++
++        const VALUES: [u32; 8] = [0, 127, 128, 16_384, 2_097_152, 0x1000_0000, 0x8000_0000, u32::MAX];
++
++        let mut bytes = Vec::new();
++        for (layout_index, layout) in ALL_LAYOUTS.into_iter().enumerate() {
++            let opcode = OPCODE_PACK_LAYOUT
++                .iter()
++                .position(|&candidate| candidate == layout)
++                .unwrap_or_else(|| panic!("no opcode for {layout:?}"));
++            bytes.push(opcode as u8);
++            let value = VALUES[layout_index % VALUES.len()];
++            let vec_len = match layout_index % 3 {
++                0 => 0,
++                1 => 2,
++                _ => 128,
++            };
++            for (index, kind) in kinds(layout).into_iter().enumerate() {
++                encode_with(kind, value.wrapping_add(index as u32), vec_len, &mut bytes);
++            }
++        }
++
++        let packed = Bytecode::pack(&bytes);
++        assert!(packed.is_packed(), "packing produces the packed form");
++        assert_eq!(packed.bytes(), bytes.as_slice(), "expanding restores the bytes");
++
++        for layout in ALL_LAYOUTS {
++            assert!(
++                OPCODE_PACK_LAYOUT.contains(&layout),
++                "{layout:?} is not the layout of any opcode"
++            );
++        }
++    }
++}
+diff --git a/src/vm/opcode/push/mod.rs b/src/vm/opcode/push/mod.rs
+index fc3a8be..885fe00 100644
+--- a/src/vm/opcode/push/mod.rs
++++ b/src/vm/opcode/push/mod.rs
+@@ -28,7 +28,7 @@ macro_rules! implement_store_generics {
+
+         impl $name {
+             #[inline(always)]
+-            pub(super) fn operation(dst: RegisterOperand,  context: &mut Context) {
++            pub(crate) fn operation(dst: RegisterOperand,  context: &mut Context) {
+                 context.vm.set_register(dst.into(), $push_value.into());
+             }
+         }

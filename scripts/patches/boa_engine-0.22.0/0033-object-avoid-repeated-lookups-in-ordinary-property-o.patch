@@ -1,0 +1,2773 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 20:05:11 +0000
+Subject: [PATCH] object: avoid repeated lookups in ordinary property
+ operations
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Ordinary reads and writes can reuse the slot already found. Exotic receivers, inherited accessors and deferred globals still need their internal methods.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/object/internal_methods/global.rs |  73 +++
+ src/object/internal_methods/mod.rs    | 618 ++++++++++++++++++----
+ src/object/internal_methods/string.rs |  34 +-
+ src/object/jsobject.rs                | 169 +++++-
+ src/object/mod.rs                     |  30 +-
+ src/object/operations.rs              | 718 +++++++++++++++++++-------
+ src/object/tests.rs                   | 506 +++++++++++++++++-
+ 7 files changed, 1847 insertions(+), 301 deletions(-)
+ create mode 100644 src/object/internal_methods/global.rs
+
+diff --git a/src/object/internal_methods/global.rs b/src/object/internal_methods/global.rs
+new file mode 100644
+index 0000000..45695c7
+--- /dev/null
++++ b/src/object/internal_methods/global.rs
+@@ -0,0 +1,73 @@
++use crate::{
++    JsResult,
++    object::JsObject,
++    property::{PropertyDescriptor, PropertyKey},
++    realm::{GlobalObjectData, Realm},
++};
++
++use super::{InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS};
++
++/// Global object internal methods: `[[GetOwnProperty]]` materializes a lazy global
++/// first; every other descriptor-reading internal method goes through that hook.
++pub(crate) static GLOBAL_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
++    __get_own_property__: global_get_own_property,
++    ..ORDINARY_INTERNAL_METHODS
++};
++
++/// [`[[GetOwnProperty]] ( P )`][spec] for the global object.
++///
++/// [spec]: https://tc39.es/ecma262/#sec-ordinary-object-internal-methods-and-internal-slots-getownproperty-p
++pub(crate) fn global_get_own_property(
++    obj: &JsObject,
++    key: &PropertyKey,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<Option<PropertyDescriptor>> {
++    if matches!(key, PropertyKey::String(_)) {
++        resolve_lazy_global(obj, key, context);
++    }
++    super::ordinary_get_own_property(obj, key, context)
++}
++
++/// Materializes a deferred global binding before its value is observed.
++#[cold]
++#[inline(never)]
++fn resolve_lazy_global(
++    obj: &JsObject,
++    key: &PropertyKey,
++    context: &mut InternalMethodPropertyContext<'_>,
++) {
++    let has_unresolved = obj
++        .downcast_ref::<GlobalObjectData>()
++        .is_some_and(|data| data.has_unresolved());
++    if !has_unresolved {
++        return;
++    }
++    let Some((index, entry)) = crate::builtins::lazy_global_entry(key) else {
++        return;
++    };
++
++    let (realm, unresolved) = {
++        let Some(data) = obj.downcast_ref::<GlobalObjectData>() else {
++            return;
++        };
++        (data.realm(), data.is_unresolved(index))
++    };
++    if !unresolved {
++        return;
++    }
++
++    let realm = realm.map_or_else(|| context.realm().clone(), Realm::from_inner);
++    if !realm.ensure_group(entry.group) {
++        return;
++    }
++    let value = (entry.value)(realm.intrinsics()).into();
++    {
++        let mut borrowed = obj.borrow_mut();
++        let properties = borrowed.properties_mut();
++        let _ = properties.set_existing_value(key, value);
++        let _ = properties.set_not_cacheable(key, false);
++    }
++    if let Some(data) = obj.downcast_ref::<GlobalObjectData>() {
++        data.mark_resolved(index);
++    }
++}
+diff --git a/src/object/internal_methods/mod.rs b/src/object/internal_methods/mod.rs
+index 8e474b5..0f412ce 100644
+--- a/src/object/internal_methods/mod.rs
++++ b/src/object/internal_methods/mod.rs
+@@ -8,8 +8,11 @@
+ use std::ops::{Deref, DerefMut};
+
+ use super::{
+-    JsPrototype, PROTOTYPE,
+-    shape::slot::{Slot, SlotAttributes},
++    IndexedProperties, JsPrototype, OwnPropertyLookup, PropertyMap, PROTOTYPE,
++    shape::{
++        Shape,
++        slot::{Slot, SlotAttributes},
++    },
+ };
+ use crate::{
+     Context, JsNativeError, JsResult,
+@@ -19,7 +22,9 @@ use crate::{
+     value::JsValue,
+     vm::source_info::NativeSourceInfo,
+ };
++use boa_string::StaticJsStrings;
+
++pub(crate) mod global;
+ pub(crate) mod immutable_prototype;
+ pub(crate) mod string;
+
+@@ -391,6 +396,37 @@ pub(crate) const ORDINARY_INTERNAL_METHODS: InternalObjectMethods = InternalObje
+     __construct__: non_existent_construct,
+ };
+
++/// Whether `object`'s `[[GetOwnProperty]]` is the ordinary one, so its property map is the
++/// source of truth for own properties.
++#[inline]
++pub(crate) fn has_ordinary_get_own_property(object: &JsObject) -> bool {
++    std::ptr::fn_addr_eq(
++        object.vtable().__get_own_property__,
++        ORDINARY_INTERNAL_METHODS.__get_own_property__,
++    )
++}
++
++/// Whether `object`'s `[[Get]]` is the ordinary one.
++#[inline]
++fn has_ordinary_get(object: &JsObject) -> bool {
++    const ORDINARY_GET: fn(
++        &JsObject,
++        &PropertyKey,
++        JsValue,
++        &mut InternalMethodPropertyContext<'_>,
++    ) -> JsResult<JsValue> = ordinary_get;
++    std::ptr::fn_addr_eq(object.vtable().__get__, ORDINARY_GET)
++}
++
++/// Whether `object`'s `[[GetPrototypeOf]]` is the ordinary one, so its shape owns the prototype.
++#[inline]
++fn has_ordinary_get_prototype_of(object: &JsObject) -> bool {
++    std::ptr::fn_addr_eq(
++        object.vtable().__get_prototype_of__,
++        ORDINARY_INTERNAL_METHODS.__get_prototype_of__,
++    )
++}
++
+ /// The internal representation of the internal methods of a `JsObject`.
+ ///
+ /// This struct allows us to dynamically dispatch exotic objects with their
+@@ -588,7 +624,7 @@ pub(crate) fn ordinary_set_prototype_of(
+ #[allow(clippy::unnecessary_wraps)]
+ pub(crate) fn ordinary_is_extensible(obj: &JsObject, _context: &mut Context) -> JsResult<bool> {
+     // 1. Return O.[[Extensible]].
+-    Ok(obj.borrow().extensible)
++    Ok(obj.borrow().extensible())
+ }
+
+ /// Abstract operation `OrdinaryPreventExtensions`.
+@@ -603,7 +639,7 @@ pub(crate) fn ordinary_prevent_extensions(
+     _context: &mut Context,
+ ) -> JsResult<bool> {
+     // 1. Set O.[[Extensible]] to false.
+-    obj.borrow_mut().extensible = false;
++    obj.borrow_mut().set_extensible(false);
+
+     // 2. Return true.
+     Ok(true)
+@@ -635,7 +671,41 @@ pub(crate) fn ordinary_get_own_property(
+     // 7. Set D.[[Enumerable]] to the value of X's [[Enumerable]] attribute.
+     // 8. Set D.[[Configurable]] to the value of X's [[Configurable]] attribute.
+     // 9. Return D.
+-    Ok(obj.borrow().properties.get_with_slot(key, context.slot()))
++    if matches!(key, PropertyKey::Index(_)) {
++        return Ok(ordinary_get_own_indexed_property(obj, key, context));
++    }
++    let Ok(borrowed) = obj.try_borrow() else {
++        object_already_mutably_borrowed();
++    };
++    let properties = borrowed.properties();
++    let Some(slot) = properties.shape.lookup(key) else {
++        return Ok(None);
++    };
++    let out_slot = context.slot();
++    out_slot.index = slot.index;
++    out_slot.attributes = (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS)
++        | slot.attributes
++        | SlotAttributes::FOUND;
++    Ok(Some(properties.get_storage(slot)))
++}
++
++/// The indexed-property path of `OrdinaryGetOwnProperty`, kept out of line so the named
++/// property lookup keeps its small frame.
++#[cold]
++#[inline(never)]
++fn ordinary_get_own_indexed_property(
++    obj: &JsObject,
++    key: &PropertyKey,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> Option<PropertyDescriptor> {
++    obj.borrow().properties.get_with_slot(key, context.slot())
++}
++
++/// Panics for a shared borrow while the object is mutably borrowed, matching `JsObject::borrow`.
++#[cold]
++#[inline(never)]
++fn object_already_mutably_borrowed() -> ! {
++    panic!("Object already mutably borrowed");
+ }
+
+ /// Abstract operation `OrdinaryDefineOwnProperty`.
+@@ -711,39 +781,195 @@ pub(crate) fn ordinary_get(
+ ) -> JsResult<JsValue> {
+     // 1. Assert: IsPropertyKey(P) is true.
+     // 2. Let desc be ? O.[[GetOwnProperty]](P).
++    if !has_ordinary_get_own_property(obj) {
++        return get_own_descriptor(obj, key, receiver, context);
++    }
++    match own_property_lookup(obj, key, context) {
++        // 4. If IsDataDescriptor(desc) is true, return desc.[[Value]].
++        OwnPropertyLookup::Data(value) => Ok(value),
++        // 3. If desc is undefined, then
++        OwnPropertyLookup::Missing => prototype_get(obj, key, receiver, context),
++        // An accessor or an indexed property with a full descriptor needs the descriptor path.
++        OwnPropertyLookup::Descriptor => get_own_descriptor(obj, key, receiver, context),
++    }
++}
++
++/// The own-property lookup `OrdinaryGet` starts with, when it can prove `[[GetOwnProperty]]`
++/// is ordinary and the property map is therefore the source of truth for `key`.
++///
++/// Out of line so the hot path in `ordinary_get` keeps a small stack frame; the property map
++/// lookup inlines its hash probes and value cloning.
++#[inline(never)]
++fn own_property_lookup(
++    obj: &JsObject,
++    key: &PropertyKey,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> OwnPropertyLookup {
++    let borrowed = obj.borrow();
++    let properties = borrowed.properties();
++    if let PropertyKey::Index(index) = key {
++        properties.lookup_indexed(index.get())
++    } else {
++        properties.lookup_named_value(key, context.slot())
++    }
++}
++
++/// The descriptor path of `OrdinaryGet`: an exotic own property, an accessor, or an indexed
++/// property whose storage keeps a full descriptor.
++#[cold]
++#[inline(never)]
++fn get_own_descriptor(
++    obj: &JsObject,
++    key: &PropertyKey,
++    receiver: JsValue,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<JsValue> {
+     match obj.__get_own_property__(key, context)? {
+         // If desc is undefined, then
+-        None => {
+-            // a. Let parent be ? O.[[GetPrototypeOf]]().
+-            if let Some(parent) = obj.__get_prototype_of__(context)? {
+-                context.slot().set_not_cacheable_if_already_prototype();
+-                context.slot().attributes |= SlotAttributes::PROTOTYPE;
+-
+-                // c. Return ? parent.[[Get]](P, Receiver).
+-                parent.__get__(key, receiver, context)
++        None => prototype_get(obj, key, receiver, context),
++        Some(ref desc) => match desc.kind() {
++            // 4. If IsDataDescriptor(desc) is true, return desc.[[Value]].
++            DescriptorKind::Data {
++                value: Some(value), ..
++            } => Ok(value.clone()),
++            // 5. Assert: IsAccessorDescriptor(desc) is true.
++            // 6. Let getter be desc.[[Get]].
++            DescriptorKind::Accessor { get: Some(get), .. } if !get.is_undefined() => {
++                // 8. Return ? Call(getter, Receiver).
++                call_getter(get, &receiver, context)
+             }
+-            // b. If parent is null, return undefined.
+-            else {
+-                Ok(JsValue::undefined())
++            // 7. If getter is undefined, return undefined.
++            _ => Ok(JsValue::undefined()),
++        },
++    }
++}
++
++/// Invokes an accessor getter with the original receiver.
++#[cold]
++#[cfg_attr(not(test), inline(never))]
++#[cfg_attr(test, inline(always))]
++fn call_getter(
++    get: &JsValue,
++    receiver: &JsValue,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<JsValue> {
++    get.call(receiver, &[], context)
++}
++
++/// Dispatches `[[Get]]` to an exotic prototype.
++#[cold]
++#[inline(never)]
++fn dispatch_exotic_get(
++    obj: &JsObject,
++    key: &PropertyKey,
++    receiver: JsValue,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<JsValue> {
++    obj.__get__(key, receiver, context)
++}
++
++/// The result of walking an ordinary prototype chain without running JS.
++enum PrototypeLookup {
++    Value(JsValue),
++    Descriptor(JsObject),
++    Dispatch(JsObject),
++}
++
++/// Marks a hop into a prototype, matching the inline-cache slot that the descriptor path records.
++#[inline]
++fn mark_prototype_hop(context: &mut InternalMethodPropertyContext<'_>) {
++    context.slot().set_not_cacheable_if_already_prototype();
++    context.slot().attributes |= SlotAttributes::PROTOTYPE;
++}
++
++/// Looks up `key` on `parent` and continues up the ordinary prototype chain while it is
++/// ordinary data. Cold outcomes clone `parent` and are resolved after all borrows drop.
++#[inline(never)]
++fn lookup_prototype_chain(
++    parent: &JsObject,
++    key: &PropertyKey,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> PrototypeLookup {
++    if !has_ordinary_get(parent) {
++        return PrototypeLookup::Dispatch(parent.clone());
++    }
++    if !has_ordinary_get_own_property(parent) {
++        return PrototypeLookup::Descriptor(parent.clone());
++    }
++    match own_property_lookup(parent, key, context) {
++        OwnPropertyLookup::Data(value) => PrototypeLookup::Value(value),
++        OwnPropertyLookup::Descriptor => PrototypeLookup::Descriptor(parent.clone()),
++        OwnPropertyLookup::Missing => {
++            if !has_ordinary_get_prototype_of(parent) {
++                return PrototypeLookup::Dispatch(parent.clone());
+             }
++            let borrowed = parent.borrow();
++            let outcome = borrowed.properties().shape.with_prototype(|prototype| {
++                match prototype {
++                    None => PrototypeLookup::Value(JsValue::undefined()),
++                    Some(prototype) => {
++                        mark_prototype_hop(context);
++                        lookup_prototype_chain(prototype, key, context)
++                    }
++                }
++            });
++            drop(borrowed);
++            outcome
+         }
+-        Some(ref desc) => {
+-            match desc.kind() {
+-                // 4. If IsDataDescriptor(desc) is true, return desc.[[Value]].
+-                DescriptorKind::Data {
+-                    value: Some(value), ..
+-                } => Ok(value.clone()),
+-                // 5. Assert: IsAccessorDescriptor(desc) is true.
+-                // 6. Let getter be desc.[[Get]].
+-                DescriptorKind::Accessor { get: Some(get), .. } if !get.is_undefined() => {
+-                    // 8. Return ? Call(getter, Receiver).
+-                    get.call(&receiver, &[], context)
++    }
++}
++
++/// Resolves a prototype-chain lookup, running getters or exotic `[[Get]]` only after the
++/// prototype borrows have been released.
++#[inline]
++fn resolve_prototype_lookup(
++    lookup: PrototypeLookup,
++    key: &PropertyKey,
++    receiver: JsValue,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<JsValue> {
++    match lookup {
++        PrototypeLookup::Value(value) => Ok(value),
++        PrototypeLookup::Descriptor(obj) => get_own_descriptor(&obj, key, receiver, context),
++        PrototypeLookup::Dispatch(obj) => dispatch_exotic_get(&obj, key, receiver, context),
++    }
++}
++
++/// Step 3 of `OrdinaryGet`: the own property is absent, so delegate `[[Get]]` to the prototype.
++#[inline(never)]
++fn prototype_get(
++    obj: &JsObject,
++    key: &PropertyKey,
++    receiver: JsValue,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<JsValue> {
++    // a. Let parent be ? O.[[GetPrototypeOf]]().
++    let lookup = if has_ordinary_get_prototype_of(obj) {
++        let borrowed = obj.borrow();
++        let lookup = borrowed.properties().shape.with_prototype(|prototype| {
++            match prototype {
++                None => PrototypeLookup::Value(JsValue::undefined()),
++                Some(prototype) => {
++                    mark_prototype_hop(context);
++                    lookup_prototype_chain(prototype, key, context)
+                 }
+-                // 7. If getter is undefined, return undefined.
+-                _ => Ok(JsValue::undefined()),
++            }
++        });
++        drop(borrowed);
++        lookup
++    } else {
++        match obj.__get_prototype_of__(context)? {
++            // b. If parent is null, return undefined.
++            None => PrototypeLookup::Value(JsValue::undefined()),
++            Some(parent) => {
++                mark_prototype_hop(context);
++                lookup_prototype_chain(&parent, key, context)
+             }
+         }
+-    }
++    };
++
++    // c. Return ? parent.[[Get]](P, Receiver).
++    resolve_prototype_lookup(lookup, key, receiver, context)
+ }
+
+ /// Abstract optimization operation.
+@@ -819,39 +1045,24 @@ pub(crate) fn ordinary_set(
+     // OrdinarySetWithOwnDescriptor ( O, P, V, Receiver, ownDesc )
+     // https://tc39.es/ecma262/multipage/ordinary-and-exotic-objects-behaviours.html#sec-ordinarysetwithowndescriptor
+
+-    let mut has_own_desc = false;
+-
+-    // 1. Assert: IsPropertyKey(P) is true.
+-    let own_desc = if let Some(desc) = obj.__get_own_property__(&key, context)? {
+-        has_own_desc = true;
+-        desc
++    // An own writable data element on the receiver itself reduces to
++    // `Receiver.[[DefineOwnProperty]](P, { [[Value]]: V })` over the element already there, so
++    // the storage slot can take the value instead of two descriptors and their validation.
++    // The slot is only read by name-keyed inline caches, so this records nothing for it.
++    if let PropertyKey::Index(index) = &key
++        && receiver
++            .with_object(|receiver_object| JsObject::equals(obj, receiver_object))
++            .unwrap_or(false)
++        && overwrites_own_indexed_element(obj, index.get(), &value)
++    {
++        return Ok(true);
+     }
+-    // 2. If ownDesc is undefined, then
+-    // a. Let parent be ? O.[[GetPrototypeOf]]().
+-    // b. If parent is not null, then
+-    else if let Some(parent) = obj.__get_prototype_of__(context)? {
+-        context.slot().set_not_cacheable_if_already_prototype();
+-        context.slot().attributes |= SlotAttributes::PROTOTYPE;
+
+-        // i. Return ? parent.[[Set]](P, V, Receiver).
+-        return parent.__set__(key, value, receiver, context);
+-    }
+-    // c. Else,
+-    else {
+-        // It's not on prototype chain.
+-        context
+-            .slot()
+-            .attributes
+-            .remove(SlotAttributes::PROTOTYPE | SlotAttributes::NOT_CACHEABLE);
+-
+-        // i. Set ownDesc to the PropertyDescriptor { [[Value]]: undefined, [[Writable]]: true,
+-        // [[Enumerable]]: true, [[Configurable]]: true }.
+-        PropertyDescriptor::builder()
+-            .value(JsValue::undefined())
+-            .writable(true)
+-            .enumerable(true)
+-            .configurable(true)
+-            .build()
++    // 1. Assert: IsPropertyKey(P) is true.
++    let Some(own_desc) = obj.__get_own_property__(&key, context)? else {
++        // 2. If ownDesc is undefined, then delegate to the prototype chain or create a new
++        // data property.
++        return set_missing_own_property(obj, key, value, receiver, context);
+     };
+
+     // 3. If IsDataDescriptor(ownDesc) is true, then
+@@ -862,11 +1073,11 @@ pub(crate) fn ordinary_set(
+         }
+
+         // b. If Type(Receiver) is not Object, return false.
+-        let Some(receiver) = receiver.as_object() else {
++        let Some(receiver_object) = receiver.as_object() else {
+             return Ok(false);
+         };
+
+-        let obj_is_receiver = JsObject::equals(obj, &receiver);
++        let obj_is_receiver = JsObject::equals(obj, &receiver_object);
+
+         // NOTE(HaledOdat): If the object and receiver are not the same then it's not inline cacheable for now.
+         context
+@@ -874,42 +1085,134 @@ pub(crate) fn ordinary_set(
+             .attributes
+             .set(SlotAttributes::NOT_CACHEABLE, !obj_is_receiver);
+
+-        // OPTIMIZATION: If obj and receiver are the same, there's no need to call [[GetOwnProperty]](P)
+-        //              again because it was already performed above.
+-        let existing_descriptor = if has_own_desc && obj_is_receiver {
+-            Some(own_desc)
+-        } else {
+-            // c. Let existingDescriptor be ? Receiver.[[GetOwnProperty]](P).
+-            receiver.__get_own_property__(&key, context)?
+-        };
++        if !obj_is_receiver {
++            return set_data_on_receiver(obj, receiver_object, key, value, context);
++        }
+
+-        // d. If existingDescriptor is not undefined, then
+-        if let Some(ref existing_desc) = existing_descriptor {
+-            // i. If IsAccessorDescriptor(existingDescriptor) is true, return false.
+-            if existing_desc.is_accessor_descriptor() {
+-                return Ok(false);
+-            }
++        // OPTIMIZATION: If obj and receiver are the same, there's no need to call
++        // [[GetOwnProperty]](P) again because it was already performed above; `own_desc` is
++        // writable data, so the existing descriptor checks cannot fail.
++        // iii. Let valueDesc be the PropertyDescriptor { [[Value]]: V }.
++        // iv. Return ? Receiver.[[DefineOwnProperty]](P, valueDesc).
++        return receiver_object.__define_own_property__(&key, value_descriptor(value), context);
++    }
+
+-            // ii. If existingDescriptor.[[Writable]] is false, return false.
+-            if !existing_desc.expect_writable() {
+-                return Ok(false);
+-            }
++    // 4. Assert: IsAccessorDescriptor(ownDesc) is true.
++    debug_assert!(own_desc.is_accessor_descriptor());
+
+-            // iii. Let valueDesc be the PropertyDescriptor { [[Value]]: V }.
+-            // iv. Return ? Receiver.[[DefineOwnProperty]](P, valueDesc).
+-            return receiver.__define_own_property__(
+-                &key,
+-                PropertyDescriptor::builder().value(value).build(),
+-                context,
+-            );
++    // 5. Let setter be ownDesc.[[Set]].
++    set_accessor(&own_desc, receiver, value, context)
++}
++
++/// Kitesurf: build the `{ [[Value]]: value }` descriptor for `OrdinarySet`'s define step.
++#[inline(never)]
++fn value_descriptor(value: JsValue) -> PropertyDescriptor {
++    PropertyDescriptor::builder().value(value).build()
++}
++
++/// The missing-own-property branch of `OrdinarySet`: walk the prototype chain or define a new
++/// data property on the receiver.
++#[cold]
++#[inline(never)]
++fn set_missing_own_property(
++    obj: &JsObject,
++    key: PropertyKey,
++    value: JsValue,
++    receiver: JsValue,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<bool> {
++    // 2. If ownDesc is undefined, then
++    // a. Let parent be ? O.[[GetPrototypeOf]]().
++    if let Some(parent) = obj.__get_prototype_of__(context)? {
++        context.slot().set_not_cacheable_if_already_prototype();
++        context.slot().attributes |= SlotAttributes::PROTOTYPE;
++
++        // b. If parent is not null, then
++        // i. Return ? parent.[[Set]](P, V, Receiver).
++        return parent.__set__(key, value, receiver, context);
++    }
++
++    // c. Else,
++    // It's not on prototype chain.
++    context
++        .slot()
++        .attributes
++        .remove(SlotAttributes::PROTOTYPE | SlotAttributes::NOT_CACHEABLE);
++
++    // i. Set ownDesc to the PropertyDescriptor { [[Value]]: undefined, [[Writable]]: true,
++    // [[Enumerable]]: true, [[Configurable]]: true }.
++    let own_desc = PropertyDescriptor::builder()
++        .value(JsValue::undefined())
++        .writable(true)
++        .enumerable(true)
++        .configurable(true)
++        .build();
++    debug_assert!(own_desc.is_data_descriptor());
++    debug_assert!(own_desc.expect_writable());
++
++    // b. If Type(Receiver) is not Object, return false.
++    let Some(receiver_object) = receiver.as_object() else {
++        return Ok(false);
++    };
++
++    set_data_on_receiver(obj, receiver_object, key, value, context)
++}
++
++/// The data-descriptor branch of `OrdinarySet` when the receiver may differ from `obj`, so its
++/// own property must be inspected before defining or creating the property.
++#[cold]
++#[inline(never)]
++fn set_data_on_receiver(
++    obj: &JsObject,
++    receiver: JsObject,
++    key: PropertyKey,
++    value: JsValue,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<bool> {
++    let obj_is_receiver = JsObject::equals(obj, &receiver);
++    context
++        .slot()
++        .attributes
++        .set(SlotAttributes::NOT_CACHEABLE, !obj_is_receiver);
++
++    // c. Let existingDescriptor be ? Receiver.[[GetOwnProperty]](P).
++    if let Some(ref existing_desc) = receiver.__get_own_property__(&key, context)? {
++        // d. If existingDescriptor is not undefined, then
++        // i. If IsAccessorDescriptor(existingDescriptor) is true, return false.
++        if existing_desc.is_accessor_descriptor() {
++            return Ok(false);
++        }
++
++        // ii. If existingDescriptor.[[Writable]] is false, return false.
++        if !existing_desc.expect_writable() {
++            return Ok(false);
+         }
+
+-        // e. Else
+-        // i. Assert: Receiver does not currently have a property P.
+-        // ii. Return ? CreateDataProperty(Receiver, P, V).
+-        return receiver.create_data_property_with_slot(key, value, context);
++        // iii. Let valueDesc be the PropertyDescriptor { [[Value]]: V }.
++        // iv. Return ? Receiver.[[DefineOwnProperty]](P, valueDesc).
++        return receiver.__define_own_property__(
++            &key,
++            PropertyDescriptor::builder().value(value).build(),
++            context,
++        );
+     }
+
++    // e. Else
++    // i. Assert: Receiver does not currently have a property P.
++    // ii. Return ? CreateDataProperty(Receiver, P, V).
++    receiver.create_data_property_with_slot(key, value, context)
++}
++
++/// The accessor branch of `OrdinarySet`: invoke the setter with the receiver, if present.
++#[cold]
++#[cfg_attr(not(test), inline(never))]
++#[cfg_attr(test, inline(always))]
++fn set_accessor(
++    own_desc: &PropertyDescriptor,
++    receiver: JsValue,
++    value: JsValue,
++    context: &mut InternalMethodPropertyContext<'_>,
++) -> JsResult<bool> {
+     // 4. Assert: IsAccessorDescriptor(ownDesc) is true.
+     debug_assert!(own_desc.is_accessor_descriptor());
+
+@@ -927,6 +1230,137 @@ pub(crate) fn ordinary_set(
+     }
+ }
+
++/// Whether `obj`'s own indexed data element can take `value` in place.
++///
++/// Needs the ordinary `[[GetOwnProperty]]`, so the indexed storage is the own property, and an
++/// `[[DefineOwnProperty]]` that only rewrites the value: the ordinary one, or an array's for an
++/// element below `length`, which cannot change `length`.
++#[inline(never)]
++fn overwrites_own_indexed_element(obj: &JsObject, index: u32, value: &JsValue) -> bool {
++    let methods = obj.vtable();
++    if !has_ordinary_get_own_property(obj) {
++        return false;
++    }
++    if !obj.is_array()
++        && !std::ptr::fn_addr_eq(
++            methods.__define_own_property__,
++            ORDINARY_INTERNAL_METHODS.__define_own_property__,
++        )
++    {
++        return false;
++    }
++
++    obj.borrow_mut()
++        .properties_mut()
++        .overwrite_indexed_data_value(index, value)
++}
++
++/// The own `length` of an array that is a writable data property holding an integral value in
++/// `[0, 2^32 - 1]`, as its storage slot index and its value.
++///
++/// `Array.prototype.push`, `Array.prototype.pop` and `SetPropertyByValue` can then replace that
++/// slot in place instead of going through `[[Set]]`. `None` for an accessor, a non-writable
++/// `length`, and a value that is not an array index, so the caller keeps the slow path that
++/// reports those cases.
++pub(crate) fn writable_own_length(properties: &PropertyMap) -> Option<(usize, u32)> {
++    let slot = if let Some(shared) = properties.shape.as_shared() {
++        shared.lookup_length()?
++    } else {
++        lookup_length_non_shared(&properties.shape)?
++    };
++    if slot.attributes.is_accessor_descriptor()
++        || !slot.attributes.contains(SlotAttributes::WRITABLE)
++    {
++        return None;
++    }
++    let length = properties.storage.get(slot.index as usize)?;
++    Some((slot.index as usize, own_length_to_u32(length)?))
++}
++
++/// Converts an array `length` value to a `u32`, with the `Float64` case out of line.
++#[inline]
++fn own_length_to_u32(length: &JsValue) -> Option<u32> {
++    if let Some(length) = length.as_integer32() {
++        return u32::try_from(length).ok();
++    }
++    own_length_to_u32_float(length)
++}
++
++/// An array's `length` is `Integer32` up to `i32::MAX` and a `Float64` above it.
++#[cold]
++#[inline(never)]
++fn own_length_to_u32_float(length: &JsValue) -> Option<u32> {
++    let number = length.as_number()?;
++    if number.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&number) {
++        return None;
++    }
++    Some(number as u32)
++}
++
++#[cold]
++#[inline(never)]
++fn lookup_length_non_shared(shape: &Shape) -> Option<Slot> {
++    shape.lookup(&PropertyKey::from(StaticJsStrings::LENGTH))
++}
++
++/// Whether the indexed-property storage holds no element at all.
++pub(crate) fn has_no_indexed_properties(indexed: &IndexedProperties) -> bool {
++    match indexed {
++        IndexedProperties::DenseI32(elements) => elements.is_empty(),
++        IndexedProperties::DenseF64(elements) => elements.is_empty(),
++        IndexedProperties::DenseElement(elements) => elements.is_empty(),
++        IndexedProperties::SparseElement(elements) => elements.is_empty(),
++        IndexedProperties::SparseProperty(elements) => elements.is_empty(),
++    }
++}
++
++/// The length of the dense indexed-property storage, or `None` for sparse storage.
++pub(crate) fn dense_length(indexed: &IndexedProperties) -> Option<usize> {
++    match indexed {
++        IndexedProperties::DenseI32(elements) => Some(elements.len()),
++        IndexedProperties::DenseF64(elements) => Some(elements.len()),
++        IndexedProperties::DenseElement(elements) => Some(elements.len()),
++        _ => None,
++    }
++}
++
++/// Whether every object in `object`'s prototype chain has ordinary internal methods and no
++/// indexed properties, so `ordinary_set`'s walk cannot find a setter or a non-writable element
++/// under the index, and `Array.prototype.push` cannot be intercepted either. Both `[[Get]]`
++/// and `[[GetOwnProperty]]` must be the ordinary functions: a `String` object answers index
++/// keys from its string data while keeping an ordinary `[[Get]]`, so the `[[GetOwnProperty]]`
++/// check is the one that excludes it. A `null` prototype ends the walk, and a chain longer
++/// than four hops falls back.
++pub(crate) fn proto_chain_has_no_indexed_props(object: &JsObject) -> bool {
++    /// The `[[Get]]` slot an ordinary object carries, named so the comparison can use it.
++    const ORDINARY_GET: fn(
++        &JsObject,
++        &PropertyKey,
++        JsValue,
++        &mut InternalMethodPropertyContext<'_>,
++    ) -> JsResult<JsValue> = ordinary_get;
++
++    const MAX_HOPS: usize = 4;
++
++    let mut prototype = object.prototype();
++    for _ in 0..MAX_HOPS {
++        let Some(current) = prototype else {
++            return true;
++        };
++        if !std::ptr::fn_addr_eq(current.vtable().__get__, ORDINARY_GET)
++            || !has_ordinary_get_own_property(&current)
++        {
++            return false;
++        }
++        let borrowed = current.borrow();
++        if !has_no_indexed_properties(&borrowed.properties().indexed_properties) {
++            return false;
++        }
++        prototype = borrowed.prototype();
++    }
++    prototype.is_none()
++}
++
+ /// Abstract operation `OrdinaryDelete`.
+ ///
+ /// More information:
+diff --git a/src/object/internal_methods/string.rs b/src/object/internal_methods/string.rs
+index 11a6021..7648308 100644
+--- a/src/object/internal_methods/string.rs
++++ b/src/object/internal_methods/string.rs
+@@ -62,7 +62,7 @@ pub(crate) fn string_exotic_define_own_property(
+     // 3. If stringDesc is not undefined, then
+     if let Some(string_desc) = string_desc {
+         // a. Let extensible be S.[[Extensible]].
+-        let extensible = obj.borrow().extensible;
++        let extensible = obj.borrow().extensible();
+         // b. Return ! IsCompatiblePropertyDescriptor(extensible, Desc, stringDesc).
+         Ok(super::is_compatible_property_descriptor(
+             extensible,
+@@ -95,13 +95,39 @@ pub(crate) fn string_exotic_own_property_keys(
+     // 4. Let len be the length of str.
+     let len = string.len();
+
++    // 1. Let keys be a new empty List.
++    let mut keys = collect_string_index_keys(obj, len);
++
++    // 7-8. Append ordinary string and symbol keys.
++    append_ordinary_property_keys(&mut keys, obj);
++
++    // 9. Return keys.
++    Ok(keys)
++}
++
++#[inline(never)]
++fn collect_string_index_keys(obj: &JsObject, len: usize) -> Vec<PropertyKey> {
+     // 1. Let keys be a new empty List.
+     let mut keys = Vec::with_capacity(len);
+
++    // 5. Add the length index keys.
++    extend_string_length_keys(&mut keys, len);
++
++    // 6. Add any remaining index keys.
++    append_remaining_index_keys(&mut keys, obj, len);
++
++    keys
++}
++
++#[inline(never)]
++fn extend_string_length_keys(keys: &mut Vec<PropertyKey>, len: usize) {
+     // 5. For each integer i starting with 0 such that i < len, in ascending order, do
+     //      a. Add ! ToString(𝔽(i)) as the last element of keys.
+     keys.extend((0..len).map(Into::into));
++}
+
++#[inline(never)]
++fn append_remaining_index_keys(keys: &mut Vec<PropertyKey>, obj: &JsObject, len: usize) {
+     // 6. For each own property key P of O such that P is an array index
+     // and ! ToIntegerOrInfinity(P) ≥ len, in ascending numeric index order, do
+     //      a. Add P as the last element of keys.
+@@ -113,7 +139,10 @@ pub(crate) fn string_exotic_own_property_keys(
+         .collect();
+     remaining_indices.sort_unstable();
+     keys.extend(remaining_indices.into_iter().map(Into::into));
++}
+
++#[inline(never)]
++fn append_ordinary_property_keys(keys: &mut Vec<PropertyKey>, obj: &JsObject) {
+     // 7. For each own property key P of O such that Type(P) is String and P is not
+     // an array index, in ascending chronological order of property creation, do
+     //      a. Add P as the last element of keys.
+@@ -122,9 +151,6 @@ pub(crate) fn string_exotic_own_property_keys(
+     // chronological order of property creation, do
+     //      a. Add P as the last element of keys.
+     keys.extend(obj.borrow().properties.shape.keys());
+-
+-    // 9. Return keys.
+-    Ok(keys)
+ }
+
+ /// `StringGetOwnProperty` abstract operation
+diff --git a/src/object/jsobject.rs b/src/object/jsobject.rs
+index d1cdcbf..9d06091 100644
+--- a/src/object/jsobject.rs
++++ b/src/object/jsobject.rs
+@@ -3,9 +3,9 @@
+ //! The `JsObject` is a garbage collected Object.
+
+ use super::{
+-    JsPrototype, NativeObject, Object, ObjectData, PrivateName, PropertyMap,
++    IndexedProperties, JsPrototype, NativeObject, Object, ObjectData, PrivateName, PropertyMap,
+     internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS},
+-    shape::RootShape,
++    shape::{RootShape, SharedShape, slot::SlotAttributes},
+ };
+ use crate::{
+     Context, JsData, JsResult, JsString, JsSymbol, JsValue,
+@@ -17,7 +17,7 @@ use crate::{
+     context::intrinsics::Intrinsics,
+     error::JsNativeError,
+     js_error, js_string,
+-    property::{PropertyDescriptor, PropertyKey},
++    property::{PropertyDescriptor, PropertyDescriptorBuilder, PropertyKey},
+     value::PreferredType,
+ };
+ use boa_gc::{self, Finalize, Gc, GcRef, GcRefCell, GcRefMut, Trace, WeakGc};
+@@ -127,6 +127,8 @@ impl JsObject {
+         object: Object<T>,
+         vtable: &'static InternalObjectMethods,
+     ) -> Self {
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::objects(1);
+         let inner = Gc::new(VTableObject {
+             object: GcRefCell::new(object),
+             vtable,
+@@ -213,11 +215,12 @@ impl JsObject {
+         data: T,
+     ) -> Self {
+         let internal_methods = data.internal_methods();
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::objects(1);
+         let inner = Gc::new(VTableObject {
+             object: GcRefCell::new(Object {
+                 data: ObjectData::new(data),
+                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
+-                extensible: true,
+                 private_elements: ThinVec::new(),
+             }),
+             vtable: internal_methods,
+@@ -239,6 +242,8 @@ impl JsObject {
+         data: T,
+     ) -> JsObject<T> {
+         let internal_methods = data.internal_methods();
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::objects(1);
+         let inner = Gc::new(VTableObject {
+             object: GcRefCell::new(Object {
+                 data: ObjectData::new(data),
+@@ -246,7 +251,30 @@ impl JsObject {
+                     root_shape,
+                     prototype.into(),
+                 ),
+-                extensible: true,
++                private_elements: ThinVec::new(),
++            }),
++            vtable: internal_methods,
++        });
++
++        JsObject { inner }
++    }
++
++    /// Creates a new object from a shared shape that already has its prototype set.
++    ///
++    /// Unlike [`Self::from_proto_and_data_with_shared_shape`], this skips the
++    /// prototype transition, so the caller must pass a shape whose prototype is
++    /// the one the new object should have. The new object starts with an empty
++    /// property storage; embedders that pre-cache a shape use this to avoid the
++    /// `change_prototype_transition` lookup.
++    #[must_use]
++    pub fn from_shared_shape_and_data<T: NativeObject>(shape: SharedShape, data: T) -> JsObject<T> {
++        let internal_methods = data.internal_methods();
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::objects(1);
++        let inner = Gc::new(VTableObject {
++            object: GcRefCell::new(Object {
++                data: ObjectData::new(data),
++                properties: PropertyMap::new(shape.into(), IndexedProperties::default()),
+                 private_elements: ThinVec::new(),
+             }),
+             vtable: internal_methods,
+@@ -683,18 +711,47 @@ impl JsObject {
+     /// - [ECMAScript reference][spec]
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-topropertydescriptor
++    #[inline(never)]
+     pub fn to_property_descriptor(&self, context: &mut Context) -> JsResult<PropertyDescriptor> {
+         // 1 is implemented on the method `to_property_descriptor` of value
+
+         // 2. Let desc be a new Property Descriptor that initially has no fields.
+-        let mut desc = PropertyDescriptor::builder();
++        let mut desc = PropertyDescriptorBuilder::default();
++        self.read_property_descriptor_data_fields(&mut desc, context)?;
+
++        // 11-16. Read and validate the accessor fields and return desc.
++        self.finish_property_descriptor(&mut desc, context)?;
++        Ok(desc.build())
++    }
++
++    #[inline(never)]
++    fn finish_property_descriptor(
++        &self,
++        desc: &mut PropertyDescriptorBuilder,
++        context: &mut Context,
++    ) -> JsResult<()> {
++        // 11-14. Read and validate the accessor fields.
++        let (get, set) = self.read_property_descriptor_accessor_fields(context)?;
++
++        // 15. If desc.[[Get]] is present or desc.[[Set]] is present, then ...
++        Self::validate_property_descriptor_kind(desc, get.as_ref(), set.as_ref())?;
++
++        *desc = std::mem::take(desc).maybe_get(get).maybe_set(set);
++        Ok(())
++    }
++
++    #[inline(never)]
++    fn read_property_descriptor_data_fields(
++        &self,
++        desc: &mut PropertyDescriptorBuilder,
++        context: &mut Context,
++    ) -> JsResult<()> {
+         // 3. Let hasEnumerable be ? HasProperty(Obj, "enumerable").
+         // 4. If hasEnumerable is true, then ...
+         if let Some(enumerable) = self.try_get(js_string!("enumerable"), context)? {
+             // a. Let enumerable be ! ToBoolean(? Get(Obj, "enumerable")).
+             // b. Set desc.[[Enumerable]] to enumerable.
+-            desc = desc.enumerable(enumerable.to_boolean());
++            *desc = std::mem::take(desc).enumerable(enumerable.to_boolean());
+         }
+
+         // 5. Let hasConfigurable be ? HasProperty(Obj, "configurable").
+@@ -702,7 +759,7 @@ impl JsObject {
+         if let Some(configurable) = self.try_get(js_string!("configurable"), context)? {
+             // a. Let configurable be ! ToBoolean(? Get(Obj, "configurable")).
+             // b. Set desc.[[Configurable]] to configurable.
+-            desc = desc.configurable(configurable.to_boolean());
++            *desc = std::mem::take(desc).configurable(configurable.to_boolean());
+         }
+
+         // 7. Let hasValue be ? HasProperty(Obj, "value").
+@@ -710,7 +767,7 @@ impl JsObject {
+         if let Some(value) = self.try_get(js_string!("value"), context)? {
+             // a. Let value be ? Get(Obj, "value").
+             // b. Set desc.[[Value]] to value.
+-            desc = desc.value(value);
++            *desc = std::mem::take(desc).value(value);
+         }
+
+         // 9. Let hasWritable be ? HasProperty(Obj, ).
+@@ -718,9 +775,17 @@ impl JsObject {
+         if let Some(writable) = self.try_get(js_string!("writable"), context)? {
+             // a. Let writable be ! ToBoolean(? Get(Obj, "writable")).
+             // b. Set desc.[[Writable]] to writable.
+-            desc = desc.writable(writable.to_boolean());
++            *desc = std::mem::take(desc).writable(writable.to_boolean());
+         }
+
++        Ok(())
++    }
++
++    #[inline(never)]
++    fn read_property_descriptor_accessor_fields(
++        &self,
++        context: &mut Context,
++    ) -> JsResult<(Option<JsValue>, Option<JsValue>)> {
+         // 11. Let hasGet be ? HasProperty(Obj, "get").
+         // 12. If hasGet is true, then
+         // 12.a. Let getter be ? Get(Obj, "get").
+@@ -755,9 +820,18 @@ impl JsObject {
+             None
+         };
+
++        Ok((get, set))
++    }
++
++    #[inline(never)]
++    fn validate_property_descriptor_kind(
++        desc: &PropertyDescriptorBuilder,
++        get: Option<&JsValue>,
++        set: Option<&JsValue>,
++    ) -> JsResult<()> {
+         // 15. If desc.[[Get]] is present or desc.[[Set]] is present, then ...
+         // a. If desc.[[Value]] is present or desc.[[Writable]] is present, throw a TypeError exception.
+-        if get.as_ref().or(set.as_ref()).is_some() && desc.inner().is_data_descriptor() {
++        if (get.is_some() || set.is_some()) && desc.inner().is_data_descriptor() {
+             return Err(JsNativeError::typ()
+                 .with_message(
+                     "Invalid property descriptor.\
+@@ -766,10 +840,7 @@ Cannot both specify accessors and a value or writable attribute",
+                 .into());
+         }
+
+-        desc = desc.maybe_get(get).maybe_set(set);
+-
+-        // 16. Return desc.
+-        Ok(desc.build())
++        Ok(())
+     }
+
+     // Allow lint, false positive.
+@@ -786,6 +857,66 @@ Cannot both specify accessors and a value or writable attribute",
+         None
+     }
+
++    /// Visits the own enumerable properties of an ordinary object whose values are data slots.
++    /// Returns `false` when the generic algorithms must run instead: an exotic object, an object
++    /// with indexed properties, a unique shape, or an enumerable accessor. A data slot cannot run
++    /// JavaScript, so a collected snapshot equals reading each property in turn.
++    pub(crate) fn visit_enumerable_own_data_properties(
++        &self,
++        mut visit: impl FnMut(PropertyKey, &JsValue),
++    ) -> bool {
++        if !self.is_ordinary() {
++            return false;
++        }
++
++        let object = self.borrow();
++        let properties = object.properties();
++        let Some(shared) = properties.shape.as_shared() else {
++            return false;
++        };
++        if properties.index_property_keys().next().is_some() {
++            return false;
++        }
++
++        let count = shared.property_count() as usize;
++        if count == 0 {
++            return true;
++        }
++
++        let table = shared.property_table().inner().borrow();
++        let entries = &table.keys[..count];
++        let mut has_symbol = false;
++        for (key, slot) in entries {
++            if matches!(key, PropertyKey::Symbol(_)) {
++                has_symbol = true;
++                continue;
++            }
++            if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
++                continue;
++            }
++            if slot.attributes.is_accessor_descriptor() {
++                return false;
++            }
++            visit(key.clone(), &properties.storage[slot.index as usize]);
++        }
++        if has_symbol {
++            for (key, slot) in entries {
++                if !matches!(key, PropertyKey::Symbol(_)) {
++                    continue;
++                }
++                if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
++                    continue;
++                }
++                if slot.attributes.is_accessor_descriptor() {
++                    return false;
++                }
++                visit(key.clone(), &properties.storage[slot.index as usize]);
++            }
++        }
++
++        true
++    }
++
+     /// Casts to a `BufferObject` if the object is an `ArrayBuffer` or a `SharedArrayBuffer`.
+     #[inline]
+     pub(crate) fn into_buffer_object(self) -> Result<BufferObject, JsObject> {
+@@ -959,7 +1090,7 @@ impl<T: NativeObject> JsObject<T> {
+     ///
+     /// Panics if the object is currently mutably borrowed.
+     pub(crate) fn extensible(&self) -> bool {
+-        self.borrow().extensible
++        self.borrow().extensible()
+     }
+
+     /// Set the prototype of the object.
+@@ -1084,6 +1215,8 @@ impl<T: NativeObject> JsObject<T> {
+     /// ```
+     pub fn new<O: Into<Option<JsObject>>>(root_shape: &RootShape, prototype: O, data: T) -> Self {
+         let internal_methods = data.internal_methods();
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::objects(1);
+         let inner = Gc::new(VTableObject {
+             object: GcRefCell::new(Object {
+                 data: ObjectData::new(data),
+@@ -1091,7 +1224,6 @@ impl<T: NativeObject> JsObject<T> {
+                     root_shape,
+                     prototype.into(),
+                 ),
+-                extensible: true,
+                 private_elements: ThinVec::new(),
+             }),
+             vtable: internal_methods,
+@@ -1119,11 +1251,12 @@ impl<T: NativeObject> JsObject<T> {
+     /// ```
+     pub fn new_unique<O: Into<Option<JsObject>>>(prototype: O, data: T) -> Self {
+         let internal_methods = data.internal_methods();
++        #[cfg(ks_boa_counts)]
++        crate::ks_counts::objects(1);
+         let inner = Gc::new(VTableObject {
+             object: GcRefCell::new(Object {
+                 data: ObjectData::new(data),
+                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
+-                extensible: true,
+                 private_elements: ThinVec::new(),
+             }),
+             vtable: internal_methods,
+diff --git a/src/object/mod.rs b/src/object/mod.rs
+index 258da69..d08865c 100644
+--- a/src/object/mod.rs
++++ b/src/object/mod.rs
+@@ -58,7 +58,7 @@ pub type JsPrototype = Option<JsObject>;
+ /// The internal storage of an object's property values.
+ ///
+ /// The [`shape::Shape`] contains the property names and attributes.
+-pub(crate) type ObjectStorage = Vec<JsValue>;
++pub type ObjectStorage = Vec<JsValue>;
+
+ /// This trait allows Rust types to be passed around as objects.
+ ///
+@@ -173,8 +173,6 @@ impl dyn NativeObject {
+ pub struct Object<T: ?Sized> {
+     /// The collection of properties contained in the object
+     pub(crate) properties: PropertyMap,
+-    /// Whether it can have new properties added to it.
+-    pub(crate) extensible: bool,
+     /// The `[[PrivateElements]]` internal slot.
+     private_elements: ThinVec<(PrivateName, PrivateElement)>,
+     /// The inner object data
+@@ -185,13 +183,16 @@ impl<T: Default> Default for Object<T> {
+     fn default() -> Self {
+         Self {
+             properties: PropertyMap::default(),
+-            extensible: true,
+             private_elements: ThinVec::new(),
+             data: ObjectData::default(),
+         }
+     }
+ }
+
++// Every JS object pays for this layout; 32-bit targets must keep it at 32 bytes.
++#[cfg(target_pointer_width = "32")]
++const _: () = assert!(size_of::<Object<OrdinaryObject>>() <= 32);
++
+ /// A Private Name.
+ #[derive(Clone, Debug, PartialEq, Eq, Trace, Finalize)]
+ pub struct PrivateName {
+@@ -264,8 +265,9 @@ impl<T: ?Sized> Object<T> {
+     #[track_caller]
+     pub fn set_prototype<O: Into<JsPrototype>>(&mut self, prototype: O) -> bool {
+         let prototype = prototype.into();
+-        if self.extensible {
+-            self.properties.shape = self.properties.shape.change_prototype_transition(prototype);
++        if self.extensible() {
++            self.properties
++                .replace_shape(self.properties.shape.change_prototype_transition(prototype));
+             true
+         } else {
+             // If target is non-extensible, [[SetPrototypeOf]] must return false
+@@ -274,6 +276,19 @@ impl<T: ?Sized> Object<T> {
+         }
+     }
+
++    /// Returns `true` if new properties can be added to this object.
++    #[inline]
++    #[must_use]
++    pub fn extensible(&self) -> bool {
++        self.properties.extensible()
++    }
++
++    /// Sets whether new properties can be added to this object.
++    #[inline]
++    pub fn set_extensible(&mut self, extensible: bool) {
++        self.properties.set_extensible(extensible);
++    }
++
+     /// Returns the properties of the object.
+     #[inline]
+     #[must_use]
+@@ -631,13 +646,11 @@ impl<'ctx> ConstructorBuilder<'ctx> {
+             constructor_object: Object {
+                 data: ObjectData::new(OrdinaryObject),
+                 properties: PropertyMap::default(),
+-                extensible: true,
+                 private_elements: ThinVec::new(),
+             },
+             prototype: Object {
+                 data: ObjectData::new(OrdinaryObject),
+                 properties: PropertyMap::default(),
+-                extensible: true,
+                 private_elements: ThinVec::new(),
+             },
+             length: 0,
+@@ -903,7 +916,6 @@ impl<'ctx> ConstructorBuilder<'ctx> {
+             let internal_methods = data.internal_methods();
+             let mut constructor = Object {
+                 properties: self.constructor_object.properties,
+-                extensible: self.constructor_object.extensible,
+                 private_elements: self.constructor_object.private_elements,
+                 data: ObjectData::new(data),
+             };
+diff --git a/src/object/operations.rs b/src/object/operations.rs
+index 9ddb438..b683d49 100644
+--- a/src/object/operations.rs
++++ b/src/object/operations.rs
+@@ -1,8 +1,8 @@
+-use super::internal_methods::InternalMethodPropertyContext;
++use super::internal_methods::{CallValue, InternalMethodCallContext, InternalMethodPropertyContext};
+ use crate::js_error;
+ use crate::value::JsVariant;
+ use crate::{
+-    Context, JsExpect, JsResult, JsSymbol, JsValue,
++    Context, JsExpect, JsResult, JsString, JsSymbol, JsValue,
+     builtins::{
+         Array, Proxy,
+         function::{BoundFunction, ClassFieldDefinition, OrdinaryFunction, set_function_name},
+@@ -52,6 +52,213 @@ impl IntegrityLevel {
+     }
+ }
+
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[cold]
++#[inline(never)]
++fn missing_call_frame_err() -> crate::JsError {
++    crate::error::PanicError::new("frame must exist").into()
++}
++
++/// Resolves a `Pending` call chain off the `Ready`/`Complete` hot path.
++#[cold]
++#[inline(never)]
++fn resolve_pending(call: CallValue, context: &mut Context) -> JsResult<bool> {
++    call.resolve(context)
++}
++
++/// Prevents extensions and snapshots the object's own keys, or `None` when not extensible.
++#[inline(never)]
++fn integrity_keys(
++    object: &JsObject,
++    context: &mut Context,
++) -> JsResult<Option<Vec<PropertyKey>>> {
++    let status = object.__prevent_extensions__(&mut InternalMethodPropertyContext::new(context))?;
++    if !status {
++        return Ok(None);
++    }
++    Ok(Some(object.__own_property_keys__(
++        &mut InternalMethodPropertyContext::new(context),
++    )?))
++}
++
++/// Whether an own property exists and is an accessor descriptor.
++#[inline(never)]
++fn own_property_is_accessor(
++    object: &JsObject,
++    key: &PropertyKey,
++    context: &mut Context,
++) -> JsResult<Option<bool>> {
++    match object.__get_own_property__(key, &mut InternalMethodPropertyContext::new(context)) {
++        Ok(Some(descriptor)) => Ok(Some(descriptor.is_accessor_descriptor())),
++        Ok(None) => Ok(None),
++        Err(err) => Err(err),
++    }
++}
++
++/// Defines a property as non-configurable, and optionally non-writable for data properties.
++#[inline(never)]
++fn define_integrity_property(
++    object: &JsObject,
++    key: PropertyKey,
++    freeze_data: bool,
++    context: &mut Context,
++) -> JsResult<()> {
++    let descriptor = if freeze_data {
++        PropertyDescriptor::builder()
++            .configurable(false)
++            .writable(false)
++            .build()
++    } else {
++        PropertyDescriptor::builder().configurable(false).build()
++    };
++    object.define_property_or_throw(key, descriptor, context)?;
++    Ok(())
++}
++
++/// Marks every key non-configurable.
++#[inline(never)]
++fn seal_property_keys(
++    object: &JsObject,
++    keys: Vec<PropertyKey>,
++    context: &mut Context,
++) -> JsResult<()> {
++    for key in keys {
++        define_integrity_property(object, key, false, context)?;
++    }
++    Ok(())
++}
++
++/// Freezes one own property when it is still present.
++#[inline(never)]
++fn freeze_property(
++    object: &JsObject,
++    key: PropertyKey,
++    context: &mut Context,
++) -> JsResult<()> {
++    match own_property_is_accessor(object, &key, context) {
++        Ok(Some(true)) => define_integrity_property(object, key, false, context),
++        Ok(Some(false)) => define_integrity_property(object, key, true, context),
++        Ok(None) => Ok(()),
++        Err(err) => Err(err),
++    }
++}
++
++/// Freezes every own property in `keys`.
++#[inline(never)]
++fn freeze_property_keys(
++    object: &JsObject,
++    keys: Vec<PropertyKey>,
++    context: &mut Context,
++) -> JsResult<()> {
++    for key in keys {
++        freeze_property(object, key, context)?;
++    }
++    Ok(())
++}
++
++/// Kitesurf: string form of an own property key for `EnumerableOwnPropertyNames`.
++#[inline]
++fn property_key_to_js_string(key: &PropertyKey) -> Option<JsString> {
++    match key {
++        PropertyKey::String(string) => Some(string.clone()),
++        PropertyKey::Index(index) => Some(indexed_property_key_string(index.get())),
++        PropertyKey::Symbol(_) => None,
++    }
++}
++
++/// Kitesurf: string for an indexed own property key.
++#[cold]
++#[inline(never)]
++fn indexed_property_key_string(index: u32) -> JsString {
++    index.to_string().into()
++}
++
++/// Kitesurf: own enumerable data properties of an ordinary shared-shape object.
++#[inline(never)]
++fn fast_enumerable_own_property_names(
++    obj: &JsObject,
++    kind: PropertyNameKind,
++    context: &mut Context,
++) -> Option<Vec<JsValue>> {
++    let mut properties = Vec::new();
++    let visited = obj.visit_enumerable_own_data_properties(|key, value| {
++        let key_str = match key {
++            PropertyKey::String(string) => string,
++            PropertyKey::Index(index) => indexed_property_key_string(index.get()),
++            PropertyKey::Symbol(_) => return,
++        };
++        match kind {
++            PropertyNameKind::Key => properties.push(key_str.into()),
++            PropertyNameKind::Value => properties.push(value.clone()),
++            PropertyNameKind::KeyAndValue => {
++                properties.push(create_key_value_entry(key_str, value.clone(), context).into());
++            }
++        }
++    });
++    visited.then_some(properties)
++}
++
++/// Kitesurf: `[key, value]` entry array for `EnumerableOwnPropertyNames`.
++#[inline(never)]
++fn create_key_value_entry(key: JsString, value: JsValue, context: &mut Context) -> JsValue {
++    Array::create_array_from_list([key.into(), value], context).into()
++}
++
++/// Kitesurf: whether `key` is an own enumerable property of `obj`.
++#[inline(never)]
++fn is_enumerable_own_property(
++    obj: &JsObject,
++    key: &PropertyKey,
++    context: &mut Context,
++) -> JsResult<bool> {
++    let desc = obj.__get_own_property__(key, &mut InternalMethodPropertyContext::new(context))?;
++    Ok(desc.is_some_and(|desc| desc.expect_enumerable()))
++}
++
++/// Kitesurf: per-key step of the generic `EnumerableOwnPropertyNames` loop.
++#[inline(never)]
++fn collect_enumerable_own_property(
++    obj: &JsObject,
++    key: PropertyKey,
++    kind: PropertyNameKind,
++    properties: &mut Vec<JsValue>,
++    context: &mut Context,
++) -> JsResult<()> {
++    let Some(key_str) = property_key_to_js_string(&key) else {
++        return Ok(());
++    };
++    if !is_enumerable_own_property(obj, &key, context)? {
++        return Ok(());
++    }
++    match kind {
++        PropertyNameKind::Key => properties.push(key_str.into()),
++        PropertyNameKind::Value => {
++            let value = obj.get(key, context)?;
++            properties.push(value);
++        }
++        PropertyNameKind::KeyAndValue => {
++            let value = obj.get(key, context)?;
++            properties.push(create_key_value_entry(key_str, value, context).into());
++        }
++    }
++    Ok(())
++}
++
++/// Kitesurf: generic `EnumerableOwnPropertyNames` loop, kept out of the wrapper's frame.
++#[inline(never)]
++fn collect_enumerable_own_property_names(
++    obj: &JsObject,
++    own_keys: Vec<PropertyKey>,
++    kind: PropertyNameKind,
++    context: &mut Context,
++) -> JsResult<Vec<JsValue>> {
++    let mut properties = Vec::with_capacity(own_keys.len());
++    for key in own_keys {
++        collect_enumerable_own_property(obj, key, kind, &mut properties, context)?;
++    }
++    Ok(properties)
++}
++
+ impl JsObject {
+     /// Check if object is extensible.
+     ///
+@@ -109,9 +316,7 @@ impl JsObject {
+         )?;
+         // 5. If success is false and Throw is true, throw a TypeError exception.
+         if !success && throw {
+-            return Err(JsNativeError::typ()
+-                .with_message(format!("cannot set non-writable property: {key}"))
+-                .into());
++            return Err(set_non_writable_type_error(key));
+         }
+         // 6. Return success.
+         Ok(success)
+@@ -219,6 +424,7 @@ impl JsObject {
+     ///  - [ECMAScript reference][spec]
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-createdatapropertyorthrow
++    #[inline]
+     pub fn create_data_property_or_throw<K, V>(
+         &self,
+         key: K,
+@@ -229,16 +435,23 @@ impl JsObject {
+         K: Into<PropertyKey>,
+         V: Into<JsValue>,
+     {
+-        let key = key.into();
++        self.create_data_property_or_throw_inner(key.into(), value.into(), context)
++    }
++
++    #[inline(never)]
++    fn create_data_property_or_throw_inner(
++        &self,
++        key: PropertyKey,
++        value: JsValue,
++        context: &mut Context,
++    ) -> JsResult<bool> {
+         // 1. Assert: Type(O) is Object.
+         // 2. Assert: IsPropertyKey(P) is true.
+         // 3. Let success be ? CreateDataProperty(O, P, V).
+         let success = self.create_data_property(key.clone(), value, context)?;
+         // 4. If success is false, throw a TypeError exception.
+         if !success {
+-            return Err(JsNativeError::typ()
+-                .with_message(format!("cannot redefine property: {key}"))
+-                .into());
++            return Err(create_data_property_type_error(key));
+         }
+         // 5. Return success.
+         Ok(success)
+@@ -308,9 +521,7 @@ impl JsObject {
+         )?;
+         // 4. If success is false, throw a TypeError exception.
+         if !success {
+-            return Err(JsNativeError::typ()
+-                .with_message(format!("cannot redefine property: {key}"))
+-                .into());
++            return Err(redefine_property_type_error(key));
+         }
+         // 5. Return success.
+         Ok(success)
+@@ -333,9 +544,7 @@ impl JsObject {
+         let success = self.__delete__(&key, &mut InternalMethodPropertyContext::new(context))?;
+         // 4. If success is false, throw a TypeError exception.
+         if !success {
+-            return Err(JsNativeError::typ()
+-                .with_message(format!("cannot delete non-configurable property: {key}"))
+-                .into());
++            return Err(delete_non_configurable_type_error(key));
+         }
+         // 5. Return success.
+         Ok(success)
+@@ -425,7 +634,7 @@ impl JsObject {
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-call
+     #[track_caller]
+-    #[inline]
++    #[inline(never)]
+     pub fn call(
+         &self,
+         this: &JsValue,
+@@ -441,23 +650,46 @@ impl JsObject {
+         context.vm.stack.push(self.clone()); // func
+         let argument_count = args.len();
+         context.vm.stack.calling_convention_push_arguments(args);
++        self.call_prepared(argument_count, context)
++    }
+
++    // apply can populate the actual call slots while borrowing its source,
++    // but must release that borrow before the callee can run.
++    #[track_caller]
++    #[inline(always)]
++    pub(crate) fn call_prepared(
++        &self,
++        argument_count: usize,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
+         // 3. Return ? F.[[Call]](V, argumentsList).
++        #[cfg(debug_assertions)]
+         let frame_index = context.vm.frames.len();
+-        if self.__call__(argument_count).resolve(context)? {
++        let complete = match {
++            let mut call_context = InternalMethodCallContext::new(context);
++            (self.vtable().__call__)(self, argument_count, &mut call_context)?
++        } {
++            CallValue::Ready => false,
++            CallValue::Complete => true,
++            pending @ CallValue::Pending { .. } => resolve_pending(pending, context)?,
++        };
++        if complete {
+             return Ok(context.vm.stack.pop());
+         }
+
+-        if frame_index + 1 == context.vm.frames.len() {
+-            context.vm.frame_mut().set_exit_early(true);
+-        } else {
+-            context.vm.frames[frame_index + 1].set_exit_early(true);
+-        }
++        #[cfg(debug_assertions)]
++        debug_assert_eq!(frame_index + 1, context.vm.frames.len());
++        context.vm.frame_mut().set_exit_early(true);
+
+         context.vm.host_call_depth += 1;
+         let result = context.run().consume();
+         context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1);
+
++        #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++        if !context.vm.pop_frame_in_place() {
++            return Err(missing_call_frame_err());
++        }
++        #[cfg(any(feature = "fuzz", feature = "trace"))]
+         context.vm.pop_frame().js_expect("frame must exist")?;
+
+         result
+@@ -476,7 +708,7 @@ impl JsObject {
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-construct
+     #[track_caller]
+-    #[inline]
++    #[inline(never)]
+     pub fn construct(
+         &self,
+         args: &[JsValue],
+@@ -494,9 +726,18 @@ impl JsObject {
+
+         // 2. If argumentsList is not present, set argumentsList to a new empty List.
+         // 3. Return ? F.[[Construct]](argumentsList, newTarget).
++        #[cfg(debug_assertions)]
+         let frame_index = context.vm.frames.len();
+
+-        if self.__construct__(argument_count).resolve(context)? {
++        let complete = match {
++            let mut call_context = InternalMethodCallContext::new(context);
++            (self.vtable().__construct__)(self, argument_count, &mut call_context)?
++        } {
++            CallValue::Ready => false,
++            CallValue::Complete => true,
++            pending @ CallValue::Pending { .. } => resolve_pending(pending, context)?,
++        };
++        if complete {
+             let result = context.vm.stack.pop();
+             return Ok(result
+                 .as_object()
+@@ -504,16 +745,19 @@ impl JsObject {
+                 .clone());
+         }
+
+-        if frame_index + 1 == context.vm.frames.len() {
+-            context.vm.frame_mut().set_exit_early(true);
+-        } else {
+-            context.vm.frames[frame_index + 1].set_exit_early(true);
+-        }
++        #[cfg(debug_assertions)]
++        debug_assert_eq!(frame_index + 1, context.vm.frames.len());
++        context.vm.frame_mut().set_exit_early(true);
+
+         context.vm.host_call_depth += 1;
+         let result = context.run().consume();
+         context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1);
+
++        #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++        if !context.vm.pop_frame_in_place() {
++            return Err(missing_call_frame_err());
++        }
++        #[cfg(any(feature = "fuzz", feature = "trace"))]
+         context.vm.pop_frame().js_expect("frame must exist")?;
+
+         Ok(result?
+@@ -537,58 +781,21 @@ impl JsObject {
+         // 2. Assert: level is either sealed or frozen.
+
+         // 3. Let status be ? O.[[PreventExtensions]]().
+-        let status =
+-            self.__prevent_extensions__(&mut InternalMethodPropertyContext::new(context))?;
+         // 4. If status is false, return false.
+-        if !status {
+-            return Ok(false);
+-        }
+-
+         // 5. Let keys be ? O.[[OwnPropertyKeys]]().
+-        let keys = self.__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
++        let keys = match integrity_keys(self, context) {
++            Ok(Some(keys)) => keys,
++            Ok(None) => return Ok(false),
++            Err(err) => return Err(err),
++        };
+
+         match level {
+             // 6. If level is sealed, then
+-            IntegrityLevel::Sealed => {
+-                // a. For each element k of keys, do
+-                for k in keys {
+-                    // i. Perform ? DefinePropertyOrThrow(O, k, PropertyDescriptor { [[Configurable]]: false }).
+-                    self.define_property_or_throw(
+-                        k,
+-                        PropertyDescriptor::builder().configurable(false).build(),
+-                        context,
+-                    )?;
+-                }
+-            }
+-            // 7. Else,
+-            //     a. Assert: level is frozen.
+-            IntegrityLevel::Frozen => {
+-                // b. For each element k of keys, do
+-                for k in keys {
+-                    // i. Let currentDesc be ? O.[[GetOwnProperty]](k).
+-                    let current_desc = self.__get_own_property__(
+-                        &k,
+-                        &mut InternalMethodPropertyContext::new(context),
+-                    )?;
+-                    // ii. If currentDesc is not undefined, then
+-                    if let Some(current_desc) = current_desc {
+-                        // 1. If IsAccessorDescriptor(currentDesc) is true, then
+-                        let desc = if current_desc.is_accessor_descriptor() {
+-                            // a. Let desc be the PropertyDescriptor { [[Configurable]]: false }.
+-                            PropertyDescriptor::builder().configurable(false).build()
+-                        // 2. Else,
+-                        } else {
+-                            // a. Let desc be the PropertyDescriptor { [[Configurable]]: false, [[Writable]]: false }.
+-                            PropertyDescriptor::builder()
+-                                .configurable(false)
+-                                .writable(false)
+-                                .build()
+-                        };
+-                        // 3. Perform ? DefinePropertyOrThrow(O, k, desc).
+-                        self.define_property_or_throw(k, desc, context)?;
+-                    }
+-                }
+-            }
++            // a. For each element k of keys, do
++            // i. Perform ? DefinePropertyOrThrow(O, k, PropertyDescriptor { [[Configurable]]: false }).
++            IntegrityLevel::Sealed => seal_property_keys(self, keys, context)?,
++            // 7. Else, a. Assert: level is frozen.
++            IntegrityLevel::Frozen => freeze_property_keys(self, keys, context)?,
+         }
+
+         // 8. Return true.
+@@ -734,56 +941,13 @@ impl JsObject {
+         context: &mut Context,
+     ) -> JsResult<Vec<JsValue>> {
+         // 1. Assert: Type(O) is Object.
+-        // 2. Let ownKeys be ? O.[[OwnPropertyKeys]]().
+-        let own_keys =
+-            self.__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
+-        // 3. Let properties be a new empty List.
+-        let mut properties = Vec::with_capacity(own_keys.len());
+-
+-        // 4. For each element key of ownKeys, do
+-        for key in own_keys {
+-            // a. If Type(key) is String, then
+-            let key_str = match &key {
+-                PropertyKey::String(s) => Some(s.clone()),
+-                PropertyKey::Index(i) => Some(i.get().to_string().into()),
+-                PropertyKey::Symbol(_) => None,
+-            };
+-
+-            if let Some(key_str) = key_str {
+-                // i. Let desc be ? O.[[GetOwnProperty]](key).
+-                let desc = self
+-                    .__get_own_property__(&key, &mut InternalMethodPropertyContext::new(context))?;
+-                // ii. If desc is not undefined and desc.[[Enumerable]] is true, then
+-                if let Some(desc) = desc
+-                    && desc.expect_enumerable()
+-                {
+-                    match kind {
+-                        // 1. If kind is key, append key to properties.
+-                        PropertyNameKind::Key => properties.push(key_str.into()),
+-                        // 2. Else,
+-                        // a. Let value be ? Get(O, key).
+-                        // b. If kind is value, append value to properties.
+-                        PropertyNameKind::Value => {
+-                            properties.push(self.get(key.clone(), context)?);
+-                        }
+-                        // c. Else,
+-                        // i. Assert: kind is key+value.
+-                        // ii. Let entry be ! CreateArrayFromList(« key, value »).
+-                        // iii. Append entry to properties.
+-                        PropertyNameKind::KeyAndValue => properties.push(
+-                            Array::create_array_from_list(
+-                                [key_str.into(), self.get(key.clone(), context)?],
+-                                context,
+-                            )
+-                            .into(),
+-                        ),
+-                    }
+-                }
+-            }
++        if let Some(properties) = fast_enumerable_own_property_names(self, kind, context) {
++            return Ok(properties);
+         }
+-
+-        // 5. Return properties.
+-        Ok(properties)
++        // 2. Let ownKeys be ? O.[[OwnPropertyKeys]]().
++        let own_keys = self.__own_property_keys__(context)?;
++        // 3-5. Collect the enumerable string-keyed properties in key order.
++        collect_enumerable_own_property_names(self, own_keys, kind, context)
+     }
+
+     /// Abstract operation `GetMethod ( V, P )`
+@@ -908,6 +1072,36 @@ impl JsObject {
+             .to_object(context)
+             .expect("function ToObject should never complete abruptly here");
+
++        if excluded_keys.is_empty() && !Self::equals(self, &from) {
++            let mut entries = Vec::new();
++            if from.visit_enumerable_own_data_properties(|k, v| entries.push((k, v.clone()))) {
++                let fast_empty_target = self.is_ordinary() && {
++                    let obj = self.borrow();
++                    obj.extensible()
++                        && obj
++                            .properties()
++                            .shape
++                            .as_shared()
++                            .is_some_and(|s| s.property_count() == 0)
++                        && obj.properties().index_property_keys().next().is_none()
++                };
++                if fast_empty_target {
++                    let mut target = self.borrow_mut();
++                    let props = target.properties_mut();
++                    for (k, v) in entries {
++                        let inserted = props.insert_new_data(&k, &v);
++                        debug_assert!(inserted);
++                    }
++                    return Ok(());
++                }
++                for (k, v) in entries {
++                    self.create_data_property_or_throw(k, v, context)
++                        .expect("CreateDataPropertyOrThrow should never complete abruptly here");
++                }
++                return Ok(());
++            }
++        }
++
+         // 5. Let keys be ? from.[[OwnPropertyKeys]]().
+         // 6. For each element nextKey of keys, do
+         let excluded_keys: Vec<PropertyKey> = excluded_keys.into_iter().map(Into::into).collect();
+@@ -992,7 +1186,7 @@ impl JsObject {
+     /// [spec]: https://tc39.es/ecma262/#sec-privatefieldadd
+     pub(crate) fn private_field_add(
+         &self,
+-        name: &PrivateName,
++        name: PrivateName,
+         value: JsValue,
+         context: &mut Context,
+     ) -> JsResult<()> {
+@@ -1011,22 +1205,78 @@ impl JsObject {
+         }
+
+         // 3. Let entry be PrivateElementFind(O, P).
+-        let entry = self.private_element_find(name, false, false);
+-
+         // 4. If entry is not empty, throw a TypeError exception.
+-        if entry.is_some() {
+-            return Err(js_error!(TypeError: "private field already exists on prototype"));
+-        }
+-
+         // 5. Append PrivateElement { [[Key]]: P, [[Kind]]: field, [[Value]]: value } to O.[[PrivateElements]].
+-        self.borrow_mut()
++        let mut object = self.borrow_mut();
++        let exists = object.private_elements.iter().any(|(key, element)| {
++            key == &name && !matches!(element, PrivateElement::Accessor { .. })
++        });
++        if exists {
++            return Err(private_field_exists_error());
++        }
++        object
+             .private_elements
+-            .push((name.clone(), PrivateElement::Field(value)));
++            .push((name, PrivateElement::Field(value)));
+
+         // 5. Return unused.
+         Ok(())
+     }
+
++    /// Reads a private field or method without cloning the object or the element.
++    ///
++    /// Returns `Ok(Some(value))` for a field or method, `Ok(None)` when the private element is
++    /// an accessor, and `Err` when the object has no such private element.
++    #[inline]
++    pub(crate) fn private_get_fast(
++        &self,
++        name: &PrivateName,
++    ) -> Result<Option<JsValue>, crate::JsError> {
++        let object = self.borrow();
++        for (key, element) in &object.private_elements {
++            if key == name {
++                match element {
++                    PrivateElement::Field(value) => return Ok(Some(value.clone())),
++                    PrivateElement::Method(value) => return Ok(Some(value.clone().into())),
++                    PrivateElement::Accessor { getter, setter } => {
++                        if getter.is_some() || setter.is_some() {
++                            return Ok(None);
++                        }
++                    }
++                }
++            }
++        }
++        Err(private_element_missing_error())
++    }
++
++    /// Sets a private field without cloning the object or the element.
++    ///
++    /// Returns `Ok(None)` when the field was set, `Ok(Some(value))` when the private element is
++    /// an accessor (returning the value for the general path), and `Err` when the element is
++    /// missing or a read-only method.
++    #[inline]
++    pub(crate) fn private_set_fast(
++        &self,
++        name: &PrivateName,
++        value: JsValue,
++    ) -> Result<Option<JsValue>, crate::JsError> {
++        let mut object = self.borrow_mut();
++        for (key, element) in &mut object.private_elements {
++            if key == name {
++                match element {
++                    PrivateElement::Field(field) => {
++                        *field = value;
++                        return Ok(None);
++                    }
++                    PrivateElement::Method(_) => {
++                        return Err(private_method_not_writable_error());
++                    }
++                    PrivateElement::Accessor { .. } => return Ok(Some(value)),
++                }
++            }
++        }
++        Err(private_element_missing_error())
++    }
++
+     /// Abstract operation `PrivateMethodOrAccessorAdd ( O, method )`
+     ///
+     /// Add private method or accessor to an object.
+@@ -1074,10 +1324,21 @@ impl JsObject {
+         }
+
+         // 3. Let entry be PrivateElementFind(O, method.[[Key]]).
+-        let entry = self.private_element_find(name, getter, setter);
++        let exists = self.borrow().private_elements.iter().any(|(key, element)| {
++            key == name
++                && match element {
++                    PrivateElement::Accessor {
++                        getter: entry_getter,
++                        setter: entry_setter,
++                    } => {
++                        entry_getter.is_some() && getter || entry_setter.is_some() && setter
++                    }
++                    _ => true,
++                }
++        });
+
+         // 4. If entry is not empty, throw a TypeError exception.
+-        if entry.is_some() {
++        if exists {
+             return if getter || setter {
+                 Err(js_error!(
+                     TypeError: "private accessor already exists on class instance"
+@@ -1111,32 +1372,43 @@ impl JsObject {
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+         // 1. Let entry be PrivateElementFind(O, P).
+-        let entry = self.private_element_find(name, true, true);
++        // 2. If entry is empty, throw a TypeError exception.
++        // 3. If entry.[[Kind]] is field or method, then
++        // a. Return entry.[[Value]].
++        let getter = {
++            let object = self.borrow();
++            let mut getter = None;
++            for (key, element) in &object.private_elements {
++                if key == name {
++                    match element {
++                        PrivateElement::Field(value) => return Ok(value.clone()),
++                        PrivateElement::Method(value) => return Ok(value.clone().into()),
++                        PrivateElement::Accessor {
++                            getter: entry_getter,
++                            setter: entry_setter,
++                        } => {
++                            if entry_getter.is_some() || entry_setter.is_some() {
++                                getter = Some(entry_getter.clone());
++                                break;
++                            }
++                        }
++                    }
++                }
++            }
++            getter
++        };
+
+-        match &entry {
+-            // 2. If entry is empty, throw a TypeError exception.
+-            None => Err(JsNativeError::typ()
+-                .with_message("Private element does not exist on object")
+-                .into()),
++        let Some(getter) = getter else {
++            return Err(private_element_missing_error());
++        };
+
+-            // 3. If entry.[[Kind]] is field or method, then
+-            // a. Return entry.[[Value]].
+-            Some(PrivateElement::Field(value)) => Ok(value.clone()),
+-            Some(PrivateElement::Method(value)) => Ok(value.clone().into()),
+-
+-            // 4. Assert: entry.[[Kind]] is accessor.
+-            Some(PrivateElement::Accessor { getter, .. }) => {
+-                // 5. If entry.[[Get]] is undefined, throw a TypeError exception.
+-                // 6. Let getter be entry.[[Get]].
+-                let getter = getter.as_ref().ok_or_else(|| {
+-                    JsNativeError::typ()
+-                        .with_message("private property was defined without a getter")
+-                })?;
+-
+-                // 7. Return ? Call(getter, O).
+-                getter.call(&self.clone().into(), &[], context)
+-            }
+-        }
++        // 4. Assert: entry.[[Kind]] is accessor.
++        // 5. If entry.[[Get]] is undefined, throw a TypeError exception.
++        // 6. Let getter be entry.[[Get]].
++        let getter = getter.ok_or_else(private_getter_missing_error)?;
++
++        // 7. Return ? Call(getter, O).
++        getter.call(&self.clone().into(), &[], context)
+     }
+
+     /// Abstract operation `PrivateSet ( O, P, value )`
+@@ -1164,9 +1436,7 @@ impl JsObject {
+         match entry {
+             // 2. If entry is empty, throw a TypeError exception.
+             None => {
+-                return Err(JsNativeError::typ()
+-                    .with_message("Private element does not exist on object")
+-                    .into());
++                return Err(private_element_missing_error());
+             }
+
+             // 3. If entry.[[Kind]] is field, then
+@@ -1178,9 +1448,7 @@ impl JsObject {
+             // 4. Else if entry.[[Kind]] is method, then
+             // a. Throw a TypeError exception.
+             Some(PrivateElement::Method(_)) => {
+-                return Err(JsNativeError::typ()
+-                    .with_message("private method is not writable")
+-                    .into());
++                return Err(private_method_not_writable_error());
+             }
+
+             // 5. Else,
+@@ -1188,12 +1456,9 @@ impl JsObject {
+                 // a. Assert: entry.[[Kind]] is accessor.
+                 // b. If entry.[[Set]] is undefined, throw a TypeError exception.
+                 // c. Let setter be entry.[[Set]].
+-                let setter = setter.clone().ok_or_else(|| {
+-                    JsNativeError::typ()
+-                        .with_message("private property was defined without a setter")
+-                })?;
++                let setter = setter.clone().ok_or_else(private_setter_missing_error)?;
+
+-                // d. Perform ? Call(setter, O, « value »).
++                // d. Perform ? Call(setter, O, « value »).
+                 drop(object_mut);
+                 setter.call(&self.clone().into(), &[value], context)?;
+             }
+@@ -1231,8 +1496,8 @@ impl JsObject {
+             // 1. Let fieldName be fieldRecord.[[Name]].
+             // 5. If fieldName is a Private Name, then
+             ClassFieldDefinition::Private(field_name, _) => {
+-                // a. Perform ? PrivateFieldAdd(receiver, fieldName, initValue).
+-                self.private_field_add(field_name, init_value, context)?;
++                // a. Perform ? PrivateFieldAdd(receiver, fieldName, initValue).
++                self.private_field_add(field_name.clone(), init_value, context)?;
+             }
+             // 1. Let fieldName be fieldRecord.[[Name]].
+             // 6. Else,
+@@ -1277,19 +1542,39 @@ impl JsObject {
+
+         // 1. Let methods be the value of constructor.[[PrivateMethods]].
+         // 2. For each PrivateElement method of methods, do
++        self.initialize_private_methods(&constructor_function, context)?;
++
++        // 3. Let fields be the value of constructor.[[Fields]].
++        // 4. For each element fieldRecord of fields, do
++        self.initialize_class_fields(&constructor_function, context)?;
++
++        // 5. Return unused.
++        Ok(())
++    }
++
++    #[inline(never)]
++    fn initialize_private_methods(
++        &self,
++        constructor_function: &OrdinaryFunction,
++        context: &mut Context,
++    ) -> JsResult<()> {
+         for (name, method) in constructor_function.get_private_methods() {
+             // a. Perform ? PrivateMethodOrAccessorAdd(O, method).
+             self.private_method_or_accessor_add(name, method, context)?;
+         }
++        Ok(())
++    }
+
+-        // 3. Let fields be the value of constructor.[[Fields]].
+-        // 4. For each element fieldRecord of fields, do
++    #[inline(never)]
++    fn initialize_class_fields(
++        &self,
++        constructor_function: &OrdinaryFunction,
++        context: &mut Context,
++    ) -> JsResult<()> {
+         for field_record in constructor_function.get_fields() {
+             // a. Perform ? DefineField(O, fieldRecord).
+             self.define_field(field_record, context)?;
+         }
+-
+-        // 5. Return unused.
+         Ok(())
+     }
+
+@@ -1542,3 +1827,82 @@ impl JsValue {
+         }
+     }
+ }
++
++/// Builds the `TypeError` for a failed `CreateDataPropertyOrThrow`, kept off the fast path.
++#[cold]
++#[inline(never)]
++fn create_data_property_type_error(key: PropertyKey) -> crate::JsError {
++    JsNativeError::typ()
++        .with_message(format!("cannot redefine property: {key}"))
++        .into()
++}
++
++/// Builds the `TypeError` for a failed throwing `Set`, kept off the fast path.
++#[cold]
++#[inline(never)]
++fn set_non_writable_type_error(key: PropertyKey) -> crate::JsError {
++    JsNativeError::typ()
++        .with_message(format!("cannot set non-writable property: {key}"))
++        .into()
++}
++
++/// Builds the `TypeError` for a failed `DefinePropertyOrThrow`, kept off the fast path.
++#[cold]
++#[inline(never)]
++fn redefine_property_type_error(key: PropertyKey) -> crate::JsError {
++    JsNativeError::typ()
++        .with_message(format!("cannot redefine property: {key}"))
++        .into()
++}
++
++/// Builds the `TypeError` for a failed `DeletePropertyOrThrow`, kept off the fast path.
++#[cold]
++#[inline(never)]
++fn delete_non_configurable_type_error(key: PropertyKey) -> crate::JsError {
++    JsNativeError::typ()
++        .with_message(format!("cannot delete non-configurable property: {key}"))
++        .into()
++}
++
++/// Builds the `TypeError` for a missing private element, kept off the fast path.
++#[cold]
++#[inline(never)]
++fn private_element_missing_error() -> crate::JsError {
++    JsNativeError::typ()
++        .with_message("Private element does not exist on object")
++        .into()
++}
++
++/// Builds the `TypeError` for a private accessor without a getter, kept off the fast path.
++#[cold]
++#[inline(never)]
++fn private_getter_missing_error() -> crate::JsError {
++    JsNativeError::typ()
++        .with_message("private property was defined without a getter")
++        .into()
++}
++
++/// Builds the `TypeError` for a private accessor without a setter, kept off the fast path.
++#[cold]
++#[inline(never)]
++fn private_setter_missing_error() -> crate::JsError {
++    JsNativeError::typ()
++        .with_message("private property was defined without a setter")
++        .into()
++}
++
++/// Builds the `TypeError` for assigning a private method, kept off the fast path.
++#[cold]
++#[inline(never)]
++fn private_method_not_writable_error() -> crate::JsError {
++    JsNativeError::typ()
++        .with_message("private method is not writable")
++        .into()
++}
++
++/// Builds the `TypeError` for an existing private field, kept off the fast path.
++#[cold]
++#[inline(never)]
++fn private_field_exists_error() -> crate::JsError {
++    js_error!(TypeError: "private field already exists on prototype")
++}
+diff --git a/src/object/tests.rs b/src/object/tests.rs
+index e0e2c0e..a11ac36 100644
+--- a/src/object/tests.rs
++++ b/src/object/tests.rs
+@@ -1,6 +1,37 @@
+-use crate::{JsNativeErrorKind, TestAction, run_test_actions};
++use crate::{
++    Context, JsNativeErrorKind, JsValue, TestAction, js_string,
++    object::{
++        IndexedProperties, JsObject,
++        internal_methods::{InternalMethodPropertyContext, ordinary_get},
++    },
++    property::PropertyKey,
++    run_test_actions,
++};
+ use indoc::indoc;
+
++/// The indexed storage kind of `object`, so a test can prove which path it exercised.
++fn indexed_kind(object: &JsObject) -> &'static str {
++    match &*object.borrow().properties().indexed_properties {
++        IndexedProperties::DenseI32(_) => "DenseI32",
++        IndexedProperties::DenseF64(_) => "DenseF64",
++        IndexedProperties::DenseElement(_) => "DenseElement",
++        IndexedProperties::SparseElement(_) => "SparseElement",
++        IndexedProperties::SparseProperty(_) => "SparseProperty",
++    }
++}
++
++/// `OrdinaryGet` at index 0 of `value`'s object, with that object as the receiver.
++fn read_index_zero(value: &JsValue, context: &mut Context) -> JsValue {
++    let object = value.as_object().expect("value must be an object");
++    ordinary_get(
++        &object,
++        &PropertyKey::from(0u32),
++        object.clone().into(),
++        &mut InternalMethodPropertyContext::new(context),
++    )
++    .expect("OrdinaryGet must not fail")
++}
++
+ #[test]
+ fn ordinary_has_instance_nonobject_prototype() {
+     run_test_actions([TestAction::assert_native_error(
+@@ -38,3 +69,476 @@ fn object_properties_return_order() {
+         ),
+     ]);
+ }
++
++#[test]
++fn ordinary_get_reads_indexed_data_without_a_descriptor() {
++    run_test_actions([
++        TestAction::run(indoc! {r#"
++            var denseI32 = [];
++            denseI32[0] = 1;
++            var denseF64 = [];
++            denseF64[0] = 1.5;
++            var denseElement = [];
++            denseElement[0] = "text";
++            var sparseElement = [1, 2, 3];
++            delete sparseElement[1];
++            var sparseProperty = [1];
++            Object.defineProperty(sparseProperty, 0, {
++                value: 7, writable: true, enumerable: false, configurable: true
++            });
++        "#}),
++        // Each arm below is one storage kind of `IndexedProperties`; a data value needs no
++        // descriptor, so `OrdinaryGet` answers from the storage itself.
++        TestAction::assert_with_op("denseI32", |value, context| {
++            assert_eq!(
++                indexed_kind(&value.as_object().expect("object")),
++                "DenseI32"
++            );
++            read_index_zero(&value, context) == JsValue::from(1)
++        }),
++        TestAction::assert_with_op("denseF64", |value, context| {
++            assert_eq!(
++                indexed_kind(&value.as_object().expect("object")),
++                "DenseF64"
++            );
++            read_index_zero(&value, context) == JsValue::from(1.5)
++        }),
++        TestAction::assert_with_op("denseElement", |value, context| {
++            assert_eq!(
++                indexed_kind(&value.as_object().expect("object")),
++                "DenseElement"
++            );
++            read_index_zero(&value, context) == JsValue::from(js_string!("text"))
++        }),
++        TestAction::assert_with_op("sparseElement", |value, context| {
++            assert_eq!(
++                indexed_kind(&value.as_object().expect("object")),
++                "SparseElement"
++            );
++            read_index_zero(&value, context) == JsValue::from(1)
++        }),
++        // A full descriptor keeps the `[[GetOwnProperty]]` path, which reports its value.
++        TestAction::assert_with_op("sparseProperty", |value, context| {
++            assert_eq!(
++                indexed_kind(&value.as_object().expect("object")),
++                "SparseProperty"
++            );
++            read_index_zero(&value, context) == JsValue::from(7)
++        }),
++    ]);
++}
++
++#[test]
++fn ordinary_get_indexed_matches_the_descriptor_path() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            var o = {};
++            o[0] = "zero";
++            o[1] = "one";
++            delete o[1];
++            var proto = {};
++            proto[2] = "inherited";
++            Object.setPrototypeOf(o, proto);
++        "#}),
++        // An own element, a hole that falls through to the prototype, an inherited index and a
++        // missing key all agree with `[[GetOwnProperty]]`.
++        TestAction::assert(indoc! {r#"
++            arrayEquals([o[0], o[1], o[2], o[9]], ["zero", undefined, "inherited", undefined])
++        "#}),
++        TestAction::assert(indoc! {r#"
++            var desc = Object.getOwnPropertyDescriptor(o, 0);
++            desc.value === "zero" && desc.writable === true &&
++                desc.enumerable === true && desc.configurable === true &&
++                Object.getOwnPropertyDescriptor(o, 1) === undefined
++        "#}),
++    ]);
++}
++
++#[test]
++fn ordinary_get_indexed_keeps_exotic_own_property_lookups() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            // A mapped argument reads through the arguments exotic `[[GetOwnProperty]]`, not
++            // through the property map the parameter was created with.
++            function mapped(a) {
++                a = 7;
++                return arguments[0];
++            }
++            var argumentsRead = mapped(1);
++
++            // A string wrapper's characters are not in its property map.
++            var stringRead = new String("ab")[0];
++
++            // A typed array element lives in its buffer, not in the property map.
++            var typedArrayRead = new Uint8Array([3])[0];
++
++            // A proxy delegates `[[Get]]` to its target or runs its trap.
++            var proxyRead = new Proxy([5], {})[0];
++            var proxyTrapRead = new Proxy([5], { get() { return 9 } })[0];
++
++            // An accessor element keeps its getter.
++            var accessorObject = {};
++            Object.defineProperty(accessorObject, 0, {
++                get() { return 42 }, configurable: true
++            });
++        "#}),
++        TestAction::assert(indoc! {r#"
++            arrayEquals(
++                [argumentsRead, stringRead, typedArrayRead, proxyRead, proxyTrapRead, accessorObject[0]],
++                [7, "a", 3, 5, 9, 42]
++            )
++        "#}),
++    ]);
++}
++
++#[test]
++fn ordinary_get_named_data_matches_the_descriptor_path() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            var o = { data: 1, hidden: 4 };
++            Object.defineProperty(o, "accessor", {
++                get() { return 2 }, configurable: true
++            });
++            Object.defineProperty(o, "setterOnly", {
++                set(v) {}, configurable: true
++            });
++            Object.defineProperty(o, "hidden", { enumerable: false });
++            var proto = { inherited: 3 };
++            // An own data property shadows a prototype accessor for the same key.
++            Object.defineProperty(proto, "data", {
++                get() { return 99 }, configurable: true
++            });
++            Object.setPrototypeOf(o, proto);
++        "#}),
++        // A named data property needs no descriptor; an accessor, a getter-less accessor, an
++        // inherited property and a missing key all keep the path they had.
++        TestAction::assert(indoc! {r#"
++            arrayEquals(
++                [o.data, o.accessor, o.setterOnly, o.inherited, o.missing,
++                 "data" in o, Object.getOwnPropertyDescriptor(o, "data").value,
++                 Object.getOwnPropertyDescriptor(o, "hidden").enumerable],
++                [1, 2, undefined, 3, undefined, true, 1, false]
++            )
++        "#}),
++    ]);
++}
++
++#[test]
++fn ordinary_set_overwrites_indexed_data_in_place() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            // A hole keeps the length and takes the value back.
++            var sparseElement = [1, 2, 3];
++            delete sparseElement[1];
++            sparseElement[1] = 9;
++
++            var denseI32 = [];
++            denseI32[0] = 1;
++            denseI32[0] = 2;
++
++            var denseF64 = [];
++            denseF64[0] = 1.5;
++            denseF64[0] = 2.5;
++
++            var denseElement = [{}];
++            var replacement = {};
++            denseElement[0] = replacement;
++
++            // A plain object takes the ordinary `[[DefineOwnProperty]]`, through `[[Set]]` and
++            // through `Reflect.set`.
++            var plain = { 0: 1 };
++            plain[0] = 2;
++            var plainReflectSet = Reflect.set(plain, 0, 3);
++
++            // A sealed object keeps its own writable data element writable.
++            var sealedObject = { 0: 1 };
++            Object.seal(sealedObject);
++            sealedObject[0] = 2;
++
++            // A sealed array overwrites an element but cannot grow.
++            var sealedArray = Object.seal([1, 2]);
++            sealedArray[0] = 9;
++            sealedArray[2] = 3;
++
++            // A missing index still extends the array.
++            var growing = [1];
++            growing[3] = 4;
++
++            // A name-keyed index write must not disturb a named property of the same object.
++            var named = { a: 1 };
++            named["0"] = 2;
++            named["0"] = 3;
++            named["0"] = 4;
++        "#}),
++        TestAction::assert(indoc! {r#"
++            arrayEquals(
++                [sparseElement[1], sparseElement.length, Object.keys(sparseElement).length,
++                 denseI32[0], denseF64[0], denseElement[0] === replacement,
++                 plainReflectSet, plain[0],
++                 sealedObject[0], sealedArray[0], sealedArray.length, sealedArray[2],
++                 growing.length, growing[1],
++                 named.a, named[0], Object.keys(named).length],
++                [9, 3, 3, 2, 2.5, true, true, 3, 2, 9, 2, undefined, 4, undefined, 1, 4, 2]
++            )
++        "#}),
++    ]);
++}
++
++#[test]
++fn ordinary_set_rejects_frozen_and_non_writable_indexed_properties() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            var frozenArray = Object.freeze([1, 2]);
++            var frozenArraySet = Reflect.set(frozenArray, 0, 9);
++            var frozenArrayStrictThrow = false;
++            try {
++                (function () { "use strict"; frozenArray[0] = 9; })();
++            } catch (e) {
++                frozenArrayStrictThrow = e instanceof TypeError;
++            }
++
++            var frozenObject = Object.freeze({ 0: 1 });
++            var frozenObjectSet = Reflect.set(frozenObject, 0, 2);
++
++            var nonWritable = [1];
++            Object.defineProperty(nonWritable, 0, { writable: false });
++            var nonWritableSet = Reflect.set(nonWritable, 0, 2);
++            var nonWritableStrictThrow = false;
++            try {
++                (function () { "use strict"; nonWritable[0] = 2; })();
++            } catch (e) {
++                nonWritableStrictThrow = e instanceof TypeError;
++            }
++        "#}),
++        TestAction::assert(indoc! {r#"
++            arrayEquals(
++                [frozenArraySet, frozenArrayStrictThrow, frozenArray[0],
++                 frozenObjectSet, frozenObject[0],
++                 nonWritableSet, nonWritableStrictThrow, nonWritable[0]],
++                [false, true, 1, false, 1, false, true, 1]
++            )
++        "#}),
++    ]);
++}
++
++#[test]
++fn ordinary_get_walks_named_and_indexed_prototype_chains() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            var base = { named: "base" };
++            base[4] = "base4";
++            var oneHop = Object.create(base);
++            var mid = Object.create(oneHop);
++            var threeHop = Object.create(mid);
++            var own = Object.create(base);
++            own.named = "own";
++            var bare = Object.create(null);
++        "#}),
++        TestAction::assert(indoc! {r#"
++            arrayEquals(
++                [oneHop.named, oneHop[4], threeHop.named, threeHop[4],
++                 threeHop.missing, own.named, bare.missing],
++                ["base", "base4", "base", "base4", undefined, "own", undefined]
++            )
++        "#}),
++    ]);
++}
++
++#[test]
++fn ordinary_get_binds_getters_to_the_original_receiver() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            var seenOwn = null;
++            var own = {};
++            Object.defineProperty(own, "x", {
++                get() { seenOwn = this; return 1; }, configurable: true
++            });
++            var ownResult = own.x;
++            var ownBoundOwn = seenOwn === own;
++
++            var seenProto = null;
++            var proto = {};
++            Object.defineProperty(proto, "y", {
++                get() { seenProto = this; return 2; }, configurable: true
++            });
++            var child = Object.create(proto);
++            var childResult = child.y;
++            var inheritedBoundChild = seenProto === child;
++
++            var receiver = {};
++            var reflectResult = Reflect.get(proto, "y", receiver);
++            var reflectBoundReceiver = seenProto === receiver;
++
++            var ownReflectReceiver = {};
++            var ownReflectResult = Reflect.get(own, "x", ownReflectReceiver);
++            var ownReflectBoundReceiver = seenOwn === ownReflectReceiver;
++        "#}),
++        TestAction::assert(indoc! {r#"
++            arrayEquals(
++                [ownResult, ownBoundOwn, childResult, inheritedBoundChild,
++                 reflectResult, reflectBoundReceiver,
++                 ownReflectResult, ownReflectBoundReceiver],
++                [1, true, 2, true, 2, true, 1, true]
++            )
++        "#}),
++    ]);
++}
++
++#[test]
++fn ordinary_get_dispatches_proxy_and_exotic_prototypes() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            var log = [];
++            var proxy = new Proxy({ fromProxy: 7, [2]: "two" }, {
++                get(target, key) {
++                    log.push(key);
++                    return target[key];
++                }
++            });
++            var child = Object.create(proxy);
++            var proxyNamed = child.fromProxy;
++            var proxyIndex = child[2];
++
++            // A String wrapper is exotic only for [[GetOwnProperty]]; its [[Get]] stays ordinary.
++            var stringProto = new String("ab");
++            var stringChild = Object.create(stringProto);
++            var stringChar = stringChild[0];
++
++            // A typed array prototype uses an exotic [[Get]].
++            var typedProto = new Uint8Array([9]);
++            var typedChild = Object.create(typedProto);
++            var typedValue = typedChild[0];
++        "#}),
++        TestAction::assert(indoc! {r#"
++            arrayEquals(
++                [proxyNamed, proxyIndex, log.length, log[0], log[1],
++                 stringChar, typedValue],
++                [7, "two", 2, "fromProxy", "2", "a", 9]
++            )
++        "#}),
++    ]);
++}
++
++#[test]
++fn ordinary_set_named_prototype_and_receiver_paths() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            // own writable data, same receiver
++            var own = { a: 1 };
++            own.a = 2;
++
++            // own non-writable data rejects the write
++            var nonWritableOwn = {};
++            Object.defineProperty(nonWritableOwn, "h", {
++                value: 1, writable: false, configurable: true
++            });
++            var ownNonWritableSet = Reflect.set(nonWritableOwn, "h", 2);
++
++            // inherited writable data creates an own property on the receiver
++            var protoData = { b: 1 };
++            var childData = Object.create(protoData);
++            childData.b = 2;
++
++            // inherited non-writable data rejects the write
++            var protoFrozen = {};
++            Object.defineProperty(protoFrozen, "c", {
++                value: 1, writable: false, configurable: true
++            });
++            var childFrozen = Object.create(protoFrozen);
++            var frozenSet = Reflect.set(childFrozen, "c", 2);
++
++            // inherited accessor setter binds to the child receiver
++            var protoSetter = {};
++            var setterReceiver = null;
++            Object.defineProperty(protoSetter, "d", {
++                set(v) { setterReceiver = this; this.dValue = v; }, configurable: true
++            });
++            var childSetter = Object.create(protoSetter);
++            childSetter.d = 3;
++
++            // own accessor setter
++            var ownSetterValue = null;
++            var ownSetter = {};
++            Object.defineProperty(ownSetter, "e", {
++                set(v) { ownSetterValue = v; }, configurable: true
++            });
++            ownSetter.e = 4;
++
++            // distinct receiver through Reflect.set leaves target alone
++            var target = { f: 1 };
++            var receiver = {};
++            var distinctSet = Reflect.set(target, "f", 5, receiver);
++
++            // frozen non-extensible receiver rejects a new property
++            var frozen = Object.freeze({});
++            var frozenNewSet = Reflect.set(frozen, "g", 1);
++        "#}),
++        TestAction::assert(indoc! {r#"
++            arrayEquals(
++                [own.a, ownNonWritableSet, nonWritableOwn.h,
++                 protoData.b, childData.b, childData.hasOwnProperty("b"),
++                 frozenSet, childFrozen.c, setterReceiver === childSetter, childSetter.dValue,
++                 ownSetterValue, distinctSet, receiver.f, target.f,
++                 frozenNewSet, frozen.g],
++                [2, false, 1, 1, 2, true, false, 1, true, 3, 4, true, 5, 1, false, undefined]
++            )
++        "#}),
++    ]);
++}
++
++#[test]
++fn ordinary_set_keeps_accessors_and_prototype_setters() {
++    run_test_actions([
++        TestAction::run_harness(),
++        TestAction::run(indoc! {r#"
++            var setterObject = {};
++            var setterArgument = null;
++            Object.defineProperty(setterObject, 0, {
++                set(v) { setterArgument = v }, configurable: true
++            });
++            setterObject[0] = 5;
++
++            var prototypeWithSetter = {};
++            var prototypeSetterArgument = null;
++            Object.defineProperty(prototypeWithSetter, 0, {
++                set(v) { prototypeSetterArgument = v }, configurable: true
++            });
++            var inheriting = Object.create(prototypeWithSetter);
++            inheriting[0] = 6;
++
++            // An own writable element wins over a prototype setter for the same index.
++            var shadowingSetterArgument = null;
++            var shadowingPrototype = {};
++            Object.defineProperty(shadowingPrototype, 0, {
++                set(v) { shadowingSetterArgument = v }, configurable: true
++            });
++            var shadowing = Object.create(shadowingPrototype);
++            Object.defineProperty(shadowing, 0, {
++                value: 1, writable: true, enumerable: true, configurable: true
++            });
++            shadowing[0] = 2;
++
++            // A distinct receiver takes the value and leaves the target's element alone.
++            var target = [1];
++            var receiver = {};
++            var distinctSet = Reflect.set(target, 0, 5, receiver);
++        "#}),
++        TestAction::assert(indoc! {r#"
++            arrayEquals(
++                [setterArgument, prototypeSetterArgument, inheriting.hasOwnProperty(0),
++                 shadowing[0], shadowingSetterArgument,
++                 distinctSet, receiver[0], target[0]],
++                [5, 6, false, 2, null, true, 5, 1]
++            )
++        "#}),
++    ]);
++}

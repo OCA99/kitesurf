@@ -1,0 +1,4157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 20:05:11 +0000
+Subject: [PATCH] collections: keep iteration live without repeated table scans
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Map and Set iterators must observe entries added after clear without revisiting old entries or restarting after exhaustion.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/builtins/map/map_iterator.rs |  100 ++-
+ src/builtins/map/mod.rs          | 1125 +++++++++++++++++-------
+ src/builtins/map/ordered_map.rs  |  314 ++++++-
+ src/builtins/map/tests.rs        |  178 ++++
+ src/builtins/set/mod.rs          | 1363 ++++++++++++++++++------------
+ src/builtins/set/ordered_set.rs  |   49 +-
+ src/builtins/set/set_iterator.rs |   90 +-
+ src/builtins/set/tests.rs        |  126 +++
+ 8 files changed, 2437 insertions(+), 908 deletions(-)
+
+diff --git a/src/builtins/map/map_iterator.rs b/src/builtins/map/map_iterator.rs
+index 6723368..fed1c77 100644
+--- a/src/builtins/map/map_iterator.rs
++++ b/src/builtins/map/map_iterator.rs
+@@ -7,7 +7,7 @@
+
+ use super::ordered_map::OrderedMap;
+ use crate::{
+-    Context, JsData, JsResult,
++    Context, JsData, JsError, JsResult,
+     builtins::{
+         Array, BuiltInBuilder, IntrinsicObject, JsValue, iterable::create_iter_result_object,
+     },
+@@ -21,6 +21,13 @@ use crate::{
+ };
+ use boa_gc::{Finalize, Trace};
+
++/// Kitesurf: cold MapIterator receiver error.
++#[cold]
++#[inline(never)]
++fn map_iterator_error(message: &'static str) -> JsError {
++    JsNativeError::typ().with_message(message).into()
++}
++
+ #[derive(Debug, Trace)]
+ struct MapIteratorLock(JsObject<OrderedMap<JsValue>>);
+
+@@ -46,7 +53,7 @@ impl Finalize for MapIteratorLock {
+ #[derive(Debug, Finalize, Trace, JsData)]
+ pub(crate) struct MapIterator {
+     iterated_map: Option<MapIteratorLock>,
+-    next_index: usize,
++    cursor: crate::builtins::map::ordered_map::IterationCursor,
+     #[unsafe_ignore_trace]
+     iteration_kind: PropertyNameKind,
+ }
+@@ -70,6 +77,20 @@ impl IntrinsicObject for MapIterator {
+ }
+
+ impl MapIterator {
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    pub(crate) fn direct_value(&mut self) -> Option<JsValue> {
++        let entries = self.iterated_map.as_ref()?.0.try_borrow().ok()?;
++        if matches!(self.iteration_kind, PropertyNameKind::KeyAndValue) {
++            return None;
++        }
++        let (key, value) = entries.data().next_entry(&mut self.cursor)?;
++        Some(if matches!(self.iteration_kind, PropertyNameKind::Key) {
++            key.clone()
++        } else {
++            value.clone()
++        })
++    }
++
+     /// Abstract operation `CreateMapIterator( map, kind )`
+     ///
+     /// Creates a new iterator over the given map.
+@@ -85,7 +106,7 @@ impl MapIterator {
+     ) -> JsValue {
+         let iter = Self {
+             iterated_map: Some(MapIteratorLock::new(map)),
+-            next_index: 0,
++            cursor: Default::default(),
+             iteration_kind: kind,
+         };
+         let map_iterator = JsObject::from_proto_and_data_with_shared_shape(
+@@ -105,47 +126,58 @@ impl MapIterator {
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-%mapiteratorprototype%.next
+     pub(crate) fn next(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-        let object = this.as_object();
+-        let mut map_iterator = object
+-            .as_ref()
+-            .and_then(JsObject::downcast_mut::<Self>)
+-            .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a MapIterator"))?;
++        let value = this
++            .with_object(|object| Self::next_value(object, context))
++            .ok_or_else(|| map_iterator_error("`this` is not a MapIterator"))??;
++
++        Ok(match value {
++            Some(value) => create_iter_result_object(value, false, context),
++            None => create_iter_result_object(JsValue::undefined(), true, context),
++        })
++    }
++
++    /// Gets the next entry of the iteration, or `None` once the map is exhausted.
++    ///
++    /// `next` wraps this in the result object; `IteratorRecord::step` reads the entry directly.
++    pub(crate) fn next_value(
++        iterator: &JsObject,
++        context: &mut Context,
++    ) -> JsResult<Option<JsValue>> {
++        let mut map_iterator = iterator
++            .downcast_mut::<Self>()
++            .ok_or_else(|| map_iterator_error("`this` is not a MapIterator"))?;
+
+         let item_kind = map_iterator.iteration_kind;
+
+         if let Some(obj) = map_iterator.iterated_map.take() {
+-            let e = {
+-                let mut entries = obj.0.borrow_mut();
+-                let entries = entries.data_mut();
+-                let len = entries.full_len();
+-                loop {
+-                    let element = entries
+-                        .get_index(map_iterator.next_index)
+-                        .map(|(v, k)| (v.clone(), k.clone()));
+-                    map_iterator.next_index += 1;
+-                    if element.is_some() || map_iterator.next_index >= len {
+-                        break element;
+-                    }
+-                }
++            enum NextEntry {
++                Key(JsValue),
++                Value(JsValue),
++                Pair(JsValue, JsValue),
++            }
++
++            let entry = {
++                let entries = obj.0.borrow();
++                let entries = entries.data();
++                entries.next_entry(&mut map_iterator.cursor).map(|(key, value)| match item_kind {
++                    PropertyNameKind::Key => NextEntry::Key(key.clone()),
++                    PropertyNameKind::Value => NextEntry::Value(value.clone()),
++                    PropertyNameKind::KeyAndValue => NextEntry::Pair(key.clone(), value.clone()),
++                })
+             };
+-            if let Some((key, value)) = e {
+-                let item = match item_kind {
+-                    PropertyNameKind::Key => Ok(create_iter_result_object(key, false, context)),
+-                    PropertyNameKind::Value => Ok(create_iter_result_object(value, false, context)),
+-                    PropertyNameKind::KeyAndValue => {
+-                        let result = Array::create_array_from_list([key, value], context);
+-                        Ok(create_iter_result_object(result.into(), false, context))
++            if let Some(entry) = entry {
++                let item = match entry {
++                    NextEntry::Key(key) => key,
++                    NextEntry::Value(value) => value,
++                    NextEntry::Pair(key, value) => {
++                        Array::create_array_from_list([key, value], context).into()
+                     }
+                 };
+                 map_iterator.iterated_map = Some(obj);
+-                return item;
++                return Ok(Some(item));
+             }
+         }
+
+-        Ok(create_iter_result_object(
+-            JsValue::undefined(),
+-            true,
+-            context,
+-        ))
++        Ok(None)
+     }
+ }
+diff --git a/src/builtins/map/mod.rs b/src/builtins/map/mod.rs
+index 9d59009..741d8c6 100644
+--- a/src/builtins/map/mod.rs
++++ b/src/builtins/map/mod.rs
+@@ -11,21 +11,34 @@
+ //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Map
+
+ use crate::{
+-    Context, JsArgs, JsResult, JsString, JsValue,
+-    builtins::{BuiltInObject, iterable::IteratorHint, map::ordered_map::MapLock},
++    Context, JsArgs, JsError, JsResult, JsString, JsValue,
++    builtins::{
++        Array, BuiltInObject, Number,
++        array::ArrayIterator,
++        iterable::{
++            IteratorHint, IteratorRecord, has_intrinsic_next_method, is_native_fn_ptr,
++        },
++        map::ordered_map::MapLock,
++    },
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+     error::JsNativeError,
+-    js_error, js_string,
+-    object::{JsFunction, JsObject, internal_methods::get_prototype_from_constructor},
++    js_string,
++    object::{
++        IndexedProperties, JsFunction, JsObject,
++        internal_methods::{dense_length, get_prototype_from_constructor, writable_own_length},
++    },
+     property::{Attribute, PropertyNameKind},
+     realm::Realm,
+     string::StaticJsStrings,
+     symbol::JsSymbol,
+ };
++use indexmap::IndexMap;
++use rustc_hash::FxHasher;
++use std::hash::BuildHasherDefault;
+
+ use super::{
+     BuiltInBuilder, BuiltInConstructor, IntrinsicObject, canonicalize_keyed_collection_key,
+-    iterable::if_abrupt_close_iterator,
++    canonicalize_keyed_collection_key_ref,
+ };
+
+ mod map_iterator;
+@@ -40,6 +53,13 @@ mod tests;
+ #[derive(Debug, Clone)]
+ pub(crate) struct Map;
+
++/// Kitesurf: cold `Map` TypeError construction keeps hot paths small.
++#[cold]
++#[inline(never)]
++fn map_type_error(message: &'static str) -> JsError {
++    JsNativeError::typ().with_message(message).into()
++}
++
+ impl IntrinsicObject for Map {
+     fn init(realm: &Realm) {
+         let get_species = BuiltInBuilder::callable(realm, Self::get_species)
+@@ -134,21 +154,14 @@ impl BuiltInConstructor for Map {
+     ) -> JsResult<JsValue> {
+         // 1. If NewTarget is undefined, throw a TypeError exception.
+         if new_target.is_undefined() {
+-            return Err(js_error!(
+-                TypeError: "cannot call `Map` constructor without new"
++            return Err(map_type_error(
++                "cannot call `Map` constructor without new",
+             ));
+         }
+
+         // 2. Let map be ? OrdinaryCreateFromConstructor(NewTarget, "%Map.prototype%", « [[MapData]] »).
+         // 3. Set map.[[MapData]] to a new empty List.
+-        let prototype =
+-            get_prototype_from_constructor(new_target, StandardConstructors::map, context)?;
+-        let map = JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            prototype,
+-            <OrderedMap<JsValue>>::new(),
+-        )
+-        .upcast();
++        let map = create_map_object(new_target, context)?;
+
+         // 4. If iterable is either undefined or null, return map.
+         let iterable = match args.get_or_undefined(0) {
+@@ -158,18 +171,406 @@ impl BuiltInConstructor for Map {
+
+         // 5. Let adder be ? Get(map, "set").
+         // 6. If IsCallable(adder) is false, throw a TypeError exception.
+-        let adder = map
+-            .get(js_string!("set"), context)?
+-            .as_function()
+-            .ok_or_else(
+-                || js_error!(TypeError: "constructor `Map` cannot use non-callable adder"),
+-            )?;
++        let adder = map_constructor_adder(&map, context)?;
++
++        // Kitesurf: bulk-fill when the adder and the iterable's iterator are pristine builtins.
++        if is_native_fn_ptr(&adder, Map::set) {
++            let method = iterable.get_method(JsSymbol::iterator(), context)?;
++            if let Some(method) = method.as_ref()
++                && let Some(filled) = try_fill_map_fast(&map, iterable, method, context)
++            {
++                return Ok(filled);
++            }
++            let mut iterator_record =
++                iterable.get_iterator_from_sync_method(method, context)?;
++            return add_entries_from_iterable_record(&map, &adder, &mut iterator_record, context);
++        }
+
+         // 7. Return ? AddEntriesFromIterable(map, iterable, adder).
+         add_entries_from_iterable(&map, iterable, &adder, context)
+     }
+ }
+
++/// Kitesurf: create a new `Map` instance for the constructor.
++#[inline(never)]
++fn create_map_object(new_target: &JsValue, context: &mut Context) -> JsResult<JsObject> {
++    let prototype = get_prototype_from_constructor(new_target, StandardConstructors::map, context)?;
++    Ok(JsObject::from_proto_and_data_with_shared_shape(
++        context.root_shape(),
++        prototype,
++        <OrderedMap<JsValue>>::new(),
++    )
++    .upcast())
++}
++
++/// Kitesurf: get the `set` adder for the `Map` constructor.
++#[inline(never)]
++fn map_constructor_adder(map: &JsObject, context: &mut Context) -> JsResult<JsFunction> {
++    map.get(js_string!("set"), context)?
++        .as_function()
++        .ok_or_else(|| map_type_error("constructor `Map` cannot use non-callable adder"))
++}
++
++type MapGroupByGroups = IndexMap<JsValue, Vec<JsValue>, BuildHasherDefault<FxHasher>>;
++
++/// Kitesurf: `Map.groupBy` loop result.
++enum MapGroupByOutcome {
++    Complete,
++    Closed(JsValue),
++}
++
++/// Kitesurf: per-item outcome of the `Map.groupBy` loop.
++enum MapGroupByFlow {
++    Continue,
++    Done,
++    Closed(JsValue),
++}
++
++/// Kitesurf: update or insert one `Map` entry.
++#[inline(never)]
++fn map_set_entry(map: &mut OrderedMap<JsValue>, key: &JsValue, value: &JsValue) {
++    // 4.a. If p.[[Key]] matches, set p.[[Value]] to value.
++    // 5-6. Otherwise append { [[Key]]: key, [[Value]]: value }.
++    if key.is_heap() {
++        if !map.update_existing(key, value.clone()) {
++            map.insert(key.clone(), value.clone());
++        }
++    } else {
++        // Primitive keys clone for free and are never -0 after canonicalization, so one
++        // `insert` probe beats a lookup followed by an insert on new keys.
++        let key = canonicalize_keyed_collection_key_ref(key);
++        map.insert(key.clone(), value.clone());
++    }
++}
++
++/// Kitesurf: read one `Map` entry value.
++#[inline(never)]
++fn map_get_entry(map: &OrderedMap<JsValue>, key: &JsValue) -> JsValue {
++    map.get(key).cloned().unwrap_or_default()
++}
++
++/// Kitesurf: `Map.prototype.get` receiver access.
++#[inline(never)]
++fn map_get_receiver(this: &JsValue, key: &JsValue) -> JsResult<JsValue> {
++    match this
++        .with_object(|obj| {
++            obj.downcast_ref::<OrderedMap<JsValue>>()
++                .map(|map| map_get_entry(&map, key))
++        })
++        .flatten()
++    {
++        Some(value) => Ok(value),
++        None => Err(map_type_error(
++            "method `Map.prototype.get` called on incompatible receiver",
++        )),
++    }
++}
++
++/// Kitesurf: `Map.prototype.has` receiver access.
++#[inline(never)]
++fn map_has_receiver(this: &JsValue, key: &JsValue) -> JsResult<JsValue> {
++    let present = match this
++        .with_object(|obj| {
++            obj.downcast_ref::<OrderedMap<JsValue>>()
++                .map(|map| map.contains_key(key))
++        })
++        .flatten()
++    {
++        Some(present) => present,
++        None => {
++            return Err(map_type_error(
++                "method `Map.prototype.has` called on incompatible receiver",
++            ));
++        }
++    };
++    Ok(present.into())
++}
++
++/// Kitesurf: `Map.prototype.set` receiver access.
++#[inline(never)]
++fn map_set_receiver(this: &JsValue, key: &JsValue, value: &JsValue) -> JsResult<JsValue> {
++    if this
++        .with_object(|obj| {
++            let mut map = obj.downcast_mut::<OrderedMap<JsValue>>()?;
++
++            // 4. For each Record { [[Key]], [[Value]] } p of entries, do
++            //    a. If p.[[Key]] is not empty and SameValueZero(p.[[Key]], key) is true, then
++            //       i. Set p.[[Value]] to value.
++            // 5. Let p be the Record { [[Key]]: key, [[Value]]: value }.
++            // 6. Append p to M.[[MapData]].
++            map_set_entry(&mut map, key, value);
++            Some(())
++        })
++        .flatten()
++        .is_none()
++    {
++        return Err(map_type_error(
++            "method `Map.prototype.set` called on incompatible receiver",
++        ));
++    }
++
++    // 7. Return M.
++    Ok(this.clone())
++}
++
++/// Kitesurf: `Map.prototype.delete` receiver access.
++#[inline(never)]
++fn map_delete_receiver(this: &JsValue, key: &JsValue) -> JsResult<JsValue> {
++    let deleted = match this
++        .with_object(|obj| {
++            obj.downcast_mut::<OrderedMap<JsValue>>()
++                .map(|mut map| map.remove(key).is_some())
++        })
++        .flatten()
++    {
++        Some(deleted) => deleted,
++        None => {
++            return Err(map_type_error(
++                "method `Map.prototype.delete` called on incompatible receiver",
++            ));
++        }
++    };
++    Ok(deleted.into())
++}
++
++/// Kitesurf: read an existing `Map` entry value if present.
++#[inline(never)]
++fn map_get_existing_entry(map: &OrderedMap<JsValue>, key: &JsValue) -> Option<JsValue> {
++    map.get(key).cloned()
++}
++
++/// Kitesurf: insert a cloned value into a `Map` entry.
++#[inline(never)]
++fn map_insert_entry(map: &mut OrderedMap<JsValue>, key: JsValue, value: &JsValue) {
++    map.insert(key, value.clone());
++}
++
++/// Kitesurf: invoke a `Map.prototype.getOrInsertComputed` callback.
++#[inline(never)]
++fn map_get_or_insert_computed_call(
++    callback: &JsObject,
++    key: &JsValue,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    callback.call(&JsValue::undefined(), std::slice::from_ref(key), context)
++}
++
++#[inline(never)]
++fn map_for_each_call(
++    callback: &JsObject,
++    this_arg: &JsValue,
++    arguments: &[JsValue; 3],
++    context: &mut Context,
++) -> JsResult<()> {
++    callback.call(this_arg, arguments, context)?;
++    Ok(())
++}
++
++/// Kitesurf: validate the `Map.groupBy` items argument out of line.
++#[inline(never)]
++fn map_group_by_require_items(items: &JsValue) -> JsResult<()> {
++    items.require_object_coercible().map(|_| ())
++}
++
++/// Kitesurf: cold safe-integer limit error for `Map.groupBy`.
++#[cold]
++#[inline(never)]
++fn map_group_by_safe_integer_error() -> Box<JsError> {
++    Box::new(
++        JsNativeError::typ()
++            .with_message("exceeded maximum safe integer")
++            .into(),
++    )
++}
++
++/// Kitesurf: `IteratorClose` on an abrupt `Map.groupBy` completion.
++#[cold]
++#[inline(never)]
++fn close_map_group_by_iterator(
++    iterator: &IteratorRecord,
++    error: Box<JsError>,
++    context: &mut Context,
++) -> Result<MapGroupByFlow, Box<JsError>> {
++    match iterator.close(Err(*error), context) {
++        Ok(value) => Ok(MapGroupByFlow::Closed(value)),
++        Err(err) => Err(Box::new(err)),
++    }
++}
++
++/// Kitesurf: get the `Map.groupBy` iterator out of line.
++#[inline(never)]
++fn map_group_by_iterator(
++    items: &JsValue,
++    context: &mut Context,
++) -> Result<IteratorRecord, Box<JsError>> {
++    items
++        .get_iterator(IteratorHint::Sync, context)
++        .map_err(Box::new)
++}
++
++/// Kitesurf: step the `Map.groupBy` iterator once.
++#[inline(never)]
++fn map_group_by_step(
++    iterator: &mut IteratorRecord,
++    context: &mut Context,
++) -> Result<Option<JsValue>, Box<JsError>> {
++    iterator.step_value(context).map_err(Box::new)
++}
++
++/// Kitesurf: call the `Map.groupBy` callback for one item.
++#[inline(never)]
++fn map_group_by_call(
++    callback: &JsObject,
++    value: &JsValue,
++    k: u64,
++    context: &mut Context,
++) -> Result<JsValue, Box<JsError>> {
++    callback
++        .call(&JsValue::undefined(), &[value.clone(), k.into()], context)
++        .map_err(Box::new)
++}
++
++/// Kitesurf: append one value to a `Map.groupBy` group bucket.
++#[inline(never)]
++fn map_group_by_push(bucket: &mut Vec<JsValue>, value: JsValue) {
++    bucket.push(value);
++}
++
++/// Kitesurf: look up one `Map.groupBy` group bucket.
++#[inline(never)]
++fn map_group_by_bucket<'a>(
++    groups: &'a mut MapGroupByGroups,
++    key: &JsValue,
++) -> Option<&'a mut Vec<JsValue>> {
++    groups.get_mut(key)
++}
++
++/// Kitesurf: insert one `Map.groupBy` group bucket.
++#[inline(never)]
++fn map_group_by_insert(groups: &mut MapGroupByGroups, key: JsValue, bucket: Vec<JsValue>) {
++    groups.insert(key, bucket);
++}
++
++/// Kitesurf: insert one `Map.groupBy` item into its group.
++#[inline(never)]
++fn map_group_by_add(groups: &mut MapGroupByGroups, key: JsValue, value: JsValue) {
++    let key = canonicalize_keyed_collection_key(key);
++    match map_group_by_bucket(groups, &key) {
++        Some(bucket) => map_group_by_push(bucket, value),
++        None => {
++            let mut bucket = Vec::new();
++            map_group_by_push(&mut bucket, value);
++            map_group_by_insert(groups, key, bucket);
++        }
++    }
++}
++
++/// Kitesurf: run one `Map.groupBy` iteration.
++#[inline(never)]
++fn map_group_by_iteration(
++    iterator: &mut IteratorRecord,
++    callback: &JsObject,
++    groups: &mut MapGroupByGroups,
++    k: u64,
++    context: &mut Context,
++) -> Result<MapGroupByFlow, Box<JsError>> {
++    // a. If k >= 2^53 - 1, close and throw a TypeError.
++    if k >= Number::MAX_SAFE_INTEGER as u64 {
++        let error = map_group_by_safe_integer_error();
++        return close_map_group_by_iterator(iterator, error, context);
++    }
++
++    // b. Let next be ? IteratorStepValue(iteratorRecord).
++    let Some(value) = map_group_by_step(iterator, context)? else {
++        return Ok(MapGroupByFlow::Done);
++    };
++
++    // e. Let key be Completion(Call(callbackfn, undefined, « value, 𝔽(k) »)).
++    let key = match map_group_by_call(callback, &value, k, context) {
++        Ok(key) => key,
++        // f. IfAbruptCloseIterator(key, iteratorRecord).
++        Err(err) => return close_map_group_by_iterator(iterator, err, context),
++    };
++
++    // h.ii. Set key to CanonicalizeKeyedCollectionKey(key).
++    // i. Perform AddValueToKeyedGroup(groups, key, value).
++    map_group_by_add(groups, key, value);
++
++    Ok(MapGroupByFlow::Continue)
++}
++
++/// Kitesurf: `GroupBy` iterator loop for `Map.groupBy`.
++#[inline(never)]
++fn collect_map_group_by(
++    items: &JsValue,
++    callback: &JsObject,
++    groups: &mut MapGroupByGroups,
++    context: &mut Context,
++) -> Result<MapGroupByOutcome, Box<JsError>> {
++    // 4. Let iteratorRecord be ? GetIterator(items, sync).
++    let mut iterator = map_group_by_iterator(items, context)?;
++
++    // 5. Let k be 0.
++    let mut k = 0u64;
++
++    // 6. Repeat,
++    loop {
++        match map_group_by_iteration(&mut iterator, callback, groups, k, context) {
++            Ok(MapGroupByFlow::Continue) => k += 1,
++            Ok(MapGroupByFlow::Done) => return Ok(MapGroupByOutcome::Complete),
++            Ok(MapGroupByFlow::Closed(value)) => return Ok(MapGroupByOutcome::Closed(value)),
++            Err(err) => return Err(err),
++        }
++    }
++}
++
++/// Kitesurf: append one `Map.groupBy` group to the result map.
++#[inline(never)]
++fn push_map_group_by_group(
++    map: &mut OrderedMap<JsValue>,
++    key: JsValue,
++    elements: Vec<JsValue>,
++    context: &mut Context,
++) {
++    // a. Let elements be CreateArrayFromList(g.[[Elements]]).
++    let elements = Array::create_array_from_list(elements, context);
++    // b. Let entry be the Record { [[Key]]: g.[[Key]], [[Value]]: elements }.
++    // c. Append entry to map.[[MapData]].
++    map.insert(key, elements.into());
++}
++
++/// Kitesurf: fill the `Map.groupBy` result map from collected groups.
++#[inline(never)]
++fn build_map_group_by_map(
++    groups: MapGroupByGroups,
++    context: &mut Context,
++) -> OrderedMap<JsValue> {
++    // 2. Let map be ! Construct(%Map%).
++    let mut map: OrderedMap<JsValue> = OrderedMap::new();
++
++    // 3. For each Record { [[Key]], [[Elements]] } g of groups, do
++    for (key, elements) in groups {
++        push_map_group_by_group(&mut map, key, elements, context);
++    }
++
++    map
++}
++
++/// Kitesurf: build the `Map.groupBy` result map from collected groups.
++#[inline(never)]
++fn build_map_group_by(groups: MapGroupByGroups, context: &mut Context) -> JsValue {
++    let root_shape = context.root_shape().clone();
++    let proto = context.intrinsics().constructors().map().prototype();
++
++    // 4. Return map.
++    JsObject::from_proto_and_data_with_shared_shape(
++        &root_shape,
++        proto,
++        build_map_group_by_map(groups, context),
++    )
++    .into()
++}
++
+ impl Map {
+     /// `get Map [ @@species ]`
+     ///
+@@ -203,14 +604,17 @@ impl Map {
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+         // 1. Let M be the this value.
+-        let this = this
++        let this = match this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedMap<JsValue>>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Map.prototype.entries` called on incompatible receiver"
+-                )
+-            })?;
++        {
++            Some(this) => this,
++            None => {
++                return Err(map_type_error(
++                    "method `Map.prototype.entries` called on incompatible receiver",
++                ));
++            }
++        };
+
+         // 2. Return ? CreateMapIterator(M, key+value).
+         Ok(MapIterator::create_map_iterator(
+@@ -232,10 +636,17 @@ impl Map {
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Map/keys
+     pub(crate) fn keys(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+         // 1. Let M be the this value.
+-        let this = this
++        let this = match this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedMap<JsValue>>().ok())
+-            .ok_or_else(|| js_error!(TypeError: "method `Map.prototype.keys` called on incompatible receiver"))?;
++        {
++            Some(this) => this,
++            None => {
++                return Err(map_type_error(
++                    "method `Map.prototype.keys` called on incompatible receiver",
++                ));
++            }
++        };
+
+         // 2. Return ? CreateMapIterator(M, key).
+         Ok(MapIterator::create_map_iterator(
+@@ -260,25 +671,8 @@ impl Map {
+
+         // 1. Let M be the this value.
+         // 2. Perform ? RequireInternalSlot(M, [[MapData]]).
+-        let map = this
+-            .as_object()
+-            .and_then(|o| o.downcast::<OrderedMap<JsValue>>().ok())
+-            .ok_or_else(|| {
+-                js_error!(TypeError: "method `Map.prototype.set` called on incompatible receiver")
+-            })?;
+-
+-        // 3. Set key to CanonicalizeKeyedCollectionKey(key).
+-        let key = canonicalize_keyed_collection_key(args.get_or_undefined(0).clone());
+-
+-        // 4. For each Record { [[Key]], [[Value]] } p of entries, do
+-        //    a. If p.[[Key]] is not empty and SameValueZero(p.[[Key]], key) is true, then
+-        //       i. Set p.[[Value]] to value.
+-        // 5. Let p be the Record { [[Key]]: key, [[Value]]: value }.
+-        // 6. Append p to M.[[MapData]].
+-        map.borrow_mut().data_mut().insert(key, value.clone());
+-
+-        // 7. Return M.
+-        Ok(this.clone())
++        // 3. Key canonicalization happens only when an entry is inserted.
++        map_set_receiver(this, args.get_or_undefined(0), value)
+     }
+
+     /// `get Map.prototype.size`
+@@ -300,16 +694,18 @@ impl Map {
+         // 5. For each Record { [[Key]], [[Value]] } p of entries, do
+         // a. If p.[[Key]] is not empty, set count to count + 1.
+         // 6. Return 𝔽(count).
+-        Ok(this
+-            .as_object()
+-            .and_then(|o| o.downcast::<OrderedMap<JsValue>>().ok())
+-            .ok_or_else(|| {
+-                js_error!(TypeError: "method `Map.prototype.set` called on incompatible receiver")
+-            })?
+-            .borrow()
+-            .data()
+-            .len()
+-            .into())
++        let len = match this
++            .with_object(|obj| obj.downcast_ref::<OrderedMap<JsValue>>().map(|map| map.len()))
++            .flatten()
++        {
++            Some(len) => len,
++            None => {
++                return Err(map_type_error(
++                    "method `Map.prototype.set` called on incompatible receiver",
++                ));
++            }
++        };
++        Ok(len.into())
+     }
+
+     /// `Map.prototype.delete( key )`
+@@ -326,23 +722,9 @@ impl Map {
+     pub(crate) fn delete(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+         // 1. Let M be the this value.
+         // 2. Perform ? RequireInternalSlot(M, [[MapData]]).
+-        let map = this
+-            .as_object()
+-            .and_then(|o| o.downcast::<OrderedMap<JsValue>>().ok())
+-            .ok_or_else(|| {
+-                js_error!(TypeError: "method `Map.prototype.delete` called on incompatible receiver")
+-            })?;
+-
+-        // 3. Set key to CanonicalizeKeyedCollectionKey(key).
+-        let key = canonicalize_keyed_collection_key(args.get_or_undefined(0).clone());
+-
+-        // 4. For each Record { [[Key]], [[Value]] } p of M.[[MapData]], do
+-        //    a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, then
+-        //       i. Set p.[[Key]] to empty.
+-        //       ii. Set p.[[Value]] to empty.
+-        //       iii. Return true.
+-        // 5. Return false.
+-        Ok(map.borrow_mut().data_mut().remove(&key).is_some().into())
++        // 3. Key canonicalization is unnecessary: lookup hashes -0 as +0 and compares
++        //    under SameValueZero, and stored keys are already canonical.
++        map_delete_receiver(this, args.get_or_undefined(0))
+     }
+
+     /// `Map.prototype.get( key )`
+@@ -358,20 +740,8 @@ impl Map {
+     pub(crate) fn get(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+         // 1. Let M be the this value.
+         // 2. Perform ? RequireInternalSlot(M, [[MapData]]).
+-        let map = this
+-            .as_object()
+-            .and_then(|o| o.downcast::<OrderedMap<JsValue>>().ok())
+-            .ok_or_else(|| {
+-                js_error!(TypeError: "method `Map.prototype.get` called on incompatible receiver")
+-            })?;
+-
+-        // 3. Set key to CanonicalizeKeyedCollectionKey(key).
+-        let key = canonicalize_keyed_collection_key(args.get_or_undefined(0).clone());
+-
+-        // 4. For each Record { [[Key]], [[Value]] } p of M.[[MapData]], do
+-        //    a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
+-        // 5. Return undefined.
+-        Ok(map.borrow().data().get(&key).cloned().unwrap_or_default())
++        // 3. Lookup hashes -0 as +0 under SameValueZero; stored keys are canonical.
++        map_get_receiver(this, args.get_or_undefined(0))
+     }
+
+     /// `Map.prototype.clear( )`
+@@ -387,20 +757,22 @@ impl Map {
+     pub(crate) fn clear(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+         // 1. Let M be the this value.
+         // 2. Perform ? RequireInternalSlot(M, [[MapData]]).
+-        let map = this
+-            .as_object()
+-            .and_then(|o| o.downcast::<OrderedMap<JsValue>>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Map.prototype.clear` called on incompatible receiver"
+-                )
+-            })?;
++        if this
++            .with_object(|obj| {
++                obj.downcast_mut::<OrderedMap<JsValue>>()
++                    .map(|mut map| map.clear())
++            })
++            .flatten()
++            .is_none()
++        {
++            return Err(map_type_error(
++                "method `Map.prototype.clear` called on incompatible receiver",
++            ));
++        }
+
+         // 3. For each Record { [[Key]], [[Value]] } p of M.[[MapData]], do
+         //    a. Set p.[[Key]] to empty.
+         //    b. Set p.[[Value]] to empty.
+-        map.borrow_mut().data_mut().clear();
+-
+         // 4. Return undefined.
+         Ok(JsValue::undefined())
+     }
+@@ -418,22 +790,8 @@ impl Map {
+     pub(crate) fn has(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+         // 1. Let M be the this value.
+         // 2. Perform ? RequireInternalSlot(M, [[MapData]]).
+-        let map = this
+-            .as_object()
+-            .and_then(|o| o.downcast::<OrderedMap<JsValue>>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Map.prototype.has` called on incompatible receiver"
+-                )
+-            })?;
+-
+-        // 3. Set key to CanonicalizeKeyedCollectionKey(key).
+-        let key = canonicalize_keyed_collection_key(args.get_or_undefined(0).clone());
+-
+-        // 4. For each Record { [[Key]], [[Value]] } p of M.[[MapData]], do
+-        //    a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return true.
+-        // 5. Return false.
+-        Ok(map.borrow().data().contains_key(&key).into())
++        // 3. Lookup hashes -0 as +0 under SameValueZero; stored keys are canonical.
++        map_has_receiver(this, args.get_or_undefined(0))
+     }
+
+     /// `Map.prototype.forEach( callbackFn [ , thisArg ] )`
+@@ -456,17 +814,12 @@ impl Map {
+         let map = this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedMap<JsValue>>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Map.prototype.forEach` called on incompatible receiver"
+-                )
+-            })?;
++            .ok_or_else(|| map_type_error("method `Map.prototype.forEach` called on incompatible receiver"))?;
+
+         // 3. If IsCallable(callbackfn) is false, throw a TypeError exception.
+         let Some(callback) = args.get_or_undefined(0).as_callable() else {
+-            return Err(js_error!(
+-                TypeError:
+-                    "Method Map.prototype.forEach called with non-callable callback function"
++            return Err(map_type_error(
++                "Method Map.prototype.forEach called with non-callable callback function",
+             ));
+         };
+
+@@ -485,28 +838,22 @@ impl Map {
+
+         // 4. Let entries be the List that is M.[[MapData]].
+         // 5. For each Record { [[Key]], [[Value]] } e of entries, do
+-        let mut index = 0;
++        let mut arguments = [JsValue::undefined(), JsValue::undefined(), this.clone()];
++        let mut cursor = Default::default();
+         loop {
+-            let arguments = {
+-                let map = map.borrow();
+-                let map = map.data();
+-                if index < map.full_len() {
+-                    map.get_index(index)
+-                        .map(|(k, v)| [v.clone(), k.clone(), this.clone()])
+-                } else {
+-                    // 6. Return undefined.
+-                    return Ok(JsValue::undefined());
+-                }
+-            };
+-
+-            // a. If e.[[Key]] is not empty, then
+-            if let Some(arguments) = arguments {
+-                // i. Perform ? Call(callbackfn, thisArg, « e.[[Value]], e.[[Key]], M »).
+-                callback.call(this_arg, &arguments, context)?;
++            {
++                let entries = map.borrow();
++                let Some((key, value)) = entries.data().next_entry(&mut cursor) else {
++                    break;
++                };
++                arguments[0] = value.clone();
++                arguments[1] = key.clone();
+             }
+-
+-            index += 1;
++            map_for_each_call(&callback, this_arg, &arguments, context)?;
+         }
++
++        // 6. Return undefined.
++        Ok(JsValue::undefined())
+     }
+
+     /// Call `f` for each `(key, value)` in the `Map`.
+@@ -526,32 +873,20 @@ impl Map {
+         let map = this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedMap<JsValue>>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Map.prototype.forEach` called on incompatible receiver"
+-                )
+-            })?;
++            .ok_or_else(|| map_type_error("method `Map.prototype.forEach` called on incompatible receiver"))?;
+
+         let _lock = MapLock::new(&map);
+
+-        let mut index = 0;
++        let mut cursor = Default::default();
+         loop {
+             let (k, v) = {
+                 let map = map.borrow();
+-                let map = map.data();
+-                if index >= map.full_len() {
++                let Some((key, value)) = map.data().next_entry(&mut cursor) else {
+                     return Ok(());
+-                }
+-
+-                let Some((k, v)) = map.get_index(index) else {
+-                    continue;
+                 };
+-
+-                (k.clone(), v.clone())
++                (key.clone(), value.clone())
+             };
+-
+             f(k, v)?;
+-            index += 1;
+         }
+     }
+
+@@ -572,14 +907,17 @@ impl Map {
+     ) -> JsResult<JsValue> {
+         // 1. Let M be the this value.
+         // 2. Return ? CreateMapIterator(M, value).
+-        let this = this
++        let this = match this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedMap<JsValue>>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Map.prototype.values` called on incompatible receiver"
+-                )
+-            })?;
++        {
++            Some(this) => this,
++            None => {
++                return Err(map_type_error(
++                    "method `Map.prototype.values` called on incompatible receiver",
++                ));
++            }
++        };
+
+         Ok(MapIterator::create_map_iterator(
+             this,
+@@ -605,33 +943,36 @@ impl Map {
+         _: &mut Context,
+     ) -> JsResult<JsValue> {
+         let value = args.get_or_undefined(1);
++        let key = args.get_or_undefined(0);
+
+         // 1. Let M be the this value.
+         // 2. Perform ? RequireInternalSlot(M, [[MapData]]).
+-        let map = this
+-            .as_object()
+-            .and_then(|o| o.downcast::<OrderedMap<JsValue>>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Map.prototype.getOrInsert` called on incompatible receiver"
+-                )
+-            })?;
+-
+-        // 3. Set key to CanonicalizeKeyedCollectionKey(key).
+-        let key = canonicalize_keyed_collection_key(args.get_or_undefined(0).clone());
++        match this
++            .with_object(|obj| {
++                let mut map = obj.downcast_mut::<OrderedMap<JsValue>>()?;
++
++                // 4. For each Record { [[Key]], [[Value]] } p of M.[[MapData]], do
++                if let Some(existing) = map.get(key) {
++                    // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
++                    return Some(existing.clone());
++                }
+
+-        // 4. For each Record { [[Key]], [[Value]] } p of M.[[MapData]], do
+-        if let Some(existing) = map.borrow().data().get(&key) {
+-            // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
+-            return Ok(existing.clone());
++                // 3. Set key to CanonicalizeKeyedCollectionKey(key).
++                // 5. Let p be the Record { [[Key]]: key, [[Value]]: value }.
++                // 6. Append p to M.[[MapData]].
++                let key = canonicalize_keyed_collection_key_ref(key);
++                map.insert(key.clone(), value.clone());
++
++                // 7. Return value.
++                Some(value.clone())
++            })
++            .flatten()
++        {
++            Some(value) => Ok(value),
++            None => Err(map_type_error(
++                "method `Map.prototype.getOrInsert` called on incompatible receiver",
++            )),
+         }
+-
+-        // 5. Let p be the Record { [[Key]]: key, [[Value]]: value }.
+-        // 6. Append p to M.[[MapData]].
+-        map.borrow_mut().data_mut().insert(key, value.clone());
+-
+-        // 7. Return value.
+-        Ok(value.clone())
+     }
+
+     /// `Map.prototype.getOrInsertComputed(key, callback)`
+@@ -653,34 +994,41 @@ impl Map {
+     ) -> JsResult<JsValue> {
+         // 1. Let M be the this value.
+         // 2. Perform ? RequireInternalSlot(M, [[MapData]]).
+-        let map = this
+-            .as_object()
+-            .and_then(|o| o.downcast::<OrderedMap<JsValue>>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Map.prototype.getOrInsertComputed` called on incompatible receiver"
+-                )
+-            })?;
++        if !this
++            .with_object(|obj| obj.is::<OrderedMap<JsValue>>())
++            .unwrap_or(false)
++        {
++            return Err(map_type_error(
++                "method `Map.prototype.getOrInsertComputed` called on incompatible receiver",
++            ));
++        }
+
+         // 3. If IsCallable(callbackfn) is false, throw a TypeError exception.
+         let Some(callback_fn) = args.get_or_undefined(1).as_callable() else {
+-            return Err(js_error!(
+-                TypeError: "method `Map.prototype.getOrInsertComputed` called with non-callable callback function"
++            return Err(map_type_error(
++                "method `Map.prototype.getOrInsertComputed` called with non-callable callback function",
+             ));
+         };
+
+         // 4. Set key to CanonicalizeKeyedCollectionKey(key).
+-        let key = canonicalize_keyed_collection_key(args.get_or_undefined(0).clone());
++        let key = canonicalize_keyed_collection_key_ref(args.get_or_undefined(0));
+
+         // 5. For each Record { [[Key]], [[Value]] } p of M.[[MapData]], do
+-        if let Some(existing) = map.borrow().data().get(&key) {
++        if let Some(existing) = this
++            .with_object(|obj| {
++                obj.downcast_ref::<OrderedMap<JsValue>>()
++                    .and_then(|map| map_get_existing_entry(&map, key))
++            })
++            .flatten()
++        {
+             // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
+-            return Ok(existing.clone());
++            return Ok(existing);
+         }
++        let key = key.clone();
+
+         // 6. Let value be ? Call(callback, undefined, « key »).
+         // 7. NOTE: The Map may have been modified during execution of callback.
+-        let value = callback_fn.call(&JsValue::undefined(), std::slice::from_ref(&key), context)?;
++        let value = map_get_or_insert_computed_call(&callback_fn, &key, context)?;
+
+         // 8. For each Record { [[Key]], [[Value]] } p of M.[[MapData]], do
+         //    a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, then
+@@ -689,9 +1037,19 @@ impl Map {
+         // 9. Let p be the Record { [[Key]]: key, [[Value]]: value }.
+         // 10. Append p to M.[[MapData]].
+         // [`OrderedMap::insert`] handles both cases
+-        map.borrow_mut()
+-            .data_mut()
+-            .insert(key.clone(), value.clone());
++        if this
++            .with_object(|obj| {
++                let mut map = obj.downcast_mut::<OrderedMap<JsValue>>()?;
++                map_insert_entry(&mut map, key, &value);
++                Some(())
++            })
++            .flatten()
++            .is_none()
++        {
++            return Err(map_type_error(
++                "method `Map.prototype.getOrInsertComputed` called on incompatible receiver",
++            ));
++        }
+         // 11. Return value.
+         Ok(value)
+     }
+@@ -704,13 +1062,6 @@ impl Map {
+         args: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+-        use std::hash::BuildHasherDefault;
+-
+-        use indexmap::IndexMap;
+-        use rustc_hash::FxHasher;
+-
+-        use crate::builtins::{Array, Number, iterable::if_abrupt_close_iterator};
+-
+         let items = args.get_or_undefined(0);
+         let callback = args.get_or_undefined(1);
+         // 1. Let groups be ? GroupBy(items, callbackfn, zero).
+@@ -720,87 +1071,151 @@ impl Map {
+         // inlined to change the key type.
+
+         // 1. Perform ? RequireObjectCoercible(items).
+-        items.require_object_coercible()?;
++        map_group_by_require_items(items)?;
+
+         // 2. If IsCallable(callbackfn) is false, throw a TypeError exception.
+         let callback = callback.as_callable().ok_or_else(|| {
+-            js_error!(
+-                TypeError:
+-                    "method `Map.prototype.groupBy` called with non-callable callback function"
++            map_type_error(
++                "method `Map.prototype.groupBy` called with non-callable callback function",
+             )
+         })?;
+
+-        // 3. Let groups be a new empty List.
+-        let mut groups: IndexMap<JsValue, Vec<JsValue>, BuildHasherDefault<FxHasher>> =
+-            IndexMap::default();
+-
+-        // 4. Let iteratorRecord be ? GetIterator(items, sync).
+-        let mut iterator = items.get_iterator(IteratorHint::Sync, context)?;
+-
+-        // 5. Let k be 0.
+-        let mut k = 0u64;
+-
+-        // 6. Repeat,
+-        loop {
+-            // a. If k ≥ 2^53 - 1, then
+-            if k >= Number::MAX_SAFE_INTEGER as u64 {
+-                // i. Let error be ThrowCompletion(a newly created TypeError object).
+-                let error = JsNativeError::typ()
+-                    .with_message("exceeded maximum safe integer")
+-                    .into();
+-
+-                // ii. Return ? IteratorClose(iteratorRecord, error).
+-                return iterator.close(Err(error), context);
+-            }
+-
+-            // b. Let next be ? IteratorStepValue(iteratorRecord).
+-            let Some(next) = iterator.step_value(context)? else {
+-                // c. If next is false, then
+-                // i. Return groups.
+-                break;
+-            };
++        let mut groups = MapGroupByGroups::default();
++        match collect_map_group_by(items, &callback, &mut groups, context) {
++            Ok(MapGroupByOutcome::Complete) => Ok(build_map_group_by(groups, context)),
++            Ok(MapGroupByOutcome::Closed(result)) => Ok(result),
++            Err(err) => Err(*err),
++        }
++    }
++}
+
+-            // d. Let value be next.
+-            let value = next;
++/// Kitesurf: per-item outcome of `AddEntriesFromIterable`.
++enum AddEntriesFlow {
++    Continue,
++    Done,
++    Closed(JsValue),
++}
+
+-            // e. Let key be Completion(Call(callbackfn, undefined, « value, 𝔽(k) »)).
+-            let key = callback.call(&JsValue::undefined(), &[value.clone(), k.into()], context);
++/// Kitesurf: cold primitive-item error for `AddEntriesFromIterable`.
++#[cold]
++#[inline(never)]
++fn add_entries_primitive_error() -> Box<JsError> {
++    Box::new(
++        JsNativeError::typ()
++            .with_message("cannot get key and value from primitive item of `iterable`")
++            .into(),
++    )
++}
+
+-            // f. IfAbruptCloseIterator(key, iteratorRecord).
+-            let key = if_abrupt_close_iterator!(key, iterator, context);
++/// Kitesurf: `IteratorClose` on an abrupt `AddEntriesFromIterable`.
++#[cold]
++#[inline(never)]
++fn close_add_entries_iterator(
++    iterator_record: &IteratorRecord,
++    error: Box<JsError>,
++    context: &mut Context,
++) -> Result<AddEntriesFlow, Box<JsError>> {
++    match iterator_record.close(Err(*error), context) {
++        Ok(value) => Ok(AddEntriesFlow::Closed(value)),
++        Err(err) => Err(Box::new(err)),
++    }
++}
+
+-            // h. Else,
+-            //     i. Assert: keyCoercion is collection.
+-            //     ii. Set key to CanonicalizeKeyedCollectionKey(key).
+-            let key = canonicalize_keyed_collection_key(key);
++/// Kitesurf: step the `AddEntriesFromIterable` iterator once.
++#[inline(never)]
++fn add_entries_step(
++    iterator_record: &mut IteratorRecord,
++    context: &mut Context,
++) -> Result<Option<JsValue>, Box<JsError>> {
++    iterator_record.step_value(context).map_err(Box::new)
++}
+
+-            // i. Perform AddValueToKeyedGroup(groups, key, value).
+-            groups.entry(key).or_default().push(value);
++/// Kitesurf: read the key of one `AddEntriesFromIterable` item.
++#[inline(never)]
++fn add_entry_key(next: &JsObject, context: &mut Context) -> Result<JsValue, Box<JsError>> {
++    next.get(0, context).map_err(Box::new)
++}
+
+-            // j. Set k to k + 1.
+-            k += 1;
+-        }
++/// Kitesurf: read the value of one `AddEntriesFromIterable` item.
++#[inline(never)]
++fn add_entry_value(next: &JsObject, context: &mut Context) -> Result<JsValue, Box<JsError>> {
++    next.get(1, context).map_err(Box::new)
++}
+
+-        // 2. Let map be ! Construct(%Map%).
+-        let mut map: OrderedMap<JsValue> = OrderedMap::new();
++/// Kitesurf: call the adder for one `AddEntriesFromIterable` item.
++#[inline(never)]
++fn add_entry_call(
++    target: &JsObject,
++    adder: &JsFunction,
++    key: JsValue,
++    value: JsValue,
++    context: &mut Context,
++) -> Result<(), Box<JsError>> {
++    adder
++        .call(&target.clone().into(), &[key, value], context)
++        .map(|_| ())
++        .map_err(Box::new)
++}
+
+-        // 3. For each Record { [[Key]], [[Elements]] } g of groups, do
+-        for (key, elements) in groups {
+-            // a. Let elements be CreateArrayFromList(g.[[Elements]]).
+-            let elements = Array::create_array_from_list(elements, context);
++/// Kitesurf: process one `AddEntriesFromIterable` item.
++#[inline(never)]
++fn add_entry_from_iterable(
++    target: &JsObject,
++    iterator_record: &mut IteratorRecord,
++    adder: &JsFunction,
++    context: &mut Context,
++) -> Result<AddEntriesFlow, Box<JsError>> {
++    // a. Let next be ? IteratorStepValue(iteratorRecord).
++    // b. If next is done, return target.
++    let Some(next) = add_entries_step(iterator_record, context)? else {
++        return Ok(AddEntriesFlow::Done);
++    };
++    let Some(next) = next.as_object() else {
++        // c. If next is not an Object, close and throw a TypeError.
++        let err = add_entries_primitive_error();
++        return close_add_entries_iterator(iterator_record, err, context);
++    };
++
++    // d. Let k be Completion(Get(next, "0")).
++    // e. IfAbruptCloseIterator(k, iteratorRecord).
++    let key = match add_entry_key(&next, context) {
++        Ok(key) => key,
++        Err(err) => return close_add_entries_iterator(iterator_record, err, context),
++    };
++
++    // f. Let v be Completion(Get(next, "1")).
++    // g. IfAbruptCloseIterator(v, iteratorRecord).
++    let value = match add_entry_value(&next, context) {
++        Ok(value) => value,
++        Err(err) => return close_add_entries_iterator(iterator_record, err, context),
++    };
++
++    // h. Let status be Completion(Call(adder, target, « k, v »)).
++    // i. IfAbruptCloseIterator(status, iteratorRecord).
++    match add_entry_call(target, adder, key, value, context) {
++        Ok(()) => Ok(AddEntriesFlow::Continue),
++        Err(err) => close_add_entries_iterator(iterator_record, err, context),
++    }
++}
+
+-            // b. Let entry be the Record { [[Key]]: g.[[Key]], [[Value]]: elements }.
+-            // c. Append entry to map.[[MapData]].
+-            map.insert(key, elements.into());
++/// Kitesurf: add entries from an already-built iterator record.
++#[inline(never)]
++fn add_entries_from_iterable_record(
++    target: &JsObject,
++    adder: &JsFunction,
++    iterator_record: &mut IteratorRecord,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    // 2. Repeat,
++    //     a. Let next be ? IteratorStepValue(iteratorRecord).
++    //     b. If next is done, return target.
++    loop {
++        match add_entry_from_iterable(target, iterator_record, adder, context) {
++            Ok(AddEntriesFlow::Continue) => {}
++            Ok(AddEntriesFlow::Done) => return Ok(target.clone().into()),
++            Ok(AddEntriesFlow::Closed(value)) => return Ok(value),
++            Err(err) => return Err(*err),
+         }
+-
+-        let proto = context.intrinsics().constructors().map().prototype();
+-
+-        // 4. Return map.
+-        Ok(
+-            JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), proto, map)
+-                .into(),
+-        )
+     }
+ }
+
+@@ -820,36 +1235,144 @@ pub(crate) fn add_entries_from_iterable(
+ ) -> JsResult<JsValue> {
+     // 1. Let iteratorRecord be ? GetIterator(iterable, sync).
+     let mut iterator_record = iterable.get_iterator(IteratorHint::Sync, context)?;
++    add_entries_from_iterable_record(target, adder, &mut iterator_record, context)
++}
+
+-    // 2. Repeat,
+-    //     a. Let next be ? IteratorStepValue(iteratorRecord).
+-    //     b. If next is done, return target.
+-    while let Some(next) = iterator_record.step_value(context)? {
+-        let Some(next) = next.as_object() else {
+-            //     c. If next is not an Object, then
+-            //         i. Let error be ThrowCompletion(a newly created TypeError object).
+-            //         ii. Return ? IteratorClose(iteratorRecord, error).
+-            let err = Err(JsNativeError::typ()
+-                .with_message("cannot get key and value from primitive item of `iterable`")
+-                .into());
+-
+-            // ii. Return ? IteratorClose(iteratorRecord, error).
+-            return iterator_record.close(err, context);
+-        };
++/// Kitesurf: copy a source `Map`'s live entries into a new `Map` data buffer.
++#[inline(never)]
++fn fill_map_from_map(target: &mut OrderedMap<JsValue>, source: &JsObject) -> bool {
++    let Some(source_map) = source.downcast_ref::<OrderedMap<JsValue>>() else {
++        return false;
++    };
++    for (key, value) in source_map.iter() {
++        target.insert(key.clone(), value.clone());
++    }
++    true
++}
+
+-        //     d. Let k be Completion(Get(next, "0")).
+-        //     e. IfAbruptCloseIterator(k, iteratorRecord).
+-        let key = if_abrupt_close_iterator!(next.get(0, context), iterator_record, context);
++/// Kitesurf: whether `object` is a dense array holding at least two elements.
++#[inline]
++fn is_dense_pair_array(object: &JsObject) -> bool {
++    if !object.is_array() {
++        return false;
++    }
++    let borrowed = object.borrow();
++    dense_length(&borrowed.properties().indexed_properties).is_some_and(|len| len >= 2)
++}
+
+-        //     f. Let v be Completion(Get(next, "1")).
+-        //     g. IfAbruptCloseIterator(v, iteratorRecord).
+-        let value = if_abrupt_close_iterator!(next.get(1, context), iterator_record, context);
++/// Kitesurf: the `[key, value]` pair of a dense array with at least two elements.
++#[inline]
++fn dense_pair_values(object: &JsObject) -> Option<(JsValue, JsValue)> {
++    if !object.is_array() {
++        return None;
++    }
++    let borrowed = object.borrow();
++    let indexed = &borrowed.properties().indexed_properties;
++    if dense_length(indexed)? < 2 {
++        return None;
++    }
++    match &**indexed {
++        IndexedProperties::DenseI32(elements) => {
++            Some((JsValue::from(elements[0]), JsValue::from(elements[1])))
++        }
++        IndexedProperties::DenseF64(elements) => {
++            Some((JsValue::from(elements[0]), JsValue::from(elements[1])))
++        }
++        IndexedProperties::DenseElement(elements) => {
++            Some((elements[0].clone(), elements[1].clone()))
++        }
++        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => None,
++    }
++}
++
++/// Kitesurf: insert every outer dense array element as a `[key, value]` entry.
++#[inline]
++fn fill_map_pairs<I>(target: &mut OrderedMap<JsValue>, values: I)
++where
++    I: Iterator<Item = JsValue>,
++{
++    for item in values {
++        if let Some((key, value)) = item.with_object(dense_pair_values).flatten() {
++            let key = canonicalize_keyed_collection_key_ref(&key);
++            target.insert(key.clone(), value);
++        }
++    }
++}
+
+-        //     h. Let status be Completion(Call(adder, target, « k, v »)).
+-        //     i. IfAbruptCloseIterator(status, iteratorRecord).
+-        let status = adder.call(&target.clone().into(), &[key, value], context);
+-        if_abrupt_close_iterator!(status, iterator_record, context);
++/// Kitesurf: copy a dense array of dense `[key, value]` arrays into a new `Map` data buffer.
++#[inline(never)]
++fn fill_map_from_dense_array(target: &mut OrderedMap<JsValue>, array: &JsObject) -> bool {
++    if !array.is_array() {
++        return false;
++    }
++    let borrowed = array.borrow();
++    let properties = borrowed.properties();
++    let Some((_, len)) = writable_own_length(properties) else {
++        return false;
++    };
++    let len = len as usize;
++    if dense_length(&properties.indexed_properties) != Some(len) {
++        return false;
++    }
++    let all_pairs = match &*properties.indexed_properties {
++        IndexedProperties::DenseI32(elements) => elements.iter().all(|&value| {
++            JsValue::from(value)
++                .with_object(is_dense_pair_array)
++                .unwrap_or(false)
++        }),
++        IndexedProperties::DenseF64(elements) => elements.iter().all(|&value| {
++            JsValue::from(value)
++                .with_object(is_dense_pair_array)
++                .unwrap_or(false)
++        }),
++        IndexedProperties::DenseElement(elements) => elements
++            .iter()
++            .all(|value| value.with_object(is_dense_pair_array).unwrap_or(false)),
++        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => false,
++    };
++    if !all_pairs {
++        return false;
+     }
++    match &*properties.indexed_properties {
++        IndexedProperties::DenseI32(elements) => {
++            fill_map_pairs(target, elements.iter().map(|&value| JsValue::from(value)));
++        }
++        IndexedProperties::DenseF64(elements) => {
++            fill_map_pairs(target, elements.iter().map(|&value| JsValue::from(value)));
++        }
++        IndexedProperties::DenseElement(elements) => {
++            fill_map_pairs(target, elements.iter().cloned());
++        }
++        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
++            return false;
++        }
++    }
++    true
++}
+
+-    Ok(target.clone().into())
++/// Kitesurf: bulk-fill a new `Map` when the setter and the iterable's iterator are pristine
++/// builtins, avoiding the iterator object and per-element JS `set` calls.
++#[inline(never)]
++fn try_fill_map_fast(
++    map: &JsObject,
++    iterable: &JsValue,
++    method: &JsObject,
++    context: &Context,
++) -> Option<JsValue> {
++    let iterable_obj = iterable.as_object()?;
++    let prototypes = context.intrinsics().objects().iterator_prototypes();
++    let mut target = map.downcast_mut::<OrderedMap<JsValue>>()?;
++    if is_native_fn_ptr(method, Map::entries)
++        && has_intrinsic_next_method(&prototypes.map(), MapIterator::next)
++        && fill_map_from_map(&mut target, &iterable_obj)
++    {
++        return Some(map.clone().into());
++    }
++    if is_native_fn_ptr(method, Array::values)
++        && has_intrinsic_next_method(&prototypes.array(), ArrayIterator::next)
++        && fill_map_from_dense_array(&mut target, &iterable_obj)
++    {
++        return Some(map.clone().into());
++    }
++    None
+ }
+diff --git a/src/builtins/map/ordered_map.rs b/src/builtins/map/ordered_map.rs
+index 062218a..5ccdb72 100644
+--- a/src/builtins/map/ordered_map.rs
++++ b/src/builtins/map/ordered_map.rs
+@@ -3,42 +3,172 @@
+ use crate::{JsData, JsValue, object::JsObject};
+ use boa_gc::{Finalize, Trace, custom_trace};
+ use indexmap::{Equivalent, IndexMap};
++use rustc_hash::{FxHasher, FxSeededState};
+ use std::{
++    collections::hash_map::RandomState,
+     fmt::Debug,
+-    hash::{Hash, Hasher},
++    hash::{BuildHasher, Hash, Hasher},
+ };
+
+-#[derive(PartialEq, Eq, Clone, Debug)]
++#[derive(Clone, Debug)]
+ pub(crate) enum MapKey {
+     Key(JsValue),
+     Empty(usize), // Necessary to ensure empty keys are still unique.
+ }
+
+-// This ensures that a MapKey::Key(value) hashes to the same as value. The derived PartialEq implementation still holds.
++/// Hashes a key under `SameValueZero` equality without cloning heap handles.
++///
++/// `JsValue::hash` goes through `JsValue::variant`, which clones strings, objects, symbols and
++/// bigints. Integral numbers in the `i32` range hash through one `u32` write, matching the float
++/// path, and normalizing zero and NaN keeps equal keys on the same hash.
++#[inline]
++fn hash_key<H: Hasher>(key: &JsValue, state: &mut H) {
++    if let Some(integer) = key.as_integer32() {
++        state.write_u32(integer as u32);
++    } else if let Some(number) = key.as_number() {
++        if (number as i32) as f64 == number {
++            state.write_u32(number as i32 as u32);
++        } else if number.is_nan() {
++            state.write_u64(f64::NAN.to_bits());
++        } else {
++            state.write_u64(number.to_bits());
++        }
++    } else if key.with_string(|string| string.hash(state)).is_none() {
++        if key.with_object(|object| object.hash(state)).is_none() {
++            key.hash(state);
++        }
++    }
++}
++
++/// `SameValueZero` for two keys, avoiding `JsValue::variant` handle clones.
++#[inline]
++fn same_value_zero(a: &JsValue, b: &JsValue) -> bool {
++    if a.is_number() || b.is_number() {
++        return match (a.as_number(), b.as_number()) {
++            (Some(x), Some(y)) => x == y || (x.is_nan() && y.is_nan()),
++            _ => false,
++        };
++    }
++    if a.is_string() || b.is_string() {
++        return a.with_string(|x| b.with_string(|y| x == y)) == Some(Some(true));
++    }
++    if a.is_object() || b.is_object() {
++        return a.with_object(|x| b.with_object(|y| JsObject::equals(x, y))) == Some(Some(true));
++    }
++    if a.is_boolean() || b.is_boolean() {
++        return match (a.as_boolean(), b.as_boolean()) {
++            (Some(x), Some(y)) => x == y,
++            _ => false,
++        };
++    }
++    if a.is_null() || a.is_undefined() || b.is_null() || b.is_undefined() {
++        return (a.is_null() && b.is_null()) || (a.is_undefined() && b.is_undefined());
++    }
++    a == b
++}
++
++impl PartialEq for MapKey {
++    #[inline]
++    fn eq(&self, other: &Self) -> bool {
++        match (self, other) {
++            (Self::Key(a), Self::Key(b)) => same_value_zero(a, b),
++            (Self::Empty(a), Self::Empty(b)) => a == b,
++            _ => false,
++        }
++    }
++}
++
++impl Eq for MapKey {}
++
+ impl Hash for MapKey {
++    #[inline]
+     fn hash<H: Hasher>(&self, state: &mut H) {
+         match self {
+-            Self::Key(v) => v.hash(state),
++            Self::Key(v) => hash_key(v, state),
+             Self::Empty(e) => e.hash(state),
+         }
+     }
+ }
+
+-impl Equivalent<MapKey> for JsValue {
++/// A borrowed key that hashes and compares like [`MapKey::Key`] without cloning.
++pub(crate) struct MapKeyRef<'a>(pub(crate) &'a JsValue);
++
++impl Hash for MapKeyRef<'_> {
++    #[inline]
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        hash_key(self.0, state);
++    }
++}
++
++impl Equivalent<MapKey> for MapKeyRef<'_> {
++    #[inline]
+     fn equivalent(&self, key: &MapKey) -> bool {
+         match key {
+-            MapKey::Key(v) => v == self,
++            MapKey::Key(v) => same_value_zero(v, self.0),
+             MapKey::Empty(_) => false,
+         }
+     }
+ }
+
++/// A `BuildHasher` that reuses one seeded `FxHasher` state per thread.
++///
++/// The seed still differs between threads, but the hasher is `FxHasher` instead of SipHash-1-3:
++/// `Map` and `Set` hash on every operation, and SipHash dominates short primitive keys.
++#[derive(Clone)]
++pub(crate) struct CachedRandomState(FxSeededState);
++
++thread_local! {
++    static MAP_HASH_STATE: FxSeededState =
++        FxSeededState::with_seed(RandomState::new().hash_one(0u64) as usize);
++}
++
++impl Default for CachedRandomState {
++    #[inline]
++    fn default() -> Self {
++        Self(MAP_HASH_STATE.with(Clone::clone))
++    }
++}
++
++impl BuildHasher for CachedRandomState {
++    type Hasher = FxHasher;
++
++    #[inline]
++    fn build_hasher(&self) -> FxHasher {
++        self.0.build_hasher()
++    }
++}
++
++// A clear drops the backing entries, but new keys must appear after
++// every live cursor. A generation avoids retaining a prefix of holes.
++#[derive(Debug, Clone, Default, Trace, Finalize)]
++pub(crate) struct IterationCursor {
++    generation: u64,
++    index: usize,
++}
++
++impl IterationCursor {
++    #[inline]
++    pub(crate) fn advance(&mut self, generation: u64, len: usize) -> Option<usize> {
++        if self.generation != generation {
++            self.generation = generation;
++            self.index = 0;
++        }
++        let index = self.index;
++        if index >= len {
++            return None;
++        }
++        self.index += 1;
++        Some(index)
++    }
++}
++
+ /// A structure wrapping `indexmap::IndexMap`.
+ #[derive(Clone, Finalize, JsData)]
+ pub struct OrderedMap<V> {
+-    map: IndexMap<MapKey, Option<V>>,
++    map: IndexMap<MapKey, Option<V>, CachedRandomState>,
+     lock: u32,
+     empty_count: usize,
++    generation: u64,
+ }
+
+ unsafe impl<V: Trace> Trace for OrderedMap<V> {
+@@ -69,9 +199,10 @@ impl<V> OrderedMap<V> {
+     #[must_use]
+     pub fn new() -> Self {
+         Self {
+-            map: IndexMap::new(),
++            map: IndexMap::with_hasher(CachedRandomState::default()),
+             lock: 0,
+             empty_count: 0,
++            generation: 0,
+         }
+     }
+
+@@ -79,9 +210,10 @@ impl<V> OrderedMap<V> {
+     #[must_use]
+     pub fn with_capacity(capacity: usize) -> Self {
+         Self {
+-            map: IndexMap::with_capacity(capacity),
++            map: IndexMap::with_capacity_and_hasher(capacity, CachedRandomState::default()),
+             lock: 0,
+             empty_count: 0,
++            generation: 0,
+         }
+     }
+
+@@ -135,11 +267,27 @@ impl<V> OrderedMap<V> {
+     /// Computes in **O(n)** time (average).
+     pub fn remove(&mut self, key: &JsValue) -> Option<V> {
+         if self.lock == 0 {
+-            self.map.shift_remove(key).flatten()
+-        } else if self.map.contains_key(key) {
++            self.remove_unlocked(key)
++        } else {
++            self.remove_locked(key)
++        }
++    }
++
++    /// Kitesurf: unlocked removal path kept out of hot callers.
++    #[inline(never)]
++    fn remove_unlocked(&mut self, key: &JsValue) -> Option<V> {
++        self.map.shift_remove(&MapKeyRef(key)).flatten()
++    }
++
++    /// Kitesurf: locked removal path kept out of hot callers.
++    #[inline(never)]
++    fn remove_locked(&mut self, key: &JsValue) -> Option<V> {
++        if let Some(index) = self.map.get_index_of(&MapKeyRef(key)) {
+             self.map.insert(MapKey::Empty(self.empty_count), None);
+             self.empty_count += 1;
+-            self.map.swap_remove(key).flatten()
++            self.map
++                .swap_remove_index(index)
++                .and_then(|(_, value)| value)
+         } else {
+             None
+         }
+@@ -148,6 +296,9 @@ impl<V> OrderedMap<V> {
+     /// Removes all elements from the map and resets the counter of
+     /// empty entries.
+     pub fn clear(&mut self) {
++        if self.lock != 0 {
++            self.generation += 1;
++        }
+         self.map.clear();
+         self.map.shrink_to_fit();
+         self.empty_count = 0;
+@@ -158,7 +309,32 @@ impl<V> OrderedMap<V> {
+     ///
+     /// Computes in **O(1)** time (average).
+     pub fn get(&self, key: &JsValue) -> Option<&V> {
+-        self.map.get(key).and_then(Option::as_ref)
++        self.map
++            .get(&MapKeyRef(key))
++            .and_then(Option::as_ref)
++    }
++
++    /// Return a mutable reference to the value stored for `key`, if it is present,
++    /// else `None`.
++    ///
++    /// Computes in **O(1)** time (average).
++    pub fn get_mut(&mut self, key: &JsValue) -> Option<&mut V> {
++        self.map
++            .get_mut(&MapKeyRef(key))
++            .and_then(Option::as_mut)
++    }
++
++    /// Replace the value stored for `key` in place without cloning the key.
++    ///
++    /// Returns `true` if an existing entry was updated, `false` if `key` is absent.
++    /// Preserves the insertion order of existing entries.
++    pub fn update_existing(&mut self, key: &JsValue, value: V) -> bool {
++        if let Some(existing) = self.get_mut(key) {
++            *existing = value;
++            true
++        } else {
++            false
++        }
+     }
+
+     /// Get a key-value pair by index.
+@@ -191,7 +367,17 @@ impl<V> OrderedMap<V> {
+     /// Computes in **O(1)** time (average).
+     #[must_use]
+     pub fn contains_key(&self, key: &JsValue) -> bool {
+-        self.map.contains_key(key)
++        self.map.contains_key(&MapKeyRef(key))
++    }
++
++    #[inline]
++    pub(crate) fn next_entry(&self, cursor: &mut IterationCursor) -> Option<(&JsValue, &V)> {
++        while let Some(index) = cursor.advance(self.generation, self.full_len()) {
++            if let Some(entry) = self.get_index(index) {
++                return Some(entry);
++            }
++        }
++        None
+     }
+
+     /// Increases the lock counter.
+@@ -225,3 +411,103 @@ impl<V: Trace + 'static> Drop for MapLock<'_, V> {
+         self.0.borrow_mut().data_mut().unlock();
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{CachedRandomState, OrderedMap};
++    use crate::{JsValue, object::JsObject};
++    use std::hash::BuildHasher;
++
++    /// The state is drawn once per thread, so every map on this thread hashes a key the same way.
++    #[test]
++    fn the_seed_is_stable_within_a_thread() {
++        let first = CachedRandomState::default().hash_one(0u64);
++        let second = CachedRandomState::default().hash_one(0u64);
++        assert_eq!(first, second);
++    }
++
++    /// But not across threads, so a collision set cannot be precomputed for the process.
++    #[test]
++    fn the_seed_differs_between_threads() {
++        let main = CachedRandomState::default().hash_one(0u64);
++        let other = std::thread::spawn(|| CachedRandomState::default().hash_one(0u64))
++            .join()
++            .expect("the worker thread should not panic");
++
++        assert_ne!(main, other);
++    }
++
++    /// Lookups agree with the keys, and insertion order survives updates and removals.
++    #[test]
++    fn lookups_and_order_survive_the_hasher() {
++        let mut map = OrderedMap::new();
++        for index in 0..64 {
++            assert!(map.insert(JsValue::new(index), index).is_none());
++        }
++        assert_eq!(map.full_len(), 64);
++        assert_eq!(map.len(), 64);
++
++        // Re-inserting keeps the original position and returns the previous value.
++        assert_eq!(map.insert(JsValue::new(7), 700), Some(7));
++        assert_eq!(map.get(&JsValue::new(7)), Some(&700));
++        let (key, value) = map.get_index(7).expect("index 7 is still present");
++        assert_eq!(key.as_number(), Some(7.0));
++        assert_eq!(value, &700);
++
++        assert_eq!(map.remove(&JsValue::new(3)), Some(3));
++        assert_eq!(map.get(&JsValue::new(3)), None);
++        assert_eq!(map.len(), 63);
++        let keys = map
++            .iter()
++            .map(|(key, _)| key.as_number().expect("every key is a number"))
++            .collect::<Vec<_>>();
++        assert_eq!(keys[2..4], [2.0, 4.0]);
++    }
++
++    /// Lookups follow SameValueZero across integer/float forms, zero signs and NaN.
++    #[test]
++    fn lookups_follow_same_value_zero() {
++        let mut map = OrderedMap::new();
++        assert!(map.insert(JsValue::new(1), 10).is_none());
++        assert_eq!(map.get(&JsValue::rational(1.0)), Some(&10));
++
++        assert!(map.insert(JsValue::new(0), 20).is_none());
++        assert_eq!(map.get(&JsValue::rational(-0.0)), Some(&20));
++        assert_eq!(map.insert(JsValue::rational(-0.0), 30), Some(20));
++        assert_eq!(map.get(&JsValue::new(0)), Some(&30));
++        assert_eq!(map.len(), 2);
++
++        assert!(map.insert(JsValue::rational(f64::NAN), 40).is_none());
++        assert_eq!(map.get(&JsValue::rational(f64::NAN)), Some(&40));
++
++        let object = JsValue::new(JsObject::with_null_proto());
++        assert!(map.insert(object.clone(), 50).is_none());
++        assert_eq!(map.get(&object), Some(&50));
++        assert_eq!(map.remove(&object), Some(50));
++    }
++
++    /// The lock defers removals, and unlocking drops the placeholders.
++    #[test]
++    fn locked_removals_preserve_order() {
++        let mut map = OrderedMap::new();
++        for index in 0..8 {
++            map.insert(JsValue::new(index), index);
++        }
++
++        map.lock();
++        assert_eq!(map.remove(&JsValue::new(2)), Some(2));
++        assert_eq!(map.remove(&JsValue::new(5)), Some(5));
++        // Each locked removal swaps in a placeholder, so the slot count is unchanged.
++        assert_eq!(map.full_len(), 8);
++        assert_eq!(map.len(), 6);
++        let keys = map
++            .iter()
++            .map(|(key, _)| key.as_number().expect("every key is a number"))
++            .collect::<Vec<_>>();
++        assert_eq!(keys, [0.0, 1.0, 3.0, 4.0, 6.0, 7.0]);
++
++        map.unlock();
++        assert_eq!(map.full_len(), 6);
++        assert_eq!(map.len(), 6);
++    }
++}
+diff --git a/src/builtins/map/tests.rs b/src/builtins/map/tests.rs
+index 23fa545..a9483fe 100644
+--- a/src/builtins/map/tests.rs
++++ b/src/builtins/map/tests.rs
+@@ -396,3 +396,181 @@ fn get_or_insert_computed_this_is_undefined_and_key_canonicalized() {
+         TestAction::assert_eq("m.get(0)", js_str!("ok")),
+     ]);
+ }
++
++#[test]
++fn for_of_sees_map_mutation() {
++    run_test_actions([
++        // A deleted entry is skipped, an updated one keeps its position, and a new one is
++        // visited at the end.
++        TestAction::run(
++            "const mutated = new Map([['a', 1], ['b', 2], ['c', 3]]);
++             const seen = [];
++             for (const [k, v] of mutated) {
++                 seen.push(k + v);
++                 if (k === 'a') {
++                     mutated.delete('b');
++                     mutated.set('c', 30);
++                     mutated.set('d', 4);
++                 }
++             }",
++        ),
++        TestAction::assert_eq("seen.join(',')", js_str!("a1,c30,d4")),
++        TestAction::assert_eq("mutated.size", 3),
++        // Clearing the map ends the iteration.
++        TestAction::run(
++            "const cleared = new Map([[1, 1], [2, 2]]);
++             const seenCleared = [];
++             for (const [k] of cleared) {
++                 seenCleared.push(k);
++                 cleared.clear();
++             }",
++        ),
++        TestAction::assert_eq("seenCleared.join(',')", js_str!("1")),
++    ]);
++}
++
++#[test]
++fn for_of_defers_to_replaced_map_iterator() {
++    run_test_actions([
++        TestAction::run(
++            "const originalIterator = Map.prototype[Symbol.iterator];
++             Map.prototype[Symbol.iterator] = function* () { yield ['custom', 1]; };",
++        ),
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const [k, v] of new Map([['a', 1]])) out.push(k + v); return out.join(','); })()",
++            js_str!("custom1"),
++        ),
++        TestAction::run("Map.prototype[Symbol.iterator] = originalIterator;"),
++    ]);
++}
++
++#[test]
++fn negative_zero_and_positive_zero_are_the_same_key() {
++    run_test_actions([
++        TestAction::run("const map = new Map(); map.set(-0, 'neg'); map.set(0, 'pos');"),
++        TestAction::assert_eq("map.size", 1),
++        TestAction::assert_eq("map.get(-0)", js_str!("pos")),
++        TestAction::assert_eq("map.get(0)", js_str!("pos")),
++        TestAction::assert("map.has(-0) && map.has(0)"),
++        // The stored key is canonicalized to +0.
++        TestAction::assert("Object.is(Array.from(map.keys())[0], 0)"),
++        TestAction::assert("!Object.is(Array.from(map.keys())[0], -0)"),
++        TestAction::assert("map.delete(0) && !map.has(-0) && map.size === 0"),
++    ]);
++}
++
++#[test]
++fn nan_is_a_same_value_zero_key() {
++    run_test_actions([
++        TestAction::run("const map = new Map(); map.set(NaN, 'nan');"),
++        TestAction::assert("map.has(NaN)"),
++        TestAction::assert_eq("map.get(NaN)", js_str!("nan")),
++        TestAction::run("map.set(NaN, 'updated');"),
++        TestAction::assert_eq("map.size", 1),
++        TestAction::assert_eq("map.get(NaN)", js_str!("updated")),
++        TestAction::assert("map.delete(NaN) && !map.has(NaN) && map.size === 0"),
++    ]);
++}
++
++#[test]
++fn incompatible_receiver_errors() {
++    run_test_actions([
++        TestAction::assert_native_error(
++            "Map.prototype.get.call({}, 'a')",
++            JsNativeErrorKind::Type,
++            "method `Map.prototype.get` called on incompatible receiver",
++        ),
++        TestAction::assert_native_error(
++            "Map.prototype.set.call({}, 'a', 1)",
++            JsNativeErrorKind::Type,
++            "method `Map.prototype.set` called on incompatible receiver",
++        ),
++        TestAction::assert_native_error(
++            "Map.prototype.has.call({}, 'a')",
++            JsNativeErrorKind::Type,
++            "method `Map.prototype.has` called on incompatible receiver",
++        ),
++        TestAction::assert_native_error(
++            "Map.prototype.delete.call({}, 'a')",
++            JsNativeErrorKind::Type,
++            "method `Map.prototype.delete` called on incompatible receiver",
++        ),
++        TestAction::assert_native_error(
++            "Object.getOwnPropertyDescriptor(Map.prototype, 'size').get.call({})",
++            JsNativeErrorKind::Type,
++            "method `Map.prototype.set` called on incompatible receiver",
++        ),
++        TestAction::assert_native_error(
++            "Map.prototype.get.call(null, 'a')",
++            JsNativeErrorKind::Type,
++            "method `Map.prototype.get` called on incompatible receiver",
++        ),
++    ]);
++}
++
++#[test]
++fn key_types_round_trip_and_update_preserves_order() {
++    run_test_actions([
++        TestAction::run(
++            "const objKey = { a: 1 };
++             const symKey = Symbol('k');
++             const map = new Map();
++             map.set('s', 1);
++             map.set(objKey, 2);
++             map.set(symKey, 3);
++             map.set(7, 4);
++             map.set(1.5, 5);
++             map.set('1', 6);",
++        ),
++        TestAction::assert_eq("map.size", 6),
++        TestAction::assert_eq("map.get('s')", 1),
++        TestAction::assert_eq("map.get(objKey)", 2),
++        TestAction::assert_eq("map.get(symKey)", 3),
++        TestAction::assert_eq("map.get(7)", 4),
++        TestAction::assert_eq("map.get(1.5)", 5),
++        TestAction::assert_eq("map.get('1')", 6),
++        TestAction::assert(
++            "map.has('s') && map.has(objKey) && map.has(symKey) && map.has(7) && map.has(1.5) && map.has('1')",
++        ),
++        // Keys of different types do not collide, and distinct objects are distinct keys.
++        TestAction::assert("!map.has('7') && !map.has('1.5') && !map.has(1)"),
++        TestAction::assert("!map.has({ a: 1 })"),
++        // Updating an existing key keeps its insertion position.
++        TestAction::run("map.set(7, 40);"),
++        TestAction::assert_eq("map.get(7)", 40),
++        TestAction::assert(
++            "Array.from(map.keys()).map(k => typeof k === 'symbol' ? 'sym' : (typeof k === 'object' ? 'obj' : String(k))).join(',') === 's,obj,sym,7,1.5,1'",
++        ),
++        TestAction::assert("map.delete(7) && map.size === 5 && !map.has(7)"),
++        TestAction::assert("map.delete('1') && map.delete('s') && map.size === 3"),
++    ]);
++}
++
++#[test]
++fn canonicalize_key_ref_borrows_non_negative_zero() {
++    use super::ordered_map::OrderedMap;
++    use crate::builtins::canonicalize_keyed_collection_key_ref;
++
++    let key = JsValue::new(1.5);
++    assert!(std::ptr::eq(canonicalize_keyed_collection_key_ref(&key), &key));
++
++    let neg_zero = JsValue::rational(-0.0);
++    let canonical = canonicalize_keyed_collection_key_ref(&neg_zero);
++    assert_eq!(canonical.as_number().map(f64::to_bits), Some(0.0f64.to_bits()));
++
++    let pos_zero = JsValue::new(0);
++    let canonical = canonicalize_keyed_collection_key_ref(&pos_zero);
++    assert_eq!(canonical.as_number().map(f64::to_bits), Some(0.0f64.to_bits()));
++
++    // update_existing replaces the value in place and preserves insertion order.
++    let mut map = OrderedMap::new();
++    map.insert(JsValue::new(1), 10);
++    map.insert(JsValue::new(2), 20);
++    assert!(map.update_existing(&JsValue::new(1), 11));
++    assert_eq!(map.get(&JsValue::new(1)), Some(&11));
++    let (first_key, first_value) = map.get_index(0).expect("first entry exists");
++    assert_eq!(first_key.as_number(), Some(1.0));
++    assert_eq!(first_value, &11);
++    assert!(!map.update_existing(&JsValue::new(3), 30));
++    assert_eq!(map.len(), 2);
++}
+diff --git a/src/builtins/set/mod.rs b/src/builtins/set/mod.rs
+index 9052886..0683c22 100644
+--- a/src/builtins/set/mod.rs
++++ b/src/builtins/set/mod.rs
+@@ -18,17 +18,23 @@ mod tests;
+ pub mod ordered_set;
+
+ use self::ordered_set::OrderedSet;
+-use super::iterable::IteratorHint;
++use super::iterable::{
++    IteratorHint, IteratorRecord, has_intrinsic_next_method, is_native_fn_ptr,
++};
+ use crate::{
+-    Context, JsArgs, JsResult, JsString, JsValue,
++    Context, JsArgs, JsError, JsResult, JsString, JsValue,
+     builtins::{
+-        BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject,
+-        canonicalize_keyed_collection_key, set::ordered_set::SetLock,
++        Array, BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject,
++        array::ArrayIterator, canonicalize_keyed_collection_key,
++        canonicalize_keyed_collection_key_ref, set::ordered_set::SetLock,
+     },
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+     error::JsNativeError,
+-    js_error, js_string,
+-    object::{JsObject, internal_methods::get_prototype_from_constructor},
++    js_string,
++    object::{
++        IndexedProperties, JsObject,
++        internal_methods::{dense_length, get_prototype_from_constructor, writable_own_length},
++    },
+     property::{Attribute, PropertyNameKind},
+     realm::Realm,
+     string::StaticJsStrings,
+@@ -37,6 +43,20 @@ use crate::{
+ use boa_engine::value::IntegerOrInfinity;
+ pub(crate) use set_iterator::SetIterator;
+
++/// Kitesurf: cold `Set` TypeError construction keeps hot paths small.
++#[cold]
++#[inline(never)]
++fn set_type_error(message: &'static str) -> JsError {
++    JsNativeError::typ().with_message(message).into()
++}
++
++/// Kitesurf: cold `Set` RangeError construction keeps hot paths small.
++#[cold]
++#[inline(never)]
++fn set_range_error(message: &'static str) -> JsError {
++    JsNativeError::range().with_message(message).into()
++}
++
+ /// A record containing information about a Set-like object.
+ #[derive(Debug)]
+ struct SetRecord {
+@@ -48,18 +68,9 @@ struct SetRecord {
+     keys: JsObject,
+ }
+
+-/// Implementation of the abstract operation `GetSetRecord`.
+-///
+-/// More information:
+-/// - [ECMAScript specification][spec]
+-///
+-/// [spec]: https://tc39.es/ecma262/#sec-getsetrecord
+-fn get_set_record(obj: &JsValue, context: &mut Context) -> JsResult<SetRecord> {
+-    // 1. If obj is not an Object, throw a TypeError exception.
+-    let obj = obj.as_object().ok_or_else(|| {
+-        JsNativeError::typ().with_message("Set operation called with non-object argument")
+-    })?;
+-
++/// Kitesurf: read and validate the `size` of a `Set`-like object.
++#[inline(never)]
++fn get_set_record_size(obj: &JsObject, context: &mut Context) -> JsResult<usize> {
+     // 2. Let rawSize be ? Get(obj, "size").
+     let raw_size = obj.get(js_string!("size"), context)?;
+
+@@ -69,51 +80,257 @@ fn get_set_record(obj: &JsValue, context: &mut Context) -> JsResult<SetRecord> {
+
+     // 5. If numSize is NaN, throw a TypeError exception.
+     if num_size.is_nan() {
+-        return Err(JsNativeError::typ()
+-            .with_message("size is undefined")
+-            .into());
++        return Err(set_type_error("size is undefined"));
+     }
+
+     // 6. Let intSize be ! ToIntegerOrInfinity(numSize).
+     let int_size = IntegerOrInfinity::from(num_size);
+     // 7. If intSize < 0, throw a RangeError exception.
+-    let size: usize = match int_size {
++    match int_size {
+         IntegerOrInfinity::NegativeInfinity => {
+-            return Err(JsNativeError::range()
+-                .with_message("Set size must be non-negative")
+-                .into());
++            Err(set_range_error("Set size must be non-negative"))
+         }
+         IntegerOrInfinity::Integer(size) if size < 0 => {
+-            return Err(JsNativeError::range()
+-                .with_message("Set size must be non-negative")
+-                .into());
++            Err(set_range_error("Set size must be non-negative"))
+         }
+-        IntegerOrInfinity::Integer(size) => size as usize,
+-        IntegerOrInfinity::PositiveInfinity => usize::MAX,
++        IntegerOrInfinity::Integer(size) => Ok(size as usize),
++        IntegerOrInfinity::PositiveInfinity => Ok(usize::MAX),
++    }
++}
++
++/// Kitesurf: read and validate a callable method of a `Set`-like object.
++#[inline(never)]
++fn get_set_record_callable(
++    obj: &JsObject,
++    key: JsString,
++    error: &'static str,
++    context: &mut Context,
++) -> JsResult<JsObject> {
++    let method = obj.get(key, context)?;
++    match method.as_callable() {
++        Some(callable) => Ok(callable),
++        None => Err(set_type_error(error)),
++    }
++}
++
++/// Implementation of the abstract operation `GetSetRecord`.
++///
++/// More information:
++/// - [ECMAScript specification][spec]
++///
++/// [spec]: https://tc39.es/ecma262/#sec-getsetrecord
++fn get_set_record(obj: &JsValue, context: &mut Context) -> JsResult<SetRecord> {
++    // 1. If obj is not an Object, throw a TypeError exception.
++    let obj = match obj.as_object() {
++        Some(obj) => obj,
++        None => return Err(set_type_error("Set operation called with non-object argument")),
+     };
+
+-    // 8. Let has be ? Get(obj, "has").
+-    let has = obj.get(js_string!("has"), context)?;
++    // 2-7. Read and validate the size.
++    let size = get_set_record_size(&obj, context)?;
++
++    // 8-9. Let has be ? Get(obj, "has"); if not callable, throw TypeError.
++    let has = get_set_record_callable(
++        &obj,
++        js_string!("has"),
++        "Set-like object must have a callable 'has' method",
++        context,
++    )?;
++
++    // 10-11. Let keys be ? Get(obj, "keys"); if not callable, throw TypeError.
++    let keys = get_set_record_callable(
++        &obj,
++        js_string!("keys"),
++        "Set-like object must have a callable 'keys' method",
++        context,
++    )?;
+
+-    // 9. If IsCallable(has) is false, throw a TypeError exception.
+-    let has = has.as_callable().ok_or_else(|| {
+-        JsNativeError::typ().with_message("Set-like object must have a callable 'has' method")
+-    })?;
++    // 12. Return a new Set Record { [[SetObject]]: obj, [[Size]]: intSize, [[Has]]: has, [[Keys]]: keys }.
++    Ok(SetRecord { size, has, keys })
++}
+
+-    // 10. Let keys be ? Get(obj, "keys").
+-    let keys = obj.get(js_string!("keys"), context)?;
++/// Kitesurf: create a new `Set` instance for the constructor.
++#[inline(never)]
++fn create_set_object(new_target: &JsValue, context: &mut Context) -> JsResult<JsObject> {
++    // 2. Let set be ? OrdinaryCreateFromConstructor(NewTarget, "%Set.prototype%", « [[SetData]] »).
++    // 3. Set set.[[SetData]] to a new empty List.
++    let prototype = get_prototype_from_constructor(new_target, StandardConstructors::set, context)?;
++    Ok(JsObject::from_proto_and_data_with_shared_shape(
++        context.root_shape(),
++        prototype,
++        OrderedSet::default(),
++    )
++    .upcast())
++}
+
+-    // 11. If IsCallable(keys) is false, throw a TypeError exception.
+-    let keys = keys.as_callable().ok_or_else(|| {
+-        JsNativeError::typ().with_message("Set-like object must have a callable 'keys' method")
+-    })?;
++/// Kitesurf: get the `add` method for the `Set` constructor.
++#[inline(never)]
++fn set_constructor_adder(set: &JsObject, context: &mut Context) -> JsResult<JsObject> {
++    // 5. Let adder be ? Get(set, "add").
++    let adder = set.get(js_string!("add"), context)?;
++    // 6. If IsCallable(adder) is false, throw a TypeError exception.
++    adder
++        .as_callable()
++        .ok_or_else(|| set_type_error("'add' of 'newTarget' is not a function"))
++}
+
+-    // 12. Return a new Set Record { [[SetObject]]: obj, [[Size]]: intSize, [[Has]]: has, [[Keys]]: keys }.
+-    Ok(SetRecord {
+-        size,
+-        has: has.clone(),
+-        keys: keys.clone(),
+-    })
++/// Kitesurf: per-item outcome of the `Set` constructor loop.
++enum SetFillFlow {
++    Continue,
++    Done,
++    Closed(JsValue),
++}
++
++/// Kitesurf: step the `Set` constructor iterator once.
++#[inline(never)]
++fn set_constructor_step(
++    iterator_record: &mut IteratorRecord,
++    context: &mut Context,
++) -> Result<Option<JsValue>, Box<JsError>> {
++    iterator_record.step_value(context).map_err(Box::new)
++}
++
++/// Kitesurf: `IteratorClose` on an abrupt `Set` constructor step.
++#[cold]
++#[inline(never)]
++fn close_set_constructor_iterator(
++    iterator_record: &IteratorRecord,
++    error: Box<JsError>,
++    context: &mut Context,
++) -> Result<SetFillFlow, Box<JsError>> {
++    match iterator_record.close(Err(*error), context) {
++        Ok(value) => Ok(SetFillFlow::Closed(value)),
++        Err(err) => Err(Box::new(err)),
++    }
++}
++
++/// Kitesurf: run one `Set` constructor iteration.
++#[inline(never)]
++fn set_constructor_iteration(
++    set: &JsObject,
++    adder: &JsObject,
++    iterator_record: &mut IteratorRecord,
++    context: &mut Context,
++) -> Result<SetFillFlow, Box<JsError>> {
++    // a. Let next be ? IteratorStepValue(iteratorRecord).
++    let Some(next) = set_constructor_step(iterator_record, context)? else {
++        return Ok(SetFillFlow::Done);
++    };
++    // c. Let status be Completion(Call(adder, set, « next »)).
++    match adder.call(&set.clone().into(), &[next], context) {
++        Ok(_) => Ok(SetFillFlow::Continue),
++        // d. IfAbruptCloseIterator(status, iteratorRecord).
++        Err(err) => close_set_constructor_iterator(iterator_record, Box::new(err), context),
++    }
++}
++
++/// Kitesurf: iterate an already-built `Set` constructor iterator record.
++#[inline(never)]
++fn fill_set_constructor_record(
++    set: &JsObject,
++    adder: &JsObject,
++    iterator_record: &mut IteratorRecord,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    // 8. Repeat,
++    //     a. Let next be ? IteratorStepValue(iteratorRecord).
++    loop {
++        match set_constructor_iteration(set, adder, iterator_record, context) {
++            Ok(SetFillFlow::Continue) => {}
++            Ok(SetFillFlow::Done) => return Ok(set.clone().into()),
++            Ok(SetFillFlow::Closed(value)) => return Ok(value),
++            Err(err) => return Err(*err),
++        }
++    }
++}
++
++/// Kitesurf: iterate the `Set` constructor iterable.
++#[inline(never)]
++fn fill_set_constructor(
++    set: &JsObject,
++    iterable: &JsValue,
++    adder: &JsObject,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    // 7. Let iteratorRecord be ? GetIterator(iterable, sync).
++    let mut iterator_record = iterable.get_iterator(IteratorHint::Sync, context)?;
++    fill_set_constructor_record(set, adder, &mut iterator_record, context)
++}
++
++/// Kitesurf: copy a source `Set`'s live values into a new `Set` data buffer.
++#[inline(never)]
++fn fill_set_from_set(target: &mut OrderedSet, source: &JsObject) -> bool {
++    let Some(source_set) = source.downcast_ref::<OrderedSet>() else {
++        return false;
++    };
++    for value in source_set.iter() {
++        target.add(value.clone());
++    }
++    true
++}
++
++/// Kitesurf: copy a dense array's values into a new `Set` data buffer.
++#[inline(never)]
++fn fill_set_from_dense_array(target: &mut OrderedSet, array: &JsObject) -> bool {
++    if !array.is_array() {
++        return false;
++    }
++    let borrowed = array.borrow();
++    let properties = borrowed.properties();
++    let Some((_, len)) = writable_own_length(properties) else {
++        return false;
++    };
++    let len = len as usize;
++    if dense_length(&properties.indexed_properties) != Some(len) {
++        return false;
++    }
++    match &*properties.indexed_properties {
++        IndexedProperties::DenseI32(elements) => {
++            for &value in elements.iter() {
++                target.add(JsValue::from(value));
++            }
++        }
++        IndexedProperties::DenseF64(elements) => {
++            for &value in elements.iter() {
++                let value = JsValue::from(value);
++                target.add(canonicalize_keyed_collection_key_ref(&value).clone());
++            }
++        }
++        IndexedProperties::DenseElement(elements) => {
++            for value in elements.iter() {
++                target.add(canonicalize_keyed_collection_key_ref(value).clone());
++            }
++        }
++        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => return false,
++    }
++    true
++}
++
++/// Kitesurf: bulk-fill a new `Set` when the adder and the iterable's iterator are pristine
++/// builtins, avoiding the iterator object and per-element JS `add` calls.
++#[inline(never)]
++fn try_fill_set_fast(
++    set: &JsObject,
++    iterable: &JsValue,
++    method: &JsObject,
++    context: &Context,
++) -> Option<JsValue> {
++    let iterable_obj = iterable.as_object()?;
++    let prototypes = context.intrinsics().objects().iterator_prototypes();
++    let mut target = set.downcast_mut::<OrderedSet>()?;
++    if is_native_fn_ptr(method, Set::values)
++        && has_intrinsic_next_method(&prototypes.set(), SetIterator::next)
++        && fill_set_from_set(&mut target, &iterable_obj)
++    {
++        return Some(set.clone().into());
++    }
++    if is_native_fn_ptr(method, Array::values)
++        && has_intrinsic_next_method(&prototypes.array(), ArrayIterator::next)
++        && fill_set_from_dense_array(&mut target, &iterable_obj)
++    {
++        return Some(set.clone().into());
++    }
++    None
+ }
+
+ #[derive(Debug, Clone)]
+@@ -211,21 +428,14 @@ impl BuiltInConstructor for Set {
+     ) -> JsResult<JsValue> {
+         // 1. If NewTarget is undefined, throw a TypeError exception.
+         if new_target.is_undefined() {
+-            return Err(JsNativeError::typ()
+-                .with_message("calling a builtin Set constructor without new is forbidden")
+-                .into());
++            return Err(set_type_error(
++                "calling a builtin Set constructor without new is forbidden",
++            ));
+         }
+
+         // 2. Let set be ? OrdinaryCreateFromConstructor(NewTarget, "%Set.prototype%", « [[SetData]] »).
+         // 3. Set set.[[SetData]] to a new empty List.
+-        let prototype =
+-            get_prototype_from_constructor(new_target, StandardConstructors::set, context)?;
+-        let set = JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            prototype,
+-            OrderedSet::default(),
+-        )
+-        .upcast();
++        let set = create_set_object(new_target, context)?;
+
+         // 4. If iterable is either undefined or null, return set.
+         let iterable = args.get_or_undefined(0);
+@@ -234,29 +444,442 @@ impl BuiltInConstructor for Set {
+         }
+
+         // 5. Let adder be ? Get(set, "add").
+-        let adder = set.get(js_string!("add"), context)?;
+-
+         // 6. If IsCallable(adder) is false, throw a TypeError exception.
+-        let adder = adder.as_callable().ok_or_else(|| {
+-            JsNativeError::typ().with_message("'add' of 'newTarget' is not a function")
+-        })?;
+-
+-        // 7. Let iteratorRecord be ? GetIterator(iterable, sync).
+-        let mut iterator_record = iterable.clone().get_iterator(IteratorHint::Sync, context)?;
+-
+-        // 8. Repeat,
+-        //     a. Let next be ? IteratorStepValue(iteratorRecord).
+-        while let Some(next) = iterator_record.step_value(context)? {
+-            // c. Let status be Completion(Call(adder, set, « next »)).
+-            if let Err(status) = adder.call(&set.clone().into(), &[next], context) {
+-                // d. IfAbruptCloseIterator(status, iteratorRecord).
+-                return iterator_record.close(Err(status), context);
++        let adder = set_constructor_adder(&set, context)?;
++
++        // Kitesurf: bulk-fill when the adder and the iterable's iterator are pristine builtins.
++        if is_native_fn_ptr(&adder, Set::add) {
++            let method = iterable.get_method(JsSymbol::iterator(), context)?;
++            if let Some(method) = method.as_ref()
++                && let Some(filled) = try_fill_set_fast(&set, iterable, method, context)
++            {
++                return Ok(filled);
++            }
++            let mut iterator_record =
++                iterable.get_iterator_from_sync_method(method, context)?;
++            return fill_set_constructor_record(&set, &adder, &mut iterator_record, context);
++        }
++
++        // 7-8. Iterate the iterable and call the adder.
++        fill_set_constructor(&set, iterable, &adder, context)
++    }
++}
++
++/// Kitesurf: invoke a `Set.prototype.forEach` callback.
++#[inline(never)]
++fn set_for_each_call(
++    callback: &JsObject,
++    this_arg: &JsValue,
++    arguments: &[JsValue],
++    context: &mut Context,
++) -> JsResult<()> {
++    callback.call(this_arg, arguments, context).map(|_| ())
++}
++
++/// Kitesurf: call a `Set`-like record's `has` method.
++#[inline(never)]
++fn set_record_has(
++    other: &JsValue,
++    other_rec: &SetRecord,
++    value: &JsValue,
++    context: &mut Context,
++) -> JsResult<bool> {
++    Ok(other_rec
++        .has
++        .call(other, std::slice::from_ref(value), context)?
++        .to_boolean())
++}
++
++/// Kitesurf: close a `Set` keys iterator after an early exit.
++#[inline(never)]
++fn close_set_keys_iterator(keys_iter: &IteratorRecord, context: &mut Context) -> JsResult<()> {
++    keys_iter
++        .close(Ok(JsValue::undefined()), context)
++        .map(|_| ())
++}
++
++/// Kitesurf: clone a `Set` data buffer into a result set.
++#[inline(never)]
++fn set_clone_data(this: &JsObject<OrderedSet>, result_set: &mut OrderedSet) {
++    *result_set = this.borrow().data().clone();
++}
++
++/// Kitesurf: build a `Set` result object from its data.
++#[inline(never)]
++fn set_from_ordered_set(data: &mut OrderedSet, context: &mut Context) -> JsValue {
++    let data = std::mem::take(data);
++    JsObject::from_proto_and_data_with_shared_shape(
++        context.root_shape(),
++        context.intrinsics().constructors().set().prototype(),
++        data,
++    )
++    .into()
++}
++
++/// Kitesurf: iterate `this` for `Set.prototype.isDisjointFrom`.
++#[inline(never)]
++fn is_disjoint_from_this(
++    this: &JsObject<OrderedSet>,
++    other: &JsValue,
++    other_rec: &SetRecord,
++    context: &mut Context,
++) -> JsResult<bool> {
++    let mut this_size = this.borrow().data().full_len();
++    let mut index = 0;
++    while index < this_size {
++        let e = this.borrow().data().get_index(index).cloned();
++        index += 1;
++        if let Some(e) = e {
++            if set_record_has(other, other_rec, &e, context)? {
++                return Ok(false);
+             }
++            this_size = this.borrow().data().full_len();
++        }
++    }
++    Ok(true)
++}
++
++/// Kitesurf: iterate `other` keys for `Set.prototype.isDisjointFrom`.
++#[inline(never)]
++fn is_disjoint_from_keys(
++    this: &JsObject<OrderedSet>,
++    keys_iter: &mut IteratorRecord,
++    context: &mut Context,
++) -> JsResult<bool> {
++    while let Some(next) = keys_iter.step_value(context)? {
++        let next = canonicalize_keyed_collection_key(next);
++        if this.borrow().data().contains(&next) {
++            close_set_keys_iterator(keys_iter, context)?;
++            return Ok(false);
+         }
++    }
++    Ok(true)
++}
++
++/// Kitesurf: iterate `this` for `Set.prototype.isSubsetOf`.
++#[inline(never)]
++fn is_subset_of_this(
++    this: &JsObject<OrderedSet>,
++    other: &JsValue,
++    other_rec: &SetRecord,
++    context: &mut Context,
++) -> JsResult<bool> {
++    let mut this_size = this.borrow().data().full_len();
++    let mut index = 0;
++    while index < this_size {
++        let e = this.borrow().data().get_index(index).cloned();
++        index += 1;
++        if let Some(e) = e {
++            if !set_record_has(other, other_rec, &e, context)? {
++                return Ok(false);
++            }
++            this_size = this.borrow().data().full_len();
++        }
++    }
++    Ok(true)
++}
++
++/// Kitesurf: iterate `other` keys for `Set.prototype.isSupersetOf`.
++#[inline(never)]
++fn is_superset_of_keys(
++    this: &JsObject<OrderedSet>,
++    keys_iter: &mut IteratorRecord,
++    context: &mut Context,
++) -> JsResult<bool> {
++    while let Some(next) = keys_iter.step_value(context)? {
++        let next = canonicalize_keyed_collection_key(next);
++        if !this.borrow().data().contains(&next) {
++            close_set_keys_iterator(keys_iter, context)?;
++            return Ok(false);
++        }
++    }
++    Ok(true)
++}
++
++/// Kitesurf: symmetric difference loop into a new `Set` data copy.
++#[inline(never)]
++fn symmetric_difference_into(
++    this: &JsObject<OrderedSet>,
++    other: &JsValue,
++    other_rec: &SetRecord,
++    result_set: &mut OrderedSet,
++    context: &mut Context,
++) -> JsResult<()> {
++    let mut keys_iter = other.get_iterator_from_method(&other_rec.keys, context)?;
++    set_clone_data(this, result_set);
++    while let Some(next) = keys_iter.step_value(context)? {
++        let next = canonicalize_keyed_collection_key(next);
++        if this.borrow().data().contains(&next) {
++            result_set.delete(&next);
++        } else {
++            result_set.add(next);
++        }
++    }
++    Ok(())
++}
++
++/// Kitesurf: union loop into a new `Set` data copy.
++#[inline(never)]
++fn union_into(
++    this: &JsObject<OrderedSet>,
++    other: &JsValue,
++    other_rec: &SetRecord,
++    result_set: &mut OrderedSet,
++    context: &mut Context,
++) -> JsResult<()> {
++    let mut keys_iter = other.get_iterator_from_method(&other_rec.keys, context)?;
++    set_clone_data(this, result_set);
++    while let Some(next) = keys_iter.step_value(context)? {
++        result_set.add(canonicalize_keyed_collection_key(next));
++    }
++    Ok(())
++}
++
++/// Kitesurf: iterate `this` for `Set.prototype.intersection`.
++#[inline(never)]
++fn intersection_this(
++    this: &JsObject<OrderedSet>,
++    other: &JsValue,
++    other_rec: &SetRecord,
++    result_set: &mut OrderedSet,
++    context: &mut Context,
++) -> JsResult<()> {
++    let mut this_size = this.borrow().data().full_len();
++    let mut index = 0;
++    while index < this_size {
++        let e = this.borrow().data().get_index(index).cloned();
++        index += 1;
++        let Some(e) = e else {
++            continue;
++        };
++        if set_record_has(other, other_rec, &e, context)? {
++            result_set.add(e);
++            this_size = this.borrow().data().full_len();
++        }
++    }
++    Ok(())
++}
++
++/// Kitesurf: iterate `other` keys for `Set.prototype.intersection`.
++#[inline(never)]
++fn intersection_keys(
++    this: &JsObject<OrderedSet>,
++    other: &JsValue,
++    other_rec: &SetRecord,
++    result_set: &mut OrderedSet,
++    context: &mut Context,
++) -> JsResult<()> {
++    let mut keys_iter = other.get_iterator_from_method(&other_rec.keys, context)?;
++    while let Some(next) = keys_iter.step_value(context)? {
++        let next = canonicalize_keyed_collection_key(next);
++        if this.borrow().data().contains(&next) {
++            result_set.add(next);
++        }
++    }
++    Ok(())
++}
++
++/// Kitesurf: iterate `this` for `Set.prototype.difference`.
++#[inline(never)]
++fn difference_this(
++    this: &JsObject<OrderedSet>,
++    other: &JsValue,
++    other_rec: &SetRecord,
++    result_set: &mut OrderedSet,
++    context: &mut Context,
++) -> JsResult<()> {
++    let this_size = this.borrow().data().full_len();
++    let mut index = 0;
++    while index < this_size {
++        let e = result_set.get_index(index).cloned();
++        if let Some(e) = e {
++            if set_record_has(other, other_rec, &e, context)? {
++                result_set.delete(&e);
++                continue;
++            }
++        }
++        index += 1;
++    }
++    Ok(())
++}
+
+-        //     b. If next is done, return set.
+-        Ok(set.into())
++/// Kitesurf: iterate `other` keys for `Set.prototype.difference`.
++#[inline(never)]
++fn difference_keys(
++    other: &JsValue,
++    other_rec: &SetRecord,
++    result_set: &mut OrderedSet,
++    context: &mut Context,
++) -> JsResult<()> {
++    let mut keys_iter = other.get_iterator_from_method(&other_rec.keys, context)?;
++    while let Some(next) = keys_iter.step_value(context)? {
++        result_set.delete(&canonicalize_keyed_collection_key(next));
+     }
++    Ok(())
++}
++
++/// Kitesurf: `Set.prototype.add` receiver access.
++#[inline(never)]
++fn set_add_receiver(this: &JsValue, value: &JsValue) -> JsResult<JsValue> {
++    if this
++        .with_object(|obj| {
++            let mut set = obj.downcast_mut::<OrderedSet>()?;
++
++            // 3. Set value to CanonicalizeKeyedCollectionKey(value).
++            if value.is_heap() {
++                // 4. For each element e of S.[[SetData]], do
++                //   a. If e is not empty and SameValueZero(e, value) is true, then
++                //     i. Return S.
++                if !set.contains(value) {
++                    // 5. Append value to S.[[SetData]].
++                    set.add(value.clone());
++                }
++            } else {
++                // Primitive values clone for free, so one `insert` probe beats a
++                // `contains` followed by an `add` on new values.
++                let value = canonicalize_keyed_collection_key_ref(value);
++                set.add(value.clone());
++            }
++            Some(())
++        })
++        .flatten()
++        .is_none()
++    {
++        return Err(set_type_error(
++            "method `Set.prototype.add` called on incompatible receiver",
++        ));
++    }
++
++    // 6. Return S.
++    Ok(this.clone())
++}
++
++/// Kitesurf: `Set.prototype.delete` receiver access.
++#[inline(never)]
++fn set_delete_receiver(this: &JsValue, value: &JsValue) -> JsResult<JsValue> {
++    let deleted = match this
++        .with_object(|obj| {
++            obj.downcast_mut::<OrderedSet>()
++                .map(|mut set| set.delete(value))
++        })
++        .flatten()
++    {
++        Some(deleted) => deleted,
++        None => {
++            return Err(set_type_error(
++                "method `Set.prototype.delete` called on incompatible receiver",
++            ));
++        }
++    };
++    Ok(deleted.into())
++}
++
++/// Kitesurf: `Set.prototype.has` receiver access.
++#[inline(never)]
++fn set_has_receiver(this: &JsValue, value: &JsValue) -> JsResult<JsValue> {
++    let present = match this
++        .with_object(|obj| {
++            obj.downcast_ref::<OrderedSet>()
++                .map(|set| set.contains(value))
++        })
++        .flatten()
++    {
++        Some(present) => present,
++        None => {
++            return Err(set_type_error(
++                "method `Set.prototype.has` called on incompatible receiver",
++            ));
++        }
++    };
++    Ok(present.into())
++}
++
++/// Kitesurf: `Set.prototype.isDisjointFrom` loop over both strategies.
++#[inline(never)]
++fn is_disjoint_from_set(
++    this: &JsObject<OrderedSet>,
++    other: &JsValue,
++    other_rec: &SetRecord,
++    context: &mut Context,
++) -> JsResult<bool> {
++    if this.borrow().data().len() <= other_rec.size {
++        return is_disjoint_from_this(this, other, other_rec, context);
++    }
++    let mut keys_iter = other.get_iterator_from_method(&other_rec.keys, context)?;
++    is_disjoint_from_keys(this, &mut keys_iter, context)
++}
++
++/// Kitesurf: `Set.prototype.isSupersetOf` keys iteration.
++#[inline(never)]
++fn is_superset_of_set(
++    this: &JsObject<OrderedSet>,
++    other: &JsValue,
++    other_rec: &SetRecord,
++    context: &mut Context,
++) -> JsResult<bool> {
++    let mut keys_iter = other.get_iterator_from_method(&other_rec.keys, context)?;
++    is_superset_of_keys(this, &mut keys_iter, context)
++}
++
++/// Kitesurf: compute the `Set.prototype.symmetricDifference` result object.
++#[inline(never)]
++fn symmetric_difference_result(
++    this: &JsObject<OrderedSet>,
++    other: &JsValue,
++    other_rec: &SetRecord,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let mut result_set = OrderedSet::new();
++    symmetric_difference_into(this, other, other_rec, &mut result_set, context)?;
++    Ok(set_from_ordered_set(&mut result_set, context))
++}
++
++/// Kitesurf: compute the `Set.prototype.union` result object.
++#[inline(never)]
++fn union_result(
++    this: &JsObject<OrderedSet>,
++    other: &JsValue,
++    other_rec: &SetRecord,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let mut result_set = OrderedSet::new();
++    union_into(this, other, other_rec, &mut result_set, context)?;
++    Ok(set_from_ordered_set(&mut result_set, context))
++}
++
++/// Kitesurf: compute the `Set.prototype.intersection` result object.
++#[inline(never)]
++fn intersection_result(
++    this: &JsObject<OrderedSet>,
++    other: &JsValue,
++    other_rec: &SetRecord,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let mut result_set = OrderedSet::new();
++    if this.borrow().data().len() <= other_rec.size {
++        intersection_this(this, other, other_rec, &mut result_set, context)?;
++    } else {
++        intersection_keys(this, other, other_rec, &mut result_set, context)?;
++    }
++    Ok(set_from_ordered_set(&mut result_set, context))
++}
++
++/// Kitesurf: compute the `Set.prototype.difference` result object.
++#[inline(never)]
++fn difference_result(
++    this: &JsObject<OrderedSet>,
++    other: &JsValue,
++    other_rec: &SetRecord,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let mut result_set = OrderedSet::new();
++    set_clone_data(this, &mut result_set);
++    if result_set.len() <= other_rec.size {
++        difference_this(this, other, other_rec, &mut result_set, context)?;
++    } else {
++        difference_keys(other, other_rec, &mut result_set, context)?;
++    }
++    Ok(set_from_ordered_set(&mut result_set, context))
+ }
+
+ impl Set {
+@@ -289,24 +912,8 @@ impl Set {
+     pub(crate) fn add(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+         // 1. Let S be the this value.
+         // 2. Perform ? RequireInternalSlot(S, [[SetData]]).
+-        let set = this
+-            .as_object()
+-            .and_then(|o| o.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| {
+-                js_error!(TypeError: "method `Set.prototype.add` called on incompatible receiver")
+-            })?;
+-
+-        // 3. Set value to CanonicalizeKeyedCollectionKey(value).
+-        let value = canonicalize_keyed_collection_key(args.get_or_undefined(0).clone());
+-
+-        // 4. For each element e of S.[[SetData]], do
+-        //   a. If e is not empty and SameValueZero(e, value) is true, then
+-        //     i. Return S.
+-        // 5. Append value to S.[[SetData]].
+-        set.borrow_mut().data_mut().add(value.clone());
+-
+-        Ok(this.clone())
+-        // 6. Return S.
++        // 3. Value canonicalization happens only when an element is inserted.
++        set_add_receiver(this, args.get_or_undefined(0))
+     }
+
+     /// `Set.prototype.clear( )`
+@@ -322,19 +929,20 @@ impl Set {
+     pub(crate) fn clear(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+         // 1. Let S be the this value.
+         // 2. Perform ? RequireInternalSlot(S, [[SetData]]).
++        if this
++            .with_object(|obj| {
++                obj.downcast_mut::<OrderedSet>().map(|mut set| set.clear())
++            })
++            .flatten()
++            .is_none()
++        {
++            return Err(set_type_error(
++                "method `Set.prototype.clear` called on incompatible receiver",
++            ));
++        }
++
+         // 3. For each element e of S.[[SetData]], do
+         //        a. Replace the element of S.[[SetData]] whose value is e with an element whose value is empty.
+-        this.as_object()
+-            .and_then(|o| o.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Set.prototype.clear` called on incompatible receiver"
+-                )
+-            })?
+-            .borrow_mut()
+-            .data_mut()
+-            .clear();
+-
+         // 4. Return undefined.
+         Ok(JsValue::undefined())
+     }
+@@ -353,23 +961,8 @@ impl Set {
+     pub(crate) fn delete(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+         // 1. Let S be the this value.
+         // 2. Perform ? RequireInternalSlot(S, [[SetData]]).
+-        let this = this
+-            .as_object()
+-            .and_then(|o| o.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Set.prototype.delete` called on incompatible receiver"
+-                )
+-            })?;
+-
+-        let value = canonicalize_keyed_collection_key(args.get_or_undefined(0).clone());
+-
+-        // 3. For each element e of S.[[SetData]], do
+-        // a. If e is not empty and SameValueZero(e, value) is true, then
+-        // i. Replace the element of S.[[SetData]] whose value is e with an element whose value is empty.
+-        // ii. Return true.
+-        // 4. Return false.
+-        Ok(this.borrow_mut().data_mut().delete(&value).into())
++        // 3. Lookup hashes -0 as +0 under SameValueZero; stored values are canonical.
++        set_delete_receiver(this, args.get_or_undefined(0))
+     }
+
+     /// `Set.prototype.entries( )`
+@@ -387,17 +980,20 @@ impl Set {
+         _: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+-        let this = this
++        let this = match this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Set.prototype.entries` called on incompatible receiver"
+-                )
+-            })?;
++        {
++            Some(this) => this,
++            None => {
++                return Err(set_type_error(
++                    "method `Set.prototype.entries` called on incompatible receiver",
++                ));
++            }
++        };
+
+         Ok(SetIterator::create_set_iterator(
+-            this.clone(),
++            this,
+             PropertyNameKind::KeyAndValue,
+             context,
+         ))
+@@ -424,46 +1020,29 @@ impl Set {
+         let obj = this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Set.prototype.forEach` called on incompatible receiver"
+-                )
+-            })?;
++            .ok_or_else(|| set_type_error("method `Set.prototype.forEach` called on incompatible receiver"))?;
+
+         // 3. If IsCallable(callbackfn) is false, throw a TypeError exception.
+         let Some(callback_fn) = args.get_or_undefined(0).as_callable() else {
+-            return Err(js_error!(
+-                TypeError:
+-                    "Method Set.prototype.forEach called with non-callable callback function"
++            return Err(set_type_error(
++                "Method Set.prototype.forEach called with non-callable callback function",
+             ));
+         };
+
+         let _lock = SetLock::new(&obj);
++        let this_arg = args.get_or_undefined(1);
++        let mut arguments = [JsValue::undefined(), JsValue::undefined(), this.clone()];
+
+         // 4. Let entries be S.[[SetData]].
+         // 5. Let numEntries be the number of elements in entries.
+-        // 6. Let index be 0.
+-        let mut index = 0;
+-
+-        // 7. Repeat, while index < numEntries,
+-        while index < obj.borrow().data().full_len() {
+-            // a. Let e be entries[index].
+-            let e = obj.borrow().data().get_index(index).cloned();
+-
+-            // b. Set index to index + 1.
+-            index += 1;
+-
+-            // c. If e is not empty, then
+-            if let Some(e) = e {
+-                // i. Perform ? Call(callbackfn, thisArg, « e, e, S »).
+-                // ii. NOTE: The number of elements in entries may have increased during execution of callbackfn.
+-                // iii. Set numEntries to the number of elements in entries.
+-                callback_fn.call(
+-                    args.get_or_undefined(1),
+-                    &[e.clone(), e.clone(), this.clone()],
+-                    context,
+-                )?;
+-            }
++        let mut cursor = Default::default();
++        loop {
++            let Some(value) = obj.borrow().data().next_entry(&mut cursor).cloned() else {
++                break;
++            };
++            arguments[0] = value.clone();
++            arguments[1] = value;
++            set_for_each_call(&callback_fn, this_arg, &arguments, context)?;
+         }
+
+         // 8. Return undefined.
+@@ -487,32 +1066,19 @@ impl Set {
+         let set = this.as_object();
+         let set = set
+             .and_then(|obj| obj.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Set.prototype.forEach` called on incompatible receiver"
+-                )
+-            })?;
++            .ok_or_else(|| set_type_error("method `Set.prototype.forEach` called on incompatible receiver"))?;
+         let _lock = SetLock::new(&set);
+
+-        let mut index = 0;
++        let mut cursor = Default::default();
+         loop {
+             let v = {
+                 let set = set.borrow();
+-                let set = set.data();
+-
+-                if index < set.full_len() {
+-                    if let Some(k) = set.get_index(index) {
+-                        k.clone()
+-                    } else {
+-                        continue;
+-                    }
+-                } else {
++                let Some(value) = set.data().next_entry(&mut cursor) else {
+                     return Ok(());
+-                }
++                };
++                value.clone()
+             };
+-
+             f(v)?;
+-            index += 1;
+         }
+     }
+
+@@ -529,23 +1095,8 @@ impl Set {
+     pub(crate) fn has(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+         // 1. Let M be the this value.
+         // 2. Perform ? RequireInternalSlot(S, [[SetData]]).
+-        let this = this
+-            .as_object()
+-            .and_then(|o| o.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Set.prototype.has` called on incompatible receiver"
+-                )
+-            })?;
+-
+-        // 3. Set value to CanonicalizeKeyedCollectionKey(key).
+-        let value = args.get_or_undefined(0);
+-        let value = canonicalize_keyed_collection_key(value.clone());
+-
+-        // 4. For each element e of S.[[SetData]], do
+-        //    a. If e is not empty and SameValue(e, value) is true, return true.
+-        // 5. Return false.
+-        Ok(this.borrow().data().contains(&value).into())
++        // 3. Lookup hashes -0 as +0 under SameValueZero; stored values are canonical.
++        set_has_receiver(this, args.get_or_undefined(0))
+     }
+
+     /// `Set.prototype.values( )`
+@@ -563,10 +1114,17 @@ impl Set {
+         _: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+-        let this = this
++        let this = match this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| js_error!(TypeError: "method `Set.prototype.values` called on incompatible receiver"))?;
++        {
++            Some(this) => this,
++            None => {
++                return Err(set_type_error(
++                    "method `Set.prototype.values` called on incompatible receiver",
++                ));
++            }
++        };
+
+         Ok(SetIterator::create_set_iterator(
+             this,
+@@ -595,68 +1153,24 @@ impl Set {
+         // 1. Let O be the this value.
+         // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
+
+-        let this = this
++        let this = match this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| js_error!(TypeError: "method `Set.prototype.isDisjointFrom` called on incompatible receiver"))?;
++        {
++            Some(this) => this,
++            None => {
++                return Err(set_type_error(
++                    "method `Set.prototype.isDisjointFrom` called on incompatible receiver",
++                ));
++            }
++        };
+
+         // 3. Let otherRec be ? GetSetRecord(other).
+         let other = args.get_or_undefined(0);
+         let other_rec = get_set_record(other, context)?;
+
+-        // 4. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
+-        if this.borrow().data().len() <= other_rec.size {
+-            // a. Let thisSize be the number of elements in O.[[SetData]].
+-            let mut this_size = this.borrow().data().full_len();
+-            // b. Let index be 0.
+-            let mut index = 0;
+-            // c. Repeat, while index < thisSize,
+-            while index < this_size {
+-                // i. Let e be O.[[SetData]][index].
+-                let e = this.borrow().data().get_index(index).cloned();
+-
+-                // ii. Set index to index + 1.
+-                index += 1;
+-
+-                // iii. If e is not empty, then
+-                if let Some(e) = e {
+-                    // 1. Let inOther be ToBoolean(? Call(otherRec.[[Has]], otherRec.[[SetObject]], « e »)).
+-                    let in_other = other_rec.has.call(other, &[e], context)?.to_boolean();
+-
+-                    // 2. If inOther is true, return false.
+-                    if in_other {
+-                        return Ok(JsValue::from(false));
+-                    }
+-
+-                    // 3. NOTE: The number of elements in O.[[SetData]] may have increased during execution of otherRec.[[Has]].
+-                    // 4. Set thisSize to the number of elements in O.[[SetData]].
+-                    this_size = this.borrow().data().full_len();
+-                }
+-            }
+-        } else {
+-            // 5. Else,
+-            //    a. Let keysIter be ? GetIteratorFromMethod(otherRec.[[SetObject]], otherRec.[[Keys]]).
+-            let mut keys_iter = other.get_iterator_from_method(&other_rec.keys, context)?;
+-
+-            //    b. Let next be not-started.
+-            //    c. Repeat, while next is not done,
+-            //       i. Set next to ? IteratorStepValue(keysIter).
+-            while let Some(next) = keys_iter.step_value(context)? {
+-                //   ii. If next is not done, then
+-                //       1. If SetDataHas(O.[[SetData]], next) is true, then
+-                let next = canonicalize_keyed_collection_key(next);
+-
+-                if this.borrow().data().contains(&next) {
+-                    //      a. Perform ? IteratorClose(keysIter, NormalCompletion(unused)).
+-                    keys_iter.close(Ok(JsValue::undefined()), context)?;
+-
+-                    //      b. Return false.
+-                    return Ok(JsValue::from(false));
+-                }
+-            }
+-        }
+-        // 6. Return true.
+-        Ok(JsValue::from(true))
++        // 4-6. Check disjointness over both strategies.
++        is_disjoint_from_set(&this, other, &other_rec, context).map(JsValue::from)
+     }
+
+     /// `Set.prototype.isSubsetOf ( other )`
+@@ -679,10 +1193,17 @@ impl Set {
+         // 1. Let O be the this value.
+         // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
+
+-        let this = this
++        let this = match this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| js_error!(TypeError: "method `Set.prototype.isSubsetOf` called on incompatible receiver"))?;
++        {
++            Some(this) => this,
++            None => {
++                return Err(set_type_error(
++                    "method `Set.prototype.isSubsetOf` called on incompatible receiver",
++                ));
++            }
++        };
+
+         // 3. Let otherRec be ? GetSetRecord(other).
+         let other = args.get_or_undefined(0);
+@@ -692,37 +1213,8 @@ impl Set {
+             return Ok(JsValue::from(false));
+         }
+
+-        // 5. Let thisSize be the number of elements in O.[[SetData]].
+-        let mut this_size = this.borrow().data().full_len();
+-        // 6. Let index be 0.
+-        let mut index = 0;
+-
+-        // 7. Repeat, while index < thisSize,
+-        while index < this_size {
+-            // a. Let e be O.[[SetData]][index].
+-            let e = this.borrow().data().get_index(index).cloned();
+-
+-            // b. Set index to index + 1.
+-            index += 1;
+-
+-            // c. If e is not empty, then
+-            if let Some(e) = e {
+-                // i. Let inOther be ToBoolean(? Call(otherRec.[[Has]], otherRec.[[SetObject]], « e »)).
+-                let in_other = other_rec.has.call(other, &[e], context)?.to_boolean();
+-
+-                // ii. If inOther is false, return false.
+-                if !in_other {
+-                    return Ok(JsValue::from(false));
+-                }
+-
+-                // iii. NOTE: The number of elements in O.[[SetData]] may have increased during execution of otherRec.[[Has]].
+-                // iv. Set thisSize to the number of elements in O.[[SetData]].
+-                this_size = this.borrow().data().full_len();
+-            }
+-        }
+-
+-        // 8. Return true.
+-        Ok(JsValue::from(true))
++        // 5-8. Repeat while index < thisSize; return true.
++        is_subset_of_this(&this, other, &other_rec, context).map(JsValue::from)
+     }
+
+     /// `Set.prototype.isSupersetOf ( other )`
+@@ -745,10 +1237,17 @@ impl Set {
+         // 1. Let O be the this value.
+         // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
+
+-        let this = this
++        let this = match this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| js_error!(TypeError: "method `Set.prototype.isSupersetOf` called on incompatible receiver"))?;
++        {
++            Some(this) => this,
++            None => {
++                return Err(set_type_error(
++                    "method `Set.prototype.isSupersetOf` called on incompatible receiver",
++                ));
++            }
++        };
+
+         // 3. Let otherRec be ? GetSetRecord(other).
+         let other = args.get_or_undefined(0);
+@@ -759,26 +1258,8 @@ impl Set {
+             return Ok(JsValue::from(false));
+         }
+
+-        // 5. Let keysIter be ? GetIteratorFromMethod(otherRec.[[SetObject]], otherRec.[[Keys]]).
+-        let mut keys_iter = other.get_iterator_from_method(&other_rec.keys, context)?;
+-
+-        // 6. Let next be not-started.
+-        // 7. Repeat, while next is not done,
+-        //    a. Set next to ? IteratorStepValue(keysIter).
+-        while let Some(next) = keys_iter.step_value(context)? {
+-            //  b. If next is not done, then
+-            //     i. If SetDataHas(O.[[SetData]], next) is false, then
+-            let next = canonicalize_keyed_collection_key(next);
+-            if !this.borrow().data().contains(&next) {
+-                // 1. Perform ? IteratorClose(keysIter, NormalCompletion(unused)).
+-                keys_iter.close(Ok(JsValue::undefined()), context)?;
+-                // 2. Return false.
+-                return Ok(JsValue::from(false));
+-            }
+-        }
+-
+-        // 8. Return true.
+-        Ok(JsValue::from(true))
++        // 5-8. Repeat while next is not done; return true.
++        is_superset_of_set(&this, other, &other_rec, context).map(JsValue::from)
+     }
+
+     /// ` Set.prototype.symmetricDifference(other)`
+@@ -799,53 +1280,24 @@ impl Set {
+     ) -> JsResult<JsValue> {
+         // 1. Let O be the this value.
+         // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
+-        let this = this
++        let this = match this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| js_error!(TypeError: "method `Set.prototype.symmetricDifference` called on incompatible receiver"))?;
++        {
++            Some(this) => this,
++            None => {
++                return Err(set_type_error(
++                    "method `Set.prototype.symmetricDifference` called on incompatible receiver",
++                ));
++            }
++        };
+
+         // 3. Let otherRec be ? GetSetRecord(other).
+         let other = args.get_or_undefined(0);
+         let other_rec = get_set_record(other, context)?;
+
+-        // 4. Let keysIter be ? GetIteratorFromMethod(otherRec.[[SetObject]], otherRec.[[Keys]]).
+-        let mut keys_iter = other.get_iterator_from_method(&other_rec.keys, context)?;
+-
+-        // 5. Let resultSetData be a copy of O.[[SetData]].
+-        let mut result_set = this.borrow().data().clone();
+-
+-        // 6. Let next be not-started.
+-        // 7. Repeat, while next is not done,
+-        while let Some(next) = keys_iter.step_value(context)? {
+-            //  a. Set next to ? IteratorStepValue(keysIter).
+-            //  b. If next is not done, then
+-            //    i. Set next to CanonicalizeKeyedCollectionKey(next).
+-            let next = canonicalize_keyed_collection_key(next);
+-
+-            //    ii. Let resultIndex be SetDataIndex(resultSetData, next).
+-            //    iii. If resultIndex is not-found, let alreadyInResult be false. Otherwise let alreadyInResult be true.
+-
+-            //    iv. If SetDataHas(O.[[SetData]], next) is true, then
+-            //  1. If alreadyInResult is true, set resultSetData[resultIndex] to empty.
+-            if this.borrow().data().contains(&next) {
+-                result_set.delete(&next);
+-            }
+-            //    v. Else,
+-            //      1. If alreadyInResult is false, append next to resultSetData.
+-            else {
+-                result_set.add(next);
+-            }
+-        }
+-
+-        //     8. Let result be OrdinaryObjectCreate(%Set.prototype%, « [[SetData]] »).
+-        //     9. Set result.[[SetData]] to resultSetData.
+-        //     10. Return result.
+-        Ok(JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            context.intrinsics().constructors().set().prototype(),
+-            result_set,
+-        )
+-        .into())
++        // 4-10. Iterate the other keys iterator and return the result.
++        symmetric_difference_result(&this, other, &other_rec, context)
+     }
+
+     /// `Set.prototype.union ( other )`
+@@ -867,41 +1319,24 @@ impl Set {
+         // 1. Let O be the this value.
+         // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
+
+-        let this = this
++        let this = match this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| js_error!(TypeError: "method `Set.prototype.union` called on incompatible receiver"))?;
++        {
++            Some(this) => this,
++            None => {
++                return Err(set_type_error(
++                    "method `Set.prototype.union` called on incompatible receiver",
++                ));
++            }
++        };
+
+         // 3. Let otherRec be ? GetSetRecord(other).
+         let other = args.get_or_undefined(0);
+         let other_rec = get_set_record(other, context)?;
+
+-        // 4. Let keysIter be ? GetIteratorFromMethod(otherRec.[[SetObject]], otherRec.[[Keys]]).
+-        let mut keys_iter = other.get_iterator_from_method(&other_rec.keys, context)?;
+-
+-        // 5. Let resultSetData be a copy of O.[[SetData]].
+-        let mut result_set = this.borrow().data().clone();
+-
+-        // 6. Let next be not-started.
+-        // 7. Repeat, while next is not done,
+-        //        a. Set next to ? IteratorStepValue(keysIter).
+-        //        b. If next is not done, then
+-        //               i. Set next to CanonicalizeKeyedCollectionKey(next).
+-        //               ii. If SetDataHas(resultSetData, next) is false, then
+-        //                       1. Append next to resultSetData.
+-        while let Some(next) = keys_iter.step_value(context)? {
+-            result_set.add(canonicalize_keyed_collection_key(next));
+-        }
+-
+-        // 8. Let result be OrdinaryObjectCreate(%Set.prototype%, « [[SetData]] »).
+-        // 9. Set result.[[SetData]] to resultSetData.
+-        // 10. Return result.
+-        Ok(JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            context.intrinsics().constructors().set().prototype(),
+-            result_set,
+-        )
+-        .into())
++        // 4-10. Iterate the other keys iterator and return the result.
++        union_result(&this, other, &other_rec, context)
+     }
+
+     /// `Set.prototype.intersection ( other )`
+@@ -924,83 +1359,24 @@ impl Set {
+     ) -> JsResult<JsValue> {
+         // 1. Let S be the this value.
+         // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
+-        let this = this
++        let this = match this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| js_error!(TypeError: "method `Set.prototype.intersection` called on incompatible receiver"))?;
++        {
++            Some(this) => this,
++            None => {
++                return Err(set_type_error(
++                    "method `Set.prototype.intersection` called on incompatible receiver",
++                ));
++            }
++        };
+
+         // 3. Let otherRec be ? GetSetRecord(other).
+         let other = args.get_or_undefined(0);
+         let other_rec = get_set_record(other, context)?;
+
+-        // 4. Let resultSetData be a new empty List.
+-        let mut result_set = OrderedSet::new();
+-
+-        // 5. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
+-        if this.borrow().data().len() <= other_rec.size {
+-            // a. Let thisSize be the number of elements in O.[[SetData]].
+-            let mut this_size = this.borrow().data().full_len();
+-            // b. Let index be 0.
+-            let mut index = 0;
+-            // c. Repeat, while index < thisSize,
+-            while index < this_size {
+-                // i. Let e be O.[[SetData]][index].
+-                let e = this.borrow().data().get_index(index).cloned();
+-                // ii. Set index to index + 1.
+-                index += 1;
+-
+-                // iii. If e is not empty, then
+-                let Some(e) = e else {
+-                    continue;
+-                };
+-
+-                //      1. Let inOther be ToBoolean(? Call(otherRec.[[Has]], otherRec.[[SetObject]], « e »)).
+-                let in_other = other_rec
+-                    .has
+-                    .call(other, std::slice::from_ref(&e), context)?;
+-                //      2. If inOther is true, then
+-                //         a. NOTE: It is possible for earlier calls to otherRec.[[Has]] to remove and re-add an element of O.[[SetData]], which can cause the same element to be visited twice during this iteration.
+-                if in_other.to_boolean() {
+-                    //     b. If SetDataHas(resultSetData, e) is false, then
+-                    //        i. Append e to resultSetData.
+-                    result_set.add(e);
+-                    //  3. NOTE: The number of elements in O.[[SetData]] may have increased during execution of otherRec.[[Has]].
+-                    //  4. Set thisSize to the number of elements in O.[[SetData]].
+-                    this_size = this.borrow().data().full_len();
+-                }
+-            }
+-
+-        // 6. Else,
+-        } else {
+-            // a. Let keysIter be ? GetIteratorFromMethod(otherRec.[[SetObject]], otherRec.[[Keys]]).
+-            let mut keys_iter = other.get_iterator_from_method(&other_rec.keys, context)?;
+-            // b. Let next be not-started.
+-            // c. Repeat, while next is not done,
+-            while let Some(next) = keys_iter.step_value(context)? {
+-                // i. Set next to ? IteratorStepValue(keysIter).
+-                // ii. If next is not done, then
+-                //     1. Set next to CanonicalizeKeyedCollectionKey(next).
+-                let next = canonicalize_keyed_collection_key(next);
+-                //     2. Let inThis be SetDataHas(O.[[SetData]], next).
+-                //     3. If inThis is true, then
+-                if this.borrow().data().contains(&next) {
+-                    //        a. NOTE: Because other is an arbitrary object, it is possible for its "keys" iterator to produce the same value more than once.
+-                    //        b. If SetDataHas(resultSetData, next) is false, then
+-                    //           i. Append next to resultSetData.
+-                    result_set.add(next);
+-                }
+-            }
+-        }
+-
+-        // 7. Let result be OrdinaryObjectCreate(%Set.prototype%, « [[SetData]] »).
+-        // 8. Set result.[[SetData]] to resultSetData.
+-        // 9. Return result.
+-        Ok(JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            context.intrinsics().constructors().set().prototype(),
+-            result_set,
+-        )
+-        .into())
++        // 4-9. Choose the smaller side to iterate and return the result.
++        intersection_result(&this, other, &other_rec, context)
+     }
+
+     /// ` Set.prototype.difference ( other ) `
+@@ -1021,89 +1397,38 @@ impl Set {
+     ) -> JsResult<JsValue> {
+         // 1. Let O be the this value.
+         // 2. Perform ? RequireInternalSlot(O, [[SetData]]).
+-        let this = this
++        let this = match this
+             .as_object()
+             .and_then(|o| o.downcast::<OrderedSet>().ok())
+-            .ok_or_else(|| {
+-                js_error!(
+-                    TypeError: "method `Set.prototype.difference` called on incompatible receiver"
+-                )
+-            })?;
++        {
++            Some(this) => this,
++            None => {
++                return Err(set_type_error(
++                    "method `Set.prototype.difference` called on incompatible receiver",
++                ));
++            }
++        };
+
+         // 3. Let otherRec be ? GetSetRecord(other).
+         let other = args.get_or_undefined(0);
+         let other_rec = get_set_record(other, context)?;
+
+-        // 4. Let resultSetData be a copy of O.[[SetData]].
+-        let mut result_set = this.borrow().data().clone();
+-
+-        // 5. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
+-        if result_set.len() <= other_rec.size {
+-            // a. Let thisSize be the number of elements in O.[[SetData]].
+-            let this_size = this.borrow().data().full_len();
+-            // b. Let index be 0.
+-            let mut index = 0;
+-
+-            //  c. Repeat, while index < thisSize,
+-            while index < this_size {
+-                // i. Let e be resultSetData[index].
+-                let e = result_set.get_index(index).cloned();
+-
+-                // ii. If e is not empty, then
+-                if let Some(e) = e {
+-                    // 1. Let inOther be ToBoolean(? Call(otherRec.[[Has]], otherRec.[[SetObject]], « e »)).
+-                    let in_other = other_rec
+-                        .has
+-                        .call(other, std::slice::from_ref(&e), context)?
+-                        .to_boolean();
+-                    // 2. If inOther is true, then
+-                    if in_other {
+-                        // a. Set resultSetData[index] to empty.
+-                        result_set.delete(&e);
+-
+-                        // No need to increment the index, after deletion we're
+-                        // in the correct next position.
+-                        continue;
+-                    }
+-                }
+-
+-                // iii. Set index to index + 1.
+-                index += 1;
+-            }
+-        }
+-        // 6. Else,
+-        else {
+-            // a. Let keysIter be ? GetIteratorFromMethod(otherRec.[[SetObject]], otherRec.[[Keys]]).
+-            let mut keys_iter = other.get_iterator_from_method(&other_rec.keys, context)?;
+-            // b. Let next be not-started.
+-            // c. Repeat, while next is not done,
+-            //     i. Set next to ? IteratorStepValue(keysIter).
+-            while let Some(next) = keys_iter.step_value(context)? {
+-                // ii. If next is not done, then
+-                //     1. Set next to CanonicalizeKeyedCollectionKey(next).
+-                let next = canonicalize_keyed_collection_key(next);
+-                //     2. Let valueIndex be SetDataIndex(resultSetData, next).
+-                //     3. If valueIndex is not not-found, then
+-                //        a. Set resultSetData[valueIndex] to empty.
+-                result_set.delete(&next);
+-            }
+-        }
+-
+-        // 7. Let result be OrdinaryObjectCreate(%Set.prototype%, « [[SetData]] »).
+-        // 8. Set result.[[SetData]] to resultSetData.
+-        // 9. Return result.
+-        Ok(JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            context.intrinsics().constructors().set().prototype(),
+-            result_set,
+-        )
+-        .into())
++        // 4-9. Copy O.[[SetData]], delete the other keys and return the result.
++        difference_result(&this, other, &other_rec, context)
+     }
+
+     fn size_getter(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+-        Ok(this
+-            .as_object()
+-            .and_then(|o| o.downcast_ref::<OrderedSet>().map(|o| o.len()))
+-            .ok_or_else(|| js_error!(TypeError: "method `get Set.prototype.size` called on incompatible receiver"))?.into())
++        let len = match this
++            .with_object(|obj| obj.downcast_ref::<OrderedSet>().map(|set| set.len()))
++            .flatten()
++        {
++            Some(len) => len,
++            None => {
++                return Err(set_type_error(
++                    "method `get Set.prototype.size` called on incompatible receiver",
++                ));
++            }
++        };
++        Ok(len.into())
+     }
+ }
+diff --git a/src/builtins/set/ordered_set.rs b/src/builtins/set/ordered_set.rs
+index 6c60426..9bb690c 100644
+--- a/src/builtins/set/ordered_set.rs
++++ b/src/builtins/set/ordered_set.rs
+@@ -1,6 +1,10 @@
+ //! Implements a set type that preserves insertion order.
+
+-use crate::{JsData, JsValue, builtins::map::ordered_map::MapKey, object::JsObject};
++use crate::{
++    JsData, JsValue,
++    builtins::map::ordered_map::{CachedRandomState, MapKey, MapKeyRef},
++    object::JsObject,
++};
+ use boa_gc::{Finalize, Trace, custom_trace};
+ use indexmap::IndexSet;
+ use std::fmt::Debug;
+@@ -8,9 +12,10 @@ use std::fmt::Debug;
+ /// A type wrapping `indexmap::IndexSet`
+ #[derive(Default, Clone, Finalize, JsData)]
+ pub struct OrderedSet {
+-    inner: IndexSet<MapKey>,
++    inner: IndexSet<MapKey, CachedRandomState>,
+     lock: u32,
+     empty_count: usize,
++    generation: u64,
+ }
+
+ unsafe impl Trace for OrderedSet {
+@@ -40,9 +45,10 @@ impl OrderedSet {
+     #[must_use]
+     pub fn with_capacity(capacity: usize) -> Self {
+         Self {
+-            inner: IndexSet::with_capacity(capacity),
++            inner: IndexSet::with_capacity_and_hasher(capacity, CachedRandomState::default()),
+             lock: 0,
+             empty_count: 0,
++            generation: 0,
+         }
+     }
+
+@@ -90,19 +96,36 @@ impl OrderedSet {
+     /// Computes in **O(n)** time (average).
+     pub fn delete(&mut self, value: &JsValue) -> bool {
+         if self.lock == 0 {
+-            self.inner.shift_remove(value)
+-        } else if self.inner.contains(value) {
++            self.delete_unlocked(value)
++        } else {
++            self.delete_locked(value)
++        }
++    }
++
++    /// Kitesurf: unlocked removal path kept out of hot callers.
++    #[inline(never)]
++    fn delete_unlocked(&mut self, value: &JsValue) -> bool {
++        self.inner.shift_remove(&MapKeyRef(value))
++    }
++
++    /// Kitesurf: locked removal path kept out of hot callers.
++    #[inline(never)]
++    fn delete_locked(&mut self, value: &JsValue) -> bool {
++        if let Some(index) = self.inner.get_index_of(&MapKeyRef(value)) {
+             self.inner.insert(MapKey::Empty(self.empty_count));
+             self.empty_count += 1;
+-            self.inner.swap_remove(value)
++            self.inner.swap_remove_index(index).is_some()
+         } else {
+             false
+         }
+     }
+
+     /// Removes all elements in the set, while preserving its capacity.
+-    #[inline]
++    #[inline(never)]
+     pub fn clear(&mut self) {
++        if self.lock != 0 {
++            self.generation += 1;
++        }
+         self.inner.clear();
+         self.inner.shrink_to_fit();
+         self.empty_count = 0;
+@@ -115,7 +138,7 @@ impl OrderedSet {
+     /// Computes in **O(n)** time (average).
+     #[must_use]
+     pub fn contains(&self, value: &JsValue) -> bool {
+-        self.inner.contains(value)
++        self.inner.contains(&MapKeyRef(value))
+     }
+
+     /// Get a key-value pair by index
+@@ -141,6 +164,16 @@ impl OrderedSet {
+         })
+     }
+
++    #[inline]
++    pub(crate) fn next_entry(&self, cursor: &mut super::super::map::ordered_map::IterationCursor) -> Option<&JsValue> {
++        while let Some(index) = cursor.advance(self.generation, self.full_len()) {
++            if let Some(entry) = self.get_index(index) {
++                return Some(entry);
++            }
++        }
++        None
++    }
++
+     /// Increases the lock counter and returns a lock object that will decrement the counter when dropped.
+     ///
+     /// This allows objects to be removed from the set during iteration without affecting the indexes until the iteration has completed.
+diff --git a/src/builtins/set/set_iterator.rs b/src/builtins/set/set_iterator.rs
+index 0358359..cdf1642 100644
+--- a/src/builtins/set/set_iterator.rs
++++ b/src/builtins/set/set_iterator.rs
+@@ -7,7 +7,7 @@
+
+ use super::ordered_set::OrderedSet;
+ use crate::{
+-    Context, JsData, JsResult,
++    Context, JsData, JsError, JsResult,
+     builtins::{
+         Array, BuiltInBuilder, IntrinsicObject, JsValue, iterable::create_iter_result_object,
+     },
+@@ -21,6 +21,13 @@ use crate::{
+ };
+ use boa_gc::{Finalize, Trace};
+
++/// Kitesurf: cold SetIterator receiver error.
++#[cold]
++#[inline(never)]
++fn set_iterator_error(message: &'static str) -> JsError {
++    JsNativeError::typ().with_message(message).into()
++}
++
+ #[derive(Debug, Trace)]
+ struct SetIteratorLock(JsObject<OrderedSet>);
+
+@@ -46,7 +53,7 @@ impl Finalize for SetIteratorLock {
+ #[derive(Debug, Finalize, Trace, JsData)]
+ pub(crate) struct SetIterator {
+     iterated_set: Option<SetIteratorLock>,
+-    next_index: usize,
++    cursor: crate::builtins::map::ordered_map::IterationCursor,
+     #[unsafe_ignore_trace]
+     iteration_kind: PropertyNameKind,
+ }
+@@ -70,6 +77,15 @@ impl IntrinsicObject for SetIterator {
+ }
+
+ impl SetIterator {
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    pub(crate) fn direct_value(&mut self) -> Option<JsValue> {
++        let entries = self.iterated_set.as_ref()?.0.try_borrow().ok()?;
++        if matches!(self.iteration_kind, PropertyNameKind::KeyAndValue) {
++            return None;
++        }
++        entries.data().next_entry(&mut self.cursor).cloned()
++    }
++
+     /// Abstract operation `CreateSetIterator( set, kind )`
+     ///
+     /// Creates a new iterator over the given set.
+@@ -88,7 +104,7 @@ impl SetIterator {
+             context.intrinsics().objects().iterator_prototypes().set(),
+             Self {
+                 iterated_set: Some(SetIteratorLock::new(set)),
+-                next_index: 0,
++                cursor: Default::default(),
+                 iteration_kind: kind,
+             },
+         );
+@@ -104,45 +120,55 @@ impl SetIterator {
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-%setiteratorprototype%.next
+     pub(crate) fn next(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-        let object = this.as_object();
+-        let mut set_iterator = object
+-            .as_ref()
+-            .and_then(JsObject::downcast_mut::<Self>)
+-            .ok_or_else(|| JsNativeError::typ().with_message("`this` is not an SetIterator"))?;
++        let value = this
++            .with_object(|object| Self::next_value(object, context))
++            .ok_or_else(|| set_iterator_error("`this` is not an SetIterator"))??;
++
++        Ok(match value {
++            Some(value) => create_iter_result_object(value, false, context),
++            None => create_iter_result_object(JsValue::undefined(), true, context),
++        })
++    }
++
++    /// Gets the next element of the iteration, or `None` once the set is exhausted.
++    ///
++    /// `next` wraps this in the result object; `IteratorRecord::step` reads the element directly.
++    pub(crate) fn next_value(
++        iterator: &JsObject,
++        context: &mut Context,
++    ) -> JsResult<Option<JsValue>> {
++        let mut set_iterator = iterator
++            .downcast_mut::<Self>()
++            .ok_or_else(|| set_iterator_error("`this` is not an SetIterator"))?;
+
+         let item_kind = set_iterator.iteration_kind;
+
+         if let Some(obj) = set_iterator.iterated_set.take() {
+-            let e = {
+-                let mut entries = obj.0.borrow_mut();
+-                let entries = entries.data_mut();
+-                let len = entries.full_len();
+-                loop {
+-                    let element = entries.get_index(set_iterator.next_index);
+-                    set_iterator.next_index += 1;
+-                    if element.is_some() || set_iterator.next_index >= len {
+-                        break element.cloned();
+-                    }
+-                }
++            enum NextElement {
++                Single(JsValue),
++                Pair(JsValue, JsValue),
++            }
++
++            let element = {
++                let entries = obj.0.borrow();
++                let entries = entries.data();
++                entries.next_entry(&mut set_iterator.cursor).map(|element| match item_kind {
++                    PropertyNameKind::KeyAndValue => NextElement::Pair(element.clone(), element.clone()),
++                    _ => NextElement::Single(element.clone()),
++                })
+             };
+-            if let Some(element) = e {
+-                let item = match item_kind {
+-                    PropertyNameKind::KeyAndValue => {
+-                        let result =
+-                            Array::create_array_from_list([element.clone(), element], context);
+-                        Ok(create_iter_result_object(result.into(), false, context))
++            if let Some(element) = element {
++                let item = match element {
++                    NextElement::Single(element) => element,
++                    NextElement::Pair(first, second) => {
++                        Array::create_array_from_list([first, second], context).into()
+                     }
+-                    _ => Ok(create_iter_result_object(element, false, context)),
+                 };
+                 set_iterator.iterated_set = Some(obj);
+-                return item;
++                return Ok(Some(item));
+             }
+         }
+
+-        Ok(create_iter_result_object(
+-            JsValue::undefined(),
+-            true,
+-            context,
+-        ))
++        Ok(None)
+     }
+ }
+diff --git a/src/builtins/set/tests.rs b/src/builtins/set/tests.rs
+index f9e1eb2..c0699a8 100644
+--- a/src/builtins/set/tests.rs
++++ b/src/builtins/set/tests.rs
+@@ -1,4 +1,5 @@
+ use crate::{JsNativeErrorKind, TestAction, run_test_actions};
++use boa_macros::js_str;
+ use indoc::indoc;
+
+ #[test]
+@@ -495,3 +496,128 @@ fn intersection_other_not_set_like() {
+         ),
+     ]);
+ }
++
++#[test]
++fn for_of_sees_set_mutation() {
++    run_test_actions([
++        // A deleted element is skipped and an added one is visited at the end.
++        TestAction::run(
++            "const mutated = new Set([1, 2, 3]);
++             const seen = [];
++             for (const v of mutated) {
++                 seen.push(v);
++                 if (v === 1) {
++                     mutated.delete(2);
++                     mutated.add(4);
++                 }
++             }",
++        ),
++        TestAction::assert_eq("seen.join(',')", js_str!("1,3,4")),
++        TestAction::assert_eq("mutated.size", 3),
++        // Re-adding an element that is still in the set keeps its original position.
++        TestAction::run(
++            "const reAdded = new Set([1, 2, 3]);
++             const seenReAdded = [];
++             for (const v of reAdded) {
++                 seenReAdded.push(v);
++                 if (v === 1) reAdded.add(3);
++             }",
++        ),
++        TestAction::assert_eq("seenReAdded.join(',')", js_str!("1,2,3")),
++    ]);
++}
++
++#[test]
++fn for_of_defers_to_replaced_set_iterator() {
++    run_test_actions([
++        TestAction::run(
++            "const originalIterator = Set.prototype[Symbol.iterator];
++             Set.prototype[Symbol.iterator] = function* () { yield 'custom'; };",
++        ),
++        TestAction::assert_eq(
++            "(() => { const out = []; for (const v of new Set([1])) out.push(v); return out.join(','); })()",
++            js_str!("custom"),
++        ),
++        TestAction::run("Set.prototype[Symbol.iterator] = originalIterator;"),
++    ]);
++}
++
++#[test]
++fn negative_zero_and_positive_zero_are_the_same_value() {
++    run_test_actions([
++        TestAction::run("const set = new Set(); set.add(-0); set.add(0);"),
++        TestAction::assert_eq("set.size", 1),
++        TestAction::assert("set.has(-0) && set.has(0)"),
++        // The stored value is canonicalized to +0.
++        TestAction::assert("Object.is(Array.from(set)[0], 0)"),
++        TestAction::assert("!Object.is(Array.from(set)[0], -0)"),
++        TestAction::assert("set.delete(0) && !set.has(-0) && set.size === 0"),
++    ]);
++}
++
++#[test]
++fn nan_is_a_same_value_zero_value() {
++    run_test_actions([
++        TestAction::run("const set = new Set(); set.add(NaN);"),
++        TestAction::assert("set.has(NaN)"),
++        TestAction::run("set.add(NaN);"),
++        TestAction::assert_eq("set.size", 1),
++        TestAction::assert("set.delete(NaN) && !set.has(NaN) && set.size === 0"),
++    ]);
++}
++
++#[test]
++fn incompatible_receiver_errors() {
++    run_test_actions([
++        TestAction::assert_native_error(
++            "Set.prototype.add.call({}, 1)",
++            JsNativeErrorKind::Type,
++            "method `Set.prototype.add` called on incompatible receiver",
++        ),
++        TestAction::assert_native_error(
++            "Set.prototype.has.call(null, 1)",
++            JsNativeErrorKind::Type,
++            "method `Set.prototype.has` called on incompatible receiver",
++        ),
++        TestAction::assert_native_error(
++            "Set.prototype.delete.call({}, 1)",
++            JsNativeErrorKind::Type,
++            "method `Set.prototype.delete` called on incompatible receiver",
++        ),
++        TestAction::assert_native_error(
++            "Object.getOwnPropertyDescriptor(Set.prototype, 'size').get.call({})",
++            JsNativeErrorKind::Type,
++            "method `get Set.prototype.size` called on incompatible receiver",
++        ),
++    ]);
++}
++
++#[test]
++fn value_types_round_trip_and_re_add_preserves_order() {
++    run_test_actions([
++        TestAction::run(
++            "const objValue = { a: 1 };
++             const symValue = Symbol('v');
++             const set = new Set();
++             set.add('s');
++             set.add(objValue);
++             set.add(symValue);
++             set.add(7);
++             set.add(1.5);
++             set.add('1');",
++        ),
++        TestAction::assert_eq("set.size", 6),
++        TestAction::assert(
++            "set.has('s') && set.has(objValue) && set.has(symValue) && set.has(7) && set.has(1.5) && set.has('1')",
++        ),
++        // Values of different types do not collide, and distinct objects are distinct values.
++        TestAction::assert("!set.has('7') && !set.has('1.5') && !set.has(1) && !set.has({ a: 1 })"),
++        // Re-adding an existing value keeps its insertion position.
++        TestAction::run("set.add(7);"),
++        TestAction::assert_eq("set.size", 6),
++        TestAction::assert(
++            "Array.from(set).map(v => typeof v === 'symbol' ? 'sym' : (typeof v === 'object' ? 'obj' : String(v))).join(',') === 's,obj,sym,7,1.5,1'",
++        ),
++        TestAction::assert("set.delete(7) && set.size === 5 && !set.has(7)"),
++    ]);
++}

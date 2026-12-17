@@ -1,0 +1,2639 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 20:05:11 +0000
+Subject: [PATCH] vm: specialize property reads and writes without losing side
+ effects
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Bypass generic dispatch only for guarded slots. Keep array length writes on ArraySetLength so they validate the new length and delete indexed elements, and materialize lazy globals before computed reads.
+
+Co-authored-by: Luís Duarte <lduarte@cloudflare.com>
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/vm/opcode/binary_ops/mod.rs | 118 ++++-
+ src/vm/opcode/delete/mod.rs     |  50 +-
+ src/vm/opcode/get/property.rs   | 599 ++++++++++++++++++++----
+ src/vm/opcode/set/property.rs   | 751 ++++++++++++++++++++++--------
+ src/vm/tests.rs                 | 786 ++++++++++++++++++++++++++++++++
+ 5 files changed, 2000 insertions(+), 304 deletions(-)
+
+diff --git a/src/vm/opcode/binary_ops/mod.rs b/src/vm/opcode/binary_ops/mod.rs
+index f9cad34..bbd8ab6 100644
+--- a/src/vm/opcode/binary_ops/mod.rs
++++ b/src/vm/opcode/binary_ops/mod.rs
+@@ -1,5 +1,8 @@
+ use super::{IndexOperand, RegisterOperand};
+-use crate::{Context, JsResult, error::JsNativeError, vm::opcode::Operation};
++use crate::{
++    Context, JsResult, JsValue, error::JsNativeError, object::JsObject, property::PropertyKey,
++    vm::opcode::Operation,
++};
+
+ pub(crate) mod logical;
+ pub(crate) mod macro_defined;
+@@ -66,26 +69,111 @@ impl Operation for StrictNotEq {
+ #[derive(Debug, Clone, Copy)]
+ pub(crate) struct In;
+
++/// Whether `key` is absent from `prototype`'s ordinary prototype chain.
++#[inline(never)]
++fn has_property_ordinary_prototype(prototype: &JsObject, key: &PropertyKey) -> Option<bool> {
++    if !prototype.is_ordinary() {
++        return None;
++    }
++    let borrowed = prototype.try_borrow().ok()?;
++    let properties = borrowed.properties();
++    if properties.contains_key(key) {
++        return Some(true);
++    }
++    properties.shape.with_prototype(|next| match next {
++        None => Some(false),
++        Some(next) => has_property_ordinary_prototype(next, key),
++    })
++}
++
++#[inline(never)]
++fn has_property_ordinary(object: &JsObject, key: &PropertyKey, is_index: bool) -> Option<bool> {
++    if !object.is_ordinary() && !(is_index && object.is_array()) {
++        return None;
++    }
++    let borrowed = object.try_borrow().ok()?;
++    let properties = borrowed.properties();
++    if properties.contains_key(key) {
++        return Some(true);
++    }
++    properties.shape.with_prototype(|next| match next {
++        None => Some(false),
++        Some(next) => has_property_ordinary_prototype(next, key),
++    })
++}
++
++#[inline(never)]
++fn in_ordinary_fast(rhs: &JsObject, lhs: &JsValue) -> Option<bool> {
++    let rhs_ordinary = rhs.is_ordinary();
++    if rhs_ordinary
++        && let Some(result) = lhs
++            .with_string(|string| {
++                let text = string.as_str();
++                if !matches!(
++                    text.get(0),
++                    Some(first) if !(u16::from(b'0')..=u16::from(b'9')).contains(&first)
++                ) {
++                    return None;
++                }
++                let key = PropertyKey::String(string.clone());
++                has_property_ordinary(rhs, &key, false)
++            })
++            .flatten()
++    {
++        return Some(result);
++    }
++    if let Some(index) = lhs.as_integer32()
++        && index >= 0
++    {
++        if !rhs_ordinary && !rhs.is_array() {
++            return None;
++        }
++        let key = PropertyKey::from(index);
++        return has_property_ordinary(rhs, &key, true);
++    }
++    None
++}
++
++#[cold]
++#[inline(never)]
++fn in_slow(
++    dst: RegisterOperand,
++    lhs: RegisterOperand,
++    rhs: RegisterOperand,
++    context: &mut Context,
++) -> JsResult<()> {
++    let rhs = context.vm.get_register(rhs.into()).clone();
++    let Some(rhs) = rhs.as_object() else {
++        return Err(JsNativeError::typ()
++            .with_message(format!(
++                "right-hand side of 'in' should be an object, got `{}`",
++                rhs.type_of()
++            ))
++            .into());
++    };
++    let lhs = context.vm.get_register(lhs.into()).clone();
++    let key = lhs.to_property_key(context)?;
++    let value = rhs.has_property(key, context)?;
++    context.vm.set_register(dst.into(), value.into());
++    Ok(())
++}
++
+ impl In {
+     #[inline(always)]
+     pub(super) fn operation(
+         (dst, lhs, rhs): (RegisterOperand, RegisterOperand, RegisterOperand),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        let rhs = context.vm.get_register(rhs.into()).clone();
+-        let Some(rhs) = rhs.as_object() else {
+-            return Err(JsNativeError::typ()
+-                .with_message(format!(
+-                    "right-hand side of 'in' should be an object, got `{}`",
+-                    rhs.type_of()
+-                ))
+-                .into());
+-        };
+-        let lhs = context.vm.get_register(lhs.into()).clone();
+-        let key = lhs.to_property_key(context)?;
+-        let value = rhs.has_property(key, context)?;
+-        context.vm.set_register(dst.into(), value.into());
+-        Ok(())
++        let lhs_ref = context.vm.get_register(lhs.into());
++        let rhs_ref = context.vm.get_register(rhs.into());
++        let fast = rhs_ref
++            .with_object(|rhs| in_ordinary_fast(rhs, lhs_ref))
++            .flatten();
++        if let Some(value) = fast {
++            context.vm.set_register(dst.into(), value.into());
++            return Ok(());
++        }
++        in_slow(dst, lhs, rhs, context)
+     }
+ }
+
+diff --git a/src/vm/opcode/delete/mod.rs b/src/vm/opcode/delete/mod.rs
+index b0638d8..933e177 100644
+--- a/src/vm/opcode/delete/mod.rs
++++ b/src/vm/opcode/delete/mod.rs
+@@ -1,10 +1,38 @@
+ use crate::{
+     Context, JsError, JsResult, error::JsNativeError,
+-    object::internal_methods::InternalMethodPropertyContext, vm::opcode::Operation,
++    object::{
++        JsObject,
++        internal_methods::{
++            InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS,
++            has_ordinary_get_own_property,
++        },
++    },
++    property::PropertyKey,
++    vm::opcode::Operation,
+ };
+
+ use super::{IndexOperand, RegisterOperand};
+
++/// Kitesurf: ordinary `[[Delete]]` without building a descriptor; `None` when the generic
++/// internal method must run.
++#[inline(never)]
++fn fast_delete_property(object: &JsObject, key: &PropertyKey) -> Option<bool> {
++    if !has_ordinary_get_own_property(object)
++        || !std::ptr::fn_addr_eq(
++            object.vtable().__delete__,
++            ORDINARY_INTERNAL_METHODS.__delete__,
++        )
++    {
++        return None;
++    }
++    Some(
++        object
++            .borrow_mut()
++            .properties_mut()
++            .delete_own_property(key),
++    )
++}
++
+ /// `DeletePropertyByName` implements the Opcode Operation for `Opcode::DeletePropertyByName`
+ ///
+ /// Operation:
+@@ -21,10 +49,13 @@ impl DeletePropertyByName {
+         let object = context.vm.take_register(object_register.into());
+         let object = object.to_object(context)?;
+         let code_block = context.vm.frame().code_block();
+-        let key = code_block.constant_string(index.into()).into();
++        let key: PropertyKey = code_block.constant_string(index.into()).into();
+         let strict = code_block.strict();
+
+-        let result = object.__delete__(&key, &mut InternalMethodPropertyContext::new(context))?;
++        let result = match fast_delete_property(&object, &key) {
++            Some(result) => result,
++            None => object.__delete__(&key, &mut InternalMethodPropertyContext::new(context))?,
++        };
+         if !result && strict {
+             return Err(JsNativeError::typ()
+                 .with_message("Cannot delete property")
+@@ -56,15 +87,18 @@ impl DeletePropertyByValue {
+         (object_register, key): (RegisterOperand, RegisterOperand),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        let object = context.vm.get_register(object_register.into()).clone();
+         let key = context.vm.get_register(key.into()).clone();
++        let object = context.vm.take_register(object_register.into());
+         let object = object.to_object(context)?;
+         let property_key = key.to_property_key(context)?;
+
+-        let result = object.__delete__(
+-            &property_key,
+-            &mut InternalMethodPropertyContext::new(context),
+-        )?;
++        let result = match fast_delete_property(&object, &property_key) {
++            Some(result) => result,
++            None => object.__delete__(
++                &property_key,
++                &mut InternalMethodPropertyContext::new(context),
++            )?,
++        };
+         if !result && context.vm.frame().code_block().strict() {
+             return Err(JsNativeError::typ()
+                 .with_message("Cannot delete property")
+diff --git a/src/vm/opcode/get/property.rs b/src/vm/opcode/get/property.rs
+index bb3ae5f..c49194e 100644
+--- a/src/vm/opcode/get/property.rs
++++ b/src/vm/opcode/get/property.rs
+@@ -2,7 +2,11 @@ use boa_string::StaticJsStrings;
+
+ use crate::{
+     Context, JsResult, JsValue, js_string,
+-    object::{internal_methods::InternalMethodPropertyContext, shape::slot::SlotAttributes},
++    builtins::typed_array::TypedArray,
++    object::{
++        JsObject, internal_methods::InternalMethodPropertyContext,
++        shape::slot::{Slot, SlotAttributes},
++    },
+     property::PropertyKey,
+     vm::opcode::{
+         Access, IndexOperand, Operation, RegisterOperand, describe_key, null_base_error,
+@@ -15,16 +19,19 @@ fn get_by_name<const LENGTH: bool>(
+     context: &mut Context,
+ ) -> JsResult<()> {
+     if LENGTH {
+-        if let Some(object) = object.as_object()
+-            && object.is_array()
++        if let Some(value) = object
++            .with_object(|obj| {
++                if !obj.is_array() {
++                    return None;
++                }
++                Some(obj.borrow().properties().storage[0].clone())
++            })
++            .flatten()
+         {
+-            let value = object.borrow().properties().storage[0].clone();
+             context.vm.set_register(dst.into(), value);
+             return Ok(());
+-        } else if let Some(string) = object.as_string() {
+-            // NOTE: Since we’re using the prototype returned directly by `base_class()`,
+-            //       we need to handle string primitives separately due to the
+-            //       string exotic internal methods.
++        }
++        if let Some(string) = object.as_string() {
+             context
+                 .vm
+                 .set_register(dst.into(), (string.len() as u32).into());
+@@ -32,148 +39,562 @@ fn get_by_name<const LENGTH: bool>(
+         }
+     }
+
+-    // OPTIMIZATION:
+-    //    Instead of calling `to_object()`, which creates a temporary wrapper object for primitive
+-    //    values (e.g., numbers, strings, booleans) just to query their prototype chain.
+-    //
+-    //    To prevent the creation of a temporary JsObject, we directly retrieve the prototype that
+-    //    `to_object()` would produce, such as `Number.prototype`, `String.prototype`, etc.
+-    let object = object
+-        .base_class(context)
+-        .map_err(|_| null_base_error_by_name(object, Access::Read, usize::from(index), context))?;
++    if let Some(result) =
++        object.with_object(|obj| get_by_name_object(dst, obj, receiver, index, context))
++    {
++        return result;
++    }
++    get_by_name_primitive(dst, object, receiver, index, context)
++}
+
++#[inline(always)]
++fn get_by_name_object(
++    dst: RegisterOperand,
++    object: &JsObject,
++    receiver: &JsValue,
++    index: IndexOperand,
++    context: &mut Context,
++) -> JsResult<()> {
+     let ic = &context.vm.frame().code_block().ic()[usize::from(index)];
+     let object_borrowed = object.borrow();
+-    if let Some((shape, slot)) = ic.get(object_borrowed.shape()) {
++    if let Some(slot) = ic.get_slot(object_borrowed.shape()) {
+         let mut result = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+-            let prototype = shape.prototype().expect("prototype should have value");
+-            let prototype = prototype.borrow();
+-            prototype.properties().storage[slot.index as usize].clone()
++            object_borrowed.shape().with_prototype(|prototype| {
++                let prototype = prototype.expect("prototype should have value");
++                let prototype = prototype.borrow();
++                prototype.properties().storage[slot.index as usize].clone()
++            })
+         } else {
+             object_borrowed.properties().storage[slot.index as usize].clone()
+         };
+
+         drop(object_borrowed);
+         if slot.attributes.has_get() && result.is_object() {
+-            result =
+-                result
+-                    .as_object()
+-                    .expect("should contain getter")
+-                    .call(receiver, &[], context)?;
++            result = call_get_by_name_getter(result, receiver, context)?;
+         }
+         context.vm.set_register(dst.into(), result);
+         return Ok(());
+     }
++    let proto_hops = ic.proto_hops.get();
+
+     drop(object_borrowed);
++    if proto_hops >= 2
++        && let Some(result) = get_by_name_proto_slot(object, index, context)
++    {
++        context.vm.set_register(dst.into(), result);
++        return Ok(());
++    }
+
+-    let key: PropertyKey = ic.name.clone().into();
++    get_by_name_miss(dst, object, receiver, index, context)
++}
++
++/// Answers a cached 2-3 hop prototype data property for `object`; out of line so the miss
++/// wrapper keeps no borrow guard or hop walk in its frame.
++#[inline(never)]
++fn get_by_name_proto_slot(
++    object: &JsObject,
++    index: IndexOperand,
++    context: &Context,
++) -> Option<JsValue> {
++    let ic = &context.vm.frame().code_block().ic()[usize::from(index)];
++    let borrowed = object.try_borrow().ok()?;
++    ic.get_proto_slot(object, borrowed.shape())
++}
++
++#[cold]
++#[inline(never)]
++fn get_by_name_primitive(
++    dst: RegisterOperand,
++    object: &JsValue,
++    receiver: &JsValue,
++    index: IndexOperand,
++    context: &mut Context,
++) -> JsResult<()> {
++    let object = get_by_name_base_class_slow(object, index, context)?;
++    get_by_name_object(dst, &object, receiver, index, context)
++}
+
++#[cold]
++#[inline(never)]
++fn get_by_name_base_class_slow(
++    object: &JsValue,
++    index: IndexOperand,
++    context: &mut Context,
++) -> JsResult<JsObject> {
++    object
++        .base_class(context)
++        .map_err(|_| null_base_error_by_name(object, Access::Read, usize::from(index), context))
++}
++
++#[inline(never)]
++fn call_get_by_name_getter(
++    getter: JsValue,
++    receiver: &JsValue,
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    getter
++        .as_object()
++        .expect("should contain getter")
++        .call(receiver, &[], context)
++}
++
++#[inline(never)]
++fn get_by_name_miss_lookup(
++    object: &JsObject,
++    key: &PropertyKey,
++    receiver: &JsValue,
++    context: &mut Context,
++) -> JsResult<(JsValue, Slot)> {
+     let context = &mut InternalMethodPropertyContext::new(context);
+-    let result = object.__get__(&key, receiver.clone(), context)?;
++    let result = object.__get__(key, receiver.clone(), context)?;
++    let slot = *context.slot();
++    Ok((result, slot))
++}
++
++#[inline(never)]
++fn get_by_name_miss_cache_slot(
++    object: &JsObject,
++    slot: Slot,
++    index: IndexOperand,
++    context: &mut Context,
++) {
++    let ic = &context.vm.frame().code_block.ic()[usize::from(index)];
++    let object_borrowed = object.borrow();
++    let shape = object_borrowed.shape();
++    ic.set(shape, slot);
++}
++
++#[inline(never)]
++fn get_by_name_miss_cache_proto_chain(
++    object: &JsObject,
++    key: &PropertyKey,
++    index: IndexOperand,
++    context: &mut Context,
++) {
++    let ic = &context.vm.frame().code_block.ic()[usize::from(index)];
++    ic.try_cache_proto_chain(object, key);
++}
++
++#[inline(never)]
++fn get_by_name_miss(
++    dst: RegisterOperand,
++    object: &JsObject,
++    receiver: &JsValue,
++    index: IndexOperand,
++    context: &mut Context,
++) -> JsResult<()> {
++    let ic = &context.vm.frame().code_block().ic()[usize::from(index)];
++    let key: PropertyKey = ic.name.clone().into();
++
++    let (result, slot) = get_by_name_miss_lookup(object, &key, receiver, context)?;
+
+     // Cache the property.
+-    let slot = *context.slot();
+     if slot.is_cacheable() {
+-        let ic = &context.vm.frame().code_block.ic()[usize::from(index)];
+-        let object_borrowed = object.borrow();
+-        let shape = object_borrowed.shape();
+-        ic.set(shape, slot);
++        get_by_name_miss_cache_slot(object, slot, index, context);
++    } else if slot.attributes.contains(SlotAttributes::FOUND) {
++        // A 2-3 hop prototype data property is not `is_cacheable`; record it in the multi-hop
++        // slot so `run_loop` can answer it without the ordinary lookup. A missing property
++        // (`FOUND` unset) has nothing to record, so it skips the walk.
++        get_by_name_miss_cache_proto_chain(object, &key, index, context);
+     }
+
+     context.vm.set_register(dst.into(), result);
+     Ok(())
+ }
+
+-fn get_by_value<const PUSH_KEY: bool>(
++#[cold]
++#[inline(never)]
++fn get_by_value_base_class_slow(
++    base: &JsValue,
++    key: &JsValue,
++    context: &mut Context,
++) -> JsResult<JsObject> {
++    base.base_class(context)
++        .map_err(|_| null_base_error(base, Access::Read, &describe_key(key)))
++}
++
++#[inline(never)]
++fn get_by_value_slow(
++    dst: RegisterOperand,
++    key: RegisterOperand,
++    key_value: PropertyKey,
++    receiver: RegisterOperand,
++    object: &JsObject,
++    push_key: bool,
++    context: &mut Context,
++) -> JsResult<()> {
++    let receiver = context.vm.get_register(receiver.into());
++    let result = object.__get__(
++        &key_value,
++        receiver.clone(),
++        &mut InternalMethodPropertyContext::new(context),
++    )?;
++
++    if push_key {
++        context.vm.set_register(key.into(), key_value.into());
++    }
++    context.vm.set_register(dst.into(), result);
++    Ok(())
++}
++
++#[inline(never)]
++fn get_by_value_property_key(
++    key_value: JsValue,
++    context: &mut Context,
++) -> JsResult<PropertyKey> {
++    key_value.to_property_key(context)
++}
++
++#[inline(never)]
++fn get_by_value_array_index(
++    dst: RegisterOperand,
++    key: RegisterOperand,
++    key_value: &PropertyKey,
++    index: u32,
++    object: &JsObject,
++    push_key: bool,
++    context: &mut Context,
++) -> bool {
++    let element = {
++        let object_borrowed = object.borrow();
++        object_borrowed.properties().get_indexed_data(index)
++    };
++    let Some(element) = element else {
++        return false;
++    };
++
++    if push_key {
++        context.vm.set_register(key.into(), key_value.clone().into());
++    }
++    context.vm.set_register(dst.into(), element);
++    true
++}
++
++/// Converts a Number key to a non-negative `usize` index without allocating a property key.
++#[inline]
++#[allow(clippy::float_cmp)]
++fn non_negative_index(value: &JsValue) -> Option<usize> {
++    if let Some(integer) = value.as_integer32() {
++        return (integer >= 0).then_some(integer as usize);
++    }
++    let number = value.as_number()?;
++    if number >= 0.0
++        && number.fract() == 0.0
++        && !(number == 0.0 && number.is_sign_negative())
++        && number <= usize::MAX as f64
++    {
++        Some(number as usize)
++    } else {
++        None
++    }
++}
++
++/// A non-index string key for a shape lookup, without converting index-like strings.
++#[inline]
++fn ordinary_string_property_key(key: &JsValue) -> Option<PropertyKey> {
++    key.with_string(|string| {
++        let text = string.as_str();
++        if !matches!(
++            text.get(0),
++            Some(first) if !(u16::from(b'0')..=u16::from(b'9')).contains(&first)
++        ) {
++            return None;
++        }
++        Some(PropertyKey::String(string.clone()))
++    })
++    .flatten()
++}
++
++/// Parses a canonical decimal array index string without constructing a property key in the hot frame.
++#[inline(never)]
++fn array_index_string_key(key: &JsValue) -> Option<u32> {
++    key.with_string(|string| {
++        let text = string.as_str();
++        let len = text.len();
++        if len == 0 || len > 10 {
++            return None;
++        }
++        let first = text.get(0)?;
++        if !(u16::from(b'0')..=u16::from(b'9')).contains(&first)
++            || (first == u16::from(b'0') && len != 1)
++        {
++            return None;
++        }
++        let mut value = 0u64;
++        for unit in text.iter() {
++            if !(u16::from(b'0')..=u16::from(b'9')).contains(&unit) {
++                return None;
++            }
++            value = value * 10 + u64::from(unit - u16::from(b'0'));
++        }
++        let index = u32::try_from(value).ok()?;
++        (index != u32::MAX).then_some(index)
++    })
++    .flatten()
++}
++
++/// The array index a numeric or canonical index-string key names, without a property key.
++#[inline]
++fn array_index_key(key: &JsValue) -> Option<u32> {
++    if let Some(index) = non_negative_index(key) {
++        let index = u32::try_from(index).ok()?;
++        return (index != u32::MAX).then_some(index);
++    }
++    if key.is_string() {
++        return array_index_string_key(key);
++    }
++    None
++}
++
++#[inline(never)]
++fn get_by_value_typed_array_fast(object: &JsObject, key_value: &JsValue) -> Option<JsValue> {
++    let index = non_negative_index(key_value)?;
++    let typed_array = object.downcast_ref::<TypedArray>()?;
++    typed_array.fast_get_index(index)
++}
++
++#[inline(never)]
++fn get_array_element_fast(object: &JsObject, index: u32) -> Option<JsValue> {
++    let borrowed = object.try_borrow().ok()?;
++    borrowed.properties().get_indexed_data(index)
++}
++
++enum OrdinaryStringLookup {
++    Value(JsValue),
++    Missing,
++    Fallback,
++}
++
++#[inline(never)]
++fn lookup_ordinary_string_chain(object: &JsObject, key: &PropertyKey) -> OrdinaryStringLookup {
++    if !object.is_ordinary() {
++        return OrdinaryStringLookup::Fallback;
++    }
++    let Ok(borrowed) = object.try_borrow() else {
++        return OrdinaryStringLookup::Fallback;
++    };
++    let properties = borrowed.properties();
++    if let Some(slot) = properties.shape.lookup(key) {
++        if slot.attributes.is_accessor_descriptor() {
++            return OrdinaryStringLookup::Fallback;
++        }
++        return properties.storage.get(slot.index as usize).map_or(
++            OrdinaryStringLookup::Fallback,
++            |value| OrdinaryStringLookup::Value(value.clone()),
++        );
++    }
++    properties.shape.with_prototype(|prototype| match prototype {
++        None => OrdinaryStringLookup::Missing,
++        Some(prototype) => lookup_ordinary_string_chain(prototype, key),
++    })
++}
++
++#[inline(never)]
++fn get_by_value_ordinary_string(object: &JsObject, key_value: &JsValue) -> Option<JsValue> {
++    let key = ordinary_string_property_key(key_value)?;
++    match lookup_ordinary_string_chain(object, &key) {
++        OrdinaryStringLookup::Value(value) => Some(value),
++        OrdinaryStringLookup::Missing => Some(JsValue::undefined()),
++        OrdinaryStringLookup::Fallback => None,
++    }
++}
++
++#[inline(never)]
++fn get_by_value_string_index(
++    dst: RegisterOperand,
++    key: RegisterOperand,
++    key_value: &PropertyKey,
++    index: u32,
++    base: &JsValue,
++    push_key: bool,
++    context: &mut Context,
++) -> bool {
++    let Some(string) = base.as_string() else {
++        return false;
++    };
++    let value = string
++        .code_unit_at(index as usize)
++        .map_or_else(JsValue::undefined, |char| {
++            js_string!([char].as_slice()).into()
++        });
++
++    if push_key {
++        context.vm.set_register(key.into(), key_value.clone().into());
++    }
++    context.vm.set_register(dst.into(), value);
++    true
++}
++
++#[inline(never)]
++fn get_by_value_string_length(
++    dst: RegisterOperand,
++    key: RegisterOperand,
++    key_value: &PropertyKey,
++    base: &JsValue,
++    push_key: bool,
++    context: &mut Context,
++) -> bool {
++    let Some(string) = base.as_string() else {
++        return false;
++    };
++    let value = string.len().into();
++
++    if push_key {
++        context.vm.set_register(key.into(), key_value.clone().into());
++    }
++    context.vm.set_register(dst.into(), value);
++    true
++}
++
++#[cold]
++#[inline(never)]
++fn get_by_value_fallback(
++    dst: RegisterOperand,
++    key: RegisterOperand,
++    receiver: RegisterOperand,
++    object: RegisterOperand,
++    push_key: bool,
++    context: &mut Context,
++) -> JsResult<()> {
++    let key_value = context.vm.get_register(key.into()).clone();
++    let base = context.vm.get_register(object.into()).clone();
++    if base.is_object() {
++        let object = base.into_object().expect("checked object");
++        let key_value = get_by_value_property_key(key_value, context)?;
++        get_by_value_slow(dst, key, key_value, receiver, &object, push_key, context)
++    } else {
++        get_by_value_primitive(dst, key, key_value, receiver, base, push_key, context)
++    }
++}
++
++#[inline(never)]
++fn get_by_value(
+     (dst, key, receiver, object): (
+         RegisterOperand,
+         RegisterOperand,
+         RegisterOperand,
+         RegisterOperand,
+     ),
++    push_key: bool,
+     context: &mut Context,
+ ) -> JsResult<()> {
+-    let key_value = context.vm.get_register(key.into()).clone();
+-    let base = context.vm.get_register(object.into()).clone();
+-    let object = base
+-        .base_class(context)
+-        .map_err(|_| null_base_error(&base, Access::Read, &describe_key(&key_value)))?;
+-    let key_value = key_value.to_property_key(context)?;
+-
+-    // Fast Path
+-    //
+-    // NOTE: Since we’re using the prototype returned directly by `base_class()`,
+-    //       we need to handle string primitives separately due to the
+-    //       string exotic internal methods.
++    if !push_key {
++        let same_receiver = usize::from(receiver) == usize::from(object);
++        let fast = {
++            let base = context.vm.get_register(object.into());
++            let key_value = context.vm.get_register(key.into());
++            base.with_object(|object| {
++                if object.is_array() {
++                    if let Some(index) = array_index_key(key_value)
++                        && let Some(element) = get_array_element_fast(object, index)
++                    {
++                        return Some(element);
++                    }
++                } else if key_value.is_number()
++                    && let Some(element) = get_by_value_typed_array_fast(object, key_value)
++                {
++                    return Some(element);
++                }
++                if same_receiver && key_value.is_string() && object.is_ordinary() {
++                    return get_by_value_ordinary_string(object, key_value);
++                }
++                None
++            })
++            .flatten()
++        };
++        if let Some(value) = fast {
++            context.vm.set_register(dst.into(), value);
++            return Ok(());
++        }
++    }
++    get_by_value_fallback(dst, key, receiver, object, push_key, context)
++}
++
++/// The primitive-base half of [`get_by_value`], which boxes the base through its prototype
++/// and also answers string character and `length` properties.
++#[cold]
++#[inline(never)]
++fn get_by_value_primitive(
++    dst: RegisterOperand,
++    key: RegisterOperand,
++    key_value: JsValue,
++    receiver: RegisterOperand,
++    base: JsValue,
++    push_key: bool,
++    context: &mut Context,
++) -> JsResult<()> {
++    let object = get_by_value_base_class_slow(&base, &key_value, context)?;
++    let key_value = get_by_value_property_key(key_value, context)?;
++
+     match &key_value {
+         PropertyKey::Index(index) => {
+             if object.is_array() {
+-                let object_borrowed = object.borrow();
+-                if let Some(element) = object_borrowed.properties().get_dense_property(index.get())
+-                {
+-                    if PUSH_KEY {
+-                        context.vm.set_register(key.into(), key_value.into());
+-                    }
+-
+-                    context.vm.set_register(dst.into(), element);
++                if get_by_value_array_index(
++                    dst,
++                    key,
++                    &key_value,
++                    index.get(),
++                    &object,
++                    push_key,
++                    context,
++                ) {
+                     return Ok(());
+                 }
+-            } else if let Some(string) = base.as_string() {
+-                let value = string
+-                    .code_unit_at(index.get() as usize)
+-                    .map_or_else(JsValue::undefined, |char| {
+-                        js_string!([char].as_slice()).into()
+-                    });
+-
+-                if PUSH_KEY {
+-                    context.vm.set_register(key.into(), key_value.into());
+-                }
+-                context.vm.set_register(dst.into(), value);
++            } else if get_by_value_string_index(
++                dst,
++                key,
++                &key_value,
++                index.get(),
++                &base,
++                push_key,
++                context,
++            ) {
+                 return Ok(());
+             }
+         }
+         PropertyKey::String(string) if *string == StaticJsStrings::LENGTH => {
+-            if let Some(string) = base.as_string() {
+-                let value = string.len().into();
+-
+-                if PUSH_KEY {
+-                    context.vm.set_register(key.into(), key_value.into());
+-                }
+-                context.vm.set_register(dst.into(), value);
++            if get_by_value_string_length(dst, key, &key_value, &base, push_key, context) {
+                 return Ok(());
+             }
+         }
+         _ => {}
+     }
+
+-    let receiver = context.vm.get_register(receiver.into());
+-
+-    // Slow path:
+-    let result = object.__get__(
+-        &key_value,
+-        receiver.clone(),
+-        &mut InternalMethodPropertyContext::new(context),
+-    )?;
+-
+-    if PUSH_KEY {
+-        context.vm.set_register(key.into(), key_value.into());
+-    }
+-    context.vm.set_register(dst.into(), result);
+-    Ok(())
++    get_by_value_slow(dst, key, key_value, receiver, &object, push_key, context)
+ }
+
+ #[derive(Debug, Clone, Copy)]
+ pub(crate) struct GetLengthProperty;
+
++#[inline(never)]
++fn array_length(object: &JsObject) -> JsValue {
++    object.borrow().properties().storage[0].clone()
++}
++
+ impl GetLengthProperty {
+     #[inline(always)]
+     pub(crate) fn operation(
+         (dst, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
+         context: &mut Context,
+     ) -> JsResult<()> {
++        let length = {
++            let object = context.vm.get_register(object.into());
++            if let Some(obj) = object.as_object()
++                && obj.is_array()
++            {
++                Some(array_length(&obj))
++            } else if let Some(string) = object.as_string() {
++                Some((string.len() as u32).into())
++            } else {
++                None
++            }
++        };
++        if let Some(length) = length {
++            context.vm.set_register(dst.into(), length);
++            return Ok(());
++        }
+         let object = context.vm.get_register(object.into()).clone();
+-        get_by_name::<true>((dst, &object, &object, index), context)
++        get_by_name::<false>((dst, &object, &object, index), context)
+     }
+ }
+
+@@ -255,7 +676,7 @@ impl GetPropertyByValue {
+         ),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        get_by_value::<false>(args, context)
++        get_by_value(args, false, context)
+     }
+ }
+
+@@ -283,7 +704,7 @@ impl GetPropertyByValuePush {
+         ),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        get_by_value::<true>(args, context)
++        get_by_value(args, true, context)
+     }
+ }
+
+diff --git a/src/vm/opcode/set/property.rs b/src/vm/opcode/set/property.rs
+index befcfd3..715faf9 100644
+--- a/src/vm/opcode/set/property.rs
++++ b/src/vm/opcode/set/property.rs
+@@ -5,13 +5,17 @@ use crate::vm::opcode::{
+     Access, IndexOperand, RegisterOperand, describe_key, null_base_error, null_base_error_by_name,
+ };
+ use crate::{
+-    Context, JsNativeError, JsResult,
+-    builtins::function::set_function_name,
+-    object::{internal_methods::InternalMethodPropertyContext, shape::slot::SlotAttributes},
++    Context, JsError, JsNativeError, JsResult,
++    builtins::{function::set_function_name, typed_array::TypedArray},
++    object::{
++        JsObject, internal_methods::InternalMethodPropertyContext,
++        shape::{Shape, slot::SlotAttributes},
++    },
+     property::{PropertyDescriptor, PropertyKey},
+     vm::opcode::Operation,
+ };
+ use boa_macros::js_str;
++use boa_string::StaticJsStrings;
+
+ fn set_by_name(
+     value: RegisterOperand,
+@@ -22,65 +26,168 @@ fn set_by_name(
+ ) -> JsResult<()> {
+     let value = context.vm.get_register(value.into()).clone();
+
+-    let object = value_object.to_object(context).map_err(|_| {
+-        null_base_error_by_name(value_object, Access::Write, usize::from(index), context)
+-    })?;
+-
+-    let ic = &context.vm.frame().code_block().ic()[usize::from(index)];
+-
+-    let object_borrowed = object.borrow();
+-    if let Some((shape, slot)) = ic.get(object_borrowed.shape()) {
+-        let slot_index = slot.index as usize;
++    if value_object.is_object() {
++        return value_object
++            .with_object(|object| {
++                set_by_name_object(value, object, value_object, receiver, index, context)
++            })
++            .expect("checked object");
++    }
+
+-        if slot.attributes.is_accessor_descriptor() {
+-            let result = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+-                let prototype = shape.prototype().expect("prototype should have value");
+-                let prototype = prototype.borrow();
++    set_by_name_primitive(value, value_object, receiver, index, context)
++}
+
+-                prototype.properties().storage[slot_index + 1].clone()
+-            } else {
+-                object_borrowed.properties().storage[slot_index + 1].clone()
+-            };
++#[inline(always)]
++fn set_by_name_object(
++    value: JsValue,
++    object: &JsObject,
++    value_object: &JsValue,
++    receiver: &JsValue,
++    index: IndexOperand,
++    context: &mut Context,
++) -> JsResult<()> {
++    // An inherited writable property creates an own property on the receiver.
++    // A setter can also change the prototype before the next store at this site.
++    let same_receiver = if std::ptr::eq(value_object, receiver) {
++        true
++    } else {
++        receiver
++            .with_object(|receiver| JsObject::equals(object, receiver))
++            .unwrap_or(false)
++    };
++    if same_receiver {
++        let ic = &context.vm.frame().code_block().ic()[usize::from(index)];
++        let mut borrowed = object.borrow_mut();
++        if let Some(slot) = ic.get_slot(borrowed.shape()) {
++            borrowed.properties_mut().storage[slot.index as usize] = value;
++            drop(borrowed);
++            return Ok(());
++        }
++        drop(borrowed);
+
+-            drop(object_borrowed);
+-            if slot.attributes.has_set() && result.is_object() {
+-                result.as_object().expect("should contain getter").call(
+-                    receiver,
+-                    std::slice::from_ref(&value),
+-                    context,
+-                )?;
++        // Adding-property transition hit: the same insert `OrdinarySet` would perform, with the
++        // prototype chain, the extensibility and the internal methods checked against the entry.
++        if let Some(to) = ic.try_transition(object) {
++            let mut object_borrowed = object.borrow_mut();
++            let properties = object_borrowed.properties_mut();
++            properties.replace_shape(to);
++            // The storage `insert_with_slot` would produce for the new last property.
++            if properties.storage.capacity() == 0 {
++                properties.storage.reserve_exact(2);
+             }
+-        } else if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+-            let prototype = shape.prototype().expect("prototype should have value");
+-            let mut prototype = prototype.borrow_mut();
+-
+-            prototype.properties_mut().storage[slot_index] = value.clone();
+-        } else {
++            properties.storage.push(value);
+             drop(object_borrowed);
+-            let mut object_borrowed = object.borrow_mut();
+-            object_borrowed.properties_mut().storage[slot_index] = value.clone();
++            return Ok(());
+         }
+-        return Ok(());
+     }
+-    drop(object_borrowed);
+
++    set_by_name_slow(value, object, receiver, index, same_receiver, context)
++}
++
++#[cold]
++#[inline(never)]
++fn set_by_name_primitive(
++    value: JsValue,
++    value_object: &JsValue,
++    receiver: &JsValue,
++    index: IndexOperand,
++    context: &mut Context,
++) -> JsResult<()> {
++    let object = set_by_name_primitive_object(value_object, index, context)?;
++    let same_receiver = receiver
++        .with_object(|receiver| JsObject::equals(&object, receiver))
++        .unwrap_or(false);
++    set_by_name_slow(value, &object, receiver, index, same_receiver, context)
++}
++
++#[cold]
++#[inline(never)]
++fn set_by_name_primitive_object(
++    value_object: &JsValue,
++    index: IndexOperand,
++    context: &mut Context,
++) -> JsResult<JsObject> {
++    value_object.to_object(context).map_err(|_| {
++        null_base_error_by_name(value_object, Access::Write, usize::from(index), context)
++    })
++}
++
++#[cold]
++#[inline(never)]
++fn set_by_name_non_writable_error(name: &PropertyKey) -> JsResult<()> {
++    Err(JsNativeError::typ()
++        .with_message(format!("cannot set non-writable property: {name}"))
++        .into())
++}
++
++#[inline(never)]
++fn set_by_name_record_ic(
++    object: &JsObject,
++    index: IndexOperand,
++    slot: crate::object::shape::slot::Slot,
++    transition_from: Option<Shape>,
++    name: &PropertyKey,
++    context: &Context,
++) {
++    // A slot store skips ArraySetLength's conversion and deletion of indexed properties.
++    // The cache guards shapes, not internal methods, so exclude the key when arming it.
++    if matches!(name, PropertyKey::String(key) if *key == StaticJsStrings::LENGTH) {
++        return;
++    }
++    let attributes = slot.attributes;
++    if attributes.contains(SlotAttributes::FOUND | SlotAttributes::WRITABLE)
++        && !attributes.intersects(
++            SlotAttributes::NOT_CACHEABLE
++                | SlotAttributes::PROTOTYPE
++                | SlotAttributes::GET
++                | SlotAttributes::SET,
++        )
++    {
++        let ic = &context.vm.frame().code_block.ic()[usize::from(index)];
++        let borrowed = object.borrow();
++        ic.set(borrowed.shape(), slot);
++        drop(borrowed);
++    }
++
++    // Cache the insert itself, so the next instance of the same shape skips `[[Set]]` entirely.
++    if let Some(from) = transition_from {
++        let ic = &context.vm.frame().code_block().ic()[usize::from(index)];
++        ic.arm_transition(object, &from, name);
++    }
++}
++
++#[inline(never)]
++fn set_by_name_slow(
++    value: JsValue,
++    object: &JsObject,
++    receiver: &JsValue,
++    index: IndexOperand,
++    same_receiver: bool,
++    context: &mut Context,
++) -> JsResult<()> {
++    let transition_from = if same_receiver {
++        let borrowed = object.borrow();
++        let shape = borrowed.shape();
++        shape.is_shared().then(|| shape.clone())
++    } else {
++        None
++    };
++
++    let ic = &context.vm.frame().code_block().ic()[usize::from(index)];
+     let name: PropertyKey = ic.name.clone().into();
+
+     let context = &mut InternalMethodPropertyContext::new(context);
+-    let succeeded = object.__set__(name.clone(), value.clone(), receiver.clone(), context)?;
+-    if !succeeded && context.vm.frame().code_block.strict() {
+-        return Err(JsNativeError::typ()
+-            .with_message(format!("cannot set non-writable property: {name}"))
+-            .into());
++    let succeeded = object.__set__(name.clone(), value, receiver.clone(), context)?;
++    if !succeeded {
++        if context.vm.frame().code_block.strict() {
++            return set_by_name_non_writable_error(&name);
++        }
++        return Ok(());
+     }
+
+-    // Cache the property.
+-    let slot = *context.slot();
+-    if succeeded && slot.is_cacheable() {
+-        let ic = &context.vm.frame().code_block.ic()[usize::from(index)];
+-        let object_borrowed = object.borrow();
+-        let shape = object_borrowed.shape();
+-        ic.set(shape, slot);
++    if same_receiver {
++        let slot = *context.slot();
++        set_by_name_record_ic(object, index, slot, transition_from, &name, context);
+     }
+
+     Ok(())
+@@ -140,6 +247,245 @@ impl Operation for SetPropertyByName {
+     const COST: u8 = 4;
+ }
+
++/// Converts a Number key to a non-negative `usize` index without allocating a property key.
++#[inline]
++#[allow(clippy::float_cmp)]
++fn non_negative_index(value: &JsValue) -> Option<usize> {
++    if let Some(integer) = value.as_integer32() {
++        return (integer >= 0).then_some(integer as usize);
++    }
++    let number = value.as_number()?;
++    if number >= 0.0
++        && number.fract() == 0.0
++        && !(number == 0.0 && number.is_sign_negative())
++        && number <= usize::MAX as f64
++    {
++        Some(number as usize)
++    } else {
++        None
++    }
++}
++
++/// Writes a `TypedArray` element for a numeric key before the key becomes a `PropertyKey`.
++#[inline(never)]
++fn set_by_value_typed_array_index(object: &JsObject, key: &JsValue, value: &JsValue) -> bool {
++    let Some(typed_array) = object.downcast_ref::<TypedArray>() else {
++        return false;
++    };
++    let Some(index) = non_negative_index(key) else {
++        return false;
++    };
++    typed_array.fast_set_number_index(index, value)
++}
++
++#[inline(never)]
++fn set_property_by_value_slow(
++    value: JsValue,
++    key: PropertyKey,
++    receiver: RegisterOperand,
++    object: JsObject,
++    context: &mut Context,
++) -> JsResult<()> {
++    let receiver = context.vm.get_register(receiver.into()).clone();
++    let succeeded = object.__set__(
++        key.clone(),
++        value,
++        receiver,
++        &mut InternalMethodPropertyContext::new(context),
++    )?;
++    if !succeeded && context.vm.frame().code_block.strict() {
++        return Err(JsNativeError::typ()
++            .with_message(format!("cannot set non-writable property: {key}"))
++            .into());
++    }
++
++    Ok(())
++}
++
++/// A non-index string key for a shape lookup, without converting index-like strings.
++#[inline]
++fn ordinary_string_property_key(key: &JsValue) -> Option<PropertyKey> {
++    key.with_string(|string| {
++        let text = string.as_str();
++        if !matches!(
++            text.get(0),
++            Some(first) if !(u16::from(b'0')..=u16::from(b'9')).contains(&first)
++        ) {
++            return None;
++        }
++        Some(PropertyKey::String(string.clone()))
++    })
++    .flatten()
++}
++
++/// The array index a numeric or canonical index-string key names, without a property key.
++#[inline]
++fn array_index_key(key: &JsValue) -> Option<u32> {
++    if let Some(index) = non_negative_index(key) {
++        let index = u32::try_from(index).ok()?;
++        return (index != u32::MAX).then_some(index);
++    }
++    key.with_string(|string| {
++        let text = string.as_str();
++        let len = text.len();
++        if len == 0 || len > 10 {
++            return None;
++        }
++        let first = text.get(0)?;
++        if !(u16::from(b'0')..=u16::from(b'9')).contains(&first)
++            || (first == u16::from(b'0') && len != 1)
++        {
++            return None;
++        }
++        if !text
++            .iter()
++            .all(|unit| (u16::from(b'0')..=u16::from(b'9')).contains(&unit))
++        {
++            return None;
++        }
++        match PropertyKey::from(text) {
++            PropertyKey::Index(index) => Some(index.get()),
++            _ => None,
++        }
++    })
++    .flatten()
++}
++
++#[inline(never)]
++fn set_array_existing_element(object: &JsObject, index: u32, value: &JsValue) -> bool {
++    let Ok(mut object_borrowed) = object.try_borrow_mut() else {
++        return false;
++    };
++    object_borrowed.extensible()
++        && object_borrowed
++            .properties_mut()
++            .set_existing_element(index, value)
++}
++
++/// Whether `key` is absent from `prototype`'s ordinary prototype chain.
++#[inline(never)]
++fn proto_chain_has_no_key(prototype: &JsObject, key: &PropertyKey) -> bool {
++    if !prototype.is_ordinary() {
++        return false;
++    }
++    let Ok(borrowed) = prototype.try_borrow() else {
++        return false;
++    };
++    let properties = borrowed.properties();
++    if properties.shape.lookup(key).is_some() {
++        return false;
++    }
++    properties.shape.with_prototype(|next| match next {
++        None => true,
++        Some(next) => proto_chain_has_no_key(next, key),
++    })
++}
++
++#[inline(never)]
++fn set_ordinary_string_property(object: &JsObject, key: &PropertyKey, value: &JsValue) -> bool {
++    let insertable = {
++        let Ok(mut borrowed) = object.try_borrow_mut() else {
++            return false;
++        };
++        let properties = borrowed.properties_mut();
++        if let Some(slot) = properties.shape.lookup(key) {
++            if slot.attributes.is_accessor_descriptor()
++                || !slot.attributes.contains(SlotAttributes::WRITABLE)
++            {
++                return false;
++            }
++            let Some(storage) = properties.storage.get_mut(slot.index as usize) else {
++                return false;
++            };
++            *storage = value.clone();
++            return true;
++        }
++        if !properties.extensible() {
++            return false;
++        }
++        properties.shape.with_prototype(|prototype| match prototype {
++            None => true,
++            Some(prototype) => proto_chain_has_no_key(prototype, key),
++        })
++    };
++    if !insertable {
++        return false;
++    }
++    let Ok(mut borrowed) = object.try_borrow_mut() else {
++        return false;
++    };
++    borrowed.properties_mut().insert_new_data(key, value)
++}
++
++#[inline(never)]
++fn set_property_by_value_fast(object: &JsObject, key: &JsValue, value: &JsValue) -> bool {
++    if !object.is_array() && key.is_number() && set_by_value_typed_array_index(object, key, value) {
++        return true;
++    }
++    if object.is_array() {
++        return array_index_key(key)
++            .is_some_and(|index| set_array_existing_element(object, index, value));
++    }
++    if object.is_ordinary()
++        && let Some(key) = ordinary_string_property_key(key)
++    {
++        return set_ordinary_string_property(object, &key, value);
++    }
++    false
++}
++
++#[cold]
++#[inline(never)]
++fn set_property_by_value_fallback(
++    (value, key, receiver, object): (
++        RegisterOperand,
++        RegisterOperand,
++        RegisterOperand,
++        RegisterOperand,
++    ),
++    context: &mut Context,
++) -> JsResult<()> {
++    let value = context.vm.get_register(value.into()).clone();
++    let key = context.vm.get_register(key.into()).clone();
++    let object = context.vm.get_register(object.into()).clone();
++    let object = if object.is_object() {
++        object.into_object().expect("checked object")
++    } else {
++        object
++            .to_object(context)
++            .map_err(|_| null_base_error(&object, Access::Write, &describe_key(&key)))?
++    };
++    let key = key.to_property_key(context)?;
++    set_property_by_value_slow(value, key, receiver, object, context)
++}
++
++#[inline(never)]
++fn set_property_by_value(
++    (value, key, receiver, object): (
++        RegisterOperand,
++        RegisterOperand,
++        RegisterOperand,
++        RegisterOperand,
++    ),
++    context: &mut Context,
++) -> JsResult<()> {
++    let same_receiver = usize::from(receiver) == usize::from(object);
++    if same_receiver {
++        let stored = {
++            let object_ref = context.vm.get_register(object.into());
++            let key_ref = context.vm.get_register(key.into());
++            let value_ref = context.vm.get_register(value.into());
++            object_ref
++                .with_object(|object| set_property_by_value_fast(object, key_ref, value_ref))
++                .unwrap_or(false)
++        };
++        if stored {
++            return Ok(());
++        }
++    }
++    set_property_by_value_fallback((value, key, receiver, object), context)
++}
++
+ /// `SetPropertyByValue` implements the Opcode Operation for `Opcode::SetPropertyByValue`
+ ///
+ /// Operation:
+@@ -150,7 +496,7 @@ pub(crate) struct SetPropertyByValue;
+ impl SetPropertyByValue {
+     #[inline(always)]
+     pub(crate) fn operation(
+-        (value, key, receiver, object): (
++        args: (
+             RegisterOperand,
+             RegisterOperand,
+             RegisterOperand,
+@@ -158,58 +504,173 @@ impl SetPropertyByValue {
+         ),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        let value = context.vm.get_register(value.into()).clone();
+-        let key = context.vm.get_register(key.into()).clone();
+-        let receiver = context.vm.get_register(receiver.into()).clone();
+-        let object = context.vm.get_register(object.into()).clone();
+-        let object = object
+-            .to_object(context)
+-            .map_err(|_| null_base_error(&object, Access::Write, &describe_key(&key)))?;
++        set_property_by_value(args, context)
++    }
++}
+
+-        let key = key.to_property_key(context)?;
++impl Operation for SetPropertyByValue {
++    const NAME: &'static str = "SetPropertyByValue";
++    const INSTRUCTION: &'static str = "INST - SetPropertyByValue";
++    const COST: u8 = 4;
++}
+
+-        // Fast Path:
+-        'fast_path: {
+-            if object.is_array()
+-                && let PropertyKey::Index(index) = &key
+-            {
+-                let mut object_borrowed = object.borrow_mut();
+-
+-                // Cannot modify if not extensible.
+-                if !object_borrowed.extensible {
+-                    break 'fast_path;
+-                }
+-
+-                if object_borrowed
+-                    .properties_mut()
+-                    .set_dense_property(index.get(), &value)
+-                {
+-                    return Ok(());
+-                }
++/// Resolves a register to an object, boxing the error so the caller's result slot is one word.
++#[inline(never)]
++fn to_object_boxed(
++    register: RegisterOperand,
++    context: &mut Context,
++) -> Result<JsObject, Box<JsError>> {
++    let value = context.vm.get_register(register.into()).clone();
++    value.to_object(context).map_err(Box::new)
++}
++
++/// Resolves a by-name opcode's constant string to a property key, out of line so the key's
++/// index parsing and temporary drops stay out of the accessor helper's frame.
++#[inline(never)]
++fn property_key_by_name(index: IndexOperand, context: &Context) -> PropertyKey {
++    context
++        .vm
++        .frame()
++        .code_block()
++        .constant_string(index.into())
++        .into()
++}
++
++/// Resolves a computed key to a property key, boxing the error so the caller's result slot is
++/// one word.
++#[inline(never)]
++fn property_key_by_value(
++    key: JsValue,
++    context: &mut Context,
++) -> Result<PropertyKey, Box<JsError>> {
++    key.to_property_key(context).map_err(Box::new)
++}
++
++/// Fetches `object`'s own descriptor for `name`, out of line so the property descriptor
++/// result slot stays out of `own_accessor_by_name`'s frame.
++#[inline(never)]
++fn own_descriptor_by_name(
++    object: &JsObject,
++    name: &PropertyKey,
++    context: &mut Context,
++) -> Result<Option<PropertyDescriptor>, Box<JsError>> {
++    object
++        .__get_own_property__(name, &mut InternalMethodPropertyContext::new(context))
++        .map_err(Box::new)
++}
++
++/// Reads the other accessor half of `object`'s own property `name`. Shared by all four
++/// accessor-by-name/value setters; `is_setter` selects the half to keep.
++#[inline(never)]
++fn own_accessor_by_name(
++    object: &JsObject,
++    name: &PropertyKey,
++    is_setter: bool,
++    context: &mut Context,
++) -> Result<Option<JsValue>, Box<JsError>> {
++    let descriptor = own_descriptor_by_name(object, name, context)?;
++    let existing = descriptor
++        .as_ref()
++        .and_then(|descriptor| {
++            if is_setter {
++                descriptor.get()
++            } else {
++                descriptor.set()
+             }
+-        }
++        })
++        .cloned();
++    Ok(existing)
++}
+
+-        // Slow path:
+-        let succeeded = object.__set__(
+-            key.clone(),
+-            value.clone(),
+-            receiver.clone(),
+-            &mut context.into(),
+-        )?;
+-        if !succeeded && context.vm.frame().code_block.strict() {
+-            return Err(JsNativeError::typ()
+-                .with_message(format!("cannot set non-writable property: {key}"))
+-                .into());
+-        }
++/// Defines an accessor property, moving `value` and `existing` into the descriptor instead of
++/// cloning them. Shared by the by-name and by-value accessor setters.
++#[inline(never)]
++fn define_accessor_by_name(
++    object: &JsObject,
++    name: &PropertyKey,
++    value: JsValue,
++    existing: Option<JsValue>,
++    is_setter: bool,
++    context: &mut Context,
++) -> Result<(), Box<JsError>> {
++    let descriptor = if is_setter {
++        PropertyDescriptor::builder()
++            .maybe_set(Some(value))
++            .maybe_get(existing)
++            .enumerable(true)
++            .configurable(true)
++            .build()
++    } else {
++        PropertyDescriptor::builder()
++            .maybe_get(Some(value))
++            .maybe_set(existing)
++            .enumerable(true)
++            .configurable(true)
++            .build()
++    };
++    object
++        .__define_own_property__(
++            name,
++            descriptor,
++            &mut InternalMethodPropertyContext::new(context),
++        )
++        .map_err(Box::new)?;
++    Ok(())
++}
+
+-        Ok(())
++/// Shared by-name accessor setter. Out of line so each opcode handler keeps only its decode and
++/// the call; the descriptor work lives in the shared helpers above.
++#[inline(never)]
++fn set_property_accessor_by_name(
++    object: RegisterOperand,
++    value: RegisterOperand,
++    index: IndexOperand,
++    is_setter: bool,
++    context: &mut Context,
++) -> JsResult<()> {
++    let object = match to_object_boxed(object, context) {
++        Ok(object) => object,
++        Err(err) => return Err(*err),
++    };
++    let value = context.vm.get_register(value.into()).clone();
++    let name = property_key_by_name(index, context);
++    let existing = match own_accessor_by_name(&object, &name, is_setter, context) {
++        Ok(existing) => existing,
++        Err(err) => return Err(*err),
++    };
++    match define_accessor_by_name(&object, &name, value, existing, is_setter, context) {
++        Ok(()) => Ok(()),
++        Err(err) => Err(*err),
+     }
+ }
+
+-impl Operation for SetPropertyByValue {
+-    const NAME: &'static str = "SetPropertyByValue";
+-    const INSTRUCTION: &'static str = "INST - SetPropertyByValue";
+-    const COST: u8 = 4;
++/// Shared by-value accessor setter, matching `set_property_accessor_by_name` for computed keys.
++#[inline(never)]
++fn set_property_accessor_by_value(
++    value: RegisterOperand,
++    key: RegisterOperand,
++    object: RegisterOperand,
++    is_setter: bool,
++    context: &mut Context,
++) -> JsResult<()> {
++    let object = match to_object_boxed(object, context) {
++        Ok(object) => object,
++        Err(err) => return Err(*err),
++    };
++    let value = context.vm.get_register(value.into()).clone();
++    let key = context.vm.get_register(key.into()).clone();
++    let name = match property_key_by_value(key, context) {
++        Ok(name) => name,
++        Err(err) => return Err(*err),
++    };
++    let existing = match own_accessor_by_name(&object, &name, is_setter, context) {
++        Ok(existing) => existing,
++        Err(err) => return Err(*err),
++    };
++    match define_accessor_by_name(&object, &name, value, existing, is_setter, context) {
++        Ok(()) => Ok(()),
++        Err(err) => Err(*err),
++    }
+ }
+
+ /// `SetPropertyGetterByName` implements the Opcode Operation for `Opcode::SetPropertyGetterByName`
+@@ -225,32 +686,7 @@ impl SetPropertyGetterByName {
+         (object, value, index): (RegisterOperand, RegisterOperand, IndexOperand),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        let object = context.vm.get_register(object.into()).clone();
+-        let value = context.vm.get_register(value.into()).clone();
+-        let name = context
+-            .vm
+-            .frame()
+-            .code_block()
+-            .constant_string(index.into())
+-            .into();
+-
+-        let object = object.to_object(context)?;
+-        let set = object
+-            .__get_own_property__(&name, &mut InternalMethodPropertyContext::new(context))?
+-            .as_ref()
+-            .and_then(PropertyDescriptor::set)
+-            .cloned();
+-        object.__define_own_property__(
+-            &name,
+-            PropertyDescriptor::builder()
+-                .maybe_get(Some(value.clone()))
+-                .maybe_set(set)
+-                .enumerable(true)
+-                .configurable(true)
+-                .build(),
+-            &mut InternalMethodPropertyContext::new(context),
+-        )?;
+-        Ok(())
++        set_property_accessor_by_name(object, value, index, false, context)
+     }
+ }
+
+@@ -273,28 +709,7 @@ impl SetPropertyGetterByValue {
+         (value, key, object): (RegisterOperand, RegisterOperand, RegisterOperand),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        let value = context.vm.get_register(value.into()).clone();
+-        let key = context.vm.get_register(key.into()).clone();
+-        let object = context.vm.get_register(object.into()).clone();
+-        let object = object.to_object(context)?;
+-        let name = key.to_property_key(context)?;
+-
+-        let set = object
+-            .__get_own_property__(&name, &mut InternalMethodPropertyContext::new(context))?
+-            .as_ref()
+-            .and_then(PropertyDescriptor::set)
+-            .cloned();
+-        object.__define_own_property__(
+-            &name,
+-            PropertyDescriptor::builder()
+-                .maybe_get(Some(value.clone()))
+-                .maybe_set(set)
+-                .enumerable(true)
+-                .configurable(true)
+-                .build(),
+-            &mut InternalMethodPropertyContext::new(context),
+-        )?;
+-        Ok(())
++        set_property_accessor_by_value(value, key, object, false, context)
+     }
+ }
+
+@@ -317,33 +732,7 @@ impl SetPropertySetterByName {
+         (object, value, index): (RegisterOperand, RegisterOperand, IndexOperand),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        let object = context.vm.get_register(object.into()).clone();
+-        let value = context.vm.get_register(value.into()).clone();
+-        let name = context
+-            .vm
+-            .frame()
+-            .code_block()
+-            .constant_string(index.into())
+-            .into();
+-
+-        let object = object.to_object(context)?;
+-
+-        let get = object
+-            .__get_own_property__(&name, &mut InternalMethodPropertyContext::new(context))?
+-            .as_ref()
+-            .and_then(PropertyDescriptor::get)
+-            .cloned();
+-        object.__define_own_property__(
+-            &name,
+-            PropertyDescriptor::builder()
+-                .maybe_set(Some(value.clone()))
+-                .maybe_get(get)
+-                .enumerable(true)
+-                .configurable(true)
+-                .build(),
+-            &mut InternalMethodPropertyContext::new(context),
+-        )?;
+-        Ok(())
++        set_property_accessor_by_name(object, value, index, true, context)
+     }
+ }
+
+@@ -366,29 +755,7 @@ impl SetPropertySetterByValue {
+         (value, key, object): (RegisterOperand, RegisterOperand, RegisterOperand),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        let value = context.vm.get_register(value.into()).clone();
+-        let key = context.vm.get_register(key.into()).clone();
+-        let object = context.vm.get_register(object.into()).clone();
+-
+-        let object = object.to_object(context)?;
+-        let name = key.to_property_key(context)?;
+-
+-        let get = object
+-            .__get_own_property__(&name, &mut InternalMethodPropertyContext::new(context))?
+-            .as_ref()
+-            .and_then(PropertyDescriptor::get)
+-            .cloned();
+-        object.__define_own_property__(
+-            &name,
+-            PropertyDescriptor::builder()
+-                .maybe_set(Some(value.clone()))
+-                .maybe_get(get)
+-                .enumerable(true)
+-                .configurable(true)
+-                .build(),
+-            &mut InternalMethodPropertyContext::new(context),
+-        )?;
+-        Ok(())
++        set_property_accessor_by_value(value, key, object, true, context)
+     }
+ }
+
+diff --git a/src/vm/tests.rs b/src/vm/tests.rs
+index f3337d1..b6f85f0 100644
+--- a/src/vm/tests.rs
++++ b/src/vm/tests.rs
+@@ -11,6 +11,45 @@ use boa_macros::js_str;
+ use boa_parser::Source;
+ use indoc::indoc;
+
++#[test]
++fn sparse_elements_distinguish_holes_and_descriptors() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            'use strict';
++            const a = [];
++            a[10000] = 2;
++            a[10000] += 3;
++            if (a.length !== 10001 || a[10000] !== 5) return false;
++            let writes = 0;
++            const proto = { get 7() { return this.length; }, set 7(n) { writes += n; } };
++            Object.setPrototypeOf(a, proto);
++            a[7] = 2;
++            if (a[7] !== a.length || writes !== 2 || Object.hasOwn(a, 7)) return false;
++            Object.defineProperty(a, 8, { get() { return ++writes; } });
++            Object.defineProperty(a, 9, { value: 6, writable: false });
++            try { a[9] = 7; } catch (e) {
++                return e instanceof TypeError && a[9] === 6 && a[8] === 3 && a[8] === 4;
++            }
++            return false;
++        })()
++    "#})]);
++}
++
++#[test]
++fn indexed_super_assignment_writes_the_receiver() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            const a = [2];
++            const o = { __proto__: a, put(k, v) { super[k] = v; } };
++            o.put(-0, 5);
++            if (a[0] !== 2 || o[0] !== 5) return false;
++            a[10000] = 3;
++            o.put(10000, 4);
++            return a[10000] === 3 && o[10000] === 4;
++        })()
++    "#})]);
++}
++
+ #[test]
+ fn call_frame_layout_keeps_hot_fields_first() {
+     use std::mem::{offset_of, size_of};
+@@ -366,6 +405,24 @@ fn local_destinations_can_also_be_inputs() {
+     "#})]);
+ }
+
++#[test]
++fn property_read_uses_the_base_before_key_evaluation() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            var a = { 1: 42, valueOf() { return 0; } };
++            const b = [7, 8];
++            let i = 0;
++            const first = b[i++];
++            const second = b[i];
++            const aliased = a[++a];
++            let base = b;
++            const saved = base[(base = [99], 0)];
++            return first === 7 && second === 8 && aliased === 42 && a === 1
++                && saved === 7 && base[0] === 99;
++        })()
++    "#})]);
++}
++
+ #[test]
+ fn order_of_execution_in_assignment() {
+     run_test_actions([
+@@ -748,6 +805,110 @@ fn recursion_in_setter_throws_uncatchable_error() {
+         ),
+     ]);
+ }
++#[test]
++fn named_property_fast_paths_preserve_semantics() {
++    run_test_actions([
++        // A cached own data property.
++        TestAction::assert_eq(
++            "(() => { const o = { a: 1 }; let sum = 0; \
++             for (let i = 0; i < 3; i++) sum += o.a; return sum; })()",
++            3,
++        ),
++        // An inherited data property is read from the prototype.
++        TestAction::assert_eq(
++            "(() => { const p = { a: 2 }; const o = Object.create(p); return o.a; })()",
++            2,
++        ),
++        // A getter still runs, every time.
++        TestAction::assert_eq(
++            "(() => { let n = 0; const o = { get a() { n += 1; return n; } }; \
++             return o.a + o.a; })()",
++            3,
++        ),
++        // A getter's receiver is the object, not the prototype.
++        TestAction::assert(
++            "(() => { const p = { get a() { return this.b; } }; \
++             const o = Object.create(p); o.b = 5; return o.a === 5; })()",
++        ),
++        // A shadowing own property wins over the prototype's.
++        TestAction::assert_eq(
++            "(() => { const p = { a: 1 }; const o = Object.create(p); o.a = 3; return o.a; })()",
++            3,
++        ),
++        // A plain store through the cache.
++        TestAction::assert_eq(
++            "(() => { const o = { a: 1 }; o.a = 2; return o.a; })()",
++            2,
++        ),
++        // A store site that repeats takes the cached path from its second run on.
++        TestAction::assert_eq(
++            "(() => { const o = { a: 1 }; for (let i = 0; i < 3; i++) o.a = i; return o.a; })()",
++            2,
++        ),
++        // A strict-mode store to a non-writable property still throws.
++        TestAction::assert(
++            "(() => { 'use strict'; const o = {}; \
++             Object.defineProperty(o, 'a', { value: 1, writable: false }); \
++             try { o.a = 2; return false; } catch (e) { return e instanceof TypeError; } })()",
++        ),
++        // A sloppy-mode store to a non-writable property is ignored.
++        TestAction::assert_eq(
++            "(() => { const o = {}; \
++             Object.defineProperty(o, 'a', { value: 1, writable: false }); \
++             o.a = 2; return o.a; })()",
++            1,
++        ),
++        // A setter on the prototype receives the store.
++        TestAction::assert_eq(
++            "(() => { let seen = 0; const p = { set a(v) { seen = v; } }; \
++             const o = Object.create(p); o.a = 7; return seen; })()",
++            7,
++        ),
++        // A proxy target keeps calling its traps for both operations.
++        TestAction::assert_eq(
++            "(() => { const t = {}; const p = new Proxy(t, { \
++               get(target, k) { return k === 'a' ? 9 : 0; }, \
++               set(target, k, v) { target[k] = v * 2; return true; } }); \
++             p.a = 4; return p.a + t.a; })()",
++            17,
++        ),
++        // `++` and `--` on a non-integer operand still go through ToNumeric.
++        TestAction::assert_eq("(() => { let s = '1'; s++; return s; })()", 2),
++        TestAction::assert_eq("(() => { let f = 1.5; f++; return f; })()", 2.5),
++        TestAction::assert("(() => { let b = 0n; b++; return b === 1n; })()"),
++        // A property that turns into an accessor changes its shape, so the cached read misses
++        // and the getter runs.
++        TestAction::assert_eq(
++            "(() => { const o = { a: 1 }; const before = o.a; \
++             Object.defineProperty(o, 'a', { get() { return 5; } }); \
++             return before + o.a; })()",
++            6,
++        ),
++        // The same for a cached store: the property it cached is no longer writable, so the
++        // store must fall back and be ignored, or throw in strict mode.
++        TestAction::assert_eq(
++            "(() => { const o = { a: 1 }; o.a = 2; \
++             Object.defineProperty(o, 'a', { value: 3, writable: false }); \
++             o.a = 4; return o.a; })()",
++            3,
++        ),
++        TestAction::assert(
++            "(() => { 'use strict'; const o = { a: 1 }; o.a = 2; \
++             Object.defineProperty(o, 'a', { value: 3, writable: false }); \
++             try { o.a = 4; return false; } catch (e) { return e instanceof TypeError; } })()",
++        ),
++        // An array's exotic `length` keeps truncating elements.
++        TestAction::assert(
++            "(() => { const a = [1, 2, 3]; a.length = 1; \
++             return a.length === 1 && a[1] === undefined; })()",
++        ),
++        TestAction::assert(
++            "(() => { const a = [1, 2]; a.length = 4; \
++             return a.length === 4 && a[3] === undefined; })()",
++        ),
++    ]);
++}
++
+ /// The first nested function constant of `block`, faulting the body in if it was swapped out.
+ fn child_function(block: &crate::vm::CodeBlock) -> Option<boa_gc::Gc<crate::vm::CodeBlock>> {
+     use crate::vm::Constant;
+@@ -885,6 +1046,69 @@ fn prototype_property_inline_cache() {
+     ]);
+ }
+
++#[test]
++fn repeated_length_stores_still_truncate_arrays() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const items = [];
++            function resize(n) { items.length = n; }
++            for (let i = 0; i < 8; ++i) {
++                items.push(i, i + 1);
++                resize(0);
++                if (items.length !== 0 || 0 in items || 1 in items) return false;
++            }
++            try { resize(-1); } catch (e) { return e instanceof RangeError; }
++            return false;
++        })()
++    "#})]);
++}
++
++#[test]
++fn length_property_inline() {
++    run_test_actions([
++        // Array and string lengths take the inlined branches of `get_by_name::<true>`.
++        TestAction::assert_eq("[1, 2, 3].length", 3),
++        TestAction::assert_eq("'abcd'.length", 4),
++        TestAction::assert_eq("''.length", 0),
++        // Any other base still goes through the handler.
++        TestAction::assert_eq("({ length: 7 }).length", 7),
++        TestAction::assert_eq("(() => { const o = {}; Object.defineProperty(o, 'length', \
++             { get() { return 8; } }); return o.length; })()", 8),
++        TestAction::assert_eq("(() => { const a = [1, 2]; a.push(3); return a.length; })()", 3),
++    ]);
++}
++
++#[test]
++fn dense_array_index_read_inline() {
++    run_test_actions([
++        TestAction::assert_eq("(() => { const a = [1, 2, 3]; return a[1]; })()", 2),
++        TestAction::assert_eq("(() => { const a = [1, 2, 3]; return a[0] + a[2]; })()", 4),
++        // Out of bounds, negative and non-index keys fall through to the handler.
++        TestAction::assert_eq(
++            "(() => { const a = [1, 2, 3]; return a[9]; })()",
++            JsValue::undefined(),
++        ),
++        TestAction::assert_eq(
++            "(() => { const a = [1, 2, 3]; return a[-1]; })()",
++            JsValue::undefined(),
++        ),
++        TestAction::assert_eq("(() => { const a = [1, 2, 3]; return a['1']; })()", 2),
++        TestAction::assert_eq(
++            "(() => { const a = [1, 2, 3]; return a['x']; })()",
++            JsValue::undefined(),
++        ),
++        // A hole has no dense element, so the read must fall back to the prototype.
++        TestAction::assert_eq(
++            "(() => { const a = [1, 2, 3]; delete a[1]; Array.prototype[1] = 99; \
++             const value = a[1]; delete Array.prototype[1]; return value; })()",
++            99,
++        ),
++        // A string base keeps the string-exotic path.
++        TestAction::assert_eq("'abc'[1]", js_str!("b")),
++        TestAction::assert_eq("'abc'[9]", JsValue::undefined()),
++    ]);
++}
++
+ #[test]
+ fn get_name_reads_declarative_bindings() {
+     run_test_actions([
+@@ -952,6 +1176,37 @@ fn property_inline_cache_survives_a_sweep() {
+     ]);
+ }
+
++#[test]
++fn set_property_by_name_cached_store_paths() {
++    run_test_actions([
++        // A repeated own store takes the cached writable-data-slot path.
++        TestAction::assert_eq(
++            "(() => { const o = { a: 0 }; for (let i = 1; i <= 3; i++) o.a = i; return o.a; })()",
++            3,
++        ),
++        // A store whose cached property becomes non-writable must fall through to the
++        // internal method and be ignored.
++        TestAction::assert_eq(
++            "(() => { const o = { a: 1 }; o.a = 2; \
++             Object.defineProperty(o, 'a', { value: 5, writable: false }); \
++             o.a = 9; return o.a; })()",
++            5,
++        ),
++        // A strict-mode store to that property throws the handler's TypeError.
++        TestAction::assert(
++            "(() => { 'use strict'; const o = { a: 1 }; o.a = 2; \
++             Object.defineProperty(o, 'a', { value: 5, writable: false }); \
++             try { o.a = 9; return false; } catch (e) { return e instanceof TypeError; } })()",
++        ),
++        // A prototype accessor's setter receives the cached store.
++        TestAction::assert_eq(
++            "(() => { let seen = 0; const p = { set a(v) { seen = v; } }; \
++             const o = Object.create(p); o.a = 8; return seen; })()",
++            8,
++        ),
++    ]);
++}
++
+ /// A constructor's `this.a = ...; this.b = ...` repeats the same insert on every instance of
+ /// one shape, which the adding-property transition cache answers without `[[Set]]`.
+ #[test]
+@@ -1177,6 +1432,262 @@ fn inherited_reads_track_changes_to_the_holder() {
+     "#})]);
+ }
+
++#[test]
++fn get_property_by_name_string_and_prototype_paths() {
++    run_test_actions([
++        // A string primitive's named load runs on `String.prototype` without boxing it; the
++        // function is called twice so the second load takes the inline-cache fast path.
++        TestAction::assert_eq(
++            "(() => { function f(s) { return s.toUpperCase(); } \
++             return f('hello') + f('abc'); })()",
++            js_str!("HELLOABC"),
++        ),
++        // A user data property on `String.prototype` is read through the same fast path.
++        TestAction::assert_eq(
++            "(() => { String.prototype.ksData = 42; function f(s) { return s.ksData; } \
++             const result = f('a') + f('b'); delete String.prototype.ksData; return result; })()",
++            84,
++        ),
++        // An accessor on `String.prototype` must fall through so the getter runs with the
++        // string primitive as its receiver.
++        TestAction::assert_eq(
++            "(() => { Object.defineProperty(String.prototype, 'ksAcc', { \
++             get() { return this.length; }, configurable: true }); \
++             function f(s) { return s.ksAcc; } const result = f('abcd') + f('xyz'); \
++             delete String.prototype.ksAcc; return result; })()",
++            7,
++        ),
++        // `length` and index reads keep their own paths and the string exotic semantics.
++        TestAction::assert_eq("'hello'.length", 5),
++        TestAction::assert_eq(
++            "(() => { Object.defineProperty(String.prototype, '0', { value: 'bad', \
++             configurable: true }); const result = 'hello'[0]; \
++             delete String.prototype['0']; return result; })()",
++            js_str!("h"),
++        ),
++        // A 2-3 hop class chain resolves through the prototype walk.
++        TestAction::assert_eq(
++            "(() => { class A { m() { return 1; } } class B extends A {} class C extends B {} \
++             function f(o) { return o.m(); } return f(new C()) + f(new C()); })()",
++            2,
++        ),
++        // A non-enumerable data property several hops away is still a plain read.
++        TestAction::assert_eq(
++            "(() => { class A {} Object.defineProperty(A.prototype, 'm', { value: 7 }); \
++             class B extends A {} class C extends B {} function f(o) { return o.m; } \
++             return f(new C()) + f(new C()); })()",
++            14,
++        ),
++        // An accessor several hops away falls through and receives the receiver.
++        TestAction::assert_eq(
++            "(() => { class A { get m() { return this.tag; } } class B extends A {} \
++             class C extends B {} const o = new C(); o.tag = 5; \
++             function f(x) { return x.m; } return f(o) + f(o); })()",
++            10,
++        ),
++        // A proxy in the chain is not ordinary, so the walk falls through to its trap.
++        TestAction::assert_eq(
++            "(() => { const p = new Proxy({ m: 1 }, { get() { return 99; } }); \
++             const o = Object.create(p); function f(x) { return x.m; } \
++             return f(o) + f(o); })()",
++            198,
++        ),
++        // An own property on an ordinary object is found without an inline-cache entry.
++        TestAction::assert_eq(
++            "(() => { function f(o) { return o.m; } return f({ m: 7 }) + f({ m: 7 }); })()",
++            14,
++        ),
++        // A missing property still falls through and reads as undefined.
++        TestAction::assert(
++            "(() => { function f(o) { return o.m === undefined; } return f({}) && f({}); })()",
++        ),
++    ]);
++}
++
++/// `SetPropertyByValue`'s dense-array fast path updates `DenseElement` in place, and the
++/// handler still covers the storage shapes the fast path must not touch.
++#[test]
++fn set_property_by_value_dense_array_paths() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            // A string element keeps `DenseElement`, so this is the in-place fast path.
++            const dense = ["a", "b", "c"];
++            dense[1] = "z";
++            if (dense[1] !== "z" || dense.length !== 3) return false;
++
++            // An integer element keeps `DenseI32`, which the handler still updates.
++            const ints = [1, 2, 3];
++            ints[1] = 20;
++            if (ints[1] !== 20) return false;
++
++            // A hole turns the storage sparse, so the fast path declines and the handler sets.
++            const sparse = [1, , 3];
++            sparse[0] = 10;
++            if (sparse[0] !== 10 || 1 in sparse) return false;
++
++            // Sealing keeps elements writable but converts the storage to sparse; adding a
++            // new index fails, and a sloppy store does not throw.
++            const sealed = Object.seal(["a", "b", "c"]);
++            sealed[1] = "y";
++            sealed[3] = "d";
++            if (sealed[1] !== "y" || sealed[3] !== undefined || sealed.length !== 3) {
++                return false;
++            }
++
++            // Freezing makes the elements non-writable, so a strict store throws and the
++            // value is unchanged.
++            const frozen = Object.freeze(["a", "b", "c"]);
++            let threw = false;
++            try { (function () { "use strict"; frozen[1] = "z"; })(); }
++            catch (e) { threw = e instanceof TypeError; }
++            return threw && frozen[1] === "b";
++        })()
++    "#})]);
++}
++
++/// `GetPropertyByValue` and `SetPropertyByValue` on ordinary non-array objects use their indexed
++/// storage, while prototypes, accessors, sealed or frozen descriptors and `super` stores still
++/// reach the handler.
++#[test]
++fn ordinary_object_indexed_fast_paths() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            // Own integer-indexed elements on a plain object live in indexed storage.
++            const object = {};
++            object[0] = "zero";
++            const i = 1;
++            object[i] = 41;
++            object[i] += 1;
++            if (object[0] !== "zero" || object[1] !== 42 || object[2] !== undefined) {
++                return false;
++            }
++
++            // A non-contiguous index and a float value transition the dense storage.
++            object[5] = 2.5;
++            if (object[5] !== 2.5 || object[3] !== undefined) return false;
++            if (object[i]++ !== 42 || object[i] !== 43) return false;
++
++            // Existing elements on a non-extensible object remain writable; new ones do not.
++            const fixed = { 0: 1 };
++            Object.preventExtensions(fixed);
++            fixed[0] = 2;
++            fixed[1] = 3;
++            if (fixed[0] !== 2 || fixed[1] !== undefined) return false;
++
++            // Sealed and frozen ordinary objects fall through to the handler.
++            const sealed = Object.seal({ 0: 1 });
++            sealed[0] = 2;
++            sealed[1] = 3;
++            if (sealed[0] !== 2 || sealed[1] !== undefined) return false;
++            const frozen = Object.freeze({ 0: 1 });
++            let threw = false;
++            try { (function () { "use strict"; frozen[0] = 2; })(); }
++            catch (e) { threw = e instanceof TypeError; }
++            if (!threw || frozen[0] !== 1) return false;
++
++            // An indexed setter or non-writable property on the prototype intercepts the store.
++            let setSeen = 0;
++            const setterProto = Object.create(Object.prototype);
++            Object.defineProperty(setterProto, "0", {
++                set(value) { setSeen = value; },
++                configurable: true,
++            });
++            const withSetter = Object.create(setterProto);
++            withSetter[0] = 7;
++            if (setSeen !== 7 || Object.prototype.hasOwnProperty.call(withSetter, 0)) {
++                return false;
++            }
++
++            const nonWritableProto = Object.create(Object.prototype);
++            Object.defineProperty(nonWritableProto, "0", {
++                value: 5, writable: false, configurable: true,
++            });
++            const blocked = Object.create(nonWritableProto);
++            let blockedThrew = false;
++            try { (function () { "use strict"; blocked[0] = 6; })(); }
++            catch (e) { blockedThrew = e instanceof TypeError; }
++            if (!blockedThrew || blocked[0] !== 5) return false;
++
++            // The same interceptors on `Object.prototype` still take precedence over a new own
++            // element, while an inherited writable data element lets the store create one.
++            let protoSetSeen = 0;
++            Object.defineProperty(Object.prototype, "0", {
++                set(value) { protoSetSeen = value; },
++                configurable: true,
++            });
++            const protoChild = {};
++            protoChild[0] = 11;
++            const protoChildHasOwn = Object.prototype.hasOwnProperty.call(protoChild, 0);
++            delete Object.prototype["0"];
++            if (protoSetSeen !== 11 || protoChildHasOwn) return false;
++
++            Object.defineProperty(Object.prototype, "0", {
++                value: 13, writable: false, configurable: true,
++            });
++            const protoBlocked = {};
++            let protoBlockedThrew = false;
++            try { (function () { "use strict"; protoBlocked[0] = 14; })(); }
++            catch (e) { protoBlockedThrew = e instanceof TypeError; }
++            const protoBlockedValue = protoBlocked[0];
++            delete Object.prototype["0"];
++            if (!protoBlockedThrew || protoBlockedValue !== 13) return false;
++
++            Object.prototype[0] = 99;
++            const inherits = {};
++            inherits[0] = 5;
++            const inheritsValue = inherits[0];
++            delete Object.prototype[0];
++            if (inheritsValue !== 5 || !Object.prototype.hasOwnProperty.call(inherits, 0)) {
++                return false;
++            }
++
++            // An indexed accessor on the object itself still runs through the handler.
++            let getCalls = 0;
++            const accessor = {};
++            Object.defineProperty(accessor, "0", {
++                get() { getCalls += 1; return 9; },
++                set(value) { getCalls += value; },
++                configurable: true,
++            });
++            accessor[0] = 4;
++            if (accessor[0] !== 9 || getCalls !== 5) return false;
++
++            // `super[0] = v` writes to the receiver, not the base object.
++            const base = { 0: 1 };
++            const receiver = { __proto__: base, put(k, v) { super[k] = v; } };
++            receiver.put(0, 3);
++            if (base[0] !== 1 || receiver[0] !== 3) return false;
++
++            // Negative and non-integer keys still work through the handler.
++            object[-1] = 8;
++            if (object[-1] !== 8 || object["-1"] !== 8) return false;
++            return true;
++        })()
++    "#})]);
++}
++
++/// A named load on a `Proxy` misses the inline cache every time, so `run_loop` calls the proxy
++/// exotic get directly; the trap must still run with the proxy as the receiver.
++#[test]
++fn get_property_by_name_proxy_fast_path() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            let seenKey = null;
++            let seenReceiver = false;
++            const target = { a: 1 };
++            const proxy = new Proxy(target, {
++                get(t, key, receiver) {
++                    seenKey = key;
++                    seenReceiver = receiver === proxy;
++                    return t[key] * 2;
++                }
++            });
++            const value = proxy.a;
++            return value === 2 && seenKey === "a" && seenReceiver;
++        })()
++    "#})]);
++}
++
+ /// Two instance shapes reach one `this.x = ...` site, so the second transition must not evict
+ /// the first; every instance still gets its property.
+ #[test]
+@@ -1274,6 +1785,49 @@ fn set_name_fast_paths() {
+     ]);
+ }
+
++/// The string-keyed `GetPropertyByValue` fast path on ordinary own data properties, and the
++/// getter, prototype, index-like and exotic cases it has to leave to the handler.
++#[test]
++fn get_property_by_value_string_key_fast_path() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const object = { a: 1, b: 2 };
++            const key = "a";
++            if (object[key] !== 1) return false;
++            if (object["b"] !== 2) return false;
++            if (object["missing"] !== undefined) return false;
++
++            // A missing own property still finds the prototype chain.
++            const child = Object.create({ inherited: 3 });
++            child.own = 4;
++            if (child["inherited"] !== 3 || child["own"] !== 4) return false;
++
++            // A getter still runs.
++            let calls = 0;
++            const accessor = { get a() { calls += 1; return 5; } };
++            if (accessor["a"] !== 5 || calls !== 1) return false;
++
++            // An index-like string key goes through the indexed storage instead.
++            const indexed = {};
++            indexed[0] = "zero";
++            if (indexed["0"] !== "zero") return false;
++            const array = [10, 20];
++            if (array["1"] !== 20) return false;
++
++            // A `Proxy` answers through its trap.
++            const proxy = new Proxy({ x: 1 }, {
++                get(target, name) { return name === "x" ? 42 : target[name]; },
++            });
++            if (proxy["x"] !== 42) return false;
++
++            // A string wrapper keeps its indexed characters and its own `length`.
++            const wrapper = new String("ab");
++            if (wrapper["1"] !== "b" || wrapper["length"] !== 2) return false;
++            return true;
++        })()
++    "#})]);
++}
++
+ /// A collection reaches an object's properties and an array's elements only by tracing
+ /// through `NanBoxedValue`, while a register is held by the value stack's counted reference.
+ /// Every one of those values must survive a collection that runs mid-frame.
+@@ -1498,6 +2052,238 @@ fn native_frames_keep_their_stack_entries() {
+     )]);
+ }
+
++/// `SetPropertyByValue`'s dense numeric storages: an in-bounds `DenseF64`/`DenseI32` store is
++/// the same in-place write `set_dense_property` performs, and the storage-kind conversions it
++/// also performs still fall through to the handler.
++#[test]
++fn set_property_by_value_dense_numeric_paths() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (() => {
++                // `DenseI32` in bounds keeps the storage kind.
++                const ints = [1, 2, 3];
++                ints[1] = 20;
++                if (ints[1] !== 20 || ints.length !== 3) return 1;
++                // An integral `Float64` still fits the `DenseI32` slot.
++                ints[0] = 7.5 - 0.5;
++                if (ints[0] !== 7) return 2;
++                // A non-integral number converts the storage to `DenseF64`.
++                ints[0] = 2.5;
++                if (ints[0] !== 2.5) return 3;
++                // `DenseF64` in bounds, including `-0` and `NaN`.
++                const floats = [1.5, 2.5, 3.5];
++                floats[1] = 9.5;
++                if (floats[1] !== 9.5 || floats.length !== 3) return 4;
++                floats[0] = -0;
++                if (!Object.is(floats[0], -0)) return 5;
++                floats[2] = NaN;
++                if (!Number.isNaN(floats[2])) return 6;
++                floats[1] = 7;
++                if (floats[1] !== 7) return 7;
++                // A non-number converts `DenseF64` to `DenseElement`.
++                floats[1] = "x";
++                if (floats[1] !== "x") return 8;
++                // `DenseElement` in bounds replaces any value.
++                const mixed = ["a", 1, null];
++                mixed[1] = { tag: 1 };
++                if (mixed[1].tag !== 1 || mixed.length !== 3) return 9;
++                // A negative index is a named property, not a dense element.
++                const negative = [1, 2];
++                negative[-1] = 9;
++                if (negative[-1] !== 9 || negative.length !== 2) return 10;
++                // An index past the end creates a hole instead of a dense element.
++                const holed = [1, 2];
++                holed[4] = 5;
++                if (holed.length !== 5 || holed[4] !== 5) return 11;
++                if (Object.prototype.hasOwnProperty.call(holed, 2)) return 12;
++                return 0;
++            })()
++        "#},
++        JsValue::new(0),
++    )]);
++}
++
++/// `SetPropertyByValue`'s append case: a store one past the dense end inserts the element (and
++/// grows `length` when the index reaches it) exactly as `array_exotic_define_own_property`
++/// does, so `new Array(size)` stays dense through a sequential fill.
++#[test]
++fn set_property_by_value_dense_append_paths() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (() => {
++                // Appending keeps each storage kind and grows `length`.
++                const ints = [1, 2];
++                ints[2] = 3;
++                if (ints.length !== 3 || ints[2] !== 3) return 1;
++                const floats = [1.5];
++                floats[1] = 2.5;
++                if (floats.length !== 2 || floats[1] !== 2.5) return 2;
++                const mixed = ["a"];
++                mixed[1] = null;
++                if (mixed.length !== 2 || mixed[1] !== null) return 3;
++                // `new Array(5)` is dense with `length` 5, so a sequential fill appends below
++                // `length` without growing it or creating a hole.
++                const sized = new Array(5);
++                for (let i = 0; i < 5; i++) sized[i] = i * 2;
++                if (sized.length !== 5) return 4;
++                if (sized.join() !== "0,2,4,6,8") return 5;
++                if (!Object.prototype.hasOwnProperty.call(sized, 0)) return 6;
++                if (!Object.prototype.hasOwnProperty.call(sized, 4)) return 7;
++                // A fill at `length` grows it.
++                sized[5] = 10;
++                if (sized.length !== 6 || sized[5] !== 10) return 8;
++                // A float fill converts `DenseI32` to `DenseF64` and stays dense.
++                const floatSized = new Array(3);
++                for (let i = 0; i < 3; i++) floatSized[i] = i + 0.5;
++                if (floatSized.length !== 3 || floatSized[2] !== 2.5) return 9;
++                // Two past the end creates a hole, which the slow path handles.
++                const holed = [1];
++                holed[3] = 4;
++                if (holed.length !== 4 || holed[3] !== 4) return 10;
++                if (Object.prototype.hasOwnProperty.call(holed, 1)) return 11;
++                return 0;
++            })()
++        "#},
++        JsValue::new(0),
++    )]);
++}
++
++/// The append fast path's guards: a non-writable `length`, a sealed or frozen array, a setter
++/// or a non-writable data property on the prototype, a `String` object in the chain and a chain
++/// longer than the walk all have to reach the handler.
++#[test]
++fn set_property_by_value_dense_append_guards() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (() => {
++                // A non-writable `length` blocks a growing append; a sloppy store is a no-op.
++                const frozenLength = [1, 2];
++                Object.defineProperty(frozenLength, "length", { writable: false });
++                frozenLength[2] = 3;
++                if (frozenLength.length !== 2) return 1;
++                if (Object.prototype.hasOwnProperty.call(frozenLength, 2)) return 2;
++                // An in-bounds write still succeeds.
++                frozenLength[0] = 9;
++                if (frozenLength[0] !== 9) return 3;
++                // A write below `length` succeeds too, even with a non-writable `length`.
++                const sizedFrozenLength = new Array(5);
++                Object.defineProperty(sizedFrozenLength, "length", { writable: false });
++                sizedFrozenLength[0] = 7;
++                if (sizedFrozenLength[0] !== 7 || sizedFrozenLength.length !== 5) return 4;
++                // Sealed: not extensible, so the append fails silently.
++                const sealed = Object.seal(["a"]);
++                sealed[1] = "b";
++                if (sealed.length !== 1) return 5;
++                if (Object.prototype.hasOwnProperty.call(sealed, 1)) return 6;
++                sealed[0] = "z";
++                if (sealed[0] !== "z") return 7;
++                // Frozen: the element is non-writable, so a strict store throws.
++                const frozen = Object.freeze(["a"]);
++                let threw = false;
++                try { (function () { "use strict"; frozen[0] = "b"; })(); }
++                catch (e) { threw = e instanceof TypeError; }
++                if (!threw || frozen[0] !== "a") return 8;
++                // A setter on the prototype wins over creating the own element.
++                let seen = null;
++                Object.defineProperty(Array.prototype, "1", {
++                    set(value) { seen = value; }, configurable: true,
++                });
++                const withSetter = ["a"];
++                withSetter[1] = "b";
++                if (seen !== "b" || withSetter.length !== 1) return 9;
++                if (Object.prototype.hasOwnProperty.call(withSetter, 1)) return 10;
++                delete Array.prototype[1];
++                // A non-writable data property on the prototype blocks the append too.
++                Object.defineProperty(Array.prototype, "0", {
++                    value: "locked", writable: false, configurable: true,
++                });
++                const shadowed = [];
++                shadowed[0] = "x";
++                if (shadowed.length !== 0) return 11;
++                if (Object.prototype.hasOwnProperty.call(shadowed, 0)) return 12;
++                if (shadowed[0] !== "locked") return 13;
++                delete Array.prototype[0];
++                // A `String` object in the prototype chain answers the index from its data.
++                const stringProto = new String("ab");
++                const chained = [];
++                Object.setPrototypeOf(chained, stringProto);
++                chained[0] = "x";
++                if (chained.length !== 0) return 14;
++                if (Object.prototype.hasOwnProperty.call(chained, 0)) return 15;
++                if (chained[0] !== "a") return 16;
++                // A chain longer than the walk falls through and still appends.
++                let deep = [];
++                let current = deep;
++                for (let i = 0; i < 6; i++) {
++                    const next = [];
++                    Object.setPrototypeOf(next, current);
++                    current = next;
++                }
++                current[0] = "deep";
++                if (current.length !== 1 || current[0] !== "deep") return 17;
++                return 0;
++            })()
++        "#},
++        JsValue::new(0),
++    )]);
++}
++
++/// `GetPropertyByValuePush` shares the dense and `TypedArray` element reads of
++/// `GetPropertyByValue`; a hole, a prototype getter and an object key still reach the handler.
++#[test]
++fn get_property_by_value_push_paths() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (() => {
++                // A dense element feeds the compound assignment and the update operators.
++                const ints = [1, 2, 3];
++                ints[1] += 10;
++                if (ints[1] !== 12 || ints.length !== 3) return 1;
++                const floats = [1.5, 2.5];
++                floats[0] *= 2;
++                if (floats[0] !== 3) return 2;
++                const post = [4];
++                if (post[0]++ !== 4 || post[0] !== 5) return 3;
++                const pre = [4];
++                if (++pre[0] !== 5 || pre[0] !== 5) return 4;
++                // A `TypedArray` element read and write.
++                const typed = new Int32Array([1, 2, 3]);
++                typed[1] += 5;
++                if (typed[1] !== 7) return 5;
++                // A hole has no dense element, so the prototype value is read.
++                const holed = [1, , 3];
++                Array.prototype[1] = 10;
++                holed[1] += 1;
++                const holedValue = holed[1];
++                delete Array.prototype[1];
++                if (holedValue !== 11) return 6;
++                // A getter and setter on the prototype serve the whole compound assignment.
++                const holeAccessor = [1, , 3];
++                let gets = 0;
++                let setValue = null;
++                Object.defineProperty(Array.prototype, "1", {
++                    get() { gets++; return 5; },
++                    set(value) { setValue = value; },
++                    configurable: true,
++                });
++                holeAccessor[1] += 1;
++                const readBack = holeAccessor[1];
++                delete Array.prototype[1];
++                if (gets !== 2 || setValue !== 6 || readBack !== 5) return 7;
++                if (Object.prototype.hasOwnProperty.call(holeAccessor, 1)) return 8;
++                // An object key converts through `toString` exactly once, before the write.
++                const keyed = { 1: 1 };
++                let conversions = 0;
++                const key = { toString() { conversions++; return "1"; } };
++                keyed[key] += 1;
++                if (conversions !== 1 || keyed[1] !== 2) return 9;
++                return 0;
++            })()
++        "#},
++        JsValue::new(0),
++    )]);
++}
++
+ /// `GetNameGlobal`'s handler ignores stale prototype slots: a `with` scope forces the handler
+ /// instead of `run_loop`'s inline read, and deleting the prototype property must not read a
+ /// replacement or index past the prototype storage.
