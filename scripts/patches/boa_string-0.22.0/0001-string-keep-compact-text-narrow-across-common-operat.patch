@@ -1,0 +1,3066 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 16 Dec 2026 14:44:19 +0000
+Subject: [PATCH] string: keep compact text narrow across common operations
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Static strings and Latin-1 data should not pay for a wide allocation or generic dispatch. Use the same code-unit semantics for comparisons, hashing, concatenation and search, including lone surrogates.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/builder.rs         |   17 +-
+ src/common.rs          |  281 ++++++++-
+ src/lib.rs             |  512 ++++++++++++++---
+ src/str.rs             |  378 +++++++++++-
+ src/tests.rs           | 1236 ++++++++++++++++++++++++++++++++++++++++
+ src/vtable/mod.rs      |   18 +-
+ src/vtable/sequence.rs |   77 +--
+ src/vtable/slice.rs    |   30 +-
+ src/vtable/static.rs   |    9 +-
+ 9 files changed, 2380 insertions(+), 178 deletions(-)
+
+diff --git a/src/builder.rs b/src/builder.rs
+index 96220f5..1d5b344 100644
+--- a/src/builder.rs
++++ b/src/builder.rs
+@@ -343,9 +343,9 @@ impl<D: InternalStringType> JsStringBuilder<D> {
+         }
+         let len = self.len();
+
+-        // Shrink to fit the length.
+-        if len != self.capacity() {
+-            let layout = Self::new_layout(self.len());
++        // Shrink to fit the length, unless the padded allocation layout is already exact.
++        let layout = Self::new_layout(len);
++        if layout.size() != Self::new_layout(self.capacity()).size() {
+             self.allocate_inner(layout);
+         }
+
+@@ -513,7 +513,7 @@ impl JsStringBuilder<Latin1> {
+     #[inline]
+     #[must_use]
+     pub fn is_ascii(&self) -> bool {
+-        self.as_slice().is_ascii()
++        crate::str::is_ascii_bytes(self.as_slice())
+     }
+ }
+
+@@ -576,6 +576,15 @@ impl Latin1JsStringBuilder {
+     pub unsafe fn build_as_latin1(self) -> JsString {
+         self.build_inner()
+     }
++
++    /// Builds a Latin-1 encoded `JsString` from this builder.
++    ///
++    /// Every `u8` is a valid Latin-1 code unit, so no encoding check is needed.
++    #[inline]
++    #[must_use]
++    pub fn build_latin1(self) -> JsString {
++        self.build_inner()
++    }
+ }
+
+ /// **`UTF-16`** encoded `JsStringBuilder`
+diff --git a/src/common.rs b/src/common.rs
+index bf6e0e1..12097a1 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -1,10 +1,8 @@
+ //! List of commonly used strings in Javascript code.
+
+ use super::JsString;
+-use crate::{JsStr, StaticString};
++use crate::{JsStr, JsStrVariant, StaticString};
+ use pastey::paste;
+-use rustc_hash::FxHashMap;
+-use std::sync::LazyLock;
+
+ macro_rules! well_known_statics {
+     ( $( $(#[$attr:meta])* ($name:ident, $string:literal) ),+$(,)? ) => {
+@@ -64,12 +62,11 @@ impl StaticJsStrings {
+     #[inline]
+     #[must_use]
+     pub fn get_string(string: &JsStr<'_>) -> Option<JsString> {
+-        if string.len() > MAX_STATIC_LENGTH {
+-            return None;
++        match Self::find_static(string) {
++            StaticLookup::Empty => Some(Self::EMPTY_STRING),
++            StaticLookup::Found(static_str) => Some(JsString::from_static(static_str)),
++            StaticLookup::Missing => None,
+         }
+-
+-        let static_str = *RAW_STATICS_CACHE.get(string)?;
+-        Some(JsString::from_static(static_str))
+     }
+
+     /// Gets the `JsStr` corresponding to `string`, or `None` if the string
+@@ -77,11 +74,72 @@ impl StaticJsStrings {
+     #[inline]
+     #[must_use]
+     pub fn get_js_str(string: &JsStr<'_>) -> Option<JsStr<'static>> {
+-        if string.len() > MAX_STATIC_LENGTH {
+-            return None;
++        match Self::find_static(string) {
++            StaticLookup::Empty => Some(JsStr::EMPTY),
++            StaticLookup::Found(static_str) => Some(static_str.str),
++            StaticLookup::Missing => None,
++        }
++    }
++
++    /// Rejects a non-empty Latin1 string that cannot match any `RAW_STATICS` entry.
++    ///
++    /// Only the length, first byte and last byte are checked against the static masks, so
++    /// callers can skip building or hashing a candidate that cannot be static.
++    #[inline(always)]
++    #[must_use]
++    pub(crate) fn might_be_static_latin1(len: usize, first: u8, last: u8) -> bool {
++        len <= MAX_STATIC_LENGTH
++            && first < 128
++            && (STATIC_FIRST_LEN_MASK[usize::from(first)] & (1u64 << len)) != 0
++            && last < 128
++            && (STATIC_LAST_ASCII_MASK & (1u128 << last)) != 0
++    }
++
++    /// Classifies `string` as empty, static, or not static.
++    #[inline]
++    fn find_static(string: &JsStr<'_>) -> StaticLookup {
++        let (len, first, last, second) = match string.variant() {
++            JsStrVariant::Latin1(bytes) => {
++                let len = bytes.len();
++                if len == 0 {
++                    return StaticLookup::Empty;
++                }
++                if len > MAX_STATIC_LENGTH {
++                    return StaticLookup::Missing;
++                }
++                let second = if len >= 2 { u16::from(bytes[1]) } else { 0 };
++                (len, u16::from(bytes[0]), u16::from(bytes[len - 1]), second)
++            }
++            JsStrVariant::Utf16(units) => {
++                let len = units.len();
++                if len == 0 {
++                    return StaticLookup::Empty;
++                }
++                if len > MAX_STATIC_LENGTH {
++                    return StaticLookup::Missing;
++                }
++                let second = if len >= 2 { units[1] } else { 0 };
++                (len, units[0], units[len - 1], second)
++            }
++        };
++
++        // Every static string is ASCII, so the first, second and last code units index the masks.
++        if (STATIC_LEN_MASK & (1u64 << len)) == 0
++            || first >= 128
++            || (STATIC_FIRST_LEN_MASK[usize::from(first)] & (1u64 << len)) == 0
++            || last >= 128
++            || (STATIC_LAST_ASCII_MASK & (1u128 << last)) == 0
++            || (len >= 2
++                && (second >= 128
++                    || (STATIC_FIRST_SECOND_MASK[usize::from(first)] & (1u64 << (second & 63))) == 0))
++        {
++            return StaticLookup::Missing;
+         }
+
+-        Some(RAW_STATICS_CACHE.get(string)?.str)
++        match lookup_static_candidate(string) {
++            Some(static_str) => StaticLookup::Found(static_str),
++            None => StaticLookup::Missing,
++        }
+     }
+
+     // Some consts are only used on certain features, which triggers the unused lint.
+@@ -214,7 +272,18 @@ impl StaticJsStrings {
+     }
+ }
+
+-const MAX_STATIC_LENGTH: usize = {
++/// Result of the inline static-string filter.
++#[derive(Clone, Copy)]
++enum StaticLookup {
++    /// The string is empty and maps to the static empty string.
++    Empty,
++    /// The string matched a `RAW_STATICS` entry.
++    Found(&'static StaticString),
++    /// The string is not in `RAW_STATICS`.
++    Missing,
++}
++
++pub(crate) const MAX_STATIC_LENGTH: usize = {
+     let mut max = 0;
+     let mut i = 0;
+     while i < RAW_STATICS.len() {
+@@ -227,12 +296,192 @@ const MAX_STATIC_LENGTH: usize = {
+     max
+ };
+
+-/// Map from a `JsStr` to its corresponding `StaticJsString`.
+-static RAW_STATICS_CACHE: LazyLock<FxHashMap<JsStr<'static>, &'static StaticString>> =
+-    LazyLock::new(|| RAW_STATICS.iter().map(|s| (s.str, s)).collect());
++/// Bit `len` is set when a non-empty `RAW_STATICS` entry has length `len`.
++const STATIC_LEN_MASK: u64 = {
++    let mut mask = 0u64;
++    let mut i = 0;
++    while i < RAW_STATICS.len() {
++        let Some(bytes) = RAW_STATICS[i].str.as_latin1() else {
++            panic!("all static strings are latin1 encoded");
++        };
++        let len = bytes.len();
++        if len > 0 {
++            assert!(len < 64, "every static string must be shorter than 64");
++            mask |= 1u64 << len;
++        }
++        i += 1;
++    }
++    mask
++};
++
++/// Bit `b` is set when a non-empty `RAW_STATICS` entry ends with the ASCII byte `b`.
++const STATIC_LAST_ASCII_MASK: u128 = {
++    let mut mask = 0u128;
++    let mut i = 0;
++    while i < RAW_STATICS.len() {
++        let Some(bytes) = RAW_STATICS[i].str.as_latin1() else {
++            panic!("all static strings are latin1 encoded");
++        };
++        let len = bytes.len();
++        if len > 0 {
++            let last = bytes[len - 1];
++            assert!(last < 128, "every static string must be ASCII");
++            mask |= 1u128 << last;
++        }
++        i += 1;
++    }
++    mask
++};
++
++/// Bit `len` of `STATIC_FIRST_LEN_MASK[first]` is set when a `RAW_STATICS` entry of length `len`
++/// starts with the code unit `first`, so `get_string`/`get_js_str` can reject almost every
++/// non-static string without hashing it or touching `RAW_STATICS_CACHE`.
++// `usize::from` is not const-stable, so this needs the widening cast.
++#[allow(clippy::cast_lossless)]
++const STATIC_FIRST_LEN_MASK: [u64; 128] = {
++    let mut mask = [0u64; 128];
++    let mut i = 0;
++    while i < RAW_STATICS.len() {
++        let Some(bytes) = RAW_STATICS[i].str.as_latin1() else {
++            panic!("all static strings are latin1 encoded");
++        };
++        let len = bytes.len();
++        // The mask is indexed by the first code unit and shifted by the length, so both must fit.
++        if len > 0 {
++            assert!(
++                bytes[0] < 128,
++                "every static string must start with an ASCII code unit"
++            );
++            assert!(len < 64, "every static string must be shorter than 64");
++            mask[bytes[0] as usize] |= 1u64 << len;
++        }
++        let mut j = 0;
++        while j < len {
++            assert!(bytes[j] < 128, "every static string must be ASCII");
++            j += 1;
++        }
++        i += 1;
++    }
++    mask
++};
++
++/// Bit `b` of `STATIC_FIRST_SECOND_MASK[first]` is set when a static string starts with the
++/// ASCII bytes `first` and `b & 63`, so `get_string`/`get_js_str` reject most non-static
++/// two-or-more-character strings before hashing them.
++#[allow(clippy::cast_lossless)]
++const STATIC_FIRST_SECOND_MASK: [u64; 128] = {
++    let mut mask = [0u64; 128];
++    let mut i = 0;
++    while i < RAW_STATICS.len() {
++        let Some(bytes) = RAW_STATICS[i].str.as_latin1() else {
++            panic!("all static strings are latin1 encoded");
++        };
++        if bytes.len() >= 2 {
++            assert!(bytes[0] < 128, "every static string must be ASCII");
++            assert!(bytes[1] < 128, "every static string must be ASCII");
++            mask[bytes[0] as usize] |= 1u64 << (bytes[1] & 63);
++        }
++        i += 1;
++    }
++    mask
++};
++
++/// Const open-addressed table from static string hash to its `RAW_STATICS` index.
++const STATIC_LOOKUP_BITS: u32 = 11;
++const STATIC_LOOKUP_LEN: usize = 1 << STATIC_LOOKUP_BITS;
++const STATIC_LOOKUP_MASK: usize = STATIC_LOOKUP_LEN - 1;
++const EMPTY_LOOKUP_SLOT: u16 = u16::MAX;
++
++const STATIC_HASH_MULTIPLIER: u64 = 0x517c_c1b7_2722_0a95;
++
++#[inline]
++const fn mix_static_hash(hash: u64, word: u64) -> u64 {
++    (hash.rotate_left(5) ^ word).wrapping_mul(STATIC_HASH_MULTIPLIER)
++}
++
++#[allow(clippy::cast_lossless)]
++const fn static_hash_latin1(bytes: &[u8]) -> u64 {
++    let len = bytes.len();
++    let mut hash = len as u64;
++    let mut i = 0;
++    while i + 4 <= len {
++        let word = (bytes[i] as u64)
++            | ((bytes[i + 1] as u64) << 16)
++            | ((bytes[i + 2] as u64) << 32)
++            | ((bytes[i + 3] as u64) << 48);
++        hash = mix_static_hash(hash, word);
++        i += 4;
++    }
++    while i < len {
++        hash = mix_static_hash(hash, bytes[i] as u64);
++        i += 1;
++    }
++    hash ^ (hash >> 32)
++}
++
++#[allow(clippy::cast_lossless)]
++const fn static_hash_utf16(units: &[u16]) -> u64 {
++    let len = units.len();
++    let mut hash = len as u64;
++    let mut i = 0;
++    while i + 4 <= len {
++        let word = (units[i] as u64)
++            | ((units[i + 1] as u64) << 16)
++            | ((units[i + 2] as u64) << 32)
++            | ((units[i + 3] as u64) << 48);
++        hash = mix_static_hash(hash, word);
++        i += 4;
++    }
++    while i < len {
++        hash = mix_static_hash(hash, units[i] as u64);
++        i += 1;
++    }
++    hash ^ (hash >> 32)
++}
++
++#[allow(clippy::cast_lossless, clippy::cast_possible_truncation)]
++const STATIC_LOOKUP: [u16; STATIC_LOOKUP_LEN] = {
++    assert!(RAW_STATICS.len() < EMPTY_LOOKUP_SLOT as usize);
++    let mut table = [EMPTY_LOOKUP_SLOT; STATIC_LOOKUP_LEN];
++    let mut i = 0;
++    while i < RAW_STATICS.len() {
++        let Some(bytes) = RAW_STATICS[i].str.as_latin1() else {
++            panic!("all static strings are latin1 encoded");
++        };
++        let mut slot = (static_hash_latin1(bytes) as usize) & STATIC_LOOKUP_MASK;
++        while table[slot] != EMPTY_LOOKUP_SLOT {
++            slot = (slot + 1) & STATIC_LOOKUP_MASK;
++        }
++        table[slot] = i as u16;
++        i += 1;
++    }
++    table
++};
++
++/// Looks up a string that already passed the inline length/first-unit filter.
++#[inline(never)]
++#[allow(clippy::cast_possible_truncation)]
++fn lookup_static_candidate(string: &JsStr<'_>) -> Option<&'static StaticString> {
++    let hash = match string.variant() {
++        JsStrVariant::Latin1(bytes) => static_hash_latin1(bytes),
++        JsStrVariant::Utf16(units) => static_hash_utf16(units),
++    };
++    let mut slot = (hash as usize) & STATIC_LOOKUP_MASK;
++    loop {
++        let index = STATIC_LOOKUP[slot];
++        if index == EMPTY_LOOKUP_SLOT {
++            return None;
++        }
++        let candidate = &RAW_STATICS[usize::from(index)];
++        if candidate.str == *string {
++            return Some(candidate);
++        }
++        slot = (slot + 1) & STATIC_LOOKUP_MASK;
++    }
++}
+
+ /// Array of raw static strings that aren't reference counted.
+-const RAW_STATICS: &[StaticString] = &[
++pub(crate) const RAW_STATICS: &[StaticString] = &[
+     StaticString::new(JsStr::latin1("".as_bytes())),
+     // Well known symbols
+     StaticString::new(JsStr::latin1("Symbol.asyncIterator".as_bytes())),
+diff --git a/src/lib.rs b/src/lib.rs
+index 633cbcc..81e52eb 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -24,12 +24,18 @@ mod vtable;
+ #[cfg(test)]
+ mod tests;
+
++// Unit tests hash values with FxHasher; keep the dependency referenced in non-test builds.
++use rustc_hash as _;
++
+ use self::iter::Windows;
+ use crate::display::{JsStrDisplayEscaped, JsStrDisplayLossy, JsStringDebugInfo};
+ use crate::iter::CodePointsIter;
+ use crate::r#type::{Latin1, Utf16};
+ pub use crate::vtable::StaticString;
+-use crate::vtable::{SequenceString, SliceString};
++use crate::vtable::{
++    SequenceString, SliceString, seq_as_str, seq_clone, seq_drop, slice_as_str, slice_clone,
++    slice_drop, static_as_str,
++};
+ #[doc(inline)]
+ pub use crate::{
+     builder::{CommonJsStringBuilder, Latin1JsStringBuilder, Utf16JsStringBuilder},
+@@ -48,10 +54,21 @@ use std::{
+ };
+ use vtable::JsStringVTable;
+
++#[cold]
++#[inline(never)]
+ fn alloc_overflow() -> ! {
+     panic!("detected overflow during string allocation")
+ }
+
++/// Returns a `JsStr`'s code-unit length and whether it is Latin1 encoded.
++#[inline]
++fn str_len_and_latin1(string: JsStr<'_>) -> (usize, bool) {
++    match string.variant() {
++        JsStrVariant::Latin1(bytes) => (bytes.len(), true),
++        JsStrVariant::Utf16(units) => (units.len(), false),
++    }
++}
++
+ /// Helper function to check if a `char` is trimmable.
+ pub(crate) const fn is_trimmable_whitespace(c: char) -> bool {
+     // The rust implementation of `trim` does not regard the same characters whitespace as
+@@ -256,7 +273,7 @@ impl JsString {
+     #[inline]
+     #[must_use]
+     pub fn code_points(&self) -> CodePointsIter<'_> {
+-        (self.vtable().code_points)(self.ptr)
++        self.as_str().code_points()
+     }
+
+     /// Get the variant of this string.
+@@ -329,6 +346,13 @@ impl JsString {
+         self.len() == 0
+     }
+
++    /// Returns `true` if every code unit of the [`JsString`] is in the ASCII range (`<= 0x7F`).
++    #[inline]
++    #[must_use]
++    pub fn is_ascii(&self) -> bool {
++        self.as_str().is_ascii()
++    }
++
+     /// Convert the [`JsString`] into a [`Vec<U16>`].
+     #[inline]
+     #[must_use]
+@@ -619,14 +643,88 @@ impl JsString {
+     #[inline]
+     #[must_use]
+     pub fn as_str(&self) -> JsStr<'_> {
+-        (self.vtable().as_str)(self.ptr)
++        self.as_str_fast()
++    }
++
++    /// Heap-backed `as_str` dispatch, kept out of line to avoid inlining all three
++    /// heap string kinds into every `JsString` access.
++    #[inline(never)]
++    fn as_str_heap(&self, kind: JsStringKind) -> JsStr<'_> {
++        match kind {
++            JsStringKind::Static => static_as_str(self.ptr),
++            JsStringKind::Latin1Sequence => seq_as_str::<Latin1>(self.ptr),
++            JsStringKind::Utf16Sequence => seq_as_str::<Utf16>(self.ptr),
++            JsStringKind::Slice => slice_as_str(self.ptr),
++        }
++    }
++
++    /// Inline `as_str` dispatch for the common Latin-1 sequence kind.
++    #[inline(always)]
++    fn as_str_fast(&self) -> JsStr<'_> {
++        let kind = self.vtable().kind;
++        if kind == JsStringKind::Static {
++            return static_as_str(self.ptr);
++        }
++        if kind == JsStringKind::Latin1Sequence {
++            return seq_as_str::<Latin1>(self.ptr);
++        }
++        self.as_str_heap(kind)
+     }
+
+     /// Creates a new [`JsString`] from the concatenation of `x` and `y`.
+     #[inline]
+     #[must_use]
+     pub fn concat(x: JsStr<'_>, y: JsStr<'_>) -> Self {
+-        Self::concat_array(&[x, y])
++        match (x.variant(), y.variant()) {
++            (JsStrVariant::Latin1(x), JsStrVariant::Latin1(y)) => Self::concat_latin1(x, y),
++            _ => Self::concat_non_latin1(x, y),
++        }
++    }
++
++    /// Concatenates two Latin1 slices into one Latin1 string, interning if static.
++    #[inline]
++    fn concat_latin1(x: &[u8], y: &[u8]) -> Self {
++        if x.is_empty() {
++            return Self::from(JsStr::latin1(y));
++        }
++        if y.is_empty() {
++            return Self::from(JsStr::latin1(x));
++        }
++        Self::concat_latin1_pair(x, y)
++    }
++
++    /// Allocates one Latin1 sequence string and copies two non-empty Latin1 slices into it.
++    #[inline]
++    fn concat_latin1_pair(x: &[u8], y: &[u8]) -> Self {
++        let Some(full_count) = x.len().checked_add(y.len()) else {
++            alloc_overflow()
++        };
++        Self::from_latin1_with(full_count, |builder| {
++            builder.extend_from_slice(x);
++            builder.extend_from_slice(y);
++        })
++    }
++
++    /// Concatenation path for every pair that is not two Latin1 slices.
++    #[cold]
++    #[inline(never)]
++    fn concat_non_latin1(x: JsStr<'_>, y: JsStr<'_>) -> Self {
++        let (x_len, x_latin1) = str_len_and_latin1(x);
++        let (y_len, y_latin1) = str_len_and_latin1(y);
++        let latin1_encoding = x_latin1 && y_latin1;
++        let Some(full_count) = x_len.checked_add(y_len) else {
++            alloc_overflow()
++        };
++        if full_count == 0 {
++            return StaticJsStrings::EMPTY_STRING;
++        }
++        if x_len == 0 && latin1_encoding == y_latin1 {
++            return Self::from(y);
++        }
++        if y_len == 0 && latin1_encoding == x_latin1 {
++            return Self::from(x);
++        }
++        Self::concat_utf16_parts(&[x, y], full_count)
+     }
+
+     /// Creates a new [`JsString`] from the concatenation of every element of
+@@ -636,73 +734,143 @@ impl JsString {
+     pub fn concat_array(strings: &[JsStr<'_>]) -> Self {
+         let mut latin1_encoding = true;
+         let mut full_count = 0usize;
+-        for string in strings {
+-            let Some(sum) = full_count.checked_add(string.len()) else {
+-                alloc_overflow()
+-            };
+-            if !string.is_latin1() {
++        let mut single = None;
++        for &string in strings {
++            let (len, is_latin1) = str_len_and_latin1(string);
++            if !is_latin1 {
+                 latin1_encoding = false;
+             }
++            if len == 0 {
++                continue;
++            }
++            let Some(sum) = full_count.checked_add(len) else {
++                alloc_overflow()
++            };
++            single = if full_count == 0 { Some(string) } else { None };
+             full_count = sum;
+         }
+
+-        let (ptr, data_offset) = if latin1_encoding {
+-            let p = SequenceString::<Latin1>::allocate(full_count);
+-            (p.cast::<u8>(), size_of::<SequenceString<Latin1>>())
++        if full_count == 0 {
++            return StaticJsStrings::EMPTY_STRING;
++        }
++        if let Some(string) = single {
++            if latin1_encoding == string.is_latin1() {
++                return Self::from(string);
++            }
++        }
++
++        if latin1_encoding {
++            Self::concat_latin1_parts(strings, full_count)
+         } else {
+-            let p = SequenceString::<Utf16>::allocate(full_count);
+-            (p.cast::<u8>(), size_of::<SequenceString<Utf16>>())
+-        };
++            Self::concat_utf16_parts(strings, full_count)
++        }
++    }
+
+-        let string = {
+-            // SAFETY: `allocate_*_seq` guarantees that `ptr` is a valid pointer to a sequence string.
+-            let mut data = unsafe {
+-                let seq_ptr = ptr.as_ptr();
+-                seq_ptr.add(data_offset)
+-            };
++    /// Allocates one Latin1 sequence string and copies `strings` into it.
++    #[inline(never)]
++    fn concat_latin1_parts(strings: &[JsStr<'_>], full_count: usize) -> Self {
++        Self::from_latin1_with(full_count, |builder| {
+             for &string in strings {
+-                // SAFETY:
+-                // The sum of all `count` for each `string` equals `full_count`, and since we're
+-                // iteratively writing each of them to `data`, `copy_non_overlapping` always stays
+-                // in-bounds for `count` reads of each string and `full_count` writes to `data`.
+-                //
+-                // Each `string` must be properly aligned to be a valid slice, and `data` must be
+-                // properly aligned by `allocate_seq`.
+-                //
+-                // `allocate_seq` must return a valid pointer to newly allocated memory, meaning
+-                // `ptr` and all `string`s should never overlap.
+-                unsafe {
+-                    // NOTE: The alignment is checked when we allocate the array.
+-                    #[allow(clippy::cast_ptr_alignment)]
+-                    match (latin1_encoding, string.variant()) {
+-                        (true, JsStrVariant::Latin1(s)) => {
+-                            let count = s.len();
+-                            ptr::copy_nonoverlapping(s.as_ptr(), data.cast::<u8>(), count);
+-                            data = data.cast::<u8>().add(count).cast::<u8>();
+-                        }
+-                        (false, JsStrVariant::Latin1(s)) => {
+-                            let count = s.len();
+-                            for (i, byte) in s.iter().enumerate() {
+-                                *data.cast::<u16>().add(i) = u16::from(*byte);
+-                            }
+-                            data = data.cast::<u16>().add(count).cast::<u8>();
+-                        }
+-                        (false, JsStrVariant::Utf16(s)) => {
+-                            let count = s.len();
+-                            ptr::copy_nonoverlapping(s.as_ptr(), data.cast::<u16>(), count);
+-                            data = data.cast::<u16>().add(count).cast::<u8>();
+-                        }
+-                        (true, JsStrVariant::Utf16(_)) => {
+-                            unreachable!("Already checked that it's latin1 encoding")
+-                        }
+-                    }
++                let JsStrVariant::Latin1(bytes) = string.variant() else {
++                    unreachable!("Already checked that it's latin1 encoding");
++                };
++                if !bytes.is_empty() {
++                    builder.extend_from_slice(bytes);
+                 }
+             }
++        })
++    }
+
+-            Self { ptr: ptr.cast() }
+-        };
++    /// Concatenates Latin-1 byte slices into one Latin-1 string with a single allocation.
++    #[must_use]
++    pub fn concat_latin1_slices(parts: &[&[u8]]) -> Self {
++        let mut full_count = 0usize;
++        for &part in parts {
++            let Some(sum) = full_count.checked_add(part.len()) else {
++                alloc_overflow()
++            };
++            full_count = sum;
++        }
++        if full_count == 0 {
++            return StaticJsStrings::EMPTY_STRING;
++        }
++        Self::from_latin1_with(full_count, |builder| {
++            for &part in parts {
++                if !part.is_empty() {
++                    builder.extend_from_slice(part);
++                }
++            }
++        })
++    }
++
++    /// Builds a Latin-1 string of `len` bytes filled by `fill`, with one allocation.
++    ///
++    /// Interns the result when it matches a static string, like [`JsString::from`].
++    #[must_use]
++    pub fn from_latin1_with(
++        len: usize,
++        fill: impl FnOnce(&mut Latin1JsStringBuilder),
++    ) -> Self {
++        if len == 0 {
++            return StaticJsStrings::EMPTY_STRING;
++        }
++        let mut builder = Latin1JsStringBuilder::with_capacity(len);
++        fill(&mut builder);
++        debug_assert_eq!(builder.len(), len);
++        let string = builder.build_latin1();
++        if string.len() <= common::MAX_STATIC_LENGTH {
++            if let Some(static_string) = StaticJsStrings::get_string(&string.as_str()) {
++                return static_string;
++            }
++        }
++        string
++    }
++
++    /// Builds a Latin-1 string by mapping every byte of `bytes` through `map`.
++    #[must_use]
++    pub fn from_latin1_map(bytes: &[u8], mut map: impl FnMut(u8) -> u8) -> Self {
++        Self::from_latin1_with(bytes.len(), |builder| {
++            for chunk in bytes.chunks(64) {
++                let mut mapped = [0u8; 64];
++                for (out, &byte) in mapped.iter_mut().zip(chunk) {
++                    *out = map(byte);
++                }
++                builder.extend_from_slice(&mapped[..chunk.len()]);
++            }
++        })
++    }
+
+-        StaticJsStrings::get_string(&string.as_str()).unwrap_or(string)
++    /// Allocates one UTF-16 sequence string, widening and copying `strings` into it.
++    #[cold]
++    #[inline(never)]
++    #[allow(clippy::cast_ptr_alignment)]
++    fn concat_utf16_parts(strings: &[JsStr<'_>], full_count: usize) -> Self {
++        let ptr = SequenceString::<Utf16>::allocate(full_count);
++        let data_offset = size_of::<SequenceString<Utf16>>();
++        // SAFETY: `allocate` returns a sequence string with room for `full_count` u16 units.
++        let data: &mut [u16] = unsafe {
++            let seq_ptr = ptr.as_ptr().cast::<u8>().add(data_offset).cast::<u16>();
++            std::slice::from_raw_parts_mut(seq_ptr, full_count)
++        };
++        let mut offset = 0usize;
++        for &string in strings {
++            match string.variant() {
++                JsStrVariant::Latin1(bytes) => {
++                    for (i, &byte) in bytes.iter().enumerate() {
++                        data[offset + i] = u16::from(byte);
++                    }
++                    offset += bytes.len();
++                }
++                JsStrVariant::Utf16(units) => {
++                    let count = units.len();
++                    data[offset..offset + count].copy_from_slice(units);
++                    offset += count;
++                }
++            }
++        }
++        let string = Self { ptr: ptr.cast() };
++        let js_str = seq_as_str::<Utf16>(string.ptr);
++        StaticJsStrings::get_string(&js_str).unwrap_or(string)
+     }
+
+     /// Creates a new [`JsString`] from `data`, without checking if the string is in the interner.
+@@ -755,10 +923,98 @@ impl JsString {
+     }
+ }
+
++impl JsString {
++    /// Heap-backed clone dispatch, kept out of line so refcount bumps do not inline
++    /// into every `JsString` clone.
++    #[inline(never)]
++    fn clone_heap(&self, kind: JsStringKind) -> Self {
++        if kind == JsStringKind::Latin1Sequence {
++            return seq_clone::<Latin1>(self.ptr);
++        }
++        Self::clone_heap_other(self.ptr, kind)
++    }
++
++    /// Clones the rare UTF-16 sequence and slice kinds.
++    ///
++    /// Takes the pointer by value so callers never need an addressable `JsString` local.
++    #[cold]
++    #[inline(never)]
++    fn clone_heap_other(ptr: NonNull<JsStringVTable>, kind: JsStringKind) -> Self {
++        match kind {
++            JsStringKind::Static => Self { ptr },
++            JsStringKind::Latin1Sequence => seq_clone::<Latin1>(ptr),
++            JsStringKind::Utf16Sequence => seq_clone::<Utf16>(ptr),
++            JsStringKind::Slice => slice_clone(ptr),
++        }
++    }
++
++    /// Heap-backed drop dispatch, kept out of line so refcount decrements do not inline
++    /// into every `JsString` drop.
++    #[inline(never)]
++    fn drop_heap(&mut self, kind: JsStringKind) {
++        if kind == JsStringKind::Latin1Sequence {
++            seq_drop::<Latin1>(self.ptr);
++            return;
++        }
++        Self::drop_heap_other(self.ptr, kind);
++    }
++
++    /// Drops the rare UTF-16 sequence and slice kinds.
++    ///
++    /// Takes the pointer by value so callers never need an addressable `JsString` local.
++    #[cold]
++    #[inline(never)]
++    fn drop_heap_other(ptr: NonNull<JsStringVTable>, kind: JsStringKind) {
++        match kind {
++            JsStringKind::Static => {}
++            JsStringKind::Latin1Sequence => seq_drop::<Latin1>(ptr),
++            JsStringKind::Utf16Sequence => seq_drop::<Utf16>(ptr),
++            JsStringKind::Slice => slice_drop(ptr),
++        }
++    }
++
++    /// Clones the reference, inlining the common `Latin1Sequence` refcount bump.
++    ///
++    /// Equivalent to `Clone::clone`, but avoids the out-of-line heap dispatch for nan-boxed
++    /// `JsValue` copies.
++    #[inline(always)]
++    pub fn clone_ref(&self) -> Self {
++        let kind = self.vtable().kind;
++        if kind == JsStringKind::Latin1Sequence {
++            return seq_clone::<Latin1>(self.ptr);
++        }
++        if kind == JsStringKind::Static {
++            return Self { ptr: self.ptr };
++        }
++        Self::clone_heap_other(self.ptr, kind)
++    }
++
++    /// Drops the reference, inlining the common `Latin1Sequence` refcount decrement.
++    ///
++    /// Equivalent to dropping `self`, but avoids the out-of-line heap dispatch for nan-boxed
++    /// `JsValue` drops.
++    #[inline(always)]
++    pub fn drop_ref(self) {
++        let this = ManuallyDrop::new(self);
++        let kind = this.vtable().kind;
++        if kind == JsStringKind::Latin1Sequence {
++            seq_drop::<Latin1>(this.ptr);
++            return;
++        }
++        if kind != JsStringKind::Static {
++            Self::drop_heap_other(this.ptr, kind);
++        }
++    }
++}
++
+ impl Clone for JsString {
+     #[inline]
+     fn clone(&self) -> Self {
+-        (self.vtable().clone)(self.ptr)
++        let kind = self.vtable().kind;
++        if kind != JsStringKind::Static {
++            return self.clone_heap(kind);
++        }
++        Self { ptr: self.ptr }
+     }
+ }
+
+@@ -772,7 +1028,10 @@ impl Default for JsString {
+ impl Drop for JsString {
+     #[inline]
+     fn drop(&mut self) {
+-        (self.vtable().drop)(self.ptr);
++        let kind = self.vtable().kind;
++        if kind != JsStringKind::Static {
++            self.drop_heap(kind);
++        }
+     }
+ }
+
+@@ -811,28 +1070,67 @@ impl_from_number_for_js_string!(
+
+ impl From<&[u16]> for JsString {
+     #[inline]
++    #[allow(clippy::cast_possible_truncation)]
+     fn from(s: &[u16]) -> Self {
++        // OR-reduce first: all-Latin1 code units narrow to one byte each instead of widening.
++        let mut or = 0u16;
++        for &unit in s {
++            or |= unit;
++        }
++        if or <= 0xFF {
++            let bytes: Vec<u8> = s.iter().map(|&unit| unit as u8).collect();
++            let latin1 = JsStr::latin1(&bytes);
++            if or <= 0x7F {
++                return JsString::from_js_str(latin1);
++            }
++            return JsString::from_slice_skip_interning(latin1);
++        }
+         JsString::from_js_str(JsStr::utf16(s))
+     }
+ }
+
++impl From<Vec<u16>> for JsString {
++    #[inline]
++    fn from(s: Vec<u16>) -> Self {
++        Self::from(s.as_slice())
++    }
++}
++
++impl FromIterator<u16> for JsString {
++    #[inline]
++    fn from_iter<I: IntoIterator<Item = u16>>(iter: I) -> Self {
++        let units: Vec<u16> = iter.into_iter().collect();
++        Self::from(units.as_slice())
++    }
++}
++
+ impl From<&str> for JsString {
+     #[inline]
+     fn from(s: &str) -> Self {
+-        if s.is_ascii() {
++        if str::is_ascii_bytes(s.as_bytes()) {
+             let js_str = JsStr::latin1(s.as_bytes());
+-            return StaticJsStrings::get_string(&js_str)
+-                .unwrap_or_else(|| JsString::from_slice_skip_interning(js_str));
++            if let Some(static_string) = StaticJsStrings::get_string(&js_str) {
++                return static_string;
++            }
++            return JsString::from_slice_skip_interning(js_str);
+         }
++        Self::from_non_ascii_str(s)
++    }
++}
++
++impl JsString {
++    /// Builds a string from non-ASCII text, choosing Latin1 when every char fits.
++    #[cold]
++    #[inline(never)]
++    fn from_non_ascii_str(s: &str) -> Self {
+         // Non-ASCII but still Latin1-encodable (U+0080..=U+00FF): chars map 1-to-1 to u8.
+         if s.chars().all(|c| c as u32 <= 0xFF) {
+             let bytes: Vec<u8> = s.chars().map(|c| c as u8).collect();
+-            let js_str = JsStr::latin1(&bytes);
+-            return StaticJsStrings::get_string(&js_str)
+-                .unwrap_or_else(|| JsString::from_slice_skip_interning(js_str));
++            // Every static string is ASCII, so this non-ASCII string cannot be interned.
++            return Self::from_slice_skip_interning(JsStr::latin1(&bytes));
+         }
+-        let s = s.encode_utf16().collect::<Vec<_>>();
+-        JsString::from_slice_skip_interning(JsStr::utf16(&s[..]))
++        let units = s.encode_utf16().collect::<Vec<_>>();
++        Self::from_slice_skip_interning(JsStr::utf16(&units))
+     }
+ }
+
+@@ -899,14 +1197,75 @@ impl PartialOrd for JsStr<'_> {
+ impl Ord for JsString {
+     #[inline]
+     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
++        // Strings are immutable, so the same pointer implies the same contents.
++        if self.ptr == other.ptr {
++            return std::cmp::Ordering::Equal;
++        }
+         self.as_str().cmp(&other.as_str())
+     }
+ }
+
++/// Returns the Latin1 bytes of a `Static` or `Latin1Sequence` string, if it has any.
++#[inline]
++fn latin1_string_bytes(ptr: NonNull<JsStringVTable>, kind: JsStringKind) -> Option<&'static [u8]> {
++    if kind == JsStringKind::Latin1Sequence {
++        match seq_as_str::<Latin1>(ptr).variant() {
++            JsStrVariant::Latin1(bytes) => Some(bytes),
++            JsStrVariant::Utf16(_) => None,
++        }
++    } else {
++        match static_as_str(ptr).variant() {
++            JsStrVariant::Latin1(bytes) => Some(bytes),
++            JsStrVariant::Utf16(_) => None,
++        }
++    }
++}
++
++impl JsString {
++    /// Content comparison for distinct allocations, kept out of line so `PartialEq::eq` stays a
++    /// pointer and length check that LLVM inlines into every caller.
++    ///
++    /// The caller has already checked `self.ptr != other.ptr` and `self.len() == other.len()`.
++    #[inline(never)]
++    fn eq_slow(&self, other: &Self) -> bool {
++        let lhs_kind = self.kind();
++        let rhs_kind = other.kind();
++        let lhs_latin1 = matches!(
++            lhs_kind,
++            JsStringKind::Latin1Sequence | JsStringKind::Static
++        );
++        let rhs_latin1 = matches!(
++            rhs_kind,
++            JsStringKind::Latin1Sequence | JsStringKind::Static
++        );
++        if lhs_latin1 && rhs_latin1 {
++            if let (Some(lhs), Some(rhs)) = (
++                latin1_string_bytes(self.ptr, lhs_kind),
++                latin1_string_bytes(other.ptr, rhs_kind),
++            ) {
++                if lhs.is_empty() {
++                    return true;
++                }
++                return str::latin1_eq_bytes(lhs, rhs);
++            }
++        }
++        self.as_str() == other.as_str()
++    }
++}
++
+ impl PartialEq for JsString {
+-    #[inline]
++    #[inline(always)]
+     fn eq(&self, other: &Self) -> bool {
+-        self.as_str() == other.as_str()
++        // Strings are immutable, so the same pointer implies the same contents.
++        if self.ptr == other.ptr {
++            return true;
++        }
++        // `len` is a plain field of the embedded vtable header and counts code units, so a
++        // length mismatch proves unequal contents without touching either payload.
++        if self.len() != other.len() {
++            return false;
++        }
++        self.eq_slow(other)
+     }
+ }
+
+@@ -997,6 +1356,9 @@ impl FromStr for JsString {
+     }
+ }
+
++/// Short Latin-1 ranges are copied into a sequence string instead of allocating a slice handle.
++const SHORT_SLICE_COPY_MAX: usize = 16;
++
+ /// Similar to [`std::ops::RangeBounds`] but custom implemented for getting direct indices.
+ // TODO: remove [`str::JsSliceIndex`] and rename this when `JsStr` is no more.
+ pub trait JsStringSliceIndex {
+@@ -1023,6 +1385,14 @@ macro_rules! impl_js_string_slice_index {
+
+                 if end > str.len() || start > end {
+                     None
++                } else if start == end {
++                    Some(StaticJsStrings::EMPTY_STRING)
++                } else if start == 0 && end == str.len() {
++                    Some(str.clone_ref())
++                } else if end - start <= SHORT_SLICE_COPY_MAX
++                    && let JsStrVariant::Latin1(bytes) = str.as_str().variant()
++                {
++                    Some(JsString::from(JsStr::latin1(&bytes[start..end])))
+                 } else {
+                     // SAFETY: we just checked the indices.
+                     Some(unsafe { JsString::slice_unchecked(str, start, end) })
+diff --git a/src/str.rs b/src/str.rs
+index 59e98d9..42eb7dd 100644
+--- a/src/str.rs
++++ b/src/str.rs
+@@ -2,6 +2,7 @@ use super::iter::{CodePointsIter, Windows};
+ use crate::{CodePoint, Iter, display::JsStrDisplayLossy, is_trimmable_whitespace};
+ use std::{
+     hash::{Hash, Hasher},
++    ptr,
+     slice::SliceIndex,
+ };
+
+@@ -25,8 +26,10 @@ impl JsStrVariant<'_> {
+ }
+
+ /// This is equivalent to Rust's `&str`.
++///
++/// A tagged fat pointer needs 12 bytes with 4-byte alignment, so no `#[repr(align(8))]`: it
++/// padded every `JsStr` to 16 bytes and forced 8-byte alignment on every containing struct.
+ #[derive(Clone, Copy)]
+-#[repr(align(8))]
+ pub struct JsStr<'a> {
+     inner: JsStrVariant<'a>,
+ }
+@@ -81,6 +84,16 @@ impl<'a> JsStr<'a> {
+         matches!(self.inner, JsStrVariant::Latin1(_))
+     }
+
++    /// Returns `true` if every code unit of the [`JsStr`] is in the ASCII range (`<= 0x7F`).
++    #[inline]
++    #[must_use]
++    pub fn is_ascii(&self) -> bool {
++        match self.variant() {
++            JsStrVariant::Latin1(bytes) => is_ascii_bytes(bytes),
++            JsStrVariant::Utf16(units) => units.iter().all(|&unit| unit <= 0x7F),
++        }
++    }
++
+     /// Returns [`u8`] slice if the [`JsStr`] is latin1 encoded, otherwise [`None`].
+     #[inline]
+     #[must_use]
+@@ -238,10 +251,101 @@ impl<'a> JsStr<'a> {
+         // a. Let candidate be the substring of string from i to i + searchLen.
+         // b. If candidate is the same sequence of code units as searchValue, return i.
+         // 8. Return -1.
+-        self.windows(search_value.len())
+-            .skip(from_index)
+-            .position(|s| s == search_value)
+-            .map(|i| i + from_index)
++        let m = search_value.len();
++
++        // `i` ranges over `from_index..=len - m` for every encoding pair, so check it once and let
++        // each arm scan code units directly instead of dispatching `JsStrVariant` per candidate.
++        if from_index > len || m > len - from_index {
++            return None;
++        }
++
++        match (self.variant(), search_value.variant()) {
++            (JsStrVariant::Latin1(hay), JsStrVariant::Latin1(needle)) => {
++                let slice = &hay[from_index..];
++
++                if m == 1 {
++                    return find_byte(slice, needle[0]).map(|i| from_index + i);
++                }
++
++                // Only starting positions where the whole needle fits can match.
++                let last_start = slice.len() - m;
++                let mut offset = 0;
++                while offset <= last_start {
++                    let pos = offset + find_byte(&slice[offset..=last_start], needle[0])?;
++                    // Reject on the last byte first; most candidates differ there or in the middle.
++                    if slice[pos + m - 1] == needle[m - 1]
++                        && slice[pos + 1..pos + m - 1] == needle[1..m - 1]
++                    {
++                        return Some(from_index + pos);
++                    }
++                    offset = pos + 1;
++                }
++                None
++            }
++            (JsStrVariant::Latin1(hay), JsStrVariant::Utf16(needle)) => {
++                // A Latin1 haystack only holds code units in `0..=0xFF`.
++                if needle.iter().any(|&unit| unit > 0xFF) {
++                    return None;
++                }
++                let Ok(first) = u8::try_from(needle[0]) else {
++                    return None;
++                };
++
++                let last_start = hay.len() - m;
++                let mut offset = from_index;
++                while offset <= last_start {
++                    let pos = offset + find_byte(&hay[offset..=last_start], first)?;
++                    if hay[pos + 1..pos + m]
++                        .iter()
++                        .copied()
++                        .map(u16::from)
++                        .eq(needle[1..].iter().copied())
++                    {
++                        return Some(pos);
++                    }
++                    offset = pos + 1;
++                }
++                None
++            }
++            (JsStrVariant::Utf16(hay), JsStrVariant::Latin1(needle)) => {
++                let first = u16::from(needle[0]);
++
++                let last_start = hay.len() - m;
++                let mut offset = from_index;
++                while offset <= last_start {
++                    let pos = offset
++                        + hay[offset..=last_start]
++                            .iter()
++                            .position(|&unit| unit == first)?;
++                    if hay[pos + 1..pos + m]
++                        .iter()
++                        .copied()
++                        .eq(needle[1..].iter().copied().map(u16::from))
++                    {
++                        return Some(pos);
++                    }
++                    offset = pos + 1;
++                }
++                None
++            }
++            (JsStrVariant::Utf16(hay), JsStrVariant::Utf16(needle)) => {
++                let first = needle[0];
++
++                let last_start = hay.len() - m;
++                let mut offset = from_index;
++                while offset <= last_start {
++                    let pos = offset
++                        + hay[offset..=last_start]
++                            .iter()
++                            .position(|&unit| unit == first)?;
++                    if hay[pos + 1..pos + m] == needle[1..] {
++                        return Some(pos);
++                    }
++                    offset = pos + 1;
++                }
++                None
++            }
++        }
+     }
+
+     /// Abstract operation `CodePointAt( string, position )`.
+@@ -422,6 +526,147 @@ impl<'a> JsStr<'a> {
+     }
+ }
+
++/// Returns `true` when every byte of a slice shorter than 8 bytes is ASCII.
++#[inline]
++fn short_is_ascii(bytes: &[u8]) -> bool {
++    const HIGH_BITS_U32: u32 = 0x8080_8080;
++    match bytes.len() {
++        0 => true,
++        1 => bytes[0] < 0x80,
++        2 => u16::from_le_bytes([bytes[0], bytes[1]]) & 0x8080 == 0,
++        3 => {
++            let head = u16::from_le_bytes([bytes[0], bytes[1]]);
++            let tail = u16::from_le_bytes([bytes[1], bytes[2]]);
++            (head | tail) & 0x8080 == 0
++        }
++        len => {
++            let head = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
++            let start = len - 4;
++            let tail = u32::from_le_bytes([
++                bytes[start],
++                bytes[start + 1],
++                bytes[start + 2],
++                bytes[start + 3],
++            ]);
++            (head | tail) & HIGH_BITS_U32 == 0
++        }
++    }
++}
++
++/// Returns `true` if every byte of `bytes` is in the ASCII range (`< 0x80`).
++///
++/// The wasm build ORs 16-byte chunks into one `v128` and checks the high bits once; other
++/// targets compare 8 bytes per step with a `u64` SWAR mask.
++#[inline]
++pub(crate) fn is_ascii_bytes(bytes: &[u8]) -> bool {
++    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
++
++    if bytes.len() < 8 {
++        return short_is_ascii(bytes);
++    }
++
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    {
++        use core::arch::wasm32::{u8x16_bitmask, u64x2, v128_or};
++
++        if bytes.len() < 16 {
++            let (words, tail) = bytes.as_chunks::<8>();
++            if let Some(&word) = words.first() {
++                if (u64::from_le_bytes(word) & HIGH_BITS) != 0 {
++                    return false;
++                }
++            }
++            return short_is_ascii(tail);
++        }
++        let (chunks, remainder) = bytes.as_chunks::<16>();
++        let mut acc = u64x2(0, 0);
++        for chunk in chunks {
++            let (words, _) = chunk.as_chunks::<8>();
++            let lo = u64::from_le_bytes(words[0]);
++            let hi = u64::from_le_bytes(words[1]);
++            acc = v128_or(acc, u64x2(lo, hi));
++        }
++        if u8x16_bitmask(acc) != 0 {
++            return false;
++        }
++        let (words, tail) = remainder.as_chunks::<8>();
++        if let Some(&word) = words.first() {
++            if (u64::from_le_bytes(word) & HIGH_BITS) != 0 {
++                return false;
++            }
++        }
++        short_is_ascii(tail)
++    }
++
++    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++    {
++        let (chunks, remainder) = bytes.as_chunks::<8>();
++        for chunk in chunks {
++            if (u64::from_le_bytes(*chunk) & HIGH_BITS) != 0 {
++                return false;
++            }
++        }
++        short_is_ascii(remainder)
++    }
++}
++
++/// Returns the index of the first occurrence of `b` in `hay`.
++///
++/// The wasm build compares 16 bytes per step; other targets use a byte loop that LLVM vectorizes.
++#[inline]
++fn find_byte(hay: &[u8], b: u8) -> Option<usize> {
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    {
++        use core::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat, u64x2};
++
++        const LANES: usize = 16;
++
++        let needle = u8x16_splat(b);
++        let (chunks, remainder) = hay.as_chunks::<LANES>();
++        for (idx, chunk) in chunks.iter().enumerate() {
++            let lo = u64::from_le_bytes([
++                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
++            ]);
++            let hi = u64::from_le_bytes([
++                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
++                chunk[15],
++            ]);
++            let mask = u8x16_bitmask(u8x16_eq(u64x2(lo, hi), needle));
++            if mask != 0 {
++                return Some(idx * LANES + mask.trailing_zeros() as usize);
++            }
++        }
++        remainder
++            .iter()
++            .position(|&x| x == b)
++            .map(|i| chunks.len() * LANES + i)
++    }
++    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++    {
++        hay.iter().position(|&x| x == b)
++    }
++}
++
++/// Feeds `units` to `state` in `u64` words of four 16-bit code units, then a `u16` per remaining
++/// code unit.
++///
++/// `Latin1` and `Utf16` strings with the same characters must write the exact same word stream,
++/// so the packing is defined once here instead of once per encoding.
++#[inline]
++fn hash_code_units<H: Hasher, T: Copy>(units: &[T], to_u16: impl Fn(T) -> u16, state: &mut H) {
++    let (chunks, remainder) = units.as_chunks::<4>();
++    for &[a, b, c, d] in chunks {
++        let word = u64::from(to_u16(a))
++            | (u64::from(to_u16(b)) << 16)
++            | (u64::from(to_u16(c)) << 32)
++            | (u64::from(to_u16(d)) << 48);
++        state.write_u64(word);
++    }
++    for elem in remainder {
++        state.write_u16(to_u16(*elem));
++    }
++}
++
+ impl Hash for JsStr<'_> {
+     #[inline]
+     fn hash<H: Hasher>(&self, state: &mut H) {
+@@ -430,50 +675,143 @@ impl Hash for JsStr<'_> {
+         match self.variant() {
+             JsStrVariant::Latin1(s) => {
+                 state.write_usize(s.len());
+-                for elem in s {
+-                    state.write_u16(u16::from(*elem));
+-                }
++                hash_code_units(s, u16::from, state);
+             }
+             JsStrVariant::Utf16(s) => {
+                 state.write_usize(s.len());
+-                for elem in s {
+-                    state.write_u16(*elem);
+-                }
++                hash_code_units(s, |elem| elem, state);
+             }
+         }
+     }
+ }
+
++/// Compares code units of a Latin1 slice against a UTF-16 slice lexicographically.
++#[inline]
++fn cmp_latin1_utf16(latin1: &[u8], utf16: &[u16]) -> std::cmp::Ordering {
++    for (&byte, &unit) in latin1.iter().zip(utf16) {
++        let lhs = u16::from(byte);
++        if lhs != unit {
++            return lhs.cmp(&unit);
++        }
++    }
++    latin1.len().cmp(&utf16.len())
++}
++
+ impl Ord for JsStr<'_> {
+     #[inline]
+     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+         match (self.variant(), other.variant()) {
+             (JsStrVariant::Latin1(x), JsStrVariant::Latin1(y)) => x.cmp(y),
+             (JsStrVariant::Utf16(x), JsStrVariant::Utf16(y)) => x.cmp(y),
+-            _ => self.iter().cmp(other.iter()),
++            (JsStrVariant::Latin1(x), JsStrVariant::Utf16(y)) => cmp_latin1_utf16(x, y),
++            (JsStrVariant::Utf16(x), JsStrVariant::Latin1(y)) => cmp_latin1_utf16(y, x).reverse(),
+         }
+     }
+ }
+
+ impl Eq for JsStr<'_> {}
+
++/// Code-unit count at or below which equality compares fixed words instead of calling into
++/// `memcmp`, which costs more than two loads for short identifiers and property names.
++const SHORT_STRING_MAX_LEN: usize = 8;
++
++/// Reads four bytes at `start` as a little-endian word; the caller guarantees they are in bounds.
++#[inline]
++fn word_at(bytes: &[u8], start: usize) -> u32 {
++    u32::from_le_bytes(
++        bytes[start..start + 4]
++            .try_into()
++            .expect("caller checks the bounds"),
++    )
++}
++
++/// Compares the 4..=8 code units of two equal-length slices whose first unit already matched.
++///
++/// The head and tail words overlap, so two loads cover the whole slice without reading past it.
++#[inline]
++fn short_latin1_eq(lhs: &[u8], rhs: &[u8]) -> bool {
++    let len = lhs.len();
++    let head = word_at(lhs, 0) == word_at(rhs, 0);
++    let tail_start = len - 4;
++    head && word_at(lhs, tail_start) == word_at(rhs, tail_start)
++}
++
++/// Compares equal-length, non-empty, distinct Latin1 slices out of line so
++/// callers such as `Scope::find_pos_str` stay compact.
++#[inline(never)]
++pub(crate) fn latin1_eq_bytes(lhs: &[u8], rhs: &[u8]) -> bool {
++    // Same length, so a first-unit mismatch decides the comparison in one load.
++    if lhs[0] != rhs[0] {
++        return false;
++    }
++    let len = lhs.len();
++    if len <= SHORT_STRING_MAX_LEN {
++        return match len {
++            1 => true,
++            2 => lhs[1] == rhs[1],
++            3 => lhs[1] == rhs[1] && lhs[2] == rhs[2],
++            _ => short_latin1_eq(lhs, rhs),
++        };
++    }
++    lhs == rhs
++}
++
+ impl PartialEq for JsStr<'_> {
+     #[inline]
+     fn eq(&self, other: &Self) -> bool {
+         match (self.variant(), other.variant()) {
+-            (JsStrVariant::Latin1(lhs), JsStrVariant::Latin1(rhs)) => return lhs == rhs,
+-            (JsStrVariant::Utf16(lhs), JsStrVariant::Utf16(rhs)) => return lhs == rhs,
+-            _ => {}
++            (JsStrVariant::Latin1(lhs), JsStrVariant::Latin1(rhs)) => {
++                if lhs.len() != rhs.len() {
++                    return false;
++                }
++                if ptr::eq(lhs.as_ptr(), rhs.as_ptr()) || lhs.is_empty() {
++                    return true;
++                }
++                latin1_eq_bytes(lhs, rhs)
++            }
++            (lhs, rhs) => {
++                if lhs.len() != rhs.len() {
++                    return false;
++                }
++                eq_non_latin1(lhs, rhs)
++            }
+         }
+-        if self.len() != other.len() {
+-            return false;
++    }
++}
++
++/// Compares equal-length strings when at least one side is UTF-16.
++#[cold]
++#[inline(never)]
++fn eq_non_latin1(lhs: JsStrVariant<'_>, rhs: JsStrVariant<'_>) -> bool {
++    match (lhs, rhs) {
++        (JsStrVariant::Utf16(lhs), JsStrVariant::Utf16(rhs)) => {
++            if ptr::eq(lhs.as_ptr(), rhs.as_ptr()) || lhs.is_empty() {
++                return true;
++            }
++            if lhs[0] != rhs[0] {
++                return false;
++            }
++            lhs == rhs
+         }
+-        for (x, y) in self.iter().zip(other.iter()) {
+-            if x != y {
++        (JsStrVariant::Latin1(lhs), JsStrVariant::Utf16(rhs)) => {
++            if lhs.is_empty() {
++                return true;
++            }
++            if u16::from(lhs[0]) != rhs[0] {
+                 return false;
+             }
++            lhs.iter().copied().map(u16::from).eq(rhs.iter().copied())
+         }
+-        true
++        (JsStrVariant::Utf16(lhs), JsStrVariant::Latin1(rhs)) => {
++            if lhs.is_empty() {
++                return true;
++            }
++            if lhs[0] != u16::from(rhs[0]) {
++                return false;
++            }
++            lhs.iter().copied().eq(rhs.iter().copied().map(u16::from))
++        }
++        (JsStrVariant::Latin1(lhs), JsStrVariant::Latin1(rhs)) => lhs == rhs,
+     }
+ }
+
+diff --git a/src/tests.rs b/src/tests.rs
+index 0a4f80a..e6a32c5 100644
+--- a/src/tests.rs
++++ b/src/tests.rs
+@@ -565,3 +565,1239 @@ fn starts_with_and_ends_with_basic() {
+     assert!(!basic.starts_with(end_needle));
+     assert!(basic.ends_with(end_needle));
+ }
++
++#[test]
++fn hash_latin1_matches_utf16() {
++    // Covers empty, sub-word, word-aligned and multi-word lengths, plus every remainder size.
++    // The pattern includes non-ASCII Latin-1 code units (0x80..=0xFF).
++    let pattern: [u8; 8] = [0x00, 0x41, 0x80, 0xFF, 0x7F, 0xE9, 0x01, 0xBF];
++
++    for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 64] {
++        let bytes: Vec<u8> = pattern.iter().copied().cycle().take(len).collect();
++        let utf16: Vec<u16> = bytes.iter().copied().map(u16::from).collect();
++
++        assert_eq!(
++            hash_value(&JsStr::latin1(&bytes)),
++            hash_value(&JsStr::utf16(&utf16)),
++            "latin1 and utf16 hashes differ at len {len}"
++        );
++    }
++
++    // Every non-ASCII Latin-1 code unit at once, which is also word-aligned.
++    let all_high: Vec<u8> = (0x80u8..=0xFF).collect();
++    let all_high_utf16: Vec<u16> = all_high.iter().copied().map(u16::from).collect();
++    assert_eq!(
++        hash_value(&JsStr::latin1(&all_high)),
++        hash_value(&JsStr::utf16(&all_high_utf16))
++    );
++
++    // Negative control: the packed hash still depends on the code units themselves.
++    let mut swapped = pattern;
++    swapped.swap(0, 1);
++    assert_ne!(
++        hash_value(&JsStr::latin1(&pattern)),
++        hash_value(&JsStr::latin1(&swapped))
++    );
++    assert_ne!(
++        hash_value(&JsStr::utf16(
++            &pattern.iter().copied().map(u16::from).collect::<Vec<_>>()
++        )),
++        hash_value(&JsStr::utf16(
++            &swapped.iter().copied().map(u16::from).collect::<Vec<_>>()
++        ))
++    );
++}
++
++#[test]
++fn js_string_eq_and_ord_fast_paths() {
++    let s = JsString::from("fast path content");
++    let clone = s.clone();
++
++    // A clone shares the allocation, so equality and ordering short-circuit on the pointer.
++    assert!(!s.is_static());
++    assert_eq!(s.ptr.addr(), clone.ptr.addr());
++    assert_eq!(s, clone);
++    assert_eq!(s.cmp(&clone), std::cmp::Ordering::Equal);
++
++    // Equal content in distinct allocations must still compare equal.
++    let other = JsString::from("fast path content");
++    assert_ne!(s.ptr.addr(), other.ptr.addr());
++    assert_eq!(s, other);
++    assert_eq!(s.cmp(&other), std::cmp::Ordering::Equal);
++    assert_eq!(hash_value(&s), hash_value(&other));
++
++    // Distinct content in distinct allocations must not compare equal.
++    let longer = JsString::from("fast path content!");
++    assert_ne!(s, longer);
++    assert_eq!(s.cmp(&longer), std::cmp::Ordering::Less);
++    assert_eq!(longer.cmp(&s), std::cmp::Ordering::Greater);
++
++    // Slices are separate allocations whose ordering still follows their contents.
++    let base = JsString::from("fast path content");
++    let sliced = base.slice(0, 4);
++    assert_ne!(sliced.ptr.addr(), base.ptr.addr());
++    assert_eq!(sliced, JsString::from("fast"));
++    assert_eq!(
++        sliced.cmp(&JsString::from("fast")),
++        std::cmp::Ordering::Equal
++    );
++    assert_ne!(sliced, JsString::from("fasts"));
++    assert_ne!(sliced, JsString::from("fase"));
++
++    // Static strings share a pointer as well.
++    let empty = StaticJsStrings::EMPTY_STRING;
++    assert_eq!(empty, empty.clone());
++    assert_eq!(
++        empty.cmp(&StaticJsStrings::EMPTY_STRING),
++        std::cmp::Ordering::Equal
++    );
++}
++
++#[test]
++fn js_str_eq_fast_path() {
++    let bytes: &[u8] = b"pointer fast path";
++    let same = JsStr::latin1(bytes);
++    let same_again = JsStr::latin1(bytes);
++    let lhs_ptr = same.as_latin1().expect("latin1").as_ptr();
++    let rhs_ptr = same_again.as_latin1().expect("latin1").as_ptr();
++
++    // Same backing slice: equal through the pointer/length check.
++    assert_eq!(lhs_ptr, rhs_ptr);
++    assert_eq!(same, same_again);
++    assert_eq!(same_again, same);
++
++    // Same contents in a different allocation: equal through the slice comparison.
++    let owned = bytes.to_vec();
++    let copied = JsStr::latin1(&owned);
++    assert_ne!(lhs_ptr, copied.as_latin1().expect("latin1").as_ptr());
++    assert_eq!(same, copied);
++    assert_eq!(hash_value(&same), hash_value(&copied));
++
++    // Same start pointer with a different length must not take the fast path.
++    let shorter = JsStr::latin1(&bytes[..4]);
++    assert_eq!(shorter.as_latin1().expect("latin1").as_ptr(), lhs_ptr);
++    assert_ne!(shorter, same);
++    assert_ne!(same, shorter);
++
++    // Same length with different contents must not be equal.
++    assert_ne!(same, JsStr::latin1(b"pointer fast pasu"));
++
++    // Utf16 variants behave the same, and cross-variant equality still compares code units.
++    let utf16: Vec<u16> = bytes.iter().copied().map(u16::from).collect();
++    let utf16_str = JsStr::utf16(&utf16);
++    let utf16_same = JsStr::utf16(&utf16[..]);
++    assert_eq!(utf16_str, utf16_same);
++    assert_eq!(same, utf16_str);
++    assert_eq!(utf16_str, same);
++    assert_ne!(JsStr::utf16(&[0x41]), JsStr::utf16(&[0x42]));
++
++    // Empty slices of both variants are equal, and two empty latin1 slices share the dangling
++    // pointer without being different strings.
++    assert_eq!(JsStr::latin1(&[]), JsStr::latin1(&[]));
++    assert_eq!(JsStr::latin1(&[]), JsStr::utf16(&[]));
++}
++
++/// Lengths that exercise the empty, sub-word, word-aligned and wide-comparison equality paths.
++const EQ_TEST_LENS: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 32];
++
++/// Deterministic bytes, all distinct for `len <= 32`, so a change at any offset is visible.
++fn pattern_bytes(len: usize) -> Vec<u8> {
++    (0..len)
++        .map(|i| {
++            u8::try_from(i)
++                .expect("lengths are at most 32")
++                .wrapping_mul(37)
++                .wrapping_add(11)
++        })
++        .collect()
++}
++
++/// Offsets of the first, middle and last element of a non-empty slice.
++fn edge_offsets(len: usize) -> [usize; 3] {
++    [0, len / 2, len - 1]
++}
++
++#[test]
++fn js_str_eq_latin1_lengths_and_offsets() {
++    for len in EQ_TEST_LENS {
++        let bytes = pattern_bytes(len);
++        let copied = bytes.clone();
++
++        // Equal contents in distinct allocations are equal in both directions.
++        assert_eq!(JsStr::latin1(&bytes), JsStr::latin1(&copied), "len {len}");
++        assert_eq!(JsStr::latin1(&copied), JsStr::latin1(&bytes), "len {len}");
++
++        // The same backing slice takes the pointer fast path.
++        assert_eq!(JsStr::latin1(&bytes), JsStr::latin1(&bytes), "len {len}");
++
++        if len == 0 {
++            continue;
++        }
++
++        // Negative control: a same-length mismatch at the first, middle and last byte is rejected.
++        for offset in edge_offsets(len) {
++            let mut other = bytes.clone();
++            other[offset] = other[offset].wrapping_add(1);
++            assert_ne!(
++                JsStr::latin1(&bytes),
++                JsStr::latin1(&other),
++                "len {len} offset {offset}"
++            );
++            assert_ne!(
++                JsStr::latin1(&other),
++                JsStr::latin1(&bytes),
++                "len {len} offset {offset}"
++            );
++        }
++
++        // A different length is unequal even when the shared prefix matches.
++        let mut shorter = bytes.clone();
++        shorter.pop();
++        assert_ne!(JsStr::latin1(&bytes), JsStr::latin1(&shorter), "len {len}");
++        assert_ne!(JsStr::latin1(&shorter), JsStr::latin1(&bytes), "len {len}");
++    }
++}
++
++#[test]
++fn js_str_eq_utf16_lengths_and_offsets() {
++    for len in EQ_TEST_LENS {
++        let units: Vec<u16> = pattern_bytes(len).iter().copied().map(u16::from).collect();
++        let copied = units.clone();
++
++        assert_eq!(JsStr::utf16(&units), JsStr::utf16(&copied), "len {len}");
++        assert_eq!(JsStr::utf16(&copied), JsStr::utf16(&units), "len {len}");
++        assert_eq!(JsStr::utf16(&units), JsStr::utf16(&units), "len {len}");
++
++        if len == 0 {
++            continue;
++        }
++
++        // Negative control: a same-length mismatch at the first, middle and last unit is rejected.
++        for offset in edge_offsets(len) {
++            let mut other = units.clone();
++            other[offset] = other[offset].wrapping_add(1);
++            assert_ne!(
++                JsStr::utf16(&units),
++                JsStr::utf16(&other),
++                "len {len} offset {offset}"
++            );
++            assert_ne!(
++                JsStr::utf16(&other),
++                JsStr::utf16(&units),
++                "len {len} offset {offset}"
++            );
++        }
++
++        let mut shorter = units.clone();
++        shorter.pop();
++        assert_ne!(JsStr::utf16(&units), JsStr::utf16(&shorter), "len {len}");
++        assert_ne!(JsStr::utf16(&shorter), JsStr::utf16(&units), "len {len}");
++    }
++
++    // Surrogate pairs compare as code units, so a mismatch in the trailing surrogate is unequal.
++    let pair = [0xD83C, 0xDFB9, 0xD83C, 0xDFB6];
++    let mut other = pair;
++    other[3] = 0xDFB5;
++    assert_eq!(JsStr::utf16(&pair), JsStr::utf16(&pair));
++    assert_ne!(JsStr::utf16(&pair), JsStr::utf16(&other));
++}
++
++#[test]
++fn js_str_eq_cross_encoding() {
++    for len in EQ_TEST_LENS {
++        let bytes = pattern_bytes(len);
++        let units: Vec<u16> = bytes.iter().copied().map(u16::from).collect();
++
++        // Equal contents across encodings are equal in both directions.
++        assert_eq!(JsStr::latin1(&bytes), JsStr::utf16(&units), "len {len}");
++        assert_eq!(JsStr::utf16(&units), JsStr::latin1(&bytes), "len {len}");
++
++        if len == 0 {
++            continue;
++        }
++
++        // Negative control: a mismatch at the first and last code unit is rejected.
++        for offset in [0, len - 1] {
++            let mut other = units.clone();
++            other[offset] = other[offset].wrapping_add(1);
++            assert_ne!(
++                JsStr::latin1(&bytes),
++                JsStr::utf16(&other),
++                "len {len} offset {offset}"
++            );
++            assert_ne!(
++                JsStr::utf16(&other),
++                JsStr::latin1(&bytes),
++                "len {len} offset {offset}"
++            );
++        }
++    }
++
++    // A Latin1 code unit above ASCII still matches its UTF-16 counterpart.
++    let high = [0x80u8, 0xFF, 0x41];
++    let high_units: Vec<u16> = high.iter().copied().map(u16::from).collect();
++    assert_eq!(JsStr::latin1(&high), JsStr::utf16(&high_units));
++    assert_eq!(JsStr::utf16(&high_units), JsStr::latin1(&high));
++}
++
++#[test]
++fn js_string_eq_pointer_and_content_paths() {
++    // A clone shares the allocation, so equality short-circuits on the pointer.
++    let shared = JsString::from("SharedShape::lookup");
++    let clone = shared.clone();
++    assert_eq!(shared.ptr.addr(), clone.ptr.addr());
++    assert_eq!(shared, clone);
++    assert_eq!(clone, shared);
++
++    // Distinct allocations with equal content must still compare equal.
++    let first = JsString::from("wave six");
++    let second = JsString::from("wave six");
++    assert_ne!(first.ptr.addr(), second.ptr.addr());
++    assert_eq!(first, second);
++    assert_eq!(second, first);
++
++    // Negative control: same length, different content in distinct allocations.
++    let different = JsString::from("wave two");
++    assert_ne!(first, different);
++    assert_ne!(different, first);
++
++    // Slices are distinct allocations whose contents decide equality.
++    let base = JsString::from("0123456789abcdef");
++    let sliced = base.slice(4, 8);
++    assert_ne!(sliced.ptr.addr(), base.ptr.addr());
++    assert_eq!(sliced, JsString::from("4567"));
++    assert_ne!(sliced, JsString::from("4568"));
++    assert_ne!(sliced, JsString::from("567"));
++}
++
++/// Mirrors the length reject with the comparison inverted: it rejects equal lengths instead of
++/// unequal ones. Used only to prove that the polarity of the real check is load-bearing.
++fn inverted_len_reject_eq(a: &JsString, b: &JsString) -> bool {
++    if a.ptr == b.ptr {
++        return true;
++    }
++    if a.len() == b.len() {
++        return false;
++    }
++    a.as_str() == b.as_str()
++}
++
++#[test]
++fn js_string_eq_length_fast_reject() {
++    static STATIC_HELLO_WORLD: StaticString =
++        StaticString::new(JsStr::latin1("hello world".as_bytes()));
++    static STATIC_EMOJI: StaticString = StaticString::new(JsStr::utf16(&[0xD83C, 0xDFB9]));
++
++    let empty_static = StaticJsStrings::EMPTY_STRING;
++    // `JsString::from("")` and `slice(0, 0)` both return the static empty string, so allocate a
++    // zero-length heap string directly to get a distinct allocation.
++    let empty_heap = JsString::from_slice_skip_interning(JsStr::latin1(&[]));
++    assert!(!empty_heap.is_static());
++    assert_eq!(empty_heap.len(), 0);
++
++    let id = JsString::from("id");
++    let name = JsString::from("name");
++    let idle = JsString::from("idle");
++    let one_byte = JsString::from("a");
++    let heap_hello = JsString::from("hello");
++    let heap_ascii_triple = JsString::from("abc");
++    let emoji_pair = JsString::from(&[0xD83C, 0xDFB9]);
++    let emoji_quad = JsString::from(&[0xD83C, 0xDFB9, 0xD83C, 0xDFB6]);
++    let ascii_quad = JsString::from(&[0x61u16, 0x62, 0x63, 0x64]);
++    let static_latin1 = JsString::from_static(&STATIC_HELLO_WORLD);
++    let static_emoji = JsString::from_static(&STATIC_EMOJI);
++
++    // The reject is only sound if the cached vtable length equals the payload's code-unit count,
++    // for every variant and encoding.
++    for s in [
++        &empty_static,
++        &empty_heap,
++        &id,
++        &name,
++        &one_byte,
++        &heap_hello,
++        &heap_ascii_triple,
++        &emoji_pair,
++        &ascii_quad,
++        &static_latin1,
++        &static_emoji,
++    ] {
++        assert_eq!(s.len(), s.as_str().len());
++    }
++
++    // Distinct allocations with different lengths must be rejected in both directions.
++    let unequal: [(&JsString, &JsString, &str); 9] = [
++        (&id, &name, "latin1 heap, first code unit differs"),
++        (&id, &idle, "latin1 heap, shared prefix"),
++        (&emoji_pair, &emoji_quad, "utf16 heap"),
++        (&heap_ascii_triple, &ascii_quad, "cross-encoding heap"),
++        (&static_latin1, &heap_hello, "static latin1 vs heap"),
++        (&static_emoji, &heap_ascii_triple, "static utf16 vs heap latin1"),
++        (&empty_static, &one_byte, "static empty vs heap"),
++        (&empty_heap, &one_byte, "heap empty vs heap"),
++        (&empty_heap, &static_latin1, "heap empty vs static"),
++    ];
++    for (a, b, label) in unequal {
++        assert_ne!(a.ptr.addr(), b.ptr.addr(), "{label}: same allocation");
++        assert_ne!(a.len(), b.len(), "{label}: lengths must differ");
++        assert_ne!(a, b, "{label}: forward");
++        assert_ne!(b, a, "{label}: reverse");
++    }
++
++    // Negative control for the reject's polarity: on equal-length pairs the inverted check
++    // rejects what `PartialEq` must accept, so flipping the comparison fails this test.
++    let wave_six = JsString::from("wave six");
++    let wave_six_again = JsString::from("wave six");
++    let heap_hello_world = JsString::from("hello world");
++    let empty_heap_again = JsString::from_slice_skip_interning(JsStr::latin1(&[]));
++    let equal: [(&JsString, &JsString, &str); 4] = [
++        (&wave_six, &wave_six_again, "same-length heap"),
++        (&static_latin1, &heap_hello_world, "static latin1 vs heap"),
++        (&empty_static, &empty_heap, "static empty vs heap empty"),
++        (&empty_heap, &empty_heap_again, "heap empty vs heap empty"),
++    ];
++    for (a, b, label) in equal {
++        assert_ne!(a.ptr.addr(), b.ptr.addr(), "{label}: same allocation");
++        assert_eq!(a.len(), b.len(), "{label}: lengths must match");
++        assert_eq!(a, b, "{label}: forward");
++        assert_eq!(b, a, "{label}: reverse");
++        assert!(
++            !inverted_len_reject_eq(a, b),
++            "{label}: the inverted length check must reject an equal-length pair"
++        );
++    }
++
++    // Equal lengths with different content still reach the content comparison and stay unequal.
++    let wave_two = JsString::from("wave two");
++    assert_eq!(wave_six.len(), wave_two.len());
++    assert_ne!(wave_six, wave_two);
++    assert_ne!(wave_two, wave_six);
++
++    // The pointer fast path keeps winning over the length check for a shared allocation.
++    assert_eq!(wave_six, wave_six.clone());
++}
++
++/// Naive `StringIndexOf` over UTF-16 code units, used as the oracle for `JsStr::index_of`.
++fn reference_index_of(hay: &[u16], needle: &[u16], from_index: usize) -> Option<usize> {
++    if needle.is_empty() {
++        return (from_index <= hay.len()).then_some(from_index);
++    }
++    let (len, m) = (hay.len(), needle.len());
++    if from_index > len || m > len - from_index {
++        return None;
++    }
++    (from_index..=len - m).find(|&i| hay[i..i + m] == *needle)
++}
++
++#[test]
++fn index_of_matches_string_index_of_across_encodings() {
++    // Lengths that straddle the 16-byte SIMD chunk, its scalar tail and an exact multiple of it.
++    for hay_len in [15usize, 16, 17, 31, 32, 33, 64] {
++        for marker in [0usize, 15, 16, hay_len - 1] {
++            if marker >= hay_len {
++                continue;
++            }
++            let mut hay = vec![b'a'; hay_len];
++            hay[marker] = b'b';
++            let hay_units: Vec<u16> = hay.iter().copied().map(u16::from).collect();
++
++            let needles: [&[u8]; 7] = [b"b", b"aab", b"ba", b"c", b"a", b"aa", b"aaaab"];
++            for needle in needles {
++                let needle_units: Vec<u16> = needle.iter().copied().map(u16::from).collect();
++                for from_index in [0usize, 1, 15, 16, 17, hay_len - 1, hay_len, hay_len + 1] {
++                    let expected = reference_index_of(&hay_units, &needle_units, from_index);
++                    for hay_str in [JsStr::latin1(&hay), JsStr::utf16(&hay_units)] {
++                        for needle_str in [JsStr::latin1(needle), JsStr::utf16(&needle_units)] {
++                            assert_eq!(
++                                hay_str.index_of(needle_str, from_index),
++                                expected,
++                                "hay_len {hay_len}, marker {marker}, needle {needle:?}, \
++                                 from_index {from_index}"
++                            );
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn index_of_explicit_positions() {
++    for start in [0usize, 15, 16, 61] {
++        let mut hay = vec![b'a'; 64];
++        hay[start..start + 3].copy_from_slice(b"XYZ");
++        let hay = JsStr::latin1(&hay);
++        let needle = JsStr::latin1(b"XYZ");
++
++        assert_eq!(hay.index_of(needle, 0), Some(start), "start {start}");
++        assert_eq!(hay.index_of(needle, start), Some(start), "start {start}");
++        assert_eq!(
++            hay.index_of(needle, start + 1),
++            None,
++            "start {start}: the only match is before from_index"
++        );
++        if start > 0 {
++            assert_eq!(
++                hay.index_of(needle, start - 1),
++                Some(start),
++                "start {start}"
++            );
++        }
++
++        // A one-code-unit needle at the same position, with the same boundary behaviour.
++        assert_eq!(hay.index_of(JsStr::latin1(b"X"), 0), Some(start));
++        assert_eq!(hay.index_of(JsStr::latin1(b"X"), start + 1), None);
++    }
++
++    // Matches at the last possible position of every length, and the `from_index` boundaries.
++    for len in [15usize, 16, 17, 31, 32, 33, 64] {
++        let mut hay = vec![b'a'; len];
++        hay[len - 2..].copy_from_slice(b"YZ");
++        let hay = JsStr::latin1(&hay);
++        let needle = JsStr::latin1(b"YZ");
++
++        assert_eq!(hay.index_of(needle, 0), Some(len - 2), "len {len}");
++        assert_eq!(hay.index_of(needle, len - 2), Some(len - 2), "len {len}");
++        assert_eq!(hay.index_of(needle, len - 1), None, "len {len}");
++        assert_eq!(hay.index_of(needle, len), None, "len {len}");
++        assert_eq!(hay.index_of(needle, len + 1), None, "len {len}");
++
++        // A needle longer than the haystack never matches, whatever `from_index` is.
++        let long = JsStr::latin1(b"YZYZYZYZ");
++        assert_eq!(hay.index_of(long, 0), None, "len {len}");
++        assert_eq!(hay.index_of(long, len), None, "len {len}");
++    }
++}
++
++#[test]
++fn index_of_rejects_middle_mismatch() {
++    // The first and last code units match at offset 0, but the middle does not.
++    let hay = JsStr::latin1(b"aXb aab");
++    assert_eq!(hay.index_of(JsStr::latin1(b"aab"), 0), Some(4));
++
++    let hay_units = ascii_to_utf16(b"aXb aab");
++    let needle_units = ascii_to_utf16(b"aab");
++    assert_eq!(
++        JsStr::utf16(&hay_units).index_of(JsStr::utf16(&needle_units), 0),
++        Some(4)
++    );
++    assert_eq!(
++        JsStr::utf16(&hay_units).index_of(JsStr::latin1(b"aab"), 0),
++        Some(4)
++    );
++
++    // A single middle code unit differing in a longer needle.
++    let hay = JsStr::latin1(b"abcXbc abcdbc");
++    assert_eq!(hay.index_of(JsStr::latin1(b"abcdbc"), 0), Some(7));
++
++    // A last-code-unit mismatch with a matching prefix never matches.
++    assert_eq!(
++        JsStr::latin1(b"aaaa").index_of(JsStr::latin1(b"aab"), 0),
++        None
++    );
++}
++
++#[test]
++fn index_of_empty_needle_and_boundaries() {
++    let hay_units = ascii_to_utf16(b"abc");
++    let empty_units: [u16; 0] = [];
++
++    for hay in [JsStr::latin1(b"abc"), JsStr::utf16(&hay_units)] {
++        for needle in [JsStr::latin1(b""), JsStr::utf16(&empty_units)] {
++            assert_eq!(hay.index_of(needle, 0), Some(0));
++            assert_eq!(hay.index_of(needle, 2), Some(2));
++            assert_eq!(hay.index_of(needle, 3), Some(3));
++            assert_eq!(hay.index_of(needle, 4), None);
++        }
++
++        // An empty haystack only matches an empty needle at index 0.
++        assert_eq!(hay.index_of(JsStr::latin1(b"z"), 0), None);
++        assert_eq!(hay.index_of(JsStr::latin1(b"z"), 3), None);
++    }
++
++    let empty_hay_units: [u16; 0] = [];
++    for hay in [JsStr::latin1(b""), JsStr::utf16(&empty_hay_units)] {
++        assert_eq!(hay.index_of(JsStr::latin1(b""), 0), Some(0));
++        assert_eq!(hay.index_of(JsStr::latin1(b""), 1), None);
++        assert_eq!(hay.index_of(JsStr::latin1(b"a"), 0), None);
++    }
++}
++
++#[test]
++fn index_of_latin1_high_bytes() {
++    let hay = JsStr::latin1(&[0xE9, 0x41, 0xE9, 0x42]);
++
++    assert_eq!(hay.index_of(JsStr::latin1(&[0xE9]), 0), Some(0));
++    assert_eq!(hay.index_of(JsStr::latin1(&[0xE9]), 1), Some(2));
++    assert_eq!(hay.index_of(JsStr::latin1(&[0xE9, 0x42]), 0), Some(2));
++    assert_eq!(hay.index_of(JsStr::latin1(&[0xFF]), 0), None);
++    assert_eq!(hay.index_of(JsStr::latin1(&[0x42]), 3), Some(3));
++    assert_eq!(hay.index_of(JsStr::latin1(&[0x42]), 4), None);
++
++    // The UTF-16 needle spells the same code units, so it must find the same positions.
++    assert_eq!(hay.index_of(JsStr::utf16(&[0xE9]), 0), Some(0));
++    assert_eq!(hay.index_of(JsStr::utf16(&[0xE9]), 1), Some(2));
++    assert_eq!(hay.index_of(JsStr::utf16(&[0xE9, 0x42]), 0), Some(2));
++    assert_eq!(hay.index_of(JsStr::utf16(&[0xE9, 0x42]), 3), None);
++}
++
++#[test]
++fn index_of_latin1_hay_rejects_wide_utf16_needle() {
++    let hay = JsStr::latin1(&[0x41, 0x00, 0x42]);
++
++    // `0x0100` cannot appear in a Latin1 haystack, even though `0x01` and `0x00` can.
++    assert_eq!(hay.index_of(JsStr::utf16(&[0x0100]), 0), None);
++    assert_eq!(hay.index_of(JsStr::utf16(&[0x41, 0x0100]), 0), None);
++    assert_eq!(hay.index_of(JsStr::utf16(&[0x0100, 0x00]), 0), None);
++    // The wide unit is only rejected where it would have to match; smaller units still match.
++    assert_eq!(hay.index_of(JsStr::utf16(&[0x0000]), 0), Some(1));
++    assert_eq!(hay.index_of(JsStr::utf16(&[0x0000, 0x0042]), 0), Some(1));
++    assert_eq!(hay.index_of(JsStr::utf16(&[0x0042]), 0), Some(2));
++}
++
++#[test]
++fn index_of_utf16_haystack() {
++    let hay_units = [0x0041u16, 0xD83C, 0xDFB9, 0x0042, 0xDFB9];
++    let hay = JsStr::utf16(&hay_units);
++
++    // Surrogate halves are code units, so they match individually.
++    assert_eq!(hay.index_of(JsStr::utf16(&[0xDFB9]), 0), Some(2));
++    assert_eq!(hay.index_of(JsStr::utf16(&[0xDFB9]), 3), Some(4));
++    assert_eq!(hay.index_of(JsStr::utf16(&[0xDFB9]), 5), None);
++    assert_eq!(hay.index_of(JsStr::utf16(&[0xDFB9, 0x0042]), 0), Some(2));
++    assert_eq!(
++        hay.index_of(JsStr::utf16(&[0xD83C, 0xDFB9, 0x0042]), 0),
++        Some(1)
++    );
++
++    // Latin1 needles compare by code unit value against the UTF-16 haystack.
++    assert_eq!(hay.index_of(JsStr::latin1(&[0x41]), 0), Some(0));
++    assert_eq!(hay.index_of(JsStr::latin1(&[0x42]), 0), Some(3));
++    assert_eq!(hay.index_of(JsStr::latin1(&[0x42]), 4), None);
++    assert_eq!(hay.index_of(JsStr::latin1(b"AAAA"), 0), None);
++}
++
++#[test]
++fn every_raw_static_is_still_interned() {
++    use crate::common::RAW_STATICS;
++
++    assert!(RAW_STATICS.len() > 1);
++    for entry in RAW_STATICS {
++        let js_string =
++            StaticJsStrings::get_string(&entry.str).expect("every RAW_STATICS entry is static");
++        // A static result is the interned entry, not a fresh heap allocation.
++        assert!(js_string.is_static());
++        assert!(js_string.refcount().is_none());
++        assert_eq!(js_string.as_str(), entry.str);
++
++        let js_str =
++            StaticJsStrings::get_js_str(&entry.str).expect("every RAW_STATICS entry is static");
++        assert_eq!(js_str, entry.str);
++        assert!(js_str.is_latin1());
++    }
++}
++
++#[test]
++fn static_lookup_short_circuits() {
++    // Empty strings resolve to the static empty string without hashing.
++    let empty = StaticJsStrings::get_string(&JsStr::latin1(b"")).expect("empty is static");
++    assert!(empty.is_static());
++    assert!(empty.is_empty());
++    assert_eq!(empty, StaticJsStrings::EMPTY_STRING);
++    for empty in [JsStr::latin1(b""), JsStr::utf16(&[])] {
++        assert!(StaticJsStrings::get_string(&empty).is_some());
++        assert!(
++            StaticJsStrings::get_js_str(&empty)
++                .expect("empty is static")
++                .is_empty()
++        );
++    }
++
++    // The UTF-16 spelling of a static string still resolves to the Latin1 static.
++    let utf16_length = ascii_to_utf16(b"length");
++    let interned = StaticJsStrings::get_string(&JsStr::utf16(&utf16_length))
++        .expect("utf16 \"length\" is static");
++    assert!(interned.is_static());
++    assert_eq!(interned, StaticJsStrings::LENGTH);
++    assert!(interned.as_str().is_latin1());
++    let interned = StaticJsStrings::get_js_str(&JsStr::utf16(&utf16_length))
++        .expect("utf16 \"length\" is static");
++    assert!(interned.is_latin1());
++    assert_eq!(interned, JsStr::latin1(b"length"));
++
++    // Same length and first code unit as "length", but not a static string.
++    for candidate in [
++        JsStr::latin1(b"lengtX"),
++        JsStr::utf16(&ascii_to_utf16(b"lengtX")),
++    ] {
++        assert!(StaticJsStrings::get_string(&candidate).is_none());
++        assert!(StaticJsStrings::get_js_str(&candidate).is_none());
++    }
++
++    // "at" is static, so the mask accepts a 2-code-unit "aa", which the map must then reject.
++    assert!(StaticJsStrings::get_string(&JsStr::latin1(b"aa")).is_none());
++    assert!(StaticJsStrings::get_js_str(&JsStr::latin1(b"aa")).is_none());
++
++    // Same first code unit, length without a static entry.
++    assert!(StaticJsStrings::get_string(&JsStr::latin1(b"lengthy")).is_none());
++    // First code unit outside the static alphabet.
++    assert!(StaticJsStrings::get_string(&JsStr::latin1(b"\x80ength")).is_none());
++    assert!(StaticJsStrings::get_string(&JsStr::latin1(&[0xFF])).is_none());
++    assert!(StaticJsStrings::get_string(&JsStr::utf16(&[0x0100])).is_none());
++    // Longer than the longest static string.
++    assert!(StaticJsStrings::get_string(&JsStr::latin1(&[b'a'; 29])).is_none());
++    assert!(StaticJsStrings::get_js_str(&JsStr::latin1(&[b'a'; 64])).is_none());
++}
++
++#[test]
++fn static_lookup_known_and_edge_strings() {
++    use crate::common::MAX_STATIC_LENGTH;
++
++    // Empty strings of both encodings resolve to the static empty string.
++    for empty in [JsStr::latin1(b""), JsStr::utf16(&[])] {
++        let js_string = StaticJsStrings::get_string(&empty).expect("empty is static");
++        assert!(js_string.is_static());
++        assert_eq!(js_string, StaticJsStrings::EMPTY_STRING);
++        assert_eq!(
++            StaticJsStrings::get_js_str(&empty).expect("empty is static"),
++            JsStr::EMPTY
++        );
++    }
++
++    // Single ASCII code units that are minified static names resolve to static strings.
++    for byte in [b'a', b'A', b'_', b'$', b',', b':'] {
++        let single = [byte];
++        let candidate = JsStr::latin1(&single);
++        let js_string = StaticJsStrings::get_string(&candidate).expect("static single char");
++        assert!(js_string.is_static());
++        assert_eq!(js_string.as_str(), candidate);
++        assert_eq!(
++            StaticJsStrings::get_js_str(&candidate).expect("static single char"),
++            candidate
++        );
++        let utf16 = [u16::from(byte)];
++        let candidate = JsStr::utf16(&utf16);
++        assert_eq!(
++            StaticJsStrings::get_string(&candidate)
++                .expect("static utf16 single char")
++                .as_str(),
++            JsStr::latin1(&[byte])
++        );
++    }
++
++    // Single code units absent from RAW_STATICS are rejected.
++    for byte in [b'b', b'B', b'0', b' ', b'~'] {
++        let single = [byte];
++        let candidate = JsStr::latin1(&single);
++        assert!(StaticJsStrings::get_string(&candidate).is_none());
++        assert!(StaticJsStrings::get_js_str(&candidate).is_none());
++        let utf16 = [u16::from(byte)];
++        let candidate = JsStr::utf16(&utf16);
++        assert!(StaticJsStrings::get_string(&candidate).is_none());
++        assert!(StaticJsStrings::get_js_str(&candidate).is_none());
++    }
++    assert!(StaticJsStrings::get_string(&JsStr::latin1(&[0x80])).is_none());
++    assert!(StaticJsStrings::get_string(&JsStr::utf16(&[0x0100])).is_none());
++
++    // Known static strings resolve identically from Latin1 and UTF-16 spellings.
++    for known in [
++        "length",
++        "prototype",
++        "undefined",
++        "toString",
++        "Symbol.iterator",
++        "[Symbol.isConcatSpreadable]",
++    ] {
++        assert!(known.len() <= MAX_STATIC_LENGTH);
++        let latin1 = JsStr::latin1(known.as_bytes());
++        let js_string = StaticJsStrings::get_string(&latin1).expect("known static");
++        assert!(js_string.is_static());
++        assert!(js_string.refcount().is_none());
++        assert_eq!(js_string.as_str(), latin1);
++        let js_str = StaticJsStrings::get_js_str(&latin1).expect("known static");
++        assert!(js_str.is_latin1());
++        assert_eq!(js_str, latin1);
++
++        let utf16_bytes: Vec<u16> = known.encode_utf16().collect();
++        let utf16 = JsStr::utf16(&utf16_bytes);
++        assert_eq!(
++            StaticJsStrings::get_string(&utf16)
++                .expect("known static utf16")
++                .as_str(),
++            latin1
++        );
++        assert_eq!(
++            StaticJsStrings::get_js_str(&utf16).expect("known static utf16"),
++            latin1
++        );
++    }
++    assert_eq!(
++        StaticJsStrings::get_string(&JsStr::latin1(b"length")),
++        Some(StaticJsStrings::LENGTH)
++    );
++    // "0" is not part of RAW_STATICS even though it is a one-code-unit ASCII string.
++    assert!(StaticJsStrings::get_string(&JsStr::latin1(b"0")).is_none());
++}
++
++#[test]
++fn static_lookup_non_static_lengths() {
++    use crate::common::{MAX_STATIC_LENGTH, RAW_STATICS};
++
++    // Every length from 0 through MAX_STATIC_LENGTH + 1 rejects a non-static candidate.
++    let mut by_length = [None::<&[u8]>; MAX_STATIC_LENGTH + 2];
++    for entry in RAW_STATICS {
++        let bytes = entry.str.as_latin1().expect("static strings are latin1");
++        if !bytes.is_empty() && bytes.len() <= MAX_STATIC_LENGTH {
++            by_length[bytes.len()].get_or_insert(bytes);
++        }
++    }
++
++    for len in 0..=MAX_STATIC_LENGTH + 1 {
++        if len == 0 {
++            assert!(StaticJsStrings::get_string(&JsStr::latin1(b"")).is_some());
++            continue;
++        }
++
++        // A same-length candidate sharing a static first code unit reaches the lookup table.
++        let mut bytes = if len <= MAX_STATIC_LENGTH {
++            match by_length[len] {
++                Some(template) => template.to_vec(),
++                None => vec![b'a'; len],
++            }
++        } else {
++            vec![b'a'; len]
++        };
++        bytes[len - 1] = b'~';
++        let latin1 = JsStr::latin1(&bytes);
++        assert!(
++            StaticJsStrings::get_string(&latin1).is_none(),
++            "latin1 length {len}"
++        );
++        assert!(
++            StaticJsStrings::get_js_str(&latin1).is_none(),
++            "latin1 js_str length {len}"
++        );
++
++        let utf16_bytes: Vec<u16> = bytes.iter().copied().map(u16::from).collect();
++        let utf16 = JsStr::utf16(&utf16_bytes);
++        assert!(
++            StaticJsStrings::get_string(&utf16).is_none(),
++            "utf16 length {len}"
++        );
++        assert!(
++            StaticJsStrings::get_js_str(&utf16).is_none(),
++            "utf16 js_str length {len}"
++        );
++
++        // A first code unit outside the static alphabet is rejected before the lookup.
++        let rejected = vec![b'0'; len];
++        assert!(StaticJsStrings::get_string(&JsStr::latin1(&rejected)).is_none());
++        assert!(StaticJsStrings::get_string(&JsStr::utf16(&vec![
++            0x30u16;
++            len
++        ]))
++        .is_none());
++    }
++
++    // Explicitly cover the requested boundary lengths.
++    for len in [1usize, 2, MAX_STATIC_LENGTH, MAX_STATIC_LENGTH + 1] {
++        assert!(StaticJsStrings::get_string(&JsStr::latin1(&vec![b'b'; len])).is_none());
++        assert!(StaticJsStrings::get_js_str(&JsStr::latin1(&vec![b'b'; len])).is_none());
++        let utf16 = vec![u16::from(b'b'); len];
++        assert!(StaticJsStrings::get_string(&JsStr::utf16(&utf16)).is_none());
++        assert!(StaticJsStrings::get_js_str(&JsStr::utf16(&utf16)).is_none());
++    }
++    // "aa" passes the first-code-unit/length mask ("at" is static) but misses the table.
++    assert!(StaticJsStrings::get_string(&JsStr::latin1(b"aa")).is_none());
++    assert!(StaticJsStrings::get_string(&JsStr::utf16(&ascii_to_utf16(b"aa"))).is_none());
++}
++
++#[test]
++fn string_from_and_concat_static_lookup() {
++    // Non-ASCII Latin1 strings bypass interning and stay dynamic.
++    let latin1 = JsString::from("é");
++    assert!(!latin1.is_static());
++    assert_eq!(latin1.refcount(), Some(1));
++    assert_eq!(latin1.as_str().as_latin1(), Some(&[0xE9u8][..]));
++
++    // Concatenations that produce a static string are interned through the direct sequence path.
++    let static_concat = JsString::concat(JsStr::latin1(b"len"), JsStr::latin1(b"gth"));
++    assert!(static_concat.is_static());
++    assert_eq!(static_concat, StaticJsStrings::LENGTH);
++
++    let utf16_static_concat = JsString::concat(
++        JsStr::utf16(&ascii_to_utf16(b"to")),
++        JsStr::utf16(&ascii_to_utf16(b"String")),
++    );
++    assert!(utf16_static_concat.is_static());
++    assert_eq!(utf16_static_concat.as_str(), JsStr::latin1(b"toString"));
++
++    let dynamic_concat = JsString::concat(JsStr::latin1(b"not static "), JsStr::latin1(b"value"));
++    assert!(!dynamic_concat.is_static());
++    assert_eq!(dynamic_concat.refcount(), Some(1));
++    assert_eq!(dynamic_concat.as_str(), JsStr::latin1(b"not static value"));
++}
++
++#[test]
++fn sequence_drop_refcounts() {
++    for string in [JsString::from("sequence latin1"), JsString::from("sequence é")] {
++        assert_eq!(string.refcount(), Some(1));
++        let second = string.clone();
++        assert_eq!(string.refcount(), Some(2));
++        drop(second);
++        assert_eq!(string.refcount(), Some(1));
++    }
++
++    let utf16: Vec<u16> = "sequence 𝄞".encode_utf16().collect();
++    let string = JsString::from(&utf16[..]);
++    assert_eq!(string.refcount(), Some(1));
++    let second = string.clone();
++    assert_eq!(string.refcount(), Some(2));
++    drop(second);
++    assert_eq!(string.refcount(), Some(1));
++}
++
++#[test]
++fn is_ascii_latin1_and_utf16_lengths() {
++    for len in 0..=64 {
++        let bytes = vec![b'a'; len];
++        let latin1 = JsStr::latin1(&bytes);
++        assert!(latin1.is_ascii(), "latin1 len {len}");
++        assert!(
++            JsString::from(latin1).is_ascii(),
++            "JsString latin1 len {len}"
++        );
++
++        let units: Vec<u16> = bytes.iter().map(|&b| u16::from(b)).collect();
++        let utf16 = JsStr::utf16(&units);
++        assert!(utf16.is_ascii(), "utf16 len {len}");
++        assert!(
++            JsString::from(utf16).is_ascii(),
++            "JsString utf16 len {len}"
++        );
++    }
++
++    // The boundary code unit: 0x7F is ASCII, 0x80 is not.
++    for len in [1usize, 7, 8, 15, 16, 17, 32, 33] {
++        assert!(JsStr::latin1(&vec![0x7F; len]).is_ascii());
++        assert!(!JsStr::latin1(&vec![0x80; len]).is_ascii());
++        assert!(JsStr::utf16(&vec![0x7F; len]).is_ascii());
++        assert!(!JsStr::utf16(&vec![0x80; len]).is_ascii());
++    }
++}
++
++#[test]
++fn is_ascii_rejects_non_ascii_at_every_position() {
++    for len in [1usize, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 64] {
++        for pos in 0..len.min(33) {
++            let mut bytes = vec![b'a'; len];
++            bytes[pos] = 0x80;
++            assert!(
++                !JsStr::latin1(&bytes).is_ascii(),
++                "latin1 len {len} pos {pos}"
++            );
++            let string = JsString::from(JsStr::latin1(&bytes));
++            assert!(!string.is_ascii(), "JsString latin1 len {len} pos {pos}");
++
++            let mut units: Vec<u16> = vec![u16::from(b'a'); len];
++            units[pos] = 0x80;
++            assert!(!JsStr::utf16(&units).is_ascii(), "utf16 len {len} pos {pos}");
++            let string = JsString::from(JsStr::utf16(&units));
++            assert!(!string.is_ascii(), "JsString utf16 len {len} pos {pos}");
++        }
++    }
++
++    assert!(JsString::from("length").is_ascii());
++    assert!(JsString::from("hello").is_ascii());
++    assert!(!JsString::from(JsStr::latin1(&[0xFF])).is_ascii());
++    assert!(!JsString::from(JsStr::utf16(&[0x0100])).is_ascii());
++    assert!(!JsString::from(JsStr::utf16(&[0xDC00])).is_ascii());
++    assert!(!JsString::from("h\u{00E9}llo").is_ascii());
++    assert!(!JsString::from("\u{4F60}\u{597D}").is_ascii());
++}
++
++#[test]
++fn concat_array_empty_and_single_fast_paths() {
++    let empty = JsString::concat_array(&[]);
++    assert!(empty.is_empty());
++    assert!(empty.is_static());
++
++    let empties = JsString::concat_array(&[JsStr::latin1(b""), JsStr::utf16(&[])]);
++    assert!(empties.is_empty());
++    assert!(empties.is_static());
++
++    let single = JsString::concat_array(&[JsStr::latin1(b"length")]);
++    assert_eq!(single, "length");
++    assert!(single.is_static());
++
++    let single = JsString::concat_array(&[JsStr::latin1(b"hello")]);
++    assert_eq!(single, "hello");
++    assert_eq!(single.refcount(), Some(1));
++
++    let padded = JsString::concat_array(&[
++        JsStr::latin1(b""),
++        JsStr::latin1(b"hello"),
++        JsStr::latin1(b""),
++    ]);
++    assert_eq!(padded, "hello");
++    assert_eq!(padded.refcount(), Some(1));
++}
++
++#[test]
++fn concat_array_two_and_many_parts() {
++    let latin1 = JsString::concat_array(&[
++        JsStr::latin1(b"hello"),
++        JsStr::latin1(b", "),
++        JsStr::latin1(b"world"),
++    ]);
++    assert_eq!(latin1, "hello, world");
++    assert!(latin1.as_str().is_latin1());
++    assert_eq!(latin1.len(), 12);
++    assert_eq!(latin1.refcount(), Some(1));
++
++    let pair = JsString::concat_array(&[JsStr::latin1(b"foo"), JsStr::latin1(b"bar")]);
++    assert_eq!(pair, "foobar");
++    assert!(pair.as_str().is_latin1());
++
++    let many: Vec<JsStr<'_>> = (0..40).map(|_| JsStr::latin1(b"ab")).collect();
++    let joined = JsString::concat_array(&many);
++    assert_eq!(joined.len(), 80);
++    assert!(joined.as_str().is_latin1());
++    let expected = "ab".repeat(40);
++    assert_eq!(joined, expected.as_str());
++
++    // Latin1 plus UTF-16 widens the whole result to UTF-16.
++    let mixed = JsString::concat_array(&[
++        JsStr::latin1(b"ab"),
++        JsStr::utf16(&[0x00E9, 0x4E2D]),
++        JsStr::latin1(b"cd"),
++    ]);
++    assert!(!mixed.as_str().is_latin1());
++    assert_eq!(mixed, [0x61u16, 0x62, 0x00E9, 0x4E2D, 0x63, 0x64]);
++
++    let utf16 = JsString::concat_array(&[
++        JsStr::utf16(&ascii_to_utf16(b"hi")),
++        JsStr::utf16(&[0xD83C, 0xDFB9]),
++        JsStr::latin1(b"!"),
++    ]);
++    assert!(!utf16.as_str().is_latin1());
++    assert_eq!(utf16, [0x68u16, 0x69, 0xD83C, 0xDFB9, 0x21]);
++
++    let with_empty_latin1 = JsString::concat_array(&[
++        JsStr::latin1(b""),
++        JsStr::latin1(b"ab"),
++        JsStr::latin1(b""),
++        JsStr::latin1(b"cd"),
++    ]);
++    assert!(with_empty_latin1.as_str().is_latin1());
++    assert_eq!(with_empty_latin1, "abcd");
++
++    // An empty UTF-16 part still widens the result, matching the pre-fast-path encoding.
++    let with_empty_utf16 = JsString::concat_array(&[
++        JsStr::utf16(&[]),
++        JsStr::latin1(b"ab"),
++        JsStr::latin1(b""),
++        JsStr::latin1(b"cd"),
++    ]);
++    assert!(!with_empty_utf16.as_str().is_latin1());
++    assert_eq!(with_empty_utf16, "abcd");
++
++    let single_widened = JsString::concat_array(&[JsStr::utf16(&[]), JsStr::latin1(b"hello")]);
++    assert!(!single_widened.as_str().is_latin1());
++    assert_eq!(single_widened, "hello");
++}
++
++#[test]
++fn concat_empty_and_mixed_parts() {
++    let foo = JsString::from("foo");
++    let bar = JsString::from("bar");
++
++    assert_eq!(JsString::concat(JsStr::latin1(b""), bar.as_str()), "bar");
++    assert_eq!(JsString::concat(foo.as_str(), JsStr::latin1(b"")), "foo");
++    assert!(JsString::concat(JsStr::latin1(b"length"), JsStr::latin1(b"")).is_static());
++    assert!(JsString::concat(JsStr::latin1(b""), JsStr::latin1(b"")).is_static());
++
++    // An empty UTF-16 operand widens the result, matching `concat_array` of the same pair.
++    let widened = JsString::concat(JsStr::utf16(&[]), bar.as_str());
++    assert!(!widened.as_str().is_latin1());
++    assert_eq!(widened, "bar");
++    let widened = JsString::concat(bar.as_str(), JsStr::utf16(&[]));
++    assert!(!widened.as_str().is_latin1());
++    assert_eq!(widened, "bar");
++
++    let joined = JsString::concat(foo.as_str(), bar.as_str());
++    assert_eq!(joined, "foobar");
++    assert!(joined.as_str().is_latin1());
++    assert_eq!(joined.refcount(), Some(1));
++
++    let mixed = JsString::concat(
++        JsStr::latin1(b"ab"),
++        JsString::from(&[0x4E2Du16]).as_str(),
++    );
++    assert!(!mixed.as_str().is_latin1());
++    assert_eq!(mixed, [0x61u16, 0x62, 0x4E2D]);
++}
++
++#[test]
++fn from_u16_narrows_latin1_and_preserves_wide() {
++    // ASCII code units narrow to Latin1 instead of staying UTF-16.
++    let ascii_units = ascii_to_utf16(b"hello world");
++    let ascii = JsString::from(&ascii_units[..]);
++    assert!(ascii.as_str().is_latin1());
++    assert_eq!(ascii.kind(), JsStringKind::Latin1Sequence);
++    assert_eq!(ascii.as_str().as_latin1(), Some(&b"hello world"[..]));
++    assert!(ascii.is_ascii());
++    assert_eq!(JsString::from(&ascii_units[..]), "hello world");
++
++    // Array reference delegates to the slice implementation.
++    let array_units = ascii_to_utf16(b"array ascii");
++    let array_ascii = JsString::from(&array_units);
++    assert!(array_ascii.as_str().is_latin1());
++    assert_eq!(array_ascii, "array ascii");
++
++    // Latin1 boundary 0xFF narrows, but is not ASCII.
++    let latin1_units = [0x41u16, 0xFF, 0x42];
++    let latin1 = JsString::from(&latin1_units[..]);
++    assert!(latin1.as_str().is_latin1());
++    assert_eq!(latin1.kind(), JsStringKind::Latin1Sequence);
++    assert_eq!(latin1.as_str().as_latin1(), Some(&[0x41u8, 0xFF, 0x42][..]));
++    assert!(!latin1.is_ascii());
++    assert_eq!(latin1.to_vec(), latin1_units);
++
++    // Negative control: 0x100 cannot fit in Latin1 and must stay UTF-16.
++    let wide_units = [0x41u16, 0x100, 0x42];
++    let wide = JsString::from(&wide_units[..]);
++    assert!(!wide.as_str().is_latin1());
++    assert_eq!(wide.kind(), JsStringKind::Utf16Sequence);
++    assert_eq!(wide.to_vec(), wide_units);
++
++    // Empty narrows to the interned static empty string.
++    let empty_units: [u16; 0] = [];
++    let empty = JsString::from(&empty_units[..]);
++    assert!(empty.is_static());
++    assert!(empty.is_empty());
++}
++
++#[test]
++fn from_vec_and_iter_u16_narrow_latin1() {
++    let ascii: Vec<u16> = "dynamic ascii payload".encode_utf16().collect();
++    let from_vec = JsString::from(ascii.clone());
++    assert!(from_vec.as_str().is_latin1());
++    assert_eq!(from_vec.as_str().as_latin1(), Some(b"dynamic ascii payload".as_slice()));
++    assert!(from_vec.is_ascii());
++
++    let latin1: Vec<u16> = vec![0x41, 0xFF, 0x42];
++    let from_vec = JsString::from(latin1.clone());
++    assert!(from_vec.as_str().is_latin1());
++    assert_eq!(from_vec.as_str().as_latin1(), Some(&[0x41u8, 0xFF, 0x42][..]));
++    assert!(!from_vec.is_ascii());
++
++    let wide: Vec<u16> = vec![0x41, 0x100, 0x42];
++    let from_vec = JsString::from(wide.clone());
++    assert!(!from_vec.as_str().is_latin1());
++    assert_eq!(from_vec.to_vec(), wide);
++
++    let collected_ascii: JsString = "collected ascii payload".encode_utf16().collect();
++    assert!(collected_ascii.as_str().is_latin1());
++    assert_eq!(collected_ascii, "collected ascii payload");
++
++    let collected_latin1: JsString = [0x41u16, 0xFF, 0x42].into_iter().collect();
++    assert!(collected_latin1.as_str().is_latin1());
++    assert_eq!(
++        collected_latin1.as_str().as_latin1(),
++        Some(&[0x41u8, 0xFF, 0x42][..])
++    );
++
++    let collected_wide: JsString = [0x41u16, 0x100, 0x42].into_iter().collect();
++    assert!(!collected_wide.as_str().is_latin1());
++    assert_eq!(collected_wide, [0x41u16, 0x100, 0x42]);
++}
++
++#[test]
++fn from_latin1_helpers_single_allocation_and_interning() {
++    let static_string = JsString::from_latin1_with(6, |builder| {
++        builder.extend_from_slice(b"length");
++    });
++    assert!(static_string.is_static());
++    assert_eq!(static_string, "length");
++
++    let mapped = JsString::from_latin1_map(b"abc", |byte| byte.to_ascii_uppercase());
++    assert_eq!(mapped, "ABC");
++    assert!(mapped.as_str().is_latin1());
++    assert_eq!(mapped.refcount(), Some(1));
++
++    // Negative control: a non-ASCII Latin-1 byte stays Latin-1 and is not case-folded by the
++    // caller's ASCII mapping.
++    let latin1 = JsString::from_latin1_map(&[0xDF, b'a'], |byte| byte.to_ascii_uppercase());
++    assert!(latin1.as_str().is_latin1());
++    assert_eq!(latin1.as_str().as_latin1(), Some(&[0xDF, b'A'][..]));
++
++    let empty = JsString::from_latin1_with(0, |_| panic!("empty fill must not run"));
++    assert!(empty.is_static());
++    assert!(empty.is_empty());
++
++    let joined = JsString::concat_latin1_slices(&[b"ab", b"", &[0xFF], b"cd"]);
++    assert_eq!(joined.as_str().as_latin1(), Some(&[b'a', b'b', 0xFF, b'c', b'd'][..]));
++    assert_eq!(joined.refcount(), Some(1));
++    assert!(JsString::concat_latin1_slices(&[b"", b""]).is_static());
++}
++
++#[test]
++fn get_range_empty_full_short_and_long() {
++    let base = JsString::from("abcdefghijklmnopqrst");
++    let full = base.get_expect(..);
++    assert_eq!(full, base);
++    assert_eq!(full.refcount(), Some(2));
++    let empty = base.get_expect(3..3);
++    assert!(empty.is_static());
++    assert!(empty.is_empty());
++
++    let short = base.get_expect(2..7);
++    assert_eq!(short, "cdefg");
++    assert_eq!(short.refcount(), Some(1));
++
++    let long = base.get_expect(2..19);
++    assert_eq!(long, "cdefghijklmnopqrs");
++    assert_eq!(long.kind(), JsStringKind::Slice);
++
++    let latin1 = JsString::from(JsStr::latin1(&[0x41, 0xFF, 0x42]));
++    let slice = latin1.get_expect(1..3);
++    assert_eq!(slice.as_str().as_latin1(), Some(&[0xFF, 0x42][..]));
++
++    let utf16 = JsString::from(&[0x100u16, 0x200, 0x300][..]);
++    let slice = utf16.get_expect(1..3);
++    assert_eq!(slice, [0x200u16, 0x300]);
++}
++
++#[test]
++fn concat_and_concat_array_preserve_latin1_variant() {
++    // Latin1 inputs stay Latin1 across both concatenation paths.
++    let latin1 = JsString::concat(JsStr::latin1(b"ab"), JsStr::latin1(&[0xFF]));
++    assert!(latin1.as_str().is_latin1());
++    assert_eq!(latin1.as_str().as_latin1(), Some(&[b'a', b'b', 0xFF][..]));
++
++    let joined = JsString::concat_array(&[
++        JsStr::latin1(b"ab"),
++        JsStr::latin1(&[0xFF]),
++        JsStr::latin1(b"cd"),
++    ]);
++    assert!(joined.as_str().is_latin1());
++    assert_eq!(
++        joined.as_str().as_latin1(),
++        Some(&[b'a', b'b', 0xFF, b'c', b'd'][..])
++    );
++
++    // Negative control: a UTF-16 part outside Latin1 widens the result.
++    let wide = JsString::concat(JsStr::latin1(b"ab"), JsStr::utf16(&[0x100]));
++    assert!(!wide.as_str().is_latin1());
++    assert_eq!(wide, [0x61u16, 0x62, 0x100]);
++
++    let wide_array = JsString::concat_array(&[
++        JsStr::latin1(b"ab"),
++        JsStr::utf16(&[0x100]),
++        JsStr::latin1(b"cd"),
++    ]);
++    assert!(!wide_array.as_str().is_latin1());
++    assert_eq!(wide_array, [0x61u16, 0x62, 0x100, 0x63, 0x64]);
++}
+diff --git a/src/vtable/mod.rs b/src/vtable/mod.rs
+index 3e5f915..516a1c7 100644
+--- a/src/vtable/mod.rs
++++ b/src/vtable/mod.rs
+@@ -1,17 +1,25 @@
+ //! Module defining the [`JsString`] `VTable` and kinds of strings.
+-use crate::iter::CodePointsIter;
+ use crate::{JsStr, JsString, JsStringKind};
++use std::process::abort;
+ use std::ptr::NonNull;
+
+ mod sequence;
+-pub(crate) use sequence::SequenceString;
++pub(crate) use sequence::{SequenceString, seq_as_str, seq_clone, seq_drop};
+
+ pub(crate) mod slice;
+-pub(crate) use slice::SliceString;
++pub(crate) use slice::{SliceString, slice_as_str, slice_clone, slice_drop};
+
+ pub(crate) mod r#static;
++pub(crate) use r#static::static_as_str;
+ pub use r#static::StaticString;
+
++/// Aborts when a reference count update would overflow or underflow.
++#[cold]
++#[inline(never)]
++pub(crate) fn refcount_abort() -> ! {
++    abort();
++}
++
+ /// Embedded vtable for `JsString` operations. This is stored directly in each string
+ /// struct (not as a reference) to eliminate one level of indirection on hot paths.
+ #[derive(Debug, Copy, Clone)]
+@@ -25,10 +33,6 @@ pub(crate) struct JsStringVTable {
+     /// of the lifetime of the string itself. This is conveyed by the [`JsString`] API
+     /// itself rather than this vtable.
+     pub as_str: fn(NonNull<JsStringVTable>) -> JsStr<'static>,
+-    /// Get an iterator of code points. This is the basic form of character access.
+-    /// Although this is marked as `'static`, this is really of the lifetime of the string
+-    /// itself. This is conveyed by the [`JsString`] API itself rather than this vtable.
+-    pub code_points: fn(NonNull<JsStringVTable>) -> CodePointsIter<'static>,
+     /// Get the refcount, if applicable.
+     pub refcount: fn(NonNull<JsStringVTable>) -> Option<usize>,
+     /// Get the length of the string. Since a string is immutable, this does not need
+diff --git a/src/vtable/sequence.rs b/src/vtable/sequence.rs
+index dea448c..0d25010 100644
+--- a/src/vtable/sequence.rs
++++ b/src/vtable/sequence.rs
+@@ -1,12 +1,10 @@
+ //! `VTable` implementations for [`SequenceString`].
+-use crate::iter::CodePointsIter;
+ use crate::r#type::InternalStringType;
+-use crate::vtable::JsStringVTable;
++use crate::vtable::{JsStringVTable, refcount_abort};
+ use crate::{JsStr, JsString, alloc_overflow};
+ use std::alloc::{Layout, alloc, dealloc};
+ use std::cell::Cell;
+ use std::marker::PhantomData;
+-use std::process::abort;
+ use std::ptr;
+ use std::ptr::NonNull;
+
+@@ -26,6 +24,20 @@ pub(crate) struct SequenceString<T: InternalStringType> {
+     pub(crate) data: [u8; 0],
+ }
+
++/// Computes the allocation layout for a sequence string of `len` characters.
++///
++/// The header is fixed-size and its alignment is at least the character alignment, so the
++/// data starts at `T::DATA_OFFSET` and only the total size needs to be aligned.
++#[inline]
++fn sequence_layout<T: InternalStringType>(len: usize) -> Option<Layout> {
++    let base = T::base_layout();
++    let align = base.align();
++    let byte_len = len.checked_mul(size_of::<T::Byte>())?;
++    let total = base.size().checked_add(byte_len)?;
++    let padded = total.checked_add(align - 1)? & !(align - 1);
++    Layout::from_size_align(padded, align).ok()
++}
++
+ impl<T: InternalStringType> SequenceString<T> {
+     /// Creates a [`SequenceString`] without data. This should only be used to write to
+     /// an allocation which contains all the information.
+@@ -37,7 +49,6 @@ impl<T: InternalStringType> SequenceString<T> {
+                 clone: seq_clone::<T>,
+                 drop: seq_drop::<T>,
+                 as_str: seq_as_str::<T>,
+-                code_points: seq_code_points::<T>,
+                 refcount: seq_refcount::<T>,
+                 len,
+                 kind: T::KIND,
+@@ -68,12 +79,11 @@ impl<T: InternalStringType> SequenceString<T> {
+     /// Returns `Err(None)` on integer overflows `usize::MAX`.
+     /// Returns `Err(Some(Layout))` on allocation error.
+     pub(crate) fn try_allocate(len: usize) -> Result<NonNull<Self>, Option<Layout>> {
+-        let (layout, offset) = Layout::array::<T::Byte>(len)
+-            .and_then(|arr| T::base_layout().extend(arr))
+-            .map(|(layout, offset)| (layout.pad_to_align(), offset))
+-            .map_err(|_| None)?;
++        let Some(layout) = sequence_layout::<T>(len) else {
++            return Err(None);
++        };
+
+-        debug_assert_eq!(offset, T::DATA_OFFSET);
++        debug_assert_eq!(size_of::<Self>(), T::DATA_OFFSET);
+         debug_assert_eq!(layout.align(), align_of::<Self>());
+
+         #[allow(clippy::cast_ptr_alignment)]
+@@ -100,14 +110,14 @@ impl<T: InternalStringType> SequenceString<T> {
+             // SAFETY:
+             // - `inner` must be a valid pointer, since it comes from a `NonNull`,
+             // meaning we can safely dereference it to `SequenceString`.
+-            // - `offset` should point us to the beginning of the array,
++            // - `T::DATA_OFFSET` points us to the beginning of the array,
+             // and since we requested a `SequenceString` layout with a trailing
+             // `[T::Byte; str_len]`, the memory of the array must be in the `usize`
+             // range for the allocation to succeed.
+             unsafe {
+                 // This is `<u8>` as the offset is in bytes.
+                 ptr::eq(
+-                    inner.cast::<u8>().add(offset).cast(),
++                    inner.cast::<u8>().add(T::DATA_OFFSET).cast(),
+                     (*inner).data().cast_mut(),
+                 )
+             }
+@@ -125,11 +135,11 @@ impl<T: InternalStringType> SequenceString<T> {
+ }
+
+ #[inline]
+-fn seq_clone<T: InternalStringType>(vtable: NonNull<JsStringVTable>) -> JsString {
++pub(crate) fn seq_clone<T: InternalStringType>(vtable: NonNull<JsStringVTable>) -> JsString {
+     // SAFETY: This is part of the correct vtable which is validated on construction.
+     let this: &SequenceString<T> = unsafe { vtable.cast().as_ref() };
+     let Some(strong) = this.refcount.get().checked_add(1) else {
+-        abort();
++        refcount_abort()
+     };
+     this.refcount.set(strong);
+     // SAFETY: validated the string outside this function.
+@@ -137,34 +147,36 @@ fn seq_clone<T: InternalStringType>(vtable: NonNull<JsStringVTable>) -> JsString
+ }
+
+ #[inline]
+-fn seq_drop<T: InternalStringType>(vtable: NonNull<JsStringVTable>) {
++pub(crate) fn seq_drop<T: InternalStringType>(vtable: NonNull<JsStringVTable>) {
+     // SAFETY: This is part of the correct vtable which is validated on construction.
+     let this: &SequenceString<T> = unsafe { vtable.cast().as_ref() };
+-    let Some(new) = this.refcount.get().checked_sub(1) else {
+-        abort();
+-    };
+-    this.refcount.set(new);
+-    if new != 0 {
++    let count = this.refcount.get();
++    debug_assert!(count != 0, "dropping a string with a zero refcount");
++    let remaining = count - 1;
++    this.refcount.set(remaining);
++    if remaining != 0 {
+         return;
+     }
++    seq_dealloc::<T>(vtable);
++}
+
+-    // SAFETY: All the checks for the validity of the layout have already been made on allocation.
+-    let layout = unsafe {
+-        Layout::for_value(this)
+-            .extend(Layout::array::<T::Byte>(this.vtable.len).unwrap_unchecked())
+-            .unwrap_unchecked()
+-            .0
+-            .pad_to_align()
++/// Frees a sequence string whose last reference was just dropped.
++#[cold]
++#[inline(never)]
++fn seq_dealloc<T: InternalStringType>(vtable: NonNull<JsStringVTable>) {
++    // SAFETY: This is part of the correct vtable which is validated on construction.
++    let this: &SequenceString<T> = unsafe { vtable.cast().as_ref() };
++    let Some(layout) = sequence_layout::<T>(this.vtable.len) else {
++        alloc_overflow()
+     };
+-
+-    // SAFETY: If refcount is 0, this is the last reference, so deallocating is safe.
++    // SAFETY: The caller observed the refcount reach zero, so this is the last reference.
+     unsafe {
+         dealloc(vtable.as_ptr().cast(), layout);
+     }
+ }
+
+ #[inline]
+-fn seq_as_str<T: InternalStringType>(vtable: NonNull<JsStringVTable>) -> JsStr<'static> {
++pub(crate) fn seq_as_str<T: InternalStringType>(vtable: NonNull<JsStringVTable>) -> JsStr<'static> {
+     // SAFETY: This is part of the correct vtable which is validated on construction.
+     let this: &SequenceString<T> = unsafe { vtable.cast().as_ref() };
+     let len = this.vtable.len;
+@@ -175,13 +187,6 @@ fn seq_as_str<T: InternalStringType>(vtable: NonNull<JsStringVTable>) -> JsStr<'
+     T::str_ctor(slice)
+ }
+
+-#[inline]
+-fn seq_code_points<T: InternalStringType>(
+-    vtable: NonNull<JsStringVTable>,
+-) -> CodePointsIter<'static> {
+-    CodePointsIter::new(seq_as_str::<T>(vtable))
+-}
+-
+ /// `VTable` function for refcount, need to return an `Option<usize>`.
+ #[inline]
+ #[allow(clippy::unnecessary_wraps)]
+diff --git a/src/vtable/slice.rs b/src/vtable/slice.rs
+index c433f09..16d0610 100644
+--- a/src/vtable/slice.rs
++++ b/src/vtable/slice.rs
+@@ -1,8 +1,6 @@
+-use crate::iter::CodePointsIter;
+-use crate::vtable::JsStringVTable;
++use crate::vtable::{JsStringVTable, refcount_abort};
+ use crate::{JsStr, JsString, JsStringKind};
+ use std::cell::Cell;
+-use std::process::abort;
+ use std::ptr::NonNull;
+
+ /// A slice of an existing string.
+@@ -35,7 +33,6 @@ impl SliceString {
+                 clone: slice_clone,
+                 drop: slice_drop,
+                 as_str: slice_as_str,
+-                code_points: slice_code_points,
+                 refcount: slice_refcount,
+                 len: end - start,
+                 kind: JsStringKind::Slice,
+@@ -56,11 +53,11 @@ impl SliceString {
+ }
+
+ #[inline]
+-pub(super) fn slice_clone(vtable: NonNull<JsStringVTable>) -> JsString {
++pub(crate) fn slice_clone(vtable: NonNull<JsStringVTable>) -> JsString {
+     // SAFETY: This is part of the correct vtable which is validated on construction.
+     let this: &SliceString = unsafe { vtable.cast().as_ref() };
+     let Some(strong) = this.refcount.get().checked_add(1) else {
+-        abort();
++        refcount_abort()
+     };
+     this.refcount.set(strong);
+     // SAFETY: validated the string outside this function.
+@@ -68,36 +65,37 @@ pub(super) fn slice_clone(vtable: NonNull<JsStringVTable>) -> JsString {
+ }
+
+ #[inline]
+-fn slice_drop(vtable: NonNull<JsStringVTable>) {
++pub(crate) fn slice_drop(vtable: NonNull<JsStringVTable>) {
+     // SAFETY: This is part of the correct vtable which is validated on construction.
+     let this: &SliceString = unsafe { vtable.cast().as_ref() };
+     let Some(new) = this.refcount.get().checked_sub(1) else {
+-        abort();
++        refcount_abort()
+     };
+     this.refcount.set(new);
+     if new != 0 {
+         return;
+     }
++    slice_dealloc(vtable);
++}
+
+-    // SAFETY: This is the last reference, so we can deallocate.
+-    // The vtable pointer is actually pointing to a SliceString, so cast it correctly.
++/// Frees a slice string whose last reference was just dropped.
++#[cold]
++#[inline(never)]
++fn slice_dealloc(vtable: NonNull<JsStringVTable>) {
++    // SAFETY: The caller observed the refcount reach zero, so this is the last reference.
++    // The vtable pointer points to a SliceString, so cast it correctly.
+     unsafe {
+         drop(Box::from_raw(vtable.cast::<SliceString>().as_ptr()));
+     }
+ }
+
+ #[inline]
+-fn slice_as_str(vtable: NonNull<JsStringVTable>) -> JsStr<'static> {
++pub(crate) fn slice_as_str(vtable: NonNull<JsStringVTable>) -> JsStr<'static> {
+     // SAFETY: This is part of the correct vtable which is validated on construction.
+     let this: &SliceString = unsafe { vtable.cast().as_ref() };
+     this.inner
+ }
+
+-#[inline]
+-fn slice_code_points(vtable: NonNull<JsStringVTable>) -> CodePointsIter<'static> {
+-    CodePointsIter::new(slice_as_str(vtable))
+-}
+-
+ /// `VTable` function for refcount, need to return an `Option<usize>`.
+ #[inline]
+ #[allow(clippy::unnecessary_wraps)]
+diff --git a/src/vtable/static.rs b/src/vtable/static.rs
+index de57b05..76481ec 100644
+--- a/src/vtable/static.rs
++++ b/src/vtable/static.rs
+@@ -1,4 +1,3 @@
+-use crate::iter::CodePointsIter;
+ use crate::vtable::JsStringVTable;
+ use crate::{JsStr, JsString, JsStringKind};
+ use std::hash::{Hash, Hasher};
+@@ -23,7 +22,6 @@ impl StaticString {
+                 clone: static_clone,
+                 drop: static_drop,
+                 as_str: static_as_str,
+-                code_points: static_code_points,
+                 refcount: static_refcount,
+                 len: str.len(),
+                 kind: JsStringKind::Static,
+@@ -66,17 +64,12 @@ fn static_drop(_ptr: NonNull<JsStringVTable>) {
+ }
+
+ #[inline]
+-fn static_as_str(this: NonNull<JsStringVTable>) -> JsStr<'static> {
++pub(crate) fn static_as_str(this: NonNull<JsStringVTable>) -> JsStr<'static> {
+     // SAFETY: validated the string outside this function.
+     let this: &StaticString = unsafe { this.cast().as_ref() };
+     this.str
+ }
+
+-#[inline]
+-fn static_code_points(this: NonNull<JsStringVTable>) -> CodePointsIter<'static> {
+-    CodePointsIter::new(static_as_str(this))
+-}
+-
+ #[inline]
+ fn static_refcount(_ptr: NonNull<JsStringVTable>) -> Option<usize> {
+     // Static strings don't have refcount.

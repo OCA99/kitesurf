@@ -1,0 +1,2486 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 02:36:16 +0000
+Subject: [PATCH] interner: avoid converting text on a symbol hit
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Parsing repeatedly encounters the same identifiers through different source encodings. Probe the common and dynamic tables before allocating a companion representation and keep both forms on one symbol.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/interned_str.rs |  225 ++++++++-
+ src/lib.rs          | 1081 +++++++++++++++++++++++++++++++++++++++----
+ src/raw.rs          |  335 ++++++++++----
+ src/tests.rs        |  548 +++++++++++++++++++++-
+ 4 files changed, 2006 insertions(+), 183 deletions(-)
+
+diff --git a/src/interned_str.rs b/src/interned_str.rs
+index 706d8c4..d932ce9 100644
+--- a/src/interned_str.rs
++++ b/src/interned_str.rs
+@@ -1,4 +1,8 @@
+-use core::{hash::Hash, ptr::NonNull};
++use core::{
++    hash::{Hash, Hasher},
++    marker::PhantomData,
++    ptr::NonNull,
++};
+
+ /// Wrapper for an interned str pointer, required to
+ /// quickly check using a hash if a string is inside an [`Interner`][`super::Interner`].
+@@ -30,6 +34,11 @@ impl<Char> InternedStr<Char> {
+         Self { ptr }
+     }
+
++    /// Creates a view of a `'static` slice, whose memory outlives the interner.
++    pub(super) fn from_static(slice: &'static [Char]) -> Self {
++        Self { ptr: slice.into() }
++    }
++
+     /// Returns a shared reference to the underlying string.
+     ///
+     /// # Safety
+@@ -52,29 +61,229 @@ impl<Char> Clone for InternedStr<Char> {
+
+ impl<Char> Copy for InternedStr<Char> {}
+
+-impl<Char> Eq for InternedStr<Char> where Char: Eq {}
++impl<Char> Eq for InternedStr<Char> where Char: SliceHash + Eq {}
+
+ impl<Char> PartialEq for InternedStr<Char>
+ where
+-    Char: PartialEq,
++    Char: SliceHash,
+ {
++    #[inline]
+     fn eq(&self, other: &Self) -> bool {
++        if self.ptr.len() != other.ptr.len() {
++            return false;
++        }
+         // SAFETY: The caller must verify the invariants
+         // specified in the struct definition.
+-        unsafe { self.as_ref() == other.as_ref() }
++        unsafe { Char::eq_slice(self.as_ref(), other.as_ref()) }
+     }
+ }
+
+ impl<Char> Hash for InternedStr<Char>
+ where
+-    Char: Hash,
++    Char: SliceHash,
+ {
+-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
++    #[inline]
++    fn hash<H: Hasher>(&self, state: &mut H) {
+         // SAFETY:
+         // The caller must ensure `ptr` is still valid throughout the
+         // lifetime of `self`.
+-        unsafe {
+-            self.as_ref().hash(state);
++        let slice = unsafe { self.as_ref() };
++        Char::hash_slice(slice, state);
++    }
++}
++
++/// Hashes an interned slice, folding its length into the hash so equal bytes of
++/// different lengths stay distinct without a separate length prefix write.
++pub(super) trait SliceHash: Sized {
++    /// Feeds `slice` into `state`.
++    fn hash_slice<H: Hasher>(slice: &[Self], state: &mut H);
++
++    /// Compares two slices without a `memcmp` call on short inputs.
++    fn eq_slice(a: &[Self], b: &[Self]) -> bool;
++}
++
++/// Feeds a pre-mixed 64-bit slice hash into the map's hasher. On 32-bit Wasm a
++/// `write_u64` folds both halves with two multiplies, so fold to one `write_u32`
++/// there instead; the resulting hash still has full 32-bit entropy.
++#[inline]
++fn write_slice_hash<H: Hasher>(state: &mut H, hash: u64) {
++    #[cfg(target_pointer_width = "64")]
++    state.write_u64(hash);
++    #[cfg(target_pointer_width = "32")]
++    state.write_u32((hash ^ (hash >> 32)) as u32);
++}
++
++impl SliceHash for u8 {
++    #[inline]
++    fn hash_slice<H: Hasher>(slice: &[Self], state: &mut H) {
++        write_slice_hash(state, hash_bytes(slice));
++    }
++
++    #[inline]
++    fn eq_slice(a: &[Self], b: &[Self]) -> bool {
++        bytes_eq(a, b)
++    }
++}
++
++/// Hash of a byte slice: one multiply per 8-byte word instead of
++/// `FxHasher::write`'s 16-byte double-stream mix, whose 32-bit path on Wasm
++/// decomposes the widening multiply into two 32x32 multiplies per chunk.
++#[inline]
++fn hash_bytes(slice: &[u8]) -> u64 {
++    if slice.len() <= 7 {
++        return pack_short_bytes(slice);
++    }
++    const K: u64 = 0x517c_c1b7_2722_0a95;
++    let mut hash = (slice.len() as u64).wrapping_mul(K);
++    let (chunks, rest) = slice.as_chunks::<8>();
++    for chunk in chunks {
++        hash = (hash ^ u64::from_le_bytes(*chunk)).wrapping_mul(K);
++        hash = hash.rotate_left(29);
++    }
++    if !rest.is_empty() {
++        let mut word = 0u64;
++        for (i, &byte) in rest.iter().enumerate() {
++            word |= u64::from(byte) << (8 * i);
+         }
++        hash = (hash ^ word).wrapping_mul(K);
++    }
++    hash ^= hash >> 32;
++    hash = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
++    hash ^ (hash >> 32)
++}
++
++/// Packs a slice of at most 7 bytes and its length into one `u64`, so short
++/// identifiers hash in a single `write_u64` without `FxHasher::write`'s mix.
++#[inline]
++fn pack_short_bytes(slice: &[u8]) -> u64 {
++    let len = slice.len();
++    let data = match len {
++        0 => 0,
++        1 => u64::from(slice[0]),
++        2 => u64::from(u16::from_le_bytes([slice[0], slice[1]])),
++        3 => {
++            u64::from(slice[0])
++                | (u64::from(slice[1]) << 8)
++                | (u64::from(slice[2]) << 16)
++        }
++        _ => {
++            let head = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
++            let start = len - 4;
++            let tail = u32::from_le_bytes([
++                slice[start],
++                slice[start + 1],
++                slice[start + 2],
++                slice[start + 3],
++            ]);
++            u64::from(head) | (u64::from(tail) << ((len - 4) * 8))
++        }
++    };
++    data | ((len as u64) << 56)
++}
++
++impl SliceHash for u16 {
++    #[inline]
++    fn hash_slice<H: Hasher>(slice: &[Self], state: &mut H) {
++        <u16 as Hash>::hash_slice(slice, state);
++    }
++
++    #[inline]
++    fn eq_slice(a: &[Self], b: &[Self]) -> bool {
++        let len = a.len();
++        if len != b.len() {
++            return false;
++        }
++        if len <= 8 {
++            let mut i = 0;
++            while i < len {
++                if a[i] != b[i] {
++                    return false;
++                }
++                i += 1;
++            }
++            return true;
++        }
++        a == b
++    }
++}
++
++/// Byte equality that avoids a `memcmp` call for short identifiers.
++#[inline]
++pub(super) fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
++    let len = a.len();
++    if len != b.len() {
++        return false;
++    }
++    if len >= 8 {
++        if load_u64(a, 0) != load_u64(b, 0) || load_u64(a, len - 8) != load_u64(b, len - 8) {
++            return false;
++        }
++        let mut i = 8;
++        let end = len - 8;
++        while i + 8 <= end {
++            if load_u64(a, i) != load_u64(b, i) {
++                return false;
++            }
++            i += 8;
++        }
++        while i < end {
++            if a[i] != b[i] {
++                return false;
++            }
++            i += 1;
++        }
++        return true;
++    }
++    if len >= 4 {
++        return load_u32(a, 0) == load_u32(b, 0)
++            && load_u32(a, len - 4) == load_u32(b, len - 4);
++    }
++    match len {
++        0 => true,
++        1 => a[0] == b[0],
++        2 => a[0] == b[0] && a[1] == b[1],
++        _ => a[0] == b[0] && a[1] == b[1] && a[2] == b[2],
++    }
++}
++
++#[inline]
++fn load_u64(slice: &[u8], start: usize) -> u64 {
++    let mut bytes = [0u8; 8];
++    bytes.copy_from_slice(&slice[start..start + 8]);
++    u64::from_ne_bytes(bytes)
++}
++
++#[inline]
++fn load_u32(slice: &[u8], start: usize) -> u32 {
++    let mut bytes = [0u8; 4];
++    bytes.copy_from_slice(&slice[start..start + 4]);
++    u32::from_ne_bytes(bytes)
++}
++
++/// Temporary lookup key borrowing a slice for the duration of a map probe.
++/// The `PhantomData` ties the erased pointer to the slice's lifetime, so the
++/// key cannot outlive the memory it points into.
++pub(super) struct BorrowedKey<'a, Char> {
++    inner: InternedStr<Char>,
++    _marker: PhantomData<&'a [Char]>,
++}
++
++impl<'a, Char> BorrowedKey<'a, Char> {
++    /// Creates a lookup key for `slice`, valid only while `slice` is alive.
++    pub(super) fn new(slice: &'a [Char]) -> Self {
++        Self {
++            inner: InternedStr { ptr: slice.into() },
++            _marker: PhantomData,
++        }
++    }
++}
++
++impl<Char> PartialEq<BorrowedKey<'_, Char>> for InternedStr<Char>
++where
++    Char: SliceHash,
++{
++    #[inline]
++    fn eq(&self, other: &BorrowedKey<'_, Char>) -> bool {
++        self == &other.inner
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index d4adca9..e71021b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -29,14 +29,280 @@ extern crate alloc;
+ mod fixed_string;
+ mod interned_str;
+ mod raw;
++#[allow(dead_code)]
+ mod sym;
+
+ #[cfg(test)]
+ mod tests;
+
+-use alloc::{borrow::Cow, format, string::String, sync::Arc, vec::Vec};
++use alloc::{format, string::String, sync::Arc, vec::Vec};
++use interned_str::bytes_eq;
+ use raw::{RawCheckpoint, RawInterner};
+
++/// Maximum code-unit count handled by the allocation-free stack buffers in
++/// [`Interner::get_or_intern`]. Covers almost every JS identifier without
++/// touching the heap while keeping the cold companion frames small.
++const STACK_BUF_LEN: usize = 64;
++
++/// Largest UTF-16 unit count encoded into the stack buffer by
++/// [`with_utf16_utf8`]. Three UTF-8 bytes per unit fit in the buffer, and the
++/// 96-byte buffer keeps the outlined helper frame below 160 bytes.
++const UTF16_UTF8_STACK_UNITS: usize = 32;
++
++/// Size in bytes of the stack buffer used by [`with_utf16_utf8`].
++const UTF16_UTF8_STACK_BYTES: usize = UTF16_UTF8_STACK_UNITS * 3;
++
++/// Code-unit lengths a single [`COMMON_LEN_MASK_BY_FIRST_BYTE`] entry can
++/// describe, one bit per length.
++const COMMON_LEN_MASK_BITS: usize = u64::BITS as usize;
++
++/// Longest string in `COMMON_STRINGS_UTF8`, in bytes (they are all ASCII).
++const MAX_COMMON_LEN: usize = max_common_len();
++
++/// For each ASCII first byte, the code-unit lengths of the common strings that
++/// start with it, one bit per length. [`Interner::get_common`] rejects a lookup
++/// whose `(first byte, length)` bit is clear before hashing; both encodings use
++/// the same table because every common string is ASCII.
++const COMMON_LEN_MASK_BY_FIRST_BYTE: [u64; 128] = common_len_mask();
++
++const _: () = assert!(
++    MAX_COMMON_LEN < COMMON_LEN_MASK_BITS,
++    "the common length mask cannot describe every common string"
++);
++
++/// Number of common strings, including the empty string.
++const COMMON_STRINGS_LEN: usize = COMMON_STRINGS_UTF8.len();
++
++/// Total UTF-16 code units across all common strings (all of them are ASCII).
++const COMMON_UTF16_TOTAL_LEN: usize = common_utf16_total_len();
++
++/// Start offset of each common string in [`COMMON_UTF16_UNITS`]; entry `i + 1`
++/// ends entry `i`.
++const COMMON_UTF16_OFFSETS: [u16; COMMON_STRINGS_LEN + 1] = common_utf16_offsets();
++
++/// Concatenated ASCII UTF-16 code units of the common strings, built at compile
++/// time from `COMMON_STRINGS_UTF8` instead of a lazily initialized hash set.
++const COMMON_UTF16_UNITS: [u16; COMMON_UTF16_TOTAL_LEN] = common_utf16_units();
++
++const _: () = assert!(
++    COMMON_UTF16_TOTAL_LEN <= u16::MAX as usize,
++    "common strings exceed the UTF-16 offset table"
++);
++
++const fn common_utf16_total_len() -> usize {
++    let entries = COMMON_STRINGS_UTF8.map.entries;
++    let mut total = 0;
++    let mut i = 0;
++    while i < entries.len() {
++        total += entries[i].0.len();
++        i += 1;
++    }
++    total
++}
++
++const fn common_utf16_offsets() -> [u16; COMMON_STRINGS_LEN + 1] {
++    let entries = COMMON_STRINGS_UTF8.map.entries;
++    let mut offsets = [0u16; COMMON_STRINGS_LEN + 1];
++    let mut total = 0u16;
++    let mut i = 0;
++    while i < entries.len() {
++        offsets[i] = total;
++        total += entries[i].0.len() as u16;
++        i += 1;
++    }
++    offsets[COMMON_STRINGS_LEN] = total;
++    offsets
++}
++
++const fn common_utf16_units() -> [u16; COMMON_UTF16_TOTAL_LEN] {
++    let entries = COMMON_STRINGS_UTF8.map.entries;
++    let mut units = [0u16; COMMON_UTF16_TOTAL_LEN];
++    let mut pos = 0;
++    let mut i = 0;
++    while i < entries.len() {
++        let bytes = entries[i].0.as_bytes();
++        let mut j = 0;
++        while j < bytes.len() {
++            assert!(bytes[j] < 128, "common strings must be ASCII");
++            units[pos] = bytes[j] as u16;
++            pos += 1;
++            j += 1;
++        }
++        i += 1;
++    }
++    units
++}
++
++/// UTF-16 slice of the common string at `index`, or `None` if out of range.
++#[inline]
++fn common_utf16(index: usize) -> Option<&'static [u16]> {
++    if index >= COMMON_STRINGS_LEN {
++        return None;
++    }
++    let start = usize::from(COMMON_UTF16_OFFSETS[index]);
++    let end = usize::from(COMMON_UTF16_OFFSETS[index + 1]);
++    Some(&COMMON_UTF16_UNITS[start..end])
++}
++
++/// Stride of the `(first byte, length)` shape table.
++const COMMON_SHAPE_STRIDE: usize = MAX_COMMON_LEN + 1;
++
++/// Number of `(first byte, length)` slots in the shape table.
++const COMMON_SHAPE_SLOTS: usize = 128 * COMMON_SHAPE_STRIDE;
++
++/// Number of distinct `(first byte, length)` shapes in the common set.
++const COMMON_SHAPE_COUNT: usize = count_common_shapes();
++
++/// Bucket id for each `(first byte, length)` shape; `0` means no common string
++/// has that shape.
++const COMMON_SHAPE_BUCKET: [u8; COMMON_SHAPE_SLOTS] = common_shape_bucket();
++
++/// Cumulative end offset of each bucket in `COMMON_BUCKET_INDICES`; bucket `b`
++/// spans `COMMON_BUCKET_START[b - 1]..COMMON_BUCKET_START[b]`. Sized to cover
++/// every `u8` bucket id, so a lookup needs no bounds check.
++const COMMON_BUCKET_START: [u8; 256] = common_bucket_start();
++
++/// Common string indices grouped by `(first byte, length)` shape. Sized to
++/// cover every `u8` bucket offset, so the candidate slice needs no bounds
++/// check.
++const COMMON_BUCKET_INDICES: [u8; 256] = common_bucket_indices();
++
++const _: () = assert!(COMMON_STRINGS_LEN < u8::MAX as usize);
++const _: () = assert!(COMMON_SHAPE_COUNT < u8::MAX as usize);
++
++/// Slot of a common string's `(first byte, length)` shape, or `None` for the
++/// empty string or a non-ASCII first byte.
++const fn common_shape_slot(bytes: &[u8]) -> Option<usize> {
++    if bytes.is_empty() || bytes.len() > MAX_COMMON_LEN || bytes[0] >= 128 {
++        return None;
++    }
++    Some(bytes[0] as usize * COMMON_SHAPE_STRIDE + bytes.len())
++}
++
++/// Counts distinct `(first byte, length)` shapes among the common strings.
++const fn count_common_shapes() -> usize {
++    let entries = COMMON_STRINGS_UTF8.map.entries;
++    let mut seen = [false; COMMON_SHAPE_SLOTS];
++    let mut count = 0;
++    let mut i = 0;
++    while i < entries.len() {
++        if let Some(slot) = common_shape_slot(entries[i].0.as_bytes())
++            && !seen[slot]
++        {
++            seen[slot] = true;
++            count += 1;
++        }
++        i += 1;
++    }
++    count
++}
++
++/// Assigns each distinct common shape a 1-based bucket id.
++const fn common_shape_bucket() -> [u8; COMMON_SHAPE_SLOTS] {
++    let entries = COMMON_STRINGS_UTF8.map.entries;
++    let mut buckets = [0u8; COMMON_SHAPE_SLOTS];
++    let mut next = 1u8;
++    let mut i = 0;
++    while i < entries.len() {
++        if let Some(slot) = common_shape_slot(entries[i].0.as_bytes())
++            && buckets[slot] == 0
++        {
++            buckets[slot] = next;
++            next += 1;
++        }
++        i += 1;
++    }
++    buckets
++}
++
++/// Builds the cumulative bucket offsets from the shape table.
++const fn common_bucket_start() -> [u8; 256] {
++    let buckets = common_shape_bucket();
++    let entries = COMMON_STRINGS_UTF8.map.entries;
++    let mut counts = [0u8; COMMON_SHAPE_COUNT];
++    let mut i = 0;
++    while i < entries.len() {
++        if let Some(slot) = common_shape_slot(entries[i].0.as_bytes()) {
++            let bucket = buckets[slot] as usize;
++            counts[bucket - 1] += 1;
++        }
++        i += 1;
++    }
++    let mut starts = [0u8; 256];
++    let mut total = 0u8;
++    let mut j = 0;
++    while j < COMMON_SHAPE_COUNT {
++        total += counts[j];
++        starts[j + 1] = total;
++        j += 1;
++    }
++    starts
++}
++
++/// Fills `COMMON_BUCKET_INDICES` with common indices grouped by bucket.
++#[allow(clippy::cast_possible_truncation)]
++const fn common_bucket_indices() -> [u8; 256] {
++    let buckets = common_shape_bucket();
++    let starts = common_bucket_start();
++    let entries = COMMON_STRINGS_UTF8.map.entries;
++    let mut indices = [0u8; 256];
++    let mut cursors = [0u8; COMMON_SHAPE_COUNT];
++    let mut j = 0;
++    while j < COMMON_SHAPE_COUNT {
++        cursors[j] = starts[j];
++        j += 1;
++    }
++    let mut i = 0;
++    while i < entries.len() {
++        if let Some(slot) = common_shape_slot(entries[i].0.as_bytes()) {
++            let bucket = buckets[slot] as usize - 1;
++            let pos = cursors[bucket] as usize;
++            indices[pos] = i as u8;
++            cursors[bucket] += 1;
++        }
++        i += 1;
++    }
++    indices
++}
++
++/// Length of the longest common string; `0` for an empty set.
++const fn max_common_len() -> usize {
++    let entries = COMMON_STRINGS_UTF8.map.entries;
++    let mut max = 0;
++    let mut i = 0;
++    while i < entries.len() {
++        let len = entries[i].0.len();
++        if len > max {
++            max = len;
++        }
++        i += 1;
++    }
++    max
++}
++
++/// Builds [`COMMON_LEN_MASK_BY_FIRST_BYTE`] from the common set itself, so the
++/// table cannot drift from `COMMON_STRINGS_UTF8`: a non-ASCII entry or one
++/// `COMMON_LEN_MASK_BITS` code units long fails the build here.
++const fn common_len_mask() -> [u64; 128] {
++    let entries = COMMON_STRINGS_UTF8.map.entries;
++    let mut masks = [0u64; 128];
++    let mut i = 0;
++    while i < entries.len() {
++        let bytes = entries[i].0.as_bytes();
++        // `""` has no first byte; `get_common` answers it without the mask.
++        if !bytes.is_empty() {
++            assert!(
++                bytes.len() < COMMON_LEN_MASK_BITS,
++                "common string too long for the length mask"
++            );
++            assert!(bytes[0] < 128, "common strings must be ASCII");
++            masks[bytes[0] as usize] |= 1u64 << bytes.len();
++        }
++        i += 1;
++    }
++    masks
++}
++
+ pub use sym::*;
+
+ /// An enumeration of all slice types [`Interner`] can internally store.
+@@ -248,8 +514,12 @@ impl core::fmt::Display for JSInternedStrRef<'_, '_> {
+     }
+ }
+
++/// Capacity pre-allocated by [`Interner::new`] so the common startup burst of
++/// dynamic identifiers and string literals does not rehash from zero.
++const DEFAULT_INTERNER_CAPACITY: usize = 128;
++
+ /// The string interner for Boa.
+-#[derive(Debug, Default)]
++#[derive(Debug)]
+ pub struct Interner {
+     utf8_interner: RawInterner<u8>,
+     utf16_interner: RawInterner<u16>,
+@@ -268,6 +538,13 @@ pub struct InternerCheckpoint {
+     latin1_len: usize,
+ }
+
++impl Default for Interner {
++    #[inline]
++    fn default() -> Self {
++        Self::with_capacity(DEFAULT_INTERNER_CAPACITY)
++    }
++}
++
+ impl Interner {
+     /// Creates a new [`Interner`].
+     ///
+@@ -297,12 +574,12 @@ impl Interner {
+     /// let sym = interner.get_or_intern("hello");
+     /// assert!(interner.resolve(sym).is_some());
+     /// ```
+-    #[inline]
++    #[inline(never)]
+     #[must_use]
+     pub fn with_capacity(capacity: usize) -> Self {
+         Self {
+             utf8_interner: RawInterner::with_capacity(capacity),
+-            utf16_interner: RawInterner::with_capacity(capacity),
++            utf16_interner: RawInterner::with_capacity_sparse(capacity),
+             latin1_flags: Vec::with_capacity(capacity),
+             identity: Arc::new(()),
+         }
+@@ -379,7 +656,7 @@ impl Interner {
+             "checkpoint belongs to another interner"
+         );
+         self.utf8_interner.truncate(&checkpoint.utf8);
+-        self.utf16_interner.truncate(&checkpoint.utf16);
++        self.utf16_interner.truncate_sparse(&checkpoint.utf16);
+         self.latin1_flags.truncate(checkpoint.latin1_len);
+     }
+
+@@ -397,22 +674,45 @@ impl Interner {
+     /// interner.get_or_intern("hello");
+     /// assert!(interner.get("hello").is_some());
+     /// ```
++    #[inline]
+     pub fn get<'a, T>(&self, string: T) -> Option<Sym>
+     where
+         T: Into<JStrRef<'a>>,
+     {
+-        let string = string.into();
+-        Self::get_common(string).or_else(|| {
+-            let index = match string {
+-                JStrRef::Utf8(s) => self.utf8_interner.get(s.as_bytes()),
+-                JStrRef::Utf16(s) => self.utf16_interner.get(s),
+-            };
+-            // SAFETY:
+-            // `get_or_intern/get_or_intern_static` already have checks to avoid returning indices
+-            // that could cause overflows, meaning the indices returned by
+-            // `idx + 1 + COMMON_STRINGS_UTF8.len()` cannot cause overflows.
+-            unsafe { index.map(|i| Sym::new_unchecked(i + 1 + COMMON_STRINGS_UTF8.len())) }
+-        })
++        match string.into() {
++            JStrRef::Utf8(s) => {
++                if let Some(sym) = Self::get_common_utf8(s) {
++                    return Some(sym);
++                }
++                self.utf8_interner
++                    .get(s.as_bytes())
++                    .map(Self::sym_from_dynamic)
++            }
++            JStrRef::Utf16(s) => {
++                if let Some(sym) = Self::get_common_utf16(s) {
++                    return Some(sym);
++                }
++                self.get_utf16_dynamic(s)
++            }
++        }
++    }
++
++    /// Looks up a non-common `UTF-16` string, using the `UTF-8` cache for
++    /// representable strings and the `UTF-16` cache for unpaired surrogates.
++    #[inline(never)]
++    fn get_utf16_dynamic(&self, s: &[u16]) -> Option<Sym> {
++        if let Some(found) = with_utf16_utf8(s, |utf8| self.utf8_interner.get(utf8)) {
++            return found.map(Self::sym_from_dynamic);
++        }
++        self.get_utf16_unpaired_dynamic(s)
++    }
++
++    /// Looks up a non-common `UTF-16` string with an unpaired surrogate in the
++    /// `UTF-16` cache.
++    #[cold]
++    #[inline(never)]
++    fn get_utf16_unpaired_dynamic(&self, s: &[u16]) -> Option<Sym> {
++        self.utf16_interner.get(s).map(Self::sym_from_dynamic)
+     }
+
+     /// Interns the given string.
+@@ -435,44 +735,153 @@ impl Interner {
+     /// let sym3 = interner.get_or_intern("world");
+     /// assert_ne!(sym1, sym3);
+     /// ```
++    #[inline]
+     pub fn get_or_intern<'a, T>(&mut self, string: T) -> Sym
+     where
+         T: Into<JStrRef<'a>>,
+     {
+-        let string = string.into();
+-        self.get(string).unwrap_or_else(|| {
+-            let (utf8, utf16) = match string {
+-                JStrRef::Utf8(s) => (
+-                    Some(Cow::Borrowed(s)),
+-                    Cow::Owned(s.encode_utf16().collect()),
+-                ),
+-                JStrRef::Utf16(s) => (String::from_utf16(s).ok().map(Cow::Owned), Cow::Borrowed(s)),
+-            };
++        match string.into() {
++            JStrRef::Utf8(s) => self.get_or_intern_utf8(s),
++            JStrRef::Utf16(s) => self.get_or_intern_utf16(s),
++        }
++    }
+
+-            // We need a way to check for the strings that can be interned by `utf16_interner` but
+-            // not by `utf8_interner` (since there are some UTF-16 strings with surrogates that are
+-            // not representable in UTF-8), so we use the sentinel value `""` as a marker indicating
+-            // that the `Sym` corresponding to that string is only available in `utf16_interner`.
+-            //
+-            // We don't need to worry about matches with `""` inside `get`, because
+-            // `COMMON_STRINGS_UTF8` filters all the empty strings before interning.
+-            let index = if let Some(utf8) = utf8 {
+-                self.utf8_interner.intern(utf8.as_bytes())
+-            } else {
+-                self.utf8_interner.intern_static(b"")
+-            };
++    /// Interns a `UTF-8` string, probing the common set and cache before any
++    /// allocation or companion insertion.
++    #[inline]
++    fn get_or_intern_utf8(&mut self, s: &str) -> Sym {
++        if let Some(sym) = Self::get_common_utf8(s) {
++            return sym;
++        }
++        self.get_or_intern_utf8_dynamic(s)
++    }
+
+-            let utf16_index = self.utf16_interner.intern(&utf16);
++    /// Outlined dynamic `UTF-8` path, so downstream crates that instantiate
++    /// [`Self::get_or_intern`] call one shared copy instead of duplicating it.
++    #[inline(never)]
++    fn get_or_intern_utf8_dynamic(&mut self, s: &str) -> Sym {
++        let (index, inserted) = self.utf8_interner.get_or_intern(s.as_bytes());
++        if inserted {
++            return self.intern_utf16_companion_from_utf8(s, index);
++        }
++        Self::sym_from_dynamic(index)
++    }
++
++    /// Interns a `UTF-16` string, probing the common set and cache before any
++    /// allocation or companion insertion.
++    #[inline]
++    fn get_or_intern_utf16(&mut self, s: &[u16]) -> Sym {
++        if let Some(sym) = Self::get_common_utf16(s) {
++            return sym;
++        }
++        self.get_or_intern_utf16_dynamic(s)
++    }
+
+-            assert_eq!(index, utf16_index);
++    /// Outlined dynamic `UTF-16` path. Representable strings go through the
++    /// `UTF-8` cache so the `UTF-16` cache only holds unpaired surrogates.
++    #[inline(never)]
++    fn get_or_intern_utf16_dynamic(&mut self, s: &[u16]) -> Sym {
++        if let Some((index, inserted)) = with_utf16_utf8(s, |utf8| {
++            self.utf8_interner.get_or_intern(utf8)
++        }) {
++            if inserted {
++                return self.finish_utf16_representable(s, index);
++            }
++            return Self::sym_from_dynamic(index);
++        }
++        self.intern_utf16_unpaired(s)
++    }
+
+-            self.latin1_flags.push(utf16.iter().all(|&c| c <= 0xFF));
++    /// Inserts the `UTF-16` companion of a newly-interned representable
++    /// `UTF-16` string and records its Latin1 flag.
++    #[cold]
++    #[inline(never)]
++    fn finish_utf16_representable(&mut self, s: &[u16], expected_index: usize) -> Sym {
++        let utf16_index = self.utf16_interner.intern_uncached(s);
++        let latin1 = s.iter().all(|&c| c <= 0xFF);
++        self.finish_companion(utf16_index, expected_index, latin1)
++    }
+
+-            index
+-                .checked_add(1 + COMMON_STRINGS_UTF8.len())
+-                .and_then(Sym::new)
+-                .expect("Cannot intern new string: integer overflow")
+-        })
++    /// Interns a `UTF-16` string with an unpaired surrogate. Those are not
++    /// representable as `UTF-8`, so they keep the exact `UTF-16` cache entry
++    /// and the `""` sentinel on the UTF-8 side.
++    #[cold]
++    #[inline(never)]
++    fn intern_utf16_unpaired(&mut self, s: &[u16]) -> Sym {
++        let (index, inserted) = self.utf16_interner.get_or_intern(s);
++        if inserted {
++            let utf8_index = self.utf8_interner.intern_static(b"");
++            return self.finish_companion(utf8_index, index, false);
++        }
++        Self::sym_from_dynamic(index)
++    }
++
++    /// Inserts the `UTF-16` companion of a newly-interned `UTF-8` string at
++    /// the matching index and records its Latin1 flag.
++    #[cold]
++    #[inline(never)]
++    fn intern_utf16_companion_from_utf8(&mut self, s: &str, expected_index: usize) -> Sym {
++        if s.len() > STACK_BUF_LEN {
++            return self.intern_utf16_companion_from_utf8_long(s, expected_index);
++        }
++        // Short strings encode on a small stack buffer; an ASCII string widens
++        // in one pass and skips the Latin1 scan, so only non-ASCII bytes decode.
++        let mut u16_buf = [0u16; STACK_BUF_LEN];
++        let bytes = s.as_bytes();
++        let mut ascii_len = 0;
++        while ascii_len < bytes.len() && bytes[ascii_len] < 0x80 {
++            u16_buf[ascii_len] = u16::from(bytes[ascii_len]);
++            ascii_len += 1;
++        }
++        let (len, latin1) = if ascii_len == bytes.len() {
++            (ascii_len, true)
++        } else {
++            let (rest_len, rest_latin1) =
++                encode_utf16_into(&s[ascii_len..], &mut u16_buf[ascii_len..]);
++            (ascii_len + rest_len, rest_latin1)
++        };
++        let utf16_index = self.utf16_interner.intern_uncached(&u16_buf[..len]);
++        self.finish_companion(utf16_index, expected_index, latin1)
++    }
++
++    /// Outlined heap path for long `UTF-8` strings: one pre-sized `UTF-16`
++    /// copy and Latin1 flag pass.
++    #[cold]
++    #[inline(never)]
++    fn intern_utf16_companion_from_utf8_long(&mut self, s: &str, expected_index: usize) -> Sym {
++        let (u16_buf, latin1) = encode_utf16_vec(s);
++        let utf16_index = self.utf16_interner.intern_uncached(&u16_buf);
++        self.finish_companion(utf16_index, expected_index, latin1)
++    }
++
++    /// Records a new companion's Latin1 flag and checks both interners stayed
++    /// in lockstep, returning the symbol for `expected_index`.
++    #[cold]
++    #[inline(never)]
++    fn finish_companion(&mut self, index: usize, expected_index: usize, latin1: bool) -> Sym {
++        assert_eq!(index, expected_index);
++        self.latin1_flags.push(latin1);
++        Self::sym_from_new_index(expected_index)
++    }
++
++    /// Symbol for a newly interned dynamic index, offset past the common set.
++    #[cold]
++    #[inline(never)]
++    fn sym_from_new_index(index: usize) -> Sym {
++        index
++            .checked_add(1 + COMMON_STRINGS_UTF8.len())
++            .and_then(Sym::new)
++            .expect("Cannot intern new string: integer overflow")
++    }
++
++    /// Symbol for an index into the dynamic interners, offset past the common strings.
++    #[inline]
++    fn sym_from_dynamic(index: usize) -> Sym {
++        // SAFETY:
++        // `get_or_intern/get_or_intern_static` already have checks to avoid returning indices
++        // that could cause overflows, meaning the indices returned by
++        // `idx + 1 + COMMON_STRINGS_UTF8.len()` cannot cause overflows.
++        unsafe { Sym::new_unchecked(index + 1 + COMMON_STRINGS_UTF8.len()) }
+     }
+
+     /// Interns the given `'static` string.
+@@ -502,22 +911,31 @@ impl Interner {
+     /// assert_eq!(sym1, sym2);
+     /// ```
+     pub fn get_or_intern_static(&mut self, utf8: &'static str, utf16: &'static [u16]) -> Sym {
+-        // Uses the utf8 because it's quicker to check inside `COMMON_STRINGS_UTF8`
+-        // (which is a perfect hash set) than to check inside `COMMON_STRINGS_UTF16`
+-        // (which is a lazy static hash set).
+-        self.get(utf8).unwrap_or_else(|| {
+-            let index = self.utf8_interner.intern(utf8.as_bytes());
+-            let utf16_index = self.utf16_interner.intern(utf16);
++        if let Some(sym) = Self::get_common_utf8(utf8) {
++            return sym;
++        }
++        let (index, inserted) = self.utf8_interner.get_or_intern_static(utf8.as_bytes());
++        if inserted {
++            return self.intern_static_companion(utf16, index);
++        }
++        Self::sym_from_dynamic(index)
++    }
+
+-            debug_assert_eq!(index, utf16_index);
++    /// Outlined companion insertion path for [`Self::get_or_intern_static`].
++    #[cold]
++    #[inline(never)]
++    fn intern_static_companion(&mut self, utf16: &'static [u16], expected_index: usize) -> Sym {
++        let utf16_index = if has_unpaired_surrogate(utf16) {
++            self.utf16_interner.intern(utf16)
++        } else {
++            self.utf16_interner.intern_uncached(utf16)
++        };
+
+-            self.latin1_flags.push(utf16.iter().all(|&c| c <= 0xFF));
++        debug_assert_eq!(expected_index, utf16_index);
+
+-            index
+-                .checked_add(1 + COMMON_STRINGS_UTF8.len())
+-                .and_then(Sym::new)
+-                .expect("Cannot intern new string: integer overflow")
+-        })
++        self.latin1_flags.push(utf16.iter().all(|&c| c <= 0xFF));
++
++        Self::sym_from_new_index(expected_index)
+     }
+
+     /// Returns the string for the given symbol if any.
+@@ -538,15 +956,13 @@ impl Interner {
+     /// assert!(resolved.is_some());
+     /// assert_eq!(resolved.unwrap().utf8(), Some("hello"));
+     /// ```
++    #[inline]
+     #[must_use]
+     pub fn resolve(&self, symbol: Sym) -> Option<JSInternedStrRef<'_, '_>> {
+         let index = symbol.get() - 1;
+
+         if let Some(utf8) = COMMON_STRINGS_UTF8.index(index).copied() {
+-            let utf16 = COMMON_STRINGS_UTF16
+-                .get_index(index)
+-                .copied()
+-                .expect("The sizes of both statics must be equal");
++            let utf16 = common_utf16(index).expect("The sizes of both statics must be equal");
+             return Some(JSInternedStrRef {
+                 utf8: Some(utf8),
+                 utf16,
+@@ -554,26 +970,50 @@ impl Interner {
+         }
+
+         let index = index - COMMON_STRINGS_UTF8.len();
++        debug_assert_eq!(self.utf16_interner.len(), self.utf8_interner.len());
++        let utf16 = self.utf16_interner.index(index)?;
++        let utf8 = self
++            .dynamic_utf8(index)
++            .expect("both interners must have the same size");
++        Some(JSInternedStrRef {
++            utf8: if utf8.is_empty() { None } else { Some(utf8) },
++            utf16,
++        })
++    }
+
+-        if let Some(utf16) = self.utf16_interner.index(index) {
+-            let index = index - (self.utf16_interner.len() - self.utf8_interner.len());
+-            // SAFETY:
+-            // We only manipulate valid UTF-8 `str`s and convert them to `[u8]` for convenience,
+-            // so converting back to a `str` is safe.
+-            let utf8 = unsafe {
+-                core::str::from_utf8_unchecked(
+-                    self.utf8_interner
+-                        .index(index)
+-                        .expect("both interners must have the same size"),
+-                )
+-            };
+-            return Some(JSInternedStrRef {
+-                utf8: if utf8.is_empty() { None } else { Some(utf8) },
+-                utf16,
+-            });
++    /// Returns the `UTF-8` slice for `symbol` if it has one, without loading the
++    /// companion `UTF-16` span. Unpaired-surrogate strings have no `UTF-8` form.
++    #[inline]
++    #[must_use]
++    pub fn resolve_utf8(&self, symbol: Sym) -> Option<&str> {
++        let index = symbol.get() - 1;
++        if let Some(utf8) = COMMON_STRINGS_UTF8.index(index).copied() {
++            return Some(utf8);
+         }
++        let index = index - COMMON_STRINGS_UTF8.len();
++        let utf8 = self.dynamic_utf8(index)?;
++        if utf8.is_empty() { None } else { Some(utf8) }
++    }
+
+-        None
++    /// Returns the `UTF-8` slice for `symbol`.
++    ///
++    /// # Panics
++    ///
++    /// If the interner cannot resolve the given symbol.
++    #[inline]
++    #[must_use]
++    pub fn resolve_utf8_expect(&self, symbol: Sym) -> &str {
++        self.resolve_utf8(symbol).expect("string disappeared")
++    }
++
++    /// Dynamic `UTF-8` span lookup shared by [`Self::resolve`] and [`Self::resolve_utf8`].
++    #[inline]
++    fn dynamic_utf8(&self, index: usize) -> Option<&str> {
++        let bytes = self.utf8_interner.index(index)?;
++        // SAFETY:
++        // We only manipulate valid UTF-8 `str`s and convert them to `[u8]` for convenience,
++        // so converting back to a `str` is safe.
++        Some(unsafe { core::str::from_utf8_unchecked(bytes) })
+     }
+
+     /// Returns the string for the given symbol.
+@@ -631,22 +1071,210 @@ impl Interner {
+             .unwrap_or(false)
+     }
+
+-    fn get_common(string: JStrRef<'_>) -> Option<Sym> {
+-        match string {
+-            JStrRef::Utf8(s) => COMMON_STRINGS_UTF8.get_index(s).map(|idx| {
++    /// Returns the symbol of a `UTF-8` string in the static common set, if any.
++    #[inline]
++    fn get_common_utf8(s: &str) -> Option<Sym> {
++        let bytes = s.as_bytes();
++        let Some(&first) = bytes.first() else {
++            // `""` is the `Sym::EMPTY_STRING` entry of the common set.
++            return Some(Sym::EMPTY_STRING);
++        };
++        if !common_has_shape(first, bytes.len()) {
++            return None;
++        }
++        for &idx in common_candidates(first, bytes.len()) {
++            let idx = usize::from(idx);
++            let Some(&(candidate, _)) = COMMON_STRINGS_UTF8.map.entries.get(idx) else {
++                continue;
++            };
++            if bytes_eq(candidate.as_bytes(), bytes) {
+                 // SAFETY: `idx >= 0`, since it's an `usize`, and `idx + 1 > 0`.
+                 // In this case, we don't need to worry about overflows because we have a static
+                 // assertion in place checking that `COMMON_STRINGS.len() < usize::MAX`.
+-                unsafe { Sym::new_unchecked(idx + 1) }
+-            }),
+-            JStrRef::Utf16(s) => COMMON_STRINGS_UTF16.get_index_of(&s).map(|idx| {
++                return Some(unsafe { Sym::new_unchecked(idx + 1) });
++            }
++        }
++        None
++    }
++
++    /// Returns the symbol of a `UTF-16` string in the static common set, if any.
++    #[inline]
++    fn get_common_utf16(s: &[u16]) -> Option<Sym> {
++        let Some(&first) = s.first() else {
++            // The `UTF-16` counterpart of `""` is the empty slice.
++            return Some(Sym::EMPTY_STRING);
++        };
++        // Common strings are ASCII, so a code unit above `0x7F` cannot
++        // match one and narrowing it indexes the mask directly.
++        let Ok(first) = u8::try_from(first) else {
++            return None;
++        };
++        if !common_has_shape(first, s.len()) {
++            return None;
++        }
++        for &idx in common_candidates(first, s.len()) {
++            let idx = usize::from(idx);
++            let Some(&(candidate, _)) = COMMON_STRINGS_UTF8.map.entries.get(idx) else {
++                continue;
++            };
++            if s.iter()
++                .zip(candidate.as_bytes())
++                .all(|(&unit, &byte)| unit == u16::from(byte))
++            {
+                 // SAFETY: `idx >= 0`, since it's an `usize`, and `idx + 1 > 0`.
+                 // In this case, we don't need to worry about overflows because we have a static
+                 // assertion in place checking that `COMMON_STRINGS.len() < usize::MAX`.
+-                unsafe { Sym::new_unchecked(idx + 1) }
+-            }),
++                return Some(unsafe { Sym::new_unchecked(idx + 1) });
++            }
+         }
++        None
++    }
++}
++
++/// Common string indices that share `(first, len)`, or an empty slice.
++#[inline]
++fn common_candidates(first: u8, len: usize) -> &'static [u8] {
++    let slot = usize::from(first) * COMMON_SHAPE_STRIDE + len;
++    let Some(&bucket) = COMMON_SHAPE_BUCKET.get(slot) else {
++        return &[];
++    };
++    if bucket == 0 {
++        return &[];
++    }
++    let bucket = usize::from(bucket);
++    let start = usize::from(COMMON_BUCKET_START[bucket - 1]);
++    let end = usize::from(COMMON_BUCKET_START[bucket]);
++    if start >= end {
++        return &[];
+     }
++    &COMMON_BUCKET_INDICES[start..end]
++}
++
++/// `true` when a common string starts with `first` and is `len` code units
++/// long.
++#[inline]
++fn common_has_shape(first: u8, len: usize) -> bool {
++    len < COMMON_LEN_MASK_BITS
++        && first < 128
++        && COMMON_LEN_MASK_BY_FIRST_BYTE[usize::from(first)] & (1u64 << len) != 0
++}
++
++/// Calls `f` with the UTF-8 encoding of `s`, or returns `None` if `s` has an
++/// unpaired surrogate. Short strings encode on the stack. Outlined so the
++/// stack buffer stays out of the `UTF-16` entry frames and the closure is
++/// called once, keeping one interner probe per encoding path.
++#[inline(never)]
++fn with_utf16_utf8<R>(s: &[u16], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
++    let mut stack_buf = [0u8; UTF16_UTF8_STACK_BYTES];
++    let heap: Vec<u8>;
++    let bytes: &[u8] = if s.len() <= UTF16_UTF8_STACK_UNITS {
++        let len = encode_utf16_stack(s, &mut stack_buf)?;
++        &stack_buf[..len]
++    } else if s.iter().all(|&c| c < 0x80) {
++        heap = s.iter().map(|&c| c as u8).collect();
++        &heap
++    } else {
++        heap = String::from_utf16(s).ok()?.into_bytes();
++        &heap
++    };
++    Some(f(bytes))
++}
++
++/// Encodes at most [`UTF16_UTF8_STACK_UNITS`] UTF-16 code units into `buf` as
++/// UTF-8, returning the byte length or `None` for an unpaired surrogate. ASCII
++/// units widen one byte at a time; only non-ASCII units decode.
++#[inline(never)]
++#[allow(clippy::cast_possible_truncation)]
++fn encode_utf16_stack(s: &[u16], buf: &mut [u8; UTF16_UTF8_STACK_BYTES]) -> Option<usize> {
++    let mut ascii_len = 0;
++    while ascii_len < s.len() && s[ascii_len] < 0x80 {
++        buf[ascii_len] = s[ascii_len] as u8;
++        ascii_len += 1;
++    }
++    if ascii_len == s.len() {
++        return Some(ascii_len);
++    }
++    let mut len = ascii_len;
++    for unit in char::decode_utf16(s[ascii_len..].iter().copied()) {
++        let ch = unit.ok()?;
++        let end = len + ch.len_utf8();
++        ch.encode_utf8(&mut buf[len..end]);
++        len = end;
++    }
++    Some(len)
++}
++
++/// Returns `true` if `s` contains an unpaired surrogate code unit.
++#[inline]
++fn has_unpaired_surrogate(s: &[u16]) -> bool {
++    char::decode_utf16(s.iter().copied()).any(|unit| unit.is_err())
++}
++
++/// Encodes `s` into `buf` as `UTF-16`, returning the code-unit count and whether
++/// every code unit is `<= 0xFF` (Latin1-encodable). `buf` must hold at least
++/// `s.len()` code units: a `UTF-8` string never needs more `UTF-16` code units
++/// than it has bytes. ASCII bytes widen one at a time; only non-ASCII decodes.
++#[cold]
++#[inline(never)]
++fn encode_utf16_into(s: &str, buf: &mut [u16]) -> (usize, bool) {
++    let bytes = s.as_bytes();
++    let mut len = 0;
++    let mut latin1 = true;
++    let mut i = 0;
++    while i < bytes.len() {
++        let b = bytes[i];
++        if b < 0x80 {
++            buf[len] = u16::from(b);
++            len += 1;
++            i += 1;
++            continue;
++        }
++        // `i` only advances over ASCII bytes and whole chars, so it sits on a
++        // char boundary here.
++        let ch = s[i..]
++            .chars()
++            .next()
++            .expect("index must be a char boundary");
++        ch.encode_utf16(&mut buf[len..]);
++        len += ch.len_utf16();
++        latin1 &= u32::from(ch) <= 0xFF;
++        i += ch.len_utf8();
++    }
++    (len, latin1)
++}
++
++/// Encodes `s` as `UTF-16` into a new `Vec`, returning it with whether every
++/// code unit is `<= 0xFF` (Latin1-encodable), both in one pass. Mirrors
++/// [`encode_utf16_into`], but appends into a pre-sized vector so a long
++/// mostly-ASCII literal pays one widening pass and no second Latin1 scan.
++#[cold]
++#[inline(never)]
++fn encode_utf16_vec(s: &str) -> (Vec<u16>, bool) {
++    let bytes = s.as_bytes();
++    let mut buf = Vec::with_capacity(bytes.len());
++    let mut latin1 = true;
++    let mut i = 0;
++    while i < bytes.len() {
++        if bytes[i] < 0x80 {
++            let start = i;
++            while i < bytes.len() && bytes[i] < 0x80 {
++                i += 1;
++            }
++            buf.extend(bytes[start..i].iter().map(|&b| u16::from(b)));
++            continue;
++        }
++        // `i` only advances over ASCII bytes and whole chars, so it sits on a
++        // char boundary here.
++        let ch = s[i..]
++            .chars()
++            .next()
++            .expect("index must be a char boundary");
++        let mut units = [0u16; 2];
++        buf.extend_from_slice(ch.encode_utf16(&mut units));
++        latin1 &= u32::from(ch) <= 0xFF;
++        i += ch.len_utf8();
++    }
++    (buf, latin1)
+ }
+
+ /// Implements the display formatting with indentation.
+@@ -669,3 +1297,280 @@ where
+         self.to_indented_string(interner, 0)
+     }
+ }
++
++#[cfg(test)]
++mod tests_get_or_intern {
++    use super::{COMMON_STRINGS_UTF8, Interner};
++    use alloc::string::String;
++
++    /// Interns the same string twice and checks that the second call neither
++    /// appends a span nor shifts the Latin1 flags of the strings after it.
++    #[test]
++    fn repeated_intern_keeps_flags_in_lockstep() {
++        let mut interner = Interner::default();
++
++        let alpha = interner.get_or_intern("alpha");
++        assert_eq!(interner.get_or_intern("alpha"), alpha);
++        assert_eq!(interner.get_or_intern("alpha"), alpha);
++        assert_eq!(interner.dynamic_len(), 1);
++
++        let latin1 = interner.get_or_intern("é");
++        let cjk = interner.get_or_intern("中文");
++        assert_eq!(interner.dynamic_len(), 3);
++        assert!(interner.is_latin1(alpha));
++        assert!(interner.is_latin1(latin1));
++        assert!(!interner.is_latin1(cjk));
++
++        // A second hit must not push a Latin1 flag that shifts `cjk`.
++        assert_eq!(interner.get_or_intern("é"), latin1);
++        assert!(!interner.is_latin1(cjk));
++        assert_eq!(interner.dynamic_len(), 3);
++    }
++
++    #[test]
++    fn stack_buffer_boundary_round_trips() {
++        for len in [1usize, 255, 256, 257, 1024] {
++            let mut interner = Interner::default();
++            let ascii: String = "abcdefghij".chars().cycle().take(len).collect();
++            let wide: alloc::vec::Vec<u16> = ascii.bytes().map(u16::from).collect();
++
++            let sym = interner.get_or_intern(ascii.as_str());
++            let resolved = interner.resolve_expect(sym);
++            assert_eq!(resolved.utf8(), Some(ascii.as_str()), "utf8 at {len}");
++            assert_eq!(resolved.utf16(), wide.as_slice(), "utf16 at {len}");
++            assert!(interner.is_latin1(sym), "latin1 at {len}");
++            assert_eq!(
++                interner.get_or_intern(ascii.as_str()),
++                sym,
++                "dedup at {len}"
++            );
++            assert_eq!(
++                interner.get_or_intern(wide.as_slice()),
++                sym,
++                "utf16 at {len}"
++            );
++            assert_eq!(interner.dynamic_len(), 1);
++        }
++    }
++
++    #[test]
++    fn non_ascii_stack_path_round_trips() {
++        // "é" is 2 UTF-8 bytes but a single UTF-16 code unit.
++        for s in ["é", "ña", "中", "中文", "😀", "café au lait"] {
++            let mut interner = Interner::default();
++            let sym = interner.get_or_intern(s);
++            let resolved = interner.resolve_expect(sym);
++            assert_eq!(resolved.utf8(), Some(s), "utf8 for {s}");
++            let wide: alloc::vec::Vec<u16> = s.encode_utf16().collect();
++            assert_eq!(resolved.utf16(), wide.as_slice(), "utf16 for {s}");
++            assert_eq!(
++                interner.is_latin1(sym),
++                s.chars().all(|c| u32::from(c) <= 0xFF),
++                "latin1 for {s}"
++            );
++            assert_eq!(
++                interner.get_or_intern(wide.as_slice()),
++                sym,
++                "dedup for {s}"
++            );
++            assert_eq!(interner.dynamic_len(), 1);
++        }
++    }
++
++    #[test]
++    fn long_non_ascii_utf8_round_trips() {
++        // Longer than the stack buffer, so the pre-sized heap path runs.
++        let s = "é中😀".repeat(200);
++        let mut interner = Interner::default();
++        let sym = interner.get_or_intern(s.as_str());
++        let resolved = interner.resolve_expect(sym);
++        assert_eq!(resolved.utf8(), Some(s.as_str()));
++        let wide: alloc::vec::Vec<u16> = s.encode_utf16().collect();
++        assert_eq!(resolved.utf16(), wide.as_slice());
++        assert!(!interner.is_latin1(sym));
++        assert_eq!(interner.get_or_intern(wide.as_slice()), sym);
++        assert_eq!(interner.dynamic_len(), 1);
++    }
++
++    #[test]
++    fn surrogate_strings_stay_in_lockstep() {
++        let mut interner = Interner::default();
++        let lone = &[0xD800u16][..];
++
++        let sym = interner.get_or_intern(lone);
++        assert_eq!(interner.dynamic_len(), 1);
++        // A hit on the UTF-16 side must not append another `""` sentinel.
++        assert_eq!(interner.get_or_intern(lone), sym);
++        assert_eq!(interner.dynamic_len(), 1);
++
++        let other = interner.get_or_intern(&[0xDC00u16][..]);
++        assert_eq!(interner.dynamic_len(), 2);
++        assert!(interner.resolve_expect(other).utf8().is_none());
++        assert_eq!(interner.resolve_expect(sym).utf16(), lone);
++    }
++
++    /// Interning the same `UTF-8` string again must return the cached symbol
++    /// without widening it, for short ASCII, long ASCII and long non-ASCII.
++    #[test]
++    fn repeated_utf8_hits_return_the_cached_symbol() {
++        let long_ascii: String = "abc".repeat(120);
++        let long_non_ascii: String = "😀é".repeat(80);
++        let mut interner = Interner::default();
++
++        for s in ["abc", long_ascii.as_str(), long_non_ascii.as_str()] {
++            let first = interner.get_or_intern(s);
++            // A dynamic symbol proves the hit takes the interner probe, not
++            // the common-string fast path.
++            assert!(first.get() > COMMON_STRINGS_UTF8.len(), "{s:?}");
++            let resolved = interner.resolve_expect(first);
++            let utf8 = resolved.utf8().map(String::from);
++            let utf16 = resolved.utf16().to_vec();
++            let len = interner.dynamic_len();
++
++            for _ in 0..3 {
++                assert_eq!(interner.get_or_intern(s), first, "hit for {s:?}");
++            }
++            let wide: alloc::vec::Vec<u16> = s.encode_utf16().collect();
++            assert_eq!(interner.get_or_intern(wide.as_slice()), first, "{s:?}");
++            assert_eq!(interner.dynamic_len(), len, "hit grew {s:?}");
++
++            let again = interner.resolve_expect(first);
++            assert_eq!(again.utf8(), utf8.as_deref(), "utf8 for {s:?}");
++            assert_eq!(again.utf16(), utf16.as_slice(), "utf16 for {s:?}");
++        }
++    }
++
++    /// Covers the `UTF-16` companion encoder at the stack-buffer and heap
++    /// thresholds, including BMP and surrogate-pair characters.
++    #[test]
++    fn utf16_companion_boundaries_and_surrogates() {
++        for len in [1usize, 63, 64, 65, 255, 256, 257, 1024] {
++            let mut ascii = String::with_capacity(len);
++            for i in 0..len {
++                ascii.push(char::from(b'a' + (i % 26) as u8));
++            }
++            let mut interner = Interner::default();
++            let sym = interner.get_or_intern(ascii.as_str());
++            let wide: alloc::vec::Vec<u16> = ascii.encode_utf16().collect();
++            let resolved = interner.resolve_expect(sym);
++            assert_eq!(resolved.utf8(), Some(ascii.as_str()), "ascii utf8 {len}");
++            assert_eq!(resolved.utf16(), wide.as_slice(), "ascii utf16 {len}");
++            assert!(interner.is_latin1(sym), "ascii latin1 {len}");
++            assert_eq!(
++                interner.get_or_intern(ascii.as_str()),
++                sym,
++                "ascii hit {len}"
++            );
++            assert_eq!(
++                interner.get_or_intern(wide.as_slice()),
++                sym,
++                "ascii wide hit {len}"
++            );
++            assert_eq!(interner.dynamic_len(), 1, "ascii len {len}");
++        }
++
++        for (s, latin1) in [
++            ("é", true),
++            ("café", true),
++            ("中文", false),
++            ("😀", false),
++            ("a😀bé中", false),
++        ] {
++            let mut interner = Interner::default();
++            let sym = interner.get_or_intern(s);
++            let wide: alloc::vec::Vec<u16> = s.encode_utf16().collect();
++            let resolved = interner.resolve_expect(sym);
++            assert_eq!(resolved.utf8(), Some(s), "utf8 {s}");
++            assert_eq!(resolved.utf16(), wide.as_slice(), "utf16 {s}");
++            assert_eq!(interner.is_latin1(sym), latin1, "latin1 {s}");
++            assert_eq!(interner.get_or_intern(s), sym, "hit {s}");
++            assert_eq!(interner.get_or_intern(wide.as_slice()), sym, "wide hit {s}");
++            assert_eq!(interner.dynamic_len(), 1, "len {s}");
++        }
++
++        // Non-ASCII companions longer than 64 and 256 code units.
++        for s in ["é中😀".repeat(30), "é中😀".repeat(70), "😀".repeat(200)] {
++            let mut interner = Interner::default();
++            let sym = interner.get_or_intern(s.as_str());
++            let wide: alloc::vec::Vec<u16> = s.encode_utf16().collect();
++            assert!(wide.len() > 64, "wide len {}", wide.len());
++            let resolved = interner.resolve_expect(sym);
++            assert_eq!(resolved.utf8(), Some(s.as_str()));
++            assert_eq!(resolved.utf16(), wide.as_slice());
++            assert!(!interner.is_latin1(sym));
++            assert_eq!(interner.get_or_intern(s.as_str()), sym);
++            assert_eq!(interner.get_or_intern(wide.as_slice()), sym);
++            assert_eq!(interner.dynamic_len(), 1);
++        }
++    }
++
++    /// Representable `UTF-16` lookups share the `UTF-8` cache, while unpaired
++    /// surrogates still dedup through the `UTF-16` cache.
++    #[test]
++    fn utf16_lookup_matches_utf8_entries() {
++        let mut interner = Interner::default();
++        let utf8_first = interner.get_or_intern("shared_name");
++        let wide_first: alloc::vec::Vec<u16> = "shared_name".encode_utf16().collect();
++        assert_eq!(interner.get(wide_first.as_slice()), Some(utf8_first));
++        assert_eq!(interner.get_or_intern(wide_first.as_slice()), utf8_first);
++
++        let wide_second: alloc::vec::Vec<u16> = "from_utf16".encode_utf16().collect();
++        let utf16_first = interner.get_or_intern(wide_second.as_slice());
++        assert_eq!(interner.get_or_intern("from_utf16"), utf16_first);
++        assert_eq!(
++            interner.resolve_expect(utf16_first).utf8(),
++            Some("from_utf16")
++        );
++        assert_eq!(
++            interner.resolve_expect(utf16_first).utf16(),
++            wide_second.as_slice()
++        );
++        assert_eq!(interner.dynamic_len(), 2);
++
++        let lone = &[0xD800u16][..];
++        assert!(interner.get(lone).is_none());
++        let surrogate = interner.get_or_intern(lone);
++        assert_eq!(interner.get(lone), Some(surrogate));
++        assert!(interner.resolve_expect(surrogate).utf8().is_none());
++    }
++
++    /// A static companion inserted without a `UTF-16` cache entry is still
++    /// found through the `UTF-8` cache and resolves both encodings.
++    #[test]
++    fn static_companion_is_found_from_utf16() {
++        let mut interner = Interner::default();
++        let utf16 = &[0x73u16, 0x74, 0x61, 0x74, 0x69, 0x63];
++        let sym = interner.get_or_intern_static("static", utf16);
++        assert_eq!(interner.get(utf16), Some(sym));
++        assert_eq!(interner.get_or_intern(utf16), sym);
++        assert_eq!(interner.resolve_expect(sym).utf16(), utf16);
++    }
++
++    /// The same, for `UTF-16` input: short, long, and a long run of unpaired
++    /// surrogates, which has no `UTF-8` representation.
++    #[test]
++    fn repeated_utf16_hits_return_the_cached_symbol() {
++        let short: alloc::vec::Vec<u16> = "héllo".encode_utf16().collect();
++        let long: alloc::vec::Vec<u16> = "中文".repeat(140).encode_utf16().collect();
++        let lone: alloc::vec::Vec<u16> = core::iter::repeat_n(0xD800u16, 300).collect();
++        let mut interner = Interner::default();
++
++        for wide in [short.as_slice(), long.as_slice(), lone.as_slice()] {
++            let first = interner.get_or_intern(wide);
++            assert!(first.get() > COMMON_STRINGS_UTF8.len(), "{wide:?}");
++            let resolved = interner.resolve_expect(first);
++            let utf8 = resolved.utf8().map(String::from);
++            let utf16 = resolved.utf16().to_vec();
++            let len = interner.dynamic_len();
++
++            for _ in 0..3 {
++                assert_eq!(interner.get_or_intern(wide), first, "hit for {wide:?}");
++            }
++            assert_eq!(interner.dynamic_len(), len, "hit grew for {wide:?}");
++
++            let again = interner.resolve_expect(first);
++            assert_eq!(again.utf8(), utf8.as_deref(), "utf8 for {wide:?}");
++            assert_eq!(again.utf16(), utf16.as_slice(), "utf16 for {wide:?}");
++        }
++    }
++}
+diff --git a/src/raw.rs b/src/raw.rs
+index dbafad6..5f8846f 100644
+--- a/src/raw.rs
++++ b/src/raw.rs
+@@ -1,11 +1,29 @@
+-use crate::{fixed_string::FixedString, interned_str::InternedStr};
++use crate::{
++    fixed_string::FixedString,
++    interned_str::{BorrowedKey, InternedStr, SliceHash},
++};
+ use alloc::vec::Vec;
+-use core::hash::{BuildHasherDefault, Hash};
+-use hashbrown::HashMap;
++use core::hash::{BuildHasher, BuildHasherDefault, Hasher};
++use hashbrown::{
++    HashMap,
++    hash_map::{RawEntryMut, RawVacantEntryMut},
++};
+ use rustc_hash::FxHasher;
+
+ type Map<T, U> = HashMap<T, U, BuildHasherDefault<FxHasher>>;
+
++/// Hashes `slice` exactly as [`InternedStr::hash`] does.
++#[inline]
++fn hash_slice<Char, S>(builder: &S, slice: &[Char]) -> u64
++where
++    Char: SliceHash,
++    S: BuildHasher,
++{
++    let mut hasher = builder.build_hasher();
++    Char::hash_slice(slice, &mut hasher);
++    hasher.finish()
++}
++
+ /// Snapshot of a [`RawInterner`]'s append-only state, used to rewind
+ /// everything interned after it was taken.
+ #[derive(Debug, Clone, Copy)]
+@@ -50,6 +68,17 @@ impl<Char> Default for RawInterner<Char> {
+ impl<Char> RawInterner<Char> {
+     /// Creates a new `RawInterner` with the specified capacity.
+     pub(super) fn with_capacity(capacity: usize) -> Self {
++        Self {
++            symbol_cache: Map::with_capacity_and_hasher(capacity, BuildHasherDefault::default()),
++            spans: Vec::with_capacity(capacity),
++            head: FixedString::new(capacity),
++            full: Vec::new(),
++        }
++    }
++
++    /// Like [`Self::with_capacity`], but leaves the symbol cache unallocated
++    /// until a cached lookup or insertion needs it.
++    pub(super) fn with_capacity_sparse(capacity: usize) -> Self {
+         Self {
+             symbol_cache: Map::default(),
+             spans: Vec::with_capacity(capacity),
+@@ -59,11 +88,13 @@ impl<Char> RawInterner<Char> {
+     }
+
+     /// Returns the number of strings interned by the interner.
++    #[inline]
+     pub(super) fn len(&self) -> usize {
+         self.spans.len()
+     }
+
+     /// Returns `true` if the interner contains no interned strings.
++    #[inline]
+     pub(super) fn is_empty(&self) -> bool {
+         self.spans.is_empty()
+     }
+@@ -80,20 +111,19 @@ impl<Char> RawInterner<Char> {
+
+ impl<Char> RawInterner<Char>
+ where
+-    Char: Hash + Eq,
++    Char: SliceHash + Eq,
+ {
+     /// Returns the index position for the given string if any.
+     ///
+     /// Can be used to query if a string has already been interned without interning.
++    #[inline]
+     pub(super) fn get(&self, string: &[Char]) -> Option<usize> {
+-        // SAFETY:
+-        // `string` is a valid slice that doesn't outlive the
+-        // created `InternedStr`, so this is safe.
+-        unsafe {
+-            self.symbol_cache
+-                .get(&InternedStr::new(string.into()))
+-                .copied()
+-        }
++        let key = BorrowedKey::new(string);
++        let hash = hash_slice(self.symbol_cache.hasher(), string);
++        self.symbol_cache
++            .raw_entry()
++            .from_hash(hash, |k| *k == key)
++            .map(|(_, &index)| index)
+     }
+
+     /// Interns the given `'static` string.
+@@ -110,20 +140,11 @@ where
+     /// If the interner already interns the maximum number of strings possible
+     /// by the chosen symbol type.
+     pub(super) fn intern_static(&mut self, string: &'static [Char]) -> usize {
+-        // SAFETY:
+-        // A static string reference is always valid, meaning it cannot outlive
+-        // the lifetime of the created `InternedStr`. This makes this
+-        // operation safe.
+-        let string = unsafe { InternedStr::new(string.into()) };
+-
+-        // SAFETY:
+-        // A `InternedStr` created from a static reference
+-        // cannot be invalidated by allocations and deallocations,
+-        // so this is safe.
+-        unsafe { self.next_index(string) }
++        self.next_index(InternedStr::from_static(string))
+     }
+
+     /// Returns the string for the given index if any.
++    #[inline]
+     pub(super) fn index(&self, index: usize) -> Option<&[Char]> {
+         self.spans.get(index).map(|ptr|
+             // SAFETY: We always ensure the stored `InternedStr`s always
+@@ -132,13 +153,7 @@ where
+     }
+
+     /// Inserts a new string pointer into `spans` and returns its index.
+-    ///
+-    /// # Safety
+-    ///
+-    /// The caller must ensure `string` points to a valid
+-    /// memory inside `head` (or only valid in the case of statics)
+-    /// and that it won't be invalidated by allocations and deallocations.
+-    unsafe fn next_index(&mut self, string: InternedStr<Char>) -> usize {
++    fn next_index(&mut self, string: InternedStr<Char>) -> usize {
+         let next = self.len();
+         self.spans.push(string);
+         self.symbol_cache.insert(string, next);
+@@ -148,22 +163,39 @@ where
+
+ impl<Char> RawInterner<Char>
+ where
+-    Char: Hash + Eq,
++    Char: SliceHash + Eq,
+ {
+     /// Rewinds to a captured [`RawCheckpoint`]: indices below it stay
+     /// valid, indices at/above resolve `None` until reassigned.
+     pub(super) fn truncate(&mut self, checkpoint: &RawCheckpoint) {
+-        if checkpoint.spans_len >= self.spans.len() {
++        if !self.truncate_storage(checkpoint) {
+             return;
+         }
+-        self.spans.truncate(checkpoint.spans_len);
+-
+         // Rebuild rather than remove keys: a removed `""` sentinel span
+         // may shadow a surviving copy below the checkpoint in the cache.
+         self.symbol_cache.clear();
+         for (index, span) in self.spans.iter().enumerate() {
+             self.symbol_cache.insert(*span, index);
+         }
++    }
++
++    /// Like [`Self::truncate`], but keeps only cache entries whose index
++    /// survives, without rebuilding keys for uncached companion spans.
++    pub(super) fn truncate_sparse(&mut self, checkpoint: &RawCheckpoint) {
++        if !self.truncate_storage(checkpoint) {
++            return;
++        }
++        let keep = checkpoint.spans_len;
++        self.symbol_cache.retain(|_, index| *index < keep);
++    }
++
++    /// Truncates spans and restores the head slab; returns `false` if nothing
++    /// was truncated.
++    fn truncate_storage(&mut self, checkpoint: &RawCheckpoint) -> bool {
++        if checkpoint.spans_len >= self.spans.len() {
++            return false;
++        }
++        self.spans.truncate(checkpoint.spans_len);
+
+         // Surviving spans only reference checkpoint-era slabs; a retired
+         // then-head sits at full[full_len], so restore it and drop newer slabs.
+@@ -178,12 +210,13 @@ where
+         } else {
+             self.head.truncate(checkpoint.head_len);
+         }
++        true
+     }
+ }
+
+ impl<Char> RawInterner<Char>
+ where
+-    Char: Hash + Eq + Clone,
++    Char: SliceHash + Eq + Clone,
+ {
+     /// Interns the given string.
+     ///
+@@ -191,57 +224,187 @@ where
+     ///
+     /// # Panics
+     ///
+-    /// If the interner already interns the maximum number of strings possible by the chosen symbol type.
++    /// If the interner already interns the maximum number of strings possible
++    /// by the chosen symbol type.
++    #[cold]
++    #[inline(never)]
+     pub(super) fn intern(&mut self, string: &[Char]) -> usize {
+-        // SAFETY:
+-        //
+-        // Firstly, this interner works on the assumption that the allocated
+-        // memory by `head` won't ever be moved from its position on the heap,
+-        // which is an important point to understand why manipulating it like
+-        // this is safe.
+-        //
+-        // `String` (which is simply a `Vec<u8>` with additional invariants)
+-        // is essentially a pointer to heap memory that can be moved without
+-        // any problems, since copying a pointer cannot invalidate the memory
+-        // that it points to.
+-        //
+-        // However, `String` CAN be invalidated when pushing, extending or
+-        // shrinking it, since all those operations reallocate on the heap.
+-        //
+-        // To prevent that, we HAVE to ensure the capacity will succeed without
+-        // having to reallocate, and the only way to do that without invalidating
+-        // any other alive `InternedStr` is to create a brand new `head` with
+-        // enough capacity and push the old `head` to `full` to keep it alive
+-        // throughout the lifetime of the whole interner.
+-        //
+-        // `FixedString` encapsulates this by only allowing checked `push`es
+-        // to the internal string, but we still have to ensure the memory
+-        // of `head` is not deallocated until the whole interner deallocates,
+-        // which we can do by moving it inside the interner itself, specifically
+-        // on the `full` vector, where every other old `head` also lives.
+-        let interned_str = unsafe {
+-            self.head.push(string).unwrap_or_else(|| {
+-                let new_cap =
+-                    (usize::max(self.head.capacity(), string.len()) + 1).next_power_of_two();
+-                let new_head = FixedString::new(new_cap);
+-                let old_head = core::mem::replace(&mut self.head, new_head);
+-
+-                // If the user creates an `Interner`
+-                // with `Interner::with_capacity(BIG_NUMBER)` and
+-                // the first interned string's length is bigger than `BIG_NUMBER`,
+-                // `self.full.push(old_head)` would push a big, empty string of
+-                // allocated size `BIG_NUMBER` into `full`.
+-                // This prevents that case.
+-                if !old_head.is_empty() {
+-                    self.full.push(old_head);
+-                }
+-                self.head.push_unchecked(string)
+-            })
+-        };
+-
+-        // SAFETY: We are obtaining a pointer to the internal memory of
+-        // `head`, which is alive through the whole life of the interner, so
+-        // this is safe.
+-        unsafe { self.next_index(interned_str) }
++        let index = push_span(&mut self.head, &mut self.full, &mut self.spans, string);
++        let key = self.spans[index];
++        self.symbol_cache.insert(key, index);
++        index
++    }
++
++    /// Appends `string` without a symbol-cache entry, for companion slots that
++    /// are resolved by index and looked up through the other encoding's cache.
++    #[cold]
++    #[inline(never)]
++    pub(super) fn intern_uncached(&mut self, string: &[Char]) -> usize {
++        push_span(&mut self.head, &mut self.full, &mut self.spans, string)
++    }
++
++    /// Returns the index of `string`, interning it first if it is new.
++    ///
++    /// The bool is `true` when this call inserted `string`.
++    ///
++    /// # Panics
++    ///
++    /// If the interner already interns the maximum number of strings possible
++    /// by the chosen symbol type.
++    pub(super) fn get_or_intern(&mut self, string: &[Char]) -> (usize, bool) {
++        let hash = hash_slice(self.symbol_cache.hasher(), string);
++        let key = BorrowedKey::new(string);
++        let RawInterner {
++            symbol_cache,
++            spans,
++            head,
++            full,
++        } = self;
++        match symbol_cache.raw_entry_mut().from_hash(hash, |k| *k == key) {
++            RawEntryMut::Occupied(entry) => (*entry.get(), false),
++            RawEntryMut::Vacant(entry) => {
++                insert_vacant(entry, hash, head, full, spans, string)
++            }
++        }
++    }
++
++    /// Returns the index of the `'static` `string`, interning it first if it
++    /// is new. The bool is `true` when this call inserted `string`.
++    pub(super) fn get_or_intern_static(&mut self, string: &'static [Char]) -> (usize, bool) {
++        let hash = hash_slice(self.symbol_cache.hasher(), string);
++        let key = InternedStr::from_static(string);
++        let RawInterner {
++            symbol_cache,
++            spans,
++            ..
++        } = self;
++        match symbol_cache.raw_entry_mut().from_hash(hash, |k| *k == key) {
++            RawEntryMut::Occupied(entry) => (*entry.get(), false),
++            RawEntryMut::Vacant(entry) => {
++                let index = spans.len();
++                spans.push(key);
++                entry.insert_hashed_nocheck(hash, key, index);
++                (index, true)
++            }
++        }
++    }
++}
++
++/// Outlined cache-miss path for [`RawInterner::get_or_intern`], keeping span
++/// storage and insertion out of the hit path's frame.
++#[cold]
++#[inline(never)]
++fn insert_vacant<Char>(
++    entry: RawVacantEntryMut<'_, InternedStr<Char>, usize, BuildHasherDefault<FxHasher>>,
++    hash: u64,
++    head: &mut FixedString<Char>,
++    full: &mut Vec<FixedString<Char>>,
++    spans: &mut Vec<InternedStr<Char>>,
++    string: &[Char],
++) -> (usize, bool)
++where
++    Char: SliceHash + Eq + Clone,
++{
++    let index = push_span(head, full, spans, string);
++    let key = spans[index];
++    entry.insert_hashed_nocheck(hash, key, index);
++    (index, true)
++}
++
++/// Copies `string` into the interner's storage, records its span, and returns
++/// the index of the new span. `head`, `full` and `spans` must belong to the
++/// same [`RawInterner`], so the stored span stays valid for the interner's
++/// lifetime.
++fn push_span<Char>(
++    head: &mut FixedString<Char>,
++    full: &mut Vec<FixedString<Char>>,
++    spans: &mut Vec<InternedStr<Char>>,
++    string: &[Char],
++) -> usize
++where
++    Char: Clone,
++{
++    // SAFETY: `head` must never reallocate while `spans` points into it.
++    // `FixedString::push` writes only within its fixed capacity; when full we
++    // move the old head into `full` to keep its allocation alive, then push
++    // into a fresh head with enough capacity.
++    let interned = unsafe {
++        head.push(string).unwrap_or_else(|| {
++            let new_cap = (usize::max(head.capacity(), string.len()) + 1).next_power_of_two();
++            let new_head = FixedString::new(new_cap);
++            let old_head = core::mem::replace(head, new_head);
++            if !old_head.is_empty() {
++                full.push(old_head);
++            }
++            head.push_unchecked(string)
++        })
++    };
++    let index = spans.len();
++    spans.push(interned);
++    index
++}
++
++#[cfg(test)]
++mod tests {
++    use super::RawInterner;
++
++    #[test]
++    fn get_or_intern_inserts_once_and_dedups() {
++        let mut interner: RawInterner<u8> = RawInterner::default();
++
++        assert_eq!(interner.get_or_intern(b"abc"), (0, true));
++        assert_eq!(interner.get_or_intern(b"abc"), (0, false));
++        assert_eq!(interner.get_or_intern(b"abd"), (1, true));
++        assert_eq!(interner.get_or_intern(b"abc"), (0, false));
++
++        assert_eq!(interner.len(), 2);
++        assert_eq!(interner.index(0), Some(&b"abc"[..]));
++        assert_eq!(interner.index(1), Some(&b"abd"[..]));
++        assert_eq!(interner.get(b"abd"), Some(1));
++    }
++
++    #[test]
++    fn get_or_intern_finds_strings_interned_by_intern() {
++        let mut interner: RawInterner<u8> = RawInterner::default();
++
++        assert_eq!(interner.intern(b"first"), 0);
++        // A string `intern` already stored must be a hit, not a second span.
++        assert_eq!(interner.get_or_intern(b"first"), (0, false));
++        assert_eq!(interner.len(), 1);
++        assert_eq!(interner.get_or_intern(b"second"), (1, true));
++        assert_eq!(interner.intern(b"second"), 2);
++    }
++
++    #[test]
++    fn get_or_intern_reuses_freed_indices_after_truncate() {
++        let mut interner: RawInterner<u8> = RawInterner::default();
++
++        assert_eq!(interner.get_or_intern(b"kept"), (0, true));
++        let checkpoint = interner.checkpoint();
++        assert_eq!(interner.get_or_intern(b"dead"), (1, true));
++
++        interner.truncate(&checkpoint);
++        assert_eq!(interner.get(b"dead"), None);
++        assert_eq!(interner.get_or_intern(b"kept"), (0, false));
++
++        assert_eq!(interner.get_or_intern(b"recycled"), (1, true));
++        assert_eq!(interner.index(1), Some(&b"recycled"[..]));
++        assert_eq!(interner.index(0), Some(&b"kept"[..]));
++    }
++
++    #[test]
++    fn get_or_intern_does_not_grow_storage_on_a_hit() {
++        let mut interner: RawInterner<u8> = RawInterner::default();
++        let long: alloc::vec::Vec<u8> = core::iter::repeat_n(b'x', 1024).collect();
++
++        assert_eq!(interner.get_or_intern(&long), (0, true));
++        let capacity = interner.head.capacity();
++        for _ in 0..8 {
++            assert_eq!(interner.get_or_intern(&long), (0, false));
++        }
++
++        assert_eq!(interner.len(), 1);
++        assert_eq!(interner.head.len(), long.len());
++        assert_eq!(interner.head.capacity(), capacity);
+     }
+ }
+diff --git a/src/tests.rs b/src/tests.rs
+index 7a2f2db..c18c7b0 100644
+--- a/src/tests.rs
++++ b/src/tests.rs
+@@ -1,4 +1,8 @@
+-use crate::{COMMON_STRINGS_UTF8, COMMON_STRINGS_UTF16, Interner, Sym};
++use crate::{
++    COMMON_LEN_MASK_BITS, COMMON_LEN_MASK_BY_FIRST_BYTE, COMMON_STRINGS_UTF8, COMMON_STRINGS_UTF16,
++    Interner, MAX_COMMON_LEN, STACK_BUF_LEN, Sym, common_has_shape, encode_utf16_into,
++    encode_utf16_vec,
++};
+ use boa_macros::utf16;
+
+ #[track_caller]
+@@ -264,3 +268,545 @@ fn truncate_rejects_foreign_checkpoint() {
+     }
+     other.truncate(&checkpoint);
+ }
++
++#[test]
++fn ascii_utf8_round_trip() {
++    let mut interner = Interner::default();
++    let sym = interner.get_or_intern("abc");
++    let resolved = interner.resolve_expect(sym);
++    assert_eq!(resolved.utf8(), Some("abc"));
++    assert_eq!(resolved.utf16(), &[0x61u16, 0x62, 0x63][..]);
++    assert!(interner.is_latin1(sym));
++}
++
++#[test]
++fn ascii_utf16_round_trip() {
++    let mut interner = Interner::default();
++    let utf16 = &[0x61u16, 0x62, 0x63][..];
++    let sym = interner.get_or_intern(utf16);
++    let resolved = interner.resolve_expect(sym);
++    assert_eq!(resolved.utf8(), Some("abc"));
++    assert_eq!(resolved.utf16(), utf16);
++    assert!(interner.is_latin1(sym));
++    // The widened `UTF-16` fast path must dedup against the `UTF-8` input.
++    assert_eq!(interner.get_or_intern("abc"), sym);
++}
++
++#[test]
++fn long_ascii_utf8_round_trip() {
++    let mut interner = Interner::default();
++    // 100 code units exceeds the 64-element stack buffer.
++    let ascii = "a".repeat(100);
++    let sym = interner.get_or_intern(ascii.as_str());
++    let resolved = interner.resolve_expect(sym);
++    assert_eq!(resolved.utf8(), Some(ascii.as_str()));
++    assert!(resolved.utf16().iter().all(|&c| c == 0x61));
++    assert!(interner.is_latin1(sym));
++}
++
++#[test]
++fn long_ascii_utf16_round_trip() {
++    let mut interner = Interner::default();
++    let ascii = "a".repeat(100);
++    let utf16: alloc::vec::Vec<u16> = alloc::vec![0x61u16; 100];
++    let sym = interner.get_or_intern(utf16.as_slice());
++    let resolved = interner.resolve_expect(sym);
++    assert_eq!(resolved.utf8(), Some(ascii.as_str()));
++    assert_eq!(resolved.utf16(), utf16.as_slice());
++    assert!(interner.is_latin1(sym));
++}
++
++#[test]
++fn long_ascii_utf8_128_and_1000() {
++    for len in [128usize, 1000] {
++        let mut interner = Interner::default();
++        let ascii: alloc::string::String = "abcdefghij".chars().cycle().take(len).collect();
++        let wide: alloc::vec::Vec<u16> = ascii.bytes().map(u16::from).collect();
++
++        let sym = interner.get_or_intern(ascii.as_str());
++        let resolved = interner.resolve_expect(sym);
++        assert_eq!(resolved.utf8(), Some(ascii.as_str()), "utf8 at {len}");
++        assert_eq!(resolved.utf16(), wide.as_slice(), "utf16 at {len}");
++        assert!(interner.is_latin1(sym), "latin1 at {len}");
++
++        // Dedup against both encodings of the same string.
++        assert_eq!(interner.get_or_intern(ascii.as_str()), sym);
++        assert_eq!(interner.get_or_intern(wide.as_slice()), sym);
++    }
++}
++
++#[test]
++fn long_ascii_utf16_128_and_1000() {
++    for len in [128usize, 1000] {
++        let mut interner = Interner::default();
++        let ascii: alloc::string::String = "abcdefghij".chars().cycle().take(len).collect();
++        let wide: alloc::vec::Vec<u16> = ascii.bytes().map(u16::from).collect();
++
++        let sym = interner.get_or_intern(wide.as_slice());
++        let resolved = interner.resolve_expect(sym);
++        assert_eq!(resolved.utf8(), Some(ascii.as_str()), "utf8 at {len}");
++        assert_eq!(resolved.utf16(), wide.as_slice(), "utf16 at {len}");
++        assert!(interner.is_latin1(sym), "latin1 at {len}");
++
++        // Dedup against both encodings of the same string.
++        assert_eq!(interner.get_or_intern(wide.as_slice()), sym);
++        assert_eq!(interner.get_or_intern(ascii.as_str()), sym);
++    }
++}
++
++#[test]
++fn latin1_utf8_round_trip() {
++    let mut interner = Interner::default();
++    // "é" is U+00E9: Latin1-encodable but not ASCII.
++    let sym = interner.get_or_intern("é");
++    let resolved = interner.resolve_expect(sym);
++    assert_eq!(resolved.utf8(), Some("é"));
++    assert_eq!(resolved.utf16(), &[0x00E9u16][..]);
++    assert!(interner.is_latin1(sym));
++}
++
++#[test]
++fn latin1_utf16_round_trip() {
++    let mut interner = Interner::default();
++    let sym = interner.get_or_intern(&[0x00E9u16][..]);
++    let resolved = interner.resolve_expect(sym);
++    assert_eq!(resolved.utf8(), Some("é"));
++    assert_eq!(resolved.utf16(), &[0x00E9u16][..]);
++    assert!(interner.is_latin1(sym));
++    // The narrowed `UTF-8` fast path must dedup against the `UTF-8` input.
++    assert_eq!(interner.get_or_intern("é"), sym);
++}
++
++#[test]
++fn non_latin1_emoji_round_trip() {
++    let mut interner = Interner::default();
++    let sym = interner.get_or_intern("😀");
++    let resolved = interner.resolve_expect(sym);
++    assert_eq!(resolved.utf8(), Some("😀"));
++    assert_eq!(resolved.utf16(), &[0xD83Du16, 0xDE00][..]);
++    assert!(!interner.is_latin1(sym));
++}
++
++#[test]
++fn non_latin1_emoji_utf16_round_trip() {
++    let mut interner = Interner::default();
++    let utf16 = &[0xD83Du16, 0xDE00][..];
++    let sym = interner.get_or_intern(utf16);
++    let resolved = interner.resolve_expect(sym);
++    assert_eq!(resolved.utf8(), Some("😀"));
++    assert_eq!(resolved.utf16(), utf16);
++    assert!(!interner.is_latin1(sym));
++    assert_eq!(interner.get_or_intern("😀"), sym);
++}
++
++#[test]
++fn non_latin1_cjk_round_trip() {
++    let mut interner = Interner::default();
++    let sym = interner.get_or_intern("中文");
++    let resolved = interner.resolve_expect(sym);
++    assert_eq!(resolved.utf8(), Some("中文"));
++    assert_eq!(resolved.utf16(), &[0x4E2Du16, 0x6587][..]);
++    assert!(!interner.is_latin1(sym));
++}
++
++#[test]
++fn lone_surrogate_utf16_round_trip() {
++    let mut interner = Interner::default();
++    let utf16 = &[0xD800u16][..];
++    let sym = interner.get_or_intern(utf16);
++    let resolved = interner.resolve_expect(sym);
++    // Unpaired surrogates are not representable in `UTF-8`.
++    assert_eq!(resolved.utf8(), None);
++    assert_eq!(resolved.utf16(), utf16);
++    assert!(!interner.is_latin1(sym));
++    assert_eq!(interner.get_or_intern(utf16), sym);
++}
++
++#[test]
++fn common_strings_resolve_through_the_fast_reject() {
++    let mut interner = Interner::default();
++
++    for (i, &utf8) in COMMON_STRINGS_UTF8.into_iter().enumerate() {
++        let sym = sym_from_usize(i + 1);
++        assert_eq!(interner.get(utf8), Some(sym), "get utf8 {utf8:?}");
++        assert_eq!(interner.get_or_intern(utf8), sym, "intern utf8 {utf8:?}");
++
++        let utf16 = COMMON_STRINGS_UTF16
++            .get_index(i)
++            .copied()
++            .expect("both common sets must have the same size");
++        assert_eq!(interner.get(utf16), Some(sym), "get utf16 {utf8:?}");
++        assert_eq!(interner.get_or_intern(utf16), sym, "intern utf16 {utf8:?}");
++
++        // The fast-reject must admit the shape of every common string.
++        let bytes = utf8.as_bytes();
++        let shape = match bytes.first() {
++            Some(&first) => common_has_shape(first, bytes.len()),
++            None => true,
++        };
++        assert!(shape, "mask rejects common string {utf8:?}");
++    }
++
++    // Every one of them was a common hit, so nothing was interned dynamically.
++    assert_eq!(interner.dynamic_len(), 0);
++}
++
++#[test]
++fn common_strings_fit_the_length_mask() {
++    let mut longest = 0;
++    for &s in &COMMON_STRINGS_UTF8 {
++        assert!(s.is_ascii(), "common string {s:?} must be ASCII");
++        assert!(
++            s.len() < COMMON_LEN_MASK_BITS,
++            "common string {s:?} is too long for the length mask"
++        );
++        longest = longest.max(s.len());
++    }
++    assert_eq!(longest, MAX_COMMON_LEN);
++    assert_eq!(COMMON_STRINGS_UTF8.len(), COMMON_STRINGS_UTF16.len());
++}
++
++/// Pins the table to the common set in both directions, so adding, removing or
++/// renaming a common string without the mask following it fails here.
++#[test]
++fn common_len_mask_matches_the_common_set() {
++    for first in 0..128u8 {
++        for len in 0..COMMON_LEN_MASK_BITS {
++            let expected = COMMON_STRINGS_UTF8
++                .into_iter()
++                .any(|s| s.len() == len && s.as_bytes().first() == Some(&first));
++            let actual = COMMON_LEN_MASK_BY_FIRST_BYTE[usize::from(first)] & (1u64 << len) != 0;
++            assert_eq!(actual, expected, "first byte {first}, len {len}");
++        }
++    }
++}
++
++#[test]
++fn empty_string_maps_to_the_static_symbol() {
++    let empty_utf16: &[u16] = &[];
++    let mut interner = Interner::default();
++
++    assert_eq!(interner.get(""), Some(Sym::EMPTY_STRING));
++    assert_eq!(interner.get(empty_utf16), Some(Sym::EMPTY_STRING));
++    assert_eq!(interner.get_or_intern(""), Sym::EMPTY_STRING);
++    assert_eq!(interner.get_or_intern(empty_utf16), Sym::EMPTY_STRING);
++    assert_eq!(interner.dynamic_len(), 0);
++
++    // The fast path answers `""` with `Sym::EMPTY_STRING` without hashing, so
++    // that symbol must be the common set's empty entry.
++    let index = Sym::EMPTY_STRING.get() - 1;
++    assert_eq!(COMMON_STRINGS_UTF8.get_index(""), Some(index));
++    assert_eq!(COMMON_STRINGS_UTF16.get_index_of(empty_utf16), Some(index));
++}
++
++/// Strings the fast-reject must drop before hashing, and near misses that share
++/// a `(first byte, length)` shape with a common string and must still miss the
++/// perfect hash.
++#[test]
++fn uncommon_strings_never_resolve_as_common() {
++    let too_long = "a".repeat(MAX_COMMON_LEN + 1);
++    let very_long = "a".repeat(1000);
++
++    // Rejected by the mask: 1-char strings, uppercase, `_`, `$`, digits,
++    // non-ASCII, and lengths no common string has.
++    let rejected = [
++        "e",
++        "t",
++        "n",
++        "r",
++        "i",
++        "E",
++        "_",
++        "$",
++        "0",
++        "é",
++        "中",
++        "😀",
++        too_long.as_str(),
++        very_long.as_str(),
++    ];
++    // Admitted by the mask but absent from the set.
++    let near_misses = ["clase", "whilf", "breal", "functiom", "returN", "prototyPe"];
++
++    let mut interner = Interner::default();
++    for s in rejected.into_iter().chain(near_misses) {
++        assert!(interner.get(s).is_none(), "{s:?} must not be common");
++        let sym = interner.get_or_intern(s);
++        assert!(
++            sym.get() > COMMON_STRINGS_UTF8.len(),
++            "{s:?} must intern dynamically"
++        );
++        assert_eq!(interner.get(s), Some(sym), "{s:?} after interning");
++        assert_eq!(interner.get_or_intern(s), sym, "{s:?} after interning");
++    }
++
++    // The same shape rules for `UTF-16` input, on a fresh interner so the
++    // `UTF-8` interns above cannot answer these.
++    let mut wide_interner = Interner::default();
++    for s in ["e", "é", "😀"] {
++        let wide: alloc::vec::Vec<u16> = s.encode_utf16().collect();
++        assert!(wide_interner.get(wide.as_slice()).is_none(), "{s:?} wide");
++        assert!(
++            wide_interner.get_or_intern(wide.as_slice()).get() > COMMON_STRINGS_UTF8.len(),
++            "{s:?} wide must intern dynamically"
++        );
++    }
++    let lone = [0xD800u16];
++    assert!(wide_interner.get(&lone[..]).is_none());
++}
++
++#[track_caller]
++fn assert_encode_parity(s: &str) {
++    let expected: alloc::vec::Vec<u16> = s.encode_utf16().collect();
++    let latin1_expected = s.chars().all(|c| u32::from(c) <= 0xFF);
++
++    let (units, latin1) = encode_utf16_vec(s);
++    assert_eq!(units, expected, "vec units for {} bytes", s.len());
++    assert_eq!(latin1, latin1_expected, "vec latin1 for {} bytes", s.len());
++
++    let mut buf = alloc::vec![0u16; s.len()];
++    let (len, latin1) = encode_utf16_into(s, &mut buf);
++    assert_eq!(
++        buf[..len],
++        expected[..],
++        "stack units for {} bytes",
++        s.len()
++    );
++    assert_eq!(
++        latin1,
++        latin1_expected,
++        "stack latin1 for {} bytes",
++        s.len()
++    );
++}
++
++#[test]
++fn utf16_encoding_matches_the_standard_encoder() {
++    // Longer than the stack buffer, so the heap path runs.
++    let pad = "a".repeat(STACK_BUF_LEN + 44);
++
++    assert_encode_parity(&pad);
++    assert_encode_parity(&"ab".repeat(STACK_BUF_LEN));
++
++    // Each non-ASCII character at the start, middle and end of an ASCII run.
++    for fill in ["é", "中", "😀"] {
++        for s in [
++            alloc::format!("{fill}{pad}"),
++            alloc::format!("{}{fill}{}", &pad[..pad.len() / 2], &pad[pad.len() / 2..]),
++            alloc::format!("{pad}{fill}"),
++            alloc::format!("{pad}{fill}{pad}"),
++            alloc::format!("{fill}{pad}{fill}{pad}{fill}"),
++        ] {
++            assert_encode_parity(&s);
++        }
++    }
++
++    // A long non-Latin1 run, and the empty and single-unit boundaries.
++    assert_encode_parity(&"😀".repeat(STACK_BUF_LEN));
++    assert_encode_parity(&"中".repeat(STACK_BUF_LEN));
++    assert_encode_parity("");
++    assert_encode_parity("é");
++    assert_encode_parity("😀");
++}
++
++#[test]
++fn long_mixed_strings_keep_their_latin1_flag() {
++    let pad = "a".repeat(STACK_BUF_LEN + 44);
++
++    for (s, expected) in [
++        (pad.clone(), true),
++        (alloc::format!("{pad}é"), true),
++        (alloc::format!("{pad}中"), false),
++        (alloc::format!("😀{pad}"), false),
++        (alloc::format!("{}{}é", &pad[..8], &pad[8..]), true),
++    ] {
++        let mut interner = Interner::default();
++        let sym = interner.get_or_intern(s.as_str());
++        assert_eq!(interner.is_latin1(sym), expected, "{s:?}");
++        let resolved = interner.resolve_expect(sym);
++        assert_eq!(resolved.utf8(), Some(s.as_str()));
++        let wide: alloc::vec::Vec<u16> = s.encode_utf16().collect();
++        assert_eq!(resolved.utf16(), wide.as_slice());
++        assert_eq!(interner.get_or_intern(wide.as_slice()), sym);
++    }
++}
++
++/// Re-interning an existing UTF-8 string must hit the single-probe path: same
++/// symbol, no growth in `len()`, and unchanged resolution for each length class.
++#[test]
++fn repeated_utf8_intern_returns_same_symbol_without_growing_len() {
++    let long_ascii: alloc::string::String = "abc".repeat(120);
++    let long_non_ascii: alloc::string::String = "é中😀".repeat(100);
++    let mut interner = Interner::default();
++    let base_len = interner.len();
++
++    for (i, s) in [
++        "identifier_123",
++        long_ascii.as_str(),
++        "café",
++        "中文テスト",
++        "😀🚀",
++        long_non_ascii.as_str(),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        let sym = interner.get_or_intern(s);
++        assert!(sym.get() > COMMON_STRINGS_UTF8.len(), "{s:?}");
++        assert_eq!(interner.len(), base_len + i + 1, "{s:?}");
++        let utf8 = interner
++            .resolve_expect(sym)
++            .utf8()
++            .map(alloc::string::String::from);
++        let utf16 = interner.resolve_expect(sym).utf16().to_vec();
++
++        for _ in 0..3 {
++            assert_eq!(interner.get_or_intern(s), sym, "hit for {s:?}");
++            assert_eq!(interner.len(), base_len + i + 1, "len grew for {s:?}");
++        }
++        assert_eq!(interner.resolve_expect(sym).utf8(), utf8.as_deref());
++        assert_eq!(interner.resolve_expect(sym).utf16(), utf16.as_slice());
++    }
++}
++
++/// Interning one encoding and then the other must resolve to the same symbol
++/// across the stack/heap and ASCII/Latin1/BMP/supplementary paths.
++#[test]
++fn cross_encoding_intern_returns_same_symbol() {
++    let long_ascii: alloc::string::String = "abcdefghij".chars().cycle().take(300).collect();
++    let cases: [&str; 5] = [
++        "short_ascii_id",
++        long_ascii.as_str(),
++        "café au lait",
++        "中文テスト",
++        "😀🚀",
++    ];
++
++    for s in cases {
++        let wide: alloc::vec::Vec<u16> = s.encode_utf16().collect();
++        let latin1 = s.chars().all(|c| u32::from(c) <= 0xFF);
++
++        // UTF-8 first, then UTF-16 lookup.
++        let mut interner = Interner::default();
++        let from_utf8 = interner.get_or_intern(s);
++        assert_eq!(interner.get_or_intern(wide.as_slice()), from_utf8, "{s:?}");
++        assert_eq!(interner.dynamic_len(), 1, "{s:?}");
++        assert_eq!(interner.is_latin1(from_utf8), latin1, "{s:?}");
++        let resolved = interner.resolve_expect(from_utf8);
++        assert_eq!(resolved.utf8(), Some(s), "{s:?}");
++        assert_eq!(resolved.utf16(), wide.as_slice(), "{s:?}");
++
++        // UTF-16 first, then UTF-8 lookup.
++        let mut interner = Interner::default();
++        let from_utf16 = interner.get_or_intern(wide.as_slice());
++        assert_eq!(interner.get_or_intern(s), from_utf16, "{s:?}");
++        assert_eq!(interner.dynamic_len(), 1, "{s:?}");
++        assert_eq!(interner.is_latin1(from_utf16), latin1, "{s:?}");
++        let resolved = interner.resolve_expect(from_utf16);
++        assert_eq!(resolved.utf8(), Some(s), "{s:?}");
++        assert_eq!(resolved.utf16(), wide.as_slice(), "{s:?}");
++    }
++
++    // A lone surrogate has no UTF-8 representation; interning it twice and a
++    // distinct lone surrogate must still keep both sides in lockstep.
++    let mut interner = Interner::default();
++    let lone_a = interner.get_or_intern(&[0xD800u16][..]);
++    assert_eq!(interner.get_or_intern(&[0xD800u16][..]), lone_a);
++    assert_eq!(interner.dynamic_len(), 1);
++    assert_eq!(interner.resolve_expect(lone_a).utf8(), None);
++    assert_eq!(interner.resolve_expect(lone_a).utf16(), &[0xD800u16][..]);
++    assert!(!interner.is_latin1(lone_a));
++
++    let lone_b = interner.get_or_intern(&[0xDC00u16][..]);
++    assert_ne!(lone_b, lone_a);
++    assert_eq!(interner.dynamic_len(), 2);
++    assert_eq!(interner.resolve_expect(lone_b).utf8(), None);
++    assert_eq!(interner.resolve_expect(lone_b).utf16(), &[0xDC00u16][..]);
++    assert_eq!(interner.get_or_intern(&[0xD800u16][..]), lone_a);
++}
++
++/// Negative control: distinct strings in opposite encodings must not collide,
++/// and a hit must not disturb an unrelated entry's symbol or resolution.
++#[test]
++fn cross_encoding_distinct_strings_stay_distinct() {
++    let mut interner = Interner::default();
++    let abc = interner.get_or_intern("abc");
++    let abd_utf16: alloc::vec::Vec<u16> = "abd".encode_utf16().collect();
++    let abd = interner.get_or_intern(abd_utf16.as_slice());
++    assert_ne!(abc, abd);
++    assert_eq!(interner.resolve_expect(abc).utf8(), Some("abc"));
++    assert_eq!(interner.resolve_expect(abd).utf8(), Some("abd"));
++    assert_eq!(interner.resolve_expect(abd).utf16(), abd_utf16.as_slice());
++
++    // Re-interning one must not shift the other's symbol or resolution.
++    assert_eq!(interner.get_or_intern("abc"), abc);
++    assert_eq!(interner.get_or_intern("abd"), abd);
++    assert_eq!(interner.resolve_expect(abc).utf8(), Some("abc"));
++    assert_eq!(interner.resolve_expect(abd).utf8(), Some("abd"));
++    assert_eq!(interner.dynamic_len(), 2);
++}
++
++/// Checkpoint/truncate must rewind strings inserted through both single-probe
++/// paths (including sentinel slots) and recycle their indices cleanly.
++#[test]
++fn truncate_rewinds_single_probe_inserts() {
++    let mut interner = Interner::default();
++    let kept_utf8 = interner.get_or_intern("kept_utf8");
++    let kept_utf16 = interner.get_or_intern(&[0x4E2Du16, 0x6587][..]);
++    let kept_lone = interner.get_or_intern(&[0xD800u16][..]);
++    assert_eq!(interner.dynamic_len(), 3);
++
++    let checkpoint = interner.checkpoint();
++    let long_ascii: alloc::string::String = "z".repeat(STACK_BUF_LEN + 16);
++    let dead_utf8 = interner.get_or_intern("dead_utf8");
++    let dead_long = interner.get_or_intern(long_ascii.as_str());
++    let dead_non_ascii = interner.get_or_intern("😀中é");
++    let dead_utf16 = interner.get_or_intern(&[0x00E9u16][..]);
++    let dead_lone = interner.get_or_intern(&[0xDC00u16][..]);
++    assert_eq!(interner.dynamic_len(), 8);
++
++    interner.truncate(&checkpoint);
++    assert_eq!(interner.dynamic_len(), 3);
++    assert_eq!(interner.resolve_expect(kept_utf8).utf8(), Some("kept_utf8"));
++    assert_eq!(interner.resolve_expect(kept_utf16).utf8(), Some("中文"));
++    assert_eq!(interner.resolve_expect(kept_lone).utf16(), &[0xD800u16][..]);
++    for dead in [dead_utf8, dead_long, dead_non_ascii, dead_utf16, dead_lone] {
++        assert!(interner.resolve(dead).is_none());
++    }
++    assert!(interner.get("dead_utf8").is_none());
++    assert_eq!(interner.get("kept_utf8"), Some(kept_utf8));
++    assert_eq!(interner.get(&[0x4E2Du16, 0x6587][..]), Some(kept_utf16));
++    assert_eq!(interner.get(&[0xD800u16][..]), Some(kept_lone));
++
++    // Recycling after truncate assigns the freed indices in order.
++    let recycled_utf8 = interner.get_or_intern("recycled");
++    assert_eq!(recycled_utf8, dead_utf8);
++    assert_eq!(
++        interner.resolve_expect(recycled_utf8).utf8(),
++        Some("recycled")
++    );
++    let recycled_long = interner.get_or_intern(long_ascii.as_str());
++    assert_eq!(recycled_long, dead_long);
++    assert_eq!(
++        interner.resolve_expect(recycled_long).utf8(),
++        Some(long_ascii.as_str())
++    );
++    let recycled_non_ascii = interner.get_or_intern("😀中é");
++    assert_eq!(recycled_non_ascii, dead_non_ascii);
++    assert_eq!(
++        interner.resolve_expect(recycled_non_ascii).utf8(),
++        Some("😀中é")
++    );
++    let recycled_utf16 = interner.get_or_intern(&[0x00E9u16][..]);
++    assert_eq!(recycled_utf16, dead_utf16);
++    assert_eq!(interner.resolve_expect(recycled_utf16).utf8(), Some("é"));
++    let recycled_lone = interner.get_or_intern(&[0xDC00u16][..]);
++    assert_eq!(recycled_lone, dead_lone);
++    assert_eq!(interner.resolve_expect(recycled_lone).utf8(), None);
++    assert_eq!(
++        interner.resolve_expect(recycled_lone).utf16(),
++        &[0xDC00u16][..]
++    );
++    assert_eq!(interner.get_or_intern("kept_utf8"), kept_utf8);
++    assert_eq!(interner.get_or_intern(&[0xD800u16][..]), kept_lone);
++}

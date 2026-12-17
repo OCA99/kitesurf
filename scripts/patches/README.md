@@ -89,6 +89,7 @@ All plumbing git invocations run with `GIT_CONFIG_GLOBAL=/dev/null` /
 | `boa_gc`                     | `0.22.0`       | `boa-dev/boa`, path `core/gc/`                            | registry tarball |
 | `boa_engine`                 | `0.22.0`       | `boa-dev/boa`, path `core/engine/`                        | registry tarball |
 | `boa_parser`                 | `0.22.0`       | `boa-dev/boa`, path `core/parser/`                        | registry tarball |
+| `boa_string`                 | `0.22.0`       | `boa-dev/boa`, path `core/string/`                        | registry tarball |
 | `usvg`                       | `0.51.0`       | `linebender/resvg`, path `crates/usvg/`                   | registry tarball |
 | `vello_common`               | `0.5.0`        | `linebender/vello`, path `vello_common/`                  | registry tarball |
 | `vello_cpu`                  | `0.5.0`        | `linebender/vello`, path `vello_cpu/`                     | registry tarball |
@@ -184,7 +185,7 @@ One-line orientation (see each series' patches for the full why):
   animation keeping its `animation-fill-mode: forwards` contribution.
 - **string_cache** — `Atom::hash_str` and `precomputed_hash_str`, which hash a
   string as an atom would without interning it, for stylo's id lookups.
-- **boa_ast / boa_parser / boa_interner / boa_gc / boa_engine** —
+- **boa_ast / boa_parser / boa_string / boa_interner / boa_gc / boa_engine** —
   load-bearing fixes for the eval-less runtime path (runtime eval always runs on boa),
   plus interpreter speed and memory work (each patch's message carries
   its measurements).
