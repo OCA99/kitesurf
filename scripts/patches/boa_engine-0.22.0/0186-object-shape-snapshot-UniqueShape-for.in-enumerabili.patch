@@ -1,0 +1,496 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 19:18:49 +0000
+Subject: [PATCH] object,shape: snapshot UniqueShape for..in enumerability,
+ hoist kind loop and inline transitions
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/object/for_in_iterator.rs | 100 +++++++++++++++++++------
+ src/builtins/object/mod.rs             |  78 +++++--------------
+ src/object/shape/mod.rs                |   6 ++
+ 3 files changed, 104 insertions(+), 80 deletions(-)
+
+diff --git a/src/builtins/object/for_in_iterator.rs b/src/builtins/object/for_in_iterator.rs
+index c208584..8b9abbd 100644
+--- a/src/builtins/object/for_in_iterator.rs
++++ b/src/builtins/object/for_in_iterator.rs
+@@ -136,8 +136,10 @@ pub(crate) struct ForInIterator {
+     /// Kitesurf: dense indexed keys snapshot as a range instead of queued entries.
+     dense_next: u32,
+     dense_end: u32,
+-    /// Shared shape whose table keys in `remaining_keys` carry a cached enumerability.
++    /// Shape whose table keys in `remaining_keys` carry a cached enumerability.
+     queued_shape: Option<Shape>,
++    /// Mutation counter of `queued_shape` when the cached enumerability was recorded.
++    queued_shape_version: u32,
+     object_was_visited: bool,
+     /// The first object's own keys are unique, so the visited check starts at its prototype.
+     check_visited: bool,
+@@ -145,6 +147,10 @@ pub(crate) struct ForInIterator {
+     prevalidated: bool,
+     /// Kitesurf: host epoch guarding `prevalidated`; mismatch falls back to per-key checks.
+     prevalidated_epoch: Option<u32>,
++    /// Kitesurf: the walk reached the end of the prototype chain and never resumes.
++    exhausted: bool,
++    /// Kitesurf: the current object was collected through the ordinary key path.
++    ordinary_current: bool,
+ }
+
+ /// A queued key and, for a shared-shape table snapshot, its cached enumerability.
+@@ -180,6 +186,7 @@ fn collect_for_in_own_keys(
+     dense_next: &mut u32,
+     dense_end: &mut u32,
+     queued_shape: &mut Option<Shape>,
++    queued_shape_version: &mut u32,
+     object_was_visited: &mut bool,
+     object: &JsObject,
+     context: &mut Context,
+@@ -190,6 +197,7 @@ fn collect_for_in_own_keys(
+             dense_next,
+             dense_end,
+             queued_shape,
++            queued_shape_version,
+             object,
+         );
+         *object_was_visited = true;
+@@ -198,6 +206,7 @@ fn collect_for_in_own_keys(
+     *dense_next = 0;
+     *dense_end = 0;
+     *queued_shape = None;
++    *queued_shape_version = 0;
+     let keys = object.__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
+     remaining_keys.reserve(keys.len());
+     for k in keys.into_iter().rev() {
+@@ -216,11 +225,13 @@ fn collect_ordinary_for_in_own_keys(
+     dense_next: &mut u32,
+     dense_end: &mut u32,
+     queued_shape: &mut Option<Shape>,
++    queued_shape_version: &mut u32,
+     object: &JsObject,
+ ) {
+     let borrowed = object.borrow();
+     let properties = borrowed.properties();
+     *queued_shape = None;
++    *queued_shape_version = 0;
+     let shared_count = properties
+         .shape
+         .as_shared()
+@@ -239,6 +250,7 @@ fn collect_ordinary_for_in_own_keys(
+     if let Some(shared) = properties.shape.as_shared() {
+         if shared_count != 0 {
+             *queued_shape = Some(properties.shape.clone());
++            *queued_shape_version = 0;
+             remaining_keys.reserve(shared_count);
+             let table = shared.property_table().inner().borrow();
+             for (key, slot) in table.keys[..shared_count].iter().rev() {
+@@ -258,13 +270,17 @@ fn collect_ordinary_for_in_own_keys(
+         }
+     } else if let Some(unique) = properties.shape.as_unique() {
+         let table = unique.property_table().borrow();
+-        remaining_keys.reserve(table.keys.len());
+-        for (key, _) in table.keys.iter().rev() {
+-            if let PropertyKey::String(string) = key {
+-                remaining_keys.push((
+-                    ForInKey::String(string.clone_ref()),
+-                    None,
+-                ));
++        if !table.keys.is_empty() {
++            *queued_shape = Some(properties.shape.clone());
++            *queued_shape_version = properties.shape.unique_version();
++            remaining_keys.reserve(table.keys.len());
++            for (key, slot) in table.keys.iter().rev() {
++                if let PropertyKey::String(string) = key {
++                    remaining_keys.push((
++                        ForInKey::String(string.clone_ref()),
++                        Some(slot.attributes.contains(SlotAttributes::ENUMERABLE)),
++                    ));
++                }
+             }
+         }
+     } else {
+@@ -450,18 +466,21 @@ fn pop_for_in_key(
+     remaining_keys.pop()
+ }
+
+-/// Kitesurf: cached own-property enumerability for a shared-shape table key.
++/// Kitesurf: cached own-property enumerability while the object's shape is unchanged.
+ #[inline]
+ fn cached_property_enumerable(
+     object: &JsObject,
+     cached_shape: &Option<Shape>,
++    cached_version: u32,
+     cached: Option<bool>,
+ ) -> Option<bool> {
+     let cached_shape = cached_shape.as_ref()?;
+     let cached = cached?;
+     let borrowed = object.try_borrow().ok()?;
+     let shape = &borrowed.properties().shape;
+-    if shape.is_shared() && shape.to_addr_usize() == cached_shape.to_addr_usize() {
++    if shape.to_addr_usize() == cached_shape.to_addr_usize()
++        && shape.unique_version() == cached_version
++    {
+         Some(cached)
+     } else {
+         None
+@@ -495,10 +514,13 @@ impl ForInIterator {
+             dense_next: 0,
+             dense_end: 0,
+             queued_shape: None,
++            queued_shape_version: 0,
+             object_was_visited: false,
+             check_visited: false,
+             prevalidated: false,
+             prevalidated_epoch: None,
++            exhausted: false,
++            ordinary_current: false,
+         }
+     }
+
+@@ -555,21 +577,27 @@ impl ForInIterator {
+             dense_next,
+             dense_end,
+             queued_shape,
++            queued_shape_version,
+             object_was_visited,
+             check_visited,
+             prevalidated,
+             prevalidated_epoch: _,
++            exhausted,
++            ordinary_current,
+         } = &mut **iterator;
+-        if *prevalidated {
++        if *prevalidated || *exhausted {
+             return None;
+         }
+         loop {
+             let next = object.with_object(|current| {
+-                if !has_ordinary_get_own_property(current) {
+-                    return Err(None);
+-                }
+                 if !*object_was_visited {
++                    if !has_ordinary_get_own_property(current) {
++                        *ordinary_current = false;
++                        return Err(None);
++                    }
++                    *ordinary_current = true;
+                     if *check_visited && for_in_chain_has_no_enumerable_property(current) {
++                        *exhausted = true;
+                         return Err(None);
+                     }
+                     collect_ordinary_for_in_own_keys(
+@@ -577,6 +605,7 @@ impl ForInIterator {
+                         dense_next,
+                         dense_end,
+                         queued_shape,
++                        queued_shape_version,
+                         current,
+                     );
+                     if !*check_visited {
+@@ -585,15 +614,22 @@ impl ForInIterator {
+                         );
+                     }
+                     *object_was_visited = true;
++                } else if !*ordinary_current {
++                    return Err(None);
+                 }
+                 while let Some((key, cached)) =
+                     pop_for_in_key(dense_next, *dense_end, remaining_keys)
+                 {
+-                    let enumerable = cached_property_enumerable(current, queued_shape, cached)
+-                        .or_else(|| {
+-                            let property_key = key.to_property_key();
+-                            ordinary_property_enumerable(current, &property_key)
+-                        });
++                    let enumerable = cached_property_enumerable(
++                        current,
++                        queued_shape,
++                        *queued_shape_version,
++                        cached,
++                    )
++                    .or_else(|| {
++                        let property_key = key.to_property_key();
++                        ordinary_property_enumerable(current, &property_key)
++                    });
+                     let Some(enumerable) = enumerable else {
+                         continue;
+                     };
+@@ -615,7 +651,11 @@ impl ForInIterator {
+                     }
+                     return Ok(JsValue::from(key_string));
+                 }
+-                Err(current.prototype())
++                let proto = current.prototype();
++                if proto.is_none() {
++                    *exhausted = true;
++                }
++                Err(proto)
+             })?;
+             let proto = match next {
+                 Ok(value) => return Some(value),
+@@ -637,6 +677,9 @@ impl ForInIterator {
+         let mut iterator = iterator
+             .downcast_mut::<Box<Self>>()
+             .ok_or_else(for_in_iterator_type_error)?;
++        if iterator.exhausted {
++            return Ok(None);
++        }
+         if iterator.object.as_object().is_none() {
+             let object = iterator.object.to_object(context)?;
+             iterator.object = JsValue::new(object);
+@@ -648,10 +691,13 @@ impl ForInIterator {
+             dense_next,
+             dense_end,
+             queued_shape,
++            queued_shape_version,
+             object_was_visited,
+             check_visited,
+             prevalidated,
+             prevalidated_epoch,
++            exhausted,
++            ordinary_current,
+         } = &mut **iterator;
+         loop {
+             let current = object.as_object().expect("object was converted above");
+@@ -674,6 +720,7 @@ impl ForInIterator {
+                     *dense_next = 0;
+                     *dense_end = 0;
+                     *queued_shape = None;
++                    *queued_shape_version = 0;
+                     remaining_keys.extend(
+                         keys.into_iter()
+                             .rev()
+@@ -682,18 +729,22 @@ impl ForInIterator {
+                     *object_was_visited = true;
+                     *prevalidated = true;
+                     *prevalidated_epoch = epoch;
++                    *ordinary_current = false;
+                 } else {
+                     if *check_visited
+                         && ordinary
+                         && for_in_chain_has_no_enumerable_property(&current)
+                     {
++                        *exhausted = true;
+                         return Ok(None);
+                     }
++                    *ordinary_current = ordinary;
+                     collect_for_in_own_keys(
+                         remaining_keys,
+                         dense_next,
+                         dense_end,
+                         queued_shape,
++                        queued_shape_version,
+                         object_was_visited,
+                         &current,
+                         context,
+@@ -737,7 +788,12 @@ impl ForInIterator {
+                     }
+                 }
+                 let enumerable = if ordinary {
+-                    match cached_property_enumerable(&current, queued_shape, cached) {
++                    match cached_property_enumerable(
++                        &current,
++                        queued_shape,
++                        *queued_shape_version,
++                        cached,
++                    ) {
+                         Some(enumerable) => Some(enumerable),
+                         None => {
+                             let property_key = key.to_property_key();
+@@ -776,6 +832,7 @@ impl ForInIterator {
+                 if valid {
+                     let object_proto = context.intrinsics().constructors().object().prototype();
+                     if prototype_chain_has_no_enumerable_property(&object_proto) {
++                        *exhausted = true;
+                         return Ok(None);
+                     }
+                 }
+@@ -783,6 +840,7 @@ impl ForInIterator {
+                 *prevalidated_epoch = None;
+             }
+             let Some(proto) = current.prototype() else {
++                *exhausted = true;
+                 return Ok(None);
+             };
+             *object = JsValue::new(proto);
+diff --git a/src/builtins/object/mod.rs b/src/builtins/object/mod.rs
+index 1d27e7e..39b5a96 100644
+--- a/src/builtins/object/mod.rs
++++ b/src/builtins/object/mod.rs
+@@ -227,7 +227,6 @@ impl BuiltInConstructor for OrdinaryObject {
+ }
+
+ /// Kitesurf: unique-shape fallback for `fast_enumerable_own_data_properties`.
+-#[cold]
+ #[inline(never)]
+ fn collect_unique_shape_own_data_properties(
+     properties: &PropertyMap,
+@@ -348,25 +347,6 @@ impl OwnStringCollector {
+         }
+     }
+
+-    /// Kitesurf: push a named property's key.
+-    #[inline(always)]
+-    fn push_named_key(&mut self, key: &PropertyKey) {
+-        self.out.push(string_key_value(key));
+-    }
+-
+-    /// Kitesurf: push a named property for `values` or `entries`.
+-    #[inline(always)]
+-    fn push_named_value(&mut self, key: &PropertyKey, value: JsValue) {
+-        match self.kind {
+-            OwnStringKind::Key => self.push_named_key(key),
+-            OwnStringKind::Value => self.out.push(value),
+-            OwnStringKind::KeyAndValue => {
+-                let key_value = string_key_value(key);
+-                self.push_entry(key_value, value);
+-            }
+-        }
+-    }
+-
+     /// Kitesurf: defer entry-array allocation until after the property table borrow.
+     #[inline(always)]
+     fn push_entry(&mut self, key: JsValue, value: JsValue) {
+@@ -375,16 +355,6 @@ impl OwnStringCollector {
+     }
+ }
+
+-/// Kitesurf: string-key `JsValue` cloned from a property key.
+-#[inline(always)]
+-fn string_key_value(key: &PropertyKey) -> JsValue {
+-    match key {
+-        PropertyKey::String(string) => JsValue::from(string.clone_ref()),
+-        PropertyKey::Index(index) => indexed_string_key(index.get()),
+-        PropertyKey::Symbol(symbol) => JsValue::from(symbol.clone()),
+-    }
+-}
+-
+ /// Kitesurf: whether a string starts with a digit and could name an array index.
+ #[inline]
+ fn string_key_is_index_candidate(string: &JsString) -> bool {
+@@ -538,19 +508,13 @@ fn collect_sparse_property_own_string(
+     Some(())
+ }
+
+-/// Kitesurf: shared-shape own enumerable string properties.
++/// Kitesurf: own enumerable string properties from a shape's property table prefix.
+ #[inline(never)]
+-fn collect_shared_shape_own_string_properties(
++fn collect_shape_own_string_properties(
+     properties: &PropertyMap,
++    keys: &[(PropertyKey, Slot)],
+     collector: &mut OwnStringCollector,
+ ) -> Option<()> {
+-    let shared = properties.shape.as_shared()?;
+-    let count = shared.property_count() as usize;
+-    if count == 0 {
+-        return Some(());
+-    }
+-    let table = shared.property_table().inner().borrow();
+-    let keys = &table.keys[..count];
+     match collector.kind {
+         OwnStringKind::Key => {
+             for (key, slot) in keys {
+@@ -596,34 +560,30 @@ fn collect_shared_shape_own_string_properties(
+     Some(())
+ }
+
++/// Kitesurf: shared-shape own enumerable string properties.
++#[inline(never)]
++fn collect_shared_shape_own_string_properties(
++    properties: &PropertyMap,
++    collector: &mut OwnStringCollector,
++) -> Option<()> {
++    let shared = properties.shape.as_shared()?;
++    let count = shared.property_count() as usize;
++    if count == 0 {
++        return Some(());
++    }
++    let table = shared.property_table().inner().borrow();
++    collect_shape_own_string_properties(properties, &table.keys[..count], collector)
++}
++
+ /// Kitesurf: unique-shape own enumerable string properties.
+-#[cold]
+ #[inline(never)]
+ fn collect_unique_shape_own_string_properties(
+     properties: &PropertyMap,
+     collector: &mut OwnStringCollector,
+ ) -> Option<()> {
+-    let key_only = collector.is_key_only();
+     let unique = properties.shape.as_unique()?;
+     let table = unique.property_table().borrow();
+-    for (key, slot) in &table.keys {
+-        if !matches!(key, PropertyKey::String(_)) {
+-            continue;
+-        }
+-        if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
+-            continue;
+-        }
+-        if key_only {
+-            collector.push_named_key(key);
+-            continue;
+-        }
+-        if slot.attributes.is_accessor_descriptor() {
+-            return None;
+-        }
+-        let value = properties.storage.get(slot.index as usize)?.clone();
+-        collector.push_named_value(key, value);
+-    }
+-    Some(())
++    collect_shape_own_string_properties(properties, &table.keys, collector)
+ }
+
+ /// An enumerable-property snapshot must not bypass exotic internal methods.
+diff --git a/src/object/shape/mod.rs b/src/object/shape/mod.rs
+index 6c6e08b..ec72234 100644
+--- a/src/object/shape/mod.rs
++++ b/src/object/shape/mod.rs
+@@ -133,6 +133,7 @@ impl Shape {
+     /// Create an insert property transitions returning the new transitioned [`Shape`].
+     ///
+     /// NOTE: This assumes that there is no property with the given key!
++    #[inline]
+     pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
+         match &self.inner {
+             Inner::Shared(shape, _) => {
+@@ -149,6 +150,7 @@ impl Shape {
+     /// Reuse a cached insert transition adding one property with `attributes`.
+     /// `None` for a unique shape, a missing transition, or one that adds no property,
+     /// so the caller falls back to `lookup` and `insert_property_transition`.
++    #[inline]
+     pub(crate) fn try_insert_property_transition(
+         &self,
+         key: &PropertyKey,
+@@ -167,6 +169,7 @@ impl Shape {
+     }
+
+     /// Reuse a cached insert transition for a writable, enumerable, configurable data property.
++    #[inline]
+     pub(crate) fn try_insert_data_transition(&self, key: &PropertyKey) -> Option<Self> {
+         self.try_insert_property_transition(
+             key,
+@@ -178,6 +181,7 @@ impl Shape {
+     /// and actions to be performed
+     ///
+     /// NOTE: This assumes that there already is a property with the given key!
++    #[inline]
+     pub(crate) fn change_attributes_transition(
+         &self,
+         key: TransitionKey,
+@@ -203,6 +207,7 @@ impl Shape {
+     /// Remove a property property from the [`Shape`] returning the new transitioned [`Shape`].
+     ///
+     /// NOTE: This assumes that there already is a property with the given key!
++    #[inline]
+     pub(crate) fn remove_property_transition(&self, key: &PropertyKey) -> Self {
+         match &self.inner {
+             Inner::Shared(shape, _) => {
+@@ -217,6 +222,7 @@ impl Shape {
+     }
+
+     /// Create a prototype transitions returning the new transitioned [`Shape`].
++    #[inline]
+     pub(crate) fn change_prototype_transition(&self, prototype: JsPrototype) -> Self {
+         match &self.inner {
+             Inner::Shared(shape, _) => {
