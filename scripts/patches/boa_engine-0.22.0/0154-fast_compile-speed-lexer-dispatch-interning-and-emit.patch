@@ -1,0 +1,1021 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 15:33:18 +0000
+Subject: [PATCH] fast_compile: speed lexer dispatch, interning and emitter
+ scratch
+
+Dispatch token starts from one class lookup and a 256-entry single-character token table, intern identifiers through a direct-mapped recent front, and skip empty ThinVec conversions in Emitter::finish. Avoid redundant JsString clones for length checks and track source-map ordering incrementally.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/fast_compile/arena.rs  |   2 +
+ src/fast_compile/emit.rs   | 157 ++++++++----
+ src/fast_compile/lexer.rs  | 483 ++++++++++++++++++++-----------------
+ src/fast_compile/parser.rs |  16 +-
+ 4 files changed, 389 insertions(+), 269 deletions(-)
+
+diff --git a/src/fast_compile/arena.rs b/src/fast_compile/arena.rs
+index f4307d4..01e11ff 100644
+--- a/src/fast_compile/arena.rs
++++ b/src/fast_compile/arena.rs
+@@ -548,6 +548,8 @@ impl Arena {
+         self.classes.reserve(len / 768);
+         self.cmethods.reserve(len / 256);
+         self.for_data.reserve(len / 384);
++        self.switch_cases.reserve(len / 1024);
++        self.try_data.reserve(len / 1024);
+         self.scopes.reserve(len / 40);
+         self.bindings.reserve(len / 40);
+         self.syms.reserve(len / 8);
+diff --git a/src/fast_compile/emit.rs b/src/fast_compile/emit.rs
+index 5c399f4..573446a 100644
+--- a/src/fast_compile/emit.rs
++++ b/src/fast_compile/emit.rs
+@@ -42,19 +42,38 @@ impl SymStrings {
+         Self { cache: buffer }
+     }
+
++    #[inline]
+     pub fn get(&mut self, sym: Sym, interner: &mut Interner) -> JsString {
+         let index = sym.get();
++        if let Some(Some(value)) = self.cache.get(index) {
++            return value.clone_ref();
++        }
++        self.get_slow(sym, index, interner)
++    }
++
++    #[inline(never)]
++    fn get_slow(&mut self, sym: Sym, index: usize, interner: &mut Interner) -> JsString {
+         if self.cache.len() <= index {
+             self.cache.resize_with(index + 1, || None);
+         }
+-        let slot = &mut self.cache[index];
+-        if slot.is_none() {
+-            *slot = Some(sym.to_js_string(interner));
+-        }
+-        match slot {
+-            Some(value) => value.clone_ref(),
+-            None => unreachable!("slot just filled"),
++        let value = sym.to_js_string(interner);
++        self.cache[index] = Some(value.clone_ref());
++        value
++    }
++
++    #[inline]
++    pub fn equals_static(
++        &mut self,
++        sym: Sym,
++        interner: &mut Interner,
++        other: &JsString,
++    ) -> bool {
++        let index = sym.get();
++        if let Some(Some(value)) = self.cache.get(index) {
++            return value.eq(other);
+         }
++        let value = self.get_slow(sym, index, interner);
++        value.eq(other)
+     }
+
+     pub fn take_cleared(mut self) -> Vec<Option<JsString>> {
+@@ -160,6 +179,7 @@ impl<'a, 'i> Analyzer<'a, 'i> {
+         let target = self.arena.syms[sym_id as usize];
+         let mut s = scope;
+         let mut found = NONE;
++        let mut owner_fn = SCRIPT_FN;
+         while s != NONE {
+             let sc = self.arena.scopes[s as usize];
+             if sc.bind_len >= LARGE_SCOPE_BINDINGS {
+@@ -172,11 +192,13 @@ impl<'a, 'i> Analyzer<'a, 'i> {
+                         found = entries[pos].1;
+                     }
+                 }
+-            } else {
++            } else if sc.bind_len != 0 {
++                let bindings = &self.arena.bindings;
++                let syms = &self.arena.syms;
+                 let mut cur = sc.bind_head;
+                 while cur != NONE {
+-                    let b = self.arena.bindings[cur as usize];
+-                    if self.arena.syms[b.sym as usize] == target {
++                    let b = bindings[cur as usize];
++                    if syms[b.sym as usize] == target {
+                         found = cur;
+                         break;
+                     }
+@@ -184,13 +206,14 @@ impl<'a, 'i> Analyzer<'a, 'i> {
+                 }
+             }
+             if found != NONE {
+-                if sc.function != self.cur_fn {
+-                    self.arena.bindings[found as usize].flags |= BF_ESCAPED;
+-                }
++                owner_fn = sc.function;
+                 break;
+             }
+             s = sc.parent;
+         }
++        if found != NONE && owner_fn != self.cur_fn {
++            self.arena.bindings[found as usize].flags |= BF_ESCAPED;
++        }
+         self.arena.exprs[node as usize].x[1] = found;
+     }
+
+@@ -835,6 +858,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 self.map_entries.swap(parent, index);
+                 let (parent, index) = (index, parent);
+                 self.map_entries[parent].start = self.map_entries[index].end;
++                self.map_sorted = false;
+                 parent
+             }
+             std::cmp::Ordering::Less => {
+@@ -847,6 +871,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                     end: u32::MAX,
+                     position,
+                 });
++                self.map_sorted = false;
+                 new_index
+             }
+             std::cmp::Ordering::Greater => {
+@@ -860,6 +885,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+
+     #[inline(never)]
+     fn build_source_map(&mut self, final_pc: u32, path: SourcePath) -> SourceMap {
++        let sorted = self.map_sorted;
+         let EmitScratch {
+             map_entries,
+             map_data,
+@@ -870,17 +896,8 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         if len == 0 {
+             return SourceMap::ks_from_parts_slice(&[], &[], path);
+         }
+-        if len > 1 {
+-            let mut sorted = true;
+-            for pair in map_entries.windows(2) {
+-                if pair[0].start > pair[1].start {
+-                    sorted = false;
+-                    break;
+-                }
+-            }
+-            if !sorted {
+-                map_entries.sort_by_key(|entry| entry.start);
+-            }
++        if !sorted && len > 1 {
++            map_entries.sort_by_key(|entry| entry.start);
+         }
+         let end_entry = map_entries.last().copied().map_or_else(
+             || MapEntry::default(),
+@@ -965,6 +982,13 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         strings.get(sym, interner)
+     }
+
++    fn name_is_length(&mut self, sym: Sym) -> bool {
++        let Self {
++            strings, interner, ..
++        } = self;
++        strings.equals_static(sym, interner, &StaticJsStrings::LENGTH)
++    }
++
+     fn get_or_insert_name(&mut self, sym: Sym) -> u32 {
+         match sym_key_lookup(&self.names_map, sym) {
+             Ok(pos) => self.names_map[pos].1,
+@@ -1155,16 +1179,29 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         self.emit_binding_access(BindingAccess::GetName, bk, dst);
+     }
+
+-    /// Reserve an inline-cache slot for `ident` and return its index and name.
+-    fn push_property_ic(&mut self, ident: Sym) -> (IndexOperand, JsString) {
++    /// Reserve an inline-cache slot for `ident`.
++    #[inline]
++    fn push_property_ic(&mut self, ident: Sym) -> IndexOperand {
+         let ic_index = self.ic.len() as u32;
+         let name_index = self.get_or_insert_name(ident);
+         let name = match &self.constants[name_index as usize] {
+-            Constant::String(s) => s.clone_ref(),
++            Constant::String(name) => name.clone_ref(),
+             _ => unreachable!(),
+         };
+-        self.ic.push(name.clone_ref());
+-        (ic_index.into(), name)
++        self.ic.push(name);
++        ic_index.into()
++    }
++
++    /// Reserve an inline-cache slot for `ident` and report whether it is `length`.
++    fn push_property_ic_named(&mut self, ident: Sym) -> (IndexOperand, bool) {
++        let ic_index = self.ic.len() as u32;
++        let name_index = self.get_or_insert_name(ident);
++        let (is_length, name) = match &self.constants[name_index as usize] {
++            Constant::String(s) => (s == &StaticJsStrings::LENGTH, s.clone_ref()),
++            _ => unreachable!(),
++        };
++        self.ic.push(name);
++        (ic_index.into(), is_length)
+     }
+
+     /// `this` is bound at frame entry outside arrows and derived constructors.
+@@ -1174,13 +1211,13 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+     }
+
+     fn emit_get_this_property_by_name(&mut self, dst: &Register, ident: Sym) {
+-        let (ic_index, _) = self.push_property_ic(ident);
++        let ic_index = self.push_property_ic(ident);
+         self.bytecode
+             .emit_get_this_property_by_name(dst.variable(), ic_index);
+     }
+
+     fn emit_set_this_property_by_name(&mut self, value: &Register, ident: Sym) {
+-        let (ic_index, _) = self.push_property_ic(ident);
++        let ic_index = self.push_property_ic(ident);
+         self.bytecode
+             .emit_set_this_property_by_name(value.variable(), ic_index);
+     }
+@@ -1192,8 +1229,8 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         value: &Register,
+         ident: Sym,
+     ) {
+-        let (ic_index, name) = self.push_property_ic(ident);
+-        let is_length = receiver.is_none() && name == StaticJsStrings::LENGTH;
++        let (ic_index, name_is_length) = self.push_property_ic_named(ident);
++        let is_length = receiver.is_none() && name_is_length;
+         if let Some(receiver) = receiver {
+             self.bytecode.emit_get_property_by_name_with_this(
+                 dst.variable(),
+@@ -1223,7 +1260,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         object: &Register,
+         ident: Sym,
+     ) {
+-        let (ic_index, _) = self.push_property_ic(ident);
++        let ic_index = self.push_property_ic(ident);
+         if let Some(receiver) = receiver {
+             self.bytecode.emit_set_property_by_name_with_this(
+                 value.variable(),
+@@ -1721,7 +1758,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         let sym = self.sym(n.x[1]);
+         self.with_pos(field_pos, |this| {
+             if this.arena.exprs[target as usize].tag == etag::THIS && this.can_fuse_this() {
+-                if this.name_js(sym) == StaticJsStrings::LENGTH {
++                if this.name_is_length(sym) {
+                     if !dst.is_persistent() {
+                         this.emit_expr(target, dst);
+                         this.emit_get_property_by_name(dst, None, dst, sym);
+@@ -2551,12 +2588,12 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         let m = self.arena.exprs[member_expr as usize];
+         let target = m.x[0];
+         let sym = self.sym(m.x[1]);
+-        if self.name_js(sym) == StaticJsStrings::LENGTH {
++        if self.name_is_length(sym) {
+             return None;
+         }
+         let object = self.alloc();
+         self.emit_expr(target, &object);
+-        let (ic_index, _) = self.push_property_ic(sym);
++        let ic_index = self.push_property_ic(sym);
+         let at = self.next_loc();
+         if jump_on_true {
+             self.bytecode.emit_get_property_by_name_jump_if_true(
+@@ -3032,6 +3069,7 @@ struct EmitScratch {
+     map_stack: Vec<u32>,
+     map_data: Vec<u8>,
+     map_checkpoints: Vec<[u32; 4]>,
++    map_sorted: bool,
+     loops: Vec<LoopJumps>,
+     finally_frames: Vec<FinallyFrame>,
+     break_pool: Vec<Vec<Address>>,
+@@ -3058,6 +3096,7 @@ impl Default for EmitScratch {
+             map_stack: Vec::new(),
+             map_data: Vec::new(),
+             map_checkpoints: Vec::new(),
++            map_sorted: true,
+             loops: Vec::new(),
+             finally_frames: Vec::new(),
+             break_pool: Vec::new(),
+@@ -3094,6 +3133,7 @@ impl EmitScratch {
+         clear_vec(&mut self.map_stack);
+         clear_vec(&mut self.map_data);
+         clear_vec(&mut self.map_checkpoints);
++        self.map_sorted = true;
+         clear_vec(&mut self.loops);
+         clear_vec(&mut self.finally_frames);
+         for vec in &mut self.break_pool {
+@@ -4539,14 +4579,41 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+             BytecodeEmitter::with_buffer(Vec::new())
+         };
+         let name = self.function_name.clone_ref();
+-        let constants: ThinVec<Constant> = thin_constants(&mut self.constants);
+-        let bindings: ThinVec<BindingLocator> = thin_bindings(&mut self.bindings);
+-        let ic_names: ThinVec<JsString> = thin_ic(&mut self.ic);
+-        let handlers: ThinVec<Handler> = thin_handlers(&mut self.handlers);
+-        let global_lexs: ThinVec<u32> = thin_u32(&mut self.global_lexs);
+-        let global_fns: ThinVec<GlobalFunctionBinding> =
+-            thin_global_fns(&mut self.global_fns);
+-        let global_vars: ThinVec<u32> = thin_u32(&mut self.global_vars);
++        let constants: ThinVec<Constant> = if self.constants.is_empty() {
++            ThinVec::new()
++        } else {
++            thin_constants(&mut self.constants)
++        };
++        let bindings: ThinVec<BindingLocator> = if self.bindings.is_empty() {
++            ThinVec::new()
++        } else {
++            thin_bindings(&mut self.bindings)
++        };
++        let ic_names: ThinVec<JsString> = if self.ic.is_empty() {
++            ThinVec::new()
++        } else {
++            thin_ic(&mut self.ic)
++        };
++        let handlers: ThinVec<Handler> = if self.handlers.is_empty() {
++            ThinVec::new()
++        } else {
++            thin_handlers(&mut self.handlers)
++        };
++        let global_lexs: ThinVec<u32> = if self.global_lexs.is_empty() {
++            ThinVec::new()
++        } else {
++            thin_u32(&mut self.global_lexs)
++        };
++        let global_fns: ThinVec<GlobalFunctionBinding> = if self.global_fns.is_empty() {
++            ThinVec::new()
++        } else {
++            thin_global_fns(&mut self.global_fns)
++        };
++        let global_vars: ThinVec<u32> = if self.global_vars.is_empty() {
++            ThinVec::new()
++        } else {
++            thin_u32(&mut self.global_vars)
++        };
+         let path = self.source_path.clone();
+         let source_map = self.build_source_map(final_len.as_u32(), path);
+         let body = Box::new(CodeBody {
+diff --git a/src/fast_compile/lexer.rs b/src/fast_compile/lexer.rs
+index 8bcb0ea..2ed2d67 100644
+--- a/src/fast_compile/lexer.rs
++++ b/src/fast_compile/lexer.rs
+@@ -11,6 +11,49 @@ use rustc_hash::FxHashMap;
+
+ use super::arena::{Arena, Pos, pos_pack};
+
++const RECENT_SLOTS: usize = 128;
++
++#[inline]
++fn recent_slot(bytes: &[u8]) -> usize {
++    let first = bytes.first().copied().unwrap_or(0) as usize;
++    let last = bytes.last().copied().unwrap_or(0) as usize;
++    (bytes.len().wrapping_mul(31) ^ first ^ (last << 3)) & (RECENT_SLOTS - 1)
++}
++
++/// Per-compile identifier/string interning cache with a direct-mapped front.
++pub(super) struct InternCache<'a> {
++    map: FxHashMap<&'a [u8], boa_interner::Sym>,
++    recent: [Option<(&'a [u8], boa_interner::Sym)>; RECENT_SLOTS],
++}
++
++impl<'a> InternCache<'a> {
++    pub(super) fn new(capacity: usize) -> Self {
++        Self {
++            map: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
++            recent: [None; RECENT_SLOTS],
++        }
++    }
++
++    #[inline]
++    pub(super) fn lookup(&mut self, bytes: &'a [u8]) -> Option<boa_interner::Sym> {
++        let slot = recent_slot(bytes);
++        if let Some((key, sym)) = self.recent[slot]
++            && key == bytes
++        {
++            return Some(sym);
++        }
++        let sym = *self.map.get(bytes)?;
++        self.recent[slot] = Some((bytes, sym));
++        Some(sym)
++    }
++
++    #[inline]
++    pub(super) fn insert(&mut self, bytes: &'a [u8], sym: boa_interner::Sym) {
++        self.map.insert(bytes, sym);
++        self.recent[recent_slot(bytes)] = Some((bytes, sym));
++    }
++}
++
+ /// Token kind constants.
+ pub mod tk {
+     pub const EOF: u16 = 0;
+@@ -161,8 +204,9 @@ const ID_START: u8 = 1;
+ const ID_CONT: u8 = 2;
+ const DIGIT: u8 = 4;
+ const HEX_DIGIT: u8 = 8;
+-const WS: u8 = 16;
++const SPACE: u8 = 16;
+ const NEWLINE: u8 = 32;
++const WS: u8 = SPACE | NEWLINE;
+
+ const fn class_table() -> [u8; 256] {
+     let mut t = [0u8; 256];
+@@ -179,10 +223,10 @@ const fn class_table() -> [u8; 256] {
+             t[i] |= HEX_DIGIT;
+         }
+         if b == b' ' || b == b'\t' || b == 0x0b || b == 0x0c {
+-            t[i] |= WS;
++            t[i] |= SPACE;
+         }
+         if b == b'\n' || b == b'\r' {
+-            t[i] |= NEWLINE | WS;
++            t[i] |= NEWLINE;
+         }
+         i += 1;
+     }
+@@ -191,6 +235,23 @@ const fn class_table() -> [u8; 256] {
+
+ static CLASS: [u8; 256] = class_table();
+
++const fn single_table() -> [u16; 256] {
++    let mut t = [0u16; 256];
++    t[b'{' as usize] = tk::LBRACE;
++    t[b'}' as usize] = tk::RBRACE;
++    t[b'(' as usize] = tk::LPAREN;
++    t[b')' as usize] = tk::RPAREN;
++    t[b'[' as usize] = tk::LBRACKET;
++    t[b']' as usize] = tk::RBRACKET;
++    t[b';' as usize] = tk::SEMI;
++    t[b',' as usize] = tk::COMMA;
++    t[b':' as usize] = tk::COLON;
++    t[b'~' as usize] = tk::TILDE;
++    t
++}
++
++static SINGLE: [u16; 256] = single_table();
++
+ #[inline]
+ pub(super) fn is_id_start(b: u8) -> bool {
+     CLASS[b as usize] & ID_START != 0
+@@ -362,7 +423,7 @@ impl<'a> Lexer<'a> {
+     fn packed_pos(&self) -> Result<Pos, ()> {
+         let line = self.line;
+         let col = self.col;
+-        if line == 0 || line > 0xffff || col == 0 || col > 0xffff {
++        if (line | col) > 0xffff {
+             return Err(());
+         }
+         Ok((line << 16) | col)
+@@ -474,17 +535,18 @@ impl<'a> Lexer<'a> {
+         Ok(newline)
+     }
+
++    #[inline]
+     fn intern_cached(
+         &mut self,
+         start: usize,
+         end: usize,
+         arena: &mut Arena,
+         interner: &mut Interner,
+-        cache: &mut FxHashMap<&'a [u8], boa_interner::Sym>,
++        cache: &mut InternCache<'a>,
+     ) -> Result<u32, ()> {
+         let src: &'a [u8] = self.src;
+         let bytes = &src[start..end];
+-        if let Some(&sym) = cache.get(bytes) {
++        if let Some(sym) = cache.lookup(bytes) {
+             return Ok(arena.add_sym(sym));
+         }
+         let s = std::str::from_utf8(bytes).map_err(|_| ())?;
+@@ -500,7 +562,7 @@ impl<'a> Lexer<'a> {
+         flags: u16,
+         arena: &mut Arena,
+         interner: &mut Interner,
+-        cache: &mut FxHashMap<&'a [u8], boa_interner::Sym>,
++        cache: &mut InternCache<'a>,
+     ) -> Result<Token, ()> {
+         let src = self.src;
+         let len = src.len();
+@@ -689,7 +751,7 @@ impl<'a> Lexer<'a> {
+         flags: u16,
+         arena: &mut Arena,
+         interner: &mut Interner,
+-        cache: &mut FxHashMap<&'a [u8], boa_interner::Sym>,
++        cache: &mut InternCache<'a>,
+     ) -> Result<Token, ()> {
+         let src = self.src;
+         let len = src.len();
+@@ -799,7 +861,7 @@ impl<'a> Lexer<'a> {
+         flags: u16,
+         arena: &mut Arena,
+         interner: &mut Interner,
+-        cache: &mut FxHashMap<&'a [u8], boa_interner::Sym>,
++        cache: &mut InternCache<'a>,
+     ) -> Result<Token, ()> {
+         use super::arena::pos_line;
+         let _ = pos_line;
+@@ -891,7 +953,7 @@ impl<'a> Lexer<'a> {
+         &mut self,
+         arena: &mut Arena,
+         interner: &mut Interner,
+-        cache: &mut FxHashMap<&'a [u8], boa_interner::Sym>,
++        cache: &mut InternCache<'a>,
+     ) -> Result<Token, ()> {
+         let newline = self.skip_trivia()?;
+         let flags = if newline { F_NEWLINE } else { 0 };
+@@ -911,33 +973,30 @@ impl<'a> Lexer<'a> {
+             });
+         }
+         let b = src[self.pos];
+-        if b >= 0x80 {
+-            return Err(());
+-        }
+-        if b == b'#' {
++        let class = CLASS[b as usize];
++        if class & ID_START != 0 {
+             let mut p = self.pos + 1;
+-            if p >= len || !is_id_start(src[p]) {
+-                return Err(());
+-            }
+-            p += 1;
+-            while p < len {
+-                let c = src[p];
+-                if c >= 0x80 {
+-                    return Err(());
+-                }
+-                if !is_id_cont(c) {
+-                    break;
+-                }
++            while p < len && CLASS[src[p] as usize] & ID_CONT != 0 {
+                 p += 1;
+             }
+-            if p < len && src[p] == b'\\' {
++            if p < len && (src[p] >= 0x80 || src[p] == b'\\') {
+                 return Err(());
+             }
+-            let value = self.intern_cached(self.pos + 1, p, arena, interner, cache)?;
++            let bytes = &src[self.pos..p];
++            let kind = if b.is_ascii_lowercase() && bytes.len() <= 10 {
++                keyword(bytes)
++            } else {
++                tk::IDENT
++            };
+             self.col = self.col.saturating_add((p - self.pos) as u32);
+             self.pos = p;
++            let value = if kind == tk::IDENT {
++                self.intern_cached(start, p, arena, interner, cache)?
++            } else {
++                0
++            };
+             return Ok(Token {
+-                kind: tk::PRIVATE,
++                kind,
+                 flags,
+                 pos: start_pos,
+                 start: start as u32,
+@@ -946,37 +1005,37 @@ impl<'a> Lexer<'a> {
+                 value2: 0,
+             });
+         }
+-        if CLASS[b as usize] & ID_START != 0 {
++        let single = SINGLE[b as usize];
++        if single != 0 {
++            self.pos += 1;
++            self.col = self.col.saturating_add(1);
++            return Ok(Token {
++                kind: single,
++                flags,
++                pos: start_pos,
++                start: start as u32,
++                end: self.pos as u32,
++                value: 0,
++                value2: 0,
++            });
++        }
++        if b == b'#' {
+             let mut p = self.pos + 1;
+-            while p < len {
+-                let c = src[p];
+-                if CLASS[c as usize] & ID_CONT != 0 {
+-                    p += 1;
+-                    continue;
+-                }
+-                if c >= 0x80 {
+-                    return Err(());
+-                }
+-                break;
++            if p >= len || !is_id_start(src[p]) {
++                return Err(());
++            }
++            p += 1;
++            while p < len && CLASS[src[p] as usize] & ID_CONT != 0 {
++                p += 1;
+             }
+-            if p < len && src[p] == b'\\' {
++            if p < len && (src[p] >= 0x80 || src[p] == b'\\') {
+                 return Err(());
+             }
+-            let bytes = &src[self.pos..p];
+-            let kind = if b.is_ascii_lowercase() && bytes.len() <= 10 {
+-                keyword(bytes)
+-            } else {
+-                tk::IDENT
+-            };
++            let value = self.intern_cached(self.pos + 1, p, arena, interner, cache)?;
+             self.col = self.col.saturating_add((p - self.pos) as u32);
+             self.pos = p;
+-            let value = if kind == tk::IDENT {
+-                self.intern_cached(start, p, arena, interner, cache)?
+-            } else {
+-                0
+-            };
+             return Ok(Token {
+-                kind,
++                kind: tk::PRIVATE,
+                 flags,
+                 pos: start_pos,
+                 start: start as u32,
+@@ -985,7 +1044,9 @@ impl<'a> Lexer<'a> {
+                 value2: 0,
+             });
+         }
+-        if is_digit(b) || (b == b'.' && self.pos + 1 < len && is_digit(src[self.pos + 1])) {
++        if class & DIGIT != 0
++            || (b == b'.' && self.pos + 1 < len && CLASS[src[self.pos + 1] as usize] & DIGIT != 0)
++        {
+             if b == b'.' {
+                 // Scan a number starting with a dot.
+                 let mut p = self.pos + 1;
+@@ -1032,178 +1093,170 @@ impl<'a> Lexer<'a> {
+         if b == b'"' || b == b'\'' {
+             return self.scan_string(start, start_pos, flags, arena, interner, cache);
+         }
+-        // Punctuators. Load lookahead bytes only for the branches that need them.
+-        let byte_at = |delta: usize| -> u8 {
+-            let at = self.pos + delta;
+-            if at < len { src[at] } else { 0 }
+-        };
+-        let next = byte_at(1);
+-        let (kind, len_) = match b {
+-            b'{' => (tk::LBRACE, 1),
+-            b'}' => (tk::RBRACE, 1),
+-            b'(' => (tk::LPAREN, 1),
+-            b')' => (tk::RPAREN, 1),
+-            b'[' => (tk::LBRACKET, 1),
+-            b']' => (tk::RBRACKET, 1),
+-            b';' => (tk::SEMI, 1),
+-            b',' => (tk::COMMA, 1),
+-            b':' => (tk::COLON, 1),
+-            b'~' => (tk::TILDE, 1),
+-            b'.' => {
+-                if next == b'.' && byte_at(2) == b'.' {
+-                    (tk::DOTDOTDOT, 3)
+-                } else {
+-                    (tk::DOT, 1)
+-                }
+-            }
+-            b'?' => {
+-                if next == b'?' {
+-                    if byte_at(2) == b'=' {
+-                        (tk::NULLISH_EQ, 3)
+-                    } else {
+-                        (tk::NULLISH, 2)
++        // Multi-character punctuators. Load lookahead bytes only when needed.
++        let (kind, len_) = {
++                let byte_at = |delta: usize| -> u8 {
++                    let at = self.pos + delta;
++                    if at < len { src[at] } else { 0 }
++                };
++                let next = byte_at(1);
++                match b {
++                    b'.' => {
++                        if next == b'.' && byte_at(2) == b'.' {
++                            (tk::DOTDOTDOT, 3)
++                        } else {
++                            (tk::DOT, 1)
++                        }
+                     }
+-                } else if next == b'.' && !is_digit(byte_at(2)) {
+-                    (tk::QUESTION_DOT, 2)
+-                } else {
+-                    (tk::QUESTION, 1)
+-                }
+-            }
+-            b'=' => {
+-                if next == b'=' {
+-                    if byte_at(2) == b'=' {
+-                        (tk::STRICT_EQ, 3)
+-                    } else {
+-                        (tk::EQ, 2)
++                    b'?' => {
++                        if next == b'?' {
++                            if byte_at(2) == b'=' {
++                                (tk::NULLISH_EQ, 3)
++                            } else {
++                                (tk::NULLISH, 2)
++                            }
++                        } else if next == b'.' && !is_digit(byte_at(2)) {
++                            (tk::QUESTION_DOT, 2)
++                        } else {
++                            (tk::QUESTION, 1)
++                        }
+                     }
+-                } else if next == b'>' {
+-                    (tk::ARROW, 2)
+-                } else {
+-                    (tk::ASSIGN, 1)
+-                }
+-            }
+-            b'!' => {
+-                if next == b'=' {
+-                    if byte_at(2) == b'=' {
+-                        (tk::STRICT_NEQ, 3)
+-                    } else {
+-                        (tk::NEQ, 2)
++                    b'=' => {
++                        if next == b'=' {
++                            if byte_at(2) == b'=' {
++                                (tk::STRICT_EQ, 3)
++                            } else {
++                                (tk::EQ, 2)
++                            }
++                        } else if next == b'>' {
++                            (tk::ARROW, 2)
++                        } else {
++                            (tk::ASSIGN, 1)
++                        }
+                     }
+-                } else {
+-                    (tk::BANG, 1)
+-                }
+-            }
+-            b'<' => {
+-                if next == b'=' {
+-                    (tk::LE, 2)
+-                } else if next == b'<' {
+-                    if byte_at(2) == b'=' {
+-                        (tk::SHL_EQ, 3)
+-                    } else {
+-                        (tk::SHL, 2)
++                    b'!' => {
++                        if next == b'=' {
++                            if byte_at(2) == b'=' {
++                                (tk::STRICT_NEQ, 3)
++                            } else {
++                                (tk::NEQ, 2)
++                            }
++                        } else {
++                            (tk::BANG, 1)
++                        }
+                     }
+-                } else {
+-                    (tk::LT, 1)
+-                }
+-            }
+-            b'>' => {
+-                if next == b'=' {
+-                    (tk::GE, 2)
+-                } else if next == b'>' {
+-                    if byte_at(2) == b'>' {
+-                        if byte_at(3) == b'=' {
+-                            (tk::USHR_EQ, 4)
++                    b'<' => {
++                        if next == b'=' {
++                            (tk::LE, 2)
++                        } else if next == b'<' {
++                            if byte_at(2) == b'=' {
++                                (tk::SHL_EQ, 3)
++                            } else {
++                                (tk::SHL, 2)
++                            }
+                         } else {
+-                            (tk::USHR, 3)
++                            (tk::LT, 1)
+                         }
+-                    } else if byte_at(2) == b'=' {
+-                        (tk::SHR_EQ, 3)
+-                    } else {
+-                        (tk::SHR, 2)
+                     }
+-                } else {
+-                    (tk::GT, 1)
+-                }
+-            }
+-            b'+' => {
+-                if next == b'+' {
+-                    (tk::INC, 2)
+-                } else if next == b'=' {
+-                    (tk::PLUS_EQ, 2)
+-                } else {
+-                    (tk::PLUS, 1)
+-                }
+-            }
+-            b'-' => {
+-                if next == b'-' {
+-                    (tk::DEC, 2)
+-                } else if next == b'=' {
+-                    (tk::MINUS_EQ, 2)
+-                } else {
+-                    (tk::MINUS, 1)
+-                }
+-            }
+-            b'*' => {
+-                if next == b'*' {
+-                    if byte_at(2) == b'=' {
+-                        (tk::EXP_EQ, 3)
+-                    } else {
+-                        (tk::EXP, 2)
++                    b'>' => {
++                        if next == b'=' {
++                            (tk::GE, 2)
++                        } else if next == b'>' {
++                            if byte_at(2) == b'>' {
++                                if byte_at(3) == b'=' {
++                                    (tk::USHR_EQ, 4)
++                                } else {
++                                    (tk::USHR, 3)
++                                }
++                            } else if byte_at(2) == b'=' {
++                                (tk::SHR_EQ, 3)
++                            } else {
++                                (tk::SHR, 2)
++                            }
++                        } else {
++                            (tk::GT, 1)
++                        }
+                     }
+-                } else if next == b'=' {
+-                    (tk::STAR_EQ, 2)
+-                } else {
+-                    (tk::STAR, 1)
+-                }
+-            }
+-            b'/' => {
+-                if next == b'=' {
+-                    (tk::SLASH_EQ, 2)
+-                } else {
+-                    (tk::SLASH, 1)
+-                }
+-            }
+-            b'%' => {
+-                if next == b'=' {
+-                    (tk::PERCENT_EQ, 2)
+-                } else {
+-                    (tk::PERCENT, 1)
+-                }
+-            }
+-            b'&' => {
+-                if next == b'&' {
+-                    if byte_at(2) == b'=' {
+-                        (tk::ANDAND_EQ, 3)
+-                    } else {
+-                        (tk::ANDAND, 2)
++                    b'+' => {
++                        if next == b'+' {
++                            (tk::INC, 2)
++                        } else if next == b'=' {
++                            (tk::PLUS_EQ, 2)
++                        } else {
++                            (tk::PLUS, 1)
++                        }
+                     }
+-                } else if next == b'=' {
+-                    (tk::AMP_EQ, 2)
+-                } else {
+-                    (tk::AMP, 1)
+-                }
+-            }
+-            b'|' => {
+-                if next == b'|' {
+-                    if byte_at(2) == b'=' {
+-                        (tk::OROR_EQ, 3)
+-                    } else {
+-                        (tk::OROR, 2)
++                    b'-' => {
++                        if next == b'-' {
++                            (tk::DEC, 2)
++                        } else if next == b'=' {
++                            (tk::MINUS_EQ, 2)
++                        } else {
++                            (tk::MINUS, 1)
++                        }
+                     }
+-                } else if next == b'=' {
+-                    (tk::PIPE_EQ, 2)
+-                } else {
+-                    (tk::PIPE, 1)
+-                }
+-            }
+-            b'^' => {
+-                if next == b'=' {
+-                    (tk::CARET_EQ, 2)
+-                } else {
+-                    (tk::CARET, 1)
++                    b'*' => {
++                        if next == b'*' {
++                            if byte_at(2) == b'=' {
++                                (tk::EXP_EQ, 3)
++                            } else {
++                                (tk::EXP, 2)
++                            }
++                        } else if next == b'=' {
++                            (tk::STAR_EQ, 2)
++                        } else {
++                            (tk::STAR, 1)
++                        }
++                    }
++                    b'/' => {
++                        if next == b'=' {
++                            (tk::SLASH_EQ, 2)
++                        } else {
++                            (tk::SLASH, 1)
++                        }
++                    }
++                    b'%' => {
++                        if next == b'=' {
++                            (tk::PERCENT_EQ, 2)
++                        } else {
++                            (tk::PERCENT, 1)
++                        }
++                    }
++                    b'&' => {
++                        if next == b'&' {
++                            if byte_at(2) == b'=' {
++                                (tk::ANDAND_EQ, 3)
++                            } else {
++                                (tk::ANDAND, 2)
++                            }
++                        } else if next == b'=' {
++                            (tk::AMP_EQ, 2)
++                        } else {
++                            (tk::AMP, 1)
++                        }
++                    }
++                    b'|' => {
++                        if next == b'|' {
++                            if byte_at(2) == b'=' {
++                                (tk::OROR_EQ, 3)
++                            } else {
++                                (tk::OROR, 2)
++                            }
++                        } else if next == b'=' {
++                            (tk::PIPE_EQ, 2)
++                        } else {
++                            (tk::PIPE, 1)
++                        }
++                    }
++                    b'^' => {
++                        if next == b'=' {
++                            (tk::CARET_EQ, 2)
++                        } else {
++                            (tk::CARET, 1)
++                        }
++                    }
++                    _ => return Err(()),
+                 }
+-            }
+-            _ => return Err(()),
+         };
+         self.pos += len_;
+         self.col = self.col.saturating_add(len_ as u32);
+diff --git a/src/fast_compile/parser.rs b/src/fast_compile/parser.rs
+index a441f65..d3ad355 100644
+--- a/src/fast_compile/parser.rs
++++ b/src/fast_compile/parser.rs
+@@ -6,10 +6,9 @@
+ //! `SyntaxError` itself.
+
+ use boa_interner::{Interner, Sym};
+-use rustc_hash::FxHashMap;
+
+ use super::arena::*;
+-use super::lexer::{F_NEWLINE, Lexer, LexerState, Token, keyword_str, tk};
++use super::lexer::{F_NEWLINE, InternCache, Lexer, LexerState, Token, keyword_str, tk};
+
+ const MAX_DEPTH: u32 = 64;
+ const MAX_ARRAY_BINDINGS: usize = 16;
+@@ -23,7 +22,7 @@ pub struct Parser<'a, 'i> {
+     cur: Token,
+     arena: &'a mut Arena,
+     interner: &'i mut Interner,
+-    cache: FxHashMap<&'a [u8], Sym>,
++    cache: InternCache<'a>,
+     scope: ScopeId,
+     function: u32,
+     fn_scope: ScopeId,
+@@ -69,10 +68,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+             },
+             arena,
+             interner,
+-            cache: FxHashMap::with_capacity_and_hasher(
+-                (src.len() / 160).clamp(8, 8192),
+-                Default::default(),
+-            ),
++            cache: InternCache::new((src.len() / 160).clamp(8, 8192)),
+             scope: NONE,
+             function: SCRIPT_FN,
+             fn_scope: NONE,
+@@ -129,7 +125,9 @@ impl<'a, 'i> Parser<'a, 'i> {
+
+     #[inline(never)]
+     fn raw_next(&mut self) -> Result<(), ()> {
+-        let token = self.lex_token()?;
+-        self.cur = token;
++        let arena = &mut *self.arena;
++        let interner = &mut *self.interner;
++        let cache = &mut self.cache;
++        self.cur = self.lexer.next_token(arena, interner, cache)?;
+         Ok(())
+     }
