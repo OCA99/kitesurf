@@ -1,0 +1,417 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 18:19:47 +0000
+Subject: [PATCH] array,elements: fast dense indexed insert, PushValueToArray
+ and bulk ArrayIterator spread
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/array/array_iterator.rs | 161 +++++++++++++++++----------
+ src/object/property_map.rs           |  53 ++++++++-
+ src/vm/opcode/push/array.rs          |  98 +++++++++-------
+ 3 files changed, 211 insertions(+), 101 deletions(-)
+
+diff --git a/src/builtins/array/array_iterator.rs b/src/builtins/array/array_iterator.rs
+index 40db081..4ec65cd 100644
+--- a/src/builtins/array/array_iterator.rs
++++ b/src/builtins/array/array_iterator.rs
+@@ -71,51 +71,60 @@ impl ArrayIterator {
+         }
+     }
+
+-    /// Kitesurf: whether `index` is an own indexed property of the array.
++    /// Kitesurf: one direct step for dense or typed arrays without intermediate calls.
+     #[inline(never)]
+-    fn array_has_index(&self, index: u64) -> bool {
+-        let Ok(index) = u32::try_from(index) else {
+-            return false;
+-        };
+-        let borrowed = self.array.borrow();
+-        match &*borrowed.properties().indexed_properties {
+-            IndexedProperties::DenseI32(elements) => index < elements.len() as u32,
+-            IndexedProperties::DenseF64(elements) => index < elements.len() as u32,
+-            IndexedProperties::DenseElement(elements) => index < elements.len() as u32,
+-            IndexedProperties::SparseElement(elements) => elements.contains_key(&index),
+-            IndexedProperties::SparseProperty(elements) => elements.contains_key(&index),
+-        }
+-    }
+-
+-    #[inline(never)]
+-    fn direct_key_value(&mut self) -> Option<JsValue> {
+-        if self.array.is_array() {
+-            if !self.array_has_index(self.next_index) {
+-                return None;
+-            }
+-        } else {
+-            let index = usize::try_from(self.next_index).ok()?;
+-            self.array.downcast_ref::<TypedArray>()?.fast_get_index(index)?;
+-        }
+-        let index = self.next_index;
+-        self.next_index += 1;
+-        Some(index.into())
+-    }
+-
+-    #[inline(never)]
+-    fn direct_element_value(&mut self) -> Option<JsValue> {
+-        let value = self.direct_element(self.next_index)?;
+-        self.next_index += 1;
+-        Some(value)
+-    }
+-
+     pub(crate) fn direct_value(&mut self) -> Option<JsValue> {
+         if self.done {
+             return None;
+         }
++        let index = self.next_index;
+         match self.kind {
+-            PropertyNameKind::Key => self.direct_key_value(),
+-            PropertyNameKind::Value => self.direct_element_value(),
++            PropertyNameKind::Key => {
++                if self.array.is_array() {
++                    let element = u32::try_from(index).ok()?;
++                    let borrowed = self.array.borrow();
++                    let present = match &*borrowed.properties().indexed_properties {
++                        IndexedProperties::DenseI32(elements) => {
++                            element < elements.len() as u32
++                        }
++                        IndexedProperties::DenseF64(elements) => {
++                            element < elements.len() as u32
++                        }
++                        IndexedProperties::DenseElement(elements) => {
++                            element < elements.len() as u32
++                        }
++                        IndexedProperties::SparseElement(elements) => {
++                            elements.contains_key(&element)
++                        }
++                        IndexedProperties::SparseProperty(elements) => {
++                            elements.contains_key(&element)
++                        }
++                    };
++                    if !present {
++                        return None;
++                    }
++                } else {
++                    let element = usize::try_from(index).ok()?;
++                    self.array
++                        .downcast_ref::<TypedArray>()?
++                        .fast_get_index(element)?;
++                }
++                self.next_index = index + 1;
++                Some(index.into())
++            }
++            PropertyNameKind::Value => {
++                let value = if self.array.is_array() {
++                    let element = u32::try_from(index).ok()?;
++                    self.array.borrow().properties().get_indexed_data(element)?
++                } else {
++                    let element = usize::try_from(index).ok()?;
++                    self.array
++                        .downcast_ref::<TypedArray>()?
++                        .fast_get_index(element)?
++                };
++                self.next_index = index + 1;
++                Some(value)
++            }
+             PropertyNameKind::KeyAndValue => None,
+         }
+     }
+@@ -287,6 +296,13 @@ impl ArrayIterator {
+         if let Some(value) = array_iterator.direct_value() {
+             return Ok(Some(value));
+         }
++        if matches!(array_iterator.kind, PropertyNameKind::KeyAndValue)
++            && let Some(element_value) = array_iterator.direct_element(index)
++        {
++            array_iterator.next_index = index + 1;
++            let result = Array::create_array_from_pair(index.into(), element_value, context);
++            return Ok(Some(result.into()));
++        }
+
+         let len = if let Some(f) = array_iterator.array.downcast_ref::<TypedArray>() {
+             let buf = f.viewed_array_buffer().as_buffer();
+@@ -320,7 +336,7 @@ impl ArrayIterator {
+                     Some(value) => value,
+                     None => array_iterator.array.get(index, context)?,
+                 };
+-                let result = Array::create_array_from_list([index.into(), element_value], context);
++                let result = Array::create_array_from_pair(index.into(), element_value, context);
+                 Ok(Some(result.into()))
+             }
+         }
+@@ -362,27 +378,58 @@ fn append_dense_source(source: &JsObject, start: usize, target: &JsObject) -> us
+     let Some(new_len) = len.checked_add(count_i32) else {
+         return 0;
+     };
+-    match &*source_properties.indexed_properties {
+-        IndexedProperties::DenseI32(elements) => {
+-            for &value in &elements[start..] {
+-                target_properties
+-                    .indexed_properties
+-                    .push_dense(&JsValue::from(value));
+-            }
++    match (
++        &*source_properties.indexed_properties,
++        &mut *target_properties.indexed_properties,
++    ) {
++        (IndexedProperties::DenseI32(src), IndexedProperties::DenseI32(dst)) => {
++            dst.extend_from_slice(&src[start..]);
+         }
+-        IndexedProperties::DenseF64(elements) => {
+-            for &value in &elements[start..] {
+-                target_properties
+-                    .indexed_properties
+-                    .push_dense(&JsValue::from(value));
+-            }
++        (IndexedProperties::DenseF64(src), IndexedProperties::DenseF64(dst)) => {
++            dst.extend_from_slice(&src[start..]);
++        }
++        (IndexedProperties::DenseElement(src), IndexedProperties::DenseElement(dst)) => {
++            dst.extend_from_slice(&src[start..]);
++        }
++        (IndexedProperties::DenseI32(src), IndexedProperties::DenseF64(dst)) => {
++            dst.extend(src[start..].iter().copied().map(f64::from));
+         }
+-        IndexedProperties::DenseElement(elements) => {
+-            for value in &elements[start..] {
+-                target_properties.indexed_properties.push_dense(value);
++        (IndexedProperties::DenseF64(src), IndexedProperties::DenseElement(dst)) => {
++            dst.extend(src[start..].iter().copied().map(JsValue::from));
++        }
++        (IndexedProperties::DenseI32(src), IndexedProperties::DenseElement(dst)) => {
++            dst.extend(src[start..].iter().copied().map(JsValue::from));
++        }
++        (src, dst) => {
++            match dst {
++                IndexedProperties::DenseI32(elements) => elements.reserve(count),
++                IndexedProperties::DenseF64(elements) => elements.reserve(count),
++                IndexedProperties::DenseElement(elements) => elements.reserve(count),
++                IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
++                    return 0;
++                }
++            }
++            match src {
++                IndexedProperties::DenseI32(elements) => {
++                    for &value in &elements[start..] {
++                        dst.push_dense(&JsValue::from(value));
++                    }
++                }
++                IndexedProperties::DenseF64(elements) => {
++                    for &value in &elements[start..] {
++                        dst.push_dense(&JsValue::from(value));
++                    }
++                }
++                IndexedProperties::DenseElement(elements) => {
++                    for value in &elements[start..] {
++                        dst.push_dense(value);
++                    }
++                }
++                IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
++                    return 0;
++                }
+             }
+         }
+-        IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => return 0,
+     }
+     target_properties.storage[0] = JsValue::new(new_len);
+     count
+diff --git a/src/object/property_map.rs b/src/object/property_map.rs
+index 824344e..271df2a 100644
+--- a/src/object/property_map.rs
++++ b/src/object/property_map.rs
+@@ -1541,11 +1541,58 @@ impl PropertyMap {
+         Ok(())
+     }
+
+-    #[cold]
+     #[inline(never)]
+     fn insert_new_indexed_data(&mut self, index: u32, value: &JsValue) -> bool {
+-        // The indexed map answers presence from the same dense slot, and its `insert` covers
+-        // the storage-type transitions, so an index key keeps that path.
++        // Dense storage holds only default data properties. Checking length avoids
++        // materializing a shared literal for an index that is already present.
++        let dense_len = match &*self.indexed_properties {
++            IndexedProperties::DenseI32(elements) => Some(elements.len() as u32),
++            IndexedProperties::DenseF64(elements) => Some(elements.len() as u32),
++            IndexedProperties::DenseElement(elements) => Some(elements.len() as u32),
++            IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => None,
++        };
++        if let Some(len) = dense_len {
++            if index < len {
++                return false;
++            }
++            if index == len && self.indexed_properties.push_dense(value) {
++                return true;
++            }
++            return self.insert_new_indexed_data_slow(index, value);
++        }
++        match &mut *self.indexed_properties {
++            IndexedProperties::SparseElement(elements) => {
++                if elements.contains_key(&index) {
++                    return false;
++                }
++                elements.insert(index, value.clone());
++                true
++            }
++            IndexedProperties::SparseProperty(elements) => {
++                if elements.contains_key(&index) {
++                    return false;
++                }
++                elements.insert(
++                    index,
++                    PropertyDescriptor::builder()
++                        .value(value.clone())
++                        .writable(true)
++                        .enumerable(true)
++                        .configurable(true)
++                        .build(),
++                );
++                true
++            }
++            IndexedProperties::DenseI32(_)
++            | IndexedProperties::DenseF64(_)
++            | IndexedProperties::DenseElement(_) => false,
++        }
++    }
++
++    /// Creates a hole or inserts into non-dense storage for a new indexed property.
++    #[cold]
++    #[inline(never)]
++    fn insert_new_indexed_data_slow(&mut self, index: u32, value: &JsValue) -> bool {
+         if self.indexed_properties.contains_key(index) {
+             return false;
+         }
+diff --git a/src/vm/opcode/push/array.rs b/src/vm/opcode/push/array.rs
+index 818e366..93b46b2 100644
+--- a/src/vm/opcode/push/array.rs
++++ b/src/vm/opcode/push/array.rs
+@@ -44,26 +44,42 @@ impl PushValueToArray {
+         (value, array): (RegisterOperand, RegisterOperand),
+         context: &mut Context,
+     ) -> JsResult<()> {
++        // Fast path: push directly to dense indexed storage without cloning the object.
++        let pushed = {
++            let value = context.vm.get_register(value.into());
++            let base = context.vm.get_register(array.into());
++            base.with_object(|object| {
++                let Ok(mut borrowed) = object.try_borrow_mut() else {
++                    return false;
++                };
++                let len = borrowed
++                    .properties()
++                    .storage
++                    .first()
++                    .and_then(|slot| slot.as_i32());
++                let Some(next_len) = len.and_then(|len| len.checked_add(1)) else {
++                    return false;
++                };
++                let properties = borrowed.properties_mut();
++                if !properties.indexed_properties.push_dense(value) {
++                    return false;
++                }
++                properties.storage[0] = JsValue::new(next_len);
++                true
++            })
++            .unwrap_or(false)
++        };
++        if pushed {
++            return Ok(());
++        }
++
++        // Slow path: fall through to the generic property machinery.
+         let value = context.vm.get_register(value.into()).clone();
+         let o = context
+             .vm
+             .get_register(array.into())
+             .as_object()
+             .js_expect("should be an object")?;
+-
+-        // Fast path: push directly to dense indexed storage.
+-        {
+-            let mut o_mut = o.borrow_mut();
+-            let len = o_mut.properties().storage[0].as_i32();
+-            if let Some(len) = len
+-                && o_mut.properties_mut().indexed_properties.push_dense(&value)
+-            {
+-                o_mut.properties_mut().storage[0] = JsValue::new(len + 1);
+-                return Ok(());
+-            }
+-        }
+-
+-        // Slow path: fall through to the generic property machinery.
+         let len = o
+             .length_of_array_like(context)
+             .js_expect("should have 'length' property")?;
+@@ -91,6 +107,20 @@ impl PushElisionToArray {
+     pub(crate) fn operation(array: RegisterOperand, context: &mut Context) -> JsResult<()> {
+         let array = context.vm.get_register(array.into()).clone();
+         let o = array.as_object().js_expect("should always be an object")?;
++        // Fast path: a fresh array literal keeps its length as an i32 slot.
++        if let Ok(mut borrowed) = o.try_borrow_mut() {
++            let len = borrowed
++                .properties()
++                .storage
++                .first()
++                .and_then(|slot| slot.as_i32());
++            if let Some(next_len) = len.and_then(|len| len.checked_add(1)) {
++                let properties = borrowed.properties_mut();
++                properties.indexed_properties.transform_to_sparse();
++                properties.storage[0] = JsValue::new(next_len);
++                return Ok(());
++            }
++        }
+         let len = o
+             .length_of_array_like(context)
+             .js_expect("arrays should always have a 'length' property")?;
+@@ -147,39 +177,25 @@ fn append_iter_array_value(
+     value: JsValue,
+     context: &mut Context,
+ ) -> JsResult<()> {
+-    if push_iter_dense_value(array, &value) {
+-        return Ok(());
++    if let Ok(mut borrowed) = array.try_borrow_mut() {
++        let len = borrowed
++            .properties()
++            .storage
++            .first()
++            .and_then(|slot| slot.as_i32());
++        if let Some(next_len) = len.and_then(|len| len.checked_add(1)) {
++            let properties = borrowed.properties_mut();
++            if properties.indexed_properties.push_dense(&value) {
++                properties.storage[0] = JsValue::new(next_len);
++                return Ok(());
++            }
++        }
+     }
+     let array_value: JsValue = array.clone().into();
+     Array::push(&array_value, &[value], context)?;
+     Ok(())
+ }
+
+-/// Kitesurf: push to a fresh dense array's storage, growing its length slot in place.
+-#[inline(never)]
+-fn push_iter_dense_value(array: &JsObject, value: &JsValue) -> bool {
+-    let Ok(mut borrowed) = array.try_borrow_mut() else {
+-        return false;
+-    };
+-    let Some(len) = borrowed
+-        .properties()
+-        .storage
+-        .first()
+-        .and_then(|value| value.as_i32())
+-    else {
+-        return false;
+-    };
+-    let Some(next_len) = len.checked_add(1) else {
+-        return false;
+-    };
+-    let properties = borrowed.properties_mut();
+-    if !properties.indexed_properties.push_dense(value) {
+-        return false;
+-    }
+-    properties.storage[0] = JsValue::new(next_len);
+-    true
+-}
+-
+ impl Operation for PushIteratorToArray {
+     const NAME: &'static str = "PushIteratorToArray";
+     const INSTRUCTION: &'static str = "INST - PushIteratorToArray";
