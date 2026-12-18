@@ -1115,6 +1115,8 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
     retained_bytes: usize,
     /// Lazily computed resource fingerprint for pattern cache keys.
     pattern_resource_fingerprint: Option<u64>,
+    /// Visible area in this visitor's coordinate space, for culling pattern fallbacks.
+    cull_rect: Option<kurbo::Rect>,
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -1374,6 +1376,12 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
         if !(width > 0.0 && height > 0.0) {
             return None;
         }
+        let tile_rect = kurbo::Rect::new(
+            tile[0] as f64,
+            tile[1] as f64,
+            tile[2] as f64,
+            tile[3] as f64,
+        );
         let tile_bits = [
             tile[0].to_bits(),
             tile[1].to_bits(),
@@ -1437,6 +1445,7 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
             pattern_cache: None,
             retained_bytes: 0,
             pattern_resource_fingerprint: None,
+            cull_rect: Some(tile_rect),
         };
         if scene_decode::decode_sub_ops(ops.as_ref(), &mut sub_vis).is_err() {
             self.pattern_cache = Some(PatternCacheEntry {
@@ -1451,13 +1460,7 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
         self.missing_fonts += sub_vis.missing_fonts;
         self.missing_images += sub_vis.missing_images;
         self.retained_bytes = self.retained_bytes.saturating_add(retained_bytes);
-        let rect = kurbo::Rect::new(
-            tile[0] as f64,
-            tile[1] as f64,
-            tile[2] as f64,
-            tile[3] as f64,
-        );
-        let pattern = anyrender::Pattern::new(sub_scene, rect);
+        let pattern = anyrender::Pattern::new(sub_scene, tile_rect);
         self.pattern_cache = Some(PatternCacheEntry {
             tile_bits,
             ops: Arc::clone(ops),
@@ -1618,6 +1621,7 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                         pattern_cache: None,
                         retained_bytes: 0,
                         pattern_resource_fingerprint: None,
+                        cull_rect: Some(tile_rect),
                     };
                     let res = scene_decode::decode_sub_ops(ops.as_ref(), &mut child);
                     (
@@ -2082,9 +2086,18 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                 ops_hash,
             } => {
                 if !pattern_raster_fits(*tile, t) {
+                    if self.ctx.pattern_fallback_tiles_remaining.get() == 0 {
+                        if glyph_text_pending {
+                            self.scene.glyph_text("", &[]);
+                        }
+                        return;
+                    }
                     if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
-                        anyrender::draw_glyphs_pattern_tiles(
-                            self.scene,
+                        let ctx = self.ctx;
+                        let cull_rect = self.cull_rect;
+                        let scene = &mut *self.scene;
+                        anyrender::draw_glyphs_pattern_tiles_with(
+                            scene,
                             &pat,
                             font,
                             font_size,
@@ -2096,7 +2109,15 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                             t,
                             None,
                             glyph_iter,
-                            None,
+                            cull_rect,
+                            |painter, tile_transform| {
+                                let remaining = ctx.pattern_fallback_tiles_remaining.get();
+                                if remaining == 0 {
+                                    return;
+                                }
+                                ctx.pattern_fallback_tiles_remaining.set(remaining - 1);
+                                pat.scene().replay(painter, tile_transform);
+                            },
                         );
                     } else if glyph_text_pending {
                         self.scene.glyph_text("", &[]);
@@ -2208,6 +2229,14 @@ pub(crate) fn replay_into_with_cache<S: PaintScene>(
     let resources =
         scene_decode::parse_resources_borrowed(scene_bytes, &header).map_err(|e| e.to_string())?;
     let ctx = ReplayContext::new(store, &resources, inline_cache);
+    let cull_rect = (header.viewport_w > 0 && header.render_h > 0).then(|| {
+        kurbo::Rect::new(
+            0.0,
+            0.0,
+            f64::from(header.viewport_w),
+            f64::from(header.render_h),
+        )
+    });
     let (mut composition, default_clip_needs_layer) =
         if let Some(flags) = scene_decode::peek_scene_meta(scene_bytes, &header) {
             use crate::paint::scene_record::{
@@ -2262,6 +2291,7 @@ pub(crate) fn replay_into_with_cache<S: PaintScene>(
         pattern_cache: None,
         retained_bytes: 0,
         pattern_resource_fingerprint: None,
+        cull_rect,
     };
     scene_decode::decode(scene_bytes, &mut vis).map_err(|e| e.to_string())?;
     Ok(ReplayStats {
@@ -6677,6 +6707,119 @@ mod tests {
             fills > 0 && fills <= MAX_PATTERN_FALLBACK_TILES as u32,
             "nested pattern replay drew {fills} tiles, expected at most \
              {MAX_PATTERN_FALLBACK_TILES}"
+        );
+    }
+
+    #[test]
+    fn oversized_pattern_glyph_fallback_shares_tile_budget() {
+        let font = test_font();
+        let tile = Rect::new(0.0, 0.0, 3000.0, 3000.0);
+        let aa = AntiAliasing::Enabled;
+        let mut tile_scene = anyrender::recording::Scene::new();
+        tile_scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &tile,
+            aa,
+        );
+        let pattern = anyrender::Pattern::new(tile_scene, tile);
+        let glyphs = [
+            AnyGlyph {
+                id: 40,
+                x: 0.0,
+                y: 0.0,
+            },
+            AnyGlyph {
+                id: 40,
+                x: 30_000.0,
+                y: 30_000.0,
+            },
+        ];
+        let area = Rect::new(0.0, 0.0, 30_000.0, 30_000.0);
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(40_000, 40_000, 0, 0);
+        rec.draw_glyphs(
+            &font,
+            16.0,
+            GlyphPixelSnap::Hinted,
+            &[],
+            Vec2::ZERO,
+            Fill::NonZero,
+            &pattern,
+            1.0,
+            Affine::IDENTITY,
+            None,
+            glyphs.iter().copied(),
+            aa,
+        );
+        rec.fill(Fill::NonZero, Affine::IDENTITY, &pattern, None, &area, aa);
+        let fonts = rec.drain_font_bytes();
+        let scene = rec.finish_framed();
+        let mut store = ResourceStore::default();
+        store.insert_font(fonts[0].0, font);
+        let mut target = RecordingScene::for_replay();
+        replay_into(&scene, &store, &mut target).unwrap();
+        let fills = target.fill_count();
+        assert_eq!(
+            fills, MAX_PATTERN_FALLBACK_TILES as u32,
+            "glyph and fill fallbacks must share one {MAX_PATTERN_FALLBACK_TILES}-tile budget"
+        );
+    }
+
+    #[test]
+    fn oversized_pattern_glyph_fallback_culls_to_viewport() {
+        let font = test_font();
+        let tile = Rect::new(0.0, 0.0, 3000.0, 3000.0);
+        let mut tile_scene = anyrender::recording::Scene::new();
+        tile_scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &tile,
+            AntiAliasing::Enabled,
+        );
+        let pattern = anyrender::Pattern::new(tile_scene, tile);
+        let glyphs = [
+            AnyGlyph {
+                id: 40,
+                x: 0.0,
+                y: 0.0,
+            },
+            AnyGlyph {
+                id: 40,
+                x: 30_000.0,
+                y: 30_000.0,
+            },
+        ];
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(64, 64, 0, 0);
+        rec.draw_glyphs(
+            &font,
+            16.0,
+            GlyphPixelSnap::Hinted,
+            &[],
+            Vec2::ZERO,
+            Fill::NonZero,
+            &pattern,
+            1.0,
+            Affine::translate((100_000.0, 100_000.0)),
+            None,
+            glyphs.iter().copied(),
+            AntiAliasing::Enabled,
+        );
+        let fonts = rec.drain_font_bytes();
+        let scene = rec.finish_framed();
+        let mut store = ResourceStore::default();
+        store.insert_font(fonts[0].0, font);
+        let mut target = RecordingScene::for_replay();
+        replay_into(&scene, &store, &mut target).unwrap();
+        assert_eq!(
+            target.fill_count(),
+            0,
+            "glyph pattern tiles outside the viewport must be culled"
         );
     }
 }
