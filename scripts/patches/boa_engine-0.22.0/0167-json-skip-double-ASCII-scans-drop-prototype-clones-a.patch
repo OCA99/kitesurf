@@ -1,0 +1,395 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 18:16:33 +0000
+Subject: [PATCH] json: skip double ASCII scans, drop prototype clones and
+ shortcut template arrays
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/json/mod.rs   | 180 ++++++++++++++++++++-----------------
+ src/builtins/json/tests.rs |  27 ++++++
+ 2 files changed, 127 insertions(+), 80 deletions(-)
+
+diff --git a/src/builtins/json/mod.rs b/src/builtins/json/mod.rs
+index a2e1ad8..129f39f 100644
+--- a/src/builtins/json/mod.rs
++++ b/src/builtins/json/mod.rs
+@@ -13,7 +13,7 @@
+ //! [json]: https://www.json.org/json-en.html
+ //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON
+
+-use std::cell::RefCell;
++use std::cell::{Cell, RefCell};
+ use std::fmt;
+ use std::hash::Hasher;
+ use std::rc::Rc;
+@@ -194,8 +194,7 @@ struct JsonStringCache {
+ }
+
+ thread_local! {
+-    static JSON_PARSE_STRING_CACHE: RefCell<Option<JsonStringCache>> =
+-        const { RefCell::new(None) };
++    static JSON_PARSE_STRING_CACHE: Cell<Option<JsonStringCache>> = const { Cell::new(None) };
+ }
+
+ impl JsonStringCache {
+@@ -209,22 +208,19 @@ impl JsonStringCache {
+     #[inline(never)]
+     fn take_from_tls() -> Self {
+         JSON_PARSE_STRING_CACHE
+-            .try_with(|cell| {
+-                cell.try_borrow_mut()
+-                    .ok()
+-                    .and_then(|mut slot| slot.take())
+-            })
++            .try_with(Cell::take)
+             .ok()
+             .flatten()
+             .unwrap_or_else(Self::new)
+     }
+
+     fn return_to_tls(self) {
+-        let _ = JSON_PARSE_STRING_CACHE.try_with(|cell| {
+-            if let Ok(mut slot) = cell.try_borrow_mut()
+-                && slot.is_none()
+-            {
+-                *slot = Some(self);
++        let _ = JSON_PARSE_STRING_CACHE.try_with(move |cell| {
++            let existing = cell.take();
++            if existing.is_none() {
++                cell.set(Some(self));
++            } else {
++                cell.set(existing);
+             }
+         });
+     }
+@@ -920,7 +916,7 @@ struct JsonAsciiParser<'a, 'ctx> {
+     pos: usize,
+     cache: JsonStringCache,
+     predictions: Rc<RefCell<JsonShapeCache>>,
+-    ordinary_proto: Option<JsObject>,
++    ordinary_proto_addr: Option<usize>,
+     context: &'ctx mut Context,
+ }
+
+@@ -1109,7 +1105,12 @@ impl JsonAsciiParser<'_, '_> {
+                 return None;
+             }
+             for predicted in shapes {
+-                if predicted.shape.prototype_ref() != self.ordinary_proto.as_ref() {
++                if predicted
++                    .shape
++                    .prototype_ref()
++                    .map(json_object_addr)
++                    != self.ordinary_proto_addr
++                {
+                     continue;
+                 }
+                 let Some(key0) = predicted.keys.get(0) else {
+@@ -1508,19 +1509,19 @@ fn try_parse_json_ascii(bytes: &[u8], context: &mut Context) -> Option<JsValue>
+             handle
+         }
+     };
+-    let ordinary_proto = context
++    let ordinary_proto_addr = context
+         .intrinsics()
+         .templates()
+         .ordinary_object()
+         .shape()
+         .prototype_ref()
+-        .cloned();
++        .map(json_object_addr);
+     let mut parser = JsonAsciiParser {
+         bytes,
+         pos: 0,
+         cache: JsonStringCache::take_from_tls(),
+         predictions,
+-        ordinary_proto,
++        ordinary_proto_addr,
+         context,
+     };
+     let value = parser.parse_document();
+@@ -2046,7 +2047,10 @@ impl Json {
+     #[inline(never)]
+     fn parse_json(args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+         // 1. Let jsonString be ? ToString(text).
+-        let json_string = Self::parse_json_string_arg(args, context)?;
++        let json_string = match args.first().and_then(|value| value.as_string()) {
++            Some(string) => string,
++            None => Self::parse_json_string_arg(args, context)?,
++        };
+
+         // Check if a reviver is provided, to determine if we need source text tracking
+         let has_reviver = args.get_or_undefined(1).is_callable();
+@@ -2054,22 +2058,24 @@ impl Json {
+         // 2. Parse ! StringToCodePoints(jsonString) as a JSON text as specified in ECMA-404.
+         //    Throw a SyntaxError exception if it is not a valid JSON text as defined in that specification.
+         //
+-        // Without a reviver the value is built directly from `serde_json`'s event stream, which
+-        // validates and constructs in one pass. A reviver needs the source text of each primitive
+-        // for its `context.source`, so that path keeps the parser and bytecode round trip below.
+-        if let JsStrVariant::Latin1(bytes) = json_string.as_str().variant()
+-            && bytes.is_ascii()
+-        {
+-            // ASCII Latin-1 is valid UTF-8, so the JSON text can be borrowed without copying.
+-            let json_text =
+-                std::str::from_utf8(bytes).expect("ASCII Latin-1 bytes are valid UTF-8");
+-            if has_reviver {
+-                return Self::parse_with_reviver(args, json_text, context);
+-            }
+-            if let Some(value) = try_parse_json_ascii(bytes, context) {
++        // Without a reviver the ASCII parser validates and builds directly from Latin-1 bytes, so
++        // skip scanning the whole string for ASCII and UTF-8 first; it returns `None` on escapes,
++        // non-ASCII or unsupported shapes, and the `serde_json` path below handles those.
++        if let JsStrVariant::Latin1(bytes) = json_string.as_str().variant() {
++            if !has_reviver
++                && let Some(value) = try_parse_json_ascii(bytes, context)
++            {
+                 return Ok(value);
+             }
+-            return Self::parse_without_reviver(json_text, context);
++            if bytes.is_ascii() {
++                // ASCII Latin-1 is valid UTF-8, so the JSON text can be borrowed without copying.
++                let json_text =
++                    std::str::from_utf8(bytes).expect("ASCII Latin-1 bytes are valid UTF-8");
++                if has_reviver {
++                    return Self::parse_with_reviver(args, json_text, context);
++                }
++                return Self::parse_without_reviver(json_text, context);
++            }
+         }
+         Self::parse_json_owned_string(args, &json_string, has_reviver, context)
+     }
+@@ -3315,11 +3321,12 @@ impl Json {
+                 debug_assert!(removed);
+                 return Ok(());
+             }
+-            let object_proto = context.intrinsics().constructors().object().prototype();
+             let matches_object_proto = {
++                let object_proto = context.intrinsics().constructors().object().prototype_ref();
++                let object_proto_addr = json_object_addr(object_proto);
+                 let borrowed = value.borrow();
+                 borrowed.properties().shape.with_prototype(|proto| {
+-                    proto.is_some_and(|proto| JsObject::equals(proto, &object_proto))
++                    proto.is_some_and(|proto| json_object_addr(proto) == object_proto_addr)
+                 })
+             };
+             if matches_object_proto {
+@@ -3978,8 +3985,9 @@ fn write_fast_quoted_utf16_cold(out: &mut Vec<u8>, units: &[u16]) -> bool {
+
+ /// Prototype state validated once before a fast compact stringify trial.
+ struct FastJsonProtos {
+-    object_proto: JsObject,
+-    array_proto: JsObject,
++    object_proto_addr: usize,
++    array_proto_addr: usize,
++    array_template_shape_addr: Option<usize>,
+     array_proto_ok: bool,
+ }
+
+@@ -3988,16 +3996,23 @@ impl FastJsonProtos {
+     fn new(context: &Context) -> Option<Self> {
+         let to_json = PropertyKey::String(js_string!("toJSON"));
+         let intrinsics = context.intrinsics();
+-        let object_proto = intrinsics.constructors().object().prototype();
+-        if !plain_prototype_has_no_json_to_json(&object_proto, None, &to_json) {
++        let object_proto = intrinsics.constructors().object().prototype_ref();
++        if !plain_prototype_has_no_json_to_json(object_proto, None, &to_json) {
+             return None;
+         }
+-        let array_proto = intrinsics.constructors().array().prototype();
++        let array_proto = intrinsics.constructors().array().prototype_ref();
+         let array_proto_ok =
+-            plain_prototype_has_no_json_to_json(&array_proto, Some(&object_proto), &to_json);
++            plain_prototype_has_no_json_to_json(array_proto, Some(object_proto), &to_json);
++        let array_proto_addr = json_object_addr(array_proto);
++        let array_template = intrinsics.templates().array().shape();
++        let array_template_shape_addr = array_template
++            .prototype_ref()
++            .is_some_and(|prototype| json_object_addr(prototype) == array_proto_addr)
++            .then(|| array_template.to_addr_usize());
+         Some(Self {
+-            object_proto,
+-            array_proto,
++            object_proto_addr: json_object_addr(object_proto),
++            array_proto_addr,
++            array_template_shape_addr,
+             array_proto_ok,
+         })
+     }
+@@ -4111,7 +4126,7 @@ fn write_fast_json_object(
+     };
+     let prototype_ok = shared
+         .prototype_ref()
+-        .is_none_or(|prototype| JsObject::equals(prototype, &protos.object_proto));
++        .is_none_or(|prototype| json_object_addr(prototype) == protos.object_proto_addr);
+     if !prototype_ok {
+         return false;
+     }
+@@ -4190,14 +4205,20 @@ fn write_fast_json_array(
+     let borrowed = object.borrow();
+     let properties = borrowed.properties();
+     let shape = &properties.shape;
+-    if !shape.with_prototype(|prototype| {
+-        prototype.is_some_and(|prototype| JsObject::equals(prototype, &protos.array_proto))
+-    }) {
+-        return false;
+-    }
+-    let to_json = PropertyKey::String(js_string!("toJSON"));
+-    if shape.lookup(&to_json).is_some() {
+-        return false;
++    let template_shape = protos
++        .array_template_shape_addr
++        .is_some_and(|addr| shape.to_addr_usize() == addr);
++    if !template_shape {
++        if !shape.with_prototype(|prototype| {
++            prototype
++                .is_some_and(|prototype| json_object_addr(prototype) == protos.array_proto_addr)
++        }) {
++            return false;
++        }
++        let to_json = PropertyKey::String(js_string!("toJSON"));
++        if shape.lookup(&to_json).is_some() {
++            return false;
++        }
+     }
+     let Some(length_value) = properties.storage.first() else {
+         return false;
+@@ -4374,21 +4395,21 @@ fn object_has_no_json_to_json(obj: &JsObject, context: &Context) -> bool {
+         return false;
+     }
+     let to_json = PropertyKey::String(js_string!("toJSON"));
++    let intrinsics = context.intrinsics();
++    let object_proto = intrinsics.constructors().object().prototype_ref();
+     if obj.is_ordinary() {
+-        let object_proto = context.intrinsics().constructors().object().prototype();
+-        if !object_has_no_own_json_to_json(obj, &object_proto, &to_json) {
++        if !object_has_no_own_json_to_json(obj, object_proto, &to_json) {
+             return false;
+         }
+-        return plain_prototype_has_no_json_to_json(&object_proto, None, &to_json);
++        return plain_prototype_has_no_json_to_json(object_proto, None, &to_json);
+     }
+     if obj.is_array() {
+-        let object_proto = context.intrinsics().constructors().object().prototype();
+-        let array_proto = context.intrinsics().constructors().array().prototype();
+-        if !object_has_no_own_json_to_json(obj, &array_proto, &to_json) {
++        let array_proto = intrinsics.constructors().array().prototype_ref();
++        if !object_has_no_own_json_to_json(obj, array_proto, &to_json) {
+             return false;
+         }
+-        return plain_prototype_has_no_json_to_json(&array_proto, Some(&object_proto), &to_json)
+-            && plain_prototype_has_no_json_to_json(&object_proto, None, &to_json);
++        return plain_prototype_has_no_json_to_json(array_proto, Some(object_proto), &to_json)
++            && plain_prototype_has_no_json_to_json(object_proto, None, &to_json);
+     }
+     false
+ }
+@@ -4405,8 +4426,9 @@ fn object_has_no_own_json_to_json(
+     if properties.shape.lookup(to_json).is_some() {
+         return false;
+     }
++    let expected_proto_addr = json_object_addr(expected_proto);
+     properties.shape.with_prototype(|prototype| {
+-        prototype.is_some_and(|prototype| JsObject::equals(prototype, expected_proto))
++        prototype.is_some_and(|prototype| json_object_addr(prototype) == expected_proto_addr)
+     })
+ }
+
+@@ -4426,9 +4448,12 @@ fn plain_prototype_has_no_json_to_json(
+     }
+     match expected_parent {
+         None => properties.shape.with_prototype(|parent| parent.is_none()),
+-        Some(expected) => properties.shape.with_prototype(|parent| {
+-            parent.is_some_and(|parent| JsObject::equals(parent, expected))
+-        }),
++        Some(expected) => {
++            let expected_addr = json_object_addr(expected);
++            properties.shape.with_prototype(|parent| {
++                parent.is_some_and(|parent| json_object_addr(parent) == expected_addr)
++            })
++        }
+     }
+ }
+
+@@ -4440,21 +4465,16 @@ const JSON_BUF_INITIAL_CAPACITY: usize = 128;
+ const JSON_BUF_POOL_MAX_CAPACITY: usize = 64 * 1024;
+
+ thread_local! {
+-    static JSON_BUF_POOL: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
++    static JSON_BUF_POOL: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+ }
+
+ /// Takes the thread's reusable output buffer, allocating one on first use.
+ fn take_json_output_buffer() -> Vec<u8> {
+-    JSON_BUF_POOL
+-        .try_with(|pool| {
+-            let mut pooled = pool.borrow_mut();
+-            if pooled.capacity() == 0 {
+-                Vec::with_capacity(JSON_BUF_INITIAL_CAPACITY)
+-            } else {
+-                std::mem::take(&mut *pooled)
+-            }
+-        })
+-        .unwrap_or_else(|_| Vec::with_capacity(JSON_BUF_INITIAL_CAPACITY))
++    let mut buffer = JSON_BUF_POOL.try_with(Cell::take).unwrap_or_default();
++    if buffer.capacity() == 0 {
++        buffer.reserve(JSON_BUF_INITIAL_CAPACITY);
++    }
++    buffer
+ }
+
+ /// Returns a Latin-1 output buffer to the thread pool when it is small enough to retain.
+@@ -4463,12 +4483,12 @@ fn recycle_json_output_buffer(mut buffer: Vec<u8>) {
+         return;
+     }
+     buffer.clear();
+-    let _ = JSON_BUF_POOL.try_with(|pool| {
+-        if let Ok(mut pooled) = pool.try_borrow_mut()
+-            && buffer.capacity() > pooled.capacity()
+-        {
+-            *pooled = buffer;
++    let _ = JSON_BUF_POOL.try_with(move |pool| {
++        let mut pooled = pool.take();
++        if buffer.capacity() > pooled.capacity() {
++            pooled = buffer;
+         }
++        pool.set(pooled);
+     });
+ }
+
+diff --git a/src/builtins/json/tests.rs b/src/builtins/json/tests.rs
+index 29c15ae..e220aa5 100644
+--- a/src/builtins/json/tests.rs
++++ b/src/builtins/json/tests.rs
+@@ -1078,3 +1078,30 @@ fn json_parse_fast_path_dense_and_properties() {
+         ),
+     ]);
+ }
++
++#[test]
++fn json_fast_paths_preserve_number_unicode_and_hook_parity() {
++    run_test_actions([
++        TestAction::assert("Object.is(JSON.parse('-0'), -0)"),
++        TestAction::assert("Object.is(JSON.parse('[-0]')[0], -0)"),
++        TestAction::assert_eq(
++            "JSON.stringify([1, -0, NaN, Infinity, 2.5])",
++            js_string!("[1,0,null,null,2.5]"),
++        ),
++        TestAction::assert(r#"JSON.parse('"\u{e9}"') === "\u{e9}""#),
++        TestAction::assert(r#"JSON.parse('"\u{1f600}"') === "\u{1f600}""#),
++        TestAction::assert_eq(
++            r#"JSON.stringify(JSON.parse('{"__proto__":1,"a":2}'))"#,
++            js_string!(r#"{"__proto__":1,"a":2}"#),
++        ),
++        TestAction::assert(
++            r#"(() => { const a = [1, 2]; Object.defineProperty(a, 'toJSON', { value() { return 'x'; }, enumerable: false }); return JSON.stringify(a) === '"x"'; })()"#,
++        ),
++        TestAction::assert(
++            r#"(() => { const a = [1, 2]; Object.setPrototypeOf(a, { toJSON() { return 'y'; } }); return JSON.stringify(a) === '"y"'; })()"#,
++        ),
++        TestAction::assert(
++            r#"(() => { const original = Array.prototype.toJSON; Array.prototype.toJSON = () => 'z'; try { return JSON.stringify(['a']) === '"z"'; } finally { if (original === undefined) delete Array.prototype.toJSON; else Array.prototype.toJSON = original; } })()"#,
++        ),
++    ]);
++}
