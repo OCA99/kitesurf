@@ -1,0 +1,691 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 15:22:13 +0000
+Subject: [PATCH] vm,function: fix Math.imul guard and fast-path simple_prop
+ and plain_instance
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/function/mod.rs |  39 +--
+ src/vm/simple_prop.rs        | 473 ++++++++++++++++++++++-------------
+ 2 files changed, 316 insertions(+), 196 deletions(-)
+
+diff --git a/src/builtins/function/mod.rs b/src/builtins/function/mod.rs
+index 1522dbd..df6686f 100644
+--- a/src/builtins/function/mod.rs
++++ b/src/builtins/function/mod.rs
+@@ -3850,7 +3850,12 @@ pub(crate) fn plain_instance(
+         return None;
+     }
+     target.with_object(|constructor| {
+-        if !constructor.is::<OrdinaryFunction>() {
++        const FUNCTION_CALL: fn(
++            &JsObject,
++            usize,
++            &mut InternalMethodCallContext<'_>,
++        ) -> JsResult<CallValue> = function_call;
++        if !fn_addr_eq(constructor.vtable().__call__, FUNCTION_CALL) {
+             return None;
+         }
+         let object = constructor.try_borrow().ok()?;
+@@ -3907,11 +3912,6 @@ pub(crate) fn plain_instance(
+             object.properties().storage.get(slot.index as usize)?
+         };
+
+-        enum ValueCheck {
+-            Primitive,
+-            Bail,
+-            Result(bool),
+-        }
+         fn chain_contains(current: &JsObject, prototype: &JsObject, hops: u8) -> Option<bool> {
+             if hops == 0 {
+                 return None;
+@@ -3937,20 +3937,23 @@ pub(crate) fn plain_instance(
+             })
+         }
+
+-        let check = value
+-            .with_object(|current| {
+-                match prototype_value
+-                    .with_object(|prototype| chain_contains(current, prototype, 64))
+-                {
+-                    Some(Some(result)) => ValueCheck::Result(result),
+-                    _ => ValueCheck::Bail,
++        // Most checks resolve on the immediate prototype; inline that hop before the
++        // recursive walk and keep chain_contains's 64-link budget.
++        match value.with_object(|current| {
++            prototype_value.with_object(|prototype| {
++                if !ordinary_link(current) {
++                    return None;
+                 }
++                let borrowed = current.try_borrow().ok()?;
++                borrowed.shape().with_prototype(|next| match next {
++                    None => Some(false),
++                    Some(next) if JsObject::equals(next, prototype) => Some(true),
++                    Some(next) => chain_contains(next, prototype, 63),
++                })
+             })
+-            .unwrap_or(ValueCheck::Primitive);
+-        match check {
+-            ValueCheck::Primitive => Some(InstanceCheck::Result(false)),
+-            ValueCheck::Bail => None,
+-            ValueCheck::Result(result) => Some(InstanceCheck::Result(result)),
++        }) {
++            None => Some(InstanceCheck::Result(false)),
++            Some(inner) => inner.flatten().map(InstanceCheck::Result),
+         }
+     })?
+ }
+diff --git a/src/vm/simple_prop.rs b/src/vm/simple_prop.rs
+index d47a83e..de9ff06 100644
+--- a/src/vm/simple_prop.rs
++++ b/src/vm/simple_prop.rs
+@@ -91,6 +91,7 @@ struct ShapeCache {
+     addrs: [Cell<usize>; 2],
+     versions: [Cell<u32>; 2],
+     slots: [[Cell<u16>; MAX_NAMES]; 2],
++    resolved: [Cell<u8>; 2],
+     writable: [Cell<u8>; 2],
+     next: Cell<u8>,
+ }
+@@ -108,6 +109,9 @@ pub(super) struct SimplePropPlan {
+     returns_bool: bool,
+     uses_math: bool,
+     name_write_mask: u8,
++    property_read_mask: u8,
++    property_write_mask: u8,
++    cached_props: bool,
+     str_const: Option<Box<JsString>>,
+     shape_cache: ShapeCache,
+ }
+@@ -168,12 +172,16 @@ fn new_plan() -> Box<SimplePropPlan> {
+         returns_bool: false,
+         uses_math: false,
+         name_write_mask: 0,
++        property_read_mask: 0,
++        property_write_mask: 0,
++        cached_props: false,
+         str_const: None,
+         shape_cache: ShapeCache {
+             epoch: Cell::new(0),
+             addrs: [const { Cell::new(0) }; 2],
+             versions: [const { Cell::new(0) }; 2],
+             slots: [const { [const { Cell::new(u16::MAX) }; MAX_NAMES] }; 2],
++            resolved: [const { Cell::new(0) }; 2],
+             writable: [const { Cell::new(0) }; 2],
+             next: Cell::new(0),
+         },
+@@ -231,18 +239,14 @@ fn read_i16(bytes: &[u8], pc: &mut usize) -> Option<i16> {
+ }
+
+ #[inline(never)]
+-fn prop_slot(
+-    code: &CodeBlock,
+-    ic_index: u8,
+-    guard: &RefMut<'_, ErasedObject>,
+-) -> Option<Slot> {
++fn prop_slot(code: &CodeBlock, ic_index: u8, object: &ErasedObject) -> Option<Slot> {
+     let index = usize::from(ic_index);
+     let slot = match code
+         .initialized_ic(index)
+-        .and_then(|ic| ic.get_slot(guard.shape()))
++        .and_then(|ic| ic.get_slot(object.shape()))
+     {
+         Some(slot) => slot,
+-        None => prop_slot_direct(code, index, guard)?,
++        None => prop_slot_direct(code, index, object)?,
+     };
+     if slot
+         .attributes
+@@ -254,18 +258,14 @@ fn prop_slot(
+ }
+
+ #[inline]
+-fn prop_slot_direct(
+-    code: &CodeBlock,
+-    ic_index: usize,
+-    guard: &RefMut<'_, ErasedObject>,
+-) -> Option<Slot> {
++fn prop_slot_direct(code: &CodeBlock, ic_index: usize, object: &ErasedObject) -> Option<Slot> {
+     let name = code.resident_body()?.ic_names.get(ic_index)?.clone();
+-    guard.shape().lookup(&PropertyKey::String(name))
++    object.shape().lookup(&PropertyKey::String(name))
+ }
+
+ #[inline]
+-fn shape_cache_way(plan: &SimplePropPlan, guard: &RefMut<'_, ErasedObject>) -> usize {
+-    let shape = guard.shape();
++fn shape_cache_way(plan: &SimplePropPlan, object: &ErasedObject) -> usize {
++    let shape = object.shape();
+     let cache = &plan.shape_cache;
+     let epoch = boa_gc::sweep_epoch();
+     if cache.epoch.get() != epoch {
+@@ -288,6 +288,7 @@ fn shape_cache_way(plan: &SimplePropPlan, guard: &RefMut<'_, ErasedObject>) -> u
+         for slot in &cache.slots[way] {
+             slot.set(u16::MAX);
+         }
++        cache.resolved[way].set(0);
+         cache.writable[way].set(0);
+         way
+     }
+@@ -299,13 +300,13 @@ fn cached_prop_slot(
+     cache: &ShapeCache,
+     ic: u8,
+     cache_index: u8,
+-    guard: &RefMut<'_, ErasedObject>,
++    object: &ErasedObject,
+     way: usize,
+     write: bool,
+ ) -> Option<u32> {
+     let index = usize::from(cache_index);
+     if index >= MAX_NAMES {
+-        let slot = prop_slot(code, ic, guard)?;
++        let slot = prop_slot(code, ic, object)?;
+         return (!write || slot.attributes.contains(SlotAttributes::WRITABLE))
+             .then_some(slot.index);
+     }
+@@ -315,12 +316,13 @@ fn cached_prop_slot(
+         return (!write || cache.writable[way].get() & (1 << index) != 0)
+             .then_some(u32::from(cached));
+     }
+-    let slot = prop_slot(code, ic, guard)?;
++    let slot = prop_slot(code, ic, object)?;
+     let writable = slot.attributes.contains(SlotAttributes::WRITABLE);
+     if let Ok(cached) = u16::try_from(slot.index)
+         && cached != u16::MAX
+     {
+         cache.slots[way][index].set(cached);
++        cache.resolved[way].set(cache.resolved[way].get() | (1 << index));
+         if writable {
+             cache.writable[way].set(cache.writable[way].get() | (1 << index));
+         }
+@@ -1032,6 +1034,9 @@ pub(super) fn build_simple_prop_plan(code: &CodeBlock) -> Option<Box<SimplePropP
+     plan.step_count = kept as u8;
+     let mut property_ics = [0u8; MAX_NAMES];
+     let mut property_count = 0usize;
++    let mut property_read_mask = 0u8;
++    let mut property_write_mask = 0u8;
++    let mut cached_props = true;
+     for step in &mut plan.steps[..kept] {
+         if !matches!(step.op, OP_GET | OP_GET_SLOT | OP_SET) {
+             continue;
+@@ -1054,7 +1059,17 @@ pub(super) fn build_simple_prop_plan(code: &CodeBlock) -> Option<Box<SimplePropP
+         } else {
+             step.b = index;
+         }
++        if index == u8::MAX {
++            cached_props = false;
++        } else if step.op == OP_SET {
++            property_write_mask |= 1 << index;
++        } else {
++            property_read_mask |= 1 << index;
++        }
+     }
++    plan.property_read_mask = property_read_mask;
++    plan.property_write_mask = property_write_mask;
++    plan.cached_props = cached_props;
+     Some(plan)
+ }
+
+@@ -1109,175 +1124,247 @@ impl Exec {
+     }
+ }
+
++macro_rules! plan_steps {
++    ($cached:expr, $code:ident, $plan:ident, $object:ident, $cache_slots:ident, $way:ident,
++     $args:ident, $names:ident, $exec:ident) => {{
++        for step in &$plan.steps[..usize::from($plan.step_count)] {
++            let dst = usize::from(step.dst) & REG_MASK;
++            match step.op {
++                OP_LOAD_ARG => {
++                    $exec.regs[dst] = $args.get(usize::from(step.a))?.as_integer32()?;
++                }
++                OP_CONST => {
++                    $exec.regs[dst] = $plan.constants[usize::from(step.a) & CONST_MASK];
++                }
++                OP_ADD | OP_SUB | OP_MUL | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_USHR => {
++                    let lhs = $exec.regs[usize::from(step.a) & REG_MASK];
++                    let rhs = $exec.regs[usize::from(step.b) & REG_MASK];
++                    $exec.regs[dst] = match step.op {
++                        OP_ADD => lhs.checked_add(rhs)?,
++                        OP_SUB => lhs.checked_sub(rhs)?,
++                        OP_MUL => {
++                            let value = lhs.checked_mul(rhs)?;
++                            if value == 0 && (lhs < 0 || rhs < 0) {
++                                return None;
++                            }
++                            value
++                        }
++                        OP_BIT_AND => lhs & rhs,
++                        OP_BIT_OR => lhs | rhs,
++                        OP_USHR => {
++                            let shifted = (lhs as u32) >> ((rhs as u32) & 31);
++                            if shifted > i32::MAX as u32 {
++                                return None;
++                            }
++                            shifted as i32
++                        }
++                        _ => lhs ^ rhs,
++                    };
++                }
++                OP_IMUL => {
++                    let lhs = $exec.regs[usize::from(step.a) & REG_MASK];
++                    let rhs = $exec.regs[usize::from(step.b) & REG_MASK];
++                    $exec.regs[dst] = lhs.wrapping_mul(rhs);
++                }
++                OP_INC => {
++                    $exec.regs[dst] =
++                        $exec.regs[usize::from(step.a) & REG_MASK].checked_add(1)?;
++                }
++                OP_MOVE => {
++                    $exec.regs[dst] = $exec.regs[usize::from(step.a) & REG_MASK];
++                }
++                OP_GET_LEN => {
++                    let value = $args.get(usize::from(step.a))?;
++                    $exec.regs[dst] = value.with_string(|s| i32::try_from(s.len()).ok())??;
++                }
++                OP_GET_NAME => {
++                    $exec.regs[dst] = *$names.get(usize::from(step.a) & NAME_MASK)?;
++                }
++                OP_SET_NAME => {
++                    let value = $exec.regs[usize::from(step.b) & REG_MASK];
++                    *$names.get_mut(usize::from(step.a) & NAME_MASK)? = value;
++                }
++                OP_NUM_EQ | OP_NUM_NEQ => {
++                    let lhs = $exec.regs[usize::from(step.a) & REG_MASK];
++                    let rhs = $exec.regs[usize::from(step.b) & REG_MASK];
++                    let equal = if step.op == OP_NUM_EQ {
++                        lhs == rhs
++                    } else {
++                        lhs != rhs
++                    };
++                    $exec.regs[dst] = i32::from(equal);
++                }
++                OP_GET => {
++                    let object = $object.as_deref_mut()?;
++                    let slot = if $cached {
++                        u32::from($cache_slots[usize::from(step.b) & NAME_MASK].get())
++                    } else {
++                        cached_prop_slot(
++                            $code,
++                            &$plan.shape_cache,
++                            step.a,
++                            step.b,
++                            object,
++                            $way?,
++                            false,
++                        )?
++                    };
++                    let value = match $exec.written(slot) {
++                        Some(value) => value,
++                        None => object
++                            .properties()
++                            .storage
++                            .get(slot as usize)?
++                            .as_integer32()?,
++                    };
++                    $exec.regs[dst] = value;
++                }
++                OP_GET_SLOT => {
++                    let object = $object.as_deref_mut()?;
++                    let slot = if $cached {
++                        u32::from($cache_slots[usize::from(step.b) & NAME_MASK].get())
++                    } else {
++                        cached_prop_slot(
++                            $code,
++                            &$plan.shape_cache,
++                            step.a,
++                            step.b,
++                            object,
++                            $way?,
++                            false,
++                        )?
++                    };
++                    $exec.regs[dst] = i32::try_from(slot).ok()?;
++                }
++                OP_STR_EQ | OP_STR_NEQ => {
++                    let slot_index =
++                        u32::try_from($exec.regs[usize::from(step.a) & REG_MASK]).ok()?;
++                    let const_str = $plan.str_const.as_deref()?;
++                    let mut eq = false;
++                    if !$exec.is_written(slot_index) {
++                        let object = $object.as_deref_mut()?;
++                        let value = object.properties().storage.get(slot_index as usize)?;
++                        eq = value.with_string(|s| s == const_str).unwrap_or(false);
++                    }
++                    let equal = if step.op == OP_STR_EQ { eq } else { !eq };
++                    $exec.regs[dst] = i32::from(equal);
++                }
++                OP_SET => {
++                    let object = $object.as_deref_mut()?;
++                    let slot = if $cached {
++                        u32::from($cache_slots[usize::from(step.dst) & NAME_MASK].get())
++                    } else {
++                        cached_prop_slot(
++                            $code,
++                            &$plan.shape_cache,
++                            step.a,
++                            step.dst,
++                            object,
++                            $way?,
++                            true,
++                        )?
++                    };
++                    if object
++                        .properties()
++                        .storage
++                        .get(slot as usize)?
++                        .as_integer32()
++                        .is_none()
++                    {
++                        return None;
++                    }
++                    let value = $exec.regs[usize::from(step.b) & REG_MASK];
++                    $exec.record(slot, value);
++                }
++                _ => return None,
++            }
++        }
++        let result = $exec.regs[usize::from($plan.return_reg) & REG_MASK];
++        if $exec.len != 0 {
++            let object = $object.as_deref_mut()?;
++            let storage = &mut object.properties_mut().storage;
++            if let Some(slot) = storage.get_mut($exec.slots[0] as usize) {
++                *slot = JsValue::from($exec.vals[0]);
++            }
++            if $exec.len > 1
++                && let Some(slot) = storage.get_mut($exec.slots[1] as usize)
++            {
++                *slot = JsValue::from($exec.vals[1]);
++            }
++        }
++        Some(result)
++    }};
++}
++
++// Shapes stay fixed across a plan while the receiver borrow excludes user code; the
++// version check catches in-place unique mutations and the epoch check prevents address reuse.
+ #[inline(never)]
+ fn run_plan(
+     code: &CodeBlock,
+     plan: &SimplePropPlan,
+-    mut guard: Option<&mut RefMut<'_, ErasedObject>>,
++    guard: Option<&mut RefMut<'_, ErasedObject>>,
+     args: &[JsValue],
+     names: &mut [i32],
+     exec: &mut Exec,
+ ) -> Option<i32> {
+-    // Shapes stay fixed across a plan while the receiver borrow excludes user code; the
+-    // version check catches in-place unique mutations and the epoch check prevents address reuse.
+     let cache_way = guard
+         .as_deref()
+         .map(|guard| shape_cache_way(plan, guard));
+-    for step in &plan.steps[..usize::from(plan.step_count)] {
+-        let dst = usize::from(step.dst) & REG_MASK;
+-        match step.op {
+-            OP_LOAD_ARG => {
+-                exec.regs[dst] = args.get(usize::from(step.a))?.as_integer32()?;
+-            }
+-            OP_CONST => {
+-                exec.regs[dst] = plan.constants[usize::from(step.a) & CONST_MASK];
+-            }
+-            OP_ADD | OP_SUB | OP_MUL | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_USHR => {
+-                let lhs = exec.regs[usize::from(step.a) & REG_MASK];
+-                let rhs = exec.regs[usize::from(step.b) & REG_MASK];
+-                exec.regs[dst] = match step.op {
+-                    OP_ADD => lhs.checked_add(rhs)?,
+-                    OP_SUB => lhs.checked_sub(rhs)?,
+-                    OP_MUL => {
+-                        let value = lhs.checked_mul(rhs)?;
+-                        if value == 0 && (lhs < 0 || rhs < 0) {
+-                            return None;
+-                        }
+-                        value
+-                    }
+-                    OP_BIT_AND => lhs & rhs,
+-                    OP_BIT_OR => lhs | rhs,
+-                    OP_USHR => {
+-                        let shifted = (lhs as u32) >> ((rhs as u32) & 31);
+-                        if shifted > i32::MAX as u32 {
+-                            return None;
+-                        }
+-                        shifted as i32
+-                    }
+-                    _ => lhs ^ rhs,
+-                };
+-            }
+-            OP_IMUL => {
+-                let lhs = exec.regs[usize::from(step.a) & REG_MASK];
+-                let rhs = exec.regs[usize::from(step.b) & REG_MASK];
+-                exec.regs[dst] = lhs.wrapping_mul(rhs);
+-            }
+-            OP_INC => {
+-                exec.regs[dst] = exec.regs[usize::from(step.a) & REG_MASK].checked_add(1)?;
+-            }
+-            OP_MOVE => {
+-                exec.regs[dst] = exec.regs[usize::from(step.a) & REG_MASK];
+-            }
+-            OP_GET_LEN => {
+-                let value = args.get(usize::from(step.a))?;
+-                exec.regs[dst] = value.with_string(|s| i32::try_from(s.len()).ok())??;
+-            }
+-            OP_GET_NAME => {
+-                exec.regs[dst] = *names.get(usize::from(step.a) & NAME_MASK)?;
+-            }
+-            OP_SET_NAME => {
+-                let value = exec.regs[usize::from(step.b) & REG_MASK];
+-                *names.get_mut(usize::from(step.a) & NAME_MASK)? = value;
+-            }
+-            OP_NUM_EQ | OP_NUM_NEQ => {
+-                let lhs = exec.regs[usize::from(step.a) & REG_MASK];
+-                let rhs = exec.regs[usize::from(step.b) & REG_MASK];
+-                let equal = if step.op == OP_NUM_EQ {
+-                    lhs == rhs
+-                } else {
+-                    lhs != rhs
+-                };
+-                exec.regs[dst] = i32::from(equal);
+-            }
+-            OP_GET => {
+-                let guard = guard.as_deref_mut()?;
+-                let way = cache_way?;
+-                let slot = cached_prop_slot(
+-                    code,
+-                    &plan.shape_cache,
+-                    step.a,
+-                    step.b,
+-                    guard,
+-                    way,
+-                    false,
+-                )?;
+-                let value = match exec.written(slot) {
+-                    Some(value) => value,
+-                    None => guard
+-                        .properties()
+-                        .storage
+-                        .get(slot as usize)?
+-                        .as_integer32()?,
+-                };
+-                exec.regs[dst] = value;
+-            }
+-            OP_GET_SLOT => {
+-                let guard = guard.as_deref_mut()?;
+-                let way = cache_way?;
+-                let slot = cached_prop_slot(
+-                    code,
+-                    &plan.shape_cache,
+-                    step.a,
+-                    step.b,
+-                    guard,
+-                    way,
+-                    false,
+-                )?;
+-                exec.regs[dst] = i32::try_from(slot).ok()?;
+-            }
+-            OP_STR_EQ | OP_STR_NEQ => {
+-                let slot_index = u32::try_from(exec.regs[usize::from(step.a) & REG_MASK]).ok()?;
+-                let const_str = plan.str_const.as_deref()?;
+-                let mut eq = false;
+-                if !exec.is_written(slot_index) {
+-                    let guard = guard.as_deref_mut()?;
+-                    let value = guard.properties().storage.get(slot_index as usize)?;
+-                    eq = value.with_string(|s| s == const_str).unwrap_or(false);
+-                }
+-                let equal = if step.op == OP_STR_EQ { eq } else { !eq };
+-                exec.regs[dst] = i32::from(equal);
+-            }
+-            OP_SET => {
+-                let guard = guard.as_deref_mut()?;
+-                let way = cache_way?;
+-                let slot = cached_prop_slot(
+-                    code,
+-                    &plan.shape_cache,
+-                    step.a,
+-                    step.dst,
+-                    guard,
+-                    way,
+-                    true,
+-                )?;
+-                if guard
+-                    .properties()
+-                    .storage
+-                    .get(slot as usize)?
+-                    .as_integer32()
+-                    .is_none()
+-                {
+-                    return None;
+-                }
+-                let value = exec.regs[usize::from(step.b) & REG_MASK];
+-                exec.record(slot, value);
+-            }
+-            _ => return None,
+-        }
+-    }
+-    let result = exec.regs[usize::from(plan.return_reg) & REG_MASK];
+-    if exec.len != 0 {
+-        let guard = guard.as_deref_mut()?;
+-        let storage = &mut guard.properties_mut().storage;
+-        if let Some(slot) = storage.get_mut(exec.slots[0] as usize) {
+-            *slot = JsValue::from(exec.vals[0]);
+-        }
+-        if exec.len > 1
+-            && let Some(slot) = storage.get_mut(exec.slots[1] as usize)
+-        {
+-            *slot = JsValue::from(exec.vals[1]);
+-        }
++    let ready = plan.cached_props
++        && guard.is_some()
++        && cache_way.is_some_and(|way| {
++            let way = way & 1;
++            let cache = &plan.shape_cache;
++            cache.resolved[way].get() & plan.property_read_mask == plan.property_read_mask
++                && cache.writable[way].get() & plan.property_write_mask
++                    == plan.property_write_mask
++        });
++    if !ready {
++        return run_plan_steps_slow(code, plan, guard, args, names, exec, cache_way);
+     }
+-    Some(result)
++    let guard = guard?;
++    let way = cache_way? & 1;
++    let cache_slots = &plan.shape_cache.slots[way];
++    let cache_way = Some(way);
++    let mut object = Some(&mut **guard);
++    plan_steps!(
++        true,
++        code,
++        plan,
++        object,
++        cache_slots,
++        cache_way,
++        args,
++        names,
++        exec
++    )
++}
++
++#[inline(never)]
++fn run_plan_steps_slow(
++    code: &CodeBlock,
++    plan: &SimplePropPlan,
++    mut guard: Option<&mut RefMut<'_, ErasedObject>>,
++    args: &[JsValue],
++    names: &mut [i32],
++    exec: &mut Exec,
++    cache_way: Option<usize>,
++) -> Option<i32> {
++    let way = cache_way.map(|way| way & 1);
++    let mut object: Option<&mut ErasedObject> =
++        guard.as_deref_mut().map(|guard| &mut **guard);
++    let cache_slots = &plan.shape_cache.slots[0];
++    plan_steps!(
++        false,
++        code,
++        plan,
++        object,
++        cache_slots,
++        way,
++        args,
++        names,
++        exec
++    )
+ }
+
+ #[inline(never)]
+@@ -1329,6 +1416,9 @@ fn execute_simple_prop(
+     plan: &SimplePropPlan,
+     argc: usize,
+ ) -> bool {
++    if plan.uses_math && !math_imul_pristine(&vm.realm) {
++        return false;
++    }
+     if plan.name_count != 0 {
+         return execute_named_simple_prop(vm, function, code, plan, argc);
+     }
+@@ -1389,9 +1479,6 @@ fn execute_named_simple_prop(
+         {
+             return false;
+         }
+-        if plan.uses_math && !math_imul_pristine(&vm.realm) {
+-            return false;
+-        }
+         let Some(value) = run_plan_on(code, plan, this, args, &mut names) else {
+             return false;
+         };
+@@ -4196,6 +4283,36 @@ mod tests {
+         )]);
+     }
+
++    #[test]
++    fn math_imul_override_falls_back() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              function f(p) {
++                p.x = Math.imul(p.x, 2);
++                return p.x;
++              }
++              function g(p) {
++                p.y = Math.imul(p.y, 3) | 0;
++                return p.y;
++              }
++              const p = { x: 1, y: 2 };
++              if (f(p) !== 2 || g(p) !== 6) return false;
++              if (f(p) !== 4 || g(p) !== 18) return false;
++              const saved = Math.imul;
++              Math.imul = function () { return 7; };
++              if (f(p) !== 7 || p.x !== 7) return false;
++              if (g(p) !== 7 || p.y !== 7) return false;
++              Math.imul = saved;
++              if (f(p) !== 14 || g(p) !== 21) return false;
++              return true;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++
+     #[test]
+     fn this_property_methods_hit_plan() {
+         test_reset();
