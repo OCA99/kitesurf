@@ -1,0 +1,1034 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 18:19:03 +0000
+Subject: [PATCH] object,opcode: direct JsString shape fast paths for dynamic
+ props, In, Delete and Object builtins
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/object/mod.rs      | 360 +++++++++++++++-----------------
+ src/vm/opcode/binary_ops/mod.rs |  74 ++++++-
+ src/vm/opcode/delete/mod.rs     | 126 +++++++++--
+ src/vm/opcode/get/property.rs   | 101 ++++++---
+ src/vm/opcode/set/property.rs   |  69 ++++--
+ 5 files changed, 469 insertions(+), 261 deletions(-)
+
+diff --git a/src/builtins/object/mod.rs b/src/builtins/object/mod.rs
+index 1bd2857..1d27e7e 100644
+--- a/src/builtins/object/mod.rs
++++ b/src/builtins/object/mod.rs
+@@ -25,6 +25,7 @@ use crate::{
+         array::ArrayIterator,
+         iterable::{IteratorHint, IteratorRecord, has_intrinsic_next_method},
+         map,
++        proxy::fast_ordinary_property_descriptor,
+     },
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+     error::PanicError,
+@@ -38,7 +39,7 @@ use crate::{
+             proto_chain_has_no_indexed_props, writable_own_length,
+         },
+         shape::{
+-            SharedShape,
++            Shape, SharedShape,
+             shared_shape::template::ObjectTemplate,
+             slot::{Slot, SlotAttributes},
+         },
+@@ -384,6 +385,32 @@ fn string_key_value(key: &PropertyKey) -> JsValue {
+     }
+ }
+
++/// Kitesurf: whether a string starts with a digit and could name an array index.
++#[inline]
++fn string_key_is_index_candidate(string: &JsString) -> bool {
++    let text = string.as_str();
++    matches!(
++        text.get(0),
++        Some(first) if (u16::from(b'0')..=u16::from(b'9')).contains(&first)
++    )
++}
++
++/// Kitesurf: string-key lookup in a shape without building a `PropertyKey`.
++#[inline]
++fn lookup_shape_string(shape: &Shape, key: &JsString) -> Option<Slot> {
++    if let Some(shared) = shape.as_shared() {
++        let count = shared.property_count();
++        if count == 0 {
++            return None;
++        }
++        let table = shared.property_table().inner().borrow();
++        return table.get_string_within(key, count);
++    }
++    let unique = shape.as_unique()?;
++    let table = unique.property_table().borrow();
++    table.get_string_within(key, table.keys.len() as u32)
++}
++
+ /// Kitesurf: indexed own enumerable properties for `EnumerableOwnPropertyNames`.
+ #[inline(never)]
+ fn collect_indexed_own_string_properties(
+@@ -523,23 +550,48 @@ fn collect_shared_shape_own_string_properties(
+         return Some(());
+     }
+     let table = shared.property_table().inner().borrow();
+-    let key_only = collector.is_key_only();
+-    for (key, slot) in &table.keys[..count] {
+-        if !matches!(key, PropertyKey::String(_)) {
+-            continue;
+-        }
+-        if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
+-            continue;
++    let keys = &table.keys[..count];
++    match collector.kind {
++        OwnStringKind::Key => {
++            for (key, slot) in keys {
++                if let PropertyKey::String(string) = key
++                    && slot.attributes.contains(SlotAttributes::ENUMERABLE)
++                {
++                    collector.out.push(JsValue::from(string.clone_ref()));
++                }
++            }
+         }
+-        if key_only {
+-            collector.push_named_key(key);
+-            continue;
++        OwnStringKind::Value => {
++            for (key, slot) in keys {
++                let PropertyKey::String(_) = key else {
++                    continue;
++                };
++                if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
++                    continue;
++                }
++                if slot.attributes.is_accessor_descriptor() {
++                    return None;
++                }
++                let value = properties.storage.get(slot.index as usize)?.clone();
++                collector.out.push(value);
++            }
+         }
+-        if slot.attributes.is_accessor_descriptor() {
+-            return None;
++        OwnStringKind::KeyAndValue => {
++            for (key, slot) in keys {
++                let PropertyKey::String(string) = key else {
++                    continue;
++                };
++                if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
++                    continue;
++                }
++                if slot.attributes.is_accessor_descriptor() {
++                    return None;
++                }
++                let value = properties.storage.get(slot.index as usize)?.clone();
++                collector.out.push(JsValue::from(string.clone_ref()));
++                collector.out.push(value);
++            }
+         }
+-        let value = properties.storage.get(slot.index as usize)?.clone();
+-        collector.push_named_value(key, value);
+     }
+     Some(())
+ }
+@@ -1113,133 +1165,6 @@ fn assign_apply_data_properties(to: &JsObject, properties: Vec<(PropertyKey, JsV
+     }
+ }
+
+-/// Kitesurf: own data field of a property descriptor object.
+-/// Outer `None` means the generic path must run; inner `None` means the key is absent.
+-#[inline]
+-fn lookup_descriptor_data_field(
+-    properties: &PropertyMap,
+-    key: &PropertyKey,
+-) -> Option<Option<JsValue>> {
+-    let Some(slot) = properties.shape.lookup(key) else {
+-        return Some(None);
+-    };
+-    if slot.attributes.is_accessor_descriptor() {
+-        return None;
+-    }
+-    let Some(value) = properties.storage.get(slot.index as usize) else {
+-        return None;
+-    };
+-    Some(Some(value.clone()))
+-}
+-
+-/// Kitesurf: direct `ToPropertyDescriptor` for an ordinary descriptor object whose fields are own
+-/// data properties and whose prototype chain has none of the descriptor keys. Returns `None` when
+-/// a getter, exotic object or invalid descriptor must take the generic path and its exact errors.
+-#[inline(never)]
+-fn fast_ordinary_property_descriptor(obj: &JsObject) -> Option<PropertyDescriptor> {
+-    if !obj.is_ordinary() || !has_ordinary_get_own_property(obj) {
+-        return None;
+-    }
+-
+-    let object = obj.borrow();
+-    let properties = object.properties();
+-    let enumerable = lookup_descriptor_data_field(
+-        properties,
+-        &PropertyKey::String(js_string!("enumerable")),
+-    )?
+-    .map(|value| value.to_boolean());
+-    let configurable = lookup_descriptor_data_field(
+-        properties,
+-        &PropertyKey::String(js_string!("configurable")),
+-    )?
+-    .map(|value| value.to_boolean());
+-    let value =
+-        lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("value")))?;
+-    let writable = lookup_descriptor_data_field(
+-        properties,
+-        &PropertyKey::String(js_string!("writable")),
+-    )?
+-    .map(|value| value.to_boolean());
+-    let get = lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("get")))?;
+-    let set = lookup_descriptor_data_field(properties, &PropertyKey::String(js_string!("set")))?;
+-    let prototype = object.prototype();
+-    drop(object);
+-
+-    let mut prototype = prototype;
+-    for _ in 0..OrdinaryObject::PROTOTYPE_CHAIN_LIMIT {
+-        let Some(proto) = prototype else {
+-            break;
+-        };
+-        if !proto.is_ordinary() || !has_ordinary_get_own_property(&proto) {
+-            return None;
+-        }
+-        {
+-            let borrowed = proto.borrow();
+-            let shape = &borrowed.properties().shape;
+-            if (enumerable.is_none()
+-                && shape
+-                    .lookup(&PropertyKey::String(js_string!("enumerable")))
+-                    .is_some())
+-                || (configurable.is_none()
+-                    && shape
+-                        .lookup(&PropertyKey::String(js_string!("configurable")))
+-                        .is_some())
+-                || (value.is_none()
+-                    && shape
+-                        .lookup(&PropertyKey::String(js_string!("value")))
+-                        .is_some())
+-                || (writable.is_none()
+-                    && shape
+-                        .lookup(&PropertyKey::String(js_string!("writable")))
+-                        .is_some())
+-                || (get.is_none()
+-                    && shape
+-                        .lookup(&PropertyKey::String(js_string!("get")))
+-                        .is_some())
+-                || (set.is_none()
+-                    && shape
+-                        .lookup(&PropertyKey::String(js_string!("set")))
+-                        .is_some())
+-            {
+-                return None;
+-            }
+-        }
+-        prototype = proto.prototype();
+-    }
+-    if prototype.is_some() {
+-        return None;
+-    }
+-
+-    if let Some(ref getter) = get
+-        && !getter.is_undefined()
+-        && !getter.is_callable()
+-    {
+-        return None;
+-    }
+-    if let Some(ref setter) = set
+-        && !setter.is_undefined()
+-        && !setter.is_callable()
+-    {
+-        return None;
+-    }
+-    let has_data = value.is_some() || writable.is_some();
+-    let has_accessor = get.is_some() || set.is_some();
+-    if has_data && has_accessor {
+-        return None;
+-    }
+-
+-    Some(
+-        PropertyDescriptor::builder()
+-            .maybe_enumerable(enumerable)
+-            .maybe_configurable(configurable)
+-            .maybe_value(value)
+-            .maybe_writable(writable)
+-            .maybe_get(get)
+-            .maybe_set(set)
+-            .build(),
+-    )
+-}
+-
+ /// Kitesurf: whether `object` has the ordinary `[[DefineOwnProperty]]` internal method.
+ #[inline]
+ fn has_ordinary_define_own_property(object: &JsObject) -> bool {
+@@ -1971,21 +1896,18 @@ impl OrdinaryObject {
+         let prototype = args.get_or_undefined(0);
+         let properties = args.get_or_undefined(1);
+
+-        let obj = match prototype.variant() {
+-            JsVariant::Object(_) | JsVariant::Null => {
+-                JsObject::from_proto_and_data_with_shared_shape(
+-                    context.root_shape(),
+-                    prototype.as_object(),
+-                    OrdinaryObject,
+-                )
+-                .upcast()
+-            }
+-            _ => {
+-                return Err(js_error!(TypeError:
+-                    "Object.create: expected 'proto' to be an Object or null, got `{}`",
+-                    prototype.type_of()
+-                ));
+-            }
++        let obj = if prototype.is_object() || prototype.is_null() {
++            JsObject::from_proto_and_data_with_shared_shape(
++                context.root_shape(),
++                prototype.as_object(),
++                OrdinaryObject,
++            )
++            .upcast()
++        } else {
++            return Err(js_error!(TypeError:
++                "Object.create: expected 'proto' to be an Object or null, got `{}`",
++                prototype.type_of()
++            ));
+         };
+
+         if !properties.is_undefined() {
+@@ -2424,8 +2346,23 @@ impl OrdinaryObject {
+         args: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
++        let key_arg = args.get_or_undefined(0);
++        // A non-index string key needs no property-key conversion or string clone.
++        if let Some(found) = key_arg
++            .with_string(|string| {
++                if string_key_is_index_candidate(string) {
++                    return None;
++                }
++                this.with_object(|object| Self::fast_own_string_property_exists(object, string))
++                    .flatten()
++            })
++            .flatten()
++        {
++            return Ok(found.into());
++        }
++
+         // 1. Let P be ? ToPropertyKey(V).
+-        let key = args.get_or_undefined(0).to_property_key(context)?;
++        let key = key_arg.to_property_key(context)?;
+
+         // Fast path avoids cloning an ordinary object's `Gc` handle.
+         if let Some(found) = this
+@@ -2458,6 +2395,21 @@ impl OrdinaryObject {
+         Some(properties.contains_key(key))
+     }
+
++    /// Whether `object` has own non-index string property `key`; `None` to fall back.
++    fn fast_own_string_property_exists(object: &JsObject, key: &JsString) -> Option<bool> {
++        if !has_ordinary_get_own_property(object) {
++            return None;
++        }
++        let borrowed = object.try_borrow().ok()?;
++        let properties = borrowed.properties();
++        if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(object)
++            && properties.storage.is_empty()
++        {
++            return None;
++        }
++        Some(lookup_shape_string(&properties.shape, key).is_some())
++    }
++
+     /// `Object.prototype.propertyIsEnumerable( property )`
+     ///
+     /// This method returns a Boolean indicating whether the specified property is
+@@ -2715,20 +2667,25 @@ impl OrdinaryObject {
+     /// [spec]: https://tc39.es/ecma262/#sec-object.keys
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/keys
+     pub fn keys(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++        let target = args.get_or_undefined(0);
++        let fast = {
++            let context_ref: &Context = context;
++            target
++                .with_object(|obj| {
++                    Self::fast_own_enumerable_strings(obj, OwnStringKind::Key, context_ref)
++                })
++                .flatten()
++        };
++        if let Some(keys) = fast {
++            return Ok(create_dense_array(keys, context).into());
++        }
++
+         // 1. Let obj be ? ToObject(target).
+-        let obj = args.get_or_undefined(0).to_object(context)?;
++        let obj = target.to_object(context)?;
+
+         // 2. Let nameList be ? EnumerableOwnPropertyNames(obj, key).
+         // 3. Return CreateArrayFromList(nameList).
+-        let result = if let Some(keys) =
+-            Self::fast_own_enumerable_strings(&obj, OwnStringKind::Key, context)
+-        {
+-            create_dense_array(keys, context).into()
+-        } else {
+-            enumerable_own_string_keys_slow(&obj, context)?
+-        };
+-
+-        Ok(result)
++        enumerable_own_string_keys_slow(&obj, context)
+     }
+
+     /// `Object.values( target )`
+@@ -2740,20 +2697,25 @@ impl OrdinaryObject {
+     /// [spec]: https://tc39.es/ecma262/#sec-object.values
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/values
+     pub fn values(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++        let target = args.get_or_undefined(0);
++        let fast = {
++            let context_ref: &Context = context;
++            target
++                .with_object(|obj| {
++                    Self::fast_own_enumerable_strings(obj, OwnStringKind::Value, context_ref)
++                })
++                .flatten()
++        };
++        if let Some(values) = fast {
++            return Ok(create_dense_array(values, context).into());
++        }
++
+         // 1. Let obj be ? ToObject(target).
+-        let obj = args.get_or_undefined(0).to_object(context)?;
++        let obj = target.to_object(context)?;
+
+         // 2. Let nameList be ? EnumerableOwnPropertyNames(obj, value).
+         // 3. Return CreateArrayFromList(nameList).
+-        let result = if let Some(values) =
+-            Self::fast_own_enumerable_strings(&obj, OwnStringKind::Value, context)
+-        {
+-            create_dense_array(values, context).into()
+-        } else {
+-            enumerable_own_string_values_slow(&obj, context)?
+-        };
+-
+-        Ok(result)
++        enumerable_own_string_values_slow(&obj, context)
+     }
+
+     /// `Object.entries( target )`
+@@ -2769,20 +2731,25 @@ impl OrdinaryObject {
+     /// [spec]: https://tc39.es/ecma262/#sec-object.entries
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/entries
+     pub fn entries(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++        let target = args.get_or_undefined(0);
++        let fast = {
++            let context_ref: &Context = context;
++            target
++                .with_object(|obj| {
++                    Self::fast_own_enumerable_strings(obj, OwnStringKind::KeyAndValue, context_ref)
++                })
++                .flatten()
++        };
++        if let Some(entries) = fast {
++            return Ok(create_dense_array(entries, context).into());
++        }
++
+         // 1. Let obj be ? ToObject(target).
+-        let obj = args.get_or_undefined(0).to_object(context)?;
++        let obj = target.to_object(context)?;
+
+         // 2. Let nameList be ? EnumerableOwnPropertyNames(obj, key+value).
+         // 3. Return CreateArrayFromList(nameList).
+-        let result = if let Some(entries) =
+-            Self::fast_own_enumerable_strings(&obj, OwnStringKind::KeyAndValue, context)
+-        {
+-            create_dense_array(entries, context).into()
+-        } else {
+-            enumerable_own_string_entries_slow(&obj, context)?
+-        };
+-
+-        Ok(result)
++        enumerable_own_string_entries_slow(&obj, context)
+     }
+
+     /// `Object.seal( target )`
+@@ -2996,8 +2963,23 @@ impl OrdinaryObject {
+             return Ok(obj.has_own_property(key, context)?.into());
+         }
+
++        let key_arg = args.get_or_undefined(1);
++        if let Some(found) = key_arg
++            .with_string(|string| {
++                if string_key_is_index_candidate(string) {
++                    return None;
++                }
++                target
++                    .with_object(|object| Self::fast_own_string_property_exists(object, string))
++                    .flatten()
++            })
++            .flatten()
++        {
++            return Ok(found.into());
++        }
++
+         // 2. Let key be ? ToPropertyKey(P).
+-        let key = args.get_or_undefined(1).to_property_key(context)?;
++        let key = key_arg.to_property_key(context)?;
+
+         if let Some(found) = target
+             .with_object(|object| Self::fast_own_property_exists(object, &key))
+diff --git a/src/vm/opcode/binary_ops/mod.rs b/src/vm/opcode/binary_ops/mod.rs
+index 139cd6e..5a4a2b7 100644
+--- a/src/vm/opcode/binary_ops/mod.rs
++++ b/src/vm/opcode/binary_ops/mod.rs
+@@ -1,6 +1,14 @@
+ use super::{IndexOperand, RegisterOperand};
+ use crate::{
+-    Context, JsResult, JsValue, error::JsNativeError, object::JsObject, property::PropertyKey,
++    Context, JsResult, JsString, JsValue, error::JsNativeError,
++    object::{
++        JsObject,
++        shape::{
++            Shape,
++            slot::Slot,
++        },
++    },
++    property::PropertyKey,
+     vm::opcode::Operation,
+ };
+
+@@ -113,21 +121,70 @@ fn has_property_ordinary(object: &JsObject, key: &PropertyKey, is_index: bool) -
+     })
+ }
+
++/// Kitesurf: whether a string starts with a digit and could name an array index.
++#[inline]
++fn string_key_is_index_candidate(string: &JsString) -> bool {
++    let text = string.as_str();
++    matches!(
++        text.get(0),
++        Some(first) if (u16::from(b'0')..=u16::from(b'9')).contains(&first)
++    )
++}
++
++/// Kitesurf: string-key lookup in a shape without building a `PropertyKey`.
++#[inline]
++fn lookup_shape_string(shape: &Shape, key: &JsString) -> Option<Slot> {
++    if let Some(shared) = shape.as_shared() {
++        let count = shared.property_count();
++        if count == 0 {
++            return None;
++        }
++        let table = shared.property_table().inner().borrow();
++        return table.get_string_within(key, count);
++    }
++    let unique = shape.as_unique()?;
++    let table = unique.property_table().borrow();
++    table.get_string_within(key, table.keys.len() as u32)
++}
++
++#[inline(never)]
++fn has_property_ordinary_prototype_string(prototype: &JsObject, key: &JsString) -> Option<bool> {
++    if !prototype.is_ordinary() {
++        return None;
++    }
++    let borrowed = prototype.try_borrow().ok()?;
++    let properties = borrowed.properties();
++    // The deferred `%Object.prototype%` shell reads empty until initialized.
++    if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(prototype)
++        && properties.storage.is_empty()
++    {
++        return None;
++    }
++    if lookup_shape_string(&properties.shape, key).is_some() {
++        return Some(true);
++    }
++    properties.shape.with_prototype(|next| match next {
++        None => Some(false),
++        Some(next) => has_property_ordinary_prototype_string(next, key),
++    })
++}
++
+ #[inline(never)]
+-fn has_property_ordinary_fast(object: &JsObject, key: &PropertyKey) -> Option<bool> {
++fn has_property_ordinary_string(object: &JsObject, key: &JsString) -> Option<bool> {
+     let borrowed = object.try_borrow().ok()?;
+     let properties = borrowed.properties();
++    // The deferred `%Object.prototype%` shell reads empty until initialized.
+     if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(object)
+         && properties.storage.is_empty()
+     {
+         return None;
+     }
+-    if properties.shape.lookup(key).is_some() {
++    if lookup_shape_string(&properties.shape, key).is_some() {
+         return Some(true);
+     }
+     properties.shape.with_prototype(|next| match next {
+         None => Some(false),
+-        Some(next) => has_property_ordinary_prototype(next, key),
++        Some(next) => has_property_ordinary_prototype_string(next, key),
+     })
+ }
+
+@@ -137,15 +194,10 @@ fn in_ordinary_fast(rhs: &JsObject, lhs: &JsValue) -> Option<bool> {
+     if rhs_ordinary
+         && let Some(result) = lhs
+             .with_string(|string| {
+-                let text = string.as_str();
+-                if !matches!(
+-                    text.get(0),
+-                    Some(first) if !(u16::from(b'0')..=u16::from(b'9')).contains(&first)
+-                ) {
++                if string_key_is_index_candidate(string) {
+                     return None;
+                 }
+-                let key = PropertyKey::String(string.clone_ref());
+-                has_property_ordinary_fast(rhs, &key)
++                has_property_ordinary_string(rhs, string)
+             })
+             .flatten()
+     {
+diff --git a/src/vm/opcode/delete/mod.rs b/src/vm/opcode/delete/mod.rs
+index 933e177..269c5c0 100644
+--- a/src/vm/opcode/delete/mod.rs
++++ b/src/vm/opcode/delete/mod.rs
+@@ -1,11 +1,15 @@
+ use crate::{
+-    Context, JsError, JsResult, error::JsNativeError,
++    Context, JsError, JsNativeError, JsResult, JsString, JsValue,
+     object::{
+         JsObject,
+         internal_methods::{
+             InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS,
+             has_ordinary_get_own_property,
+         },
++        shape::{
++            Shape,
++            slot::{Slot, SlotAttributes},
++        },
+     },
+     property::PropertyKey,
+     vm::opcode::Operation,
+@@ -33,6 +37,92 @@ fn fast_delete_property(object: &JsObject, key: &PropertyKey) -> Option<bool> {
+     )
+ }
+
++/// Kitesurf: whether a string starts with a digit and could name an array index.
++#[inline]
++fn string_key_is_index_candidate(string: &JsString) -> bool {
++    let text = string.as_str();
++    matches!(
++        text.get(0),
++        Some(first) if (u16::from(b'0')..=u16::from(b'9')).contains(&first)
++    )
++}
++
++/// Kitesurf: string-key lookup in a shape without building a `PropertyKey`.
++#[inline]
++fn lookup_shape_string(shape: &Shape, key: &JsString) -> Option<Slot> {
++    if let Some(shared) = shape.as_shared() {
++        let count = shared.property_count();
++        if count == 0 {
++            return None;
++        }
++        let table = shared.property_table().inner().borrow();
++        return table.get_string_within(key, count);
++    }
++    let unique = shape.as_unique()?;
++    let table = unique.property_table().borrow();
++    table.get_string_within(key, table.keys.len() as u32)
++}
++
++/// Kitesurf: ordinary `[[Delete]]` for a non-index string key via direct shape lookup.
++#[inline(never)]
++fn delete_ordinary_string(object: &JsObject, key: &JsString) -> Option<bool> {
++    if !has_ordinary_get_own_property(object)
++        || !std::ptr::fn_addr_eq(
++            object.vtable().__delete__,
++            ORDINARY_INTERNAL_METHODS.__delete__,
++        )
++    {
++        return None;
++    }
++    let mut borrowed = object.borrow_mut();
++    let properties = borrowed.properties_mut();
++    let Some(slot) = lookup_shape_string(&properties.shape, key) else {
++        return Some(true);
++    };
++    if !slot.attributes.contains(SlotAttributes::CONFIGURABLE) {
++        return Some(false);
++    }
++    let property_key = PropertyKey::String(key.clone_ref());
++    properties.remove_with_slot(&property_key, slot);
++    Some(true)
++}
++
++/// Kitesurf: fast delete when `object` is an object and `key` is a non-index string.
++#[inline(never)]
++fn try_delete_string_property(object: &JsValue, key: &JsValue) -> Option<bool> {
++    key.with_string(|string| {
++        if string_key_is_index_candidate(string) {
++            return None;
++        }
++        object
++            .with_object(|object| delete_ordinary_string(object, string))
++            .flatten()
++    })
++    .flatten()
++}
++
++/// Kitesurf: generic `[[Delete]]` tail after object and key conversion.
++#[inline(never)]
++fn delete_property_slow(
++    object_value: JsValue,
++    key_value: JsValue,
++    context: &mut Context,
++) -> JsResult<bool> {
++    let object = if object_value.is_object() {
++        object_value.into_object().expect("checked object")
++    } else {
++        object_value.to_object(context)?
++    };
++    let property_key = key_value.to_property_key(context)?;
++    match fast_delete_property(&object, &property_key) {
++        Some(result) => Ok(result),
++        None => object.__delete__(
++            &property_key,
++            &mut InternalMethodPropertyContext::new(context),
++        ),
++    }
++}
++
+ /// `DeletePropertyByName` implements the Opcode Operation for `Opcode::DeletePropertyByName`
+ ///
+ /// Operation:
+@@ -47,7 +137,11 @@ impl DeletePropertyByName {
+         context: &mut Context,
+     ) -> JsResult<()> {
+         let object = context.vm.take_register(object_register.into());
+-        let object = object.to_object(context)?;
++        let object = if object.is_object() {
++            object.into_object().expect("checked object")
++        } else {
++            object.to_object(context)?
++        };
+         let code_block = context.vm.frame().code_block();
+         let key: PropertyKey = code_block.constant_string(index.into()).into();
+         let strict = code_block.strict();
+@@ -87,17 +181,23 @@ impl DeletePropertyByValue {
+         (object_register, key): (RegisterOperand, RegisterOperand),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        let key = context.vm.get_register(key.into()).clone();
+-        let object = context.vm.take_register(object_register.into());
+-        let object = object.to_object(context)?;
+-        let property_key = key.to_property_key(context)?;
+-
+-        let result = match fast_delete_property(&object, &property_key) {
+-            Some(result) => result,
+-            None => object.__delete__(
+-                &property_key,
+-                &mut InternalMethodPropertyContext::new(context),
+-            )?,
++        let same_register = u32::from(object_register) == u32::from(key);
++        let result = if same_register {
++            let key_value = context.vm.get_register(key.into()).clone();
++            let object = context.vm.take_register(object_register.into());
++            delete_property_slow(object, key_value, context)?
++        } else {
++            let object = context.vm.take_register(object_register.into());
++            let fast = {
++                let key_value = context.vm.get_register(key.into());
++                try_delete_string_property(&object, key_value)
++            };
++            if let Some(result) = fast {
++                result
++            } else {
++                let key_value = context.vm.get_register(key.into()).clone();
++                delete_property_slow(object, key_value, context)?
++            }
+         };
+         if !result && context.vm.frame().code_block().strict() {
+             return Err(JsNativeError::typ()
+diff --git a/src/vm/opcode/get/property.rs b/src/vm/opcode/get/property.rs
+index 9a3592f..9d55a53 100644
+--- a/src/vm/opcode/get/property.rs
++++ b/src/vm/opcode/get/property.rs
+@@ -1,11 +1,14 @@
+ use boa_string::StaticJsStrings;
+
+ use crate::{
+-    Context, JsResult, JsValue, js_string,
++    Context, JsResult, JsString, JsValue, js_string,
+     builtins::typed_array::TypedArray,
+     object::{
+         JsObject, internal_methods::InternalMethodPropertyContext,
+-        shape::slot::{Slot, SlotAttributes},
++        shape::{
++            Shape,
++            slot::{Slot, SlotAttributes},
++        },
+     },
+     property::PropertyKey,
+     vm::opcode::{
+@@ -296,22 +299,6 @@ fn non_negative_index(value: &JsValue) -> Option<usize> {
+     }
+ }
+
+-/// A non-index string key for a shape lookup, without converting index-like strings.
+-#[inline]
+-fn ordinary_string_property_key(key: &JsValue) -> Option<PropertyKey> {
+-    key.with_string(|string| {
+-        let text = string.as_str();
+-        if !matches!(
+-            text.get(0),
+-            Some(first) if !(u16::from(b'0')..=u16::from(b'9')).contains(&first)
+-        ) {
+-            return None;
+-        }
+-        Some(PropertyKey::String(string.clone_ref()))
+-    })
+-    .flatten()
+-}
+-
+ /// Parses a canonical decimal array index string without constructing a property key in the hot frame.
+ #[inline(never)]
+ fn array_index_string_key(key: &JsValue) -> Option<u32> {
+@@ -372,8 +359,34 @@ enum OrdinaryStringLookup {
+     Fallback,
+ }
+
++/// Kitesurf: whether a string starts with a digit and could name an array index.
++#[inline]
++fn string_key_is_index_candidate(string: &JsString) -> bool {
++    let text = string.as_str();
++    matches!(
++        text.get(0),
++        Some(first) if (u16::from(b'0')..=u16::from(b'9')).contains(&first)
++    )
++}
++
++/// Kitesurf: string-key lookup in a shape without building a `PropertyKey`.
++#[inline]
++fn lookup_shape_string(shape: &Shape, key: &JsString) -> Option<Slot> {
++    if let Some(shared) = shape.as_shared() {
++        let count = shared.property_count();
++        if count == 0 {
++            return None;
++        }
++        let table = shared.property_table().inner().borrow();
++        return table.get_string_within(key, count);
++    }
++    let unique = shape.as_unique()?;
++    let table = unique.property_table().borrow();
++    table.get_string_within(key, table.keys.len() as u32)
++}
++
+ #[inline(never)]
+-fn lookup_ordinary_string_chain(object: &JsObject, key: &PropertyKey) -> OrdinaryStringLookup {
++fn lookup_ordinary_string_prototype(object: &JsObject, key: &JsString) -> OrdinaryStringLookup {
+     if !object.is_ordinary() {
+         return OrdinaryStringLookup::Fallback;
+     }
+@@ -387,7 +400,7 @@ fn lookup_ordinary_string_chain(object: &JsObject, key: &PropertyKey) -> Ordinar
+     {
+         return OrdinaryStringLookup::Fallback;
+     }
+-    if let Some(slot) = properties.shape.lookup(key) {
++    if let Some(slot) = lookup_shape_string(&properties.shape, key) {
+         if slot
+             .attributes
+             .intersects(SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::NOT_CACHEABLE)
+@@ -401,18 +414,52 @@ fn lookup_ordinary_string_chain(object: &JsObject, key: &PropertyKey) -> Ordinar
+     }
+     properties.shape.with_prototype(|prototype| match prototype {
+         None => OrdinaryStringLookup::Missing,
+-        Some(prototype) => lookup_ordinary_string_chain(prototype, key),
++        Some(prototype) => lookup_ordinary_string_prototype(prototype, key),
+     })
+ }
+
+ #[inline(never)]
+ fn get_by_value_ordinary_string(object: &JsObject, key_value: &JsValue) -> Option<JsValue> {
+-    let key = ordinary_string_property_key(key_value)?;
+-    match lookup_ordinary_string_chain(object, &key) {
+-        OrdinaryStringLookup::Value(value) => Some(value),
+-        OrdinaryStringLookup::Missing => Some(JsValue::undefined()),
+-        OrdinaryStringLookup::Fallback => None,
+-    }
++    key_value
++        .with_string(|string| {
++            if string_key_is_index_candidate(string) {
++                return None;
++            }
++            let lookup = {
++                let Ok(borrowed) = object.try_borrow() else {
++                    return None;
++                };
++                let properties = borrowed.properties();
++                // The deferred `%Object.prototype%` shell reads empty until initialized.
++                if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(object)
++                    && properties.storage.is_empty()
++                {
++                    return None;
++                }
++                if let Some(slot) = lookup_shape_string(&properties.shape, string) {
++                    if slot.attributes.intersects(
++                        SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::NOT_CACHEABLE,
++                    ) {
++                        return None;
++                    }
++                    properties.storage.get(slot.index as usize).map_or(
++                        OrdinaryStringLookup::Fallback,
++                        |value| OrdinaryStringLookup::Value(value.clone()),
++                    )
++                } else {
++                    properties.shape.with_prototype(|prototype| match prototype {
++                        None => OrdinaryStringLookup::Missing,
++                        Some(prototype) => lookup_ordinary_string_prototype(prototype, string),
++                    })
++                }
++            };
++            match lookup {
++                OrdinaryStringLookup::Value(value) => Some(value),
++                OrdinaryStringLookup::Missing => Some(JsValue::undefined()),
++                OrdinaryStringLookup::Fallback => None,
++            }
++        })
++        .flatten()
+ }
+
+ #[inline(never)]
+diff --git a/src/vm/opcode/set/property.rs b/src/vm/opcode/set/property.rs
+index 40de2c9..bc221b6 100644
+--- a/src/vm/opcode/set/property.rs
++++ b/src/vm/opcode/set/property.rs
+@@ -5,7 +5,7 @@ use crate::vm::opcode::{
+     Access, IndexOperand, RegisterOperand, describe_key, null_base_error, null_base_error_by_name,
+ };
+ use crate::{
+-    Context, JsError, JsNativeError, JsResult,
++    Context, JsError, JsNativeError, JsResult, JsString,
+     builtins::{function::set_function_name, typed_array::TypedArray},
+     object::{
+         JsObject, PropertyMap,
+@@ -13,7 +13,10 @@ use crate::{
+             InternalMethodPropertyContext, dense_length, has_ordinary_get_own_property,
+             writable_own_length,
+         },
+-        shape::{Shape, slot::SlotAttributes},
++        shape::{
++            Shape,
++            slot::{Slot, SlotAttributes},
++        },
+     },
+     property::{PropertyDescriptor, PropertyKey},
+     vm::opcode::Operation,
+@@ -333,20 +336,30 @@ fn set_property_by_value_slow(
+     Ok(())
+ }
+
+-/// A non-index string key for a shape lookup, without converting index-like strings.
++/// Kitesurf: whether a string starts with a digit and could name an array index.
+ #[inline]
+-fn ordinary_string_property_key(key: &JsValue) -> Option<PropertyKey> {
+-    key.with_string(|string| {
+-        let text = string.as_str();
+-        if !matches!(
+-            text.get(0),
+-            Some(first) if !(u16::from(b'0')..=u16::from(b'9')).contains(&first)
+-        ) {
++fn string_key_is_index_candidate(string: &JsString) -> bool {
++    let text = string.as_str();
++    matches!(
++        text.get(0),
++        Some(first) if (u16::from(b'0')..=u16::from(b'9')).contains(&first)
++    )
++}
++
++/// Kitesurf: string-key lookup in a shape without building a `PropertyKey`.
++#[inline]
++fn lookup_shape_string(shape: &Shape, key: &JsString) -> Option<Slot> {
++    if let Some(shared) = shape.as_shared() {
++        let count = shared.property_count();
++        if count == 0 {
+             return None;
+         }
+-        Some(PropertyKey::String(string.clone_ref()))
+-    })
+-    .flatten()
++        let table = shared.property_table().inner().borrow();
++        return table.get_string_within(key, count);
++    }
++    let unique = shape.as_unique()?;
++    let table = unique.property_table().borrow();
++    table.get_string_within(key, table.keys.len() as u32)
+ }
+
+ /// The array index a numeric or canonical index-string key names, without a property key.
+@@ -466,12 +479,12 @@ pub(crate) fn proto_chain_has_no_key(prototype: &JsObject, key: &PropertyKey) ->
+ }
+
+ #[inline(never)]
+-fn set_ordinary_string_property(object: &JsObject, key: &PropertyKey, value: &JsValue) -> bool {
++fn set_ordinary_string_property(object: &JsObject, key: &JsString, value: &JsValue) -> bool {
+     let Ok(mut borrowed) = object.try_borrow_mut() else {
+         return false;
+     };
+     let properties = borrowed.properties_mut();
+-    if let Some(slot) = properties.shape.lookup(key) {
++    if let Some(slot) = lookup_shape_string(&properties.shape, key) {
+         let attributes = slot.attributes;
+         if attributes.is_accessor_descriptor()
+             || !attributes.contains(SlotAttributes::WRITABLE)
+@@ -485,17 +498,26 @@ fn set_ordinary_string_property(object: &JsObject, key: &PropertyKey, value: &Js
+         *storage = value.clone();
+         return true;
+     }
++    // The deferred `%Object.prototype%` shell needs the generic path to materialize.
++    if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(object)
++        && properties.storage.is_empty()
++    {
++        return false;
++    }
+     if !properties.extensible() {
+         return false;
+     }
++    let property_key = PropertyKey::String(key.clone_ref());
+     let insertable = properties.shape.with_prototype(|prototype| match prototype {
+         None => true,
+-        Some(prototype) => proto_chain_has_no_key(prototype, key),
++        Some(prototype) => proto_chain_has_no_key(prototype, &property_key),
+     });
+     if !insertable {
+         return false;
+     }
+-    properties.insert_new_data(key, value)
++    let mut slot = Slot::new();
++    properties.insert_absent_data_with_slot(&property_key, value.clone(), &mut slot);
++    true
+ }
+
+ #[inline(never)]
+@@ -508,10 +530,15 @@ fn set_property_by_value_fast(object: &JsObject, key: &JsValue, value: &JsValue)
+         return array_index_key(key)
+             .is_some_and(|index| set_array_existing_element(object, index, value));
+     }
+-    if object.is_ordinary()
+-        && let Some(key) = ordinary_string_property_key(key)
+-    {
+-        return set_ordinary_string_property(object, &key, value);
++    if object.is_ordinary() {
++        return key
++            .with_string(|string| {
++                if string_key_is_index_candidate(string) {
++                    return false;
++                }
++                set_ordinary_string_property(object, string, value)
++            })
++            .unwrap_or(false);
+     }
+     false
+ }
