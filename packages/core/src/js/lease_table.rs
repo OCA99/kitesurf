@@ -575,6 +575,22 @@ impl PropLeaseTable {
 
     #[allow(dead_code)]
     #[inline]
+    pub(crate) fn read_entry_aux_at(
+        &self,
+        idx: usize,
+        slot: u32,
+        key_id: u32,
+        epoch: u32,
+    ) -> Option<u32> {
+        let e = self.entries.get(idx)?;
+        if e.id.get() != PropLeaseEntry::pack_id(slot, key_id) || e.epoch() != epoch {
+            return None;
+        }
+        Some(e.aux())
+    }
+
+    #[allow(dead_code)]
+    #[inline]
     pub(crate) fn write_num_at(
         &self,
         idx: usize,

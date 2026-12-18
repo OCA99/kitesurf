@@ -1,0 +1,1118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 23:49:10 +0000
+Subject: [PATCH] proxy,numeric: run numeric LoopPlan over active host property
+ leases
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/proxy/mod.rs |  66 ++++
+ src/vm/numeric.rs         | 785 +++++++++++++++++++++++++++++++++++---
+ 2 files changed, 803 insertions(+), 48 deletions(-)
+
+diff --git a/src/builtins/proxy/mod.rs b/src/builtins/proxy/mod.rs
+index 3cd5f94..f1a4464 100644
+--- a/src/builtins/proxy/mod.rs
++++ b/src/builtins/proxy/mod.rs
+@@ -81,6 +81,30 @@ pub struct HostNumericLease<'a> {
+ pub type HostWithNumericLeasesFn =
+     fn(&[&JsObject], &mut dyn FnMut(&mut [HostNumericLease<'_>])) -> bool;
+
++/// Resolved value of an active host property lease for a pure numeric loop.
++#[allow(variant_size_differences)]
++#[derive(Debug)]
++pub enum HostPropLeaseVal {
++    /// A numeric lease value with its writability and lease identity.
++    Number {
++        /// Current numeric value.
++        val: f64,
++        /// Whether the lease is an own writable data property.
++        writable: bool,
++        /// `(v8_slot, key_id, entry_idx)` locating the lease entry.
++        lease_key: (u32, u32, usize),
++    },
++    /// A boolean lease value.
++    Bool(bool),
++    /// UTF-16 length of a leased string.
++    StrLen(u32),
++    /// Resolved bridged object proxy for an `LV_OBJ` lease.
++    Object(JsObject),
++}
++
++/// Writes one numeric host property lease back after a pure numeric loop.
++pub type HostPropLeaseWriteFn = fn(u32, u32, usize, f64) -> bool;
++
+ /// Direct Rust callbacks attached as `JsData` to an embedder's Proxy handler so hot
+ /// proxy operations avoid handler property lookup, key stringification and call frames.
+ #[derive(Clone, Copy, Default)]
+@@ -142,6 +166,10 @@ pub struct HostProxyTraps {
+     pub for_in_epoch: Option<fn() -> u32>,
+     /// Optional direct slice access to active host numeric index leases for numeric loops.
+     pub with_numeric_leases: Option<HostWithNumericLeasesFn>,
++    /// Active host property lease read for numeric loops: `(target, key)`.
++    pub read_prop_lease: Option<fn(&JsObject, &JsString) -> Option<HostPropLeaseVal>>,
++    /// Numeric property lease writeback for numeric loops: `(slot, key, idx, val)`.
++    pub write_prop_lease_num: Option<HostPropLeaseWriteFn>,
+     /// Direct `instanceof` hook: `(target, value, context)`. Returns `Ok(None)` to fall back.
+     pub instance_of: Option<fn(&JsObject, &JsValue, &mut Context) -> JsResult<Option<bool>>>,
+ }
+@@ -1217,6 +1245,44 @@ pub fn try_with_host_numeric_leases<R>(
+     if ok { out } else { None }
+ }
+
++/// Whether `obj` is a live host proxy that exposes property lease reads.
++#[inline]
++pub fn is_host_prop_lease_proxy(obj: &JsObject) -> bool {
++    let Some(proxy) = obj.downcast_ref::<Proxy>() else {
++        return false;
++    };
++    let Some((_, handler)) = proxy.target_and_handler_ref() else {
++        return false;
++    };
++    handler
++        .downcast_ref::<HostProxyTraps>()
++        .is_some_and(|traps| traps.read_prop_lease.is_some())
++}
++
++/// Reads one active property lease from a host proxy after its target invariants pass.
++#[inline(never)]
++pub fn try_read_host_prop_lease(obj: &JsObject, key: &JsString) -> Option<HostPropLeaseVal> {
++    let proxy = obj.downcast_ref::<Proxy>()?;
++    let (target, handler) = proxy.target_and_handler_ref()?;
++    let read = handler.downcast_ref::<HostProxyTraps>()?.read_prop_lease?;
++    if !host_proxy_named_invariant_free(target, key) {
++        return None;
++    }
++    let target = target.clone();
++    drop(proxy);
++    read(&target, key)
++}
++
++/// Returns the numeric property lease writeback hook attached to a host proxy.
++#[inline]
++pub fn host_prop_lease_write_num_hook(obj: &JsObject) -> Option<HostPropLeaseWriteFn> {
++    let proxy = obj.downcast_ref::<Proxy>()?;
++    let (_, handler) = proxy.target_and_handler_ref()?;
++    handler
++        .downcast_ref::<HostProxyTraps>()?
++        .write_prop_lease_num
++}
++
+ /// Runs the host `instance_of` hook for a proxy right-hand side, if one is attached.
+ #[inline(never)]
+ pub(crate) fn try_host_proxy_instance_of(
+diff --git a/src/vm/numeric.rs b/src/vm/numeric.rs
+index 1ab64aa..55f0884 100644
+--- a/src/vm/numeric.rs
++++ b/src/vm/numeric.rs
+@@ -10,6 +10,7 @@ use crate::{
+         array_buffer::{ArrayBuffer, BufferObject},
+         function::OrdinaryFunction,
+         math::Math,
++        proxy::{HostPropLeaseVal, HostPropLeaseWriteFn},
+         typed_array::{TypedArray, TypedArrayKind},
+     },
+     environments::{Environment, EnvironmentStack},
+@@ -142,6 +143,18 @@ struct PropertyBinding {
+     constant: u8,
+ }
+
++#[derive(Clone, Copy)]
++struct HostPropBinding {
++    slot: u8,
++    v8_slot: u32,
++    key_id: u32,
++    entry_idx: usize,
++    writable: bool,
++    mutated: bool,
++    write: Option<HostPropLeaseWriteFn>,
++    init_val: f64,
++}
++
+ #[derive(Clone, Copy)]
+ enum ThisBinding {
+     Number(u8),
+@@ -157,6 +170,8 @@ struct Bindings {
+     names: Vec<NameBinding>,
+     props: Vec<PropertyBinding>,
+     this_consts: Vec<ThisBinding>,
++    host_props: Vec<HostPropBinding>,
++    host_leases: bool,
+ }
+
+ impl Bindings {
+@@ -165,6 +180,8 @@ impl Bindings {
+             && self.names.is_empty()
+             && self.props.is_empty()
+             && self.this_consts.is_empty()
++            && self.host_props.is_empty()
++            && !self.host_leases
+     }
+ }
+
+@@ -263,6 +280,8 @@ struct Checkpoint {
+     names: usize,
+     props: usize,
+     this_consts: usize,
++    host_props: usize,
++    host_leases: bool,
+     inputs: u64,
+     numeric: u64,
+     written: u64,
+@@ -282,6 +301,8 @@ impl Checkpoint {
+             names: 0,
+             props: 0,
+             this_consts: 0,
++            host_props: 0,
++            host_leases: false,
+             inputs: 0,
+             numeric: 0,
+             written: 0,
+@@ -807,6 +828,8 @@ impl Plan {
+         self.bindings.names.clear();
+         self.bindings.props.clear();
+         self.bindings.this_consts.clear();
++        self.bindings.host_props.clear();
++        self.bindings.host_leases = false;
+         self.source_mask = 0;
+     }
+
+@@ -885,31 +908,40 @@ impl Plan {
+         index
+     }
+
+-    #[inline(never)]
+-    fn decode_get_property_by_name(
++    #[inline]
++    fn property_base(
+         &mut self,
+-        vm: &Vm,
+         base: RegisterOperand,
+-        ic_index: IndexOperand,
+         regs: &[JsValue],
+-    ) -> Option<(f64, PropertyBase)> {
++    ) -> Option<(JsObject, PropertyBase)> {
+         let i = usize::from(base);
+         if i >= REGISTERS {
+             return None;
+         }
+-        let (obj, property_base) = if self.source_mask & (1 << i) != 0 {
++        if self.source_mask & (1 << i) != 0 {
+             let slot = self.sources[i];
+-            (
++            return Some((
+                 self.arrays.get(usize::from(slot)).cloned()?,
+                 PropertyBase::Slot(slot),
+-            )
+-        } else if self.written & (1 << i) != 0 {
++            ));
++        }
++        if self.written & (1 << i) != 0 {
+             return None;
+-        } else {
+-            let obj = regs.get(i)?.as_object()?;
+-            self.inputs |= 1 << i;
+-            (obj, PropertyBase::Register(i as u8))
+-        };
++        }
++        let obj = regs.get(i)?.as_object()?;
++        self.inputs |= 1 << i;
++        Some((obj, PropertyBase::Register(i as u8)))
++    }
++
++    #[inline(never)]
++    fn decode_get_property_by_name(
++        &mut self,
++        vm: &Vm,
++        base: RegisterOperand,
++        ic_index: IndexOperand,
++        regs: &[JsValue],
++    ) -> Option<(f64, PropertyBase)> {
++        let (obj, property_base) = self.property_base(base, regs)?;
+         if !has_ordinary_get_own_property(&obj) {
+             return None;
+         }
+@@ -925,6 +957,74 @@ impl Plan {
+         Some((value, property_base))
+     }
+
++    #[inline]
++    fn alloc_constant(&mut self, constant: &mut usize, value: f64) -> Option<u8> {
++        if *constant >= REGISTERS * 2 {
++            return None;
++        }
++        let index = u8::try_from(*constant).ok()?;
++        *self.values.get_mut(*constant)? = value;
++        *constant += 1;
++        Some(index)
++    }
++
++    #[inline]
++    fn host_prop_index(&self, v8_slot: u32, key_id: u32) -> Option<usize> {
++        self.bindings
++            .host_props
++            .iter()
++            .position(|b| b.v8_slot == v8_slot && b.key_id == key_id)
++    }
++
++    #[inline(never)]
++    fn host_num_prop_slot(
++        &mut self,
++        constant: &mut usize,
++        obj: &JsObject,
++        v8_slot: u32,
++        key_id: u32,
++        entry_idx: usize,
++        writable: bool,
++        val: f64,
++    ) -> Option<u8> {
++        if let Some(pos) = self.host_prop_index(v8_slot, key_id) {
++            let binding = self.bindings.host_props.get(pos)?;
++            if binding.entry_idx != entry_idx || binding.writable != writable {
++                return None;
++            }
++            return Some(binding.slot);
++        }
++        let slot = self.alloc_constant(constant, val)?;
++        let write = crate::builtins::proxy::host_prop_lease_write_num_hook(obj);
++        self.bindings.host_props.push(HostPropBinding {
++            slot,
++            v8_slot,
++            key_id,
++            entry_idx,
++            writable,
++            mutated: false,
++            write,
++            init_val: val,
++        });
++        Some(slot)
++    }
++
++    #[inline(never)]
++    fn host_object_slot(&mut self, obj: JsObject) -> Option<u8> {
++        if let Some(pos) = self.arrays.iter().position(|a| JsObject::equals(a, &obj)) {
++            return Some(pos as u8);
++        }
++        if self.arrays.len() >= ARRAYS
++            || !crate::builtins::proxy::is_host_prop_lease_proxy(&obj)
++        {
++            return None;
++        }
++        let slot = self.arrays.len() as u8;
++        self.array_regs[usize::from(slot)] = NONE;
++        self.arrays.push(obj);
++        Some(slot)
++    }
++
+     #[inline(never)]
+     fn decode_typed_array(&self, obj: &JsObject) -> Option<f64> {
+         let ta = obj.downcast_ref::<TypedArray>()?;
+@@ -1188,6 +1288,8 @@ impl Plan {
+         cp.names = self.bindings.names.len();
+         cp.props = self.bindings.props.len();
+         cp.this_consts = self.bindings.this_consts.len();
++        cp.host_props = self.bindings.host_props.len();
++        cp.host_leases = self.bindings.host_leases;
+         cp.inputs = self.inputs;
+         cp.numeric = self.numeric;
+         cp.written = self.written;
+@@ -1205,6 +1307,8 @@ impl Plan {
+         self.bindings.names.truncate(cp.names);
+         self.bindings.props.truncate(cp.props);
+         self.bindings.this_consts.truncate(cp.this_consts);
++        self.bindings.host_props.truncate(cp.host_props);
++        self.bindings.host_leases = cp.host_leases;
+         self.inputs = cp.inputs;
+         self.numeric = cp.numeric;
+         self.written = cp.written;
+@@ -1863,10 +1967,14 @@ impl Plan {
+         let mut inner_start: Option<usize> = None;
+         let mut inner_target = 0usize;
+         let mut inner_cond: Option<usize> = None;
++        let mut pending_str_len: Option<(usize, u32)> = None;
+         loop {
+             let at = pc;
+             let opcode = Opcode::decode(*bytes.get(pc)?);
+             pc += 1;
++            if pending_str_len.is_some() && opcode != Opcode::GetLengthProperty {
++                return None;
++            }
+             if let Some(m) = math {
+                 let ok = match m.stage {
+                     1 => opcode == Opcode::GetPropertyByName,
+@@ -1950,6 +2058,7 @@ impl Plan {
+                             return None;
+                         }
+                         if self.arrays.is_empty()
++                            && !self.bindings.host_leases
+                             && (!self.bindings.is_empty()
+                                 || self.steps.iter().any(|step| {
+                                     matches!(step.op, Op::Cmp | Op::Select | Op::SelectCmp)
+@@ -2140,10 +2249,26 @@ impl Plan {
+                         math = Some(m);
+                         continue;
+                     }
+-                    self.decode_property_op(vm, opcode, bytes, &mut pc, &mut constant, regs)?
+-                }
+-                Opcode::GetLengthProperty => {
+-                    self.decode_property_op(vm, opcode, bytes, &mut pc, &mut constant, regs)?
++                    self.decode_named_get_op(
++                        vm,
++                        bytes,
++                        &mut pc,
++                        &mut constant,
++                        regs,
++                        at,
++                        &mut pending_str_len,
++                    )?
++                }
++                Opcode::GetLengthProperty => self.decode_length_op(
++                    bytes,
++                    &mut pc,
++                    &mut constant,
++                    regs,
++                    &mut pending_str_len,
++                )?,
++                Opcode::SetPropertyByName => {
++                    self.decode_set_property_op(vm, bytes, &mut pc, &mut constant, regs, at)?;
++                    continue;
+                 }
+                 Opcode::GetPropertyByValue
+                 | Opcode::GetPropertyByValuePush
+@@ -2284,6 +2409,7 @@ impl Plan {
+         // Register-only loops need no backing store. Keep branch merging
+         // and values that need binding refreshes on their existing paths.
+         if self.arrays.is_empty()
++            && !self.bindings.host_leases
+             && (!self.bindings.is_empty()
+                 || self.steps.iter().any(|step| {
+                     matches!(step.op, Op::Cmp | Op::Select | Op::SelectCmp)
+@@ -2311,6 +2437,9 @@ impl Plan {
+         for binding in &self.bindings.props {
+             int32_mask_set(&mut dynamic, usize::from(binding.constant), true);
+         }
++        for binding in &self.bindings.host_props {
++            int32_mask_set(&mut dynamic, usize::from(binding.slot), true);
++        }
+         for binding in &self.bindings.this_consts {
+             if let ThisBinding::Number(constant) = *binding {
+                 int32_mask_set(&mut dynamic, usize::from(constant), true);
+@@ -2480,44 +2609,166 @@ impl Plan {
+         Some(Decoded::Step(Op::Move, dst, constant_index, 0))
+     }
+
++    #[allow(clippy::too_many_arguments)]
+     #[inline(never)]
+-    fn decode_property_op(
++    fn decode_named_get_op(
+         &mut self,
+         vm: &Vm,
+-        opcode: Opcode,
+         bytes: &[u8],
+         pc: &mut usize,
+         constant: &mut usize,
+         regs: &[JsValue],
++        at: usize,
++        pending_str_len: &mut Option<(usize, u32)>,
+     ) -> Option<Decoded> {
+         let ((dst, base, ic_index), end) =
+             decode_arg::<(RegisterOperand, RegisterOperand, IndexOperand)>(bytes, *pc);
+         *pc = end;
++        let name = vm
++            .frame()
++            .code_block()
++            .body()
++            .ic_names
++            .get(usize::from(ic_index))?;
++        if let Some((obj, _)) = self.property_base(base, regs)
++            && let Some(val) = crate::builtins::proxy::try_read_host_prop_lease(&obj, name)
++        {
++            self.bindings.host_leases = true;
++            match val {
++                HostPropLeaseVal::Number {
++                    val,
++                    writable,
++                    lease_key: (v8_slot, key_id, entry_idx),
++                } => {
++                    let slot = self.host_num_prop_slot(
++                        constant, &obj, v8_slot, key_id, entry_idx, writable, val,
++                    )?;
++                    return Some(Decoded::Step(Op::Move, dst, slot, 0));
++                }
++                HostPropLeaseVal::Bool(b) => {
++                    let slot = self.alloc_constant(constant, f64::from(u8::from(b)))?;
++                    return Some(Decoded::Step(Op::Move, dst, slot, 0));
++                }
++                HostPropLeaseVal::StrLen(len) => {
++                    let reg = usize::from(dst);
++                    if reg >= REGISTERS {
++                        return None;
++                    }
++                    self.record_unknown_write(reg as u8)?;
++                    *pending_str_len = Some((reg, len));
++                    return Some(Decoded::Pushed);
++                }
++                HostPropLeaseVal::Object(child) => {
++                    let slot = self.host_object_slot(child)?;
++                    self.record_step(Op::ArrayRef, dst, slot, 0, at)?;
++                    return Some(Decoded::Pushed);
++                }
++            }
++        }
+         if *constant >= REGISTERS * 2 {
+             return None;
+         }
+         let constant_index = u8::try_from(*constant).ok()?;
+-        if opcode == Opcode::GetPropertyByName {
+-            let (value, base) = self.decode_get_property_by_name(vm, base, ic_index, regs)?;
+-            *self.values.get_mut(*constant)? = value;
+-            self.bindings.props.push(PropertyBinding {
+-                base,
+-                ic_index,
+-                constant: constant_index,
+-            });
+-        } else {
+-            let source = self.array(base, regs)?;
+-            let value = self.array_length_of(usize::from(source))?;
+-            *self.values.get_mut(*constant)? = value;
+-            self.bindings.lengths.push(LengthBinding {
+-                source,
+-                constant: constant_index,
+-            });
++        let (value, property_base) = self.decode_get_property_by_name(vm, base, ic_index, regs)?;
++        *self.values.get_mut(*constant)? = value;
++        self.bindings.props.push(PropertyBinding {
++            base: property_base,
++            ic_index,
++            constant: constant_index,
++        });
++        *constant += 1;
++        Some(Decoded::Step(Op::Move, dst, constant_index, 0))
++    }
++
++    #[inline(never)]
++    fn decode_length_op(
++        &mut self,
++        bytes: &[u8],
++        pc: &mut usize,
++        constant: &mut usize,
++        regs: &[JsValue],
++        pending_str_len: &mut Option<(usize, u32)>,
++    ) -> Option<Decoded> {
++        let ((dst, base, _ic_index), end) =
++            decode_arg::<(RegisterOperand, RegisterOperand, IndexOperand)>(bytes, *pc);
++        *pc = end;
++        if let Some((pending_reg, len)) = pending_str_len.take() {
++            if usize::from(base) != pending_reg {
++                return None;
++            }
++            let slot = self.alloc_constant(constant, f64::from(len))?;
++            return Some(Decoded::Step(Op::Move, dst, slot, 0));
+         }
++        if *constant >= REGISTERS * 2 {
++            return None;
++        }
++        let constant_index = u8::try_from(*constant).ok()?;
++        let source = self.array(base, regs)?;
++        let value = self.array_length_of(usize::from(source))?;
++        *self.values.get_mut(*constant)? = value;
++        self.bindings.lengths.push(LengthBinding {
++            source,
++            constant: constant_index,
++        });
+         *constant += 1;
+         Some(Decoded::Step(Op::Move, dst, constant_index, 0))
+     }
+
++    #[inline(never)]
++    fn decode_set_property_op(
++        &mut self,
++        vm: &Vm,
++        bytes: &[u8],
++        pc: &mut usize,
++        constant: &mut usize,
++        regs: &[JsValue],
++        at: usize,
++    ) -> Option<()> {
++        let ((value, object, ic_index), end) =
++            decode_arg::<(RegisterOperand, RegisterOperand, IndexOperand)>(bytes, *pc);
++        *pc = end;
++        let v = self.input(value)?;
++        let name = vm
++            .frame()
++            .code_block()
++            .body()
++            .ic_names
++            .get(usize::from(ic_index))?;
++        let (obj, _) = self.property_base(object, regs)?;
++        let HostPropLeaseVal::Number {
++            val,
++            writable: true,
++            lease_key: (v8_slot, key_id, entry_idx),
++        } = crate::builtins::proxy::try_read_host_prop_lease(&obj, name)?
++        else {
++            return None;
++        };
++        let hook = crate::builtins::proxy::host_prop_lease_write_num_hook(&obj);
++        let slot = self.host_num_prop_slot(
++            constant, &obj, v8_slot, key_id, entry_idx, true, val,
++        )?;
++        {
++            let pos = self.host_prop_index(v8_slot, key_id)?;
++            let binding = self.bindings.host_props.get_mut(pos)?;
++            if binding.entry_idx != entry_idx || !binding.writable {
++                return None;
++            }
++            if binding.write.is_none() {
++                binding.write = Some(hook?);
++            }
++            binding.mutated = true;
++        }
++        self.bindings.host_leases = true;
++        self.push_step(Step {
++            op: Op::Move,
++            dst: slot,
++            a: v,
++            b: 0,
++            pc: at as u32,
++        })?;
++        Some(())
++    }
++
+     #[inline(never)]
+     fn decode_array_op(
+         &mut self,
+@@ -2737,6 +2988,12 @@ fn run_cached(
+         }
+         #[cfg(test)]
+         TEST_CACHE_HITS.with(|hits| hits.set(hits.get() + 1));
++        let bindings = data.bindings.as_deref();
++        let host_writes: &[HostPropBinding] = match bindings {
++            Some(b) => &b.host_props,
++            None => &[],
++        };
++        let host_leases = bindings.is_some_and(|b| b.host_leases);
+         let mut exec = Exec {
+             values: &mut *plan.values,
+             arrays: &mut plan.arrays,
+@@ -2747,6 +3004,8 @@ fn run_cached(
+             i32_masks: data.i32_masks(),
+             math_mask: data.math_mask,
+             two_d_prefix: data.two_d_prefix,
++            host_writes,
++            host_leases,
+         };
+         Some(execute(vm, start, rp, count, budget, &mut exec))
+     })
+@@ -4103,17 +4362,25 @@ fn run_plan_body(
+         plan.numeric = key.initial_numeric;
+         plan.decode(vm, bytes, regs, start, key.initial_numeric)?
+     };
+-    let i32_masks = (decoded.pure_i32 && decoded.two_d_prefix == 0).then(|| I32Plan {
+-        masks: compute_i32_masks(&plan.steps),
+-        compact: None,
++    let host_leases = plan.bindings.host_leases;
++    if host_leases && decoded.two_d_prefix != 0 {
++        return None;
++    }
++    let i32_masks = (!host_leases && decoded.pure_i32 && decoded.two_d_prefix == 0).then(|| {
++        I32Plan {
++            masks: compute_i32_masks(&plan.steps),
++            compact: None,
++        }
+     });
+-    store_cached(
+-        key,
+-        plan,
+-        i32_masks.as_ref().map(|p| p.masks),
+-        decoded.math_mask,
+-        decoded.two_d_prefix,
+-    );
++    if !host_leases {
++        store_cached(
++            key,
++            plan,
++            i32_masks.as_ref().map(|p| p.masks),
++            decoded.math_mask,
++            decoded.two_d_prefix,
++        );
++    }
+     let numeric_written = (plan.written & !plan.numeric) == 0;
+     let written = plan.written;
+     let Plan {
+@@ -4121,8 +4388,10 @@ fn run_plan_body(
+         arrays,
+         buffers,
+         steps,
++        bindings,
+         ..
+     } = plan;
++    let bindings: &Bindings = bindings;
+     let mut exec = Exec {
+         values: &mut **values,
+         arrays,
+@@ -4133,6 +4402,8 @@ fn run_plan_body(
+         i32_masks: i32_masks.as_ref(),
+         math_mask: decoded.math_mask,
+         two_d_prefix: decoded.two_d_prefix,
++        host_writes: &bindings.host_props,
++        host_leases,
+     };
+     execute(vm, start, rp, count, budget, &mut exec)
+ }
+@@ -4149,6 +4420,8 @@ struct Exec<'a> {
+     i32_masks: Option<&'a I32Plan>,
+     math_mask: u16,
+     two_d_prefix: u8,
++    host_writes: &'a [HostPropBinding],
++    host_leases: bool,
+ }
+
+ #[inline(never)]
+@@ -4971,6 +5244,50 @@ fn run_guarded(exec: &mut Exec<'_>, budget: u64) -> Option<ExecOutcome> {
+     }
+ }
+
++// Runs a pure host-property-lease plan over scalar values with no array borrow.
++#[inline(never)]
++fn run_host_prop_leases(exec: &mut Exec<'_>, budget: u64) -> Option<ExecOutcome> {
++    if exec.steps.iter().any(|s| matches!(s.op, Op::Get | Op::Set)) {
++        return None;
++    }
++    let steps = exec.steps;
++    let values = &mut *exec.values;
++    let mut slices: [&mut [f64]; ARRAYS] =
++        std::array::from_fn(|_| -> &mut [f64] { &mut [] });
++    Some(exec_steps_typed::<&mut [f64]>(steps, values, &mut slices, budget))
++}
++
++// Writes final numeric lease values back once per loop exit; any failure rolls back.
++#[inline(never)]
++fn writeback_host_prop_leases(exec: &Exec<'_>) -> Option<()> {
++    for binding in exec.host_writes {
++        if binding.mutated && binding.write.is_none() {
++            return None;
++        }
++    }
++    for (i, binding) in exec.host_writes.iter().enumerate() {
++        if !binding.mutated {
++            continue;
++        }
++        let write = binding.write?;
++        let val = exec.values[usize::from(binding.slot)];
++        if !write(binding.v8_slot, binding.key_id, binding.entry_idx, val) {
++            for prev in &exec.host_writes[..i] {
++                if prev.mutated && let Some(restore) = prev.write {
++                    let _ = restore(
++                        prev.v8_slot,
++                        prev.key_id,
++                        prev.entry_idx,
++                        prev.init_val,
++                    );
++                }
++            }
++            return None;
++        }
++    }
++    Some(())
++}
++
+ // Keeps the guarded element slices and their borrow guards out of
+ // `run`'s frame, so a rejected loop pays no stack cost.
+ #[inline(never)]
+@@ -4985,7 +5302,14 @@ fn execute(
+     if exec.math_mask != 0 && !loop_math_pristine(vm, exec.math_mask) {
+         return None;
+     }
+-    let outcome = run_guarded(exec, budget)?;
++    let outcome = if exec.host_leases {
++        run_host_prop_leases(exec, budget)?
++    } else {
++        run_guarded(exec, budget)?
++    };
++    if exec.host_leases {
++        writeback_host_prop_leases(exec)?;
++    }
+     #[cfg(test)]
+     TEST_EXECUTIONS.with(|runs| runs.set(runs.get() + 1));
+     let all_valid = if exec.two_d_prefix != 0 {
+@@ -6707,8 +7031,15 @@ fn index_preserves_ieee_edge_and_out_of_bounds_values() {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::{Context, TestAction, run_test_actions};
++    use crate::{
++        Context, TestAction,
++        builtins::proxy::{HostProxyTraps, Proxy as BoaProxy},
++        property::Attribute,
++        run_test_actions,
++    };
++    use boa_gc::{Finalize, Trace};
+     use boa_parser::Source;
++    use std::cell::Cell;
+
+     #[test]
+     fn am3_loop_over_ordinary_objects_matches_reference() {
+@@ -9381,4 +9712,362 @@ mod tests {
+         let code = function_code(&mut context, "globalThis.ksCameraLookAt");
+         assert!(build_straight_plan(&code).is_none());
+     }
++
++    #[derive(Clone, Finalize, Trace)]
++    struct MockTarget {
++        slot: u32,
++    }
++    impl crate::object::JsData for MockTarget {}
++
++    #[derive(Clone, Copy)]
++    struct MockState {
++        x: f64,
++        z: f64,
++        tag_len: u32,
++        flag: bool,
++        x_writable: bool,
++        unleased_x: bool,
++        conflict_entry: bool,
++        fail_second_write: bool,
++        write_calls: u32,
++        write_attempts: u32,
++    }
++
++    thread_local! {
++        static MOCK_STATE: RefCell<Option<MockState>> = const { RefCell::new(None) };
++        static MOCK_CHILD: RefCell<Option<crate::object::WeakJsObject>> =
++            const { RefCell::new(None) };
++        static MOCK_Z_READS: Cell<u32> = const { Cell::new(0) };
++    }
++
++    fn reset_mock(
++        flag: bool,
++        x_writable: bool,
++        unleased_x: bool,
++        conflict_entry: bool,
++        fail_second_write: bool,
++    ) {
++        MOCK_STATE.with(|cell| {
++            *cell.borrow_mut() = Some(MockState {
++                x: 1.0,
++                z: 3.0,
++                tag_len: 4,
++                flag,
++                x_writable,
++                unleased_x,
++                conflict_entry,
++                fail_second_write,
++                write_calls: 0,
++                write_attempts: 0,
++            });
++        });
++        MOCK_Z_READS.with(|cell| cell.set(0));
++    }
++
++    fn mock_snapshot() -> Option<MockState> {
++        MOCK_STATE.with(|cell| *cell.borrow())
++    }
++
++    fn mock_key(key: &JsString) -> String {
++        key.to_std_string_escaped()
++    }
++
++    fn mock_read_prop_lease(target: &JsObject, key: &JsString) -> Option<HostPropLeaseVal> {
++        let slot = target.downcast_ref::<MockTarget>()?.slot;
++        let name = mock_key(key);
++        let state = MOCK_STATE.with(|cell| *cell.borrow())?;
++        match (slot, name.as_str()) {
++            (1, "x") => {
++                if state.unleased_x {
++                    return None;
++                }
++                Some(HostPropLeaseVal::Number {
++                    val: state.x,
++                    writable: state.x_writable,
++                    lease_key: (1, 1, 11),
++                })
++            }
++            (1, "child") => {
++                let child = MOCK_CHILD.with(|cell| -> Option<JsObject> {
++                    cell.borrow().as_ref()?.upgrade()
++                })?;
++                Some(HostPropLeaseVal::Object(child))
++            }
++            (1, "tag") => Some(HostPropLeaseVal::StrLen(state.tag_len)),
++            (1, "flag") => Some(HostPropLeaseVal::Bool(state.flag)),
++            (2, "z") => {
++                let reads = MOCK_Z_READS.with(|cell| {
++                    let n = cell.get();
++                    cell.set(n + 1);
++                    n
++                });
++                let entry_idx = if state.conflict_entry && reads > 0 { 99 } else { 23 };
++                Some(HostPropLeaseVal::Number {
++                    val: state.z,
++                    writable: true,
++                    lease_key: (2, 3, entry_idx),
++                })
++            }
++            _ => None,
++        }
++    }
++
++    fn mock_write_prop_lease_num(
++        v8_slot: u32,
++        key_id: u32,
++        entry_idx: usize,
++        val: f64,
++    ) -> bool {
++        MOCK_STATE.with(|cell| {
++            let mut guard = cell.borrow_mut();
++            let Some(state) = guard.as_mut() else {
++                return false;
++            };
++            state.write_attempts += 1;
++            if state.fail_second_write && v8_slot == 2 {
++                return false;
++            }
++            match (v8_slot, key_id, entry_idx) {
++                (1, 1, 11) => {
++                    state.x = val;
++                    state.write_calls += 1;
++                    true
++                }
++                (2, 3, 23) => {
++                    state.z = val;
++                    state.write_calls += 1;
++                    true
++                }
++                _ => false,
++            }
++        })
++    }
++
++    fn mock_get_direct(
++        target: &JsObject,
++        key: &JsString,
++        _cached_key_id: &Cell<u32>,
++        _ctx: &mut Context,
++    ) -> crate::JsResult<JsValue> {
++        let slot = target.downcast_ref::<MockTarget>().map_or(0, |t| t.slot);
++        let name = mock_key(key);
++        let state = MOCK_STATE.with(|cell| *cell.borrow());
++        let value = match (slot, name.as_str()) {
++            (1, "x") => JsValue::from(state.map_or(0.0, |s| s.x)),
++            (1, "child") => MOCK_CHILD
++                .with(|cell| -> Option<JsObject> { cell.borrow().as_ref()?.upgrade() })
++                .map_or(JsValue::undefined(), JsValue::from),
++            (1, "tag") => JsValue::from(js_string!("item")),
++            (1, "flag") => JsValue::from(state.is_some_and(|s| s.flag)),
++            (2, "z") => JsValue::from(state.map_or(0.0, |s| s.z)),
++            _ => JsValue::undefined(),
++        };
++        Ok(value)
++    }
++
++    fn mock_set_direct(
++        target: &JsObject,
++        key: &JsString,
++        _cached_key_id: &Cell<u32>,
++        value: &JsValue,
++        _ctx: &mut Context,
++    ) -> crate::JsResult<bool> {
++        let slot = target.downcast_ref::<MockTarget>().map_or(0, |t| t.slot);
++        let name = mock_key(key);
++        let num = value.as_number().unwrap_or(f64::NAN);
++        let ok = MOCK_STATE.with(|cell| {
++            let mut guard = cell.borrow_mut();
++            let Some(state) = guard.as_mut() else {
++                return false;
++            };
++            match (slot, name.as_str()) {
++                (1, "x") => {
++                    if !state.x_writable {
++                        return false;
++                    }
++                    state.x = num;
++                    true
++                }
++                (2, "z") => {
++                    state.z = num;
++                    true
++                }
++                _ => false,
++            }
++        });
++        Ok(ok)
++    }
++
++    const MOCK_PROPS_JS: &str = r#"
++        function runProps(obj) {
++            let sum = 0;
++            for (let i = 0; i < 1000; i++) {
++                const x = obj.x;
++                const z = obj.child.z;
++                const tagLen = obj.tag.length;
++                const bonus = obj.flag ? 1 : 0;
++                obj.x = (x + 3) & 0xffff;
++                obj.child.z = (z + (i & 7)) & 0xffff;
++                sum = (sum + x + z + tagLen + bonus) | 0;
++            }
++            return sum;
++        }
++        function refProps(obj) {
++            let sum = 0;
++            for (let i = 0; i < 1000; i++) {
++                const x = obj.x;
++                const z = obj.child.z;
++                const tagLen = obj.tag.length;
++                const bonus = obj.flag ? 1 : 0;
++                obj.x = (x + 3) & 0xffff;
++                obj.child.z = (z + (i & 7)) & 0xffff;
++                sum = (sum + x + z + tagLen + bonus) | 0;
++            }
++            return sum;
++        }
++        globalThis.runProps = runProps;
++        globalThis.refCase = function (flag, xWritable) {
++            const o = { x: 1, child: { z: 3 }, tag: "item", flag: flag };
++            if (!xWritable) Object.defineProperty(o, "x", { value: 1, writable: false });
++            const sum = refProps(o);
++            return { sum: sum, x: o.x, z: o.child.z };
++        };
++    "#;
++
++    fn mock_context() -> (Context, JsObject, JsObject) {
++        let mut context = Context::default();
++        context.eval(Source::from_bytes(MOCK_PROPS_JS)).unwrap();
++        let handler = JsObject::from_proto_and_data(
++            Some(context.intrinsics().constructors().object().prototype()),
++            HostProxyTraps {
++                get_named_direct: Some(mock_get_direct),
++                set_named_direct: Some(mock_set_direct),
++                read_prop_lease: Some(mock_read_prop_lease),
++                write_prop_lease_num: Some(mock_write_prop_lease_num),
++                ..HostProxyTraps::default()
++            },
++        );
++        let root_target =
++            JsObject::from_proto_and_data(None::<JsObject>, MockTarget { slot: 1 });
++        let child_target =
++            JsObject::from_proto_and_data(None::<JsObject>, MockTarget { slot: 2 });
++        let root = BoaProxy::from_target_and_handler(root_target, handler.clone(), &mut context);
++        let child = BoaProxy::from_target_and_handler(child_target, handler, &mut context);
++        MOCK_CHILD.with(|cell| *cell.borrow_mut() = Some(child.downgrade()));
++        context
++            .register_global_property(js_string!("p"), root.clone(), Attribute::all())
++            .unwrap();
++        (context, root, child)
++    }
++
++    fn reference_result(context: &mut Context, flag: bool, x_writable: bool) -> (f64, f64, f64) {
++        let source = format!("refCase({flag}, {x_writable})");
++        let obj = context
++            .eval(Source::from_bytes(&source))
++            .unwrap()
++            .as_object()
++            .unwrap();
++        let sum = obj
++            .get(js_string!("sum"), context)
++            .unwrap()
++            .as_number()
++            .unwrap();
++        let x = obj
++            .get(js_string!("x"), context)
++            .unwrap()
++            .as_number()
++            .unwrap();
++        let z = obj
++            .get(js_string!("z"), context)
++            .unwrap()
++            .as_number()
++            .unwrap();
++        (sum, x, z)
++    }
++
++    fn run_mock_props(context: &mut Context) -> f64 {
++        context
++            .eval(Source::from_bytes("runProps(p)"))
++            .unwrap()
++            .as_number()
++            .unwrap()
++    }
++
++    #[test]
++    fn host_prop_lease_numeric_loop_matches_reference_and_writes_back_once() {
++        let (mut context, _root, _child) = mock_context();
++        let (want_sum, want_x, want_z) = reference_result(&mut context, true, true);
++
++        reset_mock(true, true, false, false, false);
++        TEST_EXECUTIONS.with(|runs| runs.set(0));
++        assert_eq!(run_mock_props(&mut context), want_sum);
++        let state = mock_snapshot().unwrap();
++        assert_eq!((state.x, state.z), (want_x, want_z));
++        assert_eq!(state.write_calls, 2, "one writeback per modified property");
++        assert!(TEST_EXECUTIONS.with(|runs| runs.get()) > 0, "plan must fire");
++
++        reset_mock(true, true, false, false, false);
++        TEST_EXECUTIONS.with(|runs| runs.set(0));
++        assert_eq!(run_mock_props(&mut context), want_sum);
++        let state = mock_snapshot().unwrap();
++        assert_eq!((state.x, state.z), (want_x, want_z));
++        assert_eq!(state.write_calls, 2, "warm loop writes back once per property");
++        assert!(TEST_EXECUTIONS.with(|runs| runs.get()) > 0, "warm plan must fire");
++    }
++
++    #[test]
++    fn host_prop_lease_bool_false_matches_reference() {
++        let (mut context, _root, _child) = mock_context();
++        let (want_sum, want_x, want_z) = reference_result(&mut context, false, true);
++        reset_mock(false, true, false, false, false);
++        TEST_EXECUTIONS.with(|runs| runs.set(0));
++        assert_eq!(run_mock_props(&mut context), want_sum);
++        let state = mock_snapshot().unwrap();
++        assert_eq!((state.x, state.z), (want_x, want_z));
++        assert!(TEST_EXECUTIONS.with(|runs| runs.get()) > 0);
++    }
++
++    #[test]
++    fn host_prop_lease_bails_cleanly_on_unleased_nonwritable_and_aliasing() {
++        let (mut context, _root, _child) = mock_context();
++        let (want_sum, want_x, want_z) = reference_result(&mut context, true, true);
++
++        reset_mock(true, true, true, false, false);
++        TEST_EXECUTIONS.with(|runs| runs.set(0));
++        assert_eq!(run_mock_props(&mut context), want_sum);
++        let state = mock_snapshot().unwrap();
++        assert_eq!((state.x, state.z), (want_x, want_z));
++        assert_eq!(state.write_attempts, 0);
++        assert_eq!(TEST_EXECUTIONS.with(|runs| runs.get()), 0);
++
++        let (want_sum_ro, want_x_ro, want_z_ro) = reference_result(&mut context, true, false);
++        reset_mock(true, false, false, false, false);
++        TEST_EXECUTIONS.with(|runs| runs.set(0));
++        assert_eq!(run_mock_props(&mut context), want_sum_ro);
++        let state = mock_snapshot().unwrap();
++        assert_eq!((state.x, state.z), (want_x_ro, want_z_ro));
++        assert_eq!(state.write_attempts, 0);
++        assert_eq!(TEST_EXECUTIONS.with(|runs| runs.get()), 0);
++
++        reset_mock(true, true, false, true, false);
++        TEST_EXECUTIONS.with(|runs| runs.set(0));
++        assert_eq!(run_mock_props(&mut context), want_sum);
++        let state = mock_snapshot().unwrap();
++        assert_eq!((state.x, state.z), (want_x, want_z));
++        assert_eq!(state.write_attempts, 0);
++        assert_eq!(TEST_EXECUTIONS.with(|runs| runs.get()), 0);
++    }
++
++    #[test]
++    fn host_prop_lease_writeback_failure_bails_and_rolls_back() {
++        let (mut context, _root, _child) = mock_context();
++        let (want_sum, want_x, want_z) = reference_result(&mut context, true, true);
++        reset_mock(true, true, false, false, true);
++        TEST_EXECUTIONS.with(|runs| runs.set(0));
++        assert_eq!(run_mock_props(&mut context), want_sum);
++        let state = mock_snapshot().unwrap();
++        assert_eq!((state.x, state.z), (want_x, want_z));
++        assert!(state.write_attempts >= 2, "plan writeback must attempt");
++        assert_eq!(TEST_EXECUTIONS.with(|runs| runs.get()), 0);
++    }
+ }

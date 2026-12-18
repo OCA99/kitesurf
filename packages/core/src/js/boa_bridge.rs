@@ -13,7 +13,7 @@ use boa_engine::{
     builtins::{
         object::OrdinaryObject,
         promise::ResolvingFunctions,
-        proxy::{HostProxyTraps, Proxy as BoaProxy},
+        proxy::{HostPropLeaseVal, HostProxyTraps, Proxy as BoaProxy},
     },
     job::{Job, NativeAsyncJob, PromiseJob},
     js_string,
@@ -4480,6 +4480,24 @@ fn resolve_boa_key_id(key: &JsString) -> Option<u32> {
     Some(id)
 }
 
+// Pure lookup for a key already interned by an earlier interpreter iteration.
+fn lookup_boa_key_id(key: &JsString) -> Option<u32> {
+    if key.len() > BOA_KEY_IDS_MAX_LEN {
+        return None;
+    }
+    let slot = boa_key_cache_index(key);
+    if let Some(id) = BOA_KEY_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        match &cache[slot] {
+            Some((cached, id)) if cached == key => Some(*id),
+            _ => None,
+        }
+    }) {
+        return Some(id);
+    }
+    BOA_KEY_IDS.with(|m| m.borrow().get(key).copied())
+}
+
 fn boa_key_string_by_id(id: u32) -> Option<JsString> {
     BOA_KEY_BY_ID.with(|v| v.borrow().get(id as usize).cloned())
 }
@@ -7454,6 +7472,77 @@ fn host_trap_get_named_pure(
     })
 }
 
+// Active host property lease read for pure numeric loops; no V8 call or allocation.
+#[inline(never)]
+fn host_trap_read_prop_lease(target: &JsObject, key: &JsString) -> Option<HostPropLeaseVal> {
+    if V8_RELEASE_PENDING.with(Cell::get)
+        || !value_leases_live()
+        || dom_fastpath::has_brands()
+        || (key.len() == 6 && key == &js_string!("length"))
+    {
+        return None;
+    }
+    let key_id = lookup_boa_key_id(key)?;
+    let slot = lease_slot(read_v8_handle_slots(target)?)?;
+    let epoch = boa_to_v8_epoch();
+    if epoch == 0 {
+        return None;
+    }
+    let idx = PROP_LEASES.with(|cell| cell.borrow().resolve_entry_idx(slot, key_id, epoch))?;
+    let (tag, bits, flags) =
+        PROP_LEASES.with(|cell| cell.borrow().read_entry_at(idx, slot, key_id, epoch))?;
+    if flags & (PROP_FLAG_VIRTUAL | PROP_FLAG_INHERITED) != 0 {
+        return None;
+    }
+    match tag {
+        LV_NUM => Some(HostPropLeaseVal::Number {
+            val: f64::from_bits(bits),
+            writable: flags & PROP_FLAG_WRITABLE != 0,
+            lease_key: (slot, key_id, idx),
+        }),
+        LV_TRUE => Some(HostPropLeaseVal::Bool(true)),
+        LV_FALSE => Some(HostPropLeaseVal::Bool(false)),
+        LV_STR => {
+            let string = cached_boa_string(bits as u32)?;
+            Some(HostPropLeaseVal::StrLen(u32::try_from(string.len()).ok()?))
+        }
+        LV_BOA_STR => {
+            let aux = PROP_LEASES
+                .with(|cell| cell.borrow().read_entry_aux_at(idx, slot, key_id, epoch))?;
+            let string = boa_lease_string_get(aux)?;
+            Some(HostPropLeaseVal::StrLen(u32::try_from(string.len()).ok()?))
+        }
+        LV_OBJ => {
+            if CC_ACTIVE.with(Cell::get) || V8_RELEASE_PENDING.with(Cell::get) {
+                return None;
+            }
+            weak_boa_get(bits).map(HostPropLeaseVal::Object)
+        }
+        _ => None,
+    }
+}
+
+// Writes one final numeric property lease back after a pure numeric loop.
+#[inline(never)]
+fn host_trap_write_prop_lease_num(v8_slot: u32, key_id: u32, entry_idx: usize, val: f64) -> bool {
+    if V8_RELEASE_PENDING.with(Cell::get) {
+        return false;
+    }
+    let epoch = boa_to_v8_epoch();
+    if epoch == 0 {
+        return false;
+    }
+    let written = PROP_LEASES.with(|cell| {
+        cell.borrow()
+            .write_num_at(entry_idx, v8_slot, key_id, epoch, val)
+    });
+    if written {
+        boa_lease_mark_dirty();
+        bump_proto_key_gen(key_id);
+    }
+    written
+}
+
 // Named direct `[[Get]]`: the bytecode receiver is the proxy itself, so no inherited
 // receiver test or `PropertyKey` clone is needed; the key id rides in the caller's IC.
 #[inline(never)]
@@ -10305,6 +10394,8 @@ fn make_proxy_handler(callable: bool, proto: &Option<JsObject>) -> JsObject {
             for_in_keys: Some(host_trap_for_in_keys),
             for_in_epoch: Some(boa_to_v8_for_in_epoch),
             with_numeric_leases: Some(super::index_lease::with_numeric_leases),
+            read_prop_lease: Some(host_trap_read_prop_lease),
+            write_prop_lease_num: Some(host_trap_write_prop_lease_num),
             instance_of: Some(host_trap_instance_of),
             ..HostProxyTraps::default()
         },
