@@ -1088,8 +1088,10 @@ let __ksBoaLeaseInherited = false;
 let __ksProtoMethodLeaseCount = 0;
 let __ksLastLeaseHandle = -1;
 let __ksLastLease = null;
+let __ksProtoMethodWrappers = null;
 function __ksClearBoaLeases() {
   __ksMapClearFn(__ksBoaLease);
+  if (__ksProtoMethodWrappers !== null) __ksMapClearFn(__ksProtoMethodWrappers);
   __ksBoaLeaseInherited = false;
   __ksProtoMethodLeaseCount = 0;
   __ksLastLeaseHandle = -1;
@@ -1609,12 +1611,63 @@ __ksFnMagicDesc.writable = true;
 __ksFnMagicDesc.enumerable = true;
 __ksFnMagicDesc.configurable = true;
 let __ksMethodShims = null;
-function __ksBoaMethodWrapper(fnHandle, recvHandle, name) {
+function __ksMethodDispatchShims() {
   if (__ksMethodShims === null) {
     __ksBindRawWasm();
     __ksMethodShims = __ks_bridge_tramp_shims()[2];
   }
-  const md = __ksMethodShims;
+  return __ksMethodShims;
+}
+function __ksBoaMethodCall5(fnHandle, recvHandle, thisArg, a0, a1, a2, a3, a4) {
+  if (thisArg === __ksBridgeGlobal) thisArg = undefined;
+  let thisTag;
+  let thisNum;
+  if (thisArg === undefined) {
+    thisTag = 10;
+    thisNum = recvHandle;
+  } else if (typeof thisArg === "number") {
+    thisTag = 4;
+    thisNum = thisArg;
+  } else {
+    thisTag = __ksValTag(thisArg);
+    thisNum = thisTag >= 10 && thisTag <= 13 ? __ksArgHandle : thisTag === 4 ? thisArg : 0;
+  }
+  const t0 = typeof a0 === "number" ? 4 : __ksValTag(a0);
+  const n0 = t0 >= 10 && t0 <= 13 ? __ksArgHandle : t0 === 4 ? a0 : 0;
+  const t1 = typeof a1 === "number" ? 4 : __ksValTag(a1);
+  const n1 = t1 >= 10 && t1 <= 13 ? __ksArgHandle : t1 === 4 ? a1 : 0;
+  const t2 = typeof a2 === "number" ? 4 : __ksValTag(a2);
+  const n2 = t2 >= 10 && t2 <= 13 ? __ksArgHandle : t2 === 4 ? a2 : 0;
+  const t3 = typeof a3 === "number" ? 4 : __ksValTag(a3);
+  const n3 = t3 >= 10 && t3 <= 13 ? __ksArgHandle : t3 === 4 ? a3 : 0;
+  const t4 = typeof a4 === "number" ? 4 : __ksValTag(a4);
+  const n4 = t4 >= 10 && t4 <= 13 ? __ksArgHandle : t4 === 4 ? a4 : 0;
+  if (!(__ksScalarTag(thisTag) && __ksScalarTag(t0) && __ksScalarTag(t1) &&
+      __ksScalarTag(t2) && __ksScalarTag(t3) && __ksScalarTag(t4))) {
+    return __ksMethodDispatchShims().mv(
+      fnHandle,
+      recvHandle,
+      [a0, a1, a2, a3, a4],
+      thisArg,
+    );
+  }
+  const tags =
+    thisTag | (t0 << 4) | (t1 << 8) | (t2 << 12) | (t3 << 16) | (t4 << 20);
+  const r = __ksCallS5(fnHandle, tags, thisNum, n0, n1, n2, n3, n4);
+  if (r === r) return r;
+  const meta = __ksMetaIdx();
+  if ((getUint32ArrayMemory0()[meta + 2] & 15) === 10) {
+    return __ksMethodDispatchShims().mv(
+      fnHandle,
+      recvHandle,
+      [a0, a1, a2, a3, a4],
+      thisArg,
+    );
+  }
+  return __ksV8Ret(r);
+}
+function __ksBoaMethodWrapper(fnHandle, recvHandle, name) {
+  const md = __ksMethodDispatchShims();
   const m0 = md.m0;
   const m1 = md.m1;
   const m2 = md.m2;
@@ -1630,6 +1683,18 @@ function __ksBoaMethodWrapper(fnHandle, recvHandle, name) {
       case 3:
         return m3(fnHandle, recvHandle, this, arguments[0], arguments[1], arguments[2]);
       default:
+        if (arguments.length === 5) {
+          return __ksBoaMethodCall5(
+            fnHandle,
+            recvHandle,
+            this,
+            arguments[0],
+            arguments[1],
+            arguments[2],
+            arguments[3],
+            arguments[4],
+          );
+        }
         return md.mv(fnHandle, recvHandle, __ksArraySliceFn(arguments), this);
     }
   };
@@ -1639,6 +1704,128 @@ function __ksBoaMethodWrapper(fnHandle, recvHandle, name) {
   __ksReflectDefine(f, "__ks_boa_handle_unwrap_7f2a__", __ksFnMagicDesc);
   __ksWmSetFn(__ksOurV8, f, fnHandle);
   return f;
+}
+function __ksProtoMethodWrapper(fnHandle, recvHandle, name) {
+  if (__ksProtoMethodWrappers === null) __ksProtoMethodWrappers = new __ksMapCtor();
+  let entry = __ksMapGetFn(__ksProtoMethodWrappers, fnHandle);
+  let fn;
+  if (entry !== undefined && entry.name === name) {
+    fn = entry.weak !== null ? __ksWeakRefDerefFn(entry.weak) : entry.fn;
+  }
+  if (fn === undefined) {
+    const md = __ksMethodDispatchShims();
+    const m0 = md.m0;
+    const m1 = md.m1;
+    const m2 = md.m2;
+    const m3 = md.m3;
+    const slot = { name: name, recv: recvHandle, weak: null, fn: null };
+    const f = function () {
+      let t = this;
+      if (t === __ksBridgeGlobal) t = undefined;
+      let rh = slot.recv;
+      if (t !== undefined && t !== null && (typeof t === "object" || typeof t === "function")) {
+        const h = __ksWmGetFn(__ksOurV8, t);
+        if (h !== undefined) rh = h;
+      }
+      switch (arguments.length) {
+        case 0:
+          return m0(fnHandle, rh, t);
+        case 1:
+          return m1(fnHandle, rh, t, arguments[0]);
+        case 2:
+          return m2(fnHandle, rh, t, arguments[0], arguments[1]);
+        case 3:
+          return m3(fnHandle, rh, t, arguments[0], arguments[1], arguments[2]);
+        default:
+          if (arguments.length === 5) {
+            return __ksBoaMethodCall5(
+              fnHandle,
+              rh,
+              t,
+              arguments[0],
+              arguments[1],
+              arguments[2],
+              arguments[3],
+              arguments[4],
+            );
+          }
+          return md.mv(fnHandle, rh, __ksArraySliceFn(arguments), t);
+      }
+    };
+    __ksFnNameDesc.value = name;
+    __ksReflectDefine(f, "name", __ksFnNameDesc);
+    __ksFnMagicDesc.value = fnHandle;
+    __ksReflectDefine(f, "__ks_boa_handle_unwrap_7f2a__", __ksFnMagicDesc);
+    __ksWmSetFn(__ksOurV8, f, fnHandle);
+    slot.fn = f;
+    if (__ksWeakRefCtor !== null) slot.weak = new __ksWeakRefCtor(f);
+    entry = slot;
+    __ksMapSetFn(__ksProtoMethodWrappers, fnHandle, entry);
+    fn = f;
+  } else {
+    entry.recv = recvHandle;
+  }
+  if (__ksFinalReg !== undefined && __ksFinalReg !== null) {
+    __ksDirectCall(__ksFrRegister, __ksFinalReg, fn, 4503599627370496 + fnHandle);
+  }
+  return fn;
+}
+function __ks_boa_lease_delete_key(handle, key) {
+  let safe = true;
+  if (__ksMapSizeFn(__ksBoaLease) !== 0) {
+    __ksMapForEachFn(__ksBoaLease, function (other) {
+      if (!safe || other.handle === handle) return;
+      if (other.protoSet && other.proto !== undefined && other.proto !== null) {
+        const p = __ksWeakRefDerefFn(other.proto);
+        if (p !== undefined && __ksWmGetFn(__ksOurV8, p) === handle) {
+          safe = false;
+          return;
+        }
+      }
+      if (other.flags !== null) {
+        for (const keyId in other.flags) {
+          const fl = other.flags[keyId];
+          if (fl !== undefined && (fl & 3) !== 0 && (fl & 32) === 0) {
+            safe = false;
+            return;
+          }
+        }
+      }
+    });
+  }
+  if (!safe) return false;
+  const lease = __ksLeaseForHandle(handle);
+  if (lease === undefined) return true;
+  lease.idxBuf = null;
+  lease.idxKind = 0;
+  lease.idxLen = 0;
+  lease.idxDirty = false;
+  lease.idxTried = true;
+  if (typeof key === "string") {
+    if (lease.newVals !== null && __ksHasOwnFn(lease.newVals, key)) {
+      __ksReflectDelete(lease.newVals, key);
+    }
+    const keyId = __ksKeyIdObj[key];
+    if (keyId !== undefined) {
+      if (lease.flags !== null && lease.flags[keyId] !== undefined) {
+        __ksReflectDelete(lease.flags, keyId);
+        if (lease.count > 0) lease.count -= 1;
+      }
+      if (lease.vals !== null && lease.vals[keyId] !== undefined) {
+        __ksReflectDelete(lease.vals, keyId);
+      }
+    }
+    if (lease.keys !== null) lease.keys = null;
+  } else {
+    if (lease.syms !== null && __ksMapGetFn(lease.syms, key) !== undefined) {
+      __ksMapDeleteFn(lease.syms, key);
+      if (lease.symCount > 0) lease.symCount -= 1;
+    }
+    if (lease.newVals !== null && __ksHasOwnFn(lease.newVals, key)) {
+      __ksReflectDelete(lease.newVals, key);
+    }
+  }
+  return true;
 }
 let __ksConstructPackIdxCache = -1;
 function __ksConstructPackIdx() {
@@ -1783,13 +1970,7 @@ function __ksHydrateNewObject(handle, idx, count) {
       protoMethods += 1;
     } else if (tag === 7) {
       const fnHandle = mem[base + 1] + mem[base + 2] * 4294967296;
-      value = __ksBoaMethodWrapper(fnHandle, handle, key);
-      __ksDirectCall(
-        __ksFrRegister,
-        __ksFinalReg,
-        value,
-        4503599627370496 + fnHandle,
-      );
+      value = __ksProtoMethodWrapper(fnHandle, handle, key);
       protoMethods += 1;
     } else return;
     values[key] = value;

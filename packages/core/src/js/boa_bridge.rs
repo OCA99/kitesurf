@@ -6368,12 +6368,12 @@ fn scalar_call_tag(tag: u32) -> bool {
         || tag == ARG_TAG_CACHED_STR
 }
 
-fn scratch_call_args(args: &[BoaValue]) -> Option<([u32; 3], [f64; 3])> {
-    if args.is_empty() || args.len() > 3 {
+fn scratch_call_args(args: &[BoaValue]) -> Option<([u32; 5], [f64; 5])> {
+    if args.is_empty() || args.len() > 5 {
         return None;
     }
-    let mut tags = [0; 3];
-    let mut nums = [0.0; 3];
+    let mut tags = [0; 5];
+    let mut nums = [0.0; 5];
     let mut offset = 0usize;
     for (i, arg) in args.iter().enumerate() {
         match arg.variant() {
@@ -6417,7 +6417,7 @@ fn scratch_call_args(args: &[BoaValue]) -> Option<([u32; 3], [f64; 3])> {
     Some((tags, nums))
 }
 
-fn write_scratch_call_args(args: &[BoaValue], tags: &[u32; 3], nums: &mut [f64; 3]) {
+fn write_scratch_call_args(args: &[BoaValue], tags: &[u32; 5], nums: &mut [f64; 5]) {
     for (i, arg) in args.iter().enumerate() {
         if tags[i] == ARG_SCRATCH_UTF16_VALID
             || tags[i] == ARG_SCRATCH_ASCII
@@ -6500,7 +6500,40 @@ fn host_trap_call_fused(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
-    flush_dirty_boa_to_v8_if_any();
+    if !args.is_empty() && args.len() <= 3 && args.iter().any(BoaValue::is_string) {
+        if let Some((arg_tags, mut nums)) = scratch_call_args(args) {
+            flush_dirty_boa_to_v8_if_any();
+            let (this_tag, this_num, _this_v8) = classify_call_this(this_arg, this_handle, ctx);
+            if scalar_call_tag(this_tag) {
+                let mut tags = this_tag;
+                for (i, &arg_tag) in arg_tags[..args.len()].iter().enumerate() {
+                    tags |= arg_tag << (4 * (i + 1));
+                }
+                let r = with_v8(ctx, || {
+                    // with_v8 may flush leases into this buffer before it invokes the closure.
+                    write_scratch_call_args(args, &arg_tags, &mut nums);
+                    match args.len() {
+                        1 => __ks_v8_call_s1(fn_slot, tags, this_num, nums[0]),
+                        2 => __ks_v8_call_s2(fn_slot, tags, this_num, nums[0], nums[1]),
+                        3 => __ks_v8_call_s3(
+                            fn_slot,
+                            tags,
+                            this_num,
+                            nums[0],
+                            nums[1],
+                            nums[2],
+                        ),
+                        _ => unreachable!("scratch arguments require one to three arguments"),
+                    }
+                });
+                clear_prehydrate();
+                if r.is_nan() && host_slot_miss() {
+                    return host_trap_call_fallback(fn_handle, this_handle, this_arg, args, ctx);
+                }
+                return host_call_finish(r, ctx);
+            }
+        }
+    }
     let (this_tag, this_num, this_v8) = classify_call_this(this_arg, this_handle, ctx);
     let r = match args {
         [] => {
@@ -7249,6 +7282,34 @@ fn host_trap_call(
         if let Some(fn_slot) = fast_v8_slot(fn_handle) {
             let (this_tag, this_num, _) = classify_call_this(this_arg, this_handle, ctx);
             if scalar_call_tag(this_tag) {
+                if args.iter().any(BoaValue::is_string) {
+                    if let Some((arg_tags, mut nums)) = scratch_call_args(args) {
+                        let mut tags = this_tag;
+                        for (i, &arg_tag) in arg_tags[..args.len()].iter().enumerate() {
+                            tags |= arg_tag << (4 * (i + 1));
+                        }
+                        let r = with_v8(ctx, || {
+                            write_scratch_call_args(args, &arg_tags, &mut nums);
+                            if args.len() == 4 {
+                                __ks_v8_call_s4(
+                                    fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3],
+                                )
+                            } else {
+                                __ks_v8_call_s5(
+                                    fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3],
+                                    nums[4],
+                                )
+                            }
+                        });
+                        clear_prehydrate();
+                        if r.is_nan() && host_slot_miss() {
+                            return host_trap_call_fallback(
+                                fn_handle, this_handle, this_arg, args, ctx,
+                            );
+                        }
+                        return host_call_finish(r, ctx);
+                    }
+                }
                 if let Some((arg_tags, nums, pins)) = classify_long_scalar_args(args, ctx) {
                     let tags = this_tag | (arg_tags << 4);
                     prehydrate_call_args(args, &pins[..args.len()], ctx);
@@ -7496,6 +7557,29 @@ fn host_trap_call_method_long(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
+    if args.iter().any(BoaValue::is_string) {
+        if let Some((arg_tags, mut nums)) = scratch_call_args(args) {
+            let mut tags = 0u32;
+            for (i, &arg_tag) in arg_tags[..args.len()].iter().enumerate() {
+                tags |= arg_tag << (4 * i);
+            }
+            let r = with_v8(ctx, || {
+                write_scratch_call_args(args, &arg_tags, &mut nums);
+                if args.len() == 4 {
+                    __ks_v8_call_method_s4(slot, key_id, tags, nums[0], nums[1], nums[2], nums[3])
+                } else {
+                    __ks_v8_call_method_s5(
+                        slot, key_id, tags, nums[0], nums[1], nums[2], nums[3], nums[4],
+                    )
+                }
+            });
+            clear_prehydrate();
+            if r.is_nan() && host_slot_miss() {
+                return host_trap_call_method_general(handle, key_js, args, ctx);
+            }
+            return finish_host_call_method(r, ctx);
+        }
+    }
     let Some((tags, nums, pins)) = classify_long_scalar_args(args, ctx) else {
         return host_trap_call_method_general(handle, key_js, args, ctx);
     };
@@ -10873,6 +10957,7 @@ extern "C" {
     fn __ks_bridge_maps() -> JsValue;
     fn __ks_boa_lease_flush();
     fn __ks_boa_lease_flush_dirty();
+    fn __ks_boa_lease_delete_key(handle: f64, key: &JsValue) -> bool;
     fn __ks_v8_hint_reset();
     fn __ks_v8_mirror_set(slot: u32, v: &JsValue) -> bool;
     fn __ks_bridge_set_intrinsic_protos(protos: &WeakMap);
@@ -13077,7 +13162,7 @@ pub(crate) fn bridge_shim_set(
 }
 
 fn shim_delete(target: JsValue, key: JsValue) -> JsValue {
-    __ks_boa_lease_flush();
+    __ks_boa_lease_flush_dirty();
     let Some(handle) = target_handle_get(&target) else {
         return JsValue::from_bool(false);
     };
@@ -13093,9 +13178,21 @@ fn shim_delete(target: JsValue, key: JsValue) -> JsValue {
         } else {
             PropertyKey::from(JsString::from(key.as_string().unwrap_or_default().as_str()))
         };
+        let scoped = o.is_ordinary()
+            && !o.is_array()
+            && !o.is::<BoaProxy>()
+            && o.try_borrow()
+                .ok()
+                .and_then(|b| b.properties().get(&pk))
+                .is_some_and(|d| d.configurable() == Some(true));
         let ok = o.delete_property_or_throw(pk, ctx).unwrap_or(false);
-        if let (true, Some(shell)) = (ok, target.dyn_ref::<Object>()) {
-            let _ = Reflect::delete_property(shell, &key);
+        if ok {
+            if let Some(shell) = target.dyn_ref::<Object>() {
+                let _ = Reflect::delete_property(shell, &key);
+            }
+            if !scoped || !__ks_boa_lease_delete_key(handle as f64, &key) {
+                __ks_boa_lease_flush();
+            }
         }
         JsValue::from_bool(ok)
     })
