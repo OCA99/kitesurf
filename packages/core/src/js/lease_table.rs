@@ -5,6 +5,8 @@
 //! Flat epoch-guarded property lease table, free of Boa and wasm types for host tests.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+use std::cell::{Cell, RefCell};
+
 pub(crate) const LV_UNDEF: u8 = 0;
 pub(crate) const LV_NULL: u8 = 1;
 pub(crate) const LV_FALSE: u8 = 2;
@@ -203,71 +205,159 @@ pub(crate) struct LeaseHit {
     pub(crate) holder_slot: u32,
 }
 
+const ATTRS_FLAGS_SHIFT: u32 = 32;
+const ATTRS_TAG_SHIFT: u32 = 40;
+const ATTRS_META_SHIFT: u32 = 48;
+const ATTRS_FLAGS_MASK: u64 = 0xff << ATTRS_FLAGS_SHIFT;
+const ATTRS_TAG_MASK: u64 = 0xff << ATTRS_TAG_SHIFT;
+const ATTRS_META_MASK: u64 = 0xffff << ATTRS_META_SHIFT;
+
+// Four 64-bit words: packed identity, value bits, epoch/proto epoch, aux/flags/tag/meta.
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub(crate) struct PropLeaseEntry {
-    bits: u64,
-    slot: u32,
-    key_id: u32,
-    epoch: u32,
-    proto_epoch: u32,
-    aux: u32,
-    flags: u8,
-    tag: u8,
-    meta: u16,
+    id: Cell<u64>,
+    bits: Cell<u64>,
+    epoch_proto: Cell<u64>,
+    aux_attrs: Cell<u64>,
 }
 const _: () = assert!(std::mem::size_of::<PropLeaseEntry>() == 32);
 
 impl PropLeaseEntry {
     const EMPTY: Self = Self {
-        bits: 0,
-        slot: 0,
-        key_id: 0,
-        epoch: 0,
-        proto_epoch: 0,
-        aux: 0,
-        flags: 0,
-        tag: 0,
-        meta: 0,
+        id: Cell::new(0),
+        bits: Cell::new(0),
+        epoch_proto: Cell::new(0),
+        aux_attrs: Cell::new(0),
     };
 
     #[inline]
+    fn pack_id(slot: u32, key_id: u32) -> u64 {
+        (u64::from(slot) << 32) | u64::from(key_id)
+    }
+
+    #[inline]
+    fn key_id(&self) -> u32 {
+        self.id.get() as u32
+    }
+
+    #[inline]
+    fn slot(&self) -> u32 {
+        (self.id.get() >> 32) as u32
+    }
+
+    #[inline]
+    fn epoch(&self) -> u32 {
+        self.epoch_proto.get() as u32
+    }
+
+    #[inline]
+    fn raw_flags(&self) -> u8 {
+        (self.aux_attrs.get() >> ATTRS_FLAGS_SHIFT) as u8
+    }
+
+    #[inline]
+    fn raw_tag(&self) -> u8 {
+        (self.aux_attrs.get() >> ATTRS_TAG_SHIFT) as u8
+    }
+
+    #[inline]
+    fn meta_raw(&self) -> u16 {
+        (self.aux_attrs.get() >> ATTRS_META_SHIFT) as u16
+    }
+
+    #[inline]
+    fn set_tag(&self, tag: u8) {
+        let attrs = self.aux_attrs.get();
+        self.aux_attrs
+            .set((attrs & !ATTRS_TAG_MASK) | (u64::from(tag) << ATTRS_TAG_SHIFT));
+    }
+
+    #[inline]
+    fn set_flags(&self, flags: u8) {
+        let attrs = self.aux_attrs.get();
+        self.aux_attrs.set(
+            (attrs & !ATTRS_FLAGS_MASK) | (u64::from(flags) << ATTRS_FLAGS_SHIFT),
+        );
+    }
+
+    #[inline]
+    fn set_meta(&self, meta: u16) {
+        let attrs = self.aux_attrs.get();
+        self.aux_attrs.set(
+            (attrs & !ATTRS_META_MASK) | (u64::from(meta) << ATTRS_META_SHIFT),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init(
+        &self,
+        slot: u32,
+        key_id: u32,
+        bits: u64,
+        epoch: u32,
+        proto_epoch: u32,
+        aux: u32,
+        flags: u8,
+        tag: u8,
+        meta: u16,
+    ) {
+        self.id.set(Self::pack_id(slot, key_id));
+        self.bits.set(bits);
+        self.epoch_proto
+            .set(u64::from(epoch) | (u64::from(proto_epoch) << 32));
+        self.aux_attrs.set(
+            u64::from(aux)
+                | (u64::from(flags) << ATTRS_FLAGS_SHIFT)
+                | (u64::from(tag) << ATTRS_TAG_SHIFT)
+                | (u64::from(meta) << ATTRS_META_SHIFT),
+        );
+    }
+
+    fn clear(&self) {
+        self.id.set(0);
+        self.bits.set(0);
+        self.epoch_proto.set(0);
+        self.aux_attrs.set(0);
+    }
+
+    #[inline]
     fn val(&self) -> LeaseVal {
+        let attrs = self.aux_attrs.get();
         LeaseVal {
-            tag: self.tag & TAG_MASK,
-            aux: self.aux,
-            bits: self.bits,
+            tag: ((attrs >> ATTRS_TAG_SHIFT) as u8) & TAG_MASK,
+            aux: attrs as u32,
+            bits: self.bits.get(),
         }
     }
 
     #[inline]
     pub(crate) fn value_tag(&self) -> u8 {
-        self.tag & TAG_MASK
+        ((self.aux_attrs.get() >> ATTRS_TAG_SHIFT) as u8) & TAG_MASK
     }
 
     #[inline]
     pub(crate) fn bits(&self) -> u64 {
-        self.bits
+        self.bits.get()
     }
 
     #[inline]
     pub(crate) fn aux(&self) -> u32 {
-        self.aux
+        self.aux_attrs.get() as u32
     }
 
     #[inline]
     pub(crate) fn flags(&self) -> u8 {
-        self.flags & PROP_FLAG_VALUES
+        self.raw_flags() & PROP_FLAG_VALUES
     }
 
     #[inline]
     pub(crate) fn proto_epoch(&self) -> u32 {
-        self.proto_epoch
+        (self.epoch_proto.get() >> 32) as u32
     }
 
     #[inline]
     pub(crate) fn meta(&self) -> u16 {
-        self.meta
+        (self.aux_attrs.get() >> ATTRS_META_SHIFT) as u16
     }
 }
 
@@ -281,21 +371,33 @@ struct InheritedMeta {
 // Inherited-only generation and holder slots live in a small side table.
 pub(crate) struct PropLeaseTable {
     entries: [PropLeaseEntry; PROP_LEASE_ENTRIES],
-    dirty: Vec<u16>,
-    recorded: Vec<u16>,
-    inherited: Vec<InheritedMeta>,
-    inherited_free: Vec<u16>,
+    dirty: RefCell<Vec<u16>>,
+    recorded: RefCell<Vec<u16>>,
+    inherited: RefCell<Vec<InheritedMeta>>,
+    inherited_free: RefCell<Vec<u16>>,
 }
 
 impl PropLeaseTable {
     pub(crate) const fn new() -> Self {
         Self {
             entries: [const { PropLeaseEntry::EMPTY }; PROP_LEASE_ENTRIES],
-            dirty: Vec::new(),
-            recorded: Vec::new(),
-            inherited: Vec::new(),
-            inherited_free: Vec::new(),
+            dirty: RefCell::new(Vec::new()),
+            recorded: RefCell::new(Vec::new()),
+            inherited: RefCell::new(Vec::new()),
+            inherited_free: RefCell::new(Vec::new()),
         }
+    }
+
+    // Interior-mutable entries need no RefCell guard on the hot path; these keep
+    // `PROP_LEASES.with(|cell| cell.borrow()...)` call sites working unchanged.
+    #[inline]
+    pub(crate) fn borrow(&self) -> &Self {
+        self
+    }
+
+    #[inline]
+    pub(crate) fn borrow_mut(&self) -> &Self {
+        self
     }
 
     #[inline]
@@ -312,85 +414,92 @@ impl PropLeaseTable {
         key_id: u32,
         epoch: u32,
     ) -> Option<usize> {
+        let id = PropLeaseEntry::pack_id(slot, key_id);
         let e = &entries[base];
-        if e.key_id == key_id && e.slot == slot && e.epoch == epoch {
+        if e.id.get() == id && e.epoch() == epoch {
             return Some(base);
         }
         let e = &entries[base + 1];
-        if e.key_id == key_id && e.slot == slot && e.epoch == epoch {
+        if e.id.get() == id && e.epoch() == epoch {
             return Some(base + 1);
         }
         None
     }
 
-    fn release_meta(&mut self, idx: usize) {
-        let meta = self.entries[idx].meta;
+    fn release_meta(&self, idx: usize) {
+        let meta = self.entries[idx].meta_raw();
         if meta == 0 {
             return;
         }
-        self.entries[idx].meta = 0;
-        self.inherited[(meta - 1) as usize] = InheritedMeta {
+        self.entries[idx].set_meta(0);
+        self.inherited.borrow_mut()[(meta - 1) as usize] = InheritedMeta {
             key_gen: 0,
             holder_slot: 0,
         };
-        self.inherited_free.push(meta - 1);
+        self.inherited_free.borrow_mut().push(meta - 1);
     }
 
-    fn store_meta(&mut self, idx: usize, key_gen: u32, holder_slot: u32) -> bool {
-        let meta = self.entries[idx].meta;
+    fn store_meta(&self, idx: usize, key_gen: u32, holder_slot: u32) -> bool {
+        let meta = self.entries[idx].meta_raw();
         if meta != 0 {
-            self.inherited[(meta - 1) as usize] = InheritedMeta {
+            self.inherited.borrow_mut()[(meta - 1) as usize] = InheritedMeta {
                 key_gen,
                 holder_slot,
             };
             return true;
         }
-        let slot = if let Some(slot) = self.inherited_free.pop() {
-            self.inherited[slot as usize] = InheritedMeta {
-                key_gen,
-                holder_slot,
-            };
-            slot
-        } else {
-            if self.inherited.len() >= PROP_LEASE_ENTRIES {
-                return false;
+        let slot = {
+            let mut inherited = self.inherited.borrow_mut();
+            let mut free = self.inherited_free.borrow_mut();
+            if let Some(slot) = free.pop() {
+                inherited[slot as usize] = InheritedMeta {
+                    key_gen,
+                    holder_slot,
+                };
+                slot
+            } else {
+                if inherited.len() >= PROP_LEASE_ENTRIES {
+                    return false;
+                }
+                let slot = inherited.len() as u16;
+                inherited.push(InheritedMeta {
+                    key_gen,
+                    holder_slot,
+                });
+                slot
             }
-            let slot = self.inherited.len() as u16;
-            self.inherited.push(InheritedMeta {
-                key_gen,
-                holder_slot,
-            });
-            slot
         };
-        self.entries[idx].meta = slot + 1;
+        self.entries[idx].set_meta(slot + 1);
         true
     }
 
     #[inline]
-    fn mark_recorded(&mut self, idx: usize) {
-        let e = &mut self.entries[idx];
-        if e.tag & TAG_RECORDED != 0 {
+    fn mark_recorded(&self, idx: usize) {
+        let e = &self.entries[idx];
+        let tag = e.raw_tag();
+        if tag & TAG_RECORDED != 0 {
             return;
         }
-        e.tag |= TAG_RECORDED;
-        self.recorded.push(idx as u16);
+        e.set_tag(tag | TAG_RECORDED);
+        self.recorded.borrow_mut().push(idx as u16);
     }
 
-    fn clear_entry(&mut self, idx: usize) {
+    fn clear_entry(&self, idx: usize) {
         self.release_meta(idx);
-        self.entries[idx] = PropLeaseEntry::EMPTY;
+        self.entries[idx].clear();
     }
 
     fn choose_way(&self, base: usize, epoch: u32) -> Option<usize> {
         for way in 0..PROP_LEASE_WAYS {
             let e = &self.entries[base + way];
-            let reusable = e.key_id == 0 || (e.epoch != epoch && e.flags & PROP_FLAG_DIRTY == 0);
+            let reusable =
+                e.key_id() == 0 || (e.epoch() != epoch && e.raw_flags() & PROP_FLAG_DIRTY == 0);
             if reusable {
                 return Some(base + way);
             }
         }
         for way in 0..PROP_LEASE_WAYS {
-            if self.entries[base + way].flags & PROP_FLAG_DIRTY == 0 {
+            if self.entries[base + way].raw_flags() & PROP_FLAG_DIRTY == 0 {
                 return Some(base + way);
             }
         }
@@ -398,16 +507,15 @@ impl PropLeaseTable {
     }
 
     #[inline]
-    pub(crate) fn find_hit(
-        &mut self,
-        slot: u32,
-        key_id: u32,
-        epoch: u32,
-    ) -> Option<&PropLeaseEntry> {
+    pub(crate) fn find_hit(&self, slot: u32, key_id: u32, epoch: u32) -> Option<&PropLeaseEntry> {
         let base = Self::base(slot, key_id);
         let idx = Self::find(&self.entries, base, slot, key_id, epoch)?;
-        self.entries[idx].tag |= TAG_HIT;
-        Some(&self.entries[idx])
+        let e = &self.entries[idx];
+        let tag = e.raw_tag();
+        if tag & TAG_HIT == 0 {
+            e.set_tag(tag | TAG_HIT);
+        }
+        Some(e)
     }
 
     #[inline]
@@ -419,26 +527,25 @@ impl PropLeaseTable {
     #[inline]
     pub(crate) fn inherited_key_gen(&self, meta: u16) -> u32 {
         meta.checked_sub(1)
-            .and_then(|idx| self.inherited.get(usize::from(idx)))
-            .map_or(0, |m| m.key_gen)
+            .and_then(|idx| self.inherited.borrow().get(usize::from(idx)).map(|m| m.key_gen))
+            .unwrap_or(0)
     }
 
     #[inline]
-    pub(crate) fn lookup(
-        &mut self,
-        slot: u32,
-        key_id: u32,
-        epoch: u32,
-    ) -> Option<LeaseHit> {
-        let e = *self.find_hit(slot, key_id, epoch)?;
-        let flags = e.flags & PROP_FLAG_VALUES;
+    pub(crate) fn lookup(&self, slot: u32, key_id: u32, epoch: u32) -> Option<LeaseHit> {
+        let e = self.find_hit(slot, key_id, epoch)?;
+        let flags = e.flags();
         if flags & PROP_FLAG_INHERITED != 0 {
-            if e.meta != 0 {
-                let meta = self.inherited[(e.meta - 1) as usize];
+            let meta = e.meta();
+            if meta != 0 {
+                let meta = {
+                    let inherited = self.inherited.borrow();
+                    inherited[(meta - 1) as usize]
+                };
                 return Some(LeaseHit {
                     val: e.val(),
                     flags,
-                    proto_epoch: e.proto_epoch,
+                    proto_epoch: e.proto_epoch(),
                     key_gen: meta.key_gen,
                     holder_slot: meta.holder_slot,
                 });
@@ -446,7 +553,7 @@ impl PropLeaseTable {
             return Some(LeaseHit {
                 val: e.val(),
                 flags,
-                proto_epoch: e.proto_epoch,
+                proto_epoch: e.proto_epoch(),
                 key_gen: 0,
                 holder_slot: 0,
             });
@@ -454,9 +561,9 @@ impl PropLeaseTable {
         Some(LeaseHit {
             val: e.val(),
             flags,
-            proto_epoch: e.proto_epoch,
+            proto_epoch: e.proto_epoch(),
             key_gen: 0,
-            holder_slot: e.slot,
+            holder_slot: e.slot(),
         })
     }
 
@@ -468,17 +575,48 @@ impl PropLeaseTable {
         let mut dirty_occupied = false;
         for way in 0..PROP_LEASE_WAYS {
             let e = &self.entries[base + way];
-            let reusable = e.key_id == 0 || (e.epoch != epoch && e.flags & PROP_FLAG_DIRTY == 0);
+            let reusable =
+                e.key_id() == 0 || (e.epoch() != epoch && e.raw_flags() & PROP_FLAG_DIRTY == 0);
             if reusable {
                 return false;
             }
-            dirty_occupied |= e.flags & PROP_FLAG_DIRTY != 0;
+            dirty_occupied |= e.raw_flags() & PROP_FLAG_DIRTY != 0;
         }
         dirty_occupied
     }
 
+    #[inline]
+    fn write_scalar(&self, idx: usize, val: LeaseVal, mark_recorded: bool) {
+        let e = &self.entries[idx];
+        let attrs = e.aux_attrs.get();
+        let flags = (attrs >> ATTRS_FLAGS_SHIFT) as u8;
+        let tag = (((attrs >> ATTRS_TAG_SHIFT) as u8) & !TAG_MASK) | (val.tag & TAG_MASK);
+        let mut flags_out = flags;
+        let mut listed_new = false;
+        if flags & PROP_FLAG_DIRTY == 0 {
+            flags_out |= PROP_FLAG_DIRTY;
+            if flags & PROP_FLAG_LISTED == 0 {
+                flags_out |= PROP_FLAG_LISTED;
+                listed_new = true;
+            }
+        }
+        e.aux_attrs.set(
+            u64::from(val.aux)
+                | (u64::from(flags_out) << ATTRS_FLAGS_SHIFT)
+                | (u64::from(tag) << ATTRS_TAG_SHIFT)
+                | (attrs & ATTRS_META_MASK),
+        );
+        e.bits.set(val.bits);
+        if listed_new {
+            self.dirty.borrow_mut().push(idx as u16);
+        }
+        if mark_recorded {
+            self.mark_recorded(idx);
+        }
+    }
+
     pub(crate) fn record(
-        &mut self,
+        &self,
         slot: u32,
         key_id: u32,
         flags: u8,
@@ -495,38 +633,48 @@ impl PropLeaseTable {
                 if !self.store_meta(idx, key_gen, holder_slot) {
                     return false;
                 }
-            } else if self.entries[idx].meta != 0 {
+            } else if self.entries[idx].meta_raw() != 0 {
                 self.release_meta(idx);
             }
-            let keep = self.entries[idx].tag & !TAG_MASK;
-            let e = &mut self.entries[idx];
-            e.flags = (flags & PROP_FLAG_VALUES) | (e.flags & (PROP_FLAG_LISTED | PROP_FLAG_DIRTY));
-            e.tag = (val.tag & TAG_MASK) | keep;
-            e.aux = val.aux;
-            e.bits = val.bits;
-            e.proto_epoch = proto_epoch;
+            let e = &self.entries[idx];
+            let attrs = e.aux_attrs.get();
+            let old_flags = (attrs >> ATTRS_FLAGS_SHIFT) as u8;
+            let keep = ((attrs >> ATTRS_TAG_SHIFT) as u8) & !TAG_MASK;
+            let new_flags =
+                (flags & PROP_FLAG_VALUES) | (old_flags & (PROP_FLAG_LISTED | PROP_FLAG_DIRTY));
+            let new_tag = (val.tag & TAG_MASK) | keep;
+            e.aux_attrs.set(
+                u64::from(val.aux)
+                    | (u64::from(new_flags) << ATTRS_FLAGS_SHIFT)
+                    | (u64::from(new_tag) << ATTRS_TAG_SHIFT)
+                    | (attrs & ATTRS_META_MASK),
+            );
+            e.bits.set(val.bits);
+            e.epoch_proto
+                .set(u64::from(epoch) | (u64::from(proto_epoch) << 32));
             self.mark_recorded(idx);
             return true;
         }
         let Some(idx) = self.choose_way(base, epoch) else {
             return false;
         };
-        if self.entries[idx].key_id != 0 {
+        if self.entries[idx].key_id() != 0 {
             self.release_meta(idx);
         }
-        self.entries[idx] = PropLeaseEntry {
-            bits: val.bits,
+        let e = &self.entries[idx];
+        e.init(
             slot,
             key_id,
+            val.bits,
             epoch,
             proto_epoch,
-            aux: val.aux,
-            flags: flags & PROP_FLAG_VALUES,
-            tag: val.tag & TAG_MASK,
-            meta: 0,
-        };
+            val.aux,
+            flags & PROP_FLAG_VALUES,
+            val.tag & TAG_MASK,
+            0,
+        );
         if inherited && !self.store_meta(idx, key_gen, holder_slot) {
-            self.entries[idx] = PropLeaseEntry::EMPTY;
+            e.clear();
             return false;
         }
         self.mark_recorded(idx);
@@ -535,7 +683,7 @@ impl PropLeaseTable {
 
     #[inline]
     pub(crate) fn try_set_scalar(
-        &mut self,
+        &self,
         slot: u32,
         key_id: u32,
         val: LeaseVal,
@@ -544,23 +692,14 @@ impl PropLeaseTable {
     ) -> Option<u8> {
         let base = Self::base(slot, key_id);
         if let Some(idx) = Self::find(&self.entries, base, slot, key_id, epoch) {
-            let e = &mut self.entries[idx];
-            if e.flags & (PROP_FLAG_VIRTUAL | PROP_FLAG_INHERITED) != 0 {
+            let flags = self.entries[idx].raw_flags();
+            if flags & (PROP_FLAG_VIRTUAL | PROP_FLAG_INHERITED) != 0 {
                 return None;
             }
-            if e.flags & PROP_FLAG_WRITABLE == 0 {
+            if flags & PROP_FLAG_WRITABLE == 0 {
                 return Some(0);
             }
-            e.tag = (e.tag & !TAG_MASK) | (val.tag & TAG_MASK);
-            e.aux = val.aux;
-            e.bits = val.bits;
-            if e.flags & PROP_FLAG_DIRTY == 0 {
-                e.flags |= PROP_FLAG_DIRTY;
-                if e.flags & PROP_FLAG_LISTED == 0 {
-                    e.flags |= PROP_FLAG_LISTED;
-                    self.dirty.push(idx as u16);
-                }
-            }
+            self.write_scalar(idx, val, false);
             return Some(1);
         }
         if !creatable() {
@@ -569,33 +708,33 @@ impl PropLeaseTable {
         let Some(idx) = self.choose_way(base, epoch) else {
             return None;
         };
-        if self.entries[idx].key_id != 0 {
+        if self.entries[idx].key_id() != 0 {
             self.release_meta(idx);
         }
-        self.entries[idx] = PropLeaseEntry {
-            bits: val.bits,
+        self.entries[idx].init(
             slot,
             key_id,
+            val.bits,
             epoch,
-            proto_epoch: 0,
-            aux: val.aux,
-            flags: PROP_FLAG_WRITABLE
+            0,
+            val.aux,
+            PROP_FLAG_WRITABLE
                 | PROP_FLAG_ENUMERABLE
                 | PROP_FLAG_CONFIGURABLE
                 | PROP_FLAG_NEW
                 | PROP_FLAG_DIRTY
                 | PROP_FLAG_LISTED,
-            tag: val.tag & TAG_MASK,
-            meta: 0,
-        };
-        self.dirty.push(idx as u16);
+            val.tag & TAG_MASK,
+            0,
+        );
+        self.dirty.borrow_mut().push(idx as u16);
         self.mark_recorded(idx);
         Some(2)
     }
 
     #[inline]
     pub(crate) fn update(
-        &mut self,
+        &self,
         slot: u32,
         key_id: u32,
         val: LeaseVal,
@@ -603,44 +742,34 @@ impl PropLeaseTable {
     ) -> Option<bool> {
         let base = Self::base(slot, key_id);
         let idx = Self::find(&self.entries, base, slot, key_id, epoch)?;
-        let e = &mut self.entries[idx];
-        if e.flags & (PROP_FLAG_VIRTUAL | PROP_FLAG_INHERITED) != 0 {
+        let flags = self.entries[idx].raw_flags();
+        if flags & (PROP_FLAG_VIRTUAL | PROP_FLAG_INHERITED) != 0 {
             return None;
         }
-        if e.flags & PROP_FLAG_WRITABLE == 0 {
+        if flags & PROP_FLAG_WRITABLE == 0 {
             return Some(false);
         }
-        e.tag = (e.tag & !TAG_MASK) | (val.tag & TAG_MASK);
-        e.aux = val.aux;
-        e.bits = val.bits;
-        if e.flags & PROP_FLAG_DIRTY == 0 {
-            e.flags |= PROP_FLAG_DIRTY;
-            if e.flags & PROP_FLAG_LISTED == 0 {
-                e.flags |= PROP_FLAG_LISTED;
-                self.dirty.push(idx as u16);
-            }
-        }
-        self.mark_recorded(idx);
+        self.write_scalar(idx, val, true);
         Some(true)
     }
 
-    pub(crate) fn remove(&mut self, slot: u32, key_id: u32, epoch: u32) {
+    pub(crate) fn remove(&self, slot: u32, key_id: u32, epoch: u32) {
         let base = Self::base(slot, key_id);
         let Some(idx) = Self::find(&self.entries, base, slot, key_id, epoch) else {
             return;
         };
-        if self.entries[idx].flags & PROP_FLAG_DIRTY == 0 {
+        if self.entries[idx].raw_flags() & PROP_FLAG_DIRTY == 0 {
             self.clear_entry(idx);
         }
     }
 
-    pub(crate) fn take_new(&mut self, slot: u32, key_id: u32, epoch: u32) -> bool {
+    pub(crate) fn take_new(&self, slot: u32, key_id: u32, epoch: u32) -> bool {
         let base = Self::base(slot, key_id);
         let Some(idx) = Self::find(&self.entries, base, slot, key_id, epoch) else {
             return false;
         };
-        let e = &self.entries[idx];
-        if e.flags & PROP_FLAG_DIRTY == 0 || e.flags & PROP_FLAG_NEW == 0 {
+        let flags = self.entries[idx].raw_flags();
+        if flags & PROP_FLAG_DIRTY == 0 || flags & PROP_FLAG_NEW == 0 {
             return false;
         }
         self.clear_entry(idx);
@@ -648,52 +777,65 @@ impl PropLeaseTable {
     }
 
     pub(crate) fn has_dirty_key(&self, key_id: u32, epoch: u32) -> bool {
-        self.dirty.iter().any(|&idx| {
+        self.dirty.borrow().iter().any(|&idx| {
             let e = &self.entries[usize::from(idx)];
-            e.key_id == key_id && e.epoch == epoch && e.flags & PROP_FLAG_DIRTY != 0
+            e.key_id() == key_id && e.epoch() == epoch && e.raw_flags() & PROP_FLAG_DIRTY != 0
         })
     }
 
-    pub(crate) fn take_dirty(&mut self) -> Vec<(u32, u32, LeaseVal)> {
-        let dirty = std::mem::take(&mut self.dirty);
+    pub(crate) fn take_dirty(&self) -> Vec<(u32, u32, LeaseVal)> {
+        let dirty = {
+            let mut dirty = self.dirty.borrow_mut();
+            std::mem::take(&mut *dirty)
+        };
         let mut out = Vec::with_capacity(dirty.len());
         for idx in dirty {
-            let e = &mut self.entries[usize::from(idx)];
-            e.flags &= !PROP_FLAG_LISTED;
-            if e.key_id == 0 || e.flags & PROP_FLAG_DIRTY == 0 {
+            let e = &self.entries[usize::from(idx)];
+            let raw = e.raw_flags();
+            let cleaned = raw & !PROP_FLAG_LISTED;
+            if e.key_id() == 0 || raw & PROP_FLAG_DIRTY == 0 {
+                e.set_flags(cleaned);
                 continue;
             }
-            e.flags &= !(PROP_FLAG_DIRTY | PROP_FLAG_NEW);
-            out.push((e.slot, e.key_id, e.val()));
+            e.set_flags(cleaned & !(PROP_FLAG_DIRTY | PROP_FLAG_NEW));
+            out.push((e.slot(), e.key_id(), e.val()));
         }
         out
     }
 
     // Recorded entries never read before invalidation become one-shot negatives.
-    pub(crate) fn recorded_unhit(&mut self, epoch: u32) -> Vec<(u32, u32)> {
-        let recorded = std::mem::take(&mut self.recorded);
+    pub(crate) fn recorded_unhit(&self, epoch: u32) -> Vec<(u32, u32)> {
+        let recorded = {
+            let mut recorded = self.recorded.borrow_mut();
+            std::mem::take(&mut *recorded)
+        };
         let mut out = Vec::new();
         for idx in recorded {
             let idx = usize::from(idx);
-            let e = &mut self.entries[idx];
-            if e.key_id == 0 || e.epoch != epoch || e.tag & TAG_RECORDED == 0 {
+            let e = &self.entries[idx];
+            let tag = e.raw_tag();
+            if e.key_id() == 0 || e.epoch() != epoch || tag & TAG_RECORDED == 0 {
                 continue;
             }
-            e.tag &= !TAG_RECORDED;
-            if e.tag & TAG_HIT == 0 && e.flags & PROP_FLAG_DIRTY == 0 {
-                out.push((e.slot, e.key_id));
+            let cleared = tag & !TAG_RECORDED;
+            e.set_tag(cleared);
+            if cleared & TAG_HIT == 0 && e.raw_flags() & PROP_FLAG_DIRTY == 0 {
+                out.push((e.slot(), e.key_id()));
                 self.release_meta(idx);
-                self.entries[idx] = PropLeaseEntry::EMPTY;
+                e.clear();
             }
         }
         out
     }
 
-    pub(crate) fn clear_recorded(&mut self) {
-        let recorded = std::mem::take(&mut self.recorded);
+    pub(crate) fn clear_recorded(&self) {
+        let recorded = {
+            let mut recorded = self.recorded.borrow_mut();
+            std::mem::take(&mut *recorded)
+        };
         for idx in recorded {
-            let e = &mut self.entries[usize::from(idx)];
-            e.tag &= !TAG_RECORDED;
+            let e = &self.entries[usize::from(idx)];
+            e.set_tag(e.raw_tag() & !TAG_RECORDED);
         }
     }
 
@@ -882,7 +1024,7 @@ mod tests {
 
     #[test]
     fn read_only_virtual_and_inherited_updates_decline() {
-        let mut table = PropLeaseTable::new();
+        let table = PropLeaseTable::new();
         table.record(1, 1, PROP_FLAG_ENUMERABLE, num(1), 1, 0, 0, 1);
         table.record(1, 2, ALL_FLAGS | PROP_FLAG_VIRTUAL, num(2), 1, 0, 0, 1);
         table.record(1, 3, ALL_FLAGS | PROP_FLAG_INHERITED, num(3), 1, 7, 5, 9);
@@ -900,7 +1042,7 @@ mod tests {
         table.record(1, 1, ALL_FLAGS | PROP_FLAG_INHERITED, num(1), 1, 3, 4, 9);
         table.remove(1, 1, 1);
         assert!(table.lookup(1, 1, 1).is_none());
-        assert_eq!(table.inherited_free.len(), 1);
+        assert_eq!(table.inherited_free.borrow().len(), 1);
         record_plain(&mut table, 2, 2, 5, 1);
         let hit = table.lookup(2, 2, 1).unwrap();
         assert_eq!(hit.holder_slot, 2);
@@ -908,7 +1050,7 @@ mod tests {
 
     #[test]
     fn new_property_leases_take_new_drops_pending_write() {
-        let mut table = PropLeaseTable::new();
+        let table = PropLeaseTable::new();
         assert_eq!(table.try_set_scalar(1, 5, num(9), 1, || false), None);
         assert_eq!(table.try_set_scalar(1, 5, num(9), 1, || true), Some(2));
         let hit = table.lookup(1, 5, 1).unwrap();
@@ -1073,5 +1215,79 @@ mod tests {
         assert!(!collision.seen_twice(1 + STR_SEEN_SLOTS as u64));
         assert!(!collision.seen_twice(1));
         assert!(collision.seen_twice(1));
+    }
+
+    #[test]
+    fn packed_identity_does_not_alias_swapped_or_high_slot_keys() {
+        let mut table = PropLeaseTable::new();
+        record_plain(&mut table, 1, 2, 11, 1);
+        record_plain(&mut table, 2, 1, 22, 1);
+        assert_eq!(table.lookup(1, 2, 1).unwrap().val.bits, 11);
+        assert_eq!(table.lookup(2, 1, 1).unwrap().val.bits, 22);
+        assert!(table.lookup(1, 1, 1).is_none());
+        assert!(table.lookup(2, 2, 1).is_none());
+
+        let mut high = PropLeaseTable::new();
+        record_plain(&mut high, u32::MAX, 7, 33, 1);
+        assert_eq!(high.lookup(u32::MAX, 7, 1).unwrap().val.bits, 33);
+        assert!(high.lookup(7, u32::MAX, 1).is_none());
+        assert!(high.lookup(u32::MAX, 8, 1).is_none());
+    }
+
+    #[test]
+    fn proto_epoch_survives_the_packed_epoch_word() {
+        let table = PropLeaseTable::new();
+        table.record(
+            3,
+            4,
+            ALL_FLAGS | PROP_FLAG_INHERITED,
+            num(5),
+            1,
+            0xdead_beef,
+            9,
+            10,
+        );
+        let hit = table.lookup(3, 4, 1).unwrap();
+        assert_eq!(hit.proto_epoch, 0xdead_beef);
+        assert_eq!((hit.key_gen, hit.holder_slot), (9, 10));
+        assert!(table.lookup(3, 4, 2).is_none());
+    }
+
+    #[test]
+    fn scalar_set_hit_preserves_identity_marks_and_coalesces_dirty() {
+        let mut table = PropLeaseTable::new();
+        record_plain(&mut table, 1, 1, 4, 1);
+        assert!(table.find_hit(1, 1, 1).is_some());
+        assert_eq!(table.try_set_scalar(1, 1, num(9), 1, || false), Some(1));
+        assert_eq!(table.try_set_scalar(1, 1, num(10), 1, || false), Some(1));
+        let hit = table.lookup(1, 1, 1).unwrap();
+        assert_eq!(hit.val.bits, 10);
+        assert_eq!(hit.holder_slot, 1);
+        assert!(table.recorded_unhit(1).is_empty(), "hit entry stays leased");
+        assert_eq!(table.take_dirty(), vec![(1, 1, num(10))]);
+        assert!(table.take_dirty().is_empty());
+        assert!(table.lookup(1, 1, 1).is_some());
+    }
+
+    #[test]
+    fn scalar_set_declines_read_only_virtual_and_inherited_entries() {
+        let read_only = PropLeaseTable::new();
+        read_only.record(1, 4, PROP_FLAG_ENUMERABLE, num(4), 1, 0, 0, 1);
+        assert_eq!(
+            read_only.try_set_scalar(1, 4, num(9), 1, || false),
+            Some(0)
+        );
+        let virtual_entry = PropLeaseTable::new();
+        virtual_entry.record(1, 5, ALL_FLAGS | PROP_FLAG_VIRTUAL, num(5), 1, 0, 0, 1);
+        assert_eq!(
+            virtual_entry.try_set_scalar(1, 5, num(9), 1, || false),
+            None
+        );
+        let inherited = PropLeaseTable::new();
+        inherited.record(1, 6, ALL_FLAGS | PROP_FLAG_INHERITED, num(6), 1, 7, 11, 9);
+        assert_eq!(
+            inherited.try_set_scalar(1, 6, num(9), 1, || false),
+            None
+        );
     }
 }

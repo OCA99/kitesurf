@@ -544,7 +544,7 @@ impl ProtoCache {
 }
 
 thread_local! {
-    static PROP_LEASES: RefCell<PropLeaseTable> = const { RefCell::new(PropLeaseTable::new()) };
+    static PROP_LEASES: PropLeaseTable = const { PropLeaseTable::new() };
     static BOA_LEASE_STRINGS: RefCell<Vec<JsString>> = const { RefCell::new(Vec::new()) };
     static NEG_LEASES: RefCell<NegLeaseTable> = const { RefCell::new(NegLeaseTable::new()) };
     static ENUM_LEASES: RefCell<EnumLeaseTable<JsString>> =
@@ -5088,6 +5088,11 @@ pub(super) fn read_v8_handle_slots(target: &JsObject) -> Option<u64> {
     if let Some(release) = target.downcast_ref::<KsV8Release>() {
         return Some(release.handle);
     }
+    read_v8_handle_sentinel(target)
+}
+
+#[inline(never)]
+fn read_v8_handle_sentinel(target: &JsObject) -> Option<u64> {
     KS_REL_KEY
         .with(|k| {
             own_data_with(target, k, |v| {
@@ -6828,7 +6833,7 @@ fn host_trap_get_named_pure(
         return None;
     }
     let key_id = cached_key_id.get();
-    if key_id == 0 || !value_leases_live() {
+    if key_id == 0 {
         return None;
     }
     let epoch = boa_to_v8_epoch();
@@ -6836,19 +6841,17 @@ fn host_trap_get_named_pure(
         return None;
     }
     let slot = lease_slot(read_v8_handle_slots(target)?)?;
-    PROP_LEASES.with(|cell| {
-        let mut table = cell.borrow_mut();
-        let (tag, aux, bits, inherited, proto_epoch, meta) = {
-            let entry = table.find_hit(slot, key_id, epoch)?;
-            (
-                entry.value_tag(),
-                entry.aux(),
-                entry.bits(),
-                entry.flags() & PROP_FLAG_INHERITED != 0,
-                entry.proto_epoch(),
-                entry.meta(),
-            )
-        };
+    // A matching epoch implies value leases are live: invalidation always bumps it.
+    PROP_LEASES.with(|table| {
+        let entry = table.find_hit(slot, key_id, epoch)?;
+        let (tag, aux, bits, inherited, proto_epoch, meta) = (
+            entry.value_tag(),
+            entry.aux(),
+            entry.bits(),
+            entry.flags() & PROP_FLAG_INHERITED != 0,
+            entry.proto_epoch(),
+            entry.meta(),
+        );
         if inherited {
             let key_gen = if meta != 0 {
                 table.inherited_key_gen(meta)
@@ -8457,16 +8460,19 @@ fn host_trap_set_named_pure(
     if epoch == 0 {
         return None;
     }
-    let outcome = PROP_LEASES.with(|cell| {
-        cell.borrow_mut()
-            .try_set_scalar(slot, key_id, val, epoch, || false)
+    let outcome = PROP_LEASES.with(|table| {
+        table.try_set_scalar(slot, key_id, val, epoch, || false)
     })?;
     match outcome {
         0 => Some(false),
         1 => {
-            BOA_TO_V8_STATE.with(|c| {
-                c.set(state | BOA_STATE_DIRTY | BOA_STATE_LIVE);
-            });
+            if state & (BOA_STATE_DIRTY | BOA_STATE_LIVE)
+                != (BOA_STATE_DIRTY | BOA_STATE_LIVE)
+            {
+                BOA_TO_V8_STATE.with(|c| {
+                    c.set(state | BOA_STATE_DIRTY | BOA_STATE_LIVE);
+                });
+            }
             if state & BOA_STATE_INHERITED != 0 {
                 bump_proto_key_gen(key_id);
             }
