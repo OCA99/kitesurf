@@ -269,6 +269,16 @@ pub(crate) fn ret_meta_load(word: usize) -> u32 {
     BRIDGE_RET_META[word].load(Ordering::Relaxed)
 }
 
+#[inline]
+pub(crate) fn ret_meta_set(word: usize, value: u32) {
+    BRIDGE_RET_META[word].store(value, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn v8_lease_state() -> u32 {
+    lease_state()
+}
+
 pub(crate) fn bridge_ret_meta_ptr() -> usize {
     BRIDGE_RET_META.as_ptr() as usize
 }
@@ -6729,13 +6739,14 @@ fn host_trap_get(
             let recv = inheriting_receiver_for_target(Some(receiver), target, handle, ctx);
             if recv.is_none() {
                 let is_length = key_js.len() == 6 && key_js == &js_string!("length");
-                let key_id = if is_length {
+                let is_byte_length = key_js.len() == 10 && key_js == &js_string!("byteLength");
+                let key_id = if is_length || is_byte_length {
                     None
                 } else {
                     resolve_boa_key_id(key_js)
                 };
                 let mut checked_lease = false;
-                if !is_length {
+                if !is_length && !is_byte_length {
                     if let (Some(slot), Some(key_id)) = (lease_slot(handle), key_id) {
                         checked_lease = true;
                         if let Some(v) = prop_lease_read_hit(slot, key_id, handle, target, ctx) {
@@ -6748,8 +6759,26 @@ fn host_trap_get(
                         if let Some(value) = super::index_lease::try_index_length(slot) {
                             return Ok(value);
                         }
+                        if !target.is_callable() {
+                            if let Some(value) = super::index_lease::try_probe_typed_len_props(
+                                handle, slot, false, ctx,
+                            ) {
+                                return Ok(value);
+                            }
+                        }
+                    } else if is_byte_length {
+                        if let Some(value) = super::index_lease::try_index_byte_length(slot) {
+                            return Ok(value);
+                        }
+                        if !target.is_callable() {
+                            if let Some(value) = super::index_lease::try_probe_typed_len_props(
+                                handle, slot, true, ctx,
+                            ) {
+                                return Ok(value);
+                            }
+                        }
                     }
-                    let key_id = if is_length {
+                    let key_id = if is_length || is_byte_length {
                         resolve_boa_key_id(key_js)
                     } else {
                         key_id
@@ -6870,6 +6899,7 @@ fn host_trap_get_named_direct(
         }
     }
     let is_length = key_js.len() == 6 && key_js == &js_string!("length");
+    let is_byte_length = key_js.len() == 10 && key_js == &js_string!("byteLength");
     let mut key_id = cached_key_id.get();
     if key_id == 0 {
         if let Some(id) = resolve_boa_key_id(key_js) {
@@ -6878,7 +6908,7 @@ fn host_trap_get_named_direct(
         }
     }
     let mut checked_lease = false;
-    if key_id != 0 && !is_length {
+    if key_id != 0 && !is_length && !is_byte_length {
         if let Some(slot) = lease_slot(handle) {
             checked_lease = true;
             if let Some(v) = prop_lease_try_negative(slot, key_id, key_js, handle, target, ctx)? {
@@ -6893,6 +6923,24 @@ fn host_trap_get_named_direct(
         if is_length {
             if let Some(value) = super::index_lease::try_index_length(slot) {
                 return Ok(value);
+            }
+            if !target.is_callable() {
+                if let Some(value) =
+                    super::index_lease::try_probe_typed_len_props(handle, slot, false, ctx)
+                {
+                    return Ok(value);
+                }
+            }
+        } else if is_byte_length {
+            if let Some(value) = super::index_lease::try_index_byte_length(slot) {
+                return Ok(value);
+            }
+            if !target.is_callable() {
+                if let Some(value) =
+                    super::index_lease::try_probe_typed_len_props(handle, slot, true, ctx)
+                {
+                    return Ok(value);
+                }
             }
         }
         if key_id != 0 {
