@@ -587,7 +587,7 @@ function parseDoctype(raw: string): ParsedSourceDoctype {
   const body = raw.slice("<!doctype".length, -1).trim();
   const fields = parseDoctypeFields(body);
   const parsed = body.match(
-    /^([^\s>]+)(?:\s+(PUBLIC|SYSTEM)\s+(?:"([^"]*)"|'([^']*)')(?:\s+(?:"([^"]*)"|'([^']*)'))?)?$/i,
+    /^([^\s>]+)(?:\s+(PUBLIC|SYSTEM)\s*(?:"([^"]*)"|'([^']*)')(?:\s*(?:"([^"]*)"|'([^']*)'))?)?$/i,
   );
   if (!parsed) return { markup: raw, ...fields };
 

@@ -60,8 +60,18 @@ describe("sourceDoctypeOf", () => {
     [
       '<!DOCTYPE html PUBLIC"id" "sys">',
       {
-        markup: '<!DOCTYPE html PUBLIC"id" "sys">',
+        markup: '<!DOCTYPE html PUBLIC "id" "sys">',
         end: 32,
+        name: "html",
+        publicId: "id",
+        systemId: "sys",
+      },
+    ],
+    [
+      '<!DOCTYPE html PUBLIC"id""sys">',
+      {
+        markup: '<!DOCTYPE html PUBLIC "id" "sys">',
+        end: 31,
         name: "html",
         publicId: "id",
         systemId: "sys",
