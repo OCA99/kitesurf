@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 16:50:10 +0000
+Subject: [PATCH] shape: avoid wasm32 sret on large-shape string lookup
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/object/shape/property_table.rs   | 86 ++++++++++++++++++++++++----
+ src/object/shape/shared_shape/mod.rs | 22 +++----
+ 2 files changed, 85 insertions(+), 23 deletions(-)
+
+diff --git a/src/object/shape/property_table.rs b/src/object/shape/property_table.rs
+index b482559..313969e 100644
+--- a/src/object/shape/property_table.rs
++++ b/src/object/shape/property_table.rs
+@@ -176,6 +176,17 @@ fn key_matches_string(candidate: &PropertyKey, query: &JsString) -> bool {
+     }
+ }
+
++/// Linear scan for a string key in a keys prefix, returning its slot.
++#[inline]
++pub(crate) fn find_string_slot(keys: &[(PropertyKey, Slot)], query: &JsString) -> Option<Slot> {
++    for (candidate, slot) in keys {
++        if key_matches_string(candidate, query) {
++            return Some(*slot);
++        }
++    }
++    None
++}
++
+ /// Compares keys for the cold duplicate and table-build checks.
+ #[inline(never)]
+ fn keys_equal(candidate: &PropertyKey, query: &PropertyKey) -> bool {
+@@ -348,8 +359,9 @@ impl PropertyTableInner {
+         }
+     }
+
+-    /// The string-key probe of [`Self::find_entry`], kept compact for the common property key.
+-    #[inline]
++    /// The string-key probe of [`Self::find_entry`], inlined so the `(pos, slot)` tuple stays
++    /// inside its out-of-line callers and never crosses an ABI boundary.
++    #[inline(always)]
+     fn find_entry_string(&self, query: &JsString, tag: u32) -> Option<(u32, Slot)> {
+         let mask = self.table.len() - 1;
+         let mut slot = (tag as usize) & mask;
+@@ -577,14 +589,7 @@ impl PropertyTableInner {
+         if limit <= LINEAR_LOOKUP_LIMIT || self.table.is_empty() {
+             let keys = &self.keys[..limit];
+             return match key {
+-                PropertyKey::String(query) => {
+-                    for (candidate, slot) in keys {
+-                        if key_matches_string(candidate, query) {
+-                            return Some(*slot);
+-                        }
+-                    }
+-                    None
+-                }
++                PropertyKey::String(query) => find_string_slot(keys, query),
+                 _ => get_within_non_string(keys, key),
+             };
+         }
+@@ -592,6 +597,21 @@ impl PropertyTableInner {
+             .and_then(|(pos, slot)| ((pos as usize) < limit).then_some(slot))
+     }
+
++    /// Lookup a string property among the first `limit` keys of the table; `SharedShape::lookup`
++    /// reaches this for large shapes, and inlining keeps the probe and slot return inside it.
++    #[inline(always)]
++    pub(crate) fn get_string_within(&self, query: &JsString, limit: u32) -> Option<Slot> {
++        if self.table.is_empty() {
++            let limit = (limit as usize).min(self.keys.len());
++            return find_string_slot(&self.keys[..limit], query);
++        }
++        let tag = hash_string_key(query);
++        match self.find_entry_string(query, tag) {
++            Some((pos, slot)) if (pos as usize) < (limit as usize) => Some(slot),
++            _ => None,
++        }
++    }
++
+     /// Lookup a property in the whole table.
+     #[inline]
+     pub(crate) fn get(&self, key: &PropertyKey) -> Option<(u32, Slot)> {
+@@ -1007,6 +1027,52 @@ mod tests {
+         assert!(table.get_within(&key("missing"), count).is_none());
+     }
+
++    #[test]
++    fn string_lookup_within_matches_generic_within() {
++        let count = 40u32;
++        let mut table = PropertyTableInner::default();
++        for i in 0..count {
++            table.insert(key(&format!("w{i}")), DATA);
++        }
++        assert!(!table.table.is_empty());
++
++        for i in 0..count {
++            let name = key(&format!("w{i}"));
++            let PropertyKey::String(query) = &name else {
++                unreachable!("a word key stays a string");
++            };
++            for limit in 0..=count + 4 {
++                assert_eq!(
++                    table.get_string_within(query, limit),
++                    table.get_within(&name, limit),
++                    "key at {i} with limit {limit}"
++                );
++            }
++        }
++        let missing = key("missing");
++        let PropertyKey::String(query) = &missing else {
++            unreachable!("a word key stays a string");
++        };
++        for limit in [0u32, 4, 9, 16, 40, 100] {
++            assert_eq!(
++                table.get_string_within(query, limit),
++                None,
++                "missing key with limit {limit}"
++            );
++        }
++
++        // Negative control: the small-table linear fallback agrees with `get_within`.
++        let mut small = PropertyTableInner::default();
++        small.insert(key("alpha"), DATA);
++        let alpha = key("alpha");
++        let PropertyKey::String(query) = &alpha else {
++            unreachable!("a word key stays a string");
++        };
++        assert_eq!(small.get_string_within(query, 1), Some(small.keys[0].1));
++        assert_eq!(small.get_string_within(query, 0), None);
++        assert_eq!(small.get_string_within(query, 7), Some(small.keys[0].1));
++    }
++
+     #[test]
+     fn clone_count_preserves_order_slots_and_table() {
+         let mut table = PropertyTableInner::default();
+diff --git a/src/object/shape/shared_shape/mod.rs b/src/object/shape/shared_shape/mod.rs
+index 68ab68e..66bdfcd 100644
+--- a/src/object/shape/shared_shape/mod.rs
++++ b/src/object/shape/shared_shape/mod.rs
+@@ -14,7 +14,7 @@ use self::forward_transition::{ForwardTransition, PropertyTransitionLookup};
+
+ use super::{
+     ChangeTransition, ChangeTransitionAction, Shape, Slot, UniqueShape,
+-    property_table::{LINEAR_LOOKUP_LIMIT, PropertyTable},
++    property_table::{LINEAR_LOOKUP_LIMIT, PropertyTable, find_string_slot},
+     slot::SlotAttributes,
+ };
+
+@@ -497,25 +497,21 @@ impl SharedShape {
+         let keys = &property_table_inner.keys;
+         let limit = (property_count as usize).min(keys.len());
+         match key {
+-            PropertyKey::String(query) => {
+-                for (candidate, slot) in &keys[..limit] {
+-                    if let PropertyKey::String(candidate_string) = candidate
+-                        && candidate_string == query
+-                    {
+-                        return Some(*slot);
+-                    }
+-                }
+-                None
+-            }
++            PropertyKey::String(query) => find_string_slot(&keys[..limit], query),
+             PropertyKey::Symbol(query) => lookup_symbol_keys(keys, limit, query),
+             PropertyKey::Index(query) => lookup_index_keys(keys, limit, query),
+         }
+     }
+
+-    #[inline]
++    #[inline(always)]
+     fn lookup_large(&self, key: &PropertyKey, property_count: u32) -> Option<Slot> {
+         let property_table_inner = self.property_table().inner().borrow();
+-        property_table_inner.get_within(key, property_count)
++        match key {
++            PropertyKey::String(query) => {
++                property_table_inner.get_string_within(query, property_count)
++            }
++            _ => property_table_inner.get_within(key, property_count),
++        }
+     }
+
+     /// Looks up the `"length"` property without constructing an owned [`PropertyKey`].
