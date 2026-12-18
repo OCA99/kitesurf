@@ -1,0 +1,672 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 21:08:43 +0000
+Subject: [PATCH] function,reflect,error,new: call_fast .call/.apply, CallCache
+ on native callbacks, NewSpread and lean Error
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/error/mod.rs    |  56 +++----
+ src/builtins/function/mod.rs | 281 +++++++++++++++++++++++++----------
+ src/builtins/reflect/mod.rs  | 110 ++++++++++----
+ src/vm/opcode/new/mod.rs     |   3 +
+ 4 files changed, 307 insertions(+), 143 deletions(-)
+
+diff --git a/src/builtins/error/mod.rs b/src/builtins/error/mod.rs
+index fe4457c..3063719 100644
+--- a/src/builtins/error/mod.rs
++++ b/src/builtins/error/mod.rs
+@@ -240,15 +240,11 @@ fn error_shape_slot(proto_addr: usize, has_message: bool) -> usize {
+ #[inline(never)]
+ fn create_error_object(
+     context: &Context,
+-    prototype: JsObject,
++    prototype: &JsObject,
+     data: Error,
+     has_message: bool,
+ ) -> JsObject {
+-    let proto_addr = {
+-        let cell: &boa_gc::GcRefCell<_> = prototype.as_ref();
+-        let ptr: *const _ = cell;
+-        ptr.cast::<()>() as usize
+-    };
++    let proto_addr = prototype.data_addr();
+     let epoch = boa_gc::sweep_epoch();
+     let slot = error_shape_slot(proto_addr, has_message);
+     let shape = ERROR_SHAPES.with(|cell| {
+@@ -260,14 +256,14 @@ fn create_error_object(
+             && let Some(shape) = entry.shape.upgrade()
+             && shape
+                 .prototype_ref()
+-                .is_some_and(|cached| JsObject::equals(cached, &prototype))
++                .is_some_and(|cached| JsObject::equals(cached, prototype))
+         {
+             return shape;
+         }
+         let base = context
+             .root_shape()
+             .shape()
+-            .change_prototype_transition(Some(prototype));
++            .change_prototype_transition(Some(prototype.clone()));
+         let shape = if has_message {
+             base.insert_property_transition(TransitionKey {
+                 property_key: MESSAGE_KEY.clone(),
+@@ -299,10 +295,12 @@ fn create_error_object(
+ #[cold]
+ #[inline(never)]
+ fn format_stack_frames(backtrace: &Backtrace) -> String {
+-    backtrace.iter().rev().fold(String::new(), |mut output, entry| {
++    let frames = backtrace.iter();
++    let mut output = String::with_capacity(frames.size_hint().0.saturating_mul(24));
++    for entry in frames.rev() {
+         let _ = writeln!(&mut output, "    at {}", entry.display(true));
+-        output
+-    })
++    }
++    output
+ }
+
+ impl IntrinsicObject for Error {
+@@ -580,22 +578,19 @@ impl Error {
+     }
+ }
+
+-/// Resolves `Error`'s prototype, bypassing the property lookup for the standard
+-/// constructor whose `prototype` property is non-writable and non-configurable.
++/// Whether `new_target` is the standard constructor whose `prototype` is pinned.
+ #[inline]
+-fn error_prototype(
++fn standard_error_target(
+     new_target: &JsValue,
+-    context: &mut Context,
++    context: &Context,
+     constructor_fn: fn(&StandardConstructors) -> &StandardConstructor,
+-) -> JsResult<JsObject> {
+-    let standard = constructor_fn(context.intrinsics().constructors());
+-    if let Some(target) = new_target.as_object() {
+-        let constructor = standard.constructor();
+-        if JsObject::equals(&target, &constructor) {
+-            return Ok(standard.prototype());
+-        }
+-    }
+-    get_prototype_from_constructor(new_target, constructor_fn, context)
++) -> bool {
++    new_target
++        .with_object(|target| {
++            let standard = constructor_fn(context.intrinsics().constructors());
++            JsObject::equals(target, &standard.constructor())
++        })
++        .unwrap_or(false)
+ }
+
+ fn construct_error(
+@@ -617,13 +612,18 @@ fn construct_error(
+
+     // 2. Let O be ? OrdinaryCreateFromConstructor(newTarget, "%Error.prototype%",
+     // « [[ErrorData]] »).
+-    let prototype = error_prototype(new_target, context, constructor_fn)?;
+-    let data = Error::with_caller_position(error_kind, context);
+-
+     // 3. If message is not undefined, then
+     let message = args.get_or_undefined(0);
+     let has_message = !message.is_undefined();
+-    let o = create_error_object(context, prototype, data, has_message);
++    let o = if standard_error_target(new_target, context, constructor_fn) {
++        let prototype = constructor_fn(context.intrinsics().constructors()).prototype_ref();
++        let data = Error::with_caller_position(error_kind, context);
++        create_error_object(context, prototype, data, has_message)
++    } else {
++        let prototype = get_prototype_from_constructor(new_target, constructor_fn, context)?;
++        let data = Error::with_caller_position(error_kind, context);
++        create_error_object(context, &prototype, data, has_message)
++    };
+     if has_message {
+         // a. Let msg be ? ToString(message).
+         let msg = message.to_string(context)?;
+diff --git a/src/builtins/function/mod.rs b/src/builtins/function/mod.rs
+index 57f6e5f..518a945 100644
+--- a/src/builtins/function/mod.rs
++++ b/src/builtins/function/mod.rs
+@@ -50,6 +50,7 @@ use boa_ast::{
+     },
+     scope::{BindingLocatorScope, Scope},
+ };
++use arrayvec::ArrayVec;
+ use boa_gc::{self, Finalize, Gc, Trace, custom_trace};
+ use boa_interner::Sym;
+ use boa_macros::js_str;
+@@ -398,6 +399,37 @@ fn call_pushed(func: &JsObject, len: usize, context: &mut Context) -> JsResult<J
+     func.call_prepared(len, context)
+ }
+
++const APPLY_SMALL_ARGS: usize = 8;
++
++/// Tries the slice-based call plans directly on a small dense argument list.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++pub(crate) fn try_apply_plans(
++    func: &JsObject,
++    this_arg: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++) -> Option<JsValue> {
++    if func.ks_simple_plan_active()
++        && let Some(value) = func.ks_try_call_simple_plan(this_arg, args, context)
++    {
++        return Some(value);
++    }
++    func.ks_try_call_small_scalar_plan(this_arg, args, context)
++}
++
++/// Plans are disabled under fuzz and trace builds.
++#[cfg(any(feature = "fuzz", feature = "trace"))]
++#[inline]
++pub(crate) fn try_apply_plans(
++    _func: &JsObject,
++    _this_arg: &JsValue,
++    _args: &[JsValue],
++    _context: &mut Context,
++) -> Option<JsValue> {
++    None
++}
++
+ #[inline(never)]
+ fn apply_dense_object_args(
+     func: &JsObject,
+@@ -408,34 +440,69 @@ fn apply_dense_object_args(
+     if !object.is_array() || !has_ordinary_get_own_property(object) {
+         return None;
+     }
+-    let borrowed = object.borrow();
+-    let properties = borrowed.properties();
+-    let len = writable_dense_length(properties)? as usize;
+-    if dense_length(&properties.indexed_properties) != Some(len) {
+-        return None;
+-    }
+-    // Finish every guard before the first push. Falling back with a
+-    // partial call on the stack would leave it visible to the caller.
+-    let stack = &mut context.vm.stack;
+-    stack.push(this_arg.clone());
+-    stack.push(func.clone());
+-    match &*properties.indexed_properties {
+-        IndexedProperties::DenseI32(elements) => {
+-            for &element in elements {
+-                stack.push(element);
+-            }
++    let mut small = ArrayVec::<JsValue, APPLY_SMALL_ARGS>::new();
++    let len;
++    {
++        let borrowed = object.borrow();
++        let properties = borrowed.properties();
++        len = writable_dense_length(properties)? as usize;
++        if dense_length(&properties.indexed_properties) != Some(len) {
++            return None;
+         }
+-        IndexedProperties::DenseF64(elements) => {
+-            for &element in elements {
+-                stack.push(element);
++        if len <= APPLY_SMALL_ARGS {
++            match &*properties.indexed_properties {
++                IndexedProperties::DenseI32(elements) => {
++                    for &element in elements {
++                        small.push(JsValue::from(element));
++                    }
++                }
++                IndexedProperties::DenseF64(elements) => {
++                    for &element in elements {
++                        small.push(JsValue::from(element));
++                    }
++                }
++                IndexedProperties::DenseElement(elements) => {
++                    for element in elements {
++                        small.push(element.clone());
++                    }
++                }
++                _ => unreachable!("dense length checked above"),
++            }
++        } else {
++            // Finish every guard before the first push. Falling back with a
++            // partial call on the stack would leave it visible to the caller.
++            let stack = &mut context.vm.stack;
++            stack.push(this_arg.clone());
++            stack.push(func.clone());
++            match &*properties.indexed_properties {
++                IndexedProperties::DenseI32(elements) => {
++                    for &element in elements {
++                        stack.push(element);
++                    }
++                }
++                IndexedProperties::DenseF64(elements) => {
++                    for &element in elements {
++                        stack.push(element);
++                    }
++                }
++                IndexedProperties::DenseElement(elements) => {
++                    stack.calling_convention_push_arguments(elements);
++                }
++                _ => unreachable!("dense length checked above"),
+             }
+         }
+-        IndexedProperties::DenseElement(elements) => {
+-            stack.calling_convention_push_arguments(elements);
++    }
++    if len <= APPLY_SMALL_ARGS {
++        if let Some(value) = try_apply_plans(func, this_arg, &small, context) {
++            return Some(Ok(value));
++        }
++        let stack = &mut context.vm.stack;
++        stack.push(this_arg.clone());
++        stack.push(func.clone());
++        for value in small {
++            stack.push(value);
+         }
+-        _ => unreachable!("dense length checked above"),
+     }
+-    drop(borrowed);
+     Some(call_pushed(func, len, context))
+ }
+
+@@ -489,7 +556,7 @@ fn apply_call(
+     args: &[JsValue],
+     context: &mut Context,
+ ) -> JsResult<JsValue> {
+-    func.call(this_arg, args, context)
++    func.call_fast(this_arg, args, context)
+ }
+
+ #[cold]
+@@ -1121,23 +1188,28 @@ impl BuiltInFunctionObject {
+     fn apply(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+         // 1. Let func be the this value.
+         // 2. If IsCallable(func) is false, throw a TypeError exception.
+-        let Some(func) = this.as_callable() else {
+-            return Err(not_callable_error(this));
+-        };
+-
+         let this_arg = args.get_or_undefined(0);
+         let arg_array = args.get_or_undefined(1);
+-        // 3. If argArray is undefined or null, then
+-        if arg_array.is_null_or_undefined() {
+-            // a. Perform PrepareForTailCall().
+-            // TODO?: 3.a. PrepareForTailCall
++        let result = this.with_object(|func| {
++            if !func.is_callable() {
++                return None;
++            }
++            // 3. If argArray is undefined or null, then
++            Some(if arg_array.is_null_or_undefined() {
++                // a. Perform PrepareForTailCall().
++                // TODO?: 3.a. PrepareForTailCall
+
+-            // b. Return ? Call(func, thisArg).
+-            return apply_call(&func, this_arg, &[], context);
++                // b. Return ? Call(func, thisArg).
++                apply_call(func, this_arg, &[], context)
++            } else {
++                // 4. Let argList be ? CreateListFromArrayLike(argArray).
++                apply_array_args(func, this_arg, arg_array, context)
++            })
++        });
++        match result.flatten() {
++            Some(result) => result,
++            None => Err(not_callable_error(this)),
+         }
+-
+-        // 4. Let argList be ? CreateListFromArrayLike(argArray).
+-        apply_array_args(&func, this_arg, arg_array, context)
+     }
+
+     /// `Function.prototype.bind ( thisArg, ...args )`
+@@ -1192,16 +1264,22 @@ impl BuiltInFunctionObject {
+     ) -> JsResult<JsValue> {
+         // 1. Let func be the this value.
+         // 2. If IsCallable(func) is false, throw a TypeError exception.
+-        let Some(func) = this.as_callable() else {
+-            return Err(not_callable_error(this));
+-        };
+         let this_arg = args.get_or_undefined(0);
+-
+-        // 3. Perform PrepareForTailCall().
+-        // TODO?: 3. Perform PrepareForTailCall
+-
+-        // 4. Return ? Call(func, thisArg, args).
+-        func.call(this_arg, args.get(1..).unwrap_or(&[]), context)
++        let call_args = args.get(1..).unwrap_or(&[]);
++        let result = this.with_object(|func| {
++            if !func.is_callable() {
++                return None;
++            }
++            // 3. Perform PrepareForTailCall().
++            // TODO?: 3. Perform PrepareForTailCall
++
++            // 4. Return ? Call(func, thisArg, args).
++            Some(func.call_fast(this_arg, call_args, context))
++        });
++        match result.flatten() {
++            Some(result) => result,
++            None => Err(not_callable_error(this)),
++        }
+     }
+
+     /// `Function.prototype.toString()`
+@@ -1903,23 +1981,16 @@ pub(crate) fn function_call(
+     argument_count: usize,
+     context: &mut InternalMethodCallContext<'_>,
+ ) -> JsResult<CallValue> {
++    if let Some(result) = try_function_call(function_object, argument_count, context) {
++        return Ok(match result {
++            OrdinaryCall::Complete => CallValue::Complete,
++            OrdinaryCall::Ready => CallValue::Ready,
++        });
++    }
+     if context.runtime_limits_exceeded() {
+         return call_limit_error(context);
+     }
+-    let this_val = context.vm.stack.calling_convention_get_this(argument_count);
+-    let this_is_object = this_val.is_object();
+-    let this_is_null_or_undefined = this_val.is_null_or_undefined();
+-    let Some(function) = function_object.downcast_ref::<OrdinaryFunction>() else {
+-        return Err(not_a_function());
+-    };
+-    function_call_borrowed(
+-        function_object,
+-        function,
+-        this_is_object,
+-        this_is_null_or_undefined,
+-        argument_count,
+-        context,
+-    )
++    function_call_slow(function_object, argument_count, context)
+ }
+
+ /// Outcome of an ordinary `[[Call]]` that needs no generic vtable dispatch.
+@@ -1957,6 +2028,17 @@ fn ordinary_call_fast(
+     let setup = take_call_setup(&function, code_flags, lexical_this, context.realm());
+     // The borrow ends here: the frame's `Gc` clones are all it needs from the function object.
+     drop(function);
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    if setup.realm.is_none() && call_cacheable(code_flags) {
++        arm_call_cache(
++            function_object,
++            &setup,
++            code_flags,
++            lexical_this,
++            is_sloppy,
++            context.context(),
++        );
++    }
+
+     function_call_fast(
+         function_object,
+@@ -2171,6 +2253,57 @@ pub(crate) fn try_ordinary_call(
+     }
+ }
+
++/// Restores a cached call frame for `function_object`, or `None` to use the slow path.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline]
++fn try_cached_function_call(
++    function_object: &JsObject,
++    argument_count: usize,
++    context: &mut InternalMethodCallContext<'_>,
++) -> Option<OrdinaryCall> {
++    let (this_is_object, this_is_null_or_undefined) = {
++        let this_val = context.vm.stack.calling_convention_get_this(argument_count);
++        (this_val.is_object(), this_val.is_null_or_undefined())
++    };
++    let callee_addr = function_object.data_addr();
++    let realm_addr = context.realm().addr() as usize;
++    let epoch = boa_gc::sweep_epoch();
++    let cached = context.vm.call_cache.get(callee_addr, realm_addr, epoch)?;
++    if context.runtime_limits_exceeded() {
++        return None;
++    }
++    let lexical_this = cached.lexical_this();
++    let sloppy = cached.sloppy();
++    if sloppy & !(this_is_object | this_is_null_or_undefined) {
++        return None;
++    }
++    let replace_this_with_global = sloppy & this_is_null_or_undefined;
++    let has_function_scope = cached.has_function_scope();
++    let env_fp = cached.environments.len() as u32;
++    let frame_flags = if lexical_this {
++        CallFrameFlags::empty()
++    } else {
++        CallFrameFlags::THIS_VALUE_CACHED
++    };
++    context.vm.push_ordinary_frame_fields(
++        cached.code,
++        cached.environments,
++        FrameRealm::from_option(None),
++        argument_count as u32,
++        env_fp,
++        frame_flags,
++        cached.register_count,
++        cached.script_or_module,
++    );
++    bind_cached_call_this(
++        context.context(),
++        lexical_this,
++        has_function_scope,
++        replace_this_with_global,
++    );
++    Some(OrdinaryCall::Ready)
++}
++
+ /// Calls `function_object` when it is an `OrdinaryFunction`, borrowing its data once.
+ ///
+ /// Returns `None` when the object is not an `OrdinaryFunction` or needs the generic path, so
+@@ -2181,6 +2314,12 @@ pub(crate) fn try_function_call(
+     argument_count: usize,
+     context: &mut InternalMethodCallContext<'_>,
+ ) -> Option<OrdinaryCall> {
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    if context.vm.call_cache.is_armed()
++        && let Some(result) = try_cached_function_call(function_object, argument_count, context)
++    {
++        return Some(result);
++    }
+     let function = function_object.downcast_ref::<OrdinaryFunction>()?;
+     if context.runtime_limits_exceeded() {
+         return None;
+@@ -2207,28 +2346,6 @@ pub(crate) fn try_function_call(
+     .then_some(OrdinaryCall::Ready)
+ }
+
+-/// `[[Call]]` for an `OrdinaryFunction` whose object data is already borrowed.
+-fn function_call_borrowed(
+-    function_object: &JsObject,
+-    function: Ref<'_, OrdinaryFunction>,
+-    this_is_object: bool,
+-    this_is_null_or_undefined: bool,
+-    argument_count: usize,
+-    context: &mut InternalMethodCallContext<'_>,
+-) -> JsResult<CallValue> {
+-    if ordinary_call_fast(
+-        function_object,
+-        function,
+-        this_is_object,
+-        this_is_null_or_undefined,
+-        argument_count,
+-        context,
+-    ) {
+-        return Ok(CallValue::Ready);
+-    }
+-    function_call_slow(function_object, argument_count, context)
+-}
+-
+ /// The `new.target` of a `[[Construct]]`.
+ ///
+ /// `Opcode::New` calls the constructor with itself as `new.target`, so the common path
+diff --git a/src/builtins/reflect/mod.rs b/src/builtins/reflect/mod.rs
+index 8dfcdbc..3c43b1e 100644
+--- a/src/builtins/reflect/mod.rs
++++ b/src/builtins/reflect/mod.rs
+@@ -12,6 +12,7 @@
+
+ use super::{Array, BuiltInBuilder, IntrinsicObject};
+ use crate::value::JsVariant;
++use arrayvec::ArrayVec;
+ use crate::{
+     Context, JsArgs, JsError, JsResult, JsString, JsValue,
+     builtins::{self, BuiltInObject, proxy::fast_ordinary_property_descriptor},
+@@ -245,6 +246,8 @@ fn call_prepared_dense(
+     target.call_prepared(count, context)
+ }
+
++const APPLY_SMALL_ARGS: usize = 8;
++
+ /// Calls `target` with dense array elements pushed as owned arguments, without a `Vec`.
+ #[inline(never)]
+ fn apply_dense_array_object(
+@@ -256,7 +259,9 @@ fn apply_dense_array_object(
+     if !array.is_array() || !has_ordinary_get_own_property(array) {
+         return None;
+     }
+-    let count = {
++    let mut small = ArrayVec::<JsValue, APPLY_SMALL_ARGS>::new();
++    let count;
++    {
+         let borrowed = array.borrow();
+         let properties = borrowed.properties();
+         let (_, len) = writable_own_length(properties)?;
+@@ -264,36 +269,69 @@ fn apply_dense_array_object(
+         if dense_length(&properties.indexed_properties) != Some(len) {
+             return None;
+         }
+-        match &*properties.indexed_properties {
+-            IndexedProperties::DenseI32(elements) => {
+-                context.vm.stack.push(this_arg.clone());
+-                context.vm.stack.push(target.clone());
+-                for &value in elements {
+-                    context.vm.stack.push(JsValue::from(value));
++        count = len;
++        if len <= APPLY_SMALL_ARGS {
++            match &*properties.indexed_properties {
++                IndexedProperties::DenseI32(elements) => {
++                    for &value in elements {
++                        small.push(JsValue::from(value));
++                    }
+                 }
+-                elements.len()
+-            }
+-            IndexedProperties::DenseF64(elements) => {
+-                context.vm.stack.push(this_arg.clone());
+-                context.vm.stack.push(target.clone());
+-                for &value in elements {
+-                    context.vm.stack.push(JsValue::from(value));
++                IndexedProperties::DenseF64(elements) => {
++                    for &value in elements {
++                        small.push(JsValue::from(value));
++                    }
+                 }
+-                elements.len()
+-            }
+-            IndexedProperties::DenseElement(elements) => {
+-                context.vm.stack.push(this_arg.clone());
+-                context.vm.stack.push(target.clone());
+-                for value in elements {
+-                    context.vm.stack.push(value.clone());
++                IndexedProperties::DenseElement(elements) => {
++                    for value in elements {
++                        small.push(value.clone());
++                    }
++                }
++                IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
++                    return None;
+                 }
+-                elements.len()
+             }
+-            IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
+-                return None;
++        } else {
++            match &*properties.indexed_properties {
++                IndexedProperties::DenseI32(elements) => {
++                    context.vm.stack.push(this_arg.clone());
++                    context.vm.stack.push(target.clone());
++                    for &value in elements {
++                        context.vm.stack.push(JsValue::from(value));
++                    }
++                }
++                IndexedProperties::DenseF64(elements) => {
++                    context.vm.stack.push(this_arg.clone());
++                    context.vm.stack.push(target.clone());
++                    for &value in elements {
++                        context.vm.stack.push(JsValue::from(value));
++                    }
++                }
++                IndexedProperties::DenseElement(elements) => {
++                    context.vm.stack.push(this_arg.clone());
++                    context.vm.stack.push(target.clone());
++                    for value in elements {
++                        context.vm.stack.push(value.clone());
++                    }
++                }
++                IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
++                    return None;
++                }
+             }
+         }
+-    };
++    }
++    if count <= APPLY_SMALL_ARGS {
++        if let Some(value) =
++            builtins::function::try_apply_plans(target, this_arg, &small, context)
++        {
++            return Some(Ok(value));
++        }
++        context.vm.stack.push(this_arg.clone());
++        context.vm.stack.push(target.clone());
++        for value in small {
++            context.vm.stack.push(value);
++        }
++    }
+     Some(call_prepared_dense(target, count, context))
+ }
+
+@@ -942,17 +980,23 @@ impl Reflect {
+     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Reflect/apply
+     pub(crate) fn apply(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+         let target = args.get_or_undefined(0);
+-        let Some(target_obj) = target.as_callable() else {
+-            return Err(target_must_be_function());
+-        };
+         let this_arg = args.get_or_undefined(1);
+         let args_list = args.get_or_undefined(2);
+-        if let Some(result) = apply_dense_array(&target_obj, this_arg, args_list, context) {
+-            return result;
++        let callable = target
++            .with_object(|target_obj| target_obj.is_callable())
++            .unwrap_or(false);
++        if !callable {
++            return Err(target_must_be_function());
+         }
+-        let list = create_list_from_array_like_fast(args_list, context)?;
+-
+-        target_obj.call(this_arg, &list, context)
++        target
++            .with_object(|target_obj| {
++                if let Some(result) = apply_dense_array(target_obj, this_arg, args_list, context) {
++                    return result;
++                }
++                let list = create_list_from_array_like_fast(args_list, context)?;
++                target_obj.call_fast(this_arg, &list, context)
++            })
++            .unwrap_or_else(|| Err(target_must_be_function()))
+     }
+
+     /// Calls a target function as a constructor with arguments.
+diff --git a/src/vm/opcode/new/mod.rs b/src/vm/opcode/new/mod.rs
+index 0c43eed..c4725f6 100644
+--- a/src/vm/opcode/new/mod.rs
++++ b/src/vm/opcode/new/mod.rs
+@@ -94,6 +94,9 @@ impl NewSpread {
+             .vm
+             .stack
+             .calling_convention_push_arguments(&arguments);
++        if construct_direct_or_vtable(&cons, argument_count, context)? {
++            return Ok(());
++        }
+         context.vm.stack.push(cons.clone()); // Push new.target
+
+         cons.__construct__(argument_count).resolve(context)?;
