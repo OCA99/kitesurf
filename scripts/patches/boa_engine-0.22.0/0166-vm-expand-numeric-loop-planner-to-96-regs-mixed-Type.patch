@@ -1,0 +1,2295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 17:36:49 +0000
+Subject: [PATCH] vm: expand numeric loop planner to 96 regs, mixed
+ TypedArrays, Mod/Math.imul and guarded branches
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/vm/numeric.rs | 1485 +++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 1290 insertions(+), 195 deletions(-)
+
+diff --git a/src/vm/numeric.rs b/src/vm/numeric.rs
+index 44ff9d9..301ff26 100644
+--- a/src/vm/numeric.rs
++++ b/src/vm/numeric.rs
+@@ -65,10 +65,16 @@ enum Op {
+     Xor,
+     Get,
+     Set,
++    // Conditional array stores: `pc` low 24 bits are the resume pc, high
++    // bits the guard slot. `dst` is the value, `a` the array, `b` the key.
++    SetIfTrue,
++    SetIfFalse,
+     Lt,
+     Le,
+     Gt,
+     Ge,
++    // Loop test on numeric truthiness: side-exits to `pc` when falsy.
++    TestFalse,
+     // Numeric comparison written to a register: `pc` holds the kind.
+     Cmp,
+     // Conditional register pick: `a` is the condition slot, `b` the then slot,
+@@ -189,7 +195,9 @@ const NONE: u8 = 255;
+ const THIS_ARRAY: u8 = 254;
+ // Array slot backed by a declarative binding resolved on each cache hit.
+ const NAME_ARRAY: u8 = 253;
+-const REGISTERS: usize = 64;
++// 96 registers cover large bytecode frames; registers, constants and branch
++// scratch share the 256 u8-encoded value slots.
++const REGISTERS: usize = 96;
+ const ARRAYS: usize = 8;
+ const STEPS: usize = 128;
+ const CACHE_SLOTS: usize = 16;
+@@ -197,6 +205,8 @@ const CACHE_WAYS: usize = 4;
+ // 256 slots let masked `u8` step operands index `values` statically in bounds.
+ const VALUE_SLOTS: usize = 256;
+ const VALUE_MASK: usize = VALUE_SLOTS - 1;
++// Register-set bitmasks: 96 bits fit in `u128` without multiword masks.
++type RegMask = u128;
+ // High bits of `Step.pc` record int32 provenance on bitwise, get and set
+ // steps; the low bits keep their bytecode pc or kind.
+ const STEP_INT32_A: u32 = 1 << 30;
+@@ -224,12 +234,13 @@ fn mark_indexed_sums(mut steps: &mut [Step]) {
+     }
+ }
+
+-// Constants occupy `REGISTERS..REGISTERS * 2`; branch scratch slots start there.
++// Constants occupy `REGISTERS..REGISTERS * 2`; branch scratch starts there and
++// stops before the `Math.imul` first-argument snapshot slot.
+ const SCRATCH_BASE: usize = REGISTERS * 2;
+-const _: () = assert!(REGISTERS == u64::BITS as usize);
+-// Snapshots the first `Math.imul` argument across evaluation of the second;
+-// branch scratch slots stay below 128 + REGISTERS.
++// Snapshots the first `Math.imul` argument across evaluation of the second.
+ const MATH_ARG_SLOT: u8 = 254;
++const _: () = assert!(REGISTERS <= RegMask::BITS as usize);
++const _: () = assert!(SCRATCH_BASE <= MATH_ARG_SLOT as usize);
+
+ // A branch-local register location while decoding a conditional diamond.
+ #[derive(Clone, Copy, PartialEq)]
+@@ -242,8 +253,8 @@ enum Loc {
+ struct BranchState {
+     map: [Loc; REGISTERS],
+     slots: [u8; REGISTERS],
+-    changed: u64,
+-    array_mask: u64,
++    changed: RegMask,
++    array_mask: RegMask,
+ }
+
+ impl BranchState {
+@@ -283,12 +294,12 @@ struct Checkpoint {
+     name_arrays: usize,
+     props: usize,
+     this_consts: usize,
+-    inputs: u64,
+-    numeric: u64,
+-    written: u64,
+-    source_mask: u64,
++    inputs: RegMask,
++    numeric: RegMask,
++    written: RegMask,
++    source_mask: RegMask,
+     sources: [u8; REGISTERS],
+-    alias_inputs: u64,
++    alias_inputs: RegMask,
+     array_regs: [u8; ARRAYS],
+     input_slots: [u8; REGISTERS],
+ }
+@@ -351,22 +362,22 @@ struct CachedPlan {
+
+ #[derive(Clone, Copy, Default)]
+ struct I32Masks {
+-    inputs: u64,
+-    constants: u64,
+-    write_mask: u64,
++    inputs: RegMask,
++    constants: RegMask,
++    write_mask: RegMask,
+ }
+
+ fn compute_i32_masks(steps: &[Step]) -> I32Masks {
+-    let mut inputs = 0u64;
+-    let mut constants = 0u64;
+-    let mut written_so_far = 0u64;
+-    let mut write_mask = 0u64;
++    let mut inputs = 0 as RegMask;
++    let mut constants = 0 as RegMask;
++    let mut written_so_far = 0 as RegMask;
++    let mut write_mask = 0 as RegMask;
+     for s in steps {
+         let dst = usize::from(s.dst);
+-        let mut mark_write = |written_so_far: &mut u64, write_mask: &mut u64| {
++        let mut mark_write = |written_so_far: &mut RegMask, write_mask: &mut RegMask| {
+             if dst < REGISTERS {
+-                *written_so_far |= 1u64 << dst;
+-                *write_mask |= 1u64 << dst;
++                *written_so_far |= 1 << dst;
++                *write_mask |= 1 << dst;
+             }
+         };
+         match s.op {
+@@ -374,6 +385,16 @@ fn compute_i32_masks(steps: &[Step]) -> I32Masks {
+                 i32_mark_read(usize::from(s.dst), written_so_far, &mut inputs, &mut constants);
+                 i32_mark_read(usize::from(s.b), written_so_far, &mut inputs, &mut constants);
+             }
++            Op::SetIfTrue | Op::SetIfFalse => {
++                i32_mark_read(
++                    usize::from((s.pc >> 24) as u8),
++                    written_so_far,
++                    &mut inputs,
++                    &mut constants,
++                );
++                i32_mark_read(usize::from(s.dst), written_so_far, &mut inputs, &mut constants);
++                i32_mark_read(usize::from(s.b), written_so_far, &mut inputs, &mut constants);
++            }
+             Op::Get => {
+                 i32_mark_read(usize::from(s.b), written_so_far, &mut inputs, &mut constants);
+                 mark_write(&mut written_so_far, &mut write_mask);
+@@ -382,6 +403,9 @@ fn compute_i32_masks(steps: &[Step]) -> I32Masks {
+                 i32_mark_read(usize::from(s.a), written_so_far, &mut inputs, &mut constants);
+                 i32_mark_read(usize::from(s.b), written_so_far, &mut inputs, &mut constants);
+             }
++            Op::TestFalse => {
++                i32_mark_read(usize::from(s.a), written_so_far, &mut inputs, &mut constants);
++            }
+             Op::Cmp => {
+                 i32_mark_read(usize::from(s.a), written_so_far, &mut inputs, &mut constants);
+                 i32_mark_read(usize::from(s.b), written_so_far, &mut inputs, &mut constants);
+@@ -429,20 +453,20 @@ struct I32Plan {
+ struct CompactSteps {
+     body: Vec<Step>,
+     offsets: Vec<u8>,
+-    moved: u64,
++    moved: RegMask,
+ }
+
+ impl CompactSteps {
+     // Constant slots are refreshed on each entry. A temporary read
+     // before its first write could carry a value from the previous trip.
+     #[inline(never)]
+-    fn build(steps: &[Step], inputs: u64) -> Option<Box<Self>> {
++    fn build(steps: &[Step], inputs: RegMask) -> Option<Box<Self>> {
+         let can_fold = |s: &Step| {
+             s.op == Op::Move
+                 && usize::from(s.a) >= REGISTERS
+                 && usize::from(s.a) < SCRATCH_BASE
+                 && usize::from(s.dst) < REGISTERS
+-                && inputs & (1u64 << s.dst) == 0
++                && inputs & (1 << s.dst) == 0
+         };
+         let mut removed = 0;
+         for step in steps {
+@@ -454,7 +478,7 @@ impl CompactSteps {
+             return None;
+         }
+         let mut aliases = std::array::from_fn::<_, REGISTERS, _>(|i| i as u8);
+-        let mut moved = 0;
++        let mut moved = 0 as RegMask;
+         let mut body = Vec::with_capacity(steps.len() - removed);
+         let mut offsets = Vec::with_capacity(steps.len() - removed + 1);
+         for (pc, &step) in steps.iter().enumerate() {
+@@ -467,14 +491,14 @@ impl CompactSteps {
+             }
+             if can_fold(&s) {
+                 aliases[usize::from(s.dst)] = s.a;
+-                moved |= 1u64 << s.dst;
++                moved |= 1 << s.dst;
+                 continue;
+             }
+             let source = |i: u8| aliases.get(usize::from(i)).copied().unwrap_or(i);
+             let dst = usize::from(s.dst);
+             match s.op {
+                 Op::Get => s.b = source(s.b),
+-                Op::Set => {
++                Op::Set | Op::SetIfTrue | Op::SetIfFalse => {
+                     s.b = source(s.b);
+                     s.dst = source(s.dst);
+                 }
+@@ -494,9 +518,10 @@ impl CompactSteps {
+                     s.b = source(s.b);
+                 }
+             }
+-            if s.op != Op::Set
+-                && !matches!(s.op, Op::Lt | Op::Le | Op::Gt | Op::Ge)
+-                && dst < REGISTERS
++            if !matches!(
++                s.op,
++                Op::Set | Op::SetIfTrue | Op::SetIfFalse | Op::Lt | Op::Le | Op::Gt | Op::Ge
++            ) && dst < REGISTERS
+             {
+                 aliases[dst] = s.dst;
+             }
+@@ -510,7 +535,7 @@ impl CompactSteps {
+     // Nested loops keep the outer header and prefix verbatim; folding a
+     // prefix move would turn a following self-update into a constant reset.
+     #[inline(never)]
+-    fn build_2d(steps: &[Step], prefix: usize, inputs: u64) -> Option<Box<Self>> {
++    fn build_2d(steps: &[Step], prefix: usize, inputs: RegMask) -> Option<Box<Self>> {
+         if prefix < 2 || prefix >= steps.len() {
+             return None;
+         }
+@@ -542,10 +567,12 @@ impl CompactSteps {
+         let previous = if out.iterations > 1 { steps } else { &[] };
+         let mut pending = self.moved;
+         for s in steps[..out.prefix].iter().rev().chain(previous.iter().rev()) {
+-            if s.op == Op::Set || usize::from(s.dst) >= REGISTERS {
++            if matches!(s.op, Op::Set | Op::SetIfTrue | Op::SetIfFalse)
++                || usize::from(s.dst) >= REGISTERS
++            {
+                 continue;
+             }
+-            let bit = 1u64 << s.dst;
++            let bit: RegMask = 1 << s.dst;
+             if pending & bit != 0 {
+                 let a = usize::from(s.a);
+                 if s.op == Op::Move && (REGISTERS..SCRATCH_BASE).contains(&a) {
+@@ -560,13 +587,19 @@ impl CompactSteps {
+     }
+ }
+
++#[derive(Default)]
++struct CachedMasks {
++    alias_inputs: RegMask,
++    written: RegMask,
++    numeric_inputs: RegMask,
++}
++
+ struct CachedPlanData {
+     steps: Vec<Step>,
+     constants: Vec<f64>,
+     array_regs: [u8; ARRAYS],
+-    alias_inputs: u64,
+     input_slots: Box<[u8; REGISTERS]>,
+-    written: u64,
++    masks: Box<CachedMasks>,
+     // Low nibble is `arrays_len`; upper bits are boolean flags.
+     flags: u8,
+     bindings: Option<Box<Bindings>>,
+@@ -607,9 +640,8 @@ impl CachedPlanData {
+             steps: Vec::with_capacity(STEPS),
+             constants: Vec::with_capacity(REGISTERS),
+             array_regs: [NONE; ARRAYS],
+-            alias_inputs: 0,
+             input_slots: Box::new([NONE; REGISTERS]),
+-            written: 0,
++            masks: Box::new(CachedMasks::default()),
+             flags: 0,
+             bindings: None,
+             i32_masks: None,
+@@ -643,15 +675,18 @@ impl CachedPlanData {
+         self.constants
+             .extend_from_slice(&plan.values[REGISTERS..end]);
+         self.array_regs = plan.array_regs;
+-        self.alias_inputs = plan.alias_inputs;
+         self.input_slots.copy_from_slice(&plan.input_slots[..]);
+-        self.written = plan.written;
++        *self.masks = CachedMasks {
++            alias_inputs: plan.masks.alias_inputs,
++            written: plan.masks.written,
++            numeric_inputs: plan.masks.inputs & plan.masks.numeric,
++        };
+         let mut flags = plan.arrays.len() as u8 & ARRAYS_LEN_MASK;
+-        if (plan.written & !plan.numeric) == 0 {
++        if (plan.masks.written & !plan.masks.numeric) == 0 {
+             flags |= NUMERIC_WRITTEN_FLAG;
+         }
+         let compact = if i32_masks.is_none() {
+-            let inputs = plan.inputs | compute_i32_masks(&self.steps).inputs;
++            let inputs = plan.masks.inputs | compute_i32_masks(&self.steps).inputs;
+             if two_d_prefix == 0 {
+                 CompactSteps::build(&self.steps, inputs)
+             } else {
+@@ -729,24 +764,29 @@ fn new_bindings() -> Box<Bindings> {
+     Box::new(Bindings::default())
+ }
+
+-// Numeric registers occupy the low half of values. Constants and plain
++// Numeric registers occupy slots 0..REGISTERS. Constants and plain
+ // environment reads are invariant because these steps cannot call JS.
+ // The large fields live on the heap so constructing the plan never builds
+ // a stack temporary.
++#[derive(Default)]
++struct PlanMasks {
++    written: RegMask,
++    source_mask: RegMask,
++    inputs: RegMask,
++    numeric: RegMask,
++    alias_inputs: RegMask,
++}
++
+ struct Plan {
+     steps: Vec<Step>,
+     arrays: Vec<JsObject>,
+     buffers: Vec<Option<JsObject<ArrayBuffer>>>,
+     values: Box<[f64; VALUE_SLOTS]>,
+-    written: u64,
+     sources: Box<[u8; REGISTERS]>,
+-    source_mask: u64,
+-    inputs: u64,
+-    numeric: u64,
++    masks: Box<PlanMasks>,
+     constant_end: usize,
+     array_regs: [u8; ARRAYS],
+     input_slots: Box<[u8; REGISTERS]>,
+-    alias_inputs: u64,
+     bindings: Box<Bindings>,
+ }
+
+@@ -833,15 +873,11 @@ fn init_scratch_plan() -> Box<Plan> {
+         arrays: new_plan_vec(ARRAYS),
+         buffers: new_plan_vec(ARRAYS),
+         values: new_plan_values(),
+-        written: 0,
+         sources: new_plan_none_slots(),
+-        source_mask: 0,
+-        inputs: 0,
+-        numeric: 0,
++        masks: Box::new(PlanMasks::default()),
+         constant_end: REGISTERS,
+         array_regs: [NONE; ARRAYS],
+         input_slots: new_plan_none_slots(),
+-        alias_inputs: 0,
+         bindings: new_bindings(),
+     })
+ }
+@@ -894,22 +930,18 @@ impl Plan {
+         self.steps.clear();
+         self.arrays.clear();
+         self.buffers.clear();
+-        self.written = 0;
+-        self.inputs = 0;
+-        self.numeric = 0;
++        *self.masks = PlanMasks::default();
+         self.constant_end = REGISTERS;
+-        self.alias_inputs = 0;
+         self.bindings.lengths.clear();
+         self.bindings.names.clear();
+         self.bindings.name_arrays.clear();
+         self.bindings.props.clear();
+         self.bindings.this_consts.clear();
+-        self.source_mask = 0;
+     }
+
+     #[inline]
+-    fn load_inputs(&mut self, regs: &[JsValue]) -> u64 {
+-        let mut mask = 0u64;
++    fn load_inputs(&mut self, regs: &[JsValue]) -> RegMask {
++        let mut mask = 0 as RegMask;
+         for (i, (slot, r)) in self.values[..REGISTERS].iter_mut().zip(regs).enumerate() {
+             if let Some(value) = r.as_number() {
+                 *slot = value;
+@@ -921,9 +953,9 @@ impl Plan {
+
+     fn input(&mut self, reg: RegisterOperand) -> Option<u8> {
+         let i = usize::from(reg);
+-        let mask = 1u64 << i;
+-        self.inputs |= mask & !self.written;
+-        if self.numeric & mask == 0 {
++        let mask: RegMask = 1 << i;
++        self.masks.inputs |= mask & !self.masks.written;
++        if self.masks.numeric & mask == 0 {
+             return None;
+         }
+         Some(i as u8)
+@@ -937,10 +969,10 @@ impl Plan {
+         if i >= REGISTERS {
+             return None;
+         }
+-        if self.source_mask & (1 << i) != 0 {
++        if self.masks.source_mask & (1 << i) != 0 {
+             return Some(self.sources[i]);
+         }
+-        if self.written & (1 << i) != 0 {
++        if self.masks.written & (1 << i) != 0 {
+             return None;
+         }
+         let obj = regs.get(i)?.as_object()?;
+@@ -948,13 +980,13 @@ impl Plan {
+         if index == NONE {
+             return None;
+         }
+-        self.inputs |= 1 << i;
++        self.masks.inputs |= 1 << i;
+         self.sources[i] = index;
+-        self.source_mask |= 1 << i;
++        self.masks.source_mask |= 1 << i;
+         // Only alias registers need revalidating on a hit; the primary source
+         // register was just read back into `arrays`.
+         if usize::from(self.array_regs[usize::from(index)]) != i {
+-            self.alias_inputs |= 1 << i;
++            self.masks.alias_inputs |= 1 << i;
+         }
+         self.input_slots[i] = index;
+         Some(index)
+@@ -1046,17 +1078,17 @@ impl Plan {
+         if i >= REGISTERS {
+             return None;
+         }
+-        let (obj, property_base) = if self.source_mask & (1 << i) != 0 {
++        let (obj, property_base) = if self.masks.source_mask & (1 << i) != 0 {
+             let slot = self.sources[i];
+             (
+                 self.arrays.get(usize::from(slot)).cloned()?,
+                 PropertyBase::Slot(slot),
+             )
+-        } else if self.written & (1 << i) != 0 {
++        } else if self.masks.written & (1 << i) != 0 {
+             return None;
+         } else {
+             let obj = regs.get(i)?.as_object()?;
+-            self.inputs |= 1 << i;
++            self.masks.inputs |= 1 << i;
+             (obj, PropertyBase::Register(i as u8))
+         };
+         let value = Self::decode_named_property(vm, &obj, ic_index)?;
+@@ -1307,14 +1339,14 @@ impl Plan {
+     #[inline(never)]
+     fn record_step(&mut self, op: Op, dst: RegisterOperand, a: u8, b: u8, at: usize) -> Option<()> {
+         let dst = usize::from(dst);
+-        self.written |= 1 << dst;
++        self.masks.written |= 1 << dst;
+         if op == Op::ArrayRef {
+             self.sources[dst] = a;
+-            self.source_mask |= 1 << dst;
+-            self.numeric &= !(1 << dst);
++            self.masks.source_mask |= 1 << dst;
++            self.masks.numeric &= !(1 << dst);
+         } else {
+-            self.numeric |= 1 << dst;
+-            self.source_mask &= !(1 << dst);
++            self.masks.numeric |= 1 << dst;
++            self.masks.source_mask &= !(1 << dst);
+         }
+         self.push_step(Step {
+             op,
+@@ -1333,12 +1365,12 @@ impl Plan {
+         cp.name_arrays = self.bindings.name_arrays.len();
+         cp.props = self.bindings.props.len();
+         cp.this_consts = self.bindings.this_consts.len();
+-        cp.inputs = self.inputs;
+-        cp.numeric = self.numeric;
+-        cp.written = self.written;
+-        cp.source_mask = self.source_mask;
++        cp.inputs = self.masks.inputs;
++        cp.numeric = self.masks.numeric;
++        cp.written = self.masks.written;
++        cp.source_mask = self.masks.source_mask;
+         cp.sources.copy_from_slice(&self.sources[..]);
+-        cp.alias_inputs = self.alias_inputs;
++        cp.alias_inputs = self.masks.alias_inputs;
+         cp.array_regs = self.array_regs;
+         cp.input_slots.copy_from_slice(&self.input_slots[..]);
+     }
+@@ -1351,12 +1383,12 @@ impl Plan {
+         self.bindings.name_arrays.truncate(cp.name_arrays);
+         self.bindings.props.truncate(cp.props);
+         self.bindings.this_consts.truncate(cp.this_consts);
+-        self.inputs = cp.inputs;
+-        self.numeric = cp.numeric;
+-        self.written = cp.written;
+-        self.source_mask = cp.source_mask;
++        self.masks.inputs = cp.inputs;
++        self.masks.numeric = cp.numeric;
++        self.masks.written = cp.written;
++        self.masks.source_mask = cp.source_mask;
+         self.sources.copy_from_slice(&cp.sources);
+-        self.alias_inputs = cp.alias_inputs;
++        self.masks.alias_inputs = cp.alias_inputs;
+         self.array_regs = cp.array_regs;
+         self.input_slots.copy_from_slice(&cp.input_slots);
+     }
+@@ -1366,9 +1398,9 @@ impl Plan {
+         if d >= REGISTERS {
+             return None;
+         }
+-        self.written |= 1 << d;
+-        self.numeric |= 1 << d;
+-        self.source_mask &= !(1 << d);
++        self.masks.written |= 1 << d;
++        self.masks.numeric |= 1 << d;
++        self.masks.source_mask &= !(1 << d);
+         Some(())
+     }
+
+@@ -1429,9 +1461,9 @@ impl Plan {
+         if d >= REGISTERS {
+             return None;
+         }
+-        self.written |= 1 << d;
+-        self.numeric &= !(1 << d);
+-        self.source_mask &= !(1 << d);
++        self.masks.written |= 1 << d;
++        self.masks.numeric &= !(1 << d);
++        self.masks.source_mask &= !(1 << d);
+         Some(())
+     }
+
+@@ -1448,7 +1480,7 @@ impl Plan {
+         let slot = if state.slots[r] != NONE {
+             state.slots[r]
+         } else {
+-            if *scratch as usize >= VALUE_SLOTS {
++            if *scratch as usize >= usize::from(MATH_ARG_SLOT) {
+                 return None;
+             }
+             let slot = *scratch as u8;
+@@ -1567,6 +1599,8 @@ impl Plan {
+         scratch: &mut u16,
+         constant: &mut usize,
+         resume_pc: usize,
++        cond: u8,
++        guard_truthy: bool,
+     ) -> Option<BranchFlow> {
+         let at = *pc;
+         let opcode = Opcode::decode(*bytes.get(at)?);
+@@ -1748,14 +1782,26 @@ impl Plan {
+                 })?;
+                 BranchFlow::Continue
+             }
+-            Opcode::StrictEq | Opcode::StrictNotEq => {
++            Opcode::StrictEq
++            | Opcode::StrictNotEq
++            | Opcode::LessThan
++            | Opcode::LessThanOrEq
++            | Opcode::GreaterThan
++            | Opcode::GreaterThanOrEq => {
+                 let ((dst, lhs, rhs), end) =
+                     decode_arg::<(RegisterOperand, RegisterOperand, RegisterOperand)>(bytes, next);
+                 next = end;
+                 let a = self.branch_src(lhs, state)?;
+                 let b = self.branch_src(rhs, state)?;
+                 let dst = self.branch_dst(dst, state, scratch)?;
+-                let kind: u8 = if opcode == Opcode::StrictEq { 4 } else { 5 };
++                let kind: u8 = match opcode {
++                    Opcode::LessThan => 0,
++                    Opcode::LessThanOrEq => 1,
++                    Opcode::GreaterThan => 2,
++                    Opcode::GreaterThanOrEq => 3,
++                    Opcode::StrictEq => 4,
++                    _ => 5,
++                };
+                 self.push_step(Step {
+                     op: Op::Cmp,
+                     dst,
+@@ -1788,6 +1834,36 @@ impl Plan {
+                 })?;
+                 BranchFlow::Continue
+             }
++            Opcode::SetPropertyByValue => {
++                let ((value, key, receiver, object), end) = decode_arg::<(
++                    RegisterOperand,
++                    RegisterOperand,
++                    RegisterOperand,
++                    RegisterOperand,
++                )>(bytes, next);
++                next = end;
++                if cond == NONE
++                    || u32::from(object) != u32::from(receiver)
++                    || resume_pc >= (1 << 24)
++                {
++                    return None;
++                }
++                let a = self.branch_array(object, regs, state)?;
++                let b = self.branch_src(key, state)?;
++                let dst = self.branch_src(value, state)?;
++                self.push_step(Step {
++                    op: if guard_truthy {
++                        Op::SetIfTrue
++                    } else {
++                        Op::SetIfFalse
++                    },
++                    dst,
++                    a,
++                    b,
++                    pc: (resume_pc as u32) | (u32::from(cond) << 24),
++                })?;
++                BranchFlow::Continue
++            }
+             _ => return None,
+         };
+         *pc = next;
+@@ -1833,6 +1909,8 @@ impl Plan {
+                 scratch,
+                 constant,
+                 resume_pc,
++                cond,
++                !invert,
+             )? {
+                 BranchFlow::Continue => {
+                     then_steps += self.steps.len() - before;
+@@ -1863,6 +1941,8 @@ impl Plan {
+                 scratch,
+                 constant,
+                 resume_pc,
++                cond,
++                invert,
+             )? {
+                 BranchFlow::Continue => {}
+                 BranchFlow::Jump(_) => return None,
+@@ -1908,7 +1988,7 @@ impl Plan {
+         }
+
+         let mut changed = then_state.changed | else_state.changed;
+-        let mut selected = 0u64;
++        let mut selected = 0 as RegMask;
+         while changed != 0 {
+             let r = changed.trailing_zeros() as usize;
+             changed &= changed - 1;
+@@ -1922,8 +2002,8 @@ impl Plan {
+         }
+         // The condition register may also be assigned by a branch. Its own
+         // select runs last so every earlier select still reads the condition.
+-        let defer_bit = if usize::from(cond) < REGISTERS {
+-            1u64 << usize::from(cond)
++        let defer_bit: RegMask = if usize::from(cond) < REGISTERS {
++            1 << usize::from(cond)
+         } else {
+             0
+         };
+@@ -1952,6 +2032,82 @@ impl Plan {
+         Some(end)
+     }
+
++    // Lowers `a && b` / `a || b` whose right operand is a side-effect-free
++    // numeric expression: copy the left value aside, evaluate the right into
++    // branch scratch, then select the JS result. A side exit resumes at the
++    // logical opcode so the interpreter redoes the short-circuit normally.
++    #[inline(never)]
++    fn decode_logical(
++        &mut self,
++        vm: &Vm,
++        bytes: &[u8],
++        regs: &[JsValue],
++        dst_reg: RegisterOperand,
++        rhs_start: usize,
++        target: usize,
++        op_pc: usize,
++        logical_and: bool,
++        constant: &mut usize,
++    ) -> Option<()> {
++        let dst = usize::from(dst_reg);
++        if dst >= REGISTERS {
++            return None;
++        }
++        let lhs_slot = self.input(dst_reg)?;
++        let mut scratch = SCRATCH_BASE as u16;
++        if scratch as usize >= usize::from(MATH_ARG_SLOT) {
++            return None;
++        }
++        let lhs_tmp = scratch as u8;
++        scratch += 1;
++        self.push_step(Step {
++            op: Op::Move,
++            dst: lhs_tmp,
++            a: lhs_slot,
++            b: 0,
++            pc: op_pc as u32,
++        })?;
++        let mut states_guard = BranchStatesGuard(BRANCH_STATES.with(|cell| cell.take()));
++        let states = states_guard.0.get_or_insert_with(new_branch_states);
++        let state = &mut states[0];
++        state.clear();
++        let mut pc = rhs_start;
++        while pc < target {
++            let before = pc;
++            match self.decode_branch_op(
++                vm,
++                bytes,
++                regs,
++                &mut pc,
++                state,
++                &mut scratch,
++                constant,
++                op_pc,
++                NONE,
++                false,
++            )? {
++                BranchFlow::Continue => {}
++                BranchFlow::Jump(_) => return None,
++            }
++            if pc <= before || pc > target {
++                return None;
++            }
++        }
++        if pc != target {
++            return None;
++        }
++        let rhs_slot = match state.map[dst] {
++            Loc::Scratch(slot) => slot,
++            _ => return None,
++        };
++        if logical_and {
++            self.record_select(dst as u8, lhs_tmp, rhs_slot, lhs_tmp, false)?;
++        } else {
++            self.record_select(dst as u8, lhs_tmp, lhs_tmp, rhs_slot, false)?;
++        }
++        Some(())
++    }
++
+     #[inline(never)]
+     fn try_fused_conditional(
+         &mut self,
+@@ -1969,7 +2125,7 @@ impl Plan {
+         let a = self.input(lhs)?;
+         let b = self.input(rhs)?;
+         let mut scratch = SCRATCH_BASE as u16;
+-        if scratch as usize >= VALUE_SLOTS {
++        if scratch as usize >= usize::from(MATH_ARG_SLOT) {
+             return None;
+         }
+         let cond = scratch as u8;
+@@ -2005,7 +2161,7 @@ impl Plan {
+         bytes: &[u8],
+         regs: &[JsValue],
+         start: usize,
+-        initial: u64,
++        initial: RegMask,
+     ) -> Option<DecodeResult> {
+         let mut constant = REGISTERS;
+         let mut pc = start + 1;
+@@ -2098,7 +2254,10 @@ impl Plan {
+                         {
+                             return None;
+                         }
+-                        if (self.inputs & self.written & !(initial & self.numeric)) != 0 {
++                        if (self.masks.inputs & self.masks.written
++                            & !(initial & self.masks.numeric))
++                            != 0
++                        {
+                             return None;
+                         }
+                         if self.arrays.is_empty()
+@@ -2332,7 +2491,12 @@ impl Plan {
+                 | Opcode::SetPropertyByValue => {
+                     self.decode_array_op(opcode, bytes, &mut pc, regs, at)?
+                 }
+-                Opcode::StrictEq | Opcode::StrictNotEq => {
++                Opcode::StrictEq
++                | Opcode::StrictNotEq
++                | Opcode::LessThan
++                | Opcode::LessThanOrEq
++                | Opcode::GreaterThan
++                | Opcode::GreaterThanOrEq => {
+                     let ((dst, lhs, rhs), end) =
+                         decode_arg::<(RegisterOperand, RegisterOperand, RegisterOperand)>(
+                             bytes, pc,
+@@ -2340,7 +2504,14 @@ impl Plan {
+                     pc = end;
+                     let a = self.input(lhs)?;
+                     let b = self.input(rhs)?;
+-                    let kind: u8 = if opcode == Opcode::StrictEq { 4 } else { 5 };
++                    let kind = match opcode {
++                        Opcode::LessThan => 0,
++                        Opcode::LessThanOrEq => 1,
++                        Opcode::GreaterThan => 2,
++                        Opcode::GreaterThanOrEq => 3,
++                        Opcode::StrictEq => 4,
++                        _ => 5,
++                    };
+                     self.record_cmp(dst, a, b, kind)?;
+                     continue;
+                 }
+@@ -2354,6 +2525,24 @@ impl Plan {
+                     }
+                     let cond = self.input(value)?;
+                     let invert = opcode == Opcode::JumpIfTrue;
++                    if !invert && target > pc + 5 && target <= bytes.len() {
++                        let back = target - 5;
++                        if Opcode::decode(*bytes.get(back)?) == Opcode::Jump {
++                            let (back_addr, back_end) = decode_arg::<Address>(bytes, back + 1);
++                            if back_end == target
++                                && back_addr.as_u32() as usize == start
++                            {
++                                self.push_step(Step {
++                                    op: Op::TestFalse,
++                                    dst: NONE,
++                                    a: cond,
++                                    b: 0,
++                                    pc: target as u32,
++                                })?;
++                                continue;
++                            }
++                        }
++                    }
+                     let steps_base = self.steps.len();
+                     let mut scratch = SCRATCH_BASE as u16;
+                     let end = self.decode_diamond(
+@@ -2414,6 +2603,31 @@ impl Plan {
+                     pc = end;
+                     continue;
+                 }
++                Opcode::LogicalAnd | Opcode::LogicalOr => {
++                    if math.is_some() {
++                        return None;
++                    }
++                    let ((address, value), end) =
++                        decode_arg::<(Address, RegisterOperand)>(bytes, pc);
++                    let target = address.as_u32() as usize;
++                    if target <= end || target > bytes.len() {
++                        return None;
++                    }
++                    pc = end;
++                    self.decode_logical(
++                        vm,
++                        bytes,
++                        regs,
++                        value,
++                        pc,
++                        target,
++                        at,
++                        opcode == Opcode::LogicalAnd,
++                        &mut constant,
++                    )?;
++                    pc = target;
++                    continue;
++                }
+                 Opcode::JumpIfNotLessThan
+                 | Opcode::JumpIfNotLessThanOrEqual
+                 | Opcode::JumpIfNotGreaterThan
+@@ -2499,24 +2713,20 @@ impl Plan {
+     }
+
+     #[inline]
+-    fn decode_jump(&self, bytes: &[u8], pc: usize, start: usize, initial: u64) -> Option<()> {
++    fn decode_jump(&self, bytes: &[u8], pc: usize, start: usize, initial: RegMask) -> Option<()> {
+         let (address, _) = decode_arg::<Address>(bytes, pc);
+         if address.as_u32() as usize != start || self.steps.len() < 4 {
+             return None;
+         }
+-        // Register-only loops need no backing store. Keep branch merging
+-        // and values that need binding refreshes on their existing paths.
+-        if self.arrays.is_empty()
+-            && (!self.bindings.is_empty()
+-                || self.steps.iter().any(|step| {
+-                    matches!(step.op, Op::Cmp | Op::Select | Op::SelectCmp)
+-                }))
+-        {
++        // Register-only loops need no backing store; values that need
++        // binding refreshes stay on their existing paths.
++        if self.arrays.is_empty() && !self.bindings.is_empty() {
+             return None;
+         }
+         // At the back edge only numeric inputs may have changed,
+         // and their last writes must still produce numbers.
+-        (self.inputs & self.written & !(initial & self.numeric) == 0).then_some(())
++        (self.masks.inputs & self.masks.written & !(initial & self.masks.numeric) == 0)
++            .then_some(())
+     }
+
+     // A forward pass over the loop body marks bitwise operands that are
+@@ -2591,7 +2801,14 @@ impl Plan {
+                 _ => {}
+             }
+             match step.op {
+-                Op::Set | Op::Lt | Op::Le | Op::Gt | Op::Ge => {}
++                Op::Set
++                | Op::SetIfTrue
++                | Op::SetIfFalse
++                | Op::Lt
++                | Op::Le
++                | Op::Gt
++                | Op::Ge
++                | Op::TestFalse => {}
+                 Op::ArrayRef => int32_mask_set(&mut known, d, false),
+                 Op::Get
+                 | Op::Cmp
+@@ -2600,7 +2817,8 @@ impl Plan {
+                 | Op::Or
+                 | Op::Xor
+                 | Op::Shl
+-                | Op::Shr => int32_mask_set(&mut known, d, true),
++                | Op::Shr
++                | Op::MathImul => int32_mask_set(&mut known, d, true),
+                 Op::Move | Op::Pos => int32_mask_set(&mut known, d, known_a),
+                 Op::Select => {
+                     let else_slot = usize::from((step.pc & 0xff) as u8);
+@@ -2781,10 +2999,19 @@ impl Plan {
+     }
+
+     #[inline(never)]
+-    fn apply_cached(&mut self, vm: &Vm, data: &CachedPlanData, regs: &[JsValue]) -> Option<()> {
++    fn apply_cached(
++        &mut self,
++        vm: &Vm,
++        data: &CachedPlanData,
++        regs: &[JsValue],
++        initial: RegMask,
++    ) -> Option<()> {
+         if data.steps.len() > STEPS || data.constants.len() > REGISTERS {
+             return None;
+         }
++        if data.masks.numeric_inputs & !initial != 0 {
++            return None;
++        }
+         let arrays_len = data.arrays_len();
+         if arrays_len > ARRAYS {
+             return None;
+@@ -2822,7 +3049,7 @@ impl Plan {
+             }
+             self.arrays.push(obj);
+         }
+-        let mut mask = data.alias_inputs;
++        let mut mask = data.masks.alias_inputs;
+         while mask != 0 {
+             let i = mask.trailing_zeros() as usize;
+             mask &= mask - 1;
+@@ -2955,6 +3182,7 @@ fn run_cached(
+     rp: usize,
+     n: usize,
+     plan: &mut Plan,
++    initial: RegMask,
+     start: usize,
+     count: u64,
+     budget: u64,
+@@ -2973,7 +3201,7 @@ fn run_cached(
+         let data = entry.data.as_deref()?;
+         {
+             let regs = vm.stack.stack.get(rp..rp + n)?;
+-            plan.apply_cached(vm, data, regs)?;
++            plan.apply_cached(vm, data, regs, initial)?;
+         }
+         #[cfg(test)]
+         TEST_CACHE_HITS.with(|hits| hits.set(hits.get() + 1));
+@@ -2983,7 +3211,7 @@ fn run_cached(
+             buffers: &mut plan.buffers,
+             steps: &data.steps,
+             compact: data.bindings.as_deref().and_then(|b| b.compact.as_deref()),
+-            written: data.written,
++            written: data.masks.written,
+             numeric_written: data.numeric_written(),
+             i32_masks: data.i32_masks(),
+             math_mask: data.math_mask,
+@@ -3146,10 +3374,11 @@ fn pure_i32_step(step: &Step) -> bool {
+         Op::Move | Op::Pos | Op::Inc | Op::Dec | Op::Neg | Op::BitNot => {
+             a < slots && d < REGISTERS
+         }
+-        Op::Cmp | Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor | Op::Shl
+-        | Op::Shr | Op::Ushr => a < slots && b < slots && d < REGISTERS,
++        Op::Cmp | Op::Add | Op::Sub | Op::Mul | Op::Mod | Op::And | Op::Or | Op::Xor
++        | Op::Shl | Op::Shr | Op::Ushr => a < slots && b < slots && d < REGISTERS,
+         Op::ArrayRef => a < ARRAYS && d < REGISTERS,
+-        Op::Div | Op::Mod | Op::MathUnary | Op::MathImul => false,
++        Op::MathImul => a < slots && b < slots && d < REGISTERS,
++        Op::Div | Op::MathUnary | Op::TestFalse | Op::SetIfTrue | Op::SetIfFalse => false,
+     }
+ }
+
+@@ -3245,6 +3474,12 @@ const MODE_TYPED_F64: u8 = 4;
+ const MODE_VALUES: u8 = 5;
+ const MODE_FLOAT_INT: u8 = 6;
+ const MODE_TYPED_I32: u8 = 7;
++const MODE_TYPED_I8: u8 = 8;
++const MODE_TYPED_U8: u8 = 9;
++const MODE_TYPED_U8C: u8 = 10;
++const MODE_TYPED_I16: u8 = 11;
++const MODE_TYPED_U16: u8 = 12;
++const MODE_TYPED_MIXED: u8 = 13;
+
+ fn elements_mode(elements: &Elements<'_>) -> u8 {
+     match elements {
+@@ -3254,10 +3489,30 @@ fn elements_mode(elements: &Elements<'_>) -> u8 {
+         Elements::TypedFloat32(_) => MODE_TYPED_F32,
+         Elements::TypedFloat64(_) => MODE_TYPED_F64,
+         Elements::TypedInt32(_) | Elements::TypedUint32(_) => MODE_TYPED_I32,
++        Elements::TypedInt8(_) => MODE_TYPED_I8,
++        Elements::TypedUint8(_) => MODE_TYPED_U8,
++        Elements::TypedUint8Clamped(_) => MODE_TYPED_U8C,
++        Elements::TypedInt16(_) => MODE_TYPED_I16,
++        Elements::TypedUint16(_) => MODE_TYPED_U16,
+         _ => MODE_MIXED,
+     }
+ }
+
++fn is_typed_elements(elements: &Elements<'_>) -> bool {
++    matches!(
++        elements,
++        Elements::TypedInt8(_)
++            | Elements::TypedUint8(_)
++            | Elements::TypedUint8Clamped(_)
++            | Elements::TypedInt16(_)
++            | Elements::TypedUint16(_)
++            | Elements::TypedInt32(_)
++            | Elements::TypedUint32(_)
++            | Elements::TypedFloat32(_)
++            | Elements::TypedFloat64(_)
++    )
++}
++
+ #[inline(always)]
+ fn read_typed<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+     bytes.get(at..at + N)?.try_into().ok()
+@@ -3537,6 +3792,212 @@ impl NumericArraySlot for TypedIntSlot<'_> {
+     }
+ }
+
++const BYTE_SIGNED: u8 = 0;
++const BYTE_UNSIGNED: u8 = 1;
++const BYTE_CLAMPED: u8 = 2;
++const SHORT_SIGNED: u8 = 0;
++const SHORT_UNSIGNED: u8 = 1;
++
++struct TypedByteSlot<'a, const KIND: u8> {
++    bytes: &'a mut [u8],
++}
++
++impl<const KIND: u8> NumericArraySlot for TypedByteSlot<'_, KIND> {
++    const GET_INT32: bool = true;
++
++    #[inline(always)]
++    fn load(&self, i: usize) -> Option<f64> {
++        let &b = self.bytes.get(i)?;
++        Some(match KIND {
++            BYTE_SIGNED => f64::from(i8::from_ne_bytes([b])),
++            _ => f64::from(b),
++        })
++    }
++
++    #[inline(always)]
++    fn store(&mut self, i: usize, x: f64) -> bool {
++        let Some(dst) = self.bytes.get_mut(i) else {
++            return false;
++        };
++        *dst = if KIND == BYTE_CLAMPED {
++            x.round_ties_even() as u8
++        } else {
++            i32_arg(x) as u8
++        };
++        true
++    }
++
++    #[inline(always)]
++    fn store_int32(&mut self, i: usize, x: f64) -> bool {
++        let Some(dst) = self.bytes.get_mut(i) else {
++            return false;
++        };
++        *dst = if KIND == BYTE_CLAMPED {
++            x.round_ties_even() as u8
++        } else {
++            i32_arg(x) as u8
++        };
++        true
++    }
++}
++
++struct TypedShortSlot<'a, const KIND: u8> {
++    bytes: &'a mut [u8],
++}
++
++impl<const KIND: u8> NumericArraySlot for TypedShortSlot<'_, KIND> {
++    const GET_INT32: bool = true;
++
++    #[inline(always)]
++    fn load(&self, i: usize) -> Option<f64> {
++        if i >= self.bytes.len() >> 1 {
++            return None;
++        }
++        let bytes = read_typed::<2>(self.bytes, i * 2)?;
++        Some(if KIND == SHORT_SIGNED {
++            f64::from(i16::from_ne_bytes(bytes))
++        } else {
++            f64::from(u16::from_ne_bytes(bytes))
++        })
++    }
++
++    #[inline(always)]
++    fn store(&mut self, i: usize, x: f64) -> bool {
++        if i >= self.bytes.len() >> 1 {
++            return false;
++        }
++        let data = if KIND == SHORT_SIGNED {
++            (i32_arg(x) as i16).to_ne_bytes()
++        } else {
++            (i32_arg(x) as u16).to_ne_bytes()
++        };
++        write_typed(self.bytes, i * 2, data)
++    }
++
++    #[inline(always)]
++    fn store_int32(&mut self, i: usize, x: f64) -> bool {
++        if i >= self.bytes.len() >> 1 {
++            return false;
++        }
++        let data = if KIND == SHORT_SIGNED {
++            (i32_arg(x) as i16).to_ne_bytes()
++        } else {
++            (i32_arg(x) as u16).to_ne_bytes()
++        };
++        write_typed(self.bytes, i * 2, data)
++    }
++}
++
++// Mixed typed-array loops keep direct slice borrows instead of dispatching
++// through the dense/sparse `Elements` variants on every access.
++enum TypedMixedSlot<'a> {
++    Int8(&'a mut [u8]),
++    Uint8(&'a mut [u8]),
++    Uint8Clamped(&'a mut [u8]),
++    Int16(&'a mut [u8]),
++    Uint16(&'a mut [u8]),
++    Int32(&'a mut [[u8; 4]]),
++    Uint32(&'a mut [[u8; 4]]),
++    Float32(&'a mut [[u8; 4]]),
++    Float64(&'a mut [[u8; 8]]),
++}
++
++impl NumericArraySlot for TypedMixedSlot<'_> {
++    #[inline(always)]
++    fn load(&self, i: usize) -> Option<f64> {
++        match self {
++            Self::Int8(bytes) => bytes
++                .get(i)
++                .map(|&b| f64::from(i8::from_ne_bytes([b]))),
++            Self::Uint8(bytes) | Self::Uint8Clamped(bytes) => {
++                bytes.get(i).map(|&b| f64::from(b))
++            }
++            Self::Int16(bytes) => {
++                if i >= bytes.len() >> 1 {
++                    return None;
++                }
++                read_typed::<2>(bytes, i * 2).map(|b| f64::from(i16::from_ne_bytes(b)))
++            }
++            Self::Uint16(bytes) => {
++                if i >= bytes.len() >> 1 {
++                    return None;
++                }
++                read_typed::<2>(bytes, i * 2).map(|b| f64::from(u16::from_ne_bytes(b)))
++            }
++            Self::Int32(chunks) => chunks
++                .get(i)
++                .map(|&b| f64::from(i32::from_ne_bytes(b))),
++            Self::Uint32(chunks) => chunks
++                .get(i)
++                .map(|&b| f64::from(u32::from_ne_bytes(b))),
++            Self::Float32(chunks) => {
++                chunks.get(i).map(|&b| f64::from(f32::from_ne_bytes(b)))
++            }
++            Self::Float64(chunks) => chunks.get(i).copied().map(f64::from_ne_bytes),
++        }
++    }
++
++    #[inline(always)]
++    fn store(&mut self, i: usize, x: f64) -> bool {
++        match self {
++            Self::Int8(bytes) | Self::Uint8(bytes) => {
++                let Some(dst) = bytes.get_mut(i) else {
++                    return false;
++                };
++                *dst = i32_arg(x) as u8;
++                true
++            }
++            Self::Uint8Clamped(bytes) => {
++                let Some(dst) = bytes.get_mut(i) else {
++                    return false;
++                };
++                *dst = x.round_ties_even() as u8;
++                true
++            }
++            Self::Int16(bytes) => {
++                if i >= bytes.len() >> 1 {
++                    return false;
++                }
++                write_typed(bytes, i * 2, (i32_arg(x) as i16).to_ne_bytes())
++            }
++            Self::Uint16(bytes) => {
++                if i >= bytes.len() >> 1 {
++                    return false;
++                }
++                write_typed(bytes, i * 2, (i32_arg(x) as u16).to_ne_bytes())
++            }
++            Self::Int32(chunks) => {
++                let Some(dst) = chunks.get_mut(i) else {
++                    return false;
++                };
++                *dst = i32_arg(x).to_ne_bytes();
++                true
++            }
++            Self::Uint32(chunks) => {
++                let Some(dst) = chunks.get_mut(i) else {
++                    return false;
++                };
++                *dst = i32_arg(x).to_ne_bytes();
++                true
++            }
++            Self::Float32(chunks) => {
++                let Some(dst) = chunks.get_mut(i) else {
++                    return false;
++                };
++                *dst = (x as f32).to_ne_bytes();
++                true
++            }
++            Self::Float64(chunks) => {
++                let Some(dst) = chunks.get_mut(i) else {
++                    return false;
++                };
++                *dst = x.to_ne_bytes();
++                true
++            }
++        }
++    }
++}
++
+ struct HostNumericSlot<'a> {
+     vals: &'a mut [f64],
+     kind: crate::builtins::proxy::HostIndexKind,
+@@ -3773,7 +4234,7 @@ mod unit_simd {
+         if body.is_empty() || body.len() > UNIT_MAX_OPS {
+             return false;
+         }
+-        let mut written = 0u64;
++        let mut written = 0 as RegMask;
+         for s in body {
+             match s.op {
+                 Op::ArrayRef | Op::Get | Op::Set => {}
+@@ -3784,7 +4245,7 @@ mod unit_simd {
+                     if d >= REGISTERS {
+                         return false;
+                     }
+-                    written |= 1u64 << d;
++                    written |= 1 << d;
+                 }
+                 _ => return false,
+             }
+@@ -4071,7 +4532,7 @@ mod unit_simd {
+         temp_regs: &[u8; UNIT_MAX_TEMPS],
+         count: u8,
+         cats: &u8,
+-        written: u64,
++        written: RegMask,
+         h: &UnitHeader,
+         int: bool,
+         scalars: Option<&IntScalars<'_>>,
+@@ -4136,7 +4597,7 @@ mod unit_simd {
+         let mut result = NONE;
+         let mut op_kind = 0u8;
+         let mut truncated = false;
+-        let mut written = 0u64;
++        let mut written = 0 as RegMask;
+         for &s in body {
+             match s.op {
+                 Op::ArrayRef => continue,
+@@ -4154,7 +4615,7 @@ mod unit_simd {
+                     {
+                         return false;
+                     }
+-                    written |= 1u64 << s.dst;
++                    written |= 1 << s.dst;
+                     load_temp = s.dst;
+                     if s.dst == zero_temp {
+                         zero_temp = NONE;
+@@ -4168,7 +4629,7 @@ mod unit_simd {
+                         && s.dst != h.idx
+                         && (h.temp == NONE || s.dst != h.temp)
+                     {
+-                        written |= 1u64 << s.dst;
++                        written |= 1 << s.dst;
+                         load_temp = s.dst;
+                         if s.dst == zero_temp {
+                             zero_temp = NONE;
+@@ -4180,7 +4641,7 @@ mod unit_simd {
+                         && s.dst != h.idx
+                         && (h.temp == NONE || s.dst != h.temp)
+                     {
+-                        written |= 1u64 << s.dst;
++                        written |= 1 << s.dst;
+                         zero_temp = s.dst;
+                     } else {
+                         return false;
+@@ -4218,7 +4679,7 @@ mod unit_simd {
+                     }
+                     acc = carry;
+                     result = s.dst;
+-                    written |= 1u64 << s.dst;
++                    written |= 1 << s.dst;
+                     if s.dst == zero_temp {
+                         zero_temp = NONE;
+                     }
+@@ -4256,7 +4717,7 @@ mod unit_simd {
+                     }
+                     truncated = true;
+                     result = s.dst;
+-                    written |= 1u64 << s.dst;
++                    written |= 1 << s.dst;
+                     if s.dst == zero_temp {
+                         zero_temp = NONE;
+                     }
+@@ -4282,7 +4743,7 @@ mod unit_simd {
+                     } else {
+                         return false;
+                     }
+-                    written |= 1u64 << s.dst;
++                    written |= 1 << s.dst;
+                 }
+                 _ => return false,
+             }
+@@ -5359,6 +5820,27 @@ fn exec_steps_typed<S: NumericArraySlot>(
+                     }
+                     continue;
+                 }
++                Op::SetIfTrue | Op::SetIfFalse => {
++                    let guard_slot = usize::from((s.pc >> 24) as u8);
++                    let x = r[guard_slot];
++                    let truthy = x != 0.0 && !x.is_nan();
++                    if truthy != matches!(s.op, Op::SetIfTrue) {
++                        continue;
++                    }
++                    let Some(i) = index(r[b]) else {
++                        break 'outer (
++                            (s.pc & 0x00ff_ffff) as usize,
++                            steps.len() - rest.len() - 1,
++                        );
++                    };
++                    if !arrays[a & (ARRAYS - 1)].store(i, r[d]) {
++                        break 'outer (
++                            (s.pc & 0x00ff_ffff) as usize,
++                            steps.len() - rest.len() - 1,
++                        );
++                    }
++                    continue;
++                }
+                 Op::Lt => {
+                     if !(r[a] < r[b]) {
+                         break 'outer (
+@@ -5395,6 +5877,16 @@ fn exec_steps_typed<S: NumericArraySlot>(
+                     }
+                     continue;
+                 }
++                Op::TestFalse => {
++                    let x = r[a];
++                    if x == 0.0 || x.is_nan() {
++                        break 'outer (
++                            (s.pc & STEP_PC_MASK) as usize,
++                            steps.len() - rest.len() - 1,
++                        );
++                    }
++                    continue;
++                }
+             };
+             r[d] = v;
+         }
+@@ -5412,13 +5904,13 @@ fn exec_steps_typed<S: NumericArraySlot>(
+ }
+
+ #[inline(always)]
+-fn i32_mark_read(slot: usize, written: u64, inputs: &mut u64, constants: &mut u64) {
++fn i32_mark_read(slot: usize, written: RegMask, inputs: &mut RegMask, constants: &mut RegMask) {
+     if slot < REGISTERS {
+-        if written & (1u64 << slot) == 0 {
+-            *inputs |= 1u64 << slot;
++        if written & (1 << slot) == 0 {
++            *inputs |= 1 << slot;
+         }
+     } else if slot < REGISTERS * 2 {
+-        *constants |= 1u64 << (slot - REGISTERS);
++        *constants |= 1 << (slot - REGISTERS);
+     }
+ }
+
+@@ -5480,7 +5972,7 @@ fn exec_steps_i32_body(
+     ri: &mut [i32; VALUE_SLOTS],
+     arrays: &mut [&mut [i32]; ARRAYS],
+     budget: u64,
+-    write_mask: u64,
++    write_mask: RegMask,
+ ) -> Option<ExecOutcome> {
+     let mut iterations = 0u64;
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+@@ -5567,6 +6059,23 @@ fn exec_steps_i32_body(
+                         }
+                     }
+                 }
++                Op::Mod => {
++                    let (x, y) = (ri[a], ri[b]);
++                    let Some(v) = x.checked_rem(y) else {
++                        break 'outer (
++                            (s.pc & STEP_PC_MASK) as usize,
++                            steps.len() - rest.len() - 1,
++                        );
++                    };
++                    if v == 0 && x < 0 {
++                        break 'outer (
++                            (s.pc & STEP_PC_MASK) as usize,
++                            steps.len() - rest.len() - 1,
++                        );
++                    }
++                    v
++                }
++                Op::MathImul => ri[a].wrapping_mul(ri[b]),
+                 Op::And => ri[a] & ri[b],
+                 Op::Or => ri[a] | ri[b],
+                 Op::Xor => ri[a] ^ ri[b],
+@@ -5683,7 +6192,16 @@ fn exec_steps_i32_body(
+                     }
+                     continue;
+                 }
+-                Op::Div | Op::Mod | Op::MathUnary | Op::MathImul => {
++                Op::TestFalse => {
++                    if ri[a] == 0 {
++                        break 'outer (
++                            (s.pc & STEP_PC_MASK) as usize,
++                            steps.len() - rest.len() - 1,
++                        );
++                    }
++                    continue;
++                }
++                Op::Div | Op::MathUnary | Op::SetIfTrue | Op::SetIfFalse => {
+                     break 'outer (
+                         (s.pc & STEP_PC_MASK) as usize,
+                         steps.len() - rest.len() - 1,
+@@ -5725,7 +6243,7 @@ fn commit_steps(
+     steps: &[Step],
+     previous_full: bool,
+     prefix: usize,
+-    all: u64,
++    all: RegMask,
+ ) {
+     // Resume at the first unexecuted instruction, without replaying a
+     // store. The last write may still belong to the preceding iteration.
+@@ -5735,7 +6253,7 @@ fn commit_steps(
+     } else {
+         &[][..]
+     };
+-    let mut written = 0u64;
++    let mut written = 0 as RegMask;
+     loop {
+         let s = if let Some((&s, rest)) = partial.split_last() {
+             partial = rest;
+@@ -5746,10 +6264,12 @@ fn commit_steps(
+         } else {
+             break;
+         };
+-        if usize::from(s.dst) >= REGISTERS || s.op == Op::Set {
++        if usize::from(s.dst) >= REGISTERS
++            || matches!(s.op, Op::Set | Op::SetIfTrue | Op::SetIfFalse)
++        {
+             continue;
+         }
+-        let bit = 1u64 << s.dst;
++        let bit: RegMask = 1 << s.dst;
+         if written & bit != 0 {
+             continue;
+         }
+@@ -5776,7 +6296,7 @@ fn commit(
+     iterations: u64,
+     prefix: usize,
+     count: u64,
+-    all: u64,
++    all: RegMask,
+     numeric_written: bool,
+     i32_values: bool,
+     all_valid: bool,
+@@ -5841,7 +6361,7 @@ fn run_plan_body(
+     budget: u64,
+     plan: &mut Plan,
+ ) -> Option<usize> {
+-    let (n, key) = {
++    let (n, key, initial) = {
+         let code = vm.frame().code_block();
+         let n = code.body().register_count as usize;
+         if n > REGISTERS {
+@@ -5850,21 +6370,23 @@ fn run_plan_body(
+         let bytes = code.bytecode.bytes();
+         let regs = vm.stack.stack.get(rp..rp + n)?;
+         let initial = plan.load_inputs(regs);
++        let initial_hash =
++            (initial as u64) ^ ((initial >> 64) as u64).rotate_left(29);
+         let key = PlanKey {
+             code_block: std::ptr::from_ref(code) as usize,
+             bytecode: bytes.as_ptr() as usize,
+             bytecode_len: bytes.len(),
+             start,
+             sweep_epoch: boa_gc::sweep_epoch(),
+-            initial_numeric: initial,
++            initial_numeric: initial_hash,
+         };
+-        (n, key)
++        (n, key, initial)
+     };
+-    if let Some(result) = run_cached(vm, key, rp, n, plan, start, count, budget) {
++    if let Some(result) = run_cached(vm, key, rp, n, plan, initial, start, count, budget) {
+         return result;
+     }
+     plan.reset();
+-    plan.numeric = key.initial_numeric;
++    plan.masks.numeric = initial;
+     let code = vm.frame().code_block();
+     let bytes = code.bytecode.bytes();
+     let regs = vm.stack.stack.get(rp..rp + n)?;
+@@ -5875,8 +6397,8 @@ fn run_plan_body(
+             continue;
+         }
+         plan.reset();
+-        plan.numeric = key.initial_numeric;
+-        if let Some(res) = plan.decode(vm, bytes, regs, off, key.initial_numeric)
++        plan.masks.numeric = initial;
++        if let Some(res) = plan.decode(vm, bytes, regs, off, initial)
+             && res.two_d_prefix != 0
+             && res.inner_start == start
+         {
+@@ -5891,8 +6413,8 @@ fn run_plan_body(
+         }
+     } else {
+         plan.reset();
+-        plan.numeric = key.initial_numeric;
+-        plan.decode(vm, bytes, regs, start, key.initial_numeric)?
++        plan.masks.numeric = initial;
++        plan.decode(vm, bytes, regs, start, initial)?
+     };
+     let i32_masks = (decoded.pure_i32 && decoded.two_d_prefix == 0).then(|| I32Plan {
+         masks: compute_i32_masks(&plan.steps),
+@@ -5905,8 +6427,8 @@ fn run_plan_body(
+         decoded.math_mask,
+         decoded.two_d_prefix,
+     );
+-    let numeric_written = (plan.written & !plan.numeric) == 0;
+-    let written = plan.written;
++    let numeric_written = (plan.masks.written & !plan.masks.numeric) == 0;
++    let written = plan.masks.written;
+     let Plan {
+         values,
+         arrays,
+@@ -5937,7 +6459,7 @@ struct Exec<'a> {
+     buffers: &'a mut Vec<Option<JsObject<ArrayBuffer>>>,
+     steps: &'a [Step],
+     compact: Option<&'a CompactSteps>,
+-    written: u64,
++    written: RegMask,
+     numeric_written: bool,
+     i32_masks: Option<&'a I32Plan>,
+     math_mask: u16,
+@@ -6132,7 +6654,7 @@ fn counted_body<S: NumericArraySlot>(
+     let n = n as u64;
+     let mut restore = temp.map(|slot| (slot, body.len()));
+     for (j, s) in body.iter().enumerate() {
+-        if matches!(s.op, Op::Select | Op::SelectCmp)
++        if matches!(s.op, Op::Select | Op::SelectCmp | Op::TestFalse)
+             || s.a == i
+             || s.b == i
+             || s.dst == i
+@@ -6354,6 +6876,8 @@ fn dispatch_exec(
+         let first = elements_mode(&elements[0]);
+         if first != MODE_MIXED && elements[1..count].iter().all(|e| elements_mode(e) == first) {
+             first
++        } else if elements[..count].iter().all(is_typed_elements) {
++            MODE_TYPED_MIXED
+         } else if elements[..count]
+             .iter()
+             .all(|e| matches!(e, Elements::Floats(_) | Elements::Ints(_)))
+@@ -6398,12 +6922,145 @@ fn dispatch_exec(
+             }
+             exec_steps_typed::<&mut [i32]>(steps, values, &mut slices, budget)
+         }
+-        MODE_TYPED_F32 => {
+-            let mut slices: [&mut [[u8; 4]]; ARRAYS] =
+-                std::array::from_fn(|_| -> &mut [[u8; 4]] { &mut [] });
++        MODE_TYPED_F32 => {
++            let mut slices: [&mut [[u8; 4]]; ARRAYS] =
++                std::array::from_fn(|_| -> &mut [[u8; 4]] { &mut [] });
++            for (element, slot) in elements[..count].iter_mut().zip(slices.iter_mut()) {
++                if let Elements::TypedFloat32(chunks) = element {
++                    *slot = &mut **chunks;
++                }
++            }
++            if two_d_prefix != 0 {
++                return exec_steps_2d(steps, values, &mut slices, budget, two_d_prefix);
++            }
++            if let Some(outcome) = counted_body(steps, values, &mut slices, budget) {
++                return outcome;
++            }
++            exec_steps_typed::<&mut [[u8; 4]]>(steps, values, &mut slices, budget)
++        }
++        MODE_TYPED_F64 => {
++            let mut slices: [&mut [[u8; 8]]; ARRAYS] =
++                std::array::from_fn(|_| -> &mut [[u8; 8]] { &mut [] });
++            for (element, slot) in elements[..count].iter_mut().zip(slices.iter_mut()) {
++                if let Elements::TypedFloat64(chunks) = element {
++                    *slot = &mut **chunks;
++                }
++            }
++            if two_d_prefix != 0 {
++                return exec_steps_2d(steps, values, &mut slices, budget, two_d_prefix);
++            }
++            if let Some(outcome) = counted_body(steps, values, &mut slices, budget) {
++                return outcome;
++            }
++            exec_steps_typed::<&mut [[u8; 8]]>(steps, values, &mut slices, budget)
++        }
++        MODE_TYPED_I32 => {
++            let mut slices: [TypedIntSlot<'_>; ARRAYS] = std::array::from_fn(|_| TypedIntSlot {
++                chunks: &mut [],
++                signed: true,
++            });
++            for (element, slot) in elements[..count].iter_mut().zip(slices.iter_mut()) {
++                match element {
++                    Elements::TypedInt32(chunks) => {
++                        *slot = TypedIntSlot {
++                            chunks: &mut **chunks,
++                            signed: true,
++                        };
++                    }
++                    Elements::TypedUint32(chunks) => {
++                        *slot = TypedIntSlot {
++                            chunks: &mut **chunks,
++                            signed: false,
++                        };
++                    }
++                    _ => {}
++                }
++            }
++            if two_d_prefix != 0 {
++                return exec_steps_2d(steps, values, &mut slices, budget, two_d_prefix);
++            }
++            if let Some(outcome) = counted_body(steps, values, &mut slices, budget) {
++                return outcome;
++            }
++            exec_steps_typed::<TypedIntSlot<'_>>(steps, values, &mut slices, budget)
++        }
++        MODE_TYPED_I8 => {
++            let mut slices: [TypedByteSlot<'_, BYTE_SIGNED>; ARRAYS] =
++                std::array::from_fn(|_| TypedByteSlot { bytes: &mut [] });
++            for (element, slot) in elements[..count].iter_mut().zip(slices.iter_mut()) {
++                if let Elements::TypedInt8(bytes) = element {
++                    *slot = TypedByteSlot {
++                        bytes: &mut **bytes,
++                    };
++                }
++            }
++            if two_d_prefix != 0 {
++                return exec_steps_2d(steps, values, &mut slices, budget, two_d_prefix);
++            }
++            if let Some(outcome) = counted_body(steps, values, &mut slices, budget) {
++                return outcome;
++            }
++            exec_steps_typed::<TypedByteSlot<'_, BYTE_SIGNED>>(
++                steps,
++                values,
++                &mut slices,
++                budget,
++            )
++        }
++        MODE_TYPED_U8 => {
++            let mut slices: [TypedByteSlot<'_, BYTE_UNSIGNED>; ARRAYS] =
++                std::array::from_fn(|_| TypedByteSlot { bytes: &mut [] });
++            for (element, slot) in elements[..count].iter_mut().zip(slices.iter_mut()) {
++                if let Elements::TypedUint8(bytes) = element {
++                    *slot = TypedByteSlot {
++                        bytes: &mut **bytes,
++                    };
++                }
++            }
++            if two_d_prefix != 0 {
++                return exec_steps_2d(steps, values, &mut slices, budget, two_d_prefix);
++            }
++            if let Some(outcome) = counted_body(steps, values, &mut slices, budget) {
++                return outcome;
++            }
++            exec_steps_typed::<TypedByteSlot<'_, BYTE_UNSIGNED>>(
++                steps,
++                values,
++                &mut slices,
++                budget,
++            )
++        }
++        MODE_TYPED_U8C => {
++            let mut slices: [TypedByteSlot<'_, BYTE_CLAMPED>; ARRAYS] =
++                std::array::from_fn(|_| TypedByteSlot { bytes: &mut [] });
++            for (element, slot) in elements[..count].iter_mut().zip(slices.iter_mut()) {
++                if let Elements::TypedUint8Clamped(bytes) = element {
++                    *slot = TypedByteSlot {
++                        bytes: &mut **bytes,
++                    };
++                }
++            }
++            if two_d_prefix != 0 {
++                return exec_steps_2d(steps, values, &mut slices, budget, two_d_prefix);
++            }
++            if let Some(outcome) = counted_body(steps, values, &mut slices, budget) {
++                return outcome;
++            }
++            exec_steps_typed::<TypedByteSlot<'_, BYTE_CLAMPED>>(
++                steps,
++                values,
++                &mut slices,
++                budget,
++            )
++        }
++        MODE_TYPED_I16 => {
++            let mut slices: [TypedShortSlot<'_, SHORT_SIGNED>; ARRAYS] =
++                std::array::from_fn(|_| TypedShortSlot { bytes: &mut [] });
+             for (element, slot) in elements[..count].iter_mut().zip(slices.iter_mut()) {
+-                if let Elements::TypedFloat32(chunks) = element {
+-                    *slot = &mut **chunks;
++                if let Elements::TypedInt16(bytes) = element {
++                    *slot = TypedShortSlot {
++                        bytes: &mut **bytes,
++                    };
+                 }
+             }
+             if two_d_prefix != 0 {
+@@ -6412,14 +7069,21 @@ fn dispatch_exec(
+             if let Some(outcome) = counted_body(steps, values, &mut slices, budget) {
+                 return outcome;
+             }
+-            exec_steps_typed::<&mut [[u8; 4]]>(steps, values, &mut slices, budget)
++            exec_steps_typed::<TypedShortSlot<'_, SHORT_SIGNED>>(
++                steps,
++                values,
++                &mut slices,
++                budget,
++            )
+         }
+-        MODE_TYPED_F64 => {
+-            let mut slices: [&mut [[u8; 8]]; ARRAYS] =
+-                std::array::from_fn(|_| -> &mut [[u8; 8]] { &mut [] });
++        MODE_TYPED_U16 => {
++            let mut slices: [TypedShortSlot<'_, SHORT_UNSIGNED>; ARRAYS] =
++                std::array::from_fn(|_| TypedShortSlot { bytes: &mut [] });
+             for (element, slot) in elements[..count].iter_mut().zip(slices.iter_mut()) {
+-                if let Elements::TypedFloat64(chunks) = element {
+-                    *slot = &mut **chunks;
++                if let Elements::TypedUint16(bytes) = element {
++                    *slot = TypedShortSlot {
++                        bytes: &mut **bytes,
++                    };
+                 }
+             }
+             if two_d_prefix != 0 {
+@@ -6428,37 +7092,43 @@ fn dispatch_exec(
+             if let Some(outcome) = counted_body(steps, values, &mut slices, budget) {
+                 return outcome;
+             }
+-            exec_steps_typed::<&mut [[u8; 8]]>(steps, values, &mut slices, budget)
++            exec_steps_typed::<TypedShortSlot<'_, SHORT_UNSIGNED>>(
++                steps,
++                values,
++                &mut slices,
++                budget,
++            )
+         }
+-        MODE_TYPED_I32 => {
+-            let mut slices: [TypedIntSlot<'_>; ARRAYS] = std::array::from_fn(|_| TypedIntSlot {
+-                chunks: &mut [],
+-                signed: true,
+-            });
+-            for (element, slot) in elements[..count].iter_mut().zip(slices.iter_mut()) {
++        MODE_TYPED_MIXED => {
++            let mut slots: [TypedMixedSlot<'_>; ARRAYS] =
++                std::array::from_fn(|_| TypedMixedSlot::Uint8(&mut []));
++            for (element, slot) in elements[..count].iter_mut().zip(slots.iter_mut()) {
+                 match element {
+-                    Elements::TypedInt32(chunks) => {
+-                        *slot = TypedIntSlot {
+-                            chunks: &mut **chunks,
+-                            signed: true,
+-                        };
++                    Elements::TypedInt8(bytes) => *slot = TypedMixedSlot::Int8(&mut **bytes),
++                    Elements::TypedUint8(bytes) => *slot = TypedMixedSlot::Uint8(&mut **bytes),
++                    Elements::TypedUint8Clamped(bytes) => {
++                        *slot = TypedMixedSlot::Uint8Clamped(&mut **bytes);
+                     }
+-                    Elements::TypedUint32(chunks) => {
+-                        *slot = TypedIntSlot {
+-                            chunks: &mut **chunks,
+-                            signed: false,
+-                        };
++                    Elements::TypedInt16(bytes) => *slot = TypedMixedSlot::Int16(&mut **bytes),
++                    Elements::TypedUint16(bytes) => *slot = TypedMixedSlot::Uint16(&mut **bytes),
++                    Elements::TypedInt32(chunks) => *slot = TypedMixedSlot::Int32(&mut **chunks),
++                    Elements::TypedUint32(chunks) => *slot = TypedMixedSlot::Uint32(&mut **chunks),
++                    Elements::TypedFloat32(chunks) => {
++                        *slot = TypedMixedSlot::Float32(&mut **chunks);
++                    }
++                    Elements::TypedFloat64(chunks) => {
++                        *slot = TypedMixedSlot::Float64(&mut **chunks);
+                     }
+                     _ => {}
+                 }
+             }
+             if two_d_prefix != 0 {
+-                return exec_steps_2d(steps, values, &mut slices, budget, two_d_prefix);
++                return exec_steps_2d(steps, values, &mut slots, budget, two_d_prefix);
+             }
+-            if let Some(outcome) = counted_body(steps, values, &mut slices, budget) {
++            if let Some(outcome) = counted_body(steps, values, &mut slots, budget) {
+                 return outcome;
+             }
+-            exec_steps_typed::<TypedIntSlot<'_>>(steps, values, &mut slices, budget)
++            exec_steps_typed::<TypedMixedSlot<'_>>(steps, values, &mut slots, budget)
+         }
+         MODE_VALUES => {
+             let mut slices: [&mut [JsValue]; ARRAYS] =
+@@ -7329,8 +7999,8 @@ struct StraightBuilder<'a> {
+     call_result: Option<u8>,
+     pending_cmp: Option<(RegisterOperand, RegisterOperand, RegisterOperand)>,
+     in_branch: bool,
+-    branch_written: u64,
+-    written_regs: u64,
++    branch_written: RegMask,
++    written_regs: RegMask,
+     loop_iters: u32,
+ }
+
+@@ -7388,7 +8058,7 @@ impl StraightBuilder<'_> {
+     fn dst_slot(&mut self, reg: RegisterOperand) -> Option<u8> {
+         let index = usize::from(reg);
+         if self.in_branch {
+-            let bit = 1u64 << index;
++            let bit: RegMask = 1 << index;
+             if self.branch_written & bit == 0 {
+                 let slot = self.alloc_slot()?;
+                 *self.regs.get_mut(index)? = VReg::Num(slot);
+@@ -8720,7 +9390,7 @@ impl StraightBuilder<'_> {
+             return None;
+         }
+         let iters = iters as u32;
+-        let body_mask = (1u64 << c_reg) | (1u64 << bound_reg);
++        let body_mask: RegMask = (1 << c_reg) | (1 << bound_reg);
+         let mut body_end = usize::MAX;
+         let mut body_after = 0usize;
+         for _ in 0..iters {
+@@ -11656,10 +12326,10 @@ mod tests {
+             assert!(plan.arrays.is_empty(), "scratch plan retained arrays");
+             assert!(plan.buffers.is_empty(), "scratch plan retained buffers");
+             assert!(plan.steps.is_empty(), "scratch plan retained steps");
+-            assert_eq!(plan.written, 0);
+-            assert_eq!(plan.inputs, 0);
+-            assert_eq!(plan.numeric, 0);
+-            assert_eq!(plan.source_mask, 0);
++            assert_eq!(plan.masks.written, 0);
++            assert_eq!(plan.masks.inputs, 0);
++            assert_eq!(plan.masks.numeric, 0);
++            assert_eq!(plan.masks.source_mask, 0);
+         });
+         SCRATCH_PLAN.with(|cell| assert!(cell.try_borrow_mut().is_ok()));
+     }
+@@ -15740,4 +16410,429 @@ mod tests {
+                 .unwrap()
+         ));
+     }
++
++    #[test]
++    fn register_only_ternary_bitwise_loop_runs_through_plan() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                (function () {
++                    function noop() {}
++                    function build(t) {
++                        for (let n = 0; n < 256; n++) {
++                            let c = n;
++                            for (let k = 0; k < 8; k++) {
++                                c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
++                            }
++                            t[n] = c >>> 0;
++                        }
++                    }
++                    function buildRef(t) {
++                        for (let n = 0; n < 256; n++) {
++                            let c = n;
++                            for (let k = 0; k < 8; k++) { noop(); c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; }
++                            t[n] = c >>> 0;
++                        }
++                    }
++                    globalThis.checkBuild = function () {
++                        const a = new Uint32Array(256);
++                        const b = new Uint32Array(256);
++                        build(a);
++                        buildRef(b);
++                        for (let i = 0; i < 256; i++) if (a[i] !== b[i]) return false;
++                        return true;
++                    };
++                })();
++                "#,
++            ))
++            .expect("setup should evaluate");
++        assert_eq!(
++            context
++                .eval(Source::from_bytes("globalThis.checkBuild()"))
++                .expect("warmup should evaluate")
++                .as_boolean(),
++            Some(true)
++        );
++        TEST_EXECUTIONS.with(|runs| runs.set(0));
++        assert_eq!(
++            context
++                .eval(Source::from_bytes("globalThis.checkBuild()"))
++                .expect("hot run should evaluate")
++                .as_boolean(),
++            Some(true)
++        );
++        assert!(TEST_EXECUTIONS.with(|runs| runs.get()) > 0);
++    }
++
++    #[test]
++    fn bitwise_indirect_table_and_mixed_typed_loops_match_interpreter() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                (function () {
++                    function noop() {}
++                    const table = new Uint32Array(256);
++                    for (let n = 0; n < 256; n++) {
++                        let c = n;
++                        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
++                        table[n] = c >>> 0;
++                    }
++                    function crc(bytes, start, end) {
++                        let crc = 0xffffffff;
++                        for (let i = start; i < end; i++) {
++                            crc = table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
++                        }
++                        return (crc ^ 0xffffffff) >>> 0;
++                    }
++                    function crcRef(bytes, start, end) {
++                        let crc = 0xffffffff;
++                        for (let i = start; i < end; i++) {
++                            noop();
++                            crc = table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
++                        }
++                        return (crc ^ 0xffffffff) >>> 0;
++                    }
++                    const bytes = new Uint8Array(1024);
++                    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 73 + 19) & 0xff;
++                    globalThis.checkCrc = function () {
++                        const a = crc(bytes, 0, bytes.length);
++                        const b = crcRef(bytes, 0, bytes.length);
++                        if (a !== b) return false;
++                        const text = new Uint8Array([49, 50, 51, 52, 53, 54, 55, 56, 57]);
++                        return crc(text, 0, 9) === 0xcbf43926;
++                    };
++                })();
++                "#,
++            ))
++            .expect("setup should evaluate");
++        assert_eq!(
++            context
++                .eval(Source::from_bytes("globalThis.checkCrc()"))
++                .expect("warmup should evaluate")
++                .as_boolean(),
++            Some(true)
++        );
++        TEST_EXECUTIONS.with(|runs| runs.set(0));
++        assert_eq!(
++            context
++                .eval(Source::from_bytes("globalThis.checkCrc()"))
++                .expect("hot run should evaluate")
++                .as_boolean(),
++            Some(true)
++        );
++        assert!(TEST_EXECUTIONS.with(|runs| runs.get()) > 0);
++    }
++
++    #[test]
++    fn integer_overflow_modulo_and_imul_match_interpreter() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                (function () {
++                    function noop() {}
++                    const values = [];
++                    for (let i = 0; i < 300; i++) {
++                        values.push(i % 2 === 0 ? 2000000000 - (i % 13) : -2000000000 + (i % 11));
++                    }
++                    function sum(arr, n) {
++                        let acc = 0;
++                        for (let i = 0; i < n; i++) acc += arr[i];
++                        return acc;
++                    }
++                    function sumRef(arr, n) {
++                        let acc = 0;
++                        for (let i = 0; i < n; i++) { noop(); acc += arr[i]; }
++                        return acc;
++                    }
++                    const modVals = [0, -5, 5, -2147483648, 2147483647, -1, 1, -6, 6, 0];
++                    function mods(vals, out, n) {
++                        for (let i = 0; i < n; i++) out[i] = vals[i] % 5;
++                    }
++                    function modsRef(vals, out, n) {
++                        for (let i = 0; i < n; i++) { noop(); out[i] = vals[i] % 5; }
++                    }
++                    function hash(seed, n) {
++                        let h = seed;
++                        for (let i = 0; i < n; i++) h = (Math.imul(h, 1664525) ^ 1013904223) | 0;
++                        return h;
++                    }
++                    function hashRef(seed, n) {
++                        let h = seed;
++                        for (let i = 0; i < n; i++) { noop(); h = (Math.imul(h, 1664525) ^ 1013904223) | 0; }
++                        return h;
++                    }
++                    globalThis.checkIntegerLoops = function () {
++                        if (sum(values, values.length) !== sumRef(values, values.length)) return false;
++                        const out = [];
++                        const refOut = [];
++                        mods(modVals, out, modVals.length);
++                        modsRef(modVals, refOut, modVals.length);
++                        if (out.length !== refOut.length) return false;
++                        for (let i = 0; i < out.length; i++) {
++                            if (!Object.is(out[i], refOut[i])) return false;
++                        }
++                        return hash(12345, 64) === hashRef(12345, 64);
++                    };
++                })();
++                "#,
++            ))
++            .expect("setup should evaluate");
++        assert_eq!(
++            context
++                .eval(Source::from_bytes("globalThis.checkIntegerLoops()"))
++                .expect("warmup should evaluate")
++                .as_boolean(),
++            Some(true)
++        );
++        TEST_EXECUTIONS.with(|runs| runs.set(0));
++        assert_eq!(
++            context
++                .eval(Source::from_bytes("globalThis.checkIntegerLoops()"))
++                .expect("hot run should evaluate")
++                .as_boolean(),
++            Some(true)
++        );
++        assert!(TEST_EXECUTIONS.with(|runs| runs.get()) > 0);
++    }
++
++    #[test]
++    fn typed_array_aliasing_masked_and_oob_deopt_match_interpreter() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                (function () {
++                    function noop() {}
++                    const table = new Uint16Array(16);
++                    for (let i = 0; i < 16; i++) table[i] = i * 3 + 1;
++                    const out = new Uint32Array(64);
++                    function masked(dst, n) {
++                        let s = 0;
++                        for (let i = 0; i < n; i++) {
++                            const v = table[(i * 5) & 15];
++                            dst[i] = (v * 7) ^ i;
++                            s = (s + dst[i]) | 0;
++                        }
++                        return s;
++                    }
++                    function maskedRef(dst, n) {
++                        let s = 0;
++                        for (let i = 0; i < n; i++) {
++                            noop();
++                            const v = table[(i * 5) & 15];
++                            dst[i] = (v * 7) ^ i;
++                            s = (s + dst[i]) | 0;
++                        }
++                        return s;
++                    }
++                    function oob(vals, n) {
++                        let total = 0;
++                        for (let i = 0; i < n; i++) {
++                            const v = vals[(i * 7) & 31];
++                            total += v === undefined ? 1 : v;
++                        }
++                        return total;
++                    }
++                    function oobRef(vals, n) {
++                        let total = 0;
++                        for (let i = 0; i < n; i++) {
++                            noop();
++                            const v = vals[(i * 7) & 31];
++                            total += v === undefined ? 1 : v;
++                        }
++                        return total;
++                    }
++                    const buf = new ArrayBuffer(64);
++                    const words = new Uint32Array(buf);
++                    const bytes = new Uint8Array(buf);
++                    for (let i = 0; i < 16; i++) words[i] = i * 0x10001;
++                    function alias(dst, n) {
++                        for (let i = 0; i < n; i++) dst[i] = words[i & 15] + bytes[(i * 2) & 31];
++                    }
++                    function aliasRef(dst, n) {
++                        for (let i = 0; i < n; i++) { noop(); dst[i] = words[i & 15] + bytes[(i * 2) & 31]; }
++                    }
++                    globalThis.checkTypedLoops = function () {
++                        const a = new Uint32Array(64);
++                        const b = new Uint32Array(64);
++                        if (masked(a, 64) !== maskedRef(b, 64)) return false;
++                        for (let i = 0; i < 64; i++) if (a[i] !== b[i]) return false;
++                        const small = new Uint8Array(16);
++                        for (let i = 0; i < 16; i++) small[i] = i + 1;
++                        if (oob(small, 64) !== oobRef(small, 64)) return false;
++                        const c = new Uint32Array(32);
++                        const d = new Uint32Array(32);
++                        alias(c, 32);
++                        aliasRef(d, 32);
++                        for (let i = 0; i < 32; i++) if (c[i] !== d[i]) return false;
++                        return true;
++                    };
++                })();
++                "#,
++            ))
++            .expect("setup should evaluate");
++        assert_eq!(
++            context
++                .eval(Source::from_bytes("globalThis.checkTypedLoops()"))
++                .expect("warmup should evaluate")
++                .as_boolean(),
++            Some(true)
++        );
++        TEST_EXECUTIONS.with(|runs| runs.set(0));
++        assert_eq!(
++            context
++                .eval(Source::from_bytes("globalThis.checkTypedLoops()"))
++                .expect("hot run should evaluate")
++                .as_boolean(),
++            Some(true)
++        );
++        assert!(TEST_EXECUTIONS.with(|runs| runs.get()) > 0);
++    }
++
++    #[test]
++    fn logical_and_while_and_conditional_store_match_interpreter() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                (function () {
++                    function noop() {}
++                    const src = new Uint8Array(64);
++                    for (let i = 0; i < src.length; i++) src[i] = (i * 13 + 7) & 0xff;
++                    function matchLen(s, i, prev, maxLen) {
++                        let len = 0;
++                        while (len < maxLen && s[prev + len] === s[i + len]) len++;
++                        return len;
++                    }
++                    function matchLenRef(s, i, prev, maxLen) {
++                        let len = 0;
++                        while (len < maxLen && s[prev + len] === s[i + len]) { noop(); len++; }
++                        return len;
++                    }
++                    function sweep(s, table, i, n) {
++                        for (let k = 1; k < n; k++) {
++                            if (i + k + 3 <= s.length) {
++                                const h = ((s[i + k] << 4) ^ (s[i + k + 1] << 2) ^ s[i + k + 2]) & 0xff;
++                                table[h] = i + k;
++                            }
++                        }
++                    }
++                    function sweepRef(s, table, i, n) {
++                        for (let k = 1; k < n; k++) {
++                            noop();
++                            if (i + k + 3 <= s.length) {
++                                const h = ((s[i + k] << 4) ^ (s[i + k + 1] << 2) ^ s[i + k + 2]) & 0xff;
++                                table[h] = i + k;
++                            }
++                        }
++                    }
++                    globalThis.checkLogical = function () {
++                        for (let i = 0; i < 32; i++) {
++                            const prev = (i * 7) % 40;
++                            if (matchLen(src, i, prev, 18) !== matchLenRef(src, i, prev, 18)) return false;
++                        }
++                        const a = new Int32Array(64);
++                        const b = new Int32Array(64);
++                        for (let r = 0; r < 8; r++) {
++                            sweep(src, a, r * 5, 24);
++                            sweepRef(src, b, r * 5, 24);
++                        }
++                        for (let i = 0; i < 64; i++) if (a[i] !== b[i]) return false;
++                        return true;
++                    };
++                })();
++                "#,
++            ))
++            .expect("setup should evaluate");
++        assert_eq!(
++            context
++                .eval(Source::from_bytes("globalThis.checkLogical()"))
++                .expect("warmup should evaluate")
++                .as_boolean(),
++            Some(true)
++        );
++        TEST_EXECUTIONS.with(|runs| runs.set(0));
++        assert_eq!(
++            context
++                .eval(Source::from_bytes("globalThis.checkLogical()"))
++                .expect("hot run should evaluate")
++                .as_boolean(),
++            Some(true)
++        );
++        assert!(TEST_EXECUTIONS.with(|runs| runs.get()) > 0);
++    }
++
++    #[test]
++    fn loops_in_frames_with_more_than_64_registers_run_through_plan() {
++        let mut locals = String::new();
++        let mut sum = String::new();
++        for i in 0..40 {
++            if i > 0 {
++                locals.push_str(", ");
++            }
++            locals.push_str(&format!("v{i} = (a[{i}] + {i}) | 0"));
++            if i > 0 {
++                sum.push_str(" + ");
++            }
++            sum.push_str(&format!("v{i}"));
++        }
++        let source = format!(
++            r#"
++            (function () {{
++                function noop() {{}}
++                globalThis.wide = function (a, n) {{
++                    let {locals};
++                    let acc = 0;
++                    for (let i = 0; i < n; i++) acc += a[i];
++                    return acc + {sum};
++                }};
++                globalThis.wideRef = function (a, n) {{
++                    let {locals};
++                    let acc = 0;
++                    for (let i = 0; i < n; i++) {{ noop(); acc += a[i]; }}
++                    return acc + {sum};
++                }};
++            }})();
++            "#
++        );
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(&source))
++            .expect("setup should evaluate");
++        let code = function_code(&mut context, "globalThis.wide");
++        assert!(
++            code.body().register_count as usize > 64,
++            "wide frame must exceed 64 registers"
++        );
++        assert!(code.body().register_count as usize <= REGISTERS);
++        let values: Vec<i32> = (0..80).map(|i| i * 3 + 1).collect();
++        let expected: f64 = context
++            .eval(Source::from_bytes(
++                "(function () { const a = []; for (let i = 0; i < 80; i++) a.push(i * 3 + 1); return globalThis.wideRef(a, 40); })()",
++            ))
++            .expect("reference should evaluate")
++            .as_number()
++            .expect("reference number");
++        TEST_EXECUTIONS.with(|runs| runs.set(0));
++        let got = context
++            .eval(Source::from_bytes(
++                "(function () { const a = []; for (let i = 0; i < 80; i++) a.push(i * 3 + 1); return globalThis.wide(a, 40); })()",
++            ))
++            .expect("wide loop should evaluate")
++            .as_number()
++            .expect("wide number");
++        let expected_sum: i32 = values.iter().take(40).sum();
++        let locals_sum: i32 = values
++            .iter()
++            .take(40)
++            .enumerate()
++            .map(|(i, &v)| v.wrapping_add(i as i32))
++            .sum();
++        assert_eq!(got, expected);
++        assert_eq!(got, f64::from(expected_sum.wrapping_add(locals_sum)));
++        assert!(TEST_EXECUTIONS.with(|runs| runs.get()) > 0);
++    }
+ }
