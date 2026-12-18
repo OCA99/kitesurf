@@ -1598,9 +1598,10 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                     * Affine::translate((tx as f64 * tile_w, ty as f64 * tile_h));
                 self.scene
                     .push_clip_layer(Fill::NonZero, tile_transform, &tile_rect);
+                let mut tile_scene = anyrender::Scene::new();
                 let (stats, res) = {
                     let mut child = ReplayVisitor {
-                        scene: &mut *self.scene,
+                        scene: &mut tile_scene,
                         ctx: self.ctx,
                         missing_fonts: 0,
                         missing_images: 0,
@@ -1634,6 +1635,9 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                         res,
                     )
                 };
+                if res.is_ok() {
+                    tile_scene.replay(&mut *self.scene, tile_transform);
+                }
                 self.missing_fonts += stats.0;
                 self.missing_images += stats.1;
                 self.text_runs += stats.2;
@@ -6676,6 +6680,67 @@ mod tests {
             rotated.chunks_exact(4).any(|px| px[0] > 100),
             "rotated fallback must render"
         );
+    }
+
+    fn oversized_pattern_with_red_corner() -> anyrender::Pattern {
+        let tile = Rect::new(0.0, 0.0, 3000.0, 3000.0);
+        let mut tile_scene = anyrender::recording::Scene::new();
+        tile_scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 0, 0, 255),
+            None,
+            &Rect::new(0.0, 0.0, 100.0, 100.0),
+            AntiAliasing::Enabled,
+        );
+        anyrender::Pattern::new(tile_scene, tile)
+    }
+
+    #[test]
+    fn oversized_pattern_fallback_replays_each_tile_at_its_offset() {
+        let pattern = oversized_pattern_with_red_corner();
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(3200, 100, 0, 0);
+        rec.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            &pattern,
+            None,
+            &Rect::new(0.0, 0.0, 3200.0, 100.0),
+            AntiAliasing::Enabled,
+        );
+        let (buf, w, _, _) =
+            replay_to_rgba(&rec.finish_framed(), &ResourceStore::default()).unwrap();
+        let is_red = |x: usize, y: usize| {
+            let i = (y * w as usize + x) * 4;
+            buf[i..i + 4] == [255, 0, 0, 255]
+        };
+        assert!(is_red(50, 50), "first tile missing");
+        assert!(is_red(3050, 50), "second tile missing");
+        assert!(!is_red(1500, 50), "gap between tiles painted");
+    }
+
+    #[test]
+    fn oversized_pattern_fallback_replays_under_element_transform() {
+        let pattern = oversized_pattern_with_red_corner();
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(200, 200, 0, 0);
+        rec.fill(
+            Fill::NonZero,
+            Affine::scale(2.0),
+            &pattern,
+            None,
+            &Rect::new(0.0, 0.0, 100.0, 100.0),
+            AntiAliasing::Enabled,
+        );
+        let (buf, w, _, _) =
+            replay_to_rgba(&rec.finish_framed(), &ResourceStore::default()).unwrap();
+        let is_red = |x: usize, y: usize| {
+            let i = (y * w as usize + x) * 4;
+            buf[i..i + 4] == [255, 0, 0, 255]
+        };
+        assert!(is_red(10, 10), "top-left of scaled pattern missing");
+        assert!(is_red(190, 190), "scaled pattern content not transformed");
     }
 
     #[test]
