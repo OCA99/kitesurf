@@ -1,0 +1,1420 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 01:14:17 +0000
+Subject: [PATCH] fast_compile,object,vm: speed up declaration conflict scan,
+ literals, and dynamic string properties
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/object/for_in_iterator.rs |  50 +++++--
+ src/builtins/object/mod.rs             |   9 +-
+ src/builtins/object/tests.rs           | 197 ++++++++++++++++++++++++-
+ src/fast_compile/emit.rs               | 137 +++++++++++------
+ src/fast_compile/lexer.rs              |  83 +++++++----
+ src/fast_compile/parser.rs             |  39 ++---
+ src/fast_compile/tests/conflicts.rs    |  46 ++++++
+ src/fast_compile/tests/general.rs      | 175 ++++++++++++++++++++++
+ src/object/shape/property_table.rs     |  13 +-
+ src/property/mod.rs                    |  61 ++++++--
+ src/vm/mod.rs                          | 138 +++++++++++------
+ src/vm/opcode/binary_ops/mod.rs        |  18 ++-
+ src/vm/opcode/get/property.rs          |   8 +-
+ src/vm/opcode/mod.rs                   |   1 +
+ src/vm/opcode/set/property.rs          |  11 +-
+ 15 files changed, 788 insertions(+), 198 deletions(-)
+
+diff --git a/src/builtins/object/for_in_iterator.rs b/src/builtins/object/for_in_iterator.rs
+index b19cb7b..da41416 100644
+--- a/src/builtins/object/for_in_iterator.rs
++++ b/src/builtins/object/for_in_iterator.rs
+@@ -13,7 +13,7 @@ use crate::{
+         IndexedProperties, JsObject,
+         internal_methods::{
+             InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS,
+-            has_ordinary_get_own_property,
++            has_ordinary_get_own_property, lazy_object::is_lazy_object_prototype,
+         },
+         shape::{Shape, slot::SlotAttributes},
+     },
+@@ -148,10 +148,14 @@ fn for_in_iterator_type_error() -> JsError {
+ #[inline]
+ fn has_ordinary_own_property_enumeration(object: &JsObject) -> bool {
+     has_ordinary_get_own_property(object)
+-        && std::ptr::fn_addr_eq(
++        && (std::ptr::fn_addr_eq(
+             object.vtable().__own_property_keys__,
+             ORDINARY_INTERNAL_METHODS.__own_property_keys__,
+-        )
++        ) || (is_lazy_object_prototype(object)
++            && object
++                .try_borrow()
++                .ok()
++                .is_some_and(|borrowed| !borrowed.properties().storage.is_empty())))
+ }
+
+ /// Kitesurf: snapshot the object's own property keys for `ForInIterator`.
+@@ -242,6 +246,17 @@ fn collect_ordinary_for_in_own_keys(
+                 PropertyKey::Symbol(_) => {}
+             }
+         }
++    } else if let Some(unique) = properties.shape.as_unique() {
++        let table = unique.property_table().borrow();
++        remaining_keys.reserve(table.keys.len());
++        for (key, _) in &table.keys {
++            if let PropertyKey::String(string) = key {
++                remaining_keys.push_back((
++                    ForInKey::String(string.clone_ref()),
++                    None,
++                ));
++            }
++        }
+     } else {
+         let keys = properties.shape.keys();
+         remaining_keys.reserve(keys.len());
+@@ -267,9 +282,8 @@ fn push_sparse_for_in_indexes(
+ }
+
+ /// Kitesurf: whether a prototype chain has no enumerable own property to visit.
+-///
+-/// Only ordinary objects with shared shapes are proven empty; anything else falls back to
+-/// collecting keys so exotic traps and unique shapes keep their semantics.
++/// Only ordinary objects are proven empty; anything else falls back to collecting keys so
++/// exotic traps keep their semantics.
+ #[inline(never)]
+ fn for_in_chain_has_no_enumerable_property(object: &JsObject) -> bool {
+     let mut current = Some(object.clone());
+@@ -283,18 +297,28 @@ fn for_in_chain_has_no_enumerable_property(object: &JsObject) -> bool {
+             if !properties.indexed_properties.is_empty() {
+                 return false;
+             }
+-            let Some(shared) = properties.shape.as_shared() else {
+-                return false;
+-            };
+-            let count = shared.property_count() as usize;
+-            if count != 0 {
+-                let table = shared.property_table().inner().borrow();
+-                if table.keys[..count]
++            if let Some(shared) = properties.shape.as_shared() {
++                let count = shared.property_count() as usize;
++                if count != 0 {
++                    let table = shared.property_table().inner().borrow();
++                    if table.keys[..count]
++                        .iter()
++                        .any(|(_, slot)| slot.attributes.contains(SlotAttributes::ENUMERABLE))
++                    {
++                        return false;
++                    }
++                }
++            } else if let Some(unique) = properties.shape.as_unique() {
++                let table = unique.property_table().borrow();
++                if table
++                    .keys
+                     .iter()
+                     .any(|(_, slot)| slot.attributes.contains(SlotAttributes::ENUMERABLE))
+                 {
+                     return false;
+                 }
++            } else {
++                return false;
+             }
+             borrowed.prototype()
+         };
+diff --git a/src/builtins/object/mod.rs b/src/builtins/object/mod.rs
+index fdc88c6..691216d 100644
+--- a/src/builtins/object/mod.rs
++++ b/src/builtins/object/mod.rs
+@@ -2445,7 +2445,14 @@ impl OrdinaryObject {
+         if !has_ordinary_get_own_property(object) {
+             return None;
+         }
+-        Some(object.borrow().properties().contains_key(key))
++        let borrowed = object.try_borrow().ok()?;
++        let properties = borrowed.properties();
++        if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(object)
++            && properties.storage.is_empty()
++        {
++            return None;
++        }
++        Some(properties.contains_key(key))
+     }
+
+     /// `Object.prototype.propertyIsEnumerable( property )`
+diff --git a/src/builtins/object/tests.rs b/src/builtins/object/tests.rs
+index e72c92f..3bb08e9 100644
+--- a/src/builtins/object/tests.rs
++++ b/src/builtins/object/tests.rs
+@@ -1,4 +1,8 @@
+-use crate::{JsNativeErrorKind, JsValue, TestAction, run_test_actions};
++use crate::{
++    Context, JsNativeErrorKind, JsObject, JsResult, JsValue, TestAction,
++    builtins::OrdinaryObject, js_string, object::ObjectInitializer, property::Attribute,
++    run_test_actions,
++};
+ use boa_macros::js_str;
+ use indoc::indoc;
+
+@@ -1681,3 +1685,194 @@ fn object_integrity_fast_path_controls() {
+         "#}),
+     ]);
+ }
++
++fn dictionary_targets(context: &mut Context) -> JsResult<(JsObject, JsObject)> {
++    let unique = ObjectInitializer::new(context).build();
++    assert!(
++        unique.borrow().properties().shape.is_unique(),
++        "ObjectInitializer must keep a unique shape"
++    );
++    let shared = JsObject::from_proto_and_data_with_shared_shape(
++        context.root_shape(),
++        context.intrinsics().constructors().object().prototype(),
++        OrdinaryObject,
++    )
++    .upcast();
++    assert!(
++        shared.borrow().properties().shape.is_shared(),
++        "the shared-shape helper must start shared"
++    );
++    Ok((unique, shared))
++}
++
++#[test]
++fn dictionary_objects_use_unique_and_shared_shapes() {
++    let mut context = Context::default();
++    let (unique, shared) = dictionary_targets(&mut context).unwrap();
++    assert!(unique.borrow().properties().shape.is_unique());
++    assert!(shared.borrow().properties().shape.is_shared());
++}
++
++#[test]
++fn dynamic_dictionary_fast_paths_on_unique_and_shared_shapes() {
++    run_test_actions([
++        TestAction::inspect_context(|context| {
++            let (unique, shared) = dictionary_targets(context).unwrap();
++            context
++                .register_global_property(js_string!("uniqueTarget"), unique, Attribute::all())
++                .unwrap();
++            context
++                .register_global_property(js_string!("sharedTarget"), shared, Attribute::all())
++                .unwrap();
++        }),
++        TestAction::assert(indoc! {r#"
++        (() => {
++            function exercise(obj) {
++                const proto = Object.create(null);
++                proto.inherited = 4;
++                Object.defineProperty(proto, "getter", {
++                    get() { return this.seed + 10; },
++                    set(v) { this.seed = v; },
++                    enumerable: true,
++                    configurable: true,
++                });
++                Object.setPrototypeOf(obj, proto);
++                obj.seed = 7;
++                const keys = ["p0", "p1", "p2", "id"];
++                for (let i = 0; i < keys.length; i++) obj[keys[i]] = i + 1;
++                obj["p1"] = 20;
++                if (obj["p1"] !== 20 || obj["missing"] !== undefined) return "get";
++                if (!("p0" in obj) || "missing" in obj) return "in";
++                if (!Object.prototype.hasOwnProperty.call(obj, "p0")
++                    || Object.prototype.hasOwnProperty.call(obj, "inherited")) {
++                    return "hasOwn";
++                }
++                if (!("inherited" in obj) || obj["inherited"] !== 4) return "proto-in";
++                if (obj["getter"] !== 17) return "proto-get";
++                obj["getter"] = 9;
++                if (obj.seed !== 9 || obj["getter"] !== 19) return "proto-set";
++
++                Object.defineProperty(obj, "acc", {
++                    get() { return 30; },
++                    set(v) { obj.saved = v; },
++                    enumerable: false,
++                    configurable: true,
++                });
++                if (obj["acc"] !== 30) return "own-get";
++                obj["acc"] = 5;
++                if (obj.saved !== 5) return "own-set";
++
++                Object.defineProperty(obj, "ro", {
++                    value: 1,
++                    writable: false,
++                    enumerable: true,
++                    configurable: true,
++                });
++                obj["ro"] = 2;
++                if (obj["ro"] !== 1) return "ro";
++
++                Object.defineProperty(obj, "nc", {
++                    value: 2,
++                    enumerable: false,
++                    configurable: false,
++                });
++                if (delete obj["nc"] !== false || obj["nc"] !== 2) return "nc";
++                if (delete obj["missing"] !== true) return "delete-missing";
++
++                delete obj["p1"];
++                obj["p1"] = 99;
++                if (Object.keys(obj).join(",") !== "seed,p0,p2,id,saved,ro,p1") {
++                    return "order:" + Object.keys(obj).join(",");
++                }
++                const values = Object.values(obj);
++                const entries = Object.entries(obj);
++                if (values.join(",") !== "9,1,3,4,5,1,99") {
++                    return "values:" + values.join(",");
++                }
++                if (entries.length !== 7 || entries[0][0] !== "seed"
++                    || entries[0][1] !== 9 || entries[6][0] !== "p1") {
++                    return "entries";
++                }
++                const seen = [];
++                for (const key in obj) seen.push(key);
++                if (seen.join("|") !== "seed|p0|p2|id|saved|ro|p1|inherited|getter") {
++                    return "for-in " + seen.join("|");
++                }
++                return "ok";
++            }
++            const unique = exercise(uniqueTarget);
++            const shared = exercise(sharedTarget);
++            return unique === "ok" && shared === "ok" ? true : `${unique}/${shared}`;
++        })()
++    "#}),
++    ]);
++}
++
++#[test]
++fn dynamic_dictionary_integrity_levels_and_shadowing() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const proto = Object.create(null);
++            proto.shadow = 1;
++            proto.writable = 2;
++            Object.defineProperty(proto, "readonly", {
++                value: 3,
++                writable: false,
++                enumerable: true,
++                configurable: true,
++            });
++            const obj = Object.create(proto);
++            Object.defineProperty(obj, "shadow", {
++                value: 10,
++                enumerable: false,
++                writable: true,
++                configurable: true,
++            });
++            obj["writable"] = 4;
++            obj["readonly"] = 5;
++            if (obj.shadow !== 10 || obj.writable !== 4 || obj.readonly !== 3) return "shadow";
++            if (Object.prototype.hasOwnProperty.call(obj, "readonly")) return "readonly-own";
++            const seen = [];
++            for (const key in obj) seen.push(key);
++            if (seen.includes("shadow")) return "shadow-enumerated";
++            if (!seen.includes("writable") || !seen.includes("readonly")) return "missing";
++
++            const sealed = Object.create(null);
++            sealed["a"] = 1;
++            Object.seal(sealed);
++            sealed["a"] = 2;
++            sealed["b"] = 3;
++            if (sealed.a !== 2 || "b" in sealed) return "seal-write";
++            if (delete sealed["a"] !== false) return "seal-delete";
++
++            const frozen = Object.create(null);
++            frozen["a"] = 1;
++            Object.freeze(frozen);
++            frozen["a"] = 2;
++            frozen["b"] = 3;
++            if (frozen.a !== 1 || "b" in frozen) return "freeze-write";
++            if (delete frozen["a"] !== false) return "freeze-delete";
++            if (Object.keys(frozen).join(",") !== "a") return "freeze-keys";
++            return "ok";
++        })() === "ok"
++    "#})]);
++}
++
++#[test]
++fn deferred_object_prototype_chain_semantics() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            function read(obj, key) { return obj[key]; }
++            function write(obj, key, value) { obj[key] = value; }
++            const obj = { own: 1 };
++            if (read(obj, "toString") !== Object.prototype.toString) return "read";
++            if (!("toString" in obj)) return "in";
++            if (Object.prototype.hasOwnProperty.call(obj, "toString")) return "hasOwn";
++            write(obj, "fresh", 5);
++            if (obj.fresh !== 5 || Object.keys(obj).join(",") !== "own,fresh") return "write";
++            write(obj, "__proto__", null);
++            if (Object.getPrototypeOf(obj) !== null) return "proto-setter";
++            return "ok";
++        })() === "ok"
++    "#})]);
++}
+diff --git a/src/fast_compile/emit.rs b/src/fast_compile/emit.rs
+index 29d7aed..6138df5 100644
+--- a/src/fast_compile/emit.rs
++++ b/src/fast_compile/emit.rs
+@@ -451,59 +451,91 @@ pub fn analyze(
+             }
+         }
+     }
+-    recycle_pooled(scope_index, |p| &mut p.scope_entries);
+-    recycle_pooled(scope_ranges, |p| &mut p.scope_ranges);
+-
+-    // Conservative declaration conflict validation: within one function unit,
+-    // no lexical declaration may collide with a var/param/function declaration.
+-    let mut decl_syms = take_pooled(|p| &mut p.decl_syms);
+-    decl_syms.clear();
++    // Conservative declaration conflict validation: no lexical declaration may duplicate a
++    // binding in its own scope or collide with a var/param/function in its function unit.
++    // Scope lists (or their sorted index) find duplicates; lexical bindings probe their
++    // function's varish bindings, without sorting every binding.
++    let mut conflict = false;
+     for (sid, s) in arena.scopes.iter().enumerate() {
+-        let mut cur = s.bind_head;
+-        while cur != NONE {
+-            let b = arena.bindings[cur as usize];
+-            let lexical = matches!(
+-                b.kind,
+-                bkind::LET
+-                    | bkind::CONST
+-                    | bkind::CLASS
+-                    | bkind::FOR_LET
+-                    | bkind::FOR_CONST
+-                    | bkind::CLASS_NAME
+-            );
+-            let varish = matches!(b.kind, bkind::PARAM | bkind::VAR | bkind::FUNC);
+-            if lexical || varish {
+-                decl_syms.push((
+-                    s.function,
+-                    arena.syms[b.sym as usize],
+-                    sid as u32,
+-                    lexical,
+-                ));
++        if conflict {
++            break;
++        }
++        if s.bind_len == 0 {
++            continue;
++        }
++        if let Ok(pos) = scope_ranges.binary_search_by_key(&(sid as u32), |&(id, _, _)| id) {
++            let (_, start, len) = scope_ranges[pos];
++            let entries = &scope_index[start as usize..(start + len) as usize];
++            for pair in entries.windows(2) {
++                if pair[0].0 == pair[1].0 {
++                    conflict = true;
++                    break;
++                }
+             }
+-            cur = b.next;
++            continue;
++        }
++        let mut a = s.bind_head;
++        while a != NONE && !conflict {
++            let binding = arena.bindings[a as usize];
++            let sym = arena.syms[binding.sym as usize];
++            let mut c = binding.next;
++            while c != NONE {
++                let other = arena.bindings[c as usize];
++                if arena.syms[other.sym as usize] == sym {
++                    conflict = true;
++                    break;
++                }
++                c = other.next;
++            }
++            a = binding.next;
+         }
+     }
+-    for &sid in &arena.script_vars {
+-        decl_syms.push((SCRIPT_FN, arena.syms[sid as usize], NONE, false));
+-    }
+-    heap_sort(&mut decl_syms, |a: (u32, Sym, u32, bool), b: (u32, Sym, u32, bool)| {
+-        a.cmp(&b)
+-    });
+-    let mut conflict = false;
+-    for pair in decl_syms.windows(2) {
+-        let (o1, s1, sc1, l1) = pair[0];
+-        let (o2, s2, sc2, l2) = pair[1];
+-        if s1 != s2 {
+-            continue;
++    recycle_pooled(scope_index, |p| &mut p.scope_entries);
++    recycle_pooled(scope_ranges, |p| &mut p.scope_ranges);
++    if !conflict {
++        let mut var_syms = take_pooled(|p| &mut p.var_syms);
++        var_syms.clear();
++        for &sid in &arena.script_vars {
++            var_syms.push(arena.syms[sid as usize]);
+         }
+-        let duplicate = sc1 == sc2 && sc1 != NONE;
+-        let mixed = o1 == o2 && l1 != l2;
+-        if duplicate || mixed {
+-            conflict = true;
+-            break;
++        if !var_syms.is_empty() {
++            heap_sort(&mut var_syms, |a: Sym, b: Sym| a.cmp(&b));
+         }
++        'scopes: for s in &arena.scopes {
++            let mut cur = s.bind_head;
++            while cur != NONE {
++                let binding = arena.bindings[cur as usize];
++                if binding.is_lexical() {
++                    let sym = arena.syms[binding.sym as usize];
++                    if s.function == SCRIPT_FN {
++                        if !var_syms.is_empty() && var_syms.binary_search(&sym).is_ok() {
++                            conflict = true;
++                            break 'scopes;
++                        }
++                    } else {
++                        let fn_scope = arena.fns[s.function as usize].scope;
++                        if fn_scope != NONE {
++                            let mut fb = arena.scopes[fn_scope as usize].bind_head;
++                            while fb != NONE {
++                                let other = arena.bindings[fb as usize];
++                                if matches!(
++                                    other.kind,
++                                    bkind::PARAM | bkind::VAR | bkind::FUNC
++                                ) && arena.syms[other.sym as usize] == sym
++                                {
++                                    conflict = true;
++                                    break 'scopes;
++                                }
++                                fb = other.next;
++                            }
++                        }
++                    }
++                }
++                cur = binding.next;
++            }
++        }
++        recycle_pooled(var_syms, |p| &mut p.var_syms);
+     }
+-    recycle_pooled(decl_syms, |p| &mut p.decl_syms);
+     if conflict {
+         return Err(());
+     }
+@@ -808,7 +840,16 @@ impl<'a, 'i> Emitter<'a, 'i> {
+
+     #[inline(never)]
+     fn build_source_map(&mut self, final_pc: u32, path: SourcePath) -> SourceMap {
+-        self.map_entries.sort_by_key(|entry| entry.start);
++        let mut sorted = true;
++        for pair in self.map_entries.windows(2) {
++            if pair[0].start > pair[1].start {
++                sorted = false;
++                break;
++            }
++        }
++        if !sorted {
++            self.map_entries.sort_by_key(|entry| entry.start);
++        }
+         let end_entry = self
+             .map_entries
+             .last()
+@@ -2994,7 +3035,7 @@ struct EmitPool {
+     script_binds: Vec<Vec<BindingId>>,
+     fn_decls: Vec<Vec<(Sym, FnId)>>,
+     syms: Vec<Vec<Sym>>,
+-    decl_syms: Vec<Vec<(u32, Sym, u32, bool)>>,
++    var_syms: Vec<Vec<Sym>>,
+     scope_entries: Vec<Vec<(Sym, BindingId)>>,
+     scope_ranges: Vec<Vec<(ScopeId, u32, u32)>>,
+ }
+diff --git a/src/fast_compile/lexer.rs b/src/fast_compile/lexer.rs
+index d1bbafc..b5b355c 100644
+--- a/src/fast_compile/lexer.rs
++++ b/src/fast_compile/lexer.rs
+@@ -518,7 +518,19 @@ impl<'a> Lexer<'a> {
+         }
+         let digits_start = p;
+         if hex_literal {
++            let mut hex_value = 0u64;
++            let mut hex_overflow = false;
+             while p < len && is_hex(src[p]) {
++                if !hex_overflow {
++                    let digit = u64::from(hex_val(src[p]));
++                    match hex_value
++                        .checked_mul(16)
++                        .and_then(|value| value.checked_add(digit))
++                    {
++                        Some(value) => hex_value = value,
++                        None => hex_overflow = true,
++                    }
++                }
+                 p += 1;
+             }
+             if p == digits_start {
+@@ -547,24 +559,23 @@ impl<'a> Lexer<'a> {
+             if p < len && is_id_cont(src[p]) {
+                 return Err(());
+             }
+-            let text = std::str::from_utf8(&src[digits_start..p]).map_err(|_| ())?;
+-            let value = u64::from_str_radix(text, 16);
+             self.col = self.col.saturating_add((p - self.pos) as u32);
+             self.pos = p;
+-            let (kind, value) = match value {
+-                Ok(value) if value <= i32::MAX as u64 => (tk::INT, value as u32),
+-                value => {
+-                    let number = match value {
+-                        Ok(value) => value as f64,
+-                        Err(_) => BigInt::parse_bytes(text.as_bytes(), 16)
+-                            .ok_or(())?
+-                            .to_f64()
+-                            .unwrap_or(f64::INFINITY),
+-                    };
+-                    let index = arena.numbers.len() as u32;
+-                    arena.numbers.push(number);
+-                    (tk::NUM, index)
+-                }
++            let (kind, value) = if hex_overflow {
++                let text = std::str::from_utf8(&src[digits_start..p]).map_err(|_| ())?;
++                let number = BigInt::parse_bytes(text.as_bytes(), 16)
++                    .ok_or(())?
++                    .to_f64()
++                    .unwrap_or(f64::INFINITY);
++                let index = arena.numbers.len() as u32;
++                arena.numbers.push(number);
++                (tk::NUM, index)
++            } else if hex_value <= i32::MAX as u64 {
++                (tk::INT, hex_value as u32)
++            } else {
++                let index = arena.numbers.len() as u32;
++                arena.numbers.push(hex_value as f64);
++                (tk::NUM, index)
+             };
+             return Ok(Token {
+                 kind,
+@@ -578,7 +589,19 @@ impl<'a> Lexer<'a> {
+         }
+         let mut saw_dot = false;
+         let mut saw_exp = false;
++        let mut int_value = 0u64;
++        let mut int_overflow = false;
+         while p < len && is_digit(src[p]) {
++            if !int_overflow {
++                let digit = u64::from(src[p] - b'0');
++                match int_value
++                    .checked_mul(10)
++                    .and_then(|value| value.checked_add(digit))
++                {
++                    Some(value) => int_value = value,
++                    None => int_overflow = true,
++                }
++            }
+             p += 1;
+         }
+         if p < len && src[p] == b'n' {
+@@ -625,24 +648,22 @@ impl<'a> Lexer<'a> {
+         if p < len && is_id_start(src[p]) {
+             return Err(());
+         }
++        if !saw_dot && !saw_exp && !int_overflow && int_value <= i32::MAX as u64 {
++            self.col = self.col.saturating_add((p - self.pos) as u32);
++            self.pos = p;
++            return Ok(Token {
++                kind: tk::INT,
++                flags,
++                pos: start_pos,
++                start: start as u32,
++                end: p as u32,
++                value: int_value as u32,
++                value2: 0,
++            });
++        }
+         let text = std::str::from_utf8(&src[start..p]).map_err(|_| ())?;
+         self.col = self.col.saturating_add((p - self.pos) as u32);
+         self.pos = p;
+-        if !saw_dot && !saw_exp {
+-            if let Ok(v) = text.parse::<i64>() {
+-                if v <= i64::from(i32::MAX) {
+-                    return Ok(Token {
+-                        kind: tk::INT,
+-                        flags,
+-                        pos: start_pos,
+-                        start: start as u32,
+-                        end: p as u32,
+-                        value: v as u32,
+-                        value2: 0,
+-                    });
+-                }
+-            }
+-        }
+         let value = text.parse::<f64>().map_err(|_| ())?;
+         if !value.is_finite() {
+             return Err(());
+diff --git a/src/fast_compile/parser.rs b/src/fast_compile/parser.rs
+index 79fb9f3..e19ec1b 100644
+--- a/src/fast_compile/parser.rs
++++ b/src/fast_compile/parser.rs
+@@ -170,20 +170,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+         let s = self.sym(sym_id);
+         s == Sym::EVAL
+             || s == Sym::ARGUMENTS
+-            || (self.strict
+-                && matches!(
+-                    self.interner.resolve_utf8(s),
+-                    Some(
+-                        "implements"
+-                            | "interface"
+-                            | "package"
+-                            | "private"
+-                            | "protected"
+-                            | "public"
+-                            | "static"
+-                            | "yield"
+-                    )
+-                ))
++            || (self.strict && s.is_strict_reserved_identifier())
+     }
+
+     fn intern_keyword_token(&mut self, tok: &Token) -> Result<u32, ()> {
+@@ -755,7 +742,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+         let seen_kind = if self.cur.kind == tk::KW_IN {
+             foriter::IN
+         } else if self.cur.kind == tk::IDENT
+-            && self.interner.resolve_utf8(self.arena.sym(self.cur.value)) == Some("of")
++            && self.arena.sym(self.cur.value) == Sym::OF
+         {
+             foriter::OF
+         } else {
+@@ -1330,9 +1317,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+             let member_start = self.cur.start;
+             let member_pos = self.cur.pos;
+             let mut is_static = false;
+-            if self.cur.kind == tk::IDENT
+-                && self.interner.resolve_utf8(self.arena.sym(self.cur.value)) == Some("static")
+-            {
++            if self.cur.kind == tk::IDENT && self.arena.sym(self.cur.value) == Sym::STATIC {
+                 let next = match self.peek_next() {
+                     Ok(t) => t,
+                     Err(()) => {
+@@ -1350,13 +1335,12 @@ impl<'a, 'i> Parser<'a, 'i> {
+             }
+             let mut acc_kind = ckind::METHOD;
+             if self.cur.kind == tk::IDENT {
+-                let modifier = match self
+-                    .interner
+-                    .resolve_utf8(self.arena.sym(self.cur.value))
+-                {
+-                    Some("get") => ckind::GET,
+-                    Some("set") => ckind::SET,
+-                    _ => ckind::METHOD,
++                let modifier = if self.arena.sym(self.cur.value) == Sym::GET {
++                    ckind::GET
++                } else if self.arena.sym(self.cur.value) == Sym::SET {
++                    ckind::SET
++                } else {
++                    ckind::METHOD
+                 };
+                 if modifier != ckind::METHOD {
+                     let next = match self.peek_next() {
+@@ -1390,10 +1374,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 },
+             };
+             let member_sym = self.arena.sym(name_sym_id);
+-            if is_static
+-                && !is_private
+-                && self.interner.resolve_utf8(member_sym) == Some("prototype")
+-            {
++            if is_static && !is_private && member_sym == Sym::PROTOTYPE {
+                 self.restore_ctx(saved);
+                 return Err(());
+             }
+diff --git a/src/fast_compile/tests/conflicts.rs b/src/fast_compile/tests/conflicts.rs
+index 84bf1c1..2195c0d 100644
+--- a/src/fast_compile/tests/conflicts.rs
++++ b/src/fast_compile/tests/conflicts.rs
+@@ -20,3 +20,49 @@ fn lexical_and_var_conflicts_still_fall_back() {
+         assert_eq!(actual.as_number(), expected.as_number(), "{source}");
+     }
+ }
++
++#[test]
++fn duplicate_scope_and_mixed_declaration_scan_matches_canonical() {
++    for (source, should_compile) in [
++        ("let x = 1; let x = 2; x", false),
++        ("function f(a) { let a = 1; return a; } f(2)", false),
++        ("function f(a) { { let a = 1; } return a; } f(2)", false),
++        ("function f(a, a) { return a; } f(1, 2)", false),
++        ("function f() { var x = 1; { let x = 2; } return x; } f()", false),
++        ("function f() { class C {} let C = 1; return C; } f()", false),
++        ("class C {} let C = 1; C", false),
++        ("var C = 1; class C {} C", false),
++        ("try { throw 1; } catch (e) { let e = 2; } 0", false),
++        ("function f() { { let x = 1; } { let x = 2; } return 3; } f()", true),
++        ("function f() { var x = 1; var x = 2; return x; } f()", true),
++        ("function f(a) { var a = 2; return a; } f(1)", true),
++        ("const C = class C {}; new C().constructor === C", true),
++        ("class C {} const D = class C {}; new C().constructor.name", true),
++        ("function outer() { { let x = 1; } function inner() { let x = 2; return x; } return inner() + 1; } outer()", true),
++    ] {
++        let mut context = Context::default();
++        assert_eq!(
++            super::super::try_compile(source.as_bytes(), None, &mut context).is_some(),
++            should_compile,
++            "{source}"
++        );
++        let mut fast = Context::default();
++        let mut canonical = Context::default();
++        if let Ok(expected) = canonical.eval(Source::from_bytes(source)) {
++            let actual = fast.eval_bytes(source.as_bytes(), None).unwrap();
++            assert_eq!(
++                actual.to_string(&mut fast).unwrap().to_std_string_escaped(),
++                expected
++                    .to_string(&mut canonical)
++                    .unwrap()
++                    .to_std_string_escaped(),
++                "{source}"
++            );
++        } else {
++            assert!(
++                fast.eval_bytes(source.as_bytes(), None).is_err(),
++                "canonical rejects the syntax error too: {source}"
++            );
++        }
++    }
++}
+diff --git a/src/fast_compile/tests/general.rs b/src/fast_compile/tests/general.rs
+index c6f2f05..6f63123 100644
+--- a/src/fast_compile/tests/general.rs
++++ b/src/fast_compile/tests/general.rs
+@@ -201,3 +201,178 @@ fn duplicate_scope_declarations_still_fall_back() {
+         );
+     }
+ }
++
++#[test]
++fn compile_source_like_bundle_hits_fast_compiler_and_matches_canonical() {
++    let mut source = String::new();
++    for i in 0..80 {
++        source.push_str(&format!(
++            r#"
++class Model{i} {{
++  constructor(seed) {{
++    this.seed = seed;
++    this.items = [];
++  }}
++  push(value) {{
++    this.items.push({{ id: value, label: "m{i}:" + value, active: (value & 1) === 0 }});
++    return this;
++  }}
++  total(scale) {{
++    scale = scale || 1;
++    let sum = 0;
++    for (let i = 0; i < this.items.length; i++) {{
++      const item = this.items[i];
++      if (item.active) sum += item.id * scale;
++      else sum -= item.id;
++    }}
++    return sum | 0;
++  }}
++  matches(text) {{
++    return /^[a-z]+[0-9]+$/.test(text);
++  }}
++}}
++const make{i} = (count) => {{
++  const model = new Model{i}({i});
++  for (let j = 0; j < count; j++) model.push((j * {k} + 7) & 0x3ff);
++  return model;
++}};
++function helper{i}(values) {{
++  const mapped = values.map((value) => ({{ value: value, square: (value * value) | 0 }}));
++  const reduced = mapped.reduce((acc, item) => (acc + item.square) | 0, 0);
++  const labels = mapped.map((item) => "h{i}:" + item.value);
++  return {{ reduced: reduced, tag: labels.join(",") }};
++}}
++"#,
++            i = i,
++            k = i + 3
++        ));
++    }
++    let makers: Vec<String> = (0..80).map(|i| format!("make{i}")).collect();
++    let helpers: Vec<String> = (0..80).map(|i| format!("helper{i}")).collect();
++    source.push_str(&format!(
++        r#"
++const makers = [{}];
++const helpers = [{}];
++let checksum = 0;
++for (let i = 0; i < makers.length; i++) {{
++  const model = makers[i]((i & 3) + 1);
++  const helper = helpers[i]([i, i + 1, i + 2]);
++  checksum = (checksum + model.total((i & 7) + 1) + helper.reduced) & 0x3fffffff;
++  if (!model.matches("item" + i)) checksum = (checksum + 1) & 0x3fffffff;
++}}
++checksum | 0;
++"#,
++        makers.join(", "),
++        helpers.join(", ")
++    ));
++    let bytes = source.as_bytes();
++    let mut ctx = Context::default();
++    assert!(
++        super::super::try_compile(bytes, None, &mut ctx).is_some(),
++        "the bundle source must stay on the fast compiler"
++    );
++    let mut fast = Context::default();
++    let fast_value = fast.eval(Source::from_bytes(bytes)).unwrap();
++    let fast_text = fast_value
++        .to_string(&mut fast)
++        .unwrap()
++        .to_std_string_escaped();
++    assert_eq!(fast_text, "517780");
++}
++
++#[test]
++fn numeric_literal_boundaries_match_canonical() {
++    for source in [
++        "0",
++        "1",
++        "42",
++        "2147483647",
++        "2147483648",
++        "4294967295",
++        "4294967296",
++        "9007199254740993",
++        "999999999999999999999999999999",
++        "0x7fffffff",
++        "0x80000000",
++        "0xffffffff",
++        "0x100000000",
++        "0xffffffffffffffff",
++        "0x10000000000000000",
++        "0.5",
++        "1.25",
++        "1e3",
++        "1.5e-3",
++        "0x1n + 2n",
++        "123456789012345678901234567890n - 1n",
++    ] {
++        let mut fast = Context::default();
++        assert!(
++            super::super::try_compile(source.as_bytes(), None, &mut fast).is_some(),
++            "fast compiler rejected: {source}"
++        );
++        let mut fast_eval = Context::default();
++        let actual = fast_eval
++            .eval(Source::from_bytes(source))
++            .unwrap()
++            .to_string(&mut fast_eval)
++            .unwrap()
++            .to_std_string_escaped();
++        let mut canonical = Context::default();
++        let expected = canonical
++            .eval(Source::from_bytes(source))
++            .unwrap()
++            .to_string(&mut canonical)
++            .unwrap()
++            .to_std_string_escaped();
++        assert_eq!(actual, expected, "{source}");
++    }
++}
++
++#[test]
++fn class_contextual_names_and_of_identifier_loop_match_canonical() {
++    for source in [
++        "class A { static() { return 1; } get() { return 2; } set() { return 3; } static get value() { return 4; } static set value(v) {} } new A().static() + new A().get() + new A().set() + A.value",
++        "class A { get value() { return 5; } set value(v) { this.v = v; } } const a = new A(); a.value = 9; a.v + a.value",
++        "class A { constructor() { this.x = 1; } } new A().x",
++        "(() => { const out = []; for (const of of [1, 2, 3]) out.push(of); return out.join(','); })()",
++        "class A { method() { return /[a-z]+[0-9]+/.test('abc12'); } } new A().method()",
++    ] {
++        let mut fast = Context::default();
++        assert!(
++            super::super::try_compile(source.as_bytes(), None, &mut fast).is_some(),
++            "fast compiler rejected: {source}"
++        );
++        let mut fast_eval = Context::default();
++        let actual = fast_eval
++            .eval(Source::from_bytes(source))
++            .unwrap()
++            .to_string(&mut fast_eval)
++            .unwrap()
++            .to_std_string_escaped();
++        let mut canonical = Context::default();
++        let expected = canonical
++            .eval(Source::from_bytes(source))
++            .unwrap()
++            .to_string(&mut canonical)
++            .unwrap()
++            .to_std_string_escaped();
++        assert_eq!(actual, expected, "{source}");
++    }
++    for source in [
++        "class A { static prototype() {} }",
++        "class A { m(static) { return static; } }",
++        "class A { m(implements) { return implements; } }",
++        "class A { m(yield) { return yield; } }",
++    ] {
++        let mut fast = Context::default();
++        assert!(
++            super::super::try_compile(source.as_bytes(), None, &mut fast).is_none(),
++            "fast compiler must defer strict reserved names or static prototype: {source}"
++        );
++        let mut canonical = Context::default();
++        assert!(
++            canonical.eval(Source::from_bytes(source)).is_err(),
++            "canonical parser must reject: {source}"
++        );
++    }
++}
+diff --git a/src/object/shape/property_table.rs b/src/object/shape/property_table.rs
+index 2f270b2..670a31e 100644
+--- a/src/object/shape/property_table.rs
++++ b/src/object/shape/property_table.rs
+@@ -124,19 +124,10 @@ fn hash_utf16(units: &[u16]) -> u64 {
+ }
+
+ /// Hashes a string key's code units directly, packing Latin-1 and UTF-16 the same way so equal
+-/// strings get the same tag without going through the generic `Hash` impls. Static strings
+-/// return inline from `as_str`; the heap fallback keeps its `sret` call out of this path.
++/// strings get the same tag without going through the generic `Hash` impls. `as_str` handles the
++/// static and Latin-1 sequence kinds inline and keeps the rare kinds out of line.
+ #[inline]
+ fn hash_js_string(string: &JsString) -> u64 {
+-    if string.is_static() {
+-        return hash_str_variant(string.as_str().variant());
+-    }
+-    hash_js_string_heap(string)
+-}
+-
+-/// Hashes a heap-backed string key through the out-of-line `as_str` dispatch.
+-#[inline(never)]
+-fn hash_js_string_heap(string: &JsString) -> u64 {
+     hash_str_variant(string.as_str().variant())
+ }
+
+diff --git a/src/property/mod.rs b/src/property/mod.rs
+index 040218d..7ec4d69 100644
+--- a/src/property/mod.rs
++++ b/src/property/mod.rs
+@@ -690,9 +690,27 @@ where
+     }
+ }
+
++/// Whether `string` can be a canonical `u32` array index string: 1 to 10 ASCII digits
++/// starting with `'0'..='9'`. Every other string (an identifier, in almost every call)
++/// is rejected before `parse_u32_index`.
++#[inline]
++fn is_index_candidate(string: JsStr<'_>) -> bool {
++    let len = string.len();
++    if len == 0 || len > 10 {
++        return false;
++    }
++    matches!(
++        string.get(0),
++        Some(first) if (u16::from(b'0')..=u16::from(b'9')).contains(&first)
++    )
++}
++
+ impl From<JsStr<'_>> for PropertyKey {
+     #[inline]
+     fn from(string: JsStr<'_>) -> Self {
++        if !is_index_candidate(string) {
++            return Self::String(string.into());
++        }
+         parse_u32_index(string.iter()).map_or_else(|| Self::String(string.into()), Self::Index)
+     }
+ }
+@@ -700,17 +718,8 @@ impl From<JsStr<'_>> for PropertyKey {
+ impl From<JsString> for PropertyKey {
+     #[inline]
+     fn from(string: JsString) -> Self {
+-        // Fast reject: an array index is 1 to 10 ASCII digits, so every other string (an
+-        // identifier, in almost every call) skips `parse_u32_index` entirely.
+         let string_str = string.as_str();
+-        let len = string_str.len();
+-        if len == 0 || len > 10 {
+-            return Self::String(string);
+-        }
+-
+-        const CHAR_ZERO: u16 = b'0' as u16;
+-        const CHAR_NINE: u16 = b'9' as u16;
+-        if !matches!(string_str.get(0), Some(first) if (CHAR_ZERO..=CHAR_NINE).contains(&first)) {
++        if !is_index_candidate(string_str) {
+             return Self::String(string);
+         }
+
+@@ -854,7 +863,7 @@ pub(crate) enum PropertyNameKind {
+
+ #[cfg(test)]
+ mod tests {
+-    use super::{JsString, PropertyKey, js_string};
++    use super::{JsStr, JsString, PropertyKey, js_string};
+
+     fn string_key(value: &str) -> PropertyKey {
+         JsString::from(value).into()
+@@ -874,10 +883,14 @@ mod tests {
+         for string in [
+             // `u32::MAX` is not a valid array index.
+             "4294967295",
++            // Past the `u32` range.
++            "4294967296",
+             // Leading zeros are not canonical.
++            "00",
+             "01",
+             // Not a number at all, or longer than any `u32`.
+             "",
++            "p0",
+             "id",
+             "12345678901",
+             "1a",
+@@ -892,10 +905,36 @@ mod tests {
+         }
+     }
+
++    /// The borrowed [`JsStr`] conversion has the same fast reject and index rules.
++    #[test]
++    fn from_js_str_matches_js_string_conversion() {
++        for (string, index) in [
++            ("0", 0_u32),
++            ("42", 42_u32),
++            ("4294967294", 4_294_967_294_u32),
++        ] {
++            let js = JsString::from(string);
++            let key = PropertyKey::from(JsStr::from(&js));
++            assert_eq!(key, PropertyKey::from(index));
++        }
++        for string in ["", "p0", "00", "01", "4294967295", "4294967296", "-1", "1a"] {
++            let js = JsString::from(string);
++            assert_eq!(
++                PropertyKey::from(JsStr::from(&js)),
++                PropertyKey::String(js),
++                "{string:?} must stay a string key"
++            );
++        }
++    }
++
+     /// A UTF-16 digit is not an ASCII digit, so it must never be parsed as an index.
+     #[test]
+     fn from_js_string_rejects_utf16_digits() {
+         let string = js_string!("\u{0661}\u{0662}");
++        assert_eq!(
++            PropertyKey::from(string.as_str()),
++            PropertyKey::String(js_string!("\u{0661}\u{0662}"))
++        );
+         assert_eq!(
+             PropertyKey::from(string.clone()),
+             PropertyKey::String(string)
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index 19e6a0a..a37966d 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -2830,13 +2830,10 @@ fn run_invoke_slow(
+     }
+ }
+
+-/// An own data property of an ordinary object, keyed by a non-index string.
+-///
+-/// The `String`-keyed branch of `get_by_value` on a plain object: `to_property_key` keeps this
+-/// key a `String`, and `ordinary_get` answers it from the receiver's own shape without running
+-/// a getter. A key that `PropertyKey::from` would turn into an `Index` (1 to 10 digits) lives in
+-/// `indexed_properties` instead, and a missing property, an accessor or an exotic `[[Get]]` all
+-/// fall through to the handler, which also walks the prototype chain.
++/// A data property of an ordinary object or prototype chain under a non-index string key.
++/// This is the `String` branch of `get_by_value`; an index key lives in `indexed_properties`,
++/// and an accessor or exotic `[[Get]]` falls through to the handler. A missing key returns
++/// `undefined` once the ordinary prototype chain ends.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline]
+ fn get_own_string_property(object: &JsObject, key: &JsValue) -> Option<JsValue> {
+@@ -2861,28 +2858,71 @@ fn get_own_string_property(object: &JsObject, key: &JsValue) -> Option<JsValue>
+         if digit_leading {
+             return None;
+         }
+-        let key = PropertyKey::String(string.clone());
+-        let borrowed = object.try_borrow().ok()?;
+-        let slot = borrowed.properties().shape.lookup(&key)?;
+-        // A deferred global has ordinary [[Get]] but stores a placeholder until
+-        // [[GetOwnProperty]] materializes the binding and clears NOT_CACHEABLE.
+-        if slot.attributes.intersects(
+-            SlotAttributes::GET
+-                | SlotAttributes::SET
+-                | SlotAttributes::PROTOTYPE
+-                | SlotAttributes::NOT_CACHEABLE,
+-        ) {
+-            return None;
++        let key = PropertyKey::String(string.clone_ref());
++        let mut prototype = {
++            let borrowed = object.try_borrow().ok()?;
++            let properties = borrowed.properties();
++            // The deferred `%Object.prototype%` shell reads empty until initialized.
++            if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(object)
++                && properties.storage.is_empty()
++            {
++                return None;
++            }
++            match lookup_ordinary_string_data(properties, &key)? {
++                Some(value) => return Some(value),
++                None => properties.shape.with_prototype(|next| next.cloned()),
++            }
++        };
++        while let Some(current) = prototype {
++            if !current.is_ordinary() {
++                return None;
++            }
++            prototype = {
++                let borrowed = current.try_borrow().ok()?;
++                let properties = borrowed.properties();
++                // The deferred `%Object.prototype%` shell reads empty until initialized.
++                if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(
++                    &current,
++                ) && properties.storage.is_empty()
++                {
++                    return None;
++                }
++                match lookup_ordinary_string_data(properties, &key)? {
++                    Some(value) => return Some(value),
++                    None => properties.shape.with_prototype(|next| next.cloned()),
++                }
++            };
+         }
+-        borrowed
+-            .properties()
+-            .storage
+-            .get(slot.index as usize)
+-            .cloned()
++        Some(JsValue::undefined())
+     })
+     .flatten()
+ }
+
++/// Looks up `key`'s own slot in an ordinary object's properties for the fast string read.
++/// The outer `Option` is `None` when the handler must run (an accessor, a deferred binding or
++/// a broken storage invariant); `Some(None)` is an absent own property.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline]
++fn lookup_ordinary_string_data(
++    properties: &crate::object::PropertyMap,
++    key: &PropertyKey,
++) -> Option<Option<JsValue>> {
++    let Some(slot) = properties.shape.lookup(key) else {
++        return Some(None);
++    };
++    // A deferred global has ordinary [[Get]] but stores a placeholder until
++    // [[GetOwnProperty]] materializes the binding and clears NOT_CACHEABLE.
++    if slot.attributes.intersects(
++        SlotAttributes::GET
++            | SlotAttributes::SET
++            | SlotAttributes::PROTOTYPE
++            | SlotAttributes::NOT_CACHEABLE,
++    ) {
++        return None;
++    }
++    properties.storage.get(slot.index as usize).cloned().map(Some)
++}
++
+ /// Runs a `Proxy`'s `[[Get]]` from `run_loop`'s named-load IC miss.
+ ///
+ /// `get_by_name::<false>` reaches the same `proxy_exotic_get` through `base_class` and the
+@@ -3283,10 +3323,9 @@ fn insert_ordinary_indexed_element(object: &JsObject, index: u32, value: &JsValu
+         .insert_new_data(&PropertyKey::from(index), value)
+ }
+
+-/// The miss half of `run_loop`'s `GetPropertyByValue`: an own data property under a non-index
+-/// string key, and the handler-table fallback, out of line so the loop keeps only the ordinary
+-/// object and `TypedArray` element reads. The shape lookup and the handler's fallible paths would
+-/// otherwise add their temporaries and unwind pads to the dispatch path.
++/// The miss half of `run_loop`'s `GetPropertyByValue`: the handler-table fallback, out of line
++/// so the loop keeps only the ordinary object and `TypedArray` element reads. Every ordinary
++/// string-keyed read already returned from the fast half, so the handler owns this case.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(never)]
+ fn get_property_by_value_miss(
+@@ -3297,30 +3336,13 @@ fn get_property_by_value_miss(
+ ) -> ControlFlow<CompletionRecord, usize> {
+     // SAFETY: as in `get_property_by_name_miss`.
+     let raw = unsafe { &*bytes };
+-    let ((dst, key, _, object), next_pc) = <(
++    let ((_, _, _, _), next_pc) = <(
+         RegisterOperand,
+         RegisterOperand,
+         RegisterOperand,
+         RegisterOperand,
+     ) as SafeDecode>::safe_decode(raw, pc + 1);
+     context.vm.frame_mut().pc = next_pc as u32;
+-    let element = {
+-        let key = context.vm.get_register(key.into());
+-        // An integer key only reaches this wrapper after `run_loop`'s dense-element and
+-        // `TypedArray` reads both declined for this exact index, and neither can change
+-        // without running JS. Only a string key still has an own-property read to try.
+-        if key.as_integer32().is_some_and(|index| index >= 0) {
+-            None
+-        } else {
+-            let base = context.vm.get_register(object.into());
+-            base.with_object(|object| get_own_string_property(object, key))
+-                .flatten()
+-        }
+-    };
+-    if let Some(element) = element {
+-        context.vm.set_register(dst.into(), element);
+-        return ControlFlow::Continue(next_pc);
+-    }
+     run_opcode_handler(context, pc, bytes, opcode)
+ }
+
+@@ -3808,7 +3830,8 @@ fn set_property_by_value_fast(
+ }
+
+ /// Overwrites an own writable data property under a non-index string key, dropping the old
+-/// value after releasing the borrow. Missing, accessor, non-writable and exotic cases decline.
++/// value after releasing the borrow, or inserts a new data property when the ordinary prototype
++/// chain cannot intercept it. Accessor, non-writable and exotic cases decline.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(never)]
+ fn set_property_by_value_str_fast(object: &JsObject, key: &JsValue, value: &JsValue) -> bool {
+@@ -3824,7 +3847,7 @@ fn set_property_by_value_str_fast(object: &JsObject, key: &JsValue, value: &JsVa
+             if digit_leading {
+                 return None;
+             }
+-            Some(PropertyKey::String(string.clone()))
++            Some(PropertyKey::String(string.clone_ref()))
+         })
+         .flatten()
+     else {
+@@ -3836,7 +3859,24 @@ fn set_property_by_value_str_fast(object: &JsObject, key: &JsValue, value: &JsVa
+         };
+         let properties = borrowed.properties_mut();
+         let Some(slot) = properties.shape.lookup(&property_key) else {
+-            return false;
++            if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(object)
++                && properties.storage.is_empty()
++            {
++                return false;
++            }
++            if !properties.extensible() {
++                return false;
++            }
++            let insertable = properties.shape.with_prototype(|prototype| match prototype {
++                None => true,
++                Some(prototype) => {
++                    crate::vm::opcode::proto_chain_has_no_key(prototype, &property_key)
++                }
++            });
++            if !insertable {
++                return false;
++            }
++            return properties.insert_new_data(&property_key, value);
+         };
+         let attributes = slot.attributes;
+         if !attributes.contains(SlotAttributes::WRITABLE)
+diff --git a/src/vm/opcode/binary_ops/mod.rs b/src/vm/opcode/binary_ops/mod.rs
+index 1a5d56a..139cd6e 100644
+--- a/src/vm/opcode/binary_ops/mod.rs
++++ b/src/vm/opcode/binary_ops/mod.rs
+@@ -77,6 +77,12 @@ fn has_property_ordinary_prototype(prototype: &JsObject, key: &PropertyKey) -> O
+     }
+     let borrowed = prototype.try_borrow().ok()?;
+     let properties = borrowed.properties();
++    // The deferred `%Object.prototype%` shell reads empty until initialized.
++    if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(prototype)
++        && properties.storage.is_empty()
++    {
++        return None;
++    }
+     if properties.contains_key(key) {
+         return Some(true);
+     }
+@@ -93,6 +99,11 @@ fn has_property_ordinary(object: &JsObject, key: &PropertyKey, is_index: bool) -
+     }
+     let borrowed = object.try_borrow().ok()?;
+     let properties = borrowed.properties();
++    if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(object)
++        && properties.storage.is_empty()
++    {
++        return None;
++    }
+     if properties.contains_key(key) {
+         return Some(true);
+     }
+@@ -106,6 +117,11 @@ fn has_property_ordinary(object: &JsObject, key: &PropertyKey, is_index: bool) -
+ fn has_property_ordinary_fast(object: &JsObject, key: &PropertyKey) -> Option<bool> {
+     let borrowed = object.try_borrow().ok()?;
+     let properties = borrowed.properties();
++    if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(object)
++        && properties.storage.is_empty()
++    {
++        return None;
++    }
+     if properties.shape.lookup(key).is_some() {
+         return Some(true);
+     }
+@@ -128,7 +144,7 @@ fn in_ordinary_fast(rhs: &JsObject, lhs: &JsValue) -> Option<bool> {
+                 ) {
+                     return None;
+                 }
+-                let key = PropertyKey::String(string.clone());
++                let key = PropertyKey::String(string.clone_ref());
+                 has_property_ordinary_fast(rhs, &key)
+             })
+             .flatten()
+diff --git a/src/vm/opcode/get/property.rs b/src/vm/opcode/get/property.rs
+index 07b97a5..9a3592f 100644
+--- a/src/vm/opcode/get/property.rs
++++ b/src/vm/opcode/get/property.rs
+@@ -307,7 +307,7 @@ fn ordinary_string_property_key(key: &JsValue) -> Option<PropertyKey> {
+         ) {
+             return None;
+         }
+-        Some(PropertyKey::String(string.clone()))
++        Some(PropertyKey::String(string.clone_ref()))
+     })
+     .flatten()
+ }
+@@ -381,6 +381,12 @@ fn lookup_ordinary_string_chain(object: &JsObject, key: &PropertyKey) -> Ordinar
+         return OrdinaryStringLookup::Fallback;
+     };
+     let properties = borrowed.properties();
++    // The deferred `%Object.prototype%` shell reads empty until initialized.
++    if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(object)
++        && properties.storage.is_empty()
++    {
++        return OrdinaryStringLookup::Fallback;
++    }
+     if let Some(slot) = properties.shape.lookup(key) {
+         if slot
+             .attributes
+diff --git a/src/vm/opcode/mod.rs b/src/vm/opcode/mod.rs
+index d4b8bb6..7cf70df 100644
+--- a/src/vm/opcode/mod.rs
++++ b/src/vm/opcode/mod.rs
+@@ -20,6 +20,7 @@ use crate::{
+ use args::read;
+ // The `Context::run` fast path decodes operands the same way the generated handlers do.
+ pub(crate) use args::Argument;
++pub(crate) use set::property::proto_chain_has_no_key;
+
+ // Which side of a property access failed on a null/undefined base, so
+ // the message can say "read" or "set" the way V8's does.
+diff --git a/src/vm/opcode/set/property.rs b/src/vm/opcode/set/property.rs
+index 40c7a51..40de2c9 100644
+--- a/src/vm/opcode/set/property.rs
++++ b/src/vm/opcode/set/property.rs
+@@ -344,7 +344,7 @@ fn ordinary_string_property_key(key: &JsValue) -> Option<PropertyKey> {
+         ) {
+             return None;
+         }
+-        Some(PropertyKey::String(string.clone()))
++        Some(PropertyKey::String(string.clone_ref()))
+     })
+     .flatten()
+ }
+@@ -441,7 +441,7 @@ fn set_array_existing_element(object: &JsObject, index: u32, value: &JsValue) ->
+
+ /// Whether `key` is absent from `prototype`'s ordinary prototype chain.
+ #[inline(never)]
+-fn proto_chain_has_no_key(prototype: &JsObject, key: &PropertyKey) -> bool {
++pub(crate) fn proto_chain_has_no_key(prototype: &JsObject, key: &PropertyKey) -> bool {
+     if !prototype.is_ordinary() {
+         return false;
+     }
+@@ -449,6 +449,13 @@ fn proto_chain_has_no_key(prototype: &JsObject, key: &PropertyKey) -> bool {
+         return false;
+     };
+     let properties = borrowed.properties();
++    // The deferred `%Object.prototype%` shell holds no properties until materialized, but it
++    // owns `__proto__` and the other standard accessors, so its chain is not provably empty.
++    if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(prototype)
++        && properties.storage.is_empty()
++    {
++        return false;
++    }
+     if properties.shape.lookup(key).is_some() {
+         return false;
+     }
