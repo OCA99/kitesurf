@@ -1,0 +1,632 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 23:54:25 +0000
+Subject: [PATCH] builtins/proxy,reflect,array: fast-path trap lookup,
+ Reflect.set and Array.from(Set)
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/array/mod.rs     | 89 ++++++++++++++++++++++++++++++++++-
+ src/builtins/array/tests.rs   | 75 +++++++++++++++++++++++++++++
+ src/builtins/proxy/mod.rs     | 83 +++++++++++++++++---------------
+ src/builtins/proxy/tests.rs   | 88 ++++++++++++++++++++++++++++++++++
+ src/builtins/reflect/mod.rs   | 77 ++++++++++++++++++++++++++++--
+ src/builtins/reflect/tests.rs | 66 ++++++++++++++++++++++++++
+ 6 files changed, 433 insertions(+), 45 deletions(-)
+
+diff --git a/src/builtins/array/mod.rs b/src/builtins/array/mod.rs
+index 51467a3..cbc532e 100644
+--- a/src/builtins/array/mod.rs
++++ b/src/builtins/array/mod.rs
+@@ -18,8 +18,11 @@ use crate::{
+         BuiltInObject, Number,
+         function::ConstructorKind,
+         iterable::IteratorRecord,
+-        map::{Map as MapBuiltin, MapIterator, ordered_map::OrderedMap},
+-        set::{Set as SetBuiltin, SetIterator, ordered_set::OrderedSet},
++        map::{Map as MapBuiltin, MapIterator, ordered_map::{IterationCursor, OrderedMap}},
++        set::{
++            Set as SetBuiltin, SetIterator,
++            ordered_set::{OrderedSet, SetLock},
++        },
+     },
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+     error::JsNativeError,
+@@ -1851,6 +1854,28 @@ fn has_intrinsic_set_iterator_next(context: &Context) -> bool {
+     own_builtin_function(&prototype, &js_string!("next").into(), SetIterator::next)
+ }
+
++/// Kitesurf: whether `set` resolves `@@iterator` to the intrinsic Set values builtin without
++/// user hooks, and `%SetIteratorPrototype%.next` is pristine.
++#[inline(never)]
++fn has_pristine_set_iteration(set: &JsObject, context: &Context) -> bool {
++    let set_prototype = context.intrinsics().constructors().set().prototype();
++    if set.prototype().as_ref() != Some(&set_prototype) {
++        return false;
++    }
++    let iterator_key = PropertyKey::Symbol(JsSymbol::iterator());
++    if set
++        .borrow()
++        .properties()
++        .shape
++        .lookup(&iterator_key)
++        .is_some()
++    {
++        return false;
++    }
++    own_builtin_function(&set_prototype, &iterator_key, SetBuiltin::values)
++        && has_intrinsic_set_iterator_next(context)
++}
++
+ /// Kitesurf: whether `using_iterator` is the realm's intrinsic `Map.prototype.entries`.
+ fn is_intrinsic_map_entries(using_iterator: &JsObject, context: &Context) -> bool {
+     let prototype = context.intrinsics().constructors().map().prototype();
+@@ -3204,6 +3229,17 @@ impl Array {
+         let mapping = Self::from_mapping(mapfn)?;
+
+         // 4. Let usingIterator be ? GetMethod(items, @@iterator).
++        // A pristine Set resolves the intrinsic iterator without hooks, so read its data directly.
++        if is_default_array_target(this, context)
++            && let Some(items_object) = items.as_object()
++            && items_object.is::<OrderedSet>()
++            && has_pristine_set_iteration(&items_object, context)
++        {
++            return match mapping.as_ref() {
++                Some(mapfn) => Self::from_set_mapped(&items_object, mapfn, this_arg, context),
++                None => Self::from_set_unmapped(&items_object, context),
++            };
++        }
+         let using_iterator = items.get_method(JsSymbol::iterator(), context)?;
+
+         let Some(using_iterator) = using_iterator else {
+@@ -3470,6 +3506,55 @@ impl Array {
+         Self::array_from_dense_list(out, context)
+     }
+
++    /// Kitesurf: `Array.from(set, mapfn)` using pristine Set iteration without result objects.
++    #[inline(never)]
++    fn from_set_mapped(
++        items: &JsObject,
++        mapfn: &JsObject,
++        this_arg: &JsValue,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        let Ok(set) = items.clone().downcast::<OrderedSet>() else {
++            unreachable!("caller checked the set receiver");
++        };
++        let _lock = SetLock::new(&set);
++        let capacity = set.borrow().data().len();
++        let mut out = ThinVec::with_capacity(capacity);
++        let mut cursor = IterationCursor::default();
++        let mut k = 0u64;
++        loop {
++            let next = {
++                let borrowed = set.borrow();
++                borrowed.data().next_entry(&mut cursor).cloned()
++            };
++            let Some(next) = next else {
++                break;
++            };
++            let call_args = [next, JsValue::new(k)];
++            match mapfn.call(this_arg, &call_args, context) {
++                Ok(value) => out.push(value),
++                Err(error) => {
++                    let iterator = SetIterator::create_set_iterator(
++                        set.clone(),
++                        PropertyNameKind::Value,
++                        context,
++                    );
++                    let Some(iterator) = iterator.as_object() else {
++                        unreachable!("SetIterator is an object");
++                    };
++                    // The spec iterator has consumed k + 1 elements when mapfn throws.
++                    for _ in 0..=k {
++                        let _ = SetIterator::next_value(&iterator, context);
++                    }
++                    let record = IteratorRecord::new(iterator, JsValue::undefined());
++                    return record.close(Err(error), context);
++                }
++            }
++            k += 1;
++        }
++        Self::array_from_dense_list(out, context)
++    }
++
+     /// Kitesurf: `Array.from(map)` without a mapping callback, using pristine Map iteration.
+     #[inline(never)]
+     fn from_map_unmapped(items: &JsObject, context: &mut Context) -> JsResult<JsValue> {
+diff --git a/src/builtins/array/tests.rs b/src/builtins/array/tests.rs
+index f191b1d..a3f218e 100644
+--- a/src/builtins/array/tests.rs
++++ b/src/builtins/array/tests.rs
+@@ -3185,3 +3185,78 @@ fn dense_mutator_and_search_negative_controls() {
+         TestAction::assert_eq("fromIndexMissing", false),
+     ]);
+ }
++
++#[test]
++fn from_pristine_set_fast_paths_and_guard_overrides() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            if (Array.from(new Set()).length !== 0) return false;
++            if (Array.from(new Set([1, 2, 3])).join(",") !== "1,2,3") return false;
++            if (Array.from(new Set([1, 2, 3]), (v, i) => v * 10 + i).join(",") !== "10,21,32")
++                return false;
++
++            const mutating = new Set([1, 2, 3]);
++            const mapped = Array.from(mutating, v => {
++                if (v === 1) { mutating.delete(2); mutating.add(4); }
++                return v;
++            });
++            if (mapped.join(",") !== "1,3,4") return false;
++
++            const iterProto = Object.getPrototypeOf(new Set()[Symbol.iterator]());
++            const originalReturn = iterProto.return;
++            let returnCalls = 0;
++            let observedNext = null;
++            let observedThis = null;
++            iterProto.return = function () {
++                returnCalls++;
++                observedThis = this;
++                observedNext = this.next().value;
++                return {};
++            };
++            let thrown = null;
++            try {
++                Array.from(new Set([1, 2, 3]), () => { throw new Error("map-fail"); });
++            } catch (e) {
++                thrown = e;
++            } finally {
++                if (originalReturn === undefined) delete iterProto.return;
++                else iterProto.return = originalReturn;
++            }
++            if (!thrown || thrown.message !== "map-fail" || returnCalls !== 1) return false;
++            if (!observedThis || observedNext !== 2) return false;
++
++            const originalIterator = Set.prototype[Symbol.iterator];
++            let fromGenerator;
++            try {
++                Set.prototype[Symbol.iterator] = function* () { yield 7; yield 8; };
++                fromGenerator = Array.from(new Set([1, 2]), (v, i) => v + i);
++            } finally {
++                Set.prototype[Symbol.iterator] = originalIterator;
++            }
++            if (fromGenerator.join(",") !== "7,9") return false;
++
++            const originalNext = iterProto.next;
++            let nextCalls = 0;
++            let fromNext;
++            try {
++                iterProto.next = function () { nextCalls++; return originalNext.call(this); };
++                fromNext = Array.from(new Set([4, 5]));
++            } finally {
++                iterProto.next = originalNext;
++            }
++            if (fromNext.join(",") !== "4,5" || nextCalls !== 3) return false;
++
++            const ownIter = new Set([9]);
++            ownIter[Symbol.iterator] = function* () { yield 12; };
++            if (Array.from(ownIter).join(",") !== "12") return false;
++
++            function Custom() { this.custom = true; }
++            const customResult = Array.from.call(Custom, new Set([2, 3]));
++            if (!(customResult instanceof Custom) || !customResult.custom) return false;
++            if (customResult[0] !== 2 || customResult[1] !== 3 || customResult.length !== 2)
++                return false;
++            if (Array.isArray(customResult)) return false;
++            return true;
++        })()
++    "#})]);
++}
+diff --git a/src/builtins/proxy/mod.rs b/src/builtins/proxy/mod.rs
+index 8d4db02..20228fd 100644
+--- a/src/builtins/proxy/mod.rs
++++ b/src/builtins/proxy/mod.rs
+@@ -966,17 +966,18 @@ pub(crate) fn proxy_exotic_get_own_property(
+     // 2. If handler is null, throw a TypeError exception.
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+-    let (target, handler) = obj
+-        .downcast_ref::<Proxy>()
+-        .js_expect("Proxy object internal internal method called on non-proxy object")?
+-        .try_data()?;
++    let (target, trap_source) =
++        resolve_trap(obj, &TRAP_GET_OWN_PROPERTY_DESCRIPTOR, |_| Option::<()>::None, context)?;
+
+-    // 5. Let trap be ? GetMethod(handler, "getOwnPropertyDescriptor").
+-    let Some(trap) = proxy_trap_method(&handler, &TRAP_GET_OWN_PROPERTY_DESCRIPTOR, context)?
+-    else {
+-        // 6. If trap is undefined, then
+-        // a. Return ? target.[[GetOwnProperty]](P).
+-        return target.__get_own_property__(key, context);
++    let (trap, handler) = match trap_source {
++        TrapSource::Js { trap, handler } => (trap, handler),
++        TrapSource::None => {
++            // 5. Let trap be ? GetMethod(handler, "getOwnPropertyDescriptor").
++            // 6. If trap is undefined, then
++            // a. Return ? target.[[GetOwnProperty]](P).
++            return target.__get_own_property__(key, context);
++        }
++        TrapSource::Host(()) => unreachable!("getOwnPropertyDescriptor trap has no host hook"),
+     };
+
+     // 7. Let trapResultObj be ? Call(trap, handler, « target, P »).
+@@ -1070,7 +1071,7 @@ const DESCRIPTOR_PROTOTYPE_LIMIT: usize = 64;
+ /// `ToPropertyDescriptor` for an ordinary descriptor object with own plain data fields and no
+ /// descriptor keys on its ordinary prototype chain. Returns `None` to keep generic errors.
+ #[inline(never)]
+-fn fast_ordinary_property_descriptor(obj: &JsObject) -> Option<PropertyDescriptor> {
++pub(crate) fn fast_ordinary_property_descriptor(obj: &JsObject) -> Option<PropertyDescriptor> {
+     if !obj.is_ordinary() || !has_ordinary_get_own_property(obj) {
+         return None;
+     }
+@@ -1293,16 +1294,18 @@ pub(crate) fn proxy_exotic_define_own_property(
+     // 2. If handler is null, throw a TypeError exception.
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+-    let (target, handler) = obj
+-        .downcast_ref::<Proxy>()
+-        .js_expect("Proxy object internal internal method called on non-proxy object")?
+-        .try_data()?;
++    let (target, trap_source) =
++        resolve_trap(obj, &TRAP_DEFINE_PROPERTY, |_| Option::<()>::None, context)?;
+
+-    // 5. Let trap be ? GetMethod(handler, "defineProperty").
+-    let Some(trap) = proxy_trap_method(&handler, &TRAP_DEFINE_PROPERTY, context)? else {
+-        // 6. If trap is undefined, then
+-        // a. Return ? target.[[DefineOwnProperty]](P, Desc).
+-        return target.__define_own_property__(key, desc, context);
++    let (trap, handler) = match trap_source {
++        TrapSource::Js { trap, handler } => (trap, handler),
++        TrapSource::None => {
++            // 5. Let trap be ? GetMethod(handler, "defineProperty").
++            // 6. If trap is undefined, then
++            // a. Return ? target.[[DefineOwnProperty]](P, Desc).
++            return target.__define_own_property__(key, desc, context);
++        }
++        TrapSource::Host(()) => unreachable!("defineProperty trap has no host hook"),
+     };
+
+     // 7. Let descObj be FromPropertyDescriptor(Desc).
+@@ -1815,16 +1818,18 @@ pub(crate) fn proxy_exotic_delete(
+     // 2. If handler is null, throw a TypeError exception.
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+-    let (target, handler) = obj
+-        .downcast_ref::<Proxy>()
+-        .js_expect("Proxy object internal internal method called on non-proxy object")?
+-        .try_data()?;
++    let (target, trap_source) =
++        resolve_trap(obj, &TRAP_DELETE_PROPERTY, |_| Option::<()>::None, context)?;
+
+-    // 5. Let trap be ? GetMethod(handler, "deleteProperty").
+-    let Some(trap) = proxy_trap_method(&handler, &TRAP_DELETE_PROPERTY, context)? else {
+-        // 6. If trap is undefined, then
+-        // a. Return ? target.[[Delete]](P).
+-        return target.__delete__(key, context);
++    let (trap, handler) = match trap_source {
++        TrapSource::Js { trap, handler } => (trap, handler),
++        TrapSource::None => {
++            // 5. Let trap be ? GetMethod(handler, "deleteProperty").
++            // 6. If trap is undefined, then
++            // a. Return ? target.[[Delete]](P).
++            return target.__delete__(key, context);
++        }
++        TrapSource::Host(()) => unreachable!("deleteProperty trap has no host hook"),
+     };
+
+     // 7. Let booleanTrapResult be ! ToBoolean(? Call(trap, handler, « target, P »)).
+@@ -1912,16 +1917,18 @@ pub(crate) fn proxy_exotic_own_property_keys(
+     // 2. If handler is null, throw a TypeError exception.
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+-    let (target, handler) = obj
+-        .downcast_ref::<Proxy>()
+-        .js_expect("Proxy object internal internal method called on non-proxy object")?
+-        .try_data()?;
++    let (target, trap_source) =
++        resolve_trap(obj, &TRAP_OWN_KEYS, |_| Option::<()>::None, context)?;
+
+-    // 5. Let trap be ? GetMethod(handler, "ownKeys").
+-    let Some(trap) = proxy_trap_method(&handler, &TRAP_OWN_KEYS, context)? else {
+-        // 6. If trap is undefined, then
+-        // a. Return ? target.[[OwnPropertyKeys]]().
+-        return target.__own_property_keys__(context);
++    let (trap, handler) = match trap_source {
++        TrapSource::Js { trap, handler } => (trap, handler),
++        TrapSource::None => {
++            // 5. Let trap be ? GetMethod(handler, "ownKeys").
++            // 6. If trap is undefined, then
++            // a. Return ? target.[[OwnPropertyKeys]]().
++            return target.__own_property_keys__(context);
++        }
++        TrapSource::Host(()) => unreachable!("ownKeys trap has no host hook"),
+     };
+
+     // 7. Let trapResultArray be ? Call(trap, handler, « target »).
+diff --git a/src/builtins/proxy/tests.rs b/src/builtins/proxy/tests.rs
+index 10d8d67..8543a05 100644
+--- a/src/builtins/proxy/tests.rs
++++ b/src/builtins/proxy/tests.rs
+@@ -695,3 +695,91 @@ fn non_callable_traps_and_target_invariants_throw_type_errors() {
+         })()
+     "#})]);
+ }
++
++#[test]
++fn proxy_invariants_accessor_traps_and_receiver_semantics() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const throwsTypeError = f => {
++                try { f(); return false; } catch (error) { return error instanceof TypeError; }
++            };
++            const target = {};
++            Object.defineProperty(target, "locked", {
++                value: 1, writable: false, configurable: false
++            });
++            Object.defineProperty(target, "open", {
++                value: 2, writable: true, configurable: true
++            });
++            const good = new Proxy(target, {
++                get(t, k) { return k === "locked" ? 1 : 5; },
++                set() { return true; }
++            });
++            if (good.locked !== 1 || good.open !== 5) return false;
++            if (!throwsTypeError(() => new Proxy(target, { get() { return 2; } }).locked))
++                return false;
++            if (!Reflect.set(good, "locked", 1)) return false;
++            if (!throwsTypeError(() => Reflect.set(good, "locked", 2))) return false;
++            if (!throwsTypeError(() =>
++                Reflect.set(new Proxy(target, { set() { return true; } }), "locked", 2)))
++                return false;
++
++            const sealed = Object.preventExtensions({ a: 1 });
++            const hidden = new Proxy(sealed, {
++                getOwnPropertyDescriptor() { return undefined; }
++            });
++            if (!throwsTypeError(() => Object.getOwnPropertyDescriptor(hidden, "a")))
++                return false;
++            const emptyKeys = new Proxy(sealed, { ownKeys() { return []; } });
++            if (!throwsTypeError(() => Object.keys(emptyKeys))) return false;
++            const adding = new Proxy(sealed, { defineProperty() { return true; } });
++            if (!throwsTypeError(() => Reflect.defineProperty(adding, "b", { value: 1 })))
++                return false;
++
++            const { proxy: revoked, revoke } = Proxy.revocable({}, {
++                get() {}, set() {}, has() {}, ownKeys() { return []; },
++                getOwnPropertyDescriptor() {}, deleteProperty() { return true; },
++                defineProperty() { return true; }
++            });
++            revoke();
++            if (!throwsTypeError(() => revoked.x)) return false;
++            if (!throwsTypeError(() => { revoked.x = 1; })) return false;
++            if (!throwsTypeError(() => "x" in revoked)) return false;
++            if (!throwsTypeError(() => Object.keys(revoked))) return false;
++            if (!throwsTypeError(() => Object.getOwnPropertyDescriptor(revoked, "x")))
++                return false;
++            if (!throwsTypeError(() => delete revoked.x)) return false;
++            if (!throwsTypeError(() => Reflect.defineProperty(revoked, "x", { value: 1 })))
++                return false;
++
++            let lookups = 0;
++            let trapThis = null;
++            let receiverSeen = null;
++            const handler = {
++                get get() {
++                    lookups++;
++                    if (this !== handler) throw new Error("bad handler receiver");
++                    return function (t, k, r) {
++                        trapThis = this;
++                        receiverSeen = r;
++                        return Reflect.get(t, k, r);
++                    };
++                },
++                set(t, k, v, r) {
++                    if (this !== handler) throw new Error("bad set handler receiver");
++                    return Reflect.set(t, k, v, r);
++                }
++            };
++            const accessorTarget = {
++                _v: 7,
++                get prop() { return this === proxy ? this._v + 1 : -1; },
++                set prop(v) { this._v = v; }
++            };
++            const proxy = new Proxy(accessorTarget, handler);
++            if (proxy.prop !== 8) return false;
++            if (lookups !== 2 || trapThis !== handler || receiverSeen !== proxy) return false;
++            proxy.prop = 10;
++            if (accessorTarget._v !== 10 || proxy.prop !== 11) return false;
++            return true;
++        })()
++    "#})]);
++}
+diff --git a/src/builtins/reflect/mod.rs b/src/builtins/reflect/mod.rs
+index a285527..459322a 100644
+--- a/src/builtins/reflect/mod.rs
++++ b/src/builtins/reflect/mod.rs
+@@ -14,7 +14,7 @@ use super::{Array, BuiltInBuilder, IntrinsicObject};
+ use crate::value::JsVariant;
+ use crate::{
+     Context, JsArgs, JsError, JsResult, JsString, JsValue,
+-    builtins::{self, BuiltInObject},
++    builtins::{self, BuiltInObject, proxy::fast_ordinary_property_descriptor},
+     context::intrinsics::Intrinsics,
+     error::JsNativeError,
+     js_string,
+@@ -316,6 +316,65 @@ fn ordinary_own_get(
+     Some(getter.call(&receiver, &[], context))
+ }
+
++/// `OrdinarySet` for an own writable data property on an ordinary target when the ordinary
++/// receiver already has an own writable data property. Returns `None` for the generic path.
++#[inline(never)]
++fn ordinary_own_set_with_receiver(
++    target: &JsObject,
++    key: &PropertyKey,
++    value: &JsValue,
++    receiver: &JsValue,
++) -> Option<bool> {
++    if matches!(key, PropertyKey::Index(_)) {
++        return None;
++    }
++    receiver
++        .with_object(|receiver_object| {
++            let receiver_methods = receiver_object.vtable();
++            if !ptr::fn_addr_eq(
++                receiver_methods.__get_own_property__,
++                ORDINARY_INTERNAL_METHODS.__get_own_property__,
++            ) || !ptr::fn_addr_eq(
++                receiver_methods.__define_own_property__,
++                ORDINARY_INTERNAL_METHODS.__define_own_property__,
++            ) {
++                return None;
++            }
++            let target_methods = target.vtable();
++            if !ptr::fn_addr_eq(target_methods.__set__, ORDINARY_INTERNAL_METHODS.__set__)
++                || !ptr::fn_addr_eq(
++                    target_methods.__get_own_property__,
++                    ORDINARY_INTERNAL_METHODS.__get_own_property__,
++                )
++            {
++                return None;
++            }
++            {
++                let borrowed = target.borrow();
++                let properties = borrowed.properties();
++                let slot = properties.shape.lookup(key)?;
++                if slot.attributes.is_accessor_descriptor() {
++                    return None;
++                }
++                if !slot.attributes.contains(SlotAttributes::WRITABLE) {
++                    return Some(false);
++                }
++            }
++            let mut borrowed = receiver_object.borrow_mut();
++            let properties = borrowed.properties_mut();
++            let slot = properties.shape.lookup(key)?;
++            if slot.attributes.is_accessor_descriptor()
++                || !slot.attributes.contains(SlotAttributes::WRITABLE)
++            {
++                return Some(false);
++            }
++            let storage = properties.storage.get_mut(slot.index as usize)?;
++            *storage = value.clone();
++            Some(true)
++        })
++        .flatten()
++}
++
+ /// `OrdinarySet` for an own writable data property when the receiver is the target itself.
+ /// With `receiver == target`, `[[DefineOwnProperty]](P, { [[Value]]: V })` only rewrites the
+ /// storage slot, so the value can be stored directly. Any other case returns `false`.
+@@ -790,9 +849,12 @@ impl Reflect {
+         if !prop_desc.is_object() {
+             return Err(property_descriptor_must_be_object());
+         }
+-        let desc = match prop_desc.with_object(|obj| obj.to_property_descriptor(context)) {
+-            Some(desc) => desc?,
+-            None => return Err(property_descriptor_must_be_object()),
++        let desc = match prop_desc.with_object(fast_ordinary_property_descriptor) {
++            Some(Some(desc)) => desc,
++            _ => match prop_desc.with_object(|obj| obj.to_property_descriptor(context)) {
++                Some(desc) => desc?,
++                None => return Err(property_descriptor_must_be_object()),
++            },
+         };
+
+         if let Some(Some(result)) =
+@@ -1066,7 +1128,8 @@ impl Reflect {
+         let key = args.get_or_undefined(1).to_property_key(context)?;
+         let value = args.get_or_undefined(2);
+         if let Some(Some(result)) = target.with_object(|target| {
+-            let receiver_is_target = match args.get(3) {
++            let receiver = args.get(3);
++            let receiver_is_target = match receiver {
+                 None => true,
+                 Some(receiver) => receiver
+                     .with_object(|receiver| JsObject::equals(target, receiver))
+@@ -1074,6 +1137,10 @@ impl Reflect {
+             };
+             if receiver_is_target && ordinary_own_set_value(target, &key, value) {
+                 Some(true)
++            } else if !receiver_is_target
++                && let Some(receiver) = receiver
++            {
++                ordinary_own_set_with_receiver(target, &key, value, receiver)
+             } else {
+                 None
+             }
+diff --git a/src/builtins/reflect/tests.rs b/src/builtins/reflect/tests.rs
+index e5230e0..c2afbcd 100644
+--- a/src/builtins/reflect/tests.rs
++++ b/src/builtins/reflect/tests.rs
+@@ -203,3 +203,69 @@ fn apply_reads_dense_and_array_like_argument_lists() {
+         })()
+     "#})]);
+ }
++
++#[test]
++fn define_property_fast_descriptor_and_reflect_set_receiver_edges() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const throwsTypeError = f => {
++                try { f(); return false; } catch (error) { return error instanceof TypeError; }
++            };
++            const o = {};
++            if (!Reflect.defineProperty(o, "x", {
++                value: 3, writable: true, enumerable: true, configurable: true
++            })) return false;
++            const d = Object.getOwnPropertyDescriptor(o, "x");
++            if (d.value !== 3 || !d.writable || !d.enumerable || !d.configurable) return false;
++
++            const inheritedDesc = Object.create({ enumerable: true });
++            inheritedDesc.value = 4;
++            inheritedDesc.writable = true;
++            inheritedDesc.configurable = true;
++            if (!Reflect.defineProperty(o, "y", inheritedDesc)) return false;
++            const yd = Object.getOwnPropertyDescriptor(o, "y");
++            if (yd.value !== 4 || !yd.enumerable) return false;
++
++            let getterCalls = 0;
++            const accessorDesc = {
++                get value() { getterCalls++; return 5; },
++                writable: true,
++                configurable: true
++            };
++            if (!Reflect.defineProperty(o, "z", accessorDesc)) return false;
++            if (getterCalls !== 1 || o.z !== 5) return false;
++            if (!throwsTypeError(() => Reflect.defineProperty(o, "bad", { value: 1, get() {} })))
++                return false;
++            if (!throwsTypeError(() => Reflect.defineProperty(o, "bad", { get: 1 })))
++                return false;
++
++            const acc = {};
++            if (!Reflect.defineProperty(acc, "p", { get: undefined, set: undefined }))
++                return false;
++            const ad = Reflect.getOwnPropertyDescriptor(acc, "p");
++            if (!("get" in ad) || ad.get !== undefined || !("set" in ad)) return false;
++
++            const target = { get g() { return this.marker; }, v: 1 };
++            if (Reflect.get(target, "g", { marker: 9 }) !== 9) return false;
++            if (Reflect.get(target, "v", { v: 2 }) !== 1) return false;
++            const inherited = Object.create({ get h() { return this.marker; } });
++            if (Reflect.get(inherited, "h", { marker: 11 }) !== 11) return false;
++
++            const src = { a: 1 };
++            const dst = { a: 2 };
++            if (!Reflect.set(src, "a", 5, dst) || src.a !== 1 || dst.a !== 5) return false;
++            const readonly = Object.defineProperty({}, "a", {
++                value: 1, writable: false, configurable: true
++            });
++            if (Reflect.set(src, "a", 6, readonly) || readonly.a !== 1) return false;
++            const accessor = { get a() { return 1; }, set a(v) { this.seen = v; } };
++            if (Reflect.set(src, "a", 7, accessor) || accessor.seen !== undefined) return false;
++            const empty = {};
++            if (!Reflect.set(src, "a", 8, empty) || src.a !== 1 || empty.a !== 8) return false;
++            if (Reflect.set(src, "a", 10, 5)) return false;
++            const frozen = Object.freeze({ a: 1 });
++            if (Reflect.set(frozen, "a", 2)) return false;
++            return true;
++        })()
++    "#})]);
++}

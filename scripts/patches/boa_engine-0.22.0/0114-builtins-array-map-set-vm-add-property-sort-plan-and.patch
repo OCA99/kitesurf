@@ -1,0 +1,2925 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 23:55:24 +0000
+Subject: [PATCH] builtins/array,map,set,vm: add property sort plan and fast
+ Map/Set/iterator paths
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/array/array_iterator.rs        |  12 +-
+ src/builtins/array/mod.rs                   | 163 +++++-
+ src/builtins/array/sort_plan.rs             | 604 ++++++++++++++++++++
+ src/builtins/array/tests.rs                 | 120 ++++
+ src/builtins/builder.rs                     |   5 +-
+ src/builtins/iterable/iterator_prototype.rs |  11 +-
+ src/builtins/iterable/mod.rs                | 431 ++++++++++++--
+ src/builtins/iterable/tests.rs              |  71 +++
+ src/builtins/map/map_iterator.rs            |  44 +-
+ src/builtins/map/mod.rs                     |  73 ++-
+ src/builtins/map/ordered_map.rs             |  99 +++-
+ src/builtins/map/tests.rs                   |  63 ++
+ src/builtins/set/mod.rs                     |  54 +-
+ src/builtins/set/ordered_set.rs             |  15 +
+ src/builtins/set/set_iterator.rs            |  45 +-
+ src/builtins/set/tests.rs                   |  57 ++
+ src/builtins/string/string_iterator.rs      |  14 +-
+ src/context/intrinsics.rs                   |   1 +
+ src/native_function/mod.rs                  | 188 +++++-
+ src/object/builtins/jsfunction.rs           |   1 +
+ src/object/mod.rs                           |   4 +
+ src/object/operations.rs                    |  17 +
+ src/value/operations.rs                     |  29 +-
+ src/vm/mod.rs                               | 117 +++-
+ src/vm/opcode/iteration/iterator.rs         |   5 +
+ 25 files changed, 2095 insertions(+), 148 deletions(-)
+ create mode 100644 src/builtins/array/sort_plan.rs
+
+diff --git a/src/builtins/array/array_iterator.rs b/src/builtins/array/array_iterator.rs
+index e3b4e07..40db081 100644
+--- a/src/builtins/array/array_iterator.rs
++++ b/src/builtins/array/array_iterator.rs
+@@ -242,12 +242,12 @@ impl ArrayIterator {
+         let mut iterator = Self::new(array, kind);
+         iterator.next_index = next_index;
+         iterator.done = done;
+-        JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            context.intrinsics().objects().iterator_prototypes().array(),
+-            iterator,
+-        )
+-        .upcast()
++        let shape = context
++            .intrinsics()
++            .objects()
++            .iterator_prototypes()
++            .array_instance_shape(context.root_shape());
++        JsObject::from_shared_shape_and_data(shape, iterator).upcast()
+     }
+
+     /// %ArrayIteratorPrototype%.next( )
+diff --git a/src/builtins/array/mod.rs b/src/builtins/array/mod.rs
+index cbc532e..879d7a3 100644
+--- a/src/builtins/array/mod.rs
++++ b/src/builtins/array/mod.rs
+@@ -52,6 +52,8 @@ use std::cmp::{Ordering, min};
+ use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
+
+ mod array_iterator;
++#[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
++mod sort_plan;
+ use crate::value::JsVariant;
+ pub(crate) use array_iterator::ArrayIterator;
+
+@@ -2429,18 +2431,13 @@ fn string_comparator(cmp: &JsObject) -> bool {
+     };
+     let code = &func.code;
+     let flags = code.flags.get();
+-    if !flags.contains(CodeBlockFlags::KS_RAN)
+-        || flags.intersects(
+-            CodeBlockFlags::IS_CLASS_CONSTRUCTOR
+-                | CodeBlockFlags::HAS_BINDING_IDENTIFIER
+-                | CodeBlockFlags::HAS_FUNCTION_SCOPE
+-                | CodeBlockFlags::IS_ASYNC
+-                | CodeBlockFlags::IS_GENERATOR,
+-        )
+-        || code.bytecode.is_packed()
+-        || code
+-            .resident_body()
+-            .is_none_or(|body| !body.handlers.is_empty())
++    if flags.intersects(
++        CodeBlockFlags::IS_CLASS_CONSTRUCTOR
++            | CodeBlockFlags::HAS_BINDING_IDENTIFIER
++            | CodeBlockFlags::HAS_FUNCTION_SCOPE
++            | CodeBlockFlags::IS_ASYNC
++            | CodeBlockFlags::IS_GENERATOR,
++    ) || !code.body().handlers.is_empty()
+     {
+         return false;
+     }
+@@ -2583,18 +2580,13 @@ fn sort_numeric_comparator(cmp: &JsObject) -> Option<bool> {
+     let func = cmp.downcast_ref::<crate::builtins::function::OrdinaryFunction>()?;
+     let code = &func.code;
+     let flags = code.flags.get();
+-    if !flags.contains(CodeBlockFlags::KS_RAN)
+-        || flags.intersects(
+-            CodeBlockFlags::IS_CLASS_CONSTRUCTOR
+-                | CodeBlockFlags::HAS_BINDING_IDENTIFIER
+-                | CodeBlockFlags::HAS_FUNCTION_SCOPE
+-                | CodeBlockFlags::IS_ASYNC
+-                | CodeBlockFlags::IS_GENERATOR,
+-        )
+-        || code.bytecode.is_packed()
+-        || code
+-            .resident_body()
+-            .is_none_or(|body| !body.handlers.is_empty())
++    if flags.intersects(
++        CodeBlockFlags::IS_CLASS_CONSTRUCTOR
++            | CodeBlockFlags::HAS_BINDING_IDENTIFIER
++            | CodeBlockFlags::HAS_FUNCTION_SCOPE
++            | CodeBlockFlags::IS_ASYNC
++            | CodeBlockFlags::IS_GENERATOR,
++    ) || !code.body().handlers.is_empty()
+     {
+         return None;
+     }
+@@ -2640,6 +2632,101 @@ fn sort_numeric_comparator(cmp: &JsObject) -> Option<bool> {
+     }
+ }
+
++/// Kitesurf: extract property keys and run the comparator once on the first pair.
++#[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
++#[inline(never)]
++fn sort_dense_property_keys(
++    array: &JsObject,
++    len: usize,
++    plan: &sort_plan::SortPlan,
++    comparefn: &JsObject,
++    context: &mut Context,
++) -> JsResult<Option<Vec<sort_plan::StageKey>>> {
++    let (keys, first, second) = {
++        let borrowed = array.borrow();
++        if !borrowed.extensible() {
++            return Ok(None);
++        }
++        let properties = borrowed.properties();
++        let Some((_, length)) = writable_own_length(properties) else {
++            return Ok(None);
++        };
++        if length as usize != len {
++            return Ok(None);
++        }
++        let IndexedProperties::DenseElement(elements) = &*properties.indexed_properties else {
++            return Ok(None);
++        };
++        if len < 2 || elements.len() != len {
++            return Ok(None);
++        }
++        let Some(keys) = plan.extract(elements) else {
++            return Ok(None);
++        };
++        (keys, elements[0].clone(), elements[1].clone())
++    };
++    let _ = compare_array_elements(&first, &second, Some(comparefn), context)?;
++    Ok(Some(keys))
++}
++
++/// Kitesurf: write the property-sorted entries back into the dense array.
++#[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
++#[inline(never)]
++fn sort_dense_property_write(
++    array: &JsObject,
++    len: usize,
++    plan: &sort_plan::SortPlan,
++    keys: Vec<sort_plan::StageKey>,
++) -> bool {
++    let mut borrowed = array.borrow_mut();
++    if !borrowed.extensible() {
++        return false;
++    }
++    let properties = borrowed.properties_mut();
++    let Some((_, length)) = writable_own_length(properties) else {
++        return false;
++    };
++    if length as usize != len {
++        return false;
++    }
++    let IndexedProperties::DenseElement(elements) = &mut *properties.indexed_properties else {
++        return false;
++    };
++    if elements.len() != len {
++        return false;
++    }
++    let mut entries: Vec<sort_plan::KeyedValue> = Vec::with_capacity(len);
++    for (slot, key) in elements.iter_mut().zip(keys) {
++        entries.push(sort_plan::KeyedValue::new(key, std::mem::take(slot)));
++    }
++    sort_plan::sort_keyed(&mut entries, plan);
++    for (slot, entry) in elements.iter_mut().zip(entries) {
++        *slot = entry.value;
++    }
++    true
++}
++
++/// Kitesurf: sort a dense array of objects by a proven property comparator's extracted keys.
++#[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
++#[inline(never)]
++fn sort_dense_property(
++    array: &JsObject,
++    len: usize,
++    plan: &sort_plan::SortPlan,
++    comparefn: &JsObject,
++    context: &mut Context,
++) -> JsResult<Option<JsValue>> {
++    let Some(keys) = sort_dense_property_keys(array, len, plan, comparefn, context)? else {
++        return Ok(None);
++    };
++    if !sort_dense_property_write(array, len, plan, keys) {
++        return Ok(None);
++    }
++    #[cfg(test)]
++    PROPERTY_SORT_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
++    Ok(Some(array.clone().into()))
++}
++
+ /// Kitesurf: dispatch `sort`'s proven-pure comparators before the snapshot path.
+ #[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
+ #[inline(never)]
+@@ -2659,6 +2746,11 @@ fn sort_dense_proven(
+     {
+         return Ok(Some(result));
+     }
++    if let Some(plan) = sort_plan::SortPlan::from_comparator(comparefn)
++        && let Some(result) = sort_dense_property(array, len, &plan, comparefn, context)?
++    {
++        return Ok(Some(result));
++    }
+     Ok(None)
+ }
+
+@@ -3085,6 +3177,28 @@ impl Array {
+             )
+     }
+
++    /// Kitesurf: build a two-element array without collecting through an iterator.
++    pub(crate) fn create_array_from_pair(
++        first: JsValue,
++        second: JsValue,
++        context: &Context,
++    ) -> JsObject {
++        let mut elements = ThinVec::with_capacity(2);
++        elements.push(first);
++        elements.push(second);
++        let mut storage = Vec::with_capacity(1);
++        storage.push(JsValue::new(2usize));
++        context
++            .intrinsics()
++            .templates()
++            .array()
++            .create_with_indexed_properties(
++                Array,
++                storage,
++                IndexedProperties::from_dense_js_value(elements),
++            )
++    }
++
+     /// Kitesurf: finish a collected dense list as a plain array, rejecting lengths past `u32::MAX`.
+     #[inline(never)]
+     pub(crate) fn array_from_dense_list(
+@@ -7042,6 +7156,7 @@ impl Array {
+ #[cfg(all(test, not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace"))))]
+ thread_local! {
+     static NUMERIC_SORT_HITS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
++    static PROPERTY_SORT_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+ }
+
+ // The first real comparison warms the bytecode. Cache only its direction
+diff --git a/src/builtins/array/sort_plan.rs b/src/builtins/array/sort_plan.rs
+new file mode 100644
+index 0000000..307a710
+--- /dev/null
++++ b/src/builtins/array/sort_plan.rs
+@@ -0,0 +1,604 @@
++//! Kitesurf: pure property comparators compiled into key comparison plans.
++//! Recognizes comparators that only read named properties of their arguments and compare
++//! them numerically or lexicographically, extracting each key once before sorting.
++
++use crate::{
++    JsObject, JsResult, JsString, JsValue,
++    builtins::function::OrdinaryFunction,
++    object::{
++        internal_methods::{
++            InternalMethodPropertyContext, has_ordinary_get_own_property, ordinary_get,
++        },
++        shape::slot::SlotAttributes,
++    },
++    property::PropertyKey,
++    vm::{CodeBlock, CodeBlockFlags, Instruction, InstructionIterator},
++};
++use boa_gc::Gc;
++use std::cmp::Ordering;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum StageMode {
++    Numeric { descending: bool },
++    Order,
++}
++
++#[derive(Clone, Debug)]
++pub(super) struct Stage {
++    name: JsString,
++    mode: StageMode,
++    reject_nan: bool,
++}
++
++#[derive(Clone, Debug)]
++pub(super) struct SortPlan {
++    first: Stage,
++    tie: Option<Stage>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum KeyClass {
++    Number,
++    String,
++}
++
++#[derive(Clone, Debug)]
++enum SortKey {
++    Number(f64),
++    String(JsString),
++}
++
++impl Default for SortKey {
++    fn default() -> Self {
++        Self::Number(0.0)
++    }
++}
++
++#[derive(Clone, Debug, Default)]
++pub(super) struct StageKey {
++    first: SortKey,
++    tie: Option<SortKey>,
++}
++
++/// A dense element paired with its extracted sort key.
++pub(super) struct KeyedValue {
++    key: StageKey,
++    pub(super) value: JsValue,
++}
++
++impl KeyedValue {
++    pub(super) fn new(key: StageKey, value: JsValue) -> Self {
++        Self { key, value }
++    }
++}
++
++impl Default for KeyedValue {
++    fn default() -> Self {
++        Self {
++            key: StageKey::default(),
++            value: JsValue::undefined(),
++        }
++    }
++}
++
++/// Kitesurf: `OrdinaryFunction` bytecode that is eligible for a pure plan.
++fn comparator_code(cmp: &JsObject) -> Option<Gc<CodeBlock>> {
++    let func = cmp.downcast_ref::<OrdinaryFunction>()?;
++    let code = func.code.clone();
++    drop(func);
++    let flags = code.flags.get();
++    if flags.intersects(
++        CodeBlockFlags::IS_CLASS_CONSTRUCTOR
++            | CodeBlockFlags::HAS_BINDING_IDENTIFIER
++            | CodeBlockFlags::HAS_FUNCTION_SCOPE
++            | CodeBlockFlags::IS_ASYNC
++            | CodeBlockFlags::IS_GENERATOR,
++    ) {
++        return None;
++    }
++    let body = code.body();
++    if !body.handlers.is_empty() || !body.mapped_arguments_binding_indices.is_empty() {
++        return None;
++    }
++    Some(code)
++}
++
++fn decode(code: &CodeBlock) -> Option<Vec<(usize, Instruction)>> {
++    let mut out = Vec::new();
++    for item in InstructionIterator::new(&code.bytecode) {
++        out.push((item.0, item.2));
++        if out.len() > 64 {
++            return None;
++        }
++    }
++    Some(out)
++}
++
++fn arg_dst(ins: &[(usize, Instruction)], index: usize, arg: usize) -> Option<usize> {
++    match &ins.get(index)?.1 {
++        Instruction::GetArgument { index: idx, dst } if usize::from(*idx) == arg => {
++            Some(usize::from(*dst))
++        }
++        _ => None,
++    }
++}
++
++fn prop_load(
++    ins: &[(usize, Instruction)],
++    index: usize,
++    value_reg: usize,
++    names: &[JsString],
++) -> Option<(usize, JsString)> {
++    match &ins.get(index)?.1 {
++        Instruction::GetPropertyByName {
++            dst,
++            value,
++            ic_index,
++        } if usize::from(*value) == value_reg => {
++            let name = names.get(usize::from(*ic_index))?.clone();
++            Some((usize::from(*dst), name))
++        }
++        _ => None,
++    }
++}
++
++fn distinct(regs: &[usize]) -> bool {
++    for (i, &a) in regs.iter().enumerate() {
++        for &b in &regs[i + 1..] {
++            if a == b {
++                return false;
++            }
++        }
++    }
++    true
++}
++
++fn consume_return(ins: &[(usize, Instruction)], index: usize) -> Option<usize> {
++    match &ins.get(index)?.1 {
++        Instruction::Return => Some(index + 1),
++        Instruction::CheckReturn => match &ins.get(index + 1)?.1 {
++            Instruction::Return => Some(index + 2),
++            _ => None,
++        },
++        _ => None,
++    }
++}
++
++fn finish_tail(ins: &[(usize, Instruction)], mut index: usize) -> bool {
++    let mut units = 0;
++    while index < ins.len() && units < 2 {
++        let Some(next) = consume_return(ins, index) else {
++            return false;
++        };
++        index = next;
++        units += 1;
++    }
++    index == ins.len() && units > 0
++}
++
++fn expect_set_accumulator(
++    ins: &[(usize, Instruction)],
++    index: usize,
++    result: usize,
++) -> Option<usize> {
++    match &ins.get(index)?.1 {
++        Instruction::SetAccumulator { src } if usize::from(*src) == result => Some(index + 1),
++        _ => None,
++    }
++}
++
++/// Matches `a.p - b.p` or `b.p - a.p`, returning the index after `SetAccumulator`.
++fn match_numeric_prop(
++    ins: &[(usize, Instruction)],
++    start: usize,
++    a: usize,
++    b: usize,
++    names: &[JsString],
++) -> Option<(usize, JsString, bool)> {
++    let (first_dst, name, first_from_a) = if let Some((dst, name)) = prop_load(ins, start, a, names)
++    {
++        (dst, name, true)
++    } else {
++        let (dst, name) = prop_load(ins, start, b, names)?;
++        (dst, name, false)
++    };
++    let second_reg = if first_from_a { b } else { a };
++    let (second_dst, second_name) = prop_load(ins, start + 1, second_reg, names)?;
++    if name != second_name || !distinct(&[a, b, first_dst, second_dst]) {
++        return None;
++    }
++    let Instruction::Sub { dst, lhs, rhs } = &ins.get(start + 2)?.1 else {
++        return None;
++    };
++    let dst = usize::from(*dst);
++    if !distinct(&[a, b, first_dst, second_dst, dst]) {
++        return None;
++    }
++    let (dst_a, dst_b) = if first_from_a {
++        (first_dst, second_dst)
++    } else {
++        (second_dst, first_dst)
++    };
++    let descending = match (usize::from(*lhs), usize::from(*rhs)) {
++        (x, y) if x == dst_a && y == dst_b => false,
++        (x, y) if x == dst_b && y == dst_a => true,
++        _ => return None,
++    };
++    let end = expect_set_accumulator(ins, start + 3, dst)?;
++    Some((end, name, descending))
++}
++
++/// Matches `a.p < b.p ? -1 : a.p > b.p ? 1 : 0`, returning the index after `SetAccumulator`.
++fn match_order_prop(
++    ins: &[(usize, Instruction)],
++    start: usize,
++    a: usize,
++    b: usize,
++    names: &[JsString],
++) -> Option<(usize, JsString)> {
++    let (pa, name) = prop_load(ins, start, a, names)?;
++    let (pb, second_name) = prop_load(ins, start + 1, b, names)?;
++    if name != second_name || !distinct(&[a, b, pa, pb]) {
++        return None;
++    }
++    let less_target = match &ins.get(start + 2)?.1 {
++        Instruction::JumpIfNotLessThan { address, lhs, rhs }
++            if usize::from(*lhs) == pa && usize::from(*rhs) == pb =>
++        {
++            u32::from(*address)
++        }
++        _ => return None,
++    };
++    let result = match &ins.get(start + 3)?.1 {
++        Instruction::StoreInt8 { dst, value: -1 } => usize::from(*dst),
++        _ => return None,
++    };
++    let join_addr = match &ins.get(start + 4)?.1 {
++        Instruction::Jump { address } => u32::from(*address),
++        _ => return None,
++    };
++    let alt_index = start + 5;
++    if ins.get(alt_index)?.0 as u32 != less_target {
++        return None;
++    }
++    let (pa2, third_name) = prop_load(ins, alt_index, a, names)?;
++    let (pb2, fourth_name) = prop_load(ins, alt_index + 1, b, names)?;
++    if third_name != name || fourth_name != name {
++        return None;
++    }
++    if !distinct(&[a, b, pa2, pb2, result]) {
++        return None;
++    }
++    let gt_target = match &ins.get(alt_index + 2)?.1 {
++        Instruction::JumpIfNotGreaterThan { address, lhs, rhs }
++            if usize::from(*lhs) == pa2 && usize::from(*rhs) == pb2 =>
++        {
++            u32::from(*address)
++        }
++        _ => return None,
++    };
++    match &ins.get(alt_index + 3)?.1 {
++        Instruction::StoreOne { dst } if usize::from(*dst) == result => {}
++        _ => return None,
++    }
++    let join_addr2 = match &ins.get(alt_index + 4)?.1 {
++        Instruction::Jump { address } => u32::from(*address),
++        _ => return None,
++    };
++    let zero_index = alt_index + 5;
++    if ins.get(zero_index)?.0 as u32 != gt_target {
++        return None;
++    }
++    match &ins.get(zero_index)?.1 {
++        Instruction::StoreZero { dst } if usize::from(*dst) == result => {}
++        _ => return None,
++    }
++    let join_index = zero_index + 1;
++    if ins.get(join_index)?.0 as u32 != join_addr || join_addr != join_addr2 {
++        return None;
++    }
++    let end = expect_set_accumulator(ins, join_index, result)?;
++    Some((end, name))
++}
++
++/// Matches the guarded `a.p < b.p ? -1 : 1` branch, returning the index after
++/// `SetAccumulator`.
++fn match_down_level(
++    ins: &[(usize, Instruction)],
++    start: usize,
++    a: usize,
++    b: usize,
++    expected_name: &JsString,
++    names: &[JsString],
++) -> Option<usize> {
++    let (pa, name) = prop_load(ins, start, a, names)?;
++    let (pb, second_name) = prop_load(ins, start + 1, b, names)?;
++    if name != second_name || &name != expected_name || !distinct(&[a, b, pa, pb]) {
++        return None;
++    }
++    let less_target = match &ins.get(start + 2)?.1 {
++        Instruction::JumpIfNotLessThan { address, lhs, rhs }
++            if usize::from(*lhs) == pa && usize::from(*rhs) == pb =>
++        {
++            u32::from(*address)
++        }
++        _ => return None,
++    };
++    let result = match &ins.get(start + 3)?.1 {
++        Instruction::StoreInt8 { dst, value: -1 } => usize::from(*dst),
++        _ => return None,
++    };
++    if !distinct(&[a, b, pa, pb, result]) {
++        return None;
++    }
++    let join_addr = match &ins.get(start + 4)?.1 {
++        Instruction::Jump { address } => u32::from(*address),
++        _ => return None,
++    };
++    let alt_index = start + 5;
++    if ins.get(alt_index)?.0 as u32 != less_target {
++        return None;
++    }
++    match &ins.get(alt_index)?.1 {
++        Instruction::StoreOne { dst } if usize::from(*dst) == result => {}
++        _ => return None,
++    }
++    let join_index = alt_index + 1;
++    if ins.get(join_index)?.0 as u32 != join_addr {
++        return None;
++    }
++    expect_set_accumulator(ins, join_index, result)
++}
++
++/// Matches a guarded two-key comparator such as
++/// `if (a.k !== b.k) return a.k < b.k ? -1 : 1; return a.id - b.id;`.
++fn match_two_key(
++    ins: &[(usize, Instruction)],
++    start: usize,
++    a: usize,
++    b: usize,
++    names: &[JsString],
++) -> Option<SortPlan> {
++    let (first_a, first_name) = prop_load(ins, start, a, names)?;
++    let (first_b, second_name) = prop_load(ins, start + 1, b, names)?;
++    if first_name != second_name || !distinct(&[a, b, first_a, first_b]) {
++        return None;
++    }
++    let cond = match &ins.get(start + 2)?.1 {
++        Instruction::StrictNotEq { lhs, rhs, dst }
++            if usize::from(*lhs) == first_a && usize::from(*rhs) == first_b =>
++        {
++            usize::from(*dst)
++        }
++        _ => return None,
++    };
++    let tie_target = match &ins.get(start + 3)?.1 {
++        Instruction::JumpIfFalse { value, address } if usize::from(*value) == cond => {
++            u32::from(*address)
++        }
++        _ => return None,
++    };
++    let branch_index = start + 4;
++    let after_first = if let Some(next) =
++        match_down_level(ins, branch_index, a, b, &first_name, names)
++    {
++        next
++    } else if let Some((next, name)) = match_order_prop(ins, branch_index, a, b, names) {
++        if name != first_name {
++            return None;
++        }
++        next
++    } else {
++        return None;
++    };
++    let mut cursor = consume_return(ins, after_first)?;
++    let jump_target = match &ins.get(cursor)?.1 {
++        Instruction::Jump { address } => u32::from(*address),
++        _ => return None,
++    };
++    if jump_target != tie_target {
++        return None;
++    }
++    cursor += 1;
++    if ins.get(cursor)?.0 as u32 != tie_target {
++        return None;
++    }
++    let (after_tie, tie_name, tie_descending) =
++        if let Some((next, name, descending)) = match_numeric_prop(ins, cursor, a, b, names) {
++            (next, name, Some(descending))
++        } else if let Some((next, name)) = match_order_prop(ins, cursor, a, b, names) {
++            (next, name, None)
++        } else {
++            return None;
++        };
++    if !finish_tail(ins, after_tie) {
++        return None;
++    }
++    let tie_mode = match tie_descending {
++        Some(descending) => StageMode::Numeric { descending },
++        None => StageMode::Order,
++    };
++    Some(SortPlan {
++        first: Stage {
++            name: first_name,
++            mode: StageMode::Order,
++            reject_nan: true,
++        },
++        tie: Some(Stage {
++            name: tie_name,
++            mode: tie_mode,
++            reject_nan: false,
++        }),
++    })
++}
++
++impl SortPlan {
++    /// Kitesurf: recognize a comparator's bytecode as a pure property comparison plan.
++    #[inline(never)]
++    pub(super) fn from_comparator(cmp: &JsObject) -> Option<Self> {
++        let code = comparator_code(cmp)?;
++        let ins = decode(&code)?;
++        if ins.len() < 5 {
++            return None;
++        }
++        let a = arg_dst(&ins, 0, 0)?;
++        let b = arg_dst(&ins, 1, 1)?;
++        if a == b {
++            return None;
++        }
++        let body = code.body();
++        let names = &body.ic_names;
++        if let Some((after, name, descending)) = match_numeric_prop(&ins, 2, a, b, names) {
++            if !finish_tail(&ins, after) {
++                return None;
++            }
++            return Some(Self {
++                first: Stage {
++                    name,
++                    mode: StageMode::Numeric { descending },
++                    reject_nan: false,
++                },
++                tie: None,
++            });
++        }
++        if let Some((after, name)) = match_order_prop(&ins, 2, a, b, names)
++            && finish_tail(&ins, after)
++        {
++            return Some(Self {
++                first: Stage {
++                    name,
++                    mode: StageMode::Order,
++                    reject_nan: false,
++                },
++                tie: None,
++            });
++        }
++        match_two_key(&ins, 2, a, b, names)
++    }
++
++    /// Kitesurf: extract every element's key for all stages, or `None` on an unsafe read.
++    #[inline(never)]
++    pub(super) fn extract(&self, elements: &[JsValue]) -> Option<Vec<StageKey>> {
++        let mut out = vec![StageKey::default(); elements.len()];
++        if self.tie.is_some() {
++            for key in &mut out {
++                key.tie = Some(SortKey::default());
++            }
++        }
++        Self::extract_stage(elements, &self.first, true, &mut out)?;
++        if let Some(stage) = &self.tie {
++            Self::extract_stage(elements, stage, false, &mut out)?;
++        }
++        Some(out)
++    }
++
++    fn extract_stage(
++        elements: &[JsValue],
++        stage: &Stage,
++        first: bool,
++        out: &mut [StageKey],
++    ) -> Option<()> {
++        let mut class = None;
++        for (index, element) in elements.iter().enumerate() {
++            let value = element.with_object(|object| read_data_prop(object, &stage.name))??;
++            let key = if let Some(number) = value.as_number() {
++                if stage.reject_nan && number.is_nan() {
++                    return None;
++                }
++                if class.is_some_and(|c| c != KeyClass::Number) {
++                    return None;
++                }
++                class = Some(KeyClass::Number);
++                SortKey::Number(number)
++            } else if let Some(string) = value.with_string(JsString::clone) {
++                if matches!(stage.mode, StageMode::Numeric { .. }) {
++                    return None;
++                }
++                if class.is_some_and(|c| c != KeyClass::String) {
++                    return None;
++                }
++                class = Some(KeyClass::String);
++                SortKey::String(string)
++            } else {
++                return None;
++            };
++            if first {
++                out[index].first = key;
++            } else {
++                out[index].tie = Some(key);
++            }
++        }
++        Some(())
++    }
++
++    fn compare_stage(mode: StageMode, a: &SortKey, b: &SortKey) -> Ordering {
++        match (a, b) {
++            (SortKey::Number(x), SortKey::Number(y)) => {
++                let ordering = x.partial_cmp(y).unwrap_or(Ordering::Equal);
++                match mode {
++                    StageMode::Numeric { descending: true } => ordering.reverse(),
++                    _ => ordering,
++                }
++            }
++            (SortKey::String(x), SortKey::String(y)) => match mode {
++                StageMode::Numeric { .. } => Ordering::Equal,
++                StageMode::Order => x.cmp(y),
++            },
++            _ => Ordering::Equal,
++        }
++    }
++
++    /// Kitesurf: compare two extracted keys with the plan's exact comparator semantics.
++    fn compare(&self, a: &StageKey, b: &StageKey) -> Ordering {
++        let ordering = Self::compare_stage(self.first.mode, &a.first, &b.first);
++        if ordering != Ordering::Equal {
++            return ordering;
++        }
++        match (&self.tie, &a.tie, &b.tie) {
++            (Some(stage), Some(x), Some(y)) => Self::compare_stage(stage.mode, x, y),
++            _ => Ordering::Equal,
++        }
++    }
++}
++
++/// Kitesurf: read an own plain data property without running a getter or coercing a key.
++fn read_data_prop(object: &JsObject, name: &JsString) -> Option<JsValue> {
++    const ORDINARY_GET: fn(
++        &JsObject,
++        &PropertyKey,
++        JsValue,
++        &mut InternalMethodPropertyContext<'_>,
++    ) -> JsResult<JsValue> = ordinary_get;
++    if !std::ptr::fn_addr_eq(object.vtable().__get__, ORDINARY_GET)
++        || !has_ordinary_get_own_property(object)
++    {
++        return None;
++    }
++    let text = name.as_str();
++    let digit_leading = text
++        .get(0)
++        .is_some_and(|first| (u16::from(b'0')..=u16::from(b'9')).contains(&first));
++    if digit_leading {
++        return None;
++    }
++    let key = PropertyKey::String(name.clone());
++    let borrowed = object.try_borrow().ok()?;
++    let slot = borrowed.properties().shape.lookup(&key)?;
++    if slot.attributes.intersects(
++        SlotAttributes::GET
++            | SlotAttributes::SET
++            | SlotAttributes::PROTOTYPE
++            | SlotAttributes::NOT_CACHEABLE,
++    ) {
++        return None;
++    }
++    borrowed
++        .properties()
++        .storage
++        .get(slot.index as usize)
++        .cloned()
++}
++
++pub(super) fn sort_keyed(entries: &mut [KeyedValue], plan: &SortPlan) {
++    super::sort_compact(entries, |x, y| plan.compare(&x.key, &y.key));
++}
+diff --git a/src/builtins/array/tests.rs b/src/builtins/array/tests.rs
+index a3f218e..17ef026 100644
+--- a/src/builtins/array/tests.rs
++++ b/src/builtins/array/tests.rs
+@@ -5,6 +5,126 @@ use crate::{
+ use boa_macros::js_str;
+ use indoc::indoc;
+
++#[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
++#[test]
++fn property_comparator_plans_preserve_order_and_stability() {
++    super::PROPERTY_SORT_HITS.with(|hits| hits.set(0));
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            function numeric(a, b) { return a.key - b.key; }
++            const descending = (a, b) => b.key - a.key;
++            function strings(a, b) {
++                return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
++            }
++            function twoKey(a, b) {
++                if (a.k !== b.k) return a.k < b.k ? -1 : 1;
++                return a.id - b.id;
++            }
++            function twoKeyStrings(a, b) {
++                if (a.k !== b.k) return a.k < b.k ? -1 : 1;
++                return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
++            }
++            const objs = [
++                { key: 2, id: 0 }, { key: 1, id: 1 }, { key: 2, id: 2 },
++                { key: 1, id: 3 }, { key: 3, id: 4 }
++            ];
++            if (objs.slice().sort(numeric).map(x => x.id).join() !== "1,3,0,2,4") return false;
++            if (objs.slice().sort(descending).map(x => x.id).join() !== "4,0,2,1,3") return false;
++            const named = [
++                { name: "b", id: 0 }, { name: "a", id: 1 }, { name: "b", id: 2 },
++                { name: "a", id: 3 }
++            ];
++            if (named.slice().sort(strings).map(x => x.id).join() !== "1,3,0,2") return false;
++            const keys = [
++                { k: 2, id: 0 }, { k: 1, id: 1 }, { k: 2, id: 2 },
++                { k: 1, id: 3 }, { k: 2, id: 4 }
++            ];
++            if (keys.slice().sort(twoKey).map(x => x.id).join() !== "1,3,0,2,4") return false;
++            const stringKeys = [
++                { k: "b", id: 0 }, { k: "a", id: 1 }, { k: "b", id: 2 }, { k: "a", id: 3 }
++            ];
++            if (stringKeys.slice().sort(twoKeyStrings).map(x => x.id).join() !== "1,3,0,2") {
++                return false;
++            }
++            return true;
++        })()
++    "#})]);
++    super::PROPERTY_SORT_HITS.with(|hits| assert!(hits.get() >= 5));
++}
++
++#[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
++#[test]
++fn property_comparator_plans_fall_back_on_getters_and_coercion() {
++    super::PROPERTY_SORT_HITS.with(|hits| hits.set(0));
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            let reads = 0;
++            const withGetter = [
++                { get k() { reads++; return 2; }, id: 0 },
++                { get k() { reads++; return 1; }, id: 1 },
++                { get k() { reads++; return 2; }, id: 2 }
++            ];
++            const sorted = withGetter.slice().sort((a, b) => a.k - b.k);
++            if (sorted.map(x => x.id).join() !== "1,0,2" || reads === 0) return false;
++
++            let coercions = 0;
++            const boxed = [
++                { k: { valueOf() { coercions++; return 2; } }, id: 0 },
++                { k: { valueOf() { coercions++; return 1; } }, id: 1 }
++            ];
++            const boxedSorted = boxed.slice().sort((a, b) => a.k - b.k);
++            if (boxedSorted[0].id !== 1 || coercions === 0) return false;
++
++            const error = {};
++            const thrower = [{ get k() { throw error; } }, { k: 1 }];
++            try { thrower.slice().sort((a, b) => a.k - b.k); return false; }
++            catch (e) { if (e !== error) return false; }
++
++            const inherited = Object.create({ k: 0 });
++            inherited.id = 1;
++            const own = { k: 1, id: 2 };
++            const mixed = [own, inherited].sort((a, b) => a.k - b.k);
++            if (mixed[0] !== inherited || mixed[1] !== own) return false;
++
++            const nanA = { k: NaN, id: 1 };
++            const nanB = { k: NaN, id: 2 };
++            const nanC = { k: 1, id: 0 };
++            const cmp = (a, b) => {
++                if (a.k !== b.k) return a.k < b.k ? -1 : 1;
++                return a.id - b.id;
++            };
++            const ref = (a, b) => cmp(a, b);
++            if ([nanA, nanC, nanB].sort(cmp).map(x => x.id).join() !==
++                [nanA, nanC, nanB].sort(ref).map(x => x.id).join()) return false;
++
++            const mixedTypes = [{ k: "b", id: 1 }, { k: 1, id: 0 }, { k: "a", id: 2 }];
++            if (mixedTypes.slice().sort(cmp).map(x => x.id).join() !==
++                mixedTypes.slice().sort(ref).map(x => x.id).join()) return false;
++            return true;
++        })()
++    "#})]);
++    super::PROPERTY_SORT_HITS.with(|hits| assert_eq!(hits.get(), 0));
++}
++
++#[test]
++fn sort_comparator_mutation_still_writes_the_sorted_snapshot() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            const arr = [{ key: 2, id: 0 }, { key: 1, id: 1 }, { key: 3, id: 2 }];
++            let mutated = false;
++            arr.sort((a, b) => {
++                if (!mutated) {
++                    mutated = true;
++                    arr.push({ key: 0, id: 9 });
++                }
++                return a.key - b.key;
++            });
++            return mutated && arr.length === 4 &&
++                arr.slice(0, 3).map(x => x.key).join() === "1,2,3" && arr[3].id === 9;
++        })()
++    "#})]);
++}
++
+ #[test]
+ fn is_array() {
+     run_test_actions([
+diff --git a/src/builtins/builder.rs b/src/builtins/builder.rs
+index 562c7fe..550f531 100644
+--- a/src/builtins/builder.rs
++++ b/src/builtins/builder.rs
+@@ -646,12 +646,15 @@ impl BuiltInCallable<'_> {
+     }
+
+     pub(crate) fn build(self) -> JsFunction {
++        let function = NativeFunction::from_fn_ptr(self.function);
++        let fast = function.fast_kind();
+         let object = self.realm.intrinsics().templates().function().create(
+             NativeFunctionObject {
+-                f: NativeFunction::from_fn_ptr(self.function),
++                f: function,
+                 name: self.name.clone(),
+                 constructor: None,
+                 realm: Some(self.realm.clone()),
++                fast,
+             },
+             vec![JsValue::new(self.length), JsValue::new(self.name)],
+         );
+diff --git a/src/builtins/iterable/iterator_prototype.rs b/src/builtins/iterable/iterator_prototype.rs
+index 189f736..86e4940 100644
+--- a/src/builtins/iterable/iterator_prototype.rs
++++ b/src/builtins/iterable/iterator_prototype.rs
+@@ -40,7 +40,7 @@ impl IntrinsicObject for Iterator {
+             .name(js_string!("set [Symbol.toStringTag]"))
+             .build();
+         let builder = BuiltInBuilder::with_intrinsic::<Self>(realm)
+-            .static_method(|v, _, _| Ok(v.clone()), JsSymbol::iterator(), 0)
++            .static_method(Self::identity, JsSymbol::iterator(), 0)
+             .static_method(Self::map, js_string!("map"), 1)
+             .static_method(Self::filter, js_string!("filter"), 1)
+             .static_method(Self::take, js_string!("take"), 1)
+@@ -77,6 +77,15 @@ impl IntrinsicObject for Iterator {
+ }
+
+ impl Iterator {
++    /// Kitesurf: `%IteratorPrototype%[@@iterator]` returns the receiver itself.
++    pub(crate) fn identity(
++        this: &JsValue,
++        _: &[JsValue],
++        _: &mut Context,
++    ) -> JsResult<JsValue> {
++        Ok(this.clone())
++    }
++
+     /// `get Iterator.prototype.constructor`
+     ///
+     /// More information:
+diff --git a/src/builtins/iterable/mod.rs b/src/builtins/iterable/mod.rs
+index 8cea3ac..c9da358 100644
+--- a/src/builtins/iterable/mod.rs
++++ b/src/builtins/iterable/mod.rs
+@@ -98,6 +98,12 @@ pub struct IteratorPrototypes {
+     /// The `%WrapForValidIteratorPrototype%` prototype object.
+     wrap_for_valid_iterator: OnceCell<JsObject>,
+
++    /// Cached instance shapes for the builtin iterator prototypes.
++    array_shape: OnceCell<crate::object::shape::SharedShape>,
++    set_shape: OnceCell<crate::object::shape::SharedShape>,
++    string_shape: OnceCell<crate::object::shape::SharedShape>,
++    map_shape: OnceCell<crate::object::shape::SharedShape>,
++
+     /// Realm pointer and materialized groups.
+     lazy: LazyHandle,
+ }
+@@ -116,6 +122,10 @@ impl Default for IteratorPrototypes {
+             segment: OnceCell::new(),
+             iterator_helper: OnceCell::new(),
+             wrap_for_valid_iterator: OnceCell::new(),
++            array_shape: OnceCell::new(),
++            set_shape: OnceCell::new(),
++            string_shape: OnceCell::new(),
++            map_shape: OnceCell::new(),
+             lazy: LazyHandle::new(),
+         }
+     }
+@@ -126,12 +136,78 @@ impl IteratorPrototypes {
+         self.lazy.set_realm(realm);
+     }
+
+-    #[inline(never)]
++    #[inline]
+     fn slot(&self, cell: &OnceCell<JsObject>, group: LazyGroup) -> JsObject {
++        if let Some(object) = cell.get() {
++            return object.clone();
++        }
++        self.slot_slow(cell, group)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn slot_slow(&self, cell: &OnceCell<JsObject>, group: LazyGroup) -> JsObject {
+         self.lazy.ensure(group);
+         cell.get_or_init(|| JsObject::with_null_proto()).clone()
+     }
+
++    fn instance_shape(
++        &self,
++        root_shape: &crate::object::shape::RootShape,
++        cell: &OnceCell<crate::object::shape::SharedShape>,
++        prototype: JsObject,
++    ) -> crate::object::shape::SharedShape {
++        if let Some(shape) = cell.get() {
++            return shape.clone();
++        }
++        let shape = root_shape.shape().change_prototype_transition(Some(prototype));
++        cell.get_or_init(|| shape).clone()
++    }
++
++    /// Kitesurf: cached instance shape for an `ArrayIterator`.
++    pub(crate) fn array_instance_shape(
++        &self,
++        root_shape: &crate::object::shape::RootShape,
++    ) -> crate::object::shape::SharedShape {
++        if let Some(shape) = self.array_shape.get() {
++            return shape.clone();
++        }
++        self.instance_shape(root_shape, &self.array_shape, self.array())
++    }
++
++    /// Kitesurf: cached instance shape for a `SetIterator`.
++    pub(crate) fn set_instance_shape(
++        &self,
++        root_shape: &crate::object::shape::RootShape,
++    ) -> crate::object::shape::SharedShape {
++        if let Some(shape) = self.set_shape.get() {
++            return shape.clone();
++        }
++        self.instance_shape(root_shape, &self.set_shape, self.set())
++    }
++
++    /// Kitesurf: cached instance shape for a `StringIterator`.
++    pub(crate) fn string_instance_shape(
++        &self,
++        root_shape: &crate::object::shape::RootShape,
++    ) -> crate::object::shape::SharedShape {
++        if let Some(shape) = self.string_shape.get() {
++            return shape.clone();
++        }
++        self.instance_shape(root_shape, &self.string_shape, self.string())
++    }
++
++    /// Kitesurf: cached instance shape for a `MapIterator`.
++    pub(crate) fn map_instance_shape(
++        &self,
++        root_shape: &crate::object::shape::RootShape,
++    ) -> crate::object::shape::SharedShape {
++        if let Some(shape) = self.map_shape.get() {
++            return shape.clone();
++        }
++        self.instance_shape(root_shape, &self.map_shape, self.map())
++    }
++
+     /// Returns the `ArrayIteratorPrototype` object.
+     #[inline]
+     #[must_use]
+@@ -331,6 +407,9 @@ impl JsValue {
+             }
+             // 2. Else,
+             IteratorHint::Sync => {
++                if let Some(record) = fast_sync_iterator(self, context) {
++                    return Ok(record);
++                }
+                 // a. Let method be ? GetMethod(obj, %Symbol.iterator%).
+                 self.get_method(JsSymbol::iterator(), context)?
+             }
+@@ -367,6 +446,57 @@ fn get_iterator_from_method_slow(
+     Ok(IteratorRecord::new(iterator_obj, next_method))
+ }
+
++/// Kitesurf: whether a builtin iterator record's standard prototype chain has no `return`.
++#[inline(never)]
++pub(crate) fn iterator_return_missing(record: &IteratorRecord, context: &Context) -> bool {
++    let prototype = match record.fast_kind {
++        FAST_NEXT_ARRAY if record.iterator.is::<ArrayIterator>() => {
++            context.intrinsics().objects().iterator_prototypes().array()
++        }
++        FAST_NEXT_MAP if record.iterator.is::<MapIterator>() => {
++            context.intrinsics().objects().iterator_prototypes().map()
++        }
++        FAST_NEXT_SET if record.iterator.is::<SetIterator>() => {
++            context.intrinsics().objects().iterator_prototypes().set()
++        }
++        FAST_NEXT_STRING if record.iterator.is::<StringIterator>() => {
++            context.intrinsics().objects().iterator_prototypes().string()
++        }
++        _ => return false,
++    };
++    let key = PropertyKey::from(js_string!("return"));
++    let iterator_proto = context.intrinsics().constructors().iterator().prototype();
++    let object_proto = context.intrinsics().constructors().object().prototype();
++    {
++        let borrowed = record.iterator.borrow();
++        if borrowed.properties().shape.lookup(&key).is_some() {
++            return false;
++        }
++    }
++    {
++        let borrowed = prototype.borrow();
++        if borrowed.properties().shape.lookup(&key).is_some()
++            || !borrowed
++                .prototype()
++                .is_some_and(|parent| JsObject::equals(&parent, &iterator_proto))
++        {
++            return false;
++        }
++    }
++    {
++        let borrowed = iterator_proto.borrow();
++        if borrowed.properties().shape.lookup(&key).is_some()
++            || !borrowed
++                .prototype()
++                .is_some_and(|parent| JsObject::equals(&parent, &object_proto))
++        {
++            return false;
++        }
++    }
++    let borrowed = object_proto.borrow();
++    borrowed.properties().shape.lookup(&key).is_none() && borrowed.prototype().is_none()
++}
++
+ /// The result of the iteration process.
+ #[derive(Debug, Clone, Trace, Finalize)]
+ pub enum IteratorResult {
+@@ -506,64 +636,245 @@ fn intrinsic_next_method_value(
+         .then(|| value.clone())
+ }
+
++/// Kitesurf: build the intrinsic `ArrayIterator` record for an array object.
++#[inline(never)]
++fn fast_array_record(object: JsObject, context: &mut Context) -> Option<IteratorRecord> {
++    let prototype = context.intrinsics().objects().iterator_prototypes().array();
++    let next = intrinsic_next_method_value(&prototype, ArrayIterator::next, context)?;
++    let iterator =
++        ArrayIterator::create_array_iterator_with_state(object, PropertyNameKind::Value, 0, false, context);
++    Some(IteratorRecord::new_typed(
++        iterator,
++        next,
++        FAST_NEXT_ARRAY,
++        false,
++    ))
++}
++
+ /// Kitesurf: build the intrinsic `ArrayIterator` directly for a pristine array iterator.
+ #[inline(never)]
+-fn fast_array_iterator(
++fn fast_array_iterator(value: &JsValue, context: &mut Context) -> Option<IteratorRecord> {
++    let object = value.as_object()?;
++    if !object.is_array() {
++        return None;
++    }
++    fast_array_record(object, context)
++}
++
++/// Kitesurf: `GetIterator` for a dense array with an unmodified intrinsic iterator.
++#[inline(never)]
++fn fast_dense_array_iterator(
+     value: &JsValue,
+     context: &mut Context,
+-) -> Option<(JsObject, JsValue)> {
++) -> Option<IteratorRecord> {
+     let object = value.as_object()?;
+     if !object.is_array() {
+         return None;
+     }
+-    let prototype = context.intrinsics().objects().iterator_prototypes().array();
+-    let next = intrinsic_next_method_value(&prototype, ArrayIterator::next, context)?;
+-    let iterator = ArrayIterator::create_array_iterator(object, PropertyNameKind::Value, context)
+-        .into_object()?;
+-    Some((iterator, next))
++    let array_proto = context.intrinsics().constructors().array().prototype();
++    let key = PropertyKey::Symbol(JsSymbol::iterator());
++    {
++        let borrowed = object.try_borrow().ok()?;
++        let shape = &borrowed.properties().shape;
++        let template = context.intrinsics().templates().array().shape();
++        if shape.to_addr_usize() != template.to_addr_usize() || shape.unique_version() != 0 {
++            return None;
++        }
++    }
++    {
++        let borrowed = array_proto.try_borrow().ok()?;
++        let method = borrowed.properties().get_value_ref(&key)?;
++        if !method
++            .with_object(|function| is_same_realm_fn_ptr(function, Array::values, context))
++            .unwrap_or(false)
++        {
++            return None;
++        }
++    }
++    fast_array_record(object, context)
++}
++
++/// Kitesurf: `GetIterator` for an unmodified `Map` or `Set` object.
++#[inline(never)]
++fn fast_collection_iterator(value: &JsValue, context: &mut Context) -> Option<IteratorRecord> {
++    let object = value.as_object()?;
++    let key = PropertyKey::Symbol(JsSymbol::iterator());
++    if object.is::<OrderedMap<JsValue>>() {
++        let map_proto = context.intrinsics().constructors().map().prototype();
++        {
++            let borrowed = object.try_borrow().ok()?;
++            if !borrowed
++                .prototype()
++                .is_some_and(|prototype| JsObject::equals(&prototype, &map_proto))
++                || borrowed.properties().shape.lookup(&key).is_some()
++            {
++                return None;
++            }
++        }
++        {
++            let borrowed = map_proto.try_borrow().ok()?;
++            let method = borrowed.properties().get_value_ref(&key)?;
++            if !method
++                .with_object(|function| is_same_realm_fn_ptr(function, Map::entries, context))
++                .unwrap_or(false)
++            {
++                return None;
++            }
++        }
++        let map = object.downcast::<OrderedMap<JsValue>>().ok()?;
++        let prototype = context.intrinsics().objects().iterator_prototypes().map();
++        let next = intrinsic_next_method_value(&prototype, MapIterator::next, context)?;
++        let iterator =
++            MapIterator::create_map_iterator_object(map, PropertyNameKind::KeyAndValue, context);
++        return Some(IteratorRecord::new_typed(iterator, next, FAST_NEXT_MAP, true));
++    }
++    if object.is::<OrderedSet>() {
++        let set_proto = context.intrinsics().constructors().set().prototype();
++        {
++            let borrowed = object.try_borrow().ok()?;
++            if !borrowed
++                .prototype()
++                .is_some_and(|prototype| JsObject::equals(&prototype, &set_proto))
++                || borrowed.properties().shape.lookup(&key).is_some()
++            {
++                return None;
++            }
++        }
++        {
++            let borrowed = set_proto.try_borrow().ok()?;
++            let method = borrowed.properties().get_value_ref(&key)?;
++            if !method
++                .with_object(|function| is_same_realm_fn_ptr(function, Set::values, context))
++                .unwrap_or(false)
++            {
++                return None;
++            }
++        }
++        let set = object.downcast::<OrderedSet>().ok()?;
++        let prototype = context.intrinsics().objects().iterator_prototypes().set();
++        let next = intrinsic_next_method_value(&prototype, SetIterator::next, context)?;
++        let iterator =
++            SetIterator::create_set_iterator_object(set, PropertyNameKind::Value, context);
++        return Some(IteratorRecord::new_typed(iterator, next, FAST_NEXT_SET, false));
++    }
++    None
++}
++
++/// Kitesurf: `GetIterator` for an unmodified builtin iterator object.
++#[inline(never)]
++fn fast_iterator_iterator(value: &JsValue, context: &mut Context) -> Option<IteratorRecord> {
++    let object = value.as_object()?;
++    let (prototype, next_fn, fast_kind) = if object.is::<ArrayIterator>() {
++        let prototype = context.intrinsics().objects().iterator_prototypes().array();
++        (prototype, ArrayIterator::next as NativeFunctionPointer, FAST_NEXT_ARRAY)
++    } else if object.is::<MapIterator>() {
++        let prototype = context.intrinsics().objects().iterator_prototypes().map();
++        (prototype, MapIterator::next as NativeFunctionPointer, FAST_NEXT_MAP)
++    } else if object.is::<SetIterator>() {
++        let prototype = context.intrinsics().objects().iterator_prototypes().set();
++        (prototype, SetIterator::next as NativeFunctionPointer, FAST_NEXT_SET)
++    } else if object.is::<StringIterator>() {
++        let prototype = context.intrinsics().objects().iterator_prototypes().string();
++        (prototype, StringIterator::next as NativeFunctionPointer, FAST_NEXT_STRING)
++    } else {
++        return None;
++    };
++    let iterator_proto = context.intrinsics().constructors().iterator().prototype();
++    let sym = PropertyKey::Symbol(JsSymbol::iterator());
++    let next_key = PropertyKey::from(js_string!("next"));
++    {
++        let borrowed = object.try_borrow().ok()?;
++        let properties = borrowed.properties();
++        if !borrowed
++            .prototype()
++            .is_some_and(|parent| JsObject::equals(&parent, &prototype))
++            || properties.shape.lookup(&sym).is_some()
++            || properties.shape.lookup(&next_key).is_some()
++        {
++            return None;
++        }
++    }
++    {
++        let borrowed = prototype.try_borrow().ok()?;
++        if !borrowed
++            .prototype()
++            .is_some_and(|parent| JsObject::equals(&parent, &iterator_proto))
++            || borrowed.properties().shape.lookup(&sym).is_some()
++        {
++            return None;
++        }
++    }
++    let next = intrinsic_next_method_value(&prototype, next_fn, context)?;
++    {
++        let borrowed = iterator_proto.try_borrow().ok()?;
++        let method = borrowed.properties().get_value_ref(&sym)?;
++        if !method
++            .with_object(|function| is_same_realm_fn_ptr(function, Iterator::identity, context))
++            .unwrap_or(false)
++        {
++            return None;
++        }
++    }
++    let pair_step = match fast_kind {
++        FAST_NEXT_MAP => object
++            .downcast_ref::<MapIterator>()
++            .is_some_and(|iter| iter.is_key_and_value()),
++        FAST_NEXT_SET => object
++            .downcast_ref::<SetIterator>()
++            .is_some_and(|iter| iter.is_key_and_value()),
++        _ => false,
++    };
++    Some(IteratorRecord::new_typed(object, next, fast_kind, pair_step))
++}
++
++/// Kitesurf: try the fast `GetIterator` paths for builtin values.
++#[inline(never)]
++pub(crate) fn fast_sync_iterator(value: &JsValue, context: &mut Context) -> Option<IteratorRecord> {
++    if let Some(record) = fast_dense_array_iterator(value, context) {
++        return Some(record);
++    }
++    if let Some(record) = fast_collection_iterator(value, context) {
++        return Some(record);
++    }
++    fast_iterator_iterator(value, context)
+ }
+
+ /// Kitesurf: build the intrinsic `StringIterator` directly for a pristine string primitive.
+ #[inline(never)]
+-fn fast_string_iterator(
+-    value: &JsValue,
+-    context: &mut Context,
+-) -> Option<(JsObject, JsValue)> {
++fn fast_string_iterator(value: &JsValue, context: &mut Context) -> Option<IteratorRecord> {
+     let string = value.with_string(JsString::clone)?;
+     let prototype = context.intrinsics().objects().iterator_prototypes().string();
+     let next = intrinsic_next_method_value(&prototype, StringIterator::next, context)?;
+     let iterator = StringIterator::create_string_iterator(string, context);
+-    Some((iterator, next))
++    Some(IteratorRecord::new_typed(
++        iterator,
++        next,
++        FAST_NEXT_STRING,
++        false,
++    ))
+ }
+
+ /// Kitesurf: build the intrinsic `MapIterator` directly for a pristine map iterator.
+ #[inline(never)]
+-fn fast_map_iterator(
+-    value: &JsValue,
+-    context: &mut Context,
+-) -> Option<(JsObject, JsValue)> {
++fn fast_map_iterator(value: &JsValue, context: &mut Context) -> Option<IteratorRecord> {
+     let object = value.as_object()?;
+     let map = object.downcast::<OrderedMap<JsValue>>().ok()?;
+     let prototype = context.intrinsics().objects().iterator_prototypes().map();
+     let next = intrinsic_next_method_value(&prototype, MapIterator::next, context)?;
+-    let iterator = MapIterator::create_map_iterator(map, PropertyNameKind::KeyAndValue, context)
+-        .into_object()?;
+-    Some((iterator, next))
++    let iterator =
++        MapIterator::create_map_iterator_object(map, PropertyNameKind::KeyAndValue, context);
++    Some(IteratorRecord::new_typed(iterator, next, FAST_NEXT_MAP, true))
+ }
+
+ /// Kitesurf: build the intrinsic `SetIterator` directly for a pristine set iterator.
+ #[inline(never)]
+-fn fast_set_iterator(
+-    value: &JsValue,
+-    context: &mut Context,
+-) -> Option<(JsObject, JsValue)> {
++fn fast_set_iterator(value: &JsValue, context: &mut Context) -> Option<IteratorRecord> {
+     let object = value.as_object()?;
+     let set = object.downcast::<OrderedSet>().ok()?;
+     let prototype = context.intrinsics().objects().iterator_prototypes().set();
+     let next = intrinsic_next_method_value(&prototype, SetIterator::next, context)?;
+-    let iterator = SetIterator::create_set_iterator(set, PropertyNameKind::Value, context)
+-        .into_object()?;
+-    Some((iterator, next))
++    let iterator = SetIterator::create_set_iterator_object(set, PropertyNameKind::Value, context);
++    Some(IteratorRecord::new_typed(iterator, next, FAST_NEXT_SET, false))
+ }
+
+ /// Kitesurf: `GetIteratorFromMethod` without calling the native factory or reading `next`
+@@ -595,13 +906,12 @@ fn fast_builtin_iterator(
+             return None;
+         }
+     };
+-    let (iterator, next) = match kind {
+-        0 => fast_array_iterator(value, context)?,
+-        1 => fast_string_iterator(value, context)?,
+-        2 => fast_map_iterator(value, context)?,
+-        _ => fast_set_iterator(value, context)?,
+-    };
+-    Some(IteratorRecord::new(iterator, next))
++    match kind {
++        0 => fast_array_iterator(value, context),
++        1 => fast_string_iterator(value, context),
++        2 => fast_map_iterator(value, context),
++        _ => fast_set_iterator(value, context),
++    }
+ }
+
+ /// Kitesurf: dispatch tags for `[[NextMethod]]` matching a built-in iterator's own `next`.
+@@ -666,6 +976,9 @@ pub struct IteratorRecord {
+     /// Kitesurf: cached dispatch tag for `[[NextMethod]]` being a built-in iterator's own `next`.
+     fast_kind: u8,
+
++    /// Kitesurf: whether a map or set iterator yields `[key, value]` pairs.
++    pair_step: bool,
++
+     /// The result of the last call to `next`.
+     last_result: IteratorResult,
+ }
+@@ -683,11 +996,32 @@ impl IteratorRecord {
+         } else {
+             fast_next_kind(&next_method)
+         };
++        let pair_step = match fast_kind {
++            FAST_NEXT_MAP => iterator
++                .downcast_ref::<MapIterator>()
++                .is_some_and(|iter| iter.is_key_and_value()),
++            FAST_NEXT_SET => iterator
++                .downcast_ref::<SetIterator>()
++                .is_some_and(|iter| iter.is_key_and_value()),
++            _ => false,
++        };
++        Self::new_typed(iterator, next_method, fast_kind, pair_step)
++    }
++
++    /// Kitesurf: creates a record whose caller already classified its `next` method.
++    #[must_use]
++    pub(crate) fn new_typed(
++        iterator: JsObject,
++        next_method: JsValue,
++        fast_kind: u8,
++        pair_step: bool,
++    ) -> Self {
+         Self {
+             iterator,
+             next_method,
+             done: false,
+             fast_kind,
++            pair_step,
+             // `IteratorValue` and `IteratorComplete` on a record that never stepped read
+             // `undefined` and `false`, which is what the empty result object gave them.
+             last_result: IteratorResult::Direct {
+@@ -753,6 +1087,35 @@ impl IteratorRecord {
+         Some(())
+     }
+
++    /// Kitesurf: whether a map or set key+value iterator can produce its next pair directly.
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    #[inline]
++    pub(crate) fn pair_step_ready(&self) -> bool {
++        self.pair_step && !self.done && self.direct_value().is_some()
++    }
++
++    /// Kitesurf: step a key+value map or set iterator, materializing its pair array directly.
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    #[inline(never)]
++    pub(crate) fn step_direct_pair(&mut self, context: &mut Context) -> bool {
++        let value = match self.fast_kind {
++            FAST_NEXT_MAP => self
++                .iterator
++                .downcast_mut::<MapIterator>()
++                .and_then(|mut iter| iter.direct_pair(context)),
++            FAST_NEXT_SET => self
++                .iterator
++                .downcast_mut::<SetIterator>()
++                .and_then(|mut iter| iter.direct_pair(context)),
++            _ => None,
++        };
++        if let Some(value) = value {
++            self.last_result = IteratorResult::Direct { value, done: false };
++            return true;
++        }
++        false
++    }
++
+     /// Kitesurf: copy a direct dense/typed prefix of a built-in array iterator into `out`.
+     pub(crate) fn drain_direct_values(&mut self, out: &mut ThinVec<JsValue>) -> bool {
+         if self.fast_kind != FAST_NEXT_ARRAY {
+diff --git a/src/builtins/iterable/tests.rs b/src/builtins/iterable/tests.rs
+index fc43aa5..bd2e8ee 100644
+--- a/src/builtins/iterable/tests.rs
++++ b/src/builtins/iterable/tests.rs
+@@ -1270,3 +1270,74 @@ fn for_in_fast_path_defers_to_proxies_and_primitives() {
+         })()
+     "#})]);
+ }
++
++#[test]
++fn builtin_iterator_fast_paths_respect_prototype_overrides() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const arrayIteratorProto = Object.getPrototypeOf([][Symbol.iterator]());
++            let returned = 0;
++            arrayIteratorProto.return = function () { returned++; return {}; };
++            const [a, b] = [1, 2];
++            delete arrayIteratorProto.return;
++            if (a !== 1 || b !== 2 || returned !== 1) return false;
++
++            let objectReturned = 0;
++            Object.prototype.return = function () { objectReturned++; return {}; };
++            const [c] = [3];
++            delete Object.prototype.return;
++            if (c !== 3 || objectReturned !== 1) return false;
++
++            const originalNext = arrayIteratorProto.next;
++            let nextCalls = 0;
++            arrayIteratorProto.next = function () { nextCalls++; return originalNext.call(this); };
++            const iterated = [];
++            for (const v of [1, 2]) iterated.push(v);
++            arrayIteratorProto.next = originalNext;
++            if (iterated.join() !== "1,2" || nextCalls !== 3) return false;
++
++            const iteratorProto = Object.getPrototypeOf(arrayIteratorProto);
++            const originalIterator = iteratorProto[Symbol.iterator];
++            let identityCalls = 0;
++            iteratorProto[Symbol.iterator] = function () { identityCalls++; return this; };
++            const vals = [...new Map([[1, 2]]).keys()];
++            iteratorProto[Symbol.iterator] = originalIterator;
++            if (vals.join() !== "1" || identityCalls !== 1) return false;
++
++            const originalMapIterator = Map.prototype[Symbol.iterator];
++            let mapCalls = 0;
++            Map.prototype[Symbol.iterator] = function () {
++                mapCalls++;
++                return originalMapIterator.call(this);
++            };
++            const pairs = [...new Map([["a", 1]])];
++            Map.prototype[Symbol.iterator] = originalMapIterator;
++            if (pairs.length !== 1 || pairs[0][0] !== "a" || mapCalls !== 1) return false;
++
++            const mapIteratorProto = Object.getPrototypeOf(new Map().entries());
++            const originalMapNext = mapIteratorProto.next;
++            let mapNextCalls = 0;
++            mapIteratorProto.next = function () {
++                mapNextCalls++;
++                return originalMapNext.call(this);
++            };
++            const vals2 = [...new Map([[7, 8]]).values()];
++            mapIteratorProto.next = originalMapNext;
++            if (vals2.join() !== "8" || mapNextCalls !== 2) return false;
++
++            let mapReturned = 0;
++            mapIteratorProto.return = function () { mapReturned++; return {}; };
++            for (const [k] of new Map([[1, 2]])) {
++                if (k !== 1) return false;
++                break;
++            }
++            delete mapIteratorProto.return;
++            if (mapReturned !== 1) return false;
++
++            const customIterator = [1, 2];
++            customIterator[Symbol.iterator] = function* () { yield 9; };
++            const [custom] = customIterator;
++            return custom === 9;
++        })()
++    "#})]);
++}
+diff --git a/src/builtins/map/map_iterator.rs b/src/builtins/map/map_iterator.rs
+index fed1c77..dcdc42e 100644
+--- a/src/builtins/map/map_iterator.rs
++++ b/src/builtins/map/map_iterator.rs
+@@ -91,6 +91,29 @@ impl MapIterator {
+         })
+     }
+
++    pub(crate) fn is_key_and_value(&self) -> bool {
++        matches!(self.iteration_kind, PropertyNameKind::KeyAndValue)
++    }
++
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    pub(crate) fn direct_pair(&mut self, context: &mut Context) -> Option<JsValue> {
++        let Self {
++            iterated_map,
++            cursor,
++            iteration_kind,
++        } = self;
++        if !matches!(iteration_kind, PropertyNameKind::KeyAndValue) {
++            return None;
++        }
++        let lock = iterated_map.as_ref()?;
++        let (key, value) = {
++            let entries = lock.0.try_borrow().ok()?;
++            let (key, value) = entries.data().next_entry(cursor)?;
++            (key.clone(), value.clone())
++        };
++        Some(Array::create_array_from_pair(key, value, context).into())
++    }
++
+     /// Abstract operation `CreateMapIterator( map, kind )`
+     ///
+     /// Creates a new iterator over the given map.
+@@ -104,17 +127,26 @@ impl MapIterator {
+         kind: PropertyNameKind,
+         context: &mut Context,
+     ) -> JsValue {
++        Self::create_map_iterator_object(map, kind, context).into()
++    }
++
++    /// Kitesurf: build a map iterator object using the cached prototype shape.
++    pub(crate) fn create_map_iterator_object(
++        map: JsObject<OrderedMap<JsValue>>,
++        kind: PropertyNameKind,
++        context: &mut Context,
++    ) -> JsObject {
+         let iter = Self {
+             iterated_map: Some(MapIteratorLock::new(map)),
+             cursor: Default::default(),
+             iteration_kind: kind,
+         };
+-        let map_iterator = JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            context.intrinsics().objects().iterator_prototypes().map(),
+-            iter,
+-        );
+-        map_iterator.into()
++        let shape = context
++            .intrinsics()
++            .objects()
++            .iterator_prototypes()
++            .map_instance_shape(context.root_shape());
++        JsObject::from_shared_shape_and_data(shape, iter).upcast()
+     }
+
+     /// %MapIteratorPrototype%.next( )
+diff --git a/src/builtins/map/mod.rs b/src/builtins/map/mod.rs
+index 1957960..1dcd745 100644
+--- a/src/builtins/map/mod.rs
++++ b/src/builtins/map/mod.rs
+@@ -291,6 +291,62 @@ fn map_has_receiver(this: &JsValue, key: &JsValue) -> JsResult<JsValue> {
+     Ok(present.into())
+ }
+
++/// Kitesurf: frame-free `Map.prototype.get` for the fast native call path.
++pub(crate) fn fast_map_get(this: &JsValue, key: &JsValue) -> Option<JsValue> {
++    this.with_object(|obj| {
++        obj.downcast_ref::<OrderedMap<JsValue>>()
++            .map(|map| map_get_entry(&map, key))
++    })
++    .flatten()
++}
++
++/// Kitesurf: frame-free `Map.prototype.has` for the fast native call path.
++pub(crate) fn fast_map_has(this: &JsValue, key: &JsValue) -> Option<bool> {
++    this.with_object(|obj| {
++        obj.downcast_ref::<OrderedMap<JsValue>>()
++            .map(|map| map.contains_key(key))
++    })
++    .flatten()
++}
++
++/// Kitesurf: frame-free `Map.prototype.set` for the fast native call path.
++pub(crate) fn fast_map_set_owned(
++    this: &JsValue,
++    mut key: JsValue,
++    value: JsValue,
++) -> Result<(), (JsValue, JsValue)> {
++    if key.is_negative_zero() {
++        key = JsValue::zero();
++    }
++    let mut key = Some(key);
++    let mut value = Some(value);
++    let inserted = this
++        .with_object(|obj| -> Option<()> {
++            let mut map = obj.downcast_mut::<OrderedMap<JsValue>>()?;
++            map.insert_owned(key.take()?, value.take()?);
++            Some(())
++        })
++        .flatten()
++        .is_some();
++    if inserted {
++        Ok(())
++    } else {
++        Err((
++            key.take().unwrap_or_else(JsValue::undefined),
++            value.take().unwrap_or_else(JsValue::undefined),
++        ))
++    }
++}
++
++/// Kitesurf: frame-free `Map.prototype.delete` for the fast native call path.
++pub(crate) fn fast_map_delete(this: &JsValue, key: &JsValue) -> Option<bool> {
++    this.with_object(|obj| {
++        obj.downcast_mut::<OrderedMap<JsValue>>()
++            .map(|mut map| map.remove(key).is_some())
++    })
++    .flatten()
++}
++
+ /// Kitesurf: `Map.prototype.set` receiver access.
+ #[inline(never)]
+ fn map_set_receiver(this: &JsValue, key: &JsValue, value: &JsValue) -> JsResult<JsValue> {
+@@ -363,11 +419,11 @@ fn map_get_or_insert_computed_call(
+ #[inline(never)]
+ fn map_for_each_call(
+     callback: &JsObject,
+-    this_arg: &JsValue,
+-    arguments: &[JsValue; 3],
++    this_arg: JsValue,
++    arguments: [JsValue; 3],
+     context: &mut Context,
+ ) -> JsResult<()> {
+-    callback.call(this_arg, arguments, context)?;
++    callback.call_with_owned_args(this_arg, arguments, context)?;
+     Ok(())
+ }
+
+@@ -843,18 +899,17 @@ impl Map {
+
+         // 4. Let entries be the List that is M.[[MapData]].
+         // 5. For each Record { [[Key]], [[Value]] } e of entries, do
+-        let mut arguments = [JsValue::undefined(), JsValue::undefined(), this.clone()];
++        let map_value = this.clone();
+         let mut cursor = Default::default();
+         loop {
+-            {
++            let arguments = {
+                 let entries = map.borrow();
+                 let Some((key, value)) = entries.data().next_entry(&mut cursor) else {
+                     break;
+                 };
+-                arguments[0] = value.clone();
+-                arguments[1] = key.clone();
+-            }
+-            map_for_each_call(&callback, this_arg, &arguments, context)?;
++                [value.clone(), key.clone(), map_value.clone()]
++            };
++            map_for_each_call(&callback, this_arg.clone(), arguments, context)?;
+         }
+
+         // 6. Return undefined.
+diff --git a/src/builtins/map/ordered_map.rs b/src/builtins/map/ordered_map.rs
+index b6c82dd..bd42ffd 100644
+--- a/src/builtins/map/ordered_map.rs
++++ b/src/builtins/map/ordered_map.rs
+@@ -28,6 +28,14 @@ pub(crate) enum MapKey {
+ fn hash_string<H: Hasher>(string: &JsString, state: &mut H) {
+     match string.variant() {
+         JsStrVariant::Latin1(bytes) => {
++            if bytes.len() <= 3 {
++                let mut word = u64::from(bytes.len() as u8) << 48;
++                for (index, &byte) in bytes.iter().enumerate() {
++                    word |= u64::from(byte) << (16 * index as u32);
++                }
++                state.write_u64(word);
++                return;
++            }
+             state.write_usize(bytes.len());
+             let (chunks, remainder) = bytes.as_chunks::<4>();
+             for chunk in chunks {
+@@ -46,6 +54,14 @@ fn hash_string<H: Hasher>(string: &JsString, state: &mut H) {
+             }
+         }
+         JsStrVariant::Utf16(units) => {
++            if units.len() <= 3 {
++                let mut word = u64::from(units.len() as u8) << 48;
++                for (index, &unit) in units.iter().enumerate() {
++                    word |= u64::from(unit) << (16 * index as u32);
++                }
++                state.write_u64(word);
++                return;
++            }
+             state.write_usize(units.len());
+             let (chunks, remainder) = units.as_chunks::<4>();
+             for &[a, b, c, d] in chunks {
+@@ -74,6 +90,10 @@ fn hash_string<H: Hasher>(string: &JsString, state: &mut H) {
+ /// path, and normalizing zero and NaN keeps equal keys on the same hash.
+ #[inline]
+ fn hash_key<H: Hasher>(key: &JsValue, state: &mut H) {
++    if let Some(integer) = key.as_integer32() {
++        state.write_u32(integer as u32);
++        return;
++    }
+     if let Some(number) = key.as_number() {
+         if (number as i32) as f64 == number {
+             state.write_u32(number as i32 as u32);
+@@ -82,15 +102,19 @@ fn hash_key<H: Hasher>(key: &JsValue, state: &mut H) {
+         } else {
+             state.write_u64(number.to_bits());
+         }
+-    } else if key.with_string(|string| hash_string(string, state)).is_none()
+-        && key.with_object(|object| object.hash(state)).is_none()
+-    {
+-        key.hash(state);
++        return;
++    }
++    if key.with_string(|string| hash_string(string, state)).is_some() {
++        return;
+     }
++    if key.with_object(|object| object.hash(state)).is_some() {
++        return;
++    }
++    key.hash(state);
+ }
+
+ /// `SameValueZero` for two keys, avoiding `JsValue::variant` handle clones.
+-#[inline]
++#[inline(always)]
+ fn same_value_zero(a: &JsValue, b: &JsValue) -> bool {
+     if let Some(x) = a.as_integer32() {
+         return match b.as_integer32() {
+@@ -103,12 +127,24 @@ fn same_value_zero(a: &JsValue, b: &JsValue) -> bool {
+             .as_number()
+             .is_some_and(|y| x == y || (x.is_nan() && y.is_nan()));
+     }
+-    if let Some(result) = a.with_string(|x| b.with_string(|y| x == y)) {
+-        return result == Some(true);
++    if a.is_string() {
++        return a
++            .with_string(|x| b.with_string(|y| x == y))
++            .flatten()
++            == Some(true);
+     }
+-    if let Some(result) = a.with_object(|x| b.with_object(|y| JsObject::equals(x, y))) {
+-        return result == Some(true);
++    if a.is_object() {
++        return a
++            .with_object(|x| b.with_object(|y| JsObject::equals(x, y)))
++            .flatten()
++            == Some(true);
+     }
++    same_value_zero_rest(a, b)
++}
++
++/// `SameValueZero` for booleans, nullish values, symbols and bigints.
++#[inline(never)]
++fn same_value_zero_rest(a: &JsValue, b: &JsValue) -> bool {
+     if let Some(x) = a.as_boolean() {
+         return b.as_boolean() == Some(x);
+     }
+@@ -339,6 +375,22 @@ impl<V> OrderedMap<V> {
+         }
+     }
+
++    /// Inserts an owned key, moving it into the table when it is new.
++    pub(crate) fn insert_owned(&mut self, key: JsValue, value: V) {
++        self.maybe_compact();
++        let key_ref = MapKeyRef(&key);
++        let hash = self.map.hasher().hash_one(&key_ref);
++        match self.map.raw_entry_mut_v1().from_key_hashed_nocheck(hash, &key_ref) {
++            RawEntryMut::Occupied(mut entry) => {
++                entry.insert(Some(value));
++            }
++            RawEntryMut::Vacant(entry) => {
++                drop(key_ref);
++                entry.insert_hashed_nocheck(hash, MapKey::Key(key), Some(value));
++            }
++        }
++    }
++
+     /// Inserts an owned key-value pair into a map that has no placeholders to compact.
+     pub(crate) fn insert_fresh(&mut self, key: JsValue, value: V) -> Option<V> {
+         self.map.insert(MapKey::Key(key), Some(value)).flatten()
+@@ -625,4 +677,33 @@ mod tests {
+         assert_eq!(map.full_len(), 6);
+         assert_eq!(map.len(), 6);
+     }
++
++    /// Short Latin1 and UTF-16 strings hash and compare alike, including packed lengths.
++    #[test]
++    fn short_strings_share_key_hashes_and_owned_inserts_update() {
++        use crate::{JsString, JsValue};
++        use boa_string::JsStr;
++
++        for text in ["a", "a\u{00E9}", "a\u{00E9}b"] {
++            let latin1 = JsString::from(text);
++            let units: Vec<u16> = text.encode_utf16().collect();
++            let utf16 = JsString::from(JsStr::utf16(&units));
++            let mut map = OrderedMap::new();
++            assert!(map.insert(JsValue::new(utf16), 1).is_none());
++            assert_eq!(map.get(&JsValue::new(latin1)), Some(&1));
++        }
++
++        let mut map = OrderedMap::new();
++        map.insert_owned(JsValue::new(1), 10);
++        map.insert_owned(JsValue::new(2), 20);
++        map.insert_owned(JsValue::new(1), 30);
++        assert_eq!(map.len(), 2);
++        assert_eq!(map.get(&JsValue::new(1)), Some(&30));
++        assert_eq!(
++            map.iter()
++                .map(|(key, _)| key.as_number().expect("number key"))
++                .collect::<Vec<_>>(),
++            [1.0, 2.0]
++        );
++    }
+ }
+diff --git a/src/builtins/map/tests.rs b/src/builtins/map/tests.rs
+index 9c7c405..79a0571 100644
+--- a/src/builtins/map/tests.rs
++++ b/src/builtins/map/tests.rs
+@@ -659,3 +659,66 @@ fn for_each_observes_live_additions_and_deletions() {
+         TestAction::assert("!map.has(2) && map.get(3) === 'c2'"),
+     ]);
+ }
++
++#[test]
++fn fast_map_methods_preserve_results_errors_and_arguments() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            const map = new Map();
++            if (map.get() !== undefined || map.has() !== false) return false;
++            if (map.set() !== map || !map.has(undefined) || map.get(undefined) !== undefined) {
++                return false;
++            }
++            if (!map.delete(undefined) || map.has(undefined)) return false;
++            map.set(-0, "z");
++            map.set(NaN, "nan");
++            if (!Object.is(Array.from(map.keys())[0], 0)) return false;
++            if (map.get(0) !== "z" || map.get(-0) !== "z" || map.get(NaN) !== "nan") return false;
++            if (!map.has(NaN) || !map.delete(NaN) || map.get(NaN) !== undefined) return false;
++            map.set("k", 1, 2);
++            if (map.get("k", 2) !== 1) return false;
++            const obj = {};
++            map.set(obj, "o");
++            if (map.get({}) !== undefined || map.get(obj) !== "o") return false;
++            if (!map.delete(obj) || map.has(obj)) return false;
++
++            const sub = new (class extends Map {})();
++            if (sub.set(1, 2) !== sub || sub.size !== 1) return false;
++
++            let threw = 0;
++            for (const method of ["get", "has", "set", "delete"]) {
++                try { Map.prototype[method].call({}, 1); }
++                catch (e) {
++                    if (!(e instanceof TypeError)) return false;
++                    if (!e.message.includes("Map.prototype." + method)) return false;
++                    threw++;
++                }
++            }
++            if (threw !== 4) return false;
++
++            const proxy = new Proxy(map, {});
++            try { Map.prototype.get.call(proxy, "k"); return false; }
++            catch (e) { if (!(e instanceof TypeError)) return false; }
++
++            const m2 = new Map([[1, "a"], [2, "b"], [3, "c"]]);
++            const seen = [];
++            for (const [k, v] of m2) {
++                seen.push(k + v);
++                if (k === 1) m2.delete(2);
++                if (k === 3) m2.set(4, "d");
++            }
++            if (seen.join() !== "1a,3c,4d") return false;
++
++            const m3 = new Map([[1, "a"]]);
++            const ctx = { tag: "t" };
++            let argsOk = true, thisOk = true, feSum = 0;
++            m3.forEach(function (v, k, m) {
++                if (arguments.length !== 3 || m !== m3 || v === k) argsOk = false;
++                if (this !== ctx) thisOk = false;
++                feSum += k + v.length;
++                if (k === 1) m3.set(2, "bb");
++            }, ctx);
++            return argsOk && thisOk && feSum === 6;
++        })()
++    "#})]);
++}
+diff --git a/src/builtins/set/mod.rs b/src/builtins/set/mod.rs
+index 076f486..1286112 100644
+--- a/src/builtins/set/mod.rs
++++ b/src/builtins/set/mod.rs
+@@ -486,11 +486,13 @@ impl BuiltInConstructor for Set {
+ #[inline(never)]
+ fn set_for_each_call(
+     callback: &JsObject,
+-    this_arg: &JsValue,
+-    arguments: &[JsValue],
++    this_arg: JsValue,
++    arguments: [JsValue; 3],
+     context: &mut Context,
+ ) -> JsResult<()> {
+-    callback.call(this_arg, arguments, context).map(|_| ())
++    callback
++        .call_with_owned_args(this_arg, arguments, context)
++        .map(|_| ())
+ }
+
+ /// Kitesurf: call a `Set`-like record's `has` method.
+@@ -737,6 +739,45 @@ fn difference_keys(
+     Ok(())
+ }
+
++/// Kitesurf: frame-free `Set.prototype.add` for the fast native call path.
++pub(crate) fn fast_set_add_owned(this: &JsValue, mut value: JsValue) -> Result<(), JsValue> {
++    if value.is_negative_zero() {
++        value = JsValue::zero();
++    }
++    let mut slot = Some(value);
++    let added = this
++        .with_object(|obj| -> Option<()> {
++            let mut set = obj.downcast_mut::<OrderedSet>()?;
++            set.add_owned(slot.take()?);
++            Some(())
++        })
++        .flatten()
++        .is_some();
++    if added {
++        Ok(())
++    } else {
++        Err(slot.take().unwrap_or_else(JsValue::undefined))
++    }
++}
++
++/// Kitesurf: frame-free `Set.prototype.has` for the fast native call path.
++pub(crate) fn fast_set_has(this: &JsValue, value: &JsValue) -> Option<bool> {
++    this.with_object(|obj| {
++        obj.downcast_ref::<OrderedSet>()
++            .map(|set| set.contains(value))
++    })
++    .flatten()
++}
++
++/// Kitesurf: frame-free `Set.prototype.delete` for the fast native call path.
++pub(crate) fn fast_set_delete(this: &JsValue, value: &JsValue) -> Option<bool> {
++    this.with_object(|obj| {
++        obj.downcast_mut::<OrderedSet>()
++            .map(|mut set| set.delete(value))
++    })
++    .flatten()
++}
++
+ /// Kitesurf: `Set.prototype.add` receiver access.
+ #[inline(never)]
+ fn set_add_receiver(this: &JsValue, value: &JsValue) -> JsResult<JsValue> {
+@@ -1044,7 +1085,7 @@ impl Set {
+
+         let _lock = SetLock::new(&obj);
+         let this_arg = args.get_or_undefined(1);
+-        let mut arguments = [JsValue::undefined(), JsValue::undefined(), this.clone()];
++        let set_value = this.clone();
+
+         // 4. Let entries be S.[[SetData]].
+         // 5. Let numEntries be the number of elements in entries.
+@@ -1053,9 +1094,8 @@ impl Set {
+             let Some(value) = obj.borrow().data().next_entry(&mut cursor).cloned() else {
+                 break;
+             };
+-            arguments[0] = value.clone();
+-            arguments[1] = value;
+-            set_for_each_call(&callback_fn, this_arg, &arguments, context)?;
++            let arguments = [value.clone(), value, set_value.clone()];
++            set_for_each_call(&callback_fn, this_arg.clone(), arguments, context)?;
+         }
+
+         // 8. Return undefined.
+diff --git a/src/builtins/set/ordered_set.rs b/src/builtins/set/ordered_set.rs
+index 17c6bd5..984fd64 100644
+--- a/src/builtins/set/ordered_set.rs
++++ b/src/builtins/set/ordered_set.rs
+@@ -122,6 +122,21 @@ impl OrderedSet {
+         }
+     }
+
++    /// Inserts an owned value, moving it into the set when it is new.
++    pub(crate) fn add_owned(&mut self, value: JsValue) -> bool {
++        self.maybe_compact();
++        let key_ref = MapKeyRef(&value);
++        let hash = self.inner.hasher().hash_one(&key_ref);
++        match self.inner.raw_entry_mut_v1().from_key_hashed_nocheck(hash, &key_ref) {
++            RawEntryMut::Occupied(_) => false,
++            RawEntryMut::Vacant(entry) => {
++                drop(key_ref);
++                entry.insert_hashed_nocheck(hash, MapKey::Key(value), ());
++                true
++            }
++        }
++    }
++
+     /// Kitesurf: bound retained placeholders when an insert runs outside iteration.
+     #[inline]
+     fn maybe_compact(&mut self) {
+diff --git a/src/builtins/set/set_iterator.rs b/src/builtins/set/set_iterator.rs
+index cdf1642..537bc45 100644
+--- a/src/builtins/set/set_iterator.rs
++++ b/src/builtins/set/set_iterator.rs
+@@ -86,6 +86,28 @@ impl SetIterator {
+         entries.data().next_entry(&mut self.cursor).cloned()
+     }
+
++    pub(crate) fn is_key_and_value(&self) -> bool {
++        matches!(self.iteration_kind, PropertyNameKind::KeyAndValue)
++    }
++
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    pub(crate) fn direct_pair(&mut self, context: &mut Context) -> Option<JsValue> {
++        let Self {
++            iterated_set,
++            cursor,
++            iteration_kind,
++        } = self;
++        if !matches!(iteration_kind, PropertyNameKind::KeyAndValue) {
++            return None;
++        }
++        let lock = iterated_set.as_ref()?;
++        let element = {
++            let entries = lock.0.try_borrow().ok()?;
++            entries.data().next_entry(cursor)?.clone()
++        };
++        Some(Array::create_array_from_pair(element.clone(), element, context).into())
++    }
++
+     /// Abstract operation `CreateSetIterator( set, kind )`
+     ///
+     /// Creates a new iterator over the given set.
+@@ -99,16 +121,29 @@ impl SetIterator {
+         kind: PropertyNameKind,
+         context: &Context,
+     ) -> JsValue {
+-        let set_iterator = JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            context.intrinsics().objects().iterator_prototypes().set(),
++        Self::create_set_iterator_object(set, kind, context).into()
++    }
++
++    /// Kitesurf: build a set iterator object using the cached prototype shape.
++    pub(crate) fn create_set_iterator_object(
++        set: JsObject<OrderedSet>,
++        kind: PropertyNameKind,
++        context: &Context,
++    ) -> JsObject {
++        let shape = context
++            .intrinsics()
++            .objects()
++            .iterator_prototypes()
++            .set_instance_shape(context.root_shape());
++        JsObject::from_shared_shape_and_data(
++            shape,
+             Self {
+                 iterated_set: Some(SetIteratorLock::new(set)),
+                 cursor: Default::default(),
+                 iteration_kind: kind,
+             },
+-        );
+-        set_iterator.into()
++        )
++        .upcast()
+     }
+
+     /// %SetIteratorPrototype%.next( )
+diff --git a/src/builtins/set/tests.rs b/src/builtins/set/tests.rs
+index afb07b3..9ae9951 100644
+--- a/src/builtins/set/tests.rs
++++ b/src/builtins/set/tests.rs
+@@ -723,3 +723,60 @@ fn for_each_observes_live_additions_and_deletions() {
+         TestAction::assert("!set.has(2) && set.has(4)"),
+     ]);
+ }
++
++#[test]
++fn fast_set_methods_preserve_results_errors_and_arguments() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            const set = new Set();
++            if (set.has() !== false) return false;
++            if (set.add() !== set || !set.has(undefined)) return false;
++            if (!set.delete(undefined) || set.has(undefined)) return false;
++            set.add(-0);
++            set.add(NaN);
++            set.add(0);
++            const values = Array.from(set);
++            if (set.size !== 2 || !Object.is(values[0], 0) || Object.is(values[0], -0)) {
++                return false;
++            }
++            if (!set.has(NaN) || !set.delete(NaN) || set.has(NaN)) return false;
++            set.add(7, 8);
++            if (!set.has(7)) return false;
++
++            const sub = new (class extends Set {})();
++            if (sub.add(1) !== sub || sub.size !== 1) return false;
++
++            let threw = 0;
++            for (const method of ["add", "has", "delete"]) {
++                try { Set.prototype[method].call({}, 1); }
++                catch (e) {
++                    if (!(e instanceof TypeError)) return false;
++                    if (!e.message.includes("Set.prototype." + method)) return false;
++                    threw++;
++                }
++            }
++            if (threw !== 3) return false;
++
++            const proxy = new Proxy(set, {});
++            try { Set.prototype.has.call(proxy, 7); return false; }
++            catch (e) { if (!(e instanceof TypeError)) return false; }
++
++            const live = new Set([1]);
++            const ctx = { tag: "t" };
++            const seen = [];
++            let argsOk = true, thisOk = true;
++            live.forEach(function (a, b, s) {
++                if (arguments.length !== 3 || a !== b || s !== live) argsOk = false;
++                if (this !== ctx) thisOk = false;
++                seen.push(a);
++                if (a === 1) live.add(2);
++            }, ctx);
++            if (!argsOk || !thisOk || seen.join() !== "1,2") return false;
++
++            const pairs = [...new Set([5, 6]).entries()];
++            return pairs.length === 2 && pairs[0] !== pairs[1] &&
++                pairs[0][0] === 5 && pairs[0][1] === 5 &&
++                pairs[1][0] === 6 && pairs[1][1] === 6;
++        })()
++    "#})]);
++}
+diff --git a/src/builtins/string/string_iterator.rs b/src/builtins/string/string_iterator.rs
+index 4da9f5c..fa3e8f2 100644
+--- a/src/builtins/string/string_iterator.rs
++++ b/src/builtins/string/string_iterator.rs
+@@ -51,13 +51,13 @@ impl IntrinsicObject for StringIterator {
+ impl StringIterator {
+     /// Create a new `StringIterator`.
+     pub(crate) fn create_string_iterator(string: JsString, context: &mut Context) -> JsObject {
+-        JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            context
+-                .intrinsics()
+-                .objects()
+-                .iterator_prototypes()
+-                .string(),
++        let shape = context
++            .intrinsics()
++            .objects()
++            .iterator_prototypes()
++            .string_instance_shape(context.root_shape());
++        JsObject::from_shared_shape_and_data(
++            shape,
+             Self {
+                 string,
+                 next_index: 0,
+diff --git a/src/context/intrinsics.rs b/src/context/intrinsics.rs
+index c722bdb..a2b5553 100644
+--- a/src/context/intrinsics.rs
++++ b/src/context/intrinsics.rs
+@@ -509,6 +509,7 @@ fn standard_constructor(index: usize, root_shape: Option<&RootShape>) -> Standar
+                 name: js_string!(),
+                 constructor: Some(crate::builtins::function::ConstructorKind::Base),
+                 realm: None,
++                fast: crate::native_function::FastNativeKind::None,
+             },
+         )
+         .upcast();
+diff --git a/src/native_function/mod.rs b/src/native_function/mod.rs
+index 5abc8a1..b26c7c9 100644
+--- a/src/native_function/mod.rs
++++ b/src/native_function/mod.rs
+@@ -32,6 +32,19 @@ use crate::{
+ /// A call with a handful of arguments fills a fixed array on the stack.
+ const SMALL_ARGUMENTS: usize = 4;
+
++/// Kitesurf: hot `Map`/`Set` methods with pure, frame-free call paths.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum FastNativeKind {
++    None,
++    MapGet,
++    MapHas,
++    MapSet,
++    MapDelete,
++    SetAdd,
++    SetHas,
++    SetDelete,
++}
++
+ /// A cold general native call with more arguments splits a `Vec` off the stack.
+ const GENERAL_SMALL_ARGUMENTS: usize = 4;
+
+@@ -92,6 +105,9 @@ pub struct NativeFunctionObject {
+
+     /// The [`Realm`] in which the function is defined, or `None` if the realm is uninitialized.
+     pub(crate) realm: Option<Realm>,
++
++    /// Kitesurf: the frame-free fast path kind for this builtin, if any.
++    pub(crate) fast: FastNativeKind,
+ }
+
+ // SAFETY: this traces all fields that need to be traced by the GC.
+@@ -301,6 +317,42 @@ impl NativeFunction {
+         }
+     }
+
++    /// Kitesurf: classify a small set of hot builtin methods once at function creation.
++    pub(crate) fn fast_kind(&self) -> FastNativeKind {
++        let Inner::PointerFn(f) = self.inner else {
++            return FastNativeKind::None;
++        };
++        let map = crate::builtins::map::Map::get as NativeFunctionPointer;
++        if std::ptr::fn_addr_eq(f, map) {
++            return FastNativeKind::MapGet;
++        }
++        let map = crate::builtins::map::Map::has as NativeFunctionPointer;
++        if std::ptr::fn_addr_eq(f, map) {
++            return FastNativeKind::MapHas;
++        }
++        let map = crate::builtins::map::Map::set as NativeFunctionPointer;
++        if std::ptr::fn_addr_eq(f, map) {
++            return FastNativeKind::MapSet;
++        }
++        let map = crate::builtins::map::Map::delete as NativeFunctionPointer;
++        if std::ptr::fn_addr_eq(f, map) {
++            return FastNativeKind::MapDelete;
++        }
++        let set = crate::builtins::set::Set::add as NativeFunctionPointer;
++        if std::ptr::fn_addr_eq(f, set) {
++            return FastNativeKind::SetAdd;
++        }
++        let set = crate::builtins::set::Set::has as NativeFunctionPointer;
++        if std::ptr::fn_addr_eq(f, set) {
++            return FastNativeKind::SetHas;
++        }
++        let set = crate::builtins::set::Set::delete as NativeFunctionPointer;
++        if std::ptr::fn_addr_eq(f, set) {
++            return FastNativeKind::SetDelete;
++        }
++        FastNativeKind::None
++    }
++
+     /// Kitesurf: whether this function is exactly `function`, so a caller can tell that a
+     /// dispatch it is about to make would land in the same pointer.
+     #[inline]
+@@ -564,10 +616,11 @@ pub(crate) fn native_function_call(
+                     .is_none_or(|realm| realm == context.realm())
+                     && argument_count <= SMALL_ARGUMENTS =>
+             {
+-                (
+-                    false,
+-                    Some((*f, native.constructor.is_some(), native.name.clone_ref())),
+-                )
++                let fast = native.fast;
++                let is_constructor = native.constructor.is_some();
++                let name = (fast == FastNativeKind::None || is_constructor)
++                    .then(|| native.name.clone_ref());
++                (false, Some((*f, is_constructor, name, fast)))
+             }
+             _ => (false, None),
+         }
+@@ -577,22 +630,143 @@ pub(crate) fn native_function_call(
+         return native_function_call_prototype_call(obj, argument_count, context);
+     }
+
+-    if let Some((function, is_constructor, name)) = pointer_function {
++    if let Some((function, is_constructor, name, fast)) = pointer_function {
+         if is_constructor {
+             return native_function_call_pointer_constructor(
+                 obj,
+                 function,
+-                name,
++                name.expect("constructors keep their native name"),
+                 argument_count,
+                 context,
+             );
+         }
+-        return native_function_call_pointer(function, name, argument_count, context);
++        if fast != FastNativeKind::None {
++            return native_function_call_fast(fast, obj, function, argument_count, context);
++        }
++
++        return native_function_call_pointer(
++            function,
++            name.expect("pointer natives keep their native name"),
++            argument_count,
++            context,
++        );
+     }
+
+     native_function_call_slow(obj, argument_count, context)
+ }
+
++/// Kitesurf: run the generic pointer native path, cloning its name for the shadow frame.
++#[inline(never)]
++fn native_function_call_fast_fallback(
++    obj: &JsObject,
++    function: NativeFunctionPointer,
++    argument_count: usize,
++    context: &mut Context,
++) -> JsResult<CallValue> {
++    let name = obj
++        .downcast_ref::<NativeFunctionObject>()
++        .expect("the object should be a native function object")
++        .name
++        .clone_ref();
++    native_function_call_pointer(
++        function,
++        name,
++        argument_count,
++        &mut InternalMethodCallContext::new(context),
++    )
++}
++
++/// Kitesurf: call a pure `Map`/`Set` method without its shadow frame or argument buffer.
++#[inline(never)]
++fn native_function_call_fast(
++    fast: FastNativeKind,
++    obj: &JsObject,
++    function: NativeFunctionPointer,
++    argument_count: usize,
++    context: &mut Context,
++) -> JsResult<CallValue> {
++    if argument_count > 2 || context.runtime_limits_exceeded() {
++        return native_function_call_fast_fallback(obj, function, argument_count, context);
++    }
++
++    let (this, callee, mut args) = {
++        let mut args = [const { JsValue::undefined() }; 2];
++        for slot in args.iter_mut().take(argument_count).rev() {
++            *slot = context.vm.stack.pop();
++        }
++        let callee = context.vm.stack.pop();
++        let this = context.vm.stack.pop();
++        (this, callee, args)
++    };
++
++    if matches!(fast, FastNativeKind::MapSet | FastNativeKind::SetAdd) {
++        let empty = || [const { JsValue::undefined() }; 2];
++        let done = match fast {
++            FastNativeKind::MapSet => {
++                let [key, value] = std::mem::replace(&mut args, empty());
++                match crate::builtins::map::fast_map_set_owned(&this, key, value) {
++                    Ok(()) => true,
++                    Err((key, value)) => {
++                        args = [key, value];
++                        false
++                    }
++                }
++            }
++            _ => {
++                let [value, other] = std::mem::replace(&mut args, empty());
++                match crate::builtins::set::fast_set_add_owned(&this, value) {
++                    Ok(()) => true,
++                    Err(value) => {
++                        args = [value, other];
++                        false
++                    }
++                }
++            }
++        };
++        if done {
++            drop(callee);
++            context.vm.stack.push(this);
++            return Ok(CallValue::Complete);
++        }
++        context.vm.stack.push(this);
++        context.vm.stack.push(callee);
++        for slot in args.into_iter().take(argument_count) {
++            context.vm.stack.push(slot);
++        }
++        return native_function_call_fast_fallback(obj, function, argument_count, context);
++    }
++
++    let result = match fast {
++        FastNativeKind::MapGet => crate::builtins::map::fast_map_get(&this, &args[0]),
++        FastNativeKind::MapHas => crate::builtins::map::fast_map_has(&this, &args[0]).map(JsValue::from),
++        FastNativeKind::MapDelete => {
++            crate::builtins::map::fast_map_delete(&this, &args[0]).map(JsValue::from)
++        }
++        FastNativeKind::SetHas => crate::builtins::set::fast_set_has(&this, &args[0]).map(JsValue::from),
++        FastNativeKind::SetDelete => {
++            crate::builtins::set::fast_set_delete(&this, &args[0]).map(JsValue::from)
++        }
++        FastNativeKind::MapSet | FastNativeKind::SetAdd | FastNativeKind::None => unreachable!(),
++    };
++
++    match result {
++        Some(value) => {
++            drop(callee);
++            drop(this);
++            context.vm.stack.push(value);
++            Ok(CallValue::Complete)
++        }
++        None => {
++            context.vm.stack.push(this);
++            context.vm.stack.push(callee);
++            for slot in args.into_iter().take(argument_count) {
++                context.vm.stack.push(slot);
++            }
++            native_function_call_fast_fallback(obj, function, argument_count, context)
++        }
++    }
++}
++
+ /// Drops the live values in a native call's argument buffer.
+ ///
+ /// Out of line so `native_function_call_pointer` carries one small loop instead of the
+diff --git a/src/object/builtins/jsfunction.rs b/src/object/builtins/jsfunction.rs
+index c1bc9d1..9afbfbc 100644
+--- a/src/object/builtins/jsfunction.rs
++++ b/src/object/builtins/jsfunction.rs
+@@ -136,6 +136,7 @@ impl JsFunction {
+                     name: js_string!(),
+                     constructor: constructor.then_some(ConstructorKind::Base),
+                     realm: None,
++                    fast: crate::native_function::FastNativeKind::None,
+                 },
+             ),
+         }
+diff --git a/src/object/mod.rs b/src/object/mod.rs
+index d08865c..591e35c 100644
+--- a/src/object/mod.rs
++++ b/src/object/mod.rs
+@@ -458,12 +458,14 @@ impl<'realm> FunctionObjectBuilder<'realm> {
+     /// Build the function object.
+     #[must_use]
+     pub fn build(self) -> JsFunction {
++        let fast = self.function.fast_kind();
+         let object = self.realm.intrinsics().templates().function().create(
+             NativeFunctionObject {
+                 f: self.function,
+                 name: self.name.clone(),
+                 constructor: self.constructor,
+                 realm: Some(self.realm.clone()),
++                fast,
+             },
+             vec![self.length.into(), self.name.into()],
+         );
+@@ -907,11 +909,13 @@ impl<'ctx> ConstructorBuilder<'ctx> {
+         };
+
+         let constructor = {
++            let fast = self.function.fast_kind();
+             let data = NativeFunctionObject {
+                 f: self.function,
+                 name: self.name.clone(),
+                 constructor: self.kind,
+                 realm: Some(self.context.realm().clone()),
++                fast,
+             };
+             let internal_methods = data.internal_methods();
+             let mut constructor = Object {
+diff --git a/src/object/operations.rs b/src/object/operations.rs
+index 29501fc..f72fcdf 100644
+--- a/src/object/operations.rs
++++ b/src/object/operations.rs
+@@ -653,6 +653,23 @@ impl JsObject {
+         self.call_prepared(argument_count, context)
+     }
+
++    /// Kitesurf: calls the object, moving pre-built argument values onto the stack.
++    #[track_caller]
++    #[inline(always)]
++    pub(crate) fn call_with_owned_args<const N: usize>(
++        &self,
++        this: JsValue,
++        args: [JsValue; N],
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        context.vm.stack.push(this);
++        context.vm.stack.push(self.clone());
++        for arg in args {
++            context.vm.stack.push(arg);
++        }
++        self.call_prepared(N, context)
++    }
++
+     // apply can populate the actual call slots while borrowing its source,
+     // but must release that borrow before the callee can run.
+     #[track_caller]
+diff --git a/src/value/operations.rs b/src/value/operations.rs
+index 1e58f0a..66d851d 100644
+--- a/src/value/operations.rs
++++ b/src/value/operations.rs
+@@ -92,9 +92,34 @@ fn concat_js_strings(
+ /// Concatenates a string with a trailing formatted integer32, out of line so
+ /// `add_strings_fast` keeps a small stack frame.
+ #[inline(never)]
+-fn concat_string_then_i32(string: &JsString, integer: i32) -> JsValue {
++fn concat_string_then_i32(
++    string: &JsString,
++    integer: i32,
++    joins: &mut crate::vm::StringJoins,
++) -> JsValue {
+     let mut buffer = [0u8; I32_ASCII_MAX_LEN];
+     let digits = format_i32_ascii(integer, &mut buffer);
++    let joined = string.len().saturating_add(digits.len());
++    if (1..=64).contains(&joined) {
++        let misses = joins.int_misses;
++        joins.int_misses = misses.wrapping_add(1);
++        if misses < 8 {
++            let found = joins
++                .int_entries
++                .iter()
++                .flatten()
++                .find(|(left, number, _)| *number == integer && left == string)
++                .map(|(_, _, value)| value.clone());
++            if let Some(value) = found {
++                joins.int_misses = 0;
++                return JsValue::from(value);
++            }
++            let result = JsString::concat(string.as_str(), JsStr::latin1(digits));
++            joins.int_entries[1] = joins.int_entries[0].take();
++            joins.int_entries[0] = Some((string.clone(), integer, result.clone()));
++            return JsValue::from(result);
++        }
++    }
+     JsValue::from(JsString::concat(string.as_str(), JsStr::latin1(digits)))
+ }
+
+@@ -280,7 +305,7 @@ impl JsValue {
+
+         if let Some(integer) = other.as_integer32()
+             && let Some(joined) = self.with_string(|string| {
+-                concat_string_then_i32(string, integer)
++                concat_string_then_i32(string, integer, joins)
+             })
+         {
+             return Some(joined);
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index bf5d86e..655cbab 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -411,6 +411,8 @@ fn lookup_object_literal_plan(
+ pub(crate) struct StringJoins {
+     pub(crate) entries: [Option<(JsString, JsString, JsString)>; 2],
+     pub(crate) misses: u8,
++    pub(crate) int_entries: [Option<(JsString, i32, JsString)>; 2],
++    pub(crate) int_misses: u8,
+ }
+
+ /// Virtual Machine.
+@@ -1658,24 +1660,6 @@ fn declarative_binding_in_frame(
+     env.get(binding)
+ }
+
+-/// Calls a native function from `run_loop` without the `[[Call]]` vtable dispatch.
+-///
+-/// `native_function_call` is large, so it stays out of line like `function_call`;
+-/// the win is skipping the handler-table and vtable `call_indirect`s, not inlining its body.
+-#[cfg(not(any(feature = "fuzz", feature = "trace")))]
+-#[inline(never)]
+-fn call_native_function(
+-    callee: &JsObject,
+-    argument_count: usize,
+-    context: &mut Context,
+-) -> JsResult<CallValue> {
+-    crate::native_function::native_function_call(
+-        callee,
+-        argument_count,
+-        &mut InternalMethodCallContext::new(context),
+-    )
+-}
+-
+ /// Runs a `Proxy`'s `[[Call]]` from `run_loop` without the `CallValue::Pending` wrapper.
+ ///
+ /// `proxy_exotic_call` is private to the proxy module, so this reaches it through the callee's
+@@ -1734,16 +1718,13 @@ pub(crate) fn numeric_comparator(cmp: &JsObject) -> Option<bool> {
+     let func = cmp.downcast_ref::<crate::builtins::function::OrdinaryFunction>()?;
+     let code = &func.code;
+     let flags = code.flags.get();
+-    if !flags.contains(CodeBlockFlags::KS_RAN)
+-        || flags.intersects(
+-            CodeBlockFlags::IS_CLASS_CONSTRUCTOR
+-                | CodeBlockFlags::HAS_BINDING_IDENTIFIER
+-                | CodeBlockFlags::HAS_FUNCTION_SCOPE
+-                | CodeBlockFlags::IS_ASYNC
+-                | CodeBlockFlags::IS_GENERATOR,
+-        )
+-        || code.bytecode.is_packed()
+-        || !code.resident_body()?.handlers.is_empty()
++    if flags.intersects(
++        CodeBlockFlags::IS_CLASS_CONSTRUCTOR
++            | CodeBlockFlags::HAS_BINDING_IDENTIFIER
++            | CodeBlockFlags::HAS_FUNCTION_SCOPE
++            | CodeBlockFlags::IS_ASYNC
++            | CodeBlockFlags::IS_GENERATOR,
++    ) || !code.body().handlers.is_empty()
+     {
+         return None;
+     }
+@@ -2625,7 +2606,11 @@ fn invoke_at(
+             }
+             if callee.is::<NativeFunctionObject>() {
+                 let frame_depth = context.vm.frames.len();
+-                let result = call_native_function(&callee, argument_count, context);
++                let result = crate::native_function::native_function_call(
++                    &callee,
++                    argument_count,
++                    &mut InternalMethodCallContext::new(context),
++                );
+                 drop(callee);
+                 if matches!(result, Ok(CallValue::Complete))
+                     && context.vm.frames.len() == frame_depth
+@@ -4196,6 +4181,51 @@ fn run_outlined_opcode(
+     }
+ }
+
++/// Out-of-line `GetIterator` fast path so `IteratorRecord` stays off `run_loop`'s stack.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn fast_get_iterator(context: &mut Context, rp: usize, raw: &[u8], next: usize) -> usize {
++    let (src, next_pc) = <RegisterOperand as SafeDecode>::safe_decode(raw, next);
++    let value = context.register_at(rp, src.into()).clone();
++    if let Some(iterator) = crate::builtins::iterable::fast_sync_iterator(&value, context) {
++        context.vm.frame_mut().iterators.push(iterator);
++        return next_pc;
++    }
++    NO_BYTECODE_END
++}
++
++/// Out-of-line `IteratorReturn` fast path so iterator cleanup stays off `run_loop`'s stack.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn fast_iterator_return(context: &mut Context, rp: usize, raw: &[u8], next: usize) -> usize {
++    let ((_value, called), next_pc) =
++        <(RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
++    let fast = match context.vm.frame().iterators.last() {
++        Some(record) => {
++            record.done() || crate::builtins::iterable::iterator_return_missing(record, context)
++        }
++        None => true,
++    };
++    if fast {
++        context.vm.frame_mut().iterators.pop();
++        context.set_register_at(rp, called.into(), false.into());
++        return next_pc;
++    }
++    NO_BYTECODE_END
++}
++
++/// Out-of-line `IteratorNext` pair-step helper so `IteratorRecord` stays off `run_loop`'s stack.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn fast_iterator_next_pair(context: &mut Context) -> bool {
++    let Some(mut iterator) = context.vm.frame_mut().iterators.pop() else {
++        return false;
++    };
++    let stepped = iterator.step_direct_pair(context);
++    context.vm.frame_mut().iterators.push(iterator);
++    stepped
++}
++
+ /// Prototype-chain fallback for `this_fast`, kept out of `run_loop`'s stack frame.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(never)]
+@@ -4203,7 +4233,7 @@ fn this_proto_slot(
+     obj: &JsObject,
+     shape: &crate::object::shape::Shape,
+     ic: &InlineCache,
+-    slot: Option<Slot>,
++    slot: Option<crate::object::shape::slot::Slot>,
+ ) -> Option<JsValue> {
+     if let Some(slot) = slot {
+         if slot
+@@ -5743,7 +5773,34 @@ impl Context {
+                             }
+                             continue 'frame;
+                         }
++                        Opcode::GetIterator => {
++                            let end = fast_get_iterator(self, rp, raw, next);
++                            if end != NO_BYTECODE_END {
++                                pc = end;
++                                continue 'inner;
++                            }
++                        }
++                        Opcode::IteratorReturn => {
++                            let end = fast_iterator_return(self, rp, raw, next);
++                            if end != NO_BYTECODE_END {
++                                pc = end;
++                                continue 'inner;
++                            }
++                        }
+                         Opcode::IteratorNext => {
++                            let pair = self
++                                .vm
++                                .frame()
++                                .iterators
++                                .last()
++                                .is_some_and(|iterator| iterator.pair_step_ready());
++                            if pair {
++                                if !fast_iterator_next_pair(self) {
++                                    break 'fast;
++                                }
++                                pc = next;
++                                continue 'inner;
++                            }
+                             let Some(iterator) = self.vm.frame_mut().iterators.last_mut() else {
+                                 break 'fast;
+                             };
+diff --git a/src/vm/opcode/iteration/iterator.rs b/src/vm/opcode/iteration/iterator.rs
+index 5e7845b..a2dd2d4 100644
+--- a/src/vm/opcode/iteration/iterator.rs
++++ b/src/vm/opcode/iteration/iterator.rs
+@@ -320,6 +320,11 @@ impl IteratorReturn {
+             return Ok(());
+         }
+
++        if crate::builtins::iterable::iterator_return_missing(&record, context) {
++            context.vm.set_register(called.into(), false.into());
++            return Ok(());
++        }
++
+         let Some(ret) = record
+             .iterator()
+             .get_method(js_string!("return"), context)?

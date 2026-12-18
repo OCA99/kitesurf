@@ -1,0 +1,2782 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 23:38:15 +0000
+Subject: [PATCH] fast_compile,object,vm: support classes/try/switch in fast
+ compiler and cache for..in/this.x
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/object/for_in_iterator.rs | 100 +++-
+ src/builtins/object/tests.rs           |  48 ++
+ src/fast_compile/arena.rs              |  40 ++
+ src/fast_compile/emit.rs               | 736 +++++++++++++++++++++++--
+ src/fast_compile/lexer.rs              |  33 ++
+ src/fast_compile/mod.rs                |   2 +
+ src/fast_compile/parser.rs             | 548 ++++++++++++++++--
+ src/fast_compile/tests/classes_try.rs  | 321 +++++++++++
+ src/vm/mod.rs                          |  93 +++-
+ src/vm/tests.rs                        |  91 +++
+ 10 files changed, 1880 insertions(+), 132 deletions(-)
+ create mode 100644 src/fast_compile/tests/classes_try.rs
+
+diff --git a/src/builtins/object/for_in_iterator.rs b/src/builtins/object/for_in_iterator.rs
+index 0dfba1e..b19cb7b 100644
+--- a/src/builtins/object/for_in_iterator.rs
++++ b/src/builtins/object/for_in_iterator.rs
+@@ -15,7 +15,7 @@ use crate::{
+             InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS,
+             has_ordinary_get_own_property,
+         },
+-        shape::slot::SlotAttributes,
++        shape::{Shape, slot::SlotAttributes},
+     },
+     property::PropertyKey,
+ };
+@@ -121,15 +121,20 @@ impl ForInKey {
+ pub(crate) struct ForInIterator {
+     object: JsValue,
+     visited_keys: VisitedKeys,
+-    remaining_keys: VecDeque<ForInKey>,
++    remaining_keys: VecDeque<(ForInKey, Option<bool>)>,
+     /// Kitesurf: dense indexed keys snapshot as a range instead of queued entries.
+     dense_next: u32,
+     dense_end: u32,
++    /// Shared shape whose table keys in `remaining_keys` carry a cached enumerability.
++    queued_shape: Option<Shape>,
+     object_was_visited: bool,
+     /// The first object's own keys are unique, so the visited check starts at its prototype.
+     check_visited: bool,
+ }
+
++/// A queued key and, for a shared-shape table snapshot, its cached enumerability.
++type QueuedForInKey = (ForInKey, Option<bool>);
++
+ /// Kitesurf: type error for a non-`ForInIterator` receiver.
+ #[cold]
+ #[inline(never)]
+@@ -152,25 +157,33 @@ fn has_ordinary_own_property_enumeration(object: &JsObject) -> bool {
+ /// Kitesurf: snapshot the object's own property keys for `ForInIterator`.
+ #[inline(never)]
+ fn collect_for_in_own_keys(
+-    remaining_keys: &mut VecDeque<ForInKey>,
++    remaining_keys: &mut VecDeque<QueuedForInKey>,
+     dense_next: &mut u32,
+     dense_end: &mut u32,
++    queued_shape: &mut Option<Shape>,
+     object_was_visited: &mut bool,
+     object: &JsObject,
+     context: &mut Context,
+ ) -> JsResult<()> {
+     if has_ordinary_own_property_enumeration(object) {
+-        collect_ordinary_for_in_own_keys(remaining_keys, dense_next, dense_end, object);
++        collect_ordinary_for_in_own_keys(
++            remaining_keys,
++            dense_next,
++            dense_end,
++            queued_shape,
++            object,
++        );
+         *object_was_visited = true;
+         return Ok(());
+     }
+     *dense_next = 0;
+     *dense_end = 0;
++    *queued_shape = None;
+     let keys = object.__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
+     remaining_keys.reserve(keys.len());
+     for k in keys {
+         if let Some(key) = ForInKey::from_property_key(k) {
+-            remaining_keys.push_back(key);
++            remaining_keys.push_back((key, None));
+         }
+     }
+     *object_was_visited = true;
+@@ -180,13 +193,15 @@ fn collect_for_in_own_keys(
+ /// Kitesurf: snapshot own keys directly from the property map when it is authoritative.
+ #[inline(never)]
+ fn collect_ordinary_for_in_own_keys(
+-    remaining_keys: &mut VecDeque<ForInKey>,
++    remaining_keys: &mut VecDeque<QueuedForInKey>,
+     dense_next: &mut u32,
+     dense_end: &mut u32,
++    queued_shape: &mut Option<Shape>,
+     object: &JsObject,
+ ) {
+     let borrowed = object.borrow();
+     let properties = borrowed.properties();
++    *queued_shape = None;
+     let shared_count = properties
+         .shape
+         .as_shared()
+@@ -210,14 +225,20 @@ fn collect_ordinary_for_in_own_keys(
+         if shared_count == 0 {
+             return;
+         }
++        *queued_shape = Some(properties.shape.clone());
+         remaining_keys.reserve(shared_count);
+         let table = shared.property_table().inner().borrow();
+-        for (key, _) in &table.keys[..shared_count] {
++        for (key, slot) in &table.keys[..shared_count] {
+             match key {
+-                PropertyKey::String(string) => remaining_keys
+-                    .push_back(ForInKey::String(string.clone_ref())),
+-                PropertyKey::Index(index) => remaining_keys
+-                    .push_back(ForInKey::Index(index.get())),
++                PropertyKey::String(string) => {
++                    remaining_keys.push_back((
++                        ForInKey::String(string.clone_ref()),
++                        Some(slot.attributes.contains(SlotAttributes::ENUMERABLE)),
++                    ));
++                }
++                PropertyKey::Index(index) => {
++                    remaining_keys.push_back((ForInKey::Index(index.get()), None));
++                }
+                 PropertyKey::Symbol(_) => {}
+             }
+         }
+@@ -226,7 +247,7 @@ fn collect_ordinary_for_in_own_keys(
+         remaining_keys.reserve(keys.len());
+         for key in keys {
+             if let Some(key) = ForInKey::from_property_key(key) {
+-                remaining_keys.push_back(key);
++                remaining_keys.push_back((key, None));
+             }
+         }
+     }
+@@ -235,13 +256,13 @@ fn collect_ordinary_for_in_own_keys(
+ /// Kitesurf: push sparse indexed keys for `for..in` in ascending order.
+ #[inline(never)]
+ fn push_sparse_for_in_indexes(
+-    remaining: &mut VecDeque<ForInKey>,
++    remaining: &mut VecDeque<QueuedForInKey>,
+     indexes: impl Iterator<Item = u32>,
+ ) {
+     let mut indexes: Vec<u32> = indexes.collect();
+     indexes.sort_unstable();
+     for index in indexes {
+-        remaining.push_back(ForInKey::Index(index));
++        remaining.push_back((ForInKey::Index(index), None));
+     }
+ }
+
+@@ -339,16 +360,34 @@ fn for_in_accept_visited_key(
+ fn pop_for_in_key(
+     dense_next: &mut u32,
+     dense_end: u32,
+-    remaining_keys: &mut VecDeque<ForInKey>,
+-) -> Option<ForInKey> {
++    remaining_keys: &mut VecDeque<QueuedForInKey>,
++) -> Option<QueuedForInKey> {
+     if *dense_next < dense_end {
+         let index = *dense_next;
+         *dense_next += 1;
+-        return Some(ForInKey::Index(index));
++        return Some((ForInKey::Index(index), None));
+     }
+     remaining_keys.pop_front()
+ }
+
++/// Kitesurf: cached own-property enumerability for a shared-shape table key.
++#[inline]
++fn cached_property_enumerable(
++    object: &JsObject,
++    cached_shape: &Option<Shape>,
++    cached: Option<bool>,
++) -> Option<bool> {
++    let cached_shape = cached_shape.as_ref()?;
++    let cached = cached?;
++    let borrowed = object.try_borrow().ok()?;
++    let shape = &borrowed.properties().shape;
++    if shape.is_shared() && shape.to_addr_usize() == cached_shape.to_addr_usize() {
++        Some(cached)
++    } else {
++        None
++    }
++}
++
+ /// Boxes the iterator data so the object layout stays small.
+ #[inline(never)]
+ fn box_for_in_iterator(object: JsValue) -> Box<ForInIterator> {
+@@ -375,6 +414,7 @@ impl ForInIterator {
+             remaining_keys: VecDeque::default(),
+             dense_next: 0,
+             dense_end: 0,
++            queued_shape: None,
+             object_was_visited: false,
+             check_visited: false,
+         }
+@@ -432,6 +472,7 @@ impl ForInIterator {
+             remaining_keys,
+             dense_next,
+             dense_end,
++            queued_shape,
+             object_was_visited,
+             check_visited,
+         } = &mut **iterator;
+@@ -448,13 +489,18 @@ impl ForInIterator {
+                     remaining_keys,
+                     dense_next,
+                     dense_end,
++                    queued_shape,
+                     &current,
+                 );
+                 *object_was_visited = true;
+             }
+-            while let Some(key) = pop_for_in_key(dense_next, *dense_end, remaining_keys) {
+-                let property_key = key.to_property_key();
+-                let Some(enumerable) = ordinary_property_enumerable(&current, &property_key) else {
++            while let Some((key, cached)) = pop_for_in_key(dense_next, *dense_end, remaining_keys) {
++                let enumerable = cached_property_enumerable(&current, queued_shape, cached)
++                .or_else(|| {
++                    let property_key = key.to_property_key();
++                    ordinary_property_enumerable(&current, &property_key)
++                });
++                let Some(enumerable) = enumerable else {
+                     continue;
+                 };
+                 if !enumerable {
+@@ -498,6 +544,7 @@ impl ForInIterator {
+             remaining_keys,
+             dense_next,
+             dense_end,
++            queued_shape,
+             object_was_visited,
+             check_visited,
+         } = &mut **iterator;
+@@ -515,12 +562,13 @@ impl ForInIterator {
+                     remaining_keys,
+                     dense_next,
+                     dense_end,
++                    queued_shape,
+                     object_was_visited,
+                     &current,
+                     context,
+                 )?;
+             }
+-            while let Some(key) = pop_for_in_key(dense_next, *dense_end, remaining_keys) {
++            while let Some((key, cached)) = pop_for_in_key(dense_next, *dense_end, remaining_keys) {
+                 if !ordinary && *check_visited {
+                     let visited = match &key {
+                         ForInKey::String(string) => for_in_key_visited(visited_keys, string),
+@@ -533,10 +581,16 @@ impl ForInIterator {
+                         continue;
+                     }
+                 }
+-                let property_key = key.to_property_key();
+                 let enumerable = if ordinary {
+-                    ordinary_property_enumerable(&current, &property_key)
++                    match cached_property_enumerable(&current, queued_shape, cached) {
++                        Some(enumerable) => Some(enumerable),
++                        None => {
++                            let property_key = key.to_property_key();
++                            ordinary_property_enumerable(&current, &property_key)
++                        }
++                    }
+                 } else {
++                    let property_key = key.to_property_key();
+                     for_in_exotic_own_property_enumerable(&current, &property_key, context)?
+                 };
+                 let Some(enumerable) = enumerable else {
+diff --git a/src/builtins/object/tests.rs b/src/builtins/object/tests.rs
+index 6d20ff0..e72c92f 100644
+--- a/src/builtins/object/tests.rs
++++ b/src/builtins/object/tests.rs
+@@ -670,6 +670,54 @@ fn for_in_visits_an_enumerable_key_added_to_object_prototype() {
+     ]);
+ }
+
++#[test]
++fn for_in_cached_shared_shape_enumerability_tracks_mutation_and_shadowing() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const object = {
++                a: 1, b: 2, c: 3, d: 4, e: 5,
++                f: 6, g: 7, h: 8, i: 9, j: 10,
++            };
++            const keys = [];
++            for (const key in object) {
++                keys.push(key);
++                if (key === "a") {
++                    delete object.d;
++                    object.added = 11;
++                    Object.defineProperty(object, "g", { enumerable: false });
++                    Object.defineProperty(object, "b", { enumerable: true });
++                }
++            }
++            if (keys.join(",") !== "a,b,c,e,f,h,i,j") return false;
++
++            const proto = { shared: 1 };
++            Object.defineProperty(proto, "hidden", {
++                value: 2, enumerable: false,
++            });
++            const child = Object.create(proto);
++            child.own = 1;
++            child.a = 2;
++            child.b = 3;
++            child.c = 4;
++            child.d = 5;
++            child.e = 6;
++            child.f = 7;
++            child.g = 8;
++            const shadowed = [];
++            for (const key in child) {
++                shadowed.push(key);
++                if (key === "own") {
++                    proto.later = 3;
++                    Object.defineProperty(child, "shared", {
++                        value: 9, enumerable: false, configurable: true,
++                    });
++                }
++            }
++            return shadowed.join(",") === "own,a,b,c,d,e,f,g,shared,later";
++        })()
++    "#})]);
++}
++
+ #[test]
+ fn for_in_ignores_symbol_keys() {
+     run_test_actions([
+diff --git a/src/fast_compile/arena.rs b/src/fast_compile/arena.rs
+index 9f16f61..bbcd196 100644
+--- a/src/fast_compile/arena.rs
++++ b/src/fast_compile/arena.rs
+@@ -63,6 +63,9 @@ pub mod etag {
+     pub const MEMBER: u8 = 21;
+     pub const INDEX: u8 = 22;
+     pub const BIGINT: u8 = 23;
++    pub const SUPER_CALL: u8 = 24;
++    pub const SUPER_PROPERTY: u8 = 25;
++    pub const PRIVATE_MEMBER: u8 = 26;
+ }
+
+ /// Binary/logical operator codes.
+@@ -219,6 +222,22 @@ pub mod stag {
+     pub const BREAK: u8 = 13;
+     pub const CONTINUE: u8 = 14;
+     pub const THROW: u8 = 15;
++    pub const SWITCH: u8 = 16;
++    pub const TRY: u8 = 17;
++}
++
++#[derive(Clone, Copy, Default)]
++pub struct SwitchCase {
++    pub cond: u32,
++    pub body_head: u32,
++}
++
++#[derive(Clone, Copy, Default)]
++pub struct TryData {
++    pub try_block: u32,
++    pub catch_param: u32,
++    pub catch_block: u32,
++    pub finally_block: u32,
+ }
+
+ #[derive(Clone, Copy, Default)]
+@@ -318,6 +337,16 @@ pub mod fnkind {
+     pub const ARROW: u8 = 2;
+     pub const METHOD: u8 = 3;
+     pub const CTOR: u8 = 4;
++    pub const FIELD_INIT: u8 = 5;
++}
++
++/// Class element kinds stored in [`ClassMethod::kind`].
++pub mod ckind {
++    pub const METHOD: u8 = 0;
++    pub const GET: u8 = 1;
++    pub const SET: u8 = 2;
++    pub const FIELD: u8 = 3;
++    pub const PRIVATE_FIELD: u8 = 4;
+ }
+
+ /// Binding kinds.
+@@ -350,6 +379,8 @@ pub struct FnData {
+     pub name: u32,
+     pub kind: u8,
+     pub strict: u8,
++    pub derived: u8,
++    pub uses_super: u8,
+     pub has_rest: u16,
+     pub scope: u32,
+     pub body_scope: u32,
+@@ -368,6 +399,8 @@ impl Default for FnData {
+             name: NONE,
+             kind: fnkind::ORDINARY,
+             strict: 0,
++            derived: 0,
++            uses_super: 0,
+             has_rest: 0,
+             scope: NONE,
+             body_scope: NONE,
+@@ -389,6 +422,7 @@ pub struct ClassData {
+     pub name_binding: u32,
+     pub outer_binding: u32,
+     pub ctor: u32,
++    pub heritage: u32,
+     pub methods_start: u32,
+     pub methods_len: u32,
+ }
+@@ -401,6 +435,7 @@ impl Default for ClassData {
+             name_binding: NONE,
+             outer_binding: NONE,
+             ctor: NONE,
++            heritage: NONE,
+             methods_start: 0,
+             methods_len: 0,
+         }
+@@ -412,6 +447,7 @@ pub struct ClassMethod {
+     pub fn_id: u32,
+     pub name: u32,
+     pub is_static: bool,
++    pub kind: u8,
+ }
+
+ #[derive(Clone, Copy, Default)]
+@@ -478,6 +514,8 @@ pub struct Arena {
+     pub classes: Vec<ClassData>,
+     pub cmethods: Vec<ClassMethod>,
+     pub for_data: Vec<ForData>,
++    pub switch_cases: Vec<SwitchCase>,
++    pub try_data: Vec<TryData>,
+     pub scopes: Vec<FastScope>,
+     pub bindings: Vec<FastBinding>,
+     pub syms: Vec<Sym>,
+@@ -504,6 +542,8 @@ impl Arena {
+         self.classes.clear();
+         self.cmethods.clear();
+         self.for_data.clear();
++        self.switch_cases.clear();
++        self.try_data.clear();
+         self.scopes.clear();
+         self.bindings.clear();
+         self.syms.clear();
+diff --git a/src/fast_compile/emit.rs b/src/fast_compile/emit.rs
+index 5cbc608..780a66a 100644
+--- a/src/fast_compile/emit.rs
++++ b/src/fast_compile/emit.rs
+@@ -147,8 +147,21 @@ impl<'a, 'i> Analyzer<'a, 'i> {
+             | etag::FALSE
+             | etag::NULL
+             | etag::REGEX
+-            | etag::FUNCTION
+-            | etag::CLASS => {}
++            | etag::FUNCTION => {}
++            etag::CLASS => {
++                let cd = self.arena.classes[n.x[0] as usize];
++                if cd.heritage != NONE {
++                    self.walk_expr(cd.heritage, scope, depth + 1)?;
++                }
++            }
++            etag::SUPER_CALL => {
++                let start = n.x[0] as usize;
++                let len = n.x[1] as usize;
++                for i in start..start + len {
++                    let arg = self.arena.items[i];
++                    self.walk_expr(arg, scope, depth + 1)?;
++                }
++            }
+             etag::ARRAY => {
+                 let start = n.x[0] as usize;
+                 let len = n.x[1] as usize;
+@@ -167,9 +180,12 @@ impl<'a, 'i> Analyzer<'a, 'i> {
+                     self.walk_expr(value, scope, depth + 1)?;
+                 }
+             }
+-            etag::UNARY | etag::UPDATE | etag::MEMBER => {
++            etag::UNARY | etag::UPDATE | etag::MEMBER | etag::PRIVATE_MEMBER => {
+                 self.walk_expr(n.x[0], scope, depth + 1)?;
+             }
++            etag::SUPER_PROPERTY => {
++                self.mark_this();
++            }
+             etag::BINARY | etag::ASSIGN => {
+                 self.walk_expr(n.x[0], scope, depth + 1)?;
+                 self.walk_expr(n.x[1], scope, depth + 1)?;
+@@ -213,7 +229,13 @@ impl<'a, 'i> Analyzer<'a, 'i> {
+         }
+         let n = self.arena.stmts[id as usize];
+         match n.tag {
+-            stag::EMPTY | stag::BREAK | stag::CONTINUE | stag::FUNC_DECL | stag::CLASS_DECL => {}
++            stag::EMPTY | stag::BREAK | stag::CONTINUE | stag::FUNC_DECL => {}
++            stag::CLASS_DECL => {
++                let cd = self.arena.classes[n.x[0] as usize];
++                if cd.heritage != NONE {
++                    self.walk_expr(cd.heritage, scope, depth + 1)?;
++                }
++            }
+             stag::EXPR => self.walk_expr(n.x[0], scope, 0)?,
+             stag::VAR | stag::LET | stag::CONST => {
+                 self.walk_exprs_decl(n.x[0], n.x[1], scope)?;
+@@ -263,6 +285,29 @@ impl<'a, 'i> Analyzer<'a, 'i> {
+                 }
+             }
+             stag::THROW => self.walk_expr(n.x[0], scope, 0)?,
++            stag::SWITCH => {
++                let start = n.x[1] as usize;
++                let len = n.x[2] as usize;
++                let inner = n.x[3];
++                self.walk_expr(n.x[0], scope, 0)?;
++                for i in start..start + len {
++                    let case = self.arena.switch_cases[i];
++                    if case.cond != NONE {
++                        self.walk_expr(case.cond, inner, 0)?;
++                    }
++                    self.walk_stmts(case.body_head, inner, inner, depth + 1)?;
++                }
++            }
++            stag::TRY => {
++                let data = self.arena.try_data[n.x[0] as usize];
++                self.walk_stmt(data.try_block, scope, depth + 1)?;
++                if data.catch_block != NONE {
++                    self.walk_stmt(data.catch_block, scope, depth + 1)?;
++                }
++                if data.finally_block != NONE {
++                    self.walk_stmt(data.finally_block, scope, depth + 1)?;
++                }
++            }
+             _ => return Err(()),
+         }
+         Ok(())
+@@ -404,7 +449,14 @@ pub fn analyze(
+                 cur = b.next;
+             }
+         }
+-        let needs_env = bindings_escape || (s.kind == skind::FUNCTION && s.requires_this != 0);
++        let fn_needs_scope = if s.kind == skind::FUNCTION && s.function != SCRIPT_FN {
++            let f = arena.fns[s.function as usize];
++            f.derived != 0 || f.uses_super != 0 || f.kind == fnkind::FIELD_INIT
++        } else {
++            false
++        };
++        let needs_env = bindings_escape
++            || (s.kind == skind::FUNCTION && (s.requires_this != 0 || fn_needs_scope));
+         arena.scopes[id].needs_env = u8::from(needs_env);
+         if needs_env {
+             let parent_obj = if parent_handle == NONE {
+@@ -471,9 +523,31 @@ struct LoopJumps {
+     env_depth: u32,
+     use_expr: bool,
+     iterator: bool,
++    switch: bool,
++    finally_depth: usize,
+     breaks: Vec<Address>,
+ }
+
++const ROUTE_RETURN: u8 = 0;
++const ROUTE_BREAK: u8 = 1;
++const ROUTE_CONTINUE: u8 = 2;
++
++struct FinallyRoute {
++    kind: u8,
++    target_loop: u32,
++    remaining: Vec<u32>,
++    env_depth: u32,
++    jump_label: Address,
++}
++
++struct FinallyFrame {
++    rethrow: Register,
++    jump_index: Register,
++    env_depth: u32,
++    in_finally: bool,
++    routes: Vec<FinallyRoute>,
++}
++
+ /// Per-codeblock direct emitter.
+ struct Emitter<'a, 'i> {
+     arena: &'a mut Arena,
+@@ -501,6 +575,7 @@ struct Emitter<'a, 'i> {
+     flags: CodeBlockFlags,
+     env_depth: u32,
+     loops: Vec<LoopJumps>,
++    finally_frames: Vec<FinallyFrame>,
+     break_pool: Vec<Vec<Address>>,
+     const_cache: Vec<(BindingId, u32)>,
+     handlers: Vec<Handler>,
+@@ -598,6 +673,7 @@ impl<'a, 'i> Emitter<'a, 'i> {
+
+     #[inline(never)]
+     fn build_source_map(&mut self, final_pc: u32, path: SourcePath) -> SourceMap {
++        self.map_entries.sort_by_key(|entry| entry.start);
+         let end_entry = self
+             .map_entries
+             .last()
+@@ -1032,7 +1108,10 @@ impl<'a, 'i> Emitter<'a, 'i> {
+             | etag::REGEX
+             | etag::CALL
+             | etag::NEW
++            | etag::SUPER_CALL
++            | etag::SUPER_PROPERTY
+             | etag::MEMBER
++            | etag::PRIVATE_MEMBER
+             | etag::INDEX => true,
+             etag::BINARY => matches!(
+                 n.flags,
+@@ -1092,7 +1171,7 @@ impl<'a, 'i> Emitter<'a, 'i> {
+                 binop::COMMA => self.expr_can_store_directly_in_local(n.x[1]),
+                 _ => false,
+             },
+-            etag::MEMBER | etag::INDEX => true,
++            etag::MEMBER | etag::INDEX | etag::PRIVATE_MEMBER | etag::SUPER_PROPERTY => true,
+             etag::COND => {
+                 self.expr_can_store_directly_in_local(n.x[1])
+                     && self.expr_can_store_directly_in_local(n.x[2])
+@@ -1135,7 +1214,10 @@ impl<'a, 'i> Emitter<'a, 'i> {
+             etag::FUNCTION => false,
+             etag::CLASS => true,
+             etag::ASSIGN => true,
+-            etag::MEMBER => self.expr_may_write_ident(n.x[0], target, next),
++            etag::MEMBER | etag::PRIVATE_MEMBER => {
++                self.expr_may_write_ident(n.x[0], target, next)
++            }
++            etag::SUPER_PROPERTY => true,
+             etag::INDEX => {
+                 self.expr_may_write_ident(n.x[0], target, next)
+                     || self.expr_may_write_ident(n.x[1], target, next)
+@@ -1382,10 +1464,13 @@ impl<'a, 'i> Emitter<'a, 'i> {
+                 }
+             }
+             etag::MEMBER => self.emit_member_get(expr, dst),
++            etag::PRIVATE_MEMBER => self.emit_private_member_get(n, dst),
++            etag::SUPER_PROPERTY => self.emit_super_property(n, dst),
+             etag::INDEX => self.emit_index_get(expr, dst),
+             etag::BINARY => self.emit_binary(expr, dst),
+             etag::ASSIGN => self.emit_assign(expr, dst),
+             etag::CALL | etag::NEW => self.emit_call(expr, CallDest::Register(dst)),
++            etag::SUPER_CALL => self.emit_super_call(n, dst),
+             etag::UNARY => self.emit_unary(expr, dst),
+             etag::UPDATE => self.emit_update(expr, dst, false),
+             etag::COND => self.emit_conditional(expr, dst),
+@@ -1907,6 +1992,22 @@ impl<'a, 'i> Emitter<'a, 'i> {
+                     }
+                 });
+             }
++            etag::PRIVATE_MEMBER => {
++                let target = ln.x[0];
++                let sym = ln.x[1];
++                let object = self.alloc();
++                self.emit_expr(target, &object);
++                let idx = self.get_or_insert_name(self.sym(sym));
++                self.emit_simple_property_value(rhs, dst, |this2, value_op| {
++                    let value = Register::persistent(u32::from(value_op));
++                    this2.bytecode.emit_set_private_field(
++                        value.variable(),
++                        object.variable(),
++                        idx.into(),
++                    );
++                });
++                self.dealloc(object);
++            }
+             etag::MEMBER => {
+                 let target = ln.x[0];
+                 let sym = self.sym(ln.x[1]);
+@@ -2425,6 +2526,64 @@ impl<'a, 'i> Emitter<'a, 'i> {
+     }
+
+     #[inline(never)]
++    fn emit_private_member_get(&mut self, n: ExprNode, dst: &Register) {
++        let object = self.alloc();
++        self.emit_expr(n.x[0], &object);
++        let idx = self.get_or_insert_name(self.sym(n.x[1]));
++        self.bytecode
++            .emit_get_private_field(dst.variable(), object.variable(), idx.into());
++        self.dealloc(object);
++    }
++
++    fn emit_super_object(&mut self, receiver: &Register, value: &Register) {
++        self.bytecode.emit_this(receiver.variable());
++        self.bytecode.emit_get_function_object(value.variable());
++        self.bytecode.emit_get_home_object(value.variable());
++        let r1 = self.alloc();
++        self.bytecode.emit_store_null(r1.variable());
++        let skip_move = self.next_loc();
++        self.bytecode
++            .emit_jump_if_not_equal(DUMMY, r1.variable(), value.variable());
++        self.bytecode.emit_move(r1.variable(), receiver.variable());
++        self.bytecode.emit_is_object(r1.variable());
++        let skip_eval = self.jump_if_false(&r1);
++        self.dealloc(r1);
++        self.bytecode.emit_move(value.variable(), receiver.variable());
++        self.patch_jump(skip_move);
++        self.bytecode.emit_get_prototype(value.variable());
++        self.patch_jump(skip_eval);
++    }
++
++    fn emit_super_property(&mut self, n: ExprNode, dst: &Register) {
++        let receiver = self.alloc();
++        let object = self.alloc();
++        self.emit_super_object(&receiver, &object);
++        let sym = self.sym(n.x[0]);
++        self.emit_get_property_by_name(dst, Some(&receiver), &object, sym);
++        self.dealloc(object);
++        self.dealloc(receiver);
++    }
++
++    fn emit_super_call(&mut self, n: ExprNode, dst: &Register) {
++        let args_start = n.x[0] as usize;
++        let args_len = n.x[1] as usize;
++        let value = self.alloc();
++        self.bytecode.emit_get_function_object(value.variable());
++        self.bytecode.emit_get_prototype(value.variable());
++        self.push_from_register(&CallFrame::undefined_register());
++        self.push_from_register(&value);
++        self.dealloc(value);
++        self.with_pos(n.pos(), |this| {
++            for i in args_start..args_start + args_len {
++                let arg = this.arena.items[i];
++                this.compile_expr_to_stack(arg);
++            }
++            this.bytecode.emit_super_call((args_len as u32).into());
++            this.emit_pop_into_register(dst);
++            this.bytecode.emit_bind_this_value(dst.variable());
++        });
++    }
++
+     fn emit_call(&mut self, expr: ExprId, dest: CallDest) {
+         let n = self.arena.exprs[expr as usize];
+         let is_new = n.tag == etag::NEW;
+@@ -2434,6 +2593,19 @@ impl<'a, 'i> Emitter<'a, 'i> {
+         if !is_new {
+             let c = self.arena.exprs[callee as usize];
+             match c.tag {
++                etag::SUPER_PROPERTY => {
++                    let receiver = self.alloc();
++                    let object = self.alloc();
++                    self.emit_super_object(&receiver, &object);
++                    let sym = self.sym(c.x[0]);
++                    let method = self.alloc();
++                    self.emit_get_property_by_name(&method, Some(&receiver), &object, sym);
++                    self.push_from_register(&receiver);
++                    self.push_from_register(&method);
++                    self.dealloc(method);
++                    self.dealloc(object);
++                    self.dealloc(receiver);
++                }
+                 etag::MEMBER | etag::INDEX => {
+                     if c.tag == etag::MEMBER {
+                         let target = c.x[0];
+@@ -3095,11 +3267,18 @@ impl<'a, 'i> Emitter<'a, 'i> {
+                     self.bytecode.emit_set_accumulator(saved.variable());
+                     self.dealloc(saved);
+                 }
+-                if self.flags.contains(CodeBlockFlags::HAS_PROTOTYPE_PROPERTY) {
+-                    self.bytecode.emit_check_return();
++                let frames = self.crossed_finally_frames(0);
++                if frames.is_empty() {
++                    if self.flags.contains(CodeBlockFlags::HAS_PROTOTYPE_PROPERTY) {
++                        self.bytecode.emit_check_return();
++                    }
++                    self.bytecode.emit_return();
++                } else {
++                    self.emit_route_into_frames(ROUTE_RETURN, u32::MAX, frames, self.env_depth);
+                 }
+-                self.bytecode.emit_return();
+             }
++            stag::SWITCH => self.emit_switch_stmt(n, use_expr),
++            stag::TRY => self.emit_try_stmt(n, use_expr),
+             stag::BREAK => {
+                 if root_statement
+                     && (use_expr || self.loops.last().is_some_and(|l| l.use_expr))
+@@ -3138,6 +3317,8 @@ impl<'a, 'i> Emitter<'a, 'i> {
+             env_depth: self.env_depth,
+             use_expr,
+             iterator: false,
++            switch: false,
++            finally_depth: self.finally_frames.len(),
+             breaks,
+         }
+     }
+@@ -3157,27 +3338,347 @@ impl<'a, 'i> Emitter<'a, 'i> {
+     }
+
+     fn emit_break(&mut self, is_break: bool) {
+-        let Some((env_depth, continue_target)) = self
+-            .loops
+-            .last()
+-            .map(|l| (l.env_depth, l.continue_target))
+-        else {
++        let target = if is_break {
++            self.loops.len().checked_sub(1)
++        } else {
++            self.loops.iter().rposition(|l| !l.switch)
++        };
++        let Some(target) = target else {
+             return;
+         };
++        let min_depth = self.loops[target].finally_depth;
++        let frames = self.crossed_finally_frames(min_depth);
++        if !frames.is_empty() {
++            let kind = if is_break {
++                ROUTE_BREAK
++            } else {
++                ROUTE_CONTINUE
++            };
++            self.emit_route_into_frames(kind, target as u32, frames, self.env_depth);
++            return;
++        }
++        let env_depth = self.loops[target].env_depth;
+         let pops = self.env_depth.saturating_sub(env_depth);
+         for _ in 0..pops {
+             self.bytecode.emit_pop_environment();
+         }
+         if is_break {
+             let at = self.jump();
+-            if let Some(l) = self.loops.last_mut() {
+-                l.breaks.push(at);
+-            }
++            self.loops[target].breaks.push(at);
+         } else {
++            let continue_target = self.loops[target].continue_target;
+             self.bytecode.emit_jump(continue_target);
+         }
+     }
+
++    fn crossed_finally_frames(&self, min_depth: usize) -> Vec<u32> {
++        let mut out = Vec::new();
++        for index in (min_depth..self.finally_frames.len()).rev() {
++            if !self.finally_frames[index].in_finally {
++                out.push(index as u32);
++            }
++        }
++        out
++    }
++
++    fn emit_pops(&mut self, from: u32, to: u32) {
++        let mut count = from.saturating_sub(to);
++        while count > 0 {
++            self.bytecode.emit_pop_environment();
++            count -= 1;
++        }
++    }
++
++    fn emit_route_terminal(&mut self, kind: u8, target_loop: u32, env_depth: u32) {
++        match kind {
++            ROUTE_RETURN => {
++                if self
++                    .flags
++                    .contains(CodeBlockFlags::HAS_PROTOTYPE_PROPERTY)
++                {
++                    self.bytecode.emit_check_return();
++                }
++                self.bytecode.emit_return();
++            }
++            ROUTE_BREAK => {
++                let Some(target) = self.loops.get(target_loop as usize) else {
++                    return;
++                };
++                let target_env = target.env_depth;
++                self.emit_pops(env_depth, target_env);
++                let at = self.jump();
++                if let Some(target) = self.loops.get_mut(target_loop as usize) {
++                    target.breaks.push(at);
++                }
++            }
++            _ => {
++                let Some(target) = self.loops.get(target_loop as usize) else {
++                    return;
++                };
++                let target_env = target.env_depth;
++                let continue_target = target.continue_target;
++                self.emit_pops(env_depth, target_env);
++                self.bytecode.emit_jump(continue_target);
++            }
++        }
++    }
++
++    fn emit_route_into_frames(
++        &mut self,
++        kind: u8,
++        target_loop: u32,
++        mut frames: Vec<u32>,
++        env_depth: u32,
++    ) {
++        if frames.is_empty() {
++            self.emit_route_terminal(kind, target_loop, env_depth);
++            return;
++        }
++        let index = frames.remove(0) as usize;
++        let frame_env = self.finally_frames[index].env_depth;
++        self.emit_pops(env_depth, frame_env);
++        let rethrow = self.finally_frames[index].rethrow.variable();
++        let jump_index = self.finally_frames[index].jump_index.variable();
++        let route_index = self.finally_frames[index].routes.len() as u32;
++        self.bytecode.emit_store_false(rethrow);
++        self.emit_store_integer((route_index + 1) as i32, jump_index);
++        let label = self.jump();
++        self.finally_frames[index].routes.push(FinallyRoute {
++            kind,
++            target_loop,
++            remaining: frames,
++            env_depth: frame_env,
++            jump_label: label,
++        });
++    }
++
++    fn setup_try_finally(&mut self) -> usize {
++        let rethrow = self.alloc();
++        let jump_index = self.alloc();
++        self.bytecode.emit_store_true(rethrow.variable());
++        self.bytecode.emit_store_zero(jump_index.variable());
++        let index = self.finally_frames.len();
++        self.finally_frames.push(FinallyFrame {
++            rethrow,
++            jump_index,
++            env_depth: self.env_depth,
++            in_finally: false,
++            routes: Vec::new(),
++        });
++        index
++    }
++
++    fn finally_block_starts_with_jump(&self, head: u32) -> bool {
++        let mut head = head;
++        loop {
++            if head == NONE {
++                return false;
++            }
++            let n = self.arena.stmts[head as usize];
++            match n.tag {
++                stag::BREAK | stag::CONTINUE => return true,
++                stag::BLOCK => head = n.x[0],
++                _ => return false,
++            }
++        }
++    }
++
++    fn compile_finally_marker(&mut self, block_id: u32, frame_index: usize) -> Address {
++        let start = self.next_loc();
++        self.finally_frames[frame_index].in_finally = true;
++        let saved = self.alloc();
++        self.bytecode
++            .emit_set_register_from_accumulator(saved.variable());
++        let block = self.arena.stmts[block_id as usize];
++        if self.finally_block_starts_with_jump(block.x[0]) {
++            self.bytecode
++                .emit_set_accumulator(CallFrame::undefined_register().variable());
++        }
++        self.emit_stmt(block_id, false, true);
++        self.bytecode.emit_set_accumulator(saved.variable());
++        self.dealloc(saved);
++        self.finally_frames[frame_index].in_finally = false;
++        start
++    }
++
++    fn pop_try_finally(&mut self, finally_start: Address) {
++        let frame_index = self.finally_frames.len() - 1;
++        let routes = std::mem::take(&mut self.finally_frames[frame_index].routes);
++        if routes.is_empty() {
++            let frame = self.finally_frames.pop().expect("finally frame");
++            self.dealloc(frame.rethrow);
++            self.dealloc(frame.jump_index);
++            return;
++        }
++        for route in &routes {
++            self.patch_jump_to(route.jump_label, finally_start);
++        }
++        let jump_reg = self.finally_frames[frame_index].jump_index.index();
++        let len = routes.len() + 1;
++        let jump_table_index = self.next_loc().as_u32() + size_of::<u32>() as u32;
++        self.bytecode.emit_jump_table_placeholders(jump_reg, len);
++        let fallthrough = self.jump();
++        let mut patches = vec![DUMMY; len];
++        for (index, route) in routes.into_iter().enumerate() {
++            patches[index + 1] = self.next_loc();
++            self.emit_route_into_frames(
++                route.kind,
++                route.target_loop,
++                route.remaining,
++                route.env_depth,
++            );
++        }
++        self.patch_jump(fallthrough);
++        patches[0] = self.next_loc();
++        self.bytecode
++            .patch_jump_table(Address::new(jump_table_index), &patches);
++        let frame = self.finally_frames.pop().expect("finally frame");
++        self.dealloc(frame.rethrow);
++        self.dealloc(frame.jump_index);
++    }
++
++    fn jump_if_false_operand(&mut self, value: RegisterOperand) -> Address {
++        let at = self.next_loc();
++        self.bytecode.emit_jump_if_false(DUMMY, value);
++        at
++    }
++
++    fn emit_catch_block(&mut self, block_id: u32, param: u32, error: &Register, use_expr: bool) {
++        let n = self.arena.stmts[block_id as usize];
++        let scope = n.x[1];
++        let needs_env = self.arena.scopes[scope as usize].needs_env != 0;
++        if needs_env {
++            self.push_scope_env(scope);
++        }
++        if param != NONE {
++            if self.analysis.binding_locators[param as usize].is_none() {
++                let _ = self.alloc_local_binding(param);
++            }
++            let bk = self.bk_for_binding(param);
++            self.emit_binding_access(BindingAccess::PutLexicalValue, bk, error);
++        }
++        self.emit_stmt_list(n.x[0], use_expr);
++        if needs_env {
++            self.pop_scope_env();
++        }
++    }
++
++    fn emit_switch_stmt(&mut self, n: StmtNode, use_expr: bool) {
++        let start = n.x[1] as usize;
++        let len = n.x[2] as usize;
++        let scope = n.x[3];
++        let value = self.alloc();
++        self.emit_expr(n.x[0], &value);
++        let needs_env = self.arena.scopes[scope as usize].needs_env != 0;
++        if needs_env {
++            self.push_scope_env(scope);
++        }
++        let start_loc = self.next_loc();
++        let mut jumps = self.make_loop_jumps(start_loc, use_expr);
++        jumps.switch = true;
++        self.loops.push(jumps);
++        let mut labels: Vec<Option<Address>> = Vec::with_capacity(len);
++        let cond_reg = self.alloc();
++        for index in start..start + len {
++            let case = self.arena.switch_cases[index];
++            if case.cond != NONE {
++                self.emit_expr(case.cond, &cond_reg);
++                let at = self.next_loc();
++                self.bytecode
++                    .emit_case(DUMMY, value.variable(), cond_reg.variable());
++                labels.push(Some(at));
++            } else {
++                labels.push(None);
++            }
++        }
++        self.dealloc(cond_reg);
++        let default_jump = self.jump();
++        let mut default_set = false;
++        for offset in 0..len {
++            let body_head = self.arena.switch_cases[start + offset].body_head;
++            let label = match labels[offset] {
++                Some(label) => label,
++                None => {
++                    default_set = true;
++                    default_jump
++                }
++            };
++            self.patch_jump(label);
++            self.emit_stmt_list(body_head, use_expr);
++        }
++        if !default_set {
++            self.patch_jump(default_jump);
++        }
++        self.dealloc(value);
++        self.pop_loop();
++        if needs_env {
++            self.pop_scope_env();
++        }
++    }
++
++    fn emit_try_stmt(&mut self, n: StmtNode, use_expr: bool) {
++        let data = self.arena.try_data[n.x[0] as usize];
++        let has_catch = data.catch_block != NONE;
++        let has_finally = data.finally_block != NONE;
++        let frame_index = if has_finally {
++            Some(self.setup_try_finally())
++        } else {
++            None
++        };
++        let try_handler = self.push_handler();
++        self.emit_stmt(data.try_block, use_expr, true);
++        if let Some(index) = frame_index {
++            let rethrow = self.finally_frames[index].rethrow.variable();
++            self.bytecode.emit_store_false(rethrow);
++        }
++        let finally_jump = self.jump();
++        self.patch_handler(try_handler);
++        if has_catch && has_finally {
++            let index = frame_index.expect("finally frame");
++            let catch_handler = self.push_handler();
++            let error = self.alloc();
++            self.bytecode.emit_exception(error.variable());
++            self.emit_catch_block(data.catch_block, data.catch_param, &error, use_expr);
++            let rethrow = self.finally_frames[index].rethrow.variable();
++            self.bytecode.emit_store_false(rethrow);
++            let no_throw = self.jump();
++            self.patch_handler(catch_handler);
++            self.bytecode.emit_store_true(rethrow);
++            self.patch_jump(no_throw);
++            self.patch_jump(finally_jump);
++            let finally_start = self.compile_finally_marker(data.finally_block, index);
++            self.dealloc(error);
++            let rethrow = self.finally_frames[index].rethrow.variable();
++            let do_not_throw = self.jump_if_false_operand(rethrow);
++            self.bytecode.emit_re_throw();
++            self.patch_jump(do_not_throw);
++            self.pop_try_finally(finally_start);
++        } else if has_catch {
++            let error = self.alloc();
++            self.bytecode.emit_exception(error.variable());
++            self.emit_catch_block(data.catch_block, data.catch_param, &error, use_expr);
++            self.dealloc(error);
++            self.patch_jump(finally_jump);
++        } else {
++            let index = frame_index.expect("finally frame");
++            let catch_handler = self.push_handler();
++            let error = self.alloc();
++            self.bytecode.emit_exception(error.variable());
++            let rethrow = self.finally_frames[index].rethrow.variable();
++            self.bytecode.emit_store_true(rethrow);
++            let no_throw = self.jump();
++            self.patch_handler(catch_handler);
++            self.patch_jump(no_throw);
++            self.patch_jump(finally_jump);
++            let finally_start = self.compile_finally_marker(data.finally_block, index);
++            let do_not_throw = self.jump_if_false_operand(rethrow);
++            self.bytecode.emit_throw(error.variable());
++            self.dealloc(error);
++            self.patch_jump(do_not_throw);
++            self.pop_try_finally(finally_start);
++        }
++    }
++
+     fn emit_for_stmt(&mut self, for_index: u32, use_expr: bool) {
+         let data = self.arena.for_data[for_index as usize];
+         let scope_index = if data.scope != NONE
+@@ -3437,43 +3938,179 @@ impl<'a, 'i> Emitter<'a, 'i> {
+         let class_reg = self.alloc();
+         self.emit_get_function(&class_reg, ctor_index);
+         let proto_reg = self.alloc();
+-        self.bytecode.emit_set_class_prototype(
+-            proto_reg.variable(),
+-            CallFrame::undefined_register().variable(),
+-            class_reg.variable(),
+-        );
++        if cd.heritage != NONE {
++            let heritage_reg = self.alloc();
++            self.emit_expr(cd.heritage, &heritage_reg);
++            self.bytecode.emit_store_class_prototype(
++                heritage_reg.variable(),
++                class_reg.variable(),
++                heritage_reg.variable(),
++            );
++            self.bytecode.emit_set_class_prototype(
++                proto_reg.variable(),
++                heritage_reg.variable(),
++                class_reg.variable(),
++            );
++            self.dealloc(heritage_reg);
++        } else {
++            self.bytecode.emit_set_class_prototype(
++                proto_reg.variable(),
++                CallFrame::undefined_register().variable(),
++                class_reg.variable(),
++            );
++        }
++        let mstart = cd.methods_start as usize;
++        let mlen = cd.methods_len as usize;
++        let mut private_names: ThinVec<u32> = ThinVec::new();
++        for mi in mstart..mstart + mlen {
++            let m = self.arena.cmethods[mi];
++            if m.kind == ckind::PRIVATE_FIELD {
++                let name_sym = self.sym(m.name);
++                private_names.push(self.get_or_insert_name(name_sym));
++            }
++        }
++        let pushed_private = if private_names.is_empty() {
++            false
++        } else {
++            self.bytecode
++                .emit_push_private_environment(class_reg.variable(), private_names);
++            true
++        };
+         if cd.name_binding != NONE {
+             let bk = self.bk_for_binding(cd.name_binding);
+             self.emit_binding_access(BindingAccess::PutLexicalValue, bk, &class_reg);
+         }
+-        let mstart = cd.methods_start as usize;
+-        let mlen = cd.methods_len as usize;
++        let mut static_fields: Vec<(u32, u32, bool)> = Vec::new();
+         for mi in mstart..mstart + mlen {
+             let m = self.arena.cmethods[mi];
+             let name_sym = self.sym(m.name);
++            match m.kind {
++                ckind::METHOD => {
++                    let name_index = self.get_or_insert_name(name_sym);
++                    let code_index = self.compile_function_codeblock(m.fn_id);
++                    let method_reg = self.alloc();
++                    self.emit_get_function(&method_reg, code_index);
++                    if m.is_static {
++                        self.bytecode.emit_define_class_static_method_by_name(
++                            method_reg.variable(),
++                            class_reg.variable(),
++                            name_index.into(),
++                        );
++                    } else {
++                        self.bytecode.emit_define_class_method_by_name(
++                            method_reg.variable(),
++                            proto_reg.variable(),
++                            name_index.into(),
++                        );
++                    }
++                    self.dealloc(method_reg);
++                }
++                ckind::GET | ckind::SET => {
++                    let name_index = self.get_or_insert_name(name_sym);
++                    let code_index = self.compile_function_codeblock(m.fn_id);
++                    let method_reg = self.alloc();
++                    self.emit_get_function(&method_reg, code_index);
++                    let object = if m.is_static {
++                        class_reg.variable()
++                    } else {
++                        proto_reg.variable()
++                    };
++                    match (m.is_static, m.kind) {
++                        (true, ckind::GET) => self
++                            .bytecode
++                            .emit_define_class_static_getter_by_name(
++                                method_reg.variable(),
++                                object,
++                                name_index.into(),
++                            ),
++                        (true, _) => self.bytecode.emit_define_class_static_setter_by_name(
++                            method_reg.variable(),
++                            object,
++                            name_index.into(),
++                        ),
++                        (false, ckind::GET) => self.bytecode.emit_define_class_getter_by_name(
++                            method_reg.variable(),
++                            object,
++                            name_index.into(),
++                        ),
++                        _ => self.bytecode.emit_define_class_setter_by_name(
++                            method_reg.variable(),
++                            object,
++                            name_index.into(),
++                        ),
++                    }
++                    self.dealloc(method_reg);
++                }
++                ckind::FIELD | ckind::PRIVATE_FIELD => {
++                    let code_index = self.compile_function_codeblock(m.fn_id);
++                    if m.is_static {
++                        static_fields.push((
++                            code_index,
++                            m.name,
++                            m.kind == ckind::PRIVATE_FIELD,
++                        ));
++                    } else {
++                        let value_reg = self.alloc();
++                        self.emit_get_function(&value_reg, code_index);
++                        if m.kind == ckind::PRIVATE_FIELD {
++                            let name_index = self.get_or_insert_name(name_sym);
++                            self.bytecode.emit_push_class_field_private(
++                                class_reg.variable(),
++                                value_reg.variable(),
++                                name_index.into(),
++                            );
++                        } else {
++                            let name_reg = self.alloc();
++                            self.emit_store_string_sym(name_sym, &name_reg);
++                            self.bytecode.emit_push_class_field(
++                                class_reg.variable(),
++                                name_reg.variable(),
++                                value_reg.variable(),
++                                0u32.into(),
++                            );
++                            self.dealloc(name_reg);
++                        }
++                        self.dealloc(value_reg);
++                    }
++                }
++                _ => {}
++            }
++        }
++        for (code_index, name_sym, is_private) in static_fields {
++            let function = self.alloc();
++            self.emit_get_function(&function, code_index);
++            self.bytecode
++                .emit_set_home_object(function.variable(), class_reg.variable());
++            self.push_from_register(&class_reg);
++            self.push_from_register(&function);
++            self.dealloc(function);
++            self.bytecode.emit_call(0u32.into());
++            let value = self.alloc();
++            self.emit_pop_into_register(&value);
++            let name_sym = self.sym(name_sym);
+             let name_index = self.get_or_insert_name(name_sym);
+-            let code_index = self.compile_function_codeblock(m.fn_id);
+-            let method_reg = self.alloc();
+-            self.emit_get_function(&method_reg, code_index);
+-            if m.is_static {
+-                self.bytecode.emit_define_class_static_method_by_name(
+-                    method_reg.variable(),
++            if is_private {
++                self.bytecode.emit_define_private_field(
+                     class_reg.variable(),
++                    value.variable(),
+                     name_index.into(),
+                 );
+             } else {
+-                self.bytecode.emit_define_class_method_by_name(
+-                    method_reg.variable(),
+-                    proto_reg.variable(),
++                self.bytecode.emit_define_own_property_by_name(
++                    class_reg.variable(),
++                    value.variable(),
+                     name_index.into(),
+                 );
+             }
+-            self.dealloc(method_reg);
++            self.dealloc(value);
+         }
+         self.dealloc(proto_reg);
+         if pushed_scope {
+             self.pop_scope_env();
+         }
++        if pushed_private {
++            self.bytecode.emit_pop_private_environment();
++        }
+         if let Some(d) = dst {
+             if d.index() != class_reg.index() {
+                 self.bytecode
+@@ -3625,6 +4262,7 @@ fn new_emitter<'a, 'i>(
+         flags,
+         env_depth: 0,
+         loops: scratch.loops,
++        finally_frames: Vec::new(),
+         break_pool: scratch.break_pool,
+         const_cache: scratch.const_cache,
+         handlers: scratch.handlers,
+@@ -3695,12 +4333,17 @@ fn compile_function(
+     flags.set(CodeBlockFlags::STRICT, f.strict != 0);
+     flags.set(
+         CodeBlockFlags::HAS_PROTOTYPE_PROPERTY,
+-        matches!(f.kind, fnkind::ORDINARY | fnkind::CTOR),
++        matches!(f.kind, fnkind::ORDINARY | fnkind::CTOR | fnkind::FIELD_INIT),
+     );
+     flags.set(
+         CodeBlockFlags::IS_CLASS_CONSTRUCTOR,
+         f.kind == fnkind::CTOR,
+     );
++    flags.set(CodeBlockFlags::IS_DERIVED_CONSTRUCTOR, f.derived != 0);
++    flags.set(
++        CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER,
++        f.kind == fnkind::FIELD_INIT,
++    );
+     let needs_env = arena.scopes[f.scope as usize].needs_env != 0;
+     flags.set(CodeBlockFlags::HAS_FUNCTION_SCOPE, needs_env);
+     let this_mode = if f.kind == fnkind::ARROW {
+@@ -3813,6 +4456,27 @@ fn compile_function(
+             cur = next;
+         }
+     }
++    if f.kind == fnkind::FIELD_INIT {
++        let init = if f.body_head != NONE {
++            e.arena.stmts[f.body_head as usize].x[0]
++        } else {
++            NONE
++        };
++        let value = e.alloc();
++        if init != NONE {
++            let pos = e.arena.exprs[init as usize].pos();
++            e.with_pos(pos, |this| {
++                this.emit_expr(init, &value);
++            });
++        } else {
++            e.bytecode.emit_store_undefined(value.variable());
++        }
++        e.bytecode.emit_set_accumulator(value.variable());
++        e.dealloc(value);
++        e.bytecode.emit_check_return();
++        e.bytecode.emit_return();
++        return e.finish(spanned);
++    }
+     let guard_pos = if f.kind == fnkind::CTOR {
+         f.span_pos
+     } else {
+diff --git a/src/fast_compile/lexer.rs b/src/fast_compile/lexer.rs
+index bbcd1a6..feceb62 100644
+--- a/src/fast_compile/lexer.rs
++++ b/src/fast_compile/lexer.rs
+@@ -20,6 +20,7 @@ pub mod tk {
+     pub const STR: u16 = 4;
+     pub const REGEX: u16 = 5;
+     pub const BIGINT: u16 = 6;
++    pub const PRIVATE: u16 = 7;
+
+     pub const LBRACE: u16 = 10;
+     pub const RBRACE: u16 = 11;
+@@ -870,6 +871,38 @@ impl<'a> Lexer<'a> {
+         if b >= 0x80 {
+             return Err(());
+         }
++        if b == b'#' {
++            let mut p = self.pos + 1;
++            if p >= len || !is_id_start(src[p]) {
++                return Err(());
++            }
++            p += 1;
++            while p < len {
++                let c = src[p];
++                if c >= 0x80 {
++                    return Err(());
++                }
++                if !is_id_cont(c) {
++                    break;
++                }
++                p += 1;
++            }
++            if p < len && src[p] == b'\\' {
++                return Err(());
++            }
++            let value = self.intern_cached(self.pos + 1, p, arena, interner, cache)?;
++            self.col = self.col.saturating_add((p - self.pos) as u32);
++            self.pos = p;
++            return Ok(Token {
++                kind: tk::PRIVATE,
++                flags,
++                pos: start_pos,
++                start: start as u32,
++                end: p as u32,
++                value,
++                value2: 0,
++            });
++        }
+         if CLASS[b as usize] & ID_START != 0 {
+             let mut p = self.pos + 1;
+             while p < len {
+diff --git a/src/fast_compile/mod.rs b/src/fast_compile/mod.rs
+index 533b119..c538e20 100644
+--- a/src/fast_compile/mod.rs
++++ b/src/fast_compile/mod.rs
+@@ -17,6 +17,8 @@ mod tests {
+     mod methods;
+     mod proto;
+     #[cfg(not(ks_boa_counts))]
++    mod classes_try;
++    #[cfg(not(ks_boa_counts))]
+     mod conflicts;
+     #[test]
+     fn supported_constructs_reach_fast_compiler() {
+diff --git a/src/fast_compile/parser.rs b/src/fast_compile/parser.rs
+index c70934c..e43d0eb 100644
+--- a/src/fast_compile/parser.rs
++++ b/src/fast_compile/parser.rs
+@@ -28,7 +28,12 @@ pub struct Parser<'a, 'i> {
+     strict: bool,
+     depth: u32,
+     loop_depth: u32,
++    switch_depth: u32,
+     in_function: bool,
++    derived_ctor: bool,
++    super_ok: bool,
++    private_decls: Vec<Sym>,
++    private_refs: Vec<Sym>,
+     last_end: u32,
+ }
+
+@@ -40,6 +45,9 @@ struct ParserCtx {
+     strict: bool,
+     in_function: bool,
+     loop_depth: u32,
++    switch_depth: u32,
++    derived_ctor: bool,
++    super_ok: bool,
+ }
+
+ impl<'a, 'i> Parser<'a, 'i> {
+@@ -64,7 +72,12 @@ impl<'a, 'i> Parser<'a, 'i> {
+             strict: false,
+             depth: 0,
+             loop_depth: 0,
++            switch_depth: 0,
+             in_function: false,
++            derived_ctor: false,
++            super_ok: false,
++            private_decls: Vec::new(),
++            private_refs: Vec::new(),
+             last_end: 0,
+         });
+         p.cur = p.lex_token()?;
+@@ -79,6 +92,9 @@ impl<'a, 'i> Parser<'a, 'i> {
+             strict: self.strict,
+             in_function: self.in_function,
+             loop_depth: self.loop_depth,
++            switch_depth: self.switch_depth,
++            derived_ctor: self.derived_ctor,
++            super_ok: self.super_ok,
+         }
+     }
+
+@@ -89,6 +105,9 @@ impl<'a, 'i> Parser<'a, 'i> {
+         self.strict = ctx.strict;
+         self.in_function = ctx.in_function;
+         self.loop_depth = ctx.loop_depth;
++        self.switch_depth = ctx.switch_depth;
++        self.derived_ctor = ctx.derived_ctor;
++        self.super_ok = ctx.super_ok;
+     }
+
+     fn lex_token(&mut self) -> Result<Token, ()> {
+@@ -328,6 +347,11 @@ impl<'a, 'i> Parser<'a, 'i> {
+         if self.cur.kind != tk::EOF {
+             return Err(());
+         }
++        for &sym in &self.private_refs {
++            if !self.private_decls.contains(&sym) {
++                return Err(());
++            }
++        }
+         self.arena.script_head = head;
+         Ok(head)
+     }
+@@ -405,10 +429,12 @@ impl<'a, 'i> Parser<'a, 'i> {
+             tk::KW_FOR => self.parse_for_statement(),
+             tk::KW_RETURN => self.parse_return_statement(),
+             tk::KW_BREAK | tk::KW_CONTINUE => {
+-                if self.loop_depth == 0 {
++                let is_break = self.cur.kind == tk::KW_BREAK;
++                if (is_break && self.loop_depth == 0 && self.switch_depth == 0)
++                    || (!is_break && self.loop_depth == 0)
++                {
+                     return Err(());
+                 }
+-                let is_break = self.cur.kind == tk::KW_BREAK;
+                 self.advance()?;
+                 if self.cur.kind == tk::IDENT && !self.cur.newline_before() {
+                     return Err(());
+@@ -429,9 +455,9 @@ impl<'a, 'i> Parser<'a, 'i> {
+                     stag::THROW, 0, target, pos, 0, 0,
+                 )))
+             }
+-            tk::KW_SWITCH
+-            | tk::KW_TRY
+-            | tk::KW_WITH
++            tk::KW_SWITCH => self.parse_switch_statement(),
++            tk::KW_TRY => self.parse_try_statement(),
++            tk::KW_WITH
+             | tk::KW_DO
+             | tk::KW_DEBUGGER
+             | tk::KW_IMPORT
+@@ -784,6 +810,175 @@ impl<'a, 'i> Parser<'a, 'i> {
+             .push_stmt(StmtNode::new(stag::FOR, 0, for_index, 0, 0, 0)))
+     }
+
++    fn parse_switch_statement(&mut self) -> Result<StmtId, ()> {
++        self.expect(tk::KW_SWITCH)?;
++        self.expect(tk::LPAREN)?;
++        let disc = self.parse_expression(true)?;
++        self.expect(tk::RPAREN)?;
++        let parent = self.scope;
++        let function = self.function;
++        let scope = self.new_scope(parent, function, skind::BLOCK)?;
++        self.scope = scope;
++        self.expect(tk::LBRACE)?;
++        self.switch_depth += 1;
++        let mut cases: Vec<SwitchCase> = Vec::new();
++        let mut has_default = false;
++        loop {
++            if self.cur.kind == tk::RBRACE {
++                self.advance()?;
++                break;
++            }
++            let cond = if self.cur.kind == tk::KW_CASE {
++                self.advance()?;
++                let expr = match self.parse_expression(true) {
++                    Ok(e) => e,
++                    Err(()) => {
++                        self.switch_depth -= 1;
++                        self.scope = parent;
++                        return Err(());
++                    }
++                };
++                if self.expect(tk::COLON).is_err() {
++                    self.switch_depth -= 1;
++                    self.scope = parent;
++                    return Err(());
++                }
++                expr
++            } else if self.cur.kind == tk::KW_DEFAULT {
++                self.advance()?;
++                if self.expect(tk::COLON).is_err() {
++                    self.switch_depth -= 1;
++                    self.scope = parent;
++                    return Err(());
++                }
++                if has_default {
++                    self.switch_depth -= 1;
++                    self.scope = parent;
++                    return Err(());
++                }
++                has_default = true;
++                NONE
++            } else {
++                self.switch_depth -= 1;
++                self.scope = parent;
++                return Err(());
++            };
++            let mut head = NONE;
++            let mut tail = NONE;
++            while !matches!(
++                self.cur.kind,
++                tk::RBRACE | tk::KW_CASE | tk::KW_DEFAULT
++            ) {
++                let id = match self.parse_statement(true, false) {
++                    Ok(id) => id,
++                    Err(()) => {
++                        self.switch_depth -= 1;
++                        self.scope = parent;
++                        return Err(());
++                    }
++                };
++                if head == NONE {
++                    head = id;
++                } else {
++                    self.arena.stmt_next[tail as usize] = id;
++                }
++                tail = id;
++            }
++            cases.push(SwitchCase {
++                cond,
++                body_head: head,
++            });
++        }
++        self.switch_depth -= 1;
++        self.scope = parent;
++        let start = self.arena.switch_cases.len() as u32;
++        let len = cases.len() as u32;
++        self.arena.switch_cases.extend_from_slice(&cases);
++        Ok(self.arena.push_stmt(StmtNode::new(
++            stag::SWITCH,
++            0,
++            disc,
++            start,
++            len,
++            scope,
++        )))
++    }
++
++    fn parse_try_statement(&mut self) -> Result<StmtId, ()> {
++        self.expect(tk::KW_TRY)?;
++        let try_block = self.parse_block()?;
++        let mut catch_param = NONE;
++        let mut catch_block = NONE;
++        let mut finally_block = NONE;
++        if self.cur.kind == tk::KW_CATCH {
++            self.advance()?;
++            let parent = self.scope;
++            let function = self.function;
++            let scope = self.new_scope(parent, function, skind::BLOCK)?;
++            self.scope = scope;
++            if self.cur.kind == tk::LPAREN {
++                self.advance()?;
++                if self.cur.kind != tk::IDENT {
++                    self.scope = parent;
++                    return Err(());
++                }
++                let tok = self.cur;
++                if self.is_forbidden_name(tok.value) {
++                    self.scope = parent;
++                    return Err(());
++                }
++                self.advance()?;
++                if self.expect(tk::RPAREN).is_err() {
++                    self.scope = parent;
++                    return Err(());
++                }
++                catch_param = match self.declare_binding(scope, tok.value, bkind::LET, 0) {
++                    Ok(id) => id,
++                    Err(()) => {
++                        self.scope = parent;
++                        return Err(());
++                    }
++                };
++            }
++            if self.expect(tk::LBRACE).is_err() {
++                self.scope = parent;
++                return Err(());
++            }
++            let head = match self.parse_statement_list(false) {
++                Ok(h) => h,
++                Err(()) => {
++                    self.scope = parent;
++                    return Err(());
++                }
++            };
++            if self.expect(tk::RBRACE).is_err() {
++                self.scope = parent;
++                return Err(());
++            }
++            self.scope = parent;
++            catch_block = self
++                .arena
++                .push_stmt(StmtNode::new(stag::BLOCK, 0, head, scope, 0, 0));
++        }
++        if self.cur.kind == tk::KW_FINALLY {
++            self.advance()?;
++            finally_block = self.parse_block()?;
++        }
++        if catch_block == NONE && finally_block == NONE {
++            return Err(());
++        }
++        let index = self.arena.try_data.len() as u32;
++        self.arena.try_data.push(TryData {
++            try_block,
++            catch_param,
++            catch_block,
++            finally_block,
++        });
++        Ok(self
++            .arena
++            .push_stmt(StmtNode::new(stag::TRY, 0, index, 0, 0, 0)))
++    }
++
+     // ---- functions / classes ----
+
+     fn parse_function_declaration(&mut self) -> Result<StmtId, ()> {
+@@ -809,6 +1004,8 @@ impl<'a, 'i> Parser<'a, 'i> {
+             self.strict,
+             start_tok.start,
+             start_tok.pos,
++            false,
++            false,
+         )?;
+         if binding != NONE {
+             self.arena.bindings[binding as usize].extra = fn_id;
+@@ -832,6 +1029,8 @@ impl<'a, 'i> Parser<'a, 'i> {
+         strict: bool,
+         span_start: u32,
+         span_pos: Pos,
++        derived: bool,
++        super_ok: bool,
+     ) -> Result<FnId, ()> {
+         let saved = self.save_ctx();
+         let fn_id = self.arena.fns.len() as u32;
+@@ -845,6 +1044,9 @@ impl<'a, 'i> Parser<'a, 'i> {
+         self.strict = strict;
+         self.in_function = true;
+         self.loop_depth = 0;
++        self.switch_depth = 0;
++        self.derived_ctor = derived;
++        self.super_ok = super_ok || derived;
+
+         // params
+         self.expect(tk::LPAREN)?;
+@@ -916,10 +1118,13 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 return Err(());
+             }
+         };
++        let uses_super = self.arena.fns[fn_id as usize].uses_super;
+         self.arena.fns[fn_id as usize] = FnData {
+             name: name_sym,
+             kind,
+             strict: u8::from(strict),
++            derived: u8::from(derived),
++            uses_super,
+             has_rest: u16::from(has_rest),
+             scope: fn_scope,
+             body_scope,
+@@ -947,6 +1152,8 @@ impl<'a, 'i> Parser<'a, 'i> {
+             self.strict,
+             start_tok.start,
+             start_tok.pos,
++            false,
++            false,
+         )?;
+         Ok(self.arena.push_expr(ExprNode::new(
+             etag::FUNCTION,
+@@ -962,6 +1169,68 @@ impl<'a, 'i> Parser<'a, 'i> {
+         self.last_end
+     }
+
++    fn parse_class_field_init(&mut self, parent_scope: ScopeId) -> Result<FnId, ()> {
++        let saved = self.save_ctx();
++        let fn_id = self.arena.fns.len() as u32;
++        self.arena.fns.push(FnData::default());
++        let fn_scope = self.new_scope(parent_scope, fn_id, skind::FUNCTION)?;
++        let body_scope = self.new_scope(fn_scope, fn_id, skind::BLOCK)?;
++        self.function = fn_id;
++        self.fn_scope = fn_scope;
++        self.scope = body_scope;
++        self.strict = true;
++        self.in_function = true;
++        self.loop_depth = 0;
++        self.derived_ctor = false;
++        self.super_ok = false;
++        let parsed: Result<u32, ()> = (|| {
++            let init = if self.cur.kind == tk::ASSIGN {
++                self.advance()?;
++                let expr = self.parse_assignment(true)?;
++                if matches!(
++                    self.arena.exprs[expr as usize].tag,
++                    etag::FUNCTION | etag::CLASS
++                ) {
++                    return Err(());
++                }
++                Some(expr)
++            } else {
++                None
++            };
++            self.expect_semicolon()?;
++            Ok(match init {
++                Some(expr) => self.arena.push_stmt(StmtNode::new(stag::EXPR, 0, expr, 0, 0, 0)),
++                None => NONE,
++            })
++        })();
++        let body_head = match parsed {
++            Ok(head) => head,
++            Err(()) => {
++                self.restore_ctx(saved);
++                return Err(());
++            }
++        };
++        self.arena.fns[fn_id as usize] = FnData {
++            name: NONE,
++            kind: fnkind::FIELD_INIT,
++            strict: 1,
++            derived: 0,
++            uses_super: 0,
++            has_rest: 0,
++            scope: fn_scope,
++            body_scope,
++            body_head,
++            params_start: 0,
++            params_len: 0,
++            span_start: 0,
++            span_end: 0,
++            span_pos: 0,
++            body_pos: 0,
++        };
++        self.restore_ctx(saved);
++        Ok(fn_id)
++    }
++
+     fn parse_class(&mut self, is_decl: bool) -> Result<(ClassId, u32), ()> {
+         let class_tok = self.expect(tk::KW_CLASS)?;
+         let saved = self.save_ctx();
+@@ -983,10 +1252,19 @@ impl<'a, 'i> Parser<'a, 'i> {
+         if let Some(t) = name_sym {
+             let _ = t;
+         }
+-        if self.cur.kind == tk::KW_EXTENDS {
+-            self.restore_ctx(saved);
+-            return Err(());
+-        }
++        let heritage = if self.cur.kind == tk::KW_EXTENDS {
++            self.advance()?;
++            let expr = match self.parse_lhs(true) {
++                Ok(e) => e,
++                Err(()) => {
++                    self.restore_ctx(saved);
++                    return Err(());
++                }
++            };
++            expr
++        } else {
++            NONE
++        };
+         // Outer class declaration binding lives in the enclosing scope.
+         let outer_binding = if let Some(t) = name_sym {
+             if is_decl {
+@@ -1044,6 +1322,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+         let _ = open;
+         let mut methods: Vec<ClassMethod> = self.arena.take_method_scratch();
+         let mut ctor = NONE;
++        let mut class_private_decls: Vec<Sym> = Vec::new();
+         loop {
+             if self.cur.kind == tk::RBRACE {
+                 self.advance()?;
+@@ -1053,77 +1332,167 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 self.advance()?;
+                 continue;
+             }
+-            let mut name_tok = self.cur;
++            let member_start = self.cur.start;
++            let member_pos = self.cur.pos;
+             let mut is_static = false;
+-            if name_tok.kind == tk::IDENT
+-                && self.interner.resolve_utf8(self.arena.sym(name_tok.value)) == Some("static")
++            if self.cur.kind == tk::IDENT
++                && self.interner.resolve_utf8(self.arena.sym(self.cur.value)) == Some("static")
+             {
+-                self.advance()?;
+-                if self.cur.kind != tk::LPAREN {
++                let next = match self.peek_next() {
++                    Ok(t) => t,
++                    Err(()) => {
++                        self.restore_ctx(saved);
++                        return Err(());
++                    }
++                };
++                if !matches!(
++                    next.kind,
++                    tk::LPAREN | tk::ASSIGN | tk::SEMI | tk::RBRACE
++                ) {
++                    self.advance()?;
+                     is_static = true;
+-                    name_tok = self.cur;
+                 }
+-            } else {
+-                self.advance()?;
+             }
+-            let name_sym_id = match name_tok.kind {
+-                tk::IDENT => name_tok.value,
+-                k if keyword_str(k).is_some() => match self.intern_keyword_token(&name_tok) {
+-                    Ok(id) => id,
++            let mut acc_kind = ckind::METHOD;
++            if self.cur.kind == tk::IDENT {
++                let modifier = match self
++                    .interner
++                    .resolve_utf8(self.arena.sym(self.cur.value))
++                {
++                    Some("get") => ckind::GET,
++                    Some("set") => ckind::SET,
++                    _ => ckind::METHOD,
++                };
++                if modifier != ckind::METHOD {
++                    let next = match self.peek_next() {
++                        Ok(t) => t,
++                        Err(()) => {
++                            self.restore_ctx(saved);
++                            return Err(());
++                        }
++                    };
++                    if !matches!(
++                        next.kind,
++                        tk::LPAREN | tk::ASSIGN | tk::SEMI | tk::RBRACE
++                    ) {
++                        acc_kind = modifier;
++                        self.advance()?;
++                    }
++                }
++            }
++            let (name_sym_id, is_private) = match self.cur.kind {
++                tk::PRIVATE => {
++                    let tok = self.cur;
++                    self.advance()?;
++                    (tok.value, true)
++                }
++                _ => match self.property_name_sym() {
++                    Ok((id, _)) => (id, false),
+                     Err(()) => {
+                         self.restore_ctx(saved);
+                         return Err(());
+                     }
+                 },
+-                _ => {
+-                    self.restore_ctx(saved);
+-                    return Err(());
+-                }
+             };
+-            if is_static {
+-                self.advance()?;
+-            }
+-            if self.cur.kind != tk::LPAREN {
+-                // Fields, getters/setters, computed/private names, etc.
++            let member_sym = self.arena.sym(name_sym_id);
++            if is_static
++                && !is_private
++                && self.interner.resolve_utf8(member_sym) == Some("prototype")
++            {
+                 self.restore_ctx(saved);
+                 return Err(());
+             }
+-            if is_static
+-                && self.interner.resolve_utf8(self.arena.sym(name_sym_id)) == Some("prototype")
+-            {
++            if is_private && acc_kind != ckind::METHOD {
++                self.restore_ctx(saved);
+                 return Err(());
+             }
+-            let is_ctor = !is_static && self.arena.sym(name_sym_id) == Sym::CONSTRUCTOR;
+-            let kind = if is_ctor {
+-                fnkind::CTOR
+-            } else {
+-                fnkind::METHOD
+-            };
+-            let fn_name = if is_ctor {
+-                name_sym.map_or(NONE, |t| t.value)
+-            } else {
+-                NONE
+-            };
+-            let start_pos = name_tok.pos;
+-            let fn_id = match self.parse_function_tail(kind, fn_name, true, name_tok.start, name_tok.pos) {
+-                Ok(id) => id,
+-                Err(()) => {
++            if self.cur.kind == tk::LPAREN {
++                if is_private {
+                     self.restore_ctx(saved);
+                     return Err(());
+                 }
+-            };
+-            let _ = start_pos;
+-            if is_ctor {
+-                if ctor != NONE {
++                let is_ctor = !is_static
++                    && acc_kind == ckind::METHOD
++                    && member_sym == Sym::CONSTRUCTOR;
++                let kind = if is_ctor {
++                    fnkind::CTOR
++                } else {
++                    fnkind::METHOD
++                };
++                let fn_name = if is_ctor {
++                    name_sym.map_or(NONE, |t| t.value)
++                } else {
++                    NONE
++                };
++                let fn_id = match self.parse_function_tail(
++                    kind,
++                    fn_name,
++                    true,
++                    member_start,
++                    member_pos,
++                    heritage != NONE && is_ctor,
++                    true,
++                ) {
++                    Ok(id) => id,
++                    Err(()) => {
++                        self.restore_ctx(saved);
++                        return Err(());
++                    }
++                };
++                if acc_kind != ckind::METHOD {
++                    let f = self.arena.fns[fn_id as usize];
++                    if (acc_kind == ckind::GET && (f.params_len != 0 || f.has_rest != 0))
++                        || (acc_kind == ckind::SET && (f.params_len != 1 || f.has_rest != 0))
++                    {
++                        self.restore_ctx(saved);
++                        return Err(());
++                    }
++                }
++                if is_ctor {
++                    if ctor != NONE {
++                        self.restore_ctx(saved);
++                        return Err(());
++                    }
++                    ctor = fn_id;
++                } else {
++                    methods.push(ClassMethod {
++                        fn_id,
++                        name: name_sym_id,
++                        is_static,
++                        kind: acc_kind,
++                    });
++                }
++            } else {
++                if acc_kind != ckind::METHOD {
+                     self.restore_ctx(saved);
+                     return Err(());
+                 }
+-                ctor = fn_id;
+-            } else {
++                if is_private {
++                    if class_private_decls.contains(&member_sym) {
++                        self.restore_ctx(saved);
++                        return Err(());
++                    }
++                    class_private_decls.push(member_sym);
++                    self.private_decls.push(member_sym);
++                }
++                let field_scope = self.scope;
++                let fn_id = match self.parse_class_field_init(field_scope) {
++                    Ok(id) => id,
++                    Err(()) => {
++                        self.restore_ctx(saved);
++                        return Err(());
++                    }
++                };
++                let kind = if is_private {
++                    ckind::PRIVATE_FIELD
++                } else {
++                    ckind::FIELD
++                };
+                 methods.push(ClassMethod {
+                     fn_id,
+                     name: name_sym_id,
+                     is_static,
++                    kind,
+                 });
+             }
+         }
+@@ -1132,12 +1501,17 @@ impl<'a, 'i> Parser<'a, 'i> {
+         self.arena.cmethods.extend_from_slice(&methods);
+         self.arena.return_method_scratch(methods);
+         let class_name = name_sym.map_or(NONE, |t| t.value);
++        if heritage != NONE && ctor == NONE {
++            self.restore_ctx(saved);
++            return Err(());
++        }
+         self.arena.classes[class_id as usize] = ClassData {
+             name: class_name,
+             scope: name_scope,
+             name_binding,
+             outer_binding,
+             ctor,
++            heritage,
+             methods_start,
+             methods_len,
+         };
+@@ -1244,6 +1618,8 @@ impl<'a, 'i> Parser<'a, 'i> {
+                     name: NONE,
+                     kind: fnkind::ARROW,
+                     strict: u8::from(self.strict),
++                    derived: 0,
++                    uses_super: 0,
+                     has_rest: 0,
+                     scope: fn_scope,
+                     body_scope,
+@@ -1328,6 +1704,8 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 name: NONE,
+                 kind: fnkind::ARROW,
+                 strict: u8::from(self.strict),
++                derived: 0,
++                uses_super: 0,
+                 has_rest: 0,
+                 scope: fn_scope,
+                 body_scope,
+@@ -1372,7 +1750,14 @@ impl<'a, 'i> Parser<'a, 'i> {
+         };
+         if let Some(op) = op {
+             let tag = self.arena.expr(left).tag;
+-            if tag != etag::IDENT && tag != etag::MEMBER && tag != etag::INDEX {
++            if tag != etag::IDENT
++                && tag != etag::MEMBER
++                && tag != etag::INDEX
++                && tag != etag::PRIVATE_MEMBER
++            {
++                return Err(());
++            }
++            if tag == etag::PRIVATE_MEMBER && op != assignop::ASSIGN {
+                 return Err(());
+             }
+             self.advance()?;
+@@ -1696,6 +2081,21 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 tk::DOT => {
+                     self.advance()?;
+                     let tok = self.cur;
++                    if tok.kind == tk::PRIVATE {
++                        self.advance()?;
++                        let sym = self.arena.sym(tok.value);
++                        self.private_refs.push(sym);
++                        let pos = self.arena.expr(expr).pos();
++                        expr = self.arena.push_expr(ExprNode::new(
++                            etag::PRIVATE_MEMBER,
++                            0,
++                            expr,
++                            tok.value,
++                            tok.pos,
++                            pos,
++                        ));
++                        continue;
++                    }
+                     let field_sym = match tok.kind {
+                         tk::IDENT => {
+                             self.advance()?;
+@@ -1817,6 +2217,42 @@ impl<'a, 'i> Parser<'a, 'i> {
+             tk::LBRACE => self.parse_object_literal(),
+             tk::KW_FUNCTION => self.parse_function_expression(),
+             tk::KW_CLASS => self.parse_class_expression(),
++            tk::KW_SUPER => {
++                if !self.super_ok
++                    || self.arena.fns[self.function as usize].kind == fnkind::ARROW
++                {
++                    return Err(());
++                }
++                self.arena.fns[self.function as usize].uses_super = 1;
++                self.advance()?;
++                if self.cur.kind == tk::LPAREN {
++                    if !self.derived_ctor {
++                        return Err(());
++                    }
++                    let (args_start, args_len, _) = self.parse_arguments()?;
++                    return Ok(self.arena.push_expr(ExprNode::new(
++                        etag::SUPER_CALL,
++                        0,
++                        args_start,
++                        args_len,
++                        0,
++                        tok.pos,
++                    )));
++                }
++                if self.cur.kind == tk::DOT {
++                    self.advance()?;
++                    let (sym_id, _) = self.property_name_sym()?;
++                    return Ok(self.arena.push_expr(ExprNode::new(
++                        etag::SUPER_PROPERTY,
++                        0,
++                        sym_id,
++                        NONE,
++                        0,
++                        tok.pos,
++                    )));
++                }
++                Err(())
++            }
+             tk::SLASH | tk::SLASH_EQ => self.parse_regex_literal(tok),
+             _ => Err(()),
+         }
+@@ -1956,6 +2392,8 @@ impl<'a, 'i> Parser<'a, 'i> {
+                         self.strict,
+                         tok.start,
+                         tok.pos,
++                        false,
++                        false,
+                     )?;
+                     let value = self.arena.push_expr(ExprNode::new(
+                         etag::FUNCTION,
+diff --git a/src/fast_compile/tests/classes_try.rs b/src/fast_compile/tests/classes_try.rs
+new file mode 100644
+index 0000000..3b02744
+--- /dev/null
++++ b/src/fast_compile/tests/classes_try.rs
+@@ -0,0 +1,321 @@
++use crate::{Context, Source};
++
++fn assert_fast_matches(source: &str, expected: &str) {
++    let mut fast = Context::default();
++    assert!(
++        super::super::try_compile(source.as_bytes(), None, &mut fast).is_some(),
++        "fast compiler rejected: {source}"
++    );
++    let fast_value = fast.eval_bytes(source.as_bytes(), None).expect("fast eval");
++    let fast_text = fast_value.to_string(&mut fast).unwrap().to_std_string_escaped();
++
++    let mut canonical = Context::default();
++    let canonical_value = canonical
++        .eval(Source::from_bytes(source))
++        .expect("canonical eval");
++    let canonical_text = canonical_value
++        .to_string(&mut canonical)
++        .unwrap()
++        .to_std_string_escaped();
++
++    assert_eq!(fast_text, canonical_text, "{source}");
++    assert_eq!(fast_text, expected, "{source}");
++}
++
++#[test]
++fn class_heritage_super_and_methods_match_canonical() {
++    assert_fast_matches(
++        r#"
++        (function () {
++          class Base {
++            constructor(kind, value) {
++              this.kind = kind;
++              this.value = value;
++            }
++            describe(prefix) {
++              return prefix + ":" + this.kind + "=" + this.value;
++            }
++            evaluate() {
++              return this.value;
++            }
++          }
++          class Expr extends Base {
++            constructor(kind, value, tag) {
++              super(kind, value);
++              this.tag = tag;
++            }
++            describe(prefix) {
++              return super.describe(prefix) + "/" + this.tag;
++            }
++            evaluate() {
++              return super.evaluate() * 2;
++            }
++          }
++          class Sub extends Expr {
++            constructor(kind, value, tag) {
++              super(kind, value, tag);
++            }
++            describe(prefix) {
++              return super.describe(prefix) + "!";
++            }
++          }
++          const e = new Sub("num", 7, "t");
++          return [
++            e.describe("root"),
++            e.evaluate(),
++            e instanceof Sub,
++            e instanceof Expr,
++            e instanceof Base,
++            Object.getPrototypeOf(Sub) === Expr,
++          ].join("|");
++        })()
++        "#,
++        "root:num=7/t!|14|true|true|true|true",
++    );
++}
++
++#[test]
++fn class_fields_accessors_and_private_members_match_canonical() {
++    assert_fast_matches(
++        r#"
++        (function () {
++          let log = "";
++          class Counted {
++            static total = 10;
++            #value = 3;
++            #label;
++            public = 1;
++            constructor(label) {
++              this.#label = label;
++              Counted.total++;
++            }
++            get value() {
++              return this.#value;
++            }
++            set value(v) {
++              this.#value = v | 0;
++            }
++            get label() {
++              return this.#label;
++            }
++            describe(prefix) {
++              return prefix + ":" + this.label + "=" + this.value;
++            }
++          }
++          const a = new Counted("a");
++          const b = new Counted("b");
++          a.value = 9;
++          log += a.describe("x");
++          log += "|" + b.describe("y");
++          log += "|" + Counted.total;
++          return log;
++        })()
++        "#,
++        "x:a=9|y:b=3|12",
++    );
++}
++
++#[test]
++fn switch_cases_fallthrough_and_defaults_match_canonical() {
++    assert_fast_matches(
++        r#"
++        (function () {
++          const OP = { A: 0, B: 1, C: 2 };
++          function run(op) {
++            let out = "";
++            switch (op) {
++              case OP.A:
++                out += "a";
++              case OP.B:
++                out += "b";
++                break;
++              default:
++                out += "d";
++                break;
++              case OP.C:
++                out += "c";
++            }
++            return out;
++          }
++          return [run(OP.A), run(OP.B), run(OP.C), run(9)].join("|");
++        })()
++        "#,
++        "ab|b|c|d",
++    );
++}
++
++#[test]
++fn switch_completion_value_matches_canonical() {
++    assert_fast_matches(
++        "(function () { switch (1) { case 1: 7; break; } })()",
++        "undefined",
++    );
++    assert_fast_matches(
++        "(function () { switch (2) { case 1: 7; break; } })()",
++        "undefined",
++    );
++}
++
++#[test]
++fn try_catch_finally_paths_match_canonical() {
++    assert_fast_matches(
++        r#"
++        (function () {
++          let finallyCount = 0;
++          function f(x) {
++            let result = 0;
++            try {
++              if (x < 0) throw new RangeError("neg");
++              result = x * 3 + 1;
++              if (x % 2 === 0) return result;
++              result += 5;
++            } catch (e) {
++              result = -x + (e instanceof RangeError ? 10 : 0);
++            } finally {
++              finallyCount++;
++            }
++            return result;
++          }
++          function g(x) {
++            try {
++              if (x > 2) return x * 2;
++              throw new Error("small");
++            } catch (e) {
++              return x + 100;
++            } finally {
++              finallyCount++;
++            }
++          }
++          function h() {
++            try {
++              return "try";
++            } finally {
++              return "finally";
++            }
++          }
++          return [f(-2), f(3), f(4), g(3), g(1), h(), finallyCount].join("|");
++        })()
++        "#,
++        "12|15|13|6|101|finally|5",
++    );
++}
++
++#[test]
++fn try_finally_routes_break_continue_and_nested_finally() {
++    assert_fast_matches(
++        r#"
++        (function () {
++          let log = "";
++          let total = 0;
++          for (let i = 0; i < 4; i++) {
++            try {
++              try {
++                if (i === 1) continue;
++                if (i === 3) break;
++                log += "b" + i;
++              } finally {
++                log += "f" + i;
++              }
++            } finally {
++              log += "g" + i;
++              total += i;
++            }
++          }
++          return log + "|" + total;
++        })()
++        "#,
++        "b0f0g0f1g1b2f2g2f3g3|6",
++    );
++}
++
++#[test]
++fn try_without_catch_and_catch_without_binding_match_canonical() {
++    assert_fast_matches(
++        r#"
++        (function () {
++          let out = 0;
++          function f() {
++            try {
++              throw 4;
++            } catch {
++              out += 10;
++              return 1;
++            } finally {
++              out += 100;
++            }
++          }
++          function g() {
++            let x = 0;
++            try {
++              x = 2;
++            } finally {
++              out += x;
++            }
++            return x;
++          }
++          return f() + g() + out;
++        })()
++        "#,
++        "115",
++    );
++}
++
++#[test]
++fn switch_try_source_map_stays_ordered() {
++    assert_fast_matches(
++        r#"
++        (function () {
++          const code = [0, 1, 2, 9, 4, 5];
++          const vars = new Int32Array(4);
++          vars[0] = 3;
++          let pc = 0;
++          let steps = 0;
++          let out = 0;
++          while (pc < code.length && steps++ < 20) {
++            const op = code[pc++];
++            try {
++              switch (op) {
++                case 0:
++                  vars[0] = vars[0] + 1;
++                  break;
++                case 1:
++                  vars[1] = vars[0] * 2;
++                  break;
++                case 2:
++                  out = vars[1];
++                  return out;
++                default:
++                  out = -1;
++                  break;
++              }
++            } catch (e) {
++              out = -2;
++            } finally {
++              out += 1;
++            }
++          }
++          return out;
++        })()
++        "#,
++        "8",
++    );
++}
++
++#[test]
++fn unsupported_class_and_try_constructs_still_fall_back() {
++    for source in [
++        "class A {} class B extends A {}",
++        "function f() { super.x; }",
++        "class A { #x; #x; }",
++        "class A { m() { return this.#missing; } }",
++        "class A { get x(a) {} }",
++        "class A { set x(a, b) {} }",
++        "try {}",
++    ] {
++        let mut context = Context::default();
++        assert!(
++            super::super::try_compile(source.as_bytes(), None, &mut context).is_none(),
++            "{source}"
++        );
++    }
++}
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index 90cd005..07fab23 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -2793,7 +2793,14 @@ fn get_property_by_name_string(
+     if ic.name == StaticJsStrings::LENGTH {
+         return Some(JsValue::from(string.len() as u32));
+     }
+-    if !matches!(PropertyKey::from(ic.name.clone()), PropertyKey::String(_)) {
++    let name_str = ic.name.as_str();
++    if name_str.len() == 0
++        || (name_str.len() <= 10
++            && name_str
++                .iter()
++                .next()
++                .is_some_and(|first| (b'0' as u16..=b'9' as u16).contains(&first)))
++    {
+         return None;
+     }
+     let string_proto = context
+@@ -4189,6 +4196,45 @@ fn run_outlined_opcode(
+     }
+ }
+
++/// The `Move` arm of `run_loop`, including a fused `dst = src; src++` postfix update.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn move_step(context: &mut Context, rp: usize, raw: &[u8], next: usize) -> usize {
++    let ((dst, src), next_pc) =
++        <(RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
++    let next_byte = raw.get(next_pc).copied();
++    if matches!(
++        next_byte,
++        Some(byte) if byte == Opcode::Inc as u8 || byte == Opcode::Dec as u8
++    ) {
++        let ((inc_dst, inc_src), after_inc) =
++            <(RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next_pc + 1);
++        if u32::from(inc_dst) == u32::from(src)
++            && u32::from(inc_src) == u32::from(dst)
++            && u32::from(dst) != u32::from(src)
++            && let Some(old) = context.register_at(rp, src.into()).as_integer32()
++        {
++            let updated = if next_byte == Some(Opcode::Inc as u8) {
++                old.checked_add(1)
++            } else {
++                old.checked_sub(1)
++            };
++            if let Some(updated) = updated {
++                context.set_register_at(rp, dst.into(), JsValue::from(old));
++                context.set_register_at(rp, src.into(), JsValue::from(updated));
++                if raw.get(after_inc) == Some(&(Opcode::Jump as u8)) {
++                    let (address, _) = <Address as SafeDecode>::safe_decode(raw, after_inc + 1);
++                    return u32::from(address) as usize;
++                }
++                return after_inc;
++            }
++        }
++    }
++    let value = context.register_at(rp, src.into()).clone();
++    context.set_register_at(rp, dst.into(), value);
++    next_pc
++}
++
+ /// The `This` arm of `run_loop`: a cached `this` read, including the fused `this.x` named-load
+ /// fast path.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+@@ -4222,17 +4268,34 @@ fn this_fast(
+                 .with_object(|obj| {
+                     let object = obj.try_borrow().ok()?;
+                     let ic = code.initialized_ic(site.into())?;
+-                    let slot = ic.get_slot(object.shape())?;
+-                    if slot.attributes.intersects(
+-                        SlotAttributes::PROTOTYPE | SlotAttributes::GET | SlotAttributes::SET,
+-                    ) {
+-                        return None;
++                    let shape = object.shape();
++                    if let Some(slot) = ic.get_slot(shape) {
++                        if slot
++                            .attributes
++                            .intersects(SlotAttributes::GET | SlotAttributes::SET)
++                        {
++                            return None;
++                        }
++                        if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
++                            return shape.with_prototype(|prototype| {
++                                prototype.and_then(|prototype| {
++                                    prototype.try_borrow().ok().and_then(|borrowed| {
++                                        borrowed
++                                            .properties()
++                                            .storage
++                                            .get(slot.index as usize)
++                                            .cloned()
++                                    })
++                                })
++                            });
++                        }
++                        return object
++                            .properties()
++                            .storage
++                            .get(slot.index as usize)
++                            .cloned();
+                     }
+-                    object
+-                        .properties()
+-                        .storage
+-                        .get(slot.index as usize)
+-                        .cloned()
++                    ic.get_proto_slot(obj, shape)
+                 })
+                 .flatten();
+             if value.is_some() {
+@@ -5510,13 +5573,7 @@ impl Context {
+                             }
+                         }
+                         Opcode::Move => {
+-                            let ((dst, src), next_pc) =
+-                                <(RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(
+-                                    raw, next,
+-                                );
+-                            pc = next_pc;
+-                            let value = self.register_at(rp, src.into()).clone();
+-                            self.set_register_at(rp, dst.into(), value);
++                            pc = move_step(self, rp, raw, next);
+                             continue 'inner;
+                         }
+                         Opcode::PushFromRegister => {
+diff --git a/src/vm/tests.rs b/src/vm/tests.rs
+index 0615ec8..7633d06 100644
+--- a/src/vm/tests.rs
++++ b/src/vm/tests.rs
+@@ -50,6 +50,97 @@ fn indexed_super_assignment_writes_the_receiver() {
+     "#})]);
+ }
+
++#[test]
++fn this_property_fusion_reads_inherited_and_prototype_data() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            let getter_calls = 0;
++            class Base {
++                constructor() {
++                    this.x = 4;
++                }
++                method() {
++                    return this.x;
++                }
++                inherited() {
++                    return this.x + 2;
++                }
++            }
++            class Derived extends Base {
++                constructor() {
++                    super();
++                }
++                method() {
++                    return this.x * 3;
++                }
++                callInherited() {
++                    return this.inherited();
++                }
++            }
++            class Accessors {
++                get value() {
++                    getter_calls++;
++                    return 9;
++                }
++                read() {
++                    return this.value;
++                }
++            }
++            class TwoHop extends Derived {}
++            const d = new TwoHop();
++            if (d.method() !== 12) return false;
++            if (d.callInherited() !== 6) return false;
++            const a = new Accessors();
++            if (a.read() !== 9 || getter_calls !== 1) return false;
++            Derived.prototype.inherited = function () { return 40; };
++            if (d.callInherited() !== 40) return false;
++            d.x = 5;
++            if (d.method() !== 15) return false;
++            return true;
++        })()
++    "#})]);
++}
++
++#[test]
++fn move_inc_fusion_preserves_postfix_coercion_and_overflow() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (function () {
++            function inc(x) {
++                const y = x++;
++                return [x, y];
++            }
++            function dec(x) {
++                const y = x--;
++                return [x, y];
++            }
++            const ints = inc(4);
++            if (ints[0] !== 5 || ints[1] !== 4) return false;
++            const neg = inc(-1);
++            if (neg[0] !== 0 || neg[1] !== -1) return false;
++            const max = inc(2147483647);
++            if (max[0] !== 2147483648 || max[1] !== 2147483647) return false;
++            const min = dec(-2147483648);
++            if (min[0] !== -2147483649 || min[1] !== -2147483648) return false;
++            const float = inc(1.5);
++            if (float[0] !== 2.5 || float[1] !== 1.5) return false;
++            const str = inc("2");
++            if (str[0] !== 3 || str[1] !== 2) return false;
++            const sum = inc({ valueOf() { return 7; } });
++            if (sum[0] !== 8 || sum[1] !== 7) return false;
++            const big = inc(2n);
++            if (big[0] !== 3n || big[1] !== 2n) return false;
++            let threw = false;
++            try {
++                inc(Symbol("s"));
++            } catch (e) {
++                threw = e instanceof TypeError;
++            }
++            if (!threw) return false;
++            return true;
++        })()
++    "#})]);
++}
++
+ #[test]
+ fn call_frame_layout_keeps_hot_fields_first() {
+     use std::mem::{offset_of, size_of};
