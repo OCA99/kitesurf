@@ -8998,7 +8998,9 @@ fn new_obj_scalar(v: &BoaValue) -> Option<(u32, u32, u32)> {
 }
 
 fn write_new_obj_key(base: usize, key: &JsString) {
-    BRIDGE_NEW_OBJ[base + 3].store(key.len() as u32, Ordering::Relaxed);
+    let len = key.len() as u32;
+    let key_word = boa_string_intern_id(key).map_or(len, |id| 0x8000_0000 | (id << 7) | len);
+    BRIDGE_NEW_OBJ[base + 3].store(key_word, Ordering::Relaxed);
     match key.as_str().variant() {
         JsStrVariant::Latin1(bytes) => {
             for (i, chunk) in bytes.chunks(2).enumerate() {

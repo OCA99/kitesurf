@@ -1625,16 +1625,23 @@ function __ksHydrateNewObject(handle, idx, count) {
     return;
   }
   const values = __ksObjectCreate(null);
-  const mem = getUint32ArrayMemory0();
   let protoMethods = 0;
   for (let i = 0; i < count; i++) {
+    const mem = getUint32ArrayMemory0();
     const base = idx + 6 + i * 36;
-    const length = mem[base + 3];
-    if (length > 64) return;
-    let key = "";
-    for (let j = 0; j < length; j++) {
-      const word = mem[base + 4 + (j >>> 1)];
-      key += __ksDirectCall(__ksFromCharCode, undefined, (word >>> ((j & 1) * 16)) & 65535);
+    const keyWord = mem[base + 3];
+    const interned = (keyWord & 0x80000000) !== 0;
+    const length = interned ? keyWord & 0x7f : keyWord;
+    let key = interned
+      ? __ksIdToStr[(keyWord & 0x7fffffff) >>> 7]
+      : undefined;
+    if (key === undefined) {
+      if (length > 64) return;
+      key = "";
+      for (let j = 0; j < length; j++) {
+        const word = mem[base + 4 + (j >>> 1)];
+        key += __ksDirectCall(__ksFromCharCode, undefined, (word >>> ((j & 1) * 16)) & 65535);
+      }
     }
     const tag = mem[base];
     let value;
