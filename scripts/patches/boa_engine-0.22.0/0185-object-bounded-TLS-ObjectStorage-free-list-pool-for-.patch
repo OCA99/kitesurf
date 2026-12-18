@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 19:12:18 +0000
+Subject: [PATCH] object: bounded TLS ObjectStorage free-list pool for small
+ Vec<JsValue> buffers
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/object/mod.rs          |  26 +++++---
+ src/object/property_map.rs | 133 ++++++++++++++++++++++++++++++++++---
+ 2 files changed, 140 insertions(+), 19 deletions(-)
+
+diff --git a/src/object/mod.rs b/src/object/mod.rs
+index e25fd39..350d5a2 100644
+--- a/src/object/mod.rs
++++ b/src/object/mod.rs
+@@ -512,16 +512,22 @@ impl<'realm> FunctionObjectBuilder<'realm> {
+     #[must_use]
+     pub fn build(self) -> JsFunction {
+         let fast = self.function.fast_kind();
+-        let object = self.realm.intrinsics().templates().function().create(
+-            NativeFunctionObject {
+-                f: self.function,
+-                name: self.name.clone(),
+-                constructor: self.constructor,
+-                realm: Some(self.realm.clone()),
+-                fast,
+-            },
+-            vec![self.length.into(), self.name.into()],
+-        );
++        let data = NativeFunctionObject {
++            f: self.function,
++            name: self.name.clone(),
++            constructor: self.constructor,
++            realm: Some(self.realm.clone()),
++            fast,
++        };
++        let mut storage = pooled_storage_with_cap(2);
++        storage.push(self.length.into());
++        storage.push(self.name.into());
++        let object = self
++            .realm
++            .intrinsics()
++            .templates()
++            .function()
++            .create(data, storage);
+
+         JsFunction::from_object_unchecked(object)
+     }
+diff --git a/src/object/property_map.rs b/src/object/property_map.rs
+index 271df2a..b90ee24 100644
+--- a/src/object/property_map.rs
++++ b/src/object/property_map.rs
+@@ -10,7 +10,7 @@ use super::{
+ use crate::{JsValue, property::PropertyDescriptorBuilder};
+ use boa_gc::{Finalize, Trace, custom_trace};
+ use rustc_hash::FxHashMap;
+-use std::{collections::hash_map, iter::FusedIterator};
++use std::{cell::RefCell, collections::hash_map, iter::FusedIterator};
+ use thin_vec::ThinVec;
+
+ /// This represents all the indexed properties.
+@@ -627,13 +627,117 @@ fn push_storage_value(storage: &mut ObjectStorage, value: &JsValue) {
+     storage.push(value.clone());
+ }
+
++const SMALL4_STORAGE_CAPACITY: usize = 4;
++const SMALL8_STORAGE_CAPACITY: usize = 8;
++const SMALL4_POOL_LIMIT: usize = 512;
++const SMALL8_POOL_LIMIT: usize = 256;
++
++// Pool buffers stay empty, so no `JsValue` or `Gc` handle is retained in TLS.
++struct StoragePool {
++    small4: Vec<ObjectStorage>,
++    small8: Vec<ObjectStorage>,
++}
++
++thread_local! {
++    static STORAGE_POOL: RefCell<StoragePool> = const {
++        RefCell::new(StoragePool {
++            small4: Vec::new(),
++            small8: Vec::new(),
++        })
++    };
++}
++
++/// Takes an empty storage buffer with capacity for at least `min_cap` values.
++#[inline]
++pub(crate) fn take_pooled_storage(min_cap: usize) -> ObjectStorage {
++    if min_cap == 0 {
++        return ObjectStorage::new();
++    }
++    if min_cap <= SMALL4_STORAGE_CAPACITY {
++        let pooled = STORAGE_POOL.try_with(|pool| {
++            let Ok(mut pool) = pool.try_borrow_mut() else {
++                return None;
++            };
++            pool.small4.pop()
++        });
++        if let Ok(Some(storage)) = pooled {
++            debug_assert!(storage.is_empty());
++            debug_assert!(storage.capacity() == SMALL4_STORAGE_CAPACITY);
++            return storage;
++        }
++        return Vec::with_capacity(SMALL4_STORAGE_CAPACITY);
++    }
++    if min_cap <= SMALL8_STORAGE_CAPACITY {
++        let pooled = STORAGE_POOL.try_with(|pool| {
++            let Ok(mut pool) = pool.try_borrow_mut() else {
++                return None;
++            };
++            let storage = pool.small8.pop()?;
++            if storage.capacity() >= min_cap {
++                Some(storage)
++            } else {
++                pool.small8.push(storage);
++                None
++            }
++        });
++        if let Ok(Some(storage)) = pooled {
++            debug_assert!(storage.is_empty());
++            return storage;
++        }
++        return Vec::with_capacity(SMALL8_STORAGE_CAPACITY);
++    }
++    Vec::with_capacity(min_cap)
++}
++
++/// Takes an empty storage buffer with capacity for `cap` values from the pool.
++#[inline]
++pub(crate) fn pooled_storage_with_cap(cap: usize) -> ObjectStorage {
++    take_pooled_storage(cap)
++}
++
++/// Clears `storage` and returns its empty buffer to the thread-local pool.
++#[inline]
++pub(crate) fn recycle_storage(mut storage: ObjectStorage) {
++    let capacity = storage.capacity();
++    let pooled_size = capacity == SMALL4_STORAGE_CAPACITY
++        || (SMALL4_STORAGE_CAPACITY < capacity && capacity <= SMALL8_STORAGE_CAPACITY);
++    if !pooled_size {
++        return;
++    }
++    // Drop every value before borrowing the pool, so a value destructor can
++    // never re-enter the thread-local borrow.
++    storage.clear();
++    let _ = STORAGE_POOL.try_with(move |pool| {
++        let Ok(mut pool) = pool.try_borrow_mut() else {
++            return;
++        };
++        if capacity == SMALL4_STORAGE_CAPACITY {
++            if pool.small4.len() < SMALL4_POOL_LIMIT {
++                pool.small4.push(storage);
++            }
++        } else if pool.small8.len() < SMALL8_POOL_LIMIT {
++            pool.small8.push(storage);
++        }
++    });
++}
++
+ /// Grows full property storage for a cached transition; out of line so the hit stays small.
+ #[cold]
+ #[inline(never)]
+ fn push_grown_transition_storage(storage: &mut ObjectStorage, value: JsValue) {
+-    if storage.capacity() == 0 {
+-        storage.reserve_exact(2);
+-    }
++    let capacity = storage.capacity();
++    let next_capacity = if capacity < SMALL4_STORAGE_CAPACITY {
++        SMALL4_STORAGE_CAPACITY
++    } else if capacity < SMALL8_STORAGE_CAPACITY {
++        SMALL8_STORAGE_CAPACITY
++    } else {
++        storage.push(value);
++        return;
++    };
++    let mut grown = take_pooled_storage(next_capacity);
++    grown.append(storage);
++    let old = std::mem::replace(storage, grown);
++    recycle_storage(old);
+     storage.push(value);
+ }
+
+@@ -767,6 +871,16 @@ pub struct PropertyMap {
+
+ impl Finalize for PropertyMap {}
+
++impl Drop for PropertyMap {
++    #[inline]
++    fn drop(&mut self) {
++        if self.storage.capacity() != 0 {
++            let storage = std::mem::take(&mut self.storage);
++            recycle_storage(storage);
++        }
++    }
++}
++
+ // SAFETY: every `Gc` this map owns is marked. The shape branch skips the derived
+ // `Shape`/`Inner` enum matches, storage and dense element loops skip non-object values
+ // before tracing the `JsObject`'s inner `Gc` handle directly, and numeric indexed
+@@ -1401,8 +1515,8 @@ impl PropertyMap {
+         out_slot.index = index;
+         out_slot.attributes = (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS) | attributes;
+
+-        // Start at two slots, not Vec's four; most objects built a property at a
+-        // time (literals, `this.x = ...`) have one or two, and the rest double from here.
++        // Start at capacity 4 from the storage pool; objects built a property at a
++        // time (literals, `this.x = ...`) recycle that buffer when they are swept.
+         if self.storage.capacity() == 0 {
+             Self::reserve_initial_storage(&mut self.storage);
+         }
+@@ -1412,7 +1526,8 @@ impl PropertyMap {
+     #[cold]
+     #[inline(never)]
+     fn reserve_initial_storage(storage: &mut ObjectStorage) {
+-        storage.reserve_exact(2);
++        debug_assert_eq!(storage.capacity(), 0);
++        *storage = take_pooled_storage(SMALL4_STORAGE_CAPACITY);
+     }
+
+     #[cold]
+@@ -1502,7 +1617,7 @@ impl PropertyMap {
+         if let Some(shape) = self.shape.try_insert_data_transition(key) {
+             self.replace_shape(shape);
+             // Same storage a data property inserted through `insert_with_slot` gets: a new slot
+-            // at the end, two reserved up front for the objects built a property at a time.
++            // at the end, capacity 4 from the pool for objects built a property at a time.
+             if self.storage.capacity() == 0 {
+                 Self::reserve_initial_storage(&mut self.storage);
+             }
+@@ -1624,7 +1739,7 @@ impl PropertyMap {
+         self.replace_shape(self.shape.insert_property_transition(transition_key));
+
+         // Same storage a data property inserted through `insert_with_slot` gets: a new slot at
+-        // the end, two reserved up front for the objects built a property at a time.
++        // the end, capacity 4 from the pool for objects built a property at a time.
+         if self.storage.capacity() == 0 {
+             Self::reserve_initial_storage(&mut self.storage);
+         }
