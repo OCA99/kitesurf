@@ -1975,7 +1975,16 @@ fn with_context_inner<const KEEP_LEASE: bool, R>(f: impl FnOnce(&mut Context) ->
         flush_pending_and_bump_epoch_chaperoned(ctx);
     }
     let result = f(ctx);
-    flush_boa_to_v8_leases();
+    if KEEP_LEASE {
+        let state = boa_state();
+        let for_in_live = ENTRY.with(|c| c.get().flags & FLAG_FOR_IN_LIVE != 0);
+        if for_in_live || state & BOA_STATE_ENUM != 0 {
+            bump_for_in_epoch();
+        }
+        flush_dirty_boa_to_v8_if_any();
+    } else {
+        flush_boa_to_v8_leases();
+    }
     guard.mark_flushed();
     Some(result)
 }
@@ -2009,6 +2018,8 @@ fn flush_pending_and_bump_epoch_chaperoned(ctx: &mut Context) {
 
 fn with_v8_lease_core<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
     let _g = set_context_ptr(ctx as *mut Context);
+    // Clean V8->Boa leases stay flushed here: V8 proxy traps can mutate a
+    // Boa prototype without invalidating other handles' inherited leases.
     flush_pending_and_bump_epoch();
     let r = f();
     flush_pending_and_bump_epoch();
@@ -2033,8 +2044,17 @@ fn flush_dirty_boa_to_v8_before_invalidate() {
 
 pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
     let state = boa_state();
+    let for_in_live = ENTRY.with(|c| c.get().flags & FLAG_FOR_IN_LIVE != 0);
+    let bump_for_in = |state: u16| {
+        let for_in_live = ENTRY.with(|c| c.get().flags & FLAG_FOR_IN_LIVE != 0);
+        if for_in_live || state & BOA_STATE_ENUM != 0 {
+            bump_for_in_epoch();
+        }
+    };
     if state == 0 && lease_state() == 0 {
-        bump_for_in_epoch();
+        if for_in_live {
+            bump_for_in_epoch();
+        }
         let r = {
             let _g = set_context_ptr(ctx as *mut Context);
             let r = f();
@@ -2050,7 +2070,7 @@ pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
             invalidate_value_leases();
             invalidate_proto_cache();
         } else {
-            bump_for_in_epoch();
+            bump_for_in(post);
         }
         return r;
     }
@@ -2059,7 +2079,7 @@ pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
         invalidate_value_leases();
         invalidate_proto_cache();
     } else {
-        bump_for_in_epoch();
+        bump_for_in(state);
     }
     let r = with_v8_lease_core(ctx, f);
     let post = boa_state();
@@ -2068,7 +2088,7 @@ pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
         invalidate_value_leases();
         invalidate_proto_cache();
     } else {
-        bump_for_in_epoch();
+        bump_for_in(post);
     }
     r
 }

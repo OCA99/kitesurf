@@ -1173,12 +1173,40 @@ function __ksLeaseMaps(lease) {
   if (lease.flags === null) {
     lease.vals = __ksObjectCreate(null);
     lease.flags = __ksObjectCreate(null);
+    lease.used = [];
+    lease.usedFlags = lease.flags;
   }
 }
 function __ksLeaseReset(lease, epoch) {
+  const flags = lease.flags;
+  const used = lease.used;
+  if (flags !== null) {
+    const vals = lease.vals;
+    if (
+      used !== null &&
+      lease.usedFlags === flags &&
+      used.length === lease.count &&
+      used.length <= 32
+    ) {
+      for (let i = 0; i < used.length; i++) {
+        const k = used[i];
+        __ksReflectDelete(flags, k);
+        if (vals !== null) __ksReflectDelete(vals, k);
+      }
+      used.length = 0;
+    } else {
+      lease.flags = null;
+      lease.vals = null;
+      lease.used = null;
+      lease.usedFlags = null;
+    }
+  } else {
+    if (used !== null) used.length = 0;
+    lease.vals = null;
+    lease.used = null;
+    lease.usedFlags = null;
+  }
   lease.epoch = epoch;
-  lease.vals = null;
-  lease.flags = null;
   lease.dirty = null;
   lease.queued = false;
   lease.keys = null;
@@ -1217,6 +1245,8 @@ function __ksLeaseEnsure(handle) {
     handle: handle,
     vals: null,
     flags: null,
+    used: null,
+    usedFlags: null,
     dirty: null,
     queued: false,
     count: 0,
@@ -1247,10 +1277,15 @@ function __ksLeaseRecord(handle, keyId, kind, val, leaseFlags) {
   const lease = __ksLeaseEnsure(handle);
   if (lease === null) return;
   __ksLeaseMaps(lease);
+  if (lease.vals === null) lease.vals = __ksObjectCreate(null);
   if ((leaseFlags & 16) === 0) __ksBoaLeaseInherited = true;
   if (lease.flags[keyId] === undefined) {
     if (lease.count >= __ksBoaLeaseMaxKeys) return;
     lease.count += 1;
+    if (lease.used !== null && lease.usedFlags === lease.flags &&
+        lease.used.length < 32) {
+      lease.used.push(keyId);
+    }
   }
   const bits =
     kind |
@@ -2462,64 +2497,112 @@ const __ksSetExtraOwnData = 8;
 const __ksSetExtraWritable = 16;
 const __ksSetExtraEnumerable = 32;
 const __ksSetExtraConfigurable = 64;
+// Bit 1 reports setMayRun, bit 2 extensible, bits 8..64 cache own descriptor attrs.
 function __ksV8SetProbe(obj, key) {
-  if (!__ksProxyTrackingActive) return 0;
-  if (obj === null) return 0;
-  if (typeof obj !== "object" && typeof obj !== "function") return 0;
-  if (__ksWsHasFn(__ksTrackedProxies, obj)) return 0;
-  if (__ksWmGetFn(__ksOurV8, obj) !== undefined) return 0;
-  if (__ksWmGetFn(__ksTargetHandles, obj) !== undefined) return 0;
+  if (!__ksProxyTrackingActive) return 1;
+  if (obj === null) return 1;
+  if (typeof obj !== "object" && typeof obj !== "function") return 1;
+  if (obj !== __ksObjectProto) {
+    if (__ksWsHasFn(__ksTrackedProxies, obj)) return 1;
+    if (__ksWmGetFn(__ksOurV8, obj) !== undefined) return 1;
+    if (__ksWmGetFn(__ksTargetHandles, obj) !== undefined) return 1;
+  }
+  let extOk =
+    typeof obj === "object" &&
+    !__ksArrayBufferIsView(obj) &&
+    !__ksArrIsArray(obj) &&
+    __ksReflectIsExtensible(obj);
   const own = __ksReflectGopd(obj, key);
-  let attrs;
+  let attrs = 0;
+  let mayRun = false;
+  let setDone = false;
   if (own !== undefined) {
-    if (!__ksHasOwnFn(own, "value")) return 0;
-    return (
+    setDone = true;
+    if (__ksHasOwnFn(own, "value")) {
+      attrs =
+        __ksSetExtraOwnData |
+        (own.writable === true ? __ksSetExtraWritable : 0) |
+        (own.enumerable === true ? __ksSetExtraEnumerable : 0) |
+        (own.configurable === true ? __ksSetExtraConfigurable : 0);
+    } else {
+      mayRun = true;
+    }
+  } else {
+    attrs =
       __ksSetExtraOwnData |
-      (own.writable === true ? __ksSetExtraWritable : 0) |
-      (own.enumerable === true ? __ksSetExtraEnumerable : 0) |
-      (own.configurable === true ? __ksSetExtraConfigurable : 0)
-    );
+      __ksSetExtraWritable |
+      __ksSetExtraEnumerable |
+      __ksSetExtraConfigurable;
   }
-  attrs =
-    __ksSetExtraOwnData |
-    __ksSetExtraWritable |
-    __ksSetExtraEnumerable |
-    __ksSetExtraConfigurable;
-  let cur = __ksReflectGetProto(obj);
-  if (cur === null) return attrs;
-  if (cur === __ksObjectProto) {
-    if (__ksWsHasFn(__ksTrackedProxies, cur)) return 0;
-    if (__ksWmGetFn(__ksOurV8, cur) !== undefined) return 0;
-    if (__ksWmGetFn(__ksTargetHandles, cur) !== undefined) return 0;
-    const desc = __ksReflectGopd(cur, key);
-    return desc !== undefined && !__ksHasOwnFn(desc, "value") ? 0 : attrs;
+  let reachedNull = false;
+  let stopped = false;
+  if (!setDone || extOk) {
+    let cur = __ksReflectGetProto(obj);
+    let nodeCount = 1;
+    let i = 1;
+    if (cur === null) reachedNull = true;
+    while (cur !== null && i < 32) {
+      if (typeof cur !== "object" && typeof cur !== "function") {
+        if (!setDone) {
+          attrs = 0;
+          mayRun = true;
+          setDone = true;
+        }
+        extOk = false;
+        stopped = true;
+        break;
+      }
+      if (
+        cur !== __ksObjectProto &&
+        (__ksWsHasFn(__ksTrackedProxies, cur) ||
+          __ksWmGetFn(__ksOurV8, cur) !== undefined ||
+          __ksWmGetFn(__ksTargetHandles, cur) !== undefined)
+      ) {
+        if (!setDone) {
+          attrs = 0;
+          mayRun = true;
+          setDone = true;
+        }
+        extOk = false;
+        stopped = true;
+        break;
+      }
+      if (extOk) {
+        nodeCount += 1;
+        if (nodeCount > 15) extOk = false;
+      }
+      if (!setDone) {
+        const d = __ksReflectGopd(cur, key);
+        if (d !== undefined) {
+          if (!__ksHasOwnFn(d, "value")) {
+            attrs = 0;
+            mayRun = true;
+          }
+          setDone = true;
+        }
+      }
+      if (setDone && !extOk) {
+        stopped = true;
+        break;
+      }
+      cur = __ksReflectGetProto(cur);
+      i += 1;
+      if (cur === null) reachedNull = true;
+    }
+    if (!reachedNull && !stopped) {
+      if (!setDone) {
+        attrs = 0;
+        mayRun = true;
+        setDone = true;
+      }
+      extOk = false;
+    }
   }
-  for (let i = 1; i < 32; i++) {
-    if (cur === null) return attrs;
-    if (typeof cur !== "object" && typeof cur !== "function") return 0;
-    if (__ksWsHasFn(__ksTrackedProxies, cur)) return 0;
-    if (__ksWmGetFn(__ksOurV8, cur) !== undefined) return 0;
-    if (__ksWmGetFn(__ksTargetHandles, cur) !== undefined) return 0;
-    const d = __ksReflectGopd(cur, key);
-    if (d !== undefined) return __ksHasOwnFn(d, "value") ? attrs : 0;
-    cur = __ksReflectGetProto(cur);
-  }
-  return 0;
+  const ext = extOk && reachedNull;
+  return (mayRun ? 1 : 0) | attrs | (ext ? 2 : 0);
 }
 function __ksV8SafeExtensible(obj) {
-  if (obj === null || typeof obj !== "object") return false;
-  if (__ksArrayBufferIsView(obj) || __ksArrIsArray(obj)) return false;
-  if (!__ksReflectIsExtensible(obj)) return false;
-  let cur = obj;
-  for (let i = 0; i < 16; i++) {
-    if (cur === null) return true;
-    if (typeof cur !== "object" && typeof cur !== "function") return false;
-    if (__ksWsHasFn(__ksTrackedProxies, cur)) return false;
-    if (__ksWmGetFn(__ksOurV8, cur) !== undefined) return false;
-    if (__ksWmGetFn(__ksTargetHandles, cur) !== undefined) return false;
-    cur = __ksReflectGetProto(cur);
-  }
-  return false;
+  return (__ksV8SetProbe(obj, undefined) & 2) !== 0;
 }
 function __ks_v8_has_id(slot, keyId) {
   slot = slot >>> 0;
@@ -2599,17 +2682,16 @@ function __ks_v8_set_id(slot, keyId, tag, num) {
     const obj = __ksV8Mirror[slot];
     const key = __ksBoaKeys[keyId];
     const hint = __ksHintGet(slot, keyId);
-    const probe = hint !== undefined && (hint & 0x80) !== 0 ? 0 : __ksV8SetProbe(obj, key);
-    const ran = probe === 0;
+    const probe = hint !== undefined && (hint & 0x80) !== 0 ? 1 : __ksV8SetProbe(obj, key);
+    const ran = (probe & 1) !== 0;
     const ok = __ksReflectSet(obj, key, __ksSetVal(tag, num));
     if (!ran) __ksHintClear(slot, keyId);
     const meta = __ksMetaIdx();
     let extra = 0;
     if (!ran && ok) {
-      if (__ksV8SafeExtensible(obj)) extra |= 2;
+      extra = probe;
       if (obj !== null && (typeof obj === "object" || typeof obj === "function") &&
           __ksWsHasFn(__ksV8ProtoObjs, obj)) extra |= 4;
-      extra |= probe;
     }
     const mem = getUint32ArrayMemory0();
     mem[meta + 4] = ran ? 1 : 0;
@@ -2678,17 +2760,16 @@ function __ksSetString(slot, keyId, value) {
     const obj = __ksV8Mirror[s];
     const key = __ksBoaKeys[k];
     const hint = __ksHintGet(s, k);
-    const probe = hint !== undefined && (hint & 0x80) !== 0 ? 0 : __ksV8SetProbe(obj, key);
-    const ran = probe === 0;
+    const probe = hint !== undefined && (hint & 0x80) !== 0 ? 1 : __ksV8SetProbe(obj, key);
+    const ran = (probe & 1) !== 0;
     const ok = __ksReflectSet(obj, key, value);
     if (!ran) __ksHintClear(s, k);
     const idx = __ksMetaIdx();
     let extra = 0;
     if (!ran && ok) {
-      if (__ksV8SafeExtensible(obj)) extra |= 2;
+      extra = probe;
       if (obj !== null && (typeof obj === "object" || typeof obj === "function") &&
           __ksWsHasFn(__ksV8ProtoObjs, obj)) extra |= 4;
-      extra |= probe;
     }
     const mem = getUint32ArrayMemory0();
     mem[idx + 4] = ran ? 1 : 0;
@@ -3943,9 +4024,19 @@ function __ksBridgeTrapHas(target, key) {
   if (keyId !== 0 && hasFlags !== 0 && mem[metaIdx + 6] === epoch) {
     const lease = __ksLeaseEnsure(handle);
     if (lease !== null) {
-      __ksLeaseMaps(lease);
+      if (lease.flags === null) {
+        lease.flags = __ksObjectCreate(null);
+        lease.used = [];
+        lease.usedFlags = lease.flags;
+      }
       if (lease.flags[keyId] !== undefined || lease.count < __ksBoaLeaseMaxKeys) {
-        if (lease.flags[keyId] === undefined) lease.count += 1;
+        if (lease.flags[keyId] === undefined) {
+          lease.count += 1;
+          if (lease.used !== null && lease.usedFlags === lease.flags &&
+              lease.used.length < 32) {
+            lease.used.push(keyId);
+          }
+        }
         lease.flags[keyId] = found ? 32 : 64;
         __ksMarkLeaseLive();
       }
@@ -4071,9 +4162,14 @@ function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
         if (lease !== null && lease.epoch === mem[metaIdx + 6]) {
           if (lease.idxKind !== 0 && __ksIndexKey(key) >= 0) return d;
           __ksLeaseMaps(lease);
+          if (lease.vals === null) lease.vals = __ksObjectCreate(null);
           if (lease.flags[keyId] === undefined) {
             if (lease.count >= __ksBoaLeaseMaxKeys) return d;
             lease.count += 1;
+            if (lease.used !== null && lease.usedFlags === lease.flags &&
+                lease.used.length < 32) {
+              lease.used.push(keyId);
+            }
           }
           lease.flags[keyId] = 1 | (d.writable === true ? 4 : 0) | 8 | 16 | 32;
           lease.vals[keyId] = value;
@@ -4306,40 +4402,42 @@ function __ks_v8_get_id_lease(slot, keyId, allowFallback) {
     if (
       obj !== null &&
       (typeof obj === "object" || typeof obj === "function") &&
-      !__ksWsHasFn(__ksTrackedProxies, obj) &&
-      __ksWmGetFn(__ksTargetHandles, obj) === undefined &&
-      __ksWmGetFn(__ksOurV8, obj) === undefined
+      (obj === __ksObjectProto ||
+       (!__ksWsHasFn(__ksTrackedProxies, obj) &&
+        __ksWmGetFn(__ksTargetHandles, obj) === undefined &&
+        __ksWmGetFn(__ksOurV8, obj) === undefined))
     ) {
       const proto = __ksReflectGetProto(obj);
       const plain = proto === __ksObjectProto || proto === null;
-      let desc =
-        __ksProxyTrackingActive && __ksHasOwnFn(obj, key) ? __ksReflectGopd(obj, key) : undefined;
+      let desc = __ksProxyTrackingActive ? __ksReflectGopd(obj, key) : undefined;
       let inherited = false;
       let safe = plain;
       let holderWord = 0;
       if (__ksProxyTrackingActive && !__ksArrayBufferIsView(obj) && !__ksArrIsArray(obj)) {
         if (desc !== undefined) {
-          safe = !__ksV8ChainMayRunJS(proto);
+          safe = proto === null || proto === __ksObjectProto || !__ksV8ChainMayRunJS(proto);
         } else {
           let cur = proto;
           for (let i = 0; i < 8 && cur !== null; i++) {
-            if (
-              (typeof cur !== "object" && typeof cur !== "function") ||
-              __ksWsHasFn(__ksTrackedProxies, cur) ||
-              __ksWmGetFn(__ksOurV8, cur) !== undefined ||
-              __ksWmGetFn(__ksTargetHandles, cur) !== undefined
-            ) break;
-            if (__ksHasOwnFn(cur, key)) {
-              desc = __ksReflectGopd(cur, key);
-              if (desc !== undefined) {
-                inherited = true;
-                safe = true;
-                __ksWsAddFn(__ksV8ProtoObjs, cur);
-                const hslot = __ksWmGetFn(__ksV8MirrorSlots, cur);
-                if (hslot !== undefined) holderWord = (hslot + 1) >>> 0;
-                break;
-              }
+            if (cur !== __ksObjectProto) {
+              if (
+                (typeof cur !== "object" && typeof cur !== "function") ||
+                __ksWsHasFn(__ksTrackedProxies, cur) ||
+                __ksWmGetFn(__ksOurV8, cur) !== undefined ||
+                __ksWmGetFn(__ksTargetHandles, cur) !== undefined
+              ) break;
             }
+            const d = __ksReflectGopd(cur, key);
+            if (d !== undefined) {
+              desc = d;
+              inherited = true;
+              safe = true;
+              __ksWsAddFn(__ksV8ProtoObjs, cur);
+              const hslot = __ksWmGetFn(__ksV8MirrorSlots, cur);
+              if (hslot !== undefined) holderWord = (hslot + 1) >>> 0;
+              break;
+            }
+            if (cur === __ksObjectProto) break;
             cur = __ksReflectGetProto(cur);
           }
         }
