@@ -1,0 +1,584 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 18:30:31 +0000
+Subject: [PATCH] proxy,reflect: inline trap cache hit, single-borrow
+ invariants and direct proxy-receiver Reflect.set
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/proxy/mod.rs   | 152 +++++++++++++-------------
+ src/builtins/reflect/mod.rs | 212 ++++++++++++++++++++----------------
+ 2 files changed, 194 insertions(+), 170 deletions(-)
+
+diff --git a/src/builtins/proxy/mod.rs b/src/builtins/proxy/mod.rs
+index ee15e4a..36d5332 100644
+--- a/src/builtins/proxy/mod.rs
++++ b/src/builtins/proxy/mod.rs
+@@ -284,7 +284,7 @@ thread_local! {
+ }
+
+ /// Whether every named own key of a shape is configurable, cached by shape identity.
+-#[inline(never)]
++#[inline]
+ fn shape_all_keys_configurable(shape: &Shape) -> bool {
+     let epoch = boa_gc::sweep_epoch();
+     let shape_addr = shape.to_addr_usize();
+@@ -296,9 +296,20 @@ fn shape_all_keys_configurable(shape: &Shape) -> bool {
+                 && entry.shape_version == shape_version
+         })
+     });
+-    if let Some(entry) = cached {
+-        return entry.all_configurable;
++    match cached {
++        Some(entry) => entry.all_configurable,
++        None => shape_all_keys_configurable_slow(shape, epoch, shape_addr, shape_version),
+     }
++}
++
++/// Fills the `TARGET_SHAPES` cache way for a shape missing the cache.
++#[inline(never)]
++fn shape_all_keys_configurable_slow(
++    shape: &Shape,
++    epoch: u32,
++    shape_addr: usize,
++    shape_version: u32,
++) -> bool {
+     let all_configurable = scan_shape_keys_all_configurable(shape);
+     let way = TARGET_SHAPE_NEXT.with(|next| {
+         let way = usize::from(next.get()) % TARGET_SHAPE_WAYS;
+@@ -330,6 +341,21 @@ fn ordinary_target_all_own_configurable(target: &JsObject) -> bool {
+         && shape_all_keys_configurable(&properties.shape)
+ }
+
++/// Whether `target` is ordinary, extensible, and every own key is configurable.
++#[inline]
++fn ordinary_target_all_own_configurable_and_extensible(target: &JsObject) -> bool {
++    if !has_ordinary_get_own_property(target) || !target_has_ordinary_is_extensible(target) {
++        return false;
++    }
++    let Ok(borrowed) = target.try_borrow() else {
++        return false;
++    };
++    let properties = borrowed.properties();
++    properties.extensible()
++        && indexed_keys_all_configurable(&properties.indexed_properties)
++        && shape_all_keys_configurable(&properties.shape)
++}
++
+ /// Whether a `get`/`set` trap result on a host-trapped proxy skips the ES invariant checks.
+ /// True when `target` has ordinary `[[GetOwnProperty]]` and its own property for `key`
+ /// is missing or configurable, which the spec accepts unconditionally.
+@@ -1767,13 +1793,12 @@ fn fill_trap_cache(
+ }
+
+ enum TrapCacheStep {
+-    Done(TrapLookup),
+     Fill,
+     Absent,
+ }
+
+ /// Looks up a handler trap through the proxy's shape-guarded own-slot cache.
+-#[inline(never)]
++#[inline]
+ fn cached_trap_lookup(proxy: &Proxy, handler: &JsObject, kind: TrapKind) -> TrapLookup {
+     let cache = &proxy.trap_cache;
+     let epoch = boa_gc::sweep_epoch();
+@@ -1789,22 +1814,21 @@ fn cached_trap_lookup(proxy: &Proxy, handler: &JsObject, kind: TrapKind) -> Trap
+         } else {
+             let entry = cache.entry(kind);
+             if entry <= TRAP_SLOT_MAX {
+-                if let Some(value) = properties.storage.get(entry as usize) {
+-                    TrapCacheStep::Done(classify_trap_value(value))
+-                } else {
+-                    TrapCacheStep::Done(TrapLookup::Slow)
+-                }
+-            } else if entry == TRAP_SLOT_UNKNOWN {
++                return match properties.storage.get(entry as usize) {
++                    Some(value) => classify_trap_value(value),
++                    None => TrapLookup::Slow,
++                };
++            }
++            if entry == TRAP_SLOT_UNKNOWN {
+                 TrapCacheStep::Fill
+             } else if entry == TRAP_SLOT_ABSENT {
+                 TrapCacheStep::Absent
+             } else {
+-                TrapCacheStep::Done(TrapLookup::Slow)
++                return TrapLookup::Slow;
+             }
+         }
+     };
+     match step {
+-        TrapCacheStep::Done(lookup) => lookup,
+         TrapCacheStep::Fill => fill_trap_cache(cache, handler, kind),
+         TrapCacheStep::Absent => {
+             if proto_chain_matches(handler, cache) {
+@@ -2257,9 +2281,7 @@ fn proxy_exotic_get_own_property_undefined_result(
+     key: &PropertyKey,
+     context: &mut InternalMethodPropertyContext<'_>,
+ ) -> JsResult<Option<PropertyDescriptor>> {
+-    if ordinary_target_all_own_configurable(target)
+-        && target_is_extensible_ordinary(target) == Some(true)
+-    {
++    if ordinary_target_all_own_configurable_and_extensible(target) {
+         return Ok(None);
+     }
+     match ordinary_target_own_property(target, key) {
+@@ -2513,6 +2535,26 @@ fn prototype_descriptor_fields(shape: &Shape) -> u8 {
+     mask
+ }
+
++/// Whether `proto`'s ordinary chain has none of the `missing` descriptor fields.
++#[inline(never)]
++fn descriptor_proto_fields_clean(proto: &JsObject, missing: u8, depth: usize) -> bool {
++    if depth >= DESCRIPTOR_PROTOTYPE_LIMIT
++        || !proto.is_ordinary()
++        || !has_ordinary_get_own_property(proto)
++    {
++        return false;
++    }
++    let borrowed = proto.borrow();
++    let shape = &borrowed.properties().shape;
++    if missing != 0 && prototype_descriptor_fields(shape) & missing != 0 {
++        return false;
++    }
++    shape.with_prototype(|next| match next {
++        None => true,
++        Some(next) => descriptor_proto_fields_clean(next, missing, depth + 1),
++    })
++}
++
+ /// `ToPropertyDescriptor` for an ordinary descriptor object with own plain data fields and no
+ /// descriptor keys on its ordinary prototype chain. Returns `None` to keep generic errors.
+ #[inline(never)]
+@@ -2521,38 +2563,23 @@ pub(crate) fn fast_ordinary_property_descriptor(obj: &JsObject) -> Option<Proper
+         return None;
+     }
+     let mut fields = [const { None }; DESCRIPTOR_FIELD_COUNT];
+-    let (present, prototype) = {
++    {
+         let object = obj.borrow();
+-        let present = collect_descriptor_own_fields(object.properties(), &mut fields)?;
+-        (present, object.prototype())
+-    };
++        let properties = object.properties();
++        let present = collect_descriptor_own_fields(properties, &mut fields)?;
++        let missing = !present & DESC_ALL_FIELDS;
++        let clean = properties.shape.with_prototype(|proto| match proto {
++            None => true,
++            Some(proto) => descriptor_proto_fields_clean(proto, missing, 0),
++        });
++        if !clean {
++            return None;
++        }
++    }
+     let [value, writable, enumerable, configurable, get, set] = fields;
+     let enumerable = enumerable.map(|value| value.to_boolean());
+     let configurable = configurable.map(|value| value.to_boolean());
+     let writable = writable.map(|value| value.to_boolean());
+-    let missing = !present & DESC_ALL_FIELDS;
+-
+-    let mut prototype = prototype;
+-    for _ in 0..DESCRIPTOR_PROTOTYPE_LIMIT {
+-        let Some(proto) = prototype else {
+-            break;
+-        };
+-        if !proto.is_ordinary() || !has_ordinary_get_own_property(&proto) {
+-            return None;
+-        }
+-        let next = {
+-            let borrowed = proto.borrow();
+-            let shape = &borrowed.properties().shape;
+-            if missing != 0 && prototype_descriptor_fields(shape) & missing != 0 {
+-                return None;
+-            }
+-            shape.with_prototype(|prototype| prototype.cloned())
+-        };
+-        prototype = next;
+-    }
+-    if prototype.is_some() {
+-        return None;
+-    }
+
+     if let Some(ref getter) = get
+         && !getter.is_undefined()
+@@ -2628,10 +2655,9 @@ fn proxy_exotic_get_own_property_validate_result(
+ ) -> JsResult<Option<PropertyDescriptor>> {
+     // A configurable target descriptor is compatible with every complete result descriptor, and
+     // an ordinary target has no side effects in the `[[GetOwnProperty]]`/`[[IsExtensible]]` steps.
+-    if target_has_ordinary_is_extensible(target)
+-        && (ordinary_target_all_own_configurable(target)
+-            && target_is_extensible_ordinary(target) == Some(true)
+-            || matches!(
++    if ordinary_target_all_own_configurable_and_extensible(target)
++        || (target_has_ordinary_is_extensible(target)
++            && matches!(
+                 ordinary_target_own_property(target, key),
+                 OrdinaryTargetOwnProperty::Configurable
+             ))
+@@ -2747,9 +2773,7 @@ pub(crate) fn proxy_exotic_define_own_property(
+     // A configurable target descriptor is compatible with every descriptor, and an absent one
+     // needs only an extensible target and a configurable request.
+     if !matches!(desc.configurable(), Some(false)) {
+-        if ordinary_target_all_own_configurable(&target)
+-            && target_is_extensible_ordinary(&target) == Some(true)
+-        {
++        if ordinary_target_all_own_configurable_and_extensible(&target) {
+             return Ok(true);
+         }
+         match ordinary_target_own_property(&target, key) {
+@@ -2904,8 +2928,7 @@ fn finish_proxy_has_property(
+ ) -> JsResult<bool> {
+     // 8. If booleanTrapResult is false, then
+     if !boolean_trap_result {
+-        let invariant_free = ordinary_target_all_own_configurable(target)
+-            && target_is_extensible_ordinary(target) == Some(true);
++        let invariant_free = ordinary_target_all_own_configurable_and_extensible(target);
+         if !invariant_free {
+             match ordinary_target_own_property(target, key) {
+                 OrdinaryTargetOwnProperty::Missing => {}
+@@ -3289,9 +3312,7 @@ fn finish_proxy_delete_result(
+     if !boolean_trap_result {
+         return Ok(false);
+     }
+-    if ordinary_target_all_own_configurable(target)
+-        && target_is_extensible_ordinary(target) == Some(true)
+-    {
++    if ordinary_target_all_own_configurable_and_extensible(target) {
+         return Ok(true);
+     }
+
+@@ -3624,30 +3645,13 @@ fn scan_shape_keys_all_configurable(shape: &Shape) -> bool {
+ /// configurable. Returns `None` when the full invariant check must run.
+ #[inline(never)]
+ fn ordinary_target_is_extensible_with_all_configurable_keys(target: &JsObject) -> Option<bool> {
+-    let methods = target.vtable();
+     if !ptr::fn_addr_eq(
+-        methods.__is_extensible__,
+-        ORDINARY_INTERNAL_METHODS.__is_extensible__,
+-    ) || !ptr::fn_addr_eq(
+-        methods.__own_property_keys__,
++        target.vtable().__own_property_keys__,
+         ORDINARY_INTERNAL_METHODS.__own_property_keys__,
+-    ) || !ptr::fn_addr_eq(
+-        methods.__get_own_property__,
+-        ORDINARY_INTERNAL_METHODS.__get_own_property__,
+     ) {
+         return None;
+     }
+-    let borrowed = target.borrow();
+-    if !borrowed.extensible() {
+-        return None;
+-    }
+-    let properties = borrowed.properties();
+-    if !indexed_keys_all_configurable(&properties.indexed_properties)
+-        || !shape_all_keys_configurable(&properties.shape)
+-    {
+-        return None;
+-    }
+-    Some(true)
++    ordinary_target_all_own_configurable_and_extensible(target).then_some(true)
+ }
+
+ /// Validates the `ownKeys` trap result against the target's non-configurable keys and
+diff --git a/src/builtins/reflect/mod.rs b/src/builtins/reflect/mod.rs
+index e5755a1..8dfcdbc 100644
+--- a/src/builtins/reflect/mod.rs
++++ b/src/builtins/reflect/mod.rs
+@@ -366,70 +366,99 @@ fn ordinary_own_get(
+     if getter.is_undefined() {
+         return Some(Ok(JsValue::undefined()));
+     }
+-    let receiver = match receiver {
+-        Some(receiver) => receiver.clone(),
+-        None => target_value.clone(),
+-    };
+-    Some(getter.call(&receiver, &[], context))
++    let receiver = receiver.unwrap_or(target_value);
++    Some(
++        match getter.with_object(|getter_object| {
++            if getter_object.is_callable() {
++                getter_object.call(receiver, &[], context)
++            } else {
++                getter.call(receiver, &[], context)
++            }
++        }) {
++            Some(result) => result,
++            None => getter.call(receiver, &[], context),
++        },
++    )
+ }
+
+-/// `OrdinarySet` for an own writable data property on an ordinary target when the ordinary
+-/// receiver already has an own writable data property. Returns `None` for the generic path.
++/// `OrdinarySet` for an own writable data property when a non-target receiver handles the write.
++/// Ordinary receivers update their own slot; exotic receivers follow `set_data_on_receiver`.
++/// Returns `None` for the generic path.
+ #[inline(never)]
+ fn ordinary_own_set_with_receiver(
+     target: &JsObject,
+     key: &PropertyKey,
+     value: &JsValue,
+     receiver: &JsValue,
+-) -> Option<bool> {
++    context: &mut Context,
++) -> Option<JsResult<bool>> {
+     if matches!(key, PropertyKey::Index(_)) {
+         return None;
+     }
+-    receiver
+-        .with_object(|receiver_object| {
+-            let receiver_methods = receiver_object.vtable();
+-            if !ptr::fn_addr_eq(
+-                receiver_methods.__get_own_property__,
+-                ORDINARY_INTERNAL_METHODS.__get_own_property__,
+-            ) || !ptr::fn_addr_eq(
+-                receiver_methods.__define_own_property__,
+-                ORDINARY_INTERNAL_METHODS.__define_own_property__,
+-            ) {
+-                return None;
+-            }
+-            let target_methods = target.vtable();
+-            if !ptr::fn_addr_eq(target_methods.__set__, ORDINARY_INTERNAL_METHODS.__set__)
+-                || !ptr::fn_addr_eq(
+-                    target_methods.__get_own_property__,
+-                    ORDINARY_INTERNAL_METHODS.__get_own_property__,
+-                )
+-            {
++    let target_methods = target.vtable();
++    if !ptr::fn_addr_eq(target_methods.__set__, ORDINARY_INTERNAL_METHODS.__set__)
++        || !ptr::fn_addr_eq(
++            target_methods.__get_own_property__,
++            ORDINARY_INTERNAL_METHODS.__get_own_property__,
++        )
++    {
++        return None;
++    }
++    receiver.with_object(|receiver_object| {
++        let receiver_methods = receiver_object.vtable();
++        let ordinary_receiver = ptr::fn_addr_eq(
++            receiver_methods.__get_own_property__,
++            ORDINARY_INTERNAL_METHODS.__get_own_property__,
++        ) && ptr::fn_addr_eq(
++            receiver_methods.__define_own_property__,
++            ORDINARY_INTERNAL_METHODS.__define_own_property__,
++        );
++        {
++            let borrowed = target.try_borrow().ok()?;
++            let properties = borrowed.properties();
++            let slot = lookup_shape_property(&properties.shape, key)?;
++            if slot.attributes.is_accessor_descriptor() {
+                 return None;
+             }
+-            {
+-                let borrowed = target.borrow();
+-                let properties = borrowed.properties();
+-                let slot = lookup_shape_property(&properties.shape, key)?;
+-                if slot.attributes.is_accessor_descriptor() {
+-                    return None;
+-                }
+-                if !slot.attributes.contains(SlotAttributes::WRITABLE) {
+-                    return Some(false);
+-                }
++            if !slot.attributes.contains(SlotAttributes::WRITABLE) {
++                return Some(Ok(false));
+             }
++        }
++        if ordinary_receiver {
+             let mut borrowed = receiver_object.borrow_mut();
+             let properties = borrowed.properties_mut();
+             let slot = lookup_shape_property(&properties.shape, key)?;
+             if slot.attributes.is_accessor_descriptor()
+                 || !slot.attributes.contains(SlotAttributes::WRITABLE)
+             {
+-                return Some(false);
++                return Some(Ok(false));
+             }
+             let storage = properties.storage.get_mut(slot.index as usize)?;
+             *storage = value.clone();
+-            Some(true)
+-        })
+-        .flatten()
++            return Some(Ok(true));
++        }
++        let mut context = InternalMethodPropertyContext::new(context);
++        let existing = match receiver_object.__get_own_property__(key, &mut context) {
++            Ok(existing) => existing,
++            Err(err) => return Some(Err(err)),
++        };
++        if let Some(existing_desc) = existing {
++            if existing_desc.is_accessor_descriptor() {
++                return Some(Ok(false));
++            }
++            if !existing_desc.expect_writable() {
++                return Some(Ok(false));
++            }
++            let value_desc = PropertyDescriptor::builder().value(value.clone()).build();
++            return Some(receiver_object.__define_own_property__(key, value_desc, &mut context));
++        }
++        Some(receiver_object.create_data_property_with_slot(
++            key.clone(),
++            value.clone(),
++            &mut context,
++        ))
++    })
++    .flatten()
+ }
+
+ /// `OrdinarySet` for an own writable data property when the receiver is the target itself.
+@@ -484,9 +513,6 @@ fn ordinary_has_property_chain(target: &JsObject, key: &PropertyKey) -> Option<b
+     ) || !ptr::fn_addr_eq(
+         methods.__get_own_property__,
+         ORDINARY_INTERNAL_METHODS.__get_own_property__,
+-    ) || !ptr::fn_addr_eq(
+-        methods.__get_prototype_of__,
+-        ORDINARY_INTERNAL_METHODS.__get_prototype_of__,
+     ) {
+         return None;
+     }
+@@ -502,6 +528,12 @@ fn ordinary_has_property_chain(target: &JsObject, key: &PropertyKey) -> Option<b
+     if has_own {
+         return Some(true);
+     }
++    if !ptr::fn_addr_eq(
++        methods.__get_prototype_of__,
++        ORDINARY_INTERNAL_METHODS.__get_prototype_of__,
++    ) {
++        return None;
++    }
+     properties
+         .shape
+         .with_prototype(|prototype| match prototype {
+@@ -591,12 +623,11 @@ fn descriptor_object_shape(
+     shape
+ }
+
+-/// Builds a descriptor object from cached shape patterns and owned field values.
++/// Builds a descriptor object from a cached shape pattern and owned field storage.
+ #[inline(never)]
+-fn descriptor_object_from_fields(
++fn descriptor_object_with_storage(
+     pattern: usize,
+-    field_count: usize,
+-    values: [JsValue; 4],
++    storage: Vec<JsValue>,
+     context: &Context,
+ ) -> JsResult<JsValue> {
+     let template = context.intrinsics().templates().ordinary_object();
+@@ -620,10 +651,6 @@ fn descriptor_object_from_fields(
+         });
+         shape
+     });
+-    let mut storage = Vec::with_capacity(field_count);
+-    for value in values.into_iter().take(field_count) {
+-        storage.push(value);
+-    }
+     let object = JsObject::from_shared_shape_and_data_with_storage(
+         cached,
+         builtins::object::OrdinaryObject,
+@@ -639,17 +666,14 @@ fn ordinary_data_descriptor_object(
+     attributes: SlotAttributes,
+     context: &mut Context,
+ ) -> JsResult<JsValue> {
+-    descriptor_object_from_fields(
+-        DESC_PATTERN_DATA,
+-        4,
+-        [
+-            value,
+-            JsValue::from(attributes.contains(SlotAttributes::WRITABLE)),
+-            JsValue::from(attributes.contains(SlotAttributes::ENUMERABLE)),
+-            JsValue::from(attributes.contains(SlotAttributes::CONFIGURABLE)),
+-        ],
+-        context,
+-    )
++    let mut storage = Vec::with_capacity(4);
++    storage.push(value);
++    storage.push(JsValue::from(attributes.contains(SlotAttributes::WRITABLE)));
++    storage.push(JsValue::from(attributes.contains(SlotAttributes::ENUMERABLE)));
++    storage.push(JsValue::from(
++        attributes.contains(SlotAttributes::CONFIGURABLE),
++    ));
++    descriptor_object_with_storage(DESC_PATTERN_DATA, storage, context)
+ }
+
+ /// Builds the descriptor object for an ordinary accessor property.
+@@ -661,32 +685,26 @@ fn ordinary_accessor_descriptor_object(
+ ) -> JsResult<JsValue> {
+     let enumerable = JsValue::from(attributes.contains(SlotAttributes::ENUMERABLE));
+     let configurable = JsValue::from(attributes.contains(SlotAttributes::CONFIGURABLE));
+-    match (get, set) {
+-        (Some(get), Some(set)) => descriptor_object_from_fields(
+-            DESC_PATTERN_GET_SET,
+-            4,
+-            [get, set, enumerable, configurable],
+-            context,
+-        ),
+-        (Some(get), None) => descriptor_object_from_fields(
+-            DESC_PATTERN_GET,
+-            3,
+-            [get, enumerable, configurable, JsValue::undefined()],
+-            context,
+-        ),
+-        (None, Some(set)) => descriptor_object_from_fields(
+-            DESC_PATTERN_SET,
+-            3,
+-            [set, enumerable, configurable, JsValue::undefined()],
+-            context,
+-        ),
+-        (None, None) => descriptor_object_from_fields(
+-            DESC_PATTERN_NONE,
+-            2,
+-            [enumerable, configurable, JsValue::undefined(), JsValue::undefined()],
+-            context,
+-        ),
+-    }
++    let mut storage = Vec::with_capacity(4);
++    let pattern = match (get, set) {
++        (Some(get), Some(set)) => {
++            storage.push(get);
++            storage.push(set);
++            DESC_PATTERN_GET_SET
++        }
++        (Some(get), None) => {
++            storage.push(get);
++            DESC_PATTERN_GET
++        }
++        (None, Some(set)) => {
++            storage.push(set);
++            DESC_PATTERN_SET
++        }
++        (None, None) => DESC_PATTERN_NONE,
++    };
++    storage.push(enumerable);
++    storage.push(configurable);
++    descriptor_object_with_storage(pattern, storage, context)
+ }
+
+ /// Descriptor object for a dense or default-attribute indexed own property.
+@@ -1292,17 +1310,19 @@ impl Reflect {
+                     .with_object(|receiver| JsObject::equals(target, receiver))
+                     .unwrap_or(false),
+             };
+-            if receiver_is_target && ordinary_own_set_value(target, &key, value) {
+-                Some(true)
+-            } else if !receiver_is_target
+-                && let Some(receiver) = receiver
+-            {
+-                ordinary_own_set_with_receiver(target, &key, value, receiver)
++            if receiver_is_target {
++                if ordinary_own_set_value(target, &key, value) {
++                    Some(Ok(true))
++                } else {
++                    None
++                }
++            } else if let Some(receiver) = receiver {
++                ordinary_own_set_with_receiver(target, &key, value, receiver, context)
+             } else {
+                 None
+             }
+         }) {
+-            return Ok(result.into());
++            return result.map(JsValue::from);
+         }
+         let receiver = match args.get(3) {
+             Some(receiver) => receiver.clone(),
