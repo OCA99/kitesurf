@@ -205,7 +205,7 @@ pub(crate) struct LeaseHit {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct PropLeaseEntry {
+pub(crate) struct PropLeaseEntry {
     bits: u64,
     slot: u32,
     key_id: u32,
@@ -238,6 +238,36 @@ impl PropLeaseEntry {
             aux: self.aux,
             bits: self.bits,
         }
+    }
+
+    #[inline]
+    pub(crate) fn value_tag(&self) -> u8 {
+        self.tag & TAG_MASK
+    }
+
+    #[inline]
+    pub(crate) fn bits(&self) -> u64 {
+        self.bits
+    }
+
+    #[inline]
+    pub(crate) fn aux(&self) -> u32 {
+        self.aux
+    }
+
+    #[inline]
+    pub(crate) fn flags(&self) -> u8 {
+        self.flags & PROP_FLAG_VALUES
+    }
+
+    #[inline]
+    pub(crate) fn proto_epoch(&self) -> u32 {
+        self.proto_epoch
+    }
+
+    #[inline]
+    pub(crate) fn meta(&self) -> u16 {
+        self.meta
     }
 }
 
@@ -368,16 +398,39 @@ impl PropLeaseTable {
     }
 
     #[inline]
+    pub(crate) fn find_hit(
+        &mut self,
+        slot: u32,
+        key_id: u32,
+        epoch: u32,
+    ) -> Option<&PropLeaseEntry> {
+        let base = Self::base(slot, key_id);
+        let idx = Self::find(&self.entries, base, slot, key_id, epoch)?;
+        self.entries[idx].tag |= TAG_HIT;
+        Some(&self.entries[idx])
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, slot: u32, key_id: u32, epoch: u32) -> bool {
+        let base = Self::base(slot, key_id);
+        Self::find(&self.entries, base, slot, key_id, epoch).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn inherited_key_gen(&self, meta: u16) -> u32 {
+        meta.checked_sub(1)
+            .and_then(|idx| self.inherited.get(usize::from(idx)))
+            .map_or(0, |m| m.key_gen)
+    }
+
+    #[inline]
     pub(crate) fn lookup(
         &mut self,
         slot: u32,
         key_id: u32,
         epoch: u32,
     ) -> Option<LeaseHit> {
-        let base = Self::base(slot, key_id);
-        let idx = Self::find(&self.entries, base, slot, key_id, epoch)?;
-        self.entries[idx].tag |= TAG_HIT;
-        let e = &self.entries[idx];
+        let e = *self.find_hit(slot, key_id, epoch)?;
         let flags = e.flags & PROP_FLAG_VALUES;
         if flags & PROP_FLAG_INHERITED != 0 {
             if e.meta != 0 {
@@ -480,6 +533,7 @@ impl PropLeaseTable {
         true
     }
 
+    #[inline]
     pub(crate) fn try_set_scalar(
         &mut self,
         slot: u32,
@@ -539,6 +593,7 @@ impl PropLeaseTable {
         Some(2)
     }
 
+    #[inline]
     pub(crate) fn update(
         &mut self,
         slot: u32,
@@ -749,6 +804,29 @@ mod tests {
         assert_eq!(c.val.bits, 33);
         assert!(table.lookup(9, 1, 1).is_none());
         assert!(table.lookup(8, 1, 2).is_none());
+    }
+
+    #[test]
+    fn find_hit_marks_hit_and_exposes_inherited_key_gen() {
+        let mut table = PropLeaseTable::new();
+        record_plain(&mut table, 4, 2, 9, 1);
+        let hit = table.find_hit(4, 2, 1).unwrap();
+        assert_eq!(
+            (hit.value_tag(), hit.flags(), hit.bits(), hit.aux()),
+            (LV_NUM, ALL_FLAGS, 9, 0)
+        );
+        assert!(table.find_hit(4, 3, 1).is_none());
+        assert!(table.contains(4, 2, 1));
+        assert!(!table.contains(4, 2, 2));
+        table.record(5, 6, ALL_FLAGS | PROP_FLAG_INHERITED, num(3), 1, 7, 11, 9);
+        let meta = {
+            let entry = table.find_hit(5, 6, 1).unwrap();
+            assert_eq!(entry.value_tag(), LV_NUM);
+            entry.meta()
+        };
+        assert_ne!(meta, 0);
+        assert_eq!(table.inherited_key_gen(meta), 11);
+        assert!(table.recorded_unhit(1).is_empty(), "hit entries stay leased");
     }
 
     #[test]

@@ -977,6 +977,23 @@ fn prop_lease_prepare(slot: u32, key_id: u32) {
 }
 
 fn prop_lease_record(slot: u32, key_id: u32, flags: u8, holder_slot: u32, val: LeaseVal) -> bool {
+    const SEED_MARK: u32 = 0x8000_0000;
+    const SEED_SLOT_WORD: usize = 1 + 7 * CONSTRUCT_ENTRY_WORDS;
+    const SEED_KEY_WORD: usize = SEED_SLOT_WORD + 1;
+    const SEED_MAX: u32 = CONSTRUCT_MAX_PROPS as u32 - 1;
+    let packed = BRIDGE_CONSTRUCT_PACK[0].load(Ordering::Relaxed);
+    let seed_count = if packed & SEED_MARK != 0 {
+        BRIDGE_CONSTRUCT_PACK[0].store(0, Ordering::Relaxed);
+        let slot_ok = BRIDGE_CONSTRUCT_PACK[SEED_SLOT_WORD].load(Ordering::Relaxed) == slot;
+        let key_ok = BRIDGE_CONSTRUCT_PACK[SEED_KEY_WORD].load(Ordering::Relaxed) == key_id;
+        if slot_ok && key_ok {
+            Some((packed & !SEED_MARK).min(SEED_MAX) as usize)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let epoch = boa_to_v8_epoch();
     if epoch == 0 {
         return false;
@@ -1004,6 +1021,76 @@ fn prop_lease_record(slot: u32, key_id: u32, flags: u8, holder_slot: u32, val: L
         if flags & PROP_FLAG_INHERITED != 0 {
             mark_proto_cache_live();
             BOA_TO_V8_STATE.with(|c| c.set(c.get() | BOA_STATE_INHERITED));
+        }
+        if let Some(count) = seed_count {
+            for i in 0..count {
+                let base = 1 + i * CONSTRUCT_ENTRY_WORDS;
+                let seed_key = BRIDGE_CONSTRUCT_PACK[base].load(Ordering::Relaxed);
+                if seed_key == 0 || seed_key == key_id {
+                    continue;
+                }
+                let w1 = BRIDGE_CONSTRUCT_PACK[base + 1].load(Ordering::Relaxed);
+                let lo = BRIDGE_CONSTRUCT_PACK[base + 2].load(Ordering::Relaxed);
+                let hi = BRIDGE_CONSTRUCT_PACK[base + 3].load(Ordering::Relaxed);
+                let seed_val = match w1 & 0xf {
+                    0 => LeaseVal {
+                        tag: LV_UNDEF,
+                        aux: 0,
+                        bits: 0,
+                    },
+                    1 => LeaseVal {
+                        tag: LV_NULL,
+                        aux: 0,
+                        bits: 0,
+                    },
+                    2 => LeaseVal {
+                        tag: LV_FALSE,
+                        aux: 0,
+                        bits: 0,
+                    },
+                    3 => LeaseVal {
+                        tag: LV_TRUE,
+                        aux: 0,
+                        bits: 0,
+                    },
+                    4 => LeaseVal {
+                        tag: LV_NUM,
+                        aux: 0,
+                        bits: u64::from(lo) | (u64::from(hi) << 32),
+                    },
+                    5 => LeaseVal {
+                        tag: LV_STR,
+                        aux: 0,
+                        bits: u64::from(lo),
+                    },
+                    _ => continue,
+                };
+                let ready = PROP_LEASES.with(|cell| {
+                    let table = cell.borrow();
+                    !table.contains(slot, seed_key, epoch)
+                        && !table.needs_flush_for(slot, seed_key, epoch)
+                });
+                if !ready {
+                    continue;
+                }
+                let mut seed_flags = 16u32;
+                if w1 & 16 != 0 {
+                    seed_flags |= BOA_LEASE_WRITABLE;
+                }
+                if w1 & 32 != 0 {
+                    seed_flags |= BOA_LEASE_ENUMERABLE;
+                }
+                if w1 & 64 != 0 {
+                    seed_flags |= BOA_LEASE_CONFIGURABLE;
+                }
+                prop_lease_record(
+                    slot,
+                    seed_key,
+                    prop_flags_from_lease(seed_flags),
+                    slot,
+                    seed_val,
+                );
+            }
         }
     }
     stored
@@ -6711,21 +6798,55 @@ fn host_trap_get_named_pure(
         return None;
     }
     let key_id = cached_key_id.get();
-    if key_id == 0 {
+    if key_id == 0 || !value_leases_live() {
+        return None;
+    }
+    let epoch = boa_to_v8_epoch();
+    if epoch == 0 {
         return None;
     }
     let slot = lease_slot(read_v8_handle_slots(target)?)?;
-    let (val, _) = prop_lease_lookup(slot, key_id)?;
-    match val.tag {
-        LV_UNDEF => Some(BoaValue::undefined()),
-        LV_NULL => Some(BoaValue::null()),
-        LV_FALSE => Some(BoaValue::from(false)),
-        LV_TRUE => Some(BoaValue::from(true)),
-        LV_NUM => Some(BoaValue::from(f64::from_bits(val.bits))),
-        LV_STR => cached_boa_string(val.bits as u32).map(BoaValue::from),
-        LV_BOA_STR => boa_lease_string_get(val.aux).map(BoaValue::from),
-        _ => None,
-    }
+    PROP_LEASES.with(|cell| {
+        let mut table = cell.borrow_mut();
+        let (tag, aux, bits, inherited, proto_epoch, meta) = {
+            let entry = table.find_hit(slot, key_id, epoch)?;
+            (
+                entry.value_tag(),
+                entry.aux(),
+                entry.bits(),
+                entry.flags() & PROP_FLAG_INHERITED != 0,
+                entry.proto_epoch(),
+                entry.meta(),
+            )
+        };
+        if inherited {
+            let key_gen = if meta != 0 {
+                table.inherited_key_gen(meta)
+            } else {
+                0
+            };
+            let current = BOA_TO_V8_PROTO_EPOCH.with(Cell::get);
+            if current == 0 || proto_epoch != current || key_gen != proto_key_gen(key_id) {
+                return None;
+            }
+        }
+        match tag {
+            LV_UNDEF => Some(BoaValue::undefined()),
+            LV_NULL => Some(BoaValue::null()),
+            LV_FALSE => Some(BoaValue::from(false)),
+            LV_TRUE => Some(BoaValue::from(true)),
+            LV_NUM => Some(BoaValue::from(f64::from_bits(bits))),
+            LV_STR => cached_boa_string(bits as u32).map(BoaValue::from),
+            LV_BOA_STR => boa_lease_string_get(aux).map(BoaValue::from),
+            LV_OBJ => {
+                if CC_ACTIVE.with(Cell::get) || V8_RELEASE_PENDING.with(Cell::get) {
+                    return None;
+                }
+                weak_boa_get(bits).map(|o| o.into())
+            }
+            _ => None,
+        }
+    })
 }
 
 // Named direct `[[Get]]`: the bytecode receiver is the proxy itself, so no inherited
@@ -7750,12 +7871,14 @@ fn cancel_construct_reservation(handle: u64, weak: u64) {
 }
 
 fn seed_construct_leases(slot: u32) {
-    let count = BRIDGE_CONSTRUCT_PACK[0]
-        .load(Ordering::Relaxed)
-        .min(CONSTRUCT_MAX_PROPS as u32) as usize;
-    if count == 0 {
+    let raw = BRIDGE_CONSTRUCT_PACK[0].load(Ordering::Relaxed);
+    if raw == 0 || (raw & 0x8000_0000) != 0 {
+        if raw != 0 {
+            BRIDGE_CONSTRUCT_PACK[0].store(0, Ordering::Relaxed);
+        }
         return;
     }
+    let count = raw.min(CONSTRUCT_MAX_PROPS as u32) as usize;
     for i in 0..count {
         let base = 1 + i * CONSTRUCT_ENTRY_WORDS;
         let key_id = BRIDGE_CONSTRUCT_PACK[base].load(Ordering::Relaxed);
@@ -8268,7 +8391,11 @@ fn host_trap_set_named_pure(
     cached_key_id: &Cell<u32>,
     value: &BoaValue,
 ) -> Option<bool> {
-    if !value_leases_live() || V8_RELEASE_PENDING.with(Cell::get) {
+    if V8_RELEASE_PENDING.with(Cell::get) {
+        return None;
+    }
+    let state = boa_state();
+    if state & (BOA_STATE_VALUE | BOA_STATE_STRINGS) == 0 {
         return None;
     }
     let key_id = cached_key_id.get();
@@ -8288,8 +8415,12 @@ fn host_trap_set_named_pure(
     match outcome {
         0 => Some(false),
         1 => {
-            boa_lease_mark_dirty();
-            bump_proto_key_gen(key_id);
+            BOA_TO_V8_STATE.with(|c| {
+                c.set(state | BOA_STATE_DIRTY | BOA_STATE_LIVE);
+            });
+            if state & BOA_STATE_INHERITED != 0 {
+                bump_proto_key_gen(key_id);
+            }
             Some(true)
         }
         _ => None,
