@@ -1,0 +1,1321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 02:48:54 +0000
+Subject: [PATCH] fast_compile,define: pool EmitScratch, fast name slot update
+ and cached class transitions
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/function/mod.rs          |  40 +++
+ src/context/intrinsics.rs             |   2 +-
+ src/fast_compile/emit.rs              | 407 ++++++++++++--------------
+ src/fast_compile/tests/classes_try.rs |  81 +++++
+ src/fast_compile/tests/methods.rs     |  44 +++
+ src/object/shape/mod.rs               |  26 +-
+ src/object/shape/shared_shape/mod.rs  |  31 +-
+ src/vm/opcode/define/class/mod.rs     | 166 +++++++++--
+ src/vm/opcode/define/own_property.rs  | 109 ++++++-
+ src/vm/opcode/push/class/private.rs   |   5 +
+ 10 files changed, 645 insertions(+), 266 deletions(-)
+
+diff --git a/src/builtins/function/mod.rs b/src/builtins/function/mod.rs
+index 56302d4..d2b1d98 100644
+--- a/src/builtins/function/mod.rs
++++ b/src/builtins/function/mod.rs
+@@ -1386,6 +1386,41 @@ fn to_string_ordinary_function(object: &JsObject) -> JsResult<JsValue> {
+     .into())
+ }
+
++/// Sets a function's `name` data slot directly when it has the standard configurable,
++/// non-writable, non-enumerable descriptor of function templates.
++#[inline]
++pub(crate) fn set_function_name_slot_fast(
++    function: &JsObject,
++    name: JsString,
++) -> Result<(), JsString> {
++    if !crate::vm::opcode::has_ordinary_property_methods(function) {
++        return Err(name);
++    }
++    let name_key = PropertyKey::from(JsString::from_static(
++        crate::context::intrinsics::NAME_KEY,
++    ));
++    let old = {
++        let mut object = function.borrow_mut();
++        let properties = object.properties_mut();
++        let Some(slot) = properties.shape.lookup(&name_key) else {
++            return Err(name);
++        };
++        let attributes = slot.attributes;
++        if attributes.is_accessor_descriptor()
++            || !attributes.contains(SlotAttributes::CONFIGURABLE)
++            || attributes.contains(SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE)
++        {
++            return Err(name);
++        }
++        let Some(storage) = properties.storage.get_mut(slot.index as usize) else {
++            return Err(name);
++        };
++        std::mem::replace(storage, name.into())
++    };
++    drop(old);
++    Ok(())
++}
++
+ /// Abstract operation `SetFunctionName`
+ ///
+ /// More information:
+@@ -1430,6 +1465,11 @@ pub(crate) fn set_function_name(
+         // todo: implement [[InitialName]] for builtins
+     }
+
++    let name = match set_function_name_slot_fast(function, name) {
++        Ok(()) => return Ok(()),
++        Err(name) => name,
++    };
++
+     // 6. Return ! DefinePropertyOrThrow(F, "name", PropertyDescriptor { [[Value]]: name,
+     // [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: true }).
+     function
+diff --git a/src/context/intrinsics.rs b/src/context/intrinsics.rs
+index 44810e6..6b5c93f 100644
+--- a/src/context/intrinsics.rs
++++ b/src/context/intrinsics.rs
+@@ -1883,7 +1883,7 @@ pub(crate) struct ObjectTemplates {
+ type TemplateProperty = (&'static StaticString, Attribute);
+
+ const LENGTH_KEY: &StaticString = &StaticString::new(crate::js_str!("length"));
+-const NAME_KEY: &StaticString = &StaticString::new(crate::js_str!("name"));
++pub(crate) const NAME_KEY: &StaticString = &StaticString::new(crate::js_str!("name"));
+ const LAST_INDEX_KEY: &StaticString = &StaticString::new(crate::js_str!("lastIndex"));
+ const INDEX_KEY: &StaticString = &StaticString::new(crate::js_str!("index"));
+ const INPUT_KEY: &StaticString = &StaticString::new(crate::js_str!("input"));
+diff --git a/src/fast_compile/emit.rs b/src/fast_compile/emit.rs
+index 6138df5..8072abc 100644
+--- a/src/fast_compile/emit.rs
++++ b/src/fast_compile/emit.rs
+@@ -460,7 +460,7 @@ pub fn analyze(
+         if conflict {
+             break;
+         }
+-        if s.bind_len == 0 {
++        if s.bind_len <= 1 {
+             continue;
+         }
+         if let Ok(pos) = scope_ranges.binary_search_by_key(&(sid as u32), |&(id, _, _)| id) {
+@@ -542,9 +542,9 @@ pub fn analyze(
+
+     // Build runtime Scope objects and binding locators.
+     let scope_count = arena.scopes.len();
+-    let mut scope_objs: Vec<Option<Scope>> = (0..scope_count).map(|_| None).collect();
++    let mut scope_objs: Vec<Option<Scope>> = vec![None; scope_count];
+     let mut binding_locators: Vec<Option<BindingLocator>> =
+-        (0..arena.bindings.len()).map(|_| None).collect();
++        vec![None; arena.bindings.len()];
+
+     for id in 0..scope_count {
+         let s = arena.scopes[id];
+@@ -684,40 +684,34 @@ struct FinallyFrame {
+ }
+
+ /// Per-codeblock direct emitter.
+-struct Emitter<'a, 'i> {
++struct Emitter<'a, 'i, 's> {
+     arena: &'a mut Arena,
+     interner: &'i mut Interner,
+     analysis: &'a Analysis,
+     strings: &'a mut SymStrings,
+     source_text: crate::SourceText,
+     source_path: SourcePath,
+-    bytecode: BytecodeEmitter,
+-    regs: RegisterAllocator,
+-    constants: ThinVec<Constant>,
+-    bindings: Vec<BindingLocator>,
+-    binding_keys: Vec<(u64, u32)>,
+-    ic: Vec<JsString>,
+-    names_map: Vec<(Sym, u32)>,
+-    strings_map: Vec<(Sym, u32)>,
+-    map_entries: Vec<MapEntry>,
+-    map_stack: Vec<u32>,
+-    map_data: Vec<u8>,
+-    map_checkpoints: Vec<[u32; 4]>,
+     function_name: JsString,
+     length: u32,
+     parameter_length: u32,
+     this_mode: ThisMode,
+     flags: CodeBlockFlags,
+     env_depth: u32,
+-    loops: Vec<LoopJumps>,
+-    finally_frames: Vec<FinallyFrame>,
+-    break_pool: Vec<Vec<Address>>,
+-    const_cache: Vec<(BindingId, u32)>,
+-    handlers: Vec<Handler>,
+-    iter_values: Vec<(BK, Register)>,
+-    global_lexs: Vec<u32>,
+-    global_fns: Vec<GlobalFunctionBinding>,
+-    global_vars: Vec<u32>,
++    scratch: &'s mut EmitScratch,
++}
++
++impl std::ops::Deref for Emitter<'_, '_, '_> {
++    type Target = EmitScratch;
++
++    fn deref(&self) -> &Self::Target {
++        self.scratch
++    }
++}
++
++impl std::ops::DerefMut for Emitter<'_, '_, '_> {
++    fn deref_mut(&mut self) -> &mut Self::Target {
++        self.scratch
++    }
+ }
+
+ const DUMMY: Address = Address::new(u32::MAX);
+@@ -754,7 +748,7 @@ fn u64_key_lookup(map: &[(u64, u32)], key: u64) -> Result<usize, usize> {
+     map.binary_search_by_key(&key, |&(k, _)| k)
+ }
+
+-impl<'a, 'i> Emitter<'a, 'i> {
++impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+     fn next_loc(&self) -> Address {
+         self.bytecode.next_opcode_location()
+     }
+@@ -840,36 +834,45 @@ impl<'a, 'i> Emitter<'a, 'i> {
+
+     #[inline(never)]
+     fn build_source_map(&mut self, final_pc: u32, path: SourcePath) -> SourceMap {
+-        let mut sorted = true;
+-        for pair in self.map_entries.windows(2) {
+-            if pair[0].start > pair[1].start {
+-                sorted = false;
+-                break;
++        let EmitScratch {
++            map_entries,
++            map_data,
++            map_checkpoints,
++            ..
++        } = &mut *self.scratch;
++        let len = map_entries.len();
++        if len == 0 {
++            return SourceMap::ks_from_parts_slice(&[], &[], path);
++        }
++        if len > 1 {
++            let mut sorted = true;
++            for pair in map_entries.windows(2) {
++                if pair[0].start > pair[1].start {
++                    sorted = false;
++                    break;
++                }
++            }
++            if !sorted {
++                map_entries.sort_by_key(|entry| entry.start);
+             }
+         }
+-        if !sorted {
+-            self.map_entries.sort_by_key(|entry| entry.start);
+-        }
+-        let end_entry = self
+-            .map_entries
+-            .last()
+-            .copied()
+-            .map(|e| MapEntry {
++        let end_entry = map_entries.last().copied().map_or_else(
++            || MapEntry::default(),
++            |e| MapEntry {
+                 start: e.end,
+                 end: final_pc,
+                 position: None,
+-            })
+-            .unwrap_or_default();
+-        self.map_data.clear();
+-        self.map_checkpoints.clear();
++            },
++        );
++        map_data.clear();
++        map_checkpoints.clear();
+         let mut pc = 0u32;
+         let mut line = 0u32;
+         let mut column = 0u32;
+         let mut last_position: Option<Option<Position>> = None;
+         let mut index = 0usize;
+         const CHECKPOINT_EVERY: usize = 32;
+-        for entry in self
+-            .map_entries
++        for entry in map_entries
+             .iter()
+             .copied()
+             .chain(std::iter::once(end_entry))
+@@ -879,25 +882,25 @@ impl<'a, 'i> Emitter<'a, 'i> {
+             }
+             last_position = Some(entry.position);
+             if index % CHECKPOINT_EVERY == 0 {
+-                self.map_checkpoints.push([
++                map_checkpoints.push([
+                     entry.start,
+-                    self.map_data.len() as u32,
++                    map_data.len() as u32,
+                     line,
+                     column,
+                 ]);
+                 pc = entry.start;
+             }
+-            write_varint(&mut self.map_data, entry.start - pc);
++            write_varint(map_data, entry.start - pc);
+             pc = entry.start;
+             match entry.position {
+-                None => write_varint(&mut self.map_data, 0),
++                None => write_varint(map_data, 0),
+                 Some(position) => {
+                     write_varint(
+-                        &mut self.map_data,
++                        map_data,
+                         zigzag(i64::from(position.line_number()) - i64::from(line)) + 1,
+                     );
+                     write_varint(
+-                        &mut self.map_data,
++                        map_data,
+                         zigzag(i64::from(position.column_number()) - i64::from(column)),
+                     );
+                     line = position.line_number();
+@@ -906,7 +909,7 @@ impl<'a, 'i> Emitter<'a, 'i> {
+             }
+             index += 1;
+         }
+-        SourceMap::ks_from_parts_slice(&self.map_data, &self.map_checkpoints, path)
++        SourceMap::ks_from_parts_slice(map_data, map_checkpoints, path)
+     }
+
+     #[inline]
+@@ -2990,21 +2993,23 @@ impl<'a, 'i> Emitter<'a, 'i> {
+     }
+ }
+
+-#[derive(Default)]
+ struct EmitScratch {
+-    names: Vec<(Sym, u32)>,
+-    strings: Vec<(Sym, u32)>,
+-    bkeys: Vec<(u64, u32)>,
+-    map_entries: Vec<MapEntry>,
+-    map_stack: Vec<u32>,
+-    loops: Vec<LoopJumps>,
+-    break_pool: Vec<Vec<Address>>,
+-    const_cache: Vec<(BindingId, u32)>,
++    bytecode: BytecodeEmitter,
++    regs: RegisterAllocator,
+     constants: ThinVec<Constant>,
+     bindings: Vec<BindingLocator>,
++    binding_keys: Vec<(u64, u32)>,
+     ic: Vec<JsString>,
++    names_map: Vec<(Sym, u32)>,
++    strings_map: Vec<(Sym, u32)>,
++    map_entries: Vec<MapEntry>,
++    map_stack: Vec<u32>,
+     map_data: Vec<u8>,
+     map_checkpoints: Vec<[u32; 4]>,
++    loops: Vec<LoopJumps>,
++    finally_frames: Vec<FinallyFrame>,
++    break_pool: Vec<Vec<Address>>,
++    const_cache: Vec<(BindingId, u32)>,
+     handlers: Vec<Handler>,
+     iter_values: Vec<(BK, Register)>,
+     global_lexs: Vec<u32>,
+@@ -3012,26 +3017,77 @@ struct EmitScratch {
+     global_vars: Vec<u32>,
+ }
+
++impl Default for EmitScratch {
++    fn default() -> Self {
++        Self {
++            bytecode: BytecodeEmitter::new(),
++            regs: RegisterAllocator::default(),
++            constants: ThinVec::new(),
++            bindings: Vec::new(),
++            binding_keys: Vec::new(),
++            ic: Vec::new(),
++            names_map: Vec::new(),
++            strings_map: Vec::new(),
++            map_entries: Vec::new(),
++            map_stack: Vec::new(),
++            map_data: Vec::new(),
++            map_checkpoints: Vec::new(),
++            loops: Vec::new(),
++            finally_frames: Vec::new(),
++            break_pool: Vec::new(),
++            const_cache: Vec::new(),
++            handlers: Vec::new(),
++            iter_values: Vec::new(),
++            global_lexs: Vec::new(),
++            global_fns: Vec::new(),
++            global_vars: Vec::new(),
++        }
++    }
++}
++
++fn clear_vec<T>(vec: &mut Vec<T>) {
++    vec.clear();
++    if vec.capacity() > 8192 {
++        *vec = Vec::new();
++    }
++}
++
++impl EmitScratch {
++    fn clear(&mut self) {
++        if self.constants.capacity() > 8192 {
++            self.constants = ThinVec::new();
++        } else {
++            self.constants.clear();
++        }
++        clear_vec(&mut self.bindings);
++        clear_vec(&mut self.binding_keys);
++        clear_vec(&mut self.ic);
++        clear_vec(&mut self.names_map);
++        clear_vec(&mut self.strings_map);
++        clear_vec(&mut self.map_entries);
++        clear_vec(&mut self.map_stack);
++        clear_vec(&mut self.map_data);
++        clear_vec(&mut self.map_checkpoints);
++        clear_vec(&mut self.loops);
++        clear_vec(&mut self.finally_frames);
++        for vec in &mut self.break_pool {
++            clear_vec(vec);
++        }
++        if self.break_pool.len() > 16 {
++            self.break_pool.truncate(16);
++        }
++        clear_vec(&mut self.const_cache);
++        clear_vec(&mut self.handlers);
++        clear_vec(&mut self.iter_values);
++        clear_vec(&mut self.global_lexs);
++        clear_vec(&mut self.global_fns);
++        clear_vec(&mut self.global_vars);
++        self.regs = RegisterAllocator::default();
++    }
++}
++
+ #[derive(Default)]
+ struct EmitPool {
+-    names: Vec<Vec<(Sym, u32)>>,
+-    strings: Vec<Vec<(Sym, u32)>>,
+-    bkeys: Vec<Vec<(u64, u32)>>,
+-    map_entries: Vec<Vec<MapEntry>>,
+-    map_stack: Vec<Vec<u32>>,
+-    loops: Vec<Vec<LoopJumps>>,
+-    break_pools: Vec<Vec<Vec<Address>>>,
+-    const_cache: Vec<Vec<(BindingId, u32)>>,
+-    constants: Vec<ThinVec<Constant>>,
+-    bindings: Vec<Vec<BindingLocator>>,
+-    ic: Vec<Vec<JsString>>,
+-    map_data: Vec<Vec<u8>>,
+-    map_checkpoints: Vec<Vec<[u32; 4]>>,
+-    handlers: Vec<Vec<Handler>>,
+-    iter_values: Vec<Vec<(BK, Register)>>,
+-    global_lexs: Vec<Vec<u32>>,
+-    global_fns: Vec<Vec<GlobalFunctionBinding>>,
+-    global_vars: Vec<Vec<u32>>,
+     script_binds: Vec<Vec<BindingId>>,
+     fn_decls: Vec<Vec<(Sym, FnId)>>,
+     syms: Vec<Vec<Sym>>,
+@@ -3110,6 +3166,11 @@ fn recycle_pool<T>(pool: &mut Vec<Vec<T>>, mut vec: Vec<T>) {
+     }
+ }
+
++thread_local! {
++    static EMIT_SCRATCH: RefCell<Option<EmitPool>> = const { RefCell::new(None) };
++    static EMITTER_SCRATCH: RefCell<Vec<Box<EmitScratch>>> = const { RefCell::new(Vec::new()) };
++}
++
+ fn take_pooled<T>(pick: impl for<'a> FnOnce(&'a mut EmitPool) -> &'a mut Vec<Vec<T>>) -> Vec<T> {
+     EMIT_SCRATCH
+         .try_with(|cell| {
+@@ -3131,100 +3192,23 @@ fn recycle_pooled<T>(
+     });
+ }
+
+-fn take_break_pool() -> Vec<Vec<Address>> {
+-    EMIT_SCRATCH
+-        .try_with(|cell| {
+-            let mut cell = cell.borrow_mut();
+-            let pool = cell.get_or_insert_with(EmitPool::default);
+-            pool.break_pools.pop().unwrap_or_default()
+-        })
+-        .unwrap_or_default()
+-}
+-
+-fn recycle_break_pool(mut vecs: Vec<Vec<Address>>) {
+-    if vecs.is_empty() && vecs.capacity() == 0 {
+-        return;
+-    }
+-    for v in &mut vecs {
+-        v.clear();
+-    }
+-    let _ = EMIT_SCRATCH.try_with(|cell| {
+-        let mut cell = cell.borrow_mut();
+-        let pool = cell.get_or_insert_with(EmitPool::default);
+-        if pool.break_pools.len() < EMIT_POOL_MAX {
+-            pool.break_pools.push(vecs);
+-        }
+-    });
+-}
+-
+-thread_local! {
+-    static EMIT_SCRATCH: RefCell<Option<EmitPool>> = const { RefCell::new(None) };
+-}
+-
+-fn take_emit_scratch() -> EmitScratch {
+-    EMIT_SCRATCH
+-        .try_with(|cell| {
+-            let mut cell = cell.borrow_mut();
+-            let scratch = cell.get_or_insert_with(EmitPool::default);
+-            EmitScratch {
+-                names: take_pool(&mut scratch.names),
+-                strings: take_pool(&mut scratch.strings),
+-                bkeys: take_pool(&mut scratch.bkeys),
+-                map_entries: take_pool(&mut scratch.map_entries),
+-                map_stack: take_pool(&mut scratch.map_stack),
+-                loops: take_pool(&mut scratch.loops),
+-                break_pool: scratch.break_pools.pop().unwrap_or_default(),
+-                const_cache: take_pool(&mut scratch.const_cache),
+-                constants: scratch.constants.pop().unwrap_or_default(),
+-                bindings: take_pool(&mut scratch.bindings),
+-                ic: take_pool(&mut scratch.ic),
+-                map_data: take_pool(&mut scratch.map_data),
+-                map_checkpoints: take_pool(&mut scratch.map_checkpoints),
+-                handlers: take_pool(&mut scratch.handlers),
+-                iter_values: take_pool(&mut scratch.iter_values),
+-                global_lexs: take_pool(&mut scratch.global_lexs),
+-                global_fns: take_pool(&mut scratch.global_fns),
+-                global_vars: take_pool(&mut scratch.global_vars),
+-            }
+-        })
+-        .unwrap_or_default()
++fn take_emitter_scratch() -> Box<EmitScratch> {
++    EMITTER_SCRATCH
++        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut pool| pool.pop()))
++        .ok()
++        .flatten()
++        .unwrap_or_else(|| Box::new(EmitScratch::default()))
+ }
+
+ #[inline(never)]
+-fn recycle_emit_scratch(
+-    emitter: &mut Emitter<'_, '_>,
+-    constants: &mut ThinVec<Constant>,
+-    bindings: &mut Vec<BindingLocator>,
+-    ic: &mut Vec<JsString>,
+-    handlers: &mut Vec<Handler>,
+-) {
+-    recycle_break_pool(std::mem::take(&mut emitter.break_pool));
+-    let _ = EMIT_SCRATCH.try_with(|cell| {
+-        let mut cell = cell.borrow_mut();
+-        let pool = cell.get_or_insert_with(EmitPool::default);
+-        recycle_pool(&mut pool.names, std::mem::take(&mut emitter.names_map));
+-        recycle_pool(&mut pool.strings, std::mem::take(&mut emitter.strings_map));
+-        recycle_pool(&mut pool.bkeys, std::mem::take(&mut emitter.binding_keys));
+-        recycle_pool(&mut pool.map_entries, std::mem::take(&mut emitter.map_entries));
+-        recycle_pool(&mut pool.map_stack, std::mem::take(&mut emitter.map_stack));
+-        recycle_pool(&mut pool.loops, std::mem::take(&mut emitter.loops));
+-        recycle_pool(&mut pool.const_cache, std::mem::take(&mut emitter.const_cache));
+-        recycle_pool(&mut pool.global_lexs, std::mem::take(&mut emitter.global_lexs));
+-        recycle_pool(&mut pool.global_fns, std::mem::take(&mut emitter.global_fns));
+-        recycle_pool(&mut pool.global_vars, std::mem::take(&mut emitter.global_vars));
+-        if constants.capacity() > 0
+-            && constants.capacity() <= 8192
+-            && pool.constants.len() < EMIT_POOL_MAX
++fn recycle_emitter_scratch(mut scratch: Box<EmitScratch>) {
++    scratch.clear();
++    let _ = EMITTER_SCRATCH.try_with(|cell| {
++        if let Ok(mut pool) = cell.try_borrow_mut()
++            && pool.len() < EMIT_POOL_MAX
+         {
+-            constants.clear();
+-            pool.constants.push(std::mem::take(&mut *constants));
+-        }
+-        recycle_pool(&mut pool.bindings, std::mem::take(&mut *bindings));
+-        recycle_pool(&mut pool.ic, std::mem::take(&mut *ic));
+-        recycle_pool(&mut pool.map_data, std::mem::take(&mut emitter.map_data));
+-        recycle_pool(&mut pool.map_checkpoints, std::mem::take(&mut emitter.map_checkpoints));
+-        recycle_pool(&mut pool.handlers, std::mem::take(&mut *handlers));
+-        recycle_pool(&mut pool.iter_values, std::mem::take(&mut emitter.iter_values));
++            pool.push(scratch);
++        }
+     });
+ }
+
+@@ -3276,7 +3260,7 @@ enum CallDest<'r> {
+     Stack,
+ }
+
+-impl<'a, 'i> Emitter<'a, 'i> {
++impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+     fn bk_for_binding(&mut self, bid: BindingId) -> BK {
+         let b = self.arena.bindings[bid as usize];
+         if self.analysis.binding_locators[bid as usize].is_some() {
+@@ -3783,10 +3767,11 @@ impl<'a, 'i> Emitter<'a, 'i> {
+         self.bytecode.emit_store_true(rethrow.variable());
+         self.bytecode.emit_store_zero(jump_index.variable());
+         let index = self.finally_frames.len();
++        let env_depth = self.env_depth;
+         self.finally_frames.push(FinallyFrame {
+             rethrow,
+             jump_index,
+-            env_depth: self.env_depth,
++            env_depth,
+             in_finally: false,
+             routes: Vec::new(),
+         });
+@@ -4496,16 +4481,16 @@ impl<'a, 'i> Emitter<'a, 'i> {
+         } else {
+             self.bytecode.finish_and_take_buffer()
+         };
+-        BytecodeEmitter::recycle_bytes(buffer);
++        self.scratch.bytecode = if buffer.capacity() <= 16_384 {
++            BytecodeEmitter::with_buffer(buffer)
++        } else {
++            BytecodeEmitter::with_buffer(Vec::new())
++        };
+         let name = self.function_name.clone_ref();
+-        let mut old_constants = std::mem::take(&mut self.constants);
+-        let constants: ThinVec<Constant> = thin_constants(&mut old_constants);
+-        let mut old_bindings = std::mem::take(&mut self.bindings);
+-        let bindings: ThinVec<BindingLocator> = thin_bindings(&mut old_bindings);
+-        let mut old_ic = std::mem::take(&mut self.ic);
+-        let ic_names: ThinVec<JsString> = thin_ic(&mut old_ic);
+-        let mut old_handlers = std::mem::take(&mut self.handlers);
+-        let handlers: ThinVec<Handler> = thin_handlers(&mut old_handlers);
++        let constants: ThinVec<Constant> = thin_constants(&mut self.constants);
++        let bindings: ThinVec<BindingLocator> = thin_bindings(&mut self.bindings);
++        let ic_names: ThinVec<JsString> = thin_ic(&mut self.ic);
++        let handlers: ThinVec<Handler> = thin_handlers(&mut self.handlers);
+         let global_lexs: ThinVec<u32> = thin_u32(&mut self.global_lexs);
+         let global_fns: ThinVec<GlobalFunctionBinding> =
+             thin_global_fns(&mut self.global_fns);
+@@ -4526,13 +4511,6 @@ impl<'a, 'i> Emitter<'a, 'i> {
+             global_fns,
+             global_vars,
+         });
+-        recycle_emit_scratch(
+-            self,
+-            &mut old_constants,
+-            &mut old_bindings,
+-            &mut old_ic,
+-            &mut old_handlers,
+-        );
+         CodeBlock::from_boxed_parts_gc(
+             self.flags,
+             self.length,
+@@ -4546,7 +4524,7 @@ impl<'a, 'i> Emitter<'a, 'i> {
+ }
+
+ #[allow(clippy::too_many_arguments)]
+-fn new_emitter<'a, 'i>(
++fn new_emitter<'a, 'i, 's>(
+     arena: &'a mut Arena,
+     interner: &'i mut Interner,
+     analysis: &'a Analysis,
+@@ -4558,49 +4536,29 @@ fn new_emitter<'a, 'i>(
+     parameter_length: u32,
+     this_mode: ThisMode,
+     flags: CodeBlockFlags,
+-) -> Box<Emitter<'a, 'i>> {
+-    let mut regs = RegisterAllocator::default();
+-    let undef = regs.alloc_persistent();
++    scratch: &'s mut EmitScratch,
++) -> Emitter<'a, 'i, 's> {
++    scratch.regs = RegisterAllocator::default();
++    let undef = scratch.regs.alloc_persistent();
+     debug_assert_eq!(
+         undef.index(),
+         CallFrame::undefined_register().index()
+     );
+-    let scratch = take_emit_scratch();
+-    Box::new(Emitter {
++    Emitter {
+         arena,
+         interner,
+         analysis,
+         strings,
+         source_text,
+         source_path,
+-        bytecode: BytecodeEmitter::new(),
+-        regs,
+-        constants: scratch.constants,
+-        bindings: scratch.bindings,
+-        binding_keys: scratch.bkeys,
+-        ic: scratch.ic,
+-        names_map: scratch.names,
+-        strings_map: scratch.strings,
+-        map_entries: scratch.map_entries,
+-        map_stack: scratch.map_stack,
+-        map_data: scratch.map_data,
+-        map_checkpoints: scratch.map_checkpoints,
+         function_name,
+         length,
+         parameter_length,
+         this_mode,
+         flags,
+         env_depth: 0,
+-        loops: scratch.loops,
+-        finally_frames: Vec::new(),
+-        break_pool: scratch.break_pool,
+-        const_cache: scratch.const_cache,
+-        handlers: scratch.handlers,
+-        iter_values: scratch.iter_values,
+-        global_lexs: scratch.global_lexs,
+-        global_fns: scratch.global_fns,
+-        global_vars: scratch.global_vars,
+-    })
++        scratch,
++    }
+ }
+
+ #[inline(never)]
+@@ -4697,6 +4655,7 @@ fn compile_function(
+             )),
+         )
+     };
++    let mut scratch = take_emitter_scratch();
+     let mut e = new_emitter(
+         arena,
+         interner,
+@@ -4709,6 +4668,7 @@ fn compile_function(
+         f.params_len,
+         this_mode,
+         flags,
++        &mut scratch,
+     );
+     if needs_env {
+         let scope = analysis.scope_objs[f.scope as usize]
+@@ -4812,7 +4772,10 @@ fn compile_function(
+         e.dealloc(value);
+         e.bytecode.emit_check_return();
+         e.bytecode.emit_return();
+-        return e.finish(spanned);
++        let out = e.finish(spanned);
++        drop(e);
++        recycle_emitter_scratch(scratch);
++        return out;
+     }
+     let guard_pos = if f.kind == fnkind::CTOR {
+         f.span_pos
+@@ -4830,7 +4793,10 @@ fn compile_function(
+         e.bytecode.emit_check_return();
+     }
+     e.bytecode.emit_return();
+-    e.finish(spanned)
++    let out = e.finish(spanned);
++    drop(e);
++    recycle_emitter_scratch(scratch);
++    out
+ }
+
+ #[inline(never)]
+@@ -4844,6 +4810,7 @@ pub fn compile_script(
+ ) -> Gc<CodeBlock> {
+     let main_name = js_string!("<main>");
+     let flags = CodeBlockFlags::HAS_PROTOTYPE_PROPERTY;
++    let mut scratch = take_emitter_scratch();
+     let mut e = new_emitter(
+         arena,
+         interner,
+@@ -4856,6 +4823,7 @@ pub fn compile_script(
+         0,
+         ThisMode::Global,
+         flags,
++        &mut scratch,
+     );
+     let mut script_binds = take_pooled(|p| &mut p.script_binds);
+     script_binds.clear();
+@@ -4941,5 +4909,8 @@ pub fn compile_script(
+     }
+     e.bytecode.emit_return();
+     let spanned = SpannedSourceText::new_source_only(source_text);
+-    e.finish(spanned)
++    let out = e.finish(spanned);
++    drop(e);
++    recycle_emitter_scratch(scratch);
++    out
+ }
+diff --git a/src/fast_compile/tests/classes_try.rs b/src/fast_compile/tests/classes_try.rs
+index 3b02744..d5bf982 100644
+--- a/src/fast_compile/tests/classes_try.rs
++++ b/src/fast_compile/tests/classes_try.rs
+@@ -115,6 +115,87 @@ fn class_fields_accessors_and_private_members_match_canonical() {
+     );
+ }
+
++#[test]
++fn class_method_cached_transitions_and_closure_names_match_canonical() {
++    assert_fast_matches(
++        r#"
++        (function () {
++          const out = [];
++          class Model {
++            constructor(seed) { this.seed = seed; }
++            push(x) { return this.seed + x; }
++            push(x) { return this.seed * x; }
++            total() { return this.push(2); }
++            get value() { return this.seed; }
++            set value(v) { this.seed = v | 0; }
++            get value() { return this.seed + 1; }
++            static make(seed) { return new Model(seed); }
++            static make(seed) { return new Model(seed + 1); }
++            "computed"(x) { return x + this.seed; }
++          }
++          class Copy {
++            constructor(seed) { this.seed = seed; }
++            push(x) { return this.seed - x; }
++            total() { return this.push(2); }
++            get value() { return this.seed * 2; }
++            set value(v) { this.seed = v | 0; }
++            static make(seed) { return new Copy(seed); }
++            "computed"(x) { return x - this.seed; }
++          }
++          const a = Model.make(4);
++          const b = Copy.make(5);
++          a.value = 7;
++          b.value = 9;
++          out.push(a.push(3), b.push(3), a.total(), b.total(), a.value, b.value);
++          out.push(a.computed(10), b.computed(10), a.push.name, Copy.make.name);
++          out.push(Model.make.length + ":" + a.push.length);
++          const nameDesc = Object.getOwnPropertyDescriptor(a.push, "name");
++          const lengthDesc = Object.getOwnPropertyDescriptor(a.push, "length");
++          const valueDesc = Object.getOwnPropertyDescriptor(Model.prototype, "value");
++          const protoDesc = Object.getOwnPropertyDescriptor(Model, "prototype");
++          out.push([nameDesc.value, nameDesc.writable, nameDesc.enumerable, nameDesc.configurable].join(","));
++          out.push([lengthDesc.value, lengthDesc.writable, lengthDesc.enumerable, lengthDesc.configurable].join(","));
++          out.push([valueDesc.get.name, valueDesc.set.name, valueDesc.enumerable, valueDesc.configurable].join(","));
++          out.push([protoDesc.writable, protoDesc.enumerable, protoDesc.configurable].join(","));
++          return out.join("|");
++        })()
++        "#,
++        "21|6|14|7|8|18|17|1|push|make|1:1|push,false,false,true|1,false,false,true|get value,set value,false,true|false,false,false",
++    );
++}
++
++#[test]
++fn closure_and_method_names_ignore_function_prototype_tampering() {
++    assert_fast_matches(
++        r#"
++        (function () {
++          const arrow = (x) => x + 1;
++          const direct = function (a) { return a; };
++          Object.defineProperty(Function.prototype, "name", {
++            value: "tampered",
++            writable: true,
++            enumerable: true,
++            configurable: true,
++          });
++          class A {
++            m() { return 1; }
++            static s() { return 2; }
++            get g() { return 3; }
++          }
++          const method = new A().m;
++          const staticMethod = A.s;
++          function sloppy() { return 4; }
++          const out = [arrow.name, arrow.length, direct.name, method.name, staticMethod.name, sloppy.name];
++          const getter = Object.getOwnPropertyDescriptor(A.prototype, "g").get;
++          out.push(getter.name, new A().m(), A.s(), new A().g);
++          delete Function.prototype.name;
++          return out.join("|");
++        })()
++        "#,
++        "arrow|1|direct|m|s|sloppy|get g|1|2|3",
++    );
++}
++
+ #[test]
+ fn switch_cases_fallthrough_and_defaults_match_canonical() {
+     assert_fast_matches(
+diff --git a/src/fast_compile/tests/methods.rs b/src/fast_compile/tests/methods.rs
+index c18a32b..433b22b 100644
+--- a/src/fast_compile/tests/methods.rs
++++ b/src/fast_compile/tests/methods.rs
+@@ -52,6 +52,50 @@ fn methods_and_rest_parameters_match_canonical_execution() {
+     }
+ }
+
++#[test]
++fn strict_and_sloppy_function_closures_match_canonical_execution() {
++    for (source, expected, fast_ok) in [
++        (
++            "(function(){function sloppy(a,b){return a+b}return [sloppy.length,sloppy(1,2),sloppy.name].join('|')})()",
++            "2|3|sloppy",
++            true,
++        ),
++        (
++            "(function(){function strictFn(a){\"use strict\";return a+1}return [strictFn.length,strictFn(3),strictFn.name].join('|')})()",
++            "1|4|strictFn",
++            false,
++        ),
++        (
++            "(function(){const arrow=(a,b)=>a+b;return [arrow.length,arrow.name,arrow.prototype===undefined,arrow(2,3)].join('|')})()",
++            "2|arrow|true|5",
++            true,
++        ),
++        (
++            "(function(){Object.freeze(Function.prototype);class F{m(){return 1}static s(){return 2}get g(){return 3}}return [new F().m.name,F.s.name,Object.getOwnPropertyDescriptor(F.prototype,'g').get.name,new F().m()].join('|')})()",
++            "m|s|get g|1",
++            true,
++        ),
++    ] {
++        let mut probe = Context::default();
++        assert_eq!(
++            super::super::try_compile(source.as_bytes(), None, &mut probe).is_some(),
++            fast_ok,
++            "unexpected fast compiler support: {source}"
++        );
++        let mut fast = Context::default();
++        let fast_value = fast.eval_bytes(source.as_bytes(), None).expect("fast eval");
++        let fast_text = fast_value.to_string(&mut fast).unwrap().to_std_string_escaped();
++        let mut canonical = Context::default();
++        let canonical_value = canonical.eval(Source::from_bytes(source)).expect("canonical eval");
++        let canonical_text = canonical_value
++            .to_string(&mut canonical)
++            .unwrap()
++            .to_std_string_escaped();
++        assert_eq!(fast_text, canonical_text, "{source}");
++        assert_eq!(fast_text, expected, "{source}");
++    }
++}
++
+ #[test]
+ fn invalid_methods_and_rest_parameter_lists_remain_syntax_errors() {
+     for source in [
+diff --git a/src/object/shape/mod.rs b/src/object/shape/mod.rs
+index 7d3e4e8..6c6e08b 100644
+--- a/src/object/shape/mod.rs
++++ b/src/object/shape/mod.rs
+@@ -18,7 +18,7 @@ use crate::{JsObject, property::PropertyKey};
+
+ use self::{
+     shared_shape::{TransitionKey, WeakSharedShape},
+-    slot::Slot,
++    slot::{Slot, SlotAttributes},
+     unique_shape::WeakUniqueShape,
+ };
+
+@@ -146,15 +146,17 @@ impl Shape {
+         }
+     }
+
+-    /// Reuse a cached insert transition for a writable, enumerable, configurable data property.
+-    ///
+-    /// `None` for a unique shape, for a missing transition, and for a transition that does not
+-    /// add exactly one property, so the caller falls back to `lookup` and
+-    /// `insert_property_transition` unchanged.
+-    pub(crate) fn try_insert_data_transition(&self, key: &PropertyKey) -> Option<Self> {
++    /// Reuse a cached insert transition adding one property with `attributes`.
++    /// `None` for a unique shape, a missing transition, or one that adds no property,
++    /// so the caller falls back to `lookup` and `insert_property_transition`.
++    pub(crate) fn try_insert_property_transition(
++        &self,
++        key: &PropertyKey,
++        attributes: SlotAttributes,
++    ) -> Option<Self> {
+         match &self.inner {
+             Inner::Shared(shape, _) => {
+-                let shape = shape.try_insert_data_transition(key)?;
++                let shape = shape.try_insert_property_transition(key, attributes)?;
+                 if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
+                     return None;
+                 }
+@@ -164,6 +166,14 @@ impl Shape {
+         }
+     }
+
++    /// Reuse a cached insert transition for a writable, enumerable, configurable data property.
++    pub(crate) fn try_insert_data_transition(&self, key: &PropertyKey) -> Option<Self> {
++        self.try_insert_property_transition(
++            key,
++            SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE,
++        )
++    }
++
+     /// Create a change attribute property transitions returning [`ChangeTransition`] containing the new [`Shape`]
+     /// and actions to be performed
+     ///
+diff --git a/src/object/shape/shared_shape/mod.rs b/src/object/shape/shared_shape/mod.rs
+index cb73c21..675cdb1 100644
+--- a/src/object/shape/shared_shape/mod.rs
++++ b/src/object/shape/shared_shape/mod.rs
+@@ -269,23 +269,28 @@ impl SharedShape {
+         new_shape
+     }
+
++    /// Reuse a cached insert transition adding one property with `attributes`.
++    /// A `change_attributes_transition` keeps the property count, so the count check
++    /// rejects it and any key already present on `self`.
++    pub(crate) fn try_insert_property_transition(
++        &self,
++        key: &PropertyKey,
++        attributes: SlotAttributes,
++    ) -> Option<Self> {
++        // Borrow the key: cloning and hashing it here was measured on every repeated insert.
++        let inner = self
++            .forward_transitions()
++            .lookup_property_live(key, attributes)?;
++        let next = Self { inner };
++        (next.property_count() == self.property_count() + 1).then_some(next)
++    }
++
+     /// Reuse the cached insert transition for a writable, enumerable, configurable data property.
+-    ///
+-    /// Returns `Some` only when the transition adds exactly one property. A
+-    /// `change_attributes_transition` entry is stored under the same `(key, attributes)` but keeps
+-    /// the property count, so the count check rejects it even when `key` is already a property of
+-    /// `self`, which makes the returned shape safe for `PropertyMap::insert_new_data`.
+     pub(crate) fn try_insert_data_transition(&self, key: &PropertyKey) -> Option<Self> {
+-        // The lookup borrows the key: a data transition is stored under the writable,
+-        // enumerable, configurable attributes, and cloning/hashing the key here was measured
+-        // on every object-literal property write.
+-        let inner = self.forward_transitions().lookup_property_live(
++        self.try_insert_property_transition(
+             key,
+             SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE,
+-        )?;
+-        let next = Self { inner };
+-
+-        (next.property_count() == self.property_count() + 1).then_some(next)
++        )
+     }
+
+     /// The storage slot index of this shape's last property, if it has one.
+diff --git a/src/vm/opcode/define/class/mod.rs b/src/vm/opcode/define/class/mod.rs
+index 3c2b8ae..f022ad9 100644
+--- a/src/vm/opcode/define/class/mod.rs
++++ b/src/vm/opcode/define/class/mod.rs
+@@ -96,30 +96,7 @@ pub(crate) fn set_method_function_name_fast(
+         },
+         PropertyKey::Symbol(_) | PropertyKey::Index(_) => return false,
+     };
+-    if !has_ordinary_property_methods(function) {
+-        return false;
+-    }
+-    let name_key = PropertyKey::from(crate::js_string!("name"));
+-    let old = {
+-        let mut object = function.borrow_mut();
+-        let properties = object.properties_mut();
+-        let Some(slot) = properties.shape.lookup(&name_key) else {
+-            return false;
+-        };
+-        let attributes = slot.attributes;
+-        if attributes.is_accessor_descriptor()
+-            || !attributes.contains(SlotAttributes::CONFIGURABLE)
+-            || attributes.contains(SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE)
+-        {
+-            return false;
+-        }
+-        let Some(storage) = properties.storage.get_mut(slot.index as usize) else {
+-            return false;
+-        };
+-        std::mem::replace(storage, name.into())
+-    };
+-    drop(old);
+-    true
++    crate::builtins::function::set_function_name_slot_fast(function, name).is_ok()
+ }
+
+ /// Reads a constant string from the current code block.
+@@ -283,6 +260,21 @@ fn try_define_class_accessor(
+     if matches!(key, PropertyKey::Index(_)) {
+         return false;
+     }
++    let attributes = SlotAttributes::CONFIGURABLE | SlotAttributes::GET | SlotAttributes::SET;
++    if let Some(next) = properties.shape.try_insert_property_transition(key, attributes) {
++        properties.replace_shape(next);
++        if properties.storage.capacity() == 0 {
++            properties.storage.reserve_exact(4);
++        }
++        let (getter, setter) = if is_setter {
++            (JsValue::undefined(), function.clone())
++        } else {
++            (function.clone(), JsValue::undefined())
++        };
++        properties.storage.push(getter);
++        properties.storage.push(setter);
++        return true;
++    }
+     if let Some(slot) = properties.shape.lookup(key) {
+         let attributes = slot.attributes;
+         let accessor = SlotAttributes::CONFIGURABLE | SlotAttributes::GET | SlotAttributes::SET;
+@@ -298,7 +290,6 @@ fn try_define_class_accessor(
+         *value = function.clone();
+         return true;
+     }
+-    let attributes = SlotAttributes::CONFIGURABLE | SlotAttributes::GET | SlotAttributes::SET;
+     let next = properties
+         .shape
+         .insert_property_transition(TransitionKey { property_key: key.clone(), attributes });
+@@ -398,3 +389,128 @@ fn define_class_accessor_by_value(
+     let (class, key) = class_and_property_key(class, key, context)?;
+     define_class_accessor(&function, &class, &key, is_static, is_setter, context)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{
++        NativeFunction, js_string,
++        object::FunctionObjectBuilder,
++        property::PropertyDescriptor,
++    };
++
++    #[test]
++    fn method_name_fast_path_checks_slot_and_key_kind() {
++        let context = &mut Context::default();
++        let function = FunctionObjectBuilder::new(
++            context.realm(),
++            NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())),
++        )
++        .name(js_string!("old"))
++        .length(1)
++        .build();
++        let function = JsObject::from(function);
++
++        let key = PropertyKey::from(js_string!("newName"));
++        assert!(set_method_function_name_fast(&function, &key, None));
++        assert_eq!(
++            function.get(js_string!("name"), context).unwrap(),
++            JsValue::from(js_string!("newName"))
++        );
++
++        let accessor_key = PropertyKey::from(js_string!("value"));
++        assert!(set_method_function_name_fast(
++            &function,
++            &accessor_key,
++            Some(crate::js_str!("get"))
++        ));
++        assert_eq!(
++            function.get(js_string!("name"), context).unwrap(),
++            JsValue::from(js_string!("get value"))
++        );
++
++        // A non-configurable `name` slot keeps the descriptor path.
++        function
++            .define_property_or_throw(
++                js_string!("name"),
++                PropertyDescriptor::builder()
++                    .value(js_string!("pinned"))
++                    .writable(false)
++                    .enumerable(false)
++                    .configurable(false),
++                context,
++            )
++            .unwrap();
++        assert!(!set_method_function_name_fast(&function, &key, None));
++
++        // Symbol and index keys always use the generic SetFunctionName path.
++        let symbol = PropertyKey::from(crate::JsSymbol::species());
++        assert!(!set_method_function_name_fast(&function, &symbol, None));
++        let index = PropertyKey::from(js_string!("0"));
++        assert!(!set_method_function_name_fast(&function, &index, None));
++    }
++
++    #[test]
++    fn computed_class_methods_and_accessors_match_expectations() {
++        let mut context = Context::default();
++        let source = r#"
++        (function () {
++          class Computed {
++            constructor(v) { this.v = v; }
++            ["m" + "ethod"](x) { return this.v + x; }
++            get ["val" + "ue"]() { return this.v; }
++            set ["val" + "ue"](x) { this.v = x | 0; }
++            static ["st" + "atic"](x) { return x * 2; }
++          }
++          const c = new Computed(4);
++          c.value = 9;
++          const desc = Object.getOwnPropertyDescriptor(Computed.prototype, "method");
++          const gd = Object.getOwnPropertyDescriptor(Computed.prototype, "value");
++          return [
++            c.method(3),
++            c.value,
++            Computed.static(5),
++            desc.writable,
++            desc.enumerable,
++            desc.configurable,
++            gd.get.name,
++            gd.set.name,
++            gd.enumerable,
++            gd.configurable,
++          ].join("|");
++        })()
++        "#;
++        let value = context.eval(crate::Source::from_bytes(source)).unwrap();
++        assert_eq!(
++            value
++                .to_string(&mut context)
++                .unwrap()
++                .to_std_string_escaped(),
++            "12|9|10|true|false|true|get value|set value|false|true"
++        );
++    }
++
++    #[test]
++    fn symbol_class_method_name_uses_generic_path() {
++        let mut context = Context::default();
++        let source = r#"
++        (function () {
++          const sym = Symbol("tag");
++          class S {
++            [sym]() { return 5; }
++          }
++          const s = new S();
++          const desc = Object.getOwnPropertyDescriptor(S.prototype, sym);
++          return [s[sym](), desc.value.name].join("|");
++        })()
++        "#;
++        let value = context.eval(crate::Source::from_bytes(source)).unwrap();
++        assert_eq!(
++            value
++                .to_string(&mut context)
++                .unwrap()
++                .to_std_string_escaped(),
++            "5|[tag]"
++        );
++    }
++}
+diff --git a/src/vm/opcode/define/own_property.rs b/src/vm/opcode/define/own_property.rs
+index f1dfc98..0b12eea 100644
+--- a/src/vm/opcode/define/own_property.rs
++++ b/src/vm/opcode/define/own_property.rs
+@@ -150,7 +150,18 @@ pub(crate) fn define_new_data_property_owned(
+         return Err(value);
+     }
+     let properties = object.properties_mut();
+-    if matches!(key, PropertyKey::Index(_)) || properties.shape.lookup(key).is_some() {
++    if matches!(key, PropertyKey::Index(_)) {
++        return Err(value);
++    }
++    if let Some(next) = properties.shape.try_insert_property_transition(key, attributes) {
++        properties.replace_shape(next);
++        if properties.storage.capacity() == 0 {
++            properties.storage.reserve_exact(INITIAL_STORAGE_CAPACITY);
++        }
++        properties.storage.push(value);
++        return Ok(());
++    }
++    if properties.shape.lookup(key).is_some() {
+         return Err(value);
+     }
+     let transition_key = TransitionKey {
+@@ -331,6 +342,102 @@ mod tests {
+         })]);
+     }
+
++    #[test]
++    fn class_data_property_fast_path_and_cached_transition_guards() {
++        run_test_actions([TestAction::inspect_context(|context| {
++            let key = PropertyKey::from(js_string!("m"));
++            let attrs = SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE;
++            let shared = |context: &crate::Context| {
++                JsObject::from_proto_and_data_with_shared_shape(
++                    context.root_shape(),
++                    None,
++                    crate::builtins::object::OrdinaryObject,
++                )
++                .upcast()
++            };
++
++            let first = shared(context);
++            assert!(define_new_data_property_owned(&first, &key, JsValue::from(1), attrs).is_ok());
++            // A fresh object of the same shape reuses the cached insert transition, keeping
++            // the class method attributes and the original descriptor checks.
++            let third = shared(context);
++            assert!(
++                third
++                    .borrow()
++                    .properties
++                    .shape
++                    .try_insert_property_transition(&key, attrs)
++                    .is_some(),
++                "class method insert transition should be cached"
++            );
++            assert!(
++                third
++                    .borrow()
++                    .properties
++                    .shape
++                    .try_insert_property_transition(
++                        &key,
++                        SlotAttributes::WRITABLE
++                            | SlotAttributes::ENUMERABLE
++                            | SlotAttributes::CONFIGURABLE,
++                    )
++                    .is_none(),
++                "cached transition must match attributes"
++            );
++            let second = shared(context);
++            assert!(
++                define_new_data_property_owned(&second, &key, JsValue::from(2), attrs).is_ok()
++            );
++            for (object, expected) in [(&first, 1), (&second, 2)] {
++                let descriptor = object.borrow().properties.get(&key).unwrap();
++                assert_eq!(descriptor.value(), Some(&JsValue::from(expected)));
++                assert_eq!(descriptor.writable(), Some(true));
++                assert_eq!(descriptor.enumerable(), Some(false));
++                assert_eq!(descriptor.configurable(), Some(true));
++            }
++
++            // An existing property returns the value so the internal-method path reports it.
++            assert_eq!(
++                define_new_data_property_owned(&first, &key, JsValue::from(3), attrs),
++                Err(JsValue::from(3))
++            );
++
++            // Non-extensible and exotic objects are rejected untouched.
++            let frozen = JsObject::with_null_proto();
++            frozen.borrow_mut().set_extensible(false);
++            assert_eq!(
++                define_new_data_property_owned(&frozen, &key, JsValue::from(4), attrs),
++                Err(JsValue::from(4))
++            );
++            assert!(frozen.borrow().properties.get(&key).is_none());
++
++            let array = JsObject::from(JsArray::from_iter([JsValue::from(1)], context));
++            assert_eq!(
++                define_new_data_property_owned(&array, &key, JsValue::from(5), attrs),
++                Err(JsValue::from(5))
++            );
++
++            // Index keys stay on the generic path; symbol keys use the fast path.
++            let index = PropertyKey::from(js_string!("0"));
++            let indexed = JsObject::with_null_proto();
++            assert_eq!(
++                define_new_data_property_owned(&indexed, &index, JsValue::from(6), attrs),
++                Err(JsValue::from(6))
++            );
++
++            let symbol = PropertyKey::from(crate::JsSymbol::species());
++            let symbolic = JsObject::with_null_proto();
++            assert!(
++                define_new_data_property_owned(&symbolic, &symbol, JsValue::from(7), attrs)
++                    .is_ok()
++            );
++            assert_eq!(
++                symbolic.get(symbol, context).unwrap(),
++                JsValue::from(7)
++            );
++        })]);
++    }
++
+     #[test]
+     fn repeated_literals_and_constructors_share_transitions() {
+         run_test_actions([TestAction::inspect_context(|context| {
+diff --git a/src/vm/opcode/push/class/private.rs b/src/vm/opcode/push/class/private.rs
+index 4fa5aa4..1f64421 100644
+--- a/src/vm/opcode/push/class/private.rs
++++ b/src/vm/opcode/push/class/private.rs
+@@ -62,6 +62,11 @@ fn set_private_method_name(
+     context: &mut Context,
+ ) -> JsResult<()> {
+     let name_string = private_method_name_string(&name);
++    let name_string = match crate::builtins::function::set_function_name_slot_fast(value, name_string)
++    {
++        Ok(()) => return Ok(()),
++        Err(name_string) => name_string,
++    };
+     let desc = private_method_name_descriptor(name_string);
+     define_private_method_name(value, desc, context)
+ }
