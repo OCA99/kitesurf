@@ -1480,11 +1480,70 @@ function __ksPrehydrateIdx() {
   }
   return idx;
 }
+const __ksPrehydrateColdBase = 40;
+const __ksPrehydrateColdSlots = 4;
+const __ksPrehydrateColdStride = 3;
+let __ksPrehydrateColdNext = 0;
+let __ksPrehydratePendingHandle = 0;
+let __ksPrehydratePendingRead = 0;
+function __ksPrehydrateMarkCold(lo, hi) {
+  const mem = getUint32ArrayMemory0();
+  const base = __ksPrehydrateIdx() + __ksPrehydrateColdBase;
+  for (let i = 0; i < __ksPrehydrateColdSlots; i++) {
+    const slot = base + i * __ksPrehydrateColdStride;
+    if (mem[slot + 2] !== 0 && mem[slot] === lo && mem[slot + 1] === hi) return;
+  }
+  let pick = __ksPrehydrateColdNext & (__ksPrehydrateColdSlots - 1);
+  for (let i = 0; i < __ksPrehydrateColdSlots; i++) {
+    const slot = base + i * __ksPrehydrateColdStride;
+    if (mem[slot + 2] === 0) {
+      pick = i;
+      break;
+    }
+  }
+  const slot = base + pick * __ksPrehydrateColdStride;
+  if (mem[slot + 2] === 0) mem[base - 1] += 1;
+  mem[slot] = lo;
+  mem[slot + 1] = hi;
+  mem[slot + 2] = 1;
+  __ksPrehydrateColdNext = (pick + 1) & (__ksPrehydrateColdSlots - 1);
+}
+function __ksPrehydrateClearCold(lo, hi) {
+  const mem = getUint32ArrayMemory0();
+  const base = __ksPrehydrateIdx() + __ksPrehydrateColdBase;
+  if (mem[base - 1] === 0) return;
+  for (let i = 0; i < __ksPrehydrateColdSlots; i++) {
+    const slot = base + i * __ksPrehydrateColdStride;
+    if (mem[slot + 2] !== 0 && mem[slot] === lo && mem[slot + 1] === hi) {
+      mem[slot + 2] = 0;
+      mem[base - 1] -= 1;
+      return;
+    }
+  }
+}
+function __ksPrehydrateFinalize() {
+  if (__ksPrehydratePendingHandle === 0) return;
+  if (__ksPrehydratePendingRead === 0) {
+    const handle = __ksPrehydratePendingHandle;
+    const lo = handle >>> 0;
+    const hi = handle === lo ? 0 : (handle - lo) / 4294967296;
+    __ksPrehydrateMarkCold(lo, hi);
+  }
+  __ksPrehydratePendingHandle = 0;
+  __ksPrehydratePendingRead = 0;
+}
+function __ksPrehydrateSlowRead(handle) {
+  if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+  const lo = handle >>> 0;
+  const hi = handle === lo ? 0 : (handle - lo) / 4294967296;
+  __ksPrehydrateClearCold(lo, hi);
+}
 function __ksApplyPrehydrate(phIdx) {
   let mem = getUint32ArrayMemory0();
   const count = mem[phIdx];
   mem[phIdx] = 0;
   if (count === 0 || count > 8) return;
+  __ksPrehydrateFinalize();
   const handle = mem[phIdx + 1] + mem[phIdx + 2] * 4294967296;
   const lease = __ksLeaseEnsure(handle);
   if (lease === null) return;
@@ -1526,13 +1585,17 @@ function __ksApplyPrehydrate(phIdx) {
     applied = true;
   }
   if (!applied) return;
+  __ksPrehydratePendingHandle = handle;
+  __ksPrehydratePendingRead = 0;
   __ksMarkLeaseLive();
 }
 function __ksMaybeApplyPrehydrate() {
+  __ksPrehydrateFinalize();
   const phIdx = __ksPrehydrateIdx();
   if (getUint32ArrayMemory0()[phIdx] !== 0) __ksApplyPrehydrate(phIdx);
 }
 function __ksCalled(result) {
+  __ksPrehydrateFinalize();
   return __ksHostRet(result);
 }
 const __ksFnNameDesc = __ksObjectCreate(null);
@@ -2543,6 +2606,7 @@ function __ksConstructThrew(e, preSlot) {
   return e;
 }
 function __ksConstructDone(v, preSlot, preWeak) {
+  __ksPrehydrateFinalize();
   if (preSlot === undefined) return __ksHostRet(v);
   return __ksConstructHotResult(v, preSlot, preWeak);
 }
@@ -2840,16 +2904,23 @@ function __ksBridgeTrapGet(target, key, recv) {
     if (isStrKey) {
       if (!isFn && lease !== undefined && lease.epoch === getUint32ArrayMemory0()[metaIdx + 6]) {
         if (lease.newVals !== null && __ksHasOwnFn(lease.newVals, key)) {
+          if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
           return lease.newVals[key];
         }
         if (lease.flags !== null && (key.length > 3 || key < "0" || key >= ":")) {
           const keyId = __ksKeyIdObj[key];
           if (keyId !== undefined) {
             const kind = lease.flags[keyId] & 3;
-            if (kind === 1) return lease.vals[keyId];
+            if (kind === 1) {
+              if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+              return lease.vals[keyId];
+            }
             if (kind === 2) {
               const m = __ksLeaseProxy(lease.vals[keyId]);
-              if (m !== undefined) return m;
+              if (m !== undefined) {
+                if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+                return m;
+              }
             }
           }
         }
@@ -2857,7 +2928,10 @@ function __ksBridgeTrapGet(target, key, recv) {
     } else if (lease !== undefined && lease.syms !== null &&
         lease.epoch === getUint32ArrayMemory0()[metaIdx + 6]) {
       const hit = __ksMapGetFn(lease.syms, key);
-      if (hit !== undefined) return hit;
+      if (hit !== undefined) {
+        if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+        return hit;
+      }
     }
   }
   let indexFallback = false;
@@ -2868,13 +2942,19 @@ function __ksBridgeTrapGet(target, key, recv) {
       const idxLease = lease !== undefined ? lease : __ksLeaseForHandle(handle);
       const valid = idxLease !== undefined && idxLease.epoch === __ksLeaseEpochNow();
       if (valid && idxLease.idxKind !== 0) {
-        if (idx < idxLease.idxLen) return idxLease.idxBuf[idx];
+        if (idx < idxLease.idxLen) {
+          if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+          return idxLease.idxBuf[idx];
+        }
         if (__ksDirtyLeaseCount !== 0) __ksFlushDirtyLeases();
         indexFallback = true;
       } else if (!valid || idxLease.idxTried !== true) {
         const armed = __ksIndexLeaseArm(handle);
         if (armed !== null) {
-          if (idx < armed.idxLen) return armed.idxBuf[idx];
+          if (idx < armed.idxLen) {
+            if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+            return armed.idxBuf[idx];
+          }
           if (__ksDirtyLeaseCount !== 0) __ksFlushDirtyLeases();
           indexFallback = true;
         }
@@ -2889,10 +2969,16 @@ function __ksBridgeTrapGet(target, key, recv) {
       const mem = getUint32ArrayMemory0();
       if (lease.epoch === mem[metaIdx + 6] && lease.flags !== null) {
         const kind = lease.flags[keyId] & 3;
-        if (kind === 1) return lease.vals[keyId];
+        if (kind === 1) {
+          if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+          return lease.vals[keyId];
+        }
         if (kind === 2) {
           const m = __ksLeaseProxy(lease.vals[keyId]);
-          if (m !== undefined) return m;
+          if (m !== undefined) {
+            if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+            return m;
+          }
         }
       }
     }
@@ -2923,6 +3009,7 @@ function __ksBridgeTrapGet(target, key, recv) {
       } else if ((leaseFlags & 32) === 0 && __ksBoaLeaseLive) {
         if (r !== r && (mem[metaIdx + 2] & 15) === 11) {
           const value = __ksV8Ret(r);
+          __ksPrehydrateSlowRead(handle);
           __ksFlushBoaLeases();
           return value;
         }
@@ -2932,6 +3019,7 @@ function __ksBridgeTrapGet(target, key, recv) {
       if (kind !== 0 && epochBefore === getUint32ArrayMemory0()[metaIdx + 6]) {
         __ksLeaseRecord(handle, keyId, kind, kind === 2 ? leaseVal : v, leaseFlags);
       }
+      __ksPrehydrateSlowRead(handle);
       return v;
     }
   }
@@ -2984,6 +3072,7 @@ function __ksBridgeTrapGet(target, key, recv) {
       __ksMarkLeaseLive();
     }
   }
+  __ksPrehydrateSlowRead(handle);
   return sv;
 }
 function __ksBridgeTrapSet(target, key, val, recv) {

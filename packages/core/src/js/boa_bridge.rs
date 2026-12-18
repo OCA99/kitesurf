@@ -280,6 +280,12 @@ const PREHYDRATE_MAX_PROPS: usize = 8;
 const PREHYDRATE_WORDS: usize = 64;
 static BRIDGE_PREHYDRATE: [AtomicU32; PREHYDRATE_WORDS] =
     [const { AtomicU32::new(0) }; PREHYDRATE_WORDS];
+// Spare words past the property entries hold pins whose last prehydration V8
+// never read, so the next call can skip rewriting those values.
+const PREHYDRATE_COLD_COUNT_WORD: usize = 39;
+const PREHYDRATE_COLD_BASE: usize = 40;
+const PREHYDRATE_COLD_SLOTS: usize = 4;
+const PREHYDRATE_COLD_STRIDE: usize = 3;
 
 const NEW_OBJ_KEY_WORDS: usize = 32;
 const NEW_OBJ_ENTRY_WORDS: usize = 4 + NEW_OBJ_KEY_WORDS;
@@ -327,23 +333,18 @@ fn bump_lease_epoch() {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn flush_or_bump_slow(state: u32) {
+#[inline]
+fn flush_pending_and_bump_epoch() {
+    let state = lease_state();
+    if state == 0 {
+        return;
+    }
     if state & V8_LEASE_DIRTY != 0 {
         __ks_boa_lease_flush();
     } else {
         debug_assert!(state & V8_LEASE_LIVE != 0);
         BRIDGE_RET_META[V8_LEASE_STATE_WORD].store(0, Ordering::Relaxed);
         bump_lease_epoch();
-    }
-}
-
-#[inline]
-fn flush_pending_and_bump_epoch() {
-    let state = lease_state();
-    if state != 0 {
-        flush_or_bump_slow(state);
     }
 }
 
@@ -1671,23 +1672,18 @@ fn flush_lease_dirty_chaperoned(ctx: &mut Context) {
     __ks_boa_lease_flush();
 }
 
-#[cold]
-#[inline(never)]
-fn flush_or_bump_slow_chaperoned(state: u32, ctx: &mut Context) {
+#[inline]
+fn flush_pending_and_bump_epoch_chaperoned(ctx: &mut Context) {
+    let state = lease_state();
+    if state == 0 {
+        return;
+    }
     if state & V8_LEASE_DIRTY != 0 {
         flush_lease_dirty_chaperoned(ctx);
     } else {
         debug_assert!(state & V8_LEASE_LIVE != 0);
         BRIDGE_RET_META[V8_LEASE_STATE_WORD].store(0, Ordering::Relaxed);
         bump_lease_epoch();
-    }
-}
-
-#[inline]
-fn flush_pending_and_bump_epoch_chaperoned(ctx: &mut Context) {
-    let state = lease_state();
-    if state != 0 {
-        flush_or_bump_slow_chaperoned(state, ctx);
     }
 }
 
@@ -6275,15 +6271,37 @@ fn try_prehydrate_boa_arg(arg: &BoaValue, pin: u64, ctx: &mut Context) -> bool {
     true
 }
 
+#[inline]
+fn prehydrate_pin_cold(pin: u64) -> bool {
+    if BRIDGE_PREHYDRATE[PREHYDRATE_COLD_COUNT_WORD].load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let lo = pin as u32;
+    let hi = (pin >> 32) as u32;
+    for i in 0..PREHYDRATE_COLD_SLOTS {
+        let slot = PREHYDRATE_COLD_BASE + i * PREHYDRATE_COLD_STRIDE;
+        if BRIDGE_PREHYDRATE[slot + 2].load(Ordering::Relaxed) != 0
+            && BRIDGE_PREHYDRATE[slot].load(Ordering::Relaxed) == lo
+            && BRIDGE_PREHYDRATE[slot + 1].load(Ordering::Relaxed) == hi
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[inline(never)]
 fn prehydrate_call_args(args: &[BoaValue], pins: &[u64], ctx: &mut Context) {
-    if !pins.iter().any(|&pin| pin != 0) || BRIDGE_PREHYDRATE[0].load(Ordering::Relaxed) != 0 {
+    let warm = pins
+        .iter()
+        .any(|&pin| pin != 0 && !prehydrate_pin_cold(pin));
+    if !warm || BRIDGE_PREHYDRATE[0].load(Ordering::Relaxed) != 0 {
         return;
     }
     flush_pending_and_bump_epoch_chaperoned(ctx);
     flush_boa_to_v8_leases();
     for (arg, &pin) in args.iter().zip(pins.iter()) {
-        if pin != 0 && try_prehydrate_boa_arg(arg, pin, ctx) {
+        if pin != 0 && !prehydrate_pin_cold(pin) && try_prehydrate_boa_arg(arg, pin, ctx) {
             return;
         }
     }
