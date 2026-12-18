@@ -1,0 +1,1136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 18:40:40 +0000
+Subject: [PATCH] simple_prop: frame-free car/cdr, Strength.stronger/weaker,
+ sort comparators and mix helpers
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/vm/simple_prop.rs | 920 +++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 855 insertions(+), 65 deletions(-)
+
+diff --git a/src/vm/simple_prop.rs b/src/vm/simple_prop.rs
+index 3268d25..c70259d 100644
+--- a/src/vm/simple_prop.rs
++++ b/src/vm/simple_prop.rs
+@@ -96,6 +96,20 @@ struct ShapeCache {
+     next: Cell<u8>,
+ }
+
++// Tiny frame-free helpers whose bytecode cannot use the integer plan.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum SimpleHelper {
++    None,
++    NullPropRead { arg: u8, ic: u8 },
++    StrengthSelect {
++        ic_a: u8,
++        ic_b: u8,
++        arg_a: u8,
++        arg_b: u8,
++        less: bool,
++    },
++}
++
+ pub(super) struct SimplePropPlan {
+     steps: [Step; MAX_STEPS],
+     constants: [i32; MAX_CONSTANTS],
+@@ -107,11 +121,13 @@ pub(super) struct SimplePropPlan {
+     string_source: u8,
+     return_reg: u8,
+     returns_bool: bool,
++    returns_undefined: bool,
+     uses_math: bool,
+     name_write_mask: u8,
+     property_read_mask: u8,
+     property_write_mask: u8,
+     cached_props: bool,
++    helper: SimpleHelper,
+     str_const: Option<Box<JsString>>,
+     shape_cache: ShapeCache,
+ }
+@@ -170,11 +186,13 @@ fn new_plan() -> Box<SimplePropPlan> {
+         string_source: NO_SOURCE,
+         return_reg: 0,
+         returns_bool: false,
++        returns_undefined: false,
+         uses_math: false,
+         name_write_mask: 0,
+         property_read_mask: 0,
+         property_write_mask: 0,
+         cached_props: false,
++        helper: SimpleHelper::None,
+         str_const: None,
+         shape_cache: ShapeCache {
+             epoch: Cell::new(0),
+@@ -550,6 +568,215 @@ impl SimplePropPlan {
+     }
+ }
+
++fn is_return_tail(bytes: &[u8], mut pc: usize) -> bool {
++    if bytes.get(pc) == Some(&(Opcode::CheckReturn as u8)) {
++        pc += 1;
++    }
++    if bytes.get(pc) != Some(&(Opcode::Return as u8)) {
++        return false;
++    }
++    pc += 1;
++    while let Some(&byte) = bytes.get(pc) {
++        match Opcode::decode(byte) {
++            Opcode::CheckReturn | Opcode::Return => pc += 1,
++            _ => return false,
++        }
++    }
++    true
++}
++
++fn decode_null_prop_read(
++    bytes: &[u8],
++    ic_count: usize,
++    param_count: u32,
++) -> Option<SimpleHelper> {
++    let mut pc = 0usize;
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::GetArgument {
++        return None;
++    }
++    pc += 1;
++    let (index, arg_reg) = read_u32s2(bytes, &mut pc)?;
++    if index >= param_count {
++        return None;
++    }
++    let arg = u8::try_from(index).ok()?;
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::StoreNull {
++        return None;
++    }
++    pc += 1;
++    let null_reg = read_u32(bytes, &mut pc)?;
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::StrictEq {
++        return None;
++    }
++    pc += 1;
++    let (cond_reg, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != arg_reg || rhs != null_reg {
++        return None;
++    }
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::JumpIfFalse {
++        return None;
++    }
++    pc += 1;
++    let (else_addr, cond) = read_u32s2(bytes, &mut pc)?;
++    if cond != cond_reg {
++        return None;
++    }
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::StoreNull {
++        return None;
++    }
++    pc += 1;
++    let result_reg = read_u32(bytes, &mut pc)?;
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::Jump {
++        return None;
++    }
++    pc += 1;
++    let end_addr = read_u32(bytes, &mut pc)?;
++    if usize::try_from(else_addr).ok()? != pc {
++        return None;
++    }
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::GetPropertyByName {
++        return None;
++    }
++    pc += 1;
++    let (dst, base, ic) = read_u32s3(bytes, &mut pc)?;
++    if base != arg_reg || dst != result_reg {
++        return None;
++    }
++    if usize::try_from(end_addr).ok()? != pc {
++        return None;
++    }
++    let ic = usize::try_from(ic).ok()?;
++    if ic >= ic_count {
++        return None;
++    }
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::SetAccumulator {
++        return None;
++    }
++    pc += 1;
++    if read_u32(bytes, &mut pc)? != result_reg {
++        return None;
++    }
++    if !is_return_tail(bytes, pc) {
++        return None;
++    }
++    Some(SimpleHelper::NullPropRead {
++        arg,
++        ic: u8::try_from(ic).ok()?,
++    })
++}
++
++fn decode_strength_select(
++    bytes: &[u8],
++    ic_count: usize,
++    param_count: u32,
++) -> Option<SimpleHelper> {
++    let mut pc = 0usize;
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::GetArgument {
++        return None;
++    }
++    pc += 1;
++    let (a_index, a_reg) = read_u32s2(bytes, &mut pc)?;
++    if a_index >= param_count {
++        return None;
++    }
++    let arg_a = u8::try_from(a_index).ok()?;
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::GetArgument {
++        return None;
++    }
++    pc += 1;
++    let (b_index, b_reg) = read_u32s2(bytes, &mut pc)?;
++    if b_index >= param_count {
++        return None;
++    }
++    let arg_b = u8::try_from(b_index).ok()?;
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::GetPropertyByName {
++        return None;
++    }
++    pc += 1;
++    let (a_prop, a_base, ic_a) = read_u32s3(bytes, &mut pc)?;
++    if a_base != a_reg {
++        return None;
++    }
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::GetPropertyByName {
++        return None;
++    }
++    pc += 1;
++    let (b_prop, b_base, ic_b) = read_u32s3(bytes, &mut pc)?;
++    if b_base != b_reg {
++        return None;
++    }
++    let less = match Opcode::decode(*bytes.get(pc)?) {
++        Opcode::JumpIfNotLessThan => true,
++        Opcode::JumpIfNotGreaterThan => false,
++        _ => return None,
++    };
++    pc += 1;
++    let (else_addr, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != a_prop || rhs != b_prop {
++        return None;
++    }
++    let mut true_reg = a_reg;
++    if bytes.get(pc) == Some(&(Opcode::Move as u8)) {
++        pc += 1;
++        let (dst, src) = read_u32s2(bytes, &mut pc)?;
++        if src != a_reg {
++            return None;
++        }
++        true_reg = dst;
++    }
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::Jump {
++        return None;
++    }
++    pc += 1;
++    let end_addr = read_u32(bytes, &mut pc)?;
++    if usize::try_from(else_addr).ok()? != pc {
++        return None;
++    }
++    let mut false_reg = b_reg;
++    if bytes.get(pc) == Some(&(Opcode::Move as u8)) {
++        pc += 1;
++        let (dst, src) = read_u32s2(bytes, &mut pc)?;
++        if src != b_reg {
++            return None;
++        }
++        false_reg = dst;
++    }
++    if usize::try_from(end_addr).ok()? != pc || true_reg != false_reg {
++        return None;
++    }
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::SetAccumulator {
++        return None;
++    }
++    pc += 1;
++    if read_u32(bytes, &mut pc)? != true_reg {
++        return None;
++    }
++    if !is_return_tail(bytes, pc) {
++        return None;
++    }
++    let ic_a = usize::try_from(ic_a).ok()?;
++    let ic_b = usize::try_from(ic_b).ok()?;
++    if ic_a >= ic_count || ic_b >= ic_count {
++        return None;
++    }
++    Some(SimpleHelper::StrengthSelect {
++        ic_a: u8::try_from(ic_a).ok()?,
++        ic_b: u8::try_from(ic_b).ok()?,
++        arg_a,
++        arg_b,
++        less,
++    })
++}
++
++fn decode_simple_helper(
++    bytes: &[u8],
++    ic_count: usize,
++    param_count: u32,
++) -> Option<SimpleHelper> {
++    decode_null_prop_read(bytes, ic_count, param_count)
++        .or_else(|| decode_strength_select(bytes, ic_count, param_count))
++}
++
+ #[cold]
+ #[inline(never)]
+ pub(super) fn build_simple_prop_plan(code: &CodeBlock) -> Option<Box<SimplePropPlan>> {
+@@ -576,6 +803,10 @@ pub(super) fn build_simple_prop_plan(code: &CodeBlock) -> Option<Box<SimplePropP
+     let _guard = code.bytecode.pin_guard();
+     let bytes = code.bytecode.bytes();
+     let mut plan = new_plan();
++    if let Some(helper) = decode_simple_helper(bytes, body.ic_names.len(), body.parameter_length) {
++        plan.helper = helper;
++        return Some(plan);
++    }
+     let mut pc = 0usize;
+     let mut done = false;
+     let mut write_steps = 0u8;
+@@ -950,6 +1181,22 @@ pub(super) fn build_simple_prop_plan(code: &CodeBlock) -> Option<Box<SimplePropP
+                 plan.kinds[usize::from(dst)] = RK_OTHER;
+                 plan.push(OP_INC, dst, src, 0)?;
+             }
++            Opcode::CheckReturn => {
++                if Opcode::decode(*bytes.get(pc)?) != Opcode::Return {
++                    return None;
++                }
++            }
++            Opcode::Return => {
++                while pc < bytes.len() {
++                    match Opcode::decode(*bytes.get(pc)?) {
++                        Opcode::CheckReturn | Opcode::Return => pc += 1,
++                        _ => return None,
++                    }
++                }
++                plan.returns_undefined = true;
++                done = true;
++                break;
++            }
+             Opcode::SetAccumulator => {
+                 let src = reg_byte(read_u32(bytes, &mut pc)?);
+                 let kind = plan.kinds[usize::from(src)];
+@@ -1367,6 +1614,100 @@ fn run_plan_steps_slow(
+     )
+ }
+
++#[inline]
++fn read_simple_ic_prop(code: &CodeBlock, ic_index: u8, object: &JsObject) -> Option<JsValue> {
++    if !object.is_ordinary() {
++        return None;
++    }
++    let ic = code.initialized_ic(usize::from(ic_index))?;
++    let borrowed = object.try_borrow().ok()?;
++    let slot = ic.get_slot(borrowed.shape())?;
++    if slot.attributes.intersects(
++        SlotAttributes::GET
++            | SlotAttributes::SET
++            | SlotAttributes::PROTOTYPE
++            | SlotAttributes::NOT_CACHEABLE,
++    ) {
++        return None;
++    }
++    borrowed.properties().storage.get(slot.index as usize).cloned()
++}
++
++#[inline]
++fn read_simple_ic_number(code: &CodeBlock, ic_index: u8, object: &JsObject) -> Option<f64> {
++    if !object.is_ordinary() {
++        return None;
++    }
++    let ic = code.initialized_ic(usize::from(ic_index))?;
++    let borrowed = object.try_borrow().ok()?;
++    let slot = ic.get_slot(borrowed.shape())?;
++    if slot.attributes.intersects(
++        SlotAttributes::GET
++            | SlotAttributes::SET
++            | SlotAttributes::PROTOTYPE
++            | SlotAttributes::NOT_CACHEABLE,
++    ) {
++        return None;
++    }
++    borrowed
++        .properties()
++        .storage
++        .get(slot.index as usize)?
++        .as_number()
++}
++
++#[inline(never)]
++fn run_simple_helper(
++    code: &CodeBlock,
++    helper: SimpleHelper,
++    _this: &JsValue,
++    args: &[JsValue],
++) -> Option<JsValue> {
++    match helper {
++        SimpleHelper::None => None,
++        SimpleHelper::NullPropRead { arg, ic } => {
++            let value = args.get(usize::from(arg))?;
++            if value.is_null() {
++                return Some(JsValue::null());
++            }
++            value
++                .with_object(|object| read_simple_ic_prop(code, ic, object))
++                .flatten()
++        }
++        SimpleHelper::StrengthSelect {
++            ic_a,
++            ic_b,
++            arg_a,
++            arg_b,
++            less,
++        } => {
++            let a = args.get(usize::from(arg_a))?;
++            let b = args.get(usize::from(arg_b))?;
++            let x = a
++                .with_object(|object| read_simple_ic_number(code, ic_a, object))
++                .flatten()?;
++            let y = b
++                .with_object(|object| read_simple_ic_number(code, ic_b, object))
++                .flatten()?;
++            let take_a = if less { x < y } else { x > y };
++            Some(if take_a { a.clone() } else { b.clone() })
++        }
++    }
++}
++
++#[inline(never)]
++fn run_plan_helper(
++    code: &CodeBlock,
++    helper: SimpleHelper,
++    this: &JsValue,
++    args: &[JsValue],
++) -> Option<JsValue> {
++    let value = run_simple_helper(code, helper, this, args)?;
++    #[cfg(test)]
++    TEST_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
++    Some(value)
++}
++
+ #[inline(never)]
+ fn run_plan_on(
+     code: &CodeBlock,
+@@ -1401,7 +1742,9 @@ fn run_plan_on(
+     }?;
+     #[cfg(test)]
+     TEST_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
+-    Some(if plan.returns_bool {
++    Some(if plan.returns_undefined {
++        JsValue::undefined()
++    } else if plan.returns_bool {
+         JsValue::from(result != 0)
+     } else {
+         JsValue::from(result)
+@@ -1433,7 +1776,11 @@ fn execute_simple_prop(
+         let Some(args) = stack.get(fp + 2..) else {
+             return false;
+         };
+-        run_plan_on(code, plan, this, args, &mut [])
++        if plan.helper != SimpleHelper::None {
++            run_plan_helper(code, plan.helper, this, args)
++        } else {
++            run_plan_on(code, plan, this, args, &mut [])
++        }
+     };
+     let Some(value) = value else {
+         return false;
+@@ -1619,7 +1966,11 @@ pub(crate) fn try_call_simple_plan(
+         if entry.plan.uses_math && !math_imul_pristine(context.realm()) {
+             return None;
+         }
+-        let value = run_plan_on(code, &entry.plan, this, args, names_slice)?;
++        let value = if entry.plan.helper != SimpleHelper::None {
++            run_plan_helper(code, entry.plan.helper, this, args)?
++        } else {
++            run_plan_on(code, &entry.plan, this, args, names_slice)?
++        };
+         if entry.plan.name_write_mask != 0 {
+             write_names_env(&entry.plan, &function.environments, &names)?;
+         }
+@@ -1692,7 +2043,7 @@ impl JsObject {
+
+ const MAX_SMALL_PARAMS: usize = 6;
+ const MAX_SMALL_REGISTERS: usize = 16;
+-const MAX_SMALL_OPS: usize = 24;
++const MAX_SMALL_OPS: usize = 48;
+ const MAX_SMALL_STEPS: usize = 48;
+ const MAX_SMALL_CONSTANTS: usize = 16;
+ const MAX_SMALL_NAMES: usize = 4;
+@@ -1742,6 +2093,28 @@ const SOP_JUMP_IF_FALSE: u8 = 33;
+ const SOP_JUMP_IF_TRUE: u8 = 34;
+ const SOP_IMUL: u8 = 35;
+ const SOP_GET_THIS_PROP: u8 = 36;
++const SOP_RETURN: u8 = 37;
++const SOP_JUMP_IF_NOT_LT: u8 = 38;
++const SOP_JUMP_IF_NOT_GT: u8 = 39;
++const SOP_JUMP_IF_NOT_LE: u8 = 40;
++const SOP_JUMP_IF_NOT_GE: u8 = 41;
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum SmallHelper {
++    None,
++    BinaryArgs { op: u8, lhs: u8, rhs: u8 },
++    CompareTri { arg_a: u8, arg_b: u8 },
++    CompareFields {
++        arg_a: u8,
++        arg_b: u8,
++        ic_eq_a: u8,
++        ic_eq_b: u8,
++        ic_less_a: u8,
++        ic_less_b: u8,
++        ic_sub_a: u8,
++        ic_sub_b: u8,
++    },
++}
+
+ struct SmallScalarPlan {
+     steps: [Step; MAX_SMALL_STEPS],
+@@ -1753,7 +2126,7 @@ struct SmallScalarPlan {
+     constant_count: u8,
+     name_count: u8,
+     str_count: u8,
+-    return_reg: u8,
++    helper: SmallHelper,
+     uses_math: bool,
+     mutates_state: bool,
+     name_write_mask: u8,
+@@ -1856,7 +2229,7 @@ fn new_small_plan() -> Box<SmallScalarPlan> {
+         constant_count: 0,
+         name_count: 0,
+         str_count: 0,
+-        return_reg: SMALL_NO_RETURN,
++        helper: SmallHelper::None,
+         uses_math: false,
+         mutates_state: false,
+         name_write_mask: 0,
+@@ -1952,7 +2325,7 @@ fn build_small_scalar_plan(code: &CodeBlock) -> Option<Box<SmallScalarPlan>> {
+     let mut locator_depth = 0usize;
+     let mut uses_locators = false;
+     let mut math_stage = 0u8;
+-    let mut done = false;
++    let mut saw_return = false;
+     let mut pc = 0usize;
+     while pc < bytes.len() {
+         let op_pc = pc as u32;
+@@ -2290,6 +2663,35 @@ fn build_small_scalar_plan(code: &CodeBlock) -> Option<Box<SmallScalarPlan>> {
+                 jumps[jump_count] = (step_index, target);
+                 jump_count += 1;
+             }
++            Opcode::JumpIfNotLessThan
++            | Opcode::JumpIfNotLessThanOrEqual
++            | Opcode::JumpIfNotGreaterThan
++            | Opcode::JumpIfNotGreaterThanOrEqual => {
++                if locator_depth != 0 {
++                    return None;
++                }
++                let (target, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++                let lhs = reg_byte(lhs);
++                let rhs = reg_byte(rhs);
++                if kinds[usize::from(lhs)] != SMALL_KIND_NORMAL
++                    || kinds[usize::from(rhs)] != SMALL_KIND_NORMAL
++                {
++                    return None;
++                }
++                if jump_count >= MAX_SMALL_JUMPS {
++                    return None;
++                }
++                let step_index = plan.step_count;
++                let op = match opcode {
++                    Opcode::JumpIfNotLessThan => SOP_JUMP_IF_NOT_LT,
++                    Opcode::JumpIfNotLessThanOrEqual => SOP_JUMP_IF_NOT_LE,
++                    Opcode::JumpIfNotGreaterThan => SOP_JUMP_IF_NOT_GT,
++                    _ => SOP_JUMP_IF_NOT_GE,
++                };
++                plan.push(op, lhs, rhs, 0)?;
++                jumps[jump_count] = (step_index, target);
++                jump_count += 1;
++            }
+             Opcode::PushFromRegister => {
+                 let src = reg_byte(read_u32(bytes, &mut pc)?);
+                 let kind = kinds[usize::from(src)];
+@@ -2335,39 +2737,27 @@ fn build_small_scalar_plan(code: &CodeBlock) -> Option<Box<SmallScalarPlan>> {
+                 if kinds[usize::from(src)] != SMALL_KIND_NORMAL || math_stage != 0 {
+                     return None;
+                 }
+-                plan.return_reg = src;
+-                while pc < bytes.len() {
+-                    match Opcode::decode(*bytes.get(pc)?) {
+-                        Opcode::CheckReturn => pc += 1,
+-                        Opcode::Return => {
+-                            pc += 1;
+-                        }
+-                        _ => return None,
+-                    }
++                if Opcode::decode(*bytes.get(pc)?) == Opcode::CheckReturn {
++                    pc += 1;
+                 }
+-                done = true;
+-                break;
++                if Opcode::decode(*bytes.get(pc)?) != Opcode::Return {
++                    return None;
++                }
++                pc += 1;
++                plan.push(SOP_RETURN, 0, src, 0)?;
++                saw_return = true;
+             }
+             Opcode::Return => {
+                 if math_stage != 0 {
+                     return None;
+                 }
+-                while pc < bytes.len() {
+-                    match Opcode::decode(*bytes.get(pc)?) {
+-                        Opcode::CheckReturn => pc += 1,
+-                        Opcode::Return => {
+-                            pc += 1;
+-                        }
+-                        _ => return None,
+-                    }
+-                }
+-                done = true;
+-                break;
++                plan.push(SOP_RETURN, 0, SMALL_NO_RETURN, 0)?;
++                saw_return = true;
+             }
+             _ => return None,
+         }
+     }
+-    if !done || pc != bytes.len() || math_stage != 0 || locator_depth != 0 {
++    if !saw_return || pc != bytes.len() || math_stage != 0 || locator_depth != 0 {
+         return None;
+     }
+     if uses_locators && jump_count != 0 {
+@@ -2384,15 +2774,154 @@ fn build_small_scalar_plan(code: &CodeBlock) -> Option<Box<SmallScalarPlan>> {
+         if usize::from(*target_step) <= usize::from(step_index) {
+             return None;
+         }
+-        plan.steps[usize::from(step_index)].a = *target_step;
++        let step = &mut plan.steps[usize::from(step_index)];
++        if matches!(
++            step.op,
++            SOP_JUMP_IF_NOT_LT | SOP_JUMP_IF_NOT_GT | SOP_JUMP_IF_NOT_LE | SOP_JUMP_IF_NOT_GE
++        ) {
++            step.b = *target_step;
++        } else {
++            step.a = *target_step;
++        }
+     }
+     plan.mutates_state = plan.name_write_mask != 0
+         || plan.steps[..usize::from(plan.step_count)]
+             .iter()
+             .any(|step| step.op == SOP_SET_PROP);
++    classify_small_helper(&mut plan);
+     Some(plan)
+ }
+
++fn small_return_tail(steps: &[Step], start: usize) -> bool {
++    steps[start..]
++        .iter()
++        .all(|step| step.op == SOP_RETURN && step.a == SMALL_NO_RETURN)
++}
++
++fn classify_small_helper(plan: &mut SmallScalarPlan) {
++    if plan.uses_math || plan.name_count != 0 || plan.name_write_mask != 0 {
++        return;
++    }
++    let count = usize::from(plan.step_count);
++    let steps = &plan.steps[..count];
++    if count >= 4
++        && steps[0].op == SOP_LOAD_ARG
++        && steps[1].op == SOP_LOAD_ARG
++        && steps[0].dst != steps[1].dst
++        && matches!(steps[2].op, SOP_ADD | SOP_SUB | SOP_MUL)
++        && steps[3].op == SOP_RETURN
++        && steps[3].a == steps[2].dst
++        && small_return_tail(steps, 4)
++    {
++        let pair = if steps[2].a == steps[0].dst && steps[2].b == steps[1].dst {
++            Some((steps[0].a, steps[1].a))
++        } else if steps[2].a == steps[1].dst && steps[2].b == steps[0].dst {
++            Some((steps[1].a, steps[0].a))
++        } else {
++            None
++        };
++        if let Some((lhs, rhs)) = pair {
++            plan.helper = SmallHelper::BinaryArgs {
++                op: steps[2].op,
++                lhs,
++                rhs,
++            };
++            return;
++        }
++    }
++    if count >= 10
++        && steps[0].op == SOP_LOAD_ARG
++        && steps[1].op == SOP_LOAD_ARG
++        && steps[0].dst != steps[1].dst
++        && steps[2].op == SOP_JUMP_IF_NOT_LT
++        && steps[2].dst == steps[0].dst
++        && steps[2].a == steps[1].dst
++        && steps[2].b == 5
++        && steps[3].op == SOP_CONST_INT
++        && steps[3].dst == steps[9].a
++        && plan.constants[usize::from(steps[3].a) & CONST_MASK] == -1
++        && steps[4].op == SOP_JUMP
++        && steps[4].a == 9
++        && steps[5].op == SOP_JUMP_IF_NOT_GT
++        && steps[5].dst == steps[0].dst
++        && steps[5].a == steps[1].dst
++        && steps[5].b == 8
++        && steps[6].op == SOP_CONST_INT
++        && steps[6].dst == steps[3].dst
++        && plan.constants[usize::from(steps[6].a) & CONST_MASK] == 1
++        && steps[7].op == SOP_JUMP
++        && steps[7].a == 9
++        && steps[8].op == SOP_CONST_INT
++        && steps[8].dst == steps[3].dst
++        && plan.constants[usize::from(steps[8].a) & CONST_MASK] == 0
++        && steps[9].op == SOP_RETURN
++        && steps[9].a == steps[3].dst
++        && small_return_tail(steps, 10)
++    {
++        plan.helper = SmallHelper::CompareTri {
++            arg_a: steps[0].a,
++            arg_b: steps[1].a,
++        };
++        return;
++    }
++    if count >= 18
++        && steps[0].op == SOP_LOAD_ARG
++        && steps[1].op == SOP_LOAD_ARG
++        && steps[0].dst != steps[1].dst
++        && steps[2].op == SOP_GET_PROP
++        && steps[2].b == steps[0].dst
++        && steps[3].op == SOP_GET_PROP
++        && steps[3].b == steps[1].dst
++        && steps[4].op == SOP_STRICT_NEQ
++        && steps[4].a == steps[2].dst
++        && steps[4].b == steps[3].dst
++        && steps[5].op == SOP_JUMP_IF_FALSE
++        && steps[5].dst == steps[4].dst
++        && steps[5].a == 14
++        && steps[6].op == SOP_GET_PROP
++        && steps[6].b == steps[0].dst
++        && steps[7].op == SOP_GET_PROP
++        && steps[7].b == steps[1].dst
++        && steps[8].op == SOP_JUMP_IF_NOT_LT
++        && steps[8].dst == steps[6].dst
++        && steps[8].a == steps[7].dst
++        && steps[8].b == 11
++        && steps[9].op == SOP_CONST_INT
++        && steps[9].dst == steps[12].a
++        && plan.constants[usize::from(steps[9].a) & CONST_MASK] == -1
++        && steps[10].op == SOP_JUMP
++        && steps[10].a == 12
++        && steps[11].op == SOP_CONST_INT
++        && steps[11].dst == steps[9].dst
++        && plan.constants[usize::from(steps[11].a) & CONST_MASK] == 1
++        && steps[12].op == SOP_RETURN
++        && steps[12].a == steps[9].dst
++        && steps[13].op == SOP_JUMP
++        && steps[13].a == 14
++        && steps[14].op == SOP_GET_PROP
++        && steps[14].b == steps[0].dst
++        && steps[15].op == SOP_GET_PROP
++        && steps[15].b == steps[1].dst
++        && steps[16].op == SOP_SUB
++        && steps[16].a == steps[14].dst
++        && steps[16].b == steps[15].dst
++        && steps[17].op == SOP_RETURN
++        && steps[17].a == steps[16].dst
++        && small_return_tail(steps, 18)
++    {
++        plan.helper = SmallHelper::CompareFields {
++            arg_a: steps[0].a,
++            arg_b: steps[1].a,
++            ic_eq_a: steps[2].a,
++            ic_eq_b: steps[3].a,
++            ic_less_a: steps[6].a,
++            ic_less_b: steps[7].a,
++            ic_sub_a: steps[14].a,
++            ic_sub_b: steps[15].a,
++        };
++    }
++}
++
+ struct StagedPropWrite {
+     object: JsObject,
+     name: JsString,
+@@ -2600,6 +3129,110 @@ fn small_stage_prop(
+     Some(())
+ }
+
++#[inline]
++fn small_relational(
++    op: u8,
++    lhs: &JsValue,
++    rhs: &JsValue,
++    context: &mut Context,
++) -> Option<bool> {
++    let compared = match op {
++        SOP_LT => lhs.lt_fast(rhs),
++        SOP_GT => lhs.gt_fast(rhs),
++        SOP_LE => lhs.le_fast(rhs),
++        _ => lhs.ge_fast(rhs),
++    };
++    if let Some(value) = compared {
++        return Some(value);
++    }
++    if lhs.is_object() || rhs.is_object() || lhs.is_symbol() || rhs.is_symbol() {
++        return None;
++    }
++    match op {
++        SOP_LT => lhs.lt(rhs, context).ok(),
++        SOP_GT => lhs.gt(rhs, context).ok(),
++        SOP_LE => lhs.le(rhs, context).ok(),
++        _ => lhs.ge(rhs, context).ok(),
++    }
++}
++
++#[inline(never)]
++fn run_small_helper(
++    code: &CodeBlock,
++    plan: &SmallScalarPlan,
++    args: &[JsValue],
++    context: &mut Context,
++) -> Option<JsValue> {
++    match plan.helper {
++        SmallHelper::None => None,
++        SmallHelper::BinaryArgs { op, lhs, rhs } => {
++            let undef = JsValue::undefined();
++            let a = args.get(usize::from(lhs)).unwrap_or(&undef);
++            let b = args.get(usize::from(rhs)).unwrap_or(&undef);
++            match op {
++                SOP_ADD => a.add_fast(b),
++                SOP_SUB => a.sub_fast(b),
++                SOP_MUL => a.mul_fast(b),
++                _ => None,
++            }
++        }
++        SmallHelper::CompareTri { arg_a, arg_b } => {
++            let undef = JsValue::undefined();
++            let a = args.get(usize::from(arg_a)).unwrap_or(&undef);
++            let b = args.get(usize::from(arg_b)).unwrap_or(&undef);
++            let result = if small_relational(SOP_LT, a, b, context)? {
++                -1
++            } else if small_relational(SOP_GT, a, b, context)? {
++                1
++            } else {
++                0
++            };
++            Some(JsValue::from(result))
++        }
++        SmallHelper::CompareFields {
++            arg_a,
++            arg_b,
++            ic_eq_a,
++            ic_eq_b,
++            ic_less_a,
++            ic_less_b,
++            ic_sub_a,
++            ic_sub_b,
++        } => {
++            let a = args.get(usize::from(arg_a))?;
++            let b = args.get(usize::from(arg_b))?;
++            let eq_a = a
++                .with_object(|object| read_simple_ic_prop(code, ic_eq_a, object))
++                .flatten()?;
++            let eq_b = b
++                .with_object(|object| read_simple_ic_prop(code, ic_eq_b, object))
++                .flatten()?;
++            if !eq_a.strict_equals(&eq_b) {
++                let less_a = a
++                    .with_object(|object| read_simple_ic_prop(code, ic_less_a, object))
++                    .flatten()?;
++                let less_b = b
++                    .with_object(|object| read_simple_ic_prop(code, ic_less_b, object))
++                    .flatten()?;
++                let result = if small_relational(SOP_LT, &less_a, &less_b, context)? {
++                    -1
++                } else {
++                    1
++                };
++                Some(JsValue::from(result))
++            } else {
++                let sub_a = a
++                    .with_object(|object| read_simple_ic_prop(code, ic_sub_a, object))
++                    .flatten()?;
++                let sub_b = b
++                    .with_object(|object| read_simple_ic_prop(code, ic_sub_b, object))
++                    .flatten()?;
++                Some(sub_a.sub_fast(&sub_b)?)
++            }
++        }
++    }
++}
++
+ #[inline(never)]
+ fn run_small_scalar_plan(
+     code: &CodeBlock,
+@@ -2608,6 +3241,24 @@ fn run_small_scalar_plan(
+     this: &JsValue,
+     args: &[JsValue],
+     context: &mut Context,
++) -> Option<(JsValue, SmallPlanMutation)> {
++    if plan.helper != SmallHelper::None {
++        let result = run_small_helper(code, plan, args, context)?;
++        #[cfg(test)]
++        SMALL_TEST_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
++        return Some((result, SmallPlanMutation::None));
++    }
++    run_small_scalar_plan_generic(code, plan, envs, this, args, context)
++}
++
++#[inline(never)]
++fn run_small_scalar_plan_generic(
++    code: &CodeBlock,
++    plan: &SmallScalarPlan,
++    envs: &EnvironmentStack,
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
+ ) -> Option<(JsValue, SmallPlanMutation)> {
+     let mut names = [const { JsValue::undefined() }; MAX_SMALL_NAMES];
+     if plan.name_count != 0 {
+@@ -2621,6 +3272,7 @@ fn run_small_scalar_plan(
+     let mut writes: [Option<StagedPropWrite>; MAX_SMALL_WRITES] = [const { None }; MAX_SMALL_WRITES];
+     let mut write_count = 0usize;
+     let steps = &plan.steps[..usize::from(plan.step_count)];
++    let mut result = JsValue::undefined();
+     let mut pc = 0usize;
+     while pc < steps.len() {
+         let step = steps[pc];
+@@ -2798,35 +3450,8 @@ fn run_small_scalar_plan(
+                 regs[dst] = result;
+             }
+             SOP_LT | SOP_GT | SOP_LE | SOP_GE => {
+-                let result = {
+-                    let lhs = &regs[a];
+-                    let rhs = &regs[b];
+-                    let compared = match step.op {
+-                        SOP_LT => lhs.lt_fast(rhs),
+-                        SOP_GT => lhs.gt_fast(rhs),
+-                        SOP_LE => lhs.le_fast(rhs),
+-                        _ => lhs.ge_fast(rhs),
+-                    };
+-                    let value = if let Some(value) = compared {
+-                        value
+-                    } else {
+-                        if lhs.is_object()
+-                            || rhs.is_object()
+-                            || lhs.is_symbol()
+-                            || rhs.is_symbol()
+-                        {
+-                            return None;
+-                        }
+-                        match step.op {
+-                            SOP_LT => lhs.lt(rhs, context).ok()?,
+-                            SOP_GT => lhs.gt(rhs, context).ok()?,
+-                            SOP_LE => lhs.le(rhs, context).ok()?,
+-                            _ => lhs.ge(rhs, context).ok()?,
+-                        }
+-                    };
+-                    JsValue::from(value)
+-                };
+-                regs[dst] = result;
++                let value = small_relational(step.op, &regs[a], &regs[b], context)?;
++                regs[dst] = JsValue::from(value);
+             }
+             SOP_JUMP => {
+                 pc = a;
+@@ -2841,6 +3466,25 @@ fn run_small_scalar_plan(
+                     pc = a;
+                 }
+             }
++            SOP_JUMP_IF_NOT_LT | SOP_JUMP_IF_NOT_GT | SOP_JUMP_IF_NOT_LE | SOP_JUMP_IF_NOT_GE => {
++                let cmp_op = match step.op {
++                    SOP_JUMP_IF_NOT_LT => SOP_LT,
++                    SOP_JUMP_IF_NOT_GT => SOP_GT,
++                    SOP_JUMP_IF_NOT_LE => SOP_LE,
++                    _ => SOP_GE,
++                };
++                if !small_relational(cmp_op, &regs[dst], &regs[a], context)? {
++                    pc = b;
++                }
++            }
++            SOP_RETURN => {
++                result = if step.a == SMALL_NO_RETURN {
++                    JsValue::undefined()
++                } else {
++                    regs[usize::from(step.a)].clone()
++                };
++                break;
++            }
+             SOP_IMUL => {
+                 let x = small_value_to_uint32(&regs[a])?;
+                 let y = small_value_to_uint32(&regs[b])?;
+@@ -2849,11 +3493,6 @@ fn run_small_scalar_plan(
+             _ => return None,
+         }
+     }
+-    let result = if plan.return_reg == SMALL_NO_RETURN {
+-        JsValue::undefined()
+-    } else {
+-        regs[usize::from(plan.return_reg)].clone()
+-    };
+     if plan.name_write_mask != 0 {
+         let global = context.realm().environment();
+         check_small_name_writes(plan, envs, global)?;
+@@ -4500,4 +5139,155 @@ mod tests {
+                 .to_boolean()
+         );
+     }
++
++    #[test]
++    fn simple_prop_helpers_cover_car_cdr_strength_and_mix() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              class Cons { constructor(h, t) { this.head = h; this.tail = t; } }
++              function car(x) { return x === null ? null : x.head; }
++              function cdr(x) { return x === null ? null : x.tail; }
++              class Strength {
++                constructor(strength) { this.strength = strength; }
++                static stronger(a, b) { return a.strength < b.strength ? a : b; }
++                static weaker(a, b) { return a.strength > b.strength ? a : b; }
++              }
++              let checksum = 0;
++              function mix(x) { checksum = (Math.imul(checksum, 31) + (x | 0)) | 0; }
++              const c = new Cons(1, new Cons(2, null));
++              const s0 = new Strength(0), s1 = new Strength(1), s2 = new Strength(2);
++              let ok = true;
++              for (let i = 0; i < 40; i++) {
++                ok = ok && car(c) === 1 && cdr(c).head === 2 && car(cdr(c)) === 2;
++                ok = ok && car(null) === null && cdr(null) === null;
++                ok = ok && Strength.stronger(s1, s0) === s0;
++                ok = ok && Strength.weaker(s1, s2) === s2;
++                mix(i);
++              }
++              const proto = { head: 7 };
++              ok = ok && car(Object.create(proto)) === 7;
++              let gets = 0;
++              const acc = { get head() { gets++; return 9; } };
++              ok = ok && car(acc) === 9 && gets === 1;
++              const arr = [1, 2];
++              arr.head = 4;
++              ok = ok && car(arr) === 4;
++              let threw = false;
++              try { car(undefined); } catch (e) { threw = e instanceof TypeError; }
++              ok = ok && threw;
++              const str = new Strength("3");
++              ok = ok && Strength.stronger(str, s1) === s1;
++              const accS = { get strength() { return 0; } };
++              ok = ok && Strength.stronger(accS, s1) === accS;
++              const saved = Math.imul;
++              Math.imul = function () { return 5; };
++              mix(3);
++              const mutated = checksum;
++              Math.imul = saved;
++              mix(2);
++              ok = ok && mutated === 8 && checksum === 250;
++              return ok;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++
++    #[test]
++    fn small_scalar_plan_captures_pure_helper_shapes() {
++        small_test_reset();
++        let context = &mut Context::default();
++        let root = context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict"; (() => {
++                  const subAB = (a, b) => a - b;
++                  const subBA = (a, b) => b - a;
++                  const tri = (a, b) => a < b ? -1 : a > b ? 1 : 0;
++                  const fields = (a, b) => {
++                    if (a.k !== b.k) return a.k < b.k ? -1 : 1;
++                    return a.id - b.id;
++                  };
++                  return { subAB, subBA, tri, fields };
++                })()
++                "#,
++            ))
++            .unwrap()
++            .as_object()
++            .unwrap()
++            .clone();
++        let get = |context: &mut Context, name: &str| {
++            root.get(js_string!(name), context)
++                .unwrap()
++                .as_object()
++                .unwrap()
++                .clone()
++        };
++        let sub_ab = get(context, "subAB");
++        let sub_ba = get(context, "subBA");
++        let tri = get(context, "tri");
++        let fields = get(context, "fields");
++        let undef = JsValue::undefined();
++
++        for _ in 0..2 {
++            let r = sub_ab
++                .call_fast(&undef, &[JsValue::from(7), JsValue::from(2)], context)
++                .unwrap();
++            assert_eq!(r.as_number(), Some(5.0));
++            let r = sub_ab
++                .call_fast(&undef, &[JsValue::from(2), JsValue::from(7)], context)
++                .unwrap();
++            assert_eq!(r.as_number(), Some(-5.0));
++            let r = sub_ba
++                .call_fast(&undef, &[JsValue::from(7), JsValue::from(2)], context)
++                .unwrap();
++            assert_eq!(r.as_number(), Some(-5.0));
++            let r = sub_ba
++                .call_fast(&undef, &[JsValue::from(2), JsValue::from(7)], context)
++                .unwrap();
++            assert_eq!(r.as_number(), Some(5.0));
++        }
++        let string_cases = [("a", "b", -1), ("b", "a", 1), ("a", "a", 0), ("", "a", -1)];
++        for (a, b, want) in string_cases {
++            for _ in 0..2 {
++                let r = tri
++                    .call_fast(
++                        &undef,
++                        &[
++                            JsValue::from(js_string!(a)),
++                            JsValue::from(js_string!(b)),
++                        ],
++                        context,
++                    )
++                    .unwrap();
++                assert_eq!(r.as_number(), Some(f64::from(want)));
++            }
++        }
++        let first = context
++            .eval(Source::from_bytes("({ k: 1, id: 9 })"))
++            .unwrap();
++        let second = context
++            .eval(Source::from_bytes("({ k: 2, id: 1 })"))
++            .unwrap();
++        let third = context
++            .eval(Source::from_bytes("({ k: 2, id: 4 })"))
++            .unwrap();
++        for _ in 0..2 {
++            let r = fields
++                .call_fast(&undef, &[first.clone(), second.clone()], context)
++                .unwrap();
++            assert_eq!(r.as_number(), Some(-1.0));
++            let r = fields
++                .call_fast(&undef, &[second.clone(), first.clone()], context)
++                .unwrap();
++            assert_eq!(r.as_number(), Some(1.0));
++            let r = fields
++                .call_fast(&undef, &[third.clone(), second.clone()], context)
++                .unwrap();
++            assert_eq!(r.as_number(), Some(3.0));
++        }
++        assert!(small_test_hits() > 0);
++    }
+ }
