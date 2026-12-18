@@ -262,6 +262,7 @@ const V8_LEASE_ABSENT: u32 = 64;
 const V8_LEASE_PROTO: u32 = 128;
 const V8_LEASE_DIRTY: u32 = 1;
 const V8_LEASE_LIVE: u32 = 2;
+const V8_LEASE_NEWVALS: u32 = 4;
 const V8_LEASE_STRING_MAX: usize = 512;
 
 #[inline]
@@ -10406,7 +10407,44 @@ fn has_instance_call_cannot_mutate(this: &BoaValue, args: &[BoaValue]) -> bool {
     !boa_chain_has_proxy(&obj)
 }
 
-// Pure small-plan calls keep V8->Boa leases alive; any mutation or VM call bumps the epoch.
+#[inline]
+fn invalidate_v8_lease_key_chaperoned(ctx: &mut Context, key: &JsString) {
+    let _g = set_context_ptr(ctx as *mut Context);
+    let js_key = boa_str_to_v8(key);
+    __ks_boa_lease_invalidate_key(&js_key);
+}
+
+#[inline]
+fn apply_small_plan_mutation(
+    mutated: bool,
+    scoped: bool,
+    keys: &[Option<JsString>; 2],
+    ctx: &mut Context,
+) {
+    if !mutated {
+        return;
+    }
+    if !scoped {
+        flush_pending_and_bump_epoch_chaperoned(ctx);
+        return;
+    }
+    let state = lease_state();
+    if state == 0 {
+        return;
+    }
+    if state & V8_LEASE_DIRTY != 0 {
+        flush_pending_and_bump_epoch_chaperoned(ctx);
+        return;
+    }
+    debug_assert!(state & V8_LEASE_LIVE != 0);
+    for key in keys.iter().flatten() {
+        if v8_lease_key_maybe_live(state, key) {
+            invalidate_v8_lease_key_chaperoned(ctx, key);
+        }
+    }
+}
+
+// Pure small-plan calls keep V8->Boa leases alive; scoped writes drop only the touched keys.
 #[inline(never)]
 fn finish_scalar_boa_call(
     jsfn: &JsObject,
@@ -10414,10 +10452,11 @@ fn finish_scalar_boa_call(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> f64 {
-    if let Some((value, mutated)) = jsfn.ks_try_call_small_scalar_plan_purity(this, args, ctx) {
-        if mutated {
-            flush_pending_and_bump_epoch_chaperoned(ctx);
-        }
+    let mut mutation_keys: [Option<JsString>; 2] = [None, None];
+    if let Some((value, mutated, scoped)) =
+        jsfn.ks_try_call_small_scalar_plan_purity(this, args, ctx, &mut mutation_keys)
+    {
+        apply_small_plan_mutation(mutated, scoped, &mutation_keys, ctx);
         return finish_scalar_call(Ok(value), ctx);
     }
     if is_boa_intrinsic_has_instance(jsfn, ctx) && has_instance_call_cannot_mutate(this, args) {
@@ -11137,6 +11176,7 @@ extern "C" {
     fn __ks_boa_lease_flush();
     fn __ks_boa_lease_flush_dirty();
     fn __ks_boa_lease_delete_key(handle: f64, key: &JsValue) -> bool;
+    fn __ks_boa_lease_invalidate_key(key: &JsValue);
     fn __ks_v8_hint_reset();
     fn __ks_v8_mirror_set(slot: u32, v: &JsValue) -> bool;
     fn __ks_bridge_set_intrinsic_protos(protos: &WeakMap);
@@ -11659,6 +11699,13 @@ const BRIDGE_KEY_MAX: u32 = 2048;
 
 thread_local! {
     static BRIDGE_KEY_TABLE: RefCell<Vec<Option<PropertyKey>>> = const { RefCell::new(Vec::new()) };
+    static BRIDGE_KEY_NAMES: RefCell<rustc_hash::FxHashMap<JsString, u32>> =
+        const { RefCell::new(std::collections::HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
+}
+
+fn v8_lease_key_maybe_live(state: u32, key: &JsString) -> bool {
+    state & V8_LEASE_NEWVALS != 0
+        || BRIDGE_KEY_NAMES.with(|m| m.borrow().contains_key(key))
 }
 
 #[cold]
@@ -11675,6 +11722,11 @@ fn store_bridge_key(key_id: u32, key: &JsValue) -> PropertyKey {
             }
             t[idx] = Some(pk.clone());
         });
+        if let PropertyKey::String(name) = &pk {
+            BRIDGE_KEY_NAMES.with(|m| {
+                m.borrow_mut().insert(name.clone(), key_id);
+            });
+        }
     }
     pk
 }

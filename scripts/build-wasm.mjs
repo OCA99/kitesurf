@@ -1260,7 +1260,7 @@ function __ksQueueDirtyLease(lease) {
   __ksDirtyLeaseCount += 1;
   const meta = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
   const mem = getUint32ArrayMemory0();
-  mem[meta + 5] = 3;
+  mem[meta + 5] |= 3;
 }
 let __ksShimIdxBufCache = -1;
 function __ksShimIdxBufIdx() {
@@ -1839,6 +1839,26 @@ function __ks_boa_lease_delete_key(handle, key) {
   }
   return true;
 }
+function __ks_boa_lease_invalidate_key(key) {
+  if (__ksMapSizeFn(__ksBoaLease) === 0) return;
+  const isStr = typeof key === "string";
+  const keyId = isStr ? __ksKeyIdObj[key] : undefined;
+  __ksMapForEachFn(__ksBoaLease, function (lease) {
+    if (isStr && lease.newVals !== null && __ksHasOwnFn(lease.newVals, key)) {
+      __ksReflectDelete(lease.newVals, key);
+    }
+    if (keyId !== undefined && lease.flags !== null && lease.flags[keyId] !== undefined) {
+      __ksReflectDelete(lease.flags, keyId);
+      if (lease.vals !== null && lease.vals[keyId] !== undefined) {
+        __ksReflectDelete(lease.vals, keyId);
+      }
+      if (lease.descs !== undefined && lease.descs[keyId] !== undefined) {
+        __ksReflectDelete(lease.descs, keyId);
+      }
+      if (lease.count > 0) lease.count -= 1;
+    }
+  });
+}
 let __ksConstructPackIdxCache = -1;
 function __ksConstructPackIdx() {
   let idx = __ksConstructPackIdxCache;
@@ -1991,6 +2011,8 @@ function __ksHydrateNewObject(handle, idx, count) {
   // Fresh names have no Rust-side V8 key id yet; writes use the normal registration path.
   lease.newVals = values;
   __ksMarkLeaseLive();
+  const meta = __ksMetaIdx();
+  getUint32ArrayMemory0()[meta + 5] |= 4;
 }
 function __ksV8Ret(r) {
   if (r === r) return r;
@@ -4708,6 +4730,20 @@ function __ks_bridge_tramp_shims() {
     return ks_bridge_method_var(fh, rh, a, t === __ksBridgeGlobal ? undefined : t);
   }
   methodDispatch.m0 = function (fh, rh, t) {
+    if (__ksDirtyLeaseCount === 0) {
+      if (t === undefined || t === __ksBridgeGlobal) {
+        const r = __ksMethodS0(fh, rh, 0, 0);
+        if (r === r) return r;
+        if (!isScalarMiss(r)) return __ksV8Ret(r);
+      } else if (t !== null && typeof t === "object") {
+        const th = __ksWmGetFn(__ksOurV8, t);
+        if (th !== undefined) {
+          const r = __ksMethodS0(fh, rh, 10, th);
+          if (r === r) return r;
+          if (!isScalarMiss(r)) return __ksV8Ret(r);
+        }
+      }
+    }
     flushDispatchLeases();
     const s = t === __ksBridgeGlobal ? undefined : t;
     const tt = s === undefined ? 0 : __ksValTag(s);
@@ -4724,6 +4760,29 @@ function __ks_bridge_tramp_shims() {
     return __ksV8Ret(r);
   };
   methodDispatch.m1 = function (fh, rh, t, a0) {
+    if (__ksDirtyLeaseCount === 0) {
+      if (typeof a0 === "number") {
+        if (t === undefined || t === __ksBridgeGlobal) {
+          const r = __ksMethodS1(fh, rh, 64, 0, a0);
+          if (r === r) return r;
+          if (!isScalarMiss(r)) return __ksV8Ret(r);
+        } else if (t !== null && typeof t === "object") {
+          const th = __ksWmGetFn(__ksOurV8, t);
+          if (th !== undefined) {
+            const r = __ksMethodS1(fh, rh, 74, th, a0);
+            if (r === r) return r;
+            if (!isScalarMiss(r)) return __ksV8Ret(r);
+          }
+        }
+      } else if (typeof a0 === "string" && (t === undefined || t === __ksBridgeGlobal)) {
+        const id = __ksMapGetFn(__ksStrToId, a0);
+        if (id !== undefined) {
+          const r = __ksMethodS1(fh, rh, 208, 0, id);
+          if (r === r) return r;
+          if (!isScalarMiss(r)) return __ksV8Ret(r);
+        }
+      }
+    }
     flushDispatchLeases();
     const s = t === __ksBridgeGlobal ? undefined : t;
     const tt = s === undefined ? 0 : __ksValTag(s);
@@ -4759,6 +4818,20 @@ function __ks_bridge_tramp_shims() {
     return __ksV8Ret(r);
   };
   methodDispatch.m2 = function (fh, rh, t, a0, a1) {
+    if (__ksDirtyLeaseCount === 0 && typeof a0 === "number" && typeof a1 === "number") {
+      if (t === undefined || t === __ksBridgeGlobal) {
+        const r = __ksMethodS2(fh, rh, 1088, 0, a0, a1);
+        if (r === r) return r;
+        if (!isScalarMiss(r)) return __ksV8Ret(r);
+      } else if (t !== null && typeof t === "object") {
+        const th = __ksWmGetFn(__ksOurV8, t);
+        if (th !== undefined) {
+          const r = __ksMethodS2(fh, rh, 1098, th, a0, a1);
+          if (r === r) return r;
+          if (!isScalarMiss(r)) return __ksV8Ret(r);
+        }
+      }
+    }
     flushDispatchLeases();
     const s = t === __ksBridgeGlobal ? undefined : t;
     const tt = s === undefined ? 0 : __ksValTag(s);
@@ -4800,6 +4873,37 @@ function __ks_bridge_tramp_shims() {
     return __ksV8Ret(r);
   };
   methodDispatch.m3 = function (fh, rh, t, a0, a1, a2) {
+    if (__ksDirtyLeaseCount === 0 && typeof a0 === "number" && typeof a1 === "number") {
+      let tag2 = -1;
+      let val2 = 0;
+      if (typeof a2 === "number") {
+        tag2 = 4;
+        val2 = a2;
+      } else if (a2 === undefined) {
+        tag2 = 0;
+      } else if (typeof a2 === "string") {
+        const id = __ksMapGetFn(__ksStrToId, a2);
+        if (id !== undefined) {
+          tag2 = 13;
+          val2 = id;
+        }
+      }
+      if (tag2 >= 0) {
+        const inner = (4 << 4) | (4 << 8) | (tag2 << 12);
+        if (t === undefined || t === __ksBridgeGlobal) {
+          const r = __ksMethodS3(fh, rh, inner, 0, a0, a1, val2);
+          if (r === r) return r;
+          if (!isScalarMiss(r)) return __ksV8Ret(r);
+        } else if (t !== null && typeof t === "object") {
+          const th = __ksWmGetFn(__ksOurV8, t);
+          if (th !== undefined) {
+            const r = __ksMethodS3(fh, rh, 10 | inner, th, a0, a1, val2);
+            if (r === r) return r;
+            if (!isScalarMiss(r)) return __ksV8Ret(r);
+          }
+        }
+      }
+    }
     flushDispatchLeases();
     const s = t === __ksBridgeGlobal ? undefined : t;
     const tt = s === undefined ? 0 : __ksValTag(s);
