@@ -1,0 +1,1365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 04:26:02 +0000
+Subject: [PATCH] builtins(proxy,reflect,map): add Proxy trap cache and
+ Map/Reflect fast paths
+
+---
+ src/builtins/map/ordered_map.rs |  72 ++--
+ src/builtins/proxy/mod.rs       | 623 ++++++++++++++++++++++++++++----
+ src/builtins/reflect/mod.rs     | 287 +++++++++++----
+ 3 files changed, 823 insertions(+), 159 deletions(-)
+
+diff --git a/src/builtins/map/ordered_map.rs b/src/builtins/map/ordered_map.rs
+index bd42ffd..d548548 100644
+--- a/src/builtins/map/ordered_map.rs
++++ b/src/builtins/map/ordered_map.rs
+@@ -28,13 +28,29 @@ pub(crate) enum MapKey {
+ fn hash_string<H: Hasher>(string: &JsString, state: &mut H) {
+     match string.variant() {
+         JsStrVariant::Latin1(bytes) => {
+-            if bytes.len() <= 3 {
+-                let mut word = u64::from(bytes.len() as u8) << 48;
+-                for (index, &byte) in bytes.iter().enumerate() {
+-                    word |= u64::from(byte) << (16 * index as u32);
++            match bytes {
++                [] => {
++                    state.write_u64(0);
++                    return;
+                 }
+-                state.write_u64(word);
+-                return;
++                [a] => {
++                    state.write_u64((1u64 << 48) | u64::from(*a));
++                    return;
++                }
++                [a, b] => {
++                    state.write_u64((2u64 << 48) | u64::from(*a) | (u64::from(*b) << 16));
++                    return;
++                }
++                [a, b, c] => {
++                    state.write_u64(
++                        (3u64 << 48)
++                            | u64::from(*a)
++                            | (u64::from(*b) << 16)
++                            | (u64::from(*c) << 32),
++                    );
++                    return;
++                }
++                _ => {}
+             }
+             state.write_usize(bytes.len());
+             let (chunks, remainder) = bytes.as_chunks::<4>();
+@@ -54,13 +70,29 @@ fn hash_string<H: Hasher>(string: &JsString, state: &mut H) {
+             }
+         }
+         JsStrVariant::Utf16(units) => {
+-            if units.len() <= 3 {
+-                let mut word = u64::from(units.len() as u8) << 48;
+-                for (index, &unit) in units.iter().enumerate() {
+-                    word |= u64::from(unit) << (16 * index as u32);
++            match units {
++                [] => {
++                    state.write_u64(0);
++                    return;
+                 }
+-                state.write_u64(word);
+-                return;
++                [a] => {
++                    state.write_u64((1u64 << 48) | u64::from(*a));
++                    return;
++                }
++                [a, b] => {
++                    state.write_u64((2u64 << 48) | u64::from(*a) | (u64::from(*b) << 16));
++                    return;
++                }
++                [a, b, c] => {
++                    state.write_u64(
++                        (3u64 << 48)
++                            | u64::from(*a)
++                            | (u64::from(*b) << 16)
++                            | (u64::from(*c) << 32),
++                    );
++                    return;
++                }
++                _ => {}
+             }
+             state.write_usize(units.len());
+             let (chunks, remainder) = units.as_chunks::<4>();
+@@ -127,17 +159,11 @@ fn same_value_zero(a: &JsValue, b: &JsValue) -> bool {
+             .as_number()
+             .is_some_and(|y| x == y || (x.is_nan() && y.is_nan()));
+     }
+-    if a.is_string() {
+-        return a
+-            .with_string(|x| b.with_string(|y| x == y))
+-            .flatten()
+-            == Some(true);
++    if let Some(result) = a.with_string(|x| b.with_string(|y| x == y)) {
++        return result == Some(true);
+     }
+-    if a.is_object() {
+-        return a
+-            .with_object(|x| b.with_object(|y| JsObject::equals(x, y)))
+-            .flatten()
+-            == Some(true);
++    if let Some(result) = a.with_object(|x| b.with_object(|y| JsObject::equals(x, y))) {
++        return result == Some(true);
+     }
+     same_value_zero_rest(a, b)
+ }
+@@ -194,7 +220,7 @@ impl Hash for MapKeyRef<'_> {
+ }
+
+ impl Equivalent<MapKey> for MapKeyRef<'_> {
+-    #[inline]
++    #[inline(always)]
+     fn equivalent(&self, key: &MapKey) -> bool {
+         match key {
+             MapKey::Key(v) => same_value_zero(v, self.0),
+diff --git a/src/builtins/proxy/mod.rs b/src/builtins/proxy/mod.rs
+index 20228fd..73d2e37 100644
+--- a/src/builtins/proxy/mod.rs
++++ b/src/builtins/proxy/mod.rs
+@@ -28,7 +28,10 @@ use crate::{
+             ORDINARY_INTERNAL_METHODS, dense_length, has_ordinary_get_own_property,
+             is_compatible_property_descriptor, writable_own_length,
+         },
+-        shape::{Shape, slot::SlotAttributes},
++        shape::{
++            Shape,
++            slot::{Slot, SlotAttributes},
++        },
+     },
+     property::{PropertyDescriptor, PropertyKey},
+     realm::Realm,
+@@ -37,6 +40,7 @@ use crate::{
+ };
+ use boa_gc::{Finalize, GcRefCell, Trace, empty_trace};
+ use rustc_hash::FxHashSet;
++use std::cell::Cell;
+ use std::fmt;
+ use std::ptr;
+
+@@ -83,6 +87,33 @@ enum OrdinaryTargetOwnProperty {
+     Exotic,
+ }
+
++/// Looks up a property key, scanning small shared shapes inline for string keys.
++#[inline]
++fn lookup_shape_property(shape: &Shape, key: &PropertyKey) -> Option<Slot> {
++    if let Some(shared) = shape.as_shared() {
++        let count = shared.property_count() as usize;
++        if count == 0 {
++            return None;
++        }
++        if count <= 8 {
++            let PropertyKey::String(query) = key else {
++                return shape.lookup(key);
++            };
++            let table = shared.property_table().inner().borrow();
++            let limit = count.min(table.keys.len());
++            for (candidate, slot) in &table.keys[..limit] {
++                if let PropertyKey::String(candidate_string) = candidate
++                    && candidate_string == query
++                {
++                    return Some(*slot);
++                }
++            }
++            return None;
++        }
++    }
++    shape.lookup(key)
++}
++
+ /// Classifies `target.[[GetOwnProperty]](key)` when `target` has the ordinary method.
+ ///
+ /// `ORDINARY_INTERNAL_METHODS` is a `const`, copied into each use site and into the proxy's own
+@@ -143,7 +174,7 @@ fn ordinary_target_own_property(
+             },
+         };
+     }
+-    match properties.shape.lookup(key) {
++    match lookup_shape_property(&properties.shape, key) {
+         None => OrdinaryTargetOwnProperty::Missing,
+         Some(slot) if slot.attributes.contains(SlotAttributes::CONFIGURABLE) => {
+             OrdinaryTargetOwnProperty::Configurable
+@@ -170,11 +201,123 @@ fn target_is_extensible_ordinary(target: &JsObject) -> Option<bool> {
+     Some(target.borrow().extensible())
+ }
+
++/// Hottest JS traps, indexed for the per-proxy handler slot cache.
++#[derive(Clone, Copy)]
++#[repr(u8)]
++enum TrapKind {
++    Get = 0,
++    Set,
++    Has,
++    DeleteProperty,
++    Apply,
++    Construct,
++    GetOwnPropertyDescriptor,
++    DefineProperty,
++    OwnKeys,
++}
++
++const TRAP_KIND_COUNT: usize = 9;
++const TRAP_SLOT_UNKNOWN: u16 = u16::MAX;
++const TRAP_SLOT_SLOW: u16 = u16::MAX - 1;
++const TRAP_SLOT_ABSENT: u16 = u16::MAX - 2;
++const TRAP_SLOT_MAX: u16 = u16::MAX - 3;
++const MAX_TRAP_PROTO_HOPS: usize = 2;
++const NO_PROTO_CHAIN: u8 = u8::MAX;
++
++impl TrapKind {
++    #[inline]
++    fn index(self) -> usize {
++        self as usize
++    }
++
++    #[inline]
++    fn key(self) -> PropertyKey {
++        match self {
++            Self::Get => TRAP_GET,
++            Self::Set => TRAP_SET,
++            Self::Has => TRAP_HAS,
++            Self::DeleteProperty => TRAP_DELETE_PROPERTY,
++            Self::Apply => TRAP_APPLY,
++            Self::Construct => TRAP_CONSTRUCT,
++            Self::GetOwnPropertyDescriptor => TRAP_GET_OWN_PROPERTY_DESCRIPTOR,
++            Self::DefineProperty => TRAP_DEFINE_PROPERTY,
++            Self::OwnKeys => TRAP_OWN_KEYS,
++        }
++    }
++}
++
++/// Handler trap slots guarded by the handler's shape address, version and GC epoch.
++#[derive(Clone, Debug, Trace, Finalize)]
++struct ProxyTrapCache {
++    epoch: Cell<u32>,
++    shape_addr: Cell<usize>,
++    shape_version: Cell<u32>,
++    proto_len: Cell<u8>,
++    proto_addrs: [Cell<usize>; MAX_TRAP_PROTO_HOPS],
++    proto_versions: [Cell<u32>; MAX_TRAP_PROTO_HOPS],
++    slots: [Cell<u16>; TRAP_KIND_COUNT],
++}
++
++impl Default for ProxyTrapCache {
++    fn default() -> Self {
++        Self {
++            epoch: Cell::new(0),
++            shape_addr: Cell::new(0),
++            shape_version: Cell::new(0),
++            proto_len: Cell::new(NO_PROTO_CHAIN),
++            proto_addrs: [const { Cell::new(0) }; MAX_TRAP_PROTO_HOPS],
++            proto_versions: [const { Cell::new(0) }; MAX_TRAP_PROTO_HOPS],
++            slots: [const { Cell::new(TRAP_SLOT_UNKNOWN) }; TRAP_KIND_COUNT],
++        }
++    }
++}
++
++impl ProxyTrapCache {
++    #[inline]
++    fn matches(&self, epoch: u32, shape_addr: usize, shape_version: u32) -> bool {
++        self.epoch.get() == epoch
++            && self.shape_addr.get() == shape_addr
++            && self.shape_version.get() == shape_version
++    }
++
++    #[inline]
++    fn entry(&self, kind: TrapKind) -> u16 {
++        self.slots[kind.index()].get()
++    }
++
++    #[inline]
++    fn set_entry(&self, kind: TrapKind, entry: u16) {
++        self.slots[kind.index()].set(entry);
++    }
++
++    #[inline(never)]
++    fn arm(&self, epoch: u32, shape_addr: usize, shape_version: u32) {
++        for slot in &self.slots {
++            slot.set(TRAP_SLOT_UNKNOWN);
++        }
++        self.proto_len.set(NO_PROTO_CHAIN);
++        self.epoch.set(epoch);
++        self.shape_addr.set(shape_addr);
++        self.shape_version.set(shape_version);
++    }
++
++    #[inline(never)]
++    fn invalidate_absent(&self) {
++        for slot in &self.slots {
++            if slot.get() == TRAP_SLOT_ABSENT {
++                slot.set(TRAP_SLOT_UNKNOWN);
++            }
++        }
++        self.proto_len.set(NO_PROTO_CHAIN);
++    }
++}
++
+ /// Javascript `Proxy` object.
+ #[derive(Debug, Clone, Trace, Finalize)]
+ pub struct Proxy {
+     // (target, handler)
+     data: Option<(JsObject, JsObject)>,
++    trap_cache: ProxyTrapCache,
+ }
+
+ impl JsData for Proxy {
+@@ -271,6 +414,7 @@ impl Proxy {
+     pub(crate) fn new(target: JsObject, handler: JsObject) -> Self {
+         Self {
+             data: Some((target, handler)),
++            trap_cache: ProxyTrapCache::default(),
+         }
+     }
+
+@@ -545,29 +689,31 @@ fn trap_not_callable_error() -> JsError {
+         .into()
+ }
+
+-/// Whether `object`'s ordinary prototype chain has no own property `key`.
+-/// Returns `false` for exotic objects, deep chains and any matching own key.
+-#[inline(never)]
+-fn ordinary_prototype_chain_misses(object: &JsObject, key: &PropertyKey, depth: usize) -> bool {
+-    if depth >= DESCRIPTOR_PROTOTYPE_LIMIT {
+-        return false;
+-    }
++/// Whether `object` exposes the ordinary get, own-descriptor and prototype methods.
++#[inline]
++fn has_ordinary_property_chain_methods(object: &JsObject) -> bool {
+     let methods = object.vtable();
+-    if !ptr::fn_addr_eq(methods.__get__, ORDINARY_INTERNAL_METHODS.__get__)
+-        || !ptr::fn_addr_eq(
++    ptr::fn_addr_eq(methods.__get__, ORDINARY_INTERNAL_METHODS.__get__)
++        && ptr::fn_addr_eq(
+             methods.__get_own_property__,
+             ORDINARY_INTERNAL_METHODS.__get_own_property__,
+         )
+-        || !ptr::fn_addr_eq(
++        && ptr::fn_addr_eq(
+             methods.__get_prototype_of__,
+             ORDINARY_INTERNAL_METHODS.__get_prototype_of__,
+         )
+-    {
++}
++
++/// Whether `object`'s ordinary prototype chain has no own property `key`.
++/// Returns `false` for exotic objects, deep chains and any matching own key.
++#[inline(never)]
++fn ordinary_prototype_chain_misses(object: &JsObject, key: &PropertyKey, depth: usize) -> bool {
++    if depth >= DESCRIPTOR_PROTOTYPE_LIMIT || !has_ordinary_property_chain_methods(object) {
+         return false;
+     }
+     let borrowed = object.borrow();
+     let properties = borrowed.properties();
+-    if properties.shape.lookup(key).is_some() {
++    if lookup_shape_property(&properties.shape, key).is_some() {
+         return false;
+     }
+     properties.shape.with_prototype(|prototype| match prototype {
+@@ -594,7 +740,7 @@ fn proxy_trap_method_fast(handler: &JsObject, key: &PropertyKey) -> TrapLookup {
+     {
+         let borrowed = handler.borrow();
+         let properties = borrowed.properties();
+-        if let Some(slot) = properties.shape.lookup(key) {
++        if let Some(slot) = lookup_shape_property(&properties.shape, key) {
+             if slot.attributes.is_accessor_descriptor() {
+                 return TrapLookup::Slow;
+             }
+@@ -633,11 +779,190 @@ fn proxy_trap_method(
+     }
+ }
+
++/// Classifies a trap property value without cloning non-object values.
++#[inline]
++fn classify_trap_value(value: &JsValue) -> TrapLookup {
++    if value.is_undefined() || value.is_null() {
++        return TrapLookup::Absent;
++    }
++    value
++        .with_object(|object| {
++            if object.is_callable() {
++                TrapLookup::Found(object.clone())
++            } else {
++                TrapLookup::NotCallable
++            }
++        })
++        .unwrap_or(TrapLookup::NotCallable)
++}
++
++/// Reads a cached own data trap slot, reclassifying its current value.
++#[inline(never)]
++fn read_cached_trap_slot(handler: &JsObject, slot: u16) -> TrapLookup {
++    let borrowed = handler.borrow();
++    let properties = borrowed.properties();
++    let Some(value) = properties.storage.get(slot as usize) else {
++        return TrapLookup::Slow;
++    };
++    classify_trap_value(value)
++}
++
++/// Whether the handler's current prototype shapes match the recorded chain.
++#[inline(never)]
++fn proto_chain_matches(handler: &JsObject, cache: &ProxyTrapCache) -> bool {
++    let stored_len = cache.proto_len.get();
++    if stored_len == NO_PROTO_CHAIN {
++        return false;
++    }
++    let mut current = {
++        let borrowed = handler.borrow();
++        borrowed
++            .properties()
++            .shape
++            .with_prototype(|prototype| prototype.cloned())
++    };
++    let mut index = 0usize;
++    while let Some(proto) = current {
++        if index >= stored_len as usize {
++            return false;
++        }
++        let next = {
++            let borrowed = proto.borrow();
++            let shape = &borrowed.properties().shape;
++            if shape.to_addr_usize() != cache.proto_addrs[index].get()
++                || shape.unique_version() != cache.proto_versions[index].get()
++            {
++                return false;
++            }
++            shape.with_prototype(|prototype| prototype.cloned())
++        };
++        current = next;
++        index += 1;
++    }
++    index == stored_len as usize
++}
++
++/// Records a short all-ordinary prototype chain for caching absent traps.
++#[inline(never)]
++fn record_proto_chain(handler: &JsObject, cache: &ProxyTrapCache) -> bool {
++    cache.proto_len.set(NO_PROTO_CHAIN);
++    let mut current = {
++        let borrowed = handler.borrow();
++        borrowed
++            .properties()
++            .shape
++            .with_prototype(|prototype| prototype.cloned())
++    };
++    let mut index = 0usize;
++    while let Some(proto) = current {
++        if index >= MAX_TRAP_PROTO_HOPS || !has_ordinary_property_chain_methods(&proto) {
++            cache.proto_len.set(NO_PROTO_CHAIN);
++            return false;
++        }
++        let next = {
++            let borrowed = proto.borrow();
++            let shape = &borrowed.properties().shape;
++            cache.proto_addrs[index].set(shape.to_addr_usize());
++            cache.proto_versions[index].set(shape.unique_version());
++            shape.with_prototype(|prototype| prototype.cloned())
++        };
++        current = next;
++        index += 1;
++    }
++    cache.proto_len.set(index as u8);
++    true
++}
++
++/// Fills the cache entry for one trap from the handler's own property or absent chain.
++#[inline(never)]
++fn fill_trap_cache(
++    cache: &ProxyTrapCache,
++    handler: &JsObject,
++    kind: TrapKind,
++) -> TrapLookup {
++    let key = kind.key();
++    let key = &key;
++    let methods = handler.vtable();
++    if !ptr::fn_addr_eq(methods.__get__, ORDINARY_INTERNAL_METHODS.__get__)
++        || !ptr::fn_addr_eq(
++            methods.__get_own_property__,
++            ORDINARY_INTERNAL_METHODS.__get_own_property__,
++        )
++    {
++        cache.set_entry(kind, TRAP_SLOT_SLOW);
++        return TrapLookup::Slow;
++    }
++    {
++        let borrowed = handler.borrow();
++        let properties = borrowed.properties();
++        if let Some(slot) = lookup_shape_property(&properties.shape, key) {
++            if slot.attributes.is_accessor_descriptor() {
++                cache.set_entry(kind, TRAP_SLOT_SLOW);
++                return TrapLookup::Slow;
++            }
++            let Some(value) = properties.storage.get(slot.index as usize) else {
++                cache.set_entry(kind, TRAP_SLOT_SLOW);
++                return TrapLookup::Slow;
++            };
++            let entry = if slot.index <= u32::from(TRAP_SLOT_MAX) {
++                slot.index as u16
++            } else {
++                TRAP_SLOT_SLOW
++            };
++            cache.set_entry(kind, entry);
++            return classify_trap_value(value);
++        }
++    }
++    if ordinary_prototype_chain_misses(handler, key, 0) {
++        cache.invalidate_absent();
++        if record_proto_chain(handler, cache) {
++            cache.set_entry(kind, TRAP_SLOT_ABSENT);
++        } else {
++            cache.set_entry(kind, TRAP_SLOT_SLOW);
++        }
++        TrapLookup::Absent
++    } else {
++        cache.set_entry(kind, TRAP_SLOT_SLOW);
++        TrapLookup::Slow
++    }
++}
++
++/// Looks up a handler trap through the proxy's shape-guarded own-slot cache.
++#[inline(never)]
++fn cached_trap_lookup(proxy: &Proxy, handler: &JsObject, kind: TrapKind) -> TrapLookup {
++    let cache = &proxy.trap_cache;
++    let epoch = boa_gc::sweep_epoch();
++    let (shape_addr, shape_version) = {
++        let borrowed = handler.borrow();
++        let shape = &borrowed.properties().shape;
++        (shape.to_addr_usize(), shape.unique_version())
++    };
++    if !cache.matches(epoch, shape_addr, shape_version) {
++        cache.arm(epoch, shape_addr, shape_version);
++        return fill_trap_cache(cache, handler, kind);
++    }
++    let entry = cache.entry(kind);
++    if entry == TRAP_SLOT_UNKNOWN {
++        return fill_trap_cache(cache, handler, kind);
++    }
++    if entry <= TRAP_SLOT_MAX {
++        return read_cached_trap_slot(handler, entry);
++    }
++    if entry == TRAP_SLOT_ABSENT {
++        if proto_chain_matches(handler, cache) {
++            return TrapLookup::Absent;
++        }
++        cache.invalidate_absent();
++        return fill_trap_cache(cache, handler, kind);
++    }
++    TrapLookup::Slow
++}
++
+ /// Resolves a proxy's target and trap, cloning the handler only when a JS trap exists or runs.
+ #[inline(never)]
+ fn resolve_trap<T: Copy>(
+     obj: &JsObject,
+-    key: &PropertyKey,
++    kind: TrapKind,
+     host: impl FnOnce(&HostProxyTraps) -> Option<T>,
+     context: &mut Context,
+ ) -> JsResult<(JsObject, TrapSource<T>)> {
+@@ -654,7 +979,7 @@ fn resolve_trap<T: Copy>(
+         {
+             return Ok((target_ref.clone(), TrapSource::Host(host_trap)));
+         }
+-        match proxy_trap_method_fast(handler_ref, key) {
++        match cached_trap_lookup(&proxy, handler_ref, kind) {
+             TrapLookup::Found(trap) => {
+                 return Ok((
+                     target_ref.clone(),
+@@ -669,7 +994,8 @@ fn resolve_trap<T: Copy>(
+             TrapLookup::Slow => (target_ref.clone(), handler_ref.clone()),
+         }
+     };
+-    resolve_trap_slow(target, handler, key, context)
++    let key = kind.key();
++    resolve_trap_slow(target, handler, &key, context)
+ }
+
+ /// Generic trap lookup after the proxy's borrow ends, so getters may revoke the proxy.
+@@ -967,7 +1293,7 @@ pub(crate) fn proxy_exotic_get_own_property(
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+     let (target, trap_source) =
+-        resolve_trap(obj, &TRAP_GET_OWN_PROPERTY_DESCRIPTOR, |_| Option::<()>::None, context)?;
++        resolve_trap(obj, TrapKind::GetOwnPropertyDescriptor, |_| Option::<()>::None, context)?;
+
+     let (trap, handler) = match trap_source {
+         TrapSource::Js { trap, handler } => (trap, handler),
+@@ -1049,25 +1375,207 @@ fn proxy_exotic_get_own_property_undefined_result(
+     Ok(None)
+ }
+
+-/// Own data field of an ordinary descriptor object; outer `None` falls back to the generic path.
++/// Descriptor field indexes matching [`descriptor_field_index`].
++const DESCRIPTOR_FIELD_COUNT: usize = 6;
++const DESC_VALUE: usize = 0;
++const DESC_WRITABLE: usize = 1;
++const DESC_ENUMERABLE: usize = 2;
++const DESC_CONFIGURABLE: usize = 3;
++const DESC_GET: usize = 4;
++const DESC_SET: usize = 5;
++const DESC_ALL_FIELDS: u8 = 0x3F;
++
++/// Maps a descriptor field key to its field index, rejecting by length and first unit.
+ #[inline]
+-fn lookup_descriptor_data_field(
+-    properties: &PropertyMap,
+-    key: &PropertyKey,
+-) -> Option<Option<JsValue>> {
+-    let Some(slot) = properties.shape.lookup(key) else {
+-        return Some(None);
+-    };
+-    if slot.attributes.is_accessor_descriptor() {
++fn descriptor_field_index(key: &PropertyKey) -> Option<usize> {
++    let PropertyKey::String(string) = key else {
+         return None;
++    };
++    let first = string.as_str().get(0);
++    let ascii = |byte: u8| first == Some(u16::from(byte));
++    match string.len() {
++        3 if ascii(b'g') && key == &TRAP_GET => Some(DESC_GET),
++        3 if ascii(b's') && key == &TRAP_SET => Some(DESC_SET),
++        5 if ascii(b'v') && key == &KEY_VALUE => Some(DESC_VALUE),
++        8 if ascii(b'w') && key == &KEY_WRITABLE => Some(DESC_WRITABLE),
++        10 if ascii(b'e') && key == &KEY_ENUMERABLE => Some(DESC_ENUMERABLE),
++        12 if ascii(b'c') && key == &KEY_CONFIGURABLE => Some(DESC_CONFIGURABLE),
++        _ => None,
+     }
+-    let value = properties.storage.get(slot.index as usize)?.clone();
+-    Some(Some(value))
+ }
+
+ /// Prototype chain cap matching `OrdinaryObject`'s descriptor fast path.
+ const DESCRIPTOR_PROTOTYPE_LIMIT: usize = 64;
+
++/// Plain-data cache for descriptor field slots and prototype field masks by shape.
++#[derive(Clone, Copy)]
++struct DescriptorShapeFields {
++    epoch: u32,
++    shape_addr: usize,
++    shape_version: u32,
++    present: u8,
++    slots: [u16; DESCRIPTOR_FIELD_COUNT],
++}
++
++impl DescriptorShapeFields {
++    const EMPTY: Self = Self {
++        epoch: 0,
++        shape_addr: 0,
++        shape_version: 0,
++        present: 0,
++        slots: [0; DESCRIPTOR_FIELD_COUNT],
++    };
++}
++
++#[derive(Clone, Copy)]
++struct ProtoDescriptorFields {
++    epoch: u32,
++    shape_addr: usize,
++    shape_version: u32,
++    mask: u8,
++}
++
++impl ProtoDescriptorFields {
++    const EMPTY: Self = Self {
++        epoch: 0,
++        shape_addr: 0,
++        shape_version: 0,
++        mask: 0,
++    };
++}
++
++thread_local! {
++    static OWN_DESCRIPTOR_SHAPE: Cell<DescriptorShapeFields> =
++        const { Cell::new(DescriptorShapeFields::EMPTY) };
++    static PROTO_DESCRIPTOR_SHAPE: Cell<ProtoDescriptorFields> =
++        const { Cell::new(ProtoDescriptorFields::EMPTY) };
++}
++
++/// Scans one shape's keys into descriptor field slots and the present mask.
++#[inline(never)]
++fn scan_descriptor_own_shape(
++    shape: &Shape,
++    present: &mut u8,
++    slots: &mut [u16; DESCRIPTOR_FIELD_COUNT],
++) -> Option<()> {
++    let mut scan = |keys: &[(PropertyKey, Slot)]| -> Option<()> {
++        for (key, slot) in keys {
++            let Some(index) = descriptor_field_index(key) else {
++                continue;
++            };
++            if slot.attributes.is_accessor_descriptor() || slot.index > u32::from(u16::MAX) {
++                return None;
++            }
++            slots[index] = slot.index as u16;
++            *present |= 1 << index;
++        }
++        Some(())
++    };
++    if let Some(shared) = shape.as_shared() {
++        let count = shared.property_count() as usize;
++        let table = shared.property_table().inner().borrow();
++        let limit = count.min(table.keys.len());
++        scan(&table.keys[..limit])
++    } else if let Some(unique) = shape.as_unique() {
++        let table = unique.property_table().borrow();
++        scan(&table.keys)
++    } else {
++        None
++    }
++}
++
++/// Reads own descriptor data fields using the shape-keyed slot cache.
++#[inline(never)]
++fn collect_descriptor_own_fields(
++    properties: &PropertyMap,
++    fields: &mut [Option<JsValue>; DESCRIPTOR_FIELD_COUNT],
++) -> Option<u8> {
++    let shape = &properties.shape;
++    let storage = &properties.storage;
++    let epoch = boa_gc::sweep_epoch();
++    let shape_addr = shape.to_addr_usize();
++    let shape_version = shape.unique_version();
++    let cached = OWN_DESCRIPTOR_SHAPE.with(Cell::get);
++    let (present, slots) = if cached.epoch == epoch
++        && cached.shape_addr == shape_addr
++        && cached.shape_version == shape_version
++    {
++        (cached.present, cached.slots)
++    } else {
++        let mut present = 0u8;
++        let mut slots = [0u16; DESCRIPTOR_FIELD_COUNT];
++        scan_descriptor_own_shape(shape, &mut present, &mut slots)?;
++        OWN_DESCRIPTOR_SHAPE.with(|cell| {
++            cell.set(DescriptorShapeFields {
++                epoch,
++                shape_addr,
++                shape_version,
++                present,
++                slots,
++            });
++        });
++        (present, slots)
++    };
++    for index in 0..DESCRIPTOR_FIELD_COUNT {
++        if present & (1 << index) == 0 {
++            continue;
++        }
++        let value = storage.get(slots[index] as usize)?.clone();
++        fields[index] = Some(value);
++    }
++    Some(present)
++}
++
++/// Descriptor field mask of one shape, ignoring property values.
++#[inline(never)]
++fn descriptor_field_mask(shape: &Shape) -> u8 {
++    let mut mask = 0u8;
++    let mut scan = |keys: &[(PropertyKey, Slot)]| {
++        for (key, _) in keys {
++            if let Some(index) = descriptor_field_index(key) {
++                mask |= 1 << index;
++            }
++        }
++    };
++    if let Some(shared) = shape.as_shared() {
++        let count = shared.property_count() as usize;
++        let table = shared.property_table().inner().borrow();
++        let limit = count.min(table.keys.len());
++        scan(&table.keys[..limit]);
++    } else if let Some(unique) = shape.as_unique() {
++        let table = unique.property_table().borrow();
++        scan(&table.keys);
++    } else {
++        return DESC_ALL_FIELDS;
++    }
++    mask
++}
++
++/// Descriptor field mask of a prototype shape, cached by address, version and epoch.
++#[inline(never)]
++fn prototype_descriptor_fields(shape: &Shape) -> u8 {
++    let epoch = boa_gc::sweep_epoch();
++    let shape_addr = shape.to_addr_usize();
++    let shape_version = shape.unique_version();
++    let cached = PROTO_DESCRIPTOR_SHAPE.with(Cell::get);
++    if cached.epoch == epoch
++        && cached.shape_addr == shape_addr
++        && cached.shape_version == shape_version
++    {
++        return cached.mask;
++    }
++    let mask = descriptor_field_mask(shape);
++    PROTO_DESCRIPTOR_SHAPE.with(|cell| {
++        cell.set(ProtoDescriptorFields {
++            epoch,
++            shape_addr,
++            shape_version,
++            mask,
++        });
++    });
++    mask
++}
++
+ /// `ToPropertyDescriptor` for an ordinary descriptor object with own plain data fields and no
+ /// descriptor keys on its ordinary prototype chain. Returns `None` to keep generic errors.
+ #[inline(never)]
+@@ -1075,19 +1583,17 @@ pub(crate) fn fast_ordinary_property_descriptor(obj: &JsObject) -> Option<Proper
+     if !obj.is_ordinary() || !has_ordinary_get_own_property(obj) {
+         return None;
+     }
+-    let object = obj.borrow();
+-    let properties = object.properties();
+-    let enumerable = lookup_descriptor_data_field(properties, &KEY_ENUMERABLE)?
+-        .map(|value| value.to_boolean());
+-    let configurable = lookup_descriptor_data_field(properties, &KEY_CONFIGURABLE)?
+-        .map(|value| value.to_boolean());
+-    let value = lookup_descriptor_data_field(properties, &KEY_VALUE)?;
+-    let writable =
+-        lookup_descriptor_data_field(properties, &KEY_WRITABLE)?.map(|value| value.to_boolean());
+-    let get = lookup_descriptor_data_field(properties, &TRAP_GET)?;
+-    let set = lookup_descriptor_data_field(properties, &TRAP_SET)?;
+-    let prototype = object.prototype();
+-    drop(object);
++    let mut fields = [const { None }; DESCRIPTOR_FIELD_COUNT];
++    let (present, prototype) = {
++        let object = obj.borrow();
++        let present = collect_descriptor_own_fields(object.properties(), &mut fields)?;
++        (present, object.prototype())
++    };
++    let [value, writable, enumerable, configurable, get, set] = fields;
++    let enumerable = enumerable.map(|value| value.to_boolean());
++    let configurable = configurable.map(|value| value.to_boolean());
++    let writable = writable.map(|value| value.to_boolean());
++    let missing = !present & DESC_ALL_FIELDS;
+
+     let mut prototype = prototype;
+     for _ in 0..DESCRIPTOR_PROTOTYPE_LIMIT {
+@@ -1097,20 +1603,15 @@ pub(crate) fn fast_ordinary_property_descriptor(obj: &JsObject) -> Option<Proper
+         if !proto.is_ordinary() || !has_ordinary_get_own_property(&proto) {
+             return None;
+         }
+-        {
++        let next = {
+             let borrowed = proto.borrow();
+             let shape = &borrowed.properties().shape;
+-            if (enumerable.is_none() && shape.lookup(&KEY_ENUMERABLE).is_some())
+-                || (configurable.is_none() && shape.lookup(&KEY_CONFIGURABLE).is_some())
+-                || (value.is_none() && shape.lookup(&KEY_VALUE).is_some())
+-                || (writable.is_none() && shape.lookup(&KEY_WRITABLE).is_some())
+-                || (get.is_none() && shape.lookup(&TRAP_GET).is_some())
+-                || (set.is_none() && shape.lookup(&TRAP_SET).is_some())
+-            {
++            if missing != 0 && prototype_descriptor_fields(shape) & missing != 0 {
+                 return None;
+             }
+-        }
+-        prototype = proto.prototype();
++            shape.with_prototype(|prototype| prototype.cloned())
++        };
++        prototype = next;
+     }
+     if prototype.is_some() {
+         return None;
+@@ -1295,7 +1796,7 @@ pub(crate) fn proxy_exotic_define_own_property(
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+     let (target, trap_source) =
+-        resolve_trap(obj, &TRAP_DEFINE_PROPERTY, |_| Option::<()>::None, context)?;
++        resolve_trap(obj, TrapKind::DefineProperty, |_| Option::<()>::None, context)?;
+
+     let (trap, handler) = match trap_source {
+         TrapSource::Js { trap, handler } => (trap, handler),
+@@ -1431,7 +1932,7 @@ pub(crate) fn proxy_exotic_has_property(
+     // 2. If handler is null, throw a TypeError exception.
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+-    let (target, trap_source) = resolve_trap(obj, &TRAP_HAS, |h| h.has, context)?;
++    let (target, trap_source) = resolve_trap(obj, TrapKind::Has, |h| h.has, context)?;
+
+     match trap_source {
+         TrapSource::Host(has) => {
+@@ -1566,7 +2067,7 @@ pub(crate) fn proxy_exotic_get(
+     // 2. If handler is null, throw a TypeError exception.
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+-    let (target, trap_source) = resolve_trap(obj, &TRAP_GET, |h| h.get, context)?;
++    let (target, trap_source) = resolve_trap(obj, TrapKind::Get, |h| h.get, context)?;
+
+     match trap_source {
+         TrapSource::Host(get) => {
+@@ -1683,7 +2184,7 @@ pub(crate) fn proxy_exotic_set(
+     // 2. If handler is null, throw a TypeError exception.
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+-    let (target, trap_source) = resolve_trap(obj, &TRAP_SET, |h| h.set, context)?;
++    let (target, trap_source) = resolve_trap(obj, TrapKind::Set, |h| h.set, context)?;
+
+     match trap_source {
+         TrapSource::Host(set) => {
+@@ -1819,7 +2320,7 @@ pub(crate) fn proxy_exotic_delete(
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+     let (target, trap_source) =
+-        resolve_trap(obj, &TRAP_DELETE_PROPERTY, |_| Option::<()>::None, context)?;
++        resolve_trap(obj, TrapKind::DeleteProperty, |_| Option::<()>::None, context)?;
+
+     let (trap, handler) = match trap_source {
+         TrapSource::Js { trap, handler } => (trap, handler),
+@@ -1918,7 +2419,7 @@ pub(crate) fn proxy_exotic_own_property_keys(
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+     let (target, trap_source) =
+-        resolve_trap(obj, &TRAP_OWN_KEYS, |_| Option::<()>::None, context)?;
++        resolve_trap(obj, TrapKind::OwnKeys, |_| Option::<()>::None, context)?;
+
+     let (trap, handler) = match trap_source {
+         TrapSource::Js { trap, handler } => (trap, handler),
+@@ -2319,7 +2820,7 @@ fn proxy_exotic_call(
+     // 2. If handler is null, throw a TypeError exception.
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+-    let (target, trap_source) = resolve_trap(obj, &TRAP_APPLY, |h| h.call, context)?;
++    let (target, trap_source) = resolve_trap(obj, TrapKind::Apply, |h| h.call, context)?;
+
+     match trap_source {
+         TrapSource::Host(call) => {
+@@ -2404,7 +2905,7 @@ fn proxy_exotic_construct(
+     // 3. Assert: Type(handler) is Object.
+     // 4. Let target be O.[[ProxyTarget]].
+     let (target, trap_source) =
+-        resolve_trap(obj, &TRAP_CONSTRUCT, |_| Option::<()>::None, context)?;
++        resolve_trap(obj, TrapKind::Construct, |_| Option::<()>::None, context)?;
+
+     // 5. Assert: IsConstructor(target) is true.
+     assert!(target.is_constructor());
+diff --git a/src/builtins/reflect/mod.rs b/src/builtins/reflect/mod.rs
+index 459322a..7a1dfe6 100644
+--- a/src/builtins/reflect/mod.rs
++++ b/src/builtins/reflect/mod.rs
+@@ -24,13 +24,18 @@ use crate::{
+             InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS, dense_length,
+             has_ordinary_get_own_property, writable_own_length,
+         },
+-        shape::slot::SlotAttributes,
++        shape::{
++            Shape,
++            shared_shape::{TransitionKey, WeakSharedShape},
++            slot::{Slot, SlotAttributes},
++        },
+     },
+     property::{Attribute, PropertyDescriptor, PropertyKey},
+     realm::Realm,
+     string::StaticJsStrings,
+     symbol::JsSymbol,
+ };
++use std::cell::RefCell;
+ use std::ptr;
+ use thin_vec::ThinVec;
+
+@@ -88,6 +93,58 @@ impl BuiltInObject for Reflect {
+     const NAME: JsString = StaticJsStrings::REFLECT;
+ }
+
++/// Looks up a property key, scanning small shared shapes inline for string keys.
++#[inline]
++fn lookup_shape_property(shape: &Shape, key: &PropertyKey) -> Option<Slot> {
++    if let Some(shared) = shape.as_shared() {
++        let count = shared.property_count() as usize;
++        if count == 0 {
++            return None;
++        }
++        if count <= 8 {
++            let PropertyKey::String(query) = key else {
++                return shape.lookup(key);
++            };
++            let table = shared.property_table().inner().borrow();
++            let limit = count.min(table.keys.len());
++            for (candidate, slot) in &table.keys[..limit] {
++                if let PropertyKey::String(candidate_string) = candidate
++                    && candidate_string == query
++                {
++                    return Some(*slot);
++                }
++            }
++            return None;
++        }
++    }
++    shape.lookup(key)
++}
++
++/// Converts a value to a property key, avoiding variant clones for i32 and string keys.
++#[inline]
++fn to_property_key_fast(value: &JsValue, context: &mut Context) -> JsResult<PropertyKey> {
++    if let Some(integer) = value.as_integer32() {
++        return Ok(integer.into());
++    }
++    if let Some(key) = value.with_string(|string| {
++        let string = string.clone();
++        let text = string.as_str();
++        let len = text.len();
++        if len == 0 || len > 10 {
++            return PropertyKey::String(string);
++        }
++        match text.get(0) {
++            Some(first) if (u16::from(b'0')..=u16::from(b'9')).contains(&first) => {
++                PropertyKey::from(string)
++            }
++            _ => PropertyKey::String(string),
++        }
++    }) {
++        return Ok(key);
++    }
++    value.to_property_key(context)
++}
++
+ /// The `TypeError` for a non-object `Reflect` target.
+ #[cold]
+ #[inline(never)]
+@@ -295,7 +352,7 @@ fn ordinary_own_get(
+                 _ => None,
+             };
+         }
+-        let slot = properties.shape.lookup(key)?;
++        let slot = lookup_shape_property(&properties.shape, key)?;
+         let index = slot.index as usize;
+         if !slot.attributes.is_accessor_descriptor() {
+             let value = properties.storage.get(index)?.clone();
+@@ -352,7 +409,7 @@ fn ordinary_own_set_with_receiver(
+             {
+                 let borrowed = target.borrow();
+                 let properties = borrowed.properties();
+-                let slot = properties.shape.lookup(key)?;
++                let slot = lookup_shape_property(&properties.shape, key)?;
+                 if slot.attributes.is_accessor_descriptor() {
+                     return None;
+                 }
+@@ -362,7 +419,7 @@ fn ordinary_own_set_with_receiver(
+             }
+             let mut borrowed = receiver_object.borrow_mut();
+             let properties = borrowed.properties_mut();
+-            let slot = properties.shape.lookup(key)?;
++            let slot = lookup_shape_property(&properties.shape, key)?;
+             if slot.attributes.is_accessor_descriptor()
+                 || !slot.attributes.contains(SlotAttributes::WRITABLE)
+             {
+@@ -402,7 +459,7 @@ fn ordinary_own_set_value(target: &JsObject, key: &PropertyKey, value: &JsValue)
+     if let PropertyKey::Index(index) = key {
+         return properties.overwrite_indexed_data_value(index.get(), value);
+     }
+-    let Some(slot) = properties.shape.lookup(key) else {
++    let Some(slot) = lookup_shape_property(&properties.shape, key) else {
+         return false;
+     };
+     if slot.attributes.is_accessor_descriptor()
+@@ -440,7 +497,7 @@ fn ordinary_has_property_chain(target: &JsObject, key: &PropertyKey) -> Option<b
+             properties.lookup_indexed(index.get()),
+             OwnPropertyLookup::Missing
+         ),
+-        _ => properties.shape.lookup(key).is_some(),
++        _ => lookup_shape_property(&properties.shape, key).is_some(),
+     };
+     if has_own {
+         return Some(true);
+@@ -469,26 +526,111 @@ fn ordinary_delete_property(target: &JsObject, key: &PropertyKey) -> Option<bool
+     Some(borrowed.properties_mut().delete_own_property(key))
+ }
+
+-/// Fresh ordinary object from the cached template, with storage sized for the descriptor fields.
+-#[inline]
+-fn ordinary_descriptor_object(context: &Context, capacity: usize) -> JsObject {
+-    context
+-        .intrinsics()
+-        .templates()
+-        .ordinary_object()
+-        .create(builtins::object::OrdinaryObject, Vec::with_capacity(capacity))
+-        .upcast()
++/// Descriptor field layout patterns cached by the template shape and GC epoch.
++const DESCRIPTOR_PATTERN_COUNT: usize = 5;
++const DESC_PATTERN_DATA: usize = 0;
++const DESC_PATTERN_GET_SET: usize = 1;
++const DESC_PATTERN_GET: usize = 2;
++const DESC_PATTERN_SET: usize = 3;
++const DESC_PATTERN_NONE: usize = 4;
++
++struct DescriptorShapeEntry {
++    epoch: u32,
++    base_addr: usize,
++    shape: WeakSharedShape,
+ }
+
+-/// Inserts one data field into a fresh descriptor object without the define-property machinery.
+-#[inline]
+-fn insert_descriptor_field(
+-    properties: &mut crate::object::PropertyMap,
+-    key: &PropertyKey,
+-    value: &JsValue,
+-) {
+-    let inserted = properties.insert_new_data(key, value);
+-    debug_assert!(inserted);
++thread_local! {
++    static DESCRIPTOR_SHAPES: RefCell<[Option<DescriptorShapeEntry>; DESCRIPTOR_PATTERN_COUNT]> =
++        const { RefCell::new([const { None }; DESCRIPTOR_PATTERN_COUNT]) };
++}
++
++/// Builds a descriptor object shape by extending the ordinary object template shape.
++#[inline(never)]
++fn descriptor_object_shape(
++    template: &crate::object::shape::SharedShape,
++    pattern: usize,
++) -> crate::object::shape::SharedShape {
++    let attributes =
++        SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
++    let mut shape = template.clone();
++    let mut add = |shape: crate::object::shape::SharedShape, key: &PropertyKey| {
++        shape.insert_property_transition(TransitionKey {
++            property_key: key.clone(),
++            attributes,
++        })
++    };
++    match pattern {
++        DESC_PATTERN_DATA => {
++            shape = add(shape, &KEY_VALUE);
++            shape = add(shape, &KEY_WRITABLE);
++            shape = add(shape, &KEY_ENUMERABLE);
++            shape = add(shape, &KEY_CONFIGURABLE);
++        }
++        DESC_PATTERN_GET_SET => {
++            shape = add(shape, &KEY_GET);
++            shape = add(shape, &KEY_SET);
++            shape = add(shape, &KEY_ENUMERABLE);
++            shape = add(shape, &KEY_CONFIGURABLE);
++        }
++        DESC_PATTERN_GET => {
++            shape = add(shape, &KEY_GET);
++            shape = add(shape, &KEY_ENUMERABLE);
++            shape = add(shape, &KEY_CONFIGURABLE);
++        }
++        DESC_PATTERN_SET => {
++            shape = add(shape, &KEY_SET);
++            shape = add(shape, &KEY_ENUMERABLE);
++            shape = add(shape, &KEY_CONFIGURABLE);
++        }
++        _ => {
++            shape = add(shape, &KEY_ENUMERABLE);
++            shape = add(shape, &KEY_CONFIGURABLE);
++        }
++    }
++    shape
++}
++
++/// Builds a descriptor object from cached shape patterns and owned field values.
++#[inline(never)]
++fn descriptor_object_from_fields(
++    pattern: usize,
++    field_count: usize,
++    values: [JsValue; 4],
++    context: &Context,
++) -> JsResult<JsValue> {
++    let template = context.intrinsics().templates().ordinary_object();
++    let template_shape = template.shape();
++    let base_addr = template_shape.to_addr_usize();
++    let epoch = boa_gc::sweep_epoch();
++    let cached = DESCRIPTOR_SHAPES.with(|cell| {
++        let mut cache = cell.borrow_mut();
++        if let Some(entry) = cache[pattern].as_ref()
++            && entry.epoch == epoch
++            && entry.base_addr == base_addr
++            && let Some(shape) = entry.shape.upgrade()
++        {
++            return shape;
++        }
++        let shape = descriptor_object_shape(template_shape, pattern);
++        cache[pattern] = Some(DescriptorShapeEntry {
++            epoch,
++            base_addr,
++            shape: WeakSharedShape::from(&shape),
++        });
++        shape
++    });
++    let mut storage = Vec::with_capacity(field_count);
++    for value in values.into_iter().take(field_count) {
++        storage.push(value);
++    }
++    let object = JsObject::from_shared_shape_and_data_with_storage(
++        cached,
++        builtins::object::OrdinaryObject,
++        storage,
++    )
++    .upcast();
++    Ok(object.into())
+ }
+
+ /// Builds the descriptor object for an ordinary data property.
+@@ -497,28 +639,17 @@ fn ordinary_data_descriptor_object(
+     attributes: SlotAttributes,
+     context: &mut Context,
+ ) -> JsResult<JsValue> {
+-    let object = ordinary_descriptor_object(context, 4);
+-    {
+-        let mut borrowed = object.borrow_mut();
+-        let properties = borrowed.properties_mut();
+-        insert_descriptor_field(properties, &KEY_VALUE, &value);
+-        insert_descriptor_field(
+-            properties,
+-            &KEY_WRITABLE,
+-            &JsValue::from(attributes.contains(SlotAttributes::WRITABLE)),
+-        );
+-        insert_descriptor_field(
+-            properties,
+-            &KEY_ENUMERABLE,
+-            &JsValue::from(attributes.contains(SlotAttributes::ENUMERABLE)),
+-        );
+-        insert_descriptor_field(
+-            properties,
+-            &KEY_CONFIGURABLE,
+-            &JsValue::from(attributes.contains(SlotAttributes::CONFIGURABLE)),
+-        );
+-    }
+-    Ok(object.into())
++    descriptor_object_from_fields(
++        DESC_PATTERN_DATA,
++        4,
++        [
++            value,
++            JsValue::from(attributes.contains(SlotAttributes::WRITABLE)),
++            JsValue::from(attributes.contains(SlotAttributes::ENUMERABLE)),
++            JsValue::from(attributes.contains(SlotAttributes::CONFIGURABLE)),
++        ],
++        context,
++    )
+ }
+
+ /// Builds the descriptor object for an ordinary accessor property.
+@@ -528,28 +659,34 @@ fn ordinary_accessor_descriptor_object(
+     attributes: SlotAttributes,
+     context: &mut Context,
+ ) -> JsResult<JsValue> {
+-    let object = ordinary_descriptor_object(context, 4);
+-    {
+-        let mut borrowed = object.borrow_mut();
+-        let properties = borrowed.properties_mut();
+-        if let Some(get) = get {
+-            insert_descriptor_field(properties, &KEY_GET, &get);
+-        }
+-        if let Some(set) = set {
+-            insert_descriptor_field(properties, &KEY_SET, &set);
+-        }
+-        insert_descriptor_field(
+-            properties,
+-            &KEY_ENUMERABLE,
+-            &JsValue::from(attributes.contains(SlotAttributes::ENUMERABLE)),
+-        );
+-        insert_descriptor_field(
+-            properties,
+-            &KEY_CONFIGURABLE,
+-            &JsValue::from(attributes.contains(SlotAttributes::CONFIGURABLE)),
+-        );
++    let enumerable = JsValue::from(attributes.contains(SlotAttributes::ENUMERABLE));
++    let configurable = JsValue::from(attributes.contains(SlotAttributes::CONFIGURABLE));
++    match (get, set) {
++        (Some(get), Some(set)) => descriptor_object_from_fields(
++            DESC_PATTERN_GET_SET,
++            4,
++            [get, set, enumerable, configurable],
++            context,
++        ),
++        (Some(get), None) => descriptor_object_from_fields(
++            DESC_PATTERN_GET,
++            3,
++            [get, enumerable, configurable, JsValue::undefined()],
++            context,
++        ),
++        (None, Some(set)) => descriptor_object_from_fields(
++            DESC_PATTERN_SET,
++            3,
++            [set, enumerable, configurable, JsValue::undefined()],
++            context,
++        ),
++        (None, None) => descriptor_object_from_fields(
++            DESC_PATTERN_NONE,
++            2,
++            [enumerable, configurable, JsValue::undefined(), JsValue::undefined()],
++            context,
++        ),
+     }
+-    Ok(object.into())
+ }
+
+ /// Descriptor object for a dense or default-attribute indexed own property.
+@@ -592,7 +729,7 @@ fn ordinary_own_property_descriptor_value(
+     let own = {
+         let borrowed = target.borrow();
+         let properties = borrowed.properties();
+-        let Some(slot) = properties.shape.lookup(key) else {
++        let Some(slot) = lookup_shape_property(&properties.shape, key) else {
+             return Some(Ok(JsValue::undefined()));
+         };
+         let attributes = slot.attributes;
+@@ -741,7 +878,7 @@ fn ordinary_define_value_only(
+             .overwrite_indexed_data_value(index.get(), value)
+             .then_some(true);
+     }
+-    let Some(slot) = properties.shape.lookup(key) else {
++    let Some(slot) = lookup_shape_property(&properties.shape, key) else {
+         return None;
+     };
+     if slot.attributes.is_accessor_descriptor()
+@@ -842,7 +979,7 @@ impl Reflect {
+         if !target.is_object() {
+             return Err(target_must_be_object());
+         }
+-        let key = args.get_or_undefined(1).to_property_key(context)?;
++        let key = to_property_key_fast(args.get_or_undefined(1), context)?;
+         let Some(prop_desc) = args.get(2) else {
+             return Err(property_descriptor_must_be_object());
+         };
+@@ -892,7 +1029,7 @@ impl Reflect {
+         if !target.is_object() {
+             return Err(target_must_be_object());
+         }
+-        let key = args.get_or_undefined(1).to_property_key(context)?;
++        let key = to_property_key_fast(args.get_or_undefined(1), context)?;
+         if let Some(Some(result)) =
+             target.with_object(|target| ordinary_delete_property(target, &key))
+         {
+@@ -922,7 +1059,7 @@ impl Reflect {
+             return Err(target_must_be_object());
+         }
+         // 2. Let key be ? ToPropertyKey(propertyKey).
+-        let key = args.get_or_undefined(1).to_property_key(context)?;
++        let key = to_property_key_fast(args.get_or_undefined(1), context)?;
+         if let Some(Some(result)) = target.with_object(|target_obj| {
+             ordinary_own_get(target_obj, &key, args.get(2), target, context)
+         }) {
+@@ -964,7 +1101,7 @@ impl Reflect {
+         if !target.is_object() {
+             return Err(target_must_be_object());
+         }
+-        let key = args.get_or_undefined(1).to_property_key(context)?;
++        let key = to_property_key_fast(args.get_or_undefined(1), context)?;
+         if let Some(Some(result)) = target
+             .with_object(|target| ordinary_own_property_descriptor_value(target, &key, context))
+         {
+@@ -1016,7 +1153,7 @@ impl Reflect {
+         if !target.is_object() {
+             return Err(target_must_be_object());
+         }
+-        let key = args.get_or_undefined(1).to_property_key(context)?;
++        let key = to_property_key_fast(args.get_or_undefined(1), context)?;
+         if let Some(Some(result)) =
+             target.with_object(|target| ordinary_has_property_chain(target, &key))
+         {
+@@ -1125,7 +1262,7 @@ impl Reflect {
+         if !target.is_object() {
+             return Err(target_must_be_object());
+         }
+-        let key = args.get_or_undefined(1).to_property_key(context)?;
++        let key = to_property_key_fast(args.get_or_undefined(1), context)?;
+         let value = args.get_or_undefined(2);
+         if let Some(Some(result)) = target.with_object(|target| {
+             let receiver = args.get(3);
