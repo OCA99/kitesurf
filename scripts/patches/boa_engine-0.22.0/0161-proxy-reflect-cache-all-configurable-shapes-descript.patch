@@ -1,0 +1,490 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 17:05:40 +0000
+Subject: [PATCH] proxy,reflect: cache all-configurable shapes, descriptor
+ shapes and unique-shape ownKeys
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/proxy/mod.rs   | 312 ++++++++++++++++++++++++++++--------
+ src/builtins/reflect/mod.rs |  30 +++-
+ 2 files changed, 272 insertions(+), 70 deletions(-)
+
+diff --git a/src/builtins/proxy/mod.rs b/src/builtins/proxy/mod.rs
+index 6b05964..ee15e4a 100644
+--- a/src/builtins/proxy/mod.rs
++++ b/src/builtins/proxy/mod.rs
+@@ -30,6 +30,7 @@ use crate::{
+         },
+         shape::{
+             Shape,
++            shared_shape::{TransitionKey, WeakSharedShape},
+             slot::{Slot, SlotAttributes},
+         },
+     },
+@@ -40,7 +41,7 @@ use crate::{
+ };
+ use boa_gc::{Finalize, GcRefCell, Trace, empty_trace};
+ use rustc_hash::FxHashSet;
+-use std::cell::Cell;
++use std::cell::{Cell, RefCell};
+ use std::fmt;
+ use std::ptr;
+
+@@ -257,6 +258,78 @@ fn ordinary_target_own_property(
+     }
+ }
+
++#[derive(Clone, Copy)]
++struct ConfigurableShapeEntry {
++    epoch: u32,
++    shape_addr: usize,
++    shape_version: u32,
++    all_configurable: bool,
++}
++
++impl ConfigurableShapeEntry {
++    const EMPTY: Self = Self {
++        epoch: 0,
++        shape_addr: 0,
++        shape_version: 0,
++        all_configurable: false,
++    };
++}
++
++const TARGET_SHAPE_WAYS: usize = 4;
++
++thread_local! {
++    static TARGET_SHAPES: [Cell<ConfigurableShapeEntry>; TARGET_SHAPE_WAYS] =
++        const { [const { Cell::new(ConfigurableShapeEntry::EMPTY) }; TARGET_SHAPE_WAYS] };
++    static TARGET_SHAPE_NEXT: Cell<u8> = const { Cell::new(0) };
++}
++
++/// Whether every named own key of a shape is configurable, cached by shape identity.
++#[inline(never)]
++fn shape_all_keys_configurable(shape: &Shape) -> bool {
++    let epoch = boa_gc::sweep_epoch();
++    let shape_addr = shape.to_addr_usize();
++    let shape_version = shape.unique_version();
++    let cached = TARGET_SHAPES.with(|entries| {
++        entries.iter().map(Cell::get).find(|entry| {
++            entry.epoch == epoch
++                && entry.shape_addr == shape_addr
++                && entry.shape_version == shape_version
++        })
++    });
++    if let Some(entry) = cached {
++        return entry.all_configurable;
++    }
++    let all_configurable = scan_shape_keys_all_configurable(shape);
++    let way = TARGET_SHAPE_NEXT.with(|next| {
++        let way = usize::from(next.get()) % TARGET_SHAPE_WAYS;
++        next.set(((way + 1) % TARGET_SHAPE_WAYS) as u8);
++        way
++    });
++    TARGET_SHAPES.with(|entries| {
++        entries[way].set(ConfigurableShapeEntry {
++            epoch,
++            shape_addr,
++            shape_version,
++            all_configurable,
++        });
++    });
++    all_configurable
++}
++
++/// Whether `target` uses ordinary `[[GetOwnProperty]]` and every own key is configurable.
++#[inline]
++fn ordinary_target_all_own_configurable(target: &JsObject) -> bool {
++    if !has_ordinary_get_own_property(target) {
++        return false;
++    }
++    let Ok(borrowed) = target.try_borrow() else {
++        return false;
++    };
++    let properties = borrowed.properties();
++    indexed_keys_all_configurable(&properties.indexed_properties)
++        && shape_all_keys_configurable(&properties.shape)
++}
++
+ /// Whether a `get`/`set` trap result on a host-trapped proxy skips the ES invariant checks.
+ /// True when `target` has ordinary `[[GetOwnProperty]]` and its own property for `key`
+ /// is missing or configurable, which the spec accepts unconditionally.
+@@ -738,22 +811,62 @@ fn call_trap_owned<const N: usize>(
+     trap.call_prepared(N, context)
+ }
+
+-/// Fresh ordinary object from the cached template, with storage sized for the descriptor fields.
+-#[inline]
+-fn new_descriptor_object(context: &Context, capacity: usize) -> JsObject {
+-    context
+-        .intrinsics()
+-        .templates()
+-        .ordinary_object()
+-        .create(crate::builtins::object::OrdinaryObject, Vec::with_capacity(capacity))
+-        .upcast()
++const DESC_VALUE_FLAG: u8 = 1 << 0;
++const DESC_WRITABLE_FLAG: u8 = 1 << 1;
++const DESC_GET_FLAG: u8 = 1 << 2;
++const DESC_SET_FLAG: u8 = 1 << 3;
++const DESC_ENUMERABLE_FLAG: u8 = 1 << 4;
++const DESC_CONFIGURABLE_FLAG: u8 = 1 << 5;
++const DESCRIPTOR_SHAPE_WAYS: usize = 8;
++
++struct DescriptorShapeEntry {
++    epoch: u32,
++    base_addr: usize,
++    mask: u8,
++    shape: WeakSharedShape,
+ }
+
+-/// Inserts one data field into a fresh descriptor object without the define-property machinery.
+-#[inline]
+-fn insert_descriptor_field(properties: &mut PropertyMap, key: &PropertyKey, value: &JsValue) {
+-    let inserted = properties.insert_new_data(key, value);
+-    debug_assert!(inserted);
++thread_local! {
++    static DESCRIPTOR_SHAPES: RefCell<[Option<DescriptorShapeEntry>; DESCRIPTOR_SHAPE_WAYS]> =
++        const { RefCell::new([const { None }; DESCRIPTOR_SHAPE_WAYS]) };
++    static DESCRIPTOR_SHAPE_NEXT: Cell<u8> = const { Cell::new(0) };
++}
++
++/// Builds the descriptor object shape following `FromPropertyDescriptor` field order.
++#[inline(never)]
++fn descriptor_object_shape(
++    template: &crate::object::shape::SharedShape,
++    mask: u8,
++) -> crate::object::shape::SharedShape {
++    let attributes = SlotAttributes::WRITABLE
++        | SlotAttributes::ENUMERABLE
++        | SlotAttributes::CONFIGURABLE;
++    let mut shape = template.clone();
++    let add = |shape: crate::object::shape::SharedShape, key: &PropertyKey| {
++        shape.insert_property_transition(TransitionKey {
++            property_key: key.clone(),
++            attributes,
++        })
++    };
++    if mask & DESC_VALUE_FLAG != 0 {
++        shape = add(shape, &KEY_VALUE);
++    }
++    if mask & DESC_WRITABLE_FLAG != 0 {
++        shape = add(shape, &KEY_WRITABLE);
++    }
++    if mask & DESC_GET_FLAG != 0 {
++        shape = add(shape, &TRAP_GET);
++    }
++    if mask & DESC_SET_FLAG != 0 {
++        shape = add(shape, &TRAP_SET);
++    }
++    if mask & DESC_ENUMERABLE_FLAG != 0 {
++        shape = add(shape, &KEY_ENUMERABLE);
++    }
++    if mask & DESC_CONFIGURABLE_FLAG != 0 {
++        shape = add(shape, &KEY_CONFIGURABLE);
++    }
++    shape
+ }
+
+ /// `FromPropertyDescriptor` from a borrowed descriptor, cloning each field once.
+@@ -762,38 +875,81 @@ fn descriptor_object_from_ref(
+     desc: &PropertyDescriptor,
+     context: &mut Context,
+ ) -> JsResult<JsValue> {
+-    let field_count = usize::from(desc.value().is_some())
+-        + usize::from(desc.writable().is_some())
+-        + usize::from(desc.get().is_some())
+-        + usize::from(desc.set().is_some())
+-        + usize::from(desc.enumerable().is_some())
+-        + usize::from(desc.configurable().is_some());
+-    let object = new_descriptor_object(context, field_count);
+-    {
+-        let mut borrowed = object.borrow_mut();
+-        let properties = borrowed.properties_mut();
+-        if let Some(value) = desc.value() {
+-            insert_descriptor_field(properties, &KEY_VALUE, value);
+-        }
+-        if let Some(writable) = desc.writable() {
+-            let value = JsValue::from(writable);
+-            insert_descriptor_field(properties, &KEY_WRITABLE, &value);
+-        }
+-        if let Some(get) = desc.get() {
+-            insert_descriptor_field(properties, &TRAP_GET, get);
+-        }
+-        if let Some(set) = desc.set() {
+-            insert_descriptor_field(properties, &TRAP_SET, set);
+-        }
+-        if let Some(enumerable) = desc.enumerable() {
+-            let value = JsValue::from(enumerable);
+-            insert_descriptor_field(properties, &KEY_ENUMERABLE, &value);
+-        }
+-        if let Some(configurable) = desc.configurable() {
+-            let value = JsValue::from(configurable);
+-            insert_descriptor_field(properties, &KEY_CONFIGURABLE, &value);
++    let mut mask = 0u8;
++    if desc.value().is_some() {
++        mask |= DESC_VALUE_FLAG;
++    }
++    if desc.writable().is_some() {
++        mask |= DESC_WRITABLE_FLAG;
++    }
++    if desc.get().is_some() {
++        mask |= DESC_GET_FLAG;
++    }
++    if desc.set().is_some() {
++        mask |= DESC_SET_FLAG;
++    }
++    if desc.enumerable().is_some() {
++        mask |= DESC_ENUMERABLE_FLAG;
++    }
++    if desc.configurable().is_some() {
++        mask |= DESC_CONFIGURABLE_FLAG;
++    }
++    let field_count = mask.count_ones() as usize;
++    let template = context.intrinsics().templates().ordinary_object();
++    let template_shape = template.shape();
++    let base_addr = template_shape.to_addr_usize();
++    let epoch = boa_gc::sweep_epoch();
++    let shape = DESCRIPTOR_SHAPES.with(|cell| {
++        let mut cache = cell.borrow_mut();
++        for entry in cache.iter_mut() {
++            if let Some(entry) = entry
++                && entry.epoch == epoch
++                && entry.base_addr == base_addr
++                && entry.mask == mask
++                && let Some(shape) = entry.shape.upgrade()
++            {
++                return shape;
++            }
+         }
++        let shape = descriptor_object_shape(template_shape, mask);
++        let way = DESCRIPTOR_SHAPE_NEXT.with(|next| {
++            let way = usize::from(next.get()) % DESCRIPTOR_SHAPE_WAYS;
++            next.set(((way + 1) % DESCRIPTOR_SHAPE_WAYS) as u8);
++            way
++        });
++        cache[way] = Some(DescriptorShapeEntry {
++            epoch,
++            base_addr,
++            mask,
++            shape: WeakSharedShape::from(&shape),
++        });
++        shape
++    });
++    let mut storage = Vec::with_capacity(field_count);
++    if let Some(value) = desc.value() {
++        storage.push(value.clone());
++    }
++    if let Some(writable) = desc.writable() {
++        storage.push(JsValue::from(writable));
++    }
++    if let Some(get) = desc.get() {
++        storage.push(get.clone());
++    }
++    if let Some(set) = desc.set() {
++        storage.push(set.clone());
++    }
++    if let Some(enumerable) = desc.enumerable() {
++        storage.push(JsValue::from(enumerable));
+     }
++    if let Some(configurable) = desc.configurable() {
++        storage.push(JsValue::from(configurable));
++    }
++    let object = JsObject::from_shared_shape_and_data_with_storage(
++        shape,
++        crate::builtins::object::OrdinaryObject,
++        storage,
++    )
++    .upcast();
+     Ok(object.into())
+ }
+
+@@ -2101,6 +2257,11 @@ fn proxy_exotic_get_own_property_undefined_result(
+     key: &PropertyKey,
+     context: &mut InternalMethodPropertyContext<'_>,
+ ) -> JsResult<Option<PropertyDescriptor>> {
++    if ordinary_target_all_own_configurable(target)
++        && target_is_extensible_ordinary(target) == Some(true)
++    {
++        return Ok(None);
++    }
+     match ordinary_target_own_property(target, key) {
+         // a. If targetDesc is undefined, return undefined.
+         OrdinaryTargetOwnProperty::Missing => return Ok(None),
+@@ -2468,10 +2629,12 @@ fn proxy_exotic_get_own_property_validate_result(
+     // A configurable target descriptor is compatible with every complete result descriptor, and
+     // an ordinary target has no side effects in the `[[GetOwnProperty]]`/`[[IsExtensible]]` steps.
+     if target_has_ordinary_is_extensible(target)
+-        && matches!(
+-            ordinary_target_own_property(target, key),
+-            OrdinaryTargetOwnProperty::Configurable
+-        )
++        && (ordinary_target_all_own_configurable(target)
++            && target_is_extensible_ordinary(target) == Some(true)
++            || matches!(
++                ordinary_target_own_property(target, key),
++                OrdinaryTargetOwnProperty::Configurable
++            ))
+     {
+         // 12. Let resultDesc be ? ToPropertyDescriptor(trapResultObj).
+         let result_desc = trap_result_property_descriptor(&trap_result_obj, context)?;
+@@ -2584,6 +2747,11 @@ pub(crate) fn proxy_exotic_define_own_property(
+     // A configurable target descriptor is compatible with every descriptor, and an absent one
+     // needs only an extensible target and a configurable request.
+     if !matches!(desc.configurable(), Some(false)) {
++        if ordinary_target_all_own_configurable(&target)
++            && target_is_extensible_ordinary(&target) == Some(true)
++        {
++            return Ok(true);
++        }
+         match ordinary_target_own_property(&target, key) {
+             OrdinaryTargetOwnProperty::Configurable
+                 if target_has_ordinary_is_extensible(&target) =>
+@@ -2736,11 +2904,15 @@ fn finish_proxy_has_property(
+ ) -> JsResult<bool> {
+     // 8. If booleanTrapResult is false, then
+     if !boolean_trap_result {
+-        match ordinary_target_own_property(target, key) {
+-            OrdinaryTargetOwnProperty::Missing => {}
+-            OrdinaryTargetOwnProperty::Configurable
+-                if target_is_extensible_ordinary(target) == Some(true) => {}
+-            _ => proxy_exotic_has_property_check_invariants(target, key, context)?,
++        let invariant_free = ordinary_target_all_own_configurable(target)
++            && target_is_extensible_ordinary(target) == Some(true);
++        if !invariant_free {
++            match ordinary_target_own_property(target, key) {
++                OrdinaryTargetOwnProperty::Missing => {}
++                OrdinaryTargetOwnProperty::Configurable
++                    if target_is_extensible_ordinary(target) == Some(true) => {}
++                _ => proxy_exotic_has_property_check_invariants(target, key, context)?,
++            }
+         }
+     }
+
+@@ -2869,6 +3041,9 @@ fn finish_proxy_get_result(
+     trap_result: JsValue,
+     context: &mut InternalMethodPropertyContext<'_>,
+ ) -> JsResult<JsValue> {
++    if ordinary_target_all_own_configurable(target) {
++        return Ok(trap_result);
++    }
+     match ordinary_target_own_property(target, key) {
+         OrdinaryTargetOwnProperty::Missing | OrdinaryTargetOwnProperty::Configurable => {
+             return Ok(trap_result);
+@@ -3004,6 +3179,9 @@ fn finish_proxy_set_result(
+     if !boolean_trap_result {
+         return Ok(false);
+     }
++    if ordinary_target_all_own_configurable(target) {
++        return Ok(true);
++    }
+
+     match ordinary_target_own_property(target, key) {
+         OrdinaryTargetOwnProperty::Missing | OrdinaryTargetOwnProperty::Configurable => {
+@@ -3111,6 +3289,11 @@ fn finish_proxy_delete_result(
+     if !boolean_trap_result {
+         return Ok(false);
+     }
++    if ordinary_target_all_own_configurable(target)
++        && target_is_extensible_ordinary(target) == Some(true)
++    {
++        return Ok(true);
++    }
+
+     match ordinary_target_own_property(target, key) {
+         OrdinaryTargetOwnProperty::Missing => return Ok(true),
+@@ -3414,8 +3597,8 @@ fn indexed_keys_all_configurable(indexed: &IndexedProperties) -> bool {
+     }
+ }
+
+-/// Whether every named own key of an ordinary target's shape is configurable.
+-fn shape_keys_all_configurable(shape: &Shape) -> bool {
++/// Scans every named own key of a shape for the configurable attribute.
++fn scan_shape_keys_all_configurable(shape: &Shape) -> bool {
+     if let Some(shared) = shape.as_shared() {
+         let count = shared.property_count() as usize;
+         if count == 0 {
+@@ -3427,15 +3610,14 @@ fn shape_keys_all_configurable(shape: &Shape) -> bool {
+             .iter()
+             .all(|(_, slot)| slot.attributes.contains(SlotAttributes::CONFIGURABLE));
+     }
+-    for key in shape.keys() {
+-        let Some(slot) = shape.lookup(&key) else {
+-            return false;
+-        };
+-        if !slot.attributes.contains(SlotAttributes::CONFIGURABLE) {
+-            return false;
+-        }
++    if let Some(unique) = shape.as_unique() {
++        let table = unique.property_table().borrow();
++        return table
++            .keys
++            .iter()
++            .all(|(_, slot)| slot.attributes.contains(SlotAttributes::CONFIGURABLE));
+     }
+-    true
++    false
+ }
+
+ /// Proves the `ownKeys` invariant fast path: ordinary target, extensible, and every own key
+@@ -3461,7 +3643,7 @@ fn ordinary_target_is_extensible_with_all_configurable_keys(target: &JsObject) -
+     }
+     let properties = borrowed.properties();
+     if !indexed_keys_all_configurable(&properties.indexed_properties)
+-        || !shape_keys_all_configurable(&properties.shape)
++        || !shape_all_keys_configurable(&properties.shape)
+     {
+         return None;
+     }
+diff --git a/src/builtins/reflect/mod.rs b/src/builtins/reflect/mod.rs
+index 7a1dfe6..e5755a1 100644
+--- a/src/builtins/reflect/mod.rs
++++ b/src/builtins/reflect/mod.rs
+@@ -804,22 +804,42 @@ fn ordinary_own_property_keys_value(target: &JsObject, context: &Context) -> Opt
+             let table = shared.property_table().inner().borrow();
+             let limit = count.min(table.keys.len());
+             let mut elements = ThinVec::with_capacity(limit);
++            let mut saw_symbol = false;
+             for (key, _) in &table.keys[..limit] {
+                 match key {
+                     PropertyKey::String(string) => {
+                         elements.push(JsValue::new(string.clone()));
+                     }
+-                    PropertyKey::Symbol(_) => {}
++                    PropertyKey::Symbol(_) => saw_symbol = true,
+                     PropertyKey::Index(_) => return None,
+                 }
+             }
+-            for (key, _) in &table.keys[..limit] {
++            if saw_symbol {
++                for (key, _) in &table.keys[..limit] {
++                    if let PropertyKey::Symbol(symbol) = key {
++                        elements.push(JsValue::new(symbol.clone()));
++                    }
++                }
++            }
++            elements
++        } else if let Some(unique) = properties.shape.as_unique() {
++            let table = unique.property_table().borrow();
++            let mut elements = ThinVec::with_capacity(table.keys.len());
++            let mut saw_symbol = false;
++            for (key, _) in &table.keys {
+                 match key {
+-                    PropertyKey::Symbol(symbol) => {
++                    PropertyKey::String(string) => {
++                        elements.push(JsValue::new(string.clone()));
++                    }
++                    PropertyKey::Symbol(_) => saw_symbol = true,
++                    PropertyKey::Index(_) => {}
++                }
++            }
++            if saw_symbol {
++                for (key, _) in &table.keys {
++                    if let PropertyKey::Symbol(symbol) = key {
+                         elements.push(JsValue::new(symbol.clone()));
+                     }
+-                    PropertyKey::String(_) => {}
+-                    PropertyKey::Index(_) => return None,
+                 }
+             }
+             elements
