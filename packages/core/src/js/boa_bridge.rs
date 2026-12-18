@@ -380,6 +380,8 @@ const V8_LEASE_CLEAN: u32 = 32;
 const V8_LEASE_PRESENT: u32 = 32;
 const V8_LEASE_ABSENT: u32 = 64;
 const V8_LEASE_PROTO: u32 = 128;
+// Own accessor get/set ran Boa code and is never a cached value lease.
+const V8_LEASE_ACCESSOR: u32 = 1024;
 const V8_LEASE_DIRTY: u32 = 1;
 const V8_LEASE_LIVE: u32 = 2;
 const V8_LEASE_NEWVALS: u32 = 4;
@@ -1394,19 +1396,15 @@ fn prop_lease_try_negative(
     target: &JsObject,
     ctx: &mut Context,
 ) -> JsResult<Option<BoaValue>> {
-    if boa_state() & BOA_STATE_DIRTY != 0 || !prop_lease_lookup_negative(slot, key_id) {
+    if !prop_lease_lookup_negative(slot, key_id) {
         return Ok(None);
     }
-    let r = with_v8_lease(ctx, || __ks_v8_get_id_direct(slot, key_id));
-    let res = host_call_finish_get(r, Some(key_js), handle, target, ctx);
-    if boa_state() & !(BOA_STATE_LIVE | BOA_STATE_NEG) != 0 {
-        flush_dirty_boa_to_v8_if_any();
-        invalidate_value_leases();
-        invalidate_proto_cache();
-    } else {
-        bump_for_in_epoch();
+    let r = with_v8(ctx, || __ks_v8_get_id_direct(slot, key_id));
+    if !r.is_nan() {
+        maybe_drain_v8_releases();
+        return Ok(Some(BoaValue::from(r)));
     }
-    res.map(Some)
+    host_call_finish_get(r, Some(key_js), handle, target, ctx).map(Some)
 }
 
 #[inline]
@@ -1937,7 +1935,29 @@ fn flush_dirty_boa_to_v8_before_invalidate() {
 }
 
 pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
-    if boa_state() & !(BOA_STATE_LIVE | BOA_STATE_NEG) != 0 {
+    let state = boa_state();
+    if state == 0 && lease_state() == 0 {
+        bump_for_in_epoch();
+        let r = {
+            let _g = set_context_ptr(ctx as *mut Context);
+            let r = f();
+            if lease_state() != 0 {
+                flush_pending_and_bump_epoch();
+            }
+            crate::js::dom_fastpath::arm_v8_ran();
+            r
+        };
+        let post = boa_state();
+        if post & !(BOA_STATE_LIVE | BOA_STATE_NEG) != 0 {
+            flush_dirty_boa_to_v8_before_invalidate();
+            invalidate_value_leases();
+            invalidate_proto_cache();
+        } else {
+            bump_for_in_epoch();
+        }
+        return r;
+    }
+    if state & !(BOA_STATE_LIVE | BOA_STATE_NEG) != 0 {
         flush_dirty_boa_to_v8_before_invalidate();
         invalidate_value_leases();
         invalidate_proto_cache();
@@ -1945,7 +1965,8 @@ pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
         bump_for_in_epoch();
     }
     let r = with_v8_lease_core(ctx, f);
-    if boa_state() & !(BOA_STATE_LIVE | BOA_STATE_NEG) != 0 {
+    let post = boa_state();
+    if post & !(BOA_STATE_LIVE | BOA_STATE_NEG) != 0 {
         flush_dirty_boa_to_v8_before_invalidate();
         invalidate_value_leases();
         invalidate_proto_cache();
@@ -8927,15 +8948,9 @@ fn host_trap_set_named_direct(
                 if let Some(s) = value.as_string() {
                     if let Some(id) = boa_string_intern_id(&s) {
                         let (res, ran) = with_v8_flag(ctx, || {
-                            __ks_v8_set_id_direct(
-                                slot,
-                                key_id,
-                                ARG_TAG_CACHED_STR,
-                                f64::from(id),
-                            )
+                            __ks_v8_set_id_direct(slot, key_id, ARG_TAG_CACHED_STR, f64::from(id))
                         });
-                        let extra = BRIDGE_RET_META[V8_LEASE_EXTRA_WORD].load(Ordering::Relaxed);
-                        return finish_host_set_id(slot, key_id, res, ran, extra, ctx);
+                        return finish_host_set_id(slot, key_id, res, ran, 0, ctx);
                     }
                     let eligible = match s.as_str().variant() {
                         JsStrVariant::Latin1(bytes) if bytes.is_ascii() => {
@@ -8963,8 +8978,7 @@ fn host_trap_set_named_direct(
                         }
                         __ks_v8_set_id_str_buf_direct(slot, key_id, send_flag)
                     });
-                    let extra = BRIDGE_RET_META[V8_LEASE_EXTRA_WORD].load(Ordering::Relaxed);
-                    return finish_host_set_id(slot, key_id, res, ran, extra, ctx);
+                    return finish_host_set_id(slot, key_id, res, ran, 0, ctx);
                 }
                 let scalar = match value.variant() {
                     JsVariant::Undefined => Some((HOST_TAG_UNDEFINED, 0.0)),
@@ -8979,8 +8993,7 @@ fn host_trap_set_named_direct(
                     let (res, ran) = with_v8_flag(ctx, || {
                         __ks_v8_set_id_direct(slot, key_id, tag, num)
                     });
-                    let extra = BRIDGE_RET_META[V8_LEASE_EXTRA_WORD].load(Ordering::Relaxed);
-                    return finish_host_set_id(slot, key_id, res, ran, extra, ctx);
+                    return finish_host_set_id(slot, key_id, res, ran, 0, ctx);
                 }
             }
             return if checked_lease {
@@ -12398,7 +12411,12 @@ fn finish_accessor_get(
         }
         None => Ok(BoaValue::undefined()),
     };
-    shim_get_value_ret(res, false, handle, ctx)
+    let ok = res.is_ok();
+    let out = shim_get_value_ret(res, false, handle, ctx);
+    if ok {
+        BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(V8_LEASE_ACCESSOR, Ordering::Relaxed);
+    }
+    out
 }
 
 fn finish_accessor_set(
@@ -13660,7 +13678,8 @@ fn shim_set_id_value_ctx(
                 if let Some(desc) = own_desc_by_key_id(o, key_id, &JsValue::UNDEFINED, ctx) {
                     if desc.is_accessor_descriptor() {
                         let (_getter, setter) = accessor_parts(&desc);
-                        return finish_accessor_set(o, setter, bv, ctx).map(|ok| (ok, 0));
+                        return finish_accessor_set(o, setter, bv, ctx)
+                            .map(|ok| (ok, V8_LEASE_ACCESSOR));
                     }
                 }
             } else if entry.attrs & PROP_ATTR_WRITABLE != 0
@@ -13689,7 +13708,8 @@ fn shim_set_id_value_ctx(
             if desc.is_accessor_descriptor() {
                 prop_ic_record_accessor(o, key_id);
                 let (_getter, setter) = accessor_parts(&desc);
-                return finish_accessor_set(o, setter, bv, ctx).map(|ok| (ok, 0));
+                return finish_accessor_set(o, setter, bv, ctx)
+                    .map(|ok| (ok, V8_LEASE_ACCESSOR));
             }
         }
     }
@@ -13730,15 +13750,18 @@ pub(crate) fn bridge_shim_set_id(handle: f64, key_id: u32, val_tag: u32, val_num
 
 // Number-only V8->Boa set export: skips tag decoding for the common scalar store.
 pub(crate) fn bridge_shim_set_num_id(handle: f64, key_id: u32, val_num: f64) -> u32 {
-    shim_set_status(
-        with_context_keep_lease(|ctx| {
-            let Some(o) = get_boa(handle as u64) else {
-                return Ok((false, 0));
-            };
-            shim_set_id_value_ctx(&o, key_id, BoaValue::from(val_num), ctx)
-        })
-        .map(|r| r.map(|(ok, _)| ok)),
-    )
+    let res = with_context_keep_lease(|ctx| {
+        let Some(o) = get_boa(handle as u64) else {
+            return Ok((false, 0));
+        };
+        shim_set_id_value_ctx(&o, key_id, BoaValue::from(val_num), ctx)
+    });
+    let flags = match &res {
+        Some(Ok((_, flags))) => *flags,
+        _ => 0,
+    };
+    BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(flags, Ordering::Relaxed);
+    shim_set_status(res.map(|r| r.map(|(ok, _)| ok)))
 }
 
 pub(crate) fn bridge_set_id_str_id(handle: f64, key_id: u32, str_id: u32) -> u32 {

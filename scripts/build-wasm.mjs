@@ -2613,11 +2613,9 @@ function __ks_v8_set_id_direct(slot, keyId, tag, num) {
   __ksRecentDirectCall = true;
   __ksHostVal = undefined;
   try {
-    const ok = __ksReflectSet(
-      __ksV8Mirror[slot],
-      __ksBoaKeys[keyId],
-      __ksSetVal(tag, num),
-    ) ? 1 : 0;
+    const value =
+      tag === 4 ? num : tag === 15 ? __ksIdToStr[num] : __ksSetVal(tag, num);
+    const ok = __ksReflectSet(__ksV8Mirror[slot], __ksBoaKeys[keyId], value) ? 1 : 0;
     const meta = __ksMetaIdx();
     const mem = getUint32ArrayMemory0();
     mem[meta + 4] = 1;
@@ -3403,7 +3401,8 @@ function __ksBridgeTrapGet(target, key, recv) {
           if (lease.flags !== null && (key.length > 3 || key < "0" || key >= ":")) {
             const keyId = __ksKeyIdObj[key];
             if (keyId !== undefined) {
-              const kind = lease.flags[keyId] & 3;
+              const fl = lease.flags[keyId];
+              const kind = fl & 3;
               if (kind === 1) {
                 if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
                 return lease.vals[keyId];
@@ -3414,6 +3413,61 @@ function __ksBridgeTrapGet(target, key, recv) {
                   if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
                   return m;
                 }
+              }
+              if (kind === 0 && (fl & 128) !== 0) {
+                if (__ksDirtyLeaseCount !== 0) __ksFlushDirtyLeases();
+                const r = __ksShimGetId(handle, keyId);
+                const mem = getUint32ArrayMemory0();
+                const leaseFlags = mem[metaIdx + 4];
+                if ((leaseFlags & 1024) !== 0) {
+                  if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+                  if ((leaseFlags & 32) === 0 && __ksBoaLeaseLive) {
+                    if (r !== r && (mem[metaIdx + 2] & 15) === 11) {
+                      const value = __ksV8Ret(r);
+                      __ksPrehydrateSlowRead(handle);
+                      __ksFlushBoaLeases();
+                      return value;
+                    }
+                    __ksFlushBoaLeases();
+                  }
+                  const v = __ksV8Ret(r);
+                  __ksPrehydrateSlowRead(handle);
+                  return v;
+                }
+                lease.flags[keyId] = fl & ~128;
+                let kindOut = 0;
+                let leaseVal = 0;
+                if ((leaseFlags & 1) !== 0) {
+                  if (r !== r) {
+                    const w0 = mem[metaIdx + 2];
+                    if ((w0 & 15) === 6) {
+                      kindOut = 2;
+                      leaseVal = mem[metaIdx + 3] + (w0 >>> 4) * 4294967296;
+                    } else if ((w0 & 15) === 12) {
+                      const buf = mem[metaIdx + 3] >>> 2;
+                      kindOut = 2;
+                      leaseVal = mem[buf + 4] + mem[buf + 5] * 4294967296;
+                    } else {
+                      kindOut = 1;
+                    }
+                  } else {
+                    kindOut = 1;
+                  }
+                } else if ((leaseFlags & 32) === 0 && __ksBoaLeaseLive) {
+                  if (r !== r && (mem[metaIdx + 2] & 15) === 11) {
+                    const value = __ksV8Ret(r);
+                    __ksPrehydrateSlowRead(handle);
+                    __ksFlushBoaLeases();
+                    return value;
+                  }
+                  __ksFlushBoaLeases();
+                }
+                const v = __ksV8Ret(r);
+                if (kindOut !== 0 && curEpoch === getUint32ArrayMemory0()[metaIdx + 6]) {
+                  __ksLeaseRecord(handle, keyId, kindOut, kindOut === 2 ? leaseVal : v, leaseFlags);
+                }
+                __ksPrehydrateSlowRead(handle);
+                return v;
               }
             }
           }
@@ -3526,6 +3580,21 @@ function __ksBridgeTrapGet(target, key, recv) {
         }
         __ksFlushBoaLeases();
       }
+      if ((leaseFlags & 1024) !== 0 && (leaseFlags & 1) === 0 && !isFn) {
+        const ml = __ksLeaseEnsure(handle);
+        if (ml !== null) {
+          __ksLeaseMaps(ml);
+          const cur = ml.flags[keyId];
+          if (cur === undefined) {
+            if (ml.count < __ksBoaLeaseMaxKeys) {
+              ml.count += 1;
+              ml.flags[keyId] = 128;
+            }
+          } else if ((cur & 3) === 0) {
+            ml.flags[keyId] = cur | 128;
+          }
+        }
+      }
       const v = __ksV8Ret(r);
       if (kind !== 0 && epochBefore === getUint32ArrayMemory0()[metaIdx + 6]) {
         __ksLeaseRecord(handle, keyId, kind, kind === 2 ? leaseVal : v, leaseFlags);
@@ -3594,6 +3663,67 @@ function __ksBridgeTrapSet(target, key, val, recv) {
   const lease = __ksLeaseForHandle(handle);
   if (lease !== undefined && lease.newVals !== null) {
     lease.newVals = null;
+  }
+  if (!isFn && !inherited && typeof key === "string" && lease !== undefined &&
+      lease.flags !== null) {
+    const metaIdx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
+    if (lease.epoch === getUint32ArrayMemory0()[metaIdx + 6]) {
+      const mk = __ksKeyIdObj[key];
+      if (mk !== undefined && (lease.flags[mk] & 128) !== 0) {
+        if (typeof val === "number") {
+          if (__ksProtoMethodLeaseCount !== 0) __ksInvalidateOtherLeases(handle);
+          __ksFlushBoaLeases();
+          const r =
+            __ksShimSetNumId !== null
+              ? __ksShimSetNumId(handle, mk, val)
+              : __ksShimSetId(handle, mk, 4, val);
+          if (r === 2) throw ks_bridge_take_ret();
+          if (r === 1) {
+            const mem = getUint32ArrayMemory0();
+            if ((mem[metaIdx + 4] & 1024) === 0) lease.flags[mk] = lease.flags[mk] & ~128;
+          }
+          return r === 1;
+        }
+        if (typeof val === "string") {
+          if (__ksProtoMethodLeaseCount !== 0) __ksInvalidateOtherLeases(handle);
+          if (__ksDirtyLeaseCount !== 0) __ksFlushBoaLeases();
+          const epochBefore = getUint32ArrayMemory0()[metaIdx + 6];
+          const sid = __ksMapGetFn(__ksStrToId, val);
+          let r;
+          if (sid !== undefined) {
+            r = __ksSetIdStrId(handle, mk, sid);
+          } else if (val.length > 0 && val.length <= 2048) {
+            const flag = __ksEncodeString(val);
+            if (flag !== 0) {
+              r =
+                __ksShimSetStrBufId !== null
+                  ? __ksShimSetStrBufId(handle, mk, flag)
+                  : __ksSetIdStrBuf(handle, mk, flag);
+            }
+          }
+          if (r !== undefined) {
+            const mem = getUint32ArrayMemory0();
+            const leaseFlags = mem[metaIdx + 4];
+            if (r === 2) {
+              if (leaseFlags === 0 && __ksBoaLeaseLive) __ksFlushBoaLeases();
+              throw ks_bridge_take_ret();
+            }
+            if (r === 1 && (leaseFlags & 1024) !== 0) {
+              if (__ksBoaLeaseLive) __ksFlushBoaLeases();
+              return true;
+            }
+            if ((leaseFlags & 1024) === 0) lease.flags[mk] = lease.flags[mk] & ~128;
+            if (r === 1 && leaseFlags !== 0 && mem[metaIdx + 6] === epochBefore) {
+              if (__ksBoaLeaseInherited) __ksFlushBoaLeases();
+              __ksLeaseRecord(handle, mk, 1, val, leaseFlags);
+            } else if (r === 1 && leaseFlags === 0 && __ksBoaLeaseLive) {
+              __ksFlushBoaLeases();
+            }
+            return r === 1;
+          }
+        }
+      }
+    }
   }
   let indexFallback = false;
   if (!isFn && !inherited && typeof key === "string" && key.length > 0 && key.length <= 3) {
@@ -3671,11 +3801,27 @@ function __ksBridgeTrapSet(target, key, val, recv) {
   if (__ksProtoMethodLeaseCount !== 0) __ksInvalidateOtherLeases(handle);
   if (ownLeaseable && typeof val === "number") {
     __ksFlushBoaLeases();
+    const metaIdx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
     const r =
       __ksShimSetNumId !== null
         ? __ksShimSetNumId(handle, keyId, val)
         : __ksShimSetId(handle, keyId, 4, val);
     if (r === 2) throw ks_bridge_take_ret();
+    if (r === 1 && (getUint32ArrayMemory0()[metaIdx + 4] & 1024) !== 0) {
+      const ml = __ksLeaseEnsure(handle);
+      if (ml !== null) {
+        __ksLeaseMaps(ml);
+        const cur = ml.flags[keyId];
+        if (cur === undefined) {
+          if (ml.count < __ksBoaLeaseMaxKeys) {
+            ml.count += 1;
+            ml.flags[keyId] = 128;
+          }
+        } else if ((cur & 3) === 0) {
+          ml.flags[keyId] = cur | 128;
+        }
+      }
+    }
     return r === 1;
   }
   if (keyId !== 0 && !inherited && !isNew && typeof val === "string") {
@@ -3701,6 +3847,23 @@ function __ksBridgeTrapSet(target, key, val, recv) {
       if (r === 2) {
         if (leaseFlags === 0 && __ksBoaLeaseLive) __ksFlushBoaLeases();
         throw ks_bridge_take_ret();
+      }
+      if (r === 1 && (leaseFlags & 1024) !== 0) {
+        if (__ksBoaLeaseLive) __ksFlushBoaLeases();
+        const ml = __ksLeaseEnsure(handle);
+        if (ml !== null) {
+          __ksLeaseMaps(ml);
+          const cur = ml.flags[keyId];
+          if (cur === undefined) {
+            if (ml.count < __ksBoaLeaseMaxKeys) {
+              ml.count += 1;
+              ml.flags[keyId] = 128;
+            }
+          } else if ((cur & 3) === 0) {
+            ml.flags[keyId] = cur | 128;
+          }
+        }
+        return true;
       }
       if (r === 1 && leaseFlags !== 0 && mem[metaIdx + 6] === epochBefore) {
         if (__ksBoaLeaseInherited) __ksFlushBoaLeases();
