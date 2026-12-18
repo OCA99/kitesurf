@@ -169,7 +169,7 @@ fn geometry_without_max_coord(geometry: Vec<(NodeId, String)>) -> Vec<(NodeId, V
         .collect()
 }
 
-fn is_evicted(dom: &DomHandle, id: &str) -> bool {
+pub(super) fn is_evicted(dom: &DomHandle, id: &str) -> bool {
     let doc = dom.doc.borrow();
     let base = doc.as_ref();
     let id = base.get_element_by_id(id).expect("element exists");
@@ -223,6 +223,32 @@ fn evict_after_grace(dom: &DomHandle) {
             .as_mut()
             .evict_offscreen_inline_layouts();
     }
+}
+
+/// In `sideways-lr` with `direction: ltr`, the inline axis runs bottom to top,
+/// so the span's start margin is `margin-bottom`. Rebuilding the evicted root
+/// must keep that 40px spacer rather than resolving the start margin to top.
+#[test]
+fn rebuilt_sideways_lr_margin_spacer_matches_live_layout() {
+    let html = r#"<!DOCTYPE html><html><body style="margin:0">
+        <div style="height:5000px"></div>
+        <p id="p" style="margin:0;writing-mode:sideways-lr;direction:ltr;height:200px">
+          <span style="margin-bottom:40px">hello</span>
+        </p>
+    </body></html>"#;
+    let keep = setup_with(html, None);
+    let evict = setup_with(html, Some(2.0));
+    assert!(is_evicted(&evict, "p"), "the far paragraph starts evicted");
+    let keep_geometry = geometry(keep.doc.borrow().as_ref());
+    assert!(
+        keep_geometry[0].1.contains("width: 40.0"),
+        "precondition: the live layout has the 40px start spacer"
+    );
+    assert_eq!(
+        keep_geometry,
+        geometry(evict.doc.borrow().as_ref()),
+        "the rebuilt root differs from a live layout"
+    );
 }
 
 #[test]
