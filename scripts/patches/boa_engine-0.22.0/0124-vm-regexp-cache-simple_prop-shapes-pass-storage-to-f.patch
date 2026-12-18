@@ -1,0 +1,358 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 05:22:12 +0000
+Subject: [PATCH] vm,regexp: cache simple_prop shapes, pass storage to
+ float_leaf and move replacer args
+
+---
+ src/builtins/regexp/mod.rs   |   2 +-
+ src/builtins/regexp/tests.rs |  31 +++++++
+ src/vm/float_leaf.rs         |  11 +--
+ src/vm/simple_prop.rs        | 174 +++++++++++++++++++++++++++++++----
+ 4 files changed, 195 insertions(+), 23 deletions(-)
+
+diff --git a/src/builtins/regexp/mod.rs b/src/builtins/regexp/mod.rs
+index b985c45..00d65dd 100644
+--- a/src/builtins/regexp/mod.rs
++++ b/src/builtins/regexp/mod.rs
+@@ -5034,7 +5034,7 @@ fn call_replacer(
+             start.into(),
+             source.clone_ref().into(),
+         ];
+-        let value = callable.call(&JsValue::undefined(), &args, context)?;
++        let value = callable.call_with_owned_args(JsValue::undefined(), args, context)?;
+         return value.to_string(context);
+     }
+     if capture_count <= 4 && named_groups.is_none() {
+diff --git a/src/builtins/regexp/tests.rs b/src/builtins/regexp/tests.rs
+index 377d4ac..7b79d16 100644
+--- a/src/builtins/regexp/tests.rs
++++ b/src/builtins/regexp/tests.rs
+@@ -10,6 +10,37 @@ use boa_macros::js_str;
+ use boa_parser::lexer::regex::RegExpFlags;
+ use indoc::indoc;
+
++#[test]
++fn functional_replace_preserves_callback_effects() {
++    run_test_actions([TestAction::assert(
++        r#"
++        (() => {
++            const re = /[0-9]+/g;
++            const calls = [];
++            const result = "a1b22".replace(re, function (match, offset, input) {
++                "use strict";
++                calls.push([this === undefined, match, offset, input, re.lastIndex]);
++                re.lastIndex = 17;
++                return { toString() { return match.replace(/[0-9]/g, () => "x"); } };
++            });
++            if (result !== "axbxx" || re.lastIndex !== 17 ||
++                JSON.stringify(calls) !== '[[true,"1",1,"a1b22",0],[true,"22",3,"a1b22",17]]')
++                return false;
++            const error = {};
++            let seen = 0;
++            try {
++                "1 2".replace(/[0-9]/g, () => { seen++; throw error; });
++                return false;
++            } catch (e) {
++                if (e !== error || seen !== 1) return false;
++            }
++            return "a1".replace(/([0-9])/, (match, capture, offset, input) =>
++                match + capture + offset + input) === "a111a1";
++        })()
++        "#,
++    )]);
++}
++
+ #[test]
+ fn ignore_case_ascii_class_matches_general_path() {
+     assert!(super::FastClass::parse(js_str!("[a-z]+"), RegExpFlags::IGNORE_CASE).is_some());
+diff --git a/src/vm/float_leaf.rs b/src/vm/float_leaf.rs
+index c65c170..a61f0bc 100644
+--- a/src/vm/float_leaf.rs
++++ b/src/vm/float_leaf.rs
+@@ -1215,12 +1215,11 @@ fn construct_object(
+         ShapeLookup::Hit(None) => return None,
+         ShapeLookup::Miss => arm_construct_shape(plan, &prototype, context)?,
+     };
+-    let object = JsObject::from_shared_shape_and_data(shape, OrdinaryObject);
+-    {
+-        let mut borrowed = object.borrow_mut();
+-        borrowed.properties_mut().storage = exec.storage;
+-    }
+-    let object = object.upcast();
++    #[cfg(ks_boa_counts)]
++    crate::ks_counts::objects(1);
++    let object =
++        JsObject::from_shared_shape_and_data_with_storage(shape, OrdinaryObject, exec.storage)
++            .upcast();
+     #[cfg(test)]
+     CTOR_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
+     Some(object)
+diff --git a/src/vm/simple_prop.rs b/src/vm/simple_prop.rs
+index fdec7fb..2853175 100644
+--- a/src/vm/simple_prop.rs
++++ b/src/vm/simple_prop.rs
+@@ -19,7 +19,7 @@ use crate::realm::Realm;
+ use crate::string::StaticJsStrings;
+ use crate::{JsResult, js_string};
+ use boa_ast::scope::{BindingLocator, BindingLocatorScope};
+-use std::cell::RefCell;
++use std::cell::{Cell, RefCell};
+
+ const MAX_REGISTERS: usize = 16;
+ const REG_MASK: usize = MAX_REGISTERS - 1;
+@@ -85,6 +85,14 @@ struct Step {
+     b: u8,
+ }
+
++struct ShapeCache {
++    epoch: Cell<u32>,
++    addrs: [Cell<usize>; 2],
++    slots: [[Cell<u16>; MAX_NAMES]; 2],
++    writable: [Cell<u8>; 2],
++    next: Cell<usize>,
++}
++
+ pub(super) struct SimplePropPlan {
+     steps: [Step; MAX_STEPS],
+     constants: [i32; MAX_CONSTANTS],
+@@ -99,6 +107,7 @@ pub(super) struct SimplePropPlan {
+     uses_math: bool,
+     name_write_mask: u8,
+     str_const: Option<Box<JsString>>,
++    shape_cache: ShapeCache,
+ }
+
+ const SIMPLE_CACHE_SLOTS: usize = 32;
+@@ -158,6 +167,13 @@ fn new_plan() -> Box<SimplePropPlan> {
+         uses_math: false,
+         name_write_mask: 0,
+         str_const: None,
++        shape_cache: ShapeCache {
++            epoch: Cell::new(0),
++            addrs: [const { Cell::new(0) }; 2],
++            slots: [const { [const { Cell::new(u16::MAX) }; MAX_NAMES] }; 2],
++            writable: [const { Cell::new(0) }; 2],
++            next: Cell::new(0),
++        },
+     })
+ }
+
+@@ -244,6 +260,62 @@ fn prop_slot_direct(
+     guard.shape().lookup(&PropertyKey::String(name))
+ }
+
++#[inline]
++fn cached_prop_slot(
++    code: &CodeBlock,
++    plan: &SimplePropPlan,
++    ic: u8,
++    cache_index: u8,
++    guard: &RefMut<'_, ErasedObject>,
++    write: bool,
++) -> Option<u32> {
++    let index = usize::from(cache_index);
++    let shape = guard.shape();
++    // Shared layouts are immutable; the sweep epoch prevents address reuse.
++    if index >= MAX_NAMES || !shape.is_shared() {
++        let slot = prop_slot(code, ic, guard)?;
++        return (!write || slot.attributes.contains(SlotAttributes::WRITABLE)).then_some(slot.index);
++    }
++    let cache = &plan.shape_cache;
++    let epoch = boa_gc::sweep_epoch();
++    if cache.epoch.get() != epoch {
++        cache.addrs[0].set(0);
++        cache.addrs[1].set(0);
++        cache.epoch.set(epoch);
++    }
++    let addr = shape.to_addr_usize();
++    let way = if cache.addrs[0].get() == addr {
++        0
++    } else if cache.addrs[1].get() == addr {
++        1
++    } else {
++        let way = cache.next.get();
++        cache.next.set(way ^ 1);
++        cache.addrs[way].set(addr);
++        for slot in &cache.slots[way] {
++            slot.set(u16::MAX);
++        }
++        cache.writable[way].set(0);
++        way
++    };
++    let cached = cache.slots[way][index].get();
++    if cached != u16::MAX {
++        return (!write || cache.writable[way].get() & (1 << index) != 0)
++            .then_some(u32::from(cached));
++    }
++    let slot = prop_slot(code, ic, guard)?;
++    let writable = slot.attributes.contains(SlotAttributes::WRITABLE);
++    if let Ok(cached) = u16::try_from(slot.index)
++        && cached != u16::MAX
++    {
++        cache.slots[way][index].set(cached);
++        if writable {
++            cache.writable[way].set(cache.writable[way].get() | (1 << index));
++        }
++    }
++    (!write || writable).then_some(slot.index)
++}
++
+ #[inline(never)]
+ fn binding_live_fn() -> fn(&mut Context, &BindingLocator) -> JsResult<Option<JsValue>> {
+     Context::get_binding_live
+@@ -946,6 +1018,31 @@ pub(super) fn build_simple_prop_plan(code: &CodeBlock) -> Option<Box<SimplePropP
+         kept += 1;
+     }
+     plan.step_count = kept as u8;
++    let mut property_ics = [0u8; MAX_NAMES];
++    let mut property_count = 0usize;
++    for step in &mut plan.steps[..kept] {
++        if !matches!(step.op, OP_GET | OP_GET_SLOT | OP_SET) {
++            continue;
++        }
++        let index = property_ics[..property_count]
++            .iter()
++            .position(|ic| *ic == step.a)
++            .or_else(|| {
++                if property_count == MAX_NAMES {
++                    return None;
++                }
++                let index = property_count;
++                property_ics[index] = step.a;
++                property_count += 1;
++                Some(index)
++            })
++            .map_or(u8::MAX, |index| index as u8);
++        if step.op == OP_SET {
++            step.dst = index;
++        } else {
++            step.b = index;
++        }
++    }
+     Some(plan)
+ }
+
+@@ -1033,10 +1130,10 @@ fn run_plan(
+             }
+             OP_GET => {
+                 let guard = guard.as_deref_mut()?;
+-                let slot = prop_slot(code, step.a, guard)?;
++                let slot = cached_prop_slot(code, plan, step.a, step.b, guard, false)?;
+                 let mut value = None;
+                 for index in 0..exec.len {
+-                    if exec.slots[index] == slot.index {
++                    if exec.slots[index] == slot {
+                         value = Some(exec.vals[index]);
+                         break;
+                     }
+@@ -1046,15 +1143,15 @@ fn run_plan(
+                     None => guard
+                         .properties()
+                         .storage
+-                        .get(slot.index as usize)?
++                        .get(slot as usize)?
+                         .as_integer32()?,
+                 };
+                 exec.regs[dst] = value;
+             }
+             OP_GET_SLOT => {
+                 let guard = guard.as_deref_mut()?;
+-                let slot = prop_slot(code, step.a, guard)?;
+-                exec.regs[dst] = i32::try_from(slot.index).ok()?;
++                let slot = cached_prop_slot(code, plan, step.a, step.b, guard, false)?;
++                exec.regs[dst] = i32::try_from(slot).ok()?;
+             }
+             OP_STR_EQ | OP_STR_NEQ => {
+                 let slot_index = u32::try_from(exec.regs[usize::from(step.a) & REG_MASK]).ok()?;
+@@ -1077,28 +1174,27 @@ fn run_plan(
+             }
+             OP_SET => {
+                 let guard = guard.as_deref_mut()?;
+-                let slot = prop_slot(code, step.a, guard)?;
+-                if !slot.attributes.contains(SlotAttributes::WRITABLE)
+-                    || guard
+-                        .properties()
+-                        .storage
+-                        .get(slot.index as usize)?
+-                        .as_integer32()
+-                        .is_none()
++                let slot = cached_prop_slot(code, plan, step.a, step.dst, guard, true)?;
++                if guard
++                    .properties()
++                    .storage
++                    .get(slot as usize)?
++                    .as_integer32()
++                    .is_none()
+                 {
+                     return None;
+                 }
+                 let value = exec.regs[usize::from(step.b) & REG_MASK];
+                 let mut found = false;
+                 for index in 0..exec.len {
+-                    if exec.slots[index] == slot.index {
++                    if exec.slots[index] == slot {
+                         exec.vals[index] = value;
+                         found = true;
+                         break;
+                     }
+                 }
+                 if !found {
+-                    exec.slots[exec.len] = slot.index;
++                    exec.slots[exec.len] = slot;
+                     exec.vals[exec.len] = value;
+                     exec.len += 1;
+                 }
+@@ -1474,6 +1570,52 @@ mod tests {
+         assert!(test_hits() > 0);
+     }
+
++    #[test]
++    fn cached_shapes_follow_mutations_and_gc() {
++        test_reset();
++        let mut context = Context::default();
++        let setup = r#"
++            globalThis.update = function (o) {
++              o.value = (o.value + o.a) & 65535;
++              return o.value;
++            };
++            globalThis.obj = { value: 1, a: 2 };
++            for (let i = 0; i < 20; i++) update(obj);
++            obj.value === 41;
++        "#;
++        assert!(context.eval(crate::Source::from_bytes(setup)).unwrap().to_boolean());
++        assert!(test_hits() > 0);
++        boa_gc::force_collect();
++        let mutations = r#"
++            (function () {
++              if (update(obj) !== 43) return false;
++              delete obj.value;
++              if (update(obj) !== 0 || obj.value !== 0) return false;
++              let seen = 0;
++              Object.defineProperty(obj, "value", {
++                configurable: true,
++                get() { return 5; },
++                set(v) { seen = v; }
++              });
++              if (update(obj) !== 5 || seen !== 7) return false;
++              Object.defineProperty(obj, "value", {
++                configurable: true, writable: false, value: 9
++              });
++              if (update(obj) !== 9 || obj.value !== 9) return false;
++              const frozen = Object.freeze({ value: 3, a: 2 });
++              if (update(frozen) !== 3 || frozen.value !== 3) return false;
++              const other = { a: 4, value: 10 };
++              return update(other) === 14 && other.value === 14;
++            })()
++        "#;
++        assert!(
++            context
++                .eval(crate::Source::from_bytes(mutations))
++                .unwrap()
++                .to_boolean()
++        );
++    }
++
+     #[test]
+     fn edge_cases_fall_back_cleanly() {
+         run_test_actions([TestAction::assert(

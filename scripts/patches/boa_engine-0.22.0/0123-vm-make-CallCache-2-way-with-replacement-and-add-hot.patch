@@ -1,0 +1,398 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 05:22:11 +0000
+Subject: [PATCH] vm: make CallCache 2-way with replacement and add hot opcode
+ shortcuts
+
+---
+ src/vm/call_cache.rs        | 133 +++++++++++++++++++++++++++---------
+ src/vm/mod.rs               |  73 ++++++++++++++++++++
+ src/vm/opcode/define/mod.rs |  21 ++++++
+ src/vm/opcode/switch/mod.rs |  28 ++++++++
+ src/vm/opcode/value/mod.rs  |  16 +++++
+ 5 files changed, 238 insertions(+), 33 deletions(-)
+
+diff --git a/src/vm/call_cache.rs b/src/vm/call_cache.rs
+index c7097c9..30091cf 100644
+--- a/src/vm/call_cache.rs
++++ b/src/vm/call_cache.rs
+@@ -26,8 +26,7 @@ pub(crate) fn test_reset() {
+     CALL_CACHE_HITS.with(|hits| hits.set(0));
+ }
+
+-/// Number of direct-mapped slots; a collision leaves both callees on the slow path.
+-const CALL_CACHE_SLOTS: usize = 32;
++const CALL_CACHE_SETS: usize = 128;
+
+ const CALL_LEXICAL: u8 = 1 << 0;
+ const CALL_SLOPPY: u8 = 1 << 1;
+@@ -115,30 +114,41 @@ const CALL_HASH: usize = 0x9E37_79B9;
+
+ #[inline]
+ fn slot_index(callee_addr: usize) -> usize {
+-    const { assert!(CALL_CACHE_SLOTS.is_power_of_two()) };
++    const { assert!(CALL_CACHE_SETS.is_power_of_two()) };
+     let mixed = callee_addr.wrapping_mul(CALL_HASH);
+-    (mixed >> (usize::BITS - CALL_CACHE_SLOTS.trailing_zeros())) as usize
++    (mixed >> (usize::BITS - CALL_CACHE_SETS.trailing_zeros())) as usize
+ }
+
+-/// A fixed direct-mapped table of monomorphic callee entries.
++#[derive(Debug)]
++struct CallCacheSet {
++    entries: [CallCacheEntry; 2],
++    victim: usize,
++}
++
++impl CallCacheSet {
++    fn new() -> Self {
++        Self {
++            entries: [CallCacheEntry::EMPTY, CallCacheEntry::EMPTY],
++            victim: 0,
++        }
++    }
++}
++
++/// A bounded two-way table of monomorphic callee entries.
+ #[derive(Debug)]
+ pub(crate) struct CallCache {
+-    slots: [CallCacheEntry; CALL_CACHE_SLOTS],
+-    armed: bool,
++    sets: Option<Box<[CallCacheSet; CALL_CACHE_SETS]>>,
+ }
+
+ impl CallCache {
+     pub(crate) fn new() -> Self {
+-        Self {
+-            slots: std::array::from_fn(|_| CallCacheEntry::EMPTY),
+-            armed: false,
+-        }
++        Self { sets: None }
+     }
+
+     /// Whether any callee has been cached; false lets simple-only programs skip lookups.
+     #[inline]
+     pub(crate) const fn is_armed(&self) -> bool {
+-        self.armed
++        self.sets.is_some()
+     }
+
+     /// Restores the entry for `callee_addr` when it was armed under the same epoch and realm.
+@@ -149,13 +159,12 @@ impl CallCache {
+         realm_addr: usize,
+         epoch: u32,
+     ) -> Option<CachedCall> {
+-        let entry = &self.slots[slot_index(callee_addr)];
+-        if entry.callee_addr != callee_addr
+-            || entry.realm_addr != realm_addr
+-            || entry.epoch != epoch
+-        {
+-            return None;
+-        }
++        let set = &self.sets.as_ref()?[slot_index(callee_addr)];
++        let entry = set.entries.iter().find(|entry| {
++            entry.callee_addr == callee_addr
++                && entry.realm_addr == realm_addr
++                && entry.epoch == epoch
++        })?;
+         let code = entry.code.as_ref()?.upgrade()?;
+         let environments = entry.environments.upgrade()?;
+         let script_or_module = match &entry.script_or_module {
+@@ -173,7 +182,7 @@ impl CallCache {
+         })
+     }
+
+-    /// Records a fast call's handles in an empty or stale slot.
++    /// Records a fast call's handles, replacing a collision when necessary.
+     #[allow(clippy::too_many_arguments)]
+     #[inline]
+     pub(crate) fn arm(
+@@ -189,19 +198,33 @@ impl CallCache {
+         is_sloppy: bool,
+         has_function_scope: bool,
+     ) {
+-        let entry = &mut self.slots[slot_index(callee_addr)];
+-        if entry.callee_addr != 0
+-            && entry.epoch == epoch
+-            && entry.callee_addr != callee_addr
+-        {
+-            return;
+-        }
+-        if entry.callee_addr == callee_addr
+-            && entry.realm_addr == realm_addr
+-            && entry.epoch == epoch
+-        {
++        let sets = self.sets.get_or_insert_with(|| {
++            (0..CALL_CACHE_SETS)
++                .map(|_| CallCacheSet::new())
++                .collect::<Vec<_>>()
++                .into_boxed_slice()
++                .try_into()
++                .expect("call cache has a fixed number of sets")
++        });
++        let set = &mut sets[slot_index(callee_addr)];
++        if set.entries.iter().any(|entry| {
++            entry.callee_addr == callee_addr
++                && entry.realm_addr == realm_addr
++                && entry.epoch == epoch
++        }) {
+             return;
+         }
++        let index = set
++            .entries
++            .iter()
++            .position(|entry| {
++                entry.callee_addr == 0 || entry.epoch != epoch || entry.callee_addr == callee_addr
++            })
++            .unwrap_or_else(|| {
++                let victim = set.victim;
++                set.victim ^= 1;
++                victim
++            });
+         let mut flags = 0u8;
+         if lexical_this {
+             flags |= CALL_LEXICAL;
+@@ -212,7 +235,7 @@ impl CallCache {
+         if has_function_scope {
+             flags |= CALL_HAS_FUNCTION_SCOPE;
+         }
+-        *entry = CallCacheEntry {
++        set.entries[index] = CallCacheEntry {
+             callee_addr,
+             realm_addr,
+             epoch,
+@@ -222,6 +245,50 @@ impl CallCache {
+             register_count,
+             flags,
+         };
+-        self.armed = true;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::JsString;
++
++    #[test]
++    fn collisions_replace_entries_without_crossing_epoch_or_realm() {
++        let mut cache = CallCache::new();
++        let code = Gc::new(CodeBlock::new(JsString::from("cache"), 0, false));
++        let environments = EnvironmentStack::new();
++        let addresses: Vec<_> = (1..100_000)
++            .filter(|&address| slot_index(address) == slot_index(1))
++            .take(3)
++            .collect();
++        assert_eq!(addresses.len(), 3);
++        let arm = |cache: &mut CallCache, address, realm, epoch| {
++            cache.arm(
++                address,
++                realm,
++                epoch,
++                &code,
++                &environments,
++                &None,
++                2,
++                false,
++                false,
++                false,
++            );
++        };
++        arm(&mut cache, addresses[0], 10, 20);
++        arm(&mut cache, addresses[1], 10, 20);
++        assert!(cache.get(addresses[0], 10, 20).is_some());
++        assert!(cache.get(addresses[1], 10, 20).is_some());
++        assert!(cache.get(addresses[0], 11, 20).is_none());
++        assert!(cache.get(addresses[0], 10, 21).is_none());
++        arm(&mut cache, addresses[2], 10, 20);
++        assert!(cache.get(addresses[2], 10, 20).is_some());
++        assert!(cache.get(addresses[0], 10, 20).is_none());
++        assert!(cache.get(addresses[1], 10, 20).is_some());
++        arm(&mut cache, addresses[0], 11, 21);
++        assert!(cache.get(addresses[0], 11, 21).is_some());
++        assert!(cache.get(addresses[0], 10, 20).is_none());
+     }
+ }
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index b504273..a188735 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -3701,6 +3701,47 @@ fn get_property_by_value_slow_fast(
+     true
+ }
+
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn instance_of_fast(
++    context: &mut Context,
++    rp: usize,
++    dst: RegisterOperand,
++    lhs: RegisterOperand,
++    rhs: RegisterOperand,
++) -> bool {
++    let result = crate::builtins::function::plain_instance(
++        context.register_at(rp, lhs.into()),
++        context.register_at(rp, rhs.into()),
++        context,
++    );
++    if let Some(crate::builtins::function::InstanceCheck::Result(value)) = result {
++        context.set_register_at(rp, dst.into(), value.into());
++        true
++    } else {
++        false
++    }
++}
++
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn put_lexical_value_fast(
++    context: &mut Context,
++    rp: usize,
++    src: RegisterOperand,
++    index: IndexOperand,
++) {
++    let value = context.register_at(rp, src.into()).clone();
++    let (scope, binding_index) = {
++        let binding = &context.vm.frame().code_block.body().bindings[usize::from(index)];
++        (binding.scope(), binding.binding_index())
++    };
++    let (frame, realm) = context.vm.frame_mut_with_realm();
++    frame
++        .environments
++        .put_lexical_value(scope, binding_index, value, realm.environment());
++}
++
+ /// The array and string `.length` branches of `GetLengthProperty`.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+@@ -5798,6 +5839,38 @@ impl Context {
+                     // carrying an inlined panic call in every arm.
+                     'fast: {
+                     match opcode {
++                        Opcode::InstanceOf => {
++                            let ((dst, lhs, rhs), next_pc) =
++                                <(RegisterOperand, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
++                            if instance_of_fast(self, rp, dst, lhs, rhs) {
++                                pc = next_pc;
++                                continue 'inner;
++                            }
++                        }
++                        Opcode::PutLexicalValue => {
++                            let ((src, index), next_pc) =
++                                <(RegisterOperand, IndexOperand) as SafeDecode>::safe_decode(raw, next);
++                            put_lexical_value_fast(self, rp, src, index);
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::Case => {
++                            let ((address, value, condition), next_pc) =
++                                <(Address, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
++                            pc = if self.register_at(rp, value.into()).strict_equals(self.register_at(rp, condition.into())) {
++                                address.as_u32() as usize
++                            } else {
++                                next_pc
++                            };
++                            continue 'inner;
++                        }
++                        Opcode::ValueNotNullOrUndefined => {
++                            let (src, next_pc) = <RegisterOperand as SafeDecode>::safe_decode(raw, next);
++                            if !self.register_at(rp, src.into()).is_null_or_undefined() {
++                                pc = next_pc;
++                                continue 'inner;
++                            }
++                        }
+                         Opcode::IncrementLoopIteration => {
+                             let max = self.vm.runtime_limits.loop_iteration_limit();
+                             let count = &mut self.vm.frame_mut().loop_iteration_count;
+diff --git a/src/vm/opcode/define/mod.rs b/src/vm/opcode/define/mod.rs
+index cf7bc5e..234c124 100644
+--- a/src/vm/opcode/define/mod.rs
++++ b/src/vm/opcode/define/mod.rs
+@@ -145,3 +145,24 @@ impl Operation for PutLexicalValue {
+     const INSTRUCTION: &'static str = "INST - PutLexicalValue";
+     const COST: u8 = 3;
+ }
++
++#[cfg(test)]
++mod lexical_dispatch_tests {
++    use crate::{TestAction, run_test_actions};
++
++    #[test]
++    fn lexical_initialization_preserves_tdz_const_and_closures() {
++        run_test_actions([TestAction::assert(r#"
++            function exercise() {
++                let tdz = false;
++                try { (() => later)(); } catch (e) { tdz = e instanceof ReferenceError; }
++                let later = 4;
++                const fixed = 5;
++                let constant = false;
++                try { fixed = 6; } catch (e) { constant = e instanceof TypeError; }
++                return tdz && constant && (() => later + fixed)() === 9;
++            }
++            exercise()
++        "#)]);
++    }
++}
+diff --git a/src/vm/opcode/switch/mod.rs b/src/vm/opcode/switch/mod.rs
+index 63dc2f5..4731457 100644
+--- a/src/vm/opcode/switch/mod.rs
++++ b/src/vm/opcode/switch/mod.rs
+@@ -31,3 +31,31 @@ impl Operation for Case {
+     const INSTRUCTION: &'static str = "INST - Case";
+     const COST: u8 = 2;
+ }
++
++#[cfg(test)]
++mod tests {
++    use crate::{TestAction, run_test_actions};
++
++    #[test]
++    fn cases_use_strict_equality_and_finally_preserves_control_flow() {
++        run_test_actions([TestAction::assert(r#"
++            function select(x) {
++                switch (x) {
++                    case NaN: return 1;
++                    case 0: return 2;
++                    case "0": return 3;
++                    default: return 4;
++                }
++            }
++            let visits = 0;
++            function go() {
++                for (let i = 0; i < 3; i++) {
++                    try { if (i === 1) continue; if (i === 2) return visits; }
++                    finally { visits++; }
++                }
++            }
++            select(NaN) === 4 && select(-0) === 2 && select("0") === 3 &&
++                select({}) === 4 && go() === 2 && visits === 3
++        "#)]);
++    }
++}
+diff --git a/src/vm/opcode/value/mod.rs b/src/vm/opcode/value/mod.rs
+index e437f8f..8a546f7 100644
+--- a/src/vm/opcode/value/mod.rs
++++ b/src/vm/opcode/value/mod.rs
+@@ -32,6 +32,22 @@ impl Operation for ValueNotNullOrUndefined {
+     const COST: u8 = 2;
+ }
+
++#[cfg(test)]
++mod tests {
++    use crate::{TestAction, run_test_actions};
++
++    #[test]
++    fn destructuring_rejects_nullish_values_only() {
++        run_test_actions([TestAction::assert(r#"
++            function read(value) { const { x } = value; return x; }
++            let n = false, u = false;
++            try { read(null); } catch (e) { n = e instanceof TypeError; }
++            try { read(undefined); } catch (e) { u = e instanceof TypeError; }
++            n && u && read({ x: 42 }) === 42 && read(1) === undefined
++        "#)]);
++    }
++}
++
+ /// `IsObject` implements the Opcode Operation for `Opcode::IsObject`
+ ///
+ /// Operation:
