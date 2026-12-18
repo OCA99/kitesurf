@@ -32,6 +32,82 @@ const TAG_MASK: u8 = 0x0f;
 const TAG_HIT: u8 = 0x10;
 const TAG_RECORDED: u8 = 0x20;
 
+const NEG_LEASE_SLOTS: usize = 256;
+const NEG_LEASE_KEYS: usize = 3;
+
+#[derive(Clone, Copy)]
+struct NegLeaseSlot {
+    slot: u32,
+    epoch: u32,
+    neg_obj: bool,
+    len: u8,
+    keys: [u32; 4],
+}
+
+impl NegLeaseSlot {
+    const EMPTY: Self = Self {
+        slot: 0,
+        epoch: 0,
+        neg_obj: false,
+        len: 0,
+        keys: [0; 4],
+    };
+}
+
+// Non-leaseable property cache: up to three keys per object, then the object is blanket
+// non-leaseable. A hit means the get must run `obj[key]`, never a cached value.
+pub(crate) struct NegLeaseTable {
+    slots: [NegLeaseSlot; NEG_LEASE_SLOTS],
+}
+
+impl NegLeaseTable {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [NegLeaseSlot::EMPTY; NEG_LEASE_SLOTS],
+        }
+    }
+
+    #[inline]
+    fn bucket(slot: u32) -> usize {
+        (slot as usize) & (NEG_LEASE_SLOTS - 1)
+    }
+
+    pub(crate) fn lookup(&self, slot: u32, key_id: u32, epoch: u32) -> bool {
+        if epoch == 0 {
+            return false;
+        }
+        let bucket = &self.slots[Self::bucket(slot)];
+        bucket.slot == slot
+            && bucket.epoch == epoch
+            && (bucket.neg_obj || bucket.keys[..usize::from(bucket.len)].contains(&key_id))
+    }
+
+    pub(crate) fn record(&mut self, slot: u32, key_id: u32, epoch: u32, obj_ineligible: bool) {
+        if epoch == 0 {
+            return;
+        }
+        let bucket = &mut self.slots[Self::bucket(slot)];
+        if bucket.slot != slot || bucket.epoch != epoch {
+            bucket.slot = slot;
+            bucket.epoch = epoch;
+            bucket.neg_obj = false;
+            bucket.len = 0;
+        }
+        if obj_ineligible {
+            bucket.neg_obj = true;
+            bucket.len = 0;
+        } else if !bucket.neg_obj && !bucket.keys[..usize::from(bucket.len)].contains(&key_id) {
+            if usize::from(bucket.len) >= NEG_LEASE_KEYS {
+                bucket.neg_obj = true;
+                bucket.len = 0;
+            } else {
+                bucket.keys[usize::from(bucket.len)] = key_id;
+                bucket.len += 1;
+            }
+        }
+    }
+}
+
 struct EnumLeaseSlot<K> {
     handle: u64,
     epoch: u32,
@@ -811,6 +887,30 @@ mod tests {
         record_plain(&mut table, 3, colliding_key, 4, 1);
         let dirty = table.take_dirty();
         assert_eq!(dirty, vec![(3, k0, num(3))]);
+    }
+
+    #[test]
+    fn negative_lease_bucket_records_keys_and_promotes_to_object() {
+        let mut table = NegLeaseTable::new();
+        assert!(!table.lookup(7, 1, 1));
+        assert!(!table.lookup(7, 1, 0));
+        table.record(7, 1, 1, false);
+        table.record(7, 2, 1, false);
+        table.record(7, 3, 1, false);
+        assert!(table.lookup(7, 1, 1));
+        assert!(table.lookup(7, 3, 1));
+        assert!(!table.lookup(7, 4, 1));
+        assert!(!table.lookup(8, 1, 1));
+        assert!(!table.lookup(7, 1, 2));
+        table.record(7, 4, 1, false);
+        assert!(table.lookup(7, 9, 1), "fourth key makes the whole object negative");
+        table.record(7, 1, 2, false);
+        assert!(table.lookup(7, 1, 2));
+        assert!(!table.lookup(7, 1, 1));
+        table.record(9, 5, 2, true);
+        assert!(table.lookup(9, 8, 2), "object-ineligible covers every key");
+        table.record(7, 6, 2, true);
+        assert!(table.lookup(7, 6, 2));
     }
 
     #[test]

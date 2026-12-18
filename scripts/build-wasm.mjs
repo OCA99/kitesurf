@@ -594,6 +594,7 @@ const __ksF64Bits = new __ksF64ArrayCtor(__ksF64BitsBuf);
 const __ksF64Words = new __ksU32ArrayCtor(__ksF64BitsBuf);
 const __ksMapGetFn = __ksBridgeApply(__ksFnBind, __ksFnCall, [__ksMapGet]);
 const __ksMapSetFn = __ksBridgeApply(__ksFnBind, __ksFnCall, [__ksMapSet]);
+const __ksMapDeleteFn = __ksBridgeApply(__ksFnBind, __ksFnCall, [Map.prototype.delete]);
 const __ksMapForEachFn = __ksBridgeApply(
   __ksFnBind,
   __ksFnCall,
@@ -751,14 +752,53 @@ function __ks_bridge_maps() {
   return [__ksTargetHandles, __ksOurV8, __ksV8BoaCache, __ksV8FnHandles];
 }
 const __ksV8Mirror = [];
+const __ksV8MirrorGen = __ksObjectCreate(null);
+const __ksV8PropHints = new __ksMapCtor();
 const __ksV8ProtoObjs = new WeakSet();
 const __ksV8MirrorSlots = new WeakMap();
 const __ksMirrorDesc = { value: undefined, writable: true, enumerable: true, configurable: true };
+function __ksV8MirrorGenBump(slot) {
+  let gen = ((__ksV8MirrorGen[slot] | 0) + 1) | 0;
+  if (gen <= 0 || gen >= 0x1000000) gen = 1;
+  __ksV8MirrorGen[slot] = gen;
+}
+function __ksHintGet(slot, keyId) {
+  if (keyId === 0 || __ksMapSizeFn(__ksV8PropHints) === 0) return undefined;
+  const hit = __ksMapGetFn(__ksV8PropHints, (slot >>> 0) * 4294967296 + keyId);
+  if (hit === undefined) return undefined;
+  const gen = __ksV8MirrorGen[slot];
+  if (gen === undefined || (hit & 0xffffff) !== (gen & 0xffffff)) return undefined;
+  return hit >>> 24;
+}
+function __ksHintSet(slot, keyId, flags) {
+  if (keyId === 0) return;
+  const s = slot >>> 0;
+  let gen = __ksV8MirrorGen[s];
+  if (gen === undefined) {
+    gen = 1;
+    __ksV8MirrorGen[s] = 1;
+  }
+  if (__ksMapSizeFn(__ksV8PropHints) >= 4096) __ksMapClearFn(__ksV8PropHints);
+  __ksMapSetFn(
+    __ksV8PropHints,
+    s * 4294967296 + keyId,
+    (((flags & 0xff) << 24) | (gen & 0xffffff)) >>> 0,
+  );
+}
+function __ksHintClear(slot, keyId) {
+  if (keyId === 0 || __ksMapSizeFn(__ksV8PropHints) === 0) return;
+  __ksMapDeleteFn(__ksV8PropHints, (slot >>> 0) * 4294967296 + keyId);
+}
+function __ks_v8_hint_reset() {
+  __ksMapClearFn(__ksV8PropHints);
+}
 function __ks_v8_mirror_set(slot, v) {
+  slot = slot >>> 0;
+  __ksV8MirrorGenBump(slot);
   __ksMirrorDesc.value = v;
   __ksReflectDefine(__ksV8Mirror, slot, __ksMirrorDesc);
   if (v === null || (typeof v !== "object" && typeof v !== "function")) return false;
-  __ksWmSetFn(__ksV8MirrorSlots, v, slot >>> 0);
+  __ksWmSetFn(__ksV8MirrorSlots, v, slot);
   return __ksWsHasFn(__ksV8ProtoObjs, v);
 }
 function __ks_v8_mirror_del(slot) {
@@ -766,6 +806,7 @@ function __ks_v8_mirror_del(slot) {
 }
 function __ks_v8_mirror_clear() {
   __ksV8Mirror.length = 0;
+  __ksMapClearFn(__ksV8PropHints);
 }
 const __ksBoaKeys = [undefined];
 const __ksBoaKeyDesc = { value: undefined, writable: true, enumerable: true, configurable: true };
@@ -2051,6 +2092,7 @@ function __ks_v8_del_id(slot, keyId) {
   try {
     const obj = __ksV8Mirror[slot];
     const key = __ksBoaKeys[keyId];
+    __ksHintClear(slot, keyId);
     const ran = __ksV8ChainMayRunJS(obj);
     const res = __ksReflectDelete(obj, key) ? 1 : 0;
     const meta = __ksMetaIdx();
@@ -2106,8 +2148,11 @@ function __ks_v8_set_id(slot, keyId, tag, num) {
   try {
     const obj = __ksV8Mirror[slot];
     const key = __ksBoaKeys[keyId];
-    const ran = __ksV8SetMayRunJS(obj, key);
+    const hint = __ksHintGet(slot, keyId);
+    const ran =
+      hint !== undefined && (hint & 0x80) !== 0 ? true : __ksV8SetMayRunJS(obj, key);
     const ok = __ksReflectSet(obj, key, __ksSetVal(tag, num));
+    if (!ran) __ksHintClear(slot, keyId);
     const meta = __ksMetaIdx();
     let extra = 0;
     if (!ran && ok) {
@@ -2126,10 +2171,15 @@ function __ks_v8_set_id(slot, keyId, tag, num) {
 function __ksSetString(slot, keyId, value) {
   __ksHostVal = undefined;
   try {
-    const obj = __ksV8Mirror[slot >>> 0];
-    const key = __ksBoaKeys[keyId >>> 0];
-    const ran = __ksV8SetMayRunJS(obj, key);
+    const s = slot >>> 0;
+    const k = keyId >>> 0;
+    const obj = __ksV8Mirror[s];
+    const key = __ksBoaKeys[k];
+    const hint = __ksHintGet(s, k);
+    const ran =
+      hint !== undefined && (hint & 0x80) !== 0 ? true : __ksV8SetMayRunJS(obj, key);
     const ok = __ksReflectSet(obj, key, value);
+    if (!ran) __ksHintClear(s, k);
     const idx = __ksMetaIdx();
     const mem = getUint32ArrayMemory0();
     mem[idx + 4] = ran ? 1 : 0;
@@ -2175,7 +2225,9 @@ function __ks_v8_set_idx_val(slot, idx, val) {
 function __ks_v8_set_id_val(slot, keyId, val) {
   __ksHostVal = undefined;
   try {
-    return __ksReflectSet(__ksV8Mirror[slot], __ksBoaKeys[keyId], val) ? 1 : 0;
+    const ok = __ksReflectSet(__ksV8Mirror[slot], __ksBoaKeys[keyId], val) ? 1 : 0;
+    __ksHintClear(slot, keyId);
+    return ok;
   } catch (e) {
     return __ksThrowSet(e);
   }
@@ -2646,10 +2698,20 @@ const __ksKeyIds = new Map();
 const __ksKeyIdObj = __ksObjectCreate(null);
 let __ksKeyNext = 1;
 const __ksKeyMax = 2048;
+const __ksKeyCacheKeys = [null, null];
+const __ksKeyCacheVals = [0, 0];
+let __ksKeyCacheNext = 0;
 function __ksInternKey(k) {
   if (typeof k !== "string") return 0;
+  if (k === __ksKeyCacheKeys[0]) return __ksKeyCacheVals[0];
+  if (k === __ksKeyCacheKeys[1]) return __ksKeyCacheVals[1];
   const hit = __ksKeyIdObj[k];
-  if (hit !== undefined) return hit;
+  if (hit !== undefined) {
+    __ksKeyCacheKeys[__ksKeyCacheNext] = k;
+    __ksKeyCacheVals[__ksKeyCacheNext] = hit;
+    __ksKeyCacheNext ^= 1;
+    return hit;
+  }
   if (__ksKeyNext <= __ksKeyMax) {
     const id = __ksKeyNext++;
     __ksKeyIdObj[k] = id;
@@ -3248,6 +3310,16 @@ function __ks_v8_get_id_lease(slot, keyId, allowFallback) {
   const key = __ksBoaKeys[keyId];
   let negFlags = 32;
   try {
+    const known = __ksHintGet(slot, keyId);
+    if (known !== undefined) {
+      negFlags = known & 0x7f;
+      if (!allowFallback) return 0;
+      const r = __ksHostRet(obj[key]);
+      mem = getUint32ArrayMemory0();
+      mem[meta + 4] = 16 | negFlags;
+      mem[meta + 8] = 0;
+      return r;
+    }
     if (
       obj !== null &&
       (typeof obj === "object" || typeof obj === "function") &&
@@ -3294,7 +3366,9 @@ function __ks_v8_get_id_lease(slot, keyId, allowFallback) {
         safe
       ) {
         negFlags = 64;
+        let setMayRun = desc !== undefined;
         if (desc !== undefined && __ksHasOwnFn(desc, "value")) {
+          setMayRun = false;
           const value = __ksReflectGet(desc, "value");
           const fn = typeof value === "function";
           if (
@@ -3315,6 +3389,9 @@ function __ks_v8_get_id_lease(slot, keyId, allowFallback) {
             return r;
           }
           if (fn && __ksWmGetFn(__ksV8FnHandles, value) === undefined) negFlags = 0;
+        }
+        if (negFlags !== 0 || setMayRun) {
+          __ksHintSet(slot, keyId, negFlags | (setMayRun ? 0x80 : 0));
         }
         if (!allowFallback) return 0;
         const r = __ksHostRet(obj[key]);
@@ -3359,12 +3436,16 @@ function __ks_v8_get_id_lease(slot, keyId, allowFallback) {
           }
         } catch (e) {}
       }
+      __ksHintSet(slot, keyId, 32 | 0x80);
       if (!allowFallback) return 0;
       const r = __ksHostRet(obj[key]);
       mem = getUint32ArrayMemory0();
       mem[meta + 4] = 16 | 32;
       mem[meta + 8] = 0;
       return r;
+    }
+    if (obj !== null && (typeof obj === "object" || typeof obj === "function")) {
+      __ksHintSet(slot, keyId, 32 | 0x80);
     }
     if (!allowFallback) return 0;
     const r = __ksHostRet(obj[key]);
@@ -4345,6 +4426,7 @@ console.log("[build-wasm] post-pass: direct Boa bridge imports");
       "__ks_v8_is_enum_idx",
       "__ks_boa_lease_flush",
       "__ks_boa_lease_flush_dirty",
+      "__ks_v8_hint_reset",
     ];
     const wrapperBody = (name) =>
       `(?:const ret = ${name}\\(([^)]*)\\);\\s*return ret;\\s*|${name}\\(([^)]*)\\);\\s*)`;
