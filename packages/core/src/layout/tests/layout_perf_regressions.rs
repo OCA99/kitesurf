@@ -5,7 +5,6 @@
 use super::inline_eviction::{is_evicted, setup_with};
 use crate::DomHandle;
 use crate::test_support::query_selector_id;
-use blitz_dom::node::{ImageData, SpecialElementData};
 
 fn rect_of(dom: &DomHandle, selector: &str) -> (f32, f32, f32, f32) {
     let id = query_selector_id(dom, selector);
@@ -47,62 +46,6 @@ fn empty_table_positions_abspos_children_and_clears_removed_hoisted_rows() {
 }
 
 #[test]
-fn streamed_ascii_preserves_synthetic_font_run_boundaries() {
-    let mut body = String::new();
-    for _ in 0..70 {
-        body.push_str("<p style='margin:0;height:30px'>x</p>");
-    }
-    body.push_str(
-        "<p id='target' style='margin:0;display:inline-block;width:max-content;\
-         font-family:serif;font-size:100px'><i>A</i>V</p>",
-    );
-    let html = format!("<!DOCTYPE html><body style='margin:0'>{body}</body>");
-
-    let keep = setup_with(&html, None);
-    let evict = setup_with(&html, Some(2.0));
-    assert!(
-        is_evicted(&evict, "target"),
-        "target should take the streamed/evicted path"
-    );
-    assert_eq!(rect_of(&evict, "#target"), rect_of(&keep, "#target"));
-}
-
-#[test]
-fn deferred_svg_rejects_viewport_units_and_keeps_layout_parity_on_lazy_parse() {
-    let dom = DomHandle::new(
-        r##"<!DOCTYPE html><body style="margin:0">
-        <style>svg { width: auto; height: auto; }</style>
-        <svg id="vw" viewBox="0 0 10 10" width="50vw" height="50vw">
-          <rect width="10" height="10" fill="#f00"/>
-        </svg>
-        <svg id="px" viewBox="0 0 40 20" width="40" height="20">
-          <rect width="40" height="20" fill="#0f0"/>
-        </svg></body>"##,
-        "https://test.example/",
-    );
-    dom.set_viewport(800, 600);
-    dom.resolve_layout();
-
-    let (_, _, vw_w, vw_h) = rect_of(&dom, "#vw");
-    assert_eq!((vw_w, vw_h), (400.0, 400.0));
-
-    let px_id = crate::blitz_node_id(query_selector_id(&dom, "#px"));
-    let before = rect_of(&dom, "#px");
-    {
-        let doc = dom.doc.borrow();
-        let node = doc.get_node(px_id).unwrap();
-        let is_deferred = matches!(
-            node.element_data().unwrap().special_data(),
-            SpecialElementData::Image(img) if matches!(img.as_ref(), ImageData::DeferredSvg(_))
-        );
-        assert!(is_deferred, "pixel-sized inline SVG should defer parsing");
-        assert!(doc.resolve_svg_image_data(px_id).is_some());
-    }
-    dom.resolve_layout();
-    assert_eq!(rect_of(&dom, "#px"), before);
-}
-
-#[test]
 fn collapsed_border_table_inline_root_cells_preserve_width() {
     let dom = DomHandle::new(
         r##"<!DOCTYPE html><body style="margin:8px">
@@ -116,65 +59,6 @@ fn collapsed_border_table_inline_root_cells_preserve_width() {
 
     let (_, _, w, _) = rect_of(&dom, "#t");
     assert_eq!(w, 64.0);
-}
-
-#[test]
-fn streamed_ascii_rejects_full_width_pre_display_contents_abs_and_relpos_span_oof() {
-    let mut body = String::new();
-    for i in 0..70 {
-        body.push_str(&format!(
-            "<p id='f{i}' style='margin:0;font:16px/20px serif'>filler {i}</p>"
-        ));
-    }
-    let missing = "MISSING ".repeat(40);
-    body.push_str(&format!(
-        "<div id='fw' style='display:inline-block;width:max-content;white-space:pre;\
-         text-transform:full-width'>Hello World 123</div>\
-         <p id='dc' style='margin:0;width:300px;font:16px/20px serif'>x\
-         <span style='display:contents;position:absolute;left:0;top:0'>{missing} \
-         <span style='position:absolute;left:0;top:0;width:10px;height:10px'></span>\
-         </span> tail</p>\
-         <p id='rp' style='margin:0;font:16px/20px serif'>hello \
-         <span style='position:relative'>world\
-         <span id='rpa' style='position:absolute;left:0;top:0;width:10px;height:10px'></span>\
-         </span></p>"
-    ));
-    let html = format!("<!DOCTYPE html><body style='margin:0'>{body}</body>");
-
-    let keep = setup_with(&html, None);
-    let evict = setup_with(&html, Some(2.0));
-    assert!(
-        is_evicted(&evict, "f69"),
-        "tail filler root should be streamed/evicted"
-    );
-    assert_eq!(rect_of(&evict, "#fw"), rect_of(&keep, "#fw"));
-    assert_eq!(rect_of(&evict, "#dc"), rect_of(&keep, "#dc"));
-    assert_eq!(rect_of(&evict, "#rpa"), rect_of(&keep, "#rpa"));
-}
-
-#[test]
-fn sticky_candidate_cache_tracks_toggles_through_node_tree() {
-    let dom = DomHandle::new(
-        r#"<!DOCTYPE html><body style="margin:0;height:2000px">
-        <div id="a" style="position:sticky;top:10px;height:20px">A</div>
-        <div id="b" style="position:static;top:10px;height:20px">B</div></body>"#,
-        "https://test.example/",
-    );
-    dom.set_viewport(800, 600);
-    dom.resolve_layout();
-
-    let a_id = query_selector_id(&dom, "#a");
-    let b_id = query_selector_id(&dom, "#b");
-    dom.set_attribute(a_id, "style", "position:static;top:10px;height:20px");
-    dom.set_attribute(b_id, "style", "position:sticky;top:10px;height:20px");
-    dom.resolve_layout();
-    dom.set_page_scroll(0.0, 200.0);
-    dom.resolve_layout();
-
-    let (_, ay, _, _) = rect_of(&dom, "#a");
-    let (_, by, _, _) = rect_of(&dom, "#b");
-    assert_eq!(ay, 0.0);
-    assert_eq!(by, 210.0);
 }
 
 #[test]
@@ -257,53 +141,6 @@ fn display_contents_preserved_whitespace_with_block_does_not_recurse() {
         let (_, _, w, _) = rect_of(&dom, "body");
         assert_eq!(w, 304.0);
     }
-}
-
-#[test]
-fn streamed_ascii_preserves_variation_run_boundaries() {
-    let mut body = String::new();
-    for _ in 0..70 {
-        body.push_str("<p style='margin:0;height:30px'>x</p>");
-    }
-    body.push_str(
-        "<p id='target' style='margin:0;display:inline-block;width:max-content;\
-         font-family:serif;font-size:100px'><span style='font-optical-sizing:none'>A</span>V</p>",
-    );
-    let html = format!("<!DOCTYPE html><body style='margin:0'>{body}</body>");
-
-    let keep = setup_with(&html, None);
-    let evict = setup_with(&html, Some(2.0));
-    assert!(
-        is_evicted(&evict, "target"),
-        "target should take the streamed/evicted path"
-    );
-    assert_eq!(rect_of(&evict, "#target"), rect_of(&keep, "#target"));
-}
-
-#[test]
-fn streamed_ascii_uses_emoji_fallback_for_emoji_presentation_extra_chars() {
-    const EMOJI: &[u8] =
-        include_bytes!("../../../../engine/public/fonts/noto-color-emoji.shaping.otf");
-    let _ = crate::resources::fonts::get_or_init_font_context();
-    assert!(crate::resources::fonts::register_emoji_font(EMOJI));
-
-    let mut body = String::new();
-    for _ in 0..70 {
-        body.push_str("<p style='margin:0;height:30px'>x</p>");
-    }
-    body.push_str(
-        "<div id='target' style='display:inline-block;width:max-content;margin:0;\
-         font-family:monospace;font-size:16px;line-height:20px'>a\u{231B}b \u{2705} \u{274C} \u{1F530}</div>",
-    );
-    let html = format!("<!DOCTYPE html><body style='margin:0'>{body}</body>");
-
-    let keep = setup_with(&html, None);
-    let evict = setup_with(&html, Some(2.0));
-    assert!(
-        is_evicted(&evict, "target"),
-        "target should take the streamed/evicted path"
-    );
-    assert_eq!(rect_of(&evict, "#target"), rect_of(&keep, "#target"));
 }
 
 #[test]
@@ -513,45 +350,6 @@ fn root_table_uses_body_propagated_direction() {
     dom.resolve_layout();
     assert_eq!(rect_of(&dom, "#a"), (350.0, 0.0, 50.0, 10.0));
     assert_eq!(rect_of(&dom, "#b"), (300.0, 0.0, 50.0, 10.0));
-}
-
-#[test]
-fn deferred_inline_svg_font_shorthand_disables_em_deferral() {
-    let dom = DomHandle::new(
-        r#"<!DOCTYPE html><html><head><style>#s{width:auto;height:auto}</style></head>
-        <body style="margin:0"><svg id="s" style="font:20px Arial" width="2em" height="2em">
-          <rect width="10" height="10" fill="red"/></svg></body></html>"#,
-        "https://test.example/",
-    );
-    dom.set_viewport(400, 300);
-    dom.resolve_layout();
-    assert_eq!(rect_of(&dom, "#s"), (0.0, 0.0, 40.0, 40.0));
-}
-
-#[test]
-fn deferred_svg_ignores_namespaced_sizing_attributes() {
-    let dom = DomHandle::new(
-        r#"<!DOCTYPE html><html><head><style>#s { width:auto; height:40px }</style></head>
-        <body style="margin:0"><svg id="s" height="40" viewBox="0 0 2 1"></svg></body></html>"#,
-        "https://test.example/",
-    );
-    let s = query_selector_id(&dom, "#s");
-    assert!(dom.set_attribute_ns(
-        s,
-        "http://www.w3.org/XML/1998/namespace",
-        "xml:width",
-        "200px"
-    ));
-    dom.set_viewport(800, 600);
-    dom.resolve_layout();
-    let (_, _, width, _) = rect_of(&dom, "#s");
-    assert_eq!(width, 80.0);
-
-    let s_id = crate::blitz_node_id(s);
-    assert!(dom.doc.borrow().resolve_svg_image_data(s_id).is_some());
-    dom.resolve_layout();
-    let (_, _, width, _) = rect_of(&dom, "#s");
-    assert_eq!(width, 80.0);
 }
 
 #[test]

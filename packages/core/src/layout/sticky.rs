@@ -300,14 +300,16 @@ pub(crate) fn reset_departed_pins(
     previous.extend_from_slice(current);
 }
 
-/// Whether `node` computes `position: sticky`.
-fn is_sticky(node: &Node) -> bool {
-    node.primary_styles()
-        .is_some_and(|styles| *styles.get_box().get_position() == Position::Sticky)
-}
-
-/// Sorts sticky ids by containing-block depth, the order their offsets are applied in.
-fn sort_by_depth(doc: &BaseDocument, mut ids: Vec<NodeId>) -> Vec<NodeId> {
+pub(crate) fn collect_sticky_nodes(doc: &BaseDocument) -> Vec<NodeId> {
+    let mut ids = Vec::new();
+    for (id, node) in doc.tree().iter() {
+        let Some(styles) = node.primary_styles() else {
+            continue;
+        };
+        if *styles.get_box().get_position() == Position::Sticky {
+            ids.push(id);
+        }
+    }
     let depth = |mut id: NodeId| -> usize {
         let mut d = 0;
         while let Some(p) = doc.get_node(id).and_then(|n| n.containing_block()) {
@@ -321,16 +323,6 @@ fn sort_by_depth(doc: &BaseDocument, mut ids: Vec<NodeId>) -> Vec<NodeId> {
     };
     ids.sort_by_key(|&id| depth(id));
     ids
-}
-
-/// Collects the document's sticky nodes in containing-block depth order, normalizing the
-/// document's sticky candidate cache in place.
-pub(crate) fn collect_sticky_nodes(doc: &BaseDocument) -> Vec<NodeId> {
-    let ids = doc.tree().collect_sticky_candidates(is_sticky);
-    if ids.is_empty() {
-        return ids;
-    }
-    sort_by_depth(doc, ids)
 }
 
 fn axis_shift(

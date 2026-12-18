@@ -5,6 +5,7 @@
 #![cfg(test)]
 
 use crate::DomHandle;
+use blitz_dom::node::{ImageData, SpecialElementData};
 use usvg::{Node, Tree};
 
 fn first_fill_rgb(tree: &Tree) -> Option<(u8, u8, u8)> {
@@ -36,8 +37,15 @@ fn svg_tree_for(dom: &DomHandle, sel: &str) -> Option<std::sync::Arc<Tree>> {
     let id = dom.query_selector(sel).unwrap_or(-1);
     assert!(id > 0, "selector must match: {}", sel);
     let doc = dom.doc.borrow();
-    doc.resolve_svg_image_data(crate::blitz_node_id(id as u32))
-        .map(|svg| svg.tree.clone())
+    let node = doc.get_node(crate::blitz_node_id(id as u32))?;
+    let elem = node.element_data()?;
+    match elem.special_data() {
+        SpecialElementData::Image(data) => match &**data {
+            ImageData::Svg(svg) => Some(svg.tree.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[test]
