@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 06:54:28 +0000
+Subject: [PATCH] vm: precompute direct constructor fields and unroll
+ plain_instance
+
+---
+ src/builtins/function/mod.rs |  12 +++-
+ src/vm/float_leaf.rs         | 117 ++++++++++++++++++++++++++++++-----
+ src/vm/tests.rs              |   8 ++-
+ 3 files changed, 120 insertions(+), 17 deletions(-)
+
+diff --git a/src/builtins/function/mod.rs b/src/builtins/function/mod.rs
+index 327934c..91c2c8c 100644
+--- a/src/builtins/function/mod.rs
++++ b/src/builtins/function/mod.rs
+@@ -3916,7 +3916,17 @@ pub(crate) fn plain_instance(
+             borrowed.shape().with_prototype(|next| match next {
+                 None => Some(false),
+                 Some(next) if JsObject::equals(next, prototype) => Some(true),
+-                Some(next) => chain_contains(next, prototype, hops - 1),
++                Some(next) => {
++                    if hops == 1 || !ordinary_link(next) {
++                        return None;
++                    }
++                    let borrowed = next.try_borrow().ok()?;
++                    borrowed.shape().with_prototype(|second| match second {
++                        None => Some(false),
++                        Some(second) if JsObject::equals(second, prototype) => Some(true),
++                        Some(second) => chain_contains(second, prototype, hops - 2),
++                    })
++                }
+             })
+         }
+
+diff --git a/src/vm/float_leaf.rs b/src/vm/float_leaf.rs
+index a61f0bc..042daff 100644
+--- a/src/vm/float_leaf.rs
++++ b/src/vm/float_leaf.rs
+@@ -369,6 +369,14 @@ enum CtorStep {
+     Field { value: u8 },
+ }
+
++#[derive(Clone, Copy)]
++enum DirectField {
++    Arg(u8),
++    Num(f64),
++    Const(u8),
++    Literal(u32),
++}
++
+ #[derive(Clone)]
+ struct CtorShapeEntry {
+     proto_addr: usize,
+@@ -410,6 +418,7 @@ impl ProtoSlotCache {
+ struct CtorPlan {
+     steps: [CtorStep; MAX_CTOR_STEPS],
+     step_count: u8,
++    direct_fields: Option<Box<[DirectField]>>,
+     keys: [Option<PropertyKey>; MAX_CTOR_KEYS],
+     field_keys: [u8; MAX_CTOR_FIELDS],
+     field_count: u8,
+@@ -853,9 +862,11 @@ fn build_ctor_plan(code: &CodeBlock) -> Option<CtorPlan> {
+     if !seen_return {
+         return None;
+     }
++    let direct_fields = direct_ctor_fields(&build);
+     Some(CtorPlan {
+         steps: build.steps,
+         step_count: build.step_count,
++        direct_fields,
+         keys: build.keys,
+         field_keys: build.field_keys,
+         field_count: build.field_count,
+@@ -865,6 +876,26 @@ fn build_ctor_plan(code: &CodeBlock) -> Option<CtorPlan> {
+     })
+ }
+
++#[inline(never)]
++fn direct_ctor_fields(build: &CtorBuild) -> Option<Box<[DirectField]>> {
++    let mut registers = [DirectField::Const(KIND_UNDEF); MAX_CTOR_REGS];
++    let mut fields = Vec::with_capacity(usize::from(build.field_count));
++    for step in &build.steps[..usize::from(build.step_count)] {
++        match *step {
++            CtorStep::SetArg { dst, index } => registers[usize::from(dst)] = DirectField::Arg(index),
++            CtorStep::SetNum { dst, value } => registers[usize::from(dst)] = DirectField::Num(value),
++            CtorStep::SetConst { dst, kind } => registers[usize::from(dst)] = DirectField::Const(kind),
++            CtorStep::SetLiteral { dst, index } => {
++                registers[usize::from(dst)] = DirectField::Literal(index);
++            }
++            CtorStep::Move { dst, src } => registers[usize::from(dst)] = registers[usize::from(src)],
++            CtorStep::Field { value } => fields.push(registers[usize::from(value)]),
++            CtorStep::Unary { .. } | CtorStep::Binary { .. } => return None,
++        }
++    }
++    (fields.len() == usize::from(build.field_count)).then(|| fields.into_boxed_slice())
++}
++
+ enum ShapeLookup {
+     Hit(Option<SharedShape>),
+     Miss,
+@@ -1157,6 +1188,48 @@ fn construct_object(
+     {
+         return None;
+     }
++    let field_count = usize::from(plan.field_count);
++    let storage = if let Some(fields) = &plan.direct_fields {
++        let mut storage = Vec::with_capacity(field_count);
++        for field in fields.iter() {
++            let value = match *field {
++                DirectField::Arg(index) => args
++                    .get(usize::from(index))
++                    .cloned()
++                    .unwrap_or_else(JsValue::undefined),
++                DirectField::Num(value) => box_number(value),
++                DirectField::Const(KIND_NULL) => JsValue::null(),
++                DirectField::Const(KIND_UNDEF) => JsValue::undefined(),
++                DirectField::Const(KIND_TRUE) => JsValue::from(true),
++                DirectField::Const(KIND_FALSE) => JsValue::from(false),
++                DirectField::Const(_) => return None,
++                DirectField::Literal(index) => constant_from_code(code, index as usize)?,
++            };
++            storage.push(value);
++        }
++        storage
++    } else {
++        execute_ctor_steps(plan, code, args)?
++    };
++    let epoch = boa_gc::sweep_epoch();
++    let prototype = prototype_object(plan, constructor, epoch)?;
++    let shape = match lookup_construct_shape(plan, &prototype, epoch) {
++        ShapeLookup::Hit(Some(shape)) => shape,
++        ShapeLookup::Hit(None) => return None,
++        ShapeLookup::Miss => arm_construct_shape(plan, &prototype, context)?,
++    };
++    #[cfg(ks_boa_counts)]
++    crate::ks_counts::objects(1);
++    let object =
++        JsObject::from_shared_shape_and_data_with_storage(shape, OrdinaryObject, storage)
++            .upcast();
++    #[cfg(test)]
++    CTOR_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
++    Some(object)
++}
++
++#[inline(never)]
++fn execute_ctor_steps(plan: &CtorPlan, code: &CodeBlock, args: &[JsValue]) -> Option<Vec<JsValue>> {
+     let field_count = usize::from(plan.field_count);
+     let mut exec = CtorExec {
+         code,
+@@ -1208,21 +1281,7 @@ fn construct_object(
+     if exec.storage.len() != field_count {
+         return None;
+     }
+-    let epoch = boa_gc::sweep_epoch();
+-    let prototype = prototype_object(plan, constructor, epoch)?;
+-    let shape = match lookup_construct_shape(plan, &prototype, epoch) {
+-        ShapeLookup::Hit(Some(shape)) => shape,
+-        ShapeLookup::Hit(None) => return None,
+-        ShapeLookup::Miss => arm_construct_shape(plan, &prototype, context)?,
+-    };
+-    #[cfg(ks_boa_counts)]
+-    crate::ks_counts::objects(1);
+-    let object =
+-        JsObject::from_shared_shape_and_data_with_storage(shape, OrdinaryObject, exec.storage)
+-            .upcast();
+-    #[cfg(test)]
+-    CTOR_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
+-    Some(object)
++    Some(exec.storage)
+ }
+
+ #[inline(never)]
+@@ -3147,6 +3206,34 @@ mod tests {
+         assert!(ctor_hits() > 0, "constructor plan did not run");
+     }
+
++    #[test]
++    fn ctor_direct_fields_preserve_values_and_fallback() {
++        reset_hits();
++        assert!(eval_bool(r#"
++        (function () {
++          function Values(a, b) {
++            this.a = a; this.b = b; this.nil = null; this.yes = true;
++            this.no = false; this.n = 17; this.text = "hello";
++          }
++          function Arithmetic(a) { this.value = a * 2; }
++          const marker = {};
++          const first = new Values(1, 2);
++          const missing = new Values(marker);
++          const extra = new Values(undefined, -0, 9);
++          const slow = new Arithmetic(4);
++          const fast = new Arithmetic(7);
++          return first.a === 1 && first.b === 2 &&
++            missing.a === marker && missing.b === undefined &&
++            extra.a === undefined && Object.is(extra.b, -0) &&
++            extra.nil === null && extra.yes === true && extra.no === false &&
++            extra.n === 17 && extra.text === "hello" &&
++            Object.keys(extra).join(",") === "a,b,nil,yes,no,n,text" &&
++            slow.value === 8 && fast.value === 14;
++        })()
++        "#));
++        assert!(ctor_hits() > 0, "constructor plan did not run");
++    }
++
+     #[test]
+     fn ctor_bails_for_setter_nonwritable_and_derived() {
+         reset_hits();
+diff --git a/src/vm/tests.rs b/src/vm/tests.rs
+index 1ace8f5..3fd481f 100644
+--- a/src/vm/tests.rs
++++ b/src/vm/tests.rs
+@@ -1806,6 +1806,11 @@ fn ordinary_instance_checks_respect_hooks_and_live_prototypes() {
+             for (let i = 0; i < 40; ++i) {
+                 if (!test(value) || test({}) || test(2)) return false;
+             }
++            const deep = Object.create(Object.create(value));
++            if (!test(deep)) return false;
++            try { value instanceof 1; return false; } catch (e) {
++                if (!(e instanceof TypeError)) return false;
++            }
+             const original = C.prototype;
+             C.prototype = {};
+             if (test(value)) return false;
+@@ -1825,8 +1830,9 @@ fn ordinary_instance_checks_respect_hooks_and_live_prototypes() {
+                 getPrototypeOf() { ++reads; return original; }
+             });
+             if (!test(Object.create(proxy)) || reads !== 3) return false;
++            if (!test(Object.create(Object.create(proxy))) || reads !== 4) return false;
+             Object.setPrototypeOf(C, { [Symbol.hasInstance]() { ++reads; return false; } });
+-            if (test(value) || reads !== 4) return false;
++            if (test(value) || reads !== 5) return false;
+             Object.setPrototypeOf(C, Function.prototype);
+             if (!(value instanceof C.bind(null))) return false;
+             C.prototype = null;
