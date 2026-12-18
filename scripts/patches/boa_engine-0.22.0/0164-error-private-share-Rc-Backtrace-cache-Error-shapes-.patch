@@ -1,0 +1,648 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 17:31:38 +0000
+Subject: [PATCH] error,private: share Rc<Backtrace>, cache Error shapes and
+ fast-path private fields
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/error/mod.rs    | 226 ++++++++++++++++++++++++++---------
+ src/error/mod.rs             |  66 ++++++++--
+ src/object/mod.rs            |  55 ++++++++-
+ src/vm/mod.rs                |  21 ++--
+ src/vm/opcode/get/private.rs |  13 +-
+ src/vm/opcode/set/private.rs |  11 +-
+ 6 files changed, 299 insertions(+), 93 deletions(-)
+
+diff --git a/src/builtins/error/mod.rs b/src/builtins/error/mod.rs
+index 9bf0675..fe4457c 100644
+--- a/src/builtins/error/mod.rs
++++ b/src/builtins/error/mod.rs
+@@ -10,21 +10,28 @@
+ //! [spec]: https://tc39.es/ecma262/#sec-error-objects
+ //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Error
+
+-use std::fmt::Write;
++use std::{cell::RefCell, fmt::Write, rc::Rc};
+
+ use crate::{
+     Context, JsArgs, JsData, JsResult, JsString, JsValue,
+     builtins::BuiltInObject,
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+-    error::{IgnoreEq, JsNativeError},
++    error::{IgnoreEq, JsNativeError, SharedErrorStack},
+     js_string,
+-    object::{JsObject, internal_methods::get_prototype_from_constructor},
+-    property::Attribute,
++    object::{
++        JsObject,
++        internal_methods::get_prototype_from_constructor,
++        shape::{
++            shared_shape::{TransitionKey, WeakSharedShape},
++            slot::SlotAttributes,
++        },
++    },
++    property::{Attribute, PropertyKey},
+     realm::Realm,
+     string::StaticJsStrings,
+     vm::{
+         NativeSourceInfo,
+-        shadow_stack::{Backtrace, ErrorStack, ShadowEntry},
++        shadow_stack::{Backtrace, ShadowEntry},
+     },
+ };
+ use boa_gc::{Finalize, Trace};
+@@ -141,7 +148,7 @@ pub struct Error {
+
+     // The position of where the Error was created does not affect equality check.
+     #[unsafe_ignore_trace]
+-    pub(crate) stack: IgnoreEq<ErrorStack>,
++    pub(crate) stack: IgnoreEq<SharedErrorStack>,
+ }
+
+ impl Error {
+@@ -152,15 +159,15 @@ impl Error {
+     pub fn new(tag: ErrorKind) -> Self {
+         Self {
+             tag,
+-            stack: IgnoreEq(ErrorStack::Position(ShadowEntry::Native {
++            stack: IgnoreEq(SharedErrorStack::Position(ShadowEntry::Native {
+                 function_name: None,
+                 source_info: NativeSourceInfo::caller(),
+             })),
+         }
+     }
+
+-    /// Create a new [`Error`] with the given [`ErrorStack`].
+-    pub(crate) fn with_stack(tag: ErrorKind, location: ErrorStack) -> Self {
++    /// Create a new [`Error`] with the given [`SharedErrorStack`].
++    pub(crate) fn with_stack(tag: ErrorKind, location: SharedErrorStack) -> Self {
+         Self {
+             tag,
+             stack: IgnoreEq(location),
+@@ -176,7 +183,7 @@ impl Error {
+             .caller_position(limit, &context.vm.frames);
+         Self {
+             tag,
+-            stack: IgnoreEq(ErrorStack::Backtrace(backtrace)),
++            stack: IgnoreEq(SharedErrorStack::Backtrace(Rc::new(backtrace))),
+         }
+     }
+ }
+@@ -206,6 +213,89 @@ fn install_error_cause_from_object(
+     Ok(())
+ }
+
++const MESSAGE_KEY: PropertyKey = PropertyKey::String(js_string!("message"));
++
++const ERROR_SHAPE_SLOTS: usize = 8;
++
++/// Cached shapes for `Error` instances keyed by their prototype and GC epoch.
++struct ErrorShapeEntry {
++    epoch: u32,
++    proto_addr: usize,
++    has_message: bool,
++    shape: WeakSharedShape,
++}
++
++thread_local! {
++    static ERROR_SHAPES: RefCell<[Option<ErrorShapeEntry>; ERROR_SHAPE_SLOTS]> =
++        const { RefCell::new([const { None }; ERROR_SHAPE_SLOTS]) };
++}
++
++fn error_shape_slot(proto_addr: usize, has_message: bool) -> usize {
++    let hash = (proto_addr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
++        ^ u64::from(has_message);
++    ((hash >> 32) as usize) & (ERROR_SHAPE_SLOTS - 1)
++}
++
++/// Builds an `Error` object directly from a cached shape and storage.
++#[inline(never)]
++fn create_error_object(
++    context: &Context,
++    prototype: JsObject,
++    data: Error,
++    has_message: bool,
++) -> JsObject {
++    let proto_addr = {
++        let cell: &boa_gc::GcRefCell<_> = prototype.as_ref();
++        let ptr: *const _ = cell;
++        ptr.cast::<()>() as usize
++    };
++    let epoch = boa_gc::sweep_epoch();
++    let slot = error_shape_slot(proto_addr, has_message);
++    let shape = ERROR_SHAPES.with(|cell| {
++        let mut cache = cell.borrow_mut();
++        if let Some(entry) = cache[slot].as_ref()
++            && entry.epoch == epoch
++            && entry.proto_addr == proto_addr
++            && entry.has_message == has_message
++            && let Some(shape) = entry.shape.upgrade()
++            && shape
++                .prototype_ref()
++                .is_some_and(|cached| JsObject::equals(cached, &prototype))
++        {
++            return shape;
++        }
++        let base = context
++            .root_shape()
++            .shape()
++            .change_prototype_transition(Some(prototype));
++        let shape = if has_message {
++            base.insert_property_transition(TransitionKey {
++                property_key: MESSAGE_KEY.clone(),
++                attributes: SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE,
++            })
++        } else {
++            base
++        };
++        cache[slot] = Some(ErrorShapeEntry {
++            epoch,
++            proto_addr,
++            has_message,
++            shape: WeakSharedShape::from(&shape),
++        });
++        shape
++    });
++    let storage = if has_message {
++        let mut storage = Vec::with_capacity(1);
++        storage.push(JsValue::undefined());
++        storage
++    } else {
++        Vec::new()
++    };
++    #[cfg(ks_boa_counts)]
++    crate::ks_counts::objects(1);
++    JsObject::from_shared_shape_and_data_with_storage(shape, data, storage).upcast()
++}
++
+ #[cold]
+ #[inline(never)]
+ fn format_stack_frames(backtrace: &Backtrace) -> String {
+@@ -271,38 +361,13 @@ impl BuiltInConstructor for Error {
+         args: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
+-        // 1. If NewTarget is undefined, let newTarget be the active function object; else let newTarget be NewTarget.
+-        let new_target = &if new_target.is_undefined() {
+-            default_error_new_target(context, StandardConstructors::error)
+-        } else {
+-            new_target.clone()
+-        };
+-
+-        // 2. Let O be ? OrdinaryCreateFromConstructor(newTarget, "%Error.prototype%", « [[ErrorData]] »).
+-        let prototype =
+-            get_prototype_from_constructor(new_target, StandardConstructors::error, context)?;
+-        let o = JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            prototype,
+-            Error::with_caller_position(ErrorKind::Error, context),
++        construct_error(
++            new_target,
++            args,
++            context,
++            ErrorKind::Error,
++            StandardConstructors::error,
+         )
+-        .upcast();
+-
+-        // 3. If message is not undefined, then
+-        let message = args.get_or_undefined(0);
+-        if !message.is_undefined() {
+-            // a. Let msg be ? ToString(message).
+-            let msg = message.to_string(context)?;
+-
+-            // b. Perform CreateNonEnumerableDataPropertyOrThrow(O, "message", msg).
+-            o.create_non_enumerable_data_property_or_throw(js_string!("message"), msg, context);
+-        }
+-
+-        // 4. Perform ? InstallErrorCause(O, options).
+-        Self::install_error_cause(&o, args.get_or_undefined(1), context)?;
+-
+-        // 5. Return O.
+-        Ok(o.into())
+     }
+ }
+
+@@ -511,28 +576,71 @@ impl Error {
+         error_kind: ErrorKind,
+         constructor_fn: fn(&StandardConstructors) -> &StandardConstructor,
+     ) -> JsResult<JsValue> {
+-        let new_target = &if new_target.is_undefined() {
+-            default_error_new_target(context, constructor_fn)
+-        } else {
+-            new_target.clone()
+-        };
++        construct_error(new_target, args, context, error_kind, constructor_fn)
++    }
++}
+
+-        let prototype = get_prototype_from_constructor(new_target, constructor_fn, context)?;
+-        let o = JsObject::from_proto_and_data_with_shared_shape(
+-            context.root_shape(),
+-            prototype,
+-            Error::with_caller_position(error_kind, context),
+-        )
+-        .upcast();
++/// Resolves `Error`'s prototype, bypassing the property lookup for the standard
++/// constructor whose `prototype` property is non-writable and non-configurable.
++#[inline]
++fn error_prototype(
++    new_target: &JsValue,
++    context: &mut Context,
++    constructor_fn: fn(&StandardConstructors) -> &StandardConstructor,
++) -> JsResult<JsObject> {
++    let standard = constructor_fn(context.intrinsics().constructors());
++    if let Some(target) = new_target.as_object() {
++        let constructor = standard.constructor();
++        if JsObject::equals(&target, &constructor) {
++            return Ok(standard.prototype());
++        }
++    }
++    get_prototype_from_constructor(new_target, constructor_fn, context)
++}
+
+-        let message = args.get_or_undefined(0);
+-        if !message.is_undefined() {
+-            let msg = message.to_string(context)?;
++fn construct_error(
++    new_target: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++    error_kind: ErrorKind,
++    constructor_fn: fn(&StandardConstructors) -> &StandardConstructor,
++) -> JsResult<JsValue> {
++    // 1. If NewTarget is undefined, let newTarget be the active function object;
++    // else let newTarget be NewTarget.
++    let default_target;
++    let new_target = if new_target.is_undefined() {
++        default_target = default_error_new_target(context, constructor_fn);
++        &default_target
++    } else {
++        new_target
++    };
++
++    // 2. Let O be ? OrdinaryCreateFromConstructor(newTarget, "%Error.prototype%",
++    // « [[ErrorData]] »).
++    let prototype = error_prototype(new_target, context, constructor_fn)?;
++    let data = Error::with_caller_position(error_kind, context);
++
++    // 3. If message is not undefined, then
++    let message = args.get_or_undefined(0);
++    let has_message = !message.is_undefined();
++    let o = create_error_object(context, prototype, data, has_message);
++    if has_message {
++        // a. Let msg be ? ToString(message).
++        let msg = message.to_string(context)?;
++
++        // b. Perform CreateNonEnumerableDataPropertyOrThrow(O, "message", msg).
++        let mut borrowed = o.borrow_mut();
++        if let Some(slot) = borrowed.properties_mut().storage.first_mut() {
++            *slot = msg.into();
++        } else {
++            drop(borrowed);
+             o.create_non_enumerable_data_property_or_throw(js_string!("message"), msg, context);
+         }
++    }
+
+-        Error::install_error_cause(&o, args.get_or_undefined(1), context)?;
++    // 4. Perform ? InstallErrorCause(O, options).
++    Error::install_error_cause(&o, args.get_or_undefined(1), context)?;
+
+-        Ok(o.into())
+-    }
++    // 5. Return O.
++    Ok(o.into())
+ }
+diff --git a/src/error/mod.rs b/src/error/mod.rs
+index fb0d9d2..371d418 100644
+--- a/src/error/mod.rs
++++ b/src/error/mod.rs
+@@ -19,9 +19,58 @@ use crate::{
+     },
+ };
+ use boa_gc::{Finalize, Trace, custom_trace};
+-use std::{borrow::Cow, error, fmt};
++use std::{borrow::Cow, error, fmt, rc::Rc};
+ use thiserror::Error;
+
++/// Backtrace storage shared between `Error` objects and [`JsError`]s.
++/// Cloning is a reference count bump, so throwing an `Error` object no longer
++/// deep-clones its captured frames.
++#[derive(Debug, Clone, Trace, Finalize)]
++pub(crate) enum SharedErrorStack {
++    Position(#[unsafe_ignore_trace] ShadowEntry),
++    Backtrace(#[unsafe_ignore_trace] Rc<Backtrace>),
++}
++
++impl SharedErrorStack {
++    #[inline]
++    pub(crate) fn backtrace(&self) -> Option<&Backtrace> {
++        match self {
++            Self::Backtrace(bt) => Some(bt),
++            Self::Position(_) => None,
++        }
++    }
++
++    #[inline]
++    pub(crate) fn backtrace_rc(&self) -> Option<Rc<Backtrace>> {
++        match self {
++            Self::Backtrace(bt) => Some(Rc::clone(bt)),
++            Self::Position(_) => None,
++        }
++    }
++
++    #[inline]
++    pub(crate) fn position(&self) -> Option<&ShadowEntry> {
++        match self {
++            Self::Position(position) => Some(position),
++            Self::Backtrace(bt) => bt.iter().next(),
++        }
++    }
++
++    #[inline]
++    pub(crate) fn is_backtrace(&self) -> bool {
++        matches!(self, Self::Backtrace(_))
++    }
++}
++
++impl From<ErrorStack> for SharedErrorStack {
++    fn from(stack: ErrorStack) -> Self {
++        match &stack {
++            ErrorStack::Position(position) => Self::Position(position.clone()),
++            ErrorStack::Backtrace(backtrace) => Self::Backtrace(Rc::new(backtrace.clone())),
++        }
++    }
++}
++
+ /// Create an error object from a value or string literal. Optionally the
+ /// first argument of the macro can be a type of error (such as `TypeError`,
+ /// `RangeError` or `InternalError`).
+@@ -206,7 +255,8 @@ macro_rules! js_error {
+ #[boa_gc(unsafe_no_drop)]
+ pub struct JsError {
+     inner: Repr,
+-    pub(crate) backtrace: Option<Backtrace>,
++    #[unsafe_ignore_trace]
++    pub(crate) backtrace: Option<Rc<Backtrace>>,
+ }
+
+ impl Eq for JsError {}
+@@ -452,7 +502,7 @@ impl JsError {
+         // so it survives the JsError → JsValue → JsError round-trip.
+         let backtrace = value.as_object().and_then(|obj| {
+             let error = obj.downcast_ref::<Error>()?;
+-            error.stack.0.backtrace().cloned()
++            error.stack.0.backtrace_rc()
+         });
+         Self {
+             inner: Repr::Opaque(value),
+@@ -496,7 +546,7 @@ impl JsError {
+                 if let Some(backtrace) = self.backtrace
+                     && let Some(mut error) = obj.downcast_mut::<Error>()
+                 {
+-                    error.stack = IgnoreEq(ErrorStack::Backtrace(backtrace));
++                    error.stack = IgnoreEq(SharedErrorStack::Backtrace(backtrace));
+                 }
+                 Ok(obj.into())
+             }
+@@ -508,7 +558,7 @@ impl JsError {
+                     && let Some(mut error) = obj.downcast_mut::<Error>()
+                     && !error.stack.0.is_backtrace()
+                 {
+-                    error.stack = IgnoreEq(ErrorStack::Backtrace(backtrace));
++                    error.stack = IgnoreEq(SharedErrorStack::Backtrace(backtrace));
+                 }
+                 Ok(v.clone())
+             }
+@@ -923,7 +973,7 @@ pub struct JsNativeError {
+     #[source]
+     cause: Option<Box<JsError>>,
+     realm: Option<Realm>,
+-    pub(crate) stack: IgnoreEq<ErrorStack>,
++    pub(crate) stack: IgnoreEq<SharedErrorStack>,
+ }
+
+ impl fmt::Display for JsNativeError {
+@@ -994,7 +1044,7 @@ fn create_native_error_object(
+     context: &Context,
+     prototype: JsObject,
+     tag: ErrorKind,
+-    stack: &ErrorStack,
++    stack: &SharedErrorStack,
+ ) -> JsObject {
+     JsObject::from_proto_and_data_with_shared_shape(
+         context.root_shape(),
+@@ -1092,7 +1142,7 @@ impl JsNativeError {
+             message,
+             cause,
+             realm: None,
+-            stack: IgnoreEq(ErrorStack::Position(ShadowEntry::Native {
++            stack: IgnoreEq(SharedErrorStack::Position(ShadowEntry::Native {
+                 function_name: None,
+                 source_info: NativeSourceInfo::caller(),
+             })),
+diff --git a/src/object/mod.rs b/src/object/mod.rs
+index 591e35c..e25fd39 100644
+--- a/src/object/mod.rs
++++ b/src/object/mod.rs
+@@ -194,7 +194,7 @@ impl<T: Default> Default for Object<T> {
+ const _: () = assert!(size_of::<Object<OrdinaryObject>>() <= 32);
+
+ /// A Private Name.
+-#[derive(Clone, Debug, PartialEq, Eq, Trace, Finalize)]
++#[derive(Clone, Debug, Trace, Finalize)]
+ pub struct PrivateName {
+     /// The `[[Description]]` internal slot of the private name.
+     description: JsString,
+@@ -203,6 +203,15 @@ pub struct PrivateName {
+     id: usize,
+ }
+
++impl PartialEq for PrivateName {
++    #[inline]
++    fn eq(&self, other: &Self) -> bool {
++        self.id == other.id && self.description == other.description
++    }
++}
++
++impl Eq for PrivateName {}
++
+ impl PrivateName {
+     /// Create a new private name.
+     pub(crate) const fn new(description: JsString, id: usize) -> Self {
+@@ -344,6 +353,50 @@ impl<T: ?Sized> Object<T> {
+
+         self.private_elements.push((name, element));
+     }
++
++    /// Reads a field or method without building an error for the fallback path.
++    #[inline]
++    pub(crate) fn private_field_get(&self, name: &PrivateName) -> Option<JsValue> {
++        for (key, element) in &self.private_elements {
++            if key == name {
++                return match element {
++                    PrivateElement::Field(value) => Some(value.clone()),
++                    PrivateElement::Method(value) => Some(value.clone().into()),
++                    PrivateElement::Accessor { .. } => None,
++                };
++            }
++        }
++        None
++    }
++
++    /// Sets a private field, reporting whether the element was a writable field.
++    #[inline]
++    pub(crate) fn private_field_set(&mut self, name: &PrivateName, value: &JsValue) -> bool {
++        for (key, element) in &mut self.private_elements {
++            if key == name {
++                if let PrivateElement::Field(field) = element {
++                    *field = value.clone();
++                    return true;
++                }
++                return false;
++            }
++        }
++        false
++    }
++}
++
++impl JsObject {
++    /// Reads a private field or method without cloning the object or building a fast-path error.
++    #[inline]
++    pub(crate) fn private_field_get_fast(&self, name: &PrivateName) -> Option<JsValue> {
++        self.borrow().private_field_get(name)
++    }
++
++    /// Sets a private field, returning `false` when the generic path must handle the element.
++    #[inline]
++    pub(crate) fn private_field_set_fast(&self, name: &PrivateName, value: &JsValue) -> bool {
++        self.borrow_mut().private_field_set(name, value)
++    }
+ }
+
+ /// The functions binding.
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index c0ab42f..8de8baa 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -8,16 +8,15 @@ use crate::{
+     Context, JsError, JsExpect, JsNativeError, JsObject, JsResult, JsString, JsValue, Module,
+     builtins::promise::{PromiseCapability, ResolvingFunctions},
+     environments::EnvironmentStack,
+-    error::RuntimeLimitError,
++    error::{RuntimeLimitError, SharedErrorStack},
+     object::JsFunction,
+     realm::Realm,
+     script::Script,
+     vm::opcode::{OPCODE_HANDLERS, OPCODE_HANDLERS_BUDGET},
+-    vm::shadow_stack::ErrorStack,
+ };
+ use boa_gc::{Finalize, Gc, Trace, custom_trace};
+ use shadow_stack::ShadowStack;
+-use std::{future::Future, ops::ControlFlow, path::Path, pin::Pin, task};
++use std::{future::Future, ops::ControlFlow, path::Path, pin::Pin, rc::Rc, task};
+ use thin_vec::ThinVec;
+
+ // The `run` fast path below only exists without the fuzz/trace instrumentation.
+@@ -4538,15 +4537,13 @@ fn private_field_fast(
+     if is_set {
+         let object = context.register_at(rp, object.into());
+         let value = context.register_at(rp, value.into());
+-        if object.with_object(|obj| matches!(obj.private_set_fast(&name, value.clone()), Ok(None)))
+-            == Some(true)
+-        {
++        if object.with_object(|obj| obj.private_field_set_fast(&name, value)) == Some(true) {
+             return next_pc;
+         }
+     } else {
+         let result = context
+             .register_at(rp, object.into())
+-            .with_object(|obj| obj.private_get_fast(&name).ok().flatten())
++            .with_object(|obj| obj.private_field_get_fast(&name))
+             .flatten();
+         if let Some(result) = result {
+             context.set_register_at(rp, value.into(), result);
+@@ -6313,7 +6310,9 @@ impl Context {
+         if err.backtrace.is_none() {
+             let limit = self.vm.runtime_limits.backtrace_limit();
+             let pc = self.vm.frame().pc;
+-            err.backtrace = Some(self.vm.shadow_stack.take(limit, pc, &self.vm.frames));
++            err.backtrace = Some(Rc::new(
++                self.vm.shadow_stack.take(limit, pc, &self.vm.frames),
++            ));
+         }
+     }
+
+@@ -6360,7 +6359,7 @@ impl Context {
+     #[inline(never)]
+     fn dispatch_catchable_error(&mut self, mut err: JsError) -> ControlFlow<CompletionRecord> {
+         if let Some(native) = err.as_native_mut()
+-            && let ErrorStack::Position(position) = &mut native.stack.0
++            && let SharedErrorStack::Position(position) = &mut native.stack.0
+         {
+             let limit = self.vm.runtime_limits.backtrace_limit();
+             let pc = self.vm.frame().pc;
+@@ -6368,7 +6367,7 @@ impl Context {
+                 self.vm
+                     .shadow_stack
+                     .take_and_push(limit, pc, position.clone(), &self.vm.frames);
+-            native.stack.0 = ErrorStack::Backtrace(backtrace);
++            native.stack.0 = SharedErrorStack::Backtrace(Rc::new(backtrace));
+         }
+
+         // Note: -1 because we increment after fetching the opcode.
+@@ -6442,7 +6441,7 @@ impl Context {
+                 .pending_exception
+                 .as_mut()
+                 .expect("pending exception must exist")
+-                .backtrace = Some(backtrace);
++                .backtrace = Some(Rc::new(backtrace));
+         }
+     }
+
+diff --git a/src/vm/opcode/get/private.rs b/src/vm/opcode/get/private.rs
+index 99e7084..5fb75a6 100644
+--- a/src/vm/opcode/get/private.rs
++++ b/src/vm/opcode/get/private.rs
+@@ -29,14 +29,11 @@ impl GetPrivateField {
+             .expect("private name must be in environment");
+
+         let object = context.vm.get_register(object.into());
+-        let fast = object.with_object(|obj| obj.private_get_fast(&name));
+-        match fast {
+-            Some(Ok(Some(value))) => {
+-                context.vm.set_register(dst.into(), value);
+-                return Ok(());
+-            }
+-            Some(Err(err)) => return Err(err),
+-            Some(Ok(None)) | None => {}
++        if let Some(Some(value)) =
++            object.with_object(|obj| obj.private_field_get_fast(&name))
++        {
++            context.vm.set_register(dst.into(), value);
++            return Ok(());
+         }
+
+         let object = object.clone();
+diff --git a/src/vm/opcode/set/private.rs b/src/vm/opcode/set/private.rs
+index 8119172..1f0246f 100644
+--- a/src/vm/opcode/set/private.rs
++++ b/src/vm/opcode/set/private.rs
+@@ -32,11 +32,10 @@ impl SetPrivateField {
+
+         let object_value = context.vm.get_register(object.into());
+         if object_value.is_object() {
+-            let value = context.vm.get_register(value.into()).clone();
+-            let fast = object_value.with_object(|obj| obj.private_set_fast(&name, value));
+-            match fast {
+-                Some(Ok(None)) => return Ok(()),
+-                Some(Err(err)) => return Err(err),
+-                Some(Ok(Some(_))) | None => {}
++            let value = context.vm.get_register(value.into());
++            if object_value.with_object(|obj| obj.private_field_set_fast(&name, value))
++                == Some(true)
++            {
++                return Ok(());
+             }
+         }
