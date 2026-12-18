@@ -1,0 +1,962 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 12:49:33 +0000
+Subject: [PATCH] vm,shape,proxy: unique-shape simple_prop, direct
+ PropertyTable lookup, single-borrow proxy trap
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/object/mod.rs           |  26 ++-
+ src/builtins/object/tests.rs         |  40 ++++
+ src/builtins/proxy/mod.rs            | 100 +++++----
+ src/builtins/proxy/tests.rs          | 113 ++++++++++
+ src/object/shape/property_table.rs   |  55 ++---
+ src/object/shape/shared_shape/mod.rs |   2 +-
+ src/vm/simple_prop.rs                | 310 ++++++++++++++++++++++-----
+ 7 files changed, 510 insertions(+), 136 deletions(-)
+
+diff --git a/src/builtins/object/mod.rs b/src/builtins/object/mod.rs
+index 367b4c7..5cedaa6 100644
+--- a/src/builtins/object/mod.rs
++++ b/src/builtins/object/mod.rs
+@@ -39,6 +39,7 @@ use crate::{
+         },
+         shape::{
+             SharedShape,
++            shared_shape::template::ObjectTemplate,
+             slot::{Slot, SlotAttributes},
+         },
+     },
+@@ -290,16 +291,18 @@ fn indexed_string_key(index: u32) -> JsValue {
+ /// Kitesurf: build a dense `Array` from values that already have their final length.
+ #[inline(never)]
+ fn create_dense_array(elements: ThinVec<JsValue>, context: &Context) -> JsObject {
++    create_dense_array_with(context.intrinsics().templates().array(), elements)
++}
++
++/// Kitesurf: dense `Array` creation with an already resolved template.
++#[inline(never)]
++fn create_dense_array_with(template: &ObjectTemplate, elements: ThinVec<JsValue>) -> JsObject {
+     let length = elements.len();
+-    context
+-        .intrinsics()
+-        .templates()
+-        .array()
+-        .create_with_indexed_properties(
+-            Array,
+-            vec![JsValue::new(length)],
+-            IndexedProperties::from_dense_js_value(elements),
+-        )
++    template.create_with_indexed_properties(
++        Array,
++        vec![JsValue::new(length)],
++        IndexedProperties::from_dense_js_value(elements),
++    )
+ }
+
+ /// Kitesurf: which own string properties `EnumerableOwnPropertyNames` collects.
+@@ -372,7 +375,7 @@ impl OwnStringCollector {
+ }
+
+ /// Kitesurf: string-key `JsValue` cloned from a property key.
+-#[inline(never)]
++#[inline]
+ fn string_key_value(key: &PropertyKey) -> JsValue {
+     match key {
+         PropertyKey::String(string) => JsValue::from(string.clone_ref()),
+@@ -2608,13 +2611,14 @@ impl OrdinaryObject {
+         if kind != OwnStringKind::KeyAndValue {
+             return Some(collector.out);
+         }
++        let template = context.intrinsics().templates().array();
+         let mut entries = ThinVec::with_capacity(collector.out.len() / 2);
+         let mut values = collector.out.into_iter();
+         while let (Some(key), Some(value)) = (values.next(), values.next()) {
+             let mut pair = ThinVec::with_capacity(2);
+             pair.push(key);
+             pair.push(value);
+-            entries.push(create_dense_array(pair, context).into());
++            entries.push(create_dense_array_with(template, pair).into());
+         }
+         Some(entries)
+     }
+diff --git a/src/builtins/object/tests.rs b/src/builtins/object/tests.rs
+index 150fd60..5a03bd6 100644
+--- a/src/builtins/object/tests.rs
++++ b/src/builtins/object/tests.rs
+@@ -1899,3 +1899,43 @@ fn deferred_object_prototype_chain_semantics() {
+         })() === "ok"
+     "#})]);
+ }
++
++#[test]
++fn large_dictionary_enumeration_matches_proxy_after_mutations() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            for (const count of [9, 33, 96]) {
++                const object = {};
++                for (let i = 0; i < count; i++) object["k" + ((i * 37) % 211)] = i;
++                const sym = Symbol("s");
++                object[sym] = 7;
++                Object.defineProperty(object, "hidden", {
++                    value: 1, enumerable: false, configurable: true
++                });
++                object[2] = "two";
++                object[10] = "ten";
++                for (let i = 0; i < count; i += 5) delete object["k" + ((i * 37) % 211)];
++                for (let i = 1; i < count; i += 7) object["k" + i] = i + 100;
++                const proxy = new Proxy(object, {});
++                const keys = Object.keys(object);
++                if (keys.join("|") !== Object.keys(proxy).join("|")) return false;
++                const values = Object.values(object);
++                const pvalues = Object.values(proxy);
++                if (values.length !== pvalues.length) return false;
++                for (let i = 0; i < values.length; i++) {
++                    if (values[i] !== pvalues[i]) return false;
++                }
++                const entries = Object.entries(object);
++                const pentries = Object.entries(proxy);
++                if (entries.length !== pentries.length) return false;
++                for (let i = 0; i < entries.length; i++) {
++                    if (entries[i][0] !== pentries[i][0]
++                        || entries[i][1] !== pentries[i][1]) return false;
++                }
++                entries[0][0] = "mutated";
++                if (Object.entries(object)[0][0] === "mutated") return false;
++            }
++            return true;
++        })()
++    "#})]);
++}
+diff --git a/src/builtins/proxy/mod.rs b/src/builtins/proxy/mod.rs
+index de3a08c..59f1ac3 100644
+--- a/src/builtins/proxy/mod.rs
++++ b/src/builtins/proxy/mod.rs
+@@ -1380,17 +1380,6 @@ fn classify_trap_value(value: &JsValue) -> TrapLookup {
+         .unwrap_or(TrapLookup::NotCallable)
+ }
+
+-/// Reads a cached own data trap slot, reclassifying its current value.
+-#[inline(never)]
+-fn read_cached_trap_slot(handler: &JsObject, slot: u16) -> TrapLookup {
+-    let borrowed = handler.borrow();
+-    let properties = borrowed.properties();
+-    let Some(value) = properties.storage.get(slot as usize) else {
+-        return TrapLookup::Slow;
+-    };
+-    classify_trap_value(value)
+-}
+-
+ /// Whether the handler's current prototype shapes match the recorded chain.
+ #[inline(never)]
+ fn proto_chain_matches(handler: &JsObject, cache: &ProxyTrapCache) -> bool {
+@@ -1511,35 +1500,55 @@ fn fill_trap_cache(
+     }
+ }
+
++enum TrapCacheStep {
++    Done(TrapLookup),
++    Fill,
++    Absent,
++}
++
+ /// Looks up a handler trap through the proxy's shape-guarded own-slot cache.
+ #[inline(never)]
+ fn cached_trap_lookup(proxy: &Proxy, handler: &JsObject, kind: TrapKind) -> TrapLookup {
+     let cache = &proxy.trap_cache;
+     let epoch = boa_gc::sweep_epoch();
+-    let (shape_addr, shape_version) = {
++    let step = {
+         let borrowed = handler.borrow();
+-        let shape = &borrowed.properties().shape;
+-        (shape.to_addr_usize(), shape.unique_version())
++        let properties = borrowed.properties();
++        let shape = &properties.shape;
++        let shape_addr = shape.to_addr_usize();
++        let shape_version = shape.unique_version();
++        if !cache.matches(epoch, shape_addr, shape_version) {
++            cache.arm(epoch, shape_addr, shape_version);
++            TrapCacheStep::Fill
++        } else {
++            let entry = cache.entry(kind);
++            if entry <= TRAP_SLOT_MAX {
++                if let Some(value) = properties.storage.get(entry as usize) {
++                    TrapCacheStep::Done(classify_trap_value(value))
++                } else {
++                    TrapCacheStep::Done(TrapLookup::Slow)
++                }
++            } else if entry == TRAP_SLOT_UNKNOWN {
++                TrapCacheStep::Fill
++            } else if entry == TRAP_SLOT_ABSENT {
++                TrapCacheStep::Absent
++            } else {
++                TrapCacheStep::Done(TrapLookup::Slow)
++            }
++        }
+     };
+-    if !cache.matches(epoch, shape_addr, shape_version) {
+-        cache.arm(epoch, shape_addr, shape_version);
+-        return fill_trap_cache(cache, handler, kind);
+-    }
+-    let entry = cache.entry(kind);
+-    if entry == TRAP_SLOT_UNKNOWN {
+-        return fill_trap_cache(cache, handler, kind);
+-    }
+-    if entry <= TRAP_SLOT_MAX {
+-        return read_cached_trap_slot(handler, entry);
+-    }
+-    if entry == TRAP_SLOT_ABSENT {
+-        if proto_chain_matches(handler, cache) {
+-            return TrapLookup::Absent;
++    match step {
++        TrapCacheStep::Done(lookup) => lookup,
++        TrapCacheStep::Fill => fill_trap_cache(cache, handler, kind),
++        TrapCacheStep::Absent => {
++            if proto_chain_matches(handler, cache) {
++                TrapLookup::Absent
++            } else {
++                cache.invalidate_absent();
++                fill_trap_cache(cache, handler, kind)
++            }
+         }
+-        cache.invalidate_absent();
+-        return fill_trap_cache(cache, handler, kind);
+     }
+-    TrapLookup::Slow
+ }
+
+ /// Resolves a proxy's target and trap, cloning the handler only when a JS trap exists or runs.
+@@ -2090,9 +2099,12 @@ impl ProtoDescriptorFields {
+     };
+ }
+
++const OWN_DESCRIPTOR_CACHE_WAYS: usize = 4;
++
+ thread_local! {
+-    static OWN_DESCRIPTOR_SHAPE: Cell<DescriptorShapeFields> =
+-        const { Cell::new(DescriptorShapeFields::EMPTY) };
++    static OWN_DESCRIPTOR_SHAPES: [Cell<DescriptorShapeFields>; OWN_DESCRIPTOR_CACHE_WAYS] =
++        const { [const { Cell::new(DescriptorShapeFields::EMPTY) }; OWN_DESCRIPTOR_CACHE_WAYS] };
++    static OWN_DESCRIPTOR_SHAPE_NEXT: Cell<u8> = const { Cell::new(0) };
+     static PROTO_DESCRIPTOR_SHAPE: Cell<ProtoDescriptorFields> =
+         const { Cell::new(ProtoDescriptorFields::EMPTY) };
+ }
+@@ -2141,18 +2153,26 @@ fn collect_descriptor_own_fields(
+     let epoch = boa_gc::sweep_epoch();
+     let shape_addr = shape.to_addr_usize();
+     let shape_version = shape.unique_version();
+-    let cached = OWN_DESCRIPTOR_SHAPE.with(Cell::get);
+-    let (present, slots) = if cached.epoch == epoch
+-        && cached.shape_addr == shape_addr
+-        && cached.shape_version == shape_version
+-    {
++    let cached = OWN_DESCRIPTOR_SHAPES.with(|shapes| {
++        shapes.iter().map(|cell| cell.get()).find(|cached| {
++            cached.epoch == epoch
++                && cached.shape_addr == shape_addr
++                && cached.shape_version == shape_version
++        })
++    });
++    let (present, slots) = if let Some(cached) = cached {
+         (cached.present, cached.slots)
+     } else {
+         let mut present = 0u8;
+         let mut slots = [0u16; DESCRIPTOR_FIELD_COUNT];
+         scan_descriptor_own_shape(shape, &mut present, &mut slots)?;
+-        OWN_DESCRIPTOR_SHAPE.with(|cell| {
+-            cell.set(DescriptorShapeFields {
++        let way = OWN_DESCRIPTOR_SHAPE_NEXT.with(|next| {
++            let way = usize::from(next.get()) & (OWN_DESCRIPTOR_CACHE_WAYS - 1);
++            next.set(((way + 1) & (OWN_DESCRIPTOR_CACHE_WAYS - 1)) as u8);
++            way
++        });
++        OWN_DESCRIPTOR_SHAPES.with(|shapes| {
++            shapes[way].set(DescriptorShapeFields {
+                 epoch,
+                 shape_addr,
+                 shape_version,
+diff --git a/src/builtins/proxy/tests.rs b/src/builtins/proxy/tests.rs
+index dad624d..b075939 100644
+--- a/src/builtins/proxy/tests.rs
++++ b/src/builtins/proxy/tests.rs
+@@ -2222,3 +2222,116 @@ fn host_proxy_for_in_keys_fast_path_and_fallbacks() {
+         "#}))
+         .is_err());
+ }
++
++#[test]
++fn trap_cache_refreshes_slot_values_shapes_and_revocation() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const target = { x: 1, y: 2 };
++            const handler = {
++                get(t, k, r) { return Reflect.get(t, k, r) + 10; },
++                has(t, k) { return Reflect.has(t, k); },
++                set(t, k, v, r) { return Reflect.set(t, k, v, r); },
++            };
++            const proxy = new Proxy(target, handler);
++            if (proxy.x !== 11 || proxy.x !== 11) return false;
++            handler.get = function (t, k, r) { return Reflect.get(t, k, r) + 20; };
++            if (proxy.x !== 21) return false;
++            delete handler.get;
++            if (proxy.x !== 1) return false;
++            handler.get = function (t, k, r) { return Reflect.get(t, k, r) + 30; };
++            proxy.z = 5;
++            if (proxy.z !== 35 || target.z !== 5) return false;
++            handler.has = function () { return false; };
++            if (("x" in proxy) !== false) return false;
++            delete handler.has;
++            if (("x" in proxy) !== true) return false;
++
++            const frozen = Object.freeze({ x: 7 });
++            const frozenHandler = { get(t, k, r) { return Reflect.get(t, k, r); } };
++            const frozenProxy = new Proxy(frozen, frozenHandler);
++            if (frozenProxy.x !== 7) return false;
++            frozenHandler.get = function () { return 8; };
++            let threw = false;
++            try { frozenProxy.x; } catch (e) { threw = e instanceof TypeError; }
++            if (!threw) return false;
++
++            const { proxy: revocable, revoke } = Proxy.revocable({ a: 1 }, {
++                get() { return 1; }
++            });
++            if (revocable.a !== 1) return false;
++            revoke();
++            let revoked = false;
++            try { revocable.a; } catch (e) { revoked = e instanceof TypeError; }
++            return revoked;
++        })()
++    "#})]);
++}
++
++#[test]
++fn descriptor_field_cache_matches_reflect_for_mixed_shapes() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const target = {
++                a: 1,
++                b: 2,
++                get total() { return this.a + this.b; },
++                set total(v) { this.a = v; },
++                hidden: 3,
++            };
++            Object.defineProperty(target, "hidden", {
++                value: 3, enumerable: false, writable: true, configurable: true
++            });
++            for (let i = 0; i < 6; i++) target["p" + i] = i;
++            const handler = {
++                getOwnPropertyDescriptor(t, k) {
++                    return Reflect.getOwnPropertyDescriptor(t, k);
++                },
++                defineProperty(t, k, d) { return Reflect.defineProperty(t, k, d); },
++                get(t, k, r) { return Reflect.get(t, k, r); },
++                set(t, k, v, r) { return Reflect.set(t, k, v, r); },
++                has(t, k) { return Reflect.has(t, k); },
++            };
++            const proxy = new Proxy(target, handler);
++            const check = () => {
++                if (Object.keys(proxy).join(",") !== Object.keys(target).join(",")) return false;
++                const values = Object.values(proxy);
++                const expected = Object.values(target);
++                if (values.length !== expected.length) return false;
++                for (let i = 0; i < values.length; i++) {
++                    if (!Object.is(values[i], expected[i])) return false;
++                }
++                const entries = Object.entries(proxy);
++                const expectedEntries = Object.entries(target);
++                if (entries.length !== expectedEntries.length) return false;
++                for (let i = 0; i < entries.length; i++) {
++                    if (entries[i][0] !== expectedEntries[i][0]
++                        || !Object.is(entries[i][1], expectedEntries[i][1])) return false;
++                }
++                const d = Reflect.getOwnPropertyDescriptor(proxy, "total");
++                if (typeof d.get !== "function" || typeof d.set !== "function"
++                    || d.enumerable !== true) return false;
++                const data = Reflect.getOwnPropertyDescriptor(proxy, "a");
++                return data.value === target.a && data.writable === true;
++            };
++            for (let round = 0; round < 4; round++) {
++                if (!check()) return false;
++                proxy.a = (proxy.a + 1) | 0;
++                proxy["p" + round] = round + 10;
++                proxy.total = 5 + round;
++                if (!check()) return false;
++            }
++            for (let i = 0; i < 8; i++) {
++                const key = i % 2 === 0 ? "a" : "total";
++                if (!Reflect.getOwnPropertyDescriptor(proxy, key)) return false;
++            }
++            delete target.b;
++            target[1] = "one";
++            Object.defineProperty(target, "p0", {
++                get() { return 42; }, enumerable: true, configurable: true
++            });
++            if (!check()) return false;
++            return proxy["p0"] === 42;
++        })()
++    "#})]);
++}
+diff --git a/src/object/shape/property_table.rs b/src/object/shape/property_table.rs
+index 72f77f7..b482559 100644
+--- a/src/object/shape/property_table.rs
++++ b/src/object/shape/property_table.rs
+@@ -151,7 +151,7 @@ fn hash_symbol_property_key(key: &PropertyKey) -> u64 {
+ }
+
+ /// Folds the 64-bit Fx hash into a 32-bit tag.
+-#[inline(never)]
++#[inline]
+ pub(crate) fn hash_property_key(key: &PropertyKey) -> u32 {
+     let hash = match key {
+         PropertyKey::String(string) => return hash_string_key(string),
+@@ -338,9 +338,9 @@ impl PropertyTableInner {
+         self.table = table;
+     }
+
+-    /// Finds the table slot and `keys` position of `key`, assuming `table` is non-empty.
++    /// Finds the `keys` position and slot of `key`, assuming `table` is non-empty.
+     #[inline(never)]
+-    fn find_entry(&self, key: &PropertyKey) -> Option<(usize, u32)> {
++    fn find_entry(&self, key: &PropertyKey) -> Option<(u32, Slot)> {
+         debug_assert!(!self.table.is_empty());
+         match key {
+             PropertyKey::String(query) => self.find_entry_string(query, hash_string_key(query)),
+@@ -350,7 +350,7 @@ impl PropertyTableInner {
+
+     /// The string-key probe of [`Self::find_entry`], kept compact for the common property key.
+     #[inline]
+-    fn find_entry_string(&self, query: &JsString, tag: u32) -> Option<(usize, u32)> {
++    fn find_entry_string(&self, query: &JsString, tag: u32) -> Option<(u32, Slot)> {
+         let mask = self.table.len() - 1;
+         let mut slot = (tag as usize) & mask;
+         loop {
+@@ -358,8 +358,11 @@ impl PropertyTableInner {
+             if entry.pos == EMPTY_POS {
+                 return None;
+             }
+-            if entry.tag == tag && key_matches_string(&self.keys[entry.pos as usize].0, query) {
+-                return Some((slot, entry.pos));
++            if entry.tag == tag {
++                let (candidate, found) = &self.keys[entry.pos as usize];
++                if key_matches_string(candidate, query) {
++                    return Some((entry.pos, *found));
++                }
+             }
+             slot = (slot + 1) & mask;
+         }
+@@ -368,7 +371,7 @@ impl PropertyTableInner {
+     /// The non-string probe of [`Self::find_entry`], kept out of the string hot path.
+     #[cold]
+     #[inline(never)]
+-    fn find_entry_non_string(&self, key: &PropertyKey, tag: u32) -> Option<(usize, u32)> {
++    fn find_entry_non_string(&self, key: &PropertyKey, tag: u32) -> Option<(u32, Slot)> {
+         let mask = self.table.len() - 1;
+         let mut slot = (tag as usize) & mask;
+         loop {
+@@ -376,8 +379,11 @@ impl PropertyTableInner {
+             if entry.pos == EMPTY_POS {
+                 return None;
+             }
+-            if entry.tag == tag && keys_equal(&self.keys[entry.pos as usize].0, key) {
+-                return Some((slot, entry.pos));
++            if entry.tag == tag {
++                let (candidate, found) = &self.keys[entry.pos as usize];
++                if keys_equal(candidate, key) {
++                    return Some((entry.pos, *found));
++                }
+             }
+             slot = (slot + 1) & mask;
+         }
+@@ -390,22 +396,18 @@ impl PropertyTableInner {
+
+     /// Returns `n` cloned keys, in insertion order.
+     pub(crate) fn keys_cloned_n(&self, n: u32) -> Vec<PropertyKey> {
+-        let n = n as usize;
+-
+-        self.keys
+-            .iter()
+-            .take(n)
+-            .map(|(key, _)| key)
+-            .filter(|key| matches!(key, PropertyKey::String(_)))
+-            .chain(
+-                self.keys
+-                    .iter()
+-                    .take(n)
+-                    .map(|(key, _)| key)
+-                    .filter(|key| matches!(key, PropertyKey::Symbol(_))),
+-            )
+-            .cloned()
+-            .collect()
++        let limit = (n as usize).min(self.keys.len());
++        let mut keys = Vec::with_capacity(limit);
++        let mut symbols = Vec::new();
++        for (key, _) in &self.keys[..limit] {
++            match key {
++                PropertyKey::String(_) => keys.push(key.clone()),
++                PropertyKey::Symbol(_) => symbols.push(key.clone()),
++                PropertyKey::Index(_) => {}
++            }
++        }
++        keys.extend(symbols);
++        keys
+     }
+
+     /// Returns a new table with `n` cloned properties.
+@@ -587,7 +589,7 @@ impl PropertyTableInner {
+             };
+         }
+         self.find_entry(key)
+-            .and_then(|(_, pos)| ((pos as usize) < limit).then_some(self.keys[pos as usize].1))
++            .and_then(|(pos, slot)| ((pos as usize) < limit).then_some(slot))
+     }
+
+     /// Lookup a property in the whole table.
+@@ -607,7 +609,6 @@ impl PropertyTableInner {
+             };
+         }
+         self.find_entry(key)
+-            .map(|(_, pos)| (pos, self.keys[pos as usize].1))
+     }
+
+     /// Returns `true` if the table holds `key`.
+diff --git a/src/object/shape/shared_shape/mod.rs b/src/object/shape/shared_shape/mod.rs
+index 675cdb1..68ab68e 100644
+--- a/src/object/shape/shared_shape/mod.rs
++++ b/src/object/shape/shared_shape/mod.rs
+@@ -512,7 +512,7 @@ impl SharedShape {
+         }
+     }
+
+-    #[inline(never)]
++    #[inline]
+     fn lookup_large(&self, key: &PropertyKey, property_count: u32) -> Option<Slot> {
+         let property_table_inner = self.property_table().inner().borrow();
+         property_table_inner.get_within(key, property_count)
+diff --git a/src/vm/simple_prop.rs b/src/vm/simple_prop.rs
+index bb70aa3..d47a83e 100644
+--- a/src/vm/simple_prop.rs
++++ b/src/vm/simple_prop.rs
+@@ -89,9 +89,10 @@ struct Step {
+ struct ShapeCache {
+     epoch: Cell<u32>,
+     addrs: [Cell<usize>; 2],
++    versions: [Cell<u32>; 2],
+     slots: [[Cell<u16>; MAX_NAMES]; 2],
+     writable: [Cell<u8>; 2],
+-    next: Cell<usize>,
++    next: Cell<u8>,
+ }
+
+ pub(super) struct SimplePropPlan {
+@@ -171,6 +172,7 @@ fn new_plan() -> Box<SimplePropPlan> {
+         shape_cache: ShapeCache {
+             epoch: Cell::new(0),
+             addrs: [const { Cell::new(0) }; 2],
++            versions: [const { Cell::new(0) }; 2],
+             slots: [const { [const { Cell::new(u16::MAX) }; MAX_NAMES] }; 2],
+             writable: [const { Cell::new(0) }; 2],
+             next: Cell::new(0),
+@@ -262,21 +264,8 @@ fn prop_slot_direct(
+ }
+
+ #[inline]
+-fn cached_prop_slot(
+-    code: &CodeBlock,
+-    plan: &SimplePropPlan,
+-    ic: u8,
+-    cache_index: u8,
+-    guard: &RefMut<'_, ErasedObject>,
+-    write: bool,
+-) -> Option<u32> {
+-    let index = usize::from(cache_index);
++fn shape_cache_way(plan: &SimplePropPlan, guard: &RefMut<'_, ErasedObject>) -> usize {
+     let shape = guard.shape();
+-    // Shared layouts are immutable; the sweep epoch prevents address reuse.
+-    if index >= MAX_NAMES || !shape.is_shared() {
+-        let slot = prop_slot(code, ic, guard)?;
+-        return (!write || slot.attributes.contains(SlotAttributes::WRITABLE)).then_some(slot.index);
+-    }
+     let cache = &plan.shape_cache;
+     let epoch = boa_gc::sweep_epoch();
+     if cache.epoch.get() != epoch {
+@@ -285,20 +274,42 @@ fn cached_prop_slot(
+         cache.epoch.set(epoch);
+     }
+     let addr = shape.to_addr_usize();
+-    let way = if cache.addrs[0].get() == addr {
++    // `unique_version` is 0 for shared shapes and bumps on in-place unique mutations.
++    let version = shape.unique_version();
++    if cache.addrs[0].get() == addr && cache.versions[0].get() == version {
+         0
+-    } else if cache.addrs[1].get() == addr {
++    } else if cache.addrs[1].get() == addr && cache.versions[1].get() == version {
+         1
+     } else {
+-        let way = cache.next.get();
+-        cache.next.set(way ^ 1);
++        let way = usize::from(cache.next.get()) & 1;
++        cache.next.set((way ^ 1) as u8);
+         cache.addrs[way].set(addr);
++        cache.versions[way].set(version);
+         for slot in &cache.slots[way] {
+             slot.set(u16::MAX);
+         }
+         cache.writable[way].set(0);
+         way
+-    };
++    }
++}
++
++#[inline]
++fn cached_prop_slot(
++    code: &CodeBlock,
++    cache: &ShapeCache,
++    ic: u8,
++    cache_index: u8,
++    guard: &RefMut<'_, ErasedObject>,
++    way: usize,
++    write: bool,
++) -> Option<u32> {
++    let index = usize::from(cache_index);
++    if index >= MAX_NAMES {
++        let slot = prop_slot(code, ic, guard)?;
++        return (!write || slot.attributes.contains(SlotAttributes::WRITABLE))
++            .then_some(slot.index);
++    }
++    let way = way & 1;
+     let cached = cache.slots[way][index].get();
+     if cached != u16::MAX {
+         return (!write || cache.writable[way].get() & (1 << index) != 0)
+@@ -1027,7 +1038,7 @@ pub(super) fn build_simple_prop_plan(code: &CodeBlock) -> Option<Box<SimplePropP
+         }
+         let index = property_ics[..property_count]
+             .iter()
+-            .position(|ic| *ic == step.a)
++            .position(|ic| body.ic_names[usize::from(*ic)] == body.ic_names[usize::from(step.a)])
+             .or_else(|| {
+                 if property_count == MAX_NAMES {
+                     return None;
+@@ -1054,6 +1065,50 @@ struct Exec {
+     len: usize,
+ }
+
++impl Exec {
++    #[inline]
++    fn written(&self, slot: u32) -> Option<i32> {
++        if self.len > 0 && self.slots[0] == slot {
++            Some(self.vals[0])
++        } else if self.len > 1 && self.slots[1] == slot {
++            Some(self.vals[1])
++        } else {
++            None
++        }
++    }
++
++    #[inline]
++    fn is_written(&self, slot: u32) -> bool {
++        (self.len > 0 && self.slots[0] == slot)
++            || (self.len > 1 && self.slots[1] == slot)
++    }
++
++    #[inline]
++    fn record(&mut self, slot: u32, value: i32) {
++        if self.len > 0 && self.slots[0] == slot {
++            self.vals[0] = value;
++            return;
++        }
++        if self.len > 1 && self.slots[1] == slot {
++            self.vals[1] = value;
++            return;
++        }
++        match self.len {
++            0 => {
++                self.slots[0] = slot;
++                self.vals[0] = value;
++                self.len = 1;
++            }
++            1 => {
++                self.slots[1] = slot;
++                self.vals[1] = value;
++                self.len = 2;
++            }
++            _ => debug_assert!(false, "plan wrote more than MAX_WRITES distinct slots"),
++        }
++    }
++}
++
+ #[inline(never)]
+ fn run_plan(
+     code: &CodeBlock,
+@@ -1063,6 +1118,11 @@ fn run_plan(
+     names: &mut [i32],
+     exec: &mut Exec,
+ ) -> Option<i32> {
++    // Shapes stay fixed across a plan while the receiver borrow excludes user code; the
++    // version check catches in-place unique mutations and the epoch check prevents address reuse.
++    let cache_way = guard
++        .as_deref()
++        .map(|guard| shape_cache_way(plan, guard));
+     for step in &plan.steps[..usize::from(plan.step_count)] {
+         let dst = usize::from(step.dst) & REG_MASK;
+         match step.op {
+@@ -1131,15 +1191,17 @@ fn run_plan(
+             }
+             OP_GET => {
+                 let guard = guard.as_deref_mut()?;
+-                let slot = cached_prop_slot(code, plan, step.a, step.b, guard, false)?;
+-                let mut value = None;
+-                for index in 0..exec.len {
+-                    if exec.slots[index] == slot {
+-                        value = Some(exec.vals[index]);
+-                        break;
+-                    }
+-                }
+-                let value = match value {
++                let way = cache_way?;
++                let slot = cached_prop_slot(
++                    code,
++                    &plan.shape_cache,
++                    step.a,
++                    step.b,
++                    guard,
++                    way,
++                    false,
++                )?;
++                let value = match exec.written(slot) {
+                     Some(value) => value,
+                     None => guard
+                         .properties()
+@@ -1151,21 +1213,23 @@ fn run_plan(
+             }
+             OP_GET_SLOT => {
+                 let guard = guard.as_deref_mut()?;
+-                let slot = cached_prop_slot(code, plan, step.a, step.b, guard, false)?;
++                let way = cache_way?;
++                let slot = cached_prop_slot(
++                    code,
++                    &plan.shape_cache,
++                    step.a,
++                    step.b,
++                    guard,
++                    way,
++                    false,
++                )?;
+                 exec.regs[dst] = i32::try_from(slot).ok()?;
+             }
+             OP_STR_EQ | OP_STR_NEQ => {
+                 let slot_index = u32::try_from(exec.regs[usize::from(step.a) & REG_MASK]).ok()?;
+                 let const_str = plan.str_const.as_deref()?;
+                 let mut eq = false;
+-                let mut written = false;
+-                for index in 0..exec.len {
+-                    if exec.slots[index] == slot_index {
+-                        written = true;
+-                        break;
+-                    }
+-                }
+-                if !written {
++                if !exec.is_written(slot_index) {
+                     let guard = guard.as_deref_mut()?;
+                     let value = guard.properties().storage.get(slot_index as usize)?;
+                     eq = value.with_string(|s| s == const_str).unwrap_or(false);
+@@ -1175,7 +1239,16 @@ fn run_plan(
+             }
+             OP_SET => {
+                 let guard = guard.as_deref_mut()?;
+-                let slot = cached_prop_slot(code, plan, step.a, step.dst, guard, true)?;
++                let way = cache_way?;
++                let slot = cached_prop_slot(
++                    code,
++                    &plan.shape_cache,
++                    step.a,
++                    step.dst,
++                    guard,
++                    way,
++                    true,
++                )?;
+                 if guard
+                     .properties()
+                     .storage
+@@ -1186,19 +1259,7 @@ fn run_plan(
+                     return None;
+                 }
+                 let value = exec.regs[usize::from(step.b) & REG_MASK];
+-                let mut found = false;
+-                for index in 0..exec.len {
+-                    if exec.slots[index] == slot {
+-                        exec.vals[index] = value;
+-                        found = true;
+-                        break;
+-                    }
+-                }
+-                if !found {
+-                    exec.slots[exec.len] = slot;
+-                    exec.vals[exec.len] = value;
+-                    exec.len += 1;
+-                }
++                exec.record(slot, value);
+             }
+             _ => return None,
+         }
+@@ -1207,10 +1268,13 @@ fn run_plan(
+     if exec.len != 0 {
+         let guard = guard.as_deref_mut()?;
+         let storage = &mut guard.properties_mut().storage;
+-        for index in 0..exec.len {
+-            if let Some(slot) = storage.get_mut(exec.slots[index] as usize) {
+-                *slot = JsValue::from(exec.vals[index]);
+-            }
++        if let Some(slot) = storage.get_mut(exec.slots[0] as usize) {
++            *slot = JsValue::from(exec.vals[0]);
++        }
++        if exec.len > 1
++            && let Some(slot) = storage.get_mut(exec.slots[1] as usize)
++        {
++            *slot = JsValue::from(exec.vals[1]);
+         }
+     }
+     Some(result)
+@@ -2839,6 +2903,59 @@ mod tests {
+         );
+     }
+
++    #[test]
++    fn repeated_properties_follow_shape_changes_and_fallbacks() {
++        test_reset();
++        let mut context = Context::default();
++        let setup = r#"
++            globalThis.sum = function (o) {
++              return o.a + o.b + o.c + o.a + o.b + o.c;
++            };
++            globalThis.first = { a: 1, b: 2, c: 3 };
++            globalThis.second = { c: 30, a: 10, b: 20 };
++            globalThis.third = { b: 200, c: 300, a: 100 };
++            for (let i = 0; i < 20; i++) {
++              if (sum(first) !== 12 || sum(second) !== 120 || sum(third) !== 1200) {
++                throw new Error("incorrect cached sum");
++              }
++            }
++            true;
++        "#;
++        assert!(
++            context
++                .eval(crate::Source::from_bytes(setup))
++                .unwrap()
++                .to_boolean()
++        );
++        assert!(test_hits() > 0);
++        boa_gc::force_collect();
++        let checks = r#"
++            (function () {
++              if (sum(first) !== 12 || sum(second) !== 120 || sum(third) !== 1200) return false;
++              delete first.a;
++              Object.setPrototypeOf(first, { a: 4 });
++              if (sum(first) !== 18) return false;
++              let reads = 0;
++              Object.defineProperty(second, "b", {
++                configurable: true,
++                get() { reads++; return 7; }
++              });
++              if (sum(second) !== 94 || reads !== 2) return false;
++              let traps = 0;
++              const proxy = new Proxy(third, {
++                get(target, key) { traps++; return target[key]; }
++              });
++              return sum(proxy) === 1200 && traps === 6;
++            })()
++        "#;
++        assert!(
++            context
++                .eval(crate::Source::from_bytes(checks))
++                .unwrap()
++                .to_boolean()
++        );
++    }
++
+     #[test]
+     fn edge_cases_fall_back_cleanly() {
+         run_test_actions([TestAction::assert(
+@@ -4109,4 +4226,83 @@ mod tests {
+         )]);
+         assert!(test_hits() > 0);
+     }
++
++    #[test]
++    fn unique_shape_plan_cache_follows_mutations() {
++        test_reset();
++        let mut context = Context::default();
++        let unique = JsObject::from_proto_and_data(
++            context.intrinsics().constructors().object().prototype(),
++            crate::builtins::object::OrdinaryObject,
++        )
++        .upcast();
++        assert!(unique.borrow().properties().shape.is_unique());
++        context
++            .register_global_property(
++                js_string!("uniqueTarget"),
++                unique.clone(),
++                crate::property::Attribute::all(),
++            )
++            .unwrap();
++        let setup = r#"
++            globalThis.updateUnique = function (o) {
++              o.value = (o.value + o.a) & 65535;
++              return o.value;
++            };
++            uniqueTarget.x = 0;
++            uniqueTarget.value = 1;
++            uniqueTarget.a = 2;
++            for (let i = 0; i < 20; i++) {
++              if (updateUnique(uniqueTarget) !== ((3 + 2 * i) & 65535)) {
++                throw new Error("incorrect unique update");
++              }
++            }
++            true;
++        "#;
++        assert!(
++            context
++                .eval(crate::Source::from_bytes(setup))
++                .unwrap()
++                .to_boolean()
++        );
++        assert!(test_hits() > 0);
++        assert!(unique.borrow().properties().shape.is_unique());
++        boa_gc::force_collect();
++        let mutations = r#"
++            (function () {
++              delete uniqueTarget.x;
++              if (updateUnique(uniqueTarget) !== 43 || uniqueTarget.value !== 43) return false;
++              delete uniqueTarget.value;
++              if (updateUnique(uniqueTarget) !== 0 || uniqueTarget.value !== 0) return false;
++              let seen = 0;
++              Object.defineProperty(uniqueTarget, "value", {
++                configurable: true,
++                get() { return 5; },
++                set(v) { seen = v; }
++              });
++              if (updateUnique(uniqueTarget) !== 5 || seen !== 7) return false;
++              Object.defineProperty(uniqueTarget, "value", {
++                configurable: true, writable: false, value: 9
++              });
++              if (updateUnique(uniqueTarget) !== 9 || uniqueTarget.value !== 9) return false;
++              Object.defineProperty(uniqueTarget, "value", {
++                configurable: true, writable: true, value: 9
++              });
++              delete uniqueTarget.a;
++              Object.setPrototypeOf(uniqueTarget, { a: 4 });
++              if (updateUnique(uniqueTarget) !== 13 || uniqueTarget.value !== 13) return false;
++              Object.freeze(uniqueTarget);
++              if (updateUnique(uniqueTarget) !== 13 || uniqueTarget.value !== 13) return false;
++              const other = Object.fromEntries([["value", 2], ["a", 3]]);
++              if (updateUnique(other) !== 5 || other.value !== 5) return false;
++              return true;
++            })()
++        "#;
++        assert!(
++            context
++                .eval(crate::Source::from_bytes(mutations))
++                .unwrap()
++                .to_boolean()
++        );
++    }
+ }

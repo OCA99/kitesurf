@@ -1,0 +1,588 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 12:51:13 +0000
+Subject: [PATCH] vm,json: tighten CallCache lookup, fast
+ Case/InstanceOf/arguments and SWAR JSON
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/function/arguments.rs |  4 +-
+ src/builtins/function/mod.rs       | 12 ++--
+ src/builtins/json/mod.rs           | 57 ++++++++++++++----
+ src/builtins/json/tests.rs         | 95 ++++++++++++++++++++++++++++++
+ src/vm/call_cache.rs               | 66 +++++++++++++++++++--
+ src/vm/mod.rs                      | 61 +++++++++++++------
+ src/vm/opcode/arguments.rs         | 40 +++++++++++--
+ src/vm/tests.rs                    | 19 ++++++
+ 8 files changed, 308 insertions(+), 46 deletions(-)
+
+diff --git a/src/builtins/function/arguments.rs b/src/builtins/function/arguments.rs
+index b165b7c..4fb16db 100644
+--- a/src/builtins/function/arguments.rs
++++ b/src/builtins/function/arguments.rs
+@@ -254,7 +254,7 @@ impl MappedArguments {
+         func: JsObject,
+         binding_indices: &[Option<u32>],
+         arguments_list: &[JsValue],
+-        env: &Gc<DeclarativeEnvironment>,
++        env: Option<&Gc<DeclarativeEnvironment>>,
+         context: &Context,
+     ) -> JsObject {
+         // 1. Assert: formals does not contain a rest parameter, any binding patterns, or any initializers.
+@@ -292,7 +292,7 @@ impl MappedArguments {
+         } else {
+             let map = MappedArguments {
+                 binding_indices: binding_indices[..range].to_vec(),
+-                environment: env.clone(),
++                environment: env.expect("mapped arguments require an environment").clone(),
+             };
+             template.create_with_indexed_properties(map, storage, indexed)
+         };
+diff --git a/src/builtins/function/mod.rs b/src/builtins/function/mod.rs
+index 91c2c8c..1b36ed1 100644
+--- a/src/builtins/function/mod.rs
++++ b/src/builtins/function/mod.rs
+@@ -2035,9 +2035,8 @@ fn try_cached_call(
+     argument_count: usize,
+ ) -> Option<OrdinaryCall> {
+     let (callee_addr, this_is_object, this_is_null_or_undefined) = {
+-        let callee = context.vm.stack.get(callee_index)?;
++        let (callee, this) = context.vm.stack.callee_and_this(callee_index)?;
+         let callee_addr = callee.with_object(JsObject::data_addr)?;
+-        let this = context.vm.stack.get(callee_index.checked_sub(1)?)?;
+         (callee_addr, this.is_object(), this.is_null_or_undefined())
+     };
+     let realm_addr = context.vm.realm.addr() as usize;
+@@ -3863,6 +3862,9 @@ pub(crate) fn plain_instance(
+                     .shape()
+                     .to_addr_usize();
+         let prototype_value = if pinned_function_shape {
++            if !value.is_object() {
++                return Some(InstanceCheck::Result(false));
++            }
+             // Both function templates insert `length`, `name`, `prototype` in that order.
+             object.properties().storage.get(2)?
+         } else {
+@@ -3888,6 +3890,9 @@ pub(crate) fn plain_instance(
+             {
+                 return None;
+             }
++            if !value.is_object() {
++                return Some(InstanceCheck::Result(false));
++            }
+             const PROTOTYPE_KEY: PropertyKey = PropertyKey::String(PROTOTYPE);
+             let slot = if let Some(shared) = object.properties().shape.as_shared() {
+                 shared.lookup(&PROTOTYPE_KEY)?
+@@ -3932,9 +3937,6 @@ pub(crate) fn plain_instance(
+
+         let check = value
+             .with_object(|current| {
+-                if !ordinary_link(current) {
+-                    return ValueCheck::Bail;
+-                }
+                 match prototype_value
+                     .with_object(|prototype| chain_contains(current, prototype, 64))
+                 {
+diff --git a/src/builtins/json/mod.rs b/src/builtins/json/mod.rs
+index 0077d3e..a2e1ad8 100644
+--- a/src/builtins/json/mod.rs
++++ b/src/builtins/json/mod.rs
+@@ -38,11 +38,7 @@ use crate::{
+     object::{
+         IndexedProperties, IntegrityLevel, JsObject,
+         internal_methods::{InternalMethodPropertyContext, has_ordinary_get_own_property},
+-        shape::{
+-            SharedShape,
+-            shared_shape::{TransitionKey, template::ObjectTemplate},
+-            slot::SlotAttributes,
+-        },
++        shape::{SharedShape, shared_shape::TransitionKey, slot::SlotAttributes},
+     },
+     property::{Attribute, PropertyDescriptor, PropertyKey, PropertyNameKind},
+     realm::Realm,
+@@ -699,8 +695,9 @@ impl<'de> de::Visitor<'de> for JsonValueSeed<'_, 'de, '_> {
+             }
+             next_key = map.next_key_seed(JsonKeySeed { state: &mut *state })?;
+         }
+-        let template = ObjectTemplate::new(&shape);
+-        let object = template.create(OrdinaryObject, storage);
++        let object =
++            JsObject::from_shared_shape_and_data_with_storage(shape, OrdinaryObject, storage)
++                .upcast();
+         for (key, value) in indexed {
+             insert_json_property_cold(&object, key, value);
+         }
+@@ -1079,8 +1076,11 @@ impl JsonAsciiParser<'_, '_> {
+                 Some(&b'}') => {
+                     self.pos += 1;
+                     self.remember_object_shape(depth, &shape);
+-                    let template = ObjectTemplate::new(&shape);
+-                    let object = template.create(OrdinaryObject, storage);
++                    let object = JsObject::from_shared_shape_and_data_with_storage(
++                        shape,
++                        OrdinaryObject,
++                        storage,
++                    );
+                     return Some(object.into());
+                 }
+                 _ => return None,
+@@ -1190,7 +1190,14 @@ impl JsonAsciiParser<'_, '_> {
+             }
+             self.pos += 1;
+         }
+-        Some(ObjectTemplate::new(shape).create(OrdinaryObject, storage).into())
++        Some(
++            JsObject::from_shared_shape_and_data_with_storage(
++                shape.clone(),
++                OrdinaryObject,
++                storage,
++            )
++            .into(),
++        )
+     }
+
+     /// Stores only bounded, ordinary-object shapes owned by this context.
+@@ -1393,9 +1400,35 @@ fn scan_json_ascii_string_end(bytes: &[u8], start: usize) -> usize {
+     let Some(rest) = bytes.get(start..) else {
+         return JSON_ASCII_SCAN_FAIL;
+     };
+-    for (offset, &byte) in rest.iter().enumerate() {
++    // Eight bytes at a time; trailing_zeros names the first matching lane.
++    #[inline(always)]
++    fn zero_lanes(word: u64) -> u64 {
++        word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080
++    }
++    const QUOTE_LANES: u64 = 0x2222_2222_2222_2222;
++    const ESCAPE_LANES: u64 = 0x5c5c_5c5c_5c5c_5c5c;
++    const CONTROL_LANES: u64 = 0xe0e0_e0e0_e0e0_e0e0;
++    let (chunks, tail) = rest.as_chunks::<8>();
++    let mut offset = 0usize;
++    for chunk in chunks {
++        let word = u64::from_le_bytes(*chunk);
++        let quote = zero_lanes(word ^ QUOTE_LANES);
++        let other = zero_lanes(word ^ ESCAPE_LANES)
++            | zero_lanes(word & CONTROL_LANES)
++            | (word & 0x8080_8080_8080_8080);
++        if quote != 0 || other != 0 {
++            let quote_index = quote.trailing_zeros() as usize / 8;
++            let other_index = other.trailing_zeros() as usize / 8;
++            if quote != 0 && (other == 0 || quote_index < other_index) {
++                return start + offset + quote_index;
++            }
++            return JSON_ASCII_SCAN_FAIL;
++        }
++        offset += 8;
++    }
++    for (index, &byte) in tail.iter().enumerate() {
+         if byte == b'"' {
+-            return start + offset;
++            return start + offset + index;
+         }
+         if byte == b'\\' || byte < 0x20 || byte >= 0x80 {
+             return JSON_ASCII_SCAN_FAIL;
+diff --git a/src/builtins/json/tests.rs b/src/builtins/json/tests.rs
+index 416e079..29c15ae 100644
+--- a/src/builtins/json/tests.rs
++++ b/src/builtins/json/tests.rs
+@@ -945,6 +945,101 @@ fn json_stringify_dense_array_mutation_controls() {
+     ]);
+ }
+
++#[test]
++fn json_ascii_string_scan_matches_scalar_reference() {
++    use super::{JSON_ASCII_SCAN_FAIL, scan_json_ascii_string_end};
++
++    fn reference(bytes: &[u8], start: usize) -> usize {
++        let Some(rest) = bytes.get(start..) else {
++            return JSON_ASCII_SCAN_FAIL;
++        };
++        for (offset, &byte) in rest.iter().enumerate() {
++            if byte == b'"' {
++                return start + offset;
++            }
++            if byte == b'\\' || byte < 0x20 || byte >= 0x80 {
++                return JSON_ASCII_SCAN_FAIL;
++            }
++        }
++        JSON_ASCII_SCAN_FAIL
++    }
++
++    let specials = [b'"', b'\\', 0x00, 0x1f, 0x20, 0x7f, 0x80, 0xff];
++    for start in 0..=9 {
++        for prefix_len in 0..=24 {
++            let mut bytes = vec![b'x'; start];
++            bytes.extend(std::iter::repeat_n(b'a', prefix_len));
++            for special in specials {
++                let mut case = bytes.clone();
++                case.push(special);
++                case.extend_from_slice(b"tail\"rest");
++                assert_eq!(
++                    scan_json_ascii_string_end(&case, start),
++                    reference(&case, start),
++                    "start={start} prefix={prefix_len} special={special:#x}"
++                );
++            }
++            let mut closed = bytes;
++            closed.push(b'"');
++            closed.extend_from_slice(b"after");
++            for scan_start in 0..=closed.len() {
++                assert_eq!(
++                    scan_json_ascii_string_end(&closed, scan_start),
++                    reference(&closed, scan_start),
++                    "closed start={scan_start} prefix={prefix_len}"
++                );
++            }
++        }
++    }
++    assert_eq!(
++        scan_json_ascii_string_end(b"0123456789abcdef", 16),
++        JSON_ASCII_SCAN_FAIL
++    );
++    assert_eq!(scan_json_ascii_string_end(b"0123456789abcde\"", 0), 15);
++    assert_eq!(
++        scan_json_ascii_string_end(b"0123456789abcdefghijkl\\", 0),
++        JSON_ASCII_SCAN_FAIL
++    );
++    assert_eq!(
++        scan_json_ascii_string_end(b"0123456789abcdefghijkl\xc3\xa9\"", 0),
++        JSON_ASCII_SCAN_FAIL
++    );
++}
++
++#[test]
++fn json_parse_fast_path_escapes_and_unicode_parity() {
++    run_test_actions([
++        TestAction::assert_eq(r#"JSON.parse('""')"#, js_str!("")),
++        TestAction::assert_eq(
++            r#"JSON.parse('"abcdefghijklmnopqrstuvwx"')"#,
++            js_str!("abcdefghijklmnopqrstuvwx"),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.parse(String.raw`"a\"b\\c\n\t\u0041\u00e9\ud83d\ude00"`)"#,
++            JsValue::from(js_string!("a\"b\\c\n\tAé😀")),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.parse(String.raw`{"k\u0065y":"value","longerKeyName":"abcdefghijklmnopqrstuvwxyz"}`).key"#,
++            js_str!("value"),
++        ),
++        TestAction::assert_eq(
++            r#"JSON.parse('{"longerKeyName":"abcdefghijklmnopqrstuvwxyz"}').longerKeyName"#,
++            js_str!("abcdefghijklmnopqrstuvwxyz"),
++        ),
++        TestAction::assert(r#"JSON.parse('["a","b"]').length === 2"#),
++        TestAction::assert(r#"JSON.parse('{"é":1}').é === 1"#),
++        TestAction::assert(
++            r#"JSON.parse(String.raw`"a\u0001b"`).charCodeAt(1) === 1"#,
++        ),
++        TestAction::assert(
++            r#"(() => { try { JSON.parse('"a\nb"'); return false; } catch (e) { return true; } })()"#,
++        ),
++        TestAction::assert(
++            r#"(() => { try { JSON.parse('"a\u0001b"'); return false; } catch (e) { return true; } })()"#,
++        ),
++    ]);
++}
++
+ #[test]
+ fn json_parse_fast_path_dense_and_properties() {
+     run_test_actions([
+diff --git a/src/vm/call_cache.rs b/src/vm/call_cache.rs
+index 30091cf..57190f1 100644
+--- a/src/vm/call_cache.rs
++++ b/src/vm/call_cache.rs
+@@ -132,6 +132,24 @@ impl CallCacheSet {
+             victim: 0,
+         }
+     }
++
++    #[inline]
++    fn find(&self, callee_addr: usize, realm_addr: usize, epoch: u32) -> Option<&CallCacheEntry> {
++        let matches = |entry: &CallCacheEntry| {
++            entry.callee_addr == callee_addr
++                && entry.realm_addr == realm_addr
++                && entry.epoch == epoch
++        };
++        let first = &self.entries[0];
++        if matches(first) {
++            return Some(first);
++        }
++        let second = &self.entries[1];
++        if matches(second) {
++            return Some(second);
++        }
++        None
++    }
+ }
+
+ /// A bounded two-way table of monomorphic callee entries.
+@@ -160,11 +178,7 @@ impl CallCache {
+         epoch: u32,
+     ) -> Option<CachedCall> {
+         let set = &self.sets.as_ref()?[slot_index(callee_addr)];
+-        let entry = set.entries.iter().find(|entry| {
+-            entry.callee_addr == callee_addr
+-                && entry.realm_addr == realm_addr
+-                && entry.epoch == epoch
+-        })?;
++        let entry = set.find(callee_addr, realm_addr, epoch)?;
+         let code = entry.code.as_ref()?.upgrade()?;
+         let environments = entry.environments.upgrade()?;
+         let script_or_module = match &entry.script_or_module {
+@@ -291,4 +305,46 @@ mod tests {
+         assert!(cache.get(addresses[0], 11, 21).is_some());
+         assert!(cache.get(addresses[0], 10, 20).is_none());
+     }
++
++    #[test]
++    fn collection_invalidates_cached_weak_handles() {
++        let mut cache = CallCache::new();
++        let environments = EnvironmentStack::new();
++        let epoch = boa_gc::sweep_epoch();
++        let code = Gc::new(CodeBlock::new(JsString::from("collected"), 0, false));
++        cache.arm(
++            5,
++            7,
++            epoch,
++            &code,
++            &environments,
++            &None,
++            1,
++            false,
++            false,
++            false,
++        );
++        assert!(cache.get(5, 7, epoch).is_some());
++        drop(code);
++        boa_gc::force_collect();
++        let next = boa_gc::sweep_epoch();
++        assert_ne!(next, epoch);
++        assert!(cache.get(5, 7, epoch).is_none());
++        assert!(cache.get(5, 7, next).is_none());
++        let fresh = Gc::new(CodeBlock::new(JsString::from("fresh"), 0, false));
++        cache.arm(
++            5,
++            7,
++            next,
++            &fresh,
++            &environments,
++            &None,
++            1,
++            false,
++            false,
++            false,
++        );
++        let cached = cache.get(5, 7, next).expect("fresh entry");
++        assert_eq!(cached.register_count, 1);
++    }
+ }
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index 7c5e8f6..f53357d 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -580,6 +580,16 @@ impl Stack {
+         self.stack.get(index)
+     }
+
++    /// Reads the callee and `this` slots of a calling convention in one bounds check.
++    #[inline]
++    pub(crate) fn callee_and_this(&self, callee_index: usize) -> Option<(&JsValue, &JsValue)> {
++        let this_index = callee_index.checked_sub(1)?;
++        let [this, callee] = self.stack.get(this_index..=callee_index)? else {
++            return None;
++        };
++        Some((callee, this))
++    }
++
+     /// Moves the value out of slot `index`, leaving `undefined`.
+     #[inline]
+     pub(crate) fn take_value_at(&mut self, index: usize) -> Option<JsValue> {
+@@ -963,13 +973,6 @@ impl ActiveRunnable {
+     }
+ }
+
+-/// Grows the value stack when it has no room for a new frame's registers.
+-#[cold]
+-#[inline(never)]
+-fn resize_stack_undefined_grow(stack: &mut Vec<JsValue>, new_len: usize) {
+-    stack.resize_with(new_len, JsValue::undefined);
+-}
+-
+ /// Carries the caller's active runnable onto a new frame that has none yet.
+ /// The clone and its refcount work stay out of `Vm::push_frame`.
+ #[cold]
+@@ -1414,11 +1417,7 @@ impl Vm {
+
+         if register_count != 0 {
+             let new_len = stack_len + register_count;
+-            if new_len <= self.stack.stack.capacity() {
+-                self.stack.stack.resize_with(new_len, JsValue::undefined);
+-            } else {
+-                resize_stack_undefined_grow(&mut self.stack.stack, new_len);
+-            }
++            self.stack.stack.resize_with(new_len, JsValue::undefined);
+         }
+
+         if needs_runnable {
+@@ -1482,11 +1481,7 @@ impl Vm {
+
+         if register_count != 0 {
+             let new_len = stack_len + register_count;
+-            if new_len <= self.stack.stack.capacity() {
+-                self.stack.stack.resize_with(new_len, JsValue::undefined);
+-            } else {
+-                resize_stack_undefined_grow(&mut self.stack.stack, new_len);
+-            }
++            self.stack.stack.resize_with(new_len, JsValue::undefined);
+         }
+
+         if needs_runnable {
+@@ -4382,6 +4377,26 @@ fn instance_of_fast(
+     }
+ }
+
++/// Strict equality for `Case` operands; integers, numbers and strings skip the general path.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[allow(clippy::float_cmp)]
++#[inline(never)]
++fn case_equal(lhs: &JsValue, rhs: &JsValue) -> bool {
++    if let (Some(lhs), Some(rhs)) = (lhs.as_integer32(), rhs.as_integer32()) {
++        return lhs == rhs;
++    }
++    if let (Some(lhs), Some(rhs)) = (lhs.as_number(), rhs.as_number()) {
++        return lhs == rhs;
++    }
++    if lhs.is_string() && rhs.is_string() {
++        return lhs
++            .with_string(|lhs| rhs.with_string(|rhs| lhs == rhs))
++            .flatten()
++            .unwrap_or(false);
++    }
++    lhs.strict_equals(rhs)
++}
++
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(never)]
+ fn put_lexical_value_fast(
+@@ -4395,6 +4410,16 @@ fn put_lexical_value_fast(
+         let binding = &context.vm.frame().code_block.body().bindings[usize::from(index)];
+         (binding.scope(), binding.binding_index())
+     };
++    if let BindingLocatorScope::Stack(env_index) = scope
++        && let Some(Environment::Declarative(env)) = context
++            .vm
++            .frame()
++            .environments
++            .get(env_index as usize)
++    {
++        env.set(binding_index, value);
++        return;
++    }
+     let (frame, realm) = context.vm.frame_mut_with_realm();
+     frame
+         .environments
+@@ -6630,7 +6655,7 @@ impl Context {
+                         Opcode::Case => {
+                             let ((address, value, condition), next_pc) =
+                                 <(Address, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-                            pc = if self.register_at(rp, value.into()).strict_equals(self.register_at(rp, condition.into())) {
++                            pc = if case_equal(self.register_at(rp, value.into()), self.register_at(rp, condition.into())) {
+                                 address.as_u32() as usize
+                             } else {
+                                 next_pc
+diff --git a/src/vm/opcode/arguments.rs b/src/vm/opcode/arguments.rs
+index 495f87d..666ceb5 100644
+--- a/src/vm/opcode/arguments.rs
++++ b/src/vm/opcode/arguments.rs
+@@ -23,10 +23,16 @@ impl CreateMappedArgumentsObject {
+             .expect("there should be a function object");
+         let args = context.vm.stack.get_arguments(frame);
+         let mapped = &frame.code_block().body().mapped_arguments_binding_indices;
+-        let env = frame
+-            .environments
+-            .current_declarative_ref(context.realm().environment())
+-            .expect("must be declarative");
++        let env = if mapped.is_empty() || args.is_empty() {
++            None
++        } else {
++            Some(
++                frame
++                    .environments
++                    .current_declarative_ref(context.realm().environment())
++                    .expect("must be declarative"),
++            )
++        };
+         let arguments = MappedArguments::new(function_object, mapped, args, env, context);
+         context.vm.set_register(value.into(), arguments.into());
+     }
+@@ -66,6 +72,32 @@ mod tests {
+     use crate::{TestAction, run_test_actions};
+     use indoc::indoc;
+
++    #[test]
++    fn mapped_arguments_alias_formals_and_zero_formals() {
++        run_test_actions([TestAction::assert(indoc! {r#"
++            (function () {
++                function zero() { arguments[0] = 5; return arguments.length + ":" + arguments[0]; }
++                function mapped(a, b) {
++                    a = 3;
++                    arguments[1] = 7;
++                    return a + ":" + b + ":" + arguments[0] + ":" + arguments[1];
++                }
++                function strict(a, b) {
++                    "use strict";
++                    a = 3;
++                    arguments[1] = 7;
++                    return a + ":" + b + ":" + arguments[0] + ":" + arguments[1];
++                }
++                function simpleDefault(a = 1) { return arguments.length; }
++                function rest(a, ...r) { return r.length + ":" + arguments.length; }
++                return zero() === "0:5" && zero(1, 2) === "2:5" &&
++                    mapped(1, 2) === "3:7:3:7" &&
++                    strict(1, 2) === "3:2:1:7" &&
++                    simpleDefault() === 0 && rest(1, 2, 3) === "2:3";
++            })()
++        "#})]);
++    }
++
+     #[test]
+     fn unmapped_arguments_small_and_large() {
+         run_test_actions([TestAction::assert(indoc! {r#"
+diff --git a/src/vm/tests.rs b/src/vm/tests.rs
+index 3fd481f..8bb30f5 100644
+--- a/src/vm/tests.rs
++++ b/src/vm/tests.rs
+@@ -1808,6 +1808,13 @@ fn ordinary_instance_checks_respect_hooks_and_live_prototypes() {
+             }
+             const deep = Object.create(Object.create(value));
+             if (!test(deep)) return false;
++            Object.setPrototypeOf(value, null);
++            if (test(value) || test(deep)) return false;
++            Object.setPrototypeOf(value, C.prototype);
++            if (!test(value) || !test(deep)) return false;
++            const primitiveHook = function () {};
++            Object.defineProperty(primitiveHook, Symbol.hasInstance, { value: () => true });
++            if (!(1 instanceof primitiveHook)) return false;
+             try { value instanceof 1; return false; } catch (e) {
+                 if (!(e instanceof TypeError)) return false;
+             }
+@@ -4568,8 +4575,20 @@ fn switch_and_jump_if_not_equal_semantics() {
+             if (classify(NaN) !== "default") return false;
+             if (classify("s") !== "string") return false;
+             if (classify("other") !== "default") return false;
++            function dynamic(value, candidate) {
++                switch (value) {
++                    case candidate: return true;
++                    default: return false;
++                }
++            }
++            if (!dynamic(1, 1.0) || !dynamic(0, -0) || dynamic(NaN, NaN)) return false;
++            if (!dynamic("a" + "b", "ab") || dynamic("a", "b")) return false;
++            if (dynamic("1", 1) || dynamic(true, 1) || dynamic(1n, 1) || !dynamic(1n, 1n)) return false;
++            const sym = Symbol("s");
++            if (!dynamic(sym, sym) || dynamic(sym, Symbol("s"))) return false;
+             const obj = { a: 1 };
+             if (classify(obj) !== "default") return false;
++            if (!dynamic(obj, obj) || dynamic(obj, {})) return false;
+             switch (obj) {
+                 case obj: break;
+                 default: return false;
