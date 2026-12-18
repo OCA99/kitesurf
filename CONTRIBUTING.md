@@ -197,10 +197,12 @@ Puppeteer actions use the upstream lockfiles to fetch npm tarballs, build
 each workspace offline, and unpack a private copy for each spec. Update the
 commit and checksum in `MODULE.bazel` together with the corresponding setup
 script's tag. For WPT, `pnpm run wpt:setup --update` records the revision
-and archive checksum. GitHub can recompress a source archive without
-changing the commit. If a checksum stops matching, verify the extracted
-tree against the pinned commit before refreshing the checksum. The Bazel
-lanes do not use a developer's local checkout of any of these suites.
+and archive checksum. Bazel tries `deps.kitesurf.dev` first and falls back
+to GitHub for the same revision. Both sources must match the pinned SHA-256.
+GitHub can recompress a source archive without changing the commit. If a
+checksum stops matching, verify the extracted tree against the pinned commit
+before refreshing the checksum. The Bazel lanes do not use a developer's
+local checkout of any of these suites.
 
 ## Commits
 
