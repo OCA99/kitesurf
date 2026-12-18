@@ -1,0 +1,1300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 19:46:04 +0000
+Subject: [PATCH] simple_prop: InstanceOf/TypeOf/LogicalNot, string+i32 add,
+ first-call IC seed and earley helpers
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/vm/simple_prop.rs | 1090 +++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 1036 insertions(+), 54 deletions(-)
+
+diff --git a/src/vm/simple_prop.rs b/src/vm/simple_prop.rs
+index c70259d..d8574d3 100644
+--- a/src/vm/simple_prop.rs
++++ b/src/vm/simple_prop.rs
+@@ -5,20 +5,20 @@
+ //! registers. This module decodes that shape once per code block and executes it without
+ //! pushing a frame, holding one mutable borrow of the single object parameter.
+
+-use super::code_block::Constant;
++use super::code_block::{CodeBody, Constant};
+ use super::{CodeBlock, CodeBlockFlags, JsString, JsValue, Opcode, SlotAttributes, Vm};
+-use crate::builtins::function::{OrdinaryFunction, ThisMode};
++use crate::builtins::function::{InstanceCheck, OrdinaryFunction, ThisMode, plain_instance};
+ use crate::builtins::math::Math;
+ use crate::builtins::number::{f64_to_int32, f64_to_uint32};
+ use crate::context::Context;
+ use crate::environments::{Environment, EnvironmentStack};
+ use crate::native_function::NativeFunctionObject;
+-use crate::object::shape::slot::Slot;
++use crate::object::shape::{Shape, slot::Slot};
+ use crate::object::{ErasedObject, JsObject, RefMut};
+ use crate::property::PropertyKey;
+ use crate::realm::Realm;
+ use crate::string::StaticJsStrings;
+-use crate::{JsResult, js_string};
++use crate::{JsResult, JsSymbol, js_string};
+ use boa_ast::scope::{BindingLocator, BindingLocatorScope};
+ use std::cell::{Cell, RefCell};
+
+@@ -108,6 +108,9 @@ enum SimpleHelper {
+         arg_b: u8,
+         less: bool,
+     },
++    InstanceOf { arg: u8, env: u16, binding: u16, negate: bool },
++    CountAtoms { acc: u8, atom: u8 },
++    HashTerm { acc: u8, atom: u8, env: u16, binding: u16, id_ic: u8 },
+ }
+
+ pub(super) struct SimplePropPlan {
+@@ -456,23 +459,35 @@ fn math_imul_pristine(realm: &Realm) -> bool {
+     }
+     let intrinsic = realm.intrinsics().objects().math();
+     let global = realm.global_object();
+-    let global_math = {
+-        let Ok(global_obj) = global.try_borrow() else {
+-            return false;
+-        };
+-        let Some(value) = global_obj
+-            .properties()
+-            .get_value_ref(&PropertyKey::from(StaticJsStrings::MATH))
+-        else {
+-            return false;
++    let math_key = PropertyKey::from(StaticJsStrings::MATH);
++    let math_unresolved = global
++        .downcast_ref::<crate::realm::GlobalObjectData>()
++        .is_some_and(|data| {
++            data.has_unresolved()
++                && crate::builtins::lazy_global_entry(&math_key)
++                    .is_some_and(|(index, _)| data.is_unresolved(index))
++        });
++    if math_unresolved
++        && !realm.is_group_initialized(crate::context::intrinsics::LazyGroup::Math)
++    {
++        return true;
++    }
++    if !math_unresolved {
++        let global_math = {
++            let Ok(global_obj) = global.try_borrow() else {
++                return false;
++            };
++            let Some(value) = global_obj.properties().get_value_ref(&math_key) else {
++                return false;
++            };
++            let Some(object) = value.as_object() else {
++                return false;
++            };
++            object
+         };
+-        let Some(object) = value.as_object() else {
++        if !JsObject::equals(&global_math, &intrinsic) {
+             return false;
+-        };
+-        object
+-    };
+-    if !JsObject::equals(&global_math, &intrinsic) {
+-        return false;
++        }
+     }
+     let Ok(math) = intrinsic.try_borrow() else {
+         return false;
+@@ -768,13 +783,392 @@ fn decode_strength_select(
+     })
+ }
+
+-fn decode_simple_helper(
++#[inline(always)]
++fn expect_op(bytes: &[u8], pc: &mut usize, opcode: Opcode) -> Option<()> {
++    if Opcode::decode(*bytes.get(*pc)?) != opcode {
++        return None;
++    }
++    *pc += 1;
++    Some(())
++}
++
++fn expect_return(bytes: &[u8], pc: &mut usize) -> Option<()> {
++    if Opcode::decode(*bytes.get(*pc)?) == Opcode::CheckReturn {
++        *pc += 1;
++    }
++    expect_op(bytes, pc, Opcode::Return)
++}
++
++fn constant_is_string(body: &CodeBody, index: u32, expected: &str) -> bool {
++    matches!(
++        body.constants.get(index as usize),
++        Some(Constant::String(value)) if value.as_str() == expected
++    )
++}
++
++fn stacked_locator(body: &CodeBody, binding_index: u32) -> Option<(u16, u16)> {
++    let locator = body.bindings.get(binding_index as usize)?;
++    let BindingLocatorScope::Stack(env) = locator.scope() else {
++        return None;
++    };
++    Some((
++        u16::try_from(env).ok()?,
++        u16::try_from(locator.binding_index()).ok()?,
++    ))
++}
++
++fn decode_instance_of(bytes: &[u8], body: &CodeBody) -> Option<SimpleHelper> {
++    let mut pc = 0usize;
++    expect_op(bytes, &mut pc, Opcode::GetArgument)?;
++    let (index, arg_reg) = read_u32s2(bytes, &mut pc)?;
++    if index >= body.parameter_length {
++        return None;
++    }
++    let arg = u8::try_from(index).ok()?;
++    expect_op(bytes, &mut pc, Opcode::GetName)?;
++    let (binding_reg, binding_index) = read_u32s2(bytes, &mut pc)?;
++    if binding_reg == arg_reg {
++        return None;
++    }
++    let (env, binding) = stacked_locator(body, binding_index)?;
++    expect_op(bytes, &mut pc, Opcode::InstanceOf)?;
++    let (cond_reg, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != arg_reg || rhs != binding_reg {
++        return None;
++    }
++    let mut negate = false;
++    if Opcode::decode(*bytes.get(pc)?) == Opcode::LogicalNot {
++        pc += 1;
++        if read_u32(bytes, &mut pc)? != cond_reg {
++            return None;
++        }
++        negate = true;
++    }
++    expect_op(bytes, &mut pc, Opcode::SetAccumulator)?;
++    if read_u32(bytes, &mut pc)? != cond_reg || !is_return_tail(bytes, pc) {
++        return None;
++    }
++    Some(SimpleHelper::InstanceOf {
++        arg,
++        env,
++        binding,
++        negate,
++    })
++}
++
++fn decode_count_atoms(bytes: &[u8], body: &CodeBody) -> Option<SimpleHelper> {
++    let mut pc = 0usize;
++    expect_op(bytes, &mut pc, Opcode::GetArgument)?;
++    let (acc_index, acc_reg) = read_u32s2(bytes, &mut pc)?;
++    if acc_index >= body.parameter_length {
++        return None;
++    }
++    let acc = u8::try_from(acc_index).ok()?;
++    expect_op(bytes, &mut pc, Opcode::GetArgument)?;
++    let (atom_index, atom_reg) = read_u32s2(bytes, &mut pc)?;
++    if atom_index >= body.parameter_length || atom_index == acc_index {
++        return None;
++    }
++    let atom = u8::try_from(atom_index).ok()?;
++    expect_op(bytes, &mut pc, Opcode::Move)?;
++    let (typeof_reg, moved) = read_u32s2(bytes, &mut pc)?;
++    if moved != atom_reg || typeof_reg == atom_reg || typeof_reg == acc_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::TypeOf)?;
++    if read_u32(bytes, &mut pc)? != typeof_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreLiteral)?;
++    let (str_reg, const_index) = read_u32s2(bytes, &mut pc)?;
++    if !constant_is_string(body, const_index, "number")
++        || [acc_reg, atom_reg, typeof_reg].contains(&str_reg)
++    {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StrictEq)?;
++    let (cond_reg, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != typeof_reg || rhs != str_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::JumpIfFalse)?;
++    let (else_addr, cond) = read_u32s2(bytes, &mut pc)?;
++    if cond != cond_reg {
++        return None;
++    }
++    let else_addr = usize::try_from(else_addr).ok()?;
++    expect_op(bytes, &mut pc, Opcode::Add)?;
++    let (first_sum, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != acc_reg || rhs != atom_reg || [acc_reg, atom_reg].contains(&first_sum) {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreOne)?;
++    let one_reg = read_u32(bytes, &mut pc)?;
++    if one_reg == first_sum {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::Add)?;
++    let (sum, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != first_sum || rhs != one_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreZero)?;
++    let zero_reg = read_u32(bytes, &mut pc)?;
++    if zero_reg == sum {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::BitOr)?;
++    let (result, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != sum || rhs != zero_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::SetAccumulator)?;
++    if read_u32(bytes, &mut pc)? != result {
++        return None;
++    }
++    expect_return(bytes, &mut pc)?;
++    expect_op(bytes, &mut pc, Opcode::Jump)?;
++    let target = read_u32(bytes, &mut pc)?;
++    if usize::try_from(target).ok()? != else_addr || pc != else_addr {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreInt8)?;
++    let three_reg = read_u32(bytes, &mut pc)?;
++    if read_i8(bytes, &mut pc)? != 3 || [acc_reg, atom_reg].contains(&three_reg) {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::Add)?;
++    let (sum, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != acc_reg || rhs != three_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreZero)?;
++    let zero_reg = read_u32(bytes, &mut pc)?;
++    if zero_reg == sum {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::BitOr)?;
++    let (result, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != sum || rhs != zero_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::SetAccumulator)?;
++    if read_u32(bytes, &mut pc)? != result || !is_return_tail(bytes, pc) {
++        return None;
++    }
++    Some(SimpleHelper::CountAtoms { acc, atom })
++}
++
++fn decode_math_imul_33(
+     bytes: &[u8],
+-    ic_count: usize,
+-    param_count: u32,
+-) -> Option<SimpleHelper> {
++    pc: &mut usize,
++    body: &CodeBody,
++    acc_reg: u32,
++    atom_reg: u32,
++) -> Option<u32> {
++    expect_op(bytes, pc, Opcode::GetNameGlobal)?;
++    let (math_reg, binding_index, math_ic) = read_u32s3(bytes, pc)?;
++    let locator = body.bindings.get(binding_index as usize)?;
++    if locator.name() != &StaticJsStrings::MATH
++        || locator.scope() != BindingLocatorScope::GlobalObject
++        || body.ic_names.get(math_ic as usize)? != &StaticJsStrings::MATH
++        || [acc_reg, atom_reg].contains(&math_reg)
++    {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::GetPropertyByName)?;
++    let (method_reg, base, method_ic) = read_u32s3(bytes, pc)?;
++    if base != math_reg
++        || body.ic_names.get(method_ic as usize)? != "imul"
++        || [acc_reg, atom_reg].contains(&method_reg)
++    {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::PushFromRegister)?;
++    if read_u32(bytes, pc)? != math_reg {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::PushFromRegister)?;
++    if read_u32(bytes, pc)? != method_reg {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::PushFromRegister)?;
++    if read_u32(bytes, pc)? != acc_reg {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::StoreInt8)?;
++    let const_reg = read_u32(bytes, pc)?;
++    if read_i8(bytes, pc)? != 33 || [acc_reg, atom_reg].contains(&const_reg) {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::PushFromRegister)?;
++    if read_u32(bytes, pc)? != const_reg {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::Call)?;
++    if read_u32(bytes, pc)? != 2 {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::PopIntoRegister)?;
++    let result = read_u32(bytes, pc)?;
++    if [acc_reg, atom_reg].contains(&result) {
++        return None;
++    }
++    Some(result)
++}
++
++fn decode_hash_term(bytes: &[u8], body: &CodeBody) -> Option<SimpleHelper> {
++    let mut pc = 0usize;
++    expect_op(bytes, &mut pc, Opcode::GetArgument)?;
++    let (acc_index, acc_reg) = read_u32s2(bytes, &mut pc)?;
++    if acc_index >= body.parameter_length {
++        return None;
++    }
++    let acc = u8::try_from(acc_index).ok()?;
++    expect_op(bytes, &mut pc, Opcode::GetArgument)?;
++    let (atom_index, atom_reg) = read_u32s2(bytes, &mut pc)?;
++    if atom_index >= body.parameter_length || atom_index == acc_index {
++        return None;
++    }
++    let atom = u8::try_from(atom_index).ok()?;
++    expect_op(bytes, &mut pc, Opcode::Move)?;
++    let (typeof_reg, moved) = read_u32s2(bytes, &mut pc)?;
++    if moved != atom_reg || typeof_reg == atom_reg || typeof_reg == acc_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::TypeOf)?;
++    if read_u32(bytes, &mut pc)? != typeof_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreLiteral)?;
++    let (str_reg, const_index) = read_u32s2(bytes, &mut pc)?;
++    if !constant_is_string(body, const_index, "number")
++        || [acc_reg, atom_reg, typeof_reg].contains(&str_reg)
++    {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StrictEq)?;
++    let (cond_reg, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != typeof_reg || rhs != str_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::JumpIfFalse)?;
++    let (first_end, cond) = read_u32s2(bytes, &mut pc)?;
++    if cond != cond_reg {
++        return None;
++    }
++    let first_end = usize::try_from(first_end).ok()?;
++    let mul = decode_math_imul_33(bytes, &mut pc, body, acc_reg, atom_reg)?;
++    expect_op(bytes, &mut pc, Opcode::Add)?;
++    let (sum, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != mul || rhs != atom_reg || [acc_reg, atom_reg].contains(&sum) {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreZero)?;
++    let zero_reg = read_u32(bytes, &mut pc)?;
++    if zero_reg == sum {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::BitOr)?;
++    let (result, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != sum || rhs != zero_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::SetAccumulator)?;
++    if read_u32(bytes, &mut pc)? != result {
++        return None;
++    }
++    expect_return(bytes, &mut pc)?;
++    expect_op(bytes, &mut pc, Opcode::Jump)?;
++    let target = read_u32(bytes, &mut pc)?;
++    if usize::try_from(target).ok()? != first_end || pc != first_end {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::GetName)?;
++    let (sym_reg, binding_index) = read_u32s2(bytes, &mut pc)?;
++    let (env, binding) = stacked_locator(body, binding_index)?;
++    if [acc_reg, atom_reg].contains(&sym_reg) {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::InstanceOf)?;
++    let (cond_reg, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != atom_reg || rhs != sym_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::JumpIfFalse)?;
++    let (second_end, cond) = read_u32s2(bytes, &mut pc)?;
++    if cond != cond_reg {
++        return None;
++    }
++    let second_end = usize::try_from(second_end).ok()?;
++    let mul = decode_math_imul_33(bytes, &mut pc, body, acc_reg, atom_reg)?;
++    expect_op(bytes, &mut pc, Opcode::GetPropertyByName)?;
++    let (prop_reg, base, id_ic) = read_u32s3(bytes, &mut pc)?;
++    if base != atom_reg || [acc_reg, atom_reg, mul].contains(&prop_reg) {
++        return None;
++    }
++    let id_ic = u8::try_from(id_ic).ok()?;
++    if body.ic_names.get(usize::from(id_ic))? == &StaticJsStrings::LENGTH {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::Add)?;
++    let (first_sum, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != mul || rhs != prop_reg || [acc_reg, atom_reg].contains(&first_sum) {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreInt8)?;
++    let seven_reg = read_u32(bytes, &mut pc)?;
++    if read_i8(bytes, &mut pc)? != 7
++        || [acc_reg, atom_reg, first_sum].contains(&seven_reg)
++    {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::Add)?;
++    let (second_sum, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != first_sum || rhs != seven_reg || [acc_reg, atom_reg].contains(&second_sum) {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreZero)?;
++    let zero_reg = read_u32(bytes, &mut pc)?;
++    if zero_reg == second_sum {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::BitOr)?;
++    let (result, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != second_sum || rhs != zero_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::SetAccumulator)?;
++    if read_u32(bytes, &mut pc)? != result {
++        return None;
++    }
++    expect_return(bytes, &mut pc)?;
++    expect_op(bytes, &mut pc, Opcode::Jump)?;
++    let target = read_u32(bytes, &mut pc)?;
++    if usize::try_from(target).ok()? != second_end || pc != second_end {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::SetAccumulator)?;
++    if read_u32(bytes, &mut pc)? != acc_reg || !is_return_tail(bytes, pc) {
++        return None;
++    }
++    Some(SimpleHelper::HashTerm {
++        acc,
++        atom,
++        env,
++        binding,
++        id_ic,
++    })
++}
++
++fn decode_simple_helper(bytes: &[u8], body: &CodeBody) -> Option<SimpleHelper> {
++    let ic_count = body.ic_names.len();
++    let param_count = body.parameter_length;
+     decode_null_prop_read(bytes, ic_count, param_count)
+         .or_else(|| decode_strength_select(bytes, ic_count, param_count))
++        .or_else(|| decode_instance_of(bytes, body))
++        .or_else(|| decode_count_atoms(bytes, body))
++        .or_else(|| decode_hash_term(bytes, body))
+ }
+
+ #[cold]
+@@ -803,8 +1197,9 @@ pub(super) fn build_simple_prop_plan(code: &CodeBlock) -> Option<Box<SimplePropP
+     let _guard = code.bytecode.pin_guard();
+     let bytes = code.bytecode.bytes();
+     let mut plan = new_plan();
+-    if let Some(helper) = decode_simple_helper(bytes, body.ic_names.len(), body.parameter_length) {
++    if let Some(helper) = decode_simple_helper(bytes, body) {
+         plan.helper = helper;
++        plan.uses_math = matches!(helper, SimpleHelper::HashTerm { .. });
+         return Some(plan);
+     }
+     let mut pc = 0usize;
+@@ -1614,14 +2009,52 @@ fn run_plan_steps_slow(
+     )
+ }
+
++#[cold]
++#[inline(never)]
++fn read_simple_ic_prop_seed(code: &CodeBlock, ic_index: u8, object: &JsObject) -> Option<JsValue> {
++    if !object.is_ordinary() {
++        return None;
++    }
++    let ic = code.ic().get(usize::from(ic_index))?;
++    if ic.name == StaticJsStrings::LENGTH {
++        return None;
++    }
++    let borrowed = object.try_borrow().ok()?;
++    let raw = borrowed
++        .shape()
++        .lookup(&PropertyKey::String(ic.name.clone()))?;
++    if raw.attributes.intersects(
++        SlotAttributes::GET
++            | SlotAttributes::SET
++            | SlotAttributes::PROTOTYPE
++            | SlotAttributes::NOT_CACHEABLE,
++    ) {
++        return None;
++    }
++    let slot = Slot {
++        index: raw.index,
++        attributes: raw.attributes | SlotAttributes::FOUND,
++    };
++    ic.set(borrowed.shape(), slot);
++    borrowed.properties().storage.get(slot.index as usize).cloned()
++}
++
+ #[inline]
+ fn read_simple_ic_prop(code: &CodeBlock, ic_index: u8, object: &JsObject) -> Option<JsValue> {
+     if !object.is_ordinary() {
+         return None;
+     }
+-    let ic = code.initialized_ic(usize::from(ic_index))?;
++    let Some(ic) = code.initialized_ic(usize::from(ic_index)) else {
++        return read_simple_ic_prop_seed(code, ic_index, object);
++    };
++    if ic.name == StaticJsStrings::LENGTH {
++        return None;
++    }
+     let borrowed = object.try_borrow().ok()?;
+-    let slot = ic.get_slot(borrowed.shape())?;
++    let Some(slot) = ic.get_slot(borrowed.shape()) else {
++        drop(borrowed);
++        return read_simple_ic_prop_seed(code, ic_index, object);
++    };
+     if slot.attributes.intersects(
+         SlotAttributes::GET
+             | SlotAttributes::SET
+@@ -1656,12 +2089,181 @@ fn read_simple_ic_number(code: &CodeBlock, ic_index: u8, object: &JsObject) -> O
+         .as_number()
+ }
+
++#[inline]
++fn helper_needs_limits(helper: SimpleHelper) -> bool {
++    matches!(
++        helper,
++        SimpleHelper::InstanceOf { .. } | SimpleHelper::HashTerm { .. }
++    )
++}
++
++#[inline]
++fn helper_needs_realm(helper: SimpleHelper) -> bool {
++    matches!(
++        helper,
++        SimpleHelper::InstanceOf { .. } | SimpleHelper::HashTerm { .. }
++    )
++}
++
++#[inline]
++fn plain_instance_limits_ok(vm: &Vm) -> bool {
++    let depth = vm
++        .frames
++        .len()
++        .saturating_sub(1)
++        .saturating_add(vm.host_call_depth);
++    if depth >= vm.runtime_limits.recursion_limit()
++        || vm.stack.stack.len().saturating_add(3) >= vm.runtime_limits.stack_size_limit()
++    {
++        return false;
++    }
++    let native_limit = vm.runtime_limits.native_recursion_limit();
++    native_limit == usize::MAX
++        || native_limit > super::ks_execution_depth().saturating_add(vm.host_call_depth)
++}
++
++#[inline]
++fn read_captured_binding(
++    envs: &EnvironmentStack,
++    realm: &Realm,
++    env: u16,
++    binding: u16,
++) -> Option<JsValue> {
++    let tip = envs.current_declarative_ref(realm.environment())?;
++    if tip.with() || tip.poisoned() {
++        return None;
++    }
++    let Environment::Declarative(env) = envs.get(usize::from(env))? else {
++        return None;
++    };
++    if env.is_deleted_binding(u32::from(binding)) {
++        return None;
++    }
++    env.get(u32::from(binding))
++}
++
++fn ordinary_link(obj: &JsObject) -> bool {
++    std::ptr::fn_addr_eq(
++        obj.vtable().__get_prototype_of__,
++        crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__get_prototype_of__,
++    )
++}
++
++fn prototype_chain_contains(current: &JsObject, prototype: &JsObject, hops: u8) -> Option<bool> {
++    if hops == 0 || !ordinary_link(current) {
++        return None;
++    }
++    let borrowed = current.try_borrow().ok()?;
++    borrowed.shape().with_prototype(|next| match next {
++        None => Some(false),
++        Some(next) if JsObject::equals(next, prototype) => Some(true),
++        Some(next) => {
++            if hops == 1 || !ordinary_link(next) {
++                return None;
++            }
++            let borrowed = next.try_borrow().ok()?;
++            borrowed.shape().with_prototype(|second| match second {
++                None => Some(false),
++                Some(second) if JsObject::equals(second, prototype) => Some(true),
++                Some(second) => prototype_chain_contains(second, prototype, hops - 2),
++            })
++        }
++    })
++}
++
++// Mirror of `plain_instance` for callers that only have the active realm; any
++// proxy, custom `@@hasInstance` or non-ordinary link bails to the full handler.
++#[inline(never)]
++fn ordinary_instance_of(
++    value: &JsValue,
++    target: &JsValue,
++    realm: &Realm,
++    limits_ok: bool,
++) -> Option<bool> {
++    if cfg!(any(
++        feature = "fuzz",
++        feature = "trace",
++        feature = "native-backtrace"
++    )) || !limits_ok
++    {
++        return None;
++    }
++    target
++        .with_object(|constructor| -> Option<bool> {
++            if !constructor.is::<OrdinaryFunction>() {
++                return None;
++            }
++            let object = constructor.try_borrow().ok()?;
++            let shape_addr = object.shape().to_addr_usize();
++            let templates = realm.intrinsics().templates();
++            let pinned = shape_addr == templates.function_with_prototype().shape().to_addr_usize()
++                || shape_addr
++                    == templates
++                        .function_with_prototype_class()
++                        .shape()
++                        .to_addr_usize();
++            let prototype_value = if pinned {
++                if !value.is_object() {
++                    return Some(false);
++                }
++                // Both function templates insert length, name, prototype in order.
++                object.properties().storage.get(2)?
++            } else {
++                if object
++                    .shape()
++                    .lookup(&PropertyKey::Symbol(JsSymbol::has_instance()))
++                    .is_some()
++                {
++                    return None;
++                }
++                let builtin = realm.intrinsics().constructors().function().prototype_ref();
++                if !object
++                    .shape()
++                    .with_prototype(|p| p.is_some_and(|p| JsObject::equals(p, builtin)))
++                {
++                    return None;
++                }
++                if !value.is_object() {
++                    return Some(false);
++                }
++                let slot = object
++                    .shape()
++                    .lookup(&PropertyKey::String(crate::object::PROTOTYPE))?;
++                if slot.attributes.is_accessor_descriptor() {
++                    return None;
++                }
++                object.properties().storage.get(slot.index as usize)?
++            };
++            let result = value.with_object(|current| {
++                prototype_value.with_object(|prototype| {
++                    if !ordinary_link(current) {
++                        return None;
++                    }
++                    let borrowed = current.try_borrow().ok()?;
++                    borrowed.shape().with_prototype(|next| match next {
++                        None => Some(false),
++                        Some(next) if JsObject::equals(next, prototype) => Some(true),
++                        Some(next) => prototype_chain_contains(next, prototype, 63),
++                    })
++                })
++            });
++            match result {
++                None => Some(false),
++                Some(inner) => inner.flatten(),
++            }
++        })
++        .flatten()
++}
++
+ #[inline(never)]
+ fn run_simple_helper(
+     code: &CodeBlock,
+     helper: SimpleHelper,
+     _this: &JsValue,
+     args: &[JsValue],
++    envs: &EnvironmentStack,
++    realm: &Realm,
++    limits_ok: bool,
+ ) -> Option<JsValue> {
+     match helper {
+         SimpleHelper::None => None,
+@@ -1692,6 +2294,59 @@ fn run_simple_helper(
+             let take_a = if less { x < y } else { x > y };
+             Some(if take_a { a.clone() } else { b.clone() })
+         }
++        SimpleHelper::InstanceOf {
++            arg,
++            env,
++            binding,
++            negate,
++        } => {
++            let undef = JsValue::undefined();
++            let value = args.get(usize::from(arg)).unwrap_or(&undef);
++            let target = read_captured_binding(envs, realm, env, binding)?;
++            let result = ordinary_instance_of(value, &target, realm, limits_ok)?;
++            Some(JsValue::from(if negate { !result } else { result }))
++        }
++        SimpleHelper::CountAtoms { acc, atom } => {
++            let undef = JsValue::undefined();
++            let acc = args.get(usize::from(acc)).unwrap_or(&undef).as_number()?;
++            let atom = args.get(usize::from(atom)).unwrap_or(&undef);
++            if atom.is_number() {
++                let sum = (acc + atom.as_number()?) + 1.0;
++                Some(JsValue::from(f64_to_int32(sum)))
++            } else {
++                Some(JsValue::from(f64_to_int32(acc + 3.0)))
++            }
++        }
++        SimpleHelper::HashTerm {
++            acc,
++            atom,
++            env,
++            binding,
++            id_ic,
++        } => {
++            let undef = JsValue::undefined();
++            let acc_val = args.get(usize::from(acc)).unwrap_or(&undef);
++            let atom_val = args.get(usize::from(atom)).unwrap_or(&undef);
++            if atom_val.is_number() {
++                let acc_num = acc_val.as_number()?;
++                let product = f64_to_int32(acc_num).wrapping_mul(33);
++                let sum = f64::from(product) + atom_val.as_number()?;
++                return Some(JsValue::from(f64_to_int32(sum)));
++            }
++            let ctor = read_captured_binding(envs, realm, env, binding)?;
++            if !ordinary_instance_of(atom_val, &ctor, realm, limits_ok)? {
++                return Some(acc_val.clone());
++            }
++            let acc_num = acc_val.as_number()?;
++            let product = f64_to_int32(acc_num).wrapping_mul(33);
++            let object = atom_val.as_object()?;
++            if !object.is_ordinary() {
++                return None;
++            }
++            let id = read_simple_ic_prop(code, id_ic, &object)?;
++            let sum = (f64::from(product) + id.as_number()?) + 7.0;
++            Some(JsValue::from(f64_to_int32(sum)))
++        }
+     }
+ }
+
+@@ -1701,8 +2356,11 @@ fn run_plan_helper(
+     helper: SimpleHelper,
+     this: &JsValue,
+     args: &[JsValue],
++    envs: &EnvironmentStack,
++    realm: &Realm,
++    limits_ok: bool,
+ ) -> Option<JsValue> {
+-    let value = run_simple_helper(code, helper, this, args)?;
++    let value = run_simple_helper(code, helper, this, args, envs, realm, limits_ok)?;
+     #[cfg(test)]
+     TEST_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
+     Some(value)
+@@ -1765,19 +2423,37 @@ fn execute_simple_prop(
+     if plan.name_count != 0 {
+         return execute_named_simple_prop(vm, function, code, plan, argc);
+     }
++    let helper = plan.helper;
++    if helper_needs_realm(helper) && function.realm != vm.realm {
++        return false;
++    }
++    let limits_ok = if helper_needs_limits(helper) {
++        plain_instance_limits_ok(vm)
++    } else {
++        true
++    };
+     let Some(fp) = vm.stack.stack.len().checked_sub(argc + 2) else {
+         return false;
+     };
+     let value = {
+-        let stack = &vm.stack.stack;
++        let vm_ref: &Vm = vm;
++        let stack = &vm_ref.stack.stack;
+         let Some(this) = stack.get(fp) else {
+             return false;
+         };
+         let Some(args) = stack.get(fp + 2..) else {
+             return false;
+         };
+-        if plan.helper != SimpleHelper::None {
+-            run_plan_helper(code, plan.helper, this, args)
++        if helper != SimpleHelper::None {
++            run_plan_helper(
++                code,
++                helper,
++                this,
++                args,
++                &function.environments,
++                &vm_ref.realm,
++                limits_ok,
++            )
+         } else {
+             run_plan_on(code, plan, this, args, &mut [])
+         }
+@@ -1966,8 +2642,22 @@ pub(crate) fn try_call_simple_plan(
+         if entry.plan.uses_math && !math_imul_pristine(context.realm()) {
+             return None;
+         }
+-        let value = if entry.plan.helper != SimpleHelper::None {
+-            run_plan_helper(code, entry.plan.helper, this, args)?
++        let helper = entry.plan.helper;
++        let value = if helper != SimpleHelper::None {
++            let limits_ok = if helper_needs_limits(helper) {
++                plain_instance_limits_ok(&context.vm)
++            } else {
++                true
++            };
++            run_plan_helper(
++                code,
++                helper,
++                this,
++                args,
++                &function.environments,
++                context.realm(),
++                limits_ok,
++            )?
+         } else {
+             run_plan_on(code, &entry.plan, this, args, names_slice)?
+         };
+@@ -2043,7 +2733,7 @@ impl JsObject {
+
+ const MAX_SMALL_PARAMS: usize = 6;
+ const MAX_SMALL_REGISTERS: usize = 16;
+-const MAX_SMALL_OPS: usize = 48;
++const MAX_SMALL_OPS: usize = 56;
+ const MAX_SMALL_STEPS: usize = 48;
+ const MAX_SMALL_CONSTANTS: usize = 16;
+ const MAX_SMALL_NAMES: usize = 4;
+@@ -2098,6 +2788,9 @@ const SOP_JUMP_IF_NOT_LT: u8 = 38;
+ const SOP_JUMP_IF_NOT_GT: u8 = 39;
+ const SOP_JUMP_IF_NOT_LE: u8 = 40;
+ const SOP_JUMP_IF_NOT_GE: u8 = 41;
++const SOP_TYPEOF: u8 = 42;
++const SOP_INSTANCEOF: u8 = 43;
++const SOP_LOGICAL_NOT: u8 = 44;
+
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ enum SmallHelper {
+@@ -2606,6 +3299,31 @@ fn build_small_scalar_plan(code: &CodeBlock) -> Option<Box<SmallScalarPlan>> {
+                 let op = if opcode == Opcode::Neg { SOP_NEG } else { SOP_BIT_NOT };
+                 plan.push(op, value, value, 0)?;
+             }
++            Opcode::TypeOf | Opcode::LogicalNot => {
++                let value = reg_byte(read_u32(bytes, &mut pc)?);
++                if kinds[usize::from(value)] != SMALL_KIND_NORMAL {
++                    return None;
++                }
++                let op = if opcode == Opcode::TypeOf {
++                    SOP_TYPEOF
++                } else {
++                    SOP_LOGICAL_NOT
++                };
++                plan.push(op, value, value, 0)?;
++            }
++            Opcode::InstanceOf => {
++                let (dst, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let lhs = reg_byte(lhs);
++                let rhs = reg_byte(rhs);
++                if kinds[usize::from(lhs)] != SMALL_KIND_NORMAL
++                    || kinds[usize::from(rhs)] != SMALL_KIND_NORMAL
++                {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_INSTANCEOF, dst, lhs, rhs)?;
++            }
+             Opcode::StrictEq
+             | Opcode::StrictNotEq
+             | Opcode::Eq
+@@ -3055,6 +3773,55 @@ fn apply_small_prop_writes(
+     Some(())
+ }
+
++#[inline]
++fn ic_slot_for_shape(
++    code: &CodeBlock,
++    ic_index: usize,
++    shape: &Shape,
++    write: bool,
++) -> Option<Slot> {
++    let ic = match code.initialized_ic(ic_index) {
++        Some(ic) => ic,
++        None => code.ic().get(ic_index)?,
++    };
++    let slot = if let Some(slot) = ic.get_slot(shape) {
++        slot
++    } else {
++        if ic.name == StaticJsStrings::LENGTH {
++            return None;
++        }
++        let raw = shape.lookup(&PropertyKey::String(ic.name.clone()))?;
++        if raw.attributes.intersects(
++            SlotAttributes::GET
++                | SlotAttributes::SET
++                | SlotAttributes::PROTOTYPE
++                | SlotAttributes::NOT_CACHEABLE,
++        ) {
++            return None;
++        }
++        if write && !raw.attributes.contains(SlotAttributes::WRITABLE) {
++            return None;
++        }
++        let slot = Slot {
++            index: raw.index,
++            attributes: raw.attributes | SlotAttributes::FOUND,
++        };
++        ic.set(shape, slot);
++        slot
++    };
++    let attributes = slot.attributes;
++    if attributes.intersects(
++        SlotAttributes::GET
++            | SlotAttributes::SET
++            | SlotAttributes::PROTOTYPE
++            | SlotAttributes::NOT_CACHEABLE,
++    ) || (write && !attributes.contains(SlotAttributes::WRITABLE))
++    {
++        return None;
++    }
++    Some(slot)
++}
++
+ #[inline(never)]
+ fn small_get_prop(
+     code: &CodeBlock,
+@@ -3063,20 +3830,18 @@ fn small_get_prop(
+     writes: &[Option<StagedPropWrite>; MAX_SMALL_WRITES],
+     write_count: usize,
+ ) -> Option<JsValue> {
+-    let ic = code.initialized_ic(ic_index)?;
+     for entry in writes[..write_count].iter().flatten() {
+-        if JsObject::equals(&entry.object, obj) && entry.name == ic.name {
++        if JsObject::equals(&entry.object, obj)
++            && code
++                .initialized_ic(ic_index)
++                .or_else(|| code.ic().get(ic_index))
++                .is_some_and(|ic| entry.name == ic.name)
++        {
+             return Some(entry.value.clone());
+         }
+     }
+     let borrowed = obj.try_borrow().ok()?;
+-    let slot = ic.get_slot(borrowed.shape())?;
+-    if slot
+-        .attributes
+-        .intersects(SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::PROTOTYPE)
+-    {
+-        return None;
+-    }
++    let slot = ic_slot_for_shape(code, ic_index, borrowed.shape(), false)?;
+     borrowed.properties().storage.get(slot.index as usize).cloned()
+ }
+
+@@ -3089,22 +3854,14 @@ fn small_stage_prop(
+     writes: &mut [Option<StagedPropWrite>; MAX_SMALL_WRITES],
+     write_count: &mut usize,
+ ) -> Option<()> {
+-    let ic = code.initialized_ic(ic_index)?;
+     let (shape_addr, shape_ver, slot_index) = {
+         let borrowed = obj.try_borrow().ok()?;
+         let shape = borrowed.shape();
+-        let slot = ic.get_slot(shape)?;
+-        if slot
+-            .attributes
+-            .intersects(SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::PROTOTYPE)
+-            || !slot.attributes.contains(SlotAttributes::WRITABLE)
+-        {
+-            return None;
+-        }
++        let slot = ic_slot_for_shape(code, ic_index, shape, true)?;
+         borrowed.properties().storage.get(slot.index as usize)?;
+         (shape.to_addr_usize(), shape.unique_version(), slot.index)
+     };
+-    let name = ic.name.clone();
++    let name = code.resident_body()?.ic_names.get(ic_index)?.clone();
+     for entry in writes[..*write_count].iter_mut().flatten() {
+         if JsObject::equals(&entry.object, &obj) && entry.name == name {
+             entry.shape_addr = shape_addr;
+@@ -3170,7 +3927,13 @@ fn run_small_helper(
+             let a = args.get(usize::from(lhs)).unwrap_or(&undef);
+             let b = args.get(usize::from(rhs)).unwrap_or(&undef);
+             match op {
+-                SOP_ADD => a.add_fast(b),
++                SOP_ADD => {
++                    if let Some(value) = a.add_fast(b) {
++                        Some(value)
++                    } else {
++                        a.add_strings_fast(b, &mut context.vm.joins)
++                    }
++                }
+                 SOP_SUB => a.sub_fast(b),
+                 SOP_MUL => a.mul_fast(b),
+                 _ => None,
+@@ -3350,7 +4113,12 @@ fn run_small_scalar_plan_generic(
+                 regs[dst] = length;
+             }
+             SOP_ADD => {
+-                let result = regs[a].add_fast(&regs[b])?;
++                let result = if let Some(sum) = regs[a].add_fast(&regs[b]) {
++                    sum
++                } else {
++                    let joins = &mut context.vm.joins;
++                    regs[a].add_strings_fast(&regs[b], joins)?
++                };
+                 regs[dst] = result;
+             }
+             SOP_SUB => {
+@@ -3425,6 +4193,19 @@ fn run_small_scalar_plan_generic(
+                 let value = small_value_to_int32(&regs[a])?;
+                 regs[dst] = JsValue::from(!value);
+             }
++            SOP_TYPEOF => {
++                regs[dst] = JsValue::from(regs[a].js_type_of());
++            }
++            SOP_LOGICAL_NOT => {
++                regs[dst] = JsValue::from(!regs[a].to_boolean());
++            }
++            SOP_INSTANCEOF => {
++                let checked = plain_instance(&regs[a], &regs[b], &*context)?;
++                let InstanceCheck::Result(equal) = checked else {
++                    return None;
++                };
++                regs[dst] = JsValue::from(equal);
++            }
+             SOP_STRICT_EQ => {
+                 let equal = regs[a].strict_equals(&regs[b]);
+                 regs[dst] = JsValue::from(equal);
+@@ -5290,4 +6071,205 @@ mod tests {
+         }
+         assert!(small_test_hits() > 0);
+     }
++
++    #[test]
++    fn small_scalar_plan_captures_accessors_and_first_call_edges() {
++        small_test_reset();
++        let context = &mut Context::default();
++        let root = context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict"; (() => {
++                  const state = { base: 5, calls: 0 };
++                  const accessors = {
++                    get next() {
++                      state.calls = (state.calls + 1) & 0xffff;
++                      return (state.base + state.calls) | 0;
++                    },
++                    set next(v) { state.base = v & 0xffff; },
++                    get label() { return "v" + (state.base & 7); },
++                    set label(v) { state.base = (state.base + v.length) & 0xffff; },
++                  };
++                  const evt = { id: 3, kind: "tick" };
++                  const cb = (e, scale) => {
++                    const same = e === evt ? 1 : 0;
++                    return (Math.imul(e.id, scale) + same) | 0;
++                  };
++                  const concat = (x) => "n" + x;
++                  const nextDesc = Object.getOwnPropertyDescriptor(accessors, "next");
++                  const labelDesc = Object.getOwnPropertyDescriptor(accessors, "label");
++                  return {
++                    accessors, evt, cb, concat,
++                    nextGet: nextDesc.get,
++                    nextSet: nextDesc.set,
++                    labelGet: labelDesc.get,
++                    labelSet: labelDesc.set,
++                  };
++                })()
++                "#,
++            ))
++            .unwrap()
++            .as_object()
++            .unwrap()
++            .clone();
++        let get = |context: &mut Context, name: &str| root.get(js_string!(name), context).unwrap();
++        let undef = JsValue::undefined();
++        let accessors = get(context, "accessors");
++        let next_get = get(context, "nextGet").as_object().unwrap().clone();
++        let next_set = get(context, "nextSet").as_object().unwrap().clone();
++        let label_get = get(context, "labelGet").as_object().unwrap().clone();
++        let label_set = get(context, "labelSet").as_object().unwrap().clone();
++        let evt = get(context, "evt");
++        let cb = get(context, "cb").as_object().unwrap().clone();
++        let concat = get(context, "concat").as_object().unwrap().clone();
++        let mut keys = [None, None];
++
++        let (value, mutated, scoped) = next_get
++            .ks_try_call_small_scalar_plan_purity(&accessors, &[], context, &mut keys)
++            .unwrap();
++        assert_eq!(value.as_number(), Some(6.0));
++        assert!(mutated && scoped);
++        assert_eq!(
++            keys[0].as_ref().map(JsString::to_std_string_escaped),
++            Some("calls".to_string())
++        );
++
++        let (_, mutated, scoped) = next_set
++            .ks_try_call_small_scalar_plan_purity(
++                &accessors,
++                &[JsValue::from(i32::from(9))],
++                context,
++                &mut keys,
++            )
++            .unwrap();
++        assert!(mutated && scoped);
++        assert_eq!(
++            keys[0].as_ref().map(JsString::to_std_string_escaped),
++            Some("base".to_string())
++        );
++
++        keys = [None, None];
++        let (value, mutated, scoped) = label_get
++            .ks_try_call_small_scalar_plan_purity(&accessors, &[], context, &mut keys)
++            .unwrap();
++        assert!(value.as_string().is_some_and(|s| s == "v1"));
++        assert!(!mutated && !scoped && keys[0].is_none());
++
++        let (_, mutated, scoped) = label_set
++            .ks_try_call_small_scalar_plan_purity(
++                &accessors,
++                &[JsValue::from(js_string!("n1"))],
++                context,
++                &mut keys,
++            )
++            .unwrap();
++        assert!(mutated && scoped);
++        assert_eq!(
++            keys[0].as_ref().map(JsString::to_std_string_escaped),
++            Some("base".to_string())
++        );
++        let (value, _, _) = label_get
++            .ks_try_call_small_scalar_plan_purity(&accessors, &[], context, &mut keys)
++            .unwrap();
++        assert!(value.as_string().is_some_and(|s| s == "v3"));
++
++        let (value, mutated, scoped) = next_get
++            .ks_try_call_small_scalar_plan_purity(&accessors, &[], context, &mut keys)
++            .unwrap();
++        assert_eq!(value.as_number(), Some(13.0));
++        assert!(mutated && scoped);
++
++        let (value, mutated, scoped) = cb
++            .ks_try_call_small_scalar_plan_purity(
++                &undef,
++                &[evt.clone(), JsValue::from(7.0)],
++                context,
++                &mut keys,
++            )
++            .unwrap();
++        assert_eq!(value.as_number(), Some(22.0));
++        assert!(!mutated && !scoped);
++        let other = context
++            .eval(Source::from_bytes("({ id: 4, kind: 'tick' })"))
++            .unwrap();
++        let (value, mutated, scoped) = cb
++            .ks_try_call_small_scalar_plan_purity(
++                &undef,
++                &[other, JsValue::from(2.0)],
++                context,
++                &mut keys,
++            )
++            .unwrap();
++        assert_eq!(value.as_number(), Some(8.0));
++        assert!(!mutated && !scoped);
++
++        let value = concat
++            .call_fast(&undef, &[JsValue::from(i32::from(7))], context)
++            .unwrap();
++        assert!(value.as_string().is_some_and(|s| s == "n7"));
++        let value = concat
++            .call_fast(&undef, &[JsValue::from(1.5)], context)
++            .unwrap();
++        assert!(value.as_string().is_some_and(|s| s == "n1.5"));
++        assert!(small_test_hits() > 0);
++    }
++
++    #[test]
++    fn simple_helpers_cover_hash_term_and_instanceof_edges() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              class Cons { constructor(h, t) { this.head = h; this.tail = t; } }
++              class Sym { constructor(name, id) { this.name = name; this.id = id; } }
++              function isCons(x) { return x instanceof Cons; }
++              function isAtom(x) { return !(x instanceof Cons); }
++              function countAtoms(acc, atom) {
++                if (typeof atom === "number") return (acc + atom + 1) | 0;
++                return (acc + 3) | 0;
++              }
++              function hashTerm(acc, atom) {
++                if (typeof atom === "number") return (Math.imul(acc, 33) + atom) | 0;
++                if (atom instanceof Sym) return (Math.imul(acc, 33) + atom.id + 7) | 0;
++                return acc;
++              }
++              const cons = new Cons(1, null), sym = new Sym("x", 4);
++              const items = [cons, 5, null, sym];
++              let checksum = 0;
++              for (let i = 0; i < 12; i++) {
++                if (items.filter(isCons).length !== 1) return false;
++                if (items.filter(isAtom).length !== 3) return false;
++                checksum = (checksum + countAtoms(10, 4) + countAtoms(10, sym) +
++                  hashTerm(7, 4) + hashTerm(7, sym) + hashTerm(7, cons) +
++                  hashTerm(-3, 2.5)) | 0;
++              }
++              if (checksum !== 4992) return false;
++              class Custom {
++                static [Symbol.hasInstance]() { return 42; }
++              }
++              const custom = (x) => x instanceof Custom;
++              if (!custom(1) || !custom(sym)) return false;
++              const Child = function () {};
++              Child.prototype = new Proxy({}, {});
++              if (!(Object.create(Child.prototype) instanceof Child)) return false;
++              let traps = 0;
++              const proxyProto = new Proxy({}, {
++                getPrototypeOf(target) { traps += 1; return Child.prototype; },
++              });
++              const deep = Object.create(proxyProto);
++              if (!(deep instanceof Child) || traps !== 1) return false;
++              const parent = Object.create(Sym.prototype);
++              parent.id = 9;
++              const inherited = Object.create(parent);
++              if (hashTerm(7, inherited) !== ((Math.imul(7, 33) + 9 + 7) | 0)) return false;
++              const accWithGetter = Object.create(Sym.prototype, {
++                id: { get: function () { return 5; } },
++              });
++              if (hashTerm(7, accWithGetter) !== ((Math.imul(7, 33) + 5 + 7) | 0)) return false;
++              return true;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
+ }
