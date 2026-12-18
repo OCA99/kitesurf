@@ -1922,20 +1922,21 @@ function __ksConstructPackIdx() {
   }
   return idx;
 }
+const __ksConstructKeyIds = __ksObjectCreate(null);
 function __ksPackConstructProps(v) {
   const packIdx = __ksConstructPackIdx();
   if (packIdx < 0) return;
-  if (__ksProxyTrackingActive && __ksV8ChainMayRunJS(__ksReflectGetProto(v))) {
-    getUint32ArrayMemory0()[packIdx] = 0;
-    return;
-  }
+  const keys = __ksObjectKeys(v);
+  const limit = keys.length < 16 ? keys.length : 16;
   let count = 0;
-  let tries = 0;
-  for (const key in v) {
-    if (count >= 8 || tries >= 16) break;
-    tries += 1;
-    const keyId = __ksMapGetFn(__ksBoaKeyIds, key);
-    if (keyId === undefined) continue;
+  for (let i = 0; i < limit && count < 8; i++) {
+    const key = keys[i];
+    let keyId = __ksConstructKeyIds[key];
+    if (keyId === undefined) {
+      keyId = __ksMapGetFn(__ksBoaKeyIds, key);
+      if (keyId === undefined) continue;
+      __ksConstructKeyIds[key] = keyId;
+    }
     const desc = __ksReflectGopd(v, key);
     if (desc === undefined || !__ksHasOwnFn(desc, "value") || desc.writable !== true) continue;
     const val = desc.value;
@@ -2079,12 +2080,15 @@ function __ksHydrateNewObject(handle, idx, count) {
     const mem = getUint32ArrayMemory0();
     const base = idx + 6 + i * 36;
     const keyWord = mem[base + 3];
-    const interned = (keyWord & 0x80000000) !== 0;
-    const length = interned ? keyWord & 0x7f : keyWord;
-    let key = interned
-      ? __ksIdToStr[(keyWord & 0x7fffffff) >>> 7]
-      : undefined;
+    const flag = keyWord & 0xc0000000;
+    let key;
+    if (flag === 0x80000000) {
+      key = __ksIdToStr[(keyWord & 0x3fffffff) >>> 7];
+    } else if (flag === 0x40000000) {
+      key = __ksBoaKeys[(keyWord & 0x3fffffff) >>> 7];
+    }
     if (key === undefined) {
+      const length = flag !== 0 ? keyWord & 0x7f : keyWord;
       if (length > 64) return;
       key = __ksDecodeKeyWords(mem, base + 4, length);
     }
@@ -4993,6 +4997,19 @@ function __ks_bridge_tramp_shims() {
       const r = __ksCallS3(h, 17472, 0, a0, a1, a2);
       return r === r ? r : __ksV8Ret(r);
     }
+    if (
+      t === undefined &&
+      typeof a0 === "number" &&
+      typeof a1 === "number" &&
+      typeof a2 === "string" &&
+      __ksDirtyLeaseCount === 0
+    ) {
+      const id = __ksMapGetFn(__ksStrToId, a2);
+      if (id !== undefined) {
+        const r = __ksCallS3(h, 54336, 0, a0, a1, id);
+        return r === r ? r : __ksV8Ret(r);
+      }
+    }
     flushDispatchLeases();
     const tt = t === undefined ? 0 : __ksValTag(t);
     const th = tt >= 10 && tt <= 13 ? __ksArgHandle : tt === 4 ? t : 0;
@@ -5319,11 +5336,20 @@ function __ks_bridge_tramp_shims() {
     return ks_bridge_construct_var(h, a);
   }
   constructDispatch.c0 = function (h) {
+    if (__ksDirtyLeaseCount === 0) {
+      const r = __ksConstructS0(h);
+      return isScalarMiss(r) ? constructFallback(h, []) : __ksV8Ret(r);
+    }
     flushDispatchLeases();
     const r = __ksConstructS0(h);
     return isScalarMiss(r) ? constructFallback(h, []) : __ksV8Ret(r);
   };
   constructDispatch.c1 = function (h, a0) {
+    if (typeof a0 === "number" && __ksDirtyLeaseCount === 0) {
+      const r = __ksConstructS1(h, 4, a0);
+      if (!isScalarMiss(r)) return __ksV8Ret(r);
+      return constructFallback(h, [a0]);
+    }
     flushDispatchLeases();
     const t0 = __ksValTag(a0);
     const n0 = t0 >= 10 && t0 <= 13 ? __ksArgHandle : t0 === 4 ? a0 : 0;
@@ -5334,6 +5360,11 @@ function __ks_bridge_tramp_shims() {
     return constructFallback(h, [a0]);
   };
   constructDispatch.c2 = function (h, a0, a1) {
+    if (typeof a0 === "number" && typeof a1 === "number" && __ksDirtyLeaseCount === 0) {
+      const r = __ksConstructS2(h, 68, a0, a1);
+      if (!isScalarMiss(r)) return __ksV8Ret(r);
+      return constructFallback(h, [a0, a1]);
+    }
     flushDispatchLeases();
     const t0 = __ksValTag(a0);
     const n0 = t0 >= 10 && t0 <= 13 ? __ksArgHandle : t0 === 4 ? a0 : 0;
@@ -5346,6 +5377,16 @@ function __ks_bridge_tramp_shims() {
     return constructFallback(h, [a0, a1]);
   };
   constructDispatch.c3 = function (h, a0, a1, a2) {
+    if (
+      typeof a0 === "number" &&
+      typeof a1 === "number" &&
+      typeof a2 === "number" &&
+      __ksDirtyLeaseCount === 0
+    ) {
+      const r = __ksConstructS3(h, 1092, a0, a1, a2);
+      if (!isScalarMiss(r)) return __ksV8Ret(r);
+      return constructFallback(h, [a0, a1, a2]);
+    }
     flushDispatchLeases();
     const t0 = __ksValTag(a0);
     const n0 = t0 >= 10 && t0 <= 13 ? __ksArgHandle : t0 === 4 ? a0 : 0;

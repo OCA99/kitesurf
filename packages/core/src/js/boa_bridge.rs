@@ -4803,6 +4803,7 @@ thread_local! {
 }
 
 // Address-keyed cache validated by the GC sweep epoch; holds no GC handles.
+// Slot insert and release bump the cache generation, so hits skip the slab probe.
 const BOA_V8_SLOT_CACHE_LEN: usize = 4;
 
 #[derive(Clone, Copy)]
@@ -4854,9 +4855,7 @@ fn boa_v8_slot_pin(o: &JsObject, ctx: &mut Context) -> Option<(u64, u64)> {
             .copied()
     });
     if let Some(entry) = candidate {
-        if BOA_V8.with(|t| t.borrow().contains(entry.slot)) {
-            return Some((entry.slot, entry.pin));
-        }
+        return Some((entry.slot, entry.pin));
     }
     let slot = boa_v8_slot_only(o, ctx)?;
     let pin = boa_pin_for_v8_slot(slot).unwrap_or(0);
@@ -6595,16 +6594,18 @@ fn prehydrate_pin_cold(pin: u64) -> bool {
 
 #[inline(never)]
 fn prehydrate_call_args(args: &[BoaValue], pins: &[u64], ctx: &mut Context) {
+    let cold = BRIDGE_PREHYDRATE[PREHYDRATE_COLD_COUNT_WORD].load(Ordering::Relaxed) != 0;
     let warm = pins
         .iter()
-        .any(|&pin| pin != 0 && !prehydrate_pin_cold(pin));
+        .any(|&pin| pin != 0 && (!cold || !prehydrate_pin_cold(pin)));
     if !warm || BRIDGE_PREHYDRATE[0].load(Ordering::Relaxed) != 0 {
         return;
     }
     flush_pending_and_bump_epoch_chaperoned(ctx);
     flush_boa_to_v8_leases();
     for (arg, &pin) in args.iter().zip(pins.iter()) {
-        if pin != 0 && !prehydrate_pin_cold(pin) && try_prehydrate_boa_arg(arg, pin, ctx) {
+        if pin != 0 && (!cold || !prehydrate_pin_cold(pin)) && try_prehydrate_boa_arg(arg, pin, ctx)
+        {
             return;
         }
     }
@@ -8005,29 +8006,6 @@ fn host_trap_call_method_long(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
-    if args.iter().any(BoaValue::is_string) {
-        if let Some((arg_tags, mut nums)) = scratch_call_args(args) {
-            let mut tags = 0u32;
-            for (i, &arg_tag) in arg_tags[..args.len()].iter().enumerate() {
-                tags |= arg_tag << (4 * i);
-            }
-            let r = with_v8(ctx, || {
-                write_scratch_call_args(args, &arg_tags, &mut nums);
-                if args.len() == 4 {
-                    __ks_v8_call_method_s4(slot, key_id, tags, nums[0], nums[1], nums[2], nums[3])
-                } else {
-                    __ks_v8_call_method_s5(
-                        slot, key_id, tags, nums[0], nums[1], nums[2], nums[3], nums[4],
-                    )
-                }
-            });
-            clear_prehydrate();
-            if r.is_nan() && host_slot_miss() {
-                return host_trap_call_method_general(handle, key_js, args, ctx);
-            }
-            return finish_host_call_method(r, ctx);
-        }
-    }
     let mut plain = true;
     let mut tags = 0u32;
     let mut nums = [0.0f64; 5];
@@ -8060,6 +8038,29 @@ fn host_trap_call_method_long(
             return host_trap_call_method_general(handle, key_js, args, ctx);
         }
         return finish_host_call_method(r, ctx);
+    }
+    if args.iter().any(BoaValue::is_string) {
+        if let Some((arg_tags, mut nums)) = scratch_call_args(args) {
+            let mut tags = 0u32;
+            for (i, &arg_tag) in arg_tags[..args.len()].iter().enumerate() {
+                tags |= arg_tag << (4 * i);
+            }
+            let r = with_v8(ctx, || {
+                write_scratch_call_args(args, &arg_tags, &mut nums);
+                if args.len() == 4 {
+                    __ks_v8_call_method_s4(slot, key_id, tags, nums[0], nums[1], nums[2], nums[3])
+                } else {
+                    __ks_v8_call_method_s5(
+                        slot, key_id, tags, nums[0], nums[1], nums[2], nums[3], nums[4],
+                    )
+                }
+            });
+            clear_prehydrate();
+            if r.is_nan() && host_slot_miss() {
+                return host_trap_call_method_general(handle, key_js, args, ctx);
+            }
+            return finish_host_call_method(r, ctx);
+        }
     }
     let Some((tags, nums, pins)) = classify_long_scalar_args(args, ctx) else {
         return host_trap_call_method_general(handle, key_js, args, ctx);
@@ -8239,14 +8240,24 @@ fn seed_construct_leases(slot: u32) {
         return;
     }
     let count = raw.min(CONSTRUCT_MAX_PROPS as u32) as usize;
+    let mut keys = [0u32; CONSTRUCT_MAX_PROPS];
+    let mut vals = [LeaseVal {
+        tag: LV_UNDEF,
+        aux: 0,
+        bits: 0,
+    }; CONSTRUCT_MAX_PROPS];
+    let mut flags = [0u8; CONSTRUCT_MAX_PROPS];
+    let mut stored = 0usize;
     for i in 0..count {
         let base = 1 + i * CONSTRUCT_ENTRY_WORDS;
         let key_id = BRIDGE_CONSTRUCT_PACK[base].load(Ordering::Relaxed);
+        if key_id == 0 {
+            continue;
+        }
         let w1 = BRIDGE_CONSTRUCT_PACK[base + 1].load(Ordering::Relaxed);
         let lo = BRIDGE_CONSTRUCT_PACK[base + 2].load(Ordering::Relaxed);
         let hi = BRIDGE_CONSTRUCT_PACK[base + 3].load(Ordering::Relaxed);
-        let tag = w1 & 0xf;
-        let val = match tag {
+        let val = match w1 & 0xf {
             0 => LeaseVal {
                 tag: LV_UNDEF,
                 aux: 0,
@@ -8279,22 +8290,49 @@ fn seed_construct_leases(slot: u32) {
             },
             _ => continue,
         };
-        let mut flags = 16;
+        let mut lease_flags = 16;
         if w1 & 16 != 0 {
-            flags |= 2;
+            lease_flags |= 2;
         }
         if w1 & 32 != 0 {
-            flags |= 4;
+            lease_flags |= 4;
         }
         if w1 & 64 != 0 {
-            flags |= 8;
+            lease_flags |= 8;
         }
-        if key_id != 0 {
-            prop_lease_prepare(slot, key_id);
-            prop_lease_record(slot, key_id, prop_flags_from_lease(flags), slot, val);
-        }
+        keys[stored] = key_id;
+        vals[stored] = val;
+        flags[stored] = prop_flags_from_lease(lease_flags);
+        stored += 1;
     }
     BRIDGE_CONSTRUCT_PACK[0].store(0, Ordering::Relaxed);
+    if stored == 0 {
+        return;
+    }
+    let mut epoch = boa_to_v8_epoch();
+    let mut recorded = false;
+    for i in 0..stored {
+        if epoch == 0 {
+            break;
+        }
+        if PROP_LEASES.with(|table| table.borrow().needs_flush_for(slot, keys[i], epoch)) {
+            flush_boa_to_v8_leases();
+            epoch = boa_to_v8_epoch();
+            if epoch == 0 {
+                break;
+            }
+        }
+        if PROP_LEASES.with(|table| {
+            table
+                .borrow_mut()
+                .record(slot, keys[i], flags[i], vals[i], epoch, 0, 0, slot)
+        }) {
+            recorded = true;
+        }
+    }
+    if recorded {
+        mark_positive_lease_live();
+    }
 }
 
 #[inline(never)]
@@ -10102,9 +10140,18 @@ fn new_obj_scalar(v: &BoaValue) -> Option<(u32, u32, u32)> {
     }
 }
 
+// Key word flags: 0x8000_0000 is an interned string id, 0x4000_0000 a Boa key id.
+const NEW_OBJ_KEY_ID_FLAG: u32 = 0x4000_0000;
+
 fn write_new_obj_key(base: usize, key: &JsString) {
     let len = key.len() as u32;
-    let key_word = boa_string_intern_id(key).map_or(len, |id| 0x8000_0000 | (id << 7) | len);
+    let key_word = if let Some(id) = boa_string_intern_id(key) {
+        0x8000_0000 | (id << 7) | len
+    } else if let Some(id) = resolve_boa_key_id(key) {
+        NEW_OBJ_KEY_ID_FLAG | (id << 7) | len
+    } else {
+        len
+    };
     BRIDGE_NEW_OBJ[base + 3].store(key_word, Ordering::Relaxed);
     match key.as_str().variant() {
         JsStrVariant::Latin1(bytes) => {
@@ -10250,10 +10297,16 @@ fn proto_method_cache_store(
         if key_str.len() > NEW_OBJ_KEY_WORDS * 2 {
             return;
         }
-        let Some(key_id) = resolve_boa_key_id(key_str) else {
+        let Some((_, _, slot, _, value)) = proto.ks_own_data_slot(key) else {
             return;
         };
-        let Some((_, _, slot, _, _)) = proto.ks_own_data_slot(key) else {
+        let method = value
+            .as_object()
+            .is_some_and(|f| f.is_callable() && !f.is_constructor());
+        if !method {
+            continue;
+        }
+        let Some(key_id) = resolve_boa_key_id(key_str) else {
             return;
         };
         out[count] = ProtoMethodKey { key_id, slot };
@@ -10324,7 +10377,7 @@ fn prepare_proto_method_entries(
     }
     let max = PREHYDRATE_MAX_PROPS - start;
     let mut count = 0usize;
-    let mut seen: [Option<JsString>; PREHYDRATE_MAX_PROPS] = std::array::from_fn(|_| None);
+    let mut seen: [Option<JsString>; PREHYDRATE_MAX_PROPS] = [const { None }; PREHYDRATE_MAX_PROPS];
     let mut seen_len = 0usize;
     let obj_proto = ctx.intrinsics().constructors().object().prototype();
     let arr_proto = ctx.intrinsics().constructors().array().prototype();
@@ -10453,6 +10506,9 @@ fn ensure_js_proxy_factory() -> bool {
     if !weak_available() || !JS_FACTORY_READY.with(Cell::get) {
         return false;
     }
+    if SHARED_HANDLER.with(|c| c.borrow().is_some()) {
+        return true;
+    }
     shared_handler();
     true
 }
@@ -10463,7 +10519,6 @@ fn finish_new_boa_object(o: &JsObject, ctx: &mut Context) -> f64 {
     let slot = boa_v8_push(JsValue::UNDEFINED);
     boa_v8_stamp(o, slot);
     BOA_V8_PIN.with(|m| m.borrow_mut().insert(slot, handle));
-    invalidate_boa_v8_slot_cache();
     PIN_WRAPPER.with(|m| m.borrow_mut().insert(handle, PinWrapper::Slot(slot)));
     CC.with(|s| s.borrow_mut().wrapper_gen += 1);
     let method_count = prepare_proto_method_entries(o, handle, own_count, ctx);
@@ -11101,7 +11156,12 @@ pub(crate) fn bridge_call_s3(
     .unwrap_or_else(finish_tramp_undefined)
 }
 
-fn bridge_call_many_scalar(handle: f64, tags: u32, this_num: f64, nums: &[f64]) -> f64 {
+fn bridge_call_many_scalar<const N: usize>(
+    handle: f64,
+    tags: u32,
+    this_num: f64,
+    nums: [f64; N],
+) -> f64 {
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
         let Some(jsfn) = get_boa(handle as u64).filter(|o| o.is_callable()) else {
@@ -11111,14 +11171,15 @@ fn bridge_call_many_scalar(handle: f64, tags: u32, this_num: f64, nums: &[f64]) 
         let Some(this) = v8_to_boa_scalar_arg(tags & 15, this_num, ctx) else {
             return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
         };
-        let mut args: [BoaValue; 5] = std::array::from_fn(|_| BoaValue::undefined());
-        for (i, &num) in nums.iter().enumerate() {
-            let Some(value) = v8_to_boa_scalar_arg((tags >> (4 * (i + 1))) & 15, num, ctx) else {
+        let mut args = [const { BoaValue::undefined() }; N];
+        for i in 0..N {
+            let Some(value) = v8_to_boa_scalar_arg((tags >> (4 * (i + 1))) & 15, nums[i], ctx)
+            else {
                 return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
             };
             args[i] = value;
         }
-        finish_scalar_boa_call(&jsfn, &this, &args[..nums.len()], ctx)
+        finish_scalar_boa_call(&jsfn, &this, &args, ctx)
     })
     .unwrap_or_else(finish_tramp_undefined)
 }
@@ -11126,13 +11187,13 @@ fn bridge_call_many_scalar(handle: f64, tags: u32, this_num: f64, nums: &[f64]) 
 pub(crate) fn bridge_call_s4(
     handle: f64, tags: u32, this_num: f64, a0: f64, a1: f64, a2: f64, a3: f64,
 ) -> f64 {
-    bridge_call_many_scalar(handle, tags, this_num, &[a0, a1, a2, a3])
+    bridge_call_many_scalar::<4>(handle, tags, this_num, [a0, a1, a2, a3])
 }
 
 pub(crate) fn bridge_call_s5(
     handle: f64, tags: u32, this_num: f64, a0: f64, a1: f64, a2: f64, a3: f64, a4: f64,
 ) -> f64 {
-    bridge_call_many_scalar(handle, tags, this_num, &[a0, a1, a2, a3, a4])
+    bridge_call_many_scalar::<5>(handle, tags, this_num, [a0, a1, a2, a3, a4])
 }
 
 #[inline(never)]
@@ -11180,23 +11241,36 @@ fn tramp_construct_failure(e: JsError, ctx: &mut Context) -> Result<JsValue, JsV
     Ok(JsValue::UNDEFINED)
 }
 
-fn bridge_construct_scalar(handle: f64, tags: u32, nums: &[f64]) -> f64 {
+fn bridge_construct_scalar<const N: usize>(handle: f64, tags: u32, nums: [f64; N]) -> f64 {
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
         let Some(target) = get_boa(handle as u64) else {
             return finish_tramp_undefined();
         };
         maybe_drain_v8_releases();
-        let mut args: [BoaValue; 3] = std::array::from_fn(|_| BoaValue::undefined());
-        for (i, &num) in nums.iter().enumerate() {
-            let Some(value) = v8_to_boa_scalar_arg((tags >> (4 * i)) & 15, num, ctx) else {
+        let mut args = [const { BoaValue::undefined() }; N];
+        for i in 0..N {
+            let Some(value) = v8_to_boa_scalar_arg((tags >> (4 * i)) & 15, nums[i], ctx) else {
                 return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
             };
             args[i] = value;
         }
         flush_pending_and_bump_epoch_chaperoned(ctx);
-        match tramp_construct_raw(&target, &args[..nums.len()], ctx) {
-            Ok(instance) => finish_scalar_call(Ok(instance.into()), ctx),
+        match tramp_construct_raw(&target, &args, ctx) {
+            Ok(instance) => {
+                maybe_drain_v8_releases();
+                if instance.is_ordinary()
+                    && !instance.is_array()
+                    && !instance.is_callable()
+                    && boa_v8_slot_only(&instance, ctx).is_none()
+                    && ensure_js_proxy_factory()
+                {
+                    flush_boa_to_v8_leases();
+                    finish_new_boa_object(&instance, ctx)
+                } else {
+                    finish_scalar_call(Ok(instance.into()), ctx)
+                }
+            }
             Err(error) => match tramp_construct_failure(error, ctx) {
                 Ok(_) => finish_tramp_undefined(),
                 Err(error) => finish_v8_ret_throw(error),
@@ -11207,19 +11281,19 @@ fn bridge_construct_scalar(handle: f64, tags: u32, nums: &[f64]) -> f64 {
 }
 
 pub(crate) fn bridge_construct_s0(handle: f64) -> f64 {
-    bridge_construct_scalar(handle, 0, &[])
+    bridge_construct_scalar::<0>(handle, 0, [])
 }
 
 pub(crate) fn bridge_construct_s1(handle: f64, tags: u32, a0: f64) -> f64 {
-    bridge_construct_scalar(handle, tags, &[a0])
+    bridge_construct_scalar::<1>(handle, tags, [a0])
 }
 
 pub(crate) fn bridge_construct_s2(handle: f64, tags: u32, a0: f64, a1: f64) -> f64 {
-    bridge_construct_scalar(handle, tags, &[a0, a1])
+    bridge_construct_scalar::<2>(handle, tags, [a0, a1])
 }
 
 pub(crate) fn bridge_construct_s3(handle: f64, tags: u32, a0: f64, a1: f64, a2: f64) -> f64 {
-    bridge_construct_scalar(handle, tags, &[a0, a1, a2])
+    bridge_construct_scalar::<3>(handle, tags, [a0, a1, a2])
 }
 
 #[inline(never)]
