@@ -974,8 +974,7 @@ function __ksDecodeAscii(offset, len) {
         u8[offset + 7],
       );
   }
-  // Short lengths stay byte-preserving fromCharCode; longer ASCII decodes in one native call.
-  if (len <= 32) {
+  if (len <= 256) {
     const codes = __ksStrCodes;
     for (let i = 0; i < len; i++) codes[i] = u8[offset + i];
     codes.length = len;

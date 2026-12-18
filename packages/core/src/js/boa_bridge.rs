@@ -226,15 +226,15 @@ fn ascii_cache_slot(bytes: &[u8]) -> usize {
     let len = bytes.len();
     let mut hash = len.wrapping_mul(31);
     if let Some(&b) = bytes.first() {
-        hash = hash.wrapping_add(usize::from(b));
+        hash = hash.wrapping_mul(131).wrapping_add(usize::from(b));
     }
     if let Some(&b) = bytes.get(len >> 1) {
-        hash ^= usize::from(b) << 8;
+        hash = hash.wrapping_mul(131).wrapping_add(usize::from(b));
     }
     if let Some(&b) = bytes.last() {
-        hash ^= usize::from(b) << 16;
+        hash = hash.wrapping_mul(131).wrapping_add(usize::from(b));
     }
-    hash & (BOA_ASCII_CACHE_SLOTS - 1)
+    (hash ^ (hash >> 8)) & (BOA_ASCII_CACHE_SLOTS - 1)
 }
 
 fn js_str_eq_ascii(s: &JsString, bytes: &[u8]) -> bool {
@@ -291,15 +291,15 @@ fn utf16_cache_slot(units: &[u16]) -> usize {
     let len = units.len();
     let mut hash = len.wrapping_mul(31);
     if let Some(&u) = units.first() {
-        hash = hash.wrapping_add(usize::from(u));
+        hash = hash.wrapping_mul(131).wrapping_add(usize::from(u));
     }
     if let Some(&u) = units.get(len >> 1) {
-        hash ^= usize::from(u) << 8;
+        hash = hash.wrapping_mul(131).wrapping_add(usize::from(u));
     }
     if let Some(&u) = units.last() {
-        hash ^= usize::from(u) << 16;
+        hash = hash.wrapping_mul(131).wrapping_add(usize::from(u));
     }
-    hash & (BOA_UTF16_CACHE_SLOTS - 1)
+    (hash ^ (hash >> 8)) & (BOA_UTF16_CACHE_SLOTS - 1)
 }
 
 fn js_str_eq_units(s: &JsString, units: &[u16]) -> bool {

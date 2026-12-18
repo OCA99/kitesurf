@@ -552,8 +552,9 @@ impl PropLeaseTable {
     #[inline]
     fn mark_hit(e: &PropLeaseEntry) -> u64 {
         let attrs = e.aux_attrs.get();
-        if attrs_tag(attrs) & TAG_HIT == 0 {
-            let marked = attrs | (u64::from(TAG_HIT) << ATTRS_TAG_SHIFT);
+        let hit_bit = u64::from(TAG_HIT) << ATTRS_TAG_SHIFT;
+        if attrs & hit_bit == 0 {
+            let marked = attrs | hit_bit;
             e.aux_attrs.set(marked);
             marked
         } else {
@@ -572,23 +573,26 @@ impl PropLeaseTable {
     ) -> Option<R> {
         let base = Self::base(slot, key_id);
         let id = PropLeaseEntry::pack_id(slot, key_id);
-        let e = &self.entries[base];
-        if e.id.get() == id {
-            let ep = e.epoch_proto.get();
+        let e0 = &self.entries[base];
+        let mut hit = None;
+        if e0.id.get() == id {
+            let ep = e0.epoch_proto.get();
             if ep as u32 == epoch {
-                let attrs = Self::mark_hit(e);
-                return Some(f(e, attrs, (ep >> 32) as u32));
+                hit = Some((e0, ep));
             }
         }
-        let e = &self.entries[base + 1];
-        if e.id.get() == id {
-            let ep = e.epoch_proto.get();
-            if ep as u32 == epoch {
-                let attrs = Self::mark_hit(e);
-                return Some(f(e, attrs, (ep >> 32) as u32));
+        if hit.is_none() {
+            let e1 = &self.entries[base + 1];
+            if e1.id.get() == id {
+                let ep = e1.epoch_proto.get();
+                if ep as u32 == epoch {
+                    hit = Some((e1, ep));
+                }
             }
         }
-        None
+        let (e, ep) = hit?;
+        let attrs = Self::mark_hit(e);
+        Some(f(e, attrs, (ep >> 32) as u32))
     }
 
     #[inline]
