@@ -6402,7 +6402,14 @@ fn classify_boa_object(o: &JsObject, ctx: &mut Context) -> (u32, f64, JsValue, u
         return (ARG_TAG_JSVAL, 0.0, get_v8(n), 0);
     }
     if weak_available() {
-        if let Some((slot, pin)) = boa_v8_slot_pin(o, ctx) {
+        // A BoaProxy is not ordinary, so prehydrate never reads its pin; skip the pin map.
+        if o.is::<BoaProxy>() {
+            if let Some(slot) = boa_v8_slot_only(o, ctx) {
+                if slot <= u64::from(u32::MAX) {
+                    return (ARG_TAG_BOA_PROXY_SLOT, slot as f64, JsValue::UNDEFINED, 0);
+                }
+            }
+        } else if let Some((slot, pin)) = boa_v8_slot_pin(o, ctx) {
             if slot <= u64::from(u32::MAX) {
                 return (ARG_TAG_BOA_PROXY_SLOT, slot as f64, JsValue::UNDEFINED, pin);
             }
@@ -6410,12 +6417,7 @@ fn classify_boa_object(o: &JsObject, ctx: &mut Context) -> (u32, f64, JsValue, u
     }
     if let Some((slot, live)) = boa_v8_lookup_slot(o, ctx) {
         let (tag, num, v8) = boa_proxy_slot_tagged(slot, live);
-        let pin = if tag == ARG_TAG_BOA_PROXY_SLOT {
-            boa_pin_for_v8_slot(slot).unwrap_or(0)
-        } else {
-            0
-        };
-        return (tag, num, v8, pin);
+        return (tag, num, v8, 0);
     }
     let v8 = if o.is_callable() {
         boa_to_v8_callable(o, ctx)
@@ -13166,6 +13168,84 @@ pub(crate) fn bridge_shim_get(
     .unwrap_or_else(finish_tramp_undefined)
 }
 
+// Weak-only accessor IC for non-configurable own accessors: shape, version and sweep epoch
+// guard the slot, and the getter/setter are held only as WeakJsObject handles.
+const ACCESSOR_IC_LEN: usize = 64;
+
+struct AccessorIcEntry {
+    shape_addr: usize,
+    shape_ver: u32,
+    epoch: u32,
+    key_id: u32,
+    getter: Option<boa_engine::object::WeakJsObject>,
+    setter: Option<boa_engine::object::WeakJsObject>,
+}
+
+thread_local! {
+    static ACCESSOR_IC: RefCell<Vec<Option<AccessorIcEntry>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn accessor_ic_store(o: &JsObject, key_id: u32, desc: &PropertyDescriptor) {
+    if key_id == 0 || !o.is_ordinary() || desc.configurable() != Some(false) {
+        return;
+    }
+    let Some((shape_addr, shape_ver)) = o.ks_shape_id() else {
+        return;
+    };
+    let (getter, setter) = accessor_parts(desc);
+    let epoch = boa_engine::gc::sweep_epoch();
+    let idx = prop_ic_index(shape_addr, key_id);
+    ACCESSOR_IC.with(|ic| {
+        let mut ic = ic.borrow_mut();
+        if ic.is_empty() {
+            ic.resize_with(ACCESSOR_IC_LEN, || None);
+        }
+        ic[idx] = Some(AccessorIcEntry {
+            shape_addr,
+            shape_ver,
+            epoch,
+            key_id,
+            getter: getter.map(|g| g.downgrade()),
+            setter: setter.map(|s| s.downgrade()),
+        });
+    });
+}
+
+#[inline]
+fn accessor_ic_lookup(
+    o: &JsObject,
+    key_id: u32,
+) -> Option<(Option<JsFunction>, Option<JsFunction>)> {
+    if key_id == 0 || !o.is_ordinary() {
+        return None;
+    }
+    let (shape_addr, shape_ver) = o.ks_shape_id()?;
+    let epoch = boa_engine::gc::sweep_epoch();
+    let idx = prop_ic_index(shape_addr, key_id);
+    ACCESSOR_IC.with(|ic| {
+        let ic = ic.borrow();
+        let entry = ic.get(idx)?.as_ref()?;
+        if entry.epoch != epoch
+            || entry.key_id != key_id
+            || entry.shape_addr != shape_addr
+            || entry.shape_ver != shape_ver
+        {
+            return None;
+        }
+        let getter = match &entry.getter {
+            Some(w) => Some(JsFunction::from_object(w.upgrade()?)?),
+            None => None,
+        };
+        let setter = match &entry.setter {
+            Some(w) => Some(JsFunction::from_object(w.upgrade()?)?),
+            None => None,
+        };
+        Some((getter, setter))
+    })
+}
+
 // Scalar proxy-get fast path: cached key id on a non-function, non-inherited target, with
 // the receiver reconstructed from the V8 identity cache only if the chain hits a V8 super.
 #[inline(never)]
@@ -13188,8 +13268,12 @@ fn shim_get_id_ctx(handle: u64, key_id: u32, ctx: &mut Context) -> f64 {
         }
     }
     if accessor_hit {
+        if let Some((getter, _setter)) = accessor_ic_lookup(&o, key_id) {
+            return finish_accessor_get(&o, getter, handle, ctx);
+        }
         if let Some(desc) = own_desc_by_key_id(&o, key_id, &JsValue::UNDEFINED, ctx) {
             if desc.is_accessor_descriptor() {
+                accessor_ic_store(&o, key_id, &desc);
                 let (getter, _setter) = accessor_parts(&desc);
                 return finish_accessor_get(&o, getter, handle, ctx);
             }
@@ -13219,6 +13303,7 @@ fn shim_get_id_ctx(handle: u64, key_id: u32, ctx: &mut Context) -> f64 {
         if let Some(desc) = own_desc_by_key_id(&o, key_id, &JsValue::UNDEFINED, ctx) {
             if desc.is_accessor_descriptor() {
                 prop_ic_record_accessor(&o, key_id);
+                accessor_ic_store(&o, key_id, &desc);
                 let (getter, _setter) = accessor_parts(&desc);
                 return finish_accessor_get(&o, getter, handle, ctx);
             }
@@ -13800,8 +13885,13 @@ fn shim_set_id_value_ctx(
     if key_id > 0 {
         if let Some(entry) = prop_ic_lookup(o, key_id) {
             if entry.slot == PROP_IC_ACCESSOR_SLOT {
+                if let Some((_getter, setter)) = accessor_ic_lookup(o, key_id) {
+                    return finish_accessor_set(o, setter, bv, ctx)
+                        .map(|ok| (ok, V8_LEASE_ACCESSOR));
+                }
                 if let Some(desc) = own_desc_by_key_id(o, key_id, &JsValue::UNDEFINED, ctx) {
                     if desc.is_accessor_descriptor() {
+                        accessor_ic_store(o, key_id, &desc);
                         let (_getter, setter) = accessor_parts(&desc);
                         return finish_accessor_set(o, setter, bv, ctx)
                             .map(|ok| (ok, V8_LEASE_ACCESSOR));
@@ -13832,6 +13922,7 @@ fn shim_set_id_value_ctx(
         if let Some(desc) = own_desc_by_key_id(o, key_id, &JsValue::UNDEFINED, ctx) {
             if desc.is_accessor_descriptor() {
                 prop_ic_record_accessor(o, key_id);
+                accessor_ic_store(o, key_id, &desc);
                 let (_getter, setter) = accessor_parts(&desc);
                 return finish_accessor_set(o, setter, bv, ctx)
                     .map(|ok| (ok, V8_LEASE_ACCESSOR));
@@ -15056,10 +15147,9 @@ fn shared_fn_handler() -> Object {
     type J = JsValue;
     let handler: Object = Object::assign(&Object::new(), &shared_handler());
     let reflect = Reflect::get(&js_sys::global(), &J::from_str("Reflect")).unwrap_or(J::UNDEFINED);
-    for name in ["apply", "construct"] {
-        if let Ok(f) = Reflect::get(&reflect, &J::from_str(name)) {
-            let _ = Reflect::set(&handler, &J::from_str(name), &f);
-        }
+    // No apply trap: the default Proxy [[Call]] invokes the trampoline target directly.
+    if let Ok(f) = Reflect::get(&reflect, &J::from_str("construct")) {
+        let _ = Reflect::set(&handler, &J::from_str("construct"), &f);
     }
     SHARED_FN_HANDLER.with(|c| *c.borrow_mut() = Some(handler.clone()));
     handler

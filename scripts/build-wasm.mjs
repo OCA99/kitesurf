@@ -745,6 +745,9 @@ const __ksV8BoaCache = new WeakMap();
 const __ksV8FnHandles = new WeakMap();
 let __ksIntrinsicProtos = null;
 const __ksPromiseCtor = typeof Promise === "function" ? Promise : null;
+const __ksPromiseProto = __ksPromiseCtor !== null ? __ksPromiseCtor.prototype : null;
+const __ksSymbolHasInstance = Symbol.hasInstance;
+const __ksFnHasInstance = Function.prototype[__ksSymbolHasInstance];
 function __ks_bridge_set_intrinsic_protos(protos) {
   __ksIntrinsicProtos = protos;
 }
@@ -1033,6 +1036,8 @@ function __ksDecodeUtf16(offset, len, allowDecoder) {
 function __ksEncodeAscii(s, offset) {
   const len = s.length;
   if (!__ksEncodeInto || len === 0 || len > 2048) return 0;
+  // Wide strings make encodeInto fail; check the ends before paying for a view scan.
+  if (__ksStrCharCodeAt(s, 0) > 127 || __ksStrCharCodeAt(s, len - 1) > 127) return 0;
   if (!__ksRefreshStrBuf()) return 0;
   if (len <= 16) {
     for (let i = 0; i < len; i++) {
@@ -1825,11 +1830,11 @@ function __ksProtoMethodWrapper(fnHandle, recvHandle, name) {
     entry = slot;
     __ksMapSetFn(__ksProtoMethodWrappers, fnHandle, entry);
     fn = f;
+    if (__ksFinalReg !== undefined && __ksFinalReg !== null) {
+      __ksDirectCall(__ksFrRegister, __ksFinalReg, fn, 4503599627370496 + fnHandle);
+    }
   } else {
     entry.recv = recvHandle;
-  }
-  if (__ksFinalReg !== undefined && __ksFinalReg !== null) {
-    __ksDirectCall(__ksFrRegister, __ksFinalReg, fn, 4503599627370496 + fnHandle);
   }
   return fn;
 }
@@ -1985,7 +1990,16 @@ function __ksConstructHotResult(v, preSlot, preWeak) {
     let isPromise = false;
     if (__ksPromiseCtor !== null) {
       try {
-        isPromise = v instanceof __ksPromiseCtor;
+        const hasInstance = __ksPromiseCtor[__ksSymbolHasInstance];
+        if (hasInstance === __ksFnHasInstance) {
+          let proto = __ksReflectGetProto(v);
+          while (proto !== null && proto !== __ksPromiseProto) {
+            proto = __ksReflectGetProto(proto);
+          }
+          isPromise = proto === __ksPromiseProto;
+        } else if (typeof hasInstance === "function") {
+          isPromise = !!__ksDirectCall(hasInstance, __ksPromiseCtor, v);
+        }
       } catch (_) {
         isPromise = false;
       }
