@@ -394,6 +394,7 @@ thread_local! {
     static BOA_TO_V8_FOR_IN_EPOCH: Cell<u32> = const { Cell::new(1) };
     static BOA_TO_V8_HAS_EPOCH: Cell<u32> = const { Cell::new(1) };
     static BOA_TO_V8_NEG_EPOCH: Cell<u32> = const { Cell::new(1) };
+    static NEG_LEASES_LIVE: Cell<bool> = const { Cell::new(false) };
     static BOA_TO_V8_PROTO_EPOCH: Cell<u32> = const { Cell::new(1) };
     static PROTO_KEY_GEN: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     static HAS_KEY_GEN: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
@@ -431,7 +432,7 @@ fn proto_leases_live() -> bool {
 
 #[inline]
 fn neg_leases_live() -> bool {
-    boa_state() & BOA_STATE_NEG != 0
+    NEG_LEASES_LIVE.with(Cell::get)
 }
 
 #[inline]
@@ -469,11 +470,6 @@ fn mark_has_lease_live() {
 #[inline]
 fn mark_proto_cache_live() {
     BOA_TO_V8_STATE.with(|c| c.set(c.get() | BOA_STATE_LIVE | BOA_STATE_PROTO));
-}
-
-#[inline]
-fn mark_negative_lease_live() {
-    BOA_TO_V8_STATE.with(|c| c.set(c.get() | BOA_STATE_LIVE | BOA_STATE_NEG));
 }
 
 #[inline]
@@ -680,7 +676,6 @@ fn boa_lease_string_replace(aux: u32, s: JsString) -> bool {
 }
 
 fn reset_lease_epochs(state: u16) {
-    __ks_v8_hint_reset();
     if state & (BOA_STATE_VALUE | BOA_STATE_IDX | BOA_STATE_STRINGS) != 0 {
         BOA_TO_V8_EPOCH.with(bump_epoch);
         if state & BOA_STATE_STRINGS != 0 {
@@ -692,9 +687,6 @@ fn reset_lease_epochs(state: u16) {
     }
     if state & BOA_STATE_PROTO != 0 {
         BOA_TO_V8_PROTO_EPOCH.with(bump_epoch);
-    }
-    if state & BOA_STATE_NEG != 0 {
-        BOA_TO_V8_NEG_EPOCH.with(bump_epoch);
     }
     if state & BOA_STATE_ENUM != 0 {
         BOA_TO_V8_ENUM_EPOCH.with(bump_epoch);
@@ -766,8 +758,9 @@ fn invalidate_has_leases() {
 pub(crate) fn invalidate_proto_cache() {
     if proto_leases_live() {
         BOA_TO_V8_PROTO_EPOCH.with(bump_epoch);
+        BOA_TO_V8_NEG_EPOCH.with(bump_epoch);
+        NEG_LEASES_LIVE.with(|c| c.set(false));
         BOA_TO_V8_STATE.with(|c| c.set(c.get() & !BOA_STATE_PROTO));
-        __ks_v8_hint_reset();
     }
     invalidate_has_leases();
 }
@@ -869,7 +862,21 @@ fn prop_lease_record_negative(slot: u32, key_id: u32, obj_ineligible: bool) {
         return;
     }
     NEG_LEASES.with(|cell| cell.borrow_mut().record(slot, key_id, epoch, obj_ineligible));
-    mark_negative_lease_live();
+    NEG_LEASES_LIVE.with(|c| c.set(true));
+}
+
+fn prop_lease_clear_negative(slot: u32, key_id: u32) {
+    if !neg_leases_live() {
+        return;
+    }
+    NEG_LEASES.with(|cell| cell.borrow_mut().clear_key(slot, key_id));
+}
+
+fn prop_lease_clear_negative_slot(slot: u32) {
+    if !neg_leases_live() {
+        return;
+    }
+    NEG_LEASES.with(|cell| cell.borrow_mut().clear_slot(slot));
 }
 
 fn has_lease_lookup(slot: u32, key_id: u32) -> Option<(bool, bool)> {
@@ -3116,6 +3123,7 @@ fn drain_release_pins(pending: &[u64]) {
             crate::js::dom_fastpath::evict_handle(h);
             if t.release(h).is_some() {
                 __ks_v8_mirror_del(h as u32);
+                prop_lease_clear_negative_slot(h as u32);
             }
         }
     });
@@ -3319,7 +3327,7 @@ pub(crate) fn get_v8(handle: u64) -> JsValue {
 
 pub(crate) fn replace_v8_value(handle: u64, value: JsValue) -> bool {
     flush_boa_to_v8_leases();
-    V8.with(|t| {
+    let updated = V8.with(|t| {
         let mut t = t.borrow_mut();
         let updated = t.replace(handle, value).is_some();
         if updated {
@@ -3328,7 +3336,11 @@ pub(crate) fn replace_v8_value(handle: u64, value: JsValue) -> bool {
             }
         }
         updated
-    })
+    });
+    if updated {
+        prop_lease_clear_negative_slot(handle as u32);
+    }
+    updated
 }
 
 pub(crate) fn release_v8_value(handle: u64) {
@@ -3336,6 +3348,7 @@ pub(crate) fn release_v8_value(handle: u64) {
     let released = V8.with(|t| t.borrow_mut().release(handle)).is_some();
     if released {
         __ks_v8_mirror_del(handle as u32);
+        prop_lease_clear_negative_slot(handle as u32);
     }
 }
 
@@ -6696,6 +6709,9 @@ fn host_trap_get_named_direct(
     if key_id != 0 && !is_length {
         if let Some(slot) = lease_slot(handle) {
             checked_lease = true;
+            if let Some(v) = prop_lease_try_negative(slot, key_id, key_js, handle, target, ctx)? {
+                return Ok(v);
+            }
             if let Some(v) = prop_lease_read_hit(slot, key_id, handle, target, ctx) {
                 return Ok(v);
             }
@@ -6712,9 +6728,11 @@ fn host_trap_get_named_direct(
                 if let Some(v) = prop_lease_read_hit(slot, key_id, handle, target, ctx) {
                     return Ok(v);
                 }
-            }
-            if let Some(v) = prop_lease_try_negative(slot, key_id, key_js, handle, target, ctx)? {
-                return Ok(v);
+                if let Some(v) =
+                    prop_lease_try_negative(slot, key_id, key_js, handle, target, ctx)?
+                {
+                    return Ok(v);
+                }
             }
             if let Some(v) = prop_lease_fill(slot, key_id, Some(key_js), handle, target, true, ctx)?
             {
@@ -8198,16 +8216,108 @@ fn host_trap_set_named_direct(
         }
     }
     let mut checked_lease = false;
+    let mut negative_lease = false;
     if key_id != 0 {
         if let Some(slot) = lease_slot(handle) {
             checked_lease = true;
-            if let Some(res) = try_prop_lease_set(slot, key_id, value, ctx) {
-                return res;
+            negative_lease = prop_lease_lookup_negative(slot, key_id);
+            if !negative_lease {
+                if let Some(res) = try_prop_lease_set(slot, key_id, value, ctx) {
+                    return res;
+                }
             }
         }
     }
     if let Some(slot) = fast_v8_slot(handle) {
         if key_id != 0 {
+            if negative_lease {
+                if let Some(s) = value.as_string() {
+                    if let Some(id) = boa_string_intern_id(&s) {
+                        let (res, ran) = with_v8_flag(ctx, || {
+                            __ks_v8_set_id_direct(
+                                slot,
+                                key_id,
+                                ARG_TAG_CACHED_STR,
+                                f64::from(id),
+                            )
+                        });
+                        let extra = BRIDGE_RET_META[V8_LEASE_EXTRA_WORD].load(Ordering::Relaxed);
+                        return finish_host_set_id(slot, key_id, res, ran, extra, ctx);
+                    }
+                    let repr = s.as_str();
+                    let flag = match repr.variant() {
+                        JsStrVariant::Latin1(bytes)
+                            if !bytes.is_empty() && bytes.len() <= 2048 && bytes.is_ascii() =>
+                        {
+                            bytes.len() as u32
+                        }
+                        JsStrVariant::Latin1(bytes)
+                            if !bytes.is_empty() && bytes.len() <= 1024 =>
+                        {
+                            0x8000 | bytes.len() as u32
+                        }
+                        JsStrVariant::Utf16(units)
+                            if !units.is_empty() && units.len() <= 1024 =>
+                        {
+                            0x8000 | units.len() as u32
+                        }
+                        _ => return host_trap_set_id_miss(slot, key_id, value, ctx),
+                    };
+                    let (res, ran) = with_v8_flag(ctx, || {
+                        match repr.variant() {
+                            JsStrVariant::Latin1(bytes) if flag & 0x8000 == 0 => {
+                                for (i, chunk) in bytes.chunks(4).enumerate() {
+                                    let mut word = [0u8; 4];
+                                    word[..chunk.len()].copy_from_slice(chunk);
+                                    BRIDGE_STR_BUF[512 + i]
+                                        .store(u32::from_le_bytes(word), Ordering::Relaxed);
+                                }
+                            }
+                            JsStrVariant::Latin1(bytes) => {
+                                for (i, chunk) in bytes.chunks(2).enumerate() {
+                                    let word = u32::from(chunk[0])
+                                        | (chunk.get(1).copied().map_or(0, u32::from) << 16);
+                                    BRIDGE_STR_BUF[512 + i].store(word, Ordering::Relaxed);
+                                }
+                            }
+                            JsStrVariant::Utf16(units) => {
+                                for (i, chunk) in units.chunks(2).enumerate() {
+                                    let word = u32::from(chunk[0])
+                                        | (chunk.get(1).copied().map_or(0, u32::from) << 16);
+                                    BRIDGE_STR_BUF[512 + i].store(word, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        let mut send_flag = flag;
+                        if s.len() <= STR_INTERN_AUTO_MAX_LEN
+                            && str_intern_has_room()
+                            && str_seen_twice_rust(&s)
+                        {
+                            let new_id = alloc_rust_str_id(&s).unwrap_or(0);
+                            send_flag |= new_id << 17;
+                        }
+                        __ks_v8_set_id_str_buf_direct(slot, key_id, send_flag)
+                    });
+                    let extra = BRIDGE_RET_META[V8_LEASE_EXTRA_WORD].load(Ordering::Relaxed);
+                    return finish_host_set_id(slot, key_id, res, ran, extra, ctx);
+                }
+                let scalar = match value.variant() {
+                    JsVariant::Undefined => Some((HOST_TAG_UNDEFINED, 0.0)),
+                    JsVariant::Null => Some((HOST_TAG_NULL, 0.0)),
+                    JsVariant::Boolean(false) => Some((HOST_TAG_FALSE, 0.0)),
+                    JsVariant::Boolean(true) => Some((HOST_TAG_TRUE, 0.0)),
+                    JsVariant::Integer32(i) => Some((ARG_TAG_NUMBER, f64::from(i))),
+                    JsVariant::Float64(r) => Some((ARG_TAG_NUMBER, r)),
+                    _ => None,
+                };
+                if let Some((tag, num)) = scalar {
+                    let (res, ran) = with_v8_flag(ctx, || {
+                        __ks_v8_set_id_direct(slot, key_id, tag, num)
+                    });
+                    let extra = BRIDGE_RET_META[V8_LEASE_EXTRA_WORD].load(Ordering::Relaxed);
+                    return finish_host_set_id(slot, key_id, res, ran, extra, ctx);
+                }
+            }
             return if checked_lease {
                 host_trap_set_id_miss(slot, key_id, value, ctx)
             } else {
@@ -8657,11 +8767,22 @@ fn trap_define_apply(
         return Ok(BoaValue::from(false));
     };
     let desc = trap_define_desc(desc_val, ctx)?;
+    let data_desc = !desc.is_accessor_descriptor();
     if !trap_define_v8(handle, args.get(1), &desc, ctx) {
         return Ok(BoaValue::from(false));
     }
+    if data_desc {
+        if let Some(slot) = fast_v8_slot(handle) {
+            if let Some(key_id) = args
+                .get(1)
+                .and_then(|k| k.as_string())
+                .and_then(|s| resolve_boa_key_id(&s))
+            {
+                prop_lease_clear_negative(slot, key_id);
+            }
+        }
+    }
     trap_define_boa(target, args.get(1), desc, ctx)?;
-    __ks_v8_hint_reset();
     Ok(BoaValue::from(true))
 }
 
@@ -8706,6 +8827,7 @@ fn trap_delete_property(
         if let Some(key_id) = property_key_v8_id(&key) {
             if let Some(creatable) = prop_lease_take_new(slot, key_id) {
                 bump_for_in_epoch();
+                prop_lease_clear_negative(slot, key_id);
                 bump_proto_key_gen(key_id);
                 bump_has_key_gen(key_id);
                 has_lease_record(slot, key_id, false, creatable);
@@ -8731,6 +8853,9 @@ fn trap_delete_property(
             let is_proto = extra & V8_EXTRA_IS_PROTO != 0 || slot_is_proto(slot);
             if deleted {
                 prop_lease_remove(slot, key_id);
+                if !ran {
+                    prop_lease_clear_negative(slot, key_id);
+                }
                 invalidate_enum_leases();
                 bump_proto_key_gen(key_id);
                 bump_has_key_gen(key_id);
@@ -8753,9 +8878,6 @@ fn trap_delete_property(
     let v8key = trap_key_to_v8(args.get(1), ctx);
     let v8obj: Object = v8.clone().unchecked_into();
     let deleted = with_v8(ctx, || Reflect::delete_property(&v8obj, &v8key)).unwrap_or(false);
-    if deleted {
-        __ks_v8_hint_reset();
-    }
     Ok(BoaValue::from(deleted))
 }
 
@@ -10774,8 +10896,10 @@ extern "C" {
     fn __ks_v8_set_idx(slot: u32, idx: u32, tag: u32, num: f64) -> u32;
 
     fn __ks_v8_set_id(slot: u32, key_id: u32, tag: u32, num: f64) -> u32;
+    fn __ks_v8_set_id_direct(slot: u32, key_id: u32, tag: u32, num: f64) -> u32;
     fn __ks_v8_set_id_str_id(slot: u32, key_id: u32, str_id: u32) -> f64;
     fn __ks_v8_set_id_str_buf(slot: u32, key_id: u32, len_flag: u32) -> f64;
+    fn __ks_v8_set_id_str_buf_direct(slot: u32, key_id: u32, len_flag: u32) -> u32;
 
     fn __ks_v8_set_idx_val(slot: u32, idx: u32, val: &JsValue) -> u32;
 

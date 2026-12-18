@@ -2203,6 +2203,58 @@ function __ks_v8_set_id(slot, keyId, tag, num) {
     return __ksThrowSet(e);
   }
 }
+function __ks_v8_set_id_direct(slot, keyId, tag, num) {
+  slot = slot >>> 0;
+  keyId = keyId >>> 0;
+  tag = tag >>> 0;
+  __ksHostVal = undefined;
+  try {
+    const ok = __ksReflectSet(
+      __ksV8Mirror[slot],
+      __ksBoaKeys[keyId],
+      __ksSetVal(tag, num),
+    ) ? 1 : 0;
+    const meta = __ksMetaIdx();
+    const mem = getUint32ArrayMemory0();
+    mem[meta + 4] = 1;
+    mem[meta + 8] = 0;
+    return ok;
+  } catch (e) {
+    return __ksThrowSet(e);
+  }
+}
+function __ksSetStringDirect(slot, keyId, value) {
+  __ksHostVal = undefined;
+  try {
+    const ok = __ksReflectSet(
+      __ksV8Mirror[slot >>> 0],
+      __ksBoaKeys[keyId >>> 0],
+      value,
+    ) ? 1 : 0;
+    const meta = __ksMetaIdx();
+    const mem = getUint32ArrayMemory0();
+    mem[meta + 4] = 1;
+    mem[meta + 8] = 0;
+    return ok;
+  } catch (e) {
+    return __ksThrowSet(e);
+  }
+}
+function __ks_v8_set_id_str_buf_direct(slot, keyId, lenFlag) {
+  if (!__ksRefreshStrBuf()) {
+    return __ksThrowSet(new TypeError("missing bridge string buffer"));
+  }
+  const internId = lenFlag >>> 17;
+  const len = lenFlag & 0x7fff;
+  const utf16Valid = (lenFlag & 0x10000) !== 0;
+  const utf16Raw = (lenFlag & 0x8000) !== 0;
+  const value =
+    utf16Valid || utf16Raw
+      ? __ksDecodeUtf16(2048, len, utf16Valid)
+      : __ksDecodeAscii(2048, len);
+  if (internId !== 0) __ks_v8_str_set(internId, value);
+  return __ksSetStringDirect(slot, keyId, value);
+}
 function __ksSetString(slot, keyId, value) {
   __ksHostVal = undefined;
   try {
@@ -4475,8 +4527,10 @@ console.log("[build-wasm] post-pass: direct Boa bridge imports");
       "__ks_v8_get_proto",
       "__ks_v8_get_idx",
       "__ks_v8_set_id",
+      "__ks_v8_set_id_direct",
       "__ks_v8_set_id_str_id",
       "__ks_v8_set_id_str_buf",
+      "__ks_v8_set_id_str_buf_direct",
       "__ks_v8_set_idx",
       "__ks_v8_call_s0",
       "__ks_v8_call_s1",

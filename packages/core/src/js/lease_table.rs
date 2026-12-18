@@ -33,7 +33,7 @@ const TAG_HIT: u8 = 0x10;
 const TAG_RECORDED: u8 = 0x20;
 
 const NEG_LEASE_SLOTS: usize = 256;
-const NEG_LEASE_KEYS: usize = 3;
+const NEG_LEASE_KEYS: usize = 8;
 
 #[derive(Clone, Copy)]
 struct NegLeaseSlot {
@@ -41,7 +41,7 @@ struct NegLeaseSlot {
     epoch: u32,
     neg_obj: bool,
     len: u8,
-    keys: [u32; 4],
+    keys: [u32; 8],
 }
 
 impl NegLeaseSlot {
@@ -50,11 +50,11 @@ impl NegLeaseSlot {
         epoch: 0,
         neg_obj: false,
         len: 0,
-        keys: [0; 4],
+        keys: [0; 8],
     };
 }
 
-// Non-leaseable property cache: up to three keys per object, then the object is blanket
+// Non-leaseable property cache: up to eight keys per object, then the object is blanket
 // non-leaseable. A hit means the get must run `obj[key]`, never a cached value.
 pub(crate) struct NegLeaseTable {
     slots: [NegLeaseSlot; NEG_LEASE_SLOTS],
@@ -104,6 +104,29 @@ impl NegLeaseTable {
                 bucket.keys[usize::from(bucket.len)] = key_id;
                 bucket.len += 1;
             }
+        }
+    }
+
+    pub(crate) fn clear_slot(&mut self, slot: u32) {
+        let bucket = &mut self.slots[Self::bucket(slot)];
+        if bucket.slot == slot {
+            *bucket = NegLeaseSlot::EMPTY;
+        }
+    }
+
+    pub(crate) fn clear_key(&mut self, slot: u32, key_id: u32) {
+        let bucket = &mut self.slots[Self::bucket(slot)];
+        if bucket.slot != slot {
+            return;
+        }
+        if bucket.neg_obj {
+            *bucket = NegLeaseSlot::EMPTY;
+            return;
+        }
+        let len = usize::from(bucket.len);
+        if let Some(i) = bucket.keys[..len].iter().position(|&k| k == key_id) {
+            bucket.keys[i] = bucket.keys[len - 1];
+            bucket.len -= 1;
         }
     }
 }
@@ -894,16 +917,18 @@ mod tests {
         let mut table = NegLeaseTable::new();
         assert!(!table.lookup(7, 1, 1));
         assert!(!table.lookup(7, 1, 0));
-        table.record(7, 1, 1, false);
-        table.record(7, 2, 1, false);
-        table.record(7, 3, 1, false);
-        assert!(table.lookup(7, 1, 1));
-        assert!(table.lookup(7, 3, 1));
-        assert!(!table.lookup(7, 4, 1));
+        for key in 1..=8 {
+            table.record(7, key, 1, false);
+        }
+        for key in 1..=8 {
+            assert!(table.lookup(7, key, 1));
+        }
+        assert!(!table.lookup(7, 9, 1));
         assert!(!table.lookup(8, 1, 1));
         assert!(!table.lookup(7, 1, 2));
-        table.record(7, 4, 1, false);
-        assert!(table.lookup(7, 9, 1), "fourth key makes the whole object negative");
+        table.record(7, 9, 1, false);
+        assert!(table.lookup(7, 9, 1), "ninth key makes the whole object negative");
+        assert!(table.lookup(7, 42, 1));
         table.record(7, 1, 2, false);
         assert!(table.lookup(7, 1, 2));
         assert!(!table.lookup(7, 1, 1));
@@ -911,6 +936,27 @@ mod tests {
         assert!(table.lookup(9, 8, 2), "object-ineligible covers every key");
         table.record(7, 6, 2, true);
         assert!(table.lookup(7, 6, 2));
+    }
+
+    #[test]
+    fn negative_lease_clears_slot_and_key() {
+        let mut table = NegLeaseTable::new();
+        table.record(7, 1, 1, false);
+        table.record(7, 2, 1, false);
+        table.clear_key(7, 1);
+        assert!(!table.lookup(7, 1, 1));
+        assert!(table.lookup(7, 2, 1));
+        table.clear_slot(7);
+        assert!(!table.lookup(7, 2, 1));
+        table.record(9, 3, 1, true);
+        assert!(table.lookup(9, 99, 1));
+        table.clear_key(9, 3);
+        assert!(!table.lookup(9, 99, 1));
+        table.record(7, 1, 1, false);
+        table.record(7 + NEG_LEASE_SLOTS as u32, 1, 1, false);
+        table.clear_slot(7);
+        assert!(!table.lookup(7, 1, 1));
+        assert!(table.lookup(7 + NEG_LEASE_SLOTS as u32, 1, 1));
     }
 
     #[test]
