@@ -234,6 +234,11 @@ fn ascii_bytes_to_v8(bytes: &[u8]) -> JsValue {
     __ks_str_from_ascii_buf(bytes.len() as u32)
 }
 
+fn boa_string_to_v8_buf(s: &JsString) -> JsValue {
+    let (tag, len) = write_boa_string_buf(s, 0);
+    __ks_str_from_buf(tag, len)
+}
+
 const V8_LEASE_FLAGS_WORD: usize = 4;
 const V8_LEASE_STATE_WORD: usize = 5;
 const V8_LEASE_EPOCH_WORD: usize = 6;
@@ -242,6 +247,10 @@ const V8_CONSTRUCT_WORD: usize = 9;
 const V8_EXTRA_STILL_PRESENT: u32 = 1;
 const V8_EXTRA_SAFE_EXTENSIBLE: u32 = 2;
 const V8_EXTRA_IS_PROTO: u32 = 4;
+const V8_EXTRA_SET_DATA: u32 = 8;
+const V8_EXTRA_WRITABLE: u32 = 16;
+const V8_EXTRA_ENUMERABLE: u32 = 32;
+const V8_EXTRA_CONFIGURABLE: u32 = 64;
 const V8_LEASE_READ: u32 = 1;
 const V8_LEASE_WRITABLE: u32 = 2;
 const V8_LEASE_ENUMERABLE: u32 = 4;
@@ -1085,19 +1094,6 @@ fn lease_val_from_boa(v: &BoaValue, ctx: &mut Context) -> Option<LeaseVal> {
                     bits: u64::from(id),
                 });
             }
-            if str_intern_has_room()
-                && s.len() <= STR_INTERN_AUTO_MAX_LEN
-                && str_seen_twice_rust(&s)
-            {
-                let v8 = boa_str_to_v8(&s);
-                if let Some(id) = intern_boa_string(&s, v8.unchecked_ref::<js_sys::JsString>()) {
-                    return Some(LeaseVal {
-                        tag: LV_STR,
-                        aux: 0,
-                        bits: u64::from(id),
-                    });
-                }
-            }
             if s.len() > PROP_LEASE_STRING_MAX || boa_to_v8_epoch() == 0 {
                 return None;
             }
@@ -1363,13 +1359,34 @@ fn try_prop_lease_set(
     if flags & PROP_FLAG_WRITABLE == 0 {
         return Some(Ok(false));
     }
-    if prev_val.tag == LV_BOA_STR {
-        if let JsVariant::String(s) = value.variant() {
-            if boa_string_intern_id(&s).is_none()
-                && s.len() <= PROP_LEASE_STRING_MAX
-                && boa_lease_string_replace(prev_val.aux, s)
-            {
+    if let JsVariant::String(s) = value.variant() {
+        if let Some(id) = boa_string_intern_id(&s) {
+            return prop_lease_update(
+                slot,
+                key_id,
+                LeaseVal {
+                    tag: LV_STR,
+                    aux: 0,
+                    bits: u64::from(id),
+                },
+            )
+            .map(Ok);
+        }
+        if s.len() <= PROP_LEASE_STRING_MAX {
+            if prev_val.tag == LV_BOA_STR && boa_lease_string_replace(prev_val.aux, s.clone()) {
                 return prop_lease_update(slot, key_id, prev_val).map(Ok);
+            }
+            if let Some(aux) = boa_lease_string_push(s.clone()) {
+                return prop_lease_update(
+                    slot,
+                    key_id,
+                    LeaseVal {
+                        tag: LV_BOA_STR,
+                        aux,
+                        bits: 0,
+                    },
+                )
+                .map(Ok);
             }
         }
     }
@@ -4085,6 +4102,40 @@ struct V8Intrinsics {
     by_proto: WeakMap,
     // V8 Array.prototype iterable method identity -> index in ARRAY_ITER_METHOD_NAMES.
     by_array_iter_fn: js_sys::Map,
+    function_proto: Option<JsValue>,
+    native_has_instance: Option<JsValue>,
+}
+
+fn v8_has_instance_data(proto: &JsValue) -> Option<JsValue> {
+    let sym = Symbol::has_instance();
+    let desc = Reflect::get_own_property_descriptor(proto.unchecked_ref::<Object>(), sym.as_ref())
+        .ok()?;
+    if !desc.is_object() || Reflect::has(&desc, &JsValue::from_str("get")).unwrap_or(false) {
+        return None;
+    }
+    Reflect::get(&desc, &JsValue::from_str("value")).ok()
+}
+
+fn is_v8_has_instance_symbol(key: &JsValue) -> bool {
+    if !key.is_symbol() {
+        return false;
+    }
+    let sym = Symbol::has_instance();
+    Object::is(key, sym.as_ref())
+}
+
+fn v8_has_instance_is_standard(value: &JsValue) -> bool {
+    let intrinsics = v8_intrinsics();
+    let Some(native) = intrinsics.native_has_instance.as_ref() else {
+        return false;
+    };
+    if !Object::is(value, native) {
+        return false;
+    }
+    let Some(proto) = intrinsics.function_proto.as_ref() else {
+        return false;
+    };
+    v8_has_instance_data(proto).is_some_and(|current| Object::is(&current, native))
 }
 
 thread_local! {
@@ -4145,7 +4196,11 @@ fn v8_intrinsics() -> Rc<V8Intrinsics> {
     // globals.ts sets the wrapper's `prototype` to the realm's real Function.prototype, whose
     // `constructor` is the real Function. Register it too: page code writing through
     // `document.createElement.constructor.prototype` must reach boa's Function, not V8's.
-    if let Some(i) = INTRINSIC_CTOR_NAMES.iter().position(|n| *n == "Function") {
+    let function_index = INTRINSIC_CTOR_NAMES.iter().position(|n| *n == "Function");
+    let function_proto =
+        function_index.and_then(|i| ctors[i].as_ref()).and_then(|c| own_data_value(c, "prototype"));
+    let native_has_instance = function_proto.as_ref().and_then(v8_has_instance_data);
+    if let Some(i) = function_index {
         let real = ctors[i]
             .as_ref()
             .and_then(|wrapper| own_data_value(wrapper, "prototype"))
@@ -4174,6 +4229,8 @@ fn v8_intrinsics() -> Rc<V8Intrinsics> {
         by_fn,
         by_proto,
         by_array_iter_fn,
+        function_proto,
+        native_has_instance,
     });
     V8_INTRINSICS.with(|c| c.borrow_mut().get_or_insert(snapshot).clone())
 }
@@ -5018,7 +5075,17 @@ pub(crate) fn boa_units_to_v8(s: &JsString) -> JsValue {
         {
             ascii_bytes_to_v8(bytes)
         }
+        JsStrVariant::Latin1(bytes)
+            if !bytes.is_empty() && bytes.len() <= V8_LEASE_STRING_MAX =>
+        {
+            boa_string_to_v8_buf(s)
+        }
         JsStrVariant::Latin1(bytes) => JsValue::from_latin1(bytes),
+        JsStrVariant::Utf16(units)
+            if !units.is_empty() && units.len() <= V8_LEASE_STRING_MAX =>
+        {
+            boa_string_to_v8_buf(s)
+        }
         JsStrVariant::Utf16(units) => JsValue::from_utf16(units),
     }
 }
@@ -5035,30 +5102,36 @@ const STRING_CHUNK_UNITS: u32 = 1 << 15;
 
 /// A V8 string as a boa string, preserving every UTF-16 code unit.
 pub(crate) fn v8_string_to_boa(s: &js_sys::JsString) -> JsString {
-    let len = s.length();
-    if len == 0 {
-        return JsString::default();
-    }
-    if len <= BRIDGE_ASCII_MAX as u32 && __ks_str_to_ascii_buf(s) == len {
-        let out = ascii_buf_to_boa(len as usize, BRIDGE_ASCII_MAX / 4);
-        if len <= STR_INTERN_AUTO_MAX_LEN as u32
-            && str_intern_has_room()
-            && str_seen_twice_rust(&out)
-        {
-            let _ = intern_boa_string(&out, s);
+    let flag = __ks_str_to_buf(s);
+    let out = if flag != 0 {
+        let utf16 = flag & 0x8000 != 0;
+        let len = (flag & 0x7fff) as usize;
+        if len == 0 {
+            JsString::default()
+        } else if utf16 {
+            utf16_buf_at_to_boa(len, 512)
+        } else {
+            ascii_buf_to_boa(len, 512)
         }
-        return out;
-    }
-    let out = if len <= STACK_STRING_UNITS {
-        small_v8_string_to_boa(s, len)
-    } else if len >= CHUNKED_STRING_UNITS {
-        large_v8_string_to_boa(s, len)
     } else {
-        match s.to_latin1_or_utf16() {
-            js_sys::JsStringUnits::Latin1(bytes) => JsString::from(JsStr::latin1(&bytes)),
-            js_sys::JsStringUnits::Utf16(units) => JsString::from(units.as_slice()),
+        let len = s.length();
+        if len == 0 {
+            return JsString::default();
+        }
+        if len <= BRIDGE_ASCII_MAX as u32 && __ks_str_to_ascii_buf(s) == len {
+            ascii_buf_to_boa(len as usize, BRIDGE_ASCII_MAX / 4)
+        } else if len <= STACK_STRING_UNITS {
+            small_v8_string_to_boa(s, len)
+        } else if len >= CHUNKED_STRING_UNITS {
+            large_v8_string_to_boa(s, len)
+        } else {
+            match s.to_latin1_or_utf16() {
+                js_sys::JsStringUnits::Latin1(bytes) => JsString::from(JsStr::latin1(&bytes)),
+                js_sys::JsStringUnits::Utf16(units) => JsString::from(units.as_slice()),
+            }
         }
     };
+    let len = out.len() as u32;
     if len <= STR_INTERN_AUTO_MAX_LEN as u32 && str_intern_has_room() && str_seen_twice_rust(&out) {
         let _ = intern_boa_string(&out, s);
     }
@@ -7859,6 +7932,59 @@ fn finish_host_set_id(
     Ok(res == 1)
 }
 
+fn record_clean_string_set_lease(
+    slot: u32,
+    key_id: u32,
+    value: &JsString,
+    id: Option<u32>,
+    extra: u32,
+) {
+    if extra & (V8_EXTRA_SET_DATA | V8_EXTRA_WRITABLE)
+        != (V8_EXTRA_SET_DATA | V8_EXTRA_WRITABLE)
+    {
+        return;
+    }
+    let mut flags = PROP_FLAG_WRITABLE;
+    if extra & V8_EXTRA_ENUMERABLE != 0 {
+        flags |= PROP_FLAG_ENUMERABLE;
+    }
+    if extra & V8_EXTRA_CONFIGURABLE != 0 {
+        flags |= PROP_FLAG_CONFIGURABLE;
+    }
+    if let Some(id) = id.filter(|&id| id != 0 && id <= STR_ID_TOTAL_CAP) {
+        prop_lease_prepare(slot, key_id);
+        prop_lease_record(
+            slot,
+            key_id,
+            flags,
+            slot,
+            LeaseVal {
+                tag: LV_STR,
+                aux: 0,
+                bits: u64::from(id),
+            },
+        );
+        return;
+    }
+    if value.len() > PROP_LEASE_STRING_MAX {
+        return;
+    }
+    prop_lease_prepare(slot, key_id);
+    if let Some(aux) = boa_lease_string_push(value.clone()) {
+        prop_lease_record(
+            slot,
+            key_id,
+            flags,
+            slot,
+            LeaseVal {
+                tag: LV_BOA_STR,
+                aux,
+                bits: 0,
+            },
+        );
+    }
+}
+
 fn host_trap_set_string(
     slot: u32,
     key_id: u32,
@@ -7927,7 +8053,11 @@ fn host_trap_set_string(
         0
     };
     let extra = BRIDGE_RET_META[V8_LEASE_EXTRA_WORD].load(Ordering::Relaxed);
-    Some(finish_host_set_id(slot, key_id, status, ran, extra, ctx))
+    let outcome = finish_host_set_id(slot, key_id, status, ran, extra, ctx);
+    if status == 1 && !ran {
+        record_clean_string_set_lease(slot, key_id, value, id, extra);
+    }
+    Some(outcome)
 }
 
 /// Direct indexed `[[Set]]` hook: skips constructing a `PropertyKey` for the hot index store.
@@ -9831,6 +9961,48 @@ fn finish_scalar_call(res: JsResult<BoaValue>, ctx: &mut Context) -> f64 {
     }
 }
 
+thread_local! {
+    static HAS_INSTANCE_PK: PropertyKey = PropertyKey::Symbol(JsSymbol::has_instance());
+    static PROTOTYPE_PK: PropertyKey = PropertyKey::String(js_string!("prototype"));
+}
+
+fn is_boa_intrinsic_has_instance(jsfn: &JsObject, ctx: &Context) -> bool {
+    if !jsfn.is::<boa_engine::native_function::NativeFunctionObject>() {
+        return false;
+    }
+    let fproto = ctx.intrinsics().constructors().function().prototype();
+    HAS_INSTANCE_PK.with(|pk| {
+        own_data_with(&fproto, pk, |v| {
+            v.as_object().is_some_and(|o| JsObject::equals(&o, jsfn))
+        })
+        .unwrap_or(false)
+    })
+}
+
+// OrdinaryHasInstance only reads data prototypes and object links; skip the epoch bump when
+// both operands are ordinary Boa objects with no accessor or proxy in the walked chain.
+fn has_instance_call_cannot_mutate(this: &BoaValue, args: &[BoaValue]) -> bool {
+    let Some(this_obj) = this.as_object() else {
+        return false;
+    };
+    if this_obj.is::<BoaProxy>() || !this_obj.is_callable() {
+        return false;
+    }
+    let own_proto = PROTOTYPE_PK.with(|pk| {
+        own_data_with(&this_obj, pk, |v| v.as_object().is_some()).unwrap_or(false)
+    });
+    if !own_proto {
+        return false;
+    }
+    let Some(arg) = args.first() else {
+        return true;
+    };
+    let Some(obj) = arg.as_object() else {
+        return true;
+    };
+    !boa_chain_has_proxy(&obj)
+}
+
 // Pure small-plan calls keep V8->Boa leases alive; any mutation or VM call bumps the epoch.
 #[inline(never)]
 fn finish_scalar_boa_call(
@@ -9844,6 +10016,9 @@ fn finish_scalar_boa_call(
             flush_pending_and_bump_epoch_chaperoned(ctx);
         }
         return finish_scalar_call(Ok(value), ctx);
+    }
+    if is_boa_intrinsic_has_instance(jsfn, ctx) && has_instance_call_cannot_mutate(this, args) {
+        return finish_scalar_call(jsfn.call_fast(this, args, ctx), ctx);
     }
     flush_pending_and_bump_epoch_chaperoned(ctx);
     finish_scalar_call(jsfn.call_fast(this, args, ctx), ctx)
@@ -10567,7 +10742,9 @@ extern "C" {
     fn __ks_v8_str_set(id: u32, s: &js_sys::JsString);
     fn __ks_v8_str_get(id: u32) -> JsValue;
     fn __ks_str_from_ascii_buf(len: u32) -> JsValue;
+    fn __ks_str_from_buf(tag: u32, len: u32) -> JsValue;
     fn __ks_str_to_ascii_buf(s: &js_sys::JsString) -> u32;
+    fn __ks_str_to_buf(s: &js_sys::JsString) -> u32;
     fn __ks_v8_boa_slot_set(slot: f64, v: &JsValue);
     fn __ks_host_take_val() -> JsValue;
     fn __ks_host_clear_val();
@@ -11701,6 +11878,12 @@ fn shim_get_function_owner(
         FnKeyOwner::V8Super(sup) => shim_get_v8_super(&sup, key, recv, ctx),
         FnKeyOwner::FunctionProto => {
             let js = Reflect::get(target, key).unwrap_or(JsValue::UNDEFINED);
+            if key.is_symbol()
+                && is_v8_has_instance_symbol(key)
+                && v8_has_instance_is_standard(&js)
+            {
+                BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(V8_LEASE_READ, Ordering::Relaxed);
+            }
             finish_v8_ret_js(js, None)
         }
     }
@@ -11864,6 +12047,10 @@ fn shim_get_ctx(
         }
     }
     let pk = resolve_bridge_key(key_id, is_new, key, ctx);
+    if target.is_function() && key_id == 0 && is_v8_has_instance_symbol(key) {
+        let trap = GetTrapArgs { target, key, recv };
+        return shim_get_function_owner(&o, &trap, pk, inherited, handle, ctx);
+    }
     if !inherited && !is_fn_proto {
         if let Some((shape_addr, shape_ver, slot, writable, v)) = o.ks_own_data_slot(&pk) {
             let ordinary = own_data_lease_eligible(&o, ctx);
@@ -12522,21 +12709,28 @@ fn shim_set_inherited_direct(
 // `[[Set]]`'s descriptor round trip and vtable dispatch. Out of line so its
 // descriptor stays out of `bridge_shim_set`'s frame; false sends other cases to `set`.
 #[inline(never)]
-fn set_own_writable_data(o: &JsObject, key: &PropertyKey, value: &BoaValue, key_id: u32) -> bool {
+fn set_own_writable_data(
+    o: &JsObject,
+    key: &PropertyKey,
+    value: &BoaValue,
+    key_id: u32,
+) -> Option<u8> {
     if !o.is_ordinary() || matches!(key, PropertyKey::Index(_)) {
-        return false;
+        return None;
     }
     let Some((shape_addr, shape_ver, slot, writable, _)) = o.ks_own_data_slot(key) else {
-        return false;
+        return None;
     };
     if !writable || !o.ks_ic_set(shape_addr, shape_ver, slot, value) {
-        return false;
+        return None;
     }
     if key_id > 0 {
         let attrs = own_prop_attrs(o, key, true);
         prop_ic_store(key_id, shape_addr, shape_ver, slot, attrs);
+        Some(attrs)
+    } else {
+        Some(0)
     }
-    true
 }
 
 // Scalar proxy-set fast path: cached key id, non-inherited receiver, scalar/cached value.
@@ -12548,9 +12742,9 @@ fn shim_set_id_ctx(
     val_tag: u32,
     val_num: f64,
     ctx: &mut Context,
-) -> Result<bool, JsValue> {
+) -> Result<(bool, u32), JsValue> {
     let Some(o) = get_boa(handle) else {
-        return Ok(false);
+        return Ok((false, 0));
     };
     let bv = v8_to_boa_tagged(val_tag, val_num, JsValue::UNDEFINED, ctx);
     shim_set_id_value_ctx(&o, key_id, bv, ctx)
@@ -12561,30 +12755,35 @@ fn shim_set_id_value_ctx(
     key_id: u32,
     bv: BoaValue,
     ctx: &mut Context,
-) -> Result<bool, JsValue> {
+) -> Result<(bool, u32), JsValue> {
     if key_id > 0 {
         if let Some(entry) = prop_ic_lookup(o, key_id) {
             if entry.slot == PROP_IC_ACCESSOR_SLOT {
                 if let Some(desc) = own_desc_by_key_id(o, key_id, &JsValue::UNDEFINED, ctx) {
                     if desc.is_accessor_descriptor() {
                         let (_getter, setter) = accessor_parts(&desc);
-                        return finish_accessor_set(o, setter, bv, ctx);
+                        return finish_accessor_set(o, setter, bv, ctx).map(|ok| (ok, 0));
                     }
                 }
             } else if entry.attrs & PROP_ATTR_WRITABLE != 0
                 && o.ks_ic_set(entry.shape_addr, entry.shape_ver, entry.slot, &bv)
             {
-                return Ok(true);
+                return Ok((true, lease_flags_from_attrs(entry.attrs)));
             }
         }
     }
     let pk = resolve_bridge_key(key_id, false, &JsValue::UNDEFINED, ctx);
-    if set_own_writable_data(o, &pk, &bv, key_id) {
-        return Ok(true);
+    if let Some(attrs) = set_own_writable_data(o, &pk, &bv, key_id) {
+        let flags = if key_id > 0 {
+            lease_flags_from_attrs(attrs)
+        } else {
+            0
+        };
+        return Ok((true, flags));
     }
     if let PropertyKey::Index(idx) = &pk {
         if let Some(res) = boa_index_lease_set(o, idx.get(), &bv, ctx) {
-            return res;
+            return res.map(|ok| (ok, 0));
         }
     }
     if key_id > 0 && !matches!(pk, PropertyKey::Index(_)) {
@@ -12592,16 +12791,16 @@ fn shim_set_id_value_ctx(
             if desc.is_accessor_descriptor() {
                 prop_ic_record_accessor(o, key_id);
                 let (_getter, setter) = accessor_parts(&desc);
-                return finish_accessor_set(o, setter, bv, ctx);
+                return finish_accessor_set(o, setter, bv, ctx).map(|ok| (ok, 0));
             }
         }
     }
     // Non-own-writable-data writes can run Boa setters or Proxy traps; flush pending writes first.
     flush_pending_and_bump_epoch_chaperoned(ctx);
     match o.set(pk, bv, false, ctx) {
-        Ok(ok) => Ok(ok),
+        Ok(ok) => Ok((ok, 0)),
         Err(e) => match finish_tramp_error(&e, ctx) {
-            Ok(_) => Ok(false),
+            Ok(_) => Ok((false, 0)),
             Err(err) => Err(err),
         },
     }
@@ -12620,19 +12819,28 @@ fn shim_set_status(res: Option<Result<bool, JsValue>>) -> u32 {
 }
 
 pub(crate) fn bridge_shim_set_id(handle: f64, key_id: u32, val_tag: u32, val_num: f64) -> u32 {
-    shim_set_status(with_context_keep_lease(|ctx| {
+    let res = with_context_keep_lease(|ctx| {
         shim_set_id_ctx(handle as u64, key_id, val_tag, val_num, ctx)
-    }))
+    });
+    let flags = match &res {
+        Some(Ok((_, flags))) => *flags,
+        _ => 0,
+    };
+    BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(flags, Ordering::Relaxed);
+    shim_set_status(res.map(|r| r.map(|(ok, _)| ok)))
 }
 
 // Number-only V8->Boa set export: skips tag decoding for the common scalar store.
 pub(crate) fn bridge_shim_set_num_id(handle: f64, key_id: u32, val_num: f64) -> u32 {
-    shim_set_status(with_context_keep_lease(|ctx| {
-        let Some(o) = get_boa(handle as u64) else {
-            return Ok(false);
-        };
-        shim_set_id_value_ctx(&o, key_id, BoaValue::from(val_num), ctx)
-    }))
+    shim_set_status(
+        with_context_keep_lease(|ctx| {
+            let Some(o) = get_boa(handle as u64) else {
+                return Ok((false, 0));
+            };
+            shim_set_id_value_ctx(&o, key_id, BoaValue::from(val_num), ctx)
+        })
+        .map(|r| r.map(|(ok, _)| ok)),
+    )
 }
 
 pub(crate) fn bridge_set_id_str_id(handle: f64, key_id: u32, str_id: u32) -> u32 {
@@ -12652,11 +12860,16 @@ pub(crate) fn bridge_set_id_str_buf(handle: f64, key_id: u32, len_flag: u32) -> 
     };
     let res = with_context_keep_lease(|ctx| {
         let Some(o) = get_boa(handle as u64) else {
-            return Ok(false);
+            return Ok((false, 0));
         };
         shim_set_id_value_ctx(&o, key_id, value.into(), ctx)
     });
-    shim_set_status(res)
+    let flags = match &res {
+        Some(Ok((_, flags))) => *flags,
+        _ => 0,
+    };
+    BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(flags, Ordering::Relaxed);
+    shim_set_status(res.map(|r| r.map(|(ok, _)| ok)))
 }
 
 pub(crate) fn bridge_shim_set(
@@ -12704,7 +12917,7 @@ pub(crate) fn bridge_shim_set(
             }
         }
         let pk = resolve_bridge_key(key_id, is_new, &key, ctx);
-        if !inherited && set_own_writable_data(&o, &pk, &bv, key_id) {
+        if !inherited && set_own_writable_data(&o, &pk, &bv, key_id).is_some() {
             return true;
         }
         if !inherited && !matches!(pk, PropertyKey::Index(_)) {
