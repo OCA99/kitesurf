@@ -682,21 +682,136 @@ export function installGlobals(
     Object.defineProperty(Patched, "length", { value: 1, configurable: true });
     ksGlobal.Function = Patched;
   }
+  // Fixed-arity bridge shims expose c0..c5 / m0..m3; Closure shims use varargs.
+  type BridgeCallShims = {
+    c0(handle: number, thisArg: unknown): unknown;
+    c1(handle: number, thisArg: unknown, a0: unknown): unknown;
+    c2(handle: number, thisArg: unknown, a0: unknown, a1: unknown): unknown;
+    c3(handle: number, thisArg: unknown, a0: unknown, a1: unknown, a2: unknown): unknown;
+    c4?(
+      handle: number,
+      thisArg: unknown,
+      a0: unknown,
+      a1: unknown,
+      a2: unknown,
+      a3: unknown,
+    ): unknown;
+    c5?(
+      handle: number,
+      thisArg: unknown,
+      a0: unknown,
+      a1: unknown,
+      a2: unknown,
+      a3: unknown,
+      a4: unknown,
+    ): unknown;
+  };
+  type BridgeConstructShims = {
+    c0(handle: number): unknown;
+    c1(handle: number, a0: unknown): unknown;
+    c2(handle: number, a0: unknown, a1: unknown): unknown;
+    c3(handle: number, a0: unknown, a1: unknown, a2: unknown): unknown;
+  };
+  type BridgeMethodShims = {
+    m0(fnHandle: number, recvHandle: number, thisArg: unknown): unknown;
+    m1(fnHandle: number, recvHandle: number, thisArg: unknown, a0: unknown): unknown;
+    m2(fnHandle: number, recvHandle: number, thisArg: unknown, a0: unknown, a1: unknown): unknown;
+    m3(
+      fnHandle: number,
+      recvHandle: number,
+      thisArg: unknown,
+      a0: unknown,
+      a1: unknown,
+      a2: unknown,
+    ): unknown;
+  };
+  const arraySlice = Array.prototype.slice;
   // Forward the call receiver; construction uses Boa's separate [[Construct]] path.
   if (!ksInternals.wrapBoaFunction) {
     ksInternals.wrapBoaFunction = function (call, ctor, handle) {
-      return function (this: any) {
+      const c = call as { c0?: unknown };
+      if (typeof c.c0 === "function") {
+        const { c0, c1, c2, c3, c4, c5 } = call as Function & BridgeCallShims;
+        const construct = ctor as typeof ctor & Partial<BridgeConstructShims>;
+        return function (this: unknown) {
+          if (new.target !== undefined) {
+            if (construct.c0 && construct.c1 && construct.c2 && construct.c3) {
+              switch (arguments.length) {
+                case 0:
+                  return construct.c0(handle);
+                case 1:
+                  return construct.c1(handle, arguments[0]);
+                case 2:
+                  return construct.c2(handle, arguments[0], arguments[1]);
+                case 3:
+                  return construct.c3(handle, arguments[0], arguments[1], arguments[2]);
+              }
+            }
+            return ctor(handle, arraySlice.call(arguments));
+          }
+          switch (arguments.length) {
+            case 0:
+              return c0(handle, this);
+            case 1:
+              return c1(handle, this, arguments[0]);
+            case 2:
+              return c2(handle, this, arguments[0], arguments[1]);
+            case 3:
+              return c3(handle, this, arguments[0], arguments[1], arguments[2]);
+            case 4:
+              if (c4) {
+                return c4(handle, this, arguments[0], arguments[1], arguments[2], arguments[3]);
+              }
+              break;
+            case 5:
+              if (c5) {
+                return c5(
+                  handle,
+                  this,
+                  arguments[0],
+                  arguments[1],
+                  arguments[2],
+                  arguments[3],
+                  arguments[4],
+                );
+              }
+              break;
+            default:
+              break;
+          }
+          return call(handle, this, arraySlice.call(arguments));
+        };
+      }
+      return function (this: unknown) {
         if (new.target !== undefined) {
-          return ctor(handle, Array.prototype.slice.call(arguments));
+          return ctor(handle, arraySlice.call(arguments));
         }
-        return call(handle, this, Array.prototype.slice.call(arguments));
+        return call(handle, this, arraySlice.call(arguments));
       };
     };
   }
   if (!ksInternals.wrapBoaMethod) {
     ksInternals.wrapBoaMethod = function (call, fnHandle, recvHandle) {
+      const m = call as { m0?: unknown };
+      if (typeof m.m0 === "function") {
+        const { m0, m1, m2, m3 } = call as Function & BridgeMethodShims;
+        return function (this: unknown) {
+          switch (arguments.length) {
+            case 0:
+              return m0(fnHandle, recvHandle, this);
+            case 1:
+              return m1(fnHandle, recvHandle, this, arguments[0]);
+            case 2:
+              return m2(fnHandle, recvHandle, this, arguments[0], arguments[1]);
+            case 3:
+              return m3(fnHandle, recvHandle, this, arguments[0], arguments[1], arguments[2]);
+            default:
+              return call(fnHandle, recvHandle, arraySlice.call(arguments), this);
+          }
+        };
+      }
       return function (this: unknown) {
-        return call(fnHandle, recvHandle, Array.prototype.slice.call(arguments), this);
+        return call(fnHandle, recvHandle, arraySlice.call(arguments), this);
       };
     };
   }

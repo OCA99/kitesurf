@@ -4,6 +4,7 @@
 
 import * as core from "./core.js";
 import { registerBoaCases } from "./boa-cases.mjs";
+import { registerBridgeCases } from "./bridge-cases.mjs";
 import { registerJsCases } from "./js-cases.mjs";
 import { registerLayoutCases } from "./layout-cases.mjs";
 import { registerStringCases } from "./string-cases.mjs";
@@ -182,6 +183,7 @@ export default {
     registerLayoutCases({ run, create, check, laidOut });
     registerJsCases({ run, create, check, laidOut });
     registerStringCases({ run, create, check, laidOut });
+    registerBridgeCases({ run, check });
     registerBoaCases(b, core, { profile, drain: () => memory().hotpath, check });
   },
 };

@@ -150,6 +150,11 @@ thread_local! {
     static STAT_BRANDS: Cell<u64> = const { Cell::new(0) };
     static STAT_REVALIDATIONS: Cell<u64> = const { Cell::new(0) };
     static STAT_FALLBACKS: Cell<u64> = const { Cell::new(0) };
+    static HAS_BRANDS: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn has_brands() -> bool {
+    HAS_BRANDS.with(Cell::get)
 }
 
 pub(crate) fn bind(
@@ -173,6 +178,7 @@ pub(crate) fn bind(
         })
     });
     DEOPT_MASK.with(|m| m.set(0));
+    HAS_BRANDS.with(|b| b.set(true));
     arm_v8_ran();
     OP_EPOCH.with(|e| *e.borrow_mut() = [0; OP_COUNT]);
     SPECIAL.with(|s| s.borrow_mut().clear());
@@ -188,7 +194,9 @@ pub(crate) fn mark_special(id: u32) {
 }
 
 pub(crate) fn arm_v8_ran() {
-    V8_EPOCH.with(|e| e.set(e.get() + 1));
+    if HAS_BRANDS.with(Cell::get) {
+        V8_EPOCH.with(|e| e.set(e.get() + 1));
+    }
 }
 
 // Revalidate `op` (its own watched props and their dependencies) once per epoch.
