@@ -1,0 +1,1179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 15:41:48 +0000
+Subject: [PATCH] builtins: optimize Object, Map, Set, Array.sort and RegExp
+ hot paths
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/array/mod.rs              |  23 +--
+ src/builtins/array/sort_plan.rs        | 243 ++++++++++++++++++++-----
+ src/builtins/map/map_iterator.rs       |   2 +-
+ src/builtins/map/ordered_map.rs        |  77 ++++----
+ src/builtins/object/for_in_iterator.rs | 121 ++++++------
+ src/builtins/object/mod.rs             |  14 +-
+ src/builtins/regexp/fast_engine.rs     | 101 +++++++++-
+ src/builtins/regexp/mod.rs             |  67 +++++--
+ src/builtins/set/set_iterator.rs       |   2 +-
+ 9 files changed, 476 insertions(+), 174 deletions(-)
+
+diff --git a/src/builtins/array/mod.rs b/src/builtins/array/mod.rs
+index 3dae214..25d09c3 100644
+--- a/src/builtins/array/mod.rs
++++ b/src/builtins/array/mod.rs
+@@ -2249,7 +2249,7 @@ fn sort_compact<T: Default>(items: &mut [T], mut cmp: impl FnMut(&T, &T) -> Orde
+             }
+             let mut j = i;
+             while j > lo {
+-                items[j] = std::mem::take(&mut items[j - 1]);
++                items.swap(j - 1, j);
+                 j -= 1;
+             }
+             items[lo] = item;
+@@ -2273,21 +2273,21 @@ fn sort_compact<T: Default>(items: &mut [T], mut cmp: impl FnMut(&T, &T) -> Orde
+             let (mut a, mut b, mut k) = (i, mid, i);
+             while a < mid && b < end {
+                 if cmp(&src[a], &src[b]) == Ordering::Greater {
+-                    dst[k] = std::mem::take(&mut src[b]);
++                    std::mem::swap(&mut dst[k], &mut src[b]);
+                     b += 1;
+                 } else {
+-                    dst[k] = std::mem::take(&mut src[a]);
++                    std::mem::swap(&mut dst[k], &mut src[a]);
+                     a += 1;
+                 }
+                 k += 1;
+             }
+             while a < mid {
+-                dst[k] = std::mem::take(&mut src[a]);
++                std::mem::swap(&mut dst[k], &mut src[a]);
+                 a += 1;
+                 k += 1;
+             }
+             while b < end {
+-                dst[k] = std::mem::take(&mut src[b]);
++                std::mem::swap(&mut dst[k], &mut src[b]);
+                 b += 1;
+                 k += 1;
+             }
+@@ -2699,16 +2699,13 @@ fn sort_dense_property_write(
+     let IndexedProperties::DenseElement(elements) = &mut *properties.indexed_properties else {
+         return false;
+     };
+-    if elements.len() != len {
++    if elements.len() != len || keys.len() != len {
+         return false;
+     }
+-    let mut entries: Vec<sort_plan::KeyedValue> = Vec::with_capacity(len);
+-    for (slot, key) in elements.iter_mut().zip(keys) {
+-        entries.push(sort_plan::KeyedValue::new(key, std::mem::take(slot)));
+-    }
+-    sort_plan::sort_keyed(&mut entries, plan);
+-    for (slot, entry) in elements.iter_mut().zip(entries) {
+-        *slot = entry.value;
++    let mut values: Vec<JsValue> = elements.iter_mut().map(std::mem::take).collect();
++    let order = sort_plan::sort_keyed_indices(&keys, plan);
++    for (slot, index) in elements.iter_mut().zip(order) {
++        *slot = std::mem::take(&mut values[index as usize]);
+     }
+     true
+ }
+diff --git a/src/builtins/array/sort_plan.rs b/src/builtins/array/sort_plan.rs
+index 307a710..ff820f1 100644
+--- a/src/builtins/array/sort_plan.rs
++++ b/src/builtins/array/sort_plan.rs
+@@ -23,9 +23,47 @@ pub(super) enum StageMode {
+     Order,
+ }
+
++/// Kitesurf: one- or two-hop own data-property path read by a plan stage.
++#[derive(Clone, Debug)]
++pub(super) struct StagePath {
++    first: PropertyKey,
++    second: Option<PropertyKey>,
++}
++
++impl StagePath {
++    /// Kitesurf: property names a pure plan can read directly, matching `read_data_prop`.
++    fn name_ok(name: &JsString) -> bool {
++        !name
++            .as_str()
++            .get(0)
++            .is_some_and(|first| (u16::from(b'0')..=u16::from(b'9')).contains(&first))
++    }
++
++    fn single(name: JsString) -> Option<Self> {
++        if !Self::name_ok(&name) {
++            return None;
++        }
++        Some(Self {
++            first: PropertyKey::String(name),
++            second: None,
++        })
++    }
++
++    fn from_names(names: &[JsString]) -> Option<Self> {
++        match names {
++            [name] => Self::single(name.clone()),
++            [first, second] if Self::name_ok(first) && Self::name_ok(second) => Some(Self {
++                first: PropertyKey::String(first.clone()),
++                second: Some(PropertyKey::String(second.clone())),
++            }),
++            _ => None,
++        }
++    }
++}
++
+ #[derive(Clone, Debug)]
+ pub(super) struct Stage {
+-    name: JsString,
++    path: StagePath,
+     mode: StageMode,
+     reject_nan: bool,
+ }
+@@ -60,27 +98,6 @@ pub(super) struct StageKey {
+     tie: Option<SortKey>,
+ }
+
+-/// A dense element paired with its extracted sort key.
+-pub(super) struct KeyedValue {
+-    key: StageKey,
+-    pub(super) value: JsValue,
+-}
+-
+-impl KeyedValue {
+-    pub(super) fn new(key: StageKey, value: JsValue) -> Self {
+-        Self { key, value }
+-    }
+-}
+-
+-impl Default for KeyedValue {
+-    fn default() -> Self {
+-        Self {
+-            key: StageKey::default(),
+-            value: JsValue::undefined(),
+-        }
+-    }
+-}
+-
+ /// Kitesurf: `OrdinaryFunction` bytecode that is eligible for a pure plan.
+ fn comparator_code(cmp: &JsObject) -> Option<Gc<CodeBlock>> {
+     let func = cmp.downcast_ref::<OrdinaryFunction>()?;
+@@ -420,18 +437,150 @@ fn match_two_key(
+     };
+     Some(SortPlan {
+         first: Stage {
+-            name: first_name,
++            path: StagePath::single(first_name)?,
+             mode: StageMode::Order,
+             reject_nan: true,
+         },
+         tie: Some(Stage {
+-            name: tie_name,
++            path: StagePath::single(tie_name)?,
+             mode: tie_mode,
+             reject_nan: false,
+         }),
+     })
+ }
+
++/// Kitesurf: parse a chain of up to two `GetPropertyByName` loads from `root`.
++fn parse_property_path(
++    ins: &[(usize, Instruction)],
++    mut index: usize,
++    root: usize,
++    names: &[JsString],
++    path: &mut Vec<JsString>,
++    live: &mut Vec<usize>,
++) -> Option<(usize, usize)> {
++    let mut reg = root;
++    let mut hops = 0usize;
++    loop {
++        let Some((_, Instruction::GetPropertyByName { dst, value, ic_index })) = ins.get(index)
++        else {
++            break;
++        };
++        if usize::from(*value) != reg {
++            break;
++        }
++        let dst = usize::from(*dst);
++        if live.contains(&dst) {
++            return None;
++        }
++        path.push(names.get(usize::from(*ic_index))?.clone());
++        hops += 1;
++        if hops > 2 {
++            return None;
++        }
++        if reg != root {
++            if let Some(pos) = live.iter().position(|&r| r == reg) {
++                live.swap_remove(pos);
++            }
++        }
++        live.push(dst);
++        reg = dst;
++        index += 1;
++    }
++    if hops == 0 {
++        return None;
++    }
++    Some((index, reg))
++}
++
++/// Matches `a.p(.q) - b.p(.q) || a.r(.s) - b.r(.s)` with numeric property paths.
++fn match_numeric_or(
++    ins: &[(usize, Instruction)],
++    start: usize,
++    a: usize,
++    b: usize,
++    names: &[JsString],
++) -> Option<SortPlan> {
++    let mut live = vec![a, b];
++    let mut first_a = Vec::new();
++    let (mut index, end_a) =
++        parse_property_path(ins, start, a, names, &mut first_a, &mut live)?;
++    let mut first_b = Vec::new();
++    let (next, end_b) = parse_property_path(ins, index, b, names, &mut first_b, &mut live)?;
++    if first_a != first_b {
++        return None;
++    }
++    index = next;
++    let (dst, descending) = match &ins.get(index)?.1 {
++        Instruction::Sub { dst, lhs, rhs } => {
++            let dst = usize::from(*dst);
++            if live.contains(&dst) {
++                return None;
++            }
++            let descending = match (usize::from(*lhs), usize::from(*rhs)) {
++                (x, y) if x == end_a && y == end_b => false,
++                (x, y) if x == end_b && y == end_a => true,
++                _ => return None,
++            };
++            (dst, descending)
++        }
++        _ => return None,
++    };
++    index += 1;
++    let jump_target = match &ins.get(index)?.1 {
++        Instruction::LogicalOr { address, value } if usize::from(*value) == dst => {
++            u32::from(*address)
++        }
++        _ => return None,
++    };
++    index += 1;
++    let mut live2 = vec![a, b, dst];
++    let mut tie_a = Vec::new();
++    let (after_a, tie_end_a) =
++        parse_property_path(ins, index, a, names, &mut tie_a, &mut live2)?;
++    let mut tie_b = Vec::new();
++    let (after_b, tie_end_b) =
++        parse_property_path(ins, after_a, b, names, &mut tie_b, &mut live2)?;
++    if tie_a != tie_b {
++        return None;
++    }
++    let (sub2, tie_descending) = match &ins.get(after_b)?.1 {
++        Instruction::Sub { dst: dst2, lhs, rhs } => {
++            if usize::from(*dst2) != dst {
++                return None;
++            }
++            let descending = match (usize::from(*lhs), usize::from(*rhs)) {
++                (x, y) if x == tie_end_a && y == tie_end_b => false,
++                (x, y) if x == tie_end_b && y == tie_end_a => true,
++                _ => return None,
++            };
++            (after_b + 1, descending)
++        }
++        _ => return None,
++    };
++    let accumulator = ins.get(sub2)?;
++    let sets_result = matches!(
++        &accumulator.1,
++        Instruction::SetAccumulator { src } if usize::from(*src) == dst
++    );
++    if accumulator.0 as u32 != jump_target || !sets_result || !finish_tail(ins, sub2 + 1) {
++        return None;
++    }
++    Some(SortPlan {
++        first: Stage {
++            path: StagePath::from_names(&first_a)?,
++            mode: StageMode::Numeric { descending },
++            reject_nan: false,
++        },
++        tie: Some(Stage {
++            path: StagePath::from_names(&tie_a)?,
++            mode: StageMode::Numeric {
++                descending: tie_descending,
++            },
++            reject_nan: false,
++        }),
++    })
++}
++
+ impl SortPlan {
+     /// Kitesurf: recognize a comparator's bytecode as a pure property comparison plan.
+     #[inline(never)]
+@@ -454,7 +603,7 @@ impl SortPlan {
+             }
+             return Some(Self {
+                 first: Stage {
+-                    name,
++                    path: StagePath::single(name)?,
+                     mode: StageMode::Numeric { descending },
+                     reject_nan: false,
+                 },
+@@ -466,25 +615,23 @@ impl SortPlan {
+         {
+             return Some(Self {
+                 first: Stage {
+-                    name,
++                    path: StagePath::single(name)?,
+                     mode: StageMode::Order,
+                     reject_nan: false,
+                 },
+                 tie: None,
+             });
+         }
+-        match_two_key(&ins, 2, a, b, names)
++        if let Some(plan) = match_two_key(&ins, 2, a, b, names) {
++            return Some(plan);
++        }
++        match_numeric_or(&ins, 2, a, b, names)
+     }
+
+     /// Kitesurf: extract every element's key for all stages, or `None` on an unsafe read.
+     #[inline(never)]
+     pub(super) fn extract(&self, elements: &[JsValue]) -> Option<Vec<StageKey>> {
+         let mut out = vec![StageKey::default(); elements.len()];
+-        if self.tie.is_some() {
+-            for key in &mut out {
+-                key.tie = Some(SortKey::default());
+-            }
+-        }
+         Self::extract_stage(elements, &self.first, true, &mut out)?;
+         if let Some(stage) = &self.tie {
+             Self::extract_stage(elements, stage, false, &mut out)?;
+@@ -500,7 +647,12 @@ impl SortPlan {
+     ) -> Option<()> {
+         let mut class = None;
+         for (index, element) in elements.iter().enumerate() {
+-            let value = element.with_object(|object| read_data_prop(object, &stage.name))??;
++            let value = element.with_object(|object| read_data_prop(object, &stage.path.first))??;
++            let value = if let Some(second) = &stage.path.second {
++                value.with_object(|object| read_data_prop(object, second))?
++            } else {
++                Some(value)
++            }?;
+             let key = if let Some(number) = value.as_number() {
+                 if stage.reject_nan && number.is_nan() {
+                     return None;
+@@ -562,7 +714,7 @@ impl SortPlan {
+ }
+
+ /// Kitesurf: read an own plain data property without running a getter or coercing a key.
+-fn read_data_prop(object: &JsObject, name: &JsString) -> Option<JsValue> {
++fn read_data_prop(object: &JsObject, key: &PropertyKey) -> Option<JsValue> {
+     const ORDINARY_GET: fn(
+         &JsObject,
+         &PropertyKey,
+@@ -574,16 +726,8 @@ fn read_data_prop(object: &JsObject, name: &JsString) -> Option<JsValue> {
+     {
+         return None;
+     }
+-    let text = name.as_str();
+-    let digit_leading = text
+-        .get(0)
+-        .is_some_and(|first| (u16::from(b'0')..=u16::from(b'9')).contains(&first));
+-    if digit_leading {
+-        return None;
+-    }
+-    let key = PropertyKey::String(name.clone());
+     let borrowed = object.try_borrow().ok()?;
+-    let slot = borrowed.properties().shape.lookup(&key)?;
++    let slot = borrowed.properties().shape.lookup(key)?;
+     if slot.attributes.intersects(
+         SlotAttributes::GET
+             | SlotAttributes::SET
+@@ -599,6 +743,15 @@ fn read_data_prop(object: &JsObject, name: &JsString) -> Option<JsValue> {
+         .cloned()
+ }
+
+-pub(super) fn sort_keyed(entries: &mut [KeyedValue], plan: &SortPlan) {
+-    super::sort_compact(entries, |x, y| plan.compare(&x.key, &y.key));
++pub(super) fn sort_keyed_indices(keys: &[StageKey], plan: &SortPlan) -> Vec<u32> {
++    let mut order: Vec<u32> = (0..keys.len() as u32).collect();
++    super::sort_compact(&mut order, |&x, &y| {
++        let ordering = plan.compare(&keys[x as usize], &keys[y as usize]);
++        if ordering == Ordering::Equal {
++            x.cmp(&y)
++        } else {
++            ordering
++        }
++    });
++    order
+ }
+diff --git a/src/builtins/map/map_iterator.rs b/src/builtins/map/map_iterator.rs
+index dcdc42e..487b806 100644
+--- a/src/builtins/map/map_iterator.rs
++++ b/src/builtins/map/map_iterator.rs
+@@ -202,7 +202,7 @@ impl MapIterator {
+                     NextEntry::Key(key) => key,
+                     NextEntry::Value(value) => value,
+                     NextEntry::Pair(key, value) => {
+-                        Array::create_array_from_list([key, value], context).into()
++                        Array::create_array_from_pair(key, value, context).into()
+                     }
+                 };
+                 map_iterator.iterated_map = Some(obj);
+diff --git a/src/builtins/map/ordered_map.rs b/src/builtins/map/ordered_map.rs
+index d548548..7674d9d 100644
+--- a/src/builtins/map/ordered_map.rs
++++ b/src/builtins/map/ordered_map.rs
+@@ -120,7 +120,7 @@ fn hash_string<H: Hasher>(string: &JsString, state: &mut H) {
+ /// `JsValue::hash` goes through `JsValue::variant`, which clones strings, objects, symbols and
+ /// bigints. Integral numbers in the `i32` range hash through one `u32` write, matching the float
+ /// path, and normalizing zero and NaN keeps equal keys on the same hash.
+-#[inline]
++#[inline(always)]
+ fn hash_key<H: Hasher>(key: &JsValue, state: &mut H) {
+     if let Some(integer) = key.as_integer32() {
+         state.write_u32(integer as u32);
+@@ -136,6 +136,12 @@ fn hash_key<H: Hasher>(key: &JsValue, state: &mut H) {
+         }
+         return;
+     }
++    hash_key_heap(key, state);
++}
++
++/// Kitesurf: string, object and other key hashing kept out of the inlined primitive path.
++#[inline(never)]
++fn hash_key_heap<H: Hasher>(key: &JsValue, state: &mut H) {
+     if key.with_string(|string| hash_string(string, state)).is_some() {
+         return;
+     }
+@@ -284,7 +290,7 @@ impl IterationCursor {
+ /// A structure wrapping `indexmap::IndexMap`.
+ #[derive(Clone, Finalize, JsData)]
+ pub struct OrderedMap<V> {
+-    map: IndexMap<MapKey, Option<V>, CachedRandomState>,
++    map: IndexMap<MapKey, V, CachedRandomState>,
+     lock: u32,
+     empty_count: usize,
+     generation: u64,
+@@ -379,7 +385,7 @@ impl<V> OrderedMap<V> {
+     /// Computes in **O(1)** time (amortized average).
+     pub fn insert(&mut self, key: JsValue, value: V) -> Option<V> {
+         self.maybe_compact();
+-        self.map.insert(MapKey::Key(key), Some(value)).flatten()
++        self.map.insert(MapKey::Key(key), value)
+     }
+
+     pub(crate) fn insert_borrowed(&mut self, key: &JsValue, value: V) {
+@@ -393,10 +399,10 @@ impl<V> OrderedMap<V> {
+         let hash = self.map.hasher().hash_one(&key_ref);
+         match self.map.raw_entry_mut_v1().from_key_hashed_nocheck(hash, &key_ref) {
+             RawEntryMut::Occupied(mut entry) => {
+-                entry.insert(Some(value));
++                entry.insert(value);
+             }
+             RawEntryMut::Vacant(entry) => {
+-                entry.insert_hashed_nocheck(hash, MapKey::Key(key.clone()), Some(value));
++                entry.insert_hashed_nocheck(hash, MapKey::Key(key.clone()), value);
+             }
+         }
+     }
+@@ -408,18 +414,18 @@ impl<V> OrderedMap<V> {
+         let hash = self.map.hasher().hash_one(&key_ref);
+         match self.map.raw_entry_mut_v1().from_key_hashed_nocheck(hash, &key_ref) {
+             RawEntryMut::Occupied(mut entry) => {
+-                entry.insert(Some(value));
++                entry.insert(value);
+             }
+             RawEntryMut::Vacant(entry) => {
+                 drop(key_ref);
+-                entry.insert_hashed_nocheck(hash, MapKey::Key(key), Some(value));
++                entry.insert_hashed_nocheck(hash, MapKey::Key(key), value);
+             }
+         }
+     }
+
+     /// Inserts an owned key-value pair into a map that has no placeholders to compact.
+     pub(crate) fn insert_fresh(&mut self, key: JsValue, value: V) -> Option<V> {
+-        self.map.insert(MapKey::Key(key), Some(value)).flatten()
++        self.map.insert(MapKey::Key(key), value)
+     }
+
+     /// Kitesurf: bound retained placeholders when an insert runs outside iteration.
+@@ -430,27 +436,6 @@ impl<V> OrderedMap<V> {
+         }
+     }
+
+-    /// Remove the key-value pair equivalent to `key` and return its value.
+-    ///
+-    /// Leaves a placeholder so live cursor indices stay stable, preserving insertion order.
+-    /// Return `None` if `key` is not in map.
+-    ///
+-    /// Computes in **O(1)** time (average).
+-    pub fn remove(&mut self, key: &JsValue) -> Option<V> {
+-        self.remove_tombstone(key)
+-    }
+-
+-    /// Kitesurf: remove by swapping in a placeholder, avoiding an O(n) shift of later entries.
+-    #[inline(never)]
+-    fn remove_tombstone(&mut self, key: &JsValue) -> Option<V> {
+-        let index = self.map.get_index_of(&MapKeyRef(key))?;
+-        self.map.insert(MapKey::Empty(self.empty_count), None);
+-        self.empty_count += 1;
+-        self.map
+-            .swap_remove_index(index)
+-            .and_then(|(_, value)| value)
+-    }
+-
+     /// Kitesurf: drop placeholders once no live cursor depends on their positions.
+     #[inline(never)]
+     fn compact(&mut self) {
+@@ -474,9 +459,7 @@ impl<V> OrderedMap<V> {
+     ///
+     /// Computes in **O(1)** time (average).
+     pub fn get(&self, key: &JsValue) -> Option<&V> {
+-        self.map
+-            .get(&MapKeyRef(key))
+-            .and_then(Option::as_ref)
++        self.map.get(&MapKeyRef(key))
+     }
+
+     /// Return a mutable reference to the value stored for `key`, if it is present,
+@@ -484,9 +467,7 @@ impl<V> OrderedMap<V> {
+     ///
+     /// Computes in **O(1)** time (average).
+     pub fn get_mut(&mut self, key: &JsValue) -> Option<&mut V> {
+-        self.map
+-            .get_mut(&MapKeyRef(key))
+-            .and_then(Option::as_mut)
++        self.map.get_mut(&MapKeyRef(key))
+     }
+
+     /// Replace the value stored for `key` in place without cloning the key.
+@@ -509,7 +490,7 @@ impl<V> OrderedMap<V> {
+     /// Computes in O(1) time.
+     #[must_use]
+     pub fn get_index(&self, index: usize) -> Option<(&JsValue, &V)> {
+-        if let (MapKey::Key(key), Some(value)) = self.map.get_index(index)? {
++        if let (MapKey::Key(key), value) = self.map.get_index(index)? {
+             Some((key, value))
+         } else {
+             None
+@@ -519,7 +500,7 @@ impl<V> OrderedMap<V> {
+     /// Return an iterator over the key-value pairs of the map, in their order
+     pub fn iter(&self) -> impl Iterator<Item = (&JsValue, &V)> {
+         self.map.iter().filter_map(|o| {
+-            if let (MapKey::Key(key), Some(value)) = o {
++            if let (MapKey::Key(key), value) = o {
+                 Some((key, value))
+             } else {
+                 None
+@@ -561,6 +542,28 @@ impl<V> OrderedMap<V> {
+     }
+ }
+
++impl<V: Default> OrderedMap<V> {
++    /// Remove the key-value pair equivalent to `key` and return its value.
++    ///
++    /// Leaves a placeholder so live cursor indices stay stable, preserving insertion order.
++    /// Return `None` if `key` is not in map.
++    ///
++    /// Computes in **O(1)** time (average).
++    pub fn remove(&mut self, key: &JsValue) -> Option<V> {
++        self.remove_tombstone(key)
++    }
++
++    /// Kitesurf: remove by swapping in a placeholder, avoiding an O(n) shift of later entries.
++    #[inline(never)]
++    fn remove_tombstone(&mut self, key: &JsValue) -> Option<V> {
++        let index = self.map.get_index_of(&MapKeyRef(key))?;
++        self.map
++            .insert(MapKey::Empty(self.empty_count), V::default());
++        self.empty_count += 1;
++        self.map.swap_remove_index(index).map(|(_, value)| value)
++    }
++}
++
+ pub(crate) struct MapLock<'a, V: Trace + 'static>(&'a JsObject<OrderedMap<V>>);
+
+ impl<'a, V: Trace + 'static> MapLock<'a, V> {
+diff --git a/src/builtins/object/for_in_iterator.rs b/src/builtins/object/for_in_iterator.rs
+index 7209c4f..c208584 100644
+--- a/src/builtins/object/for_in_iterator.rs
++++ b/src/builtins/object/for_in_iterator.rs
+@@ -21,7 +21,6 @@ use crate::{
+ };
+ use boa_gc::{Finalize, Trace};
+ use rustc_hash::FxHashSet;
+-use std::collections::VecDeque;
+
+ /// Visited keys a linear scan handles before the list is promoted to a set.
+ const VISITED_LINEAR_LIMIT: usize = 16;
+@@ -38,6 +37,7 @@ enum VisitedKeys {
+ impl VisitedKeys {
+     /// Records a key that cannot be yielded; a duplicate is harmless, since the list is only
+     /// searched and the promotion deduplicates.
++    #[inline]
+     fn push(&mut self, key: JsString) {
+         match self {
+             Self::List(keys) => keys.push(key),
+@@ -47,7 +47,16 @@ impl VisitedKeys {
+         }
+     }
+
++    /// Kitesurf: pre-size the linear list for the first object's keys.
++    #[inline]
++    fn reserve(&mut self, additional: usize) {
++        if let Self::List(keys) = self {
++            keys.reserve(additional);
++        }
++    }
++
+     /// Records an enumerable key, returning `false` when it had already been seen.
++    #[inline]
+     fn insert(&mut self, key: JsString) -> bool {
+         match self {
+             Self::List(keys) => {
+@@ -68,6 +77,7 @@ impl VisitedKeys {
+     }
+
+     /// Returns `true` if the key has already been seen.
++    #[inline]
+     fn contains(&self, key: &JsString) -> bool {
+         match self {
+             Self::List(keys) => keys.contains(key),
+@@ -121,7 +131,8 @@ impl ForInKey {
+ pub(crate) struct ForInIterator {
+     object: JsValue,
+     visited_keys: VisitedKeys,
+-    remaining_keys: VecDeque<(ForInKey, Option<bool>)>,
++    /// Queued keys in reverse order; `pop` yields them in enumeration order.
++    remaining_keys: Vec<(ForInKey, Option<bool>)>,
+     /// Kitesurf: dense indexed keys snapshot as a range instead of queued entries.
+     dense_next: u32,
+     dense_end: u32,
+@@ -165,7 +176,7 @@ fn has_ordinary_own_property_enumeration(object: &JsObject) -> bool {
+ /// Kitesurf: snapshot the object's own property keys for `ForInIterator`.
+ #[inline(never)]
+ fn collect_for_in_own_keys(
+-    remaining_keys: &mut VecDeque<QueuedForInKey>,
++    remaining_keys: &mut Vec<QueuedForInKey>,
+     dense_next: &mut u32,
+     dense_end: &mut u32,
+     queued_shape: &mut Option<Shape>,
+@@ -189,9 +200,9 @@ fn collect_for_in_own_keys(
+     *queued_shape = None;
+     let keys = object.__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
+     remaining_keys.reserve(keys.len());
+-    for k in keys {
++    for k in keys.into_iter().rev() {
+         if let Some(key) = ForInKey::from_property_key(k) {
+-            remaining_keys.push_back((key, None));
++            remaining_keys.push((key, None));
+         }
+     }
+     *object_was_visited = true;
+@@ -201,7 +212,7 @@ fn collect_for_in_own_keys(
+ /// Kitesurf: snapshot own keys directly from the property map when it is authoritative.
+ #[inline(never)]
+ fn collect_ordinary_for_in_own_keys(
+-    remaining_keys: &mut VecDeque<QueuedForInKey>,
++    remaining_keys: &mut Vec<QueuedForInKey>,
+     dense_next: &mut u32,
+     dense_end: &mut u32,
+     queued_shape: &mut Option<Shape>,
+@@ -214,48 +225,43 @@ fn collect_ordinary_for_in_own_keys(
+         .shape
+         .as_shared()
+         .map_or(0, |shared| shared.property_count() as usize);
+-    let dense_len = match &*properties.indexed_properties {
+-        IndexedProperties::DenseI32(elements) => elements.len(),
+-        IndexedProperties::DenseF64(elements) => elements.len(),
+-        IndexedProperties::DenseElement(elements) => elements.len(),
+-        IndexedProperties::SparseElement(elements) => {
+-            push_sparse_for_in_indexes(remaining_keys, elements.keys().copied());
+-            0
+-        }
++    let (dense_len, sparse_indexes) = match &*properties.indexed_properties {
++        IndexedProperties::DenseI32(elements) => (elements.len(), None),
++        IndexedProperties::DenseF64(elements) => (elements.len(), None),
++        IndexedProperties::DenseElement(elements) => (elements.len(), None),
++        IndexedProperties::SparseElement(elements) => (0, Some(elements.keys().copied().collect())),
+         IndexedProperties::SparseProperty(elements) => {
+-            push_sparse_for_in_indexes(remaining_keys, elements.keys().copied());
+-            0
++            (0, Some(elements.keys().copied().collect()))
+         }
+     };
+     *dense_next = 0;
+     *dense_end = dense_len.min(u32::MAX as usize) as u32;
+     if let Some(shared) = properties.shape.as_shared() {
+-        if shared_count == 0 {
+-            return;
+-        }
+-        *queued_shape = Some(properties.shape.clone());
+-        remaining_keys.reserve(shared_count);
+-        let table = shared.property_table().inner().borrow();
+-        for (key, slot) in &table.keys[..shared_count] {
+-            match key {
+-                PropertyKey::String(string) => {
+-                    remaining_keys.push_back((
+-                        ForInKey::String(string.clone_ref()),
+-                        Some(slot.attributes.contains(SlotAttributes::ENUMERABLE)),
+-                    ));
+-                }
+-                PropertyKey::Index(index) => {
+-                    remaining_keys.push_back((ForInKey::Index(index.get()), None));
++        if shared_count != 0 {
++            *queued_shape = Some(properties.shape.clone());
++            remaining_keys.reserve(shared_count);
++            let table = shared.property_table().inner().borrow();
++            for (key, slot) in table.keys[..shared_count].iter().rev() {
++                match key {
++                    PropertyKey::String(string) => {
++                        remaining_keys.push((
++                            ForInKey::String(string.clone_ref()),
++                            Some(slot.attributes.contains(SlotAttributes::ENUMERABLE)),
++                        ));
++                    }
++                    PropertyKey::Index(index) => {
++                        remaining_keys.push((ForInKey::Index(index.get()), None));
++                    }
++                    PropertyKey::Symbol(_) => {}
+                 }
+-                PropertyKey::Symbol(_) => {}
+             }
+         }
+     } else if let Some(unique) = properties.shape.as_unique() {
+         let table = unique.property_table().borrow();
+         remaining_keys.reserve(table.keys.len());
+-        for (key, _) in &table.keys {
++        for (key, _) in table.keys.iter().rev() {
+             if let PropertyKey::String(string) = key {
+-                remaining_keys.push_back((
++                remaining_keys.push((
+                     ForInKey::String(string.clone_ref()),
+                     None,
+                 ));
+@@ -264,24 +270,23 @@ fn collect_ordinary_for_in_own_keys(
+     } else {
+         let keys = properties.shape.keys();
+         remaining_keys.reserve(keys.len());
+-        for key in keys {
++        for key in keys.into_iter().rev() {
+             if let Some(key) = ForInKey::from_property_key(key) {
+-                remaining_keys.push_back((key, None));
++                remaining_keys.push((key, None));
+             }
+         }
+     }
++    if let Some(indexes) = sparse_indexes {
++        push_sparse_for_in_indexes(remaining_keys, indexes);
++    }
+ }
+
+ /// Kitesurf: push sparse indexed keys for `for..in` in ascending order.
+ #[inline(never)]
+-fn push_sparse_for_in_indexes(
+-    remaining: &mut VecDeque<QueuedForInKey>,
+-    indexes: impl Iterator<Item = u32>,
+-) {
+-    let mut indexes: Vec<u32> = indexes.collect();
++fn push_sparse_for_in_indexes(remaining: &mut Vec<QueuedForInKey>, mut indexes: Vec<u32>) {
+     indexes.sort_unstable();
+-    for index in indexes {
+-        remaining.push_back((ForInKey::Index(index), None));
++    for index in indexes.into_iter().rev() {
++        remaining.push((ForInKey::Index(index), None));
+     }
+ }
+
+@@ -435,14 +440,14 @@ fn for_in_accept_visited_key(
+ fn pop_for_in_key(
+     dense_next: &mut u32,
+     dense_end: u32,
+-    remaining_keys: &mut VecDeque<QueuedForInKey>,
++    remaining_keys: &mut Vec<QueuedForInKey>,
+ ) -> Option<QueuedForInKey> {
+     if *dense_next < dense_end {
+         let index = *dense_next;
+         *dense_next += 1;
+         return Some((ForInKey::Index(index), None));
+     }
+-    remaining_keys.pop_front()
++    remaining_keys.pop()
+ }
+
+ /// Kitesurf: cached own-property enumerability for a shared-shape table key.
+@@ -486,7 +491,7 @@ impl ForInIterator {
+         Self {
+             object,
+             visited_keys: VisitedKeys::List(Vec::new()),
+-            remaining_keys: VecDeque::default(),
++            remaining_keys: Vec::new(),
+             dense_next: 0,
+             dense_end: 0,
+             queued_shape: None,
+@@ -574,6 +579,11 @@ impl ForInIterator {
+                         queued_shape,
+                         current,
+                     );
++                    if !*check_visited {
++                        visited_keys.reserve(
++                            remaining_keys.len() + (*dense_end - *dense_next) as usize,
++                        );
++                    }
+                     *object_was_visited = true;
+                 }
+                 while let Some((key, cached)) =
+@@ -592,12 +602,16 @@ impl ForInIterator {
+                         continue;
+                     }
+                     let key_string = key.into_js_string();
+-                    if !for_in_accept_visited_key(
+-                        visited_keys,
+-                        *check_visited,
+-                        key_string.clone_ref(),
+-                    ) {
+-                        continue;
++                    if *check_visited {
++                        if !for_in_accept_visited_key(
++                            visited_keys,
++                            true,
++                            key_string.clone_ref(),
++                        ) {
++                            continue;
++                        }
++                    } else {
++                        visited_keys.push(key_string.clone_ref());
+                     }
+                     return Ok(JsValue::from(key_string));
+                 }
+@@ -662,6 +676,7 @@ impl ForInIterator {
+                     *queued_shape = None;
+                     remaining_keys.extend(
+                         keys.into_iter()
++                            .rev()
+                             .map(|key| (ForInKey::String(key), None)),
+                     );
+                     *object_was_visited = true;
+diff --git a/src/builtins/object/mod.rs b/src/builtins/object/mod.rs
+index 5cedaa6..1bd2857 100644
+--- a/src/builtins/object/mod.rs
++++ b/src/builtins/object/mod.rs
+@@ -323,19 +323,19 @@ struct OwnStringCollector {
+ }
+
+ impl OwnStringCollector {
+-    #[inline]
++    #[inline(always)]
+     fn is_key_only(&self) -> bool {
+         self.kind == OwnStringKind::Key
+     }
+
+     /// Kitesurf: push an indexed property's key.
+-    #[inline]
++    #[inline(always)]
+     fn push_indexed_key(&mut self, index: u32) {
+         self.out.push(indexed_string_key(index));
+     }
+
+     /// Kitesurf: push an indexed property for `values` or `entries`.
+-    #[inline]
++    #[inline(always)]
+     fn push_indexed_value(&mut self, index: u32, value: JsValue) {
+         match self.kind {
+             OwnStringKind::Key => self.push_indexed_key(index),
+@@ -348,13 +348,13 @@ impl OwnStringCollector {
+     }
+
+     /// Kitesurf: push a named property's key.
+-    #[inline]
++    #[inline(always)]
+     fn push_named_key(&mut self, key: &PropertyKey) {
+         self.out.push(string_key_value(key));
+     }
+
+     /// Kitesurf: push a named property for `values` or `entries`.
+-    #[inline]
++    #[inline(always)]
+     fn push_named_value(&mut self, key: &PropertyKey, value: JsValue) {
+         match self.kind {
+             OwnStringKind::Key => self.push_named_key(key),
+@@ -367,7 +367,7 @@ impl OwnStringCollector {
+     }
+
+     /// Kitesurf: defer entry-array allocation until after the property table borrow.
+-    #[inline]
++    #[inline(always)]
+     fn push_entry(&mut self, key: JsValue, value: JsValue) {
+         self.out.push(key);
+         self.out.push(value);
+@@ -375,7 +375,7 @@ impl OwnStringCollector {
+ }
+
+ /// Kitesurf: string-key `JsValue` cloned from a property key.
+-#[inline]
++#[inline(always)]
+ fn string_key_value(key: &PropertyKey) -> JsValue {
+     match key {
+         PropertyKey::String(string) => JsValue::from(string.clone_ref()),
+diff --git a/src/builtins/regexp/fast_engine.rs b/src/builtins/regexp/fast_engine.rs
+index 582de53..818b9de 100644
+--- a/src/builtins/regexp/fast_engine.rs
++++ b/src/builtins/regexp/fast_engine.rs
+@@ -203,11 +203,15 @@ struct ClassSpec {
+ }
+
+ impl ClassSpec {
++    #[inline(always)]
++    fn contains_byte(&self, byte: u8) -> bool {
++        self.bits[usize::from(byte >> 3)] & (1 << (byte & 7)) != 0
++    }
++
+     #[inline]
+     fn contains(&self, unit: u16) -> bool {
+         if unit <= 0xFF {
+-            let byte = unit as u8;
+-            self.bits[usize::from(byte >> 3)] & (1 << (byte & 7)) != 0
++            self.contains_byte(unit as u8)
+         } else {
+             self.high
+                 .binary_search_by(|&(start, end)| {
+@@ -1351,6 +1355,8 @@ impl PackedCaptures {
+ trait Text {
+     fn len(&self) -> u32;
+     fn at(&self, index: u32) -> u16;
++    /// Kitesurf: longest run of `class` members starting at `start`, bounded by `limit`.
++    fn match_class_run(&self, class: &ClassSpec, start: u32, limit: u32) -> u32;
+ }
+
+ struct Bytes<'a>(&'a [u8]);
+@@ -1365,6 +1371,22 @@ impl Text for Bytes<'_> {
+     fn at(&self, index: u32) -> u16 {
+         u16::from(self.0[index as usize])
+     }
++
++    #[inline(always)]
++    fn match_class_run(&self, class: &ClassSpec, start: u32, limit: u32) -> u32 {
++        if start >= limit {
++            return start;
++        }
++        let bytes = &self.0[start as usize..limit as usize];
++        let mut count = 0u32;
++        for &byte in bytes {
++            if !class.contains_byte(byte) {
++                break;
++            }
++            count += 1;
++        }
++        start + count
++    }
+ }
+
+ struct Units<'a>(&'a [u16]);
+@@ -1379,6 +1401,22 @@ impl Text for Units<'_> {
+     fn at(&self, index: u32) -> u16 {
+         self.0[index as usize]
+     }
++
++    #[inline(always)]
++    fn match_class_run(&self, class: &ClassSpec, start: u32, limit: u32) -> u32 {
++        if start >= limit {
++            return start;
++        }
++        let units = &self.0[start as usize..limit as usize];
++        let mut count = 0u32;
++        for &unit in units {
++            if !class.contains(unit) {
++                break;
++            }
++            count += 1;
++        }
++        start + count
++    }
+ }
+
+ #[derive(Debug, Clone, Copy)]
+@@ -1582,10 +1620,63 @@ impl<T: Text> Runner<'_, T> {
+         greedy: bool,
+     ) -> Result<Option<(u32, u32)>, ()> {
+         let end = self.input.len();
++        let class = match atom {
++            Atom::Class(idx) => Some(&self.prog.classes[usize::from(idx)]),
++            Atom::Char { .. } => None,
++        };
++        if let Some(class) = class {
++            if greedy {
++                let limit = pos.saturating_add(max).min(end);
++                let cur = self.input.match_class_run(class, pos, limit);
++                let count = cur - pos;
++                if count < min {
++                    return Ok(None);
++                }
++                if count > min {
++                    let undo = self.scratch.undo.len() as u32;
++                    self.push_choice(Choice::Loop1Greedy {
++                        pc,
++                        start: pos,
++                        k: count - 1,
++                        undo,
++                    })?;
++                }
++                return Ok(Some((pc + 1, cur)));
++            }
++            let min_limit = pos.saturating_add(min).min(end);
++            let cur = self.input.match_class_run(class, pos, min_limit);
++            let count = cur - pos;
++            if count < min {
++                return Ok(None);
++            }
++            if count < max
++                && cur < end
++                && self.input.match_class_run(class, cur, cur + 1) > cur
++            {
++                let undo = self.scratch.undo.len() as u32;
++                self.push_choice(Choice::Loop1Lazy {
++                    pc,
++                    start: pos,
++                    k: count,
++                    undo,
++                })?;
++            }
++            return Ok(Some((pc + 1, cur)));
++        }
++        let Atom::Char { unit, fold } = atom else {
++            unreachable!("class atoms returned above");
++        };
++        let matches = |value: u16| {
++            if fold {
++                fold_unit(value) == unit
++            } else {
++                value == unit
++            }
++        };
+         if greedy {
+             let mut count = 0u32;
+             let mut cur = pos;
+-            while count < max && cur < end && atom.matches(self.prog, self.input.at(cur)) {
++            while count < max && cur < end && matches(self.input.at(cur)) {
+                 cur += 1;
+                 count += 1;
+             }
+@@ -1606,13 +1697,13 @@ impl<T: Text> Runner<'_, T> {
+             let mut cur = pos;
+             let mut count = 0u32;
+             while count < min {
+-                if cur >= end || !atom.matches(self.prog, self.input.at(cur)) {
++                if cur >= end || !matches(self.input.at(cur)) {
+                     return Ok(None);
+                 }
+                 cur += 1;
+                 count += 1;
+             }
+-            if count < max && cur < end && atom.matches(self.prog, self.input.at(cur)) {
++            if count < max && cur < end && matches(self.input.at(cur)) {
+                 let undo = self.scratch.undo.len() as u32;
+                 self.push_choice(Choice::Loop1Lazy {
+                     pc,
+diff --git a/src/builtins/regexp/mod.rs b/src/builtins/regexp/mod.rs
+index 00d65dd..05558dd 100644
+--- a/src/builtins/regexp/mod.rs
++++ b/src/builtins/regexp/mod.rs
+@@ -5016,6 +5016,15 @@ fn named_groups_object(
+     Ok(groups.into())
+ }
+
++/// Kitesurf: one capture argument for a replacer call.
++#[inline]
++fn replacer_capture(source: &JsString, match_value: &MatchValue, index: usize) -> JsValue {
++    match match_value.capture(index) {
++        Some(range) => match_substring(source, range.start, range.end).into(),
++        None => JsValue::undefined(),
++    }
++}
++
+ /// Kitesurf: calls a functional replacer with one match's arguments and returns its string.
+ #[inline(never)]
+ fn call_replacer(
+@@ -5038,18 +5047,52 @@ fn call_replacer(
+         return value.to_string(context);
+     }
+     if capture_count <= 4 && named_groups.is_none() {
+-        let mut args = [const { JsValue::undefined() }; 7];
+-        args[0] = match_substring(source, start, end).into();
+-        for index in 0..capture_count {
+-            args[index + 1] = match match_value.capture(index) {
+-                Some(range) => match_substring(source, range.start, range.end).into(),
+-                None => JsValue::undefined(),
+-            };
+-        }
+-        let tail = capture_count + 1;
+-        args[tail] = start.into();
+-        args[tail + 1] = source.clone_ref().into();
+-        let value = callable.call(&JsValue::undefined(), &args[..tail + 2], context)?;
++        let matched: JsValue = match_substring(source, start, end).into();
++        let value = match capture_count {
++            1 => {
++                let args: [JsValue; 4] = [
++                    matched,
++                    replacer_capture(source, match_value, 0),
++                    start.into(),
++                    source.clone_ref().into(),
++                ];
++                callable.call_with_owned_args(JsValue::undefined(), args, context)?
++            }
++            2 => {
++                let args: [JsValue; 5] = [
++                    matched,
++                    replacer_capture(source, match_value, 0),
++                    replacer_capture(source, match_value, 1),
++                    start.into(),
++                    source.clone_ref().into(),
++                ];
++                callable.call_with_owned_args(JsValue::undefined(), args, context)?
++            }
++            3 => {
++                let args: [JsValue; 6] = [
++                    matched,
++                    replacer_capture(source, match_value, 0),
++                    replacer_capture(source, match_value, 1),
++                    replacer_capture(source, match_value, 2),
++                    start.into(),
++                    source.clone_ref().into(),
++                ];
++                callable.call_with_owned_args(JsValue::undefined(), args, context)?
++            }
++            4 => {
++                let args: [JsValue; 7] = [
++                    matched,
++                    replacer_capture(source, match_value, 0),
++                    replacer_capture(source, match_value, 1),
++                    replacer_capture(source, match_value, 2),
++                    replacer_capture(source, match_value, 3),
++                    start.into(),
++                    source.clone_ref().into(),
++                ];
++                callable.call_with_owned_args(JsValue::undefined(), args, context)?
++            }
++            _ => unreachable!("capture_count is at most 4"),
++        };
+         return value.to_string(context);
+     }
+     call_replacer_with_captures(source, start, end, match_value, named_groups, callable, context)
+diff --git a/src/builtins/set/set_iterator.rs b/src/builtins/set/set_iterator.rs
+index 537bc45..cab205d 100644
+--- a/src/builtins/set/set_iterator.rs
++++ b/src/builtins/set/set_iterator.rs
+@@ -196,7 +196,7 @@ impl SetIterator {
+                 let item = match element {
+                     NextElement::Single(element) => element,
+                     NextElement::Pair(first, second) => {
+-                        Array::create_array_from_list([first, second], context).into()
++                        Array::create_array_from_pair(first, second, context).into()
+                     }
+                 };
+                 set_iterator.iterated_set = Some(obj);
