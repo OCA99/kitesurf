@@ -1,0 +1,540 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 13:40:26 +0000
+Subject: [PATCH] proxy,numeric: run numeric loops over active host index
+ leases
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/proxy/mod.rs |  90 ++++++++++
+ src/vm/numeric.rs         | 360 +++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 446 insertions(+), 4 deletions(-)
+
+diff --git a/src/builtins/proxy/mod.rs b/src/builtins/proxy/mod.rs
+index 59f1ac3..70d7189 100644
+--- a/src/builtins/proxy/mod.rs
++++ b/src/builtins/proxy/mod.rs
+@@ -44,6 +44,32 @@ use std::cell::Cell;
+ use std::fmt;
+ use std::ptr;
+
++/// Element coercion kind for an active host numeric index lease.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum HostIndexKind {
++    F32,
++    F64,
++    I32,
++    U32,
++    U8,
++    I8,
++    U16,
++    I16,
++    Uint8Clamped,
++    DenseArray,
++}
++
++/// Borrowed mutable slice of one leased host numeric array for a pure numeric loop.
++pub struct HostNumericLease<'a> {
++    pub vals: &'a mut [f64],
++    pub kind: HostIndexKind,
++    pub dirty: &'a mut bool,
++}
++
++/// Callback granting temporary mutable access to active host numeric index leases.
++pub type HostWithNumericLeasesFn =
++    fn(&[&JsObject], &mut dyn FnMut(&mut [HostNumericLease<'_>])) -> bool;
++
+ /// Direct Rust callbacks attached as `JsData` to an embedder's Proxy handler so hot
+ /// proxy operations avoid handler property lookup, key stringification and call frames.
+ #[derive(Clone, Copy, Default)]
+@@ -99,6 +125,8 @@ pub struct HostProxyTraps {
+     pub for_in_keys: Option<fn(&JsObject, &mut Context) -> JsResult<Option<Vec<JsString>>>>,
+     /// Optional mutation epoch guarding a `for_in_keys` snapshot against mid-loop deletes.
+     pub for_in_epoch: Option<fn() -> u32>,
++    /// Optional direct slice access to active host numeric index leases for numeric loops.
++    pub with_numeric_leases: Option<HostWithNumericLeasesFn>,
+ }
+
+ impl fmt::Debug for HostProxyTraps {
+@@ -1130,6 +1158,68 @@ pub(crate) fn try_host_proxy_set_index(
+     }
+ }
+
++/// Whether `obj` is a non-revoked host proxy with `with_numeric_leases` and an
++/// index-invariant-free target.
++#[inline]
++pub(crate) fn is_host_numeric_proxy(obj: &JsObject) -> bool {
++    let Some(proxy) = obj.downcast_ref::<Proxy>() else {
++        return false;
++    };
++    let Some((target, handler)) = proxy.target_and_handler_ref() else {
++        return false;
++    };
++    handler
++        .downcast_ref::<HostProxyTraps>()
++        .is_some_and(|traps| traps.with_numeric_leases.is_some())
++        && host_proxy_index_invariant_free(target)
++}
++
++/// Runs `f` over active host numeric index leases for every proxy in `objs`.
++/// Returns `None` if any object is not an invariant-free host proxy with the same
++/// callback or if the host declines because a lease is missing, non-numeric, or aliased.
++#[inline(never)]
++pub(crate) fn try_with_host_numeric_leases<R>(
++    objs: &[JsObject],
++    f: impl FnOnce(&mut [HostNumericLease<'_>]) -> R,
++) -> Option<R> {
++    if objs.is_empty() || objs.len() > 8 {
++        return None;
++    }
++    let mut callback: Option<HostWithNumericLeasesFn> = None;
++    let mut targets = arrayvec::ArrayVec::<JsObject, 8>::new();
++    for obj in objs {
++        let proxy = obj.downcast_ref::<Proxy>()?;
++        let (target, handler) = proxy.target_and_handler_ref()?;
++        let cb = handler
++            .downcast_ref::<HostProxyTraps>()?
++            .with_numeric_leases?;
++        if let Some(prev) = callback {
++            if !ptr::fn_addr_eq(prev, cb) {
++                return None;
++            }
++        } else {
++            callback = Some(cb);
++        }
++        if !host_proxy_index_invariant_free(target) {
++            return None;
++        }
++        targets.push(target.clone());
++    }
++    let cb = callback?;
++    let mut target_refs = arrayvec::ArrayVec::<&JsObject, 8>::new();
++    for t in &targets {
++        target_refs.push(t);
++    }
++    let mut f = Some(f);
++    let mut out = None;
++    let ok = cb(target_refs.as_slice(), &mut |leases| {
++        if let Some(run) = f.take() {
++            out = Some(run(leases));
++        }
++    });
++    if ok { out } else { None }
++}
++
+ /// Whether a host proxy's target leaves the `for..in` proxy invariants vacuous.
+ /// An extensible ordinary target with no own properties accepts any `ownKeys`,
+ /// `getOwnPropertyDescriptor` and `getPrototypeOf` result.
+diff --git a/src/vm/numeric.rs b/src/vm/numeric.rs
+index e147893..7835d80 100644
+--- a/src/vm/numeric.rs
++++ b/src/vm/numeric.rs
+@@ -960,11 +960,14 @@ impl Plan {
+         Some(index)
+     }
+
+-    // Arrays, ordinary objects and supported TypedArray views can back
+-    // numeric indexed steps. One object gets one slot for all its aliases.
++    // Arrays, ordinary objects, supported TypedArray views, and leased host
++    // numeric proxies can back numeric indexed steps. One object gets one slot.
+     #[inline(never)]
+     fn array_val(&mut self, obj: JsObject, source: u8) -> u8 {
+-        if !has_ordinary_get_own_property(&obj) && !is_supported_typed_array(&obj) {
++        if !has_ordinary_get_own_property(&obj)
++            && !is_supported_typed_array(&obj)
++            && !crate::builtins::proxy::is_host_numeric_proxy(&obj)
++        {
+             return NONE;
+         }
+         if let Some(pos) = self.arrays.iter().position(|a| JsObject::equals(a, &obj)) {
+@@ -994,7 +997,10 @@ impl Plan {
+         {
+             return Some(existing.slot);
+         }
+-        if !has_ordinary_get_own_property(&obj) && !is_supported_typed_array(&obj) {
++        if !has_ordinary_get_own_property(&obj)
++            && !is_supported_typed_array(&obj)
++            && !crate::builtins::proxy::is_host_numeric_proxy(&obj)
++        {
+             return None;
+         }
+         if self.arrays.len() >= ARRAYS
+@@ -2807,6 +2813,7 @@ impl Plan {
+             if source == NAME_ARRAY
+                 && !has_ordinary_get_own_property(&obj)
+                 && !is_supported_typed_array(&obj)
++                && !crate::builtins::proxy::is_host_numeric_proxy(&obj)
+             {
+                 return None;
+             }
+@@ -3530,6 +3537,45 @@ impl NumericArraySlot for TypedIntSlot<'_> {
+     }
+ }
+
++struct HostNumericSlot<'a> {
++    vals: &'a mut [f64],
++    kind: crate::builtins::proxy::HostIndexKind,
++    dirty: Option<&'a mut bool>,
++}
++
++impl NumericArraySlot for HostNumericSlot<'_> {
++    const FUSE_SUM: bool = true;
++
++    #[inline(always)]
++    fn load(&self, i: usize) -> Option<f64> {
++        self.vals.get(i).copied()
++    }
++
++    #[inline(always)]
++    fn store(&mut self, i: usize, x: f64) -> bool {
++        use crate::builtins::proxy::HostIndexKind;
++        let Some(dst) = self.vals.get_mut(i) else {
++            return false;
++        };
++        let coerced = match self.kind {
++            HostIndexKind::F32 => f64::from(x as f32),
++            HostIndexKind::F64 | HostIndexKind::DenseArray => x,
++            HostIndexKind::I32 => f64::from(i32_arg(x)),
++            HostIndexKind::U32 => f64::from(i32_arg(x) as u32),
++            HostIndexKind::U8 => f64::from(i32_arg(x) as u8),
++            HostIndexKind::I8 => f64::from(i32_arg(x) as i8),
++            HostIndexKind::U16 => f64::from(i32_arg(x) as u16),
++            HostIndexKind::I16 => f64::from(i32_arg(x) as i16),
++            HostIndexKind::Uint8Clamped => f64::from(x.round_ties_even() as u8),
++        };
++        *dst = coerced;
++        if let Some(dirty) = self.dirty.as_deref_mut() {
++            *dirty = true;
++        }
++        true
++    }
++}
++
+ #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+ mod unit_simd {
+     use super::*;
+@@ -6685,6 +6731,45 @@ fn run_mixed_guards(
+     )
+ }
+
++#[inline(never)]
++fn run_host_proxy_guards(
++    arrays: &[JsObject],
++    steps: &[Step],
++    values: &mut [f64; VALUE_SLOTS],
++    budget: u64,
++    two_d_prefix: u8,
++) -> Option<ExecOutcome> {
++    use crate::builtins::proxy::HostIndexKind;
++    crate::builtins::proxy::try_with_host_numeric_leases(arrays, |leases| {
++        if leases.len() != arrays.len() {
++            return None;
++        }
++        let mut slots: [HostNumericSlot<'_>; ARRAYS] = std::array::from_fn(|_| HostNumericSlot {
++            vals: &mut [],
++            kind: HostIndexKind::DenseArray,
++            dirty: None,
++        });
++        for (slot, lease) in slots.iter_mut().zip(leases.iter_mut()) {
++            slot.vals = lease.vals;
++            slot.kind = lease.kind;
++            slot.dirty = Some(lease.dirty);
++        }
++        if two_d_prefix != 0 {
++            return Some(exec_steps_2d(steps, values, &mut slots, budget, two_d_prefix));
++        }
++        if let Some(outcome) = counted_body(steps, values, &mut slots, budget) {
++            return Some(outcome);
++        }
++        Some(exec_steps_typed::<HostNumericSlot<'_>>(
++            steps,
++            values,
++            &mut slots,
++            budget,
++        ))
++    })
++    .flatten()
++}
++
+ // Keeps the guarded element slices and their borrow guards out of
+ // `execute`'s frame, so a rejected loop pays no stack cost.
+ #[inline(never)]
+@@ -6700,6 +6785,9 @@ fn run_guarded(exec: &mut Exec<'_>, steps: &[Step], budget: u64) -> Option<ExecO
+     let i32_masks = exec.i32_masks;
+     let two_d_prefix = exec.two_d_prefix;
+     if typed == 0 {
++        if !arrays.is_empty() && arrays.iter().all(|o| o.is::<crate::builtins::proxy::Proxy>()) {
++            return run_host_proxy_guards(arrays, steps, values, budget, two_d_prefix);
++        }
+         run_object_guards(arrays, steps, values, budget, i32_masks, two_d_prefix)
+     } else if typed == arrays.len() {
+         run_typed_guards(arrays, buffers, steps, values, budget, i32_masks, two_d_prefix)
+@@ -14213,4 +14301,268 @@ mod tests {
+             .expect("matrix helpers should evaluate");
+         assert_eq!(result.as_boolean(), Some(true));
+     }
++
++    #[test]
++    fn host_numeric_lease_loop_coerces_and_deopts_on_oob() {
++        use crate::builtins::proxy::{HostIndexKind, HostNumericLease, HostProxyTraps, Proxy};
++        use std::cell::{Cell, RefCell};
++
++        struct LeaseState {
++            f32_target: usize,
++            arr_target: usize,
++            f32_vals: Vec<f64>,
++            arr_vals: Vec<f64>,
++            f32_dirty: bool,
++            arr_dirty: bool,
++            lease_calls: u32,
++            trap_gets: u32,
++            trap_sets: u32,
++        }
++
++        thread_local! {
++            static STATE: RefCell<Option<LeaseState>> = const { RefCell::new(None) };
++            static DECLINE: Cell<bool> = const { Cell::new(false) };
++        }
++
++        fn trap_get_idx(
++            target: &JsObject,
++            idx: u32,
++            _recv: &JsValue,
++            _ctx: &mut Context,
++        ) -> crate::JsResult<JsValue> {
++            let addr = target.as_ref() as *const _ as usize;
++            STATE.with(|s| {
++                let mut g = s.borrow_mut();
++                let st = g.as_mut().unwrap();
++                st.trap_gets += 1;
++                let vals = if addr == st.f32_target {
++                    &st.f32_vals
++                } else {
++                    &st.arr_vals
++                };
++                Ok(vals
++                    .get(idx as usize)
++                    .copied()
++                    .map_or(JsValue::undefined(), JsValue::from))
++            })
++        }
++
++        fn trap_set_idx(
++            target: &JsObject,
++            idx: u32,
++            val: &JsValue,
++            _recv: &JsValue,
++            _ctx: &mut Context,
++        ) -> crate::JsResult<bool> {
++            let addr = target.as_ref() as *const _ as usize;
++            STATE.with(|s| {
++                let mut g = s.borrow_mut();
++                let st = g.as_mut().unwrap();
++                st.trap_sets += 1;
++                let n = val.as_number().unwrap_or(f64::NAN);
++                if addr == st.f32_target {
++                    if let Some(slot) = st.f32_vals.get_mut(idx as usize) {
++                        *slot = f64::from(n as f32);
++                        st.f32_dirty = true;
++                    }
++                } else if let Some(slot) = st.arr_vals.get_mut(idx as usize) {
++                    *slot = n;
++                    st.arr_dirty = true;
++                }
++                Ok(true)
++            })
++        }
++
++        fn with_leases(
++            targets: &[&JsObject],
++            f: &mut dyn FnMut(&mut [HostNumericLease<'_>]),
++        ) -> bool {
++            if DECLINE.with(Cell::get) {
++                return false;
++            }
++            STATE.with(|s| {
++                let mut g = s.borrow_mut();
++                let Some(st) = g.as_mut() else {
++                    return false;
++                };
++                if targets.len() != 2 {
++                    return false;
++                }
++                let a0 = targets[0].as_ref() as *const _ as usize;
++                let a1 = targets[1].as_ref() as *const _ as usize;
++                let (f32_first, ok) = if a0 == st.f32_target && a1 == st.arr_target {
++                    (true, true)
++                } else if a0 == st.arr_target && a1 == st.f32_target {
++                    (false, true)
++                } else {
++                    (false, false)
++                };
++                if !ok {
++                    return false;
++                }
++                st.lease_calls += 1;
++                let LeaseState {
++                    f32_vals,
++                    arr_vals,
++                    f32_dirty,
++                    arr_dirty,
++                    ..
++                } = st;
++                let mut leases = if f32_first {
++                    [
++                        HostNumericLease {
++                            vals: f32_vals.as_mut_slice(),
++                            kind: HostIndexKind::F32,
++                            dirty: f32_dirty,
++                        },
++                        HostNumericLease {
++                            vals: arr_vals.as_mut_slice(),
++                            kind: HostIndexKind::DenseArray,
++                            dirty: arr_dirty,
++                        },
++                    ]
++                } else {
++                    [
++                        HostNumericLease {
++                            vals: arr_vals.as_mut_slice(),
++                            kind: HostIndexKind::DenseArray,
++                            dirty: arr_dirty,
++                        },
++                        HostNumericLease {
++                            vals: f32_vals.as_mut_slice(),
++                            kind: HostIndexKind::F32,
++                            dirty: f32_dirty,
++                        },
++                    ]
++                };
++                f(&mut leases);
++                true
++            })
++        }
++
++        let mut context = Context::builder().build().expect("context should build");
++        let f32_target = JsObject::with_object_proto(context.intrinsics());
++        let arr_target = JsObject::with_object_proto(context.intrinsics());
++        let handler = JsObject::from_proto_and_data(
++            Some(context.intrinsics().constructors().object().prototype()),
++            HostProxyTraps {
++                get_index: Some(trap_get_idx),
++                set_index: Some(trap_set_idx),
++                with_numeric_leases: Some(with_leases),
++                ..HostProxyTraps::default()
++            },
++        );
++        let f32_proxy = Proxy::from_target_and_handler(f32_target.clone(), handler.clone(), &mut context);
++        let arr_proxy = Proxy::from_target_and_handler(arr_target.clone(), handler, &mut context);
++        STATE.with(|s| {
++            *s.borrow_mut() = Some(LeaseState {
++                f32_target: f32_target.as_ref() as *const _ as usize,
++                arr_target: arr_target.as_ref() as *const _ as usize,
++                f32_vals: (0..16).map(|i| f64::from(i) + 0.5).collect(),
++                arr_vals: (0..16).map(|i| f64::from(i * 3 + 1)).collect(),
++                f32_dirty: false,
++                arr_dirty: false,
++                lease_calls: 0,
++                trap_gets: 0,
++                trap_sets: 0,
++            });
++        });
++        context
++            .register_global_property(js_string!("hf32"), f32_proxy, crate::property::Attribute::all())
++            .unwrap();
++        context
++            .register_global_property(js_string!("harr"), arr_proxy, crate::property::Attribute::all())
++            .unwrap();
++
++        let sum = context
++            .eval(Source::from_bytes(
++                r#"
++                (function () {
++                    let sum = 0;
++                    for (let i = 0; i < 40; i++) {
++                        let acc = 0;
++                        for (let j = 0; j < 16; j++) {
++                            const v = hf32[j];
++                            const a = harr[j];
++                            hf32[j] = v + 0.1;
++                            acc += v + a;
++                        }
++                        sum = (sum + (acc | 0)) | 0;
++                    }
++                    return sum;
++                })()
++                "#,
++            ))
++            .expect("host numeric loop should evaluate")
++            .as_number()
++            .unwrap();
++
++        let mut ref_f32: Vec<f32> = (0..16).map(|i| i as f32 + 0.5).collect();
++        let ref_arr: Vec<f64> = (0..16).map(|i| (i * 3 + 1) as f64).collect();
++        let mut ref_sum: i32 = 0;
++        for _ in 0..40 {
++            let mut acc = 0.0_f64;
++            for j in 0..16 {
++                let v = f64::from(ref_f32[j]);
++                let a = ref_arr[j];
++                ref_f32[j] = (v + 0.1) as f32;
++                acc += v + a;
++            }
++            ref_sum = ref_sum.wrapping_add(i32_arg(acc));
++        }
++        assert_eq!(sum, f64::from(ref_sum));
++
++        STATE.with(|s| {
++            let g = s.borrow();
++            let st = g.as_ref().unwrap();
++            assert!(st.lease_calls > 0, "numeric loop must use host lease path");
++            assert!(st.f32_dirty, "written lease must be marked dirty");
++            assert!(!st.arr_dirty, "read-only lease must stay clean");
++            assert!(
++                st.trap_gets < 100 && st.trap_sets < 50,
++                "most iterations must bypass proxy traps (gets={} sets={})",
++                st.trap_gets,
++                st.trap_sets
++            );
++            for j in 0..16 {
++                assert_eq!(
++                    st.f32_vals[j].to_bits(),
++                    f64::from(ref_f32[j]).to_bits(),
++                    "f32 lane {j} mismatch"
++                );
++            }
++        });
++
++        // OOB read must deopt cleanly and observe undefined from trap_get_idx.
++        let oob = context
++            .eval(Source::from_bytes(
++                r#"
++                (function () {
++                    let sawUndef = 0;
++                    for (let j = 0; j < 18; j++) {
++                        const v = hf32[j];
++                        const a = harr[j];
++                        if (v === undefined && a === undefined) sawUndef++;
++                    }
++                    return sawUndef;
++                })()
++                "#,
++            ))
++            .expect("oob loop should evaluate")
++            .as_number()
++            .unwrap();
++        assert_eq!(oob, 2.0);
++
++        // Negative control: own indexed property on target disqualifies invariant-free fast path.
++        f32_target
++            .set(0u32, 99, false, &mut context)
++            .expect("set own index on target");
++        assert!(!crate::builtins::proxy::is_host_numeric_proxy(
++            &context
++                .eval(Source::from_bytes("hf32"))
++                .unwrap()
++                .as_object()
++                .unwrap()
++        ));
++    }
+ }

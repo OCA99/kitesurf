@@ -3300,7 +3300,7 @@ fn pin(v: JsValue) -> u64 {
 }
 
 #[inline]
-fn fast_v8_slot(handle: u64) -> Option<u32> {
+pub(super) fn fast_v8_slot(handle: u64) -> Option<u32> {
     if HAS_WEAK_V8.with(Cell::get) && cc_weak_state(handle).is_some() {
         return None;
     }
@@ -4881,7 +4881,7 @@ fn read_v8_handle(target: &JsObject, ctx: &mut Context) -> Option<u64> {
 // borrow of the proxy that owns `target` may read them; the sentinel read takes `target`'s
 // borrow only through `try_borrow`, so a held borrow falls to the slow path, never a panic.
 #[inline]
-fn read_v8_handle_slots(target: &JsObject) -> Option<u64> {
+pub(super) fn read_v8_handle_slots(target: &JsObject) -> Option<u64> {
     if let Some(release) = target.downcast_ref::<KsV8Release>() {
         return Some(release.handle);
     }
@@ -8801,6 +8801,7 @@ fn make_proxy_handler(callable: bool, proto: &Option<JsObject>) -> JsObject {
             set_index: Some(host_trap_set_index_direct),
             for_in_keys: Some(host_trap_for_in_keys),
             for_in_epoch: Some(boa_to_v8_for_in_epoch),
+            with_numeric_leases: Some(super::index_lease::with_numeric_leases),
         },
     )
 }

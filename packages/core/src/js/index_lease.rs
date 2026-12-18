@@ -11,15 +11,17 @@
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use boa_engine::builtins::proxy::{HostIndexKind, HostNumericLease};
 use boa_engine::value::JsVariant;
-use boa_engine::{Context, JsResult, JsValue as BoaValue};
+use boa_engine::{Context, JsObject, JsResult, JsValue as BoaValue};
 
 use super::boa_bridge::{
-    boa_lease_mark_dirty, boa_to_v8_epoch, index_leases_live, mark_index_lease_live, ret_meta_load,
-    v8_arr_writeback, v8_index_snapshot, v8_ta_writeback, weak_boa_cached_value, with_v8_lease,
+    boa_lease_mark_dirty, boa_to_v8_epoch, fast_v8_slot, index_leases_live, mark_index_lease_live,
+    read_v8_handle_slots, ret_meta_load, v8_arr_writeback, v8_index_snapshot, v8_ta_writeback,
+    weak_boa_cached_value, with_v8_lease,
 };
 
-const IDX_LEASE_SLOTS: usize = 16;
+const IDX_LEASE_SLOTS: usize = 64;
 pub(crate) const IDX_LEASE_MAX: usize = 256;
 pub(crate) const IDX_KIND_F32: u8 = 1;
 pub(crate) const IDX_KIND_I32: u8 = 2;
@@ -41,6 +43,12 @@ pub(crate) fn buf_ptr() -> usize {
     BRIDGE_IDX_BUF.as_ptr() as usize
 }
 
+enum IdxLeaseData {
+    Empty,
+    Numbers(Box<[f64]>),
+    WeakObjs(Box<[u64]>),
+}
+
 struct IdxLeaseSlot {
     slot: u32,
     epoch: u32,
@@ -50,7 +58,7 @@ struct IdxLeaseSlot {
     dirty: bool,
     hits: u32,
     cooldown: u8,
-    vals: Box<[u64]>,
+    data: IdxLeaseData,
 }
 
 struct IdxLeaseTable {
@@ -67,6 +75,24 @@ impl IdxLeaseTable {
 thread_local! {
     static IDX_LEASES: RefCell<IdxLeaseTable> = const { RefCell::new(IdxLeaseTable::new()) };
     static IDX_LIVE: Cell<bool> = const { Cell::new(false) };
+    static IDX_DIRTY: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn idx_kind_to_host(kind: u8) -> Option<HostIndexKind> {
+    match kind {
+        IDX_KIND_F32 => Some(HostIndexKind::F32),
+        IDX_KIND_F64 => Some(HostIndexKind::F64),
+        IDX_KIND_I32 => Some(HostIndexKind::I32),
+        IDX_KIND_U32 => Some(HostIndexKind::U32),
+        IDX_KIND_U8 => Some(HostIndexKind::U8),
+        IDX_KIND_I8 => Some(HostIndexKind::I8),
+        IDX_KIND_U16 => Some(HostIndexKind::U16),
+        IDX_KIND_I16 => Some(HostIndexKind::I16),
+        IDX_KIND_CLAMP => Some(HostIndexKind::Uint8Clamped),
+        IDX_KIND_ARRAY => Some(HostIndexKind::DenseArray),
+        _ => None,
+    }
 }
 
 #[inline]
@@ -100,8 +126,12 @@ fn idx_lease_set_value(slot: u32, idx: u32, val: f64) -> Option<bool> {
         if b.slot != slot || b.epoch != epoch || b.kind == 0 || idx >= u32::from(b.len) {
             return None;
         }
-        b.vals[idx as usize] = val.to_bits();
+        let IdxLeaseData::Numbers(vals) = &mut b.data else {
+            return None;
+        };
+        vals[idx as usize] = val;
         b.dirty = true;
+        IDX_DIRTY.with(|c| c.set(true));
         boa_lease_mark_dirty();
         Some(true)
     })
@@ -118,9 +148,7 @@ fn ensure_index_lease(slot: u32, ctx: &mut Context) -> bool {
         let mut table = cell.borrow_mut();
         match table.buckets[bi].as_mut() {
             Some(b) if b.epoch == epoch && b.slot != slot && b.dirty => true,
-            Some(b)
-                if b.slot == slot && b.epoch != epoch && b.kind == IDX_KIND_V8_OBJ_ARRAY =>
-            {
+            Some(b) if b.slot == slot && b.epoch != epoch && b.kind == IDX_KIND_V8_OBJ_ARRAY => {
                 if b.cooldown > 0 {
                     b.cooldown -= 1;
                     b.epoch = epoch;
@@ -198,17 +226,25 @@ fn ensure_index_lease(slot: u32, ctx: &mut Context) -> bool {
     if epoch == 0 {
         return false;
     }
-    let mut vals = Vec::with_capacity(usize::from(len));
-    for i in 0..usize::from(len) {
-        let lo = BRIDGE_IDX_BUF[i * 2].load(Ordering::Relaxed);
-        let hi = BRIDGE_IDX_BUF[i * 2 + 1].load(Ordering::Relaxed);
-        let bits = (u64::from(hi) << 32) | u64::from(lo);
-        vals.push(if kind == IDX_KIND_V8_OBJ_ARRAY {
-            f64::from_bits(bits) as u64
-        } else {
-            bits
-        });
-    }
+    let data = if kind == IDX_KIND_V8_OBJ_ARRAY {
+        let mut objs = Vec::with_capacity(usize::from(len));
+        for i in 0..usize::from(len) {
+            let lo = BRIDGE_IDX_BUF[i * 2].load(Ordering::Relaxed);
+            let hi = BRIDGE_IDX_BUF[i * 2 + 1].load(Ordering::Relaxed);
+            let bits = (u64::from(hi) << 32) | u64::from(lo);
+            objs.push(f64::from_bits(bits) as u64);
+        }
+        IdxLeaseData::WeakObjs(objs.into_boxed_slice())
+    } else {
+        let mut nums = Vec::with_capacity(usize::from(len));
+        for i in 0..usize::from(len) {
+            let lo = BRIDGE_IDX_BUF[i * 2].load(Ordering::Relaxed);
+            let hi = BRIDGE_IDX_BUF[i * 2 + 1].load(Ordering::Relaxed);
+            let bits = (u64::from(hi) << 32) | u64::from(lo);
+            nums.push(f64::from_bits(bits));
+        }
+        IdxLeaseData::Numbers(nums.into_boxed_slice())
+    };
     IDX_LEASES.with(|cell| {
         let mut table = cell.borrow_mut();
         let bucket = table.buckets[bi].get_or_insert_with(|| {
@@ -221,7 +257,7 @@ fn ensure_index_lease(slot: u32, ctx: &mut Context) -> bool {
                 dirty: false,
                 hits: 0,
                 cooldown: 0,
-                vals: Vec::new().into_boxed_slice(),
+                data: IdxLeaseData::Empty,
             })
         });
         bucket.slot = slot;
@@ -232,14 +268,21 @@ fn ensure_index_lease(slot: u32, ctx: &mut Context) -> bool {
         bucket.dirty = false;
         bucket.hits = 0;
         bucket.cooldown = 0;
-        bucket.vals = vals.into_boxed_slice();
+        bucket.data = data;
         IDX_LIVE.with(|c| c.set(true));
         mark_index_lease_live();
     });
     true
 }
 
-fn index_value(slot: u32, idx: u32) -> Option<Option<(u8, u64)>> {
+enum IdxReadHit {
+    Undefined,
+    Number(f64),
+    WeakObj(u64),
+    OutOfBounds,
+}
+
+fn index_value(slot: u32, idx: u32) -> Option<IdxReadHit> {
     if !index_leases_live() {
         return None;
     }
@@ -256,11 +299,15 @@ fn index_value(slot: u32, idx: u32) -> Option<Option<(u8, u64)>> {
         }
         b.hits = b.hits.saturating_add(1);
         if idx < u32::from(b.len) {
-            Some(Some((b.kind, b.vals[idx as usize])))
+            match &b.data {
+                IdxLeaseData::Numbers(vals) => Some(IdxReadHit::Number(vals[idx as usize])),
+                IdxLeaseData::WeakObjs(vals) => Some(IdxReadHit::WeakObj(vals[idx as usize])),
+                IdxLeaseData::Empty => None,
+            }
         } else if b.kind < IDX_KIND_ARRAY {
-            Some(Some((0, 0)))
+            Some(IdxReadHit::Undefined)
         } else {
-            Some(None)
+            Some(IdxReadHit::OutOfBounds)
         }
     })
 }
@@ -270,11 +317,11 @@ pub(crate) fn try_index_get(slot: u32, idx: u32, ctx: &mut Context) -> Option<Bo
     if hit.is_none() && idx < IDX_LEASE_MAX as u32 && ensure_index_lease(slot, ctx) {
         hit = index_value(slot, idx);
     }
-    let (kind, value) = hit??;
-    match kind {
-        0 => Some(BoaValue::undefined()),
-        IDX_KIND_V8_OBJ_ARRAY => weak_boa_cached_value(value, ctx),
-        _ => Some(BoaValue::from(f64::from_bits(value))),
+    match hit? {
+        IdxReadHit::Undefined => Some(BoaValue::undefined()),
+        IdxReadHit::Number(n) => Some(BoaValue::from(n)),
+        IdxReadHit::WeakObj(h) => weak_boa_cached_value(h, ctx),
+        IdxReadHit::OutOfBounds => None,
     }
 }
 
@@ -376,11 +423,15 @@ pub(crate) fn try_index_set(
         if idx >= u32::from(b.len) {
             return Some(if b.kind != IDX_KIND_ARRAY { 1u8 } else { 2u8 });
         }
+        let IdxLeaseData::Numbers(vals) = &mut b.data else {
+            return Some(2u8);
+        };
         let Some(n) = boa_number_exact(value) else {
             return Some(3u8);
         };
-        b.vals[idx as usize] = narrow_idx_value(b.kind, n).to_bits();
+        vals[idx as usize] = narrow_idx_value(b.kind, n);
         b.dirty = true;
+        IDX_DIRTY.with(|c| c.set(true));
         boa_lease_mark_dirty();
         Some(1u8)
     });
@@ -436,6 +487,9 @@ pub(crate) fn invalidate_all() {
 
 // Writes back every dirty slot through one bulk call per slot; clears dirty flags.
 pub(crate) fn flush_dirty() -> bool {
+    if !IDX_DIRTY.with(Cell::get) {
+        return false;
+    }
     let mut wrote = false;
     for bi in 0..IDX_LEASE_SLOTS {
         let pending = IDX_LEASES.with(|cell| {
@@ -445,9 +499,12 @@ pub(crate) fn flush_dirty() -> bool {
                 return None;
             }
             slot.dirty = false;
-            let len = usize::from(slot.len);
-            for i in 0..len {
-                let bits = slot.vals[i];
+            let IdxLeaseData::Numbers(vals) = &slot.data else {
+                return None;
+            };
+            let len = usize::from(slot.len).min(vals.len());
+            for (i, &val) in vals[..len].iter().enumerate() {
+                let bits = val.to_bits();
                 BRIDGE_IDX_BUF[i * 2].store(bits as u32, Ordering::Relaxed);
                 BRIDGE_IDX_BUF[i * 2 + 1].store((bits >> 32) as u32, Ordering::Relaxed);
             }
@@ -462,5 +519,106 @@ pub(crate) fn flush_dirty() -> bool {
             }
         }
     }
+    IDX_DIRTY.with(|c| c.set(false));
     wrote
+}
+
+struct TakenLeaseGuard {
+    taken: [Option<(usize, Box<IdxLeaseSlot>)>; 8],
+    count: usize,
+}
+
+impl Drop for TakenLeaseGuard {
+    fn drop(&mut self) {
+        let mut any_dirty = false;
+        IDX_LEASES.with(|cell| {
+            let mut table = cell.borrow_mut();
+            for item in self.taken[..self.count].iter_mut() {
+                if let Some((bi, slot)) = item.take() {
+                    if slot.dirty {
+                        any_dirty = true;
+                    }
+                    table.buckets[bi] = Some(slot);
+                }
+            }
+        });
+        if any_dirty {
+            IDX_DIRTY.with(|c| c.set(true));
+            boa_lease_mark_dirty();
+        }
+    }
+}
+
+// Grants temporary mutable slices to active numeric index leases for a pure numeric loop.
+// Taking buckets into a RAII guard guarantees zero aliasing and restores slots on unwind.
+pub(crate) fn with_numeric_leases(
+    targets: &[&JsObject],
+    f: &mut dyn FnMut(&mut [HostNumericLease<'_>]),
+) -> bool {
+    if targets.is_empty() || targets.len() > 8 || !index_leases_live() {
+        return false;
+    }
+    let epoch = boa_to_v8_epoch();
+    if epoch == 0 {
+        return false;
+    }
+    let mut slots = [0u32; 8];
+    for (i, target) in targets.iter().enumerate() {
+        let Some(handle) = read_v8_handle_slots(target) else {
+            return false;
+        };
+        let Some(slot) = fast_v8_slot(handle) else {
+            return false;
+        };
+        slots[i] = slot;
+    }
+    let mut guard = TakenLeaseGuard {
+        taken: [const { None }; 8],
+        count: 0,
+    };
+    let ok = IDX_LEASES.with(|cell| {
+        let mut table = cell.borrow_mut();
+        for &slot in &slots[..targets.len()] {
+            let bi = idx_bucket(slot);
+            let Some(entry) = table.buckets[bi].take() else {
+                return false;
+            };
+            let valid = entry.slot == slot
+                && entry.epoch == epoch
+                && idx_kind_to_host(entry.kind).is_some()
+                && matches!(entry.data, IdxLeaseData::Numbers(_));
+            guard.taken[guard.count] = Some((bi, entry));
+            guard.count += 1;
+            if !valid {
+                return false;
+            }
+        }
+        true
+    });
+    if !ok {
+        return false;
+    }
+    let n = guard.count;
+    let mut dummy_dirty = [false; 8];
+    let mut leases: [HostNumericLease<'_>; 8] = dummy_dirty.each_mut().map(|d| HostNumericLease {
+        vals: &mut [],
+        kind: HostIndexKind::DenseArray,
+        dirty: d,
+    });
+    for (dst, entry) in leases[..n].iter_mut().zip(guard.taken[..n].iter_mut()) {
+        let Some((_, slot)) = entry.as_mut() else {
+            return false;
+        };
+        let Some(kind) = idx_kind_to_host(slot.kind) else {
+            return false;
+        };
+        let IdxLeaseData::Numbers(vals) = &mut slot.data else {
+            return false;
+        };
+        dst.vals = vals;
+        dst.kind = kind;
+        dst.dirty = &mut slot.dirty;
+    }
+    f(&mut leases[..n]);
+    true
 }
