@@ -8,6 +8,8 @@ import type { AuthScrollInfoSnapshot } from "../src/state.js";
 const mockState = vi.hoisted(() => ({
   htmlId: 1,
   nextScrollable: -1,
+  nextScrollableById: new Map<number, number>(),
+  parentById: new Map<number, number>(),
   scrollInfos: new Map<number, Partial<AuthScrollInfoSnapshot>>(),
   cbInfos: new Map<number, Partial<AuthScrollInfoSnapshot>>(),
   domNodeScrollInfoCalls: [] as number[],
@@ -59,8 +61,12 @@ vi.mock("../src/state.js", async (importOriginal) => {
     get dom() {
       return {
         querySelector: (sel: string) => (sel === "html" ? mockState.htmlId : -1),
-        parentId: () => -1,
-        nextWheelScrollable: () => mockState.nextScrollable,
+        parentId: (nodeId: number) =>
+          mockState.parentById.has(nodeId) ? mockState.parentById.get(nodeId)! : -1,
+        nextWheelScrollable: (nodeId: number) =>
+          mockState.nextScrollableById.has(nodeId)
+            ? mockState.nextScrollableById.get(nodeId)!
+            : mockState.nextScrollable,
         nodeScrollInfo: (nodeId: number) => {
           mockState.domNodeScrollInfoCalls.push(nodeId);
           return mockState.scrollInfos.get(nodeId) ?? null;
@@ -84,6 +90,8 @@ import { nodeScrollInfoSafe, scrollByWheel } from "../src/layout/scroll.js";
 
 beforeEach(() => {
   mockState.nextScrollable = -1;
+  mockState.nextScrollableById.clear();
+  mockState.parentById.clear();
   mockState.scrollInfos.clear();
   mockState.cbInfos.clear();
   mockState.domNodeScrollInfoCalls.length = 0;
@@ -162,6 +170,69 @@ it("scrollNodeByWheel consumes only the movement setNodeScrollOffset reports", (
   expect(mockState.damageCalls).toEqual([3]);
   expect(mockState.mutationCalls).toEqual(["paint"]);
   expect(mockState.elementScrollEvents).toEqual(["scroll"]);
+});
+
+it("scrollNodeByWheel ignores clamped movement on an untargeted axis", () => {
+  mockState.nextScrollableById.set(5, 3);
+  mockState.nextScrollableById.set(4, 4);
+  mockState.parentById.set(3, 4);
+  mockState.cbInfos.set(3, {
+    scrollTop: 0,
+    scrollLeft: 200,
+    scrollWidth: 50,
+    scrollHeight: 100,
+    userScrollableX: true,
+    userScrollableY: true,
+    stopScrollChainX: false,
+    stopScrollChainY: false,
+  });
+  mockState.cbInfos.set(4, {
+    scrollTop: 0,
+    scrollLeft: 0,
+    scrollWidth: 500,
+    scrollHeight: 0,
+    userScrollableX: true,
+    userScrollableY: false,
+    stopScrollChainX: false,
+    stopScrollChainY: false,
+  });
+  mockState.nodeForResult = { _id: 3 };
+  expect(scrollByWheel(5, 0, 40)).toBe(true);
+  expect(mockState.setNodeScrollOffsetCalls).toEqual([[3, 50, 40]]);
+  expect(mockState.viewportScrollCalls).toEqual([]);
+  expect(mockState.damageCalls).toEqual([3]);
+});
+
+it("scrollNodeByWheel propagates remaining delta on both axes for diagonal wheel input", () => {
+  mockState.nextScrollableById.set(5, 3);
+  mockState.nextScrollableById.set(4, 4);
+  mockState.parentById.set(3, 4);
+  mockState.cbInfos.set(3, {
+    scrollTop: 0,
+    scrollLeft: 0,
+    scrollWidth: 50,
+    scrollHeight: 50,
+    userScrollableX: true,
+    userScrollableY: true,
+    stopScrollChainX: false,
+    stopScrollChainY: false,
+  });
+  mockState.cbInfos.set(4, {
+    scrollTop: 0,
+    scrollLeft: 0,
+    scrollWidth: 200,
+    scrollHeight: 200,
+    userScrollableX: true,
+    userScrollableY: true,
+    stopScrollChainX: false,
+    stopScrollChainY: false,
+  });
+  expect(scrollByWheel(5, 100, 100)).toBe(true);
+  expect(mockState.setNodeScrollOffsetCalls).toEqual([
+    [3, 50, 50],
+    [4, 50, 50],
+  ]);
+  expect(mockState.viewportScrollCalls).toEqual([]);
 });
 
 it("scrollNodeByWheel does not damage or fire scroll when the offset is unchanged", () => {

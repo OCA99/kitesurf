@@ -189,8 +189,8 @@ function scrollNodeByWheel(
     stopWheelScrollChain(info, state);
     return false;
   }
-  const movedX = offset.x - beforeX;
-  const movedY = offset.y - beforeY;
+  const movedX = canX && state.remainingX !== 0 ? offset.x - beforeX : 0;
+  const movedY = canY && state.remainingY !== 0 ? offset.y - beforeY : 0;
   if (movedX === 0 && movedY === 0) {
     stopWheelScrollChain(info, state);
     return false;
