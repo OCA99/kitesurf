@@ -6267,11 +6267,12 @@ thread_local! {
         const { RefCell::new(PrehydrateLayoutCache::new()) };
 }
 
-fn prehydrate_layout_lookup(
+fn with_prehydrate_layout<R>(
     shape_addr: usize,
     shape_ver: u32,
     epoch: u32,
-) -> Option<([PrehydrateProp; PREHYDRATE_LAYOUT_MAX], usize)> {
+    f: impl FnOnce(&[PrehydrateProp], usize) -> R,
+) -> Option<R> {
     PREHYDRATE_LAYOUT_CACHE.with(|cell| {
         let cache = cell.borrow();
         for slot in &cache.slots {
@@ -6280,7 +6281,7 @@ fn prehydrate_layout_lookup(
                 && layout.shape_ver == shape_ver
                 && layout.epoch == epoch
             {
-                return Some((layout.props, usize::from(layout.count)));
+                return Some(f(&layout.props, usize::from(layout.count)));
             }
         }
         None
@@ -6314,27 +6315,23 @@ fn try_prehydrate_boa_arg(arg: &BoaValue, pin: u64, ctx: &mut Context) -> bool {
     if !object.is_ordinary() {
         return false;
     }
-    let object_proto = ctx.intrinsics().constructors().object().prototype();
-    let proto_ok = object
-        .prototype()
-        .is_none_or(|proto| JsObject::equals(&proto, &object_proto));
-    if !proto_ok {
-        return false;
-    }
     let shape_id = object.ks_shape_id();
     let epoch = boa_engine::gc::sweep_epoch();
     if let Some((shape_addr, shape_ver)) = shape_id {
-        if let Some((props, count)) = prehydrate_layout_lookup(shape_addr, shape_ver, epoch) {
+        enum Cached {
+            Hit,
+            NotEncodable,
+            ShapeMismatch,
+        }
+        let cached = with_prehydrate_layout(shape_addr, shape_ver, epoch, |props, count| {
             let mut written = 0usize;
-            let mut shape_ok = true;
             for prop in &props[..count] {
                 let Some(value) = object.ks_ic_get(shape_addr, shape_ver, prop.slot) else {
-                    shape_ok = false;
-                    break;
+                    return Cached::ShapeMismatch;
                 };
                 let flag = if prop.writable { 16 } else { 0 };
                 let Some((word1, word2, word3)) = encode_prehydrate_value(&value, flag) else {
-                    return false;
+                    return Cached::NotEncodable;
                 };
                 let base = 4 + written * 4;
                 BRIDGE_PREHYDRATE[base].store(prop.key_id, Ordering::Relaxed);
@@ -6343,11 +6340,25 @@ fn try_prehydrate_boa_arg(arg: &BoaValue, pin: u64, ctx: &mut Context) -> bool {
                 BRIDGE_PREHYDRATE[base + 3].store(word3, Ordering::Relaxed);
                 written += 1;
             }
-            if shape_ok && written != 0 {
+            if written != 0 {
                 prehydrate_buf_store(written, pin);
-                return true;
+                Cached::Hit
+            } else {
+                Cached::ShapeMismatch
             }
+        });
+        match cached {
+            Some(Cached::Hit) => return true,
+            Some(Cached::NotEncodable) => return false,
+            _ => {}
         }
+    }
+    let object_proto = ctx.intrinsics().constructors().object().prototype();
+    let proto_ok = object
+        .prototype()
+        .is_none_or(|proto| JsObject::equals(&proto, &object_proto));
+    if !proto_ok {
+        return false;
     }
     let mut count = 0usize;
     let Ok(keys) = object.own_property_keys(ctx) else {
@@ -6443,6 +6454,26 @@ fn prehydrate_call_args(args: &[BoaValue], pins: &[u64], ctx: &mut Context) {
         if pin != 0 && !prehydrate_pin_cold(pin) && try_prehydrate_boa_arg(arg, pin, ctx) {
             return;
         }
+    }
+}
+
+#[inline]
+fn maybe_prehydrate_call_args(args: &[BoaValue], pins: &[u64], ctx: &mut Context) {
+    if pins.iter().any(|&pin| pin != 0) {
+        prehydrate_call_args(args, pins, ctx);
+    }
+}
+
+// Primitive call arguments carry no pin and never need prehydration.
+#[inline]
+fn fast_plain_arg(value: &BoaValue) -> Option<(u32, f64)> {
+    match value.variant() {
+        JsVariant::Undefined => Some((HOST_TAG_UNDEFINED, 0.0)),
+        JsVariant::Null => Some((HOST_TAG_NULL, 0.0)),
+        JsVariant::Boolean(b) => Some((if b { HOST_TAG_TRUE } else { HOST_TAG_FALSE }, 0.0)),
+        JsVariant::Integer32(n) => Some((ARG_TAG_NUMBER, f64::from(n))),
+        JsVariant::Float64(n) => Some((ARG_TAG_NUMBER, n)),
+        _ => None,
     }
 }
 
@@ -6690,10 +6721,15 @@ fn host_trap_call_fused(
             }
         }
         [a0] => {
-            let (t0, n0, v0, p0) = classify_boa_value_parts(a0, ctx);
+            let (t0, n0, v0, p0) = match fast_plain_arg(a0) {
+                Some((t, n)) => (t, n, JsValue::UNDEFINED, 0),
+                None => classify_boa_value_parts(a0, ctx),
+            };
             let tags = this_tag | (t0 << 4);
             if scalar_call_tag(this_tag) && scalar_call_tag(t0) {
-                prehydrate_call_args(args, &[p0], ctx);
+                if p0 != 0 {
+                    prehydrate_call_args(args, &[p0], ctx);
+                }
                 let r = with_v8(ctx, || __ks_v8_call_s1(fn_slot, tags, this_num, n0));
                 clear_prehydrate();
                 r
@@ -6707,11 +6743,19 @@ fn host_trap_call_fused(
             }
         }
         [a0, a1] => {
-            let (t0, n0, v0, p0) = classify_boa_value_parts(a0, ctx);
-            let (t1, n1, v1, p1) = classify_boa_value_parts(a1, ctx);
+            let (t0, n0, v0, p0) = match fast_plain_arg(a0) {
+                Some((t, n)) => (t, n, JsValue::UNDEFINED, 0),
+                None => classify_boa_value_parts(a0, ctx),
+            };
+            let (t1, n1, v1, p1) = match fast_plain_arg(a1) {
+                Some((t, n)) => (t, n, JsValue::UNDEFINED, 0),
+                None => classify_boa_value_parts(a1, ctx),
+            };
             let tags = this_tag | (t0 << 4) | (t1 << 8);
             if scalar_call_tag(this_tag) && scalar_call_tag(t0) && scalar_call_tag(t1) {
-                prehydrate_call_args(args, &[p0, p1], ctx);
+                if p0 != 0 || p1 != 0 {
+                    prehydrate_call_args(args, &[p0, p1], ctx);
+                }
                 let r = with_v8(ctx, || __ks_v8_call_s2(fn_slot, tags, this_num, n0, n1));
                 clear_prehydrate();
                 r
@@ -6728,16 +6772,27 @@ fn host_trap_call_fused(
             }
         }
         [a0, a1, a2] => {
-            let (t0, n0, v0, p0) = classify_boa_value_parts(a0, ctx);
-            let (t1, n1, v1, p1) = classify_boa_value_parts(a1, ctx);
-            let (t2, n2, v2, p2) = classify_boa_value_parts(a2, ctx);
+            let (t0, n0, v0, p0) = match fast_plain_arg(a0) {
+                Some((t, n)) => (t, n, JsValue::UNDEFINED, 0),
+                None => classify_boa_value_parts(a0, ctx),
+            };
+            let (t1, n1, v1, p1) = match fast_plain_arg(a1) {
+                Some((t, n)) => (t, n, JsValue::UNDEFINED, 0),
+                None => classify_boa_value_parts(a1, ctx),
+            };
+            let (t2, n2, v2, p2) = match fast_plain_arg(a2) {
+                Some((t, n)) => (t, n, JsValue::UNDEFINED, 0),
+                None => classify_boa_value_parts(a2, ctx),
+            };
             let tags = this_tag | (t0 << 4) | (t1 << 8) | (t2 << 12);
             let all_scalar = scalar_call_tag(this_tag)
                 && scalar_call_tag(t0)
                 && scalar_call_tag(t1)
                 && scalar_call_tag(t2);
             if all_scalar {
-                prehydrate_call_args(args, &[p0, p1, p2], ctx);
+                if p0 != 0 || p1 != 0 || p2 != 0 {
+                    prehydrate_call_args(args, &[p0, p1, p2], ctx);
+                }
                 let r = with_v8(ctx, || __ks_v8_call_s3(fn_slot, tags, this_num, n0, n1, n2));
                 clear_prehydrate();
                 r
@@ -7528,7 +7583,7 @@ fn host_trap_call(
                 }
                 if let Some((arg_tags, nums, pins)) = classify_long_scalar_args(args, ctx) {
                     let tags = this_tag | (arg_tags << 4);
-                    prehydrate_call_args(args, &pins[..args.len()], ctx);
+                    maybe_prehydrate_call_args(args, &pins[..args.len()], ctx);
                     let r = with_v8(ctx, || {
                         if args.len() == 4 {
                             __ks_v8_call_s4(fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3])
@@ -7705,56 +7760,82 @@ fn host_trap_call_method_id(
     let r = match args {
         [] => with_v8(ctx, || __ks_v8_call_method0(slot, key_id)),
         [a0] => {
-            let (t0, n0, v0, p0) = classify_boa_value_parts(a0, ctx);
-            if scalar_call_tag(t0) {
-                prehydrate_call_args(args, &[p0], ctx);
+            if let Some((t0, n0)) = fast_plain_arg(a0) {
                 let r = with_v8(ctx, || __ks_v8_call_method_s1(slot, key_id, t0, n0));
                 clear_prehydrate();
                 r
             } else {
-                with_v8(ctx, || __ks_v8_call_method1(slot, key_id, t0, n0, &v0))
+                let (t0, n0, v0, p0) = classify_boa_value_parts(a0, ctx);
+                if scalar_call_tag(t0) {
+                    maybe_prehydrate_call_args(args, &[p0], ctx);
+                    let r = with_v8(ctx, || __ks_v8_call_method_s1(slot, key_id, t0, n0));
+                    clear_prehydrate();
+                    r
+                } else {
+                    with_v8(ctx, || __ks_v8_call_method1(slot, key_id, t0, n0, &v0))
+                }
             }
         }
         [a0, a1] => {
-            let (t0, n0, v0, p0) = classify_boa_value_parts(a0, ctx);
-            let (t1, n1, v1, p1) = classify_boa_value_parts(a1, ctx);
-            if scalar_call_tag(t0) && scalar_call_tag(t1) {
+            if let (Some((t0, n0)), Some((t1, n1))) = (fast_plain_arg(a0), fast_plain_arg(a1)) {
                 let tags = t0 | (t1 << 4);
-                prehydrate_call_args(args, &[p0, p1], ctx);
                 let r = with_v8(ctx, || __ks_v8_call_method_s2(slot, key_id, tags, n0, n1));
                 clear_prehydrate();
                 r
             } else {
-                if t0 == ARG_TAG_BOA_PROXY_SLOT || t1 == ARG_TAG_BOA_PROXY_SLOT {
-                    return host_trap_call_method_general(handle, key_js, args, ctx);
+                let (t0, n0, v0, p0) = classify_boa_value_parts(a0, ctx);
+                let (t1, n1, v1, p1) = classify_boa_value_parts(a1, ctx);
+                if scalar_call_tag(t0) && scalar_call_tag(t1) {
+                    let tags = t0 | (t1 << 4);
+                    maybe_prehydrate_call_args(args, &[p0, p1], ctx);
+                    let r = with_v8(ctx, || __ks_v8_call_method_s2(slot, key_id, tags, n0, n1));
+                    clear_prehydrate();
+                    r
+                } else {
+                    if t0 == ARG_TAG_BOA_PROXY_SLOT || t1 == ARG_TAG_BOA_PROXY_SLOT {
+                        return host_trap_call_method_general(handle, key_js, args, ctx);
+                    }
+                    with_v8(ctx, || {
+                        __ks_v8_call_method2(slot, key_id, t0, n0, &v0, t1, n1, &v1)
+                    })
                 }
-                with_v8(ctx, || {
-                    __ks_v8_call_method2(slot, key_id, t0, n0, &v0, t1, n1, &v1)
-                })
             }
         }
         [a0, a1, a2] => {
-            let (t0, n0, v0, p0) = classify_boa_value_parts(a0, ctx);
-            let (t1, n1, v1, p1) = classify_boa_value_parts(a1, ctx);
-            let (t2, n2, v2, p2) = classify_boa_value_parts(a2, ctx);
-            if scalar_call_tag(t0) && scalar_call_tag(t1) && scalar_call_tag(t2) {
+            if let (Some((t0, n0)), Some((t1, n1)), Some((t2, n2))) =
+                (fast_plain_arg(a0), fast_plain_arg(a1), fast_plain_arg(a2))
+            {
                 let tags = t0 | (t1 << 4) | (t2 << 8);
-                prehydrate_call_args(args, &[p0, p1, p2], ctx);
                 let r = with_v8(ctx, || {
                     __ks_v8_call_method_s3(slot, key_id, tags, n0, n1, n2)
                 });
                 clear_prehydrate();
                 r
             } else {
-                if t0 == ARG_TAG_BOA_PROXY_SLOT
-                    || t1 == ARG_TAG_BOA_PROXY_SLOT
-                    || t2 == ARG_TAG_BOA_PROXY_SLOT
-                {
-                    return host_trap_call_method_general(handle, key_js, args, ctx);
+                let (t0, n0, v0, p0) = classify_boa_value_parts(a0, ctx);
+                let (t1, n1, v1, p1) = classify_boa_value_parts(a1, ctx);
+                let (t2, n2, v2, p2) = classify_boa_value_parts(a2, ctx);
+                if scalar_call_tag(t0) && scalar_call_tag(t1) && scalar_call_tag(t2) {
+                    let tags = t0 | (t1 << 4) | (t2 << 8);
+                    maybe_prehydrate_call_args(args, &[p0, p1, p2], ctx);
+                    let r = with_v8(ctx, || {
+                        __ks_v8_call_method_s3(slot, key_id, tags, n0, n1, n2)
+                    });
+                    clear_prehydrate();
+                    r
+                } else {
+                    if t0 == ARG_TAG_BOA_PROXY_SLOT
+                        || t1 == ARG_TAG_BOA_PROXY_SLOT
+                        || t2 == ARG_TAG_BOA_PROXY_SLOT
+                    {
+                        return host_trap_call_method_general(handle, key_js, args, ctx);
+                    }
+                    with_v8(ctx, || {
+                        __ks_v8_call_method3(
+                            slot, key_id, t0, n0, &v0, t1, n1, &v1, t2, n2, &v2,
+                        )
+                    })
                 }
-                with_v8(ctx, || {
-                    __ks_v8_call_method3(slot, key_id, t0, n0, &v0, t1, n1, &v1, t2, n2, &v2)
-                })
             }
         }
         _ => unreachable!("caller checked args.len() <= 3"),
@@ -7796,11 +7877,44 @@ fn host_trap_call_method_long(
             return finish_host_call_method(r, ctx);
         }
     }
+    let mut plain = true;
+    let mut tags = 0u32;
+    let mut nums = [0.0f64; 5];
+    for (i, arg) in args.iter().enumerate() {
+        match fast_plain_arg(arg) {
+            Some((tag, num)) => {
+                tags |= tag << (4 * i);
+                nums[i] = num;
+            }
+            None => {
+                plain = false;
+                break;
+            }
+        }
+    }
+    if plain {
+        maybe_drain_v8_releases();
+        flush_dirty_boa_to_v8_if_any();
+        let r = with_v8(ctx, || {
+            if args.len() == 4 {
+                __ks_v8_call_method_s4(slot, key_id, tags, nums[0], nums[1], nums[2], nums[3])
+            } else {
+                __ks_v8_call_method_s5(
+                    slot, key_id, tags, nums[0], nums[1], nums[2], nums[3], nums[4],
+                )
+            }
+        });
+        clear_prehydrate();
+        if r.is_nan() && host_slot_miss() {
+            return host_trap_call_method_general(handle, key_js, args, ctx);
+        }
+        return finish_host_call_method(r, ctx);
+    }
     let Some((tags, nums, pins)) = classify_long_scalar_args(args, ctx) else {
         return host_trap_call_method_general(handle, key_js, args, ctx);
     };
     flush_dirty_boa_to_v8_if_any();
-    prehydrate_call_args(args, &pins[..args.len()], ctx);
+    maybe_prehydrate_call_args(args, &pins[..args.len()], ctx);
     let r = with_v8(ctx, || {
         if args.len() == 4 {
             __ks_v8_call_method_s4(slot, key_id, tags, nums[0], nums[1], nums[2], nums[3])
@@ -8048,15 +8162,36 @@ fn host_trap_construct(
             let mut nums = [0.0; 3];
             let mut pins = [0; 3];
             let mut scalar = true;
+            let mut plain = true;
             for (i, arg) in args.iter().enumerate() {
-                let (tag, num, _, pin) = classify_boa_value_parts(arg, ctx);
-                tags |= tag << (4 * i);
-                nums[i] = num;
-                pins[i] = pin;
-                scalar &= scalar_call_tag(tag);
+                match fast_plain_arg(arg) {
+                    Some((tag, num)) => {
+                        tags |= tag << (4 * i);
+                        nums[i] = num;
+                    }
+                    None => {
+                        plain = false;
+                        break;
+                    }
+                }
+            }
+            if !plain {
+                tags = 0;
+                nums = [0.0; 3];
+                pins = [0; 3];
+                scalar = true;
+                for (i, arg) in args.iter().enumerate() {
+                    let (tag, num, _, pin) = classify_boa_value_parts(arg, ctx);
+                    tags |= tag << (4 * i);
+                    nums[i] = num;
+                    pins[i] = pin;
+                    scalar &= scalar_call_tag(tag);
+                }
             }
             if scalar {
-                prehydrate_call_args(args, &pins[..args.len()], ctx);
+                if !plain {
+                    maybe_prehydrate_call_args(args, &pins[..args.len()], ctx);
+                }
                 let pre_handle = V8.with(|t| t.borrow_mut().reserve());
                 let pre_weak = WEAK_BOA.with(|t| t.borrow_mut().reserve());
                 let pre_slot = pre_handle as u32;
@@ -10478,6 +10613,11 @@ fn finish_scalar_boa_call(
         jsfn.ks_try_call_small_scalar_plan_purity(this, args, ctx, &mut mutation_keys)
     {
         apply_small_plan_mutation(mutated, scoped, &mutation_keys, ctx);
+        match value.variant() {
+            JsVariant::Integer32(i) => return f64::from(i),
+            JsVariant::Float64(r) if !r.is_nan() => return r,
+            _ => {}
+        }
         return finish_scalar_call(Ok(value), ctx);
     }
     if is_boa_intrinsic_has_instance(jsfn, ctx) && has_instance_call_cannot_mutate(this, args) {

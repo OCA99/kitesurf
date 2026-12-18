@@ -1531,6 +1531,8 @@ const __ksPrehydrateColdStride = 3;
 let __ksPrehydrateColdNext = 0;
 let __ksPrehydratePendingHandle = 0;
 let __ksPrehydratePendingRead = 0;
+// Boa key id -> V8 key id, resolved once per id so prehydrate skips string hashing.
+const __ksPrehydrateKeyIds = [];
 function __ksPrehydrateMarkCold(lo, hi) {
   const mem = getUint32ArrayMemory0();
   const base = __ksPrehydrateIdx() + __ksPrehydrateColdBase;
@@ -1588,7 +1590,7 @@ function __ksApplyPrehydrate(phIdx) {
   const count = mem[phIdx];
   mem[phIdx] = 0;
   if (count === 0 || count > 8) return;
-  __ksPrehydrateFinalize();
+  if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
   const handle = mem[phIdx + 1] + mem[phIdx + 2] * 4294967296;
   const lease = __ksLeaseEnsure(handle);
   if (lease === null) return;
@@ -1596,10 +1598,15 @@ function __ksApplyPrehydrate(phIdx) {
   let applied = false;
   for (let i = 0; i < count; i++) {
     const base = phIdx + 4 + i * 4;
-    const key = __ksBoaKeys[mem[base]];
-    if (key === undefined) continue;
-    const keyId = __ksKeyIdObj[key];
-    if (keyId === undefined) continue;
+    const boaKeyId = mem[base];
+    let keyId = __ksPrehydrateKeyIds[boaKeyId];
+    if (keyId === undefined) {
+      const key = __ksBoaKeys[boaKeyId];
+      if (key === undefined) continue;
+      keyId = __ksKeyIdObj[key];
+      if (keyId === undefined) continue;
+      __ksPrehydrateKeyIds[boaKeyId] = keyId;
+    }
     const tagWord = mem[base + 1];
     const tag = tagWord & 15;
     let value;
@@ -1632,15 +1639,21 @@ function __ksApplyPrehydrate(phIdx) {
   if (!applied) return;
   __ksPrehydratePendingHandle = handle;
   __ksPrehydratePendingRead = 0;
-  __ksMarkLeaseLive();
+  __ksBoaLeaseLive = true;
+  const meta = __ksMetaIdx();
+  getUint32ArrayMemory0()[meta + 5] |= 2;
 }
 function __ksMaybeApplyPrehydrate() {
-  __ksPrehydrateFinalize();
+  if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
   const phIdx = __ksPrehydrateIdx();
   if (getUint32ArrayMemory0()[phIdx] !== 0) __ksApplyPrehydrate(phIdx);
 }
 function __ksCalled(result) {
-  __ksPrehydrateFinalize();
+  if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
+  if (typeof result === "number" && result === result) {
+    __ksHostVal = undefined;
+    return result;
+  }
   return __ksHostRet(result);
 }
 const __ksFnNameDesc = __ksObjectCreate(null);
@@ -1753,7 +1766,7 @@ function __ksProtoMethodWrapper(fnHandle, recvHandle, name) {
   let entry = __ksMapGetFn(__ksProtoMethodWrappers, fnHandle);
   let fn;
   if (entry !== undefined && entry.name === name) {
-    fn = entry.weak !== null ? __ksWeakRefDerefFn(entry.weak) : entry.fn;
+    fn = entry.fn !== null ? entry.fn : __ksWeakRefDerefFn(entry.weak);
   }
   if (fn === undefined) {
     const md = __ksMethodDispatchShims();
@@ -1904,13 +1917,15 @@ function __ksConstructPackIdx() {
 function __ksPackConstructProps(v) {
   const packIdx = __ksConstructPackIdx();
   if (packIdx < 0) return;
-  const keys = __ksGetOwnPropNames(v);
-  const n = keys.length;
+  if (__ksProxyTrackingActive && __ksV8ChainMayRunJS(__ksReflectGetProto(v))) {
+    getUint32ArrayMemory0()[packIdx] = 0;
+    return;
+  }
   let count = 0;
-  let mem = getUint32ArrayMemory0();
-  for (let i = 0; i < n && count < 8; i++) {
-    const key = keys[i];
-    if (typeof key !== "string") continue;
+  let tries = 0;
+  for (const key in v) {
+    if (count >= 8 || tries >= 16) break;
+    tries += 1;
     const keyId = __ksMapGetFn(__ksBoaKeyIds, key);
     if (keyId === undefined) continue;
     const desc = __ksReflectGopd(v, key);
@@ -1935,7 +1950,7 @@ function __ksPackConstructProps(v) {
       tag = 5;
       lo = id;
     } else continue;
-    mem = getUint32ArrayMemory0();
+    const mem = getUint32ArrayMemory0();
     const base = packIdx + 1 + count * 4;
     mem[base] = keyId;
     mem[base + 1] = tag | 16 | (desc.enumerable === true ? 32 : 0) |
@@ -1944,8 +1959,7 @@ function __ksPackConstructProps(v) {
     mem[base + 3] = hi >>> 0;
     count += 1;
   }
-  mem = getUint32ArrayMemory0();
-  mem[packIdx] = count;
+  getUint32ArrayMemory0()[packIdx] = count;
 }
 function __ksConstructHotResult(v, preSlot, preWeak) {
   const meta = __ksMetaIdx();
@@ -1982,6 +1996,62 @@ function __ksConstructHotResult(v, preSlot, preWeak) {
   mem[meta + 9] = 0;
   return v;
 }
+function __ksDecodeKeyWords(mem, base, length) {
+  if (length === 0) return "";
+  if (length <= 8) {
+    const w0 = mem[base];
+    switch (length) {
+      case 1: return __ksFromCharCode(w0 & 0xffff);
+      case 2: return __ksFromCharCode(w0 & 0xffff, w0 >>> 16);
+      case 3: {
+        const w1 = mem[base + 1];
+        return __ksFromCharCode(w0 & 0xffff, w0 >>> 16, w1 & 0xffff);
+      }
+      case 4: {
+        const w1 = mem[base + 1];
+        return __ksFromCharCode(w0 & 0xffff, w0 >>> 16, w1 & 0xffff, w1 >>> 16);
+      }
+      case 5: {
+        const w1 = mem[base + 1];
+        const w2 = mem[base + 2];
+        return __ksFromCharCode(
+          w0 & 0xffff, w0 >>> 16, w1 & 0xffff, w1 >>> 16, w2 & 0xffff,
+        );
+      }
+      case 6: {
+        const w1 = mem[base + 1];
+        const w2 = mem[base + 2];
+        return __ksFromCharCode(
+          w0 & 0xffff, w0 >>> 16, w1 & 0xffff, w1 >>> 16, w2 & 0xffff, w2 >>> 16,
+        );
+      }
+      case 7: {
+        const w1 = mem[base + 1];
+        const w2 = mem[base + 2];
+        const w3 = mem[base + 3];
+        return __ksFromCharCode(
+          w0 & 0xffff, w0 >>> 16, w1 & 0xffff, w1 >>> 16, w2 & 0xffff, w2 >>> 16,
+          w3 & 0xffff,
+        );
+      }
+      default: {
+        const w1 = mem[base + 1];
+        const w2 = mem[base + 2];
+        const w3 = mem[base + 3];
+        return __ksFromCharCode(
+          w0 & 0xffff, w0 >>> 16, w1 & 0xffff, w1 >>> 16, w2 & 0xffff, w2 >>> 16,
+          w3 & 0xffff, w3 >>> 16,
+        );
+      }
+    }
+  }
+  let key = "";
+  for (let j = 0; j < length; j++) {
+    const word = mem[base + (j >>> 1)];
+    key += __ksFromCharCode((word >>> ((j & 1) * 16)) & 65535);
+  }
+  return key;
+}
 function __ksHydrateNewObject(handle, idx, count) {
   if (count === 0 || count > 8) return;
   const lease = __ksLeaseEnsure(handle);
@@ -2008,11 +2078,7 @@ function __ksHydrateNewObject(handle, idx, count) {
       : undefined;
     if (key === undefined) {
       if (length > 64) return;
-      key = "";
-      for (let j = 0; j < length; j++) {
-        const word = mem[base + 4 + (j >>> 1)];
-        key += __ksDirectCall(__ksFromCharCode, undefined, (word >>> ((j & 1) * 16)) & 65535);
-      }
+      key = __ksDecodeKeyWords(mem, base + 4, length);
     }
     const tag = mem[base];
     let value;
@@ -2042,9 +2108,9 @@ function __ksHydrateNewObject(handle, idx, count) {
   if (protoMethods !== 0) __ksProtoMethodLeaseCount += protoMethods;
   // Fresh names have no Rust-side V8 key id yet; writes use the normal registration path.
   lease.newVals = values;
-  __ksMarkLeaseLive();
+  __ksBoaLeaseLive = true;
   const meta = __ksMetaIdx();
-  getUint32ArrayMemory0()[meta + 5] |= 4;
+  getUint32ArrayMemory0()[meta + 5] |= 2 | 4;
 }
 function __ksV8Ret(r) {
   if (r === r) return r;
@@ -2862,7 +2928,7 @@ function __ksConstructThrew(e, preSlot) {
   return e;
 }
 function __ksConstructDone(v, preSlot, preWeak) {
-  __ksPrehydrateFinalize();
+  if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
   if (preSlot === undefined) return __ksHostRet(v);
   return __ksConstructHotResult(v, preSlot, preWeak);
 }
@@ -2876,9 +2942,15 @@ function __ks_v8_construct_s0(slot, preSlot, preWeak) {
 }
 function __ks_v8_construct_s1(slot, tags, n0, preSlot, preWeak) {
   try {
-    __ksMaybeApplyPrehydrate();
-    const a = __ksCallScalarVal(tags & 15, n0);
-    if ((tags & 15) === 12 && a === undefined) return __ksConstructMiss(preSlot);
+    const t0 = tags & 15;
+    let a;
+    if (t0 === 4) {
+      a = n0;
+    } else {
+      if (t0 === 12) __ksMaybeApplyPrehydrate();
+      a = __ksCallScalarVal(t0, n0);
+      if (t0 === 12 && a === undefined) return __ksConstructMiss(preSlot);
+    }
     const ctor = __ksV8Mirror[slot >>> 0];
     return __ksConstructDone(new ctor(a), preSlot, preWeak);
   } catch (e) {
@@ -2887,11 +2959,21 @@ function __ks_v8_construct_s1(slot, tags, n0, preSlot, preWeak) {
 }
 function __ks_v8_construct_s2(slot, tags, n0, n1, preSlot, preWeak) {
   try {
-    __ksMaybeApplyPrehydrate();
-    const a = __ksCallScalarVal(tags & 15, n0);
-    const b = __ksCallScalarVal((tags >>> 4) & 15, n1);
-    if (((tags & 15) === 12 && a === undefined) ||
-        (((tags >>> 4) & 15) === 12 && b === undefined)) return __ksConstructMiss(preSlot);
+    let a;
+    let b;
+    if (tags === 68) {
+      a = n0;
+      b = n1;
+    } else {
+      const t0 = tags & 15;
+      const t1 = (tags >>> 4) & 15;
+      if (t0 === 12 || t1 === 12) __ksMaybeApplyPrehydrate();
+      a = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
+      b = t1 === 4 ? n1 : __ksCallScalarVal(t1, n1);
+      if ((t0 === 12 && a === undefined) || (t1 === 12 && b === undefined)) {
+        return __ksConstructMiss(preSlot);
+      }
+    }
     const ctor = __ksV8Mirror[slot >>> 0];
     return __ksConstructDone(new ctor(a, b), preSlot, preWeak);
   } catch (e) {
@@ -2900,14 +2982,28 @@ function __ks_v8_construct_s2(slot, tags, n0, n1, preSlot, preWeak) {
 }
 function __ks_v8_construct_s3(slot, tags, n0, n1, n2, preSlot, preWeak) {
   try {
-    __ksMaybeApplyPrehydrate();
-    const a = __ksCallScalarVal(tags & 15, n0);
-    const b = __ksCallScalarVal((tags >>> 4) & 15, n1);
-    const c = __ksCallScalarVal((tags >>> 8) & 15, n2);
-    if (((tags & 15) === 12 && a === undefined) ||
-        (((tags >>> 4) & 15) === 12 && b === undefined) ||
-        (((tags >>> 8) & 15) === 12 && c === undefined)) {
-      return __ksConstructMiss(preSlot);
+    let a;
+    let b;
+    let c;
+    if (tags === 1092) {
+      a = n0;
+      b = n1;
+      c = n2;
+    } else {
+      const t0 = tags & 15;
+      const t1 = (tags >>> 4) & 15;
+      const t2 = (tags >>> 8) & 15;
+      if (t0 === 12 || t1 === 12 || t2 === 12) __ksMaybeApplyPrehydrate();
+      a = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
+      b = t1 === 4 ? n1 : __ksCallScalarVal(t1, n1);
+      c = t2 === 4 ? n2 : __ksCallScalarVal(t2, n2);
+      if (
+        (t0 === 12 && a === undefined) ||
+        (t1 === 12 && b === undefined) ||
+        (t2 === 12 && c === undefined)
+      ) {
+        return __ksConstructMiss(preSlot);
+      }
     }
     const ctor = __ksV8Mirror[slot >>> 0];
     return __ksConstructDone(new ctor(a, b, c), preSlot, preWeak);
@@ -2917,6 +3013,8 @@ function __ks_v8_construct_s3(slot, tags, n0, n1, n2, preSlot, preWeak) {
 }
 function __ks_v8_call_method0(slot, keyId) {
   __ksRecentDirectCall = true;
+  slot = slot >>> 0;
+  keyId = keyId >>> 0;
   try {
     const obj = __ksV8Mirror[slot];
     const fn = obj[__ksBoaKeys[keyId]];
@@ -2925,7 +3023,13 @@ function __ks_v8_call_method0(slot, keyId) {
       __ksWriteHostMeta(14, 0);
       return __ksNaN;
     }
-    return __ksCalled(__ksDirectCall(fn, obj));
+    const r = __ksDirectCall(fn, obj);
+    if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
+    if (typeof r === "number" && r === r) {
+      __ksHostVal = undefined;
+      return r;
+    }
+    return __ksHostRet(r);
   } catch (e) {
     return __ksThrowRet(e);
   }
@@ -2989,9 +3093,14 @@ function __ks_v8_call_method_s1(slot, keyId, t0, n0) {
   t0 = t0 >>> 0;
   __ksRecentDirectCall = true;
   try {
-    if (t0 === 12) __ksMaybeApplyPrehydrate();
-    const arg0 = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
-    if (t0 === 12 && arg0 === undefined) return __ksSlotMiss();
+    let arg0;
+    if (t0 === 4) {
+      arg0 = n0;
+    } else {
+      if (t0 === 12) __ksMaybeApplyPrehydrate();
+      arg0 = __ksCallScalarVal(t0, n0);
+      if (t0 === 12 && arg0 === undefined) return __ksSlotMiss();
+    }
     const obj = __ksV8Mirror[slot];
     const fn = obj[__ksBoaKeys[keyId]];
     if (typeof fn !== "function") {
@@ -2999,7 +3108,13 @@ function __ks_v8_call_method_s1(slot, keyId, t0, n0) {
       __ksWriteHostMeta(14, 0);
       return __ksNaN;
     }
-    return __ksCalled(__ksDirectCall(fn, obj, arg0));
+    const r = __ksDirectCall(fn, obj, arg0);
+    if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
+    if (typeof r === "number" && r === r) {
+      __ksHostVal = undefined;
+      return r;
+    }
+    return __ksHostRet(r);
   } catch (e) {
     return __ksThrowRet(e);
   }
@@ -3010,13 +3125,26 @@ function __ks_v8_call_method_s2(slot, keyId, tags, n0, n1) {
   tags = tags >>> 0;
   __ksRecentDirectCall = true;
   try {
-    const t0 = tags & 15;
-    const t1 = (tags >> 4) & 15;
-    if (t0 === 12 || t1 === 12) __ksMaybeApplyPrehydrate();
-    const arg0 = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
-    const arg1 = t1 === 4 ? n1 : __ksCallScalarVal(t1, n1);
-    if ((t0 === 12 && arg0 === undefined) || (t1 === 12 && arg1 === undefined)) {
-      return __ksSlotMiss();
+    let arg0;
+    let arg1;
+    if (tags === 68) {
+      arg0 = n0;
+      arg1 = n1;
+    } else if (tags === 204) {
+      __ksMaybeApplyPrehydrate();
+      arg0 = __ksLeaseProxy(n0);
+      if (arg0 === undefined) return __ksSlotMiss();
+      arg1 = __ksLeaseProxy(n1);
+      if (arg1 === undefined) return __ksSlotMiss();
+    } else {
+      const t0 = tags & 15;
+      const t1 = (tags >> 4) & 15;
+      if (t0 === 12 || t1 === 12) __ksMaybeApplyPrehydrate();
+      arg0 = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
+      arg1 = t1 === 4 ? n1 : __ksCallScalarVal(t1, n1);
+      if ((t0 === 12 && arg0 === undefined) || (t1 === 12 && arg1 === undefined)) {
+        return __ksSlotMiss();
+      }
     }
     const obj = __ksV8Mirror[slot];
     const fn = obj[__ksBoaKeys[keyId]];
@@ -3025,7 +3153,13 @@ function __ks_v8_call_method_s2(slot, keyId, tags, n0, n1) {
       __ksWriteHostMeta(14, 0);
       return __ksNaN;
     }
-    return __ksCalled(__ksDirectCall(fn, obj, arg0, arg1));
+    const r = __ksDirectCall(fn, obj, arg0, arg1);
+    if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
+    if (typeof r === "number" && r === r) {
+      __ksHostVal = undefined;
+      return r;
+    }
+    return __ksHostRet(r);
   } catch (e) {
     return __ksThrowRet(e);
   }
@@ -3036,19 +3170,28 @@ function __ks_v8_call_method_s3(slot, keyId, tags, n0, n1, n2) {
   tags = tags >>> 0;
   __ksRecentDirectCall = true;
   try {
+    let arg0;
+    let arg1;
+    let arg2;
     const t0 = tags & 15;
     const t1 = (tags >> 4) & 15;
     const t2 = (tags >> 8) & 15;
-    if (t0 === 12 || t1 === 12 || t2 === 12) __ksMaybeApplyPrehydrate();
-    const arg0 = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
-    const arg1 = t1 === 4 ? n1 : __ksCallScalarVal(t1, n1);
-    const arg2 = t2 === 4 ? n2 : __ksCallScalarVal(t2, n2);
-    if (
-      (t0 === 12 && arg0 === undefined) ||
-      (t1 === 12 && arg1 === undefined) ||
-      (t2 === 12 && arg2 === undefined)
-    ) {
-      return __ksSlotMiss();
+    if (t0 === 4 && t1 === 4 && t2 !== 12) {
+      arg0 = n0;
+      arg1 = n1;
+      arg2 = t2 === 4 ? n2 : __ksCallScalarVal(t2, n2);
+    } else {
+      if (t0 === 12 || t1 === 12 || t2 === 12) __ksMaybeApplyPrehydrate();
+      arg0 = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
+      arg1 = t1 === 4 ? n1 : __ksCallScalarVal(t1, n1);
+      arg2 = t2 === 4 ? n2 : __ksCallScalarVal(t2, n2);
+      if (
+        (t0 === 12 && arg0 === undefined) ||
+        (t1 === 12 && arg1 === undefined) ||
+        (t2 === 12 && arg2 === undefined)
+      ) {
+        return __ksSlotMiss();
+      }
     }
     const obj = __ksV8Mirror[slot];
     const fn = obj[__ksBoaKeys[keyId]];
@@ -3057,76 +3200,124 @@ function __ks_v8_call_method_s3(slot, keyId, tags, n0, n1, n2) {
       __ksWriteHostMeta(14, 0);
       return __ksNaN;
     }
-    return __ksCalled(__ksDirectCall(fn, obj, arg0, arg1, arg2));
+    const r = __ksDirectCall(fn, obj, arg0, arg1, arg2);
+    if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
+    if (typeof r === "number" && r === r) {
+      __ksHostVal = undefined;
+      return r;
+    }
+    return __ksHostRet(r);
   } catch (e) {
     return __ksThrowRet(e);
   }
 }
 function __ks_v8_call_method_s4(slot, keyId, tags, n0, n1, n2, n3) {
   __ksRecentDirectCall = true;
+  slot = slot >>> 0;
+  keyId = keyId >>> 0;
+  tags = tags >>> 0;
   try {
-    const t0 = tags & 15;
-    const t1 = (tags >>> 4) & 15;
-    const t2 = (tags >>> 8) & 15;
-    const t3 = (tags >>> 12) & 15;
-    if (t0 === 12 || t1 === 12 || t2 === 12 || t3 === 12) __ksMaybeApplyPrehydrate();
-    const a = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
-    const b = t1 === 4 ? n1 : __ksCallScalarVal(t1, n1);
-    const c = t2 === 4 ? n2 : __ksCallScalarVal(t2, n2);
-    const d = t3 === 4 ? n3 : __ksCallScalarVal(t3, n3);
-    if (
-      (t0 === 12 && a === undefined) ||
-      (t1 === 12 && b === undefined) ||
-      (t2 === 12 && c === undefined) ||
-      (t3 === 12 && d === undefined)
-    ) {
-      return __ksSlotMiss();
+    let a;
+    let b;
+    let c;
+    let d;
+    if (tags === 17476) {
+      a = n0;
+      b = n1;
+      c = n2;
+      d = n3;
+    } else {
+      const t0 = tags & 15;
+      const t1 = (tags >>> 4) & 15;
+      const t2 = (tags >>> 8) & 15;
+      const t3 = (tags >>> 12) & 15;
+      if (t0 === 12 || t1 === 12 || t2 === 12 || t3 === 12) __ksMaybeApplyPrehydrate();
+      a = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
+      b = t1 === 4 ? n1 : __ksCallScalarVal(t1, n1);
+      c = t2 === 4 ? n2 : __ksCallScalarVal(t2, n2);
+      d = t3 === 4 ? n3 : __ksCallScalarVal(t3, n3);
+      if (
+        (t0 === 12 && a === undefined) ||
+        (t1 === 12 && b === undefined) ||
+        (t2 === 12 && c === undefined) ||
+        (t3 === 12 && d === undefined)
+      ) {
+        return __ksSlotMiss();
+      }
     }
-    const obj = __ksV8Mirror[slot >>> 0];
-    const fn = obj[__ksBoaKeys[keyId >>> 0]];
+    const obj = __ksV8Mirror[slot];
+    const fn = obj[__ksBoaKeys[keyId]];
     if (typeof fn !== "function") {
       __ksHostVal = undefined;
       __ksWriteHostMeta(14, 0);
       return __ksNaN;
     }
-    return __ksCalled(__ksDirectCall(fn, obj, a, b, c, d));
+    const r = __ksDirectCall(fn, obj, a, b, c, d);
+    if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
+    if (typeof r === "number" && r === r) {
+      __ksHostVal = undefined;
+      return r;
+    }
+    return __ksHostRet(r);
   } catch (e) {
     return __ksThrowRet(e);
   }
 }
 function __ks_v8_call_method_s5(slot, keyId, tags, n0, n1, n2, n3, n4) {
   __ksRecentDirectCall = true;
+  slot = slot >>> 0;
+  keyId = keyId >>> 0;
+  tags = tags >>> 0;
   try {
-    const t0 = tags & 15;
-    const t1 = (tags >>> 4) & 15;
-    const t2 = (tags >>> 8) & 15;
-    const t3 = (tags >>> 12) & 15;
-    const t4 = (tags >>> 16) & 15;
-    if (t0 === 12 || t1 === 12 || t2 === 12 || t3 === 12 || t4 === 12) {
-      __ksMaybeApplyPrehydrate();
+    let a;
+    let b;
+    let c;
+    let d;
+    let e;
+    if (tags === 279620) {
+      a = n0;
+      b = n1;
+      c = n2;
+      d = n3;
+      e = n4;
+    } else {
+      const t0 = tags & 15;
+      const t1 = (tags >>> 4) & 15;
+      const t2 = (tags >>> 8) & 15;
+      const t3 = (tags >>> 12) & 15;
+      const t4 = (tags >>> 16) & 15;
+      if (t0 === 12 || t1 === 12 || t2 === 12 || t3 === 12 || t4 === 12) {
+        __ksMaybeApplyPrehydrate();
+      }
+      a = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
+      b = t1 === 4 ? n1 : __ksCallScalarVal(t1, n1);
+      c = t2 === 4 ? n2 : __ksCallScalarVal(t2, n2);
+      d = t3 === 4 ? n3 : __ksCallScalarVal(t3, n3);
+      e = t4 === 4 ? n4 : __ksCallScalarVal(t4, n4);
+      if (
+        (t0 === 12 && a === undefined) ||
+        (t1 === 12 && b === undefined) ||
+        (t2 === 12 && c === undefined) ||
+        (t3 === 12 && d === undefined) ||
+        (t4 === 12 && e === undefined)
+      ) {
+        return __ksSlotMiss();
+      }
     }
-    const a = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
-    const b = t1 === 4 ? n1 : __ksCallScalarVal(t1, n1);
-    const c = t2 === 4 ? n2 : __ksCallScalarVal(t2, n2);
-    const d = t3 === 4 ? n3 : __ksCallScalarVal(t3, n3);
-    const e = t4 === 4 ? n4 : __ksCallScalarVal(t4, n4);
-    if (
-      (t0 === 12 && a === undefined) ||
-      (t1 === 12 && b === undefined) ||
-      (t2 === 12 && c === undefined) ||
-      (t3 === 12 && d === undefined) ||
-      (t4 === 12 && e === undefined)
-    ) {
-      return __ksSlotMiss();
-    }
-    const obj = __ksV8Mirror[slot >>> 0];
-    const fn = obj[__ksBoaKeys[keyId >>> 0]];
+    const obj = __ksV8Mirror[slot];
+    const fn = obj[__ksBoaKeys[keyId]];
     if (typeof fn !== "function") {
       __ksHostVal = undefined;
       __ksWriteHostMeta(14, 0);
       return __ksNaN;
     }
-    return __ksCalled(__ksDirectCall(fn, obj, a, b, c, d, e));
+    const r = __ksDirectCall(fn, obj, a, b, c, d, e);
+    if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
+    if (typeof r === "number" && r === r) {
+      __ksHostVal = undefined;
+      return r;
+    }
+    return __ksHostRet(r);
   } catch (e) {
     return __ksThrowRet(e);
   }
@@ -4624,6 +4815,16 @@ function __ks_bridge_tramp_shims() {
       const r = __ksCallS0(h, 0, 0);
       return r === r ? r : __ksV8Ret(r);
     }
+    if (__ksDirtyLeaseCount === 0 && t !== null && typeof t === "object") {
+      let th = __ksWmGetFn(__ksOurV8, t);
+      if (th === undefined) th = __ksWmGetFn(__ksTargetHandles, t);
+      if (th !== undefined) {
+        const r = __ksCallS0(h, 10, th);
+        if (r === r) return r;
+        if (isScalarMiss(r)) return __ksV8Ret(ks_bridge_call0(h, 10, th, t));
+        return __ksV8Ret(r);
+      }
+    }
     flushDispatchLeases();
     const tt = t === undefined ? 0 : __ksValTag(t);
     const th = tt >= 10 && tt <= 13 ? __ksArgHandle : tt === 4 ? t : 0;
@@ -4636,7 +4837,7 @@ function __ks_bridge_tramp_shims() {
     } else {
       r = ks_bridge_call0(h, tt, th, tt === 4 || tt === 13 ? undefined : t);
     }
-    return __ksV8Ret(r);
+    return r === r ? r : __ksV8Ret(r);
   };
   callDispatch.c1 = function (h, t, a0) {
     if (t === undefined && typeof a0 === "number" && __ksDirtyLeaseCount === 0) {
@@ -4648,8 +4849,26 @@ function __ks_bridge_tramp_shims() {
       if (handle === undefined) handle = __ksWmGetFn(__ksTargetHandles, a0);
       if (handle !== undefined) {
         const r = __ksCallS1(h, 160, 0, handle);
+        if (r === r) return r;
         if (isScalarMiss(r)) return __ksV8Ret(ks_bridge_call1(h, 160, 0, undefined, handle, a0));
-        return r === r ? r : __ksV8Ret(r);
+        return __ksV8Ret(r);
+      }
+    }
+    if (
+      __ksDirtyLeaseCount === 0 &&
+      typeof a0 === "number" &&
+      t !== null &&
+      typeof t === "object"
+    ) {
+      let th = __ksWmGetFn(__ksOurV8, t);
+      if (th === undefined) th = __ksWmGetFn(__ksTargetHandles, t);
+      if (th !== undefined) {
+        const r = __ksCallS1(h, 74, th, a0);
+        if (r === r) return r;
+        if (isScalarMiss(r)) {
+          return __ksV8Ret(ks_bridge_call1(h, 74, th, t, a0, undefined));
+        }
+        return __ksV8Ret(r);
       }
     }
     flushDispatchLeases();
@@ -4681,7 +4900,7 @@ function __ks_bridge_tramp_shims() {
         t0 === 4 || t0 === 13 ? undefined : a0,
       );
     }
-    return __ksV8Ret(r);
+    return r === r ? r : __ksV8Ret(r);
   };
   callDispatch.c2 = function (h, t, a0, a1) {
     if (
@@ -4704,10 +4923,11 @@ function __ks_bridge_tramp_shims() {
       if (handle === undefined) handle = __ksWmGetFn(__ksTargetHandles, a0);
       if (handle !== undefined) {
         const r = __ksCallS2(h, 1184, 0, handle, a1);
+        if (r === r) return r;
         if (isScalarMiss(r)) {
           return __ksV8Ret(ks_bridge_call2(h, 1184, 0, undefined, handle, a0, a1, undefined));
         }
-        return r === r ? r : __ksV8Ret(r);
+        return __ksV8Ret(r);
       }
     }
     flushDispatchLeases();
@@ -4745,7 +4965,7 @@ function __ks_bridge_tramp_shims() {
         t1 === 4 || t1 === 13 ? undefined : a1,
       );
     }
-    return __ksV8Ret(r);
+    return r === r ? r : __ksV8Ret(r);
   };
   callDispatch.c3 = function (h, t, a0, a1, a2) {
     if (
@@ -4799,7 +5019,7 @@ function __ks_bridge_tramp_shims() {
         t2 === 4 || t2 === 13 ? undefined : a2,
       );
     }
-    return __ksV8Ret(r);
+    return r === r ? r : __ksV8Ret(r);
   };
   function dispatchMany(h, t, args) {
     flushDispatchLeases();
@@ -4818,6 +5038,7 @@ function __ks_bridge_tramp_shims() {
       const r = args.length === 4
         ? __ksCallS4(h, tags, th, nums[0], nums[1], nums[2], nums[3])
         : __ksCallS5(h, tags, th, nums[0], nums[1], nums[2], nums[3], nums[4]);
+      if (r === r) return r;
       if (!isScalarMiss(r)) return __ksV8Ret(r);
     }
     return callDispatch(h, t, args);
@@ -4827,6 +5048,7 @@ function __ks_bridge_tramp_shims() {
         typeof a0 === "number" && typeof a1 === "number" &&
         typeof a2 === "number" && typeof a3 === "number") {
       const r = __ksCallS4(h, 0x44440, 0, a0, a1, a2, a3);
+      if (r === r) return r;
       return isScalarMiss(r) ? callDispatch(h, t, [a0, a1, a2, a3]) : __ksV8Ret(r);
     }
     return dispatchMany(h, t, [a0, a1, a2, a3]);
@@ -4836,6 +5058,7 @@ function __ks_bridge_tramp_shims() {
         typeof a0 === "number" && typeof a1 === "number" &&
         typeof a2 === "number" && typeof a3 === "number" && typeof a4 === "number") {
       const r = __ksCallS5(h, 0x444440, 0, a0, a1, a2, a3, a4);
+      if (r === r) return r;
       return isScalarMiss(r) ? callDispatch(h, t, [a0, a1, a2, a3, a4]) : __ksV8Ret(r);
     }
     return dispatchMany(h, t, [a0, a1, a2, a3, a4]);
@@ -4873,7 +5096,7 @@ function __ks_bridge_tramp_shims() {
     } else {
       r = ks_bridge_method0(fh, rh, tt, th, tt === 4 || tt === 13 ? undefined : s);
     }
-    return __ksV8Ret(r);
+    return r === r ? r : __ksV8Ret(r);
   };
   methodDispatch.m1 = function (fh, rh, t, a0) {
     if (__ksDirtyLeaseCount === 0) {
@@ -4931,7 +5154,7 @@ function __ks_bridge_tramp_shims() {
         t0 === 4 || t0 === 13 ? undefined : a0,
       );
     }
-    return __ksV8Ret(r);
+    return r === r ? r : __ksV8Ret(r);
   };
   methodDispatch.m2 = function (fh, rh, t, a0, a1) {
     if (__ksDirtyLeaseCount === 0 && typeof a0 === "number" && typeof a1 === "number") {
@@ -4986,7 +5209,7 @@ function __ks_bridge_tramp_shims() {
         t1 === 4 || t1 === 13 ? undefined : a1,
       );
     }
-    return __ksV8Ret(r);
+    return r === r ? r : __ksV8Ret(r);
   };
   methodDispatch.m3 = function (fh, rh, t, a0, a1, a2) {
     if (__ksDirtyLeaseCount === 0 && typeof a0 === "number" && typeof a1 === "number") {
@@ -5064,7 +5287,7 @@ function __ks_bridge_tramp_shims() {
         t2 === 4 || t2 === 13 ? undefined : a2,
       );
     }
-    return __ksV8Ret(r);
+    return r === r ? r : __ksV8Ret(r);
   };
   methodDispatch.mv = methodDispatch;
   function constructDispatch(h, a) {
@@ -5258,6 +5481,7 @@ console.log("[build-wasm] post-pass: direct Boa bridge imports");
       "__ks_v8_construct_s1",
       "__ks_v8_construct_s2",
       "__ks_v8_construct_s3",
+      "__ks_v8_call_method0",
       "__ks_v8_call_method_s1",
       "__ks_v8_call_method_s2",
       "__ks_v8_call_method_s3",
