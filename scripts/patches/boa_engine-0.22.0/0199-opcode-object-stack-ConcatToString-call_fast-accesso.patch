@@ -1,0 +1,432 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 21:04:16 +0000
+Subject: [PATCH] opcode,object: stack ConcatToString, call_fast accessors,
+ lookup_indexed ordinary ops and borrow-first ToPropertyKey
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/object/internal_methods/mod.rs | 101 +++++++++++++++++++-----
+ src/vm/opcode/concat/mod.rs        | 121 +++++++++++++++++++++++++++--
+ src/vm/opcode/mod.rs               |  16 +++-
+ src/vm/opcode/to/mod.rs            |  24 +++++-
+ 4 files changed, 230 insertions(+), 32 deletions(-)
+
+diff --git a/src/object/internal_methods/mod.rs b/src/object/internal_methods/mod.rs
+index aacd33d..fbaf5e7 100644
+--- a/src/object/internal_methods/mod.rs
++++ b/src/object/internal_methods/mod.rs
+@@ -868,7 +868,7 @@ pub(crate) fn ordinary_has_property(
+     key: &PropertyKey,
+     context: &mut InternalMethodPropertyContext<'_>,
+ ) -> JsResult<bool> {
+-    if !matches!(key, PropertyKey::Index(_)) && has_ordinary_get_own_property(obj) {
++    if has_ordinary_get_own_property(obj) {
+         match own_property_lookup(obj, key, context) {
+             OwnPropertyLookup::Data(_)
+             | OwnPropertyLookup::Accessor(_)
+@@ -992,6 +992,12 @@ fn call_getter(
+     receiver: &JsValue,
+     context: &mut InternalMethodPropertyContext<'_>,
+ ) -> JsResult<JsValue> {
++    // A primitive receiver needs sloppy `this` boxing, which `call_fast` plans skip.
++    if receiver.is_object() {
++        if let Some(result) = get.with_object(|object| object.call_fast(receiver, &[], context)) {
++            return result;
++        }
++    }
+     get.call(receiver, &[], context)
+ }
+
+@@ -1133,7 +1139,7 @@ pub(crate) fn ordinary_try_get(
+     receiver: JsValue,
+     context: &mut InternalMethodPropertyContext<'_>,
+ ) -> JsResult<Option<JsValue>> {
+-    if !matches!(key, PropertyKey::Index(_)) && has_ordinary_get_own_property(obj) {
++    if has_ordinary_get_own_property(obj) {
+         match own_property_lookup(obj, key, context) {
+             OwnPropertyLookup::Data(value) => return Ok(Some(value)),
+             OwnPropertyLookup::Accessor(getter) => {
+@@ -1185,7 +1191,7 @@ pub(crate) fn ordinary_try_get(
+                 // 6. Let getter be desc.[[Get]].
+                 DescriptorKind::Accessor { get: Some(get), .. } if !get.is_undefined() => {
+                     // 8. Return ? Call(getter, Receiver).
+-                    get.call(&receiver, &[], context).map(Some)
++                    call_getter(get, &receiver, context).map(Some)
+                 }
+                 // 7. If getter is undefined, return undefined.
+                 _ => Ok(Some(JsValue::undefined())),
+@@ -1362,6 +1368,11 @@ fn set_missing_own_property(
+     set_missing_own_property_generic(obj, key, value, receiver, context)
+ }
+
++enum MissingWalk {
++    EndAtNull(JsObject),
++    Stop { parent: JsObject, hops: usize },
++}
++
+ /// Walks an ordinary prototype chain while `key` is absent, then updates or creates the data
+ /// property on the receiver. Stops at the first prototype with a property or exotic methods.
+ fn fast_set_missing_walk(
+@@ -1372,24 +1383,57 @@ fn fast_set_missing_walk(
+     receiver: &JsValue,
+     context: &mut InternalMethodPropertyContext<'_>,
+ ) -> JsResult<bool> {
+-    let parent = current
+-        .borrow()
+-        .properties()
+-        .shape
+-        .with_prototype(|prototype| prototype.cloned());
+-    let Some(parent) = parent else {
+-        return finish_missing_at_null(current, key, value, receiver, context);
++    let outcome = {
++        let borrowed = current.borrow();
++        walk_missing_prototypes(current, borrowed.properties(), key)
+     };
+-    let hop = hops + 1;
+-    let can_walk = has_ordinary_set(&parent)
+-        && has_ordinary_get_own_property(&parent)
+-        && has_ordinary_get_prototype_of(&parent)
+-        && parent.borrow().properties().shape.lookup(key).is_none();
+-    if !can_walk {
+-        apply_prototype_marks(context, hop);
+-        return parent.__set__(key.clone(), value, receiver.clone(), context);
++    match outcome {
++        MissingWalk::EndAtNull(last) => {
++            finish_missing_at_null(&last, key, value, receiver, context)
++        }
++        MissingWalk::Stop { parent, hops: walked } => {
++            apply_prototype_marks(context, hops + walked);
++            parent.__set__(key.clone(), value, receiver.clone(), context)
++        }
+     }
+-    fast_set_missing_walk(&parent, hop, key, value, receiver, context)
++}
++
++/// Walks from `properties`' prototype without cloning intermediate prototypes; each object is
++/// borrowed once, and all borrows drop before any user code runs.
++fn walk_missing_prototypes(
++    current: &JsObject,
++    properties: &PropertyMap,
++    key: &PropertyKey,
++) -> MissingWalk {
++    properties.shape.with_prototype(|prototype| {
++        let Some(parent) = prototype else {
++            return MissingWalk::EndAtNull(current.clone());
++        };
++        if !has_ordinary_set(parent)
++            || !has_ordinary_get_own_property(parent)
++            || !has_ordinary_get_prototype_of(parent)
++        {
++            return MissingWalk::Stop {
++                parent: parent.clone(),
++                hops: 1,
++            };
++        }
++        let borrowed = parent.borrow();
++        let parent_properties = borrowed.properties();
++        if parent_properties.shape.lookup(key).is_some() {
++            return MissingWalk::Stop {
++                parent: parent.clone(),
++                hops: 1,
++            };
++        }
++        match walk_missing_prototypes(parent, parent_properties, key) {
++            MissingWalk::Stop { parent, hops } => MissingWalk::Stop {
++                parent,
++                hops: hops + 1,
++            },
++            end => end,
++        }
++    })
+ }
+
+ /// Applies the prototype slot bits for `hops` prototype links without repeating idempotent work.
+@@ -1583,7 +1627,19 @@ fn set_accessor(
+     match own_desc.set() {
+         Some(set) if !set.is_undefined() => {
+             // 7. Perform ? Call(setter, Receiver, « V »).
+-            set.call(&receiver, &[value], context)?;
++            // A primitive receiver needs sloppy `this` boxing, which `call_fast` plans skip.
++            let args = [value];
++            if receiver.is_object() {
++                if let Some(result) =
++                    set.with_object(|object| object.call_fast(&receiver, &args, context))
++                {
++                    result?;
++                } else {
++                    set.call(&receiver, &args, context)?;
++                }
++            } else {
++                set.call(&receiver, &args, context)?;
++            }
+
+             // 8. Return true.
+             Ok(true)
+@@ -1744,9 +1800,12 @@ pub(crate) fn ordinary_delete(
+     key: &PropertyKey,
+     context: &mut InternalMethodPropertyContext<'_>,
+ ) -> JsResult<bool> {
+-    if !matches!(key, PropertyKey::Index(_)) && has_ordinary_get_own_property(obj) {
++    if has_ordinary_get_own_property(obj) {
+         if let Ok(mut borrowed) = obj.try_borrow_mut() {
+             let properties = borrowed.properties_mut();
++            if matches!(key, PropertyKey::Index(_)) {
++                return Ok(properties.delete_own_property(key));
++            }
+             let Some(slot) = properties.shape.lookup(key) else {
+                 return Ok(true);
+             };
+diff --git a/src/vm/opcode/concat/mod.rs b/src/vm/opcode/concat/mod.rs
+index 2afd438..7fa4608 100644
+--- a/src/vm/opcode/concat/mod.rs
++++ b/src/vm/opcode/concat/mod.rs
+@@ -1,7 +1,8 @@
+-use super::RegisterOperand;
++use super::{RegisterOperand, args::read};
+ use crate::{
+     Context, JsResult, JsString,
+     builtins::number::i32_to_js_string,
++    js_string,
+     string::{JsStr, StaticJsStrings},
+     vm::opcode::Operation,
+ };
+@@ -14,6 +15,65 @@ use thin_vec::ThinVec;
+ #[derive(Debug, Clone, Copy)]
+ pub(crate) struct ConcatToString;
+
++/// Registers of a `ConcatToString`, held on the stack when they fit.
++#[allow(variant_size_differences)]
++pub(crate) enum ConcatArgs {
++    /// Up to [`ConcatToString::INLINE_PARTS`] parts kept inline.
++    Inline {
++        values: [RegisterOperand; ConcatToString::INLINE_PARTS],
++        len: u8,
++    },
++    /// Larger part lists decoded into a heap buffer.
++    Heap(ThinVec<RegisterOperand>),
++}
++
++impl ConcatArgs {
++    #[inline]
++    fn as_slice(&self) -> &[RegisterOperand] {
++        match self {
++            Self::Inline { values, len } => &values[..usize::from(*len)],
++            Self::Heap(values) => values,
++        }
++    }
++}
++
++/// Decodes `ConcatToString`'s length-prefixed register list without a heap buffer when small.
++pub(crate) fn decode_concat_operands(
++    bytes: &[u8],
++    pos: usize,
++) -> ((RegisterOperand, ConcatArgs), usize) {
++    let (dst, pos) = read::<u32>(bytes, pos);
++    let dst = RegisterOperand::new(dst);
++    let (len, mut pos) = read::<u32>(bytes, pos);
++    let len = len as usize;
++    if len <= ConcatToString::INLINE_PARTS {
++        let mut values = [RegisterOperand::new(0); ConcatToString::INLINE_PARTS];
++        for slot in &mut values[..len] {
++            let (register, next) = read::<u32>(bytes, pos);
++            *slot = RegisterOperand::new(register);
++            pos = next;
++        }
++        (
++            (
++                dst,
++                ConcatArgs::Inline {
++                    values,
++                    len: len as u8,
++                },
++            ),
++            pos,
++        )
++    } else {
++        let mut values = ThinVec::with_capacity(len);
++        for _ in 0..len {
++            let (register, next) = read::<u32>(bytes, pos);
++            values.push(RegisterOperand::new(register));
++            pos = next;
++        }
++        ((dst, ConcatArgs::Heap(values)), pos)
++    }
++}
++
+ impl ConcatToString {
+     /// Parts concatenated from the stack before the operation falls back to heap buffers.
+     const INLINE_PARTS: usize = 8;
+@@ -25,14 +85,15 @@ impl ConcatToString {
+     /// shared helper still avoids the temporary `[JsStr; 8]` array the old path needed.
+     #[inline(never)]
+     pub(super) fn operation(
+-        (string, values): (RegisterOperand, ThinVec<RegisterOperand>),
++        (string, values): (RegisterOperand, ConcatArgs),
+
+         context: &mut Context,
+     ) -> JsResult<()> {
++        let values = values.as_slice();
+         let result = if values.len() <= Self::INLINE_PARTS {
+-            Self::concat_inline(&values, context)
++            Self::concat_inline(values, context)
+         } else {
+-            Self::concat_slow(&values, context)
++            Self::concat_slow(values, context)
+         };
+         let s = match result {
+             Ok(s) => s,
+@@ -84,6 +145,29 @@ impl ConcatToString {
+                 single_index = index;
+                 continue;
+             }
++            let literal: Option<&[u8]> = if register.is_null() {
++                Some(&b"null"[..])
++            } else if register.is_undefined() {
++                Some(&b"undefined"[..])
++            } else {
++                register.as_boolean().map(|boolean| {
++                    if boolean {
++                        &b"true"[..]
++                    } else {
++                        &b"false"[..]
++                    }
++                })
++            };
++            if let Some(bytes) = literal {
++                if bytes.len() > Self::FAST_BUFFER_BYTES - len {
++                    return None;
++                }
++                buffer[len..len + bytes.len()].copy_from_slice(bytes);
++                len += bytes.len();
++                nonempty += 1;
++                single_index = index;
++                continue;
++            }
+             let Some(part_len) = register.with_string(|string| {
+                 let js_str = string.as_str();
+                 let bytes = js_str.as_latin1()?;
+@@ -111,6 +195,19 @@ impl ConcatToString {
+             if let Some(integer) = register.as_integer32() {
+                 return Some(i32_to_js_string(integer));
+             }
++            if register.is_null() {
++                return Some(js_string!("null"));
++            }
++            if register.is_undefined() {
++                return Some(js_string!("undefined"));
++            }
++            if let Some(boolean) = register.as_boolean() {
++                return Some(if boolean {
++                    js_string!("true")
++                } else {
++                    js_string!("false")
++                });
++            }
+             return register.with_string(|string| intern_concat_result(string.clone_ref()));
+         }
+
+@@ -168,8 +265,20 @@ impl ConcatToString {
+             }
+         }
+
+-        let parts: Vec<JsStr<'_>> = strings.iter().map(JsString::as_str).collect();
+-        Ok(JsString::concat_array(&parts))
++        let mut parts_buf = [JsStr::EMPTY; Self::INLINE_PARTS];
++        let parts_heap: Vec<JsStr<'_>>;
++        let parts: &[JsStr<'_>] = if strings.len() <= Self::INLINE_PARTS {
++            for (slot, string) in parts_buf.iter_mut().zip(&strings) {
++                *slot = string.as_str();
++            }
++            &parts_buf[..strings.len()]
++        } else {
++            let mut heap = Vec::with_capacity(strings.len());
++            heap.extend(strings.iter().map(JsString::as_str));
++            parts_heap = heap;
++            &parts_heap
++        };
++        Ok(JsString::concat_array(parts))
+     }
+ }
+
+diff --git a/src/vm/opcode/mod.rs b/src/vm/opcode/mod.rs
+index 7cf70df..23841ad 100644
+--- a/src/vm/opcode/mod.rs
++++ b/src/vm/opcode/mod.rs
+@@ -1553,6 +1553,16 @@ fn encode_instruction<A: Argument>(opcode: Opcode, args: A, bytes: &mut Vec<u8>)
+     args.encode(bytes);
+ }
+
++/// Decodes an opcode's operands, keeping `ConcatToString`'s register list on the stack.
++macro_rules! decode_operands {
++    (ConcatToString, $bytes:expr, $pos:expr, $_tuple:ty) => {
++        concat::decode_concat_operands($bytes, $pos)
++    };
++    ($variant:ident, $bytes:expr, $pos:expr, $tuple:ty) => {
++        <$tuple>::decode($bytes, $pos)
++    };
++}
++
+ macro_rules! generate_opcodes {
+     (
+         $(
+@@ -1643,7 +1653,8 @@ macro_rules! generate_opcodes {
+                     // SAFETY: the running frame's bytecode; the frame keeps its code block
+                     // alive until `operation` runs, and the bytes are only read before it.
+                     let bytes = unsafe { &*bytes };
+-                    let (args, next_pc) = <($($($FieldType),*)?)>::decode(bytes, pc + 1);
++                    let (args, next_pc) =
++                        decode_operands!($Variant, bytes, pc + 1, ($($($FieldType),*)?));
+                     context.vm.frame_mut().pc = next_pc as u32;
+                     let result = $Variant::operation(args, context);
+                     IntoCompletionRecord::into_completion_record(result, context)
+@@ -1659,7 +1670,8 @@ macro_rules! generate_opcodes {
+                     *budget = budget.saturating_sub(u32::from($Variant::COST));
+                     // SAFETY: as in the non-budget handler above.
+                     let bytes = unsafe { &*bytes };
+-                    let (args, next_pc) = <($($($FieldType),*)?)>::decode(bytes, pc + 1);
++                    let (args, next_pc) =
++                        decode_operands!($Variant, bytes, pc + 1, ($($($FieldType),*)?));
+                     context.vm.frame_mut().pc = next_pc as u32;
+                     let result = $Variant::operation(args, context);
+                     IntoCompletionRecord::into_completion_record(result, context)
+diff --git a/src/vm/opcode/to/mod.rs b/src/vm/opcode/to/mod.rs
+index 1ca38b9..1b4b2cd 100644
+--- a/src/vm/opcode/to/mod.rs
++++ b/src/vm/opcode/to/mod.rs
+@@ -1,5 +1,5 @@
+ use super::RegisterOperand;
+-use crate::{Context, JsResult, vm::opcode::Operation};
++use crate::{Context, JsResult, property::PropertyKey, vm::opcode::Operation};
+
+ /// `ToPropertyKey` implements the Opcode Operation for `Opcode::ToPropertyKey`
+ ///
+@@ -14,8 +14,26 @@ impl ToPropertyKey {
+         (value, dst): (RegisterOperand, RegisterOperand),
+         context: &mut Context,
+     ) -> JsResult<()> {
+-        let value = context.vm.get_register(value.into()).clone();
+-        let key = value.to_property_key(context)?;
++        let fast = {
++            let register = context.vm.get_register(value.into());
++            if let Some(integer) = register.as_integer32() {
++                Some(PropertyKey::from(integer))
++            } else if let Some(key) =
++                register.with_string(|string| PropertyKey::from(string.clone_ref()))
++            {
++                Some(key)
++            } else {
++                register.as_symbol().map(PropertyKey::from)
++            }
++        };
++        let key = match fast {
++            Some(key) => key,
++            None => context
++                .vm
++                .get_register(value.into())
++                .clone()
++                .to_property_key(context)?,
++        };
+         context.vm.set_register(dst.into(), key.into());
+         Ok(())
+     }
