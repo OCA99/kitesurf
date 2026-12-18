@@ -201,6 +201,14 @@ fn ascii_buf_to_boa(len: usize, word_offset: usize) -> JsString {
     builder.build_latin1()
 }
 
+const BOA_UTF16_CACHE_LEN: usize = 64;
+const BOA_UTF16_STRS_CAP: usize = 256;
+type BoaUtf16Cache = RefCell<std::collections::HashMap<Vec<u16>, JsString, SeededFxBuildHasher>>;
+
+thread_local! {
+    static BOA_UTF16_STRS: BoaUtf16Cache = RefCell::new(page_hash_map());
+}
+
 #[inline(never)]
 fn utf16_buf_to_boa(len: usize) -> JsString {
     utf16_buf_at_to_boa(len, 0)
@@ -208,10 +216,22 @@ fn utf16_buf_to_boa(len: usize) -> JsString {
 
 #[inline(never)]
 fn utf16_buf_at_to_boa(len: usize, word_offset: usize) -> JsString {
-    if len <= 64 {
-        let mut units = [0u16; 64];
+    if len <= BOA_UTF16_CACHE_LEN {
+        let mut units = [0u16; BOA_UTF16_CACHE_LEN];
         read_buf_units(&mut units[..len], word_offset);
-        return JsString::from(&units[..len]);
+        let key = &units[..len];
+        if let Some(s) = BOA_UTF16_STRS.with(|m| m.borrow().get(key).cloned()) {
+            return s;
+        }
+        let s = JsString::from(key);
+        BOA_UTF16_STRS.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() >= BOA_UTF16_STRS_CAP {
+                m.clear();
+            }
+            m.insert(key.to_vec(), s.clone());
+        });
+        return s;
     }
     let mut builder = Utf16JsStringBuilder::with_capacity(len);
     let mut chunk = [0u16; 64];
@@ -3809,7 +3829,7 @@ thread_local! {
 
 // Short V8->Boa ASCII strings repeat per render and per getter read; caching the JsString
 // by bytes avoids a fresh Boa allocation and a 2 KiB staging buffer on every return.
-const BOA_ASCII_CACHE_LEN: usize = 64;
+const BOA_ASCII_CACHE_LEN: usize = 128;
 const BOA_ASCII_STRS_CAP: usize = 512;
 type BoaStringCache = RefCell<std::collections::HashMap<Vec<u8>, JsString, SeededFxBuildHasher>>;
 
@@ -5924,11 +5944,9 @@ fn host_take_string(handle: u64) -> BoaValue {
     BoaValue::from(v8_string_to_boa(v.unchecked_ref::<js_sys::JsString>()))
 }
 
+#[cold]
 #[inline(never)]
 fn host_take_cached_string(id: u32) -> BoaValue {
-    if let Some(s) = cached_boa_string(id) {
-        return BoaValue::from(s);
-    }
     let v = __ks_v8_str_get(id);
     if v.is_string() {
         let s = v8_string_to_boa(v.unchecked_ref::<js_sys::JsString>());
@@ -6034,6 +6052,17 @@ fn v8_host_ret(
         return BoaValue::from(r);
     }
     let (tag, handle) = load_host_ret_meta();
+    decode_host_ret(tag, handle, key, recv, ctx)
+}
+
+#[inline(never)]
+fn decode_host_ret(
+    tag: u32,
+    handle: u64,
+    key: Option<&JsString>,
+    recv: Option<(u64, &JsObject)>,
+    ctx: &mut Context,
+) -> BoaValue {
     match tag {
         HOST_TAG_UNDEFINED => BoaValue::undefined(),
         HOST_TAG_NULL => BoaValue::null(),
@@ -6041,7 +6070,14 @@ fn v8_host_ret(
         HOST_TAG_TRUE => BoaValue::from(true),
         HOST_TAG_NAN => BoaValue::from(f64::NAN),
         HOST_TAG_STRING => host_take_string(handle),
-        HOST_TAG_CACHED_STR => host_take_cached_string(handle as u32),
+        HOST_TAG_CACHED_STR => {
+            let id = handle as u32;
+            if let Some(s) = cached_boa_string(id) {
+                BoaValue::from(s)
+            } else {
+                host_take_cached_string(id)
+            }
+        }
         HOST_TAG_FUNCTION => {
             let mut buf = [0u8; 24];
             let ascii = key.and_then(|k| short_ascii_key(k, &mut buf));
@@ -6566,12 +6602,15 @@ fn classify_long_scalar_args(
 // Hot imports report throws as NaN plus meta tag 15; drain the stashed V8 exception first.
 #[inline(never)]
 fn host_call_finish(r: f64, ctx: &mut Context) -> JsResult<BoaValue> {
-    if r.is_nan() {
-        if let Some(e) = host_throw_stashed() {
-            return Err(v8_error_to_boa(e, ctx));
-        }
+    if !r.is_nan() {
+        return Ok(BoaValue::from(r));
     }
-    let value = v8_host_ret(r, None, None, ctx);
+    let (tag, handle) = load_host_ret_meta();
+    if tag == HOST_TAG_THROW {
+        let e = __ks_host_take_val();
+        return Err(v8_error_to_boa(e, ctx));
+    }
+    let value = decode_host_ret(tag, handle, None, None, ctx);
     maybe_drain_v8_releases();
     Ok(value)
 }
@@ -6585,13 +6624,17 @@ fn host_call_finish_get(
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
     if r.is_nan() {
-        if let Some(e) = host_throw_stashed() {
+        let (tag, meta_handle) = load_host_ret_meta();
+        if tag == HOST_TAG_THROW {
+            let e = __ks_host_take_val();
             return getter_threw(e, ctx);
         }
+        let value = decode_host_ret(tag, meta_handle, key, Some((handle, target)), ctx);
+        maybe_drain_v8_releases();
+        return Ok(value);
     }
-    let value = v8_host_ret(r, key, Some((handle, target)), ctx);
     maybe_drain_v8_releases();
-    Ok(value)
+    Ok(BoaValue::from(r))
 }
 
 #[inline(never)]
@@ -8532,51 +8575,23 @@ fn host_trap_set_named_direct(
                         let extra = BRIDGE_RET_META[V8_LEASE_EXTRA_WORD].load(Ordering::Relaxed);
                         return finish_host_set_id(slot, key_id, res, ran, extra, ctx);
                     }
-                    let repr = s.as_str();
-                    let flag = match repr.variant() {
-                        JsStrVariant::Latin1(bytes)
-                            if !bytes.is_empty() && bytes.len() <= 2048 && bytes.is_ascii() =>
-                        {
-                            bytes.len() as u32
+                    let eligible = match s.as_str().variant() {
+                        JsStrVariant::Latin1(bytes) if bytes.is_ascii() => {
+                            !bytes.is_empty() && bytes.len() <= 2048
                         }
-                        JsStrVariant::Latin1(bytes)
-                            if !bytes.is_empty() && bytes.len() <= 1024 =>
-                        {
-                            0x8000 | bytes.len() as u32
-                        }
-                        JsStrVariant::Utf16(units)
-                            if !units.is_empty() && units.len() <= 1024 =>
-                        {
-                            0x8000 | units.len() as u32
-                        }
-                        _ => return host_trap_set_id_miss(slot, key_id, value, ctx),
+                        JsStrVariant::Latin1(bytes) => !bytes.is_empty() && bytes.len() <= 1024,
+                        JsStrVariant::Utf16(units) => !units.is_empty() && units.len() <= 1024,
                     };
+                    if !eligible {
+                        return host_trap_set_id_miss(slot, key_id, value, ctx);
+                    }
                     let (res, ran) = with_v8_flag(ctx, || {
-                        match repr.variant() {
-                            JsStrVariant::Latin1(bytes) if flag & 0x8000 == 0 => {
-                                for (i, chunk) in bytes.chunks(4).enumerate() {
-                                    let mut word = [0u8; 4];
-                                    word[..chunk.len()].copy_from_slice(chunk);
-                                    BRIDGE_STR_BUF[512 + i]
-                                        .store(u32::from_le_bytes(word), Ordering::Relaxed);
-                                }
-                            }
-                            JsStrVariant::Latin1(bytes) => {
-                                for (i, chunk) in bytes.chunks(2).enumerate() {
-                                    let word = u32::from(chunk[0])
-                                        | (chunk.get(1).copied().map_or(0, u32::from) << 16);
-                                    BRIDGE_STR_BUF[512 + i].store(word, Ordering::Relaxed);
-                                }
-                            }
-                            JsStrVariant::Utf16(units) => {
-                                for (i, chunk) in units.chunks(2).enumerate() {
-                                    let word = u32::from(chunk[0])
-                                        | (chunk.get(1).copied().map_or(0, u32::from) << 16);
-                                    BRIDGE_STR_BUF[512 + i].store(word, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                        let mut send_flag = flag;
+                        let (scratch_tag, len) = write_boa_string_buf(&s, 2048);
+                        let mut send_flag = if scratch_tag == ARG_SCRATCH_ASCII {
+                            len
+                        } else {
+                            0x8000 | len
+                        };
                         if s.len() <= STR_INTERN_AUTO_MAX_LEN
                             && str_intern_has_room()
                             && str_seen_twice_rust(&s)

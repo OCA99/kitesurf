@@ -878,6 +878,7 @@ let __ksStrViewOffset = -1;
 let __ksStrViewLen = -1;
 let __ksStrView = null;
 const __ksStrCodes = [];
+const __ksStrCharCodeAt = __ksBridgeApply(__ksFnBind, __ksFnCall, [__ksCharCodeAt]);
 function __ksRefreshStrBuf() {
   if (typeof wasm.ks_bridge_str_buf_ptr !== "function") return false;
   if (__ksStrBufPtr < 0) __ksStrBufPtr = wasm.ks_bridge_str_buf_ptr() >>> 0;
@@ -990,6 +991,21 @@ function __ksDecodeUtf16(offset, len, allowDecoder) {
   const direct =
     len <= 256 || !allowDecoder || __ksDecode === null || __ksUtf16Decoder === null;
   if (units !== null && direct) {
+    switch (len) {
+      case 1:
+        return __ksFromCharCode(units[base]);
+      case 2:
+        return __ksFromCharCode(units[base], units[base + 1]);
+      case 3:
+        return __ksFromCharCode(units[base], units[base + 1], units[base + 2]);
+      case 4:
+        return __ksFromCharCode(
+          units[base],
+          units[base + 1],
+          units[base + 2],
+          units[base + 3],
+        );
+    }
     const codes = __ksStrCodes;
     for (let i = 0; i < len; i++) codes[i] = units[base + i];
     codes.length = len;
@@ -1013,7 +1029,7 @@ function __ksEncodeAscii(s, offset) {
   if (!__ksRefreshStrBuf()) return 0;
   if (s.length <= 12) {
     for (let i = 0; i < s.length; i++) {
-      const c = __ksDirectCall(__ksCharCodeAt, s, i);
+      const c = __ksStrCharCodeAt(s, i);
       if (c > 127) return 0;
       __ksStrBufU8[offset + i] = c;
     }
@@ -1031,7 +1047,7 @@ function __ksEncodeString(s) {
   if (!__ksRefreshStrBuf() || __ksStrBufU16 === null) return 0;
   const units = __ksStrBufU16;
   for (let i = 0; i < s.length; i++) {
-    units[1024 + i] = __ksDirectCall(__ksCharCodeAt, s, i);
+    units[1024 + i] = __ksStrCharCodeAt(s, i);
   }
   return 0x8000 | s.length;
 }
@@ -2085,6 +2101,7 @@ function __ksV8Ret(r) {
   }
 }
 let __ksHostVal = undefined;
+let __ksRecentDirectCall = false;
 const __ksNaN = 0 / 0;
 function __ks_host_take_val() {
   const v = __ksHostVal;
@@ -2201,7 +2218,6 @@ function __ksPackHostRet(v) {
     const asciiLen = __ksEncodeAscii(v, 0);
     if (asciiLen !== 0) {
       const newId = __ksMaybeAutoInternV8Str(v);
-      __ksHostVal = undefined;
       __ksWriteHostMeta(
         5,
         newId !== 0 ? ((newId << 16) | asciiLen) >>> 0 : asciiLen,
@@ -2211,7 +2227,7 @@ function __ksPackHostRet(v) {
     if (v.length > 0 && v.length <= 1024 && __ksRefreshStrBuf() && __ksStrBufU16 !== null) {
       const units = __ksStrBufU16;
       for (let i = 0; i < v.length; i++) {
-        units[i] = __ksDirectCall(__ksCharCodeAt, v, i);
+        units[i] = __ksStrCharCodeAt(v, i);
       }
       const newId = __ksMaybeAutoInternV8Str(v);
       const lenFlag = 0x8000 | v.length;
@@ -2235,8 +2251,10 @@ function __ksPackHostRet(v) {
   return __ksNaN;
 }
 function __ksHostRet(v) {
-  __ksHostVal = undefined;
-  if (typeof v === "number" && v === v) return v;
+  if (typeof v === "number" && v === v) {
+    __ksHostVal = undefined;
+    return v;
+  }
   return __ksPackHostRet(v);
 }
 function __ks_v8_get_id(slot, keyId) {
@@ -2251,8 +2269,14 @@ function __ks_v8_get_id(slot, keyId) {
 function __ks_v8_get_id_direct(slot, keyId) {
   slot = slot >>> 0;
   keyId = keyId >>> 0;
+  __ksRecentDirectCall = true;
   try {
-    return __ksHostRet(__ksV8Mirror[slot][__ksBoaKeys[keyId]]);
+    const v = __ksV8Mirror[slot][__ksBoaKeys[keyId]];
+    if (typeof v === "number" && v === v) {
+      __ksHostVal = undefined;
+      return v;
+    }
+    return __ksPackHostRet(v);
   } catch (e) {
     return __ksThrowRet(e);
   }
@@ -2485,6 +2509,7 @@ function __ks_v8_set_id_direct(slot, keyId, tag, num) {
   slot = slot >>> 0;
   keyId = keyId >>> 0;
   tag = tag >>> 0;
+  __ksRecentDirectCall = true;
   __ksHostVal = undefined;
   try {
     const ok = __ksReflectSet(
@@ -2875,6 +2900,7 @@ function __ks_v8_construct_s3(slot, tags, n0, n1, n2, preSlot, preWeak) {
   }
 }
 function __ks_v8_call_method0(slot, keyId) {
+  __ksRecentDirectCall = true;
   try {
     const obj = __ksV8Mirror[slot];
     const fn = obj[__ksBoaKeys[keyId]];
@@ -2889,6 +2915,7 @@ function __ks_v8_call_method0(slot, keyId) {
   }
 }
 function __ks_v8_call_method1(slot, keyId, t0, n0, v0) {
+  __ksRecentDirectCall = true;
   try {
     const obj = __ksV8Mirror[slot];
     const fn = obj[__ksBoaKeys[keyId]];
@@ -2903,6 +2930,7 @@ function __ks_v8_call_method1(slot, keyId, t0, n0, v0) {
   }
 }
 function __ks_v8_call_method2(slot, keyId, t0, n0, v0, t1, n1, v1) {
+  __ksRecentDirectCall = true;
   try {
     const obj = __ksV8Mirror[slot];
     const fn = obj[__ksBoaKeys[keyId]];
@@ -2917,6 +2945,7 @@ function __ks_v8_call_method2(slot, keyId, t0, n0, v0, t1, n1, v1) {
   }
 }
 function __ks_v8_call_method3(slot, keyId, t0, n0, v0, t1, n1, v1, t2, n2, v2) {
+  __ksRecentDirectCall = true;
   try {
     const obj = __ksV8Mirror[slot];
     const fn = obj[__ksBoaKeys[keyId]];
@@ -2942,6 +2971,7 @@ function __ks_v8_call_method_s1(slot, keyId, t0, n0) {
   slot = slot >>> 0;
   keyId = keyId >>> 0;
   t0 = t0 >>> 0;
+  __ksRecentDirectCall = true;
   try {
     if (t0 === 12) __ksMaybeApplyPrehydrate();
     const arg0 = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
@@ -2962,6 +2992,7 @@ function __ks_v8_call_method_s2(slot, keyId, tags, n0, n1) {
   slot = slot >>> 0;
   keyId = keyId >>> 0;
   tags = tags >>> 0;
+  __ksRecentDirectCall = true;
   try {
     const t0 = tags & 15;
     const t1 = (tags >> 4) & 15;
@@ -2987,6 +3018,7 @@ function __ks_v8_call_method_s3(slot, keyId, tags, n0, n1, n2) {
   slot = slot >>> 0;
   keyId = keyId >>> 0;
   tags = tags >>> 0;
+  __ksRecentDirectCall = true;
   try {
     const t0 = tags & 15;
     const t1 = (tags >> 4) & 15;
@@ -3015,6 +3047,7 @@ function __ks_v8_call_method_s3(slot, keyId, tags, n0, n1, n2) {
   }
 }
 function __ks_v8_call_method_s4(slot, keyId, tags, n0, n1, n2, n3) {
+  __ksRecentDirectCall = true;
   try {
     const t0 = tags & 15;
     const t1 = (tags >>> 4) & 15;
@@ -3046,6 +3079,7 @@ function __ks_v8_call_method_s4(slot, keyId, tags, n0, n1, n2, n3) {
   }
 }
 function __ks_v8_call_method_s5(slot, keyId, tags, n0, n1, n2, n3, n4) {
+  __ksRecentDirectCall = true;
   try {
     const t0 = tags & 15;
     const t1 = (tags >>> 4) & 15;
@@ -3883,7 +3917,7 @@ function __ks_v8_get_id_lease(slot, keyId, allowFallback) {
             mem = getUint32ArrayMemory0();
             mem[meta + 4] = flags;
             mem[meta + 8] = holderWord;
-            if (!inherited && plain) {
+            if (!inherited && plain && !__ksRecentDirectCall) {
               const vt = typeof value;
               const packable =
                 vt === "number" ||
@@ -3894,61 +3928,64 @@ function __ks_v8_get_id_lease(slot, keyId, allowFallback) {
               const packIdx = packable ? __ksConstructPackIdx() : -1;
               if (packIdx >= 0 && getUint32ArrayMemory0()[packIdx] === 0) {
                 const keys = __ksObjectKeys(obj);
-                const limit = keys.length < 8 ? keys.length : 8;
-                let count = 0;
-                let pm = getUint32ArrayMemory0();
-                for (let i = 0; i < limit && count < 7; i++) {
-                  const pkey = keys[i];
-                  if (typeof pkey !== "string") continue;
-                  const pkeyId = __ksMapGetFn(__ksBoaKeyIds, pkey);
-                  if (pkeyId === undefined || pkeyId === keyId) continue;
-                  const pdesc = __ksReflectGopd(obj, pkey);
-                  if (
-                    pdesc === undefined ||
-                    !__ksHasOwnFn(pdesc, "value") ||
-                    pdesc.writable !== true
-                  ) {
-                    continue;
+                if (keys.length >= 3) {
+                  const limit = keys.length < 8 ? keys.length : 8;
+                  let count = 0;
+                  let pm = getUint32ArrayMemory0();
+                  for (let i = 0; i < limit && count < 7; i++) {
+                    const pkey = keys[i];
+                    if (typeof pkey !== "string") continue;
+                    const pkeyId = __ksMapGetFn(__ksBoaKeyIds, pkey);
+                    if (pkeyId === undefined || pkeyId === keyId) continue;
+                    const pdesc = __ksReflectGopd(obj, pkey);
+                    if (
+                      pdesc === undefined ||
+                      !__ksHasOwnFn(pdesc, "value") ||
+                      pdesc.writable !== true
+                    ) {
+                      continue;
+                    }
+                    const pval = pdesc.value;
+                    const pt = typeof pval;
+                    let tag = 0;
+                    let lo = 0;
+                    let hi = 0;
+                    if (pval === undefined) tag = 0;
+                    else if (pval === null) tag = 1;
+                    else if (pval === false) tag = 2;
+                    else if (pval === true) tag = 3;
+                    else if (pt === "number") {
+                      tag = 4;
+                      __ksF64Bits[0] = pval;
+                      lo = __ksF64Words[0];
+                      hi = __ksF64Words[1];
+                    } else if (pt === "string") {
+                      const sid = __ksMapGetFn(__ksStrToId, pval);
+                      if (sid === undefined) continue;
+                      tag = 5;
+                      lo = sid;
+                    } else continue;
+                    const base = packIdx + 1 + count * 4;
+                    pm[base] = pkeyId;
+                    pm[base + 1] =
+                      tag |
+                      16 |
+                      (pdesc.enumerable === true ? 32 : 0) |
+                      (pdesc.configurable === true ? 64 : 0);
+                    pm[base + 2] = lo >>> 0;
+                    pm[base + 3] = hi >>> 0;
+                    count += 1;
                   }
-                  const pval = pdesc.value;
-                  const pt = typeof pval;
-                  let tag = 0;
-                  let lo = 0;
-                  let hi = 0;
-                  if (pval === undefined) tag = 0;
-                  else if (pval === null) tag = 1;
-                  else if (pval === false) tag = 2;
-                  else if (pval === true) tag = 3;
-                  else if (pt === "number") {
-                    tag = 4;
-                    __ksF64Bits[0] = pval;
-                    lo = __ksF64Words[0];
-                    hi = __ksF64Words[1];
-                  } else if (pt === "string") {
-                    const sid = __ksMapGetFn(__ksStrToId, pval);
-                    if (sid === undefined) continue;
-                    tag = 5;
-                    lo = sid;
-                  } else continue;
-                  const base = packIdx + 1 + count * 4;
-                  pm[base] = pkeyId;
-                  pm[base + 1] =
-                    tag |
-                    16 |
-                    (pdesc.enumerable === true ? 32 : 0) |
-                    (pdesc.configurable === true ? 64 : 0);
-                  pm[base + 2] = lo >>> 0;
-                  pm[base + 3] = hi >>> 0;
-                  count += 1;
-                }
-                if (count !== 0) {
-                  pm = getUint32ArrayMemory0();
-                  pm[packIdx + 29] = slot;
-                  pm[packIdx + 30] = keyId;
-                  pm[packIdx] = (0x80000000 | count) >>> 0;
+                  if (count !== 0) {
+                    pm = getUint32ArrayMemory0();
+                    pm[packIdx + 29] = slot;
+                    pm[packIdx + 30] = keyId;
+                    pm[packIdx] = (0x80000000 | count) >>> 0;
+                  }
                 }
               }
             }
+            __ksRecentDirectCall = false;
             return r;
           }
           if (fn && __ksWmGetFn(__ksV8FnHandles, value) === undefined) negFlags = 0;
@@ -3994,6 +4031,7 @@ function __ks_v8_get_id_lease(slot, keyId, allowFallback) {
               mem = getUint32ArrayMemory0();
               mem[meta + 4] = 1 | 128;
               mem[meta + 8] = 0;
+              __ksRecentDirectCall = false;
               return r;
             }
           }
