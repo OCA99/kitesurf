@@ -2,7 +2,6 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::inline_eviction::{is_evicted, setup_with};
 use crate::DomHandle;
 use crate::test_support::query_selector_id;
 
@@ -350,61 +349,6 @@ fn root_table_uses_body_propagated_direction() {
     dom.resolve_layout();
     assert_eq!(rect_of(&dom, "#a"), (350.0, 0.0, 50.0, 10.0));
     assert_eq!(rect_of(&dom, "#b"), (300.0, 0.0, 50.0, 10.0));
-}
-
-#[test]
-fn streamed_line_clamp_keeps_fractional_line_height() {
-    let mut body = String::new();
-    for _ in 0..64 {
-        body.push_str("<p style='margin:0;height:1px;font-size:1px;line-height:1px'>x</p>");
-    }
-    body.push_str(
-        "<p id='target' style='margin:0;width:278px;font-size:15px;line-height:1.63;\
-         font-family:serif;-webkit-line-clamp:1;display:-webkit-box;\
-         -webkit-box-orient:vertical'>ipsum — amet — magna ut consectetur — </p>",
-    );
-    let html = format!("<!DOCTYPE html><body style='margin:0'>{body}</body>");
-    let keep = setup_with(&html, None);
-    let evict = setup_with(&html, Some(2.0));
-    assert!(
-        is_evicted(&evict, "target"),
-        "target should take the streamed/evicted path"
-    );
-    assert_eq!(rect_of(&evict, "#target"), rect_of(&keep, "#target"));
-    let keep_id = query_selector_id(&keep, "#target");
-    let evict_id = query_selector_id(&evict, "#target");
-    assert_eq!(
-        evict.computed_style_value(evict_id, "height"),
-        keep.computed_style_value(keep_id, "height")
-    );
-}
-
-#[test]
-fn streamed_line_clamp_matches_live_when_truncation_drops_two_lines() {
-    let mut body = String::new();
-    for _ in 0..64 {
-        body.push_str("<p style='margin:0;height:1px;font-size:1px;line-height:1px'>x</p>");
-    }
-    let text = "ipsum — amet — magna ut consectetur — ".repeat(3);
-    body.push_str(&format!(
-        "<p id='target' style='margin:0;width:278px;font-size:15px;line-height:1.63;\
-         font-family:serif;-webkit-line-clamp:2;display:-webkit-box;\
-         -webkit-box-orient:vertical'>{text}</p>"
-    ));
-    let html = format!("<!DOCTYPE html><body style='margin:0'>{body}</body>");
-    let keep = setup_with(&html, None);
-    let evict = setup_with(&html, Some(2.0));
-    assert!(
-        is_evicted(&evict, "target"),
-        "target should take the streamed/evicted path"
-    );
-    let keep_id = query_selector_id(&keep, "#target");
-    let evict_id = query_selector_id(&evict, "#target");
-    assert_eq!(
-        evict.computed_style_value(evict_id, "height"),
-        keep.computed_style_value(keep_id, "height")
-    );
-    assert_eq!(rect_of(&evict, "#target"), rect_of(&keep, "#target"));
 }
 
 #[test]

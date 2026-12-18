@@ -1,25 +1,27 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: bpereira <bpereira@cloudflare.com>
 Date: Fri, 18 Dec 2026 14:21:27 +0000
-Subject: [PATCH] Optimize font epochs, ASCII coverage, and line breaking
+Subject: [PATCH] Optimize font epochs, ASCII coverage, line breaking, and
+ fallback shaping
 
-Cache font epochs, ASCII coverage, and first-match font selection on LayoutContext; add the simple and prose BreakSummary line breakers with a non-Drop inline line buffer, a skip-word-boundaries analysis option, and outline cold shape_text and BreakLines::break_next paths.
+Add BreakSummary::from_ascii_spans with proportional and general-run scanners, bitmask punctuation checks, a non-Drop inline buffer, and optional letter/word spacing; cache font epochs and lazy fallback extras on LayoutContext; outline cold shape_text and BreakLines::break_next paths.
 ---
- src/analysis.rs                  |   2 +
- src/builder.rs                   |  67 ++-
- src/context.rs                   |  21 +
- src/layout/alignment.rs          |  11 +
- src/layout/data.rs               | 120 +++-
- src/layout/line_break.rs         |  46 +-
- src/layout/line_break/summary.rs | 974 +++++++++++++++++++++++++++----
- src/layout/spacing.rs            |   3 +
- src/layout/style_metrics.rs      |  78 ++-
- src/layout/whitespace.rs         |   7 +
- src/lib.rs                       |   2 +
- src/resolve/mod.rs               |  50 +-
- src/resolve/tree.rs              |  70 ++-
- src/shape/mod.rs                 | 545 ++++++++++++-----
- 14 files changed, 1651 insertions(+), 345 deletions(-)
+ src/analysis.rs                  |    2 +
+ src/builder.rs                   |   67 +-
+ src/context.rs                   |  627 ++++++++-
+ src/layout/alignment.rs          |   11 +
+ src/layout/data.rs               |  120 +-
+ src/layout/line_break.rs         |   51 +-
+ src/layout/line_break/summary.rs | 2229 ++++++++++++++++++++++++++++--
+ src/layout/mod.rs                |    4 +-
+ src/layout/spacing.rs            |    3 +
+ src/layout/style_metrics.rs      |   78 +-
+ src/layout/whitespace.rs         |    7 +
+ src/lib.rs                       |    4 +-
+ src/resolve/mod.rs               |   50 +-
+ src/resolve/tree.rs              |   70 +-
+ src/shape/mod.rs                 |  545 ++++++--
+ 15 files changed, 3514 insertions(+), 354 deletions(-)
 
 diff --git a/src/analysis.rs b/src/analysis.rs
 index b2529ca..45023ac 100644
@@ -163,10 +165,239 @@ index 1415cb6..24706af 100644
          options.scale,
          options.quantize,
 diff --git a/src/context.rs b/src/context.rs
-index b9f2377..7c16d07 100644
+index b9f2377..ff5b50e 100644
 --- a/src/context.rs
 +++ b/src/context.rs
-@@ -48,6 +48,11 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
+@@ -5,21 +5,225 @@
+
+ use core::ops::Range;
+
+-use alloc::{vec, vec::Vec};
++use alloc::{sync::Arc, vec, vec::Vec};
+
+-use parley_engine::{Analysis, Analyzer, InlineObject, LineBreakConfig, Shaper};
++use parley_engine::{
++    Analysis, Analyzer, AsciiFastFont, EXTRA_COMMON_CHARS, EXTRA_COMMON_EMOJI_MASK, FontInstance,
++    FontMetrics, InlineObject, LineBreakConfig, Shaper, extra_common_char_index,
++};
+
+ use super::FontContext;
+ use super::builder::{BuilderOptions, RangedBuilder, StyleRunBuilder};
+ use super::resolve::tree::TreeStyleBuilder;
+ use super::resolve::{RangedStyleBuilder, ResolveContext, ResolvedStyle, StyleRun};
+-use super::style::{Brush, FontFeature, TextStyle};
++use super::style::{Brush, FontFeature, FontVariation, TextStyle};
+
+ use crate::builder::TreeBuilder;
+ use crate::inline_box::{FloatedBox, LayoutInlineBox};
++use crate::layout::style_metrics::StyleMetrics;
++use crate::util::nearly_eq;
+
++use fontique::{FamilyId, Language};
+ use smallvec::SmallVec;
+
++/// Pre-resolved font, metrics, and wrapping flags for streaming ASCII break-summary layout.
++#[derive(Clone, Debug)]
++pub struct ResolvedAsciiStyle {
++    /// Precomputed ASCII + common-Unicode shaping table for the style's primary font instance.
++    pub fast: Arc<AsciiFastFont>,
++    /// Pre-scaled horizontal advances (`slot_advances[slot] as f32 * font_size / upem`) for all
++    /// slots `0..fast.kern_stride`.
++    pub scaled_advances: Arc<[f32]>,
++    /// Direct byte-indexed (`0..128`) pre-scaled advances for printable ASCII (`0x20..=0x7E`),
++    /// eliminating `- 0x20` arithmetic and bounds checks in ASCII summary hot loops.
++    pub scaled_adv128: [f32; 128],
++    /// Bitmask over `EXTRA_COMMON_CHARS` indices proven to fall back to the primary font's
++    /// `.notdef` (glyph ID 0) with no secondary fallback font coverage.
++    pub notdef_extra_mask: u128,
++    /// Bitmask over `EXTRA_COMMON_CHARS` indices supplied by a fallback font whose default
++    /// advance is safe to use directly.
++    pub fallback_extra_mask: u128,
++    /// Pre-scaled fallback advances for [`Self::fallback_extra_mask`], `None` when the mask is `0`.
++    pub fallback_extra_advances: Option<Arc<[f32; EXTRA_COMMON_CHARS.len()]>>,
++    /// Whether the deferred fallback scan for [`Self::fast`]'s unmapped [`EXTRA_COMMON_CHARS`] has
++    /// completed. While `false`, [`Self::fallback_extra_mask`] and [`Self::notdef_extra_mask`] are
++    /// unknown for unmapped codepoints and must not be consulted.
++    pub(crate) fallbacks_resolved: bool,
++    /// Primary font blob id and collection index, identifying the deferred fallback scan's inputs.
++    pub(crate) primary_font_id: (u64, u32),
++    /// Font synthesis flags (`embolden`/`skew`) so synthetic styles do not merge across runs.
++    pub(crate) font_synthesis: fontique::Synthesis,
++    /// Resolved sorted variation settings so different variation lists split runs like full layout.
++    pub(crate) font_variations: SmallVec<[FontVariation; 2]>,
++    /// Pre-scaled horizontal advance of glyph ID 0 (`.notdef`) in the primary font.
++    pub notdef_advance: f32,
++    /// Scaled font size in layout units.
++    pub font_size: f32,
++    /// Layout scale factor (`pixel` in [`StyleMetrics`]).
++    pub pixel: f32,
++    /// Font ascent for `vertical-align: text-top`.
++    pub ascent: f32,
++    /// Font descent for `vertical-align: text-bottom`.
++    pub descent: f32,
++    /// Font x-height for `vertical-align: middle`.
++    pub x_height: f32,
++    /// Span box extent above baseline (`StyleMetrics::over`).
++    pub over: f32,
++    /// Span box extent below baseline (`StyleMetrics::under`).
++    pub under: f32,
++    /// Parent-relative vertical alignment (never line-relative).
++    pub vertical_align: crate::VerticalAlign,
++    /// Leading inline padding + border width in layout units (`0.0` for root spans).
++    pub lead_advance: f32,
++    /// Trailing inline padding + border width in layout units (`0.0` for root spans).
++    pub trail_advance: f32,
++    /// Hash of the resolved language tag (used to preserve itemizer run boundaries).
++    pub lang_hash: u64,
++    /// Whether `text-wrap-mode` allows wrapping (`TextWrapMode::Wrap`).
++    pub wraps: bool,
++    /// `overflow-wrap` mode for emergency breaks and min-content width.
++    pub overflow_wrap: crate::OverflowWrap,
++    /// Whether `white-space-collapse` is `Preserve` (`false` means `Collapse`).
++    pub preserve_ws: bool,
++    /// Additional spacing after every letter in layout units (`letter-spacing` × scale).
++    pub letter_spacing: f32,
++    /// Additional spacing after every word separator in layout units (`word-spacing` × scale).
++    pub word_spacing: f32,
++}
++
++impl ResolvedAsciiStyle {
++    /// Whether `ch` is an unmapped `EXTRA_COMMON_CHARS` codepoint proven to shape as primary `.notdef`.
++    #[inline]
++    pub fn is_notdef_extra_char(&self, ch: char) -> bool {
++        self.notdef_extra_mask != 0
++            && extra_common_char_index(ch)
++                .is_some_and(|idx| (self.notdef_extra_mask & (1u128 << idx)) != 0)
++    }
++
++    /// Whether `ch` is an `EXTRA_COMMON_CHARS` codepoint supplied by a safe fallback font.
++    #[inline]
++    pub fn is_fallback_extra_char(&self, ch: char) -> bool {
++        self.fallback_extra_mask != 0
++            && extra_common_char_index(ch)
++                .is_some_and(|idx| (self.fallback_extra_mask & (1u128 << idx)) != 0)
++    }
++
++    /// Pre-scaled advance of `ch` when it is a [`Self::is_fallback_extra_char`] fallback glyph.
++    #[inline]
++    pub fn fallback_extra_advance(&self, ch: char) -> Option<f32> {
++        if self.fallback_extra_mask == 0 {
++            return None;
++        }
++        let idx = extra_common_char_index(ch)?;
++        if (self.fallback_extra_mask & (1u128 << idx)) == 0 {
++            return None;
++        }
++        self.fallback_extra_advances.as_ref().map(|adv| adv[idx])
++    }
++
++    /// Whether the deferred fallback scan for unmapped [`EXTRA_COMMON_CHARS`] has completed.
++    #[inline]
++    pub fn fallbacks_resolved(&self) -> bool {
++        self.fallbacks_resolved
++    }
++
++    /// Whether `ch` is one of the primary font's unmapped [`EXTRA_COMMON_CHARS`] that a pending
++    /// fallback scan may still resolve.
++    #[inline]
++    pub fn is_unresolved_extra_char(&self, ch: char) -> bool {
++        !self.fallbacks_resolved
++            && self.fast.extra_unmapped_mask != 0
++            && extra_common_char_index(ch)
++                .is_some_and(|idx| (self.fast.extra_unmapped_mask & (1u128 << idx)) != 0)
++    }
++
++    /// Copy a completed fallback scan from `other`, which must share this style's primary font.
++    #[inline]
++    pub fn copy_fallback_resolution_from(&mut self, other: &Self) {
++        self.fallbacks_resolved = other.fallbacks_resolved;
++        self.fallback_extra_mask = other.fallback_extra_mask;
++        self.notdef_extra_mask = other.notdef_extra_mask;
++        self.fallback_extra_advances = other.fallback_extra_advances.clone();
++        self.primary_font_id = other.primary_font_id;
++    }
++
++    /// Whether `ch` can be streamed by the ASCII summary fast path, either from the primary font
++    /// or from a `.notdef`/fallback resolution.
++    #[inline]
++    pub fn supports_extra_char(&self, ch: char) -> bool {
++        self.fast.extra_slot(ch).is_some()
++            || self.is_notdef_extra_char(ch)
++            || self.is_fallback_extra_char(ch)
++    }
++
++    /// Whether two styles belong to the same shaping run: same font instance, size, language,
++    /// spacing, resolved fallback extra mask, and fallback extra advances. `wraps` is read per
++    /// span (`AsciiSummarySpan::wraps`), so it is not part of the identity; `notdef_extra_mask`
++    /// and `fallbacks_resolved` are not compared either, so the first span supplies both.
++    #[inline(always)]
++    pub fn same_shaping_run(&self, other: &Self) -> bool {
++        self.primary_font_id == other.primary_font_id
++            && self.font_synthesis == other.font_synthesis
++            && self.font_variations == other.font_variations
++            && self.font_size.to_bits() == other.font_size.to_bits()
++            && self.lang_hash == other.lang_hash
++            && nearly_eq(self.letter_spacing, other.letter_spacing)
++            && nearly_eq(self.word_spacing, other.word_spacing)
++            && self.fallback_extra_mask == other.fallback_extra_mask
++            && match (
++                &self.fallback_extra_advances,
++                &other.fallback_extra_advances,
++            ) {
++                (None, None) => true,
++                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
++                _ => false,
++            }
++    }
++
++    /// Parent-relative baseline shift (positive upwards) matching `style_metrics::shift_from_parent`.
++    #[inline]
++    pub fn child_baseline_shift(&self, parent: &Self) -> f32 {
++        let parent_metrics = StyleMetrics {
++            ascent: parent.ascent,
++            descent: parent.descent,
++            x_height: parent.x_height,
++            over: parent.over,
++            under: parent.under,
++            baseline_offset: 0.0,
++            exact_baseline_offset: 0.0,
++            aligned_subtree_root: 0,
++            parent: 0,
++            font_size: parent.font_size,
++            pixel: parent.pixel,
++        };
++        crate::layout::style_metrics::shift_from_parent(
++            self.vertical_align,
++            self.over,
++            self.under,
++            &parent_metrics,
++        )
++    }
++}
++
++/// Maximum number of fallback scans retained for the current font epoch.
++const MAX_EPOCH_FALLBACK_EXTRA_ENTRIES: usize = 32;
++
++/// Font-epoch cache entry for the deferred [`EXTRA_COMMON_CHARS`] fallback scan.
++///
++/// Keyed by the primary font plus the exact fallback query inputs (`families`, `attrs`, `locale`)
++/// and the unmapped mask. The per-font-size advances and the `LineHeight::MetricsRelative`
++/// safety check are still applied per style, so one scan serves every font size of the font.
++pub(crate) struct EpochFallbackExtraEntry {
++    primary_blob_id: u64,
++    primary_index: u32,
++    families: SmallVec<[FamilyId; 8]>,
++    attrs: fontique::Attributes,
++    locale: Option<Language>,
++    extra_unmapped_mask: u128,
++    rem_unmapped: u128,
++    hits: SmallVec<[(u128, FontInstance); 4]>,
++}
++
+ /// Shared scratch space used when constructing text layouts.
+ ///
+ /// This type is designed to be a global resource with only one per-application (or per-thread).
+@@ -48,6 +252,14 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
      /// Style index for each character, parallel to [`Analysis::char_info`].
      pub(crate) char_style_indices: Vec<u16>,
      pub(crate) scx: Shaper,
@@ -175,15 +406,19 @@ index b9f2377..7c16d07 100644
 +    /// Font-epoch first-match cache (`(families, attrs) -> (FontInstance, ascii_mask, is_primary)`).
 +    /// Populated only while `rcx.in_font_epoch()` and cleared when the epoch ends.
 +    pub(crate) epoch_first_font_cache: Vec<crate::shape::EpochFirstFontEntry>,
++    /// Font-epoch cache of deferred [`EXTRA_COMMON_CHARS`] fallback scans. Populated only while
++    /// `rcx.in_font_epoch()` and cleared when the epoch ends or scratch is released.
++    pub(crate) epoch_fallback_extra_cache: Vec<EpochFallbackExtraEntry>,
  }
 
  impl<B: Brush> LayoutContext<B> {
-@@ -69,6 +74,21 @@ impl<B: Brush> LayoutContext<B> {
+@@ -69,6 +281,24 @@ impl<B: Brush> LayoutContext<B> {
              tree_style_builder: TreeStyleBuilder::default(),
              char_style_indices: vec![],
              scx: Shaper::default(),
 +            ascii_coverage_cache: Vec::new(),
 +            epoch_first_font_cache: Vec::new(),
++            epoch_fallback_extra_cache: Vec::new(),
 +        }
 +    }
 +
@@ -197,14 +432,406 @@ index b9f2377..7c16d07 100644
 +        if self.rcx.end_font_epoch() {
 +            self.epoch_first_font_cache.clear();
 +            self.epoch_first_font_cache.shrink_to_fit();
++            self.epoch_fallback_extra_cache.clear();
++            self.epoch_fallback_extra_cache.shrink_to_fit();
          }
      }
 
-@@ -91,6 +111,7 @@ impl<B: Brush> LayoutContext<B> {
+@@ -91,6 +321,397 @@ impl<B: Brush> LayoutContext<B> {
          self.tree_style_builder = TreeStyleBuilder::default();
          self.char_style_indices = Vec::new();
          self.scx.release_scratch();
 +        self.epoch_first_font_cache = Vec::new();
++        self.epoch_fallback_extra_cache = Vec::new();
++    }
++
++    /// Resolve `raw_style` into a [`ResolvedAsciiStyle`] if its properties allow direct ASCII
++    /// break-summary streaming without constructing a full [`Layout`](crate::Layout).
++    ///
++    /// Must only be called outside an active [`TreeBuilder`] / [`RangedBuilder`].
++    pub fn resolve_ascii_style(
++        &mut self,
++        font_ctx: &mut FontContext,
++        scale: f32,
++        quantize: bool,
++        is_root: bool,
++        raw_style: &TextStyle<'_, '_, B>,
++    ) -> Option<ResolvedAsciiStyle> {
++        use crate::{
++            CollapsedSpace, FontData, LineBreak, WhiteSpaceCollapse, WordBreak,
++        };
++        use fontique::QueryFamily;
++
++        // Reject style properties outside the direct ASCII streaming model before touching `rcx`.
++        // Root spans ignore `vertical-align` (see `StyleMetrics::from_styles`), and child spans
++        // support all parent-relative `vertical-align` values (`sub`, `super`, `middle`,
++        // `text-top`, `text-bottom`, `<length>`), rejecting only line-relative `top`/`bottom`.
++        if !raw_style.letter_spacing.is_finite()
++            || raw_style.letter_spacing < 0.0
++            || !raw_style.word_spacing.is_finite()
++            || raw_style.word_spacing < 0.0
++            || !raw_style.font_size.is_finite()
++            || raw_style.font_size <= 0.0
++            || raw_style.word_break != WordBreak::Normal
++            || raw_style.line_break == LineBreak::Anywhere
++            || (!is_root && raw_style.vertical_align.is_line_relative())
++        {
++            return None;
++        }
++        let preserve_ws = match raw_style.white_space_collapse {
++            WhiteSpaceCollapse::Collapse => {
++                if raw_style.collapsed_space != CollapsedSpace::Space {
++                    return None;
++                }
++                false
++            }
++            WhiteSpaceCollapse::Preserve => true,
++            WhiteSpaceCollapse::PreserveBreaks | WhiteSpaceCollapse::BreakSpaces => return None,
++        };
++
++        self.rcx.clear();
++        let resolved = self
++            .rcx
++            .resolve_entire_style_set(font_ctx, raw_style, scale);
++        // `scale` can overflow a finite raw spacing to infinity, which the summary cannot hold.
++        if !(resolved.letter_spacing.is_finite()
++            && resolved.letter_spacing >= 0.0
++            && resolved.word_spacing.is_finite()
++            && resolved.word_spacing >= 0.0)
++        {
++            return None;
++        }
++        if self
++            .rcx
++            .features(resolved.font_features)
++            .is_some_and(|f| !f.is_empty())
++        {
++            return None;
++        }
++
++        let families = self.rcx.stack(resolved.font_family).unwrap_or(&[]);
++        let attrs = fontique::Attributes {
++            width: resolved.font_width,
++            weight: resolved.font_weight,
++            style: resolved.font_style,
++        };
++        let font = if self.rcx.in_font_epoch()
++            && let Some(cached) = self.epoch_first_font_cache.iter().find_map(
++                |(cached_fams, cached_attrs, instance, _, is_primary)| {
++                    (*is_primary && *cached_attrs == attrs && cached_fams.as_slice() == families)
++                        .then(|| instance.clone())
++                },
++            ) {
++            cached
++        } else {
++            let mut query = font_ctx.collection.query(&mut font_ctx.source_cache);
++            query.set_families(families.iter().copied().map(QueryFamily::Id));
++            query.set_attributes(attrs);
++            let qfont = query.first_available_font()?;
++            FontInstance {
++                font: FontData {
++                    data: qfont.blob,
++                    index: qfont.index,
++                },
++                synthesis: qfont.synthesis,
++            }
++        };
++
++        let variations = self.rcx.variations(resolved.font_variations).unwrap_or(&[]);
++        let (fast, font_metrics): (Arc<AsciiFastFont>, FontMetrics) =
++            self.scx
++                .ascii_fast_font(&font, resolved.font_size, variations)?;
++        // Nonzero `letter-spacing` disables only optional (`liga`/`clig`) ligatures; fonts with
++        // required (`rlig`/`calt`/`rclt`) ASCII ligatures must fall back to HarfBuzz.
++        if resolved.letter_spacing != 0.0 && fast.has_ligatures() && !fast.ligatures_all_optional {
++            return None;
++        }
++        // `parley_engine::Itemizer` resolves every `Script::Common` character in an
++        // ASCII + `EXTRA_COMMON_CHARS` paragraph to `Script::Latin`, so `latn` tables
++        // always govern shaping here (no `DFLT`/`supports_common` requirement).
++        if !fast.supports_language(resolved.locale.as_ref())
++            || fast.glyph_ids.iter().any(|&g| g == 0)
++        {
++            return None;
++        }
++
++        let line_height = resolved
++            .line_height
++            .resolve(resolved.font_size, &font_metrics, quantize);
++        let style_metrics =
++            StyleMetrics::from_font(&font_metrics, line_height, quantize);
++
++        let lang_hash = resolved.locale.as_ref().map_or(0u64, |lang| {
++            let mut h = 0xcbf2_9ce4_8422_2325u64;
++            for &b in lang.as_str().as_bytes() {
++                h ^= u64::from(b);
++                h = h.wrapping_mul(0x0000_0100_0000_01b3);
++            }
++            h | 1
++        });
++
++        let dec = &resolved.box_decorations;
++        let (lead_advance, trail_advance) = if is_root {
++            (0.0, 0.0)
++        } else {
++            let lead = dec.padding_inline_start + dec.border_inline_start_width;
++            let trail = dec.padding_inline_end + dec.border_inline_end_width;
++            if !(lead >= 0.0 && lead.is_finite() && trail >= 0.0 && trail.is_finite()) {
++                return None;
++            }
++            (lead, trail)
++        };
++
++        let adv_scale = resolved.font_size / fast.units_per_em;
++        let scaled_advances: Arc<[f32]> = fast
++            .slot_advances
++            .iter()
++            .map(|&adv| (adv as f32) * adv_scale)
++            .collect();
++        if scaled_advances.iter().any(|&a| !(a >= 0.0 && a.is_finite())) {
++            return None;
++        }
++        let mut scaled_adv128 = [0.0f32; 128];
++        let ascii_len = fast.advances.len();
++        if let Some(ascii_slice) = scaled_advances.get(..ascii_len) {
++            scaled_adv128[0x20..0x20 + ascii_len].copy_from_slice(ascii_slice);
++        }
++
++        let notdef_advance = (fast.notdef_advance as f32) * adv_scale;
++        // The fallback scan for unmapped `EXTRA_COMMON_CHARS` is deferred until a streamed span
++        // actually contains one (see `resolve_ascii_style_fallbacks`). Pages without such text skip
++        // `fontique::Query` + `Charmap::map` entirely.
++        let fallbacks_resolved = fast.extra_unmapped_mask == 0;
++        let primary_font_id = (font.font.data.id(), font.font.index);
++
++        Some(ResolvedAsciiStyle {
++            fast,
++            scaled_advances,
++            scaled_adv128,
++            notdef_extra_mask: 0,
++            fallback_extra_mask: 0,
++            fallback_extra_advances: None,
++            notdef_advance,
++            fallbacks_resolved,
++            primary_font_id,
++            font_synthesis: font.synthesis,
++            font_variations: SmallVec::from_slice(variations),
++            font_size: resolved.font_size,
++            pixel: scale,
++            ascent: style_metrics.ascent,
++            descent: style_metrics.descent,
++            x_height: style_metrics.x_height,
++            over: style_metrics.over,
++            under: style_metrics.under,
++            vertical_align: resolved.vertical_align,
++            lead_advance,
++            trail_advance,
++            lang_hash,
++            wraps: resolved.text_wrap_mode == crate::TextWrapMode::Wrap,
++            overflow_wrap: resolved.overflow_wrap,
++            preserve_ws,
++            letter_spacing: resolved.letter_spacing,
++            word_spacing: resolved.word_spacing,
++        })
++    }
++
++    /// Run the deferred [`EXTRA_COMMON_CHARS`] fallback scan for `resolved_ascii`.
++    ///
++    /// Called only from the ASCII streaming cold path, after a span contains a codepoint the
++    /// primary font leaves unmapped. Results are cached per font epoch by
++    /// `(primary font, families, attrs, locale, unmapped mask)` so every font size of the same
++    /// font reuses one scan; the per-size advances and metric-safety check are applied here.
++    #[cold]
++    #[inline(never)]
++    pub fn resolve_ascii_style_fallbacks(
++        &mut self,
++        font_ctx: &mut FontContext,
++        scale: f32,
++        quantize: bool,
++        raw_style: &TextStyle<'_, '_, B>,
++        resolved_ascii: &mut ResolvedAsciiStyle,
++    ) {
++        use crate::{FontData, LineHeight};
++        use fontique::QueryFamily;
++
++        if resolved_ascii.fallbacks_resolved {
++            return;
++        }
++
++        let font_size = resolved_ascii.font_size;
++        let extra_unmapped_mask = resolved_ascii.fast.extra_unmapped_mask;
++        let primary_font_id = resolved_ascii.primary_font_id;
++
++        // The scan needs the font inputs `resolve_ascii_style` resolved: family stack, attributes,
++        // locale, variations, and `line-height`. Re-resolving is cheap because `rcx` keeps the
++        // per-epoch family-name cache warm.
++        self.rcx.clear();
++        let resolved = self
++            .rcx
++            .resolve_entire_style_set(font_ctx, raw_style, scale);
++        let families = self.rcx.stack(resolved.font_family).unwrap_or(&[]);
++        let attrs = fontique::Attributes {
++            width: resolved.font_width,
++            weight: resolved.font_weight,
++            style: resolved.font_style,
++        };
++        let locale = resolved.locale;
++        let variations = self.rcx.variations(resolved.font_variations).unwrap_or(&[]);
++
++        let cached = if self.rcx.in_font_epoch() {
++            self.epoch_fallback_extra_cache
++                .iter()
++                .find(|entry| {
++                    entry.primary_blob_id == primary_font_id.0
++                        && entry.primary_index == primary_font_id.1
++                        && entry.attrs == attrs
++                        && entry.locale == locale
++                        && entry.extra_unmapped_mask == extra_unmapped_mask
++                        && entry.families.as_slice() == families
++                })
++                .map(|entry| (entry.rem_unmapped, entry.hits.clone()))
++        } else {
++            None
++        };
++
++        let (rem_unmapped, hits) = if let Some(cached) = cached {
++            cached
++        } else {
++            let mut hits: SmallVec<[(u128, FontInstance); 4]> = SmallVec::new();
++            let mut scan_mask = |mut rem: u128, include_emoji_generic: bool| -> u128 {
++                if rem == 0 {
++                    return 0;
++                }
++                let mut query = font_ctx.collection.query(&mut font_ctx.source_cache);
++                query.set_fallbacks(fontique::FallbackKey::new(
++                    fontique::Script::from_bytes(*b"Latn"),
++                    locale.as_ref(),
++                ));
++                if include_emoji_generic {
++                    query.set_families(
++                        families
++                            .iter()
++                            .copied()
++                            .map(QueryFamily::Id)
++                            .chain(core::iter::once(QueryFamily::Generic(
++                                fontique::GenericFamily::Emoji,
++                            ))),
++                    );
++                } else {
++                    query.set_families(families.iter().copied().map(QueryFamily::Id));
++                }
++                query.set_attributes(attrs);
++                query.matches_with(|qf| {
++                    let mut hit_bits = 0u128;
++                    if let Some(cm) = qf.charmap() {
++                        let mut bits = rem;
++                        while bits != 0 {
++                            let bit = bits.trailing_zeros() as usize;
++                            bits &= bits - 1;
++                            if cm.map(EXTRA_COMMON_CHARS[bit]).is_some_and(|g| g != 0) {
++                                hit_bits |= 1u128 << bit;
++                            }
++                        }
++                    }
++                    if hit_bits != 0 {
++                        // A later font matched these codepoints, so they are no longer `.notdef`.
++                        rem &= !hit_bits;
++                        hits.push((
++                            hit_bits,
++                            FontInstance {
++                                font: FontData {
++                                    data: qf.blob.clone(),
++                                    index: qf.index,
++                                },
++                                synthesis: qf.synthesis,
++                            },
++                        ));
++                    }
++                    if rem == 0 {
++                        fontique::QueryStatus::Stop
++                    } else {
++                        fontique::QueryStatus::Continue
++                    }
++                });
++                rem
++            };
++            // Emoji-presentation codepoints use `GenericFamily::Emoji` before script fallbacks,
++            // matching `FontSelector::sync_query`.
++            let rem_non_emoji = scan_mask(extra_unmapped_mask & !EXTRA_COMMON_EMOJI_MASK, false);
++            let rem_emoji = scan_mask(extra_unmapped_mask & EXTRA_COMMON_EMOJI_MASK, true);
++            let rem_unmapped = rem_non_emoji | rem_emoji;
++            if self.rcx.in_font_epoch()
++                && self.epoch_fallback_extra_cache.len() < MAX_EPOCH_FALLBACK_EXTRA_ENTRIES
++            {
++                self.epoch_fallback_extra_cache
++                    .push(EpochFallbackExtraEntry {
++                        primary_blob_id: primary_font_id.0,
++                        primary_index: primary_font_id.1,
++                        families: families.iter().copied().collect(),
++                        attrs,
++                        locale,
++                        extra_unmapped_mask,
++                        rem_unmapped,
++                        hits: hits.clone(),
++                    });
++            }
++            (rem_unmapped, hits)
++        };
++
++        let mut fallback_extra_mask = 0u128;
++        let mut fallback_adv_buf = [0.0f32; EXTRA_COMMON_CHARS.len()];
++        for (hit_bits, fb_font) in &hits {
++            let Some((fb_table, fb_metrics)) =
++                self.scx.fallback_extra_table(fb_font, font_size, variations)
++            else {
++                continue;
++            };
++            // A fallback font contributes vertical metrics only under
++            // `LineHeight::MetricsRelative`, and then its box must not exceed the primary's.
++            // `resolved_ascii.over`/`under` hold the exact `StyleMetrics` extents from
++            // `resolve_ascii_style`.
++            let metrics_safe = match resolved.line_height {
++                LineHeight::MetricsRelative(_) => {
++                    let fb_lh = resolved
++                        .line_height
++                        .resolve(font_size, &fb_metrics, quantize);
++                    let fb_sm = StyleMetrics::from_font(&fb_metrics, fb_lh, quantize);
++                    fb_sm.over <= resolved_ascii.over && fb_sm.under <= resolved_ascii.under
++                }
++                LineHeight::FontSizeRelative(_) | LineHeight::Absolute(_) => true,
++            };
++            if !metrics_safe {
++                continue;
++            }
++            let mut safe_hits = *hit_bits & fb_table.supported_mask;
++            while safe_hits != 0 {
++                let bit = safe_hits.trailing_zeros() as usize;
++                safe_hits &= safe_hits - 1;
++                let adv = (fb_table.advances[bit] as f32) * (font_size / fb_table.units_per_em);
++                if adv >= 0.0 && adv.is_finite() {
++                    fallback_extra_mask |= 1u128 << bit;
++                    fallback_adv_buf[bit] = adv;
++                }
++            }
++        }
++        // Unmatched codepoints stay `.notdef` only when the primary font's glyph 0 is safe.
++        let notdef_extra_mask = if !resolved_ascii.fast.notdef_in_gpos
++            && resolved_ascii.notdef_advance >= 0.0
++            && resolved_ascii.notdef_advance.is_finite()
++        {
++            rem_unmapped
++        } else {
++            0
++        };
++
++        resolved_ascii.fallbacks_resolved = true;
++        resolved_ascii.fallback_extra_mask = fallback_extra_mask;
++        resolved_ascii.fallback_extra_advances = if fallback_extra_mask != 0 {
++            Some(Arc::new(fallback_adv_buf))
++        } else {
++            None
++        };
++        resolved_ascii.notdef_extra_mask = notdef_extra_mask;
      }
 
      fn resolve_style_set(
@@ -405,10 +1032,22 @@ index bb0e053..5a152eb 100644
              if is_atom_start {
                  skip_atom = false;
 diff --git a/src/layout/line_break.rs b/src/layout/line_break.rs
-index 9ee9218..e521a80 100644
+index 9ee9218..cbaed81 100644
 --- a/src/layout/line_break.rs
 +++ b/src/layout/line_break.rs
-@@ -534,7 +534,8 @@ impl LineBoxMetrics {
+@@ -6,7 +6,10 @@
+ use alloc::vec::Vec;
+
+ mod summary;
+-pub use summary::{BreakSummary, SummaryInFlowBox, SummaryLine, SummaryLines};
++pub use summary::{
++    AsciiSummaryScratch, AsciiSummarySpan, BreakSummary, SummaryInFlowBox, SummaryLine,
++    SummaryLines,
++};
+
+ #[cfg(feature = "libm")]
+ #[allow(unused_imports)]
+@@ -534,7 +537,8 @@ impl LineBoxMetrics {
 
      /// The part of [`Self::add_text`] for atoms whose boxes may not be on the line yet.
      ///
@@ -418,7 +1057,7 @@ index 9ee9218..e521a80 100644
      #[inline(never)]
      fn add_text_boxes<B: Brush>(
          &mut self,
-@@ -1071,7 +1072,7 @@ impl BreakerState {
+@@ -1071,7 +1075,7 @@ impl BreakerState {
 
      /// Store the current iteration state so that we can revert to it if we later want to take
      /// an *emergency* line breaking opportunity at this point.
@@ -427,7 +1066,7 @@ index 9ee9218..e521a80 100644
      fn mark_emergency_break_opportunity(&mut self) {
          self.emergency_boundary = Some(PrevBoundaryState {
              run_idx: self.run_idx,
-@@ -1112,6 +1113,28 @@ impl BreakerState {
+@@ -1112,6 +1116,28 @@ impl BreakerState {
              && self.line.box_metrics.line_height() > self.line_max_height;
      }
 
@@ -456,7 +1095,7 @@ index 9ee9218..e521a80 100644
      /// Get the max-advance of the entire layout
      #[inline(always)]
      pub fn layout_max_advance(&self) -> f32 {
-@@ -1333,6 +1356,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1333,6 +1359,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
      }
 
      /// Reset state when a line has been committed
@@ -464,7 +1103,7 @@ index 9ee9218..e521a80 100644
      fn start_new_line(
          &mut self,
          reason: BreakReason,
-@@ -1405,7 +1429,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1405,7 +1432,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
          }))
      }
 
@@ -474,7 +1113,7 @@ index 9ee9218..e521a80 100644
      fn max_height_break_data(&self, line_height: f32) -> Option<YieldData> {
          Some(YieldData::MaxHeightExceeded(MaxHeightBreakData {
              advance: self.state.line.x,
-@@ -1521,17 +1546,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1521,17 +1549,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                      .first()
                      .is_some_and(|cluster| cluster.is_inline_object())
              {
@@ -494,7 +1133,7 @@ index 9ee9218..e521a80 100644
              }
 
              // If the line's start was reshaped, we first walk those reshaped clusters, then come
-@@ -1948,6 +1964,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+@@ -1948,6 +1967,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
          }
      }
 
@@ -502,7 +1141,7 @@ index 9ee9218..e521a80 100644
      fn finish_line(&mut self, line_idx: usize, line_height: f32, invisible: bool) -> f32 {
          let line = &mut self.lines.lines[line_idx];
 
-@@ -2275,6 +2292,7 @@ impl<B: Brush> Drop for BreakLines<'_, B> {
+@@ -2275,6 +2295,7 @@ impl<B: Brush> Drop for BreakLines<'_, B> {
      }
  }
 
@@ -511,13 +1150,17 @@ index 9ee9218..e521a80 100644
      layout: &mut Layout<B>,
      reshaper: &mut Reshaper,
 diff --git a/src/layout/line_break/summary.rs b/src/layout/line_break/summary.rs
-index 8b6b12a..26d7f53 100644
+index 8b6b12a..9bbad8b 100644
 --- a/src/layout/line_break/summary.rs
 +++ b/src/layout/line_break/summary.rs
-@@ -26,11 +26,12 @@ use alloc::boxed::Box;
+@@ -25,15 +25,22 @@
+ use alloc::boxed::Box;
  use alloc::vec::Vec;
 
- use parley_engine::{Atom, ShapedSlice, shape::Whitespace};
+-use parley_engine::{Atom, ShapedSlice, shape::Whitespace};
++use parley_engine::{
++    AsciiFastFont, AsciiLineBreakState, Atom, ShapedSlice, fill_ascii_soft_wraps, shape::Whitespace,
++};
 +use smallvec::SmallVec;
 
  use super::{Extents, FIT_SLACK, LineBoxMetrics, SubtreeHistory, inline_object_box_index};
@@ -527,8 +1170,16 @@ index 8b6b12a..26d7f53 100644
 +use crate::layout::whitespace::{atom_hanging_advance, whitespace_hangs};
  use crate::layout::{BreakReason, IndentOptions, Layout, LayoutData};
  use crate::style::Brush;
- use crate::{BaselineShift, OverflowWrap, Style, TextWrapMode, WhiteSpaceCollapse};
-@@ -153,7 +154,8 @@ pub struct SummaryInFlowBox {
+-use crate::{BaselineShift, OverflowWrap, Style, TextWrapMode, WhiteSpaceCollapse};
++use crate::util::nearly_zero;
++use crate::{
++    BaselineShift, ContentWidths, OverflowWrap, ResolvedAsciiStyle, Style, TextWrapMode,
++    WhiteSpaceCollapse,
++};
+
+ // Segment flags, one byte per segment.
+ /// The segment's first atom is a soft wrap opportunity.
+@@ -153,7 +160,8 @@ pub struct SummaryInFlowBox {
  pub struct SummaryLines {
      width: f32,
      height: f32,
@@ -538,7 +1189,7 @@ index 8b6b12a..26d7f53 100644
      box_lines: Vec<u32>,
      inflow_boxes: Vec<SummaryInFlowBox>,
  }
-@@ -232,9 +234,7 @@ struct UnitKind {
+@@ -232,9 +240,7 @@ struct UnitKind {
 
  impl UnitKind {
      fn same(self, other: Self) -> bool {
@@ -549,7 +1200,7 @@ index 8b6b12a..26d7f53 100644
      }
  }
 
-@@ -250,12 +250,50 @@ struct OpenSegment {
+@@ -250,12 +256,50 @@ struct OpenSegment {
      has_content: bool,
  }
 
@@ -600,7 +1251,7 @@ index 8b6b12a..26d7f53 100644
  }
 
  /// Classification of an entry in `LayoutData::inline_boxes`.
-@@ -321,7 +359,11 @@ impl Builder {
+@@ -321,7 +365,11 @@ impl Builder {
          self.collect_segments(data)?;
          self.anchor_boxes(data, out_of_flow_offsets)?;
          let trailing = self.trailing_kind(data)?;
@@ -613,7 +1264,7 @@ index 8b6b12a..26d7f53 100644
      }
 
      /// Reject a layout whose breaking depends on anything the summary does not keep.
-@@ -448,10 +490,7 @@ impl Builder {
+@@ -448,10 +496,7 @@ impl Builder {
          for run_idx in 0..data.runs.len() {
              self.push_run(data, run_idx)?;
          }
@@ -625,7 +1276,7 @@ index 8b6b12a..26d7f53 100644
          // Every tracked in-flow box must have been visited exactly once in strictly increasing
          // segment order so `break_lines` can advance a single linear cursor over them.
          let mut prev_seg: Option<u32> = None;
-@@ -465,6 +504,15 @@ impl Builder {
+@@ -465,6 +510,28 @@ impl Builder {
          Some(())
      }
 
@@ -638,10 +1289,23 @@ index 8b6b12a..26d7f53 100644
 +        Some(())
 +    }
 +
++    /// One plus the segment of the last atom collected, or zero if there is none.
++    ///
++    /// The breaker appends an out-of-flow box to the line it is building, so the box stays with
++    /// the atom before it when the line breaks at the atom after it.
++    fn box_anchor(&self) -> Option<u32> {
++        let last_atom = if self.segment.has_content {
++            Some(self.advances.len())
++        } else {
++            self.advances.len().checked_sub(1)
++        };
++        last_atom.map_or(Some(0), |at| u32::try_from(at + 1).ok())
++    }
++
      /// Record, for each out-of-flow box at a text offset in `offsets`, the last segment starting
      /// at or before it, with the segment count standing for the end of the text.
      fn anchor_boxes<B: Brush>(&mut self, data: &LayoutData<B>, offsets: &[usize]) -> Option<()> {
-@@ -487,13 +535,79 @@ impl Builder {
+@@ -487,13 +554,79 @@ impl Builder {
          if run.has_mixed_style_atoms {
              return None;
          }
@@ -722,7 +1386,7 @@ index 8b6b12a..26d7f53 100644
          for atom in atoms.slice.atoms_start() {
              self.push_atom(data, &atoms, &atom)?;
          }
-@@ -507,18 +621,27 @@ impl Builder {
+@@ -507,18 +640,27 @@ impl Builder {
          atom: &Atom<'_>,
      ) -> Option<()> {
          let first = &atom.characters()[0];
@@ -755,7 +1419,7 @@ index 8b6b12a..26d7f53 100644
              let text_byte = atom.slice().text_byte_at(atom.char_range().start);
              let box_index = inline_object_box_index(&data.inline_boxes, text_byte);
              match self.box_map.get(box_index).copied() {
-@@ -530,7 +653,11 @@ impl Builder {
+@@ -530,7 +672,11 @@ impl Builder {
              None
          };
 
@@ -768,7 +1432,7 @@ index 8b6b12a..26d7f53 100644
          let continues = self.segment.has_content
              && inflow_box.is_none()
              && new_kind.is_none()
-@@ -543,10 +670,7 @@ impl Builder {
+@@ -543,10 +689,7 @@ impl Builder {
              self.close_segment()?;
          }
          if let Some(kind) = new_kind {
@@ -780,7 +1444,7 @@ index 8b6b12a..26d7f53 100644
          }
 
          if let Some((slot, box_index)) = inflow_box {
-@@ -556,38 +680,24 @@ impl Builder {
+@@ -556,38 +699,24 @@ impl Builder {
              self.record_inflow_box(data, run, atom, slot, box_index)?;
          }
 
@@ -829,7 +1493,7 @@ index 8b6b12a..26d7f53 100644
          self.last_was_newline = is_newline;
          if inflow_box.is_some() {
              self.close_segment()?;
-@@ -667,12 +777,11 @@ impl Builder {
+@@ -667,12 +796,11 @@ impl Builder {
              &mut self.subtrees,
          )?;
          if let Some(aligned) = aligned {
@@ -847,7 +1511,7 @@ index 8b6b12a..26d7f53 100644
                  Some(slot) => slot,
                  None if self.aligned.len() < MAX_SUBTREES => {
                      self.aligned.push(aligned);
-@@ -686,6 +795,8 @@ impl Builder {
+@@ -686,6 +814,8 @@ impl Builder {
      }
 
      /// The index of `kind` in the kind table, adding it if new.
@@ -856,7 +1520,7 @@ index 8b6b12a..26d7f53 100644
      fn intern_kind(&mut self, kind: UnitKind) -> Option<u8> {
          let index = match self.kinds.iter().position(|known| known.same(kind)) {
              Some(index) => index,
-@@ -721,16 +832,17 @@ impl Builder {
+@@ -721,16 +851,17 @@ impl Builder {
      }
 
      /// Serialize the collected tables into the summary's words.
@@ -881,7 +1545,7 @@ index 8b6b12a..26d7f53 100644
              flags |= QUANTIZE;
          }
          if trailing.is_some() {
-@@ -857,8 +969,22 @@ impl Builder {
+@@ -857,8 +988,22 @@ impl Builder {
          Some(())
      }
 
@@ -904,10 +1568,1051 @@ index 8b6b12a..26d7f53 100644
      fn intern_hang(&mut self, advance: f32, hanging: f32) -> Option<u8> {
          let hang = (advance, hanging);
          let same = |known: &(f32, f32)| {
-@@ -933,6 +1059,341 @@ struct LineBox {
+@@ -933,7 +1078,1574 @@ struct LineBox {
      block_max_coord: f32,
  }
 
++/// Reusable scratch buffers for [`BreakSummary::from_ascii_spans`].
++#[derive(Default)]
++pub struct AsciiSummaryScratch {
++    soft_wraps: Vec<bool>,
++    builder: Builder,
++}
++
++impl AsciiSummaryScratch {
++    /// Release heap capacity held by scratch buffers.
++    pub fn clear_and_shrink(&mut self) {
++        self.soft_wraps = Vec::new();
++        self.builder = Builder::default();
++    }
++}
++
++/// One styled span of already-collapsed ASCII (plus optional supported common non-ASCII) text
++/// for [`BreakSummary::from_ascii_spans`].
++#[derive(Clone, Copy, Debug)]
++pub struct AsciiSummarySpan {
++    /// Start byte offset into the paragraph's text.
++    pub start: usize,
++    /// End byte offset into the paragraph's text.
++    pub end: usize,
++    /// Index into the caller's `styles` slice.
++    pub style_idx: u16,
++    /// Ancestor-maxed line-box extent above the baseline.
++    pub over: f32,
++    /// Ancestor-maxed line-box extent below the baseline.
++    pub under: f32,
++    /// Leading inline box-decoration advance (padding + border) on this span's first atom.
++    pub lead: f32,
++    /// Trailing inline box-decoration advance (padding + border) on this span's last atom.
++    pub trail: f32,
++    /// Whether this span allows soft wrapping (may differ from the style's own flag for a
++    /// collapsed space spanning a `nowrap` and a `wrap` element).
++    pub wraps: bool,
++}
++
++struct AsciiRunState {
++    lb_state: AsciiLineBreakState,
++    min_width: f32,
++    max_width: f32,
++    running_min: f32,
++    running_max: f32,
++    running_hang: f32,
++    soft_indent: f32,
++    hard_indent: f32,
++    hangs_conditionally: bool,
++    line_has_content: bool,
++    prev_wraps: bool,
++    last_newline_extents: Option<Extents>,
++}
++
++/// Decode the atom at `at` as `(slot, step, byte)`, with `usize::MAX` for the run's end and
++/// `usize::MAX - 1` for a newline.
++#[inline(always)]
++fn decode_ascii_at(
++    run_bytes: &[u8],
++    at: usize,
++    has_ligs: bool,
++    fast: &AsciiFastFont,
++) -> Option<(usize, usize, u8)> {
++    let Some(&b) = run_bytes.get(at) else {
++        return Some((usize::MAX, 0, 0));
++    };
++    if b == b'\n' {
++        return Some((usize::MAX - 1, 1, b'\n'));
++    }
++    if has_ligs && fast.byte_starts_ligature(b) {
++        return decode_ascii_ligature(run_bytes, at, b, fast);
++    }
++    if !(0x20..=0x7E).contains(&b) {
++        return None;
++    }
++    Some((usize::from(b - 0x20), 1, b))
++}
++
++/// The atom starting at `at` when `b` may start a ligature. Cold: only a few bytes do.
++#[cold]
++#[inline(never)]
++fn decode_ascii_ligature(
++    run_bytes: &[u8],
++    at: usize,
++    b: u8,
++    fast: &AsciiFastFont,
++) -> Option<(usize, usize, u8)> {
++    let (slot, step) = ligature_at(run_bytes.get(at..)?, b, fast)?;
++    Some((slot, usize::from(step), b))
++}
++
++/// The lowest word-ending punctuation byte, `)` (`0x29`).
++const WORD_END_PUNCT_BASE: u8 = b')';
++/// One bit per byte in `0x29..=0x5D` that ends an ASCII word before a space: `,` `.` `;` `:`
++/// `)` `]`. Their UAX #14 classes (`IS` and `CP`) never allow a break before them and always
++/// allow one after the following space.
++const WORD_END_PUNCT_MASK: u64 = (1 << (b')' - WORD_END_PUNCT_BASE))
++    | (1 << (b',' - WORD_END_PUNCT_BASE))
++    | (1 << (b'.' - WORD_END_PUNCT_BASE))
++    | (1 << (b':' - WORD_END_PUNCT_BASE))
++    | (1 << (b';' - WORD_END_PUNCT_BASE))
++    | (1 << (b']' - WORD_END_PUNCT_BASE));
++
++/// Whether `b` ends an ASCII word before a space. A shift-and-test beats a `br_table` switch in
++/// the innermost per-word loop on wasm32.
++#[inline(always)]
++const fn is_word_end_punct(b: u8) -> bool {
++    let offset = b.wrapping_sub(WORD_END_PUNCT_BASE);
++    offset < 64 && ((WORD_END_PUNCT_MASK >> offset) & 1) != 0
++}
++
++/// The advance of the glyph in `slot` kerned by `k`, or `None` if it is negative or not finite.
++#[cold]
++#[inline(never)]
++fn kerned_slot_advance(slot_adv: &[i32], scale: f32, slot: usize, k: i32) -> Option<f32> {
++    let adv = ((*slot_adv.get(slot)? + k) as f32) * scale;
++    (adv >= 0.0 && adv.is_finite()).then_some(adv)
++}
++
++/// The font tables an ASCII pair's advance reads.
++#[derive(Clone, Copy)]
++struct KernTables<'a> {
++    adv128: &'a [f32; 128],
++    alnum: &'a [u64; 128],
++    slot_adv: &'a [i32],
++    table: &'a [i16],
++    stride: usize,
++    scale: f32,
++}
++
++impl KernTables<'_> {
++    /// The advance of printable ASCII `cur` followed by `next`, whose fast class is `next_bit`,
++    /// applying a non-zero kerning pair.
++    #[inline(always)]
++    fn advance(self, cur: u8, next: u8, next_bit: u8) -> Option<f32> {
++        // `cur` is printable ASCII; masking keeps the fixed 128-entry index provably in bounds.
++        let cur_idx = usize::from(cur & 0x7f);
++        if (self.alnum[cur_idx] & (1u64 << next_bit)) == 0 {
++            return Some(self.adv128[cur_idx]);
++        }
++        self.kerned(cur_idx, usize::from(next))
++    }
++
++    /// The advance of printable ASCII `left` before printable ASCII `right`, applying a non-zero
++    /// kerning pair. `alnum` has no bit for punctuation targets, so this reads the table directly.
++    #[inline]
++    fn pair(self, left: u8, right: u8) -> Option<f32> {
++        // `left` is printable ASCII; masking keeps the fixed 128-entry index provably in bounds.
++        let left_idx = usize::from(left & 0x7f);
++        if self.table.is_empty() {
++            return Some(self.adv128[left_idx]);
++        }
++        let right_idx = usize::from(right);
++        let k = i32::from(
++            *self
++                .table
++                .get((left_idx - 0x20) * self.stride + right_idx - 0x20)
++                .unwrap_or(&0),
++        );
++        if k == 0 {
++            Some(self.adv128[left_idx])
++        } else {
++            self.kerned(left_idx, right_idx)
++        }
++    }
++
++    /// The advance of the glyph in `cur_idx` kerned by the pair with `next_idx`, both indexed by
++    /// byte (`0x20..=0x7E`). Cold: only the few kerned pairs in a font take this path.
++    #[cold]
++    #[inline(never)]
++    fn kerned(self, cur_idx: usize, next_idx: usize) -> Option<f32> {
++        let c_slot = cur_idx - 0x20;
++        let n_slot = next_idx - 0x20;
++        let k = i32::from(*self.table.get(c_slot * self.stride + n_slot).unwrap_or(&0));
++        kerned_slot_advance(self.slot_adv, self.scale, c_slot, k)
++    }
++}
++
++/// A span's unit kind, the kind pending for it, and the style flags its atoms break on.
++struct SpanKind {
++    kind: UnitKind,
++    /// `None` when the builder's current kind already matches `kind`.
++    pending_kind: Option<UnitKind>,
++    break_anywhere: bool,
++    space_hangs: bool,
++    preserve_ws: bool,
++}
++
++/// The unit kind of `span`'s atoms, pending unless it continues the builder's current kind.
++#[inline(always)]
++fn span_kind(
++    span: &AsciiSummarySpan,
++    styles: &[ResolvedAsciiStyle],
++    current_kind: Option<UnitKind>,
++) -> Option<SpanKind> {
++    let style = styles.get(usize::from(span.style_idx))?;
++    let mut kind_flags = 0;
++    if span.wraps {
++        kind_flags |= UNIT_WRAP;
++    }
++    if style.overflow_wrap != OverflowWrap::Normal {
++        kind_flags |= UNIT_EMERGENCY;
++    }
++    if style.preserve_ws {
++        kind_flags |= UNIT_PRESERVE;
++    }
++    let kind = UnitKind {
++        extents: Extents {
++            over: span.over,
++            under: span.under,
++        },
++        flags: kind_flags,
++    };
++    let pending_kind = match current_kind {
++        Some(cur) if cur.same(kind) => None,
++        _ => Some(kind),
++    };
++    Some(SpanKind {
++        kind,
++        pending_kind,
++        break_anywhere: style.overflow_wrap == OverflowWrap::Anywhere,
++        space_hangs: !style.preserve_ws || span.wraps,
++        preserve_ws: style.preserve_ws,
++    })
++}
++
++/// Account for the soft wrap opportunity before the current atom, ending the line's min width.
++#[inline(always)]
++fn apply_soft_wrap(
++    st: &mut AsciiRunState,
++    is_soft_wrap: bool,
++    break_anywhere: bool,
++    span_wraps: bool,
++    soft_indent: f32,
++) {
++    let prev_w = st.prev_wraps;
++    st.prev_wraps = span_wraps;
++    if prev_w && (is_soft_wrap || break_anywhere) && st.line_has_content && st.running_min >= 0.0 {
++        st.min_width = st.min_width.max(st.running_min - st.running_hang);
++        st.running_min = soft_indent;
++    }
++}
++
++/// Add one atom's advance to the segment, closing the segment first when the atom starts one.
++#[inline(always)]
++fn append_atom(
++    builder: &mut Builder,
++    st: &mut AsciiRunState,
++    pending_kind: &mut Option<UnitKind>,
++    advance: f32,
++    all_hang: bool,
++    preserve_ws: bool,
++    is_soft_wrap: bool,
++) -> Option<()> {
++    st.line_has_content = true;
++    st.running_min += advance;
++    st.running_max += advance;
++    if all_hang {
++        st.running_hang += advance;
++        st.hangs_conditionally = preserve_ws;
++    } else {
++        st.running_hang = 0.0;
++    }
++
++    let continues = builder.segment.has_content
++        && pending_kind.is_none()
++        && builder.segment.flags & NEWLINE == 0
++        && !is_soft_wrap
++        && builder.segment.atoms < MAX_SEGMENT_ATOMS
++        && (all_hang || !builder.segment.has_hang);
++    if !continues {
++        builder.close_segment()?;
++        if let Some(new_kind) = pending_kind.take() {
++            builder.push_pending_kind(new_kind)?;
++        }
++    }
++    builder
++        .segment
++        .push(advance, advance, all_hang, false, is_soft_wrap);
++    builder.last_was_newline = false;
++    Some(())
++}
++
++/// Handle a newline atom at `cur_pos`: close the line and start the newline's segment, then
++/// return the position of the atom after it. Cold: a run has at most one newline per line.
++#[cold]
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++fn process_newline(
++    span: &AsciiSummarySpan,
++    has_edge_deco: bool,
++    is_soft_wrap: bool,
++    cur_pos: usize,
++    extents: Extents,
++    pending_kind: &mut Option<UnitKind>,
++    builder: &mut Builder,
++    st: &mut AsciiRunState,
++    hard_indent: f32,
++) -> Option<usize> {
++    if has_edge_deco
++        && ((cur_pos == span.start && span.lead != 0.0)
++            || (cur_pos + 1 == span.end && span.trail != 0.0))
++    {
++        return None;
++    }
++    st.min_width = st.min_width.max(st.running_min - st.running_hang);
++    if !st.hangs_conditionally {
++        st.running_max -= st.running_hang;
++    }
++    st.max_width = st.max_width.max(st.running_max);
++    st.running_hang = 0.0;
++    st.line_has_content = false;
++    st.running_min = hard_indent;
++    st.running_max = hard_indent;
++
++    builder.close_segment()?;
++    if let Some(new_kind) = pending_kind.take() {
++        builder.push_pending_kind(new_kind)?;
++    }
++    // A newline doesn't move the pen, but hangs past the line's end.
++    builder.segment.push(0.0, 0.0, true, true, is_soft_wrap);
++    builder.last_was_newline = true;
++    st.last_newline_extents = Some(extents);
++    Some(cur_pos + 1)
++}
++
++/// Add the inline box decoration at `span`'s edges to `advance`, or `None` if a hanging atom
++/// would take it. Cold: only decorated spans take this path.
++#[cold]
++#[inline(never)]
++fn apply_ascii_edge_deco(
++    span: &AsciiSummarySpan,
++    cur_pos: usize,
++    next_pos: usize,
++    span_end: usize,
++    all_hang: bool,
++    advance: f32,
++) -> Option<f32> {
++    let edge_extra = (if cur_pos == span.start {
++        span.lead
++    } else {
++        0.0
++    }) + (if next_pos == span_end {
++        span.trail
++    } else {
++        0.0
++    });
++    if edge_extra == 0.0 {
++        return Some(advance);
++    }
++    if all_hang {
++        return None;
++    }
++    Some(advance + edge_extra)
++}
++
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++fn process_ascii_prop_run(
++    bytes: &[u8],
++    run_start_byte: usize,
++    run_byte_end: usize,
++    run_spans: &[AsciiSummarySpan],
++    styles: &[ResolvedAsciiStyle],
++    run_style: &ResolvedAsciiStyle,
++    builder: &mut Builder,
++    st: &mut AsciiRunState,
++) -> Option<()> {
++    let fast = &run_style.fast;
++    let adv128 = &run_style.scaled_adv128;
++    let scaled_adv = run_style.scaled_advances.as_ref();
++    let scale = run_style.font_size / fast.units_per_em;
++    let has_ligs = fast.has_ligatures();
++    let has_kern = fast.has_kerning();
++    let sp_starts_lig = has_ligs && fast.byte_starts_ligature(b' ');
++    let kern_table: &[i16] = fast.kern.as_deref().unwrap_or(&[]);
++    let kern_stride = fast.kern_stride;
++    let slot_adv: &[i32] = &fast.slot_advances;
++    let fast_alnum_bit = &fast.fast_alnum_bit;
++    let kern_alnum = &fast.kern_row_alnum;
++    let run_bytes = bytes.get(..run_byte_end)?;
++    let sp_adv = adv128[usize::from(b' ')];
++    let sp_kern_mask = kern_alnum[usize::from(b' ')];
++    let kern = KernTables {
++        adv128,
++        alnum: kern_alnum,
++        slot_adv,
++        table: kern_table,
++        stride: kern_stride,
++        scale,
++    };
++    let soft_indent = st.soft_indent;
++    let hard_indent = st.hard_indent;
++    let est_words = (run_byte_end.saturating_sub(run_start_byte) / 2 + 2).min(4096);
++    builder.advances.reserve(est_words);
++    builder.flags.reserve(est_words);
++
++    let mut cur_pos = run_start_byte;
++    let (mut cur_slot, mut cur_step, mut cur_byte) =
++        decode_ascii_at(run_bytes, cur_pos, has_ligs, fast)?;
++
++    for span in run_spans {
++        if span.start >= span.end {
++            continue;
++        }
++        if cur_pos != span.start {
++            cur_pos = span.start;
++            let dec = decode_ascii_at(run_bytes, cur_pos, has_ligs, fast)?;
++            cur_slot = dec.0;
++            cur_step = dec.1;
++            cur_byte = dec.2;
++        }
++        let SpanKind {
++            kind,
++            mut pending_kind,
++            break_anywhere,
++            space_hangs,
++            preserve_ws,
++        } = span_kind(span, styles, builder.current_kind)?;
++
++        let span_end = span.end;
++        let span_bytes = run_bytes.get(..span_end)?;
++        let has_edge_deco = span.lead != 0.0 || span.trail != 0.0;
++
++        let mut sp_hang_flag = 0u8;
++        while cur_pos < span_end {
++            if !has_edge_deco
++                && !break_anywhere
++                && pending_kind.is_none()
++                && builder.segment.has_content
++                && (builder.segment.flags & NEWLINE == 0)
++                && !builder.segment.has_hang
++                && cur_step == 1
++                && cur_byte.is_ascii_alphanumeric()
++                && st.lb_state.is_alnum_state()
++            {
++                let can_fuse_space = span.wraps && space_hangs;
++                let mut r_min = st.running_min;
++                let mut r_max = st.running_max;
++                let mut min_w = st.min_width;
++                let mut seg_adv = builder.segment.advance;
++                let mut seg_atoms = builder.segment.atoms;
++                let mut seg_flags = builder.segment.flags;
++                let mut max_atoms = builder.max_atoms;
++                let mut last_b = cur_byte;
++                let mut post_space = false;
++                let start_pos = cur_pos;
++                while let Some(&nb) = span_bytes.get(cur_pos + 1) {
++                    let nb_bit = fast_alnum_bit[usize::from(nb)];
++                    if nb_bit < 62 {
++                        if seg_atoms >= MAX_SEGMENT_ATOMS {
++                            break;
++                        }
++                        let advance = kern.advance(cur_byte, nb, nb_bit)?;
++                        r_min += advance;
++                        r_max += advance;
++                        seg_adv += advance;
++                        seg_atoms += 1;
++                        last_b = cur_byte;
++                        cur_pos += 1;
++                        cur_byte = nb;
++                        continue;
++                    }
++                    // A word ends before a space, optionally after one of `, . ; : ) ]`. The
++                    // bytes after the space decide the space's advance and the segment break.
++                    let (space_at, punct) = if can_fuse_space && nb == b' ' && !sp_starts_lig {
++                        (cur_pos + 1, None)
++                    } else if can_fuse_space
++                        && is_word_end_punct(nb)
++                        && !(has_ligs && fast.byte_starts_ligature(nb))
++                        && span_bytes.get(cur_pos + 2) == Some(&b' ')
++                        && !sp_starts_lig
++                    {
++                        (cur_pos + 2, Some(nb))
++                    } else {
++                        break;
++                    };
++                    let Some(&nb2) = span_bytes.get(space_at + 1) else {
++                        break;
++                    };
++                    let nb2_bit = fast_alnum_bit[usize::from(nb2)];
++                    let extra_atoms: u8 = if punct.is_some() { 2 } else { 1 };
++                    if nb2_bit >= 62
++                        || (sp_kern_mask & (1u64 << nb2_bit)) != 0
++                        || seg_atoms >= MAX_SEGMENT_ATOMS - extra_atoms
++                    {
++                        break;
++                    }
++                    let adv_cur = if punct.is_some() {
++                        kern.pair(cur_byte, nb)?
++                    } else {
++                        kern.advance(cur_byte, b' ', 62)?
++                    };
++                    r_min += adv_cur;
++                    r_max += adv_cur;
++                    seg_adv += adv_cur;
++                    seg_atoms += 1;
++                    if let Some(p) = punct {
++                        let adv_p = kern.pair(p, b' ')?;
++                        r_min += adv_p;
++                        r_max += adv_p;
++                        seg_adv += adv_p;
++                        seg_atoms += 1;
++                    }
++                    if sp_hang_flag == 0 {
++                        sp_hang_flag = builder.intern_hang(sp_adv, sp_adv)? << HANG_SHIFT;
++                    }
++                    r_min += sp_adv;
++                    r_max += sp_adv;
++                    let close_atoms = seg_atoms + 1;
++                    if close_atoms > max_atoms {
++                        max_atoms = close_atoms;
++                    }
++                    builder.advances.push(seg_adv);
++                    builder.flags.push(seg_flags | sp_hang_flag);
++
++                    // The next word's second byte: an alnum byte keeps the fast loop going, any
++                    // other single printable ASCII byte ends it, and anything else is left to the
++                    // slow loop from the post-space state.
++                    let nb3_at = space_at + 2;
++                    let nb3 = span_bytes.get(nb3_at).copied().unwrap_or(0);
++                    let nb3_bit = fast_alnum_bit[usize::from(nb3)];
++                    let adv_nb2 = if nb3_bit < 62 {
++                        kern.advance(nb2, nb3, nb3_bit)?
++                    } else if (0x20..=0x7E).contains(&nb3)
++                        && !(has_ligs && fast.byte_starts_ligature(nb3))
++                    {
++                        kern.pair(nb2, nb3)?
++                    } else {
++                        cur_pos = space_at + 1;
++                        cur_byte = nb2;
++                        seg_adv = 0.0;
++                        seg_atoms = 0;
++                        seg_flags = SOFT_WRAP;
++                        post_space = true;
++                        break;
++                    };
++                    if r_min >= 0.0 {
++                        min_w = min_w.max(r_min - sp_adv);
++                        r_min = soft_indent;
++                    }
++                    r_min += adv_nb2;
++                    r_max += adv_nb2;
++                    seg_adv = adv_nb2;
++                    seg_atoms = 1;
++                    seg_flags = SOFT_WRAP;
++                    last_b = nb2;
++                    cur_pos = nb3_at;
++                    cur_byte = nb3;
++                    if nb3_bit >= 62 {
++                        break;
++                    }
++                }
++                if cur_pos != start_pos {
++                    cur_slot = usize::from(cur_byte - 0x20);
++                    st.min_width = min_w;
++                    st.running_min = r_min;
++                    st.running_max = r_max;
++                    st.running_hang = if post_space { sp_adv } else { 0.0 };
++                    st.line_has_content = true;
++                    st.prev_wraps = span.wraps;
++                    builder.segment.advance = seg_adv;
++                    builder.segment.atoms = seg_atoms;
++                    builder.segment.flags = seg_flags;
++                    builder.segment.has_content = seg_atoms != 0;
++                    builder.max_atoms = max_atoms;
++                    builder.last_was_newline = false;
++                    if post_space {
++                        st.hangs_conditionally = preserve_ws;
++                        st.lb_state.step_ascii_byte(b' ');
++                    } else {
++                        st.lb_state.set_alnum_byte(last_b);
++                    }
++                }
++            }
++
++            let is_soft_wrap = st.lb_state.step_ascii_byte(cur_byte);
++            apply_soft_wrap(st, is_soft_wrap, break_anywhere, span.wraps, soft_indent);
++
++            if cur_byte == b'\n' {
++                let next_pos = process_newline(
++                    span,
++                    has_edge_deco,
++                    is_soft_wrap,
++                    cur_pos,
++                    kind.extents,
++                    &mut pending_kind,
++                    builder,
++                    st,
++                    hard_indent,
++                )?;
++                let (next_slot, next_step, next_byte) =
++                    decode_ascii_at(run_bytes, next_pos, has_ligs, fast)?;
++                cur_pos = next_pos;
++                cur_slot = next_slot;
++                cur_step = next_step;
++                cur_byte = next_byte;
++                continue;
++            }
++
++            let next_pos = cur_pos + cur_step;
++            if next_pos > span_end {
++                return None;
++            }
++            if cur_step > 1 {
++                for &lb in run_bytes.get(cur_pos + 1..next_pos)? {
++                    st.lb_state.step_ascii_byte(lb);
++                }
++            }
++            let (next_slot, next_step, next_byte) =
++                decode_ascii_at(run_bytes, next_pos, has_ligs, fast)?;
++
++            let mut advance = if has_kern && next_slot < kern_stride {
++                let k = i32::from(
++                    *kern_table.get(cur_slot * kern_stride + next_slot).unwrap_or(&0),
++                );
++                if k == 0 {
++                    *scaled_adv.get(cur_slot)?
++                } else {
++                    kerned_slot_advance(slot_adv, scale, cur_slot, k)?
++                }
++            } else {
++                *scaled_adv.get(cur_slot)?
++            };
++
++            let all_hang = cur_byte == b' ' && space_hangs;
++            if has_edge_deco {
++                advance =
++                    apply_ascii_edge_deco(span, cur_pos, next_pos, span_end, all_hang, advance)?;
++            }
++
++            append_atom(
++                builder,
++                st,
++                &mut pending_kind,
++                advance,
++                all_hang,
++                preserve_ws,
++                is_soft_wrap,
++            )?;
++            cur_pos = next_pos;
++            cur_slot = next_slot;
++            cur_step = next_step;
++            cur_byte = next_byte;
++        }
++    }
++    Some(())
++}
++
++/// One atom of a general run, decoded from the run's text.
++#[derive(Clone, Copy)]
++enum RunToken {
++    End,
++    Newline,
++    Glyph {
++        /// The atom's slot in the fast font's advance and kern tables, or `usize::MAX` for a
++        /// `.notdef` or fallback glyph.
++        slot: usize,
++        /// The atom's length in bytes.
++        step: u8,
++        /// The atom's first byte, or zero for a non-ASCII atom.
++        byte: u8,
++        /// Whether the atom is a word separator (`' '` or `U+00A0`).
++        word_sep: bool,
++        /// The advance of a `.notdef` or fallback glyph (`slot == usize::MAX`).
++        adv: f32,
++    },
++}
++
++impl RunToken {
++    /// A glyph atom of the printable ASCII byte `b`.
++    #[inline(always)]
++    fn ascii(slot: usize, step: u8, b: u8) -> Self {
++        Self::Glyph {
++            slot,
++            step,
++            byte: b,
++            word_sep: b == b' ',
++            adv: 0.,
++        }
++    }
++}
++
++/// The slot and length of the atom at `tail` whose first byte is `b`, when `b` may start a
++/// ligature.
++#[inline(always)]
++fn ligature_at(tail: &[u8], b: u8, fast: &AsciiFastFont) -> Option<(usize, u8)> {
++    match fast.match_ligature(tail) {
++        Some((slot, lig)) => Some((slot, lig.len)),
++        None => Some((usize::from(b.checked_sub(0x20)?), 1)),
++    }
++}
++
++/// What decoding one run's atoms needs, none of which changes between them.
++#[derive(Clone, Copy)]
++struct RunDecode<'a> {
++    text: &'a str,
++    bytes: &'a [u8],
++    run_byte_end: usize,
++    has_ligs: bool,
++    run_style: &'a ResolvedAsciiStyle,
++    fast: &'a AsciiFastFont,
++}
++
++impl RunDecode<'_> {
++    /// The atom at byte offset `at`.
++    #[inline(always)]
++    fn at(&self, at: usize) -> Option<RunToken> {
++        if at >= self.run_byte_end {
++            return Some(RunToken::End);
++        }
++        let b = *self.bytes.get(at)?;
++        if b == b'\n' {
++            return Some(RunToken::Newline);
++        }
++        if b < 0x80 {
++            if self.has_ligs && self.fast.byte_starts_ligature(b) {
++                return self.ligature(at, b);
++            }
++            return Some(RunToken::ascii(usize::from(b.checked_sub(0x20)?), 1, b));
++        }
++        let ch = self.text.get(at..self.run_byte_end)?.chars().next()?;
++        if let Some(slot) = self.fast.extra_slot(ch) {
++            return Some(RunToken::Glyph {
++                slot,
++                step: ch.len_utf8() as u8,
++                byte: 0,
++                word_sep: ch == '\u{00A0}',
++                adv: 0.,
++            });
++        }
++        decode_general_missing(self.run_style, ch)
++    }
++
++    /// The atom at `at` when `b` may start a ligature. Cold: only a few bytes do.
++    #[cold]
++    #[inline(never)]
++    fn ligature(&self, at: usize, b: u8) -> Option<RunToken> {
++        let tail = self.bytes.get(at..self.run_byte_end)?;
++        let (slot, step) = ligature_at(tail, b, self.fast)?;
++        Some(RunToken::ascii(slot, step, b))
++    }
++}
++
++/// The atom for a non-ASCII character the fast font has no slot for. Cold: only `.notdef` and
++/// fallback glyphs take this path.
++#[cold]
++#[inline(never)]
++fn decode_general_missing(run_style: &ResolvedAsciiStyle, ch: char) -> Option<RunToken> {
++    let adv = if run_style.is_notdef_extra_char(ch) {
++        run_style.notdef_advance
++    } else {
++        run_style.fallback_extra_advance(ch)?
++    };
++    Some(RunToken::Glyph {
++        slot: usize::MAX,
++        step: ch.len_utf8() as u8,
++        byte: 0,
++        word_sep: ch == '\u{00A0}',
++        adv,
++    })
++}
++
++#[cold]
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++fn process_general_run(
++    text: &str,
++    bytes: &[u8],
++    soft_wraps: &[bool],
++    run_start_byte: usize,
++    run_byte_end: usize,
++    run_spans: &[AsciiSummarySpan],
++    styles: &[ResolvedAsciiStyle],
++    run_style: &ResolvedAsciiStyle,
++    builder: &mut Builder,
++    st: &mut AsciiRunState,
++) -> Option<()> {
++    let fast = &run_style.fast;
++    let scaled_adv = run_style.scaled_advances.as_ref();
++    let scale = run_style.font_size / fast.units_per_em;
++    let letter_spacing = run_style.letter_spacing;
++    let word_spacing = run_style.word_spacing;
++    let has_spacing = letter_spacing != 0.0 || word_spacing != 0.0;
++    // `letter-spacing` disables `liga`/`clig`/`dlig`/`hlig` (see `OPTIONAL_LIGATURES_OFF`);
++    // the fast table only stores ligature substitutions, so drop them all.
++    let has_ligs = fast.has_ligatures() && nearly_zero(letter_spacing);
++    let has_kern = fast.has_kerning();
++    let adv128 = &run_style.scaled_adv128;
++    let fast_alnum_bit = &fast.fast_alnum_bit;
++    let kern_alnum = &fast.kern_row_alnum;
++    let slot_adv: &[i32] = &fast.slot_advances;
++    let kern_table: &[i16] = fast.kern.as_deref().unwrap_or(&[]);
++    let kern_stride = fast.kern_stride;
++    let sp_adv = adv128[usize::from(b' ')];
++    let sp_kern_mask = kern_alnum[usize::from(b' ')];
++    let kern = KernTables {
++        adv128,
++        alnum: kern_alnum,
++        slot_adv,
++        table: kern_table,
++        stride: kern_stride,
++        scale,
++    };
++    let soft_indent = st.soft_indent;
++    let hard_indent = st.hard_indent;
++    let decode = RunDecode {
++        text,
++        bytes,
++        run_byte_end,
++        has_ligs,
++        run_style,
++        fast,
++    };
++
++    let mut cur_pos = run_start_byte;
++    let mut cur_tok = decode.at(cur_pos)?;
++
++    for span in run_spans {
++        if span.start >= span.end {
++            continue;
++        }
++        if cur_pos != span.start {
++            cur_pos = span.start;
++            cur_tok = decode.at(cur_pos)?;
++        }
++        let SpanKind {
++            kind,
++            mut pending_kind,
++            break_anywhere,
++            space_hangs,
++            preserve_ws,
++        } = span_kind(span, styles, builder.current_kind)?;
++
++        let span_end = span.end;
++        let has_edge_deco = span.lead != 0.0 || span.trail != 0.0;
++        let mut sp_hang_flag = 0u8;
++        while cur_pos < span_end {
++            if !has_spacing
++                && !has_edge_deco
++                && !break_anywhere
++                && pending_kind.is_none()
++                && builder.segment.has_content
++                && (builder.segment.flags & NEWLINE) == 0
++                && !builder.segment.has_hang
++                && !*soft_wraps.get(cur_pos)?
++                && let RunToken::Glyph {
++                    step: 1,
++                    byte: cur_byte,
++                    ..
++                } = cur_tok
++                && cur_byte < 0x80
++                && fast_alnum_bit[usize::from(cur_byte)] < 62
++            {
++                let span_bytes = bytes.get(..span_end.min(run_byte_end))?;
++                let can_fuse_space =
++                    span.wraps && space_hangs && !(has_ligs && fast.byte_starts_ligature(b' '));
++                let mut r_min = st.running_min;
++                let mut r_max = st.running_max;
++                let mut min_w = st.min_width;
++                let mut seg_adv = builder.segment.advance;
++                let mut seg_atoms = builder.segment.atoms;
++                let mut seg_flags = builder.segment.flags;
++                let mut max_atoms = builder.max_atoms;
++                let mut fast_byte = cur_byte;
++                let start_pos = cur_pos;
++                while let Some(&nb) = span_bytes.get(cur_pos + 1) {
++                    let nb_bit = fast_alnum_bit[usize::from(nb)];
++                    if nb_bit < 62 {
++                        if seg_atoms >= MAX_SEGMENT_ATOMS {
++                            break;
++                        }
++                        let advance = kern.advance(fast_byte, nb, nb_bit)?;
++                        r_min += advance;
++                        r_max += advance;
++                        seg_adv += advance;
++                        seg_atoms += 1;
++                        cur_pos += 1;
++                        fast_byte = nb;
++                        continue;
++                    }
++                    if can_fuse_space
++                        && nb == b' '
++                        && seg_atoms < MAX_SEGMENT_ATOMS - 1
++                        && !*soft_wraps.get(cur_pos + 1)?
++                        && let Some(&nb2) = span_bytes.get(cur_pos + 2)
++                        && *soft_wraps.get(cur_pos + 2)?
++                    {
++                        let nb2_bit = fast_alnum_bit[usize::from(nb2)];
++                        if nb2_bit < 62
++                            && (sp_kern_mask & (1u64 << nb2_bit)) == 0
++                            && let Some(&nb3) = span_bytes.get(cur_pos + 3)
++                        {
++                            let nb3_bit = fast_alnum_bit[usize::from(nb3)];
++                            if nb3_bit < 62 {
++                                let adv_cur = kern.advance(fast_byte, b' ', 62)?;
++                                r_min += adv_cur;
++                                r_max += adv_cur;
++                                seg_adv += adv_cur;
++                                seg_atoms += 1;
++
++                                if sp_hang_flag == 0 {
++                                    sp_hang_flag =
++                                        builder.intern_hang(sp_adv, sp_adv)? << HANG_SHIFT;
++                                }
++                                r_min += sp_adv;
++                                r_max += sp_adv;
++                                if r_min >= 0.0 {
++                                    min_w = min_w.max(r_min - sp_adv);
++                                    r_min = soft_indent;
++                                }
++                                let close_atoms = seg_atoms + 1;
++                                if close_atoms > max_atoms {
++                                    max_atoms = close_atoms;
++                                }
++                                builder.advances.push(seg_adv);
++                                builder.flags.push(seg_flags | sp_hang_flag);
++
++                                let adv_nb2 = kern.advance(nb2, nb3, nb3_bit)?;
++                                r_min += adv_nb2;
++                                r_max += adv_nb2;
++                                seg_adv = adv_nb2;
++                                seg_atoms = 1;
++                                seg_flags = SOFT_WRAP;
++                                cur_pos += 3;
++                                fast_byte = nb3;
++                                continue;
++                            }
++                        }
++                    }
++                    break;
++                }
++                if cur_pos != start_pos {
++                    st.min_width = min_w;
++                    st.running_min = r_min;
++                    st.running_max = r_max;
++                    st.running_hang = 0.0;
++                    st.line_has_content = true;
++                    st.prev_wraps = span.wraps;
++                    builder.segment.advance = seg_adv;
++                    builder.segment.atoms = seg_atoms;
++                    builder.segment.flags = seg_flags;
++                    builder.max_atoms = max_atoms;
++                    builder.last_was_newline = false;
++                    cur_tok = RunToken::ascii(usize::from(fast_byte - 0x20), 1, fast_byte);
++                }
++            }
++            let is_soft_wrap = *soft_wraps.get(cur_pos)?;
++            apply_soft_wrap(st, is_soft_wrap, break_anywhere, span.wraps, soft_indent);
++
++            match cur_tok {
++                RunToken::Newline => {
++                    cur_pos = process_newline(
++                        span,
++                        has_edge_deco,
++                        is_soft_wrap,
++                        cur_pos,
++                        kind.extents,
++                        &mut pending_kind,
++                        builder,
++                        st,
++                        hard_indent,
++                    )?;
++                    cur_tok = decode.at(cur_pos)?;
++                }
++                RunToken::Glyph {
++                    slot,
++                    step,
++                    byte,
++                    word_sep,
++                    adv,
++                } => {
++                    let next_pos = cur_pos + usize::from(step);
++                    if next_pos > span_end {
++                        return None;
++                    }
++                    let next_tok = decode.at(next_pos)?;
++
++                    let mut advance = if slot == usize::MAX {
++                        adv
++                    } else if has_kern
++                        && let RunToken::Glyph {
++                            slot: next_slot, ..
++                        } = next_tok
++                        && next_slot != usize::MAX
++                    {
++                        let k = fast.kern_units(slot, next_slot);
++                        if k == 0 {
++                            *scaled_adv.get(slot)?
++                        } else {
++                            kerned_slot_advance(slot_adv, scale, slot, k)?
++                        }
++                    } else {
++                        *scaled_adv.get(slot)?
++                    };
++
++                    let all_hang = byte == b' ' && space_hangs;
++                    if has_spacing || has_edge_deco {
++                        // Mirror `EffectiveSpacing::gaps` + `atom_advance` for this one-cluster
++                        // atom: the span lead before it, then letter + word + trail after it.
++                        let mut extra = letter_spacing;
++                        if word_sep {
++                            extra += word_spacing;
++                        }
++                        if has_edge_deco {
++                            let lead = if cur_pos == span.start {
++                                span.lead
++                            } else {
++                                0.0
++                            };
++                            let trail = if next_pos == span_end {
++                                span.trail
++                            } else {
++                                0.0
++                            };
++                            if all_hang && (lead != 0.0 || trail != 0.0) {
++                                return None;
++                            }
++                            extra += lead + trail;
++                        }
++                        advance += extra;
++                    }
++
++                    append_atom(
++                        builder,
++                        st,
++                        &mut pending_kind,
++                        advance,
++                        all_hang,
++                        preserve_ws,
++                        is_soft_wrap,
++                    )?;
++                    cur_pos = next_pos;
++                    cur_tok = next_tok;
++                }
++                RunToken::End => return None,
++            }
++        }
++    }
++    Some(())
++}
++
 +/// The most lines [`SummaryLines`] holds inline before it allocates.
 +const INLINE_LINES: usize = 4;
 +
@@ -1244,9 +2949,201 @@ index 8b6b12a..26d7f53 100644
 +}
 +
  impl BreakSummary {
++    /// Build a [`BreakSummary`] and [`ContentWidths`] directly from
++    /// printable-ASCII (plus optional `'\n'` in preserved-whitespace spans) text and spans,
++    /// bypassing full [`Layout`] analysis, shaping, and line-data construction.
++    ///
++    /// Returns `None` if any atom triggers a cross-span ligature, non-finite/negative advance, or
++    /// exceeds summary table limits; callers fall back to building a full [`Layout`].
++    #[inline(never)]
++    #[allow(clippy::too_many_arguments)]
++    pub fn from_ascii_spans(
++        text: &str,
++        spans: &[AsciiSummarySpan],
++        styles: &[ResolvedAsciiStyle],
++        oof_byte_offsets: &[usize],
++        root_over: f32,
++        root_under: f32,
++        first_wraps: bool,
++        quantize: bool,
++        indent_amount: f32,
++        indent_options: IndentOptions,
++        scratch: &mut AsciiSummaryScratch,
++    ) -> Option<(Self, ContentWidths)> {
++        let bytes = text.as_bytes();
++        if bytes.is_empty() || spans.is_empty() {
++            return None;
++        }
++
++        let is_pure_ascii = bytes.is_ascii();
++        // Spacing only selects the fast path for pure-ASCII text. Otherwise `soft_wraps` is
++        // needed regardless, so skip the per-span spacing scan.
++        let pure_ascii_unspaced = is_pure_ascii
++            && !spans.iter().any(|span| {
++                styles.get(usize::from(span.style_idx)).is_some_and(|style| {
++                    style.letter_spacing != 0.0 || style.word_spacing != 0.0
++                })
++            });
++        let soft_wraps: &[bool] = if pure_ascii_unspaced {
++            &[]
++        } else {
++            fill_ascii_soft_wraps(text, &mut scratch.soft_wraps);
++            scratch.soft_wraps.as_slice()
++        };
++
++        let builder = &mut scratch.builder;
++        builder.advances.clear();
++        builder.flags.clear();
++        builder.units.clear();
++        builder.kinds.clear();
++        builder.aligned.clear();
++        builder.hangs.clear();
++        builder.boxes.clear();
++        builder.inflow_boxes.clear();
++        builder.box_map.clear();
++        builder.segment = OpenSegment::default();
++        builder.current_kind = None;
++        builder.run_style = None;
++        builder.last_was_newline = false;
++        builder.max_atoms = 0;
++        builder.strut = LineBoxMetrics::default();
++        builder.strut.root.line_box = Extents {
++            over: root_over,
++            under: root_under,
++        };
++        let has_oof = !oof_byte_offsets.is_empty();
++        if has_oof {
++            builder.boxes.reserve(oof_byte_offsets.len());
++        }
++
++        let first_line_indent = indent_options.indent_for_first_line(indent_amount);
++        let mut st = AsciiRunState {
++            lb_state: AsciiLineBreakState::new(),
++            min_width: 0.0,
++            max_width: 0.0,
++            running_min: first_line_indent,
++            running_max: first_line_indent,
++            running_hang: 0.0,
++            soft_indent: indent_options.indent_following_soft_wrap_break(indent_amount),
++            hard_indent: indent_options.indent_following_forced_line_break(indent_amount),
++            hangs_conditionally: false,
++            line_has_content: false,
++            prev_wraps: true,
++            last_newline_extents: None,
++        };
++
++        let mut oof_cursor = 0usize;
++        let mut span_idx = 0usize;
++        while span_idx < spans.len() {
++            let run_first = spans.get(span_idx)?;
++            let run_start_byte = run_first.start;
++            if has_oof {
++                while let Some(&oof_off) = oof_byte_offsets.get(oof_cursor) {
++                    if oof_off > run_start_byte {
++                        break;
++                    }
++                    let anchor = builder.box_anchor()?;
++                    builder.boxes.push(anchor);
++                    oof_cursor += 1;
++                }
++            }
++            let next_oof_byte = oof_byte_offsets
++                .get(oof_cursor)
++                .copied()
++                .unwrap_or(usize::MAX);
++
++            let run_style = styles.get(usize::from(run_first.style_idx))?;
++            let mut run_end_span = span_idx + 1;
++            while let Some(next_span) = spans.get(run_end_span) {
++                if next_span.start >= next_oof_byte {
++                    break;
++                }
++                let next_style = styles.get(usize::from(next_span.style_idx))?;
++                if !run_style.same_shaping_run(next_style) {
++                    break;
++                }
++                run_end_span += 1;
++            }
++            let run_byte_end = spans.get(run_end_span - 1)?.end;
++            if next_oof_byte < run_byte_end {
++                return None;
++            }
++            let run_spans = spans.get(span_idx..run_end_span)?;
++
++            if pure_ascii_unspaced {
++                process_ascii_prop_run(
++                    bytes,
++                    run_start_byte,
++                    run_byte_end,
++                    run_spans,
++                    styles,
++                    run_style,
++                    builder,
++                    &mut st,
++                )?;
++            } else {
++                process_general_run(
++                    text,
++                    bytes,
++                    soft_wraps,
++                    run_start_byte,
++                    run_byte_end,
++                    run_spans,
++                    styles,
++                    run_style,
++                    builder,
++                    &mut st,
++                )?;
++            }
++            span_idx = run_end_span;
++        }
++
++        // Anchor any trailing out-of-flow boxes at the end of the text.
++        while has_oof && oof_cursor < oof_byte_offsets.len() {
++            let anchor = builder.box_anchor()?;
++            builder.boxes.push(anchor);
++            oof_cursor += 1;
++        }
++
++        builder.finish_segments()?;
++
++        let (mut min_width, mut max_width) = (st.min_width, st.max_width);
++        if st.line_has_content {
++            min_width = min_width.max(st.running_min - st.running_hang);
++            max_width = max_width.max(if st.hangs_conditionally {
++                st.running_max
++            } else {
++                st.running_max - st.running_hang
++            });
++        }
++        max_width = max_width.max(min_width);
++
++        let trailing = if builder.last_was_newline {
++            let after_last_segment = u32::try_from(builder.advances.len()).ok()?;
++            if builder.boxes.contains(&after_last_segment) {
++                return None;
++            }
++            let extents = st.last_newline_extents?;
++            let idx = builder.intern_kind(UnitKind { extents, flags: 0 })?;
++            Some(idx)
++        } else {
++            None
++        };
++
++        let summary = builder.encode_raw(first_wraps, quantize, trailing)?;
++        Some((
++            summary,
++            ContentWidths {
++                min: min_width,
++                max: max_width,
++            },
++        ))
++    }
++
      /// Bytes this summary holds on the heap.
      pub fn heap_size(&self) -> usize {
-@@ -1049,23 +1510,29 @@ impl BreakSummary {
+         self.words.len() * size_of::<u32>()
+@@ -1049,23 +2761,29 @@ impl BreakSummary {
          self.kind_at(sections, kind)
      }
 
@@ -1284,7 +3181,7 @@ index 8b6b12a..26d7f53 100644
          units
              .partition_point(|&unit| (unit >> 8) as usize <= segment)
              .saturating_sub(1)
-@@ -1103,21 +1570,327 @@ impl BreakSummary {
+@@ -1103,21 +2821,327 @@ impl BreakSummary {
          if max_advance.is_nan() {
              return None;
          }
@@ -1619,7 +3516,7 @@ index 8b6b12a..26d7f53 100644
 
          // Where breaking has got to: the next segment, its unit, and whether the unit before it
          // wraps.
-@@ -1131,8 +1904,7 @@ impl BreakSummary {
+@@ -1131,8 +3155,7 @@ impl BreakSummary {
          let mut subtrees: Vec<(u32, Extents)> = Vec::new();
 
          loop {
@@ -1629,7 +3526,7 @@ index 8b6b12a..26d7f53 100644
              let line_start = segment;
              // The breaker reshapes a line starting where it is unsafe to break.
              if line_start != count && self.flags(sections, line_start) & UNSAFE_BREAK != 0 {
-@@ -1218,32 +1990,21 @@ impl BreakSummary {
+@@ -1218,32 +3241,21 @@ impl BreakSummary {
                  self.add_kind(sections, kind, &mut extents, &mut aligned);
              }
 
@@ -1666,7 +3563,7 @@ index 8b6b12a..26d7f53 100644
              if sections.box_count != 0 {
                  line_starts.push(line_start);
              }
-@@ -1256,28 +2017,7 @@ impl BreakSummary {
+@@ -1256,28 +3268,7 @@ impl BreakSummary {
              return None;
          }
          let box_lines = self.box_lines(sections, &line_starts)?;
@@ -1696,7 +3593,7 @@ index 8b6b12a..26d7f53 100644
      }
 
      /// How far a fit decision may be from the exact one: the summary's and the breaker's sums of a
-@@ -1349,6 +2089,7 @@ impl BreakSummary {
+@@ -1349,6 +3340,7 @@ impl BreakSummary {
 
      /// The advance of the whitespace hanging at the end of the line of segments
      /// `line_start..end`, up to rounding.
@@ -1704,7 +3601,7 @@ index 8b6b12a..26d7f53 100644
      fn line_hanging(
          &self,
          sections: Sections,
-@@ -1499,10 +2240,13 @@ fn unit_extents<B: Brush>(
+@@ -1499,10 +3491,13 @@ fn unit_extents<B: Brush>(
      Some((metrics.root.line_box, aligned))
  }
 
@@ -1721,6 +3618,21 @@ index 8b6b12a..26d7f53 100644
  }
 
  fn union(a: Extents, b: Extents) -> Extents {
+diff --git a/src/layout/mod.rs b/src/layout/mod.rs
+index 5b9b752..1e56731 100644
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -29,8 +29,8 @@ pub use data::{BreakReason, SpanFragment};
+ pub use layout::Layout;
+ pub use line::{GlyphRun, Line, LineMetrics, PositionedInlineBox, PositionedLayoutItem};
+ pub use line_break::{
+-    BreakLines, BreakSummary, BreakerState, FloatedBoxData, LineBreakData, MaxHeightBreakData,
+-    SummaryInFlowBox, SummaryLine, SummaryLines, YieldData,
++    AsciiSummaryScratch, AsciiSummarySpan, BreakLines, BreakSummary, BreakerState, FloatedBoxData,
++    LineBreakData, MaxHeightBreakData, SummaryInFlowBox, SummaryLine, SummaryLines, YieldData,
+ };
+ pub use run::Run;
+
 diff --git a/src/layout/spacing.rs b/src/layout/spacing.rs
 index 12da2bd..d199668 100644
 --- a/src/layout/spacing.rs
@@ -1858,13 +3770,15 @@ index b2c6869..bd5f55c 100644
      let mut hanging = 0.;
      for (cluster_idx, cluster) in atom
 diff --git a/src/lib.rs b/src/lib.rs
-index 67ab829..4e98552 100644
+index 67ab829..e7ce32f 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -158,6 +158,8 @@ pub use parley_engine::break_overrides::{
+@@ -157,7 +157,9 @@ pub use parley_engine::break_overrides::{
+
  pub use bidi::{BaseDirection, first_strong_direction};
  pub use builder::{RangedBuilder, StyleRunBuilder, TreeBuilder};
- pub use context::LayoutContext;
+-pub use context::LayoutContext;
++pub use context::{LayoutContext, ResolvedAsciiStyle};
 +#[doc(hidden)]
 +pub use parley_engine::fill_ascii_soft_wraps;
  pub use font::FontContext;
