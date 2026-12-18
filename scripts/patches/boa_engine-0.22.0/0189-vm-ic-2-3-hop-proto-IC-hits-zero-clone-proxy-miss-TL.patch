@@ -1,0 +1,937 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 19:29:08 +0000
+Subject: [PATCH] vm,ic: 2-3 hop proto IC hits, zero-clone proxy miss, TLS
+ object-literal shape cache and lean run_loop
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/vm/inline_cache/mod.rs |  11 +
+ src/vm/mod.rs              | 676 ++++++++++++++++++++++++++++---------
+ 2 files changed, 536 insertions(+), 151 deletions(-)
+
+diff --git a/src/vm/inline_cache/mod.rs b/src/vm/inline_cache/mod.rs
+index a7f64c9..66d380a 100644
+--- a/src/vm/inline_cache/mod.rs
++++ b/src/vm/inline_cache/mod.rs
+@@ -1149,6 +1149,17 @@ impl InlineCache {
+         if self.proto_hops.get() < 2 {
+             return None;
+         }
++        self.get_proto_slot_checked(object, shape)
++    }
++
++    /// Validates the 2-3 hop prototype stamp and reads the holder slot; the caller has already
++    /// checked `proto_hops >= 2`, so the named-load fast path saves one cell read per hit.
++    #[inline]
++    pub(crate) fn get_proto_slot_checked(
++        &self,
++        object: &JsObject,
++        shape: &Shape,
++    ) -> Option<JsValue> {
+         if self.slots_epoch.get() != slot_epoch() || !object.is_ordinary() {
+             return None;
+         }
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index 867b6f2..4e7af95 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -389,6 +389,44 @@ struct MethodLiteralEntry {
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ const OBJECT_PLAN_SLOTS: usize = 64;
+
++/// Bounded open-addressed TLS slots for the object-literal final-shape fast hit.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++const LITERAL_SHAPE_SLOTS: usize = 64;
++
++/// Value registers cached per literal; wider literals fall back to the plan build path.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++const MAX_LITERAL_REGS: usize = 6;
++
++/// One object-literal final shape, keyed by code id, pc and the realm's ordinary-object root.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++struct LiteralShapeEntry {
++    code_id: u64,
++    pc: u32,
++    root_addr: usize,
++    end: u32,
++    count: u8,
++    shape: crate::object::shape::shared_shape::WeakSharedShape,
++    root: crate::object::shape::shared_shape::WeakSharedShape,
++    regs: [u8; MAX_LITERAL_REGS],
++}
++
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++thread_local! {
++    static LITERAL_SHAPES: std::cell::RefCell<[Option<LiteralShapeEntry>; LITERAL_SHAPE_SLOTS]> =
++        const { std::cell::RefCell::new([const { None }; LITERAL_SHAPE_SLOTS]) };
++}
++
++/// Mixes a literal site's key fields into the table's first probe slot.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline]
++fn literal_shape_slot(code_id: u64, pc: usize, root_addr: usize) -> usize {
++    let mut hash = code_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pc as u64);
++    hash ^= (root_addr as u64).wrapping_mul(0xff51_afd7_ed55_8ccd);
++    hash ^= hash >> 33;
++    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
++    ((hash >> 32) as usize) & (LITERAL_SHAPE_SLOTS - 1)
++}
++
+ /// Mixes a literal site's bytecode offset with its code block id so neighbouring sites spread.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline]
+@@ -2179,6 +2217,9 @@ fn try_simple_call_dispatch(
+         return simple_prop::run_simple_prop(vm, function, code, argc);
+     }
+     if !flags.contains(CodeBlockFlags::HAS_IC) {
++        if let Some(handled) = simple_prop::probe_and_run_simple_prop(vm, function, code, argc) {
++            return handled;
++        }
+         return numeric::probe_and_run_straight_numeric(vm, function, code, argc);
+     }
+     if flags.contains(CodeBlockFlags::FLAG_UPDATE) {
+@@ -3158,14 +3199,15 @@ fn get_property_by_name_proto(
+     ic_index: IndexOperand,
+     code: &CodeBlock,
+ ) -> Option<JsValue> {
+-    let object = base.as_object()?;
+-    if let Some(ic) = code.initialized_ic(ic_index.into())
+-        && ic.proto_hops.get() != 0
+-    {
+-        get_proto_slot_for_object(ic, &object)
+-    } else {
+-        None
++    let ic = code.initialized_ic(ic_index.into())?;
++    if ic.proto_hops.get() < 2 {
++        return None;
+     }
++    base.with_object(|object| {
++        let borrowed = object.try_borrow().ok()?;
++        get_proto_slot_for_shape(ic, object, borrowed.shape())
++    })
++    .flatten()
+ }
+
+ /// Maps an exception raised by a miss fast path to the run loop's completion flow.
+@@ -3362,100 +3404,141 @@ fn match_fused_host_call(
+     }
+ }
+
+-/// The `Proxy` `[[Get]]` arm of [`get_property_by_name_miss`], including the key construction
+-/// and throw handling, out of line so the miss wrapper keeps no proxy temporaries.
++/// The outcome of a `Proxy` named-load host fast attempt with the receiver borrowed in place.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++enum ProxyMissOutcome {
++    /// A host fast path answered; `wrote_dst` tells whether `dst` holds the result.
++    Continue { next: usize, wrote_dst: bool },
++    /// The host fast path threw; the caller restores the receiver and routes the error.
++    Error(JsError),
++    /// No host fast path matched, so the caller runs the generic `[[Get]]`.
++    Generic,
++}
++
++/// The host-trapped `Proxy` fast paths of [`get_property_by_name_miss`], borrowing the receiver
++/// in place so no `Gc` clone lands on the common V8 bridge reads.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(never)]
+-fn get_property_by_name_proxy_miss(
++#[allow(clippy::too_many_arguments)]
++fn get_property_by_name_proxy_fast(
+     context: &mut Context,
+-    object: JsObject,
+-    base: JsValue,
++    base: &JsValue,
+     dst: RegisterOperand,
+     base_reg: RegisterOperand,
+     ic_index: IndexOperand,
+     code: &CodeBlock,
+     raw: &[u8],
+     next_pc: usize,
+-) -> ControlFlow<CompletionRecord, usize> {
+-    // An IC miss on a `Proxy`: its `[[Get]]` is `proxy_exotic_get`, which `get_by_name`
+-    // reaches through `base_class` and the `__get__` vtable. A proxy is never cached, so this
+-    // miss is its common case and the handler would repeat the same lookup.
++) -> ProxyMissOutcome {
+     let ic = &code.ic()[usize::from(ic_index)];
+     let ic_name = &ic.name;
+     let host_key_id = &ic.host_key_id;
+-    if crate::builtins::proxy::has_host_proxy_call_method_named(&object)
++    let has_named_call = base
++        .with_object(|object| {
++            crate::builtins::proxy::has_host_proxy_call_method_named(object)
++        })
++        .unwrap_or(false);
++    if has_named_call
+         && let Some(fused) = match_fused_host_call(context, raw, next_pc, base_reg, dst, code)
+     {
+         context.vm.frame_mut().pc = fused.after_pc as u32;
+-        if let Some(result) = crate::builtins::proxy::try_host_proxy_call_method_named(
+-            &object,
+-            ic_name,
+-            host_key_id,
+-            &fused.values[..fused.count],
+-            context,
+-        ) {
++        let result = base
++            .with_object(|object| {
++                crate::builtins::proxy::try_host_proxy_call_method_named(
++                    object,
++                    ic_name,
++                    host_key_id,
++                    &fused.values[..fused.count],
++                    context,
++                )
++            })
++            .flatten();
++        if let Some(result) = result {
+             return match result {
+                 Ok(value) => {
+                     context.vm.stack.push(value);
+-                    ControlFlow::Continue(fused.after_pc)
++                    ProxyMissOutcome::Continue {
++                        next: fused.after_pc,
++                        wrote_dst: false,
++                    }
+                 }
+-                Err(err) => handle_miss_error(context, err),
++                Err(err) => ProxyMissOutcome::Error(err),
+             };
+         }
+         context.vm.frame_mut().pc = next_pc as u32;
+     }
+-    if let Some(result) = crate::builtins::proxy::try_host_proxy_get_named_direct(
+-        &object,
+-        ic_name,
+-        host_key_id,
+-        context,
+-    ) {
++    let named = base
++        .with_object(|object| {
++            crate::builtins::proxy::try_host_proxy_get_named_direct(
++                object,
++                ic_name,
++                host_key_id,
++                context,
++            )
++        })
++        .flatten();
++    if let Some(result) = named {
+         return match result {
+             Ok(result) => {
+                 context.vm.set_register(dst.into(), result);
+-                ControlFlow::Continue(next_pc)
++                ProxyMissOutcome::Continue {
++                    next: next_pc,
++                    wrote_dst: true,
++                }
+             }
+-            Err(err) => handle_miss_error(context, err),
++            Err(err) => ProxyMissOutcome::Error(err),
+         };
+     }
+     let key = PropertyKey::from(ic_name.clone());
+-    if crate::builtins::proxy::has_host_proxy_call_method(&object)
++    let has_call = base
++        .with_object(|object| crate::builtins::proxy::has_host_proxy_call_method(object))
++        .unwrap_or(false);
++    if has_call
+         && let Some(fused) = match_fused_host_call(context, raw, next_pc, base_reg, dst, code)
+     {
+         context.vm.frame_mut().pc = fused.after_pc as u32;
+-        if let Some(result) = crate::builtins::proxy::try_host_proxy_call_method(
+-            &object,
+-            &key,
+-            &fused.values[..fused.count],
+-            context,
+-        ) {
++        let result = base
++            .with_object(|object| {
++                crate::builtins::proxy::try_host_proxy_call_method(
++                    object,
++                    &key,
++                    &fused.values[..fused.count],
++                    context,
++                )
++            })
++            .flatten();
++        if let Some(result) = result {
+             return match result {
+                 Ok(value) => {
+                     context.vm.stack.push(value);
+-                    ControlFlow::Continue(fused.after_pc)
++                    ProxyMissOutcome::Continue {
++                        next: fused.after_pc,
++                        wrote_dst: false,
++                    }
+                 }
+-                Err(err) => handle_miss_error(context, err),
++                Err(err) => ProxyMissOutcome::Error(err),
+             };
+         }
+         context.vm.frame_mut().pc = next_pc as u32;
+     }
+-    if let Some(result) = crate::builtins::proxy::try_host_proxy_get(&object, &key, &base, context)
+-    {
++    let direct = base
++        .with_object(|object| {
++            crate::builtins::proxy::try_host_proxy_get(object, &key, base, context)
++        })
++        .flatten();
++    if let Some(result) = direct {
+         return match result {
+             Ok(result) => {
+                 context.vm.set_register(dst.into(), result);
+-                ControlFlow::Continue(next_pc)
++                ProxyMissOutcome::Continue {
++                    next: next_pc,
++                    wrote_dst: true,
++                }
+             }
+-            Err(err) => handle_miss_error(context, err),
++            Err(err) => ProxyMissOutcome::Error(err),
+         };
+     }
+-    match get_by_name_proxy(&object, &key, base, context) {
+-        Ok(result) => {
+-            context.vm.set_register(dst.into(), result);
+-            ControlFlow::Continue(NO_BYTECODE_END)
+-        }
+-        Err(err) => handle_miss_error(context, err),
+-    }
++    ProxyMissOutcome::Generic
+ }
+
+ /// The miss half of `run_loop`'s `GetPropertyByName`: a string primitive's own data property, a
+@@ -3479,32 +3562,57 @@ fn get_property_by_name_miss(
+     // The handler sets `pc` to the next instruction before running its operation, and
+     // `handle_error` locates a throw from there.
+     context.vm.frame_mut().pc = next_pc as u32;
+-    let string_result = {
++    let cached = {
+         let base = context.vm.get_register(value.into());
+         if base.is_string() {
+             get_property_by_name_string(context, base, ic_index, code)
+         } else {
+-            None
++            get_property_by_name_proto(base, ic_index, code)
+         }
+     };
+-    if let Some(result) = string_result {
++    if let Some(result) = cached {
+         context.vm.set_register(dst.into(), result);
+         return ControlFlow::Continue(next_pc);
+     }
+-    let base = context.vm.get_register(value.into()).clone();
+-
+-    if let Some(result) = get_property_by_name_proto(&base, ic_index, code) {
+-        context.vm.set_register(dst.into(), result);
+-        return ControlFlow::Continue(next_pc);
++    let is_proxy = context
++        .vm
++        .get_register(value.into())
++        .with_object(|object| object.is::<Proxy>())
++        .unwrap_or(false);
++    if !is_proxy {
++        return run_opcode_handler(context, pc, bytes, opcode);
+     }
+-
+-    if let Some(object) = base.as_object().filter(|object| object.is::<Proxy>()) {
+-        return get_property_by_name_proxy_miss(
+-            context, object, base, dst, value, ic_index, code, raw, next_pc,
+-        );
++    let rp = context.vm.frame().rp as usize;
++    let base = context.take_register_at(rp, value.into());
++    match get_property_by_name_proxy_fast(
++        context, &base, dst, value, ic_index, code, raw, next_pc,
++    ) {
++        ProxyMissOutcome::Continue { next, wrote_dst } => {
++            if !wrote_dst || usize::from(dst) != usize::from(value) {
++                context.set_register_at(rp, value.into(), base);
++            }
++            ControlFlow::Continue(next)
++        }
++        ProxyMissOutcome::Error(err) => {
++            context.set_register_at(rp, value.into(), base);
++            handle_miss_error(context, err)
++        }
++        ProxyMissOutcome::Generic => {
++            context.set_register_at(rp, value.into(), base);
++            let base = context.vm.get_register(value.into()).clone();
++            let Some(object) = base.as_object().filter(|object| object.is::<Proxy>()) else {
++                return run_opcode_handler(context, pc, bytes, opcode);
++            };
++            let key = PropertyKey::from(code.ic()[usize::from(ic_index)].name.clone());
++            match get_by_name_proxy(&object, &key, base, context) {
++                Ok(result) => {
++                    context.vm.set_register(dst.into(), result);
++                    ControlFlow::Continue(NO_BYTECODE_END)
++                }
++                Err(err) => handle_miss_error(context, err),
++            }
++        }
+     }
+-
+-    run_opcode_handler(context, pc, bytes, opcode)
+ }
+
+ /// Whether every prototype of `shape` has ordinary internal methods and no indexed
+@@ -4094,7 +4202,12 @@ fn get_property_by_name_fast(
+             let ic = code.initialized_ic(ic_index.into())?;
+             let object_borrowed = object.try_borrow().ok()?;
+             let shape = object_borrowed.shape();
+-            let slot = ic.get_slot(shape)?;
++            let Some(slot) = ic.get_slot(shape) else {
++                if ic.proto_hops.get() >= 2 {
++                    return get_proto_slot_for_shape(ic, object, shape);
++                }
++                return None;
++            };
+             if slot
+                 .attributes
+                 .intersects(SlotAttributes::GET | SlotAttributes::SET)
+@@ -4153,12 +4266,32 @@ fn get_this_property_by_name_fast(
+         .with_object(|object| {
+             let ic = code.initialized_ic(ic_index.into())?;
+             let object_borrowed = object.try_borrow().ok()?;
+-            let slot = ic.get_slot(object_borrowed.shape())?;
+-            if slot.attributes.intersects(
+-                SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::PROTOTYPE,
+-            ) {
++            let shape = object_borrowed.shape();
++            let Some(slot) = ic.get_slot(shape) else {
++                if ic.proto_hops.get() >= 2 {
++                    return get_proto_slot_for_shape(ic, object, shape);
++                }
++                return None;
++            };
++            if slot
++                .attributes
++                .intersects(SlotAttributes::GET | SlotAttributes::SET)
++            {
+                 return None;
+             }
++            if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
++                return shape.with_prototype(|prototype| {
++                    prototype.and_then(|prototype| {
++                        prototype.try_borrow().ok().and_then(|borrowed| {
++                            borrowed
++                                .properties()
++                                .storage
++                                .get(slot.index as usize)
++                                .cloned()
++                        })
++                    })
++                });
++            }
+             object_borrowed
+                 .properties()
+                 .storage
+@@ -4201,12 +4334,33 @@ fn get_property_by_name_bool_fast(
+     base.with_object(|object| {
+         let ic = code.initialized_ic(ic_index.into())?;
+         let object_borrowed = object.try_borrow().ok()?;
+-        let slot = ic.get_slot(object_borrowed.shape())?;
+-        if slot.attributes.intersects(
+-            SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::PROTOTYPE,
+-        ) {
++        let shape = object_borrowed.shape();
++        let Some(slot) = ic.get_slot(shape) else {
++            if ic.proto_hops.get() >= 2 {
++                return get_proto_slot_for_shape(ic, object, shape)
++                    .map(|value| value.to_boolean());
++            }
++            return None;
++        };
++        if slot
++            .attributes
++            .intersects(SlotAttributes::GET | SlotAttributes::SET)
++        {
+             return None;
+         }
++        if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
++            return shape.with_prototype(|prototype| {
++                prototype.and_then(|prototype| {
++                    prototype.try_borrow().ok().and_then(|borrowed| {
++                        borrowed
++                            .properties()
++                            .storage
++                            .get(slot.index as usize)
++                            .map(JsValue::to_boolean)
++                    })
++                })
++            });
++        }
+         Some(
+             object_borrowed
+                 .properties()
+@@ -4422,6 +4576,93 @@ fn case_equal(lhs: &JsValue, rhs: &JsValue) -> bool {
+     lhs.strict_equals(rhs)
+ }
+
++/// The cold `f64` fallback of `BitNot`, kept out of the integer fast path's frame.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn bitnot_float_fast(context: &mut Context, rp: usize, value: RegisterOperand) -> bool {
++    let Some(number) = context.register_at(rp, value.into()).as_number() else {
++        return false;
++    };
++    let integer = !crate::builtins::number::f64_to_int32(number);
++    context.set_register_at(rp, value.into(), JsValue::from(integer));
++    true
++}
++
++/// The cold `f64` fallback of `Inc`/`Dec`, kept out of the integer fast path's frame.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn inc_dec_float_value(value: &JsValue, inc: bool) -> Option<JsValue> {
++    let number = value.as_number()?;
++    Some(JsValue::from(if inc {
++        number + 1.0
++    } else {
++        number - 1.0
++    }))
++}
++
++/// The `Pow` arm of `run_loop`, out of line so its operand locals stay off the loop's frame.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn pow_fast(context: &mut Context, rp: usize, raw: &[u8], next: usize) -> usize {
++    let ((dst, lhs, rhs), next_pc) =
++        <(RegisterOperand, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
++    let value = {
++        let lhs = context.register_at(rp, lhs.into());
++        let rhs = context.register_at(rp, rhs.into());
++        lhs.pow_fast(rhs)
++    };
++    let Some(value) = value else {
++        return NO_BYTECODE_END;
++    };
++    context.set_register_at(rp, dst.into(), value);
++    next_pc
++}
++
++/// The unary `+` number arm of `run_loop`, out of line so coercion stays on the handler.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn pos_fast(context: &mut Context, rp: usize, raw: &[u8], next: usize) -> usize {
++    let (value, next_pc) = <RegisterOperand as SafeDecode>::safe_decode(raw, next);
++    let integer = {
++        let current = context.register_at(rp, value.into());
++        if !current.is_number() {
++            return NO_BYTECODE_END;
++        }
++        current.as_integer32()
++    };
++    if let Some(integer) = integer {
++        context.set_register_at(rp, value.into(), JsValue::from(f64::from(integer)));
++    }
++    next_pc
++}
++
++/// The `StoreNan` and infinity arms of `run_loop`, out of line so their constants stay cold.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn store_non_finite(
++    context: &mut Context,
++    rp: usize,
++    raw: &[u8],
++    next: usize,
++    opcode: Opcode,
++) -> usize {
++    let (dst, next_pc) = <RegisterOperand as SafeDecode>::safe_decode(raw, next);
++    let value = match opcode {
++        Opcode::StoreNan => JsValue::nan(),
++        Opcode::StorePositiveInfinity => JsValue::positive_infinity(),
++        _ => JsValue::negative_infinity(),
++    };
++    context.set_register_at(rp, dst.into(), value);
++    next_pc
++}
++
++/// The `PopEnvironment` arm of `run_loop`, out of line so environment drop glue stays off it.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn pop_environment_fast(context: &mut Context) {
++    context.vm.frame_mut().environments.pop();
++}
++
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(never)]
+ fn put_lexical_value_fast(
+@@ -5603,14 +5844,16 @@ fn get_name_and_locator_fast(
+     next_pc
+ }
+
+-/// `InlineCache::get_proto_slot` re-borrows the receiver and prototype; keep its borrow guards
+-/// and unwind pads out of `run_loop`'s named-load arm.
++/// The 2-3 hop prototype cache hit for a caller that already holds the receiver borrow and
++/// shape, kept out of `run_loop`'s named-load arm so its hop walk adds no frame slots.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(never)]
+-fn get_proto_slot_for_object(ic: &InlineCache, object: &JsObject) -> Option<JsValue> {
+-    let borrowed = object.try_borrow().ok()?;
+-    let shape = borrowed.shape();
+-    ic.get_proto_slot(object, shape)
++fn get_proto_slot_for_shape(
++    ic: &InlineCache,
++    object: &JsObject,
++    shape: &crate::object::shape::Shape,
++) -> Option<JsValue> {
++    ic.get_proto_slot_checked(object, shape)
+ }
+
+ /// Pushes the locator `GetNameAndLocator` leaves for its matching store, out of line so the
+@@ -5791,6 +6034,148 @@ fn literal_property_transition(
+     shape.try_insert_data_transition(&key)
+ }
+
++/// Builds the final literal object in one shot when the TLS shape entry still matches.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++fn try_literal_shape_cache(
++    context: &mut Context,
++    bytes: &[u8],
++    pc: usize,
++    rp: usize,
++    dst: RegisterOperand,
++    code: &CodeBlock,
++    root_addr: usize,
++) -> Option<usize> {
++    if bytes.get(pc) != Some(&(Opcode::DefineOwnPropertyByName as u8)) {
++        return None;
++    }
++    let code_id = code.debug_id;
++    let slot = literal_shape_slot(code_id, pc, root_addr);
++    let hit = LITERAL_SHAPES
++        .with(|cell| {
++            let table = cell.try_borrow().ok()?;
++            let mut index = slot;
++            for _ in 0..LITERAL_SHAPE_SLOTS {
++                let entry = table[index].as_ref()?;
++                if entry.code_id == code_id
++                    && entry.pc as usize == pc
++                    && entry.root_addr == root_addr
++                {
++                    let root = entry.root.upgrade()?;
++                    if root.to_addr_usize() != root_addr {
++                        return None;
++                    }
++                    let shape = entry.shape.upgrade()?;
++                    return Some((shape, entry.end as usize, usize::from(entry.count), entry.regs));
++                }
++                index = (index + 1) & (LITERAL_SHAPE_SLOTS - 1);
++            }
++            None
++        });
++    let (shape, end, count, regs) = hit?;
++    let mut values = Vec::with_capacity(count);
++    for &reg in &regs[..count] {
++        let value = context.vm.stack.stack.get(rp + usize::from(reg))?;
++        values.push(value.clone());
++    }
++    let value: JsValue =
++        JsObject::from_shared_shape_and_data_with_storage(shape, OrdinaryObject, values).into();
++    context.set_register_at(rp, dst.into(), value);
++    Some(end)
++}
++
++/// Records a built literal shape in the bounded TLS fast-hit table.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[cold]
++#[inline(never)]
++fn install_literal_shape_cache(
++    code: &CodeBlock,
++    pc: usize,
++    root: &crate::object::shape::shared_shape::SharedShape,
++    shape: &crate::object::shape::shared_shape::SharedShape,
++    operands: &arrayvec::ArrayVec<usize, 8>,
++    end: usize,
++) {
++    if operands.len() <= 1 || operands.len() > MAX_LITERAL_REGS {
++        return;
++    }
++    let (Ok(pc), Ok(end)) = (u32::try_from(pc), u32::try_from(end)) else {
++        return;
++    };
++    let mut regs = [0u8; MAX_LITERAL_REGS];
++    for (index, &operand) in operands.iter().enumerate() {
++        let Ok(reg) = u8::try_from(operand) else {
++            return;
++        };
++        regs[index] = reg;
++    }
++    let code_id = code.debug_id;
++    let root_addr = root.to_addr_usize();
++    let shape_addr = shape.to_addr_usize();
++    let slot = literal_shape_slot(code_id, pc as usize, root_addr);
++    LITERAL_SHAPES.with(|cell| {
++        let Ok(mut table) = cell.try_borrow_mut() else {
++            return;
++        };
++        let mut index = slot;
++        let mut dead = None;
++        for _ in 0..LITERAL_SHAPE_SLOTS {
++            match &mut table[index] {
++                None => {
++                    table[index] = Some(LiteralShapeEntry {
++                        code_id,
++                        pc,
++                        root_addr,
++                        end,
++                        count: operands.len() as u8,
++                        shape: shape.into(),
++                        root: root.into(),
++                        regs,
++                    });
++                    return;
++                }
++                Some(existing) => {
++                    if existing.code_id == code_id
++                        && existing.pc == pc
++                        && existing.root_addr == root_addr
++                    {
++                        if existing.root.upgrade().is_none() {
++                            existing.root = root.into();
++                        }
++                        let same_shape = existing
++                            .shape
++                            .upgrade()
++                            .is_some_and(|cached| cached.to_addr_usize() == shape_addr);
++                        if !same_shape {
++                            existing.shape = shape.into();
++                        }
++                        existing.end = end;
++                        existing.count = operands.len() as u8;
++                        existing.regs = regs;
++                        return;
++                    }
++                    if dead.is_none() && existing.shape.upgrade().is_none() {
++                        dead = Some(index);
++                    }
++                }
++            }
++            index = (index + 1) & (LITERAL_SHAPE_SLOTS - 1);
++        }
++        let target = dead.unwrap_or(slot);
++        table[target] = Some(LiteralShapeEntry {
++            code_id,
++            pc,
++            root_addr,
++            end,
++            count: operands.len() as u8,
++            shape: shape.into(),
++            root: root.into(),
++            regs,
++        });
++    });
++}
++
+ /// Copies the literal's register operands into the template's value buffer.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[cold]
+@@ -5932,6 +6317,15 @@ impl Context {
+         dst: RegisterOperand,
+         code: &CodeBlock,
+     ) -> usize {
++        let root_addr = self
++            .intrinsics()
++            .templates()
++            .ordinary_object()
++            .shape()
++            .to_addr_usize();
++        if let Some(end) = try_literal_shape_cache(self, bytes, pc, rp, dst, code, root_addr) {
++            return end;
++        }
+         let root = self.intrinsics().templates().ordinary_object().shape();
+         let start = pc;
+         let site = object_plan_site(start, code.debug_id, self.vm.object_plans.len());
+@@ -5942,6 +6336,9 @@ impl Context {
+             match lookup_object_literal_plan(plan, pc, code, root) {
+                 LiteralPlanLookup::Hit { shape, end } => {
+                     let operands = &plan.operands;
++                    if (2..=MAX_LITERAL_REGS).contains(&operands.len()) {
++                        install_literal_shape_cache(code, pc, root, &shape, operands, end);
++                    }
+                     let mut values = Vec::with_capacity(operands.len());
+                     for &index in operands {
+                         let Some(value) = self.vm.stack.stack.get(rp + index) else {
+@@ -6195,6 +6592,8 @@ impl Context {
+         end: usize,
+         site: usize,
+     ) {
++        let code_block: &CodeBlock = code;
++        install_literal_shape_cache(code_block, start, root, shape, &operands, end);
+         self.vm.object_plans[site] = Some(Box::new(LiteralPlan {
+             code: boa_gc::WeakGc::new(code),
+             start,
+@@ -6757,14 +7156,15 @@ impl Context {
+                         Opcode::Case => {
+                             let ((address, value, condition), next_pc) =
+                                 <(Address, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-                            let value = self.register_at(rp, value.into());
+-                            let condition = self.register_at(rp, condition.into());
+-                            let equal = if let (Some(lhs), Some(rhs)) =
+-                                (value.as_integer32(), condition.as_integer32())
+-                            {
+-                                lhs == rhs
+-                            } else {
+-                                case_equal(value, condition)
++                            let equal = match (
++                                self.register_at(rp, value.into()).as_integer32(),
++                                self.register_at(rp, condition.into()).as_integer32(),
++                            ) {
++                                (Some(lhs), Some(rhs)) => lhs == rhs,
++                                _ => case_equal(
++                                    self.register_at(rp, value.into()),
++                                    self.register_at(rp, condition.into()),
++                                ),
+                             };
+                             pc = if equal {
+                                 address.as_u32() as usize
+@@ -7230,7 +7630,7 @@ impl Context {
+                             continue 'inner;
+                         }
+                         Opcode::PopEnvironment => {
+-                            self.vm.frame_mut().environments.pop();
++                            pop_environment_fast(self);
+                             pc = next;
+                             continue 'inner;
+                         }
+@@ -7317,10 +7717,7 @@ impl Context {
+                         | Opcode::StoreTrue
+                         | Opcode::StoreFalse
+                         | Opcode::StoreZero
+-                        | Opcode::StoreOne
+-                        | Opcode::StoreNan
+-                        | Opcode::StorePositiveInfinity
+-                        | Opcode::StoreNegativeInfinity => {
++                        | Opcode::StoreOne => {
+                             let (dst, next_pc) =
+                                 <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+                             let value = match opcode {
+@@ -7329,15 +7726,18 @@ impl Context {
+                                 Opcode::StoreTrue => JsValue::from(true),
+                                 Opcode::StoreFalse => JsValue::from(false),
+                                 Opcode::StoreZero => JsValue::from(0),
+-                                Opcode::StoreOne => JsValue::from(1),
+-                                Opcode::StoreNan => JsValue::nan(),
+-                                Opcode::StorePositiveInfinity => JsValue::positive_infinity(),
+-                                _ => JsValue::negative_infinity(),
++                                _ => JsValue::from(1),
+                             };
+                             self.set_register_at(rp, dst.into(), value);
+                             pc = next_pc;
+                             continue 'inner;
+                         }
++                        Opcode::StoreNan
++                        | Opcode::StorePositiveInfinity
++                        | Opcode::StoreNegativeInfinity => {
++                            pc = store_non_finite(self, rp, raw, next, opcode);
++                            continue 'inner;
++                        }
+                         Opcode::StoreInt8 => {
+                             let ((dst, n), next_pc) =
+                                 <(RegisterOperand, i8) as SafeDecode>::safe_decode(raw, next);
+@@ -7463,36 +7863,16 @@ impl Context {
+                             }
+                         }
+                         Opcode::Pow => {
+-                            let ((dst, lhs, rhs), next_pc) = <(
+-                                RegisterOperand,
+-                                RegisterOperand,
+-                                RegisterOperand,
+-                            ) as SafeDecode>::safe_decode(
+-                                raw, next
+-                            );
+-                            let lhs = self.register_at(rp, lhs.into());
+-                            let rhs = self.register_at(rp, rhs.into());
+-                            if let Some(value) = lhs.pow_fast(rhs) {
+-                                self.set_register_at(rp, dst.into(), value);
+-                                pc = next_pc;
++                            let end = pow_fast(self, rp, raw, next);
++                            if end != NO_BYTECODE_END {
++                                pc = end;
+                                 continue 'inner;
+                             }
+                         }
+-                        // Unary `+` on a number is that same number; other values use the
+-                        // handler's `to_number` coercion.
+                         Opcode::Pos => {
+-                            let (value, next_pc) =
+-                                <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+-                            let current = self.register_at(rp, value.into());
+-                            if current.is_number() {
+-                                if let Some(integer) = current.as_integer32() {
+-                                    self.set_register_at(
+-                                        rp,
+-                                        value.into(),
+-                                        JsValue::from(f64::from(integer)),
+-                                    );
+-                                }
+-                                pc = next_pc;
++                            let end = pos_fast(self, rp, raw, next);
++                            if end != NO_BYTECODE_END {
++                                pc = end;
+                                 continue 'inner;
+                             }
+                         }
+@@ -7501,22 +7881,18 @@ impl Context {
+                                 <(RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(
+                                     raw, next,
+                                 );
+-                            let value = self.register_at(rp, src.into());
+-                            let result = if let Some(value) = value.as_integer32() {
+-                                let result = if matches!(opcode, Opcode::Inc) {
+-                                    value.checked_add(1)
++                            let inc = matches!(opcode, Opcode::Inc);
++                            let integer =
++                                self.register_at(rp, src.into()).as_integer32();
++                            let result = if let Some(integer) = integer {
++                                if inc {
++                                    integer.checked_add(1)
+                                 } else {
+-                                    value.checked_sub(1)
+-                                };
+-                                result.map(JsValue::from)
++                                    integer.checked_sub(1)
++                                }
++                                .map(JsValue::from)
+                             } else {
+-                                value.as_number().map(|value| {
+-                                    JsValue::from(if matches!(opcode, Opcode::Inc) {
+-                                        value + 1.0
+-                                    } else {
+-                                        value - 1.0
+-                                    })
+-                                })
++                                inc_dec_float_value(self.register_at(rp, src.into()), inc)
+                             };
+                             if let Some(value) = result {
+                                 self.set_register_at(rp, dst.into(), value);
+@@ -7711,16 +8087,14 @@ impl Context {
+                         Opcode::BitNot => {
+                             let (value, next_pc) =
+                                 <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+-                            let current = self.register_at(rp, value.into());
+-                            let bits = if let Some(integer) = current.as_integer32() {
+-                                Some(!integer)
+-                            } else {
+-                                current.as_number().map(|number| {
+-                                    !crate::builtins::number::f64_to_int32(number)
+-                                })
+-                            };
+-                            if let Some(integer) = bits {
+-                                self.set_register_at(rp, value.into(), JsValue::from(integer));
++                            if let Some(integer) =
++                                self.register_at(rp, value.into()).as_integer32()
++                            {
++                                self.set_register_at(rp, value.into(), JsValue::from(!integer));
++                                pc = next_pc;
++                                continue 'inner;
++                            }
++                            if bitnot_float_fast(self, rp, value) {
+                                 pc = next_pc;
+                                 continue 'inner;
+                             }
