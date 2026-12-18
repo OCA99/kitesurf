@@ -63,6 +63,9 @@ function loadBridgePreamble(options = {}) {
     "__ksBoaKeyIds",
     "__ksIdToStr",
     "__ksStrToId",
+    "__ksDecodeAscii",
+    "__ksMaybeAutoInternV8Str",
+    "__ksCallScalarVal",
     "__ksPackHostRet",
     "__ks_host_take_val",
     "__ks_host_clear_val",
@@ -471,6 +474,143 @@ test("direct string setters preserve UTF-16, failed writes and thrown setters", 
   assert.notEqual(state.memory, beforeFlush);
   assert.equal(state.memory[LEASE_FLAGS_IDX], 1);
   assert.equal(beforeFlush[LEASE_FLAGS_IDX], 0);
+});
+
+test("short ASCII decode uses direct fromCharCode and preserves bytes", () => {
+  const { env, state } = loadBridgePreamble({ ascii: true });
+  const mem = new Uint8Array(state.memory.buffer);
+  const samples = [
+    [0],
+    [65, 0],
+    [1, 2, 3],
+    [255, 127, 0, 65],
+    [10, 20, 30, 40, 50],
+    [97, 98, 99, 100, 101, 102],
+    [1, 2, 3, 4, 5, 6, 7],
+    [128, 129, 130, 131, 132, 133, 134, 135],
+  ];
+  for (let len = 1; len <= 8; len++) {
+    const offset = len * 16;
+    const bytes = samples[len - 1];
+    for (let i = 0; i < len; i++) mem[state.stringOffset + offset + i] = bytes[i];
+    assert.equal(env.__ksDecodeAscii(offset, len), String.fromCharCode(...bytes), `len ${len}`);
+  }
+  for (const len of [9, 12, 32]) {
+    const offset = 512 + len;
+    const bytes = Array.from({ length: len }, (_, i) => (i * 37 + len) & 0xff);
+    mem.set(bytes, state.stringOffset + offset);
+    assert.equal(env.__ksDecodeAscii(offset, len), String.fromCharCode(...bytes), `len ${len}`);
+  }
+  const longLen = 257;
+  const longOffset = 1024;
+  const longBytes = Array.from({ length: longLen }, (_, i) => (i * 37 + longLen) & 0x7f);
+  mem.set(longBytes, state.stringOffset + longOffset);
+  assert.equal(
+    env.__ksDecodeAscii(longOffset, longLen),
+    String.fromCharCode(...longBytes),
+  );
+  assert.equal(env.__ksDecodeAscii(0, 0), "");
+});
+
+test("V8 string interning filters one-shot strings and uses ids 513 to 1024", () => {
+  const { env } = loadBridgePreamble();
+  assert.equal(env.__ksMaybeAutoInternV8Str(""), 0);
+  assert.equal(env.__ksMaybeAutoInternV8Str("x".repeat(257)), 0);
+  assert.equal(env.__ksMaybeAutoInternV8Str("alpha"), 0);
+  assert.equal(env.__ksMaybeAutoInternV8Str("alpha"), 513);
+  assert.equal(env.__ksIdToStr[513], "alpha");
+  assert.equal(env.__ksStrToId.get("alpha"), 513);
+  assert.equal(env.__ksMaybeAutoInternV8Str("alpha"), 514);
+  assert.equal(env.__ksIdToStr[514], "alpha");
+  assert.equal(env.__ksIdToStr[512], undefined);
+
+  let expect = 515;
+  for (let n = 0; expect <= 1024; n++) {
+    const s = "cap-" + n;
+    assert.equal(env.__ksMaybeAutoInternV8Str(s), 0);
+    assert.equal(env.__ksMaybeAutoInternV8Str(s), expect);
+    expect += 1;
+  }
+  assert.equal(expect, 1025);
+  assert.equal(env.__ksIdToStr[1024], "cap-509");
+  assert.equal(env.__ksMaybeAutoInternV8Str("after-cap"), 0);
+  assert.equal(env.__ksMaybeAutoInternV8Str("after-cap"), 0);
+  assert.equal(env.__ksIdToStr[1025], undefined);
+});
+
+test("host string returns piggyback a V8 intern id on the second sight", () => {
+  const { env, state } = loadBridgePreamble({ ascii: true });
+  assert.ok(Number.isNaN(env.__ksPackHostRet("short")));
+  assert.deepEqual(readMeta(state, HOST_META_IDX), { tag: 5, gen: 0, handle: 5 });
+  assert.ok(Number.isNaN(env.__ksPackHostRet("short")));
+  assert.deepEqual(readMeta(state, HOST_META_IDX), {
+    tag: 5,
+    gen: 0,
+    handle: (513 << 16) | 5,
+  });
+  assert.equal(env.__ks_host_take_val(), undefined);
+  assert.equal(env.__ksIdToStr[513], "short");
+  assert.equal(env.__ksStrToId.get("short"), 513);
+
+  const wide = "é";
+  assert.ok(Number.isNaN(env.__ksPackHostRet(wide)));
+  assert.deepEqual(readMeta(state, HOST_META_IDX), { tag: 5, gen: 0, handle: 0x8001 });
+  assert.ok(Number.isNaN(env.__ksPackHostRet(wide)));
+  assert.deepEqual(readMeta(state, HOST_META_IDX), {
+    tag: 5,
+    gen: 0,
+    handle: (514 << 16) | 0x8001,
+  });
+  assert.equal(env.__ksIdToStr[514], "é");
+});
+
+test("direct string setter registers a piggybacked intern id even when the setter throws", () => {
+  const { env, state } = loadBridgePreamble({ ascii: true });
+  const object = {};
+  env.__ks_v8_mirror_set(1, object);
+  env.__ks_v8_key_set(1, "value");
+  const ptr = state.stringOffset + 2048;
+  new Uint8Array(state.memory.buffer, ptr, 5).set([104, 101, 108, 108, 111]);
+  assert.ok([0, 1].includes(env.__ks_v8_set_id_str_buf(1, 1, 5 | (7 << 17))));
+  assert.equal(object.value, "hello");
+  assert.equal(env.__ksIdToStr[7], "hello");
+  assert.equal(env.__ksStrToId.get("hello"), 7);
+
+  const units = new Uint16Array(state.memory.buffer, ptr, 2);
+  units.set([0xd83d, 0xde00]);
+  assert.ok([0, 1].includes(env.__ks_v8_set_id_str_buf(1, 1, 0x8002 | (9 << 17))));
+  assert.equal(object.value, "😀");
+  assert.equal(env.__ksIdToStr[9], "😀");
+
+  const error = new Error("setter");
+  Object.defineProperty(object, "value", {
+    set() {
+      throw error;
+    },
+    configurable: true,
+  });
+  new Uint16Array(state.memory.buffer, ptr, 1).set([0x41]);
+  assert.ok(Number.isNaN(env.__ks_v8_set_id_str_buf(1, 1, 0x8001 | (11 << 17))));
+  assert.equal(env.__ksIdToStr[11], "A");
+  assert.equal(env.__ksStrToId.get("A"), 11);
+  assert.equal(env.__ks_host_take_val(), error);
+});
+
+test("scalar string args register piggybacked intern ids and decode both widths", () => {
+  const { env, state } = loadBridgePreamble({ ascii: true });
+  const base = state.stringOffset;
+  new Uint8Array(state.memory.buffer, base, 5).set([104, 101, 108, 108, 111]);
+  const ascii = env.__ksCallScalarVal(10, 6 * U32 + 5);
+  assert.equal(ascii, "hello");
+  assert.equal(env.__ksIdToStr[6], "hello");
+  assert.equal(env.__ksStrToId.get("hello"), 6);
+
+  new Uint16Array(state.memory.buffer, base + 16, 3).set([0xd800, 0x41, 0x42]);
+  const wide = env.__ksCallScalarVal(11, 7 * U32 + (16 << 16) + 3);
+  assert.equal(wide, "\ud800AB");
+  assert.equal(env.__ksIdToStr[7], "\ud800AB");
+  assert.equal(env.__ksCallScalarVal(10, 5), "hello");
+  assert.equal(env.__ksIdToStr[8], undefined);
 });
 
 test("scalar method calls decode mixed scratch strings before re-entrant getters", () => {
@@ -1734,6 +1874,60 @@ test("page-script constructor wrapper uses scalar dispatch and falls back for lo
   const Long = ksInternals.wrapBoaFunction(longCall, ctor, 8);
   assert.deepEqual(Long(1, 2, 3, 4), [1, 2, 3, 4]);
   assert.deepEqual(Long(1, 2, 3, 4, 5), [1, 2, 3, 4, 5]);
+});
+
+test("bridge-cases constructor wrapper matches page-script dispatch and falls back", () => {
+  const cases = readFileSync(new URL("./hotpath/bridge-cases.mjs", import.meta.url), "utf8");
+  const source = cases.slice(
+    cases.indexOf("if (!rec.wrapBoaFunction)"),
+    cases.indexOf("if (!rec.wrapBoaMethod)"),
+  );
+  const rec = {};
+  new Function("rec", source)(rec);
+  const seen = [];
+  const ctor = Object.assign(
+    (handle, args) => ({ handle, args, fallback: true }),
+    ...Array.from({ length: 4 }, (_, n) => ({
+      [`c${n}`]: (handle, ...args) => {
+        seen.push([handle, ...args]);
+        return { handle, args };
+      },
+    })),
+  );
+  const call = Object.assign((handle, thisArg, args) => ({ handle, args, fallback: true }), {
+    c0: () => "c0",
+    c1: (_handle, _thisArg, a) => a,
+    c2: (_handle, _thisArg, a, b) => a + b,
+    c3: (_handle, _thisArg, a, b, c) => a + b + c,
+    c4: (_handle, _thisArg, ...args) => args,
+    c5: (_handle, _thisArg, ...args) => args,
+  });
+  const Wrapped = rec.wrapBoaFunction(call, ctor, 42);
+  assert.equal(Wrapped.length, 0);
+  assert.equal(Wrapped(), "c0");
+  assert.deepEqual(new Wrapped(), { handle: 42, args: [] });
+  assert.deepEqual(new Wrapped(1), { handle: 42, args: [1] });
+  assert.deepEqual(new Wrapped(1, 2), { handle: 42, args: [1, 2] });
+  assert.deepEqual(new Wrapped(1, 2, 3), { handle: 42, args: [1, 2, 3] });
+  assert.deepEqual(seen, [[42], [42, 1], [42, 1, 2], [42, 1, 2, 3]]);
+  assert.deepEqual(new Wrapped(1, 2, 3, 4), {
+    handle: 42,
+    args: [1, 2, 3, 4],
+    fallback: true,
+  });
+  assert.deepEqual(Wrapped(1, 2, 3, 4), [1, 2, 3, 4]);
+  assert.deepEqual(Wrapped(1, 2, 3, 4, 5), [1, 2, 3, 4, 5]);
+  const noScalarLong = Object.assign((handle, thisArg, args) => ({ handle, args }), {
+    c0: () => 0,
+    c1: () => 0,
+    c2: () => 0,
+    c3: () => 0,
+  });
+  const Short = rec.wrapBoaFunction(noScalarLong, (handle, args) => ({ handle, args }), 7);
+  assert.deepEqual(Short(9, 8, 7, 6), { handle: 7, args: [9, 8, 7, 6] });
+  const Legacy = rec.wrapBoaFunction(call, (handle, args) => ({ handle, args }), 7);
+  assert.equal(Legacy(), "c0");
+  assert.deepEqual(new Legacy(9), { handle: 7, args: [9] });
 });
 
 test("hot Boa-to-V8 imports avoid catch wrappers and use scalar call variants", () => {

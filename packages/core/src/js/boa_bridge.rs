@@ -32,9 +32,10 @@ use crate::js::boa_array_iter::{
     boa_array_iter_method, snapshot_boa_array_iter_methods, ARRAY_ITER_METHOD_NAMES,
 };
 use crate::js::lease_table::{
-    EnumLeaseTable, LeaseVal, PropLeaseTable, LV_BOA_STR, LV_FALSE, LV_NULL, LV_NUM, LV_OBJ,
-    LV_STR, LV_TRUE, LV_UNDEF, LV_V8_FN, PROP_FLAG_CONFIGURABLE, PROP_FLAG_ENUMERABLE,
-    PROP_FLAG_INHERITED, PROP_FLAG_VIRTUAL, PROP_FLAG_WRITABLE,
+    str_hash_bytes, str_hash_units, EnumLeaseTable, LeaseVal, PropLeaseTable, StrSeenHashes,
+    LV_BOA_STR, LV_FALSE, LV_NULL, LV_NUM, LV_OBJ, LV_STR, LV_TRUE, LV_UNDEF, LV_V8_FN,
+    PROP_FLAG_CONFIGURABLE, PROP_FLAG_ENUMERABLE, PROP_FLAG_INHERITED, PROP_FLAG_VIRTUAL,
+    PROP_FLAG_WRITABLE,
 };
 use crate::js::{dom_fastpath, internals};
 
@@ -1135,7 +1136,10 @@ fn lease_val_from_boa(v: &BoaValue, ctx: &mut Context) -> Option<LeaseVal> {
                     bits: u64::from(id),
                 });
             }
-            if s.len() <= STR_ID_MAX_LEN {
+            if str_intern_has_room()
+                && s.len() <= STR_INTERN_AUTO_MAX_LEN
+                && str_seen_twice_rust(&s)
+            {
                 let v8 = boa_str_to_v8(&s);
                 if let Some(id) = intern_boa_string(&s, v8.unchecked_ref::<js_sys::JsString>()) {
                     return Some(LeaseVal {
@@ -1224,9 +1228,13 @@ fn prop_lease_try_negative(
     }
     let r = with_v8_lease(ctx, || __ks_v8_get_id_direct(slot, key_id));
     let res = host_call_finish_get(r, Some(key_js), handle, target, ctx);
-    flush_dirty_boa_to_v8_if_any();
-    invalidate_value_leases();
-    invalidate_proto_cache();
+    if boa_state() & !(BOA_STATE_LIVE | BOA_STATE_NEG) != 0 {
+        flush_dirty_boa_to_v8_if_any();
+        invalidate_value_leases();
+        invalidate_proto_cache();
+    } else {
+        bump_for_in_epoch();
+    }
     res.map(Some)
 }
 
@@ -1310,9 +1318,13 @@ fn prop_lease_fill(
         let obj_ineligible = flags & BOA_LEASE_OBJ_INELIGIBLE != 0;
         prop_lease_record_negative(slot, key_id, obj_ineligible);
         let value = host_call_finish_get(r, key_js, handle, target, ctx);
-        flush_dirty_boa_to_v8_if_any();
-        invalidate_value_leases();
-        invalidate_proto_cache();
+        if boa_state() & !(BOA_STATE_LIVE | BOA_STATE_NEG) != 0 {
+            flush_dirty_boa_to_v8_if_any();
+            invalidate_value_leases();
+            invalidate_proto_cache();
+        } else {
+            bump_for_in_epoch();
+        }
         return value.map(Some);
     }
     if flags & BOA_LEASE_FALLBACK_RAN != 0 {
@@ -1724,13 +1736,21 @@ fn flush_dirty_boa_to_v8_before_invalidate() {
 }
 
 pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
-    flush_dirty_boa_to_v8_before_invalidate();
-    invalidate_value_leases();
-    invalidate_proto_cache();
+    if boa_state() & !(BOA_STATE_LIVE | BOA_STATE_NEG) != 0 {
+        flush_dirty_boa_to_v8_before_invalidate();
+        invalidate_value_leases();
+        invalidate_proto_cache();
+    } else {
+        bump_for_in_epoch();
+    }
     let r = with_v8_lease_core(ctx, f);
-    flush_dirty_boa_to_v8_before_invalidate();
-    invalidate_value_leases();
-    invalidate_proto_cache();
+    if boa_state() & !(BOA_STATE_LIVE | BOA_STATE_NEG) != 0 {
+        flush_dirty_boa_to_v8_before_invalidate();
+        invalidate_value_leases();
+        invalidate_proto_cache();
+    } else {
+        bump_for_in_epoch();
+    }
     r
 }
 
@@ -3829,15 +3849,18 @@ thread_local! {
         RefCell::new(std::array::from_fn(|_| None));
 }
 
-// Bounded string-id cache shared with the glue: values 1..=512 cross both ways by id.
+// Bounded string-id cache shared with the glue: 1..=512 Rust-owned, 513..=1024 V8-owned.
 const STR_ID_CAP: u32 = 512;
+const STR_ID_TOTAL_CAP: u32 = 1024;
 const STR_ID_MAX_LEN: usize = 256;
+const STR_INTERN_AUTO_MAX_LEN: usize = 256;
 
 thread_local! {
     static BOA_STR_TO_ID: RefCell<rustc_hash::FxHashMap<JsString, u32>> =
         const { RefCell::new(std::collections::HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
-    static STR_ID_TO_BOA: RefCell<Vec<JsString>> = const { RefCell::new(Vec::new()) };
+    static STR_ID_TO_BOA: RefCell<Vec<Option<JsString>>> = const { RefCell::new(Vec::new()) };
     static STR_ID_NEXT: Cell<u32> = const { Cell::new(1) };
+    static STR_SEEN_HASHES: RefCell<StrSeenHashes> = const { RefCell::new(StrSeenHashes::new()) };
 }
 
 fn boa_key_cache_index(key: &JsString) -> usize {
@@ -3946,6 +3969,67 @@ fn boa_string_intern_id(s: &JsString) -> Option<u32> {
     BOA_STR_TO_ID.with(|m| m.borrow().get(s).copied())
 }
 
+#[inline]
+fn str_intern_has_room() -> bool {
+    STR_ID_NEXT.with(Cell::get) <= STR_ID_CAP
+}
+
+fn str_seen_twice_rust(s: &JsString) -> bool {
+    let hash = match s.as_str().variant() {
+        JsStrVariant::Latin1(bytes) => str_hash_bytes(s.len(), bytes),
+        JsStrVariant::Utf16(units) => str_hash_units(s.len(), units),
+    };
+    STR_SEEN_HASHES.with(|table| table.borrow_mut().seen_twice(hash))
+}
+
+fn alloc_rust_str_id(s: &JsString) -> Option<u32> {
+    if s.is_empty() || s.len() > STR_INTERN_AUTO_MAX_LEN {
+        return None;
+    }
+    if boa_string_intern_id(s).is_some() {
+        return None;
+    }
+    let id = STR_ID_NEXT.with(|c| {
+        let next = c.get();
+        if next <= STR_ID_CAP {
+            c.set(next + 1);
+            next
+        } else {
+            0
+        }
+    });
+    if id == 0 {
+        return None;
+    }
+    BOA_STR_TO_ID.with(|m| m.borrow_mut().insert(s.clone(), id));
+    STR_ID_TO_BOA.with(|v| {
+        let mut v = v.borrow_mut();
+        let idx = id as usize;
+        if v.len() <= idx {
+            v.resize(idx + 1, None);
+        }
+        v[idx] = Some(s.clone());
+    });
+    Some(id)
+}
+
+fn register_v8_interned_string(id: u32, s: &JsString) {
+    if id <= STR_ID_CAP || id > STR_ID_TOTAL_CAP {
+        return;
+    }
+    STR_ID_TO_BOA.with(|v| {
+        let mut v = v.borrow_mut();
+        let idx = id as usize;
+        if v.len() <= idx {
+            v.resize(idx + 1, None);
+        }
+        v[idx] = Some(s.clone());
+    });
+    BOA_STR_TO_ID.with(|m| {
+        m.borrow_mut().entry(s.clone()).or_insert(id);
+    });
+}
+
 fn intern_boa_string(s: &JsString, v8: &js_sys::JsString) -> Option<u32> {
     if s.len() > STR_ID_MAX_LEN {
         return None;
@@ -3971,15 +4055,15 @@ fn intern_boa_string(s: &JsString, v8: &js_sys::JsString) -> Option<u32> {
         let mut v = v.borrow_mut();
         let idx = id as usize;
         if v.len() <= idx {
-            v.resize(idx + 1, JsString::default());
+            v.resize(idx + 1, None);
         }
-        v[idx] = s.clone();
+        v[idx] = Some(s.clone());
     });
     Some(id)
 }
 
 fn cached_boa_string(id: u32) -> Option<JsString> {
-    STR_ID_TO_BOA.with(|v| v.borrow().get(id as usize).cloned())
+    STR_ID_TO_BOA.with(|v| v.borrow().get(id as usize).and_then(Option::clone))
 }
 
 // Borrow a short ASCII JsString as `&str` without allocating on the heap.
@@ -4918,7 +5002,10 @@ pub(crate) fn v8_string_to_boa(s: &js_sys::JsString) -> JsString {
     }
     if len <= BRIDGE_ASCII_MAX as u32 && __ks_str_to_ascii_buf(s) == len {
         let out = ascii_buf_to_boa(len as usize, BRIDGE_ASCII_MAX / 4);
-        if len <= STR_ID_MAX_LEN as u32 {
+        if len <= STR_INTERN_AUTO_MAX_LEN as u32
+            && str_intern_has_room()
+            && str_seen_twice_rust(&out)
+        {
             let _ = intern_boa_string(&out, s);
         }
         return out;
@@ -4933,7 +5020,7 @@ pub(crate) fn v8_string_to_boa(s: &js_sys::JsString) -> JsString {
             js_sys::JsStringUnits::Utf16(units) => JsString::from(units.as_slice()),
         }
     };
-    if len <= STR_ID_MAX_LEN as u32 {
+    if len <= STR_INTERN_AUTO_MAX_LEN as u32 && str_intern_has_room() && str_seen_twice_rust(&out) {
         let _ = intern_boa_string(&out, s);
     }
     out
@@ -5586,27 +5673,28 @@ fn host_slot_miss() -> bool {
     tag == HOST_SLOT_MISS_TAG && handle == HOST_SLOT_MISS_MAGIC
 }
 
-fn host_intern_boa_string(s: JsString) -> JsString {
-    if s.len() <= STR_ID_MAX_LEN && boa_string_intern_id(&s).is_none() {
-        let v8 = boa_str_to_v8(&s);
-        let _ = intern_boa_string(&s, v8.unchecked_ref::<js_sys::JsString>());
-    }
-    s
-}
-
 #[inline(never)]
 fn host_take_string(handle: u64) -> BoaValue {
-    if handle == 0x4000 {
+    let new_id = (handle >> 16) as u32;
+    let len_flag = handle & 0xffff;
+    if len_flag == 0x4000 {
         return BoaValue::from(js_string!());
     }
-    if handle & 0x8000 != 0 {
-        let len = (handle & 0x7fff) as usize;
+    if len_flag & 0x8000 != 0 {
+        let len = (len_flag & 0x7fff) as usize;
         if len <= 1024 {
-            return BoaValue::from(host_intern_boa_string(utf16_buf_to_boa(len)));
+            let s = utf16_buf_to_boa(len);
+            if new_id > STR_ID_CAP && new_id <= STR_ID_TOTAL_CAP {
+                register_v8_interned_string(new_id, &s);
+            }
+            return BoaValue::from(s);
         }
-    }
-    if handle != 0 && handle <= BRIDGE_ASCII_MAX as u64 {
-        return BoaValue::from(host_intern_boa_string(ascii_buf_to_boa(handle as usize, 0)));
+    } else if len_flag != 0 && len_flag <= BRIDGE_ASCII_MAX as u64 {
+        let s = ascii_buf_to_boa(len_flag as usize, 0);
+        if new_id > STR_ID_CAP && new_id <= STR_ID_TOTAL_CAP {
+            register_v8_interned_string(new_id, &s);
+        }
+        return BoaValue::from(s);
     }
     let v = __ks_host_take_val();
     BoaValue::from(v8_string_to_boa(v.unchecked_ref::<js_sys::JsString>()))
@@ -5614,7 +5702,16 @@ fn host_take_string(handle: u64) -> BoaValue {
 
 #[inline(never)]
 fn host_take_cached_string(id: u32) -> BoaValue {
-    cached_boa_string(id).map_or_else(BoaValue::undefined, BoaValue::from)
+    if let Some(s) = cached_boa_string(id) {
+        return BoaValue::from(s);
+    }
+    let v = __ks_v8_str_get(id);
+    if v.is_string() {
+        let s = v8_string_to_boa(v.unchecked_ref::<js_sys::JsString>());
+        register_v8_interned_string(id, &s);
+        return BoaValue::from(s);
+    }
+    BoaValue::undefined()
 }
 
 #[inline(never)]
@@ -5794,7 +5891,7 @@ fn classify_boa_string(s: &JsString) -> (u32, f64, JsValue) {
         return (ARG_TAG_CACHED_STR, f64::from(id), JsValue::UNDEFINED);
     }
     let v8 = boa_str_to_v8(s);
-    if s.len() <= STR_ID_MAX_LEN {
+    if str_intern_has_room() && s.len() <= STR_INTERN_AUTO_MAX_LEN && str_seen_twice_rust(s) {
         if let Some(id) = intern_boa_string(s, v8.unchecked_ref::<js_sys::JsString>()) {
             return (ARG_TAG_CACHED_STR, f64::from(id), JsValue::UNDEFINED);
         }
@@ -5853,9 +5950,14 @@ fn encode_prehydrate_value(v: &BoaValue, flag: u32) -> Option<(u32, u32, u32)> {
         JsVariant::String(s) => {
             let id = if let Some(id) = boa_string_intern_id(&s) {
                 id
-            } else {
+            } else if str_intern_has_room()
+                && s.len() <= STR_INTERN_AUTO_MAX_LEN
+                && str_seen_twice_rust(&s)
+            {
                 let v8 = boa_str_to_v8(&s);
                 intern_boa_string(&s, v8.unchecked_ref::<js_sys::JsString>())?
+            } else {
+                return None;
             };
             Some((5 | flag, id, 0))
         }
@@ -6046,7 +6148,7 @@ fn scratch_call_args(args: &[BoaValue]) -> Option<([u32; 3], [f64; 3])> {
     has_scratch.then_some((tags, nums))
 }
 
-fn write_scratch_call_args(args: &[BoaValue], tags: &[u32; 3], nums: &[f64; 3]) {
+fn write_scratch_call_args(args: &[BoaValue], tags: &[u32; 3], nums: &mut [f64; 3]) {
     for (i, arg) in args.iter().enumerate() {
         if tags[i] == ARG_SCRATCH_UTF16_VALID
             || tags[i] == ARG_SCRATCH_ASCII
@@ -6056,6 +6158,15 @@ fn write_scratch_call_args(args: &[BoaValue], tags: &[u32; 3], nums: &[f64; 3]) 
                 let (tag, len) = write_boa_string_buf(&s, (nums[i] as u32 >> 16) as usize);
                 debug_assert_eq!(tag, tags[i]);
                 debug_assert_eq!(len, nums[i] as u32 & 0xffff);
+                if s.len() <= STR_INTERN_AUTO_MAX_LEN
+                    && str_intern_has_room()
+                    && boa_string_intern_id(&s).is_none()
+                    && str_seen_twice_rust(&s)
+                {
+                    if let Some(new_id) = alloc_rust_str_id(&s) {
+                        nums[i] = f64::from(new_id) * 4294967296.0 + nums[i];
+                    }
+                }
             }
         }
     }
@@ -6928,12 +7039,11 @@ fn host_trap_call_method_id(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
-    flush_dirty_boa_to_v8_before_invalidate();
     if !args.is_empty() && args.len() <= 3 && args.iter().any(BoaValue::is_string) {
-        if let Some((tags, nums)) = scratch_call_args(args) {
+        if let Some((tags, mut nums)) = scratch_call_args(args) {
             let r = with_v8(ctx, || {
                 // with_v8 may flush leases into this buffer before it invokes the closure.
-                write_scratch_call_args(args, &tags, &nums);
+                write_scratch_call_args(args, &tags, &mut nums);
                 match args.len() {
                     1 => __ks_v8_call_method_s1(slot, key_id, tags[0], nums[0]),
                     2 => __ks_v8_call_method_s2(
@@ -6961,6 +7071,7 @@ fn host_trap_call_method_id(
             return finish_host_call_method(r, ctx);
         }
     }
+    flush_dirty_boa_to_v8_before_invalidate();
     let r = match args {
         [] => with_v8(ctx, || __ks_v8_call_method0(slot, key_id)),
         [a0] => {
@@ -7510,11 +7621,7 @@ fn host_trap_set_string(
     value: &JsString,
     ctx: &mut Context,
 ) -> Option<JsResult<bool>> {
-    let mut id = boa_string_intern_id(value);
-    if id.is_none() && !value.is_empty() && value.len() <= STR_ID_MAX_LEN {
-        let v8 = boa_str_to_v8(value);
-        id = intern_boa_string(value, v8.unchecked_ref::<js_sys::JsString>());
-    }
+    let id = boa_string_intern_id(value);
     let repr = value.as_str();
     let flag = match repr.variant() {
         JsStrVariant::Latin1(bytes)
@@ -7558,7 +7665,15 @@ fn host_trap_set_string(
                 }
             }
         }
-        __ks_v8_set_id_str_buf(slot, key_id, flag)
+        let mut send_flag = flag;
+        if value.len() <= STR_INTERN_AUTO_MAX_LEN
+            && str_intern_has_room()
+            && str_seen_twice_rust(value)
+        {
+            let new_id = alloc_rust_str_id(value).unwrap_or(0);
+            send_flag |= new_id << 17;
+        }
+        __ks_v8_set_id_str_buf(slot, key_id, send_flag)
     });
     let status = if res.is_nan() {
         2
@@ -9085,26 +9200,21 @@ fn finish_string_ret(s: &JsString) -> f64 {
     if s.is_empty() {
         return store_v8_ret_meta(V8_RET_SCRATCH_STR, 0);
     }
-    if s.len() <= STR_ID_MAX_LEN {
-        if boa_str_to_v8_uses_buf(s) {
-            flush_dirty_boa_to_v8_if_any();
-        }
-        let js = boa_str_to_v8(s);
-        if let Some(id) = intern_boa_string(s, js.unchecked_ref::<js_sys::JsString>()) {
-            return store_v8_ret_meta(V8_RET_CACHED_STR, u64::from(id));
-        }
-        if s.len() <= V8_LEASE_STRING_MAX {
-            flush_dirty_boa_to_v8_if_any();
-            let (tag, len) = write_boa_string_buf(s, 0);
-            return store_v8_ret_meta(V8_RET_SCRATCH_STR, u64::from((tag << 16) | len));
-        }
-        store_bridge_ret_val(js);
-        return store_v8_ret_meta(V8_RET_COMPLEX, 0);
-    }
     if s.len() <= V8_LEASE_STRING_MAX {
         flush_dirty_boa_to_v8_if_any();
         let (tag, len) = write_boa_string_buf(s, 0);
-        return store_v8_ret_meta(V8_RET_SCRATCH_STR, u64::from((tag << 16) | len));
+        let new_id = if s.len() <= STR_INTERN_AUTO_MAX_LEN
+            && str_intern_has_room()
+            && str_seen_twice_rust(s)
+        {
+            alloc_rust_str_id(s).unwrap_or(0)
+        } else {
+            0
+        };
+        return store_v8_ret_meta(
+            V8_RET_SCRATCH_STR,
+            u64::from((new_id << 20) | (tag << 16) | len),
+        );
     }
     if boa_str_to_v8_uses_buf(s) {
         flush_dirty_boa_to_v8_if_any();
@@ -9968,6 +10078,7 @@ extern "C" {
     fn __ks_v8_mirror_del(slot: u32);
     fn __ks_v8_key_set(id: u32, key: &JsValue);
     fn __ks_v8_str_set(id: u32, s: &js_sys::JsString);
+    fn __ks_v8_str_get(id: u32) -> JsValue;
     fn __ks_str_from_ascii_buf(len: u32) -> JsValue;
     fn __ks_str_to_ascii_buf(s: &js_sys::JsString) -> u32;
     fn __ks_v8_boa_slot_set(slot: f64, v: &JsValue);

@@ -616,6 +616,11 @@ const __ksMapSizeFn = __ksBridgeApply(
   [__ksReflectGopd(Map.prototype, "size").get],
 );
 const __ksSetCtor = Set;
+const __ksSetHasFn = __ksBridgeApply(
+  __ksFnBind,
+  __ksFnCall,
+  [Set.prototype.has],
+);
 const __ksSetAddFn = __ksBridgeApply(
   __ksFnBind,
   __ksFnCall,
@@ -775,12 +780,34 @@ function __ks_v8_key_set(id, key) {
 const __ksIdToStr = [undefined];
 const __ksStrToId = new Map();
 const __ksStrMax = 1024;
+let __ksV8StrNext = 513;
+const __ksStrSeen = new __ksSetCtor();
+let __ksStrSeenCount = 0;
 const __ksStrDesc = { value: undefined, writable: true, enumerable: true, configurable: true };
 function __ks_v8_str_set(id, str) {
   if (id < 1 || id > __ksStrMax) return;
   __ksStrDesc.value = str;
   __ksReflectDefine(__ksIdToStr, id, __ksStrDesc);
   __ksMapSetFn(__ksStrToId, str, id);
+}
+function __ks_v8_str_get(id) {
+  if (id < 1 || id > __ksStrMax) return undefined;
+  return __ksIdToStr[id];
+}
+function __ksMaybeAutoInternV8Str(v) {
+  if (v.length === 0 || v.length > 256 || __ksV8StrNext > __ksStrMax) return 0;
+  if (__ksSetHasFn(__ksStrSeen, v)) {
+    const id = __ksV8StrNext++;
+    __ks_v8_str_set(id, v);
+    return id;
+  }
+  if (__ksStrSeenCount >= 1024) {
+    __ksSetClearFn(__ksStrSeen);
+    __ksStrSeenCount = 0;
+  }
+  __ksSetAddFn(__ksStrSeen, v);
+  __ksStrSeenCount += 1;
+  return 0;
 }
 let __ksRetMetaIdx = -1;
 function __ksMetaIdx() {
@@ -851,6 +878,54 @@ function __ksDecodeAscii(offset, len) {
   if (len === 0) return "";
   if (!__ksRefreshStrBuf()) return "";
   const u8 = __ksStrBufU8;
+  switch (len) {
+    case 1:
+      return __ksFromCharCode(u8[offset]);
+    case 2:
+      return __ksFromCharCode(u8[offset], u8[offset + 1]);
+    case 3:
+      return __ksFromCharCode(u8[offset], u8[offset + 1], u8[offset + 2]);
+    case 4:
+      return __ksFromCharCode(u8[offset], u8[offset + 1], u8[offset + 2], u8[offset + 3]);
+    case 5:
+      return __ksFromCharCode(
+        u8[offset],
+        u8[offset + 1],
+        u8[offset + 2],
+        u8[offset + 3],
+        u8[offset + 4],
+      );
+    case 6:
+      return __ksFromCharCode(
+        u8[offset],
+        u8[offset + 1],
+        u8[offset + 2],
+        u8[offset + 3],
+        u8[offset + 4],
+        u8[offset + 5],
+      );
+    case 7:
+      return __ksFromCharCode(
+        u8[offset],
+        u8[offset + 1],
+        u8[offset + 2],
+        u8[offset + 3],
+        u8[offset + 4],
+        u8[offset + 5],
+        u8[offset + 6],
+      );
+    case 8:
+      return __ksFromCharCode(
+        u8[offset],
+        u8[offset + 1],
+        u8[offset + 2],
+        u8[offset + 3],
+        u8[offset + 4],
+        u8[offset + 5],
+        u8[offset + 6],
+        u8[offset + 7],
+      );
+  }
   if (len <= 256) {
     const codes = __ksStrCodes;
     for (let i = 0; i < len; i++) codes[i] = u8[offset + i];
@@ -1656,7 +1731,12 @@ function __ksV8Ret(r) {
     case 13: {
       const payload = mem[idx + 1];
       const len = payload & 0xffff;
-      return len === 0 ? "" : __ksCallScalarVal(payload >>> 16, len);
+      if (len === 0) return "";
+      const tag = (payload >>> 16) & 0xf;
+      const internId = payload >>> 20;
+      const s = __ksCallScalarVal(tag, len);
+      if (internId !== 0) __ks_v8_str_set(internId, s);
+      return s;
     }
     default:
       return ks_bridge_take_ret();
@@ -1778,8 +1858,12 @@ function __ksPackHostRet(v) {
     }
     const asciiLen = __ksEncodeAscii(v, 0);
     if (asciiLen !== 0) {
+      const newId = __ksMaybeAutoInternV8Str(v);
       __ksHostVal = undefined;
-      __ksWriteHostMeta(5, asciiLen);
+      __ksWriteHostMeta(
+        5,
+        newId !== 0 ? ((newId << 16) | asciiLen) >>> 0 : asciiLen,
+      );
       return __ksNaN;
     }
     if (v.length > 0 && v.length <= 1024 && __ksRefreshStrBuf() && __ksStrBufU16 !== null) {
@@ -1787,7 +1871,12 @@ function __ksPackHostRet(v) {
       for (let i = 0; i < v.length; i++) {
         units[i] = __ksDirectCall(__ksCharCodeAt, v, i);
       }
-      __ksWriteHostMeta(5, 0x8000 | v.length);
+      const newId = __ksMaybeAutoInternV8Str(v);
+      const lenFlag = 0x8000 | v.length;
+      __ksWriteHostMeta(
+        5,
+        newId !== 0 ? ((newId << 16) | lenFlag) >>> 0 : lenFlag,
+      );
       return __ksNaN;
     }
     __ksHostVal = v;
@@ -2055,6 +2144,7 @@ function __ks_v8_set_id_str_buf(slot, keyId, lenFlag) {
   if (!__ksRefreshStrBuf()) {
     return __ksThrowRet(new TypeError("missing bridge string buffer"));
   }
+  const internId = lenFlag >>> 17;
   const len = lenFlag & 0x7fff;
   const utf16Valid = (lenFlag & 0x10000) !== 0;
   const utf16Raw = (lenFlag & 0x8000) !== 0;
@@ -2064,6 +2154,7 @@ function __ks_v8_set_id_str_buf(slot, keyId, lenFlag) {
   } else {
     value = __ksDecodeAscii(2048, len);
   }
+  if (internId !== 0) __ks_v8_str_set(internId, value);
   return __ksSetString(slot, keyId, value);
 }
 function __ks_v8_set_idx_val(slot, idx, val) {
@@ -2121,10 +2212,12 @@ function __ksCallScalarVal(tag, num) {
     case 11: {
       if (!__ksRefreshStrBuf()) throw new TypeError("missing bridge string buffer");
       const packed = num >>> 0;
+      const internId = num >= 4294967296 ? ((num - packed) / 4294967296) | 0 : 0;
       const offset = packed >>> 16;
       const len = packed & 0xffff;
-      if (tag === 10) return __ksDecodeAscii(offset, len);
-      return __ksDecodeUtf16(offset, len, tag === 9);
+      const s = tag === 10 ? __ksDecodeAscii(offset, len) : __ksDecodeUtf16(offset, len, tag === 9);
+      if (internId !== 0) __ks_v8_str_set(internId, s);
+      return s;
     }
     case 12:
       return __ksLeaseProxy(num);

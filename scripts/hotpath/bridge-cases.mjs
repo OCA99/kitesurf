@@ -20,8 +20,23 @@ function ensureBridgeInternals() {
         const c1 = call.c1;
         const c2 = call.c2;
         const c3 = call.c3;
+        const c4 = call.c4;
+        const c5 = call.c5;
+        const construct = ctor;
         return function () {
           if (new.target !== undefined) {
+            if (construct.c0 && construct.c1 && construct.c2 && construct.c3) {
+              switch (arguments.length) {
+                case 0:
+                  return construct.c0(handle);
+                case 1:
+                  return construct.c1(handle, arguments[0]);
+                case 2:
+                  return construct.c2(handle, arguments[0], arguments[1]);
+                case 3:
+                  return construct.c3(handle, arguments[0], arguments[1], arguments[2]);
+              }
+            }
             return ctor(handle, Array.prototype.slice.call(arguments));
           }
           switch (arguments.length) {
@@ -33,9 +48,28 @@ function ensureBridgeInternals() {
               return c2(handle, this, arguments[0], arguments[1]);
             case 3:
               return c3(handle, this, arguments[0], arguments[1], arguments[2]);
+            case 4:
+              if (c4) {
+                return c4(handle, this, arguments[0], arguments[1], arguments[2], arguments[3]);
+              }
+              break;
+            case 5:
+              if (c5) {
+                return c5(
+                  handle,
+                  this,
+                  arguments[0],
+                  arguments[1],
+                  arguments[2],
+                  arguments[3],
+                  arguments[4],
+                );
+              }
+              break;
             default:
-              return call(handle, this, Array.prototype.slice.call(arguments));
+              break;
           }
+          return call(handle, this, Array.prototype.slice.call(arguments));
         };
       }
       return function () {

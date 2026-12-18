@@ -549,6 +549,61 @@ impl PropLeaseTable {
     }
 }
 
+const STR_HASH_SEED: u64 = 0x2545_f491_4f6c_dd1d;
+const STR_HASH_PRIME: u64 = 0x100_0000_01b3;
+const STR_SEEN_SLOTS: usize = 512;
+
+fn str_hash_finish(len: usize, mut hash: u64) -> u64 {
+    hash ^= (len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+pub(crate) fn str_hash_bytes(len: usize, bytes: &[u8]) -> u64 {
+    let mut hash = STR_HASH_SEED;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(STR_HASH_PRIME);
+    }
+    str_hash_finish(len, hash)
+}
+
+pub(crate) fn str_hash_units(len: usize, units: &[u16]) -> u64 {
+    let mut hash = STR_HASH_SEED ^ 1;
+    for &u in units {
+        hash ^= u64::from(u);
+        hash = hash.wrapping_mul(STR_HASH_PRIME);
+    }
+    str_hash_finish(len, hash)
+}
+
+// Direct-mapped two-hit filter: a short string interns only on its second sighting.
+pub(crate) struct StrSeenHashes {
+    slots: [u64; STR_SEEN_SLOTS],
+}
+
+impl StrSeenHashes {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [0; STR_SEEN_SLOTS],
+        }
+    }
+
+    pub(crate) fn seen_twice(&mut self, hash: u64) -> bool {
+        debug_assert_ne!(hash, 0);
+        let slot = (hash as usize) & (STR_SEEN_SLOTS - 1);
+        if self.slots[slot] == hash {
+            true
+        } else {
+            self.slots[slot] = hash;
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,5 +789,43 @@ mod tests {
         record_plain(&mut table, 3, colliding_key, 4, 1);
         let dirty = table.take_dirty();
         assert_eq!(dirty, vec![(3, k0, num(3))]);
+    }
+
+    #[test]
+    fn string_hash_is_nonzero_and_tracks_length_and_content() {
+        assert_ne!(str_hash_bytes(0, &[]), 0);
+        assert_ne!(str_hash_units(0, &[]), 0);
+        let a = str_hash_bytes(1, b"a");
+        assert_ne!(a, 0);
+        assert_ne!(a, str_hash_bytes(1, b"b"));
+        assert_ne!(a, str_hash_bytes(2, b"aa"));
+        assert_ne!(str_hash_units(1, &[0x61]), 0);
+        assert_ne!(str_hash_units(1, &[0x61]), str_hash_units(1, &[0x62]));
+        // Identical bytes hash identically.
+        assert_eq!(str_hash_bytes(3, b"abc"), str_hash_bytes(3, b"abc"));
+        assert_eq!(
+            str_hash_units(2, &[0x61, 0x62]),
+            str_hash_units(2, &[0x61, 0x62])
+        );
+    }
+
+    #[test]
+    fn string_seen_filter_requires_two_hits_and_evicts_collisions() {
+        let mut filter = StrSeenHashes::new();
+        let hash = str_hash_bytes(5, b"hello");
+        assert!(!filter.seen_twice(hash));
+        assert!(filter.seen_twice(hash));
+        assert!(filter.seen_twice(hash));
+        let other = str_hash_bytes(5, b"world");
+        assert!(!filter.seen_twice(other));
+        assert!(filter.seen_twice(other));
+
+        // Two hashes sharing a slot evict each other as the table is direct-mapped.
+        let mut collision = StrSeenHashes::new();
+        assert!(!collision.seen_twice(1));
+        assert!(collision.seen_twice(1));
+        assert!(!collision.seen_twice(1 + STR_SEEN_SLOTS as u64));
+        assert!(!collision.seen_twice(1));
+        assert!(collision.seen_twice(1));
     }
 }
