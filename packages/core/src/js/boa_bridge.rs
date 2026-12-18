@@ -96,25 +96,63 @@ pub(crate) fn bridge_shim_idx_buf_ptr() -> usize {
 }
 
 fn has_lone_surrogate(units: &[u16]) -> bool {
-    let mut i = 0;
-    while i < units.len() {
-        let u = units[i];
+    let mut iter = units.iter().copied();
+    while let Some(u) = iter.next() {
         if (0xd800..=0xdbff).contains(&u) {
-            if !units
-                .get(i + 1)
-                .is_some_and(|&n| (0xdc00..=0xdfff).contains(&n))
-            {
+            if !iter.next().is_some_and(|n| (0xdc00..=0xdfff).contains(&n)) {
                 return true;
             }
-            i += 2;
-            continue;
-        }
-        if (0xdc00..=0xdfff).contains(&u) {
+        } else if (0xdc00..=0xdfff).contains(&u) {
             return true;
         }
-        i += 1;
     }
     false
+}
+
+fn write_buf_ascii(bytes: &[u8], base: usize) {
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    let words = chunks.len() + if rem.is_empty() { 0 } else { 1 };
+    let slots = &BRIDGE_STR_BUF[base..base + words];
+    for (slot, chunk) in slots.iter().zip(chunks) {
+        slot.store(u32::from_le_bytes(*chunk), Ordering::Relaxed);
+    }
+    if !rem.is_empty() {
+        if let Some(slot) = slots.get(chunks.len()) {
+            let mut word = [0u8; 4];
+            word[..rem.len()].copy_from_slice(rem);
+            slot.store(u32::from_le_bytes(word), Ordering::Relaxed);
+        }
+    }
+}
+
+fn write_buf_latin1(bytes: &[u8], base: usize) {
+    let (chunks, rem) = bytes.as_chunks::<2>();
+    let words = chunks.len() + if rem.is_empty() { 0 } else { 1 };
+    let slots = &BRIDGE_STR_BUF[base..base + words];
+    for (slot, chunk) in slots.iter().zip(chunks) {
+        let word = u32::from(chunk[0]) | (u32::from(chunk[1]) << 16);
+        slot.store(word, Ordering::Relaxed);
+    }
+    if let Some(&b) = rem.first() {
+        if let Some(slot) = slots.get(chunks.len()) {
+            slot.store(u32::from(b), Ordering::Relaxed);
+        }
+    }
+}
+
+fn write_buf_units(units: &[u16], base: usize) {
+    let (chunks, rem) = units.as_chunks::<2>();
+    let words = chunks.len() + if rem.is_empty() { 0 } else { 1 };
+    let slots = &BRIDGE_STR_BUF[base..base + words];
+    for (slot, chunk) in slots.iter().zip(chunks) {
+        let word = u32::from(chunk[0]) | (u32::from(chunk[1]) << 16);
+        slot.store(word, Ordering::Relaxed);
+    }
+    if let Some(&u) = rem.first() {
+        if let Some(slot) = slots.get(chunks.len()) {
+            slot.store(u32::from(u), Ordering::Relaxed);
+        }
+    }
 }
 
 fn write_boa_string_buf(s: &JsString, byte_offset: usize) -> (u32, u32) {
@@ -122,25 +160,15 @@ fn write_boa_string_buf(s: &JsString, byte_offset: usize) -> (u32, u32) {
     let base = byte_offset / 4;
     match repr.variant() {
         JsStrVariant::Latin1(bytes) if bytes.is_ascii() => {
-            for (i, chunk) in bytes.chunks(4).enumerate() {
-                let mut word = [0u8; 4];
-                word[..chunk.len()].copy_from_slice(chunk);
-                BRIDGE_STR_BUF[base + i].store(u32::from_le_bytes(word), Ordering::Relaxed);
-            }
+            write_buf_ascii(bytes, base);
             (ARG_SCRATCH_ASCII, bytes.len() as u32)
         }
         JsStrVariant::Latin1(bytes) => {
-            for (i, chunk) in bytes.chunks(2).enumerate() {
-                let word = u32::from(chunk[0]) | (chunk.get(1).copied().map_or(0, u32::from) << 16);
-                BRIDGE_STR_BUF[base + i].store(word, Ordering::Relaxed);
-            }
+            write_buf_latin1(bytes, base);
             (ARG_SCRATCH_UTF16_VALID, bytes.len() as u32)
         }
         JsStrVariant::Utf16(units) => {
-            for (i, chunk) in units.chunks(2).enumerate() {
-                let word = u32::from(chunk[0]) | (chunk.get(1).copied().map_or(0, u32::from) << 16);
-                BRIDGE_STR_BUF[base + i].store(word, Ordering::Relaxed);
-            }
+            write_buf_units(units, base);
             let tag = if has_lone_surrogate(units) {
                 ARG_SCRATCH_UTF16
             } else {
@@ -152,21 +180,70 @@ fn write_boa_string_buf(s: &JsString, byte_offset: usize) -> (u32, u32) {
 }
 
 fn read_buf_bytes(dst: &mut [u8], word_offset: usize) {
-    for (i, chunk) in dst.chunks_mut(4).enumerate() {
-        let word = BRIDGE_STR_BUF[word_offset + i]
-            .load(Ordering::Relaxed)
-            .to_le_bytes();
-        chunk.copy_from_slice(&word[..chunk.len()]);
+    let len = dst.len();
+    let (chunks, rem) = dst.as_chunks_mut::<4>();
+    let words = chunks.len() + if rem.is_empty() { 0 } else { 1 };
+    let src = &BRIDGE_STR_BUF[word_offset..word_offset + words];
+    for (chunk, slot) in chunks.iter_mut().zip(src.iter()) {
+        *chunk = slot.load(Ordering::Relaxed).to_le_bytes();
+    }
+    if !rem.is_empty() {
+        if let Some(slot) = src.get(len / 4) {
+            let word = slot.load(Ordering::Relaxed).to_le_bytes();
+            rem.copy_from_slice(&word[..rem.len()]);
+        }
     }
 }
 
 fn read_buf_units(dst: &mut [u16], word_offset: usize) {
-    for (i, chunk) in dst.chunks_mut(2).enumerate() {
-        let word = BRIDGE_STR_BUF[word_offset + i].load(Ordering::Relaxed);
+    let len = dst.len();
+    let (chunks, rem) = dst.as_chunks_mut::<2>();
+    let words = chunks.len() + if rem.is_empty() { 0 } else { 1 };
+    let src = &BRIDGE_STR_BUF[word_offset..word_offset + words];
+    for (chunk, slot) in chunks.iter_mut().zip(src.iter()) {
+        let word = slot.load(Ordering::Relaxed);
         chunk[0] = word as u16;
-        if chunk.len() == 2 {
-            chunk[1] = (word >> 16) as u16;
+        chunk[1] = (word >> 16) as u16;
+    }
+    if let Some(rest) = rem.first_mut() {
+        if let Some(slot) = src.get(len / 2) {
+            *rest = slot.load(Ordering::Relaxed) as u16;
         }
+    }
+}
+
+// Direct-mapped caches for short V8->Boa strings: bounded slots keep repeated renders
+// allocation-free while one-shot values replace a slot instead of clearing the table.
+const BOA_ASCII_CACHE_LEN: usize = 128;
+const BOA_ASCII_CACHE_SLOTS: usize = 256;
+
+thread_local! {
+    static BOA_ASCII_STRS: RefCell<[Option<JsString>; BOA_ASCII_CACHE_SLOTS]> =
+        const { RefCell::new([const { None }; BOA_ASCII_CACHE_SLOTS]) };
+}
+
+fn ascii_cache_slot(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    let mut hash = len.wrapping_mul(31);
+    if let Some(&b) = bytes.first() {
+        hash = hash.wrapping_add(usize::from(b));
+    }
+    if let Some(&b) = bytes.get(len >> 1) {
+        hash ^= usize::from(b) << 8;
+    }
+    if let Some(&b) = bytes.last() {
+        hash ^= usize::from(b) << 16;
+    }
+    hash & (BOA_ASCII_CACHE_SLOTS - 1)
+}
+
+fn js_str_eq_ascii(s: &JsString, bytes: &[u8]) -> bool {
+    if s.len() != bytes.len() {
+        return false;
+    }
+    match s.as_str().variant() {
+        JsStrVariant::Latin1(b) => b == bytes,
+        JsStrVariant::Utf16(u) => u.iter().zip(bytes).all(|(&u, &b)| u == u16::from(b)),
     }
 }
 
@@ -176,17 +253,18 @@ fn ascii_buf_to_boa(len: usize, word_offset: usize) -> JsString {
         let mut bytes = [0u8; BOA_ASCII_CACHE_LEN];
         read_buf_bytes(&mut bytes[..len], word_offset);
         let key = &bytes[..len];
-        if let Some(s) = BOA_ASCII_STRS.with(|m| m.borrow().get(key).cloned()) {
+        let slot = ascii_cache_slot(key);
+        if let Some(s) = BOA_ASCII_STRS.with(|cache| {
+            let cache = cache.borrow();
+            match &cache[slot] {
+                Some(cached) if js_str_eq_ascii(cached, key) => Some(cached.clone()),
+                _ => None,
+            }
+        }) {
             return s;
         }
         let s = JsString::from(JsStr::latin1(key));
-        BOA_ASCII_STRS.with(|m| {
-            let mut m = m.borrow_mut();
-            if m.len() >= BOA_ASCII_STRS_CAP {
-                m.clear();
-            }
-            m.insert(key.to_vec(), s.clone());
-        });
+        BOA_ASCII_STRS.with(|cache| cache.borrow_mut()[slot] = Some(s.clone()));
         return s;
     }
     let mut builder = Latin1JsStringBuilder::with_capacity(len);
@@ -202,11 +280,36 @@ fn ascii_buf_to_boa(len: usize, word_offset: usize) -> JsString {
 }
 
 const BOA_UTF16_CACHE_LEN: usize = 64;
-const BOA_UTF16_STRS_CAP: usize = 256;
-type BoaUtf16Cache = RefCell<std::collections::HashMap<Vec<u16>, JsString, SeededFxBuildHasher>>;
+const BOA_UTF16_CACHE_SLOTS: usize = 256;
 
 thread_local! {
-    static BOA_UTF16_STRS: BoaUtf16Cache = RefCell::new(page_hash_map());
+    static BOA_UTF16_STRS: RefCell<[Option<JsString>; BOA_UTF16_CACHE_SLOTS]> =
+        const { RefCell::new([const { None }; BOA_UTF16_CACHE_SLOTS]) };
+}
+
+fn utf16_cache_slot(units: &[u16]) -> usize {
+    let len = units.len();
+    let mut hash = len.wrapping_mul(31);
+    if let Some(&u) = units.first() {
+        hash = hash.wrapping_add(usize::from(u));
+    }
+    if let Some(&u) = units.get(len >> 1) {
+        hash ^= usize::from(u) << 8;
+    }
+    if let Some(&u) = units.last() {
+        hash ^= usize::from(u) << 16;
+    }
+    hash & (BOA_UTF16_CACHE_SLOTS - 1)
+}
+
+fn js_str_eq_units(s: &JsString, units: &[u16]) -> bool {
+    if s.len() != units.len() {
+        return false;
+    }
+    match s.as_str().variant() {
+        JsStrVariant::Utf16(u) => u == units,
+        JsStrVariant::Latin1(bytes) => bytes.iter().zip(units).all(|(&b, &u)| u16::from(b) == u),
+    }
 }
 
 #[inline(never)]
@@ -220,17 +323,18 @@ fn utf16_buf_at_to_boa(len: usize, word_offset: usize) -> JsString {
         let mut units = [0u16; BOA_UTF16_CACHE_LEN];
         read_buf_units(&mut units[..len], word_offset);
         let key = &units[..len];
-        if let Some(s) = BOA_UTF16_STRS.with(|m| m.borrow().get(key).cloned()) {
+        let slot = utf16_cache_slot(key);
+        if let Some(s) = BOA_UTF16_STRS.with(|cache| {
+            let cache = cache.borrow();
+            match &cache[slot] {
+                Some(cached) if js_str_eq_units(cached, key) => Some(cached.clone()),
+                _ => None,
+            }
+        }) {
             return s;
         }
         let s = JsString::from(key);
-        BOA_UTF16_STRS.with(|m| {
-            let mut m = m.borrow_mut();
-            if m.len() >= BOA_UTF16_STRS_CAP {
-                m.clear();
-            }
-            m.insert(key.to_vec(), s.clone());
-        });
+        BOA_UTF16_STRS.with(|cache| cache.borrow_mut()[slot] = Some(s.clone()));
         return s;
     }
     let mut builder = Utf16JsStringBuilder::with_capacity(len);
@@ -246,11 +350,7 @@ fn utf16_buf_at_to_boa(len: usize, word_offset: usize) -> JsString {
 }
 
 fn ascii_bytes_to_v8(bytes: &[u8]) -> JsValue {
-    for (i, chunk) in bytes.chunks(4).enumerate() {
-        let mut word = [0u8; 4];
-        word[..chunk.len()].copy_from_slice(chunk);
-        BRIDGE_STR_BUF[BRIDGE_ASCII_MAX / 4 + i].store(u32::from_le_bytes(word), Ordering::Relaxed);
-    }
+    write_buf_ascii(bytes, BRIDGE_ASCII_MAX / 4);
     __ks_str_from_ascii_buf(bytes.len() as u32)
 }
 
@@ -3827,16 +3927,6 @@ thread_local! {
     static V8_STRS: V8StringCache<JsString> = RefCell::new(page_hash_map());
 }
 
-// Short V8->Boa ASCII strings repeat per render and per getter read; caching the JsString
-// by bytes avoids a fresh Boa allocation and a 2 KiB staging buffer on every return.
-const BOA_ASCII_CACHE_LEN: usize = 128;
-const BOA_ASCII_STRS_CAP: usize = 512;
-type BoaStringCache = RefCell<std::collections::HashMap<Vec<u8>, JsString, SeededFxBuildHasher>>;
-
-thread_local! {
-    static BOA_ASCII_STRS: BoaStringCache = RefCell::new(page_hash_map());
-}
-
 // One lookup/clear/insert flow for the three caches. A hit answers from the borrowed key,
 // so a cached string never allocates; only a miss builds the key the map stores.
 fn cached_v8_string<K, Q, F>(
@@ -3964,6 +4054,7 @@ const STR_ID_CAP: u32 = 512;
 const STR_ID_TOTAL_CAP: u32 = 1024;
 const STR_ID_MAX_LEN: usize = 256;
 const STR_INTERN_AUTO_MAX_LEN: usize = 256;
+const BOA_STR_ID_CACHE_SLOTS: usize = 64;
 
 thread_local! {
     static BOA_STR_TO_ID: RefCell<rustc_hash::FxHashMap<JsString, u32>> =
@@ -3971,6 +4062,47 @@ thread_local! {
     static STR_ID_TO_BOA: RefCell<Vec<Option<JsString>>> = const { RefCell::new(Vec::new()) };
     static STR_ID_NEXT: Cell<u32> = const { Cell::new(1) };
     static STR_SEEN_HASHES: RefCell<StrSeenHashes> = const { RefCell::new(StrSeenHashes::new()) };
+    static BOA_STR_ID_CACHE: RefCell<[Option<(JsString, u32)>; BOA_STR_ID_CACHE_SLOTS]> =
+        const { RefCell::new([const { None }; BOA_STR_ID_CACHE_SLOTS]) };
+}
+
+// Cheapest content-independent slot key: length plus first/middle/last unit.
+fn boa_str_id_slot(s: &JsString) -> usize {
+    let len = s.len();
+    let mut hash = len.wrapping_mul(31);
+    match s.as_str().variant() {
+        JsStrVariant::Latin1(bytes) => {
+            if let Some(&b) = bytes.first() {
+                hash = hash.wrapping_add(usize::from(b));
+            }
+            if let Some(&b) = bytes.get(len >> 1) {
+                hash ^= usize::from(b) << 8;
+            }
+            if let Some(&b) = bytes.last() {
+                hash ^= usize::from(b) << 16;
+            }
+        }
+        JsStrVariant::Utf16(units) => {
+            if let Some(&u) = units.first() {
+                hash = hash.wrapping_add(usize::from(u));
+            }
+            if let Some(&u) = units.get(len >> 1) {
+                hash ^= usize::from(u) << 8;
+            }
+            if let Some(&u) = units.last() {
+                hash ^= usize::from(u) << 16;
+            }
+        }
+    }
+    hash & (BOA_STR_ID_CACHE_SLOTS - 1)
+}
+
+fn cache_boa_str_id(s: &JsString, id: u32) {
+    if s.len() > STR_ID_MAX_LEN {
+        return;
+    }
+    let slot = boa_str_id_slot(s);
+    BOA_STR_ID_CACHE.with(|cache| cache.borrow_mut()[slot] = Some((s.clone(), id)));
 }
 
 fn boa_key_cache_index(key: &JsString) -> usize {
@@ -4076,7 +4208,19 @@ fn boa_string_intern_id(s: &JsString) -> Option<u32> {
     if s.len() > STR_ID_MAX_LEN {
         return None;
     }
-    BOA_STR_TO_ID.with(|m| m.borrow().get(s).copied())
+    let slot = boa_str_id_slot(s);
+    if let Some(id) = BOA_STR_ID_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        match &cache[slot] {
+            Some((cached, id)) if cached == s => Some(*id),
+            _ => None,
+        }
+    }) {
+        return Some(id);
+    }
+    let id = BOA_STR_TO_ID.with(|m| m.borrow().get(s).copied())?;
+    cache_boa_str_id(s, id);
+    Some(id)
 }
 
 #[inline]
@@ -4112,6 +4256,7 @@ fn alloc_rust_str_id(s: &JsString) -> Option<u32> {
         return None;
     }
     BOA_STR_TO_ID.with(|m| m.borrow_mut().insert(s.clone(), id));
+    cache_boa_str_id(s, id);
     STR_ID_TO_BOA.with(|v| {
         let mut v = v.borrow_mut();
         let idx = id as usize;
@@ -4135,9 +4280,8 @@ fn register_v8_interned_string(id: u32, s: &JsString) {
         }
         v[idx] = Some(s.clone());
     });
-    BOA_STR_TO_ID.with(|m| {
-        m.borrow_mut().entry(s.clone()).or_insert(id);
-    });
+    let stored = BOA_STR_TO_ID.with(|m| *m.borrow_mut().entry(s.clone()).or_insert(id));
+    cache_boa_str_id(s, stored);
 }
 
 fn intern_boa_string(s: &JsString, v8: &js_sys::JsString) -> Option<u32> {
@@ -4161,6 +4305,7 @@ fn intern_boa_string(s: &JsString, v8: &js_sys::JsString) -> Option<u32> {
     }
     __ks_v8_str_set(id, v8);
     BOA_STR_TO_ID.with(|m| m.borrow_mut().insert(s.clone(), id));
+    cache_boa_str_id(s, id);
     STR_ID_TO_BOA.with(|v| {
         let mut v = v.borrow_mut();
         let idx = id as usize;
@@ -4172,6 +4317,7 @@ fn intern_boa_string(s: &JsString, v8: &js_sys::JsString) -> Option<u32> {
     Some(id)
 }
 
+#[inline]
 fn cached_boa_string(id: u32) -> Option<JsString> {
     STR_ID_TO_BOA.with(|v| v.borrow().get(id as usize).and_then(Option::clone))
 }

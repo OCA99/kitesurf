@@ -822,8 +822,11 @@ const __ksIdToStr = [undefined];
 const __ksStrToId = new Map();
 const __ksStrMax = 1024;
 let __ksV8StrNext = 513;
-const __ksStrSeen = new __ksSetCtor();
-let __ksStrSeenCount = 0;
+let __ksLastStr = undefined;
+let __ksLastStrId = 0;
+const __ksStrSeen = [];
+for (let __ksSeenI = 0; __ksSeenI < 256; __ksSeenI++) __ksStrSeen[__ksSeenI] = undefined;
+const __ksStrCharCodeAt = __ksBridgeApply(__ksFnBind, __ksFnCall, [__ksCharCodeAt]);
 const __ksStrDesc = { value: undefined, writable: true, enumerable: true, configurable: true };
 function __ks_v8_str_set(id, str) {
   if (id < 1 || id > __ksStrMax) return;
@@ -835,19 +838,22 @@ function __ks_v8_str_get(id) {
   if (id < 1 || id > __ksStrMax) return undefined;
   return __ksIdToStr[id];
 }
+// Direct-mapped two-hit filter of primitive strings (never objects): one-shot values
+// stay out of the intern tables and repeated values intern on their second sight.
 function __ksMaybeAutoInternV8Str(v) {
-  if (v.length === 0 || v.length > 256 || __ksV8StrNext > __ksStrMax) return 0;
-  if (__ksSetHasFn(__ksStrSeen, v)) {
+  if (typeof v !== "string" || v.length === 0 || v.length > 256 || __ksV8StrNext > __ksStrMax) {
+    return 0;
+  }
+  const len = v.length;
+  let hash = len * 131 + __ksStrCharCodeAt(v, 0) * 17 + __ksStrCharCodeAt(v, len - 1) * 29;
+  if (len > 8) hash += __ksStrCharCodeAt(v, len >>> 1) * 7;
+  const slot = hash & 255;
+  if (__ksStrSeen[slot] === v) {
     const id = __ksV8StrNext++;
     __ks_v8_str_set(id, v);
     return id;
   }
-  if (__ksStrSeenCount >= 1024) {
-    __ksSetClearFn(__ksStrSeen);
-    __ksStrSeenCount = 0;
-  }
-  __ksSetAddFn(__ksStrSeen, v);
-  __ksStrSeenCount += 1;
+  __ksStrSeen[slot] = v;
   return 0;
 }
 let __ksRetMetaIdx = -1;
@@ -869,20 +875,23 @@ function __ksWriteHostMeta(tag, handle) {
 }
 let __ksStrBufPtr = -1;
 let __ksStrBufBuffer = null;
+let __ksStrBufMem = null;
 let __ksStrBufU8 = null;
 let __ksStrBufU16 = null;
 let __ksStrEnc0 = null;
 let __ksStrEnc2048 = null;
-let __ksStrViewBuffer = null;
-let __ksStrViewOffset = -1;
-let __ksStrViewLen = -1;
-let __ksStrView = null;
+const __ksStrViewKeys = [];
+const __ksStrViews = [];
+for (let __ksViewI = 0; __ksViewI < 8; __ksViewI++) {
+  __ksStrViewKeys[__ksViewI] = -1;
+  __ksStrViews[__ksViewI] = null;
+}
 const __ksStrCodes = [];
-const __ksStrCharCodeAt = __ksBridgeApply(__ksFnBind, __ksFnCall, [__ksCharCodeAt]);
 function __ksRefreshStrBuf() {
   if (typeof wasm.ks_bridge_str_buf_ptr !== "function") return false;
   if (__ksStrBufPtr < 0) __ksStrBufPtr = wasm.ks_bridge_str_buf_ptr() >>> 0;
   const mem = getUint8ArrayMemory0();
+  if (mem === __ksStrBufMem) return true;
   const buffer = __ksDirectCall(__ksTaBufferGet, mem);
   if (buffer !== __ksStrBufBuffer) {
     const avail = buffer.byteLength - __ksStrBufPtr;
@@ -895,26 +904,23 @@ function __ksRefreshStrBuf() {
     __ksStrEnc0 = new __ksU8ArrayCtor(buffer, __ksStrBufPtr, cap < 2048 ? cap : 2048);
     __ksStrEnc2048 =
       cap > 2048 ? new __ksU8ArrayCtor(buffer, __ksStrBufPtr + 2048, cap - 2048) : null;
-    __ksStrViewBuffer = null;
-    __ksStrView = null;
+    for (let i = 0; i < 8; i++) {
+      __ksStrViewKeys[i] = -1;
+      __ksStrViews[i] = null;
+    }
   }
+  __ksStrBufMem = mem;
   return true;
 }
 function __ksStringBytes(len, offset) {
   if (!__ksRefreshStrBuf()) return null;
-  if (
-    __ksStrView !== null &&
-    __ksStrViewBuffer === __ksStrBufBuffer &&
-    __ksStrViewOffset === offset &&
-    __ksStrViewLen === len
-  ) {
-    return __ksStrView;
-  }
-  __ksStrViewBuffer = __ksStrBufBuffer;
-  __ksStrViewOffset = offset;
-  __ksStrViewLen = len;
-  __ksStrView = new __ksU8ArrayCtor(__ksStrBufBuffer, __ksStrBufPtr + offset, len);
-  return __ksStrView;
+  const key = (offset << 16) | len;
+  const slot = ((offset >>> 2) + len) & 7;
+  if (__ksStrViewKeys[slot] === key && __ksStrViews[slot] !== null) return __ksStrViews[slot];
+  const view = new __ksU8ArrayCtor(__ksStrBufBuffer, __ksStrBufPtr + offset, len);
+  __ksStrViewKeys[slot] = key;
+  __ksStrViews[slot] = view;
+  return view;
 }
 function __ksDecodeAscii(offset, len) {
   if (len === 0) return "";
@@ -968,7 +974,8 @@ function __ksDecodeAscii(offset, len) {
         u8[offset + 7],
       );
   }
-  if (len <= 256) {
+  // Short lengths stay byte-preserving fromCharCode; longer ASCII decodes in one native call.
+  if (len <= 32) {
     const codes = __ksStrCodes;
     for (let i = 0; i < len; i++) codes[i] = u8[offset + i];
     codes.length = len;
@@ -1025,20 +1032,21 @@ function __ksDecodeUtf16(offset, len, allowDecoder) {
   return __ksBridgeApply(__ksFromCharCode, undefined, codes);
 }
 function __ksEncodeAscii(s, offset) {
-  if (!__ksEncodeInto || s.length === 0 || s.length > 2048) return 0;
+  const len = s.length;
+  if (!__ksEncodeInto || len === 0 || len > 2048) return 0;
   if (!__ksRefreshStrBuf()) return 0;
-  if (s.length <= 12) {
-    for (let i = 0; i < s.length; i++) {
+  if (len <= 16) {
+    for (let i = 0; i < len; i++) {
       const c = __ksStrCharCodeAt(s, i);
       if (c > 127) return 0;
       __ksStrBufU8[offset + i] = c;
     }
-    return s.length;
+    return len;
   }
   const view = offset === 0 ? __ksStrEnc0 : offset === 2048 ? __ksStrEnc2048 : null;
   if (view === null) return 0;
   const result = __ksDirectCall(__ksEncodeInto, __ksTextEncoder, s, view);
-  return result.read === s.length && result.written === s.length ? result.written : 0;
+  return result.read === len && result.written === len ? result.written : 0;
 }
 function __ksEncodeString(s) {
   let flag = __ksEncodeAscii(s, 2048);
@@ -2288,35 +2296,42 @@ function __ksPackHostRet(v) {
     return __ksNaN;
   }
   if (t === "string") {
-    if (v.length === 0) {
+    const len = v.length;
+    if (len === 0) {
       __ksWriteHostMeta(5, 0x4000);
+      return __ksNaN;
+    }
+    if (v === __ksLastStr) {
+      __ksWriteHostMeta(13, __ksLastStrId);
       return __ksNaN;
     }
     const id = __ksMapGetFn(__ksStrToId, v);
     if (id !== undefined) {
+      __ksLastStr = v;
+      __ksLastStrId = id;
       __ksWriteHostMeta(13, id);
       return __ksNaN;
     }
     const asciiLen = __ksEncodeAscii(v, 0);
     if (asciiLen !== 0) {
       const newId = __ksMaybeAutoInternV8Str(v);
-      __ksWriteHostMeta(
-        5,
-        newId !== 0 ? ((newId << 16) | asciiLen) >>> 0 : asciiLen,
-      );
+      if (newId !== 0) {
+        __ksLastStr = v;
+        __ksLastStrId = newId;
+      }
+      __ksWriteHostMeta(5, ((newId << 16) | asciiLen) >>> 0);
       return __ksNaN;
     }
-    if (v.length > 0 && v.length <= 1024 && __ksRefreshStrBuf() && __ksStrBufU16 !== null) {
+    if (len <= 1024 && __ksRefreshStrBuf() && __ksStrBufU16 !== null) {
       const units = __ksStrBufU16;
-      for (let i = 0; i < v.length; i++) {
-        units[i] = __ksStrCharCodeAt(v, i);
-      }
+      for (let i = 0; i < len; i++) units[i] = __ksStrCharCodeAt(v, i);
       const newId = __ksMaybeAutoInternV8Str(v);
-      const lenFlag = 0x8000 | v.length;
-      __ksWriteHostMeta(
-        5,
-        newId !== 0 ? ((newId << 16) | lenFlag) >>> 0 : lenFlag,
-      );
+      if (newId !== 0) {
+        __ksLastStr = v;
+        __ksLastStrId = newId;
+      }
+      const lenFlag = 0x8000 | len;
+      __ksWriteHostMeta(5, ((newId << 16) | lenFlag) >>> 0);
       return __ksNaN;
     }
     __ksHostVal = v;
