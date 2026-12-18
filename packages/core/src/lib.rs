@@ -943,6 +943,7 @@ impl DomHandle {
         DocumentConfig,
         String,
         Arc<crate::resources::net::KitesurfNetProvider>,
+        Arc<AtomicBool>,
     ) {
         crate::style::cssom::init_style_prefs();
         use blitz_traits::shell::Viewport;
@@ -970,7 +971,7 @@ impl DomHandle {
             dims_only_images: DIMS_ONLY_IMAGES.load(Ordering::Relaxed),
             ..Default::default()
         };
-        (config, resolved_base, net_provider)
+        (config, resolved_base, net_provider, pending_redraw)
     }
 
     /// A handle for the document `parse` builds from the handle's configuration, out of a
@@ -986,10 +987,10 @@ impl DomHandle {
     ) -> DomHandle {
         let _ks_span =
             tracing::info_span!("wasm.parse_document", html_bytes = source_len).entered();
-        let (config, resolved_base, net_provider) =
+        let (config, resolved_base, net_provider, pending_redraw) =
             Self::document_config(base_url, viewport_w, viewport_h);
         let doc = parse(config);
-        Self::finish_build_doc(doc, resolved_base, net_provider, scripting)
+        Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
@@ -1003,13 +1004,14 @@ impl DomHandle {
         HtmlDocument,
         String,
         Arc<crate::resources::net::KitesurfNetProvider>,
+        Arc<AtomicBool>,
     ) {
         let html_bytes: usize = parts.iter().map(|s| s.len()).sum();
         let _ks_span = tracing::info_span!("wasm.parse_document", html_bytes).entered();
-        let (config, resolved_base, net_provider) =
+        let (config, resolved_base, net_provider, pending_redraw) =
             Self::document_config(base_url, viewport_w, viewport_h);
         let doc = parse_html_parts_deferred(parts, config, scripting);
-        (doc, resolved_base, net_provider)
+        (doc, resolved_base, net_provider, pending_redraw)
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
@@ -1017,6 +1019,7 @@ impl DomHandle {
         mut doc: HtmlDocument,
         resolved_base: String,
         net_provider: Arc<crate::resources::net::KitesurfNetProvider>,
+        pending_redraw: Arc<AtomicBool>,
         scripting: bool,
     ) -> DomHandle {
         doc.shrink_node_storage();
@@ -1078,9 +1081,9 @@ impl DomHandle {
         viewport_w: u32,
         viewport_h: u32,
     ) -> DomHandle {
-        let (doc, resolved_base, net_provider) =
+        let (doc, resolved_base, net_provider, pending_redraw) =
             Self::parse_parts(parts, base_url, scripting, viewport_w, viewport_h);
-        Self::finish_build_doc(doc, resolved_base, net_provider, scripting)
+        Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
     }
 
     /// Parse `head + insert + tail` like [`DomHandle::new`]. Joining here, not in JS, avoids
@@ -1156,7 +1159,7 @@ impl DomHandle {
         let vh = viewport_height
             .filter(|&h| h > 0)
             .unwrap_or(DEFAULT_VIEWPORT_HEIGHT);
-        let (doc, resolved_base, net_provider) = {
+        let (doc, resolved_base, net_provider, pending_redraw) = {
             let text = simd_from_utf8_lossy(&source);
             if insert.is_empty() || insert_at > text.len() || !text.is_char_boundary(insert_at) {
                 Self::parse_parts(&[&text], base_url, scripting, vw, vh)
@@ -1168,7 +1171,7 @@ impl DomHandle {
         // Release the owned UTF-8 input buffer before handle seeding so peak linear memory does
         // not hold the raw HTML alongside the finished handle map.
         drop(source);
-        Self::finish_build_doc(doc, resolved_base, net_provider, scripting)
+        Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
     }
 
     #[wasm_bindgen(js_name = "nodeCount")]
