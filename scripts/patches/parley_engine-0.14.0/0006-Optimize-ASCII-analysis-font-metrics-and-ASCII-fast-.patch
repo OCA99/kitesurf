@@ -3,19 +3,19 @@ From: bpereira <bpereira@cloudflare.com>
 Date: Fri, 18 Dec 2026 14:21:27 +0000
 Subject: [PATCH] Optimize ASCII analysis, font metrics, and ASCII fast shaping
 
-Add AsciiFastFont covering printable ASCII and common Latin-1/punctuation extras with single-pass GSUB/GPOS checks, FallbackExtraTable for fallback faces, ASCII fast shaping runs that bypass HarfBuzz, ASCII/Latin-1 line-break fast paths in analyze_text, and font-metric caches; outline shape_run to keep hot frames small.
+Add AsciiFastFont covering printable ASCII and common Latin-1/punctuation extras with single-pass GSUB/GPOS checks, ASCII fast shaping runs that bypass HarfBuzz, ASCII/Latin-1 line-break fast paths in analyze_text, and font-metric caches; outline shape_run to keep hot frames small.
 ---
- src/analysis.rs          |  658 +++++++++-
+ src/analysis.rs          |  658 +++++++++++-
  src/analyzer.rs          |    3 +
- src/lib.rs               |    9 +-
- src/shape/ascii_fast.rs  | 2456 ++++++++++++++++++++++++++++++++++++++
+ src/lib.rs               |    6 +-
+ src/shape/ascii_fast.rs  | 2138 ++++++++++++++++++++++++++++++++++++++
  src/shape/atom.rs        |   64 +-
- src/shape/cache.rs       |   63 +
+ src/shape/cache.rs       |   63 ++
  src/shape/data.rs        |   71 +-
  src/shape/mod.rs         |    2 +
- src/shape/shaped_text.rs |  629 +++++++++-
- src/shape/shaper.rs      |  988 +++++++++++----
- 10 files changed, 4644 insertions(+), 299 deletions(-)
+ src/shape/shaped_text.rs |  629 ++++++++++-
+ src/shape/shaper.rs      |  908 ++++++++++++----
+ 10 files changed, 4243 insertions(+), 299 deletions(-)
  create mode 100644 src/shape/ascii_fast.rs
 
 diff --git a/src/analysis.rs b/src/analysis.rs
@@ -737,10 +737,10 @@ index 6c5bdfc..c6f216e 100644
 
  /// An inline object in the source text, see [`AnalysisOptions::inline_objects`].
 diff --git a/src/lib.rs b/src/lib.rs
-index 1226daf..ddc6d2b 100644
+index 1226daf..39679a3 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -138,10 +138,17 @@ pub mod shape;
+@@ -138,10 +138,14 @@ pub mod shape;
  pub use linebender_resource_handle::FontData;
  pub use parlance::{BaseDirection, NormalizedCoord, Synthesis};
 
@@ -752,19 +752,16 @@ index 1226daf..ddc6d2b 100644
  pub use analyzer::{AnalysisOptions, Analyzer, InlineObject, LineBreakConfig};
  pub use bidi::first_strong_direction;
  pub use glyph::Glyph;
-+pub use shape::ascii_fast::{
-+    AsciiFastFont, AsciiLigature, EXTRA_COMMON_CHARS, EXTRA_COMMON_EMOJI_MASK, FallbackExtraTable,
-+    extra_common_char_index,
-+};
++pub use shape::ascii_fast::{AsciiFastFont, AsciiLigature, EXTRA_COMMON_CHARS};
  pub use shape::atom::{Atom, Atoms, Grapheme, Graphemes, ShapedClusterGlyphs, ShapedSlice};
  pub use shape::shaped_text::{FontMetrics, ShapedRun, ShapedText};
  pub use shape::shaper::{FontInstance, FontInstanceRef, FontSelector, ShapeOptions, Shaper};
 diff --git a/src/shape/ascii_fast.rs b/src/shape/ascii_fast.rs
 new file mode 100644
-index 0000000..2eb8ecb
+index 0000000..3d371b1
 --- /dev/null
 +++ b/src/shape/ascii_fast.rs
-@@ -0,0 +1,2456 @@
+@@ -0,0 +1,2138 @@
 +// Copyright 2026 the Parley Authors
 +// SPDX-License-Identifier: Apache-2.0 OR MIT
 +
@@ -836,7 +833,7 @@ index 0000000..2eb8ecb
 +];
 +
 +const _: () = assert!(EXTRA_COMMON_CHARS.len() <= 128);
-+// The table is binary-searched by `extra_common_char_index`, so it must stay strictly ascending.
++// The extra-character table is binary-searched by `extra_slot`, so it must stay strictly ascending.
 +const _: () = {
 +    let chars = EXTRA_COMMON_CHARS;
 +    let mut i = 1;
@@ -845,73 +842,6 @@ index 0000000..2eb8ecb
 +        i += 1;
 +    }
 +};
-+
-+/// Bitmask over [`EXTRA_COMMON_CHARS`] for code points with `Emoji_Presentation=Yes`,
-+/// which full Parley shaping resolves through `GenericFamily::Emoji` before script fallbacks.
-+pub const EXTRA_COMMON_EMOJI_MASK: u128 = {
-+    let chars = EXTRA_COMMON_CHARS;
-+    let mut mask = 0u128;
-+    let mut i = 0;
-+    while i < chars.len() {
-+        if matches!(chars[i], '\u{231B}' | '\u{2705}' | '\u{274C}' | '\u{1F530}') {
-+            mask |= 1u128 << i;
-+        }
-+        i += 1;
-+    }
-+    mask
-+};
-+
-+/// First Latin-1 code point covered by [`LATIN1_EXTRA_INDEX`].
-+const LATIN1_FIRST: usize = 0xA0;
-+/// Last Latin-1 code point covered by [`LATIN1_EXTRA_INDEX`].
-+const LATIN1_LAST: usize = 0xFF;
-+/// Number of Latin-1 code points covered by [`LATIN1_EXTRA_INDEX`].
-+const LATIN1_COUNT: usize = LATIN1_LAST - LATIN1_FIRST + 1;
-+/// [`LATIN1_EXTRA_INDEX`] entry for a code point that is not in [`EXTRA_COMMON_CHARS`].
-+const LATIN1_ABSENT: u8 = u8::MAX;
-+
-+// The Latin-1 table and the binary-search suffix below assume every entry at or below `U+00FF`
-+// is at least `U+00A0`, so a code point below `LATIN1_FIRST` is never present.
-+const _: () = assert!((EXTRA_COMMON_CHARS[0] as usize) >= LATIN1_FIRST);
-+
-+/// Number of [`EXTRA_COMMON_CHARS`] entries at or below `U+00FF` (a sorted prefix).
-+const LATIN1_EXTRA_COUNT: usize = {
-+    let mut count = 0;
-+    while count < EXTRA_COMMON_CHARS.len() && (EXTRA_COMMON_CHARS[count] as usize) <= LATIN1_LAST {
-+        count += 1;
-+    }
-+    count
-+};
-+const _: () = assert!(LATIN1_EXTRA_COUNT < LATIN1_ABSENT as usize);
-+
-+/// Index in [`EXTRA_COMMON_CHARS`] for each Latin-1 code point `0xA0..=0xFF`, or
-+/// [`LATIN1_ABSENT`] when absent. Computed at compile time to keep the lookup O(1).
-+const LATIN1_EXTRA_INDEX: [u8; LATIN1_COUNT] = {
-+    let mut table = [LATIN1_ABSENT; LATIN1_COUNT];
-+    let mut idx = 0;
-+    while idx < LATIN1_EXTRA_COUNT {
-+        table[EXTRA_COMMON_CHARS[idx] as usize - LATIN1_FIRST] = idx as u8;
-+        idx += 1;
-+    }
-+    table
-+};
-+
-+/// Index of `ch` in [`EXTRA_COMMON_CHARS`], if present.
-+#[inline]
-+pub fn extra_common_char_index(ch: char) -> Option<usize> {
-+    let code = ch as usize;
-+    if code < LATIN1_FIRST {
-+        return None;
-+    }
-+    if code <= LATIN1_LAST {
-+        let idx = LATIN1_EXTRA_INDEX[code - LATIN1_FIRST];
-+        return (idx != LATIN1_ABSENT).then_some(usize::from(idx));
-+    }
-+    EXTRA_COMMON_CHARS[LATIN1_EXTRA_COUNT..]
-+        .binary_search(&ch)
-+        .ok()
-+        .map(|idx| LATIN1_EXTRA_COUNT + idx)
-+}
 +
 +const MAX_ASCII_LIGATURES: usize = 32;
 +const MAX_LIGATURE_LEN: usize = 4;
@@ -971,13 +901,6 @@ index 0000000..2eb8ecb
 +    pub slot_glyph_ids: Box<[u32]>,
 +    /// Sorted `(char, slot)` map for mapped, GSUB/GPOS-safe characters from [`EXTRA_COMMON_CHARS`].
 +    pub extra_chars: Box<[(char, u16)]>,
-+    /// Bitmask over [`EXTRA_COMMON_CHARS`] indices that are truly unmapped (`cmap == None | 0`)
-+    /// in this font, eligible for `.notdef` fallback when no secondary font covers them.
-+    pub extra_unmapped_mask: u128,
-+    /// Default horizontal advance in font units for glyph ID 0 (`.notdef`), with `HVAR` applied.
-+    pub notdef_advance: i32,
-+    /// Whether glyph ID 0 is touched by GDEF mark/lig class, GSUB, GPOS, or contextual lookups.
-+    pub notdef_in_gpos: bool,
 +    /// Number of columns/rows in `kern` (`slot_advances.len()`).
 +    pub kern_stride: usize,
 +    /// Flat `kern_stride * kern_stride` `x_advance` kerning matrix in font units, or `None` if
@@ -1293,15 +1216,12 @@ index 0000000..2eb8ecb
 +        // Collect candidate extra common non-ASCII chars mapped in `cmap`, base/unclassified in
 +        // GDEF, and untouched by GSUB and non-PairPos GPOS lookups.
 +        let mut extra_candidates: Vec<(char, u32, i32)> = Vec::new();
-+        let mut extra_unmapped_mask: u128 = 0;
-+        for (idx, &ch) in EXTRA_COMMON_CHARS.iter().enumerate() {
++        for &ch in EXTRA_COMMON_CHARS {
 +            let Some(gid) = charmap.map(ch as u32) else {
-+                extra_unmapped_mask |= 1u128 << idx;
 +                continue;
 +            };
 +            let raw = gid.to_u32();
 +            if raw == 0 {
-+                extra_unmapped_mask |= 1u128 << idx;
 +                continue;
 +            }
 +            if let Some(ref gdef) = gdef
@@ -1312,71 +1232,6 @@ index 0000000..2eb8ecb
 +            }
 +            let adv = shaper_font.default_glyph_h_advance(gid);
 +            extra_candidates.push((ch, raw, adv));
-+        }
-+
-+        let notdef_advance = shaper_font.default_glyph_h_advance(GlyphId::NOTDEF);
-+        let mut notdef_in_gpos = gdef
-+            .as_ref()
-+            .and_then(|gdef| gdef.glyph_class_def())
-+            .and_then(|class_def| class_def.ok())
-+            .is_some_and(|class_def| class_def.get(GlyphId::NOTDEF) > 1);
-+        if !notdef_in_gpos
-+            && extra_unmapped_mask != 0
-+            && let Ok(gsub) = font_ref.gsub()
-+            && let (Ok(script_list), Ok(feature_list), Ok(lookup_list)) =
-+                (gsub.script_list(), gsub.feature_list(), gsub.lookup_list())
-+        {
-+            let single: HashSet<u32> = [0].into_iter().collect();
-+            let lookups = collect_script_langsys_lookups_best_effort(
-+                &script_list,
-+                &feature_list,
-+                GSUB_DEFAULT_FEATS,
-+            );
-+            for &li in &lookups {
-+                let Some(subtables) = gsub_subtables(&lookup_list, li) else {
-+                    notdef_in_gpos = true;
-+                    break;
-+                };
-+                if gsub_lookup_touches_ascii(&subtables, &single, None).unwrap_or(true) {
-+                    notdef_in_gpos = true;
-+                    break;
-+                }
-+                if needs_ascii_context
-+                    && let SubstitutionSubtables::ChainContextual(s) = subtables
-+                {
-+                    let mut combined = ascii_gid_set.clone();
-+                    combined.insert(0);
-+                    if s.iter().any(|t| {
-+                        matches!(
-+                            t.and_then(|t| chain_can_match_gids(&t, &combined)),
-+                            Ok(ChainMatch::CanMatchInside) | Err(_)
-+                        )
-+                    }) {
-+                        notdef_in_gpos = true;
-+                        break;
-+                    }
-+                }
-+            }
-+        }
-+        if !notdef_in_gpos
-+            && extra_unmapped_mask != 0
-+            && let Ok(gpos) = font_ref.gpos()
-+            && let (Ok(script_list), Ok(feature_list), Ok(lookup_list)) =
-+                (gpos.script_list(), gpos.feature_list(), gpos.lookup_list())
-+        {
-+            let single: HashSet<u32> = [0].into_iter().collect();
-+            let lookups =
-+                collect_default_lookups_any_script(&script_list, &feature_list, GPOS_DEFAULT_FEATS);
-+            for &li in &lookups {
-+                let Some(subtables) = gpos_subtables(&lookup_list, li) else {
-+                    notdef_in_gpos = true;
-+                    break;
-+                };
-+                if gpos_lookup_touches_gids(&subtables, &single, None).unwrap_or(true) {
-+                    notdef_in_gpos = true;
-+                    break;
-+                }
-+            }
 +        }
 +
 +        if !extra_candidates.is_empty()
@@ -1637,9 +1492,6 @@ index 0000000..2eb8ecb
 +            slot_advances: slot_advances.into_boxed_slice(),
 +            slot_glyph_ids: slot_glyph_ids.into_boxed_slice(),
 +            extra_chars: extra_chars.into_boxed_slice(),
-+            extra_unmapped_mask,
-+            notdef_advance,
-+            notdef_in_gpos,
 +            kern_stride,
 +            kern,
 +            fast_alnum_bit,
@@ -1768,155 +1620,6 @@ index 0000000..2eb8ecb
 +const TAG_DFLT: Tag = Tag::new(b"DFLT");
 +const TAG_LATN: Tag = Tag::new(b"latn");
 +
-+/// Precomputed advance table for [`EXTRA_COMMON_CHARS`] in a *fallback* font instance.
-+///
-+/// Unlike [`AsciiFastFont`], this table does not require the font to map printable ASCII: symbol
-+/// and math fallback fonts (`NotoSansSymbols`, `NotoSansSymbols2`, `NotoSansMath`) contain no ASCII
-+/// letters. It records, per character, whether the font maps it to a base/unclassified glyph that
-+/// no default or non-default `DFLT`/`latn` GSUB/GPOS lookup can reshape, and its default
-+/// (HVAR-adjusted) horizontal advance. A character excluded from [`Self::supported_mask`] must be
-+/// shaped by the full Parley pipeline.
-+#[derive(Debug)]
-+pub struct FallbackExtraTable {
-+    /// Font units per em.
-+    pub units_per_em: f32,
-+    /// Bit `i` set iff `EXTRA_COMMON_CHARS[i]` is mapped to a base glyph that no `DFLT`/`latn`
-+    /// GSUB/GPOS lookup (default or `LangSys`) touches.
-+    pub supported_mask: u128,
-+    /// Default horizontal advance in font units (with `HVAR` applied) for each character.
-+    /// Meaningful only for bits set in [`Self::supported_mask`].
-+    pub advances: [i32; EXTRA_COMMON_CHARS.len()],
-+}
-+
-+impl FallbackExtraTable {
-+    /// Returns a process-cached [`FallbackExtraTable`] for
-+    /// `(blob_id, font_index, normalized_coords)`, building it once across all `LayoutContext` /
-+    /// `Shaper` instances.
-+    pub(crate) fn get_or_build_global(
-+        blob_id: u64,
-+        font_index: u32,
-+        normalized_coords: &[harfrust::font::NormalizedCoord],
-+        font_ref: &FontRef<'_>,
-+        instance: &harfrust::Font,
-+    ) -> Option<Arc<Self>> {
-+        #[cfg(feature = "std")]
-+        {
-+            static CACHE: global_cache::Cache<FallbackExtraTable> = global_cache::Cache::new(32);
-+            CACHE.get_or_build(blob_id, font_index, normalized_coords, || {
-+                Self::build(font_ref, instance).map(Arc::new)
-+            })
-+        }
-+        #[cfg(not(feature = "std"))]
-+        {
-+            let _ = (blob_id, font_index, normalized_coords);
-+            Self::build(font_ref, instance).map(Arc::new)
-+        }
-+    }
-+
-+    /// Inspect `font_ref` + `instance` and build a [`FallbackExtraTable`].
-+    ///
-+    /// Returns an empty table (`supported_mask == 0`) when any relevant lookup is unparseable, so
-+    /// the fast path never assumes safety it could not verify. Fonts with no `GSUB`/`GPOS`/`GDEF`
-+    /// at all simply have every mapped base glyph supported.
-+    pub(crate) fn build(font_ref: &FontRef<'_>, instance: &harfrust::Font) -> Option<Self> {
-+        let units_per_em = font_units_per_em(font_ref)?;
-+
-+        let charmap = font_ref.charmap();
-+        let shaper_font = harfrust::ShaperFont::new(instance);
-+        let gdef = font_ref.gdef().ok();
-+
-+        let mut advances = [0i32; EXTRA_COMMON_CHARS.len()];
-+        let mut candidates: Vec<(usize, u32)> = Vec::new();
-+        for (idx, &ch) in EXTRA_COMMON_CHARS.iter().enumerate() {
-+            let Some(gid) = charmap.map(ch as u32) else {
-+                continue;
-+            };
-+            let raw = gid.to_u32();
-+            if raw == 0 {
-+                continue;
-+            }
-+            // 0 = unclassified, 1 = base, 2 = ligature, 3 = mark, 4 = component
-+            if let Some(ref gdef) = gdef
-+                && let Some(Ok(class_def)) = gdef.glyph_class_def()
-+                && class_def.get(gid) > 1
-+            {
-+                continue;
-+            }
-+            advances[idx] = shaper_font.default_glyph_h_advance(gid);
-+            candidates.push((idx, raw));
-+        }
-+        if candidates.is_empty() {
-+            return Some(Self {
-+                units_per_em,
-+                supported_mask: 0,
-+                advances,
-+            });
-+        }
-+
-+        let empty = || Self {
-+            units_per_em,
-+            supported_mask: 0,
-+            advances,
-+        };
-+
-+        // Candidate glyphs keyed for one-pass scans; `blocked` is a bitmask over
-+        // `EXTRA_COMMON_CHARS` indices, so each lookup is scanned once for all candidates.
-+        let candidate_gids = CandidateGids::new(&candidates);
-+        let mut blocked = 0u128;
-+
-+        // ---- GSUB: block any glyph a default or LangSys lookup for `DFLT`/`latn` touches ----
-+        if let Ok(gsub) = font_ref.gsub() {
-+            let (Ok(script_list), Ok(feature_list), Ok(lookup_list)) =
-+                (gsub.script_list(), gsub.feature_list(), gsub.lookup_list())
-+            else {
-+                return Some(empty());
-+            };
-+            let Ok(lookups) =
-+                collect_script_langsys_lookups(&script_list, &feature_list, GSUB_DEFAULT_FEATS)
-+            else {
-+                return Some(empty());
-+            };
-+            for &li in &lookups {
-+                let Some(subtables) = gsub_subtables(&lookup_list, li) else {
-+                    return Some(empty());
-+                };
-+                // An unparseable lookup blocks every candidate.
-+                let touched =
-+                    gsub_touched_candidates(&subtables, &candidate_gids).unwrap_or(ALL_CANDIDATES);
-+                blocked |= touched & candidate_gids.all;
-+            }
-+        }
-+
-+        // ---- GPOS: block any glyph a default or LangSys lookup for `DFLT`/`latn` touches ----
-+        if let Ok(gpos) = font_ref.gpos() {
-+            let (Ok(script_list), Ok(feature_list), Ok(lookup_list)) =
-+                (gpos.script_list(), gpos.feature_list(), gpos.lookup_list())
-+            else {
-+                return Some(empty());
-+            };
-+            let Ok(lookups) =
-+                collect_script_langsys_lookups(&script_list, &feature_list, GPOS_DEFAULT_FEATS)
-+            else {
-+                return Some(empty());
-+            };
-+            for &li in &lookups {
-+                let Some(subtables) = gpos_subtables(&lookup_list, li) else {
-+                    return Some(empty());
-+                };
-+                let touched =
-+                    gpos_touched_candidates(&subtables, &candidate_gids).unwrap_or(ALL_CANDIDATES);
-+                blocked |= touched & candidate_gids.all;
-+            }
-+        }
-+
-+        Some(Self {
-+            units_per_em,
-+            supported_mask: candidate_gids.all & !blocked,
-+            advances,
-+        })
-+    }
-+}
-+
 +/// Returned by the touched-candidate scans when a lookup can touch any candidate glyph.
 +const ALL_CANDIDATES: u128 = u128::MAX;
 +
@@ -1926,23 +1629,17 @@ index 0000000..2eb8ecb
 +    gids: HashSet<u32>,
 +    /// Mask of `EXTRA_COMMON_CHARS` indices served by each candidate glyph id.
 +    bits: HashMap<u32, u128>,
-+    /// Mask of every candidate index, i.e. the union of `bits`' values.
-+    all: u128,
 +}
 +
 +impl CandidateGids {
 +    fn new(candidates: &[(usize, u32)]) -> Self {
 +        let mut bits: HashMap<u32, u128> = HashMap::with_capacity(candidates.len());
-+        let mut all = 0u128;
 +        for &(idx, gid) in candidates {
-+            let bit = 1u128 << idx;
-+            *bits.entry(gid).or_default() |= bit;
-+            all |= bit;
++            *bits.entry(gid).or_default() |= 1u128 << idx;
 +        }
 +        Self {
 +            gids: candidates.iter().map(|&(_, gid)| gid).collect(),
 +            bits,
-+            all,
 +        }
 +    }
 +
@@ -1951,7 +1648,6 @@ index 0000000..2eb8ecb
 +        Self {
 +            gids: gids.clone(),
 +            bits: gids.iter().map(|&gid| (gid, 1u128)).collect(),
-+            all: 1,
 +        }
 +    }
 +
@@ -2471,26 +2167,8 @@ index 0000000..2eb8ecb
 +    Some((dflt_ascii == latn_ascii, dflt_ascii.is_empty()))
 +}
 +
-+/// Collect the default and every non-default `LangSys` lookup for `DFLT` and `latn`, deduplicated.
-+///
-+/// Any glyph touched by one of these lookups can reshape under some language, so
-+/// [`FallbackExtraTable`] must not accelerate it without language-sensitive handling.
-+fn collect_script_langsys_lookups(
-+    script_list: &ScriptList<'_>,
-+    feature_list: &FeatureList<'_>,
-+    allowed: &[&[u8; 4]],
-+) -> Result<Vec<u16>, ReadError> {
-+    let mut lookups: Vec<u16> =
-+        collect_script_langsys_lookups_tagged(script_list, feature_list, allowed)?
-+            .into_iter()
-+            .map(|(li, _)| li)
-+            .collect();
-+    // `tagged` sorts by `(lookup, feature tag)`, so equal lookups are adjacent.
-+    lookups.dedup();
-+    Ok(lookups)
-+}
-+
-+/// [`collect_script_langsys_lookups`], skipping any table it cannot read.
++/// Collect the default and every non-default `LangSys` lookup for `DFLT` and `latn`, skipping
++/// any table it cannot read.
 +fn collect_script_langsys_lookups_best_effort(
 +    script_list: &ScriptList<'_>,
 +    feature_list: &FeatureList<'_>,
@@ -2513,7 +2191,8 @@ index 0000000..2eb8ecb
 +    lookups
 +}
 +
-+/// [`collect_script_langsys_lookups`], keeping the tag of each feature that references a lookup.
++/// Collects the script language-system lookups, keeping the tag of each feature that references a
++/// lookup.
 +fn collect_script_langsys_lookups_tagged(
 +    script_list: &ScriptList<'_>,
 +    feature_list: &FeatureList<'_>,
@@ -3597,7 +3276,7 @@ index ae7a1dc..f18a24d 100644
      #[expect(clippy::cast_possible_truncation, reason = "`len_utf8` is at most 4")]
      pub(crate) fn push_char(
 diff --git a/src/shape/mod.rs b/src/shape/mod.rs
-index 9b564fb..6982a65 100644
+index 9b564fb..8a2b327 100644
 --- a/src/shape/mod.rs
 +++ b/src/shape/mod.rs
 @@ -3,6 +3,7 @@
@@ -3612,7 +3291,7 @@ index 9b564fb..6982a65 100644
  pub(crate) mod shaper;
  mod word_cache;
 
-+pub use ascii_fast::{AsciiFastFont, AsciiLigature, FallbackExtraTable};
++pub use ascii_fast::{AsciiFastFont, AsciiLigature};
  pub use cluster::{Char, CharCluster, Coverage, SourceRange, Whitespace};
  pub use data::{Character, CharacterFlags, ShapedCluster};
  pub use reshape::{
@@ -4313,7 +3992,7 @@ index d86183a..b7da909 100644
              script: segment.script,
              language: options.language,
 diff --git a/src/shape/shaper.rs b/src/shape/shaper.rs
-index a93f2df..76e8f26 100644
+index a93f2df..f2cb7eb 100644
 --- a/src/shape/shaper.rs
 +++ b/src/shape/shaper.rs
 @@ -3,19 +3,24 @@
@@ -4336,14 +4015,14 @@ index a93f2df..76e8f26 100644
      lru_cache::{LruCache, LruStore},
      shape::{
 -        CharCluster, cache,
-+        AsciiFastFont, CharCluster, FallbackExtraTable,
++        AsciiFastFont, CharCluster,
 +        ascii_fast::{ASCII_FIRST, ASCII_LAST},
 +        cache,
 +        shaped_text::AsciiRunParams,
          word_cache::{self, RawGlyph, SpaceSensitive, WordGlyphs},
      },
  };
-@@ -94,11 +99,20 @@ impl From<FontInstanceRef<'_>> for FontInstance {
+@@ -94,11 +99,19 @@ impl From<FontInstanceRef<'_>> for FontInstance {
      }
  }
 
@@ -4360,11 +4039,10 @@ index a93f2df..76e8f26 100644
      shape_plan_cache: LruStore<(cache::ShapeDataKey, harfrust::ShapePlan)>,
 +    metrics_cache: LruCache<cache::MetricsId, Option<CachedMetrics>>,
 +    ascii_fast_cache: LruCache<cache::ShapeInstanceId, Option<Arc<AsciiFastFont>>>,
-+    fallback_extra_cache: LruCache<cache::ShapeInstanceId, Option<Arc<FallbackExtraTable>>>,
      /// How each font's shaping can see spaces, `None` when words of it cannot be reused.
      space_sensitive_cache: LruCache<cache::ShapeDataKey, Option<SpaceSensitive>>,
      word_cache: LruCache<cache::WordCacheId, WordGlyphs>,
-@@ -113,11 +127,17 @@ const MAX_WORD_CACHES: usize = 8;
+@@ -113,11 +126,16 @@ const MAX_WORD_CACHES: usize = 8;
 
  impl Default for Shaper {
      fn default() -> Self {
@@ -4380,11 +4058,10 @@ index a93f2df..76e8f26 100644
 +            shape_plan_cache: LruStore::new(MAX_PLAN_ENTRIES),
 +            metrics_cache: LruCache::new(MAX_METRICS_ENTRIES),
 +            ascii_fast_cache: LruCache::new(MAX_ASCII_FAST_ENTRIES),
-+            fallback_extra_cache: LruCache::new(MAX_ENTRIES),
              space_sensitive_cache: LruCache::new(MAX_ENTRIES),
              word_cache: LruCache::new(MAX_WORD_CACHES),
              buffer: harfrust::Buffer::new(),
-@@ -129,6 +149,132 @@ impl Default for Shaper {
+@@ -129,6 +147,106 @@ impl Default for Shaper {
      }
  }
 
@@ -4488,36 +4165,10 @@ index a93f2df..76e8f26 100644
 +    )
 +}
 +
-+/// Compute (and process-cache) the [`FallbackExtraTable`] for `font`, reusing the shaper's font
-+/// instance caches.
-+fn compute_fallback_extra(
-+    font: &FontInstance,
-+    variations: &[FontVariation],
-+    shape_data_cache: &mut LruCache<cache::ShapeDataKey, harfrust::Font>,
-+    shape_instance_cache: &mut LruCache<cache::ShapeInstanceId, harfrust::Font>,
-+) -> Option<Arc<FallbackExtraTable>> {
-+    let (_, instance) = cached_font_instance(
-+        font,
-+        variations,
-+        shape_data_cache,
-+        shape_instance_cache,
-+    );
-+    let normalized_coords: Box<[harfrust::font::NormalizedCoord]> =
-+        instance.normalized_coords().into();
-+    let font_ref = skrifa::FontRef::from_index(font.font.data.as_ref(), font.font.index).ok()?;
-+    FallbackExtraTable::get_or_build_global(
-+        font.font.data.id(),
-+        font.font.index,
-+        &normalized_coords,
-+        &font_ref,
-+        instance,
-+    )
-+}
-+
  /// A maximal stretch of a run that is all U+0020 spaces or has none, relative to the run.
  #[derive(Clone, Debug)]
  struct Piece {
-@@ -143,6 +289,87 @@ impl core::fmt::Debug for Shaper {
+@@ -143,6 +261,35 @@ impl core::fmt::Debug for Shaper {
  }
 
  impl Shaper {
@@ -4550,62 +4201,10 @@ index a93f2df..76e8f26 100644
 +            .as_ref()
 +    }
 +
-+    /// Returns the cached [`AsciiFastFont`] table and [`FontMetrics`] for `(font, font_size, variations)`,
-+    /// if the font supports the printable-ASCII fast shaping path.
-+    pub fn ascii_fast_font(
-+        &mut self,
-+        font: &FontInstance,
-+        font_size: f32,
-+        variations: &[FontVariation],
-+    ) -> Option<(Arc<AsciiFastFont>, FontMetrics)> {
-+        let metrics = self.cached_metrics(font, font_size, variations)?.metrics;
-+        let fast = lookup_ascii_fast(
-+            &mut self.ascii_fast_cache,
-+            &mut self.shape_data_cache,
-+            &mut self.shape_instance_cache,
-+            font,
-+            variations,
-+        )
-+        .cloned()?;
-+        Some((fast, metrics))
-+    }
-+
-+    /// Returns the cached [`FallbackExtraTable`] and [`FontMetrics`] for
-+    /// `(font, font_size, variations)`, if `font` can safely supply fallback advances for
-+    /// [`crate::EXTRA_COMMON_CHARS`].
-+    pub fn fallback_extra_table(
-+        &mut self,
-+        font: &FontInstance,
-+        font_size: f32,
-+        variations: &[FontVariation],
-+    ) -> Option<(Arc<FallbackExtraTable>, FontMetrics)> {
-+        let metrics = self.cached_metrics(font, font_size, variations)?.metrics;
-+        let table = self
-+            .fallback_extra_cache
-+            .entry(
-+                cache::ShapeInstanceKey::new(
-+                    font.font.data.id(),
-+                    font.font.index,
-+                    &font.synthesis,
-+                    Some(variations),
-+                ),
-+                || {
-+                    compute_fallback_extra(
-+                        font,
-+                        variations,
-+                        &mut self.shape_data_cache,
-+                        &mut self.shape_instance_cache,
-+                    )
-+                },
-+            )
-+            .clone();
-+        Some((table?, metrics))
-+    }
-+
      /// Drop transient shaping scratch and cached shaped words while keeping font-table,
      /// shape-plan, and space-sensitivity caches warm across resolves.
      pub fn release_scratch(&mut self) {
-@@ -164,29 +391,10 @@ impl Shaper {
+@@ -164,29 +311,10 @@ impl Shaper {
          font_size: f32,
          variations: &[FontVariation],
      ) -> FontMetrics {
@@ -4639,7 +4238,7 @@ index a93f2df..76e8f26 100644
      }
 
      /// Shape text into glyphs, overwriting `shaped_text`.
-@@ -222,6 +430,9 @@ impl Shaper {
+@@ -222,6 +350,9 @@ impl Shaper {
      ///
      /// Panics if `items` does not cover the entire source text, or the font returned by
      /// `select_font` is malformed.
@@ -4649,7 +4248,7 @@ index a93f2df..76e8f26 100644
      pub fn shape_text<'options>(
          &mut self,
          text: &str,
-@@ -316,6 +527,9 @@ impl Shaper {
+@@ -316,6 +447,9 @@ impl Shaper {
  ///
  /// Returns `Err(())` if shaping should be aborted, which happens iff [`FontSelector::select_font`]
  /// returned `None`.
@@ -4659,7 +4258,7 @@ index a93f2df..76e8f26 100644
  fn shape_segment(
      scx: &mut Shaper,
      text: &str,
-@@ -342,180 +556,34 @@ fn shape_segment(
+@@ -342,180 +476,34 @@ fn shape_segment(
          return Ok(()); // No clusters
      }
 
@@ -4858,7 +4457,7 @@ index a93f2df..76e8f26 100644
      };
 
      // This is the run being accumulated, i.e., consecutive graphemes for which `select_font`
-@@ -523,25 +591,75 @@ fn shape_segment(
+@@ -523,25 +511,75 @@ fn shape_segment(
      let mut run: Option<(FontInstance, TextRange)> = None;
      let mut run_is_inline_object = false;
 
@@ -4941,7 +4540,7 @@ index a93f2df..76e8f26 100644
          char_end += grapheme_length;
          let grapheme = TextRange {
              byte_range: (byte_start..byte_end).into(),
-@@ -552,14 +670,14 @@ fn shape_segment(
+@@ -552,14 +590,14 @@ fn shape_segment(
          // doesn't need a font of its own, so it takes the current run's.
          let is_inline_object = char_info[char_start].is_inline_object();
          if is_inline_object && let Some((run_font, run_range)) = run.take() {
@@ -4958,7 +4557,7 @@ index a93f2df..76e8f26 100644
              .ok_or(())?;
 
          if let Some((run_font, run_range)) = &mut run
-@@ -571,21 +689,467 @@ fn shape_segment(
+@@ -571,21 +609,467 @@ fn shape_segment(
          } else {
              if let Some((run_font, run_range)) = run.take() {
                  // The font changed: shape the previous run.
@@ -5428,7 +5027,7 @@ index a93f2df..76e8f26 100644
  fn split_into_pieces(run_text: &str, char_info: &[CharInfo], pieces: &mut Vec<Piece>) {
      pieces.clear();
      let mut start = 0;
-@@ -615,6 +1179,9 @@ fn split_into_pieces(run_text: &str, char_info: &[CharInfo], pieces: &mut Vec<Pi
+@@ -615,6 +1099,9 @@ fn split_into_pieces(run_text: &str, char_info: &[CharInfo], pieces: &mut Vec<Pi
  ///
  /// Consecutive unseen pieces are shaped together with one seen piece on each side, so a glyph
  /// that the space beside it moves is shaped next to that space, then the pieces are remembered.
@@ -5438,7 +5037,7 @@ index a93f2df..76e8f26 100644
  fn shape_by_words(
      run_text: &str,
      run_start: usize,
-@@ -681,6 +1248,9 @@ fn last_piece_start(glyphs: &[RawGlyph], chars_start: u32) -> usize {
+@@ -681,6 +1168,9 @@ fn last_piece_start(glyphs: &[RawGlyph], chars_start: u32) -> usize {
  }
 
  /// Remember the glyphs of each piece of `span`, whose clusters count from its first character.
@@ -5448,7 +5047,7 @@ index a93f2df..76e8f26 100644
  fn remember_pieces(
      run_text: &str,
      span: &[Piece],
-@@ -782,4 +1352,18 @@ pub trait FontSelector {
+@@ -782,4 +1272,18 @@ pub trait FontSelector {
          options: &ShapeOptions<'_>,
          cluster: &mut CharCluster,
      ) -> Option<FontInstanceRef<'_>>;
