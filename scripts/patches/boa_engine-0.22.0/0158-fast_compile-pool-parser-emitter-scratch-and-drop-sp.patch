@@ -1,0 +1,744 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 17:03:55 +0000
+Subject: [PATCH] fast_compile: pool parser/emitter scratch and drop sparse
+ binding vectors
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/fast_compile/arena.rs  |  57 ++++++++++
+ src/fast_compile/emit.rs   | 220 ++++++++++++++++++++++++-------------
+ src/fast_compile/parser.rs |  49 +++++++--
+ 3 files changed, 238 insertions(+), 88 deletions(-)
+
+diff --git a/src/fast_compile/arena.rs b/src/fast_compile/arena.rs
+index 01e11ff..f301e64 100644
+--- a/src/fast_compile/arena.rs
++++ b/src/fast_compile/arena.rs
+@@ -471,6 +471,8 @@ pub struct FastScope {
+
+ /// Binding flag: captured by a nested function and therefore stored in an environment.
+ pub const BF_ESCAPED: u8 = 1;
++/// Binding flag: has a runtime binding locator in `scope`'s runtime Scope or the realm.
++pub const BF_LOCATOR: u8 = 2;
+
+ #[derive(Clone, Copy, Default)]
+ pub struct FastBinding {
+@@ -478,6 +480,7 @@ pub struct FastBinding {
+     pub extra: u32,
+     pub reg: u32,
+     pub next: u32,
++    pub scope: u32,
+     pub kind: u8,
+     pub flags: u8,
+     pub pad: u16,
+@@ -530,6 +533,9 @@ pub struct Arena {
+     pub decl_pool: Vec<Vec<Decl>>,
+     pub prop_pool: Vec<Vec<Prop>>,
+     pub method_pool: Vec<Vec<ClassMethod>>,
++    pub switch_pool: Vec<Vec<SwitchCase>>,
++    pub range_pool: Vec<Vec<(usize, usize)>>,
++    pub sym_pool: Vec<Vec<Sym>>,
+ }
+
+ impl Arena {
+@@ -588,6 +594,15 @@ impl Arena {
+         for vec in &mut self.method_pool {
+             vec.clear();
+         }
++        for vec in &mut self.switch_pool {
++            vec.clear();
++        }
++        for vec in &mut self.range_pool {
++            vec.clear();
++        }
++        for vec in &mut self.sym_pool {
++            vec.clear();
++        }
+     }
+
+     #[inline]
+@@ -632,6 +647,48 @@ impl Arena {
+         self.method_pool.push(v);
+     }
+
++    #[inline]
++    pub fn take_switch_scratch(&mut self) -> Vec<SwitchCase> {
++        self.switch_pool.pop().unwrap_or_default()
++    }
++
++    #[inline]
++    pub fn return_switch_scratch(&mut self, mut v: Vec<SwitchCase>) {
++        if v.capacity() == 0 || v.capacity() > 2048 || self.switch_pool.len() >= 16 {
++            return;
++        }
++        v.clear();
++        self.switch_pool.push(v);
++    }
++
++    #[inline]
++    pub fn take_range_scratch(&mut self) -> Vec<(usize, usize)> {
++        self.range_pool.pop().unwrap_or_default()
++    }
++
++    #[inline]
++    pub fn return_range_scratch(&mut self, mut v: Vec<(usize, usize)>) {
++        if v.capacity() == 0 || v.capacity() > 2048 || self.range_pool.len() >= 16 {
++            return;
++        }
++        v.clear();
++        self.range_pool.push(v);
++    }
++
++    #[inline]
++    pub fn take_sym_scratch(&mut self) -> Vec<Sym> {
++        self.sym_pool.pop().unwrap_or_default()
++    }
++
++    #[inline]
++    pub fn return_sym_scratch(&mut self, mut v: Vec<Sym>) {
++        if v.capacity() == 0 || v.capacity() > 2048 || self.sym_pool.len() >= 16 {
++            return;
++        }
++        v.clear();
++        self.sym_pool.push(v);
++    }
++
+     #[inline]
+     pub fn sym(&self, id: u32) -> Sym {
+         self.syms[id as usize]
+diff --git a/src/fast_compile/emit.rs b/src/fast_compile/emit.rs
+index 573446a..6324fa8 100644
+--- a/src/fast_compile/emit.rs
++++ b/src/fast_compile/emit.rs
+@@ -85,8 +85,7 @@ impl SymStrings {
+ }
+
+ pub struct Analysis {
+-    pub scope_objs: Vec<Option<Scope>>,
+-    pub binding_locators: Vec<Option<BindingLocator>>,
++    pub scope_objs: Vec<Scope>,
+     pub realm_scope: Scope,
+     pub unpacked: bool,
+ }
+@@ -583,35 +582,14 @@ pub fn analyze(
+         return Err(());
+     }
+
+-    // Build runtime Scope objects and binding locators.
++    // Build runtime Scope objects and mark bindings that resolve through locators.
+     let scope_count = arena.scopes.len();
+-    let mut scope_objs: Vec<Option<Scope>> = vec![None; scope_count];
+-    let mut binding_locators: Vec<Option<BindingLocator>> =
+-        vec![None; arena.bindings.len()];
+-
++    let mut env_count = 0usize;
+     for id in 0..scope_count {
+         let s = arena.scopes[id];
+-        let parent = s.parent;
+-        let parent_handle = if parent == NONE {
+-            NONE
+-        } else {
+-            arena.scopes[parent as usize].handle
+-        };
+         if s.kind == skind::SCRIPT {
+             arena.scopes[id].needs_env = 0;
+             arena.scopes[id].handle = NONE;
+-            let mut cur = s.bind_head;
+-            while cur != NONE {
+-                let b = arena.bindings[cur as usize];
+-                let name = strings.get(arena.syms[b.sym as usize], interner);
+-                let loc = if b.is_immutable() {
+-                    realm_scope.create_immutable_binding_locator(name, true)
+-                } else {
+-                    realm_scope.create_mutable_binding(name, false)
+-                };
+-                binding_locators[cur as usize] = Some(loc);
+-                cur = b.next;
+-            }
+             continue;
+         }
+         let mut bindings_escape = false;
+@@ -635,40 +613,79 @@ pub fn analyze(
+         let needs_env = bindings_escape
+             || (s.kind == skind::FUNCTION && (s.requires_this != 0 || fn_needs_scope));
+         arena.scopes[id].needs_env = u8::from(needs_env);
+-        if needs_env {
++        env_count += usize::from(needs_env);
++    }
++    let mut scope_objs: Vec<Scope> = Vec::with_capacity(env_count);
++
++    for id in 0..scope_count {
++        let s = arena.scopes[id];
++        let parent = s.parent;
++        let parent_handle = if parent == NONE {
++            NONE
++        } else {
++            arena.scopes[parent as usize].handle
++        };
++        if s.kind == skind::SCRIPT {
++            let mut cur = s.bind_head;
++            while cur != NONE {
++                let b = arena.bindings[cur as usize];
++                let name = strings.get(arena.syms[b.sym as usize], interner);
++                if b.is_immutable() {
++                    let _ = realm_scope.create_immutable_binding_locator(name, true);
++                } else {
++                    let _ = realm_scope.create_mutable_binding(name, false);
++                }
++                arena.bindings[cur as usize].flags |= BF_LOCATOR;
++                cur = b.next;
++            }
++            continue;
++        }
++        if s.needs_env != 0 {
+             let parent_obj = if parent_handle == NONE {
+                 realm_scope.clone()
+             } else {
+-                scope_objs[parent_handle as usize]
+-                    .clone()
+-                    .ok_or(())?
++                scope_objs[parent_handle as usize].clone()
+             };
+             let obj = Scope::new(parent_obj, s.kind == skind::FUNCTION);
++            let mut bindings_escape = false;
++            {
++                let mut cur = s.bind_head;
++                while cur != NONE {
++                    let b = arena.bindings[cur as usize];
++                    if b.flags & BF_ESCAPED != 0 {
++                        bindings_escape = true;
++                        break;
++                    }
++                    cur = b.next;
++                }
++            }
++            let handle = scope_objs.len() as u32;
+             if bindings_escape {
+                 let mut cur = s.bind_head;
+                 while cur != NONE {
+                     let b = arena.bindings[cur as usize];
+                     if b.flags & BF_ESCAPED != 0 {
+                         let name = strings.get(arena.syms[b.sym as usize], interner);
+-                        let loc = if b.is_immutable()
++                        if b.is_immutable()
+                             || (b.kind == bkind::ARGUMENTS
+                                 && arena.fns[s.function as usize].strict != 0)
+                         {
+-                            obj.create_immutable_binding_locator(
++                            let _ = obj.create_immutable_binding_locator(
+                                 name,
+                                 b.kind != bkind::ARGUMENTS,
+-                            )
++                            );
+                         } else {
+-                            obj.create_mutable_binding(name, false)
+-                        };
+-                        binding_locators[cur as usize] = Some(loc);
++                            let _ = obj.create_mutable_binding(name, false);
++                        }
++                        arena.bindings[cur as usize].flags |= BF_LOCATOR;
++                        arena.bindings[cur as usize].scope = handle;
+                     }
+                     cur = b.next;
+                 }
+                 obj.escape_all_bindings();
+             }
+-            scope_objs[id as usize] = Some(obj);
+-            arena.scopes[id].handle = id as u32;
++            scope_objs.push(obj);
++            arena.scopes[id].handle = handle;
+         } else {
+             arena.scopes[id].handle = parent_handle;
+         }
+@@ -676,7 +693,6 @@ pub fn analyze(
+
+     Ok(Analysis {
+         scope_objs,
+-        binding_locators,
+         realm_scope: realm_scope.clone(),
+         unpacked: crate::ks_code_store::current().is_none(),
+     })
+@@ -897,7 +913,17 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+             return SourceMap::ks_from_parts_slice(&[], &[], path);
+         }
+         if !sorted && len > 1 {
+-            map_entries.sort_by_key(|entry| entry.start);
++            // Most emission orders are already monotonic; skip the stable sort scratch.
++            let mut ordered = true;
++            for pair in map_entries.windows(2) {
++                if pair[0].start > pair[1].start {
++                    ordered = false;
++                    break;
++                }
++            }
++            if !ordered {
++                map_entries.sort_by_key(|entry| entry.start);
++            }
+         }
+         let end_entry = map_entries.last().copied().map_or_else(
+             || MapEntry::default(),
+@@ -1032,12 +1058,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         match u64_key_lookup(&self.binding_keys, key) {
+             Ok(pos) => self.binding_keys[pos].1,
+             Err(pos) => {
+-                let loc = self
+-                    .analysis
+-                    .binding_locators[binding_id as usize]
+-                    .as_ref()
+-                    .expect("binding has locator")
+-                    .clone();
++                let loc = self.binding_locator(binding_id);
+                 let idx = self.bindings.len() as u32;
+                 self.bindings.push(loc);
+                 self.binding_keys.insert(pos, (key, idx));
+@@ -1046,6 +1067,23 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         }
+     }
+
++    #[inline]
++    fn has_locator(&self, bid: BindingId) -> bool {
++        self.arena.bindings[bid as usize].flags & BF_LOCATOR != 0
++    }
++
++    fn binding_locator(&mut self, binding_id: BindingId) -> BindingLocator {
++        let b = self.arena.bindings[binding_id as usize];
++        let sym = self.sym(b.sym);
++        let name = self.name_js(sym);
++        let scope = if b.scope == NONE {
++            &self.analysis.realm_scope
++        } else {
++            &self.analysis.scope_objs[b.scope as usize]
++        };
++        scope.get_binding(&name).expect("binding has locator")
++    }
++
+     fn global_locator_index(&mut self, sym: Sym) -> u32 {
+         let key = (1u64 << 63) | u64::from(sym.get() as u32);
+         match u64_key_lookup(&self.binding_keys, key) {
+@@ -1072,7 +1110,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+             return Ok(BK::Global { loc, name: sym });
+         }
+         let b = self.arena.bindings[binding_id as usize];
+-        let locator = self.analysis.binding_locators[binding_id as usize].is_some();
++        let locator = self.has_locator(binding_id);
+         if locator {
+             let loc = self.locator_index(binding_id);
+             Ok(BK::Env {
+@@ -1540,7 +1578,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         if bid == NONE {
+             return None;
+         }
+-        if self.analysis.binding_locators[bid as usize].is_some() {
++        if self.has_locator(bid) {
+             if let Some(reg) = self.const_cache_reg(bid) {
+                 return Some(Register::persistent(reg));
+             }
+@@ -1651,7 +1689,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 if (n.flags & updop::POST_BIT) == 0 && u.tag == etag::IDENT {
+                     let bid = u.x[1];
+                     if bid != NONE
+-                        && self.analysis.binding_locators[bid as usize].is_none()
++                        && !self.has_locator(bid)
+                         && !self.arena.bindings[bid as usize].is_immutable()
+                     {
+                         let b = self.arena.bindings[bid as usize];
+@@ -1980,7 +2018,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 let bid = tn.x[1];
+                 let sym = this.sym(tn.x[0]);
+                 let is_local_reg = bid != NONE
+-                    && this.analysis.binding_locators[bid as usize].is_none()
++                    && !this.has_locator(bid)
+                     && this.arena.bindings[bid as usize].reg != NONE;
+                 let mutable = if bid == NONE {
+                     true
+@@ -2155,7 +2193,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 let bid = ln.x[1];
+                 let sym = self.sym(ln.x[0]);
+                 let is_local_reg = bid != NONE
+-                    && self.analysis.binding_locators[bid as usize].is_none()
++                    && !self.has_locator(bid)
+                     && self.arena.bindings[bid as usize].reg != NONE;
+                 let mutable = if bid == NONE {
+                     true
+@@ -2370,7 +2408,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 let bid = ln.x[1];
+                 let sym = self.sym(ln.x[0]);
+                 if bid != NONE
+-                    && self.analysis.binding_locators[bid as usize].is_none()
++                    && !self.has_locator(bid)
+                     && self.arena.bindings[bid as usize].reg != NONE
+                     && !self.arena.bindings[bid as usize].is_immutable()
+                 {
+@@ -2676,7 +2714,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 if bid == NONE {
+                     return false;
+                 }
+-                if self.analysis.binding_locators[bid as usize].is_none() {
++                if !self.has_locator(bid) {
+                     return false;
+                 }
+                 if self.const_cache_reg(bid).is_some() {
+@@ -3073,6 +3111,8 @@ struct EmitScratch {
+     loops: Vec<LoopJumps>,
+     finally_frames: Vec<FinallyFrame>,
+     break_pool: Vec<Vec<Address>>,
++    label_pool: Vec<Vec<Option<Address>>>,
++    class_fields_pool: Vec<Vec<(u32, u32, bool)>>,
+     const_cache: Vec<(BindingId, u32)>,
+     handlers: Vec<Handler>,
+     iter_values: Vec<(BK, Register)>,
+@@ -3100,6 +3140,8 @@ impl Default for EmitScratch {
+             loops: Vec::new(),
+             finally_frames: Vec::new(),
+             break_pool: Vec::new(),
++            label_pool: Vec::new(),
++            class_fields_pool: Vec::new(),
+             const_cache: Vec::new(),
+             handlers: Vec::new(),
+             iter_values: Vec::new(),
+@@ -3142,6 +3184,18 @@ impl EmitScratch {
+         if self.break_pool.len() > 16 {
+             self.break_pool.truncate(16);
+         }
++        for vec in &mut self.label_pool {
++            clear_vec(vec);
++        }
++        if self.label_pool.len() > 16 {
++            self.label_pool.truncate(16);
++        }
++        for vec in &mut self.class_fields_pool {
++            clear_vec(vec);
++        }
++        if self.class_fields_pool.len() > 16 {
++            self.class_fields_pool.truncate(16);
++        }
+         clear_vec(&mut self.const_cache);
+         clear_vec(&mut self.handlers);
+         clear_vec(&mut self.iter_values);
+@@ -3329,7 +3383,7 @@ enum CallDest<'r> {
+ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+     fn bk_for_binding(&mut self, bid: BindingId) -> BK {
+         let b = self.arena.bindings[bid as usize];
+-        if self.analysis.binding_locators[bid as usize].is_some() {
++        if self.has_locator(bid) {
+             let loc = self.locator_index(bid);
+             BK::Env {
+                 loc,
+@@ -3355,10 +3409,8 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+     }
+
+     fn push_scope_env(&mut self, scope_id: ScopeId) {
+-        let obj = self.analysis.scope_objs[scope_id as usize]
+-            .as_ref()
+-            .expect("scope object")
+-            .clone();
++        let handle = self.arena.scopes[scope_id as usize].handle;
++        let obj = self.analysis.scope_objs[handle as usize].clone();
+         let idx = self.constants.len() as u32;
+         self.constants.push(Constant::Scope(obj));
+         self.bytecode.emit_push_scope(idx.into());
+@@ -3468,7 +3520,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 for i in start..start + len {
+                     let d = self.arena.decls[i as usize];
+                     let bid = d.binding;
+-                    let local = self.analysis.binding_locators[bid as usize].is_none();
++                    let local = !self.has_locator(bid);
+                     if local {
+                         let reg = self.regs.alloc_persistent();
+                         if d.init != NONE {
+@@ -3521,7 +3573,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+             let lhs = self.arena.exprs[n.x[0] as usize];
+             let bid = lhs.x[1];
+             if bid != NONE
+-                && self.analysis.binding_locators[bid as usize].is_none()
++                && !self.has_locator(bid)
+                 && !self.arena.bindings[bid as usize].is_immutable()
+                 && self.arena.bindings[bid as usize].reg != NONE
+             {
+@@ -3927,7 +3979,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+             self.push_scope_env(scope);
+         }
+         if param != NONE {
+-            if self.analysis.binding_locators[param as usize].is_none() {
++            if !self.has_locator(param) {
+                 let _ = self.alloc_local_binding(param);
+             }
+             let bk = self.bk_for_binding(param);
+@@ -3953,7 +4005,9 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         let mut jumps = self.make_loop_jumps(start_loc, use_expr);
+         jumps.switch = true;
+         self.loops.push(jumps);
+-        let mut labels: Vec<Option<Address>> = Vec::with_capacity(len);
++        let mut labels = self.label_pool.pop().unwrap_or_default();
++        labels.clear();
++        labels.reserve(len);
+         let cond_reg = self.alloc();
+         for index in start..start + len {
+             let case = self.arena.switch_cases[index];
+@@ -3985,6 +4039,10 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         if !default_set {
+             self.patch_jump(default_jump);
+         }
++        labels.clear();
++        if labels.capacity() > 0 && labels.capacity() <= 8192 && self.label_pool.len() < 16 {
++            self.label_pool.push(labels);
++        }
+         self.dealloc(value);
+         self.pop_loop();
+         if needs_env {
+@@ -4121,7 +4179,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         values.clear();
+         for i in data.init_start..data.init_start + data.init_len {
+             let binding = self.arena.decls[i as usize].binding;
+-            if self.analysis.binding_locators[binding as usize].is_some() {
++            if self.has_locator(binding) {
+                 let bk = self.bk_for_binding(binding);
+                 let value = self.alloc();
+                 self.emit_binding_access(BindingAccess::GetName, bk, &value);
+@@ -4195,10 +4253,8 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         let scope_index = if loop_scope != NONE
+             && self.arena.scopes[loop_scope as usize].needs_env != 0
+         {
+-            let obj = self.analysis.scope_objs[loop_scope as usize]
+-                .as_ref()
+-                .expect("scope object")
+-                .clone();
++            let handle = self.arena.scopes[loop_scope as usize].handle;
++            let obj = self.analysis.scope_objs[handle as usize].clone();
+             let index = self.constants.len() as u32;
+             self.constants.push(Constant::Scope(obj));
+             Some(index)
+@@ -4208,7 +4264,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         if matches!(data.init_kind, forinit::LET | forinit::CONST) {
+             for i in data.init_start..data.init_start + data.init_len {
+                 let binding = self.arena.decls[i as usize].binding;
+-                if self.analysis.binding_locators[binding as usize].is_none() {
++                if !self.has_locator(binding) {
+                     let _ = self.alloc_local_binding(binding);
+                 }
+             }
+@@ -4383,7 +4439,8 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+             let bk = self.bk_for_binding(cd.name_binding);
+             self.emit_binding_access(BindingAccess::PutLexicalValue, bk, &class_reg);
+         }
+-        let mut static_fields: Vec<(u32, u32, bool)> = Vec::new();
++        let mut static_fields = self.class_fields_pool.pop().unwrap_or_default();
++        static_fields.clear();
+         for mi in mstart..mstart + mlen {
+             let m = self.arena.cmethods[mi];
+             let name_sym = self.sym(m.name);
+@@ -4479,7 +4536,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 _ => {}
+             }
+         }
+-        for (code_index, name_sym, is_private) in static_fields {
++        for &(code_index, name_sym, is_private) in &static_fields {
+             let function = self.alloc();
+             self.emit_get_function(&function, code_index);
+             self.bytecode
+@@ -4507,6 +4564,13 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+             }
+             self.dealloc(value);
+         }
++        static_fields.clear();
++        if static_fields.capacity() > 0
++            && static_fields.capacity() <= 8192
++            && self.class_fields_pool.len() < 16
++        {
++            self.class_fields_pool.push(static_fields);
++        }
+         self.dealloc(proto_reg);
+         if pushed_scope {
+             self.pop_scope_env();
+@@ -4521,7 +4585,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+             }
+         } else if cd.outer_binding != NONE {
+             let bid = cd.outer_binding;
+-            let local = self.analysis.binding_locators[bid as usize].is_none();
++            let local = !self.has_locator(bid);
+             if local {
+                 let reg = self.alloc_local_binding(bid);
+                 if reg.index() != class_reg.index() {
+@@ -4757,6 +4821,11 @@ fn compile_function(
+         f.kind == fnkind::FIELD_INIT,
+     );
+     let needs_env = arena.scopes[f.scope as usize].needs_env != 0;
++    let env_handle = if needs_env {
++        arena.scopes[f.scope as usize].handle
++    } else {
++        NONE
++    };
+     flags.set(CodeBlockFlags::HAS_FUNCTION_SCOPE, needs_env);
+     let this_mode = if f.kind == fnkind::ARROW {
+         ThisMode::Lexical
+@@ -4790,10 +4859,7 @@ fn compile_function(
+         &mut scratch,
+     );
+     if needs_env {
+-        let scope = analysis.scope_objs[f.scope as usize]
+-            .as_ref()
+-            .expect("function scope object")
+-            .clone();
++        let scope = analysis.scope_objs[env_handle as usize].clone();
+         e.constants.push(Constant::Scope(scope));
+         // Match `ByteCompiler::push_scope`: exception handlers count the function scope too.
+         e.env_depth += 1;
+@@ -4817,7 +4883,7 @@ fn compile_function(
+     }
+     for i in 0..f.params_len as usize {
+         let bid = e.arena.params[f.params_start as usize + i];
+-        let local = e.analysis.binding_locators[bid as usize].is_none();
++        let local = !e.has_locator(bid);
+         if local {
+             let reg = e.alloc_local_binding(bid);
+             if f.has_rest != 0 && i + 1 == f.params_len as usize {
+@@ -4845,7 +4911,7 @@ fn compile_function(
+             let b = e.arena.bindings[cur as usize];
+             let next = b.next;
+             if matches!(b.kind, bkind::VAR | bkind::FUNC) {
+-                let local = e.analysis.binding_locators[cur as usize].is_none();
++                let local = !e.has_locator(cur);
+                 if local {
+                     let reg = e.alloc_local_binding(cur);
+                     e.bytecode.emit_move(
+@@ -4879,7 +4945,7 @@ fn compile_function(
+             let code_index = e.compile_function_codeblock(fnid);
+             let dst = e.alloc();
+             e.emit_get_function(&dst, code_index);
+-            let local = e.analysis.binding_locators[bid as usize].is_none();
++            let local = !e.has_locator(bid);
+             if local {
+                 let _ = e.alloc_local_binding(bid);
+             }
+diff --git a/src/fast_compile/parser.rs b/src/fast_compile/parser.rs
+index d3ad355..0f97618 100644
+--- a/src/fast_compile/parser.rs
++++ b/src/fast_compile/parser.rs
+@@ -54,8 +54,14 @@ struct ParserCtx {
+ }
+
+ impl<'a, 'i> Parser<'a, 'i> {
+-    pub fn new(src: &'a [u8], arena: &'a mut Arena, interner: &'i mut Interner) -> Result<Box<Self>, ()> {
+-        let mut p = Box::new(Self {
++    pub fn new(
++        src: &'a [u8],
++        arena: &'a mut Arena,
++        interner: &'i mut Interner,
++    ) -> Result<Self, ()> {
++        let private_decls = arena.take_sym_scratch();
++        let private_refs = arena.take_sym_scratch();
++        let mut p = Self {
+             lexer: Lexer::new(src),
+             cur: Token {
+                 kind: tk::EOF,
+@@ -80,12 +86,23 @@ impl<'a, 'i> Parser<'a, 'i> {
+             in_function: false,
+             derived_ctor: false,
+             super_ok: false,
+-            private_decls: Vec::new(),
+-            private_refs: Vec::new(),
++            private_decls,
++            private_refs,
+             last_end: 0,
+-        });
+-        p.cur = p.lex_token()?;
+-        Ok(p)
++        };
++        match p.lex_token() {
++            Ok(token) => {
++                p.cur = token;
++                Ok(p)
++            }
++            Err(()) => {
++                let decls = std::mem::take(&mut p.private_decls);
++                let refs = std::mem::take(&mut p.private_refs);
++                p.arena.return_sym_scratch(decls);
++                p.arena.return_sym_scratch(refs);
++                Err(())
++            }
++        }
+     }
+
+     fn save_ctx(&self) -> ParserCtx {
+@@ -243,6 +260,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 extra,
+                 reg: NONE,
+                 next: NONE,
++                scope: NONE,
+                 kind,
+                 flags: 0,
+                 pad: 0,
+@@ -339,6 +357,10 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 return Err(());
+             }
+         }
++        let decls = std::mem::take(&mut self.private_decls);
++        let refs = std::mem::take(&mut self.private_refs);
++        self.arena.return_sym_scratch(decls);
++        self.arena.return_sym_scratch(refs);
+         self.arena.script_head = head;
+         Ok(head)
+     }
+@@ -768,8 +790,8 @@ impl<'a, 'i> Parser<'a, 'i> {
+             }
+             self.advance()?;
+         }
+-        let mut decls = Vec::new();
+-        let mut names = Vec::new();
++        let mut decls = self.arena.take_decl_scratch();
++        let mut names = self.arena.take_range_scratch();
+         let mut single_decl = None;
+         loop {
+             if self.cur.kind != tk::IDENT || decls.len() >= MAX_ARRAY_BINDINGS {
+@@ -861,6 +883,8 @@ impl<'a, 'i> Parser<'a, 'i> {
+             self.arena.decls.extend_from_slice(&decls);
+             decls.len() as u32
+         };
++        self.arena.return_decl_scratch(decls);
++        self.arena.return_range_scratch(names);
+         let data = ForData {
+             scope: loop_scope,
+             init_start: start,
+@@ -891,7 +915,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+         self.scope = scope;
+         self.expect(tk::LBRACE)?;
+         self.switch_depth += 1;
+-        let mut cases: Vec<SwitchCase> = Vec::new();
++        let mut cases = self.arena.take_switch_scratch();
+         let mut has_default = false;
+         loop {
+             if self.cur.kind == tk::RBRACE {
+@@ -964,6 +988,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+         let start = self.arena.switch_cases.len() as u32;
+         let len = cases.len() as u32;
+         self.arena.switch_cases.extend_from_slice(&cases);
++        self.arena.return_switch_scratch(cases);
+         Ok(self.arena.push_stmt(StmtNode::new(
+             stag::SWITCH,
+             0,
+@@ -1396,7 +1421,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+         let _ = open;
+         let mut methods: Vec<ClassMethod> = self.arena.take_method_scratch();
+         let mut ctor = NONE;
+-        let mut class_private_decls: Vec<Sym> = Vec::new();
++        let mut class_private_decls = self.arena.take_sym_scratch();
+         loop {
+             if self.cur.kind == tk::RBRACE {
+                 self.advance()?;
+@@ -1568,6 +1593,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+         let methods_len = methods.len() as u32;
+         self.arena.cmethods.extend_from_slice(&methods);
+         self.arena.return_method_scratch(methods);
++        self.arena.return_sym_scratch(class_private_decls);
+         let class_name = name_sym.map_or(NONE, |t| t.value);
+         if heritage != NONE && ctor == NONE {
+             self.restore_ctx(saved);
+@@ -2302,6 +2328,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+                         extra: 0,
+                         reg: NONE,
+                         next: NONE,
++                        scope: NONE,
+                         kind: bkind::ARGUMENTS,
+                         flags: BF_ESCAPED,
+                         pad: 0,
