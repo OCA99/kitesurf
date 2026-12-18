@@ -53,27 +53,96 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 
-thread_local! {
-    static CTX: Cell<*mut Context> = const { Cell::new(std::ptr::null_mut()) };
+const FLAG_NEEDS_HEAL: u32 = 1;
+const FLAG_FOR_IN_LIVE: u32 = 2;
+
+// Hot V8->Boa entry state lives in one cell: pointer, depth, publication and flags.
+#[derive(Clone, Copy)]
+struct EntryState {
+    ctx: *mut Context,
+    depth: u32,
+    max_depth: u32,
+    pub_depth: u32,
+    frame_pub: u32,
+    flags: u32,
 }
 
-pub(crate) struct CtxPtrGuard(*mut Context, u64);
+impl EntryState {
+    const NEW: Self = Self {
+        ctx: std::ptr::null_mut(),
+        depth: 0,
+        max_depth: 0,
+        pub_depth: 0,
+        frame_pub: 0,
+        flags: 0,
+    };
+}
+
+thread_local! {
+    static ENTRY: Cell<EntryState> = const { Cell::new(EntryState::NEW) };
+    static UNCHAPERONED: Cell<u64> = const { Cell::new(0) };
+}
+
+#[inline]
+fn mark_needs_heal() {
+    ENTRY.with(|cell| {
+        let mut s = cell.get();
+        if s.flags & FLAG_NEEDS_HEAL == 0 {
+            s.flags |= FLAG_NEEDS_HEAL;
+            cell.set(s);
+        }
+    });
+}
+
+#[inline]
+fn mark_for_in_live() {
+    ENTRY.with(|cell| {
+        let mut s = cell.get();
+        if s.flags & FLAG_FOR_IN_LIVE == 0 {
+            s.flags |= FLAG_FOR_IN_LIVE;
+            cell.set(s);
+        }
+    });
+}
+
+pub(crate) struct CtxPtrGuard {
+    prev_ctx: *mut Context,
+    prev_pub: u32,
+}
 
 impl Drop for CtxPtrGuard {
     fn drop(&mut self) {
-        CTX.with(|c| c.set(self.0));
-        PUB_DEPTH.with(|d| d.set(self.1));
+        let panicking = std::thread::panicking();
+        ENTRY.with(|cell| {
+            let mut s = cell.get();
+            s.ctx = self.prev_ctx;
+            s.pub_depth = self.prev_pub;
+            if panicking {
+                s.flags |= FLAG_NEEDS_HEAL;
+            }
+            cell.set(s);
+        });
     }
 }
 
 pub(crate) fn set_context_ptr(ptr: *mut Context) -> CtxPtrGuard {
-    let prev = CTX.with(|c| c.replace(ptr));
-    let prev_pub = PUB_DEPTH.with(|d| d.replace(d.get() + 1));
-    CtxPtrGuard(prev, prev_pub)
+    let (prev_ctx, prev_pub) = ENTRY.with(|cell| {
+        let mut s = cell.get();
+        let prev = (s.ctx, s.pub_depth);
+        s.ctx = ptr;
+        s.pub_depth = s.pub_depth.wrapping_add(1);
+        cell.set(s);
+        prev
+    });
+    CtxPtrGuard { prev_ctx, prev_pub }
 }
 
 pub(crate) fn set_baseline_context_ptr(ptr: *mut Context) {
-    CTX.with(|c| c.set(ptr));
+    ENTRY.with(|cell| {
+        let mut s = cell.get();
+        s.ctx = ptr;
+        cell.set(s);
+    });
 }
 
 // Bidirectional side channel shared with the glue's module-private TypedArray view.
@@ -613,8 +682,12 @@ fn mark_string_lease_live() {
 
 #[inline]
 pub(crate) fn flush_boa_to_v8_leases() {
-    bump_for_in_epoch();
-    if BOA_TO_V8_STATE.with(Cell::get) != 0 {
+    let state = boa_state();
+    let for_in_live = ENTRY.with(|c| c.get().flags & FLAG_FOR_IN_LIVE != 0);
+    if for_in_live || state & BOA_STATE_ENUM != 0 {
+        bump_for_in_epoch();
+    }
+    if state != 0 {
         flush_boa_to_v8_leases_slow(true);
     }
 }
@@ -1817,7 +1890,7 @@ fn load_host_ret_meta() -> (u32, u64) {
 }
 
 pub(crate) fn context_ptr() -> *mut Context {
-    CTX.with(|c| c.get())
+    ENTRY.with(|c| c.get().ctx)
 }
 
 pub(crate) fn with_context<R>(f: impl FnOnce(&mut Context) -> R) -> Option<R> {
@@ -1829,19 +1902,45 @@ fn with_context_keep_lease<R>(f: impl FnOnce(&mut Context) -> R) -> Option<R> {
 }
 
 fn with_context_inner<const KEEP_LEASE: bool, R>(f: impl FnOnce(&mut Context) -> R) -> Option<R> {
-    let ptr = CTX.with(|c| c.get());
+    let mut prev_pub = 0u32;
+    let mut prev_frame_pub = 0u32;
+    let mut unchaperoned = false;
+    let ptr = ENTRY.with(|cell| {
+        let mut state = cell.get();
+        let ptr = state.ctx;
+        if ptr.is_null() {
+            return ptr;
+        }
+        prev_pub = state.pub_depth;
+        prev_frame_pub = state.frame_pub;
+        let depth = state.depth.saturating_add(1);
+        state.depth = depth;
+        if depth > state.max_depth {
+            state.max_depth = depth;
+        }
+        // A nested entry without a new publication means a V8 call skipped
+        // `with_v8`, which would alias a live `&mut Context`.
+        unchaperoned = depth > 1 && state.pub_depth == state.frame_pub;
+        let next_pub = state.pub_depth.wrapping_add(1);
+        state.pub_depth = next_pub;
+        state.frame_pub = next_pub;
+        cell.set(state);
+        ptr
+    });
     if ptr.is_null() {
         return None;
     }
-    crate::js::dom_fastpath::arm_v8_ran();
-    let mut _depth = DepthGuard::enter();
-    // A nested entry without a new publication means a V8 call skipped
-    // `with_v8`, which would alias a live `&mut Context`.
-    if REENTRY_DEPTH.with(Cell::get) > 1 && PUB_DEPTH.with(Cell::get) == FRAME_PUB.with(Cell::get) {
+    if unchaperoned {
         UNCHAPERONED.with(|u| u.set(u.get() + 1));
     }
+    crate::js::dom_fastpath::arm_v8_ran();
+    let mut guard = EntryGuard {
+        prev_pub,
+        prev_frame_pub,
+        flushed: false,
+    };
     let ctx: &mut Context =
-        // SAFETY: single-threaded wasm, and CTX always holds a pointer
+        // SAFETY: single-threaded wasm, and ENTRY.ctx always holds a pointer
         // whose provenance covers the whole Context allocation (the
         // persistent context is `Box::into_raw`'d, never re-boxed).
         //
@@ -1863,13 +1962,11 @@ fn with_context_inner<const KEEP_LEASE: bool, R>(f: impl FnOnce(&mut Context) ->
         // borrow checker — not a comment — is what stops the outer
         // frame touching the Context while a nested borrow is alive.
         //
-        // Result: reads of CTX only ever see a pointer derived from the
+        // Result: reads of ENTRY.ctx only ever see a pointer derived from the
         // innermost live reference, so every `&mut Context` on the
         // stack is an ancestor of the ones below it. Properly nested
         // reborrows, and `noalias` on each of them holds.
         unsafe { &mut *ptr };
-    let _pubd = set_context_ptr(ctx as *mut Context);
-    let _frame = FramePubGuard::own();
     if KEEP_LEASE {
         if lease_dirty_pending() {
             flush_dirty_only_chaperoned(ctx);
@@ -1879,7 +1976,7 @@ fn with_context_inner<const KEEP_LEASE: bool, R>(f: impl FnOnce(&mut Context) ->
     }
     let result = f(ctx);
     flush_boa_to_v8_leases();
-    _depth.mark_flushed();
+    guard.mark_flushed();
     Some(result)
 }
 
@@ -2009,68 +2106,83 @@ pub(crate) fn with_v8_quiet<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
     r
 }
 
-// Tracks live Context borrows; Drop restores the depth during unwind.
-// `heal_at_entry` only reclaims residual values on the outermost entry.
-thread_local! {
-    static REENTRY_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static REENTRY_MAX: Cell<u32> = const { Cell::new(0) };
-    static PUB_DEPTH: Cell<u64> = const { Cell::new(0) };
-    static FRAME_PUB: Cell<u64> = const { Cell::new(0) };
-    static UNCHAPERONED: Cell<u64> = const { Cell::new(0) };
-}
-
-struct FramePubGuard(u64);
-
-impl FramePubGuard {
-    fn own() -> Self {
-        FramePubGuard(FRAME_PUB.with(|f| f.replace(PUB_DEPTH.with(Cell::get))))
-    }
-}
-
-impl Drop for FramePubGuard {
-    fn drop(&mut self) {
-        FRAME_PUB.with(|f| f.set(self.0));
-    }
-}
-
-pub(crate) struct DepthGuard {
+// Tracks live Context borrows; Drop restores the state during unwind.
+struct EntryGuard {
+    prev_pub: u32,
+    prev_frame_pub: u32,
     flushed: bool,
 }
 
-impl DepthGuard {
-    pub(crate) fn enter() -> Self {
-        let d = REENTRY_DEPTH.with(|d| {
-            d.set(d.get() + 1);
-            d.get()
-        });
-        REENTRY_MAX.with(|m| {
-            if d > m.get() {
-                m.set(d);
-            }
-        });
-        DepthGuard { flushed: false }
-    }
-
+impl EntryGuard {
     fn mark_flushed(&mut self) {
         self.flushed = true;
     }
 }
 
-impl Drop for DepthGuard {
+impl Drop for EntryGuard {
     fn drop(&mut self) {
         if !self.flushed {
+            ENTRY.with(|cell| {
+                let mut s = cell.get();
+                s.pub_depth = self.prev_pub;
+                s.frame_pub = self.prev_frame_pub;
+                s.flags |= FLAG_NEEDS_HEAL;
+                cell.set(s);
+            });
             flush_boa_to_v8_leases();
+            ENTRY.with(|cell| {
+                let mut s = cell.get();
+                s.depth = s.depth.saturating_sub(1);
+                cell.set(s);
+            });
+            return;
         }
-        REENTRY_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        ENTRY.with(|cell| {
+            let mut s = cell.get();
+            s.pub_depth = self.prev_pub;
+            s.frame_pub = self.prev_frame_pub;
+            s.depth = s.depth.saturating_sub(1);
+            cell.set(s);
+        });
+    }
+}
+
+// `heal_at_entry` only reclaims residual values on the outermost entry.
+pub(crate) struct DepthGuard;
+
+impl DepthGuard {
+    pub(crate) fn enter() -> Self {
+        ENTRY.with(|cell| {
+            let mut s = cell.get();
+            let depth = s.depth.saturating_add(1);
+            s.depth = depth;
+            if depth > s.max_depth {
+                s.max_depth = depth;
+            }
+            cell.set(s);
+        });
+        DepthGuard
+    }
+}
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        flush_boa_to_v8_leases();
+        ENTRY.with(|cell| {
+            let mut s = cell.get();
+            s.depth = s.depth.saturating_sub(1);
+            s.flags |= FLAG_NEEDS_HEAL;
+            cell.set(s);
+        });
     }
 }
 
 pub(crate) fn reentry_depth() -> (u32, u32, u64) {
-    (
-        REENTRY_DEPTH.with(Cell::get),
-        REENTRY_MAX.with(Cell::get),
-        UNCHAPERONED.with(Cell::get),
-    )
+    let (depth, max_depth) = ENTRY.with(|c| {
+        let s = c.get();
+        (s.depth, s.max_depth)
+    });
+    (depth, max_depth, UNCHAPERONED.with(Cell::get))
 }
 
 thread_local! {
@@ -9787,6 +9899,7 @@ fn host_trap_for_in_keys(target: &JsObject, ctx: &mut Context) -> JsResult<Optio
                 return Ok(None);
             }
         }
+        mark_for_in_live();
         return Ok(Some(keys.as_ref().to_vec()));
     }
     let Some(slot) = fast_v8_slot(handle) else {
@@ -9827,6 +9940,7 @@ fn host_trap_for_in_keys(target: &JsObject, ctx: &mut Context) -> JsResult<Optio
     } else {
         rest.split('\0').map(JsString::from).collect()
     };
+    mark_for_in_live();
     Ok(Some(keys))
 }
 
@@ -10099,10 +10213,19 @@ thread_local! {
 // The outermost entry clears residual values when no Boa frame is live;
 // MessageChannel-driven pages may never reach idle recovery.
 fn heal_at_entry(ctx: &mut Context) {
-    // Do not clear stack values held by an outer native call without a VM frame.
-    if REENTRY_DEPTH.with(Cell::get) != 1 || !crate::js::boa_eval::boa_lock_idle() {
+    let state = ENTRY.with(Cell::get);
+    if state.flags & FLAG_NEEDS_HEAL == 0 {
         return;
     }
+    // Do not clear stack values held by an outer native call without a VM frame.
+    if state.depth != 1 || !crate::js::boa_eval::boa_lock_idle() {
+        return;
+    }
+    ENTRY.with(|cell| {
+        let mut s = cell.get();
+        s.flags &= !FLAG_NEEDS_HEAL;
+        cell.set(s);
+    });
     let (frames, stack) = ctx.ks_vm_stats();
     if frames == 0 && stack > 0 {
         let cleared = ctx.ks_clear_residual_stack();
@@ -10750,6 +10873,7 @@ fn finish_tramp_num_or_val(v: BoaValue, ctx: &mut Context) -> f64 {
 #[cold]
 #[inline(never)]
 fn finish_tramp_error(e: &JsError, ctx: &mut Context) -> Result<JsValue, JsValue> {
+    mark_needs_heal();
     if boa_strict() {
         Err(error_to_v8(e, ctx))
     } else {
@@ -11245,6 +11369,7 @@ fn tramp_construct_success(inst: JsObject, ctx: &mut Context) -> JsValue {
 
 #[inline(never)]
 fn tramp_construct_failure(e: JsError, ctx: &mut Context) -> Result<JsValue, JsValue> {
+    mark_needs_heal();
     if boa_strict() {
         return Err(error_to_v8(&e, ctx));
     }

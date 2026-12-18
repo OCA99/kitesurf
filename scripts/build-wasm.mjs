@@ -4930,7 +4930,21 @@ function __ksValTag(v) {
     return 5;
   }
   if (t === "symbol") return 8;
-  if (t === "function" || t === "object") {
+  if (t === "function") {
+    let h = __ksWmGetFn(__ksOurV8, v);
+    if (h !== undefined) {
+      __ksArgHandle = h;
+      return 10;
+    }
+    // TargetHandles and V8BoaCache hold only object shells and objects.
+    h = __ksWmGetFn(__ksV8FnHandles, v);
+    if (h !== undefined) {
+      __ksArgHandle = h;
+      return 12;
+    }
+    return 6;
+  }
+  if (t === "object") {
     let h = __ksWmGetFn(__ksOurV8, v);
     if (h !== undefined) {
       __ksArgHandle = h;
@@ -4945,14 +4959,6 @@ function __ksValTag(v) {
     if (h !== undefined) {
       __ksArgHandle = h;
       return 11;
-    }
-    if (t === "function") {
-      h = __ksWmGetFn(__ksV8FnHandles, v);
-      if (h !== undefined) {
-        __ksArgHandle = h;
-        return 12;
-      }
-      return 6;
     }
     return 7;
   }
