@@ -492,7 +492,6 @@ const __ksArrayJoin = Array.prototype.join;
 const __ksArraySlice = Array.prototype.slice;
 const __ksStrIndexOf = String.prototype.indexOf;
 const __ksCharCodeAt = String.prototype.charCodeAt;
-const __ksStrProto = String.prototype;
 const __ksHasOwn = Object.prototype.hasOwnProperty;
 const __ksFromCharCode = String.fromCharCode;
 const __ksNul = __ksBridgeApply(__ksFromCharCode, undefined, [0]);
@@ -1071,18 +1070,10 @@ function __ksEncodeAscii(s, offset) {
   if (__ksStrCharCodeAt(s, 0) > 127 || __ksStrCharCodeAt(s, len - 1) > 127) return 0;
   if (!__ksRefreshStrBuf()) return 0;
   if (len <= 16) {
-    if (__ksStrProto.charCodeAt === __ksCharCodeAt) {
-      for (let i = 0; i < len; i++) {
-        const c = s.charCodeAt(i);
-        if (c > 127) return 0;
-        __ksStrBufU8[offset + i] = c;
-      }
-    } else {
-      for (let i = 0; i < len; i++) {
-        const c = __ksStrCharCodeAt(s, i);
-        if (c > 127) return 0;
-        __ksStrBufU8[offset + i] = c;
-      }
+    for (let i = 0; i < len; i++) {
+      const c = __ksStrCharCodeAt(s, i);
+      if (c > 127) return 0;
+      __ksStrBufU8[offset + i] = c;
     }
     return len;
   }
@@ -1098,14 +1089,8 @@ function __ksEncodeString(s) {
   if (!__ksRefreshStrBuf() || __ksStrBufU16 === null) return 0;
   const units = __ksStrBufU16;
   const slen = s.length;
-  if (__ksStrProto.charCodeAt === __ksCharCodeAt) {
-    for (let i = 0; i < slen; i++) {
-      units[1024 + i] = s.charCodeAt(i);
-    }
-  } else {
-    for (let i = 0; i < slen; i++) {
-      units[1024 + i] = __ksStrCharCodeAt(s, i);
-    }
+  for (let i = 0; i < slen; i++) {
+    units[1024 + i] = __ksStrCharCodeAt(s, i);
   }
   return 0x8000 | slen;
 }
@@ -2517,11 +2502,7 @@ function __ksPackHostRet(v) {
     }
     if (len <= 1024 && __ksRefreshStrBuf() && __ksStrBufU16 !== null) {
       const units = __ksStrBufU16;
-      if (__ksStrProto.charCodeAt === __ksCharCodeAt) {
-        for (let i = 0; i < len; i++) units[i] = v.charCodeAt(i);
-      } else {
-        for (let i = 0; i < len; i++) units[i] = __ksStrCharCodeAt(v, i);
-      }
+      for (let i = 0; i < len; i++) units[i] = __ksStrCharCodeAt(v, i);
       const newId = __ksMaybeAutoInternV8Str(v);
       if (newId !== 0) {
         __ksLastStr = v;
