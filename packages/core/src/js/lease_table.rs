@@ -387,7 +387,7 @@ impl PropLeaseTable {
         key_id: u32,
         val: LeaseVal,
         epoch: u32,
-        creatable: bool,
+        creatable: impl FnOnce() -> bool,
     ) -> Option<u8> {
         let base = Self::base(slot, key_id);
         if let Some(idx) = Self::find(&self.entries, base, slot, key_id, epoch) {
@@ -410,7 +410,7 @@ impl PropLeaseTable {
             }
             return Some(1);
         }
-        if !creatable {
+        if !creatable() {
             return None;
         }
         let Some(idx) = self.choose_way(base, epoch) else {
@@ -732,14 +732,36 @@ mod tests {
     #[test]
     fn new_property_leases_take_new_drops_pending_write() {
         let mut table = PropLeaseTable::new();
-        assert_eq!(table.try_set_scalar(1, 5, num(9), 1, false), None);
-        assert_eq!(table.try_set_scalar(1, 5, num(9), 1, true), Some(2));
+        assert_eq!(table.try_set_scalar(1, 5, num(9), 1, || false), None);
+        assert_eq!(table.try_set_scalar(1, 5, num(9), 1, || true), Some(2));
         let hit = table.lookup(1, 5, 1).unwrap();
         assert_eq!(hit.flags & PROP_FLAG_NEW, PROP_FLAG_NEW);
         assert!(table.has_dirty_key(5, 1));
         assert!(table.take_new(1, 5, 1));
         assert!(table.lookup(1, 5, 1).is_none());
         assert!(table.take_dirty().is_empty());
+    }
+
+    #[test]
+    fn scalar_updates_only_check_creatability_on_a_miss() {
+        let mut table = PropLeaseTable::new();
+        record_plain(&mut table, 1, 1, 4, 1);
+        let checks = std::cell::Cell::new(0);
+        let mut creatable = || {
+            checks.set(checks.get() + 1);
+            true
+        };
+        assert_eq!(
+            table.try_set_scalar(1, 1, num(5), 1, &mut creatable),
+            Some(1)
+        );
+        assert_eq!(checks.get(), 0);
+        assert_eq!(
+            table.try_set_scalar(1, 2, num(6), 1, &mut creatable),
+            Some(2)
+        );
+        assert_eq!(checks.get(), 1);
+        assert_eq!(table.take_dirty(), vec![(1, 1, num(5)), (1, 2, num(6))]);
     }
 
     #[test]

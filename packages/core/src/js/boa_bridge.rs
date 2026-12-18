@@ -377,6 +377,7 @@ const BOA_STATE_IDX: u16 = 32;
 const BOA_STATE_STRINGS: u16 = 64;
 const BOA_STATE_ENUM: u16 = 128;
 const BOA_STATE_HAS: u16 = 256;
+const BOA_STATE_INHERITED: u16 = 512;
 
 thread_local! {
     static BOA_TO_V8_STATE: Cell<u16> = const { Cell::new(0) };
@@ -630,7 +631,9 @@ fn has_key_gen(key_id: u32) -> u32 {
 
 #[inline]
 fn bump_proto_key_gen(key_id: u32) {
-    bump_key_gen(&PROTO_KEY_GEN, key_id);
+    if boa_state() & BOA_STATE_INHERITED != 0 {
+        bump_key_gen(&PROTO_KEY_GEN, key_id);
+    }
 }
 
 #[inline]
@@ -727,7 +730,9 @@ pub(crate) fn invalidate_value_leases() {
         if state & BOA_STATE_STRINGS != 0 {
             BOA_LEASE_STRINGS.with(|cell| cell.borrow_mut().clear());
         }
-        BOA_TO_V8_STATE.with(|c| c.set(c.get() & !(BOA_STATE_VALUE | BOA_STATE_STRINGS)));
+        BOA_TO_V8_STATE.with(|c| {
+            c.set(c.get() & !(BOA_STATE_VALUE | BOA_STATE_STRINGS | BOA_STATE_INHERITED));
+        });
     }
     if state & BOA_STATE_IDX != 0 {
         super::index_lease::invalidate_all();
@@ -1038,6 +1043,7 @@ fn prop_lease_record(slot: u32, key_id: u32, flags: u8, holder_slot: u32, val: L
         mark_positive_lease_live();
         if flags & PROP_FLAG_INHERITED != 0 {
             mark_proto_cache_live();
+            BOA_TO_V8_STATE.with(|c| c.set(c.get() | BOA_STATE_INHERITED));
         }
     }
     stored
@@ -1380,10 +1386,11 @@ fn try_prop_lease_set(
         if epoch == 0 {
             return None;
         }
-        let creatable = has_lease_lookup(slot, key_id).is_some_and(|(present, c)| !present && c);
         let outcome = PROP_LEASES.with(|cell| {
             cell.borrow_mut()
-                .try_set_scalar(slot, key_id, lv, epoch, creatable)
+                .try_set_scalar(slot, key_id, lv, epoch, || {
+                    has_lease_lookup(slot, key_id).is_some_and(|(present, c)| !present && c)
+                })
         });
         match outcome? {
             0 => return Some(Ok(false)),
@@ -6076,6 +6083,12 @@ fn classify_call_this(
                 return (ARG_TAG_V8_SLOT, f64::from(slot), JsValue::UNDEFINED);
             }
         }
+        let v = if direct {
+            get_v8(h)
+        } else {
+            host_trap_call_inherited_this(this_arg, h, ctx)
+        };
+        return classify_js_value_for_call(v);
     } else if this_arg
         .with_object(|o| JsObject::equals(o, &ctx.global_object()))
         .unwrap_or(false)
@@ -6085,8 +6098,6 @@ fn classify_call_this(
         let (tag, num, v8, _) = classify_boa_value_parts(this_arg, ctx);
         return (tag, num, v8);
     }
-    let v = host_trap_call_this(this_arg, this_handle, ctx);
-    classify_js_value_for_call(v)
 }
 
 #[inline]
@@ -6396,6 +6407,33 @@ fn host_trap_get(
                 Err(e) => getter_threw(e, ctx),
             }
         }
+    }
+}
+
+// This hook never crosses to V8 or allocates a Boa object while Boa borrows the proxy.
+fn host_trap_get_named_pure(
+    target: &JsObject,
+    key: &JsString,
+    cached_key_id: &Cell<u32>,
+) -> Option<BoaValue> {
+    if dom_fastpath::has_brands() || (key.len() == 6 && key == &js_string!("length")) {
+        return None;
+    }
+    let key_id = cached_key_id.get();
+    if key_id == 0 {
+        return None;
+    }
+    let slot = lease_slot(read_v8_handle_slots(target)?)?;
+    let (val, _) = prop_lease_lookup(slot, key_id)?;
+    match val.tag {
+        LV_UNDEF => Some(BoaValue::undefined()),
+        LV_NULL => Some(BoaValue::null()),
+        LV_FALSE => Some(BoaValue::from(false)),
+        LV_TRUE => Some(BoaValue::from(true)),
+        LV_NUM => Some(BoaValue::from(f64::from_bits(val.bits))),
+        LV_STR => cached_boa_string(val.bits as u32).map(BoaValue::from),
+        LV_BOA_STR => boa_lease_string_get(val.aux).map(BoaValue::from),
+        _ => None,
     }
 }
 
@@ -7767,6 +7805,41 @@ fn host_trap_set(
     }
 }
 
+// Scalar writes to existing leases need no V8 excursion or target mutation.
+fn host_trap_set_named_pure(
+    target: &JsObject,
+    _key: &JsString,
+    cached_key_id: &Cell<u32>,
+    value: &BoaValue,
+) -> Option<bool> {
+    if !value_leases_live() || V8_RELEASE_PENDING.with(Cell::get) {
+        return None;
+    }
+    let key_id = cached_key_id.get();
+    if key_id == 0 {
+        return None;
+    }
+    let slot = lease_slot(read_v8_handle_slots(target)?)?;
+    let val = scalar_lease_val(value)?;
+    let epoch = boa_to_v8_epoch();
+    if epoch == 0 {
+        return None;
+    }
+    let outcome = PROP_LEASES.with(|cell| {
+        cell.borrow_mut()
+            .try_set_scalar(slot, key_id, val, epoch, || false)
+    })?;
+    match outcome {
+        0 => Some(false),
+        1 => {
+            boa_lease_mark_dirty();
+            bump_proto_key_gen(key_id);
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 // Named direct `[[Set]]`: `SetPropertyByName` on a proxy has the proxy as receiver,
 // so no inherited-receiver walk is possible; the key id comes from the caller's IC.
 #[inline(never)]
@@ -8785,6 +8858,8 @@ fn make_proxy_handler(callable: bool, proto: &Option<JsObject>) -> JsObject {
             set: Some(host_trap_set),
             get_named_direct: Some(host_trap_get_named_direct),
             set_named_direct: Some(host_trap_set_named_direct),
+            get_named_pure: Some(host_trap_get_named_pure),
+            set_named_pure: Some(host_trap_set_named_pure),
             has: Some(host_trap_has),
             call: callable.then_some(host_trap_call),
             construct: callable.then_some(host_trap_construct),
