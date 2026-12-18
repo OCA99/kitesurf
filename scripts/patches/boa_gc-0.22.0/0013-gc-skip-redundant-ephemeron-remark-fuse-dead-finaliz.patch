@@ -1,0 +1,379 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 17:07:35 +0000
+Subject: [PATCH] gc: skip redundant ephemeron remark, fuse dead finalization
+ and keep minor buffers
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/internals/ephemeron_box.rs |   9 ++
+ src/lib.rs                     | 187 +++++++++++++++++++++++++--------
+ 2 files changed, 151 insertions(+), 45 deletions(-)
+
+diff --git a/src/internals/ephemeron_box.rs b/src/internals/ephemeron_box.rs
+index d5adf2b..afc80e2 100644
+--- a/src/internals/ephemeron_box.rs
++++ b/src/internals/ephemeron_box.rs
+@@ -152,6 +152,11 @@ pub(crate) trait ErasedEphemeronBox {
+     /// Returns `true` if the ephemeron traced its value.
+     unsafe fn mark_and_trace(&self, tracer: &mut Tracer) -> bool;
+
++    /// Marks a rooted ephemeron without tracing its value. Finalization of an
++    /// unresurrected cycle cannot mark any key or value, so this keeps the box
++    /// of a handle a finalizer retained alive without retracing it.
++    fn mark_rooted(&self);
++
+     fn trace_non_roots(&self);
+
+     /// Census-only strong view of a live entry's key and value.
+@@ -190,6 +195,10 @@ impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
+         unsafe { self.trace_marked(tracer) }
+     }
+
++    fn mark_rooted(&self) {
++        let _ = self.header.mark_if_rooted();
++    }
++
+     unsafe fn census_root(&self, tracer: &mut Tracer) {
+         // SAFETY: as in trace, a census never mutates or sweeps the heap.
+         let data = unsafe { &*self.data.get() };
+diff --git a/src/lib.rs b/src/lib.rs
+index 974f4e0..ebf074b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -700,7 +700,7 @@ impl Collector {
+         pending_weaks.clear();
+         let prev_strongs_len = strongs.len();
+
+-        Self::mark_phase(
++        let strongs_finalized = Self::mark_phase(
+             strongs,
+             weaks,
+             weak_maps,
+@@ -723,6 +723,7 @@ impl Collector {
+                 weak_maps,
+                 &[],
+                 pending_weaks,
++                strongs_finalized,
+             );
+         }
+
+@@ -751,6 +752,8 @@ impl Collector {
+             weaks,
+             weak_maps,
+             slabs,
++            strongs.len(),
++            weaks.len(),
+         );
+     }
+
+@@ -808,6 +811,7 @@ impl Collector {
+                 young_weak_maps,
+                 &[],
+                 pending_weaks,
++                true,
+             );
+         }
+
+@@ -842,6 +846,8 @@ impl Collector {
+             weaks,
+             weak_maps,
+             slabs,
++            peak_strongs,
++            peak_weaks,
+         );
+         recycle_young_list(young_strongs, peak_strongs);
+         recycle_young_list(young_weaks, peak_weaks);
+@@ -893,10 +899,18 @@ impl Collector {
+                 pending_weaks,
+             );
+         }
++        // Finalize each unmarked box while its header and vtable stay warm.
+         for &node in young_strongs {
+-            // SAFETY: node must be valid as this phase cannot drop any node.
+-            if !unsafe { node.as_ref() }.is_marked() {
+-                strong_dead.push(node);
++            // SAFETY: node is valid, its unmarked state means unreachable
++            // until sweep, and its own vtable supplies the finalizer.
++            unsafe {
++                let node_ref = node.as_ref();
++                if !node_ref.is_marked() {
++                    strong_dead.push(node);
++                    let run_finalizer_fn = node_ref.run_finalizer_fn();
++                    run_finalizer_fn(node);
++                    node_ref.clear_non_root_count();
++                }
+             }
+         }
+     }
+@@ -910,7 +924,7 @@ impl Collector {
+         strong_dead: &mut Vec<GcErasedPointer>,
+         pending_weaks: &mut Vec<EphemeronPointer>,
+         partial: bool,
+-    ) {
++    ) -> bool {
+         if partial {
+             Self::trace_discarded(strongs, strong_dead);
+             // `trace_discarded` marks live nodes and pushes dead candidates
+@@ -918,6 +932,7 @@ impl Collector {
+             if !weaks.is_empty() {
+                 Self::finish_marking(tracer, strong_dead, weaks, weak_maps, pending_weaks);
+             }
++            false
+         } else {
+             Self::trace_non_roots(strongs, &[], weaks, &[]);
+             Self::mark_heap(
+@@ -927,7 +942,7 @@ impl Collector {
+                 weaks,
+                 weak_maps,
+                 pending_weaks,
+-            );
++            )
+         }
+     }
+
+@@ -962,6 +977,8 @@ impl Collector {
+         weaks: &mut Vec<EphemeronPointer>,
+         weak_maps: &mut Vec<ErasedWeakMapBoxPointer>,
+         slabs: &mut SlabAllocator,
++        dead_peak: usize,
++        weak_peak: usize,
+     ) {
+         tracer.recycle();
+         slabs.trim_empty_chunks();
+@@ -970,8 +987,8 @@ impl Collector {
+         // spike pin their capacity. The budget is a fixed entry count, never
+         // the live heap size: a large heap must not license a large buffer
+         // (256 KiB on wasm32).
+-        recycle_buffer(strong_dead, strongs.len().clamp(256, STRONG_DEAD_RETAIN));
+-        recycle_buffer(pending_weaks, weaks.len().clamp(256, STRONG_DEAD_RETAIN));
++        recycle_buffer(strong_dead, dead_peak.clamp(256, STRONG_DEAD_RETAIN));
++        recycle_buffer(pending_weaks, weak_peak.clamp(256, STRONG_DEAD_RETAIN));
+
+         // Keep a heap's worth of headroom. Shrinking to the length would force
+         // an immediate realloc and copy on the next `Gc::new`.
+@@ -1047,6 +1064,7 @@ impl Collector {
+     ///
+     /// `strong_dead` is the collector's reusable dead-node list, handed in
+     /// empty and left holding every strong node `finalize` must run on.
++    /// Returns `true` when this pass already finalized those nodes.
+     #[inline(never)]
+     fn mark_heap(
+         tracer: &mut Tracer,
+@@ -1055,7 +1073,7 @@ impl Collector {
+         weaks: &[EphemeronPointer],
+         weak_maps: &[ErasedWeakMapBoxPointer],
+         pending_weaks: &mut Vec<EphemeronPointer>,
+-    ) {
++    ) -> bool {
+         debug_assert!(strong_dead.is_empty(), "the dead-node list is reused");
+
+         // === Preliminary mark phase ===
+@@ -1074,7 +1092,7 @@ impl Collector {
+             // With no roots or ephemerons nothing can mark a strong node.
+             // Finalization and resurrection still run on this complete list.
+             strong_dead.extend_from_slice(strongs);
+-            return;
++            return false;
+         }
+         if !tracer.is_empty() {
+             // SAFETY: all nodes must be valid as this phase cannot drop any node.
+@@ -1087,14 +1105,22 @@ impl Collector {
+             Self::mark_ephemerons(tracer, weaks, &[], weak_maps, &[], pending_weaks);
+         }
+
+-        // Rescan for the unmarked nodes instead of queueing every non-root as a
+-        // dead candidate and filtering the reachable ones back out afterwards.
++        // Rescan for the unmarked nodes and finalize each one while its header
++        // and vtable stay cache-warm, instead of a second pass over the list.
+         for &node in strongs {
+-            // SAFETY: node must be valid as this phase cannot drop any node.
+-            if !unsafe { node.as_ref() }.is_marked() {
+-                strong_dead.push(node);
++            // SAFETY: node is valid, its unmarked state means unreachable
++            // until sweep, and its own vtable supplies the finalizer.
++            unsafe {
++                let node_ref = node.as_ref();
++                if !node_ref.is_marked() {
++                    strong_dead.push(node);
++                    let run_finalizer_fn = node_ref.run_finalizer_fn();
++                    run_finalizer_fn(node);
++                    node_ref.clear_non_root_count();
++                }
+             }
+         }
++        true
+     }
+
+     #[cold]
+@@ -1230,9 +1256,17 @@ impl Collector {
+         weak_maps: &[ErasedWeakMapBoxPointer],
+         more_weak_maps: &[ErasedWeakMapBoxPointer],
+         pending_weaks: &mut Vec<EphemeronPointer>,
++        strongs_finalized: bool,
+     ) -> bool {
+         // SAFETY: All passed pointers are valid, since we won't deallocate until `Self::sweep`.
+-        unsafe { Self::finalize_phase(dead_strongs, pending_weaks) };
++        unsafe {
++            if !strongs_finalized {
++                Self::finalize_strongs(dead_strongs);
++            }
++            if !pending_weaks.is_empty() {
++                Self::finalize_weak(pending_weaks);
++            }
++        }
+         // `finalize` drops nothing, so the first pass's marks still hold and
+         // only a resurrected node can need tracing again.
+         Self::remark_resurrected(
+@@ -1296,52 +1330,50 @@ impl Collector {
+             }
+         }
+
+-        // `weaks` alone gates the weak phase for an ordinary heap: every
+-        // `WeakMap` entry is an ephemeron, and the first pass skipped
+-        // `weak_maps` whenever `weaks` was empty. A resurrection can still add
+-        // an entry to a live map, so that is the one case that needs
+-        // `weak_maps` with no ephemeron in the list.
+-        let has_weak_maps = !weak_maps.is_empty() || !more_weak_maps.is_empty();
+-        if !weaks.is_empty() || !more_weaks.is_empty() || (any_resurrected && has_weak_maps) {
+-            Self::mark_ephemerons(
+-                tracer,
+-                weaks,
+-                more_weaks,
+-                weak_maps,
+-                more_weak_maps,
+-                pending_weaks,
+-            );
++        // Finalization marks nothing. Only a resurrection can newly mark a
++        // key or value, so `mark_ephemerons` re-runs just for that case. Any
++        // other cycle only keeps ephemeron boxes alive without retracing.
++        if any_resurrected {
++            let has_weak_maps = !weak_maps.is_empty() || !more_weak_maps.is_empty();
++            if !weaks.is_empty() || !more_weaks.is_empty() || has_weak_maps {
++                Self::mark_ephemerons(
++                    tracer,
++                    weaks,
++                    more_weaks,
++                    weak_maps,
++                    more_weak_maps,
++                    pending_weaks,
++                );
++            }
++        } else if !pending_weaks.is_empty() {
++            // The phase-1 pending set holds every ephemeron left unmarked or
++            // with a dead key; only a retained handle can have rooted one.
++            for &eph in pending_weaks.iter() {
++                // SAFETY: every pending entry is a valid live ephemeron.
++                unsafe { eph.as_ref() }.mark_rooted();
++            }
+         }
+         any_resurrected
+     }
+
+     /// # Safety
+     ///
+-    /// Passing a `strong` or a `weak` vec with invalid pointers will result in Undefined Behaviour.
++    /// Passing a `strong` vec with invalid pointers will result in Undefined Behaviour.
+     #[inline(never)]
+-    unsafe fn finalize_phase(strong: &[GcErasedPointer], weak: &[EphemeronPointer]) {
++    unsafe fn finalize_strongs(strong: &[GcErasedPointer]) {
+         for node in strong {
+             // SAFETY: The caller must ensure all pointers inside `strong` are valid.
+             let node_ref = unsafe { node.as_ref() };
+             let run_finalizer_fn = node_ref.run_finalizer_fn();
+-
+-            // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
++            // SAFETY: the vtable supplies the finalizer for this node's type.
+             unsafe {
+                 run_finalizer_fn(*node);
+             }
+-
+-            // The finalizer walk decremented `ref_count` once per handle the dead
+-            // graph held, so once this loop ends the node holds no handle from
+-            // the heap. `ref_count > 0` then means an external handle, which is
+-            // exactly what `is_rooted` must report for the re-mark to see a
+-            // resurrection instead of sweeping a handle a finalizer cloned out.
++            // The finalizer walk decremented one ref per heap handle, so a
++            // positive `ref_count` afterwards means a handle a finalizer kept.
+             // Dead nodes are unmarked, so clearing the state word stores zero.
+             node_ref.clear_non_root_count();
+         }
+-        if !weak.is_empty() {
+-            // SAFETY: The caller must ensure all pointers inside `weak` are valid.
+-            unsafe { Self::finalize_weak(weak) };
+-        }
+     }
+
+     #[cold]
+@@ -1914,6 +1946,71 @@ pub fn set_heap_threshold(threshold: usize) {
+ #[cfg(test)]
+ mod test;
+
++#[cfg(test)]
++mod ephemeron_reclaim_tests {
++    use std::cell::RefCell;
++
++    use super::{BOA_GC, Finalize, Gc, Trace, WeakGc, force_collect};
++
++    thread_local! {
++        static RETAINED: RefCell<Vec<WeakGc<u32>>> = const { RefCell::new(Vec::new()) };
++    }
++
++    #[derive(Trace)]
++    struct Holder {
++        weak: WeakGc<u32>,
++    }
++
++    impl Finalize for Holder {
++        fn finalize(&self) {
++            RETAINED.with(|slot| {
++                let mut slot = slot.borrow_mut();
++                slot.push(self.weak.clone());
++                slot.push(self.weak.clone());
++            });
++        }
++    }
++
++    #[test]
++    fn finalizer_retained_weak_handle_keeps_its_ephemeron_box() {
++        std::thread::spawn(|| {
++            let target = Gc::new(7_u32);
++            let holder = Gc::new(Holder {
++                weak: WeakGc::new(&target),
++            });
++            drop(holder);
++
++            force_collect();
++
++            let (strongs, weaks, bytes) = BOA_GC.with(|gc| {
++                let gc = gc.borrow();
++                (gc.strongs.len(), gc.weaks.len(), gc.runtime.bytes_allocated)
++            });
++            assert_eq!(strongs, 1);
++            assert_eq!(weaks, 1, "the retained handle must keep its box alive");
++            assert!(bytes > 0);
++
++            let retained = RETAINED.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
++            assert_eq!(retained.len(), 2);
++            assert!(!retained[0].is_upgradable());
++            drop(retained);
++
++            drop(target);
++            force_collect();
++            force_collect();
++
++            BOA_GC.with(|gc| {
++                let gc = gc.borrow();
++                assert!(gc.strongs.is_empty());
++                assert!(gc.weaks.is_empty());
++                assert_eq!(gc.runtime.bytes_allocated, 0);
++            });
++        })
++        .join()
++        .unwrap();
++    }
++}
++
+ #[cfg(test)]
+ mod threshold_tests {
+     use super::{GcConfig, MAX_GC_HEADROOM, grown_threshold};
