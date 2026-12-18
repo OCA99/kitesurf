@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 19:23:02 +0000
+Subject: [PATCH] array,opcode: dense slice/join fast paths, single-borrow
+ species, RestParameterInit and closure trim
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/array/mod.rs           | 131 +++++++++++++++++++++++-----
+ src/vm/opcode/get/function.rs       |  15 ++--
+ src/vm/opcode/rest_parameter/mod.rs |  13 +--
+ 3 files changed, 127 insertions(+), 32 deletions(-)
+
+diff --git a/src/builtins/array/mod.rs b/src/builtins/array/mod.rs
+index f6be707..8bcf230 100644
+--- a/src/builtins/array/mod.rs
++++ b/src/builtins/array/mod.rs
+@@ -1404,26 +1404,85 @@ fn dense_slice(object: &JsObject, len: u64, start: usize, end: usize) -> Option<
+     let borrowed = object.borrow();
+     let properties = borrowed.properties();
+     let dense_len = dense_length(&properties.indexed_properties)?;
+-    if dense_len as u64 != len || start > end || end > dense_len {
++    if dense_len as u64 != len || end > dense_len {
+         return None;
+     }
+-    if start == end {
++    if start >= end {
+         return Some(IndexedProperties::default());
+     }
++    let whole = start == 0 && end == dense_len;
+     Some(match &*properties.indexed_properties {
+-        IndexedProperties::DenseI32(elements) => {
+-            IndexedProperties::DenseI32(elements[start..end].iter().copied().collect())
+-        }
+-        IndexedProperties::DenseF64(elements) => {
+-            IndexedProperties::DenseF64(elements[start..end].iter().copied().collect())
+-        }
+-        IndexedProperties::DenseElement(elements) => {
+-            IndexedProperties::DenseElement(elements[start..end].iter().cloned().collect())
+-        }
++        IndexedProperties::DenseI32(elements) => IndexedProperties::DenseI32(if whole {
++            elements.clone()
++        } else {
++            ThinVec::from(&elements[start..end])
++        }),
++        IndexedProperties::DenseF64(elements) => IndexedProperties::DenseF64(if whole {
++            elements.clone()
++        } else {
++            ThinVec::from(&elements[start..end])
++        }),
++        IndexedProperties::DenseElement(elements) => IndexedProperties::DenseElement(if whole {
++            elements.clone()
++        } else {
++            ThinVec::from(&elements[start..end])
++        }),
+         IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => return None,
+     })
+ }
+
++/// Kitesurf: `slice` for a dense array with default species and absent or integer arguments.
++/// `None` keeps the caller on the general path before any user code or observable access.
++fn slice_dense_simple(o: &JsObject, args: &[JsValue], context: &Context) -> Option<JsValue> {
++    if !o.is_array() {
++        return None;
++    }
++    let start_arg = slice_simple_index(args.get(0))?;
++    let end_arg = slice_simple_index(args.get(1))?;
++    let length = {
++        let borrowed = o.borrow();
++        let properties = borrowed.properties();
++        let (_, length) = writable_own_length(properties)?;
++        if dense_length(&properties.indexed_properties) != Some(length as usize) {
++            return None;
++        }
++        length
++    };
++    let len = u64::from(length);
++    let k = match start_arg {
++        None => 0,
++        Some(start) if start < 0 => len.checked_add_signed(i64::from(start)).unwrap_or(0),
++        Some(start) => (start as u64).min(len),
++    };
++    let final_ = match end_arg {
++        None => len,
++        Some(end) if end < 0 => len.checked_add_signed(i64::from(end)).unwrap_or(0),
++        Some(end) => (end as u64).min(len),
++    };
++    if !is_default_array_species(o, context) {
++        return None;
++    }
++    let indexed = dense_slice(o, len, k as usize, final_ as usize)?;
++    let count = final_.saturating_sub(k);
++    Some(
++        context
++            .intrinsics()
++            .templates()
++            .array()
++            .create_with_indexed_properties(Array, vec![JsValue::new(count)], indexed)
++            .into(),
++    )
++}
++
++/// Kitesurf: the simple arguments [`slice_dense_simple`] accepts: absent or an integer.
++fn slice_simple_index(arg: Option<&JsValue>) -> Option<Option<i32>> {
++    match arg {
++        None => Some(None),
++        Some(value) if value.is_undefined() => Some(None),
++        Some(value) => value.as_integer32().map(Some),
++    }
++}
++
+ /// Kitesurf: append the dense elements of `source` to a plain array whose dense storage ends at
+ /// `start`. `None` whenever the storage or length does not match, leaving the caller on the
+ /// general `CreateDataPropertyOrThrow` path.
+@@ -1782,9 +1841,15 @@ fn is_default_array_species(o: &JsObject, context: &Context) -> bool {
+     if !o.is_array() {
+         return false;
+     }
++    let constructors = context.intrinsics().constructors();
++    let array_proto = constructors.array().prototype_ref();
++    let array_constructor = constructors.array().constructor();
+     {
+         let borrowed = o.borrow();
+         let shape = &borrowed.properties().shape;
++        if !shape.with_prototype(|prototype| prototype == Some(array_proto)) {
++            return false;
++        }
+         let has_own_constructor = if let Some(shared) = shape.as_shared()
+             && shared.property_count() == 1
+         {
+@@ -1797,13 +1862,7 @@ fn is_default_array_species(o: &JsObject, context: &Context) -> bool {
+             return false;
+         }
+     }
+-    let constructors = context.intrinsics().constructors();
+-    let array_proto = constructors.array().prototype();
+-    if o.prototype().as_ref() != Some(&array_proto) {
+-        return false;
+-    }
+-    let array_constructor = constructors.array().constructor();
+-    if !own_data_property_is_object(&array_proto, &CONSTRUCTOR.into(), &array_constructor) {
++    if !own_data_property_is_object(array_proto, &CONSTRUCTOR.into(), &array_constructor) {
+         return false;
+     }
+     own_builtin_getter(
+@@ -4269,7 +4328,7 @@ impl Array {
+     /// numbers, booleans, `null` or `undefined` format into one buffer; others fall back.
+     #[inline(never)]
+     fn join_dense_fast_path(object: &JsObject, len: u64, separator: &JsString) -> Option<JsString> {
+-        if !object.is_array() || !has_ordinary_get_own_property(object) {
++        if !object.is_array() {
+             return None;
+         }
+         let len = usize::try_from(len).ok()?;
+@@ -4457,6 +4516,29 @@ impl Array {
+         args: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
++        // A dense array with an absent or string separator needs no ToObject clone or
++        // separator coercion; any other separator still runs the general path in spec order.
++        if let Some(joined) = this
++            .with_object(|o| {
++                if !o.is_array() {
++                    return None;
++                }
++                let separator = match args.get_or_undefined(0) {
++                    value if value.is_undefined() => js_string!(","),
++                    value => value.with_string(JsString::clone_ref)?,
++                };
++                let len = {
++                    let borrowed = o.borrow();
++                    let properties = borrowed.properties();
++                    let (_, length) = writable_own_length(properties)?;
++                    u64::from(length)
++                };
++                Self::join_dense_fast_path(o, len, &separator)
++            })
++            .flatten()
++        {
++            return Ok(joined.into());
++        }
+         // 1. Let O be ? ToObject(this value).
+         let o = this.to_object(context)?;
+         // 2. Let len be ? LengthOfArrayLike(O).
+@@ -4485,7 +4567,7 @@ impl Array {
+         len: usize,
+         sep: JsStr<'_>,
+     ) -> Option<(usize, bool)> {
+-        if !o.is_array() || !has_ordinary_get_own_property(o) {
++        if !o.is_array() {
+             return None;
+         }
+         let borrowed = o.borrow();
+@@ -5798,6 +5880,15 @@ impl Array {
+         args: &[JsValue],
+         context: &mut Context,
+     ) -> JsResult<JsValue> {
++        {
++            let context_ref: &Context = context;
++            if let Some(result) = this
++                .with_object(|o| slice_dense_simple(o, args, context_ref))
++                .flatten()
++            {
++                return Ok(result);
++            }
++        }
+         // 1. Let O be ? ToObject(this value).
+         let o = this.to_object(context)?;
+
+diff --git a/src/vm/opcode/get/function.rs b/src/vm/opcode/get/function.rs
+index b25ad53..24d4404 100644
+--- a/src/vm/opcode/get/function.rs
++++ b/src/vm/opcode/get/function.rs
+@@ -1,5 +1,6 @@
+ use crate::{
+     Context, JsObject, JsValue,
++    builtins::function::OrdinaryFunction,
+     vm::{
+         CodeBlock, CodeBlockFlags,
+         code_block::{active_script_or_module, create_function_object_fast},
+@@ -47,13 +48,13 @@ pub(crate) fn create_function_for_code(code: Gc<CodeBlock>, context: &mut Contex
+     let length: JsValue = code.length.into();
+     let environments = context.vm.frame().environments.snapshot_for_closure();
+     let realm = context.realm().clone();
+-    context.intrinsics().templates().function().create_function(
+-        code,
+-        environments,
+-        script_or_module,
+-        realm,
+-        vec![length, name],
+-    )
++    // Build through the template here so the five constructor arguments are not moved
++    // across the out-of-line template call for every closure.
++    let shape = context.intrinsics().templates().function().shape().clone();
++    let data = OrdinaryFunction::new(code, environments, script_or_module, realm);
++    #[cfg(ks_boa_counts)]
++    crate::ks_counts::objects(1);
++    JsObject::from_shared_shape_and_data_with_storage(shape, data, vec![length, name]).upcast()
+ }
+
+ impl Operation for GetFunction {
+diff --git a/src/vm/opcode/rest_parameter/mod.rs b/src/vm/opcode/rest_parameter/mod.rs
+index 8615cfc..67c11e5 100644
+--- a/src/vm/opcode/rest_parameter/mod.rs
++++ b/src/vm/opcode/rest_parameter/mod.rs
+@@ -23,10 +23,13 @@ fn take_rest_arguments(context: &mut Context) -> Option<(ThinVec<JsValue>, u32)>
+     };
+     let rest_count = argument_count - param_count + 1;
+     let start = args_end - rest_count;
+-
+-    let mut rest = ThinVec::with_capacity(rest_count);
+-    for value in context.vm.stack.stack.drain(start..args_end) {
+-        rest.push(value);
+-    }
++    let stack = &mut context.vm.stack.stack;
++    let rest = if rest_count == 1 {
++        // One rest argument: `remove` shifts the tail once and skips the drain adapter.
++        ThinVec::from([stack.remove(start)])
++    } else {
++        // `Drain` has an exact size hint, so `collect` reserves once and writes unchecked.
++        stack.drain(start..args_end).collect()
++    };
+     Some((rest, rest_count as u32))
+ }
