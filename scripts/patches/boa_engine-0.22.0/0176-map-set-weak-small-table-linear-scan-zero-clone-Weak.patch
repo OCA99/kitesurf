@@ -1,0 +1,1222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 18:26:53 +0000
+Subject: [PATCH] map,set,weak: small-table linear scan, zero-clone
+ WeakMap/WeakSet and fast forEach/iterators
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/map/map_iterator.rs | 120 ++++++++++++++--------
+ src/builtins/map/mod.rs          |  41 ++++----
+ src/builtins/map/ordered_map.rs  | 109 ++++++++++++++++++--
+ src/builtins/set/mod.rs          |  30 +++++-
+ src/builtins/set/ordered_set.rs  |  48 ++++++++-
+ src/builtins/set/set_iterator.rs |  96 +++++++++++------
+ src/builtins/weak_map/mod.rs     | 171 ++++++++++++++-----------------
+ src/builtins/weak_set/mod.rs     | 146 +++++++++++---------------
+ 8 files changed, 472 insertions(+), 289 deletions(-)
+
+diff --git a/src/builtins/map/map_iterator.rs b/src/builtins/map/map_iterator.rs
+index 487b806..bcba8a6 100644
+--- a/src/builtins/map/map_iterator.rs
++++ b/src/builtins/map/map_iterator.rs
+@@ -33,14 +33,19 @@ struct MapIteratorLock(JsObject<OrderedMap<JsValue>>);
+
+ impl MapIteratorLock {
+     fn new(js_object: JsObject<OrderedMap<JsValue>>) -> Self {
+-        js_object.borrow_mut().data_mut().lock();
++        js_object.borrow_mut().data_mut().lock_for_iteration();
+         Self(js_object)
+     }
++
++    /// Releases the map lock without waiting for garbage collection.
++    fn release(&self) {
++        self.0.borrow_mut().data_mut().unlock();
++    }
+ }
+
+ impl Finalize for MapIteratorLock {
+     fn finalize(&self) {
+-        self.0.borrow_mut().data_mut().unlock();
++        self.release();
+     }
+ }
+
+@@ -79,16 +84,34 @@ impl IntrinsicObject for MapIterator {
+ impl MapIterator {
+     #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+     pub(crate) fn direct_value(&mut self) -> Option<JsValue> {
+-        let entries = self.iterated_map.as_ref()?.0.try_borrow().ok()?;
+-        if matches!(self.iteration_kind, PropertyNameKind::KeyAndValue) {
++        let Self {
++            iterated_map,
++            cursor,
++            iteration_kind,
++        } = self;
++        if matches!(*iteration_kind, PropertyNameKind::KeyAndValue) {
+             return None;
+         }
+-        let (key, value) = entries.data().next_entry(&mut self.cursor)?;
+-        Some(if matches!(self.iteration_kind, PropertyNameKind::Key) {
+-            key.clone()
+-        } else {
+-            value.clone()
+-        })
++        let value = {
++            let lock = iterated_map.as_ref()?;
++            let entries = lock.0.try_borrow().ok()?;
++            entries
++                .data()
++                .next_entry(cursor)
++                .map(|(key, value)| {
++                    if matches!(*iteration_kind, PropertyNameKind::Key) {
++                        key.clone()
++                    } else {
++                        value.clone()
++                    }
++                })
++        };
++        if value.is_none() {
++            if let Some(lock) = iterated_map.take() {
++                lock.release();
++            }
++        }
++        value
+     }
+
+     pub(crate) fn is_key_and_value(&self) -> bool {
+@@ -105,11 +128,19 @@ impl MapIterator {
+         if !matches!(iteration_kind, PropertyNameKind::KeyAndValue) {
+             return None;
+         }
+-        let lock = iterated_map.as_ref()?;
+-        let (key, value) = {
++        let pair = {
++            let lock = iterated_map.as_ref()?;
+             let entries = lock.0.try_borrow().ok()?;
+-            let (key, value) = entries.data().next_entry(cursor)?;
+-            (key.clone(), value.clone())
++            entries
++                .data()
++                .next_entry(cursor)
++                .map(|(key, value)| (key.clone(), value.clone()))
++        };
++        let Some((key, value)) = pair else {
++            if let Some(lock) = iterated_map.take() {
++                lock.release();
++            }
++            return None;
+         };
+         Some(Array::create_array_from_pair(key, value, context).into())
+     }
+@@ -181,35 +212,42 @@ impl MapIterator {
+
+         let item_kind = map_iterator.iteration_kind;
+
+-        if let Some(obj) = map_iterator.iterated_map.take() {
+-            enum NextEntry {
+-                Key(JsValue),
+-                Value(JsValue),
+-                Pair(JsValue, JsValue),
+-            }
++        enum NextEntry {
++            Key(JsValue),
++            Value(JsValue),
++            Pair(JsValue, JsValue),
++        }
+
+-            let entry = {
+-                let entries = obj.0.borrow();
+-                let entries = entries.data();
+-                entries.next_entry(&mut map_iterator.cursor).map(|(key, value)| match item_kind {
+-                    PropertyNameKind::Key => NextEntry::Key(key.clone()),
+-                    PropertyNameKind::Value => NextEntry::Value(value.clone()),
+-                    PropertyNameKind::KeyAndValue => NextEntry::Pair(key.clone(), value.clone()),
+-                })
++        let entry = {
++            let Self {
++                iterated_map,
++                cursor,
++                ..
++            } = &mut *map_iterator;
++            let Some(lock) = iterated_map.as_ref() else {
++                return Ok(None);
+             };
+-            if let Some(entry) = entry {
+-                let item = match entry {
+-                    NextEntry::Key(key) => key,
+-                    NextEntry::Value(value) => value,
+-                    NextEntry::Pair(key, value) => {
+-                        Array::create_array_from_pair(key, value, context).into()
+-                    }
+-                };
+-                map_iterator.iterated_map = Some(obj);
+-                return Ok(Some(item));
++            let entries = lock.0.borrow();
++            let entries = entries.data();
++            entries.next_entry(cursor).map(|(key, value)| match item_kind {
++                PropertyNameKind::Key => NextEntry::Key(key.clone()),
++                PropertyNameKind::Value => NextEntry::Value(value.clone()),
++                PropertyNameKind::KeyAndValue => NextEntry::Pair(key.clone(), value.clone()),
++            })
++        };
++        let Some(entry) = entry else {
++            if let Some(lock) = map_iterator.iterated_map.take() {
++                lock.release();
+             }
+-        }
+-
+-        Ok(None)
++            return Ok(None);
++        };
++        let item = match entry {
++            NextEntry::Key(key) => key,
++            NextEntry::Value(value) => value,
++            NextEntry::Pair(key, value) => {
++                Array::create_array_from_pair(key, value, context).into()
++            }
++        };
++        Ok(Some(item))
+     }
+ }
+diff --git a/src/builtins/map/mod.rs b/src/builtins/map/mod.rs
+index 8bfc60d..6b4952a 100644
+--- a/src/builtins/map/mod.rs
++++ b/src/builtins/map/mod.rs
+@@ -390,11 +390,27 @@ fn map_get_or_insert_computed_call(
+ #[inline(never)]
+ fn map_for_each_call(
+     callback: &JsObject,
+-    this_arg: JsValue,
++    this_arg: &JsValue,
+     arguments: [JsValue; 3],
+     context: &mut Context,
+ ) -> JsResult<()> {
+-    callback.call_with_owned_args(this_arg, arguments, context)?;
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    {
++        if callback.ks_simple_plan_active()
++            && callback
++                .ks_try_call_simple_plan(this_arg, &arguments, context)
++                .is_some()
++        {
++            return Ok(());
++        }
++        if callback
++            .ks_try_call_small_scalar_plan(this_arg, &arguments, context)
++            .is_some()
++        {
++            return Ok(());
++        }
++    }
++    callback.call_with_owned_args(this_arg.clone(), arguments, context)?;
+     Ok(())
+ }
+
+@@ -880,7 +896,7 @@ impl Map {
+                 };
+                 [value.clone(), key.clone(), map_value.clone()]
+             };
+-            map_for_each_call(&callback, this_arg.clone(), arguments, context)?;
++            map_for_each_call(&callback, this_arg, arguments, context)?;
+         }
+
+         // 6. Return undefined.
+@@ -992,7 +1008,7 @@ impl Map {
+                 // 5. Let p be the Record { [[Key]]: key, [[Value]]: value }.
+                 // 6. Append p to M.[[MapData]].
+                 let key = canonicalize_keyed_collection_key_ref(key);
+-                map.insert(key.clone(), value.clone());
++                map.insert_borrowed(key, value.clone());
+
+                 // 7. Return value.
+                 Some(value.clone())
+@@ -1282,16 +1298,6 @@ fn fill_map_from_map(target: &mut OrderedMap<JsValue>, source: &JsObject) -> boo
+     true
+ }
+
+-/// Kitesurf: whether `object` is a dense array holding at least two elements.
+-#[inline]
+-fn is_dense_pair_array(object: &JsObject) -> bool {
+-    if !object.is_array() {
+-        return false;
+-    }
+-    let borrowed = object.borrow();
+-    dense_length(&borrowed.properties().indexed_properties).is_some_and(|len| len >= 2)
+-}
+-
+ /// Kitesurf: the `[key, value]` pair of a dense array with at least two elements.
+ #[inline]
+ fn dense_pair_values(object: &JsObject) -> Option<(JsValue, JsValue)> {
+@@ -1335,15 +1341,10 @@ fn fill_map_from_dense_array(target: &mut OrderedMap<JsValue>, array: &JsObject)
+     let IndexedProperties::DenseElement(elements) = &*properties.indexed_properties else {
+         return false;
+     };
+-    if !elements
+-        .iter()
+-        .all(|value| value.with_object(is_dense_pair_array).unwrap_or(false))
+-    {
+-        return false;
+-    }
+     target.reserve(len);
+     for item in elements.iter() {
+         let Some((key, value)) = item.with_object(dense_pair_values).flatten() else {
++            target.clear_entries();
+             return false;
+         };
+         let key = if key.is_negative_zero() {
+diff --git a/src/builtins/map/ordered_map.rs b/src/builtins/map/ordered_map.rs
+index 7674d9d..f636a94 100644
+--- a/src/builtins/map/ordered_map.rs
++++ b/src/builtins/map/ordered_map.rs
+@@ -126,6 +126,10 @@ fn hash_key<H: Hasher>(key: &JsValue, state: &mut H) {
+         state.write_u32(integer as u32);
+         return;
+     }
++    if key.is_string() {
++        hash_key_string(key, state);
++        return;
++    }
+     if let Some(number) = key.as_number() {
+         if (number as i32) as f64 == number {
+             state.write_u32(number as i32 as u32);
+@@ -139,12 +143,15 @@ fn hash_key<H: Hasher>(key: &JsValue, state: &mut H) {
+     hash_key_heap(key, state);
+ }
+
+-/// Kitesurf: string, object and other key hashing kept out of the inlined primitive path.
++/// Kitesurf: string key hashing kept out of the inlined primitive path.
++#[inline(never)]
++fn hash_key_string<H: Hasher>(key: &JsValue, state: &mut H) {
++    let _ = key.with_string(|string| hash_string(string, state));
++}
++
++/// Kitesurf: object, symbol and bigint key hashing kept out of the inlined path.
+ #[inline(never)]
+ fn hash_key_heap<H: Hasher>(key: &JsValue, state: &mut H) {
+-    if key.with_string(|string| hash_string(string, state)).is_some() {
+-        return;
+-    }
+     if key.with_object(|object| object.hash(state)).is_some() {
+         return;
+     }
+@@ -160,20 +167,39 @@ fn same_value_zero(a: &JsValue, b: &JsValue) -> bool {
+             None => b.as_number().is_some_and(|y| f64::from(x) == y),
+         };
+     }
++    if a.is_string() {
++        return a.with_string(|x| b.with_string(|y| x == y)).flatten() == Some(true);
++    }
+     if let Some(x) = a.as_number() {
+         return b
+             .as_number()
+             .is_some_and(|y| x == y || (x.is_nan() && y.is_nan()));
+     }
+-    if let Some(result) = a.with_string(|x| b.with_string(|y| x == y)) {
+-        return result == Some(true);
+-    }
+     if let Some(result) = a.with_object(|x| b.with_object(|y| JsObject::equals(x, y))) {
+         return result == Some(true);
+     }
+     same_value_zero_rest(a, b)
+ }
+
++/// Kitesurf: maps at most this many entries scan linearly instead of hashing.
++pub(crate) const SMALL_LINEAR_LIMIT: usize = 8;
++
++/// Kitesurf: find a live key in a small map without hashing.
++#[inline]
++pub(crate) fn small_key_index<V>(
++    map: &IndexMap<MapKey, V, CachedRandomState>,
++    key: &JsValue,
++) -> Option<usize> {
++    for index in 0..map.len() {
++        if let Some((MapKey::Key(stored), _)) = map.get_index(index)
++            && same_value_zero(stored, key)
++        {
++            return Some(index);
++        }
++    }
++    None
++}
++
+ /// `SameValueZero` for booleans, nullish values, symbols and bigints.
+ #[inline(never)]
+ fn same_value_zero_rest(a: &JsValue, b: &JsValue) -> bool {
+@@ -395,6 +421,18 @@ impl<V> OrderedMap<V> {
+
+     /// Inserts borrowing `key` into a map that has no placeholders to compact.
+     pub(crate) fn insert_borrowed_fresh(&mut self, key: &JsValue, value: V) {
++        if self.map.is_empty() {
++            self.map.insert(MapKey::Key(key.clone()), value);
++            return;
++        }
++        if self.map.len() <= SMALL_LINEAR_LIMIT
++            && let Some(index) = small_key_index(&self.map, key)
++        {
++            if let Some((_, slot)) = self.map.get_index_mut(index) {
++                *slot = value;
++            }
++            return;
++        }
+         let key_ref = MapKeyRef(key);
+         let hash = self.map.hasher().hash_one(&key_ref);
+         match self.map.raw_entry_mut_v1().from_key_hashed_nocheck(hash, &key_ref) {
+@@ -410,6 +448,18 @@ impl<V> OrderedMap<V> {
+     /// Inserts an owned key, moving it into the table when it is new.
+     pub(crate) fn insert_owned(&mut self, key: JsValue, value: V) {
+         self.maybe_compact();
++        if self.map.is_empty() {
++            self.map.insert(MapKey::Key(key), value);
++            return;
++        }
++        if self.map.len() <= SMALL_LINEAR_LIMIT
++            && let Some(index) = small_key_index(&self.map, &key)
++        {
++            if let Some((_, slot)) = self.map.get_index_mut(index) {
++                *slot = value;
++            }
++            return;
++        }
+         let key_ref = MapKeyRef(&key);
+         let hash = self.map.hasher().hash_one(&key_ref);
+         match self.map.raw_entry_mut_v1().from_key_hashed_nocheck(hash, &key_ref) {
+@@ -443,6 +493,28 @@ impl<V> OrderedMap<V> {
+         self.empty_count = 0;
+     }
+
++    /// Kitesurf: drop placeholders retained for iteration before reusing the map.
++    pub(crate) fn clear_entries(&mut self) {
++        self.map.clear();
++        self.empty_count = 0;
++    }
++
++    /// Kitesurf: drop placeholders when idle, then lock the map for iteration.
++    pub(crate) fn lock_for_iteration(&mut self) {
++        if self.lock == 0 && self.empty_count != 0 {
++            self.compact();
++        }
++        self.lock();
++    }
++
++    #[inline]
++    fn lookup_index(&self, key: &JsValue) -> Option<usize> {
++        if self.map.len() <= SMALL_LINEAR_LIMIT {
++            return small_key_index(&self.map, key);
++        }
++        self.map.get_index_of(&MapKeyRef(key))
++    }
++
+     /// Removes all elements from the map and resets the counter of
+     /// empty entries.
+     pub fn clear(&mut self) {
+@@ -459,7 +531,11 @@ impl<V> OrderedMap<V> {
+     ///
+     /// Computes in **O(1)** time (average).
+     pub fn get(&self, key: &JsValue) -> Option<&V> {
+-        self.map.get(&MapKeyRef(key))
++        let index = self.lookup_index(key)?;
++        match self.map.get_index(index)? {
++            (MapKey::Key(_), value) => Some(value),
++            _ => None,
++        }
+     }
+
+     /// Return a mutable reference to the value stored for `key`, if it is present,
+@@ -467,6 +543,13 @@ impl<V> OrderedMap<V> {
+     ///
+     /// Computes in **O(1)** time (average).
+     pub fn get_mut(&mut self, key: &JsValue) -> Option<&mut V> {
++        if self.map.len() <= SMALL_LINEAR_LIMIT {
++            let index = small_key_index(&self.map, key)?;
++            return self
++                .map
++                .get_index_mut(index)
++                .and_then(|(key, value)| matches!(key, MapKey::Key(_)).then_some(value));
++        }
+         self.map.get_mut(&MapKeyRef(key))
+     }
+
+@@ -513,6 +596,9 @@ impl<V> OrderedMap<V> {
+     /// Computes in **O(1)** time (average).
+     #[must_use]
+     pub fn contains_key(&self, key: &JsValue) -> bool {
++        if self.map.len() <= SMALL_LINEAR_LIMIT {
++            return small_key_index(&self.map, key).is_some();
++        }
+         self.map.contains_key(&MapKeyRef(key))
+     }
+
+@@ -556,7 +642,10 @@ impl<V: Default> OrderedMap<V> {
+     /// Kitesurf: remove by swapping in a placeholder, avoiding an O(n) shift of later entries.
+     #[inline(never)]
+     fn remove_tombstone(&mut self, key: &JsValue) -> Option<V> {
+-        let index = self.map.get_index_of(&MapKeyRef(key))?;
++        let index = self.lookup_index(key)?;
++        if self.lock == 0 && self.map.len() == 1 {
++            return self.map.swap_remove_index(index).map(|(_, value)| value);
++        }
+         self.map
+             .insert(MapKey::Empty(self.empty_count), V::default());
+         self.empty_count += 1;
+@@ -568,7 +657,7 @@ pub(crate) struct MapLock<'a, V: Trace + 'static>(&'a JsObject<OrderedMap<V>>);
+
+ impl<'a, V: Trace + 'static> MapLock<'a, V> {
+     pub(crate) fn new(js_object: &'a JsObject<OrderedMap<V>>) -> Self {
+-        js_object.borrow_mut().data_mut().lock();
++        js_object.borrow_mut().data_mut().lock_for_iteration();
+         Self(js_object)
+     }
+ }
+diff --git a/src/builtins/set/mod.rs b/src/builtins/set/mod.rs
+index 4af330a..14f4669 100644
+--- a/src/builtins/set/mod.rs
++++ b/src/builtins/set/mod.rs
+@@ -26,7 +26,7 @@ use crate::{
+     builtins::{
+         Array, BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject,
+         array::ArrayIterator, canonicalize_keyed_collection_key,
+-        canonicalize_keyed_collection_key_ref, set::ordered_set::SetLock,
++        set::ordered_set::SetLock,
+     },
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+     error::JsNativeError,
+@@ -314,7 +314,11 @@ fn fill_set_from_dense_array(target: &mut OrderedSet, array: &JsObject) -> bool
+         }
+         IndexedProperties::DenseElement(elements) => {
+             for value in elements.iter() {
+-                let key = canonicalize_keyed_collection_key_ref(value);
++                let key = if value.is_negative_zero() {
++                    POSITIVE_ZERO
++                } else {
++                    value
++                };
+                 target.add_borrowed_fresh(key);
+             }
+         }
+@@ -486,12 +490,28 @@ impl BuiltInConstructor for Set {
+ #[inline(never)]
+ fn set_for_each_call(
+     callback: &JsObject,
+-    this_arg: JsValue,
++    this_arg: &JsValue,
+     arguments: [JsValue; 3],
+     context: &mut Context,
+ ) -> JsResult<()> {
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    {
++        if callback.ks_simple_plan_active()
++            && callback
++                .ks_try_call_simple_plan(this_arg, &arguments, context)
++                .is_some()
++        {
++            return Ok(());
++        }
++        if callback
++            .ks_try_call_small_scalar_plan(this_arg, &arguments, context)
++            .is_some()
++        {
++            return Ok(());
++        }
++    }
+     callback
+-        .call_with_owned_args(this_arg, arguments, context)
++        .call_with_owned_args(this_arg.clone(), arguments, context)
+         .map(|_| ())
+ }
+
+@@ -1074,7 +1094,7 @@ impl Set {
+                 break;
+             };
+             let arguments = [value.clone(), value, set_value.clone()];
+-            set_for_each_call(&callback_fn, this_arg.clone(), arguments, context)?;
++            set_for_each_call(&callback_fn, this_arg, arguments, context)?;
+         }
+
+         // 8. Return undefined.
+diff --git a/src/builtins/set/ordered_set.rs b/src/builtins/set/ordered_set.rs
+index 984fd64..e70f6d0 100644
+--- a/src/builtins/set/ordered_set.rs
++++ b/src/builtins/set/ordered_set.rs
+@@ -2,7 +2,9 @@
+
+ use crate::{
+     JsData, JsValue,
+-    builtins::map::ordered_map::{CachedRandomState, MapKey, MapKeyRef},
++    builtins::map::ordered_map::{
++        CachedRandomState, MapKey, MapKeyRef, SMALL_LINEAR_LIMIT, small_key_index,
++    },
+     object::JsObject,
+ };
+ use boa_gc::{Finalize, Trace, custom_trace};
+@@ -111,6 +113,15 @@ impl OrderedSet {
+
+     /// Inserts borrowing `value` into a set that has no placeholders to compact.
+     pub(crate) fn add_borrowed_fresh(&mut self, value: &JsValue) -> bool {
++        if self.inner.is_empty() {
++            self.inner.insert(MapKey::Key(value.clone()), ());
++            return true;
++        }
++        if self.inner.len() <= SMALL_LINEAR_LIMIT
++            && small_key_index(&self.inner, value).is_some()
++        {
++            return false;
++        }
+         let key_ref = MapKeyRef(value);
+         let hash = self.inner.hasher().hash_one(&key_ref);
+         match self.inner.raw_entry_mut_v1().from_key_hashed_nocheck(hash, &key_ref) {
+@@ -125,6 +136,15 @@ impl OrderedSet {
+     /// Inserts an owned value, moving it into the set when it is new.
+     pub(crate) fn add_owned(&mut self, value: JsValue) -> bool {
+         self.maybe_compact();
++        if self.inner.is_empty() {
++            self.inner.insert(MapKey::Key(value), ());
++            return true;
++        }
++        if self.inner.len() <= SMALL_LINEAR_LIMIT
++            && small_key_index(&self.inner, &value).is_some()
++        {
++            return false;
++        }
+         let key_ref = MapKeyRef(&value);
+         let hash = self.inner.hasher().hash_one(&key_ref);
+         match self.inner.raw_entry_mut_v1().from_key_hashed_nocheck(hash, &key_ref) {
+@@ -158,14 +178,25 @@ impl OrderedSet {
+     /// Kitesurf: delete by swapping in a placeholder, avoiding an O(n) shift of later entries.
+     #[inline(never)]
+     fn delete_tombstone(&mut self, value: &JsValue) -> bool {
+-        let Some(index) = self.inner.get_index_of(&MapKeyRef(value)) else {
++        let Some(index) = self.lookup_index(value) else {
+             return false;
+         };
++        if self.lock == 0 && self.inner.len() == 1 {
++            return self.inner.swap_remove_index(index).is_some();
++        }
+         self.inner.insert(MapKey::Empty(self.empty_count), ());
+         self.empty_count += 1;
+         self.inner.swap_remove_index(index).is_some()
+     }
+
++    #[inline]
++    fn lookup_index(&self, value: &JsValue) -> Option<usize> {
++        if self.inner.len() <= SMALL_LINEAR_LIMIT {
++            return small_key_index(&self.inner, value);
++        }
++        self.inner.get_index_of(&MapKeyRef(value))
++    }
++
+     /// Kitesurf: drop placeholders once no live cursor depends on their positions.
+     #[inline(never)]
+     fn compact(&mut self) {
+@@ -173,6 +204,14 @@ impl OrderedSet {
+         self.empty_count = 0;
+     }
+
++    /// Kitesurf: drop placeholders when idle, then lock the set for iteration.
++    pub(crate) fn lock_for_iteration(&mut self) {
++        if self.lock == 0 && self.empty_count != 0 {
++            self.compact();
++        }
++        self.lock();
++    }
++
+     /// Removes all elements in the set, while preserving its capacity.
+     #[inline(never)]
+     pub fn clear(&mut self) {
+@@ -191,6 +230,9 @@ impl OrderedSet {
+     /// Computes in **O(n)** time (average).
+     #[must_use]
+     pub fn contains(&self, value: &JsValue) -> bool {
++        if self.inner.len() <= SMALL_LINEAR_LIMIT {
++            return small_key_index(&self.inner, value).is_some();
++        }
+         self.inner.contains_key(&MapKeyRef(value))
+     }
+
+@@ -246,7 +288,7 @@ pub(crate) struct SetLock<'a>(&'a JsObject<OrderedSet>);
+
+ impl<'a> SetLock<'a> {
+     pub(crate) fn new(js_object: &'a JsObject<OrderedSet>) -> Self {
+-        js_object.borrow_mut().data_mut().lock();
++        js_object.borrow_mut().data_mut().lock_for_iteration();
+         Self(js_object)
+     }
+ }
+diff --git a/src/builtins/set/set_iterator.rs b/src/builtins/set/set_iterator.rs
+index cab205d..f4cd57f 100644
+--- a/src/builtins/set/set_iterator.rs
++++ b/src/builtins/set/set_iterator.rs
+@@ -33,14 +33,19 @@ struct SetIteratorLock(JsObject<OrderedSet>);
+
+ impl SetIteratorLock {
+     fn new(js_object: JsObject<OrderedSet>) -> Self {
+-        js_object.borrow_mut().data_mut().lock();
++        js_object.borrow_mut().data_mut().lock_for_iteration();
+         Self(js_object)
+     }
++
++    /// Releases the set lock without waiting for garbage collection.
++    fn release(&self) {
++        self.0.borrow_mut().data_mut().unlock();
++    }
+ }
+
+ impl Finalize for SetIteratorLock {
+     fn finalize(&self) {
+-        self.0.borrow_mut().data_mut().unlock();
++        self.release();
+     }
+ }
+
+@@ -79,11 +84,25 @@ impl IntrinsicObject for SetIterator {
+ impl SetIterator {
+     #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+     pub(crate) fn direct_value(&mut self) -> Option<JsValue> {
+-        let entries = self.iterated_set.as_ref()?.0.try_borrow().ok()?;
+-        if matches!(self.iteration_kind, PropertyNameKind::KeyAndValue) {
++        let Self {
++            iterated_set,
++            cursor,
++            iteration_kind,
++        } = self;
++        if matches!(*iteration_kind, PropertyNameKind::KeyAndValue) {
+             return None;
+         }
+-        entries.data().next_entry(&mut self.cursor).cloned()
++        let value = {
++            let lock = iterated_set.as_ref()?;
++            let entries = lock.0.try_borrow().ok()?;
++            entries.data().next_entry(cursor).cloned()
++        };
++        if value.is_none() {
++            if let Some(lock) = iterated_set.take() {
++                lock.release();
++            }
++        }
++        value
+     }
+
+     pub(crate) fn is_key_and_value(&self) -> bool {
+@@ -100,10 +119,16 @@ impl SetIterator {
+         if !matches!(iteration_kind, PropertyNameKind::KeyAndValue) {
+             return None;
+         }
+-        let lock = iterated_set.as_ref()?;
+         let element = {
++            let lock = iterated_set.as_ref()?;
+             let entries = lock.0.try_borrow().ok()?;
+-            entries.data().next_entry(cursor)?.clone()
++            entries.data().next_entry(cursor).cloned()
++        };
++        let Some(element) = element else {
++            if let Some(lock) = iterated_set.take() {
++                lock.release();
++            }
++            return None;
+         };
+         Some(Array::create_array_from_pair(element.clone(), element, context).into())
+     }
+@@ -178,32 +203,41 @@ impl SetIterator {
+
+         let item_kind = set_iterator.iteration_kind;
+
+-        if let Some(obj) = set_iterator.iterated_set.take() {
+-            enum NextElement {
+-                Single(JsValue),
+-                Pair(JsValue, JsValue),
+-            }
++        enum NextElement {
++            Single(JsValue),
++            Pair(JsValue, JsValue),
++        }
+
+-            let element = {
+-                let entries = obj.0.borrow();
+-                let entries = entries.data();
+-                entries.next_entry(&mut set_iterator.cursor).map(|element| match item_kind {
+-                    PropertyNameKind::KeyAndValue => NextElement::Pair(element.clone(), element.clone()),
+-                    _ => NextElement::Single(element.clone()),
+-                })
++        let element = {
++            let Self {
++                iterated_set,
++                cursor,
++                ..
++            } = &mut *set_iterator;
++            let Some(lock) = iterated_set.as_ref() else {
++                return Ok(None);
+             };
+-            if let Some(element) = element {
+-                let item = match element {
+-                    NextElement::Single(element) => element,
+-                    NextElement::Pair(first, second) => {
+-                        Array::create_array_from_pair(first, second, context).into()
+-                    }
+-                };
+-                set_iterator.iterated_set = Some(obj);
+-                return Ok(Some(item));
++            let entries = lock.0.borrow();
++            let entries = entries.data();
++            entries.next_entry(cursor).map(|element| match item_kind {
++                PropertyNameKind::KeyAndValue => {
++                    NextElement::Pair(element.clone(), element.clone())
++                }
++                _ => NextElement::Single(element.clone()),
++            })
++        };
++        let Some(element) = element else {
++            if let Some(lock) = set_iterator.iterated_set.take() {
++                lock.release();
+             }
+-        }
+-
+-        Ok(None)
++            return Ok(None);
++        };
++        let item = match element {
++            NextElement::Single(element) => element,
++            NextElement::Pair(first, second) => {
++                Array::create_array_from_pair(first, second, context).into()
++            }
++        };
++        Ok(Some(item))
+     }
+ }
+diff --git a/src/builtins/weak_map/mod.rs b/src/builtins/weak_map/mod.rs
+index 1c5cc28..6661f4f 100644
+--- a/src/builtins/weak_map/mod.rs
++++ b/src/builtins/weak_map/mod.rs
+@@ -8,12 +8,13 @@
+ //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/WeakMap
+
+ use crate::{
+-    Context, JsArgs, JsResult, JsString, JsValue,
++    Context, JsArgs, JsError, JsResult, JsString, JsValue,
+     builtins::{
+         BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject,
+         map::add_entries_from_iterable,
+     },
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
++    error::JsNativeError,
+     js_error, js_string,
+     object::{ErasedVTableObject, JsObject, internal_methods::get_prototype_from_constructor},
+     property::Attribute,
+@@ -23,6 +24,13 @@ use crate::{
+ };
+ use boa_gc::{Finalize, Trace};
+
++/// Kitesurf: cold `WeakMap` TypeError construction keeps hot paths small.
++#[cold]
++#[inline(never)]
++fn weak_map_type_error(message: &'static str) -> JsError {
++    JsNativeError::typ().with_message(message).into()
++}
++
+ pub(crate) type NativeWeakMap = boa_gc::WeakMap<ErasedVTableObject, JsValue>;
+
+ #[derive(Debug, Trace, Finalize)]
+@@ -133,31 +141,25 @@ impl WeakMap {
+         args: &[JsValue],
+         _context: &mut Context,
+     ) -> JsResult<JsValue> {
++        const ERROR: &str = "WeakMap.prototype.delete: expected 'this' to be a WeakMap object";
++        let key = args.get_or_undefined(0);
+         // 1. Let M be the this value.
+         // 2. Perform ? RequireInternalSlot(M, [[WeakMapData]]).
+-        let object = this.as_object();
+-        let mut map = object
+-            .as_ref()
+-            .and_then(JsObject::downcast_mut::<NativeWeakMap>)
+-            .ok_or_else(|| {
+-                js_error!(TypeError:
+-                    "WeakMap.prototype.delete: expected 'this' to be a WeakMap object",
+-                )
+-            })?;
+-
+-        // 3. Let entries be M.[[WeakMapData]].
+-        // 4. If key is not an Object, return false.
+-        let Some(key) = args.get_or_undefined(0).as_object() else {
+-            return Ok(false.into());
++        let Some(result) = this.with_object(|obj| {
++            let Some(mut map) = obj.downcast_mut::<NativeWeakMap>() else {
++                return Err(weak_map_type_error(ERROR));
++            };
++            // 3. Let entries be M.[[WeakMapData]].
++            // 4. If key is not an Object, return false.
++            let removed = key
++                .with_object(|key| map.remove(key.inner()))
++                .unwrap_or(false);
++            // 5-6. Remove the entry when present and report whether it was.
++            Ok(removed.into())
++        }) else {
++            return Err(weak_map_type_error(ERROR));
+         };
+-
+-        // 5. For each Record { [[Key]], [[Value]] } p of entries, do
+-        // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, then
+-        // i. Set p.[[Key]] to empty.
+-        // ii. Set p.[[Value]] to empty.
+-        // iii. Return true.
+-        // 6. Return false.
+-        Ok(map.remove(key.inner()).into())
++        result
+     }
+
+     /// `WeakMap.prototype.get ( key )`
+@@ -173,33 +175,26 @@ impl WeakMap {
+         args: &[JsValue],
+         _context: &mut Context,
+     ) -> JsResult<JsValue> {
++        const ERROR: &str = "WeakMap.prototype.get: expected 'this' to be a WeakMap object";
++        let key = args.get_or_undefined(0);
+         // 1. Let M be the this value.
+         // 2. Perform ? RequireInternalSlot(M, [[WeakMapData]]).
+-        let object = this.as_object();
+-        let map = object
+-            .as_ref()
+-            .and_then(JsObject::downcast_ref::<NativeWeakMap>)
+-            .ok_or_else(|| {
+-                js_error!(TypeError:
+-                    "WeakMap.prototype.get: expected 'this' to be a WeakMap object")
+-            })?;
+-
+-        // 3. Let entries be M.[[WeakMapData]].
+-        // 4. If key is not an Object, return undefined.
+-        let Some(key) = args.get_or_undefined(0).as_object() else {
+-            return Ok(JsValue::undefined());
++        let Some(result) = this.with_object(|obj| {
++            let Some(map) = obj.downcast_ref::<NativeWeakMap>() else {
++                return Err(weak_map_type_error(ERROR));
++            };
++            // 3-6. Return the entry value when key is an object, else undefined.
++            let found = key
++                .with_object(|key| {
++                    let entry = map.get(key.inner())?;
++                    Some(entry.value()?.clone())
++                })
++                .flatten();
++            Ok(found.unwrap_or_else(JsValue::undefined))
++        }) else {
++            return Err(weak_map_type_error(ERROR));
+         };
+-
+-        // 5. For each Record { [[Key]], [[Value]] } p of entries, do
+-        // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
+-        // 6. Return undefined.
+-        if let Some(entry) = map.get(key.inner())
+-            && let Some(val) = entry.value()
+-        {
+-            Ok(val.clone())
+-        } else {
+-            Ok(JsValue::undefined())
+-        }
++        result
+     }
+
+     /// `WeakMap.prototype.has ( key )`
+@@ -215,27 +210,23 @@ impl WeakMap {
+         args: &[JsValue],
+         _context: &mut Context,
+     ) -> JsResult<JsValue> {
++        const ERROR: &str = "WeakMap.prototype.has: expected 'this' to be a WeakMap object";
++        let key = args.get_or_undefined(0);
+         // 1. Let M be the this value.
+         // 2. Perform ? RequireInternalSlot(M, [[WeakMapData]]).
+-        let object = this.as_object();
+-        let map = object
+-            .as_ref()
+-            .and_then(JsObject::downcast_ref::<NativeWeakMap>)
+-            .ok_or_else(|| {
+-                js_error!(TypeError:
+-                    "WeakMap.prototype.has: expected 'this' to be a WeakMap object")
+-            })?;
+-
+-        // 3. Let entries be M.[[WeakMapData]].
+-        // 4. If key is not an Object, return false.
+-        let Some(key) = args.get_or_undefined(0).as_object() else {
+-            return Ok(false.into());
++        let Some(result) = this.with_object(|obj| {
++            let Some(map) = obj.downcast_ref::<NativeWeakMap>() else {
++                return Err(weak_map_type_error(ERROR));
++            };
++            // 3-6. Report membership when key is an object, else false.
++            let present = key
++                .with_object(|key| map.contains_key(key.inner()))
++                .unwrap_or(false);
++            Ok(present.into())
++        }) else {
++            return Err(weak_map_type_error(ERROR));
+         };
+-
+-        // 5. For each Record { [[Key]], [[Value]] } p of entries, do
+-        // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return true.
+-        // 6. Return false.
+-        Ok(map.contains_key(key.inner()).into())
++        result
+     }
+
+     /// `WeakMap.prototype.set ( key, value )`
+@@ -251,37 +242,31 @@ impl WeakMap {
+         args: &[JsValue],
+         _context: &mut Context,
+     ) -> JsResult<JsValue> {
++        const ERROR: &str = "WeakMap.prototype.set: expected 'this' to be a WeakMap object";
++        let key_value = args.get_or_undefined(0);
++        let value = args.get_or_undefined(1);
+         // 1. Let M be the this value.
+         // 2. Perform ? RequireInternalSlot(M, [[WeakMapData]]).
+-        let object = this.as_object();
+-        let mut map = object
+-            .as_ref()
+-            .and_then(JsObject::downcast_mut::<NativeWeakMap>)
+-            .ok_or_else(|| {
+-                js_error!(TypeError:
+-                    "WeakMap.prototype.set: expected 'this' to be a WeakMap object")
+-            })?;
+-
+-        // 3. Let entries be M.[[WeakMapData]].
+-        // 4. If key is not an Object, throw a TypeError exception.
+-        let key = args.get_or_undefined(0);
+-        let Some(key) = key.as_object() else {
+-            return Err(js_error!(TypeError:
+-                "WeakMap.set: expected target argument of type `object`, got target of type `{}`",
+-                key.type_of()
+-            ));
++        let Some(result) = this.with_object(|obj| {
++            let Some(mut map) = obj.downcast_mut::<NativeWeakMap>() else {
++                return Err(weak_map_type_error(ERROR));
++            };
++            // 3-4. Require an object key.
++            let inserted = key_value.with_object(|key| {
++                map.insert(key.inner(), value.clone());
++            });
++            if inserted.is_none() {
++                return Err(js_error!(TypeError:
++                    "WeakMap.set: expected target argument of type `object`, got target of type `{}`",
++                    key_value.type_of()
++                ));
++            }
++            // 5-8. Update or append the ephemeron and return M.
++            Ok(this.clone())
++        }) else {
++            return Err(weak_map_type_error(ERROR));
+         };
+-
+-        // 5. For each Record { [[Key]], [[Value]] } p of entries, do
+-        // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, then
+-        // i. Set p.[[Value]] to value.
+-        // ii. Return M.
+-        // 6. Let p be the Record { [[Key]]: key, [[Value]]: value }.
+-        // 7. Append p to entries.
+-        map.insert(key.inner(), args.get_or_undefined(1).clone());
+-
+-        // 8. Return M.
+-        Ok(this.clone())
++        result
+     }
+
+     /// `WeakMap.prototype.getOrInsert ( key, value )`
+diff --git a/src/builtins/weak_set/mod.rs b/src/builtins/weak_set/mod.rs
+index 65527c8..1bb0cdd 100644
+--- a/src/builtins/weak_set/mod.rs
++++ b/src/builtins/weak_set/mod.rs
+@@ -8,7 +8,7 @@
+ //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/WeakSet
+
+ use crate::{
+-    Context, JsArgs, JsResult, JsString, JsValue,
++    Context, JsArgs, JsError, JsResult, JsString, JsValue,
+     builtins::{BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject},
+     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+     error::JsNativeError,
+@@ -19,12 +19,19 @@ use crate::{
+     string::StaticJsStrings,
+     symbol::JsSymbol,
+ };
+-use boa_gc::{Finalize, GcRefMut, Trace};
++use boa_gc::{Finalize, Trace};
+
+ use super::iterable::{IteratorHint, IteratorRecord};
+
+ pub(crate) type NativeWeakSet = boa_gc::WeakMap<ErasedVTableObject, ()>;
+
++/// Kitesurf: cold `WeakSet` TypeError construction keeps hot paths small.
++#[cold]
++#[inline(never)]
++fn weak_set_type_error(message: &'static str) -> JsError {
++    JsNativeError::typ().with_message(message).into()
++}
++
+ #[derive(Debug, Trace, Finalize)]
+ pub(crate) struct WeakSet;
+
+@@ -169,38 +176,6 @@ impl WeakSet {
+         Ok(())
+     }
+
+-    /// Requires `object` to be a `WeakSet` object.
+-    #[inline(never)]
+-    fn require_weak_set_mut<'a>(
+-        object: Option<&'a JsObject>,
+-        message: &'static str,
+-    ) -> JsResult<GcRefMut<'a, NativeWeakSet>> {
+-        object
+-            .and_then(JsObject::downcast_mut::<NativeWeakSet>)
+-            .ok_or_else(|| JsNativeError::typ().with_message(message).into())
+-    }
+-
+-    /// Requires `object` to be a `WeakSet` object.
+-    #[inline(never)]
+-    fn require_weak_set_ref<'a>(
+-        object: Option<&'a JsObject>,
+-        message: &'static str,
+-    ) -> JsResult<boa_gc::GcRef<'a, NativeWeakSet>> {
+-        object
+-            .and_then(JsObject::downcast_ref::<NativeWeakSet>)
+-            .ok_or_else(|| JsNativeError::typ().with_message(message).into())
+-    }
+-
+-    /// Requires `value` to be an object.
+-    #[inline(never)]
+-    fn require_object_arg(value: &JsValue) -> JsResult<JsObject> {
+-        value.as_object().ok_or_else(|| {
+-            js_error!(TypeError:
+-                "WeakSet.add: expected target argument of type `object`, got target of type `{}`",
+-                value.type_of())
+-        })
+-    }
+-
+     /// Inserts `value` into `set` when it is not already present.
+     #[inline(never)]
+     fn insert_if_absent(set: &mut NativeWeakSet, value: &JsObject) {
+@@ -237,26 +212,31 @@ impl WeakSet {
+         args: &[JsValue],
+         _context: &mut Context,
+     ) -> JsResult<JsValue> {
++        const ERROR: &str = "WeakSet.prototype.add: expected 'this' to be a WeakSet object";
++        let value = args.get_or_undefined(0);
+         // 1. Let S be the this value.
+         // 2. Perform ? RequireInternalSlot(S, [[WeakSetData]]).
+-        let object = this.as_object();
+-        let mut set = Self::require_weak_set_mut(
+-            object.as_ref(),
+-            "WeakSet.prototype.add: expected 'this' to be a WeakSet object",
+-        )?;
+-
+-        // 3. If Type(value) is not Object, throw a TypeError exception.
+-        let value = Self::require_object_arg(args.get_or_undefined(0))?;
+-
+-        // 4. Let entries be the List that is S.[[WeakSetData]].
+-        // 5. For each element e of entries, do
+-        // a. If e is not empty and SameValue(e, value) is true, then
+-        // i. Return S.
+-        // 6. Append value as the last element of entries.
+-        Self::insert_if_absent(&mut set, &value);
+-
+-        // 7. Return S.
+-        Ok(this.clone())
++        let Some(result) = this.with_object(|obj| {
++            let Some(mut set) = obj.downcast_mut::<NativeWeakSet>() else {
++                return Err(weak_set_type_error(ERROR));
++            };
++            // 3. If Type(value) is not Object, throw a TypeError exception.
++            let inserted = value.with_object(|value| {
++                // 4-6. Insert value when it is not already present.
++                Self::insert_if_absent(&mut set, value);
++            });
++            if inserted.is_none() {
++                return Err(js_error!(TypeError:
++                    "WeakSet.add: expected target argument of type `object`, got target of type `{}`",
++                    value.type_of()
++                ));
++            }
++            // 7. Return S.
++            Ok(this.clone())
++        }) else {
++            return Err(weak_set_type_error(ERROR));
++        };
++        result
+     }
+
+     /// `WeakSet.prototype.delete( value )`
+@@ -274,27 +254,23 @@ impl WeakSet {
+         args: &[JsValue],
+         _context: &mut Context,
+     ) -> JsResult<JsValue> {
++        const ERROR: &str = "WeakSet.prototype.delete: expected 'this' to be a WeakSet object";
++        let value = args.get_or_undefined(0);
+         // 1. Let S be the this value.
+         // 2. Perform ? RequireInternalSlot(S, [[WeakSetData]]).
+-        let object = this.as_object();
+-        let mut set = Self::require_weak_set_mut(
+-            object.as_ref(),
+-            "WeakSet.prototype.delete: expected 'this' to be a WeakSet object",
+-        )?;
+-
+-        // 3. If Type(value) is not Object, return false.
+-        let value = args.get_or_undefined(0);
+-        let Some(value) = value.as_object() else {
+-            return Ok(false.into());
++        let Some(result) = this.with_object(|obj| {
++            let Some(mut set) = obj.downcast_mut::<NativeWeakSet>() else {
++                return Err(weak_set_type_error(ERROR));
++            };
++            // 3-6. Remove the object when present and report whether it was.
++            let removed = value
++                .with_object(|value| set.remove(value.inner()))
++                .unwrap_or(false);
++            Ok(removed.into())
++        }) else {
++            return Err(weak_set_type_error(ERROR));
+         };
+-
+-        // 4. Let entries be the List that is S.[[WeakSetData]].
+-        // 5. For each element e of entries, do
+-        // a. If e is not empty and SameValue(e, value) is true, then
+-        // i. Replace the element of entries whose value is e with an element whose value is empty.
+-        // ii. Return true.
+-        // 6. Return false.
+-        Ok(set.remove(value.inner()).into())
++        result
+     }
+
+     /// `WeakSet.prototype.has( value )`
+@@ -312,24 +288,22 @@ impl WeakSet {
+         args: &[JsValue],
+         _context: &mut Context,
+     ) -> JsResult<JsValue> {
++        const ERROR: &str = "WeakSet.prototype.has: expected 'this' to be a WeakSet object";
++        let value = args.get_or_undefined(0);
+         // 1. Let S be the this value.
+         // 2. Perform ? RequireInternalSlot(S, [[WeakSetData]]).
+-        let object = this.as_object();
+-        let set = Self::require_weak_set_ref(
+-            object.as_ref(),
+-            "WeakSet.prototype.has: expected 'this' to be a WeakSet object",
+-        )?;
+-
+-        // 3. Let entries be the List that is S.[[WeakSetData]].
+-        // 4. If Type(value) is not Object, return false.
+-        let value = args.get_or_undefined(0);
+-        let Some(value) = value.as_object() else {
+-            return Ok(false.into());
++        let Some(result) = this.with_object(|obj| {
++            let Some(set) = obj.downcast_ref::<NativeWeakSet>() else {
++                return Err(weak_set_type_error(ERROR));
++            };
++            // 3-6. Report membership when value is an object, else false.
++            let present = value
++                .with_object(|value| set.contains_key(value.inner()))
++                .unwrap_or(false);
++            Ok(present.into())
++        }) else {
++            return Err(weak_set_type_error(ERROR));
+         };
+-
+-        // 5. For each element e of entries, do
+-        // a. If e is not empty and SameValue(e, value) is true, return true.
+-        // 6. Return false.
+-        Ok(set.contains_key(value.inner()).into())
++        result
+     }
+ }
