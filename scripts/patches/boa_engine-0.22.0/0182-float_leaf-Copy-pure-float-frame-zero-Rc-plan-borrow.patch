@@ -1,0 +1,2624 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 18:37:44 +0000
+Subject: [PATCH] float_leaf: Copy pure-float frame, zero-Rc plan borrow,
+ method caches and direct NewCtor
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/function/mod.rs |   22 +-
+ src/vm/float_leaf.rs         | 2069 +++++++++++++++++++++++++---------
+ 2 files changed, 1566 insertions(+), 525 deletions(-)
+
+diff --git a/src/builtins/function/mod.rs b/src/builtins/function/mod.rs
+index 1ccc176..57f6e5f 100644
+--- a/src/builtins/function/mod.rs
++++ b/src/builtins/function/mod.rs
+@@ -2102,9 +2102,7 @@ pub(crate) fn try_ordinary_call(
+                 return MovedCall::Complete;
+             }
+             #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+-            if function.code.float_call_state() != 2
+-                && crate::vm::float_leaf::try_call(&function, argument_count, context)
+-            {
++            if crate::vm::float_leaf::try_call(&function, argument_count, context) {
+                 return MovedCall::Complete;
+             }
+             let this_val = context.vm.stack.calling_convention_get_this(argument_count);
+@@ -2192,9 +2190,7 @@ pub(crate) fn try_function_call(
+         return Some(OrdinaryCall::Complete);
+     }
+     #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+-    if function.code.float_call_state() != 2
+-        && crate::vm::float_leaf::try_call(&function, argument_count, context.context())
+-    {
++    if crate::vm::float_leaf::try_call(&function, argument_count, context.context()) {
+         return Some(OrdinaryCall::Complete);
+     }
+     let this_val = context.vm.stack.calling_convention_get_this(argument_count);
+@@ -2318,14 +2314,12 @@ pub(crate) fn try_function_construct(
+         return Some(Ok(CallValue::Complete));
+     }
+     #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+-    if function.code.float_ctor_state() != 2
+-        && crate::vm::float_leaf::try_construct(
+-            this_function_object,
+-            &function,
+-            argument_count,
+-            context.context(),
+-        )
+-    {
++    if crate::vm::float_leaf::try_construct(
++        this_function_object,
++        &function,
++        argument_count,
++        context.context(),
++    ) {
+         drop(function);
+         return Some(Ok(CallValue::Complete));
+     }
+diff --git a/src/vm/float_leaf.rs b/src/vm/float_leaf.rs
+index 483e251..e7839be 100644
+--- a/src/vm/float_leaf.rs
++++ b/src/vm/float_leaf.rs
+@@ -1,6 +1,7 @@
+ //! Kitesurf: frame-free execution for small floating-point leaf functions and constructors.
+
+ use super::code_block::Constant;
++use super::inline_cache::InlineCache;
+ use super::{CodeBlock, CodeBlockFlags, Instruction, JsObject, JsValue};
+ use crate::builtins::{Array, OrdinaryObject};
+ use crate::builtins::function::{OrdinaryFunction, ThisMode};
+@@ -11,7 +12,7 @@ use crate::environments::Environment;
+ use crate::native_function::{NativeFunctionObject, NativeFunctionPointer};
+ use crate::object::internal_methods::ORDINARY_INTERNAL_METHODS;
+ use crate::object::shape::shared_shape::{TransitionKey, WeakSharedShape};
+-use crate::object::shape::slot::SlotAttributes;
++use crate::object::shape::slot::{Slot, SlotAttributes};
+ use crate::object::shape::{Shape, SharedShape};
+ use crate::object::PROTOTYPE;
+ use crate::property::PropertyKey;
+@@ -22,7 +23,7 @@ use boa_ast::scope::BindingLocatorScope;
+ use boa_gc::GcRefCell;
+ use core::ptr::fn_addr_eq;
+ use std::cell::{Cell, RefCell};
+-use std::rc::Rc;
++use std::thread::LocalKey;
+
+ const MAX_CTOR_FIELDS: usize = 16;
+ const MAX_CTOR_REGS: usize = 16;
+@@ -45,11 +46,16 @@ const MAX_FLOAT_ARGS: usize = 8;
+ const MAX_FLOAT_LITERAL_FIELDS: usize = 8;
+ const MAX_FLOAT_LITERALS: usize = 4;
+ const MAX_FLOAT_DEPTH: u8 = 4;
+-const MAX_PROTO_HOPS: usize = 8;
++
+ const MAX_PENDING: usize = 24;
+ const MAX_LABELS: usize = 160;
+ const MAX_FIXUPS: usize = 32;
+ const PLAN_CACHE_SLOTS: usize = 32;
++const MAX_FLOAT_METHOD_CACHES: usize = 32;
++const METHOD_CACHE_WAYS: usize = 2;
++const MAX_METHOD_HOPS: usize = 8;
++const MAX_PURE_REGS: usize = 12;
++const MAX_BORROWED_ARGS: usize = 4;
+
+ const KIND_UNDEF: u8 = 0;
+ const KIND_NUM: u8 = 1;
+@@ -61,6 +67,7 @@ const KIND_THIS: u8 = 6;
+ const OBJ_KIND_BASE: u8 = 7;
+ const OBJ_KIND_END: u8 = OBJ_KIND_BASE + MAX_FLOAT_REGS as u8;
+ const KIND_LITERAL: u8 = OBJ_KIND_END;
++const KIND_CTOR: u8 = 250;
+ const CTOR_KIND_VALUE: u8 = 12;
+
+ const BIN_ADD: u8 = 0;
+@@ -467,73 +474,114 @@ impl PlanKey {
+     }
+ }
+
+-struct FloatCacheEntry {
+-    key: PlanKey,
+-    plan: Option<Rc<FloatLeafPlan>>,
++struct PlanSlot<T> {
++    cell: RefCell<Option<(PlanKey, Box<T>)>>,
++}
++
++impl<T> PlanSlot<T> {
++    const EMPTY: Self = Self {
++        cell: RefCell::new(None),
++    };
+ }
+
+-struct CtorCacheEntry {
+-    key: PlanKey,
+-    plan: Option<Rc<CtorPlan>>,
++enum PlanLookup<R> {
++    Built(R),
++    Miss,
+ }
+
+ thread_local! {
+-    static FLOAT_PLAN_CACHE: RefCell<[Option<FloatCacheEntry>; PLAN_CACHE_SLOTS]> =
+-        const { RefCell::new([const { None }; PLAN_CACHE_SLOTS]) };
+-    static CTOR_PLAN_CACHE: RefCell<[Option<CtorCacheEntry>; PLAN_CACHE_SLOTS]> =
+-        const { RefCell::new([const { None }; PLAN_CACHE_SLOTS]) };
++    static FLOAT_PLAN_CACHE: [PlanSlot<FloatLeafPlan>; PLAN_CACHE_SLOTS] =
++        const { [const { PlanSlot::EMPTY }; PLAN_CACHE_SLOTS] };
++    static CTOR_PLAN_CACHE: [PlanSlot<CtorPlan>; PLAN_CACHE_SLOTS] =
++        const { [const { PlanSlot::EMPTY }; PLAN_CACHE_SLOTS] };
++}
++
++fn with_plan_slot<R, T>(
++    slots_key: &'static LocalKey<[PlanSlot<T>; PLAN_CACHE_SLOTS]>,
++    plan_key: PlanKey,
++    build: impl FnOnce() -> Option<T>,
++    f: impl FnOnce(&T) -> R,
++) -> PlanLookup<R> {
++    const PROBES: usize = 4;
++    slots_key.with(|slots| {
++        let home = plan_key.slot();
++        let mut f = Some(f);
++        let mut empty = None;
++        for probe in 0..PROBES {
++            let index = (home + probe) & (PLAN_CACHE_SLOTS - 1);
++            let Ok(guard) = slots[index].cell.try_borrow() else {
++                continue;
++            };
++            if let Some((key, plan)) = guard.as_ref() {
++                if *key == plan_key {
++                    let Some(f) = f.take() else {
++                        return PlanLookup::Miss;
++                    };
++                    return PlanLookup::Built(f(plan));
++                }
++            } else {
++                empty = Some(index);
++                drop(guard);
++                break;
++            }
++            drop(guard);
++        }
++        let insert = if let Some(index) = empty {
++            Some(index)
++        } else {
++            let mut chosen = None;
++            for probe in 0..PROBES {
++                let index = (home + probe) & (PLAN_CACHE_SLOTS - 1);
++                if slots[index].cell.try_borrow_mut().is_ok() {
++                    chosen = Some(index);
++                    break;
++                }
++            }
++            chosen
++        };
++        if let Some(index) = insert {
++            if let Ok(mut guard) = slots[index].cell.try_borrow_mut() {
++                let Some(plan) = build() else {
++                    return PlanLookup::Miss;
++                };
++                *guard = Some((plan_key, Box::new(plan)));
++                drop(guard);
++                let Ok(guard) = slots[index].cell.try_borrow() else {
++                    return PlanLookup::Miss;
++                };
++                let Some((_, plan)) = guard.as_ref() else {
++                    return PlanLookup::Miss;
++                };
++                let Some(f) = f.take() else {
++                    return PlanLookup::Miss;
++                };
++                return PlanLookup::Built(f(plan));
++            }
++        }
++        let Some(plan) = build() else {
++            return PlanLookup::Miss;
++        };
++        let Some(f) = f.take() else {
++            return PlanLookup::Miss;
++        };
++        PlanLookup::Built(f(&plan))
++    })
+ }
+
+-fn ctor_plan_for_code(code: &CodeBlock) -> Option<Rc<CtorPlan>> {
++fn with_ctor_plan<R>(code: &CodeBlock, f: impl FnOnce(&CtorPlan) -> R) -> PlanLookup<R> {
+     let key = PlanKey {
+         debug_id: code.debug_id,
+         len: code.bytecode.len(),
+     };
+-    let slot = key.slot();
+-    let cached: Option<Option<Rc<CtorPlan>>> = CTOR_PLAN_CACHE.with(|cell| {
+-        let cache = cell.try_borrow().ok()?;
+-        let entry = cache[slot].as_ref()?;
+-        (entry.key == key).then(|| entry.plan.clone())
+-    });
+-    if let Some(plan) = cached {
+-        return plan;
+-    }
+-    let built = build_ctor_plan(code).map(Rc::new);
+-    CTOR_PLAN_CACHE.with(|cell| {
+-        if let Ok(mut cache) = cell.try_borrow_mut() {
+-            cache[slot] = Some(CtorCacheEntry {
+-                key,
+-                plan: built.clone(),
+-            });
+-        }
+-    });
+-    built
++    with_plan_slot(&CTOR_PLAN_CACHE, key, || build_ctor_plan(code), f)
+ }
+
+-fn float_plan_for_code(code: &CodeBlock) -> Option<Rc<FloatLeafPlan>> {
++fn with_float_plan<R>(code: &CodeBlock, f: impl FnOnce(&FloatLeafPlan) -> R) -> PlanLookup<R> {
+     let key = PlanKey {
+         debug_id: code.debug_id,
+         len: code.bytecode.len(),
+     };
+-    let slot = key.slot();
+-    let cached: Option<Option<Rc<FloatLeafPlan>>> = FLOAT_PLAN_CACHE.with(|cell| {
+-        let cache = cell.try_borrow().ok()?;
+-        let entry = cache[slot].as_ref()?;
+-        (entry.key == key).then(|| entry.plan.clone())
+-    });
+-    if let Some(plan) = cached {
+-        return plan;
+-    }
+-    let built = build_float_plan(code).map(Rc::new);
+-    FLOAT_PLAN_CACHE.with(|cell| {
+-        if let Ok(mut cache) = cell.try_borrow_mut() {
+-            cache[slot] = Some(FloatCacheEntry {
+-                key,
+-                plan: built.clone(),
+-            });
+-        }
+-    });
+-    built
++    with_plan_slot(&FLOAT_PLAN_CACHE, key, || build_float_plan(code), f)
+ }
+
+ fn ctor_reg(reg: crate::vm::opcode::RegisterOperand, limit: usize) -> Option<u8> {
+@@ -1386,40 +1434,52 @@ fn arm_construct_shape(
+     Some(final_shared)
+ }
+
+-fn prototype_object(plan: &CtorPlan, constructor: &JsObject, epoch: u32) -> Option<JsObject> {
++fn cached_proto_slot(plan: &CtorPlan, shape: &Shape, epoch: u32) -> Option<u32> {
+     const KEY: PropertyKey = PropertyKey::String(PROTOTYPE);
+-    let borrowed = constructor.try_borrow().ok()?;
+-    let properties = borrowed.properties();
+-    let shape = &properties.shape;
+     let shape_addr = shape.to_addr_usize();
+     let shape_version = shape.unique_version();
+     let cache = plan.proto_slot.get();
+-    let slot_index = if cache.epoch == epoch
++    if cache.epoch == epoch
+         && cache.shape_addr == shape_addr
+         && cache.shape_version == shape_version
+     {
+-        cache.slot_index
++        return Some(cache.slot_index);
++    }
++    let slot = if let Some(shared) = shape.as_shared() {
++        shared.lookup(&KEY)?
+     } else {
+-        let slot = if let Some(shared) = shape.as_shared() {
+-            shared.lookup(&KEY)?
+-        } else {
+-            shape.lookup(&KEY)?
+-        };
+-        if slot.attributes.is_accessor_descriptor() {
+-            return None;
++        shape.lookup(&KEY)?
++    };
++    if slot.attributes.is_accessor_descriptor() {
++        return None;
++    }
++    plan.proto_slot.set(ProtoSlotCache {
++        shape_addr,
++        shape_version,
++        epoch,
++        slot_index: slot.index,
++    });
++    Some(slot.index)
++}
++
++fn lookup_or_arm_construct_shape(
++    plan: &CtorPlan,
++    constructor: &JsObject,
++    epoch: u32,
++    context: &Context,
++) -> Option<SharedShape> {
++    let miss_prototype = {
++        let borrowed = constructor.try_borrow().ok()?;
++        let properties = borrowed.properties();
++        let slot_index = cached_proto_slot(plan, &properties.shape, epoch)?;
++        let value = properties.storage.get(slot_index as usize)?;
++        match value.with_object(|prototype| lookup_construct_shape(plan, prototype, epoch))? {
++            ShapeLookup::Hit(Some(shape)) => return Some(shape),
++            ShapeLookup::Hit(None) => return None,
++            ShapeLookup::Miss => value.with_object(|prototype| prototype.clone())?,
+         }
+-        plan.proto_slot.set(ProtoSlotCache {
+-            shape_addr,
+-            shape_version,
+-            epoch,
+-            slot_index: slot.index,
+-        });
+-        slot.index
+     };
+-    properties
+-        .storage
+-        .get(slot_index as usize)?
+-        .with_object(|prototype| prototype.clone())
++    arm_construct_shape(plan, &miss_prototype, context)
+ }
+
+ struct CtorExec<'a> {
+@@ -1520,49 +1580,14 @@ fn ctor_reg_object(exec: &CtorExec, reg: u8) -> Option<JsObject> {
+     }
+ }
+
+-fn construct_object(
++fn construct_with_storage(
+     plan: &CtorPlan,
+-    code: &CodeBlock,
+     constructor: &JsObject,
+-    function: &OrdinaryFunction,
+-    args: &[JsValue],
++    storage: Vec<JsValue>,
+     context: &Context,
+ ) -> Option<JsObject> {
+-    if function.realm != *context.realm()
+-        || plan.has_literal && code.resident_body().is_none()
+-    {
+-        return None;
+-    }
+-    let field_count = usize::from(plan.field_count);
+-    let storage = if let Some(fields) = &plan.direct_fields {
+-        let mut storage = Vec::with_capacity(field_count);
+-        for field in fields.iter() {
+-            let value = match *field {
+-                DirectField::Arg(index) => args
+-                    .get(usize::from(index))
+-                    .cloned()
+-                    .unwrap_or_else(JsValue::undefined),
+-                DirectField::Num(value) => box_number(value),
+-                DirectField::Const(KIND_NULL) => JsValue::null(),
+-                DirectField::Const(KIND_UNDEF) => JsValue::undefined(),
+-                DirectField::Const(KIND_TRUE) => JsValue::from(true),
+-                DirectField::Const(KIND_FALSE) => JsValue::from(false),
+-                DirectField::Const(_) => return None,
+-                DirectField::Literal(index) => constant_from_code(code, index as usize)?,
+-            };
+-            storage.push(value);
+-        }
+-        storage
+-    } else {
+-        execute_ctor_steps(plan, code, function, args, context)?
+-    };
+     let epoch = boa_gc::sweep_epoch();
+-    let prototype = prototype_object(plan, constructor, epoch)?;
+-    let shape = match lookup_construct_shape(plan, &prototype, epoch) {
+-        ShapeLookup::Hit(Some(shape)) => shape,
+-        ShapeLookup::Hit(None) => return None,
+-        ShapeLookup::Miss => arm_construct_shape(plan, &prototype, context)?,
+-    };
++    let shape = lookup_or_arm_construct_shape(plan, constructor, epoch, context)?;
+     #[cfg(ks_boa_counts)]
+     crate::ks_counts::objects(1);
+     let object =
+@@ -1573,6 +1598,64 @@ fn construct_object(
+     Some(object)
+ }
+
++fn construct_direct_fields<F>(
++    plan: &CtorPlan,
++    fields: &[DirectField],
++    code: &CodeBlock,
++    constructor: &JsObject,
++    function: &OrdinaryFunction,
++    context: &Context,
++    arg_value: F,
++) -> Option<JsObject>
++where
++    F: Fn(usize) -> Option<JsValue>,
++{
++    if function.realm != *context.realm() || plan.has_literal && code.resident_body().is_none() {
++        return None;
++    }
++    let mut storage = Vec::with_capacity(usize::from(plan.field_count));
++    for field in fields.iter() {
++        let value = match *field {
++            DirectField::Arg(index) => arg_value(usize::from(index))?,
++            DirectField::Num(value) => box_number(value),
++            DirectField::Const(KIND_NULL) => JsValue::null(),
++            DirectField::Const(KIND_UNDEF) => JsValue::undefined(),
++            DirectField::Const(KIND_TRUE) => JsValue::from(true),
++            DirectField::Const(KIND_FALSE) => JsValue::from(false),
++            DirectField::Const(_) => return None,
++            DirectField::Literal(index) => constant_from_code(code, index as usize)?,
++        };
++        storage.push(value);
++    }
++    construct_with_storage(plan, constructor, storage, context)
++}
++
++fn construct_object(
++    plan: &CtorPlan,
++    code: &CodeBlock,
++    constructor: &JsObject,
++    function: &OrdinaryFunction,
++    args: &[JsValue],
++    context: &Context,
++) -> Option<JsObject> {
++    if function.realm != *context.realm() || plan.has_literal && code.resident_body().is_none() {
++        return None;
++    }
++    if let Some(fields) = plan.direct_fields.as_ref() {
++        return construct_direct_fields(
++            plan,
++            fields,
++            code,
++            constructor,
++            function,
++            context,
++            |index| Some(args.get(index).cloned().unwrap_or_else(JsValue::undefined)),
++        );
++    }
++    let storage = execute_ctor_steps(plan, code, function, args, context)?;
++    construct_with_storage(plan, constructor, storage, context)
++}
++
+ #[inline(never)]
+ fn execute_ctor_steps(
+     plan: &CtorPlan,
+@@ -1582,6 +1665,10 @@ fn execute_ctor_steps(
+     context: &Context,
+ ) -> Option<Vec<JsValue>> {
+     let field_count = usize::from(plan.field_count);
++    let ics = code
++        .resident_body()
++        .and_then(|body| body.ic.get())
++        .map(|caches| caches.as_slice());
+     let mut exec = CtorExec {
+         code,
+         args,
+@@ -1673,13 +1760,16 @@ fn execute_ctor_steps(
+             } => {
+                 let key = plan.keys.get(usize::from(key))?.as_ref()?;
+                 let object = ctor_reg_object(&exec, base)?;
+-                let read = read_property_value(code, ic, key, &object)?;
++                let read = read_property_value(ics, ic, key, &object)?;
+                 match read {
+                     PropRead::Num(number) => {
+                         let slot = usize::from(dst);
+                         exec.kinds[slot] = KIND_NUM;
+                         exec.nums[slot] = number;
+                     }
++                    PropRead::Obj(object) => {
++                        ctor_store_value(&mut exec, dst, JsValue::from(object));
++                    }
+                     PropRead::Value(value) => ctor_store_value(&mut exec, dst, value),
+                 }
+             }
+@@ -1708,7 +1798,7 @@ fn execute_ctor_steps(
+     Some(exec.storage)
+ }
+
+-#[inline(never)]
++#[inline]
+ pub(crate) fn try_construct(
+     this_function_object: &JsObject,
+     function: &OrdinaryFunction,
+@@ -1735,6 +1825,17 @@ pub(crate) fn try_construct(
+     if !flags.contains(CodeBlockFlags::KS_RAN) {
+         return false;
+     }
++    try_construct_ready(this_function_object, function, argument_count, context)
++}
++
++#[inline(never)]
++fn try_construct_ready(
++    this_function_object: &JsObject,
++    function: &OrdinaryFunction,
++    argument_count: usize,
++    context: &mut Context,
++) -> bool {
++    let code = &function.code;
+     if !function.get_fields().is_empty() || !function.get_private_methods().is_empty() {
+         code.set_float_ctor_state(2);
+         return false;
+@@ -1742,36 +1843,37 @@ pub(crate) fn try_construct(
+     if function.realm != *context.realm() || code.resident_body().is_none() {
+         return false;
+     }
+-    let Some(plan) = ctor_plan_for_code(code) else {
+-        code.set_float_ctor_state(2);
+-        return false;
+-    };
+-    code.set_float_ctor_state(1);
+-    let Some(fp) = context
+-        .vm
+-        .stack
+-        .stack
+-        .len()
+-        .checked_sub(argument_count + 2)
+-    else {
+-        return false;
+-    };
+-    let object = {
+-        let ctx: &Context = context;
+-        let stack = &ctx.vm.stack.stack;
+-        let args = &stack[fp + 2..];
+-        construct_object(&plan, code, this_function_object, function, args, ctx)
+-    };
+-    let Some(object) = object else {
+-        return false;
+-    };
+-    {
+-        let stack = &mut context.vm.stack.stack;
+-        stack[fp] = JsValue::from(object);
+-        stack.truncate(fp + 1);
++    let outcome = with_ctor_plan(code, |plan| {
++        code.set_float_ctor_state(1);
++        let fp = context
++            .vm
++            .stack
++            .stack
++            .len()
++            .checked_sub(argument_count + 2)?;
++        let object = {
++            let ctx: &Context = context;
++            let stack = &ctx.vm.stack.stack;
++            let args = &stack[fp + 2..];
++            construct_object(plan, code, this_function_object, function, args, ctx)
++        };
++        let object = object?;
++        {
++            let stack = &mut context.vm.stack.stack;
++            stack[fp] = JsValue::from(object);
++            stack.truncate(fp + 1);
++        }
++        context.vm.set_return_value(JsValue::undefined());
++        Some(())
++    });
++    match outcome {
++        PlanLookup::Miss => {
++            code.set_float_ctor_state(2);
++            false
++        }
++        PlanLookup::Built(Some(())) => true,
++        PlanLookup::Built(None) => false,
+     }
+-    context.vm.set_return_value(JsValue::undefined());
+-    true
+ }
+
+ #[derive(Clone, Copy)]
+@@ -1805,6 +1907,7 @@ enum FloatStep {
+         key: u8,
+         argc: u8,
+         args: [u8; MAX_FLOAT_ARGS],
++        cache: u8,
+     },
+     NewObject { dst: u8, literal: u8 },
+     SetThisProp { value: u8, key: u8, ic: u8 },
+@@ -1850,6 +1953,27 @@ struct BindingSlot {
+     expected: Cell<u64>,
+ }
+
++#[derive(Clone, Copy)]
++struct MethodCacheEntry {
++    epoch: u32,
++    hop_count: u8,
++    owner_hop: u8,
++    slot_index: u32,
++    hop_addrs: [usize; MAX_METHOD_HOPS],
++    hop_versions: [u32; MAX_METHOD_HOPS],
++}
++
++impl MethodCacheEntry {
++    const EMPTY: Self = Self {
++        epoch: 0,
++        hop_count: 0,
++        owner_hop: 0,
++        slot_index: 0,
++        hop_addrs: [0; MAX_METHOD_HOPS],
++        hop_versions: [0; MAX_METHOD_HOPS],
++    };
++}
++
+ struct FloatLeafPlan {
+     steps: [FloatStep; MAX_FLOAT_STEPS],
+     step_count: u8,
+@@ -1858,6 +1982,8 @@ struct FloatLeafPlan {
+     literals: [LiteralInfo; MAX_FLOAT_LITERALS],
+     literal_shapes: RefCell<[LiteralShapeEntry; MAX_FLOAT_LITERALS]>,
+     bindings: [Option<BindingSlot>; MAX_FLOAT_BINDINGS],
++    method_caches: [RefCell<[MethodCacheEntry; METHOD_CACHE_WAYS]>; MAX_FLOAT_METHOD_CACHES],
++    pure_state: Cell<u8>,
+     math_mask: u16,
+     has_write: bool,
+     uses_this: bool,
+@@ -1926,6 +2052,7 @@ struct FloatBuild {
+     scratch_free: [u8; MAX_FLOAT_REGS],
+     scratch_free_len: u8,
+     reg_count: u8,
++    method_cache_count: u8,
+     acc_reg: u8,
+     math_mask: u16,
+     uses_this: bool,
+@@ -1966,6 +2093,7 @@ impl FloatBuild {
+             scratch_free: [0; MAX_FLOAT_REGS],
+             scratch_free_len: 0,
+             reg_count: reg_count as u8,
++            method_cache_count: 0,
+             acc_reg: 0,
+             math_mask: 0,
+             uses_this: false,
+@@ -2567,12 +2695,18 @@ fn build_float_plan(code: &CodeBlock) -> Option<FloatLeafPlan> {
+                         if !matches!(build.defs[usize::from(receiver)], RegDef::Value) {
+                             return None;
+                         }
++                        let cache = build.method_cache_count;
++                        if usize::from(cache) >= MAX_FLOAT_METHOD_CACHES {
++                            return None;
++                        }
++                        build.method_cache_count += 1;
+                         let step = build.push(FloatStep::CallMethod {
+                             dst: 0xff,
+                             receiver,
+                             key,
+                             argc: argc as u8,
+                             args,
++                            cache,
+                         })?;
+                         build.pend_push(Pending::Result(step))?;
+                     }
+@@ -3005,6 +3139,7 @@ fn build_float_plan(code: &CodeBlock) -> Option<FloatLeafPlan> {
+             }
+         }
+     }
++    let pure_candidate = write_count == 0 && pure_plan_candidate(&build);
+     Some(FloatLeafPlan {
+         steps: build.steps,
+         step_count: build.step_count,
+@@ -3017,6 +3152,10 @@ fn build_float_plan(code: &CodeBlock) -> Option<FloatLeafPlan> {
+             shape: None,
+         })),
+         bindings: build.bindings,
++        method_caches: std::array::from_fn(|_| {
++            RefCell::new([MethodCacheEntry::EMPTY; METHOD_CACHE_WAYS])
++        }),
++        pure_state: Cell::new(if pure_candidate { 0 } else { 2 }),
+         math_mask: build.math_mask,
+         has_write: write_count > 0,
+         uses_this: build.uses_this,
+@@ -3024,152 +3163,509 @@ fn build_float_plan(code: &CodeBlock) -> Option<FloatLeafPlan> {
+     })
+ }
+
+-struct FloatExec<'a> {
++fn pure_plan_candidate(build: &FloatBuild) -> bool {
++    if usize::from(build.next_scratch) > MAX_PURE_REGS {
++        return false;
++    }
++    let step_count = usize::from(build.step_count);
++    for index in 0..step_count {
++        match build.steps[index] {
++            FloatStep::SetLiteral { .. }
++            | FloatStep::GetBinding { .. }
++            | FloatStep::NewObject { .. }
++            | FloatStep::SetThisProp { .. }
++            | FloatStep::SetProp { .. } => return false,
++            FloatStep::NewCtor { dst, .. } => match build.steps.get(index + 1) {
++                Some(FloatStep::Return { src }) if *src == dst => {}
++                _ => return false,
++            },
++            _ => {}
++        }
++    }
++    true
++}
++
++#[derive(Clone, Copy)]
++enum ArgRef<'a> {
++    Undefined,
++    Null,
++    True,
++    False,
++    Num(f64),
++    Value(&'a JsValue),
++    Object(&'a JsObject),
++}
++
++impl<'a> ArgRef<'a> {
++    #[inline]
++    fn from_value(value: &'a JsValue) -> Self {
++        if let Some(number) = value.as_number() {
++            return Self::Num(number);
++        }
++        if value.is_object() {
++            return Self::Value(value);
++        }
++        if value.is_null() {
++            return Self::Null;
++        }
++        if value.is_undefined() {
++            return Self::Undefined;
++        }
++        if let Some(boolean) = value.as_boolean() {
++            return if boolean { Self::True } else { Self::False };
++        }
++        Self::Value(value)
++    }
++
++    #[inline]
++    fn with_object<R>(self, f: impl FnOnce(&JsObject) -> R) -> Option<R> {
++        match self {
++            Self::Value(value) => value.with_object(f),
++            Self::Object(object) => Some(f(object)),
++            _ => None,
++        }
++    }
++
++    #[inline]
++    fn to_jsvalue(self) -> JsValue {
++        match self {
++            Self::Undefined => JsValue::undefined(),
++            Self::Null => JsValue::null(),
++            Self::True => JsValue::from(true),
++            Self::False => JsValue::from(false),
++            Self::Num(number) => box_number(number),
++            Self::Value(value) => value.clone(),
++            Self::Object(object) => JsValue::from(object.clone()),
++        }
++    }
++
++    #[inline]
++    fn to_number(self) -> Option<f64> {
++        match self {
++            Self::Num(number) => Some(number),
++            Self::Null => Some(0.0),
++            Self::Undefined => Some(f64::NAN),
++            Self::True => Some(1.0),
++            Self::False => Some(0.0),
++            Self::Value(value) => value_to_number(value),
++            Self::Object(_) => None,
++        }
++    }
++
++    #[inline]
++    fn truthy(self) -> bool {
++        match self {
++            Self::Num(number) => number != 0.0 && !number.is_nan(),
++            Self::Null | Self::Undefined | Self::False => false,
++            Self::True => true,
++            Self::Value(value) => value.to_boolean(),
++            Self::Object(_) => true,
++        }
++    }
++}
++
++#[inline]
++fn argref_strict_eq(left: ArgRef<'_>, right: ArgRef<'_>) -> bool {
++    match (left, right) {
++        (ArgRef::Num(x), ArgRef::Num(y)) => x == y,
++        (ArgRef::Null, ArgRef::Null)
++        | (ArgRef::Undefined, ArgRef::Undefined)
++        | (ArgRef::True, ArgRef::True)
++        | (ArgRef::False, ArgRef::False) => true,
++        (ArgRef::Object(x), ArgRef::Object(y)) => JsObject::equals(x, y),
++        (ArgRef::Object(x), ArgRef::Value(y)) => y
++            .with_object(|object| JsObject::equals(x, object))
++            .unwrap_or(false),
++        (ArgRef::Value(x), ArgRef::Object(y)) => x
++            .with_object(|object| JsObject::equals(object, y))
++            .unwrap_or(false),
++        (ArgRef::Value(x), ArgRef::Value(y)) => x.strict_equals(y),
++        _ => false,
++    }
++}
++
++#[derive(Clone, Copy)]
++enum ArgsRef<'a> {
++    Values(&'a [JsValue]),
++    Refs(&'a [ArgRef<'a>]),
++}
++
++impl<'a> ArgsRef<'a> {
++    #[inline]
++    fn get(self, index: usize) -> Option<ArgRef<'a>> {
++        match self {
++            Self::Values(values) => values.get(index).map(ArgRef::from_value),
++            Self::Refs(refs) => refs.get(index).copied(),
++        }
++    }
++
++    #[inline]
++    fn with_object<R>(
++        self,
++        index: usize,
++        f: impl FnOnce(&JsObject) -> Option<R>,
++    ) -> Option<R> {
++        match self {
++            Self::Values(values) => values.get(index)?.with_object(f).flatten(),
++            Self::Refs(refs) => refs.get(index).copied()?.with_object(f).flatten(),
++        }
++    }
++}
++
++#[derive(Clone, Copy)]
++struct ExecCtx<'a> {
+     code: &'a CodeBlock,
++    ics: Option<&'a [InlineCache]>,
+     function: &'a OrdinaryFunction,
+     context: &'a Context,
+-    this: &'a JsValue,
+-    args: &'a [JsValue],
++    this: ArgRef<'a>,
++    args: ArgsRef<'a>,
++    depth: u8,
++}
++
++struct FrameState {
+     nums: [f64; MAX_FLOAT_REGS],
+     kinds: [u8; MAX_FLOAT_REGS],
+     objs: [Option<JsObject>; MAX_FLOAT_REGS],
+ }
+
+-fn reg_number(exec: &FloatExec, reg: u8) -> Option<f64> {
++#[derive(Clone, Copy)]
++struct PendingCtor {
++    dst: u8,
++    binding: u8,
++    argc: u8,
++    args: [u8; MAX_FLOAT_ARGS],
++}
++
++struct PureFrame {
++    nums: [f64; MAX_PURE_REGS],
++    kinds: [u8; MAX_PURE_REGS],
++    ctor: Option<PendingCtor>,
++}
++
++#[inline]
++fn argref_from_reg<'a>(
++    ctx: &ExecCtx<'a>,
++    frame: &'a FrameState,
++    reg: u8,
++) -> Option<ArgRef<'a>> {
+     let slot = usize::from(reg);
+-    match exec.kinds[slot] {
+-        KIND_NUM => Some(exec.nums[slot]),
+-        KIND_NULL => Some(0.0),
+-        KIND_UNDEF => Some(f64::NAN),
+-        KIND_TRUE => Some(1.0),
+-        KIND_FALSE => Some(0.0),
++    match frame.kinds[slot] {
++        KIND_NUM => Some(ArgRef::Num(frame.nums[slot])),
++        KIND_NULL => Some(ArgRef::Null),
++        KIND_UNDEF => Some(ArgRef::Undefined),
++        KIND_TRUE => Some(ArgRef::True),
++        KIND_FALSE => Some(ArgRef::False),
+         KIND_ARG => {
+-            let index = exec.nums[slot] as usize;
+-            match exec.args.get(index) {
+-                Some(value) => value_to_number(value),
+-                None => Some(f64::NAN),
+-            }
++            let index = frame.nums[slot] as usize;
++            Some(ctx.args.get(index).unwrap_or(ArgRef::Undefined))
++        }
++        KIND_THIS => Some(ctx.this),
++        kind if kind >= OBJ_KIND_BASE && kind < OBJ_KIND_END => {
++            let object = frame.objs[usize::from(kind - OBJ_KIND_BASE)].as_ref()?;
++            Some(ArgRef::Object(object))
+         }
+         _ => None,
+     }
+ }
+
+-fn reg_truthy(exec: &FloatExec, reg: u8) -> Option<bool> {
++#[inline]
++fn pure_argref_from_reg<'a>(
++    ctx: &ExecCtx<'a>,
++    frame: &PureFrame,
++    reg: u8,
++) -> Option<ArgRef<'a>> {
+     let slot = usize::from(reg);
+-    match exec.kinds[slot] {
+-        KIND_NUM => Some(exec.nums[slot] != 0.0 && !exec.nums[slot].is_nan()),
+-        KIND_NULL | KIND_UNDEF | KIND_FALSE => Some(false),
+-        KIND_TRUE => Some(true),
++    match frame.kinds[slot] {
++        KIND_NUM => Some(ArgRef::Num(frame.nums[slot])),
++        KIND_NULL => Some(ArgRef::Null),
++        KIND_UNDEF => Some(ArgRef::Undefined),
++        KIND_TRUE => Some(ArgRef::True),
++        KIND_FALSE => Some(ArgRef::False),
+         KIND_ARG => {
+-            let index = exec.nums[slot] as usize;
+-            Some(
+-                exec.args
+-                    .get(index)
+-                    .is_some_and(|value| value.to_boolean()),
+-            )
++            let index = frame.nums[slot] as usize;
++            Some(ctx.args.get(index).unwrap_or(ArgRef::Undefined))
+         }
+-        KIND_THIS => Some(exec.this.is_object()),
++        KIND_THIS => Some(ctx.this),
++        _ => None,
++    }
++}
++
++#[inline]
++fn with_reg_object_general<'a, R>(
++    ctx: &ExecCtx<'a>,
++    frame: &'a FrameState,
++    reg: u8,
++    f: impl FnOnce(&JsObject) -> Option<R>,
++) -> Option<R> {
++    let slot = usize::from(reg);
++    match frame.kinds[slot] {
++        KIND_ARG => ctx.args.with_object(frame.nums[slot] as usize, f),
++        KIND_THIS => ctx.this.with_object(f).flatten(),
+         kind if kind >= OBJ_KIND_BASE && kind < OBJ_KIND_END => {
+-            Some(exec.objs[usize::from(kind - OBJ_KIND_BASE)].is_some())
+-        }
+-        KIND_LITERAL => {
+-            let value = constant_from_code(exec.code, exec.nums[slot] as usize)?;
+-            Some(value.to_boolean())
++            let object = frame.objs[usize::from(kind - OBJ_KIND_BASE)].as_ref()?;
++            f(object)
+         }
+         _ => None,
+     }
+ }
+
+-fn reg_value_owned(exec: &FloatExec, reg: u8) -> Option<JsValue> {
++#[inline]
++fn with_reg_object_pure<R>(
++    ctx: &ExecCtx<'_>,
++    frame: &PureFrame,
++    reg: u8,
++    f: impl FnOnce(&JsObject) -> Option<R>,
++) -> Option<R> {
+     let slot = usize::from(reg);
+-    match exec.kinds[slot] {
+-        KIND_NUM => Some(box_number(exec.nums[slot])),
+-        KIND_NULL => Some(JsValue::null()),
++    match frame.kinds[slot] {
++        KIND_ARG => ctx.args.with_object(frame.nums[slot] as usize, f),
++        KIND_THIS => ctx.this.with_object(f).flatten(),
++        _ => None,
++    }
++}
++
++#[inline]
++fn reg_number_general(ctx: &ExecCtx<'_>, frame: &FrameState, reg: u8) -> Option<f64> {
++    let slot = usize::from(reg);
++    match frame.kinds[slot] {
++        KIND_NUM => Some(frame.nums[slot]),
++        KIND_NULL => Some(0.0),
++        KIND_UNDEF => Some(f64::NAN),
++        KIND_TRUE => Some(1.0),
++        KIND_FALSE => Some(0.0),
++        KIND_ARG => {
++            let index = frame.nums[slot] as usize;
++            match ctx.args.get(index) {
++                Some(arg) => arg.to_number(),
++                None => Some(f64::NAN),
++            }
++        }
++        _ => None,
++    }
++}
++
++#[inline]
++fn reg_number_pure(ctx: &ExecCtx<'_>, frame: &PureFrame, reg: u8) -> Option<f64> {
++    let slot = usize::from(reg);
++    match frame.kinds[slot] {
++        KIND_NUM => Some(frame.nums[slot]),
++        KIND_NULL => Some(0.0),
++        KIND_UNDEF => Some(f64::NAN),
++        KIND_TRUE => Some(1.0),
++        KIND_FALSE => Some(0.0),
++        KIND_ARG => {
++            let index = frame.nums[slot] as usize;
++            match ctx.args.get(index) {
++                Some(arg) => arg.to_number(),
++                None => Some(f64::NAN),
++            }
++        }
++        _ => None,
++    }
++}
++
++#[inline]
++fn reg_truthy_general(ctx: &ExecCtx<'_>, frame: &FrameState, reg: u8) -> Option<bool> {
++    let slot = usize::from(reg);
++    match frame.kinds[slot] {
++        KIND_NUM => Some(frame.nums[slot] != 0.0 && !frame.nums[slot].is_nan()),
++        KIND_NULL | KIND_UNDEF | KIND_FALSE => Some(false),
++        KIND_TRUE => Some(true),
++        KIND_ARG => {
++            let index = frame.nums[slot] as usize;
++            Some(ctx.args.get(index).is_some_and(ArgRef::truthy))
++        }
++        KIND_THIS => Some(ctx.this.with_object(|_| ()).is_some()),
++        kind if kind >= OBJ_KIND_BASE && kind < OBJ_KIND_END => {
++            Some(frame.objs[usize::from(kind - OBJ_KIND_BASE)].is_some())
++        }
++        KIND_LITERAL => {
++            let value = constant_from_code(ctx.code, frame.nums[slot] as usize)?;
++            Some(value.to_boolean())
++        }
++        _ => None,
++    }
++}
++
++#[inline]
++fn reg_truthy_pure(ctx: &ExecCtx<'_>, frame: &PureFrame, reg: u8) -> Option<bool> {
++    let slot = usize::from(reg);
++    match frame.kinds[slot] {
++        KIND_NUM => Some(frame.nums[slot] != 0.0 && !frame.nums[slot].is_nan()),
++        KIND_NULL | KIND_UNDEF | KIND_FALSE => Some(false),
++        KIND_TRUE => Some(true),
++        KIND_ARG => {
++            let index = frame.nums[slot] as usize;
++            Some(ctx.args.get(index).is_some_and(ArgRef::truthy))
++        }
++        KIND_THIS => Some(ctx.this.with_object(|_| ()).is_some()),
++        _ => None,
++    }
++}
++
++#[inline]
++fn reg_to_jsvalue_general(ctx: &ExecCtx<'_>, frame: &FrameState, reg: u8) -> Option<JsValue> {
++    let slot = usize::from(reg);
++    match frame.kinds[slot] {
++        KIND_NUM => Some(box_number(frame.nums[slot])),
++        KIND_NULL => Some(JsValue::null()),
+         KIND_UNDEF => Some(JsValue::undefined()),
+         KIND_TRUE => Some(JsValue::from(true)),
+         KIND_FALSE => Some(JsValue::from(false)),
+         KIND_ARG => {
+-            let index = exec.nums[slot] as usize;
+-            Some(
+-                exec.args
+-                    .get(index)
+-                    .cloned()
+-                    .unwrap_or_else(JsValue::undefined),
+-            )
++            let index = frame.nums[slot] as usize;
++            Some(match ctx.args.get(index) {
++                Some(arg) => arg.to_jsvalue(),
++                None => JsValue::undefined(),
++            })
+         }
+-        KIND_THIS => exec.this.is_object().then(|| exec.this.clone()),
++        KIND_THIS => ctx
++            .this
++            .with_object(|_| ())
++            .is_some()
++            .then(|| ctx.this.to_jsvalue()),
+         kind if kind >= OBJ_KIND_BASE && kind < OBJ_KIND_END => {
+-            let object = exec.objs[usize::from(kind - OBJ_KIND_BASE)].as_ref()?;
++            let object = frame.objs[usize::from(kind - OBJ_KIND_BASE)].as_ref()?;
+             Some(JsValue::from(object.clone()))
+         }
+-        KIND_LITERAL => constant_from_code(exec.code, exec.nums[slot] as usize),
++        KIND_LITERAL => constant_from_code(ctx.code, frame.nums[slot] as usize),
++        _ => None,
++    }
++}
++
++#[inline]
++fn reg_to_jsvalue_pure(ctx: &ExecCtx<'_>, frame: &PureFrame, reg: u8) -> Option<JsValue> {
++    let slot = usize::from(reg);
++    match frame.kinds[slot] {
++        KIND_NUM => Some(box_number(frame.nums[slot])),
++        KIND_NULL => Some(JsValue::null()),
++        KIND_UNDEF => Some(JsValue::undefined()),
++        KIND_TRUE => Some(JsValue::from(true)),
++        KIND_FALSE => Some(JsValue::from(false)),
++        KIND_ARG => {
++            let index = frame.nums[slot] as usize;
++            Some(match ctx.args.get(index) {
++                Some(arg) => arg.to_jsvalue(),
++                None => JsValue::undefined(),
++            })
++        }
++        KIND_THIS => ctx
++            .this
++            .with_object(|_| ())
++            .is_some()
++            .then(|| ctx.this.to_jsvalue()),
+         _ => None,
+     }
+ }
+
+-fn strict_eq_regs(exec: &FloatExec, a: u8, b: u8) -> Option<bool> {
++fn strict_eq_general(ctx: &ExecCtx<'_>, frame: &FrameState, a: u8, b: u8) -> Option<bool> {
+     let a_slot = usize::from(a);
+     let b_slot = usize::from(b);
+-    if exec.kinds[a_slot] == KIND_NUM && exec.kinds[b_slot] == KIND_NUM {
+-        return Some(exec.nums[a_slot] == exec.nums[b_slot]);
++    if frame.kinds[a_slot] == KIND_NUM && frame.kinds[b_slot] == KIND_NUM {
++        return Some(frame.nums[a_slot] == frame.nums[b_slot]);
+     }
+-    let left = reg_value_owned(exec, a)?;
+-    let right = reg_value_owned(exec, b)?;
++    if let (Some(left), Some(right)) = (
++        argref_from_reg(ctx, frame, a),
++        argref_from_reg(ctx, frame, b),
++    ) {
++        return Some(argref_strict_eq(left, right));
++    }
++    let left = reg_to_jsvalue_general(ctx, frame, a)?;
++    let right = reg_to_jsvalue_general(ctx, frame, b)?;
+     Some(left.strict_equals(&right))
+ }
+
+-fn with_reg_object<R>(
+-    exec: &FloatExec,
+-    reg: u8,
+-    f: impl FnOnce(&JsObject) -> Option<R>,
+-) -> Option<R> {
+-    let slot = usize::from(reg);
+-    match exec.kinds[slot] {
+-        KIND_ARG => {
+-            let index = exec.nums[slot] as usize;
+-            exec.args.get(index)?.with_object(f).flatten()
+-        }
+-        KIND_THIS => exec.this.with_object(f).flatten(),
+-        kind if kind >= OBJ_KIND_BASE && kind < OBJ_KIND_END => {
+-            let object = exec.objs[usize::from(kind - OBJ_KIND_BASE)].as_ref()?;
+-            f(object)
+-        }
+-        _ => None,
++fn strict_eq_pure(ctx: &ExecCtx<'_>, frame: &PureFrame, a: u8, b: u8) -> Option<bool> {
++    let a_slot = usize::from(a);
++    let b_slot = usize::from(b);
++    if frame.kinds[a_slot] == KIND_NUM && frame.kinds[b_slot] == KIND_NUM {
++        return Some(frame.nums[a_slot] == frame.nums[b_slot]);
+     }
++    if let (Some(left), Some(right)) = (
++        pure_argref_from_reg(ctx, frame, a),
++        pure_argref_from_reg(ctx, frame, b),
++    ) {
++        return Some(argref_strict_eq(left, right));
++    }
++    let left = reg_to_jsvalue_pure(ctx, frame, a)?;
++    let right = reg_to_jsvalue_pure(ctx, frame, b)?;
++    Some(left.strict_equals(&right))
+ }
+
+-fn store_reg_value(exec: &mut FloatExec, reg: u8, value: JsValue) -> Option<()> {
++fn store_reg_value_general(frame: &mut FrameState, reg: u8, value: JsValue) -> Option<()> {
+     let slot = usize::from(reg);
+     if let Some(number) = value.as_number() {
+-        exec.kinds[slot] = KIND_NUM;
+-        exec.nums[slot] = number;
++        frame.kinds[slot] = KIND_NUM;
++        frame.nums[slot] = number;
+         return Some(());
+     }
+     if value.is_null() {
+-        exec.kinds[slot] = KIND_NULL;
++        frame.kinds[slot] = KIND_NULL;
+         return Some(());
+     }
+     if value.is_undefined() {
+-        exec.kinds[slot] = KIND_UNDEF;
++        frame.kinds[slot] = KIND_UNDEF;
+         return Some(());
+     }
+     if let Some(boolean) = value.as_boolean() {
+-        exec.kinds[slot] = if boolean { KIND_TRUE } else { KIND_FALSE };
++        frame.kinds[slot] = if boolean { KIND_TRUE } else { KIND_FALSE };
+         return Some(());
+     }
+     let object = value.as_object()?.clone();
+-    exec.objs[slot] = Some(object);
+-    exec.kinds[slot] = OBJ_KIND_BASE + reg;
++    frame.objs[slot] = Some(object);
++    frame.kinds[slot] = OBJ_KIND_BASE + reg;
+     Some(())
+ }
+
++#[inline]
++fn rejected_slot_attributes(attributes: SlotAttributes) -> bool {
++    attributes.intersects(
++        SlotAttributes::GET
++            | SlotAttributes::SET
++            | SlotAttributes::PROTOTYPE
++            | SlotAttributes::NOT_CACHEABLE,
++    )
++}
++
++#[inline]
++fn lookup_ic_slot(
++    ics: Option<&[InlineCache]>,
++    ic: u8,
++    key: &PropertyKey,
++    shape: &Shape,
++) -> Option<Slot> {
++    ics.and_then(|caches| caches.get(usize::from(ic)))
++        .and_then(|cache| cache.get_slot(shape))
++        .or_else(|| shape.lookup(key))
++}
++
++fn read_property_number(
++    ics: Option<&[InlineCache]>,
++    ic: u8,
++    key: &PropertyKey,
++    object: &JsObject,
++) -> Option<f64> {
++    if !object.is_ordinary() && !has_ordinary_construct_proto_methods(object) {
++        return None;
++    }
++    let borrowed = object.try_borrow().ok()?;
++    let properties = borrowed.properties();
++    let slot = lookup_ic_slot(ics, ic, key, &properties.shape)?;
++    if rejected_slot_attributes(slot.attributes) {
++        return None;
++    }
++    properties.storage.get(slot.index as usize)?.as_number()
++}
++
+ enum PropRead {
+     Num(f64),
++    Obj(JsObject),
+     Value(JsValue),
+ }
+
+ fn read_property_value(
+-    code: &CodeBlock,
++    ics: Option<&[InlineCache]>,
+     ic: u8,
+     key: &PropertyKey,
+     object: &JsObject,
+@@ -3179,52 +3675,142 @@ fn read_property_value(
+     }
+     let borrowed = object.try_borrow().ok()?;
+     let properties = borrowed.properties();
+-    let shape = &properties.shape;
+-    let slot = code
+-        .initialized_ic(usize::from(ic))
+-        .and_then(|cache| cache.get_slot(shape))
+-        .or_else(|| shape.lookup(key))?;
+-    if slot.attributes.intersects(
+-        SlotAttributes::GET
+-            | SlotAttributes::SET
+-            | SlotAttributes::PROTOTYPE
+-            | SlotAttributes::NOT_CACHEABLE,
+-    ) {
++    let slot = lookup_ic_slot(ics, ic, key, &properties.shape)?;
++    if rejected_slot_attributes(slot.attributes) {
+         return None;
+     }
+     let value = properties.storage.get(slot.index as usize)?;
+-    Some(match value.as_number() {
+-        Some(number) => PropRead::Num(number),
+-        None => PropRead::Value(value.clone()),
++    if let Some(number) = value.as_number() {
++        return Some(PropRead::Num(number));
++    }
++    if value.is_object() {
++        return Some(PropRead::Obj(value.as_object()?));
++    }
++    Some(PropRead::Value(value.clone()))
++}
++
++enum CachedMethod<R> {
++    Hit(R),
++    Bail,
++    Stale,
++}
++
++fn with_cached_method<R, F>(
++    hop: &JsObject,
++    entry: &MethodCacheEntry,
++    index: usize,
++    f: &mut F,
++) -> CachedMethod<R>
++where
++    F: FnMut(&JsObject) -> Option<R>,
++{
++    let Ok(borrowed) = hop.try_borrow() else {
++        return CachedMethod::Stale;
++    };
++    let properties = borrowed.properties();
++    let shape = &properties.shape;
++    if shape.to_addr_usize() != entry.hop_addrs[index]
++        || shape.unique_version() != entry.hop_versions[index]
++    {
++        return CachedMethod::Stale;
++    }
++    if index == usize::from(entry.owner_hop) {
++        let Some(value) = properties.storage.get(entry.slot_index as usize) else {
++            return CachedMethod::Stale;
++        };
++        return match value.with_object(|method_object| f(method_object)) {
++            Some(Some(result)) => CachedMethod::Hit(result),
++            _ => CachedMethod::Bail,
++        };
++    }
++    if index + 1 >= usize::from(entry.hop_count) {
++        return CachedMethod::Stale;
++    }
++    shape.with_prototype(|next| match next {
++        Some(next) => with_cached_method(next, entry, index + 1, f),
++        None => CachedMethod::Stale,
+     })
+ }
+
+-fn lookup_method_value(receiver: &JsObject, key: &PropertyKey) -> Option<JsValue> {
+-    let mut current = Some(receiver.clone());
+-    for _ in 0..MAX_PROTO_HOPS {
+-        let object = current?;
+-        if !object.is_ordinary() && !has_ordinary_construct_proto_methods(&object) {
++fn search_method_slot(
++    hop: &JsObject,
++    key: &PropertyKey,
++    addrs: &mut [usize; MAX_METHOD_HOPS],
++    versions: &mut [u32; MAX_METHOD_HOPS],
++    index: usize,
++) -> Option<(u8, u32)> {
++    if index >= MAX_METHOD_HOPS {
++        return None;
++    }
++    if !hop.is_ordinary() && !has_ordinary_construct_proto_methods(hop) {
++        return None;
++    }
++    let borrowed = hop.try_borrow().ok()?;
++    let properties = borrowed.properties();
++    let shape = &properties.shape;
++    addrs[index] = shape.to_addr_usize();
++    versions[index] = shape.unique_version();
++    if let Some(slot) = shape.lookup(key) {
++        if rejected_slot_attributes(slot.attributes) {
+             return None;
+         }
+-        let borrowed = object.try_borrow().ok()?;
+-        let properties = borrowed.properties();
+-        let shape = &properties.shape;
+-        if let Some(slot) = shape.lookup(key) {
+-            if slot.attributes.intersects(
+-                SlotAttributes::GET
+-                    | SlotAttributes::SET
+-                    | SlotAttributes::PROTOTYPE
+-                    | SlotAttributes::NOT_CACHEABLE,
+-            ) {
+-                return None;
++        return Some((index as u8, slot.index));
++    }
++    if index + 1 >= MAX_METHOD_HOPS {
++        return None;
++    }
++    shape.with_prototype(|next| {
++        let next = next?;
++        search_method_slot(next, key, addrs, versions, index + 1)
++    })
++}
++
++fn with_method_object<R, F>(
++    plan: &FloatLeafPlan,
++    cache_index: u8,
++    receiver: &JsObject,
++    key: &PropertyKey,
++    mut f: F,
++) -> Option<R>
++where
++    F: FnMut(&JsObject) -> Option<R>,
++{
++    let cache_cell = plan.method_caches.get(usize::from(cache_index))?;
++    let epoch = boa_gc::sweep_epoch();
++    if let Ok(cache) = cache_cell.try_borrow() {
++        for entry in cache.iter() {
++            if entry.hop_count == 0 || entry.epoch != epoch {
++                continue;
++            }
++            match with_cached_method::<R, F>(receiver, entry, 0, &mut f) {
++                CachedMethod::Hit(result) => return Some(result),
++                CachedMethod::Bail => return None,
++                CachedMethod::Stale => {}
+             }
+-            return properties.storage.get(slot.index as usize).cloned();
+         }
+-        let next = shape.with_prototype(|prototype| prototype.cloned());
+-        drop(borrowed);
+-        current = next;
+     }
+-    None
++    let mut addrs = [0usize; MAX_METHOD_HOPS];
++    let mut versions = [0u32; MAX_METHOD_HOPS];
++    let (owner_hop, slot_index) = search_method_slot(receiver, key, &mut addrs, &mut versions, 0)?;
++    let entry = MethodCacheEntry {
++        epoch,
++        hop_count: owner_hop + 1,
++        owner_hop,
++        slot_index,
++        hop_addrs: addrs,
++        hop_versions: versions,
++    };
++    if let Ok(mut cache) = cache_cell.try_borrow_mut() {
++        let slot = cache
++            .iter()
++            .position(|cached| cached.hop_count == 0 || cached.epoch != epoch)
++            .unwrap_or(0);
++        cache[slot] = entry;
++    }
++    match with_cached_method::<R, F>(receiver, &entry, 0, &mut f) {
++        CachedMethod::Hit(result) => Some(result),
++        _ => None,
++    }
+ }
+
+ fn resolve_binding_slot(
+@@ -3261,12 +3847,7 @@ fn resolve_binding_slot(
+             let properties = borrowed.properties();
+             let key = PropertyKey::from(slot.name.clone());
+             let slot = properties.shape.lookup(&key)?;
+-            if slot.attributes.intersects(
+-                SlotAttributes::GET
+-                    | SlotAttributes::SET
+-                    | SlotAttributes::PROTOTYPE
+-                    | SlotAttributes::NOT_CACHEABLE,
+-            ) {
++            if rejected_slot_attributes(slot.attributes) {
+                 return None;
+             }
+             properties.storage.get(slot.index as usize).cloned()
+@@ -3342,7 +3923,7 @@ fn literal_shape(
+ }
+
+ fn write_property_value(
+-    code: &CodeBlock,
++    ics: Option<&[InlineCache]>,
+     ic: u8,
+     key: &PropertyKey,
+     object: &JsObject,
+@@ -3355,16 +3936,9 @@ fn write_property_value(
+     let properties = borrowed.properties_mut();
+     let slot = {
+         let shape = &properties.shape;
+-        let cached = code
+-            .initialized_ic(usize::from(ic))
+-            .and_then(|cache| cache.get_slot(shape));
+-        let slot = cached.or_else(|| shape.lookup(key))?;
+-        if slot.attributes.intersects(
+-            SlotAttributes::GET
+-                | SlotAttributes::SET
+-                | SlotAttributes::PROTOTYPE
+-                | SlotAttributes::NOT_CACHEABLE,
+-        ) || !slot.attributes.contains(SlotAttributes::WRITABLE)
++        let slot = lookup_ic_slot(ics, ic, key, shape)?;
++        if rejected_slot_attributes(slot.attributes)
++            || !slot.attributes.contains(SlotAttributes::WRITABLE)
+         {
+             return None;
+         }
+@@ -3375,49 +3949,343 @@ fn write_property_value(
+     Some(())
+ }
+
+-fn step_arg_number(
+-    exec: &FloatExec,
+-    args: &[u8; MAX_FLOAT_ARGS],
++fn step_arg_number<F>(
+     argc: u8,
++    args: &[u8; MAX_FLOAT_ARGS],
+     index: usize,
+-) -> Option<f64> {
++    number: &F,
++) -> Option<f64>
++where
++    F: Fn(u8) -> Option<f64>,
++{
+     if index >= usize::from(argc) {
+         return Some(f64::NAN);
+     }
+-    reg_number(exec, *args.get(index)?)
++    number(*args.get(index)?)
+ }
+
+-fn exec_plan(
+-    plan: &FloatLeafPlan,
+-    function: &OrdinaryFunction,
+-    this: &JsValue,
+-    args: &[JsValue],
+-    context: &Context,
+-    depth: u8,
+-    pure_only: bool,
+-) -> Option<JsValue> {
+-    if depth > MAX_FLOAT_DEPTH {
++fn eval_math_call<F>(
++    op: u8,
++    argc: u8,
++    arg_regs: &[u8; MAX_FLOAT_ARGS],
++    number: F,
++) -> Option<f64>
++where
++    F: Fn(u8) -> Option<f64>,
++{
++    Some(match op {
++        MATH_IMUL => {
++            let a = step_arg_number(argc, arg_regs, 0, &number)?;
++            let b = step_arg_number(argc, arg_regs, 1, &number)?;
++            f64::from(f64_to_uint32(a).wrapping_mul(f64_to_uint32(b)) as i32)
++        }
++        MATH_MIN | MATH_MAX => {
++            let mut acc = if op == MATH_MIN {
++                f64::INFINITY
++            } else {
++                f64::NEG_INFINITY
++            };
++            for index in 0..usize::from(argc) {
++                let x = number(*arg_regs.get(index)?)?;
++                acc = if op == MATH_MIN {
++                    min_pair(acc, x)
++                } else {
++                    max_pair(acc, x)
++                };
++            }
++            acc
++        }
++        _ => {
++            let x = step_arg_number(argc, arg_regs, 0, &number)?;
++            apply_math_unary(op, x)?
++        }
++    })
++}
++
++fn prepare_ctx(ctx: &ExecCtx<'_>, plan: &FloatLeafPlan, math_verified: &mut u16) -> Option<()> {
++    if ctx.depth > MAX_FLOAT_DEPTH {
+         return None;
+     }
+-    if pure_only && plan.has_write {
++    if plan.uses_this && ctx.this.with_object(|_| ()).is_none() {
+         return None;
+     }
+-    if plan.uses_this && !this.is_object() {
++    if plan.needs_body && ctx.function.code.resident_body().is_none() {
+         return None;
+     }
+-    if plan.needs_body && function.code.resident_body().is_none() {
+-        return None;
++    if plan.math_mask != 0 {
++        let need = plan.math_mask & !*math_verified;
++        if need != 0 {
++            if !math_pristine(ctx.context, need) {
++                return None;
++            }
++            *math_verified |= need;
++        }
+     }
+-    if plan.math_mask != 0 && !math_pristine(context, plan.math_mask) {
+-        return None;
++    Some(())
++}
++
++fn with_float_ctor_plan<R>(
++    plan: &FloatLeafPlan,
++    binding: u8,
++    function: &OrdinaryFunction,
++    context: &Context,
++    f: impl FnOnce(&CtorPlan, &CodeBlock, &OrdinaryFunction, &JsObject) -> Option<R>,
++) -> Option<R> {
++    let target_value = resolve_binding(plan, binding, function, context)?;
++    target_value
++        .with_object(|target_object| {
++            let target_function = target_object.downcast_ref::<OrdinaryFunction>()?;
++            if target_function.realm != *context.realm() {
++                return None;
++            }
++            let target_code = &target_function.code;
++            if !target_code.has_prototype_property()
++                || !target_code.flags.get().contains(CodeBlockFlags::KS_RAN)
++                || target_code.resident_body().is_none()
++                || !target_function.get_fields().is_empty()
++                || !target_function.get_private_methods().is_empty()
++            {
++                return None;
++            }
++            let binding_slot = plan.bindings.get(usize::from(binding))?.as_ref()?;
++            let expected = binding_slot.expected.get();
++            if expected != NO_DEBUG_ID && expected != target_code.debug_id {
++                return None;
++            }
++            match with_ctor_plan(target_code, |target_plan| {
++                if expected == NO_DEBUG_ID {
++                    binding_slot.expected.set(target_code.debug_id);
++                }
++                f(target_plan, target_code, &target_function, target_object)
++            }) {
++                PlanLookup::Built(result) => result,
++                PlanLookup::Miss => None,
++            }
++        })
++        .flatten()
++}
++
++fn exec_pure_loop(
++    ctx: &ExecCtx<'_>,
++    plan: &FloatLeafPlan,
++    math_verified: u16,
++) -> Option<JsValue> {
++    let mut frame = PureFrame {
++        nums: [0.0; MAX_PURE_REGS],
++        kinds: [KIND_UNDEF; MAX_PURE_REGS],
++        ctor: None,
++    };
++    let mut pc = 0usize;
++    let step_count = usize::from(plan.step_count);
++    while pc < step_count {
++        let step = plan.steps[pc];
++        pc += 1;
++        match step {
++            FloatStep::SetArg { dst, index } => {
++                frame.kinds[usize::from(dst)] = KIND_ARG;
++                frame.nums[usize::from(dst)] = f64::from(index);
++            }
++            FloatStep::SetThis { dst } => {
++                frame.kinds[usize::from(dst)] = KIND_THIS;
++            }
++            FloatStep::SetConst { dst, kind } => {
++                frame.kinds[usize::from(dst)] = kind;
++            }
++            FloatStep::SetNum { dst, value } => {
++                frame.kinds[usize::from(dst)] = KIND_NUM;
++                frame.nums[usize::from(dst)] = value;
++            }
++            FloatStep::GetProp {
++                dst,
++                base,
++                key,
++                ic,
++            } => {
++                let key = plan.keys.get(usize::from(key))?.as_ref()?;
++                let number = with_reg_object_pure(ctx, &frame, base, |object| {
++                    read_property_number(ctx.ics, ic, key, object)
++                })?;
++                frame.kinds[usize::from(dst)] = KIND_NUM;
++                frame.nums[usize::from(dst)] = number;
++            }
++            FloatStep::GetThisProp { dst, key, ic } => {
++                let key = plan.keys.get(usize::from(key))?.as_ref()?;
++                let number = ctx
++                    .this
++                    .with_object(|object| read_property_number(ctx.ics, ic, key, object))
++                    .flatten()?;
++                frame.kinds[usize::from(dst)] = KIND_NUM;
++                frame.nums[usize::from(dst)] = number;
++            }
++            FloatStep::Move { dst, src } => {
++                let kind = frame.kinds[usize::from(src)];
++                if kind == KIND_CTOR {
++                    return None;
++                }
++                frame.kinds[usize::from(dst)] = kind;
++                frame.nums[usize::from(dst)] = frame.nums[usize::from(src)];
++            }
++            FloatStep::Unary { dst, src, op } => {
++                if op == UN_NOT {
++                    let truthy = reg_truthy_pure(ctx, &frame, src)?;
++                    frame.kinds[usize::from(dst)] = if truthy { KIND_FALSE } else { KIND_TRUE };
++                } else {
++                    let x = reg_number_pure(ctx, &frame, src)?;
++                    let value = apply_unary(op, x)?;
++                    frame.kinds[usize::from(dst)] = KIND_NUM;
++                    frame.nums[usize::from(dst)] = value;
++                }
++            }
++            FloatStep::Binary { dst, a, b, op } => {
++                let x = reg_number_pure(ctx, &frame, a)?;
++                let y = reg_number_pure(ctx, &frame, b)?;
++                let value = apply_binary(op, x, y)?;
++                frame.kinds[usize::from(dst)] = KIND_NUM;
++                frame.nums[usize::from(dst)] = value;
++            }
++            FloatStep::Cmp { dst, a, b, op } => {
++                let found = match op {
++                    CMP_EQ => strict_eq_pure(ctx, &frame, a, b)?,
++                    CMP_NEQ => !strict_eq_pure(ctx, &frame, a, b)?,
++                    _ => {
++                        let x = reg_number_pure(ctx, &frame, a)?;
++                        let y = reg_number_pure(ctx, &frame, b)?;
++                        apply_relation(op, x, y)?
++                    }
++                };
++                frame.kinds[usize::from(dst)] = if found { KIND_TRUE } else { KIND_FALSE };
++            }
++            FloatStep::MathCall {
++                dst,
++                op,
++                argc,
++                args: arg_regs,
++            } => {
++                let value = eval_math_call(op, argc, &arg_regs, |reg| {
++                    reg_number_pure(ctx, &frame, reg)
++                })?;
++                frame.kinds[usize::from(dst)] = KIND_NUM;
++                frame.nums[usize::from(dst)] = value;
++            }
++            FloatStep::NewCtor {
++                dst,
++                binding,
++                argc,
++                args: arg_regs,
++            } => {
++                frame.ctor = Some(PendingCtor {
++                    dst,
++                    binding,
++                    argc,
++                    args: arg_regs,
++                });
++                frame.kinds[usize::from(dst)] = KIND_CTOR;
++                frame.nums[usize::from(dst)] = 0.0;
++            }
++            FloatStep::CallMethod {
++                dst,
++                receiver,
++                key,
++                argc,
++                args: arg_regs,
++                cache,
++            } => {
++                let key = plan.keys.get(usize::from(key))?.as_ref()?;
++                let argc_usize = usize::from(argc);
++                if argc_usize > MAX_BORROWED_ARGS {
++                    return None;
++                }
++                let receiver_ref = pure_argref_from_reg(ctx, &frame, receiver)?;
++                let mut argbuf = [ArgRef::Undefined; MAX_BORROWED_ARGS];
++                for index in 0..argc_usize {
++                    let reg = *arg_regs.get(index)?;
++                    argbuf[index] = pure_argref_from_reg(ctx, &frame, reg)?;
++                }
++                let result = receiver_ref
++                    .with_object(|receiver_object| {
++                        with_method_object(plan, cache, receiver_object, key, |method_object| {
++                            call_pure_leaf_number(
++                                ctx,
++                                method_object,
++                                receiver_ref,
++                                ArgsRef::Refs(&argbuf[..argc_usize]),
++                                ctx.depth + 1,
++                                math_verified,
++                            )
++                        })
++                    })
++                    .flatten()?;
++                frame.kinds[usize::from(dst)] = KIND_NUM;
++                frame.nums[usize::from(dst)] = result;
++            }
++            FloatStep::Jump { target } => {
++                pc = usize::from(target);
++            }
++            FloatStep::JumpIfFalse { cond, target } => {
++                if !reg_truthy_pure(ctx, &frame, cond)? {
++                    pc = usize::from(target);
++                }
++            }
++            FloatStep::JumpIfTrue { cond, target } => {
++                if reg_truthy_pure(ctx, &frame, cond)? {
++                    pc = usize::from(target);
++                }
++            }
++            FloatStep::JumpCmp { a, b, op, target } => {
++                let x = reg_number_pure(ctx, &frame, a)?;
++                let y = reg_number_pure(ctx, &frame, b)?;
++                let relation = apply_relation(op, x, y)?;
++                if !relation {
++                    pc = usize::from(target);
++                }
++            }
++            FloatStep::Return { src } => {
++                let slot = usize::from(src);
++                if frame.kinds[slot] == KIND_CTOR {
++                    let pending = frame.ctor?;
++                    if pending.dst != src {
++                        return None;
++                    }
++                    let object = with_float_ctor_plan(
++                        plan,
++                        pending.binding,
++                        ctx.function,
++                        ctx.context,
++                        |target_plan, target_code, target_function, target_object| {
++                            let fields = target_plan.direct_fields.as_ref()?;
++                            construct_direct_fields(
++                                target_plan,
++                                fields,
++                                target_code,
++                                target_object,
++                                target_function,
++                                ctx.context,
++                                |index| {
++                                    if index >= usize::from(pending.argc) {
++                                        return Some(JsValue::undefined());
++                                    }
++                                    let reg = *pending.args.get(index)?;
++                                    reg_to_jsvalue_pure(ctx, &frame, reg)
++                                },
++                            )
++                        },
++                    )?;
++                    return Some(JsValue::from(object));
++                }
++                return reg_to_jsvalue_pure(ctx, &frame, src);
++            }
++            _ => return None,
++        }
+     }
+-    let code = &function.code;
+-    let mut exec = FloatExec {
+-        code,
+-        function,
+-        context,
+-        this,
+-        args,
++    None
++}
++
++fn exec_general_loop(
++    ctx: &ExecCtx<'_>,
++    plan: &FloatLeafPlan,
++    math_verified: u16,
++) -> Option<JsValue> {
++    let mut frame = FrameState {
+         nums: [0.0; MAX_FLOAT_REGS],
+         kinds: [KIND_UNDEF; MAX_FLOAT_REGS],
+         objs: std::array::from_fn(|_| None),
+@@ -3429,22 +4297,22 @@ fn exec_plan(
+         pc += 1;
+         match step {
+             FloatStep::SetArg { dst, index } => {
+-                exec.kinds[usize::from(dst)] = KIND_ARG;
+-                exec.nums[usize::from(dst)] = f64::from(index);
++                frame.kinds[usize::from(dst)] = KIND_ARG;
++                frame.nums[usize::from(dst)] = f64::from(index);
+             }
+             FloatStep::SetThis { dst } => {
+-                exec.kinds[usize::from(dst)] = KIND_THIS;
++                frame.kinds[usize::from(dst)] = KIND_THIS;
+             }
+             FloatStep::SetConst { dst, kind } => {
+-                exec.kinds[usize::from(dst)] = kind;
++                frame.kinds[usize::from(dst)] = kind;
+             }
+             FloatStep::SetNum { dst, value } => {
+-                exec.kinds[usize::from(dst)] = KIND_NUM;
+-                exec.nums[usize::from(dst)] = value;
++                frame.kinds[usize::from(dst)] = KIND_NUM;
++                frame.nums[usize::from(dst)] = value;
+             }
+             FloatStep::SetLiteral { dst, index } => {
+-                exec.kinds[usize::from(dst)] = KIND_LITERAL;
+-                exec.nums[usize::from(dst)] = f64::from(index);
++                frame.kinds[usize::from(dst)] = KIND_LITERAL;
++                frame.nums[usize::from(dst)] = f64::from(index);
+             }
+             FloatStep::GetProp {
+                 dst,
+@@ -3453,72 +4321,83 @@ fn exec_plan(
+                 ic,
+             } => {
+                 let key = plan.keys.get(usize::from(key))?.as_ref()?;
+-                let value = with_reg_object(&exec, base, |object| {
+-                    read_property_value(code, ic, key, object)
++                let read = with_reg_object_general(ctx, &frame, base, |object| {
++                    read_property_value(ctx.ics, ic, key, object)
+                 })?;
+-                match value {
++                match read {
+                     PropRead::Num(number) => {
+-                        exec.kinds[usize::from(dst)] = KIND_NUM;
+-                        exec.nums[usize::from(dst)] = number;
++                        frame.kinds[usize::from(dst)] = KIND_NUM;
++                        frame.nums[usize::from(dst)] = number;
++                    }
++                    PropRead::Obj(object) => {
++                        let slot = usize::from(dst);
++                        frame.objs[slot] = Some(object);
++                        frame.kinds[slot] = OBJ_KIND_BASE + dst;
+                     }
+-                    PropRead::Value(value) => store_reg_value(&mut exec, dst, value)?,
++                    PropRead::Value(value) => store_reg_value_general(&mut frame, dst, value)?,
+                 }
+             }
+             FloatStep::GetThisProp { dst, key, ic } => {
+                 let key = plan.keys.get(usize::from(key))?.as_ref()?;
+-                let value = exec
++                let read = ctx
+                     .this
+-                    .with_object(|object| read_property_value(code, ic, key, object))
++                    .with_object(|object| read_property_value(ctx.ics, ic, key, object))
+                     .flatten()?;
+-                match value {
++                match read {
+                     PropRead::Num(number) => {
+-                        exec.kinds[usize::from(dst)] = KIND_NUM;
+-                        exec.nums[usize::from(dst)] = number;
++                        frame.kinds[usize::from(dst)] = KIND_NUM;
++                        frame.nums[usize::from(dst)] = number;
++                    }
++                    PropRead::Obj(object) => {
++                        let slot = usize::from(dst);
++                        frame.objs[slot] = Some(object);
++                        frame.kinds[slot] = OBJ_KIND_BASE + dst;
+                     }
+-                    PropRead::Value(value) => store_reg_value(&mut exec, dst, value)?,
++                    PropRead::Value(value) => store_reg_value_general(&mut frame, dst, value)?,
+                 }
+             }
+             FloatStep::Move { dst, src } => {
+                 let dst_slot = usize::from(dst);
+                 let src_slot = usize::from(src);
+-                let kind = exec.kinds[src_slot];
++                let kind = frame.kinds[src_slot];
+                 if kind >= OBJ_KIND_BASE && kind < OBJ_KIND_END {
+-                    exec.objs[dst_slot] = exec.objs[usize::from(kind - OBJ_KIND_BASE)].clone();
+-                    exec.kinds[dst_slot] = OBJ_KIND_BASE + dst;
++                    frame.objs[dst_slot] =
++                        frame.objs[usize::from(kind - OBJ_KIND_BASE)].clone();
++                    frame.kinds[dst_slot] = OBJ_KIND_BASE + dst;
+                 } else {
+-                    exec.kinds[dst_slot] = kind;
+-                    exec.nums[dst_slot] = exec.nums[src_slot];
++                    frame.kinds[dst_slot] = kind;
++                    frame.nums[dst_slot] = frame.nums[src_slot];
+                 }
+             }
+             FloatStep::Unary { dst, src, op } => {
+                 if op == UN_NOT {
+-                    let truthy = reg_truthy(&exec, src)?;
+-                    exec.kinds[usize::from(dst)] = if truthy { KIND_FALSE } else { KIND_TRUE };
++                    let truthy = reg_truthy_general(ctx, &frame, src)?;
++                    frame.kinds[usize::from(dst)] = if truthy { KIND_FALSE } else { KIND_TRUE };
+                 } else {
+-                    let x = reg_number(&exec, src)?;
++                    let x = reg_number_general(ctx, &frame, src)?;
+                     let value = apply_unary(op, x)?;
+-                    exec.kinds[usize::from(dst)] = KIND_NUM;
+-                    exec.nums[usize::from(dst)] = value;
++                    frame.kinds[usize::from(dst)] = KIND_NUM;
++                    frame.nums[usize::from(dst)] = value;
+                 }
+             }
+             FloatStep::Binary { dst, a, b, op } => {
+-                let x = reg_number(&exec, a)?;
+-                let y = reg_number(&exec, b)?;
++                let x = reg_number_general(ctx, &frame, a)?;
++                let y = reg_number_general(ctx, &frame, b)?;
+                 let value = apply_binary(op, x, y)?;
+-                exec.kinds[usize::from(dst)] = KIND_NUM;
+-                exec.nums[usize::from(dst)] = value;
++                frame.kinds[usize::from(dst)] = KIND_NUM;
++                frame.nums[usize::from(dst)] = value;
+             }
+             FloatStep::Cmp { dst, a, b, op } => {
+                 let found = match op {
+-                    CMP_EQ => strict_eq_regs(&exec, a, b)?,
+-                    CMP_NEQ => !strict_eq_regs(&exec, a, b)?,
++                    CMP_EQ => strict_eq_general(ctx, &frame, a, b)?,
++                    CMP_NEQ => !strict_eq_general(ctx, &frame, a, b)?,
+                     _ => {
+-                        let x = reg_number(&exec, a)?;
+-                        let y = reg_number(&exec, b)?;
++                        let x = reg_number_general(ctx, &frame, a)?;
++                        let y = reg_number_general(ctx, &frame, b)?;
+                         apply_relation(op, x, y)?
+                     }
+                 };
+-                exec.kinds[usize::from(dst)] = if found { KIND_TRUE } else { KIND_FALSE };
++                frame.kinds[usize::from(dst)] = if found { KIND_TRUE } else { KIND_FALSE };
+             }
+             FloatStep::MathCall {
+                 dst,
+@@ -3526,35 +4405,11 @@ fn exec_plan(
+                 argc,
+                 args: arg_regs,
+             } => {
+-                let value = match op {
+-                    MATH_IMUL => {
+-                        let a = step_arg_number(&exec, &arg_regs, argc, 0)?;
+-                        let b = step_arg_number(&exec, &arg_regs, argc, 1)?;
+-                        f64::from(f64_to_uint32(a).wrapping_mul(f64_to_uint32(b)) as i32)
+-                    }
+-                    MATH_MIN | MATH_MAX => {
+-                        let mut acc = if op == MATH_MIN {
+-                            f64::INFINITY
+-                        } else {
+-                            f64::NEG_INFINITY
+-                        };
+-                        for index in 0..usize::from(argc) {
+-                            let x = reg_number(&exec, *arg_regs.get(index)?)?;
+-                            acc = if op == MATH_MIN {
+-                                min_pair(acc, x)
+-                            } else {
+-                                max_pair(acc, x)
+-                            };
+-                        }
+-                        acc
+-                    }
+-                    _ => {
+-                        let x = step_arg_number(&exec, &arg_regs, argc, 0)?;
+-                        apply_math_unary(op, x)?
+-                    }
+-                };
+-                exec.kinds[usize::from(dst)] = KIND_NUM;
+-                exec.nums[usize::from(dst)] = value;
++                let value = eval_math_call(op, argc, &arg_regs, |reg| {
++                    reg_number_general(ctx, &frame, reg)
++                })?;
++                frame.kinds[usize::from(dst)] = KIND_NUM;
++                frame.nums[usize::from(dst)] = value;
+             }
+             FloatStep::NewCtor {
+                 dst,
+@@ -3563,49 +4418,48 @@ fn exec_plan(
+                 args: arg_regs,
+             } => {
+                 let argc_usize = usize::from(argc);
+-                let mut ctor_args = [const { JsValue::undefined() }; MAX_FLOAT_ARGS];
+-                for index in 0..argc_usize {
+-                    let reg = *arg_regs.get(index)?;
+-                    ctor_args[index] = reg_value_owned(&exec, reg)?;
+-                }
+-                let target_value = resolve_binding(plan, binding, exec.function, exec.context)?;
+-                let object = target_value
+-                    .with_object(|target_object| {
+-                        let target_function = target_object.downcast_ref::<OrdinaryFunction>()?;
+-                        if target_function.realm != *exec.context.realm() {
+-                            return None;
+-                        }
+-                        let target_code = &target_function.code;
+-                        if !target_code.has_prototype_property()
+-                            || !target_code.flags.get().contains(CodeBlockFlags::KS_RAN)
+-                            || target_code.resident_body().is_none()
+-                            || !target_function.get_fields().is_empty()
+-                            || !target_function.get_private_methods().is_empty()
+-                        {
+-                            return None;
+-                        }
+-                        let binding_slot = plan.bindings.get(usize::from(binding))?.as_ref()?;
+-                        let expected = binding_slot.expected.get();
+-                        if expected != NO_DEBUG_ID && expected != target_code.debug_id {
+-                            return None;
+-                        }
+-                        let target_plan = ctor_plan_for_code(target_code)?;
+-                        if expected == NO_DEBUG_ID {
+-                            binding_slot.expected.set(target_code.debug_id);
++                let object = with_float_ctor_plan(
++                    plan,
++                    binding,
++                    ctx.function,
++                    ctx.context,
++                    |target_plan, target_code, target_function, target_object| {
++                        if target_plan.direct_fields.is_some() {
++                            construct_direct_fields(
++                                target_plan,
++                                target_plan.direct_fields.as_ref()?,
++                                target_code,
++                                target_object,
++                                target_function,
++                                ctx.context,
++                                |index| {
++                                    if index >= argc_usize {
++                                        return Some(JsValue::undefined());
++                                    }
++                                    let reg = *arg_regs.get(index)?;
++                                    reg_to_jsvalue_general(ctx, &frame, reg)
++                                },
++                            )
++                        } else {
++                            let mut ctor_args = [const { JsValue::undefined() }; MAX_FLOAT_ARGS];
++                            for index in 0..argc_usize {
++                                let reg = *arg_regs.get(index)?;
++                                ctor_args[index] = reg_to_jsvalue_general(ctx, &frame, reg)?;
++                            }
++                            construct_object(
++                                target_plan,
++                                target_code,
++                                target_object,
++                                target_function,
++                                &ctor_args[..argc_usize],
++                                ctx.context,
++                            )
+                         }
+-                        construct_object(
+-                            &target_plan,
+-                            target_code,
+-                            target_object,
+-                            &target_function,
+-                            &ctor_args[..argc_usize],
+-                            exec.context,
+-                        )
+-                    })
+-                    .flatten()?;
++                    },
++                )?;
+                 let dst_slot = usize::from(dst);
+-                exec.objs[dst_slot] = Some(object);
+-                exec.kinds[dst_slot] = OBJ_KIND_BASE + dst;
++                frame.objs[dst_slot] = Some(object);
++                frame.kinds[dst_slot] = OBJ_KIND_BASE + dst;
+             }
+             FloatStep::CallMethod {
+                 dst,
+@@ -3613,48 +4467,21 @@ fn exec_plan(
+                 key,
+                 argc,
+                 args: arg_regs,
++                cache,
+             } => {
+-                let argc_usize = usize::from(argc);
+                 let key = plan.keys.get(usize::from(key))?.as_ref()?;
+-                let receiver_value = reg_value_owned(&exec, receiver)?;
+-                let method = receiver_value
+-                    .with_object(|object| lookup_method_value(object, key))
+-                    .flatten()?;
+-                let mut call_args = [const { JsValue::undefined() }; MAX_FLOAT_ARGS];
+-                for index in 0..argc_usize {
+-                    let reg = *arg_regs.get(index)?;
+-                    call_args[index] = reg_value_owned(&exec, reg)?;
+-                }
+-                let result = method
+-                    .with_object(|target_object| {
+-                        let target_function = target_object.downcast_ref::<OrdinaryFunction>()?;
+-                        if target_function.realm != *exec.context.realm() {
+-                            return None;
+-                        }
+-                        let target_code = &target_function.code;
+-                        if !target_code.flags.get().contains(CodeBlockFlags::KS_RAN)
+-                            || target_code.resident_body().is_none()
+-                            || !target_function.get_fields().is_empty()
+-                            || !target_function.get_private_methods().is_empty()
+-                        {
+-                            return None;
+-                        }
+-                        let target_plan = float_plan_for_code(target_code)?;
+-                        if target_plan.has_write {
+-                            return None;
+-                        }
+-                        exec_plan(
+-                            &target_plan,
+-                            &target_function,
+-                            &receiver_value,
+-                            &call_args[..argc_usize],
+-                            exec.context,
+-                            depth + 1,
+-                            true,
+-                        )
+-                    })
+-                    .flatten()?;
+-                store_reg_value(&mut exec, dst, result)?;
++                let result = call_method_general(
++                    ctx,
++                    plan,
++                    &frame,
++                    receiver,
++                    key,
++                    cache,
++                    argc,
++                    &arg_regs,
++                    math_verified,
++                )?;
++                store_reg_value_general(&mut frame, dst, result)?;
+             }
+             FloatStep::NewObject { dst, literal } => {
+                 let info = *plan.literals.get(usize::from(literal))?;
+@@ -3663,25 +4490,27 @@ fn exec_plan(
+                 let mut storage = Vec::with_capacity(count);
+                 for index in 0..count {
+                     let field = *plan.literal_fields.get(start + index)?;
+-                    storage.push(reg_value_owned(&exec, field.value)?);
+-                }
+-                let shape = literal_shape(plan, literal, exec.context)?;
+-                let object = JsObject::from_shared_shape_and_data(shape, OrdinaryObject);
+-                {
+-                    let mut borrowed = object.borrow_mut();
+-                    borrowed.properties_mut().storage = storage;
++                    storage.push(reg_to_jsvalue_general(ctx, &frame, field.value)?);
+                 }
+-                let object = object.upcast();
++                let shape = literal_shape(plan, literal, ctx.context)?;
++                #[cfg(ks_boa_counts)]
++                crate::ks_counts::objects(1);
++                let object = JsObject::from_shared_shape_and_data_with_storage(
++                    shape,
++                    OrdinaryObject,
++                    storage,
++                )
++                .upcast();
+                 let dst_slot = usize::from(dst);
+-                exec.objs[dst_slot] = Some(object);
+-                exec.kinds[dst_slot] = OBJ_KIND_BASE + dst;
++                frame.objs[dst_slot] = Some(object);
++                frame.kinds[dst_slot] = OBJ_KIND_BASE + dst;
+             }
+             FloatStep::SetThisProp { value, key, ic } => {
+                 let key = plan.keys.get(usize::from(key))?.as_ref()?;
+-                let new_value = reg_value_owned(&exec, value)?;
+-                exec.this
++                let new_value = reg_to_jsvalue_general(ctx, &frame, value)?;
++                ctx.this
+                     .with_object(|object| {
+-                        write_property_value(code, ic, key, object, new_value.clone())
++                        write_property_value(ctx.ics, ic, key, object, new_value)
+                     })
+                     .flatten()?;
+             }
+@@ -3692,45 +4521,238 @@ fn exec_plan(
+                 ic,
+             } => {
+                 let key = plan.keys.get(usize::from(key))?.as_ref()?;
+-                let new_value = reg_value_owned(&exec, value)?;
+-                with_reg_object(&exec, object, |target| {
+-                    write_property_value(code, ic, key, target, new_value.clone())
++                let new_value = reg_to_jsvalue_general(ctx, &frame, value)?;
++                with_reg_object_general(ctx, &frame, object, |target| {
++                    write_property_value(ctx.ics, ic, key, target, new_value)
+                 })?;
+             }
+             FloatStep::GetBinding { dst, binding } => {
+-                let value = resolve_binding(plan, binding, exec.function, exec.context)?;
+-                store_reg_value(&mut exec, dst, value)?;
++                let value = resolve_binding(plan, binding, ctx.function, ctx.context)?;
++                store_reg_value_general(&mut frame, dst, value)?;
+             }
+             FloatStep::Jump { target } => {
+                 pc = usize::from(target);
+             }
+             FloatStep::JumpIfFalse { cond, target } => {
+-                if !reg_truthy(&exec, cond)? {
++                if !reg_truthy_general(ctx, &frame, cond)? {
+                     pc = usize::from(target);
+                 }
+             }
+             FloatStep::JumpIfTrue { cond, target } => {
+-                if reg_truthy(&exec, cond)? {
++                if reg_truthy_general(ctx, &frame, cond)? {
+                     pc = usize::from(target);
+                 }
+             }
+             FloatStep::JumpCmp { a, b, op, target } => {
+-                let x = reg_number(&exec, a)?;
+-                let y = reg_number(&exec, b)?;
++                let x = reg_number_general(ctx, &frame, a)?;
++                let y = reg_number_general(ctx, &frame, b)?;
+                 let relation = apply_relation(op, x, y)?;
+                 if !relation {
+                     pc = usize::from(target);
+                 }
+             }
+             FloatStep::Return { src } => {
+-                return reg_value_owned(&exec, src);
++                return reg_to_jsvalue_general(ctx, &frame, src);
+             }
+         }
+     }
+     None
+ }
+
+-#[inline(never)]
++fn exec_dispatch(
++    ctx: &ExecCtx<'_>,
++    plan: &FloatLeafPlan,
++    pure_only: bool,
++    math_verified: u16,
++) -> Option<JsValue> {
++    if pure_only && plan.has_write {
++        return None;
++    }
++    let mut math_verified = math_verified;
++    prepare_ctx(ctx, plan, &mut math_verified)?;
++    if plan.pure_state.get() != 2 {
++        if let Some(value) = exec_pure_loop(ctx, plan, math_verified) {
++            if plan.pure_state.get() == 0 {
++                plan.pure_state.set(1);
++            }
++            return Some(value);
++        }
++        plan.pure_state.set(2);
++    }
++    exec_general_loop(ctx, plan, math_verified)
++}
++
++fn call_leaf_function<'a>(
++    ctx: &ExecCtx<'a>,
++    method_object: &JsObject,
++    receiver: ArgRef<'a>,
++    args: ArgsRef<'a>,
++    depth: u8,
++    math_verified: u16,
++    pure_only: bool,
++) -> Option<JsValue> {
++    let target_function = method_object.downcast_ref::<OrdinaryFunction>()?;
++    if target_function.realm != *ctx.context.realm() {
++        return None;
++    }
++    let target_code = &target_function.code;
++    if target_code.float_call_state() == 2
++        || !target_code.flags.get().contains(CodeBlockFlags::KS_RAN)
++        || target_code.resident_body().is_none()
++        || !target_function.get_fields().is_empty()
++        || !target_function.get_private_methods().is_empty()
++    {
++        return None;
++    }
++    let ics = target_code
++        .resident_body()
++        .and_then(|body| body.ic.get())
++        .map(|caches| caches.as_slice());
++    match with_float_plan(target_code, |target_plan| {
++        if pure_only && target_plan.has_write {
++            return None;
++        }
++        let new_ctx = ExecCtx {
++            code: target_code,
++            ics,
++            function: &target_function,
++            context: ctx.context,
++            this: receiver,
++            args,
++            depth,
++        };
++        exec_dispatch(&new_ctx, target_plan, pure_only, math_verified)
++    }) {
++        PlanLookup::Built(result) => result,
++        PlanLookup::Miss => {
++            target_code.set_float_call_state(2);
++            None
++        }
++    }
++}
++
++fn call_pure_leaf_number<'a>(
++    ctx: &ExecCtx<'a>,
++    method_object: &JsObject,
++    receiver: ArgRef<'a>,
++    args: ArgsRef<'a>,
++    depth: u8,
++    math_verified: u16,
++) -> Option<f64> {
++    let target_function = method_object.downcast_ref::<OrdinaryFunction>()?;
++    if target_function.realm != *ctx.context.realm() {
++        return None;
++    }
++    let target_code = &target_function.code;
++    if target_code.float_call_state() == 2
++        || !target_code.flags.get().contains(CodeBlockFlags::KS_RAN)
++        || target_code.resident_body().is_none()
++        || !target_function.get_fields().is_empty()
++        || !target_function.get_private_methods().is_empty()
++    {
++        return None;
++    }
++    let ics = target_code
++        .resident_body()
++        .and_then(|body| body.ic.get())
++        .map(|caches| caches.as_slice());
++    match with_float_plan(target_code, |target_plan| {
++        if target_plan.has_write || target_plan.pure_state.get() == 2 {
++            return None;
++        }
++        let new_ctx = ExecCtx {
++            code: target_code,
++            ics,
++            function: &target_function,
++            context: ctx.context,
++            this: receiver,
++            args,
++            depth,
++        };
++        let mut verified = math_verified;
++        prepare_ctx(&new_ctx, target_plan, &mut verified)?;
++        let value = match exec_pure_loop(&new_ctx, target_plan, verified) {
++            Some(value) => value,
++            None => {
++                target_plan.pure_state.set(2);
++                return None;
++            }
++        };
++        if target_plan.pure_state.get() == 0 {
++            target_plan.pure_state.set(1);
++        }
++        value.as_number()
++    }) {
++        PlanLookup::Built(result) => result,
++        PlanLookup::Miss => {
++            target_code.set_float_call_state(2);
++            None
++        }
++    }
++}
++
++fn call_method_general<'a>(
++    ctx: &ExecCtx<'a>,
++    plan: &'a FloatLeafPlan,
++    frame: &'a FrameState,
++    receiver: u8,
++    key: &PropertyKey,
++    cache: u8,
++    argc: u8,
++    arg_regs: &[u8; MAX_FLOAT_ARGS],
++    math_verified: u16,
++) -> Option<JsValue> {
++    let argc_usize = usize::from(argc);
++    let receiver_ref = argref_from_reg(ctx, frame, receiver)?;
++    if receiver_ref.with_object(|_| ()).is_none() {
++        return None;
++    }
++    let mut borrowed_args = [ArgRef::Undefined; MAX_BORROWED_ARGS];
++    let mut use_owned = argc_usize > MAX_BORROWED_ARGS;
++    if !use_owned {
++        for index in 0..argc_usize {
++            let reg = *arg_regs.get(index)?;
++            match argref_from_reg(ctx, frame, reg) {
++                Some(arg) => borrowed_args[index] = arg,
++                None => {
++                    use_owned = true;
++                    break;
++                }
++            }
++        }
++    }
++    let owned_args: Option<[JsValue; MAX_FLOAT_ARGS]> = if use_owned {
++        let mut values = [const { JsValue::undefined() }; MAX_FLOAT_ARGS];
++        for index in 0..argc_usize {
++            let reg = *arg_regs.get(index)?;
++            values[index] = reg_to_jsvalue_general(ctx, frame, reg)?;
++        }
++        Some(values)
++    } else {
++        None
++    };
++    let args = match &owned_args {
++        Some(values) => ArgsRef::Values(&values[..argc_usize]),
++        None => ArgsRef::Refs(&borrowed_args[..argc_usize]),
++    };
++    receiver_ref
++        .with_object(|receiver_object| {
++            with_method_object(plan, cache, receiver_object, key, |method_object| {
++                call_leaf_function(
++                    ctx,
++                    method_object,
++                    receiver_ref,
++                    args,
++                    ctx.depth + 1,
++                    math_verified,
++                    true,
++                )
++            })
++        })
++        .flatten()
++}
++
++#[inline]
+ pub(crate) fn try_call(
+     function: &OrdinaryFunction,
+     argument_count: usize,
+@@ -3741,6 +4763,20 @@ pub(crate) fn try_call(
+         return false;
+     }
+     let flags = code.flags.get();
++    if !flags.contains(CodeBlockFlags::KS_RAN) {
++        return false;
++    }
++    try_call_ready(function, flags, argument_count, context)
++}
++
++#[inline(never)]
++fn try_call_ready(
++    function: &OrdinaryFunction,
++    flags: CodeBlockFlags,
++    argument_count: usize,
++    context: &mut Context,
++) -> bool {
++    let code = &function.code;
+     if flags.intersects(
+         CodeBlockFlags::IS_CLASS_CONSTRUCTOR
+             | CodeBlockFlags::IS_DERIVED_CONSTRUCTOR
+@@ -3753,9 +4789,6 @@ pub(crate) fn try_call(
+         code.set_float_call_state(2);
+         return false;
+     }
+-    if !flags.contains(CodeBlockFlags::KS_RAN) {
+-        return false;
+-    }
+     if function.realm != *context.realm()
+         || code.resident_body().is_none()
+         || !function.get_fields().is_empty()
+@@ -3763,39 +4796,53 @@ pub(crate) fn try_call(
+     {
+         return false;
+     }
+-    let Some(plan) = float_plan_for_code(code) else {
+-        code.set_float_call_state(2);
+-        return false;
+-    };
+-    code.set_float_call_state(1);
+-    let Some(fp) = context
+-        .vm
+-        .stack
+-        .stack
+-        .len()
+-        .checked_sub(argument_count + 2)
+-    else {
+-        return false;
+-    };
+-    let value = {
+-        let ctx: &Context = context;
+-        let stack = &ctx.vm.stack.stack;
+-        let this = &stack[fp];
+-        let args = &stack[fp + 2..];
+-        exec_plan(&plan, function, this, args, ctx, 0, false)
+-    };
+-    let Some(value) = value else {
+-        return false;
+-    };
+-    {
+-        let stack = &mut context.vm.stack.stack;
+-        stack[fp] = value;
+-        stack.truncate(fp + 1);
++    let outcome = with_float_plan(code, |plan| {
++        code.set_float_call_state(1);
++        let fp = context
++            .vm
++            .stack
++            .stack
++            .len()
++            .checked_sub(argument_count + 2)?;
++        let value = {
++            let ctx: &Context = context;
++            let stack = &ctx.vm.stack.stack;
++            let ics = code
++                .resident_body()
++                .and_then(|body| body.ic.get())
++                .map(|caches| caches.as_slice());
++            let exec_ctx = ExecCtx {
++                code,
++                ics,
++                function,
++                context: ctx,
++                this: ArgRef::from_value(&stack[fp]),
++                args: ArgsRef::Values(&stack[fp + 2..]),
++                depth: 0,
++            };
++            exec_dispatch(&exec_ctx, plan, false, 0)
++        };
++        let value = value?;
++        {
++            let stack = &mut context.vm.stack.stack;
++            stack[fp] = value;
++            stack.truncate(fp + 1);
++        }
++        context.vm.set_return_value(JsValue::undefined());
++        Some(())
++    });
++    match outcome {
++        PlanLookup::Miss => {
++            code.set_float_call_state(2);
++            false
++        }
++        PlanLookup::Built(Some(())) => {
++            #[cfg(test)]
++            LEAF_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
++            true
++        }
++        PlanLookup::Built(None) => false,
+     }
+-    context.vm.set_return_value(JsValue::undefined());
+-    #[cfg(test)]
+-    LEAF_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
+-    true
+ }
+
+ #[cfg(test)]
