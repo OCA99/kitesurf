@@ -212,6 +212,29 @@ const ATTRS_FLAGS_MASK: u64 = 0xff << ATTRS_FLAGS_SHIFT;
 const ATTRS_TAG_MASK: u64 = 0xff << ATTRS_TAG_SHIFT;
 const ATTRS_META_MASK: u64 = 0xffff << ATTRS_META_SHIFT;
 
+#[inline]
+fn attrs_tag(attrs: u64) -> u8 {
+    ((attrs >> ATTRS_TAG_SHIFT) as u8) & TAG_MASK
+}
+
+#[inline]
+fn attrs_inherited(attrs: u64) -> bool {
+    ((attrs >> ATTRS_FLAGS_SHIFT) as u8) & PROP_FLAG_INHERITED != 0
+}
+
+#[inline]
+fn attrs_meta(attrs: u64) -> u16 {
+    (attrs >> ATTRS_META_SHIFT) as u16
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarUpdate {
+    Updated,
+    ReadOnly,
+    Declined,
+    Miss,
+}
+
 // Four 64-bit words: packed identity, value bits, epoch/proto epoch, aux/flags/tag/meta.
 #[repr(C)]
 pub(crate) struct PropLeaseEntry {
@@ -330,6 +353,7 @@ impl PropLeaseEntry {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn value_tag(&self) -> u8 {
         ((self.aux_attrs.get() >> ATTRS_TAG_SHIFT) as u8) & TAG_MASK
@@ -340,6 +364,7 @@ impl PropLeaseEntry {
         self.bits.get()
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn aux(&self) -> u32 {
         self.aux_attrs.get() as u32
@@ -525,6 +550,63 @@ impl PropLeaseTable {
     }
 
     #[inline]
+    fn mark_hit(e: &PropLeaseEntry) -> u64 {
+        let attrs = e.aux_attrs.get();
+        if attrs_tag(attrs) & TAG_HIT == 0 {
+            let marked = attrs | (u64::from(TAG_HIT) << ATTRS_TAG_SHIFT);
+            e.aux_attrs.set(marked);
+            marked
+        } else {
+            attrs
+        }
+    }
+
+    // One packed-attrs read serves the caller's tag/flags/meta checks and the hit mark.
+    #[inline]
+    pub(crate) fn with_hit<R>(
+        &self,
+        slot: u32,
+        key_id: u32,
+        epoch: u32,
+        f: impl FnOnce(&PropLeaseEntry, u64, u32) -> R,
+    ) -> Option<R> {
+        let base = Self::base(slot, key_id);
+        let id = PropLeaseEntry::pack_id(slot, key_id);
+        let e = &self.entries[base];
+        if e.id.get() == id {
+            let ep = e.epoch_proto.get();
+            if ep as u32 == epoch {
+                let attrs = Self::mark_hit(e);
+                return Some(f(e, attrs, (ep >> 32) as u32));
+            }
+        }
+        let e = &self.entries[base + 1];
+        if e.id.get() == id {
+            let ep = e.epoch_proto.get();
+            if ep as u32 == epoch {
+                let attrs = Self::mark_hit(e);
+                return Some(f(e, attrs, (ep >> 32) as u32));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn attrs_tag_of(attrs: u64) -> u8 {
+        attrs_tag(attrs)
+    }
+
+    #[inline]
+    pub(crate) fn attrs_inherited_of(attrs: u64) -> bool {
+        attrs_inherited(attrs)
+    }
+
+    #[inline]
+    pub(crate) fn attrs_meta_of(attrs: u64) -> u16 {
+        attrs_meta(attrs)
+    }
+
+    #[inline]
     pub(crate) fn inherited_key_gen(&self, meta: u16) -> u32 {
         meta.checked_sub(1)
             .and_then(|idx| self.inherited.borrow().get(usize::from(idx)).map(|m| m.key_gen))
@@ -682,6 +764,96 @@ impl PropLeaseTable {
     }
 
     #[inline]
+    pub(crate) fn try_update_scalar(
+        &self,
+        slot: u32,
+        key_id: u32,
+        tag: u8,
+        aux: u32,
+        bits: u64,
+        epoch: u32,
+    ) -> ScalarUpdate {
+        let base = Self::base(slot, key_id);
+        let id = PropLeaseEntry::pack_id(slot, key_id);
+        let e = &self.entries[base];
+        let idx = if e.id.get() == id && e.epoch() == epoch {
+            base
+        } else {
+            let e = &self.entries[base + 1];
+            if e.id.get() == id && e.epoch() == epoch {
+                base + 1
+            } else {
+                return ScalarUpdate::Miss;
+            }
+        };
+        let e = &self.entries[idx];
+        let attrs = e.aux_attrs.get();
+        let flags = (attrs >> ATTRS_FLAGS_SHIFT) as u8;
+        if flags & (PROP_FLAG_VIRTUAL | PROP_FLAG_INHERITED) != 0 {
+            return ScalarUpdate::Declined;
+        }
+        if flags & PROP_FLAG_WRITABLE == 0 {
+            return ScalarUpdate::ReadOnly;
+        }
+        let tag_byte = (((attrs >> ATTRS_TAG_SHIFT) as u8) & !TAG_MASK) | (tag & TAG_MASK);
+        let (flags_out, listed_new) = if flags & PROP_FLAG_DIRTY == 0 {
+            (
+                flags | PROP_FLAG_DIRTY | PROP_FLAG_LISTED,
+                flags & PROP_FLAG_LISTED == 0,
+            )
+        } else {
+            (flags, false)
+        };
+        e.aux_attrs.set(
+            u64::from(aux)
+                | (u64::from(flags_out) << ATTRS_FLAGS_SHIFT)
+                | (u64::from(tag_byte) << ATTRS_TAG_SHIFT)
+                | (attrs & ATTRS_META_MASK),
+        );
+        e.bits.set(bits);
+        if listed_new {
+            self.dirty.borrow_mut().push(idx as u16);
+        }
+        ScalarUpdate::Updated
+    }
+
+    #[inline]
+    pub(crate) fn create_scalar(
+        &self,
+        slot: u32,
+        key_id: u32,
+        tag: u8,
+        aux: u32,
+        bits: u64,
+        epoch: u32,
+    ) -> Option<u8> {
+        let base = Self::base(slot, key_id);
+        let idx = self.choose_way(base, epoch)?;
+        if self.entries[idx].key_id() != 0 {
+            self.release_meta(idx);
+        }
+        self.entries[idx].init(
+            slot,
+            key_id,
+            bits,
+            epoch,
+            0,
+            aux,
+            PROP_FLAG_WRITABLE
+                | PROP_FLAG_ENUMERABLE
+                | PROP_FLAG_CONFIGURABLE
+                | PROP_FLAG_NEW
+                | PROP_FLAG_DIRTY
+                | PROP_FLAG_LISTED,
+            tag & TAG_MASK,
+            0,
+        );
+        self.dirty.borrow_mut().push(idx as u16);
+        self.mark_recorded(idx);
+        Some(2)
+    }
+
+    #[inline]
     pub(crate) fn try_set_scalar(
         &self,
         slot: u32,
@@ -690,46 +862,17 @@ impl PropLeaseTable {
         epoch: u32,
         creatable: impl FnOnce() -> bool,
     ) -> Option<u8> {
-        let base = Self::base(slot, key_id);
-        if let Some(idx) = Self::find(&self.entries, base, slot, key_id, epoch) {
-            let flags = self.entries[idx].raw_flags();
-            if flags & (PROP_FLAG_VIRTUAL | PROP_FLAG_INHERITED) != 0 {
-                return None;
+        match self.try_update_scalar(slot, key_id, val.tag, val.aux, val.bits, epoch) {
+            ScalarUpdate::Updated => Some(1),
+            ScalarUpdate::ReadOnly => Some(0),
+            ScalarUpdate::Declined => None,
+            ScalarUpdate::Miss => {
+                if !creatable() {
+                    return None;
+                }
+                self.create_scalar(slot, key_id, val.tag, val.aux, val.bits, epoch)
             }
-            if flags & PROP_FLAG_WRITABLE == 0 {
-                return Some(0);
-            }
-            self.write_scalar(idx, val, false);
-            return Some(1);
         }
-        if !creatable() {
-            return None;
-        }
-        let Some(idx) = self.choose_way(base, epoch) else {
-            return None;
-        };
-        if self.entries[idx].key_id() != 0 {
-            self.release_meta(idx);
-        }
-        self.entries[idx].init(
-            slot,
-            key_id,
-            val.bits,
-            epoch,
-            0,
-            val.aux,
-            PROP_FLAG_WRITABLE
-                | PROP_FLAG_ENUMERABLE
-                | PROP_FLAG_CONFIGURABLE
-                | PROP_FLAG_NEW
-                | PROP_FLAG_DIRTY
-                | PROP_FLAG_LISTED,
-            val.tag & TAG_MASK,
-            0,
-        );
-        self.dirty.borrow_mut().push(idx as u16);
-        self.mark_recorded(idx);
-        Some(2)
     }
 
     #[inline]
@@ -969,6 +1112,41 @@ mod tests {
         assert_ne!(meta, 0);
         assert_eq!(table.inherited_key_gen(meta), 11);
         assert!(table.recorded_unhit(1).is_empty(), "hit entries stay leased");
+    }
+
+    #[test]
+    fn with_hit_reads_packed_attrs_and_marks_hit() {
+        let table = PropLeaseTable::new();
+        table.record(
+            3,
+            4,
+            ALL_FLAGS | PROP_FLAG_INHERITED,
+            num(5),
+            1,
+            0xdead_beef,
+            9,
+            10,
+        );
+        let (tag, bits, inherited, proto_epoch, meta) = table
+            .with_hit(3, 4, 1, |entry, attrs, ep| {
+                (
+                    PropLeaseTable::attrs_tag_of(attrs),
+                    entry.bits(),
+                    PropLeaseTable::attrs_inherited_of(attrs),
+                    ep,
+                    PropLeaseTable::attrs_meta_of(attrs),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            (tag, bits, inherited, proto_epoch),
+            (LV_NUM, 5, true, 0xdead_beef)
+        );
+        assert_ne!(meta, 0);
+        assert_eq!(table.inherited_key_gen(meta), 9);
+        assert!(table.with_hit(3, 4, 2, |_, _, _| ()).is_none());
+        assert!(table.recorded_unhit(1).is_empty());
+        assert!(table.lookup(3, 4, 1).is_some());
     }
 
     #[test]

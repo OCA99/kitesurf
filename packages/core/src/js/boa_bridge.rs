@@ -1711,18 +1711,25 @@ fn proto_cache_lookup(slot: u32) -> Option<Option<JsObject>> {
     match entry.kind {
         PROTO_KIND_NULL => Some(None),
         PROTO_KIND_WEAK => {
-            if let Some(o) = weak_boa_get(entry.weak) {
-                Some(Some(o))
-            } else {
-                PROTO_CACHE.with(|cell| {
-                    let mut cache = cell.borrow_mut();
-                    let e = &mut cache.entries[(slot as usize) & (PROTO_CACHE_SLOTS - 1)];
-                    if e.kind == PROTO_KIND_WEAK && e.weak == entry.weak {
-                        *e = ProtoCacheEntry::EMPTY;
-                    }
-                });
-                None
+            let upgraded = WEAK_BOA.with(|t| {
+                t.borrow()
+                    .get_ref(entry.weak)
+                    .and_then(|w| w.upgrade())
+            });
+            if let Some(o) = upgraded {
+                return Some(Some(o));
             }
+            PROTO_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                let e = &mut cache.entries[(slot as usize) & (PROTO_CACHE_SLOTS - 1)];
+                if e.kind == PROTO_KIND_WEAK && e.weak == entry.weak {
+                    *e = ProtoCacheEntry::EMPTY;
+                }
+            });
+            WEAK_BOA.with(|t| {
+                t.borrow_mut().release(entry.weak);
+            });
+            None
         }
         _ => None,
     }
@@ -7073,9 +7080,6 @@ fn host_trap_get_named_pure(
     key: &JsString,
     cached_key_id: &Cell<u32>,
 ) -> Option<BoaValue> {
-    if dom_fastpath::has_brands() || (key.len() == 6 && key == &js_string!("length")) {
-        return None;
-    }
     let key_id = cached_key_id.get();
     if key_id == 0 {
         return None;
@@ -7084,45 +7088,47 @@ fn host_trap_get_named_pure(
     if epoch == 0 {
         return None;
     }
+    if dom_fastpath::has_brands() || (key.len() == 6 && key == &js_string!("length")) {
+        return None;
+    }
     let slot = lease_slot(read_v8_handle_slots(target)?)?;
     // A matching epoch implies value leases are live: invalidation always bumps it.
     PROP_LEASES.with(|table| {
-        let entry = table.find_hit(slot, key_id, epoch)?;
-        let (tag, aux, bits, inherited, proto_epoch, meta) = (
-            entry.value_tag(),
-            entry.aux(),
-            entry.bits(),
-            entry.flags() & PROP_FLAG_INHERITED != 0,
-            entry.proto_epoch(),
-            entry.meta(),
-        );
-        if inherited {
-            let key_gen = if meta != 0 {
-                table.inherited_key_gen(meta)
-            } else {
-                0
-            };
-            let current = BOA_TO_V8_PROTO_EPOCH.with(Cell::get);
-            if current == 0 || proto_epoch != current || key_gen != proto_key_gen(key_id) {
-                return None;
-            }
-        }
-        match tag {
-            LV_UNDEF => Some(BoaValue::undefined()),
-            LV_NULL => Some(BoaValue::null()),
-            LV_FALSE => Some(BoaValue::from(false)),
-            LV_TRUE => Some(BoaValue::from(true)),
-            LV_NUM => Some(BoaValue::from(f64::from_bits(bits))),
-            LV_STR => cached_boa_string(bits as u32).map(BoaValue::from),
-            LV_BOA_STR => boa_lease_string_get(aux).map(BoaValue::from),
-            LV_OBJ => {
-                if CC_ACTIVE.with(Cell::get) || V8_RELEASE_PENDING.with(Cell::get) {
-                    return None;
+        table
+            .with_hit(slot, key_id, epoch, |entry, attrs, proto_epoch| {
+                if PropLeaseTable::attrs_inherited_of(attrs) {
+                    let meta = PropLeaseTable::attrs_meta_of(attrs);
+                    let current = BOA_TO_V8_PROTO_EPOCH.with(Cell::get);
+                    if current == 0 || proto_epoch != current {
+                        return None;
+                    }
+                    let key_gen = if meta != 0 {
+                        table.inherited_key_gen(meta)
+                    } else {
+                        0
+                    };
+                    if key_gen != proto_key_gen(key_id) {
+                        return None;
+                    }
                 }
-                weak_boa_get(bits).map(|o| o.into())
-            }
-            _ => None,
-        }
+                match PropLeaseTable::attrs_tag_of(attrs) {
+                    LV_UNDEF => Some(BoaValue::undefined()),
+                    LV_NULL => Some(BoaValue::null()),
+                    LV_FALSE => Some(BoaValue::from(false)),
+                    LV_TRUE => Some(BoaValue::from(true)),
+                    LV_NUM => Some(BoaValue::from(f64::from_bits(entry.bits()))),
+                    LV_STR => cached_boa_string(entry.bits() as u32).map(BoaValue::from),
+                    LV_BOA_STR => boa_lease_string_get(attrs as u32).map(BoaValue::from),
+                    LV_OBJ => {
+                        if CC_ACTIVE.with(Cell::get) || V8_RELEASE_PENDING.with(Cell::get) {
+                            return None;
+                        }
+                        weak_boa_get(entry.bits()).map(|o| o.into())
+                    }
+                    _ => None,
+                }
+            })
+            .flatten()
     })
 }
 
@@ -7438,18 +7444,17 @@ fn reflect_get(
 // boa's own, so plain objects and arrays keep Object.prototype and Array.prototype.
 #[inline(never)]
 fn host_trap_get_prototype_of(target: &JsObject, ctx: &mut Context) -> JsResult<JsPrototype> {
-    let own = target.prototype().clone();
     // The Proxy invariant pins a non-extensible target's answer to its own prototype.
     if !target.is_extensible(ctx)? {
-        return Ok(own);
+        return Ok(target.prototype().clone());
     }
     let Some(handle) = read_v8_handle(target, ctx) else {
-        return Ok(own);
+        return Ok(target.prototype().clone());
     };
     let v8 = get_v8(handle);
     // Not dyn_ref: its instanceof check rejects an object with a null prototype.
     if !v8.is_object() {
-        return Ok(own);
+        return Ok(target.prototype().clone());
     }
     if let Some(slot) = fast_v8_slot(handle) {
         if let Some(cached) = proto_cache_lookup(slot) {
@@ -7481,14 +7486,9 @@ fn host_trap_get_prototype_of(target: &JsObject, ctx: &mut Context) -> JsResult<
                 }
                 return Ok(None);
             };
-            if let Some(p) = boa_intrinsic_prototype_for(&raw, ctx) {
-                if !ran {
-                    proto_cache_record(slot, Some(&p));
-                }
-                return Ok(Some(p));
-            }
             // Not v8_to_boa: its Promise probe costs a crossing, and a prototype is not a
-            // promise to bridge.
+            // promise to bridge. v8_plain_object_to_boa still maps intrinsic prototypes to
+            // boa's own objects before minting a proxy.
             let p = v8_node_to_boa(raw, ctx).as_object();
             if let Some(obj) = p.as_ref().filter(|_| !ran) {
                 proto_cache_record(slot, Some(obj));
@@ -7500,7 +7500,7 @@ fn host_trap_get_prototype_of(target: &JsObject, ctx: &mut Context) -> JsResult<
             invalidate_value_leases();
             invalidate_proto_cache();
         }
-        return Ok(own);
+        return Ok(target.prototype().clone());
     }
     let obj: js_sys::Object = v8.unchecked_into();
     let proto: wasm_bindgen::JsValue =
@@ -7536,11 +7536,16 @@ fn host_trap_has(target: &JsObject, key: &PropertyKey, ctx: &mut Context) -> JsR
     let Some(handle) = read_v8_handle(target, ctx) else {
         return Ok(false);
     };
-    if let Some(slot) = fast_v8_slot(handle) {
-        if let Some(key_id) = property_key_v8_id(key) {
+    let key_id = property_key_v8_id(key);
+    if let Some(key_id) = key_id {
+        if let Some(slot) = lease_slot(handle) {
             if let Some((present, _)) = has_lease_lookup(slot, key_id) {
                 return Ok(present);
             }
+        }
+    }
+    if let Some(slot) = fast_v8_slot(handle) {
+        if let Some(key_id) = key_id {
             let (r, ran) = with_v8_flag(ctx, || __ks_v8_has_id(slot, key_id));
             if r.is_nan() {
                 if let Some(e) = host_throw_stashed() {
@@ -8767,6 +8772,7 @@ fn host_trap_set_named_pure(
     cached_key_id: &Cell<u32>,
     value: &BoaValue,
 ) -> Option<bool> {
+    use crate::js::lease_table::ScalarUpdate;
     if V8_RELEASE_PENDING.with(Cell::get) {
         return None;
     }
@@ -8778,15 +8784,41 @@ fn host_trap_set_named_pure(
     if key_id == 0 {
         return None;
     }
+    let (tag, bits) = if let Some(n) = value.as_number() {
+        (LV_NUM, n.to_bits())
+    } else if let Some(b) = value.as_boolean() {
+        (if b { LV_TRUE } else { LV_FALSE }, 0)
+    } else if value.is_undefined() {
+        (LV_UNDEF, 0)
+    } else if value.is_null() {
+        (LV_NULL, 0)
+    } else {
+        return None;
+    };
     let slot = lease_slot(read_v8_handle_slots(target)?)?;
-    let val = scalar_lease_val(value)?;
     let epoch = boa_to_v8_epoch();
     if epoch == 0 {
         return None;
     }
     let outcome = PROP_LEASES.with(|table| {
-        table.try_set_scalar(slot, key_id, val, epoch, || false)
-    })?;
+        match table.try_update_scalar(slot, key_id, tag, 0, bits, epoch) {
+            ScalarUpdate::Updated => 1u8,
+            ScalarUpdate::ReadOnly => 0,
+            ScalarUpdate::Declined => 3,
+            ScalarUpdate::Miss => {
+                if has_lease_lookup(slot, key_id)
+                    .is_some_and(|(present, creatable)| !present && creatable)
+                    && table
+                        .create_scalar(slot, key_id, tag, 0, bits, epoch)
+                        .is_some()
+                {
+                    2
+                } else {
+                    3
+                }
+            }
+        }
+    });
     match outcome {
         0 => Some(false),
         1 => {
@@ -8800,6 +8832,17 @@ fn host_trap_set_named_pure(
             if state & BOA_STATE_INHERITED != 0 {
                 bump_proto_key_gen(key_id);
             }
+            Some(true)
+        }
+        2 => {
+            BOA_TO_V8_STATE.with(|c| {
+                c.set(state | BOA_STATE_DIRTY | BOA_STATE_LIVE | BOA_STATE_VALUE);
+            });
+            if state & BOA_STATE_INHERITED != 0 {
+                bump_proto_key_gen(key_id);
+            }
+            bump_has_key_gen(key_id);
+            has_lease_record(slot, key_id, true, true);
             Some(true)
         }
         _ => None,
@@ -9396,26 +9439,42 @@ fn trap_delete_property(
     let Some(handle) = read_v8_handle(&target, ctx) else {
         return Ok(BoaValue::from(false));
     };
-    let key = args
-        .get(1)
-        .cloned()
-        .unwrap_or(BoaValue::undefined())
-        .to_property_key(ctx)?;
-    if let Some(desc) = mirrored_descriptor_direct(&target, &key, ctx)? {
+    let key = match args.get(1) {
+        Some(value) => value.to_property_key(ctx)?,
+        None => BoaValue::undefined().to_property_key(ctx)?,
+    };
+    let key_id = property_key_v8_id(&key);
+    let is_index = matches!(key, PropertyKey::Index(_));
+    let special_target = is_internal_target_key(&key) || target.is::<BoaProxy>();
+    let mut force_target_delete = special_target;
+    let mirrored = if special_target {
+        mirrored_descriptor_direct(&target, &key, ctx)?
+    } else {
+        match target.try_borrow() {
+            Ok(borrowed) => borrowed.properties().get(&key),
+            Err(_) => {
+                force_target_delete = true;
+                mirrored_descriptor_direct(&target, &key, ctx)?
+            }
+        }
+    };
+    if let Some(desc) = &mirrored {
         if desc.configurable() != Some(true) {
             return Ok(BoaValue::from(false));
         }
     }
-    let _ = target.delete_property_or_throw(key.clone(), ctx);
+    if force_target_delete || mirrored.is_some() {
+        let _ = target.delete_property_or_throw(key, ctx);
+    }
     if let Some(slot) = fast_v8_slot(handle) {
-        if let Some(key_id) = property_key_v8_id(&key) {
+        if let Some(key_id) = key_id {
             if let Some(creatable) = prop_lease_take_new(slot, key_id) {
                 bump_for_in_epoch();
                 prop_lease_clear_negative(slot, key_id);
                 bump_proto_key_gen(key_id);
                 bump_has_key_gen(key_id);
                 has_lease_record(slot, key_id, false, creatable);
-                if matches!(key, PropertyKey::Index(_)) {
+                if is_index {
                     invalidate_enum_leases();
                     invalidate_index_leases();
                 }
@@ -9444,7 +9503,7 @@ fn trap_delete_property(
                 bump_proto_key_gen(key_id);
                 bump_has_key_gen(key_id);
                 has_lease_record(slot, key_id, still_present, creatable && !still_present);
-                if matches!(key, PropertyKey::Index(_)) {
+                if is_index {
                     invalidate_index_leases();
                 }
             }
