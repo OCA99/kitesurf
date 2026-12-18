@@ -1,0 +1,852 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 23:03:57 +0000
+Subject: [PATCH] proxy,vm,iterable: add index hooks and single-crossing
+ for..in keys
+
+Add HostProxyTraps get_index/set_index hooks reached from
+GetPropertyByValue/SetPropertyByValue without building a PropertyKey,
+gated on an ES-vacuous integer-index target invariant. Add a for_in_keys
+hook that ForInIterator consumes as a prevalidated chain snapshot when
+the target has no own properties, is extensible and uses ordinary
+methods. Keep invariants checked before and after each hook.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/object/for_in_iterator.rs |  69 ++++-
+ src/builtins/proxy/mod.rs              | 148 +++++++++++
+ src/builtins/proxy/tests.rs            | 351 +++++++++++++++++++++++++
+ src/vm/mod.rs                          | 126 +++++++--
+ 4 files changed, 653 insertions(+), 41 deletions(-)
+
+diff --git a/src/builtins/object/for_in_iterator.rs b/src/builtins/object/for_in_iterator.rs
+index 17c2df7..3a022ae 100644
+--- a/src/builtins/object/for_in_iterator.rs
++++ b/src/builtins/object/for_in_iterator.rs
+@@ -130,6 +130,8 @@ pub(crate) struct ForInIterator {
+     object_was_visited: bool,
+     /// The first object's own keys are unique, so the visited check starts at its prototype.
+     check_visited: bool,
++    /// Kitesurf: the queued keys came from a host proxy that covered the whole chain.
++    prevalidated: bool,
+ }
+
+ /// A queued key and, for a shared-shape table snapshot, its cached enumerability.
+@@ -285,7 +287,7 @@ fn push_sparse_for_in_indexes(
+ /// Only ordinary objects are proven empty; anything else falls back to collecting keys so
+ /// exotic traps keep their semantics.
+ #[inline(never)]
+-fn for_in_chain_has_no_enumerable_property(object: &JsObject) -> bool {
++pub(crate) fn for_in_chain_has_no_enumerable_property(object: &JsObject) -> bool {
+     let mut current = Some(object.clone());
+     while let Some(object) = current {
+         if !has_ordinary_own_property_enumeration(&object) {
+@@ -446,6 +448,7 @@ impl ForInIterator {
+             queued_shape: None,
+             object_was_visited: false,
+             check_visited: false,
++            prevalidated: false,
+         }
+     }
+
+@@ -504,7 +507,11 @@ impl ForInIterator {
+             queued_shape,
+             object_was_visited,
+             check_visited,
++            prevalidated,
+         } = &mut **iterator;
++        if *prevalidated {
++            return None;
++        }
+         loop {
+             let next = object.with_object(|current| {
+                 if !has_ordinary_get_own_property(current) {
+@@ -583,6 +590,7 @@ impl ForInIterator {
+             queued_shape,
+             object_was_visited,
+             check_visited,
++            prevalidated,
+         } = &mut **iterator;
+         loop {
+             let current = object.as_object().expect("object was converted above");
+@@ -591,20 +599,54 @@ impl ForInIterator {
+             // visited check has to stay in front of it.
+             let ordinary = has_ordinary_get_own_property(&current);
+             if !*object_was_visited {
+-                if *check_visited && ordinary && for_in_chain_has_no_enumerable_property(&current) {
+-                    return Ok(None);
++                let host_keys = if !ordinary {
++                    match crate::builtins::proxy::try_host_proxy_for_in_keys(&current, context) {
++                        Some(Ok(keys)) => Some(keys),
++                        Some(Err(err)) => return Err(err),
++                        None => None,
++                    }
++                } else {
++                    None
++                };
++                if let Some(keys) = host_keys {
++                    remaining_keys.clear();
++                    *dense_next = 0;
++                    *dense_end = 0;
++                    *queued_shape = None;
++                    remaining_keys.extend(
++                        keys.into_iter()
++                            .map(|key| (ForInKey::String(key), None)),
++                    );
++                    *object_was_visited = true;
++                    *prevalidated = true;
++                } else {
++                    if *check_visited
++                        && ordinary
++                        && for_in_chain_has_no_enumerable_property(&current)
++                    {
++                        return Ok(None);
++                    }
++                    collect_for_in_own_keys(
++                        remaining_keys,
++                        dense_next,
++                        dense_end,
++                        queued_shape,
++                        object_was_visited,
++                        &current,
++                        context,
++                    )?;
+                 }
+-                collect_for_in_own_keys(
+-                    remaining_keys,
+-                    dense_next,
+-                    dense_end,
+-                    queued_shape,
+-                    object_was_visited,
+-                    &current,
+-                    context,
+-                )?;
+             }
+             while let Some((key, cached)) = pop_for_in_key(dense_next, *dense_end, remaining_keys) {
++                if *prevalidated {
++                    let key_string = key.into_js_string();
++                    if *check_visited
++                        && !for_in_accept_visited_key(visited_keys, true, key_string.clone_ref())
++                    {
++                        continue;
++                    }
++                    return Ok(Some(JsValue::from(key_string)));
++                }
+                 if !ordinary && *check_visited {
+                     let visited = match &key {
+                         ForInKey::String(string) => for_in_key_visited(visited_keys, string),
+@@ -647,6 +689,9 @@ impl ForInIterator {
+                 }
+                 return Ok(Some(JsValue::from(key_string)));
+             }
++            if *prevalidated {
++                return Ok(None);
++            }
+             let Some(proto) = current.prototype() else {
+                 return Ok(None);
+             };
+diff --git a/src/builtins/proxy/mod.rs b/src/builtins/proxy/mod.rs
+index 1d7e6a6..4e2df65 100644
+--- a/src/builtins/proxy/mod.rs
++++ b/src/builtins/proxy/mod.rs
+@@ -75,6 +75,13 @@ pub struct HostProxyTraps {
+     /// Direct enumerable own string keys for `EnumerableOwnPropertyNames(Key)`.
+     pub own_enumerable_string_keys:
+         Option<fn(&JsObject, &mut Context) -> JsResult<Vec<JsString>>>,
++    /// Direct indexed `[[Get]]` hook: `(target, index, receiver, context)`.
++    pub get_index: Option<fn(&JsObject, u32, &JsValue, &mut Context) -> JsResult<JsValue>>,
++    /// Direct indexed `[[Set]]` hook: `(target, index, value, receiver, context)`.
++    pub set_index:
++        Option<fn(&JsObject, u32, &JsValue, &JsValue, &mut Context) -> JsResult<bool>>,
++    /// Direct `for..in` key snapshot across the proxy and its prototype chain.
++    pub for_in_keys: Option<fn(&JsObject, &mut Context) -> JsResult<Option<Vec<JsString>>>>,
+ }
+
+ impl fmt::Debug for HostProxyTraps {
+@@ -223,6 +230,20 @@ fn host_proxy_target_invariant_free(target: &JsObject, key: &PropertyKey) -> boo
+         )
+ }
+
++/// Whether an index `get`/`set` trap result skips the ES invariant checks.
++/// A target with ordinary or Boa-Array `[[GetOwnProperty]]` (Array only overrides
++/// `[[DefineOwnProperty]]`) and no indexed own property makes `[[GetOwnProperty]](idx)` undefined.
++#[inline]
++fn host_proxy_index_invariant_free(target: &JsObject) -> bool {
++    if !has_ordinary_get_own_property(target) {
++        return false;
++    }
++    match target.try_borrow() {
++        Ok(borrowed) => borrowed.properties().indexed_properties.is_empty(),
++        Err(_) => false,
++    }
++}
++
+ /// Whether `target`'s `[[IsExtensible]]` is the ordinary one.
+ #[inline]
+ fn target_has_ordinary_is_extensible(target: &JsObject) -> bool {
+@@ -902,6 +923,133 @@ pub(crate) fn try_host_proxy_own_enumerable_string_keys(
+     Some(hook(&target, context))
+ }
+
++/// Direct indexed `[[Get]]` fast path for a host-trapped proxy with an invariant-free target.
++/// Returns `None` for a revoked proxy, a missing index hook, or a target whose invariant check
++/// is needed, so the caller runs the full `proxy_exotic_get`.
++#[inline(never)]
++pub(crate) fn try_host_proxy_get_index(
++    obj: &JsObject,
++    idx: u32,
++    receiver: &JsValue,
++    context: &mut Context,
++) -> Option<JsResult<JsValue>> {
++    let proxy = obj.downcast_ref::<Proxy>()?;
++    let (target, handler) = proxy.target_and_handler_ref()?;
++    let get = handler.downcast_ref::<HostProxyTraps>()?.get_index?;
++    if !host_proxy_index_invariant_free(target) {
++        return None;
++    }
++    let target = target.clone();
++    drop(proxy);
++    match get(&target, idx, receiver, context) {
++        Ok(value) if host_proxy_index_invariant_free(&target) => Some(Ok(value)),
++        Ok(value) => Some(finish_proxy_get_result(
++            &target,
++            &PropertyKey::from(idx),
++            value,
++            &mut InternalMethodPropertyContext::new(context),
++        )),
++        Err(err) => Some(Err(err)),
++    }
++}
++
++/// Direct indexed `[[Set]]` fast path for a host-trapped proxy with an invariant-free target.
++/// Returns `None` for a revoked proxy, a missing index hook, or a target whose invariant check
++/// is needed, so the caller runs the full `proxy_exotic_set`.
++#[inline(never)]
++pub(crate) fn try_host_proxy_set_index(
++    obj: &JsObject,
++    idx: u32,
++    value: &JsValue,
++    receiver: &JsValue,
++    context: &mut Context,
++) -> Option<JsResult<bool>> {
++    let proxy = obj.downcast_ref::<Proxy>()?;
++    let (target, handler) = proxy.target_and_handler_ref()?;
++    let set = handler.downcast_ref::<HostProxyTraps>()?.set_index?;
++    if !host_proxy_index_invariant_free(target) {
++        return None;
++    }
++    let target = target.clone();
++    drop(proxy);
++    match set(&target, idx, value, receiver, context) {
++        Ok(false) => Some(Ok(false)),
++        Ok(true) if host_proxy_index_invariant_free(&target) => Some(Ok(true)),
++        Ok(true) => Some(finish_proxy_set_result(
++            &target,
++            &PropertyKey::from(idx),
++            value,
++            true,
++            &mut InternalMethodPropertyContext::new(context),
++        )),
++        Err(err) => Some(Err(err)),
++    }
++}
++
++/// Whether a host proxy's target leaves the `for..in` proxy invariants vacuous.
++/// An extensible ordinary target with no own properties accepts any `ownKeys`,
++/// `getOwnPropertyDescriptor` and `getPrototypeOf` result.
++#[inline]
++fn host_proxy_target_for_in_free(target: &JsObject) -> bool {
++    let methods = target.vtable();
++    if !ptr::fn_addr_eq(
++        methods.__get_prototype_of__,
++        ORDINARY_INTERNAL_METHODS.__get_prototype_of__,
++    ) || !ptr::fn_addr_eq(
++        methods.__is_extensible__,
++        ORDINARY_INTERNAL_METHODS.__is_extensible__,
++    ) || !ptr::fn_addr_eq(
++        methods.__get_own_property__,
++        ORDINARY_INTERNAL_METHODS.__get_own_property__,
++    ) || !ptr::fn_addr_eq(
++        methods.__own_property_keys__,
++        ORDINARY_INTERNAL_METHODS.__own_property_keys__,
++    ) {
++        return false;
++    }
++    let Ok(borrowed) = target.try_borrow() else {
++        return false;
++    };
++    if !borrowed.extensible() {
++        return false;
++    }
++    let properties = borrowed.properties();
++    properties.storage.is_empty() && properties.indexed_properties.is_empty()
++}
++
++/// Direct `for..in` key snapshot for a host-trapped proxy whose target leaves the enumeration
++/// invariants vacuous. Returns `None` for a revoked proxy, another handler, a non-empty or
++/// exotic target, or a hook that declines, so the caller runs the standard `ForInIterator` walk.
++#[inline(never)]
++pub(crate) fn try_host_proxy_for_in_keys(
++    obj: &JsObject,
++    context: &mut Context,
++) -> Option<JsResult<Vec<JsString>>> {
++    let proxy = obj.downcast_ref::<Proxy>()?;
++    let (target, handler) = proxy.target_and_handler_ref()?;
++    let for_in_keys = handler.downcast_ref::<HostProxyTraps>()?.for_in_keys?;
++    if !host_proxy_target_for_in_free(target) {
++        return None;
++    }
++    let target = target.clone();
++    drop(proxy);
++    let live = obj
++        .downcast_ref::<Proxy>()
++        .is_some_and(|proxy| proxy.target_and_handler_ref().is_some());
++    match for_in_keys(&target, context) {
++        Ok(Some(keys)) if host_proxy_target_for_in_free(&target) && live => Some(Ok(keys)),
++        Ok(_) => None,
++        Err(err) => Some(Err(err)),
++    }
++}
++
++/// Kitesurf: whether `object`'s own and inherited properties contribute no enumerable key
++/// to a `for..in` walk.
++#[inline(never)]
++pub fn for_in_chain_has_no_enumerable_property(object: &JsObject) -> bool {
++    crate::builtins::object::for_in_iterator::for_in_chain_has_no_enumerable_property(object)
++}
++
+ /// Whether `obj` is a live callable proxy with a direct host `[[Call]]` hook.
+ #[inline]
+ pub(crate) fn is_host_proxy_callable(obj: &JsObject) -> bool {
+diff --git a/src/builtins/proxy/tests.rs b/src/builtins/proxy/tests.rs
+index 977f92e..3de02b8 100644
+--- a/src/builtins/proxy/tests.rs
++++ b/src/builtins/proxy/tests.rs
+@@ -1775,3 +1775,354 @@ fn host_proxy_own_enumerable_string_keys_batches_object_keys() {
+     assert!(ctx.eval(Source::from_bytes("Object.keys(p)")).is_err());
+     assert_eq!(BATCH_CALLS.with(Cell::get), 0);
+ }
++
++#[test]
++fn host_proxy_index_hooks_cover_get_set_opcodes_and_invariants() {
++    use super::{HostProxyTraps, Proxy};
++    use crate::{
++        Context, JsObject, JsResult, JsValue, Source, js_string,
++        object::builtins::JsArray,
++        property::{Attribute, PropertyDescriptor, PropertyKey},
++    };
++    use std::cell::RefCell;
++
++    thread_local! {
++        static INDEX_GETS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
++        static INDEX_SETS: RefCell<Vec<(u32, i32)>> = const { RefCell::new(Vec::new()) };
++        static STRING_GETS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
++        static STRING_SETS: RefCell<Vec<(String, i32)>> = const { RefCell::new(Vec::new()) };
++    }
++
++    fn get_index_hook(
++        _target: &JsObject,
++        idx: u32,
++        _receiver: &JsValue,
++        _ctx: &mut Context,
++    ) -> JsResult<JsValue> {
++        INDEX_GETS.with(|v| v.borrow_mut().push(idx));
++        Ok(JsValue::from((idx as i32) * 10))
++    }
++
++    fn set_index_hook(
++        _target: &JsObject,
++        idx: u32,
++        value: &JsValue,
++        _receiver: &JsValue,
++        _ctx: &mut Context,
++    ) -> JsResult<bool> {
++        let value = value.as_i32().unwrap_or(i32::MIN);
++        INDEX_SETS.with(|s| s.borrow_mut().push((idx, value)));
++        Ok(value != -1)
++    }
++
++    fn get_hook(
++        _target: &JsObject,
++        key: &PropertyKey,
++        _receiver: &JsValue,
++        _ctx: &mut Context,
++    ) -> JsResult<JsValue> {
++        STRING_GETS.with(|v| v.borrow_mut().push(key.to_string()));
++        Ok(JsValue::from(7))
++    }
++
++    fn set_hook(
++        _target: &JsObject,
++        key: &PropertyKey,
++        value: &JsValue,
++        _receiver: &JsValue,
++        _ctx: &mut Context,
++    ) -> JsResult<bool> {
++        let value = value.as_i32().unwrap_or(i32::MIN);
++        STRING_SETS.with(|s| s.borrow_mut().push((key.to_string(), value)));
++        Ok(value != -1)
++    }
++
++    fn traps() -> HostProxyTraps {
++        HostProxyTraps {
++            get: Some(get_hook),
++            set: Some(set_hook),
++            get_index: Some(get_index_hook),
++            set_index: Some(set_index_hook),
++            ..HostProxyTraps::default()
++        }
++    }
++
++    let mut ctx = Context::default();
++    let target = JsObject::with_object_proto(ctx.intrinsics());
++    let proxy = Proxy::from_target_and_handler(
++        target,
++        JsObject::from_proto_and_data(
++            Some(ctx.intrinsics().constructors().object().prototype()),
++            traps(),
++        ),
++        &mut ctx,
++    );
++    ctx.register_global_property(js_string!("p"), proxy, Attribute::all())
++        .unwrap();
++
++    // An empty Boa Array target (length only) still lets the index hook serve the trap.
++    let array_target = JsObject::from(JsArray::new(&mut ctx).expect("array"));
++    let array_proxy = Proxy::from_target_and_handler(
++        array_target,
++        JsObject::from_proto_and_data(
++            Some(ctx.intrinsics().constructors().object().prototype()),
++            traps(),
++        ),
++        &mut ctx,
++    );
++    ctx.register_global_property(js_string!("pa"), array_proxy, Attribute::all())
++        .unwrap();
++
++    assert_eq!(ctx.eval(Source::from_bytes("p[0]")).unwrap(), JsValue::from(0));
++    assert_eq!(ctx.eval(Source::from_bytes("p[2]")).unwrap(), JsValue::from(20));
++    assert_eq!(ctx.eval(Source::from_bytes("p[15]")).unwrap(), JsValue::from(150));
++    assert_eq!(ctx.eval(Source::from_bytes("pa[0]")).unwrap(), JsValue::from(0));
++    assert_eq!(ctx.eval(Source::from_bytes("p.x")).unwrap(), JsValue::from(7));
++    assert_eq!(
++        ctx.eval(Source::from_bytes("(() => { const k = 'y'; return p[k]; })()"))
++            .unwrap(),
++        JsValue::from(7)
++    );
++    INDEX_GETS.with(|v| {
++        assert_eq!(v.borrow().as_slice(), &[0, 2, 15, 0]);
++    });
++    STRING_GETS.with(|v| {
++        assert_eq!(v.borrow().as_slice(), &["x".to_string(), "y".to_string()]);
++    });
++
++    assert_eq!(ctx.eval(Source::from_bytes("p[0] = 5")).unwrap(), JsValue::from(5));
++    assert_eq!(
++        ctx.eval(Source::from_bytes("p[15] = -1")).unwrap(),
++        JsValue::from(-1)
++    );
++    assert_eq!(
++        ctx.eval(Source::from_bytes("p.x = 4")).unwrap(),
++        JsValue::from(4)
++    );
++    assert!(ctx
++        .eval(Source::from_bytes("\"use strict\"; p[15] = -1"))
++        .is_err());
++    assert!(ctx
++        .eval(Source::from_bytes("\"use strict\"; p['y'] = -1"))
++        .is_err());
++    INDEX_SETS.with(|s| {
++        assert_eq!(s.borrow().as_slice(), &[(0, 5), (15, -1), (15, -1)]);
++    });
++    STRING_SETS.with(|s| {
++        assert_eq!(
++            s.borrow().as_slice(),
++            &[("x".to_string(), 4), ("y".to_string(), -1)]
++        );
++    });
++
++    // A non-configurable, non-writable Array element still enforces the ES invariants.
++    let locked_target = JsObject::from(JsArray::from_iter([JsValue::from(1)], &mut ctx));
++    locked_target
++        .define_property_or_throw(
++            PropertyKey::from(0u32),
++            PropertyDescriptor::builder()
++                .value(1)
++                .writable(false)
++                .configurable(false)
++                .build(),
++            &mut ctx,
++        )
++        .unwrap();
++    let locked = Proxy::from_target_and_handler(
++        locked_target,
++        JsObject::from_proto_and_data(
++            Some(ctx.intrinsics().constructors().object().prototype()),
++            traps(),
++        ),
++        &mut ctx,
++    );
++    ctx.register_global_property(js_string!("plocked"), locked, Attribute::all())
++        .unwrap();
++    assert!(ctx.eval(Source::from_bytes("plocked[0]")).is_err());
++    assert!(ctx
++        .eval(Source::from_bytes("plocked[0] = 2"))
++        .is_err());
++
++    // A revoked proxy falls back to the canonical TypeError path for index access.
++    let revocable = Proxy::from_target_and_handler(
++        JsObject::with_object_proto(ctx.intrinsics()),
++        JsObject::from_proto_and_data(
++            Some(ctx.intrinsics().constructors().object().prototype()),
++            traps(),
++        ),
++        &mut ctx,
++    );
++    let revoker = Proxy::revoker(revocable.clone(), &mut ctx);
++    ctx.register_global_property(js_string!("rev"), revocable, Attribute::all())
++        .unwrap();
++    ctx.register_global_property(js_string!("revoke_index"), revoker, Attribute::all())
++        .unwrap();
++    assert_eq!(ctx.eval(Source::from_bytes("rev[2]")).unwrap(), JsValue::from(20));
++    ctx.eval(Source::from_bytes("revoke_index()")).unwrap();
++    assert!(ctx.eval(Source::from_bytes("rev[2]")).is_err());
++    assert!(ctx.eval(Source::from_bytes("rev[2] = 1")).is_err());
++    assert!(ctx
++        .eval(Source::from_bytes("\"use strict\"; rev[2] = 1"))
++        .is_err());
++}
++
++#[test]
++fn host_proxy_for_in_keys_fast_path_and_fallbacks() {
++    use super::{HostProxyTraps, Proxy};
++    use crate::{
++        Context, JsNativeError, JsObject, JsPrototype, JsResult, JsString, JsValue, Source,
++        js_string,
++        property::{Attribute, PropertyDescriptor, PropertyKey},
++    };
++
++    fn keys_hook(_target: &JsObject, _ctx: &mut Context) -> JsResult<Option<Vec<JsString>>> {
++        Ok(Some(vec![js_string!("visible"), js_string!("second")]))
++    }
++
++    fn none_hook(_target: &JsObject, _ctx: &mut Context) -> JsResult<Option<Vec<JsString>>> {
++        Ok(None)
++    }
++
++    fn forbidden_keys_hook(
++        _target: &JsObject,
++        _ctx: &mut Context,
++    ) -> JsResult<Vec<PropertyKey>> {
++        Err(JsNativeError::typ()
++            .with_message("own_property_keys must not run")
++            .into())
++    }
++
++    fn forbidden_enum_hook(
++        _target: &JsObject,
++        _key: &PropertyKey,
++        _ctx: &mut Context,
++    ) -> JsResult<Option<bool>> {
++        Err(JsNativeError::typ()
++            .with_message("is_own_property_enumerable must not run")
++            .into())
++    }
++
++    fn fallback_keys_hook(
++        _target: &JsObject,
++        _ctx: &mut Context,
++    ) -> JsResult<Vec<PropertyKey>> {
++        Ok(vec![PropertyKey::from(js_string!("own"))])
++    }
++
++    fn fallback_descriptor_hook(
++        _target: &JsObject,
++        key: &PropertyKey,
++        _ctx: &mut Context,
++    ) -> JsResult<Option<PropertyDescriptor>> {
++        Ok(Some(
++            PropertyDescriptor::builder()
++                .value(1)
++                .writable(true)
++                .enumerable(key == &PropertyKey::from(js_string!("own")))
++                .configurable(true)
++                .build(),
++        ))
++    }
++
++    fn proto_hook(target: &JsObject, _ctx: &mut Context) -> JsResult<JsPrototype> {
++        Ok(target.prototype())
++    }
++
++    let mut ctx = Context::default();
++    let proto = ctx.intrinsics().constructors().object().prototype();
++    let handler = JsObject::from_proto_and_data(
++        Some(proto.clone()),
++        HostProxyTraps {
++            for_in_keys: Some(keys_hook),
++            own_property_keys: Some(forbidden_keys_hook),
++            is_own_property_enumerable: Some(forbidden_enum_hook),
++            ..HostProxyTraps::default()
++        },
++    );
++    let proxy = Proxy::from_target_and_handler(
++        JsObject::with_object_proto(ctx.intrinsics()),
++        handler,
++        &mut ctx,
++    );
++    ctx.register_global_property(js_string!("pf"), proxy, Attribute::all())
++        .unwrap();
++    assert_eq!(
++        ctx.eval(Source::from_bytes(indoc! {r#"
++            (() => {
++                const keys = [];
++                for (const key in pf) keys.push(key);
++                return keys.join();
++            })()
++        "#}))
++        .unwrap(),
++        JsValue::from(js_string!("visible,second"))
++    );
++
++    // Declining the hook keeps the standard prototype walk, including inherited keys.
++    let inherited = JsObject::with_object_proto(ctx.intrinsics());
++    inherited
++        .create_data_property(js_string!("inherited"), 1, &mut ctx)
++        .unwrap();
++    let fallback_target = JsObject::with_object_proto(ctx.intrinsics());
++    fallback_target.set_prototype(Some(inherited));
++    let fallback_handler = JsObject::from_proto_and_data(
++        Some(proto),
++        HostProxyTraps {
++            for_in_keys: Some(none_hook),
++            own_property_keys: Some(fallback_keys_hook),
++            get_own_property: Some(fallback_descriptor_hook),
++            get_prototype_of: Some(proto_hook),
++            ..HostProxyTraps::default()
++        },
++    );
++    let fallback = Proxy::from_target_and_handler(fallback_target, fallback_handler, &mut ctx);
++    ctx.register_global_property(js_string!("pfb"), fallback, Attribute::all())
++        .unwrap();
++    assert_eq!(
++        ctx.eval(Source::from_bytes(indoc! {r#"
++            (() => {
++                const keys = [];
++                for (const key in pfb) keys.push(key);
++                return keys.join();
++            })()
++        "#}))
++        .unwrap(),
++        JsValue::from(js_string!("own,inherited"))
++    );
++
++    // A revoked proxy falls back to the canonical TypeError path.
++    let revocable_target = JsObject::with_object_proto(ctx.intrinsics());
++    let revocable_handler = JsObject::from_proto_and_data(
++        Some(ctx.intrinsics().constructors().object().prototype()),
++        HostProxyTraps {
++            for_in_keys: Some(keys_hook),
++            ..HostProxyTraps::default()
++        },
++    );
++    let revocable =
++        Proxy::from_target_and_handler(revocable_target, revocable_handler, &mut ctx);
++    let revoker = Proxy::revoker(revocable.clone(), &mut ctx);
++    ctx.register_global_property(js_string!("priv"), revocable, Attribute::all())
++        .unwrap();
++    ctx.register_global_property(js_string!("revoke_for_in"), revoker, Attribute::all())
++        .unwrap();
++    assert_eq!(
++        ctx.eval(Source::from_bytes(indoc! {r#"
++            (() => {
++                let count = 0;
++                for (const key in priv) count++;
++                return count;
++            })()
++        "#}))
++        .unwrap(),
++        JsValue::from(2)
++    );
++    ctx.eval(Source::from_bytes("revoke_for_in()")).unwrap();
++    assert!(ctx
++        .eval(Source::from_bytes(indoc! {r#"
++            (() => {
++                for (const key in priv) {}
++            })()
++        "#}))
++        .is_err());
++}
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index afe5308..38f8ee4 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -3701,15 +3701,18 @@ fn get_property_by_value_proxy_miss(
+         return None;
+     }
+     let base = context.vm.get_register(object.into()).clone();
+-    let (property_key, key_is_string) = {
++    let integer_index = context
++        .vm
++        .get_register(key.into())
++        .as_integer32()
++        .filter(|&index| index >= 0);
++    let property_key = if integer_index.is_some() {
++        None
++    } else {
+         let key_value = context.vm.get_register(key.into());
+-        if let Some(index) = key_value.as_integer32().filter(|&index| index >= 0) {
+-            (PropertyKey::from(index as u32), false)
+-        } else {
+-            let property_key = key_value.with_string(|string| PropertyKey::from(string.clone()))?;
+-            (property_key, true)
+-        }
++        Some(key_value.with_string(|string| PropertyKey::from(string.clone()))?)
+     };
++    let key_is_string = property_key.is_some();
+     let receiver_owned = if u32::from(receiver) == u32::from(object) {
+         None
+     } else {
+@@ -3718,18 +3721,49 @@ fn get_property_by_value_proxy_miss(
+     let receiver_ref = receiver_owned.as_ref().unwrap_or(&base);
+     let result = base
+         .with_object(|object_ref| {
+-            crate::builtins::proxy::try_host_proxy_get(
+-                object_ref,
+-                &property_key,
+-                receiver_ref,
+-                context,
+-            )
++            if let Some(index) = integer_index {
++                crate::builtins::proxy::try_host_proxy_get_index(
++                    object_ref,
++                    index as u32,
++                    receiver_ref,
++                    context,
++                )
++            } else if let Some(PropertyKey::Index(index)) = property_key.as_ref() {
++                crate::builtins::proxy::try_host_proxy_get_index(
++                    object_ref,
++                    index.get(),
++                    receiver_ref,
++                    context,
++                )
++                .or_else(|| {
++                    crate::builtins::proxy::try_host_proxy_get(
++                        object_ref,
++                        property_key.as_ref()?,
++                        receiver_ref,
++                        context,
++                    )
++                })
++            } else {
++                crate::builtins::proxy::try_host_proxy_get(
++                    object_ref,
++                    property_key.as_ref()?,
++                    receiver_ref,
++                    context,
++                )
++            }
+         })
+         .flatten();
+     match result {
+         Some(Ok(value)) => {
+-            if push_key && key_is_string && matches!(property_key, PropertyKey::Index(_)) {
+-                context.vm.set_register(key.into(), property_key.into());
++            if push_key
++                && key_is_string
++                && property_key
++                    .as_ref()
++                    .is_some_and(|key| matches!(key, PropertyKey::Index(_)))
++            {
++                if let Some(property_key) = property_key {
++                    context.vm.set_register(key.into(), property_key.into());
++                }
+             }
+             context.vm.set_register(dst.into(), value);
+             Some(ControlFlow::Continue(next_pc))
+@@ -3813,13 +3847,16 @@ fn set_property_by_value_proxy_miss(
+         return None;
+     }
+     let base = context.vm.get_register(object.into()).clone();
+-    let property_key = {
++    let integer_index = context
++        .vm
++        .get_register(key.into())
++        .as_integer32()
++        .filter(|&index| index >= 0);
++    let property_key = if integer_index.is_some() {
++        None
++    } else {
+         let key_value = context.vm.get_register(key.into());
+-        if let Some(index) = key_value.as_integer32().filter(|&index| index >= 0) {
+-            PropertyKey::from(index as u32)
+-        } else {
+-            key_value.with_string(|string| PropertyKey::from(string.clone()))?
+-        }
++        Some(key_value.with_string(|string| PropertyKey::from(string.clone()))?)
+     };
+     let value = context.vm.get_register(value.into()).clone();
+     let receiver_owned = if u32::from(receiver) == u32::from(object) {
+@@ -3830,22 +3867,53 @@ fn set_property_by_value_proxy_miss(
+     let receiver_ref = receiver_owned.as_ref().unwrap_or(&base);
+     let result = base
+         .with_object(|object_ref| {
+-            crate::builtins::proxy::try_host_proxy_set(
+-                object_ref,
+-                &property_key,
+-                &value,
+-                receiver_ref,
+-                context,
+-            )
++            if let Some(index) = integer_index {
++                crate::builtins::proxy::try_host_proxy_set_index(
++                    object_ref,
++                    index as u32,
++                    &value,
++                    receiver_ref,
++                    context,
++                )
++            } else if let Some(PropertyKey::Index(index)) = property_key.as_ref() {
++                crate::builtins::proxy::try_host_proxy_set_index(
++                    object_ref,
++                    index.get(),
++                    &value,
++                    receiver_ref,
++                    context,
++                )
++                .or_else(|| {
++                    crate::builtins::proxy::try_host_proxy_set(
++                        object_ref,
++                        property_key.as_ref()?,
++                        &value,
++                        receiver_ref,
++                        context,
++                    )
++                })
++            } else {
++                crate::builtins::proxy::try_host_proxy_set(
++                    object_ref,
++                    property_key.as_ref()?,
++                    &value,
++                    receiver_ref,
++                    context,
++                )
++            }
+         })
+         .flatten();
+     match result {
+         Some(Ok(true)) => Some(ControlFlow::Continue(next_pc)),
+         Some(Ok(false)) => {
+             if context.vm.frame().code_block().strict() {
++                let key = match property_key {
++                    Some(key) => key,
++                    None => PropertyKey::from(integer_index.unwrap_or_default() as u32),
++                };
+                 Some(handle_miss_error(
+                     context,
+-                    proxy_set_non_writable_error(&property_key),
++                    proxy_set_non_writable_error(&key),
+                 ))
+             } else {
+                 Some(ControlFlow::Continue(next_pc))

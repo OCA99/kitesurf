@@ -116,6 +116,419 @@ pub fn ks_bridge_ever_minted() -> bool {
 }
 
 #[wasm_bindgen]
+pub fn ks_bridge_take_ret() -> JsValue {
+    super::boa_bridge::bridge_take_ret()
+}
+
+/// Byte offset of the four-word bidirectional return side channel, read once by the glue.
+#[wasm_bindgen]
+pub fn ks_bridge_ret_meta_ptr() -> usize {
+    super::boa_bridge::bridge_ret_meta_ptr()
+}
+
+/// Byte offset of the bounded string-transfer buffer.
+#[wasm_bindgen]
+pub fn ks_bridge_str_buf_ptr() -> usize {
+    super::boa_bridge::bridge_str_buf_ptr()
+}
+
+/// Byte offset of the batched enumerable-key buffer, read once by the glue.
+#[wasm_bindgen]
+pub fn ks_bridge_key_buf_ptr() -> usize {
+    super::boa_bridge::bridge_key_buf_ptr()
+}
+
+/// Byte offset of the bounded Boa->V8 index lease buffer.
+#[wasm_bindgen]
+pub fn ks_bridge_idx_scratch_ptr() -> usize {
+    super::index_lease::buf_ptr()
+}
+
+/// Byte offset of the bounded V8->Boa numeric index lease buffer.
+#[wasm_bindgen]
+pub fn ks_bridge_shim_idx_ptr() -> usize {
+    super::boa_bridge::bridge_shim_idx_buf_ptr()
+}
+
+/// Snapshot a Boa TypedArray or dense Array into the index lease buffer.
+#[wasm_bindgen]
+pub fn ks_bridge_shim_index_snapshot(handle: f64) -> f64 {
+    super::boa_bridge::bridge_shim_index_snapshot(handle)
+}
+
+/// Write back a leased Boa TypedArray or dense Array from the index lease buffer.
+#[wasm_bindgen]
+pub fn ks_bridge_shim_index_flush(handle: f64, kind: u32, len: u32) -> u32 {
+    super::boa_bridge::bridge_shim_index_flush(handle, kind, len)
+}
+
+/// Byte offset of the bounded argument pre-hydration buffer, read once by the glue.
+#[wasm_bindgen]
+pub fn ks_bridge_prehydrate_ptr() -> usize {
+    super::boa_bridge::bridge_prehydrate_ptr()
+}
+
+/// Byte offset of the bounded Boa->V8 construct pre-lease pack buffer.
+#[wasm_bindgen]
+pub fn ks_bridge_construct_pack_ptr() -> usize {
+    super::boa_bridge::bridge_construct_pack_ptr()
+}
+
+/// Interns a `for..in` snapshot key from the string buffer, returning its bridge key id.
+#[wasm_bindgen]
+pub fn ks_bridge_enum_key_intern(len_flag: u32) -> u32 {
+    super::boa_bridge::bridge_intern_enum_key(len_flag)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_shim_get(
+    handle: f64,
+    key_id: u32,
+    flags: u32,
+    key: JsValue,
+    target: JsValue,
+    recv: JsValue,
+) -> f64 {
+    super::boa_bridge::bridge_shim_get(handle, key_id, flags, key, target, recv)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_shim_get_id(handle: f64, key_id: u32) -> f64 {
+    super::boa_bridge::bridge_shim_get_id(handle, key_id)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_shim_set(
+    handle: f64,
+    key_id: u32,
+    flags: u32,
+    val_num: f64,
+    val_v8: JsValue,
+    key: JsValue,
+    target: JsValue,
+    recv: JsValue,
+) -> bool {
+    super::boa_bridge::bridge_shim_set(handle, key_id, flags, val_num, val_v8, key, target, recv)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_shim_set_id(handle: f64, key_id: u32, val_tag: u32, val_num: f64) -> u32 {
+    super::boa_bridge::bridge_shim_set_id(handle, key_id, val_tag, val_num)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_shim_set_num_id(handle: f64, key_id: u32, val_num: f64) -> u32 {
+    super::boa_bridge::bridge_shim_set_num_id(handle, key_id, val_num)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_set_id_str_id(handle: f64, key_id: u32, str_id: u32) -> u32 {
+    super::boa_bridge::bridge_set_id_str_id(handle, key_id, str_id)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_set_id_str_buf(handle: f64, key_id: u32, len_flag: u32) -> u32 {
+    super::boa_bridge::bridge_set_id_str_buf(handle, key_id, len_flag)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_shim_set_str_buf_id(handle: f64, key_id: u32, len_flag: u32) -> u32 {
+    super::boa_bridge::bridge_set_id_str_buf(handle, key_id, len_flag)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_shim_has(
+    handle: f64,
+    key_id: u32,
+    flags: u32,
+    key: JsValue,
+    target: JsValue,
+) -> bool {
+    super::boa_bridge::bridge_shim_has(handle, key_id, flags, key, target)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_shim_own_keys(target: JsValue) -> JsValue {
+    super::boa_bridge::bridge_shim_own_keys(target)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_shim_gopd(target: JsValue, key: JsValue) -> JsValue {
+    super::boa_bridge::bridge_shim_gopd(target, key)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_shim_get_proto(target: JsValue) -> JsValue {
+    super::boa_bridge::bridge_shim_get_proto(target)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_call0(
+    handle: f64,
+    this_tag: u32,
+    this_num: f64,
+    this_v8: JsValue,
+) -> Result<f64, JsValue> {
+    super::boa_bridge::bridge_call0(handle, this_tag, this_num, this_v8)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_call1(
+    handle: f64,
+    tags: u32,
+    this_num: f64,
+    this_v8: JsValue,
+    a0_num: f64,
+    a0: JsValue,
+) -> Result<f64, JsValue> {
+    super::boa_bridge::bridge_call1(handle, tags, this_num, this_v8, a0_num, a0)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_call2(
+    handle: f64,
+    tags: u32,
+    this_num: f64,
+    this_v8: JsValue,
+    a0_num: f64,
+    a0: JsValue,
+    a1_num: f64,
+    a1: JsValue,
+) -> Result<f64, JsValue> {
+    super::boa_bridge::bridge_call2(handle, tags, this_num, this_v8, a0_num, a0, a1_num, a1)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_call3(
+    handle: f64,
+    tags: u32,
+    this_num: f64,
+    this_v8: JsValue,
+    a0_num: f64,
+    a0: JsValue,
+    a1_num: f64,
+    a1: JsValue,
+    a2_num: f64,
+    a2: JsValue,
+) -> Result<f64, JsValue> {
+    super::boa_bridge::bridge_call3(
+        handle, tags, this_num, this_v8, a0_num, a0, a1_num, a1, a2_num, a2,
+    )
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_call_s0(handle: f64, this_tag: u32, this_num: f64) -> f64 {
+    super::boa_bridge::bridge_call_s0(handle, this_tag, this_num)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_call_s1(handle: f64, tags: u32, this_num: f64, a0_num: f64) -> f64 {
+    super::boa_bridge::bridge_call_s1(handle, tags, this_num, a0_num)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_call_s2(handle: f64, tags: u32, this_num: f64, a0_num: f64, a1_num: f64) -> f64 {
+    super::boa_bridge::bridge_call_s2(handle, tags, this_num, a0_num, a1_num)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_call_s3(
+    handle: f64,
+    tags: u32,
+    this_num: f64,
+    a0_num: f64,
+    a1_num: f64,
+    a2_num: f64,
+) -> f64 {
+    super::boa_bridge::bridge_call_s3(handle, tags, this_num, a0_num, a1_num, a2_num)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_call_s4(
+    handle: f64, tags: u32, this_num: f64, a0: f64, a1: f64, a2: f64, a3: f64,
+) -> f64 {
+    super::boa_bridge::bridge_call_s4(handle, tags, this_num, a0, a1, a2, a3)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_call_s5(
+    handle: f64, tags: u32, this_num: f64, a0: f64, a1: f64, a2: f64, a3: f64, a4: f64,
+) -> f64 {
+    super::boa_bridge::bridge_call_s5(handle, tags, this_num, a0, a1, a2, a3, a4)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_construct_s0(handle: f64) -> f64 {
+    super::boa_bridge::bridge_construct_s0(handle)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_construct_s1(handle: f64, tags: u32, a0: f64) -> f64 {
+    super::boa_bridge::bridge_construct_s1(handle, tags, a0)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_construct_s2(handle: f64, tags: u32, a0: f64, a1: f64) -> f64 {
+    super::boa_bridge::bridge_construct_s2(handle, tags, a0, a1)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_construct_s3(handle: f64, tags: u32, a0: f64, a1: f64, a2: f64) -> f64 {
+    super::boa_bridge::bridge_construct_s3(handle, tags, a0, a1, a2)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_call_var(
+    handle: f64,
+    this_v8: JsValue,
+    args_v8: JsValue,
+) -> Result<JsValue, JsValue> {
+    super::boa_bridge::bridge_call_var(handle, this_v8, args_v8)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_construct_var(handle: f64, args_v8: JsValue) -> Result<JsValue, JsValue> {
+    super::boa_bridge::bridge_construct_var(handle, args_v8)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_method0(
+    fn_handle: f64,
+    recv_handle: f64,
+    this_tag: u32,
+    this_num: f64,
+    this_v8: JsValue,
+) -> Result<f64, JsValue> {
+    super::boa_bridge::bridge_method0(fn_handle, recv_handle, this_tag, this_num, this_v8)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_method1(
+    fn_handle: f64,
+    recv_handle: f64,
+    tags: u32,
+    this_num: f64,
+    this_v8: JsValue,
+    a0_num: f64,
+    a0: JsValue,
+) -> Result<f64, JsValue> {
+    super::boa_bridge::bridge_method1(fn_handle, recv_handle, tags, this_num, this_v8, a0_num, a0)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_method2(
+    fn_handle: f64,
+    recv_handle: f64,
+    tags: u32,
+    this_num: f64,
+    this_v8: JsValue,
+    a0_num: f64,
+    a0: JsValue,
+    a1_num: f64,
+    a1: JsValue,
+) -> Result<f64, JsValue> {
+    super::boa_bridge::bridge_method2(
+        fn_handle,
+        recv_handle,
+        tags,
+        this_num,
+        this_v8,
+        a0_num,
+        a0,
+        a1_num,
+        a1,
+    )
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_method3(
+    fn_handle: f64,
+    recv_handle: f64,
+    tags: u32,
+    this_num: f64,
+    this_v8: JsValue,
+    a0_num: f64,
+    a0: JsValue,
+    a1_num: f64,
+    a1: JsValue,
+    a2_num: f64,
+    a2: JsValue,
+) -> Result<f64, JsValue> {
+    super::boa_bridge::bridge_method3(
+        fn_handle,
+        recv_handle,
+        tags,
+        this_num,
+        this_v8,
+        a0_num,
+        a0,
+        a1_num,
+        a1,
+        a2_num,
+        a2,
+    )
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_method_s0(fn_handle: f64, recv_handle: f64, this_tag: u32, this_num: f64) -> f64 {
+    super::boa_bridge::bridge_method_s0(fn_handle, recv_handle, this_tag, this_num)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_method_s1(
+    fn_handle: f64,
+    recv_handle: f64,
+    tags: u32,
+    this_num: f64,
+    a0_num: f64,
+) -> f64 {
+    super::boa_bridge::bridge_method_s1(fn_handle, recv_handle, tags, this_num, a0_num)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_method_s2(
+    fn_handle: f64,
+    recv_handle: f64,
+    tags: u32,
+    this_num: f64,
+    a0_num: f64,
+    a1_num: f64,
+) -> f64 {
+    super::boa_bridge::bridge_method_s2(fn_handle, recv_handle, tags, this_num, a0_num, a1_num)
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_method_s3(
+    fn_handle: f64,
+    recv_handle: f64,
+    tags: u32,
+    this_num: f64,
+    a0_num: f64,
+    a1_num: f64,
+    a2_num: f64,
+) -> f64 {
+    super::boa_bridge::bridge_method_s3(
+        fn_handle,
+        recv_handle,
+        tags,
+        this_num,
+        a0_num,
+        a1_num,
+        a2_num,
+    )
+}
+
+#[wasm_bindgen]
+pub fn ks_bridge_method_var(
+    fn_handle: f64,
+    recv_handle: f64,
+    args_v8: JsValue,
+    this_v8: JsValue,
+) -> Result<JsValue, JsValue> {
+    super::boa_bridge::bridge_method_var(fn_handle, recv_handle, args_v8, this_v8)
+}
+
+#[wasm_bindgen]
 pub fn ks_boa_force_collect() -> String {
     let before = boa_engine::gc::heap_stats();
     boa_engine::gc::force_collect();

@@ -1,0 +1,1879 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 01:08:32 +0000
+Subject: [PATCH] vm: add SmallScalarPlan frame-free execution for call_fast
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/object/operations.rs |    4 +
+ src/vm/simple_prop.rs    | 1823 +++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 1826 insertions(+), 1 deletion(-)
+
+diff --git a/src/object/operations.rs b/src/object/operations.rs
+index 03cd8ca..90ff071 100644
+--- a/src/object/operations.rs
++++ b/src/object/operations.rs
+@@ -674,6 +674,10 @@ impl JsObject {
+                 return Ok(value);
+             }
+         }
++        #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++        if let Some(value) = self.ks_try_call_small_scalar_plan(this, args, context) {
++            return Ok(value);
++        }
+         context.vm.stack.push(this.clone());
+         context.vm.stack.push(self.clone());
+         let argument_count = args.len();
+diff --git a/src/vm/simple_prop.rs b/src/vm/simple_prop.rs
+index 1ea49df..0710938 100644
+--- a/src/vm/simple_prop.rs
++++ b/src/vm/simple_prop.rs
+@@ -9,6 +9,7 @@ use super::code_block::Constant;
+ use super::{CodeBlock, CodeBlockFlags, JsString, JsValue, Opcode, SlotAttributes, Vm};
+ use crate::builtins::function::{OrdinaryFunction, ThisMode};
+ use crate::builtins::math::Math;
++use crate::builtins::number::{f64_to_int32, f64_to_uint32};
+ use crate::context::Context;
+ use crate::environments::{Environment, EnvironmentStack};
+ use crate::native_function::NativeFunctionObject;
+@@ -1505,12 +1506,1198 @@ impl JsObject {
+     ) -> Option<JsValue> {
+         try_call_simple_plan(self, this, args, context)
+     }
++
++    /// True when this object's call can use the general small scalar plan.
++    #[inline]
++    pub(crate) fn ks_try_call_small_scalar_plan(
++        &self,
++        this: &JsValue,
++        args: &[JsValue],
++        context: &mut Context,
++    ) -> Option<JsValue> {
++        try_call_small_scalar_plan(self, this, args, context)
++    }
++}
++
++const MAX_SMALL_PARAMS: usize = 6;
++const MAX_SMALL_REGISTERS: usize = 16;
++const MAX_SMALL_OPS: usize = 24;
++const MAX_SMALL_STEPS: usize = 48;
++const MAX_SMALL_CONSTANTS: usize = 16;
++const MAX_SMALL_NAMES: usize = 4;
++const MAX_SMALL_STRS: usize = 4;
++const MAX_SMALL_JUMPS: usize = 8;
++const MAX_SMALL_LOCATORS: usize = 4;
++const MAX_SMALL_WRITES: usize = 4;
++const SMALL_NO_RETURN: u8 = 0xff;
++const SMALL_KIND_NORMAL: u8 = 0;
++const SMALL_KIND_MATH: u8 = 1;
++const SMALL_KIND_IMUL: u8 = 2;
++
++const SOP_LOAD_ARG: u8 = 0;
++const SOP_LOAD_THIS: u8 = 1;
++const SOP_CONST_INT: u8 = 2;
++const SOP_CONST_SPECIAL: u8 = 3;
++const SOP_CONST_STR: u8 = 4;
++const SOP_GET_NAME: u8 = 5;
++const SOP_SET_NAME: u8 = 6;
++const SOP_MOVE: u8 = 7;
++const SOP_GET_PROP: u8 = 8;
++const SOP_SET_PROP: u8 = 9;
++const SOP_GET_LEN: u8 = 10;
++const SOP_ADD: u8 = 11;
++const SOP_SUB: u8 = 12;
++const SOP_MUL: u8 = 13;
++const SOP_BIT_AND: u8 = 14;
++const SOP_BIT_OR: u8 = 15;
++const SOP_BIT_XOR: u8 = 16;
++const SOP_SHL: u8 = 17;
++const SOP_SHR: u8 = 18;
++const SOP_USHR: u8 = 19;
++const SOP_INC: u8 = 20;
++const SOP_DEC: u8 = 21;
++const SOP_NEG: u8 = 22;
++const SOP_BIT_NOT: u8 = 23;
++const SOP_STRICT_EQ: u8 = 24;
++const SOP_STRICT_NEQ: u8 = 25;
++const SOP_EQ: u8 = 26;
++const SOP_NEQ: u8 = 27;
++const SOP_LT: u8 = 28;
++const SOP_GT: u8 = 29;
++const SOP_LE: u8 = 30;
++const SOP_GE: u8 = 31;
++const SOP_JUMP: u8 = 32;
++const SOP_JUMP_IF_FALSE: u8 = 33;
++const SOP_JUMP_IF_TRUE: u8 = 34;
++const SOP_IMUL: u8 = 35;
++
++struct SmallScalarPlan {
++    steps: [Step; MAX_SMALL_STEPS],
++    constants: [i32; MAX_SMALL_CONSTANTS],
++    name_env: [u32; MAX_SMALL_NAMES],
++    name_binding: [u32; MAX_SMALL_NAMES],
++    str_consts: [Option<JsString>; MAX_SMALL_STRS],
++    step_count: u8,
++    constant_count: u8,
++    name_count: u8,
++    str_count: u8,
++    return_reg: u8,
++    uses_math: bool,
++    name_write_mask: u8,
++}
++
++const SMALL_CACHE_SLOTS: usize = 64;
++
++struct SmallCacheEntry {
++    key: u64,
++    plan: Option<Box<SmallScalarPlan>>,
++}
++
++thread_local! {
++    static SMALL_CACHE: RefCell<[Option<SmallCacheEntry>; SMALL_CACHE_SLOTS]> =
++        const { RefCell::new([const { None }; SMALL_CACHE_SLOTS]) };
++}
++
++#[cfg(test)]
++thread_local! {
++    static SMALL_TEST_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++#[cfg(test)]
++fn small_test_hits() -> u64 {
++    SMALL_TEST_HITS.with(std::cell::Cell::get)
++}
++
++#[cfg(test)]
++fn small_test_reset() {
++    SMALL_TEST_HITS.with(|hits| hits.set(0));
++}
++
++#[inline]
++fn small_cache_slot(key: u64) -> usize {
++    let mut h = key ^ (key >> 33);
++    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
++    h ^= h >> 33;
++    (h as usize) & (SMALL_CACHE_SLOTS - 1)
++}
++
++#[cold]
++#[inline(never)]
++fn new_small_plan() -> Box<SmallScalarPlan> {
++    Box::new(SmallScalarPlan {
++        steps: [Step {
++            op: 0,
++            dst: 0,
++            a: 0,
++            b: 0,
++        }; MAX_SMALL_STEPS],
++        constants: [0; MAX_SMALL_CONSTANTS],
++        name_env: [0; MAX_SMALL_NAMES],
++        name_binding: [0; MAX_SMALL_NAMES],
++        str_consts: [const { None }; MAX_SMALL_STRS],
++        step_count: 0,
++        constant_count: 0,
++        name_count: 0,
++        str_count: 0,
++        return_reg: SMALL_NO_RETURN,
++        uses_math: false,
++        name_write_mask: 0,
++    })
++}
++
++impl SmallScalarPlan {
++    fn push(&mut self, op: u8, dst: u8, a: u8, b: u8) -> Option<()> {
++        let index = usize::from(self.step_count);
++        if index >= MAX_SMALL_STEPS {
++            return None;
++        }
++        self.steps[index] = Step { op, dst, a, b };
++        self.step_count += 1;
++        Some(())
++    }
++
++    fn push_const(&mut self, value: i32, dst: u8) -> Option<()> {
++        let index = usize::from(self.constant_count);
++        if index >= MAX_SMALL_CONSTANTS {
++            return None;
++        }
++        self.constants[index] = value;
++        self.constant_count += 1;
++        self.push(SOP_CONST_INT, dst, index as u8, 0)
++    }
++
++    fn name_slot(&mut self, env_index: u32, binding: u32) -> Option<u8> {
++        for index in 0..usize::from(self.name_count) {
++            if self.name_env[index] == env_index && self.name_binding[index] == binding {
++                return Some(index as u8);
++            }
++        }
++        let index = usize::from(self.name_count);
++        if index >= MAX_SMALL_NAMES {
++            return None;
++        }
++        self.name_env[index] = env_index;
++        self.name_binding[index] = binding;
++        self.name_count += 1;
++        Some(index as u8)
++    }
++
++    fn string_slot(&mut self, value: &JsString) -> Option<u8> {
++        for index in 0..usize::from(self.str_count) {
++            if self.str_consts[index].as_ref().is_some_and(|s| s == value) {
++                return Some(index as u8);
++            }
++        }
++        let index = usize::from(self.str_count);
++        if index >= MAX_SMALL_STRS {
++            return None;
++        }
++        self.str_consts[index] = Some(value.clone());
++        self.str_count += 1;
++        Some(index as u8)
++    }
++}
++
++#[cold]
++#[inline(never)]
++fn build_small_scalar_plan(code: &CodeBlock) -> Option<Box<SmallScalarPlan>> {
++    let flags = code.flags.get();
++    if flags.intersects(
++        CodeBlockFlags::IS_CLASS_CONSTRUCTOR
++            | CodeBlockFlags::IS_DERIVED_CONSTRUCTOR
++            | CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER
++            | CodeBlockFlags::HAS_BINDING_IDENTIFIER
++            | CodeBlockFlags::HAS_FUNCTION_SCOPE
++            | CodeBlockFlags::HAS_CHILD_FUNCTIONS
++            | CodeBlockFlags::IS_ASYNC
++            | CodeBlockFlags::IS_GENERATOR,
++    ) {
++        return None;
++    }
++    let body = code.body();
++    if !body.handlers.is_empty()
++        || !body.mapped_arguments_binding_indices.is_empty()
++        || body.parameter_length as usize > MAX_SMALL_PARAMS
++        || body.register_count as usize > MAX_SMALL_REGISTERS
++    {
++        return None;
++    }
++    let _guard = code.bytecode.pin_guard();
++    let bytes = code.bytecode.bytes();
++    let mut plan = new_small_plan();
++    let mut kinds = [SMALL_KIND_NORMAL; MAX_SMALL_REGISTERS];
++    let mut op_entries: [(u32, u8); MAX_SMALL_OPS] = [(0, 0); MAX_SMALL_OPS];
++    let mut op_count = 0usize;
++    let mut jumps: [(u8, u32); MAX_SMALL_JUMPS] = [(0, 0); MAX_SMALL_JUMPS];
++    let mut jump_count = 0usize;
++    let mut locators = [0u8; MAX_SMALL_LOCATORS];
++    let mut locator_depth = 0usize;
++    let mut uses_locators = false;
++    let mut math_stage = 0u8;
++    let mut done = false;
++    let mut pc = 0usize;
++    while pc < bytes.len() {
++        let op_pc = pc as u32;
++        let opcode = Opcode::decode(*bytes.get(pc)?);
++        pc += 1;
++        if op_count >= MAX_SMALL_OPS {
++            return None;
++        }
++        op_entries[op_count] = (op_pc, plan.step_count);
++        op_count += 1;
++        match opcode {
++            Opcode::GetArgument => {
++                let (index, dst) = read_u32s2(bytes, &mut pc)?;
++                let index = index as usize;
++                let dst = reg_byte(dst);
++                if index >= body.parameter_length as usize || index >= MAX_SMALL_PARAMS {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_LOAD_ARG, dst, index as u8, 0)?;
++            }
++            Opcode::This => {
++                let dst = reg_byte(read_u32(bytes, &mut pc)?);
++                if code.this_mode == ThisMode::Lexical {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_LOAD_THIS, dst, 0, 0)?;
++            }
++            Opcode::StoreZero | Opcode::StoreOne => {
++                let dst = reg_byte(read_u32(bytes, &mut pc)?);
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push_const(i32::from(opcode == Opcode::StoreOne), dst)?;
++            }
++            Opcode::StoreInt8 | Opcode::StoreInt16 | Opcode::StoreInt32 => {
++                let (dst, value) = match opcode {
++                    Opcode::StoreInt8 => (
++                        read_u32(bytes, &mut pc)?,
++                        i32::from(read_i8(bytes, &mut pc)?),
++                    ),
++                    Opcode::StoreInt16 => (
++                        read_u32(bytes, &mut pc)?,
++                        i32::from(read_i16(bytes, &mut pc)?),
++                    ),
++                    _ => {
++                        let (dst, value) = read_u32s2(bytes, &mut pc)?;
++                        (dst, value as i32)
++                    }
++                };
++                let dst = reg_byte(dst);
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push_const(value, dst)?;
++            }
++            Opcode::StoreLiteral => {
++                let (dst, index) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let Some(Constant::String(value)) = body.constants.get(index as usize) else {
++                    return None;
++                };
++                let slot = plan.string_slot(value)?;
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_CONST_STR, dst, slot, 0)?;
++            }
++            Opcode::StoreTrue | Opcode::StoreFalse | Opcode::StoreNull | Opcode::StoreUndefined => {
++                let dst = reg_byte(read_u32(bytes, &mut pc)?);
++                let tag = match opcode {
++                    Opcode::StoreTrue => 1,
++                    Opcode::StoreFalse => 2,
++                    Opcode::StoreNull => 0,
++                    _ => 3,
++                };
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_CONST_SPECIAL, dst, tag, 0)?;
++            }
++            Opcode::GetName => {
++                let (dst, binding) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let locator = body.bindings.get(binding as usize)?;
++                let BindingLocatorScope::Stack(env_index) = locator.scope() else {
++                    return None;
++                };
++                let name = plan.name_slot(env_index, locator.binding_index())?;
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_GET_NAME, dst, name, 0)?;
++            }
++            Opcode::GetNameAndLocator => {
++                let (dst, binding) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let locator = body.bindings.get(binding as usize)?;
++                let BindingLocatorScope::Stack(env_index) = locator.scope() else {
++                    return None;
++                };
++                let name = plan.name_slot(env_index, locator.binding_index())?;
++                if locator_depth >= MAX_SMALL_LOCATORS {
++                    return None;
++                }
++                locators[locator_depth] = name;
++                locator_depth += 1;
++                uses_locators = true;
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_GET_NAME, dst, name, 0)?;
++            }
++            Opcode::GetLocator => {
++                let binding = read_u32(bytes, &mut pc)?;
++                let locator = body.bindings.get(binding as usize)?;
++                let BindingLocatorScope::Stack(env_index) = locator.scope() else {
++                    return None;
++                };
++                let name = plan.name_slot(env_index, locator.binding_index())?;
++                if locator_depth >= MAX_SMALL_LOCATORS {
++                    return None;
++                }
++                locators[locator_depth] = name;
++                locator_depth += 1;
++                uses_locators = true;
++            }
++            Opcode::SetName => {
++                let (src, binding) = read_u32s2(bytes, &mut pc)?;
++                let src = reg_byte(src);
++                if kinds[usize::from(src)] != SMALL_KIND_NORMAL {
++                    return None;
++                }
++                let locator = body.bindings.get(binding as usize)?;
++                let BindingLocatorScope::Stack(env_index) = locator.scope() else {
++                    return None;
++                };
++                let name = plan.name_slot(env_index, locator.binding_index())?;
++                plan.name_write_mask |= 1 << name;
++                plan.push(SOP_SET_NAME, 0, name, src)?;
++            }
++            Opcode::SetNameByLocator => {
++                let src = reg_byte(read_u32(bytes, &mut pc)?);
++                if locator_depth == 0 || kinds[usize::from(src)] != SMALL_KIND_NORMAL {
++                    return None;
++                }
++                locator_depth -= 1;
++                let name = locators[locator_depth];
++                plan.name_write_mask |= 1 << name;
++                plan.push(SOP_SET_NAME, 0, name, src)?;
++            }
++            Opcode::GetNameGlobal => {
++                let (dst, binding, ic) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                if math_stage != 0 {
++                    return None;
++                }
++                let locator = body.bindings.get(binding as usize)?;
++                if locator.name() != &StaticJsStrings::MATH
++                    || locator.scope() != BindingLocatorScope::GlobalObject
++                    || body.ic_names.get(ic as usize)? != &StaticJsStrings::MATH
++                {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_MATH;
++                plan.uses_math = true;
++            }
++            Opcode::GetPropertyByName => {
++                let (dst, base, ic) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let base = reg_byte(base);
++                let ic = ic as usize;
++                if ic >= body.ic_names.len() || ic > u8::MAX as usize {
++                    return None;
++                }
++                if kinds[usize::from(base)] == SMALL_KIND_MATH {
++                    if math_stage != 0 || body.ic_names.get(ic)? != "imul" {
++                        return None;
++                    }
++                    kinds[usize::from(dst)] = SMALL_KIND_IMUL;
++                    plan.uses_math = true;
++                } else {
++                    if kinds[usize::from(base)] != SMALL_KIND_NORMAL {
++                        return None;
++                    }
++                    kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                    plan.push(SOP_GET_PROP, dst, ic as u8, base)?;
++                }
++            }
++            Opcode::SetPropertyByName => {
++                let (value, object, ic) = read_u32s3(bytes, &mut pc)?;
++                let value = reg_byte(value);
++                let object = reg_byte(object);
++                let ic = ic as usize;
++                if ic >= body.ic_names.len() || ic > u8::MAX as usize {
++                    return None;
++                }
++                if kinds[usize::from(value)] != SMALL_KIND_NORMAL
++                    || kinds[usize::from(object)] != SMALL_KIND_NORMAL
++                {
++                    return None;
++                }
++                plan.push(SOP_SET_PROP, object, ic as u8, value)?;
++            }
++            Opcode::GetLengthProperty => {
++                let (dst, value, ic) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let value = reg_byte(value);
++                if ic as usize >= body.ic_names.len()
++                    || kinds[usize::from(value)] != SMALL_KIND_NORMAL
++                {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_GET_LEN, dst, value, 0)?;
++            }
++            Opcode::Move => {
++                let (dst, src) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let src = reg_byte(src);
++                if kinds[usize::from(src)] != SMALL_KIND_NORMAL
++                    || kinds[usize::from(dst)] != SMALL_KIND_NORMAL
++                {
++                    return None;
++                }
++                plan.push(SOP_MOVE, dst, src, 0)?;
++            }
++            Opcode::Add
++            | Opcode::Sub
++            | Opcode::Mul
++            | Opcode::BitAnd
++            | Opcode::BitOr
++            | Opcode::BitXor
++            | Opcode::ShiftLeft
++            | Opcode::ShiftRight
++            | Opcode::UnsignedShiftRight => {
++                let (dst, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let lhs = reg_byte(lhs);
++                let rhs = reg_byte(rhs);
++                if kinds[usize::from(lhs)] != SMALL_KIND_NORMAL
++                    || kinds[usize::from(rhs)] != SMALL_KIND_NORMAL
++                {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                let op = match opcode {
++                    Opcode::Add => SOP_ADD,
++                    Opcode::Sub => SOP_SUB,
++                    Opcode::Mul => SOP_MUL,
++                    Opcode::BitAnd => SOP_BIT_AND,
++                    Opcode::BitOr => SOP_BIT_OR,
++                    Opcode::BitXor => SOP_BIT_XOR,
++                    Opcode::ShiftLeft => SOP_SHL,
++                    Opcode::ShiftRight => SOP_SHR,
++                    _ => SOP_USHR,
++                };
++                plan.push(op, dst, lhs, rhs)?;
++            }
++            Opcode::Inc | Opcode::Dec => {
++                let (dst, src) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let src = reg_byte(src);
++                if kinds[usize::from(src)] != SMALL_KIND_NORMAL {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                let op = if opcode == Opcode::Inc { SOP_INC } else { SOP_DEC };
++                plan.push(op, dst, src, 0)?;
++            }
++            Opcode::Neg | Opcode::BitNot => {
++                let value = reg_byte(read_u32(bytes, &mut pc)?);
++                if kinds[usize::from(value)] != SMALL_KIND_NORMAL {
++                    return None;
++                }
++                let op = if opcode == Opcode::Neg { SOP_NEG } else { SOP_BIT_NOT };
++                plan.push(op, value, value, 0)?;
++            }
++            Opcode::StrictEq
++            | Opcode::StrictNotEq
++            | Opcode::Eq
++            | Opcode::NotEq
++            | Opcode::LessThan
++            | Opcode::GreaterThan
++            | Opcode::LessThanOrEq
++            | Opcode::GreaterThanOrEq => {
++                let (dst, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let lhs = reg_byte(lhs);
++                let rhs = reg_byte(rhs);
++                if kinds[usize::from(lhs)] != SMALL_KIND_NORMAL
++                    || kinds[usize::from(rhs)] != SMALL_KIND_NORMAL
++                {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                let op = match opcode {
++                    Opcode::StrictEq => SOP_STRICT_EQ,
++                    Opcode::StrictNotEq => SOP_STRICT_NEQ,
++                    Opcode::Eq => SOP_EQ,
++                    Opcode::NotEq => SOP_NEQ,
++                    Opcode::LessThan => SOP_LT,
++                    Opcode::GreaterThan => SOP_GT,
++                    Opcode::LessThanOrEq => SOP_LE,
++                    _ => SOP_GE,
++                };
++                plan.push(op, dst, lhs, rhs)?;
++            }
++            Opcode::Jump | Opcode::JumpIfFalse | Opcode::JumpIfTrue => {
++                if locator_depth != 0 {
++                    return None;
++                }
++                let (target, cond) = match opcode {
++                    Opcode::Jump => (read_u32(bytes, &mut pc)?, SMALL_NO_RETURN),
++                    _ => {
++                        let (target, value) = read_u32s2(bytes, &mut pc)?;
++                        (target, reg_byte(value))
++                    }
++                };
++                if opcode != Opcode::Jump && kinds[usize::from(cond)] != SMALL_KIND_NORMAL {
++                    return None;
++                }
++                if jump_count >= MAX_SMALL_JUMPS {
++                    return None;
++                }
++                let step_index = plan.step_count;
++                let op = match opcode {
++                    Opcode::Jump => SOP_JUMP,
++                    Opcode::JumpIfFalse => SOP_JUMP_IF_FALSE,
++                    _ => SOP_JUMP_IF_TRUE,
++                };
++                plan.push(op, cond, 0, 0)?;
++                jumps[jump_count] = (step_index, target);
++                jump_count += 1;
++            }
++            Opcode::PushFromRegister => {
++                let src = reg_byte(read_u32(bytes, &mut pc)?);
++                let kind = kinds[usize::from(src)];
++                match math_stage {
++                    0 if kind == SMALL_KIND_MATH => math_stage = 1,
++                    1 if kind == SMALL_KIND_IMUL => math_stage = 2,
++                    2 | 3 if kind == SMALL_KIND_NORMAL => {
++                        let reserved = body.register_count as usize;
++                        if reserved + 2 > MAX_SMALL_REGISTERS {
++                            return None;
++                        }
++                        let scratch = if math_stage == 2 {
++                            reserved as u8
++                        } else {
++                            reserved as u8 + 1
++                        };
++                        plan.push(SOP_MOVE, scratch, src, 0)?;
++                        math_stage += 1;
++                    }
++                    _ => return None,
++                }
++            }
++            Opcode::Call => {
++                let argument_count = read_u32(bytes, &mut pc)? as usize;
++                if math_stage != 4 || argument_count != 2 {
++                    return None;
++                }
++                math_stage = 5;
++            }
++            Opcode::PopIntoRegister => {
++                let dst = reg_byte(read_u32(bytes, &mut pc)?);
++                if math_stage != 5 || (body.register_count as usize) + 2 > MAX_SMALL_REGISTERS {
++                    return None;
++                }
++                let scratch = body.register_count as u8;
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_IMUL, dst, scratch, scratch + 1)?;
++                math_stage = 0;
++            }
++            Opcode::CheckReturn => {}
++            Opcode::SetAccumulator => {
++                let src = reg_byte(read_u32(bytes, &mut pc)?);
++                if kinds[usize::from(src)] != SMALL_KIND_NORMAL || math_stage != 0 {
++                    return None;
++                }
++                plan.return_reg = src;
++                while pc < bytes.len() {
++                    match Opcode::decode(*bytes.get(pc)?) {
++                        Opcode::CheckReturn => pc += 1,
++                        Opcode::Return => {
++                            pc += 1;
++                        }
++                        _ => return None,
++                    }
++                }
++                done = true;
++                break;
++            }
++            Opcode::Return => {
++                if math_stage != 0 {
++                    return None;
++                }
++                while pc < bytes.len() {
++                    match Opcode::decode(*bytes.get(pc)?) {
++                        Opcode::CheckReturn => pc += 1,
++                        Opcode::Return => {
++                            pc += 1;
++                        }
++                        _ => return None,
++                    }
++                }
++                done = true;
++                break;
++            }
++            _ => return None,
++        }
++    }
++    if !done || pc != bytes.len() || math_stage != 0 || locator_depth != 0 {
++        return None;
++    }
++    if uses_locators && jump_count != 0 {
++        return None;
++    }
++    for patch in 0..jump_count {
++        let (step_index, target_pc) = jumps[patch];
++        let Some((_, target_step)) = op_entries[..op_count]
++            .iter()
++            .find(|&&(entry_pc, _)| entry_pc == target_pc)
++        else {
++            return None;
++        };
++        if usize::from(*target_step) <= usize::from(step_index) {
++            return None;
++        }
++        plan.steps[usize::from(step_index)].a = *target_step;
++    }
++    Some(plan)
++}
++
++struct StagedPropWrite {
++    object: JsObject,
++    name: JsString,
++    shape_addr: usize,
++    shape_ver: u32,
++    slot: u32,
++    value: JsValue,
++}
++
++#[inline]
++fn small_value_to_int32(value: &JsValue) -> Option<i32> {
++    if let Some(integer) = value.as_integer32() {
++        return Some(integer);
++    }
++    value.as_number().map(f64_to_int32)
++}
++
++#[inline]
++fn small_value_to_uint32(value: &JsValue) -> Option<u32> {
++    if let Some(integer) = value.as_integer32() {
++        return Some(integer as u32);
++    }
++    value.as_number().map(f64_to_uint32)
++}
++
++#[inline(never)]
++fn read_small_names(
++    plan: &SmallScalarPlan,
++    envs: &EnvironmentStack,
++    global: &boa_gc::Gc<crate::environments::DeclarativeEnvironment>,
++    names: &mut [JsValue; MAX_SMALL_NAMES],
++) -> Option<()> {
++    let tip = envs.current_declarative_ref(global)?;
++    if tip.with() || tip.poisoned() {
++        return None;
++    }
++    for index in 0..usize::from(plan.name_count) {
++        let env_index = usize::try_from(plan.name_env[index]).ok()?;
++        let binding = plan.name_binding[index];
++        let Environment::Declarative(env) = envs.get(env_index)? else {
++            return None;
++        };
++        if env.is_deleted_binding(binding) {
++            return None;
++        }
++        names[index] = env.get(binding)?;
++    }
++    Some(())
++}
++
++#[inline(never)]
++fn check_small_name_writes(
++    plan: &SmallScalarPlan,
++    envs: &EnvironmentStack,
++    global: &boa_gc::Gc<crate::environments::DeclarativeEnvironment>,
++) -> Option<()> {
++    let mask = plan.name_write_mask;
++    if mask == 0 {
++        return Some(());
++    }
++    let tip = envs.current_declarative_ref(global)?;
++    if tip.with() || tip.poisoned() {
++        return None;
++    }
++    for index in 0..usize::from(plan.name_count) {
++        if mask & (1 << index) == 0 {
++            continue;
++        }
++        let env_index = usize::try_from(plan.name_env[index]).ok()?;
++        let binding = plan.name_binding[index];
++        let Environment::Declarative(env) = envs.get(env_index)? else {
++            return None;
++        };
++        if env.is_deleted_binding(binding) || env.get(binding).is_none() {
++            return None;
++        }
++    }
++    Some(())
++}
++
++#[inline(never)]
++fn apply_small_name_writes(
++    plan: &SmallScalarPlan,
++    envs: &EnvironmentStack,
++    names: &[JsValue; MAX_SMALL_NAMES],
++) {
++    let mask = plan.name_write_mask;
++    for index in 0..usize::from(plan.name_count) {
++        if mask & (1 << index) == 0 {
++            continue;
++        }
++        let Ok(env_index) = usize::try_from(plan.name_env[index]) else {
++            continue;
++        };
++        let binding = plan.name_binding[index];
++        if let Some(Environment::Declarative(env)) = envs.get(env_index) {
++            env.set(binding, names[index].clone());
++        }
++    }
++}
++
++#[inline(never)]
++fn check_small_prop_writes(
++    writes: &[Option<StagedPropWrite>; MAX_SMALL_WRITES],
++    count: usize,
++) -> Option<()> {
++    for entry in writes[..count].iter().flatten() {
++        let borrowed = entry.object.try_borrow().ok()?;
++        let shape = borrowed.shape();
++        if shape.to_addr_usize() != entry.shape_addr || shape.unique_version() != entry.shape_ver {
++            return None;
++        }
++        borrowed.properties().storage.get(entry.slot as usize)?;
++    }
++    Some(())
++}
++
++#[inline(never)]
++fn apply_small_prop_writes(
++    writes: &[Option<StagedPropWrite>; MAX_SMALL_WRITES],
++    count: usize,
++) -> Option<()> {
++    for entry in writes[..count].iter().flatten() {
++        if !entry
++            .object
++            .ks_ic_set(entry.shape_addr, entry.shape_ver, entry.slot, &entry.value)
++        {
++            return None;
++        }
++    }
++    Some(())
++}
++
++#[inline(never)]
++fn small_get_prop(
++    code: &CodeBlock,
++    ic_index: usize,
++    obj: &JsObject,
++    writes: &[Option<StagedPropWrite>; MAX_SMALL_WRITES],
++    write_count: usize,
++) -> Option<JsValue> {
++    let ic = code.initialized_ic(ic_index)?;
++    for entry in writes[..write_count].iter().flatten() {
++        if JsObject::equals(&entry.object, obj) && entry.name == ic.name {
++            return Some(entry.value.clone());
++        }
++    }
++    let borrowed = obj.try_borrow().ok()?;
++    let slot = ic.get_slot(borrowed.shape())?;
++    if slot
++        .attributes
++        .intersects(SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::PROTOTYPE)
++    {
++        return None;
++    }
++    borrowed.properties().storage.get(slot.index as usize).cloned()
++}
++
++#[inline(never)]
++fn small_stage_prop(
++    code: &CodeBlock,
++    ic_index: usize,
++    obj: JsObject,
++    value: JsValue,
++    writes: &mut [Option<StagedPropWrite>; MAX_SMALL_WRITES],
++    write_count: &mut usize,
++) -> Option<()> {
++    let ic = code.initialized_ic(ic_index)?;
++    let (shape_addr, shape_ver, slot_index) = {
++        let borrowed = obj.try_borrow().ok()?;
++        let shape = borrowed.shape();
++        let slot = ic.get_slot(shape)?;
++        if slot
++            .attributes
++            .intersects(SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::PROTOTYPE)
++            || !slot.attributes.contains(SlotAttributes::WRITABLE)
++        {
++            return None;
++        }
++        borrowed.properties().storage.get(slot.index as usize)?;
++        (shape.to_addr_usize(), shape.unique_version(), slot.index)
++    };
++    let name = ic.name.clone();
++    for entry in writes[..*write_count].iter_mut().flatten() {
++        if JsObject::equals(&entry.object, &obj) && entry.name == name {
++            entry.shape_addr = shape_addr;
++            entry.shape_ver = shape_ver;
++            entry.slot = slot_index;
++            entry.value = value;
++            return Some(());
++        }
++    }
++    if *write_count >= MAX_SMALL_WRITES {
++        return None;
++    }
++    writes[*write_count] = Some(StagedPropWrite {
++        object: obj,
++        name,
++        shape_addr,
++        shape_ver,
++        slot: slot_index,
++        value,
++    });
++    *write_count += 1;
++    Some(())
++}
++
++#[inline(never)]
++fn run_small_scalar_plan(
++    code: &CodeBlock,
++    plan: &SmallScalarPlan,
++    envs: &EnvironmentStack,
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++) -> Option<JsValue> {
++    let mut names = [const { JsValue::undefined() }; MAX_SMALL_NAMES];
++    if plan.name_count != 0 {
++        let global = context.realm().environment();
++        read_small_names(plan, envs, global, &mut names)?;
++    }
++    if plan.uses_math && !math_imul_pristine(context.realm()) {
++        return None;
++    }
++    let mut regs = [const { JsValue::undefined() }; MAX_SMALL_REGISTERS];
++    let mut writes: [Option<StagedPropWrite>; MAX_SMALL_WRITES] = [const { None }; MAX_SMALL_WRITES];
++    let mut write_count = 0usize;
++    let steps = &plan.steps[..usize::from(plan.step_count)];
++    let mut pc = 0usize;
++    while pc < steps.len() {
++        let step = steps[pc];
++        pc += 1;
++        let dst = usize::from(step.dst);
++        let a = usize::from(step.a);
++        let b = usize::from(step.b);
++        match step.op {
++            SOP_LOAD_ARG => {
++                regs[dst] = args
++                    .get(a)
++                    .cloned()
++                    .unwrap_or_else(JsValue::undefined);
++            }
++            SOP_LOAD_THIS => {
++                regs[dst] = this.clone();
++            }
++            SOP_CONST_INT => {
++                regs[dst] = JsValue::from(plan.constants[a]);
++            }
++            SOP_CONST_SPECIAL => {
++                regs[dst] = match step.a {
++                    0 => JsValue::null(),
++                    1 => JsValue::from(true),
++                    2 => JsValue::from(false),
++                    _ => JsValue::undefined(),
++                };
++            }
++            SOP_CONST_STR => {
++                let value = plan.str_consts[a].as_ref()?;
++                regs[dst] = JsValue::from(value.clone());
++            }
++            SOP_GET_NAME => {
++                regs[dst] = names[a].clone();
++            }
++            SOP_SET_NAME => {
++                names[a] = regs[b].clone();
++            }
++            SOP_MOVE => {
++                regs[dst] = regs[a].clone();
++            }
++            SOP_GET_PROP => {
++                let obj = regs[b].as_object()?;
++                if !obj.is_ordinary() {
++                    return None;
++                }
++                regs[dst] = small_get_prop(code, a, &obj, &writes, write_count)?;
++            }
++            SOP_SET_PROP => {
++                let obj = regs[dst].as_object()?;
++                if !obj.is_ordinary() {
++                    return None;
++                }
++                let value = regs[b].clone();
++                small_stage_prop(code, a, obj, value, &mut writes, &mut write_count)?;
++            }
++            SOP_GET_LEN => {
++                let length = if let Some(obj) = regs[a].as_object() {
++                    if !obj.is_array() {
++                        return None;
++                    }
++                    let borrowed = obj.try_borrow().ok()?;
++                    let len = borrowed.properties().storage.first()?.as_integer32()?;
++                    JsValue::from(len)
++                } else {
++                    regs[a].with_string(|s| JsValue::from(s.len() as u32))?
++                };
++                regs[dst] = length;
++            }
++            SOP_ADD => {
++                let result = regs[a].add_fast(&regs[b])?;
++                regs[dst] = result;
++            }
++            SOP_SUB => {
++                let result = regs[a].sub_fast(&regs[b])?;
++                regs[dst] = result;
++            }
++            SOP_MUL => {
++                let result = regs[a].mul_fast(&regs[b])?;
++                regs[dst] = result;
++            }
++            SOP_BIT_AND | SOP_BIT_OR | SOP_BIT_XOR | SOP_SHL | SOP_SHR | SOP_USHR => {
++                let result = {
++                    let lhs = small_value_to_int32(&regs[a])?;
++                    let rhs = small_value_to_uint32(&regs[b])?;
++                    match step.op {
++                        SOP_BIT_AND => JsValue::from(lhs & (rhs as i32)),
++                        SOP_BIT_OR => JsValue::from(lhs | (rhs as i32)),
++                        SOP_BIT_XOR => JsValue::from(lhs ^ (rhs as i32)),
++                        SOP_SHL => JsValue::from(lhs.wrapping_shl(rhs)),
++                        SOP_SHR => JsValue::from(lhs.wrapping_shr(rhs)),
++                        _ => {
++                            let shifted = (lhs as u32).wrapping_shr(rhs);
++                            if shifted <= i32::MAX as u32 {
++                                JsValue::from(shifted as i32)
++                            } else {
++                                JsValue::from(f64::from(shifted))
++                            }
++                        }
++                    }
++                };
++                regs[dst] = result;
++            }
++            SOP_INC | SOP_DEC => {
++                let result = if let Some(integer) = regs[a].as_integer32() {
++                    if step.op == SOP_INC {
++                        integer
++                            .checked_add(1)
++                            .map_or_else(|| JsValue::from(f64::from(integer) + 1.0), JsValue::from)
++                    } else {
++                        integer
++                            .checked_sub(1)
++                            .map_or_else(|| JsValue::from(f64::from(integer) - 1.0), JsValue::from)
++                    }
++                } else if let Some(number) = regs[a].as_number() {
++                    if step.op == SOP_INC {
++                        JsValue::from(number + 1.0)
++                    } else {
++                        JsValue::from(number - 1.0)
++                    }
++                } else {
++                    return None;
++                };
++                regs[dst] = result;
++            }
++            SOP_NEG => {
++                let result = if let Some(integer) = regs[a].as_integer32() {
++                    if integer == i32::MIN {
++                        JsValue::from(2_147_483_648.0_f64)
++                    } else if integer == 0 {
++                        JsValue::from(-0.0)
++                    } else {
++                        JsValue::from(-integer)
++                    }
++                } else if let Some(number) = regs[a].as_number() {
++                    JsValue::from(-number)
++                } else {
++                    return None;
++                };
++                regs[dst] = result;
++            }
++            SOP_BIT_NOT => {
++                let value = small_value_to_int32(&regs[a])?;
++                regs[dst] = JsValue::from(!value);
++            }
++            SOP_STRICT_EQ => {
++                let equal = regs[a].strict_equals(&regs[b]);
++                regs[dst] = JsValue::from(equal);
++            }
++            SOP_STRICT_NEQ => {
++                let equal = regs[a].strict_equals(&regs[b]);
++                regs[dst] = JsValue::from(!equal);
++            }
++            SOP_EQ | SOP_NEQ => {
++                let result = {
++                    let lhs = &regs[a];
++                    let rhs = &regs[b];
++                    if lhs.is_object()
++                        || rhs.is_object()
++                        || lhs.is_symbol()
++                        || rhs.is_symbol()
++                    {
++                        return None;
++                    }
++                    let equal = lhs.equals(rhs, context).ok()?;
++                    JsValue::from(if step.op == SOP_EQ { equal } else { !equal })
++                };
++                regs[dst] = result;
++            }
++            SOP_LT | SOP_GT | SOP_LE | SOP_GE => {
++                let result = {
++                    let lhs = &regs[a];
++                    let rhs = &regs[b];
++                    let compared = match step.op {
++                        SOP_LT => lhs.lt_fast(rhs),
++                        SOP_GT => lhs.gt_fast(rhs),
++                        SOP_LE => lhs.le_fast(rhs),
++                        _ => lhs.ge_fast(rhs),
++                    };
++                    let value = if let Some(value) = compared {
++                        value
++                    } else {
++                        if lhs.is_object()
++                            || rhs.is_object()
++                            || lhs.is_symbol()
++                            || rhs.is_symbol()
++                        {
++                            return None;
++                        }
++                        match step.op {
++                            SOP_LT => lhs.lt(rhs, context).ok()?,
++                            SOP_GT => lhs.gt(rhs, context).ok()?,
++                            SOP_LE => lhs.le(rhs, context).ok()?,
++                            _ => lhs.ge(rhs, context).ok()?,
++                        }
++                    };
++                    JsValue::from(value)
++                };
++                regs[dst] = result;
++            }
++            SOP_JUMP => {
++                pc = a;
++            }
++            SOP_JUMP_IF_FALSE => {
++                if !regs[dst].to_boolean() {
++                    pc = a;
++                }
++            }
++            SOP_JUMP_IF_TRUE => {
++                if regs[dst].to_boolean() {
++                    pc = a;
++                }
++            }
++            SOP_IMUL => {
++                let x = small_value_to_uint32(&regs[a])?;
++                let y = small_value_to_uint32(&regs[b])?;
++                regs[dst] = JsValue::from(x.wrapping_mul(y) as i32);
++            }
++            _ => return None,
++        }
++    }
++    let result = if plan.return_reg == SMALL_NO_RETURN {
++        JsValue::undefined()
++    } else {
++        regs[usize::from(plan.return_reg)].clone()
++    };
++    if plan.name_write_mask != 0 {
++        let global = context.realm().environment();
++        check_small_name_writes(plan, envs, global)?;
++    }
++    if write_count != 0 {
++        check_small_prop_writes(&writes, write_count)?;
++    }
++    if plan.name_write_mask != 0 {
++        apply_small_name_writes(plan, envs, &names);
++    }
++    if write_count != 0 {
++        apply_small_prop_writes(&writes, write_count)?;
++    }
++    #[cfg(test)]
++    SMALL_TEST_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
++    Some(result)
++}
++
++enum SmallLookup {
++    Miss,
++    Done(Option<JsValue>),
++}
++
++#[inline(never)]
++fn try_call_small_scalar_plan(
++    callee: &JsObject,
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++) -> Option<JsValue> {
++    let function = callee.downcast_ref::<OrdinaryFunction>()?;
++    if function.realm != *context.realm() {
++        return None;
++    }
++    let code: &CodeBlock = &function.code;
++    let key = code.debug_id;
++    let slot = small_cache_slot(key);
++    let outcome = SMALL_CACHE.with(|cell| {
++        let Ok(cache) = cell.try_borrow() else {
++            return SmallLookup::Done(None);
++        };
++        let Some(entry) = cache[slot].as_ref() else {
++            return SmallLookup::Miss;
++        };
++        if entry.key != key {
++            return SmallLookup::Miss;
++        }
++        let Some(plan) = entry.plan.as_deref() else {
++            return SmallLookup::Done(None);
++        };
++        SmallLookup::Done(run_small_scalar_plan(
++            code,
++            plan,
++            &function.environments,
++            this,
++            args,
++            context,
++        ))
++    });
++    if let SmallLookup::Done(result) = outcome {
++        return result;
++    }
++    let plan = build_small_scalar_plan(code);
++    let result = match plan.as_deref() {
++        Some(plan) => run_small_scalar_plan(
++            code,
++            plan,
++            &function.environments,
++            this,
++            args,
++            context,
++        ),
++        None => None,
++    };
++    SMALL_CACHE.with(|cell| {
++        if let Ok(mut cache) = cell.try_borrow_mut() {
++            cache[slot] = Some(SmallCacheEntry { key, plan });
++        }
++    });
++    result
+ }
+
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::{TestAction, run_test_actions};
++    use crate::{Source, TestAction, run_test_actions};
+
+     #[test]
+     fn oop_methods_match_checksum_and_hit_plan() {
+@@ -2168,6 +3355,640 @@ mod tests {
+         assert!(test_hits() > 0);
+     }
+
++    #[test]
++    fn small_scalar_plan_handles_arithmetic_length_and_comparisons() {
++        small_test_reset();
++        let context = &mut Context::default();
++        let root = context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict"; (() => {
++                  const fn1 = (x) => (x * 3 + 1) | 0;
++                  const fn2 = (a, b) => (a + b * 2) | 0;
++                  const fn3 = (a, b, s) => (a + b + s.length) | 0;
++                  const len = (s) => s.length | 0;
++                  const cmp = (a, b) =>
++                    (a < b ? 1 : 0) +
++                    (a === b ? 2 : 0) +
++                    (a !== b ? 4 : 0) +
++                    ((a >>> 1) | 0);
++                  return { fn1, fn2, fn3, len, cmp };
++                })()
++                "#,
++            ))
++            .unwrap()
++            .as_object()
++            .unwrap()
++            .clone();
++        let get = |context: &mut Context, name: &str| {
++            root.get(js_string!(name), context)
++                .unwrap()
++                .as_object()
++                .unwrap()
++                .clone()
++        };
++        let undef = JsValue::undefined();
++        let fn1 = get(context, "fn1");
++        let fn2 = get(context, "fn2");
++        let fn3 = get(context, "fn3");
++        let len = get(context, "len");
++        let cmp = get(context, "cmp");
++
++        let r = fn1
++            .call_fast(&undef, &[JsValue::from(4.0)], context)
++            .unwrap();
++        assert_eq!(r.as_number(), Some(13.0));
++        assert!(small_test_hits() > 0);
++        let r = fn1
++            .call_fast(&undef, &[JsValue::from(-3.0)], context)
++            .unwrap();
++        assert_eq!(r.as_number(), Some(-8.0));
++
++        let r = fn2
++            .call_fast(
++                &undef,
++                &[JsValue::from(4.0), JsValue::from(5.0)],
++                context,
++            )
++            .unwrap();
++        assert_eq!(r.as_number(), Some(14.0));
++        let r = fn2
++            .call_fast(
++                &undef,
++                &[JsValue::from(i32::from(7)), JsValue::from(-2.0)],
++                context,
++            )
++            .unwrap();
++        assert_eq!(r.as_number(), Some(3.0));
++
++        let r = fn3
++            .call_fast(
++                &undef,
++                &[
++                    JsValue::from(2.0),
++                    JsValue::from(3.0),
++                    JsValue::from(js_string!("key")),
++                ],
++                context,
++            )
++            .unwrap();
++        assert_eq!(r.as_number(), Some(8.0));
++
++        let r = len
++            .call_fast(&undef, &[JsValue::from(js_string!("caf\u{e9}"))], context)
++            .unwrap();
++        assert_eq!(r.as_number(), Some(4.0));
++        let r = len
++            .call_fast(&undef, &[JsValue::from(js_string!("\u{1F600}ab"))], context)
++            .unwrap();
++        assert_eq!(r.as_number(), Some(4.0));
++        let arr = context
++            .eval(Source::from_bytes("[1, 2, 3]"))
++            .unwrap();
++        let r = len.call_fast(&undef, &[arr], context).unwrap();
++        assert_eq!(r.as_number(), Some(3.0));
++
++        let r = cmp
++            .call_fast(
++                &undef,
++                &[JsValue::from(2.0), JsValue::from(5.0)],
++                context,
++            )
++            .unwrap();
++        assert_eq!(r.as_number(), Some(6.0));
++        let r = cmp
++            .call_fast(
++                &undef,
++                &[JsValue::from(5.0), JsValue::from(5.0)],
++                context,
++            )
++            .unwrap();
++        assert_eq!(r.as_number(), Some(4.0));
++        let r = cmp
++            .call_fast(
++                &undef,
++                &[JsValue::from(4.0), JsValue::from(2.0)],
++                context,
++            )
++            .unwrap();
++        assert_eq!(r.as_number(), Some(6.0));
++    }
++
++    #[test]
++    fn small_scalar_plan_handles_this_names_and_imul() {
++        small_test_reset();
++        let context = &mut Context::default();
++        let root = context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict"; (() => {
++                  const state = { n: 1 };
++                  const obj = {
++                    x: 5,
++                    addThis(v) {
++                      this.x = (this.x + v) & 0xffff;
++                      return this.x;
++                    },
++                  };
++                  const fn0 = () => {
++                    state.n = (state.n + 1) & 0xffff;
++                    return state.n;
++                  };
++                  const evt = { id: 3, kind: "tick" };
++                  const cb = (e, scale) => {
++                    const same = e === evt ? 1 : 0;
++                    return (Math.imul(e.id, scale) + same) | 0;
++                  };
++                  let seed = 4;
++                  const step = (x) => {
++                    seed = (seed + x) | 0;
++                    return seed;
++                  };
++                  var count = 0;
++                  const bump = () => {
++                    count = (count + 1) | 0;
++                    return count;
++                  };
++                  return {
++                    state, obj, fn0, evt, cb, step, bump,
++                    getSeed() { return seed; },
++                    getCount() { return count; },
++                  };
++                })()
++                "#,
++            ))
++            .unwrap()
++            .as_object()
++            .unwrap()
++            .clone();
++        let get = |context: &mut Context, name: &str| root.get(js_string!(name), context).unwrap();
++        let undef = JsValue::undefined();
++        let fn0 = get(context, "fn0").as_object().unwrap().clone();
++        let state = get(context, "state");
++        let obj = get(context, "obj");
++        let add_this = obj
++            .as_object()
++            .unwrap()
++            .get(js_string!("addThis"), context)
++            .unwrap()
++            .as_object()
++            .unwrap()
++            .clone();
++        let evt = get(context, "evt");
++        let cb = get(context, "cb").as_object().unwrap().clone();
++        let step = get(context, "step").as_object().unwrap().clone();
++        let bump = get(context, "bump").as_object().unwrap().clone();
++
++        assert_eq!(
++            fn0.call_fast(&undef, &[], context)
++                .unwrap()
++                .as_number(),
++            Some(2.0)
++        );
++        assert_eq!(
++            fn0.call_fast(&undef, &[], context)
++                .unwrap()
++                .as_number(),
++            Some(3.0)
++        );
++        assert_eq!(
++            state
++                .as_object()
++                .unwrap()
++                .get(js_string!("n"), context)
++                .unwrap()
++                .as_number(),
++            Some(3.0)
++        );
++
++        assert_eq!(
++            add_this
++                .call_fast(&obj, &[JsValue::from(4.0)], context)
++                .unwrap()
++                .as_number(),
++            Some(9.0)
++        );
++        assert_eq!(
++            add_this
++                .call_fast(&obj, &[JsValue::from(i32::from(3))], context)
++                .unwrap()
++                .as_number(),
++            Some(12.0)
++        );
++        assert_eq!(
++            obj.as_object()
++                .unwrap()
++                .get(js_string!("x"), context)
++                .unwrap()
++                .as_number(),
++            Some(12.0)
++        );
++
++        assert_eq!(
++            cb.call_fast(&undef, &[evt.clone(), JsValue::from(7.0)], context)
++                .unwrap()
++                .as_number(),
++            Some(22.0)
++        );
++        let other = context
++            .eval(Source::from_bytes("({ id: 4, kind: 'tick' })"))
++            .unwrap();
++        assert_eq!(
++            cb.call_fast(&undef, &[other, JsValue::from(2.0)], context)
++                .unwrap()
++                .as_number(),
++            Some(8.0)
++        );
++
++        assert_eq!(
++            step.call_fast(&undef, &[JsValue::from(2.0)], context)
++                .unwrap()
++                .as_number(),
++            Some(6.0)
++        );
++        assert_eq!(
++            step.call_fast(&undef, &[JsValue::from(3.0)], context)
++                .unwrap()
++                .as_number(),
++            Some(9.0)
++        );
++        assert_eq!(
++            root.get(js_string!("getSeed"), context)
++                .unwrap()
++                .as_object()
++                .unwrap()
++                .call(&undef, &[], context)
++                .unwrap()
++                .as_number(),
++            Some(9.0)
++        );
++        assert_eq!(
++            bump.call_fast(&undef, &[], context)
++                .unwrap()
++                .as_number(),
++            Some(1.0)
++        );
++        assert_eq!(
++            bump.call_fast(&undef, &[], context)
++                .unwrap()
++                .as_number(),
++            Some(2.0)
++        );
++        assert_eq!(
++            root.get(js_string!("getCount"), context)
++                .unwrap()
++                .as_object()
++                .unwrap()
++                .call(&undef, &[], context)
++                .unwrap()
++                .as_number(),
++            Some(2.0)
++        );
++        assert!(small_test_hits() > 0);
++    }
++
++    #[test]
++    fn small_scalar_plan_bails_on_accessors_non_writable_and_proxies() {
++        small_test_reset();
++        let context = &mut Context::default();
++        let root = context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict"; (() => {
++                  let gets = 0;
++                  let sets = 0;
++                  const acc = {
++                    _v: 1,
++                    get v() { gets += 1; return this._v; },
++                    set v(x) { sets += 1; this._v = x; },
++                  };
++                  const write = function (x) {
++                    this.v = this.v + x;
++                    return this.v;
++                  };
++                  const capState = {
++                    _n: 4,
++                    get n() { gets += 1; return this._n; },
++                    set n(x) { sets += 1; this._n = x; },
++                  };
++                  const cap = () => {
++                    capState.n = (capState.n + 1) & 0xffff;
++                    return capState.n;
++                  };
++                  const ro = Object.freeze({ value: 5 });
++                  const roWrite = function () {
++                    this.value = 6;
++                    return this.value;
++                  };
++                  const proxyTarget = { v: 1, gets: 0, sets: 0 };
++                  const proxy = new Proxy(proxyTarget, {
++                    get(t, k, r) {
++                      if (k === "v") t.gets += 1;
++                      return Reflect.get(t, k, r);
++                    },
++                    set(t, k, v, r) {
++                      if (k === "v") t.sets += 1;
++                      return Reflect.set(t, k, v, r);
++                    },
++                  });
++                  const read = (o) => o.x;
++                  return {
++                    acc, write, capState, cap, ro, roWrite, proxy, proxyTarget, read,
++                    counts() { return [gets, sets]; },
++                  };
++                })()
++                "#,
++            ))
++            .unwrap()
++            .as_object()
++            .unwrap()
++            .clone();
++        let undef = JsValue::undefined();
++        let get = |context: &mut Context, name: &str| root.get(js_string!(name), context).unwrap();
++        let acc = get(context, "acc");
++        let write = get(context, "write").as_object().unwrap().clone();
++        let cap = get(context, "cap").as_object().unwrap().clone();
++        let ro = get(context, "ro");
++        let ro_write = get(context, "roWrite").as_object().unwrap().clone();
++        let proxy = get(context, "proxy");
++        let proxy_target = get(context, "proxyTarget");
++        let read = get(context, "read").as_object().unwrap().clone();
++
++        assert_eq!(
++            write
++                .call_fast(&acc, &[JsValue::from(4.0)], context)
++                .unwrap()
++                .as_number(),
++            Some(5.0)
++        );
++        assert_eq!(
++            write
++                .call_fast(&acc, &[JsValue::from(2.0)], context)
++                .unwrap()
++                .as_number(),
++            Some(7.0)
++        );
++        let counts = get(context, "counts")
++            .as_object()
++            .unwrap()
++            .call(&undef, &[], context)
++            .unwrap();
++        let counts = counts.as_object().unwrap();
++        assert_eq!(
++            counts.get(js_string!("0"), context).unwrap().as_number(),
++            Some(4.0)
++        );
++        assert_eq!(
++            counts.get(js_string!("1"), context).unwrap().as_number(),
++            Some(2.0)
++        );
++        assert_eq!(
++            cap.call_fast(&undef, &[], context)
++                .unwrap()
++                .as_number(),
++            Some(5.0)
++        );
++        assert_eq!(
++            cap.call_fast(&undef, &[], context)
++                .unwrap()
++                .as_number(),
++            Some(6.0)
++        );
++
++        assert!(ro_write.call_fast(&ro, &[], context).is_err());
++        assert_eq!(
++            ro.as_object()
++                .unwrap()
++                .get(js_string!("value"), context)
++                .unwrap()
++                .as_number(),
++            Some(5.0)
++        );
++        let sloppy_root = context
++            .eval(Source::from_bytes(
++                r#"({
++                  ro: Object.freeze({ value: 5 }),
++                  sloppyWrite: function () { this.value = 7; return this.value; },
++                })"#,
++            ))
++            .unwrap()
++            .as_object()
++            .unwrap()
++            .clone();
++        let sloppy_ro = sloppy_root.get(js_string!("ro"), context).unwrap();
++        let sloppy_write = sloppy_root
++            .get(js_string!("sloppyWrite"), context)
++            .unwrap()
++            .as_object()
++            .unwrap()
++            .clone();
++        assert_eq!(
++            sloppy_write
++                .call_fast(&sloppy_ro, &[], context)
++                .unwrap()
++                .as_number(),
++            Some(5.0)
++        );
++        assert_eq!(
++            sloppy_ro
++                .as_object()
++                .unwrap()
++                .get(js_string!("value"), context)
++                .unwrap()
++                .as_number(),
++            Some(5.0)
++        );
++
++        assert_eq!(
++            write
++                .call_fast(&proxy, &[JsValue::from(5.0)], context)
++                .unwrap()
++                .as_number(),
++            Some(6.0)
++        );
++        assert_eq!(
++            proxy_target
++                .as_object()
++                .unwrap()
++                .get(js_string!("gets"), context)
++                .unwrap()
++                .as_number(),
++            Some(2.0)
++        );
++        assert_eq!(
++            proxy_target
++                .as_object()
++                .unwrap()
++                .get(js_string!("sets"), context)
++                .unwrap()
++                .as_number(),
++            Some(1.0)
++        );
++        assert_eq!(
++            proxy_target
++                .as_object()
++                .unwrap()
++                .get(js_string!("v"), context)
++                .unwrap()
++                .as_number(),
++            Some(6.0)
++        );
++
++        assert!(read.call_fast(&undef, &[JsValue::null()], context).is_err());
++        assert!(read
++            .call_fast(&undef, &[JsValue::undefined()], context)
++            .is_err());
++        let missing = context.eval(Source::from_bytes("({})")).unwrap();
++        assert!(read
++            .call_fast(&undef, &[missing], context)
++            .unwrap()
++            .is_undefined());
++        let inherited = context
++            .eval(Source::from_bytes("Object.create({ x: 9 })"))
++            .unwrap();
++        assert_eq!(
++            read.call_fast(&undef, &[inherited], context)
++                .unwrap()
++                .as_number(),
++            Some(9.0)
++        );
++        assert_eq!(small_test_hits(), 0);
++    }
++
++    #[test]
++    fn small_scalar_plan_handles_numeric_edges_and_math_override() {
++        small_test_reset();
++        let context = &mut Context::default();
++        let root = context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict"; (() => {
++                  const addOne = (x) => x + 1;
++                  const mulTwo = (x) => x * 2;
++                  const neg = (x) => -x;
++                  const toInt = (x) => x | 0;
++                  const eq = (a, b) => a === b ? 1 : 0;
++                  const evt = { id: 3 };
++                  const imul = (e, scale) => {
++                    const same = e === evt ? 1 : 0;
++                    return (Math.imul(e.id, scale) + same) | 0;
++                  };
++                  return { addOne, mulTwo, neg, toInt, eq, evt, imul };
++                })()
++                "#,
++            ))
++            .unwrap()
++            .as_object()
++            .unwrap()
++            .clone();
++        let undef = JsValue::undefined();
++        let get = |context: &mut Context, name: &str| root.get(js_string!(name), context).unwrap();
++        let add_one = get(context, "addOne").as_object().unwrap().clone();
++        let mul_two = get(context, "mulTwo").as_object().unwrap().clone();
++        let neg = get(context, "neg").as_object().unwrap().clone();
++        let to_int = get(context, "toInt").as_object().unwrap().clone();
++        let eq = get(context, "eq").as_object().unwrap().clone();
++        let evt = get(context, "evt");
++        let imul = get(context, "imul").as_object().unwrap().clone();
++
++        let overflow = add_one
++            .call_fast(&undef, &[JsValue::from(i32::MAX)], context)
++            .unwrap();
++        assert_eq!(overflow.as_number(), Some(2_147_483_648.0));
++        let neg_zero = neg
++            .call_fast(&undef, &[JsValue::from(0.0)], context)
++            .unwrap()
++            .as_number()
++            .unwrap();
++        assert_eq!(1.0 / neg_zero, f64::NEG_INFINITY);
++        let nan = mul_two
++            .call_fast(&undef, &[JsValue::from(f64::NAN)], context)
++            .unwrap()
++            .as_number()
++            .unwrap();
++        assert!(nan.is_nan());
++        assert_eq!(
++            to_int
++                .call_fast(&undef, &[JsValue::from(f64::NAN)], context)
++                .unwrap()
++                .as_number(),
++            Some(0.0)
++        );
++        assert_eq!(
++            to_int
++                .call_fast(&undef, &[JsValue::from(f64::INFINITY)], context)
++                .unwrap()
++                .as_number(),
++            Some(0.0)
++        );
++        assert_eq!(
++            to_int
++                .call_fast(&undef, &[JsValue::from(2_147_483_648.0)], context)
++                .unwrap()
++                .as_number(),
++            Some(-2_147_483_648.0)
++        );
++        assert_eq!(
++            eq.call_fast(&undef, &[JsValue::from(1.0), JsValue::from(1)], context)
++                .unwrap()
++                .as_number(),
++            Some(1.0)
++        );
++        assert_eq!(
++            eq.call_fast(&undef, &[JsValue::from(f64::NAN), JsValue::from(f64::NAN)], context)
++                .unwrap()
++                .as_number(),
++            Some(0.0)
++        );
++        assert_eq!(
++            eq.call_fast(
++                &undef,
++                &[JsValue::from(js_string!("a")), JsValue::from(js_string!("a"))],
++                context,
++            )
++            .unwrap()
++            .as_number(),
++            Some(1.0)
++        );
++
++        assert_eq!(
++            imul.call_fast(&undef, &[evt.clone(), JsValue::from(7.0)], context)
++                .unwrap()
++                .as_number(),
++            Some(22.0)
++        );
++        assert!(small_test_hits() > 0);
++        small_test_reset();
++        let math = context
++            .eval(Source::from_bytes("Math"))
++            .unwrap()
++            .as_object()
++            .unwrap()
++            .clone();
++        let original_imul = math.get(js_string!("imul"), context).unwrap();
++        let replacement = context
++            .eval(Source::from_bytes("(function () { return 99; })"))
++            .unwrap();
++        math.set(js_string!("imul"), replacement, false, context)
++            .unwrap();
++        assert_eq!(
++            imul.call_fast(&undef, &[evt.clone(), JsValue::from(2.0)], context)
++                .unwrap()
++                .as_number(),
++            Some(100.0)
++        );
++        assert_eq!(small_test_hits(), 0);
++        math.set(js_string!("imul"), original_imul, false, context)
++            .unwrap();
++        assert_eq!(
++            imul.call_fast(&undef, &[evt, JsValue::from(2.0)], context)
++                .unwrap()
++                .as_number(),
++            Some(7.0)
++        );
++        assert!(small_test_hits() > 0);
++    }
++
+     #[test]
+     fn array_callback_negative_controls() {
+         test_reset();

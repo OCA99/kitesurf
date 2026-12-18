@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 11:43:23 +0000
+Subject: [PATCH] proxy,iterable: guard prevalidated host for..in snapshots
+ with mutation epoch
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/object/for_in_iterator.rs | 51 +++++++++++++++++++++-----
+ src/builtins/proxy/mod.rs              | 46 ++++++++++++++++++++---
+ 2 files changed, 82 insertions(+), 15 deletions(-)
+
+diff --git a/src/builtins/object/for_in_iterator.rs b/src/builtins/object/for_in_iterator.rs
+index 11dbb0b..7209c4f 100644
+--- a/src/builtins/object/for_in_iterator.rs
++++ b/src/builtins/object/for_in_iterator.rs
+@@ -132,6 +132,8 @@ pub(crate) struct ForInIterator {
+     check_visited: bool,
+     /// Kitesurf: the queued keys came from a host proxy that covered the whole chain.
+     prevalidated: bool,
++    /// Kitesurf: host epoch guarding `prevalidated`; mismatch falls back to per-key checks.
++    prevalidated_epoch: Option<u32>,
+ }
+
+ /// A queued key and, for a shared-shape table snapshot, its cached enumerability.
+@@ -491,6 +493,7 @@ impl ForInIterator {
+             object_was_visited: false,
+             check_visited: false,
+             prevalidated: false,
++            prevalidated_epoch: None,
+         }
+     }
+
+@@ -550,6 +553,7 @@ impl ForInIterator {
+             object_was_visited,
+             check_visited,
+             prevalidated,
++            prevalidated_epoch: _,
+         } = &mut **iterator;
+         if *prevalidated {
+             return None;
+@@ -633,6 +637,7 @@ impl ForInIterator {
+             object_was_visited,
+             check_visited,
+             prevalidated,
++            prevalidated_epoch,
+         } = &mut **iterator;
+         loop {
+             let current = object.as_object().expect("object was converted above");
+@@ -643,14 +648,14 @@ impl ForInIterator {
+             if !*object_was_visited {
+                 let host_keys = if !ordinary {
+                     match crate::builtins::proxy::try_host_proxy_for_in_keys(&current, context) {
+-                        Some(Ok(keys)) => Some(keys),
++                        Some(Ok(snapshot)) => Some(snapshot),
+                         Some(Err(err)) => return Err(err),
+                         None => None,
+                     }
+                 } else {
+                     None
+                 };
+-                if let Some(keys) = host_keys {
++                if let Some((keys, epoch)) = host_keys {
+                     remaining_keys.clear();
+                     *dense_next = 0;
+                     *dense_end = 0;
+@@ -661,6 +666,7 @@ impl ForInIterator {
+                     );
+                     *object_was_visited = true;
+                     *prevalidated = true;
++                    *prevalidated_epoch = epoch;
+                 } else {
+                     if *check_visited
+                         && ordinary
+@@ -681,13 +687,27 @@ impl ForInIterator {
+             }
+             while let Some((key, cached)) = pop_for_in_key(dense_next, *dense_end, remaining_keys) {
+                 if *prevalidated {
+-                    let key_string = key.into_js_string();
+-                    if *check_visited
+-                        && !for_in_accept_visited_key(visited_keys, true, key_string.clone_ref())
+-                    {
+-                        continue;
++                    let valid = match *prevalidated_epoch {
++                        Some(expected) => {
++                            crate::builtins::proxy::host_proxy_for_in_epoch_matches(
++                                &current, expected,
++                            )
++                        }
++                        None => true,
++                    };
++                    if valid {
++                        let key_string = key.into_js_string();
++                        if !for_in_accept_visited_key(
++                            visited_keys,
++                            *check_visited,
++                            key_string.clone_ref(),
++                        ) {
++                            continue;
++                        }
++                        return Ok(Some(JsValue::from(key_string)));
+                     }
+-                    return Ok(Some(JsValue::from(key_string)));
++                    *prevalidated = false;
++                    *prevalidated_epoch = None;
+                 }
+                 if !ordinary && *check_visited {
+                     let visited = match &key {
+@@ -732,7 +752,20 @@ impl ForInIterator {
+                 return Ok(Some(JsValue::from(key_string)));
+             }
+             if *prevalidated {
+-                return Ok(None);
++                let valid = match *prevalidated_epoch {
++                    Some(expected) => {
++                        crate::builtins::proxy::host_proxy_for_in_epoch_matches(&current, expected)
++                    }
++                    None => true,
++                };
++                if valid {
++                    let object_proto = context.intrinsics().constructors().object().prototype();
++                    if prototype_chain_has_no_enumerable_property(&object_proto) {
++                        return Ok(None);
++                    }
++                }
++                *prevalidated = false;
++                *prevalidated_epoch = None;
+             }
+             let Some(proto) = current.prototype() else {
+                 return Ok(None);
+diff --git a/src/builtins/proxy/mod.rs b/src/builtins/proxy/mod.rs
+index ae838a5..de3a08c 100644
+--- a/src/builtins/proxy/mod.rs
++++ b/src/builtins/proxy/mod.rs
+@@ -97,6 +97,8 @@ pub struct HostProxyTraps {
+         Option<fn(&JsObject, u32, &JsValue, &JsValue, &mut Context) -> JsResult<bool>>,
+     /// Direct `for..in` key snapshot across the proxy and its prototype chain.
+     pub for_in_keys: Option<fn(&JsObject, &mut Context) -> JsResult<Option<Vec<JsString>>>>,
++    /// Optional mutation epoch guarding a `for_in_keys` snapshot against mid-loop deletes.
++    pub for_in_epoch: Option<fn() -> u32>,
+ }
+
+ impl fmt::Debug for HostProxyTraps {
+@@ -1166,23 +1168,55 @@ fn host_proxy_target_for_in_free(target: &JsObject) -> bool {
+ pub(crate) fn try_host_proxy_for_in_keys(
+     obj: &JsObject,
+     context: &mut Context,
+-) -> Option<JsResult<Vec<JsString>>> {
++) -> Option<JsResult<(Vec<JsString>, Option<u32>)>> {
+     let proxy = obj.downcast_ref::<Proxy>()?;
+     let (target, handler) = proxy.target_and_handler_ref()?;
+-    let for_in_keys = handler.downcast_ref::<HostProxyTraps>()?.for_in_keys?;
++    let (for_in_keys, for_in_epoch) = {
++        let traps = handler.downcast_ref::<HostProxyTraps>()?;
++        (traps.for_in_keys?, traps.for_in_epoch)
++    };
+     if !host_proxy_target_for_in_free(target) {
+         return None;
+     }
+     let target = target.clone();
+     drop(proxy);
++    let keys = match for_in_keys(&target, context) {
++        Ok(Some(keys)) => keys,
++        Ok(None) => return None,
++        Err(err) => return Some(Err(err)),
++    };
+     let live = obj
+         .downcast_ref::<Proxy>()
+         .is_some_and(|proxy| proxy.target_and_handler_ref().is_some());
+-    match for_in_keys(&target, context) {
+-        Ok(Some(keys)) if host_proxy_target_for_in_free(&target) && live => Some(Ok(keys)),
+-        Ok(_) => None,
+-        Err(err) => Some(Err(err)),
++    if !host_proxy_target_for_in_free(&target) || !live {
++        return None;
+     }
++    let epoch = match for_in_epoch {
++        Some(f) => {
++            let e = f();
++            if e == 0 {
++                return None;
++            }
++            Some(e)
++        }
++        None => None,
++    };
++    Some(Ok((keys, epoch)))
++}
++
++/// Whether `obj` is a live host-trapped proxy whose `for_in_epoch` still equals `expected`.
++#[inline]
++pub(crate) fn host_proxy_for_in_epoch_matches(obj: &JsObject, expected: u32) -> bool {
++    let Some(proxy) = obj.downcast_ref::<Proxy>() else {
++        return false;
++    };
++    let Some((_, handler)) = proxy.target_and_handler_ref() else {
++        return false;
++    };
++    handler
++        .downcast_ref::<HostProxyTraps>()
++        .and_then(|traps| traps.for_in_epoch)
++        .is_some_and(|f| f() == expected)
+ }
+
+ /// Kitesurf: whether `object`'s own and inherited properties contribute no enumerable key

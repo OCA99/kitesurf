@@ -1,0 +1,744 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 17 Dec 2026 23:04:27 +0000
+Subject: [PATCH] proxy,vm,object: add HostProxyTraps method fusion, batched
+ own keys and bridge IC accessors
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/builtins/proxy/mod.rs   |  97 +++++++++++++
+ src/builtins/proxy/tests.rs | 277 ++++++++++++++++++++++++++++++++++++
+ src/object/jsobject.rs      |  72 ++++++++++
+ src/object/operations.rs    |   6 +
+ src/vm/mod.rs               | 197 ++++++++++++++++++++++++-
+ 5 files changed, 648 insertions(+), 1 deletion(-)
+
+diff --git a/src/builtins/proxy/mod.rs b/src/builtins/proxy/mod.rs
+index f3a049c..1d7e6a6 100644
+--- a/src/builtins/proxy/mod.rs
++++ b/src/builtins/proxy/mod.rs
+@@ -67,6 +67,14 @@ pub struct HostProxyTraps {
+     /// Direct own-property enumerability probe: `(target, key, context)`.
+     pub is_own_property_enumerable:
+         Option<fn(&JsObject, &PropertyKey, &mut Context) -> JsResult<Option<bool>>>,
++    /// Direct fused named-property read and call: `(target, key, args, context)`.
++    pub call_method:
++        Option<fn(&JsObject, &PropertyKey, &[JsValue], &mut Context) -> JsResult<JsValue>>,
++    /// Optional gate for `call_method`; false declines fusion for this access.
++    pub call_method_eligible: Option<fn(&JsObject, &PropertyKey, &mut Context) -> bool>,
++    /// Direct enumerable own string keys for `EnumerableOwnPropertyNames(Key)`.
++    pub own_enumerable_string_keys:
++        Option<fn(&JsObject, &mut Context) -> JsResult<Vec<JsString>>>,
+ }
+
+ impl fmt::Debug for HostProxyTraps {
+@@ -805,6 +813,95 @@ pub(crate) fn try_host_proxy_set(
+     }
+ }
+
++/// Whether `obj` is a live host-trapped proxy with a fused method-call hook.
++#[inline]
++pub(crate) fn has_host_proxy_call_method(obj: &JsObject) -> bool {
++    let Some(proxy) = obj.downcast_ref::<Proxy>() else {
++        return false;
++    };
++    let Some((_, handler)) = proxy.target_and_handler_ref() else {
++        return false;
++    };
++    handler
++        .downcast_ref::<HostProxyTraps>()
++        .is_some_and(|traps| traps.call_method.is_some())
++}
++
++/// Direct fused get-and-call hook: reads `target[key]` and calls it with `target` as `this`.
++/// Returns `None` for a revoked proxy, a missing hook, an ineligible access or a target whose
++/// `[[Get]]` invariant check cannot be skipped.
++#[inline(never)]
++pub(crate) fn try_host_proxy_call_method(
++    obj: &JsObject,
++    key: &PropertyKey,
++    args: &[JsValue],
++    context: &mut Context,
++) -> Option<JsResult<JsValue>> {
++    let proxy = obj.downcast_ref::<Proxy>()?;
++    let (target, handler) = proxy.target_and_handler_ref()?;
++    let (call_method, eligible) = {
++        let traps = handler.downcast_ref::<HostProxyTraps>()?;
++        (traps.call_method?, traps.call_method_eligible)
++    };
++    if let Some(eligible) = eligible
++        && !eligible(target, key, context)
++    {
++        return None;
++    }
++    if !host_proxy_target_invariant_free(target, key) {
++        return None;
++    }
++    let target = target.clone();
++    drop(proxy);
++    Some(
++        call_method(&target, key, args, context)
++            .map_err(|err| err.inject_realm(context.realm().clone())),
++    )
++}
++
++/// Whether `target` has ordinary own-property methods, is extensible and holds no own
++/// properties or elements, so any enumerable string-key list satisfies Proxy invariants.
++#[inline]
++fn host_proxy_target_enumerable_keys_free(target: &JsObject) -> bool {
++    if !has_ordinary_get_own_property(target)
++        || !ptr::fn_addr_eq(
++            target.vtable().__own_property_keys__,
++            ORDINARY_INTERNAL_METHODS.__own_property_keys__,
++        )
++    {
++        return false;
++    }
++    let Ok(borrowed) = target.try_borrow() else {
++        return false;
++    };
++    let properties = borrowed.properties();
++    properties.storage.is_empty()
++        && properties.indexed_properties.is_empty()
++        && borrowed.extensible()
++}
++
++/// Direct `EnumerableOwnPropertyNames(obj, Key)` hook for a host-trapped proxy with an empty
++/// extensible ordinary target. `None` falls back to the generic proxy algorithm.
++#[inline(never)]
++pub(crate) fn try_host_proxy_own_enumerable_string_keys(
++    obj: &JsObject,
++    context: &mut Context,
++) -> Option<JsResult<Vec<JsString>>> {
++    let proxy = obj.downcast_ref::<Proxy>()?;
++    let (target, handler) = proxy.target_and_handler_ref()?;
++    let hook = {
++        handler
++            .downcast_ref::<HostProxyTraps>()?
++            .own_enumerable_string_keys?
++    };
++    if !host_proxy_target_enumerable_keys_free(target) {
++        return None;
++    }
++    let target = target.clone();
++    drop(proxy);
++    Some(hook(&target, context))
++}
++
+ /// Whether `obj` is a live callable proxy with a direct host `[[Call]]` hook.
+ #[inline]
+ pub(crate) fn is_host_proxy_callable(obj: &JsObject) -> bool {
+diff --git a/src/builtins/proxy/tests.rs b/src/builtins/proxy/tests.rs
+index 8b88c98..977f92e 100644
+--- a/src/builtins/proxy/tests.rs
++++ b/src/builtins/proxy/tests.rs
+@@ -1498,3 +1498,280 @@ fn host_proxy_direct_call_supports_ranges_reentrancy_and_errors() {
+     ctx.eval(Source::from_bytes("revoke_call()")).unwrap();
+     assert!(ctx.eval(Source::from_bytes("rcall(1)")).is_err());
+ }
++
++#[test]
++fn host_proxy_call_method_fuses_pure_method_calls_and_falls_back() {
++    use super::{HostProxyTraps, Proxy};
++    use crate::{
++        Context, JsNativeError, JsObject, JsResult, JsValue, Source, js_string,
++        property::{Attribute, PropertyDescriptor, PropertyKey},
++    };
++    use std::cell::{Cell, RefCell};
++
++    thread_local! {
++        static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
++        static GATE: Cell<bool> = const { Cell::new(true) };
++    }
++
++    fn reset() {
++        LOG.with(|l| l.borrow_mut().clear());
++        GATE.with(|g| g.set(true));
++    }
++
++    fn push(entry: String) {
++        LOG.with(|l| l.borrow_mut().push(entry));
++    }
++
++    fn get_hook(
++        _target: &JsObject,
++        key: &PropertyKey,
++        _recv: &JsValue,
++        ctx: &mut Context,
++    ) -> JsResult<JsValue> {
++        let name = key.to_string();
++        push(format!("get:{name}"));
++        match name.as_str() {
++            "m" | "bad" => Ok(ctx.global_object().get(js_string!("js_method"), ctx)?),
++            "num" => Ok(JsValue::from(1)),
++            _ => Ok(JsValue::undefined()),
++        }
++    }
++
++    fn call_method_hook(
++        _target: &JsObject,
++        key: &PropertyKey,
++        args: &[JsValue],
++        _ctx: &mut Context,
++    ) -> JsResult<JsValue> {
++        let name = key.to_string();
++        let sum: i32 = args.iter().filter_map(JsValue::as_i32).sum();
++        push(format!("call:{name}:{}:{sum}", args.len()));
++        match name.as_str() {
++            "bad" => Err(JsNativeError::range().with_message("method boom").into()),
++            "num" => Err(JsNativeError::typ().with_message("not a function").into()),
++            _ => Ok(JsValue::from(sum + 100)),
++        }
++    }
++
++    fn eligible_hook(_target: &JsObject, _key: &PropertyKey, _ctx: &mut Context) -> bool {
++        GATE.with(Cell::get)
++    }
++
++    let mut ctx = Context::default();
++    let target = JsObject::with_object_proto(ctx.intrinsics());
++    let handler = JsObject::from_proto_and_data(
++        Some(ctx.intrinsics().constructors().object().prototype()),
++        HostProxyTraps {
++            get: Some(get_hook),
++            call_method: Some(call_method_hook),
++            call_method_eligible: Some(eligible_hook),
++            ..HostProxyTraps::default()
++        },
++    );
++    let proxy = Proxy::from_target_and_handler(target.clone(), handler, &mut ctx);
++    ctx.register_global_property(js_string!("p"), proxy.clone(), Attribute::all())
++        .unwrap();
++    ctx.eval(Source::from_bytes(
++        "function js_method(a, b, c) { side(); return (a | 0) + (b | 0) + (c | 0); } \
++         var order = []; function side() { order.push('arg'); }",
++    ))
++    .unwrap();
++
++    reset();
++    assert_eq!(
++        ctx.eval(Source::from_bytes("p.m()")).unwrap(),
++        JsValue::from(100)
++    );
++    assert_eq!(
++        ctx.eval(Source::from_bytes("p.m(1)")).unwrap(),
++        JsValue::from(101)
++    );
++    assert_eq!(
++        ctx.eval(Source::from_bytes("p.m(1, 2)")).unwrap(),
++        JsValue::from(103)
++    );
++    assert_eq!(
++        ctx.eval(Source::from_bytes("p.m(1, 2, 3)")).unwrap(),
++        JsValue::from(106)
++    );
++    assert_eq!(
++        ctx.eval(Source::from_bytes("p.m(null, true, 'x')")).unwrap(),
++        JsValue::from(100)
++    );
++    LOG.with(|l| {
++        let log = l.borrow();
++        assert_eq!(log.len(), 5);
++        assert_eq!(log[0], "call:m:0:0");
++        assert_eq!(log[1], "call:m:1:1");
++        assert_eq!(log[2], "call:m:2:3");
++        assert_eq!(log[3], "call:m:3:6");
++        assert_eq!(log[4], "call:m:3:0");
++    });
++
++    reset();
++    assert_eq!(
++        ctx.eval(Source::from_bytes(
++            "(() => { try { p.bad(); return 0; } catch (e) {\
++                return e instanceof RangeError ? 2 : 3;\
++            } })()"
++        ))
++        .unwrap(),
++        JsValue::from(2)
++    );
++    assert_eq!(
++        ctx.eval(Source::from_bytes(
++            "(() => { try { p.num(); return 0; } catch (e) {\
++                return e instanceof TypeError ? 1 : 2;\
++            } })()"
++        ))
++        .unwrap(),
++        JsValue::from(1)
++    );
++
++    // A side-effecting argument declines fusion; the get trap runs and evaluates the call.
++    reset();
++    assert_eq!(
++        ctx.eval(Source::from_bytes("(order.length = 0, p.m((side(), 7)))"))
++            .unwrap(),
++        JsValue::from(7)
++    );
++    assert_eq!(
++        ctx.eval(Source::from_bytes("order.join()")).unwrap(),
++        JsValue::from("arg,arg")
++    );
++    LOG.with(|l| {
++        let log = l.borrow();
++        assert!(log.iter().any(|entry| entry == "get:m"));
++        assert!(log.iter().all(|entry| !entry.starts_with("call:")));
++    });
++
++    // The eligibility gate declines fusion for ordinary accesses.
++    reset();
++    GATE.with(|g| g.set(false));
++    assert_eq!(
++        ctx.eval(Source::from_bytes("p.m(1, 2)")).unwrap(),
++        JsValue::from(3)
++    );
++    LOG.with(|l| {
++        let log = l.borrow();
++        assert!(log.iter().any(|entry| entry == "get:m"));
++        assert!(log.iter().all(|entry| !entry.starts_with("call:")));
++    });
++
++    // A non-configurable target property forces the invariant-checked get path.
++    reset();
++    target
++        .define_property_or_throw(
++            js_string!("m"),
++            PropertyDescriptor::builder()
++                .value(1)
++                .writable(false)
++                .configurable(false)
++                .build(),
++            &mut ctx,
++        )
++        .unwrap();
++    assert!(ctx.eval(Source::from_bytes("p.m()")).is_err());
++    LOG.with(|l| {
++        let log = l.borrow();
++        assert!(log.iter().any(|entry| entry == "get:m"));
++        assert!(log.iter().all(|entry| !entry.starts_with("call:")));
++    });
++
++    // A revoked proxy sends every call back to the canonical error path.
++    reset();
++    let revoker = Proxy::revoker(proxy.clone(), &mut ctx);
++    revoker.call(&JsValue::undefined(), &[], &mut ctx).unwrap();
++    assert!(ctx.eval(Source::from_bytes("p.m(1)")).is_err());
++    assert!(LOG.with(|l| l.borrow().is_empty()));
++}
++
++#[test]
++fn host_proxy_own_enumerable_string_keys_batches_object_keys() {
++    use super::{HostProxyTraps, Proxy};
++    use crate::{
++        Context, JsObject, JsResult, JsString, JsValue, Source, js_string,
++        property::{Attribute, PropertyKey},
++    };
++    use std::cell::Cell;
++
++    thread_local! {
++        static BATCH_CALLS: Cell<u32> = const { Cell::new(0) };
++        static KEY_CALLS: Cell<u32> = const { Cell::new(0) };
++    }
++
++    fn batch_hook(_target: &JsObject, _ctx: &mut Context) -> JsResult<Vec<JsString>> {
++        BATCH_CALLS.with(|c| c.set(c.get() + 1));
++        Ok(vec![js_string!("alpha"), js_string!("beta")])
++    }
++
++    fn keys_hook(_target: &JsObject, _ctx: &mut Context) -> JsResult<Vec<PropertyKey>> {
++        KEY_CALLS.with(|c| c.set(c.get() + 1));
++        Ok(vec![
++            PropertyKey::from(js_string!("alpha")),
++            PropertyKey::from(js_string!("beta")),
++        ])
++    }
++
++    fn enumerable_hook(
++        _target: &JsObject,
++        key: &PropertyKey,
++        _ctx: &mut Context,
++    ) -> JsResult<Option<bool>> {
++        Ok(Some(matches!(key, PropertyKey::String(s) if s == "alpha" || s == "beta")))
++    }
++
++    let mut ctx = Context::default();
++    let target = JsObject::with_object_proto(ctx.intrinsics());
++    let handler = JsObject::from_proto_and_data(
++        Some(ctx.intrinsics().constructors().object().prototype()),
++        HostProxyTraps {
++            own_enumerable_string_keys: Some(batch_hook),
++            own_property_keys: Some(keys_hook),
++            is_own_property_enumerable: Some(enumerable_hook),
++            ..HostProxyTraps::default()
++        },
++    );
++    let proxy = Proxy::from_target_and_handler(target.clone(), handler, &mut ctx);
++    ctx.register_global_property(js_string!("p"), proxy.clone(), Attribute::all())
++        .unwrap();
++
++    BATCH_CALLS.with(|c| c.set(0));
++    KEY_CALLS.with(|c| c.set(0));
++    assert_eq!(
++        ctx.eval(Source::from_bytes("Object.keys(p).join()")).unwrap(),
++        JsValue::from("alpha,beta")
++    );
++    assert_eq!(BATCH_CALLS.with(Cell::get), 1);
++    assert_eq!(KEY_CALLS.with(Cell::get), 0);
++
++    // Object.values stays on the generic path that fetches keys and values.
++    assert_eq!(
++        ctx.eval(Source::from_bytes("Object.values(p).length")).unwrap(),
++        JsValue::from(2)
++    );
++    assert_eq!(BATCH_CALLS.with(Cell::get), 1);
++    assert_eq!(KEY_CALLS.with(Cell::get), 1);
++
++    // An own property on the target makes the proxy invariants depend on the list.
++    BATCH_CALLS.with(|c| c.set(0));
++    KEY_CALLS.with(|c| c.set(0));
++    target
++        .create_data_property(js_string!("own"), 1, &mut ctx)
++        .unwrap();
++    assert!(super::try_host_proxy_own_enumerable_string_keys(&proxy, &mut ctx).is_none());
++    assert_eq!(
++        ctx.eval(Source::from_bytes("Object.keys(p).join()")).unwrap(),
++        JsValue::from("alpha,beta")
++    );
++    assert_eq!(BATCH_CALLS.with(Cell::get), 0);
++    assert_eq!(KEY_CALLS.with(Cell::get), 1);
++
++    BATCH_CALLS.with(|c| c.set(0));
++    KEY_CALLS.with(|c| c.set(0));
++    let revoker = Proxy::revoker(proxy.clone(), &mut ctx);
++    revoker.call(&JsValue::undefined(), &[], &mut ctx).unwrap();
++    assert!(super::try_host_proxy_own_enumerable_string_keys(&proxy, &mut ctx).is_none());
++    assert!(ctx.eval(Source::from_bytes("Object.keys(p)")).is_err());
++    assert_eq!(BATCH_CALLS.with(Cell::get), 0);
++}
+diff --git a/src/object/jsobject.rs b/src/object/jsobject.rs
+index 4ad1706..6422768 100644
+--- a/src/object/jsobject.rs
++++ b/src/object/jsobject.rs
+@@ -942,6 +942,78 @@ Cannot both specify accessors and a value or writable attribute",
+         true
+     }
+
++    /// Bridge inline cache: shape identity `(address, version)` of this object's shape.
++    #[inline]
++    pub fn ks_shape_id(&self) -> Option<(usize, u32)> {
++        let object = self.try_borrow().ok()?;
++        let shape = &object.properties().shape;
++        Some((shape.to_addr_usize(), shape.unique_version()))
++    }
++
++    /// Bridge inline cache: own non-index data property metadata and value.
++    #[inline]
++    pub fn ks_own_data_slot(
++        &self,
++        key: &PropertyKey,
++    ) -> Option<(usize, u32, u32, bool, JsValue)> {
++        if matches!(key, PropertyKey::Index(_)) {
++            return None;
++        }
++        let object = self.try_borrow().ok()?;
++        let properties = object.properties();
++        let shape = &properties.shape;
++        let slot = shape.lookup(key)?;
++        if slot.attributes.is_accessor_descriptor()
++            || slot.attributes.contains(SlotAttributes::NOT_CACHEABLE)
++        {
++            return None;
++        }
++        let value = properties.storage.get(slot.index as usize)?.clone();
++        Some((
++            shape.to_addr_usize(),
++            shape.unique_version(),
++            slot.index,
++            slot.attributes.contains(SlotAttributes::WRITABLE),
++            value,
++        ))
++    }
++
++    /// Bridge inline cache: reads an own data slot when the shape still matches.
++    #[inline]
++    pub fn ks_ic_get(&self, shape_addr: usize, shape_ver: u32, slot: u32) -> Option<JsValue> {
++        let object = self.try_borrow().ok()?;
++        let properties = object.properties();
++        let shape = &properties.shape;
++        if shape.to_addr_usize() != shape_addr || shape.unique_version() != shape_ver {
++            return None;
++        }
++        properties.storage.get(slot as usize).cloned()
++    }
++
++    /// Bridge inline cache: overwrites an own writable data slot when the shape still matches.
++    #[inline]
++    pub fn ks_ic_set(
++        &self,
++        shape_addr: usize,
++        shape_ver: u32,
++        slot: u32,
++        value: &JsValue,
++    ) -> bool {
++        let Ok(mut object) = self.try_borrow_mut() else {
++            return false;
++        };
++        let properties = object.properties_mut();
++        let shape = &properties.shape;
++        if shape.to_addr_usize() != shape_addr || shape.unique_version() != shape_ver {
++            return false;
++        }
++        let Some(dst) = properties.storage.get_mut(slot as usize) else {
++            return false;
++        };
++        *dst = value.clone();
++        true
++    }
++
+     /// Casts to a `BufferObject` if the object is an `ArrayBuffer` or a `SharedArrayBuffer`.
+     #[inline]
+     pub(crate) fn into_buffer_object(self) -> Result<BufferObject, JsObject> {
+diff --git a/src/object/operations.rs b/src/object/operations.rs
+index dabf800..b18759d 100644
+--- a/src/object/operations.rs
++++ b/src/object/operations.rs
+@@ -963,6 +963,12 @@ impl JsObject {
+         context: &mut Context,
+     ) -> JsResult<Vec<JsValue>> {
+         // 1. Assert: Type(O) is Object.
++        if matches!(kind, PropertyNameKind::Key)
++            && let Some(keys) =
++                crate::builtins::proxy::try_host_proxy_own_enumerable_string_keys(self, context)
++        {
++            return keys.map(|keys| keys.into_iter().map(JsValue::from).collect());
++        }
+         if let Some(properties) = fast_enumerable_own_property_names(self, kind, context) {
+             return Ok(properties);
+         }
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index 1124512..afe5308 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -3169,6 +3169,179 @@ fn proxy_set_non_writable_error(key: &PropertyKey) -> JsError {
+         .into()
+ }
+
++/// Arguments matched for a fused host method call: up to three pure argument values and the
++/// instruction after the consumed `Call`.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++struct FusedHostCall {
++    values: [JsValue; 3],
++    count: usize,
++    after_pc: usize,
++}
++
++/// Decodes a pure literal-load instruction into its destination register and value.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn pure_literal_store(
++    raw: &[u8],
++    pc: usize,
++    opcode: Opcode,
++    code: &CodeBlock,
++) -> Option<(RegisterOperand, JsValue, usize)> {
++    #[inline]
++    fn int_value(value: i32) -> JsValue {
++        JsValue::new(value)
++    }
++    match opcode {
++        Opcode::StoreZero => {
++            let (dst, next) = <RegisterOperand as SafeDecode>::safe_decode(raw, pc + 1);
++            Some((dst, int_value(0), next))
++        }
++        Opcode::StoreOne => {
++            let (dst, next) = <RegisterOperand as SafeDecode>::safe_decode(raw, pc + 1);
++            Some((dst, int_value(1), next))
++        }
++        Opcode::StoreInt8 => {
++            let ((dst, value), next) =
++                <(RegisterOperand, i8) as SafeDecode>::safe_decode(raw, pc + 1);
++            Some((dst, int_value(i32::from(value)), next))
++        }
++        Opcode::StoreInt16 => {
++            let ((dst, value), next) =
++                <(RegisterOperand, i16) as SafeDecode>::safe_decode(raw, pc + 1);
++            Some((dst, int_value(i32::from(value)), next))
++        }
++        Opcode::StoreInt32 => {
++            let ((dst, value), next) =
++                <(RegisterOperand, i32) as SafeDecode>::safe_decode(raw, pc + 1);
++            Some((dst, int_value(value), next))
++        }
++        Opcode::StoreFloat => {
++            let ((dst, value), next) =
++                <(RegisterOperand, f32) as SafeDecode>::safe_decode(raw, pc + 1);
++            Some((dst, JsValue::from(f64::from(value)), next))
++        }
++        Opcode::StoreDouble => {
++            let ((dst, value), next) =
++                <(RegisterOperand, f64) as SafeDecode>::safe_decode(raw, pc + 1);
++            Some((dst, JsValue::from(value), next))
++        }
++        Opcode::StoreNan => {
++            let (dst, next) = <RegisterOperand as SafeDecode>::safe_decode(raw, pc + 1);
++            Some((dst, JsValue::from(f64::NAN), next))
++        }
++        Opcode::StorePositiveInfinity => {
++            let (dst, next) = <RegisterOperand as SafeDecode>::safe_decode(raw, pc + 1);
++            Some((dst, JsValue::from(f64::INFINITY), next))
++        }
++        Opcode::StoreNegativeInfinity => {
++            let (dst, next) = <RegisterOperand as SafeDecode>::safe_decode(raw, pc + 1);
++            Some((dst, JsValue::from(f64::NEG_INFINITY), next))
++        }
++        Opcode::StoreNull => {
++            let (dst, next) = <RegisterOperand as SafeDecode>::safe_decode(raw, pc + 1);
++            Some((dst, JsValue::null(), next))
++        }
++        Opcode::StoreTrue => {
++            let (dst, next) = <RegisterOperand as SafeDecode>::safe_decode(raw, pc + 1);
++            Some((dst, JsValue::from(true), next))
++        }
++        Opcode::StoreFalse => {
++            let (dst, next) = <RegisterOperand as SafeDecode>::safe_decode(raw, pc + 1);
++            Some((dst, JsValue::from(false), next))
++        }
++        Opcode::StoreUndefined => {
++            let (dst, next) = <RegisterOperand as SafeDecode>::safe_decode(raw, pc + 1);
++            Some((dst, JsValue::undefined(), next))
++        }
++        Opcode::StoreLiteral => {
++            let ((dst, index), next) =
++                <(RegisterOperand, IndexOperand) as SafeDecode>::safe_decode(raw, pc + 1);
++            let constant = code.body().constants.get(usize::from(index))?;
++            match constant {
++                crate::vm::code_block::Constant::String(string) => {
++                    Some((dst, JsValue::from(string.clone_ref()), next))
++                }
++                _ => None,
++            }
++        }
++        _ => None,
++    }
++}
++
++/// Matches the pure calling sequence after a `GetPropertyByName` on a host-trapped proxy:
++/// two setup pushes, up to three register or literal arguments, then `Call`.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn match_fused_host_call(
++    context: &Context,
++    raw: &[u8],
++    next_pc: usize,
++    base_reg: RegisterOperand,
++    dst_reg: RegisterOperand,
++    code: &CodeBlock,
++) -> Option<FusedHostCall> {
++    let mut pc = next_pc;
++    if Opcode::decode(*raw.get(pc)?) != Opcode::PushFromRegister {
++        return None;
++    }
++    let (src, next) = <RegisterOperand as SafeDecode>::safe_decode(raw, pc + 1);
++    if u32::from(src) != u32::from(base_reg) {
++        return None;
++    }
++    pc = next;
++    if Opcode::decode(*raw.get(pc)?) != Opcode::PushFromRegister {
++        return None;
++    }
++    let (src, next) = <RegisterOperand as SafeDecode>::safe_decode(raw, pc + 1);
++    if u32::from(src) != u32::from(dst_reg) {
++        return None;
++    }
++    pc = next;
++    let mut values = [JsValue::undefined(), JsValue::undefined(), JsValue::undefined()];
++    let mut count = 0;
++    loop {
++        let opcode = Opcode::decode(*raw.get(pc)?);
++        if opcode == Opcode::Call {
++            let (argc, next) = <IndexOperand as SafeDecode>::safe_decode(raw, pc + 1);
++            if usize::from(argc) != count {
++                return None;
++            }
++            return Some(FusedHostCall {
++                values,
++                count,
++                after_pc: next,
++            });
++        }
++        if count >= values.len() {
++            return None;
++        }
++        match opcode {
++            Opcode::PushFromRegister => {
++                let (src, next) = <RegisterOperand as SafeDecode>::safe_decode(raw, pc + 1);
++                if u32::from(src) == u32::from(base_reg) || u32::from(src) == u32::from(dst_reg) {
++                    return None;
++                }
++                values[count] = context.vm.get_register(src.into()).clone();
++                count += 1;
++                pc = next;
++            }
++            _ => {
++                let (dst, value, next) = pure_literal_store(raw, pc, opcode, code)?;
++                if Opcode::decode(*raw.get(next)?) != Opcode::PushFromRegister {
++                    return None;
++                }
++                let (src, after) = <RegisterOperand as SafeDecode>::safe_decode(raw, next + 1);
++                if u32::from(src) != u32::from(dst) {
++                    return None;
++                }
++                values[count] = value;
++                count += 1;
++                pc = after;
++            }
++        }
++    }
++}
++
+ /// The `Proxy` `[[Get]]` arm of [`get_property_by_name_miss`], including the key construction
+ /// and throw handling, out of line so the miss wrapper keeps no proxy temporaries.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+@@ -3178,14 +3351,36 @@ fn get_property_by_name_proxy_miss(
+     object: JsObject,
+     base: JsValue,
+     dst: RegisterOperand,
++    base_reg: RegisterOperand,
+     ic_index: IndexOperand,
+     code: &CodeBlock,
++    raw: &[u8],
+     next_pc: usize,
+ ) -> ControlFlow<CompletionRecord, usize> {
+     // An IC miss on a `Proxy`: its `[[Get]]` is `proxy_exotic_get`, which `get_by_name`
+     // reaches through `base_class` and the `__get__` vtable. A proxy is never cached, so this
+     // miss is its common case and the handler would repeat the same lookup.
+     let key = PropertyKey::from(code.ic()[usize::from(ic_index)].name.clone());
++    if crate::builtins::proxy::has_host_proxy_call_method(&object)
++        && let Some(fused) = match_fused_host_call(context, raw, next_pc, base_reg, dst, code)
++    {
++        context.vm.frame_mut().pc = fused.after_pc as u32;
++        if let Some(result) = crate::builtins::proxy::try_host_proxy_call_method(
++            &object,
++            &key,
++            &fused.values[..fused.count],
++            context,
++        ) {
++            return match result {
++                Ok(value) => {
++                    context.vm.stack.push(value);
++                    ControlFlow::Continue(fused.after_pc)
++                }
++                Err(err) => handle_miss_error(context, err),
++            };
++        }
++        context.vm.frame_mut().pc = next_pc as u32;
++    }
+     if let Some(result) = crate::builtins::proxy::try_host_proxy_get(&object, &key, &base, context)
+     {
+         return match result {
+@@ -3247,6 +3442,6 @@ fn get_property_by_name_miss(
+
+     if let Some(object) = base.as_object().filter(|object| object.is::<Proxy>()) {
+         return get_property_by_name_proxy_miss(
+-            context, object, base, dst, ic_index, code, next_pc,
++            context, object, base, dst, value, ic_index, code, raw, next_pc,
+         );
+     }
