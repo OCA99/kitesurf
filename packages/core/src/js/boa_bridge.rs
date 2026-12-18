@@ -277,7 +277,7 @@ const NEW_OBJ_ENTRY_WORDS: usize = 4 + NEW_OBJ_KEY_WORDS;
 // The two key-id tables are independent, so new keys cross as bounded UTF-16 without a JS call.
 static BRIDGE_NEW_OBJ: [AtomicU32; 6 + PREHYDRATE_MAX_PROPS * NEW_OBJ_ENTRY_WORDS] =
     [const { AtomicU32::new(0) }; 6 + PREHYDRATE_MAX_PROPS * NEW_OBJ_ENTRY_WORDS];
-const CONSTRUCT_MAX_PROPS: usize = 4;
+const CONSTRUCT_MAX_PROPS: usize = 8;
 const CONSTRUCT_ENTRY_WORDS: usize = 4;
 // Boa->V8 construct pack: word 0 is the count, then key id, tag/flags, f64 lo and hi.
 static BRIDGE_CONSTRUCT_PACK: [AtomicU32; 1 + CONSTRUCT_MAX_PROPS * CONSTRUCT_ENTRY_WORDS] =
@@ -2130,6 +2130,7 @@ fn weak_deref(w: &JsValue) -> JsValue {
 fn fr_register(wrapper: &JsValue, boa_pin: u64, wrapper_slot: Option<u64>) {
     if let Some(slot) = wrapper_slot {
         BOA_V8_PIN.with(|m| m.borrow_mut().insert(slot, boa_pin));
+        invalidate_boa_v8_slot_cache();
     }
     let watched = match wrapper_slot {
         // boa_v8_store already holds this wrapper in a WeakRef.
@@ -2186,6 +2187,7 @@ fn finalize_v8_slot(slot: u64) {
     BOA_V8.with(|t| {
         t.borrow_mut().release(slot);
     });
+    invalidate_boa_v8_slot_cache();
 }
 
 // Runs as its own V8 job, never inside a synchronous bridge call, so
@@ -4506,8 +4508,80 @@ thread_local! {
         const { RefCell::new(std::collections::HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
 }
 
+// Address-keyed cache validated by the GC sweep epoch; holds no GC handles.
+const BOA_V8_SLOT_CACHE_LEN: usize = 4;
+
+#[derive(Clone, Copy)]
+struct BoaV8SlotCacheEntry {
+    obj_addr: usize,
+    epoch: u32,
+    gen: u32,
+    slot: u64,
+    pin: u64,
+}
+
+impl BoaV8SlotCacheEntry {
+    const EMPTY: Self = Self {
+        obj_addr: 0,
+        epoch: 0,
+        gen: 0,
+        slot: 0,
+        pin: 0,
+    };
+}
+
+thread_local! {
+    static BOA_V8_SLOT_CACHE: RefCell<[BoaV8SlotCacheEntry; BOA_V8_SLOT_CACHE_LEN]> =
+        const { RefCell::new([BoaV8SlotCacheEntry::EMPTY; BOA_V8_SLOT_CACHE_LEN]) };
+    static BOA_V8_SLOT_CACHE_NEXT: Cell<usize> = const { Cell::new(0) };
+    static BOA_V8_SLOT_CACHE_GEN: Cell<u32> = const { Cell::new(1) };
+}
+
+fn invalidate_boa_v8_slot_cache() {
+    BOA_V8_SLOT_CACHE_GEN.with(|g| g.set(g.get().wrapping_add(1).max(1)));
+}
+
 fn boa_pin_for_v8_slot(slot: u64) -> Option<u64> {
     BOA_V8_PIN.with(|m| m.borrow().get(&slot).copied())
+}
+
+fn boa_v8_slot_pin(o: &JsObject, ctx: &mut Context) -> Option<(u64, u64)> {
+    if o.is::<BoaProxy>() {
+        let slot = boa_v8_slot_only(o, ctx)?;
+        return Some((slot, boa_pin_for_v8_slot(slot).unwrap_or(0)));
+    }
+    let obj_addr = o.as_ref() as *const _ as usize;
+    let epoch = boa_engine::gc::sweep_epoch();
+    let gen = BOA_V8_SLOT_CACHE_GEN.with(Cell::get);
+    let candidate = BOA_V8_SLOT_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|e| e.obj_addr == obj_addr && e.epoch == epoch && e.gen == gen)
+            .copied()
+    });
+    if let Some(entry) = candidate {
+        if BOA_V8.with(|t| t.borrow().contains(entry.slot)) {
+            return Some((entry.slot, entry.pin));
+        }
+    }
+    let slot = boa_v8_slot_only(o, ctx)?;
+    let pin = boa_pin_for_v8_slot(slot).unwrap_or(0);
+    BOA_V8_SLOT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let idx = BOA_V8_SLOT_CACHE_NEXT.with(|n| {
+            let i = n.get() & (BOA_V8_SLOT_CACHE_LEN - 1);
+            n.set(i.wrapping_add(1));
+            i
+        });
+        cache[idx] = BoaV8SlotCacheEntry {
+            obj_addr,
+            epoch,
+            gen,
+            slot,
+            pin,
+        };
+    });
+    Some((slot, pin))
 }
 
 thread_local! {
@@ -4601,6 +4675,7 @@ fn boa_v8_stamp(o: &JsObject, idx: u64) {
         .configurable(true)
         .build();
     o.insert_property(stamp_pk(), desc);
+    invalidate_boa_v8_slot_cache();
 }
 
 fn v8_boa_cache_get_obj(v: &JsValue) -> Option<u64> {
@@ -5864,14 +5939,9 @@ fn classify_boa_object(o: &JsObject, ctx: &mut Context) -> (u32, f64, JsValue, u
         return (ARG_TAG_JSVAL, 0.0, get_v8(n), 0);
     }
     if weak_available() {
-        if let Some(slot) = boa_v8_slot_only(o, ctx) {
+        if let Some((slot, pin)) = boa_v8_slot_pin(o, ctx) {
             if slot <= u64::from(u32::MAX) {
-                return (
-                    ARG_TAG_BOA_PROXY_SLOT,
-                    slot as f64,
-                    JsValue::UNDEFINED,
-                    boa_pin_for_v8_slot(slot).unwrap_or(0),
-                );
+                return (ARG_TAG_BOA_PROXY_SLOT, slot as f64, JsValue::UNDEFINED, pin);
             }
         }
     }
@@ -5972,6 +6042,89 @@ fn encode_prehydrate_value(v: &BoaValue, flag: u32) -> Option<(u32, u32, u32)> {
     }
 }
 
+// Address-keyed layout cache validated by shape version and GC sweep epoch.
+const PREHYDRATE_LAYOUT_SLOTS: usize = 8;
+const PREHYDRATE_LAYOUT_MAX: usize = PREHYDRATE_MAX_PROPS;
+
+#[derive(Clone, Copy)]
+struct PrehydrateProp {
+    key_id: u32,
+    slot: u32,
+    writable: bool,
+}
+
+impl PrehydrateProp {
+    const EMPTY: Self = Self {
+        key_id: 0,
+        slot: 0,
+        writable: false,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct PrehydrateLayout {
+    shape_addr: usize,
+    shape_ver: u32,
+    epoch: u32,
+    count: u8,
+    props: [PrehydrateProp; PREHYDRATE_LAYOUT_MAX],
+}
+
+struct PrehydrateLayoutCache {
+    slots: [Option<PrehydrateLayout>; PREHYDRATE_LAYOUT_SLOTS],
+    next: usize,
+}
+
+impl PrehydrateLayoutCache {
+    const fn new() -> Self {
+        Self {
+            slots: [None; PREHYDRATE_LAYOUT_SLOTS],
+            next: 0,
+        }
+    }
+}
+
+thread_local! {
+    static PREHYDRATE_LAYOUT_CACHE: RefCell<PrehydrateLayoutCache> =
+        const { RefCell::new(PrehydrateLayoutCache::new()) };
+}
+
+fn prehydrate_layout_lookup(
+    shape_addr: usize,
+    shape_ver: u32,
+    epoch: u32,
+) -> Option<([PrehydrateProp; PREHYDRATE_LAYOUT_MAX], usize)> {
+    PREHYDRATE_LAYOUT_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        for slot in &cache.slots {
+            let Some(layout) = slot else { continue };
+            if layout.shape_addr == shape_addr
+                && layout.shape_ver == shape_ver
+                && layout.epoch == epoch
+            {
+                return Some((layout.props, usize::from(layout.count)));
+            }
+        }
+        None
+    })
+}
+
+fn prehydrate_layout_store(layout: PrehydrateLayout) {
+    PREHYDRATE_LAYOUT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let idx = cache.next & (PREHYDRATE_LAYOUT_SLOTS - 1);
+        cache.next = cache.next.wrapping_add(1);
+        cache.slots[idx] = Some(layout);
+    });
+}
+
+fn prehydrate_buf_store(count: usize, pin: u64) {
+    BRIDGE_PREHYDRATE[1].store(pin as u32, Ordering::Relaxed);
+    BRIDGE_PREHYDRATE[2].store((pin >> 32) as u32, Ordering::Relaxed);
+    BRIDGE_PREHYDRATE[3].store(0, Ordering::Relaxed);
+    BRIDGE_PREHYDRATE[0].store(count as u32, Ordering::Relaxed);
+}
+
 #[inline(never)]
 fn try_prehydrate_boa_arg(arg: &BoaValue, pin: u64, ctx: &mut Context) -> bool {
     if pin == 0 || BRIDGE_PREHYDRATE[0].load(Ordering::Relaxed) != 0 {
@@ -5990,10 +6143,40 @@ fn try_prehydrate_boa_arg(arg: &BoaValue, pin: u64, ctx: &mut Context) -> bool {
     if !proto_ok {
         return false;
     }
+    let shape_id = object.ks_shape_id();
+    let epoch = boa_engine::gc::sweep_epoch();
+    if let Some((shape_addr, shape_ver)) = shape_id {
+        if let Some((props, count)) = prehydrate_layout_lookup(shape_addr, shape_ver, epoch) {
+            let mut written = 0usize;
+            let mut shape_ok = true;
+            for prop in &props[..count] {
+                let Some(value) = object.ks_ic_get(shape_addr, shape_ver, prop.slot) else {
+                    shape_ok = false;
+                    break;
+                };
+                let flag = if prop.writable { 16 } else { 0 };
+                let Some((word1, word2, word3)) = encode_prehydrate_value(&value, flag) else {
+                    return false;
+                };
+                let base = 4 + written * 4;
+                BRIDGE_PREHYDRATE[base].store(prop.key_id, Ordering::Relaxed);
+                BRIDGE_PREHYDRATE[base + 1].store(word1, Ordering::Relaxed);
+                BRIDGE_PREHYDRATE[base + 2].store(word2, Ordering::Relaxed);
+                BRIDGE_PREHYDRATE[base + 3].store(word3, Ordering::Relaxed);
+                written += 1;
+            }
+            if shape_ok && written != 0 {
+                prehydrate_buf_store(written, pin);
+                return true;
+            }
+        }
+    }
     let mut count = 0usize;
     let Ok(keys) = object.own_property_keys(ctx) else {
         return false;
     };
+    let mut props = [PrehydrateProp::EMPTY; PREHYDRATE_LAYOUT_MAX];
+    let mut cacheable = shape_id.is_some();
     for key in keys {
         let PropertyKey::String(key_js) = &key else {
             if matches!(key, PropertyKey::Symbol(_)) {
@@ -6007,11 +6190,14 @@ fn try_prehydrate_boa_arg(arg: &BoaValue, pin: u64, ctx: &mut Context) -> bool {
         let Some(key_id) = resolve_boa_key_id(key_js) else {
             return false;
         };
-        let Some((_shape_addr, _shape_ver, _slot, writable, value)) =
+        let Some((slot_shape_addr, slot_shape_ver, slot, writable, value)) =
             object.ks_own_data_slot(&key)
         else {
             return false;
         };
+        if shape_id != Some((slot_shape_addr, slot_shape_ver)) {
+            cacheable = false;
+        }
         let flag = if writable { 16 } else { 0 };
         let Some((word1, word2, word3)) = encode_prehydrate_value(&value, flag) else {
             return false;
@@ -6021,15 +6207,28 @@ fn try_prehydrate_boa_arg(arg: &BoaValue, pin: u64, ctx: &mut Context) -> bool {
         BRIDGE_PREHYDRATE[base + 1].store(word1, Ordering::Relaxed);
         BRIDGE_PREHYDRATE[base + 2].store(word2, Ordering::Relaxed);
         BRIDGE_PREHYDRATE[base + 3].store(word3, Ordering::Relaxed);
+        props[count] = PrehydrateProp {
+            key_id,
+            slot,
+            writable,
+        };
         count += 1;
     }
     if count == 0 {
         return false;
     }
-    BRIDGE_PREHYDRATE[1].store(pin as u32, Ordering::Relaxed);
-    BRIDGE_PREHYDRATE[2].store((pin >> 32) as u32, Ordering::Relaxed);
-    BRIDGE_PREHYDRATE[3].store(0, Ordering::Relaxed);
-    BRIDGE_PREHYDRATE[0].store(count as u32, Ordering::Relaxed);
+    if cacheable {
+        if let Some((shape_addr, shape_ver)) = shape_id {
+            prehydrate_layout_store(PrehydrateLayout {
+                shape_addr,
+                shape_ver,
+                epoch,
+                count: count as u8,
+                props,
+            });
+        }
+    }
+    prehydrate_buf_store(count, pin);
     true
 }
 
@@ -9045,6 +9244,169 @@ fn prepare_new_obj_props(o: &JsObject) -> usize {
     if ok { count } else { 0 }
 }
 
+// Prototype method layouts hold only key ids and slots, validated per sweep epoch.
+const PROTO_METHOD_CACHE_SLOTS: usize = 8;
+const PROTO_METHOD_CACHE_KEYS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct ProtoMethodKey {
+    key_id: u32,
+    slot: u32,
+}
+
+impl ProtoMethodKey {
+    const EMPTY: Self = Self { key_id: 0, slot: 0 };
+}
+
+#[derive(Clone, Copy)]
+struct ProtoMethodLayout {
+    proto_addr: usize,
+    shape_addr: usize,
+    shape_ver: u32,
+    epoch: u32,
+    count: u8,
+    keys: [ProtoMethodKey; PROTO_METHOD_CACHE_KEYS],
+}
+
+struct ProtoMethodCache {
+    slots: [Option<ProtoMethodLayout>; PROTO_METHOD_CACHE_SLOTS],
+    next: usize,
+}
+
+impl ProtoMethodCache {
+    const fn new() -> Self {
+        Self {
+            slots: [None; PROTO_METHOD_CACHE_SLOTS],
+            next: 0,
+        }
+    }
+}
+
+thread_local! {
+    static PROTO_METHOD_CACHE: RefCell<ProtoMethodCache> =
+        const { RefCell::new(ProtoMethodCache::new()) };
+}
+
+fn proto_method_cache_get(
+    proto: &JsObject,
+    shape_addr: usize,
+    shape_ver: u32,
+    epoch: u32,
+) -> Option<(usize, usize)> {
+    let proto_addr = proto.as_ref() as *const _ as usize;
+    PROTO_METHOD_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        for (idx, slot) in cache.slots.iter().enumerate() {
+            let Some(layout) = slot else { continue };
+            if layout.proto_addr == proto_addr
+                && layout.shape_addr == shape_addr
+                && layout.shape_ver == shape_ver
+                && layout.epoch == epoch
+            {
+                return Some((idx, usize::from(layout.count)));
+            }
+        }
+        None
+    })
+}
+
+fn proto_method_cache_key(idx: usize, pos: usize) -> Option<ProtoMethodKey> {
+    PROTO_METHOD_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        let layout = cache.slots[idx].as_ref()?;
+        (pos < usize::from(layout.count)).then_some(layout.keys[pos])
+    })
+}
+
+fn proto_method_cache_clear(idx: usize) {
+    PROTO_METHOD_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.slots[idx] = None;
+    });
+}
+
+fn proto_method_cache_store(
+    proto: &JsObject,
+    shape_addr: usize,
+    shape_ver: u32,
+    epoch: u32,
+    keys: &[PropertyKey],
+) {
+    if keys.len() > PROTO_METHOD_CACHE_KEYS {
+        return;
+    }
+    let mut out = [ProtoMethodKey::EMPTY; PROTO_METHOD_CACHE_KEYS];
+    let mut count = 0usize;
+    for key in keys {
+        let PropertyKey::String(key_str) = key else {
+            continue;
+        };
+        if key_str.len() > NEW_OBJ_KEY_WORDS * 2 {
+            return;
+        }
+        let Some(key_id) = resolve_boa_key_id(key_str) else {
+            return;
+        };
+        let Some((_, _, slot, _, _)) = proto.ks_own_data_slot(key) else {
+            return;
+        };
+        out[count] = ProtoMethodKey { key_id, slot };
+        count += 1;
+    }
+    let proto_addr = proto.as_ref() as *const _ as usize;
+    PROTO_METHOD_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let slot = cache.next & (PROTO_METHOD_CACHE_SLOTS - 1);
+        cache.next = cache.next.wrapping_add(1);
+        cache.slots[slot] = Some(ProtoMethodLayout {
+            proto_addr,
+            shape_addr,
+            shape_ver,
+            epoch,
+            count: count as u8,
+            keys: out,
+        });
+    });
+}
+
+fn emit_proto_method_entry(
+    handle: u64,
+    base: usize,
+    key_str: &JsString,
+    val: &BoaValue,
+    ctx: &mut Context,
+) -> bool {
+    let Some(fobj) = val.as_object() else {
+        return false;
+    };
+    if !fobj.is_callable() || fobj.is_constructor() {
+        return false;
+    }
+    if bridged_v8_handle(&fobj, ctx).is_some() {
+        return false;
+    }
+    let name_matches = NAME_PK
+        .with(|k| {
+            own_data_with(&fobj, k, |v| {
+                v.as_string().is_some_and(|s| s == *key_str)
+            })
+        })
+        .unwrap_or(false);
+    let (tag, payload) = if name_matches {
+        (7u32, pin_method_fn(&fobj))
+    } else {
+        let (_, Some(slot)) = make_boa_method_trampoline(fobj, handle, ctx) else {
+            return false;
+        };
+        (6u32, slot)
+    };
+    BRIDGE_NEW_OBJ[base].store(tag, Ordering::Relaxed);
+    BRIDGE_NEW_OBJ[base + 1].store(payload as u32, Ordering::Relaxed);
+    BRIDGE_NEW_OBJ[base + 2].store((payload >> 32) as u32, Ordering::Relaxed);
+    write_new_obj_key(base, key_str);
+    true
+}
+
 fn prepare_proto_method_entries(
     o: &JsObject,
     handle: u64,
@@ -9061,6 +9423,7 @@ fn prepare_proto_method_entries(
     let obj_proto = ctx.intrinsics().constructors().object().prototype();
     let arr_proto = ctx.intrinsics().constructors().array().prototype();
     let fn_proto = ctx.intrinsics().constructors().function().prototype();
+    let epoch = boa_engine::gc::sweep_epoch();
     let mut cur = o.prototype();
     for _ in 0..8 {
         let Some(c) = cur else {
@@ -9074,9 +9437,70 @@ fn prepare_proto_method_entries(
         {
             break;
         }
+        let shape_id = c.ks_shape_id();
+        if let Some((shape_addr, shape_ver)) = shape_id {
+            if let Some((cache_idx, cache_count)) =
+                proto_method_cache_get(&c, shape_addr, shape_ver, epoch)
+            {
+                let mut cache_ok = true;
+                for pos in 0..cache_count {
+                    let Some(entry) = proto_method_cache_key(cache_idx, pos) else {
+                        cache_ok = false;
+                        break;
+                    };
+                    let Some(key_str) = boa_key_string_by_id(entry.key_id) else {
+                        cache_ok = false;
+                        break;
+                    };
+                    if seen[..seen_len]
+                        .iter()
+                        .any(|k| k.as_ref() == Some(&key_str))
+                    {
+                        continue;
+                    }
+                    if seen_len >= seen.len() {
+                        return count;
+                    }
+                    seen[seen_len] = Some(key_str.clone());
+                    seen_len += 1;
+                    if count >= max {
+                        return count;
+                    }
+                    let key = PropertyKey::String(key_str.clone());
+                    let own_shadow = o
+                        .try_borrow()
+                        .map(|b| b.properties().get(&key).is_some())
+                        .unwrap_or(true);
+                    if own_shadow {
+                        continue;
+                    }
+                    if key_str.len() > NEW_OBJ_KEY_WORDS * 2 {
+                        continue;
+                    }
+                    let val = c
+                        .ks_ic_get(shape_addr, shape_ver, entry.slot)
+                        .or_else(|| c.ks_own_data_slot(&key).map(|(_, _, _, _, v)| v));
+                    let Some(val) = val else {
+                        continue;
+                    };
+                    let base = 6 + (start + count) * NEW_OBJ_ENTRY_WORDS;
+                    if emit_proto_method_entry(handle, base, &key_str, &val, ctx) {
+                        count += 1;
+                    }
+                }
+                if cache_ok {
+                    cur = c.prototype();
+                    continue;
+                }
+                proto_method_cache_clear(cache_idx);
+            }
+        }
         let keys = c.own_property_keys(ctx).unwrap_or_default();
         if keys.len() > 32 {
             break;
+        }
+        if let Some((shape_addr, shape_ver)) = shape_id {
+            proto_method_cache_store(&c, shape_addr, shape_ver, epoch, &keys);
         }
         for key in keys {
             let PropertyKey::String(key_str) = &key else {
@@ -9109,38 +9533,10 @@ fn prepare_proto_method_entries(
             let Some((_, _, _, _, val)) = c.ks_own_data_slot(&key) else {
                 continue;
             };
-            let Some(fobj) = val.as_object() else {
-                continue;
-            };
-            if !fobj.is_callable() || fobj.is_constructor() {
-                continue;
-            }
-            if bridged_v8_handle(&fobj, ctx).is_some()
-                || boa_intrinsic_ctor_name(&fobj, ctx).is_some()
-            {
-                continue;
-            }
-            let name_matches = NAME_PK
-                .with(|k| {
-                    own_data_with(&fobj, k, |v| {
-                        v.as_string().is_some_and(|s| s == *key_str)
-                    })
-                })
-                .unwrap_or(false);
-            let (tag, payload) = if name_matches {
-                (7u32, pin_method_fn(&fobj))
-            } else {
-                let (_, Some(slot)) = make_boa_method_trampoline(fobj, handle, ctx) else {
-                    continue;
-                };
-                (6u32, slot)
-            };
             let base = 6 + (start + count) * NEW_OBJ_ENTRY_WORDS;
-            BRIDGE_NEW_OBJ[base].store(tag, Ordering::Relaxed);
-            BRIDGE_NEW_OBJ[base + 1].store(payload as u32, Ordering::Relaxed);
-            BRIDGE_NEW_OBJ[base + 2].store((payload >> 32) as u32, Ordering::Relaxed);
-            write_new_obj_key(base, key_str);
-            count += 1;
+            if emit_proto_method_entry(handle, base, key_str, &val, ctx) {
+                count += 1;
+            }
         }
         cur = c.prototype();
     }
@@ -9161,6 +9557,7 @@ fn finish_new_boa_object(o: &JsObject, ctx: &mut Context) -> f64 {
     let slot = boa_v8_push(JsValue::UNDEFINED);
     boa_v8_stamp(o, slot);
     BOA_V8_PIN.with(|m| m.borrow_mut().insert(slot, handle));
+    invalidate_boa_v8_slot_cache();
     PIN_WRAPPER.with(|m| m.borrow_mut().insert(handle, PinWrapper::Slot(slot)));
     CC.with(|s| s.borrow_mut().wrapper_gen += 1);
     let method_count = prepare_proto_method_entries(o, handle, own_count, ctx);
@@ -9239,7 +9636,7 @@ fn finish_v8_ret_v8_handle(h: u64) -> f64 {
 
 #[inline(never)]
 fn finish_v8_ret_object_general(o: &JsObject, ctx: &mut Context) -> f64 {
-    drain_v8_releases();
+    maybe_drain_v8_releases();
     if let Some(h) = bridged_v8_handle(o, ctx) {
         return finish_v8_ret_v8_handle(h);
     }
@@ -10542,6 +10939,7 @@ fn finish_new_boa_method(boa_fn: &JsObject, recv_handle: u64) -> Option<f64> {
     let pin = pin_boa(boa_fn.clone());
     let slot = boa_v8_push(JsValue::UNDEFINED);
     BOA_V8_PIN.with(|m| m.borrow_mut().insert(slot, pin));
+    invalidate_boa_v8_slot_cache();
     PIN_WRAPPER.with(|m| m.borrow_mut().insert(pin, PinWrapper::Slot(slot)));
     METHOD_TRAMP_CACHE.with(|c| c.borrow_mut().insert(key, (pin, slot)));
     METHOD_TRAMP_BY_PIN.with(|m| m.borrow_mut().insert(pin, key));

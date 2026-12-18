@@ -1537,7 +1537,7 @@ function __ksPackConstructProps(v) {
   const n = keys.length;
   let count = 0;
   let mem = getUint32ArrayMemory0();
-  for (let i = 0; i < n && count < 4; i++) {
+  for (let i = 0; i < n && count < 8; i++) {
     const key = keys[i];
     if (typeof key !== "string") continue;
     const keyId = __ksMapGetFn(__ksBoaKeyIds, key);
@@ -2681,10 +2681,21 @@ function __ksBridgeTrapGet(target, key, recv) {
   const isStrKey = typeof key === "string";
   if (!inherited && isStrKey) {
     lease = __ksLeaseForHandle(handle);
-    if (!isFn && lease !== undefined && lease.newVals !== null &&
-        lease.epoch === getUint32ArrayMemory0()[metaIdx + 6] &&
-        __ksHasOwnFn(lease.newVals, key)) {
-      return lease.newVals[key];
+    if (!isFn && lease !== undefined && lease.epoch === getUint32ArrayMemory0()[metaIdx + 6]) {
+      if (lease.newVals !== null && __ksHasOwnFn(lease.newVals, key)) {
+        return lease.newVals[key];
+      }
+      if (lease.flags !== null && (key.length > 3 || key < "0" || key >= ":")) {
+        const keyId = __ksKeyIdObj[key];
+        if (keyId !== undefined) {
+          const kind = lease.flags[keyId] & 3;
+          if (kind === 1) return lease.vals[keyId];
+          if (kind === 2) {
+            const m = __ksLeaseProxy(lease.vals[keyId]);
+            if (m !== undefined) return m;
+          }
+        }
+      }
     }
   }
   let indexFallback = false;
