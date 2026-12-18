@@ -423,6 +423,26 @@ export function installAsOwn(
       if (desc.get || desc.set) {
         newDesc.get = desc.get;
         newDesc.set = desc.set;
+      } else if (typeof desc.value === "function" && isBrandWrapped(desc.value)) {
+        const sourceFn = desc.value as Function;
+        const forward = function (this: unknown) {
+          // eslint-disable-next-line prefer-rest-params
+          return sourceFn.apply(this, arguments);
+        };
+        Object.defineProperty(forward, "name", {
+          value: sourceFn.name,
+          writable: false,
+          enumerable: false,
+          configurable: true,
+        });
+        Object.defineProperty(forward, "length", {
+          value: sourceFn.length,
+          writable: false,
+          enumerable: false,
+          configurable: true,
+        });
+        newDesc.value = forward;
+        newDesc.writable = true;
       } else {
         newDesc.value = desc.value;
         newDesc.writable = true;

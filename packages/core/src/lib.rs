@@ -1276,7 +1276,6 @@ impl DomHandle {
     fn resolve_until_images_settle(&self) {
         const MAX_RESOURCE_SETTLE_PASSES: usize = 3;
         for _ in 0..MAX_RESOURCE_SETTLE_PASSES {
-            self.net_provider.take_sync_layout_resource_delivered();
             self.ensure_layout();
             let sync_image_urls = self.net_provider.take_sync_image_urls();
             let mut layout_image_applied = false;

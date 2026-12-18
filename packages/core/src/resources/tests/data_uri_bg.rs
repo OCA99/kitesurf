@@ -188,6 +188,51 @@ fn data_uri_img_lays_out_after_clean_settle_pass() {
 }
 
 #[test]
+fn discover_pending_images_relayouts_after_sync_data_font_delivery() {
+    let html = r#"<!DOCTYPE html>
+<html><head><style>
+  @font-face { font-family: "SyncFace"; src: url(data:font/woff2;base64,AA==); }
+  #s { width: 20px; height: 10px; font-family: "SyncFace", serif; }
+</style></head><body><div id="s">hello</div></body></html>"#;
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(200, 200);
+    let s = dom.query_selector("#s").expect("div") as u32;
+    assert!(dom.ink_rect(s).is_some(), "div has a box");
+    assert_eq!(
+        dom.resolve_counts()[0],
+        1,
+        "the geometry read runs one standalone resolve"
+    );
+    assert!(
+        !dom.layout_dirty.get(),
+        "the standalone resolve left layout clean"
+    );
+    let pending = dom.discover_pending_images();
+    assert_eq!(pending, 0);
+    assert_eq!(
+        dom.resolve_counts()[0],
+        2,
+        "a sync data: font delivery queued before discovery must force relayout"
+    );
+}
+
+#[test]
+fn resolve_until_images_settle_without_sync_delivery_does_not_relayout() {
+    let html = r#"<!DOCTYPE html><html><body><div id="s" style="width:20px;height:10px">hello</div></body></html>"#;
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(200, 200);
+    let s = dom.query_selector("#s").expect("div") as u32;
+    assert!(dom.ink_rect(s).is_some(), "div has a box");
+    assert_eq!(dom.resolve_counts()[0], 1);
+    dom.resolve_until_images_settle();
+    assert_eq!(
+        dom.resolve_counts()[0],
+        1,
+        "no sync delivery and clean layout must not relayout"
+    );
+}
+
+#[test]
 fn pump_resource_messages_dirties_layout_only_when_messages_arrive() {
     let dom = DomHandle::new(
         "<!DOCTYPE html><html><head></head><body><p id=\"p\">x</p></body></html>",

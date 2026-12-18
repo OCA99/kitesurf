@@ -57,8 +57,21 @@ fn set_iframe_image_matching_resolved_box_skips_relayout_and_paints() {
     );
     dom.resolve_layout();
     assert_eq!(dom.resolve_counts()[0], 1);
+    dom.take_damage_summary();
     let iframe = dom.query_selector("iframe").unwrap() as u32;
     assert_eq!(dom.set_iframe_image(iframe, 20, 10, &red(20, 10)), 1);
+    let damage: serde_json::Value =
+        serde_json::from_str(&dom.take_damage_summary()).expect("damage summary json");
+    let paint_ids: Vec<u32> = damage["paint"]
+        .as_array()
+        .expect("paint ids")
+        .iter()
+        .map(|id| id.as_u64().expect("node id") as u32)
+        .collect();
+    assert!(
+        paint_ids.contains(&iframe),
+        "matching-size iframe bitmap must report paint damage: {damage}"
+    );
     dom.discover_pending_images();
     assert_eq!(
         dom.resolve_counts()[0],

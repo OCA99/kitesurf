@@ -556,8 +556,17 @@ impl DomHandle {
             && iframe_layout_matches_bitmap(&doc, internal_id, width, height);
         let rc = doc.kitesurf_set_iframe_image(internal_id, width, height, Arc::new(rgba.to_vec()));
         drop(doc);
-        if rc == 1 && !layout_matches {
-            self.layout_dirty.set(true);
+        if rc == 1 {
+            if layout_matches {
+                let mut summary = blitz_dom::DamageSummary::default();
+                summary.paint_nodes.push(internal_id);
+                let mut fan = self.damage_fanout.borrow_mut();
+                fan.owe(&summary);
+                fan.feed_marked(&summary);
+                drop(fan);
+            } else {
+                self.layout_dirty.set(true);
+            }
         }
         rc
     }
