@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 06:30:51 +0000
+Subject: [PATCH] vm: fast-path JumpTable, PushScope, RestParameterInit,
+ private fields and arguments.length
+
+---
+ src/vm/mod.rs                       | 139 +++++++++++++++++++++++++---
+ src/vm/opcode/rest_parameter/mod.rs |   2 +-
+ 2 files changed, 128 insertions(+), 13 deletions(-)
+
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index 688b18d..d9928b3 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -30,7 +30,10 @@ use crate::object::shape::slot::SlotAttributes;
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ use crate::{
+     builtins::{
+-        Array, OrdinaryObject, proxy::Proxy, typed_array::TypedArray,
++        Array, OrdinaryObject,
++        function::arguments::{MappedArguments, OrdinaryArguments, UnmappedArguments},
++        proxy::Proxy,
++        typed_array::TypedArray,
+     },
+     environments::Environment,
+     native_function::NativeFunctionObject,
+@@ -3756,9 +3759,9 @@ fn put_lexical_value_fast(
+         .put_lexical_value(scope, binding_index, value, realm.environment());
+ }
+
+-/// The array and string `.length` branches of `GetLengthProperty`.
++/// The array, arguments and string `.length` branches of `GetLengthProperty`.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+-#[cfg_attr(not(debug_assertions), inline(always))]
++#[inline(never)]
+ fn get_length_property_fast(
+     context: &mut Context,
+     rp: usize,
+@@ -3771,16 +3774,26 @@ fn get_length_property_fast(
+         let base = context.register_at(rp, value.into());
+         if let Some(length) = base
+             .with_object(|object| {
+-                if !object.is_array() {
+-                    return None;
++                if object.is_array() {
++                    let borrowed = object.try_borrow().ok()?;
++                    return borrowed
++                        .properties()
++                        .storage
++                        .first()?
++                        .as_integer32()
++                        .map(JsValue::from);
+                 }
+-                let borrowed = object.try_borrow().ok()?;
+-                borrowed
+-                    .properties()
+-                    .storage
+-                    .first()?
+-                    .as_integer32()
+-                    .map(JsValue::from)
++                if object.is::<MappedArguments>()
++                    || object.is::<UnmappedArguments>()
++                    || object.is::<OrdinaryArguments>()
++                {
++                    let borrowed = object.try_borrow().ok()?;
++                    return borrowed
++                        .properties()
++                        .get_value_ref(&crate::js_string!("length").into())
++                        .cloned();
++                }
++                None
+             })
+             .flatten()
+         {
+@@ -3796,6 +3809,84 @@ fn get_length_property_fast(
+     next_pc
+ }
+
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn jump_table_fast(context: &Context, rp: usize, bytes: &[u8], next: usize) -> usize {
++    let (index, pos) = <u32 as Argument>::decode(bytes, next);
++    let (len, start) = <u32 as Argument>::decode(bytes, pos);
++    let Some(end) = (len as usize)
++        .checked_mul(4)
++        .and_then(|n| start.checked_add(n))
++    else {
++        return NO_BYTECODE_END;
++    };
++    if end > bytes.len() {
++        return NO_BYTECODE_END;
++    }
++    let Some(offset) = context.register_at(rp, index as usize).as_i32() else {
++        return end;
++    };
++    let offset = offset as usize;
++    if offset >= len as usize {
++        return end;
++    }
++    let (address, _) = <Address as SafeDecode>::safe_decode(bytes, start + offset * 4);
++    u32::from(address) as usize
++}
++
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn push_scope_fast(context: &mut Context, bytes: &[u8], next: usize) -> usize {
++    let (index, next_pc) = <IndexOperand as SafeDecode>::safe_decode(bytes, next);
++    opcode::PushScope::operation(index, context);
++    next_pc
++}
++
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn rest_parameter_fast(context: &mut Context, bytes: &[u8], next: usize) {
++    let (dst, next_pc) = <RegisterOperand as SafeDecode>::safe_decode(bytes, next);
++    context.vm.frame_mut().pc = next_pc as u32;
++    opcode::RestParameterInit::operation(dst, context);
++}
++
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn private_field_fast(
++    context: &mut Context,
++    rp: usize,
++    bytes: &[u8],
++    next: usize,
++    is_set: bool,
++) -> usize {
++    let ((value, object, index), next_pc) =
++        <(RegisterOperand, RegisterOperand, IndexOperand) as SafeDecode>::safe_decode(bytes, next);
++    let frame = context.vm.frame();
++    let name = frame.code_block().constant_string(index.into());
++    let Some(name) = frame.environments.resolve_private_identifier(name) else {
++        return NO_BYTECODE_END;
++    };
++    if is_set {
++        let object = context.register_at(rp, object.into());
++        let value = context.register_at(rp, value.into());
++        if object.with_object(|obj| matches!(obj.private_set_fast(&name, value.clone()), Ok(None)))
++            == Some(true)
++        {
++            return next_pc;
++        }
++    } else {
++        let result = context
++            .register_at(rp, object.into())
++            .with_object(|obj| obj.private_get_fast(&name).ok().flatten())
++            .flatten();
++        if let Some(result) = result {
++            context.set_register_at(rp, value.into(), result);
++            return next_pc;
++        }
++    }
++    NO_BYTECODE_END
++}
++
+ /// The dense-element and string-key hits of `GetPropertyByValue`.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+@@ -5852,6 +5943,30 @@ impl Context {
+                     // carrying an inlined panic call in every arm.
+                     'fast: {
+                     match opcode {
++                        Opcode::JumpTable => {
++                            let end = jump_table_fast(self, rp, raw, next);
++                            if end != NO_BYTECODE_END {
++                                pc = end;
++                                continue 'inner;
++                            }
++                        }
++                        Opcode::PushScope => {
++                            pc = push_scope_fast(self, raw, next);
++                            continue 'inner;
++                        }
++                        Opcode::RestParameterInit => {
++                            rest_parameter_fast(self, raw, next);
++                            continue 'frame;
++                        }
++                        Opcode::GetPrivateField | Opcode::SetPrivateField => {
++                            let end = private_field_fast(
++                                self, rp, raw, next, opcode == Opcode::SetPrivateField,
++                            );
++                            if end != NO_BYTECODE_END {
++                                pc = end;
++                                continue 'inner;
++                            }
++                        }
+                         Opcode::InstanceOf => {
+                             let ((dst, lhs, rhs), next_pc) =
+                                 <(RegisterOperand, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+diff --git a/src/vm/opcode/rest_parameter/mod.rs b/src/vm/opcode/rest_parameter/mod.rs
+index be8722f..8615cfc 100644
+--- a/src/vm/opcode/rest_parameter/mod.rs
++++ b/src/vm/opcode/rest_parameter/mod.rs
+@@ -40,7 +40,7 @@ pub(crate) struct RestParameterInit;
+
+ impl RestParameterInit {
+     #[inline(always)]
+-    pub(super) fn operation(dst: RegisterOperand, context: &mut Context) {
++    pub(crate) fn operation(dst: RegisterOperand, context: &mut Context) {
+         let array = if let Some((rest, rest_count)) = take_rest_arguments(context) {
+             let length = rest.len();
+             let array = context
