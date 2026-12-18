@@ -952,6 +952,7 @@ struct ReplayContext<'a> {
     inline_solid: HashMap<u64, Color>,
     fonts_by_id: HashMap<u32, Option<FontData>>,
     image_scale: HashMap<u64, Affine>,
+    pattern_fallback_tiles_remaining: std::cell::Cell<usize>,
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -1021,6 +1022,7 @@ impl<'a> ReplayContext<'a> {
             inline_solid,
             fonts_by_id,
             image_scale: HashMap::new(),
+            pattern_fallback_tiles_remaining: std::cell::Cell::new(MAX_PATTERN_FALLBACK_TILES),
         };
         for (hash, res) in &resources.by_hash {
             let dims = ctx.image(*hash).map(|img| (img.width, img.height));
@@ -1582,12 +1584,13 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
         }
         let tile_rect = kurbo::Rect::new(tx0, ty0, tx0 + tile_w, ty0 + tile_h);
         self.scene.push_clip_layer(rule, clip_transform, clip_shape);
-        let mut drawn = 0usize;
         'tiles: for ty in (first_y as i64)..(last_y as i64) {
             for tx in (first_x as i64)..(last_x as i64) {
-                if drawn >= MAX_PATTERN_FALLBACK_TILES {
+                let remaining = self.ctx.pattern_fallback_tiles_remaining.get();
+                if remaining == 0 {
                     break 'tiles;
                 }
+                self.ctx.pattern_fallback_tiles_remaining.set(remaining - 1);
                 let tile_transform = pattern_to_painter
                     * Affine::translate((tx as f64 * tile_w, ty as f64 * tile_h));
                 self.scene
@@ -1632,7 +1635,6 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                 self.text_runs += stats.2;
                 self.retained_bytes = self.retained_bytes.saturating_add(stats.3);
                 self.scene.pop_layer();
-                drawn += 1;
                 if res.is_err() {
                     break 'tiles;
                 }
@@ -6643,6 +6645,38 @@ mod tests {
         assert!(
             rotated.chunks_exact(4).any(|px| px[0] > 100),
             "rotated fallback must render"
+        );
+    }
+
+    #[test]
+    fn nested_oversized_pattern_tiles_share_one_fallback_budget() {
+        let tile = Rect::new(0.0, 0.0, 3000.0, 3000.0);
+        let area = Rect::new(0.0, 0.0, 30_000.0, 30_000.0);
+        let aa = AntiAliasing::Enabled;
+        let mut leaf = anyrender::recording::Scene::new();
+        leaf.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &area,
+            aa,
+        );
+        let inner = anyrender::Pattern::new(leaf, tile);
+        let mut middle = anyrender::recording::Scene::new();
+        middle.fill(Fill::NonZero, Affine::IDENTITY, &inner, None, &area, aa);
+        let outer = anyrender::Pattern::new(middle, tile);
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(64, 64, 0, 0);
+        rec.fill(Fill::NonZero, Affine::IDENTITY, &outer, None, &area, aa);
+        let scene = rec.finish_framed();
+        let mut target = RecordingScene::for_replay();
+        replay_into(&scene, &ResourceStore::default(), &mut target).unwrap();
+        let fills = target.fill_count();
+        assert!(
+            fills > 0 && fills <= MAX_PATTERN_FALLBACK_TILES as u32,
+            "nested pattern replay drew {fills} tiles, expected at most \
+             {MAX_PATTERN_FALLBACK_TILES}"
         );
     }
 }

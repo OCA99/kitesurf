@@ -8,7 +8,7 @@ import { expect, test } from "./harness";
 import { decodePng, type DecodedPng } from "./png";
 import { setContent } from "./set-content";
 
-// SHA-256 values captured from the unbanded renderer in the main tree.
+// SHA-256 values captured from the unbanded renderer (PNG hashes reflect the fast PNG encoder).
 const UNBANDED_RENDERER_HASHES = {
   viewportPng: "2005c367638d5082fc41c29f304bd24ce68c7538377941e110907b6477d8fa4a",
   viewportJpeg: "645a57555b8d76990b63e8fc3f4ae28c71d8d07f23e6499e329e3a553f7f3188",

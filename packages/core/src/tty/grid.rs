@@ -567,6 +567,72 @@ fn apply(t: &DecodedTransform, x: f32, y: f32) -> (f32, f32) {
     (c[0] * x + c[2] * y + c[4], c[1] * x + c[3] * y + c[5])
 }
 
+fn axis_aligned_rect_bbox(
+    t: &DecodedTransform,
+    path: &[DecodedPathEl],
+) -> Option<(f32, f32, f32, f32)> {
+    const EPS: f32 = 1e-3;
+    let mut corners = [(0.0f32, 0.0f32); 4];
+    let mut n = 0usize;
+    let mut closed = false;
+    for el in path {
+        match *el {
+            DecodedPathEl::Move { x, y } if n == 0 => {
+                corners[0] = apply(t, x, y);
+                n = 1;
+            }
+            DecodedPathEl::Line { x, y } if n > 0 && n < 4 => {
+                corners[n] = apply(t, x, y);
+                n += 1;
+            }
+            DecodedPathEl::Line { x, y } if n == 4 && !closed => {
+                let p = apply(t, x, y);
+                if (p.0 - corners[0].0).abs() > EPS || (p.1 - corners[0].1).abs() > EPS {
+                    return None;
+                }
+                closed = true;
+            }
+            DecodedPathEl::Close if n == 4 => closed = true,
+            _ => return None,
+        }
+    }
+    if n != 4 || !closed {
+        return None;
+    }
+    let mut min_x = corners[0].0;
+    let mut max_x = corners[0].0;
+    let mut min_y = corners[0].1;
+    let mut max_y = corners[0].1;
+    for &(x, y) in &corners[1..] {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    if max_x - min_x <= EPS || max_y - min_y <= EPS {
+        return None;
+    }
+    for &(x, y) in &corners {
+        let on_x = (x - min_x).abs() <= EPS || (x - max_x).abs() <= EPS;
+        let on_y = (y - min_y).abs() <= EPS || (y - max_y).abs() <= EPS;
+        if !on_x || !on_y {
+            return None;
+        }
+    }
+    let mut prev_horizontal = None;
+    for i in 0..4 {
+        let a = corners[i];
+        let b = corners[(i + 1) & 3];
+        let horizontal = (a.1 - b.1).abs() <= EPS;
+        let vertical = (a.0 - b.0).abs() <= EPS;
+        if horizontal == vertical || prev_horizontal == Some(horizontal) {
+            return None;
+        }
+        prev_horizontal = Some(horizontal);
+    }
+    Some((min_x, min_y, max_x, max_y))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RepresentativePaint {
     Solid([u8; 4]),
@@ -644,62 +710,57 @@ impl PatternPaintScan {
         transform: DecodedTransform,
         path: &[DecodedPathEl],
     ) {
-        let solid = match paint {
+        if self.clip_depth > 0 {
+            return;
+        }
+        let Some(bbox) = axis_aligned_rect_bbox(&transform, path) else {
+            return;
+        };
+        if !path_covers_tile(self.tile, bbox) {
+            return;
+        }
+        match paint {
             DecodedPaint::Solid { r, g, b, a } => {
-                if self.clip_depth > 0 || *a < 250 {
-                    return;
+                if *a >= 250 {
+                    self.opaque_solid = Some([*r, *g, *b, *a]);
                 }
-                Some([*r, *g, *b, *a])
             }
             DecodedPaint::Image { content_hash } => {
                 self.image.get_or_insert(*content_hash);
-                None
             }
             DecodedPaint::Pattern { tile, ops, .. } => {
                 let (nested_solid, image) = self.scan_nested(*tile, ops);
                 if let Some(content_hash) = image {
                     self.image.get_or_insert(content_hash);
                 }
-                if self.clip_depth > 0 {
-                    return;
-                }
-                nested_solid
-            }
-            DecodedPaint::Gradient(_) => return,
-        };
-        let Some(color) = solid else {
-            return;
-        };
-        if color[3] < 250 {
-            return;
-        }
-        let Some(bbox) = path_bbox(&transform, path) else {
-            return;
-        };
-        if path_covers_tile(self.tile, bbox) {
-            self.opaque_solid = Some(color);
-        }
-    }
-
-    fn record_image(&mut self, paint: &DecodedPaint) {
-        match paint {
-            DecodedPaint::Image { content_hash } => {
-                self.image.get_or_insert(*content_hash);
-            }
-            DecodedPaint::Pattern { tile, ops, .. } => {
-                let (_, image) = self.scan_nested(*tile, ops);
-                if let Some(content_hash) = image {
-                    self.image.get_or_insert(content_hash);
+                if let Some(color) = nested_solid {
+                    if color[3] >= 250 {
+                        self.opaque_solid = Some(color);
+                    }
                 }
             }
-            _ => {}
+            DecodedPaint::Gradient(_) => {}
         }
     }
 }
 
 impl SceneVisitor for PatternPaintScan {
-    fn on_push_layer(&mut self, _: u8, _: u8, _: f32, _: DecodedTransform, _: &[DecodedPathEl]) {
-        self.layer_stack.push(false);
+    fn on_push_layer(
+        &mut self,
+        mix: u8,
+        compose: u8,
+        alpha: f32,
+        _: DecodedTransform,
+        clip: &[DecodedPathEl],
+    ) {
+        let isolates = mix != peniko::Mix::Normal as u8
+            || compose != peniko::Compose::SrcOver as u8
+            || alpha < 1.0
+            || !clip.is_empty();
+        self.layer_stack.push(isolates);
+        if isolates {
+            self.clip_depth += 1;
+        }
     }
     fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {
         self.layer_stack.push(true);
@@ -734,10 +795,9 @@ impl SceneVisitor for PatternPaintScan {
         _: &[f32],
         _: DecodedTransform,
         _: Option<DecodedTransform>,
-        paint: DecodedPaint,
+        _: DecodedPaint,
         _: &[DecodedPathEl],
     ) {
-        self.record_image(&paint);
     }
     fn on_glyph_run(
         &mut self,
@@ -745,10 +805,9 @@ impl SceneVisitor for PatternPaintScan {
         _: f32,
         _: &[i16],
         _: DecodedTransform,
-        paint: DecodedPaint,
+        _: DecodedPaint,
         _: &[(u32, f32, f32)],
     ) {
-        self.record_image(&paint);
     }
 }
 
@@ -1684,6 +1743,172 @@ mod tests {
             .iter()
             .all(|cell| cell.bg == Some([0, 0, 255])));
         assert!(g.cells[20..].iter().all(|cell| cell.bg.is_none()));
+    }
+
+    #[test]
+    fn an_opacity_layer_blocks_the_pattern_representative() {
+        use anyrender::PaintScene as _;
+        let tile = [0.0, 0.0, 16.0, 16.0];
+        let ops = pattern_ops(|s| {
+            s.push_layer(
+                peniko::Fill::NonZero,
+                peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::SrcOver),
+                0.1,
+                kurbo::Affine::IDENTITY,
+                &kurbo::BezPath::new(),
+                None,
+                None,
+            );
+            s.fill(
+                peniko::Fill::NonZero,
+                kurbo::Affine::IDENTITY,
+                peniko::Color::from_rgba8(0, 0, 255, 255),
+                None,
+                &kurbo::Rect::new(0.0, 0.0, 16.0, 16.0),
+                anyrender::AntiAliasing::Enabled,
+            );
+            s.pop_layer();
+        });
+        assert_eq!(pattern_representative(ops.as_ref(), tile), None);
+    }
+
+    #[test]
+    fn a_layer_clip_blocks_the_pattern_representative() {
+        use anyrender::PaintScene as _;
+        let tile = [0.0, 0.0, 16.0, 16.0];
+        let ops = pattern_ops(|s| {
+            s.push_layer(
+                peniko::Fill::NonZero,
+                peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::SrcOver),
+                1.0,
+                kurbo::Affine::IDENTITY,
+                &kurbo::Rect::new(0.0, 0.0, 8.0, 8.0),
+                None,
+                None,
+            );
+            s.fill(
+                peniko::Fill::NonZero,
+                kurbo::Affine::IDENTITY,
+                peniko::Color::from_rgba8(0, 0, 255, 255),
+                None,
+                &kurbo::Rect::new(0.0, 0.0, 16.0, 16.0),
+                anyrender::AntiAliasing::Enabled,
+            );
+            s.pop_layer();
+        });
+        assert_eq!(pattern_representative(ops.as_ref(), tile), None);
+    }
+
+    #[test]
+    fn a_non_rectangular_full_bbox_tile_does_not_represent_the_tile() {
+        use anyrender::PaintScene as _;
+        let tile = [0.0, 0.0, 16.0, 16.0];
+        let aa = anyrender::AntiAliasing::Enabled;
+        let color = peniko::Color::from_rgba8(0, 0, 255, 255);
+        let diamond = {
+            let mut path = kurbo::BezPath::new();
+            path.move_to((8.0, 0.0));
+            path.line_to((16.0, 8.0));
+            path.line_to((8.0, 16.0));
+            path.line_to((0.0, 8.0));
+            path.close_path();
+            path
+        };
+        let diamond_ops = pattern_ops(|s| {
+            s.fill(
+                peniko::Fill::NonZero,
+                kurbo::Affine::IDENTITY,
+                color,
+                None,
+                &diamond,
+                aa,
+            );
+        });
+        assert_eq!(pattern_representative(diamond_ops.as_ref(), tile), None);
+        let circle_ops = pattern_ops(|s| {
+            s.fill(
+                peniko::Fill::NonZero,
+                kurbo::Affine::IDENTITY,
+                color,
+                None,
+                &kurbo::Circle::new((8.0, 8.0), 8.0),
+                aa,
+            );
+        });
+        assert_eq!(pattern_representative(circle_ops.as_ref(), tile), None);
+    }
+
+    #[test]
+    fn only_an_unclipped_full_tile_rect_image_represents_the_tile() {
+        use anyrender::PaintScene as _;
+        let tile = [0.0, 0.0, 16.0, 16.0];
+        let aa = anyrender::AntiAliasing::Enabled;
+        let make_brush = || {
+            peniko::ImageBrush::new(peniko::ImageData {
+                data: peniko::Blob::from(vec![255u8; 2 * 2 * 4]),
+                format: peniko::ImageFormat::Rgba8,
+                alpha_type: peniko::ImageAlphaType::Alpha,
+                width: 2,
+                height: 2,
+            })
+        };
+        let small = make_brush();
+        let small_ops = pattern_ops(|s| {
+            s.fill(
+                peniko::Fill::NonZero,
+                kurbo::Affine::IDENTITY,
+                small.as_ref(),
+                None,
+                &kurbo::Rect::new(0.0, 0.0, 8.0, 8.0),
+                aa,
+            );
+        });
+        assert_eq!(pattern_representative(small_ops.as_ref(), tile), None);
+        let clipped = make_brush();
+        let clipped_ops = pattern_ops(|s| {
+            s.push_clip_layer(
+                peniko::Fill::NonZero,
+                kurbo::Affine::IDENTITY,
+                &kurbo::Rect::new(0.0, 0.0, 8.0, 8.0),
+            );
+            s.fill(
+                peniko::Fill::NonZero,
+                kurbo::Affine::IDENTITY,
+                clipped.as_ref(),
+                None,
+                &kurbo::Rect::new(0.0, 0.0, 16.0, 16.0),
+                aa,
+            );
+            s.pop_layer();
+        });
+        assert_eq!(pattern_representative(clipped_ops.as_ref(), tile), None);
+        let stroked = make_brush();
+        let stroke_ops = pattern_ops(|s| {
+            s.stroke(
+                &kurbo::Stroke::new(1.0),
+                kurbo::Affine::IDENTITY,
+                stroked.as_ref(),
+                None,
+                &kurbo::Rect::new(0.0, 0.0, 16.0, 16.0),
+                aa,
+            );
+        });
+        assert_eq!(pattern_representative(stroke_ops.as_ref(), tile), None);
+        let full = make_brush();
+        let full_ops = pattern_ops(|s| {
+            s.fill(
+                peniko::Fill::NonZero,
+                kurbo::Affine::IDENTITY,
+                full.as_ref(),
+                None,
+                &kurbo::Rect::new(0.0, 0.0, 16.0, 16.0),
+                aa,
+            );
+        });
+        assert!(matches!(
+            pattern_representative(full_ops.as_ref(), tile),
+            Some(RepresentativePaint::Image { .. })
+        ));
     }
 
     #[test]
