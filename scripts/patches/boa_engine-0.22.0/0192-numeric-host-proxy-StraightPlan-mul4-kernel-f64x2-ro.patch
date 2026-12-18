@@ -1,0 +1,1068 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 19:47:43 +0000
+Subject: [PATCH] numeric: host-proxy StraightPlan mul4 kernel, f64x2 row-major
+ SIMD and fused copy loops
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/vm/numeric.rs | 779 +++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 700 insertions(+), 79 deletions(-)
+
+diff --git a/src/vm/numeric.rs b/src/vm/numeric.rs
+index aeeed7e..997bc76 100644
+--- a/src/vm/numeric.rs
++++ b/src/vm/numeric.rs
+@@ -4083,6 +4083,7 @@ fn write_typed<const N: usize>(bytes: &mut [u8], at: usize, data: [u8; N]) -> bo
+ trait NumericArraySlot {
+     const GET_INT32: bool = false;
+     const FUSE_SUM: bool = false;
++    const FUSE_MOVE: bool = false;
+     fn load(&self, i: usize) -> Option<f64>;
+     fn store(&mut self, i: usize, x: f64) -> bool;
+     #[inline(always)]
+@@ -4108,6 +4109,7 @@ trait NumericArraySlot {
+
+ impl NumericArraySlot for &mut [f64] {
+     const FUSE_SUM: bool = true;
++    const FUSE_MOVE: bool = true;
+     #[inline(always)]
+     fn load(&self, i: usize) -> Option<f64> {
+         self.get(i).copied()
+@@ -4312,6 +4314,7 @@ struct TypedIntSlot<'a> {
+ }
+
+ impl NumericArraySlot for TypedIntSlot<'_> {
++    const FUSE_MOVE: bool = true;
+     #[inline(always)]
+     fn load(&self, i: usize) -> Option<f64> {
+         let chunk = self.chunks.get(i)?;
+@@ -4355,6 +4358,7 @@ struct TypedByteSlot<'a, const KIND: u8> {
+
+ impl<const KIND: u8> NumericArraySlot for TypedByteSlot<'_, KIND> {
+     const GET_INT32: bool = true;
++    const FUSE_MOVE: bool = true;
+
+     #[inline(always)]
+     fn load(&self, i: usize) -> Option<f64> {
+@@ -4454,6 +4458,7 @@ enum TypedMixedSlot<'a> {
+ }
+
+ impl NumericArraySlot for TypedMixedSlot<'_> {
++    const FUSE_MOVE: bool = true;
+     #[inline(always)]
+     fn load(&self, i: usize) -> Option<f64> {
+         match self {
+@@ -4557,6 +4562,7 @@ struct HostNumericSlot<'a> {
+
+ impl NumericArraySlot for HostNumericSlot<'_> {
+     const FUSE_SUM: bool = true;
++    const FUSE_MOVE: bool = true;
+
+     #[inline(always)]
+     fn load(&self, i: usize) -> Option<f64> {
+@@ -6342,6 +6348,48 @@ fn exec_steps_typed<S: NumericArraySlot>(
+                             steps.len() - rest.len() - 1,
+                         );
+                     };
++                    if S::FUSE_MOVE
++                        && let Some((next, tail)) = rest.split_first()
++                        && next.op == Op::Set
++                        && next.dst == s.dst
++                    {
++                        // Move the loaded value straight into the store target,
++                        // mirroring Get then Set including their side exits.
++                        r[d] = x;
++                        let key = usize::from(next.b);
++                        let array = usize::from(next.a) & (ARRAYS - 1);
++                        let idx = if S::GET_INT32 && next.pc & STEP_INT32_B != 0 {
++                            let i = r[key] as i32;
++                            if i < 0 {
++                                break 'outer (
++                                    (next.pc & STEP_PC_MASK) as usize,
++                                    steps.len() - rest.len(),
++                                );
++                            }
++                            i as usize
++                        } else {
++                            let Some(i) = index(r[key]) else {
++                                break 'outer (
++                                    (next.pc & STEP_PC_MASK) as usize,
++                                    steps.len() - rest.len(),
++                                );
++                            };
++                            i
++                        };
++                        let stored = if S::GET_INT32 && next.pc & STEP_INT32_A != 0 {
++                            arrays[array].store_int32(idx, x)
++                        } else {
++                            arrays[array].store(idx, x)
++                        };
++                        if !stored {
++                            break 'outer (
++                                (next.pc & STEP_PC_MASK) as usize,
++                                steps.len() - rest.len(),
++                            );
++                        }
++                        rest = tail;
++                        continue;
++                    }
+                     if S::FUSE_SUM
+                         && let Some((next, tail)) = rest.split_first()
+                         && next.op == Op::Add
+@@ -8833,6 +8881,8 @@ const F32_KERNEL_TRANSLATE: u8 = 4;
+ const F32_KERNEL_SCALING: u8 = 5;
+ const F32_KERNEL_ROTATE_Y: u8 = 6;
+ const F32_KERNEL_INVERSE4: u8 = 7;
++// Loop-form matmul with `(dst, a, b)` parameters.
++const F32_KERNEL_MUL4_LOOP_DST: u8 = 8;
+
+ #[derive(Clone, Copy)]
+ struct StraightStep {
+@@ -9547,13 +9597,23 @@ fn classify_f32_kernel(builder: &StraightBuilder<'_>, steps: &[StraightStep]) ->
+     match builder.param_count {
+         3 if builder.array_mask == 0b111
+             && builder.numeric_param_mask == 0
+-            && builder.return_kind == RETURN_ARRAY
+             && builder.math_mask == 0 =>
+         {
+-            if builder.return_slot == 2 && matches_matrix_multiply(steps) {
++            if builder.return_kind == RETURN_ARRAY
++                && builder.return_slot == 2
++                && matches_matrix_multiply(steps)
++            {
+                 F32_KERNEL_MUL4_LOOP
+-            } else if builder.return_slot == 0 && matches_matrix_multiply_full(steps) {
++            } else if builder.return_kind == RETURN_ARRAY
++                && builder.return_slot == 0
++                && matches_matrix_multiply_full(steps)
++            {
+                 F32_KERNEL_MUL4_FULL
++            } else if matches!(builder.return_kind, RETURN_UNDEFINED | RETURN_ARRAY)
++                && builder.return_slot == 0
++                && matches_matrix_multiply_dst(steps)
++            {
++                F32_KERNEL_MUL4_LOOP_DST
+             } else {
+                 F32_KERNEL_NONE
+             }
+@@ -9935,9 +9995,16 @@ fn matches_transpose4(steps: &[StraightStep]) -> bool {
+     true
+ }
+
+-fn matches_matrix_multiply(steps: &[StraightStep]) -> bool {
++// Returns the array parameter slots `(a, b, out)` of the loop-form matmul.
++fn matrix_multiply_slots(steps: &[StraightStep]) -> Option<(u8, u8, u8)> {
+     if steps.len() != 4 * 24 {
+-        return false;
++        return None;
++    }
++    let b_slot = steps[0].a;
++    let a_slot = steps[4].a;
++    let out_slot = steps[8].a;
++    if a_slot == b_slot || a_slot == out_slot || b_slot == out_slot {
++        return None;
+     }
+     for col in 0..4 {
+         let column = &steps[col * 24..(col + 1) * 24];
+@@ -9945,11 +10012,11 @@ fn matches_matrix_multiply(steps: &[StraightStep]) -> bool {
+         for k in 0..4 {
+             let step = column[k];
+             if step.op != SOP_GET
+-                || step.a != 1
++                || step.a != b_slot
+                 || usize::from(step.b) != col * 4 + k
+                 || right[..k].contains(&step.dst)
+             {
+-                return false;
++                return None;
+             }
+             right[k] = step.dst;
+         }
+@@ -9957,38 +10024,46 @@ fn matches_matrix_multiply(steps: &[StraightStep]) -> bool {
+             let body = &column[4 + row * 5..4 + (row + 1) * 5];
+             let first = body[0];
+             if first.op != SOP_GET_MUL
+-                || first.a != 0
++                || first.a != a_slot
+                 || usize::from(first.b) != row
+                 || first.c != right[0]
+                 || right.contains(&first.dst)
+             {
+-                return false;
++                return None;
+             }
+             let mut sum = first.dst;
+             for k in 1..4 {
+                 let mac = body[k];
+                 if mac.op != SOP_MAC_REV_GET
+-                    || mac.a != 0
++                    || mac.a != a_slot
+                     || usize::from(mac.b) != row + k * 4
+                     || mac.c != right[k]
+                     || mac.d != sum
+                     || right.contains(&mac.dst)
+                 {
+-                    return false;
++                    return None;
+                 }
+                 sum = mac.dst;
+             }
+             let store = body[4];
+             if store.op != SOP_SET
+-                || store.a != 2
++                || store.a != out_slot
+                 || usize::from(store.b) != col * 4 + row
+                 || store.dst != sum
+             {
+-                return false;
++                return None;
+             }
+         }
+     }
+-    true
++    Some((a_slot, b_slot, out_slot))
++}
++
++fn matches_matrix_multiply(steps: &[StraightStep]) -> bool {
++    matrix_multiply_slots(steps) == Some((0, 1, 2))
++}
++
++fn matches_matrix_multiply_dst(steps: &[StraightStep]) -> bool {
++    matrix_multiply_slots(steps) == Some((1, 2, 0))
+ }
+
+ struct StraightPlan {
+@@ -10580,6 +10655,7 @@ impl StraightBuilder<'_> {
+         bytes: &[u8],
+         header_pc: usize,
+         loop_cond: usize,
++        protected: RegMask,
+     ) -> Option<usize> {
+         if Opcode::decode(*bytes.get(header_pc)?) != Opcode::IncrementLoopIteration {
+             return None;
+@@ -10632,7 +10708,7 @@ impl StraightBuilder<'_> {
+             return None;
+         }
+         let iters = iters as u32;
+-        let body_mask: RegMask = (1 << c_reg) | (1 << bound_reg);
++        let body_mask: RegMask = protected | (1 << c_reg) | (1 << bound_reg);
+         let mut body_end = usize::MAX;
+         let mut body_after = 0usize;
+         for _ in 0..iters {
+@@ -10645,16 +10721,27 @@ impl StraightBuilder<'_> {
+                     break;
+                 }
+                 if Opcode::decode(*bytes.get(body_pc)?) == Opcode::Jump {
+-                    if body_end != usize::MAX {
++                    let (address, end) = decode_arg::<Address>(bytes, body_pc + 1);
++                    let target = address.as_u32() as usize;
++                    if target == header_pc {
++                        if body_end != usize::MAX {
++                            return None;
++                        }
++                        body_end = body_pc;
++                        body_after = end;
++                        break;
++                    }
++                    if Opcode::decode(*bytes.get(end)?) != Opcode::IncrementLoopIteration {
+                         return None;
+                     }
+-                    let (address, end) = decode_arg::<Address>(bytes, body_pc + 1);
+-                    if address.as_u32() as usize != header_pc {
++                    let saved = self.written_regs;
++                    let after = self.unroll_loop(body, bytes, end, target, body_mask)?;
++                    self.written_regs |= saved;
++                    if after <= body_pc || after > exit_addr {
+                         return None;
+                     }
+-                    body_end = body_pc;
+-                    body_after = end;
+-                    break;
++                    body_pc = after;
++                    continue;
+                 }
+                 let next = self.decode_straight_op(body, bytes, body_pc)?;
+                 if next & STRAIGHT_DONE != 0 || next <= body_pc || next > exit_addr {
+@@ -10726,7 +10813,7 @@ fn build_straight_plan_with(
+                 return None;
+             }
+             let (address, end) = decode_arg::<Address>(bytes, pc + 1);
+-            pc = b.unroll_loop(body, bytes, end, address.as_u32() as usize)?;
++            pc = b.unroll_loop(body, bytes, end, address.as_u32() as usize, 0)?;
+             continue;
+         }
+         let next = b.decode_straight_op(body, bytes, pc)?;
+@@ -11094,11 +11181,11 @@ fn fast_math_result(op: u8, number: f64) -> JsValue {
+ }
+
+ #[inline(never)]
+-fn exec_straight_elements(
++fn exec_straight_elements<S: NumericArraySlot>(
+     plan: &StraightPlan,
+     values: &mut [f64; STRAIGHT_VALUE_SLOTS],
+     params: &[f64; STRAIGHT_MAX_PARAMS],
+-    elements: &mut [Elements<'_>; STRAIGHT_ARRAYS],
++    elements: &mut [S; STRAIGHT_ARRAYS],
+     canon: &[u8; STRAIGHT_PARAM_SLOTS],
+     check_mask: u8,
+     check_only: bool,
+@@ -11698,26 +11785,6 @@ fn exec_rotate_y_f32(
+     true
+ }
+
+-#[inline(always)]
+-fn inverse4_n(m: &[[u8; 4]; 16], index: u8) -> f64 {
+-    let (a, b, c, d) = match index {
+-        0 => (0, 5, 1, 4),
+-        1 => (0, 6, 2, 4),
+-        2 => (0, 7, 3, 4),
+-        3 => (1, 6, 2, 5),
+-        4 => (1, 7, 3, 5),
+-        5 => (2, 7, 3, 6),
+-        6 => (8, 13, 9, 12),
+-        7 => (8, 14, 10, 12),
+-        8 => (8, 15, 11, 12),
+-        9 => (9, 14, 10, 13),
+-        10 => (9, 15, 11, 13),
+-        _ => (10, 15, 11, 14),
+-    };
+-    load_chunk_f32(&m[a]) * load_chunk_f32(&m[b])
+-        - load_chunk_f32(&m[c]) * load_chunk_f32(&m[d])
+-}
+-
+ #[inline(never)]
+ fn exec_inverse4_f32(
+     slices: &mut [&mut [[u8; 4]]; STRAIGHT_ARRAYS],
+@@ -11730,23 +11797,67 @@ fn exec_inverse4_f32(
+         };
+         *chunks
+     };
++    let n_value = |index: u8| -> f64 {
++        let (a, b, c, d): (usize, usize, usize, usize) = match index {
++            0 => (0, 5, 1, 4),
++            1 => (0, 6, 2, 4),
++            2 => (0, 7, 3, 4),
++            3 => (1, 6, 2, 5),
++            4 => (1, 7, 3, 5),
++            5 => (2, 7, 3, 6),
++            6 => (8, 13, 9, 12),
++            7 => (8, 14, 10, 12),
++            8 => (8, 15, 11, 12),
++            9 => (9, 14, 10, 13),
++            10 => (9, 15, 11, 13),
++            _ => (10, 15, 11, 14),
++        };
++        load_chunk_f32(&source[usize::from(a)]) * load_chunk_f32(&source[usize::from(b)])
++            - load_chunk_f32(&source[usize::from(c)]) * load_chunk_f32(&source[usize::from(d)])
++    };
++    let n0 = n_value(0);
++    let n1 = n_value(1);
++    let n2 = n_value(2);
++    let n3 = n_value(3);
++    let n4 = n_value(4);
++    let n5 = n_value(5);
++    let n6 = n_value(6);
++    let n7 = n_value(7);
++    let n8 = n_value(8);
++    let n9 = n_value(9);
++    let n10 = n_value(10);
++    let n11 = n_value(11);
+     let det = {
+-        let t0 = inverse4_n(&source, 0) * inverse4_n(&source, 11)
+-            - inverse4_n(&source, 1) * inverse4_n(&source, 10);
+-        let t1 = t0 + inverse4_n(&source, 2) * inverse4_n(&source, 9);
+-        let t2 = t1 + inverse4_n(&source, 3) * inverse4_n(&source, 8);
+-        let t3 = t2 - inverse4_n(&source, 4) * inverse4_n(&source, 7);
+-        let t4 = t3 + inverse4_n(&source, 5) * inverse4_n(&source, 6);
++        let t0 = n0 * n11 - n1 * n10;
++        let t1 = t0 + n2 * n9;
++        let t2 = t1 + n3 * n8;
++        let t3 = t2 - n4 * n7;
++        let t4 = t3 + n5 * n6;
+         1.0 / t4
+     };
++    let n_at = |index: u8| -> f64 {
++        match index {
++            0 => n0,
++            1 => n1,
++            2 => n2,
++            3 => n3,
++            4 => n4,
++            5 => n5,
++            6 => n6,
++            7 => n7,
++            8 => n8,
++            9 => n9,
++            10 => n10,
++            _ => n11,
++        }
++    };
+     let Some(out) = fixed_f32_chunks_mut(slices[dst]) else {
+         return false;
+     };
+     for (idx, &(ma, na, mb, nb, mc, nc, plus)) in INVERSE4_OUTPUTS.iter().enumerate() {
+-        let first = load_chunk_f32(&source[usize::from(ma)]) * inverse4_n(&source, na)
+-            - load_chunk_f32(&source[usize::from(mb)]) * inverse4_n(&source, nb);
+-        let third =
+-            load_chunk_f32(&source[usize::from(mc)]) * inverse4_n(&source, nc);
++        let first = load_chunk_f32(&source[usize::from(ma)]) * n_at(na)
++            - load_chunk_f32(&source[usize::from(mb)]) * n_at(nb);
++        let third = load_chunk_f32(&source[usize::from(mc)]) * n_at(nc);
+         let combined = if plus { first + third } else { first - third };
+         out[idx] = ((combined * det) as f32).to_le_bytes();
+     }
+@@ -11770,6 +11881,15 @@ fn exec_f32_kernel(
+             }
+             exec_mul4_f32::<true>(slices, a, b, out)
+         }
++        F32_KERNEL_MUL4_LOOP_DST => {
++            let out = usize::from(canon[0]) & (STRAIGHT_ARRAYS - 1);
++            let a = usize::from(canon[1]) & (STRAIGHT_ARRAYS - 1);
++            let b = usize::from(canon[2]) & (STRAIGHT_ARRAYS - 1);
++            if out == a || out == b {
++                return false;
++            }
++            exec_mul4_f32::<true>(slices, a, b, out)
++        }
+         F32_KERNEL_MUL4_FULL => {
+             let out = usize::from(canon[0]) & (STRAIGHT_ARRAYS - 1);
+             let a = usize::from(canon[1]) & (STRAIGHT_ARRAYS - 1);
+@@ -11806,21 +11926,22 @@ fn exec_f32_kernel(
+
+ #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+ #[inline(never)]
+-fn exec_matrix_f64x2(
++fn exec_matrix_f64x2_slots(
+     slices: &mut [&mut [[u8; 4]]; STRAIGHT_ARRAYS],
+-    canon: &[u8; STRAIGHT_PARAM_SLOTS],
++    a: usize,
++    b: usize,
++    out: usize,
+ ) -> bool {
+     use std::arch::wasm32::{f64x2, f64x2_add, f64x2_extract_lane, f64x2_mul};
+
+-    let a = usize::from(canon[0]) & (STRAIGHT_ARRAYS - 1);
+-    let b = usize::from(canon[1]) & (STRAIGHT_ARRAYS - 1);
+-    let out = usize::from(canon[2]) & (STRAIGHT_ARRAYS - 1);
+     if out == a || out == b || slices[a].len() < 16 || slices[b].len() < 16
+         || slices[out].len() < 16
+     {
+         return false;
+     }
+-    if slices[a][..16].iter().chain(&slices[b][..16])
++    if slices[a][..16]
++        .iter()
++        .chain(&slices[b][..16])
+         .any(|value| !f32::from_le_bytes(*value).is_finite())
+     {
+         return false;
+@@ -11845,6 +11966,60 @@ fn exec_matrix_f64x2(
+     true
+ }
+
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline(never)]
++fn exec_matrix_f64x2(
++    slices: &mut [&mut [[u8; 4]]; STRAIGHT_ARRAYS],
++    canon: &[u8; STRAIGHT_PARAM_SLOTS],
++) -> bool {
++    let a = usize::from(canon[0]) & (STRAIGHT_ARRAYS - 1);
++    let b = usize::from(canon[1]) & (STRAIGHT_ARRAYS - 1);
++    let out = usize::from(canon[2]) & (STRAIGHT_ARRAYS - 1);
++    exec_matrix_f64x2_slots(slices, a, b, out)
++}
++
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline(never)]
++fn exec_matrix_f64x2_row_major(
++    slices: &mut [&mut [[u8; 4]]; STRAIGHT_ARRAYS],
++    out: usize,
++    a: usize,
++    b: usize,
++) -> bool {
++    use std::arch::wasm32::{f64x2, f64x2_add, f64x2_extract_lane, f64x2_mul};
++
++    if out == a || out == b || slices[a].len() < 16 || slices[b].len() < 16
++        || slices[out].len() < 16
++    {
++        return false;
++    }
++    if slices[a][..16]
++        .iter()
++        .chain(&slices[b][..16])
++        .any(|value| !f32::from_le_bytes(*value).is_finite())
++    {
++        return false;
++    }
++    for row in 0..4 {
++        for col in [0, 2] {
++            let mut sum = f64x2(0.0, 0.0);
++            for k in 0..4 {
++                let value = f64::from(f32::from_le_bytes(slices[a][row * 4 + k]));
++                let right = f64x2(
++                    f64::from(f32::from_le_bytes(slices[b][k * 4 + col])),
++                    f64::from(f32::from_le_bytes(slices[b][k * 4 + col + 1])),
++                );
++                let product = f64x2_mul(f64x2(value, value), right);
++                sum = if k == 0 { product } else { f64x2_add(sum, product) };
++            }
++            slices[out][row * 4 + col] = (f64x2_extract_lane::<0>(sum) as f32).to_le_bytes();
++            slices[out][row * 4 + col + 1] =
++                (f64x2_extract_lane::<1>(sum) as f32).to_le_bytes();
++        }
++    }
++    true
++}
++
+ #[inline(never)]
+ fn exec_straight_typed(
+     plan: &StraightPlan,
+@@ -11918,8 +12093,25 @@ fn run_f32_kernel(
+     params: &[f64; STRAIGHT_MAX_PARAMS],
+ ) -> bool {
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+-    if plan.f32_kernel == F32_KERNEL_MUL4_LOOP && exec_matrix_f64x2(slices, canon) {
+-        return true;
++    match plan.f32_kernel {
++        F32_KERNEL_MUL4_LOOP if exec_matrix_f64x2(slices, canon) => return true,
++        F32_KERNEL_MUL4_LOOP_DST => {
++            let out = usize::from(canon[0]) & (STRAIGHT_ARRAYS - 1);
++            let a = usize::from(canon[1]) & (STRAIGHT_ARRAYS - 1);
++            let b = usize::from(canon[2]) & (STRAIGHT_ARRAYS - 1);
++            if exec_matrix_f64x2_slots(slices, a, b, out) {
++                return true;
++            }
++        }
++        F32_KERNEL_MUL4_FULL => {
++            let out = usize::from(canon[0]) & (STRAIGHT_ARRAYS - 1);
++            let a = usize::from(canon[1]) & (STRAIGHT_ARRAYS - 1);
++            let b = usize::from(canon[2]) & (STRAIGHT_ARRAYS - 1);
++            if exec_matrix_f64x2_row_major(slices, out, a, b) {
++                return true;
++            }
++        }
++        _ => {}
+     }
+     plan.f32_kernel != F32_KERNEL_NONE
+         && exec_f32_kernel(plan.f32_kernel, slices, canon, params)
+@@ -12013,6 +12205,163 @@ fn exec_straight_typed_wide(
+     exec_straight_elements(plan, values, params, &mut elements, canon, 0, false)
+ }
+
++// Runs `run` over leased host numeric arrays after validating every index the
++// plan can touch, so a mid-step failure can never leave partial stores.
++#[inline(never)]
++fn with_host_straight_slots<R>(
++    objects: &[JsObject],
++    max_idx: &[u8; STRAIGHT_ARRAYS],
++    run: impl FnOnce(&mut [HostNumericSlot<'_>; STRAIGHT_ARRAYS]) -> R,
++) -> Option<R> {
++    use crate::builtins::proxy::HostIndexKind;
++    let count = objects.len();
++    if count == 0 || count > STRAIGHT_ARRAYS {
++        return None;
++    }
++    crate::builtins::proxy::try_with_host_numeric_leases(objects, |leases| {
++        if leases.len() != count {
++            return None;
++        }
++        if leases
++            .iter()
++            .enumerate()
++            .any(|(i, lease)| lease.vals.len() <= usize::from(max_idx[i]))
++        {
++            return None;
++        }
++        let mut slots: [HostNumericSlot<'_>; STRAIGHT_ARRAYS] =
++            std::array::from_fn(|_| HostNumericSlot {
++                vals: &mut [],
++                kind: HostIndexKind::DenseArray,
++                dirty: None,
++            });
++        for (slot, lease) in slots.iter_mut().zip(leases.iter_mut()) {
++            slot.vals = lease.vals;
++            slot.kind = lease.kind;
++            slot.dirty = Some(lease.dirty);
++        }
++        Some(run(&mut slots))
++    })
++    .flatten()
++}
++
++fn mul4_host_values<const COLUMN_MAJOR: bool>(
++    a: &HostNumericSlot<'_>,
++    b: &HostNumericSlot<'_>,
++    out: &mut [f64; 16],
++) -> bool {
++    for first in 0..4usize {
++        for second in 0..4usize {
++            let (a_idx, b_idx) = if COLUMN_MAJOR {
++                let col = first;
++                let row = second;
++                (
++                    [row, 4 + row, 8 + row, 12 + row],
++                    [col * 4, col * 4 + 1, col * 4 + 2, col * 4 + 3],
++                )
++            } else {
++                let row = first;
++                let col = second;
++                (
++                    [row * 4, row * 4 + 1, row * 4 + 2, row * 4 + 3],
++                    [col, 4 + col, 8 + col, 12 + col],
++                )
++            };
++            let (Some(x0), Some(x1), Some(x2), Some(x3)) = (
++                a.load(a_idx[0]),
++                a.load(a_idx[1]),
++                a.load(a_idx[2]),
++                a.load(a_idx[3]),
++            ) else {
++                return false;
++            };
++            let (Some(y0), Some(y1), Some(y2), Some(y3)) = (
++                b.load(b_idx[0]),
++                b.load(b_idx[1]),
++                b.load(b_idx[2]),
++                b.load(b_idx[3]),
++            ) else {
++                return false;
++            };
++            let mut sum = x0 * y0;
++            sum += x1 * y1;
++            sum += x2 * y2;
++            sum += x3 * y3;
++            out[first * 4 + second] = sum;
++        }
++    }
++    true
++}
++
++#[inline(never)]
++fn exec_host_mul4(
++    slots: &mut [HostNumericSlot<'_>; STRAIGHT_ARRAYS],
++    a: usize,
++    b: usize,
++    out: usize,
++    column_major: bool,
++) -> bool {
++    if out == a || out == b {
++        return false;
++    }
++    let mut results = [0.0f64; 16];
++    let computed = if column_major {
++        mul4_host_values::<true>(&slots[a], &slots[b], &mut results)
++    } else {
++        mul4_host_values::<false>(&slots[a], &slots[b], &mut results)
++    };
++    if !computed {
++        return false;
++    }
++    let slot = &mut slots[out];
++    for (i, value) in results.into_iter().enumerate() {
++        if !slot.store(i, value) {
++            return false;
++        }
++    }
++    true
++}
++
++fn run_host_f32_kernel(
++    kernel: u8,
++    slots: &mut [HostNumericSlot<'_>; STRAIGHT_ARRAYS],
++    canon: &[u8; STRAIGHT_PARAM_SLOTS],
++) -> bool {
++    let slot = |i: usize| usize::from(canon[i]) & (STRAIGHT_ARRAYS - 1);
++    match kernel {
++        F32_KERNEL_MUL4_LOOP => exec_host_mul4(slots, slot(0), slot(1), slot(2), true),
++        F32_KERNEL_MUL4_LOOP_DST => exec_host_mul4(slots, slot(1), slot(2), slot(0), true),
++        F32_KERNEL_MUL4_FULL => exec_host_mul4(slots, slot(1), slot(2), slot(0), false),
++        _ => false,
++    }
++}
++
++#[inline(never)]
++fn exec_straight_host_kernel(
++    plan: &StraightPlan,
++    objects: &[JsObject],
++    max_idx: &[u8; STRAIGHT_ARRAYS],
++    canon: &[u8; STRAIGHT_PARAM_SLOTS],
++) -> bool {
++    with_host_straight_slots(objects, max_idx, |slots| {
++        run_host_f32_kernel(plan.f32_kernel, slots, canon)
++    }) == Some(true)
++}
++
++#[inline(never)]
++fn exec_straight_host(
++    plan: &StraightPlan,
++    values: &mut [f64; STRAIGHT_VALUE_SLOTS],
++    params: &[f64; STRAIGHT_MAX_PARAMS],
++    objects: &[JsObject],
++    max_idx: &[u8; STRAIGHT_ARRAYS],
++    canon: &[u8; STRAIGHT_PARAM_SLOTS],
++) -> bool {
++    with_host_straight_slots(objects, max_idx, |slots| {
++        exec_straight_elements(plan, values, params, slots, canon, 0, false)
++    }) == Some(true)
++}
++
+ #[inline(never)]
+ fn exec_straight_dense(
+     plan: &StraightPlan,
+@@ -12135,24 +12484,38 @@ fn execute_straight(
+         }
+     }
+     let all_typed = objects.first().is_some_and(|obj| obj.is::<TypedArray>());
+-    let kernel_handled = all_typed
+-        && plan.f32_kernel != F32_KERNEL_NONE
+-        && exec_straight_f32_kernel(
+-            plan,
+-            objects.as_slice(),
+-            &max_idx,
+-            &canon,
+-            &params,
+-        );
++    let all_host = !all_typed
++        && !objects.is_empty()
++        && objects
++            .iter()
++            .all(crate::builtins::proxy::is_host_numeric_proxy);
++    let kernel_handled = plan.f32_kernel != F32_KERNEL_NONE
++        && ((all_typed
++            && exec_straight_f32_kernel(
++                plan,
++                objects.as_slice(),
++                &max_idx,
++                &canon,
++                &params,
++            ))
++            || (all_host
++                && exec_straight_host_kernel(plan, objects.as_slice(), &max_idx, &canon)));
+     if kernel_handled {
+-        let arg_index = fp + 2 + usize::from(plan.return_slot);
+-        let Some(value) = vm
+-            .stack
+-            .stack
+-            .get_mut(arg_index)
+-            .map(|slot| std::mem::replace(slot, JsValue::undefined()))
+-        else {
+-            return false;
++        let value = match plan.return_kind {
++            RETURN_UNDEFINED => JsValue::undefined(),
++            RETURN_ARRAY => {
++                let arg_index = fp + 2 + usize::from(plan.return_slot);
++                let Some(value) = vm
++                    .stack
++                    .stack
++                    .get_mut(arg_index)
++                    .map(|slot| std::mem::replace(slot, JsValue::undefined()))
++                else {
++                    return false;
++                };
++                value
++            }
++            _ => return false,
+         };
+         let stack = &mut vm.stack.stack;
+         stack[fp] = value;
+@@ -12170,6 +12533,8 @@ fn execute_straight(
+         let values: &mut [f64; STRAIGHT_VALUE_SLOTS] = &mut **guard.as_mut()?;
+         let ok = if all_typed {
+             exec_straight_typed(plan, values, &params, objects.as_slice(), &max_idx, &canon)
++        } else if all_host {
++            exec_straight_host(plan, values, &params, objects.as_slice(), &max_idx, &canon)
+         } else {
+             exec_straight_dense(plan, values, &params, objects.as_slice(), &max_idx, &canon)
+         };
+@@ -15934,6 +16299,18 @@ mod tests {
+                         }
+                         return out;
+                     }
++                    function nestedMul4(dst, a, b) {
++                        for (let c = 0; c < 4; c++) {
++                            const b0 = b[c * 4];
++                            const b1 = b[c * 4 + 1];
++                            const b2 = b[c * 4 + 2];
++                            const b3 = b[c * 4 + 3];
++                            for (let r = 0; r < 4; r++) {
++                                dst[c * 4 + r] =
++                                    a[r] * b0 + a[4 + r] * b1 + a[8 + r] * b2 + a[12 + r] * b3;
++                            }
++                        }
++                    }
+                     function lookAt(eye, target, up, out) {
+                         let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+                         let len = 1 / Math.hypot(zx, zy, zz);
+@@ -15954,6 +16331,7 @@ mod tests {
+                         return out;
+                     }
+                     globalThis.__loopMul4 = mul4;
++                    globalThis.__nestedMul4 = nestedMul4;
+                     globalThis.__lookAt = lookAt;
+                     globalThis.__mulA = new Float32Array(16);
+                     globalThis.__mulB = new Float32Array(16);
+@@ -15984,6 +16362,16 @@ mod tests {
+         assert_eq!(plan.max_idx, [15, 15, 15, 0, 0, 0]);
+         assert_eq!(plan.return_kind, RETURN_ARRAY);
+         assert_eq!(plan.return_slot, 2);
++        let nested = function_code(&mut context, "globalThis.__nestedMul4");
++        let plan = build_straight_plan(&nested).expect("nested loop mul4 plan");
++        assert_eq!(plan.loop_iters, 20);
++        assert_eq!(plan.steps.len(), 96);
++        assert_eq!(plan.array_mask, 0b111);
++        assert_eq!(plan.write_mask, 0b001);
++        assert_eq!(plan.max_idx, [15, 15, 15, 0, 0, 0]);
++        assert_eq!(plan.return_kind, RETURN_UNDEFINED);
++        assert_eq!(plan.return_slot, 0);
++        assert_eq!(plan.f32_kernel, F32_KERNEL_MUL4_LOOP_DST);
+         let look_at = function_code(&mut context, "globalThis.__lookAt");
+         let plan = build_straight_plan(&look_at).expect("lookAt plan");
+         assert_eq!(plan.loop_iters, 0);
+@@ -16186,6 +16574,181 @@ mod tests {
+         )]);
+     }
+
++    #[test]
++    fn fused_copy_loops_preserve_overlap_and_oob_exits() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                globalThis.__copyProxy = function (v) {
++                    return new Proxy(v, {
++                        get(t, k) { return t[k]; },
++                        set(t, k, x) { t[k] = x; return true; },
++                    });
++                };
++                globalThis.__copyBulk = function (dst, src, off, n) {
++                    for (let i = 0; i < n; i++) dst[off + i] = src[i];
++                };
++                globalThis.__checkCopyBulk = function () {
++                    const src = new Uint8Array(64);
++                    for (let i = 0; i < 64; i++) src[i] = (i * 7 + 3) & 0xff;
++                    const dst = new Uint8Array(68);
++                    for (let r = 0; r < 4; r++) __copyBulk(dst, src, 4, 64);
++                    for (let i = 0; i < 64; i++) if (dst[4 + i] !== src[i]) return false;
++                    const a = new Uint8Array(64), b = new Uint8Array(64);
++                    for (let i = 0; i < 64; i++) a[i] = b[i] = (i + 1) & 0xff;
++                    for (let r = 0; r < 4; r++) __copyBulk(a, a, 4, 64);
++                    for (let r = 0; r < 4; r++) {
++                        __copyBulk(__copyProxy(b), __copyProxy(b), 4, 64);
++                    }
++                    for (let i = 0; i < 64; i++) if (a[i] !== b[i]) return false;
++                    const out = new Uint8Array(8);
++                    for (let r = 0; r < 4; r++) __copyBulk(out, src, 6, 64);
++                    return out[0] === 0 && out[5] === 0
++                        && out[6] === src[0] && out[7] === src[1];
++                };
++                "#,
++            ))
++            .expect("copy setup should evaluate");
++        assert_eq!(
++            context
++                .eval(Source::from_bytes("__checkCopyBulk()"))
++                .expect("warmup should evaluate")
++                .as_boolean(),
++            Some(true)
++        );
++        TEST_EXECUTIONS.with(|runs| runs.set(0));
++        assert_eq!(
++            context
++                .eval(Source::from_bytes("__checkCopyBulk()"))
++                .expect("hot run should evaluate")
++                .as_boolean(),
++            Some(true)
++        );
++        assert!(TEST_EXECUTIONS.with(|runs| runs.get()) > 0);
++    }
++
++    #[test]
++    fn host_mul4_kernel_matches_f32_rounding_and_rejects_alias() {
++        use crate::builtins::proxy::HostIndexKind;
++        let mut a = [0.0f64; 16];
++        let mut b = [0.0f64; 16];
++        for i in 0..16 {
++            a[i] = f64::from(i as f32 * 0.37 - 1.25);
++            b[i] = f64::from(i as f32 * -0.23 + 0.75);
++        }
++        let mut out = [0.0f64; 16];
++        let mut dirty = false;
++        let before = out;
++        {
++            let mut slots: [HostNumericSlot<'_>; STRAIGHT_ARRAYS] = [
++                HostNumericSlot {
++                    vals: &mut out,
++                    kind: HostIndexKind::F32,
++                    dirty: Some(&mut dirty),
++                },
++                HostNumericSlot {
++                    vals: &mut a,
++                    kind: HostIndexKind::F32,
++                    dirty: None,
++                },
++                HostNumericSlot {
++                    vals: &mut b,
++                    kind: HostIndexKind::F32,
++                    dirty: None,
++                },
++                HostNumericSlot {
++                    vals: &mut [],
++                    kind: HostIndexKind::DenseArray,
++                    dirty: None,
++                },
++            ];
++            let alias = [0u8, 0, 2, 0, 0, 0, 0, 0];
++            assert!(!run_host_f32_kernel(
++                F32_KERNEL_MUL4_LOOP_DST,
++                &mut slots,
++                &alias
++            ));
++            for i in 0..16 {
++                assert_eq!(slots[0].vals[i].to_bits(), before[i].to_bits());
++            }
++            let canon = [0u8, 1, 2, 0, 0, 0, 0, 0];
++            assert!(run_host_f32_kernel(
++                F32_KERNEL_MUL4_LOOP_DST,
++                &mut slots,
++                &canon
++            ));
++        }
++        assert!(dirty);
++        for col in 0..4 {
++            for row in 0..4 {
++                let sum = a[row] * b[col * 4]
++                    + a[4 + row] * b[col * 4 + 1]
++                    + a[8 + row] * b[col * 4 + 2]
++                    + a[12 + row] * b[col * 4 + 3];
++                let expected = f64::from(sum as f32);
++                assert_eq!(out[col * 4 + row].to_bits(), expected.to_bits());
++            }
++        }
++    }
++
++    #[test]
++    fn straight_nested_loop_mul4_matches_interpreter() {
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++                function mul4(dst, a, b) {
++                    for (let c = 0; c < 4; c++) {
++                        const b0 = b[c * 4];
++                        const b1 = b[c * 4 + 1];
++                        const b2 = b[c * 4 + 2];
++                        const b3 = b[c * 4 + 3];
++                        for (let r = 0; r < 4; r++) {
++                            dst[c * 4 + r] =
++                                a[r] * b0 + a[4 + r] * b1 + a[8 + r] * b2 + a[12 + r] * b3;
++                        }
++                    }
++                }
++                function proxyOf(x) {
++                    return new Proxy(x, {
++                        get(t, k) { return t[k]; },
++                        set(t, k, v) { t[k] = v; return true; },
++                    });
++                }
++                function same(a, b) {
++                    for (let i = 0; i < 16; i++) {
++                        if (!Object.is(a[i], b[i])) return false;
++                    }
++                    return true;
++                }
++                function make(seed) {
++                    const m = new Float32Array(16);
++                    for (let i = 0; i < 16; i++) {
++                        m[i] = Math.sin(seed + i * 0.7) * 2.5;
++                    }
++                    return m;
++                }
++                for (let k = 0; k < 5; k++) {
++                    const a = make(k), b = make(k + 9);
++                    const dst = new Float32Array(16), ref = new Float32Array(16);
++                    mul4(dst, a, b);
++                    mul4.apply(null, [proxyOf(ref), proxyOf(a), proxyOf(b)]);
++                    if (!same(dst, ref)) return false;
++                    const aliasA = new Float32Array(a), aliasARef = new Float32Array(a);
++                    mul4(aliasA, aliasA, b);
++                    mul4.apply(null, [proxyOf(aliasARef), proxyOf(aliasARef), proxyOf(b)]);
++                    if (!same(aliasA, aliasARef)) return false;
++                    const aliasB = new Float32Array(b), aliasBRef = new Float32Array(b);
++                    mul4(aliasB, a, aliasB);
++                    mul4.apply(null, [proxyOf(aliasBRef), proxyOf(a), proxyOf(aliasBRef)]);
++                    if (!same(aliasB, aliasBRef)) return false;
++                }
++                return true;
++            })()
++            "#,
++        )]);
++    }
++
+     #[test]
+     fn straight_loop_limits_and_detached_buffers_match_interpreter() {
+         use crate::error::RuntimeLimitError;
+@@ -17667,6 +18230,64 @@ mod tests {
+             .unwrap();
+         assert_eq!(oob, 2.0);
+
++        // Straight plan over leased host arrays with nested constant loops.
++        context
++            .eval(Source::from_bytes(
++                r#"
++                globalThis.__shiftLease = function (dst, src) {
++                    for (let i = 0; i < 4; i++) {
++                        for (let j = 0; j < 4; j++) {
++                            dst[j * 4 + i] = src[i * 4 + j] * 1.5;
++                        }
++                    }
++                };
++                "#,
++            ))
++            .expect("straight host plan setup should evaluate");
++        context
++            .eval(Source::from_bytes("__shiftLease(hf32, harr)"))
++            .expect("straight host plan warmup should evaluate");
++        let reset_lease_state = || {
++            STATE.with(|s| {
++                let mut g = s.borrow_mut();
++                let st = g.as_mut().unwrap();
++                for (i, slot) in st.f32_vals.iter_mut().enumerate() {
++                    *slot = i as f64 + 0.25;
++                }
++                for (i, slot) in st.arr_vals.iter_mut().enumerate() {
++                    *slot = i as f64 - 3.5;
++                }
++                st.f32_dirty = false;
++                st.arr_dirty = false;
++                st.lease_calls = 0;
++                st.trap_gets = 0;
++                st.trap_sets = 0;
++            });
++        };
++        reset_lease_state();
++        context
++            .eval(Source::from_bytes("__shiftLease(hf32, harr)"))
++            .expect("straight host plan should evaluate");
++        STATE.with(|s| {
++            let g = s.borrow();
++            let st = g.as_ref().unwrap();
++            assert!(st.lease_calls > 0, "straight plan must use host lease path");
++            assert!(st.f32_dirty, "written lease must be marked dirty");
++            assert!(!st.arr_dirty, "read-only lease must stay clean");
++            assert_eq!(st.trap_gets, 0);
++            assert_eq!(st.trap_sets, 0);
++            for i in 0..4 {
++                for j in 0..4 {
++                    let expected = f64::from((((i * 4 + j) as f64 - 3.5) * 1.5) as f32);
++                    assert_eq!(
++                        st.f32_vals[j * 4 + i].to_bits(),
++                        expected.to_bits(),
++                        "lane ({j},{i}) mismatch"
++                    );
++                }
++            }
++        });
++
+         // Negative control: own indexed property on target disqualifies invariant-free fast path.
+         f32_target
+             .set(0u32, 99, false, &mut context)
