@@ -2308,7 +2308,7 @@ fn try_prop_lease_set(
 }
 
 const V8_PLAN_MAX: usize = 255;
-const V8_BIND_SETS: usize = 64;
+const V8_BIND_SETS: usize = 128;
 const V8_BIND_WAYS: usize = 4;
 const V8_BIND_CAP: usize = V8_BIND_SETS * V8_BIND_WAYS;
 
@@ -2740,6 +2740,48 @@ fn v8_plan_state_is_rejected(slot: u32, key_id: u32, mode: u8) -> bool {
     })
 }
 
+fn v8_plan_entry_age(entry_epoch: u32, epoch: u32) -> u32 {
+    if entry_epoch == 0 {
+        1
+    } else {
+        epoch.wrapping_sub(entry_epoch).max(1)
+    }
+}
+
+fn v8_plan_evict_way(binds: &[V8PlanBinding; V8_BIND_CAP], base: usize, epoch: u32) -> usize {
+    for i in base..base + V8_BIND_WAYS {
+        if binds[i].state == V8_PLAN_STATE_EMPTY {
+            return i;
+        }
+    }
+    let mut best_idx = None;
+    let mut best_age = 0u32;
+    for i in base..base + V8_BIND_WAYS {
+        let entry = &binds[i];
+        if entry.state != V8_PLAN_STATE_REJECTED && entry.epoch != epoch {
+            let age = v8_plan_entry_age(entry.epoch, epoch);
+            if age > best_age {
+                best_age = age;
+                best_idx = Some(i);
+            }
+        }
+    }
+    if let Some(i) = best_idx {
+        return i;
+    }
+    for i in base..base + V8_BIND_WAYS {
+        let entry = &binds[i];
+        if entry.epoch != epoch {
+            let age = v8_plan_entry_age(entry.epoch, epoch);
+            if age > best_age {
+                best_age = age;
+                best_idx = Some(i);
+            }
+        }
+    }
+    best_idx.unwrap_or_else(|| base + (V8_PLAN_BIND_NEXT.with(Cell::get) & (V8_BIND_WAYS - 1)))
+}
+
 fn v8_plan_upsert(
     slot: u32,
     key_id: u32,
@@ -2770,24 +2812,7 @@ fn v8_plan_upsert(
                 return;
             }
         }
-        let mut idx = base + (V8_PLAN_BIND_NEXT.with(Cell::get) & (V8_BIND_WAYS - 1));
-        let mut found = false;
-        for i in base..base + V8_BIND_WAYS {
-            if binds[i].state == V8_PLAN_STATE_EMPTY {
-                idx = i;
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            for i in base..base + V8_BIND_WAYS {
-                let entry = &binds[i];
-                if entry.state != V8_PLAN_STATE_REJECTED && entry.epoch != epoch {
-                    idx = i;
-                    break;
-                }
-            }
-        }
+        let idx = v8_plan_evict_way(&binds, base, epoch);
         binds[idx] = V8PlanBinding {
             slot,
             key_id,
@@ -4721,6 +4746,7 @@ fn finalize_held(held: JsValue) {
 // because JS cannot run during a GC sweep; the next bridge entry drains it.
 thread_local! {
     static V8_RELEASE_QUEUE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static LAZY_TA_WEAK_RELEASE_QUEUE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     static V8_RELEASE_PENDING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -5567,7 +5593,8 @@ impl Drop for KsV8Release {
         if handle & LAZY_TA_HANDLE_BIT != 0 {
             let lazy_id = (handle & !LAZY_TA_HANDLE_BIT) as u32;
             if let Some(weak) = super::index_lease::lazy_ta_remove(lazy_id) {
-                let _ = WEAK_BOA.with(|t| t.borrow_mut().release(weak));
+                LAZY_TA_WEAK_RELEASE_QUEUE.with(|q| q.borrow_mut().push(weak));
+                V8_RELEASE_PENDING.with(|p| p.set(true));
             }
             return;
         }
@@ -5697,6 +5724,20 @@ fn maybe_drain_v8_releases() {
 
 // Out of line: the common empty-queue check is two loads, and inlining the drains put their
 // slab borrow and unwind paths in every bridge frame.
+#[inline(never)]
+fn drain_lazy_ta_weak_releases() {
+    let weaks = LAZY_TA_WEAK_RELEASE_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    if weaks.is_empty() {
+        return;
+    }
+    WEAK_BOA.with(|slab| {
+        let mut slab = slab.borrow_mut();
+        for w in weaks {
+            let _ = slab.release(w);
+        }
+    });
+}
+
 #[cold]
 #[inline(never)]
 fn drain_v8_releases() {
@@ -5704,6 +5745,7 @@ fn drain_v8_releases() {
         return;
     }
     V8_RELEASE_PENDING.with(|p| p.set(false));
+    drain_lazy_ta_weak_releases();
     let mut pending = V8_RELEASE_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
     if pending.is_empty() {
         return;
@@ -5751,7 +5793,8 @@ pub(crate) fn weak_boa_live() -> usize {
 }
 
 fn weak_boa_insert(o: &JsObject) -> u64 {
-    WEAK_BOA.with(|t| t.borrow_mut().insert(o.downgrade()))
+    let weak = o.downgrade();
+    WEAK_BOA.with(|t| t.borrow_mut().insert(weak))
 }
 
 fn weak_boa_get(h: u64) -> Option<JsObject> {

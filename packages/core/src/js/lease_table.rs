@@ -567,13 +567,23 @@ impl PropLeaseTable {
     }
 
     fn choose_way(&self, base: usize, epoch: u32) -> Option<usize> {
+        let mut stale_idx = None;
+        let mut stale_age = 0u32;
         for way in 0..PROP_LEASE_WAYS {
             let e = &self.entries[base + way];
-            let reusable =
-                e.key_id() == 0 || (e.epoch() != epoch && e.raw_flags() & PROP_FLAG_DIRTY == 0);
-            if reusable {
+            if e.key_id() == 0 {
                 return Some(base + way);
             }
+            if e.epoch() != epoch && e.raw_flags() & PROP_FLAG_DIRTY == 0 {
+                let age = epoch.wrapping_sub(e.epoch()).max(1);
+                if age > stale_age {
+                    stale_age = age;
+                    stale_idx = Some(base + way);
+                }
+            }
+        }
+        if stale_idx.is_some() {
+            return stale_idx;
         }
         for way in 0..PROP_LEASE_WAYS {
             if self.entries[base + way].raw_flags() & PROP_FLAG_DIRTY == 0 {
