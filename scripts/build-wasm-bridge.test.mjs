@@ -166,6 +166,7 @@ function loadBridgePreamble(options = {}) {
     "__ksJsPlans",
     "__ksTryExportFnPlan",
     "__ksTryExportAccPlan",
+    "__ksPlanShouldRetry",
   ];
   if (options.ascii) names.push("__ks_str_to_ascii_buf", "__ks_str_from_ascii_buf");
   const state = {
@@ -5947,7 +5948,7 @@ test("enum snapshot defers interning until all keys validate and rejects traps",
 function writeSmallPlan(state, plan) {
   const base = state.planOffset >>> 2;
   const mem = state.memory;
-  for (let i = 0; i < 170; i++) mem[base + i] = 0;
+  for (let i = 0; i < 172; i++) mem[base + i] = 0;
   const consts = plan.consts ?? [];
   const props = plan.props ?? [];
   const steps = plan.steps ?? [];
@@ -5956,6 +5957,8 @@ function writeSmallPlan(state, plan) {
   const envHandle = plan.envHandle ?? 0;
   const flags = plan.flags ?? 0;
   mem[base] = flags >>> 0;
+  mem[base + 170] = (plan.planEpoch ?? 1) >>> 0;
+  mem[base + 171] = (plan.mathImulOk ?? 1) >>> 0;
   mem[base + 1] = (((plan.regCount ?? 0) |
     (steps.length << 8) |
     (props.length << 16) |
@@ -6330,11 +6333,15 @@ test("small plan imul uses captured Math.imul across page overwrites", () => {
     );
   assert.equal(run(7, 6), 42);
   const saved = Math.imul;
+  const base = state.planOffset >>> 2;
   try {
     Math.imul = () => -1;
     assert.equal(run(7, 6), 42);
     state.memory[LEASE_EPOCH_IDX] = (epoch + 1) >>> 0;
+    assert.equal(run(7, 6, epoch + 1), 42);
+    state.memory[base + 171] = 0;
     assert.equal(run(7, 6, epoch + 1), env.__ksPlanBail);
+    assert.equal(env.__ksPlanShouldRetry(plan), false);
   } finally {
     Math.imul = saved;
   }
@@ -6424,4 +6431,228 @@ test("v8-to-boa accessor get serves an exported plan after the first crossing", 
   assert.equal(exports, 1);
   lease = env.__ksBoaLease.get(handle);
   assert.equal(lease.flags[xKey] & 128, 128);
+});
+
+test("small plan ENV_IMMUTABLE survives V8 lease epoch bump and follows PLAN_EPOCH", () => {
+  const { env, state } = loadPlanEnv();
+  const evtHandle = 4 * U32 + 9;
+  const evtProxy = {};
+  env.__ksOurV8.set(evtProxy, evtHandle);
+  env.__ks_v8_key_set(1, "id");
+  const idKey = internKeyId(env, "id");
+  const epoch = state.memory[LEASE_EPOCH_IDX];
+  const base = state.planOffset >>> 2;
+  writeSmallPlan(state, {
+    flags: 4 | 8 | 32,
+    regCount: 6,
+    props: [1],
+    consts: [2],
+    envHandle: evtHandle,
+    steps: [
+      [0, 0, 0, 0],
+      [5, 1, 0, 0],
+      [8, 2, 0, 0],
+      [2, 3, 0, 0],
+      [35, 4, 2, 3],
+      [37, 0, 4, 0],
+    ],
+  });
+  const plan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(plan);
+  assert.equal(plan.planEpoch, 1);
+  state.memory[LEASE_EPOCH_IDX] = (epoch + 1) >>> 0;
+  state.fns.shimGetId = () => {
+    setLeaseFlags(state, 1);
+    return 5;
+  };
+  assert.equal(env.__ksBridgeTrapGet(targetForHandle(env, evtHandle), "id", undefined), 5);
+  assert.equal(env.__ksBoaLease.get(evtHandle).flags[idKey], 1);
+  const run = (args, ep) =>
+    env.__ksRunSmallPlan(
+      plan,
+      0,
+      args[0],
+      args[1],
+      args[2],
+      args[3],
+      args[4],
+      args.length,
+      ep,
+    );
+  assert.equal(run([evtProxy, 3], epoch + 1), 10);
+  state.memory[base + 170] = 2;
+  assert.equal(run([evtProxy, 3], epoch + 1), env.__ksPlanBail);
+});
+
+test("small plan decode registers interned keys and refreshes memory after register", () => {
+  let stateRef;
+  const registered = [];
+  let swapOnNext = false;
+  const { env, state } = loadPlanEnv({
+    ks_bridge_register_boa_key: (jsKeyId, boaKeyId) => {
+      registered.push([jsKeyId, boaKeyId]);
+      if (swapOnNext) {
+        swapOnNext = false;
+        const old = stateRef.memory;
+        const next = new Uint32Array(old.length);
+        next.set(old);
+        stateRef.memory = next;
+        old.fill(0);
+      }
+    },
+  });
+  stateRef = state;
+  const epoch = state.memory[LEASE_EPOCH_IDX];
+  env.__ksBoaKeys[5] = "freshKey";
+  swapOnNext = true;
+  writeSmallPlan(state, {
+    regCount: 1,
+    props: [5],
+    consts: [7],
+    steps: [
+      [2, 0, 0, 0],
+      [37, 0, 0, 0],
+    ],
+  });
+  const plan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(plan);
+  const freshKey = env.__ksKeyIdObj.freshKey;
+  assert.ok(freshKey > 0);
+  assert.deepEqual(registered, [[freshKey, 5]]);
+  assert.equal(plan.propNames[0], "freshKey");
+  assert.equal(plan.propKeyIds[0], freshKey);
+  assert.equal(env.__ksInternKey("freshKey"), freshKey);
+  const run = (p) =>
+    env.__ksRunSmallPlan(p, 0, undefined, undefined, undefined, undefined, undefined, 0, epoch);
+  assert.equal(run(plan), 7);
+
+  env.__ksBoaKeys[6] = "envFresh";
+  const envHandle = 5 * U32 + 3;
+  swapOnNext = true;
+  writeSmallPlan(state, {
+    flags: 4 | 16,
+    regCount: 2,
+    props: [5],
+    envHandle,
+    envProps: [
+      { boaKeyId: 6, tag: 6, writable: true, w2: 9 },
+      { boaKeyId: 5, tag: 6, writable: true, w2: 8 },
+    ],
+    steps: [
+      [5, 0, 0, 0],
+      [8, 1, 0, 0],
+      [37, 0, 1, 0],
+    ],
+  });
+  const envPlan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(envPlan);
+  const envFreshKey = env.__ksKeyIdObj.envFresh;
+  assert.ok(envFreshKey > 0);
+  assert.deepEqual(registered, [
+    [freshKey, 5],
+    [envFreshKey, 6],
+  ]);
+  const lease = env.__ksBoaLease.get(envHandle);
+  assert.ok(lease);
+  assert.equal(lease.flags[envFreshKey], 5);
+  assert.equal(lease.vals[envFreshKey], 9);
+  assert.equal(run(envPlan), 8);
+});
+
+test("USES_MATH bail does not re-export the plan after MATH_IMUL_OK flips", () => {
+  let state;
+  let exports = 0;
+  const loaded = loadBridgePreamble({
+    rawWasm: {
+      ks_bridge_plan_buf_ptr: () => state.planOffset,
+      ks_bridge_export_fn_plan: (h) => {
+        exports += 1;
+        writeSmallPlan(state, {
+          flags: 8,
+          regCount: 3,
+          steps: [
+            [0, 0, 0, 0],
+            [0, 1, 1, 0],
+            [35, 2, 0, 1],
+            [37, 0, 2, 0],
+          ],
+        });
+        return h === 5 ? 1 : 0;
+      },
+    },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  const [callDispatch] = env.__ks_bridge_tramp_shims();
+  let crossings = 0;
+  state.fns.callS2 = (_h, _tags, _thisNum, a0, a1) => {
+    crossings += 1;
+    return a0 * a1 + 1000;
+  };
+  const base = state.planOffset >>> 2;
+  assert.equal(callDispatch.c2(5, undefined, 7, 6), 1042);
+  assert.equal(exports, 0);
+  assert.equal(callDispatch.c2(5, undefined, 7, 6), 1042);
+  assert.equal(exports, 1);
+  assert.equal(callDispatch.c2(5, undefined, 7, 6), 42);
+  assert.equal(crossings, 2);
+  const plan = env.__ksJsPlans.get(5);
+  assert.equal(typeof plan, "object");
+  assert.equal(env.__ksPlanShouldRetry(plan), false);
+  state.memory[base + 171] = 0;
+  assert.equal(env.__ksPlanShouldRetry(plan), false);
+  assert.equal(callDispatch.c2(5, undefined, 7, 6), 1042);
+  assert.equal(exports, 1);
+  assert.equal(crossings, 3);
+  assert.equal(callDispatch.c2(5, undefined, 7, 6), 1042);
+  assert.equal(exports, 1);
+  assert.equal(crossings, 4);
+});
+
+test("USES_THIS plan with env props hydrates recvHandle lease without V8 reads", () => {
+  let state;
+  let exports = 0;
+  const loaded = loadBridgePreamble({
+    rawWasm: {
+      ks_bridge_plan_buf_ptr: () => state.planOffset,
+      ks_bridge_export_fn_plan: (h, rh) => {
+        exports += 1;
+        writeSmallPlan(state, {
+          flags: 1 | 16,
+          regCount: 2,
+          props: [9],
+          envHandle: rh,
+          envProps: [{ boaKeyId: 9, tag: 6, writable: true, w2: 42 }],
+          steps: [
+            [1, 0, 0, 0],
+            [36, 1, 0, 0],
+            [37, 0, 1, 0],
+          ],
+        });
+        return h === 11 ? 1 : 0;
+      },
+    },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  const md = env.__ks_bridge_tramp_shims()[2];
+  env.__ks_v8_key_set(9, "seed");
+  let crossings = 0;
+  state.fns.methodS0 = () => {
+    crossings += 1;
+    return 5;
+  };
+  const fh = 11;
+  const rh = 6 * U32 + 2;
+  assert.equal(md.m0(fh, rh, undefined), 5);
+  assert.equal(exports, 0);
+  assert.equal(md.m0(fh, rh, undefined), 5);
+  assert.equal(exports, 1);
+  assert.equal(md.m0(fh, rh, undefined), 42);
+  assert.equal(crossings, 2);
+  const lease = env.__ksBoaLease.get(rh);
+  assert.ok(lease);
+  assert.equal(lease.epoch, state.memory[LEASE_EPOCH_IDX]);
+  assert.equal(lease.flags[internKeyId(env, "seed")], 5);
+  assert.equal(state.calls.some((c) => c.name === "shimGetId"), false);
 });
