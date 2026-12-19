@@ -164,6 +164,10 @@ function loadBridgePreamble(options = {}) {
     "__ksRunSmallPlan",
     "__ksPlanBail",
     "__ksJsPlans",
+    "__ksJsCtorPlans",
+    "__ksLazyLeases",
+    "__ksLazyTargets",
+    "__ks_boa_lease_delete_key",
     "__ksTryExportFnPlan",
     "__ksTryExportAccPlan",
     "__ksPlanShouldRetry",
@@ -5994,6 +5998,44 @@ function writeSmallPlan(state, plan) {
   }
 }
 
+function writeCtorPlan(state, plan) {
+  const base = state.planOffset >>> 2;
+  const mem = state.memory;
+  for (let i = 0; i < 172; i++) mem[base + i] = 0;
+  const consts = plan.consts ?? [];
+  const props = plan.props ?? [];
+  const steps = plan.steps ?? [];
+  const methods = plan.methods ?? [];
+  mem[base] = ((plan.flags ?? 64) | 64) >>> 0;
+  mem[base + 170] = (plan.planEpoch ?? 1) >>> 0;
+  mem[base + 171] = (plan.mathImulOk ?? 1) >>> 0;
+  mem[base + 1] = (((plan.regCount ?? 0) |
+    (steps.length << 8) |
+    (props.length << 16) |
+    ((plan.strConsts ?? []).length << 24)) >>> 0);
+  mem[base + 2] = consts.length;
+  const protoSlot = plan.protoSlot ?? 0;
+  mem[base + 3] = protoSlot >>> 0;
+  mem[base + 4] = protoSlot >= U32 ? Math.floor(protoSlot / U32) : 0;
+  mem[base + 5] = methods.length;
+  for (let i = 0; i < consts.length; i++) mem[base + 6 + i] = consts[i] | 0;
+  for (let i = 0; i < props.length; i++) mem[base + 22 + i] = props[i] >>> 0;
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    mem[base + 26 + i] =
+      (step[0] | (step[1] << 8) | (step[2] << 16) | (step[3] << 24)) >>> 0;
+  }
+  for (let i = 0; i < methods.length; i++) {
+    const entry = methods[i];
+    const mb = base + 58 + i * 4;
+    mem[mb] = entry.boaKeyId >>> 0;
+    mem[mb + 1] = 7;
+    const fnHandle = entry.fnHandle;
+    mem[mb + 2] = fnHandle >>> 0;
+    mem[mb + 3] = fnHandle >= U32 ? Math.floor(fnHandle / U32) : 0;
+  }
+}
+
 function loadPlanEnv(extraRawWasm = {}) {
   let state;
   const loaded = loadBridgePreamble({
@@ -6655,4 +6697,304 @@ test("USES_THIS plan with env props hydrates recvHandle lease without V8 reads",
   assert.equal(lease.epoch, state.memory[LEASE_EPOCH_IDX]);
   assert.equal(lease.flags[internKeyId(env, "seed")], 5);
   assert.equal(state.calls.some((c) => c.name === "shimGetId"), false);
+});
+
+test("WeakRef deref uses the captured intrinsic after prototype tampering", () => {
+  const { env } = loadBridgePreamble();
+  const value = {};
+  const ref = env.__ks_v8_boa_slot_set(41, value);
+  assert.ok(ref instanceof WeakRef);
+  assert.equal(Object.getPrototypeOf(ref), WeakRef.prototype);
+  const saved = WeakRef.prototype.deref;
+  try {
+    WeakRef.prototype.deref = () => {
+      throw new Error("polluted");
+    };
+    assert.equal(env.__ks_v8_boa_slot_deref(41), value);
+  } finally {
+    WeakRef.prototype.deref = saved;
+  }
+});
+
+test("pure numeric plans run without tags and preserve booleans and string bailout", () => {
+  const { env, state } = loadPlanEnv();
+  const epoch = state.memory[LEASE_EPOCH_IDX];
+  writeSmallPlan(state, {
+    regCount: 5,
+    consts: [7, 3],
+    steps: [
+      [0, 0, 0, 0],
+      [0, 1, 1, 0],
+      [13, 2, 0, 1],
+      [2, 3, 0, 0],
+      [11, 4, 2, 3],
+      [37, 0, 4, 0],
+    ],
+  });
+  const plan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(plan);
+  assert.equal(plan.defInit, true);
+  assert.equal(plan.pureNum, true);
+  assert.equal(plan.maxArg, 1);
+  const run = (x, y, argc = 2) =>
+    env.__ksRunSmallPlan(plan, 0, x, y, undefined, undefined, undefined, argc, epoch);
+  assert.equal(run(4, 5), 27);
+  assert.equal(run(2.5, 4), 17);
+  assert.equal(run("4", 5), env.__ksPlanBail);
+  assert.equal(run(4, "5"), env.__ksPlanBail);
+  assert.equal(run(4, 5, 1), env.__ksPlanBail);
+
+  writeSmallPlan(state, {
+    regCount: 3,
+    consts: [1],
+    steps: [
+      [0, 0, 0, 0],
+      [2, 1, 0, 0],
+      [28, 2, 0, 1],
+      [37, 0, 2, 0],
+    ],
+  });
+  const cmp = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(cmp);
+  assert.equal(cmp.pureNum, true);
+  assert.equal(cmp.retBool, true);
+  const runCmp = (x) =>
+    env.__ksRunSmallPlan(cmp, 0, x, undefined, undefined, undefined, undefined, 1, epoch);
+  assert.equal(runCmp(2), false);
+  assert.equal(runCmp(0), true);
+
+  writeSmallPlan(state, {
+    regCount: 3,
+    consts: [2],
+    steps: [
+      [0, 0, 0, 0],
+      [7, 1, 0, 0],
+      [33, 1, 4, 0],
+      [37, 0, 1, 0],
+      [37, 0, 2, 0],
+    ],
+  });
+  const jump = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(jump);
+  assert.equal(jump.defInit, false);
+  assert.equal(jump.pureNum, false);
+});
+
+test("2-key class instances pack writable data siblings and reject accessors or proxies", () => {
+  const { env, state } = loadBridgePreamble();
+  class Pair {
+    constructor() {
+      this.a = 1;
+      this.b = 2;
+    }
+  }
+  const packIdx = state.constructPackOffset >>> 2;
+  env.__ks_v8_key_set(1, "a");
+  env.__ks_v8_key_set(2, "b");
+  env.__ks_v8_mirror_set(0, new Pair());
+  assert.equal(env.__ks_v8_get_id_lease(0, 1), 1);
+  const word = state.memory[packIdx];
+  assert.equal(word >>> 31, 1);
+  assert.equal(word & 0x7fffffff, 1);
+  assert.equal(state.memory[packIdx + 1], 2);
+  assert.equal(state.memory[packIdx + 2] & 15, 4);
+  assert.equal(state.memory[packIdx + 29], 0);
+  assert.equal(state.memory[packIdx + 30], 1);
+
+  state.memory[packIdx] = 0;
+  let reads = 0;
+  class WithGetter {
+    constructor() {
+      this.a = 3;
+      Object.defineProperty(this, "b", {
+        enumerable: true,
+        configurable: true,
+        get() {
+          reads += 1;
+          return 4;
+        },
+      });
+    }
+  }
+  env.__ks_v8_mirror_set(1, new WithGetter());
+  assert.equal(env.__ks_v8_get_id_lease(1, 1), 3);
+  assert.equal(state.memory[packIdx], 0);
+  assert.equal(reads, 0);
+
+  state.memory[packIdx] = 0;
+  const fixed = new Pair();
+  Object.defineProperty(fixed, "b", {
+    value: 9,
+    writable: false,
+    enumerable: true,
+    configurable: true,
+  });
+  env.__ks_v8_mirror_set(2, fixed);
+  assert.equal(env.__ks_v8_get_id_lease(2, 1), 1);
+  assert.equal(state.memory[packIdx], 0);
+
+  state.memory[packIdx] = 0;
+  const proxy = new env.__ksProxyWrapper(new Pair(), {});
+  env.__ks_v8_mirror_set(3, proxy);
+  assert.equal(env.__ks_v8_get_id_lease(3, 1), 0);
+  assert.equal(state.memory[packIdx], 0);
+});
+
+test("lazy class constructor plans construct in JS and materialize on escape", () => {
+  let mockState;
+  let exportCalls = 0;
+  let materializeCalls = 0;
+  const writes = [];
+  let constructCrossings = 0;
+  let methodCrossings = 0;
+  const realHandle = 77;
+  const materializeSlot = 32;
+  const ctorHandle = 42;
+  const totalFn = 7;
+  const otherFn = 8;
+  const loaded = loadPlanEnv({
+    ks_bridge_export_ctor_plan: (h) => {
+      exportCalls += 1;
+      if (h !== ctorHandle) return 0;
+      writeCtorPlan(mockState, {
+        regCount: 3,
+        flags: 64,
+        protoSlot: 9,
+        props: [1, 2],
+        methods: [
+          { boaKeyId: 3, fnHandle: totalFn },
+          { boaKeyId: 4, fnHandle: otherFn },
+        ],
+        steps: [
+          [0, 0, 0, 0],
+          [1, 1, 0, 0],
+          [9, 1, 0, 0],
+          [0, 2, 1, 0],
+          [9, 1, 1, 2],
+          [37, 0, 255, 0],
+        ],
+      });
+      return 1;
+    },
+    ks_bridge_materialize_ctor: (h) => {
+      materializeCalls += 1;
+      assert.equal(h, ctorHandle);
+      mockState.memory[V8_META_IDX] = materializeSlot;
+      mockState.memory[V8_META_IDX + 1] = 0;
+      return realHandle;
+    },
+  });
+  const { env, state } = loaded;
+  mockState = state;
+  env.__ks_v8_key_set(1, "a");
+  env.__ks_v8_key_set(2, "b");
+  env.__ks_v8_key_set(3, "total");
+  env.__ks_v8_key_set(4, "other");
+  const protoObj = { protoMarker: true };
+  env.__ks_v8_boa_slot_set(9, protoObj);
+  state.fns.constructS2 = () => {
+    constructCrossings += 1;
+    return 123;
+  };
+  state.fns.shimSetId = (handle, keyId, tag, val) => {
+    writes.push([handle, keyId, tag, val]);
+    return 1;
+  };
+  state.fns.methodS0 = (fh, rh, thisTag, thisNum) => {
+    methodCrossings += 1;
+    return fh === otherFn ? [rh, thisTag, thisNum] : 0;
+  };
+  const epoch = state.memory[LEASE_EPOCH_IDX];
+  writeSmallPlan(state, {
+    flags: 1,
+    regCount: 4,
+    props: [1, 2],
+    steps: [
+      [1, 0, 0, 0],
+      [36, 1, 0, 0],
+      [36, 2, 1, 0],
+      [11, 3, 1, 2],
+      [37, 0, 3, 0],
+    ],
+  });
+  const totalPlan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(totalPlan);
+  env.__ksJsPlans.set(totalFn, totalPlan);
+  const deleteCalls = [];
+  env.__ks_bridge_set_handler({
+    get: env.__ksBridgeTrapGet,
+    set: env.__ksBridgeTrapSet,
+    has: env.__ksBridgeTrapHas,
+    ownKeys: env.__ksBridgeTrapOwnKeys,
+    getOwnPropertyDescriptor: env.__ksBridgeTrapGetOwnPropertyDescriptor,
+    getPrototypeOf: env.__ksBridgeTrapGetPrototypeOf,
+    deleteProperty: (target, key) => {
+      deleteCalls.push([env.__ksTargetHandles.get(target), key]);
+      return true;
+    },
+  });
+  const constructDispatch = env.__ks_bridge_tramp_shims()[1];
+  assert.equal(constructDispatch.c2(ctorHandle, 5, 6), 123);
+  assert.equal(constructCrossings, 1);
+  assert.equal(exportCalls, 0);
+  assert.equal(constructDispatch.c2(ctorHandle, 5, 6), 123);
+  assert.equal(constructCrossings, 2);
+  assert.equal(exportCalls, 1);
+
+  const inst = constructDispatch.c2(ctorHandle, 5, 6);
+  assert.equal(constructCrossings, 2);
+  assert.equal(typeof inst, "object");
+  assert.equal(inst.a, 5);
+  assert.equal(inst.b, 6);
+  assert.equal(inst.total(), 11);
+  assert.equal(methodCrossings, 0);
+  assert.equal(Object.getPrototypeOf(inst), protoObj);
+  assert.deepEqual(Object.keys(inst), ["a", "b"]);
+  assert.equal(writes.length, 0);
+  assert.equal(materializeCalls, 0);
+
+  const other = inst.other();
+  assert.equal(materializeCalls, 1);
+  assert.equal(methodCrossings, 1);
+  assert.deepEqual(other, [realHandle, 10, realHandle]);
+  assert.equal(env.__ksOurV8.get(inst), realHandle);
+  const keyA = env.__ksKeyIdObj.a;
+  const keyB = env.__ksKeyIdObj.b;
+  assert.equal(writes.length, 2);
+  assert.deepEqual(
+    writes.slice().sort((x, y) => x[1] - y[1]),
+    [
+      [realHandle, keyA, 4, 5],
+      [realHandle, keyB, 4, 6],
+    ].sort((x, y) => x[1] - y[1]),
+  );
+  assert.equal(inst.a, 5);
+
+  const deleteInst = constructDispatch.c2(ctorHandle, 8, 9);
+  assert.equal(typeof deleteInst, "object");
+  assert.equal(deleteInst.a, 8);
+  assert.equal(materializeCalls, 1);
+  assert.equal(delete deleteInst.a, true);
+  assert.equal(materializeCalls, 2);
+  assert.deepEqual(deleteCalls, [[realHandle, "a"]]);
+
+  state.memory[LEASE_EPOCH_IDX] = (epoch + 1) >>> 0;
+  const crossingsBefore = constructCrossings;
+  assert.equal(constructDispatch.c2(ctorHandle, 2, 3), 123);
+  assert.equal(constructCrossings, crossingsBefore + 1);
+  const inst2 = constructDispatch.c2(ctorHandle, 2, 3);
+  assert.equal(constructCrossings, crossingsBefore + 1);
+  assert.equal(typeof inst2, "object");
+  assert.equal(inst2.a, 2);
+  assert.equal(inst2.total(), 5);
+
+  const callDispatch = env.__ks_bridge_tramp_shims()[0];
+  state.fns.callS1 = (h, tags, thisNum, a0Num) => [h, tags, thisNum, a0Num];
+  const inst3 = constructDispatch.c2(ctorHandle, 11, 12);
+  assert.equal(typeof inst3, "object");
+  assert.equal(materializeCalls, 2);
+  const called = callDispatch.c1(5, undefined, inst3);
+  assert.equal(materializeCalls, 3);
+  assert.deepEqual(called, [5, 160, 0, realHandle]);
+  assert.equal(env.__ksOurV8.get(inst3), realHandle);
 });

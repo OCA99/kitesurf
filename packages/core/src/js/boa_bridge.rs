@@ -15583,6 +15583,7 @@ fn shim_delete(target: JsValue, key: JsValue) -> JsValue {
                 .is_some_and(|d| d.configurable() == Some(true));
         let ok = o.delete_property_or_throw(pk, ctx).unwrap_or(false);
         if ok {
+            bump_plan_epoch();
             if let Some(shell) = target.dyn_ref::<Object>() {
                 let _ = Reflect::delete_property(shell, &key);
             }
@@ -15750,6 +15751,7 @@ fn shim_define_in_boa(
     if o.define_property_or_throw(pk.clone(), desc, ctx).is_err() {
         return DefineOutcome::Rejected;
     }
+    bump_plan_epoch();
     let own = boa_own_desc(&o, &pk);
     let fixed = own
         .as_ref()
@@ -17050,7 +17052,21 @@ pub(crate) fn bridge_export_ctor_plan(ctor_handle: f64) -> u32 {
                 let Some(fn_obj) = val.as_object() else {
                     continue;
                 };
-                if !fn_obj.is_callable() || fn_obj.is::<BoaProxy>() {
+                if !fn_obj.is_callable()
+                    || fn_obj.is_constructor()
+                    || fn_obj.is::<BoaProxy>()
+                    || bridged_v8_handle(&fn_obj, ctx).is_some()
+                {
+                    continue;
+                }
+                let name_matches = NAME_PK
+                    .with(|k| {
+                        own_data_with(&fn_obj, k, |v| {
+                            v.as_string().is_some_and(|s| s == *key_js)
+                        })
+                    })
+                    .unwrap_or(false);
+                if !name_matches {
                     continue;
                 }
                 let Some(key_id) = resolve_boa_key_id(key_js) else {
