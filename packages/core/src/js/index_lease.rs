@@ -412,9 +412,8 @@ pub(crate) fn flush_dirty_buf_id(buf_id: u32) {
             let _ = v8_ta_writeback(slot_id, u32::from(len));
         }
     }
-    let still_dirty = IDX_LEASES.with(|cell| {
-        cell.borrow().buckets.iter().flatten().any(|b| b.dirty)
-    });
+    let still_dirty =
+        IDX_LEASES.with(|cell| cell.borrow().buckets.iter().flatten().any(|b| b.dirty));
     IDX_DIRTY.with(|c| c.set(still_dirty));
 }
 
@@ -482,9 +481,9 @@ pub(crate) fn record_packed_typed_snapshot(slot: u32, kind_len: u32, buf_id: u32
     }
     let bi = idx_bucket(slot);
     let bucket_dirty_conflict = IDX_LEASES.with(|cell| {
-        cell.borrow().buckets[bi].as_ref().is_some_and(|b| {
-            b.dirty && b.kind != 0 && (b.slot != slot || b.buf_id != buf_id)
-        })
+        cell.borrow().buckets[bi]
+            .as_ref()
+            .is_some_and(|b| b.dirty && b.kind != 0 && (b.slot != slot || b.buf_id != buf_id))
     });
     if bucket_dirty_conflict {
         return;
@@ -548,12 +547,7 @@ pub(crate) fn try_local_typed_set(
             {
                 return 0;
             }
-            (
-                d.buf_id,
-                s.buf_id,
-                usize::from(d.len),
-                usize::from(s.len),
-            )
+            (d.buf_id, s.buf_id, usize::from(d.len), usize::from(s.len))
         };
         let Some(end) = off.checked_add(src_len) else {
             return 0;
@@ -586,9 +580,7 @@ pub(crate) fn try_local_typed_set(
             if dirty_src_alias {
                 return 0;
             }
-        } else if dst_slot != src_slot
-            && table.buckets[dst_bi].as_ref().is_some_and(|d| d.dirty)
-        {
+        } else if dst_slot != src_slot && table.buckets[dst_bi].as_ref().is_some_and(|d| d.dirty) {
             return 0;
         }
         if dst_bi == src_bi {
@@ -1240,8 +1232,7 @@ pub(crate) fn with_numeric_leases(
             let Some(entry) = table.buckets[bi].take() else {
                 return false;
             };
-            let aliased = entry.buf_id != 0
-                && seen_bufs[..guard.count].contains(&entry.buf_id);
+            let aliased = entry.buf_id != 0 && seen_bufs[..guard.count].contains(&entry.buf_id);
             let valid = !aliased
                 && entry.slot == slot
                 && entry.epoch == epoch

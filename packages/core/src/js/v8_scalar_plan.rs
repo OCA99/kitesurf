@@ -1222,12 +1222,8 @@ fn fast_float_binary(op: V8BinaryOp, a: f64, b: f64) -> BoaValue {
         V8BinaryOp::BitAnd => BoaValue::from(f64_to_i32(a) & f64_to_i32(b)),
         V8BinaryOp::BitOr => BoaValue::from(f64_to_i32(a) | f64_to_i32(b)),
         V8BinaryOp::BitXor => BoaValue::from(f64_to_i32(a) ^ f64_to_i32(b)),
-        V8BinaryOp::Shl => {
-            BoaValue::from(f64_to_i32(a).wrapping_shl((f64_to_i32(b) as u32) & 31))
-        }
-        V8BinaryOp::Shr => {
-            BoaValue::from(f64_to_i32(a).wrapping_shr((f64_to_i32(b) as u32) & 31))
-        }
+        V8BinaryOp::Shl => BoaValue::from(f64_to_i32(a).wrapping_shl((f64_to_i32(b) as u32) & 31)),
+        V8BinaryOp::Shr => BoaValue::from(f64_to_i32(a).wrapping_shr((f64_to_i32(b) as u32) & 31)),
         V8BinaryOp::Ushr => {
             let shifted = (f64_to_i32(a) as u32).wrapping_shr((f64_to_i32(b) as u32) & 31);
             if shifted <= i32::MAX as u32 {
@@ -1656,9 +1652,7 @@ fn verify_plan(plan: &V8ScalarPlan) -> bool {
         return false;
     }
     if plan.is_pure_num
-        && (plan.has_call_param
-            || plan.uses_str_slice
-            || !plan.ops.iter().all(plan_op_is_pure_num))
+        && (plan.has_call_param || plan.uses_str_slice || !plan.ops.iter().all(plan_op_is_pure_num))
     {
         return false;
     }
@@ -2655,10 +2649,7 @@ impl<'a> Compiler<'a> {
             while idx + name.len() <= rest.len() {
                 if &rest[idx..idx + name.len()] == name {
                     let mut after = idx + name.len();
-                    while matches!(
-                        rest.get(after),
-                        Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
-                    ) {
+                    while matches!(rest.get(after), Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0c)) {
                         after += 1;
                     }
                     if rest.get(after) == Some(&b'(') {
@@ -3229,12 +3220,7 @@ mod tests {
         }
     }
 
-    fn assert_exec_matches_eval(
-        src: &str,
-        args: &[BoaValue],
-        script: &str,
-        ctx: &mut Context,
-    ) {
+    fn assert_exec_matches_eval(src: &str, args: &[BoaValue], script: &str, ctx: &mut Context) {
         let mut host = MockHost::new(&[]);
         let actual = num_of(run(src, args, &mut host, ctx));
         let expected = eval(ctx, script)
@@ -3663,20 +3649,14 @@ mod tests {
         assert_eq!(val.as_number(), Some(5.0));
 
         let mut this_vals = [0.0f64; MAX_THIS_PROPS];
-        let (val, mask) = exec_v8_pure_num_plan(
-            &large_pure,
-            &[BoaValue::from(10)],
-            &mut this_vals,
-            0,
-            true,
-        )
-        .expect("large pure plan");
+        let (val, mask) =
+            exec_v8_pure_num_plan(&large_pure, &[BoaValue::from(10)], &mut this_vals, 0, true)
+                .expect("large pure plan");
         assert_eq!(mask, 0);
         assert_eq!(val.as_number(), Some(108.0));
 
-        let small_concat = compile(
-            "echoLong(prefix, text, suffix) { return `${prefix}|${text}|${suffix}`; }",
-        );
+        let small_concat =
+            compile("echoLong(prefix, text, suffix) { return `${prefix}|${text}|${suffix}`; }");
         assert!(small_concat.reg_count as usize <= SMALL_REGS);
         assert_eq!(
             str_of(exec_plan(
@@ -3908,12 +3888,7 @@ mod tests {
             "-4.5 % 2",
             &mut ctx,
         );
-        assert_exec_matches_eval(
-            "f(a) { return -a; }",
-            &[BoaValue::from(0)],
-            "-0",
-            &mut ctx,
-        );
+        assert_exec_matches_eval("f(a) { return -a; }", &[BoaValue::from(0)], "-0", &mut ctx);
         assert_exec_matches_eval(
             "f(a, b) { return a >>> b; }",
             &[BoaValue::from(-1), BoaValue::from(0)],
@@ -4005,7 +3980,8 @@ mod tests {
         let mut ctx = Context::default();
         let mut host = MockHost::new(&[]);
 
-        let long_plan = compile("echoLong(prefix, text, suffix) { return `${prefix}|${text}|${suffix}`; }");
+        let long_plan =
+            compile("echoLong(prefix, text, suffix) { return `${prefix}|${text}|${suffix}`; }");
         assert!(long_plan
             .ops
             .iter()
@@ -4033,10 +4009,13 @@ mod tests {
                 &mut host,
                 &mut ctx,
             ));
-            let script = format!("`v|${{({})}}|end`", match text.variant() {
-                JsVariant::Integer32(n) => n.to_string(),
-                _ => panic!("expected integer arg"),
-            });
+            let script = format!(
+                "`v|${{({})}}|end`",
+                match text.variant() {
+                    JsVariant::Integer32(n) => n.to_string(),
+                    _ => panic!("expected integer arg"),
+                }
+            );
             let expected = eval(&mut ctx, &script)
                 .as_string()
                 .expect("string")
@@ -4044,7 +4023,8 @@ mod tests {
             assert_eq!(result, expected, "text {script}");
         }
 
-        let wide_plan = compile("echoWide(text, n) { return `Ω${text.slice(n % 7)}✓${text.length}`; }");
+        let wide_plan =
+            compile("echoWide(text, n) { return `Ω${text.slice(n % 7)}✓${text.length}`; }");
         assert!(wide_plan
             .ops
             .iter()
@@ -4090,12 +4070,7 @@ mod tests {
             })
             .collect();
         assert_eq!(chunk_lens, vec![6, 3]);
-        let many_result = str_of(exec_plan(
-            &many_plan,
-            &[str_val("x")],
-            &mut host,
-            &mut ctx,
-        ));
+        let many_result = str_of(exec_plan(&many_plan, &[str_val("x")], &mut host, &mut ctx));
         let many_expected = eval(
             &mut ctx,
             "(() => { const a = 'x'; return `${a}1${a}2${a}3${a}4`; })()",
@@ -4171,12 +4146,7 @@ mod tests {
 
         let other = eval(&mut ctx, "({ id: 4, kind: 'tick' })");
         let mut host2 = MockHost::new(&[("scale", BoaValue::from(3))]);
-        let actual2 = num_of(exec_plan(
-            &plan,
-            &[other, cb.clone()],
-            &mut host2,
-            &mut ctx,
-        ));
+        let actual2 = num_of(exec_plan(&plan, &[other, cb.clone()], &mut host2, &mut ctx));
         let expected2 = eval(
             &mut ctx,
             "(function(evt, cb) { const id = evt.id; const len = evt.kind.length; const out = cb(evt, 3); return (out + id + len) | 0; })({ id: 4, kind: 'tick' }, globalThis.__ppCb)",
@@ -4612,11 +4582,7 @@ mod tests {
                 &[BoaValue::from(0x7fff_ffff_i32), BoaValue::from(3)],
                 "Math.imul(2147483647, 3)",
             ),
-            (
-                "f(a) { return ~a; }",
-                &[BoaValue::from(-0.0f64)],
-                "~(-0)",
-            ),
+            ("f(a) { return ~a; }", &[BoaValue::from(-0.0f64)], "~(-0)"),
             (
                 "f(a, b) { return a << b; }",
                 &[BoaValue::from(1), BoaValue::from(31)],
@@ -4656,11 +4622,7 @@ mod tests {
             true,
         )
         .expect("int rem");
-        assert_number_bits(
-            val.as_number().expect("number"),
-            -0.0,
-            "i32::MIN % -1",
-        );
+        assert_number_bits(val.as_number().expect("number"), -0.0, "i32::MIN % -1");
     }
 
     #[test]
@@ -4673,7 +4635,9 @@ mod tests {
         assert_eq!(mask, 1);
         assert_number_bits(
             val.as_number().expect("number"),
-            eval(&mut ctx, "(1 + 1) & 0xffff").as_number().expect("number"),
+            eval(&mut ctx, "(1 + 1) & 0xffff")
+                .as_number()
+                .expect("number"),
             "step",
         );
         assert_eq!(this_vals[0], 2.0);
@@ -4743,14 +4707,17 @@ mod tests {
             exec_v8_pure_num_plan(&mix, &args, &mut this_vals, 0, false).is_none(),
             "impure Math.imul must bail"
         );
-        let (val, mask) = exec_v8_pure_num_plan(&mix, &args, &mut this_vals, 0, true)
-            .expect("pristine imul");
+        let (val, mask) =
+            exec_v8_pure_num_plan(&mix, &args, &mut this_vals, 0, true).expect("pristine imul");
         assert_eq!(mask, 0);
         assert_number_bits(
             val.as_number().expect("number"),
-            eval(&mut ctx, "(function(a, b) { return (Math.imul(a, 7) + b) | 0; })(7, 6)")
-                .as_number()
-                .expect("number"),
+            eval(
+                &mut ctx,
+                "(function(a, b) { return (Math.imul(a, 7) + b) | 0; })(7, 6)",
+            )
+            .as_number()
+            .expect("number"),
             "mix",
         );
 
@@ -4787,7 +4754,8 @@ mod tests {
         assert_eq!(mask, 0);
         assert_eq!(val.as_number(), Some(3.0));
 
-        let long = compile("echoLong(prefix, text, suffix) { return `${prefix}|${text}|${suffix}`; }");
+        let long =
+            compile("echoLong(prefix, text, suffix) { return `${prefix}|${text}|${suffix}`; }");
         assert!(
             exec_v8_pure_num_plan(
                 &long,
@@ -4812,12 +4780,9 @@ mod tests {
         assert_eq!(plan.fields.len(), 2);
         assert_eq!(plan.fields[0].key.as_ref(), "a");
         assert_eq!(plan.fields[1].key.as_ref(), "b");
-        let out = exec_pure_v8_ctor_plan(
-            &plan,
-            &[BoaValue::from(2_i32), BoaValue::from(3_i32)],
-            true,
-        )
-        .expect("class exec");
+        let out =
+            exec_pure_v8_ctor_plan(&plan, &[BoaValue::from(2_i32), BoaValue::from(3_i32)], true)
+                .expect("class exec");
         assert_eq!(out[0], 2.0);
         assert_eq!(out[1], 3.0);
         let expected_a = eval(
@@ -4839,8 +4804,7 @@ mod tests {
         .as_number();
         assert_eq!(expected_total, Some(27.0));
 
-        let fn_src =
-            "function Point(x, y) { this.x = (x + 1) | 0; this.y = Math.imul(y, 3); }";
+        let fn_src = "function Point(x, y) { this.x = (x + 1) | 0; this.y = Math.imul(y, 3); }";
         let plan = compile_pure_v8_ctor_plan(fn_src).expect("function plan");
         assert_eq!(plan.param_count, 2);
         assert!(plan.uses_math_imul);
@@ -4886,8 +4850,7 @@ mod tests {
         assert!(!plan.uses_math_imul);
         assert_eq!(plan.fields.len(), 1);
         assert_eq!(plan.fields[0].key.as_ref(), "v");
-        let out =
-            exec_pure_v8_ctor_plan(&plan, &[BoaValue::from(4_i32)], true).expect("box exec");
+        let out = exec_pure_v8_ctor_plan(&plan, &[BoaValue::from(4_i32)], true).expect("box exec");
         assert_eq!(out[0], 9.0);
         let expected = eval(
             &mut ctx,
@@ -4896,8 +4859,8 @@ mod tests {
         .as_number();
         assert_eq!(expected, Some(out[0]));
 
-        let no_semi =
-            compile_pure_v8_ctor_plan("class E { constructor(a) { this.a = a } }").expect("no semi");
+        let no_semi = compile_pure_v8_ctor_plan("class E { constructor(a) { this.a = a } }")
+            .expect("no semi");
         assert_eq!(no_semi.param_count, 1);
         let out =
             exec_pure_v8_ctor_plan(&no_semi, &[BoaValue::from(6_i32)], true).expect("no semi exec");
@@ -4906,12 +4869,9 @@ mod tests {
         let anon = compile_pure_v8_ctor_plan("function(x, y) { this.x = x; this.y = y; }")
             .expect("anon plan");
         assert_eq!(anon.param_count, 2);
-        let out = exec_pure_v8_ctor_plan(
-            &anon,
-            &[BoaValue::from(1_i32), BoaValue::from(2_i32)],
-            true,
-        )
-        .expect("anon exec");
+        let out =
+            exec_pure_v8_ctor_plan(&anon, &[BoaValue::from(1_i32), BoaValue::from(2_i32)], true)
+                .expect("anon exec");
         assert_eq!(out[0], 1.0);
         assert_eq!(out[1], 2.0);
     }
@@ -4988,10 +4948,9 @@ mod tests {
 
     #[test]
     fn pure_ctor_exec_rejects_non_numeric_args() {
-        let plan = compile_pure_v8_ctor_plan(
-            "class C { constructor(a, b) { this.a = a; this.b = b; } }",
-        )
-        .expect("plan");
+        let plan =
+            compile_pure_v8_ctor_plan("class C { constructor(a, b) { this.a = a; this.b = b; } }")
+                .expect("plan");
         assert!(
             exec_pure_v8_ctor_plan(&plan, &[BoaValue::from(true), BoaValue::from(1)], true)
                 .is_none()
@@ -5000,16 +4959,10 @@ mod tests {
             exec_pure_v8_ctor_plan(&plan, &[BoaValue::undefined(), BoaValue::from(1)], true)
                 .is_none()
         );
-        assert!(
-            exec_pure_v8_ctor_plan(&plan, &[str_val("1"), BoaValue::from(1)], true).is_none()
-        );
+        assert!(exec_pure_v8_ctor_plan(&plan, &[str_val("1"), BoaValue::from(1)], true).is_none());
         assert!(exec_pure_v8_ctor_plan(
             &plan,
-            &[
-                BoaValue::from(1),
-                BoaValue::from(2),
-                BoaValue::from(true)
-            ],
+            &[BoaValue::from(1), BoaValue::from(2), BoaValue::from(true)],
             true,
         )
         .is_none());

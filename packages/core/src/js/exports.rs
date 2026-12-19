@@ -381,14 +381,27 @@ pub fn ks_bridge_call_s3(
 
 #[wasm_bindgen]
 pub fn ks_bridge_call_s4(
-    handle: f64, tags: u32, this_num: f64, a0: f64, a1: f64, a2: f64, a3: f64,
+    handle: f64,
+    tags: u32,
+    this_num: f64,
+    a0: f64,
+    a1: f64,
+    a2: f64,
+    a3: f64,
 ) -> f64 {
     super::boa_bridge::bridge_call_s4(handle, tags, this_num, a0, a1, a2, a3)
 }
 
 #[wasm_bindgen]
 pub fn ks_bridge_call_s5(
-    handle: f64, tags: u32, this_num: f64, a0: f64, a1: f64, a2: f64, a3: f64, a4: f64,
+    handle: f64,
+    tags: u32,
+    this_num: f64,
+    a0: f64,
+    a1: f64,
+    a2: f64,
+    a3: f64,
+    a4: f64,
 ) -> f64 {
     super::boa_bridge::bridge_call_s5(handle, tags, this_num, a0, a1, a2, a3, a4)
 }

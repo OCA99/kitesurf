@@ -352,17 +352,15 @@ impl PropLeaseEntry {
     #[inline]
     fn set_flags(&self, flags: u8) {
         let attrs = self.aux_attrs.get();
-        self.aux_attrs.set(
-            (attrs & !ATTRS_FLAGS_MASK) | (u64::from(flags) << ATTRS_FLAGS_SHIFT),
-        );
+        self.aux_attrs
+            .set((attrs & !ATTRS_FLAGS_MASK) | (u64::from(flags) << ATTRS_FLAGS_SHIFT));
     }
 
     #[inline]
     fn set_meta(&self, meta: u16) {
         let attrs = self.aux_attrs.get();
-        self.aux_attrs.set(
-            (attrs & !ATTRS_META_MASK) | (u64::from(meta) << ATTRS_META_SHIFT),
-        );
+        self.aux_attrs
+            .set((attrs & !ATTRS_META_MASK) | (u64::from(meta) << ATTRS_META_SHIFT));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -681,8 +679,7 @@ impl PropLeaseTable {
             return false;
         }
         let flags = e.raw_flags();
-        if flags & (PROP_FLAG_VIRTUAL | PROP_FLAG_INHERITED) != 0
-            || flags & PROP_FLAG_WRITABLE == 0
+        if flags & (PROP_FLAG_VIRTUAL | PROP_FLAG_INHERITED) != 0 || flags & PROP_FLAG_WRITABLE == 0
         {
             return false;
         }
@@ -763,7 +760,12 @@ impl PropLeaseTable {
     #[inline]
     pub(crate) fn inherited_key_gen(&self, meta: u16) -> u32 {
         meta.checked_sub(1)
-            .and_then(|idx| self.inherited.borrow().get(usize::from(idx)).map(|m| m.key_gen))
+            .and_then(|idx| {
+                self.inherited
+                    .borrow()
+                    .get(usize::from(idx))
+                    .map(|m| m.key_gen)
+            })
             .unwrap_or(0)
     }
 
@@ -1003,9 +1005,8 @@ impl PropLeaseTable {
         } else {
             (flags, false)
         };
-        e.aux_attrs.set(
-            (attrs & !ATTRS_FLAGS_MASK) | (u64::from(flags_out) << ATTRS_FLAGS_SHIFT),
-        );
+        e.aux_attrs
+            .set((attrs & !ATTRS_FLAGS_MASK) | (u64::from(flags_out) << ATTRS_FLAGS_SHIFT));
         e.bits.set(0);
         if listed_new {
             self.dirty.borrow_mut().push(idx as u16);
@@ -1072,13 +1073,7 @@ impl PropLeaseTable {
     }
 
     #[inline]
-    pub(crate) fn update(
-        &self,
-        slot: u32,
-        key_id: u32,
-        val: LeaseVal,
-        epoch: u32,
-    ) -> Option<bool> {
+    pub(crate) fn update(&self, slot: u32, key_id: u32, val: LeaseVal, epoch: u32) -> Option<bool> {
         let base = Self::base(slot, key_id);
         let idx = Self::find(&self.entries, base, slot, key_id, epoch)?;
         let flags = self.entries[idx].raw_flags();
@@ -1143,10 +1138,7 @@ impl PropLeaseTable {
     }
 
     // Small scalar-only dirty writes take the stack batch; anything else uses take_dirty.
-    pub(crate) fn take_dirty_batch(
-        &self,
-        out: &mut [(u32, u32, LeaseVal); 8],
-    ) -> Option<usize> {
+    pub(crate) fn take_dirty_batch(&self, out: &mut [(u32, u32, LeaseVal); 8]) -> Option<usize> {
         let mut dirty = self.dirty.borrow_mut();
         if dirty.len() > out.len() {
             return None;
@@ -1341,7 +1333,10 @@ mod tests {
         };
         assert_ne!(meta, 0);
         assert_eq!(table.inherited_key_gen(meta), 11);
-        assert!(table.recorded_unhit(1).is_empty(), "hit entries stay leased");
+        assert!(
+            table.recorded_unhit(1).is_empty(),
+            "hit entries stay leased"
+        );
     }
 
     #[test]
@@ -1555,7 +1550,10 @@ mod tests {
         assert!(!table.lookup(8, 1, 1));
         assert!(!table.lookup(7, 1, 2));
         table.record(7, 9, 1, false);
-        assert!(table.lookup(7, 9, 1), "ninth key makes the whole object negative");
+        assert!(
+            table.lookup(7, 9, 1),
+            "ninth key makes the whole object negative"
+        );
         assert!(table.lookup(7, 42, 1));
         table.record(7, 1, 2, false);
         assert!(table.lookup(7, 1, 2));
@@ -1690,7 +1688,10 @@ mod tests {
         assert!(table.read_entry_at(idx, 3, 3, 5).is_none());
         assert!(table.read_entry_at(idx, 2, 3, 6).is_none());
         assert!(table.read_entry_at(idx + 1000, 2, 3, 5).is_none());
-        assert!(table.recorded_unhit(5).is_empty(), "a read marks the entry hit");
+        assert!(
+            table.recorded_unhit(5).is_empty(),
+            "a read marks the entry hit"
+        );
     }
 
     #[test]
@@ -1732,10 +1733,7 @@ mod tests {
     fn scalar_set_declines_read_only_virtual_and_inherited_entries() {
         let read_only = PropLeaseTable::new();
         read_only.record(1, 4, PROP_FLAG_ENUMERABLE, num(4), 1, 0, 0, 1);
-        assert_eq!(
-            read_only.try_set_scalar(1, 4, num(9), 1, || false),
-            Some(0)
-        );
+        assert_eq!(read_only.try_set_scalar(1, 4, num(9), 1, || false), Some(0));
         let virtual_entry = PropLeaseTable::new();
         virtual_entry.record(1, 5, ALL_FLAGS | PROP_FLAG_VIRTUAL, num(5), 1, 0, 0, 1);
         assert_eq!(
@@ -1744,10 +1742,7 @@ mod tests {
         );
         let inherited = PropLeaseTable::new();
         inherited.record(1, 6, ALL_FLAGS | PROP_FLAG_INHERITED, num(6), 1, 7, 11, 9);
-        assert_eq!(
-            inherited.try_set_scalar(1, 6, num(9), 1, || false),
-            None
-        );
+        assert_eq!(inherited.try_set_scalar(1, 6, num(9), 1, || false), None);
     }
 
     #[test]
@@ -1907,16 +1902,7 @@ mod tests {
         assert!(read_only.take_dirty().is_empty());
 
         let virtual_entry = PropLeaseTable::new();
-        virtual_entry.record(
-            1,
-            3,
-            ALL_FLAGS | PROP_FLAG_VIRTUAL,
-            boa_str(7),
-            1,
-            0,
-            0,
-            1,
-        );
+        virtual_entry.record(1, 3, ALL_FLAGS | PROP_FLAG_VIRTUAL, boa_str(7), 1, 0, 0, 1);
         assert_eq!(
             virtual_entry.try_boa_str_replace_slot(1, 3, 1, |_| true),
             None
