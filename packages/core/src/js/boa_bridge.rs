@@ -475,6 +475,7 @@ const V8_LEASE_FLAGS_WORD: usize = 4;
 const V8_LEASE_STATE_WORD: usize = 5;
 const V8_LEASE_EPOCH_WORD: usize = 6;
 const V8_LEASE_EXTRA_WORD: usize = 8;
+const V8_INDEX_META_WORD: usize = 8;
 const V8_CONSTRUCT_WORD: usize = 9;
 const V8_EXTRA_STILL_PRESENT: u32 = 1;
 const V8_EXTRA_SAFE_EXTENSIBLE: u32 = 2;
@@ -9981,6 +9982,135 @@ fn host_trap_call_method_named_eligible(
 }
 
 #[inline(never)]
+fn try_host_ta_subarray(
+    slot: u32,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> Option<JsResult<BoaValue>> {
+    let (n0, n1, has_end) = match args {
+        [a0] => {
+            let (tag, n) = fast_plain_arg(a0)?;
+            if tag != ARG_TAG_NUMBER {
+                return None;
+            }
+            (n, 0.0, 0u32)
+        }
+        [a0, a1] => {
+            let (tag0, n0) = fast_plain_arg(a0)?;
+            let (tag1, n1) = fast_plain_arg(a1)?;
+            if tag0 != ARG_TAG_NUMBER || tag1 != ARG_TAG_NUMBER {
+                return None;
+            }
+            (n0, n1, 1u32)
+        }
+        _ => return None,
+    };
+    let buf_id = super::index_lease::try_typed_slot_buf_id(slot)?;
+    let pre_handle = V8.with(|t| t.borrow_mut().reserve());
+    let pre_weak = WEAK_BOA.with(|t| t.borrow_mut().reserve());
+    let pre_slot = pre_handle as u32;
+    let pre_weak_f = pre_weak as f64;
+    BRIDGE_RET_META[V8_CONSTRUCT_WORD].store(0, Ordering::Relaxed);
+    let (v, outcome, kind_len) = with_v8_lease(ctx, || {
+        if super::index_lease::has_dirty_buf_id(buf_id) {
+            super::index_lease::flush_and_drop_buf_id(buf_id, Some(slot));
+        }
+        let v = __ks_v8_ta_subarray(slot, n0, n1, has_end, pre_slot, pre_weak_f);
+        let outcome = BRIDGE_RET_META[V8_CONSTRUCT_WORD].load(Ordering::Relaxed);
+        let kind_len = ret_meta_load(V8_INDEX_META_WORD);
+        (v, outcome, kind_len)
+    });
+    match outcome {
+        1 => {
+            if !V8.with(|t| t.borrow_mut().fill(pre_handle, v)) {
+                cancel_construct_reservation(pre_handle, pre_weak);
+                return Some(Err(trap_construct_error("subarray: pin reservation lost")));
+            }
+            let proxy = make_v8_proxy(pre_handle, false, None, false, ctx);
+            let weak = proxy.downgrade();
+            if !WEAK_BOA.with(|t| t.borrow_mut().fill(pre_weak, weak)) {
+                WEAK_BOA.with(|t| {
+                    t.borrow_mut().cancel(pre_weak);
+                });
+                release_v8_value(pre_handle);
+                return Some(Err(trap_construct_error("subarray: weak reservation lost")));
+            }
+            maybe_drain_v8_releases();
+            PIN_WEAK_BOA.with(|m| m.borrow_mut().insert(pre_handle, pre_weak));
+            super::index_lease::record_packed_typed_snapshot(pre_slot, kind_len, buf_id);
+            Some(Ok(proxy.into()))
+        }
+        2 => {
+            cancel_construct_reservation(pre_handle, pre_weak);
+            None
+        }
+        3 => {
+            let err = __ks_host_take_val();
+            cancel_construct_reservation(pre_handle, pre_weak);
+            flush_dirty_boa_to_v8_before_invalidate();
+            invalidate_value_leases();
+            invalidate_proto_cache();
+            Some(Err(v8_error_to_boa(err, ctx)))
+        }
+        _ => {
+            cancel_construct_reservation(pre_handle, pre_weak);
+            None
+        }
+    }
+}
+
+#[inline(never)]
+fn try_host_ta_set(
+    slot: u32,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> Option<JsResult<BoaValue>> {
+    let (has_offset, offset) = match args {
+        [_] => (0u32, 0.0f64),
+        [_, a1] => {
+            let (tag, n) = fast_plain_arg(a1)?;
+            if tag != ARG_TAG_NUMBER {
+                return None;
+            }
+            (1u32, n)
+        }
+        _ => return None,
+    };
+    let src_obj = args[0].as_object()?;
+    let src_handle = bridged_v8_handle_slots(&src_obj)?;
+    let src_slot = fast_v8_slot(src_handle)?;
+    let dst_buf_id = super::index_lease::try_typed_slot_buf_id(slot)?;
+    let src_buf_id = super::index_lease::try_typed_slot_buf_id(src_slot)?;
+    let (res, kind_len) = with_v8_lease(ctx, || {
+        if super::index_lease::has_dirty_buf_id(dst_buf_id) {
+            super::index_lease::flush_and_drop_buf_id(dst_buf_id, None);
+        }
+        if src_buf_id != dst_buf_id && super::index_lease::has_dirty_buf_id(src_buf_id) {
+            super::index_lease::flush_and_drop_buf_id(src_buf_id, Some(src_slot));
+        }
+        let res = __ks_v8_ta_set(slot, src_slot, offset, has_offset);
+        let kind_len = ret_meta_load(V8_INDEX_META_WORD);
+        (res, kind_len)
+    });
+    match res {
+        1 => {
+            super::index_lease::drop_buf_id_data(dst_buf_id, None);
+            super::index_lease::record_packed_typed_snapshot(slot, kind_len, dst_buf_id);
+            Some(Ok(BoaValue::undefined()))
+        }
+        2 => None,
+        3 => {
+            let err = __ks_host_take_val();
+            flush_dirty_boa_to_v8_before_invalidate();
+            invalidate_value_leases();
+            invalidate_proto_cache();
+            Some(Err(v8_error_to_boa(err, ctx)))
+        }
+        _ => None,
+    }
+}
+
+#[inline(never)]
 fn host_trap_call_method_id(
     handle: u64,
     key_js: &JsString,
@@ -9989,6 +10119,17 @@ fn host_trap_call_method_id(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
+    if index_leases_live() {
+        if key_js.len() == 8 && key_js == &js_string!("subarray") {
+            if let Some(res) = try_host_ta_subarray(slot, args, ctx) {
+                return res;
+            }
+        } else if key_js.len() == 3 && key_js == &js_string!("set") {
+            if let Some(res) = try_host_ta_set(slot, args, ctx) {
+                return res;
+            }
+        }
+    }
     if !args.is_empty() && args.len() <= 3 && args.iter().any(BoaValue::is_string) {
         let fast_r = match args {
             [a0] => a0
@@ -14654,6 +14795,17 @@ extern "C" {
     fn __ks_v8_index_snapshot(slot: u32) -> f64;
 
     fn __ks_v8_ta_writeback(slot: u32, count: u32) -> f64;
+
+    fn __ks_v8_ta_subarray(
+        slot: u32,
+        a0: f64,
+        a1: f64,
+        has_end: u32,
+        pre_slot: u32,
+        pre_weak: f64,
+    ) -> JsValue;
+
+    fn __ks_v8_ta_set(dst_slot: u32, src_slot: u32, offset: f64, has_offset: u32) -> u32;
 
     fn __ks_v8_arr_writeback(slot: u32, count: u32) -> f64;
 

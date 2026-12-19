@@ -598,6 +598,26 @@ const __ksIdxCtors = [
   __ksClampedArrayCtor,
 ];
 const __ksArrBufCtor = ArrayBuffer;
+const __ksTaCtorBase = __ksReflectGetProto(Uint8Array);
+const __ksSymSpecies = Symbol.species;
+const __ksTaSubarrayDesc = __ksReflectGopd(__ksTaProto, "subarray");
+const __ksOrigTaSubarray = __ksTaSubarrayDesc ? __ksTaSubarrayDesc.value : undefined;
+const __ksTaSetDesc = __ksReflectGopd(__ksTaProto, "set");
+const __ksOrigTaSet = __ksTaSetDesc ? __ksTaSetDesc.value : undefined;
+const __ksTaSpeciesDesc = __ksReflectGopd(__ksTaCtorBase, __ksSymSpecies);
+const __ksOrigTaSpeciesGet = __ksTaSpeciesDesc ? __ksTaSpeciesDesc.get : undefined;
+const __ksTaCtors = [
+  null,
+  __ksF32ArrayCtor,
+  __ksI32ArrayCtor,
+  __ksU8ArrayCtor,
+  __ksU32ArrayCtor,
+  __ksF64ArrayCtor,
+  __ksI8ArrayCtor,
+  __ksU16ArrayCtor,
+  __ksI16ArrayCtor,
+  __ksClampedArrayCtor,
+];
 const __ksF64BitsBuf = new __ksArrBufCtor(8);
 const __ksF64Bits = new __ksF64ArrayCtor(__ksF64BitsBuf);
 const __ksF64Words = new __ksU32ArrayCtor(__ksF64BitsBuf);
@@ -7059,6 +7079,33 @@ function __ksBridgeTrapGet(target, key, recv) {
               return m;
             }
           }
+          if (kind === 0 && (fl & 128) !== 0 && sl.accGet !== null) {
+            const accPlan = sl.accGet[fastKeyId];
+            if (typeof accPlan === "object" && accPlan !== null) {
+              const pr = __ksRunSmallPlan(
+                accPlan,
+                sl.handle,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                0,
+                sl.epoch,
+              );
+              if (pr !== __ksPlanBail) {
+                if (
+                  __ksPrehydratePendingHandle !== 0 &&
+                  __ksPrehydratePendingHandle === sl.handle
+                ) {
+                  __ksPrehydratePendingRead = 1;
+                }
+                if (__ksPrehydrateColdCount !== 0) __ksPrehydrateSlowRead(sl.handle);
+                return pr;
+              }
+              if (__ksPlanShouldRetry(accPlan)) __ksReflectDelete(sl.accGet, fastKeyId);
+            }
+          }
         }
       }
     }
@@ -7479,6 +7526,27 @@ function __ksBridgeTrapSet(target, key, val, recv) {
           if (!sl.queued) __ksQueueDirtyLease(sl);
           sl.dirty[fastKeyId] = val;
           return true;
+        }
+        if ((fl & 128) !== 0 && sl.accSet !== null) {
+          const accPlan = sl.accSet[fastKeyId];
+          if (typeof accPlan === "object" && accPlan !== null) {
+            const pr = __ksRunSmallPlan(
+              accPlan,
+              sl.handle,
+              val,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              1,
+              sl.epoch,
+            );
+            if (pr !== __ksPlanBail) {
+              if (__ksProtoMethodLeaseCount !== 0) __ksInvalidateOtherLeases(sl.handle);
+              return true;
+            }
+            if (__ksPlanShouldRetry(accPlan)) __ksReflectDelete(sl.accSet, fastKeyId);
+          }
         }
       }
     }
@@ -8582,6 +8650,291 @@ function __ks_v8_get_id_lease(slot, keyId, allowFallback) {
     mem[meta + 8] = 0;
     return r;
   }
+}
+let __ksTaKind = 0;
+let __ksTaElemSize = 0;
+let __ksTaProtoCur = null;
+let __ksTaBufCur = null;
+function __ksTaScratchClear() {
+  __ksTaKind = 0;
+  __ksTaElemSize = 0;
+  __ksTaProtoCur = null;
+  __ksTaBufCur = null;
+}
+function __ksCheckPristineTa(obj) {
+  if (obj === null || typeof obj !== "object") return false;
+  if (!__ksArrayBufferIsView(obj)) return false;
+  if (__ksIsProxy(obj)) return false;
+  const proto = __ksReflectGetProto(obj);
+  let kind = 0;
+  let elemSize = 0;
+  if (proto === __ksTaProtoF32) { kind = 1; elemSize = 4; }
+  else if (proto === __ksTaProtoI32) { kind = 2; elemSize = 4; }
+  else if (proto === __ksTaProtoU8) { kind = 3; elemSize = 1; }
+  else if (proto === __ksTaProtoU32) { kind = 4; elemSize = 4; }
+  else if (proto === __ksTaProtoF64) { kind = 5; elemSize = 8; }
+  else if (proto === __ksTaProtoI8) { kind = 6; elemSize = 1; }
+  else if (proto === __ksTaProtoU16) { kind = 7; elemSize = 2; }
+  else if (proto === __ksTaProtoI16) { kind = 8; elemSize = 2; }
+  else if (proto === __ksTaProtoClamped) { kind = 9; elemSize = 1; }
+  else return false;
+  if (__ksReflectGetProto(proto) !== __ksTaProto) return false;
+  let buf = null;
+  try {
+    buf = __ksDirectCall(__ksTaBufferGet, obj);
+  } catch (e) {
+    return false;
+  }
+  if (buf === null || typeof buf !== "object") return false;
+  if (__ksIsProxy(buf)) return false;
+  if (__ksReflectGetProto(buf) !== __ksArrayBufferProto) return false;
+  if (__ksCallMaybe(__ksAbDetachedGet, buf) === true) return false;
+  if (__ksCallMaybe(__ksAbResizableGet, buf) === true) return false;
+  if (
+    __ksHasOwnFn(obj, "length") ||
+    __ksHasOwnFn(obj, "byteLength") ||
+    __ksHasOwnFn(obj, "byteOffset") ||
+    __ksHasOwnFn(proto, "length") ||
+    __ksHasOwnFn(proto, "byteLength") ||
+    __ksHasOwnFn(proto, "byteOffset")
+  ) {
+    return false;
+  }
+  const lp = __ksReflectGopd(__ksTaProto, "length");
+  const bp = __ksReflectGopd(__ksTaProto, "byteLength");
+  const op = __ksReflectGopd(__ksTaProto, "byteOffset");
+  if (
+    lp === undefined ||
+    lp.get !== __ksTaLengthGet ||
+    bp === undefined ||
+    bp.get !== __ksTaByteLengthGet ||
+    op === undefined ||
+    op.get !== __ksTaByteOffsetGet
+  ) {
+    return false;
+  }
+  __ksTaKind = kind;
+  __ksTaElemSize = elemSize;
+  __ksTaProtoCur = proto;
+  __ksTaBufCur = buf;
+  return true;
+}
+function __ksCheckTaSubarrayPristine(obj, kind, proto) {
+  if (__ksHasOwnFn(obj, "subarray") || __ksHasOwnFn(proto, "subarray")) return false;
+  const sd = __ksReflectGopd(__ksTaProto, "subarray");
+  if (
+    sd === undefined ||
+    !__ksHasOwnFn(sd, "value") ||
+    sd.value !== __ksOrigTaSubarray ||
+    typeof __ksOrigTaSubarray !== "function"
+  ) {
+    return false;
+  }
+  if (__ksHasOwnFn(obj, "constructor")) return false;
+  const cd = __ksReflectGopd(proto, "constructor");
+  const expectedCtor = __ksTaCtors[kind];
+  if (
+    cd === undefined ||
+    !__ksHasOwnFn(cd, "value") ||
+    cd.value !== expectedCtor ||
+    typeof expectedCtor !== "function"
+  ) {
+    return false;
+  }
+  if (__ksHasOwnFn(expectedCtor, __ksSymSpecies)) return false;
+  if (__ksReflectGetProto(expectedCtor) !== __ksTaCtorBase) return false;
+  const sp = __ksReflectGopd(__ksTaCtorBase, __ksSymSpecies);
+  if (
+    sp === undefined ||
+    !__ksHasOwnFn(sp, "get") ||
+    sp.get !== __ksOrigTaSpeciesGet ||
+    typeof __ksOrigTaSpeciesGet !== "function"
+  ) {
+    return false;
+  }
+  return true;
+}
+function __ksCheckTaSetPristine(obj, proto) {
+  if (__ksHasOwnFn(obj, "set") || __ksHasOwnFn(proto, "set")) return false;
+  const sd = __ksReflectGopd(__ksTaProto, "set");
+  if (
+    sd === undefined ||
+    !__ksHasOwnFn(sd, "value") ||
+    sd.value !== __ksOrigTaSet ||
+    typeof __ksOrigTaSet !== "function"
+  ) {
+    return false;
+  }
+  return true;
+}
+function __ksPackTaSnapshot(meta, obj, kind, len, bufId) {
+  let mem = getUint32ArrayMemory0();
+  const base = __ksScratchBufIdx();
+  if (bufId === 0 || base + len * 2 > mem.length) {
+    mem[meta + 7] = 0;
+    mem[meta + 8] = 0;
+    return;
+  }
+  const f64 = __ksScratchF64();
+  if (f64 !== null && f64.length >= len && typeof __ksOrigTaSet === "function") {
+    __ksDirectCall(__ksOrigTaSet, f64, obj);
+  } else {
+    for (let i = 0; i < len; i++) {
+      __ksF64Bits[0] = obj[i];
+      mem[base + i * 2] = __ksF64Words[0];
+      mem[base + i * 2 + 1] = __ksF64Words[1];
+    }
+  }
+  mem = getUint32ArrayMemory0();
+  mem[meta + 7] = bufId;
+  mem[meta + 8] = (kind | (len << 8)) >>> 0;
+}
+function __ksTaBail(meta) {
+  const mem = getUint32ArrayMemory0();
+  mem[meta + 4] = 0;
+  mem[meta + 7] = 0;
+  mem[meta + 8] = 0;
+  mem[meta + 9] = 2;
+  return undefined;
+}
+function __ksTaSetBail(meta) {
+  const mem = getUint32ArrayMemory0();
+  mem[meta + 4] = 0;
+  mem[meta + 7] = 0;
+  mem[meta + 8] = 0;
+  return 2;
+}
+function __ks_v8_ta_subarray(slot, a0, a1, hasEnd, preSlot, preWeak) {
+  slot = slot >>> 0;
+  const meta = __ksMetaIdx();
+  let mem = getUint32ArrayMemory0();
+  mem[meta + 9] = 0;
+  mem[meta + 4] = 0;
+  let obj;
+  let kind = 0;
+  let proto = null;
+  let buf = null;
+  try {
+    obj = __ksV8Mirror[slot];
+    if (!__ksCheckPristineTa(obj)) {
+      __ksTaScratchClear();
+      return __ksTaBail(meta);
+    }
+    kind = __ksTaKind;
+    proto = __ksTaProtoCur;
+    buf = __ksTaBufCur;
+    __ksTaScratchClear();
+    if (!__ksCheckTaSubarrayPristine(obj, kind, proto)) {
+      return __ksTaBail(meta);
+    }
+  } catch (e) {
+    __ksTaScratchClear();
+    return __ksTaBail(meta);
+  }
+  let v;
+  try {
+    v = hasEnd
+      ? __ksDirectCall(__ksOrigTaSubarray, obj, a0, a1)
+      : __ksDirectCall(__ksOrigTaSubarray, obj, a0);
+  } catch (e) {
+    __ksHostVal = e;
+    mem = getUint32ArrayMemory0();
+    mem[meta + 4] = 1;
+    mem[meta + 9] = 3;
+    return undefined;
+  }
+  try {
+    const ps = preSlot >>> 0;
+    if (ps === __ksPureCtorSlot) __ksPureCtorEpoch = 0;
+    __ksV8MirrorGenBump(ps);
+    __ksV8Mirror[ps] = v;
+    __ksV8MirrorSlots.set(v, ps);
+    __ksV8BoaCache.set(v, preWeak);
+    let vLen = __ksDirectCall(__ksTaLengthGet, v);
+    if (vLen !== (vLen | 0) || vLen < 0) vLen = 0;
+    if (vLen >= 1 && vLen <= 256) {
+      __ksPackTaSnapshot(meta, v, kind, vLen, __ksBufId(buf));
+    } else {
+      mem = getUint32ArrayMemory0();
+      mem[meta + 7] = 0;
+      mem[meta + 8] = 0;
+    }
+  } catch (e) {
+    mem = getUint32ArrayMemory0();
+    mem[meta + 7] = 0;
+    mem[meta + 8] = 0;
+  }
+  mem = getUint32ArrayMemory0();
+  mem[meta + 4] = 0;
+  mem[meta + 9] = 1;
+  return v;
+}
+function __ks_v8_ta_set(dstSlot, srcSlot, offset, hasOffset) {
+  dstSlot = dstSlot >>> 0;
+  srcSlot = srcSlot >>> 0;
+  const meta = __ksMetaIdx();
+  let mem = getUint32ArrayMemory0();
+  mem[meta + 4] = 0;
+  let dst;
+  let dstKind = 0;
+  let dstProto = null;
+  let dstBuf = null;
+  let src;
+  try {
+    dst = __ksV8Mirror[dstSlot];
+    if (!__ksCheckPristineTa(dst)) {
+      __ksTaScratchClear();
+      return __ksTaSetBail(meta);
+    }
+    dstKind = __ksTaKind;
+    dstProto = __ksTaProtoCur;
+    dstBuf = __ksTaBufCur;
+    __ksTaScratchClear();
+    if (!__ksCheckTaSetPristine(dst, dstProto)) {
+      return __ksTaSetBail(meta);
+    }
+    src = __ksV8Mirror[srcSlot];
+    if (!__ksCheckPristineTa(src)) {
+      __ksTaScratchClear();
+      return __ksTaSetBail(meta);
+    }
+    __ksTaScratchClear();
+  } catch (e) {
+    __ksTaScratchClear();
+    return __ksTaSetBail(meta);
+  }
+  let dstLen = 0;
+  try {
+    dstLen = __ksDirectCall(__ksTaLengthGet, dst);
+    if (dstLen !== (dstLen | 0) || dstLen < 0) dstLen = 0;
+  } catch (e) {
+    return __ksTaSetBail(meta);
+  }
+  try {
+    if (hasOffset) __ksDirectCall(__ksOrigTaSet, dst, src, offset);
+    else __ksDirectCall(__ksOrigTaSet, dst, src);
+  } catch (e) {
+    __ksHostVal = e;
+    mem = getUint32ArrayMemory0();
+    mem[meta + 4] = 1;
+    return 3;
+  }
+  try {
+    if (dstLen >= 1 && dstLen <= 256) {
+      __ksPackTaSnapshot(meta, dst, dstKind, dstLen, __ksBufId(dstBuf));
+    } else {
+      mem = getUint32ArrayMemory0();
+      mem[meta + 7] = 0;
+      mem[meta + 8] = 0;
+    }
+  } catch (e) {
+    mem = getUint32ArrayMemory0();
+    mem[meta + 7] = 0;
+    mem[meta + 8] = 0;
+  }
+  mem = getUint32ArrayMemory0();
+  mem[meta + 4] = 0;
+  return 1;
 }
 function __ks_v8_index_snapshot(slot) {
   slot = slot >>> 0;
@@ -10121,6 +10474,8 @@ console.log("[build-wasm] post-pass: direct Boa bridge imports");
       "__ks_v8_index_snapshot",
       "__ks_v8_index_flush",
       "__ks_v8_ta_writeback",
+      "__ks_v8_ta_subarray",
+      "__ks_v8_ta_set",
       "__ks_v8_arr_writeback",
       "__ks_v8_enum_snapshot",
       "__ks_v8_instanceof",

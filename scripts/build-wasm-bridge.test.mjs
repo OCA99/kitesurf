@@ -85,6 +85,8 @@ function loadBridgePreamble(options = {}) {
     "__ks_v8_index_snapshot",
     "__ks_v8_index_flush",
     "__ks_v8_ta_writeback",
+    "__ks_v8_ta_subarray",
+    "__ks_v8_ta_set",
     "__ks_v8_arr_writeback",
     "__ks_v8_enum_snapshot",
     "__ks_v8_has_id",
@@ -151,6 +153,7 @@ function loadBridgePreamble(options = {}) {
     "__ksBridgeTrapSet",
     "__ksBridgeTrapHas",
     "__ksShellSelf",
+    "__ksAttachShellLease",
     "__ks_bridge_tramp_shims",
     "__ks_bridge_proxy_traps",
     "__ksBoaLease",
@@ -8795,4 +8798,436 @@ test("handle unwrap key always returns the handle and never enters key caches", 
   assert.equal(env.__ksBridgeTrapGet(shell, magic, recv), handle);
   assert.equal(env.__ksBridgeTrapGet(shell, magic, undefined), handle);
   assert.equal(lease.valsByKey[magic], undefined);
+});
+
+test("__ks_v8_ta_subarray pristine views pin, pack elements and mark ran=0", () => {
+  const { env, state } = loadBridgePreamble();
+  assert.equal(state.proxyTrackingActive, true);
+  const bytes = new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80]);
+  env.__ks_v8_mirror_set(3, bytes);
+  const preSlot = 9;
+  const preWeak = 2 * U32 + 11;
+  const view = env.__ks_v8_ta_subarray(3, 2, 6, 1, preSlot, preWeak);
+  assert.ok(view instanceof Uint8Array);
+  assert.deepEqual([...view], [30, 40, 50, 60]);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+  assert.equal(state.memory[HOST_META_IDX + 9], 1);
+  assert.equal(env.__ksV8Mirror[preSlot], view);
+  assert.equal(env.__ksV8MirrorSlots.get(view), preSlot);
+  assert.equal(env.__ksV8BoaCache.get(view), preWeak);
+  assert.equal(state.memory[HOST_META_IDX + 8], 3 | (4 << 8));
+  assert.notEqual(state.memory[HOST_META_IDX + 7], 0);
+  assert.deepEqual(
+    [...new Float64Array(state.memory.buffer, state.scratchOffset, 4)],
+    [30, 40, 50, 60],
+  );
+
+  const noEnd = env.__ks_v8_ta_subarray(3, 5, 0, 0, 10, 2 * U32 + 12);
+  assert.deepEqual([...noEnd], [60, 70, 80]);
+  assert.equal(state.memory[HOST_META_IDX + 8], 3 | (3 << 8));
+  assert.deepEqual(
+    [...new Float64Array(state.memory.buffer, state.scratchOffset, 3)],
+    [60, 70, 80],
+  );
+
+  const f32 = new Float32Array([1.5, -2.25, 3.5]);
+  env.__ks_v8_mirror_set(4, f32);
+  const f32View = env.__ks_v8_ta_subarray(4, 1, 3, 1, 11, 2 * U32 + 13);
+  assert.ok(f32View instanceof Float32Array);
+  assert.deepEqual([...f32View], [-2.25, 3.5]);
+  assert.equal(state.memory[HOST_META_IDX + 8], 1 | (2 << 8));
+  assert.deepEqual(
+    [...new Float64Array(state.memory.buffer, state.scratchOffset, 2)],
+    [-2.25, 3.5],
+  );
+});
+
+test("__ks_v8_ta_subarray bails cleanly on patched intrinsics, proxies and detached buffers", () => {
+  const { env, state } = loadBridgePreamble();
+  assert.equal(state.proxyTrackingActive, true);
+  const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+  const taCtorBase = Object.getPrototypeOf(Uint8Array);
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+  env.__ks_v8_mirror_set(1, bytes);
+  const scratch = new Float64Array(state.memory.buffer, state.scratchOffset, 4);
+  const assertBail = (preSlot, label) => {
+    scratch[0] = 777;
+    state.memory[HOST_META_IDX + 7] = 555;
+    state.memory[HOST_META_IDX + 8] = 555;
+    const v = env.__ks_v8_ta_subarray(1, 0, 2, 1, preSlot, 2 * U32 + preSlot);
+    assert.equal(v, undefined, label);
+    assert.equal(state.memory[HOST_META_IDX + 9], 2, label);
+    assert.equal(state.memory[HOST_META_IDX + 4], 0, label);
+    assert.equal(state.memory[HOST_META_IDX + 7], 0, label);
+    assert.equal(state.memory[HOST_META_IDX + 8], 0, label);
+    assert.equal(env.__ksV8Mirror[preSlot], undefined, label);
+    assert.equal(scratch[0], 777, label);
+  };
+
+  const ok = env.__ks_v8_ta_subarray(1, 0, 2, 1, 2, 2 * U32 + 2);
+  assert.ok(ok instanceof Uint8Array);
+  assert.deepEqual([...ok], [1, 2]);
+  env.__ksV8Mirror[2] = undefined;
+
+  const savedSub = Object.getOwnPropertyDescriptor(taProto, "subarray");
+  let patchedCalls = 0;
+  Object.defineProperty(taProto, "subarray", {
+    value: function () {
+      patchedCalls += 1;
+      return new Uint8Array(2);
+    },
+    configurable: true,
+    writable: true,
+  });
+  try {
+    assertBail(3, "patched subarray");
+    assert.equal(patchedCalls, 0);
+  } finally {
+    Object.defineProperty(taProto, "subarray", savedSub);
+  }
+
+  let getterCalls = 0;
+  const withGetter = new Uint8Array([1, 2, 3]);
+  Object.defineProperty(withGetter, "subarray", {
+    configurable: true,
+    get() {
+      getterCalls += 1;
+      return taProto.subarray;
+    },
+  });
+  env.__ks_v8_mirror_set(1, withGetter);
+  assertBail(4, "own subarray getter");
+  assert.equal(getterCalls, 0);
+
+  const savedCtor = Object.getOwnPropertyDescriptor(Uint8Array.prototype, "constructor");
+  Object.defineProperty(Uint8Array.prototype, "constructor", {
+    value: function Fake() {},
+    configurable: true,
+    writable: true,
+  });
+  try {
+    env.__ks_v8_mirror_set(1, bytes);
+    assertBail(5, "patched constructor");
+  } finally {
+    Object.defineProperty(Uint8Array.prototype, "constructor", savedCtor);
+  }
+
+  let ctorGetter = 0;
+  const ownCtor = new Uint8Array([1, 2]);
+  Object.defineProperty(ownCtor, "constructor", {
+    configurable: true,
+    get() {
+      ctorGetter += 1;
+      return Uint8Array;
+    },
+  });
+  env.__ks_v8_mirror_set(1, ownCtor);
+  assertBail(6, "own constructor getter");
+  assert.equal(ctorGetter, 0);
+
+  let speciesCalls = 0;
+  Object.defineProperty(Uint8Array, Symbol.species, {
+    configurable: true,
+    get() {
+      speciesCalls += 1;
+      return Uint8Array;
+    },
+  });
+  try {
+    env.__ks_v8_mirror_set(1, bytes);
+    assertBail(7, "own constructor species");
+    assert.equal(speciesCalls, 0);
+  } finally {
+    delete Uint8Array[Symbol.species];
+  }
+
+  const savedSpecies = Object.getOwnPropertyDescriptor(taCtorBase, Symbol.species);
+  Object.defineProperty(taCtorBase, Symbol.species, {
+    configurable: true,
+    get() {
+      speciesCalls += 1;
+      return Uint8Array;
+    },
+  });
+  try {
+    env.__ks_v8_mirror_set(1, bytes);
+    assertBail(8, "shared constructor species");
+    assert.equal(speciesCalls, 0);
+  } finally {
+    Object.defineProperty(taCtorBase, Symbol.species, savedSpecies);
+  }
+
+  let trapCalls = 0;
+  const proxy = new env.__ksProxyWrapper(bytes, {
+    get(t, k) {
+      trapCalls += 1;
+      return t[k];
+    },
+    getPrototypeOf(t) {
+      trapCalls += 1;
+      return Object.getPrototypeOf(t);
+    },
+    getOwnPropertyDescriptor(t, k) {
+      trapCalls += 1;
+      return Object.getOwnPropertyDescriptor(t, k);
+    },
+    has(t, k) {
+      trapCalls += 1;
+      return k in t;
+    },
+  });
+  env.__ks_v8_mirror_set(1, proxy);
+  assertBail(9, "proxy typed array");
+  assert.equal(trapCalls, 0);
+
+  const detachedBuf = new ArrayBuffer(16);
+  const detached = new Uint8Array(detachedBuf);
+  structuredClone(detachedBuf, { transfer: [detachedBuf] });
+  env.__ks_v8_mirror_set(1, detached);
+  assertBail(10, "detached buffer");
+
+  let lenGetter = 0;
+  const ownLength = new Uint8Array([1, 2]);
+  Object.defineProperty(ownLength, "length", {
+    configurable: true,
+    get() {
+      lenGetter += 1;
+      return 2;
+    },
+  });
+  env.__ks_v8_mirror_set(1, ownLength);
+  assertBail(11, "own length getter");
+  assert.equal(lenGetter, 0);
+});
+
+test("__ks_v8_ta_set pristine views copy, re-snapshot dst and mark ran=0", () => {
+  const { env, state } = loadBridgePreamble();
+  const bytes = new Uint8Array(40);
+  for (let i = 0; i < 40; i++) bytes[i] = i;
+  env.__ks_v8_mirror_set(1, bytes);
+  const view = bytes.subarray(0, 32);
+  const src = bytes.subarray(24, 32);
+  env.__ks_v8_mirror_set(2, view);
+  env.__ks_v8_mirror_set(3, src);
+  assert.equal(env.__ks_v8_ta_set(2, 3, 16, 1), 1);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+  assert.equal(state.memory[HOST_META_IDX + 8], 3 | (32 << 8));
+  assert.notEqual(state.memory[HOST_META_IDX + 7], 0);
+  for (let i = 0; i < 8; i++) assert.equal(view[i + 16], 24 + i);
+  const scratch = new Float64Array(state.memory.buffer, state.scratchOffset, 32);
+  for (let i = 0; i < 32; i++) assert.equal(scratch[i], view[i]);
+
+  const dst = new Uint16Array([0, 0, 0, 0]);
+  const src16 = new Uint16Array([7, 8]);
+  env.__ks_v8_mirror_set(4, dst);
+  env.__ks_v8_mirror_set(5, src16);
+  assert.equal(env.__ks_v8_ta_set(4, 5, 0, 0), 1);
+  assert.deepEqual([...dst], [7, 8, 0, 0]);
+  assert.equal(state.memory[HOST_META_IDX + 8], 7 | (4 << 8));
+  const scratch16 = new Float64Array(state.memory.buffer, state.scratchOffset, 4);
+  assert.deepEqual([...scratch16], [7, 8, 0, 0]);
+
+  const before = [...view];
+  assert.equal(env.__ks_v8_ta_set(2, 3, 30, 1), 3);
+  assert.equal(state.memory[HOST_META_IDX + 4], 1);
+  const err = env.__ks_host_take_val();
+  assert.ok(err instanceof RangeError);
+  assert.deepEqual([...view], before);
+});
+
+test("__ks_v8_ta_set copies aliased subarray views sharing one buffer id", () => {
+  const { env, state } = loadBridgePreamble();
+  const bytes = new Uint8Array(96);
+  for (let i = 0; i < 96; i++) bytes[i] = i;
+  env.__ks_v8_mirror_set(1, bytes);
+  const view = env.__ks_v8_ta_subarray(1, 0, 64, 1, 2, 2 * U32 + 2);
+  const viewBufId = state.memory[HOST_META_IDX + 7];
+  const src = env.__ks_v8_ta_subarray(1, 64, 80, 1, 3, 2 * U32 + 3);
+  const srcBufId = state.memory[HOST_META_IDX + 7];
+  assert.notEqual(viewBufId, 0);
+  assert.equal(viewBufId, srcBufId);
+  assert.equal(env.__ks_v8_ta_set(2, 3, 16, 1), 1);
+  assert.equal(state.memory[HOST_META_IDX + 7], viewBufId);
+  assert.equal(state.memory[HOST_META_IDX + 8], 3 | (64 << 8));
+  const expected = Array.from({ length: 16 }, (_, i) => 64 + i);
+  assert.deepEqual([...bytes.subarray(16, 32)], expected);
+  assert.deepEqual([...view.subarray(16, 32)], expected);
+  const scratch = new Float64Array(state.memory.buffer, state.scratchOffset, 64);
+  for (let i = 0; i < 64; i++) assert.equal(scratch[i], view[i]);
+});
+
+test("__ks_v8_ta_set bails cleanly on patched set and proxies", () => {
+  const { env, state } = loadBridgePreamble();
+  assert.equal(state.proxyTrackingActive, true);
+  const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+  const makeViews = () => {
+    const dst = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const src = new Uint8Array([9, 10]);
+    return [dst, src];
+  };
+  let views = makeViews();
+  let dst = views[0];
+  let src = views[1];
+  env.__ks_v8_mirror_set(1, dst);
+  env.__ks_v8_mirror_set(2, src);
+  const scratch = new Float64Array(state.memory.buffer, state.scratchOffset, 8);
+  const assertBail = (label) => {
+    scratch[0] = 777;
+    state.memory[HOST_META_IDX + 7] = 555;
+    state.memory[HOST_META_IDX + 8] = 555;
+    const before = [...dst];
+    assert.equal(env.__ks_v8_ta_set(1, 2, 2, 1), 2, label);
+    assert.equal(state.memory[HOST_META_IDX + 4], 0, label);
+    assert.equal(state.memory[HOST_META_IDX + 7], 0, label);
+    assert.equal(state.memory[HOST_META_IDX + 8], 0, label);
+    assert.equal(scratch[0], 777, label);
+    assert.deepEqual([...dst], before, label);
+  };
+
+  assert.equal(env.__ks_v8_ta_set(1, 2, 2, 1), 1);
+  assert.deepEqual([...dst], [1, 2, 9, 10, 5, 6, 7, 8]);
+
+  const savedSet = Object.getOwnPropertyDescriptor(taProto, "set");
+  let patchedCalls = 0;
+  Object.defineProperty(taProto, "set", {
+    value: function () {
+      patchedCalls += 1;
+      return undefined;
+    },
+    configurable: true,
+    writable: true,
+  });
+  try {
+    views = makeViews();
+    dst = views[0];
+    src = views[1];
+    env.__ks_v8_mirror_set(1, dst);
+    env.__ks_v8_mirror_set(2, src);
+    assertBail("patched set");
+    assert.equal(patchedCalls, 0);
+  } finally {
+    Object.defineProperty(taProto, "set", savedSet);
+  }
+
+  let setterGetterCalls = 0;
+  views = makeViews();
+  dst = views[0];
+  src = views[1];
+  Object.defineProperty(dst, "set", {
+    configurable: true,
+    get() {
+      setterGetterCalls += 1;
+      return savedSet.value;
+    },
+  });
+  env.__ks_v8_mirror_set(1, dst);
+  env.__ks_v8_mirror_set(2, src);
+  assertBail("own set getter");
+  assert.equal(setterGetterCalls, 0);
+
+  let trapCalls = 0;
+  views = makeViews();
+  dst = views[0];
+  src = views[1];
+  const dstProxy = new env.__ksProxyWrapper(dst, {
+    get(t, k) {
+      trapCalls += 1;
+      return t[k];
+    },
+    getPrototypeOf(t) {
+      trapCalls += 1;
+      return Object.getPrototypeOf(t);
+    },
+  });
+  env.__ks_v8_mirror_set(1, dstProxy);
+  env.__ks_v8_mirror_set(2, src);
+  assertBail("proxy dst");
+  assert.equal(trapCalls, 0);
+
+  const srcProxy = new env.__ksProxyWrapper(src, {
+    get(t, k) {
+      trapCalls += 1;
+      return t[k];
+    },
+    getPrototypeOf(t) {
+      trapCalls += 1;
+      return Object.getPrototypeOf(t);
+    },
+  });
+  env.__ks_v8_mirror_set(1, dst);
+  env.__ks_v8_mirror_set(2, srcProxy);
+  assertBail("proxy src");
+  assert.equal(trapCalls, 0);
+});
+
+test("accessor fast-path trap plans serve get and set without crossings and retry cleanly", () => {
+  const { env, state } = loadPlanEnv();
+  state.memory[LEASE_EPOCH_IDX] = 5;
+  const handle = 41;
+  const shell = targetForHandle(env, handle);
+  env.__ks_v8_key_set(1, "x");
+  const xKey = internKeyId(env, "x");
+  const lease = env.__ksLeaseEnsure(handle);
+  assert.ok(lease);
+  assert.equal(lease.epoch, 5);
+  lease.flags = {};
+  lease.vals = {};
+  const attached = env.__ksAttachShellLease(shell, handle, undefined);
+  assert.equal(attached, lease);
+  const epoch = 5;
+  const makePlan = (value, flags = 0) => {
+    writeSmallPlan(state, {
+      regCount: 1,
+      consts: [value],
+      flags,
+      steps: [
+        [2, 0, 0, 0],
+        [37, 0, 0, 0],
+      ],
+    });
+    const plan = env.__ksDecodeSmallPlan(epoch);
+    assert.ok(plan);
+    return plan;
+  };
+  lease.accGet = {};
+  lease.accSet = {};
+  lease.flags[xKey] = 128;
+  lease.accGet[xKey] = makePlan(42);
+  state.calls.length = 0;
+  assert.equal(env.__ksBridgeTrapGet(shell, "x", undefined), 42);
+  assert.equal(state.calls.filter((c) => c.name === "shimGetId").length, 0);
+
+  lease.accSet[xKey] = makePlan(0);
+  state.calls.length = 0;
+  assert.equal(env.__ksBridgeTrapSet(shell, "x", 17, undefined), true);
+  assert.equal(state.calls.filter((c) => c.name === "shimSetId").length, 0);
+  assert.equal(state.calls.filter((c) => c.name === "shimSet").length, 0);
+
+  const staleGet = makePlan(42, 4);
+  staleGet.envEpoch = epoch + 1;
+  lease.accGet[xKey] = staleGet;
+  lease.flags[xKey] = 128;
+  let gets = 0;
+  state.fns.shimGetId = () => {
+    gets += 1;
+    setLeaseFlags(state, 1024 | 32);
+    return 7;
+  };
+  assert.equal(env.__ksBridgeTrapGet(shell, "x", undefined), 7);
+  assert.equal(gets, 1);
+  assert.equal(lease.accGet[xKey], undefined);
+
+  const staleSet = makePlan(0, 4);
+  staleSet.envEpoch = epoch + 1;
+  lease.accSet[xKey] = staleSet;
+  lease.flags[xKey] = 128;
+  let sets = 0;
+  state.fns.shimSetId = () => {
+    sets += 1;
+    return 1;
+  };
+  state.calls.length = 0;
+  assert.equal(env.__ksBridgeTrapSet(shell, "x", 23, undefined), true);
+  assert.equal(sets, 1);
+  assert.equal(lease.accSet[xKey], undefined);
 });
