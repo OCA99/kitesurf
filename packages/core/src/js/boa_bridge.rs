@@ -1595,7 +1595,15 @@ fn prop_lease_prepare(slot: u32, key_id: u32) {
     }
 }
 
-fn prop_lease_record(slot: u32, key_id: u32, flags: u8, holder_slot: u32, val: LeaseVal) -> bool {
+fn prop_lease_record_table(
+    table: &PropLeaseTable,
+    epoch: u32,
+    slot: u32,
+    key_id: u32,
+    flags: u8,
+    holder_slot: u32,
+    val: LeaseVal,
+) -> bool {
     const SEED_MARK: u32 = 0x8000_0000;
     const SEED_SLOT_WORD: usize = 1 + 7 * CONSTRUCT_ENTRY_WORDS;
     const SEED_KEY_WORD: usize = SEED_SLOT_WORD + 1;
@@ -1613,7 +1621,6 @@ fn prop_lease_record(slot: u32, key_id: u32, flags: u8, holder_slot: u32, val: L
     } else {
         None
     };
-    let epoch = boa_to_v8_epoch();
     if epoch == 0 {
         return false;
     }
@@ -1631,12 +1638,8 @@ fn prop_lease_record(slot: u32, key_id: u32, flags: u8, holder_slot: u32, val: L
     } else {
         0
     };
-    let stored = PROP_LEASES.with(|cell| {
-        cell.borrow_mut()
-            .record(slot, key_id, flags, val, epoch, proto_epoch, key_gen, holder_slot)
-    });
+    let stored = table.record(slot, key_id, flags, val, epoch, proto_epoch, key_gen, holder_slot);
     if stored {
-        mark_positive_lease_live();
         if flags & PROP_FLAG_INHERITED != 0 {
             mark_proto_cache_live();
             BOA_TO_V8_STATE.with(|c| c.set(c.get() | BOA_STATE_INHERITED));
@@ -1684,11 +1687,8 @@ fn prop_lease_record(slot: u32, key_id: u32, flags: u8, holder_slot: u32, val: L
                     },
                     _ => continue,
                 };
-                let ready = PROP_LEASES.with(|cell| {
-                    let table = cell.borrow();
-                    !table.contains(slot, seed_key, epoch)
-                        && !table.needs_flush_for(slot, seed_key, epoch)
-                });
+                let ready = !table.contains(slot, seed_key, epoch)
+                    && !table.needs_flush_for(slot, seed_key, epoch);
                 if !ready {
                     continue;
                 }
@@ -1702,7 +1702,9 @@ fn prop_lease_record(slot: u32, key_id: u32, flags: u8, holder_slot: u32, val: L
                 if w1 & 64 != 0 {
                     seed_flags |= BOA_LEASE_CONFIGURABLE;
                 }
-                prop_lease_record(
+                prop_lease_record_table(
+                    table,
+                    epoch,
                     slot,
                     seed_key,
                     prop_flags_from_lease(seed_flags),
@@ -1711,6 +1713,17 @@ fn prop_lease_record(slot: u32, key_id: u32, flags: u8, holder_slot: u32, val: L
                 );
             }
         }
+    }
+    stored
+}
+
+fn prop_lease_record(slot: u32, key_id: u32, flags: u8, holder_slot: u32, val: LeaseVal) -> bool {
+    let epoch = boa_to_v8_epoch();
+    let stored = PROP_LEASES.with(|cell| {
+        prop_lease_record_table(cell.borrow(), epoch, slot, key_id, flags, holder_slot, val)
+    });
+    if stored {
+        mark_positive_lease_live();
     }
     stored
 }
@@ -1900,26 +1913,29 @@ fn prop_lease_try_negative(
         return Ok(Some(BoaValue::from(r)));
     }
     let (tag, meta_handle) = load_host_ret_meta();
-    match tag {
+    let value = match tag {
+        HOST_TAG_UNDEFINED => Some(BoaValue::undefined()),
+        HOST_TAG_NULL => Some(BoaValue::null()),
+        HOST_TAG_FALSE => Some(BoaValue::from(false)),
+        HOST_TAG_TRUE => Some(BoaValue::from(true)),
         HOST_TAG_CACHED_STR => {
             let id = meta_handle as u32;
-            let value = if let Some(s) = cached_boa_string(id) {
-                BoaValue::from(s)
-            } else {
-                host_take_cached_string(id)
-            };
-            return Ok(Some(value));
+            Some(
+                cached_boa_string(id)
+                    .map(BoaValue::from)
+                    .unwrap_or_else(|| host_take_cached_string(id)),
+            )
         }
-        HOST_TAG_WEAK_BOA if !CC_ACTIVE.with(Cell::get) => {
-            let value = if let Some(o) = weak_boa_get(meta_handle) {
-                o.into()
-            } else {
-                host_take_weak_boa(meta_handle, ctx)
-            };
-            maybe_drain_v8_releases();
-            return Ok(Some(value));
-        }
-        _ => {}
+        HOST_TAG_WEAK_BOA if !CC_ACTIVE.with(Cell::get) => Some(
+            weak_boa_get(meta_handle)
+                .map(Into::into)
+                .unwrap_or_else(|| host_take_weak_boa(meta_handle, ctx)),
+        ),
+        _ => None,
+    };
+    if let Some(value) = value {
+        maybe_drain_v8_releases();
+        return Ok(Some(value));
     }
     host_call_finish_get(r, Some(key_js), handle, target, ctx).map(Some)
 }
@@ -3546,7 +3562,8 @@ fn flush_dirty_boa_to_v8_before_invalidate() {
 }
 
 // HAS-only leases skip value/proto invalidation work: only their epoch must advance.
-#[inline]
+#[cold]
+#[inline(never)]
 fn post_v8_lease_invalidate(non_live: u16) {
     if non_live == BOA_STATE_HAS {
         invalidate_has_leases();
@@ -5062,7 +5079,7 @@ fn drain_cc_weak(pending: &[u64]) {
     cc_sync_active();
 }
 
-#[inline]
+#[inline(always)]
 fn maybe_drain_v8_releases() {
     if V8_RELEASE_PENDING.with(Cell::get) {
         drain_v8_releases();
@@ -5071,6 +5088,7 @@ fn maybe_drain_v8_releases() {
 
 // Out of line: the common empty-queue check is two loads, and inlining the drains put their
 // slab borrow and unwind paths in every bridge frame.
+#[cold]
 #[inline(never)]
 fn drain_v8_releases() {
     if !V8_RELEASE_PENDING.with(Cell::get) {
@@ -9859,14 +9877,34 @@ fn finish_host_call_method_result(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
-    if r.is_nan() && host_slot_miss() {
-        return host_trap_call_method_general(handle, key_js, args, ctx);
-    }
     if !r.is_nan() {
         maybe_drain_v8_releases();
         return Ok(BoaValue::new(r));
     }
-    finish_host_call_method(r, ctx)
+    let (tag, meta_handle) = load_host_ret_meta();
+    let value = match tag {
+        HOST_TAG_THROW => return Err(v8_error_to_boa(__ks_host_take_val(), ctx)),
+        HOST_TAG_NOT_CALLABLE if meta_handle == HOST_SLOT_MISS_MAGIC => {
+            return host_trap_call_method_general(handle, key_js, args, ctx);
+        }
+        HOST_TAG_NOT_CALLABLE => return Err(not_callable_error()),
+        HOST_TAG_UNDEFINED => BoaValue::undefined(),
+        HOST_TAG_NULL => BoaValue::null(),
+        HOST_TAG_FALSE => BoaValue::from(false),
+        HOST_TAG_TRUE => BoaValue::from(true),
+        HOST_TAG_CACHED_STR => {
+            let id = meta_handle as u32;
+            cached_boa_string(id)
+                .map(BoaValue::from)
+                .unwrap_or_else(|| host_take_cached_string(id))
+        }
+        HOST_TAG_WEAK_BOA if !CC_ACTIVE.with(Cell::get) => weak_boa_get(meta_handle)
+            .map(Into::into)
+            .unwrap_or_else(|| host_take_weak_boa(meta_handle, ctx)),
+        _ => decode_host_ret(tag, meta_handle, None, None, ctx),
+    };
+    maybe_drain_v8_releases();
+    Ok(value)
 }
 
 #[inline(never)]
@@ -10375,24 +10413,33 @@ fn record_construct_pack_and_hint(pre_slot: u32, ctor_slot: u32) {
     if prop_count > 4 {
         return;
     }
-    for i in 0..prop_count {
-        let base = 4 + i * 4;
-        let kid = BRIDGE_PLAN_BUF[base].load(Ordering::Relaxed);
-        let packed = BRIDGE_PLAN_BUF[base + 1].load(Ordering::Relaxed);
-        let tag = (packed & 0xff) as u8;
-        if kid == 0 || tag > LV_NUM {
-            continue;
-        }
-        let flags = (((packed >> 8) & 0xff) as u8)
-            & (PROP_FLAG_WRITABLE | PROP_FLAG_ENUMERABLE | PROP_FLAG_CONFIGURABLE);
-        let lo = BRIDGE_PLAN_BUF[base + 2].load(Ordering::Relaxed);
-        let hi = BRIDGE_PLAN_BUF[base + 3].load(Ordering::Relaxed);
-        let val = LeaseVal {
-            tag,
-            aux: 0,
-            bits: u64::from(lo) | (u64::from(hi) << 32),
-        };
-        if prop_lease_record(pre_slot, kid, flags, pre_slot, val) {
+    if prop_count > 0 {
+        let mut any = false;
+        PROP_LEASES.with(|cell| {
+            let table = cell.borrow();
+            for i in 0..prop_count {
+                let base = 4 + i * 4;
+                let kid = BRIDGE_PLAN_BUF[base].load(Ordering::Relaxed);
+                let packed = BRIDGE_PLAN_BUF[base + 1].load(Ordering::Relaxed);
+                let tag = (packed & 0xff) as u8;
+                if kid == 0 || tag > LV_NUM {
+                    continue;
+                }
+                let flags = (((packed >> 8) & 0xff) as u8)
+                    & (PROP_FLAG_WRITABLE | PROP_FLAG_ENUMERABLE | PROP_FLAG_CONFIGURABLE);
+                let lo = BRIDGE_PLAN_BUF[base + 2].load(Ordering::Relaxed);
+                let hi = BRIDGE_PLAN_BUF[base + 3].load(Ordering::Relaxed);
+                let val = LeaseVal {
+                    tag,
+                    aux: 0,
+                    bits: u64::from(lo) | (u64::from(hi) << 32),
+                };
+                any |= prop_lease_record_table(
+                    table, epoch, pre_slot, kid, flags, pre_slot, val,
+                );
+            }
+        });
+        if any {
             mark_positive_lease_live();
         }
     }
