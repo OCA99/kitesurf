@@ -159,6 +159,21 @@ pub(crate) struct V8ScalarPlan {
     pub(crate) ops: Vec<V8PlanOp>,
 }
 
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct PureCtorField {
+    pub(crate) key: Box<str>,
+    pub(crate) plan: V8ScalarPlan,
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct PureCtorPlan {
+    pub(crate) param_count: u8,
+    pub(crate) uses_math_imul: bool,
+    pub(crate) fields: Vec<PureCtorField>,
+}
+
 #[derive(Debug)]
 pub(crate) enum V8PlanExec {
     Value(BoaValue),
@@ -617,6 +632,519 @@ fn f64_to_i32_slow(x: f64) -> i32 {
         return 0;
     }
     x.trunc().rem_euclid(4294967296.0) as u32 as i32
+}
+
+const MAX_CTOR_PARAMS: usize = 3;
+
+#[allow(dead_code)]
+pub(crate) fn compile_pure_v8_ctor_plan(source: &str) -> Option<PureCtorPlan> {
+    if source.len() > MAX_SRC_LEN {
+        return None;
+    }
+    if source.bytes().any(|byte| byte == b'#' || byte == b'`') {
+        return None;
+    }
+    let mut parser = PureCtorParser::new(source);
+    parser.parse()?;
+    let param_len = parser.params.len();
+    let params_src = parser.params.join(", ");
+    let param_count = u8::try_from(param_len).ok()?;
+    let mut fields = Vec::with_capacity(parser.fields.len());
+    let mut uses_math_imul = false;
+    for (key, expr) in parser.fields {
+        let synth = format!("function ({params_src}) {{ return ({expr}); }}");
+        let plan = compile_v8_scalar_plan(&synth)?;
+        if usize::from(plan.param_count) != param_len || !is_pure_ctor_field_plan(&plan) {
+            return None;
+        }
+        uses_math_imul |= plan.uses_math_imul;
+        fields.push(PureCtorField { key, plan });
+    }
+    if fields.is_empty() || fields.len() > MAX_THIS_PROPS {
+        return None;
+    }
+    Some(PureCtorPlan {
+        param_count,
+        uses_math_imul,
+        fields,
+    })
+}
+
+fn is_pure_ctor_field_plan(plan: &V8ScalarPlan) -> bool {
+    plan.is_pure_num
+        && !plan.uses_this
+        && !plan.has_this_write
+        && plan.this_props.is_empty()
+        && plan.obj_props.is_empty()
+        && !plan.uses_str_slice
+        && !plan.has_call_param
+        && !plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::LoadArgLen { .. }))
+}
+
+#[allow(dead_code)]
+pub(crate) fn exec_pure_v8_ctor_plan(
+    plan: &PureCtorPlan,
+    args: &[BoaValue],
+    math_imul_ok: bool,
+) -> Option<[f64; MAX_THIS_PROPS]> {
+    if plan.uses_math_imul && !math_imul_ok {
+        return None;
+    }
+    if plan.fields.is_empty() || plan.fields.len() > MAX_THIS_PROPS {
+        return None;
+    }
+    for arg in args {
+        if !matches!(
+            arg.variant(),
+            JsVariant::Integer32(_) | JsVariant::Float64(_)
+        ) {
+            return None;
+        }
+    }
+    let mut out = [0.0f64; MAX_THIS_PROPS];
+    for (index, field) in plan.fields.iter().enumerate() {
+        let mut dummy = [0.0f64; MAX_THIS_PROPS];
+        let (value, dirty) = exec_v8_pure_num_plan(&field.plan, args, &mut dummy, 0, math_imul_ok)?;
+        if dirty != 0 {
+            return None;
+        }
+        out[index] = match value.variant() {
+            JsVariant::Integer32(int) => f64::from(int),
+            JsVariant::Float64(float) => float,
+            _ => return None,
+        };
+    }
+    Some(out)
+}
+
+struct PureCtorParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    params: Vec<&'a str>,
+    fields: Vec<(Box<str>, &'a str)>,
+}
+
+impl<'a> PureCtorParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            params: Vec::new(),
+            fields: Vec::new(),
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos + offset).copied()
+    }
+
+    fn starts_with(&self, text: &str) -> bool {
+        self.src[self.pos..].starts_with(text)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(byte) = self.peek() {
+            if is_pure_space(byte) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn read_ident_raw(&mut self) -> Option<&'a str> {
+        let first = self.peek()?;
+        if !is_ident_start(first) {
+            return None;
+        }
+        let start = self.pos;
+        self.pos += 1;
+        while let Some(byte) = self.peek() {
+            if is_ident_continue(byte) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        Some(&self.src[start..self.pos])
+    }
+
+    fn parse(&mut self) -> Option<()> {
+        self.skip_ws();
+        let keyword = self.read_ident_raw()?;
+        match keyword {
+            "class" => self.parse_class(),
+            "function" => self.parse_function(),
+            _ => None,
+        }?;
+        self.skip_ws();
+        if self.pos == self.bytes.len() {
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_class(&mut self) -> Option<()> {
+        self.skip_ws();
+        let class_name = self.read_ident_raw()?;
+        if !is_valid_binding_ident(class_name) {
+            return None;
+        }
+        self.skip_ws();
+        if self.peek() != Some(b'{') {
+            return None;
+        }
+        self.pos += 1;
+        let mut ctor_seen = false;
+        loop {
+            self.skip_class_trivia()?;
+            match self.peek() {
+                None => return None,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(_) => {}
+            }
+            let member = self.read_ident_raw()?;
+            if member == "static" || member == "async" {
+                return None;
+            }
+            let mut member_name = member;
+            let mut accessor = false;
+            if (member_name == "get" || member_name == "set")
+                && self.peek().is_some_and(is_pure_space)
+            {
+                self.skip_ws();
+                let acc_name = self.read_ident_raw()?;
+                if acc_name == "static" || acc_name == "async" || acc_name == "constructor" {
+                    return None;
+                }
+                member_name = acc_name;
+                accessor = true;
+            }
+            self.skip_ws();
+            if self.peek() != Some(b'(') {
+                return None;
+            }
+            if !accessor && member_name == "constructor" {
+                if ctor_seen {
+                    return None;
+                }
+                ctor_seen = true;
+                self.parse_params()?;
+                self.skip_ws();
+                if self.peek() != Some(b'{') {
+                    return None;
+                }
+                self.pos += 1;
+                self.parse_ctor_body()?;
+            } else {
+                self.skip_balanced(b'(', b')')?;
+                self.skip_ws();
+                if self.peek() != Some(b'{') {
+                    return None;
+                }
+                self.skip_balanced(b'{', b'}')?;
+            }
+        }
+        if ctor_seen {
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_function(&mut self) -> Option<()> {
+        self.skip_ws();
+        if self.peek() == Some(b'*') {
+            return None;
+        }
+        if self.peek().is_some_and(is_ident_start) {
+            let fn_name = self.read_ident_raw()?;
+            if !is_valid_binding_ident(fn_name) {
+                return None;
+            }
+            self.skip_ws();
+        }
+        if self.peek() != Some(b'(') {
+            return None;
+        }
+        self.parse_params()?;
+        self.skip_ws();
+        if self.peek() != Some(b'{') {
+            return None;
+        }
+        self.pos += 1;
+        self.parse_ctor_body()
+    }
+
+    fn parse_params(&mut self) -> Option<()> {
+        if self.peek() != Some(b'(') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b')') {
+            self.pos += 1;
+            return Some(());
+        }
+        loop {
+            self.skip_ws();
+            if self.params.len() >= MAX_CTOR_PARAMS {
+                return None;
+            }
+            if self.starts_with("...") || matches!(self.peek(), Some(b'{' | b'[')) {
+                return None;
+            }
+            let name = self.read_ident_raw()?;
+            if !is_valid_binding_ident(name) || name == "Math" {
+                return None;
+            }
+            if self.params.iter().any(|&param| param == name) {
+                return None;
+            }
+            self.params.push(name);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b')') {
+                        return None;
+                    }
+                }
+                Some(b')') => {
+                    self.pos += 1;
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_ctor_body(&mut self) -> Option<()> {
+        self.skip_ws();
+        if matches!(self.peek(), Some(b'"' | b'\'')) {
+            let quote = self.peek()?;
+            let rest = &self.src[self.pos + 1..];
+            if rest.starts_with("use strict") && rest.as_bytes().get(10) == Some(&quote) {
+                self.pos += 12;
+                self.skip_ws();
+                if self.peek() != Some(b';') {
+                    return None;
+                }
+                self.pos += 1;
+            }
+        }
+        loop {
+            self.skip_ws();
+            if self.peek().is_none() {
+                return None;
+            }
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                break;
+            }
+            if self.fields.len() >= MAX_THIS_PROPS {
+                return None;
+            }
+            let keyword = self.read_ident_raw()?;
+            if keyword != "this" {
+                return None;
+            }
+            self.skip_ws();
+            if self.peek() != Some(b'.') {
+                return None;
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let key = self.read_ident_raw()?;
+            if matches!(key, "__proto__" | "constructor" | "prototype") {
+                return None;
+            }
+            if self
+                .fields
+                .iter()
+                .any(|(existing, _)| existing.as_ref() == key)
+            {
+                return None;
+            }
+            self.skip_ws();
+            if self.peek() != Some(b'=') || matches!(self.peek_at(1), Some(b'=' | b'>')) {
+                return None;
+            }
+            self.pos += 1;
+            let start = self.pos;
+            let mut depth = 0usize;
+            let end = loop {
+                let byte = self.peek()?;
+                match byte {
+                    b'(' => {
+                        depth += 1;
+                        self.pos += 1;
+                    }
+                    b')' => {
+                        if depth == 0 {
+                            return None;
+                        }
+                        depth -= 1;
+                        self.pos += 1;
+                    }
+                    b';' | b'{' | b'}' | b'\'' | b'"' | b'`' | b'#' => {
+                        if depth != 0 || (byte != b';' && byte != b'}') {
+                            return None;
+                        }
+                        break self.pos;
+                    }
+                    _ => self.pos += 1,
+                }
+            };
+            let expr = self.src[start..end].trim();
+            self.fields.push((Box::from(key), expr));
+            match self.peek() {
+                Some(b';') => self.pos += 1,
+                Some(b'}') => {}
+                _ => return None,
+            }
+        }
+        if self.fields.is_empty() {
+            None
+        } else {
+            Some(())
+        }
+    }
+
+    fn skip_class_trivia(&mut self) -> Option<()> {
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(b';') => self.pos += 1,
+                Some(b'/') if self.peek_at(1) == Some(b'/') => {
+                    self.pos += 2;
+                    while let Some(byte) = self.peek() {
+                        self.pos += 1;
+                        if byte == b'\n' || byte == b'\r' {
+                            break;
+                        }
+                    }
+                }
+                Some(b'/') if self.peek_at(1) == Some(b'*') => {
+                    self.pos += 2;
+                    let mut closed = false;
+                    while let Some(byte) = self.peek() {
+                        if byte == b'*' && self.peek_at(1) == Some(b'/') {
+                            self.pos += 2;
+                            closed = true;
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                _ => return Some(()),
+            }
+        }
+    }
+
+    fn skip_string(&mut self, quote: u8) -> Option<()> {
+        if self.peek() != Some(quote) {
+            return None;
+        }
+        self.pos += 1;
+        while let Some(byte) = self.peek() {
+            if byte == b'\\' {
+                self.pos += 1;
+                self.peek()?;
+                self.pos += 1;
+                continue;
+            }
+            if byte == quote {
+                self.pos += 1;
+                return Some(());
+            }
+            if byte == b'\n' || byte == b'\r' {
+                return None;
+            }
+            self.pos += 1;
+        }
+        None
+    }
+
+    fn skip_balanced(&mut self, open: u8, close: u8) -> Option<()> {
+        let mut depth = 0usize;
+        while let Some(byte) = self.peek() {
+            if byte == b'\'' || byte == b'"' {
+                self.skip_string(byte)?;
+                continue;
+            }
+            if byte == b'/' {
+                match self.peek_at(1) {
+                    Some(b'/') => {
+                        self.pos += 2;
+                        while let Some(comment) = self.peek() {
+                            self.pos += 1;
+                            if comment == b'\n' || comment == b'\r' {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    Some(b'*') => {
+                        self.pos += 2;
+                        let mut closed = false;
+                        while let Some(comment) = self.peek() {
+                            if comment == b'*' && self.peek_at(1) == Some(b'/') {
+                                self.pos += 2;
+                                closed = true;
+                                break;
+                            }
+                            self.pos += 1;
+                        }
+                        if !closed {
+                            return None;
+                        }
+                        continue;
+                    }
+                    _ => return None,
+                }
+            }
+            if byte == open {
+                depth += 1;
+                self.pos += 1;
+                continue;
+            }
+            if byte == close {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                self.pos += 1;
+                if depth == 0 {
+                    return Some(());
+                }
+                continue;
+            }
+            self.pos += 1;
+        }
+        None
+    }
+}
+
+fn is_pure_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | 0x0b)
 }
 
 fn write_i32_ascii(value: i32, buffer: &mut [u8; 16]) -> u8 {
@@ -4275,5 +4803,239 @@ mod tests {
             .is_none(),
             "non-pure plan must be rejected by the pure executor"
         );
+    }
+
+    #[test]
+    fn pure_ctor_plan_compiles_and_executes_class_and_function() {
+        let mut ctx = Context::default();
+
+        let class_src = "class V8Class { constructor(a, b) { this.a = a; this.b = b; } total() { return (this.a * 3 + this.b * 7) | 0; } }";
+        let plan = compile_pure_v8_ctor_plan(class_src).expect("class plan");
+        assert_eq!(plan.param_count, 2);
+        assert!(!plan.uses_math_imul);
+        assert_eq!(plan.fields.len(), 2);
+        assert_eq!(plan.fields[0].key.as_ref(), "a");
+        assert_eq!(plan.fields[1].key.as_ref(), "b");
+        let out = exec_pure_v8_ctor_plan(
+            &plan,
+            &[BoaValue::from(2_i32), BoaValue::from(3_i32)],
+            true,
+        )
+        .expect("class exec");
+        assert_eq!(out[0], 2.0);
+        assert_eq!(out[1], 3.0);
+        let expected_a = eval(
+            &mut ctx,
+            &format!("(() => {{ {class_src}; return new V8Class(2, 3).a; }})()"),
+        )
+        .as_number();
+        assert_eq!(expected_a, Some(out[0]));
+        let expected_b = eval(
+            &mut ctx,
+            &format!("(() => {{ {class_src}; return new V8Class(2, 3).b; }})()"),
+        )
+        .as_number();
+        assert_eq!(expected_b, Some(out[1]));
+        let expected_total = eval(
+            &mut ctx,
+            &format!("(() => {{ {class_src}; return new V8Class(2, 3).total(); }})()"),
+        )
+        .as_number();
+        assert_eq!(expected_total, Some(27.0));
+
+        let fn_src =
+            "function Point(x, y) { this.x = (x + 1) | 0; this.y = Math.imul(y, 3); }";
+        let plan = compile_pure_v8_ctor_plan(fn_src).expect("function plan");
+        assert_eq!(plan.param_count, 2);
+        assert!(plan.uses_math_imul);
+        assert_eq!(plan.fields.len(), 2);
+        assert_eq!(plan.fields[0].key.as_ref(), "x");
+        assert_eq!(plan.fields[1].key.as_ref(), "y");
+        let args = [BoaValue::from(4_i32), BoaValue::from(5_i32)];
+        let out = exec_pure_v8_ctor_plan(&plan, &args, true).expect("function exec");
+        assert_eq!(out[0], 5.0);
+        assert_eq!(out[1], 15.0);
+        assert!(exec_pure_v8_ctor_plan(&plan, &args, false).is_none());
+        let expected_x = eval(
+            &mut ctx,
+            &format!("(() => {{ {fn_src}; return new Point(4, 5).x; }})()"),
+        )
+        .as_number();
+        assert_eq!(expected_x, Some(out[0]));
+        let expected_y = eval(
+            &mut ctx,
+            &format!("(() => {{ {fn_src}; return new Point(4, 5).y; }})()"),
+        )
+        .as_number();
+        assert_eq!(expected_y, Some(out[1]));
+
+        let float_args = [BoaValue::from(2.5f64), BoaValue::from(4.0f64)];
+        let float_out =
+            exec_pure_v8_ctor_plan(&plan, &float_args, true).expect("float function exec");
+        assert_eq!(float_out[0], 3.0);
+        assert_eq!(float_out[1], 12.0);
+
+        let box_src = r#"class Box {
+  /* lead */ ;
+  get value() { // }
+    return this.v;
+  }
+  set value(next) { this.v = next; }
+  scale(n) { const s = "}"; return this.v * n; }
+  constructor(a) { "use strict"; this.v = a * 2 + 1; }
+  ;
+}"#;
+        let plan = compile_pure_v8_ctor_plan(box_src).expect("box plan");
+        assert_eq!(plan.param_count, 1);
+        assert!(!plan.uses_math_imul);
+        assert_eq!(plan.fields.len(), 1);
+        assert_eq!(plan.fields[0].key.as_ref(), "v");
+        let out =
+            exec_pure_v8_ctor_plan(&plan, &[BoaValue::from(4_i32)], true).expect("box exec");
+        assert_eq!(out[0], 9.0);
+        let expected = eval(
+            &mut ctx,
+            &format!("(() => {{ {box_src}; return new Box(4).value; }})()"),
+        )
+        .as_number();
+        assert_eq!(expected, Some(out[0]));
+
+        let no_semi =
+            compile_pure_v8_ctor_plan("class E { constructor(a) { this.a = a } }").expect("no semi");
+        assert_eq!(no_semi.param_count, 1);
+        let out =
+            exec_pure_v8_ctor_plan(&no_semi, &[BoaValue::from(6_i32)], true).expect("no semi exec");
+        assert_eq!(out[0], 6.0);
+
+        let anon = compile_pure_v8_ctor_plan("function(x, y) { this.x = x; this.y = y; }")
+            .expect("anon plan");
+        assert_eq!(anon.param_count, 2);
+        let out = exec_pure_v8_ctor_plan(
+            &anon,
+            &[BoaValue::from(1_i32), BoaValue::from(2_i32)],
+            true,
+        )
+        .expect("anon exec");
+        assert_eq!(out[0], 1.0);
+        assert_eq!(out[1], 2.0);
+    }
+
+    #[test]
+    fn pure_ctor_plan_rejects_disallowed_shapes() {
+        let rejected = [
+            "class B extends A { constructor(a) { super(); this.a = a; } }",
+            "class C { x = 1; constructor(a) { this.a = a; } }",
+            "class C { static { sideEffect(); } constructor(a) { this.a = a; } }",
+            "class C { static m() { return 1; } constructor(a) { this.a = a; } }",
+            "class C { #x = 1; constructor(a) { this.a = a; } }",
+            "class C { constructor(a) { this.#x = a; } }",
+            "class C { [m]() {} constructor(a) { this.a = a; } }",
+            "class C { *m() {} constructor(a) { this.a = a; } }",
+            "class C { async m() {} constructor(a) { this.a = a; } }",
+            "class { constructor(a) { this.a = a; } }",
+            "class C { m() { return 1; } }",
+            "class C { constructor(a) { } }",
+            "class C { constructor(a) { this.a = a; } constructor(b) { this.b = b; } }",
+            "class C { get constructor() { return 1; } constructor(a) { this.a = a; } }",
+            "class C { constructor(a) { return this; } }",
+            "class C { constructor(a) { return {}; } }",
+            "class C { constructor(a) { if (a) { this.a = a; } } }",
+            "class C { constructor(a) { for (;;) {} } }",
+            "class C { constructor(a) { while (a) {} } }",
+            "class C { constructor(a) { switch (a) {} } }",
+            "class C { constructor(a) { try {} catch (e) {} } }",
+            "class C { constructor(a) { throw 1; } }",
+            "class C { constructor(a) { delete this.a; } }",
+            "class C { constructor(a) { const x = a; this.a = x; } }",
+            "class C { constructor(a) { this.a = a; this.b = this.a; } }",
+            "class C { constructor(a) { this.a = a + outer; } }",
+            "class C { constructor(a) { this.a = a instanceof Object ? 1 : 0; } }",
+            "class C { constructor(a) { this.a = \"x\"; } }",
+            "class C { constructor(a) { this.a = `x`; } }",
+            "class C { constructor(a) { this.a = [a]; } }",
+            "class C { constructor(a) { this.a = { x: a }; } }",
+            "class C { constructor(a) { this.a = typeof a; } }",
+            "class C { constructor(a) { this.a = void 0; } }",
+            "class C { constructor(a) { this.a = a in this; } }",
+            "class C { constructor(a) { this.a = new Object(); } }",
+            "class C { constructor(a) { this.a = (() => a)(); } }",
+            "class C { constructor(a) { this.a = a(); } }",
+            "class C { constructor(a) { this.a = a; this.a = a + 1; } }",
+            "class C { constructor(a) { this.__proto__ = a; } }",
+            "class C { constructor(a) { this.constructor = a; } }",
+            "class C { constructor(a) { this.prototype = a; } }",
+            "class C { constructor(a = 1) { this.a = a; } }",
+            "class C { constructor(...a) { this.a = 1; } }",
+            "class C { constructor({a}) { this.a = 1; } }",
+            "class C { constructor([a]) { this.a = 1; } }",
+            "class C { constructor(a, b, c, d) { this.a = a; } }",
+            "class C { constructor(a, a) { this.a = a; } }",
+            "class C { constructor(Math) { this.a = Math; } }",
+            "class C { constructor(this) { this.a = 1; } }",
+            "class C { constructor(eval) { this.a = 1; } }",
+            "class C { constructor(arguments) { this.a = 1; } }",
+            "async function C(a) { this.a = a; }",
+            "function* C(a) { this.a = a; }",
+            "function C(a) { return a; }",
+            "function C(a) { this.a = a; } extra",
+            "class C { constructor(a) { this.a = a; } } extra",
+            "class C { constructor(a) { this.a = a; } this.e = a; }",
+            "class C { constructor(a) { this.a = a; this.b = a; this.c = a; this.d = a; this.e = a; } }",
+        ];
+        for source in rejected {
+            assert!(
+                compile_pure_v8_ctor_plan(source).is_none(),
+                "expected pure ctor rejection for: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn pure_ctor_exec_rejects_non_numeric_args() {
+        let plan = compile_pure_v8_ctor_plan(
+            "class C { constructor(a, b) { this.a = a; this.b = b; } }",
+        )
+        .expect("plan");
+        assert!(
+            exec_pure_v8_ctor_plan(&plan, &[BoaValue::from(true), BoaValue::from(1)], true)
+                .is_none()
+        );
+        assert!(
+            exec_pure_v8_ctor_plan(&plan, &[BoaValue::undefined(), BoaValue::from(1)], true)
+                .is_none()
+        );
+        assert!(
+            exec_pure_v8_ctor_plan(&plan, &[str_val("1"), BoaValue::from(1)], true).is_none()
+        );
+        assert!(exec_pure_v8_ctor_plan(
+            &plan,
+            &[
+                BoaValue::from(1),
+                BoaValue::from(2),
+                BoaValue::from(true)
+            ],
+            true,
+        )
+        .is_none());
+        assert!(exec_pure_v8_ctor_plan(&plan, &[BoaValue::from(1)], true).is_none());
+        let out = exec_pure_v8_ctor_plan(
+            &plan,
+            &[
+                BoaValue::from(7_i32),
+                BoaValue::from(9_i32),
+                BoaValue::from(11_i32),
+            ],
+            true,
+        )
+        .expect("numeric args with extra numeric arg");
+        assert_eq!(out[0], 7.0);
+        assert_eq!(out[1], 9.0);
+
+        let unused_missing =
+            compile_pure_v8_ctor_plan("class D { constructor(a, b) { this.a = a + 1; } }")
+                .expect("unused param plan");
+        let out = exec_pure_v8_ctor_plan(&unused_missing, &[BoaValue::from(4_i32)], true)
+            .expect("unused missing param");
+        assert_eq!(out[0], 5.0);
     }
 }
