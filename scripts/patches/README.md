@@ -11,12 +11,12 @@ git commit (author, date, subject, message body), so `git log` in the
 materialised tree reads like the crate's local history and each
 logical change is reviewable on its own.
 
-Five Boa crates (`boa_ast`, `boa_gc`, `boa_interner`, `boa_parser` and
-`boa_string`) are consolidated into a single squashed git-format patch per
-crate (`0001-*.patch`), so those series have no inter-patch conflicts. Each
-patch carries the upstream baseline plus the c20 general core optimizations;
-`boa_engine` remains multi-patch and will be consolidated the same way once
-its merge lands.
+The Boa crates carry curated, conflict-free series for their upstream baseline
+plus the general core and bridge optimizations. The five non-engine crates
+(`boa_ast`, `boa_gc`, `boa_interner`, `boa_parser` and `boa_string`) are three
+logical patches each; `boa_engine` keeps main's `0001..0069` baseline and adds
+12 curated subsystem patches (`0070..0081`) covering the host crossing hooks,
+plans, compiler, VM, objects, numerics and builtins.
 
 Each patch carries its real author. Only the materialiser's own
 `vendor-base` commit and the committer field use the synthetic vendor
@@ -196,10 +196,16 @@ One-line orientation (see each series' patches for the full why):
 - **boa_ast / boa_parser / boa_string / boa_interner / boa_gc / boa_engine** —
   load-bearing fixes for the eval-less runtime path (runtime eval always runs on boa),
   plus interpreter speed and memory work (each patch's message carries
-  its measurements). The five non-engine crates are one squashed patch each
-  (`0001-*.patch`): AST memory and analysis, GC slabs and minor GC, interner
-  lookups and pre-sizing, parser source and recursion fixes, and compact/SWAR
-  string ops. `boa_engine` stays multi-patch until its merge/squash lands.
+  its measurements). The five non-engine crates each carry three logical
+  patches: AST source text, layout/walks and scope/bindings; GC
+  worklist/census, slab pools/sweep and sticky minor GC; interner
+  checkpoint/truncate, symbol lookups and pre-sizing; parser lexer/source,
+  recursion/error frames and statements/declarations; compact/SWAR strings.
+  `boa_engine` adds 12 curated subsystem patches on main's baseline:
+  proxy/host hooks, SmallScalarPlan, SimplePropPlan/call_fast, fast_compile,
+  realm/environments, VM dispatch/IC, objects/shapes, numeric plans,
+  Array/String/JSON/numbers, RegExp, collections/iterators, and
+  typed-arrays/functions/tests.
 - **jpeg-encoder** — wasm SIMD128 color conversion and fused block
   sampling, DCT, quantization and zigzag, plus portable Huffman writer
   speedups, plus even-pixel-only chroma conversion on 4:2:0 rows, for
