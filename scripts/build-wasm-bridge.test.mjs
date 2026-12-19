@@ -176,7 +176,8 @@ function loadBridgePreamble(options = {}) {
     "__ksPlanBail",
     "__ksJsPlans",
     "__ksJsCtorPlans",
-    "__ksLazyLeases",
+    "__ksLazyPeekSym",
+    "__ksMaterializeProxy",
     "__ks_boa_lease_delete_key",
     "__ksTryExportFnPlan",
     "__ksTryExportAccPlan",
@@ -8169,7 +8170,7 @@ test("lazy instance traps use direct names, reject foreign receivers and materia
 
   const lazyA = constructDispatch.c2(ctorHandle, 5, 6);
   assert.equal(typeof lazyA, "object");
-  const lzA = env.__ksLazyLeases.get(lazyA);
+  const lzA = lazyA[env.__ksLazyPeekSym];
   assert.ok(lzA);
   assert.equal(lzA.target[env.__ksShellSelf], lazyA);
   assert.equal(lazyA.a, 5);
@@ -8185,6 +8186,12 @@ test("lazy instance traps use direct names, reject foreign receivers and materia
   assert.equal(child.a, 99);
   assert.equal(materializeCalls, 1);
   assert.equal(lzA.v0, 8);
+  assert.equal(lzA.handle, realHandle);
+  assert.ok(env.__ksOurV8.get(lazyA) < 0);
+  assert.equal(env.__ksMaterializeProxy(lazyA), realHandle);
+  assert.equal(env.__ksOurV8.get(lazyA), realHandle);
+  assert.equal(env.__ksMaterializeProxy(lazyA), realHandle);
+  assert.equal(materializeCalls, 1);
   assert.equal(lazyA.a, 8);
   assert.equal(materializeCalls, 1);
   assert.equal(lzA.target[env.__ksShellSelf], lazyA);
@@ -8196,10 +8203,12 @@ test("lazy instance traps use direct names, reject foreign receivers and materia
   const lazyC = constructDispatch.c2(ctorHandle, 3, 4);
   assert.equal(lazyC.__ks_boa_handle_unwrap_7f2a__, realHandle);
   assert.equal(materializeCalls, 2);
-  assert.equal(env.__ksLazyLeases.get(lazyC).handle, realHandle);
+  assert.equal(lazyC[env.__ksLazyPeekSym].handle, realHandle);
+  assert.equal(env.__ksMaterializeProxy(lazyC), realHandle);
+  assert.equal(materializeCalls, 2);
 
   const lazyB = constructDispatch.c2(ctorHandle, 1, 2);
-  const lzB = env.__ksLazyLeases.get(lazyB);
+  const lzB = lazyB[env.__ksLazyPeekSym];
   assert.equal(lazyB.a, 1);
   assert.equal(materializeCalls, 2);
   const foreign = {};
@@ -8256,19 +8265,209 @@ test("lazy class own magic-named prop never shadows handle unwrap", () => {
   assert.equal(constructDispatch.c2(ctorHandle, 5, 6), 123);
 
   const inst = constructDispatch.c2(ctorHandle, 5, 6);
-  const lz = env.__ksLazyLeases.get(inst);
+  const lz = inst[env.__ksLazyPeekSym];
   assert.equal(lz.mask, 1);
   assert.equal(lz.v0, 5);
   assert.equal(inst[magic], realHandle);
   assert.equal(materializeCalls, 1);
+  assert.equal(env.__ksMaterializeProxy(inst), realHandle);
+  assert.equal(materializeCalls, 1);
 
   const inst2 = constructDispatch.c2(ctorHandle, 7, 8);
-  const lz2 = env.__ksLazyLeases.get(inst2);
+  const lz2 = inst2[env.__ksLazyPeekSym];
   assert.equal(lz2.v0, 7);
   assert.equal(Reflect.set(inst2, magic, 9), true);
   assert.equal(materializeCalls, 2);
   assert.equal(lz2.v0, 7);
   assert.equal(inst2[magic], realHandle);
+});
+
+test("lazy constructor fields, method plan, escape and materializeProxy are idempotent", () => {
+  let mockState;
+  let materializeCalls = 0;
+  let methodCrossings = 0;
+  const writes = [];
+  const ctorHandle = 44;
+  const realHandle = 79;
+  const materializeSlot = 34;
+  const totalFn = 9;
+  const loaded = loadPlanEnv({
+    ks_bridge_export_ctor_plan: (h) => {
+      if (h !== ctorHandle) return 0;
+      writeCtorPlan(mockState, {
+        regCount: 3,
+        flags: 64,
+        protoSlot: 9,
+        props: [1, 2],
+        methods: [{ boaKeyId: 3, fnHandle: totalFn }],
+        steps: [
+          [0, 0, 0, 0],
+          [1, 1, 0, 0],
+          [9, 1, 0, 0],
+          [0, 2, 1, 0],
+          [9, 1, 1, 2],
+          [37, 0, 255, 0],
+        ],
+      });
+      return 1;
+    },
+    ks_bridge_materialize_ctor: (h) => {
+      materializeCalls += 1;
+      assert.equal(h, ctorHandle);
+      mockState.memory[V8_META_IDX] = materializeSlot;
+      mockState.memory[V8_META_IDX + 1] = 0;
+      return realHandle;
+    },
+  });
+  const { env, state } = loaded;
+  mockState = state;
+  env.__ks_v8_key_set(1, "a");
+  env.__ks_v8_key_set(2, "b");
+  env.__ks_v8_key_set(3, "total");
+  env.__ks_v8_boa_slot_set(9, { protoMarker: true });
+  state.fns.constructS2 = () => 123;
+  state.fns.shimSetId = (handle, keyId, tag, val) => {
+    writes.push([handle, keyId, tag, val]);
+    return 1;
+  };
+  state.fns.methodS0 = () => {
+    methodCrossings += 1;
+    return 0;
+  };
+  const epoch = state.memory[LEASE_EPOCH_IDX];
+  writeSmallPlan(state, {
+    flags: 1,
+    regCount: 4,
+    props: [1, 2],
+    steps: [
+      [1, 0, 0, 0],
+      [36, 1, 0, 0],
+      [36, 2, 1, 0],
+      [11, 3, 1, 2],
+      [37, 0, 3, 0],
+    ],
+  });
+  const totalPlan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(totalPlan);
+  env.__ksJsPlans.set(totalFn, totalPlan);
+  const constructDispatch = env.__ks_bridge_tramp_shims()[1];
+  assert.equal(constructDispatch.c2(ctorHandle, 5, 6), 123);
+  assert.equal(constructDispatch.c2(ctorHandle, 5, 6), 123);
+  const inst = constructDispatch.c2(ctorHandle, 5, 6);
+  const lz = inst[env.__ksLazyPeekSym];
+  assert.ok(lz);
+  assert.equal(lz.handle, env.__ksOurV8.get(inst));
+  assert.equal(lz.target[env.__ksShellSelf], inst);
+  assert.equal(inst.a, 5);
+  assert.equal(inst.b, 6);
+  inst.a = 8;
+  assert.equal(inst.a, 8);
+  assert.equal(inst.b, 6);
+  assert.equal(inst.total(), 14);
+  assert.equal(methodCrossings, 0);
+  assert.equal(materializeCalls, 0);
+  assert.equal(writes.length, 0);
+  assert.deepEqual(Object.keys(inst), ["a", "b"]);
+  assert.equal(Object.getOwnPropertySymbols(inst).length, 0);
+  assert.equal(env.__ksMaterializeProxy(inst), realHandle);
+  assert.equal(materializeCalls, 1);
+  assert.equal(inst.a, 8);
+  assert.equal(inst.b, 6);
+  assert.equal(lz.handle, realHandle);
+  assert.equal(env.__ksMaterializeProxy(inst), realHandle);
+  assert.equal(materializeCalls, 1);
+  assert.deepEqual(writes, [
+    [realHandle, env.__ksKeyIdObj.a, 4, 8],
+    [realHandle, env.__ksKeyIdObj.b, 4, 6],
+  ]);
+});
+
+test("materializeProxy ignores non-lazy values without running traps or getters", () => {
+  const { env } = loadBridgePreamble();
+  let traps = 0;
+  const proxied = new Proxy(
+    {},
+    {
+      get() {
+        traps += 1;
+        return undefined;
+      },
+      ownKeys() {
+        traps += 1;
+        return [];
+      },
+      getOwnPropertyDescriptor() {
+        traps += 1;
+        return undefined;
+      },
+    },
+  );
+  assert.equal(env.__ksMaterializeProxy(proxied), 0);
+  let getters = 0;
+  const plain = {};
+  Object.defineProperty(plain, env.__ksLazyPeekSym, {
+    configurable: true,
+    get() {
+      getters += 1;
+      return { handle: 99 };
+    },
+  });
+  assert.equal(env.__ksMaterializeProxy(plain), 0);
+  assert.equal(env.__ksMaterializeProxy(null), 0);
+  assert.equal(env.__ksMaterializeProxy(17), 0);
+  env.__ksOurV8.set(plain, 83);
+  assert.equal(env.__ksMaterializeProxy(plain), 83);
+  assert.equal(traps, 0);
+  assert.equal(getters, 0);
+});
+
+test("gopd top fast path invalidates on write, dirty lease and epoch bump", () => {
+  const { env, state } = loadBridgePreamble();
+  const handle = 91;
+  const shell = targetForHandle(env, handle);
+  env.__ksAttachShellLease(shell, handle, undefined);
+  const keyId = internKeyId(env, "prop");
+  let gopdCalls = 0;
+  state.fns.shimGopd = () => {
+    gopdCalls += 1;
+    setLeaseFlags(state, 1 | 2 | 4 | 8 | 16);
+    return { value: 5, writable: true, enumerable: true, configurable: true };
+  };
+  assert.equal(env.__ksBridgeTrapGetOwnPropertyDescriptor(shell, "prop").value, 5);
+  assert.equal(gopdCalls, 1);
+  assert.equal(env.__ksBridgeTrapGetOwnPropertyDescriptor(shell, "prop").value, 5);
+  assert.equal(env.__ksBridgeTrapGetOwnPropertyDescriptor(shell, "prop").value, 5);
+  assert.equal(gopdCalls, 1);
+
+  const setCalls = [];
+  state.fns.shimSetId = (...args) => {
+    setCalls.push(args);
+    return 1;
+  };
+  assert.equal(env.__ksBridgeTrapSet(shell, "prop", 7, undefined), true);
+  const lease = env.__ksBoaLease.get(handle);
+  assert.equal(lease.dirty[keyId], 7);
+  assert.equal(env.__ksBridgeTrapGetOwnPropertyDescriptor(shell, "prop").value, 7);
+  assert.equal(gopdCalls, 1);
+  assert.equal(setCalls.length, 0);
+
+  env.__ks_boa_lease_flush_dirty();
+  assert.equal(setCalls.length, 1);
+  assert.equal(lease.dirty, null);
+  assert.equal(env.__ksBridgeTrapGetOwnPropertyDescriptor(shell, "prop").value, 7);
+  assert.equal(gopdCalls, 1);
+
+  const epoch = state.memory[LEASE_EPOCH_IDX];
+  state.memory[LEASE_EPOCH_IDX] = (epoch + 1) >>> 0;
+  state.fns.shimGopd = () => {
+    gopdCalls += 1;
+    setLeaseFlags(state, 1 | 2 | 4 | 8 | 16);
+    return { value: 11, writable: true, enumerable: true, configurable: true };
+  };
+  assert.equal(env.__ksBridgeTrapGetOwnPropertyDescriptor(shell, "prop").value, 11);
+  assert.equal(gopdCalls, 2);
+  assert.equal(env.__ksBridgeTrapGetOwnPropertyDescriptor(shell, "prop").value, 11);
+  assert.equal(gopdCalls, 2);
 });
 
 test("shell self fast path serves owned leases and rejects inherited receivers", () => {

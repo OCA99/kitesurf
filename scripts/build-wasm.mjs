@@ -473,7 +473,6 @@ let __ksSharedHandler;
 let __ksFinalReg;
 function __ks_bridge_set_handler(handler) {
   __ksSharedHandler = handler;
-  __ksLazySharedHandler = null;
 }
 function __ks_bridge_set_fr(registry) {
   if (!__ksWeakRefCtor || !__ksFrRegister ||
@@ -841,6 +840,7 @@ const __ksSymbolCtor = Symbol;
 const __ksSymbolHasInstance = __ksSymbolCtor.hasInstance;
 const __ksShellLease = __ksSymbolCtor("ksLease");
 const __ksShellSelf = __ksSymbolCtor("ksSelf");
+const __ksLazyPeekSym = __ksSymbolCtor();
 const __ksFnProto = Function.prototype;
 const __ksFnHasInstance = __ksFnProto[__ksSymbolHasInstance];
 const __ksFnToString = __ksFnProto.toString;
@@ -1295,8 +1295,6 @@ let __ksMaterializeCtor = null;
 let __ksPlanCtorActive = false;
 let __ksLazyHandleSeq = 0;
 let __ksLazyLive = 0;
-const __ksLazyLeases = new WeakMap();
-let __ksLazySharedHandler = null;
 const __ksPlanRegs = new Array(16);
 for (let __ksPlanInitI = 0; __ksPlanInitI < 16; __ksPlanInitI++) {
   __ksPlanRegs[__ksPlanInitI] = undefined;
@@ -3018,7 +3016,7 @@ function __ksPlanTryFn(p, t, recvHandle, isMethod, a0, a1, a2, a3, a4, argc) {
       } else if (t !== null && typeof t === "object") {
         const raw = __ksOurV8.get(t);
         if (raw !== undefined && raw < 0) {
-          const lazy = __ksDirectCall(__ksWmGet, __ksLazyLeases, t);
+          const lazy = t[__ksLazyPeekSym];
           if (lazy === undefined) {
             thisLease = undefined;
             thisHandle = 0;
@@ -3036,7 +3034,7 @@ function __ksPlanTryFn(p, t, recvHandle, isMethod, a0, a1, a2, a3, a4, argc) {
     } else if (t !== null && typeof t === "object") {
       const raw = __ksOurV8.get(t);
       if (raw !== undefined && raw < 0) {
-        const lazy = __ksDirectCall(__ksWmGet, __ksLazyLeases, t);
+        const lazy = t[__ksLazyPeekSym];
         if (lazy === undefined) {
           thisLease = undefined;
           thisHandle = 0;
@@ -3462,7 +3460,7 @@ function __ksLazyBindProxy(lz, proxy) {
   if (proxy === undefined || proxy === null) return;
   const pt = typeof proxy;
   if (pt !== "object" && pt !== "function") return;
-  if (__ksDirectCall(__ksWmGet, __ksLazyLeases, proxy) !== lz) return;
+  if (lz.target === undefined || lz.target[__ksShellSelf] !== proxy) return;
   const realHandle = lz.handle;
   __ksOurV8.set(proxy, realHandle);
   __ks_v8_boa_slot_set(lz.slot, proxy);
@@ -3575,7 +3573,10 @@ function __ksMaterializeLazy(lz, proxyOpt, targetOpt) {
 }
 function __ksMaterializeProxy(v) {
   if (v === null || (typeof v !== "object" && typeof v !== "function")) return 0;
-  const lazy = __ksDirectCall(__ksWmGet, __ksLazyLeases, v);
+  const raw = __ksOurV8.get(v);
+  if (raw === undefined) return 0;
+  if (raw >= 0) return raw;
+  const lazy = v[__ksLazyPeekSym];
   if (lazy === undefined) return 0;
   if (lazy.handle > 0) {
     if (lazy.proxyBound === false) __ksLazyBindProxy(lazy, v);
@@ -3584,6 +3585,7 @@ function __ksMaterializeProxy(v) {
   return __ksMaterializeLazy(lazy, v, undefined);
 }
 function __ksLazyTrapGet(target, key, recv) {
+  if (key === __ksLazyPeekSym) return target[__ksShellLease];
   const lz = target[__ksShellLease];
   if (lz === undefined) return __ksBridgeTrapGet(target, key, recv);
   if (lz.handle > 0) {
@@ -3794,23 +3796,19 @@ function __ksLazyTrapPreventExtensions(target) {
   }
   return false;
 }
-function __ksLazyHandler() {
-  if (__ksLazySharedHandler !== null) return __ksLazySharedHandler;
-  __ksLazySharedHandler = {
-    get: __ksLazyTrapGet,
-    set: __ksLazyTrapSet,
-    has: __ksLazyTrapHas,
-    ownKeys: __ksLazyTrapOwnKeys,
-    getOwnPropertyDescriptor: __ksLazyTrapGopd,
-    getPrototypeOf: __ksLazyTrapGetProto,
-    setPrototypeOf: __ksLazyTrapSetPrototypeOf,
-    deleteProperty: __ksLazyTrapDeleteProperty,
-    defineProperty: __ksLazyTrapDefineProperty,
-    isExtensible: __ksLazyTrapIsExtensible,
-    preventExtensions: __ksLazyTrapPreventExtensions,
-  };
-  return __ksLazySharedHandler;
-}
+const __ksLazySharedHandler = {
+  get: __ksLazyTrapGet,
+  set: __ksLazyTrapSet,
+  has: __ksLazyTrapHas,
+  ownKeys: __ksLazyTrapOwnKeys,
+  getOwnPropertyDescriptor: __ksLazyTrapGopd,
+  getPrototypeOf: __ksLazyTrapGetProto,
+  setPrototypeOf: __ksLazyTrapSetPrototypeOf,
+  deleteProperty: __ksLazyTrapDeleteProperty,
+  defineProperty: __ksLazyTrapDefineProperty,
+  isExtensible: __ksLazyTrapIsExtensible,
+  preventExtensions: __ksLazyTrapPreventExtensions,
+};
 function __ksConstructLazyInstance(ctorPlan, a0, a1, a2, a3, a4, argc) {
   if (!__ksPlanCtorActive) return __ksPlanBail;
   let v0;
@@ -3843,7 +3841,7 @@ function __ksConstructLazyInstance(ctorPlan, a0, a1, a2, a3, a4, argc) {
     v3 = __ksCtorV3;
     mask = __ksCtorMask;
   }
-  const target = {};
+  const target = { [__ksShellLease]: undefined, [__ksShellSelf]: undefined };
   const lazyHandle = --__ksLazyHandleSeq;
   const lazy = {
     handle: lazyHandle,
@@ -3856,10 +3854,9 @@ function __ksConstructLazyInstance(ctorPlan, a0, a1, a2, a3, a4, argc) {
     mask: mask,
   };
   target[__ksShellLease] = lazy;
-  const proxy = new __ksProxyCtor(target, __ksLazyHandler());
+  const proxy = new __ksProxyCtor(target, __ksLazySharedHandler);
   target[__ksShellSelf] = proxy;
   __ksOurV8.set(proxy, lazyHandle);
-  __ksDirectCall(__ksWmSet, __ksLazyLeases, proxy, lazy);
   __ksLazyLive += 1;
   return proxy;
 }
@@ -8293,10 +8290,11 @@ function __ksLeaseDescriptor(lease, keyId) {
 }
 function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
   const sl = target[__ksShellLease];
+  const slValid = sl !== undefined && sl.gen === __ksLeaseMapGen;
+  const isStrKey = typeof key === "string";
   if (
-    sl !== undefined &&
-    sl.gen === __ksLeaseMapGen &&
-    typeof key === "string" &&
+    slValid &&
+    isStrKey &&
     __ksEpochU32 !== null &&
     sl.epoch === __ksEpochU32[__ksEpochOff]
   ) {
@@ -8335,7 +8333,7 @@ function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
   let isFn;
   let handle;
   let lease;
-  if (sl !== undefined && sl.gen === __ksLeaseMapGen) {
+  if (slValid) {
     isFn = false;
     handle = sl.handle;
     lease = sl;
@@ -8347,7 +8345,7 @@ function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
   }
   const metaIdx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
   let mem = __ksRefreshEpochView();
-  if (!isFn && typeof key === "string") {
+  if (!isFn && isStrKey) {
     const keyId = __ksKeyIdObj[key];
     if (keyId !== undefined) {
       if (lease === undefined) lease = __ksLeaseForHandle(handle);
@@ -8377,7 +8375,7 @@ function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
     d !== undefined &&
     d !== null &&
     typeof d === "object" &&
-    typeof key === "string" &&
+    isStrKey &&
     __ksReflectIsExtensible(target) &&
     mem[metaIdx + 6] === epochBefore &&
     d.configurable === true &&
