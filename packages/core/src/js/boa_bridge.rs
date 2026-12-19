@@ -20,15 +20,16 @@ use boa_engine::{
     native_function::{NativeFunction, NativeFunctionPointer},
     object::{
         builtins::{JsArray, JsFunction, JsPromise},
-        FunctionObjectBuilder, JsObject, JsPrototype,
+        FunctionObjectBuilder, JsObject, JsPrototype, ObjectInitializer,
     },
     property::{PropertyDescriptor, PropertyKey},
     string::{JsStr, JsStrVariant, Latin1JsStringBuilder, Utf16JsStringBuilder},
     value::JsVariant,
     vm::{
         small_scalar::{
-            SmallCallOutcome, EXPORT_PLAN_MUTATES_STATE, EXPORT_PLAN_USES_ENV_OBJ,
-            EXPORT_PLAN_USES_MATH, EXPORT_PLAN_USES_THIS, MAX_EXPORT_PLAN_PROPS,
+            SmallCallOutcome, EXPORT_PLAN_IS_CLASS_CTOR, EXPORT_PLAN_MUTATES_STATE,
+            EXPORT_PLAN_USES_ENV_OBJ, EXPORT_PLAN_USES_MATH, EXPORT_PLAN_USES_THIS,
+            MAX_EXPORT_PLAN_PROPS,
         },
         ExportedSmallPlan,
     },
@@ -117,6 +118,23 @@ pub(crate) struct CtxPtrGuard {
     prev_pub: u32,
 }
 
+impl CtxPtrGuard {
+    #[inline]
+    fn finish_check_for_in(self) -> bool {
+        let prev_ctx = self.prev_ctx;
+        let prev_pub = self.prev_pub;
+        std::mem::forget(self);
+        ENTRY.with(|cell| {
+            let mut s = cell.get();
+            s.ctx = prev_ctx;
+            s.pub_depth = prev_pub;
+            let for_in = s.flags & FLAG_FOR_IN_LIVE != 0;
+            cell.set(s);
+            for_in
+        })
+    }
+}
+
 impl Drop for CtxPtrGuard {
     fn drop(&mut self) {
         let panicking = std::thread::panicking();
@@ -142,6 +160,20 @@ pub(crate) fn set_context_ptr(ptr: *mut Context) -> CtxPtrGuard {
         prev
     });
     CtxPtrGuard { prev_ctx, prev_pub }
+}
+
+#[inline]
+fn set_context_ptr_and_for_in(ptr: *mut Context) -> (CtxPtrGuard, bool) {
+    ENTRY.with(|cell| {
+        let mut s = cell.get();
+        let prev_ctx = s.ctx;
+        let prev_pub = s.pub_depth;
+        let for_in_live = s.flags & FLAG_FOR_IN_LIVE != 0;
+        s.ctx = ptr;
+        s.pub_depth = s.pub_depth.wrapping_add(1);
+        cell.set(s);
+        (CtxPtrGuard { prev_ctx, prev_pub }, for_in_live)
+    })
 }
 
 pub(crate) fn set_baseline_context_ptr(ptr: *mut Context) {
@@ -1681,6 +1713,28 @@ fn prop_lease_try_negative(
         maybe_drain_v8_releases();
         return Ok(Some(BoaValue::from(r)));
     }
+    let (tag, meta_handle) = load_host_ret_meta();
+    match tag {
+        HOST_TAG_CACHED_STR => {
+            let id = meta_handle as u32;
+            let value = if let Some(s) = cached_boa_string(id) {
+                BoaValue::from(s)
+            } else {
+                host_take_cached_string(id)
+            };
+            return Ok(Some(value));
+        }
+        HOST_TAG_WEAK_BOA if !CC_ACTIVE.with(Cell::get) => {
+            let value = if let Some(o) = weak_boa_get(meta_handle) {
+                o.into()
+            } else {
+                host_take_weak_boa(meta_handle, ctx)
+            };
+            maybe_drain_v8_releases();
+            return Ok(Some(value));
+        }
+        _ => {}
+    }
     host_call_finish_get(r, Some(key_js), handle, target, ctx).map(Some)
 }
 
@@ -2231,7 +2285,9 @@ fn with_v8_lease_core<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
     flush_pending_and_bump_epoch();
     let r = f();
     flush_pending_and_bump_epoch();
-    crate::js::dom_fastpath::arm_v8_ran();
+    if crate::js::dom_fastpath::has_brands() {
+        crate::js::dom_fastpath::arm_v8_ran();
+    }
     r
 }
 
@@ -2264,7 +2320,6 @@ fn post_v8_lease_invalidate(non_live: u16) {
 
 pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
     let state = boa_state();
-    let for_in_live = ENTRY.with(|c| c.get().flags & FLAG_FOR_IN_LIVE != 0);
     let bump_for_in = |state: u16| {
         let for_in_live = ENTRY.with(|c| c.get().flags & FLAG_FOR_IN_LIVE != 0);
         if for_in_live || state & BOA_STATE_ENUM != 0 {
@@ -2272,25 +2327,25 @@ pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
         }
     };
     if (state & !(BOA_STATE_LIVE | BOA_STATE_NEG)) == 0 && lease_state() == 0 {
+        let (guard, for_in_live) = set_context_ptr_and_for_in(ctx as *mut Context);
         if for_in_live {
             bump_for_in_epoch();
         }
-        let r = {
-            let _g = set_context_ptr(ctx as *mut Context);
-            sync_plan_math_ok(ctx);
-            let r = f();
-            if lease_state() != 0 {
-                flush_pending_and_bump_epoch();
-            }
+        sync_plan_math_ok(ctx);
+        let r = f();
+        if lease_state() != 0 {
+            flush_pending_and_bump_epoch();
+        }
+        if crate::js::dom_fastpath::has_brands() {
             crate::js::dom_fastpath::arm_v8_ran();
-            r
-        };
+        }
+        let for_in_after = guard.finish_check_for_in();
         let post = boa_state();
         let non_live = post & !(BOA_STATE_LIVE | BOA_STATE_NEG);
         if non_live != 0 {
             post_v8_lease_invalidate(non_live);
-        } else {
-            bump_for_in(post);
+        } else if for_in_after || (post & BOA_STATE_ENUM != 0) {
+            bump_for_in_epoch();
         }
         return r;
     }
@@ -2323,7 +2378,9 @@ fn with_v8_flag<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> (R, bool) {
     BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(0, Ordering::Relaxed);
     let r = f();
     flush_dirty_boa_to_v8_if_any();
-    crate::js::dom_fastpath::arm_v8_ran();
+    if crate::js::dom_fastpath::has_brands() {
+        crate::js::dom_fastpath::arm_v8_ran();
+    }
     let ran = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed) != 0;
     BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(saved, Ordering::Relaxed);
     if ran || lease_dirty_pending() {
@@ -16844,6 +16901,15 @@ fn write_exported_plan(plan: &ExportedSmallPlan, recv_handle: u64, ctx: &mut Con
         }
     }
 
+    if !write_plan_consts_steps_strs(plan) {
+        return false;
+    }
+    finish_exported_plan(plan, flags, env_handle, env_prop_count, ctx);
+    true
+}
+
+#[inline]
+fn write_plan_consts_steps_strs(plan: &ExportedSmallPlan) -> bool {
     let const_count = usize::from(plan.const_count);
     for i in 0..const_count {
         plan_buf_put(PLAN_CONSTS_BASE + i, plan.constants[i] as u32);
@@ -16875,7 +16941,16 @@ fn write_exported_plan(plan: &ExportedSmallPlan, recv_handle: u64, ctx: &mut Con
             plan_buf_put(base + 1 + w, u32::from_le_bytes([b0, b1, b2, b3]));
         }
     }
+    true
+}
 
+fn finish_exported_plan(
+    plan: &ExportedSmallPlan,
+    flags: u32,
+    env_handle: u64,
+    env_prop_count: u32,
+    ctx: &mut Context,
+) {
     let _ = BRIDGE_PLAN_BUF[PLAN_WORD_EPOCH].compare_exchange(
         0,
         1,
@@ -16902,7 +16977,6 @@ fn write_exported_plan(plan: &ExportedSmallPlan, recv_handle: u64, ctx: &mut Con
     plan_buf_put(PLAN_WORD_ENV_LO, env_handle as u32);
     plan_buf_put(PLAN_WORD_ENV_HI, (env_handle >> 32) as u32);
     plan_buf_put(PLAN_WORD_ENV_PROP_COUNT, env_prop_count);
-    true
 }
 
 pub(crate) fn bridge_export_fn_plan(fn_handle: f64, recv_handle: f64) -> u32 {
@@ -16916,6 +16990,122 @@ pub(crate) fn bridge_export_fn_plan(fn_handle: f64, recv_handle: f64) -> u32 {
         u32::from(write_exported_plan(&plan, recv_handle as u64, ctx))
     })
     .unwrap_or(0)
+}
+
+pub(crate) fn bridge_export_ctor_plan(ctor_handle: f64) -> u32 {
+    with_context_keep_lease(|ctx| {
+        let Some(ctor) = get_boa(ctor_handle as u64) else {
+            return 0;
+        };
+        let Some(plan) = ctor.ks_export_small_ctor_plan(ctx) else {
+            return 0;
+        };
+        if plan.flags & EXPORT_PLAN_IS_CLASS_CTOR == 0 {
+            return 0;
+        }
+        let Some(proto_obj) = plan.env_obj.as_ref() else {
+            return 0;
+        };
+        let prop_count = usize::from(plan.prop_count);
+        if prop_count > MAX_EXPORT_PLAN_PROPS
+            || prop_count > plan.prop_names.len()
+            || usize::from(plan.const_count) > plan.constants.len()
+            || usize::from(plan.step_count) > plan.steps.len()
+            || usize::from(plan.str_count) > plan.str_consts.len()
+        {
+            return 0;
+        }
+        for i in 0..prop_count {
+            let Some(name) = plan.prop_names[i].as_ref() else {
+                return 0;
+            };
+            let Some(key_id) = resolve_boa_key_id(name) else {
+                return 0;
+            };
+            plan_buf_put(PLAN_PROP_IDS_BASE + i, key_id);
+            mark_leased_key(name);
+        }
+        if !write_plan_consts_steps_strs(&plan) {
+            return 0;
+        }
+        let proto_slot = match boa_v8_slot_pin(proto_obj, ctx) {
+            Some((slot, _)) => slot,
+            None => boa_to_v8_object_with_slot(proto_obj, ctx).1,
+        };
+        let mut method_count = 0usize;
+        if let Ok(keys) = proto_obj.own_property_keys(ctx) {
+            for key in keys {
+                if method_count >= PLAN_ENV_PROPS_MAX {
+                    break;
+                }
+                let PropertyKey::String(key_js) = &key else {
+                    continue;
+                };
+                if key_js == &js_string!("constructor") {
+                    continue;
+                }
+                let Some((_, _, _, _, val)) = proto_obj.ks_own_data_slot(&key) else {
+                    continue;
+                };
+                let Some(fn_obj) = val.as_object() else {
+                    continue;
+                };
+                if !fn_obj.is_callable() || fn_obj.is::<BoaProxy>() {
+                    continue;
+                }
+                let Some(key_id) = resolve_boa_key_id(key_js) else {
+                    continue;
+                };
+                let fn_handle = pin_method_fn(&fn_obj);
+                let base = PLAN_ENV_PROPS_BASE + method_count * PLAN_ENV_PROP_STRIDE;
+                plan_buf_put(base, key_id);
+                plan_buf_put(base + 1, 7);
+                plan_buf_put(base + 2, fn_handle as u32);
+                plan_buf_put(base + 3, (fn_handle >> 32) as u32);
+                mark_leased_key(key_js);
+                method_count += 1;
+            }
+        }
+        let flags = plan.flags
+            | if method_count > 0 {
+                EXPORT_PLAN_HAS_ENV_PROPS
+            } else {
+                0
+            };
+        finish_exported_plan(&plan, flags, proto_slot, method_count as u32, ctx);
+        1
+    })
+    .unwrap_or(0)
+}
+
+pub(crate) fn bridge_materialize_ctor(ctor_handle: f64) -> f64 {
+    with_context_keep_lease(|ctx| {
+        let Some(ctor) = get_boa(ctor_handle as u64) else {
+            return 0.0;
+        };
+        let proto_key = js_string!("prototype");
+        let proto = ctor
+            .ks_own_data_slot(&PropertyKey::from(proto_key.clone()))
+            .and_then(|(_, _, _, _, v)| v.as_object())
+            .or_else(|| ctor.get(proto_key, ctx).ok().and_then(|v| v.as_object()))
+            .unwrap_or_else(|| ctx.intrinsics().constructors().object().prototype());
+        let obj = {
+            let mut init = ObjectInitializer::with_native_data_and_proto(
+                OrdinaryObject, proto, ctx,
+            );
+            init.build()
+        };
+        let handle = pin_boa(obj.clone());
+        let slot = boa_v8_push(JsValue::UNDEFINED);
+        boa_v8_stamp(&obj, slot);
+        BOA_V8_PIN.with(|m| m.borrow_mut().insert(slot, handle));
+        PIN_WRAPPER.with(|m| m.borrow_mut().insert(handle, PinWrapper::Slot(slot)));
+        CC.with(|s| s.borrow_mut().wrapper_gen += 1);
+        BRIDGE_RET_META[2].store(slot as u32, Ordering::Relaxed);
+        BRIDGE_RET_META[3].store((slot >> 32) as u32, Ordering::Relaxed);
+        handle as f64
+    })
+    .unwrap_or(0.0)
 }
 
 // Only own accessors match the clean getter/setter path that skips generic lookup.
