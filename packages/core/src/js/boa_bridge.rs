@@ -10464,6 +10464,9 @@ fn try_host_ta_set(
     let src_slot = fast_v8_slot(src_handle)?;
     let dst_buf_id = super::index_lease::try_typed_slot_buf_id(slot)?;
     let src_buf_id = super::index_lease::try_typed_slot_buf_id(src_slot)?;
+    if super::index_lease::try_local_typed_set(slot, src_slot, offset, has_offset) {
+        return Some(Ok(BoaValue::undefined()));
+    }
     let (res, kind_len) = with_v8_lease(ctx, || {
         if super::index_lease::has_dirty_buf_id(dst_buf_id) {
             super::index_lease::flush_and_drop_buf_id(dst_buf_id, None);
@@ -11793,6 +11796,37 @@ fn host_trap_set_named_pure(
         (LV_UNDEF, 0)
     } else if value.is_null() {
         (LV_NULL, 0)
+    } else if let Some(s) = value.as_string() {
+        if state & BOA_STATE_STRINGS != 0 && s.len() <= PROP_LEASE_STRING_MAX {
+            let handle = match raw {
+                Some(raw) => raw,
+                None => read_v8_handle_slots(target)?,
+            };
+            let slot = lease_slot(handle)?;
+            let epoch = boa_to_v8_epoch();
+            if epoch != 0 {
+                let replaced = PROP_LEASES.with(|table| {
+                    table.try_boa_str_replace_slot(slot, key_id, epoch, |aux| {
+                        boa_lease_string_replace(aux, s)
+                    })
+                });
+                if replaced.is_some() {
+                    if state & (BOA_STATE_DIRTY | BOA_STATE_LIVE)
+                        != (BOA_STATE_DIRTY | BOA_STATE_LIVE)
+                    {
+                        BOA_TO_V8_STATE.with(|c| {
+                            c.set(state | BOA_STATE_DIRTY | BOA_STATE_LIVE);
+                        });
+                    }
+                    if state & BOA_STATE_INHERITED != 0 {
+                        bump_proto_key_gen(key_id);
+                    }
+                    v8_plan_clear_key(key_id);
+                    return Some(true);
+                }
+            }
+        }
+        return None;
     } else {
         return None;
     };

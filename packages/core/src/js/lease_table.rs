@@ -971,6 +971,48 @@ impl PropLeaseTable {
         ScalarUpdate::Updated
     }
 
+    // Marks dirty only if `replace` succeeds, so a failed string swap leaves the lease clean.
+    #[inline]
+    pub(crate) fn try_boa_str_replace_slot(
+        &self,
+        slot: u32,
+        key_id: u32,
+        epoch: u32,
+        replace: impl FnOnce(u32) -> bool,
+    ) -> Option<u32> {
+        let base = Self::base(slot, key_id);
+        let idx = Self::find(&self.entries, base, slot, key_id, epoch)?;
+        let e = &self.entries[idx];
+        let attrs = e.aux_attrs.get();
+        let flags = (attrs >> ATTRS_FLAGS_SHIFT) as u8;
+        if flags & (PROP_FLAG_VIRTUAL | PROP_FLAG_INHERITED) != 0
+            || flags & PROP_FLAG_WRITABLE == 0
+            || e.value_tag() != LV_BOA_STR
+        {
+            return None;
+        }
+        let aux = e.aux();
+        if !replace(aux) {
+            return None;
+        }
+        let (flags_out, listed_new) = if flags & PROP_FLAG_DIRTY == 0 {
+            (
+                flags | PROP_FLAG_DIRTY | PROP_FLAG_LISTED,
+                flags & PROP_FLAG_LISTED == 0,
+            )
+        } else {
+            (flags, false)
+        };
+        e.aux_attrs.set(
+            (attrs & !ATTRS_FLAGS_MASK) | (u64::from(flags_out) << ATTRS_FLAGS_SHIFT),
+        );
+        e.bits.set(0);
+        if listed_new {
+            self.dirty.borrow_mut().push(idx as u16);
+        }
+        Some(aux)
+    }
+
     #[inline]
     pub(crate) fn create_scalar(
         &self,
@@ -1830,5 +1872,72 @@ mod tests {
         assert_eq!(table.lookup_negative_state(wrapped, 2, 1), 2);
         table.clear_slot(wrapped);
         assert_eq!(table.lookup_negative_state(wrapped, 2, 1), 0);
+    }
+
+    #[test]
+    fn boa_str_replace_slot_updates_writable_own_entries_only() {
+        let boa_str = |aux| LeaseVal {
+            tag: LV_BOA_STR,
+            aux,
+            bits: 0,
+        };
+        let table = PropLeaseTable::new();
+        table.record(1, 1, ALL_FLAGS, boa_str(5), 1, 0, 0, 1);
+        let mut seen = Vec::new();
+        assert_eq!(
+            table.try_boa_str_replace_slot(1, 1, 1, |aux| {
+                seen.push(aux);
+                true
+            }),
+            Some(5)
+        );
+        assert_eq!(seen, vec![5]);
+        assert_eq!(table.take_dirty().len(), 1);
+        assert_eq!(table.try_boa_str_replace_slot(1, 1, 1, |_| true), Some(5));
+        assert_eq!(table.take_dirty().len(), 1);
+        assert!(table.take_dirty().is_empty());
+        assert_eq!(table.try_boa_str_replace_slot(1, 1, 1, |_| false), None);
+        assert!(table.take_dirty().is_empty());
+        assert_eq!(table.try_boa_str_replace_slot(1, 1, 2, |_| true), None);
+        assert_eq!(table.try_boa_str_replace_slot(2, 1, 1, |_| true), None);
+
+        let read_only = PropLeaseTable::new();
+        read_only.record(1, 2, PROP_FLAG_ENUMERABLE, boa_str(6), 1, 0, 0, 1);
+        assert_eq!(read_only.try_boa_str_replace_slot(1, 2, 1, |_| true), None);
+        assert!(read_only.take_dirty().is_empty());
+
+        let virtual_entry = PropLeaseTable::new();
+        virtual_entry.record(
+            1,
+            3,
+            ALL_FLAGS | PROP_FLAG_VIRTUAL,
+            boa_str(7),
+            1,
+            0,
+            0,
+            1,
+        );
+        assert_eq!(
+            virtual_entry.try_boa_str_replace_slot(1, 3, 1, |_| true),
+            None
+        );
+
+        let inherited = PropLeaseTable::new();
+        inherited.record(
+            1,
+            4,
+            ALL_FLAGS | PROP_FLAG_INHERITED,
+            boa_str(8),
+            1,
+            7,
+            11,
+            9,
+        );
+        assert_eq!(inherited.try_boa_str_replace_slot(1, 4, 1, |_| true), None);
+
+        let numeric = PropLeaseTable::new();
+        numeric.record(1, 5, ALL_FLAGS, num(9), 1, 0, 0, 1);
+        assert_eq!(numeric.try_boa_str_replace_slot(1, 5, 1, |_| true), None);
+        assert!(numeric.take_dirty().is_empty());
     }
 }
