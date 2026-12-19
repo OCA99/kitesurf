@@ -145,6 +145,7 @@ function loadBridgePreamble(options = {}) {
     "__ksBridgeTrapGet",
     "__ksBridgeTrapSet",
     "__ksBridgeTrapHas",
+    "__ksShellSelf",
     "__ks_bridge_tramp_shims",
     "__ks_bridge_proxy_traps",
     "__ksBoaLease",
@@ -7171,4 +7172,106 @@ test("lazy class constructor plans construct in JS and materialize on escape", (
   assert.equal(materializeCalls, 3);
   Object.getPrototypeOf(inst4);
   assert.equal(materializeCalls, 4);
+});
+
+test("shell self fast path serves owned leases and rejects inherited receivers", () => {
+  const { env, state } = loadBridgePreamble();
+  const handle = 73;
+  const shell = targetForHandle(env, handle);
+  const proxy = new Proxy(shell, {
+    get: env.__ksBridgeTrapGet,
+    set: env.__ksBridgeTrapSet,
+  });
+  env.__ksOurV8.set(proxy, handle);
+  internKeyId(env, "prop");
+  let crossings = 0;
+  state.fns.shimGetId = () => {
+    crossings += 1;
+    setLeaseFlags(state, 1);
+    return 4.5;
+  };
+  assert.equal(proxy.prop, 4.5);
+  assert.equal(proxy.prop, 4.5);
+  assert.equal(crossings, 1);
+  assert.equal(shell[env.__ksShellSelf], proxy);
+  const lease = env.__ksBoaLease.get(handle);
+  assert.equal(Object.prototype.hasOwnProperty.call(lease, "ref"), false);
+  assert.equal(proxy.prop, 4.5);
+  assert.equal(crossings, 1);
+  const child = Object.create(proxy);
+  state.fns.shimGet = () => {
+    crossings += 1;
+    return 99;
+  };
+  assert.equal(child.prop, 99);
+  assert.equal(crossings, 2);
+  assert.equal(proxy.prop, 4.5);
+  assert.equal(crossings, 2);
+});
+
+test("cached epoch view refreshes after detached wasm memory growth", () => {
+  const { env, state } = loadBridgePreamble();
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const oldView = new Uint32Array(memory.buffer);
+  state.memory = oldView;
+  oldView[LEASE_EPOCH_IDX] = 3;
+  const handle = 74;
+  const shell = targetForHandle(env, handle);
+  const recv = {};
+  env.__ksOurV8.set(recv, handle);
+  internKeyId(env, "prop");
+  let crossings = 0;
+  state.fns.shimGetId = () => {
+    crossings += 1;
+    setLeaseFlags(state, 1);
+    return 4.5;
+  };
+  assert.equal(env.__ksBridgeTrapGet(shell, "prop", recv), 4.5);
+  assert.equal(env.__ksBridgeTrapGet(shell, "prop", recv), 4.5);
+  assert.equal(env.__ksBridgeTrapGet(shell, "prop", recv), 4.5);
+  assert.equal(crossings, 1);
+  memory.grow(1);
+  assert.equal(oldView[LEASE_EPOCH_IDX], undefined);
+  state.memory = new Uint32Array(memory.buffer);
+  state.memory[LEASE_EPOCH_IDX] = 4;
+  state.fns.shimGetId = () => {
+    crossings += 1;
+    setLeaseFlags(state, 1);
+    return 7.5;
+  };
+  assert.equal(env.__ksBridgeTrapGet(shell, "prop", recv), 7.5);
+  assert.equal(crossings, 2);
+  assert.equal(env.__ksBridgeTrapGet(shell, "prop", recv), 7.5);
+  assert.equal(crossings, 2);
+});
+
+test("Object.prototype prototype leases avoid WeakRef and expire on epoch bump", () => {
+  const { env, state } = loadBridgePreamble();
+  const handle = 75;
+  const shell = targetForHandle(env, handle);
+  const objectProto = Object.prototype;
+  state.fns.shimGetProto = () => {
+    setLeaseFlags(state, 128);
+    return objectProto;
+  };
+  state.calls.length = 0;
+  assert.equal(env.__ksBridgeTrapGetPrototypeOf(shell), objectProto);
+  assert.equal(env.__ksBridgeTrapGetPrototypeOf(shell), objectProto);
+  assert.equal(state.calls.filter((c) => c.name === "shimGetProto").length, 1);
+  const lease = env.__ksBoaLease.get(handle);
+  assert.equal(lease.protoIsObj, true);
+  assert.equal(lease.proto, undefined);
+  state.memory[LEASE_EPOCH_IDX] = (state.memory[LEASE_EPOCH_IDX] + 1) >>> 0;
+  let calls = 0;
+  const otherProto = { other: true };
+  state.fns.shimGetProto = () => {
+    calls += 1;
+    setLeaseFlags(state, 128);
+    return otherProto;
+  };
+  assert.equal(env.__ksBridgeTrapGetPrototypeOf(shell), otherProto);
+  assert.equal(calls, 1);
+  assert.equal(lease.protoIsObj, false);
+  assert.equal(env.__ksBridgeTrapGetPrototypeOf(shell), otherProto);
+  assert.equal(calls, 1);
 });
