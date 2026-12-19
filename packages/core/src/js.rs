@@ -24,6 +24,7 @@ pub(crate) mod lease_table;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod exports;
 pub(crate) mod import_scripts;
+pub(crate) mod v8_scalar_plan;
 // Only the wasm-only boa bridge and the wasm clock read it.
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod internals;
