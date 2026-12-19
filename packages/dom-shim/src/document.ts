@@ -133,6 +133,7 @@ import { getOrMakeSyntheticScript } from "./current-script.js";
 import { animationsFor, getDocumentTimeline } from "./animations.js";
 import {
   NodeBase,
+  KsEventTarget,
   type TextNode,
   type CommentNode,
   DocumentTypeNode,
@@ -227,7 +228,7 @@ interface FontFaceLike {
   load?: () => Promise<unknown>;
 }
 
-interface DocumentFontSet {
+interface DocumentFontSet extends KsEventTarget {
   readonly ready: Promise<DocumentFontSet>;
   readonly status: "loading" | "loaded";
   add(face: unknown): DocumentFontSet;
@@ -241,9 +242,6 @@ interface DocumentFontSet {
   ): void;
   load(font: string, text?: string): Promise<unknown[]>;
   check(font: string, text?: string): boolean;
-  addEventListener(...args: unknown[]): void;
-  removeEventListener(...args: unknown[]): void;
-  dispatchEvent(...args: unknown[]): boolean;
   [Symbol.iterator](): IterableIterator<unknown>;
 }
 
@@ -1430,10 +1428,38 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         );
         return exact.length > 0 ? exact : matches;
       };
-      const self: DocumentFontSet = {
+      const pendingFaces = new Set<object>();
+      const completed: object[] = [];
+      const failed: object[] = [];
+      const emit = (type: string, fontfaces: object[]) => {
+        const event = new KsEvent(type);
+        Object.defineProperty(event, "fontfaces", { value: Object.freeze(fontfaces) });
+        self.dispatchEvent(event);
+      };
+      const settle = (face: object, list: object[]) => {
+        pendingFaces.delete(face);
+        if (faces.has(face)) list.push(face);
+        if (pendingFaces.size !== 0) return;
+        const successes = completed.splice(0);
+        const errors = failed.splice(0);
+        setTimeout(() => {
+          emit("loadingdone", successes);
+          if (errors.length) emit("loadingerror", errors);
+        }, 0);
+      };
+      ksInternals.fontStarted = (face, load) => {
+        if (!faces.has(face) || pendingFaces.has(face)) return;
+        if (!pendingFaces.size) setTimeout(() => emit("loading", []), 0);
+        pendingFaces.add(face);
+        void load.then(
+          () => settle(face, completed),
+          () => settle(face, failed),
+        );
+      };
+      const self: DocumentFontSet = new (class extends KsEventTarget {
         get ready() {
           return fontsReadyPromise().then(() => self);
-        },
+        }
         get status() {
           const n = fontsInflightHook
             ? (() => {
@@ -1444,27 +1470,27 @@ class DocumentImpl extends NodeBase implements Idl.Document {
                 }
               })()
             : 0;
-          return (n | 0) > 0 ? "loading" : "loaded";
-        },
+          return pendingFaces.size || (n | 0) > 0 ? "loading" : "loaded";
+        }
         add(f: unknown) {
           faces.add(f);
           return self;
-        },
+        }
         delete(f: unknown) {
           return faces.delete(f);
-        },
+        }
         clear() {
           faces.clear();
-        },
+        }
         has(f: unknown) {
           return faces.has(f);
-        },
+        }
         get size() {
           return faces.size;
-        },
+        }
         forEach(cb: (face: unknown, face2: unknown, set: Set<unknown>) => void, thisArg?: unknown) {
           faces.forEach(cb, thisArg);
-        },
+        }
         load(font: string, text?: string) {
           // Fetch the faces matching `font` and covering `text` (defaulting to " " per CSS Font
           // Loading), then wait for in-flight fonts to settle. A face added with `add()` is not
@@ -1499,7 +1525,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
               );
             },
           );
-        },
+        }
         check(font: string, _text?: string) {
           // A family this set knows is only usable once its matching face has
           // loaded; anything else is assumed available, as a system font is.
@@ -1507,16 +1533,11 @@ class DocumentImpl extends NodeBase implements Idl.Document {
           const matching = facesForFont(font);
           if (matching.length === 0) return true;
           return matching.some((face) => face.status === "loaded");
-        },
-        addEventListener() {},
-        removeEventListener() {},
-        dispatchEvent() {
-          return true;
-        },
+        }
         [Symbol.iterator]() {
           return faces[Symbol.iterator]();
-        },
-      };
+        }
+      })();
       this.__fontFaceSet = self;
     }
     return this.__fontFaceSet;

@@ -250,6 +250,7 @@ export interface KitesurfInternals {
   // matching declared faces are fetched.
   fontsReady?: (loadRequest?: FontLoadRequest) => Promise<void>;
   fontsInflightCount?: () => number;
+  fontStarted?: (face: object, load: Promise<unknown>) => void;
   // Registers deferred fonts for canvas measureText. False while bytes are still in flight.
   demandDeferredFonts?: () => boolean;
   // Custom-element registry hooks; page-script owns the registry.

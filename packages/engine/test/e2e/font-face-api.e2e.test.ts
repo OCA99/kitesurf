@@ -237,3 +237,50 @@ test("document.fonts.load starts a face added with add()", async ({ page }) => {
   expect(out.failingCheck).toBe(false);
   expect(out.loadError).toContain("NetworkError");
 }, 60_000);
+
+test("FontFaceSet reports the start, completion and failures of added faces", async ({ page }) => {
+  await page.goto("http://127.0.0.1:8787/__fixtures/webfont-link.html", { waitUntil: "load" });
+  const result = await page.evaluate(async () => {
+    const events: string[] = [];
+    const face = new FontFace("SetEventGood", 'url("/__fixtures/bungee.woff2?v=events")');
+    const bad = new FontFace("SetEventBad", 'url("/__fixtures/no-such-font.woff2")');
+    const end = new Promise<void>((resolve) => {
+      document.fonts.addEventListener("loading", () => events.push("loading"));
+      document.fonts.addEventListener("loadingdone", (event) =>
+        events.push("done:" + event.fontfaces.length),
+      );
+      document.fonts.addEventListener("loadingerror", (event) => {
+        events.push("error:" + event.fontfaces.length);
+        resolve();
+      });
+    });
+    document.fonts.add(face);
+    document.fonts.add(bad);
+    await Promise.allSettled([face.load(), bad.load()]);
+    await end;
+    return events;
+  });
+  expect(result).toEqual(["loading", "done:1", "error:1"]);
+}, 30000);
+
+test("FontFace registers keyword bold at weight 700", async ({ page }) => {
+  await page.goto("http://127.0.0.1:8787/__fixtures/webfont-link.html", { waitUntil: "load" });
+  await page.evaluate(async () => {
+    const face = new FontFace("KeywordWeight", 'url("/__fixtures/bungee.woff2?v=keyword")', {
+      weight: "bold",
+    });
+    document.fonts.add(face);
+    await face.load();
+  });
+  const cdp = await page.createCDPSession();
+  const dump = await cdp.send("Kitesurf.getFontFaces");
+  const targets = "byTarget" in dump ? Object.values(dump.byTarget) : [];
+  const registered = targets.flatMap((entry) => {
+    if (typeof entry?.json !== "string") return [];
+    const list: unknown = JSON.parse(entry.json);
+    return Array.isArray(list) ? list.filter((item) => item.family === "KeywordWeight") : [];
+  });
+  expect(registered).toContainEqual(
+    expect.objectContaining({ faces: [expect.objectContaining({ weight: 700 })] }),
+  );
+});

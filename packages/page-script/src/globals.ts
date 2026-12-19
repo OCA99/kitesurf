@@ -5328,6 +5328,7 @@ export function installGlobals(
           if (this.status === "loaded") return Promise.resolve(this);
           if (this.#loadPromise) return this.#loadPromise;
           this.#loadPromise = this.#runLoad();
+          ksInternals.fontStarted?.(this, this.#loadPromise);
           return this.#loadPromise;
         }
         async #runLoad(): Promise<FontFace> {
@@ -5336,7 +5337,8 @@ export function installGlobals(
             const bytes =
               fontFaceBytes(this.#source) ??
               (await this.#fetchBytes(fontFaceSourceUrls(this.#source)));
-            const numericWeight = Number.parseInt(this.weight, 10);
+            const numericWeight =
+              this.weight.trim().toLowerCase() === "bold" ? 700 : Number.parseInt(this.weight, 10);
             const registered = (
               state.dom as {
                 registerAuthorFontFace?: (
