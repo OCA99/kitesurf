@@ -2447,15 +2447,15 @@ function normalizeProperty(name: unknown): string {
 }
 
 const supportedPropertyCache = new Map<string, boolean>();
-function assertSupportedProperty(property: string) {
-  if (property.startsWith("--")) return;
+function supportsProperty(property: string): boolean {
+  if (property.startsWith("--")) return true;
   let supported = supportedPropertyCache.get(property);
   if (supported === undefined) {
     const canon =
       opts && typeof opts.canonicalizeInlineStyle === "function"
         ? opts.canonicalizeInlineStyle
         : null;
-    if (!canon) return;
+    if (!canon) return true;
     try {
       supported = canon(`${property}: initial`).length > 0;
     } catch {
@@ -2463,7 +2463,11 @@ function assertSupportedProperty(property: string) {
     }
     supportedPropertyCache.set(property, supported);
   }
-  if (!supported) throw new TypeError(`Unsupported property: ${property}`);
+  return supported;
+}
+
+function assertSupportedProperty(property: string) {
+  if (!supportsProperty(property)) throw new TypeError(`Unsupported property: ${property}`);
 }
 
 const IMAGE_PROPERTIES = new Set([
@@ -2694,7 +2698,8 @@ export class StylePropertyMapReadOnly
     if (typeof declaration.item === "function" && typeof declaration.length === "number") {
       for (let i = 0; i < declaration.length; i++) {
         const property = declaration.item(i);
-        if (!property || seen.has(property)) continue;
+        // Stylo also lists internal longhands that are invalid in author declarations.
+        if (!property || seen.has(property) || !supportsProperty(property)) continue;
         seen.add(property);
         const values = this.getAll(property);
         if (values.length) entries.push([property, values]);
@@ -3119,7 +3124,9 @@ export function makeComputedStyleMap(
   getComputedStyle: (element: unknown) => StyleDeclarationLike,
   specified?: StylePropertyMap,
 ): Idl.StylePropertyMapReadOnly {
-  const map = new StylePropertyMapReadOnly(() => getComputedStyle(element));
+  // This is a live declaration. Reuse its per-mutation cache across the longhands of one map.
+  const declaration = getComputedStyle(element);
+  const map = new StylePropertyMapReadOnly(() => declaration);
   if (!specified) return map;
   const getAll = map.getAll.bind(map);
   map.getAll = (propertyName: unknown) => {

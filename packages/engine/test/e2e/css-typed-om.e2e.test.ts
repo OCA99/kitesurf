@@ -997,3 +997,31 @@ test("CSSNumericValue.parse reifies a math function of any numeric type", async 
     "SyntaxError",
   ]);
 });
+
+test("computed map iteration exposes only readable properties and remains live", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><p id="probe">Text</p><script>
+    const el = document.getElementById("probe");
+    const map = el.computedStyleMap();
+    const entries = Array.from(map);
+    const allReadable = entries.every(([name]) => map.getAll(name).length > 0);
+    const width = String(map.get("width"));
+    el.style.width = "50%";
+    let rejected = false;
+    try { map.getAll("-moz-inert"); } catch (error) { rejected = error instanceof TypeError; }
+    window.result = [allReadable, width, String(map.get("width")), rejected,
+      entries.some(([name]) => name === "font-size"), map.size > 0];
+  </script>`,
+  );
+  expect(await page.evaluate(() => Reflect.get(window, "result"))).toEqual([
+    true,
+    "auto",
+    "50%",
+    true,
+    true,
+    true,
+  ]);
+});
