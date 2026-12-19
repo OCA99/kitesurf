@@ -1,0 +1,4271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 13:47:53 +0000
+Subject: [PATCH] vm: add SimplePropPlan, call_fast and call caches
+
+- Add SimplePropPlan decoding and frame-free execution for hot property and helper patterns.
+- Wire JsObject::call_fast through SimplePropPlan and SmallScalarPlan before generic dispatch.
+- Add weak script/module handles and a two-way CallCache with epoch validation.
+---
+ src/module/mod.rs        |   26 +-
+ src/object/operations.rs |  128 +-
+ src/vm/call_cache.rs     |  350 ++++
+ src/vm/simple_prop.rs    | 3678 ++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 4180 insertions(+), 2 deletions(-)
+ create mode 100644 src/vm/call_cache.rs
+ create mode 100644 src/vm/simple_prop.rs
+
+diff --git a/src/module/mod.rs b/src/module/mod.rs
+index 12a56d9..b01cd09 100644
+--- a/src/module/mod.rs
++++ b/src/module/mod.rs
+@@ -33,7 +33,7 @@ use boa_ast::declaration::ImportAttribute as AstImportAttribute;
+ use boa_engine::js_string;
+ use boa_engine::property::PropertyKey;
+ use boa_engine::value::TryFromJs;
+-use boa_gc::{Finalize, Gc, GcRefCell, Trace};
++use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc};
+ use boa_interner::Interner;
+ use boa_parser::source::ReadChar;
+ use boa_parser::{Parser, Source};
+@@ -179,6 +179,30 @@ pub struct Module {
+     inner: Gc<ModuleRepr>,
+ }
+
++/// Weak handle to a module record, for non-rooting call caches.
++pub(crate) struct WeakModule(WeakGc<ModuleRepr>);
++
++impl std::fmt::Debug for WeakModule {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("WeakModule")
++    }
++}
++
++impl WeakModule {
++    #[inline]
++    pub(crate) fn upgrade(&self) -> Option<Module> {
++        self.0.upgrade().map(|inner| Module { inner })
++    }
++}
++
++impl Module {
++    /// Creates a non-rooting handle to this module for an epoch-guarded cache.
++    #[inline]
++    pub(crate) fn downgrade(&self) -> WeakModule {
++        WeakModule(WeakGc::new(&self.inner))
++    }
++}
++
+ impl std::fmt::Debug for Module {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         // Do not recurse into `namespace`/`kind`: cyclic ES imports
+diff --git a/src/object/operations.rs b/src/object/operations.rs
+index b683d49..90ff071 100644
+--- a/src/object/operations.rs
++++ b/src/object/operations.rs
+@@ -211,6 +211,11 @@ fn is_enumerable_own_property(
+     key: &PropertyKey,
+     context: &mut Context,
+ ) -> JsResult<bool> {
++    if let Some(res) =
++        crate::builtins::proxy::proxy_host_own_property_enumerable(obj, key, context)
++    {
++        return Ok(res?.unwrap_or(false));
++    }
+     let desc = obj.__get_own_property__(key, &mut InternalMethodPropertyContext::new(context))?;
+     Ok(desc.is_some_and(|desc| desc.expect_enumerable()))
+ }
+@@ -653,6 +658,50 @@ impl JsObject {
+         self.call_prepared(argument_count, context)
+     }
+
++    /// Host-side call that runs a ready `SimplePropPlan` or the VM's simple-call fast path.
++    /// Falls back to `call` semantics for every other callable.
++    #[track_caller]
++    #[inline(never)]
++    pub fn call_fast(
++        &self,
++        this: &JsValue,
++        args: &[JsValue],
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++        if self.ks_simple_plan_active() {
++            if let Some(value) = self.ks_try_call_simple_plan(this, args, context) {
++                return Ok(value);
++            }
++        }
++        #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++        if let Some(value) = self.ks_try_call_small_scalar_plan(this, args, context) {
++            return Ok(value);
++        }
++        context.vm.stack.push(this.clone());
++        context.vm.stack.push(self.clone());
++        let argument_count = args.len();
++        context.vm.stack.calling_convention_push_arguments(args);
++        self.call_prepared_inner::<true>(argument_count, context)
++    }
++
++    /// Kitesurf: calls the object, moving pre-built argument values onto the stack.
++    #[track_caller]
++    #[inline(always)]
++    pub(crate) fn call_with_owned_args<const N: usize>(
++        &self,
++        this: JsValue,
++        args: [JsValue; N],
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        context.vm.stack.push(this);
++        context.vm.stack.push(self.clone());
++        for arg in args {
++            context.vm.stack.push(arg);
++        }
++        self.call_prepared(N, context)
++    }
++
+     // apply can populate the actual call slots while borrowing its source,
+     // but must release that borrow before the callee can run.
+     #[track_caller]
+@@ -661,13 +710,38 @@ impl JsObject {
+         &self,
+         argument_count: usize,
+         context: &mut Context,
++    ) -> JsResult<JsValue> {
++        self.call_prepared_inner::<false>(argument_count, context)
++    }
++
++    #[track_caller]
++    #[inline(always)]
++    fn call_prepared_inner<const TRY_FAST: bool>(
++        &self,
++        argument_count: usize,
++        context: &mut Context,
+     ) -> JsResult<JsValue> {
+         // 3. Return ? F.[[Call]](V, argumentsList).
+         #[cfg(debug_assertions)]
+         let frame_index = context.vm.frames.len();
+         let complete = match {
+             let mut call_context = InternalMethodCallContext::new(context);
+-            (self.vtable().__call__)(self, argument_count, &mut call_context)?
++            let result = if TRY_FAST {
++                match crate::builtins::function::try_function_call(
++                    self,
++                    argument_count,
++                    &mut call_context,
++                ) {
++                    Some(crate::builtins::function::OrdinaryCall::Complete) => {
++                        CallValue::Complete
++                    }
++                    Some(crate::builtins::function::OrdinaryCall::Ready) => CallValue::Ready,
++                    None => (self.vtable().__call__)(self, argument_count, &mut call_context)?,
++                }
++            } else {
++                (self.vtable().__call__)(self, argument_count, &mut call_context)?
++            };
++            result
+         } {
+             CallValue::Ready => false,
+             CallValue::Complete => true,
+@@ -941,6 +1015,12 @@ impl JsObject {
+         context: &mut Context,
+     ) -> JsResult<Vec<JsValue>> {
+         // 1. Assert: Type(O) is Object.
++        if matches!(kind, PropertyNameKind::Key)
++            && let Some(keys) =
++                crate::builtins::proxy::try_host_proxy_own_enumerable_string_keys(self, context)
++        {
++            return keys.map(|keys| keys.into_iter().map(JsValue::from).collect());
++        }
+         if let Some(properties) = fast_enumerable_own_property_names(self, kind, context) {
+             return Ok(properties);
+         }
+@@ -1906,3 +1986,49 @@ fn private_method_not_writable_error() -> crate::JsError {
+ fn private_field_exists_error() -> crate::JsError {
+     js_error!(TypeError: "private field already exists on prototype")
+ }
++
++#[cfg(test)]
++mod tests {
++    use crate::{TestAction, run_test_actions};
++    use indoc::indoc;
++
++    #[test]
++    fn bound_instance_of_reaches_the_bound_target() {
++        run_test_actions([
++            TestAction::run(indoc! {r#"
++                function Base() {}
++                var Bound = Base.bind(null);
++                var Nested = Bound.bind({ tag: "nested" });
++                var instance = new Base();
++                var nonInstance = {};
++            "#}),
++            TestAction::assert("instance instanceof Bound"),
++            TestAction::assert("instance instanceof Nested"),
++            TestAction::assert("!(nonInstance instanceof Bound)"),
++        ]);
++    }
++
++    #[test]
++    fn reflect_construct_uses_its_new_target_without_running_getters_twice() {
++        run_test_actions([
++            TestAction::run(indoc! {r#"
++                function Base(value) { this.value = value; }
++                function Other() {}
++                Other.prototype = { tag: "other" };
++                var getterCalls = 0;
++                var targetProto = { tag: "target" };
++                var newTarget = function () {}.bind();
++                Object.defineProperty(newTarget, "prototype", {
++                    get: function () { getterCalls++; return targetProto; },
++                    configurable: true,
++                });
++                var reflected = Reflect.construct(Base, [4], Other);
++                var withGetter = Reflect.construct(Base, [5], newTarget);
++            "#}),
++            TestAction::assert("Object.getPrototypeOf(reflected) === Other.prototype"),
++            TestAction::assert_eq("reflected.value", 4),
++            TestAction::assert("Object.getPrototypeOf(withGetter) === targetProto"),
++            TestAction::assert_eq("getterCalls", 1),
++        ]);
++    }
++}
+diff --git a/src/vm/call_cache.rs b/src/vm/call_cache.rs
+new file mode 100644
+index 0000000..57190f1
+--- /dev/null
++++ b/src/vm/call_cache.rs
+@@ -0,0 +1,350 @@
++//! Epoch-guarded monomorphic call cache.
++//! A hot JS-to-JS call repeats the same callee. This table records one ordinary function's
++//! frame handles as weak pointers, keyed by the callee object's address and the GC sweep epoch,
++//! so a hit skips the object borrow, type check and flag classification without rooting them.
++
++use super::{ActiveRunnable, CodeBlock};
++use crate::{
++    environments::{EnvironmentStack, WeakEnvironmentStack},
++    module::WeakModule,
++    script::WeakScript,
++};
++use boa_gc::{Gc, WeakGc};
++
++#[cfg(test)]
++thread_local! {
++    static CALL_CACHE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++#[cfg(test)]
++pub(crate) fn test_hits() -> u64 {
++    CALL_CACHE_HITS.with(std::cell::Cell::get)
++}
++
++#[cfg(test)]
++pub(crate) fn test_reset() {
++    CALL_CACHE_HITS.with(|hits| hits.set(0));
++}
++
++const CALL_CACHE_SETS: usize = 128;
++
++const CALL_LEXICAL: u8 = 1 << 0;
++const CALL_SLOPPY: u8 = 1 << 1;
++const CALL_HAS_FUNCTION_SCOPE: u8 = 1 << 2;
++
++#[derive(Debug)]
++enum WeakActiveRunnable {
++    Script(WeakScript),
++    Module(WeakModule),
++}
++
++impl WeakActiveRunnable {
++    #[inline]
++    fn downgrade(active: &ActiveRunnable) -> Self {
++        match active {
++            ActiveRunnable::Script(script) => Self::Script(script.downgrade()),
++            ActiveRunnable::Module(module) => Self::Module(module.downgrade()),
++        }
++    }
++
++    #[inline]
++    fn upgrade(&self) -> Option<ActiveRunnable> {
++        match self {
++            Self::Script(script) => Some(ActiveRunnable::Script(script.upgrade()?)),
++            Self::Module(module) => Some(ActiveRunnable::Module(module.upgrade()?)),
++        }
++    }
++}
++
++#[derive(Debug)]
++struct CallCacheEntry {
++    callee_addr: usize,
++    realm_addr: usize,
++    epoch: u32,
++    code: Option<WeakGc<CodeBlock>>,
++    environments: WeakEnvironmentStack,
++    script_or_module: Option<WeakActiveRunnable>,
++    register_count: u32,
++    flags: u8,
++}
++
++impl CallCacheEntry {
++    const EMPTY: Self = Self {
++        callee_addr: 0,
++        realm_addr: 0,
++        epoch: 0,
++        code: None,
++        environments: WeakEnvironmentStack::EMPTY,
++        script_or_module: None,
++        register_count: 0,
++        flags: 0,
++    };
++}
++
++/// Call flags and frame handles restored from the monomorphic cache.
++pub(crate) struct CachedCall {
++    pub(crate) code: Gc<CodeBlock>,
++    pub(crate) environments: EnvironmentStack,
++    pub(crate) script_or_module: Option<ActiveRunnable>,
++    pub(crate) register_count: u32,
++    flags: u8,
++}
++
++impl CachedCall {
++    #[inline]
++    pub(crate) const fn lexical_this(&self) -> bool {
++        self.flags & CALL_LEXICAL != 0
++    }
++
++    #[inline]
++    pub(crate) const fn sloppy(&self) -> bool {
++        self.flags & CALL_SLOPPY != 0
++    }
++
++    #[inline]
++    pub(crate) const fn has_function_scope(&self) -> bool {
++        self.flags & CALL_HAS_FUNCTION_SCOPE != 0
++    }
++}
++
++#[cfg(target_pointer_width = "64")]
++const CALL_HASH: usize = 0x9E37_79B9_7F4A_7C15;
++#[cfg(target_pointer_width = "32")]
++const CALL_HASH: usize = 0x9E37_79B9;
++
++#[inline]
++fn slot_index(callee_addr: usize) -> usize {
++    const { assert!(CALL_CACHE_SETS.is_power_of_two()) };
++    let mixed = callee_addr.wrapping_mul(CALL_HASH);
++    (mixed >> (usize::BITS - CALL_CACHE_SETS.trailing_zeros())) as usize
++}
++
++#[derive(Debug)]
++struct CallCacheSet {
++    entries: [CallCacheEntry; 2],
++    victim: usize,
++}
++
++impl CallCacheSet {
++    fn new() -> Self {
++        Self {
++            entries: [CallCacheEntry::EMPTY, CallCacheEntry::EMPTY],
++            victim: 0,
++        }
++    }
++
++    #[inline]
++    fn find(&self, callee_addr: usize, realm_addr: usize, epoch: u32) -> Option<&CallCacheEntry> {
++        let matches = |entry: &CallCacheEntry| {
++            entry.callee_addr == callee_addr
++                && entry.realm_addr == realm_addr
++                && entry.epoch == epoch
++        };
++        let first = &self.entries[0];
++        if matches(first) {
++            return Some(first);
++        }
++        let second = &self.entries[1];
++        if matches(second) {
++            return Some(second);
++        }
++        None
++    }
++}
++
++/// A bounded two-way table of monomorphic callee entries.
++#[derive(Debug)]
++pub(crate) struct CallCache {
++    sets: Option<Box<[CallCacheSet; CALL_CACHE_SETS]>>,
++}
++
++impl CallCache {
++    pub(crate) fn new() -> Self {
++        Self { sets: None }
++    }
++
++    /// Whether any callee has been cached; false lets simple-only programs skip lookups.
++    #[inline]
++    pub(crate) const fn is_armed(&self) -> bool {
++        self.sets.is_some()
++    }
++
++    /// Restores the entry for `callee_addr` when it was armed under the same epoch and realm.
++    #[inline]
++    pub(crate) fn get(
++        &self,
++        callee_addr: usize,
++        realm_addr: usize,
++        epoch: u32,
++    ) -> Option<CachedCall> {
++        let set = &self.sets.as_ref()?[slot_index(callee_addr)];
++        let entry = set.find(callee_addr, realm_addr, epoch)?;
++        let code = entry.code.as_ref()?.upgrade()?;
++        let environments = entry.environments.upgrade()?;
++        let script_or_module = match &entry.script_or_module {
++            Some(weak) => Some(weak.upgrade()?),
++            None => None,
++        };
++        #[cfg(test)]
++        CALL_CACHE_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
++        Some(CachedCall {
++            code,
++            environments,
++            script_or_module,
++            register_count: entry.register_count,
++            flags: entry.flags,
++        })
++    }
++
++    /// Records a fast call's handles, replacing a collision when necessary.
++    #[allow(clippy::too_many_arguments)]
++    #[inline]
++    pub(crate) fn arm(
++        &mut self,
++        callee_addr: usize,
++        realm_addr: usize,
++        epoch: u32,
++        code: &Gc<CodeBlock>,
++        environments: &EnvironmentStack,
++        script_or_module: &Option<ActiveRunnable>,
++        register_count: u32,
++        lexical_this: bool,
++        is_sloppy: bool,
++        has_function_scope: bool,
++    ) {
++        let sets = self.sets.get_or_insert_with(|| {
++            (0..CALL_CACHE_SETS)
++                .map(|_| CallCacheSet::new())
++                .collect::<Vec<_>>()
++                .into_boxed_slice()
++                .try_into()
++                .expect("call cache has a fixed number of sets")
++        });
++        let set = &mut sets[slot_index(callee_addr)];
++        if set.entries.iter().any(|entry| {
++            entry.callee_addr == callee_addr
++                && entry.realm_addr == realm_addr
++                && entry.epoch == epoch
++        }) {
++            return;
++        }
++        let index = set
++            .entries
++            .iter()
++            .position(|entry| {
++                entry.callee_addr == 0 || entry.epoch != epoch || entry.callee_addr == callee_addr
++            })
++            .unwrap_or_else(|| {
++                let victim = set.victim;
++                set.victim ^= 1;
++                victim
++            });
++        let mut flags = 0u8;
++        if lexical_this {
++            flags |= CALL_LEXICAL;
++        }
++        if is_sloppy {
++            flags |= CALL_SLOPPY;
++        }
++        if has_function_scope {
++            flags |= CALL_HAS_FUNCTION_SCOPE;
++        }
++        set.entries[index] = CallCacheEntry {
++            callee_addr,
++            realm_addr,
++            epoch,
++            code: Some(WeakGc::new(code)),
++            environments: environments.downgrade(),
++            script_or_module: script_or_module.as_ref().map(WeakActiveRunnable::downgrade),
++            register_count,
++            flags,
++        };
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::JsString;
++
++    #[test]
++    fn collisions_replace_entries_without_crossing_epoch_or_realm() {
++        let mut cache = CallCache::new();
++        let code = Gc::new(CodeBlock::new(JsString::from("cache"), 0, false));
++        let environments = EnvironmentStack::new();
++        let addresses: Vec<_> = (1..100_000)
++            .filter(|&address| slot_index(address) == slot_index(1))
++            .take(3)
++            .collect();
++        assert_eq!(addresses.len(), 3);
++        let arm = |cache: &mut CallCache, address, realm, epoch| {
++            cache.arm(
++                address,
++                realm,
++                epoch,
++                &code,
++                &environments,
++                &None,
++                2,
++                false,
++                false,
++                false,
++            );
++        };
++        arm(&mut cache, addresses[0], 10, 20);
++        arm(&mut cache, addresses[1], 10, 20);
++        assert!(cache.get(addresses[0], 10, 20).is_some());
++        assert!(cache.get(addresses[1], 10, 20).is_some());
++        assert!(cache.get(addresses[0], 11, 20).is_none());
++        assert!(cache.get(addresses[0], 10, 21).is_none());
++        arm(&mut cache, addresses[2], 10, 20);
++        assert!(cache.get(addresses[2], 10, 20).is_some());
++        assert!(cache.get(addresses[0], 10, 20).is_none());
++        assert!(cache.get(addresses[1], 10, 20).is_some());
++        arm(&mut cache, addresses[0], 11, 21);
++        assert!(cache.get(addresses[0], 11, 21).is_some());
++        assert!(cache.get(addresses[0], 10, 20).is_none());
++    }
++
++    #[test]
++    fn collection_invalidates_cached_weak_handles() {
++        let mut cache = CallCache::new();
++        let environments = EnvironmentStack::new();
++        let epoch = boa_gc::sweep_epoch();
++        let code = Gc::new(CodeBlock::new(JsString::from("collected"), 0, false));
++        cache.arm(
++            5,
++            7,
++            epoch,
++            &code,
++            &environments,
++            &None,
++            1,
++            false,
++            false,
++            false,
++        );
++        assert!(cache.get(5, 7, epoch).is_some());
++        drop(code);
++        boa_gc::force_collect();
++        let next = boa_gc::sweep_epoch();
++        assert_ne!(next, epoch);
++        assert!(cache.get(5, 7, epoch).is_none());
++        assert!(cache.get(5, 7, next).is_none());
++        let fresh = Gc::new(CodeBlock::new(JsString::from("fresh"), 0, false));
++        cache.arm(
++            5,
++            7,
++            next,
++            &fresh,
++            &environments,
++            &None,
++            1,
++            false,
++            false,
++            false,
++        );
++        let cached = cache.get(5, 7, next).expect("fresh entry");
++        assert_eq!(cached.register_count, 1);
++    }
++}
+diff --git a/src/vm/simple_prop.rs b/src/vm/simple_prop.rs
+new file mode 100644
+index 0000000..98d79fd
+--- /dev/null
++++ b/src/vm/simple_prop.rs
+@@ -0,0 +1,3678 @@
++//! Kitesurf: frame-free execution for straight-line property-arithmetic functions.
++//!
++//! A small method like `function (p) { p.value = (p.value + p.a) & 0xffff; return p.value; }`
++//! compiles to a straight-line sequence of named property reads and writes over integer
++//! registers. This module decodes that shape once per code block and executes it without
++//! pushing a frame, holding one mutable borrow of the single object parameter.
++
++use super::code_block::{CodeBody, Constant};
++use super::small_scalar::math_imul_pristine;
++use super::{CodeBlock, CodeBlockFlags, JsString, JsValue, Opcode, SlotAttributes, Vm};
++use crate::builtins::function::{OrdinaryFunction, ThisMode};
++use crate::builtins::number::f64_to_int32;
++use crate::context::Context;
++use crate::environments::{Environment, EnvironmentStack};
++use crate::object::shape::slot::Slot;
++use crate::object::{ErasedObject, JsObject, RefMut};
++use crate::property::PropertyKey;
++use crate::realm::Realm;
++use crate::string::StaticJsStrings;
++use crate::{JsResult, JsSymbol};
++use boa_ast::scope::{BindingLocator, BindingLocatorScope};
++use std::cell::{Cell, RefCell};
++
++const MAX_REGISTERS: usize = 16;
++const REG_MASK: usize = MAX_REGISTERS - 1;
++const MAX_PARAMS: usize = 4;
++const MAX_STEPS: usize = 24;
++const MAX_WRITES: usize = 2;
++const MAX_CONSTANTS: usize = 16;
++const CONST_MASK: usize = MAX_CONSTANTS - 1;
++const MAX_NAMES: usize = 4;
++const NAME_MASK: usize = MAX_NAMES - 1;
++const NAME_CONST_BASE: usize = MAX_CONSTANTS - 2 * MAX_NAMES;
++const NO_SOURCE: u8 = 0xff;
++const THIS_SOURCE: u8 = 0xfe;
++
++// Register kinds. `RK_ARG + p` marks a loaded argument that may still be an int or the
++// object source; `RK_OBJ` marks the register as an object reference.
++const RK_OTHER: u8 = 0;
++const RK_ARG: u8 = 1;
++const RK_OBJ: u8 = 5;
++const RK_PROP: u8 = 6;
++const RK_STR_CONST: u8 = 7;
++const RK_BOOL: u8 = 8;
++const RK_STR_SRC: u8 = 9;
++const RK_SLOT: u8 = 10;
++const RK_MATH: u8 = 11;
++const RK_IMUL: u8 = 12;
++
++const OP_LOAD_ARG: u8 = 0;
++const OP_CONST: u8 = 1;
++const OP_ADD: u8 = 2;
++const OP_SUB: u8 = 3;
++const OP_MUL: u8 = 4;
++const OP_BIT_AND: u8 = 5;
++const OP_BIT_OR: u8 = 6;
++const OP_BIT_XOR: u8 = 7;
++const OP_INC: u8 = 8;
++const OP_GET: u8 = 9;
++const OP_SET: u8 = 10;
++const OP_MOVE: u8 = 11;
++const OP_GET_LEN: u8 = 12;
++const OP_GET_SLOT: u8 = 13;
++const OP_STR_EQ: u8 = 14;
++const OP_STR_NEQ: u8 = 15;
++const OP_GET_NAME: u8 = 16;
++const OP_NUM_EQ: u8 = 17;
++const OP_NUM_NEQ: u8 = 18;
++const OP_USHR: u8 = 19;
++const OP_IMUL: u8 = 20;
++const OP_SET_NAME: u8 = 21;
++
++// Stages of `Math.imul`'s receiver, method and two pushed arguments in the bytecode.
++const MATH_PUSHED_GLOBAL: u8 = 1;
++const MATH_PUSHED_METHOD: u8 = 2;
++const MATH_PUSHED_ARG0: u8 = 3;
++const MATH_PUSHED_ARG1: u8 = 4;
++const MATH_CALLED: u8 = 5;
++
++#[derive(Clone, Copy)]
++struct Step {
++    op: u8,
++    dst: u8,
++    a: u8,
++    b: u8,
++}
++
++struct ShapeCache {
++    epoch: Cell<u32>,
++    addrs: [Cell<usize>; 2],
++    versions: [Cell<u32>; 2],
++    slots: [[Cell<u16>; MAX_NAMES]; 2],
++    resolved: [Cell<u8>; 2],
++    writable: [Cell<u8>; 2],
++    next: Cell<u8>,
++}
++
++// Tiny frame-free helpers whose bytecode cannot use the integer plan.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum SimpleHelper {
++    None,
++    NullPropRead { arg: u8, ic: u8 },
++    StrengthSelect {
++        ic_a: u8,
++        ic_b: u8,
++        arg_a: u8,
++        arg_b: u8,
++        less: bool,
++    },
++    InstanceOf { arg: u8, env: u16, binding: u16, negate: bool },
++    CountAtoms { acc: u8, atom: u8 },
++    HashTerm { acc: u8, atom: u8, env: u16, binding: u16, id_ic: u8 },
++}
++
++pub(super) struct SimplePropPlan {
++    steps: [Step; MAX_STEPS],
++    constants: [i32; MAX_CONSTANTS],
++    kinds: [u8; MAX_REGISTERS],
++    step_count: u8,
++    constant_count: u8,
++    name_count: u8,
++    object_source: u8,
++    string_source: u8,
++    return_reg: u8,
++    returns_bool: bool,
++    returns_undefined: bool,
++    uses_math: bool,
++    name_write_mask: u8,
++    property_read_mask: u8,
++    property_write_mask: u8,
++    cached_props: bool,
++    helper: SimpleHelper,
++    str_const: Option<Box<JsString>>,
++    shape_cache: ShapeCache,
++}
++
++const SIMPLE_CACHE_SLOTS: usize = 32;
++
++struct SimpleCacheEntry {
++    key: u64,
++    plan: Box<SimplePropPlan>,
++}
++
++thread_local! {
++    static SIMPLE_CACHE: RefCell<[Option<SimpleCacheEntry>; SIMPLE_CACHE_SLOTS]> =
++        const { RefCell::new([const { None }; SIMPLE_CACHE_SLOTS]) };
++}
++
++#[cfg(test)]
++thread_local! {
++    static TEST_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++#[cfg(test)]
++fn test_hits() -> u64 {
++    TEST_HITS.with(std::cell::Cell::get)
++}
++
++#[cfg(test)]
++fn test_reset() {
++    TEST_HITS.with(|hits| hits.set(0));
++}
++
++#[inline]
++fn cache_slot(key: u64) -> usize {
++    let mut h = key ^ (key >> 33);
++    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
++    h ^= h >> 33;
++    (h as usize) & (SIMPLE_CACHE_SLOTS - 1)
++}
++
++#[cold]
++#[inline(never)]
++fn new_plan() -> Box<SimplePropPlan> {
++    Box::new(SimplePropPlan {
++        steps: [Step {
++            op: 0,
++            dst: 0,
++            a: 0,
++            b: 0,
++        }; MAX_STEPS],
++        constants: [0; MAX_CONSTANTS],
++        kinds: [RK_OTHER; MAX_REGISTERS],
++        step_count: 0,
++        constant_count: 0,
++        name_count: 0,
++        object_source: NO_SOURCE,
++        string_source: NO_SOURCE,
++        return_reg: 0,
++        returns_bool: false,
++        returns_undefined: false,
++        uses_math: false,
++        name_write_mask: 0,
++        property_read_mask: 0,
++        property_write_mask: 0,
++        cached_props: false,
++        helper: SimpleHelper::None,
++        str_const: None,
++        shape_cache: ShapeCache {
++            epoch: Cell::new(0),
++            addrs: [const { Cell::new(0) }; 2],
++            versions: [const { Cell::new(0) }; 2],
++            slots: [const { [const { Cell::new(u16::MAX) }; MAX_NAMES] }; 2],
++            resolved: [const { Cell::new(0) }; 2],
++            writable: [const { Cell::new(0) }; 2],
++            next: Cell::new(0),
++        },
++    })
++}
++
++// `body.register_count <= MAX_REGISTERS` bounds every decoded register operand.
++#[inline(always)]
++fn reg_byte(reg: u32) -> u8 {
++    (reg as u8) & (MAX_REGISTERS as u8 - 1)
++}
++
++#[inline(always)]
++fn read_u32(bytes: &[u8], pc: &mut usize) -> Option<u32> {
++    let chunk = bytes.get(*pc..).and_then(|slice| slice.first_chunk::<4>())?;
++    *pc += 4;
++    Some(u32::from_le_bytes(*chunk))
++}
++
++#[inline(always)]
++fn read_u32s2(bytes: &[u8], pc: &mut usize) -> Option<(u32, u32)> {
++    let chunk = bytes.get(*pc..).and_then(|slice| slice.first_chunk::<8>())?;
++    *pc += 8;
++    Some((
++        u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
++        u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
++    ))
++}
++
++#[inline(always)]
++fn read_u32s3(bytes: &[u8], pc: &mut usize) -> Option<(u32, u32, u32)> {
++    let chunk = bytes
++        .get(*pc..)
++        .and_then(|slice| slice.first_chunk::<12>())?;
++    *pc += 12;
++    Some((
++        u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
++        u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
++        u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
++    ))
++}
++
++#[inline(always)]
++fn read_i8(bytes: &[u8], pc: &mut usize) -> Option<i8> {
++    let value = *bytes.get(*pc)?;
++    *pc += 1;
++    Some(value as i8)
++}
++
++#[inline(always)]
++fn read_i16(bytes: &[u8], pc: &mut usize) -> Option<i16> {
++    let chunk = bytes.get(*pc..).and_then(|slice| slice.first_chunk::<2>())?;
++    *pc += 2;
++    Some(i16::from_le_bytes(*chunk))
++}
++
++#[inline(never)]
++fn prop_slot(code: &CodeBlock, ic_index: u8, object: &ErasedObject) -> Option<Slot> {
++    let index = usize::from(ic_index);
++    let slot = match code
++        .initialized_ic(index)
++        .and_then(|ic| ic.get_slot(object.shape()))
++    {
++        Some(slot) => slot,
++        None => prop_slot_direct(code, index, object)?,
++    };
++    if slot
++        .attributes
++        .intersects(SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::PROTOTYPE)
++    {
++        return None;
++    }
++    Some(slot)
++}
++
++#[inline]
++fn prop_slot_direct(code: &CodeBlock, ic_index: usize, object: &ErasedObject) -> Option<Slot> {
++    let name = code.resident_body()?.ic_names.get(ic_index)?.clone();
++    object.shape().lookup(&PropertyKey::String(name))
++}
++
++#[inline]
++fn shape_cache_way(plan: &SimplePropPlan, object: &ErasedObject) -> usize {
++    let shape = object.shape();
++    let cache = &plan.shape_cache;
++    let epoch = boa_gc::sweep_epoch();
++    if cache.epoch.get() != epoch {
++        cache.addrs[0].set(0);
++        cache.addrs[1].set(0);
++        cache.epoch.set(epoch);
++    }
++    let addr = shape.to_addr_usize();
++    // `unique_version` is 0 for shared shapes and bumps on in-place unique mutations.
++    let version = shape.unique_version();
++    if cache.addrs[0].get() == addr && cache.versions[0].get() == version {
++        0
++    } else if cache.addrs[1].get() == addr && cache.versions[1].get() == version {
++        1
++    } else {
++        let way = usize::from(cache.next.get()) & 1;
++        cache.next.set((way ^ 1) as u8);
++        cache.addrs[way].set(addr);
++        cache.versions[way].set(version);
++        for slot in &cache.slots[way] {
++            slot.set(u16::MAX);
++        }
++        cache.resolved[way].set(0);
++        cache.writable[way].set(0);
++        way
++    }
++}
++
++#[inline]
++fn cached_prop_slot(
++    code: &CodeBlock,
++    cache: &ShapeCache,
++    ic: u8,
++    cache_index: u8,
++    object: &ErasedObject,
++    way: usize,
++    write: bool,
++) -> Option<u32> {
++    let index = usize::from(cache_index);
++    if index >= MAX_NAMES {
++        let slot = prop_slot(code, ic, object)?;
++        return (!write || slot.attributes.contains(SlotAttributes::WRITABLE))
++            .then_some(slot.index);
++    }
++    let way = way & 1;
++    let cached = cache.slots[way][index].get();
++    if cached != u16::MAX {
++        return (!write || cache.writable[way].get() & (1 << index) != 0)
++            .then_some(u32::from(cached));
++    }
++    let slot = prop_slot(code, ic, object)?;
++    let writable = slot.attributes.contains(SlotAttributes::WRITABLE);
++    if let Ok(cached) = u16::try_from(slot.index)
++        && cached != u16::MAX
++    {
++        cache.slots[way][index].set(cached);
++        cache.resolved[way].set(cache.resolved[way].get() | (1 << index));
++        if writable {
++            cache.writable[way].set(cache.writable[way].get() | (1 << index));
++        }
++    }
++    (!write || writable).then_some(slot.index)
++}
++
++#[inline(never)]
++fn binding_live_fn() -> fn(&mut Context, &BindingLocator) -> JsResult<Option<JsValue>> {
++    Context::get_binding_live
++}
++
++#[inline(never)]
++fn binding_deleted_fn() -> fn(&Context, &BindingLocator) -> bool {
++    Context::is_deleted_binding
++}
++
++#[inline(never)]
++fn resolve_names(
++    plan: &SimplePropPlan,
++    envs: &EnvironmentStack,
++    context: &mut Context,
++    names: &mut [i32; MAX_NAMES],
++) -> Option<()> {
++    {
++        let global = context.realm().environment();
++        let tip = envs.current_declarative_ref(global)?;
++        if tip.with() || tip.poisoned() {
++            return None;
++        }
++    }
++    let get_binding_live = binding_live_fn();
++    let is_deleted = binding_deleted_fn();
++    for (index, slot) in names[..usize::from(plan.name_count)].iter_mut().enumerate() {
++        let pair = NAME_CONST_BASE + 2 * index;
++        let env_index = plan.constants[pair] as u32;
++        let binding_index = plan.constants[pair + 1] as u32;
++        let locator =
++            BindingLocator::ks_from_parts(JsString::default(), env_index + 2, binding_index, 0);
++        let saved = std::mem::replace(&mut context.vm.frame_mut().environments, envs.clone());
++        let value = if is_deleted(context, &locator) {
++            None
++        } else {
++            get_binding_live(context, &locator).ok().flatten()
++        };
++        context.vm.frame_mut().environments = saved;
++        *slot = value?.as_integer32()?;
++    }
++    Some(())
++}
++
++/// Reads the captured integer bindings of `plan` directly from the closure's environment
++/// chain, rejecting `with`, `eval`-poisoned and deleted bindings.
++#[inline(never)]
++fn read_names_env(
++    plan: &SimplePropPlan,
++    envs: &EnvironmentStack,
++    global: &boa_gc::Gc<crate::environments::DeclarativeEnvironment>,
++    names: &mut [i32; MAX_NAMES],
++) -> Option<()> {
++    let tip = envs.current_declarative_ref(global)?;
++    if tip.with() || tip.poisoned() {
++        return None;
++    }
++    for (index, slot) in names[..usize::from(plan.name_count)].iter_mut().enumerate() {
++        let pair = NAME_CONST_BASE + 2 * index;
++        let env_index = usize::try_from(plan.constants[pair]).ok()?;
++        let binding = u32::try_from(plan.constants[pair + 1]).ok()?;
++        let Environment::Declarative(env) = envs.get(env_index)? else {
++            return None;
++        };
++        if env.is_deleted_binding(binding) {
++            return None;
++        }
++        *slot = env.get(binding)?.as_integer32()?;
++    }
++    Some(())
++}
++
++/// Writes the captured bindings changed by a validated plan back to its closure environment.
++#[inline(never)]
++fn write_names_env(
++    plan: &SimplePropPlan,
++    envs: &EnvironmentStack,
++    names: &[i32; MAX_NAMES],
++) -> Option<()> {
++    let mask = plan.name_write_mask;
++    for index in 0..usize::from(plan.name_count) {
++        if mask & (1 << index) == 0 {
++            continue;
++        }
++        let pair = NAME_CONST_BASE + 2 * index;
++        let env_index = usize::try_from(plan.constants[pair]).ok()?;
++        let binding = u32::try_from(plan.constants[pair + 1]).ok()?;
++        let Environment::Declarative(env) = envs.get(env_index)? else {
++            return None;
++        };
++        if env.is_deleted_binding(binding) {
++            return None;
++        }
++        env.set(binding, JsValue::from(*names.get(index)?));
++    }
++    Some(())
++}
++
++impl SimplePropPlan {
++    fn push(&mut self, op: u8, dst: u8, a: u8, b: u8) -> Option<()> {
++        let index = usize::from(self.step_count);
++        if index >= MAX_STEPS {
++            return None;
++        }
++        self.steps[index] = Step { op, dst, a, b };
++        self.step_count += 1;
++        Some(())
++    }
++
++    fn push_const(&mut self, value: i32, dst: u8) -> Option<()> {
++        let index = usize::from(self.constant_count);
++        if index >= NAME_CONST_BASE {
++            return None;
++        }
++        self.constants[index] = value;
++        self.constant_count += 1;
++        self.push(OP_CONST, dst, index as u8, 0)
++    }
++
++    fn name_slot(&mut self, env_index: u32, binding_index: u32) -> Option<u8> {
++        for index in 0..usize::from(self.name_count) {
++            let pair = NAME_CONST_BASE + 2 * index;
++            if self.constants[pair] == env_index as i32
++                && self.constants[pair + 1] == binding_index as i32
++            {
++                return Some(index as u8);
++            }
++        }
++        let index = usize::from(self.name_count);
++        if index >= MAX_NAMES || env_index > i32::MAX as u32 || binding_index > i32::MAX as u32 {
++            return None;
++        }
++        let pair = NAME_CONST_BASE + 2 * index;
++        self.constants[pair] = env_index as i32;
++        self.constants[pair + 1] = binding_index as i32;
++        self.name_count += 1;
++        Some(index as u8)
++    }
++
++    fn resolve_obj(&mut self, reg: u8) -> Option<()> {
++        let kind = self.kinds[usize::from(reg)];
++        if kind == RK_OBJ {
++            return Some(());
++        }
++        if (RK_ARG..RK_OBJ).contains(&kind) {
++            let param = kind - RK_ARG;
++            if self.object_source != NO_SOURCE && self.object_source != param {
++                return None;
++            }
++            self.object_source = param;
++            self.kinds[usize::from(reg)] = RK_OBJ;
++            return Some(());
++        }
++        None
++    }
++
++    fn resolve_str(&mut self, reg: u8) -> Option<u8> {
++        let kind = self.kinds[usize::from(reg)];
++        if kind == RK_STR_SRC {
++            return (self.string_source != NO_SOURCE).then_some(self.string_source);
++        }
++        if (RK_ARG..RK_OBJ).contains(&kind) {
++            let param = kind - RK_ARG;
++            if self.string_source != NO_SOURCE && self.string_source != param {
++                return None;
++            }
++            self.string_source = param;
++            self.kinds[usize::from(reg)] = RK_STR_SRC;
++            return Some(param);
++        }
++        None
++    }
++}
++
++fn is_return_tail(bytes: &[u8], mut pc: usize) -> bool {
++    if bytes.get(pc) == Some(&(Opcode::CheckReturn as u8)) {
++        pc += 1;
++    }
++    if bytes.get(pc) != Some(&(Opcode::Return as u8)) {
++        return false;
++    }
++    pc += 1;
++    while let Some(&byte) = bytes.get(pc) {
++        match Opcode::decode(byte) {
++            Opcode::CheckReturn | Opcode::Return => pc += 1,
++            _ => return false,
++        }
++    }
++    true
++}
++
++fn decode_null_prop_read(
++    bytes: &[u8],
++    ic_count: usize,
++    param_count: u32,
++) -> Option<SimpleHelper> {
++    let mut pc = 0usize;
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::GetArgument {
++        return None;
++    }
++    pc += 1;
++    let (index, arg_reg) = read_u32s2(bytes, &mut pc)?;
++    if index >= param_count {
++        return None;
++    }
++    let arg = u8::try_from(index).ok()?;
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::StoreNull {
++        return None;
++    }
++    pc += 1;
++    let null_reg = read_u32(bytes, &mut pc)?;
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::StrictEq {
++        return None;
++    }
++    pc += 1;
++    let (cond_reg, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != arg_reg || rhs != null_reg {
++        return None;
++    }
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::JumpIfFalse {
++        return None;
++    }
++    pc += 1;
++    let (else_addr, cond) = read_u32s2(bytes, &mut pc)?;
++    if cond != cond_reg {
++        return None;
++    }
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::StoreNull {
++        return None;
++    }
++    pc += 1;
++    let result_reg = read_u32(bytes, &mut pc)?;
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::Jump {
++        return None;
++    }
++    pc += 1;
++    let end_addr = read_u32(bytes, &mut pc)?;
++    if usize::try_from(else_addr).ok()? != pc {
++        return None;
++    }
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::GetPropertyByName {
++        return None;
++    }
++    pc += 1;
++    let (dst, base, ic) = read_u32s3(bytes, &mut pc)?;
++    if base != arg_reg || dst != result_reg {
++        return None;
++    }
++    if usize::try_from(end_addr).ok()? != pc {
++        return None;
++    }
++    let ic = usize::try_from(ic).ok()?;
++    if ic >= ic_count {
++        return None;
++    }
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::SetAccumulator {
++        return None;
++    }
++    pc += 1;
++    if read_u32(bytes, &mut pc)? != result_reg {
++        return None;
++    }
++    if !is_return_tail(bytes, pc) {
++        return None;
++    }
++    Some(SimpleHelper::NullPropRead {
++        arg,
++        ic: u8::try_from(ic).ok()?,
++    })
++}
++
++fn decode_strength_select(
++    bytes: &[u8],
++    ic_count: usize,
++    param_count: u32,
++) -> Option<SimpleHelper> {
++    let mut pc = 0usize;
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::GetArgument {
++        return None;
++    }
++    pc += 1;
++    let (a_index, a_reg) = read_u32s2(bytes, &mut pc)?;
++    if a_index >= param_count {
++        return None;
++    }
++    let arg_a = u8::try_from(a_index).ok()?;
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::GetArgument {
++        return None;
++    }
++    pc += 1;
++    let (b_index, b_reg) = read_u32s2(bytes, &mut pc)?;
++    if b_index >= param_count {
++        return None;
++    }
++    let arg_b = u8::try_from(b_index).ok()?;
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::GetPropertyByName {
++        return None;
++    }
++    pc += 1;
++    let (a_prop, a_base, ic_a) = read_u32s3(bytes, &mut pc)?;
++    if a_base != a_reg {
++        return None;
++    }
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::GetPropertyByName {
++        return None;
++    }
++    pc += 1;
++    let (b_prop, b_base, ic_b) = read_u32s3(bytes, &mut pc)?;
++    if b_base != b_reg {
++        return None;
++    }
++    let less = match Opcode::decode(*bytes.get(pc)?) {
++        Opcode::JumpIfNotLessThan => true,
++        Opcode::JumpIfNotGreaterThan => false,
++        _ => return None,
++    };
++    pc += 1;
++    let (else_addr, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != a_prop || rhs != b_prop {
++        return None;
++    }
++    let mut true_reg = a_reg;
++    if bytes.get(pc) == Some(&(Opcode::Move as u8)) {
++        pc += 1;
++        let (dst, src) = read_u32s2(bytes, &mut pc)?;
++        if src != a_reg {
++            return None;
++        }
++        true_reg = dst;
++    }
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::Jump {
++        return None;
++    }
++    pc += 1;
++    let end_addr = read_u32(bytes, &mut pc)?;
++    if usize::try_from(else_addr).ok()? != pc {
++        return None;
++    }
++    let mut false_reg = b_reg;
++    if bytes.get(pc) == Some(&(Opcode::Move as u8)) {
++        pc += 1;
++        let (dst, src) = read_u32s2(bytes, &mut pc)?;
++        if src != b_reg {
++            return None;
++        }
++        false_reg = dst;
++    }
++    if usize::try_from(end_addr).ok()? != pc || true_reg != false_reg {
++        return None;
++    }
++    if Opcode::decode(*bytes.get(pc)?) != Opcode::SetAccumulator {
++        return None;
++    }
++    pc += 1;
++    if read_u32(bytes, &mut pc)? != true_reg {
++        return None;
++    }
++    if !is_return_tail(bytes, pc) {
++        return None;
++    }
++    let ic_a = usize::try_from(ic_a).ok()?;
++    let ic_b = usize::try_from(ic_b).ok()?;
++    if ic_a >= ic_count || ic_b >= ic_count {
++        return None;
++    }
++    Some(SimpleHelper::StrengthSelect {
++        ic_a: u8::try_from(ic_a).ok()?,
++        ic_b: u8::try_from(ic_b).ok()?,
++        arg_a,
++        arg_b,
++        less,
++    })
++}
++
++#[inline(always)]
++fn expect_op(bytes: &[u8], pc: &mut usize, opcode: Opcode) -> Option<()> {
++    if Opcode::decode(*bytes.get(*pc)?) != opcode {
++        return None;
++    }
++    *pc += 1;
++    Some(())
++}
++
++fn expect_return(bytes: &[u8], pc: &mut usize) -> Option<()> {
++    if Opcode::decode(*bytes.get(*pc)?) == Opcode::CheckReturn {
++        *pc += 1;
++    }
++    expect_op(bytes, pc, Opcode::Return)
++}
++
++fn constant_is_string(body: &CodeBody, index: u32, expected: &str) -> bool {
++    matches!(
++        body.constants.get(index as usize),
++        Some(Constant::String(value)) if value.as_str() == expected
++    )
++}
++
++fn stacked_locator(body: &CodeBody, binding_index: u32) -> Option<(u16, u16)> {
++    let locator = body.bindings.get(binding_index as usize)?;
++    let BindingLocatorScope::Stack(env) = locator.scope() else {
++        return None;
++    };
++    Some((
++        u16::try_from(env).ok()?,
++        u16::try_from(locator.binding_index()).ok()?,
++    ))
++}
++
++fn decode_instance_of(bytes: &[u8], body: &CodeBody) -> Option<SimpleHelper> {
++    let mut pc = 0usize;
++    expect_op(bytes, &mut pc, Opcode::GetArgument)?;
++    let (index, arg_reg) = read_u32s2(bytes, &mut pc)?;
++    if index >= body.parameter_length {
++        return None;
++    }
++    let arg = u8::try_from(index).ok()?;
++    expect_op(bytes, &mut pc, Opcode::GetName)?;
++    let (binding_reg, binding_index) = read_u32s2(bytes, &mut pc)?;
++    if binding_reg == arg_reg {
++        return None;
++    }
++    let (env, binding) = stacked_locator(body, binding_index)?;
++    expect_op(bytes, &mut pc, Opcode::InstanceOf)?;
++    let (cond_reg, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != arg_reg || rhs != binding_reg {
++        return None;
++    }
++    let mut negate = false;
++    if Opcode::decode(*bytes.get(pc)?) == Opcode::LogicalNot {
++        pc += 1;
++        if read_u32(bytes, &mut pc)? != cond_reg {
++            return None;
++        }
++        negate = true;
++    }
++    expect_op(bytes, &mut pc, Opcode::SetAccumulator)?;
++    if read_u32(bytes, &mut pc)? != cond_reg || !is_return_tail(bytes, pc) {
++        return None;
++    }
++    Some(SimpleHelper::InstanceOf {
++        arg,
++        env,
++        binding,
++        negate,
++    })
++}
++
++fn decode_count_atoms(bytes: &[u8], body: &CodeBody) -> Option<SimpleHelper> {
++    let mut pc = 0usize;
++    expect_op(bytes, &mut pc, Opcode::GetArgument)?;
++    let (acc_index, acc_reg) = read_u32s2(bytes, &mut pc)?;
++    if acc_index >= body.parameter_length {
++        return None;
++    }
++    let acc = u8::try_from(acc_index).ok()?;
++    expect_op(bytes, &mut pc, Opcode::GetArgument)?;
++    let (atom_index, atom_reg) = read_u32s2(bytes, &mut pc)?;
++    if atom_index >= body.parameter_length || atom_index == acc_index {
++        return None;
++    }
++    let atom = u8::try_from(atom_index).ok()?;
++    expect_op(bytes, &mut pc, Opcode::Move)?;
++    let (typeof_reg, moved) = read_u32s2(bytes, &mut pc)?;
++    if moved != atom_reg || typeof_reg == atom_reg || typeof_reg == acc_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::TypeOf)?;
++    if read_u32(bytes, &mut pc)? != typeof_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreLiteral)?;
++    let (str_reg, const_index) = read_u32s2(bytes, &mut pc)?;
++    if !constant_is_string(body, const_index, "number")
++        || [acc_reg, atom_reg, typeof_reg].contains(&str_reg)
++    {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StrictEq)?;
++    let (cond_reg, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != typeof_reg || rhs != str_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::JumpIfFalse)?;
++    let (else_addr, cond) = read_u32s2(bytes, &mut pc)?;
++    if cond != cond_reg {
++        return None;
++    }
++    let else_addr = usize::try_from(else_addr).ok()?;
++    expect_op(bytes, &mut pc, Opcode::Add)?;
++    let (first_sum, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != acc_reg || rhs != atom_reg || [acc_reg, atom_reg].contains(&first_sum) {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreOne)?;
++    let one_reg = read_u32(bytes, &mut pc)?;
++    if one_reg == first_sum {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::Add)?;
++    let (sum, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != first_sum || rhs != one_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreZero)?;
++    let zero_reg = read_u32(bytes, &mut pc)?;
++    if zero_reg == sum {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::BitOr)?;
++    let (result, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != sum || rhs != zero_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::SetAccumulator)?;
++    if read_u32(bytes, &mut pc)? != result {
++        return None;
++    }
++    expect_return(bytes, &mut pc)?;
++    expect_op(bytes, &mut pc, Opcode::Jump)?;
++    let target = read_u32(bytes, &mut pc)?;
++    if usize::try_from(target).ok()? != else_addr || pc != else_addr {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreInt8)?;
++    let three_reg = read_u32(bytes, &mut pc)?;
++    if read_i8(bytes, &mut pc)? != 3 || [acc_reg, atom_reg].contains(&three_reg) {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::Add)?;
++    let (sum, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != acc_reg || rhs != three_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreZero)?;
++    let zero_reg = read_u32(bytes, &mut pc)?;
++    if zero_reg == sum {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::BitOr)?;
++    let (result, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != sum || rhs != zero_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::SetAccumulator)?;
++    if read_u32(bytes, &mut pc)? != result || !is_return_tail(bytes, pc) {
++        return None;
++    }
++    Some(SimpleHelper::CountAtoms { acc, atom })
++}
++
++fn decode_math_imul_33(
++    bytes: &[u8],
++    pc: &mut usize,
++    body: &CodeBody,
++    acc_reg: u32,
++    atom_reg: u32,
++) -> Option<u32> {
++    expect_op(bytes, pc, Opcode::GetNameGlobal)?;
++    let (math_reg, binding_index, math_ic) = read_u32s3(bytes, pc)?;
++    let locator = body.bindings.get(binding_index as usize)?;
++    if locator.name() != &StaticJsStrings::MATH
++        || locator.scope() != BindingLocatorScope::GlobalObject
++        || body.ic_names.get(math_ic as usize)? != &StaticJsStrings::MATH
++        || [acc_reg, atom_reg].contains(&math_reg)
++    {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::GetPropertyByName)?;
++    let (method_reg, base, method_ic) = read_u32s3(bytes, pc)?;
++    if base != math_reg
++        || body.ic_names.get(method_ic as usize)? != "imul"
++        || [acc_reg, atom_reg].contains(&method_reg)
++    {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::PushFromRegister)?;
++    if read_u32(bytes, pc)? != math_reg {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::PushFromRegister)?;
++    if read_u32(bytes, pc)? != method_reg {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::PushFromRegister)?;
++    if read_u32(bytes, pc)? != acc_reg {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::StoreInt8)?;
++    let const_reg = read_u32(bytes, pc)?;
++    if read_i8(bytes, pc)? != 33 || [acc_reg, atom_reg].contains(&const_reg) {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::PushFromRegister)?;
++    if read_u32(bytes, pc)? != const_reg {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::Call)?;
++    if read_u32(bytes, pc)? != 2 {
++        return None;
++    }
++    expect_op(bytes, pc, Opcode::PopIntoRegister)?;
++    let result = read_u32(bytes, pc)?;
++    if [acc_reg, atom_reg].contains(&result) {
++        return None;
++    }
++    Some(result)
++}
++
++fn decode_hash_term(bytes: &[u8], body: &CodeBody) -> Option<SimpleHelper> {
++    let mut pc = 0usize;
++    expect_op(bytes, &mut pc, Opcode::GetArgument)?;
++    let (acc_index, acc_reg) = read_u32s2(bytes, &mut pc)?;
++    if acc_index >= body.parameter_length {
++        return None;
++    }
++    let acc = u8::try_from(acc_index).ok()?;
++    expect_op(bytes, &mut pc, Opcode::GetArgument)?;
++    let (atom_index, atom_reg) = read_u32s2(bytes, &mut pc)?;
++    if atom_index >= body.parameter_length || atom_index == acc_index {
++        return None;
++    }
++    let atom = u8::try_from(atom_index).ok()?;
++    expect_op(bytes, &mut pc, Opcode::Move)?;
++    let (typeof_reg, moved) = read_u32s2(bytes, &mut pc)?;
++    if moved != atom_reg || typeof_reg == atom_reg || typeof_reg == acc_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::TypeOf)?;
++    if read_u32(bytes, &mut pc)? != typeof_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreLiteral)?;
++    let (str_reg, const_index) = read_u32s2(bytes, &mut pc)?;
++    if !constant_is_string(body, const_index, "number")
++        || [acc_reg, atom_reg, typeof_reg].contains(&str_reg)
++    {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StrictEq)?;
++    let (cond_reg, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != typeof_reg || rhs != str_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::JumpIfFalse)?;
++    let (first_end, cond) = read_u32s2(bytes, &mut pc)?;
++    if cond != cond_reg {
++        return None;
++    }
++    let first_end = usize::try_from(first_end).ok()?;
++    let mul = decode_math_imul_33(bytes, &mut pc, body, acc_reg, atom_reg)?;
++    expect_op(bytes, &mut pc, Opcode::Add)?;
++    let (sum, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != mul || rhs != atom_reg || [acc_reg, atom_reg].contains(&sum) {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreZero)?;
++    let zero_reg = read_u32(bytes, &mut pc)?;
++    if zero_reg == sum {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::BitOr)?;
++    let (result, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != sum || rhs != zero_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::SetAccumulator)?;
++    if read_u32(bytes, &mut pc)? != result {
++        return None;
++    }
++    expect_return(bytes, &mut pc)?;
++    expect_op(bytes, &mut pc, Opcode::Jump)?;
++    let target = read_u32(bytes, &mut pc)?;
++    if usize::try_from(target).ok()? != first_end || pc != first_end {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::GetName)?;
++    let (sym_reg, binding_index) = read_u32s2(bytes, &mut pc)?;
++    let (env, binding) = stacked_locator(body, binding_index)?;
++    if [acc_reg, atom_reg].contains(&sym_reg) {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::InstanceOf)?;
++    let (cond_reg, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != atom_reg || rhs != sym_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::JumpIfFalse)?;
++    let (second_end, cond) = read_u32s2(bytes, &mut pc)?;
++    if cond != cond_reg {
++        return None;
++    }
++    let second_end = usize::try_from(second_end).ok()?;
++    let mul = decode_math_imul_33(bytes, &mut pc, body, acc_reg, atom_reg)?;
++    expect_op(bytes, &mut pc, Opcode::GetPropertyByName)?;
++    let (prop_reg, base, id_ic) = read_u32s3(bytes, &mut pc)?;
++    if base != atom_reg || [acc_reg, atom_reg, mul].contains(&prop_reg) {
++        return None;
++    }
++    let id_ic = u8::try_from(id_ic).ok()?;
++    if body.ic_names.get(usize::from(id_ic))? == &StaticJsStrings::LENGTH {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::Add)?;
++    let (first_sum, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != mul || rhs != prop_reg || [acc_reg, atom_reg].contains(&first_sum) {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreInt8)?;
++    let seven_reg = read_u32(bytes, &mut pc)?;
++    if read_i8(bytes, &mut pc)? != 7
++        || [acc_reg, atom_reg, first_sum].contains(&seven_reg)
++    {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::Add)?;
++    let (second_sum, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != first_sum || rhs != seven_reg || [acc_reg, atom_reg].contains(&second_sum) {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::StoreZero)?;
++    let zero_reg = read_u32(bytes, &mut pc)?;
++    if zero_reg == second_sum {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::BitOr)?;
++    let (result, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++    if lhs != second_sum || rhs != zero_reg {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::SetAccumulator)?;
++    if read_u32(bytes, &mut pc)? != result {
++        return None;
++    }
++    expect_return(bytes, &mut pc)?;
++    expect_op(bytes, &mut pc, Opcode::Jump)?;
++    let target = read_u32(bytes, &mut pc)?;
++    if usize::try_from(target).ok()? != second_end || pc != second_end {
++        return None;
++    }
++    expect_op(bytes, &mut pc, Opcode::SetAccumulator)?;
++    if read_u32(bytes, &mut pc)? != acc_reg || !is_return_tail(bytes, pc) {
++        return None;
++    }
++    Some(SimpleHelper::HashTerm {
++        acc,
++        atom,
++        env,
++        binding,
++        id_ic,
++    })
++}
++
++fn decode_simple_helper(bytes: &[u8], body: &CodeBody) -> Option<SimpleHelper> {
++    let ic_count = body.ic_names.len();
++    let param_count = body.parameter_length;
++    decode_null_prop_read(bytes, ic_count, param_count)
++        .or_else(|| decode_strength_select(bytes, ic_count, param_count))
++        .or_else(|| decode_instance_of(bytes, body))
++        .or_else(|| decode_count_atoms(bytes, body))
++        .or_else(|| decode_hash_term(bytes, body))
++}
++
++#[cold]
++#[inline(never)]
++pub(super) fn build_simple_prop_plan(code: &CodeBlock) -> Option<Box<SimplePropPlan>> {
++    let flags = code.flags.get();
++    if flags.intersects(
++        CodeBlockFlags::IS_CLASS_CONSTRUCTOR
++            | CodeBlockFlags::IS_DERIVED_CONSTRUCTOR
++            | CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER
++            | CodeBlockFlags::HAS_BINDING_IDENTIFIER
++            | CodeBlockFlags::HAS_FUNCTION_SCOPE
++            | CodeBlockFlags::IS_ASYNC
++            | CodeBlockFlags::IS_GENERATOR,
++    ) {
++        return None;
++    }
++    let body = code.resident_body()?;
++    if !body.handlers.is_empty()
++        || !body.mapped_arguments_binding_indices.is_empty()
++        || body.parameter_length as usize > MAX_PARAMS
++        || body.register_count as usize > MAX_REGISTERS
++    {
++        return None;
++    }
++    let _guard = code.bytecode.pin_guard();
++    let bytes = code.bytecode.bytes();
++    let mut plan = new_plan();
++    if let Some(helper) = decode_simple_helper(bytes, body) {
++        plan.helper = helper;
++        plan.uses_math = matches!(helper, SimpleHelper::HashTerm { .. });
++        return Some(plan);
++    }
++    let mut pc = 0usize;
++    let mut done = false;
++    let mut write_steps = 0u8;
++    let mut math_stage = 0u8;
++    let mut reg_step = [0u8; MAX_REGISTERS];
++    while pc < bytes.len() {
++        let opcode = Opcode::decode(*bytes.get(pc)?);
++        pc += 1;
++        if (math_stage == MATH_PUSHED_GLOBAL && opcode != Opcode::PushFromRegister)
++            || (math_stage == MATH_PUSHED_ARG1 && opcode != Opcode::Call)
++            || (math_stage == MATH_CALLED && opcode != Opcode::PopIntoRegister)
++        {
++            return None;
++        }
++        match opcode {
++            Opcode::GetArgument => {
++                let (index, dst) = read_u32s2(bytes, &mut pc)?;
++                let index = index as usize;
++                let dst = reg_byte(dst);
++                if index >= body.parameter_length as usize || index >= MAX_PARAMS {
++                    return None;
++                }
++                plan.kinds[usize::from(dst)] = RK_ARG + index as u8;
++                plan.push(OP_LOAD_ARG, dst, index as u8, 0)?;
++            }
++            Opcode::This => {
++                let dst = reg_byte(read_u32(bytes, &mut pc)?);
++                if code.this_mode == ThisMode::Lexical {
++                    return None;
++                }
++                if plan.object_source != NO_SOURCE && plan.object_source != THIS_SOURCE {
++                    return None;
++                }
++                plan.object_source = THIS_SOURCE;
++                plan.kinds[usize::from(dst)] = RK_OBJ;
++            }
++            Opcode::GetThisPropertyByName => {
++                let (dst, ic) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let ic = ic as usize;
++                if ic >= body.ic_names.len() || ic > u8::MAX as usize {
++                    return None;
++                }
++                if code.this_mode == ThisMode::Lexical {
++                    return None;
++                }
++                if plan.object_source != NO_SOURCE && plan.object_source != THIS_SOURCE {
++                    return None;
++                }
++                plan.object_source = THIS_SOURCE;
++                plan.kinds[usize::from(dst)] = RK_PROP;
++                reg_step[usize::from(dst)] = plan.step_count;
++                plan.push(OP_GET, dst, ic as u8, 0)?;
++            }
++            Opcode::StoreZero | Opcode::StoreOne => {
++                let dst = reg_byte(read_u32(bytes, &mut pc)?);
++                plan.kinds[usize::from(dst)] = RK_OTHER;
++                plan.push_const(i32::from(opcode == Opcode::StoreOne), dst)?;
++            }
++            Opcode::StoreInt8 | Opcode::StoreInt16 | Opcode::StoreInt32 => {
++                let (dst, value) = match opcode {
++                    Opcode::StoreInt8 => (
++                        read_u32(bytes, &mut pc)?,
++                        i32::from(read_i8(bytes, &mut pc)?),
++                    ),
++                    Opcode::StoreInt16 => (
++                        read_u32(bytes, &mut pc)?,
++                        i32::from(read_i16(bytes, &mut pc)?),
++                    ),
++                    _ => {
++                        let (dst, value) = read_u32s2(bytes, &mut pc)?;
++                        (dst, value as i32)
++                    }
++                };
++                let dst = reg_byte(dst);
++                plan.kinds[usize::from(dst)] = RK_OTHER;
++                plan.push_const(value, dst)?;
++            }
++            Opcode::GetPropertyByName => {
++                let (dst, base, ic) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let base = reg_byte(base);
++                let ic = ic as usize;
++                if ic >= body.ic_names.len() || ic > u8::MAX as usize {
++                    return None;
++                }
++                if plan.kinds[usize::from(base)] == RK_MATH {
++                    if math_stage != 0 || body.ic_names.get(ic)? != "imul" {
++                        return None;
++                    }
++                    plan.kinds[usize::from(dst)] = RK_IMUL;
++                    plan.uses_math = true;
++                } else {
++                    plan.resolve_obj(base)?;
++                    plan.kinds[usize::from(dst)] = RK_PROP;
++                    reg_step[usize::from(dst)] = plan.step_count;
++                    plan.push(OP_GET, dst, ic as u8, 0)?;
++                }
++            }
++            Opcode::GetLengthProperty => {
++                let (dst, base, _) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let base = reg_byte(base);
++                let param = plan.resolve_str(base)?;
++                plan.kinds[usize::from(dst)] = RK_OTHER;
++                plan.push(OP_GET_LEN, dst, param, 0)?;
++            }
++            Opcode::StoreLiteral => {
++                let (dst, index) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let Some(Constant::String(value)) = body.constants.get(index as usize) else {
++                    return None;
++                };
++                if plan.str_const.is_some() {
++                    return None;
++                }
++                plan.str_const = Some(Box::new(value.clone()));
++                plan.kinds[usize::from(dst)] = RK_STR_CONST;
++            }
++            Opcode::Move => {
++                let (dst, src) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let src = reg_byte(src);
++                let kind = plan.kinds[usize::from(src)];
++                if matches!(
++                    kind,
++                    RK_OBJ | RK_STR_CONST | RK_STR_SRC | RK_SLOT | RK_MATH | RK_IMUL
++                ) || matches!(
++                    plan.kinds[usize::from(dst)],
++                    RK_OBJ | RK_MATH | RK_IMUL
++                ) {
++                    return None;
++                }
++                plan.kinds[usize::from(dst)] = kind;
++                reg_step[usize::from(dst)] = reg_step[usize::from(src)];
++                plan.push(OP_MOVE, dst, src, 0)?;
++            }
++            Opcode::GetName => {
++                let (dst, binding) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let locator = body.bindings.get(binding as usize)?;
++                let BindingLocatorScope::Stack(env_index) = locator.scope() else {
++                    return None;
++                };
++                let name_index = plan.name_slot(env_index, locator.binding_index())?;
++                plan.kinds[usize::from(dst)] = RK_OTHER;
++                plan.push(OP_GET_NAME, dst, name_index, 0)?;
++            }
++            Opcode::GetNameGlobal => {
++                let (dst, binding, ic) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                if math_stage != 0 {
++                    return None;
++                }
++                let locator = body.bindings.get(binding as usize)?;
++                if locator.name() != &StaticJsStrings::MATH
++                    || locator.scope() != BindingLocatorScope::GlobalObject
++                    || body.ic_names.get(ic as usize)? != &StaticJsStrings::MATH
++                {
++                    return None;
++                }
++                plan.kinds[usize::from(dst)] = RK_MATH;
++            }
++            Opcode::PushFromRegister => {
++                let src = reg_byte(read_u32(bytes, &mut pc)?);
++                let kind = plan.kinds[usize::from(src)];
++                match math_stage {
++                    0 if kind == RK_MATH => math_stage = MATH_PUSHED_GLOBAL,
++                    MATH_PUSHED_GLOBAL if kind == RK_IMUL => math_stage = MATH_PUSHED_METHOD,
++                    MATH_PUSHED_METHOD | MATH_PUSHED_ARG0
++                        if matches!(kind, RK_OTHER | RK_ARG | RK_PROP | RK_BOOL) =>
++                    {
++                        let reserved = body.register_count as usize;
++                        if reserved + 2 > MAX_REGISTERS {
++                            return None;
++                        }
++                        let scratch = if math_stage == MATH_PUSHED_METHOD {
++                            reserved as u8
++                        } else {
++                            reserved as u8 + 1
++                        };
++                        plan.kinds[usize::from(scratch)] = RK_OTHER;
++                        plan.push(OP_MOVE, scratch, src, 0)?;
++                        math_stage += 1;
++                    }
++                    _ => return None,
++                }
++            }
++            Opcode::Call => {
++                let argument_count = read_u32(bytes, &mut pc)? as usize;
++                if math_stage != MATH_PUSHED_ARG1 || argument_count != 2 {
++                    return None;
++                }
++                math_stage = MATH_CALLED;
++            }
++            Opcode::PopIntoRegister => {
++                let dst = reg_byte(read_u32(bytes, &mut pc)?);
++                if math_stage != MATH_CALLED || (body.register_count as usize) + 2 > MAX_REGISTERS {
++                    return None;
++                }
++                let scratch = body.register_count as u8;
++                plan.kinds[usize::from(dst)] = RK_OTHER;
++                plan.push(OP_IMUL, dst, scratch, scratch + 1)?;
++                math_stage = 0;
++            }
++            Opcode::SetName => {
++                let (src, binding) = read_u32s2(bytes, &mut pc)?;
++                let src = reg_byte(src);
++                let locator = body.bindings.get(binding as usize)?;
++                let BindingLocatorScope::Stack(env_index) = locator.scope() else {
++                    return None;
++                };
++                if !matches!(
++                    plan.kinds[usize::from(src)],
++                    RK_OTHER | RK_ARG | RK_PROP
++                ) {
++                    return None;
++                }
++                let name_index = plan.name_slot(env_index, locator.binding_index())?;
++                plan.name_write_mask |= 1 << name_index;
++                plan.push(OP_SET_NAME, 0, name_index, src)?;
++            }
++            Opcode::StrictEq | Opcode::StrictNotEq => {
++                let (dst, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let lhs = reg_byte(lhs);
++                let rhs = reg_byte(rhs);
++                let lhs_kind = plan.kinds[usize::from(lhs)];
++                let rhs_kind = plan.kinds[usize::from(rhs)];
++                let prop = if lhs_kind == RK_PROP && rhs_kind == RK_STR_CONST {
++                    Some(lhs)
++                } else if rhs_kind == RK_PROP && lhs_kind == RK_STR_CONST {
++                    Some(rhs)
++                } else {
++                    None
++                };
++                if let Some(prop) = prop {
++                    let step = usize::from(reg_step[usize::from(prop)]);
++                    if step >= usize::from(plan.step_count) || plan.steps[step].op != OP_GET {
++                        return None;
++                    }
++                    plan.steps[step].op = OP_GET_SLOT;
++                    plan.kinds[usize::from(prop)] = RK_SLOT;
++                    plan.kinds[usize::from(dst)] = RK_BOOL;
++                    let op = if opcode == Opcode::StrictEq {
++                        OP_STR_EQ
++                    } else {
++                        OP_STR_NEQ
++                    };
++                    plan.push(op, dst, prop, 0)?;
++                } else {
++                    let numeric = matches!(lhs_kind, RK_OTHER | RK_ARG)
++                        && matches!(rhs_kind, RK_OTHER | RK_ARG);
++                    if !numeric {
++                        return None;
++                    }
++                    plan.kinds[usize::from(dst)] = RK_BOOL;
++                    let op = if opcode == Opcode::StrictEq {
++                        OP_NUM_EQ
++                    } else {
++                        OP_NUM_NEQ
++                    };
++                    plan.push(op, dst, lhs, rhs)?;
++                }
++            }
++            Opcode::SetPropertyByName => {
++                let (value, object, ic) = read_u32s3(bytes, &mut pc)?;
++                let value = reg_byte(value);
++                let object = reg_byte(object);
++                let ic = ic as usize;
++                if ic >= body.ic_names.len() || ic > u8::MAX as usize {
++                    return None;
++                }
++                plan.resolve_obj(object)?;
++                let value_kind = plan.kinds[usize::from(value)];
++                if matches!(
++                    value_kind,
++                    RK_OBJ
++                        | RK_STR_CONST
++                        | RK_STR_SRC
++                        | RK_SLOT
++                        | RK_BOOL
++                        | RK_MATH
++                        | RK_IMUL
++                ) {
++                    return None;
++                }
++                write_steps += 1;
++                if write_steps as usize > MAX_WRITES {
++                    return None;
++                }
++                plan.push(OP_SET, 0, ic as u8, value)?;
++            }
++            Opcode::SetThisPropertyByName => {
++                let (value, ic) = read_u32s2(bytes, &mut pc)?;
++                let value = reg_byte(value);
++                let ic = ic as usize;
++                if ic >= body.ic_names.len() || ic > u8::MAX as usize {
++                    return None;
++                }
++                if code.this_mode == ThisMode::Lexical {
++                    return None;
++                }
++                if plan.object_source != NO_SOURCE && plan.object_source != THIS_SOURCE {
++                    return None;
++                }
++                plan.object_source = THIS_SOURCE;
++                let value_kind = plan.kinds[usize::from(value)];
++                if matches!(
++                    value_kind,
++                    RK_OBJ
++                        | RK_STR_CONST
++                        | RK_STR_SRC
++                        | RK_SLOT
++                        | RK_BOOL
++                        | RK_MATH
++                        | RK_IMUL
++                ) {
++                    return None;
++                }
++                write_steps += 1;
++                if write_steps as usize > MAX_WRITES {
++                    return None;
++                }
++                plan.push(OP_SET, 0, ic as u8, value)?;
++            }
++            Opcode::Add
++            | Opcode::Sub
++            | Opcode::Mul
++            | Opcode::BitAnd
++            | Opcode::BitOr
++            | Opcode::BitXor
++            | Opcode::UnsignedShiftRight => {
++                let (dst, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let lhs = reg_byte(lhs);
++                let rhs = reg_byte(rhs);
++                let lhs_kind = plan.kinds[usize::from(lhs)];
++                let rhs_kind = plan.kinds[usize::from(rhs)];
++                if matches!(
++                    lhs_kind,
++                    RK_OBJ | RK_STR_CONST | RK_STR_SRC | RK_SLOT | RK_MATH | RK_IMUL
++                ) || matches!(
++                    rhs_kind,
++                    RK_OBJ | RK_STR_CONST | RK_STR_SRC | RK_SLOT | RK_MATH | RK_IMUL
++                ) {
++                    return None;
++                }
++                plan.kinds[usize::from(dst)] = RK_OTHER;
++                let op = match opcode {
++                    Opcode::Add => OP_ADD,
++                    Opcode::Sub => OP_SUB,
++                    Opcode::Mul => OP_MUL,
++                    Opcode::BitAnd => OP_BIT_AND,
++                    Opcode::BitOr => OP_BIT_OR,
++                    Opcode::UnsignedShiftRight => OP_USHR,
++                    _ => OP_BIT_XOR,
++                };
++                plan.push(op, dst, lhs, rhs)?;
++            }
++            Opcode::Inc => {
++                let (dst, src) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let src = reg_byte(src);
++                let kind = plan.kinds[usize::from(src)];
++                if matches!(
++                    kind,
++                    RK_OBJ | RK_STR_CONST | RK_STR_SRC | RK_SLOT | RK_MATH | RK_IMUL
++                ) {
++                    return None;
++                }
++                plan.kinds[usize::from(dst)] = RK_OTHER;
++                plan.push(OP_INC, dst, src, 0)?;
++            }
++            Opcode::CheckReturn => {
++                if Opcode::decode(*bytes.get(pc)?) != Opcode::Return {
++                    return None;
++                }
++            }
++            Opcode::Return => {
++                while pc < bytes.len() {
++                    match Opcode::decode(*bytes.get(pc)?) {
++                        Opcode::CheckReturn | Opcode::Return => pc += 1,
++                        _ => return None,
++                    }
++                }
++                plan.returns_undefined = true;
++                done = true;
++                break;
++            }
++            Opcode::SetAccumulator => {
++                let src = reg_byte(read_u32(bytes, &mut pc)?);
++                let kind = plan.kinds[usize::from(src)];
++                if matches!(
++                    kind,
++                    RK_OBJ | RK_STR_CONST | RK_STR_SRC | RK_SLOT | RK_MATH | RK_IMUL
++                ) {
++                    return None;
++                }
++                plan.returns_bool = kind == RK_BOOL;
++                plan.return_reg = src;
++                let mut returns = 0usize;
++                while pc < bytes.len() {
++                    match Opcode::decode(*bytes.get(pc)?) {
++                        Opcode::CheckReturn => pc += 1,
++                        Opcode::Return => {
++                            pc += 1;
++                            returns += 1;
++                        }
++                        _ => return None,
++                    }
++                }
++                if returns == 0 {
++                    return None;
++                }
++                done = true;
++                break;
++            }
++            _ => return None,
++        }
++    }
++    if !done || pc != bytes.len() || math_stage != 0 {
++        return None;
++    }
++    if plan.object_source == NO_SOURCE && plan.string_source == NO_SOURCE && plan.name_count == 0 {
++        return None;
++    }
++    if plan.name_write_mask != 0
++        && (plan.object_source != NO_SOURCE || plan.string_source != NO_SOURCE || write_steps != 0)
++    {
++        return None;
++    }
++    let kinds = plan.kinds;
++    let mut used = 1u32 << (usize::from(plan.return_reg) & REG_MASK);
++    for index in 0..usize::from(plan.step_count) {
++        let step = plan.steps[index];
++        match step.op {
++            OP_ADD
++            | OP_SUB
++            | OP_MUL
++            | OP_BIT_AND
++            | OP_BIT_OR
++            | OP_BIT_XOR
++            | OP_USHR
++            | OP_IMUL
++            | OP_NUM_EQ
++            | OP_NUM_NEQ => {
++                used |= 1 << (usize::from(step.a) & REG_MASK);
++                used |= 1 << (usize::from(step.b) & REG_MASK);
++            }
++            OP_INC | OP_MOVE | OP_STR_EQ | OP_STR_NEQ => {
++                used |= 1 << (usize::from(step.a) & REG_MASK);
++            }
++            OP_SET | OP_SET_NAME => {
++                used |= 1 << (usize::from(step.b) & REG_MASK);
++            }
++            _ => {}
++        }
++    }
++    let mut kept = 0usize;
++    for index in 0..usize::from(plan.step_count) {
++        let step = plan.steps[index];
++        let dst = usize::from(step.dst) & REG_MASK;
++        if step.op == OP_LOAD_ARG
++            && (matches!(kinds[dst], RK_OBJ | RK_STR_SRC) || used & (1 << dst) == 0)
++        {
++            continue;
++        }
++        plan.steps[kept] = step;
++        kept += 1;
++    }
++    plan.step_count = kept as u8;
++    let mut property_ics = [0u8; MAX_NAMES];
++    let mut property_count = 0usize;
++    let mut property_read_mask = 0u8;
++    let mut property_write_mask = 0u8;
++    let mut cached_props = true;
++    for step in &mut plan.steps[..kept] {
++        if !matches!(step.op, OP_GET | OP_GET_SLOT | OP_SET) {
++            continue;
++        }
++        let index = property_ics[..property_count]
++            .iter()
++            .position(|ic| body.ic_names[usize::from(*ic)] == body.ic_names[usize::from(step.a)])
++            .or_else(|| {
++                if property_count == MAX_NAMES {
++                    return None;
++                }
++                let index = property_count;
++                property_ics[index] = step.a;
++                property_count += 1;
++                Some(index)
++            })
++            .map_or(u8::MAX, |index| index as u8);
++        if step.op == OP_SET {
++            step.dst = index;
++        } else {
++            step.b = index;
++        }
++        if index == u8::MAX {
++            cached_props = false;
++        } else if step.op == OP_SET {
++            property_write_mask |= 1 << index;
++        } else {
++            property_read_mask |= 1 << index;
++        }
++    }
++    plan.property_read_mask = property_read_mask;
++    plan.property_write_mask = property_write_mask;
++    plan.cached_props = cached_props;
++    Some(plan)
++}
++
++struct Exec {
++    regs: [i32; MAX_REGISTERS],
++    slots: [u32; MAX_WRITES],
++    vals: [i32; MAX_WRITES],
++    len: usize,
++}
++
++impl Exec {
++    #[inline]
++    fn written(&self, slot: u32) -> Option<i32> {
++        if self.len > 0 && self.slots[0] == slot {
++            Some(self.vals[0])
++        } else if self.len > 1 && self.slots[1] == slot {
++            Some(self.vals[1])
++        } else {
++            None
++        }
++    }
++
++    #[inline]
++    fn is_written(&self, slot: u32) -> bool {
++        (self.len > 0 && self.slots[0] == slot)
++            || (self.len > 1 && self.slots[1] == slot)
++    }
++
++    #[inline]
++    fn record(&mut self, slot: u32, value: i32) {
++        if self.len > 0 && self.slots[0] == slot {
++            self.vals[0] = value;
++            return;
++        }
++        if self.len > 1 && self.slots[1] == slot {
++            self.vals[1] = value;
++            return;
++        }
++        match self.len {
++            0 => {
++                self.slots[0] = slot;
++                self.vals[0] = value;
++                self.len = 1;
++            }
++            1 => {
++                self.slots[1] = slot;
++                self.vals[1] = value;
++                self.len = 2;
++            }
++            _ => debug_assert!(false, "plan wrote more than MAX_WRITES distinct slots"),
++        }
++    }
++}
++
++macro_rules! plan_steps {
++    ($cached:expr, $code:ident, $plan:ident, $object:ident, $cache_slots:ident, $way:ident,
++     $args:ident, $names:ident, $exec:ident) => {{
++        for step in &$plan.steps[..usize::from($plan.step_count)] {
++            let dst = usize::from(step.dst) & REG_MASK;
++            match step.op {
++                OP_LOAD_ARG => {
++                    $exec.regs[dst] = $args.get(usize::from(step.a))?.as_integer32()?;
++                }
++                OP_CONST => {
++                    $exec.regs[dst] = $plan.constants[usize::from(step.a) & CONST_MASK];
++                }
++                OP_ADD | OP_SUB | OP_MUL | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_USHR => {
++                    let lhs = $exec.regs[usize::from(step.a) & REG_MASK];
++                    let rhs = $exec.regs[usize::from(step.b) & REG_MASK];
++                    $exec.regs[dst] = match step.op {
++                        OP_ADD => lhs.checked_add(rhs)?,
++                        OP_SUB => lhs.checked_sub(rhs)?,
++                        OP_MUL => {
++                            let value = lhs.checked_mul(rhs)?;
++                            if value == 0 && (lhs < 0 || rhs < 0) {
++                                return None;
++                            }
++                            value
++                        }
++                        OP_BIT_AND => lhs & rhs,
++                        OP_BIT_OR => lhs | rhs,
++                        OP_USHR => {
++                            let shifted = (lhs as u32) >> ((rhs as u32) & 31);
++                            if shifted > i32::MAX as u32 {
++                                return None;
++                            }
++                            shifted as i32
++                        }
++                        _ => lhs ^ rhs,
++                    };
++                }
++                OP_IMUL => {
++                    let lhs = $exec.regs[usize::from(step.a) & REG_MASK];
++                    let rhs = $exec.regs[usize::from(step.b) & REG_MASK];
++                    $exec.regs[dst] = lhs.wrapping_mul(rhs);
++                }
++                OP_INC => {
++                    $exec.regs[dst] =
++                        $exec.regs[usize::from(step.a) & REG_MASK].checked_add(1)?;
++                }
++                OP_MOVE => {
++                    $exec.regs[dst] = $exec.regs[usize::from(step.a) & REG_MASK];
++                }
++                OP_GET_LEN => {
++                    let value = $args.get(usize::from(step.a))?;
++                    $exec.regs[dst] = value.with_string(|s| i32::try_from(s.len()).ok())??;
++                }
++                OP_GET_NAME => {
++                    $exec.regs[dst] = *$names.get(usize::from(step.a) & NAME_MASK)?;
++                }
++                OP_SET_NAME => {
++                    let value = $exec.regs[usize::from(step.b) & REG_MASK];
++                    *$names.get_mut(usize::from(step.a) & NAME_MASK)? = value;
++                }
++                OP_NUM_EQ | OP_NUM_NEQ => {
++                    let lhs = $exec.regs[usize::from(step.a) & REG_MASK];
++                    let rhs = $exec.regs[usize::from(step.b) & REG_MASK];
++                    let equal = if step.op == OP_NUM_EQ {
++                        lhs == rhs
++                    } else {
++                        lhs != rhs
++                    };
++                    $exec.regs[dst] = i32::from(equal);
++                }
++                OP_GET => {
++                    let object = $object.as_deref_mut()?;
++                    let slot = if $cached {
++                        u32::from($cache_slots[usize::from(step.b) & NAME_MASK].get())
++                    } else {
++                        cached_prop_slot(
++                            $code,
++                            &$plan.shape_cache,
++                            step.a,
++                            step.b,
++                            object,
++                            $way?,
++                            false,
++                        )?
++                    };
++                    let value = match $exec.written(slot) {
++                        Some(value) => value,
++                        None => object
++                            .properties()
++                            .storage
++                            .get(slot as usize)?
++                            .as_integer32()?,
++                    };
++                    $exec.regs[dst] = value;
++                }
++                OP_GET_SLOT => {
++                    let object = $object.as_deref_mut()?;
++                    let slot = if $cached {
++                        u32::from($cache_slots[usize::from(step.b) & NAME_MASK].get())
++                    } else {
++                        cached_prop_slot(
++                            $code,
++                            &$plan.shape_cache,
++                            step.a,
++                            step.b,
++                            object,
++                            $way?,
++                            false,
++                        )?
++                    };
++                    $exec.regs[dst] = i32::try_from(slot).ok()?;
++                }
++                OP_STR_EQ | OP_STR_NEQ => {
++                    let slot_index =
++                        u32::try_from($exec.regs[usize::from(step.a) & REG_MASK]).ok()?;
++                    let const_str = $plan.str_const.as_deref()?;
++                    let mut eq = false;
++                    if !$exec.is_written(slot_index) {
++                        let object = $object.as_deref_mut()?;
++                        let value = object.properties().storage.get(slot_index as usize)?;
++                        eq = value.with_string(|s| s == const_str).unwrap_or(false);
++                    }
++                    let equal = if step.op == OP_STR_EQ { eq } else { !eq };
++                    $exec.regs[dst] = i32::from(equal);
++                }
++                OP_SET => {
++                    let object = $object.as_deref_mut()?;
++                    let slot = if $cached {
++                        u32::from($cache_slots[usize::from(step.dst) & NAME_MASK].get())
++                    } else {
++                        cached_prop_slot(
++                            $code,
++                            &$plan.shape_cache,
++                            step.a,
++                            step.dst,
++                            object,
++                            $way?,
++                            true,
++                        )?
++                    };
++                    if object
++                        .properties()
++                        .storage
++                        .get(slot as usize)?
++                        .as_integer32()
++                        .is_none()
++                    {
++                        return None;
++                    }
++                    let value = $exec.regs[usize::from(step.b) & REG_MASK];
++                    $exec.record(slot, value);
++                }
++                _ => return None,
++            }
++        }
++        let result = $exec.regs[usize::from($plan.return_reg) & REG_MASK];
++        if $exec.len != 0 {
++            let object = $object.as_deref_mut()?;
++            let storage = &mut object.properties_mut().storage;
++            if let Some(slot) = storage.get_mut($exec.slots[0] as usize) {
++                *slot = JsValue::from($exec.vals[0]);
++            }
++            if $exec.len > 1
++                && let Some(slot) = storage.get_mut($exec.slots[1] as usize)
++            {
++                *slot = JsValue::from($exec.vals[1]);
++            }
++        }
++        Some(result)
++    }};
++}
++
++// Shapes stay fixed across a plan while the receiver borrow excludes user code; the
++// version check catches in-place unique mutations and the epoch check prevents address reuse.
++#[inline(never)]
++fn run_plan(
++    code: &CodeBlock,
++    plan: &SimplePropPlan,
++    guard: Option<&mut RefMut<'_, ErasedObject>>,
++    args: &[JsValue],
++    names: &mut [i32],
++    exec: &mut Exec,
++) -> Option<i32> {
++    let cache_way = guard
++        .as_deref()
++        .map(|guard| shape_cache_way(plan, guard));
++    let ready = plan.cached_props
++        && guard.is_some()
++        && cache_way.is_some_and(|way| {
++            let way = way & 1;
++            let cache = &plan.shape_cache;
++            cache.resolved[way].get() & plan.property_read_mask == plan.property_read_mask
++                && cache.writable[way].get() & plan.property_write_mask
++                    == plan.property_write_mask
++        });
++    if !ready {
++        return run_plan_steps_slow(code, plan, guard, args, names, exec, cache_way);
++    }
++    let guard = guard?;
++    let way = cache_way? & 1;
++    let cache_slots = &plan.shape_cache.slots[way];
++    let cache_way = Some(way);
++    let mut object = Some(&mut **guard);
++    plan_steps!(
++        true,
++        code,
++        plan,
++        object,
++        cache_slots,
++        cache_way,
++        args,
++        names,
++        exec
++    )
++}
++
++#[inline(never)]
++fn run_plan_steps_slow(
++    code: &CodeBlock,
++    plan: &SimplePropPlan,
++    mut guard: Option<&mut RefMut<'_, ErasedObject>>,
++    args: &[JsValue],
++    names: &mut [i32],
++    exec: &mut Exec,
++    cache_way: Option<usize>,
++) -> Option<i32> {
++    let way = cache_way.map(|way| way & 1);
++    let mut object: Option<&mut ErasedObject> =
++        guard.as_deref_mut().map(|guard| &mut **guard);
++    let cache_slots = &plan.shape_cache.slots[0];
++    plan_steps!(
++        false,
++        code,
++        plan,
++        object,
++        cache_slots,
++        way,
++        args,
++        names,
++        exec
++    )
++}
++
++#[cold]
++#[inline(never)]
++fn read_simple_ic_prop_seed(code: &CodeBlock, ic_index: u8, object: &JsObject) -> Option<JsValue> {
++    if !object.is_ordinary() {
++        return None;
++    }
++    let ic = code.ic().get(usize::from(ic_index))?;
++    if ic.name == StaticJsStrings::LENGTH {
++        return None;
++    }
++    let borrowed = object.try_borrow().ok()?;
++    let raw = borrowed
++        .shape()
++        .lookup(&PropertyKey::String(ic.name.clone()))?;
++    if raw.attributes.intersects(
++        SlotAttributes::GET
++            | SlotAttributes::SET
++            | SlotAttributes::PROTOTYPE
++            | SlotAttributes::NOT_CACHEABLE,
++    ) {
++        return None;
++    }
++    let slot = Slot {
++        index: raw.index,
++        attributes: raw.attributes | SlotAttributes::FOUND,
++    };
++    ic.set(borrowed.shape(), slot);
++    borrowed.properties().storage.get(slot.index as usize).cloned()
++}
++
++#[inline]
++fn read_simple_ic_prop(code: &CodeBlock, ic_index: u8, object: &JsObject) -> Option<JsValue> {
++    if !object.is_ordinary() {
++        return None;
++    }
++    let Some(ic) = code.initialized_ic(usize::from(ic_index)) else {
++        return read_simple_ic_prop_seed(code, ic_index, object);
++    };
++    if ic.name == StaticJsStrings::LENGTH {
++        return None;
++    }
++    let borrowed = object.try_borrow().ok()?;
++    let Some(slot) = ic.get_slot(borrowed.shape()) else {
++        drop(borrowed);
++        return read_simple_ic_prop_seed(code, ic_index, object);
++    };
++    if slot.attributes.intersects(
++        SlotAttributes::GET
++            | SlotAttributes::SET
++            | SlotAttributes::PROTOTYPE
++            | SlotAttributes::NOT_CACHEABLE,
++    ) {
++        return None;
++    }
++    borrowed.properties().storage.get(slot.index as usize).cloned()
++}
++
++#[inline]
++fn read_simple_ic_number(code: &CodeBlock, ic_index: u8, object: &JsObject) -> Option<f64> {
++    if !object.is_ordinary() {
++        return None;
++    }
++    let ic = code.initialized_ic(usize::from(ic_index))?;
++    let borrowed = object.try_borrow().ok()?;
++    let slot = ic.get_slot(borrowed.shape())?;
++    if slot.attributes.intersects(
++        SlotAttributes::GET
++            | SlotAttributes::SET
++            | SlotAttributes::PROTOTYPE
++            | SlotAttributes::NOT_CACHEABLE,
++    ) {
++        return None;
++    }
++    borrowed
++        .properties()
++        .storage
++        .get(slot.index as usize)?
++        .as_number()
++}
++
++#[inline]
++fn helper_needs_limits(helper: SimpleHelper) -> bool {
++    matches!(
++        helper,
++        SimpleHelper::InstanceOf { .. } | SimpleHelper::HashTerm { .. }
++    )
++}
++
++#[inline]
++fn helper_needs_realm(helper: SimpleHelper) -> bool {
++    matches!(
++        helper,
++        SimpleHelper::InstanceOf { .. } | SimpleHelper::HashTerm { .. }
++    )
++}
++
++#[inline]
++fn plain_instance_limits_ok(vm: &Vm) -> bool {
++    let depth = vm
++        .frames
++        .len()
++        .saturating_sub(1)
++        .saturating_add(vm.host_call_depth);
++    if depth >= vm.runtime_limits.recursion_limit()
++        || vm.stack.stack.len().saturating_add(3) >= vm.runtime_limits.stack_size_limit()
++    {
++        return false;
++    }
++    let native_limit = vm.runtime_limits.native_recursion_limit();
++    native_limit == usize::MAX
++        || native_limit > super::ks_execution_depth().saturating_add(vm.host_call_depth)
++}
++
++#[inline]
++fn read_captured_binding(
++    envs: &EnvironmentStack,
++    realm: &Realm,
++    env: u16,
++    binding: u16,
++) -> Option<JsValue> {
++    let tip = envs.current_declarative_ref(realm.environment())?;
++    if tip.with() || tip.poisoned() {
++        return None;
++    }
++    let Environment::Declarative(env) = envs.get(usize::from(env))? else {
++        return None;
++    };
++    if env.is_deleted_binding(u32::from(binding)) {
++        return None;
++    }
++    env.get(u32::from(binding))
++}
++
++fn ordinary_link(obj: &JsObject) -> bool {
++    std::ptr::fn_addr_eq(
++        obj.vtable().__get_prototype_of__,
++        crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__get_prototype_of__,
++    )
++}
++
++fn prototype_chain_contains(current: &JsObject, prototype: &JsObject, hops: u8) -> Option<bool> {
++    if hops == 0 || !ordinary_link(current) {
++        return None;
++    }
++    let borrowed = current.try_borrow().ok()?;
++    borrowed.shape().with_prototype(|next| match next {
++        None => Some(false),
++        Some(next) if JsObject::equals(next, prototype) => Some(true),
++        Some(next) => {
++            if hops == 1 || !ordinary_link(next) {
++                return None;
++            }
++            let borrowed = next.try_borrow().ok()?;
++            borrowed.shape().with_prototype(|second| match second {
++                None => Some(false),
++                Some(second) if JsObject::equals(second, prototype) => Some(true),
++                Some(second) => prototype_chain_contains(second, prototype, hops - 2),
++            })
++        }
++    })
++}
++
++// Mirror of `plain_instance` for callers that only have the active realm; any
++// proxy, custom `@@hasInstance` or non-ordinary link bails to the full handler.
++#[inline(never)]
++fn ordinary_instance_of(
++    value: &JsValue,
++    target: &JsValue,
++    realm: &Realm,
++    limits_ok: bool,
++) -> Option<bool> {
++    if cfg!(any(
++        feature = "fuzz",
++        feature = "trace",
++        feature = "native-backtrace"
++    )) || !limits_ok
++    {
++        return None;
++    }
++    target
++        .with_object(|constructor| -> Option<bool> {
++            if !constructor.is::<OrdinaryFunction>() {
++                return None;
++            }
++            let object = constructor.try_borrow().ok()?;
++            let shape_addr = object.shape().to_addr_usize();
++            let templates = realm.intrinsics().templates();
++            let pinned = shape_addr == templates.function_with_prototype().shape().to_addr_usize()
++                || shape_addr
++                    == templates
++                        .function_with_prototype_class()
++                        .shape()
++                        .to_addr_usize();
++            let prototype_value = if pinned {
++                if !value.is_object() {
++                    return Some(false);
++                }
++                // Both function templates insert length, name, prototype in order.
++                object.properties().storage.get(2)?
++            } else {
++                if object
++                    .shape()
++                    .lookup(&PropertyKey::Symbol(JsSymbol::has_instance()))
++                    .is_some()
++                {
++                    return None;
++                }
++                let builtin = realm.intrinsics().constructors().function().prototype_ref();
++                if !object
++                    .shape()
++                    .with_prototype(|p| p.is_some_and(|p| JsObject::equals(p, builtin)))
++                {
++                    return None;
++                }
++                if !value.is_object() {
++                    return Some(false);
++                }
++                let slot = object
++                    .shape()
++                    .lookup(&PropertyKey::String(crate::object::PROTOTYPE))?;
++                if slot.attributes.is_accessor_descriptor() {
++                    return None;
++                }
++                object.properties().storage.get(slot.index as usize)?
++            };
++            let result = value.with_object(|current| {
++                prototype_value.with_object(|prototype| {
++                    if !ordinary_link(current) {
++                        return None;
++                    }
++                    let borrowed = current.try_borrow().ok()?;
++                    borrowed.shape().with_prototype(|next| match next {
++                        None => Some(false),
++                        Some(next) if JsObject::equals(next, prototype) => Some(true),
++                        Some(next) => prototype_chain_contains(next, prototype, 63),
++                    })
++                })
++            });
++            match result {
++                None => Some(false),
++                Some(inner) => inner.flatten(),
++            }
++        })
++        .flatten()
++}
++
++#[inline(never)]
++fn run_simple_helper(
++    code: &CodeBlock,
++    helper: SimpleHelper,
++    _this: &JsValue,
++    args: &[JsValue],
++    envs: &EnvironmentStack,
++    realm: &Realm,
++    limits_ok: bool,
++) -> Option<JsValue> {
++    match helper {
++        SimpleHelper::None => None,
++        SimpleHelper::NullPropRead { arg, ic } => {
++            let value = args.get(usize::from(arg))?;
++            if value.is_null() {
++                return Some(JsValue::null());
++            }
++            value
++                .with_object(|object| read_simple_ic_prop(code, ic, object))
++                .flatten()
++        }
++        SimpleHelper::StrengthSelect {
++            ic_a,
++            ic_b,
++            arg_a,
++            arg_b,
++            less,
++        } => {
++            let a = args.get(usize::from(arg_a))?;
++            let b = args.get(usize::from(arg_b))?;
++            let x = a
++                .with_object(|object| read_simple_ic_number(code, ic_a, object))
++                .flatten()?;
++            let y = b
++                .with_object(|object| read_simple_ic_number(code, ic_b, object))
++                .flatten()?;
++            let take_a = if less { x < y } else { x > y };
++            Some(if take_a { a.clone() } else { b.clone() })
++        }
++        SimpleHelper::InstanceOf {
++            arg,
++            env,
++            binding,
++            negate,
++        } => {
++            let undef = JsValue::undefined();
++            let value = args.get(usize::from(arg)).unwrap_or(&undef);
++            let target = read_captured_binding(envs, realm, env, binding)?;
++            let result = ordinary_instance_of(value, &target, realm, limits_ok)?;
++            Some(JsValue::from(if negate { !result } else { result }))
++        }
++        SimpleHelper::CountAtoms { acc, atom } => {
++            let undef = JsValue::undefined();
++            let acc = args.get(usize::from(acc)).unwrap_or(&undef).as_number()?;
++            let atom = args.get(usize::from(atom)).unwrap_or(&undef);
++            if atom.is_number() {
++                let sum = (acc + atom.as_number()?) + 1.0;
++                Some(JsValue::from(f64_to_int32(sum)))
++            } else {
++                Some(JsValue::from(f64_to_int32(acc + 3.0)))
++            }
++        }
++        SimpleHelper::HashTerm {
++            acc,
++            atom,
++            env,
++            binding,
++            id_ic,
++        } => {
++            let undef = JsValue::undefined();
++            let acc_val = args.get(usize::from(acc)).unwrap_or(&undef);
++            let atom_val = args.get(usize::from(atom)).unwrap_or(&undef);
++            if atom_val.is_number() {
++                let acc_num = acc_val.as_number()?;
++                let product = f64_to_int32(acc_num).wrapping_mul(33);
++                let sum = f64::from(product) + atom_val.as_number()?;
++                return Some(JsValue::from(f64_to_int32(sum)));
++            }
++            let ctor = read_captured_binding(envs, realm, env, binding)?;
++            if !ordinary_instance_of(atom_val, &ctor, realm, limits_ok)? {
++                return Some(acc_val.clone());
++            }
++            let acc_num = acc_val.as_number()?;
++            let product = f64_to_int32(acc_num).wrapping_mul(33);
++            let object = atom_val.as_object()?;
++            if !object.is_ordinary() {
++                return None;
++            }
++            let id = read_simple_ic_prop(code, id_ic, &object)?;
++            let sum = (f64::from(product) + id.as_number()?) + 7.0;
++            Some(JsValue::from(f64_to_int32(sum)))
++        }
++    }
++}
++
++#[inline(never)]
++fn run_plan_helper(
++    code: &CodeBlock,
++    helper: SimpleHelper,
++    this: &JsValue,
++    args: &[JsValue],
++    envs: &EnvironmentStack,
++    realm: &Realm,
++    limits_ok: bool,
++) -> Option<JsValue> {
++    let value = run_simple_helper(code, helper, this, args, envs, realm, limits_ok)?;
++    #[cfg(test)]
++    TEST_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
++    Some(value)
++}
++
++#[inline(never)]
++fn run_plan_on(
++    code: &CodeBlock,
++    plan: &SimplePropPlan,
++    this: &JsValue,
++    args: &[JsValue],
++    names: &mut [i32],
++) -> Option<JsValue> {
++    let mut exec = Exec {
++        regs: [0; MAX_REGISTERS],
++        slots: [0; MAX_WRITES],
++        vals: [0; MAX_WRITES],
++        len: 0,
++    };
++    let result = if plan.object_source == NO_SOURCE {
++        run_plan(code, plan, None, args, names, &mut exec)
++    } else {
++        let value = if plan.object_source == THIS_SOURCE {
++            this
++        } else {
++            args.get(usize::from(plan.object_source))?
++        };
++        value
++            .with_object(|object| {
++                if !object.is_ordinary() {
++                    return None;
++                }
++                let mut guard = object.try_borrow_mut().ok()?;
++                run_plan(code, plan, Some(&mut guard), args, names, &mut exec)
++            })
++            .flatten()
++    }?;
++    #[cfg(test)]
++    TEST_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
++    Some(if plan.returns_undefined {
++        JsValue::undefined()
++    } else if plan.returns_bool {
++        JsValue::from(result != 0)
++    } else {
++        JsValue::from(result)
++    })
++}
++
++#[inline(never)]
++fn execute_simple_prop(
++    vm: &mut Vm,
++    function: &OrdinaryFunction,
++    code: &CodeBlock,
++    plan: &SimplePropPlan,
++    argc: usize,
++) -> bool {
++    if plan.uses_math && !math_imul_pristine(&vm.realm) {
++        return false;
++    }
++    if plan.name_count != 0 {
++        return execute_named_simple_prop(vm, function, code, plan, argc);
++    }
++    let helper = plan.helper;
++    if helper_needs_realm(helper) && function.realm != vm.realm {
++        return false;
++    }
++    let limits_ok = if helper_needs_limits(helper) {
++        plain_instance_limits_ok(vm)
++    } else {
++        true
++    };
++    let Some(fp) = vm.stack.stack.len().checked_sub(argc + 2) else {
++        return false;
++    };
++    let value = {
++        let vm_ref: &Vm = vm;
++        let stack = &vm_ref.stack.stack;
++        let Some(this) = stack.get(fp) else {
++            return false;
++        };
++        let Some(args) = stack.get(fp + 2..) else {
++            return false;
++        };
++        if helper != SimpleHelper::None {
++            run_plan_helper(
++                code,
++                helper,
++                this,
++                args,
++                &function.environments,
++                &vm_ref.realm,
++                limits_ok,
++            )
++        } else {
++            run_plan_on(code, plan, this, args, &mut [])
++        }
++    };
++    let Some(value) = value else {
++        return false;
++    };
++    let stack = &mut vm.stack.stack;
++    stack[fp] = value;
++    stack.truncate(fp + 1);
++    vm.set_return_value(JsValue::undefined());
++    true
++}
++
++/// Kitesurf: the captured-name arm of [`execute_simple_prop`], kept out of its frame.
++#[inline(never)]
++fn execute_named_simple_prop(
++    vm: &mut Vm,
++    function: &OrdinaryFunction,
++    code: &CodeBlock,
++    plan: &SimplePropPlan,
++    argc: usize,
++) -> bool {
++    let Some(fp) = vm.stack.stack.len().checked_sub(argc + 2) else {
++        return false;
++    };
++    let value = {
++        let stack = &vm.stack.stack;
++        let Some(this) = stack.get(fp) else {
++            return false;
++        };
++        let Some(args) = stack.get(fp + 2..) else {
++            return false;
++        };
++        if function.realm != vm.realm {
++            return false;
++        }
++        let mut names = [0i32; MAX_NAMES];
++        if read_names_env(
++            plan,
++            &function.environments,
++            vm.realm.environment(),
++            &mut names,
++        )
++        .is_none()
++        {
++            return false;
++        }
++        let Some(value) = run_plan_on(code, plan, this, args, &mut names) else {
++            return false;
++        };
++        if plan.name_write_mask != 0
++            && write_names_env(plan, &function.environments, &names).is_none()
++        {
++            return false;
++        }
++        value
++    };
++    let stack = &mut vm.stack.stack;
++    stack[fp] = value;
++    stack.truncate(fp + 1);
++    vm.set_return_value(JsValue::undefined());
++    true
++}
++
++#[inline(never)]
++pub(super) fn probe_and_run_simple_prop(
++    vm: &mut Vm,
++    function: &OrdinaryFunction,
++    code: &CodeBlock,
++    argc: usize,
++) -> Option<bool> {
++    let plan = build_simple_prop_plan(code)?;
++    let flags = code.flags.get();
++    code.flags.set((flags | CodeBlockFlags::STRAIGHT_NUMERIC) - CodeBlockFlags::INDEX_OR_REJECTED);
++    let key = code.debug_id;
++    let handled = execute_simple_prop(vm, function, code, &plan, argc);
++    SIMPLE_CACHE.with(|cell| {
++        if let Ok(mut cache) = cell.try_borrow_mut() {
++            let slot = cache_slot(key);
++            cache[slot] = Some(SimpleCacheEntry { key, plan });
++        }
++    });
++    Some(handled)
++}
++
++#[inline(never)]
++pub(super) fn run_simple_prop(
++    vm: &mut Vm,
++    function: &OrdinaryFunction,
++    code: &CodeBlock,
++    argc: usize,
++) -> bool {
++    let key = code.debug_id;
++    let handled = SIMPLE_CACHE.with(|cell| -> Option<bool> {
++        let mut cache = cell.try_borrow_mut().ok()?;
++        let slot = cache_slot(key);
++        if let Some(entry) = &cache[slot]
++            && entry.key == key
++        {
++            return Some(execute_simple_prop(vm, function, code, &entry.plan, argc));
++        }
++        let plan = build_simple_prop_plan(code)?;
++        let handled = execute_simple_prop(vm, function, code, &plan, argc);
++        cache[slot] = Some(SimpleCacheEntry { key, plan });
++        Some(handled)
++    });
++    if let Some(handled) = handled {
++        return handled;
++    }
++    let flags = code.flags.get();
++    code.flags
++        .set((flags & !CodeBlockFlags::STRAIGHT_NUMERIC) | CodeBlockFlags::INDEX_OR_REJECTED);
++    false
++}
++
++fn mark_simple_plan(code: &CodeBlock) {
++    let flags = code.flags.get();
++    if flags.intersects(
++        CodeBlockFlags::HAS_NUMERIC_PLAN
++            | CodeBlockFlags::PREDICATE
++            | CodeBlockFlags::ARRAY_READER,
++    ) {
++        return;
++    }
++    code.flags
++        .set((flags | CodeBlockFlags::STRAIGHT_NUMERIC) - CodeBlockFlags::INDEX_OR_REJECTED);
++}
++
++fn plan_ready(code: &CodeBlock) -> bool {
++    let flags = code.flags.get();
++    if flags.contains(CodeBlockFlags::STRAIGHT_NUMERIC)
++        && !flags.contains(CodeBlockFlags::INDEX_OR_REJECTED)
++    {
++        return true;
++    }
++    let key = code.debug_id;
++    SIMPLE_CACHE.with(|cell| {
++        let Ok(mut cache) = cell.try_borrow_mut() else {
++            return false;
++        };
++        let Some(plan) = build_simple_prop_plan(code) else {
++            return false;
++        };
++        mark_simple_plan(code);
++        cache[cache_slot(key)] = Some(SimpleCacheEntry { key, plan });
++        true
++    })
++}
++
++#[inline(never)]
++pub(crate) fn try_call_simple_plan(
++    callee: &JsObject,
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++) -> Option<JsValue> {
++    let function = callee.downcast_ref::<OrdinaryFunction>()?;
++    if function.realm != *context.realm() {
++        return None;
++    }
++    let code = &function.code;
++    let key = code.debug_id;
++    let mut names = [0i32; MAX_NAMES];
++    SIMPLE_CACHE.with(|cell| {
++        let cache = cell.try_borrow().ok()?;
++        let entry = cache[cache_slot(key)].as_ref()?;
++        if entry.key != key {
++            return None;
++        }
++        let names_slice: &mut [i32] = if entry.plan.name_count != 0 {
++            if entry.plan.name_write_mask != 0 {
++                read_names_env(
++                    &entry.plan,
++                    &function.environments,
++                    context.realm().environment(),
++                    &mut names,
++                )?;
++            } else {
++                resolve_names(&entry.plan, &function.environments, context, &mut names)?;
++            }
++            &mut names
++        } else {
++            &mut []
++        };
++        if entry.plan.uses_math && !math_imul_pristine(context.realm()) {
++            return None;
++        }
++        let helper = entry.plan.helper;
++        let value = if helper != SimpleHelper::None {
++            let limits_ok = if helper_needs_limits(helper) {
++                plain_instance_limits_ok(&context.vm)
++            } else {
++                true
++            };
++            run_plan_helper(
++                code,
++                helper,
++                this,
++                args,
++                &function.environments,
++                context.realm(),
++                limits_ok,
++            )?
++        } else {
++            run_plan_on(code, &entry.plan, this, args, names_slice)?
++        };
++        if entry.plan.name_write_mask != 0 {
++            write_names_env(&entry.plan, &function.environments, &names)?;
++        }
++        Some(value)
++    })
++}
++
++impl JsObject {
++    /// True when this object's code block already has a ready `SimplePropPlan`.
++    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
++    #[inline]
++    pub(crate) fn ks_simple_plan_active(&self) -> bool {
++        let Some(function) = self.downcast_ref::<OrdinaryFunction>() else {
++            return false;
++        };
++        let flags = function.code.flags.get();
++        flags.contains(CodeBlockFlags::STRAIGHT_NUMERIC)
++            && !flags.contains(CodeBlockFlags::INDEX_OR_REJECTED)
++    }
++
++    #[inline(never)]
++    pub(crate) fn ks_simple_plan_ready(&self, _context: &Context) -> bool {
++        let Some(function) = self.downcast_ref::<OrdinaryFunction>() else {
++            return false;
++        };
++        plan_ready(&function.code)
++    }
++
++    #[inline]
++    pub(crate) fn ks_try_call_simple_plan(
++        &self,
++        this: &JsValue,
++        args: &[JsValue],
++        context: &mut Context,
++    ) -> Option<JsValue> {
++        try_call_simple_plan(self, this, args, context)
++    }
++
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{Source, TestAction, js_string, run_test_actions};
++
++    #[test]
++    fn oop_methods_match_checksum_and_hit_plan() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              function Packet(task, a, b) {
++                this.task = task; this.a = a; this.b = b; this.value = 0; this.next = null;
++              }
++              function Stay() {}
++              Stay.prototype.run = function (p) {
++                p.value = (p.value + p.a) & 0xffff; return p.value;
++              };
++              function Edit() {}
++              Edit.prototype.run = function (p) {
++                p.value = (p.value ^ (p.a + p.b)) & 0xffff;
++                p.b = (p.b + 1) & 0xff; return p.value;
++              };
++              function Equality() {}
++              Equality.prototype.run = function (p) {
++                p.a = (p.b - p.value) & 0xffff;
++                p.value = (p.value + 1) & 0xffff; return p.a;
++              };
++              function Scale() {}
++              Scale.prototype.run = function (p) {
++                p.value = (p.value * 3 + p.a) & 0xffff;
++                p.a = (p.a + p.b) & 0xffff; return p.value;
++              };
++              const ctors = [Stay, Edit, Equality, Scale];
++              const head = { next: null };
++              let tail = head;
++              for (let i = 0; i < 300; i++) {
++                const task = new ctors[i & 3]();
++                const p = new Packet(task, i & 0xff, (i * 7) & 0xff);
++                tail.next = p; tail = p;
++              }
++              let checksum = 0;
++              for (let round = 0; round < 4; round++) {
++                let p = head.next;
++                let n = 0;
++                while (p) {
++                  const r = p.task.run(p);
++                  checksum = (checksum + r + p.a + p.b + p.value) & 0x3fffffff;
++                  n++; p = p.next;
++                }
++                checksum = (checksum + n) & 0x3fffffff;
++              }
++              return (checksum | 0) === 2227002;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++
++    #[test]
++    fn reduce_callback_shape_hits_plan() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              const cb = (acc, item) => (acc + item.square) | 0;
++              const first = cb(0, { square: 1 });
++              const second = cb(first, { square: 2 });
++              return second === 3 && cb(second, { square: 9 }) === 12;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++
++    #[test]
++    fn cached_shapes_follow_mutations_and_gc() {
++        test_reset();
++        let mut context = Context::default();
++        let setup = r#"
++            globalThis.update = function (o) {
++              o.value = (o.value + o.a) & 65535;
++              return o.value;
++            };
++            globalThis.obj = { value: 1, a: 2 };
++            for (let i = 0; i < 20; i++) update(obj);
++            obj.value === 41;
++        "#;
++        assert!(context.eval(crate::Source::from_bytes(setup)).unwrap().to_boolean());
++        assert!(test_hits() > 0);
++        boa_gc::force_collect();
++        let mutations = r#"
++            (function () {
++              if (update(obj) !== 43) return false;
++              delete obj.value;
++              if (update(obj) !== 0 || obj.value !== 0) return false;
++              let seen = 0;
++              Object.defineProperty(obj, "value", {
++                configurable: true,
++                get() { return 5; },
++                set(v) { seen = v; }
++              });
++              if (update(obj) !== 5 || seen !== 7) return false;
++              Object.defineProperty(obj, "value", {
++                configurable: true, writable: false, value: 9
++              });
++              if (update(obj) !== 9 || obj.value !== 9) return false;
++              const frozen = Object.freeze({ value: 3, a: 2 });
++              if (update(frozen) !== 3 || frozen.value !== 3) return false;
++              const other = { a: 4, value: 10 };
++              return update(other) === 14 && other.value === 14;
++            })()
++        "#;
++        assert!(
++            context
++                .eval(crate::Source::from_bytes(mutations))
++                .unwrap()
++                .to_boolean()
++        );
++    }
++
++    #[test]
++    fn repeated_properties_follow_shape_changes_and_fallbacks() {
++        test_reset();
++        let mut context = Context::default();
++        let setup = r#"
++            globalThis.sum = function (o) {
++              return o.a + o.b + o.c + o.a + o.b + o.c;
++            };
++            globalThis.first = { a: 1, b: 2, c: 3 };
++            globalThis.second = { c: 30, a: 10, b: 20 };
++            globalThis.third = { b: 200, c: 300, a: 100 };
++            for (let i = 0; i < 20; i++) {
++              if (sum(first) !== 12 || sum(second) !== 120 || sum(third) !== 1200) {
++                throw new Error("incorrect cached sum");
++              }
++            }
++            true;
++        "#;
++        assert!(
++            context
++                .eval(crate::Source::from_bytes(setup))
++                .unwrap()
++                .to_boolean()
++        );
++        assert!(test_hits() > 0);
++        boa_gc::force_collect();
++        let checks = r#"
++            (function () {
++              if (sum(first) !== 12 || sum(second) !== 120 || sum(third) !== 1200) return false;
++              delete first.a;
++              Object.setPrototypeOf(first, { a: 4 });
++              if (sum(first) !== 18) return false;
++              let reads = 0;
++              Object.defineProperty(second, "b", {
++                configurable: true,
++                get() { reads++; return 7; }
++              });
++              if (sum(second) !== 94 || reads !== 2) return false;
++              let traps = 0;
++              const proxy = new Proxy(third, {
++                get(target, key) { traps++; return target[key]; }
++              });
++              return sum(proxy) === 1200 && traps === 6;
++            })()
++        "#;
++        assert!(
++            context
++                .eval(crate::Source::from_bytes(checks))
++                .unwrap()
++                .to_boolean()
++        );
++    }
++
++    #[test]
++    fn edge_cases_fall_back_cleanly() {
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              function Stay() {}
++              Stay.prototype.run = function (p) {
++                p.value = (p.value + p.a) & 0xffff; return p.value;
++              };
++              function Edit() {}
++              Edit.prototype.run = function (p) {
++                p.value = (p.value ^ (p.a + p.b)) & 0xffff;
++                p.b = (p.b + 1) & 0xff; return p.value;
++              };
++              function Equality() {}
++              Equality.prototype.run = function (p) {
++                p.a = (p.b - p.value) & 0xffff;
++                p.value = (p.value + 1) & 0xffff; return p.a;
++              };
++              function Scale() {}
++              Scale.prototype.run = function (p) {
++                p.value = (p.value * 3 + p.a) & 0xffff;
++                p.a = (p.a + p.b) & 0xffff; return p.value;
++              };
++              const s = new Stay(), e = new Edit(), eq = new Equality(), sc = new Scale();
++              for (let i = 0; i < 4; i++) {
++                const p = { a: i + 1, b: i + 2, value: i };
++                s.run(p); e.run(p); eq.run(p); sc.run(p);
++              }
++              const p = { a: 3, b: 5, value: 7 };
++              if (s.run(p) !== 10 || p.value !== 10) return false;
++              if (e.run(p) !== 2 || p.value !== 2 || p.b !== 6) return false;
++              if (eq.run(p) !== 4 || p.a !== 4 || p.value !== 3) return false;
++              if (sc.run(p) !== 13 || p.value !== 13 || p.a !== 10) return false;
++              const ro = { a: 1, value: 5 };
++              Object.defineProperty(ro, 'value', { writable: false, value: 5 });
++              if (s.run(ro) !== 5 || ro.value !== 5) return false;
++              function StrictRun(p) { 'use strict'; p.value = (p.value + p.a) & 0xffff; return p.value; }
++              let threw = false;
++              try { StrictRun(ro); } catch (err) { threw = true; }
++              if (!threw || ro.value !== 5) return false;
++              const fr = Object.freeze({ a: 1, value: 5 });
++              if (s.run(fr) !== 5 || fr.value !== 5) return false;
++              let got = 0;
++              const acc = { a: 1, get value() { return 5; }, set value(v) { got = v; } };
++              if (s.run(acc) !== 5 || got !== 6) return false;
++              const proto = { get value() { return 7; }, set value(v) { got = v; } };
++              const po = Object.create(proto); po.a = 1;
++              if (s.run(po) !== 7 || got !== 8) return false;
++              const target = { a: 1, value: 5 };
++              const proxy = new Proxy(target, {});
++              if (s.run(proxy) !== 6 || target.value !== 6) return false;
++              function AddRun(q) { q.value = q.value + q.a; return q.value; }
++              AddRun({ a: 1, value: 1 });
++              const fl = { a: 1.5, value: 2 };
++              if (AddRun(fl) !== 3.5 || fl.value !== 3.5) return false;
++              const ov = { a: 0x7fffffff, value: 1 };
++              if (AddRun(ov) !== 2147483648 || ov.value !== 2147483648) return false;
++              function MulRun(q) { q.value = q.value * q.a; return q.value; }
++              MulRun({ a: 3, value: 4 });
++              const nz = { a: -1, value: 0 };
++              if (!Object.is(MulRun(nz), -0) || !Object.is(nz.value, -0)) return false;
++              const bw = { a: 3, b: 5, value: 7 };
++              Object.defineProperty(bw, 'b', { writable: false, value: 5 });
++              if (e.run(bw) !== ((7 ^ 8) & 0xffff) || bw.value !== ((7 ^ 8) & 0xffff) || bw.b !== 5) return false;
++              function TwoWrite(q) {
++                q.value = (q.value + 1) & 0xffff;
++                q.a = q.a + q.b;
++                return q.value;
++              }
++              TwoWrite({ a: 0x7fffffff, b: 1, value: 0 });
++              const tw = { a: 0x7fffffff, b: 1, value: 0 };
++              if (TwoWrite(tw) !== 1 || tw.value !== 1 || tw.a !== 2147483648) return false;
++              const missing = { a: 1 };
++              if (s.run(missing) !== 0 || missing.value !== 0) return false;
++              let missing_threw = false;
++              try { s.run(); } catch (err) { missing_threw = true; }
++              if (!missing_threw) return false;
++              const extra = { a: 1, value: 2 };
++              if (s.run(extra, 99) !== 3 || extra.value !== 3) return false;
++              const shifted = { a: 1, value: 2 };
++              for (let i = 0; i < 3; i++) s.run(shifted);
++              shifted.c = 10;
++              if (s.run(shifted) !== 6 || shifted.value !== 6) return false;
++              const old = { a: "old", b: 9, value: 4 };
++              for (let i = 0; i < 3; i++) eq.run({ a: 0, b: 9, value: 4 });
++              if (eq.run(old) !== ((9 - 4) & 0xffff) || old.a !== ((9 - 4) & 0xffff)) return false;
++              const o = { n: 0, inc() { return ++this.n; } };
++              if (o.inc() !== 1 || o.inc() !== 2 || o.n !== 2) return false;
++              function AddAB(a, b) { a.value = (a.value + b.value) & 0xffff; return a.value; }
++              const x = { value: 1 }, y = { value: 2 };
++              AddAB({ value: 1 }, { value: 2 });
++              if (AddAB(x, y) !== 3 || x.value !== 3 || y.value !== 2) return false;
++              const z = { value: 5 };
++              if (AddAB(z, z) !== 10 || z.value !== 10) return false;
++              return true;
++            })()
++            "#,
++        )]);
++    }
++
++    #[test]
++    fn rxjs_predicate_hits_plan_and_matches_strict_not_eq() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              const pred = (ev) => ev.kind !== "tick";
++              const events = [
++                { kind: "click" }, { kind: "tick" },
++                { kind: "input" }, { kind: "tick" },
++              ];
++              let accepted = 0;
++              for (let round = 0; round < 4; round++) {
++                for (let i = 0; i < events.length; i++) {
++                  if (pred(events[i])) accepted++;
++                }
++              }
++              if (accepted !== 8) return false;
++              if (pred({ kind: "tick" }) !== false) return false;
++              if (pred({ kind: "click" }) !== true) return false;
++              if (pred({ kind: 5 }) !== true) return false;
++              if (pred({ kind: null }) !== true) return false;
++              if (pred({ kind: new String("tick") }) !== true) return false;
++              if (pred({ kind: "tick!" }) !== true) return false;
++              if (pred({ kind: "" }) !== true) return false;
++              if (pred({ kind: Symbol("tick") }) !== true) return false;
++              if (pred({ kind: "tick", extra: 1 }) !== false) return false;
++              let gets = 0;
++              const getter = { get kind() { gets++; return "tick"; } };
++              if (pred(getter) !== false || gets !== 1) return false;
++              const child = Object.create({ kind: "tick" });
++              if (pred(child) !== false) return false;
++              const frozen = Object.freeze({ kind: "click" });
++              if (pred(frozen) !== true) return false;
++              const shape = { kind: "tick" };
++              if (pred(shape) !== false) return false;
++              shape.extra = 1;
++              if (pred(shape) !== false) return false;
++              return true;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++
++    #[test]
++    fn string_equality_plan_matches_edges() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              const eq = (ev) => ev.kind === "tick";
++              const neq = (ev) => ev.kind !== "tick";
++              const cases = [
++                { kind: "tick" }, { kind: "click" }, { kind: "" }, { kind: "tick!" },
++                { kind: 5 }, { kind: null }, { kind: undefined }, { kind: true },
++                { kind: { toString() { return "tick"; } } },
++                { kind: new String("tick") }, { kind: Symbol("tick") }, {},
++                { kind: "\u{1F600}tick" }, { kind: "\u0100tick".slice(1) },
++              ];
++              for (let round = 0; round < 4; round++) {
++                for (let i = 0; i < cases.length; i++) {
++                  const ev = cases[i];
++                  if (eq(ev) !== (ev.kind === "tick")) return false;
++                  if (neq(ev) !== (ev.kind !== "tick")) return false;
++                }
++              }
++              let gets = 0;
++              const g1 = { get kind() { gets++; return "tick"; } };
++              if (eq(g1) !== true || gets !== 1) return false;
++              const g2 = { get kind() { gets++; return 5; } };
++              if (neq(g2) !== true || gets !== 2) return false;
++              const child = Object.create({ kind: "tick" });
++              if (eq(child) !== true || neq(child) !== false) return false;
++              const frozen = Object.freeze({ kind: "click" });
++              if (eq(frozen) !== false || neq(frozen) !== true) return false;
++              const shape = { kind: "tick", extra: 1 };
++              if (eq(shape) !== true) return false;
++              shape.more = 2;
++              if (eq(shape) !== true) return false;
++              if (eq({ kind: "tick\u0000" }) !== false) return false;
++              if (neq({ kind: "tick\u0000" }) !== true) return false;
++              return true;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++
++    #[test]
++    fn spa_reduce_callback_matches_edges() {
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              const reduce = function (acc, s, i) {
++                return (acc + s.length * (i + 1)) & 0x3fffffff;
++              };
++              const words = ["alpha", "beta", "gamma", "", "\u{1F600}ab", "caf\u00e9"];
++              for (let round = 0; round < 4; round++) {
++                let acc = 0;
++                for (let i = 0; i < words.length; i++) acc = reduce(acc, words[i], i);
++                if (typeof acc !== "number") return false;
++              }
++              const check = (acc, s, i) => {
++                const expected = (acc + s.length * (i + 1)) & 0x3fffffff;
++                if (reduce(acc, s, i) !== expected) throw new Error("mismatch");
++              };
++              check(0, "abc", 0);
++              check(123456, "de", 2);
++              check(7, "", 3);
++              check(0, "\u{1F600}ab", 1);
++              check(0, "\uD83D\uDE00", 5);
++              check(0, "caf\u00e9", 4);
++              const arr = [1, 2, 3];
++              if (reduce(10, arr, 1) !== ((10 + 3 * 2) & 0x3fffffff)) return false;
++              const boxed = new String("hello");
++              if (reduce(1, boxed, 0) !== ((1 + 5 * 1) & 0x3fffffff)) return false;
++              const obj = { length: 4 };
++              if (reduce(2, obj, 2) !== ((2 + 4 * 3) & 0x3fffffff)) return false;
++              let gets = 0;
++              const gl = { get length() { gets++; return 2; } };
++              if (reduce(0, gl, 0) !== 2 || gets !== 1) return false;
++              const big = 0x7fffffff;
++              if (reduce(big, "ab", 0) !== ((big + 2 * 1) & 0x3fffffff)) return false;
++              if (reduce(big, "abcdef", 100) !== ((big + 6 * 101) & 0x3fffffff)) return false;
++              const long = "a".repeat(50000);
++              if (reduce(0, long, 49999) !== ((50000 * 50000) & 0x3fffffff)) return false;
++              return true;
++            })()
++            "#,
++        )]);
++    }
++
++    #[test]
++    fn string_length_plan_hits_when_ic_present() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              const reduce = function (p, s, i) {
++                return (p.base + s.length * (i + 1)) & 0x3fffffff;
++              };
++              const p = { base: 5 };
++              for (let i = 0; i < 4; i++) {
++                const expected = (5 + "abcd".length * (i + 1)) & 0x3fffffff;
++                if (reduce(p, "abcd", i) !== expected) return false;
++              }
++              if (reduce(p, "", 3) !== 5) return false;
++              if (reduce(p, "\u{1F600}ab", 1) !== ((5 + 4 * 2) & 0x3fffffff)) return false;
++              if (reduce(p, [1, 2, 3], 2) !== ((5 + 3 * 3) & 0x3fffffff)) return false;
++              if (reduce(p, new String("hello"), 0) !== 10) return false;
++              let gets = 0;
++              const gl = { get length() { gets++; return 2; } };
++              if (reduce(p, gl, 1) !== ((5 + 2 * 2) & 0x3fffffff) || gets !== 1) return false;
++              if (reduce(p, "ab", 0) !== 7) return false;
++              return true;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++
++    #[test]
++    fn compile_reduce_callback_hits_plan_with_edges() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              const cb = (acc, item) => (acc + item.square) | 0;
++              let acc = 0;
++              for (let i = 0; i < 8; i++) acc = cb(acc, { square: i * i });
++              if (acc !== 140) return false;
++              if (cb(0, { square: 1 }) !== 1) return false;
++              if (cb(0x7fffffff, { square: 1 }) !== ((0x7fffffff + 1) | 0)) return false;
++              if (cb(0, { square: 1.5 }) !== (1.5 | 0)) return false;
++              let gets = 0;
++              const g = { get square() { gets++; return 4; } };
++              if (cb(1, g) !== 5 || gets !== 1) return false;
++              const c = Object.create({ square: 3 });
++              if (cb(2, c) !== 5) return false;
++              const obj = { square: 2 };
++              if (cb(3, obj) !== 5) return false;
++              obj.square = 4;
++              if (cb(3, obj) !== 7) return false;
++              return true;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++
++    #[test]
++    fn planner_new_mark_hits_plan_and_matches_edges() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              function Planner() { this.currentMark = 0; }
++              Planner.prototype.newMark = function () {
++                return ++this.currentMark;
++              };
++              const p = new Planner();
++              for (let i = 0; i < 8; i++) {
++                if (p.newMark() !== i + 1) return false;
++              }
++              if (p.currentMark !== 8) return false;
++              const q = { currentMark: 5 };
++              if (Planner.prototype.newMark.call(q) !== 6 || q.currentMark !== 6) return false;
++              p.currentMark = 0x7fffffff;
++              if (p.newMark() !== 2147483648) return false;
++              if (p.currentMark !== 2147483648) return false;
++              return true;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++
++    #[test]
++    fn array_callbacks_run_plan_with_live_names_and_lengths() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              const words = ["a", "bb", "ccc", "dddd"];
++              const rounds = [];
++              for (let round = 0; round < 4; round++) {
++                const filtered = words.filter(function (w, i) {
++                  return ((i + round) & 1) === 0;
++                });
++                const reduced = words.reduce(function (acc, s, i) {
++                  return (acc + s.length * (i + 1)) & 0x3fffffff;
++                }, 0);
++                rounds.push(filtered.join(",") + ":" + reduced);
++              }
++              if (rounds.join("|") !== "a,ccc:30|bb,dddd:30|a,ccc:30|bb,dddd:30") return false;
++
++              let n = 1;
++              const parity = function (w, i) { return ((i + n) & 1) === 0; };
++              if ([0, 1, 2, 3].filter(parity).join(",") !== "1,3") return false;
++              n = 2;
++              if ([0, 1, 2, 3].filter(parity).join(",") !== "0,2") return false;
++              n = 4;
++              if ([0, 1, 2, 3].filter(parity).join(",") !== "0,2") return false;
++
++              const mapped = [{ square: 1 }, { square: 4 }, { square: 9 }];
++              if (mapped.reduce((acc, item) => (acc + item.square) | 0, 0) !== 14) return false;
++
++              const evens = function (w, i) { return ((i + n) & 1) === 0; };
++              if ([0, 1, 2, 3].every(evens) !== false) return false;
++              if ([0, , 2].every(evens) !== true) return false;
++              if ([0, 1].some(evens) !== true) return false;
++              n = 5;
++              if ([7].some(evens) !== false) return false;
++              if ([7, 8, 9].find(evens) !== 8) return false;
++              n = 4;
++              const seen = [];
++              [0, 1, 2, 3].forEach(function (w, i) {
++                if (((i + n) & 1) === 0) seen.push(w);
++              });
++              if (seen.join(",") !== "0,2") return false;
++
++              const direct = function (w, i) { return ((i + n) & 1) === 0; };
++              let direct_hits = 0;
++              for (let i = 0; i < 4; i++) if (direct(0, i)) direct_hits++;
++              if (direct_hits !== 2) return false;
++              return true;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++
++    #[test]
++    fn captured_name_edges_fall_back_safely() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              let n = 1.5;
++              const half = function (w, i) { return ((i + n) & 1) === 0; };
++              if ([0, 1].filter(half).join(",") !== "1") return false;
++              n = 2;
++              if ([0, 1].filter(half).join(",") !== "0") return false;
++
++              let err = null;
++              try {
++                const early = function (w, i) { return ((i + tdz) & 1) === 0; };
++                [1].filter(early);
++              } catch (e) {
++                if (e instanceof ReferenceError) err = e;
++              }
++              let tdz = 2;
++              if (!err) return false;
++              const late = function (w, i) { return ((i + tdz) & 1) === 0; };
++              if ([0, 1].filter(late).join(",") !== "0") return false;
++
++              function outer() {
++                let count = 3;
++                const f = function (w, i) { return ((i + count) & 1) === 0; };
++                const first = [0, 1, 2].filter(f).join(",");
++                eval("var added = 1");
++                count = 4;
++                const second = [0, 1, 2].filter(f).join(",");
++                return first === "1" && second === "0,2" && added === 1;
++              }
++              if (!outer()) return false;
++
++              let with_result;
++              with ({ n: 3 }) {
++                with_result = [0, 1, 2, 3].filter(function (w, i) {
++                  return ((i + n) & 1) === 0;
++                }).join(",");
++              }
++              if (with_result !== "1,3") return false;
++
++              let outer_n = 1;
++              const lexical = function (w, i) { return ((i + outer_n) & 1) === 0; };
++              let lexical_result;
++              with ({ outer_n: 100 }) {
++                lexical_result = [0, 1, 2].filter(lexical).join(",");
++              }
++              if (lexical_result !== "1") return false;
++              return true;
++            })()
++            "#,
++        )]);
++    }
++
++    #[test]
++    fn next_key_captured_write_hits_plan_and_matches_edges() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              let seed = 0x1234567;
++              function nextKey() {
++                seed = (Math.imul(seed, 1103515245) + 12345) | 0;
++                return (seed >>> 8) & 0xff;
++              }
++              const step = (s) => {
++                const next = (Math.imul(s, 1103515245) + 12345) | 0;
++                return [next, (next >>> 8) & 0xff];
++              };
++              for (let i = 0; i < 8; i++) {
++                const expected = step(seed);
++                const got = nextKey();
++                if (got !== expected[1] || seed !== expected[0]) return false;
++              }
++              for (const start of [0, 1, -1, -2147483648, 2147483647, 0x1234567, 12345]) {
++                seed = start;
++                const expected = step(start);
++                if (nextKey() !== expected[1] || seed !== expected[0]) return false;
++              }
++              seed = 725567;
++              const overflow = step(725567);
++              if (nextKey() !== overflow[1] || seed !== overflow[0]) return false;
++              seed = 1.5;
++              const floatExpected = step(1.5);
++              if (nextKey() !== floatExpected[1] || seed !== floatExpected[0]) return false;
++              seed = "7";
++              const stringExpected = step(7);
++              if (nextKey() !== stringExpected[1] || seed !== stringExpected[0]) return false;
++              const originalImul = Math.imul;
++              Math.imul = function (a, b) { return 7; };
++              seed = 10;
++              const mutated = nextKey();
++              if (mutated !== ((((7 + 12345) | 0) >>> 8) & 0xff) || seed !== ((7 + 12345) | 0)) return false;
++              Math.imul = originalImul;
++              seed = 11;
++              const restored = step(11);
++              if (nextKey() !== restored[1] || seed !== restored[0]) return false;
++              const originalMath = globalThis.Math;
++              globalThis.Math = { imul: function () { return 9; } };
++              seed = 10;
++              const replacedMath = nextKey();
++              if (replacedMath !== ((((9 + 12345) | 0) >>> 8) & 0xff) || seed !== ((9 + 12345) | 0)) return false;
++              globalThis.Math = originalMath;
++              const finalExpected = step(seed);
++              if (nextKey() !== finalExpected[1] || seed !== finalExpected[0]) return false;
++              return true;
++            })()
++            "#,
++        ),
++        TestAction::assert(
++            r#"
++            (function () {
++              const fixed = 1;
++              let constThrew = false;
++              try {
++                const bad = function () { fixed = (fixed + 1) | 0; return fixed; };
++                bad();
++                bad();
++              } catch (e) {
++                constThrew = e instanceof TypeError;
++              }
++              if (!constThrew || fixed !== 1) return false;
++              let tdzThrew = false;
++              try {
++                const early = function () { tdz = (tdz + 1) | 0; return tdz; };
++                early();
++              } catch (e) {
++                tdzThrew = e instanceof ReferenceError;
++              }
++              let tdz = 2;
++              if (!tdzThrew) return false;
++              return true;
++            })()
++            "#,
++        ),
++        TestAction::assert(
++            r#"
++            (function () {
++              function poisoned() {
++                let count = 1;
++                function bump() { count = (count + 1) | 0; return count; }
++                eval("var added = 0");
++                return bump() === 2 && bump() === 3 && count === 3 && added === 0;
++              }
++              return poisoned();
++            })()
++            "#,
++        ),
++        TestAction::assert(
++            r#"
++            (function () {
++              let outerSeed = 5;
++              let withResult = 0;
++              with ({ outerSeed: 10 }) {
++                const bumpWith = function () { outerSeed = (outerSeed + 1) | 0; return outerSeed; };
++                withResult = bumpWith();
++              }
++              return withResult === 11 && outerSeed === 5;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++
++    #[test]
++    fn array_callback_negative_controls() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              const box = { total: 0 };
++              function add(w, i) { this.total += (w + i); return true; }
++              [1, 2, 3].forEach(add, box);
++              if (box.total !== 9) return false;
++
++              let gets = 0;
++              const lengths = [
++                { get length() { gets++; return 2; } },
++                { get length() { return 3; } },
++              ];
++              const reduced = lengths.reduce(function (acc, s, i) {
++                return (acc + s.length * (i + 1)) & 0x3fffffff;
++              }, 0);
++              if (reduced !== 8 || gets !== 1) return false;
++
++              let round = 0;
++              const sparse = [1, , 3];
++              const mapped = sparse.map(function (w, i) {
++                return ((i + round) & 1) === 0;
++              });
++              if (mapped.length !== 3 || mapped[0] !== true || mapped[2] !== true) return false;
++              if (1 in mapped) return false;
++
++              const shrinking = [1, 2, 3, 4];
++              const visited = [];
++              const shrunk = shrinking.map(function (w, i) {
++                visited.push(i);
++                if (i === 1) shrinking.length = 1;
++                return (w + round) & 0xffff;
++              });
++              if (visited.join(",") !== "0,1") return false;
++              if (shrunk.length !== 4 || shrunk[0] !== 1 || shrunk[1] !== 2) return false;
++              if (2 in shrunk || 3 in shrunk) return false;
++
++              const overflow = [{ sq: 0x7fffffff }, { sq: 1 }].reduce((acc, item) => {
++                return acc + item.sq;
++              }, 0);
++              if (overflow !== 2147483648) return false;
++
++              const bound = function (v) { return v > 1; }.bind(null);
++              if ([1, 2].filter(bound).join(",") !== "2") return false;
++              if ([0, 1, 2].filter(Boolean).join(",") !== "1,2") return false;
++              const proxy = new Proxy(function (v) { return v === 2; }, {});
++              if ([1, 2].filter(proxy).join(",") !== "2") return false;
++
++              class C {}
++              let threw = false;
++              try {
++                [1].map(C);
++              } catch (e) {
++                threw = e instanceof TypeError;
++              }
++              if (!threw) return false;
++              if ([].map(C).length !== 0) return false;
++              return true;
++            })()
++            "#,
++        )]);
++    }
++
++    #[test]
++    fn math_imul_override_falls_back() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              function f(p) {
++                p.x = Math.imul(p.x, 2);
++                return p.x;
++              }
++              function g(p) {
++                p.y = Math.imul(p.y, 3) | 0;
++                return p.y;
++              }
++              const p = { x: 1, y: 2 };
++              if (f(p) !== 2 || g(p) !== 6) return false;
++              if (f(p) !== 4 || g(p) !== 18) return false;
++              const saved = Math.imul;
++              Math.imul = function () { return 7; };
++              if (f(p) !== 7 || p.x !== 7) return false;
++              if (g(p) !== 7 || p.y !== 7) return false;
++              Math.imul = saved;
++              if (f(p) !== 14 || g(p) !== 21) return false;
++              return true;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++
++    #[test]
++    fn this_property_methods_hit_plan() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              function Reader() {}
++              Reader.prototype.read = function () {
++                return (this.x + this.y) & 0xffff;
++              };
++              Reader.prototype.write = function (v) {
++                this.x = v;
++                return this.x;
++              };
++              const r = new Reader();
++              r.x = 3;
++              r.y = 4;
++              for (let i = 0; i < 8; i++) {
++                if (r.write(i + 10) !== i + 10 || r.x !== i + 10) return false;
++                if (r.read() !== ((i + 10 + 4) & 0xffff)) return false;
++              }
++              const other = { x: 1, y: 2 };
++              if (Reader.prototype.read.call(other) !== 3) return false;
++              if (Reader.prototype.write.call(other, 9) !== 9 || other.x !== 9) return false;
++              return true;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++
++    #[test]
++    fn unique_shape_plan_cache_follows_mutations() {
++        test_reset();
++        let mut context = Context::default();
++        let unique = JsObject::from_proto_and_data(
++            context.intrinsics().constructors().object().prototype(),
++            crate::builtins::object::OrdinaryObject,
++        )
++        .upcast();
++        assert!(unique.borrow().properties().shape.is_unique());
++        context
++            .register_global_property(
++                js_string!("uniqueTarget"),
++                unique.clone(),
++                crate::property::Attribute::all(),
++            )
++            .unwrap();
++        let setup = r#"
++            globalThis.updateUnique = function (o) {
++              o.value = (o.value + o.a) & 65535;
++              return o.value;
++            };
++            uniqueTarget.x = 0;
++            uniqueTarget.value = 1;
++            uniqueTarget.a = 2;
++            for (let i = 0; i < 20; i++) {
++              if (updateUnique(uniqueTarget) !== ((3 + 2 * i) & 65535)) {
++                throw new Error("incorrect unique update");
++              }
++            }
++            true;
++        "#;
++        assert!(
++            context
++                .eval(crate::Source::from_bytes(setup))
++                .unwrap()
++                .to_boolean()
++        );
++        assert!(test_hits() > 0);
++        assert!(unique.borrow().properties().shape.is_unique());
++        boa_gc::force_collect();
++        let mutations = r#"
++            (function () {
++              delete uniqueTarget.x;
++              if (updateUnique(uniqueTarget) !== 43 || uniqueTarget.value !== 43) return false;
++              delete uniqueTarget.value;
++              if (updateUnique(uniqueTarget) !== 0 || uniqueTarget.value !== 0) return false;
++              let seen = 0;
++              Object.defineProperty(uniqueTarget, "value", {
++                configurable: true,
++                get() { return 5; },
++                set(v) { seen = v; }
++              });
++              if (updateUnique(uniqueTarget) !== 5 || seen !== 7) return false;
++              Object.defineProperty(uniqueTarget, "value", {
++                configurable: true, writable: false, value: 9
++              });
++              if (updateUnique(uniqueTarget) !== 9 || uniqueTarget.value !== 9) return false;
++              Object.defineProperty(uniqueTarget, "value", {
++                configurable: true, writable: true, value: 9
++              });
++              delete uniqueTarget.a;
++              Object.setPrototypeOf(uniqueTarget, { a: 4 });
++              if (updateUnique(uniqueTarget) !== 13 || uniqueTarget.value !== 13) return false;
++              Object.freeze(uniqueTarget);
++              if (updateUnique(uniqueTarget) !== 13 || uniqueTarget.value !== 13) return false;
++              const other = Object.fromEntries([["value", 2], ["a", 3]]);
++              if (updateUnique(other) !== 5 || other.value !== 5) return false;
++              return true;
++            })()
++        "#;
++        assert!(
++            context
++                .eval(crate::Source::from_bytes(mutations))
++                .unwrap()
++                .to_boolean()
++        );
++    }
++
++    #[test]
++    fn simple_prop_helpers_cover_car_cdr_strength_and_mix() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              class Cons { constructor(h, t) { this.head = h; this.tail = t; } }
++              function car(x) { return x === null ? null : x.head; }
++              function cdr(x) { return x === null ? null : x.tail; }
++              class Strength {
++                constructor(strength) { this.strength = strength; }
++                static stronger(a, b) { return a.strength < b.strength ? a : b; }
++                static weaker(a, b) { return a.strength > b.strength ? a : b; }
++              }
++              let checksum = 0;
++              function mix(x) { checksum = (Math.imul(checksum, 31) + (x | 0)) | 0; }
++              const c = new Cons(1, new Cons(2, null));
++              const s0 = new Strength(0), s1 = new Strength(1), s2 = new Strength(2);
++              let ok = true;
++              for (let i = 0; i < 40; i++) {
++                ok = ok && car(c) === 1 && cdr(c).head === 2 && car(cdr(c)) === 2;
++                ok = ok && car(null) === null && cdr(null) === null;
++                ok = ok && Strength.stronger(s1, s0) === s0;
++                ok = ok && Strength.weaker(s1, s2) === s2;
++                mix(i);
++              }
++              const proto = { head: 7 };
++              ok = ok && car(Object.create(proto)) === 7;
++              let gets = 0;
++              const acc = { get head() { gets++; return 9; } };
++              ok = ok && car(acc) === 9 && gets === 1;
++              const arr = [1, 2];
++              arr.head = 4;
++              ok = ok && car(arr) === 4;
++              let threw = false;
++              try { car(undefined); } catch (e) { threw = e instanceof TypeError; }
++              ok = ok && threw;
++              const str = new Strength("3");
++              ok = ok && Strength.stronger(str, s1) === s1;
++              const accS = { get strength() { return 0; } };
++              ok = ok && Strength.stronger(accS, s1) === accS;
++              const saved = Math.imul;
++              Math.imul = function () { return 5; };
++              mix(3);
++              const mutated = checksum;
++              Math.imul = saved;
++              mix(2);
++              ok = ok && mutated === 8 && checksum === 250;
++              return ok;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++
++    #[test]
++    fn simple_helpers_cover_hash_term_and_instanceof_edges() {
++        test_reset();
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++              class Cons { constructor(h, t) { this.head = h; this.tail = t; } }
++              class Sym { constructor(name, id) { this.name = name; this.id = id; } }
++              function isCons(x) { return x instanceof Cons; }
++              function isAtom(x) { return !(x instanceof Cons); }
++              function countAtoms(acc, atom) {
++                if (typeof atom === "number") return (acc + atom + 1) | 0;
++                return (acc + 3) | 0;
++              }
++              function hashTerm(acc, atom) {
++                if (typeof atom === "number") return (Math.imul(acc, 33) + atom) | 0;
++                if (atom instanceof Sym) return (Math.imul(acc, 33) + atom.id + 7) | 0;
++                return acc;
++              }
++              const cons = new Cons(1, null), sym = new Sym("x", 4);
++              const items = [cons, 5, null, sym];
++              let checksum = 0;
++              for (let i = 0; i < 12; i++) {
++                if (items.filter(isCons).length !== 1) return false;
++                if (items.filter(isAtom).length !== 3) return false;
++                checksum = (checksum + countAtoms(10, 4) + countAtoms(10, sym) +
++                  hashTerm(7, 4) + hashTerm(7, sym) + hashTerm(7, cons) +
++                  hashTerm(-3, 2.5)) | 0;
++              }
++              if (checksum !== 4992) return false;
++              class Custom {
++                static [Symbol.hasInstance]() { return 42; }
++              }
++              const custom = (x) => x instanceof Custom;
++              if (!custom(1) || !custom(sym)) return false;
++              const Child = function () {};
++              Child.prototype = new Proxy({}, {});
++              if (!(Object.create(Child.prototype) instanceof Child)) return false;
++              let traps = 0;
++              const proxyProto = new Proxy({}, {
++                getPrototypeOf(target) { traps += 1; return Child.prototype; },
++              });
++              const deep = Object.create(proxyProto);
++              if (!(deep instanceof Child) || traps !== 1) return false;
++              const parent = Object.create(Sym.prototype);
++              parent.id = 9;
++              const inherited = Object.create(parent);
++              if (hashTerm(7, inherited) !== ((Math.imul(7, 33) + 9 + 7) | 0)) return false;
++              const accWithGetter = Object.create(Sym.prototype, {
++                id: { get: function () { return 5; } },
++              });
++              if (hashTerm(7, accWithGetter) !== ((Math.imul(7, 33) + 5 + 7) | 0)) return false;
++              return true;
++            })()
++            "#,
++        )]);
++        assert!(test_hits() > 0);
++    }
++}

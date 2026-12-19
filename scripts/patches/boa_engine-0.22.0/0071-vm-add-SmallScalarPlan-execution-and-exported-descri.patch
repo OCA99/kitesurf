@@ -1,0 +1,4449 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 13:47:48 +0000
+Subject: [PATCH] vm: add SmallScalarPlan execution and exported descriptors
+
+- Add the small_scalar module for frame-free scalar and property function execution.
+- Support pure-f64 numeric kernels, staged property writes and constructor plans.
+- Export verified scalar and constructor plan descriptors with immutable environment metadata.
+---
+ src/vm/small_scalar.rs | 4430 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 4430 insertions(+)
+ create mode 100644 src/vm/small_scalar.rs
+
+diff --git a/src/vm/small_scalar.rs b/src/vm/small_scalar.rs
+new file mode 100644
+index 0000000..8be5304
+--- /dev/null
++++ b/src/vm/small_scalar.rs
+@@ -0,0 +1,4430 @@
++//! Kitesurf: frame-free execution for small scalar and property functions.
++
++use super::code_block::Constant;
++use super::{CodeBlock, CodeBlockFlags, JsString, JsValue, Opcode};
++use crate::builtins::function::{OrdinaryFunction, ThisMode};
++use crate::builtins::math::Math;
++use crate::builtins::number::{f64_to_int32, f64_to_uint32};
++use crate::builtins::object::OrdinaryObject;
++use crate::context::Context;
++use crate::environments::{Environment, EnvironmentStack};
++use crate::native_function::NativeFunctionObject;
++use crate::object::shape::{Shape, slot::Slot};
++use crate::object::{JsObject, PROTOTYPE};
++use crate::property::{PropertyDescriptor, PropertyKey};
++use crate::realm::Realm;
++use crate::string::StaticJsStrings;
++use boa_ast::scope::BindingLocatorScope;
++use std::cell::{Cell, RefCell};
++
++const MAX_SMALL_PARAMS: usize = 6;
++const MAX_SMALL_REGISTERS: usize = 16;
++const MAX_SMALL_NUMERIC_REGISTERS: usize = 8;
++const MAX_SMALL_NUMERIC_KERNEL_REGISTERS: usize = MAX_SMALL_REGISTERS;
++const MAX_SMALL_OPS: usize = 56;
++const MAX_SMALL_STEPS: usize = 48;
++const MAX_SMALL_CONSTANTS: usize = 16;
++const MAX_SMALL_NAMES: usize = 4;
++const MAX_SMALL_JUMPS: usize = 8;
++const MAX_SMALL_LOCATORS: usize = 4;
++const MAX_SMALL_WRITES: usize = 4;
++const SMALL_STRING_CONST_MAX_LEN: usize = 64;
++const SMALL_STRING_CONCAT_MAX_LEN: usize = 256;
++const SMALL_NO_RETURN: u8 = 0xff;
++const SMALL_KIND_NORMAL: u8 = 0;
++const SMALL_KIND_MATH: u8 = 1;
++const SMALL_KIND_IMUL: u8 = 2;
++
++const SOP_LOAD_ARG: u8 = 0;
++const SOP_LOAD_THIS: u8 = 1;
++const SOP_CONST_INT: u8 = 2;
++const SOP_CONST_SPECIAL: u8 = 3;
++const SOP_LOAD_CONST_STR: u8 = 4;
++const SOP_GET_NAME: u8 = 5;
++const SOP_SET_NAME: u8 = 6;
++const SOP_MOVE: u8 = 7;
++const SOP_GET_PROP: u8 = 8;
++const SOP_SET_PROP: u8 = 9;
++const SOP_GET_LEN: u8 = 10;
++const SOP_ADD: u8 = 11;
++const SOP_SUB: u8 = 12;
++const SOP_MUL: u8 = 13;
++const SOP_BIT_AND: u8 = 14;
++const SOP_BIT_OR: u8 = 15;
++const SOP_BIT_XOR: u8 = 16;
++const SOP_SHL: u8 = 17;
++const SOP_SHR: u8 = 18;
++const SOP_USHR: u8 = 19;
++const SOP_INC: u8 = 20;
++const SOP_DEC: u8 = 21;
++const SOP_NEG: u8 = 22;
++const SOP_BIT_NOT: u8 = 23;
++const SOP_STRICT_EQ: u8 = 24;
++const SOP_STRICT_NEQ: u8 = 25;
++const SOP_EQ: u8 = 26;
++const SOP_NEQ: u8 = 27;
++const SOP_LT: u8 = 28;
++const SOP_GT: u8 = 29;
++const SOP_LE: u8 = 30;
++const SOP_GE: u8 = 31;
++const SOP_JUMP: u8 = 32;
++const SOP_JUMP_IF_FALSE: u8 = 33;
++const SOP_JUMP_IF_TRUE: u8 = 34;
++const SOP_IMUL: u8 = 35;
++const SOP_GET_THIS_PROP: u8 = 36;
++const SOP_RETURN: u8 = 37;
++const SOP_JUMP_IF_NOT_LT: u8 = 38;
++const SOP_JUMP_IF_NOT_GT: u8 = 39;
++const SOP_JUMP_IF_NOT_LE: u8 = 40;
++const SOP_JUMP_IF_NOT_GE: u8 = 41;
++
++#[derive(Clone, Copy)]
++struct Step {
++    op: u8,
++    dst: u8,
++    a: u8,
++    b: u8,
++}
++
++#[derive(Clone)]
++struct SmallScalarPlan {
++    steps: [Step; MAX_SMALL_STEPS],
++    constants: [i32; MAX_SMALL_CONSTANTS],
++    name_env: [u32; MAX_SMALL_NAMES],
++    name_binding: [u32; MAX_SMALL_NAMES],
++    name_binding_idx: [u16; MAX_SMALL_NAMES],
++    step_count: u8,
++    constant_count: u8,
++    name_count: u8,
++    uses_math: bool,
++    mutates_state: bool,
++    uses_this: bool,
++    pure_numeric: bool,
++    is_class_constructor: bool,
++    reg_count: u8,
++    name_write_mask: u8,
++}
++
++/// Exported small plan flag: reads `this`.
++pub const EXPORT_PLAN_USES_THIS: u32 = 1;
++/// Exported small plan flag: writes properties.
++pub const EXPORT_PLAN_MUTATES_STATE: u32 = 2;
++/// Exported small plan flag: reads the captured environment object.
++pub const EXPORT_PLAN_USES_ENV_OBJ: u32 = 4;
++/// Exported small plan flag: uses `Math.imul`.
++pub const EXPORT_PLAN_USES_MATH: u32 = 8;
++/// Exported small plan flag: captured binding is immutable.
++pub const EXPORT_PLAN_ENV_IMMUTABLE: u32 = 32;
++/// Exported small plan flag: verified base-class constructor.
++pub const EXPORT_PLAN_IS_CLASS_CTOR: u32 = 64;
++
++/// Maximum steps in an exported small plan.
++pub const MAX_EXPORT_PLAN_STEPS: usize = 32;
++/// Maximum integer constants in an exported small plan.
++pub const MAX_EXPORT_PLAN_CONSTS: usize = 16;
++/// Maximum property names in an exported small plan.
++pub const MAX_EXPORT_PLAN_PROPS: usize = 4;
++/// Maximum string constants in an exported small plan.
++pub const MAX_EXPORT_PLAN_STRS: usize = 4;
++
++/// Safe descriptor of a small scalar plan for host-side execution.
++#[derive(Debug)]
++pub struct ExportedSmallPlan {
++    /// Behavior flags (`EXPORT_PLAN_*`).
++    pub flags: u32,
++    /// Register count needed by the plan.
++    pub reg_count: u8,
++    /// Number of steps in `steps`.
++    pub step_count: u8,
++    /// Number of entries in `constants`.
++    pub const_count: u8,
++    /// Number of entries in `prop_names`.
++    pub prop_count: u8,
++    /// Number of entries in `str_consts`.
++    pub str_count: u8,
++    /// Integer constants.
++    pub constants: [i32; MAX_EXPORT_PLAN_CONSTS],
++    /// Packed steps: op | dst<<8 | a<<16 | b<<24.
++    pub steps: [u32; MAX_EXPORT_PLAN_STEPS],
++    /// Property names referenced by property steps.
++    pub prop_names: [Option<JsString>; MAX_EXPORT_PLAN_PROPS],
++    /// ASCII string constants referenced by string steps.
++    pub str_consts: [Option<JsString>; MAX_EXPORT_PLAN_STRS],
++    /// Captured ordinary object binding, when `EXPORT_PLAN_USES_ENV_OBJ` is set.
++    pub env_obj: Option<JsObject>,
++}
++
++/// Outcome of a small scalar plan call with lazy `this` resolution.
++#[derive(Debug)]
++pub enum SmallCallOutcome {
++    /// The plan completed the call.
++    Hit {
++        /// Returned value.
++        value: JsValue,
++        /// Whether the plan could have mutated state.
++        mutated: bool,
++        /// Whether the mutation was scoped to the returned keys.
++        scoped: bool,
++    },
++    /// The plan reads `this` and `resolve_this` returned `None`.
++    ThisMiss,
++    /// The plan could not handle the call.
++    PlanMiss,
++}
++
++/// State mutation summary of a small scalar plan call.
++#[derive(Debug)]
++pub enum SmallPlanMutation {
++    /// The plan had no observable mutation.
++    None,
++    /// The plan wrote at most two existing own writable string data slots.
++    Keys([Option<JsString>; 2]),
++    /// The plan may have mutated arbitrary bindings or properties.
++    Full,
++}
++
++fn small_plan_mutation(
++    plan: &SmallScalarPlan,
++    writes: &[Option<StagedPropWrite>],
++    write_count: usize,
++) -> SmallPlanMutation {
++    if plan.name_write_mask != 0 {
++        return SmallPlanMutation::Full;
++    }
++    if write_count == 0 {
++        return SmallPlanMutation::None;
++    }
++    let mut keys: [Option<JsString>; 2] = [None, None];
++    let mut count = 0usize;
++    for entry in writes[..write_count].iter().flatten() {
++        if !matches!(PropertyKey::from(entry.name.clone()), PropertyKey::String(_)) {
++            return SmallPlanMutation::Full;
++        }
++        if keys[..count]
++            .iter()
++            .any(|key| key.as_ref().is_some_and(|k| k == &entry.name))
++        {
++            continue;
++        }
++        if count == keys.len() {
++            return SmallPlanMutation::Full;
++        }
++        keys[count] = Some(entry.name.clone());
++        count += 1;
++    }
++    if count == 0 {
++        SmallPlanMutation::None
++    } else {
++        SmallPlanMutation::Keys(keys)
++    }
++}
++
++const SMALL_CACHE_SLOTS: usize = 64;
++
++struct SmallCacheEntry {
++    key: u64,
++    plan: Option<Box<SmallScalarPlan>>,
++}
++
++thread_local! {
++    static SMALL_CACHE: RefCell<[Option<SmallCacheEntry>; SMALL_CACHE_SLOTS]> =
++        const { RefCell::new([const { None }; SMALL_CACHE_SLOTS]) };
++}
++
++#[cfg(test)]
++thread_local! {
++    static SMALL_TEST_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++#[cfg(test)]
++fn small_test_hits() -> u64 {
++    SMALL_TEST_HITS.with(std::cell::Cell::get)
++}
++
++#[cfg(test)]
++fn small_test_reset() {
++    SMALL_TEST_HITS.with(|hits| hits.set(0));
++}
++
++#[inline]
++fn small_cache_slot(key: u64) -> usize {
++    let mut h = key ^ (key >> 33);
++    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
++    h ^= h >> 33;
++    (h as usize) & (SMALL_CACHE_SLOTS - 1)
++}
++
++#[inline(never)]
++fn small_scalar_plan_for(code: &CodeBlock) -> Option<SmallScalarPlan> {
++    let key = code.debug_id;
++    let slot = small_cache_slot(key);
++    let mut cached = false;
++    let mut plan = None;
++    SMALL_CACHE.with(|cell| {
++        if let Ok(cache) = cell.try_borrow()
++            && let Some(entry) = cache[slot].as_ref()
++            && entry.key == key
++        {
++            cached = true;
++            plan = entry.plan.as_deref().cloned();
++        }
++    });
++    if cached {
++        return plan;
++    }
++    let built = build_small_scalar_plan(code);
++    let result = built.as_deref().cloned();
++    SMALL_CACHE.with(|cell| {
++        if let Ok(mut cache) = cell.try_borrow_mut() {
++            cache[slot] = Some(SmallCacheEntry { key, plan: built });
++        }
++    });
++    result
++}
++
++#[inline]
++fn pack_export_step(op: u8, dst: u8, a: u8, b: u8) -> u32 {
++    u32::from(op) | (u32::from(dst) << 8) | (u32::from(a) << 16) | (u32::from(b) << 24)
++}
++
++#[inline]
++fn small_reg_bit(reg: u8) -> u16 {
++    1u16 << (reg & (MAX_SMALL_REGISTERS as u8 - 1))
++}
++
++fn export_prop_index(
++    code: &CodeBlock,
++    step: Step,
++    prop_names: &mut [Option<JsString>; MAX_EXPORT_PLAN_PROPS],
++    prop_count: &mut usize,
++) -> Option<u8> {
++    let name = code.body().ic_names.get(usize::from(step.a))?;
++    if name.is_empty() || name == "length" {
++        return None;
++    }
++    if let Some(index) = prop_names[..*prop_count]
++        .iter()
++        .position(|entry| entry.as_ref().is_some_and(|p| p == name))
++    {
++        return Some(index as u8);
++    }
++    if *prop_count >= MAX_EXPORT_PLAN_PROPS {
++        return None;
++    }
++    prop_names[*prop_count] = Some(name.clone());
++    let index = *prop_count as u8;
++    *prop_count += 1;
++    Some(index)
++}
++
++#[cold]
++#[inline(never)]
++fn new_small_plan() -> Box<SmallScalarPlan> {
++    Box::new(SmallScalarPlan {
++        steps: [Step {
++            op: 0,
++            dst: 0,
++            a: 0,
++            b: 0,
++        }; MAX_SMALL_STEPS],
++        constants: [0; MAX_SMALL_CONSTANTS],
++        name_env: [0; MAX_SMALL_NAMES],
++        name_binding: [0; MAX_SMALL_NAMES],
++        name_binding_idx: [0; MAX_SMALL_NAMES],
++        step_count: 0,
++        constant_count: 0,
++        name_count: 0,
++        uses_math: false,
++        mutates_state: false,
++        uses_this: false,
++        pure_numeric: false,
++        is_class_constructor: false,
++        reg_count: 0,
++        name_write_mask: 0,
++    })
++}
++
++impl SmallScalarPlan {
++    fn push(&mut self, op: u8, dst: u8, a: u8, b: u8) -> Option<()> {
++        let index = usize::from(self.step_count);
++        if index >= MAX_SMALL_STEPS {
++            return None;
++        }
++        self.steps[index] = Step { op, dst, a, b };
++        self.step_count += 1;
++        Some(())
++    }
++
++    fn push_const(&mut self, value: i32, dst: u8) -> Option<()> {
++        let index = usize::from(self.constant_count);
++        if index >= MAX_SMALL_CONSTANTS {
++            return None;
++        }
++        self.constants[index] = value;
++        self.constant_count += 1;
++        self.push(SOP_CONST_INT, dst, index as u8, 0)
++    }
++
++    fn name_slot(&mut self, env_index: u32, binding: u32, binding_idx: u32) -> Option<u8> {
++        for index in 0..usize::from(self.name_count) {
++            if self.name_env[index] == env_index && self.name_binding[index] == binding {
++                return Some(index as u8);
++            }
++        }
++        let index = usize::from(self.name_count);
++        if index >= MAX_SMALL_NAMES {
++            return None;
++        }
++        let binding_idx = u16::try_from(binding_idx).ok()?;
++        self.name_env[index] = env_index;
++        self.name_binding[index] = binding;
++        self.name_binding_idx[index] = binding_idx;
++        self.name_count += 1;
++        Some(index as u8)
++    }
++}
++
++#[inline(always)]
++fn reg_byte(reg: u32) -> u8 {
++    (reg as u8) & (MAX_SMALL_REGISTERS as u8 - 1)
++}
++
++#[inline(always)]
++fn read_u32(bytes: &[u8], pc: &mut usize) -> Option<u32> {
++    let chunk = bytes.get(*pc..).and_then(|slice| slice.first_chunk::<4>())?;
++    *pc += 4;
++    Some(u32::from_le_bytes(*chunk))
++}
++
++#[inline(always)]
++fn read_u32s2(bytes: &[u8], pc: &mut usize) -> Option<(u32, u32)> {
++    let chunk = bytes.get(*pc..).and_then(|slice| slice.first_chunk::<8>())?;
++    *pc += 8;
++    Some((
++        u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
++        u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
++    ))
++}
++
++#[inline(always)]
++fn read_u32s3(bytes: &[u8], pc: &mut usize) -> Option<(u32, u32, u32)> {
++    let chunk = bytes
++        .get(*pc..)
++        .and_then(|slice| slice.first_chunk::<12>())?;
++    *pc += 12;
++    Some((
++        u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
++        u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
++        u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
++    ))
++}
++
++#[inline(always)]
++fn read_u32s4(bytes: &[u8], pc: &mut usize) -> Option<(u32, u32, u32, u32)> {
++    let chunk = bytes
++        .get(*pc..)
++        .and_then(|slice| slice.first_chunk::<16>())?;
++    *pc += 16;
++    Some((
++        u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
++        u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
++        u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
++        u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]),
++    ))
++}
++
++#[inline(always)]
++fn read_i8(bytes: &[u8], pc: &mut usize) -> Option<i8> {
++    let value = *bytes.get(*pc)?;
++    *pc += 1;
++    Some(value as i8)
++}
++
++#[inline(always)]
++fn read_i16(bytes: &[u8], pc: &mut usize) -> Option<i16> {
++    let chunk = bytes.get(*pc..).and_then(|slice| slice.first_chunk::<2>())?;
++    *pc += 2;
++    Some(i16::from_le_bytes(*chunk))
++}
++
++#[cold]
++#[inline(never)]
++fn build_small_scalar_plan(code: &CodeBlock) -> Option<Box<SmallScalarPlan>> {
++    let flags = code.flags.get();
++    if flags.intersects(
++        CodeBlockFlags::IS_DERIVED_CONSTRUCTOR
++            | CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER
++            | CodeBlockFlags::HAS_BINDING_IDENTIFIER
++            | CodeBlockFlags::HAS_FUNCTION_SCOPE
++            | CodeBlockFlags::HAS_CHILD_FUNCTIONS
++            | CodeBlockFlags::IS_ASYNC
++            | CodeBlockFlags::IS_GENERATOR,
++    ) {
++        return None;
++    }
++    let body = code.body();
++    if !body.handlers.is_empty()
++        || !body.mapped_arguments_binding_indices.is_empty()
++        || body.parameter_length as usize > MAX_SMALL_PARAMS
++        || body.register_count as usize > MAX_SMALL_REGISTERS
++    {
++        return None;
++    }
++    let _guard = code.bytecode.pin_guard();
++    let bytes = code.bytecode.bytes();
++    let mut plan = new_small_plan();
++    let mut kinds = [SMALL_KIND_NORMAL; MAX_SMALL_REGISTERS];
++    let mut op_entries: [(u32, u8); MAX_SMALL_OPS] = [(0, 0); MAX_SMALL_OPS];
++    let mut op_count = 0usize;
++    let mut jumps: [(u8, u32); MAX_SMALL_JUMPS] = [(0, 0); MAX_SMALL_JUMPS];
++    let mut jump_count = 0usize;
++    let mut locators = [0u8; MAX_SMALL_LOCATORS];
++    let mut locator_depth = 0usize;
++    let mut uses_locators = false;
++    let mut uses_this = false;
++    let mut math_stage = 0u8;
++    let mut saw_return = false;
++    let mut pc = 0usize;
++    while pc < bytes.len() {
++        let op_pc = pc as u32;
++        let opcode = Opcode::decode(*bytes.get(pc)?);
++        pc += 1;
++        if op_count >= MAX_SMALL_OPS {
++            return None;
++        }
++        op_entries[op_count] = (op_pc, plan.step_count);
++        op_count += 1;
++        match opcode {
++            Opcode::GetArgument => {
++                let (index, dst) = read_u32s2(bytes, &mut pc)?;
++                let index = index as usize;
++                let dst = reg_byte(dst);
++                if index >= body.parameter_length as usize || index >= MAX_SMALL_PARAMS {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_LOAD_ARG, dst, index as u8, 0)?;
++            }
++            Opcode::This => {
++                let dst = reg_byte(read_u32(bytes, &mut pc)?);
++                if code.this_mode == ThisMode::Lexical {
++                    return None;
++                }
++                uses_this = true;
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_LOAD_THIS, dst, 0, 0)?;
++            }
++            Opcode::GetPropertyByNameWithThis => {
++                let (dst, receiver, value, ic) = read_u32s4(bytes, &mut pc)?;
++                uses_this = true;
++                if receiver != value {
++                    return None;
++                }
++                let dst = reg_byte(dst);
++                let value = reg_byte(value);
++                let ic = ic as usize;
++                if ic >= body.ic_names.len() || ic > u8::MAX as usize {
++                    return None;
++                }
++                if kinds[usize::from(value)] != SMALL_KIND_NORMAL {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_GET_PROP, dst, ic as u8, value)?;
++            }
++            Opcode::SetPropertyByNameWithThis => {
++                let (value, receiver, object, ic) = read_u32s4(bytes, &mut pc)?;
++                uses_this = true;
++                if receiver != object {
++                    return None;
++                }
++                let value = reg_byte(value);
++                let object = reg_byte(object);
++                let ic = ic as usize;
++                if ic >= body.ic_names.len() || ic > u8::MAX as usize {
++                    return None;
++                }
++                if kinds[usize::from(value)] != SMALL_KIND_NORMAL
++                    || kinds[usize::from(object)] != SMALL_KIND_NORMAL
++                {
++                    return None;
++                }
++                plan.push(SOP_SET_PROP, object, ic as u8, value)?;
++            }
++            Opcode::StoreZero | Opcode::StoreOne => {
++                let dst = reg_byte(read_u32(bytes, &mut pc)?);
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push_const(i32::from(opcode == Opcode::StoreOne), dst)?;
++            }
++            Opcode::StoreInt8 | Opcode::StoreInt16 | Opcode::StoreInt32 => {
++                let (dst, value) = match opcode {
++                    Opcode::StoreInt8 => (
++                        read_u32(bytes, &mut pc)?,
++                        i32::from(read_i8(bytes, &mut pc)?),
++                    ),
++                    Opcode::StoreInt16 => (
++                        read_u32(bytes, &mut pc)?,
++                        i32::from(read_i16(bytes, &mut pc)?),
++                    ),
++                    _ => {
++                        let (dst, value) = read_u32s2(bytes, &mut pc)?;
++                        (dst, value as i32)
++                    }
++                };
++                let dst = reg_byte(dst);
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push_const(value, dst)?;
++            }
++            Opcode::StoreLiteral => {
++                let (dst, index) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let index = index as usize;
++                if index > u8::MAX as usize {
++                    return None;
++                }
++                let Some(Constant::String(value)) = body.constants.get(index) else {
++                    return None;
++                };
++                if value.len() > SMALL_STRING_CONST_MAX_LEN {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_LOAD_CONST_STR, dst, 0, index as u8)?;
++            }
++            Opcode::StoreTrue | Opcode::StoreFalse | Opcode::StoreNull | Opcode::StoreUndefined => {
++                let dst = reg_byte(read_u32(bytes, &mut pc)?);
++                let tag = match opcode {
++                    Opcode::StoreTrue => 1,
++                    Opcode::StoreFalse => 2,
++                    Opcode::StoreNull => 0,
++                    _ => 3,
++                };
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_CONST_SPECIAL, dst, tag, 0)?;
++            }
++            Opcode::GetName => {
++                let (dst, binding) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let locator = body.bindings.get(binding as usize)?;
++                let BindingLocatorScope::Stack(env_index) = locator.scope() else {
++                    return None;
++                };
++                let name = plan.name_slot(env_index, locator.binding_index(), binding)?;
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_GET_NAME, dst, name, 0)?;
++            }
++            Opcode::GetNameAndLocator => {
++                let (dst, binding) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let locator = body.bindings.get(binding as usize)?;
++                let BindingLocatorScope::Stack(env_index) = locator.scope() else {
++                    return None;
++                };
++                let name = plan.name_slot(env_index, locator.binding_index(), binding)?;
++                if locator_depth >= MAX_SMALL_LOCATORS {
++                    return None;
++                }
++                locators[locator_depth] = name;
++                locator_depth += 1;
++                uses_locators = true;
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_GET_NAME, dst, name, 0)?;
++            }
++            Opcode::GetLocator => {
++                let binding = read_u32(bytes, &mut pc)?;
++                let locator = body.bindings.get(binding as usize)?;
++                let BindingLocatorScope::Stack(env_index) = locator.scope() else {
++                    return None;
++                };
++                let name = plan.name_slot(env_index, locator.binding_index(), binding)?;
++                if locator_depth >= MAX_SMALL_LOCATORS {
++                    return None;
++                }
++                locators[locator_depth] = name;
++                locator_depth += 1;
++                uses_locators = true;
++            }
++            Opcode::SetName => {
++                let (src, binding) = read_u32s2(bytes, &mut pc)?;
++                let src = reg_byte(src);
++                if kinds[usize::from(src)] != SMALL_KIND_NORMAL {
++                    return None;
++                }
++                let locator = body.bindings.get(binding as usize)?;
++                let BindingLocatorScope::Stack(env_index) = locator.scope() else {
++                    return None;
++                };
++                let name = plan.name_slot(env_index, locator.binding_index(), binding)?;
++                plan.name_write_mask |= 1 << name;
++                plan.push(SOP_SET_NAME, 0, name, src)?;
++            }
++            Opcode::SetNameByLocator => {
++                let src = reg_byte(read_u32(bytes, &mut pc)?);
++                if locator_depth == 0 || kinds[usize::from(src)] != SMALL_KIND_NORMAL {
++                    return None;
++                }
++                locator_depth -= 1;
++                let name = locators[locator_depth];
++                plan.name_write_mask |= 1 << name;
++                plan.push(SOP_SET_NAME, 0, name, src)?;
++            }
++            Opcode::GetNameGlobal => {
++                let (dst, binding, ic) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                if math_stage != 0 {
++                    return None;
++                }
++                let locator = body.bindings.get(binding as usize)?;
++                if locator.name() != &StaticJsStrings::MATH
++                    || locator.scope() != BindingLocatorScope::GlobalObject
++                    || body.ic_names.get(ic as usize)? != &StaticJsStrings::MATH
++                {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_MATH;
++                plan.uses_math = true;
++            }
++            Opcode::GetPropertyByName => {
++                let (dst, base, ic) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let base = reg_byte(base);
++                let ic = ic as usize;
++                if ic >= body.ic_names.len() || ic > u8::MAX as usize {
++                    return None;
++                }
++                if kinds[usize::from(base)] == SMALL_KIND_MATH {
++                    if math_stage != 0 || body.ic_names.get(ic)? != "imul" {
++                        return None;
++                    }
++                    kinds[usize::from(dst)] = SMALL_KIND_IMUL;
++                    plan.uses_math = true;
++                } else {
++                    if kinds[usize::from(base)] != SMALL_KIND_NORMAL {
++                        return None;
++                    }
++                    kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                    plan.push(SOP_GET_PROP, dst, ic as u8, base)?;
++                }
++            }
++            Opcode::SetPropertyByName => {
++                let (value, object, ic) = read_u32s3(bytes, &mut pc)?;
++                let value = reg_byte(value);
++                let object = reg_byte(object);
++                let ic = ic as usize;
++                if ic >= body.ic_names.len() || ic > u8::MAX as usize {
++                    return None;
++                }
++                if kinds[usize::from(value)] != SMALL_KIND_NORMAL
++                    || kinds[usize::from(object)] != SMALL_KIND_NORMAL
++                {
++                    return None;
++                }
++                plan.push(SOP_SET_PROP, object, ic as u8, value)?;
++            }
++            Opcode::GetLengthProperty => {
++                let (dst, value, ic) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let value = reg_byte(value);
++                if ic as usize >= body.ic_names.len()
++                    || kinds[usize::from(value)] != SMALL_KIND_NORMAL
++                {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_GET_LEN, dst, value, 0)?;
++            }
++            Opcode::Move => {
++                let (dst, src) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let src = reg_byte(src);
++                if kinds[usize::from(src)] != SMALL_KIND_NORMAL
++                    || kinds[usize::from(dst)] != SMALL_KIND_NORMAL
++                {
++                    return None;
++                }
++                plan.push(SOP_MOVE, dst, src, 0)?;
++            }
++            Opcode::Add
++            | Opcode::Sub
++            | Opcode::Mul
++            | Opcode::BitAnd
++            | Opcode::BitOr
++            | Opcode::BitXor
++            | Opcode::ShiftLeft
++            | Opcode::ShiftRight
++            | Opcode::UnsignedShiftRight => {
++                let (dst, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let lhs = reg_byte(lhs);
++                let rhs = reg_byte(rhs);
++                if kinds[usize::from(lhs)] != SMALL_KIND_NORMAL
++                    || kinds[usize::from(rhs)] != SMALL_KIND_NORMAL
++                {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                let op = match opcode {
++                    Opcode::Add => SOP_ADD,
++                    Opcode::Sub => SOP_SUB,
++                    Opcode::Mul => SOP_MUL,
++                    Opcode::BitAnd => SOP_BIT_AND,
++                    Opcode::BitOr => SOP_BIT_OR,
++                    Opcode::BitXor => SOP_BIT_XOR,
++                    Opcode::ShiftLeft => SOP_SHL,
++                    Opcode::ShiftRight => SOP_SHR,
++                    _ => SOP_USHR,
++                };
++                plan.push(op, dst, lhs, rhs)?;
++            }
++            Opcode::Inc | Opcode::Dec => {
++                let (dst, src) = read_u32s2(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let src = reg_byte(src);
++                if kinds[usize::from(src)] != SMALL_KIND_NORMAL {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                let op = if opcode == Opcode::Inc { SOP_INC } else { SOP_DEC };
++                plan.push(op, dst, src, 0)?;
++            }
++            Opcode::Neg | Opcode::BitNot => {
++                let value = reg_byte(read_u32(bytes, &mut pc)?);
++                if kinds[usize::from(value)] != SMALL_KIND_NORMAL {
++                    return None;
++                }
++                let op = if opcode == Opcode::Neg { SOP_NEG } else { SOP_BIT_NOT };
++                plan.push(op, value, value, 0)?;
++            }
++            Opcode::StrictEq
++            | Opcode::StrictNotEq
++            | Opcode::Eq
++            | Opcode::NotEq
++            | Opcode::LessThan
++            | Opcode::GreaterThan
++            | Opcode::LessThanOrEq
++            | Opcode::GreaterThanOrEq => {
++                let (dst, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++                let dst = reg_byte(dst);
++                let lhs = reg_byte(lhs);
++                let rhs = reg_byte(rhs);
++                if kinds[usize::from(lhs)] != SMALL_KIND_NORMAL
++                    || kinds[usize::from(rhs)] != SMALL_KIND_NORMAL
++                {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                let op = match opcode {
++                    Opcode::StrictEq => SOP_STRICT_EQ,
++                    Opcode::StrictNotEq => SOP_STRICT_NEQ,
++                    Opcode::Eq => SOP_EQ,
++                    Opcode::NotEq => SOP_NEQ,
++                    Opcode::LessThan => SOP_LT,
++                    Opcode::GreaterThan => SOP_GT,
++                    Opcode::LessThanOrEq => SOP_LE,
++                    _ => SOP_GE,
++                };
++                plan.push(op, dst, lhs, rhs)?;
++            }
++            Opcode::Jump | Opcode::JumpIfFalse | Opcode::JumpIfTrue => {
++                if locator_depth != 0 {
++                    return None;
++                }
++                let (target, cond) = match opcode {
++                    Opcode::Jump => (read_u32(bytes, &mut pc)?, SMALL_NO_RETURN),
++                    _ => {
++                        let (target, value) = read_u32s2(bytes, &mut pc)?;
++                        (target, reg_byte(value))
++                    }
++                };
++                if opcode != Opcode::Jump && kinds[usize::from(cond)] != SMALL_KIND_NORMAL {
++                    return None;
++                }
++                if jump_count >= MAX_SMALL_JUMPS {
++                    return None;
++                }
++                let step_index = plan.step_count;
++                let op = match opcode {
++                    Opcode::Jump => SOP_JUMP,
++                    Opcode::JumpIfFalse => SOP_JUMP_IF_FALSE,
++                    _ => SOP_JUMP_IF_TRUE,
++                };
++                plan.push(op, cond, 0, 0)?;
++                jumps[jump_count] = (step_index, target);
++                jump_count += 1;
++            }
++            Opcode::JumpIfNotLessThan
++            | Opcode::JumpIfNotLessThanOrEqual
++            | Opcode::JumpIfNotGreaterThan
++            | Opcode::JumpIfNotGreaterThanOrEqual => {
++                if locator_depth != 0 {
++                    return None;
++                }
++                let (target, lhs, rhs) = read_u32s3(bytes, &mut pc)?;
++                let lhs = reg_byte(lhs);
++                let rhs = reg_byte(rhs);
++                if kinds[usize::from(lhs)] != SMALL_KIND_NORMAL
++                    || kinds[usize::from(rhs)] != SMALL_KIND_NORMAL
++                {
++                    return None;
++                }
++                if jump_count >= MAX_SMALL_JUMPS {
++                    return None;
++                }
++                let step_index = plan.step_count;
++                let op = match opcode {
++                    Opcode::JumpIfNotLessThan => SOP_JUMP_IF_NOT_LT,
++                    Opcode::JumpIfNotLessThanOrEqual => SOP_JUMP_IF_NOT_LE,
++                    Opcode::JumpIfNotGreaterThan => SOP_JUMP_IF_NOT_GT,
++                    _ => SOP_JUMP_IF_NOT_GE,
++                };
++                plan.push(op, lhs, rhs, 0)?;
++                jumps[jump_count] = (step_index, target);
++                jump_count += 1;
++            }
++            Opcode::PushFromRegister => {
++                let src = reg_byte(read_u32(bytes, &mut pc)?);
++                let kind = kinds[usize::from(src)];
++                match math_stage {
++                    0 if kind == SMALL_KIND_MATH => math_stage = 1,
++                    1 if kind == SMALL_KIND_IMUL => math_stage = 2,
++                    2 | 3 if kind == SMALL_KIND_NORMAL => {
++                        let reserved = body.register_count as usize;
++                        if reserved + 2 > MAX_SMALL_REGISTERS {
++                            return None;
++                        }
++                        let scratch = if math_stage == 2 {
++                            reserved as u8
++                        } else {
++                            reserved as u8 + 1
++                        };
++                        plan.push(SOP_MOVE, scratch, src, 0)?;
++                        math_stage += 1;
++                    }
++                    _ => return None,
++                }
++            }
++            Opcode::Call => {
++                let argument_count = read_u32(bytes, &mut pc)? as usize;
++                if math_stage != 4 || argument_count != 2 {
++                    return None;
++                }
++                math_stage = 5;
++            }
++            Opcode::PopIntoRegister => {
++                let dst = reg_byte(read_u32(bytes, &mut pc)?);
++                if math_stage != 5 || (body.register_count as usize) + 2 > MAX_SMALL_REGISTERS {
++                    return None;
++                }
++                let scratch = body.register_count as u8;
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_IMUL, dst, scratch, scratch + 1)?;
++                math_stage = 0;
++            }
++            Opcode::CheckReturn => {}
++            Opcode::SetAccumulator => {
++                let src = reg_byte(read_u32(bytes, &mut pc)?);
++                if kinds[usize::from(src)] != SMALL_KIND_NORMAL || math_stage != 0 {
++                    return None;
++                }
++                if Opcode::decode(*bytes.get(pc)?) == Opcode::CheckReturn {
++                    pc += 1;
++                }
++                if Opcode::decode(*bytes.get(pc)?) != Opcode::Return {
++                    return None;
++                }
++                pc += 1;
++                plan.push(SOP_RETURN, 0, src, 0)?;
++                saw_return = true;
++            }
++            Opcode::Return => {
++                if math_stage != 0 {
++                    return None;
++                }
++                plan.push(SOP_RETURN, 0, SMALL_NO_RETURN, 0)?;
++                saw_return = true;
++            }
++            _ => return None,
++        }
++    }
++    if !saw_return || pc != bytes.len() || math_stage != 0 || locator_depth != 0 {
++        return None;
++    }
++    if uses_locators && jump_count != 0 {
++        return None;
++    }
++    for patch in 0..jump_count {
++        let (step_index, target_pc) = jumps[patch];
++        let Some((_, target_step)) = op_entries[..op_count]
++            .iter()
++            .find(|&&(entry_pc, _)| entry_pc == target_pc)
++        else {
++            return None;
++        };
++        if usize::from(*target_step) <= usize::from(step_index) {
++            return None;
++        }
++        let step = &mut plan.steps[usize::from(step_index)];
++        if matches!(
++            step.op,
++            SOP_JUMP_IF_NOT_LT | SOP_JUMP_IF_NOT_GT | SOP_JUMP_IF_NOT_LE | SOP_JUMP_IF_NOT_GE
++        ) {
++            step.b = *target_step;
++        } else {
++            step.a = *target_step;
++        }
++    }
++    plan.mutates_state = plan.name_write_mask != 0
++        || plan.steps[..usize::from(plan.step_count)]
++            .iter()
++            .any(|step| step.op == SOP_SET_PROP);
++    plan.uses_this = uses_this;
++    plan.is_class_constructor = flags.contains(CodeBlockFlags::IS_CLASS_CONSTRUCTOR);
++    let mut reg_count = 0u8;
++    for step in &plan.steps[..usize::from(plan.step_count)] {
++        let regs = match step.op {
++            SOP_CONST_INT | SOP_CONST_SPECIAL | SOP_LOAD_CONST_STR | SOP_GET_NAME
++            | SOP_LOAD_ARG | SOP_LOAD_THIS => (Some(step.dst), None, None),
++            SOP_SET_NAME => (None, None, Some(step.b)),
++            SOP_MOVE | SOP_INC | SOP_DEC | SOP_GET_LEN | SOP_JUMP_IF_NOT_LT
++            | SOP_JUMP_IF_NOT_GT | SOP_JUMP_IF_NOT_LE | SOP_JUMP_IF_NOT_GE => {
++                (Some(step.dst), Some(step.a), None)
++            }
++            SOP_GET_PROP | SOP_SET_PROP => (Some(step.dst), None, Some(step.b)),
++            SOP_NEG | SOP_BIT_NOT | SOP_GET_THIS_PROP => (Some(step.dst), None, None),
++            SOP_ADD | SOP_SUB | SOP_MUL | SOP_BIT_AND | SOP_BIT_OR | SOP_BIT_XOR
++            | SOP_SHL | SOP_SHR | SOP_USHR | SOP_STRICT_EQ | SOP_STRICT_NEQ | SOP_EQ
++            | SOP_NEQ | SOP_LT | SOP_GT | SOP_LE | SOP_GE | SOP_IMUL => {
++                (Some(step.dst), Some(step.a), Some(step.b))
++            }
++            SOP_JUMP_IF_FALSE | SOP_JUMP_IF_TRUE => (Some(step.dst), None, None),
++            SOP_RETURN => (
++                None,
++                (step.a != SMALL_NO_RETURN).then_some(step.a),
++                None,
++            ),
++            _ => (None, None, None),
++        };
++        if let Some(reg) = regs.0 {
++            reg_count = reg_count.max(reg.saturating_add(1));
++        }
++        if let Some(reg) = regs.1 {
++            reg_count = reg_count.max(reg.saturating_add(1));
++        }
++        if let Some(reg) = regs.2 {
++            reg_count = reg_count.max(reg.saturating_add(1));
++        }
++    }
++    plan.reg_count = reg_count.min(MAX_SMALL_REGISTERS as u8);
++    plan.pure_numeric = plan.reg_count <= MAX_SMALL_NUMERIC_KERNEL_REGISTERS as u8
++        && !plan.mutates_state
++        && !plan.uses_this
++        && plan.steps[..usize::from(plan.step_count)]
++            .iter()
++            .all(|step| small_step_is_pure_numeric(step.op));
++    Some(plan)
++}
++
++#[inline]
++fn small_step_is_pure_numeric(op: u8) -> bool {
++    matches!(
++        op,
++        SOP_LOAD_ARG
++            | SOP_CONST_INT
++            | SOP_MOVE
++            | SOP_ADD
++            | SOP_SUB
++            | SOP_MUL
++            | SOP_BIT_AND
++            | SOP_BIT_OR
++            | SOP_BIT_XOR
++            | SOP_SHL
++            | SOP_SHR
++            | SOP_USHR
++            | SOP_INC
++            | SOP_DEC
++            | SOP_NEG
++            | SOP_BIT_NOT
++            | SOP_STRICT_EQ
++            | SOP_STRICT_NEQ
++            | SOP_EQ
++            | SOP_NEQ
++            | SOP_LT
++            | SOP_GT
++            | SOP_LE
++            | SOP_GE
++            | SOP_JUMP
++            | SOP_JUMP_IF_FALSE
++            | SOP_JUMP_IF_TRUE
++            | SOP_JUMP_IF_NOT_LT
++            | SOP_JUMP_IF_NOT_GT
++            | SOP_JUMP_IF_NOT_LE
++            | SOP_JUMP_IF_NOT_GE
++            | SOP_IMUL
++            | SOP_RETURN
++    )
++}
++
++struct StagedPropWrite {
++    object: JsObject,
++    name: JsString,
++    shape_addr: usize,
++    shape_ver: u32,
++    slot: u32,
++    value: JsValue,
++}
++
++#[inline]
++fn small_value_to_int32(value: &JsValue) -> Option<i32> {
++    if let Some(integer) = value.as_integer32() {
++        return Some(integer);
++    }
++    value.as_number().map(f64_to_int32)
++}
++
++#[inline]
++fn small_value_to_uint32(value: &JsValue) -> Option<u32> {
++    if let Some(integer) = value.as_integer32() {
++        return Some(integer as u32);
++    }
++    value.as_number().map(f64_to_uint32)
++}
++
++#[inline]
++fn small_concat_add(lhs: &JsValue, rhs: &JsValue) -> Option<JsValue> {
++    if let Some(integer) = rhs.as_integer32() {
++        return lhs
++            .with_string(|string| {
++                super::concat_string_and_i32(string, integer, SMALL_STRING_CONCAT_MAX_LEN)
++            })
++            .flatten();
++    }
++    if let Some(integer) = lhs.as_integer32() {
++        return rhs
++            .with_string(|string| {
++                super::concat_i32_and_string(integer, string, SMALL_STRING_CONCAT_MAX_LEN)
++            })
++            .flatten();
++    }
++    super::concat_string_pair_bounded(lhs, rhs, SMALL_STRING_CONCAT_MAX_LEN)
++}
++
++#[inline(never)]
++fn read_small_names(
++    plan: &SmallScalarPlan,
++    envs: &EnvironmentStack,
++    global: &boa_gc::Gc<crate::environments::DeclarativeEnvironment>,
++    names: &mut [JsValue; MAX_SMALL_NAMES],
++) -> Option<()> {
++    let tip = envs.current_declarative_ref(global)?;
++    if tip.with() || tip.poisoned() {
++        return None;
++    }
++    for index in 0..usize::from(plan.name_count) {
++        let env_index = usize::try_from(plan.name_env[index]).ok()?;
++        let binding = plan.name_binding[index];
++        let Environment::Declarative(env) = envs.get(env_index)? else {
++            return None;
++        };
++        if env.is_deleted_binding(binding) {
++            return None;
++        }
++        names[index] = env.get(binding)?;
++    }
++    Some(())
++}
++
++#[inline(never)]
++fn check_small_name_writes(
++    plan: &SmallScalarPlan,
++    envs: &EnvironmentStack,
++    global: &boa_gc::Gc<crate::environments::DeclarativeEnvironment>,
++) -> Option<()> {
++    let mask = plan.name_write_mask;
++    if mask == 0 {
++        return Some(());
++    }
++    let tip = envs.current_declarative_ref(global)?;
++    if tip.with() || tip.poisoned() {
++        return None;
++    }
++    for index in 0..usize::from(plan.name_count) {
++        if mask & (1 << index) == 0 {
++            continue;
++        }
++        let env_index = usize::try_from(plan.name_env[index]).ok()?;
++        let binding = plan.name_binding[index];
++        let Environment::Declarative(env) = envs.get(env_index)? else {
++            return None;
++        };
++        if env.is_deleted_binding(binding) || env.get(binding).is_none() {
++            return None;
++        }
++    }
++    Some(())
++}
++
++#[inline(never)]
++fn apply_small_name_writes(
++    plan: &SmallScalarPlan,
++    envs: &EnvironmentStack,
++    names: &[JsValue; MAX_SMALL_NAMES],
++) {
++    let mask = plan.name_write_mask;
++    for index in 0..usize::from(plan.name_count) {
++        if mask & (1 << index) == 0 {
++            continue;
++        }
++        let Ok(env_index) = usize::try_from(plan.name_env[index]) else {
++            continue;
++        };
++        let binding = plan.name_binding[index];
++        if let Some(Environment::Declarative(env)) = envs.get(env_index) {
++            env.set(binding, names[index].clone());
++        }
++    }
++}
++
++#[inline(never)]
++fn check_small_prop_writes(writes: &[Option<StagedPropWrite>], count: usize) -> Option<()> {
++    for entry in writes[..count].iter().flatten() {
++        let borrowed = entry.object.try_borrow().ok()?;
++        let shape = borrowed.shape();
++        if shape.to_addr_usize() != entry.shape_addr || shape.unique_version() != entry.shape_ver {
++            return None;
++        }
++        borrowed.properties().storage.get(entry.slot as usize)?;
++    }
++    Some(())
++}
++
++#[inline(never)]
++fn apply_small_prop_writes(writes: &[Option<StagedPropWrite>], count: usize) -> Option<()> {
++    for entry in writes[..count].iter().flatten() {
++        if !entry
++            .object
++            .ks_ic_set(entry.shape_addr, entry.shape_ver, entry.slot, &entry.value)
++        {
++            return None;
++        }
++    }
++    Some(())
++}
++
++#[inline]
++fn ic_slot_for_shape(
++    code: &CodeBlock,
++    ic_index: usize,
++    shape: &Shape,
++    write: bool,
++) -> Option<Slot> {
++    let ic = match code.initialized_ic(ic_index) {
++        Some(ic) => ic,
++        None => code.ic().get(ic_index)?,
++    };
++    let slot = if let Some(slot) = ic.get_slot(shape) {
++        slot
++    } else {
++        if ic.name == StaticJsStrings::LENGTH {
++            return None;
++        }
++        let raw = shape.lookup(&PropertyKey::String(ic.name.clone()))?;
++        if raw.attributes.intersects(
++            crate::object::shape::slot::SlotAttributes::GET
++                | crate::object::shape::slot::SlotAttributes::SET
++                | crate::object::shape::slot::SlotAttributes::PROTOTYPE
++                | crate::object::shape::slot::SlotAttributes::NOT_CACHEABLE,
++        ) {
++            return None;
++        }
++        if write
++            && !raw
++                .attributes
++                .contains(crate::object::shape::slot::SlotAttributes::WRITABLE)
++        {
++            return None;
++        }
++        let slot = Slot {
++            index: raw.index,
++            attributes: raw.attributes
++                | crate::object::shape::slot::SlotAttributes::FOUND,
++        };
++        ic.set(shape, slot);
++        slot
++    };
++    let attributes = slot.attributes;
++    if attributes.intersects(
++        crate::object::shape::slot::SlotAttributes::GET
++            | crate::object::shape::slot::SlotAttributes::SET
++            | crate::object::shape::slot::SlotAttributes::PROTOTYPE
++            | crate::object::shape::slot::SlotAttributes::NOT_CACHEABLE,
++    ) || (write
++        && !attributes.contains(crate::object::shape::slot::SlotAttributes::WRITABLE))
++    {
++        return None;
++    }
++    Some(slot)
++}
++
++#[inline(never)]
++fn small_get_prop(
++    code: &CodeBlock,
++    ic_index: usize,
++    obj: &JsObject,
++    writes: &[Option<StagedPropWrite>],
++    write_count: usize,
++) -> Option<JsValue> {
++    for entry in writes[..write_count].iter().flatten() {
++        if JsObject::equals(&entry.object, obj)
++            && code
++                .initialized_ic(ic_index)
++                .or_else(|| code.ic().get(ic_index))
++                .is_some_and(|ic| entry.name == ic.name)
++        {
++            return Some(entry.value.clone());
++        }
++    }
++    small_get_prop_clean(code, ic_index, obj)
++}
++
++#[inline]
++fn small_get_prop_clean(code: &CodeBlock, ic_index: usize, obj: &JsObject) -> Option<JsValue> {
++    let borrowed = obj.try_borrow().ok()?;
++    let slot = ic_slot_for_shape(code, ic_index, borrowed.shape(), false)?;
++    borrowed.properties().storage.get(slot.index as usize).cloned()
++}
++
++#[inline(never)]
++fn small_stage_prop(
++    code: &CodeBlock,
++    ic_index: usize,
++    obj: JsObject,
++    value: JsValue,
++    writes: &mut [Option<StagedPropWrite>],
++    write_count: &mut usize,
++) -> Option<()> {
++    let (shape_addr, shape_ver, slot_index) = {
++        let borrowed = obj.try_borrow().ok()?;
++        let shape = borrowed.shape();
++        let slot = ic_slot_for_shape(code, ic_index, shape, true)?;
++        borrowed.properties().storage.get(slot.index as usize)?;
++        (shape.to_addr_usize(), shape.unique_version(), slot.index)
++    };
++    let name = code.resident_body()?.ic_names.get(ic_index)?.clone();
++    for entry in writes[..*write_count].iter_mut().flatten() {
++        if JsObject::equals(&entry.object, &obj) && entry.name == name {
++            entry.shape_addr = shape_addr;
++            entry.shape_ver = shape_ver;
++            entry.slot = slot_index;
++            entry.value = value;
++            return Some(());
++        }
++    }
++    if *write_count >= MAX_SMALL_WRITES {
++        return None;
++    }
++    writes[*write_count] = Some(StagedPropWrite {
++        object: obj,
++        name,
++        shape_addr,
++        shape_ver,
++        slot: slot_index,
++        value,
++    });
++    *write_count += 1;
++    Some(())
++}
++
++#[inline]
++fn small_relational(
++    op: u8,
++    lhs: &JsValue,
++    rhs: &JsValue,
++    context: &mut Context,
++) -> Option<bool> {
++    let compared = match op {
++        SOP_LT => lhs.lt_fast(rhs),
++        SOP_GT => lhs.gt_fast(rhs),
++        SOP_LE => lhs.le_fast(rhs),
++        _ => lhs.ge_fast(rhs),
++    };
++    if let Some(value) = compared {
++        return Some(value);
++    }
++    if lhs.is_object() || rhs.is_object() || lhs.is_symbol() || rhs.is_symbol() {
++        return None;
++    }
++    match op {
++        SOP_LT => lhs.lt(rhs, context).ok(),
++        SOP_GT => lhs.gt(rhs, context).ok(),
++        SOP_LE => lhs.le(rhs, context).ok(),
++        _ => lhs.ge(rhs, context).ok(),
++    }
++}
++
++enum SmallNumericOutcome {
++    Done(JsValue),
++    Fallback,
++}
++
++#[inline(always)]
++fn small_f64_to_boolean(value: f64) -> bool {
++    value != 0.0 && !value.is_nan()
++}
++
++#[inline(always)]
++fn small_numeric_write<const N: usize>(
++    regs: &mut [f64; N],
++    written: &mut u16,
++    bools: &mut u16,
++    dst: usize,
++    value: f64,
++) {
++    regs[dst] = value;
++    let bit = 1u16 << dst;
++    *written |= bit;
++    *bools &= !bit;
++}
++
++#[inline(always)]
++fn small_numeric_write_bool<const N: usize>(
++    regs: &mut [f64; N],
++    written: &mut u16,
++    bools: &mut u16,
++    dst: usize,
++    value: bool,
++) {
++    regs[dst] = if value { 1.0 } else { 0.0 };
++    let bit = 1u16 << dst;
++    *written |= bit;
++    *bools |= bit;
++}
++
++#[inline(never)]
++fn run_small_scalar_plan_numeric<const N: usize>(
++    plan: &SmallScalarPlan,
++    args: &[JsValue],
++    context: &mut Context,
++) -> SmallNumericOutcome {
++    if plan.uses_math && !math_imul_pristine(context.realm()) {
++        return SmallNumericOutcome::Fallback;
++    }
++    let mut regs = [f64::NAN; N];
++    let mut written = 0u16;
++    let mut bools = 0u16;
++    let steps = &plan.steps[..usize::from(plan.step_count)];
++    let mut pc = 0usize;
++    while pc < steps.len() {
++        let step = steps[pc];
++        pc += 1;
++        let dst = usize::from(step.dst);
++        let a = usize::from(step.a);
++        let b = usize::from(step.b);
++        match step.op {
++            SOP_LOAD_ARG => {
++                let Some(value) = args.get(a).and_then(JsValue::as_number) else {
++                    return SmallNumericOutcome::Fallback;
++                };
++                small_numeric_write(&mut regs, &mut written, &mut bools, dst, value);
++            }
++            SOP_CONST_INT => {
++                small_numeric_write(
++                    &mut regs,
++                    &mut written,
++                    &mut bools,
++                    dst,
++                    f64::from(plan.constants[a]),
++                );
++            }
++            SOP_MOVE => {
++                let abit = 1u16 << a;
++                let dbit = 1u16 << dst;
++                regs[dst] = regs[a];
++                if written & abit != 0 {
++                    written |= dbit;
++                } else {
++                    written &= !dbit;
++                }
++                if bools & abit != 0 {
++                    bools |= dbit;
++                } else {
++                    bools &= !dbit;
++                }
++            }
++            SOP_ADD => {
++                let value = regs[a] + regs[b];
++                small_numeric_write(&mut regs, &mut written, &mut bools, dst, value);
++            }
++            SOP_SUB => {
++                let value = regs[a] - regs[b];
++                small_numeric_write(&mut regs, &mut written, &mut bools, dst, value);
++            }
++            SOP_MUL => {
++                let value = regs[a] * regs[b];
++                small_numeric_write(&mut regs, &mut written, &mut bools, dst, value);
++            }
++            SOP_BIT_AND | SOP_BIT_OR | SOP_BIT_XOR | SOP_SHL | SOP_SHR | SOP_USHR => {
++                let lhs = f64_to_int32(regs[a]);
++                let rhs = f64_to_uint32(regs[b]);
++                let value = match step.op {
++                    SOP_BIT_AND => f64::from(lhs & (rhs as i32)),
++                    SOP_BIT_OR => f64::from(lhs | (rhs as i32)),
++                    SOP_BIT_XOR => f64::from(lhs ^ (rhs as i32)),
++                    SOP_SHL => f64::from(lhs.wrapping_shl(rhs)),
++                    SOP_SHR => f64::from(lhs.wrapping_shr(rhs)),
++                    _ => f64::from((lhs as u32).wrapping_shr(rhs)),
++                };
++                small_numeric_write(&mut regs, &mut written, &mut bools, dst, value);
++            }
++            SOP_INC => {
++                let value = regs[a] + 1.0;
++                small_numeric_write(&mut regs, &mut written, &mut bools, dst, value);
++            }
++            SOP_DEC => {
++                let value = regs[a] - 1.0;
++                small_numeric_write(&mut regs, &mut written, &mut bools, dst, value);
++            }
++            SOP_NEG => {
++                let value = -regs[a];
++                small_numeric_write(&mut regs, &mut written, &mut bools, dst, value);
++            }
++            SOP_BIT_NOT => {
++                let value = f64::from(!f64_to_int32(regs[a]));
++                small_numeric_write(&mut regs, &mut written, &mut bools, dst, value);
++            }
++            SOP_STRICT_EQ | SOP_STRICT_NEQ => {
++                let abit = 1u16 << a;
++                let bbit = 1u16 << b;
++                let aw = written & abit != 0;
++                let bw = written & bbit != 0;
++                let equal = if aw && bw {
++                    (bools & abit != 0) == (bools & bbit != 0) && regs[a] == regs[b]
++                } else {
++                    !aw && !bw
++                };
++                let result = if step.op == SOP_STRICT_EQ {
++                    equal
++                } else {
++                    !equal
++                };
++                small_numeric_write_bool(&mut regs, &mut written, &mut bools, dst, result);
++            }
++            SOP_EQ | SOP_NEQ => {
++                let aw = written & (1u16 << a) != 0;
++                let bw = written & (1u16 << b) != 0;
++                let equal = if aw && bw {
++                    regs[a] == regs[b]
++                } else {
++                    !aw && !bw
++                };
++                let result = if step.op == SOP_EQ { equal } else { !equal };
++                small_numeric_write_bool(&mut regs, &mut written, &mut bools, dst, result);
++            }
++            SOP_LT | SOP_GT | SOP_LE | SOP_GE => {
++                let (x, y) = (regs[a], regs[b]);
++                let result = match step.op {
++                    SOP_LT => x < y,
++                    SOP_GT => x > y,
++                    SOP_LE => x <= y,
++                    _ => x >= y,
++                };
++                small_numeric_write_bool(&mut regs, &mut written, &mut bools, dst, result);
++            }
++            SOP_JUMP => {
++                pc = a;
++            }
++            SOP_JUMP_IF_FALSE => {
++                if !small_f64_to_boolean(regs[dst]) {
++                    pc = a;
++                }
++            }
++            SOP_JUMP_IF_TRUE => {
++                if small_f64_to_boolean(regs[dst]) {
++                    pc = a;
++                }
++            }
++            SOP_JUMP_IF_NOT_LT | SOP_JUMP_IF_NOT_GT | SOP_JUMP_IF_NOT_LE
++            | SOP_JUMP_IF_NOT_GE => {
++                let (x, y) = (regs[dst], regs[a]);
++                let satisfied = match step.op {
++                    SOP_JUMP_IF_NOT_LT => x < y,
++                    SOP_JUMP_IF_NOT_GT => x > y,
++                    SOP_JUMP_IF_NOT_LE => x <= y,
++                    _ => x >= y,
++                };
++                if !satisfied {
++                    pc = b;
++                }
++            }
++            SOP_RETURN => {
++                if a == usize::from(SMALL_NO_RETURN) {
++                    return SmallNumericOutcome::Done(JsValue::undefined());
++                }
++                let bit = 1u16 << a;
++                if written & bit == 0 {
++                    return SmallNumericOutcome::Done(JsValue::undefined());
++                }
++                if bools & bit != 0 {
++                    return SmallNumericOutcome::Done(JsValue::from(regs[a] != 0.0));
++                }
++                return SmallNumericOutcome::Done(JsValue::from(regs[a]));
++            }
++            SOP_IMUL => {
++                let x = f64_to_uint32(regs[a]);
++                let y = f64_to_uint32(regs[b]);
++                let value = f64::from(x.wrapping_mul(y) as i32);
++                small_numeric_write(&mut regs, &mut written, &mut bools, dst, value);
++            }
++            _ => return SmallNumericOutcome::Fallback,
++        }
++    }
++    SmallNumericOutcome::Done(JsValue::undefined())
++}
++
++#[inline]
++fn run_small_scalar_plan(
++    code: &CodeBlock,
++    plan: &SmallScalarPlan,
++    envs: &EnvironmentStack,
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++) -> Option<(JsValue, SmallPlanMutation)> {
++    if plan.is_class_constructor {
++        return None;
++    }
++    if plan.pure_numeric {
++        let outcome = if plan.reg_count <= MAX_SMALL_NUMERIC_REGISTERS as u8 {
++            run_small_scalar_plan_numeric::<MAX_SMALL_NUMERIC_REGISTERS>(plan, args, context)
++        } else {
++            run_small_scalar_plan_numeric::<MAX_SMALL_NUMERIC_KERNEL_REGISTERS>(
++                plan, args, context,
++            )
++        };
++        if let SmallNumericOutcome::Done(value) = outcome {
++            #[cfg(test)]
++            SMALL_TEST_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
++            return Some((value, SmallPlanMutation::None));
++        }
++    }
++    run_small_scalar_plan_generic(code, plan, envs, this, args, context)
++}
++
++#[inline(never)]
++fn run_small_scalar_plan_generic(
++    code: &CodeBlock,
++    plan: &SmallScalarPlan,
++    envs: &EnvironmentStack,
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++) -> Option<(JsValue, SmallPlanMutation)> {
++    if plan.reg_count <= MAX_SMALL_NUMERIC_REGISTERS as u8 {
++        let mut regs = [const { JsValue::undefined() }; MAX_SMALL_NUMERIC_REGISTERS];
++        run_small_scalar_plan_steps(code, plan, envs, this, args, &mut regs, context)
++    } else {
++        let mut regs = [const { JsValue::undefined() }; MAX_SMALL_REGISTERS];
++        run_small_scalar_plan_steps(code, plan, envs, this, args, &mut regs, context)
++    }
++}
++
++#[inline(never)]
++fn run_small_scalar_plan_steps(
++    code: &CodeBlock,
++    plan: &SmallScalarPlan,
++    envs: &EnvironmentStack,
++    this: &JsValue,
++    args: &[JsValue],
++    regs: &mut [JsValue],
++    context: &mut Context,
++) -> Option<(JsValue, SmallPlanMutation)> {
++    let mut names = [const { JsValue::undefined() }; MAX_SMALL_NAMES];
++    if plan.name_count != 0 {
++        let global = context.realm().environment();
++        read_small_names(plan, envs, global, &mut names)?;
++    }
++    if plan.uses_math && !math_imul_pristine(context.realm()) {
++        return None;
++    }
++    let mut writes = [const { None }; MAX_SMALL_WRITES];
++    let mut write_count = 0usize;
++    let steps = &plan.steps[..usize::from(plan.step_count)];
++    let mut result = JsValue::undefined();
++    let mut pc = 0usize;
++    while pc < steps.len() {
++        let step = steps[pc];
++        pc += 1;
++        let dst = usize::from(step.dst);
++        let a = usize::from(step.a);
++        let b = usize::from(step.b);
++        match step.op {
++            SOP_LOAD_ARG => {
++                regs[dst] = args
++                    .get(a)
++                    .cloned()
++                    .unwrap_or_else(JsValue::undefined);
++            }
++            SOP_LOAD_THIS => {
++                regs[dst] = this.clone();
++            }
++            SOP_CONST_INT => {
++                regs[dst] = JsValue::from(plan.constants[a]);
++            }
++            SOP_CONST_SPECIAL => {
++                regs[dst] = match step.a {
++                    0 => JsValue::null(),
++                    1 => JsValue::from(true),
++                    2 => JsValue::from(false),
++                    _ => JsValue::undefined(),
++                };
++            }
++            SOP_LOAD_CONST_STR => {
++                let Some(Constant::String(value)) = code.body().constants.get(b) else {
++                    return None;
++                };
++                regs[dst] = JsValue::from(value.clone_ref());
++            }
++            SOP_GET_NAME => {
++                regs[dst] = names[a].clone();
++            }
++            SOP_SET_NAME => {
++                names[a] = regs[b].clone();
++            }
++            SOP_MOVE => {
++                regs[dst] = regs[a].clone();
++            }
++            SOP_GET_PROP => {
++                let obj = regs[b].as_object()?;
++                if !obj.is_ordinary() {
++                    return None;
++                }
++                regs[dst] = if write_count == 0 {
++                    small_get_prop_clean(code, a, &obj)?
++                } else {
++                    small_get_prop(code, a, &obj, &writes[..], write_count)?
++                };
++            }
++            SOP_GET_THIS_PROP => {
++                let obj = this.as_object()?;
++                if !obj.is_ordinary() {
++                    return None;
++                }
++                regs[dst] = if write_count == 0 {
++                    small_get_prop_clean(code, a, &obj)?
++                } else {
++                    small_get_prop(code, a, &obj, &writes[..], write_count)?
++                };
++            }
++            SOP_SET_PROP => {
++                let obj = regs[dst].as_object()?;
++                if !obj.is_ordinary() {
++                    return None;
++                }
++                let value = regs[b].clone();
++                small_stage_prop(code, a, obj, value, &mut writes[..], &mut write_count)?;
++            }
++            SOP_GET_LEN => {
++                let length = if let Some(obj) = regs[a].as_object() {
++                    if !obj.is_array() {
++                        return None;
++                    }
++                    let borrowed = obj.try_borrow().ok()?;
++                    let len = borrowed.properties().storage.first()?.as_integer32()?;
++                    JsValue::from(len)
++                } else {
++                    regs[a].with_string(|s| JsValue::from(s.len() as u32))?
++                };
++                regs[dst] = length;
++            }
++            SOP_ADD => {
++                let result = if let Some(sum) = regs[a].add_fast(&regs[b]) {
++                    sum
++                } else {
++                    small_concat_add(&regs[a], &regs[b])?
++                };
++                regs[dst] = result;
++            }
++            SOP_SUB => {
++                let result = regs[a].sub_fast(&regs[b])?;
++                regs[dst] = result;
++            }
++            SOP_MUL => {
++                let result = regs[a].mul_fast(&regs[b])?;
++                regs[dst] = result;
++            }
++            SOP_BIT_AND | SOP_BIT_OR | SOP_BIT_XOR | SOP_SHL | SOP_SHR | SOP_USHR => {
++                let result = {
++                    let lhs = small_value_to_int32(&regs[a])?;
++                    let rhs = small_value_to_uint32(&regs[b])?;
++                    match step.op {
++                        SOP_BIT_AND => JsValue::from(lhs & (rhs as i32)),
++                        SOP_BIT_OR => JsValue::from(lhs | (rhs as i32)),
++                        SOP_BIT_XOR => JsValue::from(lhs ^ (rhs as i32)),
++                        SOP_SHL => JsValue::from(lhs.wrapping_shl(rhs)),
++                        SOP_SHR => JsValue::from(lhs.wrapping_shr(rhs)),
++                        _ => {
++                            let shifted = (lhs as u32).wrapping_shr(rhs);
++                            if shifted <= i32::MAX as u32 {
++                                JsValue::from(shifted as i32)
++                            } else {
++                                JsValue::from(f64::from(shifted))
++                            }
++                        }
++                    }
++                };
++                regs[dst] = result;
++            }
++            SOP_INC | SOP_DEC => {
++                let result = if let Some(integer) = regs[a].as_integer32() {
++                    if step.op == SOP_INC {
++                        integer
++                            .checked_add(1)
++                            .map_or_else(|| JsValue::from(f64::from(integer) + 1.0), JsValue::from)
++                    } else {
++                        integer
++                            .checked_sub(1)
++                            .map_or_else(|| JsValue::from(f64::from(integer) - 1.0), JsValue::from)
++                    }
++                } else if let Some(number) = regs[a].as_number() {
++                    if step.op == SOP_INC {
++                        JsValue::from(number + 1.0)
++                    } else {
++                        JsValue::from(number - 1.0)
++                    }
++                } else {
++                    return None;
++                };
++                regs[dst] = result;
++            }
++            SOP_NEG => {
++                let result = if let Some(integer) = regs[a].as_integer32() {
++                    if integer == i32::MIN {
++                        JsValue::from(2_147_483_648.0_f64)
++                    } else if integer == 0 {
++                        JsValue::from(-0.0)
++                    } else {
++                        JsValue::from(-integer)
++                    }
++                } else if let Some(number) = regs[a].as_number() {
++                    JsValue::from(-number)
++                } else {
++                    return None;
++                };
++                regs[dst] = result;
++            }
++            SOP_BIT_NOT => {
++                let value = small_value_to_int32(&regs[a])?;
++                regs[dst] = JsValue::from(!value);
++            }
++            SOP_STRICT_EQ => {
++                let equal = regs[a].strict_equals(&regs[b]);
++                regs[dst] = JsValue::from(equal);
++            }
++            SOP_STRICT_NEQ => {
++                let equal = regs[a].strict_equals(&regs[b]);
++                regs[dst] = JsValue::from(!equal);
++            }
++            SOP_EQ | SOP_NEQ => {
++                let result = {
++                    let lhs = &regs[a];
++                    let rhs = &regs[b];
++                    if lhs.is_object()
++                        || rhs.is_object()
++                        || lhs.is_symbol()
++                        || rhs.is_symbol()
++                    {
++                        return None;
++                    }
++                    let equal = lhs.equals(rhs, context).ok()?;
++                    JsValue::from(if step.op == SOP_EQ { equal } else { !equal })
++                };
++                regs[dst] = result;
++            }
++            SOP_LT | SOP_GT | SOP_LE | SOP_GE => {
++                let value = small_relational(step.op, &regs[a], &regs[b], context)?;
++                regs[dst] = JsValue::from(value);
++            }
++            SOP_JUMP => {
++                pc = a;
++            }
++            SOP_JUMP_IF_FALSE => {
++                if !regs[dst].to_boolean() {
++                    pc = a;
++                }
++            }
++            SOP_JUMP_IF_TRUE => {
++                if regs[dst].to_boolean() {
++                    pc = a;
++                }
++            }
++            SOP_JUMP_IF_NOT_LT | SOP_JUMP_IF_NOT_GT | SOP_JUMP_IF_NOT_LE | SOP_JUMP_IF_NOT_GE => {
++                let cmp_op = match step.op {
++                    SOP_JUMP_IF_NOT_LT => SOP_LT,
++                    SOP_JUMP_IF_NOT_GT => SOP_GT,
++                    SOP_JUMP_IF_NOT_LE => SOP_LE,
++                    _ => SOP_GE,
++                };
++                if !small_relational(cmp_op, &regs[dst], &regs[a], context)? {
++                    pc = b;
++                }
++            }
++            SOP_RETURN => {
++                result = if step.a == SMALL_NO_RETURN {
++                    JsValue::undefined()
++                } else {
++                    regs[usize::from(step.a)].clone()
++                };
++                break;
++            }
++            SOP_IMUL => {
++                let x = small_value_to_uint32(&regs[a])?;
++                let y = small_value_to_uint32(&regs[b])?;
++                regs[dst] = JsValue::from(x.wrapping_mul(y) as i32);
++            }
++            _ => return None,
++        }
++    }
++    if plan.name_write_mask != 0 {
++        let global = context.realm().environment();
++        check_small_name_writes(plan, envs, global)?;
++    }
++    if write_count != 0 {
++        check_small_prop_writes(&writes[..], write_count)?;
++    }
++    if plan.name_write_mask != 0 {
++        apply_small_name_writes(plan, envs, &names);
++    }
++    if write_count != 0 {
++        apply_small_prop_writes(&writes[..], write_count)?;
++    }
++    let mutation = small_plan_mutation(plan, &writes[..], write_count);
++    #[cfg(test)]
++    SMALL_TEST_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
++    Some((result, mutation))
++}
++
++enum SmallLookup {
++    Miss,
++    Done(Option<(JsValue, SmallPlanMutation)>),
++}
++
++#[inline(never)]
++fn try_call_small_scalar_plan_parts(
++    callee: &JsObject,
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++) -> Option<(JsValue, SmallPlanMutation)> {
++    let function = callee.downcast_ref::<OrdinaryFunction>()?;
++    if function.realm != *context.realm() {
++        return None;
++    }
++    let code: &CodeBlock = &function.code;
++    let key = code.debug_id;
++    let slot = small_cache_slot(key);
++    let outcome = SMALL_CACHE.with(|cell| {
++        let Ok(cache) = cell.try_borrow() else {
++            return SmallLookup::Done(None);
++        };
++        let Some(entry) = cache[slot].as_ref() else {
++            return SmallLookup::Miss;
++        };
++        if entry.key != key {
++            return SmallLookup::Miss;
++        }
++        let Some(plan) = entry.plan.as_deref() else {
++            return SmallLookup::Done(None);
++        };
++        if plan.is_class_constructor {
++            return SmallLookup::Done(None);
++        }
++        SmallLookup::Done(run_small_scalar_plan(
++            code,
++            plan,
++            &function.environments,
++            this,
++            args,
++            context,
++        ))
++    });
++    if let SmallLookup::Done(result) = outcome {
++        return result;
++    }
++    let plan = build_small_scalar_plan(code);
++    let result = match plan.as_deref() {
++        Some(plan) if !plan.is_class_constructor => run_small_scalar_plan(
++            code,
++            plan,
++            &function.environments,
++            this,
++            args,
++            context,
++        ),
++        _ => None,
++    };
++    SMALL_CACHE.with(|cell| {
++        if let Ok(mut cache) = cell.try_borrow_mut() {
++            cache[slot] = Some(SmallCacheEntry { key, plan });
++        }
++    });
++    result
++}
++
++#[inline]
++fn try_call_small_scalar_plan(
++    callee: &JsObject,
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++) -> Option<JsValue> {
++    try_call_small_scalar_plan_parts(callee, this, args, context).map(|(value, _)| value)
++}
++
++/// Runs the small scalar plan and reports whether and where it can have mutated state.
++#[inline]
++pub fn ks_try_call_small_scalar_plan_purity(
++    callee: &JsObject,
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++    out_keys: &mut [Option<JsString>; 2],
++) -> Option<(JsValue, bool, bool)> {
++    let (value, mutation) = try_call_small_scalar_plan_parts(callee, this, args, context)?;
++    match mutation {
++        SmallPlanMutation::None => Some((value, false, false)),
++        SmallPlanMutation::Full => Some((value, true, false)),
++        SmallPlanMutation::Keys(keys) => {
++            *out_keys = keys;
++            Some((value, true, true))
++        }
++    }
++}
++
++/// Runs the small scalar plan, resolving `this` only when the plan reads it.
++#[inline]
++pub fn ks_try_call_small_scalar_plan_lazy_this(
++    callee: &JsObject,
++    args: &[JsValue],
++    context: &mut Context,
++    resolve_this: impl FnOnce(&mut Context) -> Option<JsValue>,
++    out_keys: &mut [Option<JsString>; 2],
++) -> SmallCallOutcome {
++    let Some(function) = callee.downcast_ref::<OrdinaryFunction>() else {
++        return SmallCallOutcome::PlanMiss;
++    };
++    if function.realm != *context.realm() {
++        return SmallCallOutcome::PlanMiss;
++    }
++    let code: &CodeBlock = &function.code;
++    let key = code.debug_id;
++    let slot = small_cache_slot(key);
++    let mut resolve_this = Some(resolve_this);
++    enum LazyLookup {
++        Miss,
++        Done(SmallCallOutcome),
++    }
++    let mut run_plan = |plan: &SmallScalarPlan, context: &mut Context| -> SmallCallOutcome {
++        if plan.is_class_constructor {
++            return SmallCallOutcome::PlanMiss;
++        }
++        let this = if plan.uses_this {
++            let Some(resolve) = resolve_this.take() else {
++                return SmallCallOutcome::ThisMiss;
++            };
++            match resolve(context) {
++                Some(this) => this,
++                None => return SmallCallOutcome::ThisMiss,
++            }
++        } else {
++            JsValue::undefined()
++        };
++        let Some((value, mutation)) = run_small_scalar_plan(
++            code,
++            plan,
++            &function.environments,
++            &this,
++            args,
++            context,
++        ) else {
++            return SmallCallOutcome::PlanMiss;
++        };
++        match mutation {
++            SmallPlanMutation::None => SmallCallOutcome::Hit {
++                value,
++                mutated: false,
++                scoped: false,
++            },
++            SmallPlanMutation::Full => SmallCallOutcome::Hit {
++                value,
++                mutated: true,
++                scoped: false,
++            },
++            SmallPlanMutation::Keys(keys) => {
++                *out_keys = keys;
++                SmallCallOutcome::Hit {
++                    value,
++                    mutated: true,
++                    scoped: true,
++                }
++            }
++        }
++    };
++    let outcome = SMALL_CACHE.with(|cell| {
++        let Ok(cache) = cell.try_borrow() else {
++            return LazyLookup::Done(SmallCallOutcome::PlanMiss);
++        };
++        let Some(entry) = cache[slot].as_ref() else {
++            return LazyLookup::Miss;
++        };
++        if entry.key != key {
++            return LazyLookup::Miss;
++        }
++        let Some(plan) = entry.plan.as_deref() else {
++            return LazyLookup::Done(SmallCallOutcome::PlanMiss);
++        };
++        LazyLookup::Done(run_plan(plan, context))
++    });
++    if let LazyLookup::Done(outcome) = outcome {
++        return outcome;
++    }
++    let plan = build_small_scalar_plan(code);
++    let outcome = match plan.as_deref() {
++        Some(plan) => run_plan(plan, context),
++        None => SmallCallOutcome::PlanMiss,
++    };
++    SMALL_CACHE.with(|cell| {
++        if let Ok(mut cache) = cell.try_borrow_mut() {
++            cache[slot] = Some(SmallCacheEntry { key, plan });
++        }
++    });
++    outcome
++}
++
++impl JsObject {
++    /// True when this object's call can use the general small scalar plan.
++    #[inline]
++    pub(crate) fn ks_try_call_small_scalar_plan(
++        &self,
++        this: &JsValue,
++        args: &[JsValue],
++        context: &mut Context,
++    ) -> Option<JsValue> {
++        try_call_small_scalar_plan(self, this, args, context)
++    }
++
++    /// Runs the small scalar plan and reports whether the plan can have mutated state.
++    #[inline]
++    pub fn ks_try_call_small_scalar_plan_purity(
++        &self,
++        this: &JsValue,
++        args: &[JsValue],
++        context: &mut Context,
++        out_keys: &mut [Option<JsString>; 2],
++    ) -> Option<(JsValue, bool, bool)> {
++        ks_try_call_small_scalar_plan_purity(self, this, args, context, out_keys)
++    }
++
++    /// Runs the small scalar plan, resolving `this` only when the plan reads it.
++    #[inline]
++    pub fn ks_try_call_small_scalar_plan_lazy_this(
++        &self,
++        args: &[JsValue],
++        context: &mut Context,
++        resolve_this: impl FnOnce(&mut Context) -> Option<JsValue>,
++        out_keys: &mut [Option<JsString>; 2],
++    ) -> SmallCallOutcome {
++        ks_try_call_small_scalar_plan_lazy_this(
++            self,
++            args,
++            context,
++            resolve_this,
++            out_keys,
++        )
++    }
++
++    /// Kitesurf: constructs an instance when a base constructor's small scalar plan applies.
++    #[inline]
++    pub fn ks_try_construct_small_scalar_plan(
++        &self,
++        args: &[JsValue],
++        context: &mut Context,
++    ) -> Option<JsObject> {
++        try_construct_small_scalar_plan(self, args, context)
++    }
++
++    /// Kitesurf: exports a safe small scalar plan descriptor for host-side execution.
++    #[inline(never)]
++    pub fn ks_export_small_scalar_plan(
++        &self,
++        context: &mut Context,
++    ) -> Option<ExportedSmallPlan> {
++        let function = self.downcast_ref::<OrdinaryFunction>()?;
++        if function.realm != *context.realm() {
++            return None;
++        }
++        let code: &CodeBlock = &function.code;
++        let plan = small_scalar_plan_for(code)?;
++        if plan.is_class_constructor
++            || plan.step_count == 0
++            || usize::from(plan.step_count) > MAX_EXPORT_PLAN_STEPS
++            || usize::from(plan.reg_count) > MAX_SMALL_REGISTERS
++            || usize::from(plan.constant_count) > MAX_EXPORT_PLAN_CONSTS
++            || plan.name_write_mask != 0
++            || plan.name_count > 1
++        {
++            return None;
++        }
++        let mut flags = 0u32;
++        if plan.uses_math {
++            if !math_imul_pristine(context.realm()) {
++                return None;
++            }
++            flags |= EXPORT_PLAN_USES_MATH;
++        }
++        let env_obj = if plan.name_count == 1 {
++            let global = context.realm().environment();
++            let tip = function.environments.current_declarative_ref(global)?;
++            if tip.with() || tip.poisoned() {
++                return None;
++            }
++            let env_index = usize::try_from(plan.name_env[0]).ok()?;
++            let binding = plan.name_binding[0];
++            let Environment::Declarative(env) = function.environments.get(env_index)? else {
++                return None;
++            };
++            if env.is_deleted_binding(binding) {
++                return None;
++            }
++            let name = code
++                .body()
++                .bindings
++                .get(usize::from(plan.name_binding_idx[0]))
++                .map(|b| b.name());
++            let env_immutable = !env.poisoned()
++                && name.is_some_and(|binding_name| {
++                    if let Some(fun_env) = env.kind().as_function() {
++                        fun_env.compile().is_binding_mutable(binding_name) == Some(false)
++                    } else if let Some(mod_env) = env.kind().as_module() {
++                        mod_env.compile().is_binding_mutable(binding_name) == Some(false)
++                    } else {
++                        false
++                    }
++                });
++            if env_immutable {
++                flags |= EXPORT_PLAN_ENV_IMMUTABLE;
++            }
++            let value = env.get(binding)?;
++            let obj = value.as_object()?;
++            if !obj.is_ordinary() {
++                return None;
++            }
++            flags |= EXPORT_PLAN_USES_ENV_OBJ;
++            Some(obj)
++        } else {
++            None
++        };
++        if plan.uses_this {
++            flags |= EXPORT_PLAN_USES_THIS;
++        }
++        if plan.mutates_state {
++            flags |= EXPORT_PLAN_MUTATES_STATE;
++        }
++        let const_count = usize::from(plan.constant_count);
++        let mut constants = [0i32; MAX_EXPORT_PLAN_CONSTS];
++        constants[..const_count].copy_from_slice(&plan.constants[..const_count]);
++        let step_count = usize::from(plan.step_count);
++        let mut steps = [0u32; MAX_EXPORT_PLAN_STEPS];
++        let mut prop_names = [const { None }; MAX_EXPORT_PLAN_PROPS];
++        let mut str_consts = [const { None }; MAX_EXPORT_PLAN_STRS];
++        let mut prop_count = 0usize;
++        let mut str_count = 0usize;
++        for (pc, step) in plan.steps[..step_count].iter().enumerate() {
++            steps[pc] = match step.op {
++                SOP_LOAD_ARG
++                | SOP_LOAD_THIS
++                | SOP_CONST_INT
++                | SOP_CONST_SPECIAL
++                | SOP_MOVE
++                | SOP_GET_LEN
++                | SOP_ADD
++                | SOP_SUB
++                | SOP_MUL
++                | SOP_BIT_AND
++                | SOP_BIT_OR
++                | SOP_BIT_XOR
++                | SOP_SHL
++                | SOP_SHR
++                | SOP_USHR
++                | SOP_INC
++                | SOP_DEC
++                | SOP_NEG
++                | SOP_BIT_NOT
++                | SOP_STRICT_EQ
++                | SOP_STRICT_NEQ
++                | SOP_LT
++                | SOP_GT
++                | SOP_LE
++                | SOP_GE
++                | SOP_IMUL
++                | SOP_RETURN => pack_export_step(step.op, step.dst, step.a, step.b),
++                SOP_GET_NAME => {
++                    if step.a != 0 || env_obj.is_none() {
++                        return None;
++                    }
++                    pack_export_step(step.op, step.dst, step.a, step.b)
++                }
++                SOP_JUMP | SOP_JUMP_IF_FALSE | SOP_JUMP_IF_TRUE => {
++                    let target = usize::from(step.a);
++                    if target <= pc || target > step_count {
++                        return None;
++                    }
++                    pack_export_step(step.op, step.dst, step.a, step.b)
++                }
++                SOP_GET_PROP | SOP_GET_THIS_PROP | SOP_SET_PROP => {
++                    let name = code.body().ic_names.get(usize::from(step.a))?;
++                    if name.is_empty() || name == "length" {
++                        return None;
++                    }
++                    let prop_idx = match prop_names[..prop_count]
++                        .iter()
++                        .position(|entry| entry.as_ref().is_some_and(|p| p == name))
++                    {
++                        Some(index) => index as u8,
++                        None => {
++                            if prop_count >= MAX_EXPORT_PLAN_PROPS {
++                                return None;
++                            }
++                            prop_names[prop_count] = Some(name.clone());
++                            let index = prop_count as u8;
++                            prop_count += 1;
++                            index
++                        }
++                    };
++                    pack_export_step(step.op, step.dst, prop_idx, step.b)
++                }
++                SOP_LOAD_CONST_STR => {
++                    let Some(Constant::String(name)) =
++                        code.body().constants.get(usize::from(step.b))
++                    else {
++                        return None;
++                    };
++                    if !name
++                        .as_str()
++                        .as_latin1()
++                        .is_some_and(|bytes| bytes.is_ascii() && bytes.len() <= 64)
++                    {
++                        return None;
++                    }
++                    let str_idx = match str_consts[..str_count]
++                        .iter()
++                        .position(|entry| entry.as_ref().is_some_and(|s| s == name))
++                    {
++                        Some(index) => index as u8,
++                        None => {
++                            if str_count >= MAX_EXPORT_PLAN_STRS {
++                                return None;
++                            }
++                            str_consts[str_count] = Some(name.clone());
++                            let index = str_count as u8;
++                            str_count += 1;
++                            index
++                        }
++                    };
++                    pack_export_step(step.op, step.dst, step.a, str_idx)
++                }
++                _ => return None,
++            };
++        }
++        Some(ExportedSmallPlan {
++            flags,
++            reg_count: plan.reg_count,
++            step_count: plan.step_count,
++            const_count: plan.constant_count,
++            prop_count: prop_count as u8,
++            str_count: str_count as u8,
++            constants,
++            steps,
++            prop_names,
++            str_consts,
++            env_obj,
++        })
++    }
++
++    /// Kitesurf: exports a verified base-class constructor plan for host-side construction.
++    #[inline(never)]
++    pub fn ks_export_small_ctor_plan(
++        &self,
++        context: &mut Context,
++    ) -> Option<ExportedSmallPlan> {
++        let function = self.downcast_ref::<OrdinaryFunction>()?;
++        if function.realm != *context.realm() {
++            return None;
++        }
++        if !function.get_fields().is_empty() || !function.get_private_methods().is_empty() {
++            return None;
++        }
++        let code: &CodeBlock = &function.code;
++        let plan = small_scalar_plan_for(code)?;
++        if !plan.is_class_constructor
++            || plan.step_count == 0
++            || usize::from(plan.step_count) > MAX_EXPORT_PLAN_STEPS
++            || usize::from(plan.reg_count) > MAX_SMALL_REGISTERS
++            || usize::from(plan.constant_count) > MAX_EXPORT_PLAN_CONSTS
++            || plan.name_count != 0
++            || plan.name_write_mask != 0
++            || plan.uses_math
++        {
++            return None;
++        }
++        let const_count = usize::from(plan.constant_count);
++        let mut constants = [0i32; MAX_EXPORT_PLAN_CONSTS];
++        constants[..const_count].copy_from_slice(&plan.constants[..const_count]);
++        let step_count = usize::from(plan.step_count);
++        let mut steps = [0u32; MAX_EXPORT_PLAN_STEPS];
++        let mut prop_names = [const { None }; MAX_EXPORT_PLAN_PROPS];
++        let mut str_consts = [const { None }; MAX_EXPORT_PLAN_STRS];
++        let mut prop_count = 0usize;
++        let mut str_count = 0usize;
++        let mut set_prop_count = 0usize;
++        let mut this_masks = [0u16; MAX_EXPORT_PLAN_STEPS + 1];
++        let mut defined_masks = [0u16; MAX_EXPORT_PLAN_STEPS + 1];
++        for (pc, step) in plan.steps[..step_count].iter().enumerate() {
++            let mut mask = this_masks[pc];
++            let mut defined = defined_masks[pc];
++            let dst_bit = small_reg_bit(step.dst);
++            match step.op {
++                SOP_LOAD_ARG
++                | SOP_CONST_INT
++                | SOP_GET_LEN
++                | SOP_ADD
++                | SOP_SUB
++                | SOP_MUL
++                | SOP_BIT_AND
++                | SOP_BIT_OR
++                | SOP_BIT_XOR
++                | SOP_SHL
++                | SOP_SHR
++                | SOP_USHR
++                | SOP_INC
++                | SOP_DEC
++                | SOP_NEG
++                | SOP_BIT_NOT
++                | SOP_STRICT_EQ
++                | SOP_STRICT_NEQ
++                | SOP_LT
++                | SOP_GT
++                | SOP_LE
++                | SOP_GE => {
++                    mask &= !dst_bit;
++                    defined |= dst_bit;
++                    steps[pc] = pack_export_step(step.op, step.dst, step.a, step.b);
++                }
++                SOP_CONST_SPECIAL => {
++                    mask &= !dst_bit;
++                    if step.a == 3 {
++                        defined &= !dst_bit;
++                    } else {
++                        defined |= dst_bit;
++                    }
++                    steps[pc] = pack_export_step(step.op, step.dst, step.a, step.b);
++                }
++                SOP_LOAD_THIS => {
++                    mask |= dst_bit;
++                    defined |= dst_bit;
++                    steps[pc] = pack_export_step(step.op, step.dst, step.a, step.b);
++                }
++                SOP_MOVE => {
++                    let src_bit = small_reg_bit(step.a);
++                    let src_this = mask & src_bit != 0;
++                    let src_defined = defined & src_bit != 0;
++                    mask &= !dst_bit;
++                    defined &= !dst_bit;
++                    if src_this {
++                        mask |= dst_bit;
++                    }
++                    if src_defined {
++                        defined |= dst_bit;
++                    }
++                    steps[pc] = pack_export_step(step.op, step.dst, step.a, step.b);
++                }
++                SOP_GET_PROP | SOP_GET_THIS_PROP => {
++                    let prop_idx =
++                        export_prop_index(code, *step, &mut prop_names, &mut prop_count)?;
++                    mask &= !dst_bit;
++                    defined |= dst_bit;
++                    steps[pc] = pack_export_step(step.op, step.dst, prop_idx, step.b);
++                }
++                SOP_SET_PROP => {
++                    if mask & dst_bit == 0 {
++                        return None;
++                    }
++                    let prop_idx =
++                        export_prop_index(code, *step, &mut prop_names, &mut prop_count)?;
++                    set_prop_count += 1;
++                    steps[pc] = pack_export_step(step.op, step.dst, prop_idx, step.b);
++                }
++                SOP_LOAD_CONST_STR => {
++                    let Some(Constant::String(name)) =
++                        code.body().constants.get(usize::from(step.b))
++                    else {
++                        return None;
++                    };
++                    if !name
++                        .as_str()
++                        .as_latin1()
++                        .is_some_and(|bytes| bytes.is_ascii() && bytes.len() <= 64)
++                    {
++                        return None;
++                    }
++                    let str_idx = match str_consts[..str_count]
++                        .iter()
++                        .position(|entry| entry.as_ref().is_some_and(|s| s == name))
++                    {
++                        Some(index) => index as u8,
++                        None => {
++                            if str_count >= MAX_EXPORT_PLAN_STRS {
++                                return None;
++                            }
++                            str_consts[str_count] = Some(name.clone());
++                            let index = str_count as u8;
++                            str_count += 1;
++                            index
++                        }
++                    };
++                    mask &= !dst_bit;
++                    defined |= dst_bit;
++                    steps[pc] = pack_export_step(step.op, step.dst, step.a, str_idx);
++                }
++                SOP_JUMP | SOP_JUMP_IF_FALSE | SOP_JUMP_IF_TRUE => {
++                    let target = usize::from(step.a);
++                    if target <= pc || target > step_count {
++                        return None;
++                    }
++                    steps[pc] = pack_export_step(step.op, step.dst, step.a, step.b);
++                    this_masks[target] |= mask;
++                    defined_masks[target] |= defined;
++                    if step.op != SOP_JUMP {
++                        this_masks[pc + 1] |= mask;
++                        defined_masks[pc + 1] |= defined;
++                    }
++                    continue;
++                }
++                SOP_RETURN => {
++                    let returns_undefined = step.a == SMALL_NO_RETURN
++                        || (usize::from(step.a) < MAX_SMALL_REGISTERS
++                            && defined & small_reg_bit(step.a) == 0);
++                    if !returns_undefined {
++                        return None;
++                    }
++                    steps[pc] = pack_export_step(step.op, step.dst, SMALL_NO_RETURN, step.b);
++                    continue;
++                }
++                _ => return None,
++            }
++            this_masks[pc + 1] |= mask;
++            defined_masks[pc + 1] |= defined;
++        }
++        if set_prop_count == 0 {
++            return None;
++        }
++        let epoch = boa_gc::sweep_epoch();
++        let callee_addr = js_object_addr(self);
++        let proto_obj = verify_small_construct_proto(self, code, &plan, epoch, callee_addr)?;
++        Some(ExportedSmallPlan {
++            flags: EXPORT_PLAN_USES_THIS | EXPORT_PLAN_MUTATES_STATE | EXPORT_PLAN_IS_CLASS_CTOR,
++            reg_count: plan.reg_count,
++            step_count: plan.step_count,
++            const_count: plan.constant_count,
++            prop_count: prop_count as u8,
++            str_count: str_count as u8,
++            constants,
++            steps,
++            prop_names,
++            str_consts,
++            env_obj: Some(proto_obj),
++        })
++    }
++}
++
++#[inline]
++fn js_object_addr(obj: &JsObject) -> usize {
++    let cell: &boa_gc::GcRefCell<_> = obj.as_ref();
++    let ptr: *const _ = cell;
++    ptr.cast::<()>() as usize
++}
++
++#[inline(never)]
++fn run_small_scalar_construct_steps<const N: usize>(
++    code: &CodeBlock,
++    plan: &SmallScalarPlan,
++    args: &[JsValue],
++    instance: &JsObject,
++    regs: &mut [JsValue; N],
++    context: &mut Context,
++) -> Option<()> {
++    let this = JsValue::from(instance.clone());
++    let steps = &plan.steps[..usize::from(plan.step_count)];
++    let mut result = JsValue::undefined();
++    let mut pc = 0usize;
++    while pc < steps.len() {
++        let step = steps[pc];
++        pc += 1;
++        let dst = usize::from(step.dst);
++        let a = usize::from(step.a);
++        let b = usize::from(step.b);
++        match step.op {
++            SOP_LOAD_ARG => {
++                regs[dst] = args
++                    .get(a)
++                    .cloned()
++                    .unwrap_or_else(JsValue::undefined);
++            }
++            SOP_LOAD_THIS => {
++                regs[dst] = this.clone();
++            }
++            SOP_CONST_INT => {
++                regs[dst] = JsValue::from(plan.constants[a]);
++            }
++            SOP_CONST_SPECIAL => {
++                regs[dst] = match step.a {
++                    0 => JsValue::null(),
++                    1 => JsValue::from(true),
++                    2 => JsValue::from(false),
++                    _ => JsValue::undefined(),
++                };
++            }
++            SOP_LOAD_CONST_STR => {
++                let Some(Constant::String(value)) = code.body().constants.get(b) else {
++                    return None;
++                };
++                regs[dst] = JsValue::from(value.clone_ref());
++            }
++            SOP_MOVE => {
++                regs[dst] = regs[a].clone();
++            }
++            SOP_SET_PROP => {
++                let obj = regs[dst].as_object()?;
++                if !JsObject::equals(&obj, instance) {
++                    return None;
++                }
++                let name = code.body().ic_names.get(a)?.clone();
++                let key = PropertyKey::from(name);
++                if !matches!(key, PropertyKey::String(_)) {
++                    return None;
++                }
++                let value = regs[b].clone();
++                instance.borrow_mut().insert(
++                    key,
++                    PropertyDescriptor::builder()
++                        .value(value)
++                        .writable(true)
++                        .enumerable(true)
++                        .configurable(true)
++                        .build(),
++                );
++            }
++            SOP_GET_PROP => {
++                let obj = regs[b].as_object()?;
++                if !obj.is_ordinary() {
++                    return None;
++                }
++                regs[dst] = small_get_prop_clean(code, a, &obj)?;
++            }
++            SOP_GET_THIS_PROP => {
++                regs[dst] = small_get_prop_clean(code, a, instance)?;
++            }
++            SOP_GET_LEN => {
++                let length = if let Some(obj) = regs[a].as_object() {
++                    if !obj.is_array() {
++                        return None;
++                    }
++                    let borrowed = obj.try_borrow().ok()?;
++                    let len = borrowed.properties().storage.first()?.as_integer32()?;
++                    JsValue::from(len)
++                } else {
++                    regs[a].with_string(|s| JsValue::from(s.len() as u32))?
++                };
++                regs[dst] = length;
++            }
++            SOP_ADD => {
++                let result = if let Some(sum) = regs[a].add_fast(&regs[b]) {
++                    sum
++                } else {
++                    small_concat_add(&regs[a], &regs[b])?
++                };
++                regs[dst] = result;
++            }
++            SOP_SUB => {
++                let result = regs[a].sub_fast(&regs[b])?;
++                regs[dst] = result;
++            }
++            SOP_MUL => {
++                let result = regs[a].mul_fast(&regs[b])?;
++                regs[dst] = result;
++            }
++            SOP_BIT_AND | SOP_BIT_OR | SOP_BIT_XOR | SOP_SHL | SOP_SHR | SOP_USHR => {
++                let result = {
++                    let lhs = small_value_to_int32(&regs[a])?;
++                    let rhs = small_value_to_uint32(&regs[b])?;
++                    match step.op {
++                        SOP_BIT_AND => JsValue::from(lhs & (rhs as i32)),
++                        SOP_BIT_OR => JsValue::from(lhs | (rhs as i32)),
++                        SOP_BIT_XOR => JsValue::from(lhs ^ (rhs as i32)),
++                        SOP_SHL => JsValue::from(lhs.wrapping_shl(rhs)),
++                        SOP_SHR => JsValue::from(lhs.wrapping_shr(rhs)),
++                        _ => {
++                            let shifted = (lhs as u32).wrapping_shr(rhs);
++                            if shifted <= i32::MAX as u32 {
++                                JsValue::from(shifted as i32)
++                            } else {
++                                JsValue::from(f64::from(shifted))
++                            }
++                        }
++                    }
++                };
++                regs[dst] = result;
++            }
++            SOP_INC | SOP_DEC => {
++                let result = if let Some(integer) = regs[a].as_integer32() {
++                    if step.op == SOP_INC {
++                        integer
++                            .checked_add(1)
++                            .map_or_else(|| JsValue::from(f64::from(integer) + 1.0), JsValue::from)
++                    } else {
++                        integer
++                            .checked_sub(1)
++                            .map_or_else(|| JsValue::from(f64::from(integer) - 1.0), JsValue::from)
++                    }
++                } else if let Some(number) = regs[a].as_number() {
++                    if step.op == SOP_INC {
++                        JsValue::from(number + 1.0)
++                    } else {
++                        JsValue::from(number - 1.0)
++                    }
++                } else {
++                    return None;
++                };
++                regs[dst] = result;
++            }
++            SOP_NEG => {
++                let result = if let Some(integer) = regs[a].as_integer32() {
++                    if integer == i32::MIN {
++                        JsValue::from(2_147_483_648.0_f64)
++                    } else if integer == 0 {
++                        JsValue::from(-0.0)
++                    } else {
++                        JsValue::from(-integer)
++                    }
++                } else if let Some(number) = regs[a].as_number() {
++                    JsValue::from(-number)
++                } else {
++                    return None;
++                };
++                regs[dst] = result;
++            }
++            SOP_BIT_NOT => {
++                let value = small_value_to_int32(&regs[a])?;
++                regs[dst] = JsValue::from(!value);
++            }
++            SOP_STRICT_EQ | SOP_STRICT_NEQ => {
++                let equal = regs[a].strict_equals(&regs[b]);
++                regs[dst] = JsValue::from(if step.op == SOP_STRICT_EQ {
++                    equal
++                } else {
++                    !equal
++                });
++            }
++            SOP_EQ | SOP_NEQ => {
++                let result = {
++                    let lhs = &regs[a];
++                    let rhs = &regs[b];
++                    if lhs.is_object()
++                        || rhs.is_object()
++                        || lhs.is_symbol()
++                        || rhs.is_symbol()
++                    {
++                        return None;
++                    }
++                    let equal = lhs.equals(rhs, context).ok()?;
++                    JsValue::from(if step.op == SOP_EQ { equal } else { !equal })
++                };
++                regs[dst] = result;
++            }
++            SOP_LT | SOP_GT | SOP_LE | SOP_GE => {
++                let value = small_relational(step.op, &regs[a], &regs[b], context)?;
++                regs[dst] = JsValue::from(value);
++            }
++            SOP_JUMP => {
++                pc = a;
++            }
++            SOP_JUMP_IF_FALSE => {
++                if !regs[dst].to_boolean() {
++                    pc = a;
++                }
++            }
++            SOP_JUMP_IF_TRUE => {
++                if regs[dst].to_boolean() {
++                    pc = a;
++                }
++            }
++            SOP_JUMP_IF_NOT_LT | SOP_JUMP_IF_NOT_GT | SOP_JUMP_IF_NOT_LE | SOP_JUMP_IF_NOT_GE => {
++                let cmp_op = match step.op {
++                    SOP_JUMP_IF_NOT_LT => SOP_LT,
++                    SOP_JUMP_IF_NOT_GT => SOP_GT,
++                    SOP_JUMP_IF_NOT_LE => SOP_LE,
++                    _ => SOP_GE,
++                };
++                if !small_relational(cmp_op, &regs[dst], &regs[a], context)? {
++                    pc = b;
++                }
++            }
++            SOP_RETURN => {
++                result = if step.a == SMALL_NO_RETURN {
++                    JsValue::undefined()
++                } else {
++                    regs[usize::from(step.a)].clone()
++                };
++                break;
++            }
++            _ => return None,
++        }
++    }
++    if !result.is_undefined() {
++        return None;
++    }
++    Some(())
++}
++
++const MAX_CACHED_CTOR_HOPS: usize = 3;
++
++#[derive(Clone, Copy)]
++struct ConstructProtoCache {
++    epoch: u32,
++    callee_addr: usize,
++    callee_shape_addr: usize,
++    callee_shape_ver: u32,
++    proto_slot: u32,
++    hop_count: u8,
++    hop_addrs: [usize; MAX_CACHED_CTOR_HOPS],
++    hop_shape_addrs: [usize; MAX_CACHED_CTOR_HOPS],
++    hop_shape_vers: [u32; MAX_CACHED_CTOR_HOPS],
++}
++
++const EMPTY_CONSTRUCT_PROTO_CACHE: ConstructProtoCache = ConstructProtoCache {
++    epoch: 0,
++    callee_addr: 0,
++    callee_shape_addr: 0,
++    callee_shape_ver: 0,
++    proto_slot: 0,
++    hop_count: 0,
++    hop_addrs: [0; MAX_CACHED_CTOR_HOPS],
++    hop_shape_addrs: [0; MAX_CACHED_CTOR_HOPS],
++    hop_shape_vers: [0; MAX_CACHED_CTOR_HOPS],
++};
++
++thread_local! {
++    static CONSTRUCT_PROTO_CACHE: Cell<ConstructProtoCache> =
++        const { Cell::new(EMPTY_CONSTRUCT_PROTO_CACHE) };
++}
++
++/// Validates a cached primitive prototype chain for a constructor call.
++#[inline]
++fn cached_construct_proto(callee: &JsObject, cached: &ConstructProtoCache) -> Option<JsObject> {
++    let proto = {
++        let borrowed = callee.try_borrow().ok()?;
++        let shape = borrowed.shape();
++        if shape.to_addr_usize() != cached.callee_shape_addr
++            || shape.unique_version() != cached.callee_shape_ver
++        {
++            return None;
++        }
++        borrowed
++            .properties()
++            .storage
++            .get(cached.proto_slot as usize)?
++            .as_object()?
++    };
++    let mut current = Some(proto.clone());
++    for index in 0..usize::from(cached.hop_count) {
++        let hop = current?;
++        if !hop.is_ordinary() || js_object_addr(&hop) != cached.hop_addrs[index] {
++            return None;
++        }
++        let next = {
++            let borrowed = hop.try_borrow().ok()?;
++            let shape = borrowed.shape();
++            if shape.to_addr_usize() != cached.hop_shape_addrs[index]
++                || shape.unique_version() != cached.hop_shape_vers[index]
++            {
++                return None;
++            }
++            shape.with_prototype(|prototype| prototype.cloned())
++        };
++        current = next;
++    }
++    if current.is_some() {
++        return None;
++    }
++    Some(proto)
++}
++
++#[cold]
++#[inline(never)]
++fn verify_small_construct_proto(
++    callee: &JsObject,
++    code: &CodeBlock,
++    plan: &SmallScalarPlan,
++    epoch: u32,
++    callee_addr: usize,
++) -> Option<JsObject> {
++    const PROTOTYPE_KEY: PropertyKey = PropertyKey::String(PROTOTYPE);
++    let (proto, callee_shape_addr, callee_shape_ver, proto_slot) = {
++        let borrowed = callee.try_borrow().ok()?;
++        let shape = borrowed.shape();
++        let slot = shape.lookup(&PROTOTYPE_KEY)?;
++        if slot.attributes.is_accessor_descriptor() {
++            return None;
++        }
++        let proto = borrowed
++            .properties()
++            .storage
++            .get(slot.index as usize)?
++            .as_object()?;
++        (
++            proto,
++            shape.to_addr_usize(),
++            shape.unique_version(),
++            slot.index,
++        )
++    };
++    let step_count = usize::from(plan.step_count);
++    let mut hop_addrs = [0usize; MAX_CACHED_CTOR_HOPS];
++    let mut hop_shape_addrs = [0usize; MAX_CACHED_CTOR_HOPS];
++    let mut hop_shape_vers = [0u32; MAX_CACHED_CTOR_HOPS];
++    {
++        let body = code.body();
++        let mut current = Some(proto.clone());
++        let mut hops = 0usize;
++        while let Some(hop) = current {
++            if hops >= 8 || !hop.is_ordinary() {
++                return None;
++            }
++            if hops < MAX_CACHED_CTOR_HOPS {
++                hop_addrs[hops] = js_object_addr(&hop);
++            }
++            hops += 1;
++            let next = {
++                let borrowed = hop.try_borrow().ok()?;
++                let shape = borrowed.shape();
++                if hops <= MAX_CACHED_CTOR_HOPS {
++                    hop_shape_addrs[hops - 1] = shape.to_addr_usize();
++                    hop_shape_vers[hops - 1] = shape.unique_version();
++                }
++                for step in &plan.steps[..step_count] {
++                    if step.op != SOP_SET_PROP {
++                        continue;
++                    }
++                    let name = body.ic_names.get(usize::from(step.a))?;
++                    let key = PropertyKey::from(name.clone());
++                    if !matches!(key, PropertyKey::String(_)) || shape.lookup(&key).is_some() {
++                        return None;
++                    }
++                }
++                shape.with_prototype(|prototype| prototype.cloned())
++            };
++            current = next;
++        }
++        if hops > 0 && hops <= MAX_CACHED_CTOR_HOPS {
++            CONSTRUCT_PROTO_CACHE.with(|cell| {
++                cell.set(ConstructProtoCache {
++                    epoch,
++                    callee_addr,
++                    callee_shape_addr,
++                    callee_shape_ver,
++                    proto_slot,
++                    hop_count: hops as u8,
++                    hop_addrs,
++                    hop_shape_addrs,
++                    hop_shape_vers,
++                });
++            });
++        }
++    }
++    Some(proto)
++}
++
++#[inline(never)]
++fn run_small_scalar_construct(
++    callee: &JsObject,
++    code: &CodeBlock,
++    plan: &SmallScalarPlan,
++    args: &[JsValue],
++    context: &mut Context,
++) -> Option<JsObject> {
++    let step_count = usize::from(plan.step_count);
++    if step_count == 0 || plan.uses_math || plan.name_count != 0 {
++        return None;
++    }
++    if !plan.is_class_constructor
++        && (!plan.uses_this
++            || !plan.steps[..step_count]
++                .iter()
++                .any(|step| step.op == SOP_SET_PROP))
++    {
++        return None;
++    }
++    let epoch = boa_gc::sweep_epoch();
++    let callee_addr = js_object_addr(callee);
++    let cached = CONSTRUCT_PROTO_CACHE.with(Cell::get);
++    let proto = if cached.epoch == epoch
++        && cached.callee_addr == callee_addr
++        && cached.hop_count > 0
++    {
++        match cached_construct_proto(callee, &cached) {
++            Some(proto) => proto,
++            None => verify_small_construct_proto(callee, code, plan, epoch, callee_addr)?,
++        }
++    } else {
++        verify_small_construct_proto(callee, code, plan, epoch, callee_addr)?
++    };
++    let instance = JsObject::from_proto_and_data_with_shared_shape(
++        context.realm().root_shape(),
++        proto,
++        OrdinaryObject,
++    )
++    .upcast();
++    if plan.reg_count <= MAX_SMALL_NUMERIC_REGISTERS as u8 {
++        let mut regs = [const { JsValue::undefined() }; MAX_SMALL_NUMERIC_REGISTERS];
++        run_small_scalar_construct_steps(code, plan, args, &instance, &mut regs, context)?;
++    } else {
++        let mut regs = [const { JsValue::undefined() }; MAX_SMALL_REGISTERS];
++        run_small_scalar_construct_steps(code, plan, args, &instance, &mut regs, context)?;
++    }
++    Some(instance)
++}
++
++enum ConstructLookup {
++    Miss,
++    Done(Option<JsObject>),
++}
++
++#[inline(never)]
++fn try_construct_small_scalar_plan(
++    callee: &JsObject,
++    args: &[JsValue],
++    context: &mut Context,
++) -> Option<JsObject> {
++    let function = callee.downcast_ref::<OrdinaryFunction>()?;
++    if function.realm != *context.realm() {
++        return None;
++    }
++    if !function.get_fields().is_empty() || !function.get_private_methods().is_empty() {
++        return None;
++    }
++    let code: &CodeBlock = &function.code;
++    let key = code.debug_id;
++    let slot = small_cache_slot(key);
++    let outcome = SMALL_CACHE.with(|cell| {
++        let Ok(cache) = cell.try_borrow() else {
++            return ConstructLookup::Done(None);
++        };
++        let Some(entry) = cache[slot].as_ref() else {
++            return ConstructLookup::Miss;
++        };
++        if entry.key != key {
++            return ConstructLookup::Miss;
++        }
++        let Some(plan) = entry.plan.as_deref() else {
++            return ConstructLookup::Done(None);
++        };
++        ConstructLookup::Done(run_small_scalar_construct(callee, code, plan, args, context))
++    });
++    if let ConstructLookup::Done(result) = outcome {
++        return result;
++    }
++    let plan = build_small_scalar_plan(code);
++    let result = match plan.as_deref() {
++        Some(plan) => run_small_scalar_construct(callee, code, plan, args, context),
++        None => None,
++    };
++    SMALL_CACHE.with(|cell| {
++        if let Ok(mut cache) = cell.try_borrow_mut() {
++            cache[slot] = Some(SmallCacheEntry { key, plan });
++        }
++    });
++    result
++}
++
++#[derive(Clone, Copy)]
++struct MathImulCache {
++    epoch: u32,
++    realm_addr: usize,
++    global_addr: usize,
++    global_shape_addr: usize,
++    global_shape_ver: u32,
++    math_slot: u32,
++    math_addr: usize,
++    math_shape_addr: usize,
++    math_shape_ver: u32,
++    imul_slot: u32,
++    imul_addr: usize,
++}
++
++const EMPTY_MATH_IMUL_CACHE: MathImulCache = MathImulCache {
++    epoch: 0,
++    realm_addr: 0,
++    global_addr: 0,
++    global_shape_addr: 0,
++    global_shape_ver: 0,
++    math_slot: 0,
++    math_addr: 0,
++    math_shape_addr: 0,
++    math_shape_ver: 0,
++    imul_slot: 0,
++    imul_addr: 0,
++};
++
++thread_local! {
++    static MATH_IMUL_CACHE: Cell<MathImulCache> = const { Cell::new(EMPTY_MATH_IMUL_CACHE) };
++}
++
++#[inline]
++fn math_imul_cache_hit(realm: &Realm, cached: &MathImulCache) -> bool {
++    let global = realm.global_object();
++    if js_object_addr(global) != cached.global_addr {
++        return false;
++    }
++    {
++        let Ok(global_obj) = global.try_borrow() else {
++            return false;
++        };
++        let shape = global_obj.shape();
++        if shape.to_addr_usize() != cached.global_shape_addr
++            || shape.unique_version() != cached.global_shape_ver
++        {
++            return false;
++        }
++        let Some(value) = global_obj.properties().storage.get(cached.math_slot as usize) else {
++            return false;
++        };
++        if value.with_object(|obj| js_object_addr(obj)) != Some(cached.math_addr) {
++            return false;
++        }
++    }
++    let intrinsic = realm.intrinsics().objects().math();
++    if js_object_addr(&intrinsic) != cached.math_addr {
++        return false;
++    }
++    let Ok(math) = intrinsic.try_borrow() else {
++        return false;
++    };
++    let shape = math.shape();
++    if shape.to_addr_usize() != cached.math_shape_addr
++        || shape.unique_version() != cached.math_shape_ver
++    {
++        return false;
++    }
++    let Some(value) = math.properties().storage.get(cached.imul_slot as usize) else {
++        return false;
++    };
++    value.with_object(|obj| js_object_addr(obj)) == Some(cached.imul_addr)
++}
++
++#[cold]
++#[inline(never)]
++fn math_imul_pristine_verify(
++    realm: &Realm,
++    realm_addr: usize,
++    epoch: u32,
++) -> Option<MathImulCache> {
++    let intrinsic = realm.intrinsics().objects().math();
++    let math_addr = js_object_addr(&intrinsic);
++    let global = realm.global_object();
++    let global_addr = js_object_addr(global);
++    let math_key = PropertyKey::from(StaticJsStrings::MATH);
++    let (global_shape_addr, global_shape_ver, math_slot) = {
++        let global_obj = global.try_borrow().ok()?;
++        let shape = global_obj.shape();
++        let slot = shape.lookup(&math_key)?;
++        if slot.attributes.is_accessor_descriptor() {
++            return None;
++        }
++        let value = global_obj.properties().storage.get(slot.index as usize)?;
++        if value.with_object(|obj| js_object_addr(obj)) != Some(math_addr) {
++            return None;
++        }
++        (shape.to_addr_usize(), shape.unique_version(), slot.index)
++    };
++    let key = PropertyKey::from(crate::js_string!("imul"));
++    let (math_shape_addr, math_shape_ver, imul_slot, imul_addr) = {
++        let math = intrinsic.try_borrow().ok()?;
++        let shape = math.shape();
++        let slot = shape.lookup(&key)?;
++        if slot.attributes.is_accessor_descriptor() {
++            return None;
++        }
++        let value = math.properties().storage.get(slot.index as usize)?;
++        let obj = value.as_object()?;
++        let imul_addr = js_object_addr(&obj);
++        let Some(native) = obj.downcast_ref::<NativeFunctionObject>() else {
++            return None;
++        };
++        if !native.f.is_fn_ptr(Math::imul) {
++            return None;
++        }
++        (shape.to_addr_usize(), shape.unique_version(), slot.index, imul_addr)
++    };
++    Some(MathImulCache {
++        epoch,
++        realm_addr,
++        global_addr,
++        global_shape_addr,
++        global_shape_ver,
++        math_slot,
++        math_addr,
++        math_shape_addr,
++        math_shape_ver,
++        imul_slot,
++        imul_addr,
++    })
++}
++
++/// Kitesurf: whether the realm's global `Math` and `Math.imul` are still the intrinsics.
++#[inline(never)]
++pub(crate) fn math_imul_pristine(realm: &Realm) -> bool {
++    if realm.environment().poisoned()
++        && realm.scope().get_binding(&StaticJsStrings::MATH).is_some()
++    {
++        return false;
++    }
++    let math_key = PropertyKey::from(StaticJsStrings::MATH);
++    let global = realm.global_object();
++    let math_unresolved = global
++        .downcast_ref::<crate::realm::GlobalObjectData>()
++        .is_some_and(|data| {
++            data.has_unresolved()
++                && crate::builtins::lazy_global_entry(&math_key)
++                    .is_some_and(|(index, _)| data.is_unresolved(index))
++        });
++    if math_unresolved
++        && !realm.is_group_initialized(crate::context::intrinsics::LazyGroup::Math)
++    {
++        return true;
++    }
++    if !math_unresolved {
++        let global_math = {
++            let Ok(global_obj) = global.try_borrow() else {
++                return false;
++            };
++            let Some(value) = global_obj.properties().get_value_ref(&math_key) else {
++                return false;
++            };
++            let Some(object) = value.as_object() else {
++                return false;
++            };
++            object
++        };
++        if !JsObject::equals(&global_math, &realm.intrinsics().objects().math()) {
++            return false;
++        }
++    }
++    let realm_addr = std::ptr::from_ref(realm) as usize;
++    let epoch = boa_gc::sweep_epoch();
++    let poisoned = realm.environment().poisoned();
++    if !poisoned {
++        let cached = MATH_IMUL_CACHE.with(Cell::get);
++        if cached.epoch == epoch
++            && cached.realm_addr == realm_addr
++            && cached.global_addr != 0
++            && math_imul_cache_hit(realm, &cached)
++        {
++            return true;
++        }
++    }
++    let Some(entry) = math_imul_pristine_verify(realm, realm_addr, epoch) else {
++        return false;
++    };
++    if !poisoned {
++        MATH_IMUL_CACHE.with(|cell| cell.set(entry));
++    }
++    true
++}
++
++/// Kitesurf: whether the context's realm still has the intrinsic `Math.imul`.
++#[inline(never)]
++pub fn ks_math_imul_pristine(context: &Context) -> bool {
++    math_imul_pristine(context.realm())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{Source, TestAction, run_test_actions};
++
++    #[test]
++    fn small_scalar_plan_reports_property_mutation_keys() {
++        small_test_reset();
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                globalThis.state = {
++                    acc: 0,
++                    add(x) {
++                        this.acc = (this.acc + x) & 0xffff;
++                        return this.acc;
++                    },
++                };
++                "#,
++            ))
++            .expect("setup should evaluate");
++        let add = context
++            .eval(Source::from_bytes("state.add"))
++            .expect("lookup should evaluate")
++            .as_object()
++            .expect("add is a function");
++        let state = context
++            .eval(Source::from_bytes("state"))
++            .expect("lookup should evaluate");
++        for i in 0..8i32 {
++            let mut keys: [Option<JsString>; 2] = [None, None];
++            let (value, mutated, scoped) = add
++                .ks_try_call_small_scalar_plan_purity(
++                    &state,
++                    &[JsValue::from(i)],
++                    &mut context,
++                    &mut keys,
++                )
++                .expect("plan should handle add");
++            assert_eq!(value.as_integer32(), Some((i * (i + 1)) / 2));
++            assert!(mutated && scoped, "this.acc write should be scoped");
++            assert!(keys[0].as_ref().is_some_and(|k| k == "acc"));
++        }
++        assert!(small_test_hits() > 0);
++    }
++
++    #[test]
++    fn small_scalar_plan_runs_strict_equality_branch() {
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++                const evt = { id: 4 };
++                const cb = (e, scale) => {
++                    const same = e === evt ? 1 : 0;
++                    return (Math.imul(e.id, scale) + same) | 0;
++                };
++                return cb(evt, 3) === 13 && cb({ id: 4 }, 3) === 12;
++            })()
++            "#,
++        )]);
++    }
++
++    fn plan_info(callee: &JsObject, context: &mut Context) -> Option<(bool, bool, u8)> {
++        let function = callee.downcast_ref::<OrdinaryFunction>()?;
++        if function.realm != *context.realm() {
++            return None;
++        }
++        let code: &CodeBlock = &function.code;
++        let key = code.debug_id;
++        let slot = small_cache_slot(key);
++        let mut found = None;
++        SMALL_CACHE.with(|cell| {
++            if let Ok(cache) = cell.try_borrow() {
++                if let Some(entry) = cache[slot].as_ref() {
++                    if entry.key == key {
++                        found = Some(
++                            entry
++                                .plan
++                                .as_deref()
++                                .map(|p| (p.pure_numeric, p.uses_this, p.reg_count)),
++                        );
++                    }
++                }
++            }
++        });
++        if let Some(info) = found {
++            return info;
++        }
++        let plan = build_small_scalar_plan(code);
++        let info = plan
++            .as_deref()
++            .map(|p| (p.pure_numeric, p.uses_this, p.reg_count));
++        SMALL_CACHE.with(|cell| {
++            if let Ok(mut cache) = cell.try_borrow_mut() {
++                cache[slot] = Some(SmallCacheEntry { key, plan });
++            }
++        });
++        info
++    }
++
++    fn eval_obj(context: &mut Context, source: &str) -> JsObject {
++        context
++            .eval(Source::from_bytes(source))
++            .expect("lookup should evaluate")
++            .as_object()
++            .expect("value should be an object")
++    }
++
++
++
++    #[test]
++    fn small_scalar_plan_hits_hot_bridge_functions() {
++        small_test_reset();
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict";
++                globalThis.__ksTest = (() => {
++                    const state = {
++                        n: 1,
++                        acc: 0,
++                        add(x) {
++                            this.acc = (this.acc + x) & 0xffff;
++                            return this.acc;
++                        },
++                    };
++                    const evt = { id: 4 };
++                    const targetState = { base: 5, calls: 0 };
++                    return {
++                        fn0() {
++                            state.n = (state.n + 1) & 0xffff;
++                            return state.n;
++                        },
++                        fn1(x) {
++                            return (x * 3 + 1) | 0;
++                        },
++                        fn2(a, b) {
++                            return (a + b * 2) | 0;
++                        },
++                        fn3(a, b, s) {
++                            return (a + b + s.length) | 0;
++                        },
++                        cb: (e, scale) => {
++                            const same = e === evt ? 1 : 0;
++                            return (Math.imul(e.id, scale) + same) | 0;
++                        },
++                        boaSum5(a, b, c, d, e) {
++                            return (a * 2 + b * 3 + c * 5 + d * 7 + e * 11) | 0;
++                        },
++                        state,
++                        evt,
++                        target: {
++                            get next() {
++                                targetState.calls = (targetState.calls + 1) & 0xffff;
++                                return (targetState.base + targetState.calls) | 0;
++                            },
++                            set next(v) {
++                                targetState.base = v & 0xffff;
++                            },
++                        },
++                    };
++                })();
++                "#,
++            ))
++            .expect("setup should evaluate");
++        let mut keys: [Option<JsString>; 2] = [None, None];
++        let undefined = JsValue::undefined();
++
++        let fn0 = eval_obj(&mut context, "__ksTest.fn0");
++        let (value, mutated, scoped) = fn0
++            .ks_try_call_small_scalar_plan_purity(&undefined, &[], &mut context, &mut keys)
++            .expect("fn0 should plan");
++        assert_eq!(value.as_number(), Some(2.0));
++        assert!(mutated && scoped);
++        assert!(keys[0].as_ref().is_some_and(|k| k == "n"));
++        assert!(matches!(
++            plan_info(&fn0, &mut context),
++            Some((false, false, _))
++        ));
++
++        let fn1 = eval_obj(&mut context, "__ksTest.fn1");
++        let (value, _, _) = fn1
++            .ks_try_call_small_scalar_plan_purity(
++                &undefined,
++                &[JsValue::from(2)],
++                &mut context,
++                &mut keys,
++            )
++            .expect("fn1 should plan");
++        assert_eq!(value.as_number(), Some(7.0));
++        assert!(matches!(
++            plan_info(&fn1, &mut context),
++            Some((true, false, _))
++        ));
++        assert!(matches!(
++            fn1.ks_try_call_small_scalar_plan_lazy_this(
++                &[JsValue::from(2)],
++                &mut context,
++                |_| panic!("fn1 must not resolve this"),
++                &mut keys,
++            ),
++            SmallCallOutcome::Hit {
++                value: _,
++                mutated: false,
++                scoped: false,
++            }
++        ));
++
++        let fn2 = eval_obj(&mut context, "__ksTest.fn2");
++        let (value, _, _) = fn2
++            .ks_try_call_small_scalar_plan_purity(
++                &undefined,
++                &[JsValue::from(2), JsValue::from(3)],
++                &mut context,
++                &mut keys,
++            )
++            .expect("fn2 should plan");
++        assert_eq!(value.as_number(), Some(8.0));
++        assert!(matches!(
++            plan_info(&fn2, &mut context),
++            Some((true, false, _))
++        ));
++
++        let fn3 = eval_obj(&mut context, "__ksTest.fn3");
++        let (value, mutated, scoped) = fn3
++            .ks_try_call_small_scalar_plan_purity(
++                &undefined,
++                &[
++                    JsValue::from(2),
++                    JsValue::from(3),
++                    JsValue::from(crate::js_string!("key")),
++                ],
++                &mut context,
++                &mut keys,
++            )
++            .expect("fn3 should plan");
++        assert_eq!(value.as_number(), Some(8.0));
++        assert!(!mutated && !scoped);
++        assert!(matches!(
++            plan_info(&fn3, &mut context),
++            Some((false, false, _))
++        ));
++
++        let state = eval_obj(&mut context, "__ksTest.state");
++        let add = eval_obj(&mut context, "__ksTest.state.add");
++        let state_value = JsValue::from(state.clone());
++        let (value, mutated, scoped) = add
++            .ks_try_call_small_scalar_plan_purity(
++                &state_value,
++                &[JsValue::from(4)],
++                &mut context,
++                &mut keys,
++            )
++            .expect("state.add should plan");
++        assert_eq!(value.as_number(), Some(4.0));
++        assert!(mutated && scoped);
++        assert!(keys[0].as_ref().is_some_and(|k| k == "acc"));
++        assert!(matches!(
++            plan_info(&add, &mut context),
++            Some((false, true, _))
++        ));
++        assert!(matches!(
++            add.ks_try_call_small_scalar_plan_lazy_this(
++                &[JsValue::from(5)],
++                &mut context,
++                |_| None,
++                &mut keys,
++            ),
++            SmallCallOutcome::ThisMiss
++        ));
++        let (value, mutated, scoped) = match add.ks_try_call_small_scalar_plan_lazy_this(
++            &[JsValue::from(5)],
++            &mut context,
++            |_| Some(state_value.clone()),
++            &mut keys,
++        ) {
++            SmallCallOutcome::Hit {
++                value,
++                mutated,
++                scoped,
++            } => (value, mutated, scoped),
++            other => panic!("state.add lazy plan should hit: {other:?}"),
++        };
++        assert_eq!(value.as_number(), Some(9.0));
++        assert!(mutated && scoped);
++
++        let evt = eval_obj(&mut context, "__ksTest.evt");
++        let cb = eval_obj(&mut context, "__ksTest.cb");
++        let (value, mutated, scoped) = cb
++            .ks_try_call_small_scalar_plan_purity(
++                &undefined,
++                &[JsValue::from(evt.clone()), JsValue::from(3)],
++                &mut context,
++                &mut keys,
++            )
++            .expect("cb should plan");
++        assert_eq!(value.as_number(), Some(13.0));
++        assert!(!mutated && !scoped);
++        assert!(matches!(
++            plan_info(&cb, &mut context),
++            Some((false, false, _))
++        ));
++        assert!(matches!(
++            cb.ks_try_call_small_scalar_plan_lazy_this(
++                &[JsValue::from(evt), JsValue::from(3)],
++                &mut context,
++                |_| panic!("cb must not resolve this"),
++                &mut keys,
++            ),
++            SmallCallOutcome::Hit { .. }
++        ));
++
++        let sum5 = eval_obj(&mut context, "__ksTest.boaSum5");
++        let (value, mutated, scoped) = sum5
++            .ks_try_call_small_scalar_plan_purity(
++                &undefined,
++                &[
++                    JsValue::from(0),
++                    JsValue::from(1),
++                    JsValue::from(2),
++                    JsValue::from(3),
++                    JsValue::from(4),
++                ],
++                &mut context,
++                &mut keys,
++            )
++            .expect("boaSum5 should plan");
++        assert_eq!(value.as_number(), Some(78.0));
++        assert!(!mutated && !scoped);
++        let sum5_info = plan_info(&sum5, &mut context);
++        assert!(
++            matches!(sum5_info, Some((true, false, _))),
++            "boaSum5 plan info: {sum5_info:?}"
++        );
++
++        let target = eval_obj(&mut context, "__ksTest.target");
++        let target_value = JsValue::from(target);
++        let get_next = eval_obj(
++            &mut context,
++            r#"Object.getOwnPropertyDescriptor(__ksTest.target, "next").get"#,
++        );
++        let set_next = eval_obj(
++            &mut context,
++            r#"Object.getOwnPropertyDescriptor(__ksTest.target, "next").set"#,
++        );
++        assert!(get_next
++            .ks_try_call_small_scalar_plan_purity(&target_value, &[], &mut context, &mut keys)
++            .is_some());
++        assert!(matches!(
++            plan_info(&get_next, &mut context),
++            Some((false, false, _))
++        ));
++        assert!(set_next
++            .ks_try_call_small_scalar_plan_purity(
++                &target_value,
++                &[JsValue::from(7)],
++                &mut context,
++                &mut keys,
++            )
++            .is_some());
++        assert!(matches!(
++            plan_info(&set_next, &mut context),
++            Some((false, false, _))
++        ));
++        assert!(small_test_hits() > 0);
++    }
++
++    #[test]
++    fn small_scalar_plan_hits_string_getter() {
++        small_test_reset();
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict";
++                globalThis.__ksLabel = (() => {
++                    const state = { base: 5 };
++                    return {
++                        get label() {
++                            return "v" + (state.base & 7);
++                        },
++                        set base(v) {
++                            state.base = v | 0;
++                        },
++                    };
++                })();
++                "#,
++            ))
++            .expect("setup should evaluate");
++        let target = eval_obj(&mut context, "__ksLabel");
++        let get_label = eval_obj(
++            &mut context,
++            r#"Object.getOwnPropertyDescriptor(__ksLabel, "label").get"#,
++        );
++        let function = get_label
++            .downcast_ref::<OrdinaryFunction>()
++            .expect("getter is an ordinary function");
++        let plan = build_small_scalar_plan(&function.code).expect("label getter should plan");
++        assert!(!plan.uses_this, "getter closes over state, not this");
++        assert!(!plan.pure_numeric, "string add is not pure numeric");
++        assert!(!plan.mutates_state, "getter must not mutate state");
++
++        let target_value = JsValue::from(target);
++        let mut keys: [Option<JsString>; 2] = [None, None];
++        for (base, expected) in [(5, "v5"), (12, "v4"), (0, "v0")] {
++            let source = format!("__ksLabel.base = {base};");
++            context
++                .eval(Source::from_bytes(&source))
++                .expect("update should evaluate");
++            let outcome = get_label.ks_try_call_small_scalar_plan_lazy_this(
++                &[],
++                &mut context,
++                |_| panic!("label getter must not resolve this"),
++                &mut keys,
++            );
++            match outcome {
++                SmallCallOutcome::Hit {
++                    value,
++                    mutated,
++                    scoped,
++                } => {
++                    assert!(value.as_string().is_some_and(|s| s == expected));
++                    assert!(!mutated && !scoped);
++                }
++                other => panic!("label plan should hit: {other:?}"),
++            }
++            let (value, mutated, scoped) = get_label
++                .ks_try_call_small_scalar_plan_purity(&target_value, &[], &mut context, &mut keys)
++                .expect("label getter should plan");
++            assert!(value.as_string().is_some_and(|s| s == expected));
++            assert!(!mutated && !scoped);
++        }
++        assert!(small_test_hits() > 0);
++    }
++
++    #[test]
++    fn small_scalar_plan_preserves_negative_zero_and_bails_long_strings() {
++        small_test_reset();
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict";
++                globalThis.__ksNeg = {
++                    mul(a, b) {
++                        return a * b;
++                    },
++                    join(a, b) {
++                        return a + b;
++                    },
++                };
++                "#,
++            ))
++            .expect("setup should evaluate");
++        let mul = eval_obj(&mut context, "__ksNeg.mul");
++        let join = eval_obj(&mut context, "__ksNeg.join");
++        let undefined = JsValue::undefined();
++        let mut keys: [Option<JsString>; 2] = [None, None];
++        let (value, mutated, scoped) = mul
++            .ks_try_call_small_scalar_plan_purity(
++                &undefined,
++                &[JsValue::from(0), JsValue::from(-1)],
++                &mut context,
++                &mut keys,
++            )
++            .expect("mul plan should hit");
++        assert_eq!(value.as_number(), Some(0.0));
++        assert!(value.is_negative_zero(), "0 * -1 must stay -0");
++        assert!(!mutated && !scoped);
++        let (value, _, _) = mul
++            .ks_try_call_small_scalar_plan_purity(
++                &undefined,
++                &[JsValue::from(0), JsValue::from(0)],
++                &mut context,
++                &mut keys,
++            )
++            .expect("mul plan should hit");
++        assert!(!value.is_negative_zero(), "0 * 0 must stay +0");
++
++        let short_left = "x".repeat(100);
++        let short_right = "y".repeat(100);
++        let (value, mutated, scoped) = join
++            .ks_try_call_small_scalar_plan_purity(
++                &undefined,
++                &[
++                    JsValue::from(crate::js_string!(short_left.as_str())),
++                    JsValue::from(crate::js_string!(short_right.as_str())),
++                ],
++                &mut context,
++                &mut keys,
++            )
++            .expect("short join plan should hit");
++        let expected_short = format!("{short_left}{short_right}");
++        assert!(value.as_string().is_some_and(|s| s == expected_short.as_str()));
++        assert!(!mutated && !scoped);
++
++        let long_left = "x".repeat(200);
++        let long_right = "y".repeat(200);
++        let long = join.ks_try_call_small_scalar_plan_purity(
++            &undefined,
++            &[
++                JsValue::from(crate::js_string!(long_left.as_str())),
++                JsValue::from(crate::js_string!(long_right.as_str())),
++            ],
++            &mut context,
++            &mut keys,
++        );
++        assert!(long.is_none(), "concat over 256 code units must bail");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                globalThis.__ksBigJoinOk =
++                    __ksNeg.join("x".repeat(200), "y".repeat(200)) ===
++                    "x".repeat(200) + "y".repeat(200);
++                "#,
++            ))
++            .expect("fallback join should evaluate");
++        let ok = context
++            .eval(Source::from_bytes("__ksBigJoinOk"))
++            .expect("fallback result should evaluate");
++        assert_eq!(ok.as_boolean(), Some(true));
++        assert!(small_test_hits() > 0);
++    }
++
++    #[test]
++    fn small_scalar_numeric_plan_preserves_js_semantics() {
++        run_test_actions([TestAction::assert(
++            r#"
++            (function () {
++                function fn1(x) {
++                    return (x * 3 + 1) | 0;
++                }
++                function fn2(a, b) {
++                    return (a + b * 2) | 0;
++                }
++                function lt(a, b) {
++                    return a < b;
++                }
++                function cmpKinds(a) {
++                    return a === (a < 2);
++                }
++                function cmpBoolNum(a) {
++                    return (a < 1) == 0;
++                }
++                function cmpBoolBool(a) {
++                    return (a < 1) == (a < 0);
++                }
++                return (
++                    fn1(2) === 7 &&
++                    fn1("3") === 10 &&
++                    fn1(true) === 4 &&
++                    fn1(2.5) === 8 &&
++                    fn2(0.5, -0.25) === 0 &&
++                    fn2(-0.0, 0.0) === 0 &&
++                    lt(1, 2) === true &&
++                    lt(2, 1) === false &&
++                    lt("1", 2) === true &&
++                    cmpKinds(1) === false &&
++                    cmpBoolNum(0) === false &&
++                    cmpBoolNum(1) === true &&
++                    cmpBoolBool(0.5) === false &&
++                    cmpBoolBool(-0.5) === true
++                );
++            })()
++            "#,
++        )]);
++    }
++
++    fn math_imul_mutation_case(mutate: &str, expected: Option<i32>) {
++        let mut context = Context::builder().build().expect("context should build");
++        assert!(math_imul_pristine(context.realm()));
++        assert!(math_imul_pristine(context.realm()));
++        let cached = MATH_IMUL_CACHE.with(Cell::get);
++        assert_eq!(cached.realm_addr, std::ptr::from_ref(context.realm()) as usize);
++        assert_ne!(cached.global_addr, 0);
++        assert_ne!(cached.math_addr, 0);
++        assert_ne!(cached.imul_addr, 0);
++        let exact = context
++            .eval(Source::from_bytes("Math.imul(7, 3)"))
++            .expect("imul should evaluate");
++        assert_eq!(exact.as_integer32(), Some(21));
++
++        context
++            .eval(Source::from_bytes(mutate))
++            .expect("mutation should evaluate");
++        assert!(!math_imul_pristine(context.realm()));
++        let result = context.eval(Source::from_bytes("Math.imul(7, 3)"));
++        match expected {
++            Some(value) => assert_eq!(result.unwrap().as_integer32(), Some(value)),
++            None => assert!(result.is_err(), "deleted Math.imul should throw"),
++        }
++
++        context
++            .eval(Source::from_bytes(
++                "globalThis.__ksImulCb = (e, scale) => (Math.imul(e, scale) | 0);",
++            ))
++            .expect("callback should evaluate");
++        let cb = eval_obj(&mut context, "__ksImulCb");
++        let mut keys = [None, None];
++        assert!(
++            cb.ks_try_call_small_scalar_plan_purity(
++                &JsValue::undefined(),
++                &[JsValue::from(7), JsValue::from(3)],
++                &mut context,
++                &mut keys,
++            )
++            .is_none(),
++            "mutated Math.imul must miss the small scalar plan"
++        );
++    }
++
++    #[test]
++    fn math_imul_pristine_cache_invalidates_on_mutation() {
++        math_imul_mutation_case("Math.imul = () => 99;", Some(99));
++        math_imul_mutation_case("globalThis.Math = { imul: () => 99 };", Some(99));
++        math_imul_mutation_case("delete Math.imul;", None);
++    }
++
++    #[test]
++    fn small_scalar_construct_plan_builds_base_class_instance() {
++        small_test_reset();
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                globalThis.__ksBoaClass = class BoaClass {
++                    constructor(a, b) {
++                        this.a = a;
++                        this.b = b;
++                    }
++                };
++                "#,
++            ))
++            .expect("setup should evaluate");
++        let ctor = eval_obj(&mut context, "__ksBoaClass");
++        let instance = ctor
++            .ks_try_construct_small_scalar_plan(
++                &[JsValue::from(3), JsValue::from(4)],
++                &mut context,
++            )
++            .expect("BoaClass construct plan should hit");
++        let a_key = PropertyKey::from(crate::js_string!("a"));
++        let b_key = PropertyKey::from(crate::js_string!("b"));
++        for (key, expected) in [(&a_key, 3), (&b_key, 4)] {
++            let desc = instance.get_property(key).expect("own property descriptor");
++            assert!(desc.is_data_descriptor());
++            assert_eq!(desc.writable(), Some(true));
++            assert_eq!(desc.enumerable(), Some(true));
++            assert_eq!(desc.configurable(), Some(true));
++            assert_eq!(desc.value().and_then(JsValue::as_integer32), Some(expected));
++        }
++        let proto = ctor
++            .get_property(&PropertyKey::String(PROTOTYPE))
++            .expect("ctor prototype")
++            .value()
++            .and_then(JsValue::as_object)
++            .expect("ctor prototype is an object");
++        assert!(JsObject::equals(
++            &instance.prototype().expect("instance prototype"),
++            &proto
++        ));
++        context
++            .global_object()
++            .set(
++                crate::js_string!("__ksInst"),
++                JsValue::from(instance),
++                false,
++                &mut context,
++            )
++            .expect("store instance");
++        let checks = context
++            .eval(Source::from_bytes(
++                "__ksInst instanceof __ksBoaClass && \
++                 Object.getPrototypeOf(__ksInst) === __ksBoaClass.prototype && \
++                 Object.keys(__ksInst).join(',') === 'a,b'",
++            ))
++            .expect("checks should evaluate");
++        assert_eq!(checks.as_boolean(), Some(true));
++    }
++
++    #[test]
++    fn small_scalar_plan_rejects_class_constructor_call_without_new() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                globalThis.__ksNoNew = class BoaClass {
++                    constructor(a, b) {
++                        this.a = a;
++                        this.b = b;
++                    }
++                };
++                "#,
++            ))
++            .expect("setup should evaluate");
++        let ctor = eval_obj(&mut context, "__ksNoNew");
++        let err = context
++            .eval(Source::from_bytes("__ksNoNew(1, 2)"))
++            .expect_err("class constructor call must throw");
++        assert!(
++            err.to_string()
++                .contains("class constructor cannot be invoked without 'new'"),
++            "unexpected error: {err}"
++        );
++        assert!(
++            ctor.call_fast(
++                &JsValue::undefined(),
++                &[JsValue::from(1), JsValue::from(2)],
++                &mut context,
++            )
++            .is_err(),
++            "host call_fast must still throw for a class constructor"
++        );
++    }
++
++    #[test]
++    fn small_scalar_construct_plan_bails_on_prototype_setter() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                globalThis.__ksSetterHits = 0;
++                globalThis.__ksSetterValue = 0;
++                globalThis.__ksSetterClass = class S {
++                    set a(v) {
++                        globalThis.__ksSetterHits = (globalThis.__ksSetterHits + 1) | 0;
++                        globalThis.__ksSetterValue = v;
++                    }
++                    constructor(a) {
++                        this.a = a;
++                    }
++                };
++                "#,
++            ))
++            .expect("setup should evaluate");
++        let ctor = eval_obj(&mut context, "__ksSetterClass");
++        assert!(ctor
++            .ks_try_construct_small_scalar_plan(&[JsValue::from(7)], &mut context)
++            .is_none());
++        let hits = context
++            .eval(Source::from_bytes("globalThis.__ksSetterHits"))
++            .expect("hits should evaluate");
++        assert_eq!(hits.as_integer32(), Some(0));
++        context
++            .eval(Source::from_bytes("new __ksSetterClass(7);"))
++            .expect("normal construct should evaluate");
++        let hits = context
++            .eval(Source::from_bytes("globalThis.__ksSetterHits"))
++            .expect("hits should evaluate");
++        assert_eq!(hits.as_integer32(), Some(1));
++        let value = context
++            .eval(Source::from_bytes("globalThis.__ksSetterValue"))
++            .expect("value should evaluate");
++        assert_eq!(value.as_integer32(), Some(7));
++    }
++
++    fn construct_proto_cache_setter_case(mutate: &str) {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                globalThis.__ksCacheClass = class CacheClass {
++                    constructor(a, b) {
++                        this.a = a;
++                        this.b = b;
++                    }
++                };
++                "#,
++            ))
++            .expect("setup should evaluate");
++        let ctor = eval_obj(&mut context, "__ksCacheClass");
++        assert!(ctor
++            .ks_try_construct_small_scalar_plan(
++                &[JsValue::from(3), JsValue::from(4)],
++                &mut context,
++            )
++            .is_some());
++        assert!(ctor
++            .ks_try_construct_small_scalar_plan(
++                &[JsValue::from(5), JsValue::from(6)],
++                &mut context,
++            )
++            .is_some());
++        let cached = CONSTRUCT_PROTO_CACHE.with(Cell::get);
++        assert_eq!(cached.hop_count, 2);
++        assert_eq!(cached.epoch, boa_gc::sweep_epoch());
++        context
++            .eval(Source::from_bytes(mutate))
++            .expect("mutation should evaluate");
++        assert!(
++            ctor.ks_try_construct_small_scalar_plan(
++                &[JsValue::from(7), JsValue::from(8)],
++                &mut context,
++            )
++            .is_none(),
++            "mutated prototype must miss the construct cache"
++        );
++    }
++
++    #[test]
++    fn small_scalar_construct_proto_cache_invalidates_on_setter() {
++        construct_proto_cache_setter_case(
++            "Object.defineProperty(__ksCacheClass.prototype, 'a', { set(v) {} });",
++        );
++        construct_proto_cache_setter_case(
++            "Object.defineProperty(Object.prototype, 'b', { set(v) {} });",
++        );
++    }
++
++    #[test]
++    fn export_small_plan_pure_functions() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict";
++                globalThis.__ksExportPure = {
++                    fn1(x) {
++                        return (x * 3 + 1) | 0;
++                    },
++                    fn2(a, b) {
++                        return (a + b * 2) | 0;
++                    },
++                    fn3(a, b, s) {
++                        return (a + b + s.length) | 0;
++                    },
++                    boaSum5(a, b, c, d, e) {
++                        return (a * 2 + b * 3 + c * 5 + d * 7 + e * 11) | 0;
++                    },
++                };
++                "#,
++            ))
++            .expect("setup should evaluate");
++        for name in ["fn1", "fn2", "fn3", "boaSum5"] {
++            let function = eval_obj(&mut context, &format!("__ksExportPure.{name}"));
++            let plan = function
++                .ks_export_small_scalar_plan(&mut context)
++                .unwrap_or_else(|| panic!("{name} should export"));
++            assert_eq!(plan.flags, 0, "{name} flags");
++            assert_eq!(plan.prop_count, 0, "{name} prop_count");
++            assert_eq!(plan.str_count, 0, "{name} str_count");
++            assert!(plan.env_obj.is_none(), "{name} env_obj");
++            assert!(plan.step_count > 0, "{name} steps");
++        }
++    }
++
++    #[test]
++    fn export_small_plan_this_and_mutating_methods() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict";
++                globalThis.__ksExportMethods = {
++                    total() {
++                        return (this.a * 5 + this.b * 2) | 0;
++                    },
++                    add(x) {
++                        this.acc = (this.acc + x) & 0xffff;
++                        return this.acc;
++                    },
++                };
++                "#,
++            ))
++            .expect("setup should evaluate");
++        let total = eval_obj(&mut context, "__ksExportMethods.total");
++        let plan = total
++            .ks_export_small_scalar_plan(&mut context)
++            .expect("total should export");
++        assert_eq!(plan.flags, EXPORT_PLAN_USES_THIS);
++        assert_eq!(plan.prop_count, 2);
++        assert!(plan.prop_names[0].as_ref().is_some_and(|p| p == "a"));
++        assert!(plan.prop_names[1].as_ref().is_some_and(|p| p == "b"));
++        assert!(plan.env_obj.is_none());
++
++        let add = eval_obj(&mut context, "__ksExportMethods.add");
++        let plan = add
++            .ks_export_small_scalar_plan(&mut context)
++            .expect("add should export");
++        assert_eq!(
++            plan.flags,
++            EXPORT_PLAN_USES_THIS | EXPORT_PLAN_MUTATES_STATE
++        );
++        assert_eq!(plan.prop_count, 1);
++        assert!(plan.prop_names[0].as_ref().is_some_and(|p| p == "acc"));
++        assert!(plan.env_obj.is_none());
++    }
++
++    #[test]
++    fn export_small_plan_env_obj_and_accessors() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict";
++                globalThis.__ksExportAccessors = (() => {
++                    const state = { base: 5, calls: 0 };
++                    return {
++                        state,
++                        target: {
++                            get next() {
++                                state.calls = (state.calls + 1) & 0xffff;
++                                return (state.base + state.calls) | 0;
++                            },
++                            set next(v) {
++                                state.base = v & 0xffff;
++                            },
++                        },
++                        label: {
++                            get label() {
++                                return "v" + (state.base & 7);
++                            },
++                            set label(v) {
++                                state.base = v | 0;
++                            },
++                        },
++                    };
++                })();
++                "#,
++            ))
++            .expect("setup should evaluate");
++        let state = eval_obj(&mut context, "__ksExportAccessors.state");
++        for (object_expr, prop, kind) in [
++            ("__ksExportAccessors.target", "next", "get"),
++            ("__ksExportAccessors.target", "next", "set"),
++            ("__ksExportAccessors.label", "label", "get"),
++            ("__ksExportAccessors.label", "label", "set"),
++        ] {
++            let source =
++                format!(r#"Object.getOwnPropertyDescriptor({object_expr}, "{prop}").{kind}"#);
++            let accessor = eval_obj(&mut context, &source);
++            let plan = accessor
++                .ks_export_small_scalar_plan(&mut context)
++                .unwrap_or_else(|| panic!("{object_expr}.{prop} {kind} should export"));
++            assert_ne!(plan.flags & EXPORT_PLAN_USES_ENV_OBJ, 0);
++            let env_obj = plan.env_obj.expect("env_obj should be set");
++            assert!(JsObject::equals(&env_obj, &state));
++            if prop == "label" && kind == "get" {
++                assert_eq!(plan.str_count, 1);
++                assert!(plan.str_consts[0].as_ref().is_some_and(|s| s == "v"));
++            }
++        }
++    }
++
++    #[test]
++    fn export_small_plan_pingpong_cb() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict";
++                globalThis.__ksExportPing = (() => {
++                    const evt = { id: 4 };
++                    return {
++                        evt,
++                        cb: (e, scale) => {
++                            const same = e === evt ? 1 : 0;
++                            return (Math.imul(e.id, scale) + same) | 0;
++                        },
++                    };
++                })();
++                "#,
++            ))
++            .expect("setup should evaluate");
++        let evt = eval_obj(&mut context, "__ksExportPing.evt");
++        let cb = eval_obj(&mut context, "__ksExportPing.cb");
++        let plan = cb
++            .ks_export_small_scalar_plan(&mut context)
++            .expect("cb should export");
++        assert_eq!(
++            plan.flags,
++            EXPORT_PLAN_USES_ENV_OBJ | EXPORT_PLAN_USES_MATH | EXPORT_PLAN_ENV_IMMUTABLE
++        );
++        assert!(plan
++            .env_obj
++            .as_ref()
++            .is_some_and(|obj| JsObject::equals(obj, &evt)));
++        context
++            .eval(Source::from_bytes("Math.imul = () => 99;"))
++            .expect("mutation should evaluate");
++        assert!(
++            cb.ks_export_small_scalar_plan(&mut context).is_none(),
++            "mutated Math.imul must reject export"
++        );
++    }
++
++    #[test]
++    fn export_small_plan_env_immutability_flag() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict";
++                globalThis.__ksExportImmutable = {
++                    constCb: (() => {
++                        const evt = { id: 1 };
++                        return (e) => (e === evt ? 1 : 0);
++                    })(),
++                    letCb: (() => {
++                        let evt = { id: 1 };
++                        return (e) => (e === evt ? 1 : 0);
++                    })(),
++                };
++                "#,
++            ))
++            .expect("setup should evaluate");
++        let const_cb = eval_obj(&mut context, "__ksExportImmutable.constCb");
++        let plan = const_cb
++            .ks_export_small_scalar_plan(&mut context)
++            .expect("const capture should export");
++        assert_ne!(plan.flags & EXPORT_PLAN_ENV_IMMUTABLE, 0);
++        let let_cb = eval_obj(&mut context, "__ksExportImmutable.letCb");
++        let plan = let_cb
++            .ks_export_small_scalar_plan(&mut context)
++            .expect("let capture should export");
++        assert_eq!(plan.flags & EXPORT_PLAN_ENV_IMMUTABLE, 0);
++        assert!(ks_math_imul_pristine(&context));
++        context
++            .eval(Source::from_bytes("Math.imul = () => 0;"))
++            .expect("mutation should evaluate");
++        assert!(!ks_math_imul_pristine(&context));
++    }
++
++    #[test]
++    fn export_small_plan_rejects_unsafe() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                "use strict";
++                globalThis.__ksExportUnsafe = (() => {
++                    let x = 0;
++                    const inc = () => {
++                        x = x + 1;
++                        return x;
++                    };
++                    const prim = 5;
++                    const primFn = () => (prim + 1) | 0;
++                    return {
++                        inc,
++                        primFn,
++                        loop(n) {
++                            let s = 0;
++                            for (let i = 0; i < n; i = i + 1) {
++                                s = (s + i) | 0;
++                            }
++                            return s;
++                        },
++                        Klass: class Klass {
++                            constructor(a) {
++                                this.a = a;
++                            }
++                        },
++                    };
++                })();
++                "#,
++            ))
++            .expect("setup should evaluate");
++        let klass = eval_obj(&mut context, "__ksExportUnsafe.Klass");
++        assert!(
++            klass.ks_export_small_scalar_plan(&mut context).is_none(),
++            "class constructor must not export"
++        );
++        let inc = eval_obj(&mut context, "__ksExportUnsafe.inc");
++        assert!(
++            inc.ks_export_small_scalar_plan(&mut context).is_none(),
++            "lexical binding write must not export"
++        );
++        let loop_fn = eval_obj(&mut context, "__ksExportUnsafe.loop");
++        assert!(
++            loop_fn.ks_export_small_scalar_plan(&mut context).is_none(),
++            "backward jump must not export"
++        );
++        let prim_fn = eval_obj(&mut context, "__ksExportUnsafe.primFn");
++        assert!(
++            prim_fn.ks_export_small_scalar_plan(&mut context).is_none(),
++            "primitive capture must not export"
++        );
++    }
++
++    #[test]
++    fn export_small_ctor_plan_base_class() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                globalThis.__ksExportCtor = class BoaClass {
++                    constructor(a, b) {
++                        this.a = a;
++                        this.b = b;
++                    }
++                    total() {
++                        return (this.a * 5 + this.b * 2) | 0;
++                    }
++                };
++                "#,
++            ))
++            .expect("setup should evaluate");
++        let ctor = eval_obj(&mut context, "__ksExportCtor");
++        let plan = ctor
++            .ks_export_small_ctor_plan(&mut context)
++            .expect("base class constructor should export");
++        assert_eq!(
++            plan.flags,
++            EXPORT_PLAN_USES_THIS | EXPORT_PLAN_MUTATES_STATE | EXPORT_PLAN_IS_CLASS_CTOR
++        );
++        assert_eq!(plan.prop_count, 2);
++        assert!(plan.prop_names[0].as_ref().is_some_and(|p| p == "a"));
++        assert!(plan.prop_names[1].as_ref().is_some_and(|p| p == "b"));
++        let proto = ctor
++            .get_property(&PropertyKey::String(PROTOTYPE))
++            .expect("ctor prototype")
++            .value()
++            .and_then(JsValue::as_object)
++            .expect("ctor prototype is an object");
++        assert!(plan
++            .env_obj
++            .as_ref()
++            .is_some_and(|obj| JsObject::equals(obj, &proto)));
++        assert!(
++            ctor.ks_export_small_scalar_plan(&mut context).is_none(),
++            "class constructor must still not export a scalar call plan"
++        );
++    }
++
++    #[test]
++    fn export_small_ctor_plan_rejects_unsafe() {
++        let mut context = Context::builder().build().expect("context should build");
++        context
++            .eval(Source::from_bytes(
++                r#"
++                globalThis.__ksCtorUnsafe = (() => {
++                    class Base {
++                        constructor(a) {
++                            this.a = a;
++                        }
++                    }
++                    class Sub extends Base {}
++                    class SetterClass {
++                        constructor(a) {
++                            this.a = a;
++                        }
++                        set a(v) {}
++                    }
++                    class ReturnObj {
++                        constructor() {
++                            return { x: 1 };
++                        }
++                    }
++                    class ReturnNum {
++                        constructor() {
++                            return 1;
++                        }
++                    }
++                    function Foo(a) {
++                        this.a = a;
++                    }
++                    return { Base, Sub, SetterClass, ReturnObj, ReturnNum, Foo };
++                })();
++                "#,
++            ))
++            .expect("setup should evaluate");
++        for name in ["Sub", "SetterClass", "ReturnObj", "ReturnNum", "Foo"] {
++            let ctor = eval_obj(&mut context, &format!("__ksCtorUnsafe.{name}"));
++            assert!(
++                ctor.ks_export_small_ctor_plan(&mut context).is_none(),
++                "{name} must not export a constructor plan"
++            );
++        }
++    }
++}

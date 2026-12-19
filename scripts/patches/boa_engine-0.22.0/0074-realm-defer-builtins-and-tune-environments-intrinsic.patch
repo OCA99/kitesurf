@@ -1,0 +1,2662 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 13:48:12 +0000
+Subject: [PATCH] realm: defer builtins and tune environments/intrinsics
+
+- Defer Math, Object and Function builtins through lazy bindings and intrinsic hooks.
+- Build global bindings in bulk and streamline environment/binding lookup paths.
+- Store private environments as persistent nodes and update declarative bindings in one borrow.
+---
+ src/builtins/mod.rs                           | 490 ++++++++++++------
+ src/context/intrinsics.rs                     | 138 +++--
+ src/environments/mod.rs                       |   2 +-
+ .../runtime/declarative/function.rs           |  76 ++-
+ src/environments/runtime/declarative/mod.rs   | 379 +++++++++++++-
+ src/environments/runtime/declarative/tests.rs | 260 ++++++++++
+ src/environments/runtime/mod.rs               | 258 ++++++---
+ src/object/internal_methods/global.rs         |  14 +
+ src/object/internal_methods/lazy_object.rs    |  54 ++
+ src/realm.rs                                  | 128 +++++
+ 10 files changed, 1486 insertions(+), 313 deletions(-)
+ create mode 100644 src/object/internal_methods/lazy_object.rs
+
+diff --git a/src/builtins/mod.rs b/src/builtins/mod.rs
+index 4f978c3..0e294e4 100644
+--- a/src/builtins/mod.rs
++++ b/src/builtins/mod.rs
+@@ -115,7 +115,10 @@ use crate::{
+         Intrinsics, LazyGroup, LazyInitGuard, StandardConstructor, StandardConstructors,
+     },
+     js_string,
+-    object::{JsObject, shape::property_table::PropertyTableInner},
++    object::{
++        JsObject,
++        shape::{property_table::PropertyTableInner, slot::SlotAttributes},
++    },
+     property::{Attribute, PropertyDescriptor, PropertyKey},
+     realm::{GlobalObjectData, Realm},
+ };
+@@ -373,26 +376,6 @@ fn define_global_value_binding(
+     )
+ }
+
+-/// Defines an eager builtin global binding on `global_object`.
+-#[inline(never)]
+-fn define_eager_global(
+-    context: &mut Context,
+-    global_object: &JsObject,
+-    name: JsString,
+-    value_fn: fn(&Intrinsics) -> JsObject,
+-    attr: Attribute,
+-    fresh: bool,
+-) -> JsResult<()> {
+-    define_global_binding(
+-        global_object,
+-        context,
+-        name,
+-        value_fn(context.intrinsics()),
+-        attr,
+-        fresh,
+-    )
+-}
+-
+ /// Defines a deferred builtin global binding on `global_object`.
+ #[inline(never)]
+ fn define_deferred_global(
+@@ -430,22 +413,141 @@ fn define_deferred_global(
+     )
+ }
+
+-#[inline(always)]
+-fn eager_global_binding<B: BuiltInObject>(
+-    context: &mut Context,
+-    global_object: &JsObject,
+-    fresh: bool,
+-) -> JsResult<()> {
+-    define_eager_global(context, global_object, B::NAME, B::get, B::ATTRIBUTE, fresh)
++/// Fills the global object's bindings, either into a fresh property table or one by one.
++enum GlobalBindings {
++    Fresh {
++        table: PropertyTableInner,
++        storage: Vec<JsValue>,
++        lazy: bool,
++    },
++    Fallback {
++        fresh: bool,
++    },
+ }
+
+-#[inline(always)]
+-fn deferred_global_binding<B: BuiltInObject>(
+-    context: &mut Context,
+-    global_object: &JsObject,
+-    fresh: bool,
+-) -> JsResult<()> {
+-    define_deferred_global(context, global_object, B::NAME, B::get, B::ATTRIBUTE, fresh)
++impl GlobalBindings {
++    /// Appends one entry to a fresh table with its final slot attributes.
++    #[inline]
++    fn push_fresh(
++        table: &mut PropertyTableInner,
++        storage: &mut Vec<JsValue>,
++        key: PropertyKey,
++        value: JsValue,
++        attr: Attribute,
++        not_cacheable: bool,
++    ) {
++        let mut attributes = SlotAttributes::from_bits_truncate(attr.bits());
++        if not_cacheable {
++            attributes |= SlotAttributes::NOT_CACHEABLE;
++        }
++        table.insert(key, attributes);
++        storage.push(value);
++    }
++
++    #[inline]
++    fn constant(
++        &mut self,
++        context: &mut Context,
++        global_object: &JsObject,
++        name: JsString,
++        value: JsValue,
++        attr: Attribute,
++    ) -> JsResult<()> {
++        match self {
++            Self::Fresh { table, storage, .. } => {
++                Self::push_fresh(table, storage, PropertyKey::from(name), value, attr, false);
++                Ok(())
++            }
++            Self::Fallback { fresh } => {
++                define_global_value_binding(global_object, context, name, value, attr, *fresh)
++            }
++        }
++    }
++
++    #[inline]
++    fn eager<B: BuiltInObject>(
++        &mut self,
++        context: &mut Context,
++        global_object: &JsObject,
++    ) -> JsResult<()> {
++        match self {
++            Self::Fresh { table, storage, .. } => {
++                let value = B::get(context.intrinsics()).into();
++                Self::push_fresh(table, storage, PropertyKey::from(B::NAME), value, B::ATTRIBUTE, false);
++                Ok(())
++            }
++            Self::Fallback { fresh } => define_global_binding(
++                global_object,
++                context,
++                B::NAME,
++                B::get(context.intrinsics()),
++                B::ATTRIBUTE,
++                *fresh,
++            ),
++        }
++    }
++
++    #[inline]
++    fn deferred<B: BuiltInObject>(
++        &mut self,
++        context: &mut Context,
++        global_object: &JsObject,
++    ) -> JsResult<()> {
++        match self {
++            Self::Fresh {
++                table,
++                storage,
++                lazy,
++            } => {
++                let (value, not_cacheable) = if *lazy {
++                    (JsValue::undefined(), true)
++                } else {
++                    (B::get(context.intrinsics()).into(), false)
++                };
++                Self::push_fresh(
++                    table,
++                    storage,
++                    PropertyKey::from(B::NAME),
++                    value,
++                    B::ATTRIBUTE,
++                    not_cacheable,
++                );
++                Ok(())
++            }
++            Self::Fallback { fresh } => define_deferred_global(
++                context,
++                global_object,
++                B::NAME,
++                B::get,
++                B::ATTRIBUTE,
++                *fresh,
++            ),
++        }
++    }
++
++    /// Writes a completed fresh table onto the global object in one shape update.
++    #[inline(never)]
++    fn finish(self, global_object: &JsObject) {
++        if let Self::Fresh { table, storage, .. } = self {
++            let mut borrowed = global_object.borrow_mut();
++            let properties = borrowed.properties_mut();
++            let unique = properties.shape.as_unique().expect("fresh global shape is unique");
++            let prototype = unique.prototype();
++            unique.override_internal(table, prototype);
++            properties.storage = storage;
++        }
++    }
++}
++
++/// Whether `global_object` is an empty unique-shape object that can take the table directly.
++#[inline]
++fn can_build_fresh_global(global_object: &JsObject) -> bool {
++    if !(global_object.is_ordinary() || global_object.is::<GlobalObjectData>()) {
++        return false;
++    }
++    let borrowed = global_object.borrow();
++    let properties = borrowed.properties();
++    properties.storage.is_empty() && properties.extensible() && properties.shape.as_unique().is_some()
+ }
+
+ /// [`CanonicalizeKeyedCollectionKey ( key )`][spec]
+@@ -494,56 +596,18 @@ impl Realm {
+     /// [spec]: https://tc39.es/ecma262/#sec-createintrinsics
+     #[inline(never)]
+     pub(crate) fn initialize(&self) {
+-        // Out-of-line phases keep the wasm small and low-spill.
+-        self.reserve_builtin_properties();
+-        self.init_foundation_builtins();
+-        self.init_text_and_numeric_builtins();
+-        self.init_symbol_and_error_builtins();
+         // A host-provided global object has no lazy property hook, so it keeps
+         // the eager initialization of every builtin group.
+         if !self.lazy_globals_enabled() {
+             for group in LazyGroup::ALL {
+                 self.ensure_group(group);
+             }
++        } else {
++            #[cfg(ks_boa_counts)]
++            crate::ks_counts::intrinsics(2);
+         }
+     }
+
+-    /// Preallocates the intrinsic objects their initializers fill one property at a time.
+-    #[inline(never)]
+-    fn reserve_builtin_properties(&self) {
+-        let intrinsics = self.intrinsics();
+-        let objects = intrinsics.objects();
+-        let math = 44
+-            + if cfg!(feature = "float16") { 1 } else { 0 }
+-            + if cfg!(feature = "xsum") { 1 } else { 0 };
+-        reserve_object_properties(&objects.math(), math);
+-        reserve_object_properties(&objects.json(), 5);
+-        reserve_object_properties(&intrinsics.constructors().function().prototype(), 2);
+-        reserve_object_properties(&objects.throw_type_error(), 2);
+-    }
+-
+-    #[inline(never)]
+-    fn init_foundation_builtins(&self) {
+-        init_intrinsic::<BuiltInFunctionObject>(self);
+-        init_intrinsic::<OrdinaryObject>(self);
+-        init_intrinsic::<Math>(self);
+-        init_intrinsic::<Json>(self);
+-        init_intrinsic::<Array>(self);
+-    }
+-
+-    #[inline(never)]
+-    fn init_text_and_numeric_builtins(&self) {
+-        init_intrinsic::<ParseInt>(self);
+-        init_intrinsic::<ParseFloat>(self);
+-        init_intrinsic::<Number>(self);
+-        init_intrinsic::<String>(self);
+-    }
+-
+-    #[inline(never)]
+-    fn init_symbol_and_error_builtins(&self) {
+-        init_intrinsic::<ThrowTypeError>(self);
+-    }
+-
+     #[inline(never)]
+     fn init_async_and_generator_builtins(&self) {
+         init_intrinsic::<Generator>(self);
+@@ -658,6 +722,42 @@ fn init_numeric_globals_group(realm: &Realm) {
+     init_intrinsic::<Eval>(realm);
+     init_intrinsic::<IsFinite>(realm);
+     init_intrinsic::<IsNaN>(realm);
++    init_intrinsic::<ParseInt>(realm);
++    init_intrinsic::<ParseFloat>(realm);
++}
++
++#[cold]
++#[inline(never)]
++fn init_json_group(realm: &Realm) {
++    reserve_object_properties(&realm.intrinsics().objects().json(), 5);
++    init_intrinsic::<Json>(realm);
++}
++
++#[cold]
++#[inline(never)]
++fn init_function_group(realm: &Realm) {
++    let intrinsics = realm.intrinsics();
++    reserve_object_properties(&intrinsics.constructors().function().prototype(), 2);
++    let throw_type_error = intrinsics.objects().throw_type_error();
++    reserve_object_properties(&throw_type_error, 2);
++    init_intrinsic::<ThrowTypeError>(realm);
++    init_intrinsic::<BuiltInFunctionObject>(realm);
++}
++
++#[cold]
++#[inline(never)]
++fn init_object_group(realm: &Realm) {
++    init_intrinsic::<OrdinaryObject>(realm);
++}
++
++#[cold]
++#[inline(never)]
++fn init_math_group(realm: &Realm) {
++    let math = 44
++        + if cfg!(feature = "float16") { 1 } else { 0 }
++        + if cfg!(feature = "xsum") { 1 } else { 0 };
++    reserve_object_properties(&realm.intrinsics().objects().math(), math);
++    init_intrinsic::<Math>(realm);
+ }
+
+ #[cold]
+@@ -770,6 +870,8 @@ fn init_float64_typed_array(realm: &Realm) {
+ #[inline(never)]
+ pub(crate) fn init_lazy_group(realm: &Realm, group: LazyGroup) {
+     match group {
++        LazyGroup::Function => init_function_group(realm),
++        LazyGroup::Object => init_object_group(realm),
+         LazyGroup::TypedArrayBase => init_shared_typed_array_builtins(realm),
+         LazyGroup::TypedFloat32Array => init_float32_typed_array(realm),
+         LazyGroup::TypedFloat64Array => init_float64_typed_array(realm),
+@@ -786,6 +888,11 @@ pub(crate) fn init_lazy_group(realm: &Realm, group: LazyGroup) {
+         LazyGroup::Iterators => init_iterators_group(realm),
+         LazyGroup::Primitives => init_primitives_group(realm),
+         LazyGroup::Optional => init_optional_group(realm),
++        LazyGroup::Array => init_intrinsic::<Array>(realm),
++        LazyGroup::Number => init_intrinsic::<Number>(realm),
++        LazyGroup::String => init_intrinsic::<String>(realm),
++        LazyGroup::Json => init_json_group(realm),
++        LazyGroup::Math => init_math_group(realm),
+     }
+ }
+
+@@ -798,6 +905,46 @@ pub(crate) struct LazyGlobal {
+
+ /// Deferred global bindings, indexed by their bit in the realm's unresolved mask.
+ pub(crate) static LAZY_GLOBALS: &[LazyGlobal] = &[
++    LazyGlobal {
++        name: "Function",
++        group: LazyGroup::Function,
++        value: <BuiltInFunctionObject as IntrinsicObject>::get,
++    },
++    LazyGlobal {
++        name: "Object",
++        group: LazyGroup::Object,
++        value: <OrdinaryObject as IntrinsicObject>::get,
++    },
++    LazyGlobal {
++        name: "JSON",
++        group: LazyGroup::Json,
++        value: <Json as IntrinsicObject>::get,
++    },
++    LazyGlobal {
++        name: "Array",
++        group: LazyGroup::Array,
++        value: <Array as IntrinsicObject>::get,
++    },
++    LazyGlobal {
++        name: "Number",
++        group: LazyGroup::Number,
++        value: <Number as IntrinsicObject>::get,
++    },
++    LazyGlobal {
++        name: "String",
++        group: LazyGroup::String,
++        value: <String as IntrinsicObject>::get,
++    },
++    LazyGlobal {
++        name: "parseInt",
++        group: LazyGroup::NumericGlobals,
++        value: <ParseInt as IntrinsicObject>::get,
++    },
++    LazyGlobal {
++        name: "parseFloat",
++        group: LazyGroup::NumericGlobals,
++        value: <ParseFloat as IntrinsicObject>::get,
++    },
+     LazyGlobal {
+         name: "Proxy",
+         group: LazyGroup::Proxy,
+@@ -1058,6 +1205,11 @@ pub(crate) static LAZY_GLOBALS: &[LazyGlobal] = &[
+         group: LazyGroup::Optional,
+         value: <temporal::Temporal as IntrinsicObject>::get,
+     },
++    LazyGlobal {
++        name: "Math",
++        group: LazyGroup::Math,
++        value: <Math as IntrinsicObject>::get,
++    },
+ ];
+
+ /// Returns the deferred global entry and bit index of `key`, if any.
+@@ -1086,161 +1238,167 @@ pub(crate) fn set_default_global_bindings(context: &mut Context) -> JsResult<()>
+     // Bind the shells of the lazy builtins without initializing their groups.
+     let _guard = LazyInitGuard::suppress();
+     let global_object = context.global_object();
+-    let fresh = (global_object.is_ordinary() || global_object.is::<GlobalObjectData>())
+-        && reserve_object_properties(&global_object, global_property_capacity());
+-    define_global_constants(&global_object, context, fresh)?;
+-    define_core_global_bindings(&global_object, context, fresh)?;
+-    define_type_global_bindings(&global_object, context, fresh)?;
+-    define_uri_and_weak_global_bindings(&global_object, context, fresh)?;
++    let capacity = global_property_capacity();
++    let mut bindings = if can_build_fresh_global(&global_object) {
++        GlobalBindings::Fresh {
++            table: PropertyTableInner::with_capacity(capacity),
++            storage: Vec::with_capacity(capacity),
++            lazy: context.realm().lazy_globals_enabled(),
++        }
++    } else {
++        GlobalBindings::Fallback { fresh: false }
++    };
++    define_global_constants(&mut bindings, context, &global_object)?;
++    define_core_global_bindings(&mut bindings, context, &global_object)?;
++    define_type_global_bindings(&mut bindings, context, &global_object)?;
++    define_uri_and_weak_global_bindings(&mut bindings, context, &global_object)?;
+     #[cfg(any(feature = "annex-b", feature = "intl", feature = "temporal"))]
+-    define_optional_global_bindings(&global_object, context, fresh)?;
++    define_optional_global_bindings(&mut bindings, context, &global_object)?;
++    bindings.finish(&global_object);
+     Ok(())
+ }
+
+ #[inline(never)]
+ fn define_global_constants(
+-    global_object: &JsObject,
++    bindings: &mut GlobalBindings,
+     context: &mut Context,
+-    fresh: bool,
++    global_object: &JsObject,
+ ) -> JsResult<()> {
+-    define_global_value_binding(
+-        global_object,
++    let global_this = context.realm().global_this().clone().into();
++    bindings.constant(
+         context,
++        global_object,
+         js_string!("globalThis"),
+-        context.realm().global_this().clone().into(),
++        global_this,
+         Attribute::WRITABLE | Attribute::CONFIGURABLE,
+-        fresh,
+     )?;
+-    define_global_value_binding(
+-        global_object,
++    bindings.constant(
+         context,
++        global_object,
+         js_string!("Infinity"),
+         JsValue::new(f64::INFINITY),
+         Attribute::empty(),
+-        fresh,
+     )?;
+-    define_global_value_binding(
+-        global_object,
++    bindings.constant(
+         context,
++        global_object,
+         js_string!("NaN"),
+         JsValue::new(f64::NAN),
+         Attribute::empty(),
+-        fresh,
+     )?;
+-    define_global_value_binding(
+-        global_object,
++    bindings.constant(
+         context,
++        global_object,
+         js_string!("undefined"),
+         JsValue::undefined(),
+         Attribute::empty(),
+-        fresh,
+     )?;
+     Ok(())
+ }
+
+ #[inline(never)]
+ fn define_core_global_bindings(
+-    global_object: &JsObject,
++    bindings: &mut GlobalBindings,
+     context: &mut Context,
+-    fresh: bool,
++    global_object: &JsObject,
+ ) -> JsResult<()> {
+-    eager_global_binding::<BuiltInFunctionObject>(context, global_object, fresh)?;
+-    eager_global_binding::<OrdinaryObject>(context, global_object, fresh)?;
+-    eager_global_binding::<Math>(context, global_object, fresh)?;
+-    eager_global_binding::<Json>(context, global_object, fresh)?;
+-    eager_global_binding::<Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Proxy>(context, global_object, fresh)?;
+-    deferred_global_binding::<ArrayBuffer>(context, global_object, fresh)?;
+-    deferred_global_binding::<SharedArrayBuffer>(context, global_object, fresh)?;
+-    deferred_global_binding::<BigInt>(context, global_object, fresh)?;
+-    deferred_global_binding::<Boolean>(context, global_object, fresh)?;
+-    deferred_global_binding::<Date>(context, global_object, fresh)?;
+-    deferred_global_binding::<DataView>(context, global_object, fresh)?;
+-    deferred_global_binding::<Map>(context, global_object, fresh)?;
+-    deferred_global_binding::<IsFinite>(context, global_object, fresh)?;
+-    deferred_global_binding::<IsNaN>(context, global_object, fresh)?;
+-    eager_global_binding::<ParseInt>(context, global_object, fresh)?;
+-    eager_global_binding::<ParseFloat>(context, global_object, fresh)?;
+-    eager_global_binding::<Number>(context, global_object, fresh)?;
+-    deferred_global_binding::<Eval>(context, global_object, fresh)?;
+-    deferred_global_binding::<Set>(context, global_object, fresh)?;
+-    eager_global_binding::<String>(context, global_object, fresh)?;
++    bindings.deferred::<BuiltInFunctionObject>(context, global_object)?;
++    bindings.deferred::<OrdinaryObject>(context, global_object)?;
++    bindings.deferred::<Math>(context, global_object)?;
++    bindings.deferred::<Json>(context, global_object)?;
++    bindings.deferred::<Array>(context, global_object)?;
++    bindings.deferred::<Proxy>(context, global_object)?;
++    bindings.deferred::<ArrayBuffer>(context, global_object)?;
++    bindings.deferred::<SharedArrayBuffer>(context, global_object)?;
++    bindings.deferred::<BigInt>(context, global_object)?;
++    bindings.deferred::<Boolean>(context, global_object)?;
++    bindings.deferred::<Date>(context, global_object)?;
++    bindings.deferred::<DataView>(context, global_object)?;
++    bindings.deferred::<Map>(context, global_object)?;
++    bindings.deferred::<IsFinite>(context, global_object)?;
++    bindings.deferred::<IsNaN>(context, global_object)?;
++    bindings.deferred::<ParseInt>(context, global_object)?;
++    bindings.deferred::<ParseFloat>(context, global_object)?;
++    bindings.deferred::<Number>(context, global_object)?;
++    bindings.deferred::<Eval>(context, global_object)?;
++    bindings.deferred::<Set>(context, global_object)?;
++    bindings.deferred::<String>(context, global_object)?;
+     Ok(())
+ }
+
+ #[inline(never)]
+ fn define_type_global_bindings(
+-    global_object: &JsObject,
++    bindings: &mut GlobalBindings,
+     context: &mut Context,
+-    fresh: bool,
++    global_object: &JsObject,
+ ) -> JsResult<()> {
+-    deferred_global_binding::<RegExp>(context, global_object, fresh)?;
+-    deferred_global_binding::<BuiltinTypedArray>(context, global_object, fresh)?;
+-    deferred_global_binding::<Int8Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Uint8Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Uint8ClampedArray>(context, global_object, fresh)?;
+-    deferred_global_binding::<Int16Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Uint16Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Int32Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Uint32Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<BigInt64Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<BigUint64Array>(context, global_object, fresh)?;
++    bindings.deferred::<RegExp>(context, global_object)?;
++    bindings.deferred::<BuiltinTypedArray>(context, global_object)?;
++    bindings.deferred::<Int8Array>(context, global_object)?;
++    bindings.deferred::<Uint8Array>(context, global_object)?;
++    bindings.deferred::<Uint8ClampedArray>(context, global_object)?;
++    bindings.deferred::<Int16Array>(context, global_object)?;
++    bindings.deferred::<Uint16Array>(context, global_object)?;
++    bindings.deferred::<Int32Array>(context, global_object)?;
++    bindings.deferred::<Uint32Array>(context, global_object)?;
++    bindings.deferred::<BigInt64Array>(context, global_object)?;
++    bindings.deferred::<BigUint64Array>(context, global_object)?;
+     #[cfg(feature = "float16")]
+-    deferred_global_binding::<typed_array::Float16Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Float32Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Float64Array>(context, global_object, fresh)?;
+-    deferred_global_binding::<Symbol>(context, global_object, fresh)?;
+-    deferred_global_binding::<Error>(context, global_object, fresh)?;
+-    deferred_global_binding::<RangeError>(context, global_object, fresh)?;
+-    deferred_global_binding::<ReferenceError>(context, global_object, fresh)?;
+-    deferred_global_binding::<TypeError>(context, global_object, fresh)?;
+-    deferred_global_binding::<SyntaxError>(context, global_object, fresh)?;
+-    deferred_global_binding::<EvalError>(context, global_object, fresh)?;
+-    deferred_global_binding::<UriError>(context, global_object, fresh)?;
+-    deferred_global_binding::<AggregateError>(context, global_object, fresh)?;
+-    deferred_global_binding::<Reflect>(context, global_object, fresh)?;
+-    deferred_global_binding::<Promise>(context, global_object, fresh)?;
++    bindings.deferred::<typed_array::Float16Array>(context, global_object)?;
++    bindings.deferred::<Float32Array>(context, global_object)?;
++    bindings.deferred::<Float64Array>(context, global_object)?;
++    bindings.deferred::<Symbol>(context, global_object)?;
++    bindings.deferred::<Error>(context, global_object)?;
++    bindings.deferred::<RangeError>(context, global_object)?;
++    bindings.deferred::<ReferenceError>(context, global_object)?;
++    bindings.deferred::<TypeError>(context, global_object)?;
++    bindings.deferred::<SyntaxError>(context, global_object)?;
++    bindings.deferred::<EvalError>(context, global_object)?;
++    bindings.deferred::<UriError>(context, global_object)?;
++    bindings.deferred::<AggregateError>(context, global_object)?;
++    bindings.deferred::<Reflect>(context, global_object)?;
++    bindings.deferred::<Promise>(context, global_object)?;
+     Ok(())
+ }
+
+ #[inline(never)]
+ fn define_uri_and_weak_global_bindings(
+-    global_object: &JsObject,
++    bindings: &mut GlobalBindings,
+     context: &mut Context,
+-    fresh: bool,
++    global_object: &JsObject,
+ ) -> JsResult<()> {
+-    deferred_global_binding::<EncodeUri>(context, global_object, fresh)?;
+-    deferred_global_binding::<EncodeUriComponent>(context, global_object, fresh)?;
+-    deferred_global_binding::<DecodeUri>(context, global_object, fresh)?;
+-    deferred_global_binding::<DecodeUriComponent>(context, global_object, fresh)?;
+-    deferred_global_binding::<WeakRef>(context, global_object, fresh)?;
+-    deferred_global_binding::<WeakMap>(context, global_object, fresh)?;
+-    deferred_global_binding::<WeakSet>(context, global_object, fresh)?;
+-    deferred_global_binding::<IteratorConstructor>(context, global_object, fresh)?;
+-    deferred_global_binding::<Atomics>(context, global_object, fresh)?;
+-    deferred_global_binding::<FinalizationRegistry>(context, global_object, fresh)?;
++    bindings.deferred::<EncodeUri>(context, global_object)?;
++    bindings.deferred::<EncodeUriComponent>(context, global_object)?;
++    bindings.deferred::<DecodeUri>(context, global_object)?;
++    bindings.deferred::<DecodeUriComponent>(context, global_object)?;
++    bindings.deferred::<WeakRef>(context, global_object)?;
++    bindings.deferred::<WeakMap>(context, global_object)?;
++    bindings.deferred::<WeakSet>(context, global_object)?;
++    bindings.deferred::<IteratorConstructor>(context, global_object)?;
++    bindings.deferred::<Atomics>(context, global_object)?;
++    bindings.deferred::<FinalizationRegistry>(context, global_object)?;
+     Ok(())
+ }
+
+ #[cfg(any(feature = "annex-b", feature = "intl", feature = "temporal"))]
+ #[inline(never)]
+ fn define_optional_global_bindings(
+-    global_object: &JsObject,
++    bindings: &mut GlobalBindings,
+     context: &mut Context,
+-    fresh: bool,
++    global_object: &JsObject,
+ ) -> JsResult<()> {
+     #[cfg(feature = "annex-b")]
+     {
+-        deferred_global_binding::<escape::Escape>(context, global_object, fresh)?;
+-        deferred_global_binding::<escape::Unescape>(context, global_object, fresh)?;
++        bindings.deferred::<escape::Escape>(context, global_object)?;
++        bindings.deferred::<escape::Unescape>(context, global_object)?;
+     }
+
+     #[cfg(feature = "intl")]
+-    deferred_global_binding::<intl::Intl>(context, global_object, fresh)?;
++    bindings.deferred::<intl::Intl>(context, global_object)?;
+
+     #[cfg(feature = "temporal")]
+     {
+-        deferred_global_binding::<temporal::Temporal>(context, global_object, fresh)?;
++        bindings.deferred::<temporal::Temporal>(context, global_object)?;
+     }
+     Ok(())
+ }
+diff --git a/src/context/intrinsics.rs b/src/context/intrinsics.rs
+index c8e74c0..b975043 100644
+--- a/src/context/intrinsics.rs
++++ b/src/context/intrinsics.rs
+@@ -11,8 +11,11 @@ use crate::{
+     js_string,
+     object::{
+         JsFunction, JsObject, Object, PropertyMap,
+-        internal_methods::immutable_prototype::IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS,
+-        shape::{RootShape, Shape, SharedShape, shared_shape::template::ObjectTemplate},
++        shape::{
++            RootShape, Shape, SharedShape,
++            shared_shape::{TransitionKey, template::ObjectTemplate},
++            slot::SlotAttributes,
++        },
+     },
+     property::{Attribute, PropertyKey},
+     realm::{Inner, Realm},
+@@ -26,6 +29,8 @@ use crate::{
+ /// so only their properties and method objects are deferred until the group is observed.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) enum LazyGroup {
++    Function,
++    Object,
+     TypedArrayBase,
+     TypedFloat32Array,
+     TypedFloat64Array,
+@@ -42,6 +47,11 @@ pub(crate) enum LazyGroup {
+     Iterators,
+     Primitives,
+     Optional,
++    Array,
++    Number,
++    String,
++    Json,
++    Math,
+ }
+
+ impl LazyGroup {
+@@ -56,7 +66,9 @@ impl LazyGroup {
+     }
+
+     /// Every group, for realms whose global object cannot defer them.
+-    pub(crate) const ALL: [Self; 16] = [
++    pub(crate) const ALL: [Self; 23] = [
++        Self::Function,
++        Self::Object,
+         Self::TypedArrayBase,
+         Self::TypedFloat32Array,
+         Self::TypedFloat64Array,
+@@ -73,6 +85,11 @@ impl LazyGroup {
+         Self::Iterators,
+         Self::Primitives,
+         Self::Optional,
++        Self::Array,
++        Self::Number,
++        Self::String,
++        Self::Json,
++        Self::Math,
+     ];
+ }
+
+@@ -178,7 +195,7 @@ impl Intrinsics {
+     /// [`Realm::initialize`]: crate::realm::Realm::initialize
+     #[inline(never)]
+     pub(crate) fn uninit(root_shape: &RootShape) -> Option<Box<Self>> {
+-        let constructors = StandardConstructors::default();
++        let constructors = StandardConstructors::new(root_shape);
+         let templates = ObjectTemplates::new(root_shape, &constructors);
+
+         Some(Box::new(Self {
+@@ -275,6 +292,12 @@ impl StandardConstructor {
+         self.prototype.clone()
+     }
+
++    /// Borrows the prototype object without cloning its `Gc` handle.
++    #[inline]
++    pub(crate) const fn prototype_ref(&self) -> &JsObject {
++        &self.prototype
++    }
++
+     /// Return the constructor object.
+     ///
+     /// This is the same as `Object`, `Array`, etc.
+@@ -378,9 +401,6 @@ fn is_eager_standard_constructor(index: usize) -> bool {
+         index,
+         i if i == StandardConstructorId::Object as usize
+             || i == StandardConstructorId::Function as usize
+-            || i == StandardConstructorId::Array as usize
+-            || i == StandardConstructorId::Number as usize
+-            || i == StandardConstructorId::String as usize
+     )
+ }
+
+@@ -424,6 +444,9 @@ fn lazy_group_for_constructor(id: StandardConstructorId) -> Option<LazyGroup> {
+         }
+         Id::Iterator => LazyGroup::Iterators,
+         Id::Boolean | Id::Symbol => LazyGroup::Primitives,
++        Id::Array => LazyGroup::Array,
++        Id::Number => LazyGroup::Number,
++        Id::String => LazyGroup::String,
+         Id::DateTimeFormat => LazyGroup::Optional,
+         #[cfg(feature = "intl")]
+         Id::Collator
+@@ -443,7 +466,7 @@ fn lazy_group_for_constructor(id: StandardConstructorId) -> Option<LazyGroup> {
+         | Id::Duration
+         | Id::ZonedDateTime
+         | Id::Calendar => LazyGroup::Optional,
+-        Id::Object | Id::Function | Id::Array | Id::Number | Id::String | Id::Count => {
++        Id::Object | Id::Function | Id::Count => {
+             return None;
+         }
+     })
+@@ -459,11 +482,19 @@ pub struct StandardConstructors {
+ impl Default for StandardConstructors {
+     #[inline(never)]
+     fn default() -> Self {
++        Self::new(&RootShape::default())
++    }
++}
++
++impl StandardConstructors {
++    /// Creates the constructors with the empty shells that must exist for a new realm.
++    #[inline(never)]
++    pub(crate) fn new(root_shape: &RootShape) -> Self {
+         let mut slots = Vec::with_capacity(StandardConstructorId::Count as usize);
+         for index in 0..StandardConstructorId::Count as usize {
+             let slot = OnceCell::new();
+             if is_eager_standard_constructor(index) {
+-                let _result = slot.set(standard_constructor(index));
++                let _result = slot.set(standard_constructor(index, Some(root_shape)));
+             }
+             slots.push(slot);
+         }
+@@ -476,12 +507,27 @@ impl Default for StandardConstructors {
+
+ /// Builds the standard constructor stored at `index`.
+ #[inline(never)]
+-fn standard_constructor(index: usize) -> StandardConstructor {
++fn standard_constructor(index: usize, root_shape: Option<&RootShape>) -> StandardConstructor {
+     if index == StandardConstructorId::Object as usize {
+-        StandardConstructor::with_prototype(JsObject::from_object_and_vtable(
++        let root_shape = root_shape.expect("the Object constructor shell is eager");
++        let constructor = JsObject::from_shared_shape_and_data(
++            root_shape.shape().clone(),
++            crate::native_function::NativeFunctionObject {
++                f: crate::native_function::NativeFunction::from_fn_ptr(|_, _, _| {
++                    Ok(JsValue::undefined())
++                }),
++                name: js_string!(),
++                constructor: Some(crate::builtins::function::ConstructorKind::Base),
++                realm: None,
++                fast: crate::native_function::FastNativeKind::None,
++            },
++        )
++        .upcast();
++        let prototype = JsObject::from_object_and_vtable(
+             Object::<OrdinaryObject>::default(),
+-            &IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS,
+-        ))
++            &crate::object::internal_methods::lazy_object::LAZY_OBJECT_PROTOTYPE_INTERNAL_METHODS,
++        );
++        StandardConstructor::new(JsFunction::from_object_unchecked(constructor), prototype)
+     } else if index == StandardConstructorId::Function as usize {
+         StandardConstructor {
+             constructor: JsFunction::empty_intrinsic_function(true),
+@@ -518,7 +564,7 @@ impl StandardConstructors {
+         if let Some(group) = lazy_group_for_constructor(id) {
+             self.lazy.ensure(group);
+         }
+-        self.slots[id as usize].get_or_init(|| standard_constructor(id as usize))
++        self.slots[id as usize].get_or_init(|| standard_constructor(id as usize, None))
+     }
+
+     /// Returns the `AsyncGeneratorFunction` constructor.
+@@ -614,7 +660,7 @@ impl StandardConstructors {
+     #[inline]
+     #[must_use]
+     pub fn array(&self) -> &StandardConstructor {
+-        self.eager_slot(StandardConstructorId::Array)
++        self.slot(StandardConstructorId::Array)
+     }
+
+     /// Returns the `BigInt` constructor.
+@@ -638,7 +684,7 @@ impl StandardConstructors {
+     #[inline]
+     #[must_use]
+     pub fn number(&self) -> &StandardConstructor {
+-        self.eager_slot(StandardConstructorId::Number)
++        self.slot(StandardConstructorId::Number)
+     }
+
+     /// Returns the `Boolean` constructor.
+@@ -662,7 +708,7 @@ impl StandardConstructors {
+     #[inline]
+     #[must_use]
+     pub fn string(&self) -> &StandardConstructor {
+-        self.eager_slot(StandardConstructorId::String)
++        self.slot(StandardConstructorId::String)
+     }
+
+     /// Returns the `RegExp` constructor.
+@@ -1399,11 +1445,6 @@ impl IntrinsicObjects {
+             .collect::<Vec<_>>()
+             .into_boxed_slice();
+
+-        let _result = objects[IntrinsicObjectId::Math as usize].set(JsObject::with_null_proto());
+-        let _result = objects[IntrinsicObjectId::Json as usize].set(JsObject::with_null_proto());
+-        let _result =
+-            functions[IntrinsicFunctionId::ThrowTypeError as usize]
+-                .set(JsFunction::empty_intrinsic_function(false));
+         let iterator_prototypes =
+             from_closure(|slot| slot.write(IteratorPrototypes::default())).boxed();
+         let uri_functions = UriFunctions::new();
+@@ -1444,14 +1485,6 @@ impl IntrinsicObjects {
+         panic!("eager intrinsic not initialized")
+     }
+
+-    #[inline]
+-    fn eager_object(&self, id: IntrinsicObjectId) -> JsObject {
+-        match self.objects[id as usize].get() {
+-            Some(obj) => obj.clone(),
+-            None => Self::missing_eager_intrinsic(),
+-        }
+-    }
+-
+     #[inline]
+     fn eager_function(&self, id: IntrinsicFunctionId) -> JsFunction {
+         match self.functions[id as usize].get() {
+@@ -1504,7 +1537,8 @@ impl IntrinsicObjects {
+     #[inline]
+     #[must_use]
+     pub fn throw_type_error(&self) -> JsFunction {
+-        self.eager_function(IntrinsicFunctionId::ThrowTypeError)
++        self.ensure(LazyGroup::Function);
++        self.function_slot(IntrinsicFunctionId::ThrowTypeError, None)
+     }
+
+     /// Gets the [`%Array.prototype.values%`][spec] intrinsic function.
+@@ -1513,6 +1547,7 @@ impl IntrinsicObjects {
+     #[inline]
+     #[must_use]
+     pub fn array_prototype_values(&self) -> JsFunction {
++        self.ensure(LazyGroup::Array);
+         self.eager_function(IntrinsicFunctionId::ArrayPrototypeValues)
+     }
+
+@@ -1522,6 +1557,7 @@ impl IntrinsicObjects {
+     #[inline]
+     #[must_use]
+     pub fn array_prototype_to_string(&self) -> JsFunction {
++        self.ensure(LazyGroup::Array);
+         self.eager_function(IntrinsicFunctionId::ArrayPrototypeToString)
+     }
+
+@@ -1591,7 +1627,7 @@ impl IntrinsicObjects {
+     #[inline]
+     #[must_use]
+     pub fn math(&self) -> JsObject {
+-        self.eager_object(IntrinsicObjectId::Math)
++        self.object_slot(IntrinsicObjectId::Math, Some(LazyGroup::Math))
+     }
+
+     /// Gets the [`%JSON%`][spec] intrinsic object.
+@@ -1600,7 +1636,7 @@ impl IntrinsicObjects {
+     #[inline]
+     #[must_use]
+     pub fn json(&self) -> JsObject {
+-        self.eager_object(IntrinsicObjectId::Json)
++        self.object_slot(IntrinsicObjectId::Json, Some(LazyGroup::Json))
+     }
+
+     /// Gets the [`%isFinite%`][spec] intrinsic function.
+@@ -1627,7 +1663,10 @@ impl IntrinsicObjects {
+     #[inline]
+     #[must_use]
+     pub fn parse_float(&self) -> JsFunction {
+-        self.eager_function(IntrinsicFunctionId::ParseFloat)
++        self.function_slot(
++            IntrinsicFunctionId::ParseFloat,
++            Some(LazyGroup::NumericGlobals),
++        )
+     }
+
+     /// Gets the [`%parseInt%`][spec] intrinsic function.
+@@ -1636,7 +1675,10 @@ impl IntrinsicObjects {
+     #[inline]
+     #[must_use]
+     pub fn parse_int(&self) -> JsFunction {
+-        self.eager_function(IntrinsicFunctionId::ParseInt)
++        self.function_slot(
++            IntrinsicFunctionId::ParseInt,
++            Some(LazyGroup::NumericGlobals),
++        )
+     }
+
+     /// Gets the [`%escape%`][spec] intrinsic function.
+@@ -1823,6 +1865,7 @@ enum ObjectTemplateId {
+     GeneratorFunction,
+     AsyncGeneratorFunction,
+     FunctionWithPrototype,
++    FunctionWithPrototypeClass,
+     FunctionWithPrototypeWithoutProto,
+     FunctionWithoutProto,
+     FunctionPrototype,
+@@ -1845,7 +1888,7 @@ pub(crate) struct ObjectTemplates {
+ type TemplateProperty = (&'static StaticString, Attribute);
+
+ const LENGTH_KEY: &StaticString = &StaticString::new(crate::js_str!("length"));
+-const NAME_KEY: &StaticString = &StaticString::new(crate::js_str!("name"));
++pub(crate) const NAME_KEY: &StaticString = &StaticString::new(crate::js_str!("name"));
+ const LAST_INDEX_KEY: &StaticString = &StaticString::new(crate::js_str!("lastIndex"));
+ const INDEX_KEY: &StaticString = &StaticString::new(crate::js_str!("index"));
+ const INPUT_KEY: &StaticString = &StaticString::new(crate::js_str!("input"));
+@@ -2005,6 +2048,11 @@ impl ObjectTemplates {
+     #[cold]
+     #[inline(never)]
+     fn init_template_cold(&self, id: ObjectTemplateId) -> &ObjectTemplate {
++        let inner = self
++            .lazy
++            .realm()
++            .expect("object templates require a realm");
++        let _ = Realm::from_inner(inner).ensure_group(LazyGroup::Function);
+         self.templates[id as usize].get_or_init(|| self.build_template(id))
+     }
+
+@@ -2087,6 +2135,19 @@ impl ObjectTemplates {
+                 Some(constructors.function().prototype()),
+                 true,
+             ),
++            ObjectTemplateId::FunctionWithPrototypeClass => {
++                let base = self
++                    .template(ObjectTemplateId::FunctionWithPrototype)
++                    .shape()
++                    .clone();
++                let class_shape = base
++                    .change_attributes_transition(TransitionKey {
++                        property_key: PropertyKey::from(JsString::from_static(PROTOTYPE_KEY)),
++                        attributes: SlotAttributes::empty(),
++                    })
++                    .shape;
++                ObjectTemplate::new(&class_shape)
++            }
+             ObjectTemplateId::FunctionWithPrototypeWithoutProto => {
+                 build_function_template(root, None, true)
+             }
+@@ -2304,6 +2365,11 @@ impl ObjectTemplates {
+         self.template(ObjectTemplateId::FunctionWithPrototype)
+     }
+
++    /// Kitesurf: class constructor shape, the function template with `"prototype"` cleared.
++    pub(crate) fn function_with_prototype_class(&self) -> &ObjectTemplate {
++        self.template(ObjectTemplateId::FunctionWithPrototypeClass)
++    }
++
+     /// Cached constructor function object template.
+     ///
+     /// Transitions:
+diff --git a/src/environments/mod.rs b/src/environments/mod.rs
+index 319d1da..49f1084 100644
+--- a/src/environments/mod.rs
++++ b/src/environments/mod.rs
+@@ -28,7 +28,7 @@ mod runtime;
+
+ pub(crate) use runtime::{
+     DeclarativeEnvironment, Environment, EnvironmentStack, FunctionSlots, PrivateEnvironment,
+-    SavedEnvironments, ThisBindingStatus,
++    SavedEnvironments, ThisBindingStatus, WeakEnvironmentStack,
+ };
+
+ #[cfg(test)]
+diff --git a/src/environments/runtime/declarative/function.rs b/src/environments/runtime/declarative/function.rs
+index c569eac..81e1d24 100644
+--- a/src/environments/runtime/declarative/function.rs
++++ b/src/environments/runtime/declarative/function.rs
+@@ -39,6 +39,14 @@ impl BindingSlot {
+         }
+     }
+
++    #[inline(always)]
++    fn is_initialized(&self) -> bool {
++        matches!(
++            self,
++            Self::Initialized(_) | Self::DeletableInitialized(_) | Self::DeletedInitialized(_)
++        )
++    }
++
+     #[inline(always)]
+     fn is_deleted(&self) -> bool {
+         matches!(self, Self::Deleted | Self::DeletedInitialized(_))
+@@ -61,10 +69,15 @@ pub(crate) struct FunctionEnvironment {
+ impl FunctionEnvironment {
+     /// Creates a new `FunctionEnvironment`.
+     pub(crate) fn new(bindings_count: u32, slots: FunctionSlots, scope: Scope) -> Self {
++        // Most methods and arrows capture nothing; building the empty slice directly skips the
++        // `extend_with` and `into_boxed_slice` calls the `vec!` path makes even for zero.
++        let bindings: Box<[BindingSlot]> = if bindings_count == 0 {
++            Box::default()
++        } else {
++            vec![BindingSlot::Uninitialized; bindings_count as usize].into_boxed_slice()
++        };
+         Self {
+-            bindings: GcRefCell::new(
+-                vec![BindingSlot::Uninitialized; bindings_count as usize].into_boxed_slice(),
+-            ),
++            bindings: GcRefCell::new(bindings),
+             slots,
+             scope,
+             has_deleted_bindings: Cell::new(false),
+@@ -100,6 +113,63 @@ impl FunctionEnvironment {
+         }
+     }
+
++    #[inline(always)]
++    pub(crate) fn set_if_initialized(&self, index: u32, value: JsValue) -> bool {
++        let Ok(mut bindings) = self.bindings.try_borrow_mut() else {
++            return false;
++        };
++        let Some(BindingSlot::Initialized(slot) | BindingSlot::DeletableInitialized(slot)) =
++            bindings.get_mut(index as usize)
++        else {
++            return false;
++        };
++        let old = std::mem::replace(slot, value);
++        drop(bindings);
++        drop(old);
++        true
++    }
++
++    /// Returns whether the binding at `index` holds a value without cloning it.
++    /// Panics if the binding index is out of range.
++    #[inline(always)]
++    pub(super) fn is_initialized(&self, index: u32) -> bool {
++        let borrow = self.bindings.borrow();
++        match borrow.get(index as usize) {
++            Some(slot) => slot.is_initialized(),
++            None => {
++                drop(borrow);
++                super::binding_index_out_of_bounds();
++            }
++        }
++    }
++
++    /// Sets the binding only when it is uninitialized or deleted.
++    #[inline(always)]
++    pub(super) fn set_if_uninitialized(&self, index: u32, value: JsValue) {
++        let mut borrow = match self.bindings.try_borrow_mut() {
++            Ok(borrow) => borrow,
++            Err(_) => {
++                drop(value);
++                super::binding_already_borrowed();
++            }
++        };
++        let Some(slot) = borrow.get_mut(index as usize) else {
++            drop(borrow);
++            drop(value);
++            super::binding_index_out_of_bounds();
++        };
++        match slot {
++            BindingSlot::Uninitialized => *slot = BindingSlot::Initialized(value),
++            BindingSlot::DeletableUninitialized => {
++                *slot = BindingSlot::DeletableInitialized(value);
++            }
++            BindingSlot::Deleted => *slot = BindingSlot::DeletedInitialized(value),
++            BindingSlot::Initialized(_)
++            | BindingSlot::DeletableInitialized(_)
++            | BindingSlot::DeletedInitialized(_) => drop(value),
++        }
++    }
++
+     /// Sets the binding value from the environment by index.
+     ///
+     /// # Panics
+diff --git a/src/environments/runtime/declarative/mod.rs b/src/environments/runtime/declarative/mod.rs
+index ca30675..06d5b56 100644
+--- a/src/environments/runtime/declarative/mod.rs
++++ b/src/environments/runtime/declarative/mod.rs
+@@ -6,7 +6,9 @@ pub(crate) use function::{FunctionEnvironment, FunctionSlots, ThisBindingStatus}
+ pub(crate) use global::GlobalEnvironment;
+ pub(crate) use module::ModuleEnvironment;
+
+-use crate::{JsResult, JsValue, object::JsObject};
++use crate::{
++    JsNativeError, JsResult, JsValue, builtins::function::OrdinaryFunction, object::JsObject,
++};
+ use boa_ast::scope::Scope;
+ use boa_gc::{Finalize, Gc, GcRefCell, Trace};
+ use std::cell::Cell;
+@@ -25,6 +27,7 @@ enum LexicalBindings {
+     Empty,
+     One([Option<JsValue>; 1]),
+     Two([Option<JsValue>; 2]),
++    Three([Option<JsValue>; 3]),
+     Heap(Box<[Option<JsValue>]>),
+ }
+
+@@ -35,6 +38,7 @@ impl LexicalEnvironment {
+             0 => LexicalBindings::Empty,
+             1 => LexicalBindings::One([None]),
+             2 => LexicalBindings::Two([None, None]),
++            3 => LexicalBindings::Three([None, None, None]),
+             n => LexicalBindings::Heap(vec![None; n as usize].into_boxed_slice()),
+         };
+         Self {
+@@ -64,6 +68,7 @@ impl LexicalEnvironment {
+                 1 => Some(slots[1].clone()),
+                 _ => None,
+             },
++            LexicalBindings::Three(slots) => slots.get(index as usize).cloned(),
+             LexicalBindings::Heap(slots) => slots.get(index as usize).cloned(),
+         };
+         match result {
+@@ -75,6 +80,95 @@ impl LexicalEnvironment {
+         }
+     }
+
++    #[inline(always)]
++    fn set_if_initialized(&self, index: u32, value: JsValue) -> bool {
++        let Ok(mut bindings) = self.bindings.try_borrow_mut() else {
++            return false;
++        };
++        let slot = match &mut *bindings {
++            LexicalBindings::Empty => None,
++            LexicalBindings::One(slots) => slots.get_mut(index as usize),
++            LexicalBindings::Two(slots) => slots.get_mut(index as usize),
++            LexicalBindings::Three(slots) => slots.get_mut(index as usize),
++            LexicalBindings::Heap(slots) => slots.get_mut(index as usize),
++        };
++        let Some(Some(slot)) = slot else {
++            return false;
++        };
++        let old = std::mem::replace(slot, value);
++        drop(bindings);
++        drop(old);
++        true
++    }
++
++    /// Returns whether the binding at `index` holds a value without cloning it.
++    /// Panics if the binding index is out of range.
++    #[inline(always)]
++    fn is_initialized(&self, index: u32) -> bool {
++        let borrow = self.bindings.borrow();
++        let result = match &*borrow {
++            LexicalBindings::Empty => None,
++            LexicalBindings::One(slots) => (index == 0).then(|| slots[0].is_some()),
++            LexicalBindings::Two(slots) => match index {
++                0 => Some(slots[0].is_some()),
++                1 => Some(slots[1].is_some()),
++                _ => None,
++            },
++            LexicalBindings::Three(slots) => match index {
++                0 => Some(slots[0].is_some()),
++                1 => Some(slots[1].is_some()),
++                2 => Some(slots[2].is_some()),
++                _ => None,
++            },
++            LexicalBindings::Heap(slots) => slots.get(index as usize).map(Option::is_some),
++        };
++        match result {
++            Some(initialized) => initialized,
++            None => {
++                drop(borrow);
++                binding_index_out_of_bounds();
++            }
++        }
++    }
++
++    /// Sets the binding only when it is uninitialized.
++    #[inline(always)]
++    fn set_if_uninitialized(&self, index: u32, value: JsValue) {
++        let mut borrow = match self.bindings.try_borrow_mut() {
++            Ok(borrow) => borrow,
++            Err(_) => {
++                drop(value);
++                binding_already_borrowed();
++            }
++        };
++        let slot = match &mut *borrow {
++            LexicalBindings::Empty => None,
++            LexicalBindings::One(slots) => (index == 0).then(|| &mut slots[0]),
++            LexicalBindings::Two(slots) => match index {
++                0 => Some(&mut slots[0]),
++                1 => Some(&mut slots[1]),
++                _ => None,
++            },
++            LexicalBindings::Three(slots) => match index {
++                0 => Some(&mut slots[0]),
++                1 => Some(&mut slots[1]),
++                2 => Some(&mut slots[2]),
++                _ => None,
++            },
++            LexicalBindings::Heap(slots) => slots.get_mut(index as usize),
++        };
++        let Some(slot) = slot else {
++            drop(borrow);
++            drop(value);
++            binding_index_out_of_bounds();
++        };
++        if slot.is_none() {
++            *slot = Some(value);
++        } else {
++            drop(value);
++        }
++    }
++
+     /// Sets the binding value from the environment by index.
+     ///
+     /// # Panics
+@@ -103,6 +197,7 @@ impl LexicalEnvironment {
+                 1 => Some(&mut slots[1]),
+                 _ => None,
+             },
++            LexicalBindings::Three(slots) => slots.get_mut(index as usize),
+             LexicalBindings::Heap(slots) => slots.get_mut(index as usize),
+         };
+         let Some(slot) = slot else {
+@@ -198,6 +293,14 @@ impl FunctionBindingSlot {
+         }
+     }
+
++    #[inline(always)]
++    fn is_initialized(&self) -> bool {
++        matches!(
++            self,
++            Self::Initialized(_) | Self::DeletableInitialized(_) | Self::DeletedInitialized(_)
++        )
++    }
++
+     #[inline(always)]
+     fn is_deleted(&self) -> bool {
+         matches!(self, Self::Deleted | Self::DeletedInitialized(_))
+@@ -214,42 +317,61 @@ enum SmallFunctionBindings {
+     Heap(Box<[FunctionBindingSlot]>),
+ }
+
+-/// A lexical-`this` function environment with one inline binding.
++/// A function environment with one inline binding and no `new.target`.
+ ///
+-/// Arrow closures with one escaping binding avoid the binding slice allocation
++/// Ordinary calls with one escaping binding avoid the binding slice allocation
+ /// while keeping the environment's GC box in the same 64-byte size class.
+-#[derive(Debug, Trace, Finalize)]
++#[derive(Trace, Finalize)]
+ pub(crate) struct SmallFunctionEnvironment {
+     function_object: JsObject,
+-    new_target: Option<JsObject>,
+     #[unsafe_ignore_trace]
+     scope: Scope,
++    this: Cell<ThisBindingStatus>,
+     bindings: GcRefCell<SmallFunctionBindings>,
+     #[unsafe_ignore_trace]
+     has_deleted_bindings: Cell<bool>,
+ }
+
++// `Cell<T>: Debug` requires `T: Copy`, so the status is read through `with_this_status`.
++impl std::fmt::Debug for SmallFunctionEnvironment {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        self.with_this_status(|this| {
++            f.debug_struct("SmallFunctionEnvironment")
++                .field("function_object", &self.function_object)
++                .field("scope", &self.scope)
++                .field("this", this)
++                .field("bindings", &self.bindings)
++                .finish()
++        })
++    }
++}
++
+ // A small function environment must stay within the 40-byte full variant so the
+ // enclosing `DeclarativeEnvironmentKind` keeps its 44-byte layout.
+ #[cfg(target_pointer_width = "32")]
+ const _: () = assert!(size_of::<SmallFunctionEnvironment>() <= 40);
+
+ impl SmallFunctionEnvironment {
+-    /// Creates a lexical-`this` function environment with one uninitialized binding.
+-    pub(crate) fn new(
+-        scope: Scope,
+-        function_object: JsObject,
+-        new_target: Option<JsObject>,
+-    ) -> Self {
++    /// Creates a function environment with one uninitialized binding and no `new.target`.
++    pub(crate) fn new(scope: Scope, this: ThisBindingStatus, function_object: JsObject) -> Self {
+         Self {
+             function_object,
+-            new_target,
+             scope,
++            this: Cell::new(this),
+             bindings: GcRefCell::new(SmallFunctionBindings::One([None])),
+             has_deleted_bindings: Cell::new(false),
+         }
+     }
+
++    /// Runs `f` with the current `[[ThisBindingStatus]]` and writes it back.
++    #[inline(always)]
++    fn with_this_status<R>(&self, f: impl FnOnce(&ThisBindingStatus) -> R) -> R {
++        let status = self.this.replace(ThisBindingStatus::Lexical);
++        let result = f(&status);
++        self.this.set(status);
++        result
++    }
++
+     /// Gets the compile time environment of this function environment.
+     #[inline(always)]
+     pub(crate) const fn compile(&self) -> &Scope {
+@@ -285,6 +407,103 @@ impl SmallFunctionEnvironment {
+         }
+     }
+
++    #[inline(always)]
++    fn set_if_initialized(&self, index: u32, value: JsValue) -> bool {
++        let Ok(mut bindings) = self.bindings.try_borrow_mut() else {
++            return false;
++        };
++        let slot = match &mut *bindings {
++            SmallFunctionBindings::One(slots) => {
++                if index == 0 {
++                    slots[0].as_mut()
++                } else {
++                    None
++                }
++            }
++            SmallFunctionBindings::Heap(slots) => match slots.get_mut(index as usize) {
++                Some(
++                    FunctionBindingSlot::Initialized(value)
++                    | FunctionBindingSlot::DeletableInitialized(value),
++                ) => Some(value),
++                _ => None,
++            },
++        };
++        let Some(slot) = slot else {
++            return false;
++        };
++        let old = std::mem::replace(slot, value);
++        drop(bindings);
++        drop(old);
++        true
++    }
++
++    /// Returns whether the binding at `index` holds a value without cloning it.
++    /// Panics if the binding index is out of range.
++    #[inline(always)]
++    fn is_initialized(&self, index: u32) -> bool {
++        let borrow = self.bindings.borrow();
++        let result = match &*borrow {
++            SmallFunctionBindings::One(slots) => (index == 0).then(|| slots[0].is_some()),
++            SmallFunctionBindings::Heap(slots) => slots
++                .get(index as usize)
++                .map(FunctionBindingSlot::is_initialized),
++        };
++        match result {
++            Some(initialized) => initialized,
++            None => {
++                drop(borrow);
++                binding_index_out_of_bounds();
++            }
++        }
++    }
++
++    /// Sets the binding only when it is uninitialized or deleted.
++    #[inline(always)]
++    fn set_if_uninitialized(&self, index: u32, value: JsValue) {
++        let mut borrow = match self.bindings.try_borrow_mut() {
++            Ok(borrow) => borrow,
++            Err(_) => {
++                drop(value);
++                binding_already_borrowed();
++            }
++        };
++        match &mut *borrow {
++            SmallFunctionBindings::One(slots) => {
++                if index != 0 {
++                    drop(borrow);
++                    drop(value);
++                    binding_index_out_of_bounds();
++                }
++                if slots[0].is_none() {
++                    slots[0] = Some(value);
++                } else {
++                    drop(value);
++                }
++            }
++            SmallFunctionBindings::Heap(slots) => {
++                let Some(slot) = slots.get_mut(index as usize) else {
++                    drop(borrow);
++                    drop(value);
++                    binding_index_out_of_bounds();
++                };
++                match slot {
++                    FunctionBindingSlot::Uninitialized => {
++                        *slot = FunctionBindingSlot::Initialized(value);
++                    }
++                    FunctionBindingSlot::DeletableUninitialized => {
++                        *slot = FunctionBindingSlot::DeletableInitialized(value);
++                    }
++                    FunctionBindingSlot::Deleted => {
++                        *slot = FunctionBindingSlot::DeletedInitialized(value);
++                    }
++                    FunctionBindingSlot::Initialized(_)
++                    | FunctionBindingSlot::DeletableInitialized(_)
++                    | FunctionBindingSlot::DeletedInitialized(_) => drop(value),
++                }
++            }
++        }
++    }
++
+     /// Sets the binding value from the environment by index.
+     ///
+     /// # Panics
+@@ -450,16 +669,69 @@ impl SmallFunctionEnvironment {
+         deleted
+     }
+
+-    pub(crate) fn bind_this_value(&self, _value: JsObject) -> JsResult<()> {
+-        unreachable!("lexical function environment has no this binding")
++    /// `HasThisBinding`
++    #[inline]
++    pub(crate) fn has_this_binding(&self) -> bool {
++        self.with_this_status(|status| !matches!(status, ThisBindingStatus::Lexical))
+     }
+
++    /// `GetThisBinding`
++    pub(crate) fn get_this_binding(&self) -> JsResult<Option<JsValue>> {
++        match self.this.replace(ThisBindingStatus::Lexical) {
++            ThisBindingStatus::Lexical => {
++                self.this.set(ThisBindingStatus::Lexical);
++                Ok(None)
++            }
++            ThisBindingStatus::Uninitialized => {
++                self.this.set(ThisBindingStatus::Uninitialized);
++                Err(JsNativeError::reference()
++                    .with_message(
++                        "Must call super constructor in derived \
++                        class before accessing 'this' or returning from derived constructor",
++                    )
++                    .into())
++            }
++            ThisBindingStatus::Initialized(this) => {
++                let cloned = this.clone();
++                self.this.set(ThisBindingStatus::Initialized(this));
++                Ok(Some(cloned))
++            }
++        }
++    }
++
++    /// `BindThisValue`
++    pub(crate) fn bind_this_value(&self, value: JsObject) -> JsResult<()> {
++        match self.this.replace(ThisBindingStatus::Lexical) {
++            ThisBindingStatus::Lexical => {
++                unreachable!("1. Assert: envRec.[[ThisBindingStatus]] is not lexical.")
++            }
++            ThisBindingStatus::Initialized(this) => {
++                self.this.set(ThisBindingStatus::Initialized(this));
++                Err(JsNativeError::reference()
++                    .with_message("cannot reinitialize `this` binding")
++                    .into())
++            }
++            ThisBindingStatus::Uninitialized => {
++                self.this.set(ThisBindingStatus::Initialized(value.into()));
++                Ok(())
++            }
++        }
++    }
++
++    /// `HasSuperBinding`
+     pub(crate) fn has_super_binding(&self) -> bool {
+-        false
++        if self.with_this_status(|status| matches!(status, ThisBindingStatus::Lexical)) {
++            return false;
++        }
++        self.function_object
++            .downcast_ref::<OrdinaryFunction>()
++            .expect("function object must be function")
++            .get_home_object()
++            .is_some()
+     }
+ }
+
+-/// A borrowed view of a function environment or a small lexical-`this` one.
++/// A borrowed view of a function environment or a small one.
+ #[derive(Debug, Clone, Copy)]
+ pub(crate) enum FunctionEnvironmentRef<'a> {
+     Full(&'a FunctionEnvironment),
+@@ -481,7 +753,7 @@ impl<'a> FunctionEnvironmentRef<'a> {
+             Self::Full(env) => FunctionSlotsRef::Full(env.slots()),
+             Self::Small(env) => FunctionSlotsRef::Small {
+                 function_object: &env.function_object,
+-                new_target: env.new_target.as_ref(),
++                new_target: None,
+             },
+         }
+     }
+@@ -571,6 +843,8 @@ pub(crate) struct DeclarativeEnvironment {
+     kind: DeclarativeEnvironmentKind,
+     #[unsafe_ignore_trace]
+     poisoned: Cell<bool>,
++    #[unsafe_ignore_trace]
++    has_deleted_bindings: Cell<bool>,
+     with: bool,
+ }
+
+@@ -586,6 +860,7 @@ impl DeclarativeEnvironment {
+             kind: DeclarativeEnvironmentKind::Global(GlobalEnvironment::new()),
+             parent: None,
+             poisoned: Cell::new(false),
++            has_deleted_bindings: Cell::new(false),
+             with: false,
+         }
+     }
+@@ -601,6 +876,7 @@ impl DeclarativeEnvironment {
+             kind,
+             parent,
+             poisoned: Cell::new(poisoned),
++            has_deleted_bindings: Cell::new(false),
+             with,
+         }
+     }
+@@ -648,6 +924,58 @@ impl DeclarativeEnvironment {
+         self.kind.get(index)
+     }
+
++    /// Attempts to update an initialized direct binding without cloning its old value.
++    #[inline(always)]
++    pub(crate) fn set_if_initialized(&self, index: u32, value: JsValue) -> bool {
++        match &self.kind {
++            DeclarativeEnvironmentKind::Function(inner) => inner.set_if_initialized(index, value),
++            DeclarativeEnvironmentKind::SmallFunction(inner) => {
++                inner.set_if_initialized(index, value)
++            }
++            DeclarativeEnvironmentKind::Lexical(inner) => inner.set_if_initialized(index, value),
++            _ => false,
++        }
++    }
++
++    /// Returns whether the binding at `index` holds a value without cloning it.
++    /// Panics if the binding index is out of range.
++    #[inline(always)]
++    pub(crate) fn is_initialized(&self, index: u32) -> bool {
++        match &self.kind {
++            DeclarativeEnvironmentKind::Function(inner) => inner.is_initialized(index),
++            DeclarativeEnvironmentKind::SmallFunction(inner) => inner.is_initialized(index),
++            DeclarativeEnvironmentKind::Lexical(inner) => inner.is_initialized(index),
++            _ => self.is_initialized_cold(index),
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn is_initialized_cold(&self, index: u32) -> bool {
++        self.kind.get(index).is_some()
++    }
++
++    /// Sets the binding only when it is uninitialized or deleted.
++    #[inline(always)]
++    pub(crate) fn set_if_uninitialized(&self, index: u32, value: JsValue) {
++        match &self.kind {
++            DeclarativeEnvironmentKind::Function(inner) => inner.set_if_uninitialized(index, value),
++            DeclarativeEnvironmentKind::SmallFunction(inner) => {
++                inner.set_if_uninitialized(index, value)
++            }
++            DeclarativeEnvironmentKind::Lexical(inner) => inner.set_if_uninitialized(index, value),
++            _ => self.set_if_uninitialized_cold(index, value),
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn set_if_uninitialized_cold(&self, index: u32, value: JsValue) {
++        if self.kind.get(index).is_none() {
++            self.kind.set(index, value);
++        }
++    }
++
+     /// Sets the binding value from the environment by index.
+     ///
+     /// # Panics
+@@ -661,11 +989,18 @@ impl DeclarativeEnvironment {
+     #[inline]
+     #[track_caller]
+     pub(crate) fn delete_binding(&self, index: u32) -> bool {
+-        self.kind.delete_binding(index)
++        let deleted = self.kind.delete_binding(index);
++        if deleted {
++            self.has_deleted_bindings.set(true);
++        }
++        deleted
+     }
+
+     #[inline(always)]
+     pub(crate) fn is_deleted_binding(&self, index: u32) -> bool {
++        if !self.has_deleted_bindings.get() {
++            return false;
++        }
+         self.kind.is_deleted_binding(index)
+     }
+
+@@ -877,10 +1212,9 @@ impl DeclarativeEnvironmentKind {
+     /// [spec]: https://tc39.es/ecma262/#sec-function-environment-records-getthisbinding
+     pub(crate) fn get_this_binding(&self) -> JsResult<Option<JsValue>> {
+         match self {
+-            Self::Lexical(_) | Self::Global(_) | Self::Object(_) | Self::SmallFunction(_) => {
+-                Ok(None)
+-            }
++            Self::Lexical(_) | Self::Global(_) | Self::Object(_) => Ok(None),
+             Self::Function(f) => f.get_this_binding(),
++            Self::SmallFunction(f) => f.get_this_binding(),
+             Self::Module(_) => Ok(Some(JsValue::undefined())),
+         }
+     }
+@@ -895,8 +1229,9 @@ impl DeclarativeEnvironmentKind {
+     /// [spec]: https://tc39.es/ecma262/#sec-function-environment-records-hasthisbinding
+     pub(crate) fn has_this_binding(&self) -> bool {
+         match self {
+-            Self::Lexical(_) | Self::Object(_) | Self::SmallFunction(_) => false,
++            Self::Lexical(_) | Self::Object(_) => false,
+             Self::Function(f) => f.has_this_binding(),
++            Self::SmallFunction(f) => f.has_this_binding(),
+             Self::Global(_) | Self::Module(_) => true,
+         }
+     }
+diff --git a/src/environments/runtime/declarative/tests.rs b/src/environments/runtime/declarative/tests.rs
+index 90ac09e..e328349 100644
+--- a/src/environments/runtime/declarative/tests.rs
++++ b/src/environments/runtime/declarative/tests.rs
+@@ -1,6 +1,46 @@
+ use crate::{JsNativeErrorKind, TestAction, run_test_actions};
+ use indoc::indoc;
+
++#[test]
++fn set_if_initialized_preserves_lexical_tdz_and_values() {
++    use super::LexicalEnvironment;
++
++    for count in 1..=3 {
++        let env = LexicalEnvironment::new(count);
++        for index in 0..count {
++            assert!(!env.set_if_initialized(index, 1.into()));
++            assert!(env.get(index).is_none());
++            env.set(index, 2.into());
++            assert!(env.set_if_initialized(index, 3.into()));
++            assert_eq!(env.get(index), Some(3.into()));
++        }
++        assert!(!env.set_if_initialized(count, 4.into()));
++    }
++}
++
++#[test]
++fn initialized_closure_writes_preserve_tdz_and_runtime_lookup() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const make = (x) => () => { x = { n: x.n + 1 }; return x.n; };
++            const next = make({ n: 0 });
++            if (next() !== 1 || next() !== 2) return false;
++            try { (() => { missing = 1; })(); let missing; return false; }
++            catch (error) { if (!(error instanceof ReferenceError)) return false; }
++            try { const fixed = 1; (() => { fixed = 2; })(); return false; }
++            catch (error) { if (!(error instanceof TypeError)) return false; }
++            function dynamic() {
++                let x = 1;
++                eval("x = 3");
++                const target = { x: 4 };
++                with (target) { x = 5; }
++                return x === 3 && target.x === 5;
++            }
++            return dynamic();
++        })()
++    "#})]);
++}
++
+ #[test]
+ fn delete_eval_created_binding() {
+     run_test_actions([TestAction::assert(indoc! {r#"
+@@ -137,3 +177,223 @@ fn nested_lexical_blocks_shadow_and_restore() {
+         1,
+     )]);
+ }
++
++#[test]
++fn eval_added_bindings_delete_across_function_binding_counts() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (function() {
++                function f0() {
++                    eval("var a = 1;");
++                    var ok = a === 1;
++                    ok = delete a && ok;
++                    return ok && typeof a === "undefined";
++                }
++                function f1() {
++                    var x = 2;
++                    eval("var a = 3;");
++                    return x === 2 && a === 3 && delete a && typeof a === "undefined";
++                }
++                function f2() {
++                    var x = 2, y = 3;
++                    eval("var a = 4;");
++                    return x + y === 5 && a === 4 && delete a && typeof a === "undefined";
++                }
++                function f3() {
++                    var x = 2, y = 3, z = 4;
++                    eval("var a = 5;");
++                    return x + y + z === 9 && a === 5 && delete a && typeof a === "undefined";
++                }
++                return f0() && f1() && f2() && f3();
++            })()
++        "#},
++        true,
++    )]);
++}
++
++#[test]
++fn eval_added_bindings_delete_in_single_binding_arrow() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (function() {
++                const arrow = (a) => {
++                    eval("var b = a + 1;");
++                    var ok = b === 2;
++                    ok = delete b && ok;
++                    return ok && typeof b === "undefined";
++                };
++                return arrow(1);
++            })()
++        "#},
++        true,
++    )]);
++}
++
++#[test]
++fn deleted_eval_binding_read_throws_reference_error() {
++    run_test_actions([TestAction::assert_native_error(
++        indoc! {r#"
++            (function() {
++                eval("var a = 1; delete a;");
++                return a;
++            })();
++        "#},
++        JsNativeErrorKind::Reference,
++        "a is not defined",
++    )]);
++}
++
++#[test]
++fn closures_capture_zero_to_four_bindings() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (function() {
++                const make0 = () => () => 0;
++                const make1 = (a) => () => ++a;
++                const make2 = (a, b) => () => (a++) + b;
++                const make3 = (a, b, c) => () => a + (b++) + c;
++                const make4 = (a, b, c, d) => () => a + b + c + d;
++                const f0 = make0();
++                const f1 = make1(1);
++                const f2 = make2(1, 2);
++                const f3 = make3(1, 2, 3);
++                const f4 = make4(1, 2, 3, 4);
++                return f0() === 0
++                    && f1() === 2 && f1() === 3
++                    && f2() === 3 && f2() === 4
++                    && f3() === 6 && f3() === 7
++                    && f4() === 10;
++            })()
++        "#},
++        true,
++    )]);
++}
++
++#[test]
++fn arrow_this_resolves_through_outer_method() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (function() {
++                const first = {
++                    value: 7,
++                    make() { return () => this.value; },
++                };
++                const second = {
++                    value: 8,
++                    make() { return (a) => this.value + a; },
++                };
++                const chained = {
++                    value: 9,
++                    make() { return (a) => (b) => a + b; },
++                };
++                return first.make()() === 7
++                    && second.make()(3) === 11
++                    && chained.make()(3)(4) === 7;
++            })()
++        "#},
++        true,
++    )]);
++}
++
++#[test]
++fn tdz_write_throws_reference_error() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (function() {
++                try {
++                    (() => { x = 1; })();
++                    let x = 2;
++                } catch (e) {
++                    return e instanceof ReferenceError;
++                }
++                return false;
++            })()
++        "#},
++        true,
++    )]);
++}
++
++#[test]
++fn private_environment_stack_is_shared_across_closures_and_calls() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (function() {
++                class Node {
++                    #value;
++                    constructor(value) { this.#value = value; }
++                    read() {
++                        const closure = () => this.#value;
++                        return closure();
++                    }
++                }
++                class Other {
++                    #value;
++                    constructor(value) { this.#value = value * 2; }
++                    read() { return this.#value; }
++                }
++                const node = new Node(7);
++                const other = new Other(5);
++                const read = node.read;
++                let total = 0;
++                for (let i = 0; i < 4; i++) total += read.call(node) + other.read();
++                return total;
++            })()
++        "#},
++        68,
++    )]);
++}
++
++#[test]
++fn nested_class_private_environment_pops_without_leaking() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (function() {
++                class Outer {
++                    #value = 3;
++                    static makeInner(value) {
++                        class Inner {
++                            #value;
++                            constructor(value) { this.#value = value; }
++                            read() { return this.#value; }
++                        }
++                        return new Inner(value);
++                    }
++                    read() { return this.#value; }
++                }
++                const outer = new Outer();
++                const inner = Outer.makeInner(4);
++                const again = Outer.makeInner(5);
++                function build(value) {
++                    class Local {
++                        #value;
++                        constructor(value) { this.#value = value; }
++                        read() { return this.#value; }
++                    }
++                    return new Local(value);
++                }
++                return outer.read() === 3
++                    && inner.read() === 4
++                    && again.read() === 5
++                    && build(6).read() === 6
++                    && build(7).read() === 7;
++            })()
++        "#},
++        true,
++    )]);
++}
++
++#[test]
++fn private_name_descriptions_cover_direct_eval() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (function() {
++                class C {
++                    #value = 5;
++                    read() { return eval("this.#value"); }
++                }
++                return new C().read();
++            })()
++        "#},
++        5,
++    )]);
++}
+diff --git a/src/environments/runtime/mod.rs b/src/environments/runtime/mod.rs
+index ac57175..94033e2 100644
+--- a/src/environments/runtime/mod.rs
++++ b/src/environments/runtime/mod.rs
+@@ -3,8 +3,7 @@ use crate::{
+     object::{JsObject, PrivateName},
+ };
+ use boa_ast::scope::{BindingLocator, BindingLocatorScope, Scope};
+-use boa_gc::{Finalize, Gc, Trace};
+-use thin_vec::ThinVec;
++use boa_gc::{Finalize, Gc, Trace, WeakGc};
+
+ mod declarative;
+ mod private;
+@@ -64,6 +63,17 @@ fn environment_view(env: &Gc<DeclarativeEnvironment>) -> Environment<'_> {
+     }
+ }
+
++/// One node of the shared private environment stack.
++///
++/// The stack is immutable and shared by every closure and call frame created
++/// under it, so cloning an environment stack stays a reference-count bump and
++/// only `push_private`/`pop_private` touch the head.
++#[derive(Debug, Trace, Finalize)]
++struct PrivateStackNode {
++    environment: Gc<PrivateEnvironment>,
++    parent: Option<Gc<PrivateStackNode>>,
++}
++
+ /// The environment stack holds all environments at runtime.
+ ///
+ /// Implemented as a singly-linked list of environments, where each node holds
+@@ -82,30 +92,14 @@ pub(crate) struct EnvironmentStack {
+     #[unsafe_ignore_trace]
+     depth: u32,
+
+-    private_stack: ThinVec<Gc<PrivateEnvironment>>,
++    private_stack: Option<Gc<PrivateStackNode>>,
+ }
+
+ impl Clone for EnvironmentStack {
+-    /// The common chain has no private environments, so cloning stays inline
+-    /// with no allocation; the rare private-stack clone is outlined.
++    /// Both heads are `Gc` pointers, so cloning only bumps their reference
++    /// counts and never allocates, even inside a class body.
+     #[inline]
+     fn clone(&self) -> Self {
+-        if self.private_stack.is_empty() {
+-            Self {
+-                tip: self.tip.clone(),
+-                depth: self.depth,
+-                private_stack: ThinVec::new(),
+-            }
+-        } else {
+-            self.clone_with_private()
+-        }
+-    }
+-}
+-
+-impl EnvironmentStack {
+-    #[cold]
+-    #[inline(never)]
+-    fn clone_with_private(&self) -> Self {
+         Self {
+             tip: self.tip.clone(),
+             depth: self.depth,
+@@ -114,6 +108,39 @@ impl EnvironmentStack {
+     }
+ }
+
++/// Non-rooting view of an [`EnvironmentStack`] for epoch-guarded call caches.
++#[derive(Debug)]
++pub(crate) struct WeakEnvironmentStack {
++    tip: Option<WeakGc<DeclarativeEnvironment>>,
++    depth: u32,
++    private_stack: Option<WeakGc<PrivateStackNode>>,
++}
++
++impl WeakEnvironmentStack {
++    pub(crate) const EMPTY: Self = Self {
++        tip: None,
++        depth: 0,
++        private_stack: None,
++    };
++
++    #[inline]
++    pub(crate) fn upgrade(&self) -> Option<EnvironmentStack> {
++        let tip = match &self.tip {
++            Some(weak) => Some(weak.upgrade()?),
++            None => None,
++        };
++        let private_stack = match &self.private_stack {
++            Some(weak) => Some(weak.upgrade()?),
++            None => None,
++        };
++        Some(EnvironmentStack {
++            tip,
++            depth: self.depth,
++            private_stack,
++        })
++    }
++}
++
+ /// Saved environment state for `pop_to_global` / `restore_from_saved`.
+ /// Used by indirect `eval` and `Function.prototype.toString` recompilation.
+ pub(crate) struct SavedEnvironments {
+@@ -127,7 +154,7 @@ impl EnvironmentStack {
+         Self {
+             tip: None,
+             depth: 0,
+-            private_stack: ThinVec::new(),
++            private_stack: None,
+         }
+     }
+
+@@ -159,30 +186,40 @@ impl EnvironmentStack {
+     }
+
+     /// Get the number of current environments (not counting global).
+-    #[inline]
++    #[inline(always)]
+     pub(crate) fn len(&self) -> usize {
+         self.depth as usize
+     }
+
+-    /// Get the environment at the given absolute index (0-based from root).
+-    ///
+-    /// Index 0 is the deepest (first pushed) environment in the chain.
+-    /// Index `len() - 1` is the tip (most recently pushed).
+-    #[inline]
+-    pub(crate) fn get(&self, index: usize) -> Option<Environment<'_>> {
++    /// Gets the raw chain node at the given absolute index (0-based from root).
++    #[inline(always)]
++    fn get_raw(&self, index: usize) -> Option<&Gc<DeclarativeEnvironment>> {
+         let depth = self.depth as usize;
+         if index >= depth {
+             return None;
+         }
+-        if index + 1 == depth {
+-            return self.tip.as_ref().map(environment_view);
+-        }
+-        let steps = depth - 1 - index;
+-        let mut current = self.tip.as_ref()?;
+-        for _ in 0..steps {
+-            current = current.parent()?;
++        let current = self.tip.as_ref()?;
++        match depth - 1 - index {
++            0 => Some(current),
++            1 => current.parent(),
++            2 => current.parent()?.parent(),
++            steps => {
++                let mut current = current;
++                for _ in 0..steps {
++                    current = current.parent()?;
++                }
++                Some(current)
++            }
+         }
+-        Some(environment_view(current))
++    }
++
++    /// Get the environment at the given absolute index (0-based from root).
++    ///
++    /// Index 0 is the deepest (first pushed) environment in the chain.
++    /// Index `len() - 1` is the tip (most recently pushed).
++    #[inline(always)]
++    pub(crate) fn get(&self, index: usize) -> Option<Environment<'_>> {
++        Some(environment_view(self.get_raw(index)?))
+     }
+
+     /// Iterate from tip (most recent) toward root (oldest).
+@@ -304,23 +341,24 @@ impl EnvironmentStack {
+     pub(crate) fn push_function(
+         &mut self,
+         scope: Scope,
+-        function_slots: FunctionSlots,
+-        lexical_this: bool,
++        this: ThisBindingStatus,
++        function_object: JsObject,
++        new_target: Option<JsObject>,
+         global: &Gc<DeclarativeEnvironment>,
+     ) {
+         let (poisoned, with) = self.compute_poisoned_with(global);
+         let parent = self.tip.take();
+         let num_bindings = scope.num_bindings_non_local();
+-        let kind = if lexical_this && num_bindings == 1 {
++        let kind = if new_target.is_none() && num_bindings == 1 {
+             DeclarativeEnvironmentKind::SmallFunction(SmallFunctionEnvironment::new(
+                 scope,
+-                function_slots.function_object().clone(),
+-                function_slots.new_target().cloned(),
++                this,
++                function_object,
+             ))
+         } else {
+             DeclarativeEnvironmentKind::Function(FunctionEnvironment::new(
+                 num_bindings,
+-                function_slots,
++                FunctionSlots::new(this, function_object, new_target),
+                 scope,
+             ))
+         };
+@@ -356,6 +394,7 @@ impl EnvironmentStack {
+     }
+
+     /// Get the most outer environment.
++    #[inline(always)]
+     pub(crate) fn current_declarative_ref<'a>(
+         &'a self,
+         global: &'a Gc<DeclarativeEnvironment>,
+@@ -398,8 +437,8 @@ impl EnvironmentStack {
+         global: &Gc<DeclarativeEnvironment>,
+     ) {
+         let env = match environment {
+-            BindingLocatorScope::Stack(index) => match self.get(index as usize) {
+-                Some(Environment::Declarative(env)) => env,
++            BindingLocatorScope::Stack(index) => match self.get_raw(index as usize) {
++                Some(env) if !env.is_object() => env,
+                 _ => environment_not_declarative(),
+             },
+             BindingLocatorScope::GlobalObject | BindingLocatorScope::GlobalDeclarative => global,
+@@ -420,25 +459,29 @@ impl EnvironmentStack {
+         global: &Gc<DeclarativeEnvironment>,
+     ) {
+         let env = match environment {
+-            BindingLocatorScope::Stack(index) => match self.get(index as usize) {
+-                Some(Environment::Declarative(env)) => env,
++            BindingLocatorScope::Stack(index) => match self.get_raw(index as usize) {
++                Some(env) if !env.is_object() => env,
+                 _ => environment_not_declarative(),
+             },
+             BindingLocatorScope::GlobalObject | BindingLocatorScope::GlobalDeclarative => global,
+         };
+-        if env.get(binding_index).is_none() {
+-            env.set(binding_index, value);
+-        }
++        env.set_if_uninitialized(binding_index, value);
+     }
+
+     /// Push a private environment to the private environment stack.
+     pub(crate) fn push_private(&mut self, environment: Gc<PrivateEnvironment>) {
+-        self.private_stack.push(environment);
++        let parent = self.private_stack.take();
++        self.private_stack = Some(Gc::new(PrivateStackNode {
++            environment,
++            parent,
++        }));
+     }
+
+     /// Pop a private environment from the private environment stack.
+     pub(crate) fn pop_private(&mut self) {
+-        self.private_stack.pop();
++        if let Some(node) = self.private_stack.take() {
++            self.private_stack = node.parent.clone();
++        }
+     }
+
+     /// `ResolvePrivateIdentifier ( privEnv, identifier )`
+@@ -448,10 +491,12 @@ impl EnvironmentStack {
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-resolve-private-identifier
+     pub(crate) fn resolve_private_identifier(&self, identifier: JsString) -> Option<PrivateName> {
+-        for environment in self.private_stack.iter().rev() {
+-            if environment.descriptions().contains(&identifier) {
+-                return Some(PrivateName::new(identifier, environment.id()));
++        let mut current = self.private_stack.as_ref();
++        while let Some(node) = current {
++            if node.environment.descriptions().contains(&identifier) {
++                return Some(PrivateName::new(identifier, node.environment.id()));
+             }
++            current = node.parent.as_ref();
+         }
+         None
+     }
+@@ -459,12 +504,14 @@ impl EnvironmentStack {
+     /// Return all private name descriptions in all private environments.
+     pub(crate) fn private_name_descriptions(&self) -> Vec<&JsString> {
+         let mut names = Vec::new();
+-        for environment in self.private_stack.iter().rev() {
+-            for name in environment.descriptions() {
++        let mut current = self.private_stack.as_ref();
++        while let Some(node) = current {
++            for name in node.environment.descriptions() {
+                 if !names.contains(&name) {
+                     names.push(name);
+                 }
+             }
++            current = node.parent.as_ref();
+         }
+         names
+     }
+@@ -484,6 +531,16 @@ impl EnvironmentStack {
+         self.clone()
+     }
+
++    /// Creates a non-rooting view for an epoch-guarded call cache.
++    #[inline]
++    pub(crate) fn downgrade(&self) -> WeakEnvironmentStack {
++        WeakEnvironmentStack {
++            tip: self.tip.as_ref().map(WeakGc::new),
++            depth: self.depth,
++            private_stack: self.private_stack.as_ref().map(WeakGc::new),
++        }
++    }
++
+     // ---- Private helpers ----
+
+     /// Compute the `(poisoned, with)` flags for a new environment.
+@@ -684,16 +741,20 @@ impl Context {
+             }
+             BindingLocatorScope::GlobalDeclarative => {
+                 let env = self.vm.frame().realm.environment();
+-                Ok(env.get(locator.binding_index()).is_some())
++                Ok(env.is_initialized(locator.binding_index()))
+             }
+-            BindingLocatorScope::Stack(index) => match self.environment_expect(index) {
+-                Environment::Declarative(env) => Ok(env.get(locator.binding_index()).is_some()),
+-                Environment::Object(obj) => {
++            BindingLocatorScope::Stack(index) => {
++                let Some(env) = self.vm.frame().environments.get_raw(index as usize) else {
++                    environment_index_out_of_range();
++                };
++                if let Some(obj) = env.as_object() {
+                     let key = locator.name().clone();
+                     let obj = obj.clone();
+                     self.object_has_property(obj, key)
++                } else {
++                    Ok(env.is_initialized(locator.binding_index()))
+                 }
+-            },
++            }
+         }
+     }
+
+@@ -703,20 +764,37 @@ impl Context {
+         object.has_property(key, self)
+     }
+
++    /// Checks an initialized stack declarative binding without cloning its value.
++    /// Returns `None` when the target is missing or is an object environment, so the caller
++    /// takes the cold path.
++    #[inline(always)]
++    pub(crate) fn stack_declarative_is_initialized(&self, index: u32, binding: u32) -> Option<bool> {
++        let env = self.vm.frame().environments.get_raw(index as usize)?;
++        if env.is_object() {
++            return None;
++        }
++        Some(env.is_initialized(binding))
++    }
++
++    #[inline]
+     pub(crate) fn is_deleted_binding(&self, locator: &BindingLocator) -> bool {
+         match locator.scope() {
+-            BindingLocatorScope::Stack(index) => matches!(
+-                self.environment_expect(index),
+-                Environment::Declarative(env) if env.is_deleted_binding(locator.binding_index())
+-            ),
++            BindingLocatorScope::Stack(index) => {
++                let Some(env) = self.vm.frame().environments.get_raw(index as usize) else {
++                    environment_index_out_of_range();
++                };
++                env.is_deleted_binding(locator.binding_index())
++            }
+             BindingLocatorScope::GlobalObject | BindingLocatorScope::GlobalDeclarative => false,
+         }
+     }
+
++    #[inline]
+     pub(crate) fn restore_deleted_binding(&self, locator: &BindingLocator) {
+-        if let BindingLocatorScope::Stack(index) = locator.scope()
+-            && let Environment::Declarative(env) = self.environment_expect(index)
+-        {
++        if let BindingLocatorScope::Stack(index) = locator.scope() {
++            let Some(env) = self.vm.frame().environments.get_raw(index as usize) else {
++                environment_index_out_of_range();
++            };
+             env.restore_deleted_binding(locator.binding_index());
+         }
+     }
+@@ -767,14 +845,18 @@ impl Context {
+             return self.get_binding_live_cold(locator);
+         };
+         let binding = locator.binding_index();
+-        let Environment::Declarative(env) = self.environment_expect(index) else {
++        let Some(env) = self.vm.frame().environments.get_raw(index as usize) else {
+             return self.get_binding_live_cold(locator);
+         };
+-        match env.kind() {
+-            DeclarativeEnvironmentKind::Function(inner) => Ok(inner.get(binding)),
+-            DeclarativeEnvironmentKind::SmallFunction(inner) => Ok(inner.get(binding)),
+-            DeclarativeEnvironmentKind::Lexical(inner) => Ok(inner.get(binding)),
+-            _ => self.get_binding_live_cold(locator),
++        let fast = match env.kind() {
++            DeclarativeEnvironmentKind::Function(inner) => Some(inner.get(binding)),
++            DeclarativeEnvironmentKind::SmallFunction(inner) => Some(inner.get(binding)),
++            DeclarativeEnvironmentKind::Lexical(inner) => Some(inner.get(binding)),
++            _ => None,
++        };
++        match fast {
++            Some(value) => Ok(value),
++            None => self.get_binding_live_cold(locator),
+         }
+     }
+
+@@ -823,15 +905,17 @@ impl Context {
+         strict: bool,
+     ) -> JsResult<()> {
+         match locator.scope() {
+-            BindingLocatorScope::Stack(index) => match self.environment_expect(index) {
+-                Environment::Declarative(decl) => {
+-                    decl.set(locator.binding_index(), value);
+-                }
+-                Environment::Object(obj) => {
++            BindingLocatorScope::Stack(index) => {
++                let Some(decl) = self.vm.frame().environments.get_raw(index as usize) else {
++                    environment_index_out_of_range();
++                };
++                if let Some(obj) = decl.as_object() {
+                     let object = obj.clone();
+                     self.set_object_binding(object, locator, value, strict)?;
++                } else {
++                    decl.set(locator.binding_index(), value);
+                 }
+-            },
++            }
+             BindingLocatorScope::GlobalDeclarative => {
+                 self.set_global_declarative_binding(locator, value);
+             }
+@@ -892,14 +976,18 @@ impl Context {
+                 obj.__delete__(&key.into(), &mut self.into())
+             }
+             BindingLocatorScope::GlobalDeclarative => Ok(false),
+-            BindingLocatorScope::Stack(index) => match self.environment_expect(index) {
+-                Environment::Declarative(env) => Ok(env.delete_binding(locator.binding_index())),
+-                Environment::Object(obj) => {
++            BindingLocatorScope::Stack(index) => {
++                let Some(env) = self.vm.frame().environments.get_raw(index as usize) else {
++                    environment_index_out_of_range();
++                };
++                if let Some(obj) = env.as_object() {
+                     let key = locator.name().clone();
+                     let obj = obj.clone();
+                     self.delete_object_binding(obj, key)
++                } else {
++                    Ok(env.delete_binding(locator.binding_index()))
+                 }
+-            },
++            }
+         }
+     }
+
+diff --git a/src/object/internal_methods/global.rs b/src/object/internal_methods/global.rs
+index 45695c7..282039f 100644
+--- a/src/object/internal_methods/global.rs
++++ b/src/object/internal_methods/global.rs
+@@ -43,6 +43,20 @@ fn resolve_lazy_global(
+         return;
+     }
+     let Some((index, entry)) = crate::builtins::lazy_global_entry(key) else {
++        let (realm, primed) = {
++            let Some(data) = obj.downcast_ref::<GlobalObjectData>() else {
++                return;
++            };
++            (data.realm(), data.is_primed())
++        };
++        if !primed {
++            let realm = realm.map_or_else(|| context.realm().clone(), Realm::from_inner);
++            if realm.ensure_group(crate::context::intrinsics::LazyGroup::Function)
++                && let Some(data) = obj.downcast_ref::<GlobalObjectData>()
++            {
++                data.mark_primed();
++            }
++        }
+         return;
+     };
+
+diff --git a/src/object/internal_methods/lazy_object.rs b/src/object/internal_methods/lazy_object.rs
+new file mode 100644
+index 0000000..9e20d84
+--- /dev/null
++++ b/src/object/internal_methods/lazy_object.rs
+@@ -0,0 +1,54 @@
++use crate::{
++    Context, JsResult,
++    context::intrinsics::LazyGroup,
++    object::JsObject,
++    property::PropertyKey,
++};
++
++use super::{
++    InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
++    immutable_prototype::immutable_prototype_exotic_set_prototype_of, ordinary_own_property_keys,
++};
++
++/// Internal methods of the deferred `%Object.prototype%` shell.
++pub(crate) static LAZY_OBJECT_PROTOTYPE_INTERNAL_METHODS: InternalObjectMethods =
++    InternalObjectMethods {
++        __set_prototype_of__: immutable_prototype_exotic_set_prototype_of,
++        __own_property_keys__: lazy_own_property_keys,
++        ..ORDINARY_INTERNAL_METHODS
++    };
++
++/// Whether `object` is the deferred `%Object.prototype%` shell.
++#[inline]
++pub(crate) fn is_lazy_object_prototype(object: &JsObject) -> bool {
++    std::ptr::eq(object.vtable(), &LAZY_OBJECT_PROTOTYPE_INTERNAL_METHODS)
++}
++
++/// Materializes the `Object` group if `object` is the still-empty shell.
++#[inline]
++pub(crate) fn ensure_initialized(object: &JsObject, context: &mut Context) {
++    if !is_lazy_object_prototype(object) {
++        return;
++    }
++    if object.borrow().properties().storage.is_empty() {
++        let _ = context.realm().ensure_group(LazyGroup::Object);
++    }
++}
++
++/// Materializes the shell and returns `true` when the caller should retry its lookup.
++#[inline]
++pub(crate) fn materialize_if_needed(object: &JsObject, context: &mut Context) -> bool {
++    if !is_lazy_object_prototype(object) || !object.borrow().properties().storage.is_empty() {
++        return false;
++    }
++    context.realm().ensure_group(LazyGroup::Object)
++}
++
++#[inline(never)]
++fn lazy_own_property_keys(
++    object: &JsObject,
++    context: &mut Context,
++) -> JsResult<Vec<PropertyKey>> {
++    ensure_initialized(object, context);
++    ordinary_own_property_keys(object, context)
++}
+diff --git a/src/realm.rs b/src/realm.rs
+index d14178d..575b499 100644
+--- a/src/realm.rs
++++ b/src/realm.rs
+@@ -246,6 +246,7 @@ struct InnerAux {
+ pub(crate) struct GlobalObjectData {
+     realm: GcRefCell<Option<Gc<Inner>>>,
+     unresolved: Cell<u64>,
++    primed: Cell<bool>,
+ }
+
+ impl GlobalObjectData {
+@@ -253,9 +254,18 @@ impl GlobalObjectData {
+         Self {
+             realm: GcRefCell::new(None),
+             unresolved: Cell::new(u64::MAX),
++            primed: Cell::new(false),
+         }
+     }
+
++    pub(crate) fn is_primed(&self) -> bool {
++        self.primed.get()
++    }
++
++    pub(crate) fn mark_primed(&self) {
++        self.primed.set(true);
++    }
++
+     pub(crate) fn set_realm(&self, realm: Gc<Inner>) {
+         *self.realm.borrow_mut() = Some(realm);
+     }
+@@ -523,6 +533,11 @@ impl Realm {
+         self.inner.global_object.is::<GlobalObjectData>() && self.inner.global_this.is_none()
+     }
+
++    /// Whether the lazy builtin group `group` has already been initialized.
++    pub(crate) fn is_group_initialized(&self, group: LazyGroup) -> bool {
++        self.inner.aux.lazy_mask.get() & group.bit() != 0
++    }
++
+     /// Materializes the lazy builtin group `group` if this realm has not done so yet.
+     ///
+     /// Returns `true` when the group is materialized, and `false` while lazy
+@@ -536,6 +551,20 @@ impl Realm {
+             return true;
+         }
+         self.inner.aux.lazy_mask.set(self.inner.aux.lazy_mask.get() | bit);
++        // Built-in functions inherit from Function.prototype and ordinary objects
++        // from Object.prototype, so materialize both before any other group.
++        if group != LazyGroup::Function
++            && self.inner.aux.lazy_mask.get() & LazyGroup::Function.bit() == 0
++            && !self.ensure_group(LazyGroup::Function)
++        {
++            return false;
++        }
++        if group != LazyGroup::Object
++            && self.inner.aux.lazy_mask.get() & LazyGroup::Object.bit() == 0
++            && !self.ensure_group(LazyGroup::Object)
++        {
++            return false;
++        }
+         crate::builtins::init_lazy_group(self, group);
+         true
+     }
+@@ -775,6 +804,105 @@ mod tests {
+         ]);
+     }
+
++    #[test]
++    fn deferred_math_preserves_global_descriptor_and_order() {
++        run_test_actions([
++            TestAction::assert(
++                "const names = Object.getOwnPropertyNames(globalThis); \
++                 names.indexOf('Math') + 1 === names.indexOf('JSON')",
++            ),
++            TestAction::assert(
++                "const desc = Object.getOwnPropertyDescriptor(globalThis, 'Math'); \
++                 desc.value === Math && desc.writable && !desc.enumerable && desc.configurable",
++            ),
++            TestAction::assert("Math.sqrt(4) === 2 && JSON.parse('1') === 1"),
++        ]);
++    }
++
++    #[test]
++    fn deferred_math_can_be_deleted_before_read() {
++        run_test_actions([
++            TestAction::assert("delete globalThis.Math && !('Math' in globalThis)"),
++            TestAction::run("globalThis.Math = 7"),
++            TestAction::assert("globalThis.Math === 7"),
++        ]);
++    }
++
++    #[test]
++    fn deferred_math_can_be_redefined_before_read() {
++        run_test_actions([
++            TestAction::run("Object.defineProperty(globalThis, 'Math', { value: 9 })"),
++            TestAction::assert("globalThis.Math === 9"),
++        ]);
++    }
++
++    #[test]
++    fn deferred_object_and_function_preserve_global_order_and_surface() {
++        run_test_actions([
++            TestAction::assert(
++                "const names = Object.getOwnPropertyNames(globalThis); \
++                 names.indexOf('Function') + 1 === names.indexOf('Object') && \
++                 names.indexOf('Object') + 1 === names.indexOf('Math')",
++            ),
++            TestAction::assert(
++                "const of = Object.getOwnPropertyDescriptor(globalThis, 'Function'); \
++                 const oo = Object.getOwnPropertyDescriptor(globalThis, 'Object'); \
++                 of.value === Function && oo.value === Object && \
++                 of.writable && oo.writable && !of.enumerable && !oo.enumerable && \
++                 of.configurable && oo.configurable",
++            ),
++            TestAction::assert("Object.keys({ a: 1 }).join() === 'a'"),
++            TestAction::assert("({}).constructor === Object && ({}).toString() === '[object Object]'"),
++            TestAction::assert("({}).hasOwnProperty('x') === false"),
++            TestAction::assert(
++                "Object.getOwnPropertyNames(Object.prototype).join() === \
++                 '__proto__,hasOwnProperty,propertyIsEnumerable,toString,toLocaleString,valueOf,\
++isPrototypeOf,__defineGetter__,__defineSetter__,__lookupGetter__,__lookupSetter__,constructor'",
++            ),
++            TestAction::assert(
++                "Object.getOwnPropertyNames(Function.prototype).join() === \
++                 'apply,bind,call,toString,caller,arguments,constructor,length,name'",
++            ),
++            TestAction::assert(
++                "Function.prototype.call.call(function (a, b) { return a + b; }, null, 1, 2) === 3",
++            ),
++            TestAction::assert("Object.getPrototypeOf(Object) === Function.prototype"),
++            TestAction::assert("Object.getPrototypeOf(Function.prototype) === Object.prototype"),
++        ]);
++    }
++
++    #[test]
++    fn deferred_object_and_function_can_be_deleted_or_redefined_before_read() {
++        run_test_actions([
++            TestAction::assert("delete globalThis.Object && !('Object' in globalThis)"),
++            TestAction::assert("delete globalThis.Function && !('Function' in globalThis)"),
++            TestAction::run("globalThis.Object = 7; globalThis.Function = 8;"),
++            TestAction::assert("globalThis.Object === 7 && globalThis.Function === 8"),
++        ]);
++        run_test_actions([
++            TestAction::run(
++                "Object.defineProperty(globalThis, 'Function', { value: 9, configurable: true }); \
++                 Object.defineProperty(globalThis, 'Object', { value: 10, configurable: true });",
++            ),
++            TestAction::assert("globalThis.Function === 9 && globalThis.Object === 10"),
++        ]);
++    }
++
++    #[test]
++    fn deferred_function_accessors_throw_after_materialization() {
++        run_test_actions([
++            TestAction::assert(
++                "(() => { \
++                   try { \
++                     const getter = Object.getOwnPropertyDescriptor(Function.prototype, 'caller').get; \
++                     getter.call(function () { 'use strict'; }); \
++                     return false; \
++                   } catch (e) { return e instanceof TypeError; } \
++                 })()",
++            ),
++        ]);
++    }
++
+     #[test]
+     fn intrinsics_survive_force_collect() {
+         run_test_actions([
