@@ -20,6 +20,7 @@ const MAX_LOCALS: usize = 8;
 const MAX_PARAMS: usize = 5;
 const MAX_OPS: usize = 48;
 const MAX_REGS: usize = 16;
+const SMALL_REGS: usize = 8;
 pub(crate) const MAX_THIS_PROPS: usize = 4;
 const MAX_OBJ_PROPS: usize = 8;
 const MAX_STR_LITS: usize = 16;
@@ -193,7 +194,14 @@ pub(crate) fn exec_v8_scalar_plan<H: V8PlanHost>(
     host: &mut H,
     ctx: &mut Context,
 ) -> V8PlanExec {
-    match exec_plan_inner(plan, args, host, ctx) {
+    let outcome = if plan.reg_count as usize <= SMALL_REGS {
+        let mut regs: [BoaValue; SMALL_REGS] = std::array::from_fn(|_| BoaValue::undefined());
+        exec_plan_inner(plan, args, &mut regs, host, ctx)
+    } else {
+        let mut regs: [BoaValue; MAX_REGS] = std::array::from_fn(|_| BoaValue::undefined());
+        exec_plan_inner(plan, args, &mut regs, host, ctx)
+    };
+    match outcome {
         Ok(value) => V8PlanExec::Value(value),
         Err(outcome) => outcome,
     }
@@ -202,14 +210,15 @@ pub(crate) fn exec_v8_scalar_plan<H: V8PlanHost>(
 fn exec_plan_inner<H: V8PlanHost>(
     plan: &V8ScalarPlan,
     args: &[BoaValue],
+    regs: &mut [BoaValue],
     host: &mut H,
     ctx: &mut Context,
 ) -> Result<BoaValue, V8PlanExec> {
     if plan.uses_math_imul && !host.math_imul_pristine() {
         return Err(V8PlanExec::Bail);
     }
-    let mut regs: [BoaValue; MAX_REGS] = std::array::from_fn(|_| BoaValue::undefined());
     let mut staged: [Option<BoaValue>; MAX_THIS_PROPS] = std::array::from_fn(|_| None);
+    let mut dirty_mask = 0u8;
     let mut side_effect_ran = false;
     for op in &plan.ops {
         match *op {
@@ -271,6 +280,7 @@ fn exec_plan_inner<H: V8PlanHost>(
                     return Err(V8PlanExec::Bail);
                 }
                 staged[idx] = Some(value);
+                dirty_mask |= 1u8 << idx;
             }
             V8PlanOp::LoadObjProp { dst, src, prop } => {
                 let Some(obj) = regs[src as usize].as_object() else {
@@ -383,16 +393,21 @@ fn exec_plan_inner<H: V8PlanHost>(
                 regs[dst as usize] = result;
             }
             V8PlanOp::ConcatMany { dst, parts, len } => {
-                let result = exec_concat_many(&regs, &parts[..len as usize], ctx, side_effect_ran)?;
+                let result =
+                    exec_concat_many(&regs[..], &parts[..len as usize], ctx, side_effect_ran)?;
                 regs[dst as usize] = result;
             }
             V8PlanOp::Return { src } => {
                 let value = regs[src as usize].clone();
-                commit_staged_writes(plan, &mut staged, host)?;
+                if dirty_mask != 0 {
+                    commit_staged_writes(plan, &mut staged, host)?;
+                }
                 return Ok(value);
             }
             V8PlanOp::ReturnUndefined => {
-                commit_staged_writes(plan, &mut staged, host)?;
+                if dirty_mask != 0 {
+                    commit_staged_writes(plan, &mut staged, host)?;
+                }
                 return Ok(BoaValue::undefined());
             }
         }
@@ -458,7 +473,23 @@ pub(crate) fn exec_v8_pure_num_plan(
     if !plan.is_pure_num || (plan.uses_math_imul && !math_imul_ok) {
         return None;
     }
-    let mut regs = [0.0f64; MAX_REGS];
+    if plan.reg_count as usize <= SMALL_REGS {
+        let mut regs = [0.0f64; SMALL_REGS];
+        exec_pure_num_ops(plan, args, &mut regs, this_vals, this_writable)
+    } else {
+        let mut regs = [0.0f64; MAX_REGS];
+        exec_pure_num_ops(plan, args, &mut regs, this_vals, this_writable)
+    }
+}
+
+#[inline(always)]
+fn exec_pure_num_ops(
+    plan: &V8ScalarPlan,
+    args: &[BoaValue],
+    regs: &mut [f64],
+    this_vals: &mut [f64; MAX_THIS_PROPS],
+    this_writable: u8,
+) -> Option<(BoaValue, u8)> {
     let mut staged = [0.0f64; MAX_THIS_PROPS];
     let mut dirty_mask = 0u8;
     for op in &plan.ops {
@@ -539,9 +570,11 @@ pub(crate) fn exec_v8_pure_num_plan(
                 regs[dst as usize] = f64::from(a.wrapping_mul(b));
             }
             V8PlanOp::Return { src } => {
-                for idx in 0..MAX_THIS_PROPS {
-                    if (dirty_mask & (1u8 << idx)) != 0 {
-                        this_vals[idx] = staged[idx];
+                if dirty_mask != 0 {
+                    for idx in 0..MAX_THIS_PROPS {
+                        if (dirty_mask & (1u8 << idx)) != 0 {
+                            this_vals[idx] = staged[idx];
+                        }
                     }
                 }
                 let v = regs[src as usize];
@@ -554,9 +587,11 @@ pub(crate) fn exec_v8_pure_num_plan(
                 return Some((val, dirty_mask));
             }
             V8PlanOp::ReturnUndefined => {
-                for idx in 0..MAX_THIS_PROPS {
-                    if (dirty_mask & (1u8 << idx)) != 0 {
-                        this_vals[idx] = staged[idx];
+                if dirty_mask != 0 {
+                    for idx in 0..MAX_THIS_PROPS {
+                        if (dirty_mask & (1u8 << idx)) != 0 {
+                            this_vals[idx] = staged[idx];
+                        }
                     }
                 }
                 return Some((BoaValue::undefined(), dirty_mask));
@@ -569,14 +604,19 @@ pub(crate) fn exec_v8_pure_num_plan(
 
 #[inline]
 fn f64_to_i32(x: f64) -> i32 {
-    if !x.is_finite() || x == 0.0 {
+    if x >= -2147483648.0 && x < 2147483648.0 {
+        return x as i32;
+    }
+    f64_to_i32_slow(x)
+}
+
+#[cold]
+#[inline(never)]
+fn f64_to_i32_slow(x: f64) -> i32 {
+    if !x.is_finite() {
         return 0;
     }
-    let t = x.trunc();
-    if t >= -2147483648.0 && t <= 2147483647.0 {
-        return t as i32;
-    }
-    t.rem_euclid(4294967296.0) as u32 as i32
+    x.trunc().rem_euclid(4294967296.0) as u32 as i32
 }
 
 fn write_i32_ascii(value: i32, buffer: &mut [u8; 16]) -> u8 {
@@ -801,7 +841,7 @@ enum ConcatPart {
 }
 
 fn exec_concat_many(
-    regs: &[BoaValue; MAX_REGS],
+    regs: &[BoaValue],
     parts: &[u8],
     ctx: &mut Context,
     side_effect_ran: bool,
@@ -3043,13 +3083,22 @@ mod tests {
             1.9,
             -1.9,
             2147483647.0,
+            2147483647.9,
             2147483648.0,
+            2147483648.5,
+            -2147483647.9,
             -2147483648.0,
+            -2147483648.5,
+            -2147483648.9,
             -2147483649.0,
             4294967295.0,
+            4294967295.9,
             4294967296.0,
             4294967297.0,
+            -4294967296.0,
             -4294967296.5,
+            9007199254740991.0,
+            -9007199254740991.0,
             1e20,
             -1e20,
         ];
@@ -3060,6 +3109,103 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected int32 for {script}"));
             assert_eq!(f64_to_i32(value), expected, "value {value}");
         }
+    }
+
+    #[test]
+    fn register_slice_dispatch_handles_small_and_large_plans() {
+        let mut ctx = Context::default();
+        let mut host = MockHost::new(&[]);
+
+        let small_pure = compile("f(a, b) { return (a + b) | 0; }");
+        assert!(small_pure.is_pure_num);
+        assert!(small_pure.reg_count as usize <= SMALL_REGS);
+        let large_pure = compile(
+            "f(a) { const x0 = a + 0; const x1 = a + 1; const x2 = a + 2; const x3 = a + 3; const x4 = a + 4; const x5 = a + 5; const x6 = a + 6; const x7 = a + 7; return x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7; }",
+        );
+        assert!(large_pure.is_pure_num);
+        assert!(large_pure.reg_count as usize > SMALL_REGS);
+        assert!(large_pure.reg_count as usize <= MAX_REGS);
+
+        let mut this_vals = [0.0f64; MAX_THIS_PROPS];
+        let (val, mask) = exec_v8_pure_num_plan(
+            &small_pure,
+            &[BoaValue::from(2), BoaValue::from(3)],
+            &mut this_vals,
+            0,
+            true,
+        )
+        .expect("small pure plan");
+        assert_eq!(mask, 0);
+        assert_eq!(val.as_number(), Some(5.0));
+
+        let mut this_vals = [0.0f64; MAX_THIS_PROPS];
+        let (val, mask) = exec_v8_pure_num_plan(
+            &large_pure,
+            &[BoaValue::from(10)],
+            &mut this_vals,
+            0,
+            true,
+        )
+        .expect("large pure plan");
+        assert_eq!(mask, 0);
+        assert_eq!(val.as_number(), Some(108.0));
+
+        let small_concat = compile(
+            "echoLong(prefix, text, suffix) { return `${prefix}|${text}|${suffix}`; }",
+        );
+        assert!(small_concat.reg_count as usize <= SMALL_REGS);
+        assert_eq!(
+            str_of(exec_plan(
+                &small_concat,
+                &[str_val("left"), str_val("middle"), str_val("right")],
+                &mut host,
+                &mut ctx,
+            )),
+            "left|middle|right"
+        );
+
+        let large_concat = compile(
+            "f(a) { const x0 = a + 0; const x1 = a + 1; const x2 = a + 2; const x3 = a + 3; const x4 = a + 4; const x5 = a + 5; const x6 = a + 6; const x7 = a + 7; return `${x0}${x1}${x2}${x3}${x4}${x5}${x6}${x7}`; }",
+        );
+        assert!(large_concat.reg_count as usize > SMALL_REGS);
+        assert!(large_concat.reg_count as usize <= MAX_REGS);
+        assert_eq!(
+            str_of(exec_plan(
+                &large_concat,
+                &[BoaValue::from(10)],
+                &mut host,
+                &mut ctx,
+            )),
+            "1011121314151617"
+        );
+
+        let small_call = compile("f(cb, a) { return cb(a, 1) | 0; }");
+        assert!(small_call.reg_count as usize <= SMALL_REGS);
+        let cb_add = eval(&mut ctx, "(function(a, b) { return a + b; })");
+        assert_eq!(
+            num_of(exec_plan(
+                &small_call,
+                &[cb_add.clone(), BoaValue::from(4)],
+                &mut host,
+                &mut ctx,
+            )),
+            5.0
+        );
+
+        let large_call = compile(
+            "f(a, cb) { const x0 = a + 0; const x1 = a + 1; const x2 = a + 2; const x3 = a + 3; const x4 = a + 4; const x5 = a + 5; const x6 = a + 6; const x7 = a + 7; return cb(a, x0) + x0; }",
+        );
+        assert!(large_call.reg_count as usize > SMALL_REGS);
+        assert!(large_call.reg_count as usize <= MAX_REGS);
+        assert_eq!(
+            num_of(exec_plan(
+                &large_call,
+                &[BoaValue::from(10), cb_add],
+                &mut host,
+                &mut ctx,
+            )),
+            30.0
+        );
     }
 
     #[test]
