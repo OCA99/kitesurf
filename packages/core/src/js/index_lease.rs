@@ -28,6 +28,7 @@ const IDX_STATE_WORD: usize = 9;
 const IDX_BUF_WORD: usize = 7;
 const IDX_PROBE_FLAG: u32 = 0x0100_0000;
 const IDX_PRISTINE_SET_FLAG: u32 = 0x0200_0000;
+const IDX_PRISTINE_SUBARRAY_FLAG: u32 = 0x0400_0000;
 const IDX_PROBE_MODE_LEN: u32 = 1;
 const IDX_PROBE_MODE_BYTE_LEN: u32 = 2;
 const IDX_PROBE_UNKNOWN: u8 = 0;
@@ -69,6 +70,7 @@ struct IdxLeaseSlot {
     cooldown: u8,
     pristine: bool,
     pristine_set: bool,
+    pristine_subarray: bool,
     data: IdxLeaseData,
 }
 
@@ -136,7 +138,11 @@ fn idx_lease_typed_meta(slot: u32) -> Option<(u8, u16, bool)> {
     })
 }
 
-fn decode_index_snapshot(r: f64, pristine: u32, buf_id: u32) -> Option<(u8, u16, u32, bool, bool)> {
+fn decode_index_snapshot(
+    r: f64,
+    pristine: u32,
+    buf_id: u32,
+) -> Option<(u8, u16, u32, bool, bool, bool)> {
     let enc = if r.is_finite() { r as u32 } else { return None };
     if enc == 0 {
         return None;
@@ -162,6 +168,7 @@ fn decode_index_snapshot(r: f64, pristine: u32, buf_id: u32) -> Option<(u8, u16,
         buf_id,
         pristine & 1 != 0,
         pristine & IDX_PRISTINE_SET_FLAG != 0,
+        pristine & IDX_PRISTINE_SUBARRAY_FLAG != 0,
     ))
 }
 
@@ -201,6 +208,7 @@ fn store_snapshot_lease(
     buf_id: u32,
     pristine: bool,
     pristine_set: bool,
+    pristine_subarray: bool,
 ) {
     let n = usize::from(len);
     let object_array = kind == IDX_KIND_V8_OBJ_ARRAY;
@@ -219,6 +227,7 @@ fn store_snapshot_lease(
                 cooldown: 0,
                 pristine: false,
                 pristine_set: false,
+                pristine_subarray: false,
                 data: IdxLeaseData::Empty,
             })
         });
@@ -232,6 +241,7 @@ fn store_snapshot_lease(
         bucket.cooldown = 0;
         bucket.pristine = pristine;
         bucket.pristine_set = pristine_set;
+        bucket.pristine_subarray = pristine_subarray;
         let reused = match &mut bucket.data {
             IdxLeaseData::Numbers(buf) if !object_array && buf.len() == n => {
                 fill_snapshot_nums(buf, n);
@@ -271,6 +281,7 @@ fn store_index_lease(
     buf_id: u32,
     pristine: bool,
     pristine_set: bool,
+    pristine_subarray: bool,
     data: IdxLeaseData,
 ) {
     let bi = idx_bucket(slot);
@@ -288,6 +299,7 @@ fn store_index_lease(
                 cooldown: 0,
                 pristine: false,
                 pristine_set: false,
+                pristine_subarray: false,
                 data: IdxLeaseData::Empty,
             })
         });
@@ -301,6 +313,7 @@ fn store_index_lease(
         bucket.cooldown = 0;
         bucket.pristine = pristine;
         bucket.pristine_set = pristine_set;
+        bucket.pristine_subarray = pristine_subarray;
         bucket.data = data;
         IDX_LIVE.with(|c| c.set(true));
         mark_index_lease_live();
@@ -436,6 +449,7 @@ pub(crate) fn flush_and_drop_buf_id(buf_id: u32, keep_slot: Option<u32>) {
             slot.buf_id = 0;
             slot.pristine = false;
             slot.pristine_set = false;
+            slot.pristine_subarray = false;
             slot.dirty = false;
         }
     });
@@ -464,6 +478,7 @@ pub(crate) fn record_packed_typed_snapshot(slot: u32, kind_len: u32, buf_id: u32
     let kind = (kind_len & 0xff) as u8;
     let len = ((kind_len >> 8) & 0xffff) as u16;
     let pristine_set = kind_len & IDX_PRISTINE_SET_FLAG != 0;
+    let pristine_subarray = kind_len & IDX_PRISTINE_SUBARRAY_FLAG != 0;
     if !(IDX_KIND_F32..IDX_KIND_ARRAY).contains(&kind)
         || len == 0
         || usize::from(len) > IDX_LEASE_MAX
@@ -488,13 +503,431 @@ pub(crate) fn record_packed_typed_snapshot(slot: u32, kind_len: u32, buf_id: u32
     if bucket_dirty_conflict {
         return;
     }
-    store_snapshot_lease(slot, epoch, kind, len, buf_id, true, pristine_set);
+    store_snapshot_lease(
+        slot,
+        epoch,
+        kind,
+        len,
+        buf_id,
+        true,
+        pristine_set,
+        pristine_subarray,
+    );
 }
 
-// Local same-kind TypedArray.set between live leases; returns false to fall back to V8.
-pub(crate) fn try_local_typed_set(
-    dst_slot: u32,
-    src_slot: u32,
+// Bounded lazy TypedArray view table: primitives only, ids are 1-based like LazyV8Table.
+const LAZY_TA_MAX: usize = 64;
+
+#[derive(Clone, Copy)]
+struct LazyTaView {
+    parent_slot: u32,
+    buf_id: u32,
+    kind: u8,
+    elem_offset: u16,
+    len: u16,
+    epoch: u32,
+    pristine_set: bool,
+    self_weak: Option<u64>,
+}
+
+struct LazyTaTable {
+    entries: Vec<Option<LazyTaView>>,
+    free: Vec<u32>,
+}
+
+impl LazyTaTable {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self, view: LazyTaView) -> Option<u32> {
+        if let Some(idx) = self.free.pop() {
+            self.entries[idx as usize] = Some(view);
+            return Some(idx + 1);
+        }
+        if self.entries.len() >= LAZY_TA_MAX {
+            return None;
+        }
+        self.entries.push(Some(view));
+        Some(self.entries.len() as u32)
+    }
+
+    fn get(&self, id: u32) -> Option<LazyTaView> {
+        let idx = usize::try_from(id.checked_sub(1)?).ok()?;
+        self.entries.get(idx)?.as_ref().copied()
+    }
+
+    fn remove(&mut self, id: u32) -> Option<u64> {
+        let idx = usize::try_from(id.checked_sub(1)?).ok()?;
+        let view = self.entries.get_mut(idx)?.take()?;
+        self.free.push(idx as u32);
+        view.self_weak
+    }
+
+    fn set_weak(&mut self, id: u32, weak: u64) -> bool {
+        let Some(idx) = id.checked_sub(1).and_then(|n| usize::try_from(n).ok()) else {
+            return false;
+        };
+        let Some(Some(view)) = self.entries.get_mut(idx) else {
+            return false;
+        };
+        view.self_weak = Some(weak);
+        true
+    }
+}
+
+thread_local! {
+    static LAZY_TA_VIEWS: RefCell<LazyTaTable> = const { RefCell::new(LazyTaTable::new()) };
+}
+
+// Registers a lazy TA view; returns None when the bounded table is full.
+pub(crate) fn lazy_ta_insert(
+    parent_slot: u32,
+    kind: u8,
+    buf_id: u32,
+    elem_offset: u16,
+    len: u16,
+    pristine_set: bool,
+) -> Option<u32> {
+    let epoch = boa_to_v8_epoch();
+    if epoch == 0 || buf_id == 0 {
+        return None;
+    }
+    let view = LazyTaView {
+        parent_slot,
+        buf_id,
+        kind,
+        elem_offset,
+        len,
+        epoch,
+        pristine_set,
+        self_weak: None,
+    };
+    LAZY_TA_VIEWS.with(|cell| cell.borrow_mut().alloc(view))
+}
+
+pub(crate) fn lazy_ta_set_weak(id: u32, weak: u64) -> bool {
+    LAZY_TA_VIEWS.with(|cell| cell.borrow_mut().set_weak(id, weak))
+}
+
+pub(crate) fn lazy_ta_weak(id: u32) -> Option<u64> {
+    LAZY_TA_VIEWS.with(|cell| cell.borrow().get(id).and_then(|v| v.self_weak))
+}
+
+// Removes a lazy TA view and returns its weak Boa slot for the caller to release.
+pub(crate) fn lazy_ta_remove(id: u32) -> Option<u64> {
+    LAZY_TA_VIEWS.with(|cell| cell.borrow_mut().remove(id))
+}
+
+// Metadata survives epoch bumps so an escaping view can still materialize in V8.
+pub(crate) fn lazy_ta_get_meta(id: u32) -> Option<(u32, u8, u16, u16, u32)> {
+    LAZY_TA_VIEWS.with(|cell| {
+        let view = cell.borrow().get(id)?;
+        Some((
+            view.parent_slot,
+            view.kind,
+            view.elem_offset,
+            view.len,
+            view.buf_id,
+        ))
+    })
+}
+
+fn resolve_live_view(id: u32, epoch: u32) -> Option<LazyTaView> {
+    if epoch == 0 || !index_leases_live() {
+        return None;
+    }
+    let view = LAZY_TA_VIEWS.with(|cell| cell.borrow().get(id))?;
+    if view.epoch != epoch || view.buf_id == 0 {
+        return None;
+    }
+    let parent_len = IDX_LEASES.with(|cell| {
+        let table = cell.borrow();
+        let b = table.buckets[idx_bucket(view.parent_slot)].as_ref()?;
+        let live = b.slot == view.parent_slot
+            && b.epoch == epoch
+            && b.kind == view.kind
+            && b.kind >= IDX_KIND_F32
+            && b.kind < IDX_KIND_ARRAY
+            && b.buf_id == view.buf_id
+            && b.pristine
+            && matches!(b.data, IdxLeaseData::Numbers(_));
+        live.then_some(usize::from(b.len))
+    })?;
+    if usize::from(view.elem_offset) + usize::from(view.len) > parent_len {
+        return None;
+    }
+    Some(view)
+}
+
+fn clamp_subarray_bounds(begin: f64, end: f64, has_end: bool, len: i64) -> Option<(u16, u16)> {
+    if !begin.is_finite() || begin.abs() > 1e9 {
+        return None;
+    }
+    if has_end && (!end.is_finite() || end.abs() > 1e9) {
+        return None;
+    }
+    let b = begin.trunc() as i64;
+    let begin_idx = if b < 0 { (len + b).max(0) } else { b.min(len) };
+    let end_idx = if has_end {
+        let e = end.trunc() as i64;
+        if e < 0 {
+            (len + e).max(0)
+        } else {
+            e.min(len)
+        }
+    } else {
+        len
+    };
+    let new_len = (end_idx - begin_idx).max(0);
+    Some((u16::try_from(begin_idx).ok()?, u16::try_from(new_len).ok()?))
+}
+
+// Clamps subarray bounds against a leased live typed array; None falls back to V8.
+pub(crate) fn try_prepare_lazy_subarray(
+    slot: u32,
+    begin: f64,
+    end: f64,
+    has_end: bool,
+) -> Option<(u32, u8, u32, u16, u16, bool)> {
+    if !index_leases_live() {
+        return None;
+    }
+    let epoch = boa_to_v8_epoch();
+    if epoch == 0 {
+        return None;
+    }
+    let (kind, buf_id, len, pristine_set) = IDX_LEASES.with(|cell| {
+        let table = cell.borrow();
+        let b = table.buckets[idx_bucket(slot)].as_ref()?;
+        let ok = b.slot == slot
+            && b.epoch == epoch
+            && b.kind >= IDX_KIND_F32
+            && b.kind < IDX_KIND_ARRAY
+            && b.pristine
+            && b.pristine_subarray
+            && b.buf_id != 0
+            && matches!(b.data, IdxLeaseData::Numbers(_));
+        ok.then_some((b.kind, b.buf_id, b.len, b.pristine_set))
+    })?;
+    let (begin_idx, new_len) = clamp_subarray_bounds(begin, end, has_end, i64::from(len))?;
+    Some((slot, kind, buf_id, begin_idx, new_len, pristine_set))
+}
+
+// Populates a length-probed typed array's element snapshot so subarray() can stay lazy.
+pub(crate) fn try_ensure_typed_snapshot_for_subarray(slot: u32, ctx: &mut Context) -> bool {
+    if !index_leases_live() {
+        return false;
+    }
+    let epoch = boa_to_v8_epoch();
+    if epoch == 0 {
+        return false;
+    }
+    let needs_snapshot = IDX_LEASES.with(|cell| {
+        let table = cell.borrow();
+        table.buckets[idx_bucket(slot)].as_ref().is_some_and(|b| {
+            b.slot == slot
+                && b.epoch == epoch
+                && b.kind >= IDX_KIND_F32
+                && b.kind < IDX_KIND_ARRAY
+                && b.pristine
+                && b.pristine_subarray
+                && b.buf_id != 0
+                && matches!(b.data, IdxLeaseData::Empty)
+        })
+    });
+    if !needs_snapshot {
+        return false;
+    }
+    ensure_index_lease(slot, ctx)
+}
+
+// Nested subarray on a lazy view: clamps against the view length, keeps the root slot.
+pub(crate) fn try_prepare_lazy_subarray_view(
+    view_id: u32,
+    begin: f64,
+    end: f64,
+    has_end: bool,
+) -> Option<(u32, u8, u32, u16, u16, bool)> {
+    let epoch = boa_to_v8_epoch();
+    let view = resolve_live_view(view_id, epoch)?;
+    let parent_sub_pristine = IDX_LEASES.with(|cell| {
+        let table = cell.borrow();
+        table.buckets[idx_bucket(view.parent_slot)]
+            .as_ref()
+            .is_some_and(|b| b.slot == view.parent_slot && b.epoch == epoch && b.pristine_subarray)
+    });
+    if !parent_sub_pristine {
+        return None;
+    }
+    let (begin_idx, new_len) = clamp_subarray_bounds(begin, end, has_end, i64::from(view.len))?;
+    let elem_offset = view.elem_offset.checked_add(begin_idx)?;
+    Some((
+        view.parent_slot,
+        view.kind,
+        view.buf_id,
+        elem_offset,
+        new_len,
+        view.pristine_set,
+    ))
+}
+
+pub(crate) fn try_lazy_ta_length(lazy_id: u32) -> Option<BoaValue> {
+    let epoch = boa_to_v8_epoch();
+    let view = resolve_live_view(lazy_id, epoch)?;
+    Some(BoaValue::from(u32::from(view.len)))
+}
+
+pub(crate) fn try_lazy_ta_byte_length(lazy_id: u32) -> Option<BoaValue> {
+    let epoch = boa_to_v8_epoch();
+    let view = resolve_live_view(lazy_id, epoch)?;
+    Some(BoaValue::from(
+        u32::from(view.len) * idx_elem_size(view.kind),
+    ))
+}
+
+pub(crate) fn try_lazy_ta_get(lazy_id: u32, idx: u32) -> Option<BoaValue> {
+    let epoch = boa_to_v8_epoch();
+    let view = resolve_live_view(lazy_id, epoch)?;
+    if idx >= u32::from(view.len) {
+        return None;
+    }
+    let at = usize::from(view.elem_offset) + usize::try_from(idx).ok()?;
+    let val = IDX_LEASES.with(|cell| {
+        let table = cell.borrow();
+        let b = table.buckets[idx_bucket(view.parent_slot)].as_ref()?;
+        let IdxLeaseData::Numbers(vals) = &b.data else {
+            return None;
+        };
+        vals.get(at).copied()
+    })?;
+    Some(BoaValue::from(val))
+}
+
+pub(crate) fn try_lazy_ta_set(lazy_id: u32, idx: u32, val: f64) -> bool {
+    let epoch = boa_to_v8_epoch();
+    let Some(view) = resolve_live_view(lazy_id, epoch) else {
+        return false;
+    };
+    if idx >= u32::from(view.len) {
+        return false;
+    }
+    let Ok(idx) = usize::try_from(idx) else {
+        return false;
+    };
+    let parent_bi = idx_bucket(view.parent_slot);
+    let wrote = IDX_LEASES.with(|cell| {
+        let dirty_alias = {
+            let table = cell.borrow();
+            table.buckets.iter().enumerate().any(|(j, b)| {
+                j != parent_bi
+                    && b.as_ref().is_some_and(|b| {
+                        b.dirty
+                            && b.kind >= IDX_KIND_F32
+                            && b.kind < IDX_KIND_ARRAY
+                            && b.buf_id == view.buf_id
+                    })
+            })
+        };
+        if dirty_alias {
+            return false;
+        }
+        let mut table = cell.borrow_mut();
+        let at = usize::from(view.elem_offset) + idx;
+        {
+            let Some(b) = table.buckets[parent_bi].as_mut() else {
+                return false;
+            };
+            if b.slot != view.parent_slot
+                || b.epoch != epoch
+                || b.kind != view.kind
+                || b.buf_id != view.buf_id
+            {
+                return false;
+            }
+            let IdxLeaseData::Numbers(vals) = &mut b.data else {
+                return false;
+            };
+            if at >= vals.len()
+                || usize::from(view.elem_offset) + usize::from(view.len) > vals.len()
+            {
+                return false;
+            }
+            vals[at] = narrow_idx_value(view.kind, val);
+            b.dirty = true;
+        }
+        drop_alias_buckets(&mut table, parent_bi, view.buf_id);
+        true
+    });
+    if wrote {
+        IDX_DIRTY.with(|c| c.set(true));
+        boa_lease_mark_dirty();
+    }
+    wrote
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TypedSetView {
+    Slot(u32),
+    Lazy(u32),
+}
+
+#[derive(Clone, Copy)]
+struct TypedViewRef {
+    slot: u32,
+    elem_offset: usize,
+    len: usize,
+    kind: u8,
+    buf_id: u32,
+    pristine_set: bool,
+}
+
+fn resolve_live_typed_slot(slot: u32, epoch: u32) -> Option<TypedViewRef> {
+    IDX_LEASES.with(|cell| {
+        let table = cell.borrow();
+        let b = table.buckets[idx_bucket(slot)].as_ref()?;
+        let ok = b.slot == slot
+            && b.epoch == epoch
+            && b.kind >= IDX_KIND_F32
+            && b.kind < IDX_KIND_ARRAY
+            && b.pristine
+            && b.buf_id != 0
+            && matches!(b.data, IdxLeaseData::Numbers(_));
+        ok.then_some(TypedViewRef {
+            slot,
+            elem_offset: 0,
+            len: usize::from(b.len),
+            kind: b.kind,
+            buf_id: b.buf_id,
+            pristine_set: b.pristine_set,
+        })
+    })
+}
+
+fn resolve_set_view(view: TypedSetView, epoch: u32) -> Option<TypedViewRef> {
+    match view {
+        TypedSetView::Slot(slot) => resolve_live_typed_slot(slot, epoch),
+        TypedSetView::Lazy(id) => {
+            let v = resolve_live_view(id, epoch)?;
+            Some(TypedViewRef {
+                slot: v.parent_slot,
+                elem_offset: usize::from(v.elem_offset),
+                len: usize::from(v.len),
+                kind: v.kind,
+                buf_id: v.buf_id,
+                pristine_set: v.pristine_set,
+            })
+        }
+    }
+}
+
+// Local same-kind TypedArray.set over live leases and lazy views; false falls back to V8.
+pub(crate) fn try_local_typed_set_any(
+    dst_view: TypedSetView,
+    src_view: TypedSetView,
     offset: f64,
     has_offset: u32,
 ) -> bool {
@@ -516,112 +949,156 @@ pub(crate) fn try_local_typed_set(
     } else {
         return false;
     };
-    let dst_bi = idx_bucket(dst_slot);
-    let src_bi = idx_bucket(src_slot);
+    let Some(dst) = resolve_set_view(dst_view, epoch) else {
+        return false;
+    };
+    let Some(src) = resolve_set_view(src_view, epoch) else {
+        return false;
+    };
+    if !dst.pristine_set
+        || dst.kind < IDX_KIND_F32
+        || dst.kind >= IDX_KIND_ARRAY
+        || dst.kind != src.kind
+        || dst.buf_id == 0
+        || src.buf_id == 0
+    {
+        return false;
+    }
+    let Some(end) = off.checked_add(src.len) else {
+        return false;
+    };
+    if end > dst.len {
+        return false;
+    }
+    let Some(dst_start) = dst.elem_offset.checked_add(off) else {
+        return false;
+    };
+    let dst_end = dst_start + src.len;
+    let src_start = src.elem_offset;
+    let src_end = src_start + src.len;
+    let dst_bi = idx_bucket(dst.slot);
+    let src_bi = idx_bucket(src.slot);
     let outcome = IDX_LEASES.with(|cell| {
         let mut table = cell.borrow_mut();
-        let (dst_buf_id, src_buf_id, dst_len, src_len) = {
-            let Some(d) = table.buckets[dst_bi].as_ref() else {
-                return 0u8;
-            };
-            if d.slot != dst_slot
-                || d.epoch != epoch
-                || d.kind < IDX_KIND_F32
-                || d.kind >= IDX_KIND_ARRAY
-                || !d.pristine
-                || !d.pristine_set
-                || d.buf_id == 0
-                || !matches!(d.data, IdxLeaseData::Numbers(_))
-            {
-                return 0;
-            }
-            let Some(s) = table.buckets[src_bi].as_ref() else {
-                return 0;
-            };
-            if s.slot != src_slot
-                || s.epoch != epoch
-                || s.kind != d.kind
-                || !s.pristine
-                || s.buf_id == 0
-                || !matches!(s.data, IdxLeaseData::Numbers(_))
-            {
-                return 0;
-            }
-            (d.buf_id, s.buf_id, usize::from(d.len), usize::from(s.len))
-        };
-        let Some(end) = off.checked_add(src_len) else {
-            return 0;
-        };
-        if end > dst_len {
-            return 0;
-        }
-        let dirty_dst_alias = table.buckets.iter().enumerate().any(|(j, b)| {
-            j != dst_bi
-                && b.as_ref().is_some_and(|b| {
-                    b.dirty
-                        && b.kind >= IDX_KIND_F32
-                        && b.kind < IDX_KIND_ARRAY
-                        && b.buf_id == dst_buf_id
-                })
-        });
-        if dirty_dst_alias {
-            return 0;
-        }
-        if src_buf_id != dst_buf_id {
-            let dirty_src_alias = table.buckets.iter().enumerate().any(|(j, b)| {
-                j != src_bi
+        {
+            let dirty_dst_alias = table.buckets.iter().enumerate().any(|(j, b)| {
+                j != dst_bi
                     && b.as_ref().is_some_and(|b| {
                         b.dirty
                             && b.kind >= IDX_KIND_F32
                             && b.kind < IDX_KIND_ARRAY
-                            && b.buf_id == src_buf_id
+                            && b.buf_id == dst.buf_id
                     })
             });
-            if dirty_src_alias {
+            if dirty_dst_alias {
+                return 0u8;
+            }
+            if src.buf_id != dst.buf_id {
+                let dirty_src_alias = table.buckets.iter().enumerate().any(|(j, b)| {
+                    j != src_bi
+                        && b.as_ref().is_some_and(|b| {
+                            b.dirty
+                                && b.kind >= IDX_KIND_F32
+                                && b.kind < IDX_KIND_ARRAY
+                                && b.buf_id == src.buf_id
+                        })
+                });
+                if dirty_src_alias {
+                    return 0;
+                }
+            } else if dst.slot != src.slot
+                && table.buckets[dst_bi].as_ref().is_some_and(|d| d.dirty)
+            {
                 return 0;
             }
-        } else if dst_slot != src_slot && table.buckets[dst_bi].as_ref().is_some_and(|d| d.dirty) {
+        }
+        if dst.slot == src.slot {
+            if src_start == dst_start {
+                return 1;
+            }
+            let Some(dst_entry) = table.buckets[dst_bi].as_mut() else {
+                return 0;
+            };
+            if dst_entry.slot != dst.slot
+                || dst_entry.epoch != epoch
+                || dst_entry.kind != dst.kind
+                || dst_entry.buf_id != dst.buf_id
+            {
+                return 0;
+            }
+            let IdxLeaseData::Numbers(vals) = &mut dst_entry.data else {
+                return 0;
+            };
+            if src_end > vals.len() || dst_end > vals.len() {
+                return 0;
+            }
+            vals.copy_within(src_start..src_end, dst_start);
+            dst_entry.dirty = true;
+            drop_alias_buckets(&mut table, dst_bi, dst.buf_id);
+            return 2;
+        }
+        let (dst_side, src_side) = if dst_bi < src_bi {
+            let (left, right) = table.buckets.split_at_mut(src_bi);
+            (&mut left[dst_bi], &right[0])
+        } else {
+            let (left, right) = table.buckets.split_at_mut(dst_bi);
+            (&mut right[0], &left[src_bi])
+        };
+        let Some(dst_entry) = dst_side.as_mut() else {
+            return 0;
+        };
+        let Some(src_entry) = src_side.as_ref() else {
+            return 0;
+        };
+        if dst_entry.slot != dst.slot
+            || dst_entry.epoch != epoch
+            || dst_entry.kind != dst.kind
+            || dst_entry.buf_id != dst.buf_id
+            || src_entry.slot != src.slot
+            || src_entry.epoch != epoch
+            || src_entry.kind != src.kind
+            || src_entry.buf_id != src.buf_id
+        {
             return 0;
         }
-        if dst_bi == src_bi {
-            return 1;
+        let (IdxLeaseData::Numbers(dst_vals), IdxLeaseData::Numbers(src_vals)) =
+            (&mut dst_entry.data, &src_entry.data)
+        else {
+            return 0;
+        };
+        if src_end > src_vals.len() || dst_end > dst_vals.len() {
+            return 0;
         }
-        {
-            let (dst_side, src_side) = if dst_bi < src_bi {
-                let (left, right) = table.buckets.split_at_mut(src_bi);
-                (&mut left[dst_bi], &right[0])
-            } else {
-                let (left, right) = table.buckets.split_at_mut(dst_bi);
-                (&mut right[0], &left[src_bi])
-            };
-            let Some(dst_entry) = dst_side.as_mut() else {
-                return 0;
-            };
-            let Some(src_entry) = src_side.as_ref() else {
-                return 0;
-            };
-            let (IdxLeaseData::Numbers(dst_vals), IdxLeaseData::Numbers(src_vals)) =
-                (&mut dst_entry.data, &src_entry.data)
-            else {
-                return 0;
-            };
-            if src_len > src_vals.len() || end > dst_vals.len() {
-                return 0;
-            }
-            dst_vals[off..end].copy_from_slice(&src_vals[..src_len]);
-            dst_entry.dirty = true;
-        }
-        drop_alias_buckets(&mut table, dst_bi, dst_buf_id);
+        dst_vals[dst_start..dst_end].copy_from_slice(&src_vals[src_start..src_end]);
+        dst_entry.dirty = true;
+        drop_alias_buckets(&mut table, dst_bi, dst.buf_id);
         2
     });
-    if outcome == 0 {
-        return false;
+    match outcome {
+        0 => false,
+        1 => true,
+        _ => {
+            IDX_DIRTY.with(|c| c.set(true));
+            boa_lease_mark_dirty();
+            true
+        }
     }
-    if outcome == 2 {
-        IDX_DIRTY.with(|c| c.set(true));
-        boa_lease_mark_dirty();
-    }
-    true
+}
+
+// Local same-kind TypedArray.set between live leases; returns false to fall back to V8.
+#[cfg(test)]
+pub(crate) fn try_local_typed_set(
+    dst_slot: u32,
+    src_slot: u32,
+    offset: f64,
+    has_offset: u32,
+) -> bool {
+    try_local_typed_set_any(
+        TypedSetView::Slot(dst_slot),
+        TypedSetView::Slot(src_slot),
+        offset,
+        has_offset,
+    )
 }
 
 #[inline]
@@ -707,6 +1184,7 @@ fn ensure_index_lease(slot: u32, ctx: &mut Context) -> bool {
                     b.kind = 0;
                     b.pristine = false;
                     b.pristine_set = false;
+                    b.pristine_subarray = false;
                     skip = true;
                 } else if b.hits <= 1 {
                     b.cooldown = 255;
@@ -714,6 +1192,7 @@ fn ensure_index_lease(slot: u32, ctx: &mut Context) -> bool {
                     b.kind = 0;
                     b.pristine = false;
                     b.pristine_set = false;
+                    b.pristine_subarray = false;
                     skip = true;
                 }
                 false
@@ -744,7 +1223,7 @@ fn ensure_index_lease(slot: u32, ctx: &mut Context) -> bool {
         let buf_id = ret_meta_load(IDX_BUF_WORD);
         (r, pristine, buf_id)
     });
-    let Some((kind, len, buf_id, pristine, pristine_set)) =
+    let Some((kind, len, buf_id, pristine, pristine_set, pristine_subarray)) =
         decode_index_snapshot(r, pristine, buf_id)
     else {
         return false;
@@ -761,7 +1240,16 @@ fn ensure_index_lease(slot: u32, ctx: &mut Context) -> bool {
     if epoch == 0 {
         return false;
     }
-    store_snapshot_lease(slot, epoch, kind, len, buf_id, pristine, pristine_set);
+    store_snapshot_lease(
+        slot,
+        epoch,
+        kind,
+        len,
+        buf_id,
+        pristine,
+        pristine_set,
+        pristine_subarray,
+    );
     true
 }
 
@@ -877,6 +1365,7 @@ pub(crate) fn try_probe_typed_len_props(
     let kind = (meta & 0xff) as u8;
     let len = ((meta >> 8) & 0xffff) as u16;
     let pristine_set = meta & IDX_PRISTINE_SET_FLAG != 0;
+    let pristine_subarray = meta & IDX_PRISTINE_SUBARRAY_FLAG != 0;
     let epoch = boa_to_v8_epoch();
     // Length probes never install an object-array lease; index reads own churn tracking.
     if !byte_length && kind == IDX_KIND_V8_OBJ_ARRAY {
@@ -904,6 +1393,7 @@ pub(crate) fn try_probe_typed_len_props(
             buf_id,
             true,
             pristine_set,
+            pristine_subarray,
             IdxLeaseData::Empty,
         );
     }
@@ -1066,6 +1556,7 @@ pub(crate) fn invalidate_all() {
                     slot.buf_id = 0;
                     slot.pristine = false;
                     slot.pristine_set = false;
+                    slot.pristine_subarray = false;
                 }
             }
         }
@@ -1164,7 +1655,7 @@ fn arm_index_lease_cf(slot: u32) -> bool {
     let pristine = ret_meta_load(IDX_META_WORD);
     let buf_id = ret_meta_load(IDX_BUF_WORD);
     crate::js::dom_fastpath::arm_v8_ran();
-    let Some((kind, len, buf_id, pristine, pristine_set)) =
+    let Some((kind, len, buf_id, pristine, pristine_set, pristine_subarray)) =
         decode_index_snapshot(r, pristine, buf_id)
     else {
         return false;
@@ -1172,7 +1663,16 @@ fn arm_index_lease_cf(slot: u32) -> bool {
     if idx_buf_aliased(slot, epoch, buf_id) {
         return false;
     }
-    store_snapshot_lease(slot, epoch, kind, len, buf_id, pristine, pristine_set);
+    store_snapshot_lease(
+        slot,
+        epoch,
+        kind,
+        len,
+        buf_id,
+        pristine,
+        pristine_set,
+        pristine_subarray,
+    );
     true
 }
 
@@ -1289,7 +1789,13 @@ mod tests {
                 slot.dirty = false;
                 slot.pristine = false;
                 slot.pristine_set = false;
+                slot.pristine_subarray = false;
             }
+        });
+        LAZY_TA_VIEWS.with(|cell| {
+            let mut table = cell.borrow_mut();
+            table.entries.clear();
+            table.free.clear();
         });
         IDX_DIRTY.with(|c| c.set(false));
         IDX_LIVE.with(|c| c.set(false));
@@ -1356,7 +1862,7 @@ mod tests {
         pristine_set: bool,
         values: &[f64],
     ) {
-        let mut kind_len = u32::from(kind) | (u32::from(len) << 8);
+        let mut kind_len = u32::from(kind) | (u32::from(len) << 8) | IDX_PRISTINE_SUBARRAY_FLAG;
         if pristine_set {
             kind_len |= IDX_PRISTINE_SET_FLAG;
         }
@@ -1519,6 +2025,254 @@ mod tests {
         assert_eq!(slot_numbers(1), Some(vec![1.0, 2.0, 3.0, 4.0]));
         assert_eq!(slot_numbers(2), Some(vec![9.0, 8.0]));
         assert!(slot_dirty(1));
+        reset_leases();
+    }
+
+    #[test]
+    fn lazy_subarray_prepare_clamps_bounds() {
+        reset_leases();
+        record_typed(
+            10,
+            IDX_KIND_U8,
+            8,
+            1501,
+            true,
+            &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+        );
+        assert_eq!(
+            try_prepare_lazy_subarray(10, 2.0, 6.0, true),
+            Some((10, IDX_KIND_U8, 1501, 2, 4, true))
+        );
+        assert_eq!(
+            try_prepare_lazy_subarray(10, -3.0, 0.0, false),
+            Some((10, IDX_KIND_U8, 1501, 5, 3, true))
+        );
+        assert_eq!(
+            try_prepare_lazy_subarray(10, 4.7, 100.0, true),
+            Some((10, IDX_KIND_U8, 1501, 4, 4, true))
+        );
+        assert_eq!(
+            try_prepare_lazy_subarray(10, 6.0, 2.0, true),
+            Some((10, IDX_KIND_U8, 1501, 6, 0, true))
+        );
+        assert_eq!(
+            try_prepare_lazy_subarray(10, -100.0, -50.0, true),
+            Some((10, IDX_KIND_U8, 1501, 0, 0, true))
+        );
+        assert_eq!(
+            try_prepare_lazy_subarray(10, -3.0, f64::NAN, false),
+            Some((10, IDX_KIND_U8, 1501, 5, 3, true))
+        );
+        assert_eq!(try_prepare_lazy_subarray(10, f64::NAN, 4.0, true), None);
+        assert_eq!(
+            try_prepare_lazy_subarray(10, 0.0, f64::INFINITY, true),
+            None
+        );
+        assert_eq!(try_prepare_lazy_subarray(10, 2e9, 4.0, true), None);
+        assert_eq!(try_prepare_lazy_subarray(11, 0.0, 2.0, true), None);
+        IDX_LEASES.with(|cell| {
+            let mut table = cell.borrow_mut();
+            let b = table.buckets[idx_bucket(10)].as_mut().unwrap();
+            b.pristine = false;
+        });
+        assert_eq!(try_prepare_lazy_subarray(10, 0.0, 2.0, true), None);
+        reset_leases();
+        record_typed(10, IDX_KIND_U8, 8, 1502, false, &[0.0; 8]);
+        assert_eq!(
+            try_prepare_lazy_subarray(10, 1.0, 3.0, true),
+            Some((10, IDX_KIND_U8, 1502, 1, 2, false))
+        );
+        reset_leases();
+    }
+
+    #[test]
+    fn lazy_subarray_view_clamps_against_view_length() {
+        reset_leases();
+        record_typed(12, IDX_KIND_U16, 8, 1503, true, &[0.0; 8]);
+        let parent = lazy_ta_insert(12, IDX_KIND_U16, 1503, 2, 4, true).unwrap();
+        let nested = try_prepare_lazy_subarray_view(parent, -2.0, 3.0, true).unwrap();
+        assert_eq!(nested, (12, IDX_KIND_U16, 1503, 4, 1, true));
+        assert_eq!(
+            try_prepare_lazy_subarray_view(parent, 1.0, 10.0, true),
+            Some((12, IDX_KIND_U16, 1503, 3, 3, true))
+        );
+        let child =
+            lazy_ta_insert(nested.0, nested.1, nested.2, nested.3, nested.4, nested.5).unwrap();
+        assert_eq!(
+            try_lazy_ta_length(child).and_then(|v| v.as_number()),
+            Some(1.0)
+        );
+        assert_eq!(
+            try_lazy_ta_byte_length(child).and_then(|v| v.as_number()),
+            Some(2.0)
+        );
+        reset_leases();
+    }
+
+    #[test]
+    fn lazy_view_get_set_updates_parent_and_marks_dirty() {
+        reset_leases();
+        record_typed(
+            40,
+            IDX_KIND_U8,
+            8,
+            1701,
+            true,
+            &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+        );
+        let id = lazy_ta_insert(40, IDX_KIND_U8, 1701, 2, 4, true).unwrap();
+        assert_eq!(
+            try_lazy_ta_length(id).and_then(|v| v.as_number()),
+            Some(4.0)
+        );
+        assert_eq!(
+            try_lazy_ta_byte_length(id).and_then(|v| v.as_number()),
+            Some(4.0)
+        );
+        assert_eq!(
+            try_lazy_ta_get(id, 0).and_then(|v| v.as_number()),
+            Some(2.0)
+        );
+        assert_eq!(
+            try_lazy_ta_get(id, 3).and_then(|v| v.as_number()),
+            Some(5.0)
+        );
+        assert_eq!(try_lazy_ta_get(id, 4), None);
+        assert!(try_lazy_ta_set(id, 1, 9.7));
+        assert_eq!(
+            try_lazy_ta_get(id, 1).and_then(|v| v.as_number()),
+            Some(9.0)
+        );
+        assert_eq!(
+            slot_numbers(40),
+            Some(vec![0.0, 1.0, 2.0, 9.0, 4.0, 5.0, 6.0, 7.0])
+        );
+        assert!(slot_dirty(40));
+        assert!(IDX_DIRTY.with(Cell::get));
+        assert!(has_dirty_buf_id(1701));
+        assert!(!try_lazy_ta_set(id, 4, 1.0));
+        reset_leases();
+
+        record_typed(40, IDX_KIND_U8, 4, 1702, true, &[1.0, 2.0, 3.0, 4.0]);
+        record_typed(44, IDX_KIND_U8, 2, 1702, false, &[5.0, 6.0]);
+        let id = lazy_ta_insert(40, IDX_KIND_U8, 1702, 0, 4, true).unwrap();
+        mark_dirty(44);
+        assert!(!try_lazy_ta_set(id, 0, 7.0));
+        assert_eq!(slot_numbers(40), Some(vec![1.0, 2.0, 3.0, 4.0]));
+        assert!(!slot_dirty(40));
+        reset_leases();
+    }
+
+    #[test]
+    fn local_typed_set_lazy_views_handles_overlap_and_cross_buffer() {
+        reset_leases();
+        let base: Vec<f64> = (0..16).map(f64::from).collect();
+        record_typed(50, IDX_KIND_U8, 16, 1801, true, &base);
+        let dst_fwd = lazy_ta_insert(50, IDX_KIND_U8, 1801, 2, 8, true).unwrap();
+        let src_fwd = lazy_ta_insert(50, IDX_KIND_U8, 1801, 4, 4, false).unwrap();
+        assert!(try_local_typed_set_any(
+            TypedSetView::Lazy(dst_fwd),
+            TypedSetView::Lazy(src_fwd),
+            0.0,
+            0,
+        ));
+        assert_eq!(
+            slot_numbers(50),
+            Some(vec![
+                0.0, 1.0, 4.0, 5.0, 6.0, 7.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0,
+                15.0
+            ])
+        );
+        assert!(slot_dirty(50));
+        assert!(IDX_DIRTY.with(Cell::get));
+        assert!(has_dirty_buf_id(1801));
+        reset_leases();
+
+        record_typed(50, IDX_KIND_U8, 16, 1802, true, &base);
+        let dst_back = lazy_ta_insert(50, IDX_KIND_U8, 1802, 6, 8, true).unwrap();
+        let src_back = lazy_ta_insert(50, IDX_KIND_U8, 1802, 4, 4, false).unwrap();
+        assert!(try_local_typed_set_any(
+            TypedSetView::Lazy(dst_back),
+            TypedSetView::Lazy(src_back),
+            0.0,
+            0,
+        ));
+        assert_eq!(
+            slot_numbers(50),
+            Some(vec![
+                0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 4.0, 5.0, 6.0, 7.0, 10.0, 11.0, 12.0, 13.0, 14.0,
+                15.0
+            ])
+        );
+        reset_leases();
+
+        record_typed(
+            50,
+            IDX_KIND_U8,
+            8,
+            1803,
+            true,
+            &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+        );
+        record_typed(51, IDX_KIND_U8, 3, 1804, false, &[40.0, 41.0, 42.0]);
+        let dst = lazy_ta_insert(50, IDX_KIND_U8, 1803, 0, 8, true).unwrap();
+        let src = lazy_ta_insert(51, IDX_KIND_U8, 1804, 0, 3, false).unwrap();
+        assert!(try_local_typed_set_any(
+            TypedSetView::Lazy(dst),
+            TypedSetView::Lazy(src),
+            2.0,
+            1,
+        ));
+        assert_eq!(
+            slot_numbers(50),
+            Some(vec![0.0, 1.0, 40.0, 41.0, 42.0, 5.0, 6.0, 7.0])
+        );
+        assert_eq!(slot_numbers(51), Some(vec![40.0, 41.0, 42.0]));
+        assert!(slot_dirty(50));
+        assert!(!slot_dirty(51));
+        assert!(!try_local_typed_set_any(
+            TypedSetView::Lazy(dst),
+            TypedSetView::Lazy(src),
+            6.0,
+            1,
+        ));
+        reset_leases();
+
+        record_typed(50, IDX_KIND_U8, 4, 1805, true, &[1.0, 2.0, 3.0, 4.0]);
+        record_typed(52, IDX_KIND_U8, 2, 1806, false, &[9.0, 8.0]);
+        let dst_bad = lazy_ta_insert(50, IDX_KIND_U8, 1805, 0, 4, false).unwrap();
+        let src_ok = lazy_ta_insert(52, IDX_KIND_U8, 1806, 0, 2, false).unwrap();
+        assert!(!try_local_typed_set_any(
+            TypedSetView::Lazy(dst_bad),
+            TypedSetView::Lazy(src_ok),
+            0.0,
+            0,
+        ));
+        assert_eq!(slot_numbers(50), Some(vec![1.0, 2.0, 3.0, 4.0]));
+        reset_leases();
+
+        record_typed(53, IDX_KIND_U8, 4, 1807, true, &[0.0, 0.0, 0.0, 0.0]);
+        record_typed(54, IDX_KIND_U8, 2, 1808, false, &[9.0, 8.0]);
+        let lazy_src = lazy_ta_insert(54, IDX_KIND_U8, 1808, 0, 2, false).unwrap();
+        assert!(try_local_typed_set_any(
+            TypedSetView::Slot(53),
+            TypedSetView::Lazy(lazy_src),
+            1.0,
+            1,
+        ));
+        assert_eq!(slot_numbers(53), Some(vec![0.0, 9.0, 8.0, 0.0]));
+        reset_leases();
+
+        record_typed(55, IDX_KIND_U8, 4, 1809, true, &[1.0, 2.0, 3.0, 4.0]);
+        record_typed(56, IDX_KIND_U8, 2, 1810, false, &[7.0, 6.0]);
+        let lazy_dst = lazy_ta_insert(55, IDX_KIND_U8, 1809, 1, 2, true).unwrap();
+        assert!(try_local_typed_set_any(
+            TypedSetView::Lazy(lazy_dst),
+            TypedSetView::Slot(56),
+            0.0,
+            0,
+        ));
+        assert_eq!(slot_numbers(55), Some(vec![1.0, 7.0, 6.0, 4.0]));
         reset_leases();
     }
 }

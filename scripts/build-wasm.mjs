@@ -9001,7 +9001,7 @@ function __ksCheckTaSetPristine(obj, proto) {
   }
   return true;
 }
-function __ksPackTaSnapshot(meta, obj, kind, len, bufId, setPristine) {
+function __ksPackTaSnapshot(meta, obj, kind, len, bufId, setPristine, subPristine) {
   let mem = getUint32ArrayMemory0();
   const base = __ksScratchBufIdx();
   if (bufId === 0 || base + len * 2 > mem.length) {
@@ -9021,7 +9021,8 @@ function __ksPackTaSnapshot(meta, obj, kind, len, bufId, setPristine) {
   }
   mem = getUint32ArrayMemory0();
   mem[meta + 7] = bufId;
-  mem[meta + 8] = (kind | (len << 8) | (setPristine ? 0x02000000 : 0)) >>> 0;
+  mem[meta + 8] =
+    (kind | (len << 8) | (setPristine ? 0x02000000 : 0) | (subPristine ? 0x04000000 : 0)) >>> 0;
 }
 function __ksTaBail(meta) {
   const mem = getUint32ArrayMemory0();
@@ -9048,18 +9049,23 @@ function __ks_v8_ta_subarray(slot, a0, a1, hasEnd, preSlot, preWeak) {
   let kind = 0;
   let proto = null;
   let buf = null;
+  let pristineTa = false;
   try {
     obj = __ksV8Mirror[slot];
-    if (!__ksCheckPristineTa(obj)) {
+    if (__ksCheckPristineTa(obj)) {
+      kind = __ksTaKind;
+      proto = __ksTaProtoCur;
+      buf = __ksTaBufCur;
+      pristineTa = true;
       __ksTaScratchClear();
-      return __ksTaBail(meta);
-    }
-    kind = __ksTaKind;
-    proto = __ksTaProtoCur;
-    buf = __ksTaBufCur;
-    __ksTaScratchClear();
-    if (!__ksCheckTaSubarrayPristine(obj, kind, proto)) {
-      return __ksTaBail(meta);
+      if (hasEnd !== 2 && !__ksCheckTaSubarrayPristine(obj, kind, proto)) {
+        return __ksTaBail(meta);
+      }
+    } else {
+      __ksTaScratchClear();
+      if (hasEnd !== 2 || obj === null || typeof obj !== "object" || !__ksArrayBufferIsView(obj)) {
+        return __ksTaBail(meta);
+      }
     }
   } catch (e) {
     __ksTaScratchClear();
@@ -9084,9 +9090,9 @@ function __ks_v8_ta_subarray(slot, a0, a1, hasEnd, preSlot, preWeak) {
     __ksV8Mirror[ps] = v;
     __ksV8MirrorSlots.set(v, ps);
     __ksV8BoaCache.set(v, preWeak);
-    let vLen = __ksDirectCall(__ksTaLengthGet, v);
+    let vLen = pristineTa ? __ksDirectCall(__ksTaLengthGet, v) : 0;
     if (vLen !== (vLen | 0) || vLen < 0) vLen = 0;
-    if (vLen >= 1 && vLen <= 256) {
+    if (pristineTa && vLen >= 1 && vLen <= 256) {
       __ksPackTaSnapshot(
         meta,
         v,
@@ -9094,6 +9100,7 @@ function __ks_v8_ta_subarray(slot, a0, a1, hasEnd, preSlot, preWeak) {
         vLen,
         __ksBufId(buf),
         __ksCheckTaSetPristine(v, proto),
+        __ksCheckTaSubarrayPristine(v, kind, proto),
       );
     } else {
       mem = getUint32ArrayMemory0();
@@ -9169,6 +9176,7 @@ function __ks_v8_ta_set(dstSlot, srcSlot, offset, hasOffset) {
         dstLen,
         __ksBufId(dstBuf),
         __ksCheckTaSetPristine(dst, dstProto),
+        __ksCheckTaSubarrayPristine(dst, dstKind, dstProto),
       );
     } else {
       mem = getUint32ArrayMemory0();
@@ -9260,7 +9268,8 @@ function __ks_v8_index_snapshot(slot) {
             0x01000000 |
             kind |
             (len << 8) |
-            (__ksCheckTaSetPristine(obj, proto) ? 0x02000000 : 0);
+            (__ksCheckTaSetPristine(obj, proto) ? 0x02000000 : 0) |
+            (__ksCheckTaSubarrayPristine(obj, kind, proto) ? 0x04000000 : 0);
         } else {
           m[meta + 7] = 0;
           m[meta + 8] = 0;
@@ -9290,7 +9299,9 @@ function __ks_v8_index_snapshot(slot) {
       const mem2 = getUint32ArrayMemory0();
       mem2[meta + 7] = bufId;
       mem2[meta + 8] = pristine
-        ? 1 | (__ksCheckTaSetPristine(obj, proto) ? 0x02000000 : 0)
+        ? 1 |
+          (__ksCheckTaSetPristine(obj, proto) ? 0x02000000 : 0) |
+          (__ksCheckTaSubarrayPristine(obj, kind, proto) ? 0x04000000 : 0)
         : 0;
       return kind | (len << 8);
     }

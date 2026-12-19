@@ -2322,6 +2322,8 @@ thread_local! {
 }
 
 const LAZY_V8_HANDLE_BIT: u64 = 1u64 << 62;
+const LAZY_TA_HANDLE_BIT: u64 = 1u64 << 61;
+const LAZY_ANY_HANDLE_MASK: u64 = LAZY_V8_HANDLE_BIT | LAZY_TA_HANDLE_BIT;
 const PURE_CTOR_CACHE_SLOTS: usize = 4;
 const MAX_PURE_CTOR_SRC: usize = 592;
 const PURE_CTOR_SRC_WORD: usize = 20;
@@ -3288,7 +3290,9 @@ impl V8PlanHost for BridgeV8PlanHost {
     }
 
     fn is_host_proxy(&self, obj: &JsObject) -> bool {
-        bridged_v8_handle_slots(obj).is_some() || bridged_lazy_v8_id(obj).is_some()
+        bridged_v8_handle_slots(obj).is_some()
+            || bridged_lazy_v8_id(obj).is_some()
+            || bridged_lazy_ta_id(obj).is_some()
     }
 
     fn str_slice_pristine(&self) -> bool {
@@ -4380,7 +4384,7 @@ impl boa_engine::gc::Finalize for KsV8Release {}
 unsafe impl boa_engine::gc::Trace for KsV8Release {
     unsafe fn trace(&self, tracer: &mut boa_engine::gc::Tracer) {
         let handle = self.handle.get();
-        if handle & LAZY_V8_HANDLE_BIT == 0 {
+        if handle & LAZY_ANY_HANDLE_MASK == 0 {
             CENSUS_SINK.with(|s| {
                 if let Some(v) = s.borrow_mut().as_mut() {
                     v.push(handle);
@@ -5205,6 +5209,13 @@ impl boa_engine::JsData for KsV8Release {}
 impl Drop for KsV8Release {
     fn drop(&mut self) {
         let handle = self.handle.get();
+        if handle & LAZY_TA_HANDLE_BIT != 0 {
+            let lazy_id = (handle & !LAZY_TA_HANDLE_BIT) as u32;
+            if let Some(weak) = super::index_lease::lazy_ta_remove(lazy_id) {
+                let _ = WEAK_BOA.with(|t| t.borrow_mut().release(weak));
+            }
+            return;
+        }
         if handle & LAZY_V8_HANDLE_BIT != 0 {
             lazy_v8_remove((handle & !LAZY_V8_HANDLE_BIT) as u32);
             return;
@@ -5431,6 +5442,26 @@ fn lazy_v8_id_slots(target: &JsObject) -> Option<u32> {
 }
 
 #[inline]
+fn lazy_ta_id_slots(target: &JsObject) -> Option<u32> {
+    let release = target.downcast_ref::<KsV8Release>()?;
+    let handle = release.handle.get();
+    if handle & LAZY_TA_HANDLE_BIT == 0 {
+        return None;
+    }
+    Some((handle & !LAZY_TA_HANDLE_BIT) as u32)
+}
+
+#[inline]
+fn bridged_lazy_ta_id(obj: &JsObject) -> Option<u32> {
+    let proxy = obj.downcast_ref::<boa_engine::builtins::proxy::Proxy>()?;
+    let (target, handler) = proxy.target_and_handler_ref()?;
+    if !handler.is::<HostProxyTraps>() {
+        return None;
+    }
+    lazy_ta_id_slots(target)
+}
+
+#[inline]
 fn read_v8_handle_raw_slots(target: &JsObject) -> Option<u64> {
     target.downcast_ref::<KsV8Release>().map(|r| r.handle.get())
 }
@@ -5463,6 +5494,11 @@ pub(crate) fn bridged_v8_handle(o: &JsObject, ctx: &mut Context) -> Option<u64> 
         let target = target.clone();
         drop(proxy);
         return materialize_lazy_v8_target(&target, lazy_id, ctx);
+    }
+    if let Some(lazy_id) = lazy_ta_id_slots(target) {
+        let target = target.clone();
+        drop(proxy);
+        return materialize_lazy_ta_target(&target, lazy_id, ctx);
     }
     // The cold `__ks_h` [[Get]] can run page code, so it takes its own target handle
     // before the proxy borrow drops.
@@ -7423,13 +7459,63 @@ thread_local! {
 fn read_v8_handle(target: &JsObject, ctx: &mut Context) -> Option<u64> {
     if let Some(release) = target.downcast_ref::<KsV8Release>() {
         let handle = release.handle.get();
-        if handle & LAZY_V8_HANDLE_BIT == 0 {
+        if handle & LAZY_ANY_HANDLE_MASK == 0 {
             return Some(handle);
         }
         drop(release);
+        if handle & LAZY_TA_HANDLE_BIT != 0 {
+            return materialize_lazy_ta_target(target, (handle & !LAZY_TA_HANDLE_BIT) as u32, ctx);
+        }
         return materialize_lazy_v8_target(target, (handle & !LAZY_V8_HANDLE_BIT) as u32, ctx);
     }
     read_v8_handle_sentinel(target).or_else(|| read_v8_handle_slow(target, ctx))
+}
+
+// Materializes a lazy TA view through captured intrinsic subarray after flushing its buffer.
+// Keeps `receiver` so nested lazy views still keep the root V8 pin alive through the chain.
+#[cold]
+#[inline(never)]
+fn materialize_lazy_ta_target(target: &JsObject, lazy_id: u32, ctx: &mut Context) -> Option<u64> {
+    let (parent_slot, _kind, elem_offset, len, buf_id) =
+        super::index_lease::lazy_ta_get_meta(lazy_id)?;
+    let self_weak = super::index_lease::lazy_ta_weak(lazy_id)?;
+    let pre_handle = V8.with(|t| t.borrow_mut().reserve());
+    let pre_slot = pre_handle as u32;
+    let (v, outcome, kind_len) = with_v8_lease(ctx, || {
+        if super::index_lease::has_dirty_buf_id(buf_id) {
+            super::index_lease::flush_and_drop_buf_id(buf_id, None);
+        }
+        BRIDGE_RET_META[V8_CONSTRUCT_WORD].store(0, Ordering::Relaxed);
+        let begin = f64::from(elem_offset);
+        let end = f64::from(elem_offset + len);
+        let v = __ks_v8_ta_subarray(parent_slot, begin, end, 2, pre_slot, self_weak as f64);
+        let outcome = BRIDGE_RET_META[V8_CONSTRUCT_WORD].load(Ordering::Relaxed);
+        let kind_len = ret_meta_load(V8_INDEX_META_WORD);
+        (v, outcome, kind_len)
+    });
+    if outcome != 1 {
+        if outcome == 3 {
+            let _ = __ks_host_take_val();
+        }
+        V8.with(|t| {
+            t.borrow_mut().cancel(pre_handle);
+        });
+        return None;
+    }
+    if !V8.with(|t| t.borrow_mut().fill(pre_handle, v)) {
+        V8.with(|t| {
+            t.borrow_mut().cancel(pre_handle);
+        });
+        return None;
+    }
+    let _ = super::index_lease::lazy_ta_remove(lazy_id);
+    if let Some(release) = target.downcast_ref::<KsV8Release>() {
+        release.handle.set(pre_handle);
+    }
+    PIN_WEAK_BOA.with(|m| m.borrow_mut().insert(pre_handle, self_weak));
+    super::index_lease::record_packed_typed_snapshot(pre_slot, kind_len, buf_id);
+    maybe_drain_v8_releases();
+    Some(pre_handle)
 }
 
 #[cold]
@@ -7495,7 +7581,7 @@ fn materialize_lazy_v8_target(target: &JsObject, lazy_id: u32, ctx: &mut Context
 pub(super) fn read_v8_handle_slots(target: &JsObject) -> Option<u64> {
     if let Some(release) = target.downcast_ref::<KsV8Release>() {
         let handle = release.handle.get();
-        return if handle & LAZY_V8_HANDLE_BIT == 0 {
+        return if handle & LAZY_ANY_HANDLE_MASK == 0 {
             Some(handle)
         } else {
             None
@@ -7514,7 +7600,7 @@ fn read_v8_handle_sentinel(target: &JsObject) -> Option<u64> {
             })
         })
         .flatten()
-        .filter(|&h| h & LAZY_V8_HANDLE_BIT == 0)
+        .filter(|&h| h & LAZY_ANY_HANDLE_MASK == 0)
 }
 
 // A target with neither slot: the slot read itself is cold, unlike the sentinel above.
@@ -9240,12 +9326,66 @@ fn host_trap_call_fused(
     host_call_finish(r, ctx)
 }
 
+#[inline]
+fn try_lazy_ta_named_read(lazy_id: u32, key_js: &JsString) -> Option<BoaValue> {
+    if key_js.len() == 6 && key_js == &js_string!("length") {
+        return super::index_lease::try_lazy_ta_length(lazy_id);
+    }
+    if key_js.len() == 10 && key_js == &js_string!("byteLength") {
+        return super::index_lease::try_lazy_ta_byte_length(lazy_id);
+    }
+    None
+}
+
+fn lazy_ta_same_receiver(lazy_id: u32, receiver: &BoaValue) -> bool {
+    receiver
+        .with_object(|r| bridged_lazy_ta_id(r) == Some(lazy_id))
+        .unwrap_or(false)
+}
+
+fn try_lazy_ta_get_trap(
+    target: &JsObject,
+    key: &PropertyKey,
+    receiver: &BoaValue,
+) -> Option<BoaValue> {
+    let lazy_id = lazy_ta_id_slots(target)?;
+    if !lazy_ta_same_receiver(lazy_id, receiver) {
+        return None;
+    }
+    match key {
+        PropertyKey::Index(idx) => super::index_lease::try_lazy_ta_get(lazy_id, idx.get()),
+        PropertyKey::String(key_js) => try_lazy_ta_named_read(lazy_id, key_js),
+        PropertyKey::Symbol(_) => None,
+    }
+}
+
+fn try_lazy_ta_set_index_trap(
+    target: &JsObject,
+    idx: u32,
+    value: &BoaValue,
+    receiver: &BoaValue,
+) -> bool {
+    let Some(lazy_id) = lazy_ta_id_slots(target) else {
+        return false;
+    };
+    if !lazy_ta_same_receiver(lazy_id, receiver) {
+        return false;
+    }
+    let Some(n) = value.as_number() else {
+        return false;
+    };
+    super::index_lease::try_lazy_ta_set(lazy_id, idx, n)
+}
+
 fn host_trap_get(
     target: &JsObject,
     key: &PropertyKey,
     receiver: &BoaValue,
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
+    if let Some(v) = try_lazy_ta_get_trap(target, key, receiver) {
+        return Ok(v);
+    }
     if let PropertyKey::String(key_js) = key {
         if let Some(lazy_id) = lazy_v8_id_slots(target) {
             let same_receiver = receiver
@@ -9504,7 +9644,12 @@ fn host_trap_get_named_direct(
 ) -> JsResult<BoaValue> {
     let raw = read_v8_handle_raw_slots(target);
     if let Some(raw) = raw {
-        if raw & LAZY_V8_HANDLE_BIT != 0 {
+        if raw & LAZY_TA_HANDLE_BIT != 0 {
+            let lazy_id = (raw & !LAZY_TA_HANDLE_BIT) as u32;
+            if let Some(v) = try_lazy_ta_named_read(lazy_id, key_js) {
+                return Ok(v);
+            }
+        } else if raw & LAZY_V8_HANDLE_BIT != 0 {
             let lazy_id = (raw & !LAZY_V8_HANDLE_BIT) as u32;
             let mut key_id = cached_key_id.get();
             if key_id == 0 {
@@ -9521,7 +9666,7 @@ fn host_trap_get_named_direct(
         }
     }
     let handle = match raw {
-        Some(raw) if raw & LAZY_V8_HANDLE_BIT == 0 => raw,
+        Some(raw) if raw & LAZY_ANY_HANDLE_MASK == 0 => raw,
         _ => match read_v8_handle(target, ctx) {
             Some(handle) => handle,
             None => return Ok(BoaValue::undefined()),
@@ -9724,6 +9869,13 @@ fn host_trap_get_index_direct(
     receiver: &BoaValue,
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
+    if let Some(lazy_id) = lazy_ta_id_slots(target) {
+        if lazy_ta_same_receiver(lazy_id, receiver) {
+            if let Some(v) = super::index_lease::try_lazy_ta_get(lazy_id, idx) {
+                return Ok(v);
+            }
+        }
+    }
     let Some(handle) = read_v8_handle(target, ctx) else {
         return Ok(BoaValue::undefined());
     };
@@ -10316,11 +10468,24 @@ fn host_trap_call_method_general(
     }
 }
 
+#[inline]
+fn is_ta_subarray_key(key_js: &JsString) -> bool {
+    key_js.len() == 8 && key_js == &js_string!("subarray")
+}
+
+#[inline]
+fn is_ta_set_key(key_js: &JsString) -> bool {
+    key_js.len() == 3 && key_js == &js_string!("set")
+}
+
 #[inline(never)]
 fn host_trap_call_method_eligible(target: &JsObject, key: &PropertyKey, ctx: &mut Context) -> bool {
     let PropertyKey::String(key_js) = key else {
         return false;
     };
+    if lazy_ta_id_slots(target).is_some() && (is_ta_subarray_key(key_js) || is_ta_set_key(key_js)) {
+        return true;
+    }
     let Some(handle) = read_v8_handle(target, ctx) else {
         return false;
     };
@@ -10344,10 +10509,15 @@ fn host_trap_call_method_named_eligible(
     key_js: &JsString,
     ctx: &mut Context,
 ) -> bool {
+    let has_lazy_ta = lazy_ta_id_slots(target).is_some();
     if !dom_fastpath::has_brands() {
         return read_v8_handle_slots(target).is_some()
             || lazy_v8_id_slots(target).is_some()
+            || has_lazy_ta
             || read_v8_handle_slow(target, ctx).is_some();
+    }
+    if has_lazy_ta && (is_ta_subarray_key(key_js) || is_ta_set_key(key_js)) {
+        return true;
     }
     let Some(handle) = read_v8_handle(target, ctx) else {
         return false;
@@ -10363,19 +10533,14 @@ fn host_trap_call_method_named_eligible(
     true
 }
 
-#[inline(never)]
-fn try_host_ta_subarray(
-    slot: u32,
-    args: &[BoaValue],
-    ctx: &mut Context,
-) -> Option<JsResult<BoaValue>> {
-    let (n0, n1, has_end) = match args {
+fn ta_subarray_args(args: &[BoaValue]) -> Option<(f64, f64, u32)> {
+    match args {
         [a0] => {
             let (tag, n) = fast_plain_arg(a0)?;
             if tag != ARG_TAG_NUMBER {
                 return None;
             }
-            (n, 0.0, 0u32)
+            Some((n, 0.0, 0u32))
         }
         [a0, a1] => {
             let (tag0, n0) = fast_plain_arg(a0)?;
@@ -10383,10 +10548,56 @@ fn try_host_ta_subarray(
             if tag0 != ARG_TAG_NUMBER || tag1 != ARG_TAG_NUMBER {
                 return None;
             }
-            (n0, n1, 1u32)
+            Some((n0, n1, 1u32))
         }
-        _ => return None,
-    };
+        _ => None,
+    }
+}
+
+// Builds a lazy subarray proxy; None means fall back to the V8 subarray crossing.
+#[cold]
+#[inline(never)]
+fn make_lazy_ta_from_prepared(
+    prepared: (u32, u8, u32, u16, u16, bool),
+    parent_target: &JsObject,
+    ctx: &mut Context,
+) -> Option<JsResult<BoaValue>> {
+    let (parent_slot, kind, buf_id, elem_offset, len, pristine_set) = prepared;
+    let lazy_id = super::index_lease::lazy_ta_insert(
+        parent_slot,
+        kind,
+        buf_id,
+        elem_offset,
+        len,
+        pristine_set,
+    )?;
+    let proxy = make_lazy_ta_proxy(lazy_id, parent_target, ctx);
+    let weak = weak_boa_insert(&proxy);
+    if !super::index_lease::lazy_ta_set_weak(lazy_id, weak) {
+        let _ = WEAK_BOA.with(|t| t.borrow_mut().release(weak));
+        let _ = super::index_lease::lazy_ta_remove(lazy_id);
+        return None;
+    }
+    Some(Ok(proxy.into()))
+}
+
+#[inline(never)]
+fn try_host_ta_subarray(
+    parent_target: &JsObject,
+    slot: u32,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> Option<JsResult<BoaValue>> {
+    let (n0, n1, has_end) = ta_subarray_args(args)?;
+    let mut prepared = super::index_lease::try_prepare_lazy_subarray(slot, n0, n1, has_end != 0);
+    if prepared.is_none() && super::index_lease::try_ensure_typed_snapshot_for_subarray(slot, ctx) {
+        prepared = super::index_lease::try_prepare_lazy_subarray(slot, n0, n1, has_end != 0);
+    }
+    if let Some(prepared) = prepared {
+        if let Some(res) = make_lazy_ta_from_prepared(prepared, parent_target, ctx) {
+            return Some(res);
+        }
+    }
     let buf_id = super::index_lease::try_typed_slot_buf_id(slot)?;
     let pre_handle = V8.with(|t| t.borrow_mut().reserve());
     let pre_weak = WEAK_BOA.with(|t| t.borrow_mut().reserve());
@@ -10442,7 +10653,11 @@ fn try_host_ta_subarray(
 }
 
 #[inline(never)]
-fn try_host_ta_set(slot: u32, args: &[BoaValue], ctx: &mut Context) -> Option<JsResult<BoaValue>> {
+fn try_host_ta_set_from(
+    dst_view: super::index_lease::TypedSetView,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> Option<JsResult<BoaValue>> {
     let (has_offset, offset) = match args {
         [_] => (0u32, 0.0f64),
         [_, a1] => {
@@ -10455,13 +10670,25 @@ fn try_host_ta_set(slot: u32, args: &[BoaValue], ctx: &mut Context) -> Option<Js
         _ => return None,
     };
     let src_obj = args[0].as_object()?;
-    let src_handle = bridged_v8_handle_slots(&src_obj)?;
-    let src_slot = fast_v8_slot(src_handle)?;
-    let dst_buf_id = super::index_lease::try_typed_slot_buf_id(slot)?;
-    let src_buf_id = super::index_lease::try_typed_slot_buf_id(src_slot)?;
-    if super::index_lease::try_local_typed_set(slot, src_slot, offset, has_offset) {
+    let src_view = match bridged_lazy_ta_id(&src_obj) {
+        Some(lazy_id) => super::index_lease::TypedSetView::Lazy(lazy_id),
+        None => {
+            let src_handle = bridged_v8_handle_slots(&src_obj)?;
+            let src_slot = fast_v8_slot(src_handle)?;
+            super::index_lease::TypedSetView::Slot(src_slot)
+        }
+    };
+    if super::index_lease::try_local_typed_set_any(dst_view, src_view, offset, has_offset) {
         return Some(Ok(BoaValue::undefined()));
     }
+    let super::index_lease::TypedSetView::Slot(slot) = dst_view else {
+        return None;
+    };
+    let super::index_lease::TypedSetView::Slot(src_slot) = src_view else {
+        return None;
+    };
+    let dst_buf_id = super::index_lease::try_typed_slot_buf_id(slot)?;
+    let src_buf_id = super::index_lease::try_typed_slot_buf_id(src_slot)?;
     let (res, kind_len) = with_v8_lease(ctx, || {
         if super::index_lease::has_dirty_buf_id(dst_buf_id) {
             super::index_lease::flush_and_drop_buf_id(dst_buf_id, None);
@@ -10492,7 +10719,34 @@ fn try_host_ta_set(slot: u32, args: &[BoaValue], ctx: &mut Context) -> Option<Js
 }
 
 #[inline(never)]
+fn try_host_ta_set(slot: u32, args: &[BoaValue], ctx: &mut Context) -> Option<JsResult<BoaValue>> {
+    try_host_ta_set_from(super::index_lease::TypedSetView::Slot(slot), args, ctx)
+}
+
+// Lazy TA method fast path: subarray and set stay in Rust without a V8 crossing.
+#[inline(never)]
+fn host_trap_call_method_lazy_ta(
+    lazy_id: u32,
+    parent_target: &JsObject,
+    key_js: &JsString,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> Option<JsResult<BoaValue>> {
+    if is_ta_subarray_key(key_js) {
+        let (n0, n1, has_end) = ta_subarray_args(args)?;
+        let prepared =
+            super::index_lease::try_prepare_lazy_subarray_view(lazy_id, n0, n1, has_end != 0)?;
+        return make_lazy_ta_from_prepared(prepared, parent_target, ctx);
+    }
+    if !is_ta_set_key(key_js) {
+        return None;
+    }
+    try_host_ta_set_from(super::index_lease::TypedSetView::Lazy(lazy_id), args, ctx)
+}
+
+#[inline(never)]
 fn host_trap_call_method_id(
+    target: &JsObject,
     handle: u64,
     key_js: &JsString,
     slot: u32,
@@ -10501,11 +10755,11 @@ fn host_trap_call_method_id(
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
     if index_leases_live() {
-        if key_js.len() == 8 && key_js == &js_string!("subarray") {
-            if let Some(res) = try_host_ta_subarray(slot, args, ctx) {
+        if is_ta_subarray_key(key_js) {
+            if let Some(res) = try_host_ta_subarray(target, slot, args, ctx) {
                 return res;
             }
-        } else if key_js.len() == 3 && key_js == &js_string!("set") {
+        } else if is_ta_set_key(key_js) {
             if let Some(res) = try_host_ta_set(slot, args, ctx) {
                 return res;
             }
@@ -10782,6 +11036,11 @@ fn host_trap_call_method(
     let PropertyKey::String(key_js) = key else {
         return Err(not_callable_error());
     };
+    if let Some(lazy_id) = lazy_ta_id_slots(target) {
+        if let Some(res) = host_trap_call_method_lazy_ta(lazy_id, target, key_js, args, ctx) {
+            return res;
+        }
+    }
     let Some(handle) = read_v8_handle(target, ctx) else {
         return Err(not_callable_error());
     };
@@ -10797,7 +11056,7 @@ fn host_trap_call_method(
     if args.len() > 3 {
         host_trap_call_method_long(handle, key_js, slot, key_id, args, ctx)
     } else {
-        host_trap_call_method_id(handle, key_js, slot, key_id, args, ctx)
+        host_trap_call_method_id(target, handle, key_js, slot, key_id, args, ctx)
     }
 }
 
@@ -10821,6 +11080,11 @@ fn host_trap_call_method_named(
             if let Some(res) = lazy_v8_try_call_hint_method(lazy_id, key_id, args) {
                 return res;
             }
+        }
+    }
+    if let Some(lazy_id) = lazy_ta_id_slots(target) {
+        if let Some(res) = host_trap_call_method_lazy_ta(lazy_id, target, key_js, args, ctx) {
+            return res;
         }
     }
     let Some(handle) = read_v8_handle(target, ctx) else {
@@ -10848,7 +11112,7 @@ fn host_trap_call_method_named(
     if args.len() > 3 {
         host_trap_call_method_long(handle, key_js, slot, key_id, args, ctx)
     } else {
-        host_trap_call_method_id(handle, key_js, slot, key_id, args, ctx)
+        host_trap_call_method_id(target, handle, key_js, slot, key_id, args, ctx)
     }
 }
 
@@ -11074,6 +11338,22 @@ fn make_lazy_v8_proxy(lazy_id: u32, ctor_target: &JsObject, ctx: &mut Context) -
             handle: Cell::new(handle),
             this_handle: None,
             receiver: Cell::new(Some(ctor_target.clone())),
+        },
+    );
+    make_v8_proxy_object(target.upcast(), handler, ctx)
+}
+
+// A lazy TA view proxy keeps the parent target pinned in V8 through `receiver`.
+#[inline(never)]
+fn make_lazy_ta_proxy(lazy_id: u32, parent_target: &JsObject, ctx: &mut Context) -> JsObject {
+    let (handler, object_proto_shape) = proxy_handler(false, ctx);
+    let handle = LAZY_TA_HANDLE_BIT | u64::from(lazy_id);
+    let target = JsObject::from_shared_shape_and_data(
+        object_proto_shape,
+        KsV8Release {
+            handle: Cell::new(handle),
+            this_handle: None,
+            receiver: Cell::new(Some(parent_target.clone())),
         },
     );
     make_v8_proxy_object(target.upcast(), handler, ctx)
@@ -11671,6 +11951,9 @@ fn host_trap_set_index_direct(
     receiver: &BoaValue,
     ctx: &mut Context,
 ) -> JsResult<bool> {
+    if try_lazy_ta_set_index_trap(target, idx, value, receiver) {
+        return Ok(true);
+    }
     let Some(handle) = read_v8_handle(target, ctx) else {
         return Ok(false);
     };
@@ -11705,6 +11988,11 @@ fn host_trap_set(
     receiver: &BoaValue,
     ctx: &mut Context,
 ) -> JsResult<bool> {
+    if let PropertyKey::Index(idx) = key {
+        if try_lazy_ta_set_index_trap(target, idx.get(), value, receiver) {
+            return Ok(true);
+        }
+    }
     let Some(handle) = read_v8_handle(target, ctx) else {
         return Ok(false);
     };
@@ -11757,6 +12045,9 @@ fn host_trap_set_named_pure(
     }
     let raw = read_v8_handle_raw_slots(target);
     if let Some(raw) = raw {
+        if raw & LAZY_TA_HANDLE_BIT != 0 {
+            return None;
+        }
         if raw & LAZY_V8_HANDLE_BIT != 0 {
             let lazy_id = (raw & !LAZY_V8_HANDLE_BIT) as u32;
             let Some(n) = value.as_number() else {
@@ -11903,7 +12194,7 @@ fn host_trap_set_named_direct(
         }
     }
     let handle = match raw {
-        Some(raw) if raw & LAZY_V8_HANDLE_BIT == 0 => raw,
+        Some(raw) if raw & LAZY_ANY_HANDLE_MASK == 0 => raw,
         _ => match read_v8_handle(target, ctx) {
             Some(handle) => handle,
             None => return Ok(false),

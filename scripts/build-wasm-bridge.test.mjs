@@ -9447,7 +9447,7 @@ test("__ks_v8_ta_subarray pristine views pin, pack elements and mark ran=0", () 
   assert.equal(env.__ksV8Mirror[preSlot], view);
   assert.equal(env.__ksV8MirrorSlots.get(view), preSlot);
   assert.equal(env.__ksV8BoaCache.get(view), preWeak);
-  assert.equal(state.memory[HOST_META_IDX + 8], 0x02000000 | 3 | (4 << 8));
+  assert.equal(state.memory[HOST_META_IDX + 8], 0x06000000 | 3 | (4 << 8));
   assert.notEqual(state.memory[HOST_META_IDX + 7], 0);
   assert.deepEqual(
     [...new Float64Array(state.memory.buffer, state.scratchOffset, 4)],
@@ -9456,7 +9456,7 @@ test("__ks_v8_ta_subarray pristine views pin, pack elements and mark ran=0", () 
 
   const noEnd = env.__ks_v8_ta_subarray(3, 5, 0, 0, 10, 2 * U32 + 12);
   assert.deepEqual([...noEnd], [60, 70, 80]);
-  assert.equal(state.memory[HOST_META_IDX + 8], 0x02000000 | 3 | (3 << 8));
+  assert.equal(state.memory[HOST_META_IDX + 8], 0x06000000 | 3 | (3 << 8));
   assert.deepEqual(
     [...new Float64Array(state.memory.buffer, state.scratchOffset, 3)],
     [60, 70, 80],
@@ -9467,7 +9467,7 @@ test("__ks_v8_ta_subarray pristine views pin, pack elements and mark ran=0", () 
   const f32View = env.__ks_v8_ta_subarray(4, 1, 3, 1, 11, 2 * U32 + 13);
   assert.ok(f32View instanceof Float32Array);
   assert.deepEqual([...f32View], [-2.25, 3.5]);
-  assert.equal(state.memory[HOST_META_IDX + 8], 0x02000000 | 1 | (2 << 8));
+  assert.equal(state.memory[HOST_META_IDX + 8], 0x06000000 | 1 | (2 << 8));
   assert.deepEqual(
     [...new Float64Array(state.memory.buffer, state.scratchOffset, 2)],
     [-2.25, 3.5],
@@ -9484,9 +9484,31 @@ test("__ks_v8_ta_subarray pristine views pin, pack elements and mark ran=0", () 
     const unset = env.__ks_v8_ta_subarray(3, 1, 3, 1, 12, 2 * U32 + 14);
     assert.ok(unset instanceof Uint8Array);
     assert.deepEqual([...unset], [20, 30]);
-    assert.equal(state.memory[HOST_META_IDX + 8], 3 | (2 << 8));
+    assert.equal(state.memory[HOST_META_IDX + 8], 0x04000000 | 3 | (2 << 8));
   } finally {
     Object.defineProperty(taProto, "set", savedSet);
+  }
+
+  const savedSub = Object.getOwnPropertyDescriptor(taProto, "subarray");
+  Object.defineProperty(taProto, "subarray", {
+    value: function () {
+      throw new Error("patched subarray");
+    },
+    configurable: true,
+    writable: true,
+  });
+  try {
+    state.memory[HOST_META_IDX + 9] = 0;
+    const snap = env.__ks_v8_index_snapshot(3);
+    assert.equal(snap, 3 | (8 << 8));
+    assert.equal(state.memory[HOST_META_IDX + 8], 1 | 0x02000000);
+    const mat = env.__ks_v8_ta_subarray(3, 2, 5, 2, 13, 2 * U32 + 15);
+    assert.ok(mat instanceof Uint8Array);
+    assert.deepEqual([...mat], [30, 40, 50]);
+    assert.equal(state.memory[HOST_META_IDX + 9], 1);
+    assert.equal(state.memory[HOST_META_IDX + 8], 0x02000000 | 3 | (3 << 8));
+  } finally {
+    Object.defineProperty(taProto, "subarray", savedSub);
   }
 });
 
@@ -9659,7 +9681,7 @@ test("__ks_v8_ta_set pristine views copy, re-snapshot dst and mark ran=0", () =>
   env.__ks_v8_mirror_set(3, src);
   assert.equal(env.__ks_v8_ta_set(2, 3, 16, 1), 1);
   assert.equal(state.memory[HOST_META_IDX + 4], 0);
-  assert.equal(state.memory[HOST_META_IDX + 8], 0x02000000 | 3 | (32 << 8));
+  assert.equal(state.memory[HOST_META_IDX + 8], 0x06000000 | 3 | (32 << 8));
   assert.notEqual(state.memory[HOST_META_IDX + 7], 0);
   for (let i = 0; i < 8; i++) assert.equal(view[i + 16], 24 + i);
   const scratch = new Float64Array(state.memory.buffer, state.scratchOffset, 32);
@@ -9671,7 +9693,7 @@ test("__ks_v8_ta_set pristine views copy, re-snapshot dst and mark ran=0", () =>
   env.__ks_v8_mirror_set(5, src16);
   assert.equal(env.__ks_v8_ta_set(4, 5, 0, 0), 1);
   assert.deepEqual([...dst], [7, 8, 0, 0]);
-  assert.equal(state.memory[HOST_META_IDX + 8], 0x02000000 | 7 | (4 << 8));
+  assert.equal(state.memory[HOST_META_IDX + 8], 0x06000000 | 7 | (4 << 8));
   const scratch16 = new Float64Array(state.memory.buffer, state.scratchOffset, 4);
   assert.deepEqual([...scratch16], [7, 8, 0, 0]);
 
@@ -9696,7 +9718,7 @@ test("__ks_v8_ta_set copies aliased subarray views sharing one buffer id", () =>
   assert.equal(viewBufId, srcBufId);
   assert.equal(env.__ks_v8_ta_set(2, 3, 16, 1), 1);
   assert.equal(state.memory[HOST_META_IDX + 7], viewBufId);
-  assert.equal(state.memory[HOST_META_IDX + 8], 0x02000000 | 3 | (64 << 8));
+  assert.equal(state.memory[HOST_META_IDX + 8], 0x06000000 | 3 | (64 << 8));
   const expected = Array.from({ length: 16 }, (_, i) => 64 + i);
   assert.deepEqual([...bytes.subarray(16, 32)], expected);
   assert.deepEqual([...view.subarray(16, 32)], expected);
