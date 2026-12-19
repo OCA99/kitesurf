@@ -1093,10 +1093,8 @@ function __ksDecodeUtf16(offset, len, allowDecoder) {
 function __ksEncodeAscii(s, offset) {
   const len = s.length;
   if (!__ksEncodeInto || len === 0 || len > 2048) return 0;
-  // Wide strings make encodeInto fail; check the ends before paying for a view scan.
-  if (__ksStrCharCodeAt(s, 0) > 127 || __ksStrCharCodeAt(s, len - 1) > 127) return 0;
-  if (!__ksRefreshStrBuf()) return 0;
   if (len <= 16) {
+    if (!__ksRefreshStrBuf()) return 0;
     for (let i = 0; i < len; i++) {
       const c = __ksStrCharCodeAt(s, i);
       if (c > 127) return 0;
@@ -1104,18 +1102,21 @@ function __ksEncodeAscii(s, offset) {
     }
     return len;
   }
+  // Wide strings make encodeInto fail; check the ends before paying for a view scan.
+  if (__ksStrCharCodeAt(s, 0) > 127 || __ksStrCharCodeAt(s, len - 1) > 127) return 0;
+  if (!__ksRefreshStrBuf()) return 0;
   const view = offset === 0 ? __ksStrEnc0 : offset === 2048 ? __ksStrEnc2048 : null;
   if (view === null) return 0;
   const result = __ksDirectCall(__ksEncodeInto, __ksTextEncoder, s, view);
   return result.read === len && result.written === len ? result.written : 0;
 }
 function __ksEncodeString(s) {
-  let flag = __ksEncodeAscii(s, 2048);
+  const slen = s.length;
+  const flag = __ksEncodeAscii(s, 2048);
   if (flag !== 0) return flag;
-  if (s.length > 1024) return 0;
+  if (slen > 1024) return 0;
   if (!__ksRefreshStrBuf() || __ksStrBufU16 === null) return 0;
   const units = __ksStrBufU16;
-  const slen = s.length;
   for (let i = 0; i < slen; i++) {
     units[1024 + i] = __ksStrCharCodeAt(s, i);
   }
@@ -1694,6 +1695,7 @@ const __ksPrehydrateColdBase = 40;
 const __ksPrehydrateColdSlots = 4;
 const __ksPrehydrateColdStride = 3;
 let __ksPrehydrateColdNext = 0;
+let __ksPrehydrateColdCount = 0;
 let __ksPrehydratePendingHandle = 0;
 let __ksPrehydratePendingRead = 0;
 // Boa key id -> V8 key id, resolved once per id so prehydrate skips string hashing.
@@ -1714,7 +1716,10 @@ function __ksPrehydrateMarkCold(lo, hi) {
     }
   }
   const slot = base + pick * __ksPrehydrateColdStride;
-  if (mem[slot + 2] === 0) mem[base - 1] += 1;
+  if (mem[slot + 2] === 0) {
+    mem[base - 1] += 1;
+    __ksPrehydrateColdCount += 1;
+  }
   mem[slot] = lo;
   mem[slot + 1] = hi;
   mem[slot + 2] = 1;
@@ -1729,6 +1734,8 @@ function __ksPrehydrateClearCold(lo, hi) {
     if (mem[slot + 2] !== 0 && mem[slot] === lo && mem[slot + 1] === hi) {
       mem[slot + 2] = 0;
       mem[base - 1] -= 1;
+      __ksPrehydrateColdCount =
+        __ksPrehydrateColdCount > 0 ? __ksPrehydrateColdCount - 1 : 0;
       return;
     }
   }
@@ -1746,6 +1753,7 @@ function __ksPrehydrateFinalize() {
 }
 function __ksPrehydrateSlowRead(handle) {
   if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+  if (__ksPrehydrateColdCount === 0) return;
   const lo = handle >>> 0;
   const hi = handle === lo ? 0 : (handle - lo) / 4294967296;
   __ksPrehydrateClearCold(lo, hi);
@@ -2302,19 +2310,20 @@ function __ksHydrateNewObject(handle, idx, count) {
   if (count === 0 || count > 8) return;
   const lease = __ksLeaseEnsure(handle);
   if (lease === null) {
-    const mem = getUint32ArrayMemory0();
+    let mem = getUint32ArrayMemory0();
     for (let i = 0; i < count; i++) {
       const base = idx + 6 + i * 36;
       if (mem[base] !== 7) continue;
       const fnHandle = mem[base + 1] + mem[base + 2] * 4294967296;
       __ksDirectCall(__ksFrRegister, __ksFinalReg, {}, 4503599627370496 + fnHandle);
+      mem = getUint32ArrayMemory0();
     }
     return;
   }
   const values = __ksObjectCreate(null);
   let protoMethods = 0;
+  let mem = getUint32ArrayMemory0();
   for (let i = 0; i < count; i++) {
-    const mem = getUint32ArrayMemory0();
     const base = idx + 6 + i * 36;
     const keyWord = mem[base + 3];
     const flag = keyWord & 0xc0000000;
@@ -2351,6 +2360,7 @@ function __ksHydrateNewObject(handle, idx, count) {
       const fnHandle = mem[base + 1] + mem[base + 2] * 4294967296;
       value = __ksProtoMethodWrapper(fnHandle, handle, key);
       protoMethods += 1;
+      mem = getUint32ArrayMemory0();
     } else return;
     values[key] = value;
   }
@@ -2403,7 +2413,7 @@ function __ksV8Ret(r) {
       __ksChainUnsafe.add(proxy);
       const weak = __ks_v8_boa_slot_set(slot, proxy);
       __ksDirectCall(__ksFrRegister, __ksFinalReg, proxy, slot);
-      __ksHydrateNewObject(handle, buf, count);
+      if (count !== 0) __ksHydrateNewObject(handle, buf, count);
       __ksAttachShellLease(target, handle, weak);
       return proxy;
     }
@@ -3295,16 +3305,21 @@ function __ks_v8_construct_s0(slot, preSlot, preWeak) {
   }
 }
 function __ks_v8_construct_s1(slot, tags, n0, preSlot, preWeak) {
+  if ((tags & 15) === 4) {
+    try {
+      const ctor = __ksV8Mirror[slot >>> 0];
+      const v = new ctor(n0);
+      if (preSlot === undefined) return __ksHostRet(v);
+      return __ksConstructHotResult(v, preSlot, preWeak);
+    } catch (e) {
+      return __ksConstructThrew(e, preSlot);
+    }
+  }
   try {
     const t0 = tags & 15;
-    let a;
-    if (t0 === 4) {
-      a = n0;
-    } else {
-      if (t0 === 12) __ksMaybeApplyPrehydrate();
-      a = __ksCallScalarVal(t0, n0);
-      if (t0 === 12 && a === undefined) return __ksConstructMiss(preSlot);
-    }
+    if (t0 === 12) __ksMaybeApplyPrehydrate();
+    const a = __ksCallScalarVal(t0, n0);
+    if (t0 === 12 && a === undefined) return __ksConstructMiss(preSlot);
     const ctor = __ksV8Mirror[slot >>> 0];
     return __ksConstructDone(new ctor(a), preSlot, preWeak);
   } catch (e) {
@@ -3312,21 +3327,24 @@ function __ks_v8_construct_s1(slot, tags, n0, preSlot, preWeak) {
   }
 }
 function __ks_v8_construct_s2(slot, tags, n0, n1, preSlot, preWeak) {
+  if (tags === 68) {
+    try {
+      const ctor = __ksV8Mirror[slot >>> 0];
+      const v = new ctor(n0, n1);
+      if (preSlot === undefined) return __ksHostRet(v);
+      return __ksConstructHotResult(v, preSlot, preWeak);
+    } catch (e) {
+      return __ksConstructThrew(e, preSlot);
+    }
+  }
   try {
-    let a;
-    let b;
-    if (tags === 68) {
-      a = n0;
-      b = n1;
-    } else {
-      const t0 = tags & 15;
-      const t1 = (tags >>> 4) & 15;
-      if (t0 === 12 || t1 === 12) __ksMaybeApplyPrehydrate();
-      a = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
-      b = t1 === 4 ? n1 : __ksCallScalarVal(t1, n1);
-      if ((t0 === 12 && a === undefined) || (t1 === 12 && b === undefined)) {
-        return __ksConstructMiss(preSlot);
-      }
+    const t0 = tags & 15;
+    const t1 = (tags >>> 4) & 15;
+    if (t0 === 12 || t1 === 12) __ksMaybeApplyPrehydrate();
+    const a = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
+    const b = t1 === 4 ? n1 : __ksCallScalarVal(t1, n1);
+    if ((t0 === 12 && a === undefined) || (t1 === 12 && b === undefined)) {
+      return __ksConstructMiss(preSlot);
     }
     const ctor = __ksV8Mirror[slot >>> 0];
     return __ksConstructDone(new ctor(a, b), preSlot, preWeak);
@@ -3335,29 +3353,30 @@ function __ks_v8_construct_s2(slot, tags, n0, n1, preSlot, preWeak) {
   }
 }
 function __ks_v8_construct_s3(slot, tags, n0, n1, n2, preSlot, preWeak) {
+  if (tags === 1092) {
+    try {
+      const ctor = __ksV8Mirror[slot >>> 0];
+      const v = new ctor(n0, n1, n2);
+      if (preSlot === undefined) return __ksHostRet(v);
+      return __ksConstructHotResult(v, preSlot, preWeak);
+    } catch (e) {
+      return __ksConstructThrew(e, preSlot);
+    }
+  }
   try {
-    let a;
-    let b;
-    let c;
-    if (tags === 1092) {
-      a = n0;
-      b = n1;
-      c = n2;
-    } else {
-      const t0 = tags & 15;
-      const t1 = (tags >>> 4) & 15;
-      const t2 = (tags >>> 8) & 15;
-      if (t0 === 12 || t1 === 12 || t2 === 12) __ksMaybeApplyPrehydrate();
-      a = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
-      b = t1 === 4 ? n1 : __ksCallScalarVal(t1, n1);
-      c = t2 === 4 ? n2 : __ksCallScalarVal(t2, n2);
-      if (
-        (t0 === 12 && a === undefined) ||
-        (t1 === 12 && b === undefined) ||
-        (t2 === 12 && c === undefined)
-      ) {
-        return __ksConstructMiss(preSlot);
-      }
+    const t0 = tags & 15;
+    const t1 = (tags >>> 4) & 15;
+    const t2 = (tags >>> 8) & 15;
+    if (t0 === 12 || t1 === 12 || t2 === 12) __ksMaybeApplyPrehydrate();
+    const a = t0 === 4 ? n0 : __ksCallScalarVal(t0, n0);
+    const b = t1 === 4 ? n1 : __ksCallScalarVal(t1, n1);
+    const c = t2 === 4 ? n2 : __ksCallScalarVal(t2, n2);
+    if (
+      (t0 === 12 && a === undefined) ||
+      (t1 === 12 && b === undefined) ||
+      (t2 === 12 && c === undefined)
+    ) {
+      return __ksConstructMiss(preSlot);
     }
     const ctor = __ksV8Mirror[slot >>> 0];
     return __ksConstructDone(new ctor(a, b, c), preSlot, preWeak);
@@ -3846,6 +3865,10 @@ function __ksBridgeTrapGet(target, key, recv) {
                 const leaseFlags = mem[metaIdx + 4];
                 if ((leaseFlags & 1024) !== 0) {
                   if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+                  if ((leaseFlags & 32) !== 0 && r === r) {
+                    if (__ksPrehydrateColdCount !== 0) __ksPrehydrateSlowRead(handle);
+                    return r;
+                  }
                   if ((leaseFlags & 32) === 0 && __ksBoaLeaseLive) {
                     if (r !== r && (mem[metaIdx + 2] & 15) === 11) {
                       const value = __ksV8Ret(r);
@@ -3856,7 +3879,7 @@ function __ksBridgeTrapGet(target, key, recv) {
                     __ksFlushBoaLeases();
                   }
                   const v = __ksV8Ret(r);
-                  __ksPrehydrateSlowRead(handle);
+                  if (__ksPrehydrateColdCount !== 0) __ksPrehydrateSlowRead(handle);
                   return v;
                 }
                 lease.flags[keyId] = fl & ~128;
