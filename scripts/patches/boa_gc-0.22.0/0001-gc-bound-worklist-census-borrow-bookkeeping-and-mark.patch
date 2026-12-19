@@ -1,48 +1,36 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: bpereira <bpereira@cloudflare.com>
-Date: Sat, 19 Dec 2026 13:05:59 +0000
-Subject: [PATCH] boa_gc: bound worklist, census, slabs, sticky minor GC
+Date: Sat, 19 Dec 2026 13:20:50 +0000
+Subject: [PATCH] gc: bound worklist, census, borrow bookkeeping and mark fixes
 
-- Bound the GC worklist by marking on enqueue and widen WeakGc Clone to unsized targets.
-- Expose heap occupancy stats and add a mark-only census that discounts external handles.
-- Keep borrow bookkeeping off the Wasm stack and avoid retracing live graphs.
-- Add fixed-size slab pools, trim hysteresis, sorted trim, sweep compaction and direct write_new.
-- Add sticky-mark minor GC, fuse promotion/weak/finalization passes and pack hot fields.
+- Mark on enqueue to bound the GC worklist and widen WeakGc Clone to unsized targets.
+- Expose heap occupancy stats and add the mark-only discounted census.
+- Move GcRefCell borrow bookkeeping off the Wasm stack.
+- Avoid retracing live graphs and share sweep-epoch and threshold updates.
 ---
  Cargo.toml                     |    1 +
- src/cell.rs                    |  250 ++++-
- src/internals/ephemeron_box.rs |   95 +-
- src/internals/gc_box.rs        |   56 +-
- src/internals/gc_header.rs     |  452 +++++++-
- src/internals/mod.rs           |    2 +
- src/internals/slab.rs          |  376 +++++++
- src/internals/vtable.rs        |   46 +-
- src/internals/weak_map_box.rs  |   48 +-
- src/lib.rs                     | 1918 ++++++++++++++++++++++++++++----
- src/pointers/ephemeron.rs      |   17 +-
- src/pointers/gc.rs             |   36 +-
+ src/cell.rs                    |  250 ++++--
+ src/internals/ephemeron_box.rs |  109 ++-
+ src/internals/gc_box.rs        |   34 +-
+ src/internals/gc_header.rs     |  359 ++++++++-
+ src/internals/vtable.rs        |   20 +-
+ src/internals/weak_map_box.rs  |   52 +-
+ src/lib.rs                     | 1323 ++++++++++++++++++++++++++------
+ src/pointers/ephemeron.rs      |   22 +-
+ src/pointers/gc.rs             |   11 +-
  src/pointers/weak.rs           |    3 +-
  src/pointers/weak_map.rs       |    8 +-
- src/test/allocation.rs         |   54 +
- src/test/census.rs             |  160 +++
- src/test/hot_path.rs           |  557 ++++++++++
- src/test/mark.rs               |  220 ++++
- src/test/minor.rs              |  309 +++++
- src/test/mod.rs                |   19 +-
- src/test/slab.rs               |  625 +++++++++++
- src/test/stress.rs             |   88 ++
- src/test/sweep_compact.rs      |  302 +++++
- src/test/sweep_epoch.rs        |   88 ++
- src/trace.rs                   |  143 ++-
- 25 files changed, 5534 insertions(+), 339 deletions(-)
- create mode 100644 src/internals/slab.rs
+ src/test/allocation.rs         |   54 ++
+ src/test/census.rs             |  160 ++++
+ src/test/hot_path.rs           |  524 +++++++++++++
+ src/test/mark.rs               |  220 ++++++
+ src/test/mod.rs                |    4 +
+ src/test/sweep_epoch.rs        |   88 +++
+ src/trace.rs                   |  146 +++-
+ 19 files changed, 3028 insertions(+), 360 deletions(-)
  create mode 100644 src/test/census.rs
  create mode 100644 src/test/hot_path.rs
  create mode 100644 src/test/mark.rs
- create mode 100644 src/test/minor.rs
- create mode 100644 src/test/slab.rs
- create mode 100644 src/test/stress.rs
- create mode 100644 src/test/sweep_compact.rs
  create mode 100644 src/test/sweep_epoch.rs
 
 diff --git a/Cargo.toml b/Cargo.toml
@@ -430,7 +418,7 @@ index a07ce4c..b22bd48 100644
 +    }
 +}
 diff --git a/src/internals/ephemeron_box.rs b/src/internals/ephemeron_box.rs
-index f88e998..afc80e2 100644
+index f88e998..df12907 100644
 --- a/src/internals/ephemeron_box.rs
 +++ b/src/internals/ephemeron_box.rs
 @@ -1,4 +1,4 @@
@@ -439,7 +427,17 @@ index f88e998..afc80e2 100644
  use std::{cell::UnsafeCell, ptr::NonNull};
 
  use super::GcHeader;
-@@ -82,6 +82,30 @@ impl<K: Trace + ?Sized, V: Trace> EphemeronBox<K, V> {
+@@ -74,14 +74,35 @@ impl<K: Trace + ?Sized, V: Trace> EphemeronBox<K, V> {
+         unsafe { self.key_ptr().map(|data| data.as_ref()) }
+     }
+
+-    /// Marks this `EphemeronBox` as live.
+-    ///
+-    /// This doesn't mark the inner value of the ephemeron. [`ErasedEphemeronBox::trace`]
+-    /// does this, and it's called by the garbage collector on demand.
+-    pub(crate) unsafe fn mark(&self) {
++    /// Marks this `EphemeronBox` as live without tracing its value.
++    pub(crate) fn mark(&self) {
          self.header.mark();
      }
 
@@ -470,7 +468,7 @@ index f88e998..afc80e2 100644
      /// Sets the inner data of the `EphemeronBox` to the specified key and value.
      ///
      /// # Safety
-@@ -110,7 +134,7 @@ impl<K: Trace + ?Sized, V: Trace> EphemeronBox<K, V> {
+@@ -110,7 +131,7 @@ impl<K: Trace + ?Sized, V: Trace> EphemeronBox<K, V> {
 
      #[inline]
      pub(crate) fn inc_non_root_count(&self) {
@@ -479,34 +477,47 @@ index f88e998..afc80e2 100644
      }
  }
 
-@@ -124,8 +148,26 @@ pub(crate) trait ErasedEphemeronBox {
+@@ -122,10 +143,39 @@ pub(crate) trait ErasedEphemeronBox {
+     /// marked. Returns `true` if the ephemeron successfully traced through its value. This also
+     /// considers ephemerons that are marked but don't have their value anymore as
      /// "successfully traced".
++    ///
++    /// # Safety
++    ///
++    /// The box must be live for the duration of the call.
      unsafe fn trace(&self, tracer: &mut Tracer) -> bool;
 
 +    /// Marks a rooted ephemeron and traces its value from one virtual call.
 +    /// Returns `true` if the ephemeron traced its value.
++    ///
++    /// # Safety
++    ///
++    /// The box must be live for the duration of the call.
 +    unsafe fn mark_and_trace(&self, tracer: &mut Tracer) -> bool;
-+
-+    /// Marks a rooted ephemeron without tracing its value. Finalization of an
-+    /// unresurrected cycle cannot mark any key or value, so this keeps the box
-+    /// of a handle a finalizer retained alive without retracing it.
-+    fn mark_rooted(&self);
 +
      fn trace_non_roots(&self);
 
 +    /// Census-only strong view of a live entry's key and value.
++    ///
++    /// # Safety
++    ///
++    /// The box must be live for the duration of the call.
 +    unsafe fn census_root(&self, tracer: &mut Tracer);
 +
 +    /// A live entry's key, for a census.
 +    fn census_key(&self) -> Option<GcErasedPointer>;
 +
 +    /// Census-only trace of a live entry's value alone.
++    ///
++    /// # Safety
++    ///
++    /// The box must be live for the duration of the call.
 +    unsafe fn census_trace_value(&self, tracer: &mut Tracer);
 +
      /// Runs the finalization logic of the `EphemeronBox`'s held value, if the key is still live,
      /// and clears its contents.
      fn finalize_and_clear(&self);
-@@ -140,27 +182,46 @@ impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
+@@ -140,27 +190,42 @@ impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
          if !self.header.is_marked() {
              return false;
          }
@@ -520,10 +531,6 @@ index f88e998..afc80e2 100644
 -        let Some(data) = data.as_ref() else {
 -            return true;
 -        };
--
--        // SAFETY: `key` comes from a `Gc`, and the garbage collector only invalidates
--        // `key` when it is unreachable, making `key` always valid.
--        let key = unsafe { data.key.as_ref() };
 +    unsafe fn mark_and_trace(&self, tracer: &mut Tracer) -> bool {
 +        let (was_marked, rooted) = self.header.mark_if_rooted();
 +        if !was_marked && !rooted {
@@ -533,52 +540,46 @@ index f88e998..afc80e2 100644
 +        unsafe { self.trace_marked(tracer) }
 +    }
 
--        let is_key_marked = key.is_marked();
-+    fn mark_rooted(&self) {
-+        let _ = self.header.mark_if_rooted();
-+    }
-
--        if is_key_marked {
--            // SAFETY: this is safe to call, since we want to trace all reachable objects
--            // from a marked ephemeron that holds a live `key`.
+-        // SAFETY: `key` comes from a `Gc`, and the garbage collector only invalidates
+-        // `key` when it is unreachable, making `key` always valid.
+-        let key = unsafe { data.key.as_ref() };
 +    unsafe fn census_root(&self, tracer: &mut Tracer) {
 +        // SAFETY: as in trace, a census never mutates or sweeps the heap.
 +        let data = unsafe { &*self.data.get() };
 +        if let Some(data) = data.as_ref() {
 +            tracer.enqueue(data.key.cast());
 +            // SAFETY: the ephemeron still owns its value.
-             unsafe { data.value.trace(tracer) }
-         }
++            unsafe { data.value.trace(tracer) }
++        }
 +    }
 
--        is_key_marked
+-        let is_key_marked = key.is_marked();
 +    fn census_key(&self) -> Option<GcErasedPointer> {
 +        // SAFETY: as in trace, a census never mutates or sweeps the heap.
 +        let data = unsafe { &*self.data.get() };
 +        data.as_ref().map(|data| data.key.cast())
 +    }
-+
+
+-        if is_key_marked {
+-            // SAFETY: this is safe to call, since we want to trace all reachable objects
+-            // from a marked ephemeron that holds a live `key`.
 +    unsafe fn census_trace_value(&self, tracer: &mut Tracer) {
 +        // SAFETY: as in trace, a census never mutates or sweeps the heap.
 +        let data = unsafe { &*self.data.get() };
 +        if let Some(data) = data.as_ref() {
 +            // SAFETY: the ephemeron still owns its value.
-+            unsafe { data.value.trace(tracer) }
-+        }
+             unsafe { data.value.trace(tracer) }
+         }
+-
+-        is_key_marked
      }
 
      fn trace_non_roots(&self) {
 diff --git a/src/internals/gc_box.rs b/src/internals/gc_box.rs
-index 6851954..3389135 100644
+index 6851954..8e66a56 100644
 --- a/src/internals/gc_box.rs
 +++ b/src/internals/gc_box.rs
-@@ -1,3 +1,5 @@
-+use std::ptr::NonNull;
-+
- use crate::Trace;
-
- use super::{DropFn, GcHeader, RunFinalizerFn, TraceFn, TraceNonRootsFn, VTable, vtable_of};
-@@ -13,6 +15,7 @@ pub struct GcBox<T: Trace + ?Sized + 'static> {
+@@ -13,6 +13,7 @@ pub struct GcBox<T: Trace + ?Sized + 'static> {
 
  impl<T: Trace> GcBox<T> {
      /// Returns a new `GcBox` with a rooted `GcBoxHeader`.
@@ -586,28 +587,7 @@ index 6851954..3389135 100644
      pub(crate) fn new(value: T) -> Self {
          let vtable = vtable_of::<T>();
          Self {
-@@ -21,15 +24,43 @@ impl<T: Trace> GcBox<T> {
-             value,
-         }
-     }
-+
-+    /// Writes a new rooted `GcBox` for `value` directly into `ptr`.
-+    ///
-+    /// # Safety
-+    ///
-+    /// `ptr` must point to writable, uninitialized storage for `GcBox<T>`.
-+    #[inline]
-+    pub(crate) unsafe fn write_new(ptr: NonNull<Self>, value: T) {
-+        let raw = ptr.as_ptr();
-+        // SAFETY: the caller guarantees `raw` is valid uninitialized storage
-+        // for all three fields, and no reference to it exists yet.
-+        unsafe {
-+            std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new());
-+            std::ptr::addr_of_mut!((*raw).vtable).write(vtable_of::<T>());
-+            std::ptr::addr_of_mut!((*raw).value).write(value);
-+        }
-+    }
- }
+@@ -25,11 +26,22 @@ impl<T: Trace> GcBox<T> {
 
  impl<T: Trace + ?Sized> GcBox<T> {
      /// Returns a reference to the `GcBox`'s value.
@@ -630,16 +610,17 @@ index 6851954..3389135 100644
      pub(crate) fn is_marked(&self) -> bool {
          self.header.is_marked()
      }
-@@ -46,40 +77,31 @@ impl<T: Trace + ?Sized> GcBox<T> {
+@@ -46,40 +58,36 @@ impl<T: Trace + ?Sized> GcBox<T> {
 
      #[inline]
      pub(crate) fn inc_non_root_count(&self) {
 -        self.header.inc_non_root_count();
--    }
--
--    pub(crate) fn reset_non_root_count(&self) {
--        self.header.reset_non_root_count();
 +        self.header.inc_non_root_count_for_heap_edge();
+     }
+
++    #[inline]
+     pub(crate) fn reset_non_root_count(&self) {
+         self.header.reset_non_root_count();
      }
 
 -    /// Check if the gc object is rooted.
@@ -680,36 +661,21 @@ index 6851954..3389135 100644
 -    }
  }
 diff --git a/src/internals/gc_header.rs b/src/internals/gc_header.rs
-index d33b8ee..a43bc85 100644
+index d33b8ee..42b7fff 100644
 --- a/src/internals/gc_header.rs
 +++ b/src/internals/gc_header.rs
-@@ -1,17 +1,19 @@
- use std::{cell::Cell, fmt};
-
- const MARK_MASK: u32 = 1 << (u32::BITS - 1);
--const NON_ROOTS_MASK: u32 = !MARK_MASK;
-+const OLD_MASK: u32 = 1 << (u32::BITS - 2);
-+const NON_ROOTS_MASK: u32 = !(MARK_MASK | OLD_MASK);
+@@ -4,6 +4,10 @@ const MARK_MASK: u32 = 1 << (u32::BITS - 1);
+ const NON_ROOTS_MASK: u32 = !MARK_MASK;
  const NON_ROOTS_MAX: u32 = NON_ROOTS_MASK;
 
-+// `inc_ref_count` accepts `1..=NON_ROOTS_MAX` with one subtract and compare.
-+const _: () = assert!(NON_ROOTS_MAX.wrapping_add(1) == OLD_MASK);
++// `inc_ref_count` tests the overflow bound with one signed comparison, which
++// only matches `count == 0 || count > NON_ROOTS_MAX` while the bound is `i32::MAX`.
++const _: () = assert!(NON_ROOTS_MAX == i32::MAX as u32);
 +
  /// The `Gcheader` contains the `GcBox`'s and `EphemeronBox`'s current state for the `Collector`'s
--/// Mark/Sweep as well as a pointer to the next node in the heap.
-+/// Mark/Sweep.
+ /// Mark/Sweep as well as a pointer to the next node in the heap.
  ///
- /// `ref_count` is the number of Gc instances, and `non_root_count` is the number of
--/// Gc instances in the heap. `non_root_count` also includes Mark Flag bit.
--///
--/// The next node is set by the `Allocator` during initialization and by the
--/// `Collector` during the sweep phase.
-+/// Gc instances in the heap. `non_root_count` also includes the Mark and Old bits.
-+/// An old box is sticky-marked and untouched by a minor collection.
- pub(crate) struct GcHeader {
-     ref_count: Cell<u32>,
-     non_root_count: Cell<u32>,
-@@ -27,18 +29,22 @@ impl GcHeader {
+@@ -27,18 +31,22 @@ impl GcHeader {
      }
 
      /// Returns the [`GcHeader`]'s current ref count.
@@ -733,7 +699,7 @@ index d33b8ee..a43bc85 100644
 
          // `non_root_count` must not exceed `ref_count`.
          // This prevents `is_rooted()` from returning false on live objects,
-@@ -46,8 +52,9 @@ impl GcHeader {
+@@ -46,8 +54,9 @@ impl GcHeader {
          // `inc_ref_count` caps `ref_count` at `NON_ROOTS_MAX`, ensuring
          // `ref_count` is always reachable.
          if non_root_count < self.ref_count.get() {
@@ -745,24 +711,21 @@ index d33b8ee..a43bc85 100644
          } else {
              // Saturated: `non_root_count` has reached `ref_count`.
              // The debug assertion below catches corrupted state (non_root_count > ref_count),
-@@ -62,39 +69,97 @@ impl GcHeader {
+@@ -62,39 +71,62 @@ impl GcHeader {
          }
      }
 
-+    /// Increments the non-root count for one heap handle. Old targets are
-+    /// skipped: an uncounted handle keeps its young target conservatively rooted.
++    /// Increments the non-root count for one handle stored in the GC heap.
++    /// Each heap handle is visited once per cycle and already counted in
++    /// `ref_count`, so this skips the saturation check's load and branch.
 +    #[inline]
 +    pub(crate) fn inc_non_root_count_for_heap_edge(&self) {
 +        let raw = self.non_root_count.get();
-+        if raw & OLD_MASK != 0 {
-+            return;
-+        }
 +        debug_assert!((raw & NON_ROOTS_MASK) < self.ref_count.get());
 +        self.non_root_count.set(raw.wrapping_add(1));
 +    }
 +
      /// Decreases [`GcHeader`]'s current non-roots count.
-+    #[cfg(test)]
 +    #[inline]
      pub(crate) fn reset_non_root_count(&self) {
          self.non_root_count
@@ -770,9 +733,6 @@ index d33b8ee..a43bc85 100644
      }
 
 +    /// Clears the state word of a finalized dead node.
-+    ///
-+    /// `finalize_phase` only runs on unmarked nodes, so the mark bit is already
-+    /// clear and the masked read in `reset_non_root_count` would store zero anyway.
 +    #[inline]
 +    pub(crate) fn clear_non_root_count(&self) {
 +        debug_assert!(!self.is_marked(), "a finalized node must be unmarked");
@@ -785,6 +745,8 @@ index d33b8ee..a43bc85 100644
          self.non_root_count.get() & MARK_MASK != 0
      }
 
++    // The signed cast is the overflow test itself, not an accidental wrap.
++    #[allow(clippy::cast_possible_wrap)]
 +    #[inline]
      pub(crate) fn inc_ref_count(&self) {
          // Mark this as `cold` since the ref count will
@@ -803,53 +765,22 @@ index d33b8ee..a43bc85 100644
 -        // leaking memory. Treat this as a hard error identically to `u32` wrap.
 -        // Check before writing to maintain a clean `ref_count` on `catch_unwind`.
 -        if count == 0 || count > NON_ROOTS_MAX {
-+        // `non_root_count` shares storage with the mark and old bits, so a
-+        // `ref_count` above `NON_ROOTS_MAX` would leak by making `is_rooted()`
-+        // always true. A wrapped count of zero also fails the subtract test.
-+        if count.wrapping_sub(1) >= NON_ROOTS_MAX {
++        // `non_root_count` shares storage with the mark bit (31 bits), so a
++        // `ref_count` > `NON_ROOTS_MAX` would leak by making `is_rooted()` always
++        // true. `NON_ROOTS_MAX == i32::MAX`, so one signed compare rejects the
++        // wrap to zero and any count above the bound; check before the write.
++        if (count as i32) <= 0 {
              overflow_panic();
          }
 
          self.ref_count.set(count);
      }
 
-+    /// Returns a bool for whether [`GcHeader`]'s old bit is 1.
-+    #[inline]
-+    pub(crate) fn is_old(&self) -> bool {
-+        self.non_root_count.get() & OLD_MASK != 0
-+    }
-+
-+    /// Clears the whole state word: mark and old bits and non-root count.
-+    #[inline]
-+    pub(crate) fn clear_state(&self) {
-+        self.non_root_count.set(0);
-+    }
-+
-+    /// Marks a swept survivor as old and sticky-marked, clearing its count.
-+    #[inline]
-+    pub(crate) fn make_sticky_old(&self) {
-+        debug_assert_eq!(
-+            self.non_root_count.get(),
-+            0,
-+            "a promoted node must have a cleared state word"
-+        );
-+        self.non_root_count.set(MARK_MASK | OLD_MASK);
-+    }
-+
-+    /// Marks a marked sweep survivor as old and sticky in one write.
-+    /// The sweep used to clear the header first and then promote every survivor
-+    /// in a second pass; writing the final state here removes that pass.
-+    #[inline]
-+    pub(crate) fn make_marked_sticky_old(&self) {
-+        debug_assert!(self.is_marked(), "a sweep survivor must be marked");
-+        self.non_root_count.set(MARK_MASK | OLD_MASK);
-+    }
-+
 +    #[inline]
      pub(crate) fn dec_ref_count(&self) {
          self.ref_count.set(self.ref_count.get() - 1);
      }
-@@ -105,27 +170,173 @@ impl GcHeader {
+@@ -105,21 +137,136 @@ impl GcHeader {
      ///
      /// This only gives valid result if the we have run through the
      /// tracing non roots phase.
@@ -859,10 +790,6 @@ index d33b8ee..a43bc85 100644
      }
 
 +    /// Sets the mark bit and reports whether it was already set.
-+    ///
-+    /// One read of the state word instead of `is_marked` followed by `mark`.
-+    /// `Tracer::enqueue` runs this once per traced edge, so the second load was
-+    /// on every handle the mark phase follows.
 +    #[inline]
 +    pub(crate) fn try_mark(&self) -> bool {
 +        let raw = self.non_root_count.get();
@@ -909,25 +836,9 @@ index d33b8ee..a43bc85 100644
 +        (false, rooted)
 +    }
 +
-+    /// Marks an unmarked rooted node and reports whether it did, reading
-+    /// `ref_count` only for an unmarked node.
-+    #[inline]
-+    pub(crate) fn mark_if_rooted_unmarked(&self) -> bool {
-+        let raw = self.non_root_count.get();
-+        if raw & MARK_MASK != 0 {
-+            return false;
-+        }
-+        if (raw & NON_ROOTS_MASK) >= self.ref_count.get() {
-+            return false;
-+        }
-+        self.non_root_count.set(raw | MARK_MASK);
-+        true
-+    }
-+
 +    /// Marks a rooted node during the collection root scan.
 +    ///
-+    /// The root scan runs before any tracing, so marks start clear and the
-+    /// marked check `mark_if_rooted_unmarked` pays is redundant there.
++    /// The root scan runs before any tracing, so marks start clear.
 +    #[inline]
 +    pub(crate) fn mark_root_if_rooted(&self) -> bool {
 +        let raw = self.non_root_count.get();
@@ -940,8 +851,8 @@ index d33b8ee..a43bc85 100644
 +
 +    /// Marks a finalized dead node that a finalizer rooted again.
 +    ///
-+    /// `finalize_phase` cleared the node's state word, so `ref_count > 0` is
-+    /// the whole rooted test and one load decides it.
++    /// Finalization cleared the node's state word, so `ref_count > 0` is the
++    /// whole rooted test.
 +    #[inline]
 +    pub(crate) fn mark_if_rooted_dead(&self) -> bool {
 +        debug_assert_eq!(
@@ -983,7 +894,6 @@ index d33b8ee..a43bc85 100644
      }
 
      /// Sets [`GcHeader`]'s mark bit to 0.
-+    #[cfg(test)]
 +    #[inline]
      pub(crate) fn unmark(&self) {
          self.non_root_count
@@ -992,7 +902,10 @@ index d33b8ee..a43bc85 100644
 +
 +    /// Clears both the mark bit and the non-root count in one write, and
 +    /// reports whether the node was marked.
-+    #[cfg(test)]
++    ///
++    /// The sweep path only reaches the clearing branch for live nodes, where
++    /// both fields must return to their initial zero state. Reading the mark
++    /// bit first keeps a dead node from paying for a write it does not need.
 +    #[inline]
 +    pub(crate) fn unmark_and_reset_if_marked(&self) -> bool {
 +        if self.non_root_count.get() & MARK_MASK == 0 {
@@ -1001,41 +914,20 @@ index d33b8ee..a43bc85 100644
 +        self.non_root_count.set(0);
 +        true
 +    }
-+
-+    /// Reports whether the node was marked, leaving a marked node sticky old.
-+    /// The sweep already tests the mark bit and resets survivors; writing the
-+    /// old state in that same store saves a later promotion pass over the heap.
-+    #[inline]
-+    pub(crate) fn unmark_and_mark_old_if_marked(&self) -> bool {
-+        if self.non_root_count.get() & MARK_MASK == 0 {
-+            return false;
-+        }
-+        self.non_root_count.set(MARK_MASK | OLD_MASK);
-+        true
-+    }
  }
 
  impl fmt::Debug for GcHeader {
-     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-         f.debug_struct("GcHeader")
-             .field("marked", &self.is_marked())
-+            .field("old", &self.is_old())
-             .field("ref_count", &self.ref_count.get())
-             .field("non_root_count", &self.non_root_count())
-             .finish_non_exhaustive()
-@@ -171,6 +382,52 @@ mod tests {
+@@ -171,6 +318,50 @@ mod tests {
          header.inc_ref_count();
      }
 
-+    /// The subtract-and-compare in `inc_ref_count` must reject the wrap to
-+    /// zero and any count above `NON_ROOTS_MAX`, and accept the valid range.
++    /// The single signed compare in `inc_ref_count` must reject exactly the
++    /// counts the old `count == 0 || count > NON_ROOTS_MAX` check rejected.
 +    #[test]
-+    fn inc_ref_boundary_rejects_wrap_and_past_bound() {
-+        assert_eq!(NON_ROOTS_MAX.wrapping_add(1), OLD_MASK);
-+        assert!(0_u32.wrapping_sub(1) >= NON_ROOTS_MAX);
-+        assert!(NON_ROOTS_MAX.wrapping_sub(1) < NON_ROOTS_MAX);
-+        assert!((NON_ROOTS_MAX + 1).wrapping_sub(1) >= NON_ROOTS_MAX);
-+        assert!(u32::MAX.wrapping_sub(1) >= NON_ROOTS_MAX);
++    fn inc_ref_boundary_is_one_signed_compare() {
++        assert_eq!(NON_ROOTS_MAX, i32::MAX as u32);
++        assert!(NON_ROOTS_MAX.cast_signed() > 0);
++        assert!((NON_ROOTS_MAX + 1).cast_signed() < 0);
 +    }
 +
 +    #[test]
@@ -1076,7 +968,7 @@ index d33b8ee..a43bc85 100644
      #[test]
      fn is_rooted_before_saturation() {
          let header = GcHeader::new();
-@@ -207,6 +464,171 @@ mod tests {
+@@ -207,6 +398,156 @@ mod tests {
          assert_eq!(header.non_root_count(), 1);
      }
 
@@ -1176,21 +1068,6 @@ index d33b8ee..a43bc85 100644
 +    }
 +
 +    #[test]
-+    fn mark_if_rooted_unmarked_marks_only_that_transition() {
-+        let rooted = GcHeader::new();
-+        assert!(rooted.mark_if_rooted_unmarked());
-+        assert!(rooted.is_marked());
-+        assert!(!rooted.mark_if_rooted_unmarked());
-+
-+        let unrooted = GcHeader::new();
-+        unrooted.inc_ref_count();
-+        unrooted.inc_non_root_count();
-+        unrooted.inc_non_root_count();
-+        assert!(!unrooted.mark_if_rooted_unmarked());
-+        assert!(!unrooted.is_marked());
-+    }
-+
-+    #[test]
 +    fn mark_root_if_rooted_marks_rooted_and_skips_unrooted() {
 +        let rooted = GcHeader::new();
 +        assert!(rooted.mark_root_if_rooted());
@@ -1248,457 +1125,21 @@ index d33b8ee..a43bc85 100644
      /// Verifies `debug_assert!` panics if `inc_non_root_count` exceeds `ref_count`.
      #[test]
      #[cfg(debug_assertions)]
-diff --git a/src/internals/mod.rs b/src/internals/mod.rs
-index 5f52d90..df11c0d 100644
---- a/src/internals/mod.rs
-+++ b/src/internals/mod.rs
-@@ -1,11 +1,13 @@
- mod ephemeron_box;
- mod gc_box;
- mod gc_header;
-+mod slab;
- mod vtable;
- mod weak_map_box;
-
- pub(crate) use self::ephemeron_box::{EphemeronBox, ErasedEphemeronBox};
- pub(crate) use self::gc_header::GcHeader;
-+pub(crate) use self::slab::{NO_SLAB, SlabAllocator, slab_class_for};
- pub(crate) use self::weak_map_box::{ErasedWeakMapBox, WeakMapBox};
- pub(crate) use vtable::{DropFn, RunFinalizerFn, TraceFn, TraceNonRootsFn, VTable, vtable_of};
-
-diff --git a/src/internals/slab.rs b/src/internals/slab.rs
-new file mode 100644
-index 0000000..284452a
---- /dev/null
-+++ b/src/internals/slab.rs
-@@ -0,0 +1,376 @@
-+//! Fixed-size, non-moving slab pools for the hot `GcBox<T>` size classes.
-+//!
-+//! The collector owns one [`SlabAllocator`]. Chunks are freed when the
-+//! collector is dropped, and empty chunks are trimmed after a collection.
-+
-+use std::{
-+    alloc::{Layout, alloc, dealloc, handle_alloc_error},
-+    ptr::{self, NonNull},
-+};
-+
-+const SLAB_ALIGN: usize = 8;
-+const SLAB_CLASSES: [usize; 5] = [32, 64, 96, 128, 192];
-+pub(crate) const NO_SLAB: u8 = u8::MAX;
-+const SLOTS_PER_CHUNK: usize = 256;
-+const MIN_TRIM_CHUNKS: usize = 8;
-+const WARM_EMPTY_CHUNKS: usize = 4;
-+const MAX_FREE_BYTES_PER_CLASS: usize = 1024 * 1024;
-+
-+/// Returns the slab class index for a `GcBox<T>` of `size` bytes and `align`
-+/// alignment, or [`NO_SLAB`] when it stays on the general allocator.
-+pub(crate) const fn slab_class_for(size: usize, align: usize) -> u8 {
-+    if size == 0 || align > SLAB_ALIGN {
-+        return NO_SLAB;
-+    }
-+    if size <= SLAB_CLASSES[0] {
-+        return 0;
-+    }
-+    if size <= SLAB_CLASSES[1] {
-+        return 1;
-+    }
-+    if size <= SLAB_CLASSES[2] {
-+        return 2;
-+    }
-+    if size <= SLAB_CLASSES[3] {
-+        return 3;
-+    }
-+    if size <= SLAB_CLASSES[4] {
-+        return 4;
-+    }
-+    NO_SLAB
-+}
-+
-+#[derive(Debug)]
-+struct SlabChunk {
-+    base: NonNull<u8>,
-+    layout: Layout,
-+    // Free-slot count and trim remap recorded by the last trim walk.
-+    free_count: u32,
-+    remap: u32,
-+}
-+
-+impl Drop for SlabChunk {
-+    fn drop(&mut self) {
-+        // SAFETY: `base` was allocated with this layout in `SlabClass::alloc_chunk`.
-+        unsafe { dealloc(self.base.as_ptr(), self.layout) };
-+    }
-+}
-+
-+// `repr(C)` with the allocation fields first keeps them in the same cache
-+// line as the collector head beside this array; `chunks` is cold.
-+#[derive(Debug)]
-+#[repr(C)]
-+struct SlabClass {
-+    bump_ptr: *mut u8,
-+    bump_end: *mut u8,
-+    free_head: Option<NonNull<u8>>,
-+    free_count: usize,
-+    slot_size: u16,
-+    max_free_slots: u16,
-+    chunks: Vec<SlabChunk>,
-+}
-+
-+impl SlabClass {
-+    const fn new(slot_size: usize) -> Self {
-+        let max_free_slots = (MAX_FREE_BYTES_PER_CLASS / slot_size) as u16;
-+        Self {
-+            chunks: Vec::new(),
-+            bump_ptr: ptr::null_mut(),
-+            bump_end: ptr::null_mut(),
-+            free_head: None,
-+            free_count: 0,
-+            slot_size: slot_size as u16,
-+            max_free_slots,
-+        }
-+    }
-+
-+    #[inline]
-+    fn alloc(&mut self) -> NonNull<u8> {
-+        if let Some(ptr) = self.free_head {
-+            // SAFETY: freed slots store the next free slot at offset 0.
-+            let next = unsafe { ptr.as_ptr().cast::<Option<NonNull<u8>>>().read() };
-+            self.free_head = next;
-+            self.free_count -= 1;
-+            return ptr;
-+        }
-+        let ptr = self.bump_ptr;
-+        if ptr != self.bump_end {
-+            // SAFETY: `ptr` is inside the active chunk, one slot before the cursor update.
-+            self.bump_ptr = unsafe { ptr.add(usize::from(self.slot_size)) };
-+            // SAFETY: the bump cursor is non-null whenever it differs from `bump_end`.
-+            return unsafe { NonNull::new_unchecked(ptr) };
-+        }
-+        self.alloc_chunk()
-+    }
-+
-+    #[inline]
-+    fn free(&mut self, ptr: NonNull<u8>) {
-+        // SAFETY: `ptr` is a live slot of a class at least 32 bytes wide, so it
-+        // can hold the intrusive next-free link at offset 0.
-+        unsafe {
-+            ptr.as_ptr()
-+                .cast::<Option<NonNull<u8>>>()
-+                .write(self.free_head);
-+        }
-+        self.free_head = Some(ptr);
-+        self.free_count += 1;
-+    }
-+
-+    #[cold]
-+    #[inline(never)]
-+    fn alloc_chunk(&mut self) -> NonNull<u8> {
-+        let slot_size = usize::from(self.slot_size);
-+        let layout = Layout::from_size_align(slot_size * SLOTS_PER_CHUNK, SLAB_ALIGN)
-+            .expect("slab chunk layout fits");
-+        // SAFETY: `layout` has non-zero size; null is handled below.
-+        let base = unsafe { alloc(layout) };
-+        let Some(base) = NonNull::new(base) else {
-+            handle_alloc_error(layout);
-+        };
-+        let chunk = SlabChunk {
-+            base,
-+            layout,
-+            free_count: 0,
-+            remap: u32::MAX,
-+        };
-+        // Keep chunks sorted by address so trim can binary search a slot's chunk.
-+        let sorted_after_last = self
-+            .chunks
-+            .last()
-+            .is_none_or(|last| last.base.as_ptr() < base.as_ptr());
-+        if sorted_after_last {
-+            self.chunks.push(chunk);
-+        } else {
-+            let position = self
-+                .chunks
-+                .partition_point(|chunk| chunk.base.as_ptr() < base.as_ptr());
-+            self.chunks.insert(position, chunk);
-+        }
-+        // SAFETY: the new chunk holds `SLOTS_PER_CHUNK` slots of `slot_size` bytes.
-+        self.bump_ptr = unsafe { base.as_ptr().add(slot_size) };
-+        self.bump_end = unsafe { base.as_ptr().add(slot_size * SLOTS_PER_CHUNK) };
-+        base
-+    }
-+
-+    #[inline]
-+    fn trim_empty_chunks(&mut self) {
-+        let chunks = self.chunks.len();
-+        if chunks <= MIN_TRIM_CHUNKS {
-+            return;
-+        }
-+        let total_slots = chunks * SLOTS_PER_CHUNK;
-+        if self.free_count >= total_slots - total_slots / 4
-+            || self.free_count >= usize::from(self.max_free_slots)
-+        {
-+            self.trim_empty_chunks_slow();
-+        }
-+    }
-+
-+    #[cold]
-+    #[inline(never)]
-+    fn trim_empty_chunks_slow(&mut self) {
-+        let chunk_bytes = usize::from(self.slot_size) * SLOTS_PER_CHUNK;
-+        let active_index = self.count_free_slots(chunk_bytes);
-+        let kept = self.plan_trim(active_index);
-+        if kept as usize == self.chunks.len() {
-+            return;
-+        }
-+        self.rebuild_free_list();
-+        if active_index.is_some_and(|index| self.chunks[index].remap == u32::MAX) {
-+            self.bump_ptr = ptr::null_mut();
-+            self.bump_end = ptr::null_mut();
-+        }
-+        self.chunks.retain(|chunk| chunk.remap != u32::MAX);
-+    }
-+
-+    /// Counts free slots per chunk and records each free slot's chunk index for
-+    /// the rebuild walk, returning the active chunk's sorted index.
-+    #[inline(never)]
-+    fn count_free_slots(&mut self, chunk_bytes: usize) -> Option<usize> {
-+        for chunk in &mut self.chunks {
-+            chunk.free_count = 0;
-+            chunk.remap = u32::MAX;
-+        }
-+        let mut cache = usize::MAX;
-+        let mut cursor = self.free_head;
-+        while let Some(ptr) = cursor {
-+            // SAFETY: freed slots store the next free slot at offset 0.
-+            let next = unsafe { ptr.as_ptr().cast::<Option<NonNull<u8>>>().read() };
-+            let index = self.chunk_index_of(ptr.as_ptr(), chunk_bytes, &mut cache);
-+            self.chunks[index].free_count += 1;
-+            // SAFETY: slots are at least 32 bytes, so the second word fits and
-+            // only the trim walk reads it.
-+            unsafe {
-+                ptr.as_ptr()
-+                    .add(size_of::<usize>())
-+                    .cast::<u32>()
-+                    .write(index as u32);
-+            }
-+            cursor = next;
-+        }
-+        if self.bump_end.is_null() {
-+            return None;
-+        }
-+        // SAFETY: `bump_end` is always `base + chunk_bytes` of the active chunk.
-+        let base = unsafe { self.bump_end.sub(chunk_bytes) };
-+        let mut active_cache = cache;
-+        let index = self.chunk_index_of(base, chunk_bytes, &mut active_cache);
-+        let tail = (self.bump_end as usize - self.bump_ptr as usize)
-+            / usize::from(self.slot_size);
-+        self.chunks[index].free_count += tail as u32;
-+        Some(index)
-+    }
-+
-+    /// Assigns each kept chunk its post-trim index and returns the kept count.
-+    #[inline(never)]
-+    fn plan_trim(&mut self, active_index: Option<usize>) -> u32 {
-+        // Keep the active empty chunk first so its bump cursor stays usable.
-+        let keep_active = active_index
-+            .filter(|&index| self.chunks[index].free_count as usize >= SLOTS_PER_CHUNK);
-+        let mut warm = WARM_EMPTY_CHUNKS - usize::from(keep_active.is_some());
-+        let mut kept = 0u32;
-+        for (index, chunk) in self.chunks.iter_mut().enumerate() {
-+            let empty = chunk.free_count as usize >= SLOTS_PER_CHUNK;
-+            let keep = if !empty || Some(index) == keep_active {
-+                true
-+            } else if warm > 0 {
-+                warm -= 1;
-+                true
-+            } else {
-+                false
-+            };
-+            if keep {
-+                chunk.remap = kept;
-+                kept += 1;
-+            } else {
-+                chunk.remap = u32::MAX;
-+            }
-+        }
-+        kept
-+    }
-+
-+    /// Drops free slots of chunks marked for removal from the intrusive list.
-+    #[inline(never)]
-+    fn rebuild_free_list(&mut self) {
-+        let mut head = None;
-+        let mut kept_free = 0usize;
-+        let mut cursor = self.free_head;
-+        while let Some(ptr) = cursor {
-+            // SAFETY: freed slots store the next link at offset 0 and the chunk
-+            // index counted by `count_free_slots` at the second word.
-+            let next = unsafe { ptr.as_ptr().cast::<Option<NonNull<u8>>>().read() };
-+            let old = unsafe {
-+                ptr.as_ptr()
-+                    .add(size_of::<usize>())
-+                    .cast::<u32>()
-+                    .read() as usize
-+            };
-+            if self.chunks[old].remap != u32::MAX {
-+                // SAFETY: kept slot is wide enough for the intrusive free-list link.
-+                unsafe {
-+                    ptr.as_ptr().cast::<Option<NonNull<u8>>>().write(head);
-+                }
-+                head = Some(ptr);
-+                kept_free += 1;
-+            }
-+            cursor = next;
-+        }
-+        self.free_head = head;
-+        self.free_count = kept_free;
-+    }
-+
-+    #[inline]
-+    fn chunk_index_of(&self, ptr: *mut u8, chunk_bytes: usize, cache: &mut usize) -> usize {
-+        let addr = ptr as usize;
-+        let cached = *cache;
-+        if let Some(chunk) = self.chunks.get(cached) {
-+            let base = chunk.base.as_ptr() as usize;
-+            if addr >= base && addr < base + chunk_bytes {
-+                return cached;
-+            }
-+        }
-+        let position = self
-+            .chunks
-+            .partition_point(|chunk| chunk.base.as_ptr() as usize <= addr);
-+        debug_assert!(position > 0, "slab slot must belong to a chunk");
-+        let index = position - 1;
-+        debug_assert!(
-+            addr < self.chunks[index].base.as_ptr() as usize + chunk_bytes,
-+            "slab slot must be inside its chunk"
-+        );
-+        *cache = index;
-+        index
-+    }
-+
-+    fn clear(&mut self) {
-+        self.chunks = Vec::new();
-+        self.bump_ptr = ptr::null_mut();
-+        self.bump_end = ptr::null_mut();
-+        self.free_head = None;
-+        self.free_count = 0;
-+    }
-+}
-+
-+/// Owns the slab classes of one collector. The array has power-of-two length
-+/// so indexing masks the class byte and avoids a bounds check on the hot
-+/// allocation and sweep paths; entries past `SLAB_CLASSES` are unused.
-+#[derive(Debug)]
-+pub(crate) struct SlabAllocator {
-+    classes: [SlabClass; 8],
-+}
-+
-+impl SlabAllocator {
-+    pub(crate) const fn new() -> Self {
-+        Self {
-+            classes: [
-+                SlabClass::new(SLAB_CLASSES[0]),
-+                SlabClass::new(SLAB_CLASSES[1]),
-+                SlabClass::new(SLAB_CLASSES[2]),
-+                SlabClass::new(SLAB_CLASSES[3]),
-+                SlabClass::new(SLAB_CLASSES[4]),
-+                SlabClass::new(SLAB_CLASSES[0]),
-+                SlabClass::new(SLAB_CLASSES[0]),
-+                SlabClass::new(SLAB_CLASSES[0]),
-+            ],
-+        }
-+    }
-+
-+    #[inline]
-+    pub(crate) fn alloc(&mut self, class: u8) -> NonNull<u8> {
-+        debug_assert_ne!(class, NO_SLAB);
-+        self.classes[usize::from(class) & 7].alloc()
-+    }
-+
-+    #[inline]
-+    pub(crate) fn free(&mut self, class: u8, ptr: NonNull<u8>) {
-+        self.classes[usize::from(class) & 7].free(ptr);
-+    }
-+
-+    pub(crate) fn trim_empty_chunks(&mut self) {
-+        for class in &mut self.classes[..SLAB_CLASSES.len()] {
-+            class.trim_empty_chunks();
-+        }
-+    }
-+
-+    pub(crate) fn clear(&mut self) {
-+        for class in &mut self.classes[..SLAB_CLASSES.len()] {
-+            class.clear();
-+        }
-+    }
-+
-+    #[cfg(test)]
-+    pub(crate) fn chunk_count_for_class(&self, class: u8) -> usize {
-+        if class == NO_SLAB {
-+            return 0;
-+        }
-+        self.classes[usize::from(class)].chunks.len()
-+    }
-+
-+    #[cfg(test)]
-+    pub(crate) fn total_chunk_count(&self) -> usize {
-+        self.classes[..SLAB_CLASSES.len()]
-+            .iter()
-+            .map(|class| class.chunks.len())
-+            .sum()
-+    }
-+}
 diff --git a/src/internals/vtable.rs b/src/internals/vtable.rs
-index e553e20..6f080ba 100644
+index e553e20..47131f2 100644
 --- a/src/internals/vtable.rs
 +++ b/src/internals/vtable.rs
-@@ -1,7 +1,12 @@
--use std::any::TypeId;
-+use std::{
-+    any::TypeId,
-+    mem::{align_of, size_of},
-+};
-
- use crate::{GcBox, GcErasedPointer, Trace, Tracer};
-
-+use super::slab::{NO_SLAB, slab_class_for};
-+
- // Workaround: https://users.rust-lang.org/t/custom-vtables-with-integers/78508
- pub(crate) const fn vtable_of<T: Trace + 'static>() -> &'static VTable {
-     trait HasVTable: Trace + Sized + 'static {
-@@ -39,8 +44,18 @@ pub(crate) const fn vtable_of<T: Trace + 'static>() -> &'static VTable {
-             // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`.
-             let this = this.cast::<GcBox<Self>>();
-
--            // SAFETY: The caller must ensure the erased pointer is not dropped or deallocated.
--            let _value = unsafe { Box::from_raw(this.as_ptr()) };
-+            if const { slab_class_for(size_of::<GcBox<Self>>(), align_of::<GcBox<Self>>()) }
-+                != NO_SLAB
-+            {
-+                // SAFETY: The caller must ensure the erased pointer is a live
-+                // slab `GcBox<Self>` left dereferenceable for this call.
-+                unsafe {
-+                    std::ptr::drop_in_place(this.as_ptr());
-+                }
-+            } else {
-+                // SAFETY: The caller must ensure the erased pointer is not dropped or deallocated.
-+                let _value = unsafe { Box::from_raw(this.as_ptr()) };
-+            }
-         }
-     }
-
-@@ -50,8 +65,9 @@ pub(crate) const fn vtable_of<T: Trace + 'static>() -> &'static VTable {
+@@ -50,8 +50,8 @@ pub(crate) const fn vtable_of<T: Trace + 'static>() -> &'static VTable {
              trace_non_roots_fn: T::trace_non_roots_fn,
              run_finalizer_fn: T::run_finalizer_fn,
              drop_fn: T::drop_fn,
 -            type_id: TypeId::of::<T>(),
              size: size_of::<GcBox<T>>(),
-+            slab_class: slab_class_for(size_of::<GcBox<T>>(), align_of::<GcBox<T>>()),
 +            type_id: TypeId::of::<T>(),
          };
      }
 
-@@ -63,38 +79,58 @@ pub(crate) type TraceNonRootsFn = unsafe fn(this: GcErasedPointer);
+@@ -63,38 +63,52 @@ pub(crate) type TraceNonRootsFn = unsafe fn(this: GcErasedPointer);
  pub(crate) type RunFinalizerFn = unsafe fn(this: GcErasedPointer);
  pub(crate) type DropFn = unsafe fn(this: GcErasedPointer);
 
@@ -1718,7 +1159,6 @@ index e553e20..6f080ba 100644
      drop_fn: DropFn,
 -    type_id: TypeId,
      size: usize,
-+    slab_class: u8,
 +    type_id: TypeId,
  }
 
@@ -1752,14 +1192,11 @@ index e553e20..6f080ba 100644
      pub(crate) fn size(&self) -> usize {
          self.size
      }
-+
-+    #[inline]
-+    pub(crate) fn slab_class(&self) -> u8 {
-+        self.slab_class
-+    }
- }
+-}
++}
+\ No newline at end of file
 diff --git a/src/internals/weak_map_box.rs b/src/internals/weak_map_box.rs
-index d85ba92..f072b45 100644
+index d85ba92..df10ddf 100644
 --- a/src/internals/weak_map_box.rs
 +++ b/src/internals/weak_map_box.rs
 @@ -1,4 +1,5 @@
@@ -1769,7 +1206,7 @@ index d85ba92..f072b45 100644
 
  /// A box that is used to track [`WeakMap`][`crate::WeakMap`]s.
  pub(crate) struct WeakMapBox<K: Trace + ?Sized + 'static, V: Trace + Sized + 'static> {
-@@ -7,33 +8,50 @@ pub(crate) struct WeakMapBox<K: Trace + ?Sized + 'static, V: Trace + Sized + 'st
+@@ -7,33 +8,54 @@ pub(crate) struct WeakMapBox<K: Trace + ?Sized + 'static, V: Trace + Sized + 'st
 
  /// A trait that is used to erase the type of a [`WeakMapBox`].
  pub(crate) trait ErasedWeakMapBox {
@@ -1787,6 +1224,10 @@ index d85ba92..f072b45 100644
 +    fn clear_dead_entries(&self) -> bool;
 
      /// Traces the weak reference inside of the [`WeakMapBox`] if the weak map is live.
++    ///
++    /// # Safety
++    ///
++    /// The box must be live for the duration of the call.
      unsafe fn trace(&self, tracer: &mut Tracer);
 +
 +    /// Adds each entry's ephemeron box, for a census.
@@ -1800,8 +1241,8 @@ index d85ba92..f072b45 100644
 -        {
 +    fn clear_dead_entries(&self) -> bool {
 +        // `upgrade` is the liveness check: it fails exactly when the weak map
-+        // has been swept. A live map whose cell is already mutably borrowed
-+        // keeps its entries, as before.
++        // has been swept. A live map whose cell is mutably borrowed keeps its
++        // entries.
 +        let Some(map) = self.map.upgrade() else {
 +            return false;
 +        };
@@ -1835,10 +1276,10 @@ index d85ba92..f072b45 100644
 +    }
  }
 diff --git a/src/lib.rs b/src/lib.rs
-index 4674236..373a0fe 100644
+index 4674236..96a07cb 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -17,16 +17,44 @@
+@@ -17,6 +17,30 @@
 
  extern crate self as boa_gc;
 
@@ -1869,14 +1310,7 @@ index 4674236..373a0fe 100644
  mod cell;
  mod pointers;
  mod trace;
-
- pub(crate) mod internals;
-
--use internals::{EphemeronBox, ErasedEphemeronBox, ErasedWeakMapBox, WeakMapBox};
-+use internals::{
-+    EphemeronBox, ErasedEphemeronBox, ErasedWeakMapBox, NO_SLAB, SlabAllocator, WeakMapBox,
-+    slab_class_for,
-+};
+@@ -27,6 +51,7 @@ use internals::{EphemeronBox, ErasedEphemeronBox, ErasedWeakMapBox, WeakMapBox};
  use pointers::{NonTraceable, RawWeakMap};
  use std::{
      cell::{Cell, RefCell},
@@ -1884,7 +1318,7 @@ index 4674236..373a0fe 100644
      mem,
      ptr::NonNull,
  };
-@@ -41,14 +69,89 @@ type GcErasedPointer = NonNull<GcBox<NonTraceable>>;
+@@ -41,14 +66,85 @@ type GcErasedPointer = NonNull<GcBox<NonTraceable>>;
  type EphemeronPointer = NonNull<dyn ErasedEphemeronBox>;
  type ErasedWeakMapBoxPointer = NonNull<dyn ErasedWeakMapBox>;
 
@@ -1918,7 +1352,7 @@ index 4674236..373a0fe 100644
 +static BOA_GC: WasmStatic<RefCell<BoaGc>> = WasmStatic(RefCell::new(BoaGc::new()));
 +
 +// Every other target keeps the real thread-local, so native tests and `Drop
-+// for BoaGc` see one collector per thread exactly as before.
++// for BoaGc` see one collector per thread.
 +#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
  thread_local!(static GC_DROPPING: Cell<bool> = const { Cell::new(false) });
 -thread_local!(static BOA_GC: RefCell<BoaGc> = RefCell::new( BoaGc {
@@ -1974,14 +1408,10 @@ index 4674236..373a0fe 100644
 +/// Minimum capacity a recycled heap list keeps so an empty heap does not
 +/// release and reallocate its list on every collection.
 +const MIN_HEAP_LIST_RETAIN: usize = 256;
-+
-+/// Minor collections allowed before an automatic major collection runs, so
-+/// long-lived garbage still gets reclaimed at a bounded cadence.
-+const MINORS_PER_MAJOR: u32 = 6;
 
  #[derive(Debug, Clone, Copy)]
  struct GcConfig {
-@@ -58,32 +161,106 @@ struct GcConfig {
+@@ -58,34 +154,84 @@ struct GcConfig {
      used_space_percentage: usize,
  }
 
@@ -2013,20 +1443,18 @@ index 4674236..373a0fe 100644
 
 -#[derive(Default, Debug, Clone, Copy)]
 +#[derive(Debug, Clone, Copy)]
-+#[repr(C)]
  struct GcRuntimeData {
--    collections: usize,
-     bytes_allocated: usize,
-+    collections: usize,
+     collections: usize,
 +    saw_resurrection: bool,
-+}
-+
+     bytes_allocated: usize,
+ }
+
 +impl GcRuntimeData {
 +    const fn new() -> Self {
 +        Self {
-+            bytes_allocated: 0,
 +            collections: 0,
 +            saw_resurrection: false,
++            bytes_allocated: 0,
 +        }
 +    }
 +}
@@ -2035,17 +1463,12 @@ index 4674236..373a0fe 100644
 +    fn default() -> Self {
 +        Self::new()
 +    }
- }
-
++}
++
  #[derive(Debug)]
-+#[repr(C)]
  struct BoaGc {
--    config: GcConfig,
-+    // Hot allocation-path fields first, packed beside the `RefCell` borrow flag.
+     config: GcConfig,
      runtime: GcRuntimeData,
-+    config: GcConfig,
-+    young_strongs: Vec<GcErasedPointer>,
-+    slabs: SlabAllocator,
 +    // The mark stack, reused across collections so a cycle does not reallocate.
 +    tracer: Tracer,
 +    // The dead-node list the first mark pass fills, reused across collections so
@@ -2054,49 +1477,32 @@ index 4674236..373a0fe 100644
 +    // The ephemerons whose key stayed unmarked, kept off the stack so
 +    // `Collector::collect` owns no droppable locals.
 +    pending_weaks: Vec<EphemeronPointer>,
-+    // Old generation: survivors of a minor collection, sticky-marked.
      strongs: Vec<GcErasedPointer>,
      weaks: Vec<EphemeronPointer>,
      weak_maps: Vec<ErasedWeakMapBoxPointer>,
-+    // Young generation: every allocation since the last collection.
-+    young_weaks: Vec<EphemeronPointer>,
-+    young_weak_maps: Vec<ErasedWeakMapBoxPointer>,
-+    // Old ephemerons whose data was set after they were promoted; a minor
-+    // collection rechecks only these instead of scanning the old weak list.
-+    dirty_weaks: Vec<EphemeronPointer>,
-+    minor_count: u32,
-+    // Bytes held by the old generation after the last collection. Young bytes
-+    // are the growth in `bytes_allocated` since then, so allocation updates one
-+    // counter instead of two.
-+    old_bytes: usize,
-+}
-+
+ }
+
 +impl BoaGc {
 +    // `const` so the single-threaded wasm32 collector is a plain initialized
 +    // static instead of a lazily initialized thread-local.
 +    const fn new() -> Self {
 +        Self {
-+            runtime: GcRuntimeData::new(),
 +            config: GcConfig::new(),
-+            young_strongs: Vec::new(),
-+            slabs: SlabAllocator::new(),
++            runtime: GcRuntimeData::new(),
 +            tracer: Tracer::new(),
 +            strong_dead: Vec::new(),
 +            pending_weaks: Vec::new(),
 +            strongs: Vec::new(),
 +            weaks: Vec::new(),
 +            weak_maps: Vec::new(),
-+            young_weaks: Vec::new(),
-+            young_weak_maps: Vec::new(),
-+            dirty_weaks: Vec::new(),
-+            minor_count: 0,
-+            old_bytes: 0,
 +        }
 +    }
- }
-
++}
++
  impl Drop for BoaGc {
-@@ -102,14 +279,14 @@ struct DropGuard;
+     fn drop(&mut self) {
+         Collector::dump(self);
+@@ -102,14 +248,14 @@ struct DropGuard;
 
  impl DropGuard {
      fn new() -> Self {
@@ -2113,7 +1519,7 @@ index 4674236..373a0fe 100644
      }
  }
 
-@@ -117,7 +294,34 @@ impl Drop for DropGuard {
+@@ -117,7 +263,41 @@ impl Drop for DropGuard {
  #[must_use]
  #[inline]
  pub fn finalizer_safe() -> bool {
@@ -2146,74 +1552,45 @@ index 4674236..373a0fe 100644
 +        let next = epoch.get().wrapping_add(1);
 +        epoch.set(if next == 0 { 1 } else { next });
 +    });
++}
++
++#[cfg(ks_boa_counts)]
++#[inline]
++fn count_allocation(element_size: usize) {
++    ks_counts::ALLOCS.set(ks_counts::ALLOCS.get() + 1);
++    ks_counts::BYTES.set(ks_counts::BYTES.get() + element_size as u64);
  }
 
  /// The Allocator handles allocation of garbage collected values.
-@@ -127,92 +331,292 @@ pub fn finalizer_safe() -> bool {
- struct Allocator;
+@@ -128,91 +308,190 @@ struct Allocator;
 
  impl Allocator {
--    /// Allocate a new garbage collected value to the Garbage Collector's heap.
--    fn alloc_gc<T: Trace>(value: GcBox<T>) -> NonNull<GcBox<T>> {
+     /// Allocate a new garbage collected value to the Garbage Collector's heap.
++    #[inline]
+     fn alloc_gc<T: Trace>(value: GcBox<T>) -> NonNull<GcBox<T>> {
 -        let element_size = size_of_val::<GcBox<T>>(&value);
 -        BOA_GC.with(|st| {
 -            let mut gc = st.borrow_mut();
-+    /// Allocates a heap slot and writes a new `GcBox` for `value` into it.
-+    #[inline]
-+    fn alloc_gc_new<T: Trace>(value: T) -> NonNull<GcBox<T>> {
-+        let element_size = size_of::<GcBox<T>>();
-+        let slab_class = const { slab_class_for(size_of::<GcBox<T>>(), align_of::<GcBox<T>>()) };
-+        if slab_class != NO_SLAB {
-+            let ptr = Self::alloc_slab_slot(slab_class, element_size).cast::<GcBox<T>>();
-+            // SAFETY: `alloc_slab_slot` returned an uninitialized slot for
-+            // `GcBox<T>`, already registered in `strongs`; no collection, user
-+            // code, or panic runs between registration and this write.
-+            unsafe {
-+                GcBox::write_new(ptr, value);
-+            }
-+            return ptr;
-+        }
-
+-
 -            Self::manage_state(&mut gc);
 -            // Safety: value cannot be a null pointer, since `Box` cannot return null pointers.
 -            let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(value))) };
 -            let erased: NonNull<GcBox<NonTraceable>> = ptr.cast();
-+        // Safety: value cannot be a null pointer, since `Box` cannot return null pointers.
-+        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(GcBox::new(value)))) };
-
+-
 -            gc.strongs.push(erased);
 -            gc.runtime.bytes_allocated += element_size;
+-
+-            ptr
+-        })
++        let element_size = size_of::<GcBox<T>>();
++        // Safety: value cannot be a null pointer, since `Box` cannot return null pointers.
++        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(value))) };
++
 +        // A panic after `into_raw` leaks this one box, which is safe; keeping it
 +        // alive across `register_strong` would add an unwind cleanup to every
 +        // allocation's generic fast path.
 +        Self::register_strong(ptr.cast(), element_size);
 +        ptr
-+    }
-
-+    // Shared across every `T` so the borrow, threshold check, slab allocation
-+    // and heap-list push compile once. Collections and list growth run out of
-+    // line in `alloc_slab_slot_slow`.
-+    #[inline(never)]
-+    fn alloc_slab_slot(slab_class: u8, element_size: usize) -> NonNull<u8> {
-+        #[cfg(ks_boa_counts)]
-+        {
-+            ks_counts::ALLOCS.set(ks_counts::ALLOCS.get() + 1);
-+            ks_counts::BYTES.set(ks_counts::BYTES.get() + element_size as u64);
-+        }
-+        with_boa_gc(|st| {
-+            let mut gc = st.borrow_mut();
-+            let bytes = gc.runtime.bytes_allocated;
-+            if bytes > gc.config.threshold
-+                || gc.young_strongs.len() == gc.young_strongs.capacity()
-+            {
-+                drop(gc);
-+                return alloc_slab_slot_slow(st, slab_class, element_size);
-+            }
-+            let ptr = gc.slabs.alloc(slab_class);
-+            gc.runtime.bytes_allocated = bytes + element_size;
-+            gc.young_strongs.push(ptr.cast::<GcBox<NonTraceable>>());
-             ptr
-         })
      }
 
 +    #[inline(never)]
@@ -2253,22 +1630,18 @@ index 4674236..373a0fe 100644
 +        Self::register_weak_map(ptr);
 +        weak_map
 +    }
-+
+
+-        BOA_GC.with(|st| {
 +    // Shared across every `T` so the borrow, threshold check and heap-list
 +    // push are compiled once. Threshold hits and list growth live out of line.
 +    #[inline(never)]
 +    fn register_strong(erased: GcErasedPointer, element_size: usize) {
 +        #[cfg(ks_boa_counts)]
-+        {
-+            ks_counts::ALLOCS.set(ks_counts::ALLOCS.get() + 1);
-+            ks_counts::BYTES.set(ks_counts::BYTES.get() + element_size as u64);
-+        }
++        count_allocation(element_size);
 +        with_boa_gc(|st| {
-+            let mut gc = st.borrow_mut();
+             let mut gc = st.borrow_mut();
 +            let bytes = gc.runtime.bytes_allocated;
-+            if bytes > gc.config.threshold
-+                || gc.young_strongs.len() == gc.young_strongs.capacity()
-+            {
++            if bytes > gc.config.threshold || gc.strongs.len() == gc.strongs.capacity() {
 +                // Release the borrow before the cold path: a panic there must
 +                // not leave the collector's `RefCell` locked.
 +                drop(gc);
@@ -2277,80 +1650,44 @@ index 4674236..373a0fe 100644
 +            }
 +            // The capacity check above lets the inlined `push` drop its grow
 +            // call, so the hot path has no unwind edge to clean up.
-+            gc.young_strongs.push(erased);
++            gc.strongs.push(erased);
 +            gc.runtime.bytes_allocated = bytes + element_size;
 +        });
 +    }
 
--        BOA_GC.with(|st| {
+-            let weak_box = WeakMapBox { map: weak };
+-
+-            // Safety: value cannot be a null pointer, since `Box` cannot return null pointers.
+-            let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(weak_box))) };
+-            let erased: ErasedWeakMapBoxPointer = ptr;
 +    #[inline(never)]
 +    fn register_weak(erased: EphemeronPointer, element_size: usize) {
 +        with_boa_gc(|st| {
-             let mut gc = st.borrow_mut();
++            let mut gc = st.borrow_mut();
 +            if gc.runtime.bytes_allocated > gc.config.threshold {
 +                grow_weaks(&mut gc);
 +            }
-+            gc.young_weaks.push(erased);
++            gc.weaks.push(erased);
 +            gc.runtime.bytes_allocated += element_size;
 +        });
 +    }
-+
+
 +    #[inline(never)]
 +    fn register_weak_map(erased: ErasedWeakMapBoxPointer) {
 +        with_boa_gc(|st| {
 +            let mut gc = st.borrow_mut();
-+            if gc.young_weak_maps.len() == gc.young_weak_maps.capacity() {
-+                gc.young_weak_maps.reserve(1);
-+            }
-+            gc.young_weak_maps.push(erased);
++            ensure_spare_slot(&mut gc.weak_maps);
+             gc.weak_maps.push(erased);
 +        });
 +    }
-
--            let weak_box = WeakMapBox { map: weak };
-+    /// Schedules an old ephemeron for a liveness recheck in the next minor GC.
-+    #[inline(never)]
-+    fn mark_weak_dirty(erased: EphemeronPointer) {
-+        with_boa_gc(|st| {
-+            st.borrow_mut().dirty_weaks.push(erased);
-+        });
-+    }
-+}
-
--            // Safety: value cannot be a null pointer, since `Box` cannot return null pointers.
--            let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(weak_box))) };
--            let erased: ErasedWeakMapBoxPointer = ptr;
-+#[cold]
-+#[inline(never)]
-+fn alloc_slab_slot_slow(st: &RefCell<BoaGc>, slab_class: u8, element_size: usize) -> NonNull<u8> {
-+    let mut gc = st.borrow_mut();
-+    grow_strongs(&mut gc);
-+    let ptr = gc.slabs.alloc(slab_class);
-+    gc.runtime.bytes_allocated += element_size;
-+    gc.young_strongs.push(ptr.cast::<GcBox<NonTraceable>>());
-+    ptr
-+}
-
--            gc.weak_maps.push(erased);
-+#[cold]
-+#[inline(never)]
-+fn register_strong_slow(st: &RefCell<BoaGc>, erased: GcErasedPointer, element_size: usize) {
-+    let mut gc = st.borrow_mut();
-+    grow_strongs(&mut gc);
-+    gc.young_strongs.push(erased);
-+    gc.runtime.bytes_allocated += element_size;
 +}
 
 -            weak_map
 -        })
-+#[cold]
-+#[inline(never)]
-+fn grow_strongs(gc: &mut BoaGc) {
-+    if gc.runtime.bytes_allocated > gc.config.threshold {
-+        collect_and_grow(gc);
++fn ensure_spare_slot<T>(list: &mut Vec<T>) {
++    if list.len() == list.capacity() {
++        list.reserve(1);
      }
-+    if gc.young_strongs.len() == gc.young_strongs.capacity() {
-+        gc.young_strongs.reserve(1);
-+    }
 +}
 
 -    fn manage_state(gc: &mut BoaGc) {
@@ -2358,13 +1695,11 @@ index 4674236..373a0fe 100644
 -            Collector::collect(gc);
 +#[cold]
 +#[inline(never)]
-+fn grow_weaks(gc: &mut BoaGc) {
-+    if gc.runtime.bytes_allocated > gc.config.threshold {
-+        collect_and_grow(gc);
-+    }
-+    if gc.young_weaks.len() == gc.young_weaks.capacity() {
-+        gc.young_weaks.reserve(1);
-+    }
++fn register_strong_slow(st: &RefCell<BoaGc>, erased: GcErasedPointer, element_size: usize) {
++    let mut gc = st.borrow_mut();
++    grow_strongs(&mut gc);
++    gc.strongs.push(erased);
++    gc.runtime.bytes_allocated += element_size;
 +}
 
 -            // Post collection check
@@ -2374,43 +1709,28 @@ index 4674236..373a0fe 100644
 -            {
 -                gc.config.threshold =
 -                    gc.runtime.bytes_allocated / gc.config.used_space_percentage * 100;
+-            }
++#[cold]
++#[inline(never)]
++fn grow_strongs(gc: &mut BoaGc) {
++    if gc.runtime.bytes_allocated > gc.config.threshold {
++        collect_and_grow(gc);
++    }
++    ensure_spare_slot(&mut gc.strongs);
++}
++
++#[cold]
++#[inline(never)]
++fn grow_weaks(gc: &mut BoaGc) {
++    if gc.runtime.bytes_allocated > gc.config.threshold {
++        collect_and_grow(gc);
++    }
++    ensure_spare_slot(&mut gc.weaks);
++}
++
 +#[cold]
 +#[inline(never)]
 +fn collect_and_grow(gc: &mut BoaGc) {
-+    let limit = gc.config.threshold;
-+    if gc.runtime.bytes_allocated > limit {
-+        let old_bytes = gc.old_bytes;
-+        let young_before = gc.runtime.bytes_allocated.saturating_sub(old_bytes);
-+        let young_empty = gc.young_strongs.is_empty()
-+            && gc.young_weaks.is_empty()
-+            && gc.young_weak_maps.is_empty();
-+        let mut run_major =
-+            young_empty || old_bytes > limit || gc.minor_count >= MINORS_PER_MAJOR;
-+        if !run_major {
-+            let before = gc.runtime.bytes_allocated;
-+            Collector::collect_minor(gc);
-+            let after = gc.runtime.bytes_allocated;
-+            let reclaimed = before.saturating_sub(after);
-+            // Keep a minor result only when it cleared a quarter of the young
-+            // generation and left the heap inside the current budget.
-+            if reclaimed.saturating_mul(4) < young_before || after > limit {
-+                run_major = true;
-+            } else {
-+                gc.minor_count += 1;
-             }
-         }
-+        if run_major {
-+            collect_major_and_grow(gc);
-+        }
-     }
- }
-
--struct Unreachables {
--    strong: Vec<GcErasedPointer>,
--    weak: Vec<NonNull<dyn ErasedEphemeronBox>>,
-+#[cold]
-+#[inline(never)]
-+fn collect_major_and_grow(gc: &mut BoaGc) {
 +    // Finalization discounts outgoing handles even on a resurrected object.
 +    // Only full tracing can recover reachability from such a survivor.
 +    let partial = !gc.runtime.saw_resurrection
@@ -2418,23 +1738,27 @@ index 4674236..373a0fe 100644
 +        && !gc.runtime.collections.is_multiple_of(8);
 +    let before = gc.runtime.bytes_allocated;
 +    Collector::collect(gc, partial);
-+    let skip_growth = partial
-+        && before.saturating_sub(gc.runtime.bytes_allocated) >= MAX_GC_HEADROOM / 2;
-+    if partial && !skip_growth {
++    if partial {
++        if before.saturating_sub(gc.runtime.bytes_allocated) >= MAX_GC_HEADROOM / 2 {
++            return;
+         }
 +        Collector::collect(gc, false);
 +    }
 +
-+    let bytes = gc.runtime.bytes_allocated;
-+    let half = gc.config.threshold / 100 * gc.config.used_space_percentage;
-+    if (!skip_growth && bytes > half) || bytes > gc.config.threshold {
++    // Post collection check
++    // If the allocated bytes are still above the threshold, increase the threshold.
++    if gc.runtime.bytes_allocated > gc.config.threshold / 100 * gc.config.used_space_percentage {
 +        gc.config.threshold = grown_threshold(
-+            bytes,
++            gc.runtime.bytes_allocated,
 +            gc.config.used_space_percentage,
 +            gc.config.threshold,
 +        );
-+    }
-+}
-+
+     }
+ }
+
+-struct Unreachables {
+-    strong: Vec<GcErasedPointer>,
+-    weak: Vec<NonNull<dyn ErasedEphemeronBox>>,
 +/// The threshold to grow to after a collection, given the surviving bytes.
 +///
 +/// The percentage is private to this crate and only ever `Default`'s value, so
@@ -2464,15 +1788,6 @@ index 4674236..373a0fe 100644
 +    if list.capacity() > target.saturating_mul(2) {
 +        list.shrink_to(target);
 +    }
-+}
-+
-+/// Keeps a drained young list's headroom up to a bounded target, so a steady
-+/// allocation rate does not reallocate the list every minor cycle.
-+fn recycle_young_list<T>(list: &mut Vec<T>, peak: usize) {
-+    let target = peak.clamp(MIN_HEAP_LIST_RETAIN, STRONG_DEAD_RETAIN);
-+    if list.capacity() > target.saturating_mul(2) {
-+        list.shrink_to(target);
-+    }
  }
 
  /// This collector currently functions in four main phases
@@ -2489,69 +1804,20 @@ index 4674236..373a0fe 100644
  /// 4. Sweep and drop all dead nodes.
  ///
  /// A better approach in a more concurrent structure may be to reorder.
-@@ -221,46 +625,338 @@ struct Unreachables {
+@@ -221,148 +500,308 @@ struct Unreachables {
  struct Collector;
 
  impl Collector {
 -    /// Run a collection on the full heap.
 -    fn collect(gc: &mut BoaGc) {
 -        gc.runtime.collections += 1;
-+    /// Runs a full (major) collection over both generations and re-marks every
-+    /// survivor as old and sticky.
-+    fn collect(gc: &mut BoaGc, partial: bool) {
-+        Self::prepare_major(gc);
-+        Self::collect_body(gc, partial);
-+        Self::finish_major(gc);
-+    }
-
+-
 -        Self::trace_non_roots(gc);
-+    #[inline(never)]
-+    fn prepare_major(gc: &mut BoaGc) {
-+        gc.dirty_weaks.clear();
-+        // Full tracing needs every old box to start unmarked with a zero count;
-+        // young boxes start cleared and every collection promotes survivors.
-+        for &node in &gc.strongs {
-+            // SAFETY: every strong list entry is a valid live allocation.
-+            unsafe { node.as_ref() }.header.clear_state();
-+        }
-+        for eph in &gc.weaks {
-+            // SAFETY: every weak list entry is a valid live ephemeron.
-+            unsafe { eph.as_ref() }.header().clear_state();
-+        }
-+        if !gc.young_strongs.is_empty() {
-+            // Keep one spare slot so a list grown by `append` still has the
-+            // headroom the next allocation expects.
-+            gc.strongs.reserve(gc.young_strongs.len().saturating_add(1));
-+        }
-+        gc.strongs.append(&mut gc.young_strongs);
-+        gc.weaks.append(&mut gc.young_weaks);
-+        gc.weak_maps.append(&mut gc.young_weak_maps);
-+        gc.minor_count = 0;
-+    }
-
+-
 -        let mut tracer = Tracer::new();
-+    #[inline(never)]
-+    fn finish_major(gc: &mut BoaGc) {
-+        // The sweep already leaves every surviving strong and weak box sticky old.
-+        // Boxes allocated while finalizers ran stay young; clear any mark a
-+        // resurrected trace left so the next collection can skip the clear pass.
-+        for &node in &gc.young_strongs {
-+            // SAFETY: every young strong list entry is a valid live allocation.
-+            unsafe { node.as_ref() }.header.clear_state();
-+        }
-+        for eph in &gc.young_weaks {
-+            // SAFETY: every young weak list entry is a valid live ephemeron.
-+            unsafe { eph.as_ref() }.header().clear_state();
-+        }
-+        gc.old_bytes = gc.runtime.bytes_allocated;
-+        recycle_heap_list(&mut gc.young_strongs);
-+        recycle_heap_list(&mut gc.young_weaks);
-+        recycle_heap_list(&mut gc.young_weak_maps);
-+        recycle_heap_list(&mut gc.dirty_weaks);
-+    }
-
+-
 -        let unreachables = Self::mark_heap(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps);
-+    fn collect_body(gc: &mut BoaGc, partial: bool) {
++    fn collect(gc: &mut BoaGc, partial: bool) {
 +        // Split the fields so the reusable buffers stay in `gc`: moving them
 +        // into locals would add unwind drop glue and stack copies to every
 +        // cycle.
@@ -2563,7 +1829,6 @@ index 4674236..373a0fe 100644
 +            strongs,
 +            weaks,
 +            weak_maps,
-+            slabs,
 +            ..
 +        } = gc;
 +
@@ -2575,7 +1840,7 @@ index 4674236..373a0fe 100644
 +        pending_weaks.clear();
 +        let prev_strongs_len = strongs.len();
 +
-+        let strongs_finalized = Self::mark_phase(
++        Self::mark_phase(
 +            strongs,
 +            weaks,
 +            weak_maps,
@@ -2602,130 +1867,33 @@ index 4674236..373a0fe 100644
 +                strong_dead,
 +                &strongs[prev_strongs_len..],
 +                weaks,
-+                &[],
 +                weak_maps,
-+                &[],
 +                pending_weaks,
-+                strongs_finalized,
 +            );
          }
 
-+        let strongs_all_live = strong_dead.is_empty();
-         // SAFETY: The head of our linked list is always valid per the invariants of our GC.
+-        // SAFETY: The head of our linked list is always valid per the invariants of our GC.
++        // SAFETY: every strong and weak entry is a valid allocation until this
++        // sweep drops the unmarked ones.
          unsafe {
 -            Self::sweep(
 -                &mut gc.strongs,
 -                &mut gc.weaks,
 -                &mut gc.runtime.bytes_allocated,
-+            Self::sweep_phase(
-+                strongs,
-+                weaks,
-+                &mut runtime.bytes_allocated,
-+                slabs,
-+                strongs_all_live,
-+            );
-+        }
-+
-+        // Weak maps have to be cleared after the sweep, since the process dereferences GcBoxes.
-+        if !weak_maps.is_empty() {
-+            Self::clear_weak_maps(weak_maps);
-+        }
-+
-+        Self::recycle_buffers(
-+            tracer,
-+            strong_dead,
-+            pending_weaks,
-+            strongs,
-+            weaks,
-+            weak_maps,
-+            slabs,
-+            strongs.len(),
-+            weaks.len(),
-+        );
-+    }
-+
-+    /// Collects only the young generation and promotes its survivors to old.
-+    /// Old boxes are not traced, so handles they hold stay out of
-+    /// `non_root_count` and keep their targets conservatively rooted
-+    /// (`ref_count > non_root_count`).
-+    #[inline(never)]
-+    fn collect_minor(gc: &mut BoaGc) {
-+        let BoaGc {
-+            runtime,
-+            tracer,
-+            strong_dead,
-+            pending_weaks,
-+            strongs,
-+            weaks,
-+            weak_maps,
-+            young_strongs,
-+            young_weaks,
-+            young_weak_maps,
-+            dirty_weaks,
-+            old_bytes,
-+            slabs,
-+            ..
-+        } = gc;
-+
-+        #[cfg(ks_boa_counts)]
-+        ks_counts::COLLECTIONS.set(ks_counts::COLLECTIONS.get() + 1);
-+        runtime.collections += 1;
-+
-+        strong_dead.clear();
-+        pending_weaks.clear();
-+        let prev_young_len = young_strongs.len();
-+        let peak_strongs = young_strongs.len();
-+        let peak_weaks = young_weaks.len();
-+        let peak_weak_maps = young_weak_maps.len();
-+
-+        Self::minor_mark_phase(
-+            young_strongs,
-+            young_weaks,
-+            dirty_weaks,
-+            tracer,
-+            strong_dead,
-+            pending_weaks,
-+        );
-+        assert!(tracer.is_empty(), "The queue should be empty");
-+
-+        if !strong_dead.is_empty() || !pending_weaks.is_empty() {
-+            runtime.saw_resurrection |= Self::finalize_and_remark(
-+                tracer,
-+                strong_dead,
-+                &young_strongs[prev_young_len..],
-+                young_weaks,
-+                dirty_weaks,
-+                young_weak_maps,
-+                &[],
-+                pending_weaks,
-+                true,
-+            );
-+        }
-+
-+        let young_all_live = strong_dead.is_empty();
-+        // SAFETY: every young list entry is a valid allocation until this sweep.
-+        unsafe {
-+            Self::sweep_phase(
-+                young_strongs,
-+                young_weaks,
-+                &mut runtime.bytes_allocated,
-+                slabs,
-+                young_all_live,
-             );
+-            );
++            Self::sweep_phase(strongs, weaks, &mut runtime.bytes_allocated);
          }
 
          // Weak maps have to be cleared after the sweep, since the process dereferences GcBoxes.
 -        gc.weak_maps.retain(|w| {
-+        if !young_weak_maps.is_empty() {
-+            Self::clear_weak_maps(young_weak_maps);
-+            weak_maps.append(young_weak_maps);
+-            // SAFETY: The caller must ensure the validity of every node of `heap_start`.
+-            let node_ref = unsafe { w.as_ref() };
++        if !weak_maps.is_empty() {
++            Self::clear_weak_maps(weak_maps);
 +        }
-+
-+        strongs.append(young_strongs);
-+        weaks.append(young_weaks);
-+        dirty_weaks.clear();
-+        *old_bytes = runtime.bytes_allocated;
-+
+
+-            if node_ref.is_live() {
+-                node_ref.clear_dead_entries();
 +        Self::recycle_buffers(
 +            tracer,
 +            strong_dead,
@@ -2733,74 +1901,7 @@ index 4674236..373a0fe 100644
 +            strongs,
 +            weaks,
 +            weak_maps,
-+            slabs,
-+            peak_strongs,
-+            peak_weaks,
 +        );
-+        recycle_young_list(young_strongs, peak_strongs);
-+        recycle_young_list(young_weaks, peak_weaks);
-+        recycle_young_list(young_weak_maps, peak_weak_maps);
-+        recycle_heap_list(dirty_weaks);
-+    }
-+
-+    #[inline(never)]
-+    fn minor_mark_phase(
-+        young_strongs: &[GcErasedPointer],
-+        young_weaks: &[EphemeronPointer],
-+        dirty_weaks: &[EphemeronPointer],
-+        tracer: &mut Tracer,
-+        strong_dead: &mut Vec<GcErasedPointer>,
-+        pending_weaks: &mut Vec<EphemeronPointer>,
-+    ) {
-+        // Fresh young boxes start with a clear state word, and every collection
-+        // promotes survivors out of the young lists, so no clear pass is needed.
-+        // Count handles from young boxes only. Handles held by old boxes are
-+        // left uncounted, keeping their targets conservatively rooted.
-+        for &node in young_strongs {
-+            // SAFETY: node must be valid as this phase cannot drop any node.
-+            let trace_non_roots_fn = unsafe { node.as_ref() }.trace_non_roots_fn();
-+            // SAFETY: the vtable supplies the trace function for this node.
-+            unsafe { trace_non_roots_fn(node) };
-+        }
-+        for eph in young_weaks {
-+            // SAFETY: node must be valid as this phase cannot drop any node.
-+            unsafe { eph.as_ref() }.trace_non_roots();
-+        }
-+        for &node in young_strongs {
-+            // SAFETY: node must be valid as this phase cannot drop any node.
-+            let header = &unsafe { node.as_ref() }.header;
-+            if header.mark_root_if_rooted() {
-+                tracer.push_marked(node);
-+            }
-+        }
-+        if !tracer.is_empty() {
-+            // SAFETY: all queued nodes must be valid as this phase cannot drop.
-+            unsafe { tracer.trace_until_empty() };
-+        }
-+        if !young_weaks.is_empty() || !dirty_weaks.is_empty() {
-+            Self::mark_ephemerons(
-+                tracer,
-+                young_weaks,
-+                dirty_weaks,
-+                &[],
-+                &[],
-+                pending_weaks,
-+            );
-+        }
-+        // Finalize each unmarked box while its header and vtable stay warm.
-+        for &node in young_strongs {
-+            // SAFETY: node is valid, its unmarked state means unreachable
-+            // until sweep, and its own vtable supplies the finalizer.
-+            unsafe {
-+                let node_ref = node.as_ref();
-+                if !node_ref.is_marked() {
-+                    strong_dead.push(node);
-+                    let run_finalizer_fn = node_ref.run_finalizer_fn();
-+                    run_finalizer_fn(node);
-+                    node_ref.clear_non_root_count();
-+                }
-+            }
-+        }
 +    }
 +
 +    #[inline(never)]
@@ -2812,7 +1913,7 @@ index 4674236..373a0fe 100644
 +        strong_dead: &mut Vec<GcErasedPointer>,
 +        pending_weaks: &mut Vec<EphemeronPointer>,
 +        partial: bool,
-+    ) -> bool {
++    ) {
 +        if partial {
 +            Self::trace_discarded(strongs, strong_dead);
 +            // `trace_discarded` marks live nodes and pushes dead candidates
@@ -2820,9 +1921,8 @@ index 4674236..373a0fe 100644
 +            if !weaks.is_empty() {
 +                Self::finish_marking(tracer, strong_dead, weaks, weak_maps, pending_weaks);
 +            }
-+            false
 +        } else {
-+            Self::trace_non_roots(strongs, &[], weaks, &[]);
++            Self::trace_non_roots(strongs, weaks);
 +            Self::mark_heap(
 +                tracer,
 +                strong_dead,
@@ -2830,7 +1930,7 @@ index 4674236..373a0fe 100644
 +                weaks,
 +                weak_maps,
 +                pending_weaks,
-+            )
++            );
 +        }
 +    }
 +
@@ -2838,24 +1938,28 @@ index 4674236..373a0fe 100644
 +    #[inline(never)]
 +    fn clear_weak_maps(weak_maps: &mut Vec<ErasedWeakMapBoxPointer>) {
 +        weak_maps.retain(|w| {
-             // SAFETY: The caller must ensure the validity of every node of `heap_start`.
-             let node_ref = unsafe { w.as_ref() };
++            // SAFETY: every entry in `weak_maps` points to a live box.
++            let node_ref = unsafe { w.as_ref() };
 
--            if node_ref.is_live() {
--                node_ref.clear_dead_entries();
--
 +            // `clear_dead_entries` upgrades the weak reference itself, so this
 +            // is the one liveness check for both decisions below.
 +            if node_ref.clear_dead_entries() {
                  true
              } else {
-                 // SAFETY:
-@@ -271,71 +967,214 @@ impl Collector {
+-                // SAFETY:
+-                // The `Allocator` must always ensure its start node is a valid, non-null pointer that
+-                // was allocated by `Box::from_raw(Box::new(..))`.
++                // SAFETY: the map was swept, so nothing else references the box.
+                 let _unmarked_node = unsafe { Box::from_raw(w.as_ptr()) };
+
                  false
              }
          });
 +    }
-+
+
+-        gc.strongs.shrink_to(gc.strongs.len() >> 2);
+-        gc.weaks.shrink_to(gc.weaks.len() >> 2);
+-        gc.weak_maps.shrink_to(gc.weak_maps.len() >> 2);
 +    #[inline(never)]
 +    fn recycle_buffers(
 +        tracer: &mut Tracer,
@@ -2864,30 +1968,24 @@ index 4674236..373a0fe 100644
 +        strongs: &mut Vec<GcErasedPointer>,
 +        weaks: &mut Vec<EphemeronPointer>,
 +        weak_maps: &mut Vec<ErasedWeakMapBoxPointer>,
-+        slabs: &mut SlabAllocator,
-+        dead_peak: usize,
-+        weak_peak: usize,
 +    ) {
 +        tracer.recycle();
-+        slabs.trim_empty_chunks();
 +
 +        // Reuse the dead-node and pending-ephemeron lists, but do not let a
 +        // spike pin their capacity. The budget is a fixed entry count, never
 +        // the live heap size: a large heap must not license a large buffer
 +        // (256 KiB on wasm32).
-+        recycle_buffer(strong_dead, dead_peak.clamp(256, STRONG_DEAD_RETAIN));
-+        recycle_buffer(pending_weaks, weak_peak.clamp(256, STRONG_DEAD_RETAIN));
++        recycle_buffer(strong_dead, strongs.len().clamp(256, STRONG_DEAD_RETAIN));
++        recycle_buffer(pending_weaks, weaks.len().clamp(256, STRONG_DEAD_RETAIN));
 +
 +        // Keep a heap's worth of headroom. Shrinking to the length would force
 +        // an immediate realloc and copy on the next `Gc::new`.
 +        recycle_heap_list(strongs);
 +        recycle_heap_list(weaks);
 +        recycle_heap_list(weak_maps);
-+    }
+     }
 
--        gc.strongs.shrink_to(gc.strongs.len() >> 2);
--        gc.weaks.shrink_to(gc.weaks.len() >> 2);
--        gc.weak_maps.shrink_to(gc.weak_maps.len() >> 2);
+-    fn trace_non_roots(gc: &BoaGc) {
 +    // Only count edges from objects already known dead. Any uncounted
 +    // handle conservatively retains its target until a later collection.
 +    #[inline(never)]
@@ -2922,20 +2020,14 @@ index 4674236..373a0fe 100644
 +                }
 +            }
 +        }
-     }
-
--    fn trace_non_roots(gc: &BoaGc) {
++    }
++
 +    #[inline(never)]
-+    fn trace_non_roots(
-+        strongs: &[GcErasedPointer],
-+        young_strongs: &[GcErasedPointer],
-+        weaks: &[EphemeronPointer],
-+        young_weaks: &[EphemeronPointer],
-+    ) {
++    fn trace_non_roots(strongs: &[GcErasedPointer], weaks: &[EphemeronPointer]) {
          // Count all the handles located in GC heap.
          // Then, we can find whether there is a reference from other places, and they are the roots.
 -        for node in &gc.strongs {
-+        for &node in strongs.iter().chain(young_strongs) {
++        for &node in strongs {
              // SAFETY: node must be valid as this phase cannot drop any node.
              let trace_non_roots_fn = unsafe { node.as_ref() }.trace_non_roots_fn();
 
@@ -2947,7 +2039,7 @@ index 4674236..373a0fe 100644
          }
 
 -        for eph in &gc.weaks {
-+        for eph in weaks.iter().chain(young_weaks) {
++        for eph in weaks {
              // SAFETY: node must be valid as this phase cannot drop any node.
              let eph_ref = unsafe { eph.as_ref() };
              eph_ref.trace_non_roots();
@@ -2960,7 +2052,6 @@ index 4674236..373a0fe 100644
 +    ///
 +    /// `strong_dead` is the collector's reusable dead-node list, handed in
 +    /// empty and left holding every strong node `finalize` must run on.
-+    /// Returns `true` when this pass already finalized those nodes.
 +    #[inline(never)]
      fn mark_heap(
          tracer: &mut Tracer,
@@ -2973,7 +2064,7 @@ index 4674236..373a0fe 100644
 -        let mut strong_dead = Vec::new();
 -        let mut pending_ephemerons = Vec::new();
 +        pending_weaks: &mut Vec<EphemeronPointer>,
-+    ) -> bool {
++    ) {
 +        debug_assert!(strong_dead.is_empty(), "the dead-node list is reused");
 
          // === Preliminary mark phase ===
@@ -2988,51 +2079,55 @@ index 4674236..373a0fe 100644
 -            let node_ref = unsafe { node.as_ref() };
 -            if node_ref.is_rooted() {
 -                tracer.enqueue(*node);
+-
+-                // SAFETY: all nodes must be valid as this phase cannot drop any node.
+-                unsafe {
+-                    tracer.trace_until_empty();
+-                }
+-            } else if !node_ref.is_marked() {
+-                strong_dead.push(*node);
 +            let header = &unsafe { node.as_ref() }.header;
 +            if header.mark_root_if_rooted() {
 +                tracer.push_marked(node);
 +            }
 +        }
-+        if tracer.is_empty() && weaks.is_empty() {
-+            // With no roots or ephemerons nothing can mark a strong node.
-+            // Finalization and resurrection still run on this complete list.
-+            strong_dead.extend_from_slice(strongs);
-+            return false;
-+        }
 +        if !tracer.is_empty() {
 +            // SAFETY: all nodes must be valid as this phase cannot drop any node.
 +            unsafe {
 +                tracer.trace_until_empty();
-+            }
-+        }
-
--                // SAFETY: all nodes must be valid as this phase cannot drop any node.
--                unsafe {
--                    tracer.trace_until_empty();
-+        if !weaks.is_empty() {
-+            Self::mark_ephemerons(tracer, weaks, &[], weak_maps, &[], pending_weaks);
-+        }
-+
-+        // Rescan for the unmarked nodes and finalize each one while its header
-+        // and vtable stay cache-warm, instead of a second pass over the list.
-+        for &node in strongs {
-+            // SAFETY: node is valid, its unmarked state means unreachable
-+            // until sweep, and its own vtable supplies the finalizer.
-+            unsafe {
-+                let node_ref = node.as_ref();
-+                if !node_ref.is_marked() {
-+                    strong_dead.push(node);
-+                    let run_finalizer_fn = node_ref.run_finalizer_fn();
-+                    run_finalizer_fn(node);
-+                    node_ref.clear_non_root_count();
-                 }
--            } else if !node_ref.is_marked() {
--                strong_dead.push(*node);
              }
          }
-+        true
-+    }
 
+-        // 0.1. Early return if there are no ephemerons in the GC
+-        if weaks.is_empty() {
+-            strong_dead.retain_mut(|node| {
+-                // SAFETY: node must be valid as this phase cannot drop any node.
+-                unsafe { !node.as_ref().is_marked() }
+-            });
+-            return Unreachables {
+-                strong: strong_dead,
+-                weak: Vec::new(),
+-            };
++        if !weaks.is_empty() {
++            Self::mark_ephemerons(tracer, weaks, weak_maps, pending_weaks);
+         }
+
+-        // === Weak mark phase ===
+-        //
+-        //
+-        // 1. Get the naive list of ephemerons that are supposedly dead or their key is dead and
+-        // trace all the ephemerons that have roots and their keys are live. Also remove from
+-        // this list the ephemerons that are marked but their value is dead.
++        // Rescan for the unmarked nodes instead of queueing every non-root as a
++        // dead candidate and filtering the reachable ones back out afterwards.
++        for &node in strongs {
++            // SAFETY: node must be valid as this phase cannot drop any node.
++            if !unsafe { node.as_ref() }.is_marked() {
++                strong_dead.push(node);
++            }
++        }
++    }
++
 +    #[cold]
 +    #[inline(never)]
 +    fn finish_marking(
@@ -3042,24 +2137,9 @@ index 4674236..373a0fe 100644
 +        weak_maps: &[ErasedWeakMapBoxPointer],
 +        pending_weaks: &mut Vec<EphemeronPointer>,
 +    ) {
-         // 0.1. Early return if there are no ephemerons in the GC
-         if weaks.is_empty() {
-             strong_dead.retain_mut(|node| {
-                 // SAFETY: node must be valid as this phase cannot drop any node.
-                 unsafe { !node.as_ref().is_marked() }
-             });
--            return Unreachables {
--                strong: strong_dead,
--                weak: Vec::new(),
--            };
-+            return;
-+        }
++        Self::mark_ephemerons(tracer, weaks, weak_maps, pending_weaks);
 +
-+        Self::mark_ephemerons(tracer, weaks, &[], weak_maps, &[], pending_weaks);
-+
-+        // 4. The remaining list should contain the ephemerons that are either unreachable or its key
-+        // is dead. Cleanup the strong pointers since this procedure could have marked some more strong
-+        // pointers.
++        // Drop strong nodes that an ephemeron marked after the partial trace.
 +        strong_dead.retain_mut(|node| {
 +            // SAFETY: node must be valid as this phase cannot drop any node.
 +            unsafe { !node.as_ref().is_marked() }
@@ -3076,27 +2156,14 @@ index 4674236..373a0fe 100644
 +    fn mark_ephemerons(
 +        tracer: &mut Tracer,
 +        weaks: &[EphemeronPointer],
-+        more_weaks: &[EphemeronPointer],
 +        weak_maps: &[ErasedWeakMapBoxPointer],
-+        more_weak_maps: &[ErasedWeakMapBoxPointer],
 +        pending_ephemerons: &mut Vec<EphemeronPointer>,
 +    ) {
 +        pending_ephemerons.clear();
-+        if weaks.is_empty()
-+            && more_weaks.is_empty()
-+            && weak_maps.is_empty()
-+            && more_weak_maps.is_empty()
-+        {
-+            return;
-         }
-
-         // === Weak mark phase ===
-@@ -344,94 +1183,205 @@ impl Collector {
-         // 1. Get the naive list of ephemerons that are supposedly dead or their key is dead and
-         // trace all the ephemerons that have roots and their keys are live. Also remove from
-         // this list the ephemerons that are marked but their value is dead.
--        for eph in weaks {
-+        for eph in weaks.iter().chain(more_weaks) {
++
++        // 1. Trace rooted ephemerons whose key is live, and collect the rest
++        // as pending candidates.
+         for eph in weaks {
              // SAFETY: node must be valid as this phase cannot drop any node.
              let eph_ref = unsafe { eph.as_ref() };
 -            let header = eph_ref.header();
@@ -3123,29 +2190,24 @@ index 4674236..373a0fe 100644
              }
          }
 
-         // 2. Trace all the weak pointers in the live weak maps to make sure they do not get swept.
--        for w in weak_maps {
-+        for w in weak_maps.iter().chain(more_weak_maps) {
+-        // 2. Trace all the weak pointers in the live weak maps to make sure they do not get swept.
++        // 2. Trace weak map handles so live maps and their entries stay alive.
+         for w in weak_maps {
              // SAFETY: node must be valid as this phase cannot drop any node.
              let node_ref = unsafe { w.as_ref() };
-
+@@ -370,68 +809,155 @@ impl Collector {
              // SAFETY: The garbage collector ensures that all nodes are valid.
              unsafe { node_ref.trace(tracer) };
 
 -            // SAFETY: all nodes must be valid as this phase cannot drop any node.
 -            unsafe {
 -                tracer.trace_until_empty();
-+            if !tracer.is_empty() {
-+                // SAFETY: all nodes must be valid as this phase cannot drop any node.
-+                unsafe {
-+                    tracer.trace_until_empty();
-+                }
-             }
-         }
-
-         // 3. Iterate through all pending ephemerons, removing the ones which have been successfully
-         // traced. If there are no changes in the pending ephemerons list, it means that there are no
-         // more reachable ephemerons from the remaining ephemeron values.
+-            }
+-        }
+-
+-        // 3. Iterate through all pending ephemerons, removing the ones which have been successfully
+-        // traced. If there are no changes in the pending ephemerons list, it means that there are no
+-        // more reachable ephemerons from the remaining ephemeron values.
 -        let mut previous_len = pending_ephemerons.len();
 -        loop {
 -            pending_ephemerons.retain_mut(|eph| {
@@ -3154,9 +2216,17 @@ index 4674236..373a0fe 100644
 -                // SAFETY: the garbage collector ensures `eph_ref` always points to valid data.
 -                let is_key_marked = unsafe { !eph_ref.trace(tracer) };
 -
--                // SAFETY: all nodes must be valid as this phase cannot drop any node.
--                unsafe {
--                    tracer.trace_until_empty();
++            if !tracer.is_empty() {
+                 // SAFETY: all nodes must be valid as this phase cannot drop any node.
+                 unsafe {
+                     tracer.trace_until_empty();
+                 }
++            }
++        }
+
+-                is_key_marked
+-            });
++        // 3. Retry pending ephemerons until no newly marked key traces more.
 +        if !pending_ephemerons.is_empty() {
 +            let mut previous_len = pending_ephemerons.len();
 +            loop {
@@ -3177,53 +2247,15 @@ index 4674236..373a0fe 100644
 +
 +                if previous_len == pending_ephemerons.len() {
 +                    break;
-                 }
++                }
 
--                is_key_marked
--            });
--
 -            if previous_len == pending_ephemerons.len() {
 -                break;
 +                previous_len = pending_ephemerons.len();
              }
-+        }
-+    }
-
+-
 -            previous_len = pending_ephemerons.len();
-+    /// Finalizes the dead nodes and re-marks any subgraph a finalizer resurrected.
-+    #[inline(never)]
-+    fn finalize_and_remark(
-+        tracer: &mut Tracer,
-+        dead_strongs: &mut Vec<GcErasedPointer>,
-+        new_strongs: &[GcErasedPointer],
-+        weaks: &[EphemeronPointer],
-+        more_weaks: &[EphemeronPointer],
-+        weak_maps: &[ErasedWeakMapBoxPointer],
-+        more_weak_maps: &[ErasedWeakMapBoxPointer],
-+        pending_weaks: &mut Vec<EphemeronPointer>,
-+        strongs_finalized: bool,
-+    ) -> bool {
-+        // SAFETY: All passed pointers are valid, since we won't deallocate until `Self::sweep`.
-+        unsafe {
-+            if !strongs_finalized {
-+                Self::finalize_strongs(dead_strongs);
-+            }
-+            if !pending_weaks.is_empty() {
-+                Self::finalize_weak(pending_weaks);
-+            }
          }
-+        // `finalize` drops nothing, so the first pass's marks still hold and
-+        // only a resurrected node can need tracing again.
-+        Self::remark_resurrected(
-+            tracer,
-+            dead_strongs,
-+            new_strongs,
-+            weaks,
-+            more_weaks,
-+            weak_maps,
-+            more_weak_maps,
-+            pending_weaks,
-+        )
 +    }
 
 -        // 4. The remaining list should contain the ephemerons that are either unreachable or its key
@@ -3233,6 +2265,30 @@ index 4674236..373a0fe 100644
 -            // SAFETY: node must be valid as this phase cannot drop any node.
 -            unsafe { !node.as_ref().is_marked() }
 -        });
++    /// Finalizes the dead nodes and re-marks any subgraph a finalizer resurrected.
++    #[inline(never)]
++    fn finalize_and_remark(
++        tracer: &mut Tracer,
++        dead_strongs: &mut Vec<GcErasedPointer>,
++        new_strongs: &[GcErasedPointer],
++        weaks: &[EphemeronPointer],
++        weak_maps: &[ErasedWeakMapBoxPointer],
++        pending_weaks: &mut Vec<EphemeronPointer>,
++    ) -> bool {
++        // SAFETY: All passed pointers are valid, since we won't deallocate until `Self::sweep`.
++        unsafe { Self::finalize_phase(dead_strongs, pending_weaks) };
++        // `finalize` drops nothing, so the first pass's marks still hold and
++        // only a resurrected node can need tracing again.
++        Self::remark_resurrected(
++            tracer,
++            dead_strongs,
++            new_strongs,
++            weaks,
++            weak_maps,
++            pending_weaks,
++        )
++    }
++
 +    /// Re-marks the subgraphs `finalize` resurrected.
 +    ///
 +    /// The first pass fully traced every node it marked, and `finalize` drops
@@ -3245,13 +2301,14 @@ index 4674236..373a0fe 100644
 +        dead_strongs: &[GcErasedPointer],
 +        new_strongs: &[GcErasedPointer],
 +        weaks: &[EphemeronPointer],
-+        more_weaks: &[EphemeronPointer],
 +        weak_maps: &[ErasedWeakMapBoxPointer],
-+        more_weak_maps: &[ErasedWeakMapBoxPointer],
 +        pending_weaks: &mut Vec<EphemeronPointer>,
 +    ) -> bool {
 +        let mut any_resurrected = false;
-+
+
+-        Unreachables {
+-            strong: strong_dead,
+-            weak: pending_ephemerons,
 +        for node in dead_strongs {
 +            // SAFETY: `finalize` drops nothing, so every pointer is still valid.
 +            let node_ref = unsafe { node.as_ref() };
@@ -3259,7 +2316,7 @@ index 4674236..373a0fe 100644
 +                any_resurrected = true;
 +                tracer.push_marked(*node);
 +            }
-+        }
+         }
 +        for node in new_strongs {
 +            // SAFETY: `finalize` drops nothing, so every pointer is still valid.
 +            let node_ref = unsafe { node.as_ref() };
@@ -3281,60 +2338,45 @@ index 4674236..373a0fe 100644
 +                tracer.trace_until_empty();
 +            }
 +        }
-
--        Unreachables {
--            strong: strong_dead,
--            weak: pending_ephemerons,
-+        // Finalization marks nothing. Only a resurrection can newly mark a
-+        // key or value, so `mark_ephemerons` re-runs just for that case. Any
-+        // other cycle only keeps ephemeron boxes alive without retracing.
-+        if any_resurrected {
-+            let has_weak_maps = !weak_maps.is_empty() || !more_weak_maps.is_empty();
-+            if !weaks.is_empty() || !more_weaks.is_empty() || has_weak_maps {
-+                Self::mark_ephemerons(
-+                    tracer,
-+                    weaks,
-+                    more_weaks,
-+                    weak_maps,
-+                    more_weak_maps,
-+                    pending_weaks,
-+                );
-+            }
-+        } else if !pending_weaks.is_empty() {
-+            // The phase-1 pending set holds every ephemeron left unmarked or
-+            // with a dead key; only a retained handle can have rooted one.
-+            for &eph in pending_weaks.iter() {
-+                // SAFETY: every pending entry is a valid live ephemeron.
-+                unsafe { eph.as_ref() }.mark_rooted();
-+            }
-         }
++
++        // `weaks` alone gates the weak phase for an ordinary heap: every
++        // `WeakMap` entry is an ephemeron, and the first pass skipped
++        // `weak_maps` whenever `weaks` was empty. A resurrection can still add
++        // an entry to a live map, so that is the one case that needs
++        // `weak_maps` with no ephemeron in the list.
++        if !weaks.is_empty() || (any_resurrected && !weak_maps.is_empty()) {
++            Self::mark_ephemerons(tracer, weaks, weak_maps, pending_weaks);
++        }
 +        any_resurrected
      }
 
      /// # Safety
      ///
--    /// Passing a `strong` or a `weak` vec with invalid pointers will result in Undefined Behaviour.
+     /// Passing a `strong` or a `weak` vec with invalid pointers will result in Undefined Behaviour.
 -    unsafe fn finalize(unreachables: Unreachables) {
 -        for node in unreachables.strong {
 -            // SAFETY: The caller must ensure all pointers inside `unreachables.strong` are valid.
-+    /// Passing a `strong` vec with invalid pointers will result in Undefined Behaviour.
 +    #[inline(never)]
-+    unsafe fn finalize_strongs(strong: &[GcErasedPointer]) {
++    unsafe fn finalize_phase(strong: &[GcErasedPointer], weak: &[EphemeronPointer]) {
 +        for node in strong {
 +            // SAFETY: The caller must ensure all pointers inside `strong` are valid.
              let node_ref = unsafe { node.as_ref() };
              let run_finalizer_fn = node_ref.run_finalizer_fn();
--
--            // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
-+            // SAFETY: the vtable supplies the finalizer for this node's type.
+
+             // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
              unsafe {
 -                run_finalizer_fn(node);
 +                run_finalizer_fn(*node);
              }
++
 +            // The finalizer walk decremented one ref per heap handle, so a
 +            // positive `ref_count` afterwards means a handle a finalizer kept.
-+            // Dead nodes are unmarked, so clearing the state word stores zero.
++            // Dead nodes are unmarked, so this clears the state word to zero.
 +            node_ref.clear_non_root_count();
++        }
++        if !weak.is_empty() {
++            // SAFETY: The caller must ensure all pointers inside `weak` are valid.
++            unsafe { Self::finalize_weak(weak) };
          }
 -        for node in unreachables.weak {
 -            // SAFETY: The caller must ensure all pointers inside `unreachables.weak` are valid.
@@ -3348,54 +2390,68 @@ index 4674236..373a0fe 100644
              let node = unsafe { node.as_ref() };
              node.finalize_and_clear();
          }
-@@ -441,65 +1391,229 @@ impl Collector {
+@@ -439,33 +965,40 @@ impl Collector {
+
+     /// # Safety
      ///
-     /// - Providing an invalid pointer in the `heap_start` or in any of the headers of each
-     ///   node will result in Undefined Behaviour.
+-    /// - Providing an invalid pointer in the `heap_start` or in any of the headers of each
+-    ///   node will result in Undefined Behaviour.
 -    /// - Providing a list of pointers that weren't allocated by `Box::into_raw(Box::new(..))`
 -    ///   will result in Undefined Behaviour.
 -    unsafe fn sweep(
-+    /// - Providing a list of pointers that weren't allocated by the collector's
-+    ///   allocator (`Box::into_raw` or a slab slot) will result in Undefined Behaviour.
-+    ///
-+    /// `strongs_all_live` must be `true` only when every node in `strong` is marked.
++    /// - Providing an invalid pointer in `strong` or `weak`, or in any node
++    ///   header, will result in undefined behavior.
++    /// - Every pointer must be allocated by `Box::into_raw(Box::new(..))`.
 +    #[inline(never)]
 +    unsafe fn sweep_phase(
          strong: &mut Vec<GcErasedPointer>,
          weak: &mut Vec<EphemeronPointer>,
          total_allocated: &mut usize,
-+        slabs: &mut SlabAllocator,
-+        strongs_all_live: bool,
      ) {
          let _guard = DropGuard::new();
 
--        strong.retain(|node| {
--            // SAFETY: The caller must ensure the validity of every node of `heap_start`.
--            let node_ref = unsafe { node.as_ref() };
--            if node_ref.is_marked() {
--                node_ref.header.unmark();
--                node_ref.reset_non_root_count();
 +        // Accumulate the freed bytes locally: `total_allocated` is a borrow
 +        // that the `drop_fn` call below could alias, so writing it per dead
 +        // node reloads and restores it once per node. One write per cycle is
 +        // equivalent because nothing can observe the counter while the
 +        // collector is borrowed and the guard is active.
 +        let mut freed = 0usize;
-+        if strongs_all_live {
-+            // SAFETY: the caller ensures every node is marked and valid.
-+            unsafe { Self::reset_live_strongs(strong) };
-+        } else {
-+            // SAFETY: the caller ensures every node is valid for this sweep.
-+            freed += unsafe { Self::sweep_strongs(strong, slabs) };
-+        }
-
--                true
--            } else {
++
+         strong.retain(|node| {
+-            // SAFETY: The caller must ensure the validity of every node of `heap_start`.
++            // SAFETY: every entry in `strong` points to a live allocation.
+             let node_ref = unsafe { node.as_ref() };
+-            if node_ref.is_marked() {
+-                node_ref.header.unmark();
+-                node_ref.reset_non_root_count();
+-
++            if node_ref.header.unmark_and_reset_if_marked() {
+                 true
+             } else {
 -                // SAFETY: The algorithm ensures only unmarked/unreachable pointers are dropped.
 -                // The caller must ensure all pointers were allocated by `Box::into_raw(Box::new(..))`.
 -                let drop_fn = node_ref.drop_fn();
 -                let size = node_ref.size();
 -                *total_allocated -= size;
+-
+-                // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
++                // SAFETY: the algorithm drops only unmarked boxes allocated by
++                // `Box::into_raw(Box::new(..))`.
++                // Size and drop function sit next to each other in the vtable.
++                #[cfg(ks_boa_counts)]
++                ks_counts::RECLAIMED.set(ks_counts::RECLAIMED.get() + 1);
++                let vtable = node_ref.vtable();
++                let drop_fn = vtable.drop_fn();
++                freed += vtable.size();
++
++                // SAFETY: `drop_fn` belongs to this allocation's vtable.
+                 unsafe {
+                     drop_fn(*node);
+                 }
+@@ -474,69 +1007,344 @@ impl Collector {
+             }
+         });
+
 +        if !weak.is_empty() {
 +            // SAFETY: The caller must ensure the validity of every node of `weak`.
 +            freed += unsafe { Self::sweep_weaks(weak) };
@@ -3412,171 +2468,28 @@ index 4674236..373a0fe 100644
 +        }
 +    }
 +
-+    /// Promotes a heap where every node is live to sticky old state.
-+    ///
-+    /// # Safety
-+    ///
-+    /// Every pointer in `strong` must be a valid, marked allocation.
-+    #[inline(never)]
-+    unsafe fn reset_live_strongs(strong: &[GcErasedPointer]) {
-+        for &node in strong {
-+            // SAFETY: the caller guarantees the node is valid and marked.
-+            unsafe { node.as_ref() }.header.make_marked_sticky_old();
-+        }
-+    }
-
--                // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
-+    /// Compacts `strong` in place while dropping and returning dead slab slots.
-+    ///
-+    /// # Safety
-+    ///
-+    /// Every pointer in `strong` must be a valid allocation.
-+    #[inline(never)]
-+    unsafe fn sweep_strongs(
-+        strong: &mut Vec<GcErasedPointer>,
-+        slabs: &mut SlabAllocator,
-+    ) -> usize {
-+        // Restores a valid compacted vector if a node destructor unwinds.
-+        struct SweepGuard {
-+            strong: *mut Vec<GcErasedPointer>,
-+            ptr: *mut GcErasedPointer,
-+            len: usize,
-+            read: usize,
-+            write: usize,
-+        }
-+
-+        impl Drop for SweepGuard {
-+            #[cold]
-+            fn drop(&mut self) {
-+                let remaining = self.len - self.read;
-+                // SAFETY: `ptr` holds `len` valid slots and `write <= read`;
-+                // `copy` handles the ranges overlapping.
-                 unsafe {
--                    drop_fn(*node);
-+                    if remaining != 0 {
-+                        std::ptr::copy(
-+                            self.ptr.add(self.read),
-+                            self.ptr.add(self.write),
-+                            remaining,
-+                        );
-+                    }
-+                    (*self.strong).set_len(self.write + remaining);
-                 }
-+                // A dropped slot may already sit in a slab free list; keep
-+                // address-keyed caches from naming it under the same epoch.
-+                bump_sweep_epoch();
-+            }
-+        }
-
--                false
-+        let len = strong.len();
-+        let ptr = strong.as_mut_ptr();
-+        let strong_addr = std::ptr::from_mut(&mut *strong);
-+        let mut read = 0usize;
-+        while read < len {
-+            let node = unsafe { *ptr.add(read) };
-+            // SAFETY: the caller guarantees the node is a valid allocation.
-+            let node_ref = unsafe { node.as_ref() };
-+            if !node_ref.header.unmark_and_mark_old_if_marked() {
-+                break;
-             }
--        });
-+            read += 1;
-+        }
-+        if read == len {
-+            return 0;
-+        }
-+
-+        let mut write = read;
-+        let mut freed = 0usize;
-+        let mut guard = SweepGuard {
-+            strong: strong_addr,
-+            ptr,
-+            len,
-+            read,
-+            write,
-+        };
-+        loop {
-+            let node = unsafe { *ptr.add(read) };
-+            // Publish the sweep position before running a destructor that may
-+            // panic, so the guard leaves a valid compacted vector on unwind.
-+            guard.read = read + 1;
-+            guard.write = write;
-+            // SAFETY: the caller guarantees the node is a valid allocation;
-+            // its header was unmarked above, so it is unreachable.
-+            let node_ref = unsafe { node.as_ref() };
-+            // Both fields come from one vtable load, and the reordered
-+            // `VTable` keeps them adjacent.
-+            let vtable = node_ref.vtable();
-+            let drop_fn = vtable.drop_fn();
-+            let slab_class = vtable.slab_class();
-+            freed += vtable.size();
-+            #[cfg(ks_boa_counts)]
-+            ks_counts::RECLAIMED.set(ks_counts::RECLAIMED.get() + 1);
-+
-+            // SAFETY: The algorithm ensures only unmarked/unreachable pointers are dropped.
-+            // The caller must ensure all pointers come from the collector's allocator.
-+            unsafe {
-+                drop_fn(node);
-+            }
-+            if slab_class != NO_SLAB {
-+                // SAFETY: the slab `drop_fn` ran `drop_in_place` without
-+                // freeing the slot, and this node came from that class.
-+                slabs.free(slab_class, node.cast());
-+            }
-+            read += 1;
-+
-+            while read < len {
-+                let node = unsafe { *ptr.add(read) };
-+                // SAFETY: the caller guarantees the node is a valid allocation.
-+                let node_ref = unsafe { node.as_ref() };
-+                if !node_ref.header.unmark_and_mark_old_if_marked() {
-+                    break;
-+                }
-+                // This loop only starts after a dead node, so `write < read`.
-+                // Compact every live node without rechecking the invariant.
-+                {
-+                    // SAFETY: both indices stay inside the vector until truncate.
-+                    unsafe {
-+                        *ptr.add(write) = node;
-+                    }
-+                }
-+                write += 1;
-+                read += 1;
-+            }
-+            if read == len {
-+                break;
-+            }
-+        }
-+
-+        mem::forget(guard);
-+        // SAFETY: the kept entries live in `0..write`; the tail holds moved
-+        // duplicates of non-dropping pointers and is truncated.
-+        unsafe {
-+            strong.set_len(write);
-+        }
-+        freed
-+    }
-+
 +    /// Frees the unmarked ephemerons and returns the bytes they occupied.
 +    #[cold]
 +    #[inline(never)]
 +    unsafe fn sweep_weaks(weak: &mut Vec<EphemeronPointer>) -> usize {
 +        let mut freed = 0usize;
-
++
          weak.retain(|eph| {
-             // SAFETY: The caller must ensure the validity of every node of `heap_start`.
+-            // SAFETY: The caller must ensure the validity of every node of `heap_start`.
++            // SAFETY: every entry in `weak` points to a live ephemeron box.
              let eph_ref = unsafe { eph.as_ref() };
              let header = eph_ref.header();
 -            if header.is_marked() {
 -                header.unmark();
 -                header.reset_non_root_count();
 -
-+            if header.unmark_and_mark_old_if_marked() {
++            if header.unmark_and_reset_if_marked() {
                  true
              } else {
-                 // SAFETY: The algorithm ensures only unmarked/unreachable pointers are dropped.
-                 // The caller must ensure all pointers were allocated by `Box::into_raw(Box::new(..))`.
+-                // SAFETY: The algorithm ensures only unmarked/unreachable pointers are dropped.
+-                // The caller must ensure all pointers were allocated by `Box::into_raw(Box::new(..))`.
++                // SAFETY: the algorithm drops only unmarked boxes allocated by
++                // `Box::into_raw(Box::new(..))`.
                  let unmarked_eph = unsafe { Box::from_raw(eph.as_ptr()) };
 -                let unallocated_bytes = size_of_val(&*unmarked_eph);
 -                *total_allocated -= unallocated_bytes;
@@ -3589,54 +2502,47 @@ index 4674236..373a0fe 100644
 +        freed
      }
 
-     // Clean up the heap when BoaGc is dropped
+-    // Clean up the heap when BoaGc is dropped
++    /// Drops every allocation when the collector drops.
      fn dump(gc: &mut BoaGc) {
-+        // `dump` only runs at collector teardown, so the frees below need no
-+        // `sweep_epoch` bump: no inline cache outlives them. Reusing `dump` on a
-+        // live collector requires bumping the epoch per deallocation, as `sweep`
-+        // does, or an IC could read a freed box under an unchanged epoch.
-         // Weak maps have to be dropped first, since the process dereferences GcBoxes.
-         // This can be done without initializing a dropguard since no GcBox's are being dropped.
--        for node in mem::take(&mut gc.weak_maps) {
-+        for node in mem::take(&mut gc.weak_maps)
-+            .into_iter()
-+            .chain(mem::take(&mut gc.young_weak_maps))
-+        {
-             // SAFETY:
-             // The `Allocator` must always ensure its start node is a valid, non-null pointer that
-             // was allocated by `Box::from_raw(Box::new(..))`.
-@@ -509,10 +1623,13 @@ impl Collector {
-         // Not initializing a dropguard since this should only be invoked when BOA_GC is being dropped.
+-        // Weak maps have to be dropped first, since the process dereferences GcBoxes.
+-        // This can be done without initializing a dropguard since no GcBox's are being dropped.
++        // Teardown is not followed by heap access, so no sweep-epoch bump is
++        // needed. Weak map boxes hold handles without dereferencing a GcBox, so
++        // they are freed before the drop guard.
+         for node in mem::take(&mut gc.weak_maps) {
+-            // SAFETY:
+-            // The `Allocator` must always ensure its start node is a valid, non-null pointer that
+-            // was allocated by `Box::from_raw(Box::new(..))`.
++            // SAFETY: every weak map box was allocated by `Box::into_raw`.
+             let _unmarked_node = unsafe { Box::from_raw(node.as_ptr()) };
+         }
+
+-        // Not initializing a dropguard since this should only be invoked when BOA_GC is being dropped.
          let _guard = DropGuard::new();
 
--        for node in mem::take(&mut gc.strongs) {
-+        for node in mem::take(&mut gc.strongs)
-+            .into_iter()
-+            .chain(mem::take(&mut gc.young_strongs))
-+        {
-             // SAFETY:
-             // The `Allocator` must always ensure its start node is a valid, non-null pointer that
+         for node in mem::take(&mut gc.strongs) {
+-            // SAFETY:
+-            // The `Allocator` must always ensure its start node is a valid, non-null pointer that
 -            // was allocated by `Box::from_raw(Box::new(..))`.
-+            // was allocated by `Box::into_raw(Box::new(..))` or a slab slot.
++            // SAFETY: every strong pointer is a live allocation from the
++            // collector's allocator.
              let drop_fn = unsafe { node.as_ref() }.drop_fn();
 
-             // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
-@@ -521,7 +1638,13 @@ impl Collector {
+-            // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
++            // SAFETY: `drop_fn` belongs to this allocation's vtable.
+             unsafe {
+                 drop_fn(node);
              }
          }
 
--        for node in mem::take(&mut gc.weaks) {
-+        // Slab slots are freed in bulk after every value has run its destructor.
-+        gc.slabs.clear();
-+
-+        for node in mem::take(&mut gc.weaks)
-+            .into_iter()
-+            .chain(mem::take(&mut gc.young_weaks))
-+        {
-             // SAFETY:
-             // The `Allocator` must always ensure its start node is a valid, non-null pointer that
-             // was allocated by `Box::from_raw(Box::new(..))`.
-@@ -530,27 +1653,424 @@ impl Collector {
+         for node in mem::take(&mut gc.weaks) {
+-            // SAFETY:
+-            // The `Allocator` must always ensure its start node is a valid, non-null pointer that
+-            // was allocated by `Box::from_raw(Box::new(..))`.
++            // SAFETY: every ephemeron box was allocated by `Box::into_raw`.
+             let _unmarked_node = unsafe { Box::from_raw(node.as_ptr()) };
+         }
      }
  }
 
@@ -3651,11 +2557,17 @@ index 4674236..373a0fe 100644
 +}
 +
 +/// A non-rooting heap address, valid only while its allocation remains live.
++///
++/// Keys are obtained from [`Gc::census_key`] and carry no ownership. A key
++/// becomes invalid once its allocation is swept; it may only be used inside a
++/// [`census`] call that keeps the allocation live for its whole duration.
 +#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 +pub struct CensusKey(GcErasedPointer);
 +
 +impl<T: Trace + ?Sized> Gc<T> {
-+    /// Returns this allocation's non-rooting census key.
++    /// Returns this allocation's non-rooting census key without adding a root.
++    ///
++    /// The key is valid only while this allocation is live.
 +    #[must_use]
 +    pub fn census_key(&self) -> CensusKey {
 +        CensusKey(self.as_erased_pointer())
@@ -3663,6 +2575,9 @@ index 4674236..373a0fe 100644
 +}
 +
 +/// A mark-only pass started by [`census`].
++///
++/// Its methods may only be called from the `census` callback, on keys of
++/// allocations kept live for the whole call.
 +#[allow(missing_debug_implementations)]
 +pub struct Census {
 +    tracer: Tracer,
@@ -3683,7 +2598,10 @@ index 4674236..373a0fe 100644
 +    /// Was `key` reached from a root other than the discounted handles?
 +    ///
 +    /// # Safety
-+    /// `key` must name an allocation kept live for the whole census.
++    ///
++    /// `key` must be obtained from a live allocation that remains live for the
++    /// whole enclosing [`census`] call; a stale or freed key is undefined
++    /// behavior. Must only be called from that call's callback.
 +    #[must_use]
 +    pub unsafe fn is_marked(&self, key: CensusKey) -> bool {
 +        // SAFETY: the caller keeps the allocation live.
@@ -3693,11 +2611,16 @@ index 4674236..373a0fe 100644
 +    /// Returns strong children without marking them.
 +    ///
 +    /// # Safety
-+    /// `key` must name an allocation kept live for the whole census.
++    ///
++    /// `key` must be obtained from a live allocation that remains live for the
++    /// whole enclosing [`census`] call; a stale or freed key is undefined
++    /// behavior. Must only be called from that call's callback. Returned keys
++    /// borrow that same lifetime and must not escape the call.
 +    pub unsafe fn children(&mut self, key: CensusKey) -> Vec<CensusKey> {
 +        self.tracer.record = Some(Vec::new());
 +        // SAFETY: the caller keeps the allocation live; its own vtable supplies trace.
 +        let trace_fn = unsafe { key.0.as_ref() }.trace_fn();
++        // SAFETY: `trace_fn` belongs to this allocation's vtable.
 +        unsafe { trace_fn(key.0, &mut self.tracer) }
 +        if let Some(entries) = self.values_by_key.get(&key.0) {
 +            for eph in entries {
@@ -3727,21 +2650,17 @@ index 4674236..373a0fe 100644
 +
 +#[inline(never)]
 +fn reset_census_marks(gc: &BoaGc) {
-+    for node in gc.strongs.iter().chain(&gc.young_strongs) {
-+        // SAFETY: nothing is swept during a census.
-+        unsafe { node.as_ref() }.header.clear_state();
-+    }
-+    for eph in gc.weaks.iter().chain(&gc.young_weaks) {
-+        // SAFETY: nothing is swept during a census.
-+        unsafe { eph.as_ref() }.header().clear_state();
-+    }
 +    for node in &gc.strongs {
 +        // SAFETY: nothing is swept during a census.
-+        unsafe { node.as_ref() }.header.make_sticky_old();
++        let node = unsafe { node.as_ref() };
++        node.header.unmark();
++        node.reset_non_root_count();
 +    }
 +    for eph in &gc.weaks {
 +        // SAFETY: nothing is swept during a census.
-+        unsafe { eph.as_ref() }.header().make_sticky_old();
++        let header = unsafe { eph.as_ref() }.header();
++        header.unmark();
++        header.reset_non_root_count();
 +    }
 +}
 +
@@ -3755,10 +2674,11 @@ index 4674236..373a0fe 100644
 +
 +#[inline(never)]
 +fn census_mark_reachable(gc: &BoaGc, tracer: &mut Tracer) {
-+    for &node in gc.strongs.iter().chain(&gc.young_strongs) {
++    for &node in &gc.strongs {
 +        // SAFETY: node must be valid as this phase cannot drop any node.
 +        let header = &unsafe { node.as_ref() }.header;
-+        if header.mark_if_rooted_unmarked() {
++        let (marked, rooted) = header.mark_if_rooted();
++        if !marked && rooted {
 +            tracer.push_marked(node);
 +
 +            // SAFETY: all nodes must be valid as this phase cannot drop any node.
@@ -3767,16 +2687,9 @@ index 4674236..373a0fe 100644
 +            }
 +        }
 +    }
-+    if !gc.weaks.is_empty() || !gc.young_weaks.is_empty() {
++    if !gc.weaks.is_empty() {
 +        let mut pending_weaks = Vec::new();
-+        Collector::mark_ephemerons(
-+            tracer,
-+            &gc.weaks,
-+            &gc.young_weaks,
-+            &gc.weak_maps,
-+            &gc.young_weak_maps,
-+            &mut pending_weaks,
-+        );
++        Collector::mark_ephemerons(tracer, &gc.weaks, &gc.weak_maps, &mut pending_weaks);
 +    }
 +}
 +
@@ -3786,7 +2699,7 @@ index 4674236..373a0fe 100644
 +    // WeakMap or WeakSet never yields its keys: its entries keep their
 +    // values only while the key is reached, as in a collection.
 +    let mut map_list = Vec::new();
-+    for map in gc.weak_maps.iter().chain(&gc.young_weak_maps) {
++    for map in &gc.weak_maps {
 +        // SAFETY: every entry in the heap list is live.
 +        unsafe { map.as_ref() }.census_entries(&mut map_list);
 +    }
@@ -3802,7 +2715,6 @@ index 4674236..373a0fe 100644
 +    let mut pending: Vec<EphemeronPointer> = gc
 +        .weaks
 +        .iter()
-+        .chain(&gc.young_weaks)
 +        .copied()
 +        // SAFETY: every entry in the heap list is live.
 +        .filter(|eph| !unsafe { eph.as_ref() }.header().is_rooted())
@@ -3860,20 +2772,7 @@ index 4674236..373a0fe 100644
 +
 +#[inline(never)]
 +fn census_prepare(gc: &BoaGc, discounted: &[CensusKey], census: &mut Census) {
-+    for node in gc.strongs.iter().chain(&gc.young_strongs) {
-+        // SAFETY: nothing is swept during a census.
-+        unsafe { node.as_ref() }.header.clear_state();
-+    }
-+    for eph in gc.weaks.iter().chain(&gc.young_weaks) {
-+        // SAFETY: nothing is swept during a census.
-+        unsafe { eph.as_ref() }.header().clear_state();
-+    }
-+    Collector::trace_non_roots(
-+        &gc.strongs,
-+        &gc.young_strongs,
-+        &gc.weaks,
-+        &gc.young_weaks,
-+    );
++    Collector::trace_non_roots(&gc.strongs, &gc.weaks);
 +    census_discount_roots(discounted);
 +    census_mark_reachable(gc, &mut census.tracer);
 +    census_settle_ephemerons(gc, census);
@@ -3885,8 +2784,14 @@ index 4674236..373a0fe 100644
 +/// entries keep their usual ephemeron semantics.
 +///
 +/// # Safety
-+/// Every key must remain live throughout this call. `f` must not allocate,
-+/// drop, or clone GC handles, or otherwise change the heap or its edges.
++///
++/// Every key in `discounted` and every key passed to [`Census::is_marked`] or
++/// [`Census::children`] must name a live allocation kept live by a live `Gc`
++/// handle for the entire call. `f` must not allocate, drop, or clone GC
++/// handles, run a collection, or otherwise change the heap or its edges, and
++/// must not call `census` reentrantly or borrow the collector mutably. Keys
++/// returned by [`Census::children`] are valid only during the call and must
++/// not be retained.
 +#[inline(never)]
 +pub unsafe fn census<R>(discounted: &[CensusKey], f: impl FnOnce(&mut Census) -> R) -> R {
 +    // A boxed callback keeps the caller's closure body out of this generic
@@ -3905,103 +2810,18 @@ index 4674236..373a0fe 100644
  pub fn force_collect() {
 -    BOA_GC.with(|current| {
 +    with_boa_gc(|current| {
-+        let mut gc = current.borrow_mut();
-+
-+        if gc.runtime.bytes_allocated > 0 {
-+            Collector::collect(&mut gc, false);
-+        }
-+    });
-+}
-+
-+/// Runs one young-generation collection, promoting its survivors to old.
-+#[doc(hidden)]
-+pub fn force_minor_collect() {
-+    with_boa_gc(|current| {
          let mut gc = current.borrow_mut();
 
          if gc.runtime.bytes_allocated > 0 {
 -            Collector::collect(&mut gc);
-+            Collector::collect_minor(&mut gc);
++            Collector::collect(&mut gc, false);
          }
      });
  }
-
-+/// Sets the automatic collection threshold, for stress harnesses.
-+#[doc(hidden)]
-+pub fn set_heap_threshold(threshold: usize) {
-+    with_boa_gc(|current| {
-+        current.borrow_mut().config.threshold = threshold;
-+    });
-+}
-+
+@@ -544,11 +1352,62 @@ pub fn force_collect() {
  #[cfg(test)]
  mod test;
 
-+#[cfg(test)]
-+mod ephemeron_reclaim_tests {
-+    use std::cell::RefCell;
-+
-+    use super::{BOA_GC, Finalize, Gc, Trace, WeakGc, force_collect};
-+
-+    thread_local! {
-+        static RETAINED: RefCell<Vec<WeakGc<u32>>> = const { RefCell::new(Vec::new()) };
-+    }
-+
-+    #[derive(Trace)]
-+    struct Holder {
-+        weak: WeakGc<u32>,
-+    }
-+
-+    impl Finalize for Holder {
-+        fn finalize(&self) {
-+            RETAINED.with(|slot| {
-+                let mut slot = slot.borrow_mut();
-+                slot.push(self.weak.clone());
-+                slot.push(self.weak.clone());
-+            });
-+        }
-+    }
-+
-+    #[test]
-+    fn finalizer_retained_weak_handle_keeps_its_ephemeron_box() {
-+        std::thread::spawn(|| {
-+            let target = Gc::new(7_u32);
-+            let holder = Gc::new(Holder {
-+                weak: WeakGc::new(&target),
-+            });
-+            drop(holder);
-+
-+            force_collect();
-+
-+            let (strongs, weaks, bytes) = BOA_GC.with(|gc| {
-+                let gc = gc.borrow();
-+                (gc.strongs.len(), gc.weaks.len(), gc.runtime.bytes_allocated)
-+            });
-+            assert_eq!(strongs, 1);
-+            assert_eq!(weaks, 1, "the retained handle must keep its box alive");
-+            assert!(bytes > 0);
-+
-+            let retained = RETAINED.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-+            assert_eq!(retained.len(), 2);
-+            assert!(!retained[0].is_upgradable());
-+            drop(retained);
-+
-+            drop(target);
-+            force_collect();
-+            force_collect();
-+
-+            BOA_GC.with(|gc| {
-+                let gc = gc.borrow();
-+                assert!(gc.strongs.is_empty());
-+                assert!(gc.weaks.is_empty());
-+                assert_eq!(gc.runtime.bytes_allocated, 0);
-+            });
-+        })
-+        .join()
-+        .unwrap();
-+    }
-+}
-+
 +#[cfg(test)]
 +mod threshold_tests {
 +    use super::{GcConfig, MAX_GC_HEADROOM, grown_threshold};
@@ -4023,7 +2843,7 @@ index 4674236..373a0fe 100644
 +            "expected ~{} bytes, got {threshold}",
 +            2 * live
 +        );
-+        // The old 70% growth stalled at ~2.55MB for this heap.
++        // A 70% growth cap would stall near 2.55 MB for this heap.
 +        assert!(threshold > 2_550_000);
 +    }
 +
@@ -4056,17 +2876,15 @@ index 4674236..373a0fe 100644
  /// Returns `true` is any weak maps are currently allocated.
  #[cfg(test)]
  #[must_use]
- pub fn has_weak_maps() -> bool {
+-pub fn has_weak_maps() -> bool {
 -    BOA_GC.with(|current| {
++pub(crate) fn has_weak_maps() -> bool {
 +    with_boa_gc(|current| {
          let gc = current.borrow();
 
--        !gc.weak_maps.is_empty()
-+        !gc.weak_maps.is_empty() || !gc.young_weak_maps.is_empty()
-     })
- }
+         !gc.weak_maps.is_empty()
 diff --git a/src/pointers/ephemeron.rs b/src/pointers/ephemeron.rs
-index 519381c..0f4155a 100644
+index 519381c..86fcae4 100644
 --- a/src/pointers/ephemeron.rs
 +++ b/src/pointers/ephemeron.rs
 @@ -2,7 +2,7 @@
@@ -4124,21 +2942,27 @@ index 519381c..0f4155a 100644
      fn finalize(&self) {
          // SAFETY: inner_ptr should be alive when calling finalize.
          // We don't call inner_ptr() to avoid overhead of calling finalizer_safe().
-@@ -128,7 +134,12 @@ impl<K: Trace + ?Sized, V: Trace> Finalize for Ephemeron<K, V> {
+@@ -128,12 +134,14 @@ impl<K: Trace + ?Sized, V: Trace> Finalize for Ephemeron<K, V> {
  // SAFETY: `Ephemeron`s trace implementation only marks its inner box because we want to stop
  // tracing through weakly held pointers.
  unsafe impl<K: Trace + ?Sized, V: Trace> Trace for Ephemeron<K, V> {
 -    unsafe fn trace(&self, _tracer: &mut Tracer) {
+-        // SAFETY: We need to mark the inner box of the `Ephemeron` since it is reachable
+-        // from a root and this means it cannot be dropped.
+-        unsafe {
+-            self.inner().mark();
 +    unsafe fn trace(&self, tracer: &mut Tracer) {
 +        if tracer.record.is_some() {
 +            // SAFETY: this handle keeps its ephemeron live for the census.
 +            unsafe { self.inner().census_root(tracer) };
 +            return;
-+        }
-         // SAFETY: We need to mark the inner box of the `Ephemeron` since it is reachable
-         // from a root and this means it cannot be dropped.
-         unsafe {
-@@ -146,6 +157,7 @@ unsafe impl<K: Trace + ?Sized, V: Trace> Trace for Ephemeron<K, V> {
+         }
++        // Marking the inner box keeps a reachable ephemeron from being dropped.
++        self.inner().mark();
+     }
+
+     unsafe fn trace_non_roots(&self) {
+@@ -146,6 +154,7 @@ unsafe impl<K: Trace + ?Sized, V: Trace> Trace for Ephemeron<K, V> {
  }
 
  impl<K: Trace + ?Sized, V: Trace> Clone for Ephemeron<K, V> {
@@ -4146,7 +2970,7 @@ index 519381c..0f4155a 100644
      fn clone(&self) -> Self {
          let ptr = self.inner_ptr();
          self.inner().inc_ref_count();
-@@ -155,6 +167,7 @@ impl<K: Trace + ?Sized, V: Trace> Clone for Ephemeron<K, V> {
+@@ -155,6 +164,7 @@ impl<K: Trace + ?Sized, V: Trace> Clone for Ephemeron<K, V> {
  }
 
  impl<K: Trace + ?Sized, V: Trace> Drop for Ephemeron<K, V> {
@@ -4155,61 +2979,10 @@ index 519381c..0f4155a 100644
          if finalizer_safe() {
              Finalize::finalize(self);
 diff --git a/src/pointers/gc.rs b/src/pointers/gc.rs
-index 988a62f..d6502f5 100644
+index 988a62f..c4ea05c 100644
 --- a/src/pointers/gc.rs
 +++ b/src/pointers/gc.rs
-@@ -1,5 +1,6 @@
- use crate::{
--    Allocator, Ephemeron, GcErasedPointer, Tracer, WeakGc, custom_trace, finalizer_safe,
-+    Allocator, Ephemeron, EphemeronPointer, GcErasedPointer, Tracer, WeakGc, custom_trace,
-+    finalizer_safe,
-     internals::{EphemeronBox, GcBox, VTable},
-     trace::{Finalize, Trace},
- };
-@@ -159,6 +160,7 @@ pub struct Gc<T: Trace + ?Sized + 'static> {
-
- impl<T: Trace + ?Sized> Gc<T> {
-     /// Constructs a new `Gc<T>` with the given value.
-+    #[inline]
-     #[must_use]
-     pub fn new(value: T) -> Self
-     where
-@@ -167,7 +169,7 @@ impl<T: Trace + ?Sized> Gc<T> {
-         // Create GcBox and allocate it to heap.
-         //
-         // Note: Allocator can cause Collector to run
--        let inner_ptr = Allocator::alloc_gc(GcBox::new(value));
-+        let inner_ptr = Allocator::alloc_gc_new(value);
-
-         Self {
-             inner_ptr,
-@@ -195,12 +197,19 @@ impl<T: Trace + ?Sized> Gc<T> {
-
-         let gc = Self::new(data_fn(&weak));
-
--        // SAFETY:
--        // - `as_mut`: `weak` is properly initialized by `alloc_ephemeron` and cannot escape the
--        //   `unsafe` block.
--        // - `set_kv`: `weak` is a newly created `EphemeronBox`, meaning it isn't possible to
--        //   collect it since `weak` is still live.
--        unsafe { weak.inner().inner_ptr().as_mut().set(&gc, ()) }
-+        let mut weak_ptr = weak.inner().inner_ptr();
-+        // SAFETY: `weak` was freshly allocated and cannot escape this scope,
-+        // so `as_mut` is exclusive and `weak` keeps the box live.
-+        unsafe { weak_ptr.as_mut().set(&gc, ()) };
-+
-+        // A collection during `data_fn` or `Self::new` can promote the still
-+        // empty ephemeron to old before its key exists. Recheck it in the next
-+        // minor collection so a young key can never be left unstamped.
-+        // SAFETY: `weak_ptr` still points to the live ephemeron allocation.
-+        if unsafe { weak_ptr.as_ref() }.header.is_old() {
-+            let erased: EphemeronPointer = weak_ptr;
-+            Allocator::mark_weak_dirty(erased);
-+        }
-
-         gc
-     }
-@@ -238,6 +247,7 @@ impl<T: Trace + ?Sized> Gc<T> {
+@@ -238,6 +238,7 @@ impl<T: Trace + ?Sized> Gc<T> {
          }
      }
 
@@ -4217,7 +2990,7 @@ index 988a62f..d6502f5 100644
      pub(crate) fn as_erased_pointer(&self) -> GcErasedPointer {
          self.inner_ptr.cast()
      }
-@@ -299,9 +309,10 @@ impl<T: Trace + ?Sized> Gc<T> {
+@@ -299,9 +300,10 @@ impl<T: Trace + ?Sized> Gc<T> {
  }
 
  impl<T: Trace + ?Sized> Gc<T> {
@@ -4229,7 +3002,7 @@ index 988a62f..d6502f5 100644
      }
 
      #[inline(always)]
-@@ -311,6 +322,7 @@ impl<T: Trace + ?Sized> Gc<T> {
+@@ -311,6 +313,7 @@ impl<T: Trace + ?Sized> Gc<T> {
          self.inner_ptr
      }
 
@@ -4237,7 +3010,7 @@ index 988a62f..d6502f5 100644
      fn inner(&self) -> &GcBox<T> {
          // SAFETY: Please see Gc::inner_ptr()
          unsafe { self.inner_ptr().as_ref() }
-@@ -318,6 +330,7 @@ impl<T: Trace + ?Sized> Gc<T> {
+@@ -318,6 +321,7 @@ impl<T: Trace + ?Sized> Gc<T> {
  }
 
  impl<T: Trace + ?Sized> Finalize for Gc<T> {
@@ -4245,7 +3018,7 @@ index 988a62f..d6502f5 100644
      fn finalize(&self) {
          // SAFETY: inner_ptr should be alive when calling finalize.
          // We don't call inner_ptr() to avoid overhead of calling finalizer_safe().
-@@ -330,10 +343,12 @@ impl<T: Trace + ?Sized> Finalize for Gc<T> {
+@@ -330,10 +334,12 @@ impl<T: Trace + ?Sized> Finalize for Gc<T> {
  // SAFETY: `Gc` maintains it's own rootedness and implements all methods of
  // Trace. It is not possible to root an already rooted `Gc` and vice versa.
  unsafe impl<T: Trace + ?Sized> Trace for Gc<T> {
@@ -4258,7 +3031,7 @@ index 988a62f..d6502f5 100644
      unsafe fn trace_non_roots(&self) {
          self.inner().inc_non_root_count();
      }
-@@ -344,6 +359,7 @@ unsafe impl<T: Trace + ?Sized> Trace for Gc<T> {
+@@ -344,6 +350,7 @@ unsafe impl<T: Trace + ?Sized> Trace for Gc<T> {
  }
 
  impl<T: Trace + ?Sized> Clone for Gc<T> {
@@ -4266,7 +3039,7 @@ index 988a62f..d6502f5 100644
      fn clone(&self) -> Self {
          let ptr = self.inner_ptr();
          // SAFETY: though `ptr` doesn't come from a `into_raw` call, it essentially does the same,
-@@ -359,12 +375,14 @@ impl<T: Trace + ?Sized> Clone for Gc<T> {
+@@ -359,12 +366,14 @@ impl<T: Trace + ?Sized> Clone for Gc<T> {
  impl<T: Trace + ?Sized> Deref for Gc<T> {
      type Target = T;
 
@@ -4315,7 +3088,7 @@ index 5d13b35..f0474a8 100644
  }
 
 diff --git a/src/test/allocation.rs b/src/test/allocation.rs
-index e31d699..59827cf 100644
+index e31d699..1a5f2d3 100644
 --- a/src/test/allocation.rs
 +++ b/src/test/allocation.rs
 @@ -64,3 +64,57 @@ mod miri {
@@ -4334,8 +3107,8 @@ index e31d699..59827cf 100644
 +
 +    #[test]
 +    fn gc_box_overhead_is_the_header_plus_the_vtable_pointer() {
-+        // `ref_count` and `non_root_count` are the minimum: the mark and old
-+        // bits share the non-root count word, capping both counts below it.
++        // `ref_count` and `non_root_count` are the minimum: the mark bit shares
++        // the non-root count word, and both counts are capped at `i32::MAX`.
 +        assert_eq!(size_of::<GcHeader>(), 2 * size_of::<u32>());
 +
 +        assert_eq!(offset_of!(GcBox<u64>, header), 0);
@@ -4544,10 +3317,10 @@ index 0000000..8c93844
 +}
 diff --git a/src/test/hot_path.rs b/src/test/hot_path.rs
 new file mode 100644
-index 0000000..86d4ab2
+index 0000000..a7a9e34
 --- /dev/null
 +++ b/src/test/hot_path.rs
-@@ -0,0 +1,557 @@
+@@ -0,0 +1,524 @@
 +use super::{Harness, run_test};
 +use crate::{
 +    BoaGc, DropGuard, Finalize, Gc, GcConfig, GcRuntimeData, Trace, Tracer, custom_trace,
@@ -4717,9 +3490,6 @@ index 0000000..86d4ab2
 +    assert!(gc.strongs.is_empty());
 +    assert!(gc.weaks.is_empty());
 +    assert!(gc.weak_maps.is_empty());
-+    assert!(gc.young_strongs.is_empty());
-+    assert!(gc.young_weaks.is_empty());
-+    assert!(gc.young_weak_maps.is_empty());
 +
 +    let config = GcConfig::new();
 +    assert_eq!(config.threshold, INITIAL_THRESHOLD);
@@ -4832,10 +3602,7 @@ index 0000000..86d4ab2
 +}
 +
 +fn strongs_len() -> usize {
-+    crate::BOA_GC.with(|current| {
-+        let gc = current.borrow();
-+        gc.strongs.len() + gc.young_strongs.len()
-+    })
++    crate::BOA_GC.with(|current| current.borrow().strongs.len())
 +}
 +
 +fn strongs_len_and_capacity() -> (usize, usize) {
@@ -4843,10 +3610,6 @@ index 0000000..86d4ab2
 +        let gc = current.borrow();
 +        (gc.strongs.len(), gc.strongs.capacity())
 +    })
-+}
-+
-+fn young_strongs_capacity() -> usize {
-+    crate::BOA_GC.with(|current| current.borrow().young_strongs.capacity())
 +}
 +
 +fn strong_dead_capacity() -> usize {
@@ -4880,7 +3643,7 @@ index 0000000..86d4ab2
 +fn collect_shrinks_the_lists_after_a_spike() {
 +    run_test(|| {
 +        let spike: Vec<Gc<u32>> = (0..4096).map(|_| Gc::new(0)).collect();
-+        let spike_capacity = young_strongs_capacity();
++        let (_, spike_capacity) = strongs_len_and_capacity();
 +        assert!(spike_capacity >= 4096);
 +
 +        drop(spike);
@@ -5027,29 +3790,6 @@ index 0000000..86d4ab2
 +        force_collect();
 +
 +        assert_eq!(strongs_len(), 0);
-+    });
-+}
-+
-+#[test]
-+fn repeated_zero_threshold_collections_preserve_roots_and_clear_cycles() {
-+    run_test(|| {
-+        #[derive(crate::Trace, crate::Finalize)]
-+        struct Link(crate::GcRefCell<Option<Gc<Link>>>);
-+
-+        for _ in 0..128 {
-+            crate::BOA_GC.with(|gc| gc.borrow_mut().config.threshold = 0);
-+            let root = Gc::new(Link(crate::GcRefCell::new(None)));
-+            *root.0.borrow_mut() = Some(root.clone());
-+            let weak = crate::WeakGc::new(&root);
-+            force_collect();
-+            assert!(weak.upgrade().is_some());
-+            drop(root);
-+            force_collect();
-+            assert!(weak.upgrade().is_none());
-+            drop(weak);
-+            force_collect();
-+            Harness::assert_empty_gc();
-+        }
 +    });
 +}
 +
@@ -5331,326 +4071,11 @@ index 0000000..14e53ee
 +    assert_eq!(pair.left.id, 1);
 +    assert_eq!(pair.right.id, 2);
 +}
-diff --git a/src/test/minor.rs b/src/test/minor.rs
-new file mode 100644
-index 0000000..065fd29
---- /dev/null
-+++ b/src/test/minor.rs
-@@ -0,0 +1,309 @@
-+use std::cell::{Cell, RefCell};
-+
-+use super::{Harness, run_test};
-+use crate::{
-+    Ephemeron, Finalize, Gc, GcRefCell, Trace, WeakGc, WeakMap, force_collect,
-+    force_minor_collect,
-+};
-+
-+#[derive(Trace, Finalize, Default)]
-+struct Node {
-+    child: GcRefCell<Option<Gc<Node>>>,
-+    #[unsafe_ignore_trace]
-+    tag: u32,
-+}
-+
-+fn node(tag: u32) -> Gc<Node> {
-+    Gc::new(Node {
-+        child: GcRefCell::new(None),
-+        tag,
-+    })
-+}
-+
-+#[test]
-+fn promoted_object_keeps_young_child_across_minor_collections() {
-+    run_test(|| {
-+        let old = node(1);
-+        force_minor_collect();
-+        assert!(crate::BOA_GC.with(|gc| gc.borrow().strongs.contains(&old.as_erased_pointer())));
-+
-+        let young = node(2);
-+        *old.child.borrow_mut() = Some(young.clone());
-+        drop(young);
-+
-+        force_minor_collect();
-+        force_minor_collect();
-+
-+        let child = old
-+            .child
-+            .borrow()
-+            .as_ref()
-+            .expect("young child survives")
-+            .clone();
-+        assert_eq!(child.tag, 2);
-+        drop(child);
-+
-+        drop(old);
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+#[test]
-+fn promoted_cell_and_vec_storage_keep_young_values() {
-+    run_test(|| {
-+        let slot = Gc::new(Cell::new(None::<Gc<Node>>));
-+        let list = Gc::new(GcRefCell::new(Vec::<Gc<Node>>::new()));
-+        force_minor_collect();
-+
-+        let first = node(10);
-+        let second = node(20);
-+        slot.set(Some(first.clone()));
-+        list.borrow_mut().push(second.clone());
-+        drop((first, second));
-+
-+        force_minor_collect();
-+        assert_eq!(slot.take().expect("cell child survives").tag, 10);
-+        let list_child = list.borrow().first().cloned().expect("vec child survives");
-+        assert_eq!(list_child.tag, 20);
-+
-+        drop(list_child);
-+        drop(list);
-+        drop(slot);
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+#[test]
-+fn mixed_old_and_young_census_sees_old_edges() {
-+    run_test(|| {
-+        let old = node(1);
-+        force_minor_collect();
-+        let young = node(2);
-+        *old.child.borrow_mut() = Some(young.clone());
-+        let old_key = old.census_key();
-+        let young_key = young.census_key();
-+
-+        // SAFETY: both handles stay live and the callback only reads the census.
-+        unsafe {
-+            crate::census(&[old_key, young_key], |census| {
-+                assert!(census.children(old_key).contains(&young_key));
-+            });
-+        }
-+
-+        drop(young);
-+        drop(old);
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+#[test]
-+fn old_to_young_to_old_cycle_is_reclaimed_by_major_collection() {
-+    run_test(|| {
-+        let old = node(1);
-+        force_minor_collect();
-+
-+        let young = node(2);
-+        *old.child.borrow_mut() = Some(young.clone());
-+        *young.child.borrow_mut() = Some(old.clone());
-+        let old_weak = WeakGc::new(&old);
-+        let young_weak = WeakGc::new(&young);
-+
-+        drop(old);
-+        drop(young);
-+        force_minor_collect();
-+        assert!(old_weak.upgrade().is_some());
-+        assert!(young_weak.upgrade().is_some());
-+
-+        force_collect();
-+        assert!(old_weak.upgrade().is_none());
-+        assert!(young_weak.upgrade().is_none());
-+
-+        drop(old_weak);
-+        drop(young_weak);
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+#[test]
-+fn minor_sweep_clears_weak_references_to_young_objects() {
-+    run_test(|| {
-+        let live = node(1);
-+        let live_weak = WeakGc::new(&live);
-+        let dead = node(2);
-+        let dead_weak = WeakGc::new(&dead);
-+        drop(dead);
-+
-+        force_minor_collect();
-+
-+        assert!(live_weak.upgrade().is_some());
-+        assert!(dead_weak.upgrade().is_none());
-+
-+        drop(live);
-+        force_minor_collect();
-+        assert!(
-+            live_weak.upgrade().is_some(),
-+            "old objects are only reclaimed by a major collection"
-+        );
-+        force_collect();
-+        assert!(live_weak.upgrade().is_none());
-+
-+        drop(live_weak);
-+        drop(dead_weak);
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+#[test]
-+fn old_weak_map_keeps_young_value_while_old_key_is_live() {
-+    run_test(|| {
-+        let key = node(1);
-+        let mut map = WeakMap::new();
-+        map.insert(&key, Gc::new(5_u32));
-+        force_minor_collect();
-+
-+        let value = Gc::new(9_u32);
-+        let value_weak = WeakGc::new(&value);
-+        map.insert(&key, value.clone());
-+        drop(value);
-+
-+        force_minor_collect();
-+        let entry = map.get(&key).expect("old key keeps its entry");
-+        assert_eq!(**entry.value().expect("entry has a value"), 9);
-+        drop(entry);
-+        assert!(value_weak.upgrade().is_some());
-+
-+        drop(key);
-+        force_collect();
-+        assert!(value_weak.upgrade().is_none());
-+
-+        drop(map);
-+        drop(value_weak);
-+        force_collect();
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+#[test]
-+fn old_weak_map_drops_an_unreferenced_young_key_on_minor() {
-+    run_test(|| {
-+        let mut map = WeakMap::new();
-+        force_minor_collect();
-+
-+        let value = Gc::new(7_u32);
-+        let value_weak = WeakGc::new(&value);
-+        let key = node(3);
-+        map.insert(&key, value.clone());
-+        drop(key);
-+        drop(value);
-+
-+        force_minor_collect();
-+        assert!(
-+            value_weak.upgrade().is_none(),
-+            "young key collected by minor must clear the entry value"
-+        );
-+
-+        drop(map);
-+        drop(value_weak);
-+        force_collect();
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+#[test]
-+fn ephemeron_with_old_key_survives_minor_with_young_value() {
-+    run_test(|| {
-+        let key = node(1);
-+        force_minor_collect();
-+
-+        let value = Gc::new(11_u32);
-+        let value_weak = WeakGc::new(&value);
-+        let eph = Ephemeron::new(&key, value.clone());
-+        drop(value);
-+
-+        force_minor_collect();
-+        let live_value = eph.value().expect("old key keeps the young value");
-+        assert_eq!(**live_value, 11);
-+        drop(live_value);
-+        assert!(value_weak.upgrade().is_some());
-+
-+        drop(key);
-+        drop(eph);
-+        drop(value_weak);
-+        force_collect();
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+#[derive(Trace, Finalize)]
-+struct Cyclic {
-+    #[unsafe_ignore_trace]
-+    tag: u32,
-+}
-+
-+thread_local! {
-+    static CYCLIC_WEAK: RefCell<Option<WeakGc<Cyclic>>> = const { RefCell::new(None) };
-+}
-+
-+#[test]
-+fn new_cyclic_promoted_before_set_clears_young_key() {
-+    run_test(|| {
-+        CYCLIC_WEAK.with(|slot| *slot.borrow_mut() = None);
-+        let handle = Gc::new_cyclic(|weak| {
-+            force_minor_collect();
-+            CYCLIC_WEAK.with(|slot| *slot.borrow_mut() = Some(weak.clone()));
-+            Cyclic { tag: 4 }
-+        });
-+        let weak = CYCLIC_WEAK.with(|slot| slot.borrow_mut().take().unwrap());
-+        force_minor_collect();
-+        assert_eq!(weak.upgrade().expect("live cyclic survives").tag, 4);
-+        drop(handle);
-+        force_collect();
-+        assert!(weak.upgrade().is_none());
-+        drop(weak);
-+        force_collect();
-+        Harness::assert_empty_gc();
-+
-+        let handle = Gc::new_cyclic(|weak| {
-+            force_minor_collect();
-+            CYCLIC_WEAK.with(|slot| *slot.borrow_mut() = Some(weak.clone()));
-+            Cyclic { tag: 5 }
-+        });
-+        let weak = CYCLIC_WEAK.with(|slot| slot.borrow_mut().take().unwrap());
-+        drop(handle);
-+        force_minor_collect();
-+        assert!(
-+            weak.upgrade().is_none(),
-+            "a young key of a dirty old ephemeron must be cleared by minor"
-+        );
-+        drop(weak);
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+#[test]
-+fn automatic_threshold_runs_minor_cycles_on_young_garbage() {
-+    run_test(|| {
-+        crate::set_heap_threshold(64 * 1024);
-+        let mut sink = 0usize;
-+        for _ in 0..2000 {
-+            let gc = Gc::new([0_u8; 64]);
-+            sink = sink.wrapping_add(usize::from(gc[0]));
-+        }
-+        assert_eq!(sink, 0);
-+        let minor_count = crate::BOA_GC.with(|gc| gc.borrow().minor_count);
-+        assert!(minor_count > 0, "automatic collections must run minor cycles");
-+        assert!(
-+            crate::BOA_GC.with(|gc| gc.borrow().strongs.is_empty()),
-+            "all-dead young garbage must be swept by minor collections"
-+        );
-+    });
-+}
 diff --git a/src/test/mod.rs b/src/test/mod.rs
-index 79b73d2..5beee7e 100644
+index 79b73d2..d79f917 100644
 --- a/src/test/mod.rs
 +++ b/src/test/mod.rs
-@@ -2,8 +2,16 @@ use crate::BOA_GC;
+@@ -2,8 +2,12 @@ use crate::BOA_GC;
 
  mod allocation;
  mod cell;
@@ -5658,1070 +4083,11 @@ index 79b73d2..5beee7e 100644
  mod erased;
 +mod hot_path;
 +mod mark;
-+mod minor;
-+mod slab;
  mod std_types;
-+mod stress;
-+mod sweep_compact;
 +mod sweep_epoch;
  mod weak;
  mod weak_map;
 
-@@ -22,12 +30,19 @@ impl Harness {
-
-     #[track_caller]
-     fn assert_empty_gc() {
--        let (is_empty, bytes_allocated) = BOA_GC.with(|current| {
-+        let (is_empty, young_empty, weaks_empty, bytes_allocated) = BOA_GC.with(|current| {
-             let gc = current.borrow();
--            (gc.strongs.is_empty(), gc.runtime.bytes_allocated)
-+            (
-+                gc.strongs.is_empty(),
-+                gc.young_strongs.is_empty(),
-+                gc.weaks.is_empty() && gc.young_weaks.is_empty(),
-+                gc.runtime.bytes_allocated,
-+            )
-         });
-
-         assert!(is_empty);
-+        assert!(young_empty);
-+        assert!(weaks_empty);
-         assert_eq!(bytes_allocated, 0);
-     }
-
-diff --git a/src/test/slab.rs b/src/test/slab.rs
-new file mode 100644
-index 0000000..9f07e14
---- /dev/null
-+++ b/src/test/slab.rs
-@@ -0,0 +1,625 @@
-+use std::{
-+    cell::{Cell, RefCell},
-+    mem,
-+    rc::Rc,
-+    sync::{
-+        Arc,
-+        atomic::{AtomicUsize, Ordering},
-+    },
-+};
-+
-+use super::{Harness, run_test};
-+use crate::{
-+    Ephemeron, Finalize, Gc, GcBox, Trace, WeakGc, WeakMap, custom_trace, empty_trace,
-+    force_collect,
-+    internals::{NO_SLAB, slab_class_for},
-+    sweep_epoch,
-+};
-+
-+#[repr(C)]
-+struct SlabSlot<const N: usize> {
-+    value: u64,
-+    pad: [u8; N],
-+}
-+
-+impl<const N: usize> Finalize for SlabSlot<N> {}
-+// SAFETY: `SlabSlot` holds no `Gc` handles.
-+unsafe impl<const N: usize> Trace for SlabSlot<N> {
-+    empty_trace!();
-+}
-+
-+#[repr(align(16))]
-+struct OverAligned {
-+    value: u64,
-+}
-+
-+impl Finalize for OverAligned {}
-+// SAFETY: `OverAligned` holds no `Gc` handles.
-+unsafe impl Trace for OverAligned {
-+    empty_trace!();
-+}
-+
-+fn class_of<T: Trace + 'static>() -> u8 {
-+    slab_class_for(size_of::<GcBox<T>>(), align_of::<GcBox<T>>())
-+}
-+
-+fn total_chunks() -> usize {
-+    crate::BOA_GC.with(|current| current.borrow().slabs.total_chunk_count())
-+}
-+
-+fn chunks_for<T: Trace + 'static>() -> usize {
-+    let class = class_of::<T>();
-+    assert_ne!(class, NO_SLAB);
-+    crate::BOA_GC.with(|current| current.borrow().slabs.chunk_count_for_class(class))
-+}
-+
-+fn next_epoch(epoch: u32) -> u32 {
-+    let next = epoch.wrapping_add(1);
-+    if next == 0 { 1 } else { next }
-+}
-+
-+#[test]
-+fn slab_class_for_maps_hot_classes_and_rejects_the_rest() {
-+    assert_eq!(slab_class_for(0, 1), NO_SLAB);
-+    assert_eq!(slab_class_for(1, 8), 0);
-+    assert_eq!(slab_class_for(32, 8), 0);
-+    assert_eq!(slab_class_for(33, 8), 1);
-+    assert_eq!(slab_class_for(64, 8), 1);
-+    assert_eq!(slab_class_for(65, 8), 2);
-+    assert_eq!(slab_class_for(96, 8), 2);
-+    assert_eq!(slab_class_for(97, 8), 3);
-+    assert_eq!(slab_class_for(128, 8), 3);
-+    assert_eq!(slab_class_for(129, 8), 4);
-+    assert_eq!(slab_class_for(192, 8), 4);
-+    assert_eq!(slab_class_for(193, 8), NO_SLAB);
-+    assert_eq!(slab_class_for(32, 4), 0);
-+    assert_eq!(slab_class_for(64, 16), NO_SLAB);
-+
-+    assert_eq!(class_of::<SlabSlot<8>>(), 0);
-+    assert_eq!(class_of::<SlabSlot<32>>(), 1);
-+    assert_eq!(class_of::<SlabSlot<64>>(), 2);
-+    assert_eq!(class_of::<SlabSlot<96>>(), 3);
-+    assert_eq!(class_of::<SlabSlot<160>>(), 4);
-+    assert_eq!(class_of::<SlabSlot<200>>(), NO_SLAB);
-+    assert_eq!(class_of::<OverAligned>(), NO_SLAB);
-+}
-+
-+#[test]
-+fn every_slab_class_allocates_through_the_slab() {
-+    run_test(|| {
-+        fn assert_slab<T: Trace + 'static>(value: T) {
-+            let before = chunks_for::<T>();
-+            let gc = Gc::new(value);
-+            let after = chunks_for::<T>();
-+            assert_eq!(
-+                after,
-+                before + 1,
-+                "first allocation of a slab class must add one chunk"
-+            );
-+            drop(gc);
-+            force_collect();
-+            assert_eq!(chunks_for::<T>(), after, "a warm chunk stays for reuse");
-+        }
-+
-+        assert_slab(SlabSlot::<8> {
-+            value: 1,
-+            pad: [0; 8],
-+        });
-+        assert_slab(SlabSlot::<32> {
-+            value: 2,
-+            pad: [0; 32],
-+        });
-+        assert_slab(SlabSlot::<64> {
-+            value: 3,
-+            pad: [0; 64],
-+        });
-+        assert_slab(SlabSlot::<96> {
-+            value: 4,
-+            pad: [0; 96],
-+        });
-+        assert_slab(SlabSlot::<160> {
-+            value: 5,
-+            pad: [0; 160],
-+        });
-+    });
-+}
-+
-+#[test]
-+fn oversized_and_over_aligned_objects_stay_on_the_box_allocator() {
-+    run_test(|| {
-+        assert_eq!(class_of::<SlabSlot<200>>(), NO_SLAB);
-+        assert_eq!(class_of::<OverAligned>(), NO_SLAB);
-+
-+        let boxed = Gc::new(SlabSlot::<200> {
-+            value: 11,
-+            pad: [0; 200],
-+        });
-+        let aligned = Gc::new(OverAligned { value: 22 });
-+
-+        assert_eq!(total_chunks(), 0, "NO_SLAB allocations must not use slabs");
-+        assert_eq!(boxed.value, 11);
-+        assert_eq!(aligned.value, 22);
-+        let aligned_ptr: *const OverAligned = &*aligned;
-+        assert_eq!((aligned_ptr as usize) % 16, 0);
-+
-+        drop(boxed);
-+        drop(aligned);
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+struct DropSlot<const N: usize> {
-+    drops: Rc<Cell<usize>>,
-+    _pad: [u8; N],
-+}
-+
-+impl<const N: usize> Finalize for DropSlot<N> {}
-+// SAFETY: `DropSlot` holds no `Gc` handles.
-+unsafe impl<const N: usize> Trace for DropSlot<N> {
-+    empty_trace!();
-+}
-+
-+impl<const N: usize> Drop for DropSlot<N> {
-+    fn drop(&mut self) {
-+        self.drops.set(self.drops.get() + 1);
-+    }
-+}
-+
-+#[test]
-+fn slab_drop_runs_exactly_once_on_sweep() {
-+    run_test(|| {
-+        assert_ne!(class_of::<DropSlot<64>>(), NO_SLAB);
-+        let drops = Rc::new(Cell::new(0));
-+        let gc = Gc::new(DropSlot::<64> {
-+            drops: Rc::clone(&drops),
-+            _pad: [0; 64],
-+        });
-+
-+        drop(gc);
-+        assert_eq!(drops.get(), 0);
-+        force_collect();
-+        assert_eq!(drops.get(), 1);
-+        force_collect();
-+        assert_eq!(drops.get(), 1);
-+        assert_eq!(chunks_for::<DropSlot<64>>(), 1);
-+    });
-+}
-+
-+#[test]
-+fn boxed_drop_runs_exactly_once_on_sweep() {
-+    run_test(|| {
-+        assert_eq!(class_of::<DropSlot<200>>(), NO_SLAB);
-+        let drops = Rc::new(Cell::new(0));
-+        let gc = Gc::new(DropSlot::<200> {
-+            drops: Rc::clone(&drops),
-+            _pad: [0; 200],
-+        });
-+
-+        drop(gc);
-+        force_collect();
-+        assert_eq!(drops.get(), 1);
-+        force_collect();
-+        assert_eq!(drops.get(), 1);
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+struct DumpSlot<const N: usize> {
-+    drops: Arc<AtomicUsize>,
-+    _pad: [u8; N],
-+}
-+
-+impl<const N: usize> Finalize for DumpSlot<N> {}
-+// SAFETY: `DumpSlot` holds no `Gc` handles.
-+unsafe impl<const N: usize> Trace for DumpSlot<N> {
-+    empty_trace!();
-+}
-+
-+impl<const N: usize> Drop for DumpSlot<N> {
-+    fn drop(&mut self) {
-+        self.drops.fetch_add(1, Ordering::SeqCst);
-+    }
-+}
-+
-+#[test]
-+fn slab_objects_drop_exactly_once_on_dump() {
-+    let drops = Arc::new(AtomicUsize::new(0));
-+    let counts = Arc::clone(&drops);
-+    std::thread::spawn(move || {
-+        assert_ne!(class_of::<DumpSlot<64>>(), NO_SLAB);
-+        assert_eq!(class_of::<DumpSlot<200>>(), NO_SLAB);
-+
-+        let slab_a = Gc::new(DumpSlot::<64> {
-+            drops: Arc::clone(&counts),
-+            _pad: [0; 64],
-+        });
-+        let slab_b = Gc::new(DumpSlot::<64> {
-+            drops: Arc::clone(&counts),
-+            _pad: [0; 64],
-+        });
-+        let boxed = Gc::new(DumpSlot::<200> {
-+            drops: Arc::clone(&counts),
-+            _pad: [0; 200],
-+        });
-+        mem::forget(slab_a);
-+        mem::forget(slab_b);
-+        mem::forget(boxed);
-+    })
-+    .join()
-+    .unwrap();
-+
-+    assert_eq!(drops.load(Ordering::SeqCst), 3);
-+}
-+
-+thread_local! {
-+    static RESURRECTED_SLAB: RefCell<Option<Gc<SlabSlot<64>>>> = const { RefCell::new(None) };
-+}
-+
-+struct ResurrectingSlabParent {
-+    child: Gc<SlabSlot<64>>,
-+    drops: Rc<Cell<usize>>,
-+    _pad: [u8; 64],
-+}
-+
-+impl Finalize for ResurrectingSlabParent {
-+    fn finalize(&self) {
-+        RESURRECTED_SLAB.with(|slot| *slot.borrow_mut() = Some(self.child.clone()));
-+    }
-+}
-+
-+// SAFETY: `trace` marks the only `Gc` handle the parent holds.
-+unsafe impl Trace for ResurrectingSlabParent {
-+    custom_trace!(this, mark, {
-+        mark(&this.child);
-+    });
-+}
-+
-+impl Drop for ResurrectingSlabParent {
-+    fn drop(&mut self) {
-+        self.drops.set(self.drops.get() + 1);
-+    }
-+}
-+
-+#[test]
-+fn finalizer_resurrection_keeps_slab_object_live() {
-+    run_test(|| {
-+        RESURRECTED_SLAB.with(|slot| *slot.borrow_mut() = None);
-+        assert_ne!(class_of::<SlabSlot<64>>(), NO_SLAB);
-+        assert_ne!(class_of::<ResurrectingSlabParent>(), NO_SLAB);
-+
-+        let parent_drops = Rc::new(Cell::new(0));
-+        let child = Gc::new(SlabSlot::<64> {
-+            value: 7,
-+            pad: [0; 64],
-+        });
-+        let child_key = child.census_key();
-+        let parent = Gc::new(ResurrectingSlabParent {
-+            child: child.clone(),
-+            drops: Rc::clone(&parent_drops),
-+            _pad: [0; 64],
-+        });
-+
-+        drop(child);
-+        drop(parent);
-+        force_collect();
-+
-+        assert_eq!(
-+            parent_drops.get(),
-+            1,
-+            "the unreachable parent must be swept"
-+        );
-+        let resurrected = RESURRECTED_SLAB
-+            .with(|slot| slot.borrow_mut().take())
-+            .expect("the parent finalizer resurrects its child");
-+        assert_eq!(resurrected.value, 7);
-+        assert_eq!(resurrected.census_key(), child_key);
-+
-+        let mut fresh = Vec::new();
-+        for index in 0..4_u64 {
-+            let gc = Gc::new(SlabSlot::<64> {
-+                value: 100 + index,
-+                pad: [0; 64],
-+            });
-+            assert_ne!(
-+                gc.census_key(),
-+                child_key,
-+                "a live slab object must not be returned to the free list"
-+            );
-+            fresh.push(gc);
-+        }
-+        drop(fresh);
-+        force_collect();
-+        assert_eq!(resurrected.value, 7);
-+
-+        drop(resurrected);
-+        force_collect();
-+        assert_eq!(chunks_for::<SlabSlot<64>>(), 1);
-+        assert_eq!(parent_drops.get(), 1);
-+    });
-+}
-+
-+#[test]
-+fn weak_references_and_sweep_epoch_work_with_slab_objects() {
-+    run_test(|| {
-+        assert_ne!(class_of::<SlabSlot<64>>(), NO_SLAB);
-+        let key = Gc::new(SlabSlot::<64> {
-+            value: 42,
-+            pad: [0; 64],
-+        });
-+        let weak = WeakGc::new(&key);
-+        let eph_value = Gc::new(SlabSlot::<64> {
-+            value: 77,
-+            pad: [0; 64],
-+        });
-+        let weak_eph_value = WeakGc::new(&eph_value);
-+        let eph = Ephemeron::new(&key, eph_value);
-+        let map_value = Gc::new(SlabSlot::<64> {
-+            value: 7,
-+            pad: [0; 64],
-+        });
-+        let weak_map_value = WeakGc::new(&map_value);
-+        let mut map = WeakMap::new();
-+        map.insert(&key, map_value);
-+
-+        assert_eq!(weak.upgrade().expect("live weak key").value, 42);
-+        assert_eq!(eph.value().expect("live ephemeron").value, 77);
-+        assert!(map.contains_key(&key));
-+        assert_eq!(
-+            map.get(&key)
-+                .expect("live weak map entry")
-+                .value()
-+                .expect("live weak map value")
-+                .value,
-+            7
-+        );
-+
-+        let epoch = sweep_epoch();
-+        force_collect();
-+        assert_eq!(
-+            sweep_epoch(),
-+            epoch,
-+            "a collection with only live slab objects frees nothing"
-+        );
-+        assert_eq!(weak.upgrade().expect("live weak key").value, 42);
-+        assert!(eph.value().is_some());
-+        assert!(map.contains_key(&key));
-+
-+        let before = sweep_epoch();
-+        drop(key);
-+        force_collect();
-+        assert_eq!(sweep_epoch(), next_epoch(before));
-+        assert!(weak.upgrade().is_none());
-+        assert!(eph.value().is_none());
-+        assert!(weak_eph_value.upgrade().is_none());
-+        assert!(weak_map_value.upgrade().is_none());
-+
-+        drop(eph);
-+        drop(weak);
-+        drop(weak_eph_value);
-+        drop(weak_map_value);
-+        drop(map);
-+        force_collect();
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+#[test]
-+fn spike_and_trim_frees_empty_slab_chunks() {
-+    run_test(|| {
-+        assert_ne!(class_of::<SlabSlot<64>>(), NO_SLAB);
-+        let survivor = Gc::new(SlabSlot::<64> {
-+            value: 0xfeed,
-+            pad: [0; 64],
-+        });
-+        {
-+            let mut garbage = Vec::with_capacity(5000);
-+            for index in 1..5000_u64 {
-+                garbage.push(Gc::new(SlabSlot::<64> {
-+                    value: index,
-+                    pad: [0; 64],
-+                }));
-+            }
-+            let before = chunks_for::<SlabSlot<64>>();
-+            assert!(
-+                before >= 20,
-+                "expected at least 20 chunks for 5000 objects, got {before}"
-+            );
-+            drop(garbage);
-+        }
-+        force_collect();
-+
-+        let after = chunks_for::<SlabSlot<64>>();
-+        assert_eq!(after, 5, "keep four empty chunks alongside the survivor");
-+        assert_eq!(survivor.value, 0xfeed);
-+
-+        // Reuse the retained chunks without moving the survivor.
-+        let more: Vec<Gc<SlabSlot<64>>> = (0..600_u64)
-+            .map(|index| {
-+                Gc::new(SlabSlot::<64> {
-+                    value: 1000 + index,
-+                    pad: [0; 64],
-+                })
-+            })
-+            .collect();
-+        assert_eq!(chunks_for::<SlabSlot<64>>(), 5);
-+        assert_eq!(survivor.value, 0xfeed);
-+        assert!(
-+            more.iter()
-+                .enumerate()
-+                .all(|(i, gc)| gc.value == 1000 + i as u64)
-+        );
-+
-+        drop(more);
-+        drop(survivor);
-+        force_collect();
-+        assert_eq!(chunks_for::<SlabSlot<64>>(), 5);
-+    });
-+}
-+
-+#[test]
-+fn medium_repeated_batches_keep_their_slab_chunks() {
-+    run_test(|| {
-+        for _ in 0..3 {
-+            let batch: Vec<_> = (0..1600)
-+                .map(|_| {
-+                    Gc::new(SlabSlot::<64> {
-+                        value: 1,
-+                        pad: [0; 64],
-+                    })
-+                })
-+                .collect();
-+            assert_eq!(chunks_for::<SlabSlot<64>>(), 7);
-+            drop(batch);
-+            force_collect();
-+            assert_eq!(chunks_for::<SlabSlot<64>>(), 7);
-+        }
-+    });
-+}
-+
-+#[test]
-+fn large_free_region_is_trimmed_below_the_density_trigger() {
-+    run_test(|| {
-+        let mut values: Vec<_> = (0..24_000)
-+            .map(|index| {
-+                Gc::new(SlabSlot::<64> {
-+                    value: index,
-+                    pad: [0; 64],
-+                })
-+            })
-+            .collect();
-+        let before = chunks_for::<SlabSlot<64>>();
-+        drop(values.drain(..12_000));
-+        force_collect();
-+        let after = chunks_for::<SlabSlot<64>>();
-+        assert!(after < before, "a large free region must not remain pinned");
-+        assert_eq!(values[0].value, 12_000);
-+        drop(values);
-+        force_collect();
-+        assert_eq!(chunks_for::<SlabSlot<64>>(), 4);
-+    });
-+}
-+
-+#[test]
-+fn repeated_alloc_collect_cycles_reuse_freelist_slots() {
-+    run_test(|| {
-+        assert_ne!(class_of::<SlabSlot<32>>(), NO_SLAB);
-+        for _ in 0..8 {
-+            let batch: Vec<Gc<SlabSlot<32>>> = (0..200_u64)
-+                .map(|index| {
-+                    Gc::new(SlabSlot::<32> {
-+                        value: index,
-+                        pad: [0; 32],
-+                    })
-+                })
-+                .collect();
-+            assert_eq!(batch.len(), 200);
-+            drop(batch);
-+            force_collect();
-+            assert_eq!(
-+                chunks_for::<SlabSlot<32>>(),
-+                1,
-+                "repeated cycles must keep reusing the same chunk"
-+            );
-+        }
-+    });
-+}
-+
-+#[test]
-+fn interleaved_slab_classes_survive_wrap_and_trim_stress() {
-+    run_test(|| {
-+        let mut live64 = Vec::new();
-+        let mut live32 = Vec::new();
-+        let mut live160 = Vec::new();
-+        let mut expected = Vec::new();
-+        for round in 0..3_u64 {
-+            let mut batch64 = Vec::new();
-+            let mut batch32 = Vec::new();
-+            let mut batch160 = Vec::new();
-+            for index in 0..3000_u64 {
-+                batch64.push(Gc::new(SlabSlot::<64> {
-+                    value: round * 10_000 + index,
-+                    pad: [0; 64],
-+                }));
-+                if index % 13 == 0 {
-+                    batch32.push(Gc::new(SlabSlot::<32> {
-+                        value: index,
-+                        pad: [0; 32],
-+                    }));
-+                }
-+                if index % 7 == 0 {
-+                    batch160.push(Gc::new(SlabSlot::<160> {
-+                        value: index,
-+                        pad: [0; 160],
-+                    }));
-+                }
-+            }
-+            for (position, gc) in batch64.into_iter().enumerate() {
-+                if position % 1000 == 0 {
-+                    expected.push(round * 10_000 + position as u64);
-+                    live64.push(gc);
-+                }
-+            }
-+            for (position, gc) in batch32.into_iter().enumerate() {
-+                if position % 100 == 0 {
-+                    live32.push(gc);
-+                }
-+            }
-+            for (position, gc) in batch160.into_iter().enumerate() {
-+                if position % 200 == 0 {
-+                    live160.push(gc);
-+                }
-+            }
-+            force_collect();
-+        }
-+        assert_eq!(live64.len(), expected.len());
-+        assert_eq!(live32.len(), 9);
-+        assert_eq!(live160.len(), 9);
-+        for (gc, value) in live64.iter().zip(&expected) {
-+            assert_eq!(gc.value, *value);
-+        }
-+        assert!(live32.iter().all(|gc| gc.value < 3000));
-+        assert!(live160.iter().all(|gc| gc.value < 3000));
-+        drop(live64);
-+        drop(live32);
-+        drop(live160);
-+        force_collect();
-+        force_collect();
-+        Harness::assert_empty_gc();
-+        assert!(total_chunks() <= 12, "trim kept {} chunks", total_chunks());
-+    });
-+}
-+
-+#[cfg(ks_boa_counts)]
-+#[test]
-+fn slab_allocations_update_ks_boa_counts() {
-+    run_test(|| {
-+        fn count(counts: &[(&'static str, u64)], name: &str) -> Option<u64> {
-+            counts
-+                .iter()
-+                .find(|(key, _)| *key == name)
-+                .map(|(_, value)| *value)
-+        }
-+        let drain = || -> Vec<(&'static str, u64)> { crate::ks_counts::take().collect() };
-+        drop(drain());
-+
-+        assert_ne!(class_of::<SlabSlot<64>>(), NO_SLAB);
-+        let gc = Gc::new(SlabSlot::<64> {
-+            value: 1,
-+            pad: [0; 64],
-+        });
-+        let counts = drain();
-+        assert_eq!(count(&counts, "strong_allocations"), Some(1));
-+        assert_eq!(
-+            count(&counts, "strong_bytes"),
-+            Some(size_of::<GcBox<SlabSlot<64>>>() as u64)
-+        );
-+
-+        drop(gc);
-+        force_collect();
-+        let counts = drain();
-+        assert_eq!(count(&counts, "strong_reclaimed"), Some(1));
-+        assert_eq!(count(&counts, "collections"), Some(1));
-+    });
-+}
-diff --git a/src/test/stress.rs b/src/test/stress.rs
-new file mode 100644
-index 0000000..1122932
---- /dev/null
-+++ b/src/test/stress.rs
-@@ -0,0 +1,88 @@
-+use super::{Harness, run_test};
-+use crate::{
-+    Ephemeron, Finalize, Gc, GcRefCell, Trace, WeakGc, WeakMap, census, force_collect,
-+};
-+
-+#[derive(Trace, Finalize)]
-+struct Node {
-+    next: GcRefCell<Option<Gc<Node>>>,
-+}
-+
-+fn collect_partial() {
-+    crate::BOA_GC.with(|current| crate::Collector::collect(&mut current.borrow_mut(), true));
-+}
-+
-+#[test]
-+fn partial_and_full_collections_preserve_weak_ephemeron_and_census_state() {
-+    run_test(|| {
-+        let root = Gc::new(Node {
-+            next: GcRefCell::new(None),
-+        });
-+        let child = Gc::new(Node {
-+            next: GcRefCell::new(None),
-+        });
-+        *root.next.borrow_mut() = Some(child.clone());
-+        let root_key = root.census_key();
-+        let child_key = child.census_key();
-+        let root_weak = WeakGc::new(&root);
-+        let child_weak = WeakGc::new(&child);
-+        let eph = Ephemeron::new(&root, Gc::new(5u32));
-+        let mut map = WeakMap::new();
-+        map.insert(&root, Gc::new(7u32));
-+
-+        let dead_leaf = Gc::new(Node {
-+            next: GcRefCell::new(None),
-+        });
-+        let dead = Gc::new(Node {
-+            next: GcRefCell::new(Some(dead_leaf)),
-+        });
-+        let dead_weak = WeakGc::new(&dead);
-+        drop(dead);
-+
-+        collect_partial();
-+        assert!(root_weak.upgrade().is_some());
-+        assert!(child_weak.upgrade().is_some());
-+        assert!(dead_weak.upgrade().is_none());
-+        assert_eq!(**eph.value().unwrap(), 5);
-+        assert_eq!(**map.get(&root).unwrap().value().unwrap(), 7);
-+
-+        let held_root = root.clone();
-+        // SAFETY: root and child stay live, and the callback only reads marks.
-+        unsafe {
-+            census(&[root_key], |c| {
-+                assert!(c.is_marked(root_key));
-+                assert!(c.is_marked(child_key));
-+            });
-+        }
-+        drop(held_root);
-+
-+        let cycle = Gc::new(Node {
-+            next: GcRefCell::new(None),
-+        });
-+        *cycle.next.borrow_mut() = Some(cycle.clone());
-+        let cycle_weak = WeakGc::new(&cycle);
-+        drop(cycle);
-+        collect_partial();
-+        assert!(cycle_weak.upgrade().is_some(), "partial keeps cycles");
-+        force_collect();
-+        assert!(cycle_weak.upgrade().is_none());
-+
-+        drop(root);
-+        drop(child);
-+        force_collect();
-+        assert!(root_weak.upgrade().is_none());
-+        assert!(child_weak.upgrade().is_none());
-+        assert!(eph.value().is_none());
-+
-+        drop(map);
-+        drop(eph);
-+        drop(root_weak);
-+        drop(child_weak);
-+        drop(cycle_weak);
-+        drop(dead_weak);
-+        for _ in 0..4 {
-+            force_collect();
-+        }
-+        Harness::assert_empty_gc();
-+    });
-+}
-diff --git a/src/test/sweep_compact.rs b/src/test/sweep_compact.rs
-new file mode 100644
-index 0000000..e80706c
---- /dev/null
-+++ b/src/test/sweep_compact.rs
-@@ -0,0 +1,302 @@
-+use std::{
-+    cell::{Cell, RefCell},
-+    rc::Rc,
-+};
-+
-+use super::{Harness, run_test};
-+use crate::{
-+    Collector, Finalize, Gc, GcBox, GcRefCell, Trace, WeakGc, WeakMap, custom_trace, empty_trace,
-+    force_collect, internals::slab_class_for, sweep_epoch,
-+};
-+
-+fn collect_partial() {
-+    crate::BOA_GC.with(|current| Collector::collect(&mut current.borrow_mut(), true));
-+}
-+
-+thread_local! {
-+    static LEAF_FINALIZED: Cell<u32> = const { Cell::new(0) };
-+    static RESURRECTED: RefCell<Option<Gc<Row>>> = const { RefCell::new(None) };
-+}
-+
-+struct Leaf(u32);
-+
-+impl Finalize for Leaf {
-+    fn finalize(&self) {
-+        LEAF_FINALIZED.with(|count| count.set(count.get() + 1));
-+    }
-+}
-+
-+// SAFETY: `Leaf` holds no `Gc` handles.
-+unsafe impl Trace for Leaf {
-+    empty_trace!();
-+}
-+
-+struct LeafParent {
-+    child: Gc<Leaf>,
-+}
-+
-+impl Finalize for LeafParent {}
-+
-+// SAFETY: `LeafParent` marks its only `Gc` handle.
-+unsafe impl Trace for LeafParent {
-+    custom_trace!(this, mark, {
-+        mark(&this.child);
-+    });
-+}
-+
-+#[test]
-+fn empty_trace_macro_still_runs_finalizers() {
-+    run_test(|| {
-+        LEAF_FINALIZED.with(|count| count.set(0));
-+
-+        let parent = Gc::new(LeafParent {
-+            child: Gc::new(Leaf(7)),
-+        });
-+        force_collect();
-+        assert_eq!(parent.child.0, 7);
-+        assert_eq!(LEAF_FINALIZED.with(Cell::get), 0);
-+
-+        let weak = WeakGc::new(&parent.child);
-+        drop(parent);
-+        force_collect();
-+        assert_eq!(LEAF_FINALIZED.with(Cell::get), 1);
-+        assert!(weak.upgrade().is_none());
-+        drop(weak);
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+#[repr(C)]
-+struct Row(u32);
-+
-+impl Finalize for Row {}
-+// SAFETY: `Row` holds no `Gc` handles.
-+unsafe impl Trace for Row {
-+    empty_trace!();
-+}
-+
-+#[test]
-+fn sweep_compacts_mixed_live_and_dead_in_place() {
-+    run_test(|| {
-+        let mut all = Vec::new();
-+        for id in 0..64_u32 {
-+            all.push(Gc::new(Row(id)));
-+        }
-+
-+        let mut expected = Vec::new();
-+        let mut live = Vec::new();
-+        for (index, gc) in all.into_iter().enumerate() {
-+            if index % 3 == 0 {
-+                expected.push(gc.as_erased_pointer());
-+                live.push(gc);
-+            }
-+        }
-+
-+        force_collect();
-+
-+        let actual = crate::BOA_GC.with(|current| current.borrow().strongs.clone());
-+        assert_eq!(actual, expected, "compaction must preserve live order");
-+        for (position, gc) in live.iter().enumerate() {
-+            assert_eq!(gc.0, (position * 3) as u32);
-+        }
-+
-+        drop(live);
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+#[test]
-+fn mixed_sweep_reuses_and_trims_slab_chunks() {
-+    run_test(|| {
-+        let class = slab_class_for(size_of::<GcBox<Row>>(), align_of::<GcBox<Row>>());
-+        let chunks = || crate::BOA_GC.with(|c| c.borrow().slabs.chunk_count_for_class(class));
-+
-+        let mut rows = Vec::new();
-+        for id in 0..3000_u32 {
-+            rows.push(Gc::new(Row(id)));
-+        }
-+        let survivor = rows.remove(0);
-+        let tail = rows.remove(rows.len() - 1);
-+        assert!(chunks() >= 12, "expected many chunks, got {}", chunks());
-+
-+        drop(rows);
-+        force_collect();
-+        assert_eq!(survivor.0, 0);
-+        assert_eq!(tail.0, 2999);
-+        let trimmed = chunks();
-+        assert!(trimmed < 12, "empty chunks must be trimmed, kept {trimmed}");
-+
-+        let fresh: Vec<_> = (0..600_u32).map(|id| Gc::new(Row(10_000 + id))).collect();
-+        assert_eq!(chunks(), trimmed, "retained chunks must be reused");
-+        assert_eq!(survivor.0, 0);
-+        assert_eq!(tail.0, 2999);
-+
-+        drop(fresh);
-+        drop(survivor);
-+        drop(tail);
-+        force_collect();
-+        assert!(chunks() <= 6, "warm empty chunks kept {}", chunks());
-+    });
-+}
-+
-+struct CycleNode {
-+    next: GcRefCell<Option<Gc<CycleNode>>>,
-+}
-+
-+impl Finalize for CycleNode {}
-+
-+// SAFETY: `CycleNode` marks its only `Gc` edge.
-+unsafe impl Trace for CycleNode {
-+    custom_trace!(this, mark, {
-+        mark(&this.next);
-+    });
-+}
-+
-+struct Resurrecting {
-+    child: Gc<Row>,
-+}
-+
-+impl Finalize for Resurrecting {
-+    fn finalize(&self) {
-+        RESURRECTED.with(|slot| *slot.borrow_mut() = Some(self.child.clone()));
-+    }
-+}
-+
-+// SAFETY: `Resurrecting` marks its only `Gc` handle.
-+unsafe impl Trace for Resurrecting {
-+    custom_trace!(this, mark, {
-+        mark(&this.child);
-+    });
-+}
-+
-+#[test]
-+fn finalizer_resurrection_keeps_child_through_compacting_sweep() {
-+    run_test(|| {
-+        RESURRECTED.with(|slot| *slot.borrow_mut() = None);
-+
-+        let child = Gc::new(Row(99));
-+        let child_key = child.census_key();
-+        let parent = Gc::new(Resurrecting {
-+            child: child.clone(),
-+        });
-+        drop(child);
-+        drop(parent);
-+
-+        force_collect();
-+
-+        let resurrected = RESURRECTED
-+            .with(|slot| slot.borrow_mut().take())
-+            .expect("finalizer must resurrect the child");
-+        assert_eq!(resurrected.0, 99);
-+        assert_eq!(
-+            resurrected.census_key(),
-+            child_key,
-+            "resurrected child must be re-marked before sweep"
-+        );
-+
-+        drop(resurrected);
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+#[test]
-+fn partial_and_full_sweep_share_compaction_and_ephemeron_cleanup() {
-+    run_test(|| {
-+        let key = Gc::new(CycleNode {
-+            next: GcRefCell::new(None),
-+        });
-+        *key.next.borrow_mut() = Some(key.clone());
-+        let weak_key = WeakGc::new(&key);
-+        let mut map = WeakMap::new();
-+        let value = Gc::new(Row(5));
-+        map.insert(&key, value.clone());
-+
-+        let dead = Gc::new(CycleNode {
-+            next: GcRefCell::new(None),
-+        });
-+        *dead.next.borrow_mut() = Some(dead.clone());
-+        let weak_dead = WeakGc::new(&dead);
-+        drop(dead);
-+
-+        drop(Gc::new(Row(1)));
-+        collect_partial();
-+        assert!(
-+            weak_dead.upgrade().is_some(),
-+            "partial collection must retain unreachable cycles"
-+        );
-+        assert!(weak_key.upgrade().is_some());
-+
-+        force_collect();
-+        assert!(weak_dead.upgrade().is_none());
-+        assert!(weak_key.upgrade().is_some());
-+        let entry = map.get(&key).expect("live key keeps its map entry");
-+        assert_eq!(entry.value().expect("live entry has a value").0, 5);
-+        drop(entry);
-+
-+        drop(key);
-+        force_collect();
-+        assert!(weak_key.upgrade().is_none());
-+
-+        drop(map);
-+        drop(value);
-+        drop(weak_key);
-+        drop(weak_dead);
-+        force_collect();
-+        force_collect();
-+        Harness::assert_empty_gc();
-+    });
-+}
-+
-+struct PanicDrop {
-+    drops: Rc<Cell<u32>>,
-+    panic: bool,
-+}
-+
-+impl Finalize for PanicDrop {}
-+// SAFETY: `PanicDrop` holds no `Gc` handles.
-+unsafe impl Trace for PanicDrop {
-+    empty_trace!();
-+}
-+
-+impl Drop for PanicDrop {
-+    fn drop(&mut self) {
-+        self.drops.set(self.drops.get() + 1);
-+        if self.panic {
-+            panic!("sweep drop panic");
-+        }
-+    }
-+}
-+
-+#[test]
-+fn panic_in_drop_during_sweep_leaves_live_nodes_compacted() {
-+    let drops = Rc::new(Cell::new(0));
-+    let live = Gc::new(Row(42));
-+    let normal = Gc::new(PanicDrop {
-+        drops: Rc::clone(&drops),
-+        panic: false,
-+    });
-+    let boom = Gc::new(PanicDrop {
-+        drops: Rc::clone(&drops),
-+        panic: true,
-+    });
-+    drop(normal);
-+    drop(boom);
-+
-+    let before = sweep_epoch();
-+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(force_collect));
-+    assert!(outcome.is_err(), "the panicking destructor must unwind");
-+    assert_eq!(drops.get(), 2);
-+    assert_eq!(live.0, 42);
-+    assert_ne!(
-+        sweep_epoch(),
-+        before,
-+        "a partial sweep must still invalidate cached addresses"
-+    );
-+
-+    drop(live);
-+    force_collect();
-+    assert_eq!(drops.get(), 2, "already dropped nodes must not be swept twice");
-+}
 diff --git a/src/test/sweep_epoch.rs b/src/test/sweep_epoch.rs
 new file mode 100644
 index 0000000..0429882
@@ -6817,7 +4183,7 @@ index 0000000..0429882
 +    });
 +}
 diff --git a/src/trace.rs b/src/trace.rs
-index fb6f7e0..3a5e758 100644
+index fb6f7e0..e3b6de5 100644
 --- a/src/trace.rs
 +++ b/src/trace.rs
 @@ -19,20 +19,78 @@ use crate::GcErasedPointer;
@@ -6872,8 +4238,8 @@ index fb6f7e0..3a5e758 100644
 +            self.record_edge(node);
 +            return;
 +        }
-+        // Mark on enqueue. Marking on dequeue pushes a node once per incoming edge,
-+        // and on wasm32 the worklist can outgrow isize::MAX.
++        // Mark on enqueue so the worklist stays bounded by reachable nodes;
++        // marking on dequeue pushes a node once per incoming edge.
 +        // SAFETY: `node` is a live GcBox pointer supplied by a Trace impl, so its
 +        // header is valid to read and mark.
 +        let header = &unsafe { node.as_ref() }.header;
@@ -6904,7 +4270,7 @@ index fb6f7e0..3a5e758 100644
      }
 
      /// Traces through all the queued nodes until the queue is empty.
-@@ -40,13 +98,14 @@ impl Tracer {
+@@ -40,13 +98,15 @@ impl Tracer {
      /// # Safety
      ///
      /// All the pointers inside of the queue must point to valid memory.
@@ -6912,6 +4278,7 @@ index fb6f7e0..3a5e758 100644
      pub(crate) unsafe fn trace_until_empty(&mut self) {
 -        while let Some(node) = self.queue.pop_front() {
 +        while let Some(node) = self.queue.pop() {
++            // SAFETY: the caller guarantees every queued pointer is valid.
              let node_ref = unsafe { node.as_ref() };
 -            if node_ref.is_marked() {
 -                continue;
@@ -6924,15 +4291,17 @@ index fb6f7e0..3a5e758 100644
              let trace_fn = node_ref.trace_fn();
 
              // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
-@@ -55,6 +114,7 @@ impl Tracer {
+@@ -55,7 +115,8 @@ impl Tracer {
          }
      }
 
+-    pub(crate) fn is_empty(&mut self) -> bool {
 +    #[inline]
-     pub(crate) fn is_empty(&mut self) -> bool {
++    pub(crate) fn is_empty(&self) -> bool {
          self.queue.is_empty()
      }
-@@ -587,3 +647,66 @@ mod either_trace {
+ }
+@@ -587,3 +648,66 @@ mod either_trace {
          });
      }
  }
