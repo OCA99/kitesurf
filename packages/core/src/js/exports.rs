@@ -168,6 +168,24 @@ pub fn ks_bridge_prehydrate_ptr() -> usize {
     super::boa_bridge::bridge_prehydrate_ptr()
 }
 
+/// Byte offset of the exported SmallScalarPlan descriptor buffer, read once by the glue.
+#[wasm_bindgen]
+pub fn ks_bridge_plan_buf_ptr() -> usize {
+    super::boa_bridge::bridge_plan_buf_ptr()
+}
+
+/// Export a verified SmallScalarPlan for a bridged Boa function into the plan buffer.
+#[wasm_bindgen]
+pub fn ks_bridge_export_fn_plan(fn_handle: f64) -> u32 {
+    super::boa_bridge::bridge_export_fn_plan(fn_handle)
+}
+
+/// Export a verified SmallScalarPlan for a bridged Boa object's own accessor into the plan buffer.
+#[wasm_bindgen]
+pub fn ks_bridge_export_acc_plan(target_handle: f64, key_id: u32, is_setter: u32) -> u32 {
+    super::boa_bridge::bridge_export_acc_plan(target_handle, key_id, is_setter)
+}
+
 /// Byte offset of the bounded Boa->V8 construct pre-lease pack buffer.
 #[wasm_bindgen]
 pub fn ks_bridge_construct_pack_ptr() -> usize {

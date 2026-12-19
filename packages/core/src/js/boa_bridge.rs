@@ -25,7 +25,13 @@ use boa_engine::{
     property::{PropertyDescriptor, PropertyKey},
     string::{JsStr, JsStrVariant, Latin1JsStringBuilder, Utf16JsStringBuilder},
     value::JsVariant,
-    vm::small_scalar::SmallCallOutcome,
+    vm::{
+        small_scalar::{
+            SmallCallOutcome, EXPORT_PLAN_MUTATES_STATE, EXPORT_PLAN_USES_ENV_OBJ,
+            EXPORT_PLAN_USES_THIS, MAX_EXPORT_PLAN_PROPS,
+        },
+        ExportedSmallPlan,
+    },
     Context, JsError, JsNativeError, JsResult, JsString, JsSymbol, JsValue as BoaValue,
 };
 
@@ -507,6 +513,44 @@ pub(crate) fn bridge_construct_pack_ptr() -> usize {
 
 pub(crate) fn bridge_prehydrate_ptr() -> usize {
     BRIDGE_PREHYDRATE.as_ptr() as usize
+}
+
+// SmallScalarPlan wire buffer read by the glue's TypedArray view: header, constants,
+// property key ids, steps, packed env props, then ASCII string constants.
+const PLAN_BUF_WORDS: usize = 172;
+const PLAN_WORD_FLAGS: usize = 0;
+const PLAN_WORD_COUNTS: usize = 1;
+const PLAN_WORD_CONST_COUNT: usize = 2;
+const PLAN_WORD_ENV_LO: usize = 3;
+const PLAN_WORD_ENV_HI: usize = 4;
+const PLAN_WORD_ENV_PROP_COUNT: usize = 5;
+const PLAN_CONSTS_BASE: usize = 6;
+const PLAN_PROP_IDS_BASE: usize = 22;
+const PLAN_STEPS_BASE: usize = 26;
+const PLAN_ENV_PROPS_BASE: usize = 58;
+const PLAN_ENV_PROPS_MAX: usize = 8;
+const PLAN_ENV_PROP_STRIDE: usize = 4;
+const PLAN_STR_CONSTS_BASE: usize = 90;
+const PLAN_STR_CONST_STRIDE: usize = 20;
+const PLAN_STR_CONST_MAX_BYTES: usize = 64;
+static BRIDGE_PLAN_BUF: [AtomicU32; PLAN_BUF_WORDS] =
+    [const { AtomicU32::new(0) }; PLAN_BUF_WORDS];
+
+const _: () = assert!(
+    PLAN_ENV_PROPS_BASE + PLAN_ENV_PROPS_MAX * PLAN_ENV_PROP_STRIDE == PLAN_STR_CONSTS_BASE
+);
+const _: () = assert!(
+    PLAN_STR_CONSTS_BASE + 4 * PLAN_STR_CONST_STRIDE <= PLAN_BUF_WORDS
+);
+const _: () = assert!(PLAN_STR_CONST_MAX_BYTES <= (PLAN_STR_CONST_STRIDE - 1) * 4);
+
+pub(crate) fn bridge_plan_buf_ptr() -> usize {
+    BRIDGE_PLAN_BUF.as_ptr() as usize
+}
+
+#[inline]
+fn plan_buf_put(word: usize, value: u32) {
+    BRIDGE_PLAN_BUF[word].store(value, Ordering::Relaxed);
 }
 
 #[inline]
@@ -3878,8 +3922,118 @@ fn pin_boa(o: JsObject) -> u64 {
     BOA.with(|t| t.borrow_mut().insert(o))
 }
 
+// Weak-only handles for a plan's captured env object: a strong pin would hold it for
+// the connection, and a later V8 bridge invalidates the weak handle via the lease epoch.
+// Bit 52 stays disjoint from PinSlab handles (bits 0..51) and exact in JS f64 (<= 2^53-1).
+const PLAN_ENV_HANDLE_BIT: u64 = 1u64 << 52;
+const PLAN_ENV_IDX_MASK: u64 = 0xffff;
+const PLAN_ENV_WEAKS_CAP: usize = 256;
+
+thread_local! {
+    static PLAN_ENV_WEAKS: RefCell<Vec<(u32, Option<boa_engine::object::WeakJsObject>)>> =
+        const { RefCell::new(Vec::new()) };
+    static HAS_PLAN_ENV_WEAKS: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn encode_plan_env_handle(idx: usize, gen: u32) -> u64 {
+    PLAN_ENV_HANDLE_BIT | (u64::from(gen) << 16) | (idx as u64)
+}
+
+#[inline(never)]
+fn resolve_or_weak_env_handle(o: &JsObject, ctx: &mut Context) -> Option<u64> {
+    if let Some((_, pin)) = boa_v8_slot_pin(o, ctx) {
+        if pin != 0 {
+            return Some(pin);
+        }
+    }
+    PLAN_ENV_WEAKS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        let mut free = None;
+        for (idx, (gen, slot)) in slots.iter_mut().enumerate() {
+            match slot.as_ref().and_then(|w| w.upgrade()) {
+                Some(u) if JsObject::equals(&u, o) => {
+                    return Some(encode_plan_env_handle(idx, *gen));
+                }
+                Some(_) => {}
+                None => {
+                    *slot = None;
+                    if free.is_none() {
+                        free = Some(idx);
+                    }
+                }
+            }
+        }
+        let (idx, gen) = match free {
+            Some(idx) => {
+                let next_gen = slots[idx].0.wrapping_add(1);
+                let next_gen = if next_gen == 0 { 1 } else { next_gen };
+                slots[idx] = (next_gen, Some(o.downgrade()));
+                (idx, next_gen)
+            }
+            None => {
+                if slots.len() >= PLAN_ENV_WEAKS_CAP {
+                    return None;
+                }
+                slots.push((1, Some(o.downgrade())));
+                (slots.len() - 1, 1)
+            }
+        };
+        HAS_PLAN_ENV_WEAKS.with(|c| c.set(true));
+        Some(encode_plan_env_handle(idx, gen))
+    })
+}
+
+fn get_plan_env_weak(handle: u64) -> Option<JsObject> {
+    let idx = (handle & PLAN_ENV_IDX_MASK) as usize;
+    let gen = ((handle & !PLAN_ENV_HANDLE_BIT) >> 16) as u32;
+    PLAN_ENV_WEAKS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        let (slot_gen, slot) = slots.get_mut(idx)?;
+        if *slot_gen != gen {
+            return None;
+        }
+        let upgraded = slot.as_ref().and_then(|w| w.upgrade());
+        if upgraded.is_none() {
+            *slot = None;
+        }
+        upgraded
+    })
+}
+
+fn invalidate_plan_env_weak(o: &JsObject) {
+    if !HAS_PLAN_ENV_WEAKS.with(Cell::get) {
+        return;
+    }
+    let (matched, any_live) = PLAN_ENV_WEAKS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        let mut matched = false;
+        let mut any_live = false;
+        for (_, slot) in slots.iter_mut() {
+            match slot.as_ref().and_then(|w| w.upgrade()) {
+                Some(u) if JsObject::equals(&u, o) => {
+                    *slot = None;
+                    matched = true;
+                }
+                Some(_) => any_live = true,
+                None => *slot = None,
+            }
+        }
+        (matched, any_live)
+    });
+    if !any_live {
+        HAS_PLAN_ENV_WEAKS.with(|c| c.set(false));
+    }
+    if matched {
+        bump_lease_epoch();
+    }
+}
+
 #[inline]
 fn get_boa(handle: u64) -> Option<JsObject> {
+    if handle & PLAN_ENV_HANDLE_BIT != 0 {
+        return get_plan_env_weak(handle);
+    }
     if HAS_WEAK_BOA.with(Cell::get) {
         cc_touch_pin(handle);
     }
@@ -6325,6 +6479,7 @@ fn boa_to_v8_callable(o: &JsObject, ctx: &mut Context) -> JsValue {
 #[cold]
 #[inline(never)]
 fn boa_to_v8_object_with_slot(o: &JsObject, ctx: &mut Context) -> (JsValue, u64) {
+    invalidate_plan_env_weak(o);
     let (p, boa_pin) = boa_object_to_v8_proxy(o.clone());
     let slot = boa_v8_store(o, &p, ctx);
     fr_register(&p, boa_pin, Some(slot));
@@ -11439,6 +11594,7 @@ fn ensure_js_proxy_factory() -> bool {
 }
 
 fn finish_new_boa_object(o: &JsObject, ctx: &mut Context) -> f64 {
+    invalidate_plan_env_weak(o);
     let handle = pin_boa(o.clone());
     let own_count = prepare_new_obj_props(o);
     let slot = boa_v8_push(JsValue::UNDEFINED);
@@ -16537,4 +16693,184 @@ pub(crate) fn install_realm_bridge(v8_global: JsValue, ctx: &mut Context) -> u64
     let _ = global.create_data_property_or_throw(js_string!("window"), global.clone(), ctx);
     let _ = global.create_data_property_or_throw(js_string!("self"), global.clone(), ctx);
     handle
+}
+
+const EXPORT_PLAN_HAS_ENV_PROPS: u32 = 16;
+
+#[inline(never)]
+fn write_exported_plan(plan: &ExportedSmallPlan, ctx: &mut Context) -> bool {
+    let prop_count = usize::from(plan.prop_count);
+    if prop_count > MAX_EXPORT_PLAN_PROPS
+        || prop_count > plan.prop_names.len()
+        || usize::from(plan.const_count) > plan.constants.len()
+        || usize::from(plan.step_count) > plan.steps.len()
+        || usize::from(plan.str_count) > plan.str_consts.len()
+    {
+        return false;
+    }
+    let lease_prop_keys = plan.flags
+        & (EXPORT_PLAN_MUTATES_STATE | EXPORT_PLAN_USES_THIS | EXPORT_PLAN_USES_ENV_OBJ)
+        != 0;
+    for i in 0..prop_count {
+        let Some(name) = plan.prop_names[i].as_ref() else {
+            return false;
+        };
+        let Some(key_id) = resolve_boa_key_id(name) else {
+            return false;
+        };
+        plan_buf_put(PLAN_PROP_IDS_BASE + i, key_id);
+        if lease_prop_keys {
+            mark_leased_key(name);
+        }
+    }
+
+    let mut flags = plan.flags;
+    let mut env_handle: u64 = 0;
+    let mut env_prop_count: u32 = 0;
+    if let Some(ref env_obj) = plan.env_obj {
+        let Some(handle) = resolve_or_weak_env_handle(env_obj, ctx) else {
+            return false;
+        };
+        env_handle = handle;
+        let object_proto = ctx.intrinsics().constructors().object().prototype();
+        let proto_ok = env_obj
+            .prototype()
+            .is_none_or(|proto| JsObject::equals(&proto, &object_proto));
+        if env_obj.is_ordinary() && proto_ok {
+            let mut count = 0usize;
+            if let Ok(keys) = env_obj.own_property_keys(ctx) {
+                for key in keys {
+                    if count >= PLAN_ENV_PROPS_MAX {
+                        continue;
+                    }
+                    let PropertyKey::String(key_js) = &key else {
+                        continue;
+                    };
+                    let Some(key_id) = resolve_boa_key_id(key_js) else {
+                        continue;
+                    };
+                    let Some((_, _, _, writable, value)) = env_obj.ks_own_data_slot(&key)
+                    else {
+                        continue;
+                    };
+                    let flag = if writable { 16 } else { 0 };
+                    let Some((word1, word2, word3)) = encode_prehydrate_value(&value, flag)
+                    else {
+                        continue;
+                    };
+                    let base = PLAN_ENV_PROPS_BASE + count * PLAN_ENV_PROP_STRIDE;
+                    plan_buf_put(base, key_id);
+                    plan_buf_put(base + 1, word1);
+                    plan_buf_put(base + 2, word2);
+                    plan_buf_put(base + 3, word3);
+                    mark_leased_key(key_js);
+                    count += 1;
+                }
+            }
+            env_prop_count = count as u32;
+        }
+        if env_prop_count > 0 {
+            flags |= EXPORT_PLAN_HAS_ENV_PROPS;
+        }
+    }
+
+    let const_count = usize::from(plan.const_count);
+    for i in 0..const_count {
+        plan_buf_put(PLAN_CONSTS_BASE + i, plan.constants[i] as u32);
+    }
+    let step_count = usize::from(plan.step_count);
+    for i in 0..step_count {
+        plan_buf_put(PLAN_STEPS_BASE + i, plan.steps[i]);
+    }
+    let str_count = usize::from(plan.str_count);
+    for i in 0..str_count {
+        let Some(s) = plan.str_consts[i].as_ref() else {
+            return false;
+        };
+        let str_ref = s.as_str();
+        let Some(bytes) = str_ref.as_latin1() else {
+            return false;
+        };
+        if !bytes.is_ascii() || bytes.len() > PLAN_STR_CONST_MAX_BYTES {
+            return false;
+        }
+        let base = PLAN_STR_CONSTS_BASE + i * PLAN_STR_CONST_STRIDE;
+        plan_buf_put(base, bytes.len() as u32);
+        for w in 0..bytes.len().div_ceil(4) {
+            let off = w * 4;
+            let b0 = bytes.get(off).copied().unwrap_or(0);
+            let b1 = bytes.get(off + 1).copied().unwrap_or(0);
+            let b2 = bytes.get(off + 2).copied().unwrap_or(0);
+            let b3 = bytes.get(off + 3).copied().unwrap_or(0);
+            plan_buf_put(base + 1 + w, u32::from_le_bytes([b0, b1, b2, b3]));
+        }
+    }
+
+    plan_buf_put(PLAN_WORD_FLAGS, flags);
+    plan_buf_put(
+        PLAN_WORD_COUNTS,
+        u32::from(plan.reg_count)
+            | (u32::from(plan.step_count) << 8)
+            | (u32::from(plan.prop_count) << 16)
+            | (u32::from(plan.str_count) << 24),
+    );
+    plan_buf_put(PLAN_WORD_CONST_COUNT, u32::from(plan.const_count));
+    plan_buf_put(PLAN_WORD_ENV_LO, env_handle as u32);
+    plan_buf_put(PLAN_WORD_ENV_HI, (env_handle >> 32) as u32);
+    plan_buf_put(PLAN_WORD_ENV_PROP_COUNT, env_prop_count);
+    true
+}
+
+pub(crate) fn bridge_export_fn_plan(fn_handle: f64) -> u32 {
+    with_context_keep_lease(|ctx| {
+        let Some(o) = get_boa(fn_handle as u64) else {
+            return 0;
+        };
+        let Some(plan) = o.ks_export_small_scalar_plan(ctx) else {
+            return 0;
+        };
+        u32::from(write_exported_plan(&plan, ctx))
+    })
+    .unwrap_or(0)
+}
+
+// Only own accessors match the clean getter/setter path that skips generic lookup.
+fn plan_accessor_object(
+    o: &JsObject,
+    key_id: u32,
+    is_setter: u32,
+    ctx: &mut Context,
+) -> Option<JsObject> {
+    if let Some(entry) = prop_ic_lookup(o, key_id) {
+        if entry.attrs & PROP_ATTR_ACCESSOR != 0 && entry.slot != PROP_IC_ACCESSOR_SLOT {
+            if let Some((getter, setter)) =
+                o.ks_ic_accessor_get(entry.shape_addr, entry.shape_ver, entry.slot)
+            {
+                let val = if is_setter == 0 { getter } else { setter };
+                return val.as_object();
+            }
+        }
+    }
+    let desc = own_desc_by_key_id(o, key_id, &JsValue::UNDEFINED, ctx)?;
+    if !desc.is_accessor_descriptor() {
+        return None;
+    }
+    let val = if is_setter == 0 { desc.get() } else { desc.set() };
+    val.and_then(|v| v.as_object())
+}
+
+pub(crate) fn bridge_export_acc_plan(target_handle: f64, key_id: u32, is_setter: u32) -> u32 {
+    with_context_keep_lease(|ctx| {
+        let Some(o) = get_boa(target_handle as u64) else {
+            return 0;
+        };
+        let Some(acc_obj) = plan_accessor_object(&o, key_id, is_setter, ctx) else {
+            return 0;
+        };
+        let Some(plan) = acc_obj.ks_export_small_scalar_plan(ctx) else {
+            return 0;
+        };
+        u32::from(write_exported_plan(&plan, ctx))
+    })
+    .unwrap_or(0)
 }
