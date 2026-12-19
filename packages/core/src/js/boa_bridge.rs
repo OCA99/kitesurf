@@ -47,7 +47,7 @@ use crate::js::lease_table::{
 };
 use crate::js::v8_scalar_plan::{
     compile_pure_v8_ctor_plan, compile_v8_scalar_plan, exec_pure_v8_ctor_plan,
-    exec_v8_pure_num_plan, exec_v8_scalar_plan, PureCtorPlan, V8PlanExec, V8PlanHost,
+    exec_v8_pure_num_plan, exec_v8_scalar_plan, PureCtorPlan, V8PlanExec, V8PlanHost, V8PlanOp,
     MAX_THIS_PROPS,
 };
 use crate::js::{dom_fastpath, internals};
@@ -1326,28 +1326,140 @@ pub(crate) fn invalidate_proto_cache() {
     invalidate_has_leases();
 }
 
+const DIRTY_BATCH_CAP: usize = 24;
+const _: () = assert!(DIRTY_BATCH_CAP * 5 <= PLAN_BUF_WORDS);
+
+fn pack_dirty_entry(base: usize, slot: u32, key: u32, val: LeaseVal) {
+    plan_buf_put(base, slot);
+    plan_buf_put(base + 1, key);
+    plan_buf_put(base + 2, u32::from(val.tag));
+    if val.tag == LV_STR {
+        plan_buf_put(base + 3, val.bits as u32);
+        plan_buf_put(base + 4, 0);
+    } else if val.tag == LV_NUM {
+        plan_buf_put(base + 3, val.bits as u32);
+        plan_buf_put(base + 4, (val.bits >> 32) as u32);
+    } else {
+        plan_buf_put(base + 3, 0);
+        plan_buf_put(base + 4, 0);
+    }
+}
+
 fn pack_dirty_batch(batch: &[(u32, u32, LeaseVal)]) {
     for (i, &(slot, key, val)) in batch.iter().enumerate() {
+        pack_dirty_entry(i * 5, slot, key, val);
+    }
+}
+
+fn try_pack_dirty_batch_with_strings(batch: &[(u32, u32, LeaseVal)]) -> bool {
+    const STR_BUF_START: usize = 2048;
+    const STR_BUF_END: usize = 4096;
+    const STR_MAX_LEN: usize = 1024;
+    let mut str_byte_off = STR_BUF_START;
+    for (i, &(slot, key, val)) in batch.iter().enumerate() {
+        if val.tag != LV_BOA_STR {
+            pack_dirty_entry(i * 5, slot, key, val);
+            continue;
+        }
+        let Some(s) = boa_lease_string_get(val.aux) else {
+            return false;
+        };
+        if s.len() > STR_MAX_LEN {
+            return false;
+        }
+        let bytes_needed = match s.as_str().variant() {
+            JsStrVariant::Latin1(b) if b.is_ascii() => b.len(),
+            _ => s.len() * 2,
+        };
+        let aligned = (bytes_needed + 3) & !3;
+        if str_byte_off + aligned > STR_BUF_END {
+            return false;
+        }
+        let (stag, slen) = write_boa_string_buf(&s, str_byte_off);
+        let flag = slen
+            | match stag {
+                ARG_SCRATCH_UTF16_VALID => 0x1_0000,
+                ARG_SCRATCH_UTF16 => 0x8000,
+                _ => 0,
+            };
         let base = i * 5;
         plan_buf_put(base, slot);
         plan_buf_put(base + 1, key);
-        plan_buf_put(base + 2, u32::from(val.tag));
-        if val.tag == LV_STR {
-            plan_buf_put(base + 3, val.bits as u32);
-            plan_buf_put(base + 4, 0);
-        } else if val.tag == LV_NUM {
-            plan_buf_put(base + 3, val.bits as u32);
-            plan_buf_put(base + 4, (val.bits >> 32) as u32);
+        plan_buf_put(base + 2, u32::from(LV_BOA_STR));
+        plan_buf_put(base + 3, str_byte_off as u32);
+        plan_buf_put(base + 4, flag);
+        str_byte_off += aligned;
+    }
+    true
+}
+
+fn flush_dirty_props_individually(dirty: &[(u32, u32, LeaseVal)]) -> bool {
+    let pending_props: Vec<_> = dirty
+        .iter()
+        .map(|&(slot, key, val)| {
+            let string = if val.tag == LV_BOA_STR {
+                boa_lease_string_get(val.aux)
+            } else {
+                None
+            };
+            (slot, key, val, string)
+        })
+        .collect();
+    let mut clean = true;
+    for (slot_id, key_id, val, string) in pending_props {
+        if let Some(string) = string {
+            let (tag, len) = write_boa_string_buf(&string, 2048);
+            let flag = len
+                | match tag {
+                    ARG_SCRATCH_UTF16_VALID => 0x1_0000,
+                    ARG_SCRATCH_UTF16 => 0x8000,
+                    _ => 0,
+                };
+            let saved_flags = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed);
+            let res = __ks_v8_set_id_str_buf_direct(slot_id, key_id, flag);
+            BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(saved_flags, Ordering::Relaxed);
+            if res == 2 {
+                let _ = host_throw_stashed();
+                clean = false;
+            } else if res != 1 || slot_is_proto(slot_id) {
+                clean = false;
+            }
+        } else if val.tag == LV_STR {
+            let saved_flags = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed);
+            let res = __ks_v8_set_id_direct(
+                slot_id,
+                key_id,
+                ARG_TAG_CACHED_STR,
+                f64::from(val.bits as u32),
+            );
+            BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(saved_flags, Ordering::Relaxed);
+            if res == 2 {
+                let _ = host_throw_stashed();
+                clean = false;
+            } else if res != 1 || slot_is_proto(slot_id) {
+                clean = false;
+            }
         } else {
-            plan_buf_put(base + 3, 0);
-            plan_buf_put(base + 4, 0);
+            let saved_flags = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed);
+            BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(0, Ordering::Relaxed);
+            let (tag, num) = lease_val_set_args(val);
+            let res = __ks_v8_set_id(slot_id, key_id, tag, num);
+            let ran = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed);
+            let extra = BRIDGE_RET_META[V8_LEASE_EXTRA_WORD].load(Ordering::Relaxed);
+            BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(saved_flags, Ordering::Relaxed);
+            if res == 2 {
+                let _ = host_throw_stashed();
+                clean = false;
+            } else if res != 1 || ran != 0 || (extra & V8_EXTRA_IS_PROTO) != 0 {
+                clean = false;
+            }
         }
     }
+    clean
 }
 
 // Packs dirty scalar writes for a direct get to flush in the same V8 crossing.
 fn try_pack_dirty_batch_for_direct() -> Option<u32> {
-    const BATCH_CAP: usize = 8;
     let state = boa_state();
     if state & BOA_STATE_DIRTY == 0
         || state & (BOA_STATE_STRINGS | BOA_STATE_IDX) != 0
@@ -1363,8 +1475,9 @@ fn try_pack_dirty_batch_for_direct() -> Option<u32> {
             aux: 0,
             bits: 0,
         },
-    ); BATCH_CAP];
-    let count = PROP_LEASES.with(|cell| cell.borrow_mut().take_dirty_batch(&mut batch))?;
+    ); DIRTY_BATCH_CAP];
+    let count =
+        PROP_LEASES.with(|cell| cell.borrow_mut().take_dirty_batch(&mut batch, false))?;
     BOA_TO_V8_STATE.with(|c| c.set(c.get() & !BOA_STATE_DIRTY));
     if count == 0 {
         return None;
@@ -1376,7 +1489,6 @@ fn try_pack_dirty_batch_for_direct() -> Option<u32> {
 #[cold]
 #[inline(never)]
 fn flush_boa_to_v8_leases_slow(invalidate: bool) {
-    const BATCH_CAP: usize = 8;
     let mut batch = [(
         0u32,
         0u32,
@@ -1385,8 +1497,9 @@ fn flush_boa_to_v8_leases_slow(invalidate: bool) {
             aux: 0,
             bits: 0,
         },
-    ); BATCH_CAP];
-    let batch_len = PROP_LEASES.with(|cell| cell.borrow_mut().take_dirty_batch(&mut batch));
+    ); DIRTY_BATCH_CAP];
+    let batch_len =
+        PROP_LEASES.with(|cell| cell.borrow_mut().take_dirty_batch(&mut batch, true));
     BOA_TO_V8_STATE.with(|c| c.set(c.get() & !BOA_STATE_DIRTY));
     // Clean writebacks without user JS leave every other lease valid; skip the epoch clear.
     let mut clean = true;
@@ -1395,79 +1508,23 @@ fn flush_boa_to_v8_leases_slow(invalidate: bool) {
             let any_proto = batch[..count]
                 .iter()
                 .any(|&(slot, _, _)| slot_is_proto(slot));
-            pack_dirty_batch(&batch[..count]);
-            let saved_flags = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed);
-            let res = __ks_v8_flush_dirty_batch(count as u32);
-            BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(saved_flags, Ordering::Relaxed);
-            if res == 2 {
-                let _ = host_throw_stashed();
-                clean = false;
-            } else if res != 1 || any_proto {
-                clean = false;
+            if try_pack_dirty_batch_with_strings(&batch[..count]) {
+                let saved_flags = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed);
+                let res = __ks_v8_flush_dirty_batch(count as u32);
+                BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(saved_flags, Ordering::Relaxed);
+                if res == 2 {
+                    let _ = host_throw_stashed();
+                    clean = false;
+                } else if res != 1 || any_proto {
+                    clean = false;
+                }
+            } else {
+                clean = flush_dirty_props_individually(&batch[..count]);
             }
         }
     } else {
         let dirty = PROP_LEASES.with(|cell| cell.borrow_mut().take_dirty());
-        let pending_props: Vec<_> = dirty
-            .into_iter()
-            .map(|(slot, key, val)| {
-                let string = if val.tag == LV_BOA_STR {
-                    boa_lease_string_get(val.aux)
-                } else {
-                    None
-                };
-                (slot, key, val, string)
-            })
-            .collect();
-        for (slot_id, key_id, val, string) in pending_props {
-            if let Some(string) = string {
-                let (tag, len) = write_boa_string_buf(&string, 2048);
-                let flag = len
-                    | match tag {
-                        ARG_SCRATCH_UTF16_VALID => 0x1_0000,
-                        ARG_SCRATCH_UTF16 => 0x8000,
-                        _ => 0,
-                    };
-                let saved_flags = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed);
-                let res = __ks_v8_set_id_str_buf_direct(slot_id, key_id, flag);
-                BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(saved_flags, Ordering::Relaxed);
-                if res == 2 {
-                    let _ = host_throw_stashed();
-                    clean = false;
-                } else if res != 1 || slot_is_proto(slot_id) {
-                    clean = false;
-                }
-            } else if val.tag == LV_STR {
-                let saved_flags = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed);
-                let res = __ks_v8_set_id_direct(
-                    slot_id,
-                    key_id,
-                    ARG_TAG_CACHED_STR,
-                    f64::from(val.bits as u32),
-                );
-                BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(saved_flags, Ordering::Relaxed);
-                if res == 2 {
-                    let _ = host_throw_stashed();
-                    clean = false;
-                } else if res != 1 || slot_is_proto(slot_id) {
-                    clean = false;
-                }
-            } else {
-                let saved_flags = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed);
-                BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(0, Ordering::Relaxed);
-                let (tag, num) = lease_val_set_args(val);
-                let res = __ks_v8_set_id(slot_id, key_id, tag, num);
-                let ran = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed);
-                let extra = BRIDGE_RET_META[V8_LEASE_EXTRA_WORD].load(Ordering::Relaxed);
-                BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(saved_flags, Ordering::Relaxed);
-                if res == 2 {
-                    let _ = host_throw_stashed();
-                    clean = false;
-                } else if res != 1 || ran != 0 || (extra & V8_EXTRA_IS_PROTO) != 0 {
-                    clean = false;
-                }
-            }
-        }
+        clean = flush_dirty_props_individually(&dirty);
     }
     let wrote_index = super::index_lease::flush_dirty();
     let state = boa_state();
@@ -2355,6 +2412,8 @@ impl V8PlanBinding {
     };
 }
 
+const V8_KNOWN_PLAN_KEYS_CAP: usize = 32;
+
 thread_local! {
     static V8_SCALAR_PLANS: RefCell<[Option<Option<Rc<CompiledV8Plan>>>; V8_PLAN_MAX + 1]> =
         const { RefCell::new([const { None }; V8_PLAN_MAX + 1]) };
@@ -2368,6 +2427,10 @@ thread_local! {
     static V8_PLAN_USES_MATH_IMUL: Cell<bool> = const { Cell::new(false) };
     static V8_PLAN_USES_STRING_CTOR: Cell<bool> = const { Cell::new(false) };
     static V8_PLAN_USES_BRAND: Cell<bool> = const { Cell::new(false) };
+    static V8_KNOWN_PLAN_KEYS: RefCell<[(u32, u8); V8_KNOWN_PLAN_KEYS_CAP]> =
+        const { RefCell::new([(0, 0); V8_KNOWN_PLAN_KEYS_CAP]) };
+    static V8_KNOWN_PLAN_KEYS_LEN: Cell<usize> = const { Cell::new(0) };
+    static V8_KNOWN_PLAN_KEY_BLOOM: Cell<u64> = const { Cell::new(0) };
 }
 
 #[derive(Clone, Copy)]
@@ -2782,6 +2845,39 @@ fn v8_plan_evict_way(binds: &[V8PlanBinding; V8_BIND_CAP], base: usize, epoch: u
     best_idx.unwrap_or_else(|| base + (V8_PLAN_BIND_NEXT.with(Cell::get) & (V8_BIND_WAYS - 1)))
 }
 
+fn v8_known_plan_key_record(key_id: u32, mode: u8) {
+    if key_id == 0 {
+        return;
+    }
+    V8_KNOWN_PLAN_KEYS.with(|cell| {
+        let mut entries = cell.borrow_mut();
+        let len = V8_KNOWN_PLAN_KEYS_LEN.with(Cell::get);
+        let entry = (key_id, mode);
+        if len >= V8_KNOWN_PLAN_KEYS_CAP || entries[..len].contains(&entry) {
+            return;
+        }
+        entries[len] = entry;
+        V8_KNOWN_PLAN_KEYS_LEN.with(|c| c.set(len + 1));
+    });
+    let bit = 1u64 << ((key_id ^ u32::from(mode)) & 63);
+    V8_KNOWN_PLAN_KEY_BLOOM.with(|c| c.set(c.get() | bit));
+}
+
+fn v8_known_plan_key(key_id: u32, mode: u8) -> bool {
+    if key_id == 0 {
+        return false;
+    }
+    let bit = 1u64 << ((key_id ^ u32::from(mode)) & 63);
+    if V8_KNOWN_PLAN_KEY_BLOOM.with(Cell::get) & bit == 0 {
+        return false;
+    }
+    let len = V8_KNOWN_PLAN_KEYS_LEN.with(Cell::get).min(V8_KNOWN_PLAN_KEYS_CAP);
+    if len == 0 {
+        return false;
+    }
+    V8_KNOWN_PLAN_KEYS.with(|cell| cell.borrow()[..len].contains(&(key_id, mode)))
+}
+
 fn v8_plan_upsert(
     slot: u32,
     key_id: u32,
@@ -2831,6 +2927,7 @@ fn v8_plan_upsert(
     }
     V8_PLAN_ANY_BOUND.with(|c| c.set(true));
     if state == V8_PLAN_STATE_BOUND && plan_id != 0 {
+        v8_known_plan_key_record(key_id, mode);
         V8_BOUND_KEY_BLOOM.with(|c| c.set(c.get() | (1u64 << (key_id & 63))));
         V8_ACTIVE_BOUND.with(|act| {
             let mut active = act.borrow_mut();
@@ -3292,8 +3389,10 @@ fn resolve_v8_plan_id(slot: u32, key_id: u32, mode: u8) -> u8 {
     let mut zero_hit_epochs = 0u8;
     match lookup {
         V8PlanLookup::Missing => {
-            v8_plan_upsert(slot, key_id, mode, 0, V8_PLAN_STATE_SEEN, epoch, 0);
-            return 0;
+            if !v8_known_plan_key(key_id, mode) {
+                v8_plan_upsert(slot, key_id, mode, 0, V8_PLAN_STATE_SEEN, epoch, 0);
+                return 0;
+            }
         }
         V8PlanLookup::Rejected => return 0,
         V8PlanLookup::Hit(plan_id) => return plan_id,
@@ -3631,6 +3730,104 @@ impl V8PlanHost for BridgeV8PlanHost {
     }
 }
 
+fn v8_set_attr_plan_shape(ops: &[V8PlanOp]) -> bool {
+    matches!(
+        ops,
+        [
+            V8PlanOp::LoadThisProp { dst: d0, prop: 0 },
+            V8PlanOp::LoadArg { dst: d1, arg: p0 },
+            V8PlanOp::LoadArg { dst: d2, arg: p1 },
+            V8PlanOp::ToStringPrim { dst: d3, src: s_val },
+            V8PlanOp::SetDynProp { obj: s_obj, key: s_key, val: s_str },
+            V8PlanOp::ReturnUndefined,
+        ] if s_obj == d0
+            && s_str == d3
+            && ((*p0 == 0 && *p1 == 1 && s_key == d1 && s_val == d2)
+                || (*p0 == 1 && *p1 == 0 && s_key == d2 && s_val == d1))
+    )
+}
+
+fn fast_v8_get_attr_plan(
+    slot: u32,
+    compiled: &CompiledV8Plan,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> Option<BoaValue> {
+    match compiled.plan.ops.as_slice() {
+        [
+            V8PlanOp::LoadThisProp { dst: d0, prop: 0 },
+            V8PlanOp::LoadArg { dst: d1, arg: 0 },
+            V8PlanOp::LoadDynProp { dst: d2, obj: s0, key: s1 },
+            V8PlanOp::LoadReg { dst: d3, src: r0 },
+            V8PlanOp::LoadNull { dst: d4 },
+            V8PlanOp::LoadReg { dst: d5, src: r1 },
+            V8PlanOp::SelectUndef {
+                dst: d6,
+                cond: s2,
+                when_undef: s3,
+                otherwise: s4,
+            },
+            V8PlanOp::Return { src: s5 },
+        ] if d0 == s0
+            && d1 == s1
+            && d2 == r0
+            && d3 == s2
+            && d4 == s3
+            && d5 == s4
+            && d2 == r1
+            && d6 == s5 =>
+        {
+            let prop_key = *compiled.this_key_ids.first()?;
+            if prop_key == 0 {
+                return None;
+            }
+            let key_js = args.first()?.as_string()?;
+            let key_id = resolve_boa_key_id(&key_js)?;
+            let (lv, _) = prop_lease_lookup(slot, prop_key)?;
+            if lv.tag != LV_OBJ {
+                return None;
+            }
+            let (child_lv, _) = prop_lease_lookup(lv.aux, key_id)?;
+            if child_lv.tag == LV_UNDEF {
+                return Some(BoaValue::null());
+            }
+            lease_val_to_boa(child_lv, ctx)
+        }
+        _ => None,
+    }
+}
+
+fn fast_v8_set_attr_plan(
+    slot: u32,
+    compiled: &CompiledV8Plan,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> Option<BoaValue> {
+    if !v8_string_ctor_pristine() {
+        return None;
+    }
+    let prop_key = *compiled.this_key_ids.first()?;
+    if prop_key == 0 {
+        return None;
+    }
+    let key_js = args.first()?.as_string()?;
+    let val_arg = args.get(1)?;
+    let str_val = match val_arg.variant() {
+        JsVariant::String(s) => BoaValue::from(s),
+        JsVariant::Integer32(n) => BoaValue::from(JsString::from(n)),
+        _ => return None,
+    };
+    let key_id = resolve_boa_key_id(&key_js)?;
+    let (lv, _) = prop_lease_lookup(slot, prop_key)?;
+    if lv.tag != LV_OBJ {
+        return None;
+    }
+    match try_prop_lease_set(lv.aux, key_id, &str_val, ctx) {
+        Some(Ok(true)) => Some(BoaValue::undefined()),
+        _ => None,
+    }
+}
+
 fn try_exec_v8_scalar_plan(
     slot: u32,
     key_id: u32,
@@ -3644,6 +3841,7 @@ fn try_exec_v8_scalar_plan(
     if plan_id == 0 {
         return None;
     }
+    let mut pending_set_plan: Option<Rc<CompiledV8Plan>> = None;
     let fast: Option<BoaValue> = V8_SCALAR_PLANS.with(|cell| -> Option<BoaValue> {
         let plans = cell.borrow();
         let compiled = plans
@@ -3651,7 +3849,6 @@ fn try_exec_v8_scalar_plan(
             .and_then(|p| p.as_ref())
             .and_then(|p| p.as_ref())?;
         if !compiled.plan.is_pure_num {
-            use crate::js::v8_scalar_plan::V8PlanOp;
             match compiled.plan.ops.as_slice() {
                 [V8PlanOp::LoadThisProp { dst, prop: 0 }, V8PlanOp::Return { src }]
                     if dst == src =>
@@ -3695,7 +3892,11 @@ fn try_exec_v8_scalar_plan(
                         Some(BoaValue::from(s))
                     };
                 }
-                _ => return None,
+                _ if v8_set_attr_plan_shape(&compiled.plan.ops) => {
+                    pending_set_plan = Some(Rc::clone(compiled));
+                    return None;
+                }
+                _ => return fast_v8_get_attr_plan(slot, compiled, args, ctx),
             }
         }
         let prop_count = compiled.plan.this_props.len();
@@ -3769,6 +3970,11 @@ fn try_exec_v8_scalar_plan(
     });
     if let Some(val) = fast {
         return Some(Ok(val));
+    }
+    if let Some(compiled) = pending_set_plan {
+        if let Some(val) = fast_v8_set_attr_plan(slot, &compiled, args, ctx) {
+            return Some(Ok(val));
+        }
     }
     let compiled = V8_SCALAR_PLANS.with(|cell| {
         cell.borrow()
@@ -9128,6 +9334,7 @@ struct PrehydrateProp {
     key_id: u32,
     slot: u32,
     writable: bool,
+    enum_cfg: bool,
     key_hash: u64,
 }
 
@@ -9136,6 +9343,7 @@ impl PrehydrateProp {
         key_id: 0,
         slot: 0,
         writable: false,
+        enum_cfg: false,
         key_hash: 0,
     };
 }
@@ -9229,7 +9437,8 @@ fn try_prehydrate_boa_arg(arg: &BoaValue, pin: u64, ctx: &mut Context) -> bool {
                 let Some(value) = object.ks_ic_get(shape_addr, shape_ver, prop.slot) else {
                     return Cached::ShapeMismatch;
                 };
-                let flag = if prop.writable { 16 } else { 0 };
+                let flag = (if prop.writable { 16 } else { 0 })
+                    | (if prop.enum_cfg { 32 } else { 0 });
                 let Some((word1, word2, word3)) = encode_prehydrate_value(&value, flag) else {
                     return Cached::NotEncodable;
                 };
@@ -9288,7 +9497,12 @@ fn try_prehydrate_boa_arg(arg: &BoaValue, pin: u64, ctx: &mut Context) -> bool {
         if shape_id != Some((slot_shape_addr, slot_shape_ver)) {
             cacheable = false;
         }
-        let flag = if writable { 16 } else { 0 };
+        let enum_cfg = object
+            .try_borrow()
+            .ok()
+            .and_then(|o| o.properties().get(&key))
+            .is_some_and(|d| d.enumerable() == Some(true) && d.configurable() == Some(true));
+        let flag = (if writable { 16 } else { 0 }) | (if enum_cfg { 32 } else { 0 });
         let Some((word1, word2, word3)) = encode_prehydrate_value(&value, flag) else {
             return false;
         };
@@ -9303,6 +9517,7 @@ fn try_prehydrate_boa_arg(arg: &BoaValue, pin: u64, ctx: &mut Context) -> bool {
             key_id,
             slot,
             writable,
+            enum_cfg,
             key_hash,
         };
         count += 1;
@@ -10141,6 +10356,17 @@ fn host_trap_get_named_direct(
                 if let Some(v) = prop_lease_try_negative(slot, key_id, key_js, handle, target, ctx)?
                 {
                     return Ok(v);
+                }
+            }
+            if !is_length
+                && !is_byte_length
+                && v8_known_plan_key(key_id, 1)
+                && !v8_plan_state_is_rejected(slot, key_id, 1)
+            {
+                if let Some(res) =
+                    try_exec_v8_scalar_plan(slot, key_id, 1, handle, target, &[], ctx)
+                {
+                    return res;
                 }
             }
             if let Some(v) = prop_lease_fill(slot, key_id, Some(key_js), handle, target, true, ctx)?
@@ -19311,6 +19537,9 @@ fn shim_own_keys_boa(
             PropertyKey::Symbol(_) => continue,
         };
         arr.push(&key);
+    }
+    if !o.is::<BoaProxy>() && !prehydrate_pin_cold(handle) {
+        let _ = try_prehydrate_boa_arg(&BoaValue::from(o), handle, ctx);
     }
 }
 

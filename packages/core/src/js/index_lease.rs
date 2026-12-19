@@ -516,7 +516,7 @@ pub(crate) fn record_packed_typed_snapshot(slot: u32, kind_len: u32, buf_id: u32
 }
 
 // Bounded lazy TypedArray view table: primitives only, ids are 1-based like LazyV8Table.
-const LAZY_TA_MAX: usize = 64;
+const LAZY_TA_MAX: usize = 1024;
 
 #[derive(Clone, Copy)]
 struct LazyTaView {

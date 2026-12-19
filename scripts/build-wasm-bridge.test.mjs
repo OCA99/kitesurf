@@ -3943,7 +3943,8 @@ function writePrehydrateHeader(state, count, handle) {
 function writePrehydrateEntry(state, index, entry) {
   const base = PREHYDRATE_IDX + 4 + index * 4;
   state.memory[base] = entry.boaKeyId;
-  state.memory[base + 1] = entry.tag | (entry.writable ? 16 : 0);
+  state.memory[base + 1] =
+    entry.tag | (entry.writable ? 16 : 0) | (entry.enum_cfg ? 32 : 0);
   state.memory[base + 2] = (entry.w2 ?? 0) >>> 0;
   state.memory[base + 3] = (entry.w3 ?? 0) >>> 0;
 }
@@ -3960,25 +3961,30 @@ test("prehydrate hydrates plain values at the current lease epoch", () => {
   const kindKey = internKeyId(env, "kind");
   const flagKey = internKeyId(env, "flag");
   env.__ks_v8_str_set(9, "tick");
-  writePrehydrateHeader(state, 4, handle);
+  writePrehydrateHeader(state, 5, handle);
   const bits = f64Words(42);
   writePrehydrateEntry(state, 0, { boaKeyId: 3, tag: 4, writable: true, w2: bits[0], w3: bits[1] });
   writePrehydrateEntry(state, 1, { boaKeyId: 4, tag: 5, writable: false, w2: 9 });
   writePrehydrateEntry(state, 2, { boaKeyId: 5, tag: 1, writable: true });
   writePrehydrateEntry(state, 3, { boaKeyId: 6, tag: 0, writable: true });
+  writePrehydrateEntry(state, 4, { boaKeyId: 99, tag: 0, writable: true });
   const epoch = state.memory[LEASE_EPOCH_IDX];
   env.__ksMaybeApplyPrehydrate();
   assert.equal(state.memory[PREHYDRATE_IDX], 0);
   const lease = env.__ksBoaLease.get(handle);
   assert.ok(lease);
   assert.equal(lease.epoch, epoch);
-  assert.equal(lease.count, 3);
+  assert.equal(lease.count, 4);
   assert.equal(lease.vals[idKey], 42);
   assert.equal(lease.flags[idKey], 5);
   assert.equal(lease.vals[kindKey], "tick");
   assert.equal(lease.flags[kindKey], 1);
   assert.equal(lease.vals[flagKey], null);
   assert.equal(lease.flags[flagKey], 5);
+  const missingKey = env.__ksKeyIdObj.missing;
+  assert.ok(missingKey > 0);
+  assert.equal(lease.vals[missingKey], undefined);
+  assert.equal(lease.flags[missingKey], 5);
   assert.equal(state.memory[LEASE_STATE_IDX] & 2, 2);
   state.fns.shimGetId = () => {
     throw new Error("lease should answer without a crossing");
@@ -4076,6 +4082,149 @@ test("prehydrate clears its count before applying for re-entrancy", () => {
   const lease = env.__ksBoaLease.get(handle);
   assert.equal(lease.vals[keyId], 3);
   assert.equal(lease.count, 1);
+});
+
+test("prehydrate enum_cfg flags serve descriptors and fall back without them", () => {
+  const { env, state } = loadBridgePreamble();
+  let gopdCalls = 0;
+  state.fns.shimGopd = () => {
+    gopdCalls += 1;
+    return { value: 5, writable: false, enumerable: false, configurable: false };
+  };
+
+  const handle = 70;
+  const shell = targetForHandle(env, handle);
+  env.__ksAttachShellLease(shell, handle, undefined);
+  env.__ks_v8_key_set(2, "enumerable");
+  const enumKey = internKeyId(env, "enumerable");
+  writePrehydrateHeader(state, 1, handle);
+  const enumBits = f64Words(42);
+  writePrehydrateEntry(state, 0, {
+    boaKeyId: 2,
+    tag: 4,
+    writable: true,
+    enum_cfg: true,
+    w2: enumBits[0],
+    w3: enumBits[1],
+  });
+  env.__ksApplyPrehydrate(PREHYDRATE_IDX);
+  const lease = env.__ksBoaLease.get(handle);
+  assert.equal(lease.flags[enumKey], 1 | 4 | 56);
+  const enumDesc = env.__ksBridgeTrapGetOwnPropertyDescriptor(shell, "enumerable");
+  assert.equal(enumDesc.value, 42);
+  assert.equal(enumDesc.writable, true);
+  assert.equal(enumDesc.enumerable, true);
+  assert.equal(enumDesc.configurable, true);
+  assert.equal(gopdCalls, 0);
+
+  const hiddenHandle = 71;
+  const hiddenShell = targetForHandle(env, hiddenHandle);
+  env.__ksAttachShellLease(hiddenShell, hiddenHandle, undefined);
+  env.__ks_v8_key_set(3, "hidden");
+  const hiddenKey = internKeyId(env, "hidden");
+  writePrehydrateHeader(state, 1, hiddenHandle);
+  const hiddenBits = f64Words(7);
+  writePrehydrateEntry(state, 0, {
+    boaKeyId: 3,
+    tag: 4,
+    writable: false,
+    enum_cfg: false,
+    w2: hiddenBits[0],
+    w3: hiddenBits[1],
+  });
+  env.__ksApplyPrehydrate(PREHYDRATE_IDX);
+  const hiddenLease = env.__ksBoaLease.get(hiddenHandle);
+  assert.equal(hiddenLease.flags[hiddenKey], 1);
+  const hiddenDesc = env.__ksBridgeTrapGetOwnPropertyDescriptor(hiddenShell, "hidden");
+  assert.equal(hiddenDesc.value, 5);
+  assert.equal(gopdCalls, 1);
+
+  const freshHandle = 72;
+  const freshShell = targetForHandle(env, freshHandle);
+  env.__ksAttachShellLease(freshShell, freshHandle, undefined);
+  env.__ks_v8_key_set(4, "fresh");
+  assert.equal(env.__ksKeyIdObj.fresh, undefined);
+  writePrehydrateHeader(state, 1, freshHandle);
+  writePrehydrateEntry(state, 0, {
+    boaKeyId: 4,
+    tag: 6,
+    writable: true,
+    enum_cfg: true,
+    w2: 13,
+  });
+  env.__ksApplyPrehydrate(PREHYDRATE_IDX);
+  const freshKey = env.__ksKeyIdObj.fresh;
+  assert.equal(typeof freshKey, "number");
+  const freshLease = env.__ksBoaLease.get(freshHandle);
+  assert.equal(freshLease.vals[freshKey], 13);
+  assert.equal(freshLease.flags[freshKey], 1 | 4 | 56);
+  const freshDesc = env.__ksBridgeTrapGetOwnPropertyDescriptor(freshShell, "fresh");
+  assert.equal(freshDesc.value, 13);
+  assert.equal(gopdCalls, 1);
+});
+
+test("ownKeys applies prehydrate and clears stale prehydrate buffers", () => {
+  const { env, state } = loadBridgePreamble();
+  const handle = 80;
+  const shell = targetForHandle(env, handle);
+  env.__ksAttachShellLease(shell, handle, undefined);
+  env.__ks_v8_key_set(2, "value");
+  const keyId = internKeyId(env, "value");
+  state.fns.shimOwnKeys = () => ["value"];
+  writePrehydrateHeader(state, 1, handle);
+  const bits = f64Words(9);
+  writePrehydrateEntry(state, 0, {
+    boaKeyId: 2,
+    tag: 4,
+    writable: true,
+    enum_cfg: true,
+    w2: bits[0],
+    w3: bits[1],
+  });
+  assert.deepEqual(env.__ksBridgeTrapOwnKeys(shell), ["value"]);
+  assert.equal(state.memory[PREHYDRATE_IDX], 0);
+  const lease = env.__ksBoaLease.get(handle);
+  assert.ok(lease);
+  assert.deepEqual(lease.keys, ["value"]);
+  assert.equal(lease.vals[keyId], 9);
+  assert.equal(lease.flags[keyId], 1 | 4 | 56);
+
+  const staleHandle = 81;
+  const staleShell = targetForHandle(env, staleHandle);
+  env.__ks_v8_key_set(3, "stale");
+  internKeyId(env, "stale");
+  state.fns.shimOwnKeys = () => {
+    state.memory[LEASE_EPOCH_IDX] = (state.memory[LEASE_EPOCH_IDX] + 1) >>> 0;
+    return ["stale"];
+  };
+  writePrehydrateHeader(state, 1, staleHandle);
+  const staleBits = f64Words(5);
+  writePrehydrateEntry(state, 0, {
+    boaKeyId: 3,
+    tag: 4,
+    writable: true,
+    enum_cfg: true,
+    w2: staleBits[0],
+    w3: staleBits[1],
+  });
+  assert.deepEqual(env.__ksBridgeTrapOwnKeys(staleShell), ["stale"]);
+  assert.equal(state.memory[PREHYDRATE_IDX], 0);
+  assert.equal(env.__ksBoaLease.get(staleHandle), undefined);
+
+  const locked = Object.preventExtensions({});
+  env.__ksTargetHandles.set(locked, 82);
+  state.fns.shimOwnKeys = () => ["locked"];
+  writePrehydrateHeader(state, 1, 82);
+  writePrehydrateEntry(state, 0, {
+    boaKeyId: 3,
+    tag: 4,
+    writable: true,
+    enum_cfg: true,
+    w2: staleBits[0],
+    w3: staleBits[1],
+  });
+  assert.deepEqual(env.__ksBridgeTrapOwnKeys(locked), ["locked"]);
+  assert.equal(state.memory[PREHYDRATE_IDX], 0);
 });
 
 test("inline call dispatch fast paths pass numeric tags and dirty fallback", () => {
@@ -9238,6 +9387,59 @@ test("v8 dirty batch flushes scalars and reports write failures and throws", () 
   writeDirtyBatch(state, [{ slot: 5, key: 7, tag: 4, value: 3 }]);
   assert.equal(env.__ks_v8_flush_dirty_batch(1), 2);
   assert.equal(env.__ks_host_take_val(), boom);
+});
+
+test("v8 dirty batch decodes Boa strings across more than 8 entries", () => {
+  let planState;
+  const { env, state } = loadBridgePreamble({
+    ascii: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => planState.planOffset },
+  });
+  planState = state;
+  env.__ks_bridge_tramp_shims();
+  const target = {};
+  env.__ks_v8_mirror_set(1, target);
+  const entries = [];
+  const expected = [];
+  let offset = 2048;
+  for (let i = 0; i < 14; i++) {
+    const key = "p" + i;
+    env.__ks_v8_key_set(i + 1, key);
+    let text;
+    let flag;
+    let utf16 = false;
+    if (i === 0) {
+      text = "a\0Z~";
+      flag = text.length;
+    } else if (i === 1) {
+      text = "héllo😀";
+      flag = 0x10000 | text.length;
+      utf16 = true;
+    } else if (i === 2) {
+      text = "\ud800x";
+      flag = 0x8000 | text.length;
+      utf16 = true;
+    } else {
+      text = "v" + i;
+      flag = text.length;
+    }
+    const ptr = state.stringOffset + offset;
+    if (utf16) {
+      const units = new Uint16Array(state.memory.buffer, ptr, text.length);
+      for (let j = 0; j < text.length; j++) units[j] = text.charCodeAt(j);
+      offset += (text.length * 2 + 3) & ~3;
+    } else {
+      const bytes = new Uint8Array(state.memory.buffer, ptr, text.length);
+      for (let j = 0; j < text.length; j++) bytes[j] = text.charCodeAt(j);
+      offset += (text.length + 3) & ~3;
+    }
+    entries.push({ slot: 1, key: i + 1, tag: 8, lo: ptr - state.stringOffset, hi: flag });
+    expected.push([key, text]);
+  }
+  writeDirtyBatch(state, entries);
+  assert.equal(env.__ks_v8_flush_dirty_batch(14), 1);
+  for (const [key, text] of expected) assert.equal(target[key], text);
+  assert.equal(env.__ks_v8_flush_dirty_batch(25), 0);
 });
 
 test("v8 revalidate slot gates slice check and dedupes shared-key descriptors", () => {

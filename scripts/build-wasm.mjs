@@ -1995,7 +1995,7 @@ function __ksApplyPrehydrate(phIdx) {
           break;
         }
         const keyId = used[i];
-        fl[keyId] = (tagWord & 16) !== 0 ? 5 : 1;
+        fl[keyId] = 1 | ((tagWord & 16) !== 0 ? 4 : 0) | ((tagWord & 32) !== 0 ? 56 : 0);
         vl[keyId] = value;
       }
       if (match) {
@@ -2077,8 +2077,13 @@ function __ksApplyPrehydrate(phIdx) {
     if (keyId === undefined) {
       const key = __ksBoaKeys[boaKeyId];
       if (key === undefined) continue;
-      keyId = __ksKeyIdObj[key];
-      if (keyId === undefined) continue;
+      const raw = __ksInternKey(key);
+      keyId = raw & 0x7fffffff;
+      if (keyId === 0) continue;
+      if ((raw & 0x80000000) !== 0 && __ksRegisterBoaKey !== null) {
+        __ksRegisterBoaKey(keyId, boaKeyId);
+        mem = getUint32ArrayMemory0();
+      }
       __ksPrehydrateKeyIds[boaKeyId] = keyId;
     }
     const tagWord = mem[base + 1];
@@ -2112,7 +2117,7 @@ function __ksApplyPrehydrate(phIdx) {
         lease.used[lease.used.length] = keyId;
       }
     }
-    lease.flags[keyId] = (tagWord & 16) !== 0 ? 5 : 1;
+    lease.flags[keyId] = 1 | ((tagWord & 16) !== 0 ? 4 : 0) | ((tagWord & 32) !== 0 ? 56 : 0);
     lease.vals[keyId] = value;
     applied = true;
   }
@@ -6209,15 +6214,16 @@ function __ks_v8_revalidate_slot(slot) {
   }
   return mask >>> 0;
 }
-// Zero-probe scalar dirty writeback for up to 8 own writable data leases.
+// Zero-probe scalar/string dirty writeback for up to 24 own writable data leases.
 function __ksFlushDirtyBatchInner(count) {
   count = count >>> 0;
   const pb = __ksPlanBufIndex();
   if (pb < 0) return 0;
   const mem = getUint32ArrayMemory0();
-  if (count > 8 || pb + count * 5 > mem.length) return 0;
+  if (count > 24 || pb + count * 5 > mem.length) return 0;
   try {
     let ok = 1;
+    let strReady = false;
     for (let i = 0; i < count; i++) {
       const base = pb + i * 5;
       const slot = mem[base] >>> 0;
@@ -6236,6 +6242,21 @@ function __ksFlushDirtyBatchInner(count) {
         val = __ksF64Bits[0];
       } else if (tag === 5) {
         val = __ksIdToStr[lo];
+      } else if (tag === 8) {
+        if (!strReady) {
+          if (!__ksRefreshStrBuf()) {
+            ok = 0;
+            continue;
+          }
+          strReady = true;
+        }
+        const len = hi & 0x7fff;
+        const utf16Valid = (hi & 0x10000) !== 0;
+        const utf16Raw = (hi & 0x8000) !== 0;
+        val =
+          utf16Valid || utf16Raw
+            ? __ksDecodeUtf16(lo, len, utf16Valid)
+            : __ksDecodeAscii(lo, len);
       } else {
         ok = 0;
         continue;
@@ -8570,13 +8591,17 @@ function __ksBridgeTrapOwnKeys(target) {
   const epochBefore = mem[metaIdx + 6];
   const keys = ks_bridge_shim_own_keys(target);
   mem = __ksRefreshEpochView();
+  const phIdx = __ksPrehydrateIdx();
   if (extensible && __ksArrIsArray(keys) && epochBefore === mem[metaIdx + 6]) {
+    if (phIdx >= 0 && mem[phIdx] !== 0) __ksApplyPrehydrate(phIdx);
     const lease = __ksLeaseEnsure(handle);
     if (lease !== null) {
       lease.phOnly = false;
       lease.keys = keys;
       __ksMarkLeaseLive();
     }
+  } else if (phIdx >= 0 && mem[phIdx] !== 0) {
+    mem[phIdx] = 0;
   }
   return keys;
 }
@@ -8641,7 +8666,12 @@ function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
     const dbk = sl.descsByKey;
     if (dbk !== null) {
       const d = dbk[key];
-      if (d !== undefined) return d;
+      if (d !== undefined) {
+        if (__ksPrehydratePendingHandle !== 0 && __ksPrehydratePendingHandle === sl.handle) {
+          __ksPrehydratePendingRead = 1;
+        }
+        return d;
+      }
     }
     const fastKeyId = __ksKeyIdObj[key];
     if (fastKeyId !== undefined) {
@@ -8654,6 +8684,9 @@ function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
           if (d.value !== v) d.value = v;
           if (sl.descsByKey === null) sl.descsByKey = __ksObjectCreate(null);
           sl.descsByKey[key] = d;
+          if (__ksPrehydratePendingHandle !== 0 && __ksPrehydratePendingHandle === sl.handle) {
+            __ksPrehydratePendingRead = 1;
+          }
           return d;
         }
       }
@@ -8665,6 +8698,9 @@ function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
             if (sl.descsByKey === null) sl.descsByKey = __ksObjectCreate(null);
             sl.descsByKey[key] = fastDesc;
           }
+        }
+        if (__ksPrehydratePendingHandle !== 0 && __ksPrehydratePendingHandle === sl.handle) {
+          __ksPrehydratePendingRead = 1;
         }
         return fastDesc;
       }
