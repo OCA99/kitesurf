@@ -46,7 +46,8 @@ use crate::js::lease_table::{
     PROP_FLAG_WRITABLE,
 };
 use crate::js::v8_scalar_plan::{
-    compile_v8_scalar_plan, exec_v8_scalar_plan, V8PlanExec, V8PlanHost,
+    compile_v8_scalar_plan, exec_v8_pure_num_plan, exec_v8_scalar_plan, V8PlanExec, V8PlanHost,
+    MAX_THIS_PROPS,
 };
 use crate::js::{dom_fastpath, internals};
 
@@ -3050,6 +3051,87 @@ fn try_exec_v8_scalar_plan(
     let plan_id = resolve_v8_plan_id(slot, key_id, mode);
     if plan_id == 0 {
         return None;
+    }
+    let fast: Option<BoaValue> = V8_SCALAR_PLANS.with(|cell| -> Option<BoaValue> {
+        let plans = cell.borrow();
+        let compiled = plans
+            .get(plan_id as usize)
+            .and_then(|p| p.as_ref())
+            .and_then(|p| p.as_ref())?;
+        if !compiled.plan.is_pure_num {
+            return None;
+        }
+        let prop_count = compiled.plan.this_props.len();
+        if prop_count == 0 {
+            let mut this_vals = [0.0f64; MAX_THIS_PROPS];
+            let (val, _) = exec_v8_pure_num_plan(
+                &compiled.plan,
+                args,
+                &mut this_vals,
+                0,
+                plan_v8_math_imul_ok(),
+            )?;
+            return Some(val);
+        }
+        if prop_count > MAX_THIS_PROPS || !value_leases_live() {
+            return None;
+        }
+        let epoch = boa_to_v8_epoch();
+        if epoch == 0 {
+            return None;
+        }
+        PROP_LEASES.with(|cell| -> Option<BoaValue> {
+            let table = cell.borrow();
+            let mut entry_idx = [0usize; MAX_THIS_PROPS];
+            let mut this_vals = [0.0f64; MAX_THIS_PROPS];
+            let mut this_writable = 0u8;
+            for i in 0..prop_count {
+                let prop_key = *compiled.this_key_ids.get(i)?;
+                if prop_key == 0 {
+                    return None;
+                }
+                let (idx, val, writable) = table.read_own_num(slot, prop_key, epoch)?;
+                entry_idx[i] = idx;
+                this_vals[i] = val;
+                if writable {
+                    this_writable |= 1u8 << i;
+                }
+            }
+            let (val, dirty_mask) = exec_v8_pure_num_plan(
+                &compiled.plan,
+                args,
+                &mut this_vals,
+                this_writable,
+                plan_v8_math_imul_ok(),
+            )?;
+            if dirty_mask != 0 {
+                let mut all_written = true;
+                let mut wrote_any = false;
+                for i in 0..prop_count {
+                    if (dirty_mask & (1u8 << i)) == 0 {
+                        continue;
+                    }
+                    let prop_key = compiled.this_key_ids[i];
+                    if !table.write_num_at(entry_idx[i], slot, prop_key, epoch, this_vals[i]) {
+                        all_written = false;
+                        continue;
+                    }
+                    wrote_any = true;
+                    bump_proto_key_gen(prop_key);
+                    v8_plan_clear_key(prop_key);
+                }
+                if wrote_any {
+                    boa_lease_mark_dirty();
+                }
+                if !all_written {
+                    return None;
+                }
+            }
+            Some(val)
+        })
+    });
+    if let Some(val) = fast {
+        return Some(Ok(val));
     }
     let compiled = V8_SCALAR_PLANS.with(|cell| {
         cell.borrow()

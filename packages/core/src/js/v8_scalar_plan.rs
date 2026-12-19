@@ -20,7 +20,7 @@ const MAX_LOCALS: usize = 8;
 const MAX_PARAMS: usize = 5;
 const MAX_OPS: usize = 48;
 const MAX_REGS: usize = 16;
-const MAX_THIS_PROPS: usize = 4;
+pub(crate) const MAX_THIS_PROPS: usize = 4;
 const MAX_OBJ_PROPS: usize = 8;
 const MAX_STR_LITS: usize = 16;
 const MAX_NUM_LITS: usize = 32;
@@ -70,6 +70,10 @@ pub(crate) enum V8PlanOp {
         dst: u8,
     },
     LoadArg {
+        dst: u8,
+        arg: u8,
+    },
+    LoadArgLen {
         dst: u8,
         arg: u8,
     },
@@ -146,6 +150,7 @@ pub(crate) struct V8ScalarPlan {
     pub(crate) uses_str_slice: bool,
     pub(crate) uses_math_imul: bool,
     pub(crate) has_call_param: bool,
+    pub(crate) is_pure_num: bool,
     pub(crate) this_props: Vec<Box<str>>,
     pub(crate) obj_props: Vec<Box<str>>,
     pub(crate) str_lits: Vec<Box<str>>,
@@ -227,6 +232,19 @@ fn exec_plan_inner<H: V8PlanHost>(
                     .cloned()
                     .unwrap_or_else(BoaValue::undefined);
                 regs[dst as usize] = value;
+            }
+            V8PlanOp::LoadArgLen { dst, arg } => {
+                let value = args
+                    .get(arg as usize)
+                    .cloned()
+                    .unwrap_or_else(BoaValue::undefined);
+                let Some(string) = value.as_string() else {
+                    return Err(V8PlanExec::Bail);
+                };
+                let Ok(length) = i32::try_from(string.len()) else {
+                    return Err(V8PlanExec::Bail);
+                };
+                regs[dst as usize] = BoaValue::from(length);
             }
             V8PlanOp::LoadReg { dst, src } => {
                 regs[dst as usize] = regs[src as usize].clone();
@@ -409,6 +427,144 @@ fn commit_staged_writes<H: V8PlanHost>(
         }
     }
     Ok(())
+}
+
+#[inline]
+fn plan_op_is_pure_num(op: &V8PlanOp) -> bool {
+    matches!(
+        op,
+        V8PlanOp::LoadNum { .. }
+            | V8PlanOp::LoadArg { .. }
+            | V8PlanOp::LoadArgLen { .. }
+            | V8PlanOp::LoadReg { .. }
+            | V8PlanOp::LoadThisProp { .. }
+            | V8PlanOp::SetThisProp { .. }
+            | V8PlanOp::Unary { .. }
+            | V8PlanOp::Binary { .. }
+            | V8PlanOp::MathImul { .. }
+            | V8PlanOp::Return { .. }
+            | V8PlanOp::ReturnUndefined
+    )
+}
+
+#[inline]
+pub(crate) fn exec_v8_pure_num_plan(
+    plan: &V8ScalarPlan,
+    args: &[BoaValue],
+    this_vals: &mut [f64; MAX_THIS_PROPS],
+    this_writable: u8,
+    math_imul_ok: bool,
+) -> Option<(BoaValue, u8)> {
+    if !plan.is_pure_num || (plan.uses_math_imul && !math_imul_ok) {
+        return None;
+    }
+    let mut regs = [0.0f64; MAX_REGS];
+    let mut staged = [0.0f64; MAX_THIS_PROPS];
+    let mut dirty_mask = 0u8;
+    for op in &plan.ops {
+        match *op {
+            V8PlanOp::LoadNum { dst, lit } => {
+                regs[dst as usize] = plan.num_lits[lit as usize];
+            }
+            V8PlanOp::LoadArg { dst, arg } => {
+                let n = match args.get(arg as usize).map(BoaValue::variant) {
+                    Some(JsVariant::Integer32(i)) => f64::from(i),
+                    Some(JsVariant::Float64(f)) => f,
+                    _ => return None,
+                };
+                regs[dst as usize] = n;
+            }
+            V8PlanOp::LoadArgLen { dst, arg } => {
+                let Some(s) = args.get(arg as usize).and_then(BoaValue::as_string) else {
+                    return None;
+                };
+                let Ok(length) = i32::try_from(s.len()) else {
+                    return None;
+                };
+                regs[dst as usize] = f64::from(length);
+            }
+            V8PlanOp::LoadReg { dst, src } => {
+                regs[dst as usize] = regs[src as usize];
+            }
+            V8PlanOp::LoadThisProp { dst, prop } => {
+                let idx = prop as usize;
+                regs[dst as usize] = if (dirty_mask & (1u8 << idx)) != 0 {
+                    staged[idx]
+                } else {
+                    this_vals[idx]
+                };
+            }
+            V8PlanOp::SetThisProp { prop, src } => {
+                let idx = prop as usize;
+                if (this_writable & (1u8 << idx)) == 0 {
+                    return None;
+                }
+                staged[idx] = regs[src as usize];
+                dirty_mask |= 1u8 << idx;
+            }
+            V8PlanOp::Unary { dst, op, src } => {
+                let v = regs[src as usize];
+                regs[dst as usize] = match op {
+                    V8UnaryOp::Plus => v,
+                    V8UnaryOp::Neg => -v,
+                    V8UnaryOp::BitNot => f64::from(!f64_to_i32(v)),
+                };
+            }
+            V8PlanOp::Binary { dst, op, lhs, rhs } => {
+                let a = regs[lhs as usize];
+                let b = regs[rhs as usize];
+                regs[dst as usize] = match op {
+                    V8BinaryOp::Add => a + b,
+                    V8BinaryOp::Sub => a - b,
+                    V8BinaryOp::Mul => a * b,
+                    V8BinaryOp::Div => a / b,
+                    V8BinaryOp::Rem => (a % b).copysign(a),
+                    V8BinaryOp::BitAnd => f64::from(f64_to_i32(a) & f64_to_i32(b)),
+                    V8BinaryOp::BitOr => f64::from(f64_to_i32(a) | f64_to_i32(b)),
+                    V8BinaryOp::BitXor => f64::from(f64_to_i32(a) ^ f64_to_i32(b)),
+                    V8BinaryOp::Shl => {
+                        f64::from(f64_to_i32(a).wrapping_shl(f64_to_i32(b) as u32 & 31))
+                    }
+                    V8BinaryOp::Shr => {
+                        f64::from(f64_to_i32(a).wrapping_shr(f64_to_i32(b) as u32 & 31))
+                    }
+                    V8BinaryOp::Ushr => {
+                        f64::from((f64_to_i32(a) as u32).wrapping_shr(f64_to_i32(b) as u32 & 31))
+                    }
+                };
+            }
+            V8PlanOp::MathImul { dst, lhs, rhs } => {
+                let a = f64_to_i32(regs[lhs as usize]);
+                let b = f64_to_i32(regs[rhs as usize]);
+                regs[dst as usize] = f64::from(a.wrapping_mul(b));
+            }
+            V8PlanOp::Return { src } => {
+                for idx in 0..MAX_THIS_PROPS {
+                    if (dirty_mask & (1u8 << idx)) != 0 {
+                        this_vals[idx] = staged[idx];
+                    }
+                }
+                let v = regs[src as usize];
+                let i = v as i32;
+                let val = if f64::from(i) == v && !(i == 0 && v.is_sign_negative()) {
+                    BoaValue::from(i)
+                } else {
+                    BoaValue::from(v)
+                };
+                return Some((val, dirty_mask));
+            }
+            V8PlanOp::ReturnUndefined => {
+                for idx in 0..MAX_THIS_PROPS {
+                    if (dirty_mask & (1u8 << idx)) != 0 {
+                        this_vals[idx] = staged[idx];
+                    }
+                }
+                return Some((BoaValue::undefined(), dirty_mask));
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 #[inline]
@@ -808,6 +964,11 @@ fn verify_plan(plan: &V8ScalarPlan) -> bool {
                     return false;
                 }
             }
+            V8PlanOp::LoadArgLen { dst, arg } => {
+                if seen_call || dst >= regs || arg >= plan.param_count {
+                    return false;
+                }
+            }
             V8PlanOp::LoadReg { dst, src } => {
                 if dst >= regs || src >= regs {
                     return false;
@@ -930,6 +1091,13 @@ fn verify_plan(plan: &V8ScalarPlan) -> bool {
     if plan.has_call_param && plan.uses_math_imul {
         return false;
     }
+    if plan.is_pure_num
+        && (plan.has_call_param
+            || plan.uses_str_slice
+            || !plan.ops.iter().all(plan_op_is_pure_num))
+    {
+        return false;
+    }
     true
 }
 
@@ -1026,6 +1194,9 @@ impl<'a> Compiler<'a> {
 
     fn into_plan(self) -> Option<V8ScalarPlan> {
         let param_count = u8::try_from(self.params.len()).ok()?;
+        let is_pure_num = !self.has_call_param
+            && !self.uses_str_slice
+            && self.ops.iter().all(plan_op_is_pure_num);
         Some(V8ScalarPlan {
             param_count,
             reg_count: self.regs.reg_count(),
@@ -1034,6 +1205,7 @@ impl<'a> Compiler<'a> {
             uses_str_slice: self.uses_str_slice,
             uses_math_imul: self.uses_math_imul,
             has_call_param: self.has_call_param,
+            is_pure_num,
             this_props: self.this_props,
             obj_props: self.obj_props,
             str_lits: self.str_lits,
@@ -1575,6 +1747,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn parse_postfix(&mut self) -> Option<u8> {
+        let ops_before = self.ops.len();
         let (reg, mut simple_ident) = self.parse_primary()?;
         loop {
             let save = self.pos;
@@ -1616,6 +1789,17 @@ impl<'a> Compiler<'a> {
                 return None;
             }
             if prop == "length" {
+                if self.ops.len() == ops_before + 1 {
+                    if let Some(V8PlanOp::LoadArg { dst, arg }) = self.ops.last() {
+                        let (dst, arg) = (*dst, *arg);
+                        if dst == reg {
+                            self.ops.pop();
+                            self.emit(V8PlanOp::LoadArgLen { dst: reg, arg })?;
+                            simple_ident = false;
+                            continue;
+                        }
+                    }
+                }
                 self.emit(V8PlanOp::LoadLength { dst: reg, src: reg })?;
                 simple_ident = false;
                 continue;
@@ -3670,5 +3854,280 @@ mod tests {
         let mut host = MockHost::new(&[]);
         let got = str_of(run(src, &[str_val("ab")], &mut host, &mut ctx));
         assert_eq!(got, "ab:ab-ab");
+    }
+
+    #[test]
+    fn pure_num_plan_classification_and_arg_len_fusion() {
+        let combine = compile("combine(a, b, label) { return (a + b + label.length) | 0; }");
+        assert!(combine
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::LoadArgLen { arg: 2, .. })));
+        assert!(!combine
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::LoadLength { .. })));
+        assert!(combine.is_pure_num);
+        for src in [
+            "step() { this.acc = (this.acc + 1) & 0xffff; return this.acc; }",
+            "inc(n) { return (this.acc + n) | 0; }",
+            "mix(a, b) { return (Math.imul(a, 7) + b) | 0; }",
+            "total() { return (this.a * 3 + this.b * 7) | 0; }",
+            "sum5(a, b, c, d, e) { return (a + b * 2 + c * 3 + d * 4 + e * 5) | 0; }",
+            "get next() { this.calls = (this.calls + 1) & 0xffff; return (this.base + this.calls) | 0; }",
+            "set next(v) { this.base = v & 0xffff; }",
+            "set label(v) { this.base = (this.base + v.length) & 0xffff; }",
+        ] {
+            let plan = compile(src);
+            assert!(plan.is_pure_num, "expected pure num plan for: {src}");
+        }
+        for src in [
+            "echoLong(prefix, text, suffix) { return `${prefix}|${text}|${suffix}`; }",
+            "echoWide(text, n) { return `Ω${text.slice(n % 7)}✓${text.length}`; }",
+            "emit(evt, cb) { const id = evt.id; const len = evt.kind.length; const out = cb(evt, this.scale); return (out + id + len) | 0; }",
+            "get label() { return \"v\" + (this.base & 7); }",
+        ] {
+            let plan = compile(src);
+            assert!(!plan.is_pure_num, "expected non-pure plan for: {src}");
+        }
+    }
+
+    #[test]
+    fn pure_num_executor_matches_boa_bits() {
+        let mut ctx = Context::default();
+        let cases: &[(&str, &[BoaValue], &str)] = &[
+            ("f(a) { return a; }", &[BoaValue::from(-0.0f64)], "-0"),
+            (
+                "f(a) { return a + 1; }",
+                &[BoaValue::from(f64::NAN)],
+                "NaN + 1",
+            ),
+            (
+                "f(a) { return a + 1; }",
+                &[BoaValue::from(f64::INFINITY)],
+                "Infinity + 1",
+            ),
+            (
+                "f(a) { return a + 1; }",
+                &[BoaValue::from(f64::NEG_INFINITY)],
+                "-Infinity + 1",
+            ),
+            (
+                "f(a, b) { return a * b; }",
+                &[BoaValue::from(0), BoaValue::from(-1)],
+                "0 * -1",
+            ),
+            (
+                "f(a, b) { return a % b; }",
+                &[BoaValue::from(-5), BoaValue::from(5)],
+                "-5 % 5",
+            ),
+            (
+                "f(a, b) { return a >>> b; }",
+                &[BoaValue::from(-1), BoaValue::from(0)],
+                "-1 >>> 0",
+            ),
+            (
+                "f(a, b) { return a / b; }",
+                &[BoaValue::from(i32::MIN), BoaValue::from(-1)],
+                "(-2147483648) / -1",
+            ),
+            (
+                "f(a, b) { return a % b; }",
+                &[BoaValue::from(-4), BoaValue::from(2)],
+                "-4 % 2",
+            ),
+            (
+                "f(a, b) { return Math.imul(a, b); }",
+                &[BoaValue::from(0x7fff_ffff_i32), BoaValue::from(3)],
+                "Math.imul(2147483647, 3)",
+            ),
+            (
+                "f(a) { return ~a; }",
+                &[BoaValue::from(-0.0f64)],
+                "~(-0)",
+            ),
+            (
+                "f(a, b) { return a << b; }",
+                &[BoaValue::from(1), BoaValue::from(31)],
+                "1 << 31",
+            ),
+            (
+                "f(a, b) { return a >> b; }",
+                &[BoaValue::from(-1), BoaValue::from(1)],
+                "-1 >> 1",
+            ),
+            (
+                "f(a) { return -a; }",
+                &[BoaValue::from(i32::MIN)],
+                "-(-2147483648)",
+            ),
+        ];
+        for &(src, args, script) in cases {
+            let plan = compile(src);
+            assert!(plan.is_pure_num);
+            let mut this_vals = [0.0f64; MAX_THIS_PROPS];
+            let (val, mask) = exec_v8_pure_num_plan(&plan, args, &mut this_vals, 0, true)
+                .unwrap_or_else(|| panic!("pure exec returned None for: {src}"));
+            assert_eq!(mask, 0);
+            let actual = val
+                .as_number()
+                .unwrap_or_else(|| panic!("expected number for: {src}"));
+            let expected = eval(&mut ctx, script).as_number().expect("number");
+            assert_number_bits(actual, expected, src);
+        }
+        let rem = compile("f(a, b) { return a % b; }");
+        let mut this_vals = [0.0f64; MAX_THIS_PROPS];
+        let (val, _) = exec_v8_pure_num_plan(
+            &rem,
+            &[BoaValue::from(i32::MIN), BoaValue::from(-1)],
+            &mut this_vals,
+            0,
+            true,
+        )
+        .expect("int rem");
+        assert_number_bits(
+            val.as_number().expect("number"),
+            -0.0,
+            "i32::MIN % -1",
+        );
+    }
+
+    #[test]
+    fn pure_num_executor_this_commit_and_bails() {
+        let mut ctx = Context::default();
+        let step = compile("step() { this.acc = (this.acc + 1) & 0xffff; return this.acc; }");
+        let mut this_vals = [1.0f64, 0.0, 0.0, 0.0];
+        let (val, mask) =
+            exec_v8_pure_num_plan(&step, &[], &mut this_vals, 1, true).expect("pure step");
+        assert_eq!(mask, 1);
+        assert_number_bits(
+            val.as_number().expect("number"),
+            eval(&mut ctx, "(1 + 1) & 0xffff").as_number().expect("number"),
+            "step",
+        );
+        assert_eq!(this_vals[0], 2.0);
+
+        let mut this_vals = [1.0f64, 0.0, 0.0, 0.0];
+        assert!(
+            exec_v8_pure_num_plan(&step, &[], &mut this_vals, 0, true).is_none(),
+            "read-only this prop must bail"
+        );
+        assert_eq!(this_vals[0], 1.0, "no partial mutation on writable bail");
+
+        let getter = compile(
+            "get next() { this.calls = (this.calls + 1) & 0xffff; return (this.base + this.calls) | 0; }",
+        );
+        let calls_i = getter
+            .this_props
+            .iter()
+            .position(|p| p.as_ref() == "calls")
+            .expect("calls prop");
+        let base_i = getter
+            .this_props
+            .iter()
+            .position(|p| p.as_ref() == "base")
+            .expect("base prop");
+        let mut this_vals = [0.0f64; MAX_THIS_PROPS];
+        this_vals[base_i] = 100.0;
+        let writable = (1u8 << calls_i) | (1u8 << base_i);
+        let (val, mask) =
+            exec_v8_pure_num_plan(&getter, &[], &mut this_vals, writable, true).expect("getter");
+        assert_eq!(mask, 1u8 << calls_i);
+        assert_eq!(val.as_number(), Some(101.0));
+        assert_eq!(this_vals[calls_i], 1.0);
+        assert_eq!(this_vals[base_i], 100.0);
+
+        let pair = compile("pair() { this.a = 1; this.b = 2; return this.a; }");
+        let a_i = pair
+            .this_props
+            .iter()
+            .position(|p| p.as_ref() == "a")
+            .expect("a prop");
+        let b_i = pair
+            .this_props
+            .iter()
+            .position(|p| p.as_ref() == "b")
+            .expect("b prop");
+        let mut this_vals = [0.0f64; MAX_THIS_PROPS];
+        let writable = (1u8 << a_i) | (1u8 << b_i);
+        let (val, mask) =
+            exec_v8_pure_num_plan(&pair, &[], &mut this_vals, writable, true).expect("pair");
+        assert_eq!(mask, writable);
+        assert_eq!(val.as_number(), Some(1.0));
+        assert_eq!(this_vals[a_i], 1.0);
+        assert_eq!(this_vals[b_i], 2.0);
+
+        let mut this_vals = [0.0f64; MAX_THIS_PROPS];
+        assert!(
+            exec_v8_pure_num_plan(&pair, &[], &mut this_vals, 1u8 << a_i, true).is_none(),
+            "second write to read-only prop must bail"
+        );
+        assert_eq!(this_vals[a_i], 0.0, "no partial mutation on later bail");
+        assert_eq!(this_vals[b_i], 0.0);
+
+        let mix = compile("mix(a, b) { return (Math.imul(a, 7) + b) | 0; }");
+        let mut this_vals = [0.0f64; MAX_THIS_PROPS];
+        let args = [BoaValue::from(7_i32), BoaValue::from(6_i32)];
+        assert!(
+            exec_v8_pure_num_plan(&mix, &args, &mut this_vals, 0, false).is_none(),
+            "impure Math.imul must bail"
+        );
+        let (val, mask) = exec_v8_pure_num_plan(&mix, &args, &mut this_vals, 0, true)
+            .expect("pristine imul");
+        assert_eq!(mask, 0);
+        assert_number_bits(
+            val.as_number().expect("number"),
+            eval(&mut ctx, "(function(a, b) { return (Math.imul(a, 7) + b) | 0; })(7, 6)")
+                .as_number()
+                .expect("number"),
+            "mix",
+        );
+
+        let inc = compile("inc(n) { return (this.acc + n) | 0; }");
+        let mut this_vals = [10.0f64, 0.0, 0.0, 0.0];
+        assert!(
+            exec_v8_pure_num_plan(&inc, &[BoaValue::from(true)], &mut this_vals, 1, true).is_none(),
+            "non-numeric arg must fall back"
+        );
+        assert_eq!(this_vals[0], 10.0);
+
+        let partial = compile("f(a) { this.x = 1; return a | 0; }");
+        let mut this_vals = [7.0f64, 0.0, 0.0, 0.0];
+        assert!(
+            exec_v8_pure_num_plan(&partial, &[BoaValue::from(true)], &mut this_vals, 1, true)
+                .is_none(),
+            "non-numeric arg after staged write must fall back"
+        );
+        assert_eq!(this_vals[0], 7.0, "staged write must not mutate this_vals");
+
+        let length = compile("f(s) { return s.length; }");
+        let mut this_vals = [0.0f64; MAX_THIS_PROPS];
+        assert!(
+            exec_v8_pure_num_plan(&length, &[BoaValue::from(7)], &mut this_vals, 0, true).is_none(),
+            "non-string LoadArgLen must fall back"
+        );
+        assert!(
+            exec_v8_pure_num_plan(&length, &[], &mut this_vals, 0, true).is_none(),
+            "missing arg LoadArgLen must fall back"
+        );
+        let (val, mask) =
+            exec_v8_pure_num_plan(&length, &[str_val("abc")], &mut this_vals, 0, true)
+                .expect("string length");
+        assert_eq!(mask, 0);
+        assert_eq!(val.as_number(), Some(3.0));
+
+        let long = compile("echoLong(prefix, text, suffix) { return `${prefix}|${text}|${suffix}`; }");
+        assert!(
+            exec_v8_pure_num_plan(
+                &long,
+                &[str_val("a"), str_val("b"), str_val("c")],
+                &mut this_vals,
+                0,
+                true,
+            )
+            .is_none(),
+            "non-pure plan must be rejected by the pure executor"
+        );
     }
 }

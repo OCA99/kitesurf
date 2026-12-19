@@ -627,6 +627,27 @@ impl PropLeaseTable {
         Some((e.value_tag(), e.bits(), e.flags()))
     }
 
+    #[inline]
+    pub(crate) fn read_own_num(
+        &self,
+        slot: u32,
+        key_id: u32,
+        epoch: u32,
+    ) -> Option<(usize, f64, bool)> {
+        let idx = self.resolve_entry_idx(slot, key_id, epoch)?;
+        let e = self.entries.get(idx)?;
+        let raw_flags = e.raw_flags();
+        if raw_flags & (PROP_FLAG_INHERITED | PROP_FLAG_VIRTUAL) != 0 || e.value_tag() != LV_NUM {
+            return None;
+        }
+        Self::mark_hit(e);
+        Some((
+            idx,
+            f64::from_bits(e.bits()),
+            raw_flags & PROP_FLAG_WRITABLE != 0,
+        ))
+    }
+
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn read_entry_aux_at(
