@@ -553,7 +553,7 @@ pub(crate) fn bridge_prehydrate_ptr() -> usize {
 
 // SmallScalarPlan wire buffer read by the glue's TypedArray view: header, constants,
 // property key ids, steps, packed env props, then ASCII string constants.
-const PLAN_BUF_WORDS: usize = 174;
+const PLAN_BUF_WORDS: usize = 175;
 const PLAN_WORD_FLAGS: usize = 0;
 const PLAN_WORD_COUNTS: usize = 1;
 const PLAN_WORD_CONST_COUNT: usize = 2;
@@ -573,6 +573,7 @@ const PLAN_WORD_EPOCH: usize = 170;
 const PLAN_WORD_MATH_OK: usize = 171;
 const PLAN_WORD_STR_SLICE_OK: usize = 172;
 const PLAN_WORD_V8_MATH_IMUL_OK: usize = 173;
+const PLAN_WORD_V8_EPOCH: usize = 174;
 static BRIDGE_PLAN_BUF: [AtomicU32; PLAN_BUF_WORDS] =
     [const { AtomicU32::new(0) }; PLAN_BUF_WORDS];
 
@@ -831,6 +832,7 @@ const BOA_STATE_INHERITED: u16 = 512;
 
 thread_local! {
     static BOA_TO_V8_STATE: Cell<u16> = const { Cell::new(0) };
+    static V8_CTOR_CACHE_EPOCH: Cell<u32> = const { Cell::new(1) };
     static BOA_TO_V8_EPOCH: Cell<u32> = const { Cell::new(1) };
     static BOA_TO_V8_ENUM_EPOCH: Cell<u32> = const { Cell::new(1) };
     static BOA_TO_V8_FOR_IN_EPOCH: Cell<u32> = const { Cell::new(1) };
@@ -925,6 +927,16 @@ fn clear_instanceof_cache_slot(slot: u32) {
 #[inline]
 pub(crate) fn boa_to_v8_epoch() -> u32 {
     BOA_TO_V8_EPOCH.with(Cell::get)
+}
+
+#[inline]
+fn bump_v8_ctor_cache_epoch() {
+    V8_CTOR_CACHE_EPOCH.with(|c| {
+        let next = c.get().wrapping_add(1);
+        let v = if next == 0 { 1 } else { next };
+        c.set(v);
+        BRIDGE_PLAN_BUF[PLAN_WORD_V8_EPOCH].store(v, Ordering::Relaxed);
+    });
 }
 
 #[inline]
@@ -1205,6 +1217,7 @@ fn reset_lease_epochs(state: u16) {
     proto_method_pack_cache_clear();
     if state & (BOA_STATE_VALUE | BOA_STATE_IDX | BOA_STATE_STRINGS) != 0 {
         BOA_TO_V8_EPOCH.with(bump_epoch);
+        bump_v8_ctor_cache_epoch();
         if state & BOA_STATE_STRINGS != 0 {
             BOA_LEASE_STRINGS.with(|cell| cell.borrow_mut().clear());
         }
@@ -1236,6 +1249,7 @@ pub(crate) fn invalidate_value_leases() {
             prop_lease_record_negative(slot, key_id, false);
         }
         BOA_TO_V8_EPOCH.with(bump_epoch);
+        bump_v8_ctor_cache_epoch();
         if state & BOA_STATE_STRINGS != 0 {
             BOA_LEASE_STRINGS.with(|cell| cell.borrow_mut().clear());
         }
@@ -1284,6 +1298,7 @@ fn invalidate_has_leases() {
 
 #[inline]
 pub(crate) fn invalidate_proto_cache() {
+    bump_v8_ctor_cache_epoch();
     if proto_leases_live() {
         BOA_TO_V8_PROTO_EPOCH.with(bump_epoch);
         BOA_TO_V8_NEG_EPOCH.with(bump_epoch);
@@ -3458,6 +3473,9 @@ fn with_context_inner<const KEEP_LEASE: bool, R>(f: impl FnOnce(&mut Context) ->
     let result = f(ctx);
     sync_plan_math_ok(ctx);
     let exiting_to_v8 = ENTRY.with(|cell| cell.get().depth == 1);
+    if exiting_to_v8 {
+        bump_v8_ctor_cache_epoch();
+    }
     if KEEP_LEASE && !exiting_to_v8 {
         let state = boa_state();
         if guard.for_in_live || state & BOA_STATE_ENUM != 0 {
@@ -10348,6 +10366,7 @@ fn cancel_construct_reservation(handle: u64, weak: u64) {
 }
 
 fn record_construct_pack_and_hint(pre_slot: u32, ctor_slot: u32) {
+    BOA_TO_V8_STATE.with(|c| c.set(c.get() | BOA_STATE_LIVE | BOA_STATE_VALUE));
     let epoch = boa_to_v8_epoch();
     if epoch == 0 {
         return;
@@ -10452,6 +10471,10 @@ fn host_trap_construct(
                 let pre_weak_f = pre_weak as f64;
                 BRIDGE_RET_META[V8_CONSTRUCT_WORD].store(0, Ordering::Relaxed);
                 sync_plan_math_ok(ctx);
+                if BRIDGE_PLAN_BUF[PLAN_WORD_V8_EPOCH].load(Ordering::Relaxed) == 0 {
+                    BRIDGE_PLAN_BUF[PLAN_WORD_V8_EPOCH]
+                        .store(V8_CTOR_CACHE_EPOCH.with(Cell::get), Ordering::Relaxed);
+                }
                 let (v, ran) = with_v8_flag(ctx, || match args.len() {
                     0 => __ks_v8_construct_s0(slot, pre_slot, pre_weak_f),
                     1 => __ks_v8_construct_s1(slot, tags, nums[0], pre_slot, pre_weak_f),

@@ -831,6 +831,13 @@ const __ksV8ProtoMethodHint = new __ksWeakMapCtor();
 const __ksV8PureCtor = new __ksWeakMapCtor();
 let __ksPureProto = null;
 let __ksPureKeys = null;
+let __ksPureCtorSlot = 0;
+let __ksPureCtorEpoch = 0;
+let __ksPureCtorKeys = null;
+let __ksPureCtorKeyIds = null;
+let __ksPureCtorHintKeyId = 0;
+let __ksPureCtorHintPlanId = 0;
+let __ksPureCtorProbeFirst = 0;
 let __ksV8PlanSeq = 0;
 function __ks_bridge_set_intrinsic_protos(protos) {
   __ksIntrinsicProtos = protos;
@@ -888,6 +895,7 @@ function __ks_v8_hint_reset() {
 }
 function __ks_v8_mirror_set(slot, v) {
   slot = slot >>> 0;
+  if (slot === __ksPureCtorSlot) __ksPureCtorEpoch = 0;
   __ksV8MirrorGenBump(slot);
   __ksMirrorDesc.value = v;
   __ksReflectDefine(__ksV8Mirror, slot, __ksMirrorDesc);
@@ -896,16 +904,19 @@ function __ks_v8_mirror_set(slot, v) {
   return __ksV8ProtoObjs.has(v);
 }
 function __ks_v8_mirror_del(slot) {
+  if ((slot >>> 0) === __ksPureCtorSlot) __ksPureCtorEpoch = 0;
   __ks_v8_mirror_set(slot, undefined);
 }
 function __ks_v8_mirror_clear() {
   __ksV8Mirror.length = 0;
   __ksV8PropHints.clear();
+  __ksPureCtorEpoch = 0;
 }
 const __ksBoaKeys = [undefined];
 const __ksBoaKeyDesc = { value: undefined, writable: true, enumerable: true, configurable: true };
 const __ksBoaKeyIds = __ksPrivMapNew();
 function __ks_v8_key_set(id, key) {
+  if (__ksPureCtorEpoch !== 0) __ksPureCtorEpoch = 0;
   __ksBoaKeyDesc.value = key;
   __ksReflectDefine(__ksBoaKeys, id, __ksBoaKeyDesc);
   if (typeof key === "string") {
@@ -4715,7 +4726,53 @@ function __ksCheckPureCtor(ctor) {
   __ksPureKeys = keys;
   return true;
 }
-function __ksConstructPureResult(v, proto, keys, preSlot, preWeak) {
+function __ksConstructPureCached(slot, v, preSlot, preWeak) {
+  if (v === null || typeof v !== "object") {
+    __ksPureCtorEpoch = 0;
+    return __ksConstructHotResult(v, preSlot, preWeak);
+  }
+  const pb = __ksPlanBufIndex();
+  const mem = getUint32ArrayMemory0();
+  if (pb < 0 || pb + 20 >= mem.length) return __ksConstructHotResult(v, preSlot, preWeak);
+  __ks_v8_mirror_set(preSlot >>> 0, v);
+  __ksV8BoaCache.set(v, preWeak);
+  const keys = __ksPureCtorKeys;
+  const keyIds = __ksPureCtorKeyIds;
+  let propCount = 0;
+  for (let i = 0; i < keys.length; i++) {
+    const kid = keyIds[i];
+    if (kid === 0) continue;
+    const val = v[keys[i]];
+    let tag = 0;
+    if (val === undefined) tag = 0;
+    else if (val === null) tag = 1;
+    else if (val === false) tag = 2;
+    else if (val === true) tag = 3;
+    else if (typeof val === "number") tag = 4;
+    else continue;
+    const base = pb + 4 + propCount * 4;
+    mem[base] = kid >>> 0;
+    mem[base + 1] = ((7 << 8) | tag) >>> 0;
+    if (tag === 4) {
+      __ksF64Bits[0] = val;
+      mem[base + 2] = __ksF64Words[0] >>> 0;
+      mem[base + 3] = __ksF64Words[1] >>> 0;
+    } else {
+      mem[base + 2] = 0;
+      mem[base + 3] = 0;
+    }
+    propCount += 1;
+  }
+  mem[pb] = propCount >>> 0;
+  mem[pb + 1] = __ksPureCtorHintKeyId >>> 0;
+  mem[pb + 2] = __ksPureCtorHintPlanId >>> 0;
+  mem[pb + 3] = __ksPureCtorProbeFirst >>> 0;
+  const meta = __ksMetaIdx();
+  mem[meta + 4] = 0;
+  mem[meta + 9] = 5;
+  return v;
+}
+function __ksConstructPureResult(slot, v, proto, keys, preSlot, preWeak) {
   __ksPureProto = null;
   __ksPureKeys = null;
   if (
@@ -4733,12 +4790,15 @@ function __ksConstructPureResult(v, proto, keys, preSlot, preWeak) {
   const pb = __ksPlanBufIndex();
   const mem = getUint32ArrayMemory0();
   if (pb < 0 || pb + 20 >= mem.length) return __ksConstructHotResult(v, preSlot, preWeak);
+  const v8Epoch = pb + 174 < mem.length ? mem[pb + 174] >>> 0 : 0;
+  const keyIds = v8Epoch !== 0 ? [] : null;
   __ks_v8_mirror_set(preSlot >>> 0, v);
   __ksV8BoaCache.set(v, preWeak);
   let propCount = 0;
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
     const kid = __ksBoaKeyIds.get(k);
+    if (keyIds !== null) keyIds[i] = kid === undefined ? 0 : kid >>> 0;
     if (kid === undefined) continue;
     const val = v[k];
     let tag = 0;
@@ -4795,6 +4855,15 @@ function __ksConstructPureResult(v, proto, keys, preSlot, preWeak) {
   mem[pb + 1] = hintKeyId >>> 0;
   mem[pb + 2] = hintPlanId >>> 0;
   mem[pb + 3] = probeFirst;
+  if (v8Epoch !== 0) {
+    __ksPureCtorSlot = slot >>> 0;
+    __ksPureCtorEpoch = v8Epoch;
+    __ksPureCtorKeys = keys;
+    __ksPureCtorKeyIds = keyIds;
+    __ksPureCtorHintKeyId = hintKeyId >>> 0;
+    __ksPureCtorHintPlanId = hintPlanId >>> 0;
+    __ksPureCtorProbeFirst = probeFirst >>> 0;
+  }
   const meta = __ksMetaIdx();
   mem[meta + 4] = 0;
   mem[meta + 9] = 5;
@@ -5458,6 +5527,7 @@ function __ks_v8_probe_fn_plan(slot, keyId, mode) {
   const cached = __ksDirectCall(__ksWmGet, __ksV8FnPlanId, fn);
   if (cached !== undefined) {
     if (hop1 && cached > 0) {
+      __ksPureCtorEpoch = 0;
       __ksDirectCall(__ksWmSet, __ksV8ProtoMethodHint, cur, {
         keyId,
         planId: cached | 0,
@@ -5493,6 +5563,7 @@ function __ks_v8_probe_fn_plan(slot, keyId, mode) {
   const id = ++__ksV8PlanSeq;
   __ksDirectCall(__ksWmSet, __ksV8FnPlanId, fn, id);
   if (hop1) {
+    __ksPureCtorEpoch = 0;
     __ksDirectCall(__ksWmSet, __ksV8ProtoMethodHint, cur, { keyId, planId: id });
   }
   return -id;
@@ -6314,8 +6385,22 @@ function __ksConstructDone(v, preSlot, preWeak) {
 }
 function __ks_v8_construct_s0(slot, preSlot, preWeak) {
   try {
-    const ctor = __ksV8Mirror[slot >>> 0];
+    const s = slot >>> 0;
+    const ctor = __ksV8Mirror[s];
     if (preSlot === undefined) return __ksConstructDone(new ctor(), preSlot, preWeak);
+    const pb = __ksPlanBufIndex();
+    const mem = getUint32ArrayMemory0();
+    if (
+      s === __ksPureCtorSlot &&
+      __ksPureCtorEpoch !== 0 &&
+      pb >= 0 &&
+      pb + 174 < mem.length &&
+      (mem[pb + 174] >>> 0) === __ksPureCtorEpoch
+    ) {
+      const v = new ctor();
+      if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
+      return __ksConstructPureCached(s, v, preSlot, preWeak);
+    }
     const isPure = __ksCheckPureCtor(ctor);
     const pureProto = isPure ? __ksPureProto : null;
     const pureKeys = isPure ? __ksPureKeys : null;
@@ -6323,7 +6408,7 @@ function __ks_v8_construct_s0(slot, preSlot, preWeak) {
     __ksPureKeys = null;
     const v = new ctor();
     if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
-    if (isPure) return __ksConstructPureResult(v, pureProto, pureKeys, preSlot, preWeak);
+    if (isPure) return __ksConstructPureResult(s, v, pureProto, pureKeys, preSlot, preWeak);
     return __ksConstructHotResult(v, preSlot, preWeak);
   } catch (e) {
     return __ksConstructThrew(e, preSlot);
@@ -6332,7 +6417,21 @@ function __ks_v8_construct_s0(slot, preSlot, preWeak) {
 function __ks_v8_construct_s1(slot, tags, n0, preSlot, preWeak) {
   if ((tags & 15) === 4) {
     try {
-      const ctor = __ksV8Mirror[slot >>> 0];
+      const s = slot >>> 0;
+      const ctor = __ksV8Mirror[s];
+      if (preSlot !== undefined) {
+        const pb = __ksPlanBufIndex();
+        const mem = getUint32ArrayMemory0();
+        if (
+          s === __ksPureCtorSlot &&
+          __ksPureCtorEpoch !== 0 &&
+          pb >= 0 &&
+          pb + 174 < mem.length &&
+          (mem[pb + 174] >>> 0) === __ksPureCtorEpoch
+        ) {
+          return __ksConstructPureCached(s, new ctor(n0), preSlot, preWeak);
+        }
+      }
       const isPure = preSlot === undefined ? false : __ksCheckPureCtor(ctor);
       const pureProto = isPure ? __ksPureProto : null;
       const pureKeys = isPure ? __ksPureKeys : null;
@@ -6340,7 +6439,7 @@ function __ks_v8_construct_s1(slot, tags, n0, preSlot, preWeak) {
       __ksPureKeys = null;
       const v = new ctor(n0);
       if (preSlot === undefined) return __ksHostRet(v);
-      if (isPure) return __ksConstructPureResult(v, pureProto, pureKeys, preSlot, preWeak);
+      if (isPure) return __ksConstructPureResult(s, v, pureProto, pureKeys, preSlot, preWeak);
       return __ksConstructHotResult(v, preSlot, preWeak);
     } catch (e) {
       return __ksConstructThrew(e, preSlot);
@@ -6360,7 +6459,21 @@ function __ks_v8_construct_s1(slot, tags, n0, preSlot, preWeak) {
 function __ks_v8_construct_s2(slot, tags, n0, n1, preSlot, preWeak) {
   if (tags === 68) {
     try {
-      const ctor = __ksV8Mirror[slot >>> 0];
+      const s = slot >>> 0;
+      const ctor = __ksV8Mirror[s];
+      if (preSlot !== undefined) {
+        const pb = __ksPlanBufIndex();
+        const mem = getUint32ArrayMemory0();
+        if (
+          s === __ksPureCtorSlot &&
+          __ksPureCtorEpoch !== 0 &&
+          pb >= 0 &&
+          pb + 174 < mem.length &&
+          (mem[pb + 174] >>> 0) === __ksPureCtorEpoch
+        ) {
+          return __ksConstructPureCached(s, new ctor(n0, n1), preSlot, preWeak);
+        }
+      }
       const isPure = preSlot === undefined ? false : __ksCheckPureCtor(ctor);
       const pureProto = isPure ? __ksPureProto : null;
       const pureKeys = isPure ? __ksPureKeys : null;
@@ -6368,7 +6481,7 @@ function __ks_v8_construct_s2(slot, tags, n0, n1, preSlot, preWeak) {
       __ksPureKeys = null;
       const v = new ctor(n0, n1);
       if (preSlot === undefined) return __ksHostRet(v);
-      if (isPure) return __ksConstructPureResult(v, pureProto, pureKeys, preSlot, preWeak);
+      if (isPure) return __ksConstructPureResult(s, v, pureProto, pureKeys, preSlot, preWeak);
       return __ksConstructHotResult(v, preSlot, preWeak);
     } catch (e) {
       return __ksConstructThrew(e, preSlot);
@@ -6392,7 +6505,21 @@ function __ks_v8_construct_s2(slot, tags, n0, n1, preSlot, preWeak) {
 function __ks_v8_construct_s3(slot, tags, n0, n1, n2, preSlot, preWeak) {
   if (tags === 1092) {
     try {
-      const ctor = __ksV8Mirror[slot >>> 0];
+      const s = slot >>> 0;
+      const ctor = __ksV8Mirror[s];
+      if (preSlot !== undefined) {
+        const pb = __ksPlanBufIndex();
+        const mem = getUint32ArrayMemory0();
+        if (
+          s === __ksPureCtorSlot &&
+          __ksPureCtorEpoch !== 0 &&
+          pb >= 0 &&
+          pb + 174 < mem.length &&
+          (mem[pb + 174] >>> 0) === __ksPureCtorEpoch
+        ) {
+          return __ksConstructPureCached(s, new ctor(n0, n1, n2), preSlot, preWeak);
+        }
+      }
       const isPure = preSlot === undefined ? false : __ksCheckPureCtor(ctor);
       const pureProto = isPure ? __ksPureProto : null;
       const pureKeys = isPure ? __ksPureKeys : null;
@@ -6400,7 +6527,7 @@ function __ks_v8_construct_s3(slot, tags, n0, n1, n2, preSlot, preWeak) {
       __ksPureKeys = null;
       const v = new ctor(n0, n1, n2);
       if (preSlot === undefined) return __ksHostRet(v);
-      if (isPure) return __ksConstructPureResult(v, pureProto, pureKeys, preSlot, preWeak);
+      if (isPure) return __ksConstructPureResult(s, v, pureProto, pureKeys, preSlot, preWeak);
       return __ksConstructHotResult(v, preSlot, preWeak);
     } catch (e) {
       return __ksConstructThrew(e, preSlot);

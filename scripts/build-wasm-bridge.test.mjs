@@ -20,6 +20,7 @@ const LEASE_EPOCH_IDX = HOST_META_IDX + 6;
 const PREHYDRATE_BYTE_OFFSET = 640;
 const PREHYDRATE_IDX = PREHYDRATE_BYTE_OFFSET / 4;
 const U32 = 4294967296;
+const PLAN_BUF_WORDS = 175;
 
 function setLeaseFlags(state, flags) {
   state.memory[LEASE_FLAGS_IDX] = flags;
@@ -230,6 +231,7 @@ function loadBridgePreamble(options = {}) {
       constructS3: () => 0,
     },
   };
+  assert.ok((state.planOffset >>> 2) + PLAN_BUF_WORDS <= state.memory.length);
   const stub = (name) => (...args) => {
     state.calls.push({ name, args });
     return state.fns[name](...args);
@@ -6039,6 +6041,225 @@ test("pure constructor cache revalidates mutated prototypes and non-numeric args
   } finally {
     if (originalDesc) Reflect.defineProperty(globalThis, "Proxy", originalDesc);
   }
+});
+
+test("pure constructor epoch cache hits pack props with zero descriptor probes", () => {
+  const origGopd = Reflect.getOwnPropertyDescriptor;
+  let gopdCalls = 0;
+  Reflect.getOwnPropertyDescriptor = function (obj, key) {
+    gopdCalls += 1;
+    return origGopd(obj, key);
+  };
+  let loaded;
+  let state;
+  try {
+    loaded = loadBridgePreamble({
+      ascii: true,
+      rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+    });
+  } finally {
+    Reflect.getOwnPropertyDescriptor = origGopd;
+  }
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_tramp_shims();
+  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_v8_key_set(1, "a");
+  env.__ks_v8_key_set(2, "b");
+  env.__ks_v8_key_set(3, "total");
+  class V8Class {
+    constructor(a, b) {
+      this.a = a;
+      this.b = b;
+    }
+    total() {
+      return (this.a * 3 + this.b * 7) | 0;
+    }
+  }
+  env.__ks_v8_mirror_set(1, V8Class);
+  const base = state.planOffset >>> 2;
+  assert.ok(base + 174 < state.memory.length);
+  state.memory[base + 174] = 7;
+  gopdCalls = 0;
+  const first = env.__ks_v8_construct_s2(1, 68, 10, 20, 3, 2 * U32 + 5);
+  assert.ok(first instanceof V8Class);
+  assert.equal(first.total(), 170);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+  assert.ok(gopdCalls > 0);
+  const aBits = f64Words(10);
+  const bBits = f64Words(20);
+  assert.equal(state.memory[base], 2);
+  assert.equal(state.memory[base + 1], 0);
+  assert.equal(state.memory[base + 2], 0);
+  assert.equal(state.memory[base + 3], 1);
+  assert.equal(state.memory[base + 4], 1);
+  assert.equal(state.memory[base + 5], (7 << 8) | 4);
+  assert.equal(state.memory[base + 6], aBits[0]);
+  assert.equal(state.memory[base + 7], aBits[1]);
+  assert.equal(state.memory[base + 8], 2);
+  assert.equal(state.memory[base + 9], (7 << 8) | 4);
+  assert.equal(state.memory[base + 10], bBits[0]);
+  assert.equal(state.memory[base + 11], bBits[1]);
+
+  gopdCalls = 0;
+  const second = env.__ks_v8_construct_s2(1, 68, 3, 4, 4, 2 * U32 + 6);
+  assert.ok(second instanceof V8Class);
+  assert.equal(second.a, 3);
+  assert.equal(second.b, 4);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+  assert.equal(gopdCalls, 0);
+  const a2Bits = f64Words(3);
+  const b2Bits = f64Words(4);
+  assert.equal(state.memory[base], 2);
+  assert.equal(state.memory[base + 1], 0);
+  assert.equal(state.memory[base + 2], 0);
+  assert.equal(state.memory[base + 3], 1);
+  assert.equal(state.memory[base + 4], 1);
+  assert.equal(state.memory[base + 5], (7 << 8) | 4);
+  assert.equal(state.memory[base + 6], a2Bits[0]);
+  assert.equal(state.memory[base + 7], a2Bits[1]);
+  assert.equal(state.memory[base + 8], 2);
+  assert.equal(state.memory[base + 9], (7 << 8) | 4);
+  assert.equal(state.memory[base + 10], b2Bits[0]);
+  assert.equal(state.memory[base + 11], b2Bits[1]);
+
+  let setterCalls = 0;
+  Object.defineProperty(V8Class.prototype, "a", {
+    configurable: true,
+    set(v) {
+      setterCalls += 1;
+      assert.equal(v, 5);
+    },
+  });
+  state.memory[base + 174] = 8;
+  const third = env.__ks_v8_construct_s2(1, 68, 5, 6, 5, 2 * U32 + 7);
+  assert.ok(third instanceof V8Class);
+  assert.equal(third.a, undefined);
+  assert.equal(third.b, 6);
+  assert.equal(setterCalls, 1);
+  assert.notEqual(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 1);
+});
+
+test("pure constructor epoch cache invalidates on mirror slot overwrite within same epoch", () => {
+  let state;
+  const loaded = loadBridgePreamble({
+    ascii: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_tramp_shims();
+  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_v8_key_set(1, "a");
+  env.__ks_v8_key_set(2, "b");
+  class First {
+    constructor(a, b) {
+      this.a = a;
+      this.b = b;
+    }
+  }
+  env.__ks_v8_mirror_set(1, First);
+  const base = state.planOffset >>> 2;
+  state.memory[base + 174] = 7;
+  const first = env.__ks_v8_construct_s2(1, 68, 1, 2, 3, 2 * U32 + 5);
+  assert.equal(first.a, 1);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  const cached = env.__ks_v8_construct_s2(1, 68, 3, 4, 4, 2 * U32 + 6);
+  assert.equal(cached.a, 3);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+
+  let setterCalls = 0;
+  class Other {
+    constructor(a, b) {
+      this.a = a;
+      this.b = b;
+    }
+  }
+  Object.defineProperty(Other.prototype, "b", {
+    configurable: true,
+    set(v) {
+      setterCalls += 1;
+      assert.equal(v, 6);
+    },
+  });
+  env.__ks_v8_mirror_set(1, Other);
+  const other = env.__ks_v8_construct_s2(1, 68, 5, 6, 5, 2 * U32 + 7);
+  assert.ok(other instanceof Other);
+  assert.equal(other.a, 5);
+  assert.equal(other.b, undefined);
+  assert.equal(setterCalls, 1);
+  assert.notEqual(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 1);
+});
+
+test("pure constructor epoch cache invalidates on prototype method hint", () => {
+  const origGopd = Reflect.getOwnPropertyDescriptor;
+  let gopdCalls = 0;
+  Reflect.getOwnPropertyDescriptor = function (obj, key) {
+    gopdCalls += 1;
+    return origGopd(obj, key);
+  };
+  let loaded;
+  let state;
+  try {
+    loaded = loadBridgePreamble({
+      ascii: true,
+      rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+    });
+  } finally {
+    Reflect.getOwnPropertyDescriptor = origGopd;
+  }
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_tramp_shims();
+  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_v8_key_set(1, "a");
+  env.__ks_v8_key_set(2, "b");
+  env.__ks_v8_key_set(3, "total");
+  class V8Class {
+    constructor(a, b) {
+      this.a = a;
+      this.b = b;
+    }
+    total() {
+      return (this.a * 3 + this.b * 7) | 0;
+    }
+  }
+  env.__ks_v8_mirror_set(1, V8Class);
+  const base = state.planOffset >>> 2;
+  state.memory[base + 174] = 7;
+  const first = env.__ks_v8_construct_s2(1, 68, 10, 20, 3, 2 * U32 + 5);
+  assert.equal(first.total(), 170);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[base + 1], 0);
+  assert.equal(state.memory[base + 2], 0);
+  assert.equal(state.memory[base + 3], 1);
+  assert.equal(env.__ks_v8_probe_fn_plan(3, 3, 0), -1);
+
+  gopdCalls = 0;
+  const second = env.__ks_v8_construct_s2(1, 68, 3, 4, 4, 2 * U32 + 6);
+  assert.ok(second instanceof V8Class);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+  assert.equal(state.memory[base + 1], 3);
+  assert.equal(state.memory[base + 2], 1);
+  assert.equal(state.memory[base + 3], 0);
+  assert.ok(gopdCalls > 0);
+
+  gopdCalls = 0;
+  const third = env.__ks_v8_construct_s2(1, 68, 5, 6, 5, 2 * U32 + 7);
+  assert.ok(third instanceof V8Class);
+  assert.equal(third.a, 5);
+  assert.equal(third.b, 6);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+  assert.equal(state.memory[base + 1], 3);
+  assert.equal(state.memory[base + 2], 1);
+  assert.equal(state.memory[base + 3], 0);
+  assert.equal(gopdCalls, 0);
 });
 
 test("new Boa hydration serves inherited methods without a crossing and expires on mutation", () => {
