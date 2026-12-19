@@ -176,8 +176,14 @@ pub fn ks_bridge_plan_buf_ptr() -> usize {
 
 /// Export a verified SmallScalarPlan for a bridged Boa function into the plan buffer.
 #[wasm_bindgen]
-pub fn ks_bridge_export_fn_plan(fn_handle: f64) -> u32 {
-    super::boa_bridge::bridge_export_fn_plan(fn_handle)
+pub fn ks_bridge_export_fn_plan(fn_handle: f64, recv_handle: f64) -> u32 {
+    super::boa_bridge::bridge_export_fn_plan(fn_handle, recv_handle)
+}
+
+/// Register a newly interned JS bridge key id from an existing Boa key id.
+#[wasm_bindgen]
+pub fn ks_bridge_register_boa_key(js_key_id: u32, boa_key_id: u32) {
+    super::boa_bridge::bridge_register_boa_key(js_key_id, boa_key_id);
 }
 
 /// Export a verified SmallScalarPlan for a bridged Boa object's own accessor into the plan buffer.

@@ -28,7 +28,7 @@ use boa_engine::{
     vm::{
         small_scalar::{
             SmallCallOutcome, EXPORT_PLAN_MUTATES_STATE, EXPORT_PLAN_USES_ENV_OBJ,
-            EXPORT_PLAN_USES_THIS, MAX_EXPORT_PLAN_PROPS,
+            EXPORT_PLAN_USES_MATH, EXPORT_PLAN_USES_THIS, MAX_EXPORT_PLAN_PROPS,
         },
         ExportedSmallPlan,
     },
@@ -533,6 +533,8 @@ const PLAN_ENV_PROP_STRIDE: usize = 4;
 const PLAN_STR_CONSTS_BASE: usize = 90;
 const PLAN_STR_CONST_STRIDE: usize = 20;
 const PLAN_STR_CONST_MAX_BYTES: usize = 64;
+const PLAN_WORD_EPOCH: usize = 170;
+const PLAN_WORD_MATH_OK: usize = 171;
 static BRIDGE_PLAN_BUF: [AtomicU32; PLAN_BUF_WORDS] =
     [const { AtomicU32::new(0) }; PLAN_BUF_WORDS];
 
@@ -545,12 +547,38 @@ const _: () = assert!(
 const _: () = assert!(PLAN_STR_CONST_MAX_BYTES <= (PLAN_STR_CONST_STRIDE - 1) * 4);
 
 pub(crate) fn bridge_plan_buf_ptr() -> usize {
+    let _ = BRIDGE_PLAN_BUF[PLAN_WORD_EPOCH].compare_exchange(
+        0,
+        1,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+    let _ = BRIDGE_PLAN_BUF[PLAN_WORD_MATH_OK].compare_exchange(
+        0,
+        1,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
     BRIDGE_PLAN_BUF.as_ptr() as usize
 }
 
 #[inline]
 fn plan_buf_put(word: usize, value: u32) {
     BRIDGE_PLAN_BUF[word].store(value, Ordering::Relaxed);
+}
+
+thread_local! {
+    static HAS_EXPORTED_MATH_PLAN: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+pub(crate) fn sync_plan_math_ok(ctx: &Context) {
+    if HAS_EXPORTED_MATH_PLAN.with(Cell::get) {
+        BRIDGE_PLAN_BUF[PLAN_WORD_MATH_OK].store(
+            u32::from(boa_engine::vm::ks_math_imul_pristine(ctx)),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 #[inline]
@@ -685,6 +713,16 @@ fn bump_lease_epoch() {
     } else {
         BRIDGE_RET_META[V8_LEASE_EPOCH_WORD].store(next, Ordering::Relaxed);
         clear_v8_leased_key_bloom();
+    }
+}
+
+#[inline]
+fn bump_plan_epoch() {
+    let next = BRIDGE_PLAN_BUF[PLAN_WORD_EPOCH]
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
+    if next == 0 {
+        BRIDGE_PLAN_BUF[PLAN_WORD_EPOCH].store(1, Ordering::Relaxed);
     }
 }
 
@@ -2144,6 +2182,7 @@ fn with_context_inner<const KEEP_LEASE: bool, R>(f: impl FnOnce(&mut Context) ->
         flush_pending_and_bump_epoch_chaperoned(ctx);
     }
     let result = f(ctx);
+    sync_plan_math_ok(ctx);
     if KEEP_LEASE {
         let state = boa_state();
         if guard.for_in_live || state & BOA_STATE_ENUM != 0 {
@@ -2238,6 +2277,7 @@ pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
         }
         let r = {
             let _g = set_context_ptr(ctx as *mut Context);
+            sync_plan_math_ok(ctx);
             let r = f();
             if lease_state() != 0 {
                 flush_pending_and_bump_epoch();
@@ -2260,6 +2300,7 @@ pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
     } else {
         bump_for_in(state);
     }
+    sync_plan_math_ok(ctx);
     let r = with_v8_lease_core(ctx, f);
     let post = boa_state();
     let non_live = post & !(BOA_STATE_LIVE | BOA_STATE_NEG);
@@ -4025,6 +4066,7 @@ fn invalidate_plan_env_weak(o: &JsObject) {
         HAS_PLAN_ENV_WEAKS.with(|c| c.set(false));
     }
     if matched {
+        bump_plan_epoch();
         bump_lease_epoch();
     }
 }
@@ -11942,33 +11984,6 @@ fn apply_small_plan_mutation(
     }
 }
 
-// A pure small plan, or a scoped write to unleased keys, leaves V8 leases clean.
-#[inline]
-fn small_plan_leases_clean(
-    mutated: bool,
-    scoped: bool,
-    keys: &[Option<JsString>; 2],
-    ctx: &mut Context,
-) -> bool {
-    if !mutated {
-        return true;
-    }
-    if scoped {
-        let state = lease_state();
-        if state == 0
-            || (state & V8_LEASE_DIRTY == 0
-                && !keys
-                    .iter()
-                    .flatten()
-                    .any(|key| v8_lease_key_maybe_live(state, key)))
-        {
-            return true;
-        }
-    }
-    apply_small_plan_mutation(mutated, scoped, keys, ctx);
-    false
-}
-
 #[inline]
 fn finish_small_plan_hit(
     value: BoaValue,
@@ -13690,6 +13705,30 @@ fn store_bridge_key(key_id: u32, key: &JsValue) -> PropertyKey {
     pk
 }
 
+pub(crate) fn bridge_register_boa_key(js_key_id: u32, boa_key_id: u32) {
+    let idx = js_key_id as usize;
+    if js_key_id == 0 || idx > BRIDGE_KEY_MAX as usize || boa_key_id == 0 {
+        return;
+    }
+    let Some(name) = boa_key_string_by_id(boa_key_id) else {
+        return;
+    };
+    if name.is_empty() {
+        return;
+    }
+    let pk = PropertyKey::from(name.clone());
+    BRIDGE_KEY_TABLE.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.len() <= idx {
+            t.resize(idx + 1, None);
+        }
+        t[idx] = Some(pk);
+    });
+    BRIDGE_KEY_NAMES.with(|m| {
+        m.borrow_mut().insert(name, js_key_id);
+    });
+}
+
 fn resolve_bridge_key(key_id: u32, is_new: bool, key: &JsValue, ctx: &mut Context) -> PropertyKey {
     if key_id > 0 {
         if is_new {
@@ -13931,19 +13970,17 @@ fn finish_accessor_get(
                 |_| Some(BoaValue::from(o.clone())),
                 &mut mutation_keys,
             ) {
-                let clean = small_plan_leases_clean(mutated, scoped, &mutation_keys, ctx);
-                let flags = if clean {
-                    V8_LEASE_ACCESSOR | V8_LEASE_CLEAN
-                } else {
-                    V8_LEASE_ACCESSOR
-                };
+                apply_small_plan_mutation(mutated, scoped, &mutation_keys, ctx);
                 let out = match value.variant() {
                     JsVariant::Integer32(i) => f64::from(i),
                     JsVariant::Float64(r) if !r.is_nan() => r,
                     JsVariant::String(s) => finish_string_ret(&s),
                     _ => finish_v8_ret_get_value(&value, false, handle, ctx),
                 };
-                BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(flags, Ordering::Relaxed);
+                BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(
+                    V8_LEASE_ACCESSOR | V8_LEASE_CLEAN,
+                    Ordering::Relaxed,
+                );
                 return out;
             }
         }
@@ -13981,13 +14018,8 @@ fn finish_accessor_set(
                 |_| Some(BoaValue::from(o.clone())),
                 &mut mutation_keys,
             ) {
-                let clean = small_plan_leases_clean(mutated, scoped, &mutation_keys, ctx);
-                let flags = if clean {
-                    V8_LEASE_ACCESSOR | V8_LEASE_CLEAN
-                } else {
-                    V8_LEASE_ACCESSOR
-                };
-                return Ok((true, flags));
+                apply_small_plan_mutation(mutated, scoped, &mutation_keys, ctx);
+                return Ok((true, V8_LEASE_ACCESSOR | V8_LEASE_CLEAN));
             }
         }
     }
@@ -16698,7 +16730,7 @@ pub(crate) fn install_realm_bridge(v8_global: JsValue, ctx: &mut Context) -> u64
 const EXPORT_PLAN_HAS_ENV_PROPS: u32 = 16;
 
 #[inline(never)]
-fn write_exported_plan(plan: &ExportedSmallPlan, ctx: &mut Context) -> bool {
+fn write_exported_plan(plan: &ExportedSmallPlan, recv_handle: u64, ctx: &mut Context) -> bool {
     let prop_count = usize::from(plan.prop_count);
     if prop_count > MAX_EXPORT_PLAN_PROPS
         || prop_count > plan.prop_names.len()
@@ -16772,6 +16804,44 @@ fn write_exported_plan(plan: &ExportedSmallPlan, ctx: &mut Context) -> bool {
         if env_prop_count > 0 {
             flags |= EXPORT_PLAN_HAS_ENV_PROPS;
         }
+    } else if plan.flags & EXPORT_PLAN_USES_THIS != 0 && recv_handle != 0 {
+        if let Some(recv_obj) = get_boa(recv_handle) {
+            if recv_obj.is_ordinary() && own_data_lease_eligible(&recv_obj, ctx) {
+                let mut count = 0usize;
+                for i in 0..prop_count {
+                    if count >= PLAN_ENV_PROPS_MAX {
+                        break;
+                    }
+                    let Some(key_js) = plan.prop_names[i].as_ref() else {
+                        continue;
+                    };
+                    let pk = PropertyKey::from(key_js.clone());
+                    let Some((_, _, _, writable, value)) = recv_obj.ks_own_data_slot(&pk) else {
+                        continue;
+                    };
+                    let Some(key_id) = resolve_boa_key_id(key_js) else {
+                        continue;
+                    };
+                    let flag = if writable { 16 } else { 0 };
+                    let Some((word1, word2, word3)) = encode_prehydrate_value(&value, flag)
+                    else {
+                        continue;
+                    };
+                    let base = PLAN_ENV_PROPS_BASE + count * PLAN_ENV_PROP_STRIDE;
+                    plan_buf_put(base, key_id);
+                    plan_buf_put(base + 1, word1);
+                    plan_buf_put(base + 2, word2);
+                    plan_buf_put(base + 3, word3);
+                    mark_leased_key(key_js);
+                    count += 1;
+                }
+                if count > 0 {
+                    env_handle = recv_handle;
+                    env_prop_count = count as u32;
+                    flags |= EXPORT_PLAN_HAS_ENV_PROPS;
+                }
+            }
+        }
     }
 
     let const_count = usize::from(plan.const_count);
@@ -16806,6 +16876,20 @@ fn write_exported_plan(plan: &ExportedSmallPlan, ctx: &mut Context) -> bool {
         }
     }
 
+    let _ = BRIDGE_PLAN_BUF[PLAN_WORD_EPOCH].compare_exchange(
+        0,
+        1,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+    if plan.flags & EXPORT_PLAN_USES_MATH != 0 {
+        HAS_EXPORTED_MATH_PLAN.with(|c| c.set(true));
+        plan_buf_put(
+            PLAN_WORD_MATH_OK,
+            u32::from(boa_engine::vm::ks_math_imul_pristine(ctx)),
+        );
+    }
+
     plan_buf_put(PLAN_WORD_FLAGS, flags);
     plan_buf_put(
         PLAN_WORD_COUNTS,
@@ -16821,7 +16905,7 @@ fn write_exported_plan(plan: &ExportedSmallPlan, ctx: &mut Context) -> bool {
     true
 }
 
-pub(crate) fn bridge_export_fn_plan(fn_handle: f64) -> u32 {
+pub(crate) fn bridge_export_fn_plan(fn_handle: f64, recv_handle: f64) -> u32 {
     with_context_keep_lease(|ctx| {
         let Some(o) = get_boa(fn_handle as u64) else {
             return 0;
@@ -16829,7 +16913,7 @@ pub(crate) fn bridge_export_fn_plan(fn_handle: f64) -> u32 {
         let Some(plan) = o.ks_export_small_scalar_plan(ctx) else {
             return 0;
         };
-        u32::from(write_exported_plan(&plan, ctx))
+        u32::from(write_exported_plan(&plan, recv_handle as u64, ctx))
     })
     .unwrap_or(0)
 }
@@ -16870,7 +16954,7 @@ pub(crate) fn bridge_export_acc_plan(target_handle: f64, key_id: u32, is_setter:
         let Some(plan) = acc_obj.ks_export_small_scalar_plan(ctx) else {
             return 0;
         };
-        u32::from(write_exported_plan(&plan, ctx))
+        u32::from(write_exported_plan(&plan, 0, ctx))
     })
     .unwrap_or(0)
 }

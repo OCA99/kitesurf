@@ -1087,16 +1087,20 @@ fn eval_page(src: &str, url: Option<&str>) -> Result<JsValue, JsValue> {
     if !ensure_persistent() {
         return Err(JsValue::from_str("kitesurf boa: context init failed"));
     }
-    with_context(|ctx| match ctx.eval_bytes(src.as_bytes(), path) {
-        Ok(v) => {
-            let _ = ctx.run_jobs();
-            let out = crate::js::boa_bridge::boa_to_v8(&v, ctx);
-            maybe_truncate_interner(ctx);
-            Ok(out)
-        }
-        // Hand back a real JS error, not its formatted string: a bridged V8 throw keeps its
-        // class and stack, and a native Boa error becomes an Error object the page can inspect.
-        Err(e) => Err(cdp_throw(&e, ctx)),
+    with_context(|ctx| {
+        let result = match ctx.eval_bytes(src.as_bytes(), path) {
+            Ok(v) => {
+                let _ = ctx.run_jobs();
+                let out = crate::js::boa_bridge::boa_to_v8(&v, ctx);
+                maybe_truncate_interner(ctx);
+                Ok(out)
+            }
+            // Hand back a real JS error, not its formatted string: a bridged V8 throw keeps its
+            // class and stack, and a native Boa error becomes an Error object the page can inspect.
+            Err(e) => Err(cdp_throw(&e, ctx)),
+        };
+        crate::js::boa_bridge::sync_plan_math_ok(ctx);
+        result
     })
     .unwrap_or_else(|| Err(JsValue::from_str("kitesurf boa: context unavailable")))
 }
