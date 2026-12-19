@@ -8626,3 +8626,173 @@ test("v8 revalidate slot gates Math.imul check on bind flag bit", () => {
   assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
   assert.equal(state.memory[okWord], 1);
 });
+
+test("null-prototype mirror, key and string tables ignore numeric prototype setters", () => {
+  const { env } = loadBridgePreamble();
+  const value = { slot: true };
+  let intercepted = 0;
+  const savedArray = Object.getOwnPropertyDescriptor(Array.prototype, "5");
+  const savedObject = Object.getOwnPropertyDescriptor(Object.prototype, "5");
+  try {
+    Object.defineProperty(Array.prototype, "5", {
+      configurable: true,
+      set() {
+        intercepted += 1;
+      },
+    });
+    Object.defineProperty(Object.prototype, "5", {
+      configurable: true,
+      set() {
+        intercepted += 1;
+      },
+    });
+    env.__ks_v8_mirror_set(5, value);
+    env.__ks_v8_key_set(5, "k");
+    env.__ks_v8_str_set(5, "s");
+  } finally {
+    if (savedArray) Object.defineProperty(Array.prototype, "5", savedArray);
+    else delete Array.prototype["5"];
+    if (savedObject) Object.defineProperty(Object.prototype, "5", savedObject);
+    else delete Object.prototype["5"];
+  }
+  assert.equal(intercepted, 0);
+  assert.equal(env.__ksV8Mirror[5], value);
+  assert.equal(env.__ksBoaKeys[5], "k");
+  assert.equal(env.__ksIdToStr[5], "s");
+  assert.equal(Object.getPrototypeOf(env.__ksV8Mirror), null);
+  assert.equal(Object.getPrototypeOf(env.__ksBoaKeys), null);
+  assert.equal(Object.getPrototypeOf(env.__ksIdToStr), null);
+  env.__ks_v8_mirror_clear();
+  assert.equal(env.__ksV8Mirror.length, 0);
+  assert.equal(env.__ksV8Mirror[5], undefined);
+});
+
+test("lease key caches track writes and stay isolated from user descriptors", () => {
+  const { env, state } = loadBridgePreamble();
+  const handle = 51;
+  const shell = targetForHandle(env, handle);
+  const proxy = new Proxy(shell, {
+    get: env.__ksBridgeTrapGet,
+    set: env.__ksBridgeTrapSet,
+    getOwnPropertyDescriptor: env.__ksBridgeTrapGetOwnPropertyDescriptor,
+  });
+  env.__ksOurV8.set(proxy, handle);
+  const keyId = internKeyId(env, "x");
+  let reads = 0;
+  state.fns.shimGetId = () => {
+    reads += 1;
+    setLeaseFlags(state, 1 | 2 | 4 | 8 | 16);
+    return 4;
+  };
+  assert.equal(proxy.x, 4);
+  assert.equal(proxy.x, 4);
+  assert.equal(proxy.x, 4);
+  assert.equal(reads, 1);
+  const lease = env.__ksBoaLease.get(handle);
+  assert.equal(lease.valsByKey.x, 4);
+  assert.equal(lease.flags[keyId], 1 | 4 | 8 | 16 | 32);
+
+  const first = Object.getOwnPropertyDescriptor(proxy, "x");
+  assert.equal(first.value, 4);
+  assert.equal(lease.descsByKey.x.value, 4);
+  first.value = 999;
+  first.writable = false;
+  const second = Object.getOwnPropertyDescriptor(proxy, "x");
+  assert.equal(second.value, 4);
+  assert.equal(second.writable, true);
+  assert.equal(lease.descsByKey.x.value, 4);
+
+  proxy.x = 99;
+  assert.equal(proxy.x, 99);
+  assert.equal(lease.valsByKey.x, 99);
+  assert.equal(lease.descsByKey, null);
+  assert.equal(Object.getOwnPropertyDescriptor(proxy, "x").value, 99);
+
+  proxy.x = undefined;
+  assert.equal(proxy.x, undefined);
+  assert.equal(lease.valsByKey, null);
+  assert.equal(Object.getOwnPropertyDescriptor(proxy, "x").value, undefined);
+
+  proxy.x = 7;
+  assert.equal(proxy.x, 7);
+  assert.equal(Object.getOwnPropertyDescriptor(proxy, "x").value, 7);
+});
+
+test("small plan writes invalidate lease key caches for reads and descriptors", () => {
+  const { env, state } = loadPlanEnv();
+  const envHandle = 3 * U32 + 5;
+  const shell = targetForHandle(env, envHandle);
+  const recv = {};
+  env.__ksOurV8.set(recv, envHandle);
+  env.__ks_v8_key_set(7, "count");
+  const countKey = internKeyId(env, "count");
+  let reads = 0;
+  state.fns.shimGetId = () => {
+    reads += 1;
+    setLeaseFlags(state, 1 | 2 | 4 | 8 | 16);
+    return 7;
+  };
+  assert.equal(env.__ksBridgeTrapGet(shell, "count", recv), 7);
+  assert.equal(env.__ksBridgeTrapGet(shell, "count", recv), 7);
+  assert.equal(env.__ksBridgeTrapGet(shell, "count", recv), 7);
+  assert.equal(reads, 1);
+  const lease = env.__ksBoaLease.get(envHandle);
+  assert.equal(lease.valsByKey.count, 7);
+  const descriptor = env.__ksBridgeTrapGetOwnPropertyDescriptor(shell, "count");
+  assert.equal(descriptor.value, 7);
+  assert.equal(lease.descsByKey.count, descriptor);
+
+  const epoch = state.memory[LEASE_EPOCH_IDX];
+  writeSmallPlan(state, {
+    flags: 4 | 16 | 2,
+    regCount: 2,
+    props: [7],
+    envHandle,
+    steps: [
+      [0, 0, 0, 0],
+      [5, 1, 0, 0],
+      [9, 1, 0, 0],
+      [37, 0, 255, 0],
+    ],
+  });
+  const plan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(plan);
+  assert.equal(
+    env.__ksRunSmallPlan(plan, 0, 9, undefined, undefined, undefined, undefined, 1, epoch),
+    undefined,
+  );
+  assert.equal(lease.vals[countKey], 9);
+  assert.equal(lease.valsByKey, null);
+  assert.equal(lease.descsByKey, null);
+  assert.equal(env.__ksBridgeTrapGet(shell, "count", recv), 9);
+  assert.equal(env.__ksBridgeTrapGetOwnPropertyDescriptor(shell, "count").value, 9);
+});
+
+test("handle unwrap key always returns the handle and never enters key caches", () => {
+  const { env, state } = loadBridgePreamble();
+  const handle = 61;
+  const shell = targetForHandle(env, handle);
+  const recv = {};
+  env.__ksOurV8.set(recv, handle);
+  const magic = "__ks_boa_handle_unwrap_7f2a__";
+  internKeyId(env, "value");
+  state.fns.shimGetId = () => {
+    setLeaseFlags(state, 1 | 2 | 4 | 8 | 16);
+    return 5;
+  };
+  assert.equal(env.__ksBridgeTrapGet(shell, "value", recv), 5);
+  assert.equal(env.__ksBridgeTrapGet(shell, "value", recv), 5);
+  assert.equal(env.__ksBridgeTrapGet(shell, "value", recv), 5);
+  const lease = env.__ksBoaLease.get(handle);
+  assert.equal(lease.valsByKey.value, 5);
+  assert.equal(Object.prototype.hasOwnProperty.call(lease.valsByKey, magic), false);
+  env.__ksBridgeTrapGetOwnPropertyDescriptor(shell, "value");
+  assert.equal(Object.prototype.hasOwnProperty.call(lease.descsByKey, magic), false);
+
+  const magicKeyId = internKeyId(env, magic);
+  lease.flags[magicKeyId] = 1 | 4 | 8 | 16 | 32;
+  lease.vals[magicKeyId] = "shadow";
+  assert.equal(env.__ksBridgeTrapGet(shell, magic, recv), handle);
+  assert.equal(env.__ksBridgeTrapGet(shell, magic, undefined), handle);
+  assert.equal(lease.valsByKey[magic], undefined);
+});
