@@ -3165,8 +3165,10 @@ function __ksTryExportCtorPlan(h) {
     n2: propNames[2] || "",
     n3: propNames[3] || "",
     m0k: methodKeyIds.length > 0 ? methodKeyIds[0] : 0,
+    m0n: methodNames.length > 0 ? methodNames[0] : "",
     m0fn: methodWrappers.length > 0 ? methodWrappers[0] : undefined,
     m1k: methodKeyIds.length > 1 ? methodKeyIds[1] : 0,
+    m1n: methodNames.length > 1 ? methodNames[1] : "",
     m1fn: methodWrappers.length > 1 ? methodWrappers[1] : undefined,
     fast2: fast2Info !== null,
     fast2Arg0: fast2Info !== null ? fast2Info[0] : 0,
@@ -3588,21 +3590,25 @@ function __ksLazyTrapGet(target, key, recv) {
     if (lz.proxyBound === false && recv !== undefined) __ksLazyBindProxy(lz, recv);
     return __ksBridgeTrapGet(target, key, recv);
   }
-  const ours = recv === undefined || __ksOurV8.get(recv) === lz.handle;
+  const self = target[__ksShellSelf];
+  const ours =
+    recv === undefined ||
+    (self !== undefined ? self === recv : __ksOurV8.get(recv) === lz.handle);
   if (key === "__ks_boa_handle_unwrap_7f2a__") {
     return __ksMaterializeLazy(lz, ours ? recv : undefined, target);
   }
   if (typeof key === "string" && ours) {
-    const k = __ksKeyIdObj[key];
-    if (k !== undefined) {
-      const c = lz.ctor;
-      if (k === c.k0 && (lz.mask & 1) !== 0) return lz.v0;
-      if (k === c.k1 && (lz.mask & 2) !== 0) return lz.v1;
-      if (k === c.k2 && (lz.mask & 4) !== 0) return lz.v2;
-      if (k === c.k3 && (lz.mask & 8) !== 0) return lz.v3;
-      if (__ksCtorPlanValid(c)) {
-        if (k === c.m0k) return c.m0fn;
-        if (k === c.m1k) return c.m1fn;
+    const c = lz.ctor;
+    const mask = lz.mask;
+    if (key === c.n0 && (mask & 1) !== 0) return lz.v0;
+    if (key === c.n1 && (mask & 2) !== 0) return lz.v1;
+    if (key === c.n2 && (mask & 4) !== 0) return lz.v2;
+    if (key === c.n3 && (mask & 8) !== 0) return lz.v3;
+    if (__ksCtorPlanValid(c)) {
+      if (key === c.m0n && c.m0k !== 0) return c.m0fn;
+      if (key === c.m1n && c.m1k !== 0) return c.m1fn;
+      const k = __ksKeyIdObj[key];
+      if (k !== undefined) {
         const m = c.methodMap[k];
         if (m !== undefined) return m;
       }
@@ -3618,30 +3624,31 @@ function __ksLazyTrapSet(target, key, val, recv) {
     if (lz.proxyBound === false && recv !== undefined) __ksLazyBindProxy(lz, recv);
     return __ksBridgeTrapSet(target, key, val, recv);
   }
-  const ours = recv === undefined || __ksOurV8.get(recv) === lz.handle;
-  if (typeof key === "string" && ours) {
+  const self = target[__ksShellSelf];
+  const ours =
+    recv === undefined ||
+    (self !== undefined ? self === recv : __ksOurV8.get(recv) === lz.handle);
+  if (typeof key === "string" && ours && key !== "__ks_boa_handle_unwrap_7f2a__") {
     const vt = typeof val;
     if (val === null || val === undefined || vt === "number" || vt === "boolean" ||
         vt === "string") {
-      const k = __ksKeyIdObj[key];
-      if (k !== undefined) {
-        const c = lz.ctor;
-        if (k === c.k0 && (lz.mask & 1) !== 0) {
-          lz.v0 = val;
-          return true;
-        }
-        if (k === c.k1 && (lz.mask & 2) !== 0) {
-          lz.v1 = val;
-          return true;
-        }
-        if (k === c.k2 && (lz.mask & 4) !== 0) {
-          lz.v2 = val;
-          return true;
-        }
-        if (k === c.k3 && (lz.mask & 8) !== 0) {
-          lz.v3 = val;
-          return true;
-        }
+      const c = lz.ctor;
+      const mask = lz.mask;
+      if (key === c.n0 && (mask & 1) !== 0) {
+        lz.v0 = val;
+        return true;
+      }
+      if (key === c.n1 && (mask & 2) !== 0) {
+        lz.v1 = val;
+        return true;
+      }
+      if (key === c.n2 && (mask & 4) !== 0) {
+        lz.v2 = val;
+        return true;
+      }
+      if (key === c.n3 && (mask & 8) !== 0) {
+        lz.v3 = val;
+        return true;
       }
     }
   }
@@ -3850,6 +3857,7 @@ function __ksConstructLazyInstance(ctorPlan, a0, a1, a2, a3, a4, argc) {
   };
   target[__ksShellLease] = lazy;
   const proxy = new __ksProxyCtor(target, __ksLazyHandler());
+  target[__ksShellSelf] = proxy;
   __ksOurV8.set(proxy, lazyHandle);
   __ksDirectCall(__ksWmSet, __ksLazyLeases, proxy, lazy);
   __ksLazyLive += 1;
@@ -7994,6 +8002,22 @@ function __ksBridgeTrapSet(target, key, val, recv) {
 }
 function __ksBridgeTrapHas(target, key) {
   const sl = target[__ksShellLease];
+  if (
+    sl !== undefined &&
+    sl.gen === __ksLeaseMapGen &&
+    typeof key === "string" &&
+    sl.newVals === null &&
+    sl.flags !== null &&
+    __ksDirtyLeaseCount === 0 &&
+    __ksEpochU32 !== null &&
+    sl.epoch === __ksEpochU32[__ksEpochOff]
+  ) {
+    const fastKeyId = __ksKeyIdObj[key];
+    if (fastKeyId !== undefined) {
+      const fl = sl.flags[fastKeyId];
+      if (fl !== undefined) return (fl & 64) === 0;
+    }
+  }
   let isFn;
   let handle;
   let lease;
@@ -8295,11 +8319,16 @@ function __ksBridgeTrapGetPrototypeOf(target) {
   if (
     sl !== undefined &&
     sl.gen === __ksLeaseMapGen &&
-    sl.protoIsObj === true &&
+    sl.protoSet === true &&
     __ksEpochU32 !== null &&
     sl.epoch === __ksEpochU32[__ksEpochOff]
   ) {
-    return __ksObjectProto;
+    if (sl.protoIsObj === true) return __ksObjectProto;
+    if (sl.proto === null) return null;
+    if (sl.proto !== undefined) {
+      const p = __ksDirectCall(__ksWeakRefDeref, sl.proto);
+      if (p !== undefined) return p;
+    }
   }
   let isFn;
   let handle;

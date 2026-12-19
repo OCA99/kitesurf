@@ -6715,6 +6715,59 @@ test("positive has leases serve present keys without crossing until epoch change
   assert.equal(state.calls.filter((c) => c.name === "shimHas").length, 4);
 });
 
+test("top-of-trap has lease serves absent flags and falls through on new values, dirt and stale epoch", () => {
+  const { env, state } = loadBridgePreamble();
+  const shell = targetForHandle(env, 66);
+  const lease = env.__ksLeaseEnsure(66);
+  assert.ok(lease);
+  env.__ksAttachShellLease(shell, 66, undefined);
+  let hasCalls = 0;
+  state.fns.shimHas = (handle) => {
+    hasCalls += 1;
+    setLeaseFlags(state, handle === 67 ? 32 : 64);
+    return handle === 67;
+  };
+  state.calls.length = 0;
+  assert.equal(env.__ksBridgeTrapHas(shell, "absent"), false);
+  assert.equal(env.__ksBridgeTrapHas(shell, "absent"), false);
+  assert.equal(hasCalls, 1);
+  assert.equal(lease.flags[internKeyId(env, "absent")], 64);
+  assert.equal(lease.newVals, null);
+
+  lease.newVals = { fresh: 1 };
+  assert.equal(env.__ksBridgeTrapHas(shell, "fresh"), true);
+  assert.equal(hasCalls, 1);
+  lease.newVals = null;
+
+  state.memory[LEASE_EPOCH_IDX] = (state.memory[LEASE_EPOCH_IDX] + 1) >>> 0;
+  assert.equal(env.__ksBridgeTrapHas(shell, "absent"), false);
+  assert.equal(hasCalls, 2);
+  assert.equal(env.__ksBridgeTrapHas(shell, "absent"), false);
+  assert.equal(hasCalls, 2);
+
+  const dirtyShell = targetForHandle(env, 67);
+  const dirtyLease = env.__ksLeaseEnsure(67);
+  assert.ok(dirtyLease);
+  env.__ksAttachShellLease(dirtyShell, 67, undefined);
+  internKeyId(env, "w");
+  state.fns.shimGetId = () => {
+    setLeaseFlags(state, 1 | 2 | 4 | 8 | 16);
+    return 5;
+  };
+  assert.equal(env.__ksBridgeTrapGet(dirtyShell, "w", undefined), 5);
+  let setCalls = 0;
+  state.fns.shimSetId = () => {
+    setCalls += 1;
+    return 1;
+  };
+  assert.equal(env.__ksBridgeTrapSet(dirtyShell, "w", 7, undefined), true);
+  assert.equal(env.__ksBridgeTrapHas(dirtyShell, "w"), true);
+  assert.equal(hasCalls, 3);
+  assert.equal(setCalls, 1);
+  assert.equal(env.__ksBridgeTrapHas(dirtyShell, "w"), true);
+  assert.equal(hasCalls, 3);
+});
+
 test("function prototype reads lease through the V8-to-Boa cache", () => {
   const { env, state } = loadBridgePreamble();
   const classFn = class Base {};
@@ -8059,6 +8112,164 @@ test("lazy class constructor plans construct in JS and materialize on escape", (
   assert.equal(materializeCalls, 4);
 });
 
+test("lazy instance traps use direct names, reject foreign receivers and materialize unwrap key", () => {
+  let mockState;
+  let materializeCalls = 0;
+  const writes = [];
+  const ctorHandle = 42;
+  const realHandle = 77;
+  const materializeSlot = 32;
+  const loaded = loadPlanEnv({
+    ks_bridge_export_ctor_plan: (h) => {
+      if (h !== ctorHandle) return 0;
+      writeCtorPlan(mockState, {
+        regCount: 3,
+        flags: 64,
+        protoSlot: 9,
+        props: [1, 2],
+        steps: [
+          [0, 0, 0, 0],
+          [1, 1, 0, 0],
+          [9, 1, 0, 0],
+          [0, 2, 1, 0],
+          [9, 1, 1, 2],
+          [37, 0, 255, 0],
+        ],
+      });
+      return 1;
+    },
+    ks_bridge_materialize_ctor: (h) => {
+      materializeCalls += 1;
+      assert.equal(h, ctorHandle);
+      mockState.memory[V8_META_IDX] = materializeSlot;
+      mockState.memory[V8_META_IDX + 1] = 0;
+      return realHandle;
+    },
+  });
+  const { env, state } = loaded;
+  mockState = state;
+  env.__ks_v8_key_set(1, "a");
+  env.__ks_v8_key_set(2, "b");
+  env.__ks_v8_boa_slot_set(9, { protoMarker: true });
+  state.fns.constructS2 = () => 123;
+  state.fns.shimSetId = (handle, keyId, tag, val) => {
+    writes.push([handle, keyId, tag, val]);
+    return 1;
+  };
+  state.fns.shimGet = () => 99;
+  const setCalls = [];
+  state.fns.shimSet = (...args) => {
+    setCalls.push(args);
+    return true;
+  };
+  const constructDispatch = env.__ks_bridge_tramp_shims()[1];
+  assert.equal(constructDispatch.c2(ctorHandle, 5, 6), 123);
+  assert.equal(constructDispatch.c2(ctorHandle, 5, 6), 123);
+
+  const lazyA = constructDispatch.c2(ctorHandle, 5, 6);
+  assert.equal(typeof lazyA, "object");
+  const lzA = env.__ksLazyLeases.get(lazyA);
+  assert.ok(lzA);
+  assert.equal(lzA.target[env.__ksShellSelf], lazyA);
+  assert.equal(lazyA.a, 5);
+  assert.equal(lazyA.b, 6);
+  assert.equal(materializeCalls, 0);
+  lazyA.a = 8;
+  assert.equal(lazyA.a, 8);
+  assert.equal(lazyA.b, 6);
+  assert.equal(materializeCalls, 0);
+  assert.equal(writes.length, 0);
+
+  const child = Object.create(lazyA);
+  assert.equal(child.a, 99);
+  assert.equal(materializeCalls, 1);
+  assert.equal(lzA.v0, 8);
+  assert.equal(lazyA.a, 8);
+  assert.equal(materializeCalls, 1);
+  assert.equal(lzA.target[env.__ksShellSelf], lazyA);
+  assert.deepEqual(writes, [
+    [realHandle, internKeyId(env, "a"), 4, 8],
+    [realHandle, internKeyId(env, "b"), 4, 6],
+  ]);
+
+  const lazyC = constructDispatch.c2(ctorHandle, 3, 4);
+  assert.equal(lazyC.__ks_boa_handle_unwrap_7f2a__, realHandle);
+  assert.equal(materializeCalls, 2);
+  assert.equal(env.__ksLazyLeases.get(lazyC).handle, realHandle);
+
+  const lazyB = constructDispatch.c2(ctorHandle, 1, 2);
+  const lzB = env.__ksLazyLeases.get(lazyB);
+  assert.equal(lazyB.a, 1);
+  assert.equal(materializeCalls, 2);
+  const foreign = {};
+  assert.equal(Reflect.set(lazyB, "a", 12, foreign), true);
+  assert.equal(materializeCalls, 3);
+  assert.equal(lzB.v0, 1);
+  assert.equal(setCalls.length, 1);
+  assert.equal(setCalls[0][0], realHandle);
+  assert.equal(setCalls[0][2] & 2, 2);
+  assert.equal(setCalls[0][7], foreign);
+});
+
+test("lazy class own magic-named prop never shadows handle unwrap", () => {
+  const magic = "__ks_boa_handle_unwrap_7f2a__";
+  let mockState;
+  let materializeCalls = 0;
+  const ctorHandle = 43;
+  const realHandle = 78;
+  const materializeSlot = 33;
+  const loaded = loadPlanEnv({
+    ks_bridge_export_ctor_plan: (h) => {
+      if (h !== ctorHandle) return 0;
+      writeCtorPlan(mockState, {
+        regCount: 3,
+        flags: 64,
+        protoSlot: 9,
+        props: [1],
+        steps: [
+          [0, 0, 0, 0],
+          [1, 1, 0, 0],
+          [9, 1, 0, 0],
+          [37, 0, 255, 0],
+        ],
+      });
+      return 1;
+    },
+    ks_bridge_materialize_ctor: (h) => {
+      materializeCalls += 1;
+      assert.equal(h, ctorHandle);
+      mockState.memory[V8_META_IDX] = materializeSlot;
+      mockState.memory[V8_META_IDX + 1] = 0;
+      return realHandle;
+    },
+  });
+  const { env, state } = loaded;
+  mockState = state;
+  env.__ks_v8_key_set(1, magic);
+  env.__ks_v8_boa_slot_set(9, { protoMarker: true });
+  state.fns.constructS2 = () => 123;
+  state.fns.shimSetId = () => 1;
+  state.fns.shimSet = () => true;
+  const constructDispatch = env.__ks_bridge_tramp_shims()[1];
+  assert.equal(constructDispatch.c2(ctorHandle, 5, 6), 123);
+  assert.equal(constructDispatch.c2(ctorHandle, 5, 6), 123);
+
+  const inst = constructDispatch.c2(ctorHandle, 5, 6);
+  const lz = env.__ksLazyLeases.get(inst);
+  assert.equal(lz.mask, 1);
+  assert.equal(lz.v0, 5);
+  assert.equal(inst[magic], realHandle);
+  assert.equal(materializeCalls, 1);
+
+  const inst2 = constructDispatch.c2(ctorHandle, 7, 8);
+  const lz2 = env.__ksLazyLeases.get(inst2);
+  assert.equal(lz2.v0, 7);
+  assert.equal(Reflect.set(inst2, magic, 9), true);
+  assert.equal(materializeCalls, 2);
+  assert.equal(lz2.v0, 7);
+  assert.equal(inst2[magic], realHandle);
+});
+
 test("shell self fast path serves owned leases and rejects inherited receivers", () => {
   const { env, state } = loadBridgePreamble();
   const handle = 73;
@@ -8159,6 +8370,42 @@ test("Object.prototype prototype leases avoid WeakRef and expire on epoch bump",
   assert.equal(lease.protoIsObj, false);
   assert.equal(env.__ksBridgeTrapGetPrototypeOf(shell), otherProto);
   assert.equal(calls, 1);
+});
+
+test("prototype lease top path serves Object.prototype, null and weakrefs and falls back", () => {
+  const { env, state } = loadBridgePreamble();
+  const handle = 80;
+  const shell = targetForHandle(env, handle);
+  const lease = env.__ksLeaseEnsure(handle);
+  assert.ok(lease);
+  env.__ksAttachShellLease(shell, handle, undefined);
+  lease.protoSet = true;
+  lease.protoIsObj = true;
+  state.calls.length = 0;
+  assert.equal(env.__ksBridgeTrapGetPrototypeOf(shell), Object.prototype);
+  assert.equal(state.calls.length, 0);
+
+  lease.protoIsObj = false;
+  lease.proto = null;
+  assert.equal(env.__ksBridgeTrapGetPrototypeOf(shell), null);
+  assert.equal(state.calls.length, 0);
+
+  const proto = { custom: true };
+  lease.proto = new WeakRef(proto);
+  assert.equal(env.__ksBridgeTrapGetPrototypeOf(shell), proto);
+  assert.equal(state.calls.length, 0);
+
+  state.fns.shimGetProto = () => {
+    setLeaseFlags(state, 128);
+    return null;
+  };
+  state.memory[LEASE_EPOCH_IDX] = (state.memory[LEASE_EPOCH_IDX] + 1) >>> 0;
+  assert.equal(env.__ksBridgeTrapGetPrototypeOf(shell), null);
+  assert.equal(state.calls.filter((c) => c.name === "shimGetProto").length, 1);
+  assert.equal(env.__ksBridgeTrapGetPrototypeOf(shell), null);
+  assert.equal(state.calls.filter((c) => c.name === "shimGetProto").length, 1);
+  assert.equal(lease.protoSet, true);
+  assert.equal(lease.proto, null);
 });
 
 test("v8 probe fn plan encodes plain method getter and setter once and caches ids", () => {
