@@ -103,7 +103,14 @@ impl NetProvider for KitesurfNetProvider {
                 }
                 return;
             }
-        } else if !(url.starts_with("http://") || url.starts_with("https://")) {
+        } else if !(url.starts_with("http://")
+            || url.starts_with("https://")
+            // PageScript owns the object URL store. Dropping the image handler here
+            // leaves Blitz waiting for an image with no corresponding fetch.
+            || (cfg!(target_arch = "wasm32")
+                && url.starts_with("blob:")
+                && matches!(kind, "Image" | "Other")))
+        {
             settle_unfetchable(handler, url, kind);
             return;
         }

@@ -421,6 +421,7 @@ import { installNativeToString, markEngineFunctions } from "./native-functions.t
 
 import {
   DomHandle,
+  XmlDocument,
   setDimsOnlyImages,
   setDarkColorScheme,
   setTtyUaCss,
@@ -4596,6 +4597,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             return null;
           }
         },
+        parseSvg: (input, url) =>
+          XmlDocument.parse(new TextEncoder().encode(input), "utf-8", url)?.intoHandle(),
         getComputedStyleForAuthId: (authId: number, pseudo?: string) =>
           computedStyleForAuthId(authId, pseudo),
         getComputedStyleValueForAuthId: (authId: number, name: string) =>

@@ -152,6 +152,7 @@ export interface BuildDocumentOpts {
   getStickyShiftByAuthId?: (id: number) => Float32Array | null;
   hitTestViaPaint?: (x: number, y: number) => number;
   hitTestElementsViaPaint?: (x: number, y: number) => number[] | null;
+  parseSvg?: (input: string, url: string) => DomHandle | undefined;
   getComputedStyleForAuthId?: (
     id: number,
     pseudo?: string,

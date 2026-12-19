@@ -31,7 +31,7 @@ import {
   cookieString,
   setCookieString,
 } from "./state.js";
-import { boundFromGlobal } from "./registries.js";
+import { boundFromGlobal, parsedHandle } from "./registries.js";
 import { getDocId } from "./mutations/attached.js";
 import {
   DEFAULT_VIEWPORT_HEIGHT_CSS_PX,
@@ -666,12 +666,14 @@ function buildWindow(document: DocumentImpl) {
           ? "::" + p
           : "";
       })();
-      const hasNodeId = nodeId >= 0 && !!getComputedStyleForAuthId;
+      // Same-origin frame documents have independent node ids. Never look one up on the page.
+      const owner = element && typeof element === "object" ? parsedHandle(element) : undefined;
+      const hasNodeId = nodeId >= 0 && (!!owner || !!getComputedStyleForAuthId);
       let cachedSeq = -1;
       let cachedMap: Map<string, string> | null = null;
       let cachedUnresolved: Map<string, string> | null = null;
       let cachedCssText: string | null = null;
-      const valueForAuthId = getComputedStyleValueForAuthId;
+      const valueForAuthId = owner ? undefined : getComputedStyleValueForAuthId;
       const singleOk = hasNodeId && !pseudoNorm && !computedValuesOnly && !!valueForAuthId;
       let singleSeq = -1;
       let singleValues: Map<string, string> | null = null;
@@ -695,7 +697,11 @@ function buildWindow(document: DocumentImpl) {
         const curSeq = ksState().mutationSeq | 0;
         if (cachedMap !== null && cachedSeq === curSeq) return cachedMap;
         const props = ksSpan("dom.getComputedStyle", null, () =>
-          getComputedStyleForAuthId?.(nodeId, pseudoNorm || undefined),
+          owner
+            ? pseudoNorm
+              ? owner.computedStylePseudo(nodeId, pseudoNorm)
+              : owner.computedStyle(nodeId)
+            : getComputedStyleForAuthId?.(nodeId, pseudoNorm || undefined),
         );
         if (!Array.isArray(props)) {
           cachedMap = null;

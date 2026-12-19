@@ -58,6 +58,7 @@ function isFetchableImageUrl(resolved: string | null): resolved is string {
     resolved !== null &&
     (resolved.startsWith("http://") ||
       resolved.startsWith("https://") ||
+      resolved.startsWith("blob:") ||
       resolved.startsWith("data:"))
   );
 }

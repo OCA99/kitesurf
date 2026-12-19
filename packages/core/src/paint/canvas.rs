@@ -141,6 +141,19 @@ impl DomHandle {
             let doc = doc_cell.try_borrow().ok()?;
             let node = doc.get_node(internal_id)?;
             let el = node.element_data().filter(is_img)?;
+            if let blitz_dom::node::SpecialElementData::Image(data) = el.special_data() {
+                if let blitz_dom::node::ImageData::Svg(svg) = &**data {
+                    let size = svg.tree.size().to_int_size();
+                    let src = el
+                        .attrs
+                        .iter()
+                        .find(|attr| attr.name.local.eq_ignore_ascii_case(&local_name!("src")))?
+                        .value
+                        .to_string();
+                    drop(doc);
+                    return super::canvas_svg::raster(&src, size.width(), size.height());
+                }
+            }
             let img = el.raster_image_data()?;
             if img.encoded {
                 return None;

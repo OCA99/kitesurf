@@ -67,6 +67,26 @@ pub(crate) fn paint_document_to_image_scrolled(
     scroll: (u32, u32),
     omit_background: bool,
 ) -> Result<Vec<u8>, String> {
+    let effective_omit_bg =
+        omit_background && matches!(format, ImageFormat::Png | ImageFormat::Webp);
+
+    let mut buffer = paint_rgba(document, width, height, scroll, effective_omit_bg);
+    match format {
+        ImageFormat::Png => encode_png(&buffer, width, height),
+        ImageFormat::Jpeg => encode_jpeg(&mut buffer, width, height, quality),
+        ImageFormat::Webp => encode_webp(&buffer, width, height),
+        ImageFormat::Rgba => encode_png(&buffer, width, height),
+    }
+}
+
+#[cfg(feature = "blitz")]
+pub(super) fn paint_rgba(
+    document: &mut blitz_dom::BaseDocument,
+    width: u32,
+    height: u32,
+    scroll: (u32, u32),
+    effective_omit_bg: bool,
+) -> Vec<u8> {
     use anyrender::{ImageRenderer as _, PaintScene as _};
     use anyrender_vello_cpu::VelloCpuImageRenderer;
     use blitz_dom::util::Color;
@@ -83,9 +103,6 @@ pub(crate) fn paint_document_to_image_scrolled(
         x: scroll_x as f64,
         y: scroll_y as f64,
     });
-
-    let effective_omit_bg =
-        omit_background && matches!(format, ImageFormat::Png | ImageFormat::Webp);
 
     let buffer_size = (render_w as usize) * (render_h as usize) * 4;
     let mut buffer = vec![0u8; buffer_size];
@@ -107,12 +124,7 @@ pub(crate) fn paint_document_to_image_scrolled(
         &mut buffer,
     );
 
-    match format {
-        ImageFormat::Png => encode_png(&buffer, render_w, render_h),
-        ImageFormat::Jpeg => encode_jpeg(&mut buffer, render_w, render_h, quality),
-        ImageFormat::Webp => encode_webp(&buffer, render_w, render_h),
-        ImageFormat::Rgba => encode_png(&buffer, render_w, render_h),
-    }
+    buffer
 }
 
 #[cfg(feature = "blitz")]

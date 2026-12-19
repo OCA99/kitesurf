@@ -20,6 +20,7 @@ pub(crate) mod pdf;
 pub(crate) mod pdf_paint;
 pub(crate) mod render;
 pub(crate) mod canvas;
+mod canvas_svg;
 pub(crate) mod print;
 
 #[cfg(test)]

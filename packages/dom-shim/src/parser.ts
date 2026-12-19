@@ -1417,9 +1417,20 @@ function parseDocument(input: string, type: unknown): ParsedDocument {
     return doc;
   }
   if (XML_MIME_TYPES.has(mime)) {
-    // There is no XML parser, so XML, XHTML and SVG go through the
-    // forgiving HTML parser. The handle is tagged so its elements default
-    // to the null namespace. XML documents are always no-quirks.
+    // SVG uses the XML response parser to preserve the root, namespaces and attribute case.
+    if (mime === "image/svg+xml" && opts?.parseSvg) {
+      const handle = opts.parseSvg(input, baseUrl);
+      if (!handle) return makeParseErrorDocument("Invalid SVG", baseUrl);
+      return xmlDocumentFromHandle(
+        handle,
+        baseUrl,
+        mime,
+        "UTF-8",
+        leadingDoctype(input, false),
+        true,
+      );
+    }
+    // Other XML types retain the HTML fallback and null default namespace.
     try {
       const handle = DomHandleCtor(input, baseUrl);
       weakSetInsert(parsedHandleXml, handle);
