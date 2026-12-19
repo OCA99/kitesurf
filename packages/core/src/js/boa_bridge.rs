@@ -552,7 +552,7 @@ pub(crate) fn bridge_prehydrate_ptr() -> usize {
 
 // SmallScalarPlan wire buffer read by the glue's TypedArray view: header, constants,
 // property key ids, steps, packed env props, then ASCII string constants.
-const PLAN_BUF_WORDS: usize = 173;
+const PLAN_BUF_WORDS: usize = 174;
 const PLAN_WORD_FLAGS: usize = 0;
 const PLAN_WORD_COUNTS: usize = 1;
 const PLAN_WORD_CONST_COUNT: usize = 2;
@@ -571,6 +571,7 @@ const PLAN_STR_CONST_MAX_BYTES: usize = 64;
 const PLAN_WORD_EPOCH: usize = 170;
 const PLAN_WORD_MATH_OK: usize = 171;
 const PLAN_WORD_STR_SLICE_OK: usize = 172;
+const PLAN_WORD_V8_MATH_IMUL_OK: usize = 173;
 static BRIDGE_PLAN_BUF: [AtomicU32; PLAN_BUF_WORDS] =
     [const { AtomicU32::new(0) }; PLAN_BUF_WORDS];
 
@@ -610,6 +611,11 @@ thread_local! {
 #[inline]
 fn v8_str_slice_pristine() -> bool {
     BRIDGE_PLAN_BUF[PLAN_WORD_STR_SLICE_OK].load(Ordering::Relaxed) == 1
+}
+
+#[inline]
+fn plan_v8_math_imul_ok() -> bool {
+    BRIDGE_PLAN_BUF[PLAN_WORD_V8_MATH_IMUL_OK].load(Ordering::Relaxed) == 1
 }
 
 #[inline]
@@ -2188,6 +2194,7 @@ thread_local! {
     static V8_BOUND_KEY_BLOOM: Cell<u64> = const { Cell::new(0) };
     static V8_ACTIVE_BOUND: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     static V8_PLAN_USES_STR_SLICE: Cell<bool> = const { Cell::new(false) };
+    static V8_PLAN_USES_MATH_IMUL: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Clone, Copy)]
@@ -2271,6 +2278,9 @@ fn record_v8_ctor_method_rejected(ctor_slot: u32, key_id: u32) {
 fn clear_v8_plan_str_slice_ok() {
     if V8_PLAN_USES_STR_SLICE.with(Cell::get) {
         BRIDGE_PLAN_BUF[PLAN_WORD_STR_SLICE_OK].store(0, Ordering::Relaxed);
+    }
+    if V8_PLAN_USES_MATH_IMUL.with(Cell::get) {
+        BRIDGE_PLAN_BUF[PLAN_WORD_V8_MATH_IMUL_OK].store(0, Ordering::Relaxed);
     }
 }
 
@@ -2488,6 +2498,9 @@ fn compile_probed_v8_plan() -> Option<Rc<CompiledV8Plan>> {
     if plan.uses_str_slice {
         V8_PLAN_USES_STR_SLICE.with(|c| c.set(true));
     }
+    if plan.uses_math_imul {
+        V8_PLAN_USES_MATH_IMUL.with(|c| c.set(true));
+    }
     Some(Rc::new(CompiledV8Plan { plan, this_key_ids }))
 }
 
@@ -2535,7 +2548,7 @@ fn try_batch_revalidate_slot(target_idx: usize, slot: u32, epoch: u32) -> bool {
     if bind_count < 2 {
         return false;
     }
-    let low_reuse = total_hits <= bind_count as u32;
+    let low_reuse = total_hits == 0;
     let mut target_zero = 0u8;
     V8_PLAN_BINDINGS.with(|cell| {
         let mut table = cell.borrow_mut();
@@ -2619,6 +2632,11 @@ fn try_batch_revalidate_slot(target_idx: usize, slot: u32, epoch: u32) -> bool {
     let bind_word = (bind_count as u32)
         | if V8_PLAN_USES_STR_SLICE.with(Cell::get) {
             0x100
+        } else {
+            0
+        }
+        | if V8_PLAN_USES_MATH_IMUL.with(Cell::get) {
+            0x200
         } else {
             0
         };
@@ -3013,6 +3031,10 @@ impl V8PlanHost for BridgeV8PlanHost {
 
     fn str_slice_pristine(&self) -> bool {
         v8_str_slice_pristine()
+    }
+
+    fn math_imul_pristine(&self) -> bool {
+        plan_v8_math_imul_ok()
     }
 }
 

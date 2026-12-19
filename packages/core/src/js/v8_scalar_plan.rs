@@ -95,6 +95,11 @@ pub(crate) enum V8PlanOp {
         str_reg: u8,
         arg_reg: u8,
     },
+    MathImul {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
     CallParam {
         fn_arg_idx: u8,
         args: [u8; MAX_CALL_ARGS],
@@ -139,6 +144,7 @@ pub(crate) struct V8ScalarPlan {
     pub(crate) uses_this: bool,
     pub(crate) has_this_write: bool,
     pub(crate) uses_str_slice: bool,
+    pub(crate) uses_math_imul: bool,
     pub(crate) has_call_param: bool,
     pub(crate) this_props: Vec<Box<str>>,
     pub(crate) obj_props: Vec<Box<str>>,
@@ -160,6 +166,7 @@ pub(crate) trait V8PlanHost {
     fn write_this_prop(&mut self, prop_idx: usize, prop_name: &str, val: BoaValue) -> bool;
     fn is_host_proxy(&self, obj: &JsObject) -> bool;
     fn str_slice_pristine(&self) -> bool;
+    fn math_imul_pristine(&self) -> bool;
 }
 
 pub(crate) fn compile_v8_scalar_plan(src: &str) -> Option<V8ScalarPlan> {
@@ -193,6 +200,9 @@ fn exec_plan_inner<H: V8PlanHost>(
     host: &mut H,
     ctx: &mut Context,
 ) -> Result<BoaValue, V8PlanExec> {
+    if plan.uses_math_imul && !host.math_imul_pristine() {
+        return Err(V8PlanExec::Bail);
+    }
     let mut regs: [BoaValue; MAX_REGS] = std::array::from_fn(|_| BoaValue::undefined());
     let mut staged: [Option<BoaValue>; MAX_THIS_PROPS] = std::array::from_fn(|_| None);
     let mut side_effect_ran = false;
@@ -287,6 +297,12 @@ fn exec_plan_inner<H: V8PlanHost>(
             } => {
                 let value = exec_str_slice(&regs[str_reg as usize], &regs[arg_reg as usize], host)?;
                 regs[dst as usize] = value;
+            }
+            V8PlanOp::MathImul { dst, lhs, rhs } => {
+                let left = regs[lhs as usize].clone();
+                let right = regs[rhs as usize].clone();
+                let result = exec_math_imul(&left, &right, ctx, side_effect_ran)?;
+                regs[dst as usize] = result;
             }
             V8PlanOp::CallParam {
                 fn_arg_idx,
@@ -675,6 +691,37 @@ fn template_to_string(
     value.to_string(ctx).map_err(V8PlanExec::Throw)
 }
 
+fn exec_math_imul(
+    left: &BoaValue,
+    right: &BoaValue,
+    ctx: &mut Context,
+    side_effect_ran: bool,
+) -> Result<BoaValue, V8PlanExec> {
+    if !side_effect_ran && (!is_plan_primitive(left) || !is_plan_primitive(right)) {
+        return Err(V8PlanExec::Bail);
+    }
+    match (left.variant(), right.variant()) {
+        (JsVariant::Integer32(a), JsVariant::Integer32(b)) => {
+            return Ok(BoaValue::from(a.wrapping_mul(b)));
+        }
+        (JsVariant::Integer32(a), JsVariant::Float64(b)) => {
+            return Ok(BoaValue::from(a.wrapping_mul(f64_to_i32(b))));
+        }
+        (JsVariant::Float64(a), JsVariant::Integer32(b)) => {
+            return Ok(BoaValue::from(f64_to_i32(a).wrapping_mul(b)));
+        }
+        (JsVariant::Float64(a), JsVariant::Float64(b)) => {
+            return Ok(BoaValue::from(f64_to_i32(a).wrapping_mul(f64_to_i32(b))));
+        }
+        _ => {}
+    }
+    let left_num = left.to_number(ctx).map_err(V8PlanExec::Throw)?;
+    let right_num = right.to_number(ctx).map_err(V8PlanExec::Throw)?;
+    Ok(BoaValue::from(
+        f64_to_i32(left_num).wrapping_mul(f64_to_i32(right_num)),
+    ))
+}
+
 fn exec_str_slice<H: V8PlanHost>(
     string_value: &BoaValue,
     start_value: &BoaValue,
@@ -800,6 +847,11 @@ fn verify_plan(plan: &V8ScalarPlan) -> bool {
                     return false;
                 }
             }
+            V8PlanOp::MathImul { dst, lhs, rhs } => {
+                if !plan.uses_math_imul || dst >= regs || lhs >= regs || rhs >= regs {
+                    return false;
+                }
+            }
             V8PlanOp::CallParam {
                 fn_arg_idx,
                 args,
@@ -875,6 +927,9 @@ fn verify_plan(plan: &V8ScalarPlan) -> bool {
     if plan.has_call_param != seen_call || plan.has_this_write != seen_set_this {
         return false;
     }
+    if plan.has_call_param && plan.uses_math_imul {
+        return false;
+    }
     true
 }
 
@@ -937,6 +992,7 @@ struct Compiler<'a> {
     uses_this: bool,
     has_this_write: bool,
     uses_str_slice: bool,
+    uses_math_imul: bool,
     has_call_param: bool,
     returned: bool,
     depth: u32,
@@ -961,6 +1017,7 @@ impl<'a> Compiler<'a> {
             uses_this: false,
             has_this_write: false,
             uses_str_slice: false,
+            uses_math_imul: false,
             has_call_param: false,
             returned: false,
             depth: 0,
@@ -975,6 +1032,7 @@ impl<'a> Compiler<'a> {
             uses_this: self.uses_this,
             has_this_write: self.has_this_write,
             uses_str_slice: self.uses_str_slice,
+            uses_math_imul: self.uses_math_imul,
             has_call_param: self.has_call_param,
             this_props: self.this_props,
             obj_props: self.obj_props,
@@ -1641,6 +1699,7 @@ impl<'a> Compiler<'a> {
                         Some((dst, false))
                     }
                     "this" => self.parse_this_read(),
+                    "Math" if !self.is_shadowed("Math") => self.parse_math_imul(),
                     _ => {
                         if let Some((_, local_reg)) =
                             self.locals.iter().find(|(name, _)| *name == ident)
@@ -1675,6 +1734,54 @@ impl<'a> Compiler<'a> {
             }
             _ => None,
         }
+    }
+
+    fn is_shadowed(&self, ident: &str) -> bool {
+        self.params.iter().any(|&param| param == ident)
+            || self.locals.iter().any(|(local, _)| *local == ident)
+    }
+
+    fn parse_math_imul(&mut self) -> Option<(u8, bool)> {
+        self.skip_ws();
+        if self.peek() != Some(b'.') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.read_ident_raw()? != "imul" {
+            return None;
+        }
+        self.skip_ws();
+        if self.peek() != Some(b'(') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b')') {
+            return None;
+        }
+        let lhs = self.parse_expr()?;
+        self.skip_ws();
+        if self.peek() != Some(b',') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b')') {
+            return None;
+        }
+        let rhs = self.parse_expr()?;
+        self.skip_ws();
+        if self.peek() != Some(b')') {
+            return None;
+        }
+        self.pos += 1;
+        let dst = self.alloc_reg()?;
+        self.emit(V8PlanOp::MathImul { dst, lhs, rhs })?;
+        self.release_reg(lhs);
+        self.release_reg(rhs);
+        self.uses_math_imul = true;
+        Some((dst, false))
     }
 
     fn parse_this_read(&mut self) -> Option<(u8, bool)> {
@@ -2197,6 +2304,7 @@ mod tests {
         writable: Vec<(String, bool)>,
         host_proxies: Vec<JsObject>,
         pristine: bool,
+        math_imul_pristine: bool,
         writes: Vec<(String, BoaValue)>,
         can_write_calls: usize,
     }
@@ -2211,6 +2319,7 @@ mod tests {
                 writable: Vec::new(),
                 host_proxies: Vec::new(),
                 pristine: true,
+                math_imul_pristine: true,
                 writes: Vec::new(),
                 can_write_calls: 0,
             }
@@ -2228,6 +2337,11 @@ mod tests {
 
         fn with_pristine(mut self, pristine: bool) -> Self {
             self.pristine = pristine;
+            self
+        }
+
+        fn with_math_imul_pristine(mut self, pristine: bool) -> Self {
+            self.math_imul_pristine = pristine;
             self
         }
 
@@ -2279,6 +2393,10 @@ mod tests {
 
         fn str_slice_pristine(&self) -> bool {
             self.pristine
+        }
+
+        fn math_imul_pristine(&self) -> bool {
+            self.math_imul_pristine
         }
     }
 
@@ -2757,6 +2875,129 @@ mod tests {
                 .as_i32()
                 .unwrap_or_else(|| panic!("expected int32 for {script}"));
             assert_eq!(f64_to_i32(value), expected, "value {value}");
+        }
+    }
+
+    #[test]
+    fn math_imul_matches_boa_and_bails_when_impure() {
+        let mut ctx = Context::default();
+        let plan = compile("mix(a, b) { return (Math.imul(a, 7) + b) | 0; }");
+        assert!(plan.uses_math_imul);
+        assert!(!plan.has_call_param);
+        assert!(plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::MathImul { .. })));
+
+        let mut host = MockHost::new(&[]);
+        let cases: &[(&[BoaValue], &str)] = &[
+            (
+                &[BoaValue::from(7_i32), BoaValue::from(6_i32)],
+                "(function(a, b) { return (Math.imul(a, 7) + b) | 0; })(7, 6)",
+            ),
+            (
+                &[BoaValue::from(0x7fff_ffff_i32), BoaValue::from(3_i32)],
+                "(function(a, b) { return (Math.imul(a, 7) + b) | 0; })(2147483647, 3)",
+            ),
+            (
+                &[BoaValue::from(-5_i32), BoaValue::from(-9_i32)],
+                "(function(a, b) { return (Math.imul(a, 7) + b) | 0; })(-5, -9)",
+            ),
+            (
+                &[BoaValue::from(i32::MIN), BoaValue::from(1_i32)],
+                "(function(a, b) { return (Math.imul(a, 7) + b) | 0; })(-2147483648, 1)",
+            ),
+            (
+                &[BoaValue::from(1.5f64), BoaValue::from(-2_i32)],
+                "(function(a, b) { return (Math.imul(a, 7) + b) | 0; })(1.5, -2)",
+            ),
+            (
+                &[BoaValue::from(f64::NAN), BoaValue::from(5_i32)],
+                "(function(a, b) { return (Math.imul(a, 7) + b) | 0; })(NaN, 5)",
+            ),
+        ];
+        for &(args, script) in cases {
+            let actual = num_of(exec_plan(&plan, args, &mut host, &mut ctx));
+            let expected = eval(&mut ctx, script).as_number().expect("number");
+            assert_number_bits(actual, expected, script);
+        }
+
+        let direct = compile("f(a, b) { return Math.imul(a, b); }");
+        assert!(direct.uses_math_imul);
+        let direct_cases = [
+            (0x7fff_ffff_i32, 3_i32, 2147483645.0f64),
+            (i32::MAX, 4, -4.0),
+            (i32::MIN, -1, -2147483648.0),
+            (-5, -9, 45.0),
+        ];
+        for (a, b, expected) in direct_cases {
+            let actual = num_of(exec_plan(
+                &direct,
+                &[BoaValue::from(a), BoaValue::from(b)],
+                &mut host,
+                &mut ctx,
+            ));
+            assert_number_bits(actual, expected, "direct imul");
+        }
+
+        let bail_plan = compile("f(s) { this.x = Math.imul(s, 7); return 0; }");
+        let mut dirty_host =
+            MockHost::new(&[("x", BoaValue::from(0))]).with_math_imul_pristine(false);
+        let outcome = exec_plan(&bail_plan, &[BoaValue::from(3)], &mut dirty_host, &mut ctx);
+        assert!(matches!(outcome, V8PlanExec::Bail));
+        assert!(dirty_host.writes.is_empty());
+        assert_eq!(dirty_host.prop("x").and_then(|v| v.as_number()), Some(0.0));
+
+        let mut clean_host = MockHost::new(&[("x", BoaValue::from(0))]);
+        assert_eq!(
+            num_of(exec_plan(
+                &bail_plan,
+                &[BoaValue::from(3)],
+                &mut clean_host,
+                &mut ctx
+            )),
+            0.0
+        );
+        assert_eq!(clean_host.prop("x").and_then(|v| v.as_number()), Some(21.0));
+
+        let shadow_param = compile("(Math) => Math");
+        assert!(!shadow_param.uses_math_imul);
+        assert!(!shadow_param
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::MathImul { .. })));
+        let mut host = MockHost::new(&[]);
+        assert_eq!(
+            num_of(exec_plan(
+                &shadow_param,
+                &[BoaValue::from(42)],
+                &mut host,
+                &mut ctx
+            )),
+            42.0
+        );
+        let shadow_local = compile("f() { const Math = 5; return Math; }");
+        assert!(!shadow_local.uses_math_imul);
+        assert_eq!(
+            num_of(exec_plan(&shadow_local, &[], &mut host, &mut ctx)),
+            5.0
+        );
+    }
+
+    #[test]
+    fn math_imul_rejects_malformed_or_shadowed_calls() {
+        for source in [
+            "f(a) { return Math.imul(a); }",
+            "f(a, b, c) { return Math.imul(a, b, c); }",
+            "f(a, b) { return Math.imul(a,); }",
+            "f(a, b) { return Math.max(a, b); }",
+            "(Math) => Math.imul(1, 2)",
+            "f(Math) { return Math.imul(1, 2); }",
+            "f() { const Math = 1; return Math.imul(1, 2); }",
+            "f(a, b, cb) { const r = cb(); return Math.imul(a, b) + r; }",
+            "f(a, b, cb) { const r = Math.imul(a, b); const out = cb(); return out + r; }",
+        ] {
+            assert_no_plan(source);
         }
     }
 
@@ -3316,7 +3557,6 @@ mod tests {
     #[test]
     fn compile_rejections() {
         let rejected = [
-            "mix(a, b) { return (Math.imul(a, 7) + b) | 0; }",
             "f() { return x; }",
             "f() { return undefined; }",
             "f() { return NaN; }",

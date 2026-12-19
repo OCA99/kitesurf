@@ -510,6 +510,7 @@ const __ksStrIndexOf = String.prototype.indexOf;
 const __ksCharCodeAt = String.prototype.charCodeAt;
 const __ksHasOwn = Object.prototype.hasOwnProperty;
 const __ksFromCharCode = String.fromCharCode;
+const __ksOrigMath = Math;
 const __ksMathImul = Math.imul;
 const __ksNul = __ksBridgeApply(__ksFromCharCode, undefined, [0]);
 const __ksMark = __ksBridgeApply(__ksFromCharCode, undefined, [1]);
@@ -4839,6 +4840,12 @@ function __ksIsProxy(v) {
   if (!__ksProxyTrackingActive) return true;
   return __ksTrackedProxies.has(v);
 }
+function __ksCheckV8MathImul() {
+  const md = __ksReflectGopd(globalThis, "Math");
+  if (md === undefined || !__ksHasOwnFn(md, "value") || md.value !== __ksOrigMath) return 0;
+  const id = __ksReflectGopd(__ksOrigMath, "imul");
+  return id !== undefined && __ksHasOwnFn(id, "value") && id.value === __ksMathImul ? 1 : 0;
+}
 function __ks_v8_probe_fn_plan(slot, keyId, mode) {
   slot = slot >>> 0;
   keyId = keyId >>> 0;
@@ -4881,10 +4888,14 @@ function __ks_v8_probe_fn_plan(slot, keyId, mode) {
   }
   const pb = __ksPlanBufIndex();
   if (pb >= 0) {
-    const sd = __ksReflectGopd(__ksStringProto, "slice");
-    const ok =
-      sd !== undefined && __ksHasOwnFn(sd, "value") && sd.value === __ksOrigStrSlice ? 1 : 0;
-    getUint32ArrayMemory0()[pb + 172] = ok;
+    const mem = getUint32ArrayMemory0();
+    if (pb + 173 < mem.length) {
+      const sd = __ksReflectGopd(__ksStringProto, "slice");
+      const ok =
+        sd !== undefined && __ksHasOwnFn(sd, "value") && sd.value === __ksOrigStrSlice ? 1 : 0;
+      mem[pb + 172] = ok;
+      mem[pb + 173] = __ksCheckV8MathImul();
+    }
   }
   const cached = __ksDirectCall(__ksWmGet, __ksV8FnPlanId, fn);
   if (cached !== undefined) {
@@ -4933,9 +4944,10 @@ function __ks_v8_revalidate_slot(slot) {
   const pb = __ksPlanBufIndex();
   if (pb < 0) return 0;
   const mem = getUint32ArrayMemory0();
-  if (pb + 172 >= mem.length) return 0;
+  if (pb + 173 >= mem.length) return 0;
   const rawBind = mem[pb] >>> 0;
   const needSlice = (rawBind & 0x100) !== 0;
+  const needMathImul = (rawBind & 0x200) !== 0;
   const bindCount = rawBind & 0xff;
   const propCount = mem[pb + 1] >>> 0;
   if (bindCount < 2 || bindCount > 4 || propCount > 2) return 0;
@@ -4943,6 +4955,9 @@ function __ks_v8_revalidate_slot(slot) {
     const sd = __ksReflectGopd(__ksStringProto, "slice");
     mem[pb + 172] =
       sd !== undefined && __ksHasOwnFn(sd, "value") && sd.value === __ksOrigStrSlice ? 1 : 0;
+  }
+  if (needMathImul) {
+    mem[pb + 173] = __ksCheckV8MathImul();
   }
   const obj = __ksV8Mirror[slot];
   if (

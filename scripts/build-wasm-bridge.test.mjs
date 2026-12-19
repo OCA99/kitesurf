@@ -7624,6 +7624,65 @@ test("v8 probe fn plan syncs String.prototype.slice freshness without invoking g
   }
 });
 
+test("v8 probe fn plan syncs Math.imul freshness without invoking getters", () => {
+  let state;
+  const loaded = loadBridgePreamble({
+    ascii: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_proxy_traps();
+  const okWord = (state.planOffset >>> 2) + 173;
+  const obj = { ping() { return 1; } };
+  env.__ks_v8_mirror_set(0, obj);
+  env.__ks_v8_key_set(1, "ping");
+  const origMathDesc = Object.getOwnPropertyDescriptor(globalThis, "Math");
+  const origImulDesc = Object.getOwnPropertyDescriptor(Math, "imul");
+  let getterCalls = 0;
+  try {
+    assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), -1);
+    assert.equal(state.memory[okWord], 1);
+    Math.imul = function imul() { return 0; };
+    assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
+    Object.defineProperty(Math, "imul", origImulDesc);
+    assert.equal(state.memory[okWord], 0);
+    Object.defineProperty(Math, "imul", {
+      configurable: true,
+      get() {
+        getterCalls += 1;
+        throw new Error("imul getter");
+      },
+    });
+    assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
+    Object.defineProperty(Math, "imul", origImulDesc);
+    assert.equal(state.memory[okWord], 0);
+    assert.equal(getterCalls, 0);
+    assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
+    assert.equal(state.memory[okWord], 1);
+    Object.defineProperty(globalThis, "Math", {
+      configurable: true,
+      get() {
+        getterCalls += 1;
+        throw new Error("Math getter");
+      },
+    });
+    assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
+    Object.defineProperty(globalThis, "Math", origMathDesc);
+    assert.equal(state.memory[okWord], 0);
+    assert.equal(getterCalls, 0);
+    globalThis.Math = {};
+    assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
+    Object.defineProperty(globalThis, "Math", origMathDesc);
+    assert.equal(state.memory[okWord], 0);
+    assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
+    assert.equal(state.memory[okWord], 1);
+  } finally {
+    Object.defineProperty(globalThis, "Math", origMathDesc);
+    Object.defineProperty(Math, "imul", origImulDesc);
+  }
+});
+
 test("v8 probe fn plan rejects proxies, proxy prototypes, async, generators and getters", () => {
   const originalDesc = Object.getOwnPropertyDescriptor(globalThis, "Proxy");
   let state;
@@ -7708,11 +7767,11 @@ test("v8 probe fn plan rejects proxies, proxy prototypes, async, generators and 
   }
 });
 
-function writeRevalidateBuf(state, binds, props, needSlice = false) {
+function writeRevalidateBuf(state, binds, props, needSlice = false, needMathImul = false) {
   const base = state.planOffset >>> 2;
   const mem = state.memory;
   for (let i = 0; i < 24; i++) mem[base + i] = 0;
-  mem[base] = (binds.length | (needSlice ? 0x100 : 0)) >>> 0;
+  mem[base] = (binds.length | (needSlice ? 0x100 : 0) | (needMathImul ? 0x200 : 0)) >>> 0;
   mem[base + 1] = props.length;
   for (let i = 0; i < binds.length; i++) {
     const b = base + 2 + i * 3;
@@ -8020,4 +8079,35 @@ test("v8 revalidate slot gates slice check and dedupes shared-key descriptors", 
   } finally {
     Object.defineProperty(String.prototype, "slice", origSlice);
   }
+});
+
+test("v8 revalidate slot gates Math.imul check on bind flag bit", () => {
+  const { env, state } = loadPlanEnv();
+  const fn = function method() {};
+  env.__ksV8FnPlanId.set(fn, 1);
+  const obj = { method: fn };
+  env.__ks_v8_mirror_set(7, obj);
+  env.__ks_v8_key_set(1, "method");
+  const okWord = (state.planOffset >>> 2) + 173;
+  writeRevalidateBuf(state, [[1, 0, 1], [1, 0, 1]], [], false, false);
+  state.memory[okWord] = 7;
+  assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
+  assert.equal(state.memory[okWord], 7);
+  writeRevalidateBuf(state, [[1, 0, 1], [1, 0, 1]], [], false, true);
+  state.memory[okWord] = 7;
+  assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
+  assert.equal(state.memory[okWord], 1);
+  const savedImul = Math.imul;
+  try {
+    Math.imul = function fake() { return 0; };
+    state.memory[okWord] = 7;
+    assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
+    assert.equal(state.memory[okWord], 0);
+  } finally {
+    Math.imul = savedImul;
+  }
+  writeRevalidateBuf(state, [[1, 0, 1], [1, 0, 1]], [], true, true);
+  state.memory[okWord] = 7;
+  assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
+  assert.equal(state.memory[okWord], 1);
 });
