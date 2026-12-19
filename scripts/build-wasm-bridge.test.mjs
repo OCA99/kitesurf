@@ -166,7 +166,6 @@ function loadBridgePreamble(options = {}) {
     "__ksJsPlans",
     "__ksJsCtorPlans",
     "__ksLazyLeases",
-    "__ksLazyTargets",
     "__ks_boa_lease_delete_key",
     "__ksTryExportFnPlan",
     "__ksTryExportAccPlan",
@@ -6839,6 +6838,167 @@ test("2-key class instances pack writable data siblings and reject accessors or 
   env.__ks_v8_mirror_set(3, proxy);
   assert.equal(env.__ks_v8_get_id_lease(3, 1), 0);
   assert.equal(state.memory[packIdx], 0);
+});
+
+test("fast2 lazy constructor serves writes, method plans, delete and call dispatch", () => {
+  let mockState;
+  let exportCalls = 0;
+  let materializeCalls = 0;
+  const writes = [];
+  let constructCrossings = 0;
+  let methodCrossings = 0;
+  const realHandle = 77;
+  const materializeSlot = 32;
+  const ctorHandle = 42;
+  const totalFn = 7;
+  const loaded = loadPlanEnv({
+    ks_bridge_export_ctor_plan: (h) => {
+      exportCalls += 1;
+      if (h !== ctorHandle) return 0;
+      writeCtorPlan(mockState, {
+        regCount: 4,
+        flags: 64,
+        protoSlot: 9,
+        props: [1, 2],
+        methods: [{ boaKeyId: 3, fnHandle: totalFn }],
+        steps: [
+          [0, 0, 0, 0],
+          [0, 1, 1, 0],
+          [1, 2, 0, 0],
+          [9, 2, 0, 0],
+          [9, 2, 1, 1],
+          [37, 0, 255, 0],
+        ],
+      });
+      return 1;
+    },
+    ks_bridge_materialize_ctor: (h) => {
+      materializeCalls += 1;
+      assert.equal(h, ctorHandle);
+      mockState.memory[V8_META_IDX] = materializeSlot;
+      mockState.memory[V8_META_IDX + 1] = 0;
+      return realHandle;
+    },
+  });
+  const { env, state } = loaded;
+  mockState = state;
+  env.__ks_v8_key_set(1, "a");
+  env.__ks_v8_key_set(2, "b");
+  env.__ks_v8_key_set(3, "total");
+  const protoObj = { protoMarker: true };
+  env.__ks_v8_boa_slot_set(9, protoObj);
+  state.fns.constructS2 = () => {
+    constructCrossings += 1;
+    return 123;
+  };
+  state.fns.shimSetId = (handle, keyId, tag, val) => {
+    writes.push([handle, keyId, tag, val]);
+    return 1;
+  };
+  state.fns.methodS0 = (fh, rh, thisTag, thisNum) => {
+    methodCrossings += 1;
+    return 0;
+  };
+  const epoch = state.memory[LEASE_EPOCH_IDX];
+  writeSmallPlan(state, {
+    flags: 1,
+    regCount: 4,
+    props: [1, 2],
+    steps: [
+      [1, 0, 0, 0],
+      [36, 1, 0, 0],
+      [36, 2, 1, 0],
+      [11, 3, 1, 2],
+      [37, 0, 3, 0],
+    ],
+  });
+  const totalPlan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(totalPlan);
+  env.__ksJsPlans.set(totalFn, totalPlan);
+  const deleteCalls = [];
+  env.__ks_bridge_set_handler({
+    get: env.__ksBridgeTrapGet,
+    set: env.__ksBridgeTrapSet,
+    has: env.__ksBridgeTrapHas,
+    ownKeys: env.__ksBridgeTrapOwnKeys,
+    getOwnPropertyDescriptor: env.__ksBridgeTrapGetOwnPropertyDescriptor,
+    getPrototypeOf: env.__ksBridgeTrapGetPrototypeOf,
+    deleteProperty: (target, key) => {
+      deleteCalls.push([env.__ksTargetHandles.get(target), key]);
+      return true;
+    },
+  });
+  const constructDispatch = env.__ks_bridge_tramp_shims()[1];
+  const callDispatch = env.__ks_bridge_tramp_shims()[0];
+  assert.equal(constructDispatch.c2(ctorHandle, 5, 6), 123);
+  assert.equal(exportCalls, 0);
+  assert.equal(constructDispatch.c2(ctorHandle, 5, 6), 123);
+  assert.equal(exportCalls, 1);
+  const ctorPlan = env.__ksJsCtorPlans.get(ctorHandle);
+  assert.equal(ctorPlan.fast2, true);
+  assert.equal(ctorPlan.fast2Arg0, 0);
+  assert.equal(ctorPlan.fast2Arg1, 1);
+
+  const inst = constructDispatch.c2(ctorHandle, 5, 6);
+  assert.equal(typeof inst, "object");
+  assert.equal(inst.a, 5);
+  assert.equal(inst.b, 6);
+  assert.equal(materializeCalls, 0);
+  inst.a = 99;
+  assert.equal(inst.a, 99);
+  assert.equal(materializeCalls, 0);
+  assert.equal(inst.total(), 105);
+  assert.equal(methodCrossings, 0);
+  assert.equal(materializeCalls, 0);
+  assert.deepEqual(Object.keys(inst), ["a", "b"]);
+  assert.equal(Object.getPrototypeOf(inst), protoObj);
+  assert.equal(writes.length, 0);
+  assert.equal(deleteCalls.length, 0);
+
+  state.fns.callS1 = (h, tags, thisNum, a0Num) => [h, tags, thisNum, a0Num];
+  const deleteInst = constructDispatch.c2(ctorHandle, 8, 9);
+  assert.equal(deleteInst.b, 9);
+  assert.equal(materializeCalls, 0);
+  assert.equal(delete deleteInst.a, true);
+  assert.equal(materializeCalls, 1);
+  assert.deepEqual(deleteCalls, [[realHandle, "a"]]);
+  assert.equal(deleteInst.b, 9);
+  assert.equal(materializeCalls, 1);
+  assert.equal(env.__ksOurV8.get(deleteInst), realHandle);
+  assert.deepEqual(callDispatch.c1(5, undefined, deleteInst), [5, 160, 0, realHandle]);
+
+  const deleteInst2 = constructDispatch.c2(ctorHandle, 10, 11);
+  assert.equal(delete deleteInst2.a, true);
+  assert.equal(materializeCalls, 2);
+  assert.ok(env.__ksOurV8.get(deleteInst2) < 0);
+  assert.deepEqual(callDispatch.c1(5, undefined, deleteInst2), [5, 160, 0, realHandle]);
+  assert.equal(materializeCalls, 2);
+  assert.equal(env.__ksOurV8.get(deleteInst2), realHandle);
+  assert.equal(deleteInst2.b, 11);
+  assert.equal(constructCrossings, 2);
+});
+
+test("512-byte ASCII encode and decode use direct JS loops and reject wide strings", () => {
+  const { env, state } = loadBridgePreamble({ ascii: true });
+  const text = "a\0Z~".repeat(75);
+  assert.equal(text.length, 300);
+  assert.equal(env.__ks_str_to_ascii_buf(text), 300);
+  assert.equal(
+    new TextDecoder().decode(
+      new Uint8Array(state.memory.buffer, state.stringOffset + 2048, 300),
+    ),
+    text,
+  );
+  assert.equal(env.__ks_str_from_ascii_buf(300), text);
+  const boundary = "xy".repeat(256);
+  assert.equal(boundary.length, 512);
+  assert.equal(env.__ks_str_to_ascii_buf(boundary), 512);
+  assert.equal(env.__ks_str_from_ascii_buf(512), boundary);
+  const wideMid = "a".repeat(150) + "é" + "b".repeat(149);
+  assert.equal(wideMid.length, 300);
+  assert.equal(env.__ks_str_to_ascii_buf(wideMid), 0);
+  const wideEnd = "a".repeat(511) + "é";
+  assert.equal(env.__ks_str_to_ascii_buf(wideEnd), 0);
 });
 
 test("lazy class constructor plans construct in JS and materialize on escape", () => {

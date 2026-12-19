@@ -1056,7 +1056,7 @@ function __ksDecodeAscii(offset, len) {
         u8[offset + 7],
       );
   }
-  if (len < 48) {
+  if (len <= 512) {
     const codes = __ksStrCodes;
     for (let i = 0; i < len; i++) codes[i] = u8[offset + i];
     codes.length = len;
@@ -1114,18 +1114,24 @@ function __ksDecodeUtf16(offset, len, allowDecoder) {
 }
 function __ksEncodeAscii(s, offset) {
   const len = s.length;
-  if (!__ksEncodeInto || len === 0 || len > 2048) return 0;
-  if (len <= 16) {
+  if (len === 0 || len > 2048) return 0;
+  if (len <= 512) {
+    if (len > 16 &&
+        (__ksStrCharCodeAt(s, 0) > 127 || __ksStrCharCodeAt(s, len - 1) > 127)) {
+      return 0;
+    }
     if (!__ksRefreshStrBuf()) return 0;
+    const u8 = __ksStrBufU8;
     for (let i = 0; i < len; i++) {
       const c = __ksStrCharCodeAt(s, i);
       if (c > 127) return 0;
-      __ksStrBufU8[offset + i] = c;
+      u8[offset + i] = c;
     }
     return len;
   }
   // Wide strings make encodeInto fail; check the ends before paying for a view scan.
   if (__ksStrCharCodeAt(s, 0) > 127 || __ksStrCharCodeAt(s, len - 1) > 127) return 0;
+  if (!__ksEncodeInto) return 0;
   if (!__ksRefreshStrBuf()) return 0;
   const view = offset === 0 ? __ksStrEnc0 : offset === 2048 ? __ksStrEnc2048 : null;
   if (view === null) return 0;
@@ -1235,9 +1241,6 @@ let __ksPlanCtorActive = false;
 let __ksLazyHandleSeq = 0;
 let __ksLazyLive = 0;
 const __ksLazyLeases = new WeakMap();
-__ksInstallWmMethods(__ksLazyLeases, __ksWmSet);
-const __ksLazyTargets = new WeakMap();
-__ksInstallWmMethods(__ksLazyTargets, __ksWmSet);
 let __ksLazySharedHandler = null;
 const __ksPlanRegs = new Array(16);
 for (let __ksPlanInitI = 0; __ksPlanInitI < 16; __ksPlanInitI++) {
@@ -2436,30 +2439,16 @@ function __ksPlanGetProp(plan, objHandle, propIdx, curEpoch, wCount, thisHandle,
       return __ksPlanWVal[i];
     }
   }
-  let lease;
   if (thisLease !== undefined && objHandle === thisHandle && objHandle < 0) {
-    lease = thisLease;
-  } else {
-    lease = __ksLeaseForHandle(objHandle);
-    if (lease === undefined || lease.epoch !== curEpoch) return __ksPlanBail;
+    const c = thisLease.ctor;
+    if (keyId === c.k0 && (thisLease.mask & 1) !== 0) return thisLease.v0;
+    if (keyId === c.k1 && (thisLease.mask & 2) !== 0) return thisLease.v1;
+    if (keyId === c.k2 && (thisLease.mask & 4) !== 0) return thisLease.v2;
+    if (keyId === c.k3 && (thisLease.mask & 8) !== 0) return thisLease.v3;
+    return __ksPlanBail;
   }
-  if (lease.handle < 0) {
-    if (lease.flags === null || lease.vals === null) return __ksPlanBail;
-    const lfl = lease.flags[keyId];
-    if (lfl === undefined || (lfl & 3) !== 1) return __ksPlanBail;
-    const lval = lease.vals[keyId];
-    const lvt = typeof lval;
-    if (
-      lval !== null &&
-      lval !== undefined &&
-      lvt !== "number" &&
-      lvt !== "string" &&
-      lvt !== "boolean"
-    ) {
-      return __ksPlanBail;
-    }
-    return lval;
-  }
+  const lease = __ksLeaseForHandle(objHandle);
+  if (lease === undefined || lease.epoch !== curEpoch) return __ksPlanBail;
   if (lease.newVals !== null && __ksReflectHas(lease.newVals, propName)) {
     const nv = lease.newVals[propName];
     const nt = typeof nv;
@@ -2658,22 +2647,36 @@ function __ksRunSmallPlan(plan, thisHandle, a0, a1, a2, a3, a4, argc, curEpoch, 
         if (a >= plan.propNames.length) return __ksPlanBail;
         const objHandle = __ksPlanRegs[dst];
         const keyId = plan.propKeyIds[a];
-        const lazyThis = thisLease !== undefined && objHandle === thisHandle && objHandle < 0;
-        const lease = lazyThis ? thisLease : __ksLeaseForHandle(objHandle);
+        if (thisLease !== undefined && objHandle === thisHandle && objHandle < 0) {
+          const c = thisLease.ctor;
+          if (keyId === c.k0 && (thisLease.mask & 1) !== 0) {
+            thisLease.v0 = val;
+            break;
+          }
+          if (keyId === c.k1 && (thisLease.mask & 2) !== 0) {
+            thisLease.v1 = val;
+            break;
+          }
+          if (keyId === c.k2 && (thisLease.mask & 4) !== 0) {
+            thisLease.v2 = val;
+            break;
+          }
+          if (keyId === c.k3 && (thisLease.mask & 8) !== 0) {
+            thisLease.v3 = val;
+            break;
+          }
+          return __ksPlanBail;
+        }
+        const lease = __ksLeaseForHandle(objHandle);
         if (
           lease === undefined ||
-          (!lazyThis && lease.epoch !== curEpoch) ||
+          lease.epoch !== curEpoch ||
           lease.flags === null ||
           lease.vals === null ||
           lease.newVals !== null ||
           (lease.flags[keyId] & 5) !== 5
         ) {
           return __ksPlanBail;
-        }
-        if (lazyThis) {
-          lease.vals[keyId] = val;
-          lease.phOnly = false;
-          break;
         }
         let staged = false;
         for (let i = 0; i < wCount; i++) {
@@ -2921,13 +2924,16 @@ function __ksPlanTryFn(p, t, recvHandle, isMethod, a0, a1, a2, a3, a4, argc) {
       } else if (t !== null && typeof t === "object") {
         const raw = __ksOurV8.get(t);
         if (raw !== undefined && raw < 0) {
-          const lazy = __ksLazyLeases.get(t);
+          const lazy = __ksDirectCall(__ksWmGet, __ksLazyLeases, t);
           if (lazy === undefined) {
             thisLease = undefined;
             thisHandle = 0;
-          } else {
+          } else if (lazy.handle < 0) {
             thisLease = lazy;
             thisHandle = raw;
+          } else {
+            thisLease = undefined;
+            thisHandle = __ksMaterializeProxy(t);
           }
         } else {
           thisHandle = raw || 0;
@@ -2936,13 +2942,16 @@ function __ksPlanTryFn(p, t, recvHandle, isMethod, a0, a1, a2, a3, a4, argc) {
     } else if (t !== null && typeof t === "object") {
       const raw = __ksOurV8.get(t);
       if (raw !== undefined && raw < 0) {
-        const lazy = __ksLazyLeases.get(t);
+        const lazy = __ksDirectCall(__ksWmGet, __ksLazyLeases, t);
         if (lazy === undefined) {
           thisLease = undefined;
           thisHandle = 0;
-        } else {
+        } else if (lazy.handle < 0) {
           thisLease = lazy;
           thisHandle = raw;
+        } else {
+          thisLease = undefined;
+          thisHandle = __ksMaterializeProxy(t);
         }
       } else {
         thisHandle = raw || 0;
@@ -2967,6 +2976,54 @@ function __ksCtorPlanStore(h, value) {
   if (__ksJsCtorPlans.size >= 256) __ksJsCtorPlans.clear();
   __ksJsCtorPlans.set(h, value);
 }
+function __ksCtorFast2Info(plan) {
+  if (plan.propKeyIds.length !== 2) return null;
+  const steps = plan.steps;
+  const stepCount = plan.stepCount;
+  if (stepCount === 0) return null;
+  const prov = new __ksI8ArrayCtor(plan.regCount);
+  let arg0 = -1;
+  let arg1 = -1;
+  let returned = false;
+  for (let i = 0; i < stepCount; i++) {
+    const w = steps[i];
+    const op = w & 255;
+    const dst = (w >>> 8) & 255;
+    const a = (w >>> 16) & 255;
+    const b = (w >>> 24) & 255;
+    if (returned) return null;
+    if (op === 0) {
+      if (a > 1) return null;
+      prov[dst] = a + 1;
+    } else if (op === 1) {
+      prov[dst] = -1;
+    } else if (op === 7) {
+      if (prov[a] === 0) return null;
+      prov[dst] = prov[a];
+    } else if (op === 9) {
+      if (prov[dst] !== -1) return null;
+      const src = prov[b];
+      if (src !== 1 && src !== 2) return null;
+      const argIndex = src - 1;
+      if (a === 0) {
+        if (arg0 !== -1) return null;
+        arg0 = argIndex;
+      } else if (a === 1) {
+        if (arg1 !== -1) return null;
+        arg1 = argIndex;
+      } else {
+        return null;
+      }
+    } else if (op === 37) {
+      if (a !== 255 || i !== stepCount - 1) return null;
+      returned = true;
+    } else {
+      return null;
+    }
+  }
+  if (!returned || arg0 < 0 || arg1 < 0 || arg0 === arg1) return null;
+  return [arg0, arg1];
+}
 function __ksTryExportCtorPlan(h) {
   if (!__ksPlanCtorActive) return;
   const ok = __ksExportCtorPlan(h);
@@ -2990,6 +3047,9 @@ function __ksTryExportCtorPlan(h) {
     methodWrappers[i] = w;
     methodMap[methodKeyIds[i]] = w;
   }
+  const propKeyIds = plan.propKeyIds;
+  const propNames = plan.propNames;
+  const fast2Info = __ksCtorFast2Info(plan);
   __ksCtorPlanStore(h, {
     ctorHandle: h,
     epoch: curEpoch,
@@ -3001,6 +3061,22 @@ function __ksTryExportCtorPlan(h) {
     methodFnHandles,
     methodWrappers,
     methodMap,
+    propCount: propKeyIds.length,
+    k0: propKeyIds[0] || 0,
+    k1: propKeyIds[1] || 0,
+    k2: propKeyIds[2] || 0,
+    k3: propKeyIds[3] || 0,
+    n0: propNames[0] || "",
+    n1: propNames[1] || "",
+    n2: propNames[2] || "",
+    n3: propNames[3] || "",
+    m0k: methodKeyIds.length > 0 ? methodKeyIds[0] : 0,
+    m0fn: methodWrappers.length > 0 ? methodWrappers[0] : undefined,
+    m1k: methodKeyIds.length > 1 ? methodKeyIds[1] : 0,
+    m1fn: methodWrappers.length > 1 ? methodWrappers[1] : undefined,
+    fast2: fast2Info !== null,
+    fast2Arg0: fast2Info !== null ? fast2Info[0] : 0,
+    fast2Arg1: fast2Info !== null ? fast2Info[1] : 1,
   });
 }
 function __ksCtorPlanValid(cp) {
@@ -3016,22 +3092,22 @@ function __ksCtorPlanExportAfter(h) {
 }
 const __ksCtorRegs = new Array(16);
 const __ksCtorTags = new __ksU8ArrayCtor(16);
-let __ksCtorRetVals = null;
-let __ksCtorRetFlags = null;
-let __ksCtorRetNames = null;
-let __ksCtorRetUsed = null;
-let __ksCtorRetCount = 0;
+let __ksCtorV0 = undefined;
+let __ksCtorV1 = undefined;
+let __ksCtorV2 = undefined;
+let __ksCtorV3 = undefined;
+let __ksCtorMask = 0;
 function __ksRunCtorPlan(plan, a0, a1, a2, a3, a4, argc) {
   const steps = plan.steps;
   const stepCount = plan.stepCount;
   const consts = plan.consts;
   const strConsts = plan.strConsts;
   const regCount = plan.regCount;
-  const vals = __ksObjectCreate(null);
-  const flags = __ksObjectCreate(null);
-  const names = __ksObjectCreate(null);
-  const used = [];
-  let count = 0;
+  __ksCtorV0 = undefined;
+  __ksCtorV1 = undefined;
+  __ksCtorV2 = undefined;
+  __ksCtorV3 = undefined;
+  __ksCtorMask = 0;
   for (let i = 0; i < regCount; i++) {
     __ksCtorRegs[i] = undefined;
     __ksCtorTags[i] = 0;
@@ -3088,15 +3164,14 @@ function __ksRunCtorPlan(plan, a0, a1, a2, a3, a4, argc) {
         break;
       case 8: {
         if (__ksCtorTags[b] !== 2 || a >= plan.propKeyIds.length) return __ksPlanBail;
-        const pk = plan.propKeyIds[a];
-        if (flags[pk] === undefined) return __ksPlanBail;
-        const v = vals[pk];
-        const vt = typeof v;
-        if (v !== null && v !== undefined && vt !== "number" && vt !== "string" &&
+        if ((__ksCtorMask & (1 << a)) === 0) return __ksPlanBail;
+        const cv = a === 0 ? __ksCtorV0 : a === 1 ? __ksCtorV1 : a === 2 ? __ksCtorV2 : __ksCtorV3;
+        const vt = typeof cv;
+        if (cv !== null && cv !== undefined && vt !== "number" && vt !== "string" &&
             vt !== "boolean") {
           return __ksPlanBail;
         }
-        __ksCtorRegs[dst] = v;
+        __ksCtorRegs[dst] = cv;
         __ksCtorTags[dst] = 0;
         break;
       }
@@ -3109,15 +3184,11 @@ function __ksRunCtorPlan(plan, a0, a1, a2, a3, a4, argc) {
             vt !== "boolean") {
           return __ksPlanBail;
         }
-        const keyId = plan.propKeyIds[a];
-        if (flags[keyId] === undefined) {
-          if (count >= __ksBoaLeaseMaxKeys) return __ksPlanBail;
-          count += 1;
-          used[used.length] = keyId;
-          names[keyId] = plan.propNames[a];
-        }
-        flags[keyId] = 61;
-        vals[keyId] = val;
+        if (a === 0) __ksCtorV0 = val;
+        else if (a === 1) __ksCtorV1 = val;
+        else if (a === 2) __ksCtorV2 = val;
+        else __ksCtorV3 = val;
+        __ksCtorMask |= 1 << a;
         break;
       }
       case 10:
@@ -3235,15 +3306,14 @@ function __ksRunCtorPlan(plan, a0, a1, a2, a3, a4, argc) {
       }
       case 36: {
         if (a >= plan.propKeyIds.length) return __ksPlanBail;
-        const pk = plan.propKeyIds[a];
-        if (flags[pk] === undefined) return __ksPlanBail;
-        const v = vals[pk];
-        const vt = typeof v;
-        if (v !== null && v !== undefined && vt !== "number" && vt !== "string" &&
+        if ((__ksCtorMask & (1 << a)) === 0) return __ksPlanBail;
+        const cv = a === 0 ? __ksCtorV0 : a === 1 ? __ksCtorV1 : a === 2 ? __ksCtorV2 : __ksCtorV3;
+        const vt = typeof cv;
+        if (cv !== null && cv !== undefined && vt !== "number" && vt !== "string" &&
             vt !== "boolean") {
           return __ksPlanBail;
         }
-        __ksCtorRegs[dst] = v;
+        __ksCtorRegs[dst] = cv;
         __ksCtorTags[dst] = 0;
         break;
       }
@@ -3251,11 +3321,6 @@ function __ksRunCtorPlan(plan, a0, a1, a2, a3, a4, argc) {
         if (a !== 255) {
           if (__ksCtorTags[a] !== 0 || __ksCtorRegs[a] !== undefined) return __ksPlanBail;
         }
-        __ksCtorRetVals = vals;
-        __ksCtorRetFlags = flags;
-        __ksCtorRetNames = names;
-        __ksCtorRetUsed = used;
-        __ksCtorRetCount = count;
         return 1;
       }
       default:
@@ -3296,214 +3361,86 @@ function __ksLazyWriteOwn(handle, keyId, val) {
   }
   if (r === 2) throw ks_bridge_take_ret();
 }
-function __ksMaterializeLease(lease, proxyOpt, targetOpt) {
-  if (lease.handle > 0) return lease.handle;
-  const ctorPlan = lease.lazyCtor;
-  if (ctorPlan === null || ctorPlan === undefined || __ksMaterializeCtor === null) {
+function __ksLazyBindProxy(lz, proxy) {
+  if (lz.proxyBound === true) return;
+  if (proxy === undefined || proxy === null) return;
+  const pt = typeof proxy;
+  if (pt !== "object" && pt !== "function") return;
+  if (__ksDirectCall(__ksWmGet, __ksLazyLeases, proxy) !== lz) return;
+  const realHandle = lz.handle;
+  __ksOurV8.set(proxy, realHandle);
+  __ks_v8_boa_slot_set(lz.slot, proxy);
+  lz.mat.ref = __ksNewWeakRef(proxy);
+  lz.mat.gen = __ksLeaseMapGen;
+  lz.target[__ksShellLease] = lz.mat;
+  lz.proxyBound = true;
+}
+function __ksMaterializeLazy(lz, proxyOpt, targetOpt) {
+  if (lz.handle > 0) {
+    if (lz.proxyBound === false && proxyOpt !== undefined) __ksLazyBindProxy(lz, proxyOpt);
+    return lz.handle;
+  }
+  const c = lz.ctor;
+  if (c === null || c === undefined || __ksMaterializeCtor === null) {
     throw new TypeError("failed to materialize instance");
   }
-  const proxy =
-    proxyOpt !== undefined && proxyOpt !== null
-      ? proxyOpt
-      : lease.ref !== null
-        ? __ksDirectCall(__ksWeakRefDeref, lease.ref)
-        : undefined;
-  const target =
-    targetOpt !== undefined
-      ? targetOpt
-      : proxy !== undefined
-        ? __ksLazyTargets.get(proxy)
-        : undefined;
+  const proxy = proxyOpt !== undefined && proxyOpt !== null ? proxyOpt : undefined;
+  const target = targetOpt !== undefined ? targetOpt : lz.target;
   if (__ksDirtyLeaseCount !== 0) __ksFlushDirtyLeases();
   const meta = __ksMetaIdx();
-  const realHandle = __ksMaterializeCtor(ctorPlan.ctorHandle);
+  const realHandle = __ksMaterializeCtor(c.ctorHandle);
   if (!(realHandle > 0)) throw new TypeError("failed to materialize instance");
   const mem = getUint32ArrayMemory0();
   const slot = mem[meta + 2] + mem[meta + 3] * 4294967296;
-  const flags = lease.flags;
-  const vals = lease.vals;
-  if (flags !== null && vals !== null) {
-    const used = lease.used;
-    if (used !== null && lease.usedFlags === flags) {
-      for (let i = 0; i < used.length; i++) {
-        const keyId = used[i];
-        const fl = flags[keyId];
-        if (fl === undefined || (fl & 3) !== 1) continue;
-        __ksLazyWriteOwn(realHandle, keyId, vals[keyId]);
-      }
-    } else {
-      for (const keyStr in flags) {
-        const fl = flags[keyStr];
-        if (fl === undefined || (fl & 3) !== 1) continue;
-        const keyId = +keyStr;
-        __ksLazyWriteOwn(realHandle, keyId, vals[keyId]);
-      }
-    }
+  const mask = lz.mask;
+  let vals = __ksObjectCreate(null);
+  let flags = __ksObjectCreate(null);
+  const used = [];
+  let count = 0;
+  if ((mask & 1) !== 0 && c.k0 !== 0) {
+    __ksLazyWriteOwn(realHandle, c.k0, lz.v0);
+    vals[c.k0] = lz.v0;
+    flags[c.k0] = 61;
+    used[used.length] = c.k0;
+    count += 1;
   }
-  if (lease.newVals !== null) {
-    const nv = lease.newVals;
-    for (const key in nv) {
-      if (!__ksHasOwnFn(nv, key)) continue;
-      const keyId = __ksKeyIdObj[key];
-      if (keyId === undefined) continue;
-      __ksLazyWriteOwn(realHandle, keyId, nv[key]);
-    }
-    lease.newVals = null;
+  if ((mask & 2) !== 0 && c.k1 !== 0) {
+    __ksLazyWriteOwn(realHandle, c.k1, lz.v1);
+    vals[c.k1] = lz.v1;
+    flags[c.k1] = 61;
+    used[used.length] = c.k1;
+    count += 1;
   }
-  lease.handle = realHandle;
-  lease.lazyCtor = null;
-  lease.lazyMethods = null;
-  lease.lazyNames = null;
-  lease.keys = null;
-  lease.epoch = __ksLeaseEpochNow();
-  lease.gen = __ksLeaseMapGen;
-  if (proxy !== undefined) {
-    __ksOurV8.set(proxy, realHandle);
-    if (target !== undefined) __ksTargetHandles.set(target, realHandle);
-    __ks_v8_boa_slot_set(slot, proxy);
-    if (__ksFinalReg !== undefined && __ksFinalReg !== null) {
-      __ksDirectCall(__ksFrRegister, __ksFinalReg, proxy, slot);
-    }
-  } else if (target !== undefined) {
-    __ksTargetHandles.set(target, realHandle);
+  if ((mask & 4) !== 0 && c.k2 !== 0) {
+    __ksLazyWriteOwn(realHandle, c.k2, lz.v2);
+    vals[c.k2] = lz.v2;
+    flags[c.k2] = 61;
+    used[used.length] = c.k2;
+    count += 1;
   }
-  __ksBoaLease.set(realHandle, lease);
-  __ksLeaseMruInsert(realHandle, lease);
-  if (__ksLazyLive > 0) __ksLazyLive -= 1;
-  return realHandle;
-}
-function __ksEnsureLazyHandle(lease, proxyOpt, targetOpt) {
-  if (lease === undefined || lease === null) return 0;
-  if (lease.handle > 0) return lease.handle;
-  return __ksMaterializeLease(lease, proxyOpt, targetOpt);
-}
-function __ksMaterializeProxy(v) {
-  if (v === null || (typeof v !== "object" && typeof v !== "function")) return 0;
-  const lease = __ksLazyLeases.get(v);
-  if (lease !== undefined) return __ksEnsureLazyHandle(lease, v, undefined);
-  const th = __ksTargetHandles.get(v);
-  if (th !== undefined && th < 0) {
-    const shellLease = v[__ksShellLease];
-    if (shellLease !== undefined && shellLease.handle < 0) {
-      return __ksEnsureLazyHandle(shellLease, undefined, v);
-    }
+  if ((mask & 8) !== 0 && c.k3 !== 0) {
+    __ksLazyWriteOwn(realHandle, c.k3, lz.v3);
+    vals[c.k3] = lz.v3;
+    flags[c.k3] = 61;
+    used[used.length] = c.k3;
+    count += 1;
   }
-  return 0;
-}
-function __ksLazyTrapDeleteProperty(target, key) {
-  const sl = target[__ksShellLease];
-  if (sl !== undefined && sl.handle < 0) {
-    __ksEnsureLazyHandle(sl, undefined, target);
+  if (count === 0) {
+    vals = null;
+    flags = null;
   }
-  const sh = __ksSharedHandler;
-  if (sh !== undefined && sh !== null && typeof sh.deleteProperty === "function") {
-    return __ksDirectCall(sh.deleteProperty, sh, target, key);
-  }
-  const lease = target[__ksShellLease];
-  if (lease !== undefined && typeof key === "string") {
-    const keyId = __ksKeyIdObj[key];
-    if (keyId !== undefined && lease.flags !== null) {
-      __ksReflectDelete(lease.flags, keyId);
-      if (lease.vals !== null) __ksReflectDelete(lease.vals, keyId);
-      if (lease.lazyNames !== null) __ksReflectDelete(lease.lazyNames, keyId);
-      if (lease.count > 0) lease.count -= 1;
-      lease.keys = null;
-      if (lease.descs !== undefined) __ksReflectDelete(lease.descs, keyId);
-    }
-  }
-  return __ksReflectDelete(target, key);
-}
-function __ksLazyTrapDefineProperty(target, key, desc) {
-  const sl = target[__ksShellLease];
-  if (sl !== undefined && sl.handle < 0) {
-    __ksEnsureLazyHandle(sl, undefined, target);
-  }
-  const sh = __ksSharedHandler;
-  if (sh !== undefined && sh !== null && typeof sh.defineProperty === "function") {
-    return __ksDirectCall(sh.defineProperty, sh, target, key, desc);
-  }
-  return __ksReflectDefine(target, key, desc);
-}
-function __ksLazyTrapSetPrototypeOf(target, proto) {
-  const sl = target[__ksShellLease];
-  if (sl !== undefined && sl.handle < 0) {
-    __ksEnsureLazyHandle(sl, undefined, target);
-  }
-  const sh = __ksSharedHandler;
-  if (sh !== undefined && sh !== null && typeof sh.setPrototypeOf === "function") {
-    return __ksDirectCall(sh.setPrototypeOf, sh, target, proto);
-  }
-  return __ksReflectSetProto(target, proto);
-}
-function __ksLazyTrapIsExtensible(target) {
-  const sl = target[__ksShellLease];
-  if (sl !== undefined && sl.handle < 0) {
-    __ksEnsureLazyHandle(sl, undefined, target);
-  }
-  const sh = __ksSharedHandler;
-  if (sh !== undefined && sh !== null && typeof sh.isExtensible === "function") {
-    return __ksDirectCall(sh.isExtensible, sh, target);
-  }
-  return __ksReflectIsExtensible(target);
-}
-function __ksLazyTrapPreventExtensions(target) {
-  const sl = target[__ksShellLease];
-  if (sl !== undefined && sl.handle < 0) {
-    __ksEnsureLazyHandle(sl, undefined, target);
-  }
-  const sh = __ksSharedHandler;
-  if (sh !== undefined && sh !== null && typeof sh.preventExtensions === "function") {
-    return __ksDirectCall(sh.preventExtensions, sh, target);
-  }
-  return false;
-}
-function __ksLazyHandler() {
-  if (__ksLazySharedHandler !== null) return __ksLazySharedHandler;
-  const sh = __ksSharedHandler;
-  const pick = function (name, fallback) {
-    if (sh !== undefined && sh !== null) {
-      const fn = sh[name];
-      if (typeof fn === "function") return fn;
-    }
-    return fallback;
-  };
-  __ksLazySharedHandler = {
-    get: pick("get", __ksBridgeTrapGet),
-    set: pick("set", __ksBridgeTrapSet),
-    has: pick("has", __ksBridgeTrapHas),
-    ownKeys: pick("ownKeys", __ksBridgeTrapOwnKeys),
-    getOwnPropertyDescriptor: pick(
-      "getOwnPropertyDescriptor",
-      __ksBridgeTrapGetOwnPropertyDescriptor,
-    ),
-    getPrototypeOf: pick("getPrototypeOf", __ksBridgeTrapGetPrototypeOf),
-    setPrototypeOf: __ksLazyTrapSetPrototypeOf,
-    deleteProperty: __ksLazyTrapDeleteProperty,
-    defineProperty: __ksLazyTrapDefineProperty,
-    isExtensible: __ksLazyTrapIsExtensible,
-    preventExtensions: __ksLazyTrapPreventExtensions,
-  };
-  return __ksLazySharedHandler;
-}
-function __ksConstructLazyInstance(ctorPlan, a0, a1, a2, a3, a4, argc) {
-  if (!__ksPlanCtorActive) return __ksPlanBail;
-  const ok = __ksRunCtorPlan(ctorPlan.plan, a0, a1, a2, a3, a4, argc);
-  if (ok !== 1) return __ksPlanBail;
-  const target = {};
-  const lazyHandle = --__ksLazyHandleSeq;
-  const proxy = new __ksProxyCtor(target, __ksLazyHandler());
-  const lease = {
-    epoch: __ksLeaseEpochNow(),
-    handle: lazyHandle,
+  const mat = {
+    epoch: 0,
+    handle: realHandle,
     gen: __ksLeaseMapGen,
-    ref: __ksNewWeakRef(proxy),
-    vals: __ksCtorRetVals,
-    flags: __ksCtorRetFlags,
-    used: __ksCtorRetUsed,
-    usedFlags: __ksCtorRetFlags,
+    ref: null,
+    vals: vals,
+    flags: flags,
+    used: count === 0 ? null : used,
+    usedFlags: flags,
     dirty: null,
     queued: false,
-    count: __ksCtorRetCount,
+    count: count,
     keys: null,
     proto: undefined,
     protoSet: false,
@@ -3518,23 +3455,303 @@ function __ksConstructLazyInstance(ctorPlan, a0, a1, a2, a3, a4, argc) {
     phOnly: false,
     accGet: null,
     accSet: null,
-    descs: undefined,
-    lazyCtor: ctorPlan,
-    lazyMethods: ctorPlan.methodMap,
-    lazyNames: __ksCtorRetNames,
-    lazyTarget: null,
   };
-  __ksCtorRetVals = null;
-  __ksCtorRetFlags = null;
-  __ksCtorRetNames = null;
-  __ksCtorRetUsed = null;
-  __ksCtorRetCount = 0;
-  __ksShellLeaseDesc.value = lease;
-  __ksReflectDefine(target, __ksShellLease, __ksShellLeaseDesc);
+  mat.epoch = __ksLeaseEpochNow();
+  lz.handle = realHandle;
+  lz.slot = slot;
+  lz.mat = mat;
+  lz.proxyBound = false;
+  __ksTargetHandles.set(target, realHandle);
+  if (proxy !== undefined) {
+    __ksLazyBindProxy(lz, proxy);
+  }
+  if (__ksFinalReg !== undefined && __ksFinalReg !== null) {
+    __ksDirectCall(__ksFrRegister, __ksFinalReg, target, slot);
+  }
+  __ksBoaLease.set(realHandle, mat);
+  __ksLeaseMruInsert(realHandle, mat);
+  if (__ksLazyLive > 0) __ksLazyLive -= 1;
+  return realHandle;
+}
+function __ksMaterializeProxy(v) {
+  if (v === null || (typeof v !== "object" && typeof v !== "function")) return 0;
+  const lazy = __ksDirectCall(__ksWmGet, __ksLazyLeases, v);
+  if (lazy === undefined) return 0;
+  if (lazy.handle > 0) {
+    if (lazy.proxyBound === false) __ksLazyBindProxy(lazy, v);
+    return lazy.handle;
+  }
+  return __ksMaterializeLazy(lazy, v, undefined);
+}
+function __ksLazyTrapGet(target, key, recv) {
+  const lz = target[__ksShellLease];
+  if (lz === undefined) return __ksBridgeTrapGet(target, key, recv);
+  if (lz.handle > 0) {
+    if (lz.proxyBound === false && recv !== undefined) __ksLazyBindProxy(lz, recv);
+    return __ksBridgeTrapGet(target, key, recv);
+  }
+  const ours = recv === undefined || __ksOurV8.get(recv) === lz.handle;
+  if (key === "__ks_boa_handle_unwrap_7f2a__") {
+    return __ksMaterializeLazy(lz, ours ? recv : undefined, target);
+  }
+  if (typeof key === "string" && ours) {
+    const k = __ksKeyIdObj[key];
+    if (k !== undefined) {
+      const c = lz.ctor;
+      if (k === c.k0 && (lz.mask & 1) !== 0) return lz.v0;
+      if (k === c.k1 && (lz.mask & 2) !== 0) return lz.v1;
+      if (k === c.k2 && (lz.mask & 4) !== 0) return lz.v2;
+      if (k === c.k3 && (lz.mask & 8) !== 0) return lz.v3;
+      if (__ksCtorPlanValid(c)) {
+        if (k === c.m0k) return c.m0fn;
+        if (k === c.m1k) return c.m1fn;
+        const m = c.methodMap[k];
+        if (m !== undefined) return m;
+      }
+    }
+  }
+  __ksMaterializeLazy(lz, ours ? recv : undefined, target);
+  return __ksBridgeTrapGet(target, key, recv);
+}
+function __ksLazyTrapSet(target, key, val, recv) {
+  const lz = target[__ksShellLease];
+  if (lz === undefined) return __ksBridgeTrapSet(target, key, val, recv);
+  if (lz.handle > 0) {
+    if (lz.proxyBound === false && recv !== undefined) __ksLazyBindProxy(lz, recv);
+    return __ksBridgeTrapSet(target, key, val, recv);
+  }
+  const ours = recv === undefined || __ksOurV8.get(recv) === lz.handle;
+  if (typeof key === "string" && ours) {
+    const vt = typeof val;
+    if (val === null || val === undefined || vt === "number" || vt === "boolean" ||
+        vt === "string") {
+      const k = __ksKeyIdObj[key];
+      if (k !== undefined) {
+        const c = lz.ctor;
+        if (k === c.k0 && (lz.mask & 1) !== 0) {
+          lz.v0 = val;
+          return true;
+        }
+        if (k === c.k1 && (lz.mask & 2) !== 0) {
+          lz.v1 = val;
+          return true;
+        }
+        if (k === c.k2 && (lz.mask & 4) !== 0) {
+          lz.v2 = val;
+          return true;
+        }
+        if (k === c.k3 && (lz.mask & 8) !== 0) {
+          lz.v3 = val;
+          return true;
+        }
+      }
+    }
+  }
+  __ksMaterializeLazy(lz, ours ? recv : undefined, target);
+  return __ksBridgeTrapSet(target, key, val, recv);
+}
+function __ksLazyTrapHas(target, key) {
+  const lz = target[__ksShellLease];
+  if (lz === undefined || lz.handle > 0) return __ksBridgeTrapHas(target, key);
+  if (typeof key === "string") {
+    const k = __ksKeyIdObj[key];
+    if (k !== undefined) {
+      const c = lz.ctor;
+      if (k === c.k0 && (lz.mask & 1) !== 0) return true;
+      if (k === c.k1 && (lz.mask & 2) !== 0) return true;
+      if (k === c.k2 && (lz.mask & 4) !== 0) return true;
+      if (k === c.k3 && (lz.mask & 8) !== 0) return true;
+      if (__ksCtorPlanValid(c) &&
+          (k === c.m0k || k === c.m1k || c.methodMap[k] !== undefined)) {
+        return true;
+      }
+    }
+  }
+  __ksMaterializeLazy(lz, undefined, target);
+  return __ksBridgeTrapHas(target, key);
+}
+function __ksLazyTrapOwnKeys(target) {
+  const lz = target[__ksShellLease];
+  if (lz === undefined || lz.handle > 0) return __ksBridgeTrapOwnKeys(target);
+  const c = lz.ctor;
+  const mask = lz.mask;
+  const keys = [];
+  if ((mask & 1) !== 0) keys[keys.length] = c.n0;
+  if ((mask & 2) !== 0) keys[keys.length] = c.n1;
+  if ((mask & 4) !== 0) keys[keys.length] = c.n2;
+  if ((mask & 8) !== 0) keys[keys.length] = c.n3;
+  return keys;
+}
+function __ksLazyTrapGopd(target, key) {
+  const lz = target[__ksShellLease];
+  if (lz === undefined || lz.handle > 0) {
+    return __ksBridgeTrapGetOwnPropertyDescriptor(target, key);
+  }
+  if (typeof key === "string") {
+    const k = __ksKeyIdObj[key];
+    if (k !== undefined) {
+      const c = lz.ctor;
+      if (k === c.k0 && (lz.mask & 1) !== 0) {
+        return { value: lz.v0, writable: true, enumerable: true, configurable: true };
+      }
+      if (k === c.k1 && (lz.mask & 2) !== 0) {
+        return { value: lz.v1, writable: true, enumerable: true, configurable: true };
+      }
+      if (k === c.k2 && (lz.mask & 4) !== 0) {
+        return { value: lz.v2, writable: true, enumerable: true, configurable: true };
+      }
+      if (k === c.k3 && (lz.mask & 8) !== 0) {
+        return { value: lz.v3, writable: true, enumerable: true, configurable: true };
+      }
+    }
+    return undefined;
+  }
+  __ksMaterializeLazy(lz, undefined, target);
+  return __ksBridgeTrapGetOwnPropertyDescriptor(target, key);
+}
+function __ksLazyTrapGetProto(target) {
+  const lz = target[__ksShellLease];
+  if (lz === undefined || lz.handle > 0) return __ksBridgeTrapGetPrototypeOf(target);
+  const c = lz.ctor;
+  if (__ksCtorPlanValid(c)) {
+    const p = __ksLeaseProxy(c.protoSlot);
+    if (p !== undefined) return p;
+  }
+  __ksMaterializeLazy(lz, undefined, target);
+  return __ksBridgeTrapGetPrototypeOf(target);
+}
+function __ksLazyTrapDeleteProperty(target, key) {
+  const sl = target[__ksShellLease];
+  if (sl !== undefined && sl.handle < 0) {
+    __ksMaterializeLazy(sl, undefined, target);
+  }
+  const sh = __ksSharedHandler;
+  if (sh !== undefined && sh !== null && typeof sh.deleteProperty === "function") {
+    return __ksDirectCall(sh.deleteProperty, sh, target, key);
+  }
+  const lease = target[__ksShellLease];
+  const mat = lease !== undefined && lease.mat !== undefined ? lease.mat : lease;
+  if (mat !== undefined && typeof key === "string") {
+    const keyId = __ksKeyIdObj[key];
+    if (keyId !== undefined && mat.flags !== null && mat.flags !== undefined) {
+      __ksReflectDelete(mat.flags, keyId);
+      if (mat.vals !== null) __ksReflectDelete(mat.vals, keyId);
+      if (mat.count > 0) mat.count -= 1;
+      mat.keys = null;
+      if (mat.descs !== undefined) __ksReflectDelete(mat.descs, keyId);
+    }
+  }
+  return __ksReflectDelete(target, key);
+}
+function __ksLazyTrapDefineProperty(target, key, desc) {
+  const sl = target[__ksShellLease];
+  if (sl !== undefined && sl.handle < 0) {
+    __ksMaterializeLazy(sl, undefined, target);
+  }
+  const sh = __ksSharedHandler;
+  if (sh !== undefined && sh !== null && typeof sh.defineProperty === "function") {
+    return __ksDirectCall(sh.defineProperty, sh, target, key, desc);
+  }
+  return __ksReflectDefine(target, key, desc);
+}
+function __ksLazyTrapSetPrototypeOf(target, proto) {
+  const sl = target[__ksShellLease];
+  if (sl !== undefined && sl.handle < 0) {
+    __ksMaterializeLazy(sl, undefined, target);
+  }
+  const sh = __ksSharedHandler;
+  if (sh !== undefined && sh !== null && typeof sh.setPrototypeOf === "function") {
+    return __ksDirectCall(sh.setPrototypeOf, sh, target, proto);
+  }
+  return __ksReflectSetProto(target, proto);
+}
+function __ksLazyTrapIsExtensible(target) {
+  const sl = target[__ksShellLease];
+  if (sl !== undefined && sl.handle < 0) {
+    __ksMaterializeLazy(sl, undefined, target);
+  }
+  const sh = __ksSharedHandler;
+  if (sh !== undefined && sh !== null && typeof sh.isExtensible === "function") {
+    return __ksDirectCall(sh.isExtensible, sh, target);
+  }
+  return __ksReflectIsExtensible(target);
+}
+function __ksLazyTrapPreventExtensions(target) {
+  const sl = target[__ksShellLease];
+  if (sl !== undefined && sl.handle < 0) {
+    __ksMaterializeLazy(sl, undefined, target);
+  }
+  const sh = __ksSharedHandler;
+  if (sh !== undefined && sh !== null && typeof sh.preventExtensions === "function") {
+    return __ksDirectCall(sh.preventExtensions, sh, target);
+  }
+  return false;
+}
+function __ksLazyHandler() {
+  if (__ksLazySharedHandler !== null) return __ksLazySharedHandler;
+  __ksLazySharedHandler = {
+    get: __ksLazyTrapGet,
+    set: __ksLazyTrapSet,
+    has: __ksLazyTrapHas,
+    ownKeys: __ksLazyTrapOwnKeys,
+    getOwnPropertyDescriptor: __ksLazyTrapGopd,
+    getPrototypeOf: __ksLazyTrapGetProto,
+    setPrototypeOf: __ksLazyTrapSetPrototypeOf,
+    deleteProperty: __ksLazyTrapDeleteProperty,
+    defineProperty: __ksLazyTrapDefineProperty,
+    isExtensible: __ksLazyTrapIsExtensible,
+    preventExtensions: __ksLazyTrapPreventExtensions,
+  };
+  return __ksLazySharedHandler;
+}
+function __ksConstructLazyInstance(ctorPlan, a0, a1, a2, a3, a4, argc) {
+  if (!__ksPlanCtorActive) return __ksPlanBail;
+  let v0;
+  let v1;
+  let v2;
+  let v3;
+  let mask;
+  if (ctorPlan.fast2 === true && argc <= 2) {
+    const t0 = typeof a0;
+    const t1 = typeof a1;
+    if (
+      (a0 !== null && a0 !== undefined && t0 !== "number" && t0 !== "string" &&
+        t0 !== "boolean") ||
+      (a1 !== null && a1 !== undefined && t1 !== "number" && t1 !== "string" &&
+        t1 !== "boolean")
+    ) {
+      return __ksPlanBail;
+    }
+    v0 = ctorPlan.fast2Arg0 === 0 ? a0 : a1;
+    v1 = ctorPlan.fast2Arg1 === 0 ? a0 : a1;
+    v2 = undefined;
+    v3 = undefined;
+    mask = 3;
+  } else {
+    const ok = __ksRunCtorPlan(ctorPlan.plan, a0, a1, a2, a3, a4, argc);
+    if (ok !== 1) return __ksPlanBail;
+    v0 = __ksCtorV0;
+    v1 = __ksCtorV1;
+    v2 = __ksCtorV2;
+    v3 = __ksCtorV3;
+    mask = __ksCtorMask;
+  }
+  const target = {};
+  const lazyHandle = --__ksLazyHandleSeq;
+  const lazy = {
+    handle: lazyHandle,
+    ctor: ctorPlan,
+    target: target,
+    v0: v0,
+    v1: v1,
+    v2: v2,
+    v3: v3,
+    mask: mask,
+  };
+  target[__ksShellLease] = lazy;
+  const proxy = new __ksProxyCtor(target, __ksLazyHandler());
   __ksOurV8.set(proxy, lazyHandle);
-  __ksTargetHandles.set(target, lazyHandle);
-  __ksLazyLeases.set(proxy, lease);
-  __ksLazyTargets.set(proxy, target);
+  __ksDirectCall(__ksWmSet, __ksLazyLeases, proxy, lazy);
   __ksLazyLive += 1;
   return proxy;
 }
@@ -5627,9 +5844,6 @@ function __ksBridgeInherited(recv, handle) {
 }
 function __ksBridgeTrapGet(target, key, recv) {
   const sl = target[__ksShellLease];
-  if (sl !== undefined && sl.handle < 0 && sl.gen !== __ksLeaseMapGen) {
-    sl.gen = __ksLeaseMapGen;
-  }
   let isFn;
   let handle;
   let lease;
@@ -5637,7 +5851,7 @@ function __ksBridgeTrapGet(target, key, recv) {
   let isStrKey;
   if (
     sl !== undefined &&
-    (sl.gen === __ksLeaseMapGen || sl.handle < 0) &&
+    sl.gen === __ksLeaseMapGen &&
     typeof key === "string" &&
     (key.length !== 29 || key !== "__ks_boa_handle_unwrap_7f2a__") &&
     (recv === undefined ||
@@ -5648,58 +5862,21 @@ function __ksBridgeTrapGet(target, key, recv) {
     inherited = false;
     lease = sl;
     isStrKey = true;
-    if (handle < 0) {
-      const lazyKeyId = __ksKeyIdObj[key];
-      if (lazyKeyId !== undefined) {
-        const lfl = lease.flags !== null ? lease.flags[lazyKeyId] : undefined;
-        if (lfl !== undefined) {
-          const lkind = lfl & 3;
-          if (lkind === 1) {
-            if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
-            return lease.vals[lazyKeyId];
-          }
-          if (lkind === 2) {
-            const lm = __ksLeaseProxy(lease.vals[lazyKeyId]);
-            if (lm !== undefined) {
-              if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
-              return lm;
-            }
-          }
-        } else if (
-          lease.lazyMethods !== null &&
-          lease.lazyMethods[lazyKeyId] !== undefined &&
-          __ksCtorPlanValid(lease.lazyCtor)
-        ) {
-          return lease.lazyMethods[lazyKeyId];
-        }
-      }
-      handle = __ksMaterializeLease(lease, recv === undefined ? undefined : recv, target);
-    }
   } else {
     isFn = typeof target === "function";
     handle = __ksBridgeHandle(target, isFn);
     if (handle === undefined) return undefined;
-    lease = undefined;
-    if (handle < 0) {
-      if (sl !== undefined && sl.handle < 0) {
-        if (sl.gen !== __ksLeaseMapGen) sl.gen = __ksLeaseMapGen;
-        lease = sl;
-        handle = __ksMaterializeLease(sl, recv === undefined ? undefined : recv, target);
-      } else {
-        handle = __ksMaterializeProxy(target);
-        if (!(handle > 0)) return undefined;
-      }
-    }
     if (key === "__ks_boa_handle_unwrap_7f2a__") return handle;
     inherited = __ksBridgeInherited(recv, handle);
     isStrKey = typeof key === "string";
+    lease = undefined;
     if (!inherited) {
-      if (lease === undefined) lease = __ksLeaseForHandle(handle);
+      lease = __ksLeaseForHandle(handle);
       if (
         !isFn &&
         lease !== undefined &&
         recv !== undefined &&
-        (sl === undefined || (sl.gen !== __ksLeaseMapGen && sl.handle > 0)) &&
+        (sl === undefined || sl.gen !== __ksLeaseMapGen) &&
         __ksWeakRefCtor !== null &&
         __ksReflectIsExtensible(target)
       ) {
@@ -6021,9 +6198,6 @@ function __ksBridgeTrapGet(target, key, recv) {
 }
 function __ksBridgeTrapSet(target, key, val, recv) {
   const sl = target[__ksShellLease];
-  if (sl !== undefined && sl.handle < 0 && sl.gen !== __ksLeaseMapGen) {
-    sl.gen = __ksLeaseMapGen;
-  }
   const isStrKey = typeof key === "string";
   let isFn;
   let handle;
@@ -6031,7 +6205,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
   let inherited;
   if (
     sl !== undefined &&
-    (sl.gen === __ksLeaseMapGen || sl.handle < 0) &&
+    sl.gen === __ksLeaseMapGen &&
     isStrKey &&
     (key.length !== 29 || key !== "__ks_boa_handle_unwrap_7f2a__") &&
     (recv === undefined ||
@@ -6041,58 +6215,18 @@ function __ksBridgeTrapSet(target, key, val, recv) {
     handle = sl.handle;
     inherited = false;
     lease = sl;
-    if (handle < 0) {
-      const lazyKeyId = __ksKeyIdObj[key];
-      let served = false;
-      if (lazyKeyId !== undefined && lease.flags !== null) {
-        const lfl = lease.flags[lazyKeyId];
-        if (lfl !== undefined && (lfl & 3) === 1) {
-          if ((lfl & 4) === 0) return false;
-          const lvt = typeof val;
-          if (
-            val === null ||
-            val === undefined ||
-            lvt === "number" ||
-            lvt === "boolean" ||
-            lvt === "string"
-          ) {
-            lease.phOnly = false;
-            lease.vals[lazyKeyId] = val;
-            lease.flags[lazyKeyId] = (lfl & ~3) | 1;
-            lease.descs = undefined;
-            served = true;
-          }
-        }
-      }
-      if (!served) {
-        handle = __ksMaterializeLease(lease, recv === undefined ? undefined : recv, target);
-      } else {
-        return true;
-      }
-    }
   } else {
     isFn = typeof target === "function";
     handle = __ksBridgeHandle(target, isFn);
     if (handle === undefined) return false;
-    lease = undefined;
-    if (handle < 0) {
-      if (sl !== undefined && sl.handle < 0) {
-        if (sl.gen !== __ksLeaseMapGen) sl.gen = __ksLeaseMapGen;
-        lease = sl;
-        handle = __ksMaterializeLease(sl, recv === undefined ? undefined : recv, target);
-      } else {
-        handle = __ksMaterializeProxy(target);
-        if (!(handle > 0)) return false;
-      }
-    }
     inherited = __ksBridgeInherited(recv, handle);
-    if (lease === undefined) lease = __ksLeaseForHandle(handle);
+    lease = __ksLeaseForHandle(handle);
     if (
       !isFn &&
       !inherited &&
       lease !== undefined &&
       recv !== undefined &&
-      (sl === undefined || (sl.gen !== __ksLeaseMapGen && sl.handle > 0)) &&
+      (sl === undefined || sl.gen !== __ksLeaseMapGen) &&
       __ksWeakRefCtor !== null &&
       __ksReflectIsExtensible(target)
     ) {
@@ -6397,52 +6531,17 @@ function __ksBridgeTrapSet(target, key, val, recv) {
 }
 function __ksBridgeTrapHas(target, key) {
   const sl = target[__ksShellLease];
-  if (sl !== undefined && sl.handle < 0 && sl.gen !== __ksLeaseMapGen) {
-    sl.gen = __ksLeaseMapGen;
-  }
   let isFn;
   let handle;
   let lease;
-  if (sl !== undefined && (sl.gen === __ksLeaseMapGen || sl.handle < 0)) {
+  if (sl !== undefined && sl.gen === __ksLeaseMapGen) {
     isFn = false;
     handle = sl.handle;
     lease = sl;
-    if (handle < 0) {
-      let lazyHit = false;
-      if (typeof key === "string") {
-        const lazyKeyId = __ksKeyIdObj[key];
-        if (lazyKeyId !== undefined) {
-          if (lease.flags !== null && lease.flags[lazyKeyId] !== undefined) {
-            lazyHit = true;
-          } else if (
-            lease.lazyMethods !== null &&
-            lease.lazyMethods[lazyKeyId] !== undefined &&
-            __ksCtorPlanValid(lease.lazyCtor)
-          ) {
-            lazyHit = true;
-          }
-        }
-      }
-      if (!lazyHit) {
-        handle = __ksMaterializeLease(lease, undefined, target);
-      } else {
-        return true;
-      }
-    }
   } else {
     isFn = typeof target === "function";
     handle = __ksBridgeHandle(target, isFn);
     if (handle === undefined) return false;
-    if (handle < 0) {
-      if (sl !== undefined && sl.handle < 0) {
-        if (sl.gen !== __ksLeaseMapGen) sl.gen = __ksLeaseMapGen;
-        lease = sl;
-        handle = __ksMaterializeLease(sl, undefined, target);
-      } else {
-        handle = __ksMaterializeProxy(target);
-        if (!(handle > 0)) return false;
-      }
-    }
     if (isFn && key === "prototype") return true;
   }
   if (!isFn && typeof key === "string") {
@@ -6502,13 +6601,14 @@ function __ksBridgeTrapHas(target, key) {
 }
 function __ksBridgeTrapOwnKeys(target) {
   const sl = target[__ksShellLease];
-  if (sl !== undefined && sl.handle < 0 && sl.gen !== __ksLeaseMapGen) {
-    sl.gen = __ksLeaseMapGen;
+  if (sl !== undefined && sl.gen === __ksLeaseMapGen && sl.keys !== null) {
+    const metaIdxFast = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
+    if (sl.epoch === getUint32ArrayMemory0()[metaIdxFast + 6]) return sl.keys;
   }
   let isFn;
   let handle;
   let lease;
-  if (sl !== undefined && (sl.gen === __ksLeaseMapGen || sl.handle < 0)) {
+  if (sl !== undefined && sl.gen === __ksLeaseMapGen) {
     isFn = false;
     handle = sl.handle;
     lease = sl;
@@ -6517,36 +6617,6 @@ function __ksBridgeTrapOwnKeys(target) {
     handle = __ksBridgeHandle(target, isFn);
     if (handle === undefined) return [];
     lease = undefined;
-    if (handle < 0) {
-      if (sl !== undefined && sl.handle < 0) {
-        if (sl.gen !== __ksLeaseMapGen) sl.gen = __ksLeaseMapGen;
-        lease = sl;
-        handle = __ksMaterializeLease(sl, undefined, target);
-      } else {
-        handle = __ksMaterializeProxy(target);
-        if (!(handle > 0)) return [];
-      }
-    }
-  }
-  if (!isFn && lease !== undefined && lease.handle < 0) {
-    let lazyKeys = lease.keys;
-    if (lazyKeys === null) {
-      lazyKeys = [];
-      const lflags = lease.flags;
-      const lnames = lease.lazyNames;
-      const lused = lease.used;
-      if (lflags !== null && lnames !== null && lused !== null) {
-        for (let i = 0; i < lused.length; i++) {
-          const k = lused[i];
-          const lfl = lflags[k];
-          if (lfl !== undefined && (lfl & 3) === 1 && lnames[k] !== undefined) {
-            lazyKeys[lazyKeys.length] = lnames[k];
-          }
-        }
-      }
-      lease.keys = lazyKeys;
-    }
-    return lazyKeys;
   }
   const extensible = !isFn && __ksReflectIsExtensible(target);
   if (extensible) {
@@ -6621,29 +6691,30 @@ function __ksLeaseDescriptor(lease, keyId) {
 }
 function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
   const sl = target[__ksShellLease];
-  if (
-    sl !== undefined &&
-    (sl.gen === __ksLeaseMapGen || sl.handle < 0) &&
-    typeof key === "string"
-  ) {
-    if (sl.handle < 0 && sl.gen !== __ksLeaseMapGen) sl.gen = __ksLeaseMapGen;
+  if (sl !== undefined && sl.gen === __ksLeaseMapGen && typeof key === "string") {
     const fastKeyId = __ksKeyIdObj[key];
     if (fastKeyId !== undefined) {
-      if (sl.handle < 0) return __ksLeaseDescriptor(sl, fastKeyId);
       const metaIdxFast = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
-      const memFast = getUint32ArrayMemory0();
-      if (sl.epoch === memFast[metaIdxFast + 6]) {
+      if (sl.epoch === getUint32ArrayMemory0()[metaIdxFast + 6]) {
+        const descs = sl.descs;
+        if (descs !== undefined) {
+          const d = descs[fastKeyId];
+          if (d !== undefined && sl.flags !== null && sl.vals !== null &&
+              d.__ksFl === sl.flags[fastKeyId]) {
+            const v = sl.vals[fastKeyId];
+            if (d.value !== v) d.value = v;
+            return d;
+          }
+        }
         const fastDesc = __ksLeaseDescriptor(sl, fastKeyId);
         if (fastDesc !== undefined) return fastDesc;
       }
-    } else if (sl.handle < 0) {
-      return undefined;
     }
   }
   let isFn;
   let handle;
   let lease;
-  if (sl !== undefined && (sl.gen === __ksLeaseMapGen || sl.handle < 0)) {
+  if (sl !== undefined && sl.gen === __ksLeaseMapGen) {
     isFn = false;
     handle = sl.handle;
     lease = sl;
@@ -6652,19 +6723,6 @@ function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
     handle = __ksBridgeHandle(target, isFn);
     if (handle === undefined) return undefined;
     lease = undefined;
-    if (handle < 0) {
-      if (sl !== undefined && sl.handle < 0) {
-        if (sl.gen !== __ksLeaseMapGen) sl.gen = __ksLeaseMapGen;
-        lease = sl;
-        handle = __ksMaterializeLease(sl, undefined, target);
-      } else {
-        handle = __ksMaterializeProxy(target);
-        if (!(handle > 0)) return undefined;
-      }
-    }
-  }
-  if (!isFn && handle !== undefined && handle < 0) {
-    if (lease !== undefined) handle = __ksMaterializeLease(lease, undefined, target);
   }
   const metaIdx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
   let mem = getUint32ArrayMemory0();
@@ -6673,7 +6731,7 @@ function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
     if (keyId !== undefined) {
       if (lease === undefined) lease = __ksLeaseForHandle(handle);
       if (lease !== undefined && lease.flags !== null &&
-          (lease.handle < 0 || lease.epoch === mem[metaIdx + 6])) {
+          lease.epoch === mem[metaIdx + 6]) {
         const cachedDesc = __ksLeaseDescriptor(lease, keyId);
         if (cachedDesc !== undefined) return cachedDesc;
       }
@@ -6732,13 +6790,10 @@ function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
 }
 function __ksBridgeTrapGetPrototypeOf(target) {
   const sl = target[__ksShellLease];
-  if (sl !== undefined && sl.handle < 0 && sl.gen !== __ksLeaseMapGen) {
-    sl.gen = __ksLeaseMapGen;
-  }
   let isFn;
   let handle;
   let lease;
-  if (sl !== undefined && (sl.gen === __ksLeaseMapGen || sl.handle < 0)) {
+  if (sl !== undefined && sl.gen === __ksLeaseMapGen) {
     isFn = false;
     handle = sl.handle;
     lease = sl;
@@ -6746,23 +6801,6 @@ function __ksBridgeTrapGetPrototypeOf(target) {
     isFn = typeof target === "function";
     handle = __ksBridgeHandle(target, isFn);
     lease = undefined;
-    if (handle !== undefined && handle < 0) {
-      if (sl !== undefined && sl.handle < 0) {
-        if (sl.gen !== __ksLeaseMapGen) sl.gen = __ksLeaseMapGen;
-        lease = sl;
-        handle = __ksMaterializeLease(sl, undefined, target);
-      } else {
-        handle = __ksMaterializeProxy(target);
-      }
-    }
-  }
-  if (handle !== undefined && !isFn && lease !== undefined && lease.handle < 0 &&
-      __ksCtorPlanValid(lease.lazyCtor)) {
-    const lazyProto = __ksLeaseProxy(lease.lazyCtor.protoSlot);
-    if (lazyProto !== undefined) return lazyProto;
-    handle = __ksMaterializeLease(lease, undefined, target);
-  } else if (handle !== undefined && !isFn && lease !== undefined && lease.handle < 0) {
-    handle = __ksMaterializeLease(lease, undefined, target);
   }
   if (handle !== undefined && !isFn) {
     const metaIdx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
