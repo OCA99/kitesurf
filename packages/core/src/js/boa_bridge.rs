@@ -12383,6 +12383,14 @@ fn bridge_construct_scalar<const N: usize>(handle: f64, tags: u32, nums: [f64; N
             };
             args[i] = value;
         }
+        if lease_state() & V8_LEASE_DIRTY == 0 {
+            if let Some(instance) = target.ks_try_construct_small_scalar_plan(&args, ctx) {
+                if ensure_js_proxy_factory() {
+                    return finish_new_boa_object(&instance, ctx);
+                }
+                return finish_scalar_call(Ok(instance.into()), ctx);
+            }
+        }
         flush_pending_and_bump_epoch_chaperoned(ctx);
         match tramp_construct_raw(&target, &args, ctx) {
             Ok(instance) => {
