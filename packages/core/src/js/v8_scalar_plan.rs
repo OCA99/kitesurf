@@ -159,14 +159,12 @@ pub(crate) struct V8ScalarPlan {
     pub(crate) ops: Vec<V8PlanOp>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct PureCtorField {
     pub(crate) key: Box<str>,
     pub(crate) plan: V8ScalarPlan,
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct PureCtorPlan {
     pub(crate) param_count: u8,
@@ -636,7 +634,6 @@ fn f64_to_i32_slow(x: f64) -> i32 {
 
 const MAX_CTOR_PARAMS: usize = 3;
 
-#[allow(dead_code)]
 pub(crate) fn compile_pure_v8_ctor_plan(source: &str) -> Option<PureCtorPlan> {
     if source.len() > MAX_SRC_LEN {
         return None;
@@ -684,7 +681,6 @@ fn is_pure_ctor_field_plan(plan: &V8ScalarPlan) -> bool {
             .any(|op| matches!(op, V8PlanOp::LoadArgLen { .. }))
 }
 
-#[allow(dead_code)]
 pub(crate) fn exec_pure_v8_ctor_plan(
     plan: &PureCtorPlan,
     args: &[BoaValue],

@@ -121,6 +121,7 @@ function loadBridgePreamble(options = {}) {
     "__ks_v8_construct_s1",
     "__ks_v8_construct_s2",
     "__ks_v8_construct_s3",
+    "__ks_v8_materialize_lazy",
     "__ks_v8_call_method0",
     "__ks_v8_call_method1",
     "__ks_v8_call_method2",
@@ -5539,6 +5540,139 @@ test("construct hot result packs own primitive props and verifies prototype meth
   assert.equal(state.memory[base + 1], 3);
   assert.equal(state.memory[base + 2], 1);
   assert.equal(state.memory[base + 3], 0);
+});
+
+test("pure construct result writes ctor source only for immutable class prototypes", () => {
+  let state;
+  const loaded = loadBridgePreamble({
+    ascii: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_tramp_shims();
+  env.__ks_bridge_set_intrinsic_protos(
+    new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]),
+  );
+  env.__ks_v8_key_set(1, "a");
+  class ImmutableCtor {
+    constructor(a) {
+      this.a = a;
+    }
+  }
+  function WritableCtor(a) {
+    this.a = a;
+  }
+  env.__ks_v8_mirror_set(1, ImmutableCtor);
+  env.__ks_v8_mirror_set(2, WritableCtor);
+  const base = state.planOffset >>> 2;
+  const expectedSource = Function.prototype.toString.call(ImmutableCtor);
+  const first = env.__ks_v8_construct_s1(1, 4, 3, 3, 2 * U32 + 5);
+  assert.ok(first instanceof ImmutableCtor);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+  assert.equal(state.memory[base + 20], expectedSource.length);
+  let src = "";
+  for (let i = 0; i < expectedSource.length; i++) {
+    const word = state.memory[base + 21 + (i >>> 2)];
+    src += String.fromCharCode((word >>> ((i & 3) * 8)) & 0xff);
+  }
+  assert.equal(src, expectedSource);
+
+  const second = env.__ks_v8_construct_s1(2, 4, 5, 4, 2 * U32 + 6);
+  assert.ok(second instanceof WritableCtor);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+  assert.equal(state.memory[base + 20], 0);
+});
+
+test("lazy materialize creates class instance with own data props and pins mirror", () => {
+  let state;
+  const loaded = loadBridgePreamble({
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_tramp_shims();
+  class V8Class {
+    constructor(a, b) {
+      this.x = a;
+      this.y = b;
+    }
+  }
+  env.__ks_v8_mirror_set(1, V8Class);
+  env.__ks_v8_key_set(1, "x");
+  env.__ks_v8_key_set(2, "y");
+  let setterCalls = 0;
+  Object.defineProperty(V8Class.prototype, "x", {
+    configurable: true,
+    set() {
+      setterCalls += 1;
+    },
+  });
+  const base = state.planOffset >>> 2;
+  const xBits = f64Words(42);
+  const yBits = f64Words(-3.5);
+  state.memory[base + 4] = 1;
+  state.memory[base + 6] = xBits[0];
+  state.memory[base + 7] = xBits[1];
+  state.memory[base + 8] = 2;
+  state.memory[base + 10] = yBits[0];
+  state.memory[base + 11] = yBits[1];
+  const preWeak = 2 * U32 + 5;
+  const o = env.__ks_v8_materialize_lazy(1, 2, 9, preWeak);
+  assert.ok(o instanceof V8Class);
+  assert.equal(Object.getPrototypeOf(o), V8Class.prototype);
+  assert.deepEqual(Object.keys(o), ["x", "y"]);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(o, "x"), {
+    value: 42,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  assert.deepEqual(Object.getOwnPropertyDescriptor(o, "y"), {
+    value: -3.5,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  assert.equal(setterCalls, 0);
+  assert.equal(env.__ksV8Mirror[9], o);
+  assert.equal(env.__ksV8MirrorSlots.get(o), 9);
+  assert.equal(env.__ksV8BoaCache.get(o), preWeak);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+  assert.equal(state.memory[HOST_META_IDX + 9], 1);
+});
+
+test("lazy materialize bails on missing constructor or key without pinning", () => {
+  let state;
+  const loaded = loadBridgePreamble({
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_tramp_shims();
+  class V8Class {
+    constructor(a) {
+      this.x = a;
+    }
+  }
+  env.__ks_v8_mirror_set(1, V8Class);
+  env.__ks_v8_key_set(1, "x");
+  const base = state.planOffset >>> 2;
+  const bits = f64Words(7);
+  state.memory[base + 4] = 1;
+  state.memory[base + 6] = bits[0];
+  state.memory[base + 7] = bits[1];
+  assert.equal(env.__ks_v8_materialize_lazy(5, 0, 9, 2 * U32 + 5), undefined);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+  assert.equal(state.memory[HOST_META_IDX + 9], 2);
+  assert.equal(env.__ksV8Mirror[9], undefined);
+  state.memory[base + 4] = 7;
+  assert.equal(env.__ks_v8_materialize_lazy(1, 1, 10, 2 * U32 + 6), undefined);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+  assert.equal(state.memory[HOST_META_IDX + 9], 2);
+  assert.equal(env.__ksV8Mirror[10], undefined);
 });
 
 test("construct hot result skips prototype method hint when an own key shadows it", () => {

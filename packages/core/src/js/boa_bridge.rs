@@ -46,7 +46,8 @@ use crate::js::lease_table::{
     PROP_FLAG_WRITABLE,
 };
 use crate::js::v8_scalar_plan::{
-    compile_v8_scalar_plan, exec_v8_pure_num_plan, exec_v8_scalar_plan, V8PlanExec, V8PlanHost,
+    compile_pure_v8_ctor_plan, compile_v8_scalar_plan, exec_pure_v8_ctor_plan,
+    exec_v8_pure_num_plan, exec_v8_scalar_plan, PureCtorPlan, V8PlanExec, V8PlanHost,
     MAX_THIS_PROPS,
 };
 use crate::js::{dom_fastpath, internals};
@@ -1240,7 +1241,9 @@ fn reset_lease_epochs(state: u16) {
 // Callers must flush dirty writes before invalidating their epoch.
 pub(crate) fn invalidate_value_leases() {
     bump_for_in_epoch();
+    bump_v8_ctor_cache_epoch();
     clear_v8_plan_str_slice_ok();
+    clear_v8_pure_ctor_cache();
     let state = boa_state();
     debug_assert_eq!(state & BOA_STATE_DIRTY, 0);
     if state & (BOA_STATE_VALUE | BOA_STATE_STRINGS) != 0 {
@@ -1250,7 +1253,6 @@ pub(crate) fn invalidate_value_leases() {
             prop_lease_record_negative(slot, key_id, false);
         }
         BOA_TO_V8_EPOCH.with(bump_epoch);
-        bump_v8_ctor_cache_epoch();
         if state & BOA_STATE_STRINGS != 0 {
             BOA_LEASE_STRINGS.with(|cell| cell.borrow_mut().clear());
         }
@@ -1300,6 +1302,7 @@ fn invalidate_has_leases() {
 #[inline]
 pub(crate) fn invalidate_proto_cache() {
     bump_v8_ctor_cache_epoch();
+    clear_v8_pure_ctor_cache();
     if proto_leases_live() {
         BOA_TO_V8_PROTO_EPOCH.with(bump_epoch);
         BOA_TO_V8_NEG_EPOCH.with(bump_epoch);
@@ -2258,6 +2261,164 @@ thread_local! {
         const { RefCell::new([(0, 0); 16]) };
 }
 
+const LAZY_V8_HANDLE_BIT: u64 = 1u64 << 62;
+const PURE_CTOR_CACHE_SLOTS: usize = 4;
+const MAX_PURE_CTOR_SRC: usize = 592;
+const PURE_CTOR_SRC_WORD: usize = 20;
+const PURE_CTOR_SRC_BASE: usize = 21;
+
+struct PureCtorCacheEntry {
+    ctor_slot: u32,
+    epoch: u32,
+    plan: PureCtorPlan,
+    field_key_ids: [u32; MAX_THIS_PROPS],
+    hint_key_id: u32,
+    hint_plan_id: u8,
+}
+
+struct LazyV8Inst {
+    ctor_slot: u32,
+    epoch: u32,
+    field_count: u8,
+    hint_plan_id: u8,
+    hint_key_id: u32,
+    keys: [u32; MAX_THIS_PROPS],
+    vals: [f64; MAX_THIS_PROPS],
+    self_weak: boa_engine::object::WeakJsObject,
+}
+
+struct LazyV8Table {
+    entries: Vec<Option<LazyV8Inst>>,
+    free: Vec<u32>,
+}
+
+impl LazyV8Table {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self) -> u32 {
+        if let Some(idx) = self.free.pop() {
+            return idx + 1;
+        }
+        self.entries.push(None);
+        self.entries.len() as u32
+    }
+
+    fn fill(&mut self, id: u32, inst: LazyV8Inst) -> bool {
+        let Some(idx) = id.checked_sub(1).map(|i| i as usize) else {
+            return false;
+        };
+        let Some(slot) = self.entries.get_mut(idx) else {
+            return false;
+        };
+        *slot = Some(inst);
+        true
+    }
+
+    fn remove(&mut self, id: u32) -> Option<LazyV8Inst> {
+        let idx = usize::try_from(id.checked_sub(1)?).ok()?;
+        let inst = self.entries.get_mut(idx)?.take()?;
+        self.free.push(idx as u32);
+        Some(inst)
+    }
+
+    fn get(&self, id: u32) -> Option<&LazyV8Inst> {
+        let idx = usize::try_from(id.checked_sub(1)?).ok()?;
+        self.entries.get(idx)?.as_ref()
+    }
+
+    fn get_mut(&mut self, id: u32) -> Option<&mut LazyV8Inst> {
+        let idx = usize::try_from(id.checked_sub(1)?).ok()?;
+        self.entries.get_mut(idx)?.as_mut()
+    }
+}
+
+thread_local! {
+    static V8_PURE_CTOR_CACHE: RefCell<[Option<PureCtorCacheEntry>; PURE_CTOR_CACHE_SLOTS]> =
+        const { RefCell::new([const { None }; PURE_CTOR_CACHE_SLOTS]) };
+    static V8_PURE_CTOR_LIVE: Cell<bool> = const { Cell::new(false) };
+    static V8_PURE_CTOR_NEXT: Cell<usize> = const { Cell::new(0) };
+    static LAZY_V8_INSTANCES: RefCell<LazyV8Table> =
+        const { RefCell::new(LazyV8Table::new()) };
+}
+
+fn lazy_v8_remove(lazy_id: u32) -> Option<LazyV8Inst> {
+    LAZY_V8_INSTANCES.with(|cell| cell.borrow_mut().remove(lazy_id))
+}
+
+fn clear_v8_pure_ctor_cache() {
+    V8_PURE_CTOR_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for entry in cache.iter_mut() {
+            *entry = None;
+        }
+    });
+    V8_PURE_CTOR_LIVE.with(|c| c.set(false));
+}
+
+fn clear_v8_pure_ctor_slot(ctor_slot: u32) {
+    V8_PURE_CTOR_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for entry in cache.iter_mut() {
+            if entry.as_ref().is_some_and(|e| e.ctor_slot == ctor_slot) {
+                *entry = None;
+            }
+        }
+        if !cache.iter().any(Option::is_some) {
+            V8_PURE_CTOR_LIVE.with(|c| c.set(false));
+        }
+    });
+}
+
+fn store_v8_pure_ctor_entry(entry: PureCtorCacheEntry) {
+    V8_PURE_CTOR_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for slot in cache.iter_mut() {
+            if slot.as_ref().is_some_and(|e| e.ctor_slot == entry.ctor_slot) {
+                *slot = Some(entry);
+                return;
+            }
+        }
+        for slot in cache.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(entry);
+                return;
+            }
+        }
+        let idx = V8_PURE_CTOR_NEXT.with(|c| {
+            let idx = c.get() & (PURE_CTOR_CACHE_SLOTS - 1);
+            c.set(idx + 1);
+            idx
+        });
+        cache[idx] = Some(entry);
+    });
+    V8_PURE_CTOR_LIVE.with(|c| c.set(true));
+}
+
+fn update_pure_ctor_cache_hint(ctor_slot: u32, key_id: u32, plan_id: u8) {
+    if plan_id == 0 || key_id == 0 || !V8_PURE_CTOR_LIVE.with(Cell::get) {
+        return;
+    }
+    V8_PURE_CTOR_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for entry in cache.iter_mut().flatten() {
+            if entry.ctor_slot != ctor_slot || entry.hint_plan_id != 0 {
+                continue;
+            }
+            let count = entry.plan.fields.len().min(MAX_THIS_PROPS);
+            if entry.field_key_ids[..count].contains(&key_id) {
+                continue;
+            }
+            entry.hint_key_id = key_id;
+            entry.hint_plan_id = plan_id;
+        }
+    });
+}
+
 fn v8_scalar_plan_usable(id: usize) -> bool {
     V8_SCALAR_PLANS.with(|cell| {
         cell.borrow()
@@ -2771,7 +2932,7 @@ fn probe_construct_method_plan(slot: u32, key_id: u32, ctor_slot: u32) -> u8 {
         return 0;
     }
     let plan_id = id as u8;
-    V8_CONSTRUCT_HINT.with(|c| {
+    let hint_ctor = V8_CONSTRUCT_HINT.with(|c| {
         let mut h = c.get();
         if h.slot == slot {
             h.key_id = key_id;
@@ -2779,8 +2940,14 @@ fn probe_construct_method_plan(slot: u32, key_id: u32, ctor_slot: u32) -> u8 {
             h.probe_first = false;
             h.epoch = epoch;
             c.set(h);
+            Some(h.ctor_slot)
+        } else {
+            None
         }
     });
+    if let Some(ctor_slot) = hint_ctor {
+        update_pure_ctor_cache_hint(ctor_slot, key_id, plan_id);
+    }
     plan_id
 }
 
@@ -3059,7 +3226,7 @@ impl V8PlanHost for BridgeV8PlanHost {
     }
 
     fn is_host_proxy(&self, obj: &JsObject) -> bool {
-        bridged_v8_handle_slots(obj).is_some()
+        bridged_v8_handle_slots(obj).is_some() || bridged_lazy_v8_id(obj).is_some()
     }
 
     fn str_slice_pristine(&self) -> bool {
@@ -3604,6 +3771,9 @@ pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
         } else if for_in_after || (post & BOA_STATE_ENUM != 0) {
             bump_for_in_epoch();
         }
+        if V8_PURE_CTOR_LIVE.with(Cell::get) {
+            bump_v8_ctor_cache_epoch();
+        }
         return r;
     }
     let non_live = state & !(BOA_STATE_LIVE | BOA_STATE_NEG);
@@ -3620,6 +3790,9 @@ pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
         post_v8_lease_invalidate(non_live);
     } else {
         bump_for_in(post);
+    }
+    if V8_PURE_CTOR_LIVE.with(Cell::get) {
+        bump_v8_ctor_cache_epoch();
     }
     r
 }
@@ -3640,6 +3813,9 @@ fn with_v8_flag<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> (R, bool) {
     }
     let ran = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed) != 0;
     BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(saved, Ordering::Relaxed);
+    if ran {
+        bump_v8_ctor_cache_epoch();
+    }
     if ran || lease_dirty_pending() {
         flush_pending_and_bump_epoch();
     }
@@ -4134,27 +4310,30 @@ thread_local! {
 }
 
 struct KsV8Release {
-    handle: u64,
+    handle: Cell<u64>,
     // A method proxy's receiver pin rides the same sentinel, so its call trap reads both
     // handles from one own-data read and Drop queues both releases.
     this_handle: Option<u64>,
     // The receiver's boa target rides here too, so a live method keeps its receiver (and the
     // pin its own sentinel holds) alive without a second hidden property on the target.
-    receiver: Option<JsObject>,
+    receiver: Cell<Option<JsObject>>,
 }
 impl boa_engine::gc::Finalize for KsV8Release {}
 // SAFETY: `receiver` is a GC handle this object owns, so it is traced; recording the
 // handles touches no heap and only feeds the cycle collector's census.
 unsafe impl boa_engine::gc::Trace for KsV8Release {
     unsafe fn trace(&self, tracer: &mut boa_engine::gc::Tracer) {
-        CENSUS_SINK.with(|s| {
-            if let Some(v) = s.borrow_mut().as_mut() {
-                v.push(self.handle);
-                if let Some(t) = self.this_handle {
-                    v.push(t);
+        let handle = self.handle.get();
+        if handle & LAZY_V8_HANDLE_BIT == 0 {
+            CENSUS_SINK.with(|s| {
+                if let Some(v) = s.borrow_mut().as_mut() {
+                    v.push(handle);
+                    if let Some(t) = self.this_handle {
+                        v.push(t);
+                    }
                 }
-            }
-        });
+            });
+        }
         // SAFETY: `receiver` is owned by this object, so it stays live for the whole mark.
         unsafe { boa_engine::gc::Trace::trace(&self.receiver, tracer) };
     }
@@ -4967,9 +5146,14 @@ pub(crate) fn cycle_stats() -> String {
 impl boa_engine::JsData for KsV8Release {}
 impl Drop for KsV8Release {
     fn drop(&mut self) {
+        let handle = self.handle.get();
+        if handle & LAZY_V8_HANDLE_BIT != 0 {
+            lazy_v8_remove((handle & !LAZY_V8_HANDLE_BIT) as u32);
+            return;
+        }
         V8_RELEASE_QUEUE.with(|q| {
             let mut q = q.borrow_mut();
-            q.push(self.handle);
+            q.push(handle);
             if let Some(t) = self.this_handle {
                 q.push(t);
             }
@@ -5178,6 +5362,26 @@ fn bridged_v8_handle_slots(o: &JsObject) -> Option<u64> {
     read_v8_handle_slots(target)
 }
 
+#[inline]
+fn lazy_v8_id_slots(target: &JsObject) -> Option<u32> {
+    let release = target.downcast_ref::<KsV8Release>()?;
+    let handle = release.handle.get();
+    if handle & LAZY_V8_HANDLE_BIT == 0 {
+        return None;
+    }
+    Some((handle & !LAZY_V8_HANDLE_BIT) as u32)
+}
+
+#[inline]
+fn bridged_lazy_v8_id(obj: &JsObject) -> Option<u32> {
+    let proxy = obj.downcast_ref::<boa_engine::builtins::proxy::Proxy>()?;
+    let (target, handler) = proxy.target_and_handler_ref()?;
+    if !handler.is::<HostProxyTraps>() {
+        return None;
+    }
+    lazy_v8_id_slots(target)
+}
+
 /// The V8 pin behind `o` only if `o` ITSELF is our proxy: it reads proxy slots, never
 /// [[Get]], so a boa class inheriting a bridged one cannot cross as its parent.
 #[inline(never)]
@@ -5191,6 +5395,11 @@ pub(crate) fn bridged_v8_handle(o: &JsObject, ctx: &mut Context) -> Option<u64> 
     }
     if let Some(handle) = read_v8_handle_slots(target) {
         return Some(handle);
+    }
+    if let Some(lazy_id) = lazy_v8_id_slots(target) {
+        let target = target.clone();
+        drop(proxy);
+        return materialize_lazy_v8_target(&target, lazy_id, ctx);
     }
     // The cold `__ks_h` [[Get]] can run page code, so it takes its own target handle
     // before the proxy borrow drops.
@@ -5265,6 +5474,7 @@ pub(crate) fn replace_v8_value(handle: u64, value: JsValue) -> bool {
     });
     if updated {
         prop_lease_clear_negative_slot(handle as u32);
+        clear_v8_pure_ctor_slot(handle as u32);
     }
     updated
 }
@@ -5275,6 +5485,7 @@ pub(crate) fn release_v8_value(handle: u64) {
     if released {
         __ks_v8_mirror_del(handle as u32);
         prop_lease_clear_negative_slot(handle as u32);
+        clear_v8_pure_ctor_slot(handle as u32);
     }
 }
 
@@ -7146,10 +7357,79 @@ thread_local! {
 // Every trap starts here. A plain-object target holds the handle as native data, and an array
 // or function target holds it in its release sentinel.
 fn read_v8_handle(target: &JsObject, ctx: &mut Context) -> Option<u64> {
-    match read_v8_handle_slots(target) {
-        Some(handle) => Some(handle),
-        None => read_v8_handle_slow(target, ctx),
+    if let Some(release) = target.downcast_ref::<KsV8Release>() {
+        let handle = release.handle.get();
+        if handle & LAZY_V8_HANDLE_BIT == 0 {
+            return Some(handle);
+        }
+        drop(release);
+        return materialize_lazy_v8_target(
+            target,
+            (handle & !LAZY_V8_HANDLE_BIT) as u32,
+            ctx,
+        );
     }
+    read_v8_handle_sentinel(target).or_else(|| read_v8_handle_slow(target, ctx))
+}
+
+#[cold]
+#[inline(never)]
+fn materialize_lazy_v8_target(
+    target: &JsObject,
+    lazy_id: u32,
+    ctx: &mut Context,
+) -> Option<u64> {
+    let inst = lazy_v8_remove(lazy_id)?;
+    let count = usize::from(inst.field_count);
+    if count == 0 || count > MAX_THIS_PROPS {
+        return None;
+    }
+    let pre_handle = V8.with(|t| t.borrow_mut().reserve());
+    let pre_weak = WEAK_BOA.with(|t| t.borrow_mut().reserve());
+    let (v, outcome) = with_v8_lease(ctx, || {
+        for i in 0..count {
+            let base = 4 + i * 4;
+            let bits = inst.vals[i].to_bits();
+            plan_buf_put(base, inst.keys[i]);
+            plan_buf_put(base + 1, 0);
+            plan_buf_put(base + 2, bits as u32);
+            plan_buf_put(base + 3, (bits >> 32) as u32);
+        }
+        BRIDGE_RET_META[V8_CONSTRUCT_WORD].store(0, Ordering::Relaxed);
+        let v = __ks_v8_materialize_lazy(
+            inst.ctor_slot,
+            count as u32,
+            pre_handle as u32,
+            pre_weak as f64,
+        );
+        let outcome = BRIDGE_RET_META[V8_CONSTRUCT_WORD].load(Ordering::Relaxed);
+        (v, outcome)
+    });
+    if outcome != 1 {
+        cancel_construct_reservation(pre_handle, pre_weak);
+        return None;
+    }
+    if !V8.with(|t| t.borrow_mut().fill(pre_handle, v)) {
+        cancel_construct_reservation(pre_handle, pre_weak);
+        return None;
+    }
+    if !WEAK_BOA.with(|t| t.borrow_mut().fill(pre_weak, inst.self_weak)) {
+        WEAK_BOA.with(|t| {
+            t.borrow_mut().cancel(pre_weak);
+        });
+        release_v8_value(pre_handle);
+        return None;
+    }
+    PIN_WEAK_BOA.with(|m| m.borrow_mut().insert(pre_handle, pre_weak));
+    maybe_drain_v8_releases();
+    let old_receiver = if let Some(release) = target.downcast_ref::<KsV8Release>() {
+        release.handle.set(pre_handle);
+        release.receiver.replace(None)
+    } else {
+        None
+    };
+    drop(old_receiver);
+    Some(pre_handle)
 }
 
 // The two native-data slots only. Neither runs page code, so a caller already holding a
@@ -7158,7 +7438,12 @@ fn read_v8_handle(target: &JsObject, ctx: &mut Context) -> Option<u64> {
 #[inline]
 pub(super) fn read_v8_handle_slots(target: &JsObject) -> Option<u64> {
     if let Some(release) = target.downcast_ref::<KsV8Release>() {
-        return Some(release.handle);
+        let handle = release.handle.get();
+        return if handle & LAZY_V8_HANDLE_BIT == 0 {
+            Some(handle)
+        } else {
+            None
+        };
     }
     read_v8_handle_sentinel(target)
 }
@@ -7168,11 +7453,12 @@ fn read_v8_handle_sentinel(target: &JsObject) -> Option<u64> {
     KS_REL_KEY
         .with(|k| {
             own_data_with(target, k, |v| {
-                v.with_object(|s| s.downcast_ref::<KsV8Release>().map(|r| r.handle))
+                v.with_object(|s| s.downcast_ref::<KsV8Release>().map(|r| r.handle.get()))
                     .flatten()
             })
         })
         .flatten()
+        .filter(|&h| h & LAZY_V8_HANDLE_BIT == 0)
 }
 
 // A target with neither slot: the slot read itself is cold, unlike the sentinel above.
@@ -7191,14 +7477,14 @@ fn read_v8_handle_slow(target: &JsObject, ctx: &mut Context) -> Option<u64> {
 #[inline(never)]
 fn read_v8_call_handles(target: &JsObject, ctx: &mut Context) -> Option<(u64, Option<u64>)> {
     if let Some(release) = target.downcast_ref::<KsV8Release>() {
-        return Some((release.handle, release.this_handle));
+        return Some((release.handle.get(), release.this_handle));
     }
     let handles = KS_REL_KEY
         .with(|k| {
             own_data_with(target, k, |v| {
                 v.with_object(|s| {
                     s.downcast_ref::<KsV8Release>()
-                        .map(|r| (r.handle, r.this_handle))
+                        .map(|r| (r.handle.get(), r.this_handle))
                 })
                 .flatten()
             })
@@ -8915,6 +9201,20 @@ fn host_trap_get(
     receiver: &BoaValue,
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
+    if let PropertyKey::String(key_js) = key {
+        if let Some(lazy_id) = lazy_v8_id_slots(target) {
+            let same_receiver = receiver
+                .with_object(|r| bridged_lazy_v8_id(r) == Some(lazy_id))
+                .unwrap_or(false);
+            if same_receiver {
+                if let Some(key_id) = resolve_boa_key_id(key_js) {
+                    if let Some(v) = lazy_v8_try_get(lazy_id, key_id) {
+                        return Ok(v);
+                    }
+                }
+            }
+        }
+    }
     let Some(handle) = read_v8_handle(target, ctx) else {
         return Ok(BoaValue::undefined());
     };
@@ -9022,6 +9322,9 @@ fn host_trap_get_named_pure(
     let key_id = cached_key_id.get();
     if key_id == 0 {
         return None;
+    }
+    if let Some(lazy_id) = lazy_v8_id_slots(target) {
+        return lazy_v8_try_get(lazy_id, key_id);
     }
     if !value_leases_live() {
         return None;
@@ -9154,9 +9457,21 @@ fn host_trap_get_named_direct(
     cached_key_id: &Cell<u32>,
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
-    let Some(handle) = read_v8_handle_slots(target)
-        .or_else(|| read_v8_handle_slow(target, ctx))
-    else {
+    if let Some(lazy_id) = lazy_v8_id_slots(target) {
+        let mut key_id = cached_key_id.get();
+        if key_id == 0 {
+            if let Some(id) = resolve_boa_key_id(key_js) {
+                cached_key_id.set(id);
+                key_id = id;
+            }
+        }
+        if key_id != 0 {
+            if let Some(v) = lazy_v8_try_get(lazy_id, key_id) {
+                return Ok(v);
+            }
+        }
+    }
+    let Some(handle) = read_v8_handle(target, ctx) else {
         return Ok(BoaValue::undefined());
     };
     if dom_fastpath::has_brands() {
@@ -9965,6 +10280,7 @@ fn host_trap_call_method_named_eligible(
 ) -> bool {
     if !dom_fastpath::has_brands() {
         return read_v8_handle_slots(target).is_some()
+            || lazy_v8_id_slots(target).is_some()
             || read_v8_handle_slow(target, ctx).is_some();
     }
     let Some(handle) = read_v8_handle(target, ctx) else {
@@ -10428,6 +10744,20 @@ fn host_trap_call_method_named(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
+    if let Some(lazy_id) = lazy_v8_id_slots(target) {
+        let mut key_id = cached_key_id.get();
+        if key_id == 0 {
+            if let Some(id) = resolve_boa_key_id(key_js) {
+                cached_key_id.set(id);
+                key_id = id;
+            }
+        }
+        if key_id != 0 {
+            if let Some(res) = lazy_v8_try_call_hint_method(lazy_id, key_id, args) {
+                return res;
+            }
+        }
+    }
     let Some(handle) = read_v8_handle(target, ctx) else {
         return Err(not_callable_error());
     };
@@ -10544,16 +10874,255 @@ fn cancel_construct_reservation(handle: u64, weak: u64) {
     });
 }
 
+#[inline]
+fn lazy_v8_try_get(lazy_id: u32, key_id: u32) -> Option<BoaValue> {
+    let val = LAZY_V8_INSTANCES.with(|cell| -> Option<f64> {
+        let table = cell.borrow();
+        let inst = table.get(lazy_id)?;
+        let epoch = V8_CTOR_CACHE_EPOCH.with(Cell::get);
+        if epoch == 0 || inst.epoch != epoch {
+            return None;
+        }
+        let count = usize::from(inst.field_count).min(MAX_THIS_PROPS);
+        for i in 0..count {
+            if inst.keys[i] == key_id {
+                return Some(inst.vals[i]);
+            }
+        }
+        None
+    })?;
+    Some(BoaValue::from(val))
+}
+
+#[inline]
+fn lazy_v8_try_set(lazy_id: u32, key_id: u32, val: f64) -> Option<bool> {
+    LAZY_V8_INSTANCES.with(|cell| {
+        let mut table = cell.borrow_mut();
+        let inst = table.get_mut(lazy_id)?;
+        let epoch = V8_CTOR_CACHE_EPOCH.with(Cell::get);
+        if epoch == 0 || inst.epoch != epoch {
+            return None;
+        }
+        let count = usize::from(inst.field_count).min(MAX_THIS_PROPS);
+        for i in 0..count {
+            if inst.keys[i] == key_id {
+                inst.vals[i] = val;
+                return Some(true);
+            }
+        }
+        None
+    })
+}
+
+fn lazy_v8_try_call_hint_method(
+    lazy_id: u32,
+    key_id: u32,
+    args: &[BoaValue],
+) -> Option<JsResult<BoaValue>> {
+    let epoch = V8_CTOR_CACHE_EPOCH.with(Cell::get);
+    if epoch == 0 {
+        return None;
+    }
+    let (field_count, hint_plan_id, keys, inst_vals) = LAZY_V8_INSTANCES.with(
+        |cell| -> Option<(usize, u8, [u32; MAX_THIS_PROPS], [f64; MAX_THIS_PROPS])> {
+            let table = cell.borrow();
+            let inst = table.get(lazy_id)?;
+            if inst.epoch != epoch || inst.hint_plan_id == 0 || inst.hint_key_id != key_id {
+                return None;
+            }
+            Some((
+                usize::from(inst.field_count).min(MAX_THIS_PROPS),
+                inst.hint_plan_id,
+                inst.keys,
+                inst.vals,
+            ))
+        },
+    )?;
+    let outcome = V8_SCALAR_PLANS.with(
+        |cell| -> Option<(BoaValue, u8, usize, [usize; MAX_THIS_PROPS], [f64; MAX_THIS_PROPS])> {
+            let plans = cell.borrow();
+            let compiled = plans
+                .get(hint_plan_id as usize)
+                .and_then(|p| p.as_ref())
+                .and_then(|p| p.as_ref())?;
+            if !compiled.plan.is_pure_num
+                || compiled.plan.has_call_param
+                || compiled.plan.uses_str_slice
+            {
+                return None;
+            }
+            let prop_len = compiled.plan.this_props.len();
+            if prop_len > MAX_THIS_PROPS || prop_len > field_count {
+                return None;
+            }
+            let mut map = [0usize; MAX_THIS_PROPS];
+            let mut plan_vals = [0.0f64; MAX_THIS_PROPS];
+            for p in 0..prop_len {
+                let prop_key = *compiled.this_key_ids.get(p)?;
+                if prop_key == 0 {
+                    return None;
+                }
+                let j = keys[..field_count].iter().position(|&k| k == prop_key)?;
+                map[p] = j;
+                plan_vals[p] = inst_vals[j];
+            }
+            let writable_mask = (1u8 << prop_len) - 1;
+            let (val, dirty_mask) = exec_v8_pure_num_plan(
+                &compiled.plan,
+                args,
+                &mut plan_vals,
+                writable_mask,
+                plan_v8_math_imul_ok(),
+            )?;
+            Some((val, dirty_mask, prop_len, map, plan_vals))
+        },
+    );
+    let (val, dirty_mask, prop_len, map, plan_vals) = outcome?;
+    if dirty_mask != 0 {
+        LAZY_V8_INSTANCES.with(|cell| {
+            let mut table = cell.borrow_mut();
+            if let Some(inst) = table.get_mut(lazy_id) {
+                for p in 0..prop_len {
+                    if (dirty_mask & (1u8 << p)) != 0 {
+                        inst.vals[map[p]] = plan_vals[p];
+                    }
+                }
+            }
+        });
+    }
+    Some(Ok(val))
+}
+
+#[inline(never)]
+fn make_lazy_v8_proxy(lazy_id: u32, ctor_target: &JsObject, ctx: &mut Context) -> JsObject {
+    let (handler, object_proto_shape) = proxy_handler(false, ctx);
+    let handle = LAZY_V8_HANDLE_BIT | u64::from(lazy_id);
+    let target = JsObject::from_shared_shape_and_data(
+        object_proto_shape,
+        KsV8Release {
+            handle: Cell::new(handle),
+            this_handle: None,
+            receiver: Cell::new(Some(ctor_target.clone())),
+        },
+    );
+    make_v8_proxy_object(target.upcast(), handler, ctx)
+}
+
+fn try_construct_lazy_v8_pure(
+    slot: u32,
+    target: &JsObject,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> Option<JsObject> {
+    if !V8_PURE_CTOR_LIVE.with(Cell::get) {
+        return None;
+    }
+    let epoch = V8_CTOR_CACHE_EPOCH.with(Cell::get);
+    if epoch == 0 {
+        return None;
+    }
+    let (vals, field_count, hint_key_id, hint_plan_id, keys) =
+        V8_PURE_CTOR_CACHE.with(
+            |cell| -> Option<([f64; MAX_THIS_PROPS], u8, u32, u8, [u32; MAX_THIS_PROPS])> {
+                let cache = cell.borrow();
+                let entry = cache
+                    .iter()
+                    .flatten()
+                    .find(|e| e.ctor_slot == slot && e.epoch == epoch)?;
+                let vals = exec_pure_v8_ctor_plan(&entry.plan, args, plan_v8_math_imul_ok())?;
+                let field_count = u8::try_from(entry.plan.fields.len()).ok()?;
+                Some((
+                    vals,
+                    field_count,
+                    entry.hint_key_id,
+                    entry.hint_plan_id,
+                    entry.field_key_ids,
+                ))
+            },
+        )?;
+    let lazy_id = LAZY_V8_INSTANCES.with(|cell| cell.borrow_mut().alloc());
+    let proxy = make_lazy_v8_proxy(lazy_id, target, ctx);
+    let inst = LazyV8Inst {
+        ctor_slot: slot,
+        epoch,
+        field_count,
+        hint_plan_id,
+        hint_key_id,
+        keys,
+        vals,
+        self_weak: proxy.downgrade(),
+    };
+    if !LAZY_V8_INSTANCES.with(|cell| cell.borrow_mut().fill(lazy_id, inst)) {
+        return None;
+    }
+    Some(proxy)
+}
+
+fn record_pure_ctor_cache(
+    ctor_slot: u32,
+    prop_count: usize,
+    field_key_ids: [u32; MAX_THIS_PROPS],
+    hint_key_id: u32,
+    hint_plan_id: u8,
+    src_len: usize,
+) {
+    if src_len < 1
+        || src_len > MAX_PURE_CTOR_SRC
+        || prop_count < 1
+        || prop_count > MAX_THIS_PROPS
+    {
+        return;
+    }
+    let mut bytes = [0u8; MAX_PURE_CTOR_SRC];
+    for i in 0..src_len {
+        let word = BRIDGE_PLAN_BUF[PURE_CTOR_SRC_BASE + (i >> 2)].load(Ordering::Relaxed);
+        let byte = ((word >> ((i & 3) * 8)) & 0xff) as u8;
+        if byte >= 0x80 {
+            return;
+        }
+        bytes[i] = byte;
+    }
+    let Ok(src) = std::str::from_utf8(&bytes[..src_len]) else {
+        return;
+    };
+    let Some(plan) = compile_pure_v8_ctor_plan(src) else {
+        return;
+    };
+    if plan.param_count > 3 || plan.fields.len() != prop_count {
+        return;
+    }
+    for i in 0..prop_count {
+        let key = JsString::from(plan.fields[i].key.as_ref());
+        if field_key_ids[i] == 0 || resolve_boa_key_id(&key) != Some(field_key_ids[i]) {
+            return;
+        }
+    }
+    let epoch = V8_CTOR_CACHE_EPOCH.with(Cell::get);
+    if epoch == 0 {
+        return;
+    }
+    store_v8_pure_ctor_entry(PureCtorCacheEntry {
+        ctor_slot,
+        epoch,
+        plan,
+        field_key_ids,
+        hint_key_id,
+        hint_plan_id,
+    });
+}
+
 fn record_construct_pack_and_hint(pre_slot: u32, ctor_slot: u32) {
+    let src_len = BRIDGE_PLAN_BUF[PURE_CTOR_SRC_WORD].swap(0, Ordering::Relaxed) as usize;
     BOA_TO_V8_STATE.with(|c| c.set(c.get() | BOA_STATE_LIVE | BOA_STATE_VALUE));
     let epoch = boa_to_v8_epoch();
     if epoch == 0 {
         return;
     }
     let prop_count = BRIDGE_PLAN_BUF[0].load(Ordering::Relaxed) as usize;
-    if prop_count > 4 {
+    if prop_count > MAX_THIS_PROPS {
         return;
     }
+    let mut field_key_ids = [0u32; MAX_THIS_PROPS];
     if prop_count > 0 {
         let mut any = false;
         PROP_LEASES.with(|cell| {
@@ -10561,6 +11130,7 @@ fn record_construct_pack_and_hint(pre_slot: u32, ctor_slot: u32) {
             for i in 0..prop_count {
                 let base = 4 + i * 4;
                 let kid = BRIDGE_PLAN_BUF[base].load(Ordering::Relaxed);
+                field_key_ids[i] = kid;
                 let packed = BRIDGE_PLAN_BUF[base + 1].load(Ordering::Relaxed);
                 let tag = (packed & 0xff) as u8;
                 if kid == 0 || tag > LV_NUM {
@@ -10596,6 +11166,14 @@ fn record_construct_pack_and_hint(pre_slot: u32, ctor_slot: u32) {
     } else {
         (0, 0)
     };
+    record_pure_ctor_cache(
+        ctor_slot,
+        prop_count,
+        field_key_ids,
+        key_id,
+        plan_id,
+        src_len,
+    );
     V8_CONSTRUCT_HINT.with(|c| {
         c.set(ConstructMethodHint {
             slot: pre_slot,
@@ -10620,6 +11198,9 @@ fn host_trap_construct(
         .ok_or_else(|| trap_construct_error("construct: no handle"))?;
     if args.len() <= 3 && trap_construct_same_target(target, new_target) {
         if let Some(slot) = fast_v8_slot(handle) {
+            if let Some(proxy) = try_construct_lazy_v8_pure(slot, target, args, ctx) {
+                return Ok(proxy);
+            }
             let mut tags = 0;
             let mut nums = [0.0; 3];
             let mut pins = [0; 3];
@@ -10686,6 +11267,9 @@ fn host_trap_construct(
                 BRIDGE_RET_META[V8_CONSTRUCT_WORD].store(0, Ordering::Relaxed);
                 let ran = ran || outcome != 5;
                 if ran {
+                    if outcome != 5 {
+                        bump_v8_ctor_cache_epoch();
+                    }
                     let post = boa_state();
                     let non_live = post & !(BOA_STATE_LIVE | BOA_STATE_NEG);
                     if non_live != 0 {
@@ -11113,15 +11697,21 @@ fn host_trap_set_named_pure(
     value: &BoaValue,
 ) -> Option<bool> {
     use crate::js::lease_table::ScalarUpdate;
+    let key_id = cached_key_id.get();
+    if key_id == 0 {
+        return None;
+    }
+    if let Some(lazy_id) = lazy_v8_id_slots(target) {
+        let Some(n) = value.as_number() else {
+            return None;
+        };
+        return lazy_v8_try_set(lazy_id, key_id, n);
+    }
     if V8_RELEASE_PENDING.with(Cell::get) {
         return None;
     }
     let state = boa_state();
     if state & (BOA_STATE_VALUE | BOA_STATE_STRINGS) == 0 {
-        return None;
-    }
-    let key_id = cached_key_id.get();
-    if key_id == 0 {
         return None;
     }
     let (tag, bits) = if let Some(n) = value.as_number() {
@@ -11201,10 +11791,6 @@ fn host_trap_set_named_direct(
     value: &BoaValue,
     ctx: &mut Context,
 ) -> JsResult<bool> {
-    let Some(handle) = read_v8_handle(target, ctx) else {
-        return Ok(false);
-    };
-    maybe_drain_v8_releases();
     let mut key_id = cached_key_id.get();
     if key_id == 0 {
         if let Some(id) = resolve_boa_key_id(key_js) {
@@ -11212,6 +11798,19 @@ fn host_trap_set_named_direct(
             key_id = id;
         }
     }
+    if let Some(lazy_id) = lazy_v8_id_slots(target) {
+        if key_id != 0 {
+            if let Some(n) = value.as_number() {
+                if let Some(res) = lazy_v8_try_set(lazy_id, key_id, n) {
+                    return Ok(res);
+                }
+            }
+        }
+    }
+    let Some(handle) = read_v8_handle(target, ctx) else {
+        return Ok(false);
+    };
+    maybe_drain_v8_releases();
     let mut checked_lease = false;
     let mut negative_lease = false;
     if key_id != 0 {
@@ -12150,9 +12749,9 @@ fn release_sentinel(
     JsObject::from_shared_shape_and_data(
         shape,
         KsV8Release {
-            handle,
+            handle: Cell::new(handle),
             this_handle: this.map(|(h, _)| h),
-            receiver: this.map(|(_, o)| o.clone()),
+            receiver: Cell::new(this.map(|(_, o)| o.clone())),
         },
     )
 }
@@ -14886,6 +15485,12 @@ extern "C" {
     fn __ks_v8_call_s4(slot: u32, tags: u32, this_num: f64, a0: f64, a1: f64, a2: f64, a3: f64) -> f64;
     fn __ks_v8_call_s5(slot: u32, tags: u32, this_num: f64, a0: f64, a1: f64, a2: f64, a3: f64, a4: f64) -> f64;
     fn __ks_v8_construct_s0(slot: u32, pre_slot: u32, pre_weak: f64) -> JsValue;
+    fn __ks_v8_materialize_lazy(
+        ctor_slot: u32,
+        count: u32,
+        pre_slot: u32,
+        pre_weak: f64,
+    ) -> JsValue;
     fn __ks_v8_construct_s1(
         slot: u32,
         tags: u32,
