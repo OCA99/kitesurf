@@ -1288,6 +1288,7 @@ fn prop_lease_lookup(slot: u32, key_id: u32) -> Option<(LeaseVal, u8)> {
     Some((hit.val, hit.flags))
 }
 
+#[inline]
 fn prop_lease_lookup_negative(slot: u32, key_id: u32) -> bool {
     if !neg_leases_live() {
         return false;
@@ -4627,15 +4628,20 @@ thread_local! {
     static BOA_KEY_NEXT: Cell<u32> = const { Cell::new(1) };
     static BOA_KEY_CACHE: RefCell<[Option<(JsString, u32)>; 32]> =
         RefCell::new(std::array::from_fn(|_| None));
-    static LENGTH_KEY_ID: Cell<u32> = const { Cell::new(0) };
-    static BYTE_LENGTH_KEY_ID: Cell<u32> = const { Cell::new(0) };
+    // `(length_id, byte_length_id)`; each 0 until that key is interned.
+    static SPECIAL_LEN_KEY_IDS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+}
+
+#[inline]
+fn special_len_key_ids() -> (u32, u32) {
+    SPECIAL_LEN_KEY_IDS.with(Cell::get)
 }
 
 // Bounded string-id cache shared with the glue: 1..=512 Rust-owned, 513..=1024 V8-owned.
 const STR_ID_CAP: u32 = 512;
 const STR_ID_TOTAL_CAP: u32 = 1024;
-const STR_ID_MAX_LEN: usize = 256;
-const STR_INTERN_AUTO_MAX_LEN: usize = 256;
+const STR_ID_MAX_LEN: usize = 512;
+const STR_INTERN_AUTO_MAX_LEN: usize = 512;
 const BOA_STR_ID_CACHE_SLOTS: usize = 64;
 const BOA_STR_ID_MRU_SLOTS: usize = 2;
 
@@ -4761,9 +4767,15 @@ fn resolve_boa_key_id(key: &JsString) -> Option<u32> {
     });
     BOA_KEY_CACHE.with(|cache| cache.borrow_mut()[slot] = Some((key.clone(), id)));
     if key.len() == 6 && key == &js_string!("length") {
-        LENGTH_KEY_ID.with(|c| c.set(id));
+        SPECIAL_LEN_KEY_IDS.with(|c| {
+            let (_, byte_length_id) = c.get();
+            c.set((id, byte_length_id));
+        });
     } else if key.len() == 10 && key == &js_string!("byteLength") {
-        BYTE_LENGTH_KEY_ID.with(|c| c.set(id));
+        SPECIAL_LEN_KEY_IDS.with(|c| {
+            let (length_id, _) = c.get();
+            c.set((length_id, id));
+        });
     }
     Some(id)
 }
@@ -7895,8 +7907,7 @@ fn host_trap_get_named_direct(
         }
     }
     let (is_length, is_byte_length) = if key_id != 0 {
-        let length_id = LENGTH_KEY_ID.with(Cell::get);
-        let byte_length_id = BYTE_LENGTH_KEY_ID.with(Cell::get);
+        let (length_id, byte_length_id) = special_len_key_ids();
         (key_id == length_id, key_id == byte_length_id)
     } else {
         (
