@@ -160,6 +160,12 @@ function loadBridgePreamble(options = {}) {
     "__ksPrehydrateIdx",
     "__ksApplyPrehydrate",
     "__ksMaybeApplyPrehydrate",
+    "__ksDecodeSmallPlan",
+    "__ksRunSmallPlan",
+    "__ksPlanBail",
+    "__ksJsPlans",
+    "__ksTryExportFnPlan",
+    "__ksTryExportAccPlan",
   ];
   if (options.ascii) names.push("__ks_str_to_ascii_buf", "__ks_str_from_ascii_buf");
   const state = {
@@ -170,6 +176,7 @@ function loadBridgePreamble(options = {}) {
     lvIdxOffset: 10240,
     constructPackOffset: 3328,
     prehydrateOffset: PREHYDRATE_BYTE_OFFSET,
+    planOffset: 14336,
     stringOffset: 4096,
     proxyTrackingActive: false,
     calls: [],
@@ -5935,4 +5942,486 @@ test("enum snapshot defers interning until all keys validate and rejects traps",
   env.__ks_v8_mirror_set(2, { ["x".repeat(65)]: 1 });
   assert.equal(env.__ks_v8_enum_snapshot(2), 0);
   assert.equal(interned, 0);
+});
+
+function writeSmallPlan(state, plan) {
+  const base = state.planOffset >>> 2;
+  const mem = state.memory;
+  for (let i = 0; i < 170; i++) mem[base + i] = 0;
+  const consts = plan.consts ?? [];
+  const props = plan.props ?? [];
+  const steps = plan.steps ?? [];
+  const envProps = plan.envProps ?? [];
+  const strConsts = plan.strConsts ?? [];
+  const envHandle = plan.envHandle ?? 0;
+  const flags = plan.flags ?? 0;
+  mem[base] = flags >>> 0;
+  mem[base + 1] = (((plan.regCount ?? 0) |
+    (steps.length << 8) |
+    (props.length << 16) |
+    (strConsts.length << 24)) >>> 0);
+  mem[base + 2] = consts.length;
+  mem[base + 3] = envHandle >>> 0;
+  mem[base + 4] = envHandle >= U32 ? Math.floor(envHandle / U32) : 0;
+  mem[base + 5] = envProps.length;
+  for (let i = 0; i < consts.length; i++) mem[base + 6 + i] = consts[i] | 0;
+  for (let i = 0; i < props.length; i++) mem[base + 22 + i] = props[i] >>> 0;
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    mem[base + 26 + i] =
+      (step[0] | (step[1] << 8) | (step[2] << 16) | (step[3] << 24)) >>> 0;
+  }
+  for (let i = 0; i < envProps.length; i++) {
+    const entry = envProps[i];
+    const eb = base + 58 + i * 4;
+    mem[eb] = entry.boaKeyId >>> 0;
+    mem[eb + 1] = ((entry.tag | (entry.writable ? 16 : 0)) >>> 0);
+    mem[eb + 2] = (entry.w2 ?? 0) >>> 0;
+    mem[eb + 3] = (entry.w3 ?? 0) >>> 0;
+  }
+  if (strConsts.length > 0) {
+    const u8 = new Uint8Array(mem.buffer);
+    for (let s = 0; s < strConsts.length; s++) {
+      const text = strConsts[s];
+      const sb = base + 90 + s * 20;
+      mem[sb] = text.length;
+      const off = (sb + 1) * 4;
+      for (let j = 0; j < text.length; j++) u8[off + j] = text.charCodeAt(j) & 0xff;
+    }
+  }
+}
+
+function loadPlanEnv(extraRawWasm = {}) {
+  let state;
+  const loaded = loadBridgePreamble({
+    rawWasm: {
+      ks_bridge_plan_buf_ptr: () => state.planOffset,
+      ...extraRawWasm,
+    },
+  });
+  state = loaded.state;
+  loaded.env.__ks_bridge_tramp_shims();
+  return { env: loaded.env, state };
+}
+
+test("small plan executes pure numeric and string length plans and bails on mismatches", () => {
+  const { env, state } = loadPlanEnv();
+  const epoch = state.memory[LEASE_EPOCH_IDX];
+  writeSmallPlan(state, {
+    regCount: 7,
+    consts: [3, 1, 0],
+    steps: [
+      [0, 0, 0, 0],
+      [2, 1, 0, 0],
+      [13, 2, 0, 1],
+      [2, 3, 1, 0],
+      [11, 4, 2, 3],
+      [2, 5, 2, 0],
+      [15, 6, 4, 5],
+      [37, 0, 6, 0],
+    ],
+  });
+  const plan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(plan);
+  assert.equal(plan.flags, 0);
+  assert.equal(plan.regCount, 7);
+  assert.equal(plan.stepCount, 8);
+  assert.equal(plan.envEpoch, epoch);
+  const run = (p, args, thisHandle = 0, ep = epoch) =>
+    env.__ksRunSmallPlan(
+      p,
+      thisHandle,
+      args[0],
+      args[1],
+      args[2],
+      args[3],
+      args[4],
+      args.length,
+      ep,
+    );
+  assert.equal(run(plan, [5]), 16);
+  assert.equal(run(plan, [1.5]), 5);
+  assert.equal(run(plan, [-4]), -11);
+  assert.equal(run(plan, ["5"]), env.__ksPlanBail);
+  assert.equal(run(plan, []), env.__ksPlanBail);
+  assert.equal(run(plan, [7], 0, epoch + 1), 22);
+
+  writeSmallPlan(state, {
+    regCount: 2,
+    steps: [
+      [0, 0, 0, 0],
+      [10, 1, 0, 0],
+      [37, 0, 1, 0],
+    ],
+  });
+  const lenPlan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(lenPlan);
+  assert.equal(run(lenPlan, ["abc"]), 3);
+  assert.equal(run(lenPlan, [""]), 0);
+  assert.equal(run(lenPlan, [42]), env.__ksPlanBail);
+  assert.equal(run(lenPlan, []), env.__ksPlanBail);
+
+  writeSmallPlan(state, {
+    regCount: 3,
+    strConsts: ["n="],
+    steps: [
+      [4, 0, 0, 0],
+      [0, 1, 0, 0],
+      [11, 2, 0, 1],
+      [37, 0, 2, 0],
+    ],
+  });
+  const strPlan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(strPlan);
+  assert.equal(strPlan.strConsts[0], "n=");
+  assert.equal(run(strPlan, [5]), "n=5");
+  assert.equal(run(strPlan, ["x"]), env.__ksPlanBail);
+  assert.equal(run(strPlan, []), env.__ksPlanBail);
+});
+
+test("small plan this reads and staged writes validate lease epoch and writability", () => {
+  const { env, state } = loadPlanEnv();
+  const handle = 2 * U32 + 7;
+  const shell = targetForHandle(env, handle);
+  env.__ks_v8_key_set(1, "x");
+  const xKey = internKeyId(env, "x");
+  state.fns.shimGetId = () => {
+    setLeaseFlags(state, 1 | 2);
+    return 7;
+  };
+  assert.equal(env.__ksBridgeTrapGet(shell, "x", undefined), 7);
+  const lease = env.__ksBoaLease.get(handle);
+  assert.ok(lease);
+  assert.equal(lease.flags[xKey], 5);
+  const epoch = state.memory[LEASE_EPOCH_IDX];
+  writeSmallPlan(state, {
+    flags: 1,
+    regCount: 4,
+    props: [1],
+    consts: [1],
+    steps: [
+      [1, 0, 0, 0],
+      [36, 1, 0, 0],
+      [2, 2, 0, 0],
+      [11, 3, 1, 2],
+      [37, 0, 3, 0],
+    ],
+  });
+  const readPlan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(readPlan);
+  assert.equal(readPlan.propNames[0], "x");
+  assert.equal(readPlan.propKeyIds[0], xKey);
+  const run = (p, args, thisHandle, ep = epoch) =>
+    env.__ksRunSmallPlan(
+      p,
+      thisHandle,
+      args[0],
+      args[1],
+      args[2],
+      args[3],
+      args[4],
+      args.length,
+      ep,
+    );
+  assert.equal(run(readPlan, [], handle), 8);
+  assert.equal(run(readPlan, [], 0), env.__ksPlanBail);
+  state.memory[LEASE_EPOCH_IDX] = (epoch + 1) >>> 0;
+  assert.equal(run(readPlan, [], handle, epoch + 1), env.__ksPlanBail);
+  state.memory[LEASE_EPOCH_IDX] = epoch;
+
+  writeSmallPlan(state, {
+    flags: 1 | 2,
+    regCount: 2,
+    props: [1],
+    steps: [
+      [0, 0, 0, 0],
+      [1, 1, 0, 0],
+      [9, 1, 0, 0],
+      [37, 0, 255, 0],
+    ],
+  });
+  const writePlan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(writePlan);
+  assert.equal(run(writePlan, [9], handle), undefined);
+  assert.equal(lease.vals[xKey], 9);
+  assert.equal(lease.dirty[xKey], 9);
+  assert.equal(lease.queued, true);
+  assert.equal(state.memory[LEASE_STATE_IDX], 3);
+  state.fns.shimSetId = () => 1;
+  env.__ksFlushDirtyLeases();
+  assert.equal(lease.dirty, null);
+  assert.equal(lease.queued, false);
+  lease.flags[xKey] = 1;
+  assert.equal(run(writePlan, [5], handle), env.__ksPlanBail);
+  assert.equal(lease.vals[xKey], 9);
+  assert.equal(lease.dirty, null);
+  lease.flags[xKey] = 5;
+  state.memory[LEASE_EPOCH_IDX] = (epoch + 1) >>> 0;
+  assert.equal(run(writePlan, [5], handle, epoch + 1), env.__ksPlanBail);
+  assert.equal(lease.dirty, null);
+  assert.equal(lease.vals[xKey], 9);
+});
+
+test("small plan env hydration and accessor plans stay atomic and epoch bound", () => {
+  const { env, state } = loadPlanEnv();
+  const envHandle = 3 * U32 + 5;
+  env.__ks_v8_key_set(7, "count");
+  const countKey = internKeyId(env, "count");
+  const epoch = state.memory[LEASE_EPOCH_IDX];
+  const bits = f64Words(10);
+  writeSmallPlan(state, {
+    flags: 4 | 16,
+    regCount: 2,
+    props: [7],
+    envHandle,
+    envProps: [{ boaKeyId: 7, tag: 4, writable: true, w2: bits[0], w3: bits[1] }],
+    steps: [
+      [5, 0, 0, 0],
+      [8, 1, 0, 0],
+      [37, 0, 1, 0],
+    ],
+  });
+  const getPlan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(getPlan);
+  assert.equal(getPlan.envHandle, envHandle);
+  const lease = env.__ksBoaLease.get(envHandle);
+  assert.ok(lease);
+  assert.equal(lease.epoch, epoch);
+  assert.equal(lease.flags[countKey], 5);
+  assert.equal(lease.vals[countKey], 10);
+  const run = (p, args, ep = epoch) =>
+    env.__ksRunSmallPlan(
+      p,
+      0,
+      args[0],
+      args[1],
+      args[2],
+      args[3],
+      args[4],
+      args.length,
+      ep,
+    );
+  assert.equal(run(getPlan, []), 10);
+  state.memory[LEASE_EPOCH_IDX] = (epoch + 1) >>> 0;
+  assert.equal(run(getPlan, [], epoch + 1), env.__ksPlanBail);
+  state.memory[LEASE_EPOCH_IDX] = epoch;
+
+  writeSmallPlan(state, {
+    flags: 4 | 16 | 2,
+    regCount: 3,
+    props: [7],
+    envHandle,
+    envProps: [{ boaKeyId: 7, tag: 4, writable: true, w2: bits[0], w3: bits[1] }],
+    steps: [
+      [0, 0, 0, 0],
+      [5, 1, 0, 0],
+      [9, 1, 0, 0],
+      [0, 2, 1, 0],
+      [10, 2, 2, 0],
+      [37, 0, 255, 0],
+    ],
+  });
+  const setPlan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(setPlan);
+  assert.equal(run(setPlan, [20, 7]), env.__ksPlanBail);
+  assert.equal(lease.vals[countKey], 10);
+  assert.equal(lease.dirty, null);
+  assert.equal(lease.queued, false);
+  assert.equal(run(setPlan, [20, "ok"]), undefined);
+  assert.equal(lease.vals[countKey], 20);
+  assert.equal(lease.dirty[countKey], 20);
+  assert.equal(lease.queued, true);
+  state.memory[LEASE_EPOCH_IDX] = (epoch + 1) >>> 0;
+  assert.equal(run(setPlan, [30, "ok"], epoch + 1), env.__ksPlanBail);
+  assert.equal(lease.vals[countKey], 20);
+});
+
+test("small plan strict equality, jump and imul match pingpong cb semantics", () => {
+  const { env, state } = loadPlanEnv();
+  const evtHandle = 4 * U32 + 9;
+  const otherHandle = 4 * U32 + 11;
+  const evtProxy = {};
+  const otherProxy = {};
+  env.__ksOurV8.set(evtProxy, evtHandle);
+  env.__ksOurV8.set(otherProxy, otherHandle);
+  env.__ks_v8_key_set(1, "id");
+  const idKey = internKeyId(env, "id");
+  state.fns.shimGetId = () => {
+    setLeaseFlags(state, 1);
+    return 5;
+  };
+  assert.equal(
+    env.__ksBridgeTrapGet(targetForHandle(env, evtHandle), "id", undefined),
+    5,
+  );
+  assert.equal(
+    env.__ksBridgeTrapGet(targetForHandle(env, otherHandle), "id", undefined),
+    5,
+  );
+  assert.equal(env.__ksBoaLease.get(evtHandle).flags[idKey], 1);
+  const epoch = state.memory[LEASE_EPOCH_IDX];
+  writeSmallPlan(state, {
+    flags: 4 | 8,
+    regCount: 7,
+    props: [1],
+    consts: [1],
+    envHandle: evtHandle,
+    steps: [
+      [0, 0, 0, 0],
+      [5, 1, 0, 0],
+      [24, 2, 0, 1],
+      [0, 3, 1, 0],
+      [8, 4, 0, 0],
+      [35, 5, 4, 3],
+      [33, 2, 9, 0],
+      [2, 6, 0, 0],
+      [11, 5, 5, 6],
+      [37, 0, 5, 0],
+    ],
+  });
+  const plan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(plan);
+  const run = (args, ep = epoch) =>
+    env.__ksRunSmallPlan(
+      plan,
+      0,
+      args[0],
+      args[1],
+      args[2],
+      args[3],
+      args[4],
+      args.length,
+      ep,
+    );
+  assert.equal(run([evtProxy, 3]), 16);
+  assert.equal(run([otherProxy, 3]), 15);
+  assert.equal(run([{}, 3]), env.__ksPlanBail);
+  assert.equal(run([evtProxy, "3"]), env.__ksPlanBail);
+  state.memory[LEASE_EPOCH_IDX] = (epoch + 1) >>> 0;
+  assert.equal(run([evtProxy, 3], epoch + 1), env.__ksPlanBail);
+});
+
+test("small plan imul uses captured Math.imul across page overwrites", () => {
+  const { env, state } = loadPlanEnv();
+  const epoch = state.memory[LEASE_EPOCH_IDX];
+  writeSmallPlan(state, {
+    flags: 8,
+    regCount: 3,
+    steps: [
+      [0, 0, 0, 0],
+      [0, 1, 1, 0],
+      [35, 2, 0, 1],
+      [37, 0, 2, 0],
+    ],
+  });
+  const plan = env.__ksDecodeSmallPlan(epoch);
+  assert.ok(plan);
+  const run = (x, y, ep = epoch) =>
+    env.__ksRunSmallPlan(
+      plan,
+      0,
+      x,
+      y,
+      undefined,
+      undefined,
+      undefined,
+      2,
+      ep,
+    );
+  assert.equal(run(7, 6), 42);
+  const saved = Math.imul;
+  try {
+    Math.imul = () => -1;
+    assert.equal(run(7, 6), 42);
+    state.memory[LEASE_EPOCH_IDX] = (epoch + 1) >>> 0;
+    assert.equal(run(7, 6, epoch + 1), env.__ksPlanBail);
+  } finally {
+    Math.imul = saved;
+  }
+});
+
+test("call dispatch serves exported plans after the second call without wasm crossings", () => {
+  let state;
+  let exports = 0;
+  const loaded = loadBridgePreamble({
+    rawWasm: {
+      ks_bridge_plan_buf_ptr: () => state.planOffset,
+      ks_bridge_export_fn_plan: (h) => {
+        exports += 1;
+        writeSmallPlan(state, {
+          regCount: 7,
+          consts: [3, 1, 0],
+          steps: [
+            [0, 0, 0, 0],
+            [2, 1, 0, 0],
+            [13, 2, 0, 1],
+            [2, 3, 1, 0],
+            [11, 4, 2, 3],
+            [2, 5, 2, 0],
+            [15, 6, 4, 5],
+            [37, 0, 6, 0],
+          ],
+        });
+        return h === 5 ? 1 : 0;
+      },
+    },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  const [callDispatch] = env.__ks_bridge_tramp_shims();
+  let crossings = 0;
+  state.fns.callS1 = (_h, _tags, _thisNum, a0) => {
+    crossings += 1;
+    return a0 + 100;
+  };
+  assert.equal(callDispatch.c1(5, undefined, 5), 105);
+  assert.equal(exports, 0);
+  assert.equal(callDispatch.c1(5, undefined, 5), 105);
+  assert.equal(exports, 1);
+  assert.equal(crossings, 2);
+  assert.equal(callDispatch.c1(5, undefined, 5), 16);
+  assert.equal(exports, 1);
+  assert.equal(crossings, 2);
+});
+
+test("v8-to-boa accessor get serves an exported plan after the first crossing", () => {
+  let mockState;
+  let exports = 0;
+  const { env, state } = loadPlanEnv({
+    ks_bridge_export_acc_plan: (handle, keyId, isSetter) => {
+      exports += 1;
+      writeSmallPlan(mockState, {
+        regCount: 1,
+        consts: [42],
+        steps: [
+          [2, 0, 0, 0],
+          [37, 0, 0, 0],
+        ],
+      });
+      return handle === 31 && keyId > 0 && isSetter === 0 ? 1 : 0;
+    },
+  });
+  mockState = state;
+  const handle = 31;
+  const shell = targetForHandle(env, handle);
+  env.__ks_v8_key_set(1, "x");
+  const xKey = internKeyId(env, "x");
+  let crossings = 0;
+  state.fns.shimGetId = () => {
+    crossings += 1;
+    setLeaseFlags(state, 1024 | 32);
+    return 10;
+  };
+  assert.equal(env.__ksBridgeTrapGet(shell, "x", undefined), 10);
+  assert.equal(crossings, 1);
+  assert.equal(exports, 1);
+  let lease = env.__ksBoaLease.get(handle);
+  assert.ok(lease);
+  assert.equal(lease.flags[xKey] & 128, 128);
+  assert.equal(typeof lease.accGet[xKey], "object");
+  assert.equal(env.__ksBridgeTrapGet(shell, "x", undefined), 42);
+  assert.equal(crossings, 1);
+  assert.equal(exports, 1);
+  lease = env.__ksBoaLease.get(handle);
+  assert.equal(lease.flags[xKey] & 128, 128);
 });

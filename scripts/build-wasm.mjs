@@ -508,6 +508,7 @@ const __ksStrIndexOf = String.prototype.indexOf;
 const __ksCharCodeAt = String.prototype.charCodeAt;
 const __ksHasOwn = Object.prototype.hasOwnProperty;
 const __ksFromCharCode = String.fromCharCode;
+const __ksMathImul = Math.imul;
 const __ksNul = __ksBridgeApply(__ksFromCharCode, undefined, [0]);
 const __ksMark = __ksBridgeApply(__ksFromCharCode, undefined, [1]);
 const __ksMark2 = __ksBridgeApply(__ksFromCharCode, undefined, [2]);
@@ -675,6 +676,12 @@ let __ksShimSetId = function (handle, keyId, valTag, valNum) {
 };
 let __ksShimSetNumId = null;
 let __ksShimSetStrBufId = null;
+let __ksPlanBufPtr = null;
+let __ksExportFnPlan = null;
+let __ksExportAccPlan = null;
+let __ksPlanBufIdxCache = -1;
+let __ksPlanFnActive = false;
+let __ksPlanAccActive = false;
 let __ksSetIdStrId = function (handle, keyId, strId) {
   return ks_bridge_set_id_str_id(handle, keyId, strId);
 };
@@ -733,6 +740,14 @@ function __ksBindRawWasm() {
   if (__ksRawWasmBound) return;
   __ksRawWasmBound = true;
   const w = wasm;
+  __ksPlanBufPtr = typeof w.ks_bridge_plan_buf_ptr === "function" ? w.ks_bridge_plan_buf_ptr : null;
+  __ksExportFnPlan =
+    typeof w.ks_bridge_export_fn_plan === "function" ? w.ks_bridge_export_fn_plan : null;
+  __ksExportAccPlan =
+    typeof w.ks_bridge_export_acc_plan === "function" ? w.ks_bridge_export_acc_plan : null;
+  __ksPlanBufIdxCache = -1;
+  __ksPlanFnActive = __ksPlanBufPtr !== null && __ksExportFnPlan !== null;
+  __ksPlanAccActive = __ksPlanBufPtr !== null && __ksExportAccPlan !== null;
   if (typeof w.ks_bridge_shim_get_id !== "function") return;
   __ksShimGetId = w.ks_bridge_shim_get_id;
   __ksShimSetId = w.ks_bridge_shim_set_id;
@@ -1205,6 +1220,18 @@ const __ksBoaLeaseMaxHandles = 512;
 const __ksBoaLeaseMaxKeys = 64;
 const __ksBoaLease = __ksPrivMapNew();
 const __ksDirtyLeases = __ksPrivSetNew();
+const __ksPlanBail = __ksObjectCreate(null);
+const __ksJsPlans = __ksPrivMapNew();
+const __ksPlanRegs = new Array(16);
+for (let __ksPlanInitI = 0; __ksPlanInitI < 16; __ksPlanInitI++) {
+  __ksPlanRegs[__ksPlanInitI] = undefined;
+}
+const __ksPlanTag = new __ksU8ArrayCtor(16);
+const __ksPlanWHandle = [0, 0, 0, 0];
+const __ksPlanWKey = [0, 0, 0, 0];
+const __ksPlanWVal = [0, 0, 0, 0];
+const __ksPlanStrCodes = [];
+const __ksPlanStrCodesCap = 76;
 let __ksDirtyLeaseCount = 0;
 let __ksBoaLeaseLive = false;
 let __ksBoaLeaseInherited = false;
@@ -1226,6 +1253,7 @@ function __ksLeaseMruInsert(handle, lease) {
 }
 function __ksClearBoaLeases() {
   __ksBoaLease.clear();
+  __ksJsPlans.clear();
   if (__ksProtoMethodWrappers !== null) __ksProtoMethodWrappers.clear();
   __ksBoaLeaseInherited = false;
   __ksProtoMethodLeaseCount = 0;
@@ -1348,6 +1376,8 @@ function __ksLeaseReset(lease, epoch) {
   lease.idxTried = false;
   lease.descs = undefined;
   lease.phOnly = false;
+  lease.accGet = null;
+  lease.accSet = null;
 }
 function __ksLeaseEnsure(handle) {
   const epoch = __ksLeaseEpochNow();
@@ -1391,6 +1421,8 @@ function __ksLeaseEnsure(handle) {
     idxDirty: false,
     idxTried: false,
     phOnly: false,
+    accGet: null,
+    accSet: null,
   };
   __ksBoaLease.set(handle, lease);
   __ksLeaseMruInsert(handle, lease);
@@ -1438,6 +1470,8 @@ const __ksInvalidateOtherLeases = function (handle) {
     lease.syms = null;
     lease.symCount = 0;
     lease.count = 0;
+    lease.accGet = null;
+    lease.accSet = null;
     if (!lease.idxDirty) {
       lease.idxBuf = null;
       lease.idxKind = 0;
@@ -1856,6 +1890,8 @@ function __ksApplyPrehydrate(phIdx) {
         lease.epoch = epoch;
         lease.queued = false;
         lease.idxTried = false;
+        lease.accGet = null;
+        lease.accSet = null;
         __ksPrehydratePendingHandle = handle;
         __ksPrehydratePendingRead = 0;
         __ksBoaLeaseLive = true;
@@ -1915,6 +1951,8 @@ function __ksApplyPrehydrate(phIdx) {
     __ksLeaseMaps(lease);
     if (stale) pure = true;
   }
+  lease.accGet = null;
+  lease.accSet = null;
   let applied = false;
   for (let i = 0; i < count; i++) {
     const base = phIdx + 4 + i * 4;
@@ -1974,6 +2012,620 @@ function __ksMaybeApplyPrehydrate() {
   const phIdx = __ksPrehydrateIdx();
   if (getUint32ArrayMemory0()[phIdx] !== 0) __ksApplyPrehydrate(phIdx);
 }
+// Small scalar plan export buffer starts at a fixed wasm-memory word offset.
+function __ksPlanBufIndex() {
+  if (__ksPlanBufPtr === null) return -1;
+  let base = __ksPlanBufIdxCache;
+  if (base < 0) {
+    base = __ksPlanBufPtr() >>> 2;
+    __ksPlanBufIdxCache = base;
+  }
+  return base;
+}
+// Decode BRIDGE_PLAN_BUF into a flat null-proto plan object; null means unexportable.
+function __ksDecodeSmallPlan(curEpoch) {
+  const base = __ksPlanBufIndex();
+  if (base < 0) return null;
+  const mem = getUint32ArrayMemory0();
+  if (base + 170 > mem.length) return null;
+  const flags = mem[base] >>> 0;
+  const header = mem[base + 1] >>> 0;
+  const regCount = header & 255;
+  const stepCount = (header >>> 8) & 255;
+  const propCount = (header >>> 16) & 255;
+  const strCount = (header >>> 24) & 255;
+  const constCount = mem[base + 2] >>> 0;
+  const envPropCount = mem[base + 5] >>> 0;
+  if (
+    regCount > 16 ||
+    stepCount > 32 ||
+    propCount > 4 ||
+    strCount > 4 ||
+    constCount > 16 ||
+    envPropCount > 8
+  ) {
+    return null;
+  }
+  const envHandle = mem[base + 3] + mem[base + 4] * 4294967296;
+  const consts = [];
+  for (let i = 0; i < constCount; i++) consts[i] = mem[base + 6 + i] | 0;
+  const propKeyIds = [];
+  const propNames = [];
+  for (let i = 0; i < propCount; i++) {
+    const boaKeyId = mem[base + 22 + i] >>> 0;
+    if (boaKeyId === 0 || !__ksHasOwnFn(__ksBoaKeys, boaKeyId)) return null;
+    const name = __ksBoaKeys[boaKeyId];
+    if (typeof name !== "string") return null;
+    let keyId = __ksKeyIdObj[name];
+    if (keyId === undefined) {
+      const raw = __ksInternKey(name);
+      keyId = raw & 0x7fffffff;
+      if (keyId === 0) return null;
+    }
+    propNames[i] = name;
+    propKeyIds[i] = keyId;
+  }
+  const strConsts = [];
+  if (strCount > 0) {
+    const u8 = getUint8ArrayMemory0();
+    const codes = __ksPlanStrCodes;
+    for (let s = 0; s < strCount; s++) {
+      const sBase = base + 90 + s * 20;
+      const sLen = mem[sBase] >>> 0;
+      if (sLen > __ksPlanStrCodesCap) return null;
+      const off = (sBase + 1) * 4;
+      if (off + sLen > u8.length) return null;
+      if (sLen === 0) {
+        strConsts[s] = "";
+      } else {
+        codes.length = sLen;
+        for (let j = 0; j < sLen; j++) codes[j] = u8[off + j];
+        strConsts[s] = __ksBridgeApply(__ksFromCharCode, undefined, codes);
+      }
+    }
+  }
+  const steps = new __ksI32ArrayCtor(stepCount);
+  for (let i = 0; i < stepCount; i++) {
+    const w = mem[base + 26 + i] | 0;
+    steps[i] = w;
+    const op = w & 255;
+    const dst = (w >>> 8) & 255;
+    const a = (w >>> 16) & 255;
+    const b = (w >>> 24) & 255;
+    switch (op) {
+      case 0:
+        if (dst >= regCount || a > 5) return null;
+        break;
+      case 1:
+        if (dst >= regCount) return null;
+        break;
+      case 2:
+        if (dst >= regCount || a >= constCount) return null;
+        break;
+      case 3:
+        if (dst >= regCount) return null;
+        break;
+      case 4:
+        if (dst >= regCount || b >= strCount) return null;
+        break;
+      case 5:
+        if (dst >= regCount || a !== 0) return null;
+        break;
+      case 7:
+        if (dst >= regCount || a >= regCount) return null;
+        break;
+      case 8:
+      case 9:
+        if (dst >= regCount || a >= propCount || b >= regCount) return null;
+        break;
+      case 10:
+      case 20:
+      case 21:
+      case 22:
+      case 23:
+        if (dst >= regCount || a >= regCount) return null;
+        break;
+      case 11:
+      case 12:
+      case 13:
+      case 14:
+      case 15:
+      case 16:
+      case 17:
+      case 18:
+      case 19:
+      case 24:
+      case 25:
+      case 28:
+      case 29:
+      case 30:
+      case 31:
+      case 35:
+        if (dst >= regCount || a >= regCount || b >= regCount) return null;
+        break;
+      case 32:
+        if (a > stepCount) return null;
+        break;
+      case 33:
+      case 34:
+        if (dst >= regCount || a > stepCount) return null;
+        break;
+      case 36:
+        if (dst >= regCount || a >= propCount) return null;
+        break;
+      case 37:
+        if (a !== 255 && a >= regCount) return null;
+        break;
+      default:
+        return null;
+    }
+  }
+  const plan = __ksObjectCreate(null);
+  plan.flags = flags;
+  plan.regCount = regCount;
+  plan.stepCount = stepCount;
+  plan.steps = steps;
+  plan.consts = consts;
+  plan.propKeyIds = propKeyIds;
+  plan.propNames = propNames;
+  plan.strConsts = strConsts;
+  plan.envHandle = envHandle;
+  plan.envEpoch = curEpoch;
+  if ((flags & 16) !== 0 && envHandle !== 0 && envPropCount > 0) {
+    const lease = __ksLeaseEnsure(envHandle);
+    if (lease !== null && lease.epoch === curEpoch) {
+      __ksLeaseMaps(lease);
+      if (lease.vals === null) lease.vals = __ksObjectCreate(null);
+      const fl = lease.flags;
+      const vl = lease.vals;
+      let hydrated = false;
+      for (let i = 0; i < envPropCount; i++) {
+        const ep = base + 58 + i * 4;
+        const boaKeyId = mem[ep] >>> 0;
+        if (boaKeyId === 0 || !__ksHasOwnFn(__ksBoaKeys, boaKeyId)) continue;
+        const name = __ksBoaKeys[boaKeyId];
+        if (typeof name !== "string") continue;
+        let keyId = __ksKeyIdObj[name];
+        if (keyId === undefined) {
+          const raw = __ksInternKey(name);
+          keyId = raw & 0x7fffffff;
+          if (keyId === 0) continue;
+        }
+        if (lease.dirty !== null && __ksReflectHas(lease.dirty, keyId)) continue;
+        const tagWord = mem[ep + 1] >>> 0;
+        const tag = tagWord & 15;
+        let value;
+        if (tag === 0) {
+          value = undefined;
+        } else if (tag === 1) {
+          value = null;
+        } else if (tag === 2) {
+          value = false;
+        } else if (tag === 3) {
+          value = true;
+        } else if (tag === 4) {
+          __ksF64Words[0] = mem[ep + 2];
+          __ksF64Words[1] = mem[ep + 3];
+          value = __ksF64Bits[0];
+        } else if (tag === 5) {
+          const sid = mem[ep + 2] >>> 0;
+          if (sid === 0 || sid >= __ksIdToStr.length || !__ksHasOwnFn(__ksIdToStr, sid)) {
+            continue;
+          }
+          value = __ksIdToStr[sid];
+        } else if (tag === 6) {
+          value = mem[ep + 2] | 0;
+        } else {
+          continue;
+        }
+        if (fl[keyId] === undefined) {
+          if (lease.count >= __ksBoaLeaseMaxKeys) continue;
+          lease.count += 1;
+          if (lease.used !== null && lease.usedFlags === lease.flags &&
+              lease.used.length < 32) {
+            lease.used[lease.used.length] = keyId;
+          }
+        }
+        fl[keyId] = (tagWord & 16) !== 0 ? 5 : 1;
+        vl[keyId] = value;
+        hydrated = true;
+      }
+      if (hydrated) {
+        lease.phOnly = false;
+        __ksMarkLeaseLive();
+      }
+    }
+  }
+  return plan;
+}
+function __ksPlanGetProp(plan, objHandle, propIdx, curEpoch, wCount) {
+  if (propIdx >= plan.propNames.length) return __ksPlanBail;
+  const keyId = plan.propKeyIds[propIdx];
+  const propName = plan.propNames[propIdx];
+  for (let i = 0; i < wCount; i++) {
+    if (__ksPlanWHandle[i] === objHandle && __ksPlanWKey[i] === keyId) {
+      if (objHandle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+      return __ksPlanWVal[i];
+    }
+  }
+  const lease = __ksLeaseForHandle(objHandle);
+  if (lease === undefined || lease.epoch !== curEpoch) return __ksPlanBail;
+  if (lease.newVals !== null && __ksReflectHas(lease.newVals, propName)) {
+    const nv = lease.newVals[propName];
+    const nt = typeof nv;
+    if (nv !== null && nv !== undefined && nt !== "number" && nt !== "string" && nt !== "boolean") {
+      return __ksPlanBail;
+    }
+    if (objHandle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+    return nv;
+  }
+  if (lease.flags === null || lease.vals === null) return __ksPlanBail;
+  const fl = lease.flags[keyId];
+  if (fl === undefined || (fl & 3) !== 1) return __ksPlanBail;
+  const val = lease.vals[keyId];
+  const vt = typeof val;
+  if (val !== null && val !== undefined && vt !== "number" && vt !== "string" && vt !== "boolean") {
+    return __ksPlanBail;
+  }
+  if (objHandle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+  return val;
+}
+// Execute a decoded scalar plan in JS; any unsupported state bails before mutation.
+function __ksRunSmallPlan(plan, thisHandle, a0, a1, a2, a3, a4, argc, curEpoch) {
+  const flags = plan.flags;
+  if ((flags & 12) !== 0 && plan.envEpoch !== curEpoch) return __ksPlanBail;
+  const steps = plan.steps;
+  const stepCount = plan.stepCount;
+  const consts = plan.consts;
+  const strConsts = plan.strConsts;
+  const regCount = plan.regCount;
+  for (let i = 0; i < regCount; i++) {
+    __ksPlanRegs[i] = undefined;
+    __ksPlanTag[i] = 0;
+  }
+  let wCount = 0;
+  let pc = 0;
+  while (pc < stepCount) {
+    const stepIndex = pc;
+    const w = steps[pc];
+    pc += 1;
+    const op = w & 255;
+    const dst = (w >>> 8) & 255;
+    const a = (w >>> 16) & 255;
+    const b = (w >>> 24) & 255;
+    switch (op) {
+      case 0: {
+        let v;
+        if (a >= argc) {
+          v = undefined;
+        } else if (a === 0) {
+          v = a0;
+        } else if (a === 1) {
+          v = a1;
+        } else if (a === 2) {
+          v = a2;
+        } else if (a === 3) {
+          v = a3;
+        } else if (a === 4) {
+          v = a4;
+        } else {
+          v = undefined;
+        }
+        const tv = typeof v;
+        if (
+          tv === "number" || tv === "string" || tv === "boolean" || v === undefined || v === null
+        ) {
+          __ksPlanRegs[dst] = v;
+          __ksPlanTag[dst] = 0;
+        } else if (tv === "object" && v !== null) {
+          const h = __ksOurV8.get(v);
+          if (h === undefined || h === 0) return __ksPlanBail;
+          __ksPlanRegs[dst] = h;
+          __ksPlanTag[dst] = 1;
+        } else {
+          return __ksPlanBail;
+        }
+        break;
+      }
+      case 1:
+        if (thisHandle === 0) return __ksPlanBail;
+        __ksPlanRegs[dst] = thisHandle;
+        __ksPlanTag[dst] = 1;
+        break;
+      case 2:
+        __ksPlanRegs[dst] = consts[a];
+        __ksPlanTag[dst] = 0;
+        break;
+      case 3:
+        __ksPlanRegs[dst] = a === 0 ? null : a === 1 ? true : a === 2 ? false : undefined;
+        __ksPlanTag[dst] = 0;
+        break;
+      case 4:
+        __ksPlanRegs[dst] = strConsts[b];
+        __ksPlanTag[dst] = 0;
+        break;
+      case 5:
+        if (a !== 0 || plan.envHandle === 0) return __ksPlanBail;
+        __ksPlanRegs[dst] = plan.envHandle;
+        __ksPlanTag[dst] = 1;
+        break;
+      case 7:
+        __ksPlanRegs[dst] = __ksPlanRegs[a];
+        __ksPlanTag[dst] = __ksPlanTag[a];
+        break;
+      case 8: {
+        if (__ksPlanTag[b] !== 1) return __ksPlanBail;
+        const v = __ksPlanGetProp(plan, __ksPlanRegs[b], a, curEpoch, wCount);
+        if (v === __ksPlanBail) return __ksPlanBail;
+        __ksPlanRegs[dst] = v;
+        __ksPlanTag[dst] = 0;
+        break;
+      }
+      case 9: {
+        if (__ksPlanTag[dst] !== 1 || __ksPlanTag[b] !== 0) return __ksPlanBail;
+        const val = __ksPlanRegs[b];
+        if (typeof val !== "number") return __ksPlanBail;
+        if (a >= plan.propNames.length) return __ksPlanBail;
+        const objHandle = __ksPlanRegs[dst];
+        const keyId = plan.propKeyIds[a];
+        const lease = __ksLeaseForHandle(objHandle);
+        if (
+          lease === undefined ||
+          lease.epoch !== curEpoch ||
+          lease.flags === null ||
+          lease.vals === null ||
+          lease.newVals !== null ||
+          (lease.flags[keyId] & 5) !== 5
+        ) {
+          return __ksPlanBail;
+        }
+        let staged = false;
+        for (let i = 0; i < wCount; i++) {
+          if (__ksPlanWHandle[i] === objHandle && __ksPlanWKey[i] === keyId) {
+            __ksPlanWVal[i] = val;
+            staged = true;
+            break;
+          }
+        }
+        if (!staged) {
+          if (wCount >= 4) return __ksPlanBail;
+          __ksPlanWHandle[wCount] = objHandle;
+          __ksPlanWKey[wCount] = keyId;
+          __ksPlanWVal[wCount] = val;
+          wCount += 1;
+        }
+        break;
+      }
+      case 10:
+        if (__ksPlanTag[a] !== 0) return __ksPlanBail;
+        if (typeof __ksPlanRegs[a] !== "string") return __ksPlanBail;
+        __ksPlanRegs[dst] = __ksPlanRegs[a].length;
+        __ksPlanTag[dst] = 0;
+        break;
+      case 11: {
+        if (__ksPlanTag[a] !== 0 || __ksPlanTag[b] !== 0) return __ksPlanBail;
+        const va = __ksPlanRegs[a];
+        const vb = __ksPlanRegs[b];
+        if (typeof va === "number" && typeof vb === "number") {
+          __ksPlanRegs[dst] = va + vb;
+        } else if (typeof va === "string" && typeof vb === "number" && va.length <= 200) {
+          __ksPlanRegs[dst] = va + vb;
+        } else {
+          return __ksPlanBail;
+        }
+        __ksPlanTag[dst] = 0;
+        break;
+      }
+      case 12:
+      case 13: {
+        if (__ksPlanTag[a] !== 0 || __ksPlanTag[b] !== 0) return __ksPlanBail;
+        const va = __ksPlanRegs[a];
+        const vb = __ksPlanRegs[b];
+        if (typeof va !== "number" || typeof vb !== "number") return __ksPlanBail;
+        __ksPlanRegs[dst] = op === 12 ? va - vb : va * vb;
+        __ksPlanTag[dst] = 0;
+        break;
+      }
+      case 14:
+      case 15:
+      case 16:
+      case 17:
+      case 18:
+      case 19: {
+        if (__ksPlanTag[a] !== 0 || __ksPlanTag[b] !== 0) return __ksPlanBail;
+        const va = __ksPlanRegs[a];
+        const vb = __ksPlanRegs[b];
+        if (typeof va !== "number" || typeof vb !== "number") return __ksPlanBail;
+        let r;
+        if (op === 14) r = va & vb;
+        else if (op === 15) r = va | vb;
+        else if (op === 16) r = va ^ vb;
+        else if (op === 17) r = va << vb;
+        else if (op === 18) r = va >> vb;
+        else r = va >>> vb;
+        __ksPlanRegs[dst] = r;
+        __ksPlanTag[dst] = 0;
+        break;
+      }
+      case 20:
+      case 21:
+      case 22:
+      case 23: {
+        if (__ksPlanTag[a] !== 0) return __ksPlanBail;
+        const va = __ksPlanRegs[a];
+        if (typeof va !== "number") return __ksPlanBail;
+        let r;
+        if (op === 20) r = va + 1;
+        else if (op === 21) r = va - 1;
+        else if (op === 22) r = -va;
+        else r = ~va;
+        __ksPlanRegs[dst] = r;
+        __ksPlanTag[dst] = 0;
+        break;
+      }
+      case 24:
+      case 25: {
+        let eq;
+        if (__ksPlanTag[a] !== __ksPlanTag[b]) {
+          eq = false;
+        } else {
+          eq = __ksPlanRegs[a] === __ksPlanRegs[b];
+        }
+        __ksPlanRegs[dst] = op === 24 ? eq : !eq;
+        __ksPlanTag[dst] = 0;
+        break;
+      }
+      case 28:
+      case 29:
+      case 30:
+      case 31: {
+        if (__ksPlanTag[a] !== 0 || __ksPlanTag[b] !== 0) return __ksPlanBail;
+        const va = __ksPlanRegs[a];
+        const vb = __ksPlanRegs[b];
+        if (typeof va !== "number" || typeof vb !== "number") return __ksPlanBail;
+        let r;
+        if (op === 28) r = va < vb;
+        else if (op === 29) r = va > vb;
+        else if (op === 30) r = va <= vb;
+        else r = va >= vb;
+        __ksPlanRegs[dst] = r;
+        __ksPlanTag[dst] = 0;
+        break;
+      }
+      case 32: {
+        if (a <= stepIndex || a > stepCount) return __ksPlanBail;
+        pc = a;
+        break;
+      }
+      case 33:
+      case 34: {
+        if (a <= stepIndex || a > stepCount) return __ksPlanBail;
+        const truthy =
+          __ksPlanTag[dst] === 1 ? true : !!__ksPlanRegs[dst];
+        if (op === 33 ? !truthy : truthy) pc = a;
+        break;
+      }
+      case 35: {
+        if (__ksPlanTag[a] !== 0 || __ksPlanTag[b] !== 0) return __ksPlanBail;
+        const va = __ksPlanRegs[a];
+        const vb = __ksPlanRegs[b];
+        if (typeof va !== "number" || typeof vb !== "number") return __ksPlanBail;
+        __ksPlanRegs[dst] = __ksMathImul(va, vb);
+        __ksPlanTag[dst] = 0;
+        break;
+      }
+      case 36: {
+        if (thisHandle === 0) return __ksPlanBail;
+        const v = __ksPlanGetProp(plan, thisHandle, a, curEpoch, wCount);
+        if (v === __ksPlanBail) return __ksPlanBail;
+        __ksPlanRegs[dst] = v;
+        __ksPlanTag[dst] = 0;
+        break;
+      }
+      case 37: {
+        let result;
+        if (a === 255) {
+          result = undefined;
+        } else {
+          if (__ksPlanTag[a] === 1) return __ksPlanBail;
+          result = __ksPlanRegs[a];
+        }
+        for (let i = 0; i < wCount; i++) {
+          const wl = __ksLeaseForHandle(__ksPlanWHandle[i]);
+          const wk = __ksPlanWKey[i];
+          if (
+            wl === undefined ||
+            wl.epoch !== curEpoch ||
+            wl.flags === null ||
+            wl.vals === null ||
+            (wl.flags[wk] & 5) !== 5
+          ) {
+            return __ksPlanBail;
+          }
+        }
+        for (let i = 0; i < wCount; i++) {
+          const wl = __ksLeaseForHandle(__ksPlanWHandle[i]);
+          const wk = __ksPlanWKey[i];
+          const wv = __ksPlanWVal[i];
+          wl.vals[wk] = wv;
+          wl.phOnly = false;
+          if (wl.dirty === null) wl.dirty = __ksObjectCreate(null);
+          wl.dirty[wk] = wv;
+          __ksQueueDirtyLease(wl);
+        }
+        return result;
+      }
+      default:
+        return __ksPlanBail;
+    }
+  }
+  return __ksPlanBail;
+}
+function __ksPlanStore(h, value) {
+  if (__ksJsPlans.size >= 1024) __ksJsPlans.clear();
+  __ksJsPlans.set(h, value);
+}
+function __ksTryExportFnPlan(h) {
+  if (!__ksPlanFnActive) return;
+  const ok = __ksExportFnPlan(h);
+  if (ok !== 1) {
+    __ksPlanStore(h, 0);
+    return;
+  }
+  const plan = __ksDecodeSmallPlan(__ksLeaseEpochNow());
+  __ksPlanStore(h, plan === null ? 0 : plan);
+}
+function __ksPlanExportAfter(h) {
+  if (__ksDirtyLeaseCount === 0) __ksTryExportFnPlan(h);
+}
+function __ksTryExportAccPlan(lease, handle, keyId, isSetter, leaseFlags) {
+  if ((leaseFlags & 1024) === 0 || !__ksPlanAccActive) return;
+  if (lease === undefined || lease === null) {
+    lease = __ksLeaseForHandle(handle);
+    if (lease === undefined) return;
+  }
+  const map = isSetter ? lease.accSet : lease.accGet;
+  if (map !== null && map[keyId] !== undefined) return;
+  const curEpoch = __ksLeaseEpochNow();
+  if (lease.epoch !== curEpoch) return;
+  const ok = __ksExportAccPlan(handle, keyId, isSetter);
+  let pl = 0;
+  if (ok === 1) {
+    const decoded = __ksDecodeSmallPlan(curEpoch);
+    if (decoded !== null) pl = decoded;
+  }
+  if (lease.epoch !== curEpoch) return;
+  if (isSetter) {
+    if (lease.accSet === null) lease.accSet = __ksObjectCreate(null);
+    lease.accSet[keyId] = pl;
+  } else {
+    if (lease.accGet === null) lease.accGet = __ksObjectCreate(null);
+    lease.accGet[keyId] = pl;
+  }
+  lease.phOnly = false;
+}
+function __ksPlanTryFn(p, t, recvHandle, isMethod, a0, a1, a2, a3, a4, argc) {
+  const flags = p.flags;
+  let curEpoch = 0;
+  if ((flags & 15) !== 0) {
+    curEpoch = __ksLeaseEpochNow();
+    if ((flags & 12) !== 0 && p.envEpoch !== curEpoch) return __ksPlanBail;
+  }
+  let thisHandle = 0;
+  if ((flags & 1) !== 0) {
+    if (isMethod) {
+      if (t === undefined || t === __ksBridgeGlobal) {
+        thisHandle = recvHandle;
+      } else if (t !== null && typeof t === "object") {
+        thisHandle = __ksOurV8.get(t) || 0;
+      }
+    } else if (t !== null && typeof t === "object") {
+      thisHandle = __ksOurV8.get(t) || 0;
+    }
+    if (thisHandle === 0) return __ksPlanBail;
+  }
+  return __ksRunSmallPlan(p, thisHandle, a0, a1, a2, a3, a4, argc, curEpoch);
+}
 function __ksCalled(result) {
   if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
   if (typeof result === "number" && result === result) {
@@ -2001,6 +2653,23 @@ function __ksMethodDispatchShims() {
   return __ksMethodShims;
 }
 function __ksBoaMethodCall5(fnHandle, recvHandle, thisArg, a0, a1, a2, a3, a4) {
+  let planRetry = false;
+  if (__ksPlanFnActive || __ksJsPlans.size !== 0) {
+    const p = __ksJsPlans.get(fnHandle);
+    if (typeof p === "object" && p !== null) {
+      const pr = __ksPlanTryFn(p, thisArg, recvHandle, true, a0, a1, a2, a3, a4, 5);
+      if (pr !== __ksPlanBail) return pr;
+      if ((p.flags & 12) !== 0) planRetry = true;
+    } else if (p === undefined) {
+      if (__ksPlanFnActive) __ksPlanStore(fnHandle, 1);
+    } else if (p === 1) {
+      planRetry = true;
+    }
+  }
+  if (__ksDirtyLeaseCount !== 0) {
+    __ksFlushDirtyLeases();
+    if (__ksBoaLeaseLive) __ksFlushBoaLeases();
+  }
   if (thisArg === __ksBridgeGlobal) thisArg = undefined;
   let thisTag;
   let thisNum;
@@ -2026,27 +2695,36 @@ function __ksBoaMethodCall5(fnHandle, recvHandle, thisArg, a0, a1, a2, a3, a4) {
   const n4 = t4 >= 10 && t4 <= 13 ? __ksArgHandle : t4 === 4 ? a4 : 0;
   if (!(__ksScalarTag(thisTag) && __ksScalarTag(t0) && __ksScalarTag(t1) &&
       __ksScalarTag(t2) && __ksScalarTag(t3) && __ksScalarTag(t4))) {
-    return __ksMethodDispatchShims().mv(
+    const mv = __ksMethodDispatchShims().mv(
       fnHandle,
       recvHandle,
       [a0, a1, a2, a3, a4],
       thisArg,
     );
+    if (planRetry) __ksPlanExportAfter(fnHandle);
+    return mv;
   }
   const tags =
     thisTag | (t0 << 4) | (t1 << 8) | (t2 << 12) | (t3 << 16) | (t4 << 20);
   const r = __ksCallS5(fnHandle, tags, thisNum, n0, n1, n2, n3, n4);
-  if (r === r) return r;
+  if (r === r) {
+    if (planRetry) __ksPlanExportAfter(fnHandle);
+    return r;
+  }
   const meta = __ksMetaIdx();
   if ((getUint32ArrayMemory0()[meta + 2] & 15) === 10) {
-    return __ksMethodDispatchShims().mv(
+    const mv = __ksMethodDispatchShims().mv(
       fnHandle,
       recvHandle,
       [a0, a1, a2, a3, a4],
       thisArg,
     );
+    if (planRetry) __ksPlanExportAfter(fnHandle);
+    return mv;
   }
-  return __ksV8Ret(r);
+  const value = __ksV8Ret(r);
+  if (planRetry) __ksPlanExportAfter(fnHandle);
+  return value;
 }
 function __ksBoaMethodWrapper(fnHandle, recvHandle, name) {
   const md = __ksMethodDispatchShims();
@@ -2204,6 +2882,12 @@ function __ks_boa_lease_delete_key(handle, key) {
         __ksReflectDelete(lease.vals, keyId);
       }
     }
+    if (lease.accGet !== null && lease.accGet[keyId] !== undefined) {
+      __ksReflectDelete(lease.accGet, keyId);
+    }
+    if (lease.accSet !== null && lease.accSet[keyId] !== undefined) {
+      __ksReflectDelete(lease.accSet, keyId);
+    }
     if (lease.keys !== null) lease.keys = null;
   } else {
     if (lease.syms !== null && lease.syms.get(key) !== undefined) {
@@ -2230,6 +2914,14 @@ function __ks_boa_lease_invalidate_key(key) {
         lease.phOnly = false;
         __ksReflectDelete(lease.newVals, key);
       }
+    }
+    if (isStr && keyId !== undefined && lease.accGet !== null &&
+        lease.accGet[keyId] !== undefined) {
+      __ksReflectDelete(lease.accGet, keyId);
+    }
+    if (isStr && keyId !== undefined && lease.accSet !== null &&
+        lease.accSet[keyId] !== undefined) {
+      __ksReflectDelete(lease.accSet, keyId);
     }
     if (keyId !== undefined && lease.flags !== null && lease.flags[keyId] !== undefined) {
       lease.phOnly = false;
@@ -3941,7 +4633,7 @@ function __ksBridgeTrapGet(target, key, recv) {
     sl !== undefined &&
     sl.gen === __ksLeaseMapGen &&
     typeof key === "string" &&
-    key !== "__ks_boa_handle_unwrap_7f2a__" &&
+    (key.length !== 29 || key !== "__ks_boa_handle_unwrap_7f2a__") &&
     (recv === undefined ||
       (sl.ref !== null && sl.ref.deref() === recv))
   ) {
@@ -4017,6 +4709,30 @@ function __ksBridgeTrapGet(target, key, recv) {
                 }
               }
               if (kind === 0 && (fl & 128) !== 0) {
+                if (lease.accGet !== null) {
+                  const accPlan = lease.accGet[keyId];
+                  if (typeof accPlan === "object" && accPlan !== null) {
+                    const pr = __ksRunSmallPlan(
+                      accPlan,
+                      handle,
+                      undefined,
+                      undefined,
+                      undefined,
+                      undefined,
+                      undefined,
+                      0,
+                      curEpoch,
+                    );
+                    if (pr !== __ksPlanBail) {
+                      if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
+                      if (__ksPrehydrateColdCount !== 0) __ksPrehydrateSlowRead(handle);
+                      return pr;
+                    }
+                    if ((accPlan.flags & 12) !== 0) {
+                      __ksReflectDelete(lease.accGet, keyId);
+                    }
+                  }
+                }
                 if (__ksDirtyLeaseCount !== 0) __ksFlushDirtyLeases();
                 const r = __ksShimGetId(handle, keyId);
                 const mem = getUint32ArrayMemory0();
@@ -4025,6 +4741,7 @@ function __ksBridgeTrapGet(target, key, recv) {
                   if (handle === __ksPrehydratePendingHandle) __ksPrehydratePendingRead = 1;
                   if ((leaseFlags & 32) !== 0 && r === r) {
                     if (__ksPrehydrateColdCount !== 0) __ksPrehydrateSlowRead(handle);
+                    __ksTryExportAccPlan(lease, handle, keyId, 0, leaseFlags);
                     return r;
                   }
                   if ((leaseFlags & 32) === 0 && __ksBoaLeaseLive) {
@@ -4038,6 +4755,7 @@ function __ksBridgeTrapGet(target, key, recv) {
                   }
                   const v = __ksV8Ret(r);
                   if (__ksPrehydrateColdCount !== 0) __ksPrehydrateSlowRead(handle);
+                  __ksTryExportAccPlan(lease, handle, keyId, 0, leaseFlags);
                   return v;
                 }
                 lease.phOnly = false;
@@ -4186,8 +4904,16 @@ function __ksBridgeTrapGet(target, key, recv) {
         }
       }
       const v = __ksV8Ret(r);
-      if (kind !== 0 && epochBefore === getUint32ArrayMemory0()[metaIdx + 6]) {
+      const epochAfter = getUint32ArrayMemory0()[metaIdx + 6];
+      if (kind !== 0 && epochBefore === epochAfter) {
         __ksLeaseRecord(handle, keyId, kind, kind === 2 ? leaseVal : v, leaseFlags);
+      }
+      if ((leaseFlags & 1024) !== 0 && !isFn && !inherited && epochBefore === epochAfter) {
+        let accLease = __ksLeaseForHandle(handle);
+        if (accLease === undefined) accLease = __ksLeaseEnsure(handle);
+        if (accLease !== null) {
+          __ksTryExportAccPlan(accLease, handle, keyId, 0, leaseFlags);
+        }
       }
       __ksPrehydrateSlowRead(handle);
       return v;
@@ -4248,6 +4974,7 @@ function __ksBridgeTrapGet(target, key, recv) {
 }
 function __ksBridgeTrapSet(target, key, val, recv) {
   const sl = target[__ksShellLease];
+  const isStrKey = typeof key === "string";
   let isFn;
   let handle;
   let lease;
@@ -4255,8 +4982,8 @@ function __ksBridgeTrapSet(target, key, val, recv) {
   if (
     sl !== undefined &&
     sl.gen === __ksLeaseMapGen &&
-    typeof key === "string" &&
-    key !== "__ks_boa_handle_unwrap_7f2a__" &&
+    isStrKey &&
+    (key.length !== 29 || key !== "__ks_boa_handle_unwrap_7f2a__") &&
     (recv === undefined ||
       (sl.ref !== null && sl.ref.deref() === recv))
   ) {
@@ -4288,7 +5015,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
   }
   let indexFallback = false;
   if (
-    !isFn && !inherited && typeof key === "string" &&
+    !isFn && !inherited && isStrKey &&
     lease !== undefined && lease.idxKind !== 0
   ) {
     const metaIdx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
@@ -4310,12 +5037,36 @@ function __ksBridgeTrapSet(target, key, val, recv) {
       }
     }
   }
-  if (!isFn && !inherited && typeof key === "string" && lease !== undefined &&
+  if (!isFn && !inherited && isStrKey && lease !== undefined &&
       lease.flags !== null) {
     const metaIdx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
     if (lease.epoch === getUint32ArrayMemory0()[metaIdx + 6]) {
       const mk = __ksKeyIdObj[key];
       if (mk !== undefined && (lease.flags[mk] & 128) !== 0) {
+        if (lease.accSet !== null) {
+          const accPlan = lease.accSet[mk];
+          if (typeof accPlan === "object" && accPlan !== null) {
+            const curEpoch = getUint32ArrayMemory0()[metaIdx + 6];
+            const pr = __ksRunSmallPlan(
+              accPlan,
+              handle,
+              val,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              1,
+              curEpoch,
+            );
+            if (pr !== __ksPlanBail) {
+              if (__ksProtoMethodLeaseCount !== 0) __ksInvalidateOtherLeases(handle);
+              return true;
+            }
+            if ((accPlan.flags & 12) !== 0) {
+              __ksReflectDelete(lease.accSet, mk);
+            }
+          }
+        }
         if (typeof val === "number") {
           if (__ksProtoMethodLeaseCount !== 0) __ksInvalidateOtherLeases(handle);
           if (__ksDirtyLeaseCount !== 0) __ksFlushDirtyLeases();
@@ -4334,6 +5085,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
               lease.phOnly = false;
               lease.flags[mk] = lease.flags[mk] & ~128;
             }
+            __ksTryExportAccPlan(lease, handle, mk, 1, leaseFlags);
             if ((leaseFlags & 32) === 0 && __ksBoaLeaseLive) __ksFlushBoaLeases();
           } else if ((leaseFlags & 32) === 0 && __ksBoaLeaseLive) {
             __ksFlushBoaLeases();
@@ -4365,6 +5117,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
               throw ks_bridge_take_ret();
             }
             if (r === 1 && (leaseFlags & 1024) !== 0) {
+              __ksTryExportAccPlan(lease, handle, mk, 1, leaseFlags);
               if ((leaseFlags & 32) === 0 && __ksBoaLeaseLive) __ksFlushBoaLeases();
               return true;
             }
@@ -4384,7 +5137,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
       }
     }
   }
-  if (!indexFallback && !isFn && !inherited && typeof key === "string") {
+  if (!indexFallback && !isFn && !inherited && isStrKey) {
     const idx = __ksSmallIdxObj[key];
     if (idx !== undefined) {
       const metaIdx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
@@ -4451,7 +5204,8 @@ function __ksBridgeTrapSet(target, key, val, recv) {
         ? __ksShimSetNumId(handle, keyId, val)
         : __ksShimSetId(handle, keyId, 4, val);
     if (r === 2) throw ks_bridge_take_ret();
-    if (r === 1 && (getUint32ArrayMemory0()[metaIdx + 4] & 1024) !== 0) {
+    const leaseFlags = getUint32ArrayMemory0()[metaIdx + 4];
+    if (r === 1 && (leaseFlags & 1024) !== 0) {
       const ml = __ksLeaseEnsure(handle);
       if (ml !== null) {
         ml.phOnly = false;
@@ -4465,6 +5219,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
         } else if ((cur & 3) === 0) {
           ml.flags[keyId] = cur | 128;
         }
+        __ksTryExportAccPlan(ml, handle, keyId, 1, leaseFlags);
       }
     }
     return r === 1;
@@ -4508,6 +5263,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
           } else if ((cur & 3) === 0) {
             ml.flags[keyId] = cur | 128;
           }
+          __ksTryExportAccPlan(ml, handle, keyId, 1, leaseFlags);
         }
         return true;
       }
@@ -5696,10 +6452,13 @@ function __ks_bridge_tramp_shims() {
     for (let j = 0; j < keys[i].length; j++) __ksReflectDefine(dispatches[i], keys[i][j], desc);
   }
   function flushDispatchLeases() {
-    if (__ksDirtyLeaseCount !== 0) __ksFlushBoaLeases();
+    if (__ksDirtyLeaseCount !== 0) {
+      __ksFlushDirtyLeases();
+      if (__ksBoaLeaseLive) __ksFlushBoaLeases();
+    }
   }
   function callDispatch(h, t, a) {
-    __ksFlushBoaLeases();
+    flushDispatchLeases();
     return ks_bridge_call_var(h, t, a);
   }
   function isScalarMiss(r) {
@@ -5708,18 +6467,41 @@ function __ks_bridge_tramp_shims() {
     return (getUint32ArrayMemory0()[meta + 2] & 15) === 10;
   }
   callDispatch.c0 = function (h, t) {
+    let planRetry = false;
+    if (__ksPlanFnActive || __ksJsPlans.size !== 0) {
+      const p = __ksJsPlans.get(h);
+      if (typeof p === "object" && p !== null) {
+        const pr = __ksPlanTryFn(
+          p, t, 0, false, undefined, undefined, undefined, undefined, undefined, 0,
+        );
+        if (pr !== __ksPlanBail) return pr;
+        if ((p.flags & 12) !== 0) planRetry = true;
+      } else if (p === undefined) {
+        if (__ksPlanFnActive) __ksPlanStore(h, 1);
+      } else if (p === 1) {
+        planRetry = true;
+      }
+    }
     if (t === undefined && __ksDirtyLeaseCount === 0) {
       const r = __ksCallS0(h, 0, 0);
-      return r === r ? r : __ksV8Ret(r);
+      const v = r === r ? r : __ksV8Ret(r);
+      if (planRetry) __ksPlanExportAfter(h);
+      return v;
     }
     if (__ksDirtyLeaseCount === 0 && t !== null && typeof t === "object") {
       let th = __ksOurV8.get(t);
       if (th === undefined) th = __ksTargetHandles.get(t);
       if (th !== undefined) {
         const r = __ksCallS0(h, 10, th);
-        if (r === r) return r;
-        if (isScalarMiss(r)) return __ksV8Ret(ks_bridge_call0(h, 10, th, t));
-        return __ksV8Ret(r);
+        if (r === r) {
+          if (planRetry) __ksPlanExportAfter(h);
+          return r;
+        }
+        let v;
+        if (isScalarMiss(r)) v = __ksV8Ret(ks_bridge_call0(h, 10, th, t));
+        else v = __ksV8Ret(r);
+        if (planRetry) __ksPlanExportAfter(h);
+        return v;
       }
     }
     flushDispatchLeases();
@@ -5734,21 +6516,46 @@ function __ks_bridge_tramp_shims() {
     } else {
       r = ks_bridge_call0(h, tt, th, tt === 4 || tt === 13 ? undefined : t);
     }
-    return r === r ? r : __ksV8Ret(r);
+    const v = r === r ? r : __ksV8Ret(r);
+    if (planRetry) __ksPlanExportAfter(h);
+    return v;
   };
   callDispatch.c1 = function (h, t, a0) {
+    let planRetry = false;
+    if (__ksPlanFnActive || __ksJsPlans.size !== 0) {
+      const p = __ksJsPlans.get(h);
+      if (typeof p === "object" && p !== null) {
+        const pr = __ksPlanTryFn(
+          p, t, 0, false, a0, undefined, undefined, undefined, undefined, 1,
+        );
+        if (pr !== __ksPlanBail) return pr;
+        if ((p.flags & 12) !== 0) planRetry = true;
+      } else if (p === undefined) {
+        if (__ksPlanFnActive) __ksPlanStore(h, 1);
+      } else if (p === 1) {
+        planRetry = true;
+      }
+    }
     if (t === undefined && typeof a0 === "number" && __ksDirtyLeaseCount === 0) {
       const r = __ksCallS1(h, 64, 0, a0);
-      return r === r ? r : __ksV8Ret(r);
+      const v = r === r ? r : __ksV8Ret(r);
+      if (planRetry) __ksPlanExportAfter(h);
+      return v;
     }
     if (t === undefined && __ksDirtyLeaseCount === 0 && typeof a0 === "object" && a0 !== null) {
       let handle = __ksOurV8.get(a0);
       if (handle === undefined) handle = __ksTargetHandles.get(a0);
       if (handle !== undefined) {
         const r = __ksCallS1(h, 160, 0, handle);
-        if (r === r) return r;
-        if (isScalarMiss(r)) return __ksV8Ret(ks_bridge_call1(h, 160, 0, undefined, handle, a0));
-        return __ksV8Ret(r);
+        if (r === r) {
+          if (planRetry) __ksPlanExportAfter(h);
+          return r;
+        }
+        let v;
+        if (isScalarMiss(r)) v = __ksV8Ret(ks_bridge_call1(h, 160, 0, undefined, handle, a0));
+        else v = __ksV8Ret(r);
+        if (planRetry) __ksPlanExportAfter(h);
+        return v;
       }
     }
     if (
@@ -5761,11 +6568,15 @@ function __ks_bridge_tramp_shims() {
       if (th === undefined) th = __ksTargetHandles.get(t);
       if (th !== undefined) {
         const r = __ksCallS1(h, 74, th, a0);
-        if (r === r) return r;
-        if (isScalarMiss(r)) {
-          return __ksV8Ret(ks_bridge_call1(h, 74, th, t, a0, undefined));
+        if (r === r) {
+          if (planRetry) __ksPlanExportAfter(h);
+          return r;
         }
-        return __ksV8Ret(r);
+        let v;
+        if (isScalarMiss(r)) v = __ksV8Ret(ks_bridge_call1(h, 74, th, t, a0, undefined));
+        else v = __ksV8Ret(r);
+        if (planRetry) __ksPlanExportAfter(h);
+        return v;
       }
     }
     flushDispatchLeases();
@@ -5797,9 +6608,26 @@ function __ks_bridge_tramp_shims() {
         t0 === 4 || t0 === 13 ? undefined : a0,
       );
     }
-    return r === r ? r : __ksV8Ret(r);
+    const v = r === r ? r : __ksV8Ret(r);
+    if (planRetry) __ksPlanExportAfter(h);
+    return v;
   };
   callDispatch.c2 = function (h, t, a0, a1) {
+    let planRetry = false;
+    if (__ksPlanFnActive || __ksJsPlans.size !== 0) {
+      const p = __ksJsPlans.get(h);
+      if (typeof p === "object" && p !== null) {
+        const pr = __ksPlanTryFn(
+          p, t, 0, false, a0, a1, undefined, undefined, undefined, 2,
+        );
+        if (pr !== __ksPlanBail) return pr;
+        if ((p.flags & 12) !== 0) planRetry = true;
+      } else if (p === undefined) {
+        if (__ksPlanFnActive) __ksPlanStore(h, 1);
+      } else if (p === 1) {
+        planRetry = true;
+      }
+    }
     if (
       t === undefined &&
       typeof a0 === "number" &&
@@ -5807,7 +6635,9 @@ function __ks_bridge_tramp_shims() {
       __ksDirtyLeaseCount === 0
     ) {
       const r = __ksCallS2(h, 1088, 0, a0, a1);
-      return r === r ? r : __ksV8Ret(r);
+      const v = r === r ? r : __ksV8Ret(r);
+      if (planRetry) __ksPlanExportAfter(h);
+      return v;
     }
     if (
       t === undefined &&
@@ -5820,11 +6650,18 @@ function __ks_bridge_tramp_shims() {
       if (handle === undefined) handle = __ksTargetHandles.get(a0);
       if (handle !== undefined) {
         const r = __ksCallS2(h, 1184, 0, handle, a1);
-        if (r === r) return r;
-        if (isScalarMiss(r)) {
-          return __ksV8Ret(ks_bridge_call2(h, 1184, 0, undefined, handle, a0, a1, undefined));
+        if (r === r) {
+          if (planRetry) __ksPlanExportAfter(h);
+          return r;
         }
-        return __ksV8Ret(r);
+        let v;
+        if (isScalarMiss(r)) {
+          v = __ksV8Ret(ks_bridge_call2(h, 1184, 0, undefined, handle, a0, a1, undefined));
+        } else {
+          v = __ksV8Ret(r);
+        }
+        if (planRetry) __ksPlanExportAfter(h);
+        return v;
       }
     }
     flushDispatchLeases();
@@ -5862,9 +6699,26 @@ function __ks_bridge_tramp_shims() {
         t1 === 4 || t1 === 13 ? undefined : a1,
       );
     }
-    return r === r ? r : __ksV8Ret(r);
+    const v = r === r ? r : __ksV8Ret(r);
+    if (planRetry) __ksPlanExportAfter(h);
+    return v;
   };
   callDispatch.c3 = function (h, t, a0, a1, a2) {
+    let planRetry = false;
+    if (__ksPlanFnActive || __ksJsPlans.size !== 0) {
+      const p = __ksJsPlans.get(h);
+      if (typeof p === "object" && p !== null) {
+        const pr = __ksPlanTryFn(
+          p, t, 0, false, a0, a1, a2, undefined, undefined, 3,
+        );
+        if (pr !== __ksPlanBail) return pr;
+        if ((p.flags & 12) !== 0) planRetry = true;
+      } else if (p === undefined) {
+        if (__ksPlanFnActive) __ksPlanStore(h, 1);
+      } else if (p === 1) {
+        planRetry = true;
+      }
+    }
     if (
       t === undefined &&
       typeof a0 === "number" &&
@@ -5873,7 +6727,9 @@ function __ks_bridge_tramp_shims() {
       __ksDirtyLeaseCount === 0
     ) {
       const r = __ksCallS3(h, 17472, 0, a0, a1, a2);
-      return r === r ? r : __ksV8Ret(r);
+      const v = r === r ? r : __ksV8Ret(r);
+      if (planRetry) __ksPlanExportAfter(h);
+      return v;
     }
     if (
       t === undefined &&
@@ -5885,7 +6741,9 @@ function __ks_bridge_tramp_shims() {
       const id = __ksLastStr === a2 ? __ksLastStrId : __ksStrToId.get(a2);
       if (id !== undefined) {
         const r = __ksCallS3(h, 54336, 0, a0, a1, id);
-        return r === r ? r : __ksV8Ret(r);
+        const v = r === r ? r : __ksV8Ret(r);
+        if (planRetry) __ksPlanExportAfter(h);
+        return v;
       }
     }
     flushDispatchLeases();
@@ -5929,7 +6787,9 @@ function __ks_bridge_tramp_shims() {
         t2 === 4 || t2 === 13 ? undefined : a2,
       );
     }
-    return r === r ? r : __ksV8Ret(r);
+    const v = r === r ? r : __ksV8Ret(r);
+    if (planRetry) __ksPlanExportAfter(h);
+    return v;
   };
   function dispatchMany(h, t, args) {
     flushDispatchLeases();
@@ -5954,42 +6814,107 @@ function __ks_bridge_tramp_shims() {
     return callDispatch(h, t, args);
   }
   callDispatch.c4 = function (h, t, a0, a1, a2, a3) {
+    let planRetry = false;
+    if (__ksPlanFnActive || __ksJsPlans.size !== 0) {
+      const p = __ksJsPlans.get(h);
+      if (typeof p === "object" && p !== null) {
+        const pr = __ksPlanTryFn(
+          p, t, 0, false, a0, a1, a2, a3, undefined, 4,
+        );
+        if (pr !== __ksPlanBail) return pr;
+        if ((p.flags & 12) !== 0) planRetry = true;
+      } else if (p === undefined) {
+        if (__ksPlanFnActive) __ksPlanStore(h, 1);
+      } else if (p === 1) {
+        planRetry = true;
+      }
+    }
     if (t === undefined && __ksDirtyLeaseCount === 0 &&
         typeof a0 === "number" && typeof a1 === "number" &&
         typeof a2 === "number" && typeof a3 === "number") {
       const r = __ksCallS4(h, 0x44440, 0, a0, a1, a2, a3);
-      if (r === r) return r;
-      return isScalarMiss(r) ? callDispatch(h, t, [a0, a1, a2, a3]) : __ksV8Ret(r);
+      if (r === r) {
+        if (planRetry) __ksPlanExportAfter(h);
+        return r;
+      }
+      const v = isScalarMiss(r) ? callDispatch(h, t, [a0, a1, a2, a3]) : __ksV8Ret(r);
+      if (planRetry) __ksPlanExportAfter(h);
+      return v;
     }
-    return dispatchMany(h, t, [a0, a1, a2, a3]);
+    const v = dispatchMany(h, t, [a0, a1, a2, a3]);
+    if (planRetry) __ksPlanExportAfter(h);
+    return v;
   };
   callDispatch.c5 = function (h, t, a0, a1, a2, a3, a4) {
+    let planRetry = false;
+    if (__ksPlanFnActive || __ksJsPlans.size !== 0) {
+      const p = __ksJsPlans.get(h);
+      if (typeof p === "object" && p !== null) {
+        const pr = __ksPlanTryFn(
+          p, t, 0, false, a0, a1, a2, a3, a4, 5,
+        );
+        if (pr !== __ksPlanBail) return pr;
+        if ((p.flags & 12) !== 0) planRetry = true;
+      } else if (p === undefined) {
+        if (__ksPlanFnActive) __ksPlanStore(h, 1);
+      } else if (p === 1) {
+        planRetry = true;
+      }
+    }
     if (t === undefined && __ksDirtyLeaseCount === 0 &&
         typeof a0 === "number" && typeof a1 === "number" &&
         typeof a2 === "number" && typeof a3 === "number" && typeof a4 === "number") {
       const r = __ksCallS5(h, 0x444440, 0, a0, a1, a2, a3, a4);
-      if (r === r) return r;
-      return isScalarMiss(r) ? callDispatch(h, t, [a0, a1, a2, a3, a4]) : __ksV8Ret(r);
+      if (r === r) {
+        if (planRetry) __ksPlanExportAfter(h);
+        return r;
+      }
+      const v = isScalarMiss(r) ? callDispatch(h, t, [a0, a1, a2, a3, a4]) : __ksV8Ret(r);
+      if (planRetry) __ksPlanExportAfter(h);
+      return v;
     }
-    return dispatchMany(h, t, [a0, a1, a2, a3, a4]);
+    const v = dispatchMany(h, t, [a0, a1, a2, a3, a4]);
+    if (planRetry) __ksPlanExportAfter(h);
+    return v;
   };
   callDispatch.cv = callDispatch;
   function methodDispatch(fh, rh, a, t) {
-    __ksFlushBoaLeases();
+    flushDispatchLeases();
     return ks_bridge_method_var(fh, rh, a, t === __ksBridgeGlobal ? undefined : t);
   }
   methodDispatch.m0 = function (fh, rh, t) {
+    let planRetry = false;
+    if (__ksPlanFnActive || __ksJsPlans.size !== 0) {
+      const p = __ksJsPlans.get(fh);
+      if (typeof p === "object" && p !== null) {
+        const pr = __ksPlanTryFn(
+          p, t, rh, true, undefined, undefined, undefined, undefined, undefined, 0,
+        );
+        if (pr !== __ksPlanBail) return pr;
+        if ((p.flags & 12) !== 0) planRetry = true;
+      } else if (p === undefined) {
+        if (__ksPlanFnActive) __ksPlanStore(fh, 1);
+      } else if (p === 1) {
+        planRetry = true;
+      }
+    }
     if (__ksDirtyLeaseCount === 0) {
       if (t === undefined || t === __ksBridgeGlobal) {
         const r = __ksMethodS0(fh, rh, 0, 0);
-        if (r === r) return r;
-        if (!isScalarMiss(r)) return __ksV8Ret(r);
+        if (r === r || !isScalarMiss(r)) {
+          const v = r === r ? r : __ksV8Ret(r);
+          if (planRetry) __ksPlanExportAfter(fh);
+          return v;
+        }
       } else if (t !== null && typeof t === "object") {
         const th = __ksOurV8.get(t);
         if (th !== undefined) {
           const r = __ksMethodS0(fh, rh, 10, th);
-          if (r === r) return r;
-          if (!isScalarMiss(r)) return __ksV8Ret(r);
+          if (r === r || !isScalarMiss(r)) {
+            const v = r === r ? r : __ksV8Ret(r);
+            if (planRetry) __ksPlanExportAfter(fh);
+            return v;
+          }
         }
       }
     }
@@ -6006,29 +6931,55 @@ function __ks_bridge_tramp_shims() {
     } else {
       r = ks_bridge_method0(fh, rh, tt, th, tt === 4 || tt === 13 ? undefined : s);
     }
-    return r === r ? r : __ksV8Ret(r);
+    const v = r === r ? r : __ksV8Ret(r);
+    if (planRetry) __ksPlanExportAfter(fh);
+    return v;
   };
   methodDispatch.m1 = function (fh, rh, t, a0) {
+    let planRetry = false;
+    if (__ksPlanFnActive || __ksJsPlans.size !== 0) {
+      const p = __ksJsPlans.get(fh);
+      if (typeof p === "object" && p !== null) {
+        const pr = __ksPlanTryFn(
+          p, t, rh, true, a0, undefined, undefined, undefined, undefined, 1,
+        );
+        if (pr !== __ksPlanBail) return pr;
+        if ((p.flags & 12) !== 0) planRetry = true;
+      } else if (p === undefined) {
+        if (__ksPlanFnActive) __ksPlanStore(fh, 1);
+      } else if (p === 1) {
+        planRetry = true;
+      }
+    }
     if (__ksDirtyLeaseCount === 0) {
       if (typeof a0 === "number") {
         if (t === undefined || t === __ksBridgeGlobal) {
           const r = __ksMethodS1(fh, rh, 64, 0, a0);
-          if (r === r) return r;
-          if (!isScalarMiss(r)) return __ksV8Ret(r);
+          if (r === r || !isScalarMiss(r)) {
+            const v = r === r ? r : __ksV8Ret(r);
+            if (planRetry) __ksPlanExportAfter(fh);
+            return v;
+          }
         } else if (t !== null && typeof t === "object") {
           const th = __ksOurV8.get(t);
           if (th !== undefined) {
             const r = __ksMethodS1(fh, rh, 74, th, a0);
-            if (r === r) return r;
-            if (!isScalarMiss(r)) return __ksV8Ret(r);
+            if (r === r || !isScalarMiss(r)) {
+              const v = r === r ? r : __ksV8Ret(r);
+              if (planRetry) __ksPlanExportAfter(fh);
+              return v;
+            }
           }
         }
       } else if (typeof a0 === "string" && (t === undefined || t === __ksBridgeGlobal)) {
         const id = __ksLastStr === a0 ? __ksLastStrId : __ksStrToId.get(a0);
         if (id !== undefined) {
           const r = __ksMethodS1(fh, rh, 208, 0, id);
-          if (r === r) return r;
-          if (!isScalarMiss(r)) return __ksV8Ret(r);
+          if (r === r || !isScalarMiss(r)) {
+            const v = r === r ? r : __ksV8Ret(r);
+            if (planRetry) __ksPlanExportAfter(fh);
+            return v;
+          }
         }
       }
     }
@@ -6064,20 +7015,43 @@ function __ks_bridge_tramp_shims() {
         t0 === 4 || t0 === 13 ? undefined : a0,
       );
     }
-    return r === r ? r : __ksV8Ret(r);
+    const v = r === r ? r : __ksV8Ret(r);
+    if (planRetry) __ksPlanExportAfter(fh);
+    return v;
   };
   methodDispatch.m2 = function (fh, rh, t, a0, a1) {
+    let planRetry = false;
+    if (__ksPlanFnActive || __ksJsPlans.size !== 0) {
+      const p = __ksJsPlans.get(fh);
+      if (typeof p === "object" && p !== null) {
+        const pr = __ksPlanTryFn(
+          p, t, rh, true, a0, a1, undefined, undefined, undefined, 2,
+        );
+        if (pr !== __ksPlanBail) return pr;
+        if ((p.flags & 12) !== 0) planRetry = true;
+      } else if (p === undefined) {
+        if (__ksPlanFnActive) __ksPlanStore(fh, 1);
+      } else if (p === 1) {
+        planRetry = true;
+      }
+    }
     if (__ksDirtyLeaseCount === 0 && typeof a0 === "number" && typeof a1 === "number") {
       if (t === undefined || t === __ksBridgeGlobal) {
         const r = __ksMethodS2(fh, rh, 1088, 0, a0, a1);
-        if (r === r) return r;
-        if (!isScalarMiss(r)) return __ksV8Ret(r);
+        if (r === r || !isScalarMiss(r)) {
+          const v = r === r ? r : __ksV8Ret(r);
+          if (planRetry) __ksPlanExportAfter(fh);
+          return v;
+        }
       } else if (t !== null && typeof t === "object") {
         const th = __ksOurV8.get(t);
         if (th !== undefined) {
           const r = __ksMethodS2(fh, rh, 1098, th, a0, a1);
-          if (r === r) return r;
-          if (!isScalarMiss(r)) return __ksV8Ret(r);
+          if (r === r || !isScalarMiss(r)) {
+            const v = r === r ? r : __ksV8Ret(r);
+            if (planRetry) __ksPlanExportAfter(fh);
+            return v;
+          }
         }
       }
     }
@@ -6119,9 +7093,26 @@ function __ks_bridge_tramp_shims() {
         t1 === 4 || t1 === 13 ? undefined : a1,
       );
     }
-    return r === r ? r : __ksV8Ret(r);
+    const v = r === r ? r : __ksV8Ret(r);
+    if (planRetry) __ksPlanExportAfter(fh);
+    return v;
   };
   methodDispatch.m3 = function (fh, rh, t, a0, a1, a2) {
+    let planRetry = false;
+    if (__ksPlanFnActive || __ksJsPlans.size !== 0) {
+      const p = __ksJsPlans.get(fh);
+      if (typeof p === "object" && p !== null) {
+        const pr = __ksPlanTryFn(
+          p, t, rh, true, a0, a1, a2, undefined, undefined, 3,
+        );
+        if (pr !== __ksPlanBail) return pr;
+        if ((p.flags & 12) !== 0) planRetry = true;
+      } else if (p === undefined) {
+        if (__ksPlanFnActive) __ksPlanStore(fh, 1);
+      } else if (p === 1) {
+        planRetry = true;
+      }
+    }
     if (__ksDirtyLeaseCount === 0 && typeof a0 === "number" && typeof a1 === "number") {
       let tag2 = -1;
       let val2 = 0;
@@ -6141,14 +7132,20 @@ function __ks_bridge_tramp_shims() {
         const inner = (4 << 4) | (4 << 8) | (tag2 << 12);
         if (t === undefined || t === __ksBridgeGlobal) {
           const r = __ksMethodS3(fh, rh, inner, 0, a0, a1, val2);
-          if (r === r) return r;
-          if (!isScalarMiss(r)) return __ksV8Ret(r);
+          if (r === r || !isScalarMiss(r)) {
+            const v = r === r ? r : __ksV8Ret(r);
+            if (planRetry) __ksPlanExportAfter(fh);
+            return v;
+          }
         } else if (t !== null && typeof t === "object") {
           const th = __ksOurV8.get(t);
           if (th !== undefined) {
             const r = __ksMethodS3(fh, rh, 10 | inner, th, a0, a1, val2);
-            if (r === r) return r;
-            if (!isScalarMiss(r)) return __ksV8Ret(r);
+            if (r === r || !isScalarMiss(r)) {
+              const v = r === r ? r : __ksV8Ret(r);
+              if (planRetry) __ksPlanExportAfter(fh);
+              return v;
+            }
           }
         }
       }
@@ -6197,7 +7194,9 @@ function __ks_bridge_tramp_shims() {
         t2 === 4 || t2 === 13 ? undefined : a2,
       );
     }
-    return r === r ? r : __ksV8Ret(r);
+    const v = r === r ? r : __ksV8Ret(r);
+    if (planRetry) __ksPlanExportAfter(fh);
+    return v;
   };
   methodDispatch.mv = methodDispatch;
   function constructDispatch(h, a) {
