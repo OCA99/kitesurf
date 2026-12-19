@@ -5508,7 +5508,8 @@ test("construct hot result packs own primitive props and verifies prototype meth
   const base = state.planOffset >>> 2;
   const inst = env.__ks_v8_construct_s2(1, 0x44, 5, 6, 7, 2 * U32 + 5);
   assert.ok(inst instanceof V8Class);
-  assert.equal(state.memory[HOST_META_IDX + 9], 4);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
   assert.equal(state.memory[base], 2);
   assert.equal(state.memory[base + 1], 0);
   assert.equal(state.memory[base + 2], 0);
@@ -5527,7 +5528,8 @@ test("construct hot result packs own primitive props and verifies prototype meth
   assert.equal(env.__ks_v8_probe_fn_plan(7, 3, 0), -1);
   const second = env.__ks_v8_construct_s2(1, 0x44, 7, 8, 8, 2 * U32 + 6);
   assert.ok(second instanceof V8Class);
-  assert.equal(state.memory[HOST_META_IDX + 9], 4);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
   assert.equal(state.memory[base], 2);
   assert.equal(state.memory[base + 1], 3);
   assert.equal(state.memory[base + 2], 1);
@@ -5597,7 +5599,8 @@ test("construct hot result rejects mutated prototype methods without invoking ge
   const base = state.planOffset >>> 2;
   const first = env.__ks_v8_construct_s1(1, 4, 1, 3, 2 * U32 + 5);
   assert.ok(first instanceof Mut);
-  assert.equal(state.memory[HOST_META_IDX + 9], 4);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
   assert.equal(state.memory[base + 3], 1);
   assert.equal(env.__ks_v8_probe_fn_plan(3, 2, 0), -1);
 
@@ -5605,7 +5608,8 @@ test("construct hot result rejects mutated prototype methods without invoking ge
     return 99;
   };
   env.__ks_v8_construct_s1(1, 4, 2, 4, 2 * U32 + 6);
-  assert.equal(state.memory[HOST_META_IDX + 9], 4);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
   assert.equal(state.memory[base], 1);
   assert.equal(state.memory[base + 1], 0);
   assert.equal(state.memory[base + 2], 0);
@@ -5622,7 +5626,8 @@ test("construct hot result rejects mutated prototype methods without invoking ge
     },
   });
   env.__ks_v8_construct_s1(1, 4, 3, 5, 2 * U32 + 7);
-  assert.equal(state.memory[HOST_META_IDX + 9], 4);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
   assert.equal(state.memory[base + 1], 0);
   assert.equal(state.memory[base + 2], 0);
   assert.equal(state.memory[base + 3], 1);
@@ -5745,6 +5750,295 @@ test("construct fast path stays cold for promise, array, intrinsic, existing and
   assert.equal(out, thrown);
   assert.equal(state.memory[HOST_META_IDX + 9], 2);
   assert.equal(env.__ksV8Mirror[30], undefined);
+});
+
+test("pure ES6 constructor takes zero-epoch outcome 5 and packs props plus verified method hint", () => {
+  let state;
+  const loaded = loadBridgePreamble({
+    ascii: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_tramp_shims();
+  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_v8_key_set(1, "a");
+  env.__ks_v8_key_set(2, "b");
+  env.__ks_v8_key_set(3, "total");
+  class V8Class {
+    constructor(a, b) {
+      this.a = a;
+      this.b = b;
+    }
+    total() {
+      return (this.a * 3 + this.b * 7) | 0;
+    }
+  }
+  env.__ks_v8_mirror_set(1, V8Class);
+  const base = state.planOffset >>> 2;
+  const inst = env.__ks_v8_construct_s2(1, 68, 10, 20, 3, 2 * U32 + 5);
+  assert.ok(inst instanceof V8Class);
+  assert.equal(inst.total(), 170);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+  assert.equal(state.memory[base], 2);
+  assert.equal(state.memory[base + 1], 0);
+  assert.equal(state.memory[base + 2], 0);
+  assert.equal(state.memory[base + 3], 1);
+  const aBits = f64Words(10);
+  const bBits = f64Words(20);
+  assert.equal(state.memory[base + 4], 1);
+  assert.equal(state.memory[base + 5], (7 << 8) | 4);
+  assert.equal(state.memory[base + 6], aBits[0]);
+  assert.equal(state.memory[base + 7], aBits[1]);
+  assert.equal(state.memory[base + 8], 2);
+  assert.equal(state.memory[base + 9], (7 << 8) | 4);
+  assert.equal(state.memory[base + 10], bBits[0]);
+  assert.equal(state.memory[base + 11], bBits[1]);
+  assert.equal(env.__ks_v8_probe_fn_plan(3, 3, 0), -1);
+  const second = env.__ks_v8_construct_s2(1, 68, 3, 4, 4, 2 * U32 + 6);
+  assert.ok(second instanceof V8Class);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+  assert.equal(state.memory[base + 1], 3);
+  assert.equal(state.memory[base + 2], 1);
+  assert.equal(state.memory[base + 3], 0);
+});
+
+test("pure function constructor takes zero-epoch outcome 5", () => {
+  let state;
+  const loaded = loadBridgePreamble({
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_tramp_shims();
+  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_v8_key_set(1, "x");
+  env.__ks_v8_key_set(2, "y");
+  function Point(x, y) {
+    this.x = x + 1;
+    this.y = y * 2;
+  }
+  env.__ks_v8_mirror_set(1, Point);
+  const base = state.planOffset >>> 2;
+  const inst = env.__ks_v8_construct_s2(1, 68, 1, 2, 3, 2 * U32 + 5);
+  assert.ok(inst instanceof Point);
+  assert.equal(inst.x, 2);
+  assert.equal(inst.y, 4);
+  assert.equal(state.memory[HOST_META_IDX + 9], 5);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+  assert.equal(state.memory[base], 2);
+  assert.equal(state.memory[base + 3], 1);
+  const xBits = f64Words(2);
+  const yBits = f64Words(4);
+  assert.equal(state.memory[base + 4], 1);
+  assert.equal(state.memory[base + 5], (7 << 8) | 4);
+  assert.equal(state.memory[base + 6], xBits[0]);
+  assert.equal(state.memory[base + 7], xBits[1]);
+  assert.equal(state.memory[base + 8], 2);
+  assert.equal(state.memory[base + 9], (7 << 8) | 4);
+  assert.equal(state.memory[base + 10], yBits[0]);
+  assert.equal(state.memory[base + 11], yBits[1]);
+});
+
+test("pure constructor parser rejects fields, setters, free identifiers, derived classes and returns", () => {
+  const originalDesc = Object.getOwnPropertyDescriptor(globalThis, "Proxy");
+  let state;
+  const loaded = loadBridgePreamble({
+    keepProxy: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  try {
+    env.__ks_bridge_tramp_shims();
+    env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+    env.__ks_v8_key_set(1, "a");
+    env.__ks_v8_key_set(2, "b");
+    env.__ks_v8_key_set(3, "total");
+    let bumped = 0;
+    function bump() {
+      bumped += 1;
+      return bumped;
+    }
+    class Evil {
+      x = bump();
+      constructor(a) {
+        this.a = a;
+      }
+    }
+    env.__ks_v8_mirror_set(1, Evil);
+    const evil = env.__ks_v8_construct_s1(1, 4, 3, 10, 2 * U32 + 5);
+    assert.equal(evil.a, 3);
+    assert.equal(evil.x, 1);
+    assert.equal(bumped, 1);
+    assert.notEqual(state.memory[HOST_META_IDX + 9], 5);
+    assert.equal(state.memory[HOST_META_IDX + 4], 1);
+
+    let setterCalls = 0;
+    let setValue = 0;
+    class Setter {
+      constructor(a) {
+        this.a = a;
+      }
+    }
+    Object.defineProperty(Setter.prototype, "a", {
+      configurable: true,
+      set(v) {
+        setterCalls += 1;
+        setValue = v;
+      },
+    });
+    env.__ks_v8_mirror_set(2, Setter);
+    const setInst = env.__ks_v8_construct_s1(2, 4, 7, 11, 2 * U32 + 6);
+    assert.equal(setInst.a, undefined);
+    assert.equal(setterCalls, 1);
+    assert.equal(setValue, 7);
+    assert.notEqual(state.memory[HOST_META_IDX + 9], 5);
+    assert.equal(state.memory[HOST_META_IDX + 4], 1);
+
+    let g = 1;
+    class Free {
+      constructor(a) {
+        this.a = a + g;
+      }
+    }
+    env.__ks_v8_mirror_set(3, Free);
+    const free = env.__ks_v8_construct_s1(3, 4, 4, 12, 2 * U32 + 7);
+    assert.equal(free.a, 5);
+    assert.notEqual(state.memory[HOST_META_IDX + 9], 5);
+    assert.equal(state.memory[HOST_META_IDX + 4], 1);
+
+    class Base {}
+    class Sub extends Base {
+      constructor(a) {
+        super();
+        this.a = a;
+      }
+    }
+    env.__ks_v8_mirror_set(4, Sub);
+    const sub = env.__ks_v8_construct_s1(4, 4, 6, 13, 2 * U32 + 8);
+    assert.equal(sub.a, 6);
+    assert.notEqual(state.memory[HOST_META_IDX + 9], 5);
+    assert.equal(state.memory[HOST_META_IDX + 4], 1);
+
+    class Ret {
+      constructor(a) {
+        this.a = a;
+        return {};
+      }
+    }
+    env.__ks_v8_mirror_set(5, Ret);
+    const ret = env.__ks_v8_construct_s1(5, 4, 8, 14, 2 * U32 + 9);
+    assert.equal(typeof ret, "object");
+    assert.equal(ret.a, undefined);
+    assert.notEqual(state.memory[HOST_META_IDX + 9], 5);
+    assert.equal(state.memory[HOST_META_IDX + 4], 1);
+  } finally {
+    if (originalDesc) Reflect.defineProperty(globalThis, "Proxy", originalDesc);
+  }
+});
+
+test("pure constructor cache revalidates mutated prototypes and non-numeric args skip pure path", () => {
+  const originalDesc = Object.getOwnPropertyDescriptor(globalThis, "Proxy");
+  let state;
+  const loaded = loadBridgePreamble({
+    keepProxy: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  try {
+    env.__ks_bridge_tramp_shims();
+    env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+    env.__ks_v8_key_set(1, "a");
+    env.__ks_v8_key_set(2, "b");
+
+    class Warm {
+      constructor(a) {
+        this.a = a;
+      }
+    }
+    env.__ks_v8_mirror_set(1, Warm);
+    const first = env.__ks_v8_construct_s1(1, 4, 5, 20, 2 * U32 + 10);
+    assert.equal(first.a, 5);
+    assert.equal(state.memory[HOST_META_IDX + 9], 5);
+    assert.equal(state.memory[HOST_META_IDX + 4], 0);
+    let postSetter = 0;
+    Object.defineProperty(Warm.prototype, "a", {
+      configurable: true,
+      set(v) {
+        postSetter = v;
+      },
+    });
+    const after = env.__ks_v8_construct_s1(1, 4, 6, 21, 2 * U32 + 11);
+    assert.equal(after.a, undefined);
+    assert.equal(postSetter, 6);
+    assert.notEqual(state.memory[HOST_META_IDX + 9], 5);
+    assert.equal(state.memory[HOST_META_IDX + 4], 1);
+
+    function WarmProxy(a) {
+      this.a = a;
+    }
+    env.__ks_v8_mirror_set(2, WarmProxy);
+    const warmProxy = env.__ks_v8_construct_s1(2, 4, 7, 22, 2 * U32 + 12);
+    assert.equal(warmProxy.a, 7);
+    assert.equal(state.memory[HOST_META_IDX + 9], 5);
+    assert.equal(state.memory[HOST_META_IDX + 4], 0);
+    let traps = 0;
+    const protoProxy = new env.__ksProxyWrapper(
+      {},
+      {
+        get(t, k, r) {
+          traps += 1;
+          return Reflect.get(t, k, r);
+        },
+        getOwnPropertyDescriptor(t, k) {
+          traps += 1;
+          return Reflect.getOwnPropertyDescriptor(t, k);
+        },
+        getPrototypeOf(t) {
+          traps += 1;
+          return Reflect.getPrototypeOf(t);
+        },
+        ownKeys(t) {
+          traps += 1;
+          return Reflect.ownKeys(t);
+        },
+      },
+    );
+    WarmProxy.prototype = protoProxy;
+    const proxied = env.__ks_v8_construct_s1(2, 4, 8, 23, 2 * U32 + 13);
+    assert.equal(proxied.a, 8);
+    assert.notEqual(state.memory[HOST_META_IDX + 9], 5);
+    assert.equal(state.memory[HOST_META_IDX + 4], 1);
+    assert.equal(traps, 0);
+
+    let coercions = 0;
+    class Coerce {
+      constructor(a, b) {
+        this.a = a;
+        this.b = b + 1;
+      }
+    }
+    env.__ks_v8_mirror_set(3, Coerce);
+    const arg = {
+      valueOf() {
+        coercions += 1;
+        return 41;
+      },
+    };
+    env.__ks_v8_mirror_set(9, arg);
+    const coerced = env.__ks_v8_construct_s2(3, 4 | (13 << 4), 7, 9, 24, 2 * U32 + 14);
+    assert.equal(coerced.a, 7);
+    assert.equal(coerced.b, 42);
+    assert.equal(coercions, 1);
+    assert.notEqual(state.memory[HOST_META_IDX + 9], 5);
+    assert.equal(state.memory[HOST_META_IDX + 4], 1);
+  } finally {
+    if (originalDesc) Reflect.defineProperty(globalThis, "Proxy", originalDesc);
+  }
 });
 
 test("new Boa hydration serves inherited methods without a crossing and expires on mutation", () => {

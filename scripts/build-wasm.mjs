@@ -828,6 +828,9 @@ const __ksStringProto = String.prototype;
 const __ksOrigStrSlice = __ksStringProto.slice;
 const __ksV8FnPlanId = new WeakMap();
 const __ksV8ProtoMethodHint = new __ksWeakMapCtor();
+const __ksV8PureCtor = new __ksWeakMapCtor();
+let __ksPureProto = null;
+let __ksPureKeys = null;
 let __ksV8PlanSeq = 0;
 function __ks_bridge_set_intrinsic_protos(protos) {
   __ksIntrinsicProtos = protos;
@@ -4243,8 +4246,563 @@ function __ksPackConstructProps(v) {
   }
   getUint32ArrayMemory0()[packIdx] = count;
 }
+function __ksPureIsSpace(c) {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+}
+function __ksPureIdentStart(c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+}
+function __ksPureIdentPart(c) {
+  return __ksPureIdentStart(c) || (c >= 48 && c <= 57);
+}
+function __ksParsePureCtorKeys(ctor) {
+  if (__ksIsProxy(ctor) || __ksReflectGetProto(ctor) !== __ksFnProto) return null;
+  let src;
+  try {
+    src = __ksDirectCall(__ksFnToString, ctor);
+  } catch (e) {
+    return null;
+  }
+  if (typeof src !== "string" || src.length === 0 || src.length > 512) return null;
+  const len = src.length;
+  for (let i = 0; i < len; i++) {
+    const ch = __ksStrCharCodeAt(src, i);
+    if (ch === 35 || ch === 96) return null;
+  }
+  let pos = 0;
+  const params = [];
+  let paramCount = 0;
+  const skipWs = function () {
+    while (pos < len) {
+      const c = __ksStrCharCodeAt(src, pos);
+      if (!__ksPureIsSpace(c)) break;
+      pos += 1;
+    }
+  };
+  const identAt = function () {
+    if (pos >= len) return null;
+    const c0 = __ksStrCharCodeAt(src, pos);
+    if (!__ksPureIdentStart(c0)) return null;
+    const start = pos;
+    pos += 1;
+    while (pos < len) {
+      const c = __ksStrCharCodeAt(src, pos);
+      if (!__ksPureIdentPart(c)) break;
+      pos += 1;
+    }
+    return __ksDirectCall(__ksOrigStrSlice, src, start, pos);
+  };
+  const skipString = function (quote) {
+    pos += 1;
+    while (pos < len) {
+      const c = __ksStrCharCodeAt(src, pos);
+      if (c === 92) {
+        if (pos + 1 >= len) return false;
+        pos += 2;
+        continue;
+      }
+      if (c === quote) {
+        pos += 1;
+        return true;
+      }
+      if (c === 10 || c === 13) return false;
+      pos += 1;
+    }
+    return false;
+  };
+  const skipBalanced = function (open, close) {
+    let depth = 0;
+    while (pos < len) {
+      const c = __ksStrCharCodeAt(src, pos);
+      if (c === 39 || c === 34) {
+        if (!skipString(c)) return false;
+        continue;
+      }
+      if (c === 47) {
+        if (pos + 1 >= len) return false;
+        const n = __ksStrCharCodeAt(src, pos + 1);
+        if (n === 47) {
+          pos += 2;
+          while (pos < len) {
+            const lc = __ksStrCharCodeAt(src, pos);
+            if (lc === 10 || lc === 13) break;
+            pos += 1;
+          }
+          continue;
+        }
+        if (n === 42) {
+          pos += 2;
+          let closed = false;
+          while (pos + 1 < len) {
+            if (
+              __ksStrCharCodeAt(src, pos) === 42 &&
+              __ksStrCharCodeAt(src, pos + 1) === 47
+            ) {
+              pos += 2;
+              closed = true;
+              break;
+            }
+            pos += 1;
+          }
+          if (!closed) return false;
+          continue;
+        }
+        return false;
+      }
+      if (c === open) {
+        depth += 1;
+        pos += 1;
+        continue;
+      }
+      if (c === close) {
+        depth -= 1;
+        pos += 1;
+        if (depth === 0) return true;
+        if (depth < 0) return false;
+        continue;
+      }
+      pos += 1;
+    }
+    return false;
+  };
+  const parsePrimary = function () {
+    skipWs();
+    if (pos >= len) return false;
+    const c = __ksStrCharCodeAt(src, pos);
+    if (c === 40) {
+      pos += 1;
+      if (!parseExpr()) return false;
+      skipWs();
+      if (pos >= len || __ksStrCharCodeAt(src, pos) !== 41) return false;
+      pos += 1;
+      return true;
+    }
+    if (c >= 48 && c <= 57) {
+      while (pos < len) {
+        const d = __ksStrCharCodeAt(src, pos);
+        if (d < 48 || d > 57) break;
+        pos += 1;
+      }
+      if (pos < len && __ksStrCharCodeAt(src, pos) === 46) {
+        pos += 1;
+        const dStart = pos;
+        while (pos < len) {
+          const d = __ksStrCharCodeAt(src, pos);
+          if (d < 48 || d > 57) break;
+          pos += 1;
+        }
+        if (pos === dStart) return false;
+      }
+      if (pos < len) {
+        const n = __ksStrCharCodeAt(src, pos);
+        if (__ksPureIdentPart(n) || n === 46) return false;
+      }
+      return true;
+    }
+    if (__ksPureIdentStart(c)) {
+      const name = identAt();
+      if (name === null) return false;
+      if (name === "true" || name === "false" || name === "null" || name === "undefined") {
+        return true;
+      }
+      for (let i = 0; i < paramCount; i++) {
+        if (params[i] === name) return true;
+      }
+      return false;
+    }
+    return false;
+  };
+  const parseUnary = function () {
+    skipWs();
+    if (pos >= len) return false;
+    const c = __ksStrCharCodeAt(src, pos);
+    if (c === 43 || c === 45 || c === 126 || c === 33) {
+      if (pos + 1 < len) {
+        const n = __ksStrCharCodeAt(src, pos + 1);
+        if ((c === 43 && n === 43) || (c === 45 && n === 45)) return false;
+      }
+      pos += 1;
+      return parseUnary();
+    }
+    return parsePrimary();
+  };
+  const parseExpr = function () {
+    if (!parseUnary()) return false;
+    while (true) {
+      const save = pos;
+      skipWs();
+      if (pos >= len) {
+        pos = save;
+        return true;
+      }
+      const c = __ksStrCharCodeAt(src, pos);
+      let opLen = 0;
+      if (
+        c === 43 || c === 45 || c === 42 || c === 47 || c === 37 ||
+        c === 124 || c === 38 || c === 94
+      ) {
+        const n = pos + 1 < len ? __ksStrCharCodeAt(src, pos + 1) : 0;
+        if (
+          (c === 43 && n === 43) || (c === 45 && n === 45) ||
+          (c === 42 && n === 42) || (c === 124 && n === 124) ||
+          (c === 38 && n === 38) || (c === 47 && (n === 47 || n === 42))
+        ) {
+          return false;
+        }
+        opLen = 1;
+      } else if (c === 60) {
+        if (pos + 1 < len && __ksStrCharCodeAt(src, pos + 1) === 60) {
+          opLen = 2;
+        } else {
+          pos = save;
+          return true;
+        }
+      } else if (c === 62) {
+        if (
+          pos + 2 < len &&
+          __ksStrCharCodeAt(src, pos + 1) === 62 &&
+          __ksStrCharCodeAt(src, pos + 2) === 62
+        ) {
+          opLen = 3;
+        } else if (pos + 1 < len && __ksStrCharCodeAt(src, pos + 1) === 62) {
+          opLen = 2;
+        } else {
+          pos = save;
+          return true;
+        }
+      } else {
+        pos = save;
+        return true;
+      }
+      pos += opLen;
+      if (!parseUnary()) return false;
+    }
+  };
+  const parseParams = function () {
+    paramCount = 0;
+    skipWs();
+    if (pos < len && __ksStrCharCodeAt(src, pos) === 41) {
+      pos += 1;
+      return true;
+    }
+    while (true) {
+      skipWs();
+      if (paramCount >= 3) return false;
+      const name = identAt();
+      if (name === null) return false;
+      if (name === "this" || name === "arguments" || name === "eval") return false;
+      for (let i = 0; i < paramCount; i++) {
+        if (params[i] === name) return false;
+      }
+      params[paramCount] = name;
+      paramCount += 1;
+      skipWs();
+      if (pos >= len) return false;
+      const c = __ksStrCharCodeAt(src, pos);
+      if (c === 44) {
+        pos += 1;
+        continue;
+      }
+      if (c === 41) {
+        pos += 1;
+        return true;
+      }
+      return false;
+    }
+  };
+  const parseCtorBody = function () {
+    skipWs();
+    if (pos < len && (__ksStrCharCodeAt(src, pos) === 34 || __ksStrCharCodeAt(src, pos) === 39)) {
+      const quote = __ksStrCharCodeAt(src, pos);
+      const s = pos + 1;
+      if (
+        s + 10 < len &&
+        __ksStrCharCodeAt(src, s) === 117 &&
+        __ksStrCharCodeAt(src, s + 1) === 115 &&
+        __ksStrCharCodeAt(src, s + 2) === 101 &&
+        __ksStrCharCodeAt(src, s + 3) === 32 &&
+        __ksStrCharCodeAt(src, s + 4) === 115 &&
+        __ksStrCharCodeAt(src, s + 5) === 116 &&
+        __ksStrCharCodeAt(src, s + 6) === 114 &&
+        __ksStrCharCodeAt(src, s + 7) === 105 &&
+        __ksStrCharCodeAt(src, s + 8) === 99 &&
+        __ksStrCharCodeAt(src, s + 9) === 116 &&
+        __ksStrCharCodeAt(src, s + 10) === quote
+      ) {
+        pos = s + 11;
+        skipWs();
+        if (pos >= len || __ksStrCharCodeAt(src, pos) !== 59) return null;
+        pos += 1;
+      }
+    }
+    const keysOut = [];
+    let keyCount = 0;
+    let stmtCount = 0;
+    while (true) {
+      skipWs();
+      if (pos >= len) return null;
+      if (__ksStrCharCodeAt(src, pos) === 125) {
+        pos += 1;
+        if (keyCount === 0) return null;
+        return keysOut;
+      }
+      if (stmtCount >= 4) return null;
+      const kw = identAt();
+      if (kw !== "this") return null;
+      skipWs();
+      if (pos >= len || __ksStrCharCodeAt(src, pos) !== 46) return null;
+      pos += 1;
+      skipWs();
+      const keyName = identAt();
+      if (keyName === null) return null;
+      if (keyName === "__proto__" || keyName === "constructor" || keyName === "prototype") {
+        return null;
+      }
+      for (let i = 0; i < keyCount; i++) {
+        if (keysOut[i] === keyName) return null;
+      }
+      skipWs();
+      if (pos >= len || __ksStrCharCodeAt(src, pos) !== 61) return null;
+      if (pos + 1 < len) {
+        const eqNext = __ksStrCharCodeAt(src, pos + 1);
+        if (eqNext === 61 || eqNext === 62) return null;
+      }
+      pos += 1;
+      if (!parseExpr()) return null;
+      keysOut[keyCount] = keyName;
+      keyCount += 1;
+      stmtCount += 1;
+      let sawNewline = false;
+      while (pos < len) {
+        const c = __ksStrCharCodeAt(src, pos);
+        if (!__ksPureIsSpace(c)) break;
+        if (c === 10 || c === 13) sawNewline = true;
+        pos += 1;
+      }
+      if (pos >= len) return null;
+      const term = __ksStrCharCodeAt(src, pos);
+      if (term === 59) {
+        pos += 1;
+      } else if (term !== 125 && !sawNewline) {
+        return null;
+      }
+    }
+  };
+  skipWs();
+  const keyword = identAt();
+  let keys = null;
+  if (keyword === "class") {
+    skipWs();
+    const className = identAt();
+    if (className === null) return null;
+    skipWs();
+    if (pos >= len || __ksStrCharCodeAt(src, pos) !== 123) return null;
+    pos += 1;
+    let ctorSeen = false;
+    while (true) {
+      skipWs();
+      if (pos >= len) return null;
+      if (__ksStrCharCodeAt(src, pos) === 125) {
+        pos += 1;
+        if (!ctorSeen) return null;
+        break;
+      }
+      let memberName = identAt();
+      if (memberName === null) return null;
+      if (memberName === "static" || memberName === "async") return null;
+      const afterName = pos;
+      let accessor = false;
+      if (memberName === "get" || memberName === "set") {
+        if (afterName < len && __ksPureIsSpace(__ksStrCharCodeAt(src, afterName))) {
+          skipWs();
+          const accName = identAt();
+          if (accName === null) return null;
+          if (accName === "static" || accName === "async" || accName === "constructor") {
+            return null;
+          }
+          memberName = accName;
+          accessor = true;
+        }
+      }
+      skipWs();
+      if (pos >= len || __ksStrCharCodeAt(src, pos) !== 40) return null;
+      if (!accessor && memberName === "constructor") {
+        if (ctorSeen) return null;
+        ctorSeen = true;
+        pos += 1;
+        if (!parseParams()) return null;
+        skipWs();
+        if (pos >= len || __ksStrCharCodeAt(src, pos) !== 123) return null;
+        pos += 1;
+        keys = parseCtorBody();
+        if (keys === null) return null;
+      } else {
+        if (!skipBalanced(40, 41)) return null;
+        skipWs();
+        if (pos >= len || __ksStrCharCodeAt(src, pos) !== 123) return null;
+        if (!skipBalanced(123, 125)) return null;
+      }
+    }
+  } else if (keyword === "function") {
+    skipWs();
+    if (pos < len && __ksPureIdentStart(__ksStrCharCodeAt(src, pos))) {
+      const fnName = identAt();
+      if (fnName === null) return null;
+    }
+    skipWs();
+    if (pos >= len || __ksStrCharCodeAt(src, pos) !== 40) return null;
+    pos += 1;
+    if (!parseParams()) return null;
+    skipWs();
+    if (pos >= len || __ksStrCharCodeAt(src, pos) !== 123) return null;
+    pos += 1;
+    keys = parseCtorBody();
+    if (keys === null) return null;
+  } else {
+    return null;
+  }
+  skipWs();
+  if (pos !== len) return null;
+  return keys;
+}
+function __ksCheckPureCtor(ctor) {
+  __ksPureProto = null;
+  __ksPureKeys = null;
+  if (!__ksProxyTrackingActive || typeof ctor !== "function") return false;
+  if (__ksIsProxy(ctor) || __ksReflectGetProto(ctor) !== __ksFnProto) return false;
+  let keys = __ksDirectCall(__ksWmGet, __ksV8PureCtor, ctor);
+  if (keys === undefined) {
+    keys = __ksParsePureCtorKeys(ctor);
+    __ksDirectCall(__ksWmSet, __ksV8PureCtor, ctor, keys);
+  }
+  if (keys === null) return false;
+  if (__ksIsProxy(ctor) || __ksReflectGetProto(ctor) !== __ksFnProto) return false;
+  const pd = __ksReflectGopd(ctor, "prototype");
+  if (pd === undefined || !__ksHasOwnFn(pd, "value")) return false;
+  const proto = pd.value;
+  if (proto === null || typeof proto !== "object" || __ksIsProxy(proto)) return false;
+  if (__ksReflectGetProto(proto) !== __ksObjectProto || __ksChainUnsafe.has(__ksObjectProto)) {
+    return false;
+  }
+  if (
+    proto === __ksPromiseProto ||
+    __ksIntrinsicProtos === null ||
+    __ksIntrinsicProtos.get(proto) !== undefined
+  ) {
+    return false;
+  }
+  if (__ksPromiseCtor !== null) {
+    const phd = __ksReflectGopd(__ksPromiseCtor, __ksSymbolHasInstance);
+    if (phd !== undefined) {
+      if (!__ksHasOwnFn(phd, "value") || phd.value !== __ksFnHasInstance) return false;
+    } else {
+      const fhd = __ksReflectGopd(__ksFnProto, __ksSymbolHasInstance);
+      if (
+        fhd === undefined ||
+        !__ksHasOwnFn(fhd, "value") ||
+        fhd.value !== __ksFnHasInstance
+      ) {
+        return false;
+      }
+    }
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (__ksReflectGopd(proto, k) !== undefined) return false;
+    if (__ksReflectGopd(__ksObjectProto, k) !== undefined) return false;
+  }
+  __ksPureProto = proto;
+  __ksPureKeys = keys;
+  return true;
+}
+function __ksConstructPureResult(v, proto, keys, preSlot, preWeak) {
+  __ksPureProto = null;
+  __ksPureKeys = null;
+  if (
+    v === null ||
+    typeof v !== "object" ||
+    __ksIsProxy(v) ||
+    __ksReflectGetProto(v) !== proto ||
+    __ksArrIsArray(v) ||
+    __ksArrayBufferIsView(v) ||
+    __ksV8BoaCache.get(v) !== undefined ||
+    __ksOurV8.get(v) !== undefined
+  ) {
+    return __ksConstructHotResult(v, preSlot, preWeak);
+  }
+  const pb = __ksPlanBufIndex();
+  const mem = getUint32ArrayMemory0();
+  if (pb < 0 || pb + 20 >= mem.length) return __ksConstructHotResult(v, preSlot, preWeak);
+  __ks_v8_mirror_set(preSlot >>> 0, v);
+  __ksV8BoaCache.set(v, preWeak);
+  let propCount = 0;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const kid = __ksBoaKeyIds.get(k);
+    if (kid === undefined) continue;
+    const val = v[k];
+    let tag = 0;
+    if (val === undefined) tag = 0;
+    else if (val === null) tag = 1;
+    else if (val === false) tag = 2;
+    else if (val === true) tag = 3;
+    else if (typeof val === "number") tag = 4;
+    else continue;
+    const base = pb + 4 + propCount * 4;
+    mem[base] = kid >>> 0;
+    mem[base + 1] = ((7 << 8) | tag) >>> 0;
+    if (tag === 4) {
+      __ksF64Bits[0] = val;
+      mem[base + 2] = __ksF64Words[0] >>> 0;
+      mem[base + 3] = __ksF64Words[1] >>> 0;
+    } else {
+      mem[base + 2] = 0;
+      mem[base + 3] = 0;
+    }
+    propCount += 1;
+  }
+  let hintKeyId = 0;
+  let hintPlanId = 0;
+  if (proto !== null && proto !== __ksObjectProto) {
+    const hint = __ksDirectCall(__ksWmGet, __ksV8ProtoMethodHint, proto);
+    if (hint !== undefined && hint.keyId > 0 && hint.planId > 0) {
+      const hk = __ksBoaKeys[hint.keyId];
+      if (hk !== undefined) {
+        let shadowed = false;
+        for (let i = 0; i < keys.length; i++) {
+          if (keys[i] === hk) {
+            shadowed = true;
+            break;
+          }
+        }
+        if (!shadowed) {
+          const hpd = __ksReflectGopd(proto, hk);
+          if (
+            hpd !== undefined &&
+            __ksHasOwnFn(hpd, "value") &&
+            typeof hpd.value === "function" &&
+            __ksDirectCall(__ksWmGet, __ksV8FnPlanId, hpd.value) === hint.planId
+          ) {
+            hintKeyId = hint.keyId;
+            hintPlanId = hint.planId;
+          }
+        }
+      }
+    }
+  }
+  const probeFirst = proto !== null && proto !== __ksObjectProto && hintPlanId === 0 ? 1 : 0;
+  mem[pb] = propCount >>> 0;
+  mem[pb + 1] = hintKeyId >>> 0;
+  mem[pb + 2] = hintPlanId >>> 0;
+  mem[pb + 3] = probeFirst;
+  const meta = __ksMetaIdx();
+  mem[meta + 4] = 0;
+  mem[meta + 9] = 5;
+  return v;
+}
 function __ksConstructHotResult(v, preSlot, preWeak) {
   const meta = __ksMetaIdx();
+  getUint32ArrayMemory0()[meta + 4] = 1;
   if (v !== null && typeof v === "object" && __ksLazyLive !== 0) {
     const vh = __ksOurV8.get(v);
     if (vh !== undefined && vh < 0) __ksResolveHandle(v, vh);
@@ -5736,13 +6294,17 @@ function __ks_v8_call_s5(slot, tags, t, n0, n1, n2, n3, n4) {
 function __ksConstructMiss(preSlot) {
   if (preSlot === undefined) return __ksSlotMiss();
   const mem = getUint32ArrayMemory0();
-  mem[__ksMetaIdx() + 9] = 3;
+  const meta = __ksMetaIdx();
+  mem[meta + 4] = 1;
+  mem[meta + 9] = 3;
   return undefined;
 }
 function __ksConstructThrew(e, preSlot) {
   if (preSlot === undefined) return __ksThrowRet(e);
   const mem = getUint32ArrayMemory0();
-  mem[__ksMetaIdx() + 9] = 2;
+  const meta = __ksMetaIdx();
+  mem[meta + 4] = 1;
+  mem[meta + 9] = 2;
   return e;
 }
 function __ksConstructDone(v, preSlot, preWeak) {
@@ -5753,7 +6315,16 @@ function __ksConstructDone(v, preSlot, preWeak) {
 function __ks_v8_construct_s0(slot, preSlot, preWeak) {
   try {
     const ctor = __ksV8Mirror[slot >>> 0];
-    return __ksConstructDone(new ctor(), preSlot, preWeak);
+    if (preSlot === undefined) return __ksConstructDone(new ctor(), preSlot, preWeak);
+    const isPure = __ksCheckPureCtor(ctor);
+    const pureProto = isPure ? __ksPureProto : null;
+    const pureKeys = isPure ? __ksPureKeys : null;
+    __ksPureProto = null;
+    __ksPureKeys = null;
+    const v = new ctor();
+    if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
+    if (isPure) return __ksConstructPureResult(v, pureProto, pureKeys, preSlot, preWeak);
+    return __ksConstructHotResult(v, preSlot, preWeak);
   } catch (e) {
     return __ksConstructThrew(e, preSlot);
   }
@@ -5762,8 +6333,14 @@ function __ks_v8_construct_s1(slot, tags, n0, preSlot, preWeak) {
   if ((tags & 15) === 4) {
     try {
       const ctor = __ksV8Mirror[slot >>> 0];
+      const isPure = preSlot === undefined ? false : __ksCheckPureCtor(ctor);
+      const pureProto = isPure ? __ksPureProto : null;
+      const pureKeys = isPure ? __ksPureKeys : null;
+      __ksPureProto = null;
+      __ksPureKeys = null;
       const v = new ctor(n0);
       if (preSlot === undefined) return __ksHostRet(v);
+      if (isPure) return __ksConstructPureResult(v, pureProto, pureKeys, preSlot, preWeak);
       return __ksConstructHotResult(v, preSlot, preWeak);
     } catch (e) {
       return __ksConstructThrew(e, preSlot);
@@ -5784,8 +6361,14 @@ function __ks_v8_construct_s2(slot, tags, n0, n1, preSlot, preWeak) {
   if (tags === 68) {
     try {
       const ctor = __ksV8Mirror[slot >>> 0];
+      const isPure = preSlot === undefined ? false : __ksCheckPureCtor(ctor);
+      const pureProto = isPure ? __ksPureProto : null;
+      const pureKeys = isPure ? __ksPureKeys : null;
+      __ksPureProto = null;
+      __ksPureKeys = null;
       const v = new ctor(n0, n1);
       if (preSlot === undefined) return __ksHostRet(v);
+      if (isPure) return __ksConstructPureResult(v, pureProto, pureKeys, preSlot, preWeak);
       return __ksConstructHotResult(v, preSlot, preWeak);
     } catch (e) {
       return __ksConstructThrew(e, preSlot);
@@ -5810,8 +6393,14 @@ function __ks_v8_construct_s3(slot, tags, n0, n1, n2, preSlot, preWeak) {
   if (tags === 1092) {
     try {
       const ctor = __ksV8Mirror[slot >>> 0];
+      const isPure = preSlot === undefined ? false : __ksCheckPureCtor(ctor);
+      const pureProto = isPure ? __ksPureProto : null;
+      const pureKeys = isPure ? __ksPureKeys : null;
+      __ksPureProto = null;
+      __ksPureKeys = null;
       const v = new ctor(n0, n1, n2);
       if (preSlot === undefined) return __ksHostRet(v);
+      if (isPure) return __ksConstructPureResult(v, pureProto, pureKeys, preSlot, preWeak);
       return __ksConstructHotResult(v, preSlot, preWeak);
     } catch (e) {
       return __ksConstructThrew(e, preSlot);

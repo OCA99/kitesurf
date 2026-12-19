@@ -10369,7 +10369,8 @@ fn host_trap_construct(
                 let pre_slot = pre_handle as u32;
                 let pre_weak_f = pre_weak as f64;
                 BRIDGE_RET_META[V8_CONSTRUCT_WORD].store(0, Ordering::Relaxed);
-                let v = with_v8(ctx, || match args.len() {
+                sync_plan_math_ok(ctx);
+                let (v, ran) = with_v8_flag(ctx, || match args.len() {
                     0 => __ks_v8_construct_s0(slot, pre_slot, pre_weak_f),
                     1 => __ks_v8_construct_s1(slot, tags, nums[0], pre_slot, pre_weak_f),
                     2 => {
@@ -10390,8 +10391,21 @@ fn host_trap_construct(
                 }
                 let outcome = BRIDGE_RET_META[V8_CONSTRUCT_WORD].load(Ordering::Relaxed);
                 BRIDGE_RET_META[V8_CONSTRUCT_WORD].store(0, Ordering::Relaxed);
+                let ran = ran || outcome != 5;
+                if ran {
+                    let post = boa_state();
+                    let non_live = post & !(BOA_STATE_LIVE | BOA_STATE_NEG);
+                    if non_live != 0 {
+                        post_v8_lease_invalidate(non_live);
+                    } else {
+                        let for_in_live = ENTRY.with(|c| c.get().flags & FLAG_FOR_IN_LIVE != 0);
+                        if for_in_live || (post & BOA_STATE_ENUM != 0) {
+                            bump_for_in_epoch();
+                        }
+                    }
+                }
                 match outcome {
-                    1 | 4 => {
+                    1 | 4 | 5 => {
                         if !V8.with(|t| t.borrow_mut().fill(pre_handle, v)) {
                             cancel_construct_reservation(pre_handle, pre_weak);
                             return Err(trap_construct_error("construct: pin reservation lost"));
@@ -10407,7 +10421,7 @@ fn host_trap_construct(
                         }
                         maybe_drain_v8_releases();
                         PIN_WEAK_BOA.with(|m| m.borrow_mut().insert(pre_handle, pre_weak));
-                        if outcome == 4 {
+                        if outcome == 4 || outcome == 5 {
                             record_construct_pack_and_hint(pre_slot, slot);
                         }
                         return Ok(proxy);
