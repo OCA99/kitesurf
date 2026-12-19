@@ -542,6 +542,10 @@ pub(crate) fn try_probe_typed_len_props(
     let kind = (meta & 0xff) as u8;
     let len = ((meta >> 8) & 0xffff) as u16;
     let epoch = boa_to_v8_epoch();
+    // Length probes never install an object-array lease; index reads own churn tracking.
+    if !byte_length && kind == IDX_KIND_V8_OBJ_ARRAY {
+        return Some(BoaValue::from(r));
+    }
     let can_store = epoch != 0
         && kind >= IDX_KIND_F32
         && kind < IDX_KIND_ARRAY

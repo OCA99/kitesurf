@@ -705,6 +705,7 @@ thread_local! {
     static BOA_TO_V8_ENUM_EPOCH: Cell<u32> = const { Cell::new(1) };
     static BOA_TO_V8_FOR_IN_EPOCH: Cell<u32> = const { Cell::new(1) };
     static BOA_TO_V8_HAS_EPOCH: Cell<u32> = const { Cell::new(1) };
+    static HAS_TRAP_SEEN: Cell<bool> = const { Cell::new(false) };
     static BOA_TO_V8_NEG_EPOCH: Cell<u32> = const { Cell::new(1) };
     static NEG_LEASES_LIVE: Cell<bool> = const { Cell::new(false) };
     static BOA_TO_V8_PROTO_EPOCH: Cell<u32> = const { Cell::new(1) };
@@ -1221,6 +1222,9 @@ fn has_lease_lookup(slot: u32, key_id: u32) -> Option<(bool, bool)> {
 }
 
 fn has_lease_record(slot: u32, key_id: u32, present: bool, creatable: bool) {
+    if !HAS_TRAP_SEEN.with(Cell::get) {
+        return;
+    }
     let epoch = BOA_TO_V8_HAS_EPOCH.with(Cell::get);
     if epoch == 0 || key_id == 0 {
         return;
@@ -2176,7 +2180,7 @@ pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
             bump_for_in_epoch();
         }
     };
-    if state == 0 && lease_state() == 0 {
+    if (state & !(BOA_STATE_LIVE | BOA_STATE_NEG)) == 0 && lease_state() == 0 {
         if for_in_live {
             bump_for_in_epoch();
         }
@@ -7362,7 +7366,7 @@ fn host_trap_get(
                         if let Some(value) = super::index_lease::try_index_length(slot) {
                             return Ok(value);
                         }
-                        if !target.is_callable() {
+                        if !target.is_callable() && !index_churn_should_skip(handle) {
                             if let Some(value) = super::index_lease::try_probe_typed_len_props(
                                 handle, slot, false, ctx,
                             ) {
@@ -7598,7 +7602,7 @@ fn host_trap_get_named_direct(
             if let Some(value) = super::index_lease::try_index_length(slot) {
                 return Ok(value);
             }
-            if !target.is_callable() {
+            if !target.is_callable() && !index_churn_should_skip(handle) {
                 if let Some(value) =
                     super::index_lease::try_probe_typed_len_props(handle, slot, false, ctx)
                 {
@@ -7675,7 +7679,7 @@ struct IndexChurn {
 }
 
 const INDEX_CHURN_SLOTS: usize = 64;
-const INDEX_CHURN_SKIP_MAX: u8 = 31;
+const INDEX_CHURN_SKIP_MAX: u8 = 127;
 
 thread_local! {
     static INDEX_CHURN: RefCell<[IndexChurn; INDEX_CHURN_SLOTS]> =
@@ -7729,7 +7733,7 @@ fn host_trap_get_index(
     if recv.is_none() {
         if let Some(slot) = fast_v8_slot(handle) {
             let live = index_leases_live();
-            if !(!live && !value_leases_live() && index_churn_should_skip(handle)) {
+            if !(!live && index_churn_should_skip(handle)) {
                 if let Some(v) = super::index_lease::try_index_get(slot, idx, ctx) {
                     index_churn_note(handle, !live);
                     return Ok(v);
@@ -7953,6 +7957,7 @@ fn property_key_v8_id(key: &PropertyKey) -> Option<u32> {
 }
 
 fn host_trap_has(target: &JsObject, key: &PropertyKey, ctx: &mut Context) -> JsResult<bool> {
+    HAS_TRAP_SEEN.with(|c| c.set(true));
     let Some(handle) = read_v8_handle(target, ctx) else {
         return Ok(false);
     };
@@ -8254,6 +8259,24 @@ fn finish_host_call_method(r: f64, ctx: &mut Context) -> JsResult<BoaValue> {
     Ok(value)
 }
 
+#[inline]
+fn finish_host_call_method_result(
+    r: f64,
+    handle: u64,
+    key_js: &JsString,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
+    if r.is_nan() && host_slot_miss() {
+        return host_trap_call_method_general(handle, key_js, args, ctx);
+    }
+    if !r.is_nan() {
+        maybe_drain_v8_releases();
+        return Ok(BoaValue::new(r));
+    }
+    finish_host_call_method(r, ctx)
+}
+
 #[inline(never)]
 fn host_trap_call_method_general(
     handle: u64,
@@ -8336,6 +8359,57 @@ fn host_trap_call_method_id(
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
     if !args.is_empty() && args.len() <= 3 && args.iter().any(BoaValue::is_string) {
+        let fast_r = match args {
+            [a0] => a0
+                .as_string()
+                .and_then(|s| boa_string_intern_id(&s))
+                .map(|id| {
+                    with_v8(ctx, || {
+                        __ks_v8_call_method_s1(slot, key_id, ARG_TAG_CACHED_STR, f64::from(id))
+                    })
+                }),
+            [a0, a1] => {
+                let id0 = a0.as_string().and_then(|s| boa_string_intern_id(&s));
+                let second = if let Some(id0) = id0 {
+                    if let Some((tag, n1)) =
+                        fast_plain_arg(a1).filter(|(tag, _)| *tag == ARG_TAG_NUMBER)
+                    {
+                        Some((id0, tag, n1))
+                    } else {
+                        a1.as_string()
+                            .and_then(|s| boa_string_intern_id(&s))
+                            .map(|id1| (id0, ARG_TAG_CACHED_STR, f64::from(id1)))
+                    }
+                } else {
+                    None
+                };
+                second.map(|(id0, t1, n1)| {
+                    let tags = ARG_TAG_CACHED_STR | (t1 << 4);
+                    with_v8(ctx, || {
+                        __ks_v8_call_method_s2(slot, key_id, tags, f64::from(id0), n1)
+                    })
+                })
+            }
+            [a0, a1, a2] => {
+                let first = fast_plain_arg(a0).filter(|(tag, _)| *tag == ARG_TAG_NUMBER);
+                let second = fast_plain_arg(a1).filter(|(tag, _)| *tag == ARG_TAG_NUMBER);
+                let id2 = a2.as_string().and_then(|s| boa_string_intern_id(&s));
+                match (first, second, id2) {
+                    (Some((_, n0)), Some((_, n1)), Some(id2)) => {
+                        let tags =
+                            ARG_TAG_NUMBER | (ARG_TAG_NUMBER << 4) | (ARG_TAG_CACHED_STR << 8);
+                        Some(with_v8(ctx, || {
+                            __ks_v8_call_method_s3(slot, key_id, tags, n0, n1, f64::from(id2))
+                        }))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(r) = fast_r {
+            return finish_host_call_method_result(r, handle, key_js, args, ctx);
+        }
         if let Some((tags, mut nums)) = scratch_call_args(args) {
             let r = with_v8(ctx, || {
                 // with_v8 may flush leases into this buffer before it invokes the closure.
@@ -8360,14 +8434,7 @@ fn host_trap_call_method_id(
                     _ => unreachable!("scratch arguments require one to three arguments"),
                 }
             });
-            if r.is_nan() && host_slot_miss() {
-                return host_trap_call_method_general(handle, key_js, args, ctx);
-            }
-            if !r.is_nan() {
-                maybe_drain_v8_releases();
-                return Ok(BoaValue::new(r));
-            }
-            return finish_host_call_method(r, ctx);
+            return finish_host_call_method_result(r, handle, key_js, args, ctx);
         }
     }
     flush_dirty_boa_to_v8_before_invalidate();
@@ -8454,14 +8521,7 @@ fn host_trap_call_method_id(
         }
         _ => unreachable!("caller checked args.len() <= 3"),
     };
-    if r.is_nan() && host_slot_miss() {
-        return host_trap_call_method_general(handle, key_js, args, ctx);
-    }
-    if !r.is_nan() {
-        maybe_drain_v8_releases();
-        return Ok(BoaValue::new(r));
-    }
-    finish_host_call_method(r, ctx)
+    finish_host_call_method_result(r, handle, key_js, args, ctx)
 }
 
 fn host_trap_call_method_long(
@@ -8944,8 +9004,12 @@ fn finish_host_set_id(
         return Ok(false);
     }
     if ran {
-        invalidate_value_leases();
-        invalidate_proto_cache();
+        if boa_state() & !(BOA_STATE_LIVE | BOA_STATE_NEG) != 0 {
+            invalidate_value_leases();
+            invalidate_proto_cache();
+        } else if ENTRY.with(|c| c.get().flags & FLAG_FOR_IN_LIVE != 0) {
+            bump_for_in_epoch();
+        }
     } else {
         prop_lease_remove(slot, key_id);
         invalidate_enum_leases();
@@ -8959,8 +9023,10 @@ fn finish_host_set_id(
             bump_has_key_gen(key_id);
             if res == 1 {
                 let creatable = extra & V8_EXTRA_SAFE_EXTENSIBLE != 0;
-                has_lease_record(slot, key_id, true, creatable);
-            } else {
+                if HAS_TRAP_SEEN.with(Cell::get) {
+                    has_lease_record(slot, key_id, true, creatable);
+                }
+            } else if boa_state() & BOA_STATE_HAS != 0 {
                 has_lease_remove(slot, key_id);
             }
         }
@@ -11654,6 +11720,33 @@ fn apply_small_plan_mutation(
     }
 }
 
+// A pure small plan, or a scoped write to unleased keys, leaves V8 leases clean.
+#[inline]
+fn small_plan_leases_clean(
+    mutated: bool,
+    scoped: bool,
+    keys: &[Option<JsString>; 2],
+    ctx: &mut Context,
+) -> bool {
+    if !mutated {
+        return true;
+    }
+    if scoped {
+        let state = lease_state();
+        if state == 0
+            || (state & V8_LEASE_DIRTY == 0
+                && !keys
+                    .iter()
+                    .flatten()
+                    .any(|key| v8_lease_key_maybe_live(state, key)))
+        {
+            return true;
+        }
+    }
+    apply_small_plan_mutation(mutated, scoped, keys, ctx);
+    false
+}
+
 #[inline]
 fn finish_small_plan_hit(
     value: BoaValue,
@@ -13339,6 +13432,36 @@ fn finish_accessor_get(
     handle: u64,
     ctx: &mut Context,
 ) -> f64 {
+    if lease_state() & V8_LEASE_DIRTY == 0 {
+        if let Some(getter_fn) = getter.as_ref() {
+            let mut mutation_keys: [Option<JsString>; 2] = [None, None];
+            if let SmallCallOutcome::Hit {
+                value,
+                mutated,
+                scoped,
+            } = getter_fn.ks_try_call_small_scalar_plan_lazy_this(
+                &[],
+                ctx,
+                |_| Some(BoaValue::from(o.clone())),
+                &mut mutation_keys,
+            ) {
+                let clean = small_plan_leases_clean(mutated, scoped, &mutation_keys, ctx);
+                let flags = if clean {
+                    V8_LEASE_ACCESSOR | V8_LEASE_CLEAN
+                } else {
+                    V8_LEASE_ACCESSOR
+                };
+                let out = match value.variant() {
+                    JsVariant::Integer32(i) => f64::from(i),
+                    JsVariant::Float64(r) if !r.is_nan() => r,
+                    JsVariant::String(s) => finish_string_ret(&s),
+                    _ => finish_v8_ret_get_value(&value, false, handle, ctx),
+                };
+                BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(flags, Ordering::Relaxed);
+                return out;
+            }
+        }
+    }
     flush_pending_and_bump_epoch_chaperoned(ctx);
     let res = match getter {
         Some(getter) => {
@@ -13360,16 +13483,37 @@ fn finish_accessor_set(
     setter: Option<JsFunction>,
     value: BoaValue,
     ctx: &mut Context,
-) -> Result<bool, JsValue> {
+) -> Result<(bool, u32), JsValue> {
+    if lease_state() & V8_LEASE_DIRTY == 0 {
+        if let Some(setter_fn) = setter.as_ref() {
+            let mut mutation_keys: [Option<JsString>; 2] = [None, None];
+            if let SmallCallOutcome::Hit {
+                mutated, scoped, ..
+            } = setter_fn.ks_try_call_small_scalar_plan_lazy_this(
+                std::slice::from_ref(&value),
+                ctx,
+                |_| Some(BoaValue::from(o.clone())),
+                &mut mutation_keys,
+            ) {
+                let clean = small_plan_leases_clean(mutated, scoped, &mutation_keys, ctx);
+                let flags = if clean {
+                    V8_LEASE_ACCESSOR | V8_LEASE_CLEAN
+                } else {
+                    V8_LEASE_ACCESSOR
+                };
+                return Ok((true, flags));
+            }
+        }
+    }
     flush_pending_and_bump_epoch_chaperoned(ctx);
     let Some(setter) = setter else {
-        return Ok(false);
+        return Ok((false, V8_LEASE_ACCESSOR));
     };
     let recv = BoaValue::from(o.clone());
     match setter.call_fast(&recv, &[value], ctx) {
-        Ok(_) => Ok(true),
+        Ok(_) => Ok((true, V8_LEASE_ACCESSOR)),
         Err(e) => match finish_tramp_error(&e, ctx) {
-            Ok(_) => Ok(false),
+            Ok(_) => Ok((false, V8_LEASE_ACCESSOR)),
             Err(err) => Err(err),
         },
     }
@@ -14711,16 +14855,14 @@ fn shim_set_id_value_ctx(
         if let Some(entry) = prop_ic_lookup(o, key_id) {
             if entry.slot == PROP_IC_ACCESSOR_SLOT {
                 if let Some((_getter, setter)) = accessor_ic_lookup(o, key_id) {
-                    return finish_accessor_set(o, setter, bv, ctx)
-                        .map(|ok| (ok, V8_LEASE_ACCESSOR));
+                    return finish_accessor_set(o, setter, bv, ctx);
                 }
                 if let Some(desc) = own_desc_by_key_id(o, key_id, &JsValue::UNDEFINED, ctx) {
                     if desc.is_accessor_descriptor() {
                         let pk = resolve_bridge_key(key_id, false, &JsValue::UNDEFINED, ctx);
                         accessor_ic_store(o, key_id, &pk);
                         let (_getter, setter) = accessor_parts(&desc);
-                        return finish_accessor_set(o, setter, bv, ctx)
-                            .map(|ok| (ok, V8_LEASE_ACCESSOR));
+                        return finish_accessor_set(o, setter, bv, ctx);
                     }
                 }
             } else if entry.attrs & PROP_ATTR_WRITABLE != 0
@@ -14750,8 +14892,7 @@ fn shim_set_id_value_ctx(
                 prop_ic_record_accessor(o, key_id);
                 accessor_ic_store(o, key_id, &pk);
                 let (_getter, setter) = accessor_parts(&desc);
-                return finish_accessor_set(o, setter, bv, ctx)
-                    .map(|ok| (ok, V8_LEASE_ACCESSOR));
+                return finish_accessor_set(o, setter, bv, ctx);
             }
         }
     }
@@ -14878,7 +15019,9 @@ pub(crate) fn bridge_shim_set(
                     if let Some(desc) = own_desc_by_key_id(&o, key_id, &key, ctx) {
                         if desc.is_accessor_descriptor() {
                             let (_getter, setter) = accessor_parts(&desc);
-                            return finish_accessor_set(&o, setter, bv, ctx).unwrap_or(false);
+                            return finish_accessor_set(&o, setter, bv, ctx)
+                                .map(|(ok, _)| ok)
+                                .unwrap_or(false);
                         }
                     }
                 } else if entry.attrs & PROP_ATTR_WRITABLE != 0
@@ -14897,7 +15040,9 @@ pub(crate) fn bridge_shim_set(
                 if desc.is_accessor_descriptor() {
                     prop_ic_record_accessor(&o, key_id);
                     let (_getter, setter) = accessor_parts(&desc);
-                    return finish_accessor_set(&o, setter, bv, ctx).unwrap_or(false);
+                    return finish_accessor_set(&o, setter, bv, ctx)
+                        .map(|(ok, _)| ok)
+                        .unwrap_or(false);
                 }
             }
         }
