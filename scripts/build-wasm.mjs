@@ -881,9 +881,6 @@ const __ksStrMax = 1024;
 let __ksV8StrNext = 513;
 let __ksLastStr = undefined;
 let __ksLastStrId = 0;
-const __ksRecentStrs = ["", "", "", "", "", "", "", ""];
-const __ksRecentIds = [0, 0, 0, 0, 0, 0, 0, 0];
-let __ksRecentStrNext = 0;
 const __ksStrSeen = [];
 for (let __ksSeenI = 0; __ksSeenI < 256; __ksSeenI++) __ksStrSeen[__ksSeenI] = undefined;
 const __ksStrCharCodeAt = __ksBridgeApply(__ksFnBind, __ksFnCall, [__ksCharCodeAt]);
@@ -1302,6 +1299,7 @@ function __ksLeaseMaps(lease) {
     lease.flags = __ksObjectCreate(null);
     lease.used = [];
     lease.usedFlags = lease.flags;
+    lease.phOnly = false;
   }
 }
 function __ksLeaseReset(lease, epoch) {
@@ -1349,6 +1347,7 @@ function __ksLeaseReset(lease, epoch) {
   lease.idxDirty = false;
   lease.idxTried = false;
   lease.descs = undefined;
+  lease.phOnly = false;
 }
 function __ksLeaseEnsure(handle) {
   const epoch = __ksLeaseEpochNow();
@@ -1391,6 +1390,7 @@ function __ksLeaseEnsure(handle) {
     idxLen: 0,
     idxDirty: false,
     idxTried: false,
+    phOnly: false,
   };
   __ksBoaLease.set(handle, lease);
   __ksLeaseMruInsert(handle, lease);
@@ -1405,6 +1405,7 @@ function __ksMarkLeaseLive() {
 function __ksLeaseRecord(handle, keyId, kind, val, leaseFlags) {
   const lease = __ksLeaseEnsure(handle);
   if (lease === null) return;
+  lease.phOnly = false;
   __ksLeaseMaps(lease);
   if (lease.vals === null) lease.vals = __ksObjectCreate(null);
   if ((leaseFlags & 16) === 0) __ksBoaLeaseInherited = true;
@@ -1430,6 +1431,7 @@ const __ksInvalidateOtherLeases = function (handle) {
   if (__ksBoaLease.size === 0) return;
   __ksBoaLease.forEach(function (lease) {
     if (lease.handle === handle) return;
+    lease.phOnly = false;
     lease.newVals = null;
     lease.vals = null;
     lease.flags = null;
@@ -1448,6 +1450,7 @@ const __ksInvalidateOtherLeases = function (handle) {
 function __ksQueueDirtyLease(lease) {
   if (lease.queued) return;
   lease.queued = true;
+  lease.phOnly = false;
   __ksDirtyLeases.add(lease);
   __ksDirtyLeaseCount += 1;
   const meta = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
@@ -1478,7 +1481,10 @@ function __ksIndexValOk(kind, val) {
 }
 function __ksMarkIdxTried(handle) {
   const lease = __ksLeaseEnsure(handle);
-  if (lease !== null) lease.idxTried = true;
+  if (lease !== null) {
+    lease.idxTried = true;
+    lease.phOnly = false;
+  }
 }
 function __ksIndexLeaseArm(handle) {
   if (__ksDirtyLeaseCount !== 0) __ksFlushDirtyLeases();
@@ -1500,7 +1506,10 @@ function __ksIndexLeaseArm(handle) {
   if (base + len * 2 > mem.length) return null;
   if (kind === 10 && __ksArrayProtoNumericSetters()) {
     const lease = __ksLeaseEnsure(handle);
-    if (lease !== null) lease.idxTried = true;
+    if (lease !== null) {
+      lease.idxTried = true;
+      lease.phOnly = false;
+    }
     return null;
   }
   const f64 = __ksShimF64();
@@ -1535,6 +1544,7 @@ function __ksIndexLeaseArm(handle) {
   if (__ksLeaseEpochNow() !== epoch) return null;
   const lease = __ksLeaseEnsure(handle);
   if (lease === null || lease.epoch !== epoch) return null;
+  lease.phOnly = false;
   lease.vals = __ksObjectCreate(null);
   lease.flags = __ksObjectCreate(null);
   lease.keys = null;
@@ -1551,6 +1561,7 @@ function __ksIndexLeaseArm(handle) {
   return lease;
 }
 function __ksDropIndexLease(lease) {
+  lease.phOnly = false;
   lease.idxBuf = null;
   lease.idxKind = 0;
   lease.idxLen = 0;
@@ -1559,6 +1570,7 @@ function __ksDropIndexLease(lease) {
 }
 function __ksFlushIndexLease(lease) {
   if (!lease.idxDirty) return;
+  lease.phOnly = false;
   const kind = lease.idxKind;
   const len = lease.idxLen;
   const buf = lease.idxBuf;
@@ -1609,6 +1621,7 @@ function __ksFlushIndexLease(lease) {
   lease.idxDirty = false;
 }
 function __ksFlushOneDirty(lease) {
+  lease.phOnly = false;
   const dirty = lease.dirty;
   if (dirty !== null) {
     const handle = lease.handle;
@@ -1763,11 +1776,95 @@ function __ksApplyPrehydrate(phIdx) {
   const count = mem[phIdx];
   mem[phIdx] = 0;
   if (count === 0 || count > 8) return;
-  if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
-  mem = getUint32ArrayMemory0();
+  if (__ksPrehydratePendingHandle !== 0) {
+    __ksPrehydrateFinalize();
+    mem = getUint32ArrayMemory0();
+  }
   const handle = mem[phIdx + 1] + mem[phIdx + 2] * 4294967296;
-  const epoch = mem[__ksMetaIdx() + 6];
-  let lease = __ksBoaLease.get(handle);
+  const meta = __ksMetaIdx();
+  const epoch = mem[meta + 6];
+  let lease = __ksLeaseForHandle(handle);
+  if (
+    lease !== undefined &&
+    lease.phOnly &&
+    lease.epoch !== epoch &&
+    lease.used !== null &&
+    lease.used.length === count &&
+    lease.flags !== null &&
+    lease.vals !== null
+  ) {
+    const used = lease.used;
+    let match = true;
+    for (let i = 0; i < count; i++) {
+      const boaKeyId = mem[phIdx + 4 + i * 4];
+      let keyId = __ksPrehydrateKeyIds[boaKeyId];
+      if (keyId === undefined) {
+        const key = __ksBoaKeys[boaKeyId];
+        if (key === undefined) {
+          match = false;
+          break;
+        }
+        keyId = __ksKeyIdObj[key];
+        if (keyId === undefined) {
+          match = false;
+          break;
+        }
+        __ksPrehydrateKeyIds[boaKeyId] = keyId;
+      }
+      if (keyId !== used[i]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      const fl = lease.flags;
+      const vl = lease.vals;
+      for (let i = 0; i < count; i++) {
+        const base = phIdx + 4 + i * 4;
+        const tagWord = mem[base + 1];
+        const tag = tagWord & 15;
+        let value;
+        if (tag === 0) {
+          value = undefined;
+        } else if (tag === 1) {
+          value = null;
+        } else if (tag === 2) {
+          value = false;
+        } else if (tag === 3) {
+          value = true;
+        } else if (tag === 4) {
+          __ksF64Words[0] = mem[base + 2];
+          __ksF64Words[1] = mem[base + 3];
+          value = __ksF64Bits[0];
+        } else if (tag === 5) {
+          value = __ksIdToStr[mem[base + 2]];
+          if (value === undefined) {
+            match = false;
+            break;
+          }
+        } else if (tag === 6) {
+          value = mem[base + 2] | 0;
+        } else {
+          match = false;
+          break;
+        }
+        const keyId = used[i];
+        fl[keyId] = (tagWord & 16) !== 0 ? 5 : 1;
+        vl[keyId] = value;
+      }
+      if (match) {
+        lease.epoch = epoch;
+        lease.queued = false;
+        lease.idxTried = false;
+        __ksPrehydratePendingHandle = handle;
+        __ksPrehydratePendingRead = 0;
+        __ksBoaLeaseLive = true;
+        mem[meta + 5] |= 2;
+        return;
+      }
+    }
+  }
+  let pure = false;
   if (
     lease !== undefined &&
     lease.epoch !== epoch &&
@@ -1804,15 +1901,19 @@ function __ksApplyPrehydrate(phIdx) {
     lease.idxTried = false;
     lease.handle = handle;
     lease.epoch = epoch;
+    lease.phOnly = false;
+    pure = true;
   } else if (
     lease === undefined ||
     lease.epoch !== epoch ||
     lease.flags === null ||
     lease.vals === null
   ) {
+    const stale = lease === undefined || lease.epoch !== epoch;
     lease = __ksLeaseEnsure(handle);
     if (lease === null) return;
     __ksLeaseMaps(lease);
+    if (stale) pure = true;
   }
   let applied = false;
   for (let i = 0; i < count; i++) {
@@ -1844,6 +1945,8 @@ function __ksApplyPrehydrate(phIdx) {
     } else if (tag === 5) {
       value = __ksIdToStr[mem[base + 2]];
       if (value === undefined) continue;
+    } else if (tag === 6) {
+      value = mem[base + 2] | 0;
     } else {
       continue;
     }
@@ -1860,11 +1963,11 @@ function __ksApplyPrehydrate(phIdx) {
     applied = true;
   }
   if (!applied) return;
+  if (pure) lease.phOnly = true;
   __ksPrehydratePendingHandle = handle;
   __ksPrehydratePendingRead = 0;
   __ksBoaLeaseLive = true;
-  const meta = __ksMetaIdx();
-  getUint32ArrayMemory0()[meta + 5] |= 2;
+  mem[meta + 5] |= 2;
 }
 function __ksMaybeApplyPrehydrate() {
   if (__ksPrehydratePendingHandle !== 0) __ksPrehydrateFinalize();
@@ -2077,6 +2180,7 @@ function __ks_boa_lease_delete_key(handle, key) {
   if (!safe) return false;
   const lease = __ksLeaseForHandle(handle);
   if (lease === undefined) return true;
+  lease.phOnly = false;
   lease.idxBuf = null;
   lease.idxKind = 0;
   lease.idxLen = 0;
@@ -2123,10 +2227,12 @@ function __ks_boa_lease_invalidate_key(key) {
     if (isStr && lease.newVals !== null) {
       const nv = lease.newVals[key];
       if (nv !== undefined || key in lease.newVals) {
+        lease.phOnly = false;
         __ksReflectDelete(lease.newVals, key);
       }
     }
     if (keyId !== undefined && lease.flags !== null && lease.flags[keyId] !== undefined) {
+      lease.phOnly = false;
       __ksReflectDelete(lease.flags, keyId);
       if (lease.vals !== null && lease.vals[keyId] !== undefined) {
         __ksReflectDelete(lease.vals, keyId);
@@ -2366,6 +2472,7 @@ function __ksHydrateNewObject(handle, idx, count) {
   }
   if (protoMethods !== 0) __ksProtoMethodLeaseCount += protoMethods;
   // Fresh names have no Rust-side V8 key id yet; writes use the normal registration path.
+  lease.phOnly = false;
   lease.newVals = values;
   __ksBoaLeaseLive = true;
   const meta = __ksMetaIdx();
@@ -2521,34 +2628,6 @@ function __ksPackHostRet(v) {
     }
     return __ksClassifyHostObject(v);
   }
-  if (t === "undefined") {
-    __ksWriteHostMeta(0, 0);
-    return __ksNaN;
-  }
-  if (t === "boolean") {
-    __ksWriteHostMeta(v ? 3 : 2, 0);
-    return __ksNaN;
-  }
-  if (t === "number") {
-    __ksWriteHostMeta(4, 0);
-    return __ksNaN;
-  }
-  if (t === "function") {
-    const fn = __ksV8FnHandles.get(v);
-    if (fn !== undefined) {
-      __ksHostVal = v;
-      __ksWriteHostMeta(12, fn);
-      return __ksNaN;
-    }
-    const our = __ksOurV8.get(v);
-    if (our !== undefined) {
-      __ksWriteHostMeta(11, our);
-      return __ksNaN;
-    }
-    __ksHostVal = v;
-    __ksWriteHostMeta(6, 0);
-    return __ksNaN;
-  }
   if (t === "string") {
     const len = v.length;
     if (len === 0) {
@@ -2559,23 +2638,10 @@ function __ksPackHostRet(v) {
       __ksWriteHostMeta(13, __ksLastStrId);
       return __ksNaN;
     }
-    for (let i = 0; i < 8; i++) {
-      if (__ksRecentStrs[i] === v) {
-        const id = __ksRecentIds[i];
-        __ksLastStr = v;
-        __ksLastStrId = id;
-        __ksWriteHostMeta(13, id);
-        return __ksNaN;
-      }
-    }
     const id = __ksStrToId.get(v);
     if (id !== undefined) {
       __ksLastStr = v;
       __ksLastStrId = id;
-      const ri = __ksRecentStrNext & 7;
-      __ksRecentStrNext = (__ksRecentStrNext + 1) & 7;
-      __ksRecentStrs[ri] = v;
-      __ksRecentIds[ri] = id;
       __ksWriteHostMeta(13, id);
       return __ksNaN;
     }
@@ -2603,6 +2669,34 @@ function __ksPackHostRet(v) {
     }
     __ksHostVal = v;
     __ksWriteHostMeta(5, 0);
+    return __ksNaN;
+  }
+  if (t === "undefined") {
+    __ksWriteHostMeta(0, 0);
+    return __ksNaN;
+  }
+  if (t === "boolean") {
+    __ksWriteHostMeta(v ? 3 : 2, 0);
+    return __ksNaN;
+  }
+  if (t === "number") {
+    __ksWriteHostMeta(4, 0);
+    return __ksNaN;
+  }
+  if (t === "function") {
+    const fn = __ksV8FnHandles.get(v);
+    if (fn !== undefined) {
+      __ksHostVal = v;
+      __ksWriteHostMeta(12, fn);
+      return __ksNaN;
+    }
+    const our = __ksOurV8.get(v);
+    if (our !== undefined) {
+      __ksWriteHostMeta(11, our);
+      return __ksNaN;
+    }
+    __ksHostVal = v;
+    __ksWriteHostMeta(6, 0);
     return __ksNaN;
   }
   if (t === "symbol") {
@@ -2656,6 +2750,27 @@ function __ks_v8_get_id_direct(slot, keyId) {
       }
       return __ksClassifyHostObject(v);
     }
+    if (t === "string") {
+      if (v.length === 0) {
+        __ksHostVal = undefined;
+        __ksWriteHostMeta(5, 0x4000);
+        return __ksNaN;
+      }
+      if (v === __ksLastStr) {
+        __ksHostVal = undefined;
+        __ksWriteHostMeta(13, __ksLastStrId);
+        return __ksNaN;
+      }
+      const id = __ksStrToId.get(v);
+      if (id !== undefined) {
+        __ksLastStr = v;
+        __ksLastStrId = id;
+        __ksHostVal = undefined;
+        __ksWriteHostMeta(13, id);
+        return __ksNaN;
+      }
+      return __ksPackHostRet(v);
+    }
     return __ksPackHostRet(v);
   } catch (e) {
     return __ksThrowRet(e);
@@ -2665,7 +2780,28 @@ function __ks_v8_get_idx(slot, idx) {
   slot = slot >>> 0;
   idx = idx >>> 0;
   try {
-    return __ksHostRet(__ksV8Mirror[slot][idx]);
+    const v = __ksV8Mirror[slot][idx];
+    const t = typeof v;
+    if (t === "number" && v === v) {
+      __ksHostVal = undefined;
+      return v;
+    }
+    if (t === "object" && v !== null) {
+      const weak = __ksV8BoaCache.get(v);
+      if (weak !== undefined) {
+        __ksHostVal = v;
+        __ksWriteHostMeta(10, weak);
+        return __ksNaN;
+      }
+      const our = __ksOurV8.get(v);
+      if (our !== undefined) {
+        __ksHostVal = undefined;
+        __ksWriteHostMeta(11, our);
+        return __ksNaN;
+      }
+      return __ksClassifyHostObject(v);
+    }
+    return __ksPackHostRet(v);
   } catch (e) {
     return __ksThrowRet(e);
   }
@@ -3480,6 +3616,26 @@ function __ks_v8_call_method_s1(slot, keyId, t0, n0) {
         __ksHostVal = undefined;
         return r;
       }
+      if (typeof r === "string") {
+        if (r.length === 0) {
+          __ksHostVal = undefined;
+          __ksWriteHostMeta(5, 0x4000);
+          return __ksNaN;
+        }
+        if (r === __ksLastStr) {
+          __ksHostVal = undefined;
+          __ksWriteHostMeta(13, __ksLastStrId);
+          return __ksNaN;
+        }
+        const id = __ksStrToId.get(r);
+        if (id !== undefined) {
+          __ksLastStr = r;
+          __ksLastStrId = id;
+          __ksHostVal = undefined;
+          __ksWriteHostMeta(13, id);
+          return __ksNaN;
+        }
+      }
       return __ksHostRet(r);
     }
     if (t0 === 12) __ksMaybeApplyPrehydrate();
@@ -3780,6 +3936,7 @@ function __ksBridgeTrapGet(target, key, recv) {
   let handle;
   let lease;
   let inherited;
+  let isStrKey;
   if (
     sl !== undefined &&
     sl.gen === __ksLeaseMapGen &&
@@ -3792,12 +3949,14 @@ function __ksBridgeTrapGet(target, key, recv) {
     handle = sl.handle;
     inherited = false;
     lease = sl;
+    isStrKey = true;
   } else {
     isFn = typeof target === "function";
     handle = __ksBridgeHandle(target, isFn);
     if (handle === undefined) return undefined;
     if (key === "__ks_boa_handle_unwrap_7f2a__") return handle;
     inherited = __ksBridgeInherited(recv, handle);
+    isStrKey = typeof key === "string";
     lease = undefined;
     if (!inherited) {
       lease = __ksLeaseForHandle(handle);
@@ -3815,7 +3974,6 @@ function __ksBridgeTrapGet(target, key, recv) {
   }
   const metaIdx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
   let leaseEpoch = -1;
-  const isStrKey = typeof key === "string";
   let indexFallback = false;
   if (!inherited) {
     if (isStrKey) {
@@ -3882,6 +4040,7 @@ function __ksBridgeTrapGet(target, key, recv) {
                   if (__ksPrehydrateColdCount !== 0) __ksPrehydrateSlowRead(handle);
                   return v;
                 }
+                lease.phOnly = false;
                 lease.flags[keyId] = fl & ~128;
                 let kindOut = 0;
                 let leaseVal = 0;
@@ -4013,6 +4172,7 @@ function __ksBridgeTrapGet(target, key, recv) {
       if ((leaseFlags & 1024) !== 0 && (leaseFlags & 1) === 0 && !isFn) {
         const ml = __ksLeaseEnsure(handle);
         if (ml !== null) {
+          ml.phOnly = false;
           __ksLeaseMaps(ml);
           const cur = ml.flags[keyId];
           if (cur === undefined) {
@@ -4076,6 +4236,7 @@ function __ksBridgeTrapGet(target, key, recv) {
     const symLease = __ksLeaseEnsure(handle);
     if (symLease !== null && symLease.symCount < __ksBoaLeaseMaxKeys &&
         (symLease.syms === null || symLease.syms.get(key) === undefined)) {
+      symLease.phOnly = false;
       if (symLease.syms === null) symLease.syms = __ksPrivMapNew();
       symLease.syms.set(key, sv);
       symLease.symCount += 1;
@@ -4122,6 +4283,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
     }
   }
   if (lease !== undefined && lease.newVals !== null) {
+    lease.phOnly = false;
     lease.newVals = null;
   }
   let indexFallback = false;
@@ -4134,6 +4296,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
       const idx = __ksSmallIdxObj[key];
       if (idx !== undefined) {
         if (idx < lease.idxLen && __ksIndexValOk(lease.idxKind, val)) {
+          lease.phOnly = false;
           lease.idxBuf[idx] = val;
           if (!lease.idxDirty) {
             lease.idxDirty = true;
@@ -4167,7 +4330,10 @@ function __ksBridgeTrapSet(target, key, val, recv) {
           const mem = getUint32ArrayMemory0();
           const leaseFlags = mem[metaIdx + 4];
           if (r === 1) {
-            if ((leaseFlags & 1024) === 0) lease.flags[mk] = lease.flags[mk] & ~128;
+            if ((leaseFlags & 1024) === 0) {
+              lease.phOnly = false;
+              lease.flags[mk] = lease.flags[mk] & ~128;
+            }
             if ((leaseFlags & 32) === 0 && __ksBoaLeaseLive) __ksFlushBoaLeases();
           } else if ((leaseFlags & 32) === 0 && __ksBoaLeaseLive) {
             __ksFlushBoaLeases();
@@ -4202,7 +4368,10 @@ function __ksBridgeTrapSet(target, key, val, recv) {
               if ((leaseFlags & 32) === 0 && __ksBoaLeaseLive) __ksFlushBoaLeases();
               return true;
             }
-            if ((leaseFlags & 1024) === 0) lease.flags[mk] = lease.flags[mk] & ~128;
+            if ((leaseFlags & 1024) === 0) {
+              lease.phOnly = false;
+              lease.flags[mk] = lease.flags[mk] & ~128;
+            }
             if (r === 1 && leaseFlags !== 0 && mem[metaIdx + 6] === epochBefore) {
               if (__ksBoaLeaseInherited) __ksFlushBoaLeases();
               __ksLeaseRecord(handle, mk, 1, val, leaseFlags);
@@ -4222,6 +4391,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
       const valid = lease !== undefined && lease.epoch === getUint32ArrayMemory0()[metaIdx + 6];
       if (valid && lease.idxKind !== 0) {
         if (idx < lease.idxLen && __ksIndexValOk(lease.idxKind, val)) {
+          lease.phOnly = false;
           lease.idxBuf[idx] = val;
           if (!lease.idxDirty) {
             lease.idxDirty = true;
@@ -4236,6 +4406,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
         const armed = __ksIndexLeaseArm(handle);
         if (armed !== null) {
           if (idx < armed.idxLen && __ksIndexValOk(armed.idxKind, val)) {
+            armed.phOnly = false;
             armed.idxBuf[idx] = val;
             armed.idxDirty = true;
             __ksQueueDirtyLease(armed);
@@ -4260,6 +4431,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
         const metaIdx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
         const mem = getUint32ArrayMemory0();
         if (lease.epoch === mem[metaIdx + 6]) {
+          lease.phOnly = false;
           lease.vals[keyId] = val;
           lease.flags[keyId] = (lease.flags[keyId] & ~3) | 1;
           if (lease.dirty === null) lease.dirty = __ksObjectCreate(null);
@@ -4282,6 +4454,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
     if (r === 1 && (getUint32ArrayMemory0()[metaIdx + 4] & 1024) !== 0) {
       const ml = __ksLeaseEnsure(handle);
       if (ml !== null) {
+        ml.phOnly = false;
         __ksLeaseMaps(ml);
         const cur = ml.flags[keyId];
         if (cur === undefined) {
@@ -4324,6 +4497,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
         if (__ksBoaLeaseLive) __ksFlushBoaLeases();
         const ml = __ksLeaseEnsure(handle);
         if (ml !== null) {
+          ml.phOnly = false;
           __ksLeaseMaps(ml);
           const cur = ml.flags[keyId];
           if (cur === undefined) {
@@ -4416,11 +4590,13 @@ function __ksBridgeTrapHas(target, key) {
     const lease = __ksLeaseEnsure(handle);
     if (lease !== null) {
       if (lease.flags === null) {
+        lease.phOnly = false;
         lease.flags = __ksObjectCreate(null);
         lease.used = [];
         lease.usedFlags = lease.flags;
       }
       if (lease.flags[keyId] !== undefined || lease.count < __ksBoaLeaseMaxKeys) {
+        lease.phOnly = false;
         if (lease.flags[keyId] === undefined) {
           lease.count += 1;
           if (lease.used !== null && lease.usedFlags === lease.flags &&
@@ -4466,6 +4642,7 @@ function __ksBridgeTrapOwnKeys(target) {
   if (extensible && __ksArrIsArray(keys) && epochBefore === mem[metaIdx + 6]) {
     const lease = __ksLeaseEnsure(handle);
     if (lease !== null) {
+      lease.phOnly = false;
       lease.keys = keys;
       __ksMarkLeaseLive();
     }
@@ -4513,6 +4690,7 @@ function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
             let descs = lease.descs;
             if (descs === undefined) {
               descs = __ksObjectCreate(null);
+              lease.phOnly = false;
               lease.descs = descs;
             }
             let d = descs[keyId];
@@ -4576,6 +4754,7 @@ function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
         const writeLease = __ksLeaseEnsure(handle);
         if (writeLease !== null && writeLease.epoch === mem[metaIdx + 6]) {
           if (writeLease.idxKind !== 0 && __ksIndexKey(key) >= 0) return d;
+          writeLease.phOnly = false;
           __ksLeaseMaps(writeLease);
           if (writeLease.vals === null) writeLease.vals = __ksObjectCreate(null);
           if (writeLease.flags[keyId] === undefined) {
@@ -4634,6 +4813,7 @@ function __ksBridgeTrapGetPrototypeOf(target) {
       writeLease.epoch === mem[metaIdx + 6] &&
       mem[metaIdx + 6] === epochBefore
     ) {
+      writeLease.phOnly = false;
       writeLease.protoSet = true;
       if (p === null) writeLease.proto = null;
       else if (
