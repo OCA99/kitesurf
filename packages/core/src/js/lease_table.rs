@@ -919,6 +919,14 @@ impl PropLeaseTable {
         true
     }
 
+    pub(crate) fn mark_entry_hit(&self, slot: u32, key_id: u32, epoch: u32) {
+        let base = Self::base(slot, key_id);
+        if let Some(idx) = Self::find(&self.entries, base, slot, key_id, epoch) {
+            let e = &self.entries[idx];
+            e.set_tag(e.raw_tag() | TAG_HIT);
+        }
+    }
+
     #[inline]
     pub(crate) fn try_update_scalar(
         &self,

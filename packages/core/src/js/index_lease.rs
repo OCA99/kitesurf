@@ -1541,6 +1541,33 @@ pub(crate) fn try_index_set(
 }
 
 // Drops every index lease without writeback; only legal when no dirty slot is pending.
+pub(crate) fn invalidate_slot(slot: u32) {
+    if !IDX_LIVE.with(Cell::get) {
+        return;
+    }
+    let bi = idx_bucket(slot);
+    IDX_LEASES.with(|cell| {
+        let mut table = cell.borrow_mut();
+        let buf_id = match table.buckets[bi].as_mut() {
+            Some(b) if b.slot == slot && b.kind != 0 => {
+                let id = b.buf_id;
+                b.kind = 0;
+                b.len = 0;
+                b.buf_id = 0;
+                b.pristine = false;
+                b.pristine_set = false;
+                b.pristine_subarray = false;
+                b.dirty = false;
+                id
+            }
+            _ => return,
+        };
+        if buf_id != 0 {
+            drop_alias_buckets(&mut table, bi, buf_id);
+        }
+    });
+}
+
 pub(crate) fn invalidate_all() {
     if !IDX_LIVE.with(Cell::get) {
         return;

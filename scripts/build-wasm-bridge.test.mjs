@@ -3238,18 +3238,22 @@ test("direct trap flags use the memory view after the metadata pointer call", ()
   assert.equal(readLeaseFlags(state), 1);
 });
 
-test("prop lease object values are plain objects or TypedArrays only", () => {
+test("prop lease object values are plain objects, arrays or TypedArrays only", () => {
   const { env, state } = loadBridgePreamble();
   const child = { z: 3 };
   const ta = new Float32Array([4, 5]);
   const arr = [1, 2];
-  env.__ks_v8_mirror_set(0, { child, ta, arr });
+  class SubArr extends Array {}
+  const sub = new SubArr(1, 2);
+  env.__ks_v8_mirror_set(0, { child, ta, arr, sub });
   env.__ks_v8_key_set(1, "child");
   env.__ks_v8_key_set(2, "ta");
   env.__ks_v8_key_set(3, "arr");
+  env.__ks_v8_key_set(4, "sub");
   for (const [keyId, value] of [
     [1, child],
     [2, ta],
+    [3, arr],
   ]) {
     const r = env.__ks_v8_get_id_lease(0, keyId);
     assert.ok(Number.isNaN(r));
@@ -3257,8 +3261,26 @@ test("prop lease object values are plain objects or TypedArrays only", () => {
     assert.deepEqual(readMeta(state, HOST_META_IDX), { tag: 7, gen: 0, handle: 0 });
     assert.equal(env.__ks_host_take_val(), value);
   }
-  assert.equal(env.__ks_v8_get_id_lease(0, 3), 0);
+  assert.equal(env.__ks_v8_get_id_lease(0, 4), 0);
   assert.equal(readLeaseFlags(state), 0);
+
+  // Plain Array.length is virtually read-leased; absent plain keys do not poison hints.
+  env.__ks_v8_mirror_set(5, arr);
+  env.__ks_v8_key_set(5, "length");
+  assert.equal(env.__ks_v8_get_id_lease(5, 5, 0), 2);
+  assert.equal(readLeaseFlags(state), 1 | 128);
+  env.__ks_v8_mirror_set(6, sub);
+  assert.equal(env.__ks_v8_get_id_lease(6, 5, 0), 0);
+
+  const attrs = { id: "a" };
+  env.__ks_v8_mirror_set(7, attrs);
+  env.__ks_v8_key_set(6, "data-i");
+  assert.equal(env.__ks_v8_get_id_lease(7, 6, 0), 0);
+  attrs["data-i"] = "42";
+  const got = env.__ks_v8_get_id_lease(7, 6, 0);
+  assert.ok(Number.isNaN(got));
+  assert.equal(readLeaseFlags(state), 15);
+  assert.equal(env.__ks_host_take_val(), "42");
 });
 
 test("index snapshot leases real TypedArrays and rejects proxies, detached, huge and aliased views", () => {
@@ -4310,8 +4332,12 @@ test("typed array length leases are virtual and reject mutated shapes", () => {
 
   const arr = new Array(6).fill(1);
   env.__ks_v8_mirror_set(6, arr);
-  assert.equal(env.__ks_v8_get_id_lease(6, 1, 0), 0);
-  assert.equal(env.__ks_v8_get_id_lease(6, 1, 1), 6);
+  assert.equal(env.__ks_v8_get_id_lease(6, 1, 0), 6);
+  assert.equal(readLeaseFlags(state), 1 | 128);
+  class SubArr extends Array {}
+  env.__ks_v8_mirror_set(8, new SubArr(6));
+  assert.equal(env.__ks_v8_get_id_lease(8, 1, 0), 0);
+  assert.equal(env.__ks_v8_get_id_lease(8, 1, 1), 6);
   assert.equal(readLeaseFlags(state), 16 | 32);
 
   const savedProtoLength = Object.getOwnPropertyDescriptor(Float32Array.prototype, "length");
@@ -9055,6 +9081,31 @@ test("v8 revalidate slot skips accessor, inherited and non-primitive props witho
   assert.equal(getterCalls, 0);
   assert.equal(state.memory[goodBase + 30], 0);
   assert.equal(state.memory[goodBase + 34] & 0xff, 4);
+
+  // Interned strings pack tag 5 and cached leaseable objects pack tag 6.
+  const [, , boaCache] = env.__ks_bridge_maps();
+  const children = [1, 2];
+  obj.tag = "DIV";
+  obj.children = children;
+  env.__ks_v8_str_set(7, "DIV");
+  env.__ks_v8_mirror_set(11, obj.objVal);
+  boaCache.set(obj.objVal, 0x1_0000_002a);
+  env.__ks_v8_mirror_set(12, children);
+  boaCache.set(children, 99);
+  env.__ks_v8_key_set(7, "tag");
+  env.__ks_v8_key_set(8, "children");
+  const packBase = writeRevalidateBuf(state, [[4, 0, 2], [5, 0, 2]], [7, 3, 8]);
+  assert.equal(env.__ks_v8_revalidate_slot(10), 0b11 | (1 << 8) | (1 << 9) | (1 << 10));
+  assert.equal(state.memory[packBase + 30] & 0xff, 5);
+  assert.equal(state.memory[packBase + 31], 7);
+  assert.equal(state.memory[packBase + 34] & 0xff, 6);
+  assert.equal(state.memory[packBase + 35], 0x2a);
+  assert.equal(state.memory[packBase + 36], 1);
+  assert.equal(state.memory[packBase + 37], 11);
+  assert.equal(state.memory[packBase + 38] & 0xff, 6);
+  assert.equal(state.memory[packBase + 39], 99);
+  assert.equal(state.memory[packBase + 40], 0);
+  assert.equal(state.memory[packBase + 41], 12);
 });
 
 function writeDirtyBatch(state, entries) {

@@ -6163,27 +6163,41 @@ function __ks_v8_revalidate_slot(slot) {
     if (d === undefined || !__ksHasOwnFn(d, "value")) continue;
     const val = d.value;
     let tag;
+    let lo = 0;
+    let hi = 0;
+    let aux = 0;
     if (val === undefined) tag = 0;
     else if (val === null) tag = 1;
     else if (val === false) tag = 2;
     else if (val === true) tag = 3;
-    else if (typeof val === "number") tag = 4;
-    else continue;
-    if (tag === 4) __ksF64Bits[0] = val;
+    else if (typeof val === "number") {
+      tag = 4;
+      __ksF64Bits[0] = val;
+      lo = __ksF64Words[0] >>> 0;
+      hi = __ksF64Words[1] >>> 0;
+    } else if (typeof val === "string") {
+      const sid = __ksStrToId.get(val);
+      if (sid === undefined) continue;
+      tag = 5;
+      lo = sid >>> 0;
+    } else if (typeof val === "object" && __ksLeaseableObjValue(val)) {
+      const weak = __ksV8BoaCache.get(val);
+      const childSlot = __ksV8MirrorSlots.get(val);
+      if (!__ksNumberIsSafeInteger(weak) || weak <= 0 || childSlot === undefined) continue;
+      tag = 6;
+      lo = weak >>> 0;
+      hi = ((weak - lo) / 4294967296) >>> 0;
+      aux = childSlot >>> 0;
+    } else continue;
     const flags =
       (d.writable === true ? 1 : 0) |
       (d.enumerable === true ? 2 : 0) |
       (d.configurable === true ? 4 : 0);
     const out = pb + 30 + j * 4;
     mem[out] = ((flags << 8) | tag) >>> 0;
-    if (tag === 4) {
-      mem[out + 1] = __ksF64Words[0] >>> 0;
-      mem[out + 2] = __ksF64Words[1] >>> 0;
-    } else {
-      mem[out + 1] = 0;
-      mem[out + 2] = 0;
-    }
-    mem[out + 3] = 0;
+    mem[out + 1] = lo;
+    mem[out + 2] = hi;
+    mem[out + 3] = aux;
     mask |= 1 << (8 + j);
   }
   return mask >>> 0;
@@ -8929,6 +8943,7 @@ function __ksLeaseableObjValue(v) {
   if (__ksChainUnsafe.has(v)) return false;
   const proto = __ksReflectGetProto(v);
   if (proto === __ksObjectProto || proto === null) return true;
+  if (proto === __ksArrProto && __ksArrIsArray(v)) return true;
   if (__ksTaByteLengthGet !== undefined) {
     try {
       __ksDirectCall(__ksTaByteLengthGet, v);
@@ -9131,7 +9146,7 @@ function __ks_v8_get_id_lease(slot, keyId, allowFallback) {
           }
           if (fn && __ksV8FnHandles.get(value) === undefined) negFlags = 0;
         }
-        if (negFlags !== 0 || setMayRun) {
+        if (desc !== undefined && (negFlags !== 0 || setMayRun)) {
           __ksHintSet(slot, keyId, negFlags | (setMayRun ? 0x80 : 0));
         }
         if (!allowFallback) return 0;
@@ -9140,6 +9155,27 @@ function __ks_v8_get_id_lease(slot, keyId, allowFallback) {
         mem[meta + 4] = 16 | negFlags;
         mem[meta + 8] = 0;
         return r;
+      }
+      if (
+        __ksProxyTrackingActive &&
+        key === "length" &&
+        proto === __ksArrProto &&
+        __ksArrIsArray(obj) &&
+        !__ksChainUnsafe.has(obj)
+      ) {
+        const lenDesc = __ksReflectGopd(obj, "length");
+        if (
+          lenDesc !== undefined &&
+          __ksHasOwnFn(lenDesc, "value") &&
+          typeof lenDesc.value === "number"
+        ) {
+          const r = __ksHostRet(lenDesc.value);
+          mem = getUint32ArrayMemory0();
+          mem[meta + 4] = 1 | 128;
+          mem[meta + 8] = 0;
+          __ksRecentDirectCall = false;
+          return r;
+        }
       }
       // Immutable TypedArray length/byteLength/byteOffset for non-resizable views.
       if (key === "length" || key === "byteLength" || key === "byteOffset") {

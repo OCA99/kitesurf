@@ -1777,7 +1777,7 @@ fn prop_lease_record_table(
                 if w1 & 64 != 0 {
                     seed_flags |= BOA_LEASE_CONFIGURABLE;
                 }
-                prop_lease_record_table(
+                if prop_lease_record_table(
                     table,
                     epoch,
                     slot,
@@ -1785,7 +1785,9 @@ fn prop_lease_record_table(
                     prop_flags_from_lease(seed_flags),
                     slot,
                     seed_val,
-                );
+                ) {
+                    table.mark_entry_hit(slot, seed_key, epoch);
+                }
             }
         }
     }
@@ -1801,6 +1803,14 @@ fn prop_lease_record(slot: u32, key_id: u32, flags: u8, holder_slot: u32, val: L
         mark_positive_lease_live();
     }
     stored
+}
+
+fn prop_lease_mark_hit(slot: u32, key_id: u32) {
+    let epoch = boa_to_v8_epoch();
+    if epoch == 0 {
+        return;
+    }
+    PROP_LEASES.with(|cell| cell.borrow().mark_entry_hit(slot, key_id, epoch));
 }
 
 #[inline]
@@ -2079,7 +2089,6 @@ fn prop_lease_fill(
     allow_fallback: bool,
     ctx: &mut Context,
 ) -> JsResult<Option<BoaValue>> {
-    flush_dirty_boa_to_v8_if_any();
     let can_fallback = u32::from(allow_fallback && boa_state() & BOA_STATE_DIRTY == 0);
     let saved = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed);
     let r = with_v8_lease(ctx, || __ks_v8_get_id_lease(slot, key_id, can_fallback));
@@ -3011,19 +3020,55 @@ fn try_batch_revalidate_slot(target_idx: usize, slot: u32, epoch: u32) -> bool {
         }
         let packed = BRIDGE_PLAN_BUF[30 + j * 4].load(Ordering::Relaxed);
         let tag = (packed & 0xff) as u8;
-        if tag > LV_NUM {
-            continue;
-        }
         let flags = ((packed >> 8) & 0xff) as u8;
-        let bits = if tag == LV_NUM {
-            let lo = BRIDGE_PLAN_BUF[31 + j * 4].load(Ordering::Relaxed);
-            let hi = BRIDGE_PLAN_BUF[32 + j * 4].load(Ordering::Relaxed);
-            u64::from(lo) | (u64::from(hi) << 32)
-        } else {
-            0
+        let val = match tag {
+            LV_UNDEF | LV_NULL | LV_FALSE | LV_TRUE => LeaseVal {
+                tag,
+                aux: 0,
+                bits: 0,
+            },
+            LV_NUM => {
+                let lo = BRIDGE_PLAN_BUF[31 + j * 4].load(Ordering::Relaxed);
+                let hi = BRIDGE_PLAN_BUF[32 + j * 4].load(Ordering::Relaxed);
+                LeaseVal {
+                    tag: LV_NUM,
+                    aux: 0,
+                    bits: u64::from(lo) | (u64::from(hi) << 32),
+                }
+            }
+            LV_STR => {
+                let id = BRIDGE_PLAN_BUF[31 + j * 4].load(Ordering::Relaxed);
+                if id == 0 || id > STR_ID_TOTAL_CAP || cached_boa_string(id).is_none() {
+                    continue;
+                }
+                LeaseVal {
+                    tag: LV_STR,
+                    aux: 0,
+                    bits: u64::from(id),
+                }
+            }
+            LV_OBJ => {
+                let lo = BRIDGE_PLAN_BUF[31 + j * 4].load(Ordering::Relaxed);
+                let hi = BRIDGE_PLAN_BUF[32 + j * 4].load(Ordering::Relaxed);
+                let aux = BRIDGE_PLAN_BUF[33 + j * 4].load(Ordering::Relaxed);
+                let weak = u64::from(lo) | (u64::from(hi) << 32);
+                let Some(o) = weak_boa_get(weak) else {
+                    continue;
+                };
+                if plan_proxy_raw_handle(&o).and_then(|(h, _)| fast_v8_slot(h)) != Some(aux) {
+                    continue;
+                }
+                LeaseVal {
+                    tag: LV_OBJ,
+                    aux,
+                    bits: weak,
+                }
+            }
+            _ => continue,
         };
-        let val = LeaseVal { tag, aux: 0, bits };
+        prop_lease_prepare(slot, prop_keys[j]);
         if prop_lease_record(slot, prop_keys[j], flags, slot, val) {
+            prop_lease_mark_hit(slot, prop_keys[j]);
             any = true;
         }
     }
@@ -12021,7 +12066,7 @@ fn finish_host_set_id(
     } else {
         prop_lease_remove(slot, key_id);
         invalidate_enum_leases();
-        invalidate_index_leases();
+        super::index_lease::invalidate_slot(slot);
         let is_proto = extra & V8_EXTRA_IS_PROTO != 0 || slot_is_proto(slot);
         if is_proto {
             invalidate_value_leases();
@@ -12061,7 +12106,7 @@ fn record_clean_string_set_lease(
     }
     if let Some(id) = id.filter(|&id| id != 0 && id <= STR_ID_TOTAL_CAP) {
         prop_lease_prepare(slot, key_id);
-        prop_lease_record(
+        if prop_lease_record(
             slot,
             key_id,
             flags,
@@ -12071,7 +12116,9 @@ fn record_clean_string_set_lease(
                 aux: 0,
                 bits: u64::from(id),
             },
-        );
+        ) {
+            prop_lease_mark_hit(slot, key_id);
+        }
         return;
     }
     if value.len() > PROP_LEASE_STRING_MAX {
@@ -12079,7 +12126,7 @@ fn record_clean_string_set_lease(
     }
     prop_lease_prepare(slot, key_id);
     if let Some(aux) = boa_lease_string_push(value.clone()) {
-        prop_lease_record(
+        if prop_lease_record(
             slot,
             key_id,
             flags,
@@ -12089,7 +12136,9 @@ fn record_clean_string_set_lease(
                 aux,
                 bits: 0,
             },
-        );
+        ) {
+            prop_lease_mark_hit(slot, key_id);
+        }
     }
 }
 
