@@ -2190,6 +2190,83 @@ thread_local! {
     static V8_PLAN_USES_STR_SLICE: Cell<bool> = const { Cell::new(false) };
 }
 
+#[derive(Clone, Copy)]
+struct ConstructMethodHint {
+    slot: u32,
+    ctor_slot: u32,
+    key_id: u32,
+    plan_id: u8,
+    probe_first: bool,
+    epoch: u32,
+}
+
+impl ConstructMethodHint {
+    const EMPTY: Self = Self {
+        slot: 0,
+        ctor_slot: 0,
+        key_id: 0,
+        plan_id: 0,
+        probe_first: false,
+        epoch: 0,
+    };
+}
+
+thread_local! {
+    static V8_CONSTRUCT_HINT: Cell<ConstructMethodHint> =
+        const { Cell::new(ConstructMethodHint::EMPTY) };
+    static V8_CTOR_METHOD_REJECTED: RefCell<[(u32, u32); 16]> =
+        const { RefCell::new([(0, 0); 16]) };
+}
+
+fn v8_scalar_plan_usable(id: usize) -> bool {
+    V8_SCALAR_PLANS.with(|cell| {
+        cell.borrow()
+            .get(id)
+            .cloned()
+            .flatten()
+            .flatten()
+            .is_some()
+    })
+}
+
+fn v8_ctor_method_rejected(ctor_slot: u32, key_id: u32) -> bool {
+    if key_id == 0 {
+        return true;
+    }
+    V8_CTOR_METHOD_REJECTED.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|&(ctor, key)| ctor == ctor_slot && key == key_id)
+    })
+}
+
+fn record_v8_ctor_method_rejected(ctor_slot: u32, key_id: u32) {
+    if ctor_slot == 0 || key_id == 0 {
+        return;
+    }
+    V8_CTOR_METHOD_REJECTED.with(|cell| {
+        let mut rejected = cell.borrow_mut();
+        let mut free = usize::MAX;
+        for (i, &(ctor, key)) in rejected.iter().enumerate() {
+            if ctor == ctor_slot && key == key_id {
+                return;
+            }
+            if ctor == 0 && free == usize::MAX {
+                free = i;
+            }
+        }
+        let idx = if free != usize::MAX {
+            free
+        } else {
+            let h = ctor_slot
+                .wrapping_mul(0x9e37_79b1)
+                ^ key_id.wrapping_mul(0x85eb_ca6b);
+            ((h ^ (h >> 16)) as usize) & 15
+        };
+        rejected[idx] = (ctor_slot, key_id);
+    });
+}
+
 #[inline]
 fn clear_v8_plan_str_slice_ok() {
     if V8_PLAN_USES_STR_SLICE.with(Cell::get) {
@@ -2198,6 +2275,21 @@ fn clear_v8_plan_str_slice_ok() {
 }
 
 fn v8_plan_clear_slot(slot: u32) {
+    V8_CONSTRUCT_HINT.with(|c| {
+        let mut h = c.get();
+        if h.slot == slot {
+            h.epoch = 0;
+            c.set(h);
+        }
+    });
+    V8_CTOR_METHOD_REJECTED.with(|cell| {
+        let mut rejected = cell.borrow_mut();
+        for entry in rejected.iter_mut() {
+            if entry.0 == slot {
+                *entry = (0, 0);
+            }
+        }
+    });
     clear_instanceof_cache_slot(slot);
     if !V8_PLAN_ANY_BOUND.with(Cell::get) {
         return;
@@ -2222,6 +2314,21 @@ fn v8_plan_clear_key(key_id: u32) {
     if key_id == 0 {
         return;
     }
+    V8_CONSTRUCT_HINT.with(|c| {
+        let mut h = c.get();
+        if h.key_id == key_id || h.probe_first {
+            h.epoch = 0;
+            c.set(h);
+        }
+    });
+    V8_CTOR_METHOD_REJECTED.with(|cell| {
+        let mut rejected = cell.borrow_mut();
+        for entry in rejected.iter_mut() {
+            if entry.1 == key_id {
+                *entry = (0, 0);
+            }
+        }
+    });
     if key_id == SPECIAL_PROTOTYPE_KEY_ID.with(Cell::get) {
         invalidate_proto_cache();
     }
@@ -2584,6 +2691,48 @@ enum V8PlanLookup {
     },
 }
 
+fn probe_construct_method_plan(slot: u32, key_id: u32, ctor_slot: u32) -> u8 {
+    if boa_state() & BOA_STATE_DIRTY != 0 && prop_lease_has_dirty_key(key_id) {
+        flush_dirty_boa_to_v8_if_any();
+    }
+    let epoch = boa_to_v8_epoch();
+    if epoch == 0 {
+        return 0;
+    }
+    let raw = __ks_v8_probe_fn_plan(slot, key_id, 0);
+    if raw == 0 {
+        record_v8_ctor_method_rejected(ctor_slot, key_id);
+        return 0;
+    }
+    let id = raw.unsigned_abs() as usize;
+    if id == 0 || id > V8_PLAN_MAX {
+        record_v8_ctor_method_rejected(ctor_slot, key_id);
+        return 0;
+    }
+    if raw < 0 {
+        let compiled = compile_probed_v8_plan();
+        V8_SCALAR_PLANS.with(|cell| {
+            cell.borrow_mut()[id] = Some(compiled);
+        });
+    }
+    if !v8_scalar_plan_usable(id) {
+        record_v8_ctor_method_rejected(ctor_slot, key_id);
+        return 0;
+    }
+    let plan_id = id as u8;
+    V8_CONSTRUCT_HINT.with(|c| {
+        let mut h = c.get();
+        if h.slot == slot {
+            h.key_id = key_id;
+            h.plan_id = plan_id;
+            h.probe_first = false;
+            h.epoch = epoch;
+            c.set(h);
+        }
+    });
+    plan_id
+}
+
 fn resolve_v8_plan_id(slot: u32, key_id: u32, mode: u8) -> u8 {
     if key_id == 0 {
         return 0;
@@ -2591,6 +2740,25 @@ fn resolve_v8_plan_id(slot: u32, key_id: u32, mode: u8) -> u8 {
     let mut epoch = boa_to_v8_epoch();
     if epoch == 0 {
         return 0;
+    }
+    if mode == 0 {
+        let h = V8_CONSTRUCT_HINT.with(Cell::get);
+        if h.epoch == epoch && h.slot == slot {
+            if h.plan_id != 0 && h.key_id == key_id {
+                return h.plan_id;
+            }
+            if h.probe_first {
+                if v8_ctor_method_rejected(h.ctor_slot, key_id) {
+                    return 0;
+                }
+                V8_CONSTRUCT_HINT.with(|c| {
+                    let mut cur = c.get();
+                    cur.probe_first = false;
+                    c.set(cur);
+                });
+                return probe_construct_method_plan(slot, key_id, h.ctor_slot);
+            }
+        }
     }
     let base = v8_plan_set(slot, key_id, mode) * V8_BIND_WAYS;
     let lookup = V8_PLAN_BINDINGS.with(|cell| {
@@ -10075,6 +10243,60 @@ fn cancel_construct_reservation(handle: u64, weak: u64) {
     });
 }
 
+fn record_construct_pack_and_hint(pre_slot: u32, ctor_slot: u32) {
+    let epoch = boa_to_v8_epoch();
+    if epoch == 0 {
+        return;
+    }
+    let prop_count = BRIDGE_PLAN_BUF[0].load(Ordering::Relaxed) as usize;
+    if prop_count > 4 {
+        return;
+    }
+    for i in 0..prop_count {
+        let base = 4 + i * 4;
+        let kid = BRIDGE_PLAN_BUF[base].load(Ordering::Relaxed);
+        let packed = BRIDGE_PLAN_BUF[base + 1].load(Ordering::Relaxed);
+        let tag = (packed & 0xff) as u8;
+        if kid == 0 || tag > LV_NUM {
+            continue;
+        }
+        let flags = (((packed >> 8) & 0xff) as u8)
+            & (PROP_FLAG_WRITABLE | PROP_FLAG_ENUMERABLE | PROP_FLAG_CONFIGURABLE);
+        let lo = BRIDGE_PLAN_BUF[base + 2].load(Ordering::Relaxed);
+        let hi = BRIDGE_PLAN_BUF[base + 3].load(Ordering::Relaxed);
+        let val = LeaseVal {
+            tag,
+            aux: 0,
+            bits: u64::from(lo) | (u64::from(hi) << 32),
+        };
+        if prop_lease_record(pre_slot, kid, flags, pre_slot, val) {
+            mark_positive_lease_live();
+        }
+    }
+    let hint_key_id = BRIDGE_PLAN_BUF[1].load(Ordering::Relaxed);
+    let hint_plan_id = BRIDGE_PLAN_BUF[2].load(Ordering::Relaxed);
+    let probe_first = BRIDGE_PLAN_BUF[3].load(Ordering::Relaxed) != 0;
+    let (key_id, plan_id) = if hint_key_id != 0
+        && hint_plan_id != 0
+        && hint_plan_id as usize <= V8_PLAN_MAX
+        && v8_scalar_plan_usable(hint_plan_id as usize)
+    {
+        (hint_key_id, hint_plan_id as u8)
+    } else {
+        (0, 0)
+    };
+    V8_CONSTRUCT_HINT.with(|c| {
+        c.set(ConstructMethodHint {
+            slot: pre_slot,
+            ctor_slot,
+            key_id,
+            plan_id,
+            probe_first,
+            epoch,
+        });
+    });
+}
+
 #[inline(never)]
 fn host_trap_construct(
     target: &JsObject,
@@ -10147,7 +10369,7 @@ fn host_trap_construct(
                 let outcome = BRIDGE_RET_META[V8_CONSTRUCT_WORD].load(Ordering::Relaxed);
                 BRIDGE_RET_META[V8_CONSTRUCT_WORD].store(0, Ordering::Relaxed);
                 match outcome {
-                    1 => {
+                    1 | 4 => {
                         if !V8.with(|t| t.borrow_mut().fill(pre_handle, v)) {
                             cancel_construct_reservation(pre_handle, pre_weak);
                             return Err(trap_construct_error("construct: pin reservation lost"));
@@ -10163,6 +10385,9 @@ fn host_trap_construct(
                         }
                         maybe_drain_v8_releases();
                         PIN_WEAK_BOA.with(|m| m.borrow_mut().insert(pre_handle, pre_weak));
+                        if outcome == 4 {
+                            record_construct_pack_and_hint(pre_slot, slot);
+                        }
                         return Ok(proxy);
                     }
                     2 => {

@@ -5482,6 +5482,235 @@ test("construct fast path pins into the pre-allocated slot without eager lease p
   assert.equal(env.__ksV8Mirror[8].x, 1);
 });
 
+test("construct hot result packs own primitive props and verifies prototype method hint", () => {
+  let state;
+  const loaded = loadBridgePreamble({
+    ascii: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_tramp_shims();
+  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_v8_key_set(1, "a");
+  env.__ks_v8_key_set(2, "b");
+  env.__ks_v8_key_set(3, "total");
+  class V8Class {
+    constructor(a, b) {
+      this.a = a;
+      this.b = b;
+    }
+    total() {
+      return this.a + this.b;
+    }
+  }
+  env.__ks_v8_mirror_set(1, V8Class);
+  const base = state.planOffset >>> 2;
+  const inst = env.__ks_v8_construct_s2(1, 0x44, 5, 6, 7, 2 * U32 + 5);
+  assert.ok(inst instanceof V8Class);
+  assert.equal(state.memory[HOST_META_IDX + 9], 4);
+  assert.equal(state.memory[base], 2);
+  assert.equal(state.memory[base + 1], 0);
+  assert.equal(state.memory[base + 2], 0);
+  assert.equal(state.memory[base + 3], 1);
+  const aBits = f64Words(5);
+  const bBits = f64Words(6);
+  assert.equal(state.memory[base + 4], 1);
+  assert.equal(state.memory[base + 5], (7 << 8) | 4);
+  assert.equal(state.memory[base + 6], aBits[0]);
+  assert.equal(state.memory[base + 7], aBits[1]);
+  assert.equal(state.memory[base + 8], 2);
+  assert.equal(state.memory[base + 9], (7 << 8) | 4);
+  assert.equal(state.memory[base + 10], bBits[0]);
+  assert.equal(state.memory[base + 11], bBits[1]);
+
+  assert.equal(env.__ks_v8_probe_fn_plan(7, 3, 0), -1);
+  const second = env.__ks_v8_construct_s2(1, 0x44, 7, 8, 8, 2 * U32 + 6);
+  assert.ok(second instanceof V8Class);
+  assert.equal(state.memory[HOST_META_IDX + 9], 4);
+  assert.equal(state.memory[base], 2);
+  assert.equal(state.memory[base + 1], 3);
+  assert.equal(state.memory[base + 2], 1);
+  assert.equal(state.memory[base + 3], 0);
+});
+
+test("construct hot result skips prototype method hint when an own key shadows it", () => {
+  let state;
+  const loaded = loadBridgePreamble({
+    ascii: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_tramp_shims();
+  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_v8_key_set(1, "a");
+  env.__ks_v8_key_set(2, "total");
+  class Shade {
+    constructor(a, shadow) {
+      this.a = a;
+      if (shadow) this.total = 7;
+    }
+    total() {
+      return this.a;
+    }
+  }
+  env.__ks_v8_mirror_set(1, Shade);
+  const base = state.planOffset >>> 2;
+  const first = env.__ks_v8_construct_s2(1, 0x44, 1, 0, 3, 2 * U32 + 5);
+  assert.ok(first instanceof Shade);
+  assert.equal(state.memory[HOST_META_IDX + 9], 4);
+  assert.equal(state.memory[base], 1);
+  assert.equal(state.memory[base + 3], 1);
+  assert.equal(env.__ks_v8_probe_fn_plan(3, 2, 0), -1);
+
+  const second = env.__ks_v8_construct_s2(1, 0x44, 2, 1, 4, 2 * U32 + 6);
+  assert.equal(second.total, 7);
+  assert.equal(state.memory[HOST_META_IDX + 9], 4);
+  assert.equal(state.memory[base], 2);
+  assert.equal(state.memory[base + 1], 0);
+  assert.equal(state.memory[base + 2], 0);
+  assert.equal(state.memory[base + 3], 1);
+});
+
+test("construct hot result rejects mutated prototype methods without invoking getters", () => {
+  let state;
+  const loaded = loadBridgePreamble({
+    ascii: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_tramp_shims();
+  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_v8_key_set(1, "a");
+  env.__ks_v8_key_set(2, "total");
+  class Mut {
+    constructor(a) {
+      this.a = a;
+    }
+    total() {
+      return this.a;
+    }
+  }
+  env.__ks_v8_mirror_set(1, Mut);
+  const base = state.planOffset >>> 2;
+  const first = env.__ks_v8_construct_s1(1, 4, 1, 3, 2 * U32 + 5);
+  assert.ok(first instanceof Mut);
+  assert.equal(state.memory[HOST_META_IDX + 9], 4);
+  assert.equal(state.memory[base + 3], 1);
+  assert.equal(env.__ks_v8_probe_fn_plan(3, 2, 0), -1);
+
+  Mut.prototype.total = function replacement() {
+    return 99;
+  };
+  env.__ks_v8_construct_s1(1, 4, 2, 4, 2 * U32 + 6);
+  assert.equal(state.memory[HOST_META_IDX + 9], 4);
+  assert.equal(state.memory[base], 1);
+  assert.equal(state.memory[base + 1], 0);
+  assert.equal(state.memory[base + 2], 0);
+  assert.equal(state.memory[base + 3], 1);
+
+  let getterCalls = 0;
+  Object.defineProperty(Mut.prototype, "total", {
+    configurable: true,
+    get() {
+      getterCalls += 1;
+      return function replacement() {
+        return 1;
+      };
+    },
+  });
+  env.__ks_v8_construct_s1(1, 4, 3, 5, 2 * U32 + 7);
+  assert.equal(state.memory[HOST_META_IDX + 9], 4);
+  assert.equal(state.memory[base + 1], 0);
+  assert.equal(state.memory[base + 2], 0);
+  assert.equal(state.memory[base + 3], 1);
+  assert.equal(getterCalls, 0);
+});
+
+test("construct hot result skips packing through proxy prototypes or proxy instances", () => {
+  const originalDesc = Object.getOwnPropertyDescriptor(globalThis, "Proxy");
+  let state;
+  const loaded = loadBridgePreamble({
+    ascii: true,
+    keepProxy: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  try {
+    env.__ks_bridge_tramp_shims();
+    env.__ks_bridge_set_intrinsic_protos(
+      new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]),
+    );
+    env.__ks_v8_key_set(1, "a");
+    let traps = 0;
+    const protoProxy = new Proxy(
+      {
+        total() {
+          return 1;
+        },
+      },
+      {
+        ownKeys(target) {
+          traps += 1;
+          return Reflect.ownKeys(target);
+        },
+        getOwnPropertyDescriptor(target, key) {
+          traps += 1;
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+        getPrototypeOf(target) {
+          traps += 1;
+          return Reflect.getPrototypeOf(target);
+        },
+      },
+    );
+    const Ctor = function () {
+      this.a = 5;
+    };
+    Ctor.prototype = protoProxy;
+    env.__ks_v8_mirror_set(1, Ctor);
+    const base = state.planOffset >>> 2;
+    const inst = env.__ks_v8_construct_s0(1, 3, 2 * U32 + 5);
+    assert.equal(inst.a, 5);
+    assert.equal(state.memory[HOST_META_IDX + 9], 0);
+    assert.equal(state.memory[base], 0);
+    assert.equal(state.memory[base + 3], 0);
+    assert.equal(traps, 0);
+
+    class Holder {
+      constructor() {
+        return new Proxy(
+          { a: 5 },
+          {
+            ownKeys(target) {
+              traps += 1;
+              return Reflect.ownKeys(target);
+            },
+            getOwnPropertyDescriptor(target, key) {
+              traps += 1;
+              return Reflect.getOwnPropertyDescriptor(target, key);
+            },
+            getPrototypeOf(target) {
+              traps += 1;
+              return Reflect.getPrototypeOf(target);
+            },
+          },
+        );
+      }
+    }
+    env.__ks_v8_mirror_set(2, Holder);
+    const proxyInst = env.__ks_v8_construct_s0(2, 4, 2 * U32 + 6);
+    assert.equal(typeof proxyInst, "object");
+    assert.equal(state.memory[HOST_META_IDX + 9], 0);
+    assert.equal(traps, 0);
+  } finally {
+    if (originalDesc) Reflect.defineProperty(globalThis, "Proxy", originalDesc);
+  }
+});
+
 test("construct fast path stays cold for promise, array, intrinsic, existing and throwing returns", () => {
   const { env, state } = loadBridgePreamble();
   env.__ks_bridge_set_intrinsic_protos(
