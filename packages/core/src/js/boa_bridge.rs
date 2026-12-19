@@ -1343,11 +1343,12 @@ fn flush_boa_to_v8_leases_slow(invalidate: bool) {
             let (tag, num) = lease_val_set_args(val);
             let res = __ks_v8_set_id(slot_id, key_id, tag, num);
             let ran = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed);
+            let extra = BRIDGE_RET_META[V8_LEASE_EXTRA_WORD].load(Ordering::Relaxed);
             BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(saved_flags, Ordering::Relaxed);
             if res == 2 {
                 let _ = host_throw_stashed();
                 clean = false;
-            } else if res != 1 || ran != 0 {
+            } else if res != 1 || ran != 0 || (extra & V8_EXTRA_IS_PROTO) != 0 {
                 clean = false;
             }
         }
@@ -2150,7 +2151,13 @@ fn v8_plan_clear_slot(slot: u32) {
 }
 
 fn v8_plan_clear_key(key_id: u32) {
-    if key_id == 0 || !V8_PLAN_ANY_BOUND.with(Cell::get) {
+    if key_id == 0 {
+        return;
+    }
+    if key_id == SPECIAL_PROTOTYPE_KEY_ID.with(Cell::get) {
+        invalidate_proto_cache();
+    }
+    if !V8_PLAN_ANY_BOUND.with(Cell::get) {
         return;
     }
     V8_PLAN_BINDINGS.with(|cell| {
@@ -2290,13 +2297,26 @@ fn compile_probed_v8_plan() -> Option<Rc<CompiledV8Plan>> {
     Some(Rc::new(CompiledV8Plan { plan, this_key_ids }))
 }
 
-fn try_batch_revalidate_slot(slot: u32, epoch: u32) -> bool {
+fn try_batch_revalidate_slot(target_idx: usize, slot: u32, epoch: u32) -> bool {
     let mut binds = [(0u32, 0u8, 0u8); 4];
     let mut bind_idx = [usize::MAX; 4];
     let mut bind_count = 0usize;
     V8_PLAN_BINDINGS.with(|cell| {
         let table = cell.borrow();
+        if let Some(target) = table.get(target_idx) {
+            if target.slot == slot
+                && target.state == V8_PLAN_STATE_BOUND
+                && target.plan_id != 0
+            {
+                bind_idx[0] = target_idx;
+                binds[0] = (target.key_id, target.mode, target.plan_id);
+                bind_count = 1;
+            }
+        }
         for (idx, entry) in table.iter().enumerate() {
+            if idx == target_idx {
+                continue;
+            }
             if entry.slot == slot
                 && entry.state == V8_PLAN_STATE_BOUND
                 && entry.plan_id != 0
@@ -2384,6 +2404,7 @@ fn try_batch_revalidate_slot(slot: u32, epoch: u32) -> bool {
                 let idx = bind_idx[i];
                 if idx < table.len() {
                     table[idx].epoch = cur_epoch;
+                    table[idx].zero_hit_epochs = 0;
                     any = true;
                 }
             }
@@ -2452,7 +2473,7 @@ fn resolve_v8_plan_id(slot: u32, key_id: u32, mode: u8) -> u8 {
                 binds[idx].hits = 0;
                 binds[idx].zero_hit_epochs = next_zero;
             });
-            if try_batch_revalidate_slot(slot, epoch) {
+            if try_batch_revalidate_slot(idx, slot, epoch) {
                 epoch = boa_to_v8_epoch();
                 if epoch == 0 {
                     return 0;
@@ -5370,6 +5391,7 @@ thread_local! {
         RefCell::new(std::array::from_fn(|_| None));
     // `(length_id, byte_length_id)`; each 0 until that key is interned.
     static SPECIAL_LEN_KEY_IDS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    static SPECIAL_PROTOTYPE_KEY_ID: Cell<u32> = const { Cell::new(0) };
 }
 
 #[inline]
@@ -5511,6 +5533,8 @@ fn resolve_boa_key_id(key: &JsString) -> Option<u32> {
             let (_, byte_length_id) = c.get();
             c.set((id, byte_length_id));
         });
+    } else if key.len() == 9 && key == &js_string!("prototype") {
+        SPECIAL_PROTOTYPE_KEY_ID.with(|c| c.set(id));
     } else if key.len() == 10 && key == &js_string!("byteLength") {
         SPECIAL_LEN_KEY_IDS.with(|c| {
             let (length_id, _) = c.get();
