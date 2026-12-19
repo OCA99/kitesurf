@@ -847,6 +847,7 @@ const __ksFnToString = __ksFnProto.toString;
 const __ksStringProto = String.prototype;
 const __ksOrigStrSlice = __ksStringProto.slice;
 const __ksV8FnPlanId = new WeakMap();
+const __ksV8FnPlanBySrc = __ksPrivMapNew();
 const __ksV8ProtoMethodHint = new __ksWeakMapCtor();
 const __ksV8PureCtor = new __ksWeakMapCtor();
 let __ksPureProto = null;
@@ -5696,7 +5697,16 @@ function __ks_v8_probe_fn_plan(slot, keyId, mode) {
     __ksDirectCall(__ksWmSet, __ksV8FnPlanId, fn, 0);
     return 0;
   }
-  if (__ksV8PlanSeq >= 64) return 0;
+  const bySrc = __ksV8FnPlanBySrc.get(src);
+  if (bySrc !== undefined) {
+    __ksDirectCall(__ksWmSet, __ksV8FnPlanId, fn, bySrc);
+    if (hop1 && bySrc > 0) {
+      __ksPureCtorEpoch = 0;
+      __ksDirectCall(__ksWmSet, __ksV8ProtoMethodHint, cur, { keyId, planId: bySrc });
+    }
+    return bySrc;
+  }
+  if (__ksV8PlanSeq >= 255) return 0;
   let flag = __ksEncodeAscii(src, 0);
   if (flag === 0) {
     if (!__ksRefreshStrBuf() || __ksStrBufU16 === null) return 0;
@@ -5708,6 +5718,7 @@ function __ks_v8_probe_fn_plan(slot, keyId, mode) {
   getUint32ArrayMemory0()[metaIdx + 4] = flag >>> 0;
   const id = ++__ksV8PlanSeq;
   __ksDirectCall(__ksWmSet, __ksV8FnPlanId, fn, id);
+  __ksV8FnPlanBySrc.set(src, id);
   if (hop1) {
     __ksPureCtorEpoch = 0;
     __ksDirectCall(__ksWmSet, __ksV8ProtoMethodHint, cur, { keyId, planId: id });

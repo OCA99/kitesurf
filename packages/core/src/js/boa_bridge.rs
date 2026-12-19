@@ -2171,7 +2171,7 @@ fn try_prop_lease_set(
     res.map(Ok)
 }
 
-const V8_PLAN_MAX: usize = 64;
+const V8_PLAN_MAX: usize = 255;
 const V8_BIND_SETS: usize = 64;
 const V8_BIND_WAYS: usize = 4;
 const V8_BIND_CAP: usize = V8_BIND_SETS * V8_BIND_WAYS;

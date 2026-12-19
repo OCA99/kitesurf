@@ -9365,3 +9365,48 @@ test("accessor fast-path trap plans serve get and set without crossings and retr
   assert.equal(sets, 1);
   assert.equal(lease.accSet[xKey], undefined);
 });
+
+test("v8 probe fn plan deduplicates identical sources across fresh closures", () => {
+  const { env, state } = loadBridgePreamble({ ascii: true });
+  env.__ks_v8_key_set(1, "add");
+  env.__ks_v8_key_set(2, "total");
+  let firstAddId = 0;
+  let firstTotalId = 0;
+  for (let i = 0; i < 80; i++) {
+    const obj = {
+      add(a, b) {
+        return (a + b) | 0;
+      },
+    };
+    class C {
+      total() {
+        return (this.a * 3 + this.b * 7) | 0;
+      }
+    }
+    const inst = new C();
+    env.__ks_v8_mirror_set(10, obj);
+    env.__ks_v8_mirror_set(11, inst);
+    const rAdd = env.__ks_v8_probe_fn_plan(10, 1, 0);
+    const rTotal = env.__ks_v8_probe_fn_plan(11, 2, 0);
+    if (i === 0) {
+      assert.ok(rAdd < 0);
+      assert.ok(rTotal < 0);
+      firstAddId = -rAdd;
+      firstTotalId = -rTotal;
+      assert.notEqual(firstAddId, firstTotalId);
+    } else {
+      assert.equal(rAdd, firstAddId);
+      assert.equal(rTotal, firstTotalId);
+    }
+  }
+  const other = {
+    add(a, b) {
+      return (a - b) | 0;
+    },
+  };
+  env.__ks_v8_mirror_set(12, other);
+  const rOther = env.__ks_v8_probe_fn_plan(12, 1, 0);
+  assert.ok(rOther < 0);
+  assert.notEqual(-rOther, firstAddId);
+  assert.equal(state.memory[HOST_META_IDX + 4] > 0, true);
+});
