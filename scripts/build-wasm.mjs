@@ -1412,7 +1412,7 @@ function __ksLeaseRecord(handle, keyId, kind, val, leaseFlags) {
     lease.count += 1;
     if (lease.used !== null && lease.usedFlags === lease.flags &&
         lease.used.length < 32) {
-      lease.used.push(keyId);
+      lease.used[lease.used.length] = keyId;
     }
   }
   const bits =
@@ -1761,6 +1761,42 @@ function __ksApplyPrehydrate(phIdx) {
   const epoch = mem[__ksMetaIdx() + 6];
   let lease = __ksBoaLease.get(handle);
   if (
+    lease !== undefined &&
+    lease.epoch !== epoch &&
+    lease.flags !== null &&
+    lease.vals !== null &&
+    lease.dirty === null &&
+    !lease.idxDirty &&
+    lease.idxKind === 0 &&
+    lease.idxBuf === null &&
+    lease.idxLen === 0 &&
+    lease.keys === null &&
+    lease.proto === undefined &&
+    !lease.protoSet &&
+    lease.newVals === null &&
+    lease.syms === null &&
+    lease.symCount === 0 &&
+    lease.descs === undefined &&
+    lease.used !== null &&
+    lease.usedFlags === lease.flags &&
+    lease.used.length === lease.count &&
+    lease.used.length <= 32
+  ) {
+    const used = lease.used;
+    const fl = lease.flags;
+    const vl = lease.vals;
+    for (let u = 0; u < used.length; u++) {
+      const uk = used[u];
+      fl[uk] = undefined;
+      vl[uk] = undefined;
+    }
+    used.length = 0;
+    lease.count = 0;
+    lease.queued = false;
+    lease.idxTried = false;
+    lease.handle = handle;
+    lease.epoch = epoch;
+  } else if (
     lease === undefined ||
     lease.epoch !== epoch ||
     lease.flags === null ||
@@ -1808,7 +1844,7 @@ function __ksApplyPrehydrate(phIdx) {
       lease.count += 1;
       if (lease.used !== null && lease.usedFlags === lease.flags &&
           lease.used.length < 32) {
-        lease.used.push(keyId);
+        lease.used[lease.used.length] = keyId;
       }
     }
     lease.flags[keyId] = (tagWord & 16) !== 0 ? 5 : 1;
@@ -3513,7 +3549,7 @@ function __ks_v8_call_method_s3(slot, keyId, tags, n0, n1, n2) {
   tags = tags >>> 0;
   __ksRecentDirectCall = true;
   try {
-    if (tags === 1092) {
+    if (tags === 1092 || tags === 3908) {
       const obj = __ksV8Mirror[slot];
       const fn = obj[__ksBoaKeys[keyId]];
       if (typeof fn !== "function") {
@@ -3521,7 +3557,8 @@ function __ks_v8_call_method_s3(slot, keyId, tags, n0, n1, n2) {
         __ksWriteHostMeta(14, 0);
         return __ksNaN;
       }
-      const r = __ksDirectCall(fn, obj, n0, n1, n2);
+      const arg2 = tags === 1092 ? n2 : __ksIdToStr[n2 >>> 0];
+      const r = __ksDirectCall(fn, obj, n0, n1, arg2);
       if (typeof r === "number" && r === r) {
         __ksHostVal = undefined;
         return r;
@@ -4095,23 +4132,30 @@ function __ksBridgeTrapSet(target, key, val, recv) {
       if (mk !== undefined && (lease.flags[mk] & 128) !== 0) {
         if (typeof val === "number") {
           if (__ksProtoMethodLeaseCount !== 0) __ksInvalidateOtherLeases(handle);
-          __ksFlushBoaLeases();
+          if (__ksDirtyLeaseCount !== 0) __ksFlushDirtyLeases();
           const r =
             __ksShimSetNumId !== null
               ? __ksShimSetNumId(handle, mk, val)
               : __ksShimSetId(handle, mk, 4, val);
-          if (r === 2) throw ks_bridge_take_ret();
+          if (r === 2) {
+            if (__ksBoaLeaseLive) __ksFlushBoaLeases();
+            throw ks_bridge_take_ret();
+          }
+          const mem = getUint32ArrayMemory0();
+          const leaseFlags = mem[metaIdx + 4];
           if (r === 1) {
-            const mem = getUint32ArrayMemory0();
-            if ((mem[metaIdx + 4] & 1024) === 0) lease.flags[mk] = lease.flags[mk] & ~128;
+            if ((leaseFlags & 1024) === 0) lease.flags[mk] = lease.flags[mk] & ~128;
+            if ((leaseFlags & 32) === 0 && __ksBoaLeaseLive) __ksFlushBoaLeases();
+          } else if ((leaseFlags & 32) === 0 && __ksBoaLeaseLive) {
+            __ksFlushBoaLeases();
           }
           return r === 1;
         }
         if (typeof val === "string") {
           if (__ksProtoMethodLeaseCount !== 0) __ksInvalidateOtherLeases(handle);
-          if (__ksDirtyLeaseCount !== 0) __ksFlushBoaLeases();
+          if (__ksDirtyLeaseCount !== 0) __ksFlushDirtyLeases();
           const epochBefore = getUint32ArrayMemory0()[metaIdx + 6];
-          const sid = __ksStrToId.get(val);
+          const sid = __ksLastStr === val ? __ksLastStrId : __ksStrToId.get(val);
           let r;
           if (sid !== undefined) {
             r = __ksSetIdStrId(handle, mk, sid);
@@ -4132,7 +4176,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
               throw ks_bridge_take_ret();
             }
             if (r === 1 && (leaseFlags & 1024) !== 0) {
-              if (__ksBoaLeaseLive) __ksFlushBoaLeases();
+              if ((leaseFlags & 32) === 0 && __ksBoaLeaseLive) __ksFlushBoaLeases();
               return true;
             }
             if ((leaseFlags & 1024) === 0) lease.flags[mk] = lease.flags[mk] & ~128;
@@ -4358,7 +4402,7 @@ function __ksBridgeTrapHas(target, key) {
           lease.count += 1;
           if (lease.used !== null && lease.usedFlags === lease.flags &&
               lease.used.length < 32) {
-            lease.used.push(keyId);
+            lease.used[lease.used.length] = keyId;
           }
         }
         lease.flags[keyId] = found ? 32 : 64;
@@ -4516,7 +4560,7 @@ function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
             writeLease.count += 1;
             if (writeLease.used !== null && writeLease.usedFlags === writeLease.flags &&
                 writeLease.used.length < 32) {
-              writeLease.used.push(keyId);
+              writeLease.used[writeLease.used.length] = keyId;
             }
           }
           writeLease.flags[keyId] = 1 | (d.writable === true ? 4 : 0) | 8 | 16 | 32;
@@ -5233,7 +5277,8 @@ function __ks_v8_enum_snapshot(slot) {
       const id = __ksBoaKeyIds.get(k);
       if (id === undefined) {
         if (missing === null) missing = [];
-        missing.push(n, k);
+        missing[missing.length] = n;
+        missing[missing.length] = k;
         __ksKeysScratch[n] = 0;
       } else {
         __ksKeysScratch[n] = id;
