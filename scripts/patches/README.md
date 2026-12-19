@@ -11,6 +11,13 @@ git commit (author, date, subject, message body), so `git log` in the
 materialised tree reads like the crate's local history and each
 logical change is reviewable on its own.
 
+Five Boa crates (`boa_ast`, `boa_gc`, `boa_interner`, `boa_parser` and
+`boa_string`) are consolidated into a single squashed git-format patch per
+crate (`0001-*.patch`), so those series have no inter-patch conflicts. Each
+patch carries the upstream baseline plus the c20 general core optimizations;
+`boa_engine` remains multi-patch and will be consolidated the same way once
+its merge lands.
+
 Each patch carries its real author. Only the materialiser's own
 `vendor-base` commit and the committer field use the synthetic vendor
 identity.
@@ -189,7 +196,10 @@ One-line orientation (see each series' patches for the full why):
 - **boa_ast / boa_parser / boa_string / boa_interner / boa_gc / boa_engine** —
   load-bearing fixes for the eval-less runtime path (runtime eval always runs on boa),
   plus interpreter speed and memory work (each patch's message carries
-  its measurements).
+  its measurements). The five non-engine crates are one squashed patch each
+  (`0001-*.patch`): AST memory and analysis, GC slabs and minor GC, interner
+  lookups and pre-sizing, parser source and recursion fixes, and compact/SWAR
+  string ops. `boa_engine` stays multi-patch until its merge/squash lands.
 - **jpeg-encoder** — wasm SIMD128 color conversion and fused block
   sampling, DCT, quantization and zigzag, plus portable Huffman writer
   speedups, plus even-pixel-only chroma conversion on 4:2:0 rows, for
