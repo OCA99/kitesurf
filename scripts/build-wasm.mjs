@@ -1228,6 +1228,7 @@ const __ksDirtyLeases = __ksPrivSetNew();
 const __ksPlanBail = __ksObjectCreate(null);
 const __ksJsPlans = __ksPrivMapNew();
 const __ksJsCtorPlans = __ksPrivMapNew();
+let __ksCtorPlanGen = 1;
 let __ksExportCtorPlan = null;
 let __ksMaterializeCtor = null;
 let __ksPlanCtorActive = false;
@@ -1272,6 +1273,7 @@ function __ksClearBoaLeases() {
   __ksBoaLease.clear();
   __ksJsPlans.clear();
   __ksJsCtorPlans.clear();
+  __ksCtorPlanGen = (__ksCtorPlanGen + 1) | 0;
   if (__ksProtoMethodWrappers !== null) __ksProtoMethodWrappers.clear();
   __ksBoaLeaseInherited = false;
   __ksProtoMethodLeaseCount = 0;
@@ -2978,29 +2980,21 @@ function __ksTryExportCtorPlan(h) {
     __ksCtorPlanStore(h, 0);
     return;
   }
-  const proto = __ksLeaseProxy(plan.protoSlot);
-  let protoHandle = 0;
-  if (
-    proto !== undefined &&
-    proto !== null &&
-    (typeof proto === "object" || typeof proto === "function")
-  ) {
-    const ph = __ksOurV8.get(proto);
-    if (ph !== undefined && ph > 0) protoHandle = ph;
-  }
   const methodKeyIds = plan.methodKeyIds;
   const methodFnHandles = plan.methodFnHandles;
   const methodNames = plan.methodNames;
   const methodWrappers = [];
   const methodMap = __ksObjectCreate(null);
   for (let i = 0; i < methodKeyIds.length; i++) {
-    const w = __ksProtoMethodWrapper(methodFnHandles[i], protoHandle, methodNames[i]);
+    const w = __ksProtoMethodWrapper(methodFnHandles[i], 0, methodNames[i]);
     methodWrappers[i] = w;
     methodMap[methodKeyIds[i]] = w;
   }
   __ksCtorPlanStore(h, {
     ctorHandle: h,
     epoch: curEpoch,
+    planEpoch: plan.planEpoch,
+    ctorGen: __ksCtorPlanGen,
     plan,
     protoSlot: plan.protoSlot,
     methodKeyIds,
@@ -3008,6 +3002,14 @@ function __ksTryExportCtorPlan(h) {
     methodWrappers,
     methodMap,
   });
+}
+function __ksCtorPlanValid(cp) {
+  if (cp === null || cp === undefined) return false;
+  if (cp.ctorGen !== __ksCtorPlanGen) return false;
+  if (cp.epoch !== __ksLeaseEpochNow()) return false;
+  const base = __ksPlanBufIndex();
+  if (base < 0) return false;
+  return (getUint32ArrayMemory0()[base + 170] >>> 0) === cp.planEpoch;
 }
 function __ksCtorPlanExportAfter(h) {
   if (__ksDirtyLeaseCount === 0) __ksTryExportCtorPlan(h);
@@ -3542,7 +3544,7 @@ function __ksTryCtorPlanFast(h, a0, a1, a2, a3, a4, argc) {
   if (!__ksPlanCtorActive && __ksJsCtorPlans.size === 0) return __ksPlanBail;
   const p = __ksJsCtorPlans.get(h);
   if (typeof p === "object" && p !== null) {
-    if (p.epoch === __ksLeaseEpochNow()) {
+    if (__ksCtorPlanValid(p)) {
       return __ksConstructLazyInstance(p, a0, a1, a2, a3, a4, argc);
     }
     __ksJsCtorPlans.delete(h);
@@ -3824,6 +3826,7 @@ function __ksProtoMethodWrapper(fnHandle, recvHandle, name) {
   return fn;
 }
 function __ks_boa_lease_delete_key(handle, key) {
+  __ksCtorPlanGen = (__ksCtorPlanGen + 1) | 0;
   let safe = true;
   if (__ksBoaLease.size !== 0) {
     __ksBoaLease.forEach(function (other) {
@@ -5662,7 +5665,11 @@ function __ksBridgeTrapGet(target, key, recv) {
               return lm;
             }
           }
-        } else if (lease.lazyMethods !== null && lease.lazyMethods[lazyKeyId] !== undefined) {
+        } else if (
+          lease.lazyMethods !== null &&
+          lease.lazyMethods[lazyKeyId] !== undefined &&
+          __ksCtorPlanValid(lease.lazyCtor)
+        ) {
           return lease.lazyMethods[lazyKeyId];
         }
       }
@@ -6353,8 +6360,9 @@ function __ksBridgeTrapSet(target, key, val, recv) {
       if (r === 1 && leaseFlags !== 0 && mem[metaIdx + 6] === epochBefore) {
         if (__ksBoaLeaseInherited) __ksFlushBoaLeases();
         __ksLeaseRecord(handle, keyId, 1, val, leaseFlags);
-      } else if (r === 1 && leaseFlags === 0 && __ksBoaLeaseLive) {
-        __ksFlushBoaLeases();
+      } else if (r === 1 && leaseFlags === 0) {
+        __ksCtorPlanGen = (__ksCtorPlanGen + 1) | 0;
+        if (__ksBoaLeaseLive) __ksFlushBoaLeases();
       }
       return r === 1;
     }
@@ -6362,11 +6370,13 @@ function __ksBridgeTrapSet(target, key, val, recv) {
   const vt = typeof val === "number" ? 4 : __ksValTag(val);
   const vn = vt >= 10 && vt <= 13 ? __ksArgHandle : vt === 4 ? val : 0;
   if (keyId !== 0 && !inherited && !isNew && (vt <= 4 || vt === 10 || vt === 13)) {
+    __ksCtorPlanGen = (__ksCtorPlanGen + 1) | 0;
     __ksFlushBoaLeases();
     const r = __ksShimSetId(handle, keyId, vt, vn);
     if (r === 2) throw ks_bridge_take_ret();
     return r === 1;
   }
+  __ksCtorPlanGen = (__ksCtorPlanGen + 1) | 0;
   __ksFlushBoaLeases();
   if (__ksLazyLive !== 0) {
     __ksWireValue(target);
@@ -6406,7 +6416,8 @@ function __ksBridgeTrapHas(target, key) {
             lazyHit = true;
           } else if (
             lease.lazyMethods !== null &&
-            lease.lazyMethods[lazyKeyId] !== undefined
+            lease.lazyMethods[lazyKeyId] !== undefined &&
+            __ksCtorPlanValid(lease.lazyCtor)
           ) {
             lazyHit = true;
           }
@@ -6746,9 +6757,11 @@ function __ksBridgeTrapGetPrototypeOf(target) {
     }
   }
   if (handle !== undefined && !isFn && lease !== undefined && lease.handle < 0 &&
-      lease.lazyCtor !== null) {
+      __ksCtorPlanValid(lease.lazyCtor)) {
     const lazyProto = __ksLeaseProxy(lease.lazyCtor.protoSlot);
     if (lazyProto !== undefined) return lazyProto;
+    handle = __ksMaterializeLease(lease, undefined, target);
+  } else if (handle !== undefined && !isFn && lease !== undefined && lease.handle < 0) {
     handle = __ksMaterializeLease(lease, undefined, target);
   }
   if (handle !== undefined && !isFn) {

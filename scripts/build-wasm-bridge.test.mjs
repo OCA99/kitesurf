@@ -6001,13 +6001,14 @@ function writeSmallPlan(state, plan) {
 function writeCtorPlan(state, plan) {
   const base = state.planOffset >>> 2;
   const mem = state.memory;
+  const prevPlanEpoch = mem[base + 170] >>> 0;
   for (let i = 0; i < 172; i++) mem[base + i] = 0;
   const consts = plan.consts ?? [];
   const props = plan.props ?? [];
   const steps = plan.steps ?? [];
   const methods = plan.methods ?? [];
   mem[base] = ((plan.flags ?? 64) | 64) >>> 0;
-  mem[base + 170] = (plan.planEpoch ?? 1) >>> 0;
+  mem[base + 170] = (plan.planEpoch ?? (prevPlanEpoch || 1)) >>> 0;
   mem[base + 171] = (plan.mathImulOk ?? 1) >>> 0;
   mem[base + 1] = (((plan.regCount ?? 0) |
     (steps.length << 8) |
@@ -6997,4 +6998,17 @@ test("lazy class constructor plans construct in JS and materialize on escape", (
   assert.equal(materializeCalls, 3);
   assert.deepEqual(called, [5, 160, 0, realHandle]);
   assert.equal(env.__ksOurV8.get(inst3), realHandle);
+
+  const inst4 = constructDispatch.c2(ctorHandle, 4, 5);
+  assert.equal(typeof inst4, "object");
+  assert.equal(materializeCalls, 3);
+  const planBase = state.planOffset >>> 2;
+  state.memory[planBase + 170] = ((state.memory[planBase + 170] + 1) >>> 0) || 1;
+  const crossingsBeforePlanBump = constructCrossings;
+  assert.equal(constructDispatch.c2(ctorHandle, 1, 2), 123);
+  assert.equal(constructCrossings, crossingsBeforePlanBump + 1);
+  assert.equal(inst4.a, 4);
+  assert.equal(materializeCalls, 3);
+  Object.getPrototypeOf(inst4);
+  assert.equal(materializeCalls, 4);
 });
