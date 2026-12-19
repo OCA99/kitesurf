@@ -78,6 +78,7 @@ function loadBridgePreamble(options = {}) {
     "__ks_v8_get_id",
     "__ks_v8_get_id_direct",
     "__ks_v8_get_id_lease",
+    "__ks_v8_probe_fn_plan",
     "__ks_v8_index_snapshot",
     "__ks_v8_index_flush",
     "__ks_v8_ta_writeback",
@@ -7274,4 +7275,203 @@ test("Object.prototype prototype leases avoid WeakRef and expire on epoch bump",
   assert.equal(lease.protoIsObj, false);
   assert.equal(env.__ksBridgeTrapGetPrototypeOf(shell), otherProto);
   assert.equal(calls, 1);
+});
+
+test("v8 probe fn plan encodes plain method getter and setter once and caches ids", () => {
+  let state;
+  const loaded = loadBridgePreamble({
+    ascii: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_proxy_traps();
+  const planWords = state.planOffset >>> 2;
+  const proto = {
+    plain(x) {
+      return this.base + x;
+    },
+  };
+  const obj = Object.create(proto);
+  obj.base = 10;
+  env.__ks_v8_mirror_set(0, obj);
+  env.__ks_v8_key_set(1, "plain");
+  assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), -1);
+  const src = Function.prototype.toString.call(proto.plain);
+  const flag = state.memory[HOST_META_IDX + 4];
+  assert.equal(flag, src.length);
+  assert.equal(
+    new TextDecoder().decode(new Uint8Array(state.memory.buffer, state.stringOffset, flag)),
+    src,
+  );
+  assert.equal(state.memory[planWords + 172], 1);
+  state.memory[HOST_META_IDX + 4] = 0;
+  new Uint8Array(state.memory.buffer, state.stringOffset, src.length).fill(0x21);
+  assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
+  assert.equal(state.memory[HOST_META_IDX + 4], 0);
+
+  let stored = 4;
+  const accProto = {};
+  Object.defineProperty(accProto, "getterProp", {
+    configurable: true,
+    get() {
+      return this.base + stored;
+    },
+  });
+  Object.defineProperty(accProto, "setterProp", {
+    configurable: true,
+    set(v) {
+      stored = v;
+    },
+  });
+  const acc = Object.create(accProto);
+  env.__ks_v8_mirror_set(1, acc);
+  env.__ks_v8_key_set(2, "getterProp");
+  env.__ks_v8_key_set(3, "setterProp");
+  assert.equal(env.__ks_v8_probe_fn_plan(1, 2, 0), 0);
+  assert.equal(env.__ks_v8_probe_fn_plan(1, 2, 1), -2);
+  assert.equal(env.__ks_v8_probe_fn_plan(1, 2, 1), 2);
+  assert.equal(env.__ks_v8_probe_fn_plan(1, 3, 1), 0);
+  assert.equal(env.__ks_v8_probe_fn_plan(1, 3, 2), -3);
+  assert.equal(env.__ks_v8_probe_fn_plan(1, 3, 2), 3);
+  assert.equal(env.__ks_v8_probe_fn_plan(1, 2, 3), 0);
+
+  const wideProto = {
+    wide() {
+      return "é";
+    },
+  };
+  env.__ks_v8_mirror_set(2, Object.create(wideProto));
+  env.__ks_v8_key_set(4, "wide");
+  assert.equal(env.__ks_v8_probe_fn_plan(2, 4, 0), -4);
+  const wideSrc = Function.prototype.toString.call(wideProto.wide);
+  const wideFlag = state.memory[HOST_META_IDX + 4];
+  assert.equal(wideFlag, 0x8000 | wideSrc.length);
+  assert.deepEqual(
+    Array.from(new Uint16Array(state.memory.buffer, state.stringOffset, wideSrc.length)),
+    Array.from({ length: wideSrc.length }, (_, i) => wideSrc.charCodeAt(i)),
+  );
+});
+
+test("v8 probe fn plan syncs String.prototype.slice freshness without invoking getters", () => {
+  let state;
+  const loaded = loadBridgePreamble({
+    ascii: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_proxy_traps();
+  const okWord = (state.planOffset >>> 2) + 172;
+  const obj = { ping() { return 1; } };
+  env.__ks_v8_mirror_set(0, obj);
+  env.__ks_v8_key_set(1, "ping");
+  const origDesc = Object.getOwnPropertyDescriptor(String.prototype, "slice");
+  let getterCalls = 0;
+  try {
+    assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), -1);
+    assert.equal(state.memory[okWord], 1);
+    String.prototype.slice = function slice() { return ""; };
+    assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
+    assert.equal(state.memory[okWord], 0);
+    Object.defineProperty(String.prototype, "slice", {
+      configurable: true,
+      get() {
+        getterCalls += 1;
+        throw new Error("slice getter");
+      },
+    });
+    assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
+    assert.equal(state.memory[okWord], 0);
+    assert.equal(getterCalls, 0);
+    Object.defineProperty(String.prototype, "slice", origDesc);
+    assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
+    assert.equal(state.memory[okWord], 1);
+  } finally {
+    Object.defineProperty(String.prototype, "slice", origDesc);
+  }
+});
+
+test("v8 probe fn plan rejects proxies, proxy prototypes, async, generators and getters", () => {
+  const originalDesc = Object.getOwnPropertyDescriptor(globalThis, "Proxy");
+  let state;
+  const loaded = loadBridgePreamble({
+    ascii: true,
+    keepProxy: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_proxy_traps();
+  let traps = 0;
+  try {
+    const real = { method() { return 1; } };
+    const proxy = new Proxy(real, {
+      get(t, k, r) {
+        traps += 1;
+        return Reflect.get(t, k, r);
+      },
+      getOwnPropertyDescriptor(t, k) {
+        traps += 1;
+        return Reflect.getOwnPropertyDescriptor(t, k);
+      },
+      getPrototypeOf(t) {
+        traps += 1;
+        return Reflect.getPrototypeOf(t);
+      },
+    });
+    env.__ks_v8_mirror_set(0, proxy);
+    env.__ks_v8_key_set(1, "method");
+    assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 0);
+    assert.equal(traps, 0);
+
+    const child = Object.create(proxy);
+    env.__ks_v8_mirror_set(1, child);
+    assert.equal(env.__ks_v8_probe_fn_plan(1, 1, 0), 0);
+    assert.equal(traps, 0);
+
+    const proxyFn = new Proxy(function target() { return 1; }, {
+      getPrototypeOf(t) {
+        traps += 1;
+        return Reflect.getPrototypeOf(t);
+      },
+    });
+    const holder = { proxyFn };
+    env.__ks_v8_mirror_set(2, holder);
+    env.__ks_v8_key_set(2, "proxyFn");
+    assert.equal(env.__ks_v8_probe_fn_plan(2, 2, 0), 0);
+    assert.equal(traps, 0);
+
+    const asyncHolder = { run: async function run() { return 1; } };
+    env.__ks_v8_mirror_set(3, asyncHolder);
+    env.__ks_v8_key_set(3, "run");
+    assert.equal(env.__ks_v8_probe_fn_plan(3, 3, 0), 0);
+
+    const genHolder = { steps: function* steps() { yield 1; } };
+    env.__ks_v8_mirror_set(4, genHolder);
+    env.__ks_v8_key_set(4, "steps");
+    assert.equal(env.__ks_v8_probe_fn_plan(4, 4, 0), 0);
+
+    let getterCalls = 0;
+    const getterHolder = {};
+    Object.defineProperty(getterHolder, "backed", {
+      configurable: true,
+      get() {
+        getterCalls += 1;
+        return function backed() { return 2; };
+      },
+    });
+    env.__ks_v8_mirror_set(5, getterHolder);
+    env.__ks_v8_key_set(5, "backed");
+    assert.equal(env.__ks_v8_probe_fn_plan(5, 5, 0), 0);
+    assert.equal(getterCalls, 0);
+
+    const dataHolder = { data: function data() { return 3; } };
+    env.__ks_v8_mirror_set(6, dataHolder);
+    env.__ks_v8_key_set(6, "data");
+    assert.equal(env.__ks_v8_probe_fn_plan(6, 6, 1), 0);
+    assert.equal(env.__ks_v8_probe_fn_plan(6, 6, 2), 0);
+  } finally {
+    if (originalDesc) Reflect.defineProperty(globalThis, "Proxy", originalDesc);
+  }
 });

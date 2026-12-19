@@ -821,6 +821,11 @@ const __ksShellLease = __ksSymbolCtor("ksLease");
 const __ksShellSelf = __ksSymbolCtor("ksSelf");
 const __ksFnProto = Function.prototype;
 const __ksFnHasInstance = __ksFnProto[__ksSymbolHasInstance];
+const __ksFnToString = __ksFnProto.toString;
+const __ksStringProto = String.prototype;
+const __ksOrigStrSlice = __ksStringProto.slice;
+const __ksV8FnPlanId = new WeakMap();
+let __ksV8PlanSeq = 0;
 function __ks_bridge_set_intrinsic_protos(protos) {
   __ksIntrinsicProtos = protos;
   if (protos !== null && typeof protos === "object") {
@@ -4716,6 +4721,86 @@ function __ks_v8_get_id_direct(slot, keyId) {
   } catch (e) {
     return __ksThrowRet(e);
   }
+}
+// Rejects untracked objects when proxy tracking is unavailable; never runs traps.
+function __ksIsProxy(v) {
+  if (!__ksProxyTrackingActive) return true;
+  return __ksTrackedProxies.has(v);
+}
+function __ks_v8_probe_fn_plan(slot, keyId, mode) {
+  slot = slot >>> 0;
+  keyId = keyId >>> 0;
+  mode = mode >>> 0;
+  const obj = __ksV8Mirror[slot];
+  if (
+    obj === undefined ||
+    obj === null ||
+    (typeof obj !== "object" && typeof obj !== "function")
+  ) {
+    return 0;
+  }
+  if (__ksIsProxy(obj)) return 0;
+  const key = __ksBoaKeys[keyId];
+  if (key === undefined) return 0;
+  let cur = obj;
+  let d = undefined;
+  for (let depth = 0; depth < 8 && cur !== null; depth++) {
+    if (__ksIsProxy(cur)) return 0;
+    d = __ksReflectGopd(cur, key);
+    if (d !== undefined) break;
+    cur = __ksReflectGetProto(cur);
+  }
+  if (d === undefined) return 0;
+  let fn;
+  if (mode === 0) {
+    if (!__ksHasOwnFn(d, "value") || typeof d.value !== "function") return 0;
+    fn = d.value;
+  } else if (mode === 1) {
+    if (__ksHasOwnFn(d, "value") || typeof d.get !== "function") return 0;
+    fn = d.get;
+  } else if (mode === 2) {
+    if (__ksHasOwnFn(d, "value") || typeof d.set !== "function") return 0;
+    fn = d.set;
+  } else {
+    return 0;
+  }
+  const pb = __ksPlanBufIndex();
+  if (pb >= 0) {
+    const sd = __ksReflectGopd(__ksStringProto, "slice");
+    const ok =
+      sd !== undefined && __ksHasOwnFn(sd, "value") && sd.value === __ksOrigStrSlice ? 1 : 0;
+    getUint32ArrayMemory0()[pb + 172] = ok;
+  }
+  const cached = __ksDirectCall(__ksWmGet, __ksV8FnPlanId, fn);
+  if (cached !== undefined) return cached | 0;
+  if (__ksIsProxy(fn) || __ksReflectGetProto(fn) !== __ksFnProto) {
+    __ksDirectCall(__ksWmSet, __ksV8FnPlanId, fn, 0);
+    return 0;
+  }
+  let src;
+  try {
+    src = __ksDirectCall(__ksFnToString, fn);
+  } catch (e) {
+    __ksDirectCall(__ksWmSet, __ksV8FnPlanId, fn, 0);
+    return 0;
+  }
+  if (typeof src !== "string" || src.length === 0 || src.length > 512) {
+    __ksDirectCall(__ksWmSet, __ksV8FnPlanId, fn, 0);
+    return 0;
+  }
+  if (__ksV8PlanSeq >= 64) return 0;
+  let flag = __ksEncodeAscii(src, 0);
+  if (flag === 0) {
+    if (!__ksRefreshStrBuf() || __ksStrBufU16 === null) return 0;
+    const units = __ksStrBufU16;
+    for (let i = 0; i < src.length; i++) units[i] = __ksStrCharCodeAt(src, i);
+    flag = 0x8000 | src.length;
+  }
+  const metaIdx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
+  getUint32ArrayMemory0()[metaIdx + 4] = flag >>> 0;
+  const id = ++__ksV8PlanSeq;
+  __ksDirectCall(__ksWmSet, __ksV8FnPlanId, fn, id);
+  return -id;
 }
 function __ks_v8_get_idx(slot, idx) {
   slot = slot >>> 0;
@@ -8900,6 +8985,7 @@ console.log("[build-wasm] post-pass: direct Boa bridge imports");
       "__ks_v8_get_id",
       "__ks_v8_get_id_direct",
       "__ks_v8_get_id_lease",
+      "__ks_v8_probe_fn_plan",
       "__ks_v8_index_snapshot",
       "__ks_v8_index_flush",
       "__ks_v8_ta_writeback",

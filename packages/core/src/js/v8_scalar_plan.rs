@@ -139,7 +139,6 @@ pub(crate) struct V8ScalarPlan {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)]
 pub(crate) enum V8PlanExec {
     Value(BoaValue),
     Throw(JsError),
@@ -154,7 +153,6 @@ pub(crate) trait V8PlanHost {
     fn str_slice_pristine(&self) -> bool;
 }
 
-#[allow(dead_code)]
 pub(crate) fn compile_v8_scalar_plan(src: &str) -> Option<V8ScalarPlan> {
     if src.len() > MAX_SRC_LEN {
         return None;
@@ -168,7 +166,6 @@ pub(crate) fn compile_v8_scalar_plan(src: &str) -> Option<V8ScalarPlan> {
     Some(plan)
 }
 
-#[allow(dead_code)]
 pub(crate) fn exec_v8_scalar_plan<H: V8PlanHost>(
     plan: &V8ScalarPlan,
     args: &[BoaValue],
@@ -1916,7 +1913,7 @@ mod tests {
     fn value_of(exec: V8PlanExec) -> BoaValue {
         match exec {
             V8PlanExec::Value(value) => value,
-            V8PlanExec::Throw(_) => panic!("expected value, got throw"),
+            V8PlanExec::Throw(error) => panic!("expected value, got throw: {error}"),
             V8PlanExec::Bail => panic!("expected value, got bail"),
         }
     }
