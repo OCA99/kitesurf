@@ -80,6 +80,7 @@ function loadBridgePreamble(options = {}) {
     "__ks_v8_get_id_lease",
     "__ks_v8_probe_fn_plan",
     "__ks_v8_revalidate_slot",
+    "__ks_v8_flush_dirty_batch",
     "__ks_v8_index_snapshot",
     "__ks_v8_index_flush",
     "__ks_v8_ta_writeback",
@@ -7478,11 +7479,11 @@ test("v8 probe fn plan rejects proxies, proxy prototypes, async, generators and 
   }
 });
 
-function writeRevalidateBuf(state, binds, props) {
+function writeRevalidateBuf(state, binds, props, needSlice = false) {
   const base = state.planOffset >>> 2;
   const mem = state.memory;
   for (let i = 0; i < 24; i++) mem[base + i] = 0;
-  mem[base] = binds.length;
+  mem[base] = (binds.length | (needSlice ? 0x100 : 0)) >>> 0;
   mem[base + 1] = props.length;
   for (let i = 0; i < binds.length; i++) {
     const b = base + 2 + i * 3;
@@ -7535,6 +7536,7 @@ test("v8 revalidate slot validates methods/getters/setters and packs primitive o
       [4, 0, 7],
     ],
     [5, 6],
+    true,
   );
   assert.equal(env.__ks_v8_revalidate_slot(7), 0x3f);
   assert.equal(state.memory[base + 172], 1);
@@ -7649,4 +7651,144 @@ test("v8 revalidate slot skips accessor, inherited and non-primitive props witho
   assert.equal(getterCalls, 0);
   assert.equal(state.memory[goodBase + 16], 0);
   assert.equal(state.memory[goodBase + 20] & 0xff, 4);
+});
+
+function writeDirtyBatch(state, entries) {
+  const base = state.planOffset >>> 2;
+  const mem = state.memory;
+  const f64 = new Float64Array(1);
+  const u32 = new Uint32Array(f64.buffer);
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const off = base + i * 5;
+    mem[off] = e.slot >>> 0;
+    mem[off + 1] = e.key >>> 0;
+    mem[off + 2] = e.tag >>> 0;
+    if (e.tag === 4) {
+      f64[0] = e.value;
+      mem[off + 3] = u32[0];
+      mem[off + 4] = u32[1];
+    } else {
+      mem[off + 3] = (e.lo ?? 0) >>> 0;
+      mem[off + 4] = (e.hi ?? 0) >>> 0;
+    }
+  }
+  return base;
+}
+
+test("v8 dirty batch flushes scalars and reports write failures and throws", () => {
+  const { env, state } = loadPlanEnv();
+  const a = {};
+  const b = {};
+  const c = {};
+  env.__ks_v8_mirror_set(1, a);
+  env.__ks_v8_mirror_set(2, b);
+  env.__ks_v8_mirror_set(3, c);
+  env.__ks_v8_key_set(1, "num");
+  env.__ks_v8_key_set(2, "flag");
+  env.__ks_v8_key_set(3, "nil");
+  env.__ks_v8_key_set(4, "undef");
+  env.__ks_v8_key_set(5, "str");
+  env.__ks_v8_str_set(7, "cached value");
+  writeDirtyBatch(state, [
+    { slot: 1, key: 1, tag: 4, value: 42.5 },
+    { slot: 2, key: 2, tag: 3 },
+    { slot: 2, key: 3, tag: 1 },
+    { slot: 3, key: 4, tag: 0 },
+    { slot: 1, key: 5, tag: 5, lo: 7 },
+  ]);
+  assert.equal(env.__ks_v8_flush_dirty_batch(5), 1);
+  assert.equal(a.num, 42.5);
+  assert.equal(a.str, "cached value");
+  assert.equal(b.flag, true);
+  assert.equal(b.nil, null);
+  assert.equal("undef" in c, true);
+  assert.equal(c.undef, undefined);
+  assert.equal(env.__ks_v8_flush_dirty_batch(0), 1);
+
+  const ro = {};
+  env.__ks_v8_mirror_set(4, ro);
+  env.__ks_v8_key_set(6, "ro");
+  Object.defineProperty(ro, "ro", { value: 1, writable: false, configurable: true });
+  writeDirtyBatch(state, [{ slot: 4, key: 6, tag: 4, value: 9 }]);
+  assert.equal(env.__ks_v8_flush_dirty_batch(1), 0);
+  assert.equal(ro.ro, 1);
+
+  const boom = new Error("dirty set");
+  const thrower = {};
+  env.__ks_v8_mirror_set(5, thrower);
+  env.__ks_v8_key_set(7, "bad");
+  Object.defineProperty(thrower, "bad", {
+    configurable: true,
+    set() {
+      throw boom;
+    },
+  });
+  writeDirtyBatch(state, [{ slot: 5, key: 7, tag: 4, value: 3 }]);
+  assert.equal(env.__ks_v8_flush_dirty_batch(1), 2);
+  assert.equal(env.__ks_host_take_val(), boom);
+});
+
+test("v8 revalidate slot gates slice check and dedupes shared-key descriptors", () => {
+  const origGopd = Reflect.getOwnPropertyDescriptor;
+  let nextReads = 0;
+  Reflect.getOwnPropertyDescriptor = function (obj, key) {
+    if (key === "next") nextReads += 1;
+    return origGopd(obj, key);
+  };
+  let env;
+  let state;
+  try {
+    ({ env, state } = loadPlanEnv());
+  } finally {
+    Reflect.getOwnPropertyDescriptor = origGopd;
+  }
+  let getCalls = 0;
+  let setCalls = 0;
+  const fnGet = function getNext() {
+    getCalls += 1;
+    return 1;
+  };
+  const fnSet = function setNext(v) {
+    setCalls += 1;
+  };
+  env.__ksV8FnPlanId.set(fnGet, 4);
+  env.__ksV8FnPlanId.set(fnSet, 5);
+  const obj = {};
+  Object.defineProperty(obj, "next", {
+    configurable: true,
+    enumerable: true,
+    get: fnGet,
+    set: fnSet,
+  });
+  env.__ks_v8_mirror_set(7, obj);
+  env.__ks_v8_key_set(1, "next");
+  const okWord = (state.planOffset >>> 2) + 172;
+
+  writeRevalidateBuf(state, [[1, 1, 4], [1, 2, 5]], [], false);
+  state.memory[okWord] = 7;
+  assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
+  assert.equal(state.memory[okWord], 7);
+  assert.equal(nextReads, 1);
+
+  writeRevalidateBuf(state, [[1, 1, 4], [1, 2, 5]], [], true);
+  state.memory[okWord] = 7;
+  assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
+  assert.equal(state.memory[okWord], 1);
+  assert.equal(nextReads, 2);
+  assert.equal(getCalls, 0);
+  assert.equal(setCalls, 0);
+
+  const origSlice = Object.getOwnPropertyDescriptor(String.prototype, "slice");
+  try {
+    String.prototype.slice = function slice() { return ""; };
+    state.memory[okWord] = 7;
+    assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
+    assert.equal(state.memory[okWord], 0);
+    assert.equal(nextReads, 3);
+    assert.equal(getCalls, 0);
+    assert.equal(setCalls, 0);
+  } finally {
+    Object.defineProperty(String.prototype, "slice", origSlice);
+  }
 });

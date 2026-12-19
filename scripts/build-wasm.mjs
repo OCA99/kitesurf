@@ -4808,12 +4808,16 @@ function __ks_v8_revalidate_slot(slot) {
   if (pb < 0) return 0;
   const mem = getUint32ArrayMemory0();
   if (pb + 172 >= mem.length) return 0;
-  const sd = __ksReflectGopd(__ksStringProto, "slice");
-  mem[pb + 172] =
-    sd !== undefined && __ksHasOwnFn(sd, "value") && sd.value === __ksOrigStrSlice ? 1 : 0;
-  const bindCount = mem[pb] >>> 0;
+  const rawBind = mem[pb] >>> 0;
+  const needSlice = (rawBind & 0x100) !== 0;
+  const bindCount = rawBind & 0xff;
   const propCount = mem[pb + 1] >>> 0;
   if (bindCount < 2 || bindCount > 4 || propCount > 2) return 0;
+  if (needSlice) {
+    const sd = __ksReflectGopd(__ksStringProto, "slice");
+    mem[pb + 172] =
+      sd !== undefined && __ksHasOwnFn(sd, "value") && sd.value === __ksOrigStrSlice ? 1 : 0;
+  }
   const obj = __ksV8Mirror[slot];
   if (
     obj === undefined ||
@@ -4824,13 +4828,21 @@ function __ks_v8_revalidate_slot(slot) {
   }
   if (__ksIsProxy(obj)) return 0;
   let proto = __ksReflectGetProto(obj);
-  for (let depth = 0; proto !== null; depth++) {
-    if (depth >= 32) return 0;
-    if (typeof proto !== "object" && typeof proto !== "function") return 0;
-    if (__ksIsProxy(proto)) return 0;
-    proto = __ksReflectGetProto(proto);
+  if (proto !== null) {
+    if (proto === __ksObjectProto) {
+      if (__ksChainUnsafe.has(__ksObjectProto)) return 0;
+    } else {
+      for (let depth = 0; proto !== null; depth++) {
+        if (depth >= 32) return 0;
+        if (typeof proto !== "object" && typeof proto !== "function") return 0;
+        if (__ksIsProxy(proto)) return 0;
+        proto = __ksReflectGetProto(proto);
+      }
+    }
   }
   let mask = 0;
+  let lastKeyId = -1;
+  let lastDesc = undefined;
   for (let i = 0; i < bindCount; i++) {
     const base = pb + 2 + i * 3;
     const keyId = mem[base] >>> 0;
@@ -4839,12 +4851,19 @@ function __ks_v8_revalidate_slot(slot) {
     if (planId === 0) continue;
     const key = __ksBoaKeys[keyId];
     if (key === undefined) continue;
-    let cur = obj;
-    let d = undefined;
-    for (let depth = 0; depth < 8 && cur !== null; depth++) {
-      d = __ksReflectGopd(cur, key);
-      if (d !== undefined) break;
-      cur = __ksReflectGetProto(cur);
+    let d;
+    if (keyId === lastKeyId) {
+      d = lastDesc;
+    } else {
+      let cur = obj;
+      d = undefined;
+      for (let depth = 0; depth < 8 && cur !== null; depth++) {
+        d = __ksReflectGopd(cur, key);
+        if (d !== undefined) break;
+        cur = __ksReflectGetProto(cur);
+      }
+      lastKeyId = keyId;
+      lastDesc = d;
     }
     if (d === undefined) continue;
     let fn;
@@ -4894,6 +4913,44 @@ function __ks_v8_revalidate_slot(slot) {
     mask |= 1 << (4 + j);
   }
   return mask >>> 0;
+}
+// Zero-probe scalar dirty writeback for up to 8 own writable data leases.
+function __ks_v8_flush_dirty_batch(count) {
+  count = count >>> 0;
+  const pb = __ksPlanBufIndex();
+  if (pb < 0) return 0;
+  const mem = getUint32ArrayMemory0();
+  if (count > 8 || pb + count * 5 > mem.length) return 0;
+  try {
+    let ok = 1;
+    for (let i = 0; i < count; i++) {
+      const base = pb + i * 5;
+      const slot = mem[base] >>> 0;
+      const keyId = mem[base + 1] >>> 0;
+      const tag = mem[base + 2] >>> 0;
+      const lo = mem[base + 3] >>> 0;
+      const hi = mem[base + 4] >>> 0;
+      let val;
+      if (tag === 0) val = undefined;
+      else if (tag === 1) val = null;
+      else if (tag === 2) val = false;
+      else if (tag === 3) val = true;
+      else if (tag === 4) {
+        __ksF64Words[0] = lo;
+        __ksF64Words[1] = hi;
+        val = __ksF64Bits[0];
+      } else if (tag === 5) {
+        val = __ksIdToStr[lo];
+      } else {
+        ok = 0;
+        continue;
+      }
+      if (!__ksReflectSet(__ksV8Mirror[slot], __ksBoaKeys[keyId], val)) ok = 0;
+    }
+    return ok;
+  } catch (e) {
+    return __ksThrowSet(e);
+  }
 }
 function __ks_v8_get_idx(slot, idx) {
   slot = slot >>> 0;
@@ -5217,16 +5274,12 @@ function __ks_v8_set_id_direct(slot, keyId, tag, num) {
   __ksRecentDirectCall = true;
   __ksHostVal = undefined;
   try {
-    const obj = __ksV8Mirror[slot];
-    const key = __ksBoaKeys[keyId];
     const value =
       tag === 4 ? num : tag === 15 ? __ksIdToStr[num] : __ksSetVal(tag, num);
-    const probe = __ksV8SetProbe(obj, key);
-    const ran = (probe & 1) !== 0;
-    const ok = __ksReflectSet(obj, key, value) ? 1 : 0;
+    const ok = __ksReflectSet(__ksV8Mirror[slot], __ksBoaKeys[keyId], value) ? 1 : 0;
     const meta = __ksMetaIdx();
     const mem = getUint32ArrayMemory0();
-    mem[meta + 4] = ran ? 1 : 0;
+    mem[meta + 4] = 1;
     mem[meta + 8] = 0;
     return ok;
   } catch (e) {
@@ -5236,14 +5289,14 @@ function __ks_v8_set_id_direct(slot, keyId, tag, num) {
 function __ksSetStringDirect(slot, keyId, value) {
   __ksHostVal = undefined;
   try {
-    const obj = __ksV8Mirror[slot >>> 0];
-    const key = __ksBoaKeys[keyId >>> 0];
-    const probe = __ksV8SetProbe(obj, key);
-    const ran = (probe & 1) !== 0;
-    const ok = __ksReflectSet(obj, key, value) ? 1 : 0;
+    const ok = __ksReflectSet(
+      __ksV8Mirror[slot >>> 0],
+      __ksBoaKeys[keyId >>> 0],
+      value,
+    ) ? 1 : 0;
     const meta = __ksMetaIdx();
     const mem = getUint32ArrayMemory0();
-    mem[meta + 4] = ran ? 1 : 0;
+    mem[meta + 4] = 1;
     mem[meta + 8] = 0;
     return ok;
   } catch (e) {
@@ -9084,6 +9137,7 @@ console.log("[build-wasm] post-pass: direct Boa bridge imports");
       "__ks_v8_get_id_lease",
       "__ks_v8_probe_fn_plan",
       "__ks_v8_revalidate_slot",
+      "__ks_v8_flush_dirty_batch",
       "__ks_v8_index_snapshot",
       "__ks_v8_index_flush",
       "__ks_v8_ta_writeback",

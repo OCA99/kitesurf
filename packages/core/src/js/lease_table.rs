@@ -36,6 +36,7 @@ const TAG_RECORDED: u8 = 0x20;
 
 const NEG_LEASE_SLOTS: usize = 256;
 const NEG_LEASE_KEYS: usize = 8;
+const _: () = assert!(NEG_LEASE_KEYS == 8);
 
 #[derive(Clone, Copy)]
 struct NegLeaseSlot {
@@ -43,7 +44,8 @@ struct NegLeaseSlot {
     epoch: u32,
     neg_obj: bool,
     len: u8,
-    keys: [u32; 8],
+    plan_rejected: u8,
+    keys: [u32; NEG_LEASE_KEYS],
 }
 
 impl NegLeaseSlot {
@@ -52,7 +54,8 @@ impl NegLeaseSlot {
         epoch: 0,
         neg_obj: false,
         len: 0,
-        keys: [0; 8],
+        plan_rejected: 0,
+        keys: [0; NEG_LEASE_KEYS],
     };
 }
 
@@ -84,6 +87,46 @@ impl NegLeaseTable {
             && (bucket.neg_obj || bucket.keys[..usize::from(bucket.len)].contains(&key_id))
     }
 
+    pub(crate) fn lookup_negative_state(&self, slot: u32, key_id: u32, epoch: u32) -> u8 {
+        if epoch == 0 {
+            return 0;
+        }
+        let bucket = &self.slots[Self::bucket(slot)];
+        if bucket.slot != slot || bucket.epoch != epoch {
+            return 0;
+        }
+        if bucket.neg_obj {
+            return if bucket.plan_rejected != 0 { 2 } else { 1 };
+        }
+        let len = usize::from(bucket.len);
+        let Some(i) = bucket.keys[..len].iter().position(|&k| k == key_id) else {
+            return 0;
+        };
+        if bucket.plan_rejected & (1u8 << i) != 0 {
+            2
+        } else {
+            1
+        }
+    }
+
+    pub(crate) fn mark_negative_plan_rejected(&mut self, slot: u32, key_id: u32, epoch: u32) {
+        if epoch == 0 {
+            return;
+        }
+        let bucket = &mut self.slots[Self::bucket(slot)];
+        if bucket.slot != slot || bucket.epoch != epoch {
+            return;
+        }
+        if bucket.neg_obj {
+            bucket.plan_rejected = 0xff;
+            return;
+        }
+        let len = usize::from(bucket.len);
+        if let Some(i) = bucket.keys[..len].iter().position(|&k| k == key_id) {
+            bucket.plan_rejected |= 1u8 << i;
+        }
+    }
+
     pub(crate) fn record(&mut self, slot: u32, key_id: u32, epoch: u32, obj_ineligible: bool) {
         if epoch == 0 {
             return;
@@ -94,16 +137,21 @@ impl NegLeaseTable {
             bucket.epoch = epoch;
             bucket.neg_obj = false;
             bucket.len = 0;
+            bucket.plan_rejected = 0;
         }
         if obj_ineligible {
             bucket.neg_obj = true;
             bucket.len = 0;
+            bucket.plan_rejected = 0;
         } else if !bucket.neg_obj && !bucket.keys[..usize::from(bucket.len)].contains(&key_id) {
             if usize::from(bucket.len) >= NEG_LEASE_KEYS {
                 bucket.neg_obj = true;
                 bucket.len = 0;
+                bucket.plan_rejected = 0;
             } else {
-                bucket.keys[usize::from(bucket.len)] = key_id;
+                let i = usize::from(bucket.len);
+                bucket.keys[i] = key_id;
+                bucket.plan_rejected &= !(1u8 << i);
                 bucket.len += 1;
             }
         }
@@ -127,7 +175,13 @@ impl NegLeaseTable {
         }
         let len = usize::from(bucket.len);
         if let Some(i) = bucket.keys[..len].iter().position(|&k| k == key_id) {
-            bucket.keys[i] = bucket.keys[len - 1];
+            let last = len - 1;
+            let last_bit = (bucket.plan_rejected >> last) & 1;
+            bucket.plan_rejected &= !(1u8 << i) & !(1u8 << last);
+            if last_bit != 0 {
+                bucket.plan_rejected |= 1u8 << i;
+            }
+            bucket.keys[i] = bucket.keys[last];
             bucket.len -= 1;
         }
     }
@@ -1025,6 +1079,40 @@ impl PropLeaseTable {
         out
     }
 
+    // Small scalar-only dirty writes take the stack batch; anything else uses take_dirty.
+    pub(crate) fn take_dirty_batch(
+        &self,
+        out: &mut [(u32, u32, LeaseVal); 8],
+    ) -> Option<usize> {
+        let mut dirty = self.dirty.borrow_mut();
+        if dirty.len() > out.len() {
+            return None;
+        }
+        for &idx in dirty.iter() {
+            let e = &self.entries[usize::from(idx)];
+            let raw = e.raw_flags();
+            // The batch wire only encodes 0..=5; OBJ/FN/BOA_STR use the fallback.
+            if e.key_id() != 0 && raw & PROP_FLAG_DIRTY != 0 && e.value_tag() > LV_STR {
+                return None;
+            }
+        }
+        let mut n = 0usize;
+        for &idx in dirty.iter() {
+            let e = &self.entries[usize::from(idx)];
+            let raw = e.raw_flags();
+            let cleaned = raw & !PROP_FLAG_LISTED;
+            if e.key_id() == 0 || raw & PROP_FLAG_DIRTY == 0 {
+                e.set_flags(cleaned);
+                continue;
+            }
+            e.set_flags(cleaned & !(PROP_FLAG_DIRTY | PROP_FLAG_NEW));
+            out[n] = (e.slot(), e.key_id(), e.val());
+            n += 1;
+        }
+        dirty.clear();
+        Some(n)
+    }
+
     // Recorded entries never read before invalidation become one-shot negatives.
     pub(crate) fn recorded_unhit(&self, epoch: u32) -> Vec<(u32, u32)> {
         let recorded = {
@@ -1597,5 +1685,129 @@ mod tests {
             inherited.try_set_scalar(1, 6, num(9), 1, || false),
             None
         );
+    }
+
+    #[test]
+    fn dirty_batch_takes_small_scalars_and_falls_back_for_large_or_special() {
+        let mut table = PropLeaseTable::new();
+        record_plain(&mut table, 1, 1, 0, 1);
+        record_plain(&mut table, 2, 2, 0, 1);
+        assert_eq!(table.update(1, 1, num(10), 1), Some(true));
+        assert_eq!(table.update(2, 2, num(20), 1), Some(true));
+        let mut out = [(0, 0, num(0)); 8];
+        assert_eq!(table.take_dirty_batch(&mut out), Some(2));
+        assert_eq!(out[0], (1, 1, num(10)));
+        assert_eq!(out[1], (2, 2, num(20)));
+        assert!(table.take_dirty().is_empty());
+        assert!(!table.has_dirty_key(1, 1));
+        assert!(table.lookup(1, 1, 1).is_some());
+
+        table.record(3, 3, ALL_FLAGS, num(0), 1, 0, 0, 3);
+        assert_eq!(
+            table.update(
+                3,
+                3,
+                LeaseVal {
+                    tag: LV_BOA_STR,
+                    aux: 0,
+                    bits: 0,
+                },
+                1,
+            ),
+            Some(true)
+        );
+        assert_eq!(table.take_dirty_batch(&mut out), None);
+        assert_eq!(table.take_dirty().len(), 1);
+        assert_eq!(table.take_dirty_batch(&mut out), Some(0));
+
+        table.record(4, 4, ALL_FLAGS, num(0), 1, 0, 0, 4);
+        assert_eq!(
+            table.update(
+                4,
+                4,
+                LeaseVal {
+                    tag: LV_OBJ,
+                    aux: 1,
+                    bits: 2,
+                },
+                1,
+            ),
+            Some(true)
+        );
+        assert_eq!(table.take_dirty_batch(&mut out), None);
+        assert_eq!(table.take_dirty().len(), 1);
+
+        let mut keys = Vec::new();
+        let mut bases = std::collections::HashSet::new();
+        let mut key = 1u32;
+        while keys.len() < 9 {
+            if bases.insert(PropLeaseTable::set_base(5, key)) {
+                keys.push(key);
+            }
+            key += 1;
+        }
+        for &k in keys.iter() {
+            record_plain(&mut table, 5, k, 0, 1);
+            assert_eq!(table.update(5, k, num(u64::from(k)), 1), Some(true));
+        }
+        assert_eq!(table.take_dirty_batch(&mut out), None);
+        assert_eq!(table.take_dirty().len(), 9);
+    }
+
+    #[test]
+    fn negative_lease_state_tracks_plan_rejection_and_clears_on_reuse() {
+        let mut table = NegLeaseTable::new();
+        table.record(7, 1, 1, false);
+        table.record(7, 2, 1, false);
+        assert_eq!(table.lookup_negative_state(7, 1, 1), 1);
+        assert_eq!(table.lookup_negative_state(7, 2, 1), 1);
+        assert_eq!(table.lookup_negative_state(7, 3, 1), 0);
+        assert_eq!(table.lookup_negative_state(7, 1, 0), 0);
+        assert_eq!(table.lookup_negative_state(7, 1, 2), 0);
+        table.mark_negative_plan_rejected(7, 2, 1);
+        assert_eq!(table.lookup_negative_state(7, 1, 1), 1);
+        assert_eq!(table.lookup_negative_state(7, 2, 1), 2);
+        table.clear_key(7, 1);
+        assert_eq!(table.lookup_negative_state(7, 1, 1), 0);
+        assert_eq!(table.lookup_negative_state(7, 2, 1), 2);
+        table.record(7, 3, 1, false);
+        assert_eq!(table.lookup_negative_state(7, 3, 1), 1);
+        table.clear_key(7, 3);
+        assert_eq!(table.lookup_negative_state(7, 2, 1), 2);
+        table.clear_key(7, 2);
+        assert_eq!(table.lookup_negative_state(7, 2, 1), 0);
+
+        table.record(7, 1, 1, false);
+        table.mark_negative_plan_rejected(7, 1, 1);
+        assert_eq!(table.lookup_negative_state(7, 1, 1), 2);
+        table.clear_slot(7);
+        assert_eq!(table.lookup_negative_state(7, 1, 1), 0);
+
+        table.record(7, 1, 1, false);
+        table.record(7, 2, 1, false);
+        table.clear_key(7, 1);
+        table.mark_negative_plan_rejected(7, 2, 1);
+        assert_eq!(table.lookup_negative_state(7, 2, 1), 2);
+        table.clear_key(7, 2);
+        assert_eq!(table.lookup_negative_state(7, 2, 1), 0);
+
+        table.record(9, 1, 1, true);
+        assert_eq!(table.lookup_negative_state(9, 42, 1), 1);
+        table.mark_negative_plan_rejected(9, 42, 1);
+        assert_eq!(table.lookup_negative_state(9, 42, 1), 2);
+        table.record(9, 1, 2, true);
+        assert_eq!(table.lookup_negative_state(9, 42, 2), 1);
+
+        table.record(7, 1, 1, false);
+        table.mark_negative_plan_rejected(7, 1, 1);
+        assert_eq!(table.lookup_negative_state(7, 1, 1), 2);
+        let wrapped = 7 + NEG_LEASE_SLOTS as u32;
+        table.record(wrapped, 2, 1, false);
+        assert_eq!(table.lookup_negative_state(7, 1, 1), 0);
+        assert_eq!(table.lookup_negative_state(wrapped, 2, 1), 1);
+        table.mark_negative_plan_rejected(wrapped, 2, 1);
+        assert_eq!(table.lookup_negative_state(wrapped, 2, 1), 2);
+        table.clear_slot(wrapped);
+        assert_eq!(table.lookup_negative_state(wrapped, 2, 1), 0);
     }
 }
