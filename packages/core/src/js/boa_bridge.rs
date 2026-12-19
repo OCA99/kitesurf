@@ -1264,11 +1264,7 @@ pub(crate) fn invalidate_value_leases() {
     let state = boa_state();
     debug_assert_eq!(state & BOA_STATE_DIRTY, 0);
     if state & (BOA_STATE_VALUE | BOA_STATE_STRINGS) != 0 {
-        let epoch = boa_to_v8_epoch();
-        let unhit = PROP_LEASES.with(|cell| cell.borrow_mut().recorded_unhit(epoch));
-        for (slot, key_id) in unhit {
-            prop_lease_record_negative(slot, key_id, false);
-        }
+        PROP_LEASES.with(|cell| cell.borrow_mut().clear_recorded());
         BOA_TO_V8_EPOCH.with(bump_epoch);
         if state & BOA_STATE_STRINGS != 0 {
             BOA_LEASE_STRINGS.with(|cell| cell.borrow_mut().clear());

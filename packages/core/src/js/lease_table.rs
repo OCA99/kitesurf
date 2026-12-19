@@ -1177,6 +1177,7 @@ impl PropLeaseTable {
     }
 
     // Recorded entries never read before invalidation become one-shot negatives.
+    #[cfg(test)]
     pub(crate) fn recorded_unhit(&self, epoch: u32) -> Vec<(u32, u32)> {
         let recorded = {
             let mut recorded = self.recorded.borrow_mut();
